@@ -14,7 +14,7 @@
  *
  * Ask Claude (#292 row 39, owner 23 Dec 2026): one floating bubble at the bottom right opens one chat window
  * over the dimmed page: 88% of its width and height, the whole screen at 640px and under. A navy heading
- * row, the conversation, then the typing row and the model line fixed at the bottom; on a very wide screen
+ * row, the conversation, then the typing row and the status line fixed at the bottom; on a very wide screen
  * the content keeps to a centred column. The bubble's own element takes room at the end of the page, so the
  * page needs no padding for it.
  *
@@ -219,19 +219,14 @@ html.xbt-locked .xbt-chat-root { display: none; }
 /* An empty chat: the starter questions sit just above the typing row, on the side the viewer's messages take. */
 .xbt-starters { margin-top: auto; display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; min-width: 0; padding: 12px var(--xbt-chat-pad); }
 .xbt-starter { font-weight: 400; font-size: .85rem; padding: 4px 10px; text-align: left; }
-/* The typing row, the reason and the model line stay at the bottom, under a line. */
+/* The typing row, the reason and the status line stay at the bottom, under a line. */
 .xbt-in { flex: none; display: grid; gap: 4px; min-width: 0; border-top: 1px solid var(--line); padding: 10px var(--xbt-chat-pad) 0; }
 .xbt-in-row { display: flex; align-items: flex-end; gap: 8px; min-width: 0; }
 .xbt-in textarea { flex: 1 1 auto; field-sizing: content; min-height: 44px; max-height: 30vh; padding: 10px 12px; resize: none; }
 .xbt-in-row .xbt-btn { flex: none; min-height: 44px; min-width: 80px; }
 .xbt-reason { flex: none; padding: 6px var(--xbt-chat-pad) 0; }
 .xbt-reason.xbt-error { color: var(--crit); }
-.xbt-bar {
-  flex: none; display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 8px 16px; min-width: 0;
-  padding: 8px var(--xbt-chat-pad) 14px;
-}
-.xbt-status { flex: 1 1 220px; min-width: 0; text-align: left; align-self: center; }
-.xbt-bar-controls { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: flex-end; gap: 8px 12px; min-width: 0; margin-left: auto; }
+.xbt-status { flex: none; padding: 8px var(--xbt-chat-pad) 14px; text-align: left; }
 
 /* Waiting states: the chat is never blank while something is on its way. */
 .xbt-wait { padding: 12px var(--xbt-chat-pad) 0; }
@@ -286,9 +281,6 @@ html.xbt-locked .xbt-chat-root { display: none; }
   .xbt-seg .xbt-btn + .xbt-btn { margin-left: 0; }
   .xbt-starters { flex-direction: column; align-items: stretch; }
   .xbt-starter { width: 100%; }
-  .xbt-bar { flex-direction: column; align-items: stretch; }
-  .xbt-status { flex: none; align-self: stretch; }
-  .xbt-bar-controls { display: grid; grid-template-columns: 1fr 1fr; margin-left: 0; }
   .xbt-actions { flex-direction: column; align-items: stretch; }
   .xbt-ask textarea { font-size: 16px; }
   .xbt-multi-btn { width: 100%; }

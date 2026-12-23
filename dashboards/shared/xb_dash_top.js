@@ -23,13 +23,13 @@
  *                     every page. It opens one chat window over the dimmed page: 88% of its width and
  *                     height, the whole screen at 640px and under. A navy heading row with New chat and
  *                     the X, the conversation, up to 3 starter questions while it is empty, then the
- *                     typing row (Send, or Stop while Claude works) and the model line (status, Model,
- *                     Reasoning) fixed at the bottom. The X, Esc and a click on the dimmed page close it,
+ *                     typing row (Send, or Stop while Claude works) and the status line (which model
+ *                     answers: the page sets it) fixed at the bottom. The X, Esc and a click on the dimmed page close it,
  *                     and focus goes back to what opened it. It is mounted once at the end of the page and
  *                     never redrawn, so the conversation and the typed text stay across the page's own
  *                     page and tab changes and after closing. mountTop uses it.
- *                     It sends nothing itself: the page's Ask engine gets onSend, onStop, onNewChat and
- *                     onPick callbacks and writes the answers back with addMessage. While it waits, it
+ *                     It sends nothing itself: the page's Ask engine gets onSend, onStop and onNewChat
+ *                     callbacks and writes the answers back with addMessage. While it waits, it
  *                     always says so: an empty answer shows an animated "Thinking…" line (and after 10
  *                     seconds says a permission prompt may be waiting), an answer that never came says so
  *                     and offers Try again, and before the page is ready an animated "Loading data…" line
@@ -52,9 +52,8 @@
  *
  * Privacy: the conversation lives in the page's memory only, so a browser reload empties it: answers hold
  * business figures, which are never written to the browser's storage, and the figures behind them are read
- * again on a reload, so an old answer could no longer be checked against them. The Model and Reasoning
- * choice is kept in localStorage (wrapped, so a blocked store changes nothing). No business data or rules
- * text lives here; per-page wording, files and rules stay in the private page source.
+ * again on a reload, so an old answer could no longer be checked against them. Nothing is kept in the
+ * browser. No business data or rules text lives here; per-page wording, files and rules stay in the private page source.
  */
 (function (root, factory) {
   "use strict";
@@ -69,22 +68,10 @@
   var SLOW_AFTER_MS = 15000;
   var CONCURRENCY = 4;
   var FILE_TIMEOUT_MS = 120000;
-  var STORAGE_KEY = "xb.dash.ask.pick";
   // Phone width, the same 640px as the CSS: the filter chip and sheet.
   var PHONE_QUERY = "(max-width: 640px)";
   var SLOW_ANSWER_MS = 10000;                 // an answer with no text yet after this long says what may be holding it
   var MULTI_FIND_AT = 11;                     // a multi-select with this many options or more gets a Find box
-
-  var DEFAULT_MODELS = [
-    { key: "opus", label: "Opus 5.5" },
-    { key: "sonnet", label: "Sonnet 5.5" },
-    { key: "haiku", label: "Haiku 5.5", note: "Haiku may ignore the reasoning level." }
-  ];
-  var DEFAULT_EFFORTS = [
-    { key: "low", label: "Low" },
-    { key: "medium", label: "Medium" },
-    { key: "high", label: "High" }
-  ];
 
   var TEXT = {
     askHeading: "Ask Claude",
@@ -98,7 +85,7 @@
     noAnswer: "No answer came back. Try again.",
     noRoom: "There is no room for that question. Send or shorten what you typed, then try again.",
     loading: "Loading data…",
-    usage: "uses your Claude usage",
+    usage: "Uses your Claude usage",
     you: "You",
     claude: "Claude",
     splashEyebrow: "X-Boundaries",
@@ -340,17 +327,9 @@
   // The turning mark the splash also uses; it stands still when the viewer asks for reduced motion.
   function spinHtml() { return '<span class="xbt-mark xbt-spin" aria-hidden="true">◌</span>'; }
 
-  function pickOptions(list, current) {
-    return list.map(function (m) {
-      return '<option value="' + esc(m.key) + '"' + (m.key === current ? " selected" : "") + ">" + esc(m.label) + "</option>";
-    }).join("");
-  }
-
   function askHtml(cfg, idp) {
     cfg = cfg || {};
     idp = idp || "xbt";
-    var models = cfg.models || DEFAULT_MODELS;
-    var efforts = cfg.efforts || DEFAULT_EFFORTS;
     return '<section class="xbt-ask" aria-labelledby="' + idp + '-askHead">' +
       '<div class="xbt-ask-headrow"><div class="xbt-ask-head"><h2 id="' + idp + '-askHead">' + esc(cfg.heading || TEXT.askHeading) + "</h2>" +
       '<p class="xbt-muted">' + esc(cfg.subline || TEXT.askSubline) + "</p></div>" +
@@ -370,15 +349,7 @@
       '<button type="button" class="xbt-btn xbt-primary" data-xbt="send">Send</button>' +
       '<button type="button" class="xbt-btn xbt-primary" data-xbt="stop" hidden>Stop</button></div></div>' +
       '<p class="xbt-reason" data-xbt="reason" role="status" hidden></p>' +
-      '<div class="xbt-bar">' +
-      '<p class="xbt-status xbt-muted" data-xbt="status"></p>' +
-      '<div class="xbt-bar-controls">' +
-      '<label class="xbt-field xbt-pick" for="' + idp + '-askModel"><span class="xbt-label">Model</span>' +
-      '<select id="' + idp + '-askModel" data-xbt="model">' + pickOptions(models, models[0].key) + "</select></label>" +
-      '<label class="xbt-field xbt-pick" for="' + idp + '-askEffort"><span class="xbt-label">Reasoning</span>' +
-      '<select id="' + idp + '-askEffort" data-xbt="effort" title="How much the model thinks before it answers">' +
-      pickOptions(efforts, efforts[efforts.length - 1].key) + "</select></label>" +
-      "</div></div></div></section>";
+      '<p class="xbt-status xbt-muted" data-xbt="status"></p></div></section>';
   }
 
   // What the shell shows for a given state. s: {available, ready, stale, busy, error: {text, ref}}.
@@ -387,11 +358,11 @@
     s = s || {};
     var out = {
       hidden: !s.available, sendDisabled: false, sendHidden: false, stopHidden: true,
-      pickersDisabled: false, newDisabled: false, reason: "", reasonIsError: false, loading: false
+      newDisabled: false, reason: "", reasonIsError: false, loading: false
     };
     if (out.hidden) return out;
     if (s.busy) {
-      out.sendHidden = true; out.stopHidden = false; out.pickersDisabled = true; out.newDisabled = true;
+      out.sendHidden = true; out.stopHidden = false; out.newDisabled = true;
       return out;
     }
     if (s.stale) { out.sendDisabled = true; out.reason = TEXT.stale; return out; }
@@ -402,29 +373,6 @@
       out.reasonIsError = true;
     }
     return out;
-  }
-
-  function statusLine(models, efforts, pick) {
-    var m = findKey(models, pick.model) || models[0];
-    var e = findKey(efforts, pick.effort) || efforts[efforts.length - 1];
-    return m.label + " · " + e.label + " reasoning · " + TEXT.usage + (m.note ? " · " + m.note : "");
-  }
-
-  function findKey(list, key) {
-    for (var i = 0; i < list.length; i++) if (list[i].key === key) return list[i];
-    return null;
-  }
-
-  function readPick(key) {
-    try {
-      var raw = typeof localStorage !== "undefined" ? localStorage.getItem(key) : null;
-      var v = raw ? JSON.parse(raw) : null;
-      return v && typeof v === "object" ? v : null;
-    } catch (e) { return null; }
-  }
-
-  function writePick(key, pick) {
-    try { if (typeof localStorage !== "undefined") localStorage.setItem(key, JSON.stringify(pick)); } catch (e) { /* blocked store: keep the choice in memory only */ }
   }
 
   // ---------------------------------------------------------------- 4. preload (pure core)
@@ -827,9 +775,9 @@
     return api;
   }
 
-  // cfg: {heading, subline, offText, placeholder, starters, models, efforts, storageKey, idPrefix,
+  // cfg: {heading, subline, offText, placeholder, starters, idPrefix,
   //       renderAnswer(text) -> sanitised HTML string, onSend(text) -> false to keep the text,
-  //       onStop(), onNewChat(), onPick({model, effort}),
+  //       onStop(), onNewChat(),
   //       slowAnswerMs (default 10000: when an empty answer starts saying what may be holding it)}
   // An assistant message added with no text is an answer still on its way: it shows an animated
   // "Thinking…" line until its first text arrives. When the page then sets busy back to false with
@@ -838,32 +786,21 @@
   function mountAsk(root, cfg) {
     cfg = cfg || {};
     var idp = cfg.idPrefix || "xbt";
-    var models = cfg.models || DEFAULT_MODELS;
-    var efforts = cfg.efforts || DEFAULT_EFFORTS;
-    var storageKey = cfg.storageKey || STORAGE_KEY;
     var slowAnswerMs = cfg.slowAnswerMs == null ? SLOW_ANSWER_MS : cfg.slowAnswerMs;
     root.innerHTML = askHtml(cfg, idp);
     var el = {
       off: q(root, "off"), body: q(root, "body"), log: q(root, "log"), wait: q(root, "wait"), starters: q(root, "starters"),
       input: q(root, "input"), reason: q(root, "reason"), status: q(root, "status"),
-      model: q(root, "model"), effort: q(root, "effort"), send: q(root, "send"), stop: q(root, "stop"), nw: q(root, "new")
+      send: q(root, "send"), stop: q(root, "stop"), nw: q(root, "new")
     };
     var state = { available: true, ready: false, stale: false, busy: false, error: null };
-    var statusOverride = null;
+    var status = TEXT.usage;
     var count = 0;
     var pending = [];     // answers added with no text that have not settled yet
     var wasBusy = false;
     var asked = null;     // the last question shown: {text, box}
     var retry = null;     // the answer that offers Try again, at most one: {asked, box, row}
     var following = true; // the end of the conversation is in view, so new text scrolls into view
-
-    var saved = readPick(storageKey) || {};
-    var pick = {
-      model: findKey(models, saved.model) ? saved.model : models[0].key,
-      effort: findKey(efforts, saved.effort) ? saved.effort : efforts[efforts.length - 1].key
-    };
-    el.model.value = pick.model;
-    el.effort.value = pick.effort;
 
     function paint() {
       var v = askControlState(state);
@@ -883,13 +820,11 @@
       if (retry) retry.row.querySelector("button").disabled = v.sendHidden || v.sendDisabled;
       // While text streams in, a screen reader waits; the finished answer is read out once.
       el.log.setAttribute("aria-busy", state.busy ? "true" : "false");
-      el.model.disabled = v.pickersDisabled;
-      el.effort.disabled = v.pickersDisabled;
       el.nw.disabled = v.newDisabled;
       el.reason.textContent = v.reason;
       el.reason.hidden = !v.reason;
       el.reason.classList.toggle("xbt-error", v.reasonIsError);
-      el.status.textContent = state.busy ? TEXT.thinking : (statusOverride || statusLine(models, efforts, pick));
+      el.status.textContent = state.busy ? TEXT.thinking : status;
       el.starters.hidden = count > 0 || !el.starters.children.length;
       el.log.hidden = count === 0;
     }
@@ -940,14 +875,6 @@
       if (cfg.onNewChat) cfg.onNewChat();
       el.input.focus();
     });
-    function onPick() {
-      pick = { model: el.model.value, effort: el.effort.value };
-      writePick(storageKey, pick);
-      paint();
-      if (cfg.onPick) cfg.onPick({ model: pick.model, effort: pick.effort });
-    }
-    el.model.addEventListener("change", onPick);
-    el.effort.addEventListener("change", onPick);
     el.starters.addEventListener("click", function (ev) {
       var b = ev.target.closest ? ev.target.closest("[data-starter]") : null;
       if (!b) return;
@@ -1069,8 +996,7 @@
       },
       showError: function (text, ref) { state.error = text ? { text: text, ref: ref || "" } : null; paint(); },
       setStarters: function (list) { el.starters.innerHTML = startersHtml(list); paint(); },
-      setStatus: function (text) { statusOverride = text || null; paint(); },
-      getPick: function () { return { model: pick.model, effort: pick.effort }; },
+      setStatus: function (text) { status = text || TEXT.usage; paint(); },
       focusInput: function () { el.input.focus(); },
       // For the window as it opens: text that came while it was closed is in view at once.
       showLatest: toEnd,
@@ -1430,10 +1356,10 @@
   return {
     Q_MAX: Q_MAX, MAX_STARTERS: MAX_STARTERS, SLOW_AFTER_MS: SLOW_AFTER_MS, CONCURRENCY: CONCURRENCY, FILE_TIMEOUT_MS: FILE_TIMEOUT_MS,
     PHONE_QUERY: PHONE_QUERY, SLOW_ANSWER_MS: SLOW_ANSWER_MS, MULTI_FIND_AT: MULTI_FIND_AT,
-    TEXT: TEXT, DEFAULT_MODELS: DEFAULT_MODELS, DEFAULT_EFFORTS: DEFAULT_EFFORTS,
+    TEXT: TEXT,
     esc: esc, bandHtml: bandHtml, controlsHtml: controlsHtml, orderedActions: orderedActions,
     multiSummary: multiSummary, multiNext: multiNext, chipText: chipText,
-    askHtml: askHtml, askControlState: askControlState, statusLine: statusLine, limitStarters: limitStarters,
+    askHtml: askHtml, askControlState: askControlState, limitStarters: limitStarters,
     runPreload: runPreload, makeRef: makeRef,
     mountBand: mountBand, mountControls: mountControls, mountFoot: mountFoot, mountAskChat: mountAskChat,
     mountTop: mountTop, mountSplash: mountSplash

@@ -169,7 +169,7 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
 
   // The open Ask panel.
   function measureChat(label) {
-    var win = q(".xbt-chat"), ask = q(".xbt-chat .xbt-ask"), bar = q(".xbt-chat .xbt-bar"), starters = q(".xbt-chat .xbt-starters");
+    var win = q(".xbt-chat"), ask = q(".xbt-chat .xbt-ask"), starters = q(".xbt-chat .xbt-starters");
     var active = document.activeElement;
     return {
       label: label,
@@ -186,11 +186,7 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
              subline: rect(q(".xbt-chat .xbt-ask-head p")), close: rect(q('[data-xbt="close"]')), closeName: q('[data-xbt="close"]').getAttribute("aria-label"),
              inputLabel: rect(q(".xbt-chat .xbt-in label")), textarea: rect(q(".xbt-chat .xbt-in textarea")) },
       starters: { box: contentBox(starters), kids: visible(starters) ? kids(starters) : [] },
-      bar: { box: contentBox(bar), status: rect(q(".xbt-chat .xbt-status")), statusText: q(".xbt-chat .xbt-status").textContent,
-             kids: kids(q(".xbt-chat .xbt-bar-controls")),
-             fieldLabels: Array.prototype.map.call(document.querySelectorAll(".xbt-chat .xbt-pick"), function (f) {
-               return { label: rect(f.querySelector(".xbt-label")), select: rect(f.querySelector("select")) };
-             }) },
+      status: { box: contentBox(q(".xbt-chat .xbt-status")), text: q(".xbt-chat .xbt-status").textContent },
       messages: q(".xbt-chat [data-xbt=log]").children.length, input: q(".xbt-chat [data-xbt=input]").value,
       tabbables: tabbablesIn(win), breakers: layoutBreakers(win), targets: targets(win)
     };
@@ -221,7 +217,7 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
     // A short conversation with the shell's Copy and "Answered by" line, and a draft in the box.
     ask.addMessage({ role: "user", text: "Which example item sold best?" });
     var reply = ask.addMessage({ role: "assistant", text: "Example item one." });
-    reply.setMeta("Answered by Opus 5.5", false);
+    reply.setMeta("Answered by Example model", false);
     reply.setActions([{ label: "Copy", onClick: function () {} }]);
     input.value = "draft kept";
     key(input, "Escape");
@@ -305,7 +301,7 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
       label: label,
       offShown: visible(s("off")), bodyShown: visible(s("body")),
       sendShown: visible(s("send")), sendDisabled: s("send").disabled, stopShown: visible(s("stop")),
-      modelDisabled: s("model").disabled, newDisabled: s("new").disabled,
+      newDisabled: s("new").disabled,
       reason: visible(s("reason")) ? s("reason").textContent : "", reasonError: s("reason").classList.contains("xbt-error"),
       status: s("status").textContent, startersShown: visible(s("starters")), starterCount: s("starters").children.length,
       logShown: visible(s("log")), messages: s("log").children.length, input: s("input").value
@@ -738,8 +734,7 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
     type("moves on"); press("send"); m.answer("Example answer 3");
     out.movedOn = windowSnap("moved on");
     out.sent = m.log.sent;
-    // What a chat leaves in the browser: the viewer's Model and Reasoning choice, and nothing else.
-    part("model").value = "sonnet"; part("model").dispatchEvent(new Event("change", { bubbles: true }));
+    // What a chat leaves in the browser: nothing.
     type("a draft being typed");
     out.kept = { local: Object.assign({}, localStorage), session: Object.assign({}, sessionStorage), cookie: document.cookie, state: history.state, databases: databases };
     type("");
@@ -929,7 +924,7 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
       out.steps.push(waitSnap("slow first answer"));
       reply.setText("Partial example answer");
       out.steps.push(waitSnap("first text"));
-      reply.setMeta("Answered by Opus 5.5", false);
+      reply.setMeta("Answered by Example model", false);
       ask.setState({ busy: false });
       out.steps.push(waitSnap("answered"));
       sendQ("Second example question");
@@ -1065,12 +1060,11 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
       out.viewport = viewport();
     },
     "ask-states": function () {
-      var calls = { stop: 0, newChat: 0, picks: [] }, sent = [];
-      try { localStorage.removeItem("xb.dash.ask.pick"); } catch (e) { /* no store */ }
+      var calls = { stop: 0, newChat: 0 }, sent = [];
       var ask = T.mountAskChat(document.body, {
         idPrefix: "s", starters: ["Compare <brand> by size", "Second starter"],
         onSend: function (t) { sent.push(t); return t.indexOf("keep") >= 0 ? false : undefined; },
-        onStop: function () { calls.stop++; }, onNewChat: function () { calls.newChat++; }, onPick: function (p) { calls.picks.push(p); }
+        onStop: function () { calls.stop++; }, onNewChat: function () { calls.newChat++; }
       });
       var input = q('[data-xbt="input"]');
       ask.open();
@@ -1079,6 +1073,8 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
       out.steps.push(askSnap("send while waiting"));
       ask.setState({ ready: true });
       out.steps.push(askSnap("ready"));
+      ask.setStatus("Example model, uses your Claude usage");
+      out.steps.push(askSnap("status set by the page"));
       input.value = "";
       q('[data-xbt="starters"] button').click();
       out.starter = { value: input.value, selStart: input.selectionStart, selEnd: input.selectionEnd, focused: document.activeElement === input };
@@ -1095,7 +1091,7 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
       out.steps.push(askSnap("busy"));
       q('[data-xbt="stop"]').click();
       reply.setText("Answer **one**");
-      reply.setMeta("Answered by Opus 5.5", false);
+      reply.setMeta("Answered by Example model", false);
       ask.setState({ busy: false });
       out.userHtml = q(".xbt-user .xbt-body").innerHTML;
       out.steps.push(askSnap("answered"));
@@ -1107,19 +1103,11 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
       out.steps.push(askSnap("error kept until the next question"));
       input.value = "next question"; q('[data-xbt="send"]').click();
       out.steps.push(askSnap("sent after error"));
-      var model = q('[data-xbt="model"]');
-      model.value = "haiku"; model.dispatchEvent(new Event("change", { bubbles: true }));
-      var stored = null;
-      try { stored = localStorage.getItem("xb.dash.ask.pick"); } catch (e) { stored = "blocked"; }
-      out.steps.push(askSnap("haiku picked"));
       q('[data-xbt="new"]').click();
       out.steps.push(askSnap("new chat"));
       ask.setState({ available: false });
       out.steps.push(askSnap("not available"));
-      out.calls = calls; out.sent = sent; out.stored = stored;
-      // A second mount reads the stored choice back.
-      document.documentElement.removeAttribute("data-xbt-ask");
-      out.reloadedPick = T.mountAskChat(document.createElement("div"), { idPrefix: "s2" }).getPick();
+      out.calls = calls; out.sent = sent;
     },
     "splash-ok": async function () {
       var log = {}, s = splash(fakeFiles(EIGHT, log));

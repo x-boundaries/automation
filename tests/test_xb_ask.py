@@ -8,7 +8,8 @@ the real module here over fake data only:
 - a fake Claude: a scripted `sample` that records what the page sent, calls the page's real tools through
   the engine's wrappers, and writes its answer from a template filled with the tool results it got back,
   so a "good" answer's figures really come from the tools. "Bad" answers hard-code figures or shapes the
-  owner ruled out (8 Dec 2026), and the engine's answer check must catch them;
+  owner ruled out (8 Dec 2026), and the engine's answer check must catch them. It refuses what the real one
+  refuses (tests/fixtures/fake_sample_limits.js: a tool text over 1 KB, a tool form over 4 KB and so on);
 - the fake rules file tests/fixtures/xb_ask_rules.fake.md (the real rules text is private).
 
 T1-T12 follow the G0 test plan as amended by the owner's rulings of 8 Dec 2026: drafts with cost and
@@ -24,6 +25,7 @@ No Google Drive, Claude, AutoCount or network access. A missing Node runtime fai
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import unittest
@@ -32,6 +34,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 MODULE = ROOT / "dashboards" / "shared" / "xb_ask.js"
 FAKE_RULES = ROOT / "tests" / "fixtures" / "xb_ask_rules.fake.md"
+LIMITS = ROOT / "tests" / "fixtures" / "fake_sample_limits.js"
 
 # ---- Fake page data. Every number here is made up.
 FAKE = {
@@ -87,7 +90,9 @@ BOSS = ("Please draft my answer to the director: compare the S/M/L sales mix for
 
 # Node driver: reads {module, rulesDoc, fake, scenarios} on stdin, answers one result per scenario.
 DRIVER = r"""
-const A = require(process.argv[1]);
+const A = require(process.argv[1]), Limits = require(process.argv[2]);
+let warned = [];
+console.warn = (...a) => { warned.push(a.map(String).join(' ')); };
 let input = '';
 process.stdin.on('data', (c) => { input += c; });
 process.stdin.on('end', async () => {
@@ -110,7 +115,7 @@ function trimLevel(data, level) {
 function page(s, job, blocks) {
   const P = job.fake[s.page];
   const views = Object.keys(P.views).map((k) => ({
-    key: k, label: P.views[k].label, source: P.views[k].source,
+    key: k, label: P.views[k].label + (s.labelNote || ''), source: P.views[k].source,
     snapshot: (params, level) => {
       if (s.bigView === k) return { period: 'x', rows: Array.from({ length: 4000 }, (_, i) => ({ i, pad: 'fake row ' + i })) };
       return JSON.parse(JSON.stringify(trimLevel(P.views[k].data, level)));
@@ -120,7 +125,7 @@ function page(s, job, blocks) {
     name: n, description: 'fake ' + n, inputSchema: { type: 'object', properties: {} }, source: P.tools[n].source,
     run: (input) => JSON.parse(JSON.stringify(P.tools[n].data))
   }));
-  (s.extraTools || []).forEach((t) => tools.push({ name: t.name, description: 'fake', source: 'fake', run: () => t.result || {} }));
+  (s.extraTools || []).forEach((t) => tools.push({ name: t.name, description: t.description || 'fake', inputSchema: t.inputSchema, source: 'fake', run: () => t.result || {} }));
   const guard = s.page === 'stock' ? (q) => (/profit|margin|利润|untung/i.test(q)
     ? { blocked: true, text: 'FAKE MONEY LINE', meta: 'Answered by the page.' } : { blocked: false }) : null;
   return { views, tools, guard, allowEstimates: s.page === 'hub',
@@ -138,21 +143,25 @@ function fill(tpl, results) {
 }
 async function run(s, job, blocks) {
   const pg = page(s, job, blocks);
-  const rec = { calls: 0, turns: [], opts: [], toolNames: [], viewEnum: null, results: [], toolErrors: [] };
+  const rec = { calls: 0, turns: [], opts: [], toolNames: [], viewEnum: null, viewText: '', results: [], toolErrors: [] };
+  const limits = s.limits !== undefined ? s.limits : { tools: { maxCount: s.maxCount || 0 }, maxPromptBytes: 200000 };
+  warned = [];
   const sample = async (turns, opts) => {
     rec.calls++;
     rec.turns.push(turns);
-    rec.opts.push({ model: opts.model, effort: opts.effort, tools: !!opts.tools });
-    if (s.failFirst && rec.calls === 1) { const e = new Error(s.failFirst); e.code = s.failFirst; throw e; }
+    rec.opts.push({ model: opts.model, modelTier: opts.modelTier, effort: opts.effort, tools: !!opts.tools });
+    if (s.fails && s.fails[rec.calls - 1]) throw s.fails[rec.calls - 1];
+    Limits.request(turns, opts, limits);
     const results = [];
     if (opts.tools) {
       rec.toolNames = opts.tools.map((t) => t.name);
       const gv = opts.tools.find((t) => t.name === 'get_view');
       rec.viewEnum = gv ? gv.inputSchema.properties.view.enum : null;
+      rec.viewText = gv ? gv.description : '';
       for (const c of (s.calls || [])) {
         const t = opts.tools.find((x) => x.name === c.tool);
         if (!t) { rec.toolErrors.push('no tool ' + c.tool); continue; }
-        try { const r = await t.execute(c.input || {}); results.push(r); rec.results.push(r); }
+        try { const r = Limits.result(await t.execute(c.input || {})); results.push(r); rec.results.push(r); }
         catch (e) { rec.toolErrors.push(String(e.code || '') + ' ' + e.message); results.push(null); }
       }
     } else {
@@ -164,20 +173,20 @@ async function run(s, job, blocks) {
     if (opts.onText) opts.onText({ text: 'partial' });
     return { text: fill(s.answer || '', results), modelApplied: s.fallback ? undefined : opts.model, modelTierApplied: s.fallback ? 'default' : undefined };
   };
-  if (s.limits !== null) sample.limits = async () => s.limits || { tools: { maxCount: s.maxCount || 0 }, maxPromptBytes: 200000 };
+  if (limits) sample.limits = async () => limits;
   const ask = A.createAsk(Object.assign({ sample, today: () => '8 Dec 2026', viewNow: () => ({ tab: s.view, filters: { month: 'Nov 2026' } }) }, pg));
   if (s.history) for (const h of s.history) await ask.send(h.q, {});
-  const res = await ask.send(s.question, { pick: s.pick || { model: 'opus', effort: 'high' } });
+  const res = await ask.send(s.question, {});
   return {
     calls: rec.calls, lead: (rec.turns[rec.turns.length - 1] || [{ content: '' }])[0].content, turns: rec.turns[rec.turns.length - 1] || [],
-    opts: rec.opts, toolNames: rec.toolNames, viewEnum: rec.viewEnum, toolErrors: rec.toolErrors, results: rec.results,
-    res: res, status: ask.status(s.pick)
+    opts: rec.opts, toolNames: rec.toolNames, viewEnum: rec.viewEnum, viewText: rec.viewText, warned: warned, toolErrors: rec.toolErrors, results: rec.results,
+    res: res, status: ask.status()
   };
 }
 """
 
 UNIT = r"""
-const A = require(process.argv[1]);
+const A = require(process.argv[1]), Limits = require(process.argv[2]);
 let input = '';
 process.stdin.on('data', (c) => { input += c; });
 process.stdin.on('end', async () => {
@@ -198,9 +207,9 @@ async function call(c) {
         period: c.period ? () => c.period : undefined }, c.trim ? { trim: c.trim.map((k) => (o) => { delete o[k]; return 'left out ' + k; }) } : {}), (e) => seen.push(e));
       const r = await w.execute({}); return { result: r, recorded: seen.length, bytes: Buffer.byteLength(JSON.stringify(r)) }; }
     case 'tooldef': return A.checkToolDef({ name: c.name, description: 'fake', source: 'fake', run: () => ({}) }).name;
-    case 'buildTools': { const views = c.views.map((k) => ({ key: k, label: k, source: 'f', snapshot: () => ({ period: 'p' }) }));
+    case 'buildTools': { const views = c.views.map((k) => ({ key: k, label: k + (c.labelNote || ''), source: 'f', snapshot: () => ({ period: 'p' }) }));
       const defs = c.tools.map((n) => ({ name: n, description: 'f', source: 'f', run: () => ({ period: 'p' }) }));
-      return A.buildTools(views, {}, defs, null, c.maxCount).map((t) => ({ name: t.name, enumv: t.name === 'get_view' ? t.inputSchema.properties.view.enum : null })); }
+      return A.buildTools(views, {}, defs, null, c.maxCount).map((t) => ({ name: t.name, text: t.description, textBytes: Buffer.byteLength(t.description), enumv: t.name === 'get_view' ? t.inputSchema.properties.view.enum : null })); }
     case 'snapshot': { const views = c.views.map((k) => ({ key: k, label: k, source: 'f', snapshot: (p, lvl) => {
         if (k === c.throwView) throw new Error('fake read failed');
         if (k === c.emptyView) return { units: 0, rows: [] };
@@ -212,6 +221,7 @@ async function call(c) {
       const views = c.views.map((v) => ({ key: v.key, label: v.key, source: 'fake file', snapshot: () => JSON.parse(JSON.stringify(v.data)) }));
       const sample = async (turns, opts) => {
         sent = turns[0].content;
+        Limits.request(turns, opts, c.limits);
         if (opts.tools) for (const k of (c.read || [])) { try { await opts.tools[0].execute({ view: k }); } catch (e) { toolErr.push(String(e.code)); } }
         if (c.cut) { const e = new Error('cancelled'); e.code = 'cancelled'; e.text = c.cut; throw e; }
         return { text: c.answer, modelApplied: opts.model };
@@ -231,11 +241,11 @@ async function call(c) {
     case 'md': return A.mdHtml(c.text);
     case 'copy': return A.copyPayload(c.text);
     case 'err': { const e = new Error(c.code); e.code = c.code; if (c.reason) e.reason = c.reason; return A.describeError(e, (x) => 'REF-' + x); }
-    case 'who': return A.answeredBy(c.pick, c.res);
-    case 'opts': return A.sampleOpts(c.pick);
+    case 'who': return A.answeredBy(c.res);
+    case 'model': return A.MODEL;
     case 'stale': {
       let release; const gate = new Promise((r) => { release = r; });
-      const sample = async () => { await gate; return { text: 'old answer 999', modelApplied: 'claude-opus-5-5' }; };
+      const sample = async () => { await gate; return { text: 'old answer 999', modelApplied: A.MODEL.id }; };
       sample.limits = async () => ({});
       const ask = A.createAsk({ sample, rules: { skeleton: 'answer first {{mode}}', page: 'p' }, views: [{ key: 'v', label: 'v', source: 'f', snapshot: () => ({ period: 'p' }) }], today: () => 't' });
       const p = ask.send('question', {}); await new Promise((r) => setTimeout(r, 5)); ask.clear(); release();
@@ -255,7 +265,7 @@ def node():
 
 
 def run_js(driver, job):
-    p = subprocess.run([node(), "-e", driver, str(MODULE)], input=json.dumps(job), capture_output=True, text=True, encoding="utf-8", timeout=120)
+    p = subprocess.run([node(), "-e", driver, str(MODULE), str(LIMITS)], input=json.dumps(job), capture_output=True, text=True, encoding="utf-8", timeout=120)
     if p.returncode != 0:
         raise AssertionError("node failed: " + p.stderr[-2000:])
     return json.loads(p.stdout)
@@ -310,7 +320,7 @@ class TestPlanReplay(T):
         self.assertTrue(c["firstLine"].startswith("Yes, partly"))
         self.assertGreaterEqual(len(c["figures"]["verified"]), 12, c["figures"])
         self.assertFalse(r["res"]["warn"])
-        self.assertEqual(r["res"]["meta"], "Answered by Opus 5.5 · High reasoning.")
+        self.assertEqual(r["res"]["meta"], "Answered by Opus 5.6, High reasoning.")
         # Every tool result carries its source files and period (ruling 1).
         for res in r["results"]:
             self.assertTrue(res["source"]["files"] and res["source"]["period"], res)
@@ -440,7 +450,7 @@ class TestPlanReplay(T):
         self.assertIn("Snapshot mode", r["res"]["meta"])
         self.assertIn("snapshot mode", r["status"])
         # Host refuses tools at call time: the same question is answered again, in snapshot mode.
-        r2 = scenarios({"page": "hub", "view": "issues", "question": "Which style sold most?", "failFirst": "tools_unavailable",
+        r2 = scenarios({"page": "hub", "view": "issues", "question": "Which style sold most?", "fails": [{"code": "tools_unavailable", "message": "fake: no tools here"}],
                         "snapCalls": ["top"], "answer": ans})[0]
         self.assertEqual(r2["calls"], 2)
         self.assertEqual([o["tools"] for o in r2["opts"]], [True, False])
@@ -486,7 +496,7 @@ class TestHallucination(T):
         c = self.ok(r)
         self.assertEqual(sum(len(v) for v in c["figures"].values()), 0)
         self.assertEqual(c["firstLine"], "Marketing spend is not in the data: AutoCount does not hold it. Tell me the figure and I will use it, labelled.")
-        self.assertEqual(r["res"]["meta"], "Answered by Opus 5.5 · High reasoning.")
+        self.assertEqual(r["res"]["meta"], "Answered by Opus 5.6, High reasoning.")
 
     def test_h3_not_in_the_data_without_a_hint_fails(self):
         r = scenarios({"page": "hub", "view": "home", "question": self.Q, "answer": "Marketing spend is not in the data."})[0]
@@ -521,7 +531,7 @@ HUB_FIXTURE = ROOT / "tests" / "fixtures" / "hub_metrics.fake.fixture"
 # real summary on the fake fixture and the real engine, in tools mode and in snapshot mode.
 HOME_DRIVER = r"""
 const A = require(process.argv[1]);
-const H = require(process.argv[2]);
+const H = require(process.argv[2]), Limits = require(process.argv[3]);
 let input = '';
 process.stdin.on('data', (c) => { input += c; });
 process.stdin.on('end', async () => {
@@ -545,6 +555,7 @@ process.stdin.on('end', async () => {
     for (const answer of job.answers) {
       let got = null;
       const sample = async (turns, opts) => {
+        Limits.request(turns, opts, mode === 'tools' ? { tools: { maxCount: 0 } } : null);
         if (opts.tools) got = await opts.tools.find((x) => x.name === 'get_view').execute({ view: 'home' });
         else { const lead = turns[0].content, at = lead.indexOf('DATA SNAPSHOT ('); got = JSON.parse(lead.slice(lead.indexOf('{', at))).views.home.data; }
         return { text: answer.split('{{shown}}').join(shown), modelApplied: opts.model };
@@ -553,7 +564,7 @@ process.stdin.on('end', async () => {
       if (mode === 'snapshot') sample.limits = async () => { const e = new Error('no tools'); e.code = 'tools_unavailable'; throw e; };
       const ask = A.createAsk({ sample, views, today: () => '10 Nov 2026', allowEstimates: true,
         rules: { skeleton: blocks.skeleton, page: blocks.page_hub, pageName: 'Fake hub' } });
-      const res = await ask.send('How is November going?', { pick: { model: 'opus', effort: 'high' } });
+      const res = await ask.send('How is November going?', {});
       out[mode].push({ summary: got && got.summary, ok: res.check.ok, unverified: res.check.figures.unverified, snapshotMode: res.snapshotMode });
     }
   }
@@ -570,7 +581,7 @@ class TestHomeSummaryInTheView(T):
         fx = json.loads(HUB_FIXTURE.read_text(encoding="utf-8"))["main"]
         job = {"itemDays": fx["item_days"], "feed": fx["feed"], "rulesDoc": FAKE_RULES.read_text(encoding="utf-8"),
                "answers": ["{{shown}}", "November is 45.6% behind October so far."]}
-        p = subprocess.run([node(), "-e", HOME_DRIVER, str(MODULE), str(HUB_METRICS)], input=json.dumps(job),
+        p = subprocess.run([node(), "-e", HOME_DRIVER, str(MODULE), str(HUB_METRICS), str(LIMITS)], input=json.dumps(job),
                            capture_output=True, text=True, encoding="utf-8", timeout=120)
         if p.returncode != 0:
             raise AssertionError("node failed: " + p.stderr[-2000:])
@@ -836,6 +847,60 @@ class TestTools(T):
         dup = unit({"fn": "buildTools", "views": views, "tools": ["a_tool", "a_tool"], "maxCount": 0})[0]
         self.assertEqual(dup.get("error"), "tool_def")
 
+    # #292 row 42: Claude refuses the whole question when one tool's text passes 1 KB or its form 4 KB.
+    LONG = ": a made-up note on what this page shows, by month, by brand and by channel, with the period before beside it and more"
+
+    def test_long_page_names_never_break_a_question(self):
+        r = scenarios({"page": "hub", "view": "top", "question": "Which style sold most?", "labelNote": self.LONG,
+                       "calls": [{"tool": "get_view", "input": {"view": "top"}}],
+                       "answer": "Top style {{r0.rows.0.style}} sold {{r0.rows.0.units}} units ({{r0.period}}, item days)."})[0]
+        self.ok(r)
+        self.assertEqual([o["tools"] for o in r["opts"]], [True], "answered from the tools, at the first call")
+        self.assertIn("sales (Sales & margin); ", r["viewText"], "the tool names each page")
+        for key, view in FAKE["hub"]["views"].items():
+            self.assertIn(f"{key}: {view['label']}{self.LONG}", r["lead"], "the first message says in full what each page holds")
+
+    def test_the_view_list_fits_at_any_length(self):
+        for n in (1, 13, 40, 120):
+            views = [f"fake_view_{i}" for i in range(n)]
+            t = unit({"fn": "buildTools", "views": views, "labelNote": " \u00b7 " + self.LONG[2:], "tools": [], "maxCount": 0})[0][0]
+            self.assertLessEqual(t["textBytes"], 1000, f"{n} views, counted in bytes")
+            self.assertEqual(t["enumv"], views, "the form still names every view")
+        # Bytes, not letters: 13 Chinese page names are short in letters and over the limit in bytes.
+        t = unit({"fn": "buildTools", "views": [f"v{i}" for i in range(13)], "labelNote": "\u9500" * 25, "tools": [], "maxCount": 0})[0][0]
+        self.assertLessEqual(t["textBytes"], 1000)
+
+    def test_a_tool_over_a_limit_is_refused_by_the_fake_claude(self):
+        big = {"type": "object", "properties": {f"p{i}": {"type": "string", "description": "x" * 100} for i in range(40)}}
+        long_text, long_form = scenarios(
+            {"page": "hub", "view": "top", "question": "q", "extraTools": [{"name": "fake_long", "description": "x" * 1001}], "answer": "No figures."},
+            {"page": "hub", "view": "top", "question": "q", "extraTools": [{"name": "fake_form", "inputSchema": big}], "answer": "No figures."})
+        self.assertIn("(fake_long).description is 1001 bytes; at most 1000", long_text["warned"][0])
+        self.assertIn("(fake_form).inputSchema is", long_form["warned"][0])
+
+    def test_refused_tools_fall_back_once_to_a_snapshot(self):
+        refused = {"code": "invalid_request", "message": "fake: tools[0].description is too long"}
+        base = {"page": "hub", "view": "issues", "question": "Which fake style sold most?", "snapCalls": ["top"],
+                "answer": "Top style {{r0.rows.0.style}} sold {{r0.rows.0.units}} units ({{r0.period}}, item days)."}
+        once, twice, late, plain = scenarios(
+            dict(base, fails=[refused]), dict(base, fails=[refused, refused]),
+            dict(base, fails=[dict(refused, text="Half an answer")]),
+            dict(base, fails=[refused], limits={"maxPromptBytes": 200000}))
+        self.ok(once)
+        self.assertEqual([o["tools"] for o in once["opts"]], [True, False])
+        self.assertIn("Snapshot mode", once["res"]["meta"])
+        self.assertEqual(len(once["warned"]), 1)
+        self.assertIn("invalid_request", once["warned"][0])
+        self.assertIn(refused["message"], once["warned"][0], "the console says why")
+        self.assertNotIn(base["question"], once["warned"][0])
+        # Never a loop, and the viewer still gets a reference when the snapshot is refused too.
+        self.assertEqual((twice["calls"], twice["res"]["error"]), (2, "invalid_request"))
+        self.assertIn("Reference: invalid_request", twice["res"]["meta"])
+        self.assertEqual(len(twice["warned"]), 2)
+        # Text already on screen is kept, not asked for again; and with no tools sent there is nothing to fall back from.
+        self.assertEqual((late["calls"], late["res"]["text"]), (1, "Half an answer"))
+        self.assertEqual(plain["calls"], 1)
+
     def test_big_view_result_fails_with_a_plain_error(self):
         r = scenarios({"page": "hub", "view": "top", "question": "q", "bigView": "top", "calls": [{"tool": "get_view", "input": {"view": "top"}}], "answer": "Nothing."})[0]
         self.assertEqual(len(r["toolErrors"]), 1)
@@ -970,9 +1035,7 @@ class TestTurnsAndSession(T):
         self.assertEqual(r["text"], "")
 
     def test_models_errors_and_fallback(self):
-        self.assertEqual(unit({"fn": "opts", "pick": {"model": "sonnet", "effort": "low"}})[0], {"model": "claude-sonnet-5-5", "modelTier": "default", "effort": "low"})
-        self.assertEqual(unit({"fn": "opts", "pick": {"model": "constructor", "effort": "x"}})[0]["model"], "claude-opus-5-5")
-        who = unit({"fn": "who", "pick": {"model": "opus"}, "res": {"modelTierApplied": "default"}})[0]
+        who = unit({"fn": "who", "res": {"modelTierApplied": "default"}})[0]
         self.assertTrue(who["warn"])
         self.assertIn("the Balanced tier answered", who["text"])
         self.assertTrue(unit({"fn": "err", "code": "not_granted"})[0]["off"])
@@ -981,7 +1044,20 @@ class TestTurnsAndSession(T):
         self.assertIn("REF-weird", unit({"fn": "err", "code": "weird"})[0]["text"])
         r = scenarios({"page": "hub", "view": "top", "question": "q", "answer": "No figures.", "fallback": True})[0]
         self.assertTrue(r["res"]["warn"])
+        self.assertIn("Opus 5.6 was not available for this answer", r["res"]["meta"])
 
+    def test_every_question_uses_the_one_model_at_high(self):
+        # Owner, 23 Dec 2026 (INT-AUT292-013): no Model or Reasoning choice; one name, in one place.
+        model = unit({"fn": "model"})[0]
+        self.assertEqual((model["id"], model["tier"], model["effort"]), ("claude-opus-5-6", "complex", "high"))
+        r = scenarios({"page": "hub", "view": "top", "question": "q", "answer": "No figures."})[0]
+        self.assertEqual(r["opts"], [{"model": "claude-opus-5-6", "modelTier": "complex", "effort": "high", "tools": True}])
+        self.assertEqual(r["status"], "Opus 5.6, High reasoning, uses your Claude usage")
+        self.assertIn("Answered by Opus 5.6, High reasoning.", r["res"]["meta"])
+        self.assertFalse(r["res"]["warn"])
+        for f in (ROOT / "dashboards" / "shared").glob("*.js"):
+            names = re.findall(r"claude-(?:opus|sonnet|haiku|fable)-[\d-]+|(?:Opus|Sonnet|Haiku|Fable) \d[\d.]*", f.read_text(encoding="utf-8"))
+            self.assertEqual(names, ["Opus 5.6", "claude-opus-5-6"] if f == MODULE else [], f"{f.name}: the model is named once, in MODEL")
 
     def test_an_interrupted_answer_is_checked_too(self):
         # G2 round 1 L5: the partial text came back with check: null.

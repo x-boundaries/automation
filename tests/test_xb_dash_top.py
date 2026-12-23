@@ -139,7 +139,6 @@ function tryCall(fn) { try { return { value: fn() }; } catch (e) { return { erro
     else if (c.fn === 'controls') out.push(tryCall(() => T.controlsHtml(c.cfg, 'p')));
     else if (c.fn === 'ask') out.push(tryCall(() => T.askHtml(c.cfg, 'p')));
     else if (c.fn === 'state') out.push(T.askControlState(c.s));
-    else if (c.fn === 'status') out.push(T.statusLine(T.DEFAULT_MODELS, T.DEFAULT_EFFORTS, c.pick));
     else if (c.fn === 'preloadConfig') out.push(await tryCall(() => T.runPreload(c.files === 'dup'
         ? [{ key: 'a', label: 'A', load: () => 1 }, { key: 'a', label: 'B', load: () => 1 }]
         : c.files === 'empty' ? [] : c.files === 'badNotUsed' ? [{ key: 'a', label: 'A', load: () => 1, notUsed: 'text' }]
@@ -307,10 +306,10 @@ class PureParts(unittest.TestCase):
         self.assertIn('maxlength="8000"', html)
         self.assertIn('role="log" aria-live="polite"', html)
         order = [html.index(s) for s in ('data-xbt="new"', 'data-xbt="close"', 'data-xbt="log"', 'data-xbt="starters"', 'data-xbt="input"',
-                                          'data-xbt="send"', 'data-xbt="stop"', 'data-xbt="status"', 'data-xbt="model"', 'data-xbt="effort"')]
-        self.assertEqual(order, sorted(order), "heading row, conversation, the typing row with Send, then the model line")
+                                          'data-xbt="send"', 'data-xbt="stop"', 'data-xbt="status"')]
+        self.assertEqual(order, sorted(order), "heading row, conversation, the typing row with Send, then the status line")
+        self.assertNotIn("<select", html, "no Model or Reasoning choice (owner, 23 Dec 2026)")
         self.assertIn('aria-label="Close Ask Claude"', html, "the X has a name")
-        self.assertIn('<option value="high" selected>High</option>', html)
         self.assertIn('data-xbt="wait" role="status" hidden', html, "the Loading data line is there, hidden until needed")
 
     def test_ask_state_table(self):
@@ -331,19 +330,13 @@ class PureParts(unittest.TestCase):
         self.assertEqual(waiting["reason"], "Send is off until this page's figures have loaded.")
         self.assertFalse(ready["sendDisabled"])
         self.assertEqual(ready["reason"], "")
-        self.assertTrue(busy["sendHidden"] and not busy["stopHidden"] and busy["pickersDisabled"] and busy["newDisabled"])
+        self.assertTrue(busy["sendHidden"] and not busy["stopHidden"] and busy["newDisabled"])
         self.assertTrue(stale["sendDisabled"])
         self.assertEqual(stale["reason"], "The last read failed, so the chat is off until Reload reads it again.")
         self.assertEqual(err["reason"], "Too long. Reference: XB-1")
         self.assertTrue(err["reasonIsError"])
         self.assertFalse(err["sendDisabled"])
         self.assertFalse(stale_busy["stopHidden"], "Stop stays reachable while an answer streams")
-
-    def test_status_line(self):
-        a, b = run_node([{"fn": "status", "pick": {"model": "opus", "effort": "high"}},
-                         {"fn": "status", "pick": {"model": "haiku", "effort": "low"}}])
-        self.assertEqual(a, "Opus 5.5 · High reasoning · uses your Claude usage")
-        self.assertEqual(b, "Haiku 5.5 · Low reasoning · uses your Claude usage · Haiku may ignore the reasoning level.")
 
 
 class PreloadRunner(unittest.TestCase):
@@ -547,19 +540,16 @@ class BrowserLayout(LayoutAsserts, unittest.TestCase):
         rows = {
             "page filters": (t["controls"]["box"], t["controls"]["kids"], 200),
             "starter questions": (o["starters"]["box"], o["starters"]["kids"], 100),
-            "model line": (o["bar"]["box"], o["bar"]["kids"], 100),
         }
         for label, (box, kids, gap) in rows.items():
             self.assertTrue(kids, label)
             self.near(kids[-1]["rect"]["right"], box["right"], f"{label}: last control ends at the row's right edge")
             self.assertGreater(kids[0]["rect"]["left"], box["left"] + gap, f"{label}: controls are not on the left")
         # Controls of different heights share one row, aligned on their bottom edge.
-        for label in ("page filters", "model line"):
-            bottoms = {round(k["rect"]["bottom"]) for k in rows[label][1]}
-            self.assertEqual(len(bottoms), 1, f"{label}: one row at 1400px")
+        bottoms = {round(k["rect"]["bottom"]) for k in rows["page filters"][1]}
+        self.assertEqual(len(bottoms), 1, "page filters: one row at 1400px")
         self.assertEqual(t["controls"]["kids"][-1]["name"], "Reload")
         self.assertTrue(t["controls"]["kids"][-1]["primary"])
-        self.assertEqual([k["name"][:9] for k in o["bar"]["kids"]], ["ModelOpus", "Reasoning"])
         self.assertEqual(len(o["starters"]["kids"]), 3, "at most 3 starter questions")
 
     def test_desktop_text_stays_left(self):
@@ -579,11 +569,9 @@ class BrowserLayout(LayoutAsserts, unittest.TestCase):
         self.assertTrue(o["ask"]["newInHead"], "New chat is in the heading row")
         self.near(o["ask"]["newChat"]["top"], o["ask"]["close"]["top"], "New chat sits beside Close")
         self.assertLess(o["ask"]["newChat"]["right"], o["ask"]["close"]["left"], "New chat comes before Close")
-        self.near(o["bar"]["status"]["left"], o["bar"]["box"]["left"], "status line starts at the left")
-        self.assertIn("Opus 5.5 · High reasoning · uses your Claude usage", o["bar"]["statusText"])
-        for f in o["bar"]["fieldLabels"]:
-            self.near(f["label"]["left"], f["select"]["left"], "dropdown label sits directly above its dropdown")
-            self.assertLessEqual(f["label"]["bottom"], f["select"]["top"] + TOL)
+        self.near(o["status"]["box"]["left"], inbox["left"], "the status line starts at the column's left edge")
+        self.assertGreaterEqual(o["status"]["box"]["top"], o["ask"]["textarea"]["bottom"], "and sits under the typing box")
+        self.assertEqual(o["status"]["text"], "Uses your Claude usage", "what it says until the page names the model")
 
     # ---- 375px and 360px: stacked, full width, 44px, no sideways scroll
     def test_phone_stacks_controls_full_width_with_44px_targets(self):
@@ -603,14 +591,10 @@ class BrowserLayout(LayoutAsserts, unittest.TestCase):
             self.assertEqual(t["controls"]["kids"][-1]["name"], "Reload", "Reload is at the bottom")
             for k in o["starters"]["kids"]:
                 self.assertIn(k["align"], ("left", "start"), "starter text stays left inside the full-width button")
-            kids = {k["name"].split("Opus")[0].split("Low")[0]: k["rect"] for k in o["bar"]["kids"]}
-            bar = o["bar"]["box"]
-            self.near(kids["Model"]["top"], kids["Reasoning"]["top"], "Model and Reasoning share a row")
-            self.near(kids["Model"]["left"], bar["left"], "Model on the left")
-            self.near(kids["Reasoning"]["right"], bar["right"], "Reasoning on the right")
-            self.near(o["send"]["right"], bar["right"], "Send ends the typing row")
+            inbox = o["ask"]["inBox"]
+            self.near(o["send"]["right"], inbox["right"], "Send ends the typing row")
             self.assertLess(o["send"]["top"], o["ask"]["textarea"]["bottom"], "Send sits beside the typing box")
-            self.near(o["bar"]["status"]["left"], bar["left"], f"the status line stays left at {w}px")
+            self.near(o["status"]["box"]["left"], inbox["left"], f"the status line stays left at {w}px")
             for target in t["targets"] + o["targets"]:
                 self.assertGreaterEqual(target["height"], 44 - 0.01, f"touch target {target['name']!r} at {w}px")
             self.assertGreaterEqual(t["bubble"]["rect"]["height"], 44, "the bubble is a 44px target")
@@ -628,7 +612,8 @@ class BrowserLayout(LayoutAsserts, unittest.TestCase):
             self.assert_focus_follows_screen(o["tabbables"], f"Ask panel at {w}px")
             names = [x["name"] for x in o["tabbables"]]
             self.assertEqual(names[:2], ["New chat", "Close Ask Claude"])
-            self.assertEqual(names[-3:], ["Send", "Model", "Reasoning"], "Send comes right after the typing box")
+            self.assertEqual([x["tag"] for x in o["tabbables"]][-2:], ["TEXTAREA", "BUTTON"])
+            self.assertEqual(names[-1], "Send", "Send comes right after the typing box, and is the last control")
 
     def test_bubble_sits_at_the_bottom_right_and_the_chat_is_not_under_the_controls(self):
         for w in (1400, 680, 375, 360):
@@ -655,7 +640,7 @@ class BrowserLayout(LayoutAsserts, unittest.TestCase):
             self.assertFalse(o["bubbleShown"])
             self.assertEqual(o["bubbleExpanded"], "false", "the hidden bubble does not claim to be expanded")
             self.assertTrue(o["focusInChat"] and o["focusTag"] == "TEXTAREA", "focus moves to the typing box")
-            self.assertEqual((d["tabFromLast"]["from"], d["tabFromLast"]["to"]), ("Reasoning", "New chat"), "Tab stays inside the window")
+            self.assertEqual((d["tabFromLast"]["from"], d["tabFromLast"]["to"]), ("Send", "New chat"), "Tab stays inside the window")
         for key in (("top", 1400), ("top-dark", 1400)):
             ask = self.r[key]["chat"]["open"]["ask"]
             self.assertEqual((ask["headBg"], ask["headColor"]), ("rgb(15, 30, 61)", "rgb(255, 255, 255)"), "a navy heading row in light and dark")
@@ -673,7 +658,7 @@ class BrowserLayout(LayoutAsserts, unittest.TestCase):
             # Closed, the page changed tab, reopened: the same conversation and the unsent draft are there.
             self.assertEqual(reopened["messages"], 2)
             self.assertEqual(reopened["input"], "draft kept")
-            self.assertEqual(reopened["meta"], "Answered by Opus 5.5", "the Answered by line is kept")
+            self.assertEqual(reopened["meta"], "Answered by Example model", "the Answered by line is kept")
             self.assertEqual(reopened["copy"], "Copy", "Copy is kept")
             # A page control that opened the panel gets the focus back.
             self.assertTrue(d["apiOpen"]["isOpen"])
@@ -710,7 +695,7 @@ class BrowserLayout(LayoutAsserts, unittest.TestCase):
             self.assertEqual(s["slow first answer"]["messages"][0]["body"], thinking + slow_hint)
             first = s["first text"]["messages"][0]
             self.assertEqual((first["body"], first["waiting"]), ("Partial example answer", False), "streamed text replaces the line")
-            self.assertEqual(s["answered"]["messages"][0]["meta"], "Answered by Opus 5.5")
+            self.assertEqual(s["answered"]["messages"][0]["meta"], "Answered by Example model")
             # Ended with no text and no message from the page.
             none = s["ended with no text"]["messages"][1]
             self.assertEqual((none["body"], none["meta"], none["warn"]), ("", "No answer came back. Try again.", True))
@@ -833,7 +818,9 @@ class BrowserLayout(LayoutAsserts, unittest.TestCase):
         self.assertTrue(s["ready"]["startersShown"])
         self.assertFalse(s["busy"]["startersShown"], "starters only while the chat is empty")
         self.assertTrue(s["busy"]["stopShown"] and not s["busy"]["sendShown"])
-        self.assertTrue(s["busy"]["modelDisabled"] and s["busy"]["newDisabled"])
+        self.assertTrue(s["busy"]["newDisabled"])
+        self.assertEqual((s["ready"]["status"], s["status set by the page"]["status"], s["answered"]["status"]),
+                         ("Uses your Claude usage", "Example model, uses your Claude usage", "Example model, uses your Claude usage"))
         self.assertEqual(s["busy"]["status"], "Thinking…")
         self.assertEqual(r["calls"]["stop"], 1)
         self.assertEqual(r["userHtml"], "first question &lt;b&gt;not bold&lt;/b&gt;", "user text is never HTML")
@@ -843,10 +830,6 @@ class BrowserLayout(LayoutAsserts, unittest.TestCase):
         self.assertTrue(s["error"]["reasonError"])
         self.assertTrue(s["stale"]["sendDisabled"])
         self.assertEqual(s["stale"]["reason"], "The last read failed, so the chat is off until Reload reads it again.")
-        self.assertIn("Haiku 5.5 · High reasoning", s["haiku picked"]["status"])
-        self.assertEqual(json.loads(r["stored"]), {"model": "haiku", "effort": "high"})
-        self.assertEqual(r["calls"]["picks"], [{"model": "haiku", "effort": "high"}])
-        self.assertEqual(r["reloadedPick"], {"model": "haiku", "effort": "high"}, "the choice is read back on the next mount")
         self.assertEqual(s["new chat"]["messages"], 0)
         self.assertTrue(s["new chat"]["startersShown"])
         self.assertEqual(r["calls"]["newChat"], 1)
@@ -983,10 +966,7 @@ class BrowserLayout(LayoutAsserts, unittest.TestCase):
                 if snap["splashShown"]:
                     self.assertEqual(snap["liveRegions"], ["status//xbt-muted xbt-count"], f"{key} {snap['label']}")
 
-    def test_model_line_and_controls_at_mid_width(self):
-        # The status line on the left and the pickers on the right of one row.
-        bar = self.r[("top", 1400)]["chat"]["open"]["bar"]
-        self.assertLess(bar["kids"][0]["rect"]["top"], bar["status"]["bottom"], "status and pickers share the row")
+    def test_controls_at_mid_width(self):
         t = self.r[("top", 680)]["top"]
         self.near(t["controls"]["kids"][-1]["rect"]["right"], t["controls"]["box"]["right"], "Reload at the right at 680px")
         self.assertLessEqual(t["viewport"]["scrollWidth"], t["viewport"]["clientWidth"])
@@ -1350,9 +1330,7 @@ class ChatWindow(LayoutAsserts, unittest.TestCase):
     def test_no_chat_text_is_kept_in_the_browser(self):
         for key in CHATS:
             kept = self.s(key)["kept"]
-            self.assertEqual(set(kept["local"]), {"xb.dash.ask.pick"}, f"{key}: only the Model and Reasoning choice")
-            self.assertEqual(json.loads(kept["local"]["xb.dash.ask.pick"]), {"model": "sonnet", "effort": "high"}, key)
-            self.assertEqual((kept["session"], kept["cookie"], kept["state"], kept["databases"]), ({}, "", None, []), key)
+            self.assertEqual((kept["local"], kept["session"], kept["cookie"], kept["state"], kept["databases"]), ({}, {}, "", None, []), key)
 
     def test_the_chat_does_not_print(self):
         for key in CHATS:
