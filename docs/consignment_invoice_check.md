@@ -16,7 +16,7 @@ Status: imported into n8n and inactive (checked 16 Dec 2026, when it was re-impo
    - per item: quantity equal, unit cost before GST within S$0.01 (items match by item code, or by description when the codes do not line up);
    - invoice subtotal against the report total within S$0.05;
    - GST: 9% of the subtotal (within S$0.05) only for a supplier set as GST-registered; no GST otherwise;
-   - invoice date on or after the date of our report email; SGD only;
+   - invoice date on or after the date of our report email (the first one in the thread sent after the month ended, when a corrected file followed); SGD only;
    - the report file is named for this vendor and month, and was emailed after its month ended ([The report file name](#the-report-file-name)).
    A supplier whose prices come from the price list is checked a little differently ([Prices from the price list](#prices-from-the-price-list)). When the invoice lines cannot be read reliably, only the totals are compared and the note says so.
 5. Result:
@@ -34,10 +34,14 @@ Status: imported into n8n and inactive (checked 16 Dec 2026, when it was re-impo
 The name must say which vendor and month the report is for, so a report of another vendor, another month or a month that is still open never passes:
 
 - **As the Hub's Consignment page saves it:** `<Vendor> Sales Report <Mon YYYY>.xlsx`, for example `Example Consignor Sales Report Oct 2026.xlsx`. Keep that name. The vendor must be the supplier's `name`, or its `report_vendor` when that is set. Capitals, underscores and a browser's ` (1)` do not matter.
-- **Named by hand:** exactly one month and year (`Oct 2026` or `October 2026`), and otherwise only words of the supplier's name, `sales` and `report`, for example `Consignor sales Oct 2026.xlsx`. Words that fit another supplier in the settings as well do not count.
+- **Named by hand:** exactly one month and year (`Oct 2026` or `October 2026`), and otherwise only words of the supplier's name, `sales` and `report`, for example `Consignor sales Oct 2026.xlsx`. Words that fit another supplier in the settings as well do not count. Once `Sales Report` comes just before the month, the full name must stand before it: `Consignor Sales Report Oct 2026.xlsx` is refused as another vendor's.
 - **Sent after the month:** the report email must be dated on or after the 1st of the next month, Singapore time.
 
-Anything else gives `CANNOT_CHECK` with the reason in the note. To correct it, send the supplier the right file in a new `<Supplier> Sales Report <Mon YYYY>` email (no `Re:`), and ask them to reply to that one with the invoice: the check reads the latest report in the thread that came before the invoice.
+Anything else gives `CANNOT_CHECK` with the reason in the note. To correct it:
+
+1. Send the supplier the right file in the same email thread, with the subject `<Supplier> Sales Report <Mon YYYY>` (no `Re:`).
+2. Ask them to reply to that email with the same invoice. The check reads the latest report in the thread, and compares the invoice date with our first report email after the month ended, so the invoice needs no new date. Do not ask for a new PDF with the same number: that is a used number, and a `MISMATCH`.
+3. Gmail may start a new thread for the corrected file. The check then sees only the later email, and the result is `MISMATCH` with "The invoice is dated before our sales report was emailed". If that is the only difference in the note, the bill is right: key it by hand. It gets no approval row.
 
 It never writes AutoCount (the approval row only waits for a person's tick), never sends an email itself, never marks email read, deletes or trashes it or removes another label, never touches our own sales report email or a colleague's forward, never deletes a Drive file and never stores the sales report.
 
@@ -50,7 +54,7 @@ The Drive file properties of the stored files are the record (no extra table):
 - Filed before with `CANNOT_CHECK`, and readable now: a new check note only.
 - A different PDF with an invoice number already filed for the supplier (any month): filed as `(2)`, `(3)`... and the result is `MISMATCH` with "This invoice number was already filed for this supplier with a different PDF".
   This holds for every supplier, also when the second PDF was first `CANNOT_CHECK` and is checked again, or when its first run stopped halfway.
-- **One `MATCH` per supplier and month:** when another invoice number of the supplier was already filed as `MATCH` for the same sales month, the result is `MISMATCH` with "Another invoice of this supplier (<number>) was already filed as MATCH for this sales month", because each `MATCH` covers the whole month's report. Do not key the second one. Ask the supplier which invoice counts. If it is the second one, key it by hand and do not approve the first one's row (or undo its posting).
+- **One `MATCH` per supplier and month:** when another invoice number of the supplier was already filed as `MATCH` for the same sales month, the result is `MISMATCH` with "Another invoice of this supplier (<number>) was already filed as MATCH for this sales month", because each `MATCH` covers the whole month's report. When the second bill differs in something else, or cannot be checked, the note and the email say this too. Do not key the second one. Ask the supplier which invoice counts. If it is the second one, key it by hand and do not approve the first one's row (or undo its posting).
 - For a supplier on the price list, a filed `MISMATCH` or `CANNOT_CHECK` is checked again when the list changed since ([Correct a price and check again](#correct-a-price-and-check-again)).
 - A note-only email is noted once per Gmail message; running it again asks for its notice again, as above.
 
@@ -221,7 +225,7 @@ Built, not live yet. Nothing here switches the check itself on: it stays inactiv
 | --- | --- | --- | --- |
 | P1 | Purchasing | Create the `Consignment Price List` Sheet with the layout above. Fill in the first month's prices, equal to the Purchase Consignment prices. | Edit or remove rows. |
 | P2 | Agent | Back up the live inactive workflow, then update it from the merged export. Keep every live setting and credential. Bind the Google Drive credential on `Read Price List Details` and `Read Price List` too: the account must be able to open the Sheet. | Restore the backup. |
-| P3 | Agent | In `Supplier Settings`, set `price_list_file_id`. In the supplier's row, add `"price_source": "price_list"` and take out `report_columns`, unless its report has other headers. | Take `price_source` out again and put the old `report_columns` back: the check then reads the report's cost column as before. |
+| P3 | Agent | In `Supplier Settings`, set `price_list_file_id`. In the supplier's row, add `"price_source": "price_list"` and take out `report_columns`, unless its report has other headers. If the vendor's full name in AutoCount (the Hub puts it in the file name) is not the supplier row's `name`, also add `"report_vendor": "<full name>"`: without it every report from the Hub gives `CANNOT_CHECK`. | Take `price_source` out again (and `report_vendor`, if you added it) and put the old `report_columns` back: the check then reads the report's cost column as before. |
 | P4 | Agent | Read back and compare: the workflow is inactive, and only the merged change and these settings differ. | - |
 | P5 | Agent | At step B-L4, the manual run is on a thread whose report is the Hub's vendor export. | - |
 
