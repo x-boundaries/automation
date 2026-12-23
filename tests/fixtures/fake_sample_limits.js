@@ -43,6 +43,7 @@
     schema(t.inputSchema, at + " (" + t.name + ").inputSchema");
   }
   function request(turns, opts, limits) {
+    if (typeof turns === "string") turns = turns ? [{ role: "user", content: turns }] : [];      // a plain prompt is one user turn
     if (!Array.isArray(turns) || !turns.length) refuse("input is empty");
     turns.forEach(function (t, i) {
       if (!t || (t.role !== "user" && t.role !== "assistant")) refuse("turn " + i + " has another role");

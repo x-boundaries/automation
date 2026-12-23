@@ -33,11 +33,15 @@
   var SNAPSHOT_MAX_BYTES = { tools: 40 * 1024, snapshot: 150 * 1024 };
   var SNAPSHOT_LEVELS = 4;               // view snapshot detail levels: 0 = full ... 3 = smallest
 
-  // The one model every question uses (owner, 23 Dec 2026, INT-AUT292-013: the newest Opus at High, no choice
-  // on the page). When a newer Opus ships, change this line only. Where the viewer's plan cannot use it, Claude's
-  // most capable model (tier) answers and the line under the answer says so.
-  var MODEL = { label: "Opus 5.6", id: "claude-opus-5-6", tier: "complex", effort: "high" };
-  var TIER_NAME = { quick: "Quick", "default": "Balanced", complex: "Most capable" };
+  // Which model answers (owner, 23 Dec 2026, INT-AUT292-013 and 014): always the newest Opus at High, found by the
+  // page itself, and the page names the model that really answered. Claude has no "newest Opus" setting, so MODEL.id
+  // is only the starting point: after the first answer of the day the page tries the next likely names (lookForNewer).
+  // Moving MODEL.id up is optional; it saves a new browser its first question on an older Opus.
+  var MODEL = { id: "claude-opus-5-6", tier: "complex", effort: "high" };
+  var NEXT_MINORS = 4;                   // versions looked ahead, besides the next major one: names do get skipped
+  var MODEL_KEY = "xb_ask_model";        // browser storage: { id: the newest Opus that answered here, day: the last day of tries }
+  var TRY_PROMPT = "Reply with only: ok";
+  var TIER_NAME = { quick: "Claude's quick model", "default": "Claude's everyday model", complex: "Claude's most capable model" };
 
   function fail(code, detail) {
     var e = new Error(code + (detail ? ": " + detail : ""));
@@ -57,16 +61,32 @@
   }
 
   // ---- Models
-  var MODEL_NAME = MODEL.label + ", " + MODEL.effort.charAt(0).toUpperCase() + MODEL.effort.slice(1) + " reasoning";
-  function statusLine(snapshotMode) {
-    return MODEL_NAME + ", uses your Claude usage" + (snapshotMode ? ", snapshot mode (tools not available here)" : "");
+  function version(id) {
+    var m = /^claude-opus-(\d{1,2})(?:-(\d{1,2}))?$/.exec(str(id));
+    return m ? { major: +m[1], minor: +(m[2] || 0) } : null;
   }
-  // Which model answered: the named model, or (modelApplied absent) the fallback tier the plan allowed.
-  function answeredBy(res) {
-    var applied = res && res.modelTierApplied;
-    if (res && res.modelApplied === MODEL.id) return { text: "Answered by " + MODEL_NAME + ".", warn: false };
-    var tn = TIER_NAME[applied] ? "the " + TIER_NAME[applied] + " tier" : "a fallback tier";
-    return { text: MODEL.label + " was not available for this answer (not on your plan, unavailable or busy), so " + tn + " answered instead.", warn: true };
+  function modelName(id) { var v = version(id); return "Opus " + v.major + (v.minor ? "." + v.minor : ""); }
+  function isNewer(id, than) {
+    var a = version(id), b = version(than);
+    return !!a && (a.major > b.major || (a.major === b.major && a.minor > b.minor));
+  }
+  // The names an Opus after this one is likely to have, newest first.
+  function nextModels(id) {
+    var v = version(id), out = ["claude-opus-" + (v.major + 1)];
+    for (var n = NEXT_MINORS; n > 0; n--) out.push("claude-opus-" + v.major + "-" + (v.minor + n));
+    return out;
+  }
+  var HIGH = " \u00b7 " + MODEL.effort.charAt(0).toUpperCase() + MODEL.effort.slice(1);
+  function statusLine(name, snapshotMode) {
+    return name + ", uses your Claude usage" + (snapshotMode ? ", snapshot mode (tools not available here)" : "");
+  }
+  // Which model answered. Claude names it (modelApplied) only when it is the one asked for; otherwise its own
+  // choice for the tier answered, and no name is given, so none is shown.
+  function answeredBy(res, asked) {
+    if (res && res.modelApplied === asked) return { name: modelName(asked) + HIGH, text: "Answered by " + modelName(asked) + HIGH + ".", warn: false };
+    var tier = TIER_NAME[res && res.modelTierApplied] || "Another Claude model";
+    return { name: tier + " (name not given)", warn: true,
+      text: tier + " answered, and Claude did not say which one. " + modelName(asked) + " was not available (not on your plan, unavailable or busy)." };
   }
 
   // ---- Errors from the sample call -> what the viewer reads.
@@ -677,7 +697,46 @@
   function createAsk(cfg) {
     if (!cfg || typeof cfg.sample !== "function") throw fail("config", "no sample function");
     if (!cfg.views || !cfg.views.length) throw fail("config", "no views");
-    var S = { history: [], questions: [], ledger: newLedger(), lim: null, limTried: false, noTools: false, gen: 0 };
+    var S = { history: [], questions: [], ledger: newLedger(), lim: null, limTried: false, noTools: false, gen: 0, lastName: "", model: {} };
+    // ---- The newest Opus. Kept in the browser, so every page load starts from it; in this session only where storage is blocked.
+    function storage() {
+      if (cfg.storage !== undefined) return cfg.storage;
+      try { return localStorage; } catch (e) { return null; }
+    }
+    function recall() {
+      var m = null;
+      try { m = JSON.parse(storage().getItem(MODEL_KEY)); } catch (e) { /* no storage, or not ours */ }
+      m = m && typeof m === "object" ? m : S.model;
+      // Never older than the page's own starting point, and never a name that is not an Opus.
+      return { id: m.id === MODEL.id || isNewer(m.id, MODEL.id) ? m.id : "", day: str(m.day) };
+    }
+    function keep(id, day) {
+      S.model = { id: id, day: day };
+      try { storage().setItem(MODEL_KEY, JSON.stringify(S.model)); } catch (e) { /* this session only */ }
+    }
+    // After an answer: remember the model that gave it, or forget one that no longer answers.
+    function learn(asked, answered) {
+      var m = recall();
+      if (!answered && m.id === asked) keep("", m.day);
+      else if (answered && (!m.id || isNewer(asked, m.id))) keep(asked, m.day);
+    }
+    // At most once a day per browser, and only after a question was answered: ask the next likely names for one word,
+    // one at a time. A name that does not exist is answered by the quick tier, so a miss is cheap. The first name that
+    // answers is used from the next question on. A refusal ends the tries for the day (a name on hold only skips it).
+    async function lookForNewer() {
+      var m = recall();
+      if (m.day === today()) return;
+      keep(m.id, today());
+      var names = nextModels(m.id || MODEL.id);
+      for (var i = 0; i < names.length; i++) {
+        try {
+          var r = await cfg.sample(TRY_PROMPT, { model: names[i], modelTier: "quick", effort: "low", cache: false });
+          if (r && r.modelApplied === names[i]) { learn(names[i], true); return; }
+        } catch (e) {
+          if (!e || e.code !== "sampling_disabled") return;
+        }
+      }
+    }
     async function limits() {
       if (!S.limTried && typeof cfg.sample.limits === "function") {
         S.limTried = true;
@@ -714,6 +773,7 @@
         }
       }
       if (!retried) S.questions.push(q);
+      var asked = recall().id || MODEL.id;
       try {
         var lim = await limits();
         var useTools = !!(lim && lim.tools) && !S.noTools;
@@ -726,13 +786,16 @@
         if (snap) ledgerAdd(S.ledger, snap.views);          // not detail_level: it is not a figure of the data
         if (cfg.viewNow) ledgerAdd(S.ledger, cfg.viewNow());
         var opts = Object.assign({ signal: o.signal, cache: false, onText: function (ev) { if (gen === S.gen && o.onText) o.onText(str(ev && ev.text)); } },
-          { model: MODEL.id, modelTier: MODEL.tier, effort: MODEL.effort });
+          { model: asked, modelTier: MODEL.tier, effort: MODEL.effort });
         if (tools) opts.tools = tools;
         var res = await cfg.sample(built.turns, opts);
         if (gen !== S.gen) return { text: "", meta: "", stale: true };
         var text = str(res && res.text);
         var check = checkAnswer(text, checkCtx());
-        var who = answeredBy(res), cm = checkMeta(check);
+        var who = answeredBy(res, asked), cm = checkMeta(check);
+        S.lastName = who.name;
+        learn(asked, !who.warn);
+        lookForNewer();                                     // not awaited: the answer never waits for it
         S.history.push({ role: "user", content: q }, { role: "assistant", content: text });
         return {
           text: text, check: check, snapshotMode: !useTools, blocked: false,
@@ -746,7 +809,9 @@
         var er = describeError(e, cfg.makeRef);
         if (e && (e.code === "invalid_request" || e.code === "tools_unavailable")) logRefusal(e, q);
         // Tools refused by the host: answer the same question once more, in snapshot mode.
-        if (er.noTools && useTools && !retried) { S.noTools = true; return send(question, o, true); }
+        if (er.noTools && useTools) { S.noTools = true; return send(question, o, true); }
+        // A newer Opus this viewer may not use any more: ask the page's own starting model, once.
+        if (e && e.code === "sampling_disabled" && asked !== MODEL.id && !e.text) { learn(asked, false); return send(question, o, true); }
         var partial = er.keep && e && typeof e.text === "string" ? e.text : "";
         // An interrupted answer is checked too: its figures reach the viewer like a whole answer's.
         var pc = partial ? checkAnswer(partial, checkCtx()) : null;
@@ -756,14 +821,18 @@
     }
     return {
       send: send, clear: clear, limits: limits,
-      status: function () { return statusLine(S.limTried && (!(S.lim && S.lim.tools) || S.noTools)); },
+      // The model that gave the last answer; before one, the last to answer in this browser. Never a name that has not answered.
+      status: function () {
+        var id = recall().id;
+        return statusLine(S.lastName || (id ? modelName(id) : "Newest Opus") + HIGH, S.limTried && (!(S.lim && S.lim.tools) || S.noTools));
+      },
       ledger: function () { return S.ledger; }
     };
   }
 
   return {
     RESULT_MAX_BYTES: RESULT_MAX_BYTES, HISTORY_MAX_BYTES: HISTORY_MAX_BYTES, PROMPT_MAX_BYTES: PROMPT_MAX_BYTES,
-    MODEL: MODEL, answeredBy: answeredBy, describeError: describeError,
+    MODEL: MODEL, modelName: modelName, nextModels: nextModels, answeredBy: answeredBy, describeError: describeError,
     checkToolDef: checkToolDef, wrapTool: wrapTool, viewToolDef: viewToolDef, buildTools: buildTools, fitResult: fitResult, periodOf: periodOf,
     snapshotAll: snapshotAll, fitSnapshot: fitSnapshot,
     parseRulesDoc: parseRulesDoc, buildRules: buildRules, lintRules: lintRules, buildTurns: buildTurns,
