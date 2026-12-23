@@ -428,6 +428,30 @@ class MissedMatchEmailTests(unittest.TestCase):
         self.assertIs(result["sub"]["checked"]["valid"], True, result["sub"])
         self.assertEqual(result["sub"]["subject"], "[XB alert] Member sync: missed matches still open (Monday reminder)")
 
+    def test_a_number_one_slip_away_has_its_own_wording_and_never_offers_link(self):
+        near = "memberno_one_slip_away"
+        events = [mm_event(cases=[mm_case(1, code=near)]), mm_event(cases=[mm_case(1, code=near), mm_case(2, code=near)]),
+                  mm_event(cases=[mm_case(1), mm_case(2, code=near)]), mm_event("monday", [mm_case(1, code=near)])]
+        one, two, mixed, monday = self.run_cases(events)
+        for result in (one, two, mixed, monday):
+            self.assertIs(result["sub"]["checked"]["valid"], True, result["sub"])
+            self.assertEqual(result["sub"]["render_code"], "")
+        report = one["out"][0]["json"]["report"]
+        self.assertEqual(report["title"], "Member sync: almost the same mobile number, not linked")
+        self.assertEqual(report["headline"], "A new AutoCount member has almost the same mobile number as a sign-up (one digit wrong, or two digits "
+                                             "swapped). No second member is made while this is open.")
+        reply = "Same person: correct the number in AutoCount and they link by themselves. If not: NOT SAME " + mm_case(1)["case_ref"]
+        self.assertEqual(report["sections"][0]["rows"][0]["cells"][3], reply)
+        self.assertEqual(report["next"], "Correct the wrong number, or reply NOT SAME with the code, or forward this email to Claude.")
+        self.assertNotIn("LINK ", "".join(one["out"][0]["json"]["lines"]))
+        self.assertTrue(two["out"][0]["json"]["report"]["headline"].startswith("2 new AutoCount members have almost the same"))
+        mixed_report = mixed["out"][0]["json"]["report"]
+        self.assertEqual(mixed_report["title"], "Member sync: same mobile number, not linked")
+        self.assertEqual(mixed_report["headline"], "The sync found 2 sign-ups with the same or almost the same mobile number as an AutoCount member "
+                                                   "but did not link them.")
+        self.assertEqual([row["cells"][3].startswith("LINK ") for row in mixed_report["sections"][0]["rows"]], [True, False])
+        self.assertIn("the same or almost the same mobile number", monday["out"][0]["json"]["report"]["headline"])
+
     def test_the_runbook_section_the_email_names_exists(self):
         runbook = RUNBOOK.read_text(encoding="utf-8")
         for heading in ("### Missed matches", "### Linking a skipped pair"):

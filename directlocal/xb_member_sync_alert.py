@@ -438,7 +438,7 @@ MISSED_KINDS = ("new", "monday")
 # One case as ``xb_member_sync.py missed-matches`` prints it, and as the event carries it.
 MISSED_CASE_KEYS = ("case_ref", "member_ref", "customer_masked", "member_no_masked", "code", "signed_up_day",
                     "member_created_day", "names_match", "found_day")
-MISSED_CODES = ("memberno_exists_outside_window", "created_time_missing", "memberno_conflict")
+MISSED_CODES = ("memberno_exists_outside_window", "created_time_missing", "memberno_conflict", "memberno_one_slip_away")
 MISSED_CASES_MAX = 10  # cases per email; the rest are counted (``more``) and go out at the next run
 MISSED_ANNOUNCED_MAX = 5000
 REF_RE = {"case_ref": re.compile(r"^c-[0-9a-f]{20}$"), "member_ref": re.compile(r"^m-[0-9a-f]{20}$")}

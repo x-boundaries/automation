@@ -4164,6 +4164,7 @@ IMMEDIATE = {"immediate_create_enabled": True}
 # change a run while the immediate path is off).
 NEW_KEYS_OFF = {"immediate_create_enabled": False, "immediate_create_window_local": "all_day", "max_creates_per_hour": 6,
                 "max_creates_per_day": 144, "probe_wake_enabled": False, "probe_max_wakes_per_day": 60}
+LINK_KEYS_OFF = {"older_member_link_enabled": False, "near_number_check_enabled": False}  # #268 rows 53 and 23
 NEW_KEYS_OFF_ODD = {"immediate_create_enabled": False, "immediate_create_window_local": "23:00-01:00", "max_creates_per_hour": 1,
                     "max_creates_per_day": 1, "probe_wake_enabled": True, "probe_max_wakes_per_day": 1}
 # The defaults-off golden trace: ``defaults_off_trace(sync)`` run on the
@@ -4379,6 +4380,7 @@ class DefaultsOffEquivalenceTests(unittest.TestCase):
 
     def test_new_keys_written_out_at_their_defaults(self):
         self.assert_matches_golden(NEW_KEYS_OFF)
+        self.assert_matches_golden(LINK_KEYS_OFF)
 
     def test_other_values_change_nothing_while_the_immediate_path_is_off(self):
         self.assert_matches_golden(NEW_KEYS_OFF_ODD)
@@ -11565,7 +11567,7 @@ class LinkPairTests(SyncTestCase):
         self.assertEqual(result, {
             "status": "ok", "mode": "dry_run", "result": "would_link", "customer_ref": self.cref, "member_ref": self.mref,
             "customer_masked": "***020", "member_no_masked": "*******" + sg(20)[-3:], "skip_codes": ["memberno_exists_outside_window"],
-            "signed_up_day": "2026-10-21", "member_created_day": "2026-10-23", "names_match": True})
+            "signed_up_day": "2026-10-21", "member_created_day": "2026-10-23", "names_match": True, "older_member_doubt": "switch_off"})
         self.assertEqual(self.links(), {})
         self.assert_no_pii(result)
         self.assertNotIn("gid://", json.dumps(result))
@@ -11848,6 +11850,611 @@ class LinkUndoTests(SyncTestCase):
         self.assertEqual(self.code(self.reader_links), "link_undos_version_unknown")
         path.write_bytes(good)
         self.ledger = sync.SyncLedger(self.temp, clock=lambda: self.now, check_custody=False)
+
+
+class OlderMemberTestCase(SyncTestCase):
+    """#268 row 53: a world with the older-member link on, the member core's ledger readable and the
+    undo mark set. Members are keyed 900 days before the sign-up unless a test says otherwise."""
+
+    CLAIMS: tuple = ()
+    VOIDED: tuple = ()
+    UNDO_READY = True
+
+    def setUp(self):
+        super().setUp()
+        self.core = Path(tempfile.mkdtemp(prefix="xb-member-core-"))
+        self.addCleanup(shutil.rmtree, self.core, True)
+        make_member_core_ledger(self.core, claims=self.CLAIMS, voided=self.VOIDED)
+        for name, stand_in in (("verify_private_state", lambda root: None), ("validate_state_root", Path)):
+            patcher = mock.patch.object(sync.dl, name, stand_in)  # the temp folder is not a private state root
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        if self.UNDO_READY:
+            self.ledger.mark_undo_readers_ready()
+
+    def settings(self, **overrides) -> dict:
+        return {"older_member_link_enabled": True, "member_core_state_root": str(self.core), "max_shopify_customers_per_run": 100, **overrides}
+
+    def engine(self, **overrides) -> sync.SyncEngine:
+        return super().engine(**self.settings(**overrides))
+
+    def member(self, member_no: str, name: str | None = "ALPHA TESTER", phone: str | None = None, *, at="old", log=False, **fields) -> None:
+        values = {"member_type": "MEMBER", "is_active": "T", "no_shopify": False, "expiry_date": "2027-12-31", "dob": "1990-05-17", **fields}
+        self.ac2.add(sync.Ac2Member(member_no, name, phone, created_at=T0 - timedelta(days=900) if at == "old" else at, **values), log=log)
+
+    def sign_up(self, n: int, **fields) -> None:
+        self.shopify.add(replace(customer(n, **{"birthday": "5", "email": em(n), **fields}), created_at=T0))
+
+    def refs(self, n: int, member_no: str | None = None) -> dict[str, str]:
+        return {"customer_ref": self.ledger.ref("c", gid(n)), "member_ref": self.ledger.ref("m", sync.member_no_key(member_no or sg(n)))}
+
+    def doubts(self, result: dict) -> dict[str, str]:
+        prefix = "older_member_doubt_"
+        return {entry["ref"]: entry["code"][len(prefix):] for entry in result["refs"] if entry["code"].startswith(prefix)}
+
+    def pending(self, n: int) -> tuple | None:
+        row = self.ledger.conn.execute("SELECT state, code FROM shopify_pending WHERE customer_gid = ?", (gid(n),)).fetchone()
+        return None if row is None else tuple(row)
+
+    def case_code(self, n: int) -> str | None:
+        conn = self.ledger._missed_matches(create=False)
+        row = conn.execute("SELECT code FROM cases WHERE customer_gid = ?", (gid(n),)).fetchone() if conn is not None else None
+        return None if row is None else row[0]
+
+    def claims(self) -> sync.ClaimLinks:
+        return sync.read_claim_links(self.core, make_config())
+
+    def pair(self, n: int, *, apply=False, **settings) -> dict:
+        return sync.link_pair(self.ledger, make_config(**self.settings(**settings)), shopify=self.shopify, ac2=self.ac2, claims=self.claims(),
+                              **self.refs(n), apply=apply)
+
+    def undo(self, n: int, *, apply=False) -> dict:
+        return sync.undo_link_pair(self.ledger, claims=self.claims(), **self.refs(n), apply=apply)
+
+    def code(self, call) -> str:
+        with self.assertRaises(dl.DirectLocalError) as caught:
+            call()
+        return caught.exception.code
+
+    def open_write(self, *, customer_gid=None, member_no="OTHER", state="UNCERTAIN", direction="ac2_to_shopify", write_id="w-open") -> None:
+        with self.ledger.tx() as conn:
+            conn.execute("INSERT INTO writes(write_id, direction, customer_gid, member_no, member_no_key, state, code, created_at, updated_at) "
+                         "VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)", (write_id, direction, customer_gid, member_no, sync.member_no_key(member_no), state,
+                                                                    dl.ts(self.now), dl.ts(self.now)))
+
+
+class OlderMemberRuleTests(OlderMemberTestCase):
+    """#268 row 53 (owner INT-AUT268-026 and -028, 23 Dec 2026): a sign-up whose mobile is exactly that
+    of one older AutoCount member links by itself when the email is the same (or AutoCount has none) and
+    the names partly match. Any doubt is today's path: skipped, a case for the owner, never a link."""
+
+    def test_an_older_member_with_the_same_mobile_and_name_links_with_no_alert_and_no_case(self):
+        self.member(sg(1))
+        self.sign_up(1)
+        result = self.run_sync("shopify_to_ac2")
+        row = self.ledger.link_for_gid(gid(1))
+        self.assertEqual((row["member_no"], row["origin"], row["code"]), (sg(1), "matched", "older_member_phone_and_name"))
+        self.assertEqual((result["alerts"], result["counts"]["older_member_phone_and_name"], self.pending(1)),
+                         ([], 1, ("DONE", "older_member_phone_and_name")))
+        self.assertEqual((self.case_code(1), self.ac2.creates, self.shopify.created, result["writes"]), (None, [], [], 0))
+        self.assert_no_pii(result)
+
+    def test_every_check_of_the_rule(self):
+        """One row per check: (what, the AutoCount records, the sign-up, the doubt or None for a link)."""
+
+        foreign = FOREIGN_DIGITS
+        rows = (
+            # names
+            ("words in another order", [dict(name="TESTER ALPHA MARY")], {}, None),
+            ("sign-up month unknown", [{}], dict(birthday=None), None),
+            ("member month unknown", [dict(dob=None)], {}, None),
+            ("a placeholder birth date is no month", [dict(dob="1753-01-01")], {}, None),
+            ("first name only, same month", [{}], dict(first="Alpha", last=None), None),
+            ("first name only, member month unknown", [dict(dob=None)], dict(first="Alpha", last=None), "one_word"),
+            ("first name only, sign-up month unknown", [{}], dict(first="Alpha", last=None, birthday=None), "one_word"),
+            ("first name only, a placeholder birth date", [dict(dob="1753-01-01")], dict(first="Alpha", last=None, birthday="1"), "one_word"),
+            ("the member has one word, same month", [dict(name="ALPHA")], {}, None),
+            ("an initial is not a word of the name", [{}], dict(first="Alpha", last="T"), "name"),
+            ("one letter only", [dict(name="A TESTER")], dict(first="A", last=None), "one_word"),
+            ("initials only, both sides", [dict(name="A T")], dict(first="A", last="T"), "one_word"),
+            ("sign-up name blank", [{}], dict(first=None, last=None), "name"),
+            ("member name blank", [dict(name=None)], {}, "name"),
+            ("another name", [dict(name="BRAVO OTHER")], {}, "name"),
+            ("family: same surname, other given name", [dict(name="BRAVO TESTER")], {}, "name"),
+            ("a name written without spaces, identical", [dict(name="\u738b\u5c0f\u660e")], dict(first="\u738b\u5c0f\u660e", last=None), None),
+            # birthday month
+            ("another birthday month", [dict(dob="1990-06-17")], {}, "birthday_month"),
+            # email (owner: same email; INT-AUT268-028: or AutoCount has none)
+            ("same email, any case", [dict(email="same")], {}, None),
+            ("same email makes one word enough without a month", [dict(email="same", dob=None)], dict(first="Alpha", last=None), None),
+            ("same email, another birthday month", [dict(email="same", dob="1990-06-17")], {}, "birthday_month"),
+            ("another email", [dict(email="other@example.com")], {}, "other_email"),
+            ("AutoCount has an email, the sign-up has none", [dict(email="other@example.com")], dict(email=None), "other_email"),
+            ("two addresses in AutoCount, one the same", [dict(email="two")], {}, "other_email"),
+            ("AutoCount's email box holds no email", [dict(email="nil")], {}, None),
+            ("no email on either side", [{}], dict(email=None), None),
+            # numbers
+            ("the 8-digit member number", [dict(no="local")], {}, None),
+            ("a member number typed with a plus and a gap", [dict(no="plus gap")], dict(first="Alpha", last=None), None),
+            ("a foreign number", [dict(no=foreign)], dict(phone=plus(foreign)), None),
+            ("the member's own mobile is this number", [dict(phone="local")], {}, None),
+            ("the member's own mobile is another number", [dict(phone=sg(99))], {}, "other_phone"),
+            ("the member's own mobile is not one number", [dict(phone="see remarks")], {}, "other_phone"),
+            ("a second record on the mobile", [{}, dict(no="family", name="BRAVO TESTER", phone="local")], {}, "second_member"),
+            ("a second record with the number in its member number", [{}, dict(no="family", name="BRAVO TESTER")], {}, "second_member"),
+            # the member's status
+            ("no created time", [dict(at=None)], {}, None),
+            ("an expired MEMBER", [dict(expiry_date="2025-01-01")], {}, None),
+            ("a GUEST", [dict(member_type="GUEST", expiry_date=None)], {}, None),
+            ("TREKKERS", [dict(member_type="TREKKERS")], {}, "type_or_inactive"),
+            ("no type read", [dict(member_type=None)], {}, "type_or_inactive"),
+            ("inactive", [dict(is_active="F")], {}, "type_or_inactive"),
+        )
+        for n, (_, records, fields, _) in enumerate(rows, start=1):
+            for record in records:
+                record = dict(record)
+                number = {"local": local(n), "plus gap": f"+65 {local(n)[:4]} {local(n)[4:]}", "family": sg(n) + "BRAVO"}.get(record.pop("no", sg(n)), None)
+                number = number or (foreign if "phone" in fields and fields["phone"] == plus(foreign) else sg(n))
+                phone, email = record.pop("phone", None), record.pop("email", None)
+                self.member(number, record.pop("name", "ALPHA TESTER"), local(n) if phone == "local" else phone,
+                            email_address={"same": em(n).upper(), "two": em(n) + "; other@example.com"}.get(email, email), **record)
+            self.sign_up(n, **fields)
+        result = self.run_sync("shopify_to_ac2")
+        doubts = self.doubts(result)
+        for n, (what, _, _, doubt) in enumerate(rows, start=1):
+            with self.subTest(what=what):
+                self.assertEqual(doubts.get(self.ledger.ref("c", gid(n))), doubt)
+                self.assertEqual(gid(n) in self.links(), doubt is None)
+                self.assertEqual(self.pending(n)[0], "DONE" if doubt is None else "SKIPPED")
+                self.assertEqual(self.case_code(n) is None, doubt is None)  # a doubt always reaches the owner
+        self.assertEqual((self.ac2.creates, self.shopify.created), ([], []))
+        self.assert_no_pii(result)
+        self.assertNotIn("Alpha", json.dumps(result))
+        self.assertNotIn("example.com", json.dumps(result))
+
+    def test_both_number_forms_stay_a_conflict_for_the_owner(self):
+        self.member(sg(2))
+        self.member(local(2))
+        self.sign_up(2)
+        result = self.run_sync("shopify_to_ac2")
+        self.assertEqual((self.links(), result["alerts"], self.case_code(2)), ({}, ["memberno_conflict"], "memberno_conflict"))
+
+    def test_a_member_linked_to_someone_else_is_an_alert_not_a_hidden_case(self):
+        self.member(sg(3))
+        with self.ledger.tx() as conn:
+            self.ledger.add_link(conn, gid(50), sg(3), "matched", "initial_link_member_no")
+        self.sign_up(3)
+        result = self.run_sync("shopify_to_ac2")
+        self.assertEqual((result["alerts"], self.pending(3)), (["member_linked_to_other_customer"], ("SKIPPED", "member_linked_to_other_customer")))
+        self.assertEqual((self.case_code(3), gid(3) in self.links()), (None, False))
+
+    def test_a_member_inside_the_window_still_links_by_time_whatever_the_name(self):
+        self.member(sg(4), "SOMEONE ELSE", at=T0 + timedelta(hours=2), email_address="other@example.com")
+        self.sign_up(4)
+        self.run_sync("shopify_to_ac2")
+        self.assertEqual(self.ledger.link_for_gid(gid(4))["code"], "memberno_and_created_time_match")
+
+    def test_the_owners_email_says_the_names_partly_match_for_one_equal_word(self):
+        self.member(sg(5), dob=None)
+        self.sign_up(5, first="Alpha", last=None)
+        self.run_sync("shopify_to_ac2")
+        self.assertIs(sync.missed_matches_report(self.temp, make_config())["open"][0]["names_match"], True)
+
+
+class OlderMemberStateTests(OlderMemberTestCase):
+    """The states either side may already be in: the member core's claims, undone and voided links,
+    the owner's NOT SAME, writes that may still land."""
+
+    CLAIMS = ((gid(1), sg(1)), (gid(51), sg(2)), (gid(3), sg(53)))
+    VOIDED = ((gid(4), sg(4)),)
+
+    def test_every_state_that_is_a_doubt(self):
+        for n in range(1, 10):
+            self.member(sg(n))
+        with self.ledger.tx() as conn:
+            self.ledger.add_link(conn, gid(5), sg(5), "matched", sync.LINK_PAIR_CODE)
+        self.undo(5, apply=True)  # undone by hand; the same person then signs up as another customer
+        self.shopify.add(replace(customer(65, birthday="5", phone=plus(sg(5))), created_at=T0))
+        self.open_write(member_no=sg(6), write_id="w-6")
+        self.open_write(customer_gid=gid(7), direction="shopify_to_ac2", write_id="w-7")
+        self.ledger.record_missed_match(gid(8), sg(8), "memberno_exists_outside_window", signed_up=T0, member_created=None, names_match=True)
+        self.ledger.dismiss_missed_match(self.ledger.ref("c", gid(8)), apply=True)
+        for n in (1, 2, 3, 4, 6, 7, 8, 9):
+            self.sign_up(n)
+        with mock.patch.object(sync.SyncEngine, "_resolve_uncertain"):  # the open writes stay open in this run
+            result = self.run_sync("shopify_to_ac2")
+        doubts = self.doubts(result)
+        for n, doubt in ((1, None), (2, "claim_linked"), (3, "claim_linked"), (4, "unlinked_by_staff"), (65, "undone"), (6, "open_write"),
+                         (7, "open_write"), (8, "dismissed"), (9, None)):
+            with self.subTest(n=n):
+                self.assertEqual(doubts.get(self.ledger.ref("c", gid(n))), doubt)
+                self.assertEqual(gid(n) in self.links(), doubt is None)
+                self.assertEqual(self.pending(n)[0], "DONE" if doubt is None else "SKIPPED")
+        self.assertEqual(self.ac2.creates, [])
+        report = sync.missed_matches_report(self.temp, make_config())
+        self.assertNotIn(self.ledger.ref("c", gid(8)), [case["case_ref"] for case in report["open"]])  # NOT SAME: never asked again
+        self.assertIn(self.ledger.ref("c", gid(65)), [case["case_ref"] for case in report["open"]])
+
+    def test_a_voided_import_link_is_a_doubt(self):
+        self.ledger.mark_readers_ready()
+        self.member(sg(9))
+        with self.ledger.tx() as conn:
+            conn.execute("INSERT INTO lv.link_voids(void_id, customer_gid, member_no, member_no_key, link_origin, link_code, link_source, "
+                         "customer_read, created_at) VALUES ('v-1', ?, ?, ?, 'created_in_shopify', 'bf2_created', 'links', 'not_found', ?)",
+                         (gid(59), sg(9), sync.member_no_key(sg(9)), dl.ts(T0)))
+        self.sign_up(9)
+        result = self.run_sync("shopify_to_ac2")
+        self.assertEqual((list(self.doubts(result).values()), self.links(), self.case_code(9)), (["voided"], {}, "memberno_exists_outside_window"))
+
+    def test_a_member_core_ledger_that_cannot_be_read_is_a_doubt_never_a_stopped_run(self):
+        (self.core / sync.MEMBER_CORE_LEDGER_FILE).write_bytes(b"not a database" * 50)
+        self.member(sg(9))
+        self.sign_up(9)
+        result = self.run_sync("shopify_to_ac2")
+        self.assertEqual((result["status"], list(self.doubts(result).values())), ("completed_with_alerts", ["member_core_unreadable"]))
+        self.assertEqual((self.links(), self.case_code(9)), ({}, "memberno_exists_outside_window"))
+
+
+class OlderMemberUndoMarkTests(OlderMemberTestCase):
+    """No automatic link while it could not be undone in every member tool."""
+
+    UNDO_READY = False
+
+    def test_without_the_undo_mark_nothing_links(self):
+        self.member(sg(1))
+        self.sign_up(1)
+        result = self.run_sync("shopify_to_ac2")
+        self.assertEqual((list(self.doubts(result).values()), self.links(), self.case_code(1)), (["undo_not_ready"], {}, "memberno_exists_outside_window"))
+
+    def test_an_undo_file_made_before_this_rule_is_a_doubt_not_a_crash(self):
+        old = sync.LINK_UNDOS_SCHEMA.replace("link_code IN ('owner_link_after_skip', 'older_member_phone_and_name')", "link_code = 'owner_link_after_skip'")
+        self.assertNotEqual(old, sync.LINK_UNDOS_SCHEMA)
+        with mock.patch.object(sync, "LINK_UNDOS_SCHEMA", old):
+            self.ledger.mark_undo_readers_ready()
+        self.member(sg(1))
+        self.sign_up(1)
+        result = self.run_sync("shopify_to_ac2")
+        self.assertEqual((list(self.doubts(result).values()), self.links()), (["undo_file_old"], {}))
+
+
+class OlderMemberOtherRouteTests(OlderMemberTestCase):
+    """The rule's other three places: a member keyed days after the sign-up (AutoCount side), a member
+    whose number is not the phone but whose mobile is, and the sign-ups skipped before the switch."""
+
+    def test_a_member_keyed_five_days_after_the_sign_up_links_by_the_same_rule(self):
+        settings = {"ac2_create_enabled": False}
+        self.now = T0 - timedelta(days=2)
+        self.run_sync("ac2_to_shopify", **settings)
+        late = T0 + timedelta(days=5)
+        self.sign_up(1)
+        self.sign_up(2)
+        self.sign_up(3, tags=(), birthday=None)  # an online customer who never filled the form
+        self.sign_up(4, tags=(), birthday=None, first="Alpha", last=None)
+        self.now = late
+        self.member(sg(1), at=late, log=True)
+        self.member(sg(2), "BRAVO OTHER", at=late, log=True)
+        self.member(sg(3), at=late, log=True)
+        self.member(sg(4), at=late, log=True)
+        result = self.run_sync("ac2_to_shopify", **settings)
+        self.assertEqual(self.links(), {gid(1): sg(1), gid(3): sg(3)})
+        self.assertEqual({self.ledger.link_for_gid(gid(n))["code"] for n in (1, 3)}, {"older_member_phone_and_name"})
+        self.assertEqual((self.case_code(1), self.case_code(2), self.case_code(4)), (None, "memberno_exists_outside_window", "memberno_exists_outside_window"))
+        self.assertEqual({row[0]: tuple(row)[1:] for row in self.ledger.conn.execute("SELECT member_no, state, code FROM ac2_pending")}[sg(1)],
+                         ("DONE", "older_member_phone_and_name"))
+        self.assertEqual((self.shopify.created, self.ac2.creates), ([], []))
+        self.assert_no_pii(result)
+
+    def test_a_member_whose_mobile_is_the_phone_links_and_no_second_member_is_made(self):
+        self.member("M000101", phone=local(1))
+        self.sign_up(1, first="Alpha", last=None)
+        self.member("M000102", "BRAVO OTHER", phone=local(2))  # another person on a shared phone: today's rule
+        self.sign_up(2, first="Alpha", last=None)
+        self.member("M000103", phone=local(3), dob=None)  # one word and no month: today's rule
+        self.sign_up(3, first="Alpha", last=None)
+        self.member("M000104", phone=local(4))  # two records on the phone: today's rule
+        self.member("M000105", "BRAVO OTHER", phone=local(4))
+        self.sign_up(4, first="Alpha", last=None)
+        self.run_sync("shopify_to_ac2")
+        self.assertEqual(self.links()[gid(1)], "M000101")
+        self.assertEqual(self.ledger.link_for_gid(gid(1))["code"], "older_member_phone_and_name")
+        self.assertEqual(sorted(member_no for member_no, _ in self.ac2.creates), [sg(n) + "ALPHA" for n in (2, 3, 4)])
+
+    def test_sign_ups_skipped_before_the_switch_are_looked_at_once(self):
+        for n in range(1, 25):
+            self.member(sg(n), "BRAVO OTHER" if n in (2, 24) else "ALPHA TESTER")
+            self.sign_up(n)
+        with mock.patch.object(self.ledger, "record_missed_match"):  # skipped by a copy that kept no cases
+            self.run_sync("shopify_to_ac2", older_member_link_enabled=False)
+        self.assertEqual(self.links(), {})
+        self.ac2.members = [m for m in self.ac2.members if m.member_no != sg(3)]  # staff removed this one since
+        self.member(local(4))  # and this one now has both number forms
+        self.shopify.customers.pop(gid(5))  # deleted in Shopify since
+        with self.ledger.tx() as conn:  # linked since by another route
+            self.ledger.add_link(conn, gid(6), sg(6), "matched", sync.LINK_PAIR_CODE)
+        self.now += timedelta(days=30)
+        first = self.run_sync("shopify_to_ac2")
+        self.assertEqual(first["counts"]["older_member_rechecked"], 20)  # bounded per run
+        self.now += timedelta(minutes=15)
+        second = self.run_sync("shopify_to_ac2")
+        self.assertEqual(second["counts"]["older_member_rechecked"], 4)
+        self.now += timedelta(minutes=15)
+        third = self.run_sync("shopify_to_ac2")
+        self.assertNotIn("older_member_rechecked", third["counts"])
+        self.assertEqual(sorted(self.links()), sorted(gid(n) for n in range(1, 25) if n not in (2, 3, 4, 5, 24)))
+        self.assertEqual([self.case_code(n) for n in (1, 2, 3, 4, 5, 24)],
+                         [None, "memberno_exists_outside_window", None, "memberno_conflict", None, "memberno_exists_outside_window"])
+        self.assertEqual(self.pending(2), ("SKIPPED", "memberno_exists_outside_window"))
+        self.assertEqual((self.ac2.creates, self.shopify.created), ([], []))  # never a create, also for the removed member
+
+    def test_the_look_back_alerts_once_when_the_member_went_to_another_customer(self):
+        self.member(sg(1))
+        self.sign_up(1)
+        self.run_sync("shopify_to_ac2", older_member_link_enabled=False)
+        with self.ledger.tx() as conn:
+            self.ledger.add_link(conn, gid(50), sg(1), "matched", "initial_link_member_no")
+        for alerts in (["member_linked_to_other_customer"], []):
+            self.now += timedelta(minutes=15)
+            self.assertEqual(self.run_sync("shopify_to_ac2")["alerts"], alerts)
+        self.assertEqual((self.links(), self.ac2.creates), ({gid(50): sg(1)}, []))
+
+    def test_the_look_back_waits_for_the_undo_mark_and_the_switch(self):
+        self.member(sg(1))
+        self.sign_up(1)
+        self.run_sync("shopify_to_ac2", older_member_link_enabled=False)
+        self.now += timedelta(days=1)
+        self.assertNotIn("older_member_rechecked", self.run_sync("shopify_to_ac2", older_member_link_enabled=False)["counts"])
+        with mock.patch.object(self.ledger, "undo_readers_ready", return_value=None):
+            self.assertNotIn("older_member_rechecked", self.run_sync("shopify_to_ac2")["counts"])
+        self.assertIsNone(self.ledger.watermark(sync.OLDER_MEMBER_RECHECK_MARK))
+        self.run_sync("shopify_to_ac2")
+        self.assertEqual(self.links(), {gid(1): sg(1)})
+
+
+class OlderMemberClosureTests(OlderMemberTestCase):
+    """The plan's closure matrix: every state of a pair against the sync run and the three commands."""
+
+    #: state: (after a sync run, link-pair, link-pair --undo, NOT SAME). ``ok``: allowed.
+    MATRIX = {
+        "free": ("linked", "link_pair_not_skipped", "ok", "missed_match_unknown"),
+        "doubt": ("held", "ok", "link_pair_undo_link_unknown", "ok"),
+        "switch_off": ("held", "ok", "link_pair_undo_link_unknown", "ok"),
+        "linked_by_hand": ("linked", "link_pair_customer_linked", "ok", "missed_match_already_linked"),
+        "linked_by_window": ("linked", "link_pair_not_skipped", "link_pair_undo_not_hand_link", "missed_match_unknown"),
+        "undone": ("free_for_readers", "ok", "link_pair_undo_link_unknown", "missed_match_unknown"),
+        "not_same": ("held", "link_pair_dismissed", "link_pair_undo_link_unknown", "missed_match_already_dismissed"),
+        "open_create": ("held", "link_pair_open_write", "link_pair_undo_link_unknown", "ok"),
+        "claimed_by_other": ("held", "link_pair_claim_linked", "link_pair_undo_link_unknown", "ok"),
+    }
+    CLAIMS = ((gid(52), sg(2)),)
+
+    def prepare(self, state: str) -> tuple[int, dict]:
+        n = 2 if state == "claimed_by_other" else 1
+        self.member(sg(n), "BRAVO OTHER" if state in ("doubt", "linked_by_hand") else "ALPHA TESTER",
+                    at=T0 if state == "linked_by_window" else "old")
+        self.sign_up(n)
+        if state == "linked_by_hand":
+            self.run_sync("shopify_to_ac2")
+            self.pair(n, apply=True)
+        elif state == "undone":
+            self.run_sync("shopify_to_ac2")
+            self.undo(n, apply=True)
+        elif state == "not_same":
+            self.run_sync("shopify_to_ac2", older_member_link_enabled=False)
+            self.ledger.dismiss_missed_match(self.ledger.ref("c", gid(n)), apply=True)
+        elif state == "open_create":
+            self.open_write(member_no=sg(n))
+        return n, {"older_member_link_enabled": False} if state == "switch_off" else {}
+
+    def outcome(self, call) -> str:
+        try:
+            call()
+        except dl.DirectLocalError as refused:
+            return refused.code
+        return "ok"
+
+    def test_the_closure_matrix(self):
+        for state, (after_run, link, undo, not_same) in self.MATRIX.items():
+            with self.subTest(state=state):
+                self.tearDown()
+                self.setUp()
+                n, settings = self.prepare(state)
+                self.now += timedelta(minutes=15)
+                with mock.patch.object(sync.SyncEngine, "_resolve_uncertain"):
+                    self.run_sync("both", **settings)
+                in_ledger, for_readers = self.ledger.link_for_gid(gid(n)) is not None, self.ledger.reader_link_for(gid=gid(n)) is not None
+                self.assertEqual({(True, True): "linked", (False, False): "held", (True, False): "free_for_readers"}[in_ledger, for_readers], after_run)
+                self.assertEqual(self.outcome(lambda: self.pair(n)), link)
+                self.assertEqual(self.outcome(lambda: self.undo(n)), undo)
+                self.assertEqual(self.outcome(lambda: self.ledger.dismiss_missed_match(self.ledger.ref("c", gid(n)), apply=False)), not_same)
+                self.assertEqual((self.ac2.creates, self.shopify.created), ([], []))
+
+    def test_an_undone_rule_link_stays_undone_and_can_be_linked_again_by_hand(self):
+        self.member(sg(1))
+        self.sign_up(1)
+        self.run_sync("shopify_to_ac2")
+        self.assertEqual(self.undo(1, apply=True)["result"], "undone")
+        self.assertEqual(self.ledger.conn.execute("SELECT link_code FROM lu.link_undos").fetchone()[0], "older_member_phone_and_name")
+        for _ in range(2):
+            self.now += timedelta(minutes=15)
+            self.run_sync("both")
+            self.assertIsNone(self.ledger.reader_link_for(gid=gid(1)))
+        self.assertEqual(self.pair(1, apply=True)["result"], "linked")
+        self.assertEqual(self.ledger.reader_link_for(gid=gid(1))["code"], sync.LINK_PAIR_CODE)
+
+    def test_the_link_pair_dry_run_says_why_the_sync_did_not_link(self):
+        self.member(sg(1), "BRAVO OTHER")
+        self.sign_up(1)
+        self.run_sync("shopify_to_ac2")
+        self.assertEqual(self.pair(1)["older_member_doubt"], "name")
+        self.ac2.members[0] = replace(self.ac2.members[0], name="ALPHA TESTER")  # staff corrected the name
+        self.assertIsNone(self.pair(1)["older_member_doubt"])
+        self.assertEqual(self.pair(1, older_member_link_enabled=False)["older_member_doubt"], "switch_off")
+
+
+class OlderMemberConfigTests(unittest.TestCase):
+    def test_off_by_default_and_check_config_prints_it_only_when_on(self):
+        config = make_config()
+        self.assertEqual((config.older_member_link_enabled, config.near_number_check_enabled), (False, False))
+        self.assertFalse({"older_member_link_enabled", "near_number_check_enabled"} & set(config.summary()))
+        on = make_config(older_member_link_enabled=True, member_core_state_root="C:\\XB\\xb268-member-core", near_number_check_enabled=True,
+                         changelog_xml_column="Content").summary()
+        self.assertEqual((on["older_member_link_enabled"], on["near_number_check_enabled"]), (True, True))
+
+    def test_refusals(self):
+        for settings, code in (({"older_member_link_enabled": True}, "sync_config_older_member_link_member_core_required"),
+                               ({"older_member_link_enabled": "yes"}, "sync_config_older_member_link_enabled_invalid"),
+                               ({"near_number_check_enabled": 1}, "sync_config_near_number_check_enabled_invalid"),
+                               ({"near_number_check_enabled": True}, "sync_config_near_number_check_changelog_required")):
+            with self.subTest(settings=settings), self.assertRaises(dl.DirectLocalError) as caught:
+                make_config(**settings)
+            self.assertEqual(caught.exception.code, code)
+
+
+class NearNumberTests(SyncTestCase):
+    """#268 row 23 (owner INT-AUT268-037, 23 Dec 2026): a till member whose number is one slip away from
+    the sign-up's (one digit wrong, or two neighbouring digits swapped), keyed within a day, names partly
+    matching, is a case for the owner. It never links, and no second member is made while it is open."""
+
+    TYPED = sg(21)  # the sign-up is sg(12): the last two digits swapped at the till
+
+    def setUp(self):
+        super().setUp()
+        self.now = T0 - timedelta(hours=1)
+        self.run_sync("ac2_to_shopify")  # ChangeLog watermark
+        self.shopify.add(replace(customer(12, first="Alpha", last=None), created_at=T0))
+        self.now = T0 + timedelta(hours=2)
+
+    def engine(self, **overrides) -> sync.SyncEngine:
+        return super().engine(**{"near_number_check_enabled": True, "shopify_create_enabled": False, **overrides})
+
+    def till(self, member_no: str, name: str = "ALPHA TESTER", at: datetime = T0 + timedelta(minutes=86), **fields) -> None:
+        self.ac2.add(sync.Ac2Member(member_no, name, None, created_at=at, **{"member_type": "MEMBER", "is_active": "T", "no_shopify": False, **fields}), log=True)
+
+    def run_twice(self, **overrides) -> dict:
+        self.run_sync("both", **overrides)  # the till member is read after the sign-ups of this run
+        self.now += timedelta(minutes=15)
+        return self.run_sync("both", **overrides)
+
+    def after_the_cutoff(self, **overrides) -> dict:
+        self.now = T0 + timedelta(days=1)
+        return self.run_sync("both", **overrides)
+
+    def pending(self) -> tuple:
+        return tuple(self.ledger.conn.execute("SELECT state, code FROM shopify_pending WHERE customer_gid = ?", (gid(12),)).fetchone())
+
+    def report(self) -> dict:
+        return sync.missed_matches_report(self.temp, make_config())
+
+    def test_one_slip_only(self):
+        for a, b, near in (("70012", "70021", True), ("70012", "70013", True), ("70012", "90012", True), ("70012", "70012", False),
+                           ("70012", "70023", False), ("70012", "71002", False), ("70012", "7012", False), ("71200", "72100", True),
+                           ("71020", "72010", False)):
+            with self.subTest(a=a, b=b):
+                self.assertIs(sync.one_slip_apart(a, b), near)
+                self.assertIs(sync.one_slip_apart(b, a), near)
+
+    def test_the_first_real_case_with_made_up_numbers(self):
+        self.till(self.TYPED)
+        result = self.run_twice()
+        self.assertEqual((result["alerts"], result["counts"]["near_number_waiting"], self.pending()), ([], 1, ("PENDING", "near_number_waiting")))
+        (case,) = self.report()["open"]
+        self.assertEqual(case, {
+            "case_ref": self.ledger.ref("c", gid(12)), "member_ref": self.ledger.ref("m", sync.member_no_key(self.TYPED)),
+            "customer_masked": "***012", "member_no_masked": "*******" + self.TYPED[-3:], "code": "memberno_one_slip_away",
+            "signed_up_day": "2026-10-21", "member_created_day": "2026-10-21", "names_match": True, "found_day": "2026-10-21"})
+        for day in (1, 2, 9):  # held for as long as the case is open: no GUEST, no link
+            self.now = T0 + timedelta(days=day)
+            result = self.run_sync("both")
+            self.assertEqual((self.links(), self.ac2.creates, self.report()["open_count"], self.pending()[1]), ({}, [], 1, "near_number_waiting"))
+        self.assert_no_pii(result)
+        self.assertEqual(sync.missed_matches_report(self.temp, make_config())["open_count"], 1)
+        # Staff correct the number at the till: the normal match links it and the case closes.
+        self.ac2.members[0] = replace(self.ac2.members[0], member_no=sg(12))
+        self.run_sync("both")
+        self.assertEqual((self.links(), self.ac2.creates), ({gid(12): sg(12)}, []))
+        self.assertEqual((self.report()["open_count"], self.report()["closed_by_link"]), (0, 1))
+
+    def test_not_same_lets_the_guest_be_made_as_today(self):
+        self.till(self.TYPED)
+        self.run_twice()
+        self.ledger.dismiss_missed_match(self.ledger.ref("c", gid(12)), apply=True)
+        self.after_the_cutoff()
+        self.assertEqual([member_no for member_no, _ in self.ac2.creates], [sg(12)])
+        self.assertEqual(self.links(), {gid(12): sg(12)})
+
+    def test_a_till_member_removed_since_no_longer_holds_the_sign_up(self):
+        self.till(self.TYPED)
+        self.run_twice()
+        self.ac2.members.clear()
+        self.after_the_cutoff()
+        self.assertEqual([member_no for member_no, _ in self.ac2.creates], [sg(12)])
+
+    def test_a_near_pair_is_never_linked_by_hand_either(self):
+        self.till(self.TYPED)
+        self.run_twice()
+        with self.assertRaises(dl.DirectLocalError) as caught:
+            sync.link_pair(self.ledger, make_config(), shopify=self.shopify, ac2=self.ac2, claims=sync.ClaimLinks({}, {}), apply=False,
+                           customer_ref=self.ledger.ref("c", gid(12)), member_ref=self.ledger.ref("m", sync.member_no_key(self.TYPED)))
+        self.assertEqual(caught.exception.code, "link_pair_phone_not_member_no")
+
+    def test_what_is_not_a_near_pair_goes_on_as_today(self):
+        rows = {
+            "two digits wrong": dict(member_no=sg(34)), "another name": dict(member_no=self.TYPED, name="BRAVO OTHER"),
+            "keyed over a day after": dict(member_no=self.TYPED, at=T0 + timedelta(days=1, minutes=1)),
+            "keyed over a day before": dict(member_no=self.TYPED, at=T0 - timedelta(days=1, minutes=1)),
+            "inactive": dict(member_no=self.TYPED, is_active="F"), "no created time": dict(member_no=self.TYPED, at=None),
+        }
+        for what, member in rows.items():
+            with self.subTest(what=what):
+                self.tearDown()
+                self.setUp()
+                self.till(**member)
+                self.assertEqual(self.run_twice()["counts"].get("near_number_waiting"), None)
+                self.after_the_cutoff()
+                self.assertEqual([member_no for member_no, _ in self.ac2.creates], [sg(12)])
+
+    def test_a_till_member_already_linked_is_someone_else(self):
+        self.till(self.TYPED)
+        with self.ledger.tx() as conn:
+            self.ledger.add_link(conn, gid(60), self.TYPED, "matched", "test_link")
+        self.run_twice()
+        self.after_the_cutoff()
+        self.assertEqual([member_no for member_no, _ in self.ac2.creates], [sg(12)])
+
+    def test_the_eight_digit_form_a_plus_and_the_first_digit_count_too(self):
+        for typed in (local(21), "+65 " + local(21)[:4] + " " + local(21)[4:], "655" + sg(12)[3:]):
+            with self.subTest(length=len(typed)):
+                self.tearDown()
+                self.setUp()
+                self.till(typed)
+                self.run_twice()
+                self.assertEqual(self.pending()[1], "near_number_waiting")
+
+    def test_off_is_today_and_the_exact_number_always_wins(self):
+        self.till(self.TYPED)
+        self.run_twice(near_number_check_enabled=False)
+        self.assertEqual((self.pending()[1], self.report()["open_count"]), ("waiting_for_staff", 0))
+        self.till(sg(12))
+        self.now += timedelta(minutes=15)
+        self.run_sync("both")
+        self.assertEqual(self.links(), {gid(12): sg(12)})
+
+    def test_an_earlier_case_about_another_member_never_hides_the_near_one(self):
+        self.ledger.record_missed_match(gid(12), sg(77), "memberno_conflict", signed_up=T0, member_created=None, names_match=False)
+        self.till(self.TYPED)
+        result = self.run_twice()
+        self.assertEqual((result["alerts"], self.pending()[1]), (["missed_match_unrecorded"], "near_number_waiting"))
+
+    def test_a_case_that_cannot_be_kept_still_holds_the_create_and_alerts(self):
+        old = sync.MISSED_MATCHES_SCHEMA.replace(", 'memberno_one_slip_away'", "")
+        self.assertNotEqual(old, sync.MISSED_MATCHES_SCHEMA)
+        with mock.patch.object(sync, "MISSED_MATCHES_SCHEMA", old):  # a file made by a copy older than this check
+            self.ledger._missed_matches(create=True)
+        self.till(self.TYPED)
+        result = self.run_twice()
+        self.assertEqual((result["alerts"], self.pending()[1]), (["missed_match_unrecorded"], "near_number_waiting"))
+        self.after_the_cutoff()
+        self.assertEqual((self.ac2.creates, self.links()), ([], {}))
 
 
 class LinkPairCliTests(GoLiveTestCase):
