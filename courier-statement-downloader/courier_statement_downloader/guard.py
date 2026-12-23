@@ -58,6 +58,7 @@ READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 REFRESH_PURPOSE = "refresh"
 REFRESH_OPERATION = "_m=refresh_token"
 MAX_SHAPES = 300
+MAX_STOP_SHAPES = 20   # different stopping requests kept from one run (see stop_shapes)
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost"})
 
 # A write, navigation or download whose path or query holds one of these tokens
@@ -332,6 +333,18 @@ def query_shape(query: str) -> str:
     return "&".join(shaped)
 
 
+# One stored refusal (ReadOnlyGuard.stop_shapes, the state file's refused_requests table).
+STOP_SHAPE_KEYS = ("category", "reason", "method", "host", "path", "query", "count")
+
+
+def _operation_only(shape: str) -> str:
+    """A query shape with every value masked but the operation name's."""
+
+    operation = REFRESH_OPERATION.partition("=")[0] + "="
+    return "&".join(part if "=" not in part or part.startswith(operation) else part.partition("=")[0] + "={v}"
+                    for part in shape.split("&"))
+
+
 def _path_is_plain(path: str) -> bool:
     if not path.startswith("/") or "//" in path or "\\" in path or "%" in path:
         return False
@@ -557,6 +570,18 @@ class ReadOnlyGuard:
              "path": k[5], "query": k[6], "count": n}
             for k, n in self._shapes.items()
         ]
+
+    def stop_shapes(self) -> list[dict[str, object]]:
+        """The refusals that end a run (``violations``), as shapes for the state
+        file: each different one once, in order, with its count. Tighter than
+        shape_log: of the query values only the operation name (``_m``) is kept."""
+
+        shapes: dict[tuple, int] = {}
+        for d in self.violations:
+            key = (d.category, d.reason, d.method, d.host, d.path_shape, _operation_only(d.query_shape))
+            if key in shapes or len(shapes) < MAX_STOP_SHAPES:
+                shapes[key] = shapes.get(key, 0) + 1
+        return [dict(zip(STOP_SHAPE_KEYS, (*key, count))) for key, count in shapes.items()]
 
     @property
     def captcha_seen(self) -> bool:

@@ -194,7 +194,8 @@ _STOP_LINES = {
 def session_info(config: Config, *, today: date, profile: SessionProfile | None = None,
                  meter: SessionMeter | None = None) -> dict[str, object]:
     """The session's state from the local records and its numbers (SessionMeter):
-    days, counts, codes and fixed words only. Never visits the portal and never
+    days, counts, codes, fixed words and the shapes of the requests that last made
+    the guard stop a run (``last_guard_stop``). Never visits the portal and never
     reads a cookie name or value or a token. While the bot or the sign-in window
     holds the profile, the numbers read ``"busy"``."""
 
@@ -210,6 +211,7 @@ def session_info(config: Config, *, today: date, profile: SessionProfile | None 
         "last_sign_in": store.last_sign_in(),
         "last_alive": last_alive.isoformat() if last_alive else None,
         "latch": None,
+        "last_guard_stop": store.last_guard_stop(),
         "next_action": "latched",
     }
     if latch is not None:
