@@ -1488,13 +1488,15 @@ class Bf2Index:
         another member's Singapore 8 digits, so it is that number with digits
         added, not a phone. A member who only has those 8 digits inside a
         foreign number of their own does not hold them: real foreign numbers
-        can share their first digits."""
+        can share their first digits. A ``+65`` MemberNo typed with spaces or
+        dashes holds them too (row 49; not read by _phone_hit)."""
 
         if _ac2_phone(member) is not None or not _SG_LOCAL_RE.fullmatch(digits[:8]):
             return False
         holder = "65" + digits[:8]
-        return any(phone_member_no(other.mobile_phone)[0] == holder or _foreign_member_no(other) in (None, holder)
-                   for other in self._others(member, holder) if _phone_hit(other, holder))
+        return any(_plus_member_no(other) == holder or (_phone_hit(other, holder) and (
+                       phone_member_no(other.mobile_phone)[0] == holder or _foreign_member_no(other) in (None, holder)))
+                   for other in self._others(member, holder))
 
     def number_held(self, member: Ac2Member, digits: str) -> bool:
         """The phone is another member's, or made from another member's."""
@@ -5480,10 +5482,12 @@ def _number_group(numbers: list[tuple[Ac2Member, str]], index: Bf2Index) -> dict
         else:
             runs.append([number])
     lengths = [len(run) for run in runs if len(run) > 1]
+    by_code: dict[str, list[str]] = {}
+    for _, digits in numbers:
+        by_code.setdefault(country_code(digits) or "none", []).append(digits)
     return {
         "members": len(numbers), "with_email": sum(usable_email(m.email_address) is not None for m, _ in numbers),
-        "by_length": tally(str(len(digits)) for _, digits in numbers),
-        "by_country_code": tally(country_code(digits) or "none" for _, digits in numbers),
+        "by_country_code_and_length": {code: tally(str(len(digits)) for digits in same) for code, same in sorted(by_code.items())},
         "consecutive": {"runs": len(lengths), "numbers": sum(lengths), "longest_run": max(lengths, default=0)},
         "starts_with_singapore_number": sum(index.starts_with_sg_number(m, digits) for m, digits in numbers),
         "held": sum(index.number_held(m, digits) for m, digits in numbers),
