@@ -33,7 +33,7 @@ Residual gap (Controller, 22 Nov 2026): a refund made more than 60 days after th
 
 **Writes.** One `SaveMember` per member through the child: `INTENT` before the child; `DONE`, `SKIPPED`, `NOT_WRITTEN`, `UNCERTAIN` or `HELD` after. Just before `SaveMember` the child re-reads the member and skips (`type_changed_since_read`, `type_not_in_scope_now`, `changed_since_read`, `not_due_now`) when the type, `LastModified` or `ExpiryDate` is not what the parent read (staff win; tried again next run). The read-back compares every other column by salted digest, `ExpiryDate` included. `UNCERTAIN` is settled only by read-back (`resolve`), never re-sent. `HELD` latches the tool until `release-held`.
 
-**Put back.** A member this tool expired who is `MEMBER` again with the same `ExpiryDate` (a `restore`, or a hand undo) is never expired again until the `ExpiryDate` changes (`put_back_kept`).
+**Put back.** A member this tool expired who is `MEMBER` again with the same `ExpiryDate` (a `restore`, or a hand undo) is never expired again until the `ExpiryDate` changes (`put_back_kept`). When the member core's email step wrote or took back an email on the member after the removal, `restore` skips it as changed since the removal: a person sets the type back by hand.
 
 ## 2. What it never does
 
