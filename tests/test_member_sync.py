@@ -2283,6 +2283,64 @@ class OneDayMatchWindowTests(SyncTestCase):
         self.assertIn("ac2_customer_held_by_open_write", result["alerts"])
         self.assertEqual(self.shopify.created, [])
 
+    def killed_after_an_uncertain_create(self, n: int) -> None:
+        """The sync's create for sign-up n is UNCERTAIN (not landed) and the
+        process is stopped before the customer is marked SKIPPED."""
+
+        self.now = T0 - timedelta(days=2)
+        self.run_sync("ac2_to_shopify")  # ChangeLog watermark
+        self.now = T0 + timedelta(hours=1)
+        self.signup(n)
+        self.run_sync("shopify_to_ac2")  # waiting for staff
+        real = sync.SyncEngine._shopify_pending
+
+        def killed(engine, customer_gid, state, code, **kwargs):
+            if code == "ac2_write_uncertain":
+                raise SystemExit("killed")
+            return real(engine, customer_gid, state, code, **kwargs)
+
+        self.now = T0 + timedelta(hours=20, minutes=5)
+        with mock.patch.object(self.ac2, "create_member", lambda *args, **kwargs: ("WRITE_OUTCOME_UNCERTAIN", "writer_timeout")), \
+                mock.patch.object(sync.SyncEngine, "_shopify_pending", killed), self.assertRaises(SystemExit):
+            self.run_sync("shopify_to_ac2")
+        self.assertEqual(self.shopify_pending(n)[0], "PENDING")
+        self.assertIsNotNone(self.ledger.open_write_for_customer(gid(n)))
+
+    def test_a_run_killed_after_its_uncertain_create_never_links_the_other_number_form(self):
+        # PR 550 G2 L4 (#268 row 29).
+        self.killed_after_an_uncertain_create(47)
+        self.staff(local(47), T0 + timedelta(hours=20, minutes=10))
+        self.now += timedelta(minutes=15)
+        result = self.run_sync("shopify_to_ac2")
+        self.assertEqual(self.links(), {}, "linked while the sync's own create for this sign-up may still land")
+        self.assertEqual(self.shopify_pending(47), ("SKIPPED", "customer_held_by_open_write"))
+        self.assertEqual(result["alerts"], ["customer_held_by_open_write"])
+        self.assert_no_pii(result)
+        self.now += timedelta(minutes=15)
+        self.assertEqual((self.run_sync("shopify_to_ac2")["alerts"], self.links()), ([], {}))  # alerted once, still held
+
+    def test_a_held_sign_up_is_linked_once_its_create_landed_or_staff_renumber_their_record(self):
+        # The runbook's step 4a: nothing is linked or created by hand.
+        for landed in (True, False):
+            with self.subTest(landed=landed):
+                self.tearDown()
+                self.setUp()
+                self.killed_after_an_uncertain_create(47)
+                self.staff(local(47), T0 + timedelta(hours=20, minutes=10))
+                self.now += timedelta(minutes=15)
+                self.run_sync("shopify_to_ac2")
+                own = sync.Ac2Member(sg(47), "Alpha Tester", plus(sg(47)))
+                if landed:
+                    self.ac2.add(own)
+                else:
+                    self.ac2.members = []
+                    self.ac2.add(own)  # the record staff keyed, renumbered, with the sign-up's name and phone
+                self.now += timedelta(minutes=15)
+                result = self.run_sync("shopify_to_ac2")
+                self.assertEqual(result["counts"]["uncertain_write_resolved_linked"], 1)
+                self.assertEqual((self.links(), self.ac2.creates), ({gid(47): sg(47)}, []))
+                self.assertIsNone(self.ledger.open_write_for_customer(gid(47)))
+
     def test_default_is_one_day_and_the_range_is_1_to_1440(self):
         self.assertEqual(make_config().memberno_link_window_minutes, 1440)
         self.assertEqual(sync._BOUNDS["memberno_link_window_minutes"], (1, 1440))
@@ -9792,6 +9850,85 @@ class ImportForeignMemberNoTests(ImportTestCase):
                 self.assertEqual(self.outcome(result, FOREIGN_DIGITS + "2"), ["bf2_phone_shared_in_ac2"])
                 self.assertEqual([c["phone"] for c in self.shopify.created], [plus(FOREIGN_DIGITS)])
 
+    def test_a_number_under_a_plus_member_number_is_held_whatever_that_members_mobile(self):
+        # Row 43: the other member's own MobilePhone is a different number.
+        for holder in ("+" + FOREIGN_DIGITS, "+" + FOREIGN_DIGITS[:2] + " " + FOREIGN_DIGITS[2:]):
+            for mine, kwargs in ((FOREIGN_DIGITS, {"phone": None}), ("IMPF02", {"phone": plus(FOREIGN_DIGITS)}), (FOREIGN_DIGITS + "2", {"phone": None})):
+                with self.subTest(spaced=" " in holder, mine_length=len(mine)):
+                    self.fresh()
+                    self.add(holder, phone=plus(sg(9)), email=em(1))
+                    self.add(mine, "Bravo Other", email=em(2), **kwargs)
+                    result = self.import_call(apply=True)
+                    self.assertEqual(self.outcome(result, mine), ["bf2_phone_shared_in_ac2"])
+                    self.assertEqual([c["phone"] for c in self.shopify.created], [plus(sg(9))])
+
+    def test_a_singapore_number_with_digits_added_is_held_not_sent(self):
+        # Row 44: another member's 8 digits plus 2 or more is nobody's phone.
+        for holder, phone in (("IMPF01", plus(sg(1))), (local(1), None), (sg(1), None), ("+" + sg(1), None), (local(1) + "AT", None), (local(1), plus(sg(9))),
+                              (FOREIGN_DIGITS, plus(sg(1)))):
+            for mine in (local(1) + "12", local(1) + "1234567", "+" + local(1) + "12", "+" + local(1) + "1"):
+                with self.subTest(holder_length=len(holder), mine_length=len(mine), plus=mine[0] == "+"):
+                    self.fresh()
+                    self.add(holder, phone=phone, email=em(1))
+                    self.add(mine, "Bravo Other", phone=None, email=em(2))
+                    result = self.import_call(apply=True)
+                    self.assertEqual(self.outcome(result, mine), ["bf2_phone_shared_in_ac2"])
+                    self.assertNotIn(plus(mine.lstrip("+")), [c.get("phone") for c in self.shopify.created])
+
+    def test_foreign_numbers_that_share_their_first_digits_are_sent(self):
+        # Row 44: nobody holds the 8 digits themselves, so nothing is held;
+        # a foreign MobilePhone is never read as a number with digits added.
+        first, second = local(1) + "12", local(1) + "13"
+        self.add(first, phone=None, email=em(1))
+        self.add(second, "Bravo Other", phone=plus(sg(9)), email=em(2))
+        self.import_call(apply=True)
+        self.assertEqual([c["phone"] for c in self.shopify.created], [plus(first), plus(sg(9))])
+        self.fresh()
+        self.add("IMPF01", phone=plus(sg(1)), email=em(1))
+        self.add("IMPF02", "Bravo Other", phone=plus(first), email=em(2))
+        self.import_call(apply=True)
+        self.assertEqual([c["phone"] for c in self.shopify.created], [plus(sg(1)), plus(first)])
+
+    def test_an_email_customer_with_another_phone_is_held(self):
+        # Row 45 a.
+        self.add(FOREIGN_DIGITS, phone=None, email=em(1))
+        self.shop(2, email=em(1))
+        self.assertEqual(self.outcome(self.import_call(apply=True), FOREIGN_DIGITS), ["bf2_email_customer_other_phone"])
+        self.assertEqual((self.link_rows(), self.shopify.created), ({}, []))
+
+    def test_a_live_create_sent_without_a_phone_settles_by_an_import_call_and_by_the_live_run(self):
+        # Row 45 b: the live run read no phone from this member number.
+        for settle in (lambda: self.import_call(apply=True), lambda: self.run_sync("ac2_to_shopify")):
+            self.fresh()
+            self.run_sync("ac2_to_shopify")  # ChangeLog watermark
+            self.ac2.add(ac2m(FOREIGN_DIGITS, email=em(1)), log=True)
+            self.shopify.create_mode = "uncertain"
+            self.assertEqual(self.run_sync("ac2_to_shopify")["counts"]["shopify_create_uncertain"], 1)
+            self.shopify.create_mode = "ok"
+            self.now += timedelta(minutes=61)
+            self.assertEqual(settle()["counts"].get("uncertain_write_settled_not_found"), 1)
+
+    def test_exactly_ten_digits_are_read(self):
+        # Row 45 c.
+        ten = FOREIGN_DIGITS[:10]
+        self.add(ten, phone=None, email=em(1))
+        self.import_call(apply=True)
+        self.assertEqual([c["phone"] for c in self.shopify.created], [plus(ten)])
+
+    def test_only_a_digit_2_to_9_added_to_a_member_number_is_held(self):
+        # Row 45 d and e: 0 and 1 are never added by staff, and a MobilePhone
+        # is a number a person typed in the phone box.
+        for digit in "0123456789":
+            for in_mobile in (False, True):
+                with self.subTest(digit=digit, in_mobile=in_mobile):
+                    self.fresh()
+                    self.add(FOREIGN_DIGITS, phone=None, email=em(1))
+                    longer = FOREIGN_DIGITS + digit
+                    self.add("IMPF02" if in_mobile else longer, "Bravo Other", phone=plus(longer) if in_mobile else None, email=em(2))
+                    self.import_call(apply=True)
+                    held = digit in "23456789" and not in_mobile
+                    self.assertEqual([c["phone"] for c in self.shopify.created], [plus(FOREIGN_DIGITS)] + ([] if held else [plus(longer)]))
+
     def uncertain_create(self) -> None:
         self.add(FOREIGN_DIGITS, phone=None, email=em(1))
         self.shopify.create_mode = "uncertain"
@@ -9830,6 +9967,100 @@ class ImportForeignMemberNoTests(ImportTestCase):
         result = self.run_sync("ac2_to_shopify")
         self.assertEqual((result["counts"]["shopify_customer_created"], self.links().get(gid(1))), (1, None))
         self.assertNotIn("phone", self.shopify.created[0])
+
+
+class MemberNumberCountTests(GoLiveTestCase):
+    """#268 row 44: ``member-number-count``, the read-only count of member
+    numbers that are 10 to 15 digits alone."""
+
+    NONE_YET = {"members": 0, "with_email": 0, "by_length": {}, "by_country_code": {}, "consecutive": {"runs": 0, "numbers": 0, "longest_run": 0},
+                "starts_with_singapore_number": 0, "held": 0}
+
+    def count(self, members, linked=()) -> dict:
+        return sync.member_number_count(members, frozenset(linked), ("MEMBER",), "2026-10-22")
+
+    def test_each_long_member_number_is_in_exactly_one_class(self):
+        result = self.count([
+            ac2m("M0001"), ac2m(local(1)), ac2m(NINE_DIGITS), ac2m("+" + FOREIGN_DIGITS), ac2m("1" * 16), ac2m(FOREIGN_DIGITS + "AT"),  # not counted
+            ac2m(FOREIGN_DIGITS + "5", phone=plus(sg(2))), ac2m(sg(3)), ac2m("0" + FOREIGN_DIGITS), ac2m(sg(4) + "2"), ac2m(" " + FOREIGN_DIGITS + " "),
+            ac2m(FOREIGN_DIGITS + "7", phone="not a phone")])
+        self.assertEqual((result["scanned"], result["long_member_numbers"]), (12, 6))
+        self.assertEqual(result["classes"], {"mobile_phone_used": 1, "singapore_number": 1, "not_a_phone": 2, "read_as_phone": 2})
+
+    def test_lengths_country_codes_runs_and_singapore_starts(self):
+        base = int(FOREIGN_DIGITS)
+        members = [ac2m(str(base + step), email=em(1) if step == 0 else None) for step in (0, 1, 2, 10, 11, 20)]
+        members += [ac2m("IMPN01", phone=plus(sg(1))), ac2m(local(1) + "12"), ac2m("999" + "0000" + "0001"), ac2m("1" + "202" + "555" + "0123")]
+        group = self.count(members)["read_as_phone"]
+        self.assertEqual(group, {
+            "members": 9, "with_email": 1, "by_length": {"10": 1, "11": 8}, "by_country_code": {"1": 1, "60": 6, "none": 2},
+            "consecutive": {"runs": 2, "numbers": 5, "longest_run": 3}, "starts_with_singapore_number": 1, "held": 1})
+
+    def test_to_import_is_the_unlinked_members_in_scope(self):
+        numbers = [str(int(FOREIGN_DIGITS) + step) for step in (0, 20, 40, 60, 80, 100)]
+        members = [ac2m(numbers[0]), ac2m(numbers[1]), ac2m(numbers[2], member_type="GUEST"), ac2m(numbers[3], active="F"),
+                   ac2m(numbers[4], expiry="2026-10-21"), ac2m(numbers[5], expiry=None)]
+        result = self.count(members, linked=[numbers[1]])
+        self.assertEqual((result["read_as_phone"]["members"], result["to_import"]["members"]), (6, 1))
+        self.assertEqual(self.count([])["to_import"], self.NONE_YET)
+
+    def test_the_country_codes(self):
+        for digits, code in ((sg(1), "65"), ("12025550123", "1"), ("77000000001", "7"), ("85500000001", "855"), ("8000000112", None),
+                             ("9990000001", None), ("38300000001", "383"), ("2100000000", None)):
+            self.assertEqual(sync.country_code(digits), code)
+        for code in sync.COUNTRY_CODES:  # no code starts another
+            self.assertFalse({code[:size] for size in range(1, len(code))} & sync.COUNTRY_CODES, code)
+
+    def test_the_command_reads_only_beside_a_running_sync(self):
+        root = self.private_root()
+        config = config_value(state_root=str(root), shopify_create_member_types=["MEMBER"])
+        ledger = sync.SyncLedger(root, clock=lambda: self.now)  # the live run holds the lock
+        self.addCleanup(ledger.close)
+        ledger.init_meta(autocount_book=TEST_BOOK, store_gid=STORE, shop_domain=DOMAIN)
+        with ledger.tx() as conn:
+            ledger.add_link(conn, gid(1), FOREIGN_DIGITS, "matched", "test")
+        rows = [{"member_no": number, "name": "Alpha Tester", "mobile_phone": None, "email_address": em(1), "dob": None, "member_type": "MEMBER",
+                 "is_active": "T", "expiry_date": "2099-12-31", "no_shopify": 0} for number in (FOREIGN_DIGITS, self.other())]
+        operations = []
+
+        def read(client, operation, request):
+            operations.append((operation, request))
+            return {"members": rows}
+
+        before = {name: ledger.conn.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0] for name in ("links", "writes", "runs", "watermarks")}
+        with mock.patch.object(sync.SyncBridgeClient, "_read", read), \
+                mock.patch.object(direct, "UrllibTransport", side_effect=AssertionError("Shopify")), \
+                mock.patch.object(sync.SyncBridgeClient, "_start", side_effect=AssertionError("child")):
+            code, screen = self.cli("member-number-count", config=config)
+        self.assertEqual((code, operations), (0, [("sync-member-scan", {"after_member_no": ""})]))
+        self.assertEqual((screen["status"], screen["member_core_ledger"], screen["read_as_phone"]["members"], screen["to_import"]["members"]),
+                         ("ok", "not_configured", 2, 1))
+        for private in (FOREIGN_DIGITS, self.other(), "Alpha", "example.com"):
+            self.assertNotIn(private, json.dumps(screen))
+        self.assertEqual({name: ledger.conn.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0] for name in before}, before)
+
+    @staticmethod
+    def other() -> str:
+        return ImportForeignMemberNoTests.OTHER_FOREIGN
+
+    def test_a_member_linked_only_in_the_member_core_is_linked(self):
+        root = self.private_root()
+        ledger = sync.SyncLedger(root, clock=lambda: self.now)
+        ledger.init_meta(autocount_book=TEST_BOOK, store_gid=STORE, shop_domain=DOMAIN)
+        ledger.close()
+        config = make_config()
+        self.assertEqual(sync.linked_member_keys(root, config, sync.ClaimLinks({gid(1): "x"}, {"x": gid(1)})), frozenset({"x"}))
+        self.assertEqual(sync.linked_member_keys(root, config, None), frozenset())
+
+    def test_a_missing_or_other_ledger_is_refused_before_any_login(self):
+        root = self.private_root()
+        with mock.patch.object(sync, "build_ac2_client", side_effect=AssertionError("login")):
+            config = config_value(state_root=str(root))
+            self.assertEqual(self.cli("member-number-count", config=config), (2, {"status": "refused", "code": "sync_ledger_missing"}))
+            ledger = sync.SyncLedger(root, clock=lambda: self.now)
+            ledger.init_meta(autocount_book=PROD_BOOK, store_gid=STORE, shop_domain=DOMAIN)
+            ledger.close()
+            self.assertEqual(self.cli("member-number-count", config=config), (2, {"status": "refused", "code": "sync_ledger_binding_mismatch"}))
 
 
 class ImportRefusedDomainsConfigTests(unittest.TestCase):

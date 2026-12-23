@@ -595,10 +595,16 @@ class RaceTests(Base):
         gid = self.uncertain("timeout_unapplied")
         self.now += timedelta(hours=5)
         self.shop.put(gid, "May")
-        self.assertEqual(self.engine().settle()["counts"], {"write_settled_not_written": 1})
-        self.assertEqual(self.states(), [("fill", "NOT_WRITTEN", "other_value_found")])
+        self.settled_as_theirs(gid)
         self.assertEqual(self.undo(apply=True)["counts"], {"undo_nothing_to_do": 1})
         self.assertEqual(self.value(gid), "May")
+
+    def settled_as_theirs(self, gid: str) -> None:
+        """The month is a person's: its own code, with the customer to look at."""
+        result = self.engine().settle()
+        self.assertEqual((result["counts"], result["alerts"]), ({"write_settled_other_value": 1}, []))
+        self.assertEqual([(r["ref"], r["code"]) for r in result["refs"]], [(self.ledger.ref("c", gid), "write_settled_other_value")])
+        self.assertEqual(self.states()[-1], ("fill", "NOT_WRITTEN", "other_value_found"))
 
     def saved_again(self, gid: str, *months: str, after: timedelta) -> None:
         """A person saves the field, later, once per month given."""
@@ -617,8 +623,7 @@ class RaceTests(Base):
                 self.shop.script = ["timeout_applied"]
                 self.assertEqual(self.run_tool(apply=True)["stopped"], "write_uncertain")
                 self.saved_again(gid, *months, after=after)
-                self.assertEqual(self.engine().settle()["counts"], {"write_settled_not_written": 1})
-                self.assertEqual(self.states()[-1], ("fill", "NOT_WRITTEN", "other_value_found"))
+                self.settled_as_theirs(gid)
                 self.assertEqual(self.undo(apply=True)["counts"], {"undo_nothing_to_do": 1})
                 self.assertEqual((self.value(gid), self.shop.mutations), ("May", []))
 
@@ -631,6 +636,19 @@ class RaceTests(Base):
         self.assertEqual(self.engine().settle()["counts"], {"write_settled_done": 1})
         self.assertEqual(self.undo(apply=True)["counts"], {"undo_value_changed": 1})
         self.assertEqual((self.value(gid), self.shop.mutations), ("May", []))
+
+    def test_a_proven_month_cleared_before_settle_counts_as_filled_and_is_never_put_back(self):
+        """Shopify's answer proved the write and only our read back failed."""
+        gid = self.member(1)
+        self.shop.fail_reads = {2: direct.ShopifyDirectError("shopify_access_denied")}
+        self.assertEqual(self.run_tool(apply=True)["stopped"], "write_uncertain")
+        self.now += timedelta(hours=1)
+        self.shop.fields[gid] = None  # a person clears it
+        self.shop.mutations.clear()
+        self.assertEqual(self.engine().settle()["counts"], {"write_settled_done": 1})
+        self.assertEqual(self.states(), [("fill", "DONE", "proven_by_answer")])
+        self.assertEqual(self.run_tool(apply=True)["counts"], {"linked_customers": 1, "held_filled_before": 1})
+        self.assertEqual((self.value(gid), self.shop.mutations), (None, []))
 
     def test_a_month_a_person_took_over_and_cleared_is_never_put_back(self):
         """The write may have been ours, so filling again could fill twice."""
@@ -649,8 +667,7 @@ class RaceTests(Base):
         gid = self.uncertain("timeout_unapplied")
         self.now += timedelta(minutes=2)
         self.shop.put(gid, "June")
-        self.assertEqual(self.engine().settle()["counts"], {"write_settled_not_written": 1})
-        self.assertEqual(self.states(), [("fill", "NOT_WRITTEN", "other_value_found")])
+        self.settled_as_theirs(gid)
         self.assertEqual((self.undo(apply=True)["counts"], self.value(gid)), ({"undo_nothing_to_do": 1}, "June"))
 
     def test_a_crash_after_the_send_leaves_an_open_row_that_is_settled_by_reading(self):
