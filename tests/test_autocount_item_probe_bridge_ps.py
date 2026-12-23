@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -66,7 +67,9 @@ class ItemBridgeTests(unittest.TestCase):
         return {n: ap.sha256_hex((self.root(name) / n).read_bytes()) for n in ip.ASSEMBLIES}
 
     def env(self, mode="", **over) -> dict:
-        return {"SystemRoot": "C:\\Windows", "PATH": "", "TEMP": str(self.tmp), "TMP": str(self.tmp), "XB_ITEM_FAKE_STORE": str(self.store),
+        # Without its module cache every Windows PowerShell start scans all installed modules again (12 s on a CI runner).
+        cache = {n: os.environ[n] for n in ("LOCALAPPDATA", "ProgramFiles", "PSModuleAnalysisCachePath") if n in os.environ}
+        return {**cache, "SystemRoot": "C:\\Windows", "PATH": "", "TEMP": str(self.tmp), "TMP": str(self.tmp), "XB_ITEM_FAKE_STORE": str(self.store),
                 "XB_ITEM_FAKE_MODE": mode, **over}
 
     # the whole probe ------------------------------------------------------
@@ -186,11 +189,14 @@ class ItemBridgeTests(unittest.TestCase):
             "a missing field": (("create", self.create_payload(fields={k: v for k, v in fields.items() if k != "BarCode"})), {}, "item_request_invalid"),
             "a try without the code": (("required", self.create_payload(tries=[["Description"]])), {}, "item_request_invalid"),
         }
-        for name, (args, kw, error) in cases.items():
+        # Separate processes that must all leave the claims and the store untouched, so they can run side by side.
+        with ThreadPoolExecutor(4) as pool:
+            answers = {name: pool.submit(self.direct, *args, **kw) for name, (args, kw, _error) in cases.items()}
+        for name, (_args, _kw, error) in cases.items():
             with self.subTest(name=name):
-                code, out = self.direct(*args, **kw)
-                self.assertEqual((code, out["error"]), (1, error))
-                self.assertEqual((list(self.claims.iterdir()), [p.name for p in self.store.iterdir()]), ([], [REAL_CODE + ".item"]))
+                code, out = answers[name].result()
+                self.assertEqual((code, out.get("error")), (1, error))
+        self.assertEqual((list(self.claims.iterdir()), [p.name for p in self.store.iterdir()]), ([], [REAL_CODE + ".item"]))
 
     def test_a_used_fence_never_writes_twice(self):
         (self.claims / (self.fence + ".claim")).write_text("", encoding="ascii")

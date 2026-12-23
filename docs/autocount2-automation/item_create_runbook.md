@@ -1,4 +1,4 @@
-# AutoCount item create: the test-book probe (#546)
+# AutoCount item create: the test-book probe for the product sheet item sync
 
 Tool: `autocount-item-probe/xb_item_probe.py` and its AutoCount bridge `ac2_item_probe_bridge.ps1`. It builds on the [AP poster](../../autocount-ap-poster/README.md)'s settings, login, DLL pin and refusal code.
 
