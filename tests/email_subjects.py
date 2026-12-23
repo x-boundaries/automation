@@ -182,6 +182,8 @@ ALERT_TITLES = {
     "COURIER": {
         "Courier needs you to sign in again": "[ Courier Statements ] Courier Needs You to Sign in Again",
         "Ninja Van needs you to sign in again": "[ Courier Statements ] Ninja Van Needs You to Sign in Again",
+        "Courier statement not copied to the shared drive":
+            "[ Courier Statements ] Courier Statement Not Copied to the Shared Drive",
     },
 }
 

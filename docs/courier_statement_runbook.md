@@ -19,7 +19,8 @@ The courier statement downloader (`courier-statement-downloader/`) files the cou
 | Python and its browser | a runtime folder outside the repository | `python -m pip install -r requirements.txt`, then `python -m playwright install chromium` as the task's Windows user (or set `PLAYWRIGHT_BROWSERS_PATH` for that user). Keep Windows' usual access on the browser folder (Users may read and run): the sign-in window runs Chrome's sandbox, which cannot start from a folder only one user may read. Never put the browser inside the private sign-in folder. |
 | Config | a private `courier.local.json` beside the runtime | From `config/courier.example.json`. Holds no secret. `account.expected_sha256` is computed on the PC from the company name as the portal's Business details page shows it. `account.source` names where the bot reads the account: the pinned profile operation (`_m=get_corporate`) and the answer field holding the company name. |
 | Sign-in folder | `session.profile_dir` | Made private by `scripts/setup_courier_session.ps1` (only the task's Windows user and SYSTEM). Holds the session: never copied, printed or backed up. `check-config` refuses it inside, around or equal to the state folder, the staging folder or the repository clone, and the sign-in window refuses a browser kept inside it. |
-| State and staging | `paths.state_dir`, `paths.staging_dir` | The run record (sign-ins, visits, the latch and its alert) and the staged files. |
+| State and staging | `paths.state_dir`, `paths.staging_dir` | The run record (sign-ins, visits, the latch and its alert, what was copied) and the staged files. |
+| Shared drive folder | `paths.drive_dir` | The Finance folder that Google Drive for desktop syncs on this PC. Off (`null`) until step L6a. Its path stays in the private config only. |
 | Shortcut | the owner's desktop on the server PC | Made by the set-up script; runs `sign-in`. |
 | Daily task | `\XB\Courier Statements`, 09:30 | Made disabled by `scripts/install_courier_statement_task.ps1`; Password logon as the same Windows user. |
 | Alert email | n8n `Courier Statements - Sign-in Alert Email` -> `XB Ops Alert Email` (system `COURIER`) | Webhook on 127.0.0.1 with its own Header Auth credential; the secret is also in the Windows Credential Manager entry `alert.credential_target`. |
@@ -38,6 +39,7 @@ Do them in order. Each needs its own OK; the step says what reaches the courier 
 | L4 | One supervised `download --month 2026-11`; check the two staged files. | one visit |
 | L5 | Alert path, under the n8n safety router: re-import `XB Ops Alert Email` with system `COURIER` (it keeps its published state and credentials), import `Courier Statements - Sign-in Alert Email` inactive, set its webhook path, create its own Header Auth credential, save the same secret in the Credential Manager entry, send one test event to the owner, then activate. Set `alert.enabled: true`. | none (n8n and Gmail) |
 | L6 | Switch the task to full mode: `keep_alive_only: false` (download from the 2nd plus the daily visit). | daily |
+| L6a | Copy each statement into the shared drive folder: see "Step L6a" below. | none |
 | L7 | The owner removes the courier password from the PC's secret store (no longer used by anything). | none |
 
 Until L5, a stop still latches (no further visits) but sends no email: check `session-info` during L3.
@@ -73,6 +75,24 @@ Not between 09:15 and 09:45. Needs an OK for the task, and the task account's Wi
 
 **Undo:** delete the task, run the old clone's installer the same way, enable the task, and make the shortcut again from the old clone. The state file works with both versions; the old one ignores the extra table. Keep the old clone until the new one has had a good daily run.
 
+### Step L6a: copy each statement into the shared drive folder
+
+From this step on, every filed statement is copied into the shared drive's Finance folder by itself, the two November 2026 files first. The bot does not open the portal in this step. Not between 09:15 and 09:45 (the daily run), and between 08:15 and the next 07:30 for the health check.
+
+Readers come first: the health check must know the new status file, and the alert workflow the new event, before `paths.drive_dir` is set. Until it is set, the new version writes the same status file as before and copies nothing, so steps 1 to 4 change nothing the owner sees.
+
+1. **Health email (n8n):** back up the live `XB Daily Health`, compare it with the export of the version that is live, and update it from the export at this change's merge commit or later, the same way as [HC1](daily_health_check.md#courier-statements) (private values and node ids carried in, workflow kept active, `staticData` never sent).
+2. **Health checker:** move its pinned clone to the same commit; `check-settings`, then `run --no-send`: `courier_statements` stays `OK`.
+3. **Courier alert (n8n):** if step L5 is done, update `Courier Statements - Sign-in Alert Email` from the same export with its webhook path, credential and called workflow carried in, and read it back. If L5 is not done, import this version there. Without it the copy still runs, but a failed copy's email is refused (`COURIER_KEYS`, HTTP 400; the run shows `send_failed` and sends it again the next day).
+4. **Downloader:** move the task and the shortcut to a clone at the same commit, as in step L3a (steps 1 to 5).
+5. **The folder:** in File Explorer on this PC, as the task's Windows user, confirm that the Finance folder opens and that a file made there by hand shows in the shared drive on the web; delete that file. Back up the private config, set `paths.drive_dir` to the folder, and run `check-config`: `LL_OK` with `shared_drive_copy` true.
+6. **First copy:** run `download --month 2026-11`. The month is already filed, so no browser opens: it ends `LL_ALREADY_FILED`, and `copy.copied` lists every filed month twice (`summary` and `breakdown`), `2026-11` among them. Compare the SHA-256 of both files in the folder with the staged ones, and check that both show in the shared drive on the web.
+7. **After the next 09:30 run:** `last_run_status.json` has `schema` `xb.courier_statements.status.v2` and `copies_waiting` 0, and the 07:30 health check shows `courier_statements` `OK`.
+
+**Undo:** set `paths.drive_dir` back to `null`. Nothing more is copied; files already copied stay, and the state file works with the older version too.
+
+**Older months.** The months before November 2026 are fetched by hand, each with the Controller's OK for the portal visit: `list` shows which months the portal still has, then one `download --month <YYYY-MM>` per month, in any order. Each is filed and, after step 6, copied in the same run (months fetched before step 6 are copied by the first run after it). Fetching an older month does not change what the daily run looks for. At the end, compare the months `list` showed with `session-info`: `shared_drive.waiting` names every filed month that is not in the folder and why. A month the portal does not list ends `LL_NOT_YET_AVAILABLE`: name it in the report as not available.
+
 ## Day-to-day checks
 
 ```powershell
@@ -81,6 +101,7 @@ python -m courier_statement_downloader --config <courier.local.json> session-inf
 
 - `latch` not null: the session ended on `since` for `reason`; `alert` says whether the email went out (`sent`, `send_failed`, `pending`, `disabled` or `shown`; `shown` means the stop was on the sign-in console's screen only, and the next daily run sends the email). The fix is always the owner's sign-in.
 - `last_guard_stop`: the newest run the guard stopped, with the day, the code and each refused request (see below); `null` when there was none since step L3a.
+- `shared_drive`: `null` until step L6a; then how many months are in the shared drive folder (`copied_months`) and which filed months are not yet, with the reason (`waiting`).
 - `next_action`: `download`, `keep_alive`, `none` or `latched`.
 - `numbers`: how long the session may last (see the package README). `"busy"` means a run or the sign-in window holds the profile.
 
@@ -90,7 +111,21 @@ python -m courier_statement_downloader --config <courier.local.json> session-inf
 | `LL_NOT_YET_AVAILABLE` | Last month is not listed yet; the next day tries again | A builder, if it lasts past the 12th |
 | `LL_SIGN_IN_NEEDED`, `LL_WRONG_ACCOUNT` | Latched; one email sent | The owner signs in with the shortcut |
 | `LL_GUARD_BLOCKED`, `LL_LAYOUT_DRIFT`, `LL_FILE_INVALID`, `LL_STATE_ERROR`, `LL_UNEXPECTED_ERROR`, `LL_DUPLICATE_CONFLICT` | Stopped without filing; the portal or the PC changed. `LL_LAYOUT_DRIFT` with `drift.key` `account_source`: the profile answer's field moved; fix it from the drift note (see the executor re-run above) | A builder looks before the next run (disable the task if it repeats) |
+| `LL_COPY_FAILED` | The portal step was fine, but a filed statement could not be copied to the shared drive folder; one email sent, and each run tries again (see below) | A person or a builder, by the reason |
 | `LL_BROWSER_UNAVAILABLE`, `LL_CONFIG_INVALID` | Set-up problem | A builder |
+
+### After a failed copy
+
+The statement itself is filed on this PC; only its copy is missing. `session-info` names each month that waits and why:
+
+| Reason | What to do |
+|---|---|
+| `folder_missing` | Google Drive is not running or not signed in on this PC, or the folder was moved or renamed. Start Google Drive, or correct `paths.drive_dir`. The bot never makes the folder. |
+| `different_file` | A different file with the same name is in the folder. The bot never overwrites it: a person compares the two and renames or moves theirs away. |
+| `staged_file` | The staged file on this PC is missing or has changed since it was filed. A builder finds out why and puts the filed version back (same SHA-256). |
+| `write_failed`, `readback_mismatch` | The folder refused the write, or the copy did not match. Check free space and Google Drive's own messages; a builder looks if it repeats. |
+
+The next daily run copies it. To try at once without a portal visit, run `download --month <YYYY-MM>` for a month that is already filed.
 
 ### After `LL_GUARD_BLOCKED`
 
