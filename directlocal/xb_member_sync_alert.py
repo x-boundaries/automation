@@ -438,7 +438,8 @@ MISSED_KINDS = ("new", "monday")
 # One case as ``xb_member_sync.py missed-matches`` prints it, and as the event carries it.
 MISSED_CASE_KEYS = ("case_ref", "member_ref", "customer_masked", "member_no_masked", "code", "signed_up_day",
                     "member_created_day", "names_match", "found_day")
-MISSED_CODES = ("memberno_exists_outside_window", "created_time_missing", "memberno_conflict")
+NEAR_NUMBER_CODE = "memberno_one_slip_away"
+MISSED_CODES = ("memberno_exists_outside_window", "created_time_missing", "memberno_conflict", NEAR_NUMBER_CODE)
 MISSED_CASES_MAX = 10  # cases per email; the rest are counted (``more``) and go out at the next run
 MISSED_ANNOUNCED_MAX = 5000
 REF_RE = {"case_ref": re.compile(r"^c-[0-9a-f]{20}$"), "member_ref": re.compile(r"^m-[0-9a-f]{20}$")}
@@ -507,6 +508,14 @@ def check_missed_event(event: Mapping[str, Any]) -> None:
     _require(len(cases) + event["more"] <= event["open_count"], "missed_event_more_invalid")
 
 
+def announced_key(case: Mapping[str, Any]) -> str:
+    """What the state remembers of a sent case. A near number's case can be
+    replaced by the same-number case of the same sign-up (same case ref, other
+    instructions), so it is remembered apart and the new one is sent too."""
+
+    return case["case_ref"] + ("/near" if case["code"] == NEAR_NUMBER_CODE else "")
+
+
 def read_missed_state(out_dir: Path) -> dict[str, Any]:
     try:
         state = json.loads((out_dir / MISSED_STATE_NAME).read_text(encoding="utf-8"))
@@ -565,7 +574,8 @@ def post_event(send: Mapping[str, Any], event: Mapping[str, Any], cred_reader: C
 def missed_after_run(open_cases: Mapping[str, Any], sync_config: str, *, now: datetime,
                      cred_reader: Callable[[str], str] | None = None,
                      poster: Callable[[str, Mapping[str, str], bytes, int], int] | None = None) -> tuple[str, int | None]:
-    """(status, HTTP status). Never raises. New cases go out once (on the day each is found); on a
+    """(status, HTTP status). Never raises. New cases go out once (on the day each is found, and
+    once more when the right number replaces a near number's case); on a
     Monday one reminder lists every open case, once that day. A case leaves the state when it is no
     longer open (linked or dismissed). No open case, no email."""
 
@@ -573,7 +583,7 @@ def missed_after_run(open_cases: Mapping[str, Any], sync_config: str, *, now: da
     local = now.astimezone(SGT)
     day = local.strftime("%Y-%m-%d")
     cases = list(open_cases["cases"]) if isinstance(open_cases, Mapping) else []
-    refs = {case["case_ref"] for case in cases}
+    keys = {announced_key(case) for case in cases}
     state = {"announced": [], "monday": None}
 
     def finish(result: str, http_status: int | None = None, announced: list[str] | None = None,
@@ -582,7 +592,7 @@ def missed_after_run(open_cases: Mapping[str, Any], sync_config: str, *, now: da
             return result, http_status
         last = {"at": local.strftime("%Y-%m-%dT%H:%M"), "status": result, "http_status": http_status, "open_cases": len(cases)}
         try:
-            write_missed_state(out_dir, [r for r in state["announced"] if r in refs] + (announced or []), monday or state["monday"], last)
+            write_missed_state(out_dir, [k for k in state["announced"] if k in keys] + (announced or []), monday or state["monday"], last)
         except AlertError:
             return "state_write_failed", http_status
         return result, http_status
@@ -599,7 +609,7 @@ def missed_after_run(open_cases: Mapping[str, Any], sync_config: str, *, now: da
         except AlertError:
             return "output_dir_invalid", None
         state = read_missed_state(out_dir)
-        new = [case for case in cases if case["case_ref"] not in state["announced"]]
+        new = [case for case in cases if announced_key(case) not in state["announced"]]
         monday = local.weekday() == 0 and state["monday"] != day
         if not new and not monday:
             return finish("none")
@@ -611,7 +621,7 @@ def missed_after_run(open_cases: Mapping[str, Any], sync_config: str, *, now: da
                                    open_count=max(len(cases), int(open_cases["open_count"])), now=now)
         result, http_status = post_event(settings["send"], event, cred_reader, poster)
         if result == "sent":
-            return finish("sent", http_status, [case["case_ref"] for case in listed], day if monday else None)
+            return finish("sent", http_status, [announced_key(case) for case in listed], day if monday else None)
         return finish(result, http_status)
     except Exception:  # noqa: BLE001 - a missed-match bug must never change the sync's result
         try:

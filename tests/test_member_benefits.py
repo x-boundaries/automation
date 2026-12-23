@@ -1890,16 +1890,16 @@ def make_voided_sync_ledger(root: Path, store: str, shop: str) -> Path:
     return root / sync.LINK_VOIDS_FILE
 
 
-def make_undone_sync_ledger(root: Path, store: str, shop: str) -> Path:
+def make_undone_sync_ledger(root: Path, store: str, shop: str, code: str = sync.LINK_PAIR_CODE) -> Path:
     """#268 row 22 undo: a sync ledger (made by the sync's own code) where
-    customer 1 was hand-linked to sg(1) by link-pair and the owner undid it;
-    customer 2 is an ordinary link."""
+    customer 1 was linked to sg(1) by link-pair (or, with ``code``, by the
+    older-member rule) and the owner undid it; customer 2 is an ordinary link."""
 
     ledger = sync.SyncLedger(root, check_custody=False)
     try:
         ledger.init_meta(autocount_book="AED_TESTINGAPI", store_gid=store, shop_domain=shop)
         with ledger.tx() as conn:
-            ledger.add_link(conn, customer_gid(1), sg(1), "matched", sync.LINK_PAIR_CODE)
+            ledger.add_link(conn, customer_gid(1), sg(1), "matched", code)
             ledger.add_link(conn, customer_gid(2), sg(2), "matched", "test")
         ledger.mark_undo_readers_ready()
         sync.undo_link_pair(ledger, claims=sync.ClaimLinks({}, {}), customer_ref=ledger.ref("c", customer_gid(1)),
@@ -1938,6 +1938,11 @@ class SyncLinkVoidTests(Base):
         self.assertEqual(links.by_gid, {customer_gid(2): sg(2)})
         self.assertNotIn(sync.member_no_key(sg(1)), links.by_key)
         self.assertEqual(hashlib.sha256(sidecar.read_bytes()).hexdigest(), before)
+
+    def test_an_undone_older_member_link_is_out(self):  # #268 row 53
+        make_undone_sync_ledger(self.sync_root, STORE_GID, SHOP, sync.OLDER_MEMBER_LINK_CODE)
+        self.assertEqual(bm.SyncLinks.load(self.sync_root, self.cfg()).by_gid, {customer_gid(2): sg(2)})
+
 
 class SyncLedgerReadOnlyTests(Base):
     def make_sync_ledger(self, *, book="AED_TESTINGAPI", store=STORE_GID, shop=SHOP) -> Path:
