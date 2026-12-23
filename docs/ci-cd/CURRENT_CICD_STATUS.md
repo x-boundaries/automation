@@ -28,7 +28,7 @@ runs only when a listed path changes. Main only requires the `personal-data`,
 | `toolkit-programme-sweep-gate.yml` | Schedule, issues, comments, pull request, manual | Toolkit template: starts the programme sweep only when there is work |
 | `toolkit-programme-sweep.yml` | Main push, schedule, manual | Toolkit template: the programme records refresh |
 | `town-council-notice-intake-tests.yml` | Pull request (paths), manual | Town council notice intake n8n Code-node contracts and export validation |
-| `windows-full-suite.yml` | Pull request (both member workflows' paths), main push (member-gateway paths), weekly, manual | The repository's whole offline suite on Windows in eleven legs |
+| `windows-full-suite.yml` | Pull request (both member workflows' paths, any workflow file), main push (member-gateway paths), weekly, manual | The repository's whole offline suite on Windows in eleven legs |
 | `xb-kit-retagger-tests.yml` | Pull request (paths), manual | Kit re-tagger n8n Code-node contracts and export validation |
 | `xt-trip-discount-codes-tests.yml` | Pull request (paths), manual | XT trip discount codes and XT till status email contracts, intake sheet script tests, export validation |
 
@@ -72,8 +72,10 @@ reported the same ten check names. Now only this workflow runs them.
 
 - Its pull request paths are the member-gateway and member-create-uat path
   lists together, plus its own file and guard, so it runs whenever either member
-  workflow would. Main pushes use the member-gateway paths, as before; it also
-  runs weekly (`cron: "17 14 * * 0"`, Sunday 22:17 SGT) and on manual dispatch.
+  workflow would, plus every workflow file, so its check-name guard (below) runs
+  on a pull request that adds or edits any workflow. Main pushes use the
+  member-gateway paths, as before; it also runs weekly (`cron: "17 14 * * 0"`,
+  Sunday 22:17 SGT) and on manual dispatch.
 - Every leg checks out full history on the asserted literal head, installs
   tzdata, runs the PowerShell parse check of the create-UAT scripts and runs with
   `PYTHONPATH=member_gateway/src`: the union of the two old setups. The
@@ -107,15 +109,22 @@ reported the same ten check names. Now only this workflow runs them.
   test, so a new module always runs. Modules run only by the ubuntu jobs stay in
   the Windows legs. A stale selector, a test two legs select, an empty leg or a
   targeted module that contributes no test fails the leg. Each leg ends with a
-  `seconds per module` line, the input for the next rebalance; since 22 Dec 2026
-  each module's seconds include its class and module setup and teardown, so they
-  add up to the leg's whole test run. Unsplit it took about 23-32 min on hosted
-  Windows (Dec 2026). Four legs took 6-10.8 min a job over six main runs (18-21
-  Dec; about 30.5 min of test time in all), over the 5-7 min target, so a fifth
-  leg was added and the legs were re-split by those runs' per-module seconds to
-  about 6.1 min of test time each. The AP poster bridge module (each test starts
-  Windows PowerShell 5.1; about 8 min in all) is split by test across legs 1
-  and 3.
+  `seconds per module` line, the input for the next rebalance: each module's
+  seconds include its own class and module setup and teardown, never the next
+  module's, and add up to the leg's whole test run. Unsplit it took about 23-32
+  min on hosted Windows (Dec 2026). Four legs took 6-10.8 min a job over six
+  main runs (18-21 Dec; about 30.5 min of test time in all), over the 5-7 min
+  target, so a fifth leg was added. Over the first seven main runs (22 Dec) the
+  five legs took a median 6.7, 6.8, 7.3, 7.9 and 7.7 min a job (4.3-7.2,
+  5.3-8.0, 5.8-11.0, 5.7-8.8 and 6.1-8.1), so on 23 Dec they were split again by
+  the average per-module seconds of those runs and one more: from 332, 371, 446,
+  427 and 457 s of test time to about 413, 398, 400, 415 and 406 s, near 7.3 min
+  a job. The four whole modules whose times swing most (the expiry probe, stock
+  balance, create-UAT approval and member sync) are in four different legs. One
+  slow runner can still add 2 min to a leg, and five legs cannot go below about
+  6.8 min of test time each, so 5-7 min a job needs a sixth. The AP poster
+  bridge module (each test starts Windows PowerShell 5.1; about 7.3 min in all)
+  is split by test across legs 1 and 3.
   `tests/test_windows_full_suite_ci.py` proves the matrix equals the runner's
   legs and, test by test against a plain discover, that the targeted jobs plus
   the five legs run every accepted test exactly once.
@@ -126,7 +135,10 @@ reported the same ten check names. Now only this workflow runs them.
   runner) come from outside the pinned text. The path lists are checked against
   the two member workflows: a path added to either one and not here, a path of
   neither, a duplicate or a broad wildcard fails. It also fails if either member
-  workflow runs a Windows leg again or shares a check name with this one.
+  workflow runs a Windows leg again, or if any other file in
+  `.github/workflows/` could report one of these legs' check names: a job id or
+  `name:` that matches one (an expression counts as any text), or a job or name
+  written in a way the check cannot read.
 - Every action is pinned to a full commit SHA with its version in a comment. A
   concurrency group cancels a pull request's older run when a new commit is
   pushed; main pushes, the weekly run and manual runs are never cancelled.
