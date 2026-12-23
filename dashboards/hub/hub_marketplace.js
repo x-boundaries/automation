@@ -74,13 +74,13 @@
   }
   // One row for the figure, and one more for what changed after it was Confirmed.
   function rows(f, about) {
-    var out = [Object.assign({ line: NET_SALES, cents: f.cents, status: f.status }, about)];
-    if (f.changed) out.push(Object.assign({ line: CHANGED, cents: f.changed, status: f.status }, about));
+    var out = [Object.assign({ line: NET_SALES, cents: f.cents, status: f.status, changed: false }, about)];
+    if (f.changed) out.push(Object.assign({ line: CHANGED, cents: f.changed, status: f.status, changed: true }, about));
     return out;
   }
   function flat(lists) { return Array.prototype.concat.apply([], lists); }
 
-  /* monthRows, dayRows, orderRows (data, { month, platform, query }) -> [{ line, cents, status, ... }].
+  /* monthRows, dayRows, orderRows (data, { month, platform, query }) -> [{ line, cents, status, changed, ... }].
    * Orders: those still open or changed first, by day; query looks in the order number. */
   function monthRows(data, sel) {
     return flat(pick(data, sel || {}).map(function (m) {

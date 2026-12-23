@@ -255,9 +255,9 @@ class MarginNoteTests(unittest.TestCase):
             return "sheet", [{"name": "T", "columns": [{"label": c} for c in columns], "rows": list(rows), **more}]
 
         got = run(sheet(["Month", "Margin before fees"], marginNote=note), sheet(["", "Shopee"], ["Sales", "1.00"], ["Profit after fees", "1.00"], marginNote=note),
-                  sheet(["", "Shopee"], [{"text": "Margin after fees", "v": None}, "1.0%"], marginNote=note), sheet(["Item", "AC1 margin %"], marginNote=note),
+                  sheet(["", "Shopee"], [{"text": "Margin after fees", "v": None}, "1.0%"], marginNote=note), sheet(["Item", "AC1 margin %"], marginNote=note), sheet(["Month", "After fees %"], marginNote=note),
                   sheet(["Item", "Units"], ["Marginal gloves", "2"], marginNote=note), sheet(["Item", "Margin %"], marginNote=""), sheet(["Item", "Margin %"]))
-        self.assertEqual([g["notes"] for g in got], [[note]] * 4 + [[]] * 3)
+        self.assertEqual([g["notes"] for g in got], [[note]] * 5 + [[]] * 3)
 
 
 if __name__ == "__main__":

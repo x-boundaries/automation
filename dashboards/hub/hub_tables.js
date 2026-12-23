@@ -123,7 +123,7 @@
    * margin or a profit (a column title or a row's first cell says so), and nowhere else. */
   function showsMargin(cols, rows) {
     return cols.map(function (c) { return c.label; }).concat(rows.map(function (r) { return r[0] && typeof r[0] === "object" ? r[0].text : r[0]; }))
-      .some(function (t) { return /\b(margins?|profits?)\b/i.test(String(t == null ? "" : t)); });
+      .some(function (t) { return /\b(margins?|profits?|(before|after) fees)\b/i.test(String(t == null ? "" : t)); });
   }
   function sheet(spec) {
     var cols = spec.columns || [], rows = spec.rows || [];

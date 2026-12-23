@@ -596,7 +596,8 @@ class ReportTests(HubCase):
     def test_home_names_a_final_month_whose_cost_moved_whatever_month_is_open(self):
         alerts = self.call(fn="alerts", itemDays=self.main["item_days"], feed=self.moved(), month="2026-11")
         (item,) = [a for a in self.call(fn="attention", alerts=alerts)["items"] if a["kind"] == "cost_moved"]
-        self.assertEqual((item["title"], item["open"], item["page"]), ("The cost of Oct 2026 changed in AutoCount after the month was final", "Open Data issues", "checks"))
+        self.assertEqual((item["title"], item["open"], item["page"], item["month"]),
+                         ("The cost of Oct 2026 changed in AutoCount after the month was final", "Open Data issues", "checks", "2026-10"))
         self.assertIn("S$2.05 less", item["detail"])
         self.assertNotIn("cost_moved", {a["kind"] for a in self.main_call("alerts", month="2026-11")})
 

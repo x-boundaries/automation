@@ -1221,7 +1221,7 @@
     var moved = input.feed ? input.feed.months.filter(function (x) { return x.costMoved; }) : [];
     if (moved.length) {
       out.push({ kind: "cost_moved", level: "warn", word: "Cost moved", title: "The cost of " + moved.map(function (x) { return x.label; }).join(", ") + " changed in AutoCount after the month was final",
-        detail: moved.map(costMovedText).join("\n"), page: "checks", count: moved.length,
+        detail: moved.map(costMovedText).join("\n"), page: "checks", month: moved[moved.length - 1].month, count: moved.length,
         how: "Every night the cost AutoCount has now for each document of a Final month is compared with the cost the month was read with. AutoCount works costs out again when a goods receipt is entered late or costs are recalculated. The month is only read again after the owner's OK." });
     }
     // 4. Lost demand.

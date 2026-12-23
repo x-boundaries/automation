@@ -65,6 +65,7 @@ class HubMarketplaceTest(made_up.SalesCase):
             ("Shopee", "Net sales", 20000, "Confirmed", 11, 0), ("Shopee", "Changed after Confirmed", -10000, "Confirmed", 11, 0),
             ("Lazada", "Net sales", 15000, "Provisional", 11, 1)])
         self.assertEqual(rows[0]["label"], "Nov 2026")
+        self.assertEqual([r["changed"] for r in rows], [False, True, False])
 
     def test_the_rows_are_the_tools_own_tables(self):
         """The Hub and the finance files must never say two things."""
