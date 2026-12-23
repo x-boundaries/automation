@@ -10,7 +10,8 @@ Commands (run by hand on the AutoCount server):
   members        no login: the DLL hashes to pin and the item members this AutoCount build has
   run            a dry run: SQL reads only, no AutoCount login; names every problem at once
   run --write    the probe itself
-  cleanup        the fake items still in the book; with --write, delete them (or make them inactive)
+  cleanup        the fake items still in the book; with --write, delete them (or make them inactive);
+                 exit 0 only when none is left, not even an inactive one
 
 Safety: the only book is AED_TESTINGAPI; sa and administrators are refused; the AutoCount DLLs must match
 their pins; nothing is written without --write; a STOP file in the state folder ends a run before its next
@@ -94,6 +95,8 @@ REQUIRED_TRIES = (("ItemCode",), ("ItemCode", "Description"), ("ItemCode", "Desc
                   ("ItemCode", "Description", "ItemGroup", "UOM", "Rate"))
 # Fixed names for what an AutoCount refusal is about; its message never leaves the bridge.
 HINTS = ("duplicate", "required", "too_long", "item_code", "item_group", "description", "uom", "barcode", "costing", "tax", "access_right", "in_use")
+# A database that refuses a missing value answers with one of these types, not with AutoCount's own refusal.
+NULL_REFUSALS = ("System.Data.SqlClient.SqlException", "System.Data.NoNullAllowedException")
 SET_RE = re.compile(r"\A(?:(?:property|udf):[A-Za-z0-9_]{1,64}|no_member|read_only|refused)\Z")
 
 
@@ -331,8 +334,8 @@ class ItemProbe:
         facts = report.value["facts"]
         # Every question has its answer, the call and SQL agree on it, and nothing is left behind.
         ok = (facts["create"] == {"saved": True} and not facts["not_proved"] and facts["duplicate"]["outcome"] == "refused"
-              and facts["cleanup"]["delete"] == {"done": True} and facts["required_fields"]["outcome"] == "accepted"
-              and report.value["item_left"] == "none")
+              and facts["required_fields"]["outcome"] == "accepted" and self._deleted(facts["cleanup"])
+              and self._deleted(facts["cleanup_after_required"]) and report.value["item_left"] == "none")
         report.save(result="done", ok=ok)
         return (ap.EXIT_OK if ok else ap.EXIT_ATTENTION), report.value
 
@@ -342,8 +345,9 @@ class ItemProbe:
         items = self.reader.probe_items()
         unit_rows = self.reader.unit_rows()  # shown, never touched: no AutoCount call removes a unit row without its item
         if not write or problems:
-            ok = not problems and not unit_rows
-            report.save(result="refused" if write else "dry_run", ok=ok, problems=problems, items=list(items), unit_rows=unit_rows)
+            ok = not problems and not items and not unit_rows
+            states = {code: "active" if active else "inactive" for code, active in items.items()}
+            report.save(result="refused" if write else "dry_run", ok=ok, problems=problems, items=states, unit_rows=unit_rows)
             return (ap.EXIT_OK if ok else ap.EXIT_ATTENTION), report.value
         left: dict[str, str] = {}
         detail: dict[str, Any] = {}
@@ -356,7 +360,7 @@ class ItemProbe:
             report.save(result="stopped", left=left, cleanup=detail)
             return ap.EXIT_STOPPED, report.value
         unit_rows = self.reader.unit_rows()
-        ok = all(state in ("none", "inactive") for state in left.values()) and not unit_rows
+        ok = all(self._deleted(done) for done in detail.values()) and not unit_rows
         report.save(result="done", ok=ok, left=left, unit_rows=unit_rows, cleanup=detail)
         return (ap.EXIT_OK if ok else ap.EXIT_ATTENTION), report.value
 
@@ -484,10 +488,34 @@ class ItemProbe:
         else:
             outcome = "refused_but_changed" if changed else "refused"
         refusal = clean_refusal(answer.get("refusal"))
-        about_the_code = refusal and (refusal["code"] == "ac2_refused_duplicate" or "duplicate" in refusal.get("hints", "").split(","))
-        if outcome == "refused" and not about_the_code:
+        if outcome == "refused" and not self._about_the_code(refusal):
             outcome = "refused_unclear"
         return {"outcome": outcome, **({"refusal": refusal} if refusal else {})}
+
+    @staticmethod
+    def _hints(refusal: Mapping[str, str]) -> set[str]:
+        return set(refusal.get("hints", "none").split(",")) - {"none"}
+
+    @staticmethod
+    def _about_the_code(refusal: Mapping[str, str] | None) -> bool:
+        """AutoCount itself refused a duplicate, and named nothing but the item code."""
+
+        if not refusal:
+            return False
+        hints = ItemProbe._hints(refusal)
+        duplicate = refusal["code"] == "ac2_refused_duplicate" or (refusal["code"] == "ac2_refused_other" and "duplicate" in hints)
+        return duplicate and hints <= {"duplicate", "item_code"}
+
+    @staticmethod
+    def _about_a_missing_field(refusal: Mapping[str, str] | None) -> bool:
+        """A value is required, and nothing says the refusal is about something else. The hint "required" also
+        matches "must not", so a right, a duplicate, a length or an item in use beside it is not this."""
+
+        if not refusal:
+            return False
+        hints = ItemProbe._hints(refusal)
+        said = refusal["code"] == "ac2_refused_other" or (refusal["code"] == "ac2_call_failed" and refusal.get("exception_type") in NULL_REFUSALS)
+        return said and "required" in hints and not hints & {"duplicate", "too_long", "access_right", "in_use"}
 
     @staticmethod
     def _required(answer: Mapping[str, Any], item: Mapping[str, Any] | None, unit: Mapping[str, Any], fields: Mapping[str, str]) -> dict[str, Any]:
@@ -510,7 +538,16 @@ class ItemProbe:
             return {"outcome": "answer_and_book_differ", **out}
         if accepted is None:
             return {"outcome": "all_tries_refused", **out}
+        # A shorter list was not enough only when AutoCount missed a field in it.
+        if not all(ItemProbe._about_a_missing_field(t.get("refusal")) for t in tries[:-1]):
+            return {"outcome": "refused_unclear", **out}
         return {"outcome": "accepted", "accepted_with": accepted, **out}
+
+    @staticmethod
+    def _deleted(done: Mapping[str, Any]) -> bool:
+        """AutoCount said it deleted the item, and SQL agrees."""
+
+        return done["delete"] == {"done": True}
 
     def _clean(self, code: str) -> tuple[dict[str, Any], str]:
         """Delete the fake item, else make it inactive. SQL says which it is now."""

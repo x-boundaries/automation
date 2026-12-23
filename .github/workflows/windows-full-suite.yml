@@ -223,6 +223,8 @@ on:
       - "tests/test_autocount_arap_aging.py"
       - "scripts/autocount_arap_tracking.py"
       - "tests/test_autocount_arap_tracking.py"
+      - "scripts/autocount_ap_lists.py"
+      - "tests/test_autocount_ap_lists.py"
       - "tests/fixtures/arap_dashboard_feed.fake.fixture"
       - "scripts/install_autocount_arap_aging_task.ps1"
       - "config/autocount_arap_aging.example.json"

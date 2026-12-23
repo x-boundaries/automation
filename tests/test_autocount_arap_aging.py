@@ -84,6 +84,8 @@ PINNED_QUERY_SHA256 = {
     "ap_deposit": "5390c6f6c329619a0def1a5b2fd0650795e73ef0faced80ee57c39141bd5f1c5",
     "ap_invoice": "238695d1b62894080fe8757b3cb36bb75e88bf94c4d2b3d6273cbd3bf92e7bf1",
     "ap_knockoffs": "faf9b9e5e3781503901e6f69278bd9d7790f6471fd54c1aad8f26285c225579b",
+    "ap_list_accounts": "9b0849904e486f45a0cbf2fafd2d023ae5e18c6ec7b7ac091d194cacf43f0e5c",
+    "ap_list_tax_codes": "8003edafff96457812fd8bfb52cc7a0ba5a372b0bcf24d180ca209832a379608",
     "ap_parties": "b5a32a02792bae7de2567b8bec6fcd522298e1d263de2e778fb0acdfba5490f0",
     "ap_payment": "4321022ad7464e248786ef9f5d6deecffa7fa56c2083bcb419b239b0934fe54d",
     "ar_credit_note": "1078bb384f091a373bedb680d5660acf39154d9e6ec75dd4c23523bfd5042381",
@@ -1331,9 +1333,9 @@ class ReadOnlyContractFix1Tests(unittest.TestCase):
         with self.assertRaises(arap.ConfigError):
             arap.assert_read_only("  VALUES (1)")
 
-    def test_the_17_pinned_query_texts_still_pass_the_stricter_check(self):
+    def test_the_19_pinned_query_texts_still_pass_the_stricter_check(self):
         texts = arap.all_query_texts()
-        self.assertEqual(len(texts), 17)
+        self.assertEqual(len(texts), 19)
         self.assertEqual(set(texts), set(PINNED_QUERY_SHA256))
         for name, text in texts.items():
             with self.subTest(name=name):
