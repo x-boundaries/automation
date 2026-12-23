@@ -216,14 +216,30 @@ class CodeTests(tsi.StockFolder):
                "tie_out": "do not add up", "report_invalid": "did not pass the email check"}
         for (code, part), r in zip(cases, self.check(*[self.held_event(*c) for c in cases])):
             with self.subTest(code=code, part=part):
-                key = "stock_issues_monthly_held:" + code
+                key = "stock_issues_monthly_held:%s:%s" % (code, part)  # the part too: the sender folds by key
                 self.assertEqual((r["call"]["system"], r["call"]["severity"], r["call"]["key"]), ("AC2-STOCK", "ERROR", key))
                 self.assertIs(r["accepted"]["valid"], True, r["accepted"])
                 lines = r["call"]["lines"]
-                self.assertTrue(lines[0].startswith("The monthly stock issue email for 2026-12 was not sent: "), lines[0])
-                self.assertIn("its own record" if part == "state" else why[code], lines[0])
+                if part == "state":  # it cannot know whether the email went, so it must not say that it did not
+                    self.assertIn("cannot read its own record", lines[0])
+                    self.assertIn("If the email for 2026-12 has arrived, only the record needs fixing.", lines[1])
+                    self.assertNotIn("was not sent", "\n".join(lines))
+                else:
+                    self.assertTrue(lines[0].startswith("The monthly stock issue email for 2026-12 was not sent: "), lines[0])
+                    self.assertIn(why[code], lines[0])
                 self.assertIn('docs/stock_issues_monthly.md, "A held month"', "\n".join(lines))
+                self.assertIn("up to 31 Jan 2027.", "\n".join(lines))
                 self.assertIn("Code: %s | Part: %s | Run: si-20270101T120000-abc123" % (code, part), lines)
+
+    def test_the_alert_names_the_last_day_and_says_the_email_is_not_sent_after_it(self):
+        for month, now, last in (("2026-12", datetime(2027, 1, 31, 15, 59), "31 Jan 2027"),
+                                 ("2028-01", datetime(2028, 1, 31, 16, 0), "29 Feb 2028"),  # 1 Feb in Singapore
+                                 ("2027-11", datetime(2027, 12, 1, 4, 0), "31 Dec 2027")):
+            event = dict(self.held_event("files_missing", "manifest"), month=month)
+            (r,) = self.check(event, now_ms=int(now.replace(tzinfo=timezone.utc).timestamp() * 1000))
+            with self.subTest(month=month):
+                self.assertIn("The task tries again by itself every day up to %s. If it is not fixed by then, the email "
+                              "for %s is never sent." % (last, month), r["call"]["lines"])
 
     def test_an_event_outside_the_contract_is_rejected(self):
         good, held = self.sent_event(), self.held_event("stale_data", "manifest")
@@ -276,7 +292,7 @@ class CodeTests(tsi.StockFolder):
 
     def test_the_answers_the_task_reads(self):
         send = {"valid": True, "outcome": "send", "key": "STOCK_ISSUES_MONTHLY:month:2026-12"}
-        held = {"valid": True, "outcome": "held", "key": "stock_issues_monthly_held:tie_out"}
+        held = {"valid": True, "outcome": "held", "key": "stock_issues_monthly_held:tie_out:month_file"}
         table = [
             (send, {"outcome": "sent", "reason": ""}, 200, False),
             (send, {"outcome": "held", "reason": "NOTICE_DUPLICATE"}, 200, False),

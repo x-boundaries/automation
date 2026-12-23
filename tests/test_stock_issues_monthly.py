@@ -43,6 +43,7 @@ JAN_1 = date(2027, 1, 1)
 NINE = datetime(2027, 1, 1, 9, 0)
 NOON = datetime(2027, 1, 1, 12, 0)
 FREE_TEXT = "FAKE-PERSON"
+HAN = "\u767b\u5c71"  # a name with nothing left in plain letters
 
 
 def fake_item(code, brand, model, style, description="Fake item", group="XB"):
@@ -234,6 +235,38 @@ class ReportTests(StockFolder):
         self.book.issue("2026-12-10", "bday", [("FAKE-1", 1), ("FAKE-2", 1)])
         self.publish()
         self.assertEqual(self.cells(self.report(), "By model")[0][0], "Fake bottle 750ml")
+
+    def test_a_name_without_plain_letters_gets_another_name_and_never_holds_the_month(self):
+        """One such brand, style or description once refused the whole report until the code was changed."""
+        for change, name, brand in (({"ItemBrand": HAN}, "Camp Mug", "Brand name not shown"),
+                                    ({"Desc2": HAN, "ItemDescription": "Mug 300ml"}, "Mug 300ml", "Fake Two"),
+                                    ({"Desc2": HAN, "ItemDescription": HAN}, "FAKE-B", "Fake Two"),
+                                    ({"Desc2": "", "ItemDescription": HAN}, "FAKE-B", "Fake Two")):
+            with self.subTest(change=sorted(change)):
+                self.doCleanups()  # a new book and folder for each case
+                self.setUp()
+                self.december()
+                self.items["FAKE-B"] = dict(self.items["FAKE-B"], **change)
+                self.publish()
+                self.assertEqual(self.job().run()[1]["post"], "posted")
+                report = self.posted[-1]["event"]["notices"][0]["report"]
+                self.assertIn([name, brand, "Gift", "4"], self.cells(report, "By model"))
+                self.assertIn([brand, "1", "4", "19.0%"], self.cells(report, "By brand"))
+
+    def test_a_model_with_no_readable_name_at_all(self):
+        item = si.Item(HAN, HAN, HAN, HAN, HAN, False)
+        self.assertEqual(si.model_name([item]), "Name not shown")
+        blank = si.Item("FAKE-1", "", "", "", "FM", False)
+        self.assertEqual(si.model_name([blank, blank._replace(code="FAKE-2", description="Fake bottle")]), "Fake bottle")
+
+    def test_a_month_with_more_returned_than_issued_reads_properly(self):
+        self.book.issue("2026-12-10", "customer exchange", [("FAKE-B", -3)])
+        self.book.issue("2026-12-11", "bday", [("FAKE-B", 1)])
+        self.publish()
+        report = self.report()
+        self.assertEqual(report["headline"], "2 units more came back on stock issues than left. Largest return: Exchange, 3 units.")
+        self.assertEqual((report["title"], report["kpis"][0]["value"]), ("Dec 2026: -2 units in 2 documents", "-2"))
+        self.assertEqual(sw.report_problem(report), "")
 
     def test_no_free_text_vendor_or_item_code_of_a_model_reaches_the_email(self):
         self.december()
@@ -436,6 +469,38 @@ class RunTests(StockFolder):
         self.assertEqual(self.job(datetime(2027, 1, 4, 9, 0)).run()[1]["post"], "posted")
         self.assertEqual([p["event"]["outcome"] for p in self.posted], ["held", "held", "send"])
 
+    def january(self):
+        """The scheduled runs of January, 09:00 to 12:00 every day; what was posted, as (when, code, part)."""
+        out = []
+        for day in range(1, 32):
+            for hour in range(9, 13):
+                before = len(self.posted)
+                self.job(datetime(2027, 1, day, hour, 0)).run()
+                out += [((day, hour), p["event"]["hold_code"], p["event"]["held_part"]) for p in self.posted[before:]]
+        return out
+
+    def test_a_month_held_to_its_end_alerts_on_the_1st_and_in_the_last_three_days_then_is_given_up(self):
+        self.assertEqual(self.january(), [((1, 12), "files_missing", "manifest"), ((29, 9), "files_missing", "manifest")])
+        self.december()
+        self.publish(date(2027, 2, 1))
+        self.assertEqual(self.job(datetime(2027, 2, 1, 9, 0)).run()[1]["month"], "2027-01")
+        self.assertIsNone(self.state()[DEC]["sent"])
+
+    def test_a_new_cause_with_the_same_code_alerts_too(self):
+        self.job(NOON).run()  # Google Drive is not there
+        self.december()
+        self.publish()
+        self.edit_manifest(lambda m: m.update(files=[f for f in m["files"] if "stock_issues" not in f["name"]]))
+        for hour in (9, 10):  # Drive is back, but the export did not write the month
+            self.job(datetime(2027, 1, 2, hour, 0)).run()
+        self.assertEqual([(p["event"]["hold_code"], p["event"]["held_part"]) for p in self.posted],
+                         [("files_missing", "manifest"), ("files_missing", "month_file")])
+
+    def test_an_unreadable_state_file_alerts_once_a_day(self):
+        self.record.mkdir()
+        (self.record / si.STATE_FILE).write_text("{", encoding="utf-8")
+        self.assertEqual(self.january(), [((day, 12), "unreadable", "state") for day in range(1, 32)])
+
     def test_a_failed_post_is_tried_again_and_never_marked_sent(self):
         self.december()
         self.publish()
@@ -447,7 +512,7 @@ class RunTests(StockFolder):
         (self.record / si.STATE_FILE).unlink()
         self.manifest_path.unlink()
         self.assertEqual([self.job(NOON).run()[0] for _ in range(3)], [1, 0, 0])  # a held alert is retried too
-        self.assertEqual(self.state()[DEC], {"sent": None, "held_posted": ["files_missing"]})
+        self.assertEqual(self.state()[DEC], {"sent": None, "held_posted": ["files_missing/manifest"]})
 
     def test_nothing_is_posted_while_sending_is_off(self):
         self.december()

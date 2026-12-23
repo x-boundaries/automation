@@ -190,7 +190,7 @@ ALERT_TITLES = {
 ALERT_CODES = [
     ("AC2-SALES", "ERROR", "sales_weekly_held:stale_data", "sales_weekly_held:stale_data",
      "[ Weekly Sales ] Email Not Sent"),
-    ("AC2-STOCK", "ERROR", "stock_issues_monthly_held:stale_data", "stock_issues_monthly_held:stale_data",
+    ("AC2-STOCK", "ERROR", "stock_issues_monthly_held:stale_data:manifest", "stock_issues_monthly_held:stale_data:manifest",
      "[ Monthly Stock Issues ] Email Not Sent"),
     ("AC2-SALES", "ERROR", "sales_monthly_held:tie_out", "sales_monthly_held:tie_out", "[ Monthly Sales ] Email Not Sent"),
     ("SIMBA-INV", "WARN", "needs_review_abc", "needs_review", "[ SIMBA Bills ] A Bill Needs a Check"),

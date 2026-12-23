@@ -11,7 +11,7 @@ that the nightly AC2 stock export delivers through Google Drive for desktop:
 It checks that the month file is there, belongs to that month, was built after the month ended, matches
 the manifest's hash and adds up to its own counts. If any check fails no report is built for anyone: the
 month is "held" and, from 12:00 on the 1st, ONE held event per cause is posted so n8n raises one
-operations alert. A month with no stock issue at all is reported as exactly that, with a WARN.
+operations alert, and one more in the last three days before the month is given up. A month with no stock issue at all is reported as exactly that, with a WARN.
 
 When every check passes it builds one report notice and posts it as an `xb.stock_issues_monthly.v1`
 event to the loopback n8n webhook (Header Auth secret from Windows Credential Manager). Python never
@@ -32,6 +32,7 @@ Docs: docs/stock_issues_monthly.md
 """
 
 import argparse
+import calendar
 import hashlib
 import json
 import sys
@@ -70,6 +71,8 @@ COUNTS = ("rows", "items", "documents", "units")
 
 # A section holds 25 rows: these, one row for the rest, and the Total.
 TOP_ROWS = 23
+# A month still held this close to the end of the next one alerts once more: after that it is never sent.
+LAST_DAYS = 3
 DEFINITIONS = "stock_issues_monthly.md"
 
 Item = namedtuple("Item", ITEM_FIELDS)
@@ -232,6 +235,15 @@ def counted(number, noun):
     return "%s %s%s" % (sw.qty_text(number), noun, "" if number == 1 else "s")
 
 
+def _shown(names, fallback):
+    """The first name with anything left in plain letters: one name must never hold the whole month."""
+    return next((text for text in (sw.ascii_text(n or "", sw.R_MAX_CELL) for n in names) if text), fallback)
+
+
+def _brand_name(brand, blank):
+    return sw.brand_label(_shown([brand], "Brand name not shown" if brand.strip() else blank))
+
+
 def _add_up(issues, key):
     """{key(issue): units}, in the order first seen."""
     out = defaultdict(Decimal)
@@ -258,10 +270,10 @@ def model_key(item):
 
 
 def model_name(items):
-    """One name for a model's items: their shared style name (Desc2), else the first item's description."""
-    styles = {i.desc2 or "" for i in items}
-    name = styles.pop() if len(styles) == 1 else ""
-    return sw.ascii_text(name or min(i.description or "" for i in items) or items[0].code, sw.R_MAX_CELL)
+    """One name for a model's items: their shared style name (Desc2), else a description, else an item code."""
+    styles = {i.desc2 for i in items}
+    return _shown([*(styles if len(styles) == 1 else ()), *sorted(i.description or "" for i in items),
+                   *(i.code for i in items)], "Name not shown")
 
 
 def _reason_section(month, total):
@@ -285,8 +297,7 @@ def _brand_section(month, total):
                          sw._percent_of(amount, total)]}
         return dict(out, style=style) if style else out
 
-    rows = [row(sw.brand_label(sw.ascii_text(b, sw.R_MAX_CELL)) if b.strip() else "No brand", [b])
-            for b in ranked[:TOP_ROWS]]
+    rows = [row(_brand_name(b, "No brand"), [b]) for b in ranked[:TOP_ROWS]]
     if ranked[TOP_ROWS:]:
         rows.append(row("Other brands (%d)" % len(ranked[TOP_ROWS:]), ranked[TOP_ROWS:], "muted"))
     rows.append(row("Total", ranked, "total"))
@@ -304,7 +315,7 @@ def _model_section(month, total):
     for key in ranked[:TOP_ROWS]:
         items = sorted({i.item for i in groups[key]}, key=lambda item: item.code)
         brand, model, item_code = key
-        row = {"cells": [model_name(items), sw.brand_label(sw.ascii_text(brand, sw.R_MAX_CELL)) if brand.strip() else "-",
+        row = {"cells": [model_name(items), _brand_name(brand, "-"),
                          _reason_cell(_add_up(groups[key], lambda i: i.reason)), sw.qty_text(units[key])]}
         code = sw.ascii_text(model or item_code, sw.R["MAX_TEXT"])
         if code and code != row["cells"][0]:
@@ -350,12 +361,18 @@ def build_report(month):
     total = sum((i.units for i in month.issues), sw.ZERO)
     documents = sum(month.docs.values())
     reasons = _add_up(month.issues, lambda i: i.reason)
-    top = _ranked(reasons)[0]
+    if total < 0:
+        most = min(reasons, key=lambda r: (reasons[r], r))
+        headline = "%s more came back on stock issues than left. Largest return: %s, %s." % (
+            counted(-total, "unit"), most, counted(-reasons[most], "unit"))
+    else:
+        top = _ranked(reasons)[0]
+        headline = "%s left stock on stock issues. Largest reason: %s, %s." % (
+            counted(total, "unit"), top, counted(reasons[top], "unit"))
     consigned = sum((i.units for i in month.issues if i.item.consignment), sw.ZERO)
     return dict(
         report, title="%s: %s in %s" % (label, counted(total, "unit"), counted(documents, "document")), status="INFO",
-        headline=sw.ascii_text("%s left stock on stock issues. Largest reason: %s, %s."
-                               % (counted(total, "unit"), top, counted(reasons[top], "unit")), sw.R["MAX_TEXT"]),
+        headline=sw.ascii_text(headline, sw.R["MAX_TEXT"]),
         kpis=[sw._kpi("Units", sw.qty_text(total)), sw._kpi("Documents", sw.qty_text(documents)),
               sw._kpi("Items", sw.qty_text(len({i.item.code for i in month.issues}))),
               sw._kpi("Consignment units", sw.qty_text(consigned))],
@@ -392,7 +409,7 @@ class StockIssuesRun:
 
     # -- state ------------------------------------------------------------------------------
     def load_state(self):
-        """{month: {"sent": time or None, "held_posted": [codes]}}, or Hold when the file cannot be trusted."""
+        """{month: {"sent": time or None, "held_posted": [causes]}}, or Hold when the file cannot be trusted."""
         path = self.record_dir / STATE_FILE
         if not path.exists():
             return {}
@@ -466,7 +483,7 @@ class StockIssuesRun:
         if hold:
             result = self.post_held(hold, slot["held_posted"])
             if result == "posted":
-                slot["held_posted"].append(hold.code)
+                slot["held_posted"].append(self.cause(hold))
         else:
             result = self.post(self.event(notice)) if self.settings["send"]["enabled"] else "send_disabled"
             if result == "posted":
@@ -477,13 +494,21 @@ class StockIssuesRun:
             summary, schema=RECORD_SCHEMA, run_id=self.run_id, run_at=self.now.isoformat(), notice=notice))
         return self.exit_code(hold, result), summary
 
+    def cause(self, hold):
+        """What an alert is remembered by: its code and part. In the last days each cause counts as new once."""
+        days_left = calendar.monthrange(self.now.year, self.now.month)[1] - self.now.day
+        return "%s/%s%s" % (hold.code, hold.channel, "/last days" if days_left < LAST_DAYS else "")
+
     def post_held(self, hold, already):
-        """One alert per cause and month, and only once waiting for later files is over."""
+        """One alert per cause and month, and only once waiting for later files is over. An alert about the state
+        file cannot be remembered in it, so that one goes only from the final hour: once in a day's scheduled runs."""
         if not self.settings["send"]["enabled"]:
             return "send_disabled"
-        if hold.code in already:
+        if self.cause(hold) in already:
             return "already_posted"
-        return self.post(self.event(hold=hold)) if self.final_attempt() else "waiting"
+        if not self.final_attempt() or (hold.channel == "state" and self.now.hour < self.settings["final_attempt_hour"]):
+            return "waiting"
+        return self.post(self.event(hold=hold))
 
     @staticmethod
     def exit_code(hold, result):
