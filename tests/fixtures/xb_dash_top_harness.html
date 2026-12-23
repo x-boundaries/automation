@@ -647,7 +647,7 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
     // The bubble opens the window; an unsent question from "Ask why" lands in the same window.
     q("#main").style.minHeight = "1400px";   // a page that scrolls, so it has a scroll bar where bars take room
     q(".xbt-fab").focus(); q(".xbt-fab").click();
-    await sleep(300);   // past the fade-in
+    [q(".xbt-chat"), q(".xbt-chat-back")].forEach(function (e) { e.getAnimations().forEach(function (a) { a.finish(); }); });   // past the fade-in
     out.opened = windowSnap("opened");
     out.points = { corner: topAt(3, 3), edge: topAt(w - 3, h - 3), middle: topAt(w / 2, h / 2) };
     // A starter never writes over a typed draft, and selects its <...> part.
