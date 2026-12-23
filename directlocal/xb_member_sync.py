@@ -6531,7 +6531,7 @@ UNDO_LINK_CODES = (LINK_PAIR_CODE, OLDER_MEMBER_LINK_CODE)
 NEAR_NUMBER_WINDOW = timedelta(days=1)
 # What an undo cannot take back: the tools act on a link in their own
 # systems, and the undo only removes the link from every tool's view.
-LINK_UNDO_NOT_TAKEN_BACK = ("shopify_customer_tags", "member_discount", "autocount_member_type")
+LINK_UNDO_NOT_TAKEN_BACK = ("shopify_customer_tags", "member_discount", "autocount_member_type", "autocount_member_email")
 _REF_RE = {kind: re.compile(r"%s-[0-9a-f]{%d}" % (kind, dl.MEMBER_REF_HEX)) for kind in ("c", "m")}
 
 

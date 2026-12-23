@@ -68,11 +68,13 @@ function Get-XbMbScalar {
 
 function Get-XbMbFieldsDigest {
     # Salted digest of every column except the save's own (MemberType,
-    # ExpiryDate, LastModified, LastModifiedUserID); never printed.
-    param([Parameter(Mandatory)][System.Collections.IDictionary]$Record, [Parameter(Mandatory)][string]$Salt)
+    # ExpiryDate, LastModified, LastModifiedUserID; the email save passes its
+    # own); never printed.
+    param([Parameter(Mandatory)][System.Collections.IDictionary]$Record, [Parameter(Mandatory)][string]$Salt,
+        [string[]]$Exclude = $script:XbMbUnchangedExclusions)
     $kept = [ordered]@{}
     foreach ($name in $Record.Keys) {
-        if (-not (Test-XbDlOrdinalIn -Value $name -Set $script:XbMbUnchangedExclusions)) { $kept[$name] = $Record[$name] }
+        if (-not (Test-XbDlOrdinalIn -Value $name -Set $Exclude)) { $kept[$name] = $Record[$name] }
     }
     $sha = [System.Security.Cryptography.SHA256]::Create()
     try {
@@ -84,11 +86,12 @@ function Get-XbMbFieldsDigest {
 
 function Get-XbMbChangedFields {
     # Column names (never values) that differ, outside the exclusions.
-    param([Parameter(Mandatory)][System.Collections.IDictionary]$Before, [Parameter(Mandatory)][System.Collections.IDictionary]$After)
+    param([Parameter(Mandatory)][System.Collections.IDictionary]$Before, [Parameter(Mandatory)][System.Collections.IDictionary]$After,
+        [string[]]$Exclude = $script:XbMbUnchangedExclusions)
     $names = @($Before.Keys) + @($After.Keys | Where-Object { -not $Before.Contains($_) })
     $changed = @()
     foreach ($name in $names) {
-        if (Test-XbDlOrdinalIn -Value $name -Set $script:XbMbUnchangedExclusions) { continue }
+        if (Test-XbDlOrdinalIn -Value $name -Set $Exclude) { continue }
         $a = if ($Before.Contains($name)) { $Before[$name] } else { "<absent>" }
         $b = if ($After.Contains($name)) { $After[$name] } else { "<absent>" }
         if (($null -eq $a) -ne ($null -eq $b) -or ($null -ne $a -and -not [string]::Equals([string]$a, [string]$b, [StringComparison]::Ordinal))) {
