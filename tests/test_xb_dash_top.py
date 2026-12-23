@@ -1210,7 +1210,7 @@ class ChatWindow(LayoutAsserts, unittest.TestCase):
                 return [(n, w, CHAT_HEIGHTS[w]) for n, w in keys]
             # Separate Chromes, side by side: the frame that changes its width needs one of its own (headless
             # Chrome sends a frame only its first width change, and other frames would take the page's focus).
-            runs = [("chat", frames(CHATS), ()), ("clear", frames(CLEARS + SHEET_PHONES) + [("chat-page-width", 1280, 720)] + [("chat-short", w, h) for w, h in SHORTS.items()], ()),
+            runs = [("chat", frames(CHATS), ()), ("clear", frames(CLEARS + SHEET_PHONES) + [("chat-page-width", 1280, 720), ("chat-wide-table", 1280, 720), ("chat-wide-table", 375, 667)] + [("chat-short", w, h) for w, h in SHORTS.items()], ()),
                     ("widen", frames([("chat-sheet-widen", 375)]), ()),
                     ("still", frames([("chat", 1280)]), ("--force-prefers-reduced-motion",)),
                     ("moving", frames([("chat", 1280), ("chat", 768)]), ("--force-prefers-no-reduced-motion",))]
@@ -1387,6 +1387,17 @@ class ChatWindow(LayoutAsserts, unittest.TestCase):
         for key in CHATS:
             r = self.s(key)
             self.assertEqual((r["tabFromWindow"], r["shiftTabFromPage"]), ("New chat", "Ask Claude"), f"{key}: round the window and its bubble")
+
+    def test_tab_goes_on_past_a_table_wider_than_the_window(self):
+        # #292, review of 23 Dec 2026: Tab went from such a table back to New chat, never to the typing box.
+        browser = {"on": True, "taken": False, "focused": "same"}
+        for w in (1280, 375):
+            r = self.s(("chat-wide-table", w))
+            self.assertTrue(r["wide"]["scrolls"], w)
+            self.assertEqual((r["wide"]["tab"], r["wide"]["shiftTab"]), (browser, browser), f"{w}: the browser's own Tab goes on from the table")
+            self.assertEqual((r["wide"]["last"], r["wide"]["first"]), ({"on": True, "taken": True, "focused": "New chat"}, {"on": True, "taken": True, "focused": "Ask Claude"}), f"{w}: still round at both ends")
+            self.assertEqual(r["off"], {"disabled": True, "on": True, "taken": True, "focused": "Ask Claude"},
+                             f"{w}: Shift+Tab from a first control that just went off stays in the window")
 
     def test_the_bubble_never_covers_a_last_row_or_an_export_button(self):
         for key in CLEARS:

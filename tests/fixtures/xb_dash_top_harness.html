@@ -804,6 +804,28 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
     out.short.push(boxes("an answer"));
   }
 
+  // An answer with a table wider than the window: the browser lets Tab stop on what scrolls sideways.
+  function wideTableFlow() {
+    var m = mountWindow();
+    m.ask.open();
+    m.ask.addMessage({ role: "user", text: "Which example item sold best, by month?" });
+    var reply = m.ask.addMessage({ role: "assistant", text: "Example", actions: [{ label: "Copy", onClick: function () {} }] });
+    reply.el.querySelector(".xbt-body").innerHTML = '<div id="wide" style="overflow-x:auto"><table><tbody><tr>' +
+      pad(40, '<td style="white-space:nowrap">Example month #</td>') + "</tr></tbody></table></div>";
+    var wide = q("#wide"), nw = part("new");
+    // What a Tab does from el: taken by the page (and where it put focus), or left to the browser.
+    function tab(el, shift) {
+      el.focus();
+      var on = document.activeElement === el, taken = key(el, "Tab", shift);
+      return { on: on, taken: taken, focused: document.activeElement === el ? "same" : name(document.activeElement) };
+    }
+    out.wide = { scrolls: wide.scrollWidth > wide.clientWidth, tab: tab(wide), shiftTab: tab(wide, true),
+                 last: tab(q(".xbt-fab")), first: tab(nw, true) };
+    // New chat goes off while it has focus (Claude starts to answer): no control comes before it in the window.
+    nw.focus(); m.ask.setState({ busy: true });
+    out.off = { disabled: nw.disabled, on: document.activeElement === nw, taken: key(nw, "Tab", true), focused: name(document.activeElement) };
+  }
+
   // The bubble against what a page draws at its bottom right: a table's last row, an export button.
   async function clearFlow() {
     var m = mountWindow(), main = q("#main"), fab = q(".xbt-fab"), W = document.documentElement.clientWidth;
@@ -932,6 +954,7 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
     "chat-dark": function () { return windowFlow("dark"); },
     "chat-page-width": pageWidthFlow,
     "chat-short": shortFlow,
+    "chat-wide-table": wideTableFlow,
     "chat-clear": clearFlow,
     "chat-sheet": sheetFlow,
     "chat-sheet-widen": sheetWiden,
@@ -1305,6 +1328,7 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
       case "chat-dark": return scenarios["chat-dark"];
       case "chat-page-width": return scenarios["chat-page-width"];
       case "chat-short": return scenarios["chat-short"];
+      case "chat-wide-table": return scenarios["chat-wide-table"];
       case "chat-clear": return scenarios["chat-clear"];
       case "chat-sheet": return scenarios["chat-sheet"];
       case "chat-sheet-widen": return scenarios["chat-sheet-widen"];

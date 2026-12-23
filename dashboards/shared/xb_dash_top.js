@@ -1179,11 +1179,13 @@
       if (ev.defaultPrevented || ev.isComposing || !panel.getClientRects().length) return;
       if (ev.key === "Escape") { ev.preventDefault(); doClose(); return; }
       if (ev.key !== "Tab") return;
-      var list = focusables(wrap), at = list.indexOf(document.activeElement);
-      if (at < 0 || at === (ev.shiftKey ? 0 : list.length - 1)) {
-        ev.preventDefault();
-        list[ev.shiftKey ? list.length - 1 : 0].focus();
-      }
+      var now = document.activeElement, list = focusables(wrap);
+      // Something else in the window can have focus too: the browser lets Tab stop on a table that scrolls sideways.
+      // The browser's own Tab goes on from there, as long as one of the controls comes next.
+      var next = ev.shiftKey ? Node.DOCUMENT_POSITION_PRECEDING : Node.DOCUMENT_POSITION_FOLLOWING;
+      if (now !== panel && wrap.contains(now) && list.some(function (c) { return now.compareDocumentPosition(c) & next; })) return;
+      ev.preventDefault();
+      list[ev.shiftKey ? list.length - 1 : 0].focus();
     }
 
     // The bubble opens and closes the window. A double click or a held Enter counts once, so it never flickers,
