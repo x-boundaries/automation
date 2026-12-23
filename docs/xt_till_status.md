@@ -72,7 +72,7 @@ The tool goes by the type it sees each hour, not by the end date in AutoCount, s
 | --- | --- |
 | Sale on the last day of the membership | Never |
 | Sale from the first day the record is no longer `MEMBER` | Counts |
-| The type is changed during the day | That whole day is a member day; the next day counts |
+| The type is changed during the day | That whole day is a member day if a run that day saw the record as `MEMBER`, and after an end the next day counts. If no run that day saw `MEMBER`, that day's sales can count (see "Small over-counts left") |
 | The membership lapses and is renewed later | Only the days in between count |
 | The tool was off when the membership started or ended, and saw the record as `MEMBER` at some time during it | The days nobody saw next to those `MEMBER` days are taken as member days, so they do not count |
 | The tool never saw that membership for this code: the code was first read after the end, or the tool was off for the whole of it | Every sale in that time counts, member sales too (see "Small over-counts left") |
@@ -84,6 +84,8 @@ The tool goes by the type it sees each hour, not by the end date in AutoCount, s
 - **Known gap at the till:** a record that keeps an old end date may not show up in a normal member search. A sale then rung with no member number is not counted by itself; add it with `add-use` (below), which accepts receipts from after the end.
 - **Small over-counts left** (a member sale that counts as a use):
   - Staff take `MEMBER` off by hand after a member sale that morning and before the day's first run at 10:20: that one sale can count.
+  - The type is changed to `MEMBER` in the afternoon, after a run that day saw another type, and the tool is off until a later day: member sales rung that afternoon count.
+  - A membership starts and ends between two hourly runs: no run saw `MEMBER`, so member sales rung in between count.
   - The code was first read after the membership ended: a code made the evening before the end, a second code made on the end day, or the tool off from the code's first day until after the end. Member sales rung in that code's days before the first run read it count. The tool did the same before this rule.
   - The tool was off for a whole membership (a renewal too): it saw no `MEMBER` day, so member sales in that time count.
   - A roll back and a return: see "Roll back the membership end rule" under Recovery.
