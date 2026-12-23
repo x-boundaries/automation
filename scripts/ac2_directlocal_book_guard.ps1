@@ -187,13 +187,15 @@ $script:XbDlDeniedSqlPattern = '(?i);|--|/\*|\*/|\b(?:EXEC|EXECUTE|TRUNCATE|INSE
 # sync-changelog: only TOP (1-1000) and the regex-checked column vary.
 $script:XbDlChangeLogSqlPattern = '^SELECT \(SELECT TOP \(([1-9][0-9]{0,3})\) ID AS id, CAST\(\[[A-Za-z][A-Za-z0-9_]{0,63}\] AS nvarchar\(max\)\) AS xml FROM ChangeLog WHERE TableName = ''Member'' AND ChangeType = ''I'' AND ID > \? ORDER BY ID FOR JSON PATH\)\z'
 # sync-lookup: only the condition list varies (phone block, Singapore block,
-# then up to 20 MemberNo conditions; at most 25 parameters; or, #155 BF2a,
+# then up to 20 MemberNo conditions; at most 26 parameters; or, #155 BF2a,
 # the one email condition alone). BF2a adds the scope columns and the 0/1
 # decline flag (the Note text is never selected).
 $script:XbDlLookupSqlPrefix = "SELECT (SELECT TOP 50 MemberNo AS member_no, Name AS name, MobilePhone AS mobile_phone, EmailAddress AS email_address, CONVERT(varchar(10), DOB, 23) AS dob, CONVERT(varchar(23), CreatedTime, 126) AS created_time, MemberType AS member_type, IsActive AS is_active, CONVERT(varchar(10), ExpiryDate, 23) AS expiry_date, CASE WHEN CHARINDEX('XB-NO-SHOPIFY', UPPER(ISNULL(CAST(Note AS nvarchar(max)), ''))) > 0 THEN 1 ELSE 0 END AS no_shopify FROM Member WHERE "
 $script:XbDlLookupSqlSuffix = " ORDER BY MemberNo FOR JSON PATH, INCLUDE_NULL_VALUES)"
 $script:XbDlLookupKey = "UPPER(LTRIM(RTRIM(MemberNo))) = ?"
 $script:XbDlLookupMobile = "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(ISNULL(MobilePhone, ''), ' ', ''), '-', ''), '+', ''), '(', ''), ')', ''), '.', '') = ?"
+# #268 row 56: the third condition of the phone block, a MemberNo tidied as MobilePhone is.
+$script:XbDlLookupTyped = "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(MemberNo, ' ', ''), '-', ''), '+', ''), '(', ''), ')', ''), '.', '') = ?"
 $script:XbDlLookupEmbedded = "CHARINDEX(?, MemberNo) > 0"
 $script:XbDlLookupNumber = "UPPER(LTRIM(RTRIM(MemberNo))) = UPPER(LTRIM(RTRIM(?)))"
 $script:XbDlLookupEmail = "LOWER(LTRIM(RTRIM(EmailAddress))) = LOWER(?)"
@@ -209,10 +211,11 @@ function Test-XbDlLookupSql {
     $end = $parts.Count
     $numbers = 0
     while ($end -gt 0 -and [string]::Equals($parts[$end - 1], $script:XbDlLookupNumber, [StringComparison]::Ordinal)) { $end--; $numbers++ }
-    $key = $script:XbDlLookupKey; $mobile = $script:XbDlLookupMobile
-    $heads = @{ 0 = ""; 2 = "$key|$mobile"; 3 = "$key|$mobile|$($script:XbDlLookupEmbedded)"; 5 = "$key|$mobile|$key|$mobile|$($script:XbDlLookupEmbedded)" }
-    $head = if ($end -gt 0) { @($parts[0..($end - 1)]) -join "|" } else { "" }
-    return ($numbers -le 20 -and ($end + $numbers) -ge 1 -and $heads.ContainsKey($end) -and [string]::Equals($head, [string]$heads[$end], [StringComparison]::Ordinal))
+    $phoneBlock = @($script:XbDlLookupKey, $script:XbDlLookupMobile, $script:XbDlLookupTyped) -join " OR "
+    $localBlock = @($script:XbDlLookupKey, $script:XbDlLookupMobile, $script:XbDlLookupEmbedded) -join " OR "
+    $heads = @($phoneBlock, $localBlock, "$phoneBlock OR $localBlock")
+    $head = if ($end -gt 0) { @($parts[0..($end - 1)]) -join " OR " } else { "" }
+    return ($numbers -le 20 -and ($end + $numbers) -ge 1 -and ($end -eq 0 -or (Test-XbDlOrdinalIn -Value $head -Set $heads)))
 }
 
 function Assert-XbDlSqlAllowed {

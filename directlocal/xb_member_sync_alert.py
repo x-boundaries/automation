@@ -22,6 +22,8 @@ with the same arguments (``run --config <live config> --direction both``). It:
    email. A missed match is a sign-up and an AutoCount member with the same phone MemberNo that
    the sync did not link: the owner replies LINK (``link-pair``) or NOT SAME
    (``dismiss-missed-match``);
+   A run refused because a live import sitting holds the sync on purpose (#268 row 55,
+   ``xb_member_import_sitting.py``) sends nothing;
 6. exits with the sync's own exit code (1 when the run had to be stopped), so the task's last
    result means what it meant before.
 
@@ -287,6 +289,20 @@ def judge_run(exit_code: int | None, answer: Any) -> dict[str, Any]:
     if uncertain > 0 or (created > 0 and answer.get("shopify_create_enabled") is not True):
         found["shopify_write"] = None
     return found
+
+
+def held_by_import(problems: Mapping[str, Any], sync_config: str | Path) -> bool:
+    """#268 row 55: the run was refused only because a live import sitting holds the sync on purpose.
+    Default-deny: any other refusal, a sitting that is not alive or anything unreadable is a problem
+    as before. The sitting ends by itself (its own time limit), so this cannot hide a stuck lock."""
+
+    try:
+        import xb_member_import_sitting as sitting
+
+        root = sync_state_root(sync_config)
+        return dict(problems) == {"sync_refused": sitting.LOCK_BUSY} and root is not None and sitting.sitting_status(root)["holding"]
+    except Exception:  # noqa: BLE001 - when in doubt, the email goes out
+        return False
 
 
 def judge_digest(digest: Any) -> dict[str, Any]:
@@ -681,6 +697,9 @@ def run(sync_config: str, direction: str, *, now: Callable[[], datetime] | None 
     stdout.write(out)
     stderr.write(err)
     problems = dict(judge_run(exit_code, last_json(out)))
+    if held_by_import(problems, sync_config):
+        problems = {}
+        stderr.write(json.dumps({"member_sync_held": "import_sitting"}) + "\n")
     completed = exit_code in (0, 3) and "sync_no_answer" not in problems
     if completed:
         try:
