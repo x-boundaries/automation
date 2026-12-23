@@ -50,7 +50,9 @@ After every change to [Code.js](Code.js), in this order. The setting `HEARTBEAT_
 
 3. Press **Ctrl+S**. Do not run anything here. Its **Triggers** page must stay empty.
 
-**Undo:** in project A, open **Project history** (the clock with an arrow), choose the version before, and copy its code back.
+**Undo:** only while the heartbeat emails still have the older subject, `[XB heartbeat] OK ...`. In project A, open **Project history** (the clock with an arrow), choose the version before, and copy its code back.
+
+If `[ XB Heartbeat ]` emails already arrive, undo the sender first ([undo steps](../../docs/email_subjects.md#live-steps)). The older code does not know the new subject, so it would send a false "missing" email every morning.
 
 To stop it: in the project, open **Triggers** (the clock icon) and delete the `checkHeartbeat` trigger.
 
