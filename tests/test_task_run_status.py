@@ -96,12 +96,15 @@ def _member_sync_line(scenario: str) -> tuple[int, str, str]:
         return code, out.getvalue(), err.getvalue()
 
 
-def _member_core_line() -> tuple[int, str, str]:
+def _member_core_line(scenario: str = "clean") -> tuple[int, str, str]:
     import test_member_benefits as tmb
 
     with _closing(_harness(tmb, "CliTests")) as case:
         case.run_main("init")
-        code, _, text = case.run_main("observe")
+        if scenario == "stopped":  # an upgrade is due, and the STOP file is in the state root
+            case.guest_with_order(1)
+            (case.root / tmb.bm.STOP_FILE).write_text("", encoding="ascii")
+        code, _, text = case.run_main("apply" if scenario == "stopped" else "observe")
         return code, text, ""
 
 
@@ -141,6 +144,7 @@ def real_runs() -> dict[str, tuple[str, str, tuple[int, str, str]]]:
         "member_sync_clean": ("member_sync", "run", _member_sync_line("clean")),
         "member_sync_alerts": ("member_sync", "run", _member_sync_line("alerts")),
         "member_core_clean": ("member_core", "observe", _member_core_line()),
+        "member_core_stopped": ("member_core", "apply", _member_core_line("stopped")),
         "member_tags_clean": ("member_tags", "observe", _member_tags_line()),
         "xt_till_status_clean": ("xt_till_status", "observe", _xt_till_line("clean")),
         "xt_till_status_busy": ("xt_till_status", "observe", _xt_till_line("busy")),
@@ -292,6 +296,8 @@ class RealResultLineTests(unittest.TestCase):
         "member_sync_clean": ("completed", 0),
         "member_sync_alerts": ("completed_with_alerts", 3),
         "member_core_clean": ("completed", 0),
+        # Its STOP file ended the run before the save: exit 0 and no alert, only `stopped` says so (#325 row 13).
+        "member_core_stopped": ("completed", 0),
         "member_tags_clean": ("completed", 0),
         "xt_till_status_clean": ("completed", 0),
         # The XT till run found another command holding the ledger: nothing done, exit 0 (#508).
@@ -315,7 +321,10 @@ class RealResultLineTests(unittest.TestCase):
                 self.assertEqual((status["result"], status["exit"], status["refusal_code"]), (result, exit_code, None))
                 rules = health.TaskRunRules(job)
                 self.assertTrue(rules.valid(status), status)
-                self.assertEqual(rules.reasons(status, FINISHED), ([], {}))  # OK: not a refused or failed run
+                stopped = case == "member_core_stopped"
+                self.assertEqual(status["run_stopped"], "stop_file_present" if stopped else None)
+                # OK (not a refused or failed run), or paused by its STOP file.
+                self.assertEqual(rules.reasons(status, FINISHED), (["paused_by_stop_file"] if stopped else [], {}))
 
     def test_a_job_reads_only_its_own_words(self):
         """Default-deny per tool: another tool's word for a finished run, or a busy answer from a job that never

@@ -29,8 +29,9 @@ nothing else), so the daily health check can say when SiteGiant stops posting on
 
 Safety contract (docs/autocount2-automation/sales_extract_runbook.md):
 
-* Read-only. Fixed SELECT texts with parameter markers for the month window only (no comments, no
-  ";"), pinned by SHA-256 in the manifest. READ COMMITTED, SET LOCK_TIMEOUT, a query timeout, one
+* Read-only. Fixed SELECT texts (no comments, no ";"), pinned by SHA-256 in the manifest. Parameter
+  markers only for the month window, the saved-after time of the changed-since-Final check and the
+  customer account of the newest-invoice check. READ COMMITTED, SET LOCK_TIMEOUT, a query timeout, one
   connection per attempt. Each month is read twice on the same connection and both reads must
   give the same rows and sums, or the attempt is retried.
 * The identity is checked on every connection before any business query, with the stock
@@ -215,8 +216,8 @@ RUN_TIME_RE = re.compile(r"\A([01]\d|2[0-3]):([0-5]\d)\Z")
 LINE_FILE_RE = re.compile(r"\A" + re.escape(LINE_FILE_PREFIX) + r"(\d{4}-\d{2})\.csv\.gz\Z")
 
 # ---------------------------------------------------------------------------------------------
-# SQL. Fixed texts: the only parameters are the month window's start and end (datetime), bound
-# with "?" markers. Columns proven by the read-only VM checks of 1 Dec 2026 (D0 and D1) and the S2
+# SQL. Fixed texts: the only parameters are the month window's start and end (datetime) and, in the
+# check queries, a kept month's last read time and one customer account, all bound with "?" markers. Columns proven by the read-only VM checks of 1 Dec 2026 (D0 and D1) and the S2
 # dry run (the till line amount PosDtl.SubTotalExTax matched every receipt's ex-GST total).
 # Money is decimal(19,2), cost decimal(25,8).
 # ---------------------------------------------------------------------------------------------
