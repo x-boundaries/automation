@@ -39,6 +39,7 @@ process.stdin.on('end', () => {
         const m = C.parse(a), v = m.vendors.findIndex((x) => x.name === b);
         return { name: T.fileName([C.exportTitle(m, v)]), b64: Buffer.from(X.build(C.exportBook(m, v))).toString('base64') };
       }
+      if (fn === 'book') { const m = C.parse(a); return C.exportBook(m, m.vendors.findIndex((x) => x.name === b)); }
       if (fn === 'snapshot') return C.snapshot(C.parse(a), b);
       return C[fn](a, b);
     } catch (e) { return { error: e.code || String(e.stack) }; }
@@ -207,6 +208,9 @@ class HubConsignmentTests(nightly.NightTestCase):
             "another schema": (lambda r: r.update(schema="xb.ac2.other"), "consign_unreadable"),
             "newer version": (lambda r: r.update(schema_version=2), "consign_version"),
             "quantity not its parts": (lambda r: r["rows"][0].__setitem__(8, 99), "consign_unreadable"),
+            "a quantity not its parts, though the totals agree": (lambda r: (r["rows"][0].__setitem__(8, r["rows"][0][8] + 1),
+                                                                             r["counts"].update(qty=r["counts"]["qty"] + 1)), "consign_unreadable"),
+            "a late row with no month": (lambda r: r["late"].append([0, 0, "2026-13", 1, 0]), "consign_unreadable"),
             "a row missing": (lambda r: r["rows"].pop(), "consign_unreadable"),
             "a to-fix row missing": (lambda r: r["to_fix"].pop(), "consign_unreadable"),
             "a total changed": (lambda r: r["counts"].update(sold=1), "consign_unreadable"),
@@ -243,6 +247,8 @@ class HubConsignmentTests(nightly.NightTestCase):
         got = one("export", self.december, "Fake Lamps")
         data = base64.b64decode(got["b64"])
         self.assertEqual(sheet(data)[1][1:], [["FAKE-3", "Fake bottle 750ml", "V-FAKE-3", 2.5], ["Total", None, None, 2.5]])
+        rows = one("book", self.december, "Fake Lamps")["sheets"][0]["rows"]
+        self.assertEqual([r[3]["fmt"] for r in rows], ["#,##0.00", "#,##0.00"])      # "3" on screen for 2.5 would be wrong
 
     def test_the_vendor_file_never_says_stock_issue_or_names_another_vendor(self):
         got = one("export", self.december, "Fake Bottles Pte Ltd")
