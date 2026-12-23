@@ -57,11 +57,56 @@ class HubMarketplaceTest(made_up.SalesCase):
         self.run_sales("one")
         self.came_back(self.CHANGED_ORDER, "SKU-A")
         self.run_sales("two", previous="one")
-        self.raw = json.loads((self.out / "marketplace_net_sales.json").read_text(encoding="utf-8"))
+        self.raw = self.written()
+
+    def written(self):
+        return json.loads((self.out / "marketplace_net_sales.json").read_text(encoding="utf-8"))
+
+    def month(self, platform):
+        """The Hub's month from the file the tool just wrote, with its orders by number."""
+        (data,) = run(("parse", self.written(), None))
+        self.assertNotIn("error", data)
+        month = next(m for m in data["months"] if (m["month"], m["platform"]) == ("2026-11", platform))
+        return month, {o["number"]: o for o in month["orders"]}
+
+    def test_an_order_that_only_autocount_has_is_read(self):
+        """An invoice with its credit note, and an invoice that SiteGiant's report lacks (the run fails, the files are written)."""
+        self.invoice("Shopee", "2611FAKE000008", "IV-8", "2026-11-12", [("SKU-A", 1, 5450)])
+        self.invoice("Shopee", "2611FAKE000008", "CN-8", "2026-11-13", [("SKU-A", 1, 5450)], doc_type="CN")
+        self.invoice("Lazada", "900000000009", "IV-9", "2026-11-12", [("SKU-A", 1, 5450)])
+        self.run_sales("three", expect=1)
+        for platform, number, status, why in (("Shopee", "2611FAKE000008", "Confirmed", ""), ("Lazada", "900000000009", "Provisional", "not in SiteGiant's report")):
+            month, orders = self.month(platform)
+            self.assertEqual((orders[number]["figure"], orders[number]["why"]), ({"cents": 0, "status": status, "changed": 0}, why))
+            self.assertEqual((len(orders), month["open"]), (12, 0 if platform == "Shopee" else 2))
+
+    def test_a_confirmed_order_that_is_gone_is_read_and_shows_the_change(self):
+        for order in (self.CHANGED_ORDER, "FAKES1104"):
+            self.payments["Shopee"] = [r for r in self.payments["Shopee"] if r["Shopee Order No"] != order]
+            self.sales = [r for r in self.sales if r[4] != order]
+        self.shopee_sold("2611FAKE000006", 1090, "2026-11-04")  # another order on that day
+        self.run_sales("three", previous="two", fill=False)
+        month, orders = self.month("Shopee")
+        self.assertEqual(month["figure"], {"cents": 20000, "status": "Confirmed", "changed": -10000})
+        self.assertEqual({n: orders[n]["figure"]["changed"] for n in (self.CHANGED_ORDER, "FAKES1104", "2611FAKE000006")},
+                         {self.CHANGED_ORDER: -10000, "FAKES1104": -1000, "2611FAKE000006": 1000})
+
+    def test_a_confirmed_order_that_is_open_again_is_counted_and_comes_first(self):
+        self.lazada_row("900000000003", price=5450)
+        self.invoice("Lazada", "900000000003", "IV-3", "2026-11-10", [("SKU-A", 1, 5450)])
+        self.run_sales("three")
+        self.came_back("900000000003", "SKU-A", platform="Lazada", status="BUYER_RETURN_ITEM")
+        self.run_sales("four", previous="three")
+        month, _ = self.month("Lazada")
+        orders, reasons, snapshot = (run((fn, self.written(), {"month": "2026-11", "platform": "Lazada"}))[0] for fn in ("orderRows", "reasons", "snapshot"))
+        self.assertEqual((month["figure"]["status"], month["open"], snapshot["months"][0]["orders_still_open"]), ("Provisional", 2, 2))
+        self.assertEqual([(r["number"], r["status"], r["why"]) for r in orders[:2]], [
+            (self.OPEN_ORDER, "Provisional", "not paid out yet"), ("900000000003", "Confirmed", "return not decided yet: still in net sales")])
+        self.assertEqual({r["why"]: r["orders"] for r in reasons}, {"not paid out yet": 1, "return not decided yet: still in net sales": 1})
 
     def test_months_show_the_word_and_the_change_on_a_row_of_its_own(self):
         (rows,) = run(("monthRows", self.raw, self.NOVEMBER))
-        self.assertEqual([(r["platform"], r["line"], r["cents"], r["status"], r["orders"], r["provisional"]) for r in rows], [
+        self.assertEqual([(r["platform"], r["line"], r["cents"], r["status"], r["orders"], r["open"]) for r in rows], [
             ("Shopee", "Net sales", 20000, "Confirmed", 11, 0), ("Shopee", "Changed after Confirmed", -10000, "Confirmed", 11, 0),
             ("Lazada", "Net sales", 15000, "Provisional", 11, 1)])
         self.assertEqual(rows[0]["label"], "Nov 2026")
@@ -91,9 +136,9 @@ class HubMarketplaceTest(made_up.SalesCase):
         lazada = next(m for m in self.raw["months"] if m["platform"] == "Lazada")
         for order, why in zip(lazada["orders"], ("a return is still usual until 2027-01-02", "a return is still usual until 2027-01-05; not paid out yet")):
             order[3], order[5] = "Provisional", why
-        lazada["provisional"] = sum(o[3] == "Provisional" for o in lazada["orders"])
+        lazada["open"] = sum(bool(o[5]) for o in lazada["orders"])
         (reasons,) = run(("reasons", self.raw, self.NOVEMBER))
-        self.assertEqual({r["why"]: r["orders"] for r in reasons}, {"a return is still usual": 2, "not paid out yet": 2 if lazada["provisional"] == 3 else 1})
+        self.assertEqual({r["why"]: r["orders"] for r in reasons}, {"a return is still usual": 2, "not paid out yet": 2 if lazada["open"] == 3 else 1})
 
     def test_ask_claude_gets_no_order_number(self):
         (snapshot,) = run(("snapshot", self.raw, self.NOVEMBER))
@@ -113,13 +158,14 @@ class HubMarketplaceTest(made_up.SalesCase):
         def cents(_raw, m): m["days"][0][1] += 100
         def change_before(_raw, m): m["figure"] = [10000, "Provisional", 10000]
         def count(_raw, m): m["orders_count"] += 1
-        def open_count(_raw, m): m["provisional"] += 1
+        def open_count(_raw, m): m["open"] += 1
+        def no_reason_given(_raw, m): m["orders"][1][3] = "Provisional"
         def word(_raw, m): m["orders"][0][3] = "Final"
         def part_cent(_raw, m): m["orders"][0][2] = 1.5
         def twice(raw, m): raw["months"].append(m)
         def other_month(_raw, m): m["days"][0][0] = "2026-10-01"
         def another(raw, _m): raw["schema"] = "xb.other"
-        cases = (cents, change_before, count, open_count, word, part_cent, twice, other_month, another)
+        cases = (cents, change_before, count, open_count, no_reason_given, word, part_cent, twice, other_month, another)
         for case, got in zip(cases, run(*map(broken, cases))):
             self.assertEqual(got, {"error": "marketplace_unreadable"}, case.__name__)
         (newer,) = run(("parse", {**self.raw, "version": 2}, None))

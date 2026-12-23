@@ -958,9 +958,9 @@ def _print_sales(sales, newest_return, read_on, again):
             print(f"  {orders:5d}  {reason}")
         for what, (orders, _) in sales.not_final(month, platform).items():
             print(f"         {orders} order{'' if orders == 1 else 's'} not final: {what}")
-        for why, orders in sales.why_provisional(month, platform).items():
+        for why, orders in sales.still_open(month, platform).items():
             if why not in marketplace_sales.NOT_FINAL:
-                print(f"         {orders} order{'' if orders == 1 else 's'} Provisional: {why}")
+                print(f"         {orders} order{'' if orders == 1 else 's'} still open: {why}")
         changed = sales.changed_after_confirmed(month, platform)
         if changed:
             print(f"  CHECK: {changed} order{'' if changed == 1 else 's'} changed after Confirmed; see changed_after_confirmed.csv")
@@ -975,6 +975,9 @@ def _print_sales(sales, newest_return, read_on, again):
         print(f"Changed since the last run: {count} {platform} order{'' if count == 1 else 's'} of {month}")
     if not changes:
         print("Changed since the last run: nothing")
+    for (month, platform), orders in sales.late_returns().items():
+        many = ("s", "have") if orders > 1 else ("", "has")
+        print(f"  CHECK: {orders} {platform} order{many[0]} of {month} {many[1]} a new return on the list, but this run does not read that month. Run {month} again")
     if again:
         same = "is the same file" if len(again) == 1 else "are the same files"
         print(f"  CHECK: {', '.join(again)} {same} as in the last run. Export again, or later changes are missed")

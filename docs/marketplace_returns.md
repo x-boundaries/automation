@@ -45,7 +45,7 @@ The zip files can be used as downloaded. They and the results hold real orders, 
 | `changed_after_confirmed.csv` | Every order that changed after it was Confirmed: the Confirmed amount, the amount now and the change |
 | `monthly_sales.csv` | One row per month and channel: SiteGiant's net sales, AutoCount's, the difference, the change since the last run, and Provisional or Confirmed |
 | `why_different.csv` | The difference split by reason. The lines add up to it exactly |
-| `sitegiant_orders.csv` | Every order: net sale on both sides, reason, returns, fees, affiliate commission, shipping and payout, Provisional or Confirmed, and what a Provisional order waits for |
+| `sitegiant_orders.csv` | Every order: net sale on both sides, reason, returns, fees, affiliate commission, shipping and payout, Provisional or Confirmed, and what is still open |
 | `not_final.csv` | What can still move, per month and channel: the number of orders, the amount, and whether it is `taken out` of the net sales figure, `still in` it or `not in it yet`. No line means that these exports show nothing open, as long as the screen shows no `CHECK` line and the exit code is 0. A buyer can still start a new return, so it does not mean that the month can never change |
 | `late_changes.csv` | Every order whose net sale is not what the last run reported, and what changed |
 | `marketplace_net_sales.json` | The same figures and marks for the Performance Hub, page Sales & margin, view Marketplace net sales. Copy it into the finance folder that the Hub reads; the tool does not copy it. It has order numbers, so finance only |
@@ -65,17 +65,20 @@ An order is **Confirmed** when all of these hold:
 - **AutoCount agrees, or the difference has a reason.** `no reason found` and `not in SiteGiant's report` keep it Provisional.
 - **Fresh files:** no payment report of the last run was given again.
 
-A **day** is Confirmed when all its orders are. A **month** is Confirmed when all its orders are and the month is over.
+A **day** becomes Confirmed when none of its orders is open. A **month** becomes Confirmed when none of its orders is open and the month is over.
+
+**An order can be open again** after it was Confirmed, for example when a new return is on its way. It keeps its Confirmed amount, and `sitegiant_orders.csv` says in `Still open` what is open. Until that is settled, its day and its month do not become Confirmed. A day or month that was Confirmed before stays so.
 
 **Confirmed stays Confirmed.** The figure keeps its amount. When it changes later, the change is a line of its own, `Changed after Confirmed`, and the screen shows a `CHECK` line. Today's figure is the two lines added.
 
 - **An order that turns up later** in a Confirmed day or month was not in that figure, so all of it is a change.
+- **An order that is gone** from the report after it was Confirmed stays in the count of `net_sales.csv`, because its change is still shown. `monthly_sales.csv` counts only the orders of this run.
 - **`--previous` carries this.** With `--first-run`, or the folder of an older run, the tool does not know what was Confirmed since.
 - **Days and months:** each is rounded to the cent on its own, so the days can add up to a few cents more or less than the month.
 
 **`return_days`** is the usual return time in days, one number in the settings. It was set from the returns on file: the days from the order to the start of its return, for every return where the money went back. The number covers all of them on Shopee and Lazada, plus a few days. Look at it again when many `Changed after Confirmed` lines appear. A larger number is safer and confirms later.
 
-**A month can wait for a few orders for a long time**, for example for a Lazada share that is never taken back, or for a refund that is only an estimate. `net_sales.csv` shows how many orders the month waits for, and `sitegiant_orders.csv` shows which ones and why. The tool never confirms an order because of its age alone.
+**A month can wait for a few orders for a long time**, for example for a Lazada share that is never taken back, or for a refund that is only an estimate. `Orders still open` in `net_sales.csv` shows how many orders the month waits for, and `sitegiant_orders.csv` shows which ones and why. When that is 0 and the month is over but still Provisional, a payment report of the last run was given again: the screen has a `CHECK` line for it. The tool never confirms an order because of its age alone.
 
 ### What the figures mean
 
@@ -143,6 +146,7 @@ An order with several causes is named after its return, and the note lists each 
 These `CHECK` lines on the screen do not stop the run:
 
 - **`CHECK: <n> orders changed after Confirmed`:** see `changed_after_confirmed.csv`. Tell finance, because the Confirmed figure was already in use.
+- **`CHECK: <n> orders of <month> have a new return on the list, but this run does not read that month`:** a run reads only its month and the two before it, so the figure of that older month does not show the return. Run the older month again with `--month <month>`: give its payment reports, those of the two months before it when they were reported, the newest return list, and the newest result folder as `--previous`. Use the new folder as `--previous` in the next run.
 - **`CHECK: that is old`:** the newest return on the list is more than 3 days older than the AutoCount files.
 - **`CHECK: ... the same file as in the last run`:** an old export was given again, so it cannot show a later change. Export that month again.
 - **`CHECK: <n> orders are twice in one payment file and count once`:** the two rows are the same. If they were two real payments, the order's sale is too low: compare it with the order in SiteGiant.

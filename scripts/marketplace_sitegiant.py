@@ -87,6 +87,7 @@ class SalesData:
     orders: dict  # (platform, order number) -> SiteGiantOrder
     newest_return: date = None  # the day of the newest return on the list, whatever its status
     repeated: frozenset = frozenset()  # keys of orders that are twice in one payment file; they count once
+    accepted: dict = field(default_factory=dict)  # the same key -> how many of its returns were given back, for every order on the list
 
 
 class SalesSource(ABC):
@@ -209,7 +210,8 @@ class SiteGiantFiles(SalesSource):
                         if twice:
                             raise ms.StatementError(f"{name}: order ..{order.number[-4:]} is there twice with different amounts; find out which is right")
                         raise ms.StatementError(f"{name}: an order is in two files with different amounts; keep only the newest export")
-        return SalesData(orders, newest, frozenset(repeated))
+        accepted = {key: len({number for number, _, _ in lines}) for key, lines in returns[GIVEN_BACK].items()}
+        return SalesData(orders, newest, frozenset(repeated), accepted)
 
     @staticmethod
     def _read_payments(name, rows, returns):

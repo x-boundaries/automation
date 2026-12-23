@@ -14,6 +14,7 @@ import io
 import json
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -1004,6 +1005,49 @@ class CostMovedTests(unittest.TestCase):
             self.assertEqual((text.count("?"), text.count("Cancelled = N'F'")), (markers, markers // 2))
         self.assertIn("-SUM(s.Qty * s.Cost)", ext.POS_COST_NOW_QUERY)
         self.assertIn("s.DocType = N'OS'", ext.POS_COST_NOW_QUERY)
+
+    TABLES = {
+        "IV": ("DocKey DocNo DocDate Cancelled", [
+            (1, "IV-1", "2026-10-01", "F"), (2, "IV-2", "2026-10-31", "F"), (3, "IV-NEXT", "2026-11-01", "F"), (4, "IV-BEFORE", "2026-09-30", "F"),
+            (5, "IV-CANCELLED", "2026-10-15", "T")]),
+        "IVDTL": ("DocKey ItemCode Qty LocalSubTotalExTax LocalTotalCost", [
+            (1, "SKU-A", 2, 90, 40), (1, "SKU-B", 1, 50, 5), (2, "SKU-A", 1, 45, 21), (3, "SKU-A", 1, 45, 20), (4, "SKU-A", 1, 45, 20), (5, "SKU-A", 1, 45, 20)]),
+        "CN": ("DocKey DocNo DocDate Cancelled", [
+            (11, "CN-1", "2026-10-20", "F"), (12, "CN-NEXT", "2026-11-01", "F"), (13, "CN-CANCELLED", "2026-10-20", "T")]),
+        "CNDTL": ("DocKey ItemCode Qty LocalSubTotalExTax UnitCost", [(11, "SKU-A", 2, 90, 20), (12, "SKU-A", 1, 45, 20), (13, "SKU-A", 1, 45, 20)]),
+        "Pos": ("DocKey DocNo DocDate TerminalID Cancelled", [
+            (21, "POS-1", "2026-10-31", 1, "F"), (22, "POS-NEXT", "2026-11-01", 1, "F"), (23, "POS-CANCELLED", "2026-10-31", 1, "T")]),
+        "PosDtl": ("DocKey ItemCode Qty SubTotalExTax", [(21, "SKU-A", 1, 45), (22, "SKU-A", 1, 45), (23, "SKU-A", 1, 45)]),
+        # The till's stock ledger also has an item that is not on the receipt, and a row of another kind of document.
+        "StockDTL": ("DocKey DocType ItemCode Qty Cost", [
+            (21, "OS", "SKU-A", -1, 20), (21, "OS", "SKU-NOT-ON-RECEIPT", -1, 7), (21, "XX", "SKU-A", -1, 100), (22, "OS", "SKU-A", -1, 20), (23, "OS", "SKU-A", -1, 20)]),
+        "PosTerminal": ("TerminalID Outlet StockLocation", [(1, "FAKE-OUTLET", "FAKE-SHOP")]),
+        "Debtor": ("AccNo CompanyName", []), "Item": ("ItemCode Description ItemGroup ItemCategory ItemBrand", []),
+    }
+
+    def test_the_queries_give_the_costs_of_the_line_queries(self):
+        """Both pairs run on the same made-up tables: the sign of a credit note, the first and last day of the month,
+        cancelled documents, and what a till receipt does not have."""
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        for table, (columns, rows) in self.TABLES.items():
+            more = " LastModified DebtorCode UDF_OrderId UDF_MpOrderId" if table in ("IV", "CN") else " Location" if table in ("IVDTL", "CNDTL") else ""
+            db.execute(f"CREATE TABLE {table} ({', '.join((columns + more).split())})")
+            for row in rows:
+                db.execute(f"INSERT INTO {table} ({', '.join(columns.split())}) VALUES ({', '.join('?' * len(row))})", row)
+
+        def costs(query):
+            """{document: cost}. SQLite knows neither N'', dbo. nor COUNT_BIG."""
+            text = query.replace("N'", "'").replace("dbo.", "").replace("COUNT_BIG", "COUNT")
+            cursor = db.execute(text, ("2026-10-01", "2026-11-01") * (query.count("?") // 2))
+            names, sums = [column[0] for column in cursor.description], {}
+            for row in (dict(zip(names, values)) for values in cursor):
+                sums[row["DocNo"]] = sums.get(row["DocNo"], 0) + row["Cost"]
+            return sums
+
+        for lines, now, wanted in ((ext.INVOICE_LINES_QUERY, ext.COST_NOW_QUERY, {"IV-1": 45, "IV-2": 21, "CN-1": -40}),
+                                   (ext.POS_LINES_QUERY, ext.POS_COST_NOW_QUERY, {"POS-1": 20})):
+            self.assertEqual((costs(lines), costs(now)), (wanted, wanted))
 
 
 class ChannelArrivalTests(unittest.TestCase):

@@ -126,7 +126,7 @@ class Compared:
     not_final: dict = field(default_factory=dict)  # one of NOT_FINAL -> cents that can still move, None when not known
     refund_not_listed: bool = False  # the report has a refund that no return on the list explains
     confirmed: int = None  # cents this order was Confirmed at, in this run or an earlier one; None while it is Provisional
-    why_provisional: str = ""
+    still_open: str = ""  # what can still change it, also after it was Confirmed; never empty while it is Provisional
 
     @property
     def day(self):
@@ -569,8 +569,8 @@ class ConfirmRule:
     read_on: date  # the day AutoCount was read
     old_files: bool = False  # a payment report of the last run was given again, so it cannot show what changed since
 
-    def why_not(self, c):
-        """Everything that keeps the order Provisional, or nothing."""
+    def open_points(self, c):
+        """Everything that can still change the order, or nothing."""
         why = [c.reason] if c.reason in FAILING else []
         if c.order and not self._is_paid(c.order):
             why.append("not paid out yet")
@@ -578,8 +578,6 @@ class ConfirmRule:
         seen_to = min(self.newest_return or date.min, self.read_on)
         if (seen_to - c.day).days <= self.return_days:
             why.append(f"a return is still usual until {c.day + timedelta(days=self.return_days)}")
-        if self.old_files and not why:
-            why.append("a payment report of the last run was given again")
         return _join(*why)
 
     @staticmethod
@@ -642,6 +640,7 @@ class MonthlySales:
         self.compared = self._compare(data, booked_orders, nothing_booked, comparer)
         self.not_listed = self._refunds_not_listed()
         self.figures = {(m, p): self._figure(m, p) for m in self.months for p in platforms}
+        self._accepted = data.accepted
         self._confirm()
         self.entries = {(m, p): self._entry(m, p) for m in self.months for p in platforms}
 
@@ -649,17 +648,19 @@ class MonthlySales:
         """Mark every order. What was Confirmed in an earlier run stays so, at the amount it had then.
 
         An order that turns up in a day or month that was Confirmed was not in that figure, so it counts there as 0.
+        What is open now is kept beside the mark: it holds back a day or month that is not Confirmed yet.
         """
         for c in self.compared:
-            before = self._reported.entry(c.month, c.platform)
-            if before and (before["confirmed"] is not None or before["days"].get(str(c.day), [0, None])[1] is not None):
+            if self._reported.day_confirmed(c.month, c.platform, str(c.day)) is not None:
                 c.confirmed = 0
             kept = (self._reported.orders(c.month, c.platform) or {}).get(c.number)
             if kept and kept["confirmed"] is not None:
                 c.confirmed = kept["confirmed"]
+            c.still_open = self._rule.open_points(c)
             if c.confirmed is None:
-                c.why_provisional = self._rule.why_not(c)
-                c.confirmed = None if c.why_provisional else whole(c.net)
+                if self._rule.old_files and not c.still_open:
+                    c.still_open = "a payment report of the last run was given again"
+                c.confirmed = None if c.still_open else whole(c.net)
 
     def is_over(self, month):
         """AutoCount was read after the month ended. A month that still runs has only a part of its sales."""
@@ -673,26 +674,29 @@ class MonthlySales:
             by_day[str(c.day)].append(c)
         days = {}
         for day in sorted({*by_day, *(day for day, (_, confirmed) in before["days"].items() if confirmed is not None)}):
-            days[day] = self._mark(by_day[day], before["days"].get(day, [0, None])[1])
-        orders = {c.number: {"day": str(c.day), "net": whole(c.net), "refund": whole(c.refund), "confirmed": c.confirmed, "why": c.why_provisional}
-                  for c in rows if c.order}
+            days[day] = self._mark(by_day[day], self._reported.day_confirmed(month, platform, day))
+        orders = {c.number: {"day": str(c.day), "net": whole(c.net) if c.order else None, "refund": whole(c.refund), "confirmed": c.confirmed,
+                             "why": c.still_open, "returns": self._accepted.get((platform, c.number), 0)} for c in rows}
         for number, kept in before["orders"].items():  # a Confirmed order that is gone is still a change to show
             if number not in orders and kept["confirmed"] is not None:
-                orders[number] = {**kept, "net": None, "refund": 0}
+                orders[number] = {**kept, "net": None, "refund": 0, "why": ""}
         figure = self.figures[(month, platform)]
         confirmed = before["confirmed"]
         if confirmed is None and self.is_over(month):
             confirmed = self._mark(rows, None)[1]
         return {
-            "net_sales": figure.net_sales, "autocount": figure.autocount, "confirmed": confirmed, "count": len(rows),
-            "provisional": sum(c.confirmed is None for c in rows), "no_reason": sum(c.reason in FAILING for c in rows),
+            "net_sales": figure.net_sales, "autocount": figure.autocount, "confirmed": confirmed, "count": len(orders),
+            "open": sum(bool(o["why"]) for o in orders.values()), "no_reason": sum(c.reason in FAILING for c in rows),
             "days": days, "orders": orders}
 
-    @staticmethod
-    def _mark(rows, confirmed):
-        """[cents now, cents as Confirmed or None] of a day or month: Confirmed once all its orders are."""
+    def _mark(self, rows, confirmed):
+        """[cents now, cents as Confirmed or None] of a day or month.
+
+        It becomes Confirmed once nothing in it is open: an order that was Confirmed can have a new return on its way.
+        """
         now = whole(sum(c.net for c in rows))
-        return [now, now if confirmed is None and rows and all(c.confirmed is not None for c in rows) else confirmed]
+        settled = rows and not self._rule.old_files and not any(c.still_open for c in rows)
+        return [now, now if confirmed is None and settled else confirmed]
 
     def _check_complete(self, data):
         for month in self.left_out:
@@ -798,11 +802,22 @@ class MonthlySales:
     def status(self, month, platform):
         return Marked(0, self.entries[(month, platform)]["confirmed"]).status
 
-    def why_provisional(self, month, platform):
+    def late_returns(self):
+        """{(month, platform): orders} with more returns given back on the list than when their month was last read.
+
+        Only months this run does not read again: their figures cannot show the return.
+        """
+        found = Counter()
+        for month, platforms in self._reported.months.items():
+            for platform, entry in platforms.items() if month not in self.months else ():
+                found[(month, platform)] += sum(self._accepted.get((platform, number), 0) > o["returns"] for number, o in entry["orders"].items())
+        return {key: found[key] for key in sorted(found, key=str) if found[key]}
+
+    def still_open(self, month, platform):
         """{reason: orders}. An order can have several. A day of the return time is not a reason of its own."""
         found = Counter()
         for c in self.of(month, platform):
-            found.update({re.sub(r" until \d{4}-\d\d-\d\d$", "", why) for why in c.why_provisional.split("; ") if why})
+            found.update({re.sub(r" until \d{4}-\d\d-\d\d$", "", why) for why in c.still_open.split("; ") if why})
         return dict(found.most_common())
 
     def changed_after_confirmed(self, month, platform):
@@ -835,11 +850,12 @@ class Reported:
     """What earlier runs reported, so that a later change to a closed month shows. Cents without GST.
 
     One entry per month and platform. `confirmed` is the figure when it was Confirmed, and None while it is
-    Provisional. `days` has [now, confirmed] for each day. An order that is no longer in the report has no `net`.
+    Provisional. `days` has [now, confirmed] for each day. An order that is not in SiteGiant's report, or no longer,
+    has no `net`. `count` and `open` count these orders. `returns` is how many returns of the order were given back.
     """
 
-    _ENTRY = {"net_sales", "autocount", "confirmed", "count", "provisional", "no_reason", "days", "orders"}
-    _ORDER = {"day", "net", "refund", "confirmed", "why"}
+    _ENTRY = {"net_sales", "autocount", "confirmed", "count", "open", "no_reason", "days", "orders"}
+    _ORDER = {"day", "net", "refund", "confirmed", "why", "returns"}
 
     def __init__(self, months=None, files=()):
         self.months, self.files = months or {}, frozenset(files)  # files: the SHA-256 of each SiteGiant file that was read
@@ -864,8 +880,8 @@ class Reported:
     @classmethod
     def _check(cls, entry):
         orders, days = entry["orders"].values(), entry["days"]
-        numbers = [entry[k] for k in ("net_sales", "autocount", "count", "provisional", "no_reason")]
-        numbers += [n for o in orders for n in (o["refund"],)] + [now for now, _ in days.values()]
+        numbers = [entry[k] for k in ("net_sales", "autocount", "count", "open", "no_reason")]
+        numbers += [o[k] for o in orders for k in ("refund", "returns")] + [now for now, _ in days.values()]
         maybe = [entry["confirmed"], *(o[k] for o in orders for k in ("net", "confirmed")), *(confirmed for _, confirmed in days.values())]
         if set(entry) != cls._ENTRY or any(set(o) != cls._ORDER or type(o["why"]) is not str for o in orders):
             raise ValueError
@@ -880,6 +896,15 @@ class Reported:
 
     def entry(self, month, platform):
         return self.months.get(month, {}).get(platform)
+
+    def day_confirmed(self, month, platform, day):
+        """What a day was Confirmed at, or None. A day that had no order when its month was Confirmed was in it as 0."""
+        entry = self.entry(month, platform)
+        if entry is None:
+            return None
+        if day not in entry["days"]:
+            return None if entry["confirmed"] is None else 0
+        return entry["days"][day][1]
 
     def figure(self, month, platform):
         entry = self.entry(month, platform)
@@ -908,15 +933,15 @@ def cash(cents):
 
 MONTH_COLUMNS = (
     "Month", "Channel", "SiteGiant net sales ex GST", "AutoCount net sales ex GST", "Difference", "Reported last time",
-    "Change since then", "Difference last time", "Orders", "Orders that differ", "Orders not final", "Status", "Orders provisional",
+    "Change since then", "Difference last time", "Orders", "Orders that differ", "Orders not final", "Status", "Orders still open",
 )
 REASON_COLUMNS = ("Month", "Channel", "Reason", "Orders", "SiteGiant minus AutoCount ex GST")
 ORDER_COLUMNS = (
     "Month", "Channel", "Order number", "Order date", "SiteGiant status", "Invoice", "Credit note", "Reason",
     "SiteGiant net sale ex GST", "AutoCount net sale ex GST", "Difference", "Returns ex GST", "Fees incl GST",
-    "Affiliate commission incl GST", "Shipping incl GST", "Other charges incl GST", "Payout incl GST", "Note", "Status", "Why provisional",
+    "Affiliate commission incl GST", "Shipping incl GST", "Other charges incl GST", "Payout incl GST", "Note", "Status", "Still open",
 )
-NET_SALES_COLUMNS = ("Month", "Channel", "Line", "Amount ex GST", "Status", "Orders", "Orders provisional", "Orders without a reason")
+NET_SALES_COLUMNS = ("Month", "Channel", "Line", "Amount ex GST", "Status", "Orders", "Orders still open", "Orders without a reason")
 DAY_COLUMNS = ("Day", "Channel", "Line", "Amount ex GST", "Status")
 CONFIRMED_COLUMNS = ("Month", "Channel", "Order number", "Order date", "Confirmed at ex GST", "Now ex GST", "Changed after Confirmed")
 NOT_FINAL_COLUMNS = ("Month", "Channel", "What", "Net sales", "Orders", "Amount ex GST")
@@ -959,7 +984,7 @@ def _net_sales_rows(sales):
     for month, platform, entry in _entries(sales):
         marked = Marked(entry["net_sales"], entry["confirmed"])
         for line, cents in marked.lines():
-            counts = (entry["count"], entry["provisional"], entry["no_reason"]) if line == NET_SALES else ("", "", "")
+            counts = (entry["count"], entry["open"], entry["no_reason"]) if line == NET_SALES else ("", "", "")
             yield (str(month), platform, line, cash(cents), marked.status, *counts)
 
 
@@ -992,7 +1017,7 @@ def net_sales_json(sales):
         "returns_to": rule.newest_return and str(rule.newest_return), "return_days": rule.return_days,
         "months": [{
             "month": str(month), "platform": platform, "figure": figure(entry["net_sales"], entry["confirmed"]),
-            "orders_count": entry["count"], "provisional": entry["provisional"], "no_reason": entry["no_reason"],
+            "orders_count": entry["count"], "open": entry["open"], "no_reason": entry["no_reason"],
             "days": [[day, *figure(*pair)] for day, pair in sorted(entry["days"].items())],
             "orders": [[number, o["day"], *figure(o["net"] or 0, o["confirmed"]), o["why"]] for number, o in sorted(entry["orders"].items())],
         } for month, platform, entry in _entries(sales)]}
@@ -1005,7 +1030,7 @@ def _month_rows(sales):
             str(month), platform, cash(figure.net_sales), cash(figure.autocount), cash(figure.difference),
             cash(before.net_sales) if before else "not reported before", cash(figure.net_sales - before.net_sales) if before else "",
             cash(before.difference) if before else "", len(rows), sum(c.reason != EQUAL for c in rows),
-            sum(bool(c.not_final) for c in rows), sales.status(month, platform), sales.entries[(month, platform)]["provisional"])
+            sum(bool(c.not_final) for c in rows), sales.status(month, platform), sales.entries[(month, platform)]["open"])
 
 
 def _order_row(c):
@@ -1014,4 +1039,4 @@ def _order_row(c):
     return (
         str(c.month), c.platform, c.number, o.day if o else "", o.status if o else "", ", ".join(c.booked.documents("IV")),
         ", ".join(c.booked.documents("CN")), c.reason, cash(known[0]), cash(c.autocount), cash(c.difference),
-        *map(cash, known[1:]), c.note, c.status, c.why_provisional)
+        *map(cash, known[1:]), c.note, c.status, c.still_open)

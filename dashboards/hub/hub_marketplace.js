@@ -53,10 +53,13 @@
         }),
         orders: list(m.orders, what + " orders").map(function (o) {
           if (typeof o[0] !== "string" || !o[0] || !isDay(o[1]) || typeof o[5] !== "string") throw bad(what + " order");
-          return { number: o[0], day: o[1], figure: figure(o.slice(2, 5), what + " order"), why: o[5] };
+          var f = figure(o.slice(2, 5), what + " order");
+          if (f.status === PROVISIONAL && !o[5]) throw bad(what + " order without what it waits for");
+          return { number: o[0], day: o[1], figure: f, why: o[5] };
         }) };
-      out.provisional = out.orders.filter(function (o) { return o.figure.status === PROVISIONAL; }).length;
-      if (out.orders.length !== m.orders_count || out.provisional !== m.provisional) throw bad(what + " orders do not match their count");
+      // Open is every order that can still change. One that was Confirmed can be open again, for a new return.
+      out.open = out.orders.filter(function (o) { return o.why; }).length;
+      if (out.orders.length !== m.orders_count || out.open !== m.open) throw bad(what + " orders do not match their count");
       // A month is rounded to the cent once and each day too, so they may differ by half a cent for each figure.
       var today = function (f) { return f.cents + f.changed; };
       var days = out.days.reduce(function (n, d) { return n + today(d.figure); }, 0);
@@ -84,7 +87,7 @@
    * Orders: those still open or changed first, by day; query looks in the order number. */
   function monthRows(data, sel) {
     return flat(pick(data, sel || {}).map(function (m) {
-      return rows(m.figure, { month: m.month, label: m.label, platform: m.platform, orders: m.orders.length, provisional: m.provisional, noReason: m.noReason });
+      return rows(m.figure, { month: m.month, label: m.label, platform: m.platform, orders: m.orders.length, open: m.open, noReason: m.noReason });
     }));
   }
   function dayRows(data, sel) {
@@ -96,19 +99,19 @@
     var q = String(sel.query || "").trim().toLowerCase();
     var out = flat(pick(data, sel).map(function (m) { return m.orders.map(function (o) { return Object.assign({ platform: m.platform }, o); }); }))
       .filter(function (o) { return !q || o.number.toLowerCase().indexOf(q) >= 0; });
-    var settled = function (o) { return o.figure.status === CONFIRMED && !o.figure.changed ? 1 : 0; };
+    var settled = function (o) { return !o.why && !o.figure.changed ? 1 : 0; };
     out.sort(function (a, b) { return settled(a) - settled(b) || (a.day < b.day ? -1 : a.day > b.day ? 1 : 0); });
     return flat(out.map(function (o) { return rows(o.figure, { number: o.number, day: o.day, platform: o.platform, why: o.why }); }));
   }
 
-  /* reasons(data, sel) -> [{ why, orders }]: what the Provisional orders wait for, most orders first. An order can
+  /* reasons(data, sel) -> [{ why, orders }]: what the open orders wait for, most orders first. An order can
    * wait for several things. The return time is one reason, whatever its date. */
   function reasons(data, sel) {
     var n = {};
     pick(data, sel).forEach(function (m) {
       m.orders.forEach(function (o) {
-        if (o.figure.status !== PROVISIONAL) return;
-        o.why.split("; ").forEach(function (w) { w = w.replace(/ until \d{4}-\d\d-\d\d$/, "") || "the month is not over"; n[w] = (n[w] || 0) + 1; });
+        if (!o.why) return;
+        o.why.split("; ").forEach(function (w) { w = w.replace(/ until \d{4}-\d\d-\d\d$/, ""); n[w] = (n[w] || 0) + 1; });
       });
     });
     return Object.keys(n).map(function (w) { return { why: w, orders: n[w] }; }).sort(function (a, b) { return b.orders - a.orders || (a.why < b.why ? -1 : 1); });
@@ -117,7 +120,7 @@
   /* rule(data): the rule in words, for "How this is worked out". */
   function rule(data) {
     return "Net sales per order from the platform's own report, without GST, matched with AutoCount order by order. An order is Confirmed when it is paid out, no return of it is open or half shown, more than " +
-      plural(data.returnDays, "day has", "days have") + " passed since it was placed, and AutoCount agrees or the difference has a reason. A day or month is Confirmed when all its orders are, and a month only once it is over. " +
+      plural(data.returnDays, "day has", "days have") + " passed since it was placed, and AutoCount agrees or the difference has a reason. A day or month becomes Confirmed when none of its orders is open, and a month only once it is over. " +
       "A Confirmed figure stays; a later change is a row of its own, so today's figure is the two rows added. A day is rounded to the cent on its own, so the days can differ from their month by a few cents.";
   }
 
@@ -125,7 +128,7 @@
   function snapshot(data, sel) {
     return { autocount_read_on: data.readOn, returns_known_to: data.returnsTo, rule: rule(data),
       months: monthRows(data, sel).map(function (r) {
-        return { month: r.label, platform: r.platform, line: r.line, net_sales_sgd: r.cents / 100, status: r.status, orders: r.orders, orders_provisional: r.provisional, orders_without_a_reason: r.noReason };
+        return { month: r.label, platform: r.platform, line: r.line, net_sales_sgd: r.cents / 100, status: r.status, orders: r.orders, orders_still_open: r.open, orders_without_a_reason: r.noReason };
       }), waiting_for: reasons(data, sel || {}) };
   }
 
