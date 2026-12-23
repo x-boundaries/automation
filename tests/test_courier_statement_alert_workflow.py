@@ -231,7 +231,7 @@ class WorkflowCodeExecutionTests(unittest.TestCase):
             self.assertEqual((j["report"]["title"], j["report"]["status"]),
                              ("Courier statement not copied to the shared drive", "TO DO"))
             self.assertEqual(alert_subject(SYSTEM, j["report"]["title"]),
-                             "[ Courier Statements ] Courier Statement Not Copied to the Shared Drive")
+                             "[ Courier Statements ] Not Copied to the Shared Drive")
             self.assertIn("Google Drive", j["report"]["next"])
             self.assertIs(result["sub"][0]["json"]["valid"], True, result["sub"])
             self.assertEqual(j["lines"], ["- " + " | ".join(r["cells"]) for r in j["report"]["sections"][0]["rows"]])
