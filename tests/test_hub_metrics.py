@@ -64,6 +64,7 @@ process.stdin.on('end', () => {
         }
         case 'summary': return { summary: H.homeSummary(model, feed, c.sel, c.opts), tiles: H.homeTiles(model, feed, c.sel) };
         case 'attention': return H.homeAttention(c.alerts);
+        case 'names': return c.rows.map(H.rowName);
         case 'selection': return H.selection(c.picked, c.options);
         case 'options': return H.filterOptions(c.values);
         case 'format': return { money: c.cents.map(H.formatCents), pct: c.ratios.map((r) => H.formatPct(r)) };
@@ -310,11 +311,12 @@ class HubCase(unittest.TestCase):
     def pace_call(self, fn, **kw):
         return self.call(fn=fn, itemDays=self.pace["item_days"], feed=self.pace["feed"], **kw)
 
-    def speed_result(self):
+    def speed_result(self, level="style"):
+        """The buying tool's own rows, never a hand-made shape. Home ranks styles, so that is the default."""
         import test_sales_margin_desk_buying_tools as l3
         raw = l3.load_fixture()
         raw["state"] = l3.build_state(raw["item_days"], raw["stock_ledger"])
-        out = l3.run_node(raw, [{"fn": "speed", "opts": {"channels": ["marketplace"], "level": "item"}}])[0]
+        out = l3.run_node(raw, [{"fn": "speed", "opts": {"channels": ["marketplace"], "level": level}}])[0]
         self.assertNotIn("error", out)
         return out
 
@@ -903,12 +905,37 @@ class AlertTests(HubCase):
         self.assertEqual(by["target"]["title"], "Shopee behind target pace by S$420.00.")
         self.assertEqual(by["target"]["how"], target["how"])
         self.assertEqual(by["data_checks"]["counts"], {"noFee": 1, "unallocated": 0, "held": 1})
-        self.assertIn("sold 5 in 2 days", by["lost_demand"]["detail"])
+        self.assertEqual(by["lost_demand"]["detail"], "FAKEBRAND FKB200 Fake Shell: sold 5 in 2 days, out for 120 days (30 on order)")
         self.assertTrue(by["lost_demand"]["how"].startswith("Lost demand = sold out within 14 days of stocking"))
         self.assertEqual(by["files"]["detail"], "Item list")
         # Every state that needs a look is counted: 1 below zero, 1 at zero, 1 low, 1 not in the item list.
         self.assertEqual(by["stock"]["title"], "4 of the top 6 sellers are low, out, below zero or not in the item list")
         self.assertEqual(by["stock"]["detail"], "1 below zero, 1 at zero, 1 under 2 weeks of cover, 1 not in the item list.")
+
+    def test_lost_demand_names_each_item_on_its_own_line(self):
+        # Seen live on 23 Dec 2026: "[object Object]: sold 16 in 2 days". A row's label is a set of parts, not text.
+        speed = self.speed_result()
+        for r in speed["rows"][1:3]:
+            r.update(lostDemand=True, signal="sold 1 in 1 day, out for 3 days", onOrder=0)
+        lost = [a for a in self.main_call("alerts", month="2026-11", speed=speed) if a["kind"] == "lost_demand"][0]
+        lines = lost["detail"].split("\n")
+        self.assertEqual(len(lines), 3)
+        self.assertIn("FAKEBRAND FKB200 Fake Shell: sold 5 in 2 days, out for 120 days (30 on order)", lines)
+        for line in lines:
+            self.assertRegex(line, r"^FAKEBRAND FK\w+ Fake [\w ]+: sold \d+ in \d+ days?, out for \d+ days")
+
+    def test_a_row_is_named_by_what_the_buying_tool_ranked(self):
+        want = {"style": "FAKEBRAND FKB200 Fake Shell", "colour": "FAKEBRAND FKB200 Fake Shell \u00b7 BLACK",
+                "size": "FAKEBRAND FKB200 Fake Shell \u00b7 M", "item": "FKB200-BLK-M \u00b7 FAKEBRAND FKB200 Fake Shell \u00b7 BLACK \u00b7 M"}
+        for level, name in want.items():
+            rows = self.speed_result(level)["rows"]
+            names = self.call(fn="names", rows=rows)
+            self.assertEqual(names[0], name, level)
+            self.assertEqual(len(set(names)), len(names), f"{level}: no two rows share a name")
+            # An item with no style code is named by its item code, or nobody could tell which item it is.
+            self.assertEqual([n.split(" \u00b7 ")[:2] for r, n in zip(rows, names) if not r["label"]["style"]],
+                             [["FK-NOSTYLE-1", "TESTCO"], ["FK-UNKNOWN-9", "(not in item list)"]], level)
+        self.assertEqual(self.error(fn="names", rows=[{"key": "k", "label": "plain text"}]), "row_label")
 
     def test_a_month_with_no_marketplace_sale_yet(self):
         """The page passes marketplaceSold: false when the item days hold no marketplace line in the month: the

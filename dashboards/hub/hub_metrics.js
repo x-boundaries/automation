@@ -1144,10 +1144,21 @@
         low: rows.filter(function (r) { return r.state === "low"; }).length, notInItemList: rows.filter(function (r) { return r.state === "not_in_item_list"; }).length } };
   }
 
+  // The readable name of one buying tool row. Its label is a set of parts, and the level ranked decides which:
+  // brand, style and style name, then the colour, the size or both. The item code leads where there is one, and
+  // where an item has no style code to be known by (its key is then "item <code>").
+  function rowName(row) {
+    var l = row && row.label;
+    if (!l || typeof l !== "object") throw fail("row_label", "a buying tool row is needed");
+    var code = l.item || (!l.style && /^item /.test(str(row.key)) ? row.key.slice(5).split(" | ")[0] : "");
+    return [code, [l.brand, l.style, l.styleName].filter(Boolean).join(" "), l.colour, l.size].filter(Boolean).join(" \u00b7 ");
+  }
+
   /* homeAlerts(input) -> the Needs attention list.
    * input: { feed, month, marketplaceSold (false: the item days hold no marketplace line in the month, so a month
  *   missing from the feed is not an error), targetPace, speed (buying_tools salesClearSpeed result), stock (topSellerStock),
-   *   files: [{ name, asOf (ISO with offset), staleAfterMinutes }], now (ISO with offset) }. */
+   *   files: [{ name, asOf (ISO with offset), staleAfterMinutes }], now (ISO with offset) }.
+   * detail is text: the lost demand one has a line per item, so the page shows its line breaks. */
   function homeAlerts(input) {
     var out = [], m = null;
     if (input.feed) {
@@ -1194,7 +1205,7 @@
       if (!ldHow) throw fail("speed_shape", "the buying tool result has no lost demand rule note");
       out.push(lost.length
         ? { kind: "lost_demand", level: "crit", word: "Lost demand", title: lost.length + " sold out fast and are still out",
-            detail: lost.slice(0, 3).map(function (r) { return r.label + ": " + r.signal + (r.onOrder ? " (" + r.onOrder + " on order)" : ""); }).join(" "), page: "buying", count: lost.length, how: ldHow }
+            detail: lost.slice(0, 3).map(function (r) { return rowName(r) + ": " + r.signal + (r.onOrder ? " (" + r.onOrder + " on order)" : ""); }).join("\n"), page: "buying", count: lost.length, how: ldHow }
         : { kind: "lost_demand", level: "ok", word: "Lost demand", title: "Nothing sold out fast and stayed out", detail: "", page: "buying", count: 0, how: ldHow });
     }
     // 5. Top sellers at or below zero, or low.
@@ -1658,7 +1669,7 @@
     groupOptions: groupOptions, groupLabel: groupLabel, monthPeriod: monthPeriod, totals: totals, seasonOf: seasonOf, seasonList: seasonList, dataChecks: dataChecks,
     homeTiles: homeTiles, channelGroupTable: channelGroupTable,
     budgetPace: budgetPace, targetPace: targetPace, monthlyReport: monthlyReport,
-    topSellerStock: topSellerStock, homeAlerts: homeAlerts, homeSummary: homeSummary, homeAttention: homeAttention, orderPlan: orderPlan,
+    topSellerStock: topSellerStock, rowName: rowName, homeAlerts: homeAlerts, homeSummary: homeSummary, homeAttention: homeAttention, orderPlan: orderPlan,
     parseAc1Money: parseAc1Money, ac1History: ac1History, ac1BesideAc2: ac1BesideAc2, feedSource: feedSource, financeWorkbooks: financeWorkbooks,
     reportTables: reportTables, reportSnapshot: reportSnapshot, parseSnapshot: parseSnapshot, reportDiff: reportDiff, diffLines: diffLines,
     reportEmail: reportEmail, saveHoldText: saveHoldText,

@@ -80,10 +80,33 @@ function world(threads, triggers = [], properties = { HEARTBEAT_SENDER: SENDER }
   return { sandbox, sent, labels, created, deleted, searches, threads: fakeThreads };
 }
 
-const beat = (hoursAgo, day = '2026-12-21') => ({ subject: '[XB heartbeat] OK ' + day, at: NOW - hoursAgo * HOUR });
+const beat = (hoursAgo, day = '21 Dec 2026') => ({
+  subject: '[ XB Heartbeat ] Server PC Is Running, ' + day, at: NOW - hoursAgo * HOUR,
+});
+const oldBeat = (hoursAgo, day = '2026-12-21') => ({ subject: '[XB heartbeat] OK ' + day, at: NOW - hoursAgo * HOUR });
+
+test('the older subject counts as well, alone or next to a new one', () => {
+  for (const threads of [[[oldBeat(2.1)]], [[beat(2.1)], [oldBeat(26.1, '2026-12-20')]],
+    [[beat(2.1), oldBeat(26.1, '2026-12-20')]]]) {
+    const w = world(threads);
+    assert.equal(w.sandbox.checkHeartbeat(), 'ok');
+    assert.deepEqual(w.sent, []);
+    for (const t of w.threads) assert.deepEqual([t.labels, t.read, t.archived], [['XB heartbeat'], true, true]);
+  }
+  const late = world([[oldBeat(26, '2026-12-20')]]);
+  assert.equal(late.sandbox.checkHeartbeat(), 'missing');
+  assert.equal(late.threads[0].archived, true);
+});
+
+test('the older subject from another sender does not count either', () => {
+  const w = world([[{ ...oldBeat(2), from: 'Someone <someone@example.org>' }]]);
+  assert.equal(w.sandbox.checkHeartbeat(), 'missing');
+  assert.match(w.sent[0].body, /1 email with the heartbeat subject came from another sender/);
+  assert.equal(w.threads[0].archived, false);
+});
 
 test('a heartbeat from this morning: nothing is sent and the heartbeats are filed away', () => {
-  const w = world([[beat(2.1)], [beat(26.1, '2026-12-20')]]);
+  const w = world([[beat(2.1)], [beat(26.1, '20 Dec 2026')]]);
   assert.equal(w.sandbox.checkHeartbeat(), 'ok');
   assert.deepEqual(w.sent, []);
   for (const t of w.threads) assert.deepEqual([t.labels, t.read, t.archived], [['XB heartbeat'], true, true]);
@@ -92,13 +115,13 @@ test('a heartbeat from this morning: nothing is sent and the heartbeats are file
   assert.equal(w.searches.length, 1);
 });
 
-test('no heartbeat for more than 25 hours: one MISSING email to this account', () => {
-  const w = world([[beat(26 + 5 / 60, '2026-12-20')]]); // sent Sun 07:00 SGT
+test('no heartbeat for more than 25 hours: one email to this account', () => {
+  const w = world([[beat(26 + 5 / 60, '20 Dec 2026')]]); // sent Sun 07:00 SGT
   assert.equal(w.sandbox.checkHeartbeat(), 'missing');
   assert.equal(w.sent.length, 1);
   const mail = w.sent[0];
   assert.equal(mail.to, 'owner@example.com');
-  assert.equal(mail.subject, '[XB heartbeat watch] MISSING: no heartbeat from the server PC');
+  assert.equal(mail.subject, '[ XB Heartbeat Watch ] No Heartbeat from the Server PC');
   assert.match(mail.body, /in the last 25 hours\./);
   assert.match(mail.body, /The last heartbeat arrived Sun 20 Dec 2026, 07:00 SGT\./);
   assert.match(mail.body, /Next: forward this email to Claude\./);
@@ -115,7 +138,15 @@ test('an empty mailbox: MISSING, saying none arrived in 3 days', () => {
 
 test('only the exact heartbeat subject counts; other mail is never filed away', () => {
   const lookalikes = [
+    { subject: '[ XB Heartbeat Watch ] No Heartbeat from the Server PC', at: NOW - 1 * HOUR },
     { subject: '[XB heartbeat watch] MISSING: no heartbeat from the server PC', at: NOW - 1 * HOUR },
+    { subject: 'Re: [ XB Heartbeat ] Server PC Is Running, 21 Dec 2026', at: NOW - 1 * HOUR },
+    { subject: '[ XB Heartbeat ] Server PC Is Running, 21 Dec 2026 extra', at: NOW - 1 * HOUR },
+    { subject: '[ XB Heartbeat ] Server PC Is Running, 2026-12-21', at: NOW - 1 * HOUR },
+    { subject: '[ XB Heartbeat ] Server PC Is Running, 21 Foo 2026', at: NOW - 1 * HOUR },
+    { subject: '[ XB Heartbeat ] Server PC Is Running', at: NOW - 1 * HOUR },
+    { subject: '[ XB Heartbeat ] OK 2026-12-21', at: NOW - 1 * HOUR },
+    { subject: '[XB heartbeat] Server PC Is Running, 21 Dec 2026', at: NOW - 1 * HOUR },
     { subject: 'Re: [XB heartbeat] OK 2026-12-21', at: NOW - 1 * HOUR },
     { subject: '[XB heartbeat] OK 2026-12-21 extra', at: NOW - 1 * HOUR },
     { subject: '[XB heartbeat] FAIL 2026-12-21', at: NOW - 1 * HOUR },
@@ -127,7 +158,7 @@ test('only the exact heartbeat subject counts; other mail is never filed away', 
 });
 
 test('a thread that mixes a heartbeat with other mail counts but is left in place', () => {
-  const w = world([[beat(2), { subject: 'Re: [XB heartbeat] OK 2026-12-21', at: NOW - 1 * HOUR }]]);
+  const w = world([[beat(2), { subject: 'Re: [ XB Heartbeat ] Server PC Is Running, 21 Dec 2026', at: NOW - 1 * HOUR }]]);
   assert.equal(w.sandbox.checkHeartbeat(), 'ok');
   assert.deepEqual(w.sent, []);
   assert.equal(w.threads[0].archived, false);
@@ -192,7 +223,7 @@ test('without a usable sender setting the check emails NOT SET UP and no trigger
     assert.equal(w.sandbox.checkHeartbeat(), 'not_set_up');
     assert.equal(w.sent.length, 1);
     assert.equal(w.sent[0].to, 'owner@example.com');
-    assert.equal(w.sent[0].subject, '[XB heartbeat watch] NOT SET UP: the heartbeat sender is missing');
+    assert.equal(w.sent[0].subject, '[ XB Heartbeat Watch ] Not Set Up: Heartbeat Sender Missing');
     assert.match(w.sent[0].body, /HEARTBEAT_SENDER/);
     assert.equal(w.threads[0].archived, false);
     assert.throws(() => w.sandbox.installDailyTrigger(), /HEARTBEAT_SENDER/);
@@ -202,5 +233,5 @@ test('without a usable sender setting the check emails NOT SET UP and no trigger
 
 test('the script holds no address and no other system code', () => {
   assert.doesNotMatch(CODE, /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/);
-  assert.match(CODE, /const SUBJECT_TAG = '\[XB heartbeat\]';/);
+  assert.match(CODE, /const SUBJECT_TAG = '\[ XB Heartbeat \]';/);
 });

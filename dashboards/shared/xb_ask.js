@@ -27,20 +27,17 @@
   "use strict";
 
   var RESULT_MAX_BYTES = 31000;          // each tool result stays under the 32 KB tool limit
+  var TOOL_TEXT_MAX_BYTES = 1000;        // the 1 KB tool text limit: Claude refuses the whole question when a tool's description is longer
   var HISTORY_MAX_BYTES = 60 * 1024;     // earlier turns kept, oldest dropped first
   var PROMPT_MAX_BYTES = 240 * 1024;     // the whole call, unless the host's limit is lower
   var SNAPSHOT_MAX_BYTES = { tools: 40 * 1024, snapshot: 150 * 1024 };
   var SNAPSHOT_LEVELS = 4;               // view snapshot detail levels: 0 = full ... 3 = smallest
 
-  // Model list (a fixed list: the Controller updates it when new models ship). Each model carries the
-  // tier of the same weight as its fallback, so the call still answers where the plan cannot use the model.
-  var MODELS = {
-    opus: { label: "Opus 5.5", id: "claude-opus-5-5", tier: "complex" },
-    sonnet: { label: "Sonnet 5.5", id: "claude-sonnet-5-5", tier: "default" },
-    haiku: { label: "Haiku 5.5", id: "claude-haiku-5-5", tier: "quick" }
-  };
-  var EFFORTS = { low: "Low", medium: "Medium", high: "High" };
-  var DEFAULT_PICK = { model: "opus", effort: "high" };
+  // ==== THE CHAT'S MODEL: the owner changes it here, by hand, in this one line (label and id together). ====
+  // Every question uses it, always at High, with no choice on the page (owner, 23 Dec 2026, INT-AUT292-013 and 015).
+  // Then rebuild and publish the Hub page: steps in docs/autocount2-automation/sales_margin_runbook.md, Ask Claude.
+  // Where the viewer's plan cannot use it, Claude's most capable model (tier) answers and the line under the answer says so.
+  var MODEL = { label: "Opus 5.6", id: "claude-opus-5-6", tier: "complex", effort: "high" };
   var TIER_NAME = { quick: "Quick", "default": "Balanced", complex: "Most capable" };
 
   function fail(code, detail) {
@@ -61,28 +58,25 @@
   }
 
   // ---- Models
-  function pickOf(p) {
-    p = p || {};
-    return { model: own(MODELS, p.model) ? p.model : DEFAULT_PICK.model, effort: own(EFFORTS, p.effort) ? p.effort : DEFAULT_PICK.effort };
-  }
-  function sampleOpts(p) { var k = pickOf(p), m = MODELS[k.model]; return { model: m.id, modelTier: m.tier, effort: k.effort }; }
-  function statusLine(p, snapshotMode) {
-    var k = pickOf(p);
-    return MODELS[k.model].label + " · " + EFFORTS[k.effort] + " reasoning · uses your Claude usage" + (snapshotMode ? " · snapshot mode (tools not available here)" : "");
+  var MODEL_NAME = MODEL.label + ", " + MODEL.effort.charAt(0).toUpperCase() + MODEL.effort.slice(1) + " reasoning";
+  function statusLine(snapshotMode) {
+    return MODEL_NAME + ", uses your Claude usage" + (snapshotMode ? ", snapshot mode (tools not available here)" : "");
   }
   // Which model answered: the named model, or (modelApplied absent) the fallback tier the plan allowed.
-  function answeredBy(p, res) {
-    var k = pickOf(p), m = MODELS[k.model], applied = res && res.modelTierApplied;
-    if (res && res.modelApplied === m.id) return { text: "Answered by " + m.label + " · " + EFFORTS[k.effort] + " reasoning.", warn: false };
+  function answeredBy(res) {
+    var applied = res && res.modelTierApplied;
+    if (res && res.modelApplied === MODEL.id) return { text: "Answered by " + MODEL_NAME + ".", warn: false };
     var tn = TIER_NAME[applied] ? "the " + TIER_NAME[applied] + " tier" : "a fallback tier";
-    return { text: m.label + " was not available for this answer (not on your plan, unavailable or busy), so " + tn + " answered instead.", warn: true };
+    return { text: MODEL.label + " was not available for this answer (not on your plan, unavailable or busy), so " + tn + " answered instead.", warn: true };
   }
 
   // ---- Errors from the sample call -> what the viewer reads.
   // off: Ask Claude is turned off for this view (never ask again); keep: keep any partial answer;
-  // noTools: the next send uses snapshot mode.
+  // noTools: the host refused the tools, so the same question goes once more in snapshot mode. invalid_request is
+  // the code for a tool Claude cannot accept; it has other causes too, so an answer already on screen is kept.
   function describeError(e, makeRef) {
     var code = e && e.code;
+    var asIs = function () { return "Claude could not answer just now. Reference: " + (makeRef ? makeRef(code || "ask") : str(code || "ask")); };
     if (code === "cancelled" || (e && e.name === "AbortError")) return { text: "Stopped.", keep: true };
     switch (code) {
       case "not_granted": return { off: true, text: "Ask Claude is turned off for this page. You can allow it in the artifact's Permissions menu, then reload the page." };
@@ -94,7 +88,8 @@
       case "empty_completion": return { text: "No answer came back. Try again." };
       case "session_expired": return { text: "Your Claude session has expired. Reload the page and sign in again." };
       case "tools_unavailable": return { keep: true, noTools: true, text: "The page tools are not available in this view. Send again: the next answer will use a snapshot of every view instead." };
-      default: return { keep: true, text: "Claude could not answer just now. Reference: " + (makeRef ? makeRef(code || "ask") : str(code || "ask")) };
+      case "invalid_request": return { keep: true, noTools: !e.text, text: asIs() };
+      default: return { keep: true, text: asIs() };
     }
   }
 
@@ -167,13 +162,21 @@
   }
   // views: [{ key, label, source, snapshot(params, level) -> object }]: one entry per page or tab.
   // get_view reaches every one of them, so Claude can read any tab whatever is on screen.
+  // A label is a short name, then any notes after ": " or in brackets. The tool's own text is capped, so it holds
+  // the short names, or none when even those do not fit; the form lists every key, and the first message (see
+  // buildRules) says in full what each page holds.
+  function viewText(views) {
+    var head = "The figures one page or tab of this dashboard shows, for any of them, whatever is on screen. ";
+    var tail = "VIEWS in the first message says what each holds. Filters you leave out use the page's current filters.";
+    var text = head + "Views: " + views.map(function (v) { return v.key + " (" + v.label.split(/: | \(/)[0] + ")"; }).join("; ") + ". " + tail;
+    return bytesLen(text) <= TOOL_TEXT_MAX_BYTES ? text : head + tail;
+  }
   function viewToolDef(views, params) {
     var byKey = {};
     views.forEach(function (v) { byKey[v.key] = v; });
     return {
       name: "get_view",
-      description: "The figures one page or tab of this dashboard shows, for any of them, whatever is on screen. Views: " +
-        views.map(function (v) { return v.key + " (" + v.label + ")"; }).join("; ") + ". Filters you leave out use the page's current filters.",
+      description: viewText(views),
       inputSchema: { type: "object", properties: Object.assign({ view: { type: "string", "enum": views.map(function (v) { return v.key; }) } }, params || {}), required: ["view"] },
       source: function (input) { return byKey[input.view].source; },
       run: function (input) {
@@ -228,14 +231,15 @@
     }
     return out;
   }
-  // o: { skeleton, page (the page's WHAT THE DATA IS block), pageName, today, toolsOn, toolNames }
+  // o: { skeleton, page (the page's WHAT THE DATA IS block), pageName, today, toolsOn, toolNames, views }
   // Placeholders: {{page}}, {{today}}, {{mode}}. Any other {{...}} left over is an error (a typo would
   // otherwise reach Claude as literal text).
   function buildRules(o) {
     if (!str(o.skeleton).trim()) throw fail("rules", "no skeleton");
     if (!str(o.page).trim()) throw fail("rules", "no page data block");
     var mode = o.toolsOn
-      ? "TOOLS: " + (o.toolNames || []).join(", ") + ". Use get_view for any page or tab and the other tools for anything a tab does not show. Fetch what the question needs; do not answer from VIEW NOW alone."
+      ? "TOOLS: " + (o.toolNames || []).join(", ") + ". Use get_view for any page or tab and the other tools for anything a tab does not show. Fetch what the question needs; do not answer from VIEW NOW alone." +
+        "\nVIEWS (get_view):\n" + (o.views || []).map(function (v) { return "- " + v.key + ": " + v.label; }).join("\n")
       : "SNAPSHOT MODE: no tools in this view. The DATA SNAPSHOT holds every view. If it does not hold a figure, say it is not in the data and which tab or file has it.";
     var text = str(o.skeleton).replace(/\{\{page\}\}/g, str(o.pageName)).replace(/\{\{today\}\}/g, str(o.today)).replace(/\{\{mode\}\}/g, mode);
     var left = /\{\{[^}]*\}\}/.exec(text);
@@ -688,13 +692,17 @@
     function checkCtx() { return { ledger: S.ledger, questions: S.questions, rules: str(cfg.rules.page), allowEstimates: !!cfg.allowEstimates }; }
     function clear() { S.gen++; S.history = []; S.questions = []; S.ledger = newLedger(); S.noTools = false; }
     function lead(useTools, toolNames, snapJson) {
-      var rules = buildRules({ skeleton: cfg.rules.skeleton, page: cfg.rules.page, pageName: cfg.rules.pageName, today: today(), toolsOn: useTools, toolNames: toolNames });
+      var rules = buildRules({ skeleton: cfg.rules.skeleton, page: cfg.rules.page, pageName: cfg.rules.pageName, today: today(), toolsOn: useTools, toolNames: toolNames, views: cfg.views });
       var now = cfg.viewNow ? cfg.viewNow() : {};
       var txt = rules + "\n\nVIEW NOW (the tab and filters on screen; \"this\" and \"here\" mean this):\n" + JSON.stringify(now);
       if (snapJson) txt += "\n\nDATA SNAPSHOT (snapshot mode: every view, rebuilt for this message; it replaces any earlier snapshot):\n" + snapJson;
       return txt;
     }
-    /* send(question, { pick, onText, signal }) -> { text, meta, warn, check, snapshotMode, blocked, off } */
+    // Tells whoever maintains the page why Claude refused a call: the host's own message, without the question.
+    function logRefusal(e, q) {
+      try { console.warn("Ask Claude: the call was refused (" + str(e.code) + "): " + str(e.message).split(q).join("[question]").slice(0, 300)); } catch (x) { /* console blocked */ }
+    }
+    /* send(question, { onText, signal }) -> { text, meta, warn, check, snapshotMode, blocked, off } */
     async function send(question, o, retried) {
       o = o || {};
       var q = str(question).trim(), gen = S.gen;
@@ -718,13 +726,14 @@
         if (!built) throw fail("prompt_too_large");
         if (snap) ledgerAdd(S.ledger, snap.views);          // not detail_level: it is not a figure of the data
         if (cfg.viewNow) ledgerAdd(S.ledger, cfg.viewNow());
-        var opts = Object.assign({ signal: o.signal, cache: false, onText: function (ev) { if (gen === S.gen && o.onText) o.onText(str(ev && ev.text)); } }, sampleOpts(o.pick));
+        var opts = Object.assign({ signal: o.signal, cache: false, onText: function (ev) { if (gen === S.gen && o.onText) o.onText(str(ev && ev.text)); } },
+          { model: MODEL.id, modelTier: MODEL.tier, effort: MODEL.effort });
         if (tools) opts.tools = tools;
         var res = await cfg.sample(built.turns, opts);
         if (gen !== S.gen) return { text: "", meta: "", stale: true };
         var text = str(res && res.text);
         var check = checkAnswer(text, checkCtx());
-        var who = answeredBy(o.pick, res), cm = checkMeta(check);
+        var who = answeredBy(res), cm = checkMeta(check);
         S.history.push({ role: "user", content: q }, { role: "assistant", content: text });
         return {
           text: text, check: check, snapshotMode: !useTools, blocked: false,
@@ -736,8 +745,9 @@
       } catch (e) {
         if (gen !== S.gen) return { text: "", meta: "", stale: true };
         var er = describeError(e, cfg.makeRef);
+        if (e && (e.code === "invalid_request" || e.code === "tools_unavailable")) logRefusal(e, q);
         // Tools refused by the host: answer the same question once more, in snapshot mode.
-        if (er.noTools && !S.noTools && !retried) { S.noTools = true; return send(question, o, true); }
+        if (er.noTools && useTools && !retried) { S.noTools = true; return send(question, o, true); }
         var partial = er.keep && e && typeof e.text === "string" ? e.text : "";
         // An interrupted answer is checked too: its figures reach the viewer like a whole answer's.
         var pc = partial ? checkAnswer(partial, checkCtx()) : null;
@@ -747,15 +757,14 @@
     }
     return {
       send: send, clear: clear, limits: limits,
-      status: function (pick) { return statusLine(pick, S.limTried && (!(S.lim && S.lim.tools) || S.noTools)); },
+      status: function () { return statusLine(S.limTried && (!(S.lim && S.lim.tools) || S.noTools)); },
       ledger: function () { return S.ledger; }
     };
   }
 
   return {
     RESULT_MAX_BYTES: RESULT_MAX_BYTES, HISTORY_MAX_BYTES: HISTORY_MAX_BYTES, PROMPT_MAX_BYTES: PROMPT_MAX_BYTES,
-    MODELS: MODELS, EFFORTS: EFFORTS, DEFAULT_PICK: DEFAULT_PICK,
-    pickOf: pickOf, sampleOpts: sampleOpts, statusLine: statusLine, answeredBy: answeredBy, describeError: describeError,
+    MODEL: MODEL, answeredBy: answeredBy, describeError: describeError,
     checkToolDef: checkToolDef, wrapTool: wrapTool, viewToolDef: viewToolDef, buildTools: buildTools, fitResult: fitResult, periodOf: periodOf,
     snapshotAll: snapshotAll, fitSnapshot: fitSnapshot,
     parseRulesDoc: parseRulesDoc, buildRules: buildRules, lintRules: lintRules, buildTurns: buildTurns,

@@ -29,6 +29,10 @@ if str(ROOT / "directlocal") not in sys.path:
 import xb_directlocal  # noqa: E402
 import xb_member_sync_alert as alert  # noqa: E402
 
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from tests.email_subjects import alert_subject  # noqa: E402
+
 WORKFLOW = ROOT / "n8n-workflows" / "member_sync_error_alert.workflow.json"
 SALES_WORKFLOW = ROOT / "n8n-workflows" / "ac2_sales_alert.workflow.json"
 SUB_WORKFLOW = ROOT / "n8n-workflows" / "ops_alert_email.workflow.json"
@@ -247,7 +251,7 @@ class WorkflowCodeExecutionTests(unittest.TestCase):
                 for leak in ("FAKE-SECRET",) + OTHER_SYSTEMS:
                     self.assertNotIn(leak, json.dumps(item))
                 self.assertIs(result["sub"]["checked"]["valid"], True, result["sub"])
-                self.assertEqual(result["sub"]["subject"], "[XB alert] " + title)
+                self.assertEqual(result["sub"]["subject"], alert_subject("MEMBER-SYNC", title))
 
     def test_every_code_and_the_full_set_are_accepted_by_the_shared_email_sub_workflow(self):
         cases = [event(code) for code in alert.ALERT_CODES]
@@ -296,7 +300,7 @@ class WorkflowCodeExecutionTests(unittest.TestCase):
         expected = list(subjects.values()) + [subjects["uncertain_writes"], subjects["runs_unfinished"]]
         for body, title, result in zip(cases, expected, self.run_cases(cases)):
             with self.subTest(codes=body["codes"]):
-                self.assertEqual(result["sub"]["subject"], "[XB alert] " + title)
+                self.assertEqual(result["sub"]["subject"], alert_subject("MEMBER-SYNC", title))
 
     def test_the_email_renders_the_table_and_its_text_part(self):
         body = event("sync_refused", "uncertain_writes", sync_refused=LOGIN_REJECTED, uncertain_writes=4)
@@ -407,7 +411,7 @@ class MissedMatchEmailTests(unittest.TestCase):
             "names partly match: yes | LINK %s %s or NOT SAME %s" % (mm_case(1)["case_ref"], mm_case(1)["member_ref"], mm_case(1)["case_ref"]),
             "Next: Reply LINK (same person) or NOT SAME for each pair, with its codes, or forward this email to Claude."])
         self.assertIs(result["sub"]["checked"]["valid"], True, result["sub"])
-        self.assertEqual(result["sub"]["subject"], "[XB alert] Member sync: same mobile number, not linked")
+        self.assertEqual(result["sub"]["subject"], "[ Member Sync ] Same Mobile Number, Not Linked")
         self.assertEqual(result["sub"]["render_code"], "")
         html, text = mail_parts(result["sub"]["raw"])
         for part in ("LINK " + mm_case(1)["case_ref"], "names partly match: yes", "Missed matches", "Dates and names"):
@@ -426,7 +430,7 @@ class MissedMatchEmailTests(unittest.TestCase):
         self.assertIn("member made unknown", cells[2][2])
         self.assertEqual(j["report"]["notes"][1], "4 more open pairs are in the next email")
         self.assertIs(result["sub"]["checked"]["valid"], True, result["sub"])
-        self.assertEqual(result["sub"]["subject"], "[XB alert] Member sync: missed matches still open (Monday reminder)")
+        self.assertEqual(result["sub"]["subject"], "[ Member Sync ] Missed Matches Still Open (Monday Reminder)")
 
     def test_the_runbook_section_the_email_names_exists(self):
         runbook = RUNBOOK.read_text(encoding="utf-8")
