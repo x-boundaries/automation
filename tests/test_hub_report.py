@@ -225,6 +225,30 @@ class ReportTablesTests(ReportCase):
                 self.assertEqual(len(r["cells"]), len(t["columns"]) - 1, t["key"])
 
 
+class UnknownItemTests(ReportCase):
+    """#292: AutoCount's Default Item (an order line with no matched item) reads "Unknown item". It has no cost, so
+    its margin looks better than it is; a table that lists it says so, on screen and in the email and PDF alike."""
+
+    NOTE = " Unknown item = AutoCount's Default Item, an order line with no matched item. Its cost is missing, so its margin reads too high."
+
+    def notes(self, view):
+        return {t["key"]: t.get("note", "") for t in view["tables"]}
+
+    def test_only_a_table_that_lists_the_unknown_item_carries_the_note(self):
+        plain = self.notes(self.view())
+        self.assertFalse([k for k, n in plain.items() if "Unknown item" in n])
+        feed = copy.deepcopy(self.main["feed"])
+        month = next(m for m in feed["months"] if m["month"] == "2026-10")
+        best = max(month["items"], key=lambda i: i["profit_after_fees"])["brand"]
+        for row in month["items"] + month["brands"]:
+            row["brand"] = "Unknown item" if row["brand"] == best else row["brand"]
+        view = self.view(feed=feed)
+        notes = self.notes(view)
+        self.assertEqual((notes["brands"], notes["items"]), (plain["brands"] + self.NOTE, plain["items"] + self.NOTE))
+        self.assertFalse([k for k, n in notes.items() if "Unknown item" in n and k not in ("brands", "items")])
+        self.assertIn(self.NOTE.strip(), self.call(fn="email", view=view, opts={})["plain"])
+
+
 class SaveHoldTests(ReportCase):
     """Owner, 11 Dec 2026: "nov cant save. the previous months i saved." Save as the sent report is off by design
     until both platforms are final; the page now says which platform holds the month, why, and when months turn
@@ -266,7 +290,7 @@ EXPENSES_OCT = "Mkp Expenses Oct 26 - with platform.xlsx"
 
 
 class FinanceWorkbooksTests(ReportCase):
-    """#292 row 18 (owner, 22 Dec 2026, INT-AUT292-005): the Monthly report offers the finance team's two workbooks
+    """#292 row 18 (owner, 22 Dec 2026, INT-AUT292-005): the Marketplace report offers the finance team's two workbooks
     for the chosen month. The files are found only by the names the feed records and the paths and sha256 the finance
     folder's latest_manifest.json lists, never by a guessed name; a month without them gets a plain sentence, and the
     month says whether it is Final or Provisional."""

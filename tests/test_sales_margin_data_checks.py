@@ -106,8 +106,12 @@ class HubDataCompletenessTest(TempDirCase):
         self.assertEqual(model.brand_label("MONTBELL", "MB_123_Tee"), ("MONTBELL", "item_brand"))
         # G2 L3: one brand whatever case staff keyed it in.
         self.assertEqual(model.brand_label(" Montbell ", "MB_123_Tee"), ("MONTBELL", "item_brand"))
-        self.assertEqual(model.brand_label("  ", "IB_200_Leggings"), ("IB (from description)", "description"))
-        self.assertEqual(model.brand_label("", "Commission Fee"), ("(no brand)", "none"))
+        # A known code gives AutoCount's own brand name, so the item joins that brand's row.
+        self.assertEqual(model.brand_label("  ", "IB_200_Leggings"), ("ICEBREAKER", "description"))
+        # A prefix that is itself a brand in AutoCount joins that brand too; any other says what is missing.
+        self.assertEqual(model.brand_label("", "Fakelight_Torch", {"FAKELIGHT"}), ("FAKELIGHT", "description"))
+        self.assertEqual(model.brand_label("", "Fakelight_Torch"), ("FAKELIGHT (brand missing in AutoCount)", "description"))
+        self.assertEqual(model.brand_label("", "Commission Fee"), ("Brand missing in AutoCount", "none"))
         header, rows = self.fixture_rows()
         for r in rows:
             if r["item_code"] == "ZP003":
@@ -121,19 +125,86 @@ class HubDataCompletenessTest(TempDirCase):
         self.assertEqual((oct_items[("Shopee", "ZP001")]["brand"], oct_items[("Shopee", "ZP001")]["brand_source"]),
                          ("FAKE-NEW-BRAND", "item_brand"))
         self.assertEqual((oct_items[("Shopee", "ZP003")]["brand"], oct_items[("Shopee", "ZP003")]["brand_source"]),
-                         ("YY (from description)", "description"))
+                         ("YY (brand missing in AutoCount)", "description"))
         brands = {(b["platform"], b["brand"]): b for b in run.month("2026-10")["brands"]}
         # ZP001's October sale counts under its newest brand; ZZ is left with ZP002 only.
         self.assertEqual(brands[("Shopee", "FAKE-NEW-BRAND")]["gross"], 100.0)
         self.assertEqual(brands[("Shopee", "ZZ")]["gross"], 20.0)
-        self.assertEqual(brands[("Shopee", "YY (from description)")]["brand_source"], "description")
+        self.assertEqual(brands[("Shopee", "YY (brand missing in AutoCount)")]["brand_source"], "description")
         # The same rule in the per-day file and the store figures.
         items = {i[0]: i for i in self.item_days(run)["items"]}
-        self.assertEqual((items["ZP001"][3], items["ZP003"][3]), ("FAKE-NEW-BRAND", "YY (from description)"))
+        self.assertEqual((items["ZP001"][3], items["ZP003"][3]), ("FAKE-NEW-BRAND", "YY (brand missing in AutoCount)"))
         store_brands = {b["brand"] for m in run.feed["stores"]["months"] for v in m["views"].values()
                         for b in v["top_brands"]}
-        self.assertIn("YY (from description)", store_brands)
+        self.assertIn("YY (brand missing in AutoCount)", store_brands)
         self.assertNotIn("YY", store_brands)
+
+    def brands_everywhere(self, run):
+        """Every brand word of a build: the feed's items and brands, the per-day file, the store figures."""
+        found = {x["brand"] for m in run.feed["months"] for x in m["items"] + m["brands"]}
+        found |= {i[3] for i in self.item_days(run)["items"]}
+        for period in run.feed["stores"]["months"] + run.feed["stores"]["weeks"]:
+            found |= {b["brand"] for v in period["views"].values() for b in v["top_brands"]}
+        return found
+
+    def test_a_blank_brand_on_old_lines_takes_the_item_lists_brand(self):
+        # #292: a Final month's file keeps the blank brand it was read with. The item list has the brand now.
+        header, rows = self.fixture_rows()
+        for r in rows:
+            if r["item_code"] == "ZP003":
+                r.update(item_brand="", item_description="IB_000003_Test Shorts")
+            elif r["item_code"] in ("ZP001", "ZP002"):
+                r["item_brand"] = "ICEBREAKER"
+        lines = (self.write_lines("lines.csv", header, rows),)
+        item_list = self.write("item_brands.json", json.dumps({"zp003": " Icebreaker ", "ZP999": "NOT-SOLD"}))
+        run = self.ok("--item-brands", item_list, lines=lines)
+        oct_items = {(i["platform"], i["item_code"]): i for i in run.month("2026-10")["items"]}
+        self.assertEqual((oct_items[("Shopee", "ZP003")]["brand"], oct_items[("Shopee", "ZP003")]["brand_source"]),
+                         ("ICEBREAKER", "item_brand"))
+        # One brand, one row per platform, and never two names for it anywhere.
+        for m in run.feed["months"]:
+            rows_of = [(b["platform"], b["brand"]) for b in m["brands"]]
+            self.assertEqual(len(rows_of), len(set(rows_of)))
+        self.assertEqual({b for b in self.brands_everywhere(run) if b.startswith("IB") or "ICEB" in b.upper()}, {"ICEBREAKER"})
+        # Without the item list the known code gives the same one row, still marked as read from the description.
+        without = self.other_build(lines=lines)
+        self.assertEqual(self.brands_everywhere(without), self.brands_everywhere(run))
+        for a, b in zip(without.feed["months"], run.feed["months"]):
+            strip = lambda rows: [{k: v for k, v in r.items() if k != "brand_source"} for r in rows]  # noqa: E731
+            self.assertEqual(strip(a["brands"]), strip(b["brands"]))
+        self.assertEqual({i["brand_source"] for i in without.month("2026-10")["items"] if i["item_code"] == "ZP003"}, {"description"})
+        # A brand row says item_brand as soon as one of its items has the brand in AutoCount.
+        self.assertEqual({b["brand_source"] for b in without.month("2026-10")["brands"] if b["brand"] == "ICEBREAKER"}, {"item_brand"})
+
+    def test_the_item_lists_brand_wins_over_an_older_one_on_the_lines(self):
+        header, rows = self.fixture_rows()
+        for r in rows:
+            r["item_brand"] = {"ZP001": "OLD-NAME", "ZP002": "KEPT"}.get(r["item_code"], r["item_brand"])
+        run = self.ok("--item-brands", self.write("item_brands.json", json.dumps({"ZP001": "NEW-NAME"})),
+                      lines=(self.write_lines("lines.csv", header, rows),))
+        found = self.brands_everywhere(run)
+        self.assertIn("NEW-NAME", found)
+        self.assertNotIn("OLD-NAME", found)
+        self.assertIn("KEPT", found)  # not in the item list: the newest brand on its lines stands
+
+    def test_a_damaged_item_list_stops_the_build(self):
+        for body in ("[1]", "{", json.dumps({"ZP001": 5})):
+            with self.subTest(body=body):
+                run = self.build("--item-brands", self.write("bad.json", body))
+                self.assertEqual((run.proc.returncode, run.result["failure_class"]), (2, "arguments"))
+
+    def test_the_placeholder_item_reads_unknown_item(self):
+        # AutoCount's Default Item: an order line with no matched item, so no brand and no cost.
+        header, rows = self.fixture_rows()
+        shopee = next(r for r in rows if r["doc_no"] == "IV-2610-0001" and r["item_code"] == "ZP001")
+        rows.append(dict(shopee, doc_no="IV-2611-0601", order_id="5601", mp_order_id="261101ZZTEST61",
+                         doc_date="2026-11-03", item_code="Fake-Default-Item", item_description="Default Item",
+                         subtotal="32.50", cost="0", last_modified="2026-11-03T10:00:00", item_brand="", item_category=""))
+        run = self.ok(lines=(self.write_lines("lines.csv", header, rows),))
+        unknown = [b for b in run.month("2026-11")["brands"] if b["brand"] == "Unknown item"]
+        self.assertEqual([(b["platform"], b["gross"], b["cost"], b["brand_source"]) for b in unknown], [("Shopee", 32.5, 0.0, "none")])
+        self.assertIn("Unknown item", self.brands_everywhere(run))
+        self.assertNotIn("Brand missing in AutoCount", self.brands_everywhere(run))
 
     def test_gz_feed_is_the_same_bytes_as_the_json_feed(self):
         run = self.ok()

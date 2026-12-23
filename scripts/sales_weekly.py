@@ -725,7 +725,7 @@ def _brand_cents(data, months):
     if not set(channels) <= set(CHANNELS):
         raise ValueError
     brand_at = data["item_fields"].index("brand")
-    brands = [ascii_text(item[brand_at], ITEM_CHARS) or "(no brand)" for item in data["items"]]
+    brands = [ascii_text(item[brand_at], ITEM_CHARS) or "Brand missing in AutoCount" for item in data["items"]]
     start = date.fromisoformat(data["data_from"])
     month_of_day = {(first + timedelta(days=n) - start).days: month for month in months
                     for first, last in (month_bounds(month),) for n in range((last - first).days + 1)}

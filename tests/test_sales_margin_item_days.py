@@ -307,7 +307,7 @@ class ItemDaysVariantTest(TempDirCase):
         _, _, data = self.built(rows, header)
         # No ItemBrand column: the brand falls back to the description prefix, labelled as such.
         self.assertEqual({(i[2], i[3]) for i in data["items"]},
-                         {("", "ZZ (from description)"), ("", "YY (from description)")})
+                         {("", "ZZ (brand missing in AutoCount)"), ("", "YY (brand missing in AutoCount)")})
 
     def test_newest_category_wins_and_blank_does_not_hide_it(self):
         header, rows = self.fixture_rows()

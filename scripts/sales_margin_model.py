@@ -50,10 +50,22 @@ FINAL_RULE_KEYS = {
 PENDING_KEYS = {"platform", "columns", "pending_error_prefix", "posted_status_values", "amount_basis"}
 PENDING_COLUMNS = ("mp_order_id", "order_date", "status", "posted_at", "error", "amount")
 CUSTOMER_GROUP_KEYS = {"channels", "groups", "default_group", "debtor_codes"}
-# A brand taken from the description prefix (ItemBrand blank) says so in its own text, so every
-# view (feed, workbooks, store files) shows it is a fallback (owner rule Q1 A, 8 Dec 2026).
-DESCRIPTION_BRAND_SUFFIX = " (from description)"
-NO_BRAND = "(no brand)"
+# Codes AutoCount item names start with, when ItemBrand is blank, and the brand each stands for, spelled as
+# AutoCount spells it so the item joins that brand's row (#292). Every brand AutoCount already uses is known
+# without this list; add a code only when it is not the brand's own name.
+BRAND_CODES = {
+    "BIO": "BIOLITE",
+    "IB": "ICEBREAKER",
+    "KS": "KOLON SPORT",
+    "LM": "LEATHERMAN",
+    "MB": "MONTBELL",
+    "SW": "SMARTWOOL",
+}
+BRAND_MISSING = "Brand missing in AutoCount"
+CODE_BRAND_MISSING = "%s (brand missing in AutoCount)"
+# AutoCount's placeholder item (settings placeholder_item_codes): an order line with no matched item, so it
+# has no brand and no cost.
+UNKNOWN_ITEM = "Unknown item"
 
 
 class BuildError(Exception):
@@ -635,32 +647,40 @@ def check_credit_note_signs(lines, kinds):
 
 
 def brand_of(description):
-    """The item description's prefix before the first underscore (MB_, IB_ ...): the fallback
+    """The item description's prefix before the first underscore (MB_, IB_ ...), or "": the fallback
     brand when the item has no AutoCount brand (see brand_label)."""
     head, sep, _ = (description or "").partition("_")
-    return head.strip().upper() if sep and head.strip() else NO_BRAND
+    return head.strip().upper() if sep else ""
 
 
-def brand_label(item_brand, description):
-    """(brand, source): one brand rule for every output (owner, 8 Dec 2026, Q1 A).
+def brand_label(item_brand, description, known_brands=()):
+    """(brand, source): one brand rule for every output (owner, 8 and 23 Dec 2026).
 
-    The item's AutoCount Brand (ItemBrand) when it is filled; else the description prefix,
-    labelled "(from description)"; else "(no brand)". Source is item_brand, description or none.
-    Upper-cased like the prefix, so Montbell and MONTBELL stay one brand.
+    The item's AutoCount Brand (ItemBrand) when it is filled; else the brand its description's prefix
+    stands for (BRAND_CODES, or the prefix itself when it is one of `known_brands`); else a label that says
+    the brand is missing. Source is item_brand, description or none. Upper-cased like the prefix, so
+    Montbell and MONTBELL stay one brand.
     """
     brand = (item_brand or "").strip().upper()
     if brand:
         return brand, "item_brand"
     prefix = brand_of(description)
-    if prefix == NO_BRAND:
-        return NO_BRAND, "none"
-    return prefix + DESCRIPTION_BRAND_SUFFIX, "description"
+    if not prefix:
+        return BRAND_MISSING, "none"
+    if prefix in BRAND_CODES or prefix in known_brands:
+        return BRAND_CODES.get(prefix, prefix), "description"
+    return CODE_BRAND_MISSING % prefix, "description"
 
 
-def item_brands(lines):
-    """{item code: (brand, source)} from each item's latest non-blank ItemBrand over all lines
-    (a Final month keeps the brand it was read with; the newest value wins for every month), else
-    its latest description's prefix."""
+def item_brands(lines, placeholder_codes=(), item_list=None):
+    """{item code: (brand, source)}, one brand per item for every month.
+
+    The item list's brand now (`item_list`, {item code: brand}), else the newest non-blank ItemBrand on the
+    item's lines (a Final month's file keeps the brand it was read with, so an item sold only in Final months
+    needs the item list), else its latest description's prefix. A placeholder item is UNKNOWN_ITEM.
+    """
+    listed = {code.strip().upper(): brand for code, brand in (item_list or {}).items() if brand.strip()}
+    placeholders = {code.strip().upper() for code in placeholder_codes}
     latest_brand, latest_line = {}, {}
     for line in lines:
         order = (line.doc_date, line.seq)
@@ -668,7 +688,10 @@ def item_brands(lines):
             latest_line[line.item_code] = (order, line)
         if line.item_brand.strip() and order > latest_brand.get(line.item_code, ((date.min, -1), ""))[0]:
             latest_brand[line.item_code] = (order, line.item_brand)
-    return {code: brand_label(latest_brand.get(code, (None, ""))[1], line.item_description)
+    filled = {code: listed.get(code.strip().upper()) or latest_brand.get(code, (None, ""))[1] for code in latest_line}
+    known = {brand.strip().upper() for brand in (*listed.values(), *filled.values())} - {""}
+    return {code: (UNKNOWN_ITEM, "none") if code.strip().upper() in placeholders
+            else brand_label(filled[code], line.item_description, known)
             for code, (_, line) in latest_line.items()}
 
 
