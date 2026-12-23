@@ -508,7 +508,8 @@ summary { cursor: pointer; min-height: 44px; display: flex; align-items: center;
 
   const STATUS = { upcoming: ['Upcoming', 'info'], part: ['Part arrived', 'info'], arrived: ['Arrived', 'good'], early: ['Arrived early', 'good'],
     late: ['Late', 'crit'], not_coming: ['Not coming', 'warn'], gone: ['Order cancelled or removed in AutoCount', 'warn'] };
-  const CHECKS = { over: 'Entries cover more than is still open: check', reversed: 'Receipt reversed in AutoCount: check' };
+  const CHECKS = { over: 'Entries cover more than is still open: check', reversed: 'Receipt reversed in AutoCount: check',
+    unsure: 'Goods arrived, but it is not clear for which entry: check' };
   function statusChip(d) { return chip(d.status === 'late' ? 'Late ' + count(d.lateDays, 'day', 'days') : STATUS[d.status][0], STATUS[d.status][1]); }
 
   /* A sortable table. columns: {label, num, cell(row) -> node or text, value(row) -> what it sorts and exports by}. */

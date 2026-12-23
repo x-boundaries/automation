@@ -62,13 +62,14 @@
     throw { code: "not_in_manifest" };
   } };
   // fault: {from, what}: from the nth read on, the page's own rules or drawing fail, as a programming fault would. order:
-  // the count of order 101 only; all: every count; draw: the view cannot be drawn.
+  // the count of order 101 only; all: every count; draw: the view cannot be drawn; rows: a save's rows cannot be made.
   if (S.fault) {
     var api, reads = 0;
     Object.defineProperty(window, "XBDeliveries", { configurable: true, get: function () { return api; }, set: function (real) {
       var on = function (what) { return S.fault.what === what && reads >= S.fault.from; };
       api = Object.assign({}, real, {
         readOrderFile: function (payload) { reads++; var book = real.readOrderFile(payload); if (on("order")) book.orders.get("101").lines = null; if (on("all")) book.orders = null; return book; },
+        draftRows: function (view, draft, meta) { if (on("rows")) throw new TypeError("fake fault"); return real.draftRows(view, draft, meta); },
         position: function (book, sheet, day) { var view = real.position(book, sheet, day); if (on("draw")) view.totals = null; return view; }
       });
     } });

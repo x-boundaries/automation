@@ -24,11 +24,14 @@ process.stdin.on('end', () => {
   const s = JSON.parse(buf);
   let file = s.file, today = s.today, n = 0;
   const sheet = { deliveries: [D.DELIVERY_HEADERS.slice()], items: [D.ITEM_HEADERS.slice()] };
-  let broken = null;   // an order whose count fails, as a fault in the rules would
+  let broken = null;   // an order whose count fails, as a fault in the rules would; "together": only when orders are put side by side
   const look = () => {
     const book = D.readOrderFile(file);
-    if (broken) book.orders.get(broken).lines = null;
-    return D.position(book, D.parseSheet(sheet.deliveries, sheet.items), today);
+    const saved = D.parseSheet(sheet.deliveries, sheet.items);
+    if (broken === 'together') for (const o of book.orders.values()) o.vendor = Symbol('fake');   // cannot be compared
+    else if (broken && book.orders.has(broken)) book.orders.get(broken).lines = null;
+    else if (broken) for (const e of saved.events) if (e.poKey === broken) e.items = null;
+    return D.position(book, saved, today);
   };
   const seen = {};   // what each person has on screen
   const out = [];
@@ -444,7 +447,8 @@ class NeverStopsTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr[-2000:])
         got = json.loads(proc.stdout)
         self.assertEqual(got["bad"], [], json.dumps(got["bad"][:2], indent=1))
-        for what in ("date", "not coming", "new date", "new units", "remove", "keep", "date, same moment", "arrive", "arrive, no order link",
+        self.assertGreater(got["judged"], 50000, "deliveries compared with their own running count")
+        for what in ("date", "not coming", "new date", "new units", "item dropped", "remove", "keep", "date, same moment", "arrive", "arrive, no order link",
                      "receipt reversed", "quantity cut", "item taken off the order", "order renumbered", "order cancelled or back",
                      "order removed or back", "order closed or back", "row deleted by hand", "cell changed by hand", "empty row", "refused: changed"):
             self.assertGreater(got["did"].get(what, 0), 20, what)
@@ -461,6 +465,21 @@ class NeverStopsTests(unittest.TestCase):
         self.assertEqual([e["code"] for e in got[4]["errors"]], ["fault"], "nothing is saved for an order that cannot be counted")
         self.assertEqual((got[5]["outcome"]["result"], got[6]["totals"]["dated"]), ("saved", 7), "the other orders go on")
 
+    def test_a_fault_in_an_order_no_longer_in_the_file_leaves_the_others_in_use(self):
+        both = [["101", "PO-FAKE-01", 0, "2026-11-17", "open"], ["102", "PO-FAKE-02", 0, "2026-12-01", "open"]]
+        file = book([("101", "FAKE-A", 10, 0), ("102", "FAKE-A", 7, 0)], orders=both)
+        got = play(file, add("2027-01-05", {"FAKE-A": 6}), add("2027-01-06", {"FAKE-A": 5}, order="102"),
+                   {"do": "file", "file": book([("102", "FAKE-A", 7, 0)], orders=both[1:])}, {"do": "break", "order": "101"}, VIEW)
+        self.assertEqual(got[2]["faults"], [{"poKey": "101", "no": "PO-FAKE-01", "vendor": "Vendor A"}])
+        self.assertEqual(([d["id"] for d in got[2]["deliveries"]], got[2]["totals"]["dated"]), (["d-2"], 5))
+
+    def test_a_fault_of_no_single_order_is_never_hidden(self):
+        both = [["101", "PO-FAKE-01", 0, "2026-11-17", "open"], ["102", "PO-FAKE-02", 0, "2026-12-01", "open"]]
+        file = book([("101", "FAKE-A", 10, 0), ("102", "FAKE-A", 7, 0)], orders=both)
+        self.assertEqual(len(play(file, VIEW)[0]["orders"]), 2)
+        with self.assertRaisesRegex(AssertionError, "TypeError"):
+            play(file, {"do": "break", "order": "together"}, VIEW)
+
     def test_a_save_whose_order_fails_right_after_is_not_called_missing(self):
         got = play(book([("101", "FAKE-A", 10, 0)]), {"do": "open", "who": "ann"}, {"do": "break", "order": "101"},
                    add("2027-01-05", {"FAKE-A": 6}, who="ann", blind=True))
@@ -470,6 +489,111 @@ class NeverStopsTests(unittest.TestCase):
         got = play(book([("101", "FAKE-A", 10, 0)]), add("2027-01-05", {"FAKE-A": 6}), {"do": "open", "who": "ann"}, {"do": "empty"},
                    edit("d-1", who="ann", date="2027-01-09", items={"FAKE-A": 6}))
         self.assertEqual([e["code"] for e in got[1]["errors"]], ["gone"])
+
+
+class ArrivedUnitsStayTests(unittest.TestCase):
+    """Units that arrived stay with the delivery they came off, whatever is changed afterwards."""
+
+    # d-1 is due first and holds the 4 of FAKE-A that arrive, and more to come. d-2 waits for the next 6 of FAKE-A.
+    FILE = book([("101", "FAKE-A", 10, 0), ("101", "FAKE-B", 20, 0), ("101", "FAKE-C", 9, 0)])
+    ENTRIES = [add("2027-01-08", {"FAKE-A": 4, "FAKE-B": 5, "FAKE-C": 2}, id="d-1"), add("2027-01-20", {"FAKE-A": 6}, id="d-2")]
+    REST = {"FAKE-B": 5, "FAKE-C": 2}
+    NOT_COMING = {"state": "not_coming", "poKey": "101", "date": "", "note": "Discontinued"}
+
+    def held(self, view):
+        return {d["id"]: {i["item"][-1]: (i["left"], i["arrived"]) for i in d["items"]} for d in view["deliveries"]}
+
+    def check(self, saves, want, start=(), second=(5, 1)):
+        """want: what the deliveries hold after the saves. d-2 keeps its 6 of FAKE-A, and takes the next one that arrives."""
+        up, later = arrive(self.FILE, {"FAKE-A": 4})
+        more, _ = arrive(later, {"FAKE-A": 5}, hour=17)
+        got = play(self.FILE, *self.ENTRIES, *start, up, VIEW, *saves, VIEW, more, VIEW)
+        before, after, last = got[-len(saves) - 3], got[-2], got[-1]
+        self.assertEqual((self.held(before)["d-1"], self.held(before)["d-2"]), ({"A": (0, 4), "B": (5, 0), "C": (2, 0)}, {"A": (6, 0)}))
+        for s in got[-len(saves) - 2:-2]:
+            self.assertTrue(s["saved"], s)
+        self.assertEqual(self.held(after), dict({"d-2": {"A": (6, 0)}}, **want))
+        self.assertEqual(self.held(last)["d-2"], {"A": second})
+        self.assertEqual([x["check"] for x in last["orders"][0]["lines"]], ["", "", ""])
+
+    def test_later_date(self):
+        self.check([edit("d-1", date="2027-01-29", items=self.REST)], {"d-1": {"A": (0, 4), "B": (5, 0), "C": (2, 0)}})
+
+    def test_fewer_units(self):
+        self.check([edit("d-1", date="2027-01-08", items={"FAKE-B": 3, "FAKE-C": 2})], {"d-1": {"A": (0, 4), "B": (3, 0), "C": (2, 0)}})
+
+    def test_more_units(self):
+        self.check([edit("d-1", date="2027-01-08", items={"FAKE-B": 9, "FAKE-C": 2})], {"d-1": {"A": (0, 4), "B": (9, 0), "C": (2, 0)}})
+
+    def test_one_item_removed(self):
+        self.check([edit("d-1", date="2027-01-08", items={"FAKE-B": 5})], {"d-1": {"A": (0, 4), "B": (5, 0)}})
+
+    def test_whole_delivery_removed(self):
+        self.check([edit("d-1", state="removed")], {"d-1": {"A": (0, 4)}})
+
+    def test_not_coming(self):
+        drop = dict(add("", {}, id="d-3"), draft=dict(self.NOT_COMING, items={"FAKE-B": 15}))
+        self.check([drop], {"d-1": {"A": (0, 4), "B": (5, 0), "C": (2, 0)}, "d-3": {"B": (15, 0)}})
+        # The rest of the part arrived delivery turns out not to be coming, and that entry is changed again.
+        rest = dict(add("", {}, id="d-3"), draft=dict(self.NOT_COMING, items=self.REST))
+        self.check([edit("d-1", state="removed"), rest, dict(rest, draft=dict(rest["draft"], ref="d-3", items={"FAKE-B": 4}))], {"d-1": {"A": (0, 4)}, "d-3": {"B": (4, 0)}})
+
+    def test_split_over_two_dates(self):
+        self.check([edit("d-1", date="2027-01-08", items={"FAKE-B": 5}), add("2027-02-02", {"FAKE-C": 2}, id="d-3")],
+                   {"d-1": {"A": (0, 4), "B": (5, 0)}, "d-3": {"C": (2, 0)}})
+
+    def test_two_deliveries_merged(self):
+        other = add("2027-01-10", {"FAKE-B": 4}, id="d-3")
+        kept = edit("d-3", date="2027-01-10", items={"FAKE-B": 9, "FAKE-C": 2})
+        self.check([edit("d-1", state="removed"), kept], {"d-1": {"A": (0, 4)}, "d-3": {"B": (9, 0), "C": (2, 0)}}, start=[other])
+        kept = edit("d-1", date="2027-01-08", items={"FAKE-B": 9, "FAKE-C": 2})
+        self.check([edit("d-3", state="removed"), kept], {"d-1": {"A": (0, 4), "B": (9, 0), "C": (2, 0)}}, start=[other])
+
+    def test_picking_one_of_two_versions(self):
+        both = [{"do": "open", "who": "ann"}, {"do": "open", "who": "ben"}, edit("d-1", who="ann", date="2027-01-29", items=self.REST, blind=True),
+                edit("d-1", who="ben", date="2027-01-09", items={"FAKE-B": 1, "FAKE-C": 2}, blind=True)]
+        up, later = arrive(self.FILE, {"FAKE-A": 4})
+        more, _ = arrive(later, {"FAKE-A": 5}, hour=17)
+        for name, start in (("both after the goods arrived", [*self.ENTRIES, up, *both]), ("both before", [*self.ENTRIES, *[
+                dict(s, draft=dict(s["draft"], items=dict(s["draft"]["items"], **{"FAKE-A": 4}))) if s["do"] == "save" else s for s in both], up])):
+            got = play(self.FILE, *start, edit("d-1", date="2027-01-29", items=self.REST), VIEW, more, VIEW)
+            with self.subTest(name):
+                self.assertEqual(self.held(got[-2]), {"d-1": {"A": (0, 4), "B": (5, 0), "C": (2, 0)}, "d-2": {"A": (6, 0)}})
+                self.assertEqual(self.held(got[-1])["d-2"], {"A": (5, 1)})
+
+    def without(self, file, item):
+        gone = copy.deepcopy(file)
+        for part in ("lines", "receipts"):
+            gone[part] = [r for r in gone[part] if r[1] != item]
+        return {"do": "file", "file": gone}
+
+    def test_an_item_taken_off_the_order_is_never_saved_as_none_received(self):
+        # 4 of FAKE-A are counted by a save, then the item is off the order while d-1 is changed, then it is back.
+        file = book([("101", "FAKE-A", 12, 0), ("101", "FAKE-B", 20, 0)])
+        up, later = arrive(file, {"FAKE-A": 4})
+        got = play(file, add("2027-01-08", {"FAKE-A": 6, "FAKE-B": 5}, id="d-1"), add("2027-01-20", {"FAKE-A": 6}, id="d-2"), up,
+                   edit("d-1", date="2027-01-09", items={"FAKE-A": 2, "FAKE-B": 5}), self.without(later, "FAKE-A"),
+                   edit("d-1", date="2027-01-10", items={"FAKE-B": 5}), up, VIEW)
+        self.assertEqual(self.held(got[-1]), {"d-1": {"A": (0, 4), "B": (5, 0)}, "d-2": {"A": (6, 0)}})
+        self.assertEqual(line(got[-1])["check"], "", "nothing arrived since the count was last saved")
+
+    def test_a_count_that_was_missing_at_the_save_asks_for_a_check(self):
+        # 4 of FAKE-A arrived for d-1, but no save has counted them yet when the file loses the item, or the whole order.
+        up, later = arrive(self.FILE, {"FAKE-A": 4})
+        more, _ = arrive(later, {"FAKE-A": 5}, hour=17)
+        cancelled = copy.deepcopy(later)
+        cancelled.update(lines=[], receipts=[], orders=[["101", "PO-FAKE-01", 0, "2026-11-17", "cancelled"]])
+        for name, off, change in (("item off the order", self.without(later, "FAKE-A"), edit("d-1", date="2027-01-29", items=self.REST)),
+                                  ("item off, delivery removed", self.without(later, "FAKE-A"), edit("d-1", state="removed")),
+                                  ("order cancelled, delivery removed", {"do": "file", "file": cancelled}, edit("d-1", state="removed"))):
+            got = play(self.FILE, *self.ENTRIES, up, off, change, up, VIEW, edit("d-2", date="2027-01-21", items={"FAKE-A": 2}), VIEW, more, VIEW)
+            with self.subTest(name):
+                self.assertTrue(got[2]["saved"], got[2])
+                self.assertEqual([x["check"] for x in got[3]["orders"][0]["lines"]], ["unsure", "", ""])
+                self.assertEqual(line(got[5])["check"], "", "a save for the item settles it")
+                self.assertEqual((line(got[6])["check"], self.held(got[6])["d-2"]), ("", {"A": (1, 5)}), "also when more arrives later")
+            got = play(self.FILE, *self.ENTRIES, off, change, {"do": "file", "file": self.FILE}, VIEW)
+            self.assertEqual(line(got[-1])["check"], "", "nothing had arrived")
 
 
 class SheetRowTests(unittest.TestCase):

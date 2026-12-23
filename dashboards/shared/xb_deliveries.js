@@ -11,7 +11,8 @@
  *
  * Every saved change carries how many units of each item AutoCount had received at that moment. position() replays
  * the changes in order: before each one, units received since the last come off the deliveries as they stood then,
- * earliest expected date first. So units that came off a delivery stay with it, whatever is edited afterwards.
+ * earliest expected date first. So units that came off a delivery stay with it, whatever is edited afterwards. That
+ * holds only if a change carries the count of every item its delivery held, items that arrived in full included.
  */
 (function (root, factory) {
   "use strict";
@@ -24,7 +25,8 @@
   const FILE_SCHEMA = "xb.ac2.purchase_orders_open";
   const NO_VENDOR = "(no vendor name)";
   /* One row per change. based_on: the change ids it replaces (two when it settles two changes made at once).
-   * item_rows: how many rows it has on the items tab; 0 = same items as the change it is based on. */
+   * item_rows: how many rows it has on the items tab. 0 = same items as the change it is based on, and nothing arrived
+   * since; on a removal, 0 = the order was not in the hourly file. */
   const DELIVERY_HEADERS = ["delivery_id", "version", "based_on", "po_key", "po_no", "vendor", "expected_date", "note",
     "state", "units", "item_rows", "saved_by", "saved_at", "data_as_of", "change_id"];
   /* units: still to come when saved. received_at_save: AutoCount's received count of that order item then. */
@@ -161,9 +163,10 @@
   // ---------- replay
   function total(units) { return sum([...units.values()], (n) => n); }
 
-  /* One order item's received count as the saved changes knew it, and the deliveries of its order. */
+  /* One order item's received count as the saved changes knew it, and the deliveries of its order. unsure: items that a
+   * change took off a delivery while the hourly file had no count for them, so units may have arrived for it before. */
   class Ledger {
-    constructor() { this.deliveries = new Map(); this.levels = new Map(); this.history = []; }
+    constructor() { this.deliveries = new Map(); this.levels = new Map(); this.unsure = new Set(); this.history = []; }
 
     ofOrder(poKey) { return [...this.deliveries.values()].filter((d) => d.poKey === poKey); }
     level(poKey, item) { return this.levels.get(poKey + "|" + item) || null; }
@@ -188,13 +191,18 @@
     apply(e) {
       // First what arrived before this save, off the deliveries as they were then. A new delivery joins them after that.
       for (const [item, i] of e.items) {
+        this.unsure.delete(e.poKey + "|" + item);
         const level = this.level(e.poKey, item);
         if (!level) { this.levels.set(e.poKey + "|" + item, { at: i.at, asOf: e.asOf }); continue; }
         if (i.at >= level.at) this.receive(e.poKey, item, i.at);
         else if (e.asOf >= level.asOf) level.at = i.at;         // a receipt was reversed and this save restates the rest
         level.asOf = Math.max(level.asOf, e.asOf);              // a page that still held an older file changes nothing
       }
-      const d = this.deliveries.get(e.id) || { id: e.id, poKey: e.poKey, seq: this.deliveries.size, heads: [], versions: new Map(), events: new Map(), arrived: new Map() };
+      const was = this.deliveries.get(e.id);
+      if (was && was.now.state === "active" && e.basedOn.includes(was.now.change) && (e.itemRows || e.state === "removed")) {
+        for (const [item, left] of was.left) if (left > 0 && !e.items.has(item)) this.unsure.add(e.poKey + "|" + item);
+      }
+      const d = was || { id: e.id, poKey: e.poKey, seq: this.deliveries.size, heads: [], versions: new Map(), events: new Map(), arrived: new Map() };
       const base = e.basedOn.find((c) => d.versions.has(c));
       const before = base ? { date: d.events.get(base).date, units: total(d.versions.get(base)), note: d.events.get(base).note } : null;
       d.left = e.itemRows ? new Map([...e.items].map(([item, i]) => [item, i.units])) : new Map(d.versions.get(base));
@@ -238,12 +246,13 @@
     const ledger = new Ledger();
     sheet.events.forEach((e) => ledger.apply(e));
     const saved = new Map([...ledger.levels].map(([k, l]) => [k, l.at]));
-    const reversed = new Set();
+    const reversed = new Set(), unsure = new Set();
     for (const [key, level] of ledger.levels) {
       const cut = key.indexOf("|"), poKey = key.slice(0, cut), item = key.slice(cut + 1);
       const order = book.orders.get(poKey), line = order && order.lines.get(item);
       if (!line) continue;
       if (line.received < level.at && Date.parse(book.asOf) >= level.asOf) reversed.add(key);
+      if (line.received > level.at && ledger.unsure.has(key)) unsure.add(key);
       ledger.receive(poKey, item, line.received);
     }
 
@@ -277,8 +286,8 @@
       if (o.state !== "open" && o.state !== "received") continue;
       const mine = deliveries.filter((d) => d.poKey === o.key), coming = mine.filter((d) => d.state === "active");
       const lines = new Map([...o.lines].map(([item, l]) => [item, Object.assign({}, l, { dated: 0, late: 0, dropped: 0, entries: 0, next: null })]));
-      const lineOf = (item) => {                              // an item taken off the order still shows its dates
-        if (!lines.has(item)) lines.set(item, { item, description: "", brand: "", size: "", sizeOrder: null, colour: "", ordered: 0, received: 0,
+      const lineOf = (item) => {                              // an item taken off the order (offOrder) still shows its dates
+        if (!lines.has(item)) lines.set(item, { item, offOrder: true, description: "", brand: "", size: "", sizeOrder: null, colour: "", ordered: 0, received: 0,
           unlinked: 0, invoiced: 0, open: 0, receipts: [], dated: 0, late: 0, dropped: 0, entries: 0, next: null });
         return lines.get(item);
       };
@@ -301,7 +310,7 @@
         l.notComing = Math.min(l.dropped, Math.max(l.open - l.dated, 0));
         l.undated = Math.max(l.open - l.dated - l.notComing, 0);
         // One "not coming" entry may be more than is open: its units came after all. Several entries may not.
-        l.check = reversed.has(key) ? "reversed" : l.dated > l.open || (l.entries > 1 && l.dated + l.dropped > l.open) ? "over" : "";
+        l.check = reversed.has(key) ? "reversed" : unsure.has(key) ? "unsure" : l.dated > l.open || (l.entries > 1 && l.dated + l.dropped > l.open) ? "over" : "";
         l.savedLevel = saved.has(key) ? saved.get(key) : null;
         delete l.dropped;
         delete l.entries;
@@ -418,19 +427,20 @@
 
   /* draftRows(view, draft, meta): the Sheet rows of a draft that passed checkDraft: {delivery: [cells], items: [[cells]]}.
    * Write the items first and the delivery row last: without its delivery row a change does not count.
+   * The items are every one the delivery holds or has received units of, not only those still to come: see the top of
+   * this file. An item the hourly file has no count for is left out, never written as 0 received.
    * No item rows are needed when the items and units are as they were and nothing has arrived since the last save. */
   function draftRows(view, draft, meta) {
     const own = draft.id ? view.byId[draft.id] : null, id = draft.id || meta.id, removed = draft.state === "removed";
     const before = own ? Object.fromEntries(own.items.filter((i) => i.left > 0).map((i) => [i.item, i.left])) : {};
-    const units = removed ? before : draft.items, codes = [...new Set([...Object.keys(before), ...Object.keys(units)])].sort();
-    const order = view.orders.find((o) => o.key === draft.poKey);
-    const line = (item) => (order && order.lines.find((l) => l.item === item)) || { received: 0, savedLevel: 0 };
-    const same = own && own.heads.length === 1 && codes.every((c) => units[c] === before[c] && line(c).savedLevel === line(c).received);
-    const items = same ? [] : codes.map((c) => [meta.change, id, c, units[c] || 0, line(c).received]);
+    const units = removed ? before : draft.items, codes = [...new Set([...(own ? own.items.map((i) => i.item) : []), ...Object.keys(units)])].sort();
+    const order = view.orders.find((o) => o.key === draft.poKey), lines = new Map((order ? order.lines : []).filter((l) => !l.offOrder).map((l) => [l.item, l]));
+    const same = own && !removed && own.heads.length === 1 && codes.every((c) => units[c] === before[c] && lines.has(c) && lines.get(c).savedLevel === lines.get(c).received);
+    const counted = same ? [] : codes.filter((c) => lines.has(c)), items = counted.map((c) => [meta.change, id, c, units[c] || 0, lines.get(c).received]);
     const from = own || { version: 0, heads: [], poNo: order.no, vendor: order.vendor };
     const date = draft.state === "active" ? draft.date : removed ? own.date : "", note = removed ? own.note : text(draft.note);
     return { delivery: [id, from.version + 1, from.heads.join(" "), draft.poKey, order ? order.no : from.poNo, order ? order.vendor : from.vendor,
-      date, note, draft.state, sum(codes, (c) => units[c] || 0), items.length, meta.by, meta.at, view.asOf, meta.change], items };
+      date, note, draft.state, sum(items.length ? counted : codes, (c) => units[c] || 0), items.length, meta.by, meta.at, view.asOf, meta.change], items };
   }
 
   /* outcome(view, rows): what happened to a save, from the Sheet as read back. result: saved; two_changes (someone

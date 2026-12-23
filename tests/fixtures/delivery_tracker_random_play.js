@@ -8,8 +8,10 @@
  * leave and join orders, and now and then someone edits the Sheet by hand. The same game number always plays the same.
  *
  * After every step the page's own path is run (readOrderFile, parseSheet, position). Printed: {games, steps, saves,
- * did, bad, kept}. bad lists what broke a rule: the page stopped, an order was left out, a count that does not add up
- * without a check, an undamaged save not found again, or arrived units put back. kept: end states for the page test.
+ * did, judged, bad, kept}. bad lists what broke a rule: the page stopped, an order was left out, a count that does not
+ * add up without a check, an undamaged save not found again, arrived units put back, or a delivery whose units to come
+ * or arrived differ from its own running count (Truth below; judged says how often one was compared). kept: end states
+ * for the page test.
  */
 "use strict";
 const D = require(require("path").resolve(process.argv[2]));
@@ -20,9 +22,38 @@ let seed = 1;
 function rnd(n) { seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff; return (seed >>> 8) % n; }
 function pick(list) { return list[rnd(list.length)]; }
 
+/* A running count of every delivery, kept apart from the page's rules: each arrival comes off at the moment the hourly
+ * file first shows it (earliest date first, then first saved), and each save replaces what its delivery still holds. */
+class Truth {
+  constructor() { this.deliveries = new Map(); this.counted = new Map(); this.open = new Map(); }
+  // An order is no longer judged once a receipt was reversed, or once the page itself said it cannot be sure.
+  stop(poKey) { this.open.set(poKey, false); }
+  judges(poKey) { return this.open.get(poKey) !== false; }
+  read(book) {
+    for (const o of book.orders.values()) for (const [item, l] of o.lines) {
+      const key = o.key + "|" + item, came = l.received - (this.counted.get(key) || 0);
+      this.counted.set(key, l.received);
+      if (came < 0) this.stop(o.key);
+      let left = Math.max(came, 0);
+      const waiting = [...this.deliveries.values()].filter((d) => d.poKey === o.key && d.state === "active" && d.left[item] > 0)
+        .sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : a.seq - b.seq));
+      for (const d of waiting) {
+        const take = Math.min(left, d.left[item]);
+        d.left[item] -= take; left -= take;
+        d.arrived[item] = (d.arrived[item] || 0) + take;
+      }
+    }
+  }
+  saved(id, draft) {
+    const d = this.deliveries.get(id) || { poKey: draft.poKey, seq: this.deliveries.size, arrived: {} };
+    this.deliveries.set(id, Object.assign(d, { state: draft.state, date: draft.date, left: draft.state === "removed" ? {} : Object.assign({}, draft.items) }));
+  }
+}
+
 class World {
   constructor() {
-    this.hour = 0; this.ids = 0; this.damaged = false;
+    this.hour = 0; this.ids = 0; this.damaged = false; this.truth = new Truth();
+    this.missed = false;          // an order or item was missing from the file for a while, so its count was not known
     this.sheet = { deliveries: [D.DELIVERY_HEADERS.slice()], items: [D.ITEM_HEADERS.slice()] };
     this.unlinked = [];
     this.orders = [1, 2, 3].map((n) => ({ key: String(100 + n), no: "PO-FAKE-0" + n, vendor: n === 3 ? 1 : 0, day: "2026-11-0" + n, state: "", gone: false,
@@ -44,6 +75,7 @@ class World {
       receipts_fields: ["order", "item", "kind", "day", "units"], receipts: lines.flatMap(([o, item, l]) => l.receipts.map((r) => [o.key, item, r.kind, r.day, r.units])),
       unlinked_fields: ["item", "vendor", "day", "units"], unlinked: this.unlinked, counts: {} };
   }
+  look() { if (!this.damaged) this.truth.read(D.readOrderFile(this.file())); }
   view() { return D.position(D.readOrderFile(this.file()), D.parseSheet(this.sheet.deliveries, this.sheet.items), this.day()); }
 
   // ---- AutoCount
@@ -56,12 +88,12 @@ class World {
     if (what === 11 && this.unlinked.length) { this.unlinked.pop(); return "receipt with no order link reversed"; }
     if (what === 12 && line) { line.ordered = Math.max(line.ordered - 1 - rnd(4), 1); return "quantity cut"; }
     if (what === 13 && line) { line.ordered += 1 + rnd(4); return "quantity raised"; }
-    if (what === 14 && line) { o.lines.delete(item); return "item taken off the order"; }
+    if (what === 14 && line) { this.missed = true; o.lines.delete(item); return "item taken off the order"; }
     if (what === 15 && !line) { o.lines.set(item, { ordered: 1 + rnd(9), receipts: [] }); return "item put on the order"; }
     if (what === 16) { o.no += "A"; return "order renumbered"; }
-    if (what === 17) { o.state = o.state ? "" : "cancelled"; return "order cancelled or back"; }
-    if (what === 18) { o.gone = !o.gone; return "order removed or back"; }
-    if (what === 19) { o.state = o.state ? "" : "closed"; return "order closed or back"; }
+    if (what === 17) { this.missed = true; o.state = o.state ? "" : "cancelled"; return "order cancelled or back"; }
+    if (what === 18) { this.missed = true; o.gone = !o.gone; return "order removed or back"; }
+    if (what === 19) { this.missed = true; o.state = o.state ? "" : "closed"; return "order closed or back"; }
     return "an hour passes";
   }
   // ---- the Sheet, by hand
@@ -80,7 +112,7 @@ class World {
   }
   // ---- people: a draft as the page makes it from the screen a person has open
   draft(v) {
-    const open = v.orders.filter((o) => o.state === "open"), mine = v.deliveries.filter((d) => d.state !== "removed"), kind = rnd(8);
+    const open = v.orders.filter((o) => o.state === "open"), mine = v.deliveries.filter((d) => d.state !== "removed"), kind = rnd(9);
     const base = (d, version) => ({ id: d.id, basedOn: d.heads, seen: D.shown(v, d.poKey, d.id, version), poKey: d.poKey });
     const clash = v.deliveries.filter((d) => d.choices.length);
     if (clash.length && rnd(2)) {
@@ -96,13 +128,14 @@ class World {
     if (!mine.length) return null;
     const d = pick(mine), items = Object.fromEntries(d.items.filter((i) => i.left > 0).map((i) => [i.item, i.left]));
     if (kind === 4) return Object.assign(base(d), { did: "remove", state: "removed" });
+    if (kind === 8 && Object.keys(items).length > 1) delete items[pick(Object.keys(items))];
     if (kind === 5 && Object.keys(items).length) items[pick(Object.keys(items))] = 1 + rnd(9);
-    return Object.assign(base(d), { did: kind === 5 ? "new units" : "new date", state: d.state, date: d.state === "active" ? pick(DAYS) : "", note: d.note, items });
+    return Object.assign(base(d), { did: kind === 5 ? "new units" : kind === 8 ? "item dropped" : "new date", state: d.state, date: d.state === "active" ? pick(DAYS) : "", note: d.note, items });
   }
   add(rows) { this.sheet.items.push(...rows.items); this.sheet.deliveries.push(rows.delivery); }
 }
 
-const out = { games: GAMES, steps: 0, saves: 0, did: {}, bad: [], kept: [] };
+const out = { games: GAMES, steps: 0, saves: 0, judged: 0, did: {}, bad: [], kept: [] };
 let game, log;
 function count(what) { out.did[what] = (out.did[what] || 0) + 1; log.push(what); }
 function bad(rule, about) { if (out.bad.length < 5) out.bad.push({ rule, game, about: String(about).slice(0, 400), log: log.slice() }); }
@@ -120,7 +153,9 @@ function save(w, screens) {
       const left = new Map(fresh.byId[draft.id].items.map((i) => [i.item, i.left]));
       for (const [item, n] of Object.entries(draft.items)) if (n !== left.get(item)) bad("arrived units put back", item);
     }
-    sent.push(D.draftRows(fresh, draft, { by: who, at: D.stamp(w.now()), change: w.id("c"), id: w.id("d") }));
+    const rows = D.draftRows(fresh, draft, { by: who, at: D.stamp(w.now()), change: w.id("c"), id: w.id("d") });
+    sent.push(rows);
+    w.truth.saved(rows.delivery[0], draft);
     out.saves += 1;
     count(draft.did + (people.length > 1 ? ", same moment" : ""));
   }
@@ -134,7 +169,7 @@ function save(w, screens) {
   }
   for (const who of people) screens[who] = after;
 }
-function check(v) {
+function check(w, v) {
   if (v.faults && v.faults.length) bad("an order is left out", JSON.stringify(v.faults));
   for (const o of v.orders) for (const l of o.lines) {
     const of = (state) => v.deliveries.filter((d) => d.poKey === o.key && d.state === state).reduce((n, d) => n + (d.items.find((i) => i.item === l.item) || { left: 0 }).left, 0);
@@ -142,6 +177,18 @@ function check(v) {
     if (![l.open, l.dated, l.notComing, l.undated, l.late].every((n) => Number.isFinite(n) && n >= 0)) bad("a count is not a number", say);
     if (l.dated !== of("active")) bad("the dates do not add up", say);
     if (l.dated + l.notComing + l.undated !== l.open && !l.check) bad("a line does not add up and has no check", say);
+    if (l.check === "unsure") { count("said it is not sure"); w.truth.stop(o.key); }
+    if (l.check === "unsure" && !w.missed && !w.damaged) bad("not sure, though no count was ever missing", say);
+  }
+  if (w.damaged) return;
+  for (const [id, t] of w.truth.deliveries) {
+    const o = v.orders.find((x) => x.key === t.poKey), d = v.byId[id];
+    if (!o || !w.truth.judges(t.poKey)) continue;
+    for (const l of o.lines.filter((x) => x.ordered > 0)) {
+      const i = d.items.find((x) => x.item === l.item) || { left: 0, arrived: 0 }, should = [t.left[l.item] || 0, t.arrived[l.item] || 0];
+      out.judged += 1;
+      if (i.left !== should[0] || i.arrived !== should[1]) bad("a delivery's units are wrong", JSON.stringify({ id, item: l.item, page: [i.left, i.arrived], should }));
+    }
   }
 }
 
@@ -151,10 +198,10 @@ for (game = FIRST; game < FIRST + GAMES; game++) {
   for (let s = 0; s < 18; s++) {
     out.steps += 1;
     try {
-      if (rnd(5) < 2) count(w.change());
+      if (rnd(5) < 2) { count(w.change()); w.look(); }
       else if (hand && rnd(8) === 0) count(w.byHand());
       else save(w, screens);
-      check(w.view());
+      check(w, w.view());
     } catch (e) { bad("the page stops", e && e.stack || e); break; }
   }
   if (KEEP && game % KEEP === 0) out.kept.push({ file: w.file(), tabs: { "Deliveries": w.sheet.deliveries, "Delivery items": w.sheet.items } });

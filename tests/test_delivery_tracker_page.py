@@ -181,9 +181,20 @@ def scenarios():
     plain["gap-resend"] = {"files": [now, later], "tabs": two, "steps": [order, ["click", "[data-change='d-one']"], ["file", 1], ["byhand", "Deliveries", 3, 0, 1], ["set", "#fDate", "2027-01-20"],
                            SAVE, ["shot", "gap"], ["byhand", "Deliveries", 3, 1], SAVE, ["shot", "again"], SAVE]}
     plain["deleted"] = {"tabs": two, "steps": [order, ["click", "[data-change='d-one']"], ["byhand", "Deliveries", 2, 1], ["byhand", "Delivery items", 2, 1], ["set", "#fDate", "2027-01-20"], SAVE]}
+    # The 4 TEE-S of 8 Jan arrived. Then someone deals with the 5 TEE-M still to come with them.
+    mixed = tabs(change("d-one", 1, 101, "2027-01-08", {"TEE-S": (4, 0), "TEE-M": (5, 0)}), change("d-two", 1, 101, "2027-01-20", {"TEE-S": (6, 0)}, by="u-ben"))
+    for name, steps in (("later", [["click", "[data-change='d-one']"], ["set", "#fDate", "2027-01-29"], SAVE]),
+                        ("fewer", [["click", "[data-change='d-one']"], ["set", "[data-units='TEE-M']", "3"], SAVE]),
+                        ("removed", [["click", "[data-remove='d-one']"], ["click", "#askOk"]])):
+        plain["part-" + name] = {"files": [later], "tabs": mixed, "steps": [order, *steps, ["shot", "after"], ["click", "#reloadBtn"]]}
+    # The same, but the order is cancelled when the entry is removed, and comes back.
+    cancelled = order_file([(k, no, d, v, 1 if k == 101 else c, lines) for k, no, d, v, c, lines in BOOK], as_of="2026-12-22T15:20:06+08:00")
+    plain["part-cancelled"] = {"files": [later, cancelled], "tabs": mixed, "steps": [
+        order, ["file", 1], ["click", "#reloadBtn"], ["click", "[data-remove='d-one']"], ["click", "#askOk"], ["file", 0], ["click", "#reloadBtn"], ["shot", "back"],
+        ["click", "[data-change='d-two']"], ["set", "#fDate", "2027-01-21"], SAVE]}
     # Faults of the page itself, at the first read, at the check before a save and right after it.
     entry = [order, ["click", "[data-add='101']"], ["set", "#fDate", "2027-01-15"], ["click", "#pickAll"], SAVE]
-    for name, what, at, steps in (("load", "all", 1, []), ("check", "all", 2, entry), ("after", "all", 3, entry), ("draw", "draw", 1, []), ("draw-after", "draw", 3, entry),
+    for name, what, at, steps in (("load", "all", 1, []), ("check", "all", 2, entry), ("rows", "rows", 2, entry), ("after", "all", 3, entry), ("draw", "draw", 1, []), ("draw-after", "draw", 3, entry),
                                   ("order", "order", 1, [["shot", "first"], order, ["click", "[data-add='103']"], ["set", "#fDate", "2027-01-15"], ["click", "#pickAll"], SAVE]),
                                   ("draw-remove", "draw", 3, [order, ["click", "[data-remove='d-one']"], ["click", "#askOk"]]), ("order-check", "order", 2, entry), ("order-after", "order", 3, entry)):
         plain["fault-" + name] = {"tabs": two, "fault": {"what": what, "from": at}, "steps": steps}
@@ -394,6 +405,22 @@ class PageInChrome(unittest.TestCase):
                 self.assertEqual((r["phase"], r["msg"], r["tiles"]), ("ready", "", tiles))
                 self.assertIn("8 Jan 2027 Part arrived 2 units to come, 4 arrived", r["deliveries"])
 
+    def test_arrived_units_stay_with_their_delivery_when_the_rest_is_changed(self):
+        other = "20 Jan 2027 Upcoming 6 units to come"
+        for name, said, tiles, deliveries in (("later", "Saved.", ["100", "11", "89", "0", "0"], [other, "29 Jan 2027 Part arrived 5 units to come, 4 arrived"]),
+                                              ("fewer", "Saved.", ["100", "9", "91", "0", "0"], ["8 Jan 2027 Part arrived 3 units to come, 4 arrived", other]),
+                                              ("removed", "Removed.", ["100", "6", "94", "0", "0"], ["8 Jan 2027 Removed 4 arrived on 22 Dec 2026", other])):
+            r = self.one("part-" + name)
+            with self.subTest(name):
+                self.assertIn(said, r["shots"]["after"]["notices"])
+                self.assertEqual((r["shots"]["after"]["deliveries"], r["deliveries"], r["tiles"]), (deliveries, deliveries, tiles))
+
+    def test_an_entry_removed_while_its_order_was_cancelled_asks_for_a_check_when_the_order_is_back(self):
+        r = self.one("part-cancelled")
+        self.assertIn("Goods arrived, but it is not clear for which entry: check", r["shots"]["back"]["view"])
+        self.assertIn("Saved.", r["notices"])
+        self.assertNotIn("not clear for which entry", r["view"])
+
     def test_every_view_and_form_opens_on_randomly_played_sheets(self):
         worlds = self.one("worlds")["worlds"]
         self.assertEqual(len(worlds), 40)
@@ -420,6 +447,8 @@ class PageInChrome(unittest.TestCase):
         check, after, drawn = self.one("fault-check"), self.one("fault-after"), self.one("fault-draw-after")
         self.assertIn("nothing was saved. " + fault, check["form"]["err"])
         self.assertEqual(self.appends("fault-check"), [])
+        self.assertIn("Nothing was saved. " + fault, self.one("fault-rows")["form"]["err"], "it must not say that it was sent")
+        self.assertEqual(self.appends("fault-rows"), [])
         self.assertIn("The save was sent, but could not be checked. " + fault, after["notices"])
         self.assertIn("The save was sent, but could not be checked. " + fault, drawn["form"]["err"])
         self.assertIn("The save was sent, but could not be checked. " + fault, self.one("fault-draw-remove")["notices"])
