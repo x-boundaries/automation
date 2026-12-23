@@ -149,18 +149,27 @@ param(
     [Parameter(Mandatory)][string]$Lib,
     [Parameter(Mandatory)][ValidateSet("create", "review", "reconcile", "collision", "unmarked")][string]$Op,
     [string]$Lookup = "exact",
+    [string]$RenewalMarker,
     [switch]$ChildWriter
 )
 $ErrorActionPreference = "Stop"
 . $Lib
 if ($ChildWriter) {
     $line = [Console]::In.ReadLine()
+    if ($RenewalMarker) {
+        # A slow writer: it saves only after the fake gateway has answered a heartbeat.
+        $giveUpAt = [DateTimeOffset]::UtcNow.AddSeconds(60)
+        while (-not (Test-Path -LiteralPath $RenewalMarker)) {
+            if ([DateTimeOffset]::UtcNow -ge $giveUpAt) { exit 1 }
+            Start-Sleep -Milliseconds 50
+        }
+    }
     $payload = $line | ConvertFrom-Json
     $ok = ($payload.job.create_payload.name -eq "Synthetic Shopify Alpha" -and $payload.allocation.member_no -eq "M000202")
     [pscustomobject]@{ save_invocation_count = 1; readback_found = $ok; readback_match = $ok } | ConvertTo-Json -Compress
     exit 0
 }
-$state = @{ paths = @(); bodies = @(); args = @(); next = @("M000201", "M000202"); next_index = 0; result = $null }
+$state = @{ paths = @(); bodies = @(); args = @(); next = @("M000201", "M000202"); next_index = 0; result = $null; state_version = 10 }
 $createPayload = [pscustomobject]@{ name = "Synthetic Shopify Alpha"; mobile_phone = "15550100101"; email_address = "synthetic.alpha@example.test"; register_date = "2026-10-06"; expiry_date = "2028-10-05" }
 $started = [DateTimeOffset]::UtcNow.ToString("o")
 $gateway = {
@@ -168,7 +177,8 @@ $gateway = {
     $s = $state
     $s.paths += $Path
     if ($null -ne $Body) { $s.bodies += ($Body | ConvertTo-Json -Compress -Depth 6) }
-    if ($Path -eq "/readyz") { return [pscustomobject]@{ ready = $true; lease_seconds = 20; heartbeat_seconds = 1; execution_deadline_seconds = 10 } }
+    # A deadline far beyond the test's own time limit, so a slow computer never reaches it.
+    if ($Path -eq "/readyz") { return [pscustomobject]@{ ready = $true; lease_seconds = 1200; heartbeat_seconds = 1; execution_deadline_seconds = 600 } }
     if ($Path -eq "/v1/worker/claim") { return [pscustomobject]@{ claimed = $true; job = [pscustomobject]@{ job_id = "job-1"; attempt = 1; source_system = "shopify"; payload_hash = "sha256:" + ("a" * 64); create_payload = $createPayload } } }
     if ($Path -like "*/shopify/legacy-precheck") { return [pscustomobject]@{ state = $(if ($Body.outcome -eq "NO_CANDIDATE") { "PRECHECKING" } else { "MANUAL_REVIEW" }) } }
     if ($Path -like "*/allocation/candidate") { return [pscustomobject]@{ bound = $false; generator = "member_command_get_next_member_no" } }
@@ -180,10 +190,17 @@ $gateway = {
     }
     if ($Path -like "*/allocation/recheck") { return [pscustomobject]@{ state = "ALLOCATION_BOUND" } }
     if ($Path -like "*/dispatch-fence") { return [pscustomobject]@{ state = "WRITING"; dispatch_fence_id = "fence-1234567890abcdef"; execution_id = "exec-1234567890abcdef" } }
-    if ($Path -like "*/status") { return [pscustomobject]@{ state = "WRITING"; state_version = 10; attempt = 1; attempt_started_at = $started } }
+    if ($Path -like "*/status") { return [pscustomobject]@{ state = "WRITING"; state_version = $s.state_version; attempt = 1; attempt_started_at = $started } }
     if ($Path -like "*/writer/register") { return [pscustomobject]@{ registered = $true; lifecycle = "REGISTERED" } }
     if ($Path -like "*/writer/termination") { return [pscustomobject]@{ termination_confirmed = $true; lifecycle = "TERMINATION_CONFIRMED" } }
-    if ($Path -like "*/lease") { return [pscustomobject]@{ state_version = 11; lease_expires_at = [DateTimeOffset]::UtcNow.AddSeconds(20).ToString("o") } }
+    if ($Path -like "*/lease") {
+        # Every renewal moves the version on by one, as the gateway does. The worker renews
+        # each second while the writer runs, so a fixed answer fails any writer slower than that.
+        if ([int]$Body.state_version -ne $s.state_version) { throw "state_version_conflict" }
+        $s.state_version++
+        if ($RenewalMarker -and $s.state_version -gt 11) { [void](New-Item -ItemType File -Path $RenewalMarker -Force) }
+        return [pscustomobject]@{ state_version = $s.state_version; lease_expires_at = [DateTimeOffset]::UtcNow.AddSeconds(1200).ToString("o") }
+    }
     if ($Path -like "*/result") { $s.result = $Body; return [pscustomobject]@{ accepted = $true } }
     if ($Path -eq "/v1/worker/reconcile/claim") { return [pscustomobject]@{ claimed = $true; job = [pscustomobject]@{ job_id = "job-9"; member_no = "M000900"; create_payload = $createPayload } } }
     if ($Path -like "*/reconcile") { $s.result = $Body; return [pscustomobject]@{ state = "X" } }
@@ -196,6 +213,7 @@ $legacy = { param($Payload) [pscustomobject]@{ outcome = $legacyOutcome; phone_m
 $factory = {
     param($Payload, $StopAt)
     $arguments = @("-Lib", $Lib, "-Op", "create", "-ChildWriter")
+    if ($RenewalMarker) { $arguments += @("-RenewalMarker", $RenewalMarker) }
     $state.args += ($arguments -join " ")
     Start-XbMemberGatewayChildWriter -ScriptPath $PSCommandPath -Arguments $arguments
 }.GetNewClosure()
@@ -286,8 +304,8 @@ class ShopifyPowerShellTests(unittest.TestCase):
         self.assertEqual((result["member_no"]["outcome"], result["member_no"]["phone_member_no_hit"]), ("CANDIDATE_FOUND", True))
         self.assertEqual(result["failure"], {"outcome": "LOOKUP_FAILED", "phone_member_no_hit": False, "mobile_phone_hit": False, "email_hit": False})
 
-    def cycle(self, op, lookup="exact"):
-        return self.run_ps("cycle_probe.ps1", "-Lib", str(LIB), "-Op", op, "-Lookup", lookup)
+    def cycle(self, op, lookup="exact", *extra):
+        return self.run_ps("cycle_probe.ps1", "-Lib", str(LIB), "-Op", op, "-Lookup", lookup, *extra)
 
     def assert_private(self, text):
         for value in PII:
@@ -317,6 +335,14 @@ class ShopifyPowerShellTests(unittest.TestCase):
         self.assertEqual(json.loads(result["result"])["member_no"], "M000202")
         self.assertEqual(result["paths"].split(",").count("/v1/jobs/job-1/allocation/probe"), 2)
         self.assert_private(result["bodies"] + result["cycle"] + proc.stdout + proc.stderr)
+
+    def test_writer_slower_than_a_heartbeat_still_reports_the_created_member(self):
+        # The writer waits for a heartbeat answer, so this does not depend on the computer's speed.
+        _, result = self.cycle("collision", "exact", "-RenewalMarker", str(self.temp / "renewed.marker"))
+        cycle = json.loads(result["cycle"])
+        self.assertEqual((cycle["status"], cycle["writes"]), ("CREATED_VERIFIED", 1))
+        self.assertGreaterEqual(result["paths"].split(",").count("/v1/jobs/job-1/lease"), 2)
+        self.assertEqual(json.loads(result["result"])["member_no"], "M000202")
 
     def test_unbound_free_probe_without_gateway_collision_fails_closed(self):
         _, result = self.cycle("unmarked")
