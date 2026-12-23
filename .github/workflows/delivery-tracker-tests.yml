@@ -1,0 +1,53 @@
+name: delivery-tracker-tests
+
+on:
+  pull_request:
+    paths:
+      # Delivery tracker (#292 row 20): the page, its rules, the modules it embeds, the order file it reads and their
+      # offline tests. Exact entries keep the trigger surface owned.
+      - "dashboards/delivery_tracker/delivery_tracker.html"
+      - "dashboards/shared/xb_deliveries.js"
+      - "dashboards/hub/hub_tables.js"
+      - "dashboards/hub/hub_xlsx.js"
+      - "scripts/dashboard_embed.py"
+      - "scripts/autocount_purchase_orders.py"
+      - "tests/test_autocount_purchase_orders.py"
+      - "tests/test_xb_deliveries.py"
+      - "tests/test_delivery_tracker_page.py"
+      - "tests/fixtures/delivery_tracker_page_stub.js"
+      - "docs/delivery_tracker.md"
+      - ".github/workflows/delivery-tracker-tests.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Assert literal exact-head checkout
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          ACTUAL_SHA="$(git rev-parse HEAD)"
+          test "${ACTUAL_SHA}" = "${EXPECTED_SHA}"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "20"
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Run the delivery tracker tests (Node runs the rules, headless Chrome the page)
+        shell: bash
+        run: python -m unittest tests.test_autocount_purchase_orders tests.test_xb_deliveries tests.test_delivery_tracker_page -v
+      - name: Whitespace check
+        shell: bash
+        run: git diff --check "$(git merge-base HEAD origin/main)" HEAD
