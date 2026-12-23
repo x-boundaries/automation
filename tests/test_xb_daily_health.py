@@ -399,6 +399,8 @@ class RuleTests(unittest.TestCase):
             ("summary_status", "error", "weekly_error"),
             ("reminder_status", "secret_unavailable", "ap_reminder_secret_unavailable"),
             ("reminder_status", "state_unreadable", "ap_reminder_state_unreadable"),
+            *(("ap_lists_status", value, "ap_lists_failed")
+              for value in ("read_failed", "not_usable", "write_failed", "delivery_failed", "error")),
         )
         for key, value, reason in cases:
             obs = healthy_obs()
@@ -426,6 +428,7 @@ class RuleTests(unittest.TestCase):
             "summary_status": ("disabled", "not_due", "sent", "skipped_tracker_failed", "skipped_failed_run",
                                "skipped_config_invalid", None),
             "reminder_status": ("disabled", "skipped_failed_run", "skipped_config_invalid", None),
+            "ap_lists_status": ("disabled", "updated", "skipped_locked", "skipped_config_invalid", None),
         }
         for key, values in fine.items():
             for value in values:

@@ -31,6 +31,7 @@ CODE = "XBPROBE-20270110100005"
 BRIDGE_SOURCE = (ROOT / "autocount-item-probe" / "ac2_item_probe_bridge.ps1").read_text(encoding="utf-8")
 DUPLICATE = {"code": "ac2_refused_duplicate", "exception_type": "AutoCount.Data.DuplicateRecordException", "call": "ItemDataAccess.SaveData", "hints": "duplicate"}
 IN_USE = {"code": "ac2_refused_other", "exception_type": "AutoCount.AppException", "call": "ItemDataAccess.Delete", "hints": "none"}
+MISSING = {"code": "ac2_refused_other", "exception_type": "AutoCount.AppException", "call": "ItemDataAccess.SaveData", "hints": "required,item_group"}
 # The product sheet's header row, columns S to AJ (G0 plan, 1.2).
 SHEET = {"S": "ItemCode", "T": "Description", "U": "Desc2", "V": "ItemGroup", "W": "ItemType", "X": "ItemBrand", "Y": "ItemCategory", "Z": "ItemClass",
          "AA": "LeadTime", "AB": "StockControl", "AC": "UOM", "AD": "Rate", "AE": "Price", "AF": "Cost", "AG": "UDF_StockColour", "AH": "UDF_StockSize",
@@ -77,11 +78,10 @@ class FakeBridge:
             self._save(fields)
             return {"saved": True, "fields": routes, "refusal": None}
         if operation == "required":
-            missing = {"code": "ac2_refused_other", "exception_type": "AutoCount.AppException", "call": "ItemDataAccess.SaveData", "hints": "item_group,required"}
             tries = []
             for names in payload["tries"]:
                 done = "ItemGroup" in names
-                tries.append({"fields": names, "saved": done, "refusal": None if done else missing})
+                tries.append({"fields": names, "saved": done, "refusal": None if done else MISSING})
                 if done:
                     self._save(fields, only=names)
                     break
@@ -332,6 +332,10 @@ class RunTests(ProbeCase):
         bridge = FakeBridge(book, create=create("UDF_UOM_AutoSync"), unit_defaults={"UDF_AutoSync": "T"})
         code, out = self.main("run", "--write", book=book, bridge=bridge)
         self.assertEqual((code, out["facts"]["fields"]["UDF_UOM_AutoSync"]["outcome"], out["facts"]["not_proved"]), (2, "default", ["UDF_UOM_AutoSync"]))
+        book = Book()
+        with mock.patch.dict(support.DEFAULTS, LeadTime="PROBE"):
+            code, out = self.main("run", "--write", book=book, bridge=FakeBridge(book, create=create("LeadTime")))
+        self.assertEqual((code, out["facts"]["fields"]["LeadTime"]["outcome"], out["facts"]["not_proved"]), (2, "default", ["LeadTime"]))
 
     def test_a_refused_create_says_why_and_tries_nothing_more(self):
         refusal = {"code": "ac2_refused_no_access_right", "exception_type": "AutoCount.AccessRightException", "call": "ItemDataAccess.SaveData", "hints": "access_right"}
@@ -388,6 +392,29 @@ class RunTests(ProbeCase):
                     code, out = self.main("run", "--write", book=book, bridge=FakeBridge(book, duplicate=answer))
                     self.assertEqual((code, out["ok"], out["facts"]["duplicate"]["outcome"], book.codes()), (2, False, outcome, []))
 
+    def test_a_second_save_refusal_is_about_the_code_only_when_nothing_else_is_named(self):
+        other = {**DUPLICATE, "code": "ac2_refused_other", "exception_type": "AutoCount.AppException"}
+        cases = {
+            "the message says duplicate": ({**other, "hints": "duplicate"}, "refused"),
+            "and names the item code": ({**other, "hints": "duplicate,item_code"}, "refused"),
+            "only the exception type says duplicate": ({**DUPLICATE, "hints": "none"}, "refused"),
+            "the barcode too": ({**other, "hints": "duplicate,barcode"}, "refused_unclear"),
+            "the item code and the barcode": ({**other, "hints": "duplicate,item_code,barcode"}, "refused_unclear"),
+            "a right too": ({**other, "hints": "duplicate,access_right"}, "refused_unclear"),
+            "a unit too": ({**other, "hints": "duplicate,uom"}, "refused_unclear"),
+            "a duplicate type about the barcode": ({**DUPLICATE, "hints": "barcode"}, "refused_unclear"),
+            "a missing right that says exists": ({**other, "code": "ac2_refused_no_access_right", "hints": "duplicate"}, "refused_unclear"),
+            "a failed call that says duplicate": ({**other, "code": "ac2_call_failed", "hints": "duplicate"}, "refused_unclear"),
+            "the item code only": ({**other, "hints": "item_code"}, "refused_unclear"),
+        }
+        for name, (refusal, outcome) in cases.items():
+            with self.subTest(name=name):
+                book = Book()
+                bridge = FakeBridge(book, duplicate=lambda _b, _p, r=refusal: {"saved": False, "fields": {}, "refusal": r})
+                code, out = self.main("run", "--write", book=book, bridge=bridge)
+                self.assertEqual(out["facts"]["duplicate"], {"outcome": outcome, "refusal": refusal})
+                self.assertEqual((code, out["ok"]), (0, True) if outcome == "refused" else (2, False))
+
     def test_the_needed_fields_are_an_answer_only_when_sql_agrees(self):
         no = {"code": "ac2_refused_other", "exception_type": "AutoCount.AppException", "call": "ItemDataAccess.SaveData", "hints": "none"}
 
@@ -427,6 +454,41 @@ class RunTests(ProbeCase):
                 self.assertNotIn("accepted_with", required)
                 self.assertEqual(book.codes(), [])
 
+    def test_a_shorter_list_is_not_enough_only_when_a_missing_field_is_why(self):
+        def second_try_saves(refusal):
+            def answer(bridge, payload):
+                first, second = payload["tries"][:2]
+                bridge._save(payload["fields"], only=second)
+                return {"tries": [{"fields": first, "saved": False, "refusal": refusal}, {"fields": second, "saved": True, "refusal": None}]}
+            return answer
+
+        null = {**MISSING, "code": "ac2_call_failed", "hints": "required"}
+        cases = {
+            "a missing field": (MISSING, "accepted"),
+            "a NULL the database refused": ({**null, "exception_type": "System.Data.SqlClient.SqlException"}, "accepted"),
+            "a NULL the data set refused": ({**null, "exception_type": "System.Data.NoNullAllowedException"}, "accepted"),
+            "a right": ({**MISSING, "code": "ac2_refused_no_access_right", "hints": "access_right"}, "refused_unclear"),
+            "a right, known by its type only": ({**MISSING, "code": "ac2_refused_no_access_right"}, "refused_unclear"),
+            "a required right": ({**MISSING, "hints": "required,access_right"}, "refused_unclear"),
+            "a failed call": ({**null, "exception_type": "System.Data.SqlClient.SqlException", "hints": "none"}, "refused_unclear"),
+            "a failed call that says must be": ({**null, "exception_type": "System.InvalidOperationException"}, "refused_unclear"),
+            "a duplicate": ({**MISSING, "hints": "duplicate,item_code"}, "refused_unclear"),
+            "a duplicate that must not be": ({**MISSING, "hints": "duplicate,required,item_code"}, "refused_unclear"),
+            "a value too long": ({**MISSING, "hints": "required,too_long"}, "refused_unclear"),
+            "an item in use": ({**MISSING, "hints": "required,in_use"}, "refused_unclear"),
+            "no reason": ({**MISSING, "hints": "none"}, "refused_unclear"),
+            "no refusal at all": (None, "refused_unclear"),
+        }
+        for name, (refusal, outcome) in cases.items():
+            with self.subTest(name=name):
+                book = Book()
+                code, out = self.main("run", "--write", book=book, bridge=FakeBridge(book, required=second_try_saves(refusal)))
+                required = out["facts"]["required_fields"]
+                clean = outcome == "accepted"
+                self.assertEqual((required["outcome"], required.get("accepted_with")), (outcome, ["ItemCode", "Description"] if clean else None))
+                self.assertEqual((code, out["ok"], out["item_left"], book.codes()), (0 if clean else 2, clean, "none", []))
+                self.assertEqual([t["saved"] for t in required["tries"]], [False, True])  # what was saved is still shown
+
     def test_a_save_or_delete_the_book_does_not_show_is_never_a_clean_answer(self):
         book = Book()
         saved = {"saved": True, "fields": {}, "refusal": None}
@@ -454,6 +516,55 @@ class RunTests(ProbeCase):
         book = Book()
         code, out = self.main("run", "--write", book=book, bridge=FakeBridge(book, delete=once))
         self.assertEqual((code, out["ok"], out["facts"]["required_fields"]["outcome"], out["item_left"]), (2, False, "accepted", "inactive"))
+
+        def unit_row_stays(bridge, payload):
+            bridge.book.drop_item(payload["item_code"])
+            if [c[0] for c in bridge.calls].count("delete") > 1:
+                bridge.book.put(None, {"ItemCode": payload["item_code"]})
+            return {"done": True, "refusal": None}
+
+        book = Book()
+        code, out = self.main("run", "--write", book=book, bridge=FakeBridge(book, delete=unit_row_stays))
+        self.assertEqual((code, out["ok"], out["facts"]["required_fields"]["outcome"], out["item_left"]), (2, False, "accepted", "unit_row"))
+
+    def test_every_delete_counts_even_when_the_item_is_gone(self):
+        silent = {"error": "bridge_no_answer", "stage": "bridge_timeout"}
+        refused = {"done": False, "refusal": IN_USE}
+
+        def gone(answer, on_delete):
+            def delete(bridge, payload):
+                bridge.book.drop_item(payload["item_code"])
+                return dict(answer) if [c[0] for c in bridge.calls].count("delete") == on_delete else {"done": True, "refusal": None}
+            return delete
+
+        for answer, error in ((refused, "answer_and_book_differ"), (silent, "bridge_no_answer")):
+            for on_delete, bad, good in ((1, "cleanup", "cleanup_after_required"), (2, "cleanup_after_required", "cleanup")):
+                with self.subTest(step=bad, error=error):
+                    book = Book()
+                    code, out = self.main("run", "--write", book=book, bridge=FakeBridge(book, delete=gone(answer, on_delete)))
+                    facts = out["facts"]
+                    self.assertEqual((facts[good], facts["required_fields"]["outcome"], out["item_left"]), ({"delete": {"done": True}}, "accepted", "none"))
+                    self.assertEqual((code, out["ok"], facts[bad]["delete"]["error"]), (2, False, error))
+            with self.subTest(after="cleanup", error=error):
+                book = Book()
+                book.put({**support.DEFAULTS, "ItemCode": CODE}, None)
+                code, out = self.main("cleanup", "--write", book=book, bridge=FakeBridge(book, delete=gone(answer, 1)))
+                self.assertEqual((code, out["ok"], out["left"], out["cleanup"][CODE]["delete"]["error"]), (2, False, {CODE: "none"}, error))
+
+    def test_a_unit_row_left_by_a_refused_save_is_named(self):
+        def create(bridge, payload):
+            bridge.book.put(None, {"ItemCode": payload["item_code"]})
+            return {"saved": False, "fields": {}, "refusal": MISSING}
+
+        def required(bridge, payload):
+            bridge.book.put(None, {"ItemCode": payload["item_code"]})
+            return {"tries": [{"fields": n, "saved": False, "refusal": MISSING} for n in payload["tries"]]}
+
+        for step, answer in (("create", create), ("required", required)):
+            with self.subTest(step=step):
+                book = Book()
+                code, out = self.main("run", "--write", book=book, bridge=FakeBridge(book, **{step: answer}))
+                self.assertEqual((code, out["ok"], out["item_left"], book.codes()), (2, False, "unit_row", []))
 
     def test_a_refused_login_has_one_name(self):
         book = Book()
@@ -534,11 +645,40 @@ class RunTests(ProbeCase):
         for code in ("XBPROBE-20270109090000", "XBPROBE-REAL", "ITEMA01-EX"):
             book.put({**support.DEFAULTS, "ItemCode": code}, None)
         code, out = self.main("cleanup", book=book)
-        self.assertEqual((code, out["mode"], out["items"], self.sessions), (0, "dry_run", ["XBPROBE-20270109090000"], 0))
+        self.assertEqual((code, out["mode"], out["items"], self.sessions), (2, "dry_run", {"XBPROBE-20270109090000": "active"}, 0))
         code, out = self.main("cleanup", "--write", book=book)
         self.assertEqual((code, out["ok"], out["left"]), (0, True, {"XBPROBE-20270109090000": "none"}))
         self.assertEqual(out["unit_rows"], [])
         self.assertEqual(book.codes(), ["ITEMA01-EX", "XBPROBE-REAL"])
+        code, out = self.main("cleanup", book=book)
+        self.assertEqual((code, out["ok"], out["items"]), (0, True, {}))
+
+    def test_cleanup_is_clean_only_when_nothing_is_left(self):
+        def left(active="T"):
+            book = Book()
+            book.put({**support.DEFAULTS, "ItemCode": CODE, "IsActive": active}, {"ItemCode": CODE})
+            return book
+
+        for active, state in (("T", "active"), ("F", "inactive")):
+            with self.subTest(dry_run=state):
+                code, out = self.main("cleanup", book=left(active))
+                # a unit row is listed only when its item is gone
+                self.assertEqual((code, out["ok"], out["items"], out["unit_rows"], self.sessions), (2, False, {CODE: state}, [], 0))
+        for on, state in (({"delete": IN_USE}, "inactive"), ({"delete": IN_USE, "inactivate": IN_USE}, "active")):
+            with self.subTest(write=state):
+                book = left()
+                code, out = self.main("cleanup", "--write", book=book, bridge=FakeBridge(book, **on))
+                self.assertEqual((code, out["ok"], out["result"], out["left"]), (2, False, "done", {CODE: state}))
+
+    def test_cleanup_names_a_unit_row_that_its_own_delete_left(self):
+        def item_only(bridge, payload):
+            bridge.book.conn.execute("DELETE FROM Item WHERE ItemCode = ?", (payload["item_code"],))
+            return {"done": True, "refusal": None}
+
+        book = Book()
+        book.put({**support.DEFAULTS, "ItemCode": CODE}, {"ItemCode": CODE})
+        code, out = self.main("cleanup", "--write", book=book, bridge=FakeBridge(book, delete=item_only))
+        self.assertEqual((code, out["ok"], out["left"], out["unit_rows"]), (2, False, {CODE: "unit_row"}, [CODE]))
 
     def test_only_codes_and_names_leave_a_bridge_answer(self):
         noisy = {"code": "Item XX already exists", "exception_type": "C:\\Users\\someone", "call": "ItemDataAccess.SaveData", "hints": "duplicate,secret", "message": "vendor text"}

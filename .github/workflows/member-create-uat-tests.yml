@@ -104,6 +104,9 @@ on:
       # Its tracker files and weekly summary (#321 tracking) and their offline test (Windows suite).
       - "scripts/autocount_arap_tracking.py"
       - "tests/test_autocount_arap_tracking.py"
+      # Its account and tax code lists for AP approvals (#197) and their offline test (Windows suite).
+      - "scripts/autocount_ap_lists.py"
+      - "tests/test_autocount_ap_lists.py"
       - "tests/fixtures/arap_dashboard_feed.fake.fixture"
       - "scripts/install_autocount_arap_aging_task.ps1"
       - "config/autocount_arap_aging.example.json"
