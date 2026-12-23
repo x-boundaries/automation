@@ -116,10 +116,10 @@
           q("[data-tab=" + t + "]").click();
           world.views.push(text(q("#view")).length);
           if (t !== "order") continue;
-          for (var n of Array.prototype.slice.call(document.querySelectorAll("[data-change], [data-add], [data-drop], [data-remove]"))) {
+          for (var n of Array.prototype.slice.call(document.querySelectorAll("[data-change], [data-add], [data-drop], [data-remove], [data-check]"))) {
             if (n.hidden || n.disabled) continue;
             n.click();
-            q(n.hasAttribute("data-remove") ? "#askCancel" : "#formCancel").click();
+            q(n.hasAttribute("data-remove") || n.hasAttribute("data-check") ? "#askCancel" : "#formCancel").click();
             world.forms++;
           }
         }
@@ -138,7 +138,7 @@
       tiles: ["tOpen", "tDated", "tUndated", "tLate", "tNot"].map(function (id) { return seen("#" + id); }),
       view: seen("#view"), heads: all("#view h2"), rows: all("#view tbody tr"), deliveries: all(".delivery .when"), clash: all(".delivery .msg"),
       writes: all("[data-write]").length, exportShown: !!seen("#exportBtn"), pager: seen(".pager"),
-      form: seen("#formOverlay") ? { title: seen("#formTitle"), err: seen("#formErr"), count: seen("#pickCount"), date: q("#fDate").value,
+      ask: seen("#askOverlay"), form: seen("#formOverlay") ? { title: seen("#formTitle"), err: seen("#formErr"), count: seen("#pickCount"), date: q("#fDate").value,
         picks: all("[data-pick]", function (n) { return [n.getAttribute("data-pick"), n.checked]; }) } : null,
       hrefs: all("a[href]", function (a) { return a.getAttribute("href"); }), xss: window.__xss || null,
       markup: document.querySelectorAll(".shell img, .shell b, .shell script").length,

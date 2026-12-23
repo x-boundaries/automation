@@ -29,7 +29,7 @@ Google Sheets connections in claude.ai. Nothing is ever written to AutoCount.
 - **By vendor** (opens first): each item still to arrive, with size, colour, units open, units with no date, the orders it
   is on (`order: open (dated / no date)`) and its next date.
 - **By order**: each order's expected deliveries, with **Add expected delivery**, **Change**, **Remove** and **Mark as not
-  coming**, and its items.
+  coming**, and its items. Items that need a check are listed with **Mark as checked** ([Checks](#checks)).
 - **History**: every saved change, who and when, before and after.
 - Filters: text, vendor, brand, no date yet, late. Every view exports to Excel. 300 rows at a time.
 - The top shows how old the AutoCount data is. After 70 minutes a warning says so.
@@ -40,13 +40,28 @@ Google Sheets connections in claude.ai. Nothing is ever written to AutoCount.
 | --- | --- |
 | Still to arrive | Ordered minus received, per order and item, never below 0. Received is AutoCount's own count on the order line (`PODTL.TransferedQty`), which includes purchase invoices made straight from an order. |
 | Which order | An order is known by its AutoCount key, never by its number. A renumbered order keeps its dates, and its receipt is not counted twice. |
-| Receipt with no order | A goods receipt AutoCount did not link to an order goes to the oldest open order of the same item and vendor dated on or before the receipt. The order and its item say how many units were counted this way, also in the Excel file, so a wrong match can be seen. What no order can take is listed once under "Received with no order" and changes nothing. |
+| Receipt with no order | A goods receipt AutoCount did not link to an order goes to the oldest open order of the same item and vendor dated on or before the receipt. The order and its item say how many units were counted this way, also in the Excel file, so a wrong match can be seen. What no order can take is listed once under "Received with no order" and changes nothing. What people enter never moves such a receipt to another order; where the data cannot tell, both orders show a [check](#checks). |
 | Which delivery | Units received after a delivery was saved come off the earliest expected date of that order (same date: the one saved first), then the next, then the units with no date. Units that came off a delivery stay with it when someone later changes or removes that delivery or another one, also when one of its items arrived in full. |
 | Invoices | Units from a purchase invoice are named on the item and in the Excel file. |
 | Late | From the day after the expected date, Singapore time, with no grace, while units are still to come. |
 | Not coming | Recorded on this page only, with a reason. AutoCount has no usable "closed short" mark. The units leave "No date yet" and are shown apart. |
 | Order cancelled or removed | Its dates count nowhere. They stay listed until someone removes them; History keeps them. |
-| Order quantity cut, or a receipt reversed | Nothing is deleted or given back. The item shows "check". |
+| Units that come although they were marked as not coming | They come off "Not coming", with no warning, however many entries there are. |
+| Order quantity cut, or a receipt reversed | Nothing is deleted or given back. The item shows a [check](#checks). |
+
+### Checks
+
+Where the data cannot tell, the page does not guess in silence: the item shows a check, until someone settles it. A save
+for another item never clears it, and neither does a change of only a date or a note. First correct the entries that are wrong, then
+select **Mark as checked** beside the item (By order). It changes no count, settles only the check it stands beside, and
+is kept in History with the person's name.
+
+| Check on the item | Why | What clears it |
+| --- | --- | --- |
+| Receipt reversed in AutoCount | AutoCount's received count went down. The page puts no units back by itself. | **Mark as checked**, setting this item's units on a delivery, or the receipt keyed again. |
+| Goods arrived, but it is not clear for which entry | The item or its whole order was missing from AutoCount's file when an entry holding it was changed or removed, and it is back with more received. Or two people saved in the same moment while the hourly file was replaced, and the later save did not know of the units that had just arrived. | **Mark as checked**, also when the item is received in full and no entry holds it. |
+| Goods with no order link used up units marked as not coming here, but may be for another order | The receipt stays on the oldest open order, which has more units marked as not coming than are still open, while another order of the same vendor still waits for the item. That order shows "may be for this one". | If it belongs here: **Mark as checked**, or correct the "not coming" entry. If it belongs to the other order: have the receipt corrected in AutoCount so that it comes from that order; the next hour counts it there. If that is not possible, mark those units as not coming on the other order with a note that says so, then **Mark as checked**. The check on the other order goes with this one. |
+| Entries cover more than is still open | The entries never fitted together: two people saved in the same moment, or the order was cut. | Change or remove an entry. There is no button. |
 
 ### Two people at once
 
@@ -84,6 +99,8 @@ change_id	delivery_id	item	units	received_at_save
 ```
 
 - `po_key` is AutoCount's order key; `po_no` is only for people reading the Sheet. `state` is `active`, `not_coming` or `removed`.
+  A row with state `checked` is a **Mark as checked**: no units, one item row, and in `note` the check it settles
+  (`reversed`, `unsure` or `no_link`).
 - `based_on` holds the change ids this one replaces. `units` are the units still to come when it was saved, and
   `received_at_save` is what AutoCount had received by then.
 - `saved_by` is an id, not a name. The page looks the name up each time.
@@ -106,17 +123,27 @@ change_id	delivery_id	item	units	received_at_save
 | This delivery is no longer in the Sheet | Someone deleted or changed its row by hand. Restore it from the version history, then select **Reload**. |
 | Orders are left out: the page could not work out their counts | A fault of the page, for the named orders only. The other orders are right and can be used. Nothing can be saved for a named order until it is fixed; its rows stay in the Sheet. Send the order numbers to whoever maintains the page. |
 | The page could not work out the counts | A fault of the page, not of a connection. Reloading and reconnecting do not help. The browser console names the line. If it began after a new version was published, publish the version before it. |
-| Goods arrived, but it is not clear for which entry: check | The item or its whole order was missing from AutoCount's file when an entry holding it was changed or removed, and it is back with more received than was last saved. Those units are now taken off the other entries of that order. Check these entries and correct one that holds the item. That save clears the check. |
+| An item needs a check | See [Checks](#checks). |
 | The Sheet changed what was saved | Set both tabs to plain text, remove that delivery and enter it again. |
 
 ## Live steps
 
-Do them in this order, each with its own owner OK. V1 (the read-only check of the live book) is done.
+V1 and V2 are done, so the switch-on starts at V3. Do the rest in this order, each with its own owner OK. An agent does the
+work of V3, S1 and P1. Only these parts need a person's own hands:
 
-- [ ] **V2 Pull the code on the AC2 server, still off.** Re-point the stock export's pinned clone to the merged commit, with no `purchase_orders` block in the settings file. Pass: `--dry-run-config` prints the same `settings_sha256` as before, and the next hourly run has every status as before and no `po_status`. Undo: point back to the previous clone.
-- [ ] **V3 Switch the order file on.** Run step 13 of `sql/autocount2/stock_balance_hourly_live_check.readonly.template.sql`: no NULL in 13a, only `F`, `T` or NULL in 13b, `DifferentLines` 0 in 13c. Back up the settings file, add `"purchase_orders": {"enabled": true, "recent_days": 30}` (not between :55 and :05), then one supervised run. Pass: `po_status: published`, every other status as before, `po_seconds` under 2, and `open_orders` and `open_units` in `purchase_orders_manifest.json` equal to step 13d run straight after. Undo: set `enabled` to `false`. The last order file stays in Drive but goes stale; delete it only with the owner's OK.
+| Step | Who | What only they can do |
+| --- | --- | --- |
+| V3, S1, P1, P2 | Owner | Say OK to each step. |
+| P1 | Owner | If claude.ai asks at the first open, allow the page to use the Google Drive and Google Sheets connections of digital@. |
+| P2 | Owner | Name the people, and share the published page with them in claude.ai (its **Share** menu). |
+| P2 | Each person | Sign in to claude.ai, connect their own Google Drive and Google Sheets there, and allow the page to use them at the first open. |
+| After P2 | Owner and one colleague | The [owner test](#owner-test-after-p2). |
+
+- [x] **V1 Check the live book, read only.** Done 23 Dec 2026: AutoCount's received count equals the linked units on every order line.
+- [x] **V2 Pull the code on the AC2 server, still off.** Done 24 Dec 2026, 01:00: the stock export runs from a commit that has the order file, the run was good, the `settings_sha256` is unchanged and there is no `po_status`. Later changes to the page or its rules need no new pull; only a change to `scripts/autocount_purchase_orders.py` or the export does.
+- [ ] **V3 Switch the order file on.** It needs no new code on the server, and no page reads the file until P1. No other settings change may be under way. Run step 13 of `sql/autocount2/stock_balance_hourly_live_check.readonly.template.sql`: no NULL in 13a, only `F`, `T` or NULL in 13b, `DifferentLines` 0 in 13c. Back up the settings file, add the block `"purchase_orders": {"enabled": true, "recent_days": 30}` (not between :55 and :05), check that `--dry-run-config` says valid, then one supervised run. Pass: `po_status: published`, every other status as before, `po_seconds` under 2, and `open_orders` and `open_units` in `purchase_orders_manifest.json` equal to step 13d run straight after. Undo: set `enabled` to `false`. The last order file stays in Drive but goes stale; delete it only with the owner's OK.
 - [ ] **S1 Make the Sheet.** As digital@, create `Expected deliveries` with the two tabs and headers above, both tabs as plain text, shared with nobody. Make a test copy titled `Expected deliveries TEST`. Undo: move both to the bin, with the owner's OK.
-- [ ] **P1 Publish the page privately.** Fill the embeds: `python scripts/dashboard_embed.py dashboards/delivery_tracker/delivery_tracker.html --out <folder outside the repository>/index.html`. Publish that file as a private claude.ai artifact and declare its capabilities: connectors Google Drive (`search_files`, `download_file_content`) and Google Sheets (`get_values`, `append_values`), `user` with the `profile` scope, and `downloads`. Choose the test copy with **Use a different Sheet**, enter one fake delivery with a code that starts with 0, change it, remove it. Pass: each save says "Saved." or "Removed.", the rows are in the test copy as written, and the totals equal the manifest. Then test the empty row on the test copy, once per tab: insert an empty row between two rows and try to save; the save is refused, names the row, and no row is added or changed. Delete the empty row, save again, and check that the new rows are at the very end and no other row changed. Then test a part delivery on the test copy: enter a delivery for some units of an item that already has goods received, lower `received_at_save` of its row on the `Delivery items` tab by 1 and select **Reload** (1 unit comes off it), then add a date for some of the other units and mark some as not coming. Both say "Saved." and the page still opens after **Reload**. Then test an item that arrived in full on the test copy: on an order where two items have goods received, enter a first delivery with 1 unit of item A and 2 of item B, and a later one with 1 unit of item A. Lower `received_at_save` by 1 on both item A rows and select **Reload**: the first delivery shows 1 arrived, the later one 1 to come. Change the date of the first delivery to a day after the later one. After **Reload** the first still shows 1 arrived and 2 to come, and the later one still 1 to come and none arrived. Then choose **Find it automatically again**. Undo: unpublish the page.
+- [ ] **P1 Publish the page privately.** Fill the embeds: `python scripts/dashboard_embed.py dashboards/delivery_tracker/delivery_tracker.html --out <folder outside the repository>/index.html`. Publish that file as a private claude.ai artifact and declare its capabilities: connectors Google Drive (`search_files`, `download_file_content`) and Google Sheets (`get_values`, `append_values`), `user` with the `profile` scope, and `downloads`. Choose the test copy with **Use a different Sheet**, enter one fake delivery with a code that starts with 0, change it, remove it. Pass: each save says "Saved." or "Removed.", the rows are in the test copy as written, and the totals equal the manifest. Then test the empty row on the test copy, once per tab: insert an empty row between two rows and try to save; the save is refused, names the row, and no row is added or changed. Delete the empty row, save again, and check that the new rows are at the very end and no other row changed. Then test a part delivery on the test copy: enter a delivery for some units of an item that already has goods received, lower `received_at_save` of its row on the `Delivery items` tab by 1 and select **Reload** (1 unit comes off it), then add a date for some of the other units and mark some as not coming. Both say "Saved." and the page still opens after **Reload**. Then test an item that arrived in full on the test copy: on an order where two items have goods received, enter a first delivery with 1 unit of item A and 2 of item B, and a later one with 1 unit of item A. Lower `received_at_save` by 1 on both item A rows and select **Reload**: the first delivery shows 1 arrived, the later one 1 to come. Change the date of the first delivery to a day after the later one. After **Reload** the first still shows 1 arrived and 2 to come, and the later one still 1 to come and none arrived. Then test a check on the test copy: enter a delivery with 1 unit each of two items that have goods received, raise `received_at_save` of the first item's row by 1 and select **Reload**: the first item says "Receipt reversed in AutoCount: check". Change only the date: the check stays. Select **Mark as checked**: the page says "Marked as checked.", the check is gone after **Reload**, and the `Deliveries` tab has one more row, with state `checked`. Then choose **Find it automatically again**. Undo: unpublish the page.
 - [ ] **P2 Share with purchasing.** The owner names the people. Give each: the page (viewer), the Sheet (editor), the folder `AC2 Stock Balance (daily)` (viewer; it also holds the stock files). Undo: remove those shares.
 
 Not built yet: emails about late deliveries, and a daily health check warning for `po_status` (until then a failed order file
@@ -132,4 +159,5 @@ shows as a failed task run and as the "old data" warning on the page).
 6. On that same item, add a second delivery for some of the units with no date, and mark some as not coming. Both say "Saved.", and after **Reload** the page still opens with all three entries.
 7. When one item of a delivery arrived in full and others are still to come, change the date of the rest. The arrived units stay on that delivery, and the other deliveries of the order do not change.
 8. A date that has passed with units still to come shows "Late".
-9. History shows each change with the right name.
+9. If an item says "check", read it, correct the entry if it is wrong, and select **Mark as checked**. The check goes and no count changes.
+10. History shows each change with the right name.
