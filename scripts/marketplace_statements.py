@@ -412,7 +412,10 @@ def _shopee_adjustments(path):
             if what is None or not order:
                 shown = reason.replace(order, "..") if order else reason
                 raise StatementError(f"{where}: unknown adjustment {kind!r}, {shown!r}; classify it before the next run")
-            found[(to_day(day, where), *what, to_cents(amount, where), _identifier(order))] += 1
+            cents = to_cents(amount, where)
+            if what[1] == COMPENSATION and cents <= 0:
+                raise StatementError(f"{where}: {what[0]!r} is not a plus amount; it may be a refund, so find out what Shopee did")
+            found[(to_day(day, where), *what, cents, _identifier(order))] += 1
     if header is None or total != sum(key[3] * count for key, count in found.items()):
         raise StatementError(f"{name}: the Adjustment sheet does not add up to its own total")
     if period is None or period[0] > period[1]:

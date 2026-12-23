@@ -1398,6 +1398,26 @@ class MissingStatementTest(Case):
         self.statements_to = "2026-09-23"  # three quiet days can be real
         self.run_match()
 
+    def test_a_day_before_the_start_date_stops(self):
+        # A wrong year would otherwise look for no missing statement at all.
+        self.fill()
+        self.period = ("2026-07-16", "2026-09-10")
+        for day in ("2025-09-20", "2026-07-31"):
+            with self.subTest(day=day):
+                self.statements_to = day
+                self.run_match(expect=2)
+                self.assertIn(f"--statements-to {day} is before the start date 2026-08-01", self.stderr)
+                self.assertFalse(self.out.exists())
+        self.statements_to = "2026-08-01"
+        self.run_match()
+
+    def test_one_missing_shopee_day_stops_and_every_gap_is_named(self):
+        self.fill()
+        self.period = ("2026-08-02", "2026-08-31")
+        self.second_workbook("2026-09-02", "2026-12-28")
+        self.run_match(expect=2)
+        self.assertIn("Shopee: no statement for 2026-08-01 to 2026-08-01, 2026-09-01 to 2026-09-01;", self.stderr)
+
     def test_the_two_days_a_person_must_give_are_required(self):
         self.fill()
         shopee, _, sales, settings = self.files()
@@ -1414,20 +1434,20 @@ class MissingStatementTest(Case):
                 self.assertFalse((self.dir / "out").exists())
 
     def test_old_copy_of_an_earlier_month_stops_the_run(self):
-        # The November file was made on 20 November; a credit note of 25 November is not in it.
+        # The file was made a day before the month ended; a credit note of the last day is not in it.
         self.fill()
         whole = self.files
-
-        def old_copy():
-            files = whole()
-            path = self.dir / "sales_lines_2026-11.csv"
-            path.write_text(path.read_text(encoding="utf-8-sig").replace("2026-11-30", "2026-11-29"), encoding="utf-8")
-            return files
-        self.files = old_copy
-        self.run_match(expect=2)
-        self.assertIn("2026-11", self.stderr)
-        self.assertIn("2026-11-29", self.stderr)
-        self.assertIn("older copy", self.stderr)
+        for month, last, before in (("2026-08", "2026-08-31", "2026-08-30"), ("2026-11", "2026-11-30", "2026-11-29")):
+            def old_copy():
+                files = whole()
+                path = self.dir / f"sales_lines_{month}.csv"  # noqa: B023
+                path.write_text(path.read_text(encoding="utf-8-sig").replace(last, before), encoding="utf-8")  # noqa: B023
+                return files
+            with self.subTest(month=month):
+                self.files = old_copy
+                self.run_match(expect=2)
+                self.assertIn(f"sales file for {month} ends on {before}", self.stderr)
+                self.assertIn("older copy", self.stderr)
 
 
 class PartCreditTest(Case):
@@ -1583,6 +1603,112 @@ class MisplacedCreditNoteTest(Case):
         self.run_match()
         self.assertEqual(self.listed(self.REAL)["Decision"], "Exact match")
 
+    # A credit note for an item its order never had explains nothing there, whatever the amounts say.
+
+    def not_its_own(self, number, item, refund=None):
+        """The order is named, its own refund is listed in full, and the real order is held."""
+        self.run_match(expect=1)
+        row = self.order(number)
+        self.assertEqual(row["Result"], "no reason found")
+        self.assertIn(f"a credit note here names {item}, which does not fit this order", row["Note"])
+        self.assertIn(f"..{number[-4:]}", self.stdout)
+        listed = self.listed(number)
+        if refund:
+            self.assertEqual((listed["Decision"], listed["Refund incl GST"]), ("Held", refund))
+            self.assertIn(f"names {item}", listed["Why held"])
+        else:
+            self.assertIsNone(listed)
+
+    def refunded_order(self, note, refund=13080):
+        ShopeeTest.full_refund(self)
+        self.shopee_order(self.OTHER, price=16350, commission=-1635)
+        self.adjust(self.OTHER, -refund)
+        self.invoice("Shopee", self.OTHER, "IV-9", "2026-09-01", [("SKU-B", 1, 10900), ("SKU-C", 1, 5450)], [("ZF004", -1635)])
+        self.invoice("Shopee", self.OTHER, "CN-9", "2026-10-02", note, doc_type="CN")
+
+    def test_on_an_order_with_its_own_larger_refund(self):
+        self.refunded_order([("SKU-A", 1, 10900)])
+        self.not_its_own(self.OTHER, "SKU-A", "130.80")
+        self.held(self.REAL, "0009")
+        # 135.00 invoiced less the credit note of 100.00, against a payout of 15.00: what AutoCount really holds.
+        self.assertEqual(self.order(self.OTHER)["AutoCount minus statement"], "20.00")
+
+    def test_beside_a_credit_note_that_is_its_own(self):
+        self.refunded_order([("SKU-A", 1, 10900)], refund=16350)
+        self.invoice("Shopee", self.OTHER, "CN-8", "2026-10-01", [("SKU-B", 1, 10900)], doc_type="CN")
+        self.not_its_own(self.OTHER, "SKU-A", "54.50")  # only the wrong one is left out
+        self.held(self.REAL, "0009")
+
+    def test_on_an_order_whose_own_refund_is_the_same_amount(self):
+        self.refunded_order([("SKU-A", 1, 10900)], refund=10900)
+        self.not_its_own(self.OTHER, "SKU-A", "109.00")
+        self.held(self.REAL, "0009")
+
+    def test_on_an_order_that_is_not_paid_out_yet(self):
+        ShopeeTest.full_refund(self)
+        number = "260901FAKE0003"
+        self.invoice("Shopee", number, "IV-3", "2026-09-01", [("SKU-B", 1, 10900), ("SKU-C", 1, 5450)], [("ZF004", -1635)])
+        self.invoice("Shopee", number, "CN-3", "2026-10-02", [("SKU-A", 1, 10900)], doc_type="CN")
+        self.adjust(number, -10900)
+        self.not_its_own(number, "SKU-A", "109.00")
+        self.held(self.REAL, "0003")
+
+    def test_on_an_order_it_cancels_out_by_chance(self):
+        ShopeeTest.full_refund(self)
+        self.invoice("Shopee", self.OTHER, "IV-9", "2026-12-01", [("SKU-B", 1, 10900)], [("ZF004", 0)])
+        self.invoice("Shopee", self.OTHER, "CN-9", "2026-12-20", [("SKU-A", 1, 10900)], doc_type="CN")
+        self.not_its_own(self.OTHER, "SKU-A")
+        self.held(self.REAL, "0009")
+
+    def test_for_more_units_than_the_order_has(self):
+        ShopeeTest.full_refund(self)
+        self.shopee_order(self.OTHER, price=32700, commission=-3270)
+        self.adjust(self.OTHER, -21800)
+        self.invoice("Shopee", self.OTHER, "IV-9", "2026-09-01", [("SKU-A", 1, 10900), ("SKU-B", 1, 21800)], [("ZF004", -3270)])
+        self.invoice("Shopee", self.OTHER, "CN-8", "2026-10-02", [("SKU-A", 1, 10900)], doc_type="CN")
+        self.invoice("Shopee", self.OTHER, "CN-9", "2026-10-03", [("SKU-A", 1, 10900)], doc_type="CN")
+        self.not_its_own(self.OTHER, "SKU-A", "218.00")
+        self.held(self.REAL, "0009")
+
+    def test_for_an_item_the_order_also_has_but_not_its_whole_refund(self):
+        # It can be a part credit of this order or a misplaced one. Nobody can tell, so both orders are held.
+        self.refunded_order([("SKU-B", 1, 10900)])
+        next(r for r in self.sales if r[2] == "IV-1")[9] = "SKU-B"
+        self.run_match()
+        self.assertEqual(self.listed(self.OTHER)["Refund incl GST"], "21.80")
+        self.held(self.REAL, "0009")
+
+    def two_lazada_orders(self, credited):
+        LazadaTest.one_of_two(self)  # SKU-B at 218.00 came back
+        number = "900000000000002"
+        self.lazada_sale(number, [("1", "SKU-B", 21800), ("2", "SKU-C", 21800)])
+        self.lazada_return(number, "2", "SKU-C", 21800)
+        self.lazada_invoice(number, "IV-L2", [("SKU-B", 21800), ("SKU-C", 21800)])
+        fees = [(code, -2 * cents) for code, cents in (("ZF003", 545), ("ZF002", 218), ("ZD003", 1090))]
+        self.invoice("Lazada", number, "CN-L2", "2026-10-02", [(credited, 1, 21800)], fees, doc_type="CN")
+        return number
+
+    def test_on_a_lazada_order_where_another_item_came_back(self):
+        # Lazada names the returned item, so the same amount for another item of the order is not its credit note.
+        number = self.two_lazada_orders("SKU-B")
+        self.not_its_own(number, "SKU-B", "218.00")
+        self.held(self.ORDER, "0002")
+
+    def test_on_a_lazada_order_that_never_had_the_item(self):
+        number = self.two_lazada_orders("SKU-X")
+        self.not_its_own(number, "SKU-X", "218.00")
+        self.assertEqual(self.listed(self.ORDER)["Decision"], "Exact match")
+
+    def test_on_a_lazada_order_it_cancels_out_by_chance(self):
+        LazadaTest.one_of_two(self)
+        number = "900000000000002"
+        self.lazada_sale(number, [("1", "SKU-C", 21800)])
+        self.lazada_invoice(number, "IV-L2", [("SKU-C", 21800)])
+        fees = [(code, -2 * cents) for code, cents in (("ZF003", 545), ("ZF002", 218), ("ZD003", 1090))]
+        self.invoice("Lazada", number, "CN-L2", "2026-10-02", [("SKU-B", 1, 21800)], fees, doc_type="CN")
+        self.not_its_own(number, "SKU-B")
+        self.held(self.ORDER, "0002")
+
 
 class AdjustmentTypeTest(Case):
     """What each kind of row on Shopee's Adjustment sheet counts as."""
@@ -1625,6 +1751,26 @@ class AdjustmentTypeTest(Case):
                 self.assertEqual((row["Result"], row["Missing in AutoCount"]),
                                  ("compensation paid to us not booked", "compensation paid to us +21.80"))
                 self.assertIsNone(self.listed(self.ORDER))
+
+    def test_compensation_that_is_not_a_plus_amount_stops(self):
+        # Money taken back under one of these names is not compensation. It may be a refund, so a person looks first.
+        for kind, reason in ((self.LOST, ""), (COMPENSATION, "(MP) Refund (Return & Refund) for order {} ; Wrong item")):
+            for cents in (-2180, 0):
+                with self.subTest(kind=kind, cents=cents):
+                    self.setUp()
+                    self.paid_order()
+                    self.adjust(self.ORDER, cents, kind, reason)
+                    self.run_match(expect=2)
+                    self.assertIn("is not a plus amount", self.stderr)
+                    self.assertNotIn(self.ORDER, self.stderr)
+
+    def test_marketing_commission_on_an_invoice_without_fees_is_no_lost_fee(self):
+        ShopeeTest.full_refund(self)
+        self.adjust(self.ORDER, -668, "BD Marketing")
+        self.run_match()
+        missing = self.order(self.ORDER)["Missing in AutoCount"]
+        self.assertIn("affiliate fee -6.68", missing)
+        self.assertIn("fees no longer on the invoice -5.50", missing)
 
     def test_compensation_on_a_refunded_order_is_held_and_is_no_fee(self):
         ShopeeTest.full_refund(self)
@@ -1674,6 +1820,16 @@ class BeforeThePayoutTest(Case):
         self.assertIn("covers the refund", self.order(self.ORDER)["Note"])
         self.assertEqual(self.listed(self.PAID)["Decision"], "Exact match")
 
+    def test_one_cent_of_rounding_still_covers_the_refund(self):
+        self.assertIsNone(self.order_with(("ZF008", -5451)))  # 50.01 where the refund is 50.00
+        self.assertIn("refund line on the invoice covers", self.order(self.ORDER)["Note"])
+        self.setUp()
+        self.assertIsNotNone(self.order_with(("ZF008", -5452)))  # 50.02
+        for cents, listed in ((1, False), (2, True)):
+            with self.subTest(cents=cents):
+                self.setUp()
+                self.assertEqual(bool(self.order_with(credit=5450 + cents)), listed)
+
     def test_another_amount_does_not_cover_the_refund(self):
         for fees, credit, why in (((("ZF008", -1090),), None, "refund line for another amount"), ((), 1090, "credit note for another amount")):
             with self.subTest(why=why):
@@ -1685,7 +1841,7 @@ class BeforeThePayoutTest(Case):
 
     def test_order_that_lost_its_fees_stays_listed_when_only_a_handling_fee_is_known(self):
         ShopeeTest.full_refund(self)
-        self.invoice("Shopee", self.ORDER, "IV-3", "2026-09-01", [("SKU-B", 1, 10900)])
+        self.invoice("Shopee", self.ORDER, "IV-3", "2026-09-01", [("SKU-A", 1, 10900)])
         self.adjust(self.ORDER, -447, COMPENSATION, HANDLING)
         self.run_match()
         self.assertIn("looks like a full refund", self.listed(self.ORDER)["Why held"])
@@ -1703,8 +1859,9 @@ class RulesOfTheAdjustmentSheetTest(Case):
 
     def test_a_sheet_without_its_total_row_stops(self):
         self.paid_order()
+        self.adjust(self.ORDER, -5450)
         path = self.dir / "cut.xlsx"
-        for rows in ([], None):  # an empty list would otherwise look like a sheet with no adjustments
+        for rows in ([], None):  # no rows at all, which would otherwise look like a sheet with no adjustments, and one row
             self.income_workbook(path, adjustments=rows, total_row=False)
             with self.assertRaisesRegex(ms.StatementError, "own total"):
                 ms.read_shopee([path])
@@ -1733,6 +1890,14 @@ class RulesOfTheAdjustmentSheetTest(Case):
         self.adjust(self.ORDER, -447, COMPENSATION, HANDLING, day="2026-09-27")
         self.run_match()
         self.assertEqual(self.listed(self.ORDER)["Refund date"], "2026-09-19")
+
+    def test_refund_date_is_the_first_of_two_refunds(self):
+        self.paid_order()
+        self.adjust(self.ORDER, -2180, day="2026-09-19")
+        self.adjust(self.ORDER, -1090, day="2026-09-12")
+        self.run_match()
+        listed = self.listed(self.ORDER)
+        self.assertEqual((listed["Refund date"], listed["Refund incl GST"]), ("2026-09-12", "32.70"))
 
     def test_lazada_refund_without_a_credit_note_is_never_taken_as_booked(self):
         # Another unknown line happens to equal the refund. Without a credit note it stays open.

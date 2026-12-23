@@ -64,9 +64,9 @@ The first three hold real orders. Keep them in a private folder. The tool refuse
 | `rounding between the invoice and its credit note` | One cent, only on orders with a credit note |
 | `credit note without an invoice` | The order number or the customer account on the credit note may be wrong. See [Misplaced credit notes](#misplaced-credit-notes) |
 | `not on a statement yet`, `not in AutoCount` | One side is missing |
-| `no reason found` | No rule explains the difference. The run fails so that a person looks |
+| `no reason found` | No rule explains the difference, or a credit note names an item that does not fit the order. The run fails so that a person looks |
 
-A refund leaves the list once its credit note is in AutoCount, so the run can be repeated. When only part is credited, only the rest is listed, always `Held`: the tool takes the credited items' amount off the refund and checks that the order then ties. If the rest could be more than one amount, the result is `no reason found`.
+A refund leaves the list once its credit note is in AutoCount, so the run can be repeated. When only part is credited, only the rest is listed, always `Held`: the tool takes the credited items' amount off the refund and checks that the order then ties. If the rest could be more than one amount, the result is `no reason found`. The nightly files hold no price with GST, so the tool works the credited amount out from the price without GST. The listed rest can therefore be one cent off for each credited line. Check it against the Shopee return.
 
 When an order has several causes, the result names the return first, then the largest amount. `Missing in AutoCount` shows them all, GST included.
 
@@ -78,14 +78,24 @@ The `Adjustment` sheet does not name the returned item, so these refunds are alw
 
 The sheet can show a refund for a sale that is on no statement yet. Then no total can be checked, so only the amount decides. The refund is not listed when the invoice has a refund line, or a credit note has items, for that same amount. For any other amount it is listed and `Held`.
 
-The sheet can also show money Shopee pays us: compensation for a lost parcel, logistics compensation, or a refund paid to us. Their names come from Shopee's balance report, because no income workbook with one has been read yet. If the sheet uses another name, the run stops and shows it.
+The sheet can also show money Shopee pays us: compensation for a lost parcel, logistics compensation, or a refund paid to us. Their names come from Shopee's balance report, because no income workbook with one has been read yet. If the sheet uses another name, the run stops and shows it. It also stops when an amount under one of these names is not a plus amount, because that may be a refund.
 
 ## Misplaced credit notes
 
-A credit note typed on the wrong order leaves the real refund looking open. So when a credit note is on an order that shows no refund for it, every `Exact match` it could belong to is `Held`:
+A credit note typed on the wrong order leaves the real refund looking open, and can hide a refund of the order it is on. The tool checks the item first, then the amount.
 
-- **Which credit notes:** the order has no invoice, is on no statement yet, shows no return on its statement, or ends as `no reason found`. A cancelled order whose invoice and credit note cancel out does not count.
+**The item does not fit the order.** The order ends as `no reason found`, even when the amounts agree. The run fails, the note names the item, and the order's own refund is listed in full and `Held`, as if that credit note was not there. An item fits when:
+
+- **Shopee, or no statement yet:** the invoice has it, in at least that many units. Shopee's statement names no items.
+- **Lazada:** the statement shows that it came back, or the invoice has more units than the statement (cancelled before delivery). When invoice and credit note cancel out, it is enough that the order has the item.
+
+**The item fits, but the order does not fully explain the credit note.** Then it may still belong to another order. This is so when the order has no invoice, is on no statement yet, shows no return on its statement, has a Shopee refund that is still partly open, or ends as `no reason found`. A cancelled order whose invoice and credit note cancel out does not count.
+
+In both cases every `Exact match` the credit note could belong to is `Held`:
+
 - **Which matches:** the same item on the same platform, or every match on that platform when the credit note names no item. Also the same order number on the other platform's customer account.
+
+**What nobody can tell from these files:** a Shopee credit note for an item its order also has, for exactly the amount of that order's refund. It counts as that order's own.
 
 ## When a return is an exact match
 
@@ -106,7 +116,8 @@ Everything else is `Held`. The usual reasons:
 | Vouchers and LazCoins booked as one line in August | A separate OK for those orders |
 | The statement does not say which item came back, or Shopee took the refund back after the payout | A person looks at the Shopee return |
 | Part of the invoice already has a credit note (Shopee) | A person checks what that credit note was for |
-| A credit note on another order, which shows no refund for it, may belong here | A person checks that credit note, and corrects its order number or customer account if it is wrong |
+| A credit note on another order, which that order does not fully explain, may belong here | A person checks that credit note, and corrects its order number or customer account if it is wrong |
+| A credit note here names an item that does not fit this order | The same check. It may belong to another order |
 | Shopee paid us compensation for this order | A person decides how to book the refund and the compensation |
 | The invoice has no fee lines (part return) | The credit note must also carry the fees Lazada kept |
 | Full Lazada return without a credit note | The plugin makes that credit note itself, some days later |
@@ -125,6 +136,8 @@ No setting has to change for that. If AutoCount equals the statement with the ch
 - **`no statement for <days>`:** a statement file was left out, so its refunds would vanish from the list. Add the file for those days.
   - Shopee: the From and To dates on each `Adjustment` sheet must join up from the start date to `--statements-to`.
   - Lazada: its reports state no such dates, so more than 3 days in a row without any line counts as missing.
+- **`--statements-to` before the start date:** usually a wrong year. No missing statement would be found.
+- **Compensation that is not a plus amount:** see [Shopee refunds after the payout](#shopee-refunds-after-the-payout). A person finds out what Shopee did first.
 - **Missing month (up to the day AutoCount was read), or AutoCount read before the statement ends:** a credit note could be missed and made twice. Add the newer files.
 - **Newest AutoCount line more than 3 days before the day given as read, or an earlier month's file that ends before the month does:** the files look like an older copy. Copy all months again. A copy made after the month ended cannot be told apart, so a credit note that was added to that month later is missed: that is why all files must be copied on the same day.
 - **Blank order number on a marketplace line:** a credit note typed by hand needs the platform order number filled in, or the return would still look open.

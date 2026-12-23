@@ -172,6 +172,11 @@ class Booked:
                 units[l.code] += abs(l.qty)
         return units
 
+    def without_credit_notes_for(self, items):
+        """The same order without every credit note that names one of the items."""
+        documents = {l.doc_no for l in self.of("CN") if l.kind == "product" and l.code in items}
+        return Booked([l for l in self.lines if l.doc_type != "CN" or l.doc_no not in documents])
+
     def code_cents(self, code):
         return sum(l.cents for l in self.of("IV") if l.code == code)
 
@@ -285,7 +290,7 @@ class Result:
     leftover: str = ""  # a small named rest that keeps a return from being an exact match
     fee_split: list = field(default_factory=list)  # (fee, cents with GST, cents without)
     missing_return: object = None
-    stray_credit: bool = False  # a credit note that nothing on its own statement explains; it may belong to another order
+    stray_credit: bool = False  # a credit note that its own order does not fully explain; it may belong to another order
 
 
 class Matcher:
@@ -307,16 +312,44 @@ class Matcher:
         results = []
         for key in sorted(set(statement_orders) | set(booked_orders)):
             order, booked = statement_orders.get(key), booked_orders.get(key, Booked())
+            misfits = self._misfits(order, booked)
+            own = booked.without_credit_notes_for(misfits) if misfits else booked
             if order is None:
-                result = self._without_statement(key, booked)
+                result = self._without_statement(key, own)
             else:
-                result = self._shopee(order, booked) if key[0] == "Shopee" else self._lazada(order, booked)
+                result = self._shopee(order, own) if key[0] == "Shopee" else self._lazada(order, own)
                 if result.reason != NO_STATEMENT:
                     result.statement = self.ex(order.total())
                     result.gap = booked.total() - result.statement
+            if misfits:
+                self._name_misfits(result, booked, misfits)
             results.append(result)
         self._hold_for_stray_credit_notes(results)
         return results
+
+    @staticmethod
+    def _misfits(order, booked):
+        """Credited units that cannot be this order's own, by item, whatever their amounts add up to.
+
+        Lazada's statement names the items. On Shopee, or without a statement, only the invoice does.
+        An order without an invoice has its own result, so it is not judged here.
+        """
+        if not booked.of("IV"):
+            return Counter()
+        invoiced, credited = booked.units("IV"), booked.units("CN")
+        sold, returned = (Counter(l.sku for l in order.named(n)) if order else Counter() for n in (ms.ITEM_SOLD, ms.ITEM_RETURNED))
+        if booked.credited_whole:  # the return itself may not be on a statement yet
+            return credited - (invoiced | sold)
+        return credited - returned - (invoiced - sold)  # came back, or cancelled before delivery
+
+    @staticmethod
+    def _name_misfits(result, booked, misfits):
+        """The order was judged without those credit notes, so its own refund is listed in full. A person must look."""
+        why = f"a credit note here names {', '.join(sorted(misfits))}, which does not fit this order"
+        result.booked, result.reason = booked, NO_REASON
+        result.note = "; ".join(filter(None, (why, result.note)))
+        if result.missing_return:
+            result.missing_return.held.append(why)
 
     @staticmethod
     def _hold_for_stray_credit_notes(results):
@@ -332,7 +365,7 @@ class Matcher:
                 same_item = r.platform == stray.platform and (not items or items & r.missing_return.items)
                 if same_item or (r.number == stray.number and r is not stray):
                     r.missing_return.held.append(
-                        f"a credit note on {stray.platform} order ..{stray.number[-4:]}, which shows no refund for it, may belong to this order")
+                        f"a credit note on {stray.platform} order ..{stray.number[-4:]}, which that order does not fully explain, may belong here")
 
     # --- shared rules
 
@@ -507,6 +540,8 @@ class Matcher:
             self._fees_worked_out_again(order, booked, price, result.missing, result)
         if REFUND in result.missing or LATER_REFUND in result.missing:
             result.missing_return = self._shopee_missing(order, booked, price, result)
+            # The statement names no item, so a credit note that leaves a refund open may belong to another order.
+            result.stray_credit = bool(booked.of("CN"))
         return result
 
     @staticmethod
@@ -821,6 +856,9 @@ def run(args):
     if not statements:
         raise MatchError("give at least one statement file (--shopee or --lazada)")
     statements_to = _parse(date.fromisoformat, args.statements_to, "--statements-to", "the day")
+    if statements_to < settings.created_from:
+        raise MatchError(f"--statements-to {statements_to} is before the start date {settings.created_from}, so no missing "
+                         "statement would be found; check the year")
     for s in statements:
         gaps = ", ".join(f"{a} to {b}" for a, b in s.missing_days(settings.created_from, statements_to))
         if gaps:
