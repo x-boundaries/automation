@@ -8,6 +8,7 @@
   "final_attempt_hour": 12,
   "shopify_adjustment_item_codes": ["FAKE-ADJ"],
   "channel_emails": false,
+  "monthly_from_day": 3,
   "send": {
     "enabled": false,
     "webhook_url": "http://127.0.0.1:5678/webhook/REPLACE_WITH_WEBHOOK_PATH",
