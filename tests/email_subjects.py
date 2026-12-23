@@ -190,6 +190,8 @@ ALERT_TITLES = {
 ALERT_CODES = [
     ("AC2-SALES", "ERROR", "sales_weekly_held:stale_data", "sales_weekly_held:stale_data",
      "[ Weekly Sales ] Email Not Sent"),
+    ("AC2-STOCK", "ERROR", "stock_issues_monthly_held:stale_data", "stock_issues_monthly_held:stale_data",
+     "[ Monthly Stock Issues ] Email Not Sent"),
     ("AC2-SALES", "ERROR", "sales_monthly_held:tie_out", "sales_monthly_held:tie_out", "[ Monthly Sales ] Email Not Sent"),
     ("SIMBA-INV", "WARN", "needs_review_abc", "needs_review", "[ SIMBA Bills ] A Bill Needs a Check"),
     ("SIMBA-INV", "ERROR", "run_stopped_read_mail", "run_stopped", "[ SIMBA Bills ] Run Stopped"),
@@ -259,6 +261,8 @@ NOTICES = [
     ("SALES_WEEKLY_JBM", "JBM store week to 20 Dec: no sales", "[ Weekly Sales ] JBM Store Week to 20 Dec: No Sales"),
     ("SALES_MONTHLY_ALL", "All channels Dec 2026: S$12,341 net sales, +8.1%",
      "[ Monthly Sales ] All Channels Dec 2026: S$12,341 Net Sales, +8.1%"),
+    ("STOCK_ISSUES_MONTHLY", "Dec 2026: 123 units in 45 documents",
+     "[ Monthly Stock Issues ] Dec 2026: 123 Units in 45 Documents"),
 ]
 
 # (short, subject) of an intake trial copy (kind INTAKE_TRIAL), which is always a test email.
