@@ -10,6 +10,7 @@ test_autocount_stock_balance_hourly.py.
 import gzip
 import json
 import re
+import shutil
 import sqlite3
 import sys
 import tempfile
@@ -149,6 +150,18 @@ class NightTestCase(unittest.TestCase):
         found = [r for r in self.rows(payload, name) if r["item"] == item]
         self.assertEqual(len(found), 1, (item, name, found))
         return found[0]
+
+    def full_figure(self, month, later):
+        """One month's units, added up as the data guide says. later: every month closed after it."""
+        files = [self.rows(self.file("consignment", m), "late") for m in later]
+        own = self.file("consignment", month)
+        parts = [(r["item"], r["sold"] + r["issued"]) for r in self.rows(own)]
+        parts += [(r["item"], r["sold"] + r["issued"]) for f in files for r in f if r["month"] == month and r["vendor"]]
+        parts += [(r["item"], r["sold"] + r["issued"]) for r in files[-1] if r["month"] == month and not r["vendor"]]
+        counted = {item for item, _units in parts}
+        parts += [(r["item"], r["sold"] + r["issued"]) for r in self.rows(own, "to_fix")
+                  if r["reason"] == "not_consignment" and r["item"] not in counted]
+        return sum(units for _item, units in parts)
 
     def ok(self, result):
         self.assertEqual((result.block["status"], result.block["failure_class"]), ("published", None))
@@ -440,11 +453,7 @@ class LateTests(NightTestCase):
         self.book.move("FAKE-1", "2026-12-30", "IV", -2)
         for month in (2, 3, 4):
             self.ok(self.night(date(2027, month, 1)))
-        later = [self.rows(self.file("consignment", "2027-%02d" % m), "late") for m in (1, 2, 3)]
-        full = sum(r["qty"] for r in self.rows(self.file("consignment", "2026-12")))
-        full += sum(r["sold"] + r["issued"] for f in later for r in f if r["month"] == "2026-12" and r["vendor"])
-        full += sum(r["sold"] + r["issued"] for r in later[-1] if r["month"] == "2026-12" and not r["vendor"])
-        self.assertEqual(full, 10)
+        self.assertEqual(self.full_figure("2026-12", ["2027-01", "2027-02", "2027-03"]), 10)
 
     def told(self):
         """Units of FAKE-1 told to vendors, all closed months together."""
@@ -699,6 +708,24 @@ class StatusChangeTests(NightTestCase):
         feb = self.file("consignment", "2027-02")
         self.assertEqual([(r["month"], r["sold"]) for r in self.rows(feb, "late")], [("2026-12", -3), ("2027-01", 7)])
 
+    def test_the_data_guides_way_to_a_full_figure_counts_items_that_left_once(self):
+        # FAKE-2 leaves with no vendor ever told: only December's file has its units. FAKE-3 leaves after a
+        # vendor was told about it: every later file repeats its January units.
+        self.items["FAKE-3"] = master("FAKE-3")
+        self.book.pc("Vendor A", ["FAKE-1", "FAKE-2", "FAKE-3"])
+        for item, units in (("FAKE-1", 2), ("FAKE-2", 4), ("FAKE-3", 1)):
+            self.book.move(item, "2026-12-05", "OS", -units)
+        self.ok(self.night(date(2026, 12, 10)))
+        self.leave("FAKE-2")
+        self.ok(self.night(JAN_1))
+        self.book.move("FAKE-3", "2027-01-05", "OS", -6)
+        self.ok(self.night(date(2027, 1, 10)))
+        self.leave("FAKE-3")
+        for month in (2, 3, 4):
+            self.ok(self.night(date(2027, month, 1)))
+        self.assertEqual(self.full_figure("2026-12", ["2027-01", "2027-02", "2027-03"]), 7)
+        self.assertEqual(self.full_figure("2027-01", ["2027-02", "2027-03"]), 6)
+
     def test_an_item_that_leaves_and_comes_back_keeps_its_told_units(self):
         self.book.pc("Vendor A", ["FAKE-1"])
         self.book.move("FAKE-1", "2026-12-05", "OS", -3)
@@ -753,6 +780,35 @@ class StatusChangeTests(NightTestCase):
         self.assertEqual((fix["reason"], fix["sold"], fix["late_sold"]), ("no_vendor", 1, 0))
         self.assertEqual(self.own_stock(jan), [("FAKE-XB", None, "2026-12", 5, 0)])
 
+    def test_a_group_change_keeps_an_item_on_a_purchase_consignment_as_consignment(self):
+        # What the runbook says about changing `groups`: only items on no Purchase Consignment change status.
+        self.book.pc("Vendor A", ["FAKE-XBPC"])
+        both = cfg(groups=["CSGN", "XB"])
+        self.book.move("FAKE-XBPC", "2026-12-05", "OS", -3)
+        self.ok(self.night(date(2026, 12, 10), both))
+        self.ok(self.night(JAN_1))
+        dec = self.file("consignment", "2026-12")
+        fix = self.one(dec, "FAKE-XBPC", "to_fix")
+        self.assertEqual((fix["reason"], fix["sold"], dec["own_stock"]), ("other_group", 3, []), "group removed")
+        self.ok(self.night(FEB_1, both))
+        jan = self.file("consignment", "2027-01")
+        row = self.one(jan, "FAKE-XBPC")
+        self.assertEqual((row["vendor"], row["late_sold"], jan["own_stock"]), ("Vendor A", 3, []), "group added")
+
+    def test_own_stock_renamed_and_made_consignment_goes_out_unless_a_build_ran_in_between(self):
+        # What the runbook warns about: the builds see a new code, and nobody noted it as own stock.
+        for old, new, build_between, sold in (("FAKE-XB", "FAKE-N1", False, 5), ("FAKE-XBPC", "FAKE-N2", True, 0)):
+            self.book.move(old, "2026-12-05", "OS", -5)
+            self.ok(self.night(date(2026, 12, 10)))
+            self.book.con.execute("UPDATE dbo.StockDTL SET ItemCode = ? WHERE ItemCode = ?", (new, old))
+            self.items[new] = dict(self.items.pop(old), ItemCode=new)
+            if build_between:
+                self.ok(self.night(date(2026, 12, 11)))
+            self.become(new)
+            self.ok(self.night(date(2026, 12, 12)))
+            told = [r["sold"] for r in self.rows(self.mtd[0]) if r["item"] == new]
+            self.assertEqual(sum(told), sold, new)
+
     def test_tracking_that_starts_after_a_close_keeps_what_a_vendor_was_told(self):
         # A month closed by the code before the status file existed: no file, and a record that names none.
         self.book.pc("Vendor A", ["FAKE-1"])
@@ -776,10 +832,34 @@ class StatusChangeTests(NightTestCase):
                        lambda: path.write_text(json.dumps({"schema": "other"}), encoding="utf-8")):
             damage()
             result = self.night(FEB_1)
-            self.assertEqual(result.block["failure_class"], cm.FAILURE_RECORD)
+            self.assertEqual(result.block["failure_class"], cm.FAILURE_STATUS)
+            self.assertEqual((result.entries, result.files), ([], []))
             self.assertFalse(self.path("consignment", "2027-01").exists())
             path.write_bytes(kept)
         self.ok(self.night(FEB_1))
+
+    def test_a_status_file_started_again_after_a_loss_is_never_accepted(self):
+        self.book.move("FAKE-XB", "2026-12-05", "OS", -5)
+        self.ok(self.night(date(2026, 12, 14)))
+        self.become()
+        self.ok(self.night(JAN_1))
+        status, record = self.archive / cm.STATUS_NAME, self.archive / cm.RECORD_DIR / "2026-12.json"
+        kept, closed = status.read_bytes(), record.read_bytes()
+        shutil.rmtree(self.archive)
+        self.archive.mkdir()
+        # The whole archive is gone: the run stops, but it has already started a new status file.
+        self.assertEqual(self.night(date(2027, 1, 2)).block["failure_class"], cm.FAILURE_RECORD)
+        self.assertNotEqual(status.read_bytes(), kept)
+        record.parent.mkdir()
+        record.write_bytes(closed)
+        result = self.night(FEB_1)
+        self.assertEqual(result.block["status"], "failed", "only the records were restored")
+        self.assertEqual(result.block["failure_class"], cm.FAILURE_STATUS)
+        self.assertFalse(self.path("consignment", "2027-01").exists())
+        status.write_bytes(kept)
+        self.ok(self.night(FEB_1))
+        jan = self.file("consignment", "2027-01")
+        self.assertEqual((jan["rows"], jan["late"], jan["own_stock"]), ([], [], []), "the 5 own-stock units stay held back")
 
 
 class FrozenMonthTests(NightTestCase):

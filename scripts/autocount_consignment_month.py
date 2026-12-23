@@ -67,6 +67,7 @@ FAILED = "failed"
 FAILURE_READ = "consignment_read_failed"
 FAILURE_BUILD = "consignment_build_failed"
 FAILURE_RECORD = "consignment_record_failed"
+FAILURE_STATUS = "consignment_status_failed"
 FAILURE_PUBLISH = "consignment_publish_failed"
 
 # Why units are on the to-fix list.
@@ -83,6 +84,14 @@ ZERO = Decimal(0)
 
 class RecordError(ValueError):
     """A private record is missing, damaged or out of order. Never repaired by a new count."""
+
+    failure_class = FAILURE_RECORD
+
+
+class StatusError(RecordError):
+    """The item status file is not the one the closed months were built with. Only a restore helps."""
+
+    failure_class = FAILURE_STATUS
 
 
 # ---------------------------------------------------------------------------------------------
@@ -607,16 +616,24 @@ class ClosedMonthStore:
         return self._load(months[-1]) if months else empty_record()
 
     def status(self, prior):
-        """The item status to go on from. `prior` is the last closed month's record, or an empty one."""
+        """The item status to go on from. `prior` is the last closed month's record, or an empty one.
+
+        Raises StatusError when the file is not the one that month was built with: a run that stopped after
+        a loss can have started a new file, which no longer knows what was own stock before.
+        """
         path = self._archive / STATUS_NAME
+        noted_from = prior.get("item_status_from")
         if not path.exists():
-            if prior.get("item_status_from"):
-                raise RecordError("the item status file is missing")
+            if noted_from:
+                raise StatusError("consignment_status.json is missing: restore it from the backup")
             return ItemStatus.first({code for v in prior["reported"].values() for code in v})
         try:
-            return ItemStatus.from_body(json.loads(path.read_text(encoding="utf-8")))
+            status = ItemStatus.from_body(json.loads(path.read_text(encoding="utf-8")))
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
-            raise RecordError("the item status file cannot be read") from exc
+            raise StatusError("consignment_status.json cannot be read: restore it from the backup") from exc
+        if noted_from and status.start != noted_from:
+            raise StatusError("consignment_status.json was started again after a loss: restore it from the backup")
+        return status
 
     def keep_status(self, status):
         """Write the item status when it changed. Raises OSError when it cannot."""
@@ -701,7 +718,9 @@ class ConsignmentRun:
             self._closed = store.closed_months()
             self._prior = store.record(self._closed)
             self._status = store.status(self._prior)
-        except (RecordError, OSError):
+        except RecordError as exc:
+            self._fail(exc.failure_class)
+        except OSError:
             self._fail(FAILURE_RECORD)
         self._due = []
         month = add_months(self._closed[-1], 1) if self._closed else first
@@ -765,7 +784,7 @@ class ConsignmentRun:
             except Exception:  # noqa: BLE001 - a builder bug must not stop the buying files.
                 self._fail(FAILURE_BUILD)
         files = []
-        if self.failure_class != FAILURE_RECORD:
+        if self.failure_class not in (FAILURE_RECORD, FAILURE_STATUS):
             try:
                 closed_files = self._store.files(self._closed)
                 self._store.deliver(closed_files)
