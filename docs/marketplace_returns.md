@@ -147,7 +147,7 @@ These `CHECK` lines on the screen do not stop the run:
 
 - **`CHECK: <n> orders changed after Confirmed`:** see `changed_after_confirmed.csv`. Tell finance, because the Confirmed figure was already in use.
 - **`CHECK: the month and <n> days changed after Confirmed`:** see the `Changed after Confirmed` lines in `net_sales.csv` and `net_sales_by_day.csv`, and tell finance too. It can appear without the line above. Example: an order came back before its month was Confirmed, and was sold after all.
-- **`CHECK: <n> orders of <month> have a new return on the list, but this run does not read that month`:** a run reads only its month and the two before it, so the figure of that older month does not show the return. Export the payment reports of that month again first, and those of the two months before it when they were reported: files that an earlier run read confirm nothing. Then run the older month again with `--month <month>`: give those new exports, the newest return list, and the newest result folder as `--previous`. Use the new folder as `--previous` in the next run.
+- **`CHECK: <n> orders of <month> have a new return on the list, but this run does not read that month`:** a run reads only its month and the two before it, so the figure of that older month does not show the return. Export the payment reports of that month again first, and those of the two months before it when they were reported: files that an earlier run read confirm nothing. The first result folders kept only the files of the last run, so the tool cannot always warn you about the September 2026 reports. Always export them again before you run September again. Then run the older month again with `--month <month>`: give those new exports, the newest return list, and the newest result folder as `--previous`. Use the new folder as `--previous` in the next run.
 - **`CHECK: that is old`:** the channel's newest return on the list is more than 3 days older than the AutoCount files, or it has none. Press Sync and export the whole list again. If nothing newer appears, the channel had no newer return, and its latest orders stay Provisional until it has one.
 - **`CHECK: ... the same file as in an earlier run`:** an old export was given again, so it cannot show a later change. Export that month again.
 - **`CHECK: <n> orders are twice in one payment file and count once`:** the two rows are the same. If they were two real payments, the order's sale is too low: compare it with the order in SiteGiant.
@@ -233,7 +233,7 @@ Shopee's workbook has two sheets with money. `Income` has the sale and any refun
 
 The `Adjustment` sheet does not name the returned item, so these refunds are always `Held`. A person looks up the item in the Shopee return.
 
-The sheet can show a refund for a sale that is on no statement yet. Then no total can be checked, so only the amount decides. The refund is not listed when the invoice has a refund line, or a credit note has items less discounts, for that same amount. For any other amount it is listed and `Held`.
+The sheet can show a refund for a sale that is on no statement yet. Then no total can be checked, so only the amount decides. The refund is not listed when the invoice has a refund line, or a credit note has items less all its discounts, for that same amount. For any other amount it is listed and `Held`. When the credit notes cancel the whole invoice, nothing is listed. If Shopee gave back less than that, a credit note may be another order's: see [Misplaced credit notes](#misplaced-credit-notes).
 
 The sheet can also show money Shopee pays us: compensation for a lost parcel, logistics compensation, or a refund paid to us. Their names come from Shopee's balance report, because no income workbook with one has been read yet. If the sheet uses another name, the run stops and shows it. It also stops when an amount under one of these names is not a plus amount, because that may be a refund.
 
@@ -249,12 +249,12 @@ A credit note typed on the wrong order leaves the real refund looking open, and 
 
 **The item fits, but the order does not fully explain the credit note.** Then it may still belong to another order. This is so when the order has no invoice, is on no statement yet, shows no return on its statement, has a Shopee refund that is still partly open, has more credited than the refund Shopee shows before the payout, or ends as `no reason found`. Two kinds of order do not count:
 
-- A cancelled order whose invoice and credit note cancel out.
-- A Shopee order that came back whole, when each credit note names items at the invoice's price and has no discount that the invoice lacks. The rest of that refund is still open, so the order needs that credit note itself. With a refund line on the invoice it does count.
+- A cancelled order whose invoice and credit note cancel out. It does count when Shopee shows a smaller refund before the payout, because then it was not cancelled.
+- A Shopee order that came back whole, when each credit note names items at the invoice's price and has no discount that the invoice lacks. The rest of that refund is still open, so the order needs that credit note itself. It does count with a refund line on the invoice, or when Shopee paid us for the order or gave money back: then the sale may stand after all.
 
 In both cases every `Exact match` the credit note could belong to is `Held`:
 
-- **Which matches:** the same item on the same platform, or every match on that platform when the credit note names no item. Also the same order number on the other platform's customer account.
+- **Which matches:** the same item on the same platform, or every match on that platform when one of the order's credit notes names no item. A line with 0 units names none. Also the same order number on the other platform's customer account.
 
 **What nobody can tell from these files:** a Shopee credit note for an item its order also has, for exactly the amount of that order's refund. It counts as that order's own. The same goes for a credit note without units, for exactly the amount of the refund: it names no item that could be wrong.
 

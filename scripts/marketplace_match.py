@@ -200,14 +200,18 @@ class Booked:
         return Booked([l for l in self.lines if l.doc_type != "CN" or l.doc_no not in documents])
 
     @property
+    def unnamed_credit_notes(self):
+        """The credit notes without a unit of any item. Nobody can tell from them what came back."""
+        return set(self.documents("CN")) - {l.doc_no for l in self.of("CN") if l.kind == "product" and l.qty}
+
+    @property
     def credited_at_its_own_price(self):
         """Every credit note names an item, at the unit price it has on this invoice, and no discount the invoice lacks."""
         value, invoiced, credited = Counter(), self.units("IV"), self.units("CN")
         for l in self.lines:
             if l.kind != "fee":
                 value[(l.doc_type, l.kind, l.code)] += abs(l.cents)
-        named = {l.doc_no for l in self.of("CN") if l.kind == "product" and l.qty}
-        return named == set(self.documents("CN")) and all(  # one cent of rounding for each unit
+        return not self.unnamed_credit_notes and all(  # one cent of rounding for each unit
             abs(value[("CN", "product", code)] * invoiced[code] - value[("IV", "product", code)] * n) <= n * invoiced[code]
             for code, n in credited.items()) and all(
             cents <= value[("IV", kind, code)] for (doc_type, kind, code), cents in value.items() if (doc_type, kind) == ("CN", "discount"))
@@ -391,13 +395,13 @@ class Matcher:
         """A credit note that its own order does not explain may be typed with a wrong order number or account.
 
         Every exact match it could belong to is held, so that one refund is never credited twice: the same
-        item on the same platform (any item when the note names none), or the same number on the other one.
+        item on the same platform (any item when one of its notes names none), or the same number on the other one.
         """
         exact = [r for r in results if r.missing_return and not r.missing_return.held]
         for stray in (r for r in results if r.stray_credit or r.reason == NO_REASON and r.booked.of("CN")):
-            items = stray.booked.units("CN")
+            any_item, items = bool(stray.booked.unnamed_credit_notes), stray.booked.units("CN")
             for r in exact:
-                same_item = r.platform == stray.platform and (not items or items & r.missing_return.items)
+                same_item = r.platform == stray.platform and (any_item or items & r.missing_return.items)
                 if same_item or (r.number == stray.number and r is not stray):
                     r.missing_return.held.append(
                         f"a credit note on {stray.platform} order ..{stray.number[-4:]}, which that order does not fully explain, may belong here")
@@ -508,6 +512,18 @@ class Matcher:
         """What each item and discount line of the credit notes gives back, with GST. A discount line takes a part off again."""
         return [self.with_gst(-l.cents) for l in booked.of("CN") if l.kind != "fee"]
 
+    def _can_cover(self, booked):
+        """Every amount with GST the credit notes can stand for: any of a note's items, always less all discounts of that note."""
+        amounts = {0}
+        for number in booked.documents("CN"):
+            lines = [l for l in booked.of("CN") if l.doc_no == number]
+            off = sum(self.with_gst(-l.cents) for l in lines if l.kind == "discount")
+            items = _sums(self.with_gst(-l.cents) for l in lines if l.kind == "product")
+            amounts = {a + b for a in amounts for b in (0, *(cents + off for cents in items if cents))}
+            if len(amounts) > MAX_SUMS:
+                return set()
+        return amounts
+
     def _leftover(self, order, booked, rest):
         """Name a rest that only an order with a part credit note can have. Empty when no rule fits."""
         if not rest or not booked.of("CN"):
@@ -582,9 +598,12 @@ class Matcher:
         return result
 
     def _all_came_back(self, order, booked, price, refund, later):
-        """Every unit came back. A refund line on the invoice covers a part that nobody can name."""
-        on_invoice = booked.has(self.settings.platforms["Shopee"]["refund_line_code"])
-        return bool(price) and not on_invoice and price in (refund, refund + later)
+        """Every unit came back, and the order needs a credit note for all of it.
+
+        A refund line on the invoice covers a part that nobody can name. When Shopee paid us, the sale may stand after all.
+        """
+        on_invoice, paid_to_us = booked.has(self.settings.platforms["Shopee"]["refund_line_code"]), self._after_the_payout(order)[ms.COMPENSATION]
+        return bool(price) and not on_invoice and not paid_to_us and price in (refund, refund + later)
 
     @staticmethod
     def _after_the_payout(order):
@@ -644,17 +663,22 @@ class Matcher:
     def _shopee_not_paid_out(self, order, booked, later):
         """Shopee already lists an adjustment, but the sale itself is on none of the statements."""
         result = Result(order.platform, order.number, booked, NO_STATEMENT, missing=self._unbooked(order, booked))
+        line, credited = booked.code_cents(self.settings.platforms["Shopee"]["refund_line_code"]), self._credited(booked)
+        by_line = bool(line) and abs(line + self.ex(later)) <= 1
+        # One cent of rounding for each line is no surplus.
+        surplus = bool(booked.of("CN")) and (by_line or sum(credited) > later + max(1, len(credited)))
         if booked.credited_whole:
+            if later and surplus:  # not a cancelled order: Shopee gave back less than the credit notes do
+                result.note = "More is credited than Shopee gave back, so a credit note may belong to another order"
+                result.stray_credit = True
             return result
         if not later:
             result.stray_credit = bool(booked.of("CN"))
             return self._lost_its_fees(result)
         # No total can decide here, so only the refund's own amount counts as booked.
-        line, credited = booked.code_cents(self.settings.platforms["Shopee"]["refund_line_code"]), self._credited(booked)
-        by_line = bool(line) and abs(line + self.ex(later)) <= 1
-        if by_line or any(abs(cents - later) <= 1 for cents in _sums(credited)):
+        if by_line or any(abs(cents - later) <= 1 for cents in self._can_cover(booked)):
             result.note = f"The {'refund line on the invoice' if by_line else 'credit note'} covers the refund"
-            if booked.of("CN") and (by_line or sum(credited) > later + 1):
+            if surplus:
                 result.note += ". More than that is credited, so a credit note may belong to another order"
                 result.stray_credit = True
         else:

@@ -1585,6 +1585,13 @@ class ConfirmedTest(SalesCase):
         self.assertEqual(self.lines("net_sales_by_day.csv", key="Day", value="2026-11-11"), [("Net sales", "10.00", "Confirmed")])
         self.assertEqual((self.mark("2611FAKE000002"), self.table("changed_after_confirmed.csv", None)), (("Confirmed", ""), []))
 
+    def test_a_confirmed_day_that_moves_in_a_provisional_month_is_told(self):
+        self.provisional_first()
+        self.shopee_sold("2611FAKE000002", 1090, "2026-11-01")
+        self.run_sales("two", previous="one")
+        self.assertEqual(self.lines(), [("Net sales", "110.00", "Provisional")])
+        self.assertIn("  CHECK: 1 day changed after Confirmed; see net_sales.csv and net_sales_by_day.csv", self.stdout)
+
     def test_a_provisional_order_that_is_gone_is_not_in_the_hubs_file(self):
         self.provisional_first()
         self.payments["Shopee"] = [r for r in self.payments["Shopee"] if r["Shopee Order No"] != self.ORDER]
