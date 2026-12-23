@@ -4225,21 +4225,39 @@ class XtFollowUpRowsTests(XtBase):
                      "items 4 and 8 stay", "`code_changes` 0"):
             self.assertIn(text, x17)
         self.assertNotIn("Roll X16 back too", x17)
-        # PR 542 G2 L1: the X17-driven put-back of the NEEDS_PHONE row is checked against X16's after-copy in both
-        # rollback cells (the last column), after the put-back: only those two cells may differ.
-        after_check = ("read every cell of the tab again and compare with X16's after-copy",
-                       "only those two cells differ, each holding its before-copy words exactly",
-                       "any other difference is put back from the after-copy at once and reported")
-        for step, put_back in ((x16, "A rollback of X17 puts back only"), (x17, "If X16 ran, put back only")):
+        # PR 542 G2 L1, #512 row 22 (PR 542 G2d L2): in both rollback cells (the last column) the X17-driven put-back
+        # of the NEEDS_PHONE row is checked against a whole-tab copy saved just before it, in this order. X16's
+        # after-copy is older than its own slip fix and any later edit, so it would put stale words back. Item 4
+        # needs no exception: X18's rollback runs first, so that copy already holds its words.
+        in_order = ("read every cell of the tab again and save them", "-x17-rollback-before.md", "pushed and read back",
+                    "find the `NEEDS_PHONE` row by its name in that copy", "then put back",
+                    "Then read every cell of the tab once more and compare with that same copy",
+                    "only those two cells differ, each holding X16's before-copy words exactly",
+                    "any other difference is put back from that same copy at once and reported")
+        for step, opening in ((x16, "A rollback of X17 puts back only"), (x17, "If X16 ran, put back only")):
             rollback = step.rstrip().rstrip("|").split("|")[-1]
-            self.assertIn(put_back, rollback)
-            for text in after_check:
-                self.assertIn(text, rollback)
-                self.assertLess(rollback.index(put_back), rollback.index(text))
-            # #355 row 18 (PR 544 merge with PR 542): an X17 rollback after X18 rolls X18 back first, which puts item 4
-            # back, so the after-copy compare allows item 4's cell too instead of undoing X18's rollback.
-            self.assertIn("and item 4's cell, if X18's rollback put it back first", rollback)
+            marks = [rollback.index(text) for text in (opening, *in_order)]
+            self.assertEqual(marks, sorted(marks))
+            self.assertNotIn("after-copy", rollback)
+            self.assertNotIn("and item 4's cell", rollback)
+        x17_rollback = x17.rstrip().rstrip("|").split("|")[-1]
+        self.assertLess(x17_rollback.index("roll X18 back first"), x17_rollback.index("-x17-rollback-before.md"))
         self.assertNotIn("after X17's dry run passes", x16)
+
+    # #512 row 21 (PR 542 fix round): X14's rollback is checked like X16's and X17's. X14 ran without saving a copy, so
+    # the text says what stands in for its before-copy, and names what a plain cell compare would trip on: the rows
+    # below the removed row move up, and saving the validation rule in Chrome resets its help text (seen at X14).
+    def test_x14_rollback_reads_the_tabs_back_and_compares(self):
+        runbook = RUNBOOK.read_text(encoding="utf-8")
+        (x14,) = [line for line in runbook.splitlines() if line.startswith("| X14 |")]
+        rollback = x14.rstrip().rstrip("|").split("|")[-1]
+        marks = [rollback.index(text) for text in (
+            "X14 saved no before-copy", "read every cell of the `Lists` and `How to use` tabs", "-x14-rollback-before.md",
+            "pushed and read back", "Clear that `NEEDS_PHONE` cell", "remove the added `How to use` row",
+            "Then read every cell of both tabs and the rule again and compare with that copy",
+            "the rows below it one row higher, word for word the same", "its help text unchanged",
+            "any other difference is put back from that copy at once and reported")]
+        self.assertEqual(marks, sorted(marks))
 
     # #355 row 18 (owner INT-AUT355-006, 19 Dec 2026): X18 takes the export live inside a live-update pause, which
     # replaces the off-hours window for every later live write (none is left once runs go around the clock).
