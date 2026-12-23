@@ -93,7 +93,7 @@ class ItemBridgeTests(unittest.TestCase):
         code, out, book = self.probe("run", "--write")
         self.assertEqual((code, out["ok"], out["item_left"], book.codes()), (0, True, "none", []), out)
         facts = out["facts"]
-        self.assertEqual({n: f["outcome"] for n, f in facts["fields"].items()}, {n: "proved" for n in ip.FIELDS})
+        self.assertEqual({n: f["outcome"] for n, f in facts["fields"].items()}, {**{n: "proved" for n in ip.FIELDS}, "Rate": "default"})
         routes = {n: f["set"] for n, f in facts["fields"].items()}
         self.assertEqual({n: routes[n] for n in ("UDF_StockColour", "UDF_UOM_AutoSync", "UOM", "Price", "Cost", "BarCode")},
                          {"UDF_StockColour": "udf:StockColour", "UDF_UOM_AutoSync": "udf:AutoSync", "UOM": "property:Uom",
@@ -106,7 +106,7 @@ class ItemBridgeTests(unittest.TestCase):
 
     def test_when_delete_is_refused_the_item_ends_inactive(self):
         code, out, book = self.probe("run", "--write", mode="no_delete")
-        self.assertEqual((code, out["ok"], out["item_left"], len(book.codes())), (0, True, "inactive", 1), out)
+        self.assertEqual((code, out["ok"], out["item_left"], len(book.codes())), (2, False, "inactive", 1), out)
         self.assertEqual(out["facts"]["cleanup"]["delete"]["refusal"], {"code": "ac2_refused_other", "exception_type": "AutoCount.AppException",
                                                                         "call": "ItemDataAccess.Delete", "hints": "in_use"})
 
@@ -117,6 +117,7 @@ class ItemBridgeTests(unittest.TestCase):
         self.assertEqual({n: fields[n] for n in ("BarCode", "UDF_StockColour", "UDF_UOM_AutoSync")},
                          {n: {"outcome": "not_set", "set": "no_member"} for n in ("BarCode", "UDF_StockColour", "UDF_UOM_AutoSync")})
         self.assertEqual(fields["LeadTime"], {"outcome": "not_set", "set": "read_only"})
+        self.assertEqual(out["facts"]["duplicate"]["outcome"], "refused")
         # no Delete call in that build: made inactive instead
         self.assertEqual((out["facts"]["cleanup"]["delete"]["refusal"], out["item_left"]), ({"code": "sdk_no_delete_call"}, "inactive"))
         self.assertEqual(len(book.codes()), 1)
@@ -126,6 +127,16 @@ class ItemBridgeTests(unittest.TestCase):
         self.assertEqual((code, out["facts"]["not_proved"]), (2, ["UDF_StockSize"]), out)
         self.assertEqual(out["facts"]["fields"]["UDF_StockSize"], {"outcome": "not_set", "set": "refused", "refusal": {
             "code": "ac2_call_failed", "exception_type": "System.ArgumentException", "call": "Item.UDF_StockSize", "hints": "too_long"}})
+
+    def test_a_book_that_guards_only_barcodes_is_not_called_refused(self):
+        code, out, book = self.probe("run", "--write", mode="barcode_only")
+        self.assertEqual((code, out["facts"]["duplicate"], book.codes()), (2, {"outcome": "saved_over_the_first"}, []), out)
+
+    def test_an_item_that_does_not_hold_the_fake_code_is_never_saved(self):
+        code, out, _book = self.probe("run", "--write", mode="own_code")
+        self.assertEqual((code, out["facts"]["create"]["error"], out["item_left"], list(self.store.iterdir())), (2, "item_not_ours", "none", []), out)
+        code, out, _book = self.probe("run", "--write", mode="code_refused")
+        self.assertEqual((code, out["facts"]["create"]["refusal"]["call"], list(self.store.iterdir())), (2, "Item.ItemCode", []), out)
 
     def test_a_refused_login_or_a_wrong_dll_writes_nothing(self):
         code, out, book = self.probe("run", "--write", password="example-wrong")
@@ -166,7 +177,7 @@ class ItemBridgeTests(unittest.TestCase):
         return {"book": ip.BOOK, "item_code": CODE, "fields": ip.ItemProbe.fake_fields(CODE, support.MASTERS), **over}
 
     def test_every_gate_refuses_before_any_claim_or_item(self):
-        (self.store / (REAL_CODE + ".item")).write_text(f"Item\tItemCode\t{REAL_CODE}\nItem\tIsActive\tT\nItemUOM\tItemCode\t{REAL_CODE}\n", encoding="utf-8")
+        self.keep(REAL_CODE)
         fields = ip.ItemProbe.fake_fields(CODE, support.MASTERS)
         cases = {
             "no switch": (("delete",), {"switch": False}, "autocount_adapter_disabled"),
@@ -202,6 +213,29 @@ class ItemBridgeTests(unittest.TestCase):
         (self.claims / (self.fence + ".claim")).write_text("", encoding="ascii")
         code, out = self.direct("create", self.create_payload())
         self.assertEqual((code, out["error"], list(self.store.iterdir())), (3, "fence_already_claimed", []))
+        before = self.keep(CODE)
+        for operation in ("delete", "inactivate"):
+            with self.subTest(operation=operation):
+                code, out = self.direct(operation)
+                self.assertEqual((code, out["error"], self.kept(CODE)), (3, "fence_already_claimed", before))
+
+    def test_another_item_that_autocount_loads_is_never_made_inactive(self):
+        before = [self.keep(CODE), self.keep(REAL_CODE)]
+        code, out = self.direct("inactivate", env={"XB_ITEM_FAKE_MODE": "loads_other"})
+        self.assertEqual((code, out["error"], list(self.claims.iterdir())), (1, "item_not_ours", []))
+        self.assertEqual([self.kept(CODE), self.kept(REAL_CODE)], before)
+
+    def test_the_needed_fields_step_stops_at_the_first_save(self):
+        code, out = self.direct("required", self.create_payload(tries=[list(t) for t in ip.REQUIRED_TRIES]))
+        self.assertEqual((code, [t["saved"] for t in out["tries"]]), (0, [False, False, True]))
+
+    def keep(self, code: str) -> str:
+        (self.store / (code + ".item")).write_text(f"Item\tItemCode\t{code}\nItem\tIsActive\tT\nItemUOM\tItemCode\t{code}\n", encoding="utf-8")
+        return self.kept(code)
+
+    def kept(self, code: str) -> str:
+        path = self.store / (code + ".item")
+        return path.read_text(encoding="utf-8") if path.exists() else "gone"
 
 
 # Two stand-in AutoCount folders: "full" has every member the probe looks for, "bare" lacks the user fields, the
@@ -288,7 +322,14 @@ namespace AutoCount.Stock.Item {
   }
   public class ItemEntity {
     internal bool IsNew;
-    public string ItemCode { get; set; }
+    private string code;
+    public string ItemCode {
+      get { return code; }
+      set {
+        if (ItemDataAccess.Mode == "code_refused") { throw new AppException("vendor text: Item Code is not allowed."); }
+        code = ItemDataAccess.Mode == "own_code" ? "AUTO-000001" : value;
+      }
+    }
     public string Description { get; set; }
     public string Desc2 { get; set; }
     public DBString ItemGroup { get; set; }
@@ -315,7 +356,7 @@ namespace AutoCount.Stock.Item {
     public ItemEntity NewItem() { return new ItemEntity { IsNew = true, StockControl = true, IsActive = true }; }
     public ItemEntity LoadItem(string itemCode, ItemEntryAction action) {
       if (action != ItemEntryAction.Edit || !File.Exists(PathOf(itemCode))) { return null; }
-      return new ItemEntity { ItemCode = itemCode, IsActive = true };
+      return new ItemEntity { ItemCode = Mode == "loads_other" ? "ITEMA01-EX" : itemCode, IsActive = true };
     }
     public void SaveData(ItemEntity item) {
       string path = PathOf(item.ItemCode);
@@ -323,6 +364,12 @@ namespace AutoCount.Stock.Item {
         File.WriteAllLines(path, File.ReadAllLines(path).Select(l => l.StartsWith("Item\tIsActive\t") ? "Item\tIsActive\t" + (item.IsActive ? "T" : "F") : l).ToArray());
         return;
       }
+#if FULL
+      if (Mode == "barcode_only") {
+        if (Directory.GetFiles(Path.GetDirectoryName(path)).Any(f => File.ReadAllLines(f).Contains("ItemUOM\tBarCode\t" + item.BaseUomRecord.BarCode))) { throw new AppException("vendor text: Bar Code already exists."); }
+        File.Delete(path);
+      }
+#endif
       if (File.Exists(path)) { throw new AppException("vendor text: Item Code " + item.ItemCode + " already exists."); }
       if (string.IsNullOrEmpty(item.ItemGroup.ToString())) { throw new AppException("vendor text: Item Group cannot be empty."); }
       List<string> lines = new List<string>();

@@ -18,6 +18,7 @@ from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -45,7 +46,7 @@ class FakeBridge:
 
     def _save(self, fields: dict, only=None) -> None:
         lose = self.on.get("lose", ())
-        item, unit = {**support.DEFAULTS}, {"UOM": "UNIT", "Rate": 1}
+        item, unit = {**support.DEFAULTS}, {"UOM": "UNIT", "Rate": 1, **self.on.get("unit_defaults", {})}
         for name, spec in ip.FIELDS.items():
             if name in lose or (only is not None and name not in only):
                 continue
@@ -155,7 +156,7 @@ class FieldMappingTests(ProbeCase):
         self.assertTrue(all(isinstance(v, str) and v for v in fields.values()))
         self.assertEqual({k: fields[k] for k in support.MASTERS}, support.MASTERS)
         self.assertTrue(fields["Description"].startswith("XB PROBE FAKE ITEM"))
-        self.assertEqual((fields["ItemCode"], fields["StockControl"], fields["UOM"], fields["Rate"], fields["UDF_UOM_AutoSync"]), (CODE, "T", "PCS", "1", "T"))
+        self.assertEqual((fields["ItemCode"], fields["StockControl"], fields["UOM"], fields["Rate"], fields["UDF_UOM_AutoSync"]), (CODE, "F", "PCS", "1", "T"))
         self.assertNotEqual(fields["BarCode"], CODE)  # its own value, so the read-back proves the barcode field itself
         self.assertNotEqual(fields["Price"], fields["Cost"])
 
@@ -213,6 +214,36 @@ class RefusalTests(ProbeCase):
         out = self.assert_refused("columns_missing", book=Book(drop=("ItemUOM.BarCode",)))
         self.assertEqual(out["missing_columns"], ["ItemUOM.BarCode"])
 
+    def test_a_code_or_barcode_already_in_the_book_is_refused(self):
+        rows = {"the item code": (CODE, None), "a unit row of that code": (None, CODE), "the first barcode": (None, "XBPBAR-20270110100005"),
+                "the second save's barcode": (None, "XBPBAR-20270110100005-2")}
+        for name, (item, unit) in rows.items():
+            with self.subTest(name=name):
+                book = Book()
+                book.put({**support.DEFAULTS, "ItemCode": item, "IsActive": "F"} if item else None,
+                         {"ItemCode": unit if unit == CODE else "ITEMA01-EX", "BarCode": unit} if unit else None)
+                code, out = self.main("run", "--write", book=book)
+                self.assertEqual((code, out["problems"], self.sessions), (2, ["item_code_in_use"], 0))
+
+    def test_only_one_run_at_a_time(self):
+        with ap.run_lock(self.tmp / "state"):
+            code, out = self.main("run", "--write", book=(book := Book()))
+        self.assertEqual((code, out, self.sessions, book.texts), (4, {"ok": False, "error": "probe_already_running"}, 0, []))
+
+    def test_the_write_switch_and_the_posters_rights_list_are_refused_where_they_mean_nothing(self):
+        code, out = self.main("members", "--write")
+        self.assertEqual((code, out["error"], self.sessions), (1, "write_not_for_this_command", 0))
+        code, out = self.main("run", raw=support.settings(self.tmp, ac2={"expected_rights": ["STK_ITEM_NEW"]}))
+        self.assertEqual((code, out["error"]), (1, "settings_ac2_keys_invalid"))
+
+    def test_cleanup_needs_the_rights_and_the_dll_hashes_before_it_writes(self):
+        for name, rights, pins in (("right", ("STK_ITEM_NEW",), support.PINS), ("hashes", support.RIGHTS, {})):
+            with self.subTest(name=name):
+                book = Book(rights=rights)
+                book.put({**support.DEFAULTS, "ItemCode": CODE}, None)
+                code, out = self.main("cleanup", "--write", book=book, raw=support.settings(self.tmp, ac2={"assembly_pins": pins}))
+                self.assertEqual((code, out["result"], self.sessions, book.codes()), (2, "refused", 0, [CODE]))
+
     def test_a_stop_file_ends_every_command_before_any_read(self):
         (self.tmp / "state").mkdir()
         (self.tmp / "state" / "STOP").write_text("", encoding="ascii")
@@ -248,7 +279,10 @@ class RunTests(ProbeCase):
         self.assertEqual(facts["fields"]["UDF_UOM_AutoSync"], {"outcome": "proved", "set": "property:UDF_UOM_AutoSync"})
         self.assertEqual((set(facts["fields"]), facts["not_proved"]), (set(ip.FIELDS), []))
         self.assertEqual(facts["duplicate"], {"outcome": "refused", "refusal": DUPLICATE})
-        self.assertEqual(facts["required_fields"]["accepted_with"], ["ItemCode", "Description", "ItemGroup"])
+        required = facts["required_fields"]
+        self.assertEqual((required["outcome"], required["saved"], required["accepted_with"]), ("accepted", True, ["ItemCode", "Description", "ItemGroup"]))
+        # rate 1 is what every base unit has, so its setter is never called proved
+        self.assertEqual([n for n, f in facts["fields"].items() if f["outcome"] != "proved"], ["Rate"])
         self.assertEqual([t["saved"] for t in facts["required_fields"]["tries"]], [False, False, True])
         self.assertEqual(facts["defaults"]["CostingMethod"], "1")
         # create, the same code again, delete; then the required-field tries on the same code, and delete again
@@ -264,9 +298,11 @@ class RunTests(ProbeCase):
         fields = out["facts"]["fields"]
         self.assertEqual(fields["BarCode"], {"outcome": "not_set", "set": "no_member"})
         self.assertEqual(fields["UDF_StockSize"]["outcome"], "not_set")
-        # AutoCount's own default held the value: enough for the base unit's rate, no proof for the others
-        self.assertEqual((fields["Rate"]["outcome"], fields["StockControl"]["outcome"]), ("default", "default"))
+        # AutoCount's own default holds the rate, which is enough for a base unit; StockControl's default is another value
+        self.assertEqual((fields["Rate"]["outcome"], fields["StockControl"]["outcome"]), ("default", "not_set"))
         self.assertEqual((code, out["ok"], out["facts"]["not_proved"]), (2, False, ["StockControl", "UDF_StockSize", "BarCode"]))
+        # a field the first save never took is not a change made by the second
+        self.assertEqual(out["facts"]["duplicate"]["outcome"], "refused")
         self.assertEqual(book.codes(), [])
 
     def test_a_value_that_reads_back_different_is_not_proved(self):
@@ -278,6 +314,24 @@ class RunTests(ProbeCase):
         _code, out = self.main("run", "--write", book=book, bridge=FakeBridge(book, create=cut))
         self.assertEqual(out["facts"]["not_proved"], ["Desc2", "Price"])
         self.assertEqual(out["facts"]["fields"]["Price"]["outcome"], "reads_back_different")
+
+    def test_a_setter_that_does_nothing_is_never_proved_by_autocounts_default(self):
+        def create(lose):
+            def answer(bridge, payload):
+                kept = {n for n in payload["fields"] if n != lose}
+                bridge._save(payload["fields"], only=kept)
+                return {"saved": True, "fields": {n: {"set": "property:" + n} for n in payload["fields"]}, "refusal": None}
+            return answer
+
+        # a new item starts with StockControl T, so the probe sets the other value
+        book = Book()
+        code, out = self.main("run", "--write", book=book, bridge=FakeBridge(book, create=create("StockControl")))
+        self.assertEqual((code, out["facts"]["fields"]["StockControl"]["outcome"]), (2, "reads_back_different"))
+        # what an unknown default is, the item saved with the needed fields only shows
+        book = Book()
+        bridge = FakeBridge(book, create=create("UDF_UOM_AutoSync"), unit_defaults={"UDF_AutoSync": "T"})
+        code, out = self.main("run", "--write", book=book, bridge=bridge)
+        self.assertEqual((code, out["facts"]["fields"]["UDF_UOM_AutoSync"]["outcome"], out["facts"]["not_proved"]), (2, "default", ["UDF_UOM_AutoSync"]))
 
     def test_a_refused_create_says_why_and_tries_nothing_more(self):
         refusal = {"code": "ac2_refused_no_access_right", "exception_type": "AutoCount.AccessRightException", "call": "ItemDataAccess.SaveData", "hints": "access_right"}
@@ -300,13 +354,135 @@ class RunTests(ProbeCase):
                 code, out = self.main("run", "--write", book=book, bridge=FakeBridge(book, duplicate=answer))
                 self.assertEqual((code, out["ok"], out["facts"]["duplicate"]["outcome"], out["item_left"]), (2, False, outcome, "none"))
 
+    def test_the_second_save_repeats_the_item_code_only(self):
+        bridge = FakeBridge(book := Book())
+        self.main("run", "--write", book=book, bridge=bridge)
+        first, second = (payload["fields"] for operation, payload in bridge.calls if operation in ("create", "duplicate"))
+        self.assertEqual(first["ItemCode"], second["ItemCode"])
+        self.assertNotEqual(first["BarCode"], second["BarCode"])
+
+    def test_a_second_save_is_refused_only_when_the_answer_is_about_a_duplicate_and_the_book_is_unchanged(self):
+        def refuse(change=None, refusal=DUPLICATE):
+            def answer(bridge, payload):
+                if change:
+                    change(bridge, payload["fields"])
+                return {"saved": False, "fields": {}, "refusal": refusal}
+            return answer
+
+        def new_barcode(bridge, fields):
+            bridge.book.conn.execute("UPDATE ItemUOM SET BarCode = ?", (fields["BarCode"],))
+
+        def new_class(bridge, _fields):
+            bridge.book.conn.execute("UPDATE Item SET ItemClass = 'OTHER-EX'")
+
+        def second_row(bridge, fields):
+            bridge.book.put({**support.DEFAULTS, "ItemCode": fields["ItemCode"]}, None)
+
+        right = {"code": "ac2_refused_no_access_right", "exception_type": "AutoCount.AccessRightException", "call": "ItemDataAccess.SaveData", "hints": "access_right"}
+        cases = {"refused_but_changed": (refuse(lambda b, fields: b._save(fields)), refuse(new_barcode), refuse(new_class)), "second_item": (refuse(second_row),),
+                 "refused_unclear": (refuse(refusal=right), refuse(refusal=None))}
+        for outcome, answers in cases.items():
+            for answer in answers:
+                with self.subTest(outcome=outcome):
+                    book = Book()
+                    code, out = self.main("run", "--write", book=book, bridge=FakeBridge(book, duplicate=answer))
+                    self.assertEqual((code, out["ok"], out["facts"]["duplicate"]["outcome"], book.codes()), (2, False, outcome, []))
+
+    def test_the_needed_fields_are_an_answer_only_when_sql_agrees(self):
+        no = {"code": "ac2_refused_other", "exception_type": "AutoCount.AppException", "call": "ItemDataAccess.SaveData", "hints": "none"}
+
+        def tries(payload, saved_at=None):
+            return {"tries": [{"fields": n, "saved": i == saved_at, "refusal": None if i == saved_at else no} for i, n in enumerate(payload["tries"])
+                              if saved_at is None or i <= saved_at]}
+
+        def says_refused_but_saved(bridge, payload):
+            bridge._save(payload["fields"], only=payload["tries"][-1])
+            return tries(payload)
+
+        def saves_without_the_description(bridge, payload):
+            bridge._save(payload["fields"], only=("ItemCode",))
+            return tries(payload, 1)
+
+        def dies_after_the_save(bridge, payload):
+            bridge._save(payload["fields"], only=("ItemCode",))
+            return {"error": "bridge_no_answer", "stage": "bridge_timeout"}
+
+        cases = {
+            "the bridge died": (lambda _b, _p: {"error": "bridge_no_answer", "stage": "bridge_timeout"}, "no_answer", False, "none"),
+            "it died after a save": (dies_after_the_save, "no_answer", True, "none"),
+            "every try refused": (lambda _b, p: tries(p), "all_tries_refused", False, "none"),
+            "says saved, no item": (lambda _b, p: tries(p, 0), "answer_and_book_differ", False, "unknown"),
+            "says refused, item there": (says_refused_but_saved, "answer_and_book_differ", True, "none"),
+            "accepted, but a field did not stay": (saves_without_the_description, "answer_and_book_differ", True, "none"),
+            "two saves in one answer": (lambda _b, p: {"tries": [{"fields": n, "saved": True, "refusal": None} for n in p["tries"][:2]]}, "answer_incomplete", False, "unknown"),
+            "an answer without tries": (lambda _b, _p: {}, "answer_incomplete", False, "none"),
+            "an answer about other fields": (lambda _b, p: {"tries": list(reversed(tries(p)["tries"]))}, "answer_incomplete", False, "none"),
+        }
+        for name, (answer, outcome, saved, left) in cases.items():
+            with self.subTest(name=name):
+                book = Book()
+                code, out = self.main("run", "--write", book=book, bridge=FakeBridge(book, required=answer))
+                required = out["facts"]["required_fields"]
+                self.assertEqual((code, out["ok"], required["outcome"], required["saved"], out["item_left"]), (2, False, outcome, saved, left))
+                self.assertNotIn("accepted_with", required)
+                self.assertEqual(book.codes(), [])
+
+    def test_a_save_or_delete_the_book_does_not_show_is_never_a_clean_answer(self):
+        book = Book()
+        saved = {"saved": True, "fields": {}, "refusal": None}
+        code, out = self.main("run", "--write", book=book, bridge=FakeBridge(book, create=lambda _b, _p: saved))
+        self.assertEqual((code, out["facts"]["create"], out["item_left"]), (2, {"saved": False, "error": "answer_and_book_differ"}, "unknown"))
+        book = Book()
+        code, out = self.main("run", "--write", book=book, bridge=FakeBridge(book, delete=lambda _b, _p: {"done": True, "refusal": None}))
+        self.assertEqual((code, out["facts"]["cleanup"]["delete"], out["item_left"]), (2, {"done": False, "error": "answer_and_book_differ"}, "inactive"))
+
+        def deletes_but_refuses(bridge, payload):
+            bridge.book.drop_item(payload["item_code"])
+            return {"done": False, "refusal": IN_USE}
+
+        book = Book()
+        code, out = self.main("run", "--write", book=book, bridge=FakeBridge(book, delete=deletes_but_refuses))
+        self.assertEqual((code, out["facts"]["cleanup"]["delete"]["error"], out["item_left"]), (2, "answer_and_book_differ", "none"))
+
+    def test_an_item_left_by_the_needed_fields_step_is_not_a_clean_run(self):
+        def once(bridge, payload):
+            if [c[0] for c in bridge.calls].count("delete") > 1:
+                return {"done": False, "refusal": IN_USE}
+            bridge.book.drop_item(payload["item_code"])
+            return {"done": True, "refusal": None}
+
+        book = Book()
+        code, out = self.main("run", "--write", book=book, bridge=FakeBridge(book, delete=once))
+        self.assertEqual((code, out["ok"], out["facts"]["required_fields"]["outcome"], out["item_left"]), (2, False, "accepted", "inactive"))
+
+    def test_a_refused_login_has_one_name(self):
+        book = Book()
+        answer = {"error": ap.LOGIN_FAILED_CODE, "step": ap.LOGIN_STEP}
+        code, out = self.main("run", "--write", book=book, bridge=FakeBridge(book, create=lambda _b, _p: answer))
+        self.assertEqual((code, out["facts"]["create"]["error"], out["item_left"]), (2, "ac2_login_refused", "none"))
+
+    def test_a_unit_row_that_stays_is_named_by_the_run_and_by_cleanup(self):
+        def item_only(bridge, payload):
+            bridge.book.conn.execute("DELETE FROM Item WHERE ItemCode = ?", (payload["item_code"],))
+            return {"done": True, "refusal": None}
+
+        book = Book()
+        for other in ("ITEMA01-EX", "XBPROBE-REAL"):
+            book.put(None, {"ItemCode": other})
+        code, out = self.main("run", "--write", book=book, bridge=FakeBridge(book, delete=item_only))
+        self.assertEqual((code, out["ok"], out["item_left"]), (2, False, "unit_row"))
+        for args in (("cleanup",), ("cleanup", "--write")):
+            code, out = self.main(*args, book=book)
+            self.assertEqual((code, out["ok"], out["unit_rows"]), (2, False, [CODE]))
+
     def test_when_delete_is_refused_the_item_is_made_inactive_and_no_second_one_is_made(self):
         bridge = FakeBridge(book := Book(), delete=IN_USE)
         code, out = self.main("run", "--write", book=book, bridge=bridge)
         self.assertEqual([c[0] for c in bridge.calls], ["create", "duplicate", "delete", "inactivate"])
-        self.assertEqual((code, out["ok"], out["item_left"], book.codes()), (0, True, "inactive", [CODE]))
+        self.assertEqual((code, out["ok"], out["item_left"], book.codes()), (2, False, "inactive", [CODE]))
         self.assertEqual(out["facts"]["cleanup"], {"delete": {"done": False, "refusal": IN_USE}, "inactivate": {"done": True}})
         self.assertEqual(out["facts"]["required_fields"], {"outcome": "not_tried", "reason": "item_not_deleted"})
+        self.assertEqual(out["facts"]["fields"]["Rate"]["outcome"], "default")
 
     def test_an_item_that_could_not_be_cleaned_is_named_for_cleanup(self):
         bridge = FakeBridge(book := Book(), delete=IN_USE, inactivate=IN_USE)
@@ -361,6 +537,7 @@ class RunTests(ProbeCase):
         self.assertEqual((code, out["mode"], out["items"], self.sessions), (0, "dry_run", ["XBPROBE-20270109090000"], 0))
         code, out = self.main("cleanup", "--write", book=book)
         self.assertEqual((code, out["ok"], out["left"]), (0, True, {"XBPROBE-20270109090000": "none"}))
+        self.assertEqual(out["unit_rows"], [])
         self.assertEqual(book.codes(), ["ITEMA01-EX", "XBPROBE-REAL"])
 
     def test_only_codes_and_names_leave_a_bridge_answer(self):
@@ -368,6 +545,16 @@ class RunTests(ProbeCase):
         self.assertEqual(ip.clean_refusal(noisy), {"code": "bridge_failed", "call": "ItemDataAccess.SaveData"})
         self.assertEqual(ip.clean_refusal(DUPLICATE), DUPLICATE)
         self.assertIsNone(ip.clean_refusal(None))
+
+        def create(bridge, payload):
+            bridge._save(payload["fields"])
+            return {"saved": True, "fields": {n: {"set": "C:\\Users\\someone"} for n in payload["fields"]}, "refusal": None}
+
+        book = Book()
+        with mock.patch.dict(support.DEFAULTS, SalesUOM="vendor text"):
+            _code, out = self.main("run", "--write", book=book, bridge=FakeBridge(book, create=create))
+        self.assertEqual((out["facts"]["fields"]["Desc2"]["set"], out["facts"]["defaults"]["SalesUOM"]), ("unknown", "other"))
+        self.assertNotIn("someone", self.text)
 
     def test_the_bridge_and_the_engine_know_the_same_hint_names(self):
         block = BRIDGE_SOURCE.split("$script:XbApRefusalHints = [ordered]@{", 1)[1].split("\n}", 1)[0]

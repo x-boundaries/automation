@@ -3,7 +3,7 @@
 Creates ONE obviously fake stock item through AutoCount's own API and reports, as codes and field names, what
 AutoCount does not document: which members take each product-sheet column (S to AJ) and the barcode, what a
 second save of the same item code answers, which fields a new item needs, and whether an unused item can be
-deleted. The runbook is docs/autocount2-automation/item_create_runbook.md.
+deleted. Exit 0 means every one of these has an answer that SQL confirms. The runbook is docs/autocount2-automation/item_create_runbook.md.
 
 Commands (run by hand on the AutoCount server):
   check-config   read the settings; nothing else
@@ -82,7 +82,7 @@ FIELDS: dict[str, Field] = {
     "BarCode": Field(None, "ItemUOM", "BarCode"),
 }
 NUMBER_FIELDS = ("Rate", "Price", "Cost")
-# A new item's base unit always has rate 1, so AutoCount's own value is enough for this one.
+# A new item's base unit always has rate 1, so AutoCount's own value is enough for this one (and never a proof).
 DEFAULT_IS_ENOUGH = ("Rate",)
 MASTERS = ("ItemGroup", "ItemType", "ItemBrand", "ItemCategory", "ItemClass")
 # What a new item gets in columns the sheet does not carry: flags and short codes only.
@@ -164,20 +164,26 @@ class ItemReader(ap.SqlReader):
         "item": "SELECT %s FROM Item WHERE ItemCode = ?" % ", ".join(_columns("Item")),
         "units": "SELECT %s FROM ItemUOM WHERE ItemCode = ?" % ", ".join(_columns("ItemUOM")),
         "in_use": ("SELECT (SELECT COUNT(*) FROM Item WHERE ItemCode = ?) + (SELECT COUNT(*) FROM ItemUOM WHERE ItemCode = ?) "
-                   "+ (SELECT COUNT(*) FROM ItemUOM WHERE BarCode = ?) AS n"),
+                   "+ (SELECT COUNT(*) FROM ItemUOM WHERE BarCode IN (?, ?)) AS n"),
         "probe_items": "SELECT ItemCode AS code, IsActive AS active FROM Item WHERE ItemCode LIKE 'XBPROBE-%' ORDER BY ItemCode",
+        "unit_rows": ("SELECT DISTINCT ItemCode AS code FROM ItemUOM WHERE ItemCode LIKE 'XBPROBE-%' AND ItemCode NOT IN (SELECT ItemCode FROM Item) "
+                      "ORDER BY ItemCode"),
         **{"master_" + t: f"SELECT MIN({t}) AS code FROM {t} WHERE {t} <> ''" for t in MASTERS},
     }
 
     def item(self, code: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         return self._rows("item", code), self._rows("units", code)
 
-    def in_use(self, code: str, barcode: str) -> bool:
-        return int(self._rows("in_use", code, code, barcode)[0]["n"]) > 0
+    def in_use(self, code: str, barcodes: tuple[str, str]) -> bool:
+        return int(self._rows("in_use", code, code, *barcodes)[0]["n"]) > 0
 
     def probe_items(self) -> dict[str, bool]:
         """The probe's own items in the book: code -> still active."""
         return {str(r["code"]): _flag(r["active"]) != "F" for r in self._rows("probe_items") if ITEM_CODE_RE.match(str(r["code"]))}
+
+    def unit_rows(self) -> list[str]:
+        """The probe's own codes that have a unit row but no item any more."""
+        return [str(r["code"]) for r in self._rows("unit_rows") if ITEM_CODE_RE.match(str(r["code"]))]
 
     def masters(self) -> dict[str, str]:
         """One existing code of each master table (AutoCount takes no others). Used, never shown."""
@@ -237,6 +243,11 @@ def _matches(name: str, found: Any, wanted: str) -> bool:
         except InvalidOperation:
             return False
     return str(found).strip() == wanted
+
+
+def _cell(name: str, item: Mapping[str, Any], unit: Mapping[str, Any]) -> Any:
+    spec = FIELDS[name]
+    return (item if spec.table == "Item" else unit).get(spec.column)
 
 
 class Report:
@@ -306,7 +317,7 @@ class ItemProbe:
         masters = self.reader.masters()
         problems += ["master_code_missing:" + t for t in MASTERS if t not in masters]
         fields = self.fake_fields(code, masters)
-        if self.reader.in_use(code, fields["BarCode"]):
+        if self.reader.in_use(code, (fields["BarCode"], self.fake_fields(code, masters, second=True)["BarCode"])):
             problems.append("item_code_in_use")
         if problems or not write:
             report.save(result="refused" if write else "dry_run", ok=not problems, problems=problems, would_set=list(FIELDS), item_left="none")
@@ -318,8 +329,10 @@ class ItemProbe:
             report.save(result="stopped")
             return ap.EXIT_STOPPED, report.value
         facts = report.value["facts"]
+        # Every question has its answer, the call and SQL agree on it, and nothing is left behind.
         ok = (facts["create"] == {"saved": True} and not facts["not_proved"] and facts["duplicate"]["outcome"] == "refused"
-              and report.value["item_left"] in ("none", "inactive"))
+              and facts["cleanup"]["delete"] == {"done": True} and facts["required_fields"]["outcome"] == "accepted"
+              and report.value["item_left"] == "none")
         report.save(result="done", ok=ok)
         return (ap.EXIT_OK if ok else ap.EXIT_ATTENTION), report.value
 
@@ -327,9 +340,11 @@ class ItemProbe:
         report = Report(self.settings, "write" if write else "dry_run", self.clock().astimezone(SGT), "item_cleanup")
         problems = self._login_problems()
         items = self.reader.probe_items()
+        unit_rows = self.reader.unit_rows()  # shown, never touched: no AutoCount call removes a unit row without its item
         if not write or problems:
-            report.save(result="refused" if write else "dry_run", ok=not problems, problems=problems, items=list(items))
-            return (ap.EXIT_ATTENTION if problems else ap.EXIT_OK), report.value
+            ok = not problems and not unit_rows
+            report.save(result="refused" if write else "dry_run", ok=ok, problems=problems, items=list(items), unit_rows=unit_rows)
+            return (ap.EXIT_OK if ok else ap.EXIT_ATTENTION), report.value
         left: dict[str, str] = {}
         detail: dict[str, Any] = {}
         try:
@@ -340,19 +355,22 @@ class ItemProbe:
         except Stopped:
             report.save(result="stopped", left=left, cleanup=detail)
             return ap.EXIT_STOPPED, report.value
-        ok = all(state in ("none", "inactive") for state in left.values())
-        report.save(result="done", ok=ok, left=left, cleanup=detail)
+        unit_rows = self.reader.unit_rows()
+        ok = all(state in ("none", "inactive") for state in left.values()) and not unit_rows
+        report.save(result="done", ok=ok, left=left, unit_rows=unit_rows, cleanup=detail)
         return (ap.EXIT_OK if ok else ap.EXIT_ATTENTION), report.value
 
     # steps --------------------------------------------------------------
 
     @staticmethod
     def fake_fields(code: str, masters: Mapping[str, str], second: bool = False) -> dict[str, str]:
+        # The second save has its own barcode, so that a refusal can only be about the item code.
+        # StockControl is F because a new item starts with T, which would read back even if the setter did nothing.
         values = {
             "ItemCode": code, "Description": FAKE_NAME + (" SECOND SAVE" if second else ""), "Desc2": "Made by the item probe, safe to delete",
-            **{t: masters.get(t, "") for t in MASTERS}, "LeadTime": "PROBE", "StockControl": "T", "UOM": "PCS", "Rate": "1", "Price": "12.34",
+            **{t: masters.get(t, "") for t in MASTERS}, "LeadTime": "PROBE", "StockControl": "F", "UOM": "PCS", "Rate": "1", "Price": "12.34",
             "Cost": "5.67", "UDF_StockColour": "ProbeColour", "UDF_StockSize": "ProbeSize", "UDF_StockGender": "ProbeGender", "UDF_UOM_AutoSync": "T",
-            "BarCode": "XBPBAR-" + code[-14:],
+            "BarCode": "XBPBAR-" + code[-14:] + ("-2" if second else ""),
         }
         return {name: values[name] for name in FIELDS}
 
@@ -364,7 +382,7 @@ class ItemProbe:
         items, units = self.reader.item(code)
         facts["create"] = self._saved(answer, bool(items))
         if not items:
-            report.save(item_left="unit_row" if units else "none")
+            report.save(item_left=self._gone(answer, units))
             return
         report.save(item_left="active")
         self._read_back(facts, answer.get("fields"), items[0], units, fields)
@@ -373,7 +391,7 @@ class ItemProbe:
         if facts["create"] == {"saved": True}:
             second = self.fake_fields(code, {t: fields[t] for t in MASTERS}, second=True)
             answer = self._call("duplicate", {"item_code": code, "fields": second})
-            facts["duplicate"] = self._duplicate(answer, code)
+            facts["duplicate"] = self._duplicate(answer, code, (items, units))
             report.save()
 
         facts["cleanup"], left = self._clean(code)
@@ -386,10 +404,12 @@ class ItemProbe:
             # The same code again, and only now that the first item is gone: never two fake items.
             report.save(item_left="unknown")
             answer = self._call("required", {"item_code": code, "fields": fields, "tries": [list(t) for t in REQUIRED_TRIES]})
-            facts["required_fields"] = self._required(answer)
             items, units = self.reader.item(code)
-            left = "active" if items else "unit_row" if units else "none"
+            facts["required_fields"] = self._required(answer, items[0] if items else None, units[0] if units else {}, fields)
+            left = "active" if items else self._gone(facts["required_fields"]["tries"][-1:], units)
             report.save(item_left=left)
+            if facts["required_fields"]["outcome"] == "accepted":
+                self._drop_defaults(facts, items[0], units[0] if units else {}, fields)
             if items:
                 facts["cleanup_after_required"], left = self._clean(code)
         report.save(item_left=left)
@@ -413,26 +433,50 @@ class ItemProbe:
         unit = units[0] if len(units) == 1 else {}
         routes = routes if isinstance(routes, Mapping) else {}
         proved: dict[str, Any] = {}
-        for name, spec in FIELDS.items():
+        for name in FIELDS:
             route = routes.get(name) if isinstance(routes.get(name), Mapping) else {}
             how = route.get("set") if isinstance(route.get("set"), str) and SET_RE.match(route["set"]) else "unknown"
-            same = _matches(name, (item if spec.table == "Item" else unit).get(spec.column), fields[name])
+            same = _matches(name, _cell(name, item, unit), fields[name])
             was_set = how.startswith(("property:", "udf:"))
-            outcome = ("proved" if same else "reads_back_different") if was_set else ("default" if same else "not_set")
+            if same:
+                outcome = "proved" if was_set and name not in DEFAULT_IS_ENOUGH else "default"
+            else:
+                outcome = "reads_back_different" if was_set else "not_set"
             proved[name] = {"outcome": outcome, "set": how}
             refusal = clean_refusal(route.get("refusal"))
             if refusal:
                 proved[name]["refusal"] = refusal
         facts["fields"] = proved
-        facts["not_proved"] = [n for n, p in proved.items() if p["outcome"] != "proved" and not (p["outcome"] == "default" and n in DEFAULT_IS_ENOUGH)]
+        facts["not_proved"] = ItemProbe._not_proved(proved)
         facts["unit_rows"] = len(units)
         facts["defaults"] = {c: (_flag(item[c]) if re.fullmatch(r"[A-Za-z0-9]{0,8}", _flag(item[c])) else "other") for c in DEFAULT_COLUMNS}
 
-    def _duplicate(self, answer: Mapping[str, Any], code: str) -> dict[str, Any]:
-        items, _units = self.reader.item(code)
+    @staticmethod
+    def _not_proved(proved: Mapping[str, Mapping[str, Any]]) -> list[str]:
+        return [n for n, p in proved.items() if p["outcome"] != "proved" and not (p["outcome"] == "default" and n in DEFAULT_IS_ENOUGH)]
+
+    @staticmethod
+    def _drop_defaults(facts: dict[str, Any], item: Mapping[str, Any], unit: Mapping[str, Any], fields: Mapping[str, str]) -> None:
+        """The item saved with the needed fields only shows AutoCount's own values. A field it already has right
+        there was not proved by reading back right in the first item."""
+
+        for name, proof in facts["fields"].items():
+            if name not in facts["required_fields"]["accepted_with"] and proof["outcome"] == "proved" and _matches(name, _cell(name, item, unit), fields[name]):
+                proof["outcome"] = "default"
+        facts["not_proved"] = ItemProbe._not_proved(facts["fields"])
+
+    @staticmethod
+    def _gone(answer: Any, units: list[dict[str, Any]]) -> str:
+        """What is left when SQL finds no item: "unknown" when the bridge says it saved one all the same."""
+
+        said_saved = any(a.get("saved") is True for a in (answer if isinstance(answer, list) else [answer]))
+        return "unit_row" if units else "unknown" if said_saved else "none"
+
+    def _duplicate(self, answer: Mapping[str, Any], code: str, before: tuple[list[dict[str, Any]], list[dict[str, Any]]]) -> dict[str, Any]:
+        items, units = self.reader.item(code)
         if "error" in answer:
             return {"outcome": "no_answer", **answer}
-        changed = not items or str(items[0]["Description"]).strip() != FAKE_NAME
+        changed = (items, units) != before
         if len(items) > 1:
             outcome = "second_item"
         elif answer.get("saved") is True:
@@ -440,20 +484,33 @@ class ItemProbe:
         else:
             outcome = "refused_but_changed" if changed else "refused"
         refusal = clean_refusal(answer.get("refusal"))
+        about_the_code = refusal and (refusal["code"] == "ac2_refused_duplicate" or "duplicate" in refusal.get("hints", "").split(","))
+        if outcome == "refused" and not about_the_code:
+            outcome = "refused_unclear"
         return {"outcome": outcome, **({"refusal": refusal} if refusal else {})}
 
     @staticmethod
-    def _required(answer: Mapping[str, Any]) -> dict[str, Any]:
+    def _required(answer: Mapping[str, Any], item: Mapping[str, Any] | None, unit: Mapping[str, Any], fields: Mapping[str, str]) -> dict[str, Any]:
+        """What the tries answered, with SQL deciding whether an item was saved and what it holds."""
+
+        saved = item is not None
         if "error" in answer:
-            return {"outcome": "no_answer", **answer}
-        tries = []
+            return {"outcome": "no_answer", "saved": saved, "tries": [], **answer}
+        tries, asked = [], True
         for wanted, got in zip(REQUIRED_TRIES, answer.get("tries") or []):
             refusal = clean_refusal(got.get("refusal"))
+            asked = asked and list(got.get("fields") or ()) == list(wanted)
             tries.append({"fields": list(wanted), "saved": got.get("saved") is True, **({"refusal": refusal} if refusal else {})})
-        accepted = next((t["fields"] for t in tries if t["saved"]), None)
+        out: dict[str, Any] = {"saved": saved, "tries": tries}
+        # The tries stop at the first save, so only the last one can have saved, and without a save all were made.
+        accepted = tries[-1]["fields"] if tries and tries[-1]["saved"] else None
+        if not asked or any(t["saved"] for t in tries[:-1]) or (accepted is None and len(tries) != len(REQUIRED_TRIES)):
+            return {"outcome": "answer_incomplete", **out}
+        if (accepted is not None) != saved or not all(_matches(n, _cell(n, item or {}, unit), fields[n]) for n in accepted or ()):
+            return {"outcome": "answer_and_book_differ", **out}
         if accepted is None:
-            return {"outcome": "all_tries_refused", "tries": tries}
-        return {"outcome": "accepted", "accepted_with": accepted, "tries": tries}
+            return {"outcome": "all_tries_refused", **out}
+        return {"outcome": "accepted", "accepted_with": accepted, **out}
 
     def _clean(self, code: str) -> tuple[dict[str, Any], str]:
         """Delete the fake item, else make it inactive. SQL says which it is now."""
@@ -466,6 +523,8 @@ class ItemProbe:
             done[operation] = {"done": not active if operation == "inactivate" else not items}
             if "error" in answer:
                 done[operation].update(answer)
+            elif (answer.get("done") is True) != done[operation]["done"]:
+                done[operation]["error"] = "answer_and_book_differ"
             refusal = clean_refusal(answer.get("refusal"))
             if refusal:
                 done[operation]["refusal"] = refusal

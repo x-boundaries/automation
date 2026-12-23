@@ -209,8 +209,23 @@ function New-XbItemAccess {
     return @{ Access = $access; Calls = $calls }
 }
 
+function Save-XbItemEntity {
+    # The only call to SaveData: the item must hold the fake code at that
+    # moment, whatever its setters did. Then the claim (once per process).
+    param([Parameter(Mandatory)]$Item, [Parameter(Mandatory)]$Entity, [Parameter(Mandatory)][string]$Code, [Parameter(Mandatory)][string]$ClaimPath)
+    $access = $Item.Access
+    $save = $Item.Calls.SaveData
+    $property = Get-XbItemProperty -Type $Entity.GetType() -Name "ItemCode"
+    if ($null -eq $property -or -not (Test-XbApOrdinal ([string]$property.GetValue($Entity, $null)).Trim() $Code)) { throw "item_not_ours" }
+    if (-not $script:XbItemClaimed) { New-XbApClaim -ClaimPath $ClaimPath; $script:XbItemClaimed = $true }
+    Write-XbApStep -Name "ItemDataAccess.SaveData"
+    try { [void]$save.Invoke($access, [object[]]@($Entity)) }
+    catch { return (Get-XbItemRefusal -Exception $_.Exception -CallName "ItemDataAccess.SaveData") }
+    return $null
+}
+
 function Save-XbItem {
-    # NewItem, the named fields, the claim (once per process), SaveData.
+    # NewItem, the named fields, SaveData.
     param([Parameter(Mandatory)]$Item, [Parameter(Mandatory)]$Fields, [Parameter(Mandatory)][string[]]$Names, [Parameter(Mandatory)][string]$ClaimPath)
     $access = $Item.Access
     $calls = $Item.Calls
@@ -224,14 +239,9 @@ function Save-XbItem {
         $target = $(if ($script:XbItemFields[$name].Level -ceq "unit") { $unit } else { $entity })
         $set[$name] = Set-XbItemField -Target $target -Name $name -Value ([string]$Fields.$name)
     }
-    # Without its fake code the item must never be saved.
-    if ($set["ItemCode"].set -ceq "refused") { return [ordered]@{ saved = $false; fields = $set; refusal = $set["ItemCode"].refusal } }
-    if ($set["ItemCode"].set -cnotlike "property:*") { throw "sdk_surface_item_code_unknown" }
-    if (-not $script:XbItemClaimed) { New-XbApClaim -ClaimPath $ClaimPath; $script:XbItemClaimed = $true }
-    Write-XbApStep -Name "ItemDataAccess.SaveData"
-    try { [void]$calls.SaveData.Invoke($access, [object[]]@($entity)) }
-    catch { return [ordered]@{ saved = $false; fields = $set; refusal = (Get-XbItemRefusal -Exception $_.Exception -CallName "ItemDataAccess.SaveData") } }
-    return [ordered]@{ saved = $true; fields = $set; refusal = $null }
+    # A refused code setter is AutoCount's answer; the item is not saved without its code.
+    $refusal = $(if ($set["ItemCode"].set -ceq "refused") { $set["ItemCode"].refusal } else { Save-XbItemEntity -Item $Item -Entity $entity -Code ([string]$Fields.ItemCode) -ClaimPath $ClaimPath })
+    return [ordered]@{ saved = ($null -eq $refusal); fields = $set; refusal = $refusal }
 }
 
 function Invoke-XbItemRequired {
@@ -265,18 +275,12 @@ function Invoke-XbItemInactivate {
     $edit = [Enum]::Parse($calls.LoadItem.GetParameters()[1].ParameterType, "Edit")
     $entity = Invoke-XbApVendor -Stage "before_save" -CallName "ItemDataAccess.LoadItem" -VendorBlock { $calls.LoadItem.Invoke($access, [object[]]@($Code, $edit)) }
     if ($null -eq $entity) { throw "item_not_found" }
-    $codeProperty = Get-XbItemProperty -Type $entity.GetType() -Name "ItemCode"
-    if ($null -eq $codeProperty -or -not (Test-XbApOrdinal ([string]$codeProperty.GetValue($entity, $null)).Trim() $Code)) { throw "item_not_ours" }
     $active = Get-XbItemProperty -Type $entity.GetType() -Name "IsActive"
     if ($null -eq $active -or $null -eq $active.GetSetMethod()) { throw "sdk_surface_active_unknown" }
-    New-XbApClaim -ClaimPath $ClaimPath
-    Write-XbApStep -Name "ItemDataAccess.SaveData"
-    try {
-        $active.SetValue($entity, (ConvertTo-XbItemValue -Type $active.PropertyType -Value "F"), $null)
-        [void]$calls.SaveData.Invoke($access, [object[]]@($entity))
-    }
-    catch { return [ordered]@{ done = $false; refusal = (Get-XbItemRefusal -Exception $_.Exception -CallName "ItemDataAccess.SaveData") } }
-    return [ordered]@{ done = $true; refusal = $null }
+    try { $active.SetValue($entity, (ConvertTo-XbItemValue -Type $active.PropertyType -Value "F"), $null) }
+    catch { return [ordered]@{ done = $false; refusal = (Get-XbItemRefusal -Exception $_.Exception -CallName "Item.IsActive") } }
+    $refusal = Save-XbItemEntity -Item $Item -Entity $entity -Code $Code -ClaimPath $ClaimPath
+    return [ordered]@{ done = ($null -eq $refusal); refusal = $refusal }
 }
 
 function Assert-XbItemRequest {
