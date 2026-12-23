@@ -1,0 +1,14 @@
+{
+  "_comment": "Example settings for scripts/stock_issues_monthly.py (#197, #292). Copy to a file OUTSIDE the clone, fill in every REPLACE value, then run: python scripts/stock_issues_monthly.py check-settings --config <file>. See docs/stock_issues_monthly.md.",
+  "schema": "xb.stock_issues_monthly.settings.v1",
+  "stock_folder": "REPLACE_WITH_FULL_PATH_TO_THE_AC2_STOCK_BALANCE_FOLDER",
+  "record_dir": "REPLACE_WITH_FULL_PATH_TO_A_PRIVATE_RECORD_FOLDER",
+  "final_attempt_hour": 12,
+  "send": {
+    "enabled": false,
+    "webhook_url": "http://127.0.0.1:5678/webhook/REPLACE_WITH_WEBHOOK_PATH",
+    "auth_header_name": "X-XB-Stock-Issues",
+    "secret_credential_target": "REPLACE_WITH_CREDENTIAL_MANAGER_TARGET",
+    "timeout_seconds": 10
+  }
+}
