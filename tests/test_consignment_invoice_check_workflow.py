@@ -218,7 +218,7 @@ def run_cases(cases: list[dict]) -> list[dict]:
         cases_path = Path(temp) / "cases.json"
         cases_path.write_text(json.dumps(cases), encoding="utf-8")
         done = subprocess.run([node, str(script), str(WORKFLOW), str(SENDER), str(cases_path)], capture_output=True,
-                              text=True, timeout=120, check=False)
+                              encoding="utf-8", timeout=120, check=False)
     if done.returncode != 0:
         raise AssertionError(done.stderr[-2000:])
     return json.loads(done.stdout)
@@ -703,6 +703,40 @@ class PairingTests(unittest.TestCase):
                             invoice_message(subject="RE: " + december, when_ms=when + DAY_MS))
             self.assertEqual(ok(pair(answer))[0]["json"]["problems"], problems, when)
 
+    def test_a_word_in_another_script_makes_the_file_name_unknown(self) -> None:
+        for name in ("Consignor \u4e5d\u6708 sales Oct 2026.xlsx", "Consignor sales Oct 2026 \u4e5d\u6708.xlsx"):  # "September"
+            self.assertEqual(self.report_problems(name), ["REPORT_FILE_NAME_UNKNOWN"], ascii(name))
+
+    def corrected(self, check, days: int, first: dict, **reply) -> dict:
+        """The right file goes out some days after the invoice date, in the same thread, and the supplier replies to it."""
+        hour = DAY_MS // 24
+        right = report_message(message_id="a1b2c3d4e5f60003", when_ms=INVOICE_MS + days * DAY_MS + hour,
+                               attachments=(report_named(f"{SUPPLIER} Sales Report Oct 2026.xlsx"),))
+        return check(answer=thread(first, right, invoice_message(when_ms=INVOICE_MS + days * DAY_MS + 2 * hour)), **reply)
+
+    def test_a_corrected_report_file_gives_the_match(self) -> None:
+        """The runbook's correction of a report file. The invoice keeps its date, which is before the second email."""
+        wrong = report_message(attachments=(report_named("Oct sales.xlsx"),))
+        for check in (checked, list_checked):
+            first = check(answer=thread(wrong, invoice_message()))
+            self.assertEqual(first["json"]["result"], "CANNOT_CHECK")
+            for days in (0, 1, 3):
+                with self.subTest(check=check.__name__, days_after_the_invoice_date=days):
+                    (note,) = ok(decide(self.corrected(check, days, wrong), as_filed(ok(decide(first)))))
+                    self.assertEqual(note["json"]["summary"]["result"], "MATCH", note_text(note))
+                    self.assertIn(f"Sales report: emailed 2026-11-0{5 + days} (first sent 2026-11-03), file ", note_text(note))
+
+    def test_only_a_report_sent_after_the_month_counts_for_the_invoice_date(self) -> None:
+        name = f"{SUPPLIER} Sales Report Oct 2026.xlsx"
+        early = report_message(when_ms=REPORT_MS - 10 * DAY_MS, attachments=(report_named(name),))  # the month was still open
+        no_file = report_message(attachments=())
+        for why, first in (("sent before the month ended", early), ("no report in that email", no_file)):
+            c = self.corrected(checked, 3, first)["json"]
+            self.assertEqual((c["result"], c["reasons"]), ("MISMATCH", ["INVOICE_BEFORE_REPORT"]), why)
+        # Older than every report.
+        c = self.corrected(checked, 3, report_message(), text=invoice_text(date="2 Nov 2026"))["json"]
+        self.assertEqual((c["result"], c["reasons"]), ("MISMATCH", ["INVOICE_BEFORE_REPORT"]))
+
     def test_a_wrong_report_file_is_never_a_match(self) -> None:
         for check in (checked, list_checked):
             for name, when, reason, words in (
@@ -1023,6 +1057,57 @@ class FilingTests(unittest.TestCase):
         for files in ([pdf], [pdf, stored("CHECK", self.key, self.sha, "CANNOT_CHECK")]):
             (note,) = ok(decide(self.match, drive(self.other_match(), *files)))
             self.assertEqual(note["json"]["summary"]["result"], "MISMATCH")
+
+    def test_a_bill_held_for_another_reason_also_names_the_matched_month(self) -> None:
+        other = self.other_match()
+        dearer = [(code, desc, qty, price + (0.02 if i == 0 else 0)) for i, (code, desc, qty, price) in enumerate(LINES)]
+        unread = thread(report_message(attachments=(report_named("report.xlsx"),)), invoice_message())
+        named = "Another invoice of this supplier (INV-0041) was already filed as MATCH for this sales month."
+        for result, check in (("MISMATCH", checked(text=invoice_text(dearer))), ("CANNOT_CHECK", checked(answer=unread)),
+                              ("CANNOT_CHECK", list_checked(answer=unread))):
+            with self.subTest(result):
+                items = ok(decide(check, drive(other)))
+                notice = items[0]["json"]["summary"]["notice"]
+                self.assertEqual(items[0]["json"]["summary"]["result"], result)
+                for text in (note_text(items[-1]), "\n".join(notice["lines"])):
+                    self.assertIn(named, text)
+                    self.assertIn("Next step: Do not key this invoice yet", text)
+                self.assert_notice_limits(notice)
+                # What else is wrong is still named, and without the other MATCH nothing about the month is said.
+                alone = note_text(ok(decide(check))[-1])
+                self.assertNotIn("already filed as MATCH", alone)
+                for reason in [line for line in alone.splitlines() if line.startswith(" - ")]:
+                    self.assertIn(reason, note_text(items[-1]))
+
+    def test_a_bill_without_a_readable_number_may_be_the_matched_one(self) -> None:
+        # Its number is unknown, so it can be the filed invoice itself, sent again as a scan.
+        note = note_text(ok(decide(checked(text=""), drive(self.other_match(number="INV-0042"))))[-1])
+        self.assertIn("An invoice of this supplier (INV-0042) was already filed as MATCH for this sales month.", note)
+        self.assertNotIn("Another invoice", note)
+
+    def test_the_month_warning_survives_a_run_that_stopped_before_its_email(self) -> None:
+        """Both files were stored but no email went out: the next run's email is the first one accounts get."""
+        dearer = [(code, desc, qty, price + (0.02 if i == 0 else 0)) for i, (code, desc, qty, price) in enumerate(LINES)]
+        unread = thread(report_message(attachments=(report_named("report.xlsx"),)), invoice_message())
+        for name, check in (("a MATCH but for the month", self.match), ("MISMATCH", checked(text=invoice_text(dearer))),
+                            ("CANNOT_CHECK", checked(answer=unread))):
+            with self.subTest(name):
+                stopped = ok(decide(check, drive(self.other_match())))
+                answer = as_filed(stopped)
+                answer["json"]["body"]["files"].append(self.other_match())
+                (again,) = ok(decide(check, answer))
+                self.assertIs(again["json"]["store"], False)
+                self.assertEqual(again["json"]["kind"], "CONSIGN_REVIEW")
+                self.assertEqual(again["json"]["trial_result"], stopped[0]["json"]["summary"]["result"])
+                said = stopped[0]["json"]["summary"]["notice"]["lines"]
+                self.assertEqual(again["json"]["lines"][:len(said)], said)
+        # Filed as MISMATCH, and this run cannot check it: the filed note counts, and the month is still named.
+        answer = as_filed(ok(decide(self.match, drive(self.other_match()))))
+        answer["json"]["body"]["files"].append(self.other_match())
+        (again,) = ok(decide(checked(answer=unread), answer))
+        text = "\n".join(again["json"]["lines"])
+        self.assertIn("Read the filed check note before keying it.", text)
+        self.assertIn("(INV-0041) was already filed as MATCH", text)
 
     def test_other_files_do_not_block_the_months_first_match(self) -> None:
         others = {"another month": self.other_match(month="2026-09"), "a refused invoice": self.other_match(result="MISMATCH"),
@@ -1437,6 +1522,16 @@ class PriceListMatchingTests(unittest.TestCase):
         # A smaller set that is wrong by itself is named once, not again with every set around it.
         c = self.overlap(goods, [("TEE3", "Tee", 3), ("ZZ-9", "Tee L", 2), ("TEE1", "Tee", 3)])
         self.assertEqual([d["item"] for d in c["diffs"]], ["FAKE0301 + FAKE0302 Tee S"])
+
+    def test_lines_are_joined_more_than_once(self) -> None:
+        """This bill is only wrong for a set that takes two rounds of joining."""
+        goods = [("FAKE0901", "Tee A", "TEE-0", 2, 30.00, ""), ("FAKE0902", "Tee B", "TEE-0", 2, 30.00, ""), ("FAKE0903", "Tee C", "TEE-0", 2, 30.00, ""),
+                 ("FAKE0911", "Tee A", "TEE-1", 3, 30.00, ""), ("FAKE0912", "Tee B", "TEE-1", 3, 30.00, ""),
+                 ("FAKE0922", "Tee B", "TEE-2", 4, 30.00, ""), ("FAKE0923", "Tee C", "TEE-2", 3, 30.00, "")]
+        lines = [("ZZ-9", "Tee A", 1), ("FAKE0902", "Tee B", 2), ("ZZ-9", "Tee C", 3), ("TEE1", "Tee", 4), ("FAKE0911", "Tee A", 1),
+                 ("TEE-2", "Tee B", 3), ("ZZ-9", "Tee B", 2), ("TEE2", "Tee", 3)]
+        c = self.overlap(goods, lines)
+        self.assertEqual((c["result"], c["reasons"]), ("MISMATCH", ["QTY_DIFFERS"]))
 
     def test_too_many_overlapping_lines_are_not_a_match(self) -> None:
         # Twelve styles in twelve sizes: more ways to join the lines than the check goes through.
