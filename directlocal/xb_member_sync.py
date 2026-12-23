@@ -304,6 +304,11 @@ _CONFIG_DEFAULTS: dict[str, Any] = {
     # XT till status slice S4: the XT till status tool's state root (read
     # only). None: no XT-made record is ever linked by it (as before).
     "xt_state_root": None,
+    # #268 row 55: the member tags tool's state root, used only by
+    # ``import-sitting`` (it holds that tool's lock; it never writes there).
+    # Set in the import's own config copy, never in the live task's config
+    # while any member tool runs an older commit.
+    "member_tags_state_root": None,
     # #155 slice BF2a (owner 11 and 12 Nov 2026): the one-off
     # ``backfill-members`` creates Shopify customers only with ``--apply``
     # AND this AND ``shopify_create_enabled``. Off by default; like the BF1
@@ -414,6 +419,7 @@ class SyncConfig:
     backfill_registrations_enabled: bool = False
     member_core_state_root: str | None = None
     xt_state_root: str | None = None
+    member_tags_state_root: str | None = None
     backfill_members_enabled: bool = False
     shopify_create_member_types: tuple[str, ...] = ("MEMBER", "GUEST")
     backfill_members_lookups_per_call: int = 50
@@ -465,6 +471,7 @@ class SyncConfig:
             **({"backfill_registrations_enabled": True} if self.backfill_registrations_enabled else {}),
             **({"member_core_state_root_set": True} if self.member_core_state_root is not None else {}),
             **({"xt_state_root_set": True} if self.xt_state_root is not None else {}),
+            **({"member_tags_state_root_set": True} if self.member_tags_state_root is not None else {}),
             # #155 BF2a: likewise printed only when not the default.
             **({"backfill_members_enabled": True} if self.backfill_members_enabled else {}),
             **({"shopify_create_member_types": list(self.shopify_create_member_types)}
@@ -599,6 +606,9 @@ def parse_config(value: Any) -> SyncConfig:
     if xt_root is not None and (not isinstance(xt_root, str) or not xt_root or xt_root in (merged["state_root"], core_root)):
         # XT till status slice S4: another tool's root, never this sync's own.
         raise dl.DirectLocalError("sync_config_xt_state_root_invalid")
+    tags_root = merged["member_tags_state_root"]
+    if tags_root is not None and (not isinstance(tags_root, str) or not tags_root or tags_root in (merged["state_root"], core_root, xt_root)):
+        raise dl.DirectLocalError("sync_config_member_tags_state_root_invalid")  # #268 row 55: another tool's root
     caps = {}
     for key, high in (("backfill_members_max_per_call", BACKFILL_MEMBERS_MAX_PER_CALL_LIMIT),
                       ("backfill_members_max_per_hour", BACKFILL_MEMBERS_MAX_PER_HOUR_LIMIT)):
@@ -628,7 +638,7 @@ def parse_config(value: Any) -> SyncConfig:
         immediate_create_enabled=_bool(merged["immediate_create_enabled"], "immediate_create_enabled"), immediate_create_window_local=window,
         probe_wake_enabled=_bool(merged["probe_wake_enabled"], "probe_wake_enabled"),
         backfill_registrations_enabled=_bool(merged["backfill_registrations_enabled"], "backfill_registrations_enabled"),
-        member_core_state_root=core_root, xt_state_root=xt_root,
+        member_core_state_root=core_root, xt_state_root=xt_root, member_tags_state_root=tags_root,
         backfill_members_enabled=_bool(merged["backfill_members_enabled"], "backfill_members_enabled"),
         shopify_create_member_types=tuple(member_types), **numbers, **caps,
         forms_watch_enabled=forms_enabled, forms_watch_since=forms_since, import_refused_email_domains=refused_domains,
@@ -988,6 +998,39 @@ def member_no_forms(phone_digits: str | None) -> set[str]:
     return {phone_digits} | ({local} if local else set())
 
 
+def _decide_by_time(exact: list[Ac2Member], window: timedelta, signed_up: datetime | None) -> Decision:
+    """Round 7: the records whose MemberNo is the phone, decided by time alone."""
+
+    if len(exact) > 1:
+        # Never guessed, never merged. Round 9: the MemberNo rides along (the
+        # alert masks it; both forms end in the same 3 digits).
+        return Decision("SKIP", "memberno_conflict", exact[0].member_no)
+    staff = exact[0].created_at
+    if staff is None or signed_up is None:
+        return Decision("SKIP", "created_time_missing", exact[0].member_no)
+    if abs(staff - signed_up) <= window:
+        return Decision("LINK", "memberno_and_created_time_match", exact[0].member_no)
+    return Decision("SKIP", "memberno_exists_outside_window", exact[0].member_no)
+
+
+def plus_form(phone_digits: str) -> str:
+    """#268 row 56: the same number as a MemberNo typed with a ``+``."""
+
+    return "+" + phone_digits
+
+
+def phone_member_rows(rows: Iterable[Ac2Member], phone_digits: str) -> list[Ac2Member]:
+    """The records whose MemberNo is exactly this phone: by one of its number
+    forms (round 7c), else (#268 row 56) typed with a ``+`` in front. The
+    ``+`` form counts only when no record has a number form, so a pair
+    decided by a number form is decided as before."""
+
+    found = list(rows)
+    forms = member_no_forms(phone_digits)
+    return ([r for r in found if member_no_key(r.member_no) in forms]
+            or [r for r in found if member_no_key(r.member_no) == plus_form(phone_digits)])
+
+
 def decide_shopify_to_ac2(customer: ShopifyCustomer, phone_digits: str | None, candidates: Iterable[Ac2Member], window: timedelta = timedelta(days=1),
                           signed_up: datetime | None = None) -> Decision:
     """The no-review-queue rules for one Shopify registration. ``candidates``
@@ -1003,6 +1046,11 @@ def decide_shopify_to_ac2(customer: ShopifyCustomer, phone_digits: str | None, c
     MemberNo), where it chooses between a link and the shared-phone fallback
     MemberNo.
 
+    #268 row 56: a MemberNo that is the phone typed with a ``+`` is the same
+    number, so it never gets a second member. The name rule links it as
+    before; where the answer would be a create, time decides as for the
+    number forms.
+
     A CREATE without ``member_no`` takes AutoCount's own next number; a
     shared-phone CREATE carries the base MemberNo, whose free 2-9 variant the
     engine picks."""
@@ -1013,17 +1061,8 @@ def decide_shopify_to_ac2(customer: ShopifyCustomer, phone_digits: str | None, c
     hits = [r for r in rows if _phone_hit(r, phone_digits)]
     forms = member_no_forms(phone_digits)
     exact = [r for r in hits if member_no_key(r.member_no) in forms]
-    if len(exact) > 1:
-        # Never guessed, never merged. Round 9: the MemberNo rides along (the
-        # alert masks it; both forms end in the same 3 digits).
-        return Decision("SKIP", "memberno_conflict", exact[0].member_no)
     if exact:
-        staff = exact[0].created_at
-        if staff is None or signed_up is None:
-            return Decision("SKIP", "created_time_missing", exact[0].member_no)
-        if abs(staff - signed_up) <= window:
-            return Decision("LINK", "memberno_and_created_time_match", exact[0].member_no)
-        return Decision("SKIP", "memberno_exists_outside_window", exact[0].member_no)
+        return _decide_by_time(exact, window, signed_up)
     full_name = shopify_full_name(customer.first_name, customer.last_name)
     same = [r for r in hits if full_name_matches(full_name, r.name)]
     if len(same) == 1:
@@ -1031,6 +1070,9 @@ def decide_shopify_to_ac2(customer: ShopifyCustomer, phone_digits: str | None, c
     if len(same) > 1:
         # Shared-phone records: never guessed, never merged.
         return Decision("SKIP", "phone_on_multiple_records")
+    plus = phone_member_rows(rows, phone_digits)
+    if plus:
+        return _decide_by_time(plus, window, signed_up)  # #268 row 56: never a second member
     if not hits:
         return Decision("CREATE", "new_member_phone", phone_digits)
     notes = name_fallback_notes(full_name, [r.name for r in hits])
@@ -1460,17 +1502,19 @@ class Bf2Index:
             found.add(key)
             if _SG_LOCAL_RE.fullmatch(key):
                 found.add("65" + key)
-        found.add(_plus_member_no(member))  # not read by _phone_hit
+        found |= {_plus_member_no(member), _typed_sg_member_no(member)}  # not read by _phone_hit
         found |= {"65" + window for window in _SG_WINDOW_RE.findall(member.member_no)}
         found.discard(None)
         return found
 
     def phone_shared(self, member: Ac2Member, digits: str) -> bool:
         """Another member (another MemberNo key) holds this phone: by the
-        sync's phone rule, or as a ``+`` MemberNo, also when that member's
-        MobilePhone is another number (#268 row 43)."""
+        sync's phone rule, or as a ``+`` MemberNo or a Singapore number typed
+        any other way, also when that member's MobilePhone is another number
+        (#268 rows 43 and 58)."""
 
-        return any(_phone_hit(other, digits) or _plus_member_no(other) == digits for other in self._others(member, digits))
+        return any(_phone_hit(other, digits) or digits in (_plus_member_no(other), _typed_sg_member_no(other))
+                   for other in self._others(member, digits))
 
     def _others(self, member: Ac2Member, digits: str) -> Iterator[Ac2Member]:
         own = member_no_key(member.member_no)
@@ -1488,13 +1532,14 @@ class Bf2Index:
         another member's Singapore 8 digits, so it is that number with digits
         added, not a phone. A member who only has those 8 digits inside a
         foreign number of their own does not hold them: real foreign numbers
-        can share their first digits. A ``+65`` MemberNo typed with spaces or
-        dashes holds them too (row 49; not read by _phone_hit)."""
+        can share their first digits. A Singapore MemberNo typed with gaps,
+        brackets, dashes or words holds them too (rows 49 and 58; not read by
+        _phone_hit)."""
 
         if _ac2_phone(member) is not None or not _SG_LOCAL_RE.fullmatch(digits[:8]):
             return False
         holder = "65" + digits[:8]
-        return any(_plus_member_no(other) == holder or (_phone_hit(other, holder) and (
+        return any(_typed_sg_member_no(other) == holder or (_phone_hit(other, holder) and (
                        phone_member_no(other.mobile_phone)[0] == holder or _foreign_member_no(other) in (None, holder)))
                    for other in self._others(member, holder))
 
@@ -2678,6 +2723,12 @@ class RunSummary:
             self.refs.append(entry)
 
 
+def import_stop_requested(root: Path) -> bool:
+    """A person's stop file for the import (BF1's STOP stops it too)."""
+
+    return (Path(root) / STOP_FILE).exists() or (Path(root) / BF2_STOP_FILE).exists()
+
+
 class SyncEngine:
     """One bounded run of the phase-1 create sync.
 
@@ -2706,6 +2757,8 @@ class SyncEngine:
         # outcome counted by member type.
         self._bf2_held: dict[str, tuple[str, str]] = {}
         self._bf2_types: dict[str, dict[str, int]] = {}
+        # #268 row 55: set by an import sitting; why the call must stop before its next member, or None.
+        self.bf2_sitting_stop: Callable[[], str | None] | None = None
         # XT till status slice S4: the records the XT tool created, read once
         # per run (None: not read yet).
         self._xt_made: frozenset[tuple[str, str]] | None = None
@@ -3465,8 +3518,9 @@ class SyncEngine:
                 key = member_no_key(member.member_no)
                 if floor is not None and key <= floor:
                     continue
-                if self._bf2_stop_requested():
-                    stopped, finished = "stop_file_present", False
+                stop = self._bf2_stop_reason()
+                if stop is not None:
+                    stopped, finished = stop, False
                     break
                 code = self._bf2_precheck(member, index, claims)
                 if code not in BF2_PRE_SCOPE_CODES and isinstance(member.email_address, str) and member.email_address.strip() and usable_email(member.email_address) is None:
@@ -3509,8 +3563,12 @@ class SyncEngine:
         }
         return result
 
-    def _bf2_stop_requested(self) -> bool:
-        return (self.ledger.root / STOP_FILE).exists() or (self.ledger.root / BF2_STOP_FILE).exists()
+    def _bf2_stop_reason(self) -> str | None:
+        """Read before every member: a stop file, or the sitting's own end (#268 row 55)."""
+
+        if import_stop_requested(self.ledger.root):
+            return "stop_file_present"
+        return self.bf2_sitting_stop() if self.bf2_sitting_stop is not None else None
 
     def _bf2_scan(self) -> list[Ac2Member]:
         return scan_all_members(self.ac2)
@@ -3909,7 +3967,9 @@ class SyncEngine:
         digits, phone_status = phone_member_no(customer.phone)
         if phone_status == "invalid":
             self.summary.count("shopify_phone_invalid_treated_as_absent", ref)
-        candidates = self.ac2.lookup(digits, []) if digits is not None else []
+        # #268 row 56: also the MemberNo typed with a "+" (the bridge compares
+        # a phone with digits only, so a foreign one is not found by it).
+        candidates = self.ac2.lookup(digits, [plus_form(digits)]) if digits is not None else []
         decision = decide_shopify_to_ac2(customer, digits, candidates, timedelta(minutes=self.config.memberno_link_window_minutes), signed_up=instant)
         if decision.action == "SKIP" and decision.code == "memberno_exists_outside_window" and self._made_by_xt(gid, decision.member_no):
             # XT till status slice S4: the phone MemberNo is a record the XT
@@ -4694,6 +4754,34 @@ def _plus_member_no(member: Ac2Member) -> str | None:
 
     number = member.member_no.strip()
     return phone_member_no(number)[0] if number.startswith("+") else None
+
+
+# A Singapore number at the start of a MemberNo, however staff typed it: an
+# optional 65 (with + or 00, in brackets or not), then 4 and 4 digits.
+# Without the 65 the 8 digits must stand alone: "6012 0000001" is not one.
+_TYPED_GAP = r"[\s().\-]*"
+_TYPED_SG_RE = re.compile(rf"{_TYPED_GAP}(?:(?:\+|00)?{_TYPED_GAP}65{_TYPED_GAP}([3689][0-9]{{3}}){_TYPED_GAP}([0-9]{{4}})"
+                          rf"|([3689][0-9]{{3}}){_TYPED_GAP}([0-9]{{4}})(?![0-9]))", re.ASCII)
+
+
+def _typed_sg_member_no(member: Ac2Member) -> str | None:
+    """#268 rows 43 and 58: the Singapore number (``65`` + 8 digits) a
+    MemberNo holds, however it was typed: brackets, any dash or gap, ``65``
+    or ``0065`` in front, words or digits after it. Only for "does another
+    member hold this phone?"; never a phone that is sent. A MemberNo that
+    reads as a foreign number in full is never one."""
+
+    known = _plus_member_no(member) or _foreign_member_no(member)
+    if known is None:
+        text = "".join("-" if unicodedata.category(ch) == "Pd" or ch == "\u2212" else ch for ch in unicodedata.normalize("NFKC", member.member_no)).strip()
+        tidy = _PHONE_SEPARATORS_RE.sub("", text)
+        known = phone_member_no("+" + tidy[2:] if tidy.startswith("00") else tidy)[0]
+        if known is None or (len(known) == 9 and not tidy.startswith(("+", "00"))):
+            # Not one number (or 9 digits alone: a Singapore number and one
+            # more digit looks the same): the number it starts with.
+            found = _TYPED_SG_RE.match(text)
+            return "65" + "".join(part for part in found.groups() if part) if found else None
+    return known if sg_local(known) else None
 
 
 def _import_phone(member: Ac2Member) -> str | None:
@@ -6232,9 +6320,7 @@ def link_pair(ledger: SyncLedger, config: SyncConfig, *, shopify: Any, ac2: Any,
     digits, _ = phone_member_no(customer.phone)
     if digits is None:
         raise dl.DirectLocalError("link_pair_phone_missing")
-    forms = member_no_forms(digits)
-    exact = list({member_no_key(r.member_no): r for r in ac2.lookup(digits, [])
-                  if _phone_hit(r, digits) and member_no_key(r.member_no) in forms}.values())
+    exact = list({member_no_key(r.member_no): r for r in phone_member_rows(ac2.lookup(digits, [plus_form(digits)]), digits)}.values())
     if not exact:
         raise dl.DirectLocalError("link_pair_phone_not_member_no")
     if len(exact) > 1:
@@ -6364,6 +6450,97 @@ def undo_link_pair(ledger: SyncLedger, *, claims: ClaimLinks | None, customer_re
     return {**result, "result": "undone"}
 
 
+# --------------------------------------------------------------------------
+# #268 row 55: an import sitting (xb_member_import_sitting) with the live tools held
+# --------------------------------------------------------------------------
+
+# The member core's and the tags tool's lock file, and the tags tool's ledger and name, as those
+# tools define them (not imported: they import this module; a test pins them).
+MEMBER_CORE_LOCK_FILE = "member_benefits.lock"
+MEMBER_TAGS_LEDGER_FILE = "member_tags.sqlite3"
+MEMBER_TAGS_LOCK_FILE = "member_tags.lock"
+MEMBER_TAGS_TOOL = "xb268_member_tags"
+
+
+def refuse_backfill_members(config: SyncConfig, *, apply: bool, max_creates: int) -> None:
+    """#155 BF2a: every refusal of an import call before any login, read or lock."""
+
+    if apply and not config.backfill_members_enabled:
+        raise dl.DirectLocalError("backfill_members_disabled")
+    if apply and not config.shopify_create_enabled:
+        raise dl.DirectLocalError("shopify_create_disabled")
+    if not 1 <= max_creates <= config.backfill_members_call_cap:
+        raise dl.DirectLocalError("backfill_members_max_invalid")
+    if apply and config.autocount_book == LIVE_BOOK and config.import_refused_email_domains is None:
+        raise dl.DirectLocalError("import_refused_email_domains_unset")  # #268 PR-A (H5)
+
+
+def run_backfill_members(config: SyncConfig, ledger: SyncLedger, *, apply: bool, max_creates: int,
+                         sitting_stop: Callable[[], str | None] | None = None) -> dict[str, Any]:
+    """One import call with the real Shopify and AutoCount clients."""
+
+    claims = load_claim_links(config)
+    engine = build_real_engine(config, ledger, environ=os.environ)
+    if not apply:
+        engine.shopify.create_enabled = False  # a dry run never writes to Shopify
+    engine.bf2_sitting_stop = sitting_stop
+    return engine.backfill_members(apply=apply, max_creates=max_creates, claims=claims)
+
+
+def _emit_now(value: Mapping[str, Any]) -> None:
+    """A sitting's line at once, also when the output goes to a file."""
+
+    _emit(value)
+    sys.stdout.flush()
+
+
+def import_sitting_command(config: SyncConfig, command: str, *, apply: bool, max_creates: int, total: int | None, minutes: int, check_minutes: int) -> int:
+    """``import-sitting``, ``import-sitting-status`` and ``import-sitting-end``."""
+
+    import xb_member_import_sitting as sitting
+
+    if command == "import-sitting":
+        refuse_backfill_members(config, apply=apply, max_creates=max_creates)
+        if total is not None and total < 1:
+            raise dl.DirectLocalError("import_sitting_total_invalid")
+        if not 1 <= minutes <= sitting.MAX_MINUTES or not 1 <= check_minutes <= sitting.MAX_CHECK_MINUTES:
+            raise dl.DirectLocalError("import_sitting_minutes_invalid")
+        if config.member_core_state_root is None or config.member_tags_state_root is None:
+            raise dl.DirectLocalError("import_sitting_tool_roots_unset")
+    root = dl.validate_state_root(config.state_root)
+    dl.verify_private_state(root)
+    if command == "import-sitting-status":
+        core = None if config.member_core_state_root is None else dl.validate_state_root(config.member_core_state_root)
+        _emit({**sitting.sitting_status(root), "import_stop_file": import_stop_requested(root),
+               "member_core_stop_file": None if core is None else (core / STOP_FILE).exists()})
+        return 0
+    if command == "import-sitting-end":
+        _emit(sitting.request_end(root))
+        return 0
+    if import_stop_requested(root):
+        raise dl.DirectLocalError("import_stop_file_present")  # a person's stop: removed by a person, before the sitting
+    binding = (config.autocount_book, config.shopify.store_gid, config.shopify.shop_domain)
+    tools = []
+    for name, folder, ledger_file, tool, lock_file in (
+            ("member_tags", config.member_tags_state_root, MEMBER_TAGS_LEDGER_FILE, MEMBER_TAGS_TOOL, MEMBER_TAGS_LOCK_FILE),
+            ("member_core", config.member_core_state_root, MEMBER_CORE_LEDGER_FILE, MEMBER_CORE_TOOL, MEMBER_CORE_LOCK_FILE)):
+        tool_root = dl.validate_state_root(folder)
+        dl.verify_private_state(tool_root)
+        held = sitting.HeldTool(name, tool_root, ledger_file, tool, lock_file)
+        held.check(binding)
+        tools.append(held)
+    _state_root(config)  # makes the claims folder, as every other command that opens the ledger
+
+    def run_call(ledger: SyncLedger, remaining: int | None, stop_reason: Callable[[], str | None]) -> dict[str, Any]:
+        most = max_creates if remaining is None else min(max_creates, remaining)
+        return run_backfill_members(config, ledger, apply=apply, max_creates=most, sitting_stop=stop_reason)
+
+    return sitting.ImportSitting(
+        root, tools, open_ledger=lambda: SyncLedger(root), run_call=run_call, emit=_emit_now,
+        stop_requested=lambda: import_stop_requested(root), operator_stops=BF2_OPERATOR_STOPS,
+    ).run(mode="apply" if apply else "dry_run", minutes=minutes, check_minutes=check_minutes, total=total)
+
+
 def _report_time(value: str | None) -> datetime | None:
     """A ``--since`` / ``--until`` value: ``YYYY-MM-DDTHH:MM:SSZ`` (UTC) only."""
 
@@ -6380,16 +6557,23 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("command", choices=("check-config", "init", "run", "status", "check-credential", "initial-link", "digest", "probe",
                                             "backfill-registrations", "coverage", "backfill-members", "backfill-members-report",
                                             "link-void-readers-ready", "void-import-link", "missed-matches", "dismiss-missed-match",
-                                            "link-pair", "link-undo-readers-ready", "member-number-count"))
+                                            "link-pair", "link-undo-readers-ready", "member-number-count",
+                                            "import-sitting", "import-sitting-status", "import-sitting-end"))
     parser.add_argument("--config", required=True)
     parser.add_argument("--apply", action="store_true", help="initial-link (needs initial_link_enabled), backfill-registrations (needs "
-                        "backfill_registrations_enabled), backfill-members (needs backfill_members_enabled and "
+                        "backfill_registrations_enabled), backfill-members and import-sitting (need backfill_members_enabled and "
                         "shopify_create_enabled), link-void-readers-ready, void-import-link, dismiss-missed-match, link-pair (also "
                         "with --undo; both need link-undo-readers-ready first) or link-undo-readers-ready: write; default is a dry run")
     parser.add_argument("--direction", default="both", choices=("both", "shopify_to_ac2", "ac2_to_shopify"))
     parser.add_argument("--hours", type=int, default=24, help="digest only: the last N hours of runs (1-720)")
     parser.add_argument("--max", type=int, default=1, dest="max_creates",
-                        help="backfill-registrations / backfill-members only: members or customers created in this call (1 to max_writes_per_run)")
+                        help="backfill-registrations / backfill-members / import-sitting only: members or customers created in one call "
+                             "(1 to max_writes_per_run)")
+    # #268 row 55: import-sitting only.
+    parser.add_argument("--total", type=int, help="import-sitting: customers created in the whole sitting (default: until the pass is complete "
+                        "or the hour cap)")
+    parser.add_argument("--minutes", type=int, default=120, help="import-sitting: the calls end after this many minutes (1-240)")
+    parser.add_argument("--check-minutes", type=int, default=60, help="import-sitting: how long the tools stay held for the checks (1-120)")
     # #268 PR-A (I2): backfill-members-report only.
     parser.add_argument("--run", help="backfill-members-report: one call's id (bf2-... or bf2dry-..., printed by backfill-members)")
     parser.add_argument("--since", help="backfill-members-report: a sitting's start, YYYY-MM-DDTHH:MM:SSZ (with --until; at most 31 days)")
@@ -6458,6 +6642,9 @@ def main(argv: list[str] | None = None) -> int:
                    **member_number_count(members, linked, config.shopify_create_member_types,
                                          dl.utc_now().astimezone(SGT).strftime("%Y-%m-%d"))})
             return 0
+        if args.command.startswith("import-sitting"):
+            return import_sitting_command(config, args.command, apply=args.apply, max_creates=args.max_creates, total=args.total,
+                                          minutes=args.minutes, check_minutes=args.check_minutes)
         link_pair_claims: ClaimLinks | None = None
         if args.command == "link-pair":
             # #268 row 22: every refusal it can make without the ledger
@@ -6485,15 +6672,10 @@ def main(argv: list[str] | None = None) -> int:
             if not 1 <= args.max_creates <= config.max_writes_per_run:
                 raise dl.DirectLocalError("backfill_max_invalid")
         if args.command == "backfill-members":
-            # #155 BF2a: every refusal before any login, read or lock.
-            if args.apply and not config.backfill_members_enabled:
-                raise dl.DirectLocalError("backfill_members_disabled")
-            if args.apply and not config.shopify_create_enabled:
-                raise dl.DirectLocalError("shopify_create_disabled")
-            if not 1 <= args.max_creates <= config.backfill_members_call_cap:
-                raise dl.DirectLocalError("backfill_members_max_invalid")
-            if args.apply and config.autocount_book == LIVE_BOOK and config.import_refused_email_domains is None:
-                raise dl.DirectLocalError("import_refused_email_domains_unset")  # #268 PR-A (H5)
+            refuse_backfill_members(config, apply=args.apply, max_creates=args.max_creates)
+            if args.apply and config.autocount_book == LIVE_BOOK:
+                # #268 row 55: on the live book customers are only made with the live tools held.
+                raise dl.DirectLocalError("import_sitting_required")
         root = _state_root(config)
         ledger = SyncLedger(root)
         try:
@@ -6562,11 +6744,7 @@ def main(argv: list[str] | None = None) -> int:
                 if result["stopped"] in ("backfill_create_not_written", "backfill_create_uncertain", "backfill_read_incomplete"):
                     return 3  # an operator must look before the next call
             elif args.command == "backfill-members":
-                claims = load_claim_links(config)
-                engine = build_real_engine(config, ledger, environ=os.environ)
-                if not args.apply:
-                    engine.shopify.create_enabled = False  # a dry run never writes to Shopify
-                result = engine.backfill_members(apply=args.apply, max_creates=args.max_creates, claims=claims)
+                result = run_backfill_members(config, ledger, apply=args.apply, max_creates=args.max_creates)
                 _emit(result)
                 if result["stopped"] in BF2_OPERATOR_STOPS:
                     return 3  # an operator must look before the next call

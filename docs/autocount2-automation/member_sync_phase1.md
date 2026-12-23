@@ -170,6 +170,7 @@ instead; after it, every create also raises `created_after_wait`.
 | Round 7: that MemberNo exists, outside the window | No link, no create (pending `SKIPPED`); alert with the MemberNo masked to its last 3 characters | `memberno_exists_outside_window` |
 | XT till status slice S4 (only with `xt_state_root`): that MemberNo exists outside the window, and the XT till status tool created exactly that record for exactly this Shopify customer (its ledger, read only) | Link, no create, no alert. AutoCount -> Shopify applies the same rule when it finds the traveller's customer by phone (the record is out of scope while it is on the traveller type; the daily out-of-scope recheck decides it once it is `GUEST`) | `xt_created_record` |
 | Round 7: that MemberNo exists, but a time is missing or unreadable | No link, no create (pending `SKIPPED`); alert | `created_time_missing` |
+| #268 row 56: a MemberNo is the phone typed with a `+` in front (`+65` or a foreign number), no MemberNo has a number form above, and the name rule below does not match | Never a second member: decided by time exactly as the four rows above (link inside the window, else no link, no create and the alert). With a matching name it links whatever the time, as before. Only `+` and the digits: a `+` number typed with spaces or dashes is not found | the codes of the rows above |
 | No MemberNo is the phone, but the phone is in AC2 otherwise (MobilePhone normalises to it, or the 8 digits are embedded in a longer MemberNo) and the name rule below matches | Link, no create | `phone_and_name_match` |
 | Several such records match the name | Skip (never guessed, never merged) | `phone_on_multiple_records` |
 | Phone matches that way, the name rule does not match (people sharing a phone) | Create with `<phone digits><FIRST+LAST letters A-Z>` truncated to 20 characters | `shared_phone_name_fallback` |
@@ -537,6 +538,7 @@ Unknown keys, at the top level or nested, are refused.
 | `backfill_members_max_per_hour` | `null` | #155 BF2b: 1-60 writes (all kinds, from the ledger) in any 60 minutes that a backfill call may reach before it stops (`backfill_hour_cap_reached`). `null`: 4 x `max_writes_per_run` (20), the BF2a cap. Set both in the backfill's own config copy for a sitting, with the daily summary's `backfill_members_window` declaring the same caps and dates (a backfill create outside a declared window, or over its caps, stops the next summary) |
 | `member_core_state_root` | `null` | #155 slice BF1: the member core's (#268) state root. When set, the backfill and `coverage` read its active claim links read-only (its ledger version must be 2, the one this module knows, else `member_core_ledger_version_unknown` before any decision; its meta must be the member core's, bound to the same book and store); a member is then linked if either ledger says so. A pair staff unlinked there is never linked by the backfill. `null`: not read, and the output says `"member_core_ledger": "not_configured"`. Must not be this sync's own `state_root` |
 | `xt_state_root` | `null` | XT till status slice S4: the XT till status tool's state root. When set, every sync run reads that tool's ledger once at its start, read-only (version 2, bound to the same book, store and domain), for the records it created, and links a traveller's sign-up to one (matching rules, `xt_created_record`). A ledger that cannot be read is counted (`xt_ledger_unreadable`) and the sync decides as before (the alert, an operator links by hand). Must differ from `state_root` and `member_core_state_root`. `check-config` adds `xt_state_root_set: true` only when set |
+| `member_tags_state_root` | `null` | #268 row 55: the member tags tool's state root. Used only by `import-sitting`, which takes that tool's lock there and writes nothing else. Only in the import's own config copy, never in the 15-minute task's live config. Must differ from the three roots above. `check-config` adds `member_tags_state_root_set: true` only when set |
 | `forms_watch_enabled` | `false` | #155 slice FH1: the forms watch (section "Forms watch" below): each run, after both directions, reads the copy records of customers tagged `xb-form-signup` and counts them. Reads only: no Shopify, AutoCount or n8n write, no new scope |
 | `forms_watch_since` | `null` | #155 FH1: a Singapore date `YYYY-MM-DD`, required when the watch is on (`sync_config_forms_watch_since_required`); records of customers updated before it are never read |
 | `forms_watch_max_pages` | `4` | #155 FH1: 1-20 pages of 50 customers per run; also bounds the K6 email reads (pages x 50 a run) |
@@ -1056,7 +1058,7 @@ Refusals, each with its own code (exit 2):
 | `link_pair_customer_unknown` | no sign-up in this ledger, its cases or the member's phone search has this ref |
 | `link_pair_customer_not_found` | Shopify has no such customer now |
 | `link_pair_phone_missing` | the customer has no usable mobile number |
-| `link_pair_phone_not_member_no` | no AutoCount MemberNo is exactly that mobile number |
+| `link_pair_phone_not_member_no` | no AutoCount MemberNo is exactly that mobile number (with or without a `+` in front) |
 | `link_pair_memberno_conflict` | both number forms are MemberNos in AutoCount |
 | `link_pair_member_mismatch` | the member with that MemberNo is not the named member |
 | `link_pair_not_skipped` | the pair was not skipped with one of the two codes (nor undone before) |
@@ -1390,7 +1392,7 @@ created, a link is permanent):
 | D4 | Nobody found, usable email | **create** | dry run `bf2_would_create`, apply `bf2_created`; plus the count `bf2_dob_placeholder` when the birth date is before 1901-01-01. An empty birth date gives no month either, but is not counted (member import) |
 | D5 | Shopify refused the create (nothing made) | hold, the call stops (exit 3); later calls hold it (A10) | `bf2_create_rejected` |
 | D6 | Outcome unknown | UNCERTAIN, never re-sent, the call stops (exit 3) | `bf2_create_uncertain` |
-| C1 (consent) | After a create is DONE (or an uncertain create is found by the settle at the start of a call), one read of the new customer's email and SMS marketing state shows anything but `NOT_SUBSCRIBED` (SMS: absent is fine when no phone was sent), or the read fails (member import) | the customer stays (linked, on the undo list); the call stops (exit 3). The next daily summary stops too (`shopify_write`, shown as `backfill_members_consent_unexpected`) only once the summary's own clone runs the import commit or later (see "Which clone the daily summary reads" below) | `bf2_created_consent_unexpected`, class `bf2_consent_email_unexpected`, `bf2_consent_sms_unexpected` or `bf2_consent_read_failed` |
+| C1 (consent) | After a create is DONE (or an uncertain create is found by the settle at the start of a call), one read of the new customer's email and SMS marketing state shows anything but `NOT_SUBSCRIBED` (SMS: absent is fine when no phone was sent), or the read fails (member import) | the customer stays (linked, on the undo list); the call stops (exit 3). The next daily summary stops too (`shopify_write`, shown as `backfill_members_consent_unexpected`) only once the summary's own clone runs the import commit or later (see "Who sees a consent stop" below) | `bf2_created_consent_unexpected`, class `bf2_consent_email_unexpected`, `bf2_consent_sms_unexpected` or `bf2_consent_read_failed` |
 
 A member with the decline marker found by B4 or C3 **is linked** (Controller
 Q1, 13 Nov 2026: the link writes nothing to Shopify; counted
@@ -1486,7 +1488,9 @@ phone for the probe (design 6.1).
    checked in the admin as P0 (timeline and Flow runs).
 6. Resume the three tasks (S6 is live). Watch the next run, then
    `digest --hours 1` after about an hour.
-7. **Batches:** tasks paused, stop file ready. Before the first sitting,
+7. **Batches:** on the live book `backfill-members --apply` is refused
+   (`import_sitting_required`, #268 row 55): use `import-sitting` ("An import
+   sitting" below), which holds the tasks itself. Stop file ready. Before the first sitting,
    declare the window in the daily summary settings
    (`backfill_members_window`: the sitting dates and the caps below) and set
    the same caps in the backfill config copy
@@ -1576,7 +1580,9 @@ import's G0 design of 1 Dec 2026. This first slice adds to the BF2 command; noth
   the new customer **no** birthday month, so nobody gets a birthday benefit in
   January by mistake. The customer is still created. Each one is counted as
   `bf2_dob_placeholder`, in a dry run too (a count only; no name or number).
-  2000-01-01 still gives January: the sync itself writes `2000-MM-01`. No
+  2000-01-01 still gives January: the sync itself writes `2000-MM-01`, and the
+  owner decided that members with that birthday are copied as January
+  (INT-AUT268-029). No
   other year is checked: only the month matters (owner, 22 Dec 2026), so a
   birth date typed with a year in the future still gives its month.
 - **Foreign mobile kept only in the member number.** When MobilePhone gives no
@@ -1590,7 +1596,10 @@ import's G0 design of 1 Dec 2026. This first slice adds to the BF2 command; noth
   | 9 digits alone | none: till generator numbers and Singapore numbers with one digit too many look the same |
   | Letters, spaces or `-` in or after the number | none |
   | Another member's number with a digit 2-9 added | held for a person (`bf2_phone_shared_in_ac2`) |
-  | Another member's Singapore 8 digits with more digits added, also when that member's own number is typed `+65` with spaces or dashes | held for a person (`bf2_phone_shared_in_ac2`) |
+  | Another member's Singapore 8 digits with more digits added, however that member's own number is typed: with `65`, `+65` or `0065`, brackets, spaces, any dash, or words or digits after it (#268 row 58) | held for a person (`bf2_phone_shared_in_ac2`) |
+
+  Foreign mobiles are valid member numbers (owner): a member number that reads
+  as a full foreign number is never taken for a Singapore one, and is sent in full.
 
   A member with such a number and no email is now looked up by phone and is
   linked, held or counted (`bf2_phone_only_not_created`), no longer
@@ -1612,7 +1621,7 @@ import's G0 design of 1 Dec 2026. This first slice adds to the BF2 command; noth
   | `with_email` | Could be created. Without an email they are only looked up |
   | `by_country_code_and_length` | Members per country code, then per number of digits, code included: `{"60": {"11": 8}}` is 8 members with 11 digits starting `60`. `none` = no country has that code |
   | `consecutive` | Numbers that follow each other: `runs`, the `numbers` in them and the `longest_run`. Long runs look like a number generator |
-  | `starts_with_singapore_number` | Another member's Singapore number with digits added |
+  | `starts_with_singapore_number` | Another member's Singapore number with digits added, however that member's number is typed |
   | `held` | Held by the A7 rule (the row above included) |
 
   **No batch (L1 or L2) until the count is clean.** Clean means all of these:
@@ -1652,7 +1661,10 @@ import's G0 design of 1 Dec 2026. This first slice adds to the BF2 command; noth
     the same as a Hong Kong or Macau number.
 
   To check a pair, staff list those members in AutoCount: MobilePhone empty,
-  a member number that starts with the code and has that many digits. A right
+  a member number that starts with the code and has that many digits. For
+  `none` there is no code to look for: list the members with that many digits,
+  digits only, and an empty MobilePhone, and leave out those whose code is in
+  another group of the count. A right
   number stays as it is. For a wrong one, staff type the real mobile, with its
   country code, in MobilePhone; then run the count again. If nobody can tell,
   or there is no real mobile, stop and ask the Controller. The right length is
@@ -1678,67 +1690,156 @@ live config plus the import app's variable names
 in chat), `token_cache` `none` (the shared state root keeps the live sync's
 cached token; a second app's cache would replace it), `shopify_create_enabled`
 true, `backfill_members_enabled` false until a batch, types `["MEMBER"]`,
-the member core's root, the backfill caps and the domain list. The live
+the member core's and the tags tool's roots, 200 members read a call
+(`backfill_members_lookups_per_call`), the backfill caps and the domain list. The live
 task's config is never changed. Uninstalling the app at the end removes all
 write power.
+
+**An import sitting: the member tools are held by the import itself (#268
+row 55).** `import-sitting` runs the import's calls back to back. From before
+the first call until the end it holds the three tools that must not run in
+between: the member sync (`XB-MemberSync`), the member core
+(`XB-MemberBenefits`) and the member tags task (at :11 of the even hours; it
+could give a new customer the discount tag before anybody checked them). On
+the live book `backfill-members --apply` alone is refused
+(`import_sitting_required`).
+
+```powershell
+python directlocal\xb_member_sync.py import-sitting --config <copy>
+python directlocal\xb_member_sync.py import-sitting --config <copy> --apply --max 5 --total 5
+python directlocal\xb_member_sync.py import-sitting-status --config <copy>
+python directlocal\xb_member_sync.py import-sitting-end --config <copy>
+```
+
+- **How it holds.** It takes the tools' own locks. A scheduled run that starts
+  meanwhile stops at once with `ledger_locked_by_another_owner` (exit 2):
+  nothing read, nothing written. The next run after the sitting catches up.
+  The clones the tasks run today already do this; none has to move.
+- **It is not a stop file.** It never makes, changes or removes a `STOP` file.
+  A tool a person stopped is still stopped after the sitting.
+- **Start.** It waits up to 25 minutes for a run under way to finish, then
+  prints `holding`. A tool still busy after that is a refusal
+  (`import_sitting_member_sync_busy`, `_member_core_busy` or
+  `_member_tags_busy`), and nothing stays held.
+- **Limits.** `--max` customers a call, `--total` customers in the sitting,
+  `--minutes` for the calls (120; 1-240), `--check-minutes` for the checks
+  (60; 1-120).
+
+| How it ends | The tools are let go |
+|---|---|
+| Dry run ended, or an applied sitting that created nobody and ended with exit 0 | at once |
+| Applied sitting whose calls created a customer, or ended with exit 2 or 3 | it prints `held_for_checks` and waits: at `import-sitting-end`, at a stop file, or by itself after `--check-minutes` |
+| `import-sitting-end`, or a stop file (`STOP-backfill-members` or `STOP`), during the calls or the checks | the call stops before its next member, then at once: check the customers it made straight away |
+| `--minutes` is over | the call stops before its next member, then as the first two rows |
+| A refusal at the start, an unexpected error or Ctrl+C | at once |
+| Crash, closed window, stopped process, restart or power cut | at once, by Windows: the locks belong to the process. `import-sitting-status` shows `left_behind` true; nothing is held and nothing needs cleaning |
+| The sitting hangs | its own time limit ends the process (exit 4): the 25 minutes, `--minutes` and `--check-minutes` together, plus 10 minutes |
+
+- **How to see it.** `import-sitting-status` (read only) shows `running`,
+  `holding`, `left_behind`, since when and until when at the latest, and
+  whether a person's stop file is there.
+- **What else shows.** A held task's last result is 2, and the daily health
+  check warns about it until that task's next normal run (the tags task runs
+  every 2 hours). The error alert stays quiet for a member sync run held by a
+  live sitting, once the live sync's clone has this change. Until that clone is
+  moved, expect one `sync_refused` email (`ledger_locked_by_another_owner`) a
+  day on sitting days.
 
 **Steps, in this order (each with its own owner OK).** "The copy" is the
 import's config copy. Every command runs from the import's clone, in a
 PowerShell window opened after O1, as the Windows account that owns the state
-root. "Tasks paused" means `XB-MemberSync` and `XB-MemberBenefits`, resumed
-at the end of the sitting whatever happens. **Any exit 2 or 3: stop, no
+root. A window (or chat) opened before O1 does not see the two new variables:
+load them into the same command first. Nothing is printed:
+
+```powershell
+foreach ($Name in 'XB_SHOPIFY_IMPORT_CLIENT_ID', 'XB_SHOPIFY_IMPORT_CLIENT_SECRET') { [Environment]::SetEnvironmentVariable($Name, [Environment]::GetEnvironmentVariable($Name, 'User'), 'Process') }
+```
+
+No scheduled task is paused by hand in any step: `import-sitting` holds the
+three member tools itself (above). **Any exit 2 or 3: stop, no
 further call,** and read the exit notes below and in step 7 of the older backfill's
 procedure above.
 
 1. **O1, the owner makes the app.** In Shopify: the app "XB Member Import"
    with exactly `read_customers` and `write_customers`, installed on the
    store. On the VM: the user variables `XB_SHOPIFY_IMPORT_CLIENT_ID` and
-   `XB_SHOPIFY_IMPORT_CLIENT_SECRET`. In the test book: one active fake
-   member of a type nobody else has (for example `PROBE`), with an expiry in
-   the future, a birth date and a test email that no Shopify customer has.
+   `XB_SHOPIFY_IMPORT_CLIENT_SECRET`. In the test book: first create the
+   member type `PROBE` (the book has only Default, GUEST and MEMBER), then one
+   active fake member of that type, with an expiry in the future, a birth
+   date, and a test email and a test mobile that no Shopify customer has.
+   Without the mobile the probe does not test the SMS half of the consent
+   check. Undo: uninstall the app and remove the two variables.
 2. **V1, the clone and the copy.** A new pinned clone at the merged commit,
-   then the copy from `config/member_import.live.example.json`: the live
-   config's own values, the member core's state root, the confirmed
-   `import_refused_email_domains`, and `backfill_members_enabled` false.
+   then the copy from `config/member_import.live.example.json`. The example's
+   values win. Take only these from the live config: the store and book, the
+   state root and file paths, the cutover time and the AutoCount field names.
+   The example differs from live on purpose in `ac2_create_enabled`,
+   `changelog_xml_column`, `ac2_create_member_type` and `max_writes_per_run`.
+   Then fill in the member core's and the tags tool's state roots, and
+   `import_refused_email_domains`: the example holds a placeholder for the
+   shop's own domain and the reserved test domains, and **the Controller
+   confirms the real list before V1**. `backfill_members_enabled` stays false.
    `check-config --config <copy>` answers `ok`. The live config's sha256 is
-   the same before and after.
+   the same before and after. Undo: delete the copy and the clone.
 3. **R0, the count.** `member-number-count --config <copy>`, judged as above.
    Staff can check the questioned pairs while steps 4 to 6 go on; L1 waits.
+   Nothing to undo (read only).
 4. **R1, the readers and the readers-ready mark** (below). It comes before
    the first create, so every undo step works from the start.
-5. **D1, a full dry run, tasks paused.** `backfill-members --config <copy>`,
-   again and again until `complete` is true. The first call prints
+5. **D1, a full dry run.** `import-sitting --config <copy> --minutes 240`: it
+   repeats the call until `complete` is true, then lets the tools go. A call
+   reads at most 200 members in Shopify (`backfill_members_lookups_per_call`,
+   phone-only members included) and then stops with
+   `backfill_lookup_budget_reached`: normal, exit 0, and the next call goes
+   on from there (about 13 calls for 2,500 members). If the sitting ends with
+   `sitting_time_up`, run it again: it goes on too. The first call prints
    `population`; its `scanned` must match the count's. (An empty `population`
    on the first call means an older dry run was left part-way: finish it,
    then start again.) Then `backfill-members-report --since/--until` for the
-   hold list, to staff.
-6. **P0, the probe.** Step 4 of the older backfill's procedure above, with
-   the test-book config changed to the import app's two variable names,
+   hold list, to staff. Nothing to undo (a dry run).
+6. **P0, the probe.** Set up the test book first: a new, empty private folder
+   as `state_root`, a test-book config that points to it, with
+   the import app's two variable names,
    `token_cache` `none`, `shopify_create_enabled` true and
-   `shopify_create_member_types` set to the fake member's type only. Set
+   `shopify_create_member_types` set to the fake member's type only; then
+   `check-config` and `init --config <test copy>`. Then step 4 of the older
+   backfill's procedure above: the dry run first, between two runs of the live
+   sync, and the applied call only when it shows the fake member alone. Set
    `backfill_members_enabled` true for the one applied call, then false. The
    call must also pass the consent read-back C1. It uses the test book's own
-   ledger, so no task is paused. The owner checks the customer in the admin,
-   checks the test inbox after 30 minutes, and deletes the customer.
-7. **L1, the batch of 5, tasks paused.** Only with a clean count from the
+   ledger, so it holds no tool. The owner checks the customer in the admin,
+   checks the test inbox after 30 minutes, and deletes the customer. Undo is
+   that delete. The test ledger still says the member is linked and has no
+   readers-ready mark (R1 marks the live ledger only), so a second probe needs
+   a new fake member with a new email and mobile.
+7. **L1, the batch of 5.** Only with a clean count from the
    same day (run R0 again if needed), R1 done, D1 complete and P0 passed. In
-   the copy: `backfill_members_enabled` true, then `check-config`. One call:
-   `backfill-members --config <copy> --apply --max 5`. Then
-   `backfill-members-report --run <call id>`, and the owner checks each
-   customer in the admin. Set the switch back to false and resume the tasks;
+   the copy: `backfill_members_enabled` true, then `check-config`. Then
+   `import-sitting --config <copy> --apply --max 5 --total 5`. A call that
+   stops with `backfill_lookup_budget_reached` is normal: the sitting goes on
+   by itself. At `held_for_checks` the tools are still held. In a second
+   window: `backfill-members-report --since/--until` (or `--run <call id>` for
+   one call), and the owner checks each
+   customer in the admin. Then `import-sitting-end --config <copy>`, wait for
+   `released`, and set the switch back to false;
    the next normal sync run must be clean.
-8. **L2, the rest, in sittings, tasks paused.** Only after the owner accepts
+8. **L2, the rest, in sittings.** Only after the owner accepts
    L1, with a clean count from the same day. The copy's caps may go up to 25
    a call (`backfill_members_max_per_call`) and 60 an hour
-   (`backfill_members_max_per_hour`). Turn the switch on, call
-   `--apply --max <call cap>` until the hour cap stops it
-   (`backfill_hour_cap_reached`), and never kill a call: to end early, create
+   (`backfill_members_max_per_hour`). Turn the switch on, then
+   `import-sitting --config <copy> --apply --max <call cap>`: it repeats the
+   call until the hour cap (`backfill_hour_cap_reached`) or the end of the
+   list. A call can stop with `backfill_lookup_budget_reached` before it has
+   made its customers: normal, the sitting goes on. Never kill a call: to end
+   early use `import-sitting-end`, or create
    the stop file `STOP-backfill-members` in the state root, and remove it
    before the next sitting. End each sitting as in L1: the report, a few
-   customers checked, the switch off, the tasks resumed, one clean sync run.
-   The last batch is the call that returns `complete` true.
-9. **L3, close.** Tasks paused, one last full dry run: `bf2_would_create` is
-   0. Switch off in the copy, tasks resumed, the hold list to staff. Uninstall
+   customers checked, `import-sitting-end`, the switch off, one clean sync run.
+   The last batch is the sitting whose last call returns `complete` true.
+9. **L3, close.** One last full dry run (as D1): `bf2_would_create` is
+   0. If it is not 0 (new or changed members since the last batch), go back to
+   L2 for one more pass, then repeat this step. Switch off in the copy, the
+   hold list to staff. Uninstall
    the app last: only when the owner accepts the last batch (undo step U4
    needs the app) and the birthday month fill is finished (it uses the same
    app).
@@ -1747,7 +1848,8 @@ The daily summary task is switched off (23 Dec 2026). If it is switched on
 again before L3, first move its clone (R1) and declare the sitting dates in
 its `backfill_members_window`.
 
-**Undo for a batch, in this order:** U0 the stop file `STOP-backfill-members`; U1
+**Undo for a batch, in this order:** U0 the stop file `STOP-backfill-members`
+(it also ends a sitting that is still holding the tools); U1
 `backfill_members_enabled` false in the copy; U2 `backfill-members-report`
 for the call or sitting (the undo list); U3 the owner deletes those customers
 in the Shopify admin (only while they have no orders); U4 `void-import-link`
@@ -1762,7 +1864,7 @@ owner decides (set it back, or delete the customer: U3, then U4). Do not run
 another call until the Controller says.
 
 **Exit 3 `bf2_create_uncertain`:** the create may or may not have landed.
-When the tasks resume, the live run may find and link that customer
+When the sitting lets the tools go, the live run may find and link that customer
 without any consent read (the read-back runs only for creates DONE in an
 import call or found by an import call's own settle). Once the customer
 shows in the admin (or the next import call or live run counts
@@ -1851,8 +1953,8 @@ voided links would come back and relinks would disappear.
 **R1: readers' move and the readers-ready mark (step 4 above; its own owner
 OK; before the probe).** Readers before writers: every live tool that
 reads the sync's links must run the link-void commit (a63bf74) or later. As
-of 23 Dec 2026 they all do: the live sync (509f121), the member core
-(509f121), the member removals (6b0d02c), the XT till status tool (06423e8)
+of 23 Dec 2026 they all do: the live sync (3b54edd), the member core
+(509f121), the member removals (6b0d02c), the XT till status tool (3b54edd)
 and the tags tool (e89ddeb). The daily summary task is switched off, and its
 clone (4b83e9d) is older: move it before it is switched on again. Check each
 clone's commit again on the day; move an older one after the usual full-diff
@@ -2424,7 +2526,7 @@ wrapper:
 
 | Code | Means | First look |
 | --- | --- | --- |
-| `sync_refused` (with the refusal code) | exit 2: the sync refused to run (credential, config, ledger, lock ...). An AutoCount login or read failure is a refusal too, for example `bridge_read_failed:autocount_login_rejected` or `bridge_read_failed:autocount_sql_connection_failed` | the refusal code in this runbook; for `bridge_read_failed:*`, AutoCount and its bridge |
+| `sync_refused` (with the refusal code) | exit 2: the sync refused to run (credential, config, ledger, lock ...). An AutoCount login or read failure is a refusal too, for example `bridge_read_failed:autocount_login_rejected` or `bridge_read_failed:autocount_sql_connection_failed` | the refusal code in this runbook; for `bridge_read_failed:*`, AutoCount and its bridge. `ledger_locked_by_another_owner` while an import sitting holds the sync is not sent ("An import sitting") |
 | `sync_timed_out` | the run took over 520 seconds and was stopped | the next run's result; open uncertain writes |
 | `sync_crashed` (with the exit code) | an exit code other than 0, 2 or 3 | run `run` by hand on the VM |
 | `sync_no_answer` | exit 0 or 3 without the result line | as `sync_crashed` |
