@@ -6,22 +6,28 @@
  *   --navy --on-navy --on-navy-muted --surface --sunk --ink --muted --line --line-strong
  *   --accent --accent-soft --action --on-action --crit --warn --radius --radius-control
  *   --font-display --font-body --font-code   (optional: --focus, else --accent is the focus ring)
+ * A page whose column is not 1200px wide also gives its width, on :root: --xbt-page-w: 1400px.
  *
  * Layout rule (owner, 8 Dec 2026): controls on the right of their row, the main action last; text on
  * the left. Rows use justify-content: flex-end with DOM order equal to visual order. Never use
  * row-reverse or `order`: they break keyboard focus order. At 640px and under, controls stack full
  * width and every target is at least 44px tall (also under pointer: coarse).
  *
- * Ask Claude (#292 row 39, owner 23 Dec 2026): one floating bubble at the bottom right opens one chat window
- * over the dimmed page: 88% of its width and height, the whole screen at 640px and under. A navy heading
- * row, the conversation, then the typing row and the status line fixed at the bottom; on a very wide screen
- * the content keeps to a centred column. The bubble's own element takes room at the end of the page, so the
+ * Ask Claude (#292 rows 39 and 50, owner 23 Dec 2026): one floating bubble at the bottom right, just beside the
+ * page's own column (--xbt-page-w, 1200px unless the page says otherwise), or in the screen's corner when there is
+ * no room beside it. It opens one chat window over the dimmed page, right above the bubble and lined up with its
+ * right edge: 88% of the page's width, the full width at 640px and under. The bubble stays in its place while the
+ * window is open, and pressing it again closes the window. A navy heading
+ * row, the conversation, then the typing row and the status line fixed at the bottom; in a very wide window
+ * the content keeps to a centred column. On a very short screen the starter questions scroll, and the typing row
+ * and the status line stay. The bubble's own element takes room at the end of the page, so the
  * page needs no padding for it.
  *
  * Slim band, chip and footer (#246, owner 12 Dec 2026): the band with tabs is one slim navy block with
  * the page tabs inside it; at phone width the tabs show short labels, and a controls row in chip mode
  * folds into one chip that opens the same row in a sheet from the bottom of the screen.
- * Stacking: bubble 40, filter sheet backdrop 42 and sheet 43, the dimmed page 44 and the chat window 45.
+ * Stacking: bubble 40, filter sheet backdrop 42 and sheet 43, the dimmed page 44, the chat window 45, and the
+ * bubble 46 while the window is open.
  */
 
 .xbt-top { display: grid; gap: 16px; min-width: 0; }
@@ -150,10 +156,16 @@
 .xbt-sheet-title { font-family: var(--font-display); font-weight: 400; font-size: 1.25rem; line-height: 1.3; margin: 0; }
 
 /* 3. Ask Claude: the bubble, and the chat window over the dimmed page */
+.xbt-fab, .xbt-chat {
+  /* The right edge of both: the 56px bubble 12px outside the page's column, never closer than 16px to the screen's
+     edge. --xbt-bar-w is the room the page's scroll bar had, set only while the window is open. */
+  --xbt-chat-right: calc(max(16px + env(safe-area-inset-right, 0px),
+    (100% - var(--xbt-bar-w, 0px) - var(--xbt-page-w, 1200px)) / 2 - 68px) + var(--xbt-bar-w, 0px));
+}
 .xbt-chat-root { height: calc(88px + env(safe-area-inset-bottom, 0px)); }   /* the bubble's own room at the page's end */
 .xbt-chat-root [hidden], .xbt-chat[hidden], .xbt-fab[hidden] { display: none !important; }
 .xbt-fab {
-  position: fixed; right: calc(16px + env(safe-area-inset-right, 0px)); bottom: calc(16px + env(safe-area-inset-bottom, 0px)); z-index: 40;
+  position: fixed; right: var(--xbt-chat-right); bottom: calc(16px + env(safe-area-inset-bottom, 0px)); z-index: 40;
   display: grid; place-items: center; width: 56px; height: 56px; padding: 0; min-height: 0;
   color: var(--on-action); background: var(--action); border: 2px solid var(--surface); border-radius: 50%; cursor: pointer;
   box-shadow: 0 4px 14px color-mix(in srgb, var(--navy) 35%, transparent);
@@ -161,12 +173,19 @@
 .xbt-fab:hover { background: var(--accent); color: var(--surface); }
 .xbt-chat-back { position: fixed; inset: 0; z-index: 44; background: var(--navy); opacity: .6; }
 .xbt-chat {
-  position: fixed; inset: 6%; z-index: 45; min-width: 0; overflow: hidden; background: var(--surface); color: var(--ink);
+  /* 88% of the page's column (the page keeps at least 16px at each side), from near the top down to 12px above the bubble. */
+  position: fixed; top: 6%; bottom: calc(84px + env(safe-area-inset-bottom, 0px)); right: var(--xbt-chat-right);
+  width: calc(.88 * min(var(--xbt-page-w, 1200px),
+    100% - var(--xbt-bar-w, 0px) - max(16px, env(safe-area-inset-left, 0px)) - max(16px, env(safe-area-inset-right, 0px))));
+  z-index: 45; min-width: 0; overflow: hidden; background: var(--surface); color: var(--ink);
   border: 1px solid var(--line-strong); border-radius: var(--radius);
-  /* Side padding that keeps the content to a centred column of at most 1100px on a very wide screen. */
+  /* Side padding that keeps the content to a centred column of at most 1100px in a very wide window. */
   --xbt-chat-pad: max(24px, calc((100% - 1100px) / 2));
 }
 .xbt-chat:focus { outline: none; }
+/* The bubble stays in its own place, over the dimmed page, also when it had moved up to keep clear of the page:
+   it goes there at once, so it never crosses the window. */
+html.xbt-chat-open .xbt-fab { z-index: 46; transform: none !important; transition: none; }
 /* The page behind does not scroll, and keeps the room its scroll bar had (the dimming covers that room too). */
 html.xbt-chat-open:not(.xbt-locked), html.xbt-chat-open:not(.xbt-locked) body { overflow: hidden; }
 html.xbt-chat-open:not(.xbt-locked) { padding-right: var(--xbt-bar-w, 0px); }
@@ -217,7 +236,7 @@ html.xbt-locked .xbt-chat-root { display: none; }
 .xbt-meta { font-size: .78rem; color: var(--muted); }
 .xbt-meta.xbt-warn { color: var(--warn); }
 /* An empty chat: the starter questions sit just above the typing row, on the side the viewer's messages take. */
-.xbt-starters { margin-top: auto; display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; min-width: 0; padding: 12px var(--xbt-chat-pad); }
+.xbt-starters { margin-top: auto; min-height: 0; overflow-y: auto; display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; min-width: 0; padding: 12px var(--xbt-chat-pad); }
 .xbt-starter { font-weight: 400; font-size: .85rem; padding: 4px 10px; text-align: left; }
 /* The typing row, the reason and the status line stay at the bottom, under a line. */
 .xbt-in { flex: none; display: grid; gap: 4px; min-width: 0; border-top: 1px solid var(--line); padding: 10px var(--xbt-chat-pad) 0; }
@@ -279,7 +298,7 @@ html.xbt-locked .xbt-chat-root { display: none; }
   .xbt-controls > * { width: 100%; }
   .xbt-seg { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; }
   .xbt-seg .xbt-btn + .xbt-btn { margin-left: 0; }
-  .xbt-starters { flex-direction: column; align-items: stretch; }
+  .xbt-starters { flex-direction: column; flex-wrap: nowrap; align-items: stretch; }
   .xbt-starter { width: 100%; }
   .xbt-actions { flex-direction: column; align-items: stretch; }
   .xbt-ask textarea { font-size: 16px; }
@@ -287,10 +306,10 @@ html.xbt-locked .xbt-chat-root { display: none; }
   /* The tick list opens in the flow under its button, full width, so it never runs off the screen. */
   .xbt-multi-pop { position: static; min-width: 0; max-width: none; margin-top: 4px; }
   .xbt-multi-find { font-size: 16px; }
-  /* The chat window is the whole screen. */
+  /* The chat window is the whole screen, but for the bubble's row. */
   .xbt-chat {
-    inset: 0; border: 0; border-radius: 0; --xbt-chat-pad: 16px;
-    padding: env(safe-area-inset-top, 0px) 0 env(safe-area-inset-bottom, 0px); background: linear-gradient(var(--navy) 50%, var(--surface) 50%);
+    inset: 0 0 calc(84px + env(safe-area-inset-bottom, 0px)); width: auto; border: 0; border-radius: 0; --xbt-chat-pad: 16px;
+    padding: env(safe-area-inset-top, 0px) 0 0; background: linear-gradient(var(--navy) 50%, var(--surface) 50%);
   }
   .xbt-ask { background: var(--surface); }
   /* The heading and the buttons share the first row; the line under them takes the whole width. */
@@ -317,6 +336,19 @@ html.xbt-locked .xbt-chat-root { display: none; }
   .xbt-ctl-chip.xbt-open .xbt-sheet-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
   .xbt-ctl-chip.xbt-open .xbt-sheet-back { display: block; position: fixed; inset: 0; z-index: 42; background: var(--navy); opacity: .45; }
 }
+/* A very short screen (a phone on its side, a laptop at 200% zoom): only what is needed to ask and read. */
+@media (max-height: 480px) {
+  .xbt-chat { top: 8px; }
+  .xbt-ask-headrow { padding-block: 6px; align-items: center; }
+  .xbt-ask-head p { display: none; }
+  .xbt-in .xbt-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }   /* still the box's name */
+  .xbt-starters, .xbt-log { padding-block: 8px; }
+  .xbt-in { padding-top: 8px; }
+  .xbt-in textarea { max-height: max(44px, 20vh); }
+  .xbt-reason { padding-top: 4px; }
+  .xbt-status { padding-block: 4px 8px; }
+}
+@media (max-height: 480px) and (max-width: 640px) { .xbt-chat { top: 0; } }
 @media (max-width: 640px), (pointer: coarse) {
   .xbt-btn, .xbt-ask select, .xbt-controls select, .xbt-multi-btn, .xbt-multi-find, .xbt-check { min-height: 44px; }
   .xbt-btn.xbt-link { min-height: 44px; padding: 0 4px; }

@@ -688,6 +688,9 @@
     }
     function today() { return cfg.today ? cfg.today() : new Date().toLocaleDateString("en-SG", { timeZone: "Asia/Singapore", day: "numeric", month: "short", year: "numeric" }); }
     function record(entry) { ledgerAdd(S.ledger, entry.result); }
+    // The snapshot's figures count as given once Claude answered from it, whole or in part: after a try that got
+    // no answer the next question can go with the tools, and Claude has then not seen them.
+    function recordSnapshot(snap, answer) { if (snap && answer.trim()) ledgerAdd(S.ledger, snap.views); }   // not detail_level: it is not a figure of the data
     // Figures the page's own rules state with their wording (for example "about 9 months ahead") count as given.
     function checkCtx() { return { ledger: S.ledger, questions: S.questions, rules: str(cfg.rules.page), allowEstimates: !!cfg.allowEstimates }; }
     function clear() { S.gen++; S.history = []; S.questions = []; S.ledger = newLedger(); S.noTools = false; }
@@ -715,16 +718,16 @@
         }
       }
       if (!retried) S.questions.push(q);
+      var snap = null;
       try {
         var lim = await limits();
-        var useTools = !!(lim && lim.tools) && !S.noTools;
+        var useTools = !!(lim && lim.tools) && !S.noTools && !retried;
         var maxCount = useTools && lim.tools.maxCount > 0 ? lim.tools.maxCount : 0;
         var tools = useTools ? buildTools(cfg.views, cfg.viewParams, cfg.tools, record, maxCount) : null;
-        var snap = useTools ? null : fitSnapshot(cfg.views, SNAPSHOT_MAX_BYTES.snapshot);
+        snap = useTools ? null : fitSnapshot(cfg.views, SNAPSHOT_MAX_BYTES.snapshot);
         if (!useTools && !snap) throw fail("prompt_too_large");
         var built = buildTurns(lead(useTools, tools ? tools.map(function (t) { return t.name; }) : [], snap ? JSON.stringify(snap) : ""), S.history, q, lim && lim.maxPromptBytes);
         if (!built) throw fail("prompt_too_large");
-        if (snap) ledgerAdd(S.ledger, snap.views);          // not detail_level: it is not a figure of the data
         if (cfg.viewNow) ledgerAdd(S.ledger, cfg.viewNow());
         var opts = Object.assign({ signal: o.signal, cache: false, onText: function (ev) { if (gen === S.gen && o.onText) o.onText(str(ev && ev.text)); } },
           { model: MODEL.id, modelTier: MODEL.tier, effort: MODEL.effort });
@@ -732,9 +735,13 @@
         var res = await cfg.sample(built.turns, opts);
         if (gen !== S.gen) return { text: "", meta: "", stale: true };
         var text = str(res && res.text);
+        // The snapshot was answered where the tools were refused: this chat stays in snapshot mode. A second try that
+        // failed too says nothing about the tools (the viewer's account, say), so the next question has them again.
+        if (retried && text.trim()) S.noTools = true;
+        recordSnapshot(snap, text);
         var check = checkAnswer(text, checkCtx());
         var who = answeredBy(res), cm = checkMeta(check);
-        S.history.push({ role: "user", content: q }, { role: "assistant", content: text });
+        S.history.push({ role: "user", content: q }, { role: "assistant", content: text.trim() ? text : "[no answer]" });   // an empty turn is refused, with every question after it
         return {
           text: text, check: check, snapshotMode: !useTools, blocked: false,
           warn: who.warn || !check.ok,
@@ -747,9 +754,10 @@
         var er = describeError(e, cfg.makeRef);
         if (e && (e.code === "invalid_request" || e.code === "tools_unavailable")) logRefusal(e, q);
         // Tools refused by the host: answer the same question once more, in snapshot mode.
-        if (er.noTools && useTools && !retried) { S.noTools = true; return send(question, o, true); }
+        if (er.noTools && useTools && !retried) return send(question, o, true);
         var partial = er.keep && e && typeof e.text === "string" ? e.text : "";
         // An interrupted answer is checked too: its figures reach the viewer like a whole answer's.
+        recordSnapshot(snap, partial);
         var pc = partial ? checkAnswer(partial, checkCtx()) : null;
         S.history.push({ role: "user", content: q }, { role: "assistant", content: partial ? partial + "\n[answer interrupted]" : "[no answer: " + er.text + "]" });
         return { text: partial, meta: [partial ? "Answer interrupted." : "", er.text, pc ? checkMeta(pc) : ""].filter(Boolean).join(" "), warn: true, off: !!er.off, error: str(e && e.code) || "error", check: pc };
