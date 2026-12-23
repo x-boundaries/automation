@@ -30,9 +30,11 @@ What one run does (``observe`` or ``apply``)
 4. Counts in-store uses per code (design r1 6.2): one completed receipt
    (not cancelled, total above zero) in the code's days, either naming the
    code in its remark, or carrying the traveller's MemberNo and a member-rate
-   line while the traveller was not ``MEMBER`` (the tool's own record of the
-   day it first saw them as ``MEMBER``). Each receipt counts once. Recounted
-   from the receipts every run, never "add one".
+   line on a day the traveller was not ``MEMBER`` (the tool's own history of
+   the days it saw the record as ``MEMBER`` and as another type, table
+   ``type_spans``). When the membership ends (the record's type is changed,
+   nothing else), sales count again (INT-AUT355-007). Each receipt counts
+   once. Recounted from the receipts every run, never "add one".
 5. Decides per open code: total = online (``asyncUsageCount``) + in-store.
    Total 3 or more: close. Else the limit is 3 - in-store, never above what
    this tool lowered it from and never above 3. No Shopify write at all when
@@ -104,9 +106,10 @@ the n8n workflow "XT Till Status - Error Email", which mails it through
 "XB Ops Alert Email" (system ``XT-TILL``), each problem at most once a day.
 
 Privacy: the ledger (private state root on the VM) keeps code IDs and names,
-the travellers' MemberNos, this tool's writes and counts, and added uses'
-receipt keys and numbers with the job tag that added them. Output carries
-codes, counts, code names and MemberNos masked to the last 3 characters.
+the travellers' MemberNos and the days they were seen as ``MEMBER`` or not,
+this tool's writes and counts, and added uses' receipt keys and numbers with
+the job tag that added them. Output carries codes, counts, code names and
+MemberNos masked to the last 3 characters.
 """
 
 from __future__ import annotations
@@ -124,8 +127,8 @@ import sqlite3
 import sys
 import time
 import uuid
-from contextlib import contextmanager
-from dataclasses import dataclass, field
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from datetime import time as time_of_day
 from decimal import Decimal, InvalidOperation
@@ -1268,15 +1271,92 @@ def token_provider(connection: sync.ShopifyConnection, environ: Mapping[str, str
 # Counting (pure): design r1 6.2 and 6.3
 # --------------------------------------------------------------------------
 
+KIND_MEMBER = "member"
+KIND_OTHER = "other"
+
+
+def type_kind(member_type: str | None, xt_type: str | None) -> str | None:
+    """What a record's type says about the membership: ``member``; ``other``
+    (``GUEST``, ``Default`` or the traveller type: not a membership); None, a
+    type this tool does not know, which says nothing."""
+
+    if member_type == MEMBER:
+        return KIND_MEMBER
+    if member_type in NON_MEMBER_TYPES or (member_type is not None and member_type == xt_type):
+        return KIND_OTHER
+    return None
+
+
+@dataclass(frozen=True)
+class TypeSpan:
+    """One stretch of runs that saw a code's record as one kind: the first
+    and the last Singapore day of those sightings (``type_spans`` row)."""
+
+    kind: str  # KIND_MEMBER, KIND_OTHER
+    member_no: str
+    first_day: date
+    last_day: date
+
+
+@dataclass(frozen=True)
+class MemberDays:
+    """The days a code's traveller counts as ``MEMBER``: ``(start, end)``
+    pairs, ``end`` being the first day that is not one. ``start`` None: from
+    the code's first day; ``end`` None: still a member."""
+
+    ranges: tuple[tuple[date | None, date | None], ...] = ()
+
+    def covers(self, day: date) -> bool:
+        return any((start is None or start <= day) and (end is None or day < end) for start, end in self.ranges)
+
+
+def see_type(spans: tuple[TypeSpan, ...], member_no: str, kind: str | None, today: date) -> tuple[TypeSpan, ...]:
+    """The history after a run on ``today`` saw the record as ``kind``. Only
+    the newest span's last day ever moves, and only later; else a span is
+    added. An unknown type (None) changes nothing, and another record that is
+    not a ``MEMBER`` never ends a membership."""
+
+    if kind is None:
+        return spans
+    if spans:
+        last = spans[-1]
+        same_record = sync.member_no_key(last.member_no) == sync.member_no_key(member_no)
+        if last.kind == kind and same_record:
+            return spans[:-1] + (replace(last, last_day=max(last.last_day, today)),)
+        if last.kind == KIND_MEMBER and kind == KIND_OTHER and not same_record:
+            return spans
+    return spans + (TypeSpan(kind, member_no, today, today),)
+
+
+def member_days(spans: tuple[TypeSpan, ...]) -> MemberDays:
+    """The member days a history gives. A day nobody saw next to a member
+    span is a member day (only an under-count is accepted): a membership
+    starts the day after the record was last seen as another type, and ends
+    on the first day it was seen as another type, never on a day it was also
+    seen as ``MEMBER``."""
+
+    ranges: list[tuple[date | None, date | None]] = []
+    for index, span in enumerate(spans):
+        if span.kind != KIND_MEMBER:
+            continue
+        start = min(span.first_day, spans[index - 1].last_day + timedelta(days=1)) if index else None
+        end = None
+        if index + 1 < len(spans):
+            after = spans[index + 1]
+            end = after.first_day if after.kind == KIND_MEMBER else max(after.first_day, span.last_day + timedelta(days=1))
+        ranges.append((start, end))
+    return MemberDays(tuple(ranges))
+
+
 @dataclass(frozen=True)
 class Traveller:
     """A code's AutoCount record as matched: ``member_no`` (None when no
-    record), its type today and ``member_since``: the Singapore day this tool
-    first saw it as MEMBER (receipts on or after it are member-rate sales)."""
+    record), its type today and the days it counts as ``MEMBER`` (receipts
+    rung on them are member-rate sales, never uses)."""
 
     member_no: str | None
     member_type: str | None
-    member_since: date | None
+    member_days: MemberDays
     status: str  # matched, member, xt_type, no_till_record, no_phone, memberno_conflict, link_conflict, type_other, phone_shared, code_phone_conflict
 
     def __repr__(self) -> str:
@@ -1342,11 +1422,11 @@ def count_uses(codes: list[XtCode], travellers: Mapping[str, Traveller], receipt
     code: the code named in its remark; else a use added by hand (#508,
     ``added``: DocKey -> code GID, each one already passed
     ``added_use_problem`` and is named in no remark); else, by the
-    traveller's MemberNo with a member-rate line while not MEMBER, the code
-    of that traveller that ends first and still has uses left (else the
-    first that ends). Only completed receipts (``Cancelled`` 'F', total
-    above zero) in the code's days count. A record of the traveller type
-    (``xt_type``, slice S2) is not ``MEMBER``. ``attribution`` (#508), when
+    traveller's MemberNo with a member-rate line on a day that is not one of
+    the code's member days, the code of that traveller that ends first and
+    still has uses left (else the first that ends). Only completed receipts
+    (``Cancelled`` 'F', total above zero) in the code's days count. A record
+    of the traveller type (``xt_type``, slice S2) is not ``MEMBER``. ``attribution`` (#508), when
     given, gets each counted receipt's DocKey -> the code GID it counted for.
 
     Uses fixed to a code (a remark, an added use) count first; only then do
@@ -1383,9 +1463,9 @@ def count_uses(codes: list[XtCode], travellers: Mapping[str, Traveller], receipt
         candidates = []
         for code in by_member.get(sync.member_no_key(str(receipt["member_no"])), []):
             person = travellers[code.gid]
-            if person.member_type not in NON_MEMBER_TYPES and person.member_type != MEMBER and (xt_type is None or person.member_type != xt_type):
+            if type_kind(person.member_type, xt_type) is None:
                 continue  # a type this tool does not know: never counted
-            if person.member_since is not None and day is not None and day >= person.member_since:
+            if day is not None and person.member_days.covers(day):
                 continue  # member rate, not an XT use
             if in_code_days(code, day):
                 candidates.append(code)
@@ -1463,9 +1543,9 @@ def added_use_problem(code: XtCode, person: Traveller | None, receipt: Mapping[s
     if not in_code_days(code, day):
         return "receipt_outside_code_days"
     if person is not None and person.member_no is not None:
-        if person.member_type not in NON_MEMBER_TYPES and person.member_type != MEMBER and (xt_type is None or person.member_type != xt_type):
+        if type_kind(person.member_type, xt_type) is None:
             return "traveller_type_other"
-        if person.member_since is not None and day >= person.member_since:
+        if person.member_days.covers(day):
             return "traveller_member"
     return None
 
@@ -1666,6 +1746,29 @@ CREATE TRIGGER added_uses_removed_stay BEFORE UPDATE ON added_uses
   WHEN OLD.removed_at IS NOT NULL BEGIN SELECT RAISE(ABORT, 'added_use_removed'); END;
 """
 ADDED_USES_TABLE = "added_uses"
+# #355 row 21 (INT-AUT355-007): per code, the days runs saw the traveller's
+# record as MEMBER or as another type. Added in place with no version change,
+# for the same readers as ``added_uses``; older code ignores it and goes on
+# with ``travellers.member_since``, which is still written. It only grows: the
+# newest row's last day may move later, nothing else changes.
+LEDGER_SCHEMA_SPANS = """
+CREATE TABLE type_spans(
+  span_id INTEGER PRIMARY KEY,
+  code_gid TEXT NOT NULL CHECK (code_gid GLOB 'gid://shopify/DiscountCodeNode/[1-9]*'),
+  member_no TEXT NOT NULL CHECK (length(member_no) > 0),
+  kind TEXT NOT NULL CHECK (kind IN ('member', 'other')),
+  first_day TEXT NOT NULL CHECK (first_day GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'),
+  last_day TEXT NOT NULL CHECK (last_day GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'),
+  CHECK (first_day <= last_day));
+CREATE INDEX type_spans_code ON type_spans(code_gid, span_id);
+CREATE TRIGGER type_spans_no_delete BEFORE DELETE ON type_spans BEGIN SELECT RAISE(ABORT, 'type_span_immutable'); END;
+CREATE TRIGGER type_spans_binding_immutable BEFORE UPDATE OF span_id, code_gid, member_no, kind, first_day ON type_spans
+  BEGIN SELECT RAISE(ABORT, 'type_span_immutable'); END;
+CREATE TRIGGER type_spans_only_the_newest_grows BEFORE UPDATE OF last_day ON type_spans
+  WHEN NEW.last_day <= OLD.last_day OR EXISTS (SELECT 1 FROM type_spans WHERE code_gid = OLD.code_gid AND span_id > OLD.span_id)
+  BEGIN SELECT RAISE(ABORT, 'type_span_immutable'); END;
+"""
+TYPE_SPANS_TABLE = "type_spans"
 MOVE_OPEN_STATES = ("INTENT", "UNCERTAIN")
 
 
@@ -1684,27 +1787,31 @@ class XtLedger:
             tables = {row[0] for row in self.conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
             s2_tables = {"periods", "type_moves", "move_releases", "tag_writes"}
             if not (version == 0 and not tables) and (version not in LEDGER_VERSIONS or "code_writes" not in tables
-                                                      or (version == 1 and tables & (s2_tables | {ADDED_USES_TABLE}))
+                                                      or (version == 1 and tables & (s2_tables | {ADDED_USES_TABLE, TYPE_SPANS_TABLE}))
                                                       or (version == 2 and not s2_tables <= tables)):
                 raise dl.DirectLocalError("xt_ledger_not_recognised")
             for pragma in ("journal_mode=WAL", "synchronous=FULL", "foreign_keys=ON", "trusted_schema=OFF", "recursive_triggers=ON"):
                 self.conn.execute(f"PRAGMA {pragma}")
             if version < SCHEMA_VERSION:
-                # A new ledger, or a slice S1 ledger: the S2 tables (and #508's
-                # added uses) are added in the same transaction as the version
-                # (all or nothing).
+                # A new ledger, or a slice S1 ledger: the S2 tables, #508's
+                # added uses and the type history are added in the same
+                # transaction as the version (all or nothing).
                 with self.tx() as conn:
                     for statement in dl._split_sql(LEDGER_SCHEMA) if version == 0 else []:
                         conn.execute(statement)
-                    for statement in dl._split_sql(LEDGER_SCHEMA_S2) + dl._split_sql(LEDGER_SCHEMA_ADDED):
-                        conn.execute(statement)
+                    for schema in (LEDGER_SCHEMA_S2, LEDGER_SCHEMA_ADDED, LEDGER_SCHEMA_SPANS):
+                        for statement in dl._split_sql(schema):
+                            conn.execute(statement)
                     conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
-            elif ADDED_USES_TABLE not in tables:
-                # #508: a version 2 ledger made before the added uses gets the
-                # table in place, in one transaction, with no version change.
-                with self.tx() as conn:
-                    for statement in dl._split_sql(LEDGER_SCHEMA_ADDED):
-                        conn.execute(statement)
+            else:
+                # A version 2 ledger made before the added uses (#508) or the
+                # type history gets the table in place, each in one
+                # transaction, with no version change.
+                for table, schema in ((ADDED_USES_TABLE, LEDGER_SCHEMA_ADDED), (TYPE_SPANS_TABLE, LEDGER_SCHEMA_SPANS)):
+                    if table not in tables:
+                        with self.tx() as conn:
+                            for statement in dl._split_sql(schema):
+                                conn.execute(statement)
         except sqlite3.DatabaseError:
             if self.conn is not None:
                 self.conn.close()
@@ -1844,37 +1951,71 @@ class XtLedger:
         return {"original": limits[0]["value_before"] if limits else None, "last_limit": limits[-1]["value_after"] if limits else None,
                 "closed_in_store": closes[-1]["in_store"] if closes else None}
 
-    def traveller(self, code_gid: str, member_no: str | None, member_type: str | None, today: date, created_day: date | None,
-                  *, record: bool = True) -> date | None:
-        """Records the code's traveller and returns ``member_since``: the
-        first day this tool saw the record as MEMBER (the code's first day
-        when the very first sighting was already MEMBER). Set once.
-        ``record`` false (#508 ``add-use`` checks): the same answer, nothing
-        written."""
+    def type_spans(self, code_gid: str) -> tuple[TypeSpan, ...]:
+        return tuple(TypeSpan(row["kind"], row["member_no"], date.fromisoformat(row["first_day"]), date.fromisoformat(row["last_day"]))
+                     for row in self.conn.execute("SELECT * FROM type_spans WHERE code_gid = ? ORDER BY span_id", (code_gid,)))
 
-        if not record:
-            row = self.conn.execute("SELECT member_since FROM travellers WHERE code_gid = ?", (code_gid,)).fetchone()
-            if row is not None and row["member_since"] is not None:
-                return date.fromisoformat(row["member_since"])
-            if member_type != MEMBER:
-                return None
-            return (created_day or today) if row is None else today
-        now = dl.ts(self.now())
-        with self.tx() as conn:
+    @staticmethod
+    def _with_older_record(spans: tuple[TypeSpan, ...], row: sqlite3.Row | None, member_no: str, xt_type: str | None,
+                           today: date) -> tuple[TypeSpan, ...]:
+        """The history plus what only code from before ``type_spans`` recorded
+        in ``travellers`` (an update, or a rollback and back). That code kept
+        no day the record was last seen, so its last known kind holds up to
+        ``today``: the first run counts each code as that code did."""
+
+        if row is None or any(span.kind == KIND_MEMBER for span in spans):
+            return spans
+        member_no = row["member_no"] or member_no
+        first_seen = dl.parse_ts(row["first_seen_at"]).astimezone(SGT).date()
+        if row["member_since"] is None:
+            if not spans and type_kind(row["first_type"], xt_type) == KIND_OTHER:
+                spans = see_type(see_type(spans, member_no, KIND_OTHER, first_seen), member_no, KIND_OTHER, today)
+            return spans
+        since = date.fromisoformat(row["member_since"])
+        if row["first_type"] != MEMBER:
+            for day in (since,) if spans else (first_seen, since):
+                spans = see_type(spans, member_no, KIND_OTHER, day)
+        return see_type(see_type(spans, member_no, KIND_MEMBER, since), member_no, KIND_MEMBER, today)
+
+    def _save_spans(self, conn: sqlite3.Connection, code_gid: str, before: tuple[TypeSpan, ...], after: tuple[TypeSpan, ...]) -> None:
+        """Writes what ``see_type`` changed: the newest row's last day, new rows."""
+
+        if before and after[len(before) - 1] != before[-1]:
+            conn.execute("UPDATE type_spans SET last_day = ? WHERE span_id = (SELECT MAX(span_id) FROM type_spans WHERE code_gid = ?)",
+                         (after[len(before) - 1].last_day.isoformat(), code_gid))
+        conn.executemany("INSERT INTO type_spans(code_gid, member_no, kind, first_day, last_day) VALUES (?, ?, ?, ?, ?)",
+                         [(code_gid, span.member_no, span.kind, span.first_day.isoformat(), span.last_day.isoformat())
+                          for span in after[len(before):]])
+
+    def traveller(self, code_gid: str, member_no: str, member_type: str, today: date, created_day: date | None, *,
+                  xt_type: str | None, record: bool = True) -> tuple[MemberDays, bool]:
+        """Records what this run saw of the code's traveller. Returns the
+        code's member days and whether this run saw a membership end.
+        ``member_since`` (the first day seen as ``MEMBER``, set once) is only
+        for older code after a rollback. ``record`` false (#508 ``add-use``
+        checks): the same answer, nothing written."""
+
+        with self.tx() if record else nullcontext(self.conn) as conn:
             row = conn.execute("SELECT * FROM travellers WHERE code_gid = ?", (code_gid,)).fetchone()
-            if row is None:
-                since = (created_day or today) if member_type == MEMBER else None
-                conn.execute("INSERT INTO travellers(code_gid, member_no, first_type, first_seen_at, member_since) VALUES (?, ?, ?, ?, ?)",
-                             (code_gid, member_no, member_type, now, since.isoformat() if since else None))
-                return since
-            if row["member_since"] is not None:
-                return date.fromisoformat(row["member_since"])
-            if member_type == MEMBER:
-                conn.execute("UPDATE travellers SET member_since = ?, member_no = ? WHERE code_gid = ?", (today.isoformat(), member_no, code_gid))
-                return today
-            if member_no is not None and row["member_no"] != member_no:
-                conn.execute("UPDATE travellers SET member_no = ? WHERE code_gid = ?", (member_no, code_gid))
-            return None
+            stored = self.type_spans(code_gid)
+            known = self._with_older_record(stored, row, member_no, xt_type, today)
+            spans = see_type(known, member_no, type_kind(member_type, xt_type), today)
+            if record:
+                self._save_spans(conn, code_gid, stored, spans)
+                self._save_traveller(conn, row, code_gid, member_no, member_type, today, created_day)
+        ended = bool(known) and known[-1].kind == KIND_MEMBER and spans[-1].kind == KIND_OTHER
+        return member_days(spans), ended
+
+    def _save_traveller(self, conn: sqlite3.Connection, row: sqlite3.Row | None, code_gid: str, member_no: str, member_type: str,
+                        today: date, created_day: date | None) -> None:
+        if row is None:
+            since = (created_day or today) if member_type == MEMBER else None
+            conn.execute("INSERT INTO travellers(code_gid, member_no, first_type, first_seen_at, member_since) VALUES (?, ?, ?, ?, ?)",
+                         (code_gid, member_no, member_type, dl.ts(self.now()), since.isoformat() if since else None))
+        elif row["member_since"] is None and member_type == MEMBER:
+            conn.execute("UPDATE travellers SET member_since = ?, member_no = ? WHERE code_gid = ?", (today.isoformat(), member_no, code_gid))
+        elif row["member_since"] is None and row["member_no"] != member_no:
+            conn.execute("UPDATE travellers SET member_no = ? WHERE code_gid = ?", (member_no, code_gid))
 
     # -- slice S2: periods, type moves, tag writes ---------------------------
     def open_periods(self) -> list[sqlite3.Row]:
@@ -2628,11 +2769,15 @@ class XtEngine:
             else:
                 status = "matched"
             if status != "matched":
-                people[code.gid] = Traveller(None, None, None, status)
+                people[code.gid] = Traveller(None, None, MemberDays(), status)
                 summary.count(f"till_status:{status}")
                 continue
             member_no, member_type = found[0]
-            since = self.ledger.traveller(code.gid, member_no, member_type, today, code.created_day, record=self._record)
+            days, ended = self.ledger.traveller(code.gid, member_no, member_type, today, code.created_day,
+                                                xt_type=self.config.xt_member_type, record=self._record)
+            if ended:  # shown in the run, no alert: nothing to do, the code's sales count again (INT-AUT355-007)
+                summary.count("membership_ended")
+                summary.ref("membership_ended", code.name, member_no)
             if member_type == MEMBER:
                 status = "member"
             elif member_type == self.config.xt_member_type:
@@ -2640,7 +2785,7 @@ class XtEngine:
             elif member_type not in NON_MEMBER_TYPES:
                 status = "type_other"
             summary.count(f"till_status:{status}")
-            people[code.gid] = Traveller(member_no, member_type, since, status)
+            people[code.gid] = Traveller(member_no, member_type, days, status)
         return people
 
     def _guards(self, snapshot: Mapping[str, Any], now: datetime, summary: RunSummary) -> bool:
