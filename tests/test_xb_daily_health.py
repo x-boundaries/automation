@@ -1086,6 +1086,9 @@ class MemberRemovalsTests(unittest.TestCase):
         for change in ({"open__uncertain": 1}, {"open__held": 2}, {"open__uncertain": 1, "open__held": 1}):
             e = self.removals(removals_status(**change))
             self.assertEqual((e["verdict"], e["reasons"]), ("FAIL", ["writes_open"]), change)
+            # A run its STOP file ended says both: the pause never hides the open write (#325 row 15).
+            e = self.removals(removals_status(run_stopped="stop_file_present", **change))
+            self.assertEqual((e["verdict"], e["reasons"]), ("FAIL", ["writes_open", "paused_by_stop_file"]), change)
 
     def test_worst_case_keeps_the_fail_reasons_and_their_detail(self):
         status = removals_status(finished_at="2026-11-18T01:00:00+08:00", result="refused", exit=2,
@@ -2727,6 +2730,22 @@ class N8nBackupTests(unittest.TestCase):
         write(tmp / "n8n-production-20231115-0300" / "n8n-production-20231115-0300.zip", 1700080000)
         self.assertEqual(health.newest_zip_time(tmp), datetime.fromtimestamp(1700080000, SGT))
         self.assertEqual(verdict(), ("OK", []))
+
+    def test_an_empty_zip_alone_in_its_dated_folder_is_not_a_backup(self):
+        """#325 row 14: nothing lies beside the zip, so only its size shows that it is no backup."""
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+
+        def backup(day, stamp, data):
+            path = tmp / ("n8n-production-202311%s-0300" % day) / ("n8n-production-202311%s-0300.zip" % day)
+            path.parent.mkdir()
+            path.write_bytes(data)
+            os.utime(path, (stamp, stamp))
+
+        backup("16", 1700090000, b"")
+        self.assertIsNone(health.newest_zip_time(tmp))
+        backup("15", 1700000000, b"fake")
+        self.assertEqual(health.newest_zip_time(tmp), datetime.fromtimestamp(1700000000, SGT))  # the last good one
 
     def test_a_zip_left_by_a_run_that_failed_partway_is_not_a_backup(self):
         """Row 11: the job deletes its source files only once the zip is complete, so a zip that still has them (or
