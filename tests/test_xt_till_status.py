@@ -2815,6 +2815,7 @@ class MemberDaysTests(Base):
             4: ("GUEST", "2026-11-20", "GUEST", 1, 2),  # became one, and it ended before the update
             5: ("Default", None, "MEMBER", 2, 2),  # first seen as MEMBER by the first run after the update
             6: ("OTHER", None, "MEMBER", 0, 0),  # the one exception: first seen with an unknown type, so its 2 uses go
+            7: ("TREKKERS", None, "MEMBER", 2, 2),  # first seen on the trip type, which is a known type: its 2 uses stay
         }
         self.old_ledger([(code_gid(n), sg(n), first, seen, since) for n, (first, since, _t, _a, _b) in people.items()])
         for n, (_first, _since, member_type, _a, _b) in people.items():
@@ -2831,7 +2832,7 @@ class MemberDaysTests(Base):
         conn = self.ledgers[0].conn
         self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 2)
         self.assertEqual([row[0] for row in conn.execute("SELECT member_since FROM travellers ORDER BY rowid")],
-                         ["2026-11-01", "2026-11-20", None, "2026-11-20", TODAY.isoformat(), TODAY.isoformat()])  # as the old code writes it
+                         ["2026-11-01", "2026-11-20", None, "2026-11-20", *[TODAY.isoformat()] * 3])  # as the old code writes it
 
     def test_a_member_whose_number_changed_can_still_end(self):
         """The code's link moves to another record that is a MEMBER too; that
@@ -2934,6 +2935,20 @@ class MemberDaysTests(Base):
         self.assertEqual(add(code_name=code.name, receipt=after, by=JOB, apply=False)["in_store_uses_after"], 1)
         self.assertEqual(add(code_name=code.name, receipt=after, by=JOB, apply=True)["in_store_uses_after"], 1)
         self.assertEqual(self.spans(), before)
+
+    def test_add_use_takes_a_receipt_of_a_traveller_on_the_trip_type(self):
+        """The trip type is no membership for ``add-use`` either. Here it is
+        also what ends one: no run has seen the record on it yet."""
+        code, _ = self.guest_code(1, member_type="MEMBER")
+        self.on(0)
+        self.book.members[sg(1)] = "TREKKERS"
+        self.now += timedelta(days=1)
+        self.sale(1)  # counts by its member number
+        receipt = self.book.doc_no(self.book.receipt(None, day(1)))
+        for apply in (False, True):
+            result = self.engine().add_use(code_name=code.name, receipt=receipt, by=JOB, apply=apply)
+            self.assertEqual((result["in_store_uses"], result["in_store_uses_after"]), (1, 2))
+        self.assertEqual(self.uses(self.on(1)), 2)
 
     def test_the_history_only_grows(self):
         self.guest_code(1)

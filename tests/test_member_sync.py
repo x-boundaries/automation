@@ -80,6 +80,13 @@ def em(n: int) -> str:
 FOREIGN_DIGITS = "60" + "1" + "2000" + "0001"
 
 
+def plus_65_typed_with_a_gap(n: int) -> tuple[str, ...]:
+    """#268 row 49: ``sg(n)`` as a member number typed ``+65`` with a space or dash inside the 8 digits."""
+
+    first, last = local(n)[:4], local(n)[4:]
+    return (f"+65{first} {last}", f"+65{first}-{last}", f"+65 {first} {last}", f"+65-{first}-{last}")
+
+
 def gid(n: int) -> str:
     return f"gid://shopify/Customer/{700000 + n}"
 
@@ -9875,6 +9882,19 @@ class ImportForeignMemberNoTests(ImportTestCase):
                     self.assertEqual(self.outcome(result, mine), ["bf2_phone_shared_in_ac2"])
                     self.assertNotIn(plus(mine.lstrip("+")), [c.get("phone") for c in self.shopify.created])
 
+    def test_a_plus_65_number_typed_with_a_gap_is_held_with_digits_added(self):
+        # Row 49: a space or dash inside the 8 digits; that member's own MobilePhone is empty or another number.
+        for holder in plus_65_typed_with_a_gap(1):
+            for phone in (None, plus(sg(9))):
+                for mine in (local(1) + "12", "+" + local(1) + "1"):
+                    with self.subTest(space=" " in holder, dash="-" in holder, holder_length=len(holder), phone=phone is not None, plus=mine[0] == "+"):
+                        self.fresh()
+                        self.add(holder, phone=phone, email=em(1))
+                        self.add(mine, "Bravo Other", phone=None, email=em(2))
+                        result = self.import_call(apply=True)
+                        self.assertEqual(self.outcome(result, mine), ["bf2_phone_shared_in_ac2"])
+                        self.assertNotIn(plus(mine.lstrip("+")), [c.get("phone") for c in self.shopify.created])
+
     def test_foreign_numbers_that_share_their_first_digits_are_sent(self):
         # Row 44: nobody holds the 8 digits themselves, so nothing is held;
         # a foreign MobilePhone is never read as a number with digits added.
@@ -9973,7 +9993,7 @@ class MemberNumberCountTests(GoLiveTestCase):
     """#268 row 44: ``member-number-count``, the read-only count of member
     numbers that are 10 to 15 digits alone."""
 
-    NONE_YET = {"members": 0, "with_email": 0, "by_length": {}, "by_country_code": {}, "consecutive": {"runs": 0, "numbers": 0, "longest_run": 0},
+    NONE_YET = {"members": 0, "with_email": 0, "by_country_code_and_length": {}, "consecutive": {"runs": 0, "numbers": 0, "longest_run": 0},
                 "starts_with_singapore_number": 0, "held": 0}
 
     def count(self, members, linked=()) -> dict:
@@ -9993,8 +10013,27 @@ class MemberNumberCountTests(GoLiveTestCase):
         members += [ac2m("IMPN01", phone=plus(sg(1))), ac2m(local(1) + "12"), ac2m("999" + "0000" + "0001"), ac2m("1" + "202" + "555" + "0123")]
         group = self.count(members)["read_as_phone"]
         self.assertEqual(group, {
-            "members": 9, "with_email": 1, "by_length": {"10": 1, "11": 8}, "by_country_code": {"1": 1, "60": 6, "none": 2},
+            "members": 9, "with_email": 1, "by_country_code_and_length": {"1": {"11": 1}, "60": {"11": 6}, "none": {"10": 1, "11": 1}},
             "consecutive": {"runs": 2, "numbers": 5, "longest_run": 3}, "starts_with_singapore_number": 1, "held": 1})
+
+    def test_ten_to_fifteen_digits_are_counted(self):
+        # Row 51: the shortest and the longest full number.
+        numbers = [(FOREIGN_DIGITS + "5555")[:size] for size in (9, 10, 15)] + ["1" * 16]
+        result = self.count([ac2m(number) for number in numbers])
+        self.assertEqual((result["long_member_numbers"], result["read_as_phone"]["by_country_code_and_length"]), (2, {"60": {"10": 1, "15": 1}}))
+
+    def test_an_unusable_email_is_no_email(self):
+        # Row 51.
+        numbers = [str(int(FOREIGN_DIGITS) + step) for step in (0, 20, 40)]
+        members = [ac2m(number, email=email) for number, email in zip(numbers, (em(1), "not an email", " "))]
+        self.assertEqual(self.count(members)["to_import"]["with_email"], 1)
+
+    def test_a_plus_65_number_typed_with_a_gap_is_seen(self):
+        # Row 49.
+        for holder in plus_65_typed_with_a_gap(1):
+            with self.subTest(space=" " in holder, dash="-" in holder, holder_length=len(holder)):
+                group = self.count([ac2m(holder), ac2m(local(1) + "12")])["to_import"]
+                self.assertEqual((group["members"], group["starts_with_singapore_number"], group["held"]), (1, 1, 1))
 
     def test_to_import_is_the_unlinked_members_in_scope(self):
         numbers = [str(int(FOREIGN_DIGITS) + step) for step in (0, 20, 40, 60, 80, 100)]
@@ -10061,6 +10100,49 @@ class MemberNumberCountTests(GoLiveTestCase):
             ledger.init_meta(autocount_book=PROD_BOOK, store_gid=STORE, shop_domain=DOMAIN)
             ledger.close()
             self.assertEqual(self.cli("member-number-count", config=config), (2, {"status": "refused", "code": "sync_ledger_binding_mismatch"}))
+
+    def count_root(self) -> Path:
+        """A private state root with an empty ledger for the test book."""
+
+        root = self.private_root()
+        ledger = sync.SyncLedger(root, clock=lambda: self.now)
+        ledger.init_meta(autocount_book=TEST_BOOK, store_gid=STORE, shop_domain=DOMAIN)
+        ledger.close()
+        return root
+
+    def test_a_ledger_of_an_unknown_version_is_refused_before_any_login(self):
+        # Row 51.
+        root = self.count_root()
+        for version in (1, sync.SCHEMA_VERSION + 1):
+            conn = sqlite3.connect(root / sync.LEDGER_FILE)
+            conn.execute(f"PRAGMA user_version={version}")
+            conn.close()
+            with self.subTest(version=version), mock.patch.object(sync, "build_ac2_client", side_effect=AssertionError("login")):
+                self.assertEqual(self.cli("member-number-count", config=config_value(state_root=str(root))),
+                                 (2, {"status": "refused", "code": "sync_ledger_schema_unsupported"}))
+
+    def test_a_state_folder_others_can_open_is_refused_before_any_login(self):
+        # Row 51: a real folder with the default access of its parent.
+        holder = Path(tempfile.mkdtemp(prefix="xb-member-sync-open-"))
+        self.addCleanup(shutil.rmtree, holder, True)
+        root = holder / "state"
+        root.mkdir()
+        root.chmod(0o755)
+        shutil.copy2(self.count_root() / sync.LEDGER_FILE, root / sync.LEDGER_FILE)
+        with mock.patch.object(sync, "build_ac2_client", side_effect=AssertionError("login")):
+            code, screen = self.cli("member-number-count", config=config_value(state_root=str(root)))
+        self.assertEqual((code, screen["status"]), (2, "refused"))
+        self.assertRegex(screen["code"], "^state_root_")
+
+    def test_today_is_the_singapore_date(self):
+        # Row 51: 21 Oct 16:30 UTC is 22 Oct in Singapore, so a member whose last day was 21 Oct has expired.
+        config = config_value(state_root=str(self.count_root()), shopify_create_member_types=["MEMBER"])
+        rows = [{"member_no": number, "name": "Alpha Tester", "mobile_phone": None, "email_address": em(1), "dob": None, "member_type": "MEMBER",
+                 "is_active": "T", "expiry_date": expiry, "no_shopify": 0} for number, expiry in ((FOREIGN_DIGITS, "2026-10-21"), (self.other(), "2026-10-22"))]
+        with mock.patch.object(sync.SyncBridgeClient, "_read", lambda *_: {"members": rows}), \
+                mock.patch.object(dl, "utc_now", return_value=datetime(2026, 10, 21, 16, 30, tzinfo=timezone.utc)):
+            code, screen = self.cli("member-number-count", config=config)
+        self.assertEqual((code, screen["read_as_phone"]["members"], screen["to_import"]["members"]), (0, 2, 1))
 
 
 class ImportRefusedDomainsConfigTests(unittest.TestCase):
@@ -10883,6 +10965,15 @@ class LinkVoidReadersTests(LinkVoidTestCase):
             self.ledger.add_link(conn, gid(23), "IMV23", "matched", "phone_and_name_match")
         self.assertEqual((digest()["open"]["links"], digest()["link_voids"]), (2, {"voids": 1, "relinks": 1}))
         self.assertEqual(self.ledger.conn.execute("SELECT COUNT(*) FROM links").fetchone()[0], 2)
+
+    def test_the_member_number_count_sees_a_voided_member_as_not_linked(self):
+        # Row 51.
+        self.ledger.mark_readers_ready()
+        old = self.created("IMV25", 25)
+        self.assertEqual(sync.linked_member_keys(self.temp, make_config(), None), frozenset({"imv25"}))
+        self.delete(old)
+        self.void(old)
+        self.assertEqual(sync.linked_member_keys(self.temp, make_config(), None), frozenset())
 
     def test_coverage_and_the_probe_use_the_same_view(self):
         old = self.voided_world()
