@@ -2,7 +2,7 @@
 
 Checks each consignment supplier's monthly invoice against our sales report for the same supplier and month, files the invoice in the supplier's Drive folder and tells accounts the result. Workflow export: [`n8n-workflows/consignment_invoice_check.workflow.json`](../n8n-workflows/consignment_invoice_check.workflow.json), live name `Consignment Invoices - Check Against Sales Report`.
 
-Status: imported into n8n and inactive (checked 16 Dec 2026, when it was re-imported for n8n 3 readiness). It cannot run yet: its trigger has no Gmail credential, and its `Supplier Settings` and the ids of the workflows it calls are still `REPLACE_WITH_` placeholders. It goes live with the other invoice intakes on the accounts mailbox ([below](#go-live-with-the-other-invoice-intakes)). Each live step below needs its own owner OK.
+Status: imported into n8n and inactive (checked 16 Dec 2026, when it was re-imported for n8n 3 readiness). It cannot run yet: its trigger has no Gmail credential, and its `Supplier Settings` and the ids of the workflows it calls are still `REPLACE_WITH_` placeholders. It goes live with the other invoice intakes on the accounts mailbox ([below](#go-live-with-the-other-invoice-intakes)). Each live step below needs its own owner OK. Prices from the price list ([below](#prices-from-the-price-list)) are built and not live yet: the imported copy does not have them, and they stay off for a supplier until its row has `price_source`.
 
 ## What it does
 
@@ -17,7 +17,7 @@ Status: imported into n8n and inactive (checked 16 Dec 2026, when it was re-impo
    - invoice subtotal against the report total within S$0.05;
    - GST: 9% of the subtotal (within S$0.05) only for a supplier set as GST-registered; no GST otherwise;
    - invoice date on or after the date of our report email; SGD only.
-   When the invoice lines cannot be read reliably, only the totals are compared and the note says so.
+   A supplier whose prices come from the price list is checked a little differently ([Prices from the price list](#prices-from-the-price-list)). When the invoice lines cannot be read reliably, only the totals are compared and the note says so.
 5. Result:
    - `MATCH`: ready to key into AutoCount (transfer the sold lines of the supplier's Purchase Consignment to a Purchase Invoice).
    - `MISMATCH`: the note lists what differs, item by item; check with the supplier first.
@@ -38,6 +38,7 @@ The Drive file properties of the stored files are the record (no extra table):
 - The invoice PDF stored but no check note (a run stopped between the two uploads): the check note only, with the same ref.
 - Filed before with `CANNOT_CHECK`, and readable now: a new check note only.
 - A different PDF with an invoice number already filed for the supplier (any month): filed as `(2)`, `(3)`... and the result is `MISMATCH` with "This invoice number was already filed for this supplier with a different PDF".
+- For a supplier on the price list, a filed `MISMATCH` or `CANNOT_CHECK` is checked again when the list changed since ([Correct a price and check again](#correct-a-price-and-check-again)).
 - A note-only email is noted once per Gmail message; running it again asks for its notice again, as above.
 
 ## Settings (in n8n only)
@@ -72,6 +73,8 @@ All settings live in the `Supplier Settings` node of the live copy. Never commit
   - `drive_folder_id`: the supplier's `Purchase Invoice` folder (a shared drive is fine).
   - `gmail_label`: the Gmail label name for this supplier's invoice emails (for example `Automation/Example Consignor`). Letters, digits, spaces, `&._()-` and `/` between parts; it must differ from `review_label`.
   - `report_columns`: the header names of our sales report, tried in order for each role. `qty`, `unit_cost` and one of `code` or `description` are required. A report whose headers match none of them gives `CANNOT_CHECK`, and the note lists the headers it saw, so the setting can be corrected.
+  - `price_source` (optional): `"price_list"` takes our unit prices from the price list. Leave it out for a report that has its own cost column: the check then works exactly as before.
+- `price_list_file_id`: the id of the price list Sheet. Needed only while a supplier has `price_source`; otherwise the placeholder may stay.
 - `internal_domain`: our own email domain (the report sender).
 - `forwarder_addresses`: colleagues whose forward of a supplier's invoice is accepted (may be empty). A forward must quote the supplier's address and the same subject, and is marked "from a forward".
 - `gst_rate`: `0.09`.
@@ -80,6 +83,46 @@ All settings live in the `Supplier Settings` node of the live copy. Never commit
 - `approval_rows`: `false` (committed). `true` adds one AP approval row per invoice filed as `MATCH` (owner phrase "OK AP approvals on", [ap_approvals.md](ap_approvals.md)).
 
 Settings that are still placeholders or not valid stop the run with an error alert; nothing is filed.
+
+## Prices from the price list
+
+Built, not live yet. The vendor export of the XB Performance Hub's Consignment page has four columns (`SKU`, `Description`, `Description 2`, `Quantity`) and no cost, so for a supplier with `price_source` the check takes our unit price from the consignment price list.
+
+### The price list
+
+One Google Sheet named `Consignment Price List` in the private Drive folder `Report/Consignment Price List`, tab `Prices`. Row 1 holds the headers, in any order:
+
+| Column | What goes in | Example (made up) |
+| --- | --- | --- |
+| `vendor` | the supplier name, as in the email subject and the settings (capitals do not matter) | `Example Consignor` |
+| `sku` | our AutoCount item code | `FAKE0201` |
+| `unit_price` | our unit price in SGD before GST: a plain number above 0, at most 4 decimals, no `S$` and no comma | `12.40` |
+| `from_month` | the first sales month the price counts for, `YYYY-MM` | `2026-12` |
+| `note` (optional) | for people; the check never reads it | `new season price` |
+
+- Set the `sku` and `from_month` columns to **Plain text** (Format, Number, Plain text) before typing, or Google Sheets may turn them into numbers and dates.
+- **A price change:** add a row with the new price and its first month. Keep the old row. A sales month uses the row with the latest `from_month` that is not after it, so an item has one price per month.
+- The price must equal the unit price on the supplier's Purchase Consignment in AutoCount. If they differ, the check can pass, but the AutoCount AP poster holds the bill later (`line_unit_cost_not_pc_price`).
+- The whole list is checked every time. A missing or doubled header, an empty `vendor` or `sku`, a price or month in another form, or the same vendor, item and month twice stops the run with `consign_price_list_invalid`, and nothing is filed. This also holds for a row of another vendor.
+
+### What the check does with it
+
+- **Sales report:** the four headers above are the defaults, so the supplier row needs no `report_columns`. Headers you do set are used instead (`code`, `description`, `desc2`, `qty`). A cost column is never read.
+- **Which invoice line is which item:** by our item code, then our Description 2 (often the supplier's own code), then the description. Codes are compared without capitals, spaces, hyphens and dots. When one step fits several items, the next step chooses among those. Items that still cannot be told apart are compared together if they have the same price, and the note says so. If their prices differ, the line stays unmatched and the result is `MISMATCH`. An item that some lines name clearly may not be billed for more units than we report, whatever the other lines say.
+- **What must agree:** the quantity of each item, the unit price of each invoice line within S$0.01 of the list, and the invoice subtotal within S$0.05 of our quantities at list prices. GST, dates and the other rules do not change.
+- **An item without a price for the month:** `CANNOT_CHECK`. The check note names the items.
+- **Where a list price goes:** only into the posting lines of an approval row, which go to the private queue file the AutoCount AP poster reads. It is never in the check note, an email, an alert or the `AP approvals` Sheet, because more people may open those. The note says "unit price differs from the price list" without the figure. As with everything a run reads, n8n keeps the data of a failed run, so that data can hold the list.
+
+### Correct a price and check again
+
+1. Correct the price list.
+2. [Run the email again](#run-one-email-again).
+3. The check sees that the list changed since the filed note. It files a new note ending in `-r1` (then `-r2`, and so on) and sends accounts a new notice. A `MATCH` then also gets its approval row.
+
+- Any edit of the Sheet counts as a change, also one of another vendor. Without a change nothing new is filed.
+- A filed `MATCH` stays a `MATCH`, whatever happens to the list later.
+- An invoice number that was filed with two different PDFs stays a `MISMATCH`, also when a run stopped before its note was stored: a person decides which one counts.
+- The invoice email keeps its `Automation/Needs review` label after a new `MATCH`, because the check never removes labels. Take it off by hand.
 
 ## Accounts notice (the XB Accounts Notice Email sub-workflow)
 
@@ -103,7 +146,7 @@ The check calls `XB Accounts Notice Email` once per filed result with exactly fo
 ```
 
 - `kind`: `CONSIGN_MATCH` for `MATCH`; `CONSIGN_REVIEW` for `MISMATCH` and `CANNOT_CHECK` (the notice service copies the boss on these).
-- `ref`: the notice service's duplicate key, `consign:<supplier>-<invoice number>` with any character outside `A-Z a-z 0-9 _ . + -` turned into `_` (so `Example Consignor` becomes `Example_Consignor`). A note-only email uses `consign:<supplier>-gmail-<Gmail message id>`. Two cases add a suffix so the notice is not held as a duplicate: a later PDF with an invoice number already filed (`-c2`, `-c3`...) and a new check after an earlier `CANNOT_CHECK` (`-r1`). The supplier part is cut at 30 characters. A ref longer than 80 characters (the notice service's limit) keeps the start of the invoice number plus `_` and 12 characters of its SHA-256, so two long numbers never share a ref. Both stored files carry the ref (`consignRef`), and a later run of the same email reuses it.
+- `ref`: the notice service's duplicate key, `consign:<supplier>-<invoice number>` with any character outside `A-Z a-z 0-9 _ . + -` turned into `_` (so `Example Consignor` becomes `Example_Consignor`). A note-only email uses `consign:<supplier>-gmail-<Gmail message id>`. Two cases add a suffix so the notice is not held as a duplicate: a later PDF with an invoice number already filed (`-c2`, `-c3`...) and a new check after an earlier `CANNOT_CHECK` (`-r1`). For a supplier on the price list the number after `-r` counts the new checks, and both can apply (`-c2-r1`). The supplier part is cut at 30 characters. A ref longer than 80 characters (the notice service's limit) keeps the start of the invoice number plus `_` and 12 characters of its SHA-256, so two long numbers never share a ref. Both stored files carry the ref (`consignRef`), and a later run of the same email reuses it.
 - `short`: the subject tail: supplier, sales month, the invoice number's last 3 characters and the result.
 - `lines`: fixed wording made by this workflow: the result, supplier and month, invoice number and dates, the next step, what differs or why it could not be checked (plain sentences), notes such as "from a forward", and the links to the two Drive files. No amounts and no item lines: those stay in the Drive check note.
 - Answer: `{ "outcome": "sent" | "held" | "rejected" | "send_failed", "reason": ... }`. `sent`, or `held` with reason `NOTICE_DUPLICATE` (this notice was already sent), counts as done. Anything else (`held` `NOTICE_FLOOD`, `rejected`, `send_failed`, no answer) stops the run with the error alert `consign_notice_failed`: the files are in Drive, but accounts were not told.
@@ -154,6 +197,18 @@ Each step needs its own owner OK, in this order.
 | B-L4 | Agent | One manual run on a real supplier thread, with the accounts notice sent to the owner only. Check the two Drive files and the note. |
 | B-L5 | Owner | Activate the check and the accounts notice (first real recipients: the accounts inbox and the boss). |
 
+### Switch on the price list
+
+Built, not live yet. Nothing here switches the check itself on: it stays inactive until the go-live below.
+
+| Step | Who | What | Undo |
+| --- | --- | --- | --- |
+| P1 | Purchasing | Create the `Consignment Price List` Sheet with the layout above. Fill in the first month's prices, equal to the Purchase Consignment prices. | Edit or remove rows. |
+| P2 | Agent | Back up the live inactive workflow, then update it from the merged export. Keep every live setting and credential. Bind the Google Drive credential on `Read Price List Details` and `Read Price List` too: the account must be able to open the Sheet. | Restore the backup. |
+| P3 | Agent | In `Supplier Settings`, set `price_list_file_id`. In the supplier's row, add `"price_source": "price_list"` and take out `report_columns`, unless its report has other headers. | Take `price_source` out again and put the old `report_columns` back: the check then reads the report's cost column as before. |
+| P4 | Agent | Read back and compare: the workflow is inactive, and only the merged change and these settings differ. | - |
+| P5 | Agent | At step B-L4, the manual run is on a thread whose report is the Hub's vendor export. | - |
+
 ### Go-live with the other invoice intakes
 
 When the check moves to the accounts@ mailbox with the other invoice intakes, the go-live executor adds these to its steps (owner phrases "OK invoice intakes setup", then "OK invoice intakes on"):
@@ -174,6 +229,8 @@ The run stops, with one email to the operations inbox through `XB Ops Alert Emai
 | `consign_gmail_read_failed` | The thread could not be read from Gmail (or the ids in `Email To Run Again` are wrong). | Check the Gmail credential, then run the email again. |
 | `consign_gmail_attachment_failed` | An attachment could not be downloaded. | Same as above. |
 | `consign_drive_search_failed` | Drive could not be searched for earlier copies. | Check the Drive credential and the folder id, then run the email again. |
+| `consign_price_list_read_failed` | The price list could not be read (wrong id, no access, in the bin, or not a Google Sheet with a `Prices` tab). | Check `price_list_file_id` and that the Drive credential's account can open the Sheet, then run the email again. |
+| `consign_price_list_invalid` | The price list has a damaged header or row. | Open the failed execution: the error names the row and the column. Correct the Sheet, then run the email again. |
 | `consign_drive_upload_failed` | A file could not be uploaded. | Check the folder access, then run the email again. A file stored before the stop is reused, not stored twice. |
 | `consign_drive_verify_failed` | A stored file did not match what was sent. | Look at the folder; remove a damaged copy by hand, then run the email again. |
 | `consign_too_many_copies` | More than 9 PDFs for one invoice number. | Clean up the folder by hand. |
@@ -195,4 +252,4 @@ Running an email again is safe: the Drive records stop a second copy, and the ac
 
 ## Tests
 
-`python -m unittest tests.test_consignment_invoice_check_workflow` runs the committed Code nodes with fake suppliers, fake invoice numbers and invoice text in the `xero_v1` layout. `python -m unittest tests.test_intake_after_filing_chain` runs the after-filing steps (labels, archive, trial copy) of this check and the Town Council intake, with the trial copies checked by the real `XB Accounts Notice Email` validator and the alerts by the real `XB Ops Alert Email` validator. CI runs both in `.github/workflows/consignment-invoice-check-tests.yml`, with the offline workflow validator. The posting lines and the approval row are covered by `tests/test_ap_approvals_workflows.py` (`.github/workflows/ap-approvals-tests.yml`).
+`python -m unittest tests.test_consignment_invoice_check_workflow` runs the committed Code nodes with fake suppliers, fake invoice numbers, a fake price list and invoice text in the `xero_v1` layout. `python -m unittest tests.test_intake_after_filing_chain` runs the after-filing steps (labels, archive, trial copy) of this check and the Town Council intake, with the trial copies checked by the real `XB Accounts Notice Email` validator and the alerts by the real `XB Ops Alert Email` validator. CI runs both in `.github/workflows/consignment-invoice-check-tests.yml`, with the offline workflow validator. The posting lines and the approval row are covered by `tests/test_ap_approvals_workflows.py` (`.github/workflows/ap-approvals-tests.yml`).
