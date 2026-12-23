@@ -365,7 +365,7 @@ Raw CSVs and member browse extracts stay local and must not be committed. Member
 - [Shopify kit re-tagger runbook](docs/xb_kit_retagger.md) (#269)
 - [XT trip discount codes runbook](docs/xt_trip_discount_codes.md) (#355)
 - [Daily health check](docs/daily_health_check.md) (#325)
-- [Marketplace returns match](docs/marketplace_returns.md) (built, not live; offline list of Shopee and Lazada refunds with no credit note)
+- [Marketplace sales and returns match](docs/marketplace_returns.md) (built, not live; offline monthly net sales from SiteGiant's exports with a reason for every order that differs from AutoCount, and a list of Shopee and Lazada refunds with no credit note)
 - [Weekly and monthly sales by channel](docs/sales_weekly.md) (task runs every Monday; n8n send workflow live in test mode)
 - [Consignment invoice check runbook](docs/consignment_invoice_check.md) (not live yet)
 - [AutoCount AP poster runbook](autocount-ap-poster/README.md) (built, off; approved consignment invoices to Purchase Invoices)

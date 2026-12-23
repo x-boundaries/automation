@@ -19,12 +19,21 @@ How cents are compared: statements include GST, the sales files do not. AutoCoun
 document as a whole, so the statement total without GST must equal a single invoice exactly. An order
 that also has a credit note may be off by the rounding of the second document; it is then named and held.
 
+With SiteGiant's exports instead of the platforms' statements it gives the monthly net sales per channel, a
+reason for every order that differs from AutoCount, and late changes to the two earlier months. The rules are
+in marketplace_sales.py, the reader in marketplace_sitegiant.py:
+
+    python scripts/marketplace_match.py --settings S.json --out FOLDER --autocount-read-on 2026-12-22 \
+        --month 2026-11 --sitegiant-payments shopee.zip lazada.zip [...] --sitegiant-returns returns.xlsx [...] \
+        --previous LAST_FOLDER --sales-lines sales_lines_2026-08.csv [...]
+
 Exit codes: 0 every order has a reason, 1 at least one has none, 2 stopped and wrote nothing.
 See docs/marketplace_returns.md.
 """
 
 import argparse
 import csv
+import hashlib
 import io
 import json
 import sys
@@ -37,7 +46,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import marketplace_sales  # noqa: E402
 import marketplace_statements as ms  # noqa: E402
+from marketplace_sitegiant import SiteGiantFiles  # noqa: E402
 
 MATCHES = "matches"
 NOT_BOOKED = "return not booked"
@@ -145,12 +156,20 @@ class Booked:
     def total(self, doc_type=None):
         return sum(l.cents for l in self.lines if doc_type in (None, l.doc_type))
 
+    def sales(self, doc_type=None):
+        """The total without the fee lines."""
+        return sum(l.cents for l in self.lines if l.kind != "fee" and doc_type in (None, l.doc_type))
+
     def documents(self, doc_type):
         return sorted({l.doc_no for l in self.of(doc_type)})
 
     @property
     def invoice_day(self):
         return min((l.day for l in self.of("IV")), default=None)
+
+    @property
+    def first_day(self):
+        return min(l.day for l in self.lines)
 
     def has(self, code):
         return any(l.code == code for l in self.of("IV"))
@@ -844,9 +863,7 @@ class Report:
 
 def run(args):
     settings = load_settings(_read_json(args.settings))
-    out = Path(args.out).resolve()
-    if any((folder / ".git").exists() for folder in (out, *out.parents)):
-        raise MatchError("the output folder is inside a Git checkout, which could publish real orders; choose a private local folder")
+    out = _private_folder(args.out)
     read_on = _parse(date.fromisoformat, args.autocount_read_on, "--autocount-read-on", "the day")
     statements = []
     if args.shopee:
@@ -889,6 +906,82 @@ def run(args):
     return 1 if report.unexplained else 0
 
 
+def run_sales(args):
+    """Monthly net sales from SiteGiant against AutoCount."""
+    settings = load_settings(_read_json(args.settings))
+    out = _private_folder(args.out)
+    read_on = _parse(date.fromisoformat, args.autocount_read_on, "--autocount-read-on", "the day")
+    month = marketplace_sales.Month.parse(args.month)
+    if read_on <= month.last:
+        raise MatchError(f"the AutoCount sales files were read on {read_on}, before {month} had ended")
+    reported = marketplace_sales.Reported()
+    if args.previous:
+        previous = Path(args.previous).resolve()
+        if previous == out:
+            raise MatchError("--out is the folder of the last run; choose a new folder, so that what was reported stays")
+        reported = marketplace_sales.Reported.load(_read_text(previous / marketplace_sales.REPORTED_FILE, "the last run"))
+    data = SiteGiantFiles(args.sitegiant_payments, args.sitegiant_returns).read()
+    checksums = {path: hashlib.sha256(Path(path).read_bytes()).hexdigest() for path in (*args.sitegiant_payments, *args.sitegiant_returns)}
+    again = [Path(path).name for path, checksum in checksums.items() if checksum in reported.files]
+    extract = read_sales_files(args.sales_lines, set(settings.platforms), settings.created_from, read_on)
+    comparer = marketplace_sales.Comparer(settings.gst_percent, settings.platforms["Shopee"]["refund_line_code"])
+    sales = marketplace_sales.MonthlySales(data, extract.orders, Booked(), comparer, month, reported, tuple(PLATFORM_KEYS))
+    if sales.months[0].first < settings.created_from:
+        raise MatchError(f"AutoCount holds full orders from {settings.created_from} only, so {sales.months[0]} cannot be compared")
+    files = {name: _csv(rows[0], rows[1:]) for name, rows in marketplace_sales.tables(sales).items()}
+    files[marketplace_sales.REPORTED_FILE] = sales.to_report(checksums.values()).dump().encode("utf-8")
+    _write(out, files)
+    _print_sales(sales, data.newest_return, read_on, again)
+    return 1 if sales.failing else 0
+
+
+def _print_sales(sales, newest_return, read_on, again):
+    """Counts and dates only. The amounts are in the files."""
+    print(f"AutoCount read on {read_on}")
+    print(f"Newest return on SiteGiant's list: {newest_return or 'none'}")
+    if newest_return is None or newest_return < read_on - MAX_QUIET:
+        print("  CHECK: that is old. Press Sync in SiteGiant's return list and export it again, or later returns are missing")
+    for month in sales.left_out:
+        print(f"{month}: not checked, no payment reports for it")
+    if sales.not_used:
+        print(f"Orders of other months in the payment reports, not used: {sales.not_used}")
+    for month, platform in sales.figures:
+        print(f"{month} {platform}:")
+        for reason, (orders, _) in sales.reasons(month, platform).items():
+            print(f"  {orders:5d}  {reason}")
+        for what, (orders, _) in sales.not_final(month, platform).items():
+            print(f"         {orders} order{'' if orders == 1 else 's'} not final: {what}")
+        count = sales.not_listed.get((month, platform))
+        if count:
+            print(f"         {count} {platform} refund{' in the payment report is' if count == 1 else 's in the payment report are'} not on the return list")
+        if sales.reported_before(month, platform) is None:
+            print("         not reported before, so no late change can be shown")
+    changes = Counter((month, platform) for month, platform, *_ in sales.late_changes())
+    for (month, platform), count in changes.items():
+        print(f"Changed since the last run: {count} {platform} order{'' if count == 1 else 's'} of {month}")
+    if not changes:
+        print("Changed since the last run: nothing")
+    if again:
+        same = "is the same file" if len(again) == 1 else "are the same files"
+        print(f"  CHECK: {', '.join(again)} {same} as in the last run. Export again, or later changes are missed")
+    for c in sales.failing:
+        print(f"{c.reason[0].upper()}{c.reason[1:]}: {c.platform} ..{c.number[-4:]} ({', '.join(c.booked.documents('IV'))})")
+
+
+def _private_folder(path):
+    out = Path(path).resolve()
+    if any((folder / ".git").exists() for folder in (out, *out.parents)):
+        raise MatchError("the output folder is inside a Git checkout, which could publish real orders; choose a private local folder")
+    return out
+
+
+def _read_text(path, what):
+    try:
+        return Path(path).read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError):
+        raise MatchError(f"{what} cannot be read: no usable {Path(path).name} there") from None
+
+
 def _read_json(path):
     try:
         return json.loads(Path(path).read_text(encoding="utf-8-sig"))
@@ -925,18 +1018,36 @@ def _print(report):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Match marketplace statements with AutoCount (offline, read only).")
+    parser = argparse.ArgumentParser(
+        description="Match marketplace statements, or SiteGiant's monthly exports, with AutoCount (offline, read only).")
     parser.add_argument("--settings", required=True, help="private settings file; see config/marketplace_match.example.json")
-    parser.add_argument("--out", required=True, help="private local folder for the four result files")
+    parser.add_argument("--out", required=True, help="private local folder for the result files")
     parser.add_argument("--shopee", nargs="+", default=[], help="Shopee income workbooks")
     parser.add_argument("--lazada", nargs="+", default=[], help="Lazada income reports, CSV or workbook")
     parser.add_argument("--sales-lines", nargs="+", required=True, help="nightly sales_lines_<month>.csv files")
     parser.add_argument("--autocount-read-on", required=True, metavar="YYYY-MM-DD",
                         help="the day the nightly files were made; its month must be among them")
-    parser.add_argument("--statements-to", required=True, metavar="YYYY-MM-DD",
+    parser.add_argument("--statements-to", metavar="YYYY-MM-DD",
                         help="the last day every statement must cover; the run stops when a file for an earlier day is missing")
+    sitegiant = parser.add_argument_group("monthly net sales from SiteGiant (instead of --shopee, --lazada and --statements-to)")
+    sitegiant.add_argument("--sitegiant-payments", nargs="+", default=[], help="Shopee and Lazada payment reconciliation exports")
+    sitegiant.add_argument("--sitegiant-returns", nargs="+", default=[], help="marketplace order return exports")
+    sitegiant.add_argument("--month", metavar="YYYY-MM", help="the closed month to report; the two before it are checked for late changes")
+    sitegiant.add_argument("--previous", metavar="FOLDER", help="the result folder of the last run")
+    sitegiant.add_argument("--first-run", action="store_true", help="there is no last run, so late changes cannot be shown")
+    args = parser.parse_args(argv)
+    from_sitegiant = args.sitegiant_payments or args.sitegiant_returns or args.month or args.previous or args.first_run
+    if from_sitegiant:
+        if args.shopee or args.lazada or args.statements_to:
+            parser.error("SiteGiant's exports and the platforms' statements are two different checks; run them one at a time")
+        if not (args.sitegiant_payments and args.sitegiant_returns and args.month):
+            parser.error("give --sitegiant-payments, --sitegiant-returns and --month together")
+        if bool(args.previous) == args.first_run:
+            parser.error("give the last run's folder with --previous, or --first-run when there is none")
+    elif not args.statements_to:
+        parser.error("the following arguments are required: --statements-to")
     try:
-        return run(parser.parse_args(argv))
+        return run_sales(args) if from_sitegiant else run(args)
     except (MatchError, ms.StatementError) as error:
         print(f"Stopped, nothing written: {error}", file=sys.stderr)
         return 2
