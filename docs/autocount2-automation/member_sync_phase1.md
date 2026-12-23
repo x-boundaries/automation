@@ -975,9 +975,15 @@ and the daily summary's config check until it is put back.
 
 ### Older members link by themselves (owner, 23 Dec 2026)
 
-Owner decisions INT-AUT268-026 and INT-AUT268-028 (23 December 2026, member
-discount task): when the phone number and the email are the same and the name
-is partly the same, the sync links the sign-up; if not, the owner is emailed.
+Owner decisions of 23 December 2026 (member discount task):
+
+- **INT-AUT268-027:** the same mobile number, the same email and partly the
+  same name: the sync links the sign-up, whatever the birthday month. If not,
+  the owner is emailed.
+- **INT-AUT268-028:** AutoCount has no email for the member: the birthday month
+  must be the same instead.
+- **The name alone never links,** however many words match.
+
 Off until `older_member_link_enabled` is true. Where the sync today skips a
 sign-up because the member was made more than the match window before or after
 it (or has no created time), it now asks one more question, and links with the
@@ -990,8 +996,9 @@ code `older_member_phone_and_name` only when **every** check passes:
 | Its own mobile number is empty or this number | `other_phone` |
 | Every word of the shorter name is in the longer one | `name` |
 | Its email is the sign-up's email, or AutoCount has none | `other_email` |
-| The birthday months are not known to be different | `birthday_month` |
-| With only one word to compare: the birthday month or the email is known to be the same, and the word has 2 or more characters | `one_word` |
+| At least one of the equal words has 2 or more characters | `one_word` |
+| With no email in AutoCount: the birthday month is known on both sides | `no_email_no_month` |
+| With no email in AutoCount: the two months are the same | `birthday_month` |
 | The undo mark is set, and the undo file takes this code | `undo_not_ready`, `undo_file_old` |
 | The owner did not say NOT SAME; no link of either side was undone or voided | `dismissed`, `undone`, `voided` |
 | Neither side is linked, here or in the member core (a claim of this same pair is fine); staff did not unlink the pair; the member core's ledger can be read | `customer_linked`, `member_linked`, `claim_linked`, `unlinked_by_staff`, `member_core_unreadable` |
@@ -1001,9 +1008,9 @@ code `older_member_phone_and_name` only when **every** check passes:
   the owner's email. The doubt is counted in the run
   (`older_member_doubt_<doubt>`), and the `link-pair` dry run shows it
   (`older_member_doubt`; `switch_off` when the setting is off).
-- **Our reading, not the owner's words:** the birthday month checks, and that
-  a different birthday month stops the link even when the email is the same.
-  They only send more pairs to the owner.
+- **A filler birthday is no month here:** 1 January 2000 (INT-AUT268-029) and
+  AutoCount's dates before 1901 say nothing about the person, so they never
+  count as the same month or as a different one.
 - **Also in three other places:** a member keyed days after the sign-up (the
   AutoCount side of the run); a member with another member number whose own
   mobile is the sign-up's number (linked instead of being given a second
@@ -1033,6 +1040,10 @@ missed-match case with the code `memberno_one_slip_away`:
 - It ends when staff correct the number in AutoCount (the normal match links
   it), when the owner says NOT SAME (`dismiss-missed-match`; the member is then
   made as usual), or when the near member is gone, inactive or linked.
+- **When the right number does turn up but does not link** (keyed outside the
+  match window, or with a doubt), the case becomes that number's own case and
+  is emailed again, now with `LINK` or NOT SAME. After a NOT SAME it does not:
+  the run alerts `missed_match_unrecorded` instead.
 
 Not covered: a till member keyed after the sync already made the sign-up's
 member; one the sync already linked to, or created as, another Shopify
@@ -1047,16 +1058,17 @@ steps below with the new codes in them, so **step P2 (`link-undo-readers-ready
 | Step | What | Check | Rollback |
 |---|---|---|---|
 | O1 | Read only: whether `link_undos.sqlite3` and `missed_matches.sqlite3` already exist in the state root | Neither exists, or was made by this commit. An older undo file links nothing (`undo_file_old`); an older case file alerts `missed_match_unrecorded` for a near number. Either one: stop, tell the Controller | None (read only) |
-| O2 | Repin every member tool to the merged commit: the sync and its alert wrapper, the tags tool, the member core, the removals tool and XT till status, and the daily summary if it is on (step P1) | Each task's action points at the merged clone; the next run ends `completed` or `completed_with_alerts` with no new refusal | Repin back |
-| O3 | n8n, server PC: import the updated `member_sync_error_alert.workflow.json` over the live workflow (dated backup first) | The live Code node lists `memberno_one_slip_away`; path and sub-workflow ID as before | Re-import the backup (then O6 must be off) |
+| O2 | Repin every member tool to the merged commit: the sync and its alert wrapper, the tags tool, the member core, the removals tool and XT till status, and the daily summary if it is on (step P1) | Each task's action points at the merged clone; the next run ends `completed` or `completed_with_alerts` with no new refusal | Repin back to the previous commit, only before O4: an older member tool still acts on an undone link |
+| O3 | n8n, server PC: import the updated `member_sync_error_alert.workflow.json` over the live workflow (dated backup first) | The live Code node lists `memberno_one_slip_away`; path and sub-workflow ID as before | Re-import the backup, only with O6 off and no open wrong-number case: check that `missed-matches` lists no `memberno_one_slip_away`. The older workflow refuses the whole missed-match email while one is open |
 | O4 | Step P2: `link-undo-readers-ready --config <live> --apply`, with `member_core_state_root` set | `readers_ready` true; `check-config` shows `member_core_state_root_set: true` | None needed for the mark |
-| O5 | Dated config backup, then `"older_member_link_enabled": true` | `check-config` prints it true; the next runs count `older_member_rechecked` until every earlier skip was looked at once; read each `older_member_phone_and_name` link back in both systems | Remove the line. Undo a wrong link with `link-pair --undo --apply` |
-| O6 | Dated config backup, then `"near_number_check_enabled": true` (after O3; `changelog_xml_column` set) | `check-config` prints it true; the next runs end without a new refusal | Remove the line: waiting sign-ups go on as before at the next run |
+| O5 | Dated config backup, then `"older_member_link_enabled": true` | `check-config` prints it true; the next runs count `older_member_rechecked` until every earlier skip was looked at once; read each `older_member_phone_and_name` link back in both systems | Remove the line. Undo a wrong link with `link-pair --undo --apply`, then take off by hand the discount tag that the tags tool set on the Shopify customer (the undo does not), and check what else it lists under `not_taken_back` |
+| O6 | Dated config backup, then `"near_number_check_enabled": true`. Done first: O3, and W1 and W2 (the match window is 1 day). `changelog_xml_column` is set | `check-config` prints it true and `memberno_link_window_minutes` 1440; the next runs end without a new refusal | Remove the line: waiting sign-ups go on as before at the next run. An open wrong-number case stays listed until the sign-up is linked or the owner says NOT SAME |
 | O7 | Read back the next day | No `missed_match_unrecorded` and no `missed_matches_failed`; each new link is one person | As O5 and O6 |
 
 Take both settings out before moving the clone back to an older commit: it
 refuses keys it does not know (`sync_config_keys_invalid`), which stops every
-run.
+run. Move the alert wrapper back only when no wrong-number case is open: the
+older one refuses the whole list (`missed_matches_failed`).
 
 ### Missed matches (owner, 22 Dec 2026)
 
@@ -1087,7 +1099,8 @@ holds the customer, the MemberNo, the code, both times and whether the
 names partly match (the 2-word name rule, yes or no; with
 `older_member_link_enabled` on, and always for an almost-the-same number, one
 equal word is enough). Rows are never
-changed or deleted. A case is open until either side is linked (by
+deleted, and one is changed only when the sign-up's own number turns up while
+its almost-the-same number case is open ("Almost the same number" above). A case is open until either side is linked (by
 `link-pair` or any other link) or the owner dismisses it. A case the sync
 cannot keep is the run alert `missed_match_unrecorded` (an error email:
 the skip itself is still recorded).
@@ -1100,7 +1113,8 @@ New cases go out once, on the day each is found (subject `[XB alert]
 Member sync: same mobile number, not linked`, or `almost the same mobile
 number` when every pair is one slip apart); every Monday one reminder
 lists every open case (`[XB alert] Member sync: missed matches still open
-(Monday reminder)`). Severity WARN, status TO DO. One row per pair: the
+(Monday reminder)`). A case that changes from an almost-the-same number to the
+right one goes out once more. Severity WARN, status TO DO. One row per pair: the
 masked member number and sign-up number (last 3 digits), the sign-up and
 member days, whether the names partly match, and what to reply with the
 pair's codes (`LINK c-... m-...` or `NOT SAME c-...`). At most 10 pairs per
@@ -1213,7 +1227,7 @@ December 2026 are named only in the private mailbox: `<CUSTOMER_REF_1>` with
 
 | Step | What | Check | Rollback |
 |---|---|---|---|
-| P1 | Repin every member tool the VM runs to the merged commit (the usual repin): the sync task and its alert wrapper (the probe and the digest run from the same clone), the daily summary if it is switched on again, and the tags tool and the member core where installed | Each task's action points at the merged commit's clone; the next sync run ends `completed` or `completed_with_alerts` with no new refusal code | Repin back to the previous commit (P2 not yet run) |
+| P1 | Repin every member tool the VM runs to the merged commit (the usual repin): the sync task and its alert wrapper (the probe and the digest run from the same clone), the daily summary if it is switched on again, and the tags tool, the member core, the removals tool and XT till status where installed | Each task's action points at the merged commit's clone; the next sync run ends `completed` or `completed_with_alerts` with no new refusal code | Repin back to the previous commit (P2 not yet run) |
 | P2 | `link-undo-readers-ready --config <live> --apply`. Before P3, `check-config` on the live config must show `member_core_state_root_set: true`; if not, set `member_core_state_root` to the member core's state root first (a dated config backup, that line only), or every `link-pair` refuses `link_pair_member_core_unset` | Without `--apply` it now shows `readers_ready` true; `link_undos.sqlite3` exists in the state root; `check-config` shows `member_core_state_root_set: true` | None needed for the mark: the file only enables `link-pair`; never repin a member tool below this commit afterwards. For a config change, put the backup back |
 | P3 | `link-pair` dry run for each pair, then `--apply` for each | The dry run shows `would_link`, the expected masked numbers and skip codes; the apply shows `result` `linked`; `missed-matches` no longer lists the pair; `digest --hours 1` shows `links` up by the number of pairs | `link-pair --undo ... --apply` for that pair: `result` `undone`, `digest` `link_undos.undos` up by 1; then hand-check the `not_taken_back` list. The two pairs of 22 December 2026 were skipped before missed-match cases were kept, so their undo opens no case and sends no email: record the undo in the mailbox by hand |
 | P4 | Read back the next day | The daily check sees no alert for either pair; the tags tool and the member core treat both members as linked | As P3 |

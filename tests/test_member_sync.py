@@ -11924,9 +11924,10 @@ class OlderMemberTestCase(SyncTestCase):
 
 
 class OlderMemberRuleTests(OlderMemberTestCase):
-    """#268 row 53 (owner INT-AUT268-026 and -028, 23 Dec 2026): a sign-up whose mobile is exactly that
-    of one older AutoCount member links by itself when the email is the same (or AutoCount has none) and
-    the names partly match. Any doubt is today's path: skipped, a case for the owner, never a link."""
+    """#268 row 53 (owner INT-AUT268-027 and -028, 23 Dec 2026): a sign-up whose mobile is exactly that
+    of one older AutoCount member links by itself when the names partly match and the email is the same,
+    or AutoCount has no email and the birthday month is the same. The name alone never links. Any doubt
+    is today's path: skipped, a case for the owner, never a link."""
 
     def test_an_older_member_with_the_same_mobile_and_name_links_with_no_alert_and_no_case(self):
         self.member(sg(1))
@@ -11946,13 +11947,16 @@ class OlderMemberRuleTests(OlderMemberTestCase):
         rows = (
             # names
             ("words in another order", [dict(name="TESTER ALPHA MARY")], {}, None),
-            ("sign-up month unknown", [{}], dict(birthday=None), None),
-            ("member month unknown", [dict(dob=None)], {}, None),
-            ("a placeholder birth date is no month", [dict(dob="1753-01-01")], {}, None),
+            ("sign-up month unknown", [{}], dict(birthday=None), "no_email_no_month"),
+            ("member month unknown", [dict(dob=None)], {}, "no_email_no_month"),
+            ("no month on either side is not the same month", [dict(dob=None)], dict(birthday=None), "no_email_no_month"),
+            ("a placeholder birth date is no month", [dict(dob="1753-01-01")], dict(birthday="1"), "no_email_no_month"),
+            ("three equal words, no email, no month: one family can be like this", [dict(name="TESTER BRAVO ALPHA", dob=None)],
+             dict(last="Bravo Tester", birthday=None), "no_email_no_month"),
             ("first name only, same month", [{}], dict(first="Alpha", last=None), None),
-            ("first name only, member month unknown", [dict(dob=None)], dict(first="Alpha", last=None), "one_word"),
-            ("first name only, sign-up month unknown", [{}], dict(first="Alpha", last=None, birthday=None), "one_word"),
-            ("first name only, a placeholder birth date", [dict(dob="1753-01-01")], dict(first="Alpha", last=None, birthday="1"), "one_word"),
+            ("first name only, member month unknown", [dict(dob=None)], dict(first="Alpha", last=None), "no_email_no_month"),
+            ("first name only, sign-up month unknown", [{}], dict(first="Alpha", last=None, birthday=None), "no_email_no_month"),
+            ("first name only, a placeholder birth date", [dict(dob="1753-01-01")], dict(first="Alpha", last=None, birthday="1"), "no_email_no_month"),
             ("the member has one word, same month", [dict(name="ALPHA")], {}, None),
             ("an initial is not a word of the name", [{}], dict(first="Alpha", last="T"), "name"),
             ("one letter only", [dict(name="A TESTER")], dict(first="A", last=None), "one_word"),
@@ -11964,10 +11968,20 @@ class OlderMemberRuleTests(OlderMemberTestCase):
             ("a name written without spaces, identical", [dict(name="\u738b\u5c0f\u660e")], dict(first="\u738b\u5c0f\u660e", last=None), None),
             # birthday month
             ("another birthday month", [dict(dob="1990-06-17")], {}, "birthday_month"),
-            # email (owner: same email; INT-AUT268-028: or AutoCount has none)
+            # the filler birthday 1 Jan 2000 (INT-AUT268-029) is no month here
+            ("a filler birthday, sign-up in January", [dict(dob="2000-01-01")], dict(birthday="1"), "no_email_no_month"),
+            ("a filler birthday, sign-up in May", [dict(dob="2000-01-01")], {}, "no_email_no_month"),
+            ("a filler birthday with a time", [dict(dob="2000-01-01T00:00:00")], dict(birthday="1"), "no_email_no_month"),
+            ("a filler birthday typed at the sign-up", [dict(dob="1990-01-17")], dict(birthday="2000-01-01"), "no_email_no_month"),
+            ("a filler birthday, same email", [dict(email="same", dob="2000-01-01")], {}, None),
+            ("another day in January 2000 is a birthday", [dict(dob="2000-01-02")], dict(birthday="1"), None),
+            # email (INT-AUT268-027: same email; INT-AUT268-028: none in AutoCount and the same month)
             ("same email, any case", [dict(email="same")], {}, None),
             ("same email makes one word enough without a month", [dict(email="same", dob=None)], dict(first="Alpha", last=None), None),
-            ("same email, another birthday month", [dict(email="same", dob="1990-06-17")], {}, "birthday_month"),
+            ("same email, no month on either side", [dict(email="same", dob=None)], dict(birthday=None), None),
+            ("same email, another birthday month", [dict(email="same", dob="1990-06-17")], {}, None),
+            ("same email, one word, another birthday month", [dict(email="same", dob="1990-06-17")], dict(first="Alpha", last=None), None),
+            ("same email, another name", [dict(email="same", name="BRAVO OTHER")], {}, "name"),
             ("another email", [dict(email="other@example.com")], {}, "other_email"),
             ("AutoCount has an email, the sign-up has none", [dict(email="other@example.com")], dict(email=None), "other_email"),
             ("two addresses in AutoCount, one the same", [dict(email="two")], {}, "other_email"),
@@ -12133,7 +12147,7 @@ class OlderMemberOtherRouteTests(OlderMemberTestCase):
         self.now = late
         self.member(sg(1), at=late, log=True)
         self.member(sg(2), "BRAVO OTHER", at=late, log=True)
-        self.member(sg(3), at=late, log=True)
+        self.member(sg(3), at=late, log=True, email_address=em(3))
         self.member(sg(4), at=late, log=True)
         result = self.run_sync("ac2_to_shopify", **settings)
         self.assertEqual(self.links(), {gid(1): sg(1), gid(3): sg(3)})
@@ -12455,6 +12469,92 @@ class NearNumberTests(SyncTestCase):
         self.assertEqual((result["alerts"], self.pending()[1]), (["missed_match_unrecorded"], "near_number_waiting"))
         self.after_the_cutoff()
         self.assertEqual((self.ac2.creates, self.links()), ([], {}))
+
+
+class NearCaseReplacedTests(OlderMemberTestCase):
+    """#268 row 23: once the sync finds the sign-up's own number, an open wrong-number case gives way to
+    the same-number case, so the owner is told LINK or NOT SAME about the right member."""
+
+    def setUp(self):
+        super().setUp()
+        self.now = T0 - timedelta(hours=1)
+        self.run_sync("ac2_to_shopify")  # ChangeLog watermark
+        self.sign_up(12, birthday=None)  # no month: a doubt when the older-member rule is on
+        self.now = T0 + timedelta(hours=2)
+
+    def settings(self, **overrides) -> dict:
+        return super().settings(**{"near_number_check_enabled": True, "shopify_create_enabled": False, **overrides})
+
+    def open_near_case(self, **settings) -> None:
+        self.member(sg(21), at=T0 + timedelta(minutes=86), log=True)
+        for _ in range(2):  # the till member is read after the sign-ups of the first run
+            self.run_sync("both", **settings)
+            self.now += timedelta(minutes=15)
+        self.assertEqual(self.case_code(12), "memberno_one_slip_away")
+
+    def open_cases(self) -> list[dict]:
+        return sync.missed_matches_report(self.temp, make_config())["open"]
+
+    def test_the_right_number_outside_the_window_replaces_the_near_case(self):
+        for route in ("shopify_to_ac2", "ac2_to_shopify"):
+            for minutes, what in ((1440, "keyed again three days later"), (60, "corrected on the same record")):
+                for older in (False, True):
+                    with self.subTest(route=route, what=what, older=older):
+                        self.tearDown()
+                        self.setUp()
+                        settings = {"older_member_link_enabled": older, "memberno_link_window_minutes": minutes}
+                        self.open_near_case(**settings)
+                        if minutes == 60:
+                            self.ac2.members[0] = replace(self.ac2.members[0], member_no=sg(12))
+                            if route == "ac2_to_shopify":
+                                self.ledger.conn.execute("UPDATE ac2_pending SET member_no = ?, member_no_key = ?, state = 'PENDING'",
+                                                         (sg(12), sync.member_no_key(sg(12))))
+                        else:
+                            self.ac2.members.clear()
+                            self.now = T0 + timedelta(days=3)
+                            self.member(sg(12), at=self.now, log=True)
+                        self.run_sync(route, **settings)
+                        self.assertEqual(self.case_code(12), "memberno_exists_outside_window")
+                        (case,) = self.open_cases()
+                        self.assertEqual((case["case_ref"], case["member_ref"], case["member_no_masked"][-3:]),
+                                         (*self.refs(12).values(), sg(12)[-3:]))
+                        self.assertEqual((self.links(), self.ac2.creates), ({}, []))
+                        found = case["found_day"]
+                        self.now += timedelta(days=1)
+                        self.run_sync("both", **settings)
+                        self.assertEqual([c["found_day"] for c in self.open_cases()], [found])  # replaced once, then it stays
+                        self.assertEqual(self.pair(12, apply=True, near_number_check_enabled=False, **settings)["result"], "linked")  # the LINK the email now offers
+
+    def test_both_number_forms_replace_the_near_case_too(self):
+        self.open_near_case()
+        self.member(sg(12))
+        self.member(local(12))
+        self.run_sync("shopify_to_ac2")
+        self.assertEqual(self.case_code(12), "memberno_conflict")
+
+    def test_a_near_case_answered_not_same_is_never_replaced_and_never_silent(self):
+        self.open_near_case()
+        self.ledger.dismiss_missed_match(self.ledger.ref("c", gid(12)), apply=True)
+        self.member(sg(12))
+        result = self.run_sync("shopify_to_ac2")
+        self.assertIn("missed_match_unrecorded", result["alerts"])
+        self.assertEqual((self.case_code(12), self.open_cases(), self.links()), ("memberno_one_slip_away", [], {}))
+        self.assertEqual(self.code(lambda: self.ledger.record_missed_match(gid(12), sg(12), "memberno_conflict", signed_up=T0, member_created=None,
+                                                                           names_match=True)), "missed_match_code_not_kept")
+
+    def test_no_other_case_can_be_changed_or_deleted(self):
+        self.open_near_case()
+        self.ledger.record_missed_match(gid(30), sg(30), "created_time_missing", signed_up=T0, member_created=None, names_match=True)
+        self.assertFalse(self.ledger.record_missed_match(gid(30), sg(31), "memberno_conflict", signed_up=T0, member_created=None, names_match=True))
+        self.assertEqual(self.case_code(30), "created_time_missing")  # a same-number case stays the first one found
+        conn = self.ledger._missed_matches(create=False)
+        for statement, n in (("UPDATE cases SET code = 'memberno_conflict' WHERE customer_gid = ?", 30),
+                             ("UPDATE cases SET code = 'memberno_one_slip_away' WHERE customer_gid = ?", 30),
+                             ("UPDATE cases SET member_no = 'X' WHERE customer_gid = ?", 12),
+                             ("UPDATE cases SET customer_gid = 'X', code = 'memberno_conflict' WHERE customer_gid = ?", 12),
+                             ("DELETE FROM cases WHERE customer_gid = ?", 12)):
+            with self.subTest(statement=statement), self.assertRaises(sync.sqlite3.IntegrityError):
+                conn.execute(statement, (gid(n),))
 
 
 class LinkPairCliTests(GoLiveTestCase):

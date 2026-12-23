@@ -456,6 +456,16 @@ class MissedMatchEmailTests(unittest.TestCase):
         self.assertEqual([row["cells"][3].startswith("LINK ") for row in mixed_report["sections"][0]["rows"]], [True, False])
         self.assertIn("the same or almost the same mobile number", monday["out"][0]["json"]["report"]["headline"])
 
+    def test_a_replaced_near_case_is_never_folded_into_the_email_before_it(self):
+        """The sender holds back a repeat of the same system and key for 60 minutes: the near case and
+        the same-number case that replaces it carry the same case ref, so the keys must differ."""
+
+        near, right = self.run_cases([mm_event(cases=[mm_case(1, code="memberno_one_slip_away")]), mm_event(cases=[mm_case(1)])])
+        self.assertEqual([r["out"][0]["json"]["key"] for r in (near, right)],
+                         ["missed_match_near:" + mm_case(1)["case_ref"], "missed_match_new:" + mm_case(1)["case_ref"]])
+        self.assertEqual([r["sub"]["checked"]["key"] for r in (near, right)], [r["out"][0]["json"]["key"] for r in (near, right)])
+        self.assertEqual(near["sub"]["subject"], "[ Member Sync ] Almost the Same Mobile Number, Not Linked")
+
     def test_the_runbook_section_the_email_names_exists(self):
         runbook = RUNBOOK.read_text(encoding="utf-8")
         for heading in ("### Missed matches", "### Linking a skipped pair"):

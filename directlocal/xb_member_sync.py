@@ -1083,15 +1083,29 @@ def near_member_no(member_no: str, phone_digits: str) -> bool:
 
 
 OLDER_MEMBER_TYPES = ("MEMBER", "GUEST")
+FILLER_BIRTHDAY = "2000-01-01"  # on many AutoCount members nobody asked (INT-AUT268-029)
+
+
+def known_birthday_month(value: Any) -> int | None:
+    """The month that may show two records are one person: None also for a
+    placeholder date and for the filler birthday, which says nothing. (The
+    member import still copies the filler as January, INT-AUT268-029.)"""
+
+    if isinstance(value, str) and DATE_RE.fullmatch(value.strip()[:10]):
+        value = value.strip()[:10]
+        if value == FILLER_BIRTHDAY or dob_placeholder(value):
+            return None
+    return birthday_month(value)
 
 
 def older_member_doubt(customer: ShopifyCustomer, phone_digits: str, member: Ac2Member, candidates: Iterable[Ac2Member]) -> str | None:
-    """#268 row 53 (owner, 23 Dec 2026: same phone, same email, name partly
-    the same: link; if not, email me): None when the sign-up and this older
-    member are the same person on their own data, else the first doubt.
+    """#268 row 53: None when the sign-up and this older member are the same
+    person on their own data, else the first doubt. Same phone and partly the
+    same name, and either the same email, whatever the birthday month
+    (INT-AUT268-027), or no email in AutoCount and the same month
+    (INT-AUT268-028). The name alone never links, however many words match.
     ``candidates``: every record the phone lookup returned. The end date is
-    not a check (a returning member is still that member). A different email
-    is a doubt; AutoCount holding none is not (INT-AUT268-028)."""
+    not a check (a returning member is still that member)."""
 
     if {member_no_key(r.member_no) for r in candidates} != {member_no_key(member.member_no)}:
         return "second_member"
@@ -1108,13 +1122,13 @@ def older_member_doubt(customer: ShopifyCustomer, phone_digits: str, member: Ac2
     same_email = kept_email is not None and kept_email == email_key(customer.email)
     if "@" in (member.email_address or "") and not same_email:
         return "other_email"  # also an email box with two addresses: not guessed
-    typed_month = birthday_month(customer.birthday_value)
-    kept_month = None if member.dob is None or dob_placeholder(member.dob) else birthday_month(member.dob[:10])
-    same_month = typed_month is not None and typed_month == kept_month
-    if None not in (typed_month, kept_month) and not same_month:
+    typed_month, kept_month = known_birthday_month(customer.birthday_value), known_birthday_month(member.dob)
+    if not same_email and None not in (typed_month, kept_month) and typed_month != kept_month:
         return "birthday_month"
-    if not names_partly_match(typed_name, member.name) or (len(shorter) == 1 and not (same_month or same_email)):
-        return "one_word"  # one word alone is weak: the month or the email must agree too
+    if not names_partly_match(typed_name, member.name):
+        return "one_word"
+    if not same_email and None in (typed_month, kept_month):
+        return "no_email_no_month"  # an unknown month is never the same month
     return None
 
 
@@ -2187,7 +2201,10 @@ def read_effective_links(conn: sqlite3.Connection, root: str | Path) -> list[tup
 # ``missed-matches`` (read-only) and emails them to the owner; a case closes
 # when either side is linked (``link-pair`` or any other link) or the owner
 # dismisses it (``dismiss-missed-match``: not the same person). Rows are
-# never changed or deleted. Missing file = no cases.
+# never deleted, and changed only when the sign-up's own number turns up
+# while a near number's case is open: the same-number case takes its place,
+# or the owner would be told to correct a number that is right by now.
+# Missing file = no cases.
 MISSED_MATCHES_FILE = "missed_matches.sqlite3"
 MISSED_MATCHES_VERSION = 1
 # #268 row 23, near numbers: the one code whose MemberNo is not the phone.
@@ -2202,7 +2219,9 @@ CREATE TABLE cases(
 CREATE TABLE dismissals(customer_gid TEXT PRIMARY KEY REFERENCES cases(customer_gid), dismissed_at TEXT NOT NULL);
 CREATE TRIGGER meta_immutable BEFORE UPDATE ON meta BEGIN SELECT RAISE(ABORT, 'meta_immutable'); END;
 CREATE TRIGGER meta_no_delete BEFORE DELETE ON meta BEGIN SELECT RAISE(ABORT, 'meta_immutable'); END;
-CREATE TRIGGER cases_immutable BEFORE UPDATE ON cases BEGIN SELECT RAISE(ABORT, 'missed_match_immutable'); END;
+CREATE TRIGGER cases_immutable BEFORE UPDATE ON cases
+  WHEN NOT (OLD.code = 'memberno_one_slip_away' AND NEW.code <> OLD.code AND NEW.customer_gid = OLD.customer_gid
+            AND NOT EXISTS (SELECT 1 FROM dismissals d WHERE d.customer_gid = OLD.customer_gid)) BEGIN SELECT RAISE(ABORT, 'missed_match_immutable'); END;
 CREATE TRIGGER cases_no_delete BEFORE DELETE ON cases BEGIN SELECT RAISE(ABORT, 'missed_match_immutable'); END;
 CREATE TRIGGER dismissals_immutable BEFORE UPDATE ON dismissals BEGIN SELECT RAISE(ABORT, 'missed_match_immutable'); END;
 CREATE TRIGGER dismissals_no_delete BEFORE DELETE ON dismissals BEGIN SELECT RAISE(ABORT, 'missed_match_immutable'); END;
@@ -2717,24 +2736,32 @@ class SyncLedger:
 
     def record_missed_match(self, gid: str, member_no: str, code: str, *, signed_up: datetime | None,
                             member_created: datetime | None, names_match: bool) -> bool:
-        """One case per customer (the first one found stays). True when new."""
+        """One case per customer. The first one found stays, but a
+        same-number case replaces a near number's while that one is not
+        dismissed. True when new or replaced."""
 
         if code not in MISSED_MATCH_CODES:
             raise dl.DirectLocalError("missed_match_code_invalid")
         conn = self._missed_matches(create=True)
+        values = (member_no, member_no_key(member_no), code, dl.ts(signed_up) if signed_up else None,
+                  dl.ts(member_created) if member_created else None, 1 if names_match else 0, dl.ts(self.now()), gid)
         try:
             cursor = conn.execute(
-                "INSERT OR IGNORE INTO cases(customer_gid, member_no, member_no_key, code, signed_up_at, member_created_at, names_match, "
-                "found_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (gid, member_no, member_no_key(member_no), code, dl.ts(signed_up) if signed_up else None,
-                 dl.ts(member_created) if member_created else None, 1 if names_match else 0, dl.ts(self.now())))
+                "INSERT OR IGNORE INTO cases(member_no, member_no_key, code, signed_up_at, member_created_at, names_match, found_at, "
+                "customer_gid) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", values)
+            if cursor.rowcount != 1 and code != NEAR_NUMBER_CODE:
+                cursor = conn.execute(
+                    "UPDATE cases SET member_no = ?, member_no_key = ?, code = ?, signed_up_at = ?, member_created_at = ?, names_match = ?, "
+                    "found_at = ? WHERE customer_gid = ? AND code = ? AND customer_gid NOT IN (SELECT customer_gid FROM dismissals)",
+                    (*values, NEAR_NUMBER_CODE))
             if cursor.rowcount != 1:
-                kept = conn.execute("SELECT member_no_key FROM cases WHERE customer_gid = ?", (gid,)).fetchone()
-                if kept is None or (code == NEAR_NUMBER_CODE and kept[0] != member_no_key(member_no)):
+                kept = conn.execute("SELECT member_no_key, code FROM cases WHERE customer_gid = ?", (gid,)).fetchone()
+                if kept is None or (NEAR_NUMBER_CODE in (code, kept["code"]) and kept["member_no_key"] != member_no_key(member_no)):
                     # Never silently not kept: OR IGNORE also drops a code that
                     # a file made before the code existed does not take, and a
                     # near number holds the sign-up, so an earlier case about
-                    # another member must not stand in for it.
+                    # another member must not stand in for it. Nor may a near
+                    # number answered NOT SAME stand in for the right number.
                     raise dl.DirectLocalError("missed_match_code_not_kept")
         except sqlite3.Error:
             raise dl.DirectLocalError("missed_matches_unreadable") from None
