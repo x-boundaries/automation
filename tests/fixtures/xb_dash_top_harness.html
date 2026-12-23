@@ -1145,13 +1145,17 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
       out.ok = res.ok; out.ready = s.ready;
     },
     "splash-slow": async function () {
-      var spec = EIGHT.map(function (f) { return Object.assign({}, f, { ms: f.key === "days" ? 600 : 10 }); });
-      var log = {}, s = splash(fakeFiles(spec, log), { slowAfterMs: 100 });
+      var spec = EIGHT.map(function (f) { return Object.assign({}, f, { ms: f.key === "days" ? 3000 : 10 }); });
+      var log = {}, s = splash(fakeFiles(spec, log), { slowAfterMs: 400 });
       var p = s.ctl.start();
       await sleep(50);
       out.steps.push(splashSnap("before slow line"));
-      await sleep(250);
-      out.steps.push(splashSnap("slow"));
+      // Wait for the state, not a fixed time: a slow runner may still be loading another file at a fixed mark.
+      var t0 = Date.now(), snap = splashSnap("slow");
+      while (Date.now() - t0 < 2500 && (!snap.slow || snap.rows.filter(function (r) { return r[1] === "Loading" || r[1] === "Waiting"; }).length !== 1)) {
+        await sleep(20); snap = splashSnap("slow");
+      }
+      out.steps.push(snap);
       await p;
       out.steps.push(splashSnap("done"));
       out.ready = s.ready;
