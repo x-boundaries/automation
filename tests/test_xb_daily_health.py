@@ -2281,7 +2281,7 @@ class StaticTests(unittest.TestCase):
 
     def test_runbook_names_the_rules_pauses_off_switch_and_monday_rule(self):
         text = RUNBOOK.read_text(encoding="utf-8")
-        for phrase in ("No `[XB health]` email on a Monday by 09:00 means the checker is down: tell Claude.",
+        for phrase in ("No `[ Daily Health ]` email on a Monday by 09:00 means the checker is down: tell Claude.",
                        "Disable-ScheduledTask -TaskPath '\\XB\\' -TaskName 'XB-DailyHealth'", "pause_expired",
                        "set `expected: on`", "xb_health_runs", "HEALTH SENDER UPDATE", "HEALTH CREDENTIALS",
                        "HEALTH N8N IMPORT", "HEALTH TEST EMAIL", "HEALTH TASK"):
@@ -2294,8 +2294,8 @@ class StaticTests(unittest.TestCase):
         # run; a sender without report support would refuse every health email (OPS_ALERT_KEYS).
         text = RUNBOOK.read_text(encoding="utf-8")
         for phrase in ("## Email layout (table-first email)",
-                       "`[XB health] 2 of 12 jobs need a look, Thu 19 Nov`",
-                       "`[XB health] All 12 jobs OK, Mon 23 Nov`",
+                       "`[ Daily Health ] 2 of 12 Jobs Need a Look, Thu 19 Nov`",
+                       "`[ Daily Health ] All 12 Jobs OK, Mon 23 Nov`",
                        "**Table** `Job | Status | Since | What is wrong`",
                        "`Forward this email to Claude.` once",
                        "**Small print**: one note with the paused jobs, the jobs not watched and the Monday rule.",
@@ -2305,7 +2305,7 @@ class StaticTests(unittest.TestCase):
                        "is live.**",
                        "\"HEALTH EMAIL TABLES\""):
             self.assertIn(phrase, text)
-        self.assertNotIn("`[XB health] WARN 1 jobs 2026-11-19`", text)
+        self.assertNotIn("[XB health]", text)
 
 
 class InstallerStaticTests(unittest.TestCase):

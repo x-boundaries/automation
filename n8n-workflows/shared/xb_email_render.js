@@ -194,6 +194,141 @@ function xbBrief(opts) {
 }
 // ==== END xb_email_render.js block "brief" ====
 
+// ==== BEGIN xb_email_render.js block "subject" (generated: edit n8n-workflows/shared/xb_email_render.js, then run n8n-workflows/scripts/generate_email_render.py) ====
+// The subject of every email the two shared senders send: `[ System Name ] What Happened in Plain Words`
+// (docs/email_subjects.md). XB Ops Alert Email calls xbOpsSubject, XB Accounts Notice Email calls
+// xbNoticeSubject. Codes stay in the email's small print. Whatever text comes in, both return a readable subject
+// and never throw: a subject must not stop an alert.
+// The one name list: system, notice kind, trial copy source or reserved key -> the name in the bracket.
+const XB_NAMES = {
+  'AC2-STOCK': 'Stock Export',
+  'AC2-ARAP': 'AR/AP Export',
+  'AC2-SALES': 'Sales Extract',
+  'MEMBER-SYNC': 'Member Sync',
+  'MEMBER-POS': 'Member Discounts',
+  'XT-TILL': 'XT Till Status',
+  'XT-CODES': 'XT Trip Codes',
+  'KIT-RETAG': 'Kit Tags',
+  ENERGYGRID: 'EnergyGrid',
+  COURIER: 'Courier Statements',
+  'SIMBA-INV': 'SIMBA Bills',
+  'TC-NOTICE': 'Town Council Notices',
+  'CONSIGN-INV': 'Consignment Check',
+  HEALTH: 'Daily Health',
+  heartbeat: 'XB Heartbeat', // apps-script/xb_heartbeat_watch/Code.js looks for this exact subject
+  AR_OVERDUE_WEEKLY: 'Accounts',
+  AP_DUE: 'Accounts',
+  AP_APPROVE: 'AP Approvals',
+  AP_POSTED: 'AP Approvals',
+  CONSIGN_MATCH: 'Consignment Check',
+  CONSIGN_REVIEW: 'Consignment Check',
+  SALES_WEEKLY_SHOPIFY: 'Weekly Sales',
+  SALES_WEEKLY_MG: 'Weekly Sales',
+  SALES_WEEKLY_JBM: 'Weekly Sales',
+  SALES_WEEKLY_MARKETPLACE: 'Weekly Sales',
+  SALES_WEEKLY_ALL: 'Weekly Sales',
+  SALES_MONTHLY_ALL: 'Monthly Sales',
+  SIMBA: 'SIMBA Bills',
+  TC: 'Town Council Notices',
+  CONSIGN: 'Consignment Check',
+};
+// An alert without a report: the start of its key -> [the name to use instead of the system's, or ''; the words].
+// The first match wins. A key that is not here gets the words of its severity, so a new code never shows.
+const XB_KEY_WORDS = [
+  [/^alert_flood$/, '', 'too many alerts, the rest are held back'],
+  [/^sales_weekly_held:/, 'SALES_WEEKLY_ALL', 'email not sent'],
+  [/^sales_monthly_held:/, 'SALES_MONTHLY_ALL', 'email not sent'],
+  [/^ap_approvals:/, 'AP_APPROVE', 'needs a check'],
+  [/^needs_review/, '', 'a bill needs a check'],
+  [/^after_filing_failed/, '', 'bill filed, but a later step failed'],
+  [/^no_notice_this_month/, '', 'no notice received this month'],
+  [/^run_stopped/, '', 'run stopped'],
+  [/^run_failed:gmail_label_failed/, '', 'filed, but the Gmail label failed'],
+  [/^run_failed:trial_copy_failed/, '', 'filed, but the trial copy failed'],
+  [/^run_failed:approval_row_failed/, '', 'filed, but the approval row failed'],
+  [/^(run_failed|consign_|unexpected_error)/, '', 'run failed'],
+];
+const XB_SEVERITY_WORDS = { ERROR: 'something failed', WARN: 'needs a look', INFO: 'update' };
+const XB_SUMMARY_WORDS = { CLEAN: 'daily check OK', WARN: 'daily check needs a look', STOP: 'daily check stopped' };
+const XB_CHECK_WORDS = { MATCH: 'matches', MISMATCH: 'does not match, please review', CANNOT_CHECK: 'not checked, please review' };
+const XB_TRIAL_WORDS = { FILED: 'filed', REVIEW: 'filed for review', ...XB_CHECK_WORDS };
+// Title case: these stay small unless they come first or after a colon; the names in XB_KEEP always stay small.
+const XB_SMALL = ['a', 'an', 'and', 'as', 'at', 'but', 'by', 'for', 'from', 'in', 'of', 'on', 'or', 'than', 'the', 'to', 'with'];
+const XB_KEEP = ['icebreaker', 'n8n'];
+const XB_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+const xbFind = (table, key) => (Object.prototype.hasOwnProperty.call(table, key) ? table[key] : '');
+// The name of a system or kind; one that is not in the list is made readable (NEW-JOB -> New Job).
+const xbName = (id) => xbFind(XB_NAMES, id) || String(id).toLowerCase().split(/[-_ ]+/)
+  .map((word) => word.charAt(0).toUpperCase() + word.slice(1)).join(' ');
+// A word that already has a capital stays as it is (AR/AP, SQL, S$12,341).
+const xbTitleCase = (text) => {
+  let first = true;
+  return String(text).replace(/_+/g, ' ').trim().split(/ +/).map((word) => {
+    const start = first;
+    first = word.endsWith(':');
+    const [, open, bare] = /^([("']*)(.*)$/.exec(word);
+    const plain = bare.replace(/[),.:;]+$/, '');
+    if (/[A-Z]/.test(bare) || XB_KEEP.includes(plain) || (!start && XB_SMALL.includes(plain))) return word;
+    return open + bare.charAt(0).toUpperCase() + bare.slice(1);
+  }).join(' ');
+};
+const xbSubject = (name, words) => '[ ' + name + ' ] ' + (xbTitleCase(words) || 'Update');
+// '2026-12-23' -> '23 Dec 2026'; any other text stays as it is.
+const xbDay = (text) => {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text);
+  return m && XB_MONTHS[Number(m[2]) - 1] ? Number(m[3]) + ' ' + XB_MONTHS[Number(m[2]) - 1] + ' ' + m[1] : text;
+};
+const xbDated = (words, day) => words + (day ? ', ' + xbDay(day) : '');
+// Report titles start with their job ("Stock export: Late ledger changes"); the bracket already says it.
+const xbWithoutName = (name, title) => {
+  const stem = name.replace(/s$/, '');
+  if (title.slice(0, stem.length).toLowerCase() !== stem.toLowerCase()) return title;
+  const rest = /^s?:? +(\S.*)$/.exec(title.slice(stem.length));
+  return rest ? rest[1] : title;
+};
+// XB Ops Alert Email. `title` is the report's title, or '' for a request without a report.
+function xbOpsSubject({ system, severity, key, short, title }) {
+  const name = xbName(system);
+  if (key === 'heartbeat') return xbSubject(xbName(key), xbDated('server PC is running', short.replace(/^OK ?/, '')));
+  if (title) return xbSubject(name, xbWithoutName(name, title));
+  if (key === 'daily_summary') {
+    const [word, day] = short.split(' ');
+    return xbSubject(name, xbDated(xbFind(XB_SUMMARY_WORDS, word) || 'daily check', day));
+  }
+  const jobs = key === 'daily_health' && /^(OK|WARN|FAIL) (\d+) jobs (\S+)$/.exec(short);
+  if (jobs) {
+    const need = Number(jobs[2]) === 1 ? ' job needs a look' : ' jobs need a look';
+    return xbSubject(name, xbDated(jobs[1] === 'OK' ? 'all ' + jobs[2] + ' jobs OK' : jobs[2] + need, jobs[3]));
+  }
+  const [, other, words] = XB_KEY_WORDS.find(([re]) => re.test(key)) || ['', '', ''];
+  return xbSubject(other ? xbName(other) : name, words || xbFind(XB_SEVERITY_WORDS, severity) || XB_SEVERITY_WORDS.ERROR);
+}
+// XB Accounts Notice Email. `test` puts "Test" in the bracket.
+function xbNoticeSubject(kind, short, test) {
+  const subject = (id, words) => xbSubject(xbName(id) + (test ? ' Test' : ''), words);
+  if (kind === 'AR_OVERDUE_WEEKLY') return subject(kind, 'overdue customers, week of ' + xbDay(short));
+  if (kind === 'AP_DUE') return subject(kind, xbDated('supplier payments due', short));
+  if (kind === 'AP_APPROVE') {
+    return subject(kind, short.replace(/^(\d+) waiting/, (all, n) => n + (n === '1' ? ' invoice' : ' invoices')
+      + ' waiting for approval').replace(/ no supplier$/, ' with no supplier match'));
+  }
+  if (kind === 'AP_POSTED') {
+    // Only the results there are: "2 posted, 1 held, 0 not posted" -> "2 posted, 1 held".
+    return subject(kind, 'posting result: ' + short.split(', ').filter((part) => !part.startsWith('0 ')).join(', '));
+  }
+  const trial = kind === 'INTAKE_TRIAL' && /^([A-Z]+) ([A-Z_]+) (.+)$/.exec(short);
+  if (trial) {
+    const [, source, result, month] = trial;
+    return subject(source, (xbFind(XB_TRIAL_WORDS, result) || result) + ', ' + month.toLowerCase());
+  }
+  if (kind === 'CONSIGN_MATCH' || kind === 'CONSIGN_REVIEW') {
+    return subject(kind, short.replace(/: ([A-Z_]+)/, (all, result) => ': ' + (xbFind(XB_CHECK_WORDS, result) || result)));
+  }
+  return subject(kind, short);
+}
+// ==== END xb_email_render.js block "subject" ====
+
 // ==== BEGIN xb_email_render.js block "render" (generated: edit n8n-workflows/shared/xb_email_render.js, then run n8n-workflows/scripts/generate_email_render.py) ====
 // Email rendering for the XB automation senders: a tier 1 alert or notice built from plain lines, a tier 2
 // report built from a checked `report`, and the multipart/alternative MIME message the Gmail API sends.
@@ -778,7 +913,7 @@ function xbBuildMime(m) {
 // Exports for the offline tests only; the generator copies the blocks above, never this line.
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
-    XB_REPORT, XB_MAX_HTML, XB_TOKENS, xbReportProblem, xbBrief, xbEsc, xbLineShape, xbRenderLines, xbRenderReport,
+    XB_REPORT, XB_MAX_HTML, XB_TOKENS, XB_NAMES, xbReportProblem, xbBrief, xbOpsSubject, xbNoticeSubject, xbEsc, xbLineShape, xbRenderLines, xbRenderReport,
     xbReportText, xbSgtStamp,
     xbUtf8, xbBase64, xbMailDate, xbBuildMime,
   };

@@ -23,6 +23,7 @@ if str(ROOT) not in sys.path:
 
 from scripts import autocount_stock_balance_hourly as hourly  # noqa: E402
 from tests import ops_alert_chain as chain  # noqa: E402
+from tests.email_subjects import alert_subject  # noqa: E402
 
 WORKFLOW = ROOT / "n8n-workflows" / "ac2_stock_alert.workflow.json"
 SUB_WORKFLOW = ROOT / "n8n-workflows" / "ops_alert_email.workflow.json"
@@ -406,7 +407,7 @@ class TableFirstEmailTests(unittest.TestCase):
                 with self.subTest(title=title, kind=body["alert_kind"]):
                     result = next(results)
                     self.assertTrue(result["ok"], result)
-                    self.assertEqual(result["mail"]["subject"], "[XB alert] " + title)
+                    self.assertEqual(result["mail"]["subject"], alert_subject("AC2-STOCK", title))
                     self.assertEqual(result["out"][0]["json"]["report"]["title"], title)
 
     def test_email_is_one_table_row_per_problem_with_next_and_one_note(self):

@@ -26,6 +26,7 @@ import autocount_sales_extract as ext  # noqa: E402
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 from tests import ops_alert_chain as chain  # noqa: E402
+from tests.email_subjects import alert_subject  # noqa: E402
 from tests.test_ac2_arap_alert_workflow import EXPECTED_EDGES as ARAP_EDGES, RESPONSE_CODES  # noqa: E402
 
 WORKFLOW = ROOT / "n8n-workflows" / "ac2_sales_alert.workflow.json"
@@ -289,7 +290,7 @@ class TableFirstEmailTests(unittest.TestCase):
                 with self.subTest(title=title, kind=body["alert_kind"]):
                     result = next(results)
                     self.assertTrue(result["ok"], result)
-                    self.assertEqual(result["mail"]["subject"], "[XB alert] " + title)
+                    self.assertEqual(result["mail"]["subject"], alert_subject("AC2-SALES", title))
                     self.assertEqual(result["out"][0]["json"]["report"]["title"], title)
 
     def test_email_is_one_table_row_with_next_and_one_note(self):

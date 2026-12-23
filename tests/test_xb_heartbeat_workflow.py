@@ -20,6 +20,7 @@ WORKFLOW = ROOT / "n8n-workflows" / "xb_heartbeat.workflow.json"
 SENDER = ROOT / "n8n-workflows" / "ops_alert_email.workflow.json"
 HEALTH = ROOT / "n8n-workflows" / "xb_daily_health.workflow.json"
 SCRIPT_DIR = ROOT / "apps-script" / "xb_heartbeat_watch"
+WATCHED_SUBJECT = "[ XB Heartbeat ] Server PC Is Running, 21 Dec 2026"
 README = ROOT / "n8n-workflows" / "README.md"
 RUNBOOK = ROOT / "docs" / "daily_health_check.md"
 
@@ -133,7 +134,7 @@ class HeartbeatThroughSenderTests(unittest.TestCase):
                       "This email is for the off-PC check only: the Apps Script in this mailbox files it away each morning."]})
         self.assertEqual(out["zones"], ["Asia/Singapore", "Asia/Singapore"])
         self.assertEqual(out["validated"], {"valid": True, **out["request"]})
-        self.assertEqual(out["decided"]["mail"]["subject"], "[XB heartbeat] OK 2026-12-21")
+        self.assertEqual(out["decided"]["mail"]["subject"], WATCHED_SUBJECT)
         self.assertIsNone(out["decided"]["held_outcome"])
         self.assertEqual(out["decided"]["mail_row"]["key"], "heartbeat")
 
@@ -149,10 +150,18 @@ class HeartbeatWatchScriptTests(unittest.TestCase):
 
     def test_script_watches_the_subject_the_sender_writes(self):
         code = (SCRIPT_DIR / "Code.js").read_text(encoding="utf-8")
-        self.assertIn(r"const HEARTBEAT_RE = /^\[XB heartbeat\] OK \d{4}-\d{2}-\d{2}$/;", code)
+        # The sender's real subject (the test above) and the older one both pass the script's own check.
+        probe = ("const vm = require('node:vm'); const box = {}; vm.createContext(box);"
+                 "vm.runInContext(require('node:fs').readFileSync(process.argv[1], 'utf8') + ';this.re = HEARTBEAT_RE;', box);"
+                 "process.stdout.write(JSON.stringify(process.argv.slice(2).map((s) => box.re.test(s))));")
+        done = subprocess.run([shutil.which("node"), "-e", probe, str(SCRIPT_DIR / "Code.js"), WATCHED_SUBJECT,
+                               "[XB heartbeat] OK 2026-12-21", "[ Daily Health ] All 12 Jobs OK, Mon 21 Dec"],
+                              capture_output=True, text=True, encoding="utf-8", timeout=60)
+        self.assertEqual((done.returncode, done.stdout), (0, "[true,true,false]"), done.stderr)
         self.assertIn("const RUN_HOUR = 9;", code)
         readme = (SCRIPT_DIR / "README.md").read_text(encoding="utf-8")
-        for text in ("installDailyTrigger", "checkHeartbeat", "[XB heartbeat watch] MISSING"):
+        for text in ("installDailyTrigger", "checkHeartbeat", "[ XB Heartbeat Watch ] No Heartbeat from the Server PC",
+                     "// COPY ONLY. This project does not run.", "never run installDailyTrigger here"):
             self.assertIn(text, readme)
 
 

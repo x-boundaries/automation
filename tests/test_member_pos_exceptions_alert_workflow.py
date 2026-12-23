@@ -26,6 +26,10 @@ if str(ROOT / "scripts") not in sys.path:
 
 import xb_member_pos_exceptions as xr  # noqa: E402
 
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from tests.email_subjects import alert_subject  # noqa: E402
+
 WORKFLOW = ROOT / "n8n-workflows" / "member_pos_exceptions_alert.workflow.json"
 TEMPLATE = ROOT / "n8n-workflows" / "ac2_arap_alert.workflow.json"
 SUB_WORKFLOW = ROOT / "n8n-workflows" / "ops_alert_email.workflow.json"
@@ -258,7 +262,7 @@ class WorkflowCodeExecutionTests(unittest.TestCase):
         sub = result["sub"]
         self.assertIs(sub["checked"]["valid"], True, sub)
         self.assertEqual(sub["checked"]["system"], SYSTEM)
-        self.assertEqual(sub["subject"], "[XB alert] " + title)
+        self.assertEqual(sub["subject"], alert_subject(SYSTEM, title))
         self.assertEqual(sub["render_code"], "", sub)
         return report, lines
 
