@@ -91,6 +91,8 @@ KINDS = {
     "SALES_WEEKLY_ALL": ("Weekly Sales", "2026-12-07", ["DIRECTOR", "SALES_LEAD"], ["OWNER"]) + SALES,
     # The monthly All channels report (#292), same roles.
     "SALES_MONTHLY_ALL": ("Monthly Sales", "2026-12-07", ["DIRECTOR", "SALES_LEAD"], ["OWNER"]) + SALES,
+    # The monthly stock issue email (#197, #292): the owner only.
+    "STOCK_ISSUES_MONTHLY": ("Monthly Stock Issues", "2026-12-07", ["OWNER"], []) + SALES,
 }
 SALES_KINDS = [k for k in KINDS if k.startswith("SALES_")]
 ACCOUNT_KINDS = [k for k in KINDS if k not in SALES_KINDS]

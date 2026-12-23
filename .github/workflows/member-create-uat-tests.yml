@@ -321,6 +321,15 @@ on:
       # runs the task's real events through it and reads its README entry and runbooks. Exact entries.
       - "n8n-workflows/sales_weekly_send.workflow.json"
       - "tests/test_sales_weekly_send_workflow.py"
+      # The monthly stock issue email (#197, #292): its script, installer, example settings, runbook, send
+      # workflow and offline tests (fake AutoCount book, temp folders, fake poster). Exact entries.
+      - "scripts/stock_issues_monthly.py"
+      - "scripts/install_stock_issues_monthly_task.ps1"
+      - "config/stock_issues_monthly.example.json"
+      - "docs/stock_issues_monthly.md"
+      - "n8n-workflows/stock_issues_monthly_send.workflow.json"
+      - "tests/test_stock_issues_monthly.py"
+      - "tests/test_stock_issues_monthly_send_workflow.py"
       # Shared Ask Claude engine for the dashboards (#246 Hub L2). The Windows suite runs
       # tests/test_xb_ask.py (Node over fake pages, fake tools and a scripted fake Claude). Exact entries.
       - "dashboards/shared/xb_ask.js"

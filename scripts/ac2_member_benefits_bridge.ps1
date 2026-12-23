@@ -5,22 +5,26 @@
 # -EnableProductionAdapter.
 #
 # The #155 sync bridge and the #268 type move bridge are not used or changed:
-# this is a separate entry point with its own three operations.
+# this is a separate entry point with its own five operations.
 #   benefit-scan    read: one page of MEMBER or GUEST members with names (index)
 #   benefit-member  read: one member's type, name, expiry, LastModified, digest
 #   benefit-save    write: one SaveMember (MemberType GUEST -> MEMBER and/or a
 #                   later ExpiryDate only) behind a fence id, payload digest,
 #                   deadline watchdog and claim file
+#   benefit-email-member  read (#268 row 57): whether one member's email is
+#                   blank, its salted fingerprint, LastModified, digest
+#   benefit-email-save    write: one SaveMember (EmailAddress only, over a
+#                   blank, or back to nothing), behind the same fence
 # Session sources, chosen before stdin is read:
 #   synthetic: -SessionFactory returning a binding marked
 #     XbDirectLocalSyntheticFake (tests only); -TargetBook is refused with it.
 #   real: -TargetBook; New-XbDlRealSession (ac2_directlocal_book_guard.ps1)
 #     admits AED_XBOUNDARIES for these operations only with payload profile
-#     benefit_p1, then proves host, assembly pins, book identity, telemetry
+#     benefit_p1 (the email operations only with benefit_e1), then proves host, assembly pins, book identity, telemetry
 #     off and empty outbound queues before any member read.
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet("benefit-scan", "benefit-member", "benefit-save")][string]$Operation,
+    [Parameter(Mandatory)][ValidateSet("benefit-scan", "benefit-member", "benefit-save", "benefit-email-member", "benefit-email-save")][string]$Operation,
     [switch]$EnableProductionAdapter,
     [string]$FenceId,
     [string]$ClaimDirectory,
@@ -36,13 +40,19 @@ $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "ac2_directlocal_book_guard.ps1")
 . (Join-Path $PSScriptRoot "ac2_member_type_move.ps1")
 . (Join-Path $PSScriptRoot "ac2_member_benefits.ps1")
+. (Join-Path $PSScriptRoot "ac2_member_email_fill.ps1")
 
 $script:XbMbRequestKeys = @{
     "benefit-scan" = @("member_type", "after_member_no")
     "benefit-member" = @("member_no", "salt")
     "benefit-save" = @("fence_id", "payload_canonical", "payload_digest", "digest_salt")
+    "benefit-email-member" = @("member_no", "salt")
+    "benefit-email-save" = @("fence_id", "payload_canonical", "payload_digest", "digest_salt")
 }
 $script:XbMbSaveKeys = @("kind", "member_no", "from_type", "to_type", "expected_last_modified_local", "expected_expiry_local", "new_expiry_local", "salt")
+$isEmail = ($Operation -clike "benefit-email-*")
+$isSave = ($Operation -cin @("benefit-save", "benefit-email-save"))
+$operationProfile = $(if ($isEmail) { $script:XbMeProfile } else { $script:XbMbProfile })
 
 function Write-XbMbResult {
     param([Parameter(Mandatory)]$Value)
@@ -92,7 +102,7 @@ function New-XbMbSyntheticSession {
 
 function New-XbMbSession {
     if ($null -ne $SessionFactory) { return (New-XbMbSyntheticSession) }
-    return (New-XbDlRealSession -Book $TargetBook -AcRoot $AcRoot -Operation $Operation -PayloadProfile $script:XbMbProfile)
+    return (New-XbDlRealSession -Book $TargetBook -AcRoot $AcRoot -Operation $Operation -PayloadProfile $operationProfile)
 }
 
 function Get-XbMbPayloadDigest {
@@ -111,10 +121,10 @@ try {
     if (-not $EnableProductionAdapter) { throw "autocount_adapter_disabled" }
     if ($null -eq $SessionFactory -and [string]::IsNullOrEmpty($TargetBook)) { throw "autocount_real_bridge_disabled" }
     if ($null -ne $SessionFactory -and -not [string]::IsNullOrEmpty($TargetBook)) { throw "synthetic_session_with_target_book" }
-    # The profile is fixed for this entry point, so the book is checked in full
+    # The profile is fixed for each operation, so the book is checked in full
     # before stdin is read.
-    if ($null -eq $SessionFactory) { Assert-XbDlAuthorisedBook -Book $TargetBook -Operation $Operation -PayloadProfile $script:XbMbProfile }
-    if ($Operation -ceq "benefit-save") {
+    if ($null -eq $SessionFactory) { Assert-XbDlAuthorisedBook -Book $TargetBook -Operation $Operation -PayloadProfile $operationProfile }
+    if ($isSave) {
         if ($FenceId -cnotmatch '^fence-[0-9a-f]{32}$') { throw "fence_id_invalid" }
         if ([string]::IsNullOrWhiteSpace($ClaimDirectory) -or -not (Test-Path -LiteralPath $ClaimDirectory -PathType Container)) { throw "claim_directory_invalid" }
         [DateTimeOffset]$deadline = [DateTimeOffset]::MinValue
@@ -134,25 +144,30 @@ try {
     try { $raw = $line | ConvertFrom-Json } catch { throw "benefit_request_invalid" }
     try { $request = ConvertTo-XbTmRequest -Raw $raw -Names $script:XbMbRequestKeys[$Operation] }
     catch { throw "benefit_request_invalid" }
-    if ($Operation -ceq "benefit-save") {
+    if ($isSave) {
         if ($request.fence_id -isnot [string] -or $request.fence_id -cne $FenceId) { throw "fence_binding_mismatch" }
         if ($request.payload_canonical -isnot [string] -or $request.digest_salt -isnot [string] -or
             (Get-XbMbPayloadDigest -Salt $request.digest_salt -PayloadCanonical $request.payload_canonical) -cne [string]$request.payload_digest) {
             throw "payload_digest_mismatch"
         }
         try { $payloadRaw = $request.payload_canonical | ConvertFrom-Json } catch { throw "benefit_request_invalid" }
-        try { $payload = ConvertTo-XbTmRequest -Raw $payloadRaw -Names $script:XbMbSaveKeys }
+        try { $payload = ConvertTo-XbTmRequest -Raw $payloadRaw -Names $(if ($isEmail) { $script:XbMeSaveKeys } else { $script:XbMbSaveKeys }) }
         catch { throw "benefit_request_invalid" }
         # Every value is checked before any session, login or claim.
-        Assert-XbMbSaveRequest -Request $payload
+        if ($isEmail) { Assert-XbMeSaveRequest -Request $payload } else { Assert-XbMbSaveRequest -Request $payload }
         $session = New-XbMbSession
-        $result = Invoke-XbMbSave -Session $session -Request $payload -ClaimPath (Join-Path $ClaimDirectory ($FenceId + ".claim")) -FenceId $FenceId -RealSession:($null -eq $SessionFactory)
+        $save = @{
+            Session = $session; Request = $payload; FenceId = $FenceId
+            ClaimPath = (Join-Path $ClaimDirectory ($FenceId + ".claim")); RealSession = ($null -eq $SessionFactory)
+        }
+        $result = $(if ($isEmail) { Invoke-XbMeSave @save } else { Invoke-XbMbSave @save })
     }
     else {
         $session = New-XbMbSession
         switch ($Operation) {
             "benefit-scan" { $result = Invoke-XbMbScan -DBSetting $session.DBSetting -Request $request }
             "benefit-member" { $result = Invoke-XbMbMemberRead -Session $session -Request $request }
+            "benefit-email-member" { $result = Invoke-XbMeMemberRead -Session $session -Request $request }
         }
     }
     Write-XbMbResult -Value $result
