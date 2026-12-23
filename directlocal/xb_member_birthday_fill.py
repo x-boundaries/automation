@@ -729,7 +729,10 @@ class FillEngine:
                 still_open.add(row["customer_gid"])
                 continue
             self.ledger.set_outcome(row["write_id"], state, code, seen)
-            self.summary.count("write_settled_done" if state == DONE else "write_settled_not_written")
+            if code == OTHER_VALUE:  # a person may have to look, so with the customer
+                self.summary.count("write_settled_other_value", self.ledger.ref("c", row["customer_gid"]), row["member_no"])
+            else:
+                self.summary.count("write_settled_done" if state == DONE else "write_settled_not_written")
         return still_open
 
     def _send(self, run_id: str, plans: list[PlannedWrite], cap: int, write: Callable[[str, PlannedWrite], None]) -> None:

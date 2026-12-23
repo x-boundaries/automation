@@ -92,6 +92,22 @@ One private JSON file outside the repository. Replace `store_gid` and `shop_doma
 - **Stop:** create a file named `STOP` in the state folder. It is checked before each write. Remove it to go on.
 - **The tool stops itself** at the first `write_uncertain`, `read_back_mismatch` or `shopify_user_error`, or any failed read. Find out why before the next call.
 - **Unknown answer:** the tool never sends that write again on its own. The next `run --apply`, or `settle`, reads the field. If the month was made at that moment and not saved again since, it is recorded as ours. If someone has saved the field since, also with the same month, it is theirs: `undo` leaves it alone, and the tool never fills that customer again. If the field is still empty after 10 minutes, the write is recorded as not written, and a later run may fill it.
+- **What settling prints** (`settle`, and the start of `run --apply`):
+
+  | Code | Meaning | What to do |
+  |---|---|---|
+  | `write_settled_done` | The write landed (a fill), or our month is gone (an undo) | Nothing |
+  | `write_settled_not_written` | The write never landed, or the customer is gone | Nothing. A later run may try again |
+  | `write_settled_other_value` | The field holds a month that a person saved, so it is theirs. `refs` names the customer (`c-...`) and the last 3 characters of the member number | Check the month if you are undoing: `undo` leaves it, so clear it by hand if it must go |
+  | `write_unresolved` | Still unknown, under 10 minutes old | Run `settle` again after 10 minutes |
+
+  To find the customers behind `write_settled_other_value`, now or later, list them from the ledger on the VM (read only). The output is private: customer IDs and member numbers. Never paste it into a ticket, PR or chat.
+
+  ```powershell
+  $ledger = "<state_root>\member_birthday_fill.sqlite3"
+  python -c "import sqlite3, sys, pathlib; c = sqlite3.connect(pathlib.Path(sys.argv[1]).resolve().as_uri() + '?mode=ro', uri=True); print(c.execute('SELECT customer_gid, member_no, created_at FROM month_writes WHERE code = ?', ('other_value_found',)).fetchall())" $ledger
+  ```
+
 - **To undo:**
   1. Set `fill_write_enabled` to false and `undo_write_enabled` to true.
   2. Remove the `STOP` file, if there is one.

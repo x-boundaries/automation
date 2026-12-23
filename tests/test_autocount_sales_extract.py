@@ -925,6 +925,9 @@ class ChannelArrivalTests(unittest.TestCase):
         self.assertIn("MAX(x.CreatedTimeStamp)", text)
         self.assertIn("FROM dbo.IV AS x", text)
         self.assertIn("x.Cancelled = N'F'", text)
+        # #520 row 17: one channel's own customer account. Without it every channel shows the newest invoice of all.
+        where = text.split(" WHERE ")[1]
+        self.assertEqual(where.split(" AND "), ["x.Cancelled = N'F'", "x.DebtorCode = ?"])
         # Most invoices are changed again days later, so the last-change time never shows arrival.
         self.assertNotIn("LastModified", text)
         self.assertEqual(text.count("?"), ext.CHECK_QUERIES["newest_invoice_created"][1])

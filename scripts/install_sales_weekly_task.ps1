@@ -1,5 +1,5 @@
 <#
-Registers the weekly sales-by-channel reports (#246 slice SW1) as the Windows Task Scheduler task
+Registers the weekly and monthly sales-by-channel reports (#246 slice SW1, #292) as the Windows Task Scheduler task
 \XB\XB-SalesWeekly on the server PC, DISABLED.
 
 NOT RUN BY THE BUILD. Registering this task needs a separate owner OK ("OK sales weekly W1").
@@ -111,7 +111,7 @@ $principal = New-ScheduledTaskPrincipal `
     -UserId $UserId `
     -LogonType Interactive `
     -RunLevel Limited
-$description = "Weekly sales-by-channel reports (#246): reads the AC2 sales files on Drive, checks them and posts five reports (or one held alert) to n8n on this PC. Created disabled; see docs/sales_weekly.md."
+$description = "Sales reports (#246, #292): reads the AC2 sales files on Drive, checks them and posts the weekly All channels report, and the monthly one on the first Monday from the 3rd (or a held alert), to n8n on this PC. Created disabled; see docs/sales_weekly.md."
 
 if ($DryRun) {
     Write-Host "Dry run: would register $TaskPath$TaskName (disabled)"

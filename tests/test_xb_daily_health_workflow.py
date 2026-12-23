@@ -1379,6 +1379,13 @@ class JudgeTests(unittest.TestCase):
         self.assertEqual(job_lines(judge_plan(event), "XT till status"),
                          ["- XT till status | WARN | 19 Nov | Another command has kept it from running for 3 h"])
 
+    def test_a_broken_backup_zip_reads_as_no_finished_backup(self):
+        # #325 row 11: a zip may be there, but only the broken one of a run that failed partway.
+        plan = judge_plan(checker_event(dict(healthy_obs(), n8n_backup_newest=None),
+                                        expected=dict(settings()["expected"], n8n_backup="on")))
+        self.assertEqual(problem_lines(plan), ["- n8n backup | WARN | 19 Nov | No finished n8n backup zip was found in "
+                                               "the backup folder"])
+
     def test_every_reason_has_a_sentence_and_every_job_a_label(self):
         code = next(n for n in load()["nodes"] if n["name"] == JUDGE)["parameters"]["jsCode"]
         for job, reasons in health.REASONS.items():
@@ -1746,7 +1753,9 @@ class SiteGiantOrdersEmailTests(unittest.TestCase):
              "No new invoice reached AutoCount from Shopee for 4 days, Lazada for 5 days, Shopify for 6 days: check "
              "SiteGiant"),
             (dict(block=None), "WARN",
-             "The sales export does not say when a sales channel last got an invoice, so it cannot be checked"),
+             "The sales export has no usable time for a sales channel's newest invoice, so it cannot be checked"),
+            (dict(shopify="2026-12-25T09:00:00"), "WARN",
+             "The sales export has no usable time for a sales channel's newest invoice, so it cannot be checked"),
             (dict(shopee="2026-11-15T01:40:00", shopify=None, pauses=[
                 {"job": "sitegiant_orders", "until": "2026-11-18T07:30", "reason_code": "maintenance"}]), "FAIL",
              "Its pause has run out but it is still not healthy; no new Shopee invoice reached AutoCount for 4 days "
@@ -1771,6 +1780,32 @@ class SiteGiantOrdersEmailTests(unittest.TestCase):
         (ok_line,) = [line for line in plan["mail"]["lines"] if " | OK | " in line]
         self.assertNotIn("not checked", ok_line)
 
+    def test_a_paused_sales_export_shows_the_job_as_paused_not_ok(self):
+        # #520 row 15, on a day that sends an email anyway (a quiet drive mirror).
+        pause = {"job": "ac2_sales_export", "until": "2026-11-20T18:00", "reason_code": "vm_work"}
+        event = quiet_judge(pauses=[pause], shopee=OLD)
+        (out,) = validate(event)
+        self.assertEqual(out, {"valid": True, "event": event})
+        plan = judge_plan(event)
+        lines = plan["mail"]["lines"]
+        (paused,) = [line for line in lines if line.startswith("Paused: ")]
+        self.assertIn("AC2 nightly sales export until 20 Nov 18:00", paused)
+        self.assertIn("Marketplace orders (SiteGiant) until 20 Nov 18:00", paused)
+        (ok_line,) = [line for line in lines if " | OK | " in line]
+        self.assertNotIn("SiteGiant", ok_line)
+
+    def test_a_half_done_update_is_refused_for_its_keys(self):
+        """#520 row 18: the event before this job had no `quiet_channels` key and 22 jobs. The keys are read first."""
+
+        old = quiet_judge()
+        old["jobs"] = [e for e in old["jobs"] if e["job"] != "sitegiant_orders"]
+        old.pop("quiet_channels")
+        self.assertEqual(validate(old), [{"valid": False, "reason": "HEALTH_KEYS"}])
+        section = (ROOT / "docs" / "daily_health_check.md").read_text(encoding="utf-8")
+        section = section.split("### Marketplace orders (SiteGiant)")[1].split("### ")[0]
+        self.assertIn("`HEALTH_KEYS` 400", section)
+        self.assertNotIn("HEALTH_JOBS", section)
+
     def test_dead_man_retry_names_the_job(self):
         row = {"date": "2026-11-20", "kind": "check", "verdict": "WARN", "watched": 13, "problems": 1,
                "fail_jobs": "", "warn_jobs": "sitegiant_orders", "email": "send_failed", "code": ""}
@@ -1778,6 +1813,30 @@ class SiteGiantOrdersEmailTests(unittest.TestCase):
         self.assertTrue(result["ok"], result)
         self.assertIn("WARN  Marketplace orders (SiteGiant). Next: forward this email to Claude.",
                       result["out"][0]["json"]["mail"]["lines"])
+
+
+@unittest.skipUnless(shutil.which("node"), "a Node runtime is required to execute the committed Code nodes")
+class StopFileEmailTests(unittest.TestCase):
+    """#325 row 13: a job whose STOP file ended its last run, from the real checker through to the sender."""
+
+    LABELS = {"member_sync": "Member sync", "member_core": "Member core", "member_tags": "Member tags",
+              "member_removals": "Member removals", "xt_till_status": "XT till status"}
+
+    def test_the_job_shows_as_paused(self):
+        for job, label in self.LABELS.items():
+            with self.subTest(job=job):
+                obs = healthy_obs()
+                obs[job + "_status"]["run_stopped"] = "stop_file_present"
+                expected = dict(settings()["expected"], **{job: "on"})
+                event = checker_event(obs, expected=expected)
+                (out,) = validate(event)
+                self.assertEqual(out, {"valid": True, "event": event})
+                plan = judge_plan(event)
+                self.assertIs(plan["send"], True)
+                text = "Paused by its STOP file: no changes are made until that file is removed"
+                self.assertEqual(problem_lines(plan), ["- %s | WARN | 19 Nov | %s" % (label, text)])
+                self.assertEqual(table_rows(plan)[0][3], text)
+                self.assertIs(through_sender(plan)[0]["valid"], True)
 
 
 REMOVALS_REASON_STATUS = {
@@ -1791,6 +1850,7 @@ REMOVALS_REASON_STATUS = {
     "needs_person": removals_status(alerts_24h__revoke_needs_person=2),
     "run_problems": removals_status(alerts_24h__unknown=1),
     "removal_surge": removals_status(alerts_24h__removal_surge=1),
+    "paused_by_stop_file": removals_status(run_stopped="stop_file_present"),
 }
 REMOVALS_FAIL_STATUS = removals_status(result="refused", exit=2, refusal_code="removal_uncertain_unresolved",
                                        open__uncertain=1)
