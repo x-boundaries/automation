@@ -135,7 +135,7 @@ class StatementRun:
                     result["detail"] = type(exc).__name__
                 result["action"] = self._action
                 store.record_run(self._today, command, self._action, result.get("month"), code, reason,
-                                 self._alive)
+                                 self._alive, refused=self._guard.stop_shapes())
                 if command == "run":
                     self._write_status(store, code, result)
         except CourierError as error:

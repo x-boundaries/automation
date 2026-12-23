@@ -110,7 +110,12 @@ Redirects:
   stops afterwards. That read (a GET) will already have reached its target.
 
 A refused page load or write stops the run with `LL_GUARD_BLOCKED` (it does
-not latch: a builder looks first). Writes the portal fires by itself (for
+not latch: a builder looks first). Each request that stopped the run is kept in
+the state file (table `refused_requests`, at most 20 different ones a run):
+category, reason, method, host, path shape, query key names, and how many
+times. Of the query values only the operation name (`_m`) is kept; the body is
+never read. `session-info` shows the newest such run as `last_guard_stop`.
+Writes the portal fires by itself (for
 example usage tracking) can be listed under `quiet_writes`: they stay refused,
 but no longer stop the run. A quiet entry may use `{n}` once for a run of 1-12
 digits: in one path segment (`/api/v{n}/collect`, `/api/{n}/envelope/`), or
@@ -183,7 +188,8 @@ python -m courier_statement_downloader --config <config.json> download --month 2
   It prints plain lines, not JSON.
 - `session-info` opens no portal page. It prints the profile state, the access
   list check, the last sign-in and last visit days, the latch (with its alert
-  outcome), the next action, and `numbers`: the portal's cookies (how many,
+  outcome), the last run the guard stopped with the shapes of the refused
+  requests (`last_guard_stop`), the next action, and `numbers`: the portal's cookies (how many,
   how many end with the browser session, the earliest and latest expiry date,
   read from the cookie database's host and expiry columns only) and, from the
   page's own storage record, `client_expires_in` (seconds) and how many hours

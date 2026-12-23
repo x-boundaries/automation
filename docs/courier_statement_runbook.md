@@ -2,7 +2,7 @@
 
 The courier statement downloader (`courier-statement-downloader/`) files the courier's monthly statement (a PDF summary and an Excel breakdown) in a staging folder on the server PC. It reuses a sign-in the owner made by hand: the bot never signs in and never answers a human check. How it works, its guard and its result codes are in the [package README](../courier-statement-downloader/README.md).
 
-**Status:** built and tested offline (fake portal only), not live. Nothing below has been done. Every live step needs the owner's OK through the Controller at the time, and every step where the bot opens the portal gets an external-operation preflight first. Merging changes nothing live.
+**Status:** the daily task has run since 17 Dec 2026 and only keeps the sign-in fresh (`session.keep_alive_only: true`). Steps P0 to L4 are done; L5 (alert email), L6 (daily download) and L7 are not. Every live step needs the owner's OK through the Controller at the time, and every step where the bot opens the portal gets an external-operation preflight first. Merging changes nothing live.
 
 ## For the owner
 
@@ -59,6 +59,20 @@ The statement page never shows the company name, so the account comes from the p
 
 **Re-pin before L3.** The daily task and the shortcut must run from a pinned clone at or after the commit that adds the daily status file (`courier-statement-downloader\courier_statement_downloader\status.py`, the daily health check's courier change). A clone made at an earlier merge commit has no status writer: its runs leave no `last_run_status.json`, so the L3 check fails and the daily health step HC2 can never pass. If P0's clone is older, wait until that change is on `main`, then make a new pinned clone `C:\XB\golive\automation-courier-<sha7>` at its merge commit or later, run `check-config` from it, and run `scripts\setup_courier_session.ps1` from it with `-Apply -ReplaceShortcut` (keep `-NoCheckRun` while step L2 is not done yet, as in L1), so the shortcut runs from the new clone too. Do this before L1 where possible, so the shortcut the owner uses already runs from the new clone; at the latest, before L3. Then install the task from the new clone. The installer never replaces or moves an existing task, so fixing the clone after L3 needs the task deleted first (an owner-OK step).
 
+### Step L3a: move the task to the version that records a refused request
+
+Why: on 23 Dec 2026 the daily run ended `LL_GUARD_BLOCKED` with only the reason `write_not_allowed`. The page tried to send something the guard does not know, and nothing kept which request it was. From this change on the state file keeps its method, host and shape. The guard refuses exactly what it refused before.
+
+Not between 09:15 and 09:45. Needs an OK for the task, and the task account's Windows password typed by the owner. The bot does not open the portal in this step.
+
+1. Make the pinned clone `C:\XB\golive\automation-courier-<sha7>` at this change's merge commit or later. Keep the runtime folder, its browser and the private config as they are: this change needs no new package, and a newer browser could upgrade the saved sign-in's profile so that the old one can no longer open it.
+2. From the new clone, with the runtime's Python: `check-config` ends `LL_OK`.
+3. Save the task's current definition (`Export-ScheduledTask`) in a private backup folder. `scripts\xb_repoint_task_clone.ps1` cannot move this task (its arguments start with `-m`, not with a script path), so delete `\XB\Courier Statements`, then run the new clone's `scripts\install_courier_statement_task.ps1` (first with `-DryRun`) with the same user, config and Python, and enable the task.
+4. Run the new clone's `scripts\setup_courier_session.ps1` with `-Apply -ReplaceShortcut`, so the sign-in shortcut uses the same version.
+5. Check: the task is `Ready`, its working folder is in the new clone, and its next run is 09:30. `session-info` ends `LL_OK` and shows `last_guard_stop` (`null` until the guard stops a run).
+
+**Undo:** delete the task, run the old clone's installer the same way, enable the task, and make the shortcut again from the old clone. The state file works with both versions; the old one ignores the extra table. Keep the old clone until the new one has had a good daily run.
+
 ## Day-to-day checks
 
 ```powershell
@@ -66,6 +80,7 @@ python -m courier_statement_downloader --config <courier.local.json> session-inf
 ```
 
 - `latch` not null: the session ended on `since` for `reason`; `alert` says whether the email went out (`sent`, `send_failed`, `pending`, `disabled` or `shown`; `shown` means the stop was on the sign-in console's screen only, and the next daily run sends the email). The fix is always the owner's sign-in.
+- `last_guard_stop`: the newest run the guard stopped, with the day, the code and each refused request (see below); `null` when there was none since step L3a.
 - `next_action`: `download`, `keep_alive`, `none` or `latched`.
 - `numbers`: how long the session may last (see the package README). `"busy"` means a run or the sign-in window holds the profile.
 
@@ -76,6 +91,14 @@ python -m courier_statement_downloader --config <courier.local.json> session-inf
 | `LL_SIGN_IN_NEEDED`, `LL_WRONG_ACCOUNT` | Latched; one email sent | The owner signs in with the shortcut |
 | `LL_GUARD_BLOCKED`, `LL_LAYOUT_DRIFT`, `LL_FILE_INVALID`, `LL_STATE_ERROR`, `LL_UNEXPECTED_ERROR`, `LL_DUPLICATE_CONFLICT` | Stopped without filing; the portal or the PC changed. `LL_LAYOUT_DRIFT` with `drift.key` `account_source`: the profile answer's field moved; fix it from the drift note (see the executor re-run above) | A builder looks before the next run (disable the task if it repeats) |
 | `LL_BROWSER_UNAVAILABLE`, `LL_CONFIG_INVALID` | Set-up problem | A builder |
+
+### After `LL_GUARD_BLOCKED`
+
+A refused request is stopped before it leaves the PC (one exception: with `reason` `response_after_refusal`, a redirected read had already reached its address). The run does not latch, and the next daily run tries again. A run stopped while the page opens does not count as a visit, so if it repeats for days the courier may end the sign-in.
+
+1. Read `last_guard_stop` in `session-info`. `reason` `write_not_allowed` means the page tried to send something not on the list; `forbidden_action` means its address names an order, wallet, payment or account action; `page_not_allowed` means the page tried to open another page.
+2. If it is a harmless call the page makes by itself (usage tracking, a trial or banner check), a reviewed change to the private config may add it to `guard.quiet_writes`, pinned to that one method, host and path. It stays refused; it only stops ending the run.
+3. On the shared gateway path (the `refresh` entry's path) a quiet entry must also pin the one operation (`operations`, for example `_m=<name>`); without the pin it would hide every other write sent there. Never add anything that signs in, orders, tops up or pays. When unsure, leave it stopping and ask the Controller.
 
 ## Safety rules
 
