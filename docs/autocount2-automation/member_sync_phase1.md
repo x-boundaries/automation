@@ -1565,7 +1565,7 @@ import's G0 design of 1 Dec 2026. This first slice adds to the BF2 command; noth
   whose held file is missing is counted in `held_files_missing`, never
   skipped silently. Read-only ledger, no lock, no Shopify or AutoCount call.
 - `import_refused_email_domains`: the shop's own email domains (lowercase,
-  at most 20; to be confirmed from the R0 counts). On the live book
+  at most 20; the confirmed list goes in at step V1). On the live book
   `backfill-members --apply` is refused (`import_refused_email_domains_unset`)
   until the key is stated; `[]` states "none".
 
@@ -1590,7 +1590,7 @@ import's G0 design of 1 Dec 2026. This first slice adds to the BF2 command; noth
   | 9 digits alone | none: till generator numbers and Singapore numbers with one digit too many look the same |
   | Letters, spaces or `-` in or after the number | none |
   | Another member's number with a digit 2-9 added | held for a person (`bf2_phone_shared_in_ac2`) |
-  | Another member's Singapore 8 digits with more digits added | held for a person (`bf2_phone_shared_in_ac2`) |
+  | Another member's Singapore 8 digits with more digits added, also when that member's own number is typed `+65` with spaces or dashes | held for a person (`bf2_phone_shared_in_ac2`) |
 
   A member with such a number and no email is now looked up by phone and is
   linked, held or counted (`bf2_phone_only_not_created`), no longer
@@ -1598,25 +1598,70 @@ import's G0 design of 1 Dec 2026. This first slice adds to the BF2 command; noth
   (`bf2_create_rejected`, exit 3) and that member is held until staff put the
   right number in MobilePhone; run the next call to go on. The same fix
   releases a member held because the number looks like another member's.
-- **Count these numbers before the first real batch.** The import trusts 10-15
-  digits alone. `member-number-count --config <import copy>` reads the
-  AutoCount member list and the two link ledgers, writes nothing and calls no
-  Shopify. It takes no lock, but it does sign in to AutoCount, so run it
-  between two runs of the live sync. It prints counts only:
+- **Count these numbers before the first real batch (step R0).** The import
+  trusts 10-15 digits alone. `member-number-count --config <import copy>`
+  reads the AutoCount member list and the two link ledgers, writes nothing
+  and calls no Shopify. It takes no lock, but it does sign in to AutoCount,
+  so run it between two runs of the live sync. It prints counts only:
 
   | Field | Meaning |
   |---|---|
+  | `scanned` | Every member read from AutoCount |
   | `classes` | Every member number that is 10-15 digits alone, once: `mobile_phone_used` (MobilePhone wins), `singapore_number`, `not_a_phone`, `read_as_phone` |
   | `read_as_phone`, `to_import` | The same counts for all `read_as_phone` members, and for those in scope and not linked yet |
   | `with_email` | Could be created. Without an email they are only looked up |
-  | `by_length` | Members per number of digits |
-  | `by_country_code` | Members per country code; `none` = no country has it, so the number is probably not a phone |
+  | `by_country_code_and_length` | Members per country code, then per number of digits, code included: `{"60": {"11": 8}}` is 8 members with 11 digits starting `60`. `none` = no country has that code |
   | `consecutive` | Numbers that follow each other: `runs`, the `numbers` in them and the `longest_run`. Long runs look like a number generator |
   | `starts_with_singapore_number` | Another member's Singapore number with digits added |
   | `held` | Held by the A7 rule (the row above included) |
 
-  Stop and ask before the batch if `to_import` has `none` country codes or a
-  long run: those members would be sent a number that is not theirs.
+  **No batch (L1 or L2) until the count is clean.** Clean means all of these:
+
+  1. The command exits 0 with `status` `ok`. Exit 2 (`refused`) is not a
+     count: fix the cause of its `code` and run it again.
+  2. `autocount_book` is the live book and `member_core_ledger` is `read`.
+  3. `scanned` equals the number of rows in AutoCount's `Member` table, read
+     just before (a read-only count), give or take members added or removed
+     in between. An empty or short list also prints `ok`, with counts that
+     look clean.
+  4. `to_import` has no long run in `consecutive`.
+  5. Staff have checked every pair in `to_import` that the rule below
+     questions.
+
+  **Which country code and length pairs to question.** A foreign number typed
+  without its country code can start with another country's code. Only these
+  pairs have the length of a real mobile and no common mix-up:
+
+  | Country code | Digits, code included |
+  |---|---|
+  | `33` France, `61` Australia, `66` Thailand, `84` Vietnam | 11 |
+  | `60` Malaysia, `64` New Zealand, `95` Myanmar | 11 or 12 |
+  | `44` United Kingdom, `63` Philippines, `81` Japan, `82` South Korea, `91` India, `886` Taiwan | 12 |
+  | `49` Germany | 12 or 13 |
+  | `86` China | 13 |
+  | `62` Indonesia | 11 to 14 |
+
+  **Question every other pair**, above all:
+
+  - `none`, with any length.
+  - Any code with 10 digits: mostly a number typed without its country code
+    (for example `90`, `81`, `40` or `7` with 10 digits).
+  - `1` with 11 digits: a Chinese mobile without `86` looks the same as an
+    American number.
+  - `852` or `853` with 11 digits: an Indonesian mobile without `62` can look
+    the same as a Hong Kong or Macau number.
+
+  To check a pair, staff list those members in AutoCount: MobilePhone empty,
+  a member number that starts with the code and has that many digits. A right
+  number stays as it is. For a wrong one, staff type the real mobile, with its
+  country code, in MobilePhone; then run the count again. If nobody can tell,
+  or there is no real mobile, stop and ask the Controller. The right length is
+  not proof, so staff also look at a few members of each pair in the table.
+
+  The lengths are those of mobile numbers in Google's
+  [libphonenumber](https://github.com/google/libphonenumber) 9.0.46, read on
+  23 Dec 2026. A few real but shorter ones are left out on purpose, because
+  they are easy to mix up: `64` and `95` with 10 digits, `82` with 11.
 - **The live 15-minute run** still reads no phone from a foreign member number.
   It can settle an import create whose outcome was unknown. A live clone from
   before this change leaves such a create with a foreign member number open
@@ -1637,19 +1682,72 @@ the member core's root, the backfill caps and the domain list. The live
 task's config is never changed. Uninstalling the app at the end removes all
 write power.
 
-**Steps after merge (each with its own owner OK; design section 6):** R0
-read-only counts (with `member-number-count`, above); O1 the app; V1 a pinned
-clone and the config copy
-(`check-config`; the live config's sha256 unchanged); D1 a full dry run with
-`XB-MemberSync` and `XB-MemberBenefits` paused (resumed in `finally`), then
-`backfill-members-report --since/--until` for the hold list; W1 the summary's
-`backfill_members_window`; P0 the probe (as BF2 step 4, now also C1 passing);
-L1 `--apply --max 5`, one call, then the report and the owner's admin check;
-L2 the rest in sittings (only after R1 below, the readers' move and the
-readers-ready mark); L3 a last dry run, switches off, window removed, the app
-uninstalled, the hold list to staff.
+**Steps, in this order (each with its own owner OK).** "The copy" is the
+import's config copy. Every command runs from the import's clone, in a
+PowerShell window opened after O1, as the Windows account that owns the state
+root. "Tasks paused" means `XB-MemberSync` and `XB-MemberBenefits`, resumed
+at the end of the sitting whatever happens. **Any exit 2 or 3: stop, no
+further call,** and read the exit notes below and in step 7 of the older backfill's
+procedure above.
 
-**Undo for a batch:** U0 the stop file `STOP-backfill-members`; U1
+1. **O1, the owner makes the app.** In Shopify: the app "XB Member Import"
+   with exactly `read_customers` and `write_customers`, installed on the
+   store. On the VM: the user variables `XB_SHOPIFY_IMPORT_CLIENT_ID` and
+   `XB_SHOPIFY_IMPORT_CLIENT_SECRET`. In the test book: one active fake
+   member of a type nobody else has (for example `PROBE`), with an expiry in
+   the future, a birth date and a test email that no Shopify customer has.
+2. **V1, the clone and the copy.** A new pinned clone at the merged commit,
+   then the copy from `config/member_import.live.example.json`: the live
+   config's own values, the member core's state root, the confirmed
+   `import_refused_email_domains`, and `backfill_members_enabled` false.
+   `check-config --config <copy>` answers `ok`. The live config's sha256 is
+   the same before and after.
+3. **R0, the count.** `member-number-count --config <copy>`, judged as above.
+   Staff can check the questioned pairs while steps 4 to 6 go on; L1 waits.
+4. **R1, the readers and the readers-ready mark** (below). It comes before
+   the first create, so every undo step works from the start.
+5. **D1, a full dry run, tasks paused.** `backfill-members --config <copy>`,
+   again and again until `complete` is true. The first call prints
+   `population`; its `scanned` must match the count's. (An empty `population`
+   on the first call means an older dry run was left part-way: finish it,
+   then start again.) Then `backfill-members-report --since/--until` for the
+   hold list, to staff.
+6. **P0, the probe.** Step 4 of the older backfill's procedure above, with
+   the test-book config changed to the import app's two variable names,
+   `token_cache` `none`, `shopify_create_enabled` true and
+   `shopify_create_member_types` set to the fake member's type only. Set
+   `backfill_members_enabled` true for the one applied call, then false. The
+   call must also pass the consent read-back C1. It uses the test book's own
+   ledger, so no task is paused. The owner checks the customer in the admin,
+   checks the test inbox after 30 minutes, and deletes the customer.
+7. **L1, the batch of 5, tasks paused.** Only with a clean count from the
+   same day (run R0 again if needed), R1 done, D1 complete and P0 passed. In
+   the copy: `backfill_members_enabled` true, then `check-config`. One call:
+   `backfill-members --config <copy> --apply --max 5`. Then
+   `backfill-members-report --run <call id>`, and the owner checks each
+   customer in the admin. Set the switch back to false and resume the tasks;
+   the next normal sync run must be clean.
+8. **L2, the rest, in sittings, tasks paused.** Only after the owner accepts
+   L1, with a clean count from the same day. The copy's caps may go up to 25
+   a call (`backfill_members_max_per_call`) and 60 an hour
+   (`backfill_members_max_per_hour`). Turn the switch on, call
+   `--apply --max <call cap>` until the hour cap stops it
+   (`backfill_hour_cap_reached`), and never kill a call: to end early, create
+   the stop file `STOP-backfill-members` in the state root, and remove it
+   before the next sitting. End each sitting as in L1: the report, a few
+   customers checked, the switch off, the tasks resumed, one clean sync run.
+   The last batch is the call that returns `complete` true.
+9. **L3, close.** Tasks paused, one last full dry run: `bf2_would_create` is
+   0. Switch off in the copy, tasks resumed, the hold list to staff. Uninstall
+   the app last: only when the owner accepts the last batch (undo step U4
+   needs the app) and the birthday month fill is finished (it uses the same
+   app).
+
+The daily summary task is switched off (23 Dec 2026). If it is switched on
+again before L3, first move its clone (R1) and declare the sitting dates in
+its `backfill_members_window`.
+
+**Undo for a batch, in this order:** U0 the stop file `STOP-backfill-members`; U1
 `backfill_members_enabled` false in the copy; U2 `backfill-members-report`
 for the call or sitting (the undo list); U3 the owner deletes those customers
 in the Shopify admin (only while they have no orders); U4 `void-import-link`
@@ -1671,15 +1769,12 @@ shows in the admin (or the next import call or live run counts
 `uncertain_write_resolved_linked`), check its email and SMS marketing
 state there; anything but "not subscribed" goes to the owner as above.
 
-**Which clone the daily summary reads.** The daily summary runs
-`xb_member_sync.py digest` from its own clone: today the live member-sync
-clone the `XB-MemberSync` task runs, not the import's clone. A digest from a
-commit before the import has no `consent_unexpected` count, so on a consent
-stop day the summary stays CLEAN and the exit 3 in the VM chat is the only
-signal. R1 below moves that clone to the link-void commit, after which the
-summary stops on a consent stop as the C1 (consent) row says. Do R1 before
-the probe (P0) and the batch of 5 (L1) where the dates allow; if P0 or L1
-runs before R1, its prompt must say that exit 3 is the only consent signal.
+**Who sees a consent stop.** While the daily summary task is off, exit 3 in
+the VM chat is the only signal. The summary runs `xb_member_sync.py digest`
+from its own clone, not from the import's clone. A digest from a commit
+before the import has no `consent_unexpected` count, so the summary would
+stay CLEAN on a consent stop day. Once its clone is moved (R1), it stops as
+the C1 (consent) row says.
 
 **What the second slice adds (link void)**
 
@@ -1753,16 +1848,16 @@ without the sidecar beside it (or the sidecar without its ledger). A
 ledger found without its sidecar reads as "no voids" with no refusal, so
 voided links would come back and relinks would disappear.
 
-**R1: readers' move and the readers-ready mark (after the slice merges;
-its own owner OK; before L2).** Readers before writers: every live tool that
+**R1: readers' move and the readers-ready mark (step 4 above; its own owner
+OK; before the probe).** Readers before writers: every live tool that
 reads the sync's links must run the link-void commit (a63bf74) or later. As
 of 23 Dec 2026 they all do: the live sync (509f121), the member core
 (509f121), the member removals (6b0d02c), the XT till status tool (06423e8)
 and the tags tool (e89ddeb). The daily summary task is switched off, and its
 clone (4b83e9d) is older: move it before it is switched on again. Check each
 clone's commit again on the day; move an older one after the usual full-diff
-check and two clean scheduled runs. Then run
-`link-void-readers-ready --config <live config> --apply`. Rollback before
+check and two clean scheduled runs. Then, between two runs of the live sync,
+run `link-void-readers-ready --config <live config> --apply`. Rollback before
 any void: move the clones back (the sidecar then sits unread). After a
 void, moving a reader back makes it see the deleted customer's old link
 again (the status quo before the slice: safe, but the member's later
