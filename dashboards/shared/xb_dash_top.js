@@ -1,4 +1,4 @@
-/* XB dashboards: the shared top section, the Ask Claude panel shell and the full-preload splash.
+/* XB dashboards: the shared top section, the Ask Claude chat window and the full-preload splash.
  *
  * One source for every XB dashboard page (XB Performance Hub, the stock dashboard, the AR/AP
  * tracker). The private page sources embed this file unchanged between BEGIN/END markers with
@@ -19,29 +19,25 @@
  *                     row on that page (Home). `chip: true`: at phone width the row folds into one
  *                     chip that reads every filter's value and opens the same controls in a sheet.
  *      mountFoot      the footer line: "Read from your Google Drive on <time>." and Reload.
- *   3. mountAsk       the Ask Claude panel shell: heading and one muted line on the left; the
- *                     conversation log; up to 3 starter questions; the question box; the chat bar
- *                     (Model, Reasoning, New chat, Send or Stop) on the right with a status line on
- *                     the left. It sends nothing itself: the page's Ask engine gets onSend, onStop,
- *                     onNewChat and onPick callbacks and writes the answers back with addMessage.
- *                     While it waits, it always says so: an empty answer shows an animated
- *                     "Thinking…" line (and after 10 seconds says a permission prompt may be
- *                     waiting), an answer that never came says so, and before the page is ready
- *                     an animated "Loading data…" line shows with Send off and its reason.
- *      mountAskDock   the same shell behind a chat bubble at the bottom right (owner, 9 Dec 2026).
- *                     The bubble opens the panel full screen at every width (owner, 9 Dec 2026,
- *                     like the Hub mock-up: a navy heading row with New chat and Close, the
- *                     conversation, then the question box and chat bar at the bottom). DOCK_LAYOUT
- *                     below switches to the earlier side panel (#448) in one word. Esc and the
- *                     Close button close it, and focus goes back to the bubble. The panel is
- *                     mounted once at the end of the page and is never redrawn, so the
- *                     conversation stays across the page's own page and tab changes. mountTop uses it.
- *                     Inline placement (#246, owner 12 Dec 2026): on a page that asks for it (Home), the
- *                     same panel sits in the page's own column over 640px, and at 640px and under a
- *                     sticky Ask bar at the bottom of the screen opens it full screen. The page switches
- *                     placement per page with setPlacement; there is only ever one conversation.
+ *   3. mountAskChat   Ask Claude (#292 row 39, owner 23 Dec 2026): one floating bubble at the bottom right of
+ *                     every page. It opens one chat window over the dimmed page: 88% of its width and
+ *                     height, the whole screen at 640px and under. A navy heading row with New chat and
+ *                     the X, the conversation, up to 3 starter questions while it is empty, then the
+ *                     typing row (Send, or Stop while Claude works) and the status line (which model
+ *                     answers: the page sets it) fixed at the bottom. The X, Esc and a click on the dimmed page close it,
+ *                     and focus goes back to what opened it. It is mounted once at the end of the page and
+ *                     never redrawn, so the conversation and the typed text stay across the page's own
+ *                     page and tab changes and after closing. mountTop uses it.
+ *                     It sends nothing itself: the page's Ask engine gets onSend, onStop and onNewChat
+ *                     callbacks and writes the answers back with addMessage. While it waits, it
+ *                     always says so: an empty answer shows an animated "Thinking…" line (and after 10
+ *                     seconds says a permission prompt may be waiting), an answer that never came says so
+ *                     and offers Try again, and before the page is ready an animated "Loading data…" line
+ *                     shows with Send off and its reason.
  *                     open({question}) puts a question in the box and never sends it: the viewer presses
  *                     Send, so no question reaches Claude without that press.
+ *                     The bubble keeps clear of the page: it takes its own room at the page's end, and
+ *                     moves up while a control or a table's last row is under it.
  *   4. mountSplash    the full-page Google Drive splash: loads every listed file (at most 4 at a
  *                     time), ticks each one off, says which file is still loading after 15
  *                     seconds, and unlocks the page only when every file has loaded. A failed file
@@ -54,9 +50,10 @@
  * visual order (no row-reverse, no CSS order, no positive tabindex), so keyboard focus follows the
  * screen.
  *
- * Privacy: the conversation lives in the page's memory only (it is not kept across a reload). The Model and Reasoning choice is kept
- * in localStorage (wrapped, so a blocked store changes nothing). No business data or rules text
- * lives here; per-page wording, files and rules stay in the private page source.
+ * Privacy: the conversation lives in the page's memory only, so a browser reload empties it: answers hold
+ * business figures, which are never written to the browser's storage, and the figures behind them are read
+ * again on a reload, so an old answer could no longer be checked against them. Nothing is kept in the
+ * browser. No business data or rules text lives here; per-page wording, files and rules stay in the private page source.
  */
 (function (root, factory) {
   "use strict";
@@ -71,27 +68,10 @@
   var SLOW_AFTER_MS = 15000;
   var CONCURRENCY = 4;
   var FILE_TIMEOUT_MS = 120000;
-  var STORAGE_KEY = "xb.dash.ask.pick";
-  // Where the open Ask Claude panel goes. "full" (owner, 9 Dec 2026): it fills the screen at every
-  // width. "side": a side panel of --xbt-dock-w beside the page over 800px, full screen at 800px and
-  // under (as in #448). Change this one word to switch; the CSS follows the classes set from it.
-  var DOCK_LAYOUT = "full";
-  var DOCK_FULL_QUERY = DOCK_LAYOUT === "side" ? "(max-width: 800px)" : "all";
-  // Phone width, the same 640px as the CSS: the filter chip and sheet, and the inline Ask bar.
+  // Phone width, the same 640px as the CSS: the filter chip and sheet.
   var PHONE_QUERY = "(max-width: 640px)";
   var SLOW_ANSWER_MS = 10000;                 // an answer with no text yet after this long says what may be holding it
   var MULTI_FIND_AT = 11;                     // a multi-select with this many options or more gets a Find box
-
-  var DEFAULT_MODELS = [
-    { key: "opus", label: "Opus 5.5" },
-    { key: "sonnet", label: "Sonnet 5.5" },
-    { key: "haiku", label: "Haiku 5.5", note: "Haiku may ignore the reasoning level." }
-  ];
-  var DEFAULT_EFFORTS = [
-    { key: "low", label: "Low" },
-    { key: "medium", label: "Medium" },
-    { key: "high", label: "High" }
-  ];
 
   var TEXT = {
     askHeading: "Ask Claude",
@@ -103,8 +83,9 @@
     thinking: "Thinking…",
     slowAnswer: "Still waiting for Claude. If a permission prompt is showing, answer it to go on, or press Stop.",
     noAnswer: "No answer came back. Try again.",
+    noRoom: "There is no room for that question. Send or shorten what you typed, then try again.",
     loading: "Loading data…",
-    usage: "uses your Claude usage",
+    usage: "Uses your Claude usage",
     you: "You",
     claude: "Claude",
     splashEyebrow: "X-Boundaries",
@@ -113,10 +94,7 @@
     failCause: "Google Drive did not return this file. Check your connection, then try again.",
     tryAgain: "Try again",
     reloading: "Reloading…",
-    close: "Close",
     closeLabel: "Close Ask Claude",
-    barText: "Ask Claude about this page",
-    barGo: "Ask",
     pages: "Pages",
     filters: "Filters",
     done: "Done",
@@ -330,7 +308,7 @@
       row + "</div></div>";
   }
 
-  // ---------------------------------------------------------------- 3. Ask Claude shell
+  // ---------------------------------------------------------------- 3. Ask Claude: what the window holds
 
   function limitStarters(list) {
     list = (list || []).filter(function (s) { return typeof s === "string" && s.trim(); });
@@ -349,28 +327,16 @@
   // The turning mark the splash also uses; it stands still when the viewer asks for reduced motion.
   function spinHtml() { return '<span class="xbt-mark xbt-spin" aria-hidden="true">◌</span>'; }
 
-  function pickOptions(list, current) {
-    return list.map(function (m) {
-      return '<option value="' + esc(m.key) + '"' + (m.key === current ? " selected" : "") + ">" + esc(m.label) + "</option>";
-    }).join("");
-  }
-
   function askHtml(cfg, idp) {
     cfg = cfg || {};
     idp = idp || "xbt";
-    var models = cfg.models || DEFAULT_MODELS;
-    var efforts = cfg.efforts || DEFAULT_EFFORTS;
-    var head = '<div class="xbt-ask-head"><h2 id="' + idp + '-askHead">' + esc(cfg.heading || TEXT.askHeading) + "</h2>" +
-      '<p class="xbt-muted">' + esc(cfg.subline || TEXT.askSubline) + "</p></div>";
-    var newChat = '<button type="button" class="xbt-btn" data-xbt="new">New chat</button>';
-    // In the docked panel New chat and Close sit on the heading's row, at the right (as in the Hub
-    // mock-up); in the plain panel New chat stays in the chat bar.
-    if (cfg.closeButton) {
-      head = '<div class="xbt-ask-headrow">' + head + '<div class="xbt-head-acts">' + newChat +
-        '<button type="button" class="xbt-btn xbt-dock-close" data-xbt="close" aria-label="' +
-        esc(TEXT.closeLabel) + '">' + esc(TEXT.close) + "</button></div></div>";
-    }
-    return '<section class="xbt-ask" aria-labelledby="' + idp + '-askHead">' + head +
+    return '<section class="xbt-ask" aria-labelledby="' + idp + '-askHead">' +
+      '<div class="xbt-ask-headrow"><div class="xbt-ask-head"><h2 id="' + idp + '-askHead">' + esc(cfg.heading || TEXT.askHeading) + "</h2>" +
+      '<p class="xbt-muted">' + esc(cfg.subline || TEXT.askSubline) + "</p></div>" +
+      '<div class="xbt-head-acts"><button type="button" class="xbt-btn" data-xbt="new">New chat</button>' +
+      '<button type="button" class="xbt-btn xbt-chat-close" data-xbt="close" aria-label="' + esc(TEXT.closeLabel) + '">' +
+      '<svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" focusable="false">' +
+      '<path d="M5 5l14 14M19 5L5 19" fill="none" stroke="currentColor" stroke-width="2"/></svg></button></div></div>' +
       '<p class="xbt-off" data-xbt="off" hidden>' + esc(cfg.offText || TEXT.off) + "</p>" +
       '<div class="xbt-ask-body" data-xbt="body">' +
       '<div class="xbt-log" role="log" aria-live="polite" aria-label="Conversation" data-xbt="log" hidden></div>' +
@@ -378,21 +344,12 @@
       '<p class="xbt-wait" data-xbt="wait" role="status" hidden>' + spinHtml() + "<span>" + esc(TEXT.loading) + "</span></p>" +
       '<div class="xbt-starters" role="group" aria-label="Starter questions" data-xbt="starters">' + startersHtml(cfg.starters) + "</div>" +
       '<div class="xbt-in"><label class="xbt-label" for="' + idp + '-askIn">' + esc(TEXT.inputLabel) + "</label>" +
-      '<textarea id="' + idp + '-askIn" data-xbt="input" maxlength="' + Q_MAX + '"' +
-      (cfg.placeholder ? ' placeholder="' + esc(cfg.placeholder) + '"' : "") + "></textarea></div>" +
-      '<p class="xbt-reason" data-xbt="reason" role="status" hidden></p>' +
-      '<div class="xbt-bar">' +
-      '<p class="xbt-status xbt-muted" data-xbt="status"></p>' +
-      '<div class="xbt-bar-controls">' +
-      '<label class="xbt-field xbt-pick" for="' + idp + '-askModel"><span class="xbt-label">Model</span>' +
-      '<select id="' + idp + '-askModel" data-xbt="model">' + pickOptions(models, models[0].key) + "</select></label>" +
-      '<label class="xbt-field xbt-pick" for="' + idp + '-askEffort"><span class="xbt-label">Reasoning</span>' +
-      '<select id="' + idp + '-askEffort" data-xbt="effort" title="How much the model thinks before it answers">' +
-      pickOptions(efforts, efforts[efforts.length - 1].key) + "</select></label>" +
-      (cfg.closeButton ? "" : newChat) +
+      '<div class="xbt-in-row"><textarea id="' + idp + '-askIn" data-xbt="input" rows="1" maxlength="' + Q_MAX + '"' +
+      (cfg.placeholder ? ' placeholder="' + esc(cfg.placeholder) + '"' : "") + "></textarea>" +
       '<button type="button" class="xbt-btn xbt-primary" data-xbt="send">Send</button>' +
-      '<button type="button" class="xbt-btn xbt-primary" data-xbt="stop" hidden>Stop</button>' +
-      "</div></div></div></section>";
+      '<button type="button" class="xbt-btn xbt-primary" data-xbt="stop" hidden>Stop</button></div></div>' +
+      '<p class="xbt-reason" data-xbt="reason" role="status" hidden></p>' +
+      '<p class="xbt-status xbt-muted" data-xbt="status"></p></div></section>';
   }
 
   // What the shell shows for a given state. s: {available, ready, stale, busy, error: {text, ref}}.
@@ -401,11 +358,11 @@
     s = s || {};
     var out = {
       hidden: !s.available, sendDisabled: false, sendHidden: false, stopHidden: true,
-      pickersDisabled: false, newDisabled: false, reason: "", reasonIsError: false, loading: false
+      newDisabled: false, reason: "", reasonIsError: false, loading: false
     };
     if (out.hidden) return out;
     if (s.busy) {
-      out.sendHidden = true; out.stopHidden = false; out.pickersDisabled = true; out.newDisabled = true;
+      out.sendHidden = true; out.stopHidden = false; out.newDisabled = true;
       return out;
     }
     if (s.stale) { out.sendDisabled = true; out.reason = TEXT.stale; return out; }
@@ -416,29 +373,6 @@
       out.reasonIsError = true;
     }
     return out;
-  }
-
-  function statusLine(models, efforts, pick) {
-    var m = findKey(models, pick.model) || models[0];
-    var e = findKey(efforts, pick.effort) || efforts[efforts.length - 1];
-    return m.label + " · " + e.label + " reasoning · " + TEXT.usage + (m.note ? " · " + m.note : "");
-  }
-
-  function findKey(list, key) {
-    for (var i = 0; i < list.length; i++) if (list[i].key === key) return list[i];
-    return null;
-  }
-
-  function readPick(key) {
-    try {
-      var raw = typeof localStorage !== "undefined" ? localStorage.getItem(key) : null;
-      var v = raw ? JSON.parse(raw) : null;
-      return v && typeof v === "object" ? v : null;
-    } catch (e) { return null; }
-  }
-
-  function writePick(key, pick) {
-    try { if (typeof localStorage !== "undefined") localStorage.setItem(key, JSON.stringify(pick)); } catch (e) { /* blocked store: keep the choice in memory only */ }
   }
 
   // ---------------------------------------------------------------- 4. preload (pure core)
@@ -575,7 +509,7 @@
     if (on) { el.setAttribute("inert", ""); el.inert = true; } else { el.removeAttribute("inert"); el.inert = false; }
   }
 
-  // While the splash holds the page, the Ask Claude bubble and panel (which sit outside the page
+  // While the splash holds the page, the Ask Claude bubble and window (which sit outside the page
   // element) are hidden too, through this class on <html>.
   function setLocked(on) {
     if (typeof document !== "undefined") document.documentElement.classList.toggle("xbt-locked", !!on);
@@ -776,7 +710,7 @@
         if (!sheetOpen) return;
         if (ev.key === "Escape" && !ev.defaultPrevented && !ev.isComposing) { ev.preventDefault(); openSheet(false); return; }
         // While open (phone width, where the chip shows) the sheet keeps Tab inside it, like the
-        // full-screen Ask panel.
+        // Ask Claude window.
         if (ev.key !== "Tab" || !chipBtn.getClientRects().length) return;
         var list = focusables(sheet);
         if (!list.length) return;
@@ -841,39 +775,32 @@
     return api;
   }
 
-  // cfg: {heading, subline, offText, placeholder, starters, models, efforts, storageKey, idPrefix,
+  // cfg: {heading, subline, offText, placeholder, starters, idPrefix,
   //       renderAnswer(text) -> sanitised HTML string, onSend(text) -> false to keep the text,
-  //       onStop(), onNewChat(), onPick({model, effort}),
+  //       onStop(), onNewChat(),
   //       slowAnswerMs (default 10000: when an empty answer starts saying what may be holding it)}
   // An assistant message added with no text is an answer still on its way: it shows an animated
   // "Thinking…" line until its first text arrives. When the page then sets busy back to false with
-  // the answer still empty, it shows its meta line (the page's error), or "No answer came back".
+  // the answer still empty, it shows its meta line (the page's error), or "No answer came back", and
+  // offers Try again (see setRetry).
   function mountAsk(root, cfg) {
     cfg = cfg || {};
     var idp = cfg.idPrefix || "xbt";
-    var models = cfg.models || DEFAULT_MODELS;
-    var efforts = cfg.efforts || DEFAULT_EFFORTS;
-    var storageKey = cfg.storageKey || STORAGE_KEY;
     var slowAnswerMs = cfg.slowAnswerMs == null ? SLOW_ANSWER_MS : cfg.slowAnswerMs;
     root.innerHTML = askHtml(cfg, idp);
     var el = {
       off: q(root, "off"), body: q(root, "body"), log: q(root, "log"), wait: q(root, "wait"), starters: q(root, "starters"),
       input: q(root, "input"), reason: q(root, "reason"), status: q(root, "status"),
-      model: q(root, "model"), effort: q(root, "effort"), send: q(root, "send"), stop: q(root, "stop"), nw: q(root, "new")
+      send: q(root, "send"), stop: q(root, "stop"), nw: q(root, "new")
     };
     var state = { available: true, ready: false, stale: false, busy: false, error: null };
-    var statusOverride = null;
+    var status = TEXT.usage;
     var count = 0;
     var pending = [];     // answers added with no text that have not settled yet
     var wasBusy = false;
-
-    var saved = readPick(storageKey) || {};
-    var pick = {
-      model: findKey(models, saved.model) ? saved.model : models[0].key,
-      effort: findKey(efforts, saved.effort) ? saved.effort : efforts[efforts.length - 1].key
-    };
-    el.model.value = pick.model;
-    el.effort.value = pick.effort;
+    var asked = null;     // the last question shown: {text, box}
+    var retry = null;     // the answer that offers Try again, at most one: {asked, box, row}
+    var following = true; // the end of the conversation is in view, so new text scrolls into view
 
     function paint() {
       var v = askControlState(state);
@@ -884,30 +811,57 @@
       el.body.hidden = v.hidden;
       if (v.hidden) return;
       el.wait.hidden = !v.loading;
+      // Send and Stop swap places: focus on the one that goes moves to the one that comes.
+      var hadFocus = document.activeElement === el.send || document.activeElement === el.stop;
       el.send.hidden = v.sendHidden;
       el.send.disabled = v.sendDisabled;
       el.stop.hidden = v.stopHidden;
-      el.model.disabled = v.pickersDisabled;
-      el.effort.disabled = v.pickersDisabled;
+      if (hadFocus) (v.sendHidden ? el.stop : el.send.disabled ? el.input : el.send).focus();
+      if (retry) retry.row.querySelector("button").disabled = v.sendHidden || v.sendDisabled;
+      // While text streams in, a screen reader waits; the finished answer is read out once.
+      el.log.setAttribute("aria-busy", state.busy ? "true" : "false");
       el.nw.disabled = v.newDisabled;
       el.reason.textContent = v.reason;
       el.reason.hidden = !v.reason;
       el.reason.classList.toggle("xbt-error", v.reasonIsError);
-      el.status.textContent = state.busy ? TEXT.thinking : (statusOverride || statusLine(models, efforts, pick));
+      el.status.textContent = state.busy ? TEXT.thinking : status;
       el.starters.hidden = count > 0 || !el.starters.children.length;
       el.log.hidden = count === 0;
     }
 
+    // Scrolls the newest text into view, unless the viewer has scrolled up to read something earlier.
+    function toEnd() { if (following) el.log.scrollTop = el.log.scrollHeight; }
+    el.log.addEventListener("scroll", function () {
+      if (el.log.clientHeight) following = el.log.scrollHeight - el.log.scrollTop - el.log.clientHeight < 48;
+    });
+    // The room for the conversation changed (the window opened, the typing box grew, the screen turned).
+    new ResizeObserver(toEnd).observe(el.log);
+
+    function canSend() { var v = askControlState(state); return !(v.hidden || v.sendHidden || v.sendDisabled); }
+    // Hands one question to the page. False: the page kept it back, and nothing was sent.
+    function submit(text) {
+      // A new question clears the last error line, so it never sits under the next good answer.
+      if (state.error) { state.error = null; paint(); }
+      return (cfg.onSend ? cfg.onSend(text) : true) !== false;
+    }
     function send() {
-      var v = askControlState(state);
-      if (v.hidden || v.sendHidden || v.sendDisabled) return;
+      if (!canSend()) return;
       var text = el.input.value.trim();
       if (!text) { el.input.focus(); return; }
       el.input.value = "";
-      // A new question clears the last error line, so it never sits under the next good answer.
-      if (state.error) { state.error = null; paint(); }
-      var keep = cfg.onSend ? cfg.onSend(text) : true;
-      if (keep === false) el.input.value = text;
+      if (!submit(text)) el.input.value = text;
+    }
+    function dropRetry() { if (retry) { retry.row.remove(); retry = null; } }
+    // Asks the failed question once more: the new question and answer take the failed pair's place. What
+    // the viewer is typing is left alone.
+    function askAgain() {
+      if (!retry || !canSend()) return;
+      var old = retry;
+      if (!submit(old.asked.text)) return;
+      [old.asked.box, old.box].forEach(function (b) { if (b.isConnected) { b.remove(); count--; } });
+      dropRetry();
+      paint();
+      (el.stop.hidden ? el.input : el.stop).focus();
     }
 
     el.input.addEventListener("keydown", function (ev) {
@@ -921,21 +875,13 @@
       if (cfg.onNewChat) cfg.onNewChat();
       el.input.focus();
     });
-    function onPick() {
-      pick = { model: el.model.value, effort: el.effort.value };
-      writePick(storageKey, pick);
-      paint();
-      if (cfg.onPick) cfg.onPick({ model: pick.model, effort: pick.effort });
-    }
-    el.model.addEventListener("change", onPick);
-    el.effort.addEventListener("change", onPick);
     el.starters.addEventListener("click", function (ev) {
       var b = ev.target.closest ? ev.target.closest("[data-starter]") : null;
       if (!b) return;
-      el.input.value = b.getAttribute("data-starter");
+      api.prefill(b.getAttribute("data-starter"));
       el.input.focus();
-      // A starter like "Compare <brand> by size" selects the first <...> so the viewer types over it.
-      var lt = el.input.value.indexOf("<"), gt = el.input.value.indexOf(">", lt);
+      // A starter like "Compare <brand> by size" selects its first <...> so the viewer types over it.
+      var lt = el.input.value.indexOf("<", el.input.value.lastIndexOf(b.getAttribute("data-starter"))), gt = el.input.value.indexOf(">", lt);
       if (lt >= 0 && gt > lt) el.input.setSelectionRange(lt, gt + 1);
     });
 
@@ -968,6 +914,20 @@
         // An answer with no text yet: "waiting" (animated line, then the slow hint) until text
         // arrives or the page's question ends; "settled" once it ended with no text.
         var p = { phase: "", timer: null, settle: function () { if (p.phase === "waiting") show("settled"); } };
+        var question = isUser ? null : asked, mayRetry = true;
+        dropRetry();
+        function offerRetry(on) {
+          if (retry && retry.box === box) dropRetry();
+          // Only the newest answer, and only while its question is still there to ask again.
+          if (!on || !question || box.nextElementSibling || retry) return;
+          var row = document.createElement("div");
+          row.className = "xbt-retry";
+          row.innerHTML = '<button type="button" class="xbt-btn" data-xbt="retry">' + esc(TEXT.tryAgain) + "</button>";
+          row.firstChild.addEventListener("click", askAgain);
+          row.firstChild.disabled = !canSend();
+          box.appendChild(row);
+          retry = { asked: question, box: box, row: row };
+        }
         var pageMeta = { text: "", warn: false };
         function paintMeta() {
           var t = pageMeta.text || (p.phase === "settled" ? TEXT.noAnswer : "");
@@ -989,6 +949,7 @@
               (slow ? '<span class="xbt-pending-slow">' + esc(TEXT.slowAnswer) + "</span>" : "") + "</div>";
             if (!slow && slowAnswerMs > 0) p.timer = setTimeout(function () { if (p.phase === "waiting") show("waiting", true); }, slowAnswerMs);
           }
+          if (phase === "settled") offerRetry(mayRetry);
           paintMeta();
         }
         function setText(t) {
@@ -1001,26 +962,31 @@
             if (!isUser && cfg.renderAnswer) body.innerHTML = cfg.renderAnswer(s);
             else body.textContent = s;
           }
-          el.log.scrollTop = el.log.scrollHeight;
+          toEnd();
         }
         var h = {
           el: box,
           setText: setText,
-          setMeta: function (t, warn) { pageMeta = { text: t || "", warn: !!warn }; paintMeta(); },
-          setActions: function (a) { msgActions(box, a); }
+          setMeta: function (t, warn) { pageMeta = { text: t || "", warn: !!warn }; paintMeta(); toEnd(); },
+          setActions: function (a) { msgActions(box, a); toEnd(); },
+          // Try again shows by itself under an answer that ended with no text. A page says setRetry(true)
+          // for an answer that was cut short, and setRetry(false) where asking again cannot help.
+          setRetry: function (on) { mayRetry = !!on; offerRetry(mayRetry); toEnd(); }
         };
+        if (isUser) asked = { text: String(m.text == null ? "" : m.text), box: box };
         setText(m.text);
         if (m.meta) h.setMeta(m.meta, m.metaWarn);
         if (m.actions) h.setActions(m.actions);
         el.log.appendChild(box);
         count++;
         paint();
-        el.log.scrollTop = el.log.scrollHeight;
+        following = true;
+        toEnd();
         return h;
       },
       clear: function () {
         pending.slice().forEach(function (p) { if (p.timer) clearTimeout(p.timer); p.phase = ""; });
-        pending = [];
+        pending = []; asked = retry = null; following = true;
         el.log.innerHTML = ""; count = 0; state.error = null; paint();
       },
       count: function () { return count; },
@@ -1030,17 +996,20 @@
       },
       showError: function (text, ref) { state.error = text ? { text: text, ref: ref || "" } : null; paint(); },
       setStarters: function (list) { el.starters.innerHTML = startersHtml(list); paint(); },
-      setStatus: function (text) { statusOverride = text || null; paint(); },
-      getPick: function () { return { model: pick.model, effort: pick.effort }; },
+      setStatus: function (text) { status = text || TEXT.usage; paint(); },
       focusInput: function () { el.input.focus(); },
+      // For the window as it opens: text that came while it was closed is in view at once.
+      showLatest: toEnd,
       // Puts a question in the box, with the cursor at its end. A draft the viewer typed stays, with the
       // question on the line after it; a later prefill swaps only the question it put there. It never
       // sends: onSend runs only when the viewer presses Send or Enter.
       prefill: function (text) {
         var q = String(text == null ? "" : text).slice(0, Q_MAX);
         if (el.input.value !== lastFill) keptDraft = el.input.value.replace(/\s+$/, "");
-        var room = Q_MAX - q.length - 1;
-        el.input.value = keptDraft && room > 0 ? keptDraft.slice(0, room) + "\n" + q : q;
+        // No room for both: what the viewer typed stays whole, and the window says why the question is not there.
+        if (keptDraft && keptDraft.length + 1 + q.length > Q_MAX) { api.showError(TEXT.noRoom); return; }
+        el.input.value = keptDraft ? keptDraft + "\n" + q : q;
+        if (state.error && state.error.text === TEXT.noRoom) api.showError(null);
         lastFill = el.input.value;
         var end = el.input.value.length;
         el.input.setSelectionRange(end, end);
@@ -1051,19 +1020,11 @@
   }
 
   function fabHtml(cfg, idp) {
-    return '<button type="button" class="xbt-fab" data-xbt="fab" aria-haspopup="dialog" aria-expanded="false" aria-controls="' + idp + '-dock">' +
-      '<svg class="xbt-fab-icon" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" focusable="false">' +
-      '<path d="M4 4.5h16v11.5H10l-5 4v-4H4z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>' +
-      "<span>" + esc(cfg.heading || TEXT.askHeading) + "</span></button>";
-  }
-
-  // The inline placement's opener at phone width: a bar at the bottom of the screen that looks like the
-  // question box with an Ask button. It is one button; its name is the box text.
-  function barHtml(cfg, idp) {
-    return '<div class="xbt-askbar" data-xbt="bar" hidden><button type="button" class="xbt-askbar-btn" data-xbt="barbtn" ' +
-      'aria-haspopup="dialog" aria-expanded="false" aria-controls="' + idp + '-dock">' +
-      '<span class="xbt-askbar-box" data-xbt="bartext">' + esc(cfg.barText || TEXT.barText) + "</span>" +
-      '<span class="xbt-askbar-go" aria-hidden="true">' + esc(TEXT.barGo) + "</span></button></div>";
+    var label = esc(cfg.heading || TEXT.askHeading);
+    return '<button type="button" class="xbt-fab" data-xbt="fab" aria-label="' + label + '" title="' + label +
+      '" aria-haspopup="dialog" aria-expanded="false" aria-controls="' + idp + '-chat">' +
+      '<svg viewBox="0 0 24 24" width="26" height="26" aria-hidden="true" focusable="false">' +
+      '<path d="M4 4.5h16v11.5H10l-5 4v-4H4z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg></button>';
   }
 
   function focusables(el) {
@@ -1072,184 +1033,168 @@
     });
   }
 
-  // The Ask Claude shell behind a chat bubble (owner rulings, 9 Dec 2026).
-  // host: where the bubble and panel are added, at the end, so they come last in the focus order
-  //   (default document.body). The panel uses position: fixed, so no ancestor of host may set
-  //   transform, filter or contain.
-  // cfg: every mountAsk setting, plus
-  //   shrink    the element that makes room for an open side panel (DOCK_LAYOUT "side" only; default
-  //             document.body);
-  //   placement "bubble" (default) or "inline";
-  //   inline    the element the panel sits in for inline placement over 640px (the page's Ask column).
-  //             The panel is moved into it, so the page must not draw over it; a page that redraws
-  //             that part calls setPlacement("inline", newElement) and gets the same conversation back.
-  //             It belongs inside the element the splash keeps hidden (cfg.app of mountSplash);
-  //   barText   the inline Ask bar's text at phone width (default "Ask Claude about this page");
-  //   onOpen(), onClose().
-  // Returns the mountAsk controller plus open({question}), close(), toggle(), isOpen() (the full-screen
-  // panel is open), setPlacement(placement, inline), placement(), setBarText(text), panel and bubble.
+  // Keeps the bubble off what a viewer must read or press: while a control or a table's last row is under its
+  // own place, it moves up to the first clear spot. If the lower half of the screen has none (a column of
+  // buttons, say), it stays where it is, and scrolling moves the page from under it.
+  // Returns the function that looks again; it runs by itself on a scroll, a resize and a redraw of the page.
+  function keepBubbleClear(fab) {
+    var GAP = 8, queued = false;
+    function mustShow(el) {
+      if (el.closest(".xbt-chat-root")) return null;
+      var hit = el.closest("button, a[href], input, select, textarea, summary");
+      if (hit) return hit;
+      var row = el.closest("tr"), table = row && row.closest("table");
+      return table && table.rows[table.rows.length - 1] === row ? row : null;
+    }
+    // The top edge of the highest such thing under a bubble whose top is at `top`, or null.
+    function blockedAt(top, left, size) {
+      var found = null;
+      // 5 by 5 points, 16px apart: closer than a table row or a button is tall.
+      for (var i = 0; i < 25; i++) {
+        var x = left + (i % 5) * (size - 1) / 4, y = top + Math.floor(i / 5) * (size - 1) / 4;
+        document.elementsFromPoint(x, y).forEach(function (el) {
+          var hit = mustShow(el), t = hit ? hit.getBoundingClientRect().top : null;
+          if (t !== null && (found === null || t < found)) found = t;
+        });
+      }
+      return found;
+    }
+    function look() {
+      queued = false;
+      var home = fab.offsetTop, size = fab.offsetHeight, top = home, at;
+      if (!size) return;                                   // hidden: the window is open, or the splash is up
+      while ((at = blockedAt(top - GAP / 2, fab.offsetLeft - GAP / 2, size + GAP)) !== null) {
+        top = Math.min(top - 1, at - GAP - size);
+        if (top < window.innerHeight / 2 - size) { top = home; break; }
+      }
+      fab.style.transform = top === home ? "" : "translateY(" + (top - home) + "px)";
+    }
+    function soon() { if (!queued) { queued = true; requestAnimationFrame(look); } }
+    window.addEventListener("scroll", soon, { capture: true, passive: true });
+    window.addEventListener("resize", soon);
+    new MutationObserver(soon).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["hidden", "open"] });
+    return soon;
+  }
+
+  // One press belongs to the control it started on. Some presses here put another control in that place, or move
+  // focus: Stop comes where Send was, the window opens over the bubble, Ask Claude why moves to the filled box.
+  // The second press of a double click, or the repeats of a held Enter, then do nothing, so they never stop the
+  // question, close the window or send what nobody sent. The page's own double clicks and held keys are left
+  // alone: it acts only when the control pressed first, or the one that came, is in `root`.
+  function onePress(root) {
+    var clicked = null, held = null;
+    function control(t) { return (t.closest && t.closest("button, a[href], input, select, textarea, .xbt-chat-back")) || t; }
+    function stray(first, ev) {
+      var now = control(ev.target);
+      if (!first || first.el === now || !(first.ours || root.contains(now))) return;
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+    }
+    function start(ev) { var el = control(ev.target); return { el: el, ours: root.contains(el) }; }
+    // detail counts the clicks of a double click: 1, then 2. A press from the keyboard counts 0.
+    // mousedown is watched too: a list opens and a box takes focus then, before any click.
+    function onMouse(ev) { if (ev.detail < 2) clicked = start(ev); else stray(clicked, ev); }
+    document.addEventListener("mousedown", onMouse, true);
+    document.addEventListener("click", onMouse, true);
+    document.addEventListener("keydown", function (ev) {
+      if (ev.key !== "Enter") return;
+      if (ev.repeat) stray(held, ev); else held = start(ev);
+    }, true);
+  }
+
+  // Ask Claude's bubble and chat window (#292 row 39, owner 23 Dec 2026).
+  // host: where they are added, at the end, so they come last in the focus order (default document.body).
+  //   Both use position: fixed, so no ancestor of host may set transform, filter or contain.
+  // cfg: every mountAsk setting, plus onOpen() and onClose().
+  // Returns the mountAsk controller plus open({question}), close(), toggle(), isOpen(), panel and bubble.
   // open({question}) fills the question box and never sends (see mountAsk prefill).
-  // Mount it once per page: the conversation lives in this panel, which page and tab changes never
+  // Mount it once per page: the conversation lives in this window, which page and tab changes never
   // redraw. A second mount on the same page is refused, whatever its idPrefix.
-  function mountAskDock(host, cfg) {
+  function mountAskChat(host, cfg) {
     cfg = cfg || {};
     var idp = cfg.idPrefix || "xbt";
     if (!idOk(idp)) fail("idPrefix must be a plain name");
     var docEl = document.documentElement;
     if (docEl.hasAttribute("data-xbt-ask")) fail("Ask Claude is already on this page; mount it once");
-    var placement = checkPlacement(cfg.placement || "bubble", cfg.inline);
-    var inlineEl = cfg.inline || null;
-    host = host || document.body;
-    var shrink = cfg.shrink || document.body;
     var wrap = document.createElement("div");
-    wrap.className = "xbt-dock-root";
-    wrap.innerHTML = fabHtml(cfg, idp) + barHtml(cfg, idp) +
-      '<div class="xbt-dock" id="' + idp + '-dock" role="dialog" aria-modal="false" aria-labelledby="' + idp + '-askHead" hidden></div>';
-    var fab = wrap.querySelector('[data-xbt="fab"]'), panel = wrap.querySelector(".xbt-dock");
-    var bar = wrap.querySelector('[data-xbt="bar"]'), barBtn = wrap.querySelector('[data-xbt="barbtn"]');
-    var ask = mountAsk(panel, Object.assign({}, cfg, { idPrefix: idp, closeButton: true }));
-    var section = panel.querySelector(".xbt-ask");
-    var closeBtn = panel.querySelector('[data-xbt="close"]');
-    var mq = typeof window !== "undefined" && window.matchMedia ? window.matchMedia(DOCK_FULL_QUERY) : null;
-    var phoneMq = typeof window !== "undefined" && window.matchMedia ? window.matchMedia(PHONE_QUERY) : null;
+    wrap.className = "xbt-chat-root";
+    wrap.innerHTML = fabHtml(cfg, idp) + '<div class="xbt-chat-back" data-xbt="chatback" hidden></div>' +
+      '<div class="xbt-chat" id="' + idp + '-chat" role="dialog" aria-modal="true" aria-labelledby="' + idp + '-askHead" tabindex="-1" hidden></div>';
+    var fab = q(wrap, "fab"), back = q(wrap, "chatback"), panel = wrap.querySelector(".xbt-chat");
+    var ask = mountAsk(panel, Object.assign({}, cfg, { idPrefix: idp }));
+    var closeBtn = q(panel, "close"), input = q(panel, "input");
     var open = false, returnTo = null;
     docEl.setAttribute("data-xbt-ask", idp);
-    shrink.classList.add("xbt-dock-shrink");
-    host.appendChild(wrap);
+    (host || document.body).appendChild(wrap);
+    var lookAgain = keepBubbleClear(fab);
+    onePress(wrap);
 
-    function checkPlacement(p, el) {
-      if (p !== "bubble" && p !== "inline") fail("placement must be \"bubble\" or \"inline\"");
-      if (p === "inline" && !(el && el.nodeType === 1)) fail("inline placement needs the element the panel sits in");
-      return p;
+    function show(on) {
+      open = on;
+      // The page behind stops scrolling, and its scroll bar goes: the page keeps that room, so nothing jumps.
+      if (on) docEl.style.setProperty("--xbt-bar-w", window.innerWidth - docEl.clientWidth + "px");
+      else docEl.style.removeProperty("--xbt-bar-w");
+      docEl.classList.toggle("xbt-chat-open", on);
+      panel.hidden = back.hidden = !on;
+      // Hidden while the window is open, the bubble keeps aria-expanded="false" (a hidden control announces nothing).
+      fab.hidden = on;
+      document[on ? "addEventListener" : "removeEventListener"]("keydown", onKey);
     }
-    // Where the panel is now: in the page's column (inline over 640px), or in the full-screen dock.
-    function inColumn() { return placement === "inline" && !(phoneMq && phoneMq.matches); }
-    function opener() { return placement === "inline" ? barBtn : fab; }
-    // Puts the panel where the placement and width say, and shows the one opener that applies: the
-    // bubble (bubble placement), the bar (inline at phone width) or none (inline in the column).
-    function place() {
-      var active = document.activeElement;
-      var hadFocus = !!active && section.contains(active);
-      if (inColumn()) {
-        // The full-screen panel was open when the screen widened: it closes, and the conversation
-        // (and any text in the box) moves into the column with focus.
-        if (open) closeDock(true);
-        if (section.parentNode !== inlineEl) inlineEl.appendChild(section);
-        section.classList.add("xbt-ask-inline");
-      } else {
-        if (section.parentNode !== panel) panel.appendChild(section);
-        section.classList.remove("xbt-ask-inline");
-      }
-      fab.hidden = open || placement !== "bubble";
-      bar.hidden = open || inColumn() || placement !== "inline";
-      if (hadFocus && !section.contains(document.activeElement)) {
-        if (active.getClientRects().length) active.focus();
-        else if (!open) opener().focus();
-      }
-    }
-    if (phoneMq && phoneMq.addEventListener) phoneMq.addEventListener("change", place);
-
-    function full() { return open && !!(mq && mq.matches); }
-    // Full screen (every width while DOCK_LAYOUT is "full"): a modal dialog, so the page behind does
-    // not scroll and Tab stays inside the panel. The "side" layout's side panel is not modal.
-    function syncMode() {
-      panel.setAttribute("aria-modal", full() ? "true" : "false");
-      docEl.classList.toggle("xbt-dock-full", full());
-    }
-    if (mq && mq.addEventListener) mq.addEventListener("change", syncMode);
-
-    function focusIn() {
-      var input = section.querySelector('[data-xbt="input"]');
-      if (input && input.getClientRects().length && !input.disabled) input.focus();
-      else closeBtn.focus();
-    }
+    function focusIn() { (input.getClientRects().length ? input : closeBtn).focus(); }
     // opts: {question}: the question goes into the box, unsent (an "Ask Claude why" button). Anything
-    // else (a click event from the bubble or the bar) opens the panel as it is.
+    // else opens the window as it is.
     function doOpen(opts) {
-      var question = opts && typeof opts.question === "string" ? opts.question : null;
-      if (question !== null) ask.prefill(question);
-      if (inColumn()) {
-        // The panel is already on screen in the page's column: bring it into view and focus the box.
-        section.scrollIntoView({ block: "nearest" });
-        focusIn();
-        return;
+      if (opts && typeof opts.question === "string") ask.prefill(opts.question);
+      if (!open) {
+        var active = document.activeElement;
+        returnTo = active && active !== document.body && active !== fab ? active : null;
+        show(true);
+        ask.showLatest();
+        if (cfg.onOpen) cfg.onOpen();
       }
-      if (open) { focusIn(); return; }
-      var active = document.activeElement;
-      returnTo = active && active !== document.body && active !== fab && active !== barBtn ? active : null;
-      open = true;
-      panel.hidden = false;
-      // The opener (bubble or bar) is hidden while the panel is open, so it keeps aria-expanded="false"
-      // (a hidden control announces nothing); the panel's Close button is the way back.
-      place();
-      docEl.classList.add("xbt-dock-open");
-      syncMode();
-      document.addEventListener("keydown", onDocKey);
       focusIn();
-      if (cfg.onOpen) cfg.onOpen();
     }
-    // moving: the panel is closing because it moves into the page's column (place() handles focus).
-    function closeDock(moving) {
+    function doClose() {
       if (!open) return;
-      open = false;
-      panel.hidden = true;
-      docEl.classList.remove("xbt-dock-open");
-      document.removeEventListener("keydown", onDocKey);
-      syncMode();
-      var back = returnTo;
+      show(false);
+      // Focus goes back to what opened the window: a page control that called open(), or the bubble.
+      var to = returnTo;
       returnTo = null;
-      if (!moving) {
-        place();
-        // Focus goes back to what opened the panel: the bubble or bar, or a page control that called open().
-        (back && back.isConnected && !back.disabled && back.getClientRects().length ? back : opener()).focus();
-      }
+      (to && to.isConnected && !to.disabled && to.getClientRects().length ? to : fab).focus();
+      lookAgain();
       if (cfg.onClose) cfg.onClose();
     }
-    function doClose() { closeDock(false); }
-
-    // Esc closes the open panel wherever focus is (also on the page beside a side panel), unless
-    // something inside handled it first (an open multi-select list stops its own Esc).
-    function onDocKey(ev) {
-      if (ev.key === "Escape" && open && !ev.isComposing && !ev.defaultPrevented) { ev.preventDefault(); doClose(); }
+    // While open: Esc closes it, and Tab stays inside, wherever focus is (a click on the window's own
+    // background leaves focus on the window, not on a control). When the page locks itself, the window is
+    // hidden though still open: then every key belongs to the page, whose card offers Try again.
+    function onKey(ev) {
+      if (ev.defaultPrevented || ev.isComposing || !panel.getClientRects().length) return;
+      if (ev.key === "Escape") { ev.preventDefault(); doClose(); return; }
+      if (ev.key !== "Tab") return;
+      var list = focusables(panel), at = list.indexOf(document.activeElement);
+      if (at < 0 || at === (ev.shiftKey ? 0 : list.length - 1)) {
+        ev.preventDefault();
+        list[ev.shiftKey ? list.length - 1 : 0].focus();
+      }
     }
 
     fab.addEventListener("click", function () { doOpen(); });
-    barBtn.addEventListener("click", function () { doOpen(); });
     closeBtn.addEventListener("click", doClose);
-    panel.addEventListener("keydown", function (ev) {
-      if (ev.key !== "Tab" || !full()) return;
-      var list = focusables(panel);
-      if (!list.length) return;
-      var first = list[0], last = list[list.length - 1];
-      if (ev.shiftKey && document.activeElement === first) { ev.preventDefault(); last.focus(); }
-      else if (!ev.shiftKey && document.activeElement === last) { ev.preventDefault(); first.focus(); }
-    });
-
-    place();
+    // Only a click that starts and ends on the dimmed page: a text selection dragged out of the window is not one.
+    back.addEventListener("click", doClose);
 
     return Object.assign({}, ask, {
       open: doOpen,
       close: doClose,
       toggle: function () { if (open) doClose(); else doOpen(); },
       isOpen: function () { return open; },
-      // Per page: "inline" (Home: the page's column, or the bar on a phone) or "bubble". The panel,
-      // its conversation and the text in its box move with it; nothing is redrawn.
-      setPlacement: function (p, el) {
-        checkPlacement(p, el || inlineEl);
-        if (el) inlineEl = el;
-        placement = p;
-        place();
-      },
-      placement: function () { return placement; },
-      setBarText: function (text) { wrap.querySelector('[data-xbt="bartext"]').textContent = text || TEXT.barText; },
       panel: panel,
       bubble: fab
     });
   }
 
-  // cfg: {band, controls, ask, idPrefix}. The band and controls go into root; Ask Claude goes behind
-  // the chat bubble (mountAskDock), added at the end of cfg.ask.host (default document.body), or in
-  // the page's column with cfg.ask.placement "inline" and cfg.ask.inline.
+  // cfg: {band, controls, ask, idPrefix}. The band and controls go into root; Ask Claude's bubble and window
+  // (mountAskChat) are added at the end of cfg.ask.host (default document.body).
   // Focus order: the band's tabs, the controls, then the page's main part, then the bubble last.
   function mountTop(root, cfg) {
     cfg = cfg || {};
@@ -1259,7 +1204,7 @@
     return {
       band: mountBand(slot("band"), cfg.band),
       controls: cfg.controls ? mountControls(slot("controls"), Object.assign({ idPrefix: cfg.idPrefix }, cfg.controls)) : null,
-      ask: cfg.ask ? mountAskDock(cfg.ask.host, Object.assign({ idPrefix: cfg.idPrefix }, cfg.ask)) : null
+      ask: cfg.ask ? mountAskChat(cfg.ask.host, Object.assign({ idPrefix: cfg.idPrefix }, cfg.ask)) : null
     };
   }
 
@@ -1411,13 +1356,13 @@
 
   return {
     Q_MAX: Q_MAX, MAX_STARTERS: MAX_STARTERS, SLOW_AFTER_MS: SLOW_AFTER_MS, CONCURRENCY: CONCURRENCY, FILE_TIMEOUT_MS: FILE_TIMEOUT_MS,
-    DOCK_LAYOUT: DOCK_LAYOUT, DOCK_FULL_QUERY: DOCK_FULL_QUERY, PHONE_QUERY: PHONE_QUERY, SLOW_ANSWER_MS: SLOW_ANSWER_MS, MULTI_FIND_AT: MULTI_FIND_AT,
-    TEXT: TEXT, DEFAULT_MODELS: DEFAULT_MODELS, DEFAULT_EFFORTS: DEFAULT_EFFORTS,
+    PHONE_QUERY: PHONE_QUERY, SLOW_ANSWER_MS: SLOW_ANSWER_MS, MULTI_FIND_AT: MULTI_FIND_AT,
+    TEXT: TEXT,
     esc: esc, bandHtml: bandHtml, controlsHtml: controlsHtml, orderedActions: orderedActions,
     multiSummary: multiSummary, multiNext: multiNext, chipText: chipText,
-    askHtml: askHtml, askControlState: askControlState, statusLine: statusLine, limitStarters: limitStarters,
+    askHtml: askHtml, askControlState: askControlState, limitStarters: limitStarters,
     runPreload: runPreload, makeRef: makeRef,
-    mountBand: mountBand, mountControls: mountControls, mountFoot: mountFoot, mountAsk: mountAsk, mountAskDock: mountAskDock,
+    mountBand: mountBand, mountControls: mountControls, mountFoot: mountFoot, mountAskChat: mountAskChat,
     mountTop: mountTop, mountSplash: mountSplash
   };
 });

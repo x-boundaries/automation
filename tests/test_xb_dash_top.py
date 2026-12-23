@@ -8,11 +8,11 @@ Two real paths, fake data only:
   inlined the real CSS and JS into it (the same way the private pages are built), inside iframes of
   exactly 1400px to 360px, and measures the layout: controls on the right with the main action
   last, text on the left, stacking and 44px targets at phone width, no sideways scroll, focus order
-  equal to visual order, the Ask Claude bubble and its full-screen panel (and, from a second build with
-  the shell's one layout word set to "side", the side panel), every waiting state of the chat, the
-  multi-select filter, and the splash's success, slow-load and failure behaviour. A second run walks the
-  calmer page shell (#246): the slim band with its page tabs, no controls row on Home, the phone chip and
-  its sheet, the footer line's Reload, focus order and the phone's first screen.
+  equal to visual order, every waiting state of the chat, the multi-select filter, and the splash's
+  success, slow-load and failure behaviour. A second run walks the calmer page shell (#246): the slim
+  band with its page tabs, no controls row on Home, the phone chip and its sheet, the footer line's
+  Reload, focus order and the phone's first screen. A third run walks the chat (#292 row 39): one bubble
+  on every page, one wide window over the dimmed page, and one conversation.
 
 No Google Drive, Claude or network access. A missing Node or Chrome fails the tests (set XB_CHROME
 to the browser path if it is not in a standard place).
@@ -27,6 +27,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -138,13 +139,12 @@ function tryCall(fn) { try { return { value: fn() }; } catch (e) { return { erro
     else if (c.fn === 'controls') out.push(tryCall(() => T.controlsHtml(c.cfg, 'p')));
     else if (c.fn === 'ask') out.push(tryCall(() => T.askHtml(c.cfg, 'p')));
     else if (c.fn === 'state') out.push(T.askControlState(c.s));
-    else if (c.fn === 'status') out.push(T.statusLine(T.DEFAULT_MODELS, T.DEFAULT_EFFORTS, c.pick));
     else if (c.fn === 'preloadConfig') out.push(await tryCall(() => T.runPreload(c.files === 'dup'
         ? [{ key: 'a', label: 'A', load: () => 1 }, { key: 'a', label: 'B', load: () => 1 }]
         : c.files === 'empty' ? [] : c.files === 'badNotUsed' ? [{ key: 'a', label: 'A', load: () => 1, notUsed: 'text' }]
         : [{ key: 'a', label: '', load: () => 1 }])));
     else if (c.fn === 'consts') out.push({ q: T.Q_MAX, starters: T.MAX_STARTERS, slow: T.SLOW_AFTER_MS, conc: T.CONCURRENCY, timeout: T.FILE_TIMEOUT_MS,
-                                          layout: T.DOCK_LAYOUT, dock: T.DOCK_FULL_QUERY, slowAnswer: T.SLOW_ANSWER_MS, find: T.MULTI_FIND_AT });
+                                          slowAnswer: T.SLOW_ANSWER_MS, find: T.MULTI_FIND_AT });
     else if (c.fn === 'multiSummary') out.push(T.multiSummary(c.f, c.values));
     else if (c.fn === 'multiNext') out.push(T.multiNext(c.options, c.values, c.value, c.checked));
     else if (c.fn === 'chip') out.push(tryCall(() => T.chipText(c.filters, c.values)));
@@ -168,15 +168,13 @@ class PureParts(unittest.TestCase):
     def test_constants_match_the_plan(self):
         (c,) = run_node([{"fn": "consts"}])
         self.assertEqual(c, {"q": 8000, "starters": 3, "slow": 15000, "conc": 4, "timeout": 120000,
-                             "layout": "full", "dock": "all", "slowAnswer": 10000, "find": 11})
-        css = CSS.read_text(encoding="utf-8")
-        # The layout is chosen in one place (DOCK_LAYOUT in the JS); the CSS follows its classes and
-        # keeps no width breakpoint of its own for the panel.
-        self.assertIn("html.xbt-dock-full .xbt-dock", css)
-        self.assertNotIn("min-width: 801px", css)
-        self.assertIn("--xbt-dock-w: clamp(360px, 40vw, 880px)", css, "the side layout's panel is about 40% of the window")
-        src = MODULE.read_text(encoding="utf-8")
-        self.assertEqual(src.count(SIDE_SWITCH[0]), 1, "the layout is one line in the shell")
+                             "slowAnswer": 10000, "find": 11})
+
+    def test_the_old_chat_placements_are_gone(self):
+        # #292 row 39: the column, the phone bar and the side panel left with their code, not switched off.
+        for text, where in ((MODULE.read_text(encoding="utf-8"), "js"), (CSS.read_text(encoding="utf-8"), "css")):
+            for old in ("askbar", "ask-inline", "xbt-dock", "DOCK_LAYOUT", "setPlacement", "setBarText", "radius-bubble"):
+                self.assertNotIn(old, text, f"{old} in the {where}")
 
     def test_multi_select_rules(self):
         brands = [{"value": "b1", "label": "Brand one"}, {"value": "b2", "label": "Brand two"}, {"value": "b3", "label": "Brand three"}]
@@ -307,18 +305,12 @@ class PureParts(unittest.TestCase):
         self.assertIn('data-starter="two &lt;x&gt;"', html)
         self.assertIn('maxlength="8000"', html)
         self.assertIn('role="log" aria-live="polite"', html)
-        order = [html.index(s) for s in ('data-xbt="status"', 'data-xbt="model"', 'data-xbt="effort"', 'data-xbt="new"',
-                                          'data-xbt="send"', 'data-xbt="stop"')]
-        self.assertEqual(order, sorted(order), "chat bar DOM order must be status, Model, Reasoning, New chat, Send, Stop")
-        self.assertIn('<option value="high" selected>High</option>', html)
+        order = [html.index(s) for s in ('data-xbt="new"', 'data-xbt="close"', 'data-xbt="log"', 'data-xbt="starters"', 'data-xbt="input"',
+                                          'data-xbt="send"', 'data-xbt="stop"', 'data-xbt="status"')]
+        self.assertEqual(order, sorted(order), "heading row, conversation, the typing row with Send, then the status line")
+        self.assertNotIn("<select", html, "no Model or Reasoning choice (owner, 23 Dec 2026)")
+        self.assertIn('aria-label="Close Ask Claude"', html, "the X has a name")
         self.assertIn('data-xbt="wait" role="status" hidden', html, "the Loading data line is there, hidden until needed")
-        # Docked (with a Close button): New chat moves to the heading row, before Close, as in the Hub mock-up.
-        (d,) = run_node([{"fn": "ask", "cfg": {"closeButton": True}}])
-        dock = d["value"]
-        self.assertEqual(dock.count('data-xbt="new"'), 1)
-        head_end = dock.index('data-xbt="off"')
-        self.assertLess(dock.index('data-xbt="new"'), dock.index('data-xbt="close"'))
-        self.assertLess(dock.index('data-xbt="close"'), head_end, "New chat and Close are in the heading row")
 
     def test_ask_state_table(self):
         states = run_node([{"fn": "state", "s": s} for s in (
@@ -338,19 +330,13 @@ class PureParts(unittest.TestCase):
         self.assertEqual(waiting["reason"], "Send is off until this page's figures have loaded.")
         self.assertFalse(ready["sendDisabled"])
         self.assertEqual(ready["reason"], "")
-        self.assertTrue(busy["sendHidden"] and not busy["stopHidden"] and busy["pickersDisabled"] and busy["newDisabled"])
+        self.assertTrue(busy["sendHidden"] and not busy["stopHidden"] and busy["newDisabled"])
         self.assertTrue(stale["sendDisabled"])
         self.assertEqual(stale["reason"], "The last read failed, so the chat is off until Reload reads it again.")
         self.assertEqual(err["reason"], "Too long. Reference: XB-1")
         self.assertTrue(err["reasonIsError"])
         self.assertFalse(err["sendDisabled"])
         self.assertFalse(stale_busy["stopHidden"], "Stop stays reachable while an answer streams")
-
-    def test_status_line(self):
-        a, b = run_node([{"fn": "status", "pick": {"model": "opus", "effort": "high"}},
-                         {"fn": "status", "pick": {"model": "haiku", "effort": "low"}}])
-        self.assertEqual(a, "Opus 5.5 · High reasoning · uses your Claude usage")
-        self.assertEqual(b, "Haiku 5.5 · Low reasoning · uses your Claude usage · Haiku may ignore the reasoning level.")
 
 
 class PreloadRunner(unittest.TestCase):
@@ -428,13 +414,8 @@ FRAMES = [
     ("top", 1400), ("top", 375), ("top-dark", 1400), ("ask-states", 1400),
     ("splash-ok", 1400), ("splash-slow", 1400), ("splash-unused", 1400), ("splash-fail", 1400), ("splash-fail", 375), ("splash-reload", 1400),
     ("top", 680), ("splash-lock", 1400), ("splash-retry-now", 1400),
-    ("top", 360), ("multi", 1400), ("multi", 375), ("dock-lock", 1400), ("ask-waits", 1400), ("ask-waits", 375),
+    ("top", 360), ("multi", 1400), ("multi", 375), ("chat-lock", 1400), ("chat-press", 1400), ("ask-waits", 1400), ("ask-waits", 375),
 ]
-# A second build of the same harness with the shell's one layout word set to "side": the side panel
-# of #448 must still work, so going back to it stays a one-line change.
-SIDE_FRAMES = [("top", 1400), ("top", 375)]
-SIDE_SWITCH = ('var DOCK_LAYOUT = "full";', 'var DOCK_LAYOUT = "side";')
-
 RUNNER = """<!doctype html><meta charset="utf-8"><body style="margin:0"><pre id="out">pending</pre><script>
 var PAGE = %s, FRAMES = %s, frames = [];
 FRAMES.forEach(function (f) {
@@ -481,18 +462,13 @@ def build_harness(tmp):
     return page.read_text(encoding="utf-8")
 
 
-def side_layout(page_html):
-    if page_html.count(SIDE_SWITCH[0]) != 1:
-        raise AssertionError("the built harness must hold the layout line exactly once")
-    return page_html.replace(*SIDE_SWITCH)
-
-
-def run_chrome(page_html, tmp, frames=FRAMES, name="runner"):
+def run_chrome(page_html, tmp, frames=FRAMES, name="runner", flags=(), bars=False):
     runner = Path(tmp) / (name + ".html")
     runner.write_text(RUNNER % (json.dumps(page_html).replace("</", "<\\/"), json.dumps(frames)), encoding="utf-8")
     cmd = [find_chrome(), "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
-           "--disable-extensions", "--hide-scrollbars", "--user-data-dir=" + str(Path(tmp) / ("profile-" + name)),
+           "--disable-extensions", *([] if bars else ["--hide-scrollbars"]), "--user-data-dir=" + str(Path(tmp) / ("profile-" + name)),
            "--window-size=1500,1200", "--virtual-time-budget=30000", "--dump-dom", runner.as_uri()]
+    cmd[1:1] = flags
     if sys.platform.startswith("linux"):
         cmd.insert(1, "--no-sandbox")
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180, encoding="utf-8", errors="replace")
@@ -526,18 +502,15 @@ class BrowserLayout(LayoutAsserts, unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         with tempfile.TemporaryDirectory() as tmp:
-            page = build_harness(tmp)
-            frames = run_chrome(page, tmp)
-            side = run_chrome(side_layout(page), tmp, SIDE_FRAMES, "side")
-        cls.r, cls.side = {}, {}
-        for into, got in ((cls.r, frames), (cls.side, side)):
-            for f in got:
-                res = f["result"]
-                if res is None:
-                    raise AssertionError(f"{f['scenario']} @ {f['width']}px did not finish")
-                if res.get("error"):
-                    raise AssertionError(f"{f['scenario']} @ {f['width']}px failed in the page: {res['error']}")
-                into[(f["scenario"], f["width"])] = res
+            frames = run_chrome(build_harness(tmp), tmp)
+        cls.r = {}
+        for f in frames:
+            res = f["result"]
+            if res is None:
+                raise AssertionError(f"{f['scenario']} @ {f['width']}px did not finish")
+            if res.get("error"):
+                raise AssertionError(f"{f['scenario']} @ {f['width']}px failed in the page: {res['error']}")
+            cls.r[(f["scenario"], f["width"])] = res
 
     # ---- band
     def test_band_is_navy_with_the_title_and_date_line(self):
@@ -557,38 +530,34 @@ class BrowserLayout(LayoutAsserts, unittest.TestCase):
     def test_band_stays_navy_in_dark_mode(self):
         dark = self.r[("top-dark", 1400)]
         self.assertEqual(dark["top"]["band"]["bg"], "rgb(15, 30, 61)")
-        self.assertNotEqual(dark["dock"]["open"]["ask"]["bg"], self.r[("top", 1400)]["dock"]["open"]["ask"]["bg"],
+        self.assertNotEqual(dark["chat"]["open"]["ask"]["bg"], self.r[("top", 1400)]["chat"]["open"]["ask"]["bg"],
                             "the Ask panel follows the dark tokens")
 
     # ---- 1400px: controls right, text left
     def test_desktop_controls_are_right_aligned_with_the_main_action_last(self):
         t = self.r[("top", 1400)]["top"]
-        o = self.r[("top", 1400)]["dock"]["open"]
+        o = self.r[("top", 1400)]["chat"]["open"]
         rows = {
             "page filters": (t["controls"]["box"], t["controls"]["kids"], 200),
             "starter questions": (o["starters"]["box"], o["starters"]["kids"], 100),
-            "chat bar": (o["bar"]["box"], o["bar"]["kids"], 100),
         }
         for label, (box, kids, gap) in rows.items():
             self.assertTrue(kids, label)
             self.near(kids[-1]["rect"]["right"], box["right"], f"{label}: last control ends at the row's right edge")
             self.assertGreater(kids[0]["rect"]["left"], box["left"] + gap, f"{label}: controls are not on the left")
         # Controls of different heights share one row, aligned on their bottom edge.
-        for label in ("page filters", "chat bar"):
-            bottoms = {round(k["rect"]["bottom"]) for k in rows[label][1]}
-            self.assertEqual(len(bottoms), 1, f"{label}: one row at 1400px")
+        bottoms = {round(k["rect"]["bottom"]) for k in rows["page filters"][1]}
+        self.assertEqual(len(bottoms), 1, "page filters: one row at 1400px")
         self.assertEqual(t["controls"]["kids"][-1]["name"], "Reload")
         self.assertTrue(t["controls"]["kids"][-1]["primary"])
-        self.assertEqual([k["name"][:9] for k in o["bar"]["kids"]], ["ModelOpus", "Reasoning", "Send"],
-                         "the docked bar holds Model, Reasoning and Send (New chat is in the heading row)")
         self.assertEqual(len(o["starters"]["kids"]), 3, "at most 3 starter questions")
 
     def test_desktop_text_stays_left(self):
-        o = self.r[("top", 1400)]["dock"]["open"]
-        # Full screen on a wide window: the content keeps to a centred column of 960px.
+        o = self.r[("top", 1400)]["chat"]["open"]
+        # On a wide window the content keeps to a centred column of 1100px.
         head, inbox = o["ask"]["head"], o["ask"]["inBox"]
-        self.near(head["left"], (1400 - 960) / 2, "the heading row's content starts at the column's left edge")
-        self.near(head["right"], 1400 - (1400 - 960) / 2, "and ends at its right edge")
+        self.near(head["left"], (1400 - 1100) / 2, "the heading row's content starts at the column's left edge")
+        self.near(head["right"], 1400 - (1400 - 1100) / 2, "and ends at its right edge")
         self.near(inbox["left"], head["left"], "the question box keeps to the same column")
         self.near(inbox["right"], head["right"], "the question box keeps to the same column")
         for key in ("h2", "subline"):
@@ -597,20 +566,18 @@ class BrowserLayout(LayoutAsserts, unittest.TestCase):
             self.near(o["ask"][key]["left"], inbox["left"], f"{key} starts at the column's left edge")
         self.near(o["ask"]["close"]["right"], head["right"], "Close sits at the column's right edge")
         self.assertLess(o["ask"]["close"]["top"], o["ask"]["h2"]["bottom"], "Close shares the heading's row")
-        self.assertTrue(o["ask"]["newInHead"], "New chat is in the heading row, as in the Hub mock-up")
+        self.assertTrue(o["ask"]["newInHead"], "New chat is in the heading row")
         self.near(o["ask"]["newChat"]["top"], o["ask"]["close"]["top"], "New chat sits beside Close")
         self.assertLess(o["ask"]["newChat"]["right"], o["ask"]["close"]["left"], "New chat comes before Close")
-        self.near(o["bar"]["status"]["left"], o["bar"]["box"]["left"], "status line starts at the left")
-        self.assertIn("Opus 5.5 · High reasoning · uses your Claude usage", o["bar"]["statusText"])
-        for f in o["bar"]["fieldLabels"]:
-            self.near(f["label"]["left"], f["select"]["left"], "dropdown label sits directly above its dropdown")
-            self.assertLessEqual(f["label"]["bottom"], f["select"]["top"] + TOL)
+        self.near(o["status"]["box"]["left"], inbox["left"], "the status line starts at the column's left edge")
+        self.assertGreaterEqual(o["status"]["box"]["top"], o["ask"]["textarea"]["bottom"], "and sits under the typing box")
+        self.assertEqual(o["status"]["text"], "Uses your Claude usage", "what it says until the page names the model")
 
     # ---- 375px and 360px: stacked, full width, 44px, no sideways scroll
     def test_phone_stacks_controls_full_width_with_44px_targets(self):
         for w in (375, 360):
             t = self.r[("top", w)]["top"]
-            o = self.r[("top", w)]["dock"]["open"]
+            o = self.r[("top", w)]["chat"]["open"]
             for v in (t["viewport"], o["viewport"]):
                 self.assertLessEqual(v["scrollWidth"], v["clientWidth"], f"no horizontal scroll at {w}px")
                 self.assertEqual(v["clientWidth"], w)
@@ -624,16 +591,10 @@ class BrowserLayout(LayoutAsserts, unittest.TestCase):
             self.assertEqual(t["controls"]["kids"][-1]["name"], "Reload", "Reload is at the bottom")
             for k in o["starters"]["kids"]:
                 self.assertIn(k["align"], ("left", "start"), "starter text stays left inside the full-width button")
-            kids = {k["name"].split("Opus")[0].split("Low")[0]: k["rect"] for k in o["bar"]["kids"]}
-            bar = o["bar"]["box"]
-            # Docked chat bar on a phone: Model and Reasoning side by side, then Send full width.
-            self.near(kids["Model"]["top"], kids["Reasoning"]["top"], "Model and Reasoning share a row")
-            self.near(kids["Model"]["left"], bar["left"], "Model on the left")
-            self.near(kids["Reasoning"]["right"], bar["right"], "Reasoning on the right")
-            self.assertGreaterEqual(kids["Send"]["top"], kids["Model"]["bottom"] - TOL, "Send under the dropdowns")
-            self.near(kids["Send"]["left"], bar["left"], "Send is full width")
-            self.near(kids["Send"]["right"], bar["right"], "Send is full width")
-            self.near(o["bar"]["status"]["left"], bar["left"], f"the status line stays left at {w}px")
+            inbox = o["ask"]["inBox"]
+            self.near(o["send"]["right"], inbox["right"], "Send ends the typing row")
+            self.assertLess(o["send"]["top"], o["ask"]["textarea"]["bottom"], "Send sits beside the typing box")
+            self.near(o["status"]["box"]["left"], inbox["left"], f"the status line stays left at {w}px")
             for target in t["targets"] + o["targets"]:
                 self.assertGreaterEqual(target["height"], 44 - 0.01, f"touch target {target['name']!r} at {w}px")
             self.assertGreaterEqual(t["bubble"]["rect"]["height"], 44, "the bubble is a 44px target")
@@ -643,7 +604,7 @@ class BrowserLayout(LayoutAsserts, unittest.TestCase):
     def test_focus_order_equals_visual_order(self):
         for w in (1400, 375, 360):
             t = self.r[("top", w)]["top"]
-            o = self.r[("top", w)]["dock"]["open"]
+            o = self.r[("top", w)]["chat"]["open"]
             self.assertEqual(t["breakers"], [], f"no reversed flex, CSS order or positive tabindex at {w}px")
             self.assertEqual(o["breakers"], [], f"the Ask panel at {w}px")
             self.assert_focus_follows_screen(t["tabbables"], f"page at {w}px")
@@ -651,78 +612,45 @@ class BrowserLayout(LayoutAsserts, unittest.TestCase):
             self.assert_focus_follows_screen(o["tabbables"], f"Ask panel at {w}px")
             names = [x["name"] for x in o["tabbables"]]
             self.assertEqual(names[:2], ["New chat", "Close Ask Claude"])
-            self.assertLess(names.index("Model"), names.index("Send"))
-            self.assertEqual(names[-1], "Send")
+            self.assertEqual([x["tag"] for x in o["tabbables"]][-2:], ["TEXTAREA", "BUTTON"])
+            self.assertEqual(names[-1], "Send", "Send comes right after the typing box, and is the last control")
 
-    # ---- Ask Claude behind the bubble (owner ruling, 9 Dec 2026)
     def test_bubble_sits_at_the_bottom_right_and_the_chat_is_not_under_the_controls(self):
         for w in (1400, 680, 375, 360):
             t = self.r[("top", w)]["top"]
             b, v = t["bubble"], t["viewport"]
-            self.assertFalse(t["askInTop"], f"no Ask panel under the controls at {w}px")
-            self.assertFalse(t["dockShown"], "the panel starts closed")
+            self.assertFalse(t["askInTop"], f"no chat under the controls at {w}px")
+            self.assertFalse(t["chatShown"], "the panel starts closed")
             self.assertTrue(b["shown"])
             self.assertEqual((b["tag"], b["type"], b["name"]), ("BUTTON", "button", "Ask Claude"), "a real button with a label")
-            self.assertEqual((b["expanded"], b["controls"]), ("false", "h-dock"))
+            self.assertEqual((b["expanded"], b["controls"]), ("false", "h-chat"))
             self.near(b["rect"]["right"], v["clientWidth"] - 16, f"bubble at the right edge at {w}px")
             self.near(b["rect"]["bottom"], v["innerHeight"] - 16, f"bubble at the bottom at {w}px")
-            self.assertTrue(b["lastInBody"], "the bubble and panel are added at the end of the page")
+            self.assertTrue(b["lastInBody"], "the bubble and window are added at the end of the page")
 
-    def test_panel_fills_the_screen_at_every_width(self):
-        # Owner, 9 Dec 2026: full screen on every screen size for now, like the Hub mock-up.
+    def test_the_open_window_is_a_modal_dialog(self):
         for w in (1400, 680, 375, 360):
-            d = self.r[("top", w)]["dock"]
-            o = d["open"]
-            v = o["viewport"]
+            d = self.r[("top", w)]["chat"]
+            o, v = d["open"], d["open"]["viewport"]
             self.assertTrue(o["shown"])
-            self.assertEqual((o["rect"]["left"], o["rect"]["top"]), (0, 0), f"full screen at {w}px")
-            self.near(o["rect"]["right"], w, f"full width at {w}px")
-            self.near(o["rect"]["bottom"], v["innerHeight"], f"full height at {w}px")
             self.assertEqual((o["role"], o["ariaModal"], o["labelledBy"]), ("dialog", "true", "Ask Claude"))
             self.assertEqual(o["bodyOverflow"], "hidden", "the page behind does not scroll")
-            self.assertLessEqual(v["scrollWidth"], v["clientWidth"], "no horizontal scroll with the panel open")
-            self.assertIn("xbt-dock-full", o["htmlClass"])
-            self.near(o["wrap"]["right"], d["steps"][0]["wrap"]["right"], "the page keeps its width under the panel")
+            self.assertLessEqual(v["scrollWidth"], v["clientWidth"], "no horizontal scroll with the window open")
+            self.near(o["wrap"]["right"], d["steps"][0]["wrap"]["right"], "the page behind keeps its width")
             self.assertFalse(o["bubbleShown"])
             self.assertEqual(o["bubbleExpanded"], "false", "the hidden bubble does not claim to be expanded")
-            self.assertTrue(o["focusInDock"] and o["focusTag"] == "TEXTAREA", "focus moves into the panel, to the question box")
-            self.assertEqual((d["tabFromLast"]["from"], d["tabFromLast"]["to"]), ("Send", "New chat"),
-                             "Tab stays inside the full-screen panel")
-            # The heading row is navy with white text (the one navy band on screen), in light and dark.
-            self.assertEqual(o["ask"]["headBg"], "rgb(15, 30, 61)")
-            self.assertEqual(o["ask"]["headColor"], "rgb(255, 255, 255)")
-            # The bar keeps its controls on the right, Send last.
-            self.near(o["bar"]["kids"][-1]["rect"]["right"], o["bar"]["box"]["right"], "Send at the bar's right edge")
-            self.assertEqual(o["bar"]["kids"][-1]["name"], "Send")
-        self.assertEqual(self.r[("top-dark", 1400)]["dock"]["open"]["ask"]["headBg"], "rgb(15, 30, 61)")
-
-    def test_side_layout_is_one_word_away(self):
-        # The same harness built with DOCK_LAYOUT = "side": the side panel of #448 still works.
-        d = self.side[("top", 1400)]["dock"]
-        o, v = d["open"], d["open"]["viewport"]
-        self.near(o["rect"]["width"], 0.4 * v["clientWidth"], "about 40% of the window")
-        self.near(o["rect"]["right"], v["clientWidth"], "panel at the right edge")
-        self.near(o["rect"]["bottom"], v["innerHeight"], "full height")
-        self.assertLessEqual(o["wrap"]["right"], o["rect"]["left"] + TOL, "the page shrinks beside the panel, not under it")
-        self.assertLessEqual(v["scrollWidth"], v["clientWidth"])
-        self.assertEqual(o["ariaModal"], "false")
-        self.assertEqual(o["bodyOverflow"], "visible", "the page still scrolls beside the panel")
-        self.assertEqual(d["tabFromLast"]["to"], d["tabFromLast"]["from"], "no Tab trap beside the page")
-        self.near(d["steps"][0]["wrap"]["right"], 1300, "the page takes its full width again after closing")
-        bar = o["bar"]
-        self.assertGreaterEqual(bar["kids"][0]["rect"]["top"], bar["status"]["bottom"] - TOL, "the bar wraps in the 560px panel")
-        self.near(bar["kids"][-1]["rect"]["right"], bar["box"]["right"], "Send ends at the bar's right edge")
-        self.assertEqual(self.side[("top", 1400)]["dock"]["steps"][-1]["dockShown"], False, "Esc on the page beside it closes it")
-        n = self.side[("top", 375)]["dock"]
-        self.assertEqual((n["open"]["rect"]["left"], n["open"]["ariaModal"]), (0, "true"), "still full screen on a phone")
-        self.near(n["open"]["rect"]["right"], 375, "full width on a phone")
+            self.assertTrue(o["focusInChat"] and o["focusTag"] == "TEXTAREA", "focus moves to the typing box")
+            self.assertEqual((d["tabFromLast"]["from"], d["tabFromLast"]["to"]), ("Send", "New chat"), "Tab stays inside the window")
+        for key in (("top", 1400), ("top-dark", 1400)):
+            ask = self.r[key]["chat"]["open"]["ask"]
+            self.assertEqual((ask["headBg"], ask["headColor"]), ("rgb(15, 30, 61)", "rgb(255, 255, 255)"), "a navy heading row in light and dark")
 
     def test_esc_and_close_return_focus_and_keep_the_conversation(self):
         for w in (1400, 375):
-            d = self.r[("top", w)]["dock"]
+            d = self.r[("top", w)]["chat"]
             esc, reopened, closed, api_closed, esc_outside = d["steps"]
             for snap in (esc, closed, esc_outside):
-                self.assertFalse(snap["dockShown"], f"{snap['label']} closes the panel at {w}px")
+                self.assertFalse(snap["chatShown"], f"{snap['label']} closes the panel at {w}px")
                 self.assertTrue(snap["bubbleShown"])
                 self.assertEqual(snap["bubbleExpanded"], "false")
                 self.assertEqual(snap["focused"], "Ask Claude", "focus goes back to the bubble")
@@ -730,7 +658,7 @@ class BrowserLayout(LayoutAsserts, unittest.TestCase):
             # Closed, the page changed tab, reopened: the same conversation and the unsent draft are there.
             self.assertEqual(reopened["messages"], 2)
             self.assertEqual(reopened["input"], "draft kept")
-            self.assertEqual(reopened["meta"], "Answered by Opus 5.5", "the Answered by line is kept")
+            self.assertEqual(reopened["meta"], "Answered by Example model", "the Answered by line is kept")
             self.assertEqual(reopened["copy"], "Copy", "Copy is kept")
             # A page control that opened the panel gets the focus back.
             self.assertTrue(d["apiOpen"]["isOpen"])
@@ -767,7 +695,7 @@ class BrowserLayout(LayoutAsserts, unittest.TestCase):
             self.assertEqual(s["slow first answer"]["messages"][0]["body"], thinking + slow_hint)
             first = s["first text"]["messages"][0]
             self.assertEqual((first["body"], first["waiting"]), ("Partial example answer", False), "streamed text replaces the line")
-            self.assertEqual(s["answered"]["messages"][0]["meta"], "Answered by Opus 5.5")
+            self.assertEqual(s["answered"]["messages"][0]["meta"], "Answered by Example model")
             # Ended with no text and no message from the page.
             none = s["ended with no text"]["messages"][1]
             self.assertEqual((none["body"], none["meta"], none["warn"]), ("", "No answer came back. Try again.", True))
@@ -790,13 +718,37 @@ class BrowserLayout(LayoutAsserts, unittest.TestCase):
             self.assertEqual(r["afterClear"]["messages"], 0, "New chat clears a waiting answer and its timer")
 
     def test_splash_hides_the_bubble_until_every_file_has_loaded(self):
-        locked, unlocked, relocked = self.r[("dock-lock", 1400)]["steps"]
+        locked, unlocked, relocked = self.r[("chat-lock", 1400)]["steps"]
         self.assertFalse(locked["bubbleShown"])
         self.assertIn("xbt-locked", locked["htmlClass"])
         self.assertTrue(unlocked["bubbleShown"])
         self.assertNotIn("xbt-locked", unlocked["htmlClass"])
-        self.assertFalse(relocked["bubbleShown"] or relocked["dockShown"], "a locked page shows no chat")
+        self.assertFalse(relocked["bubbleShown"] or relocked["chatShown"], "a locked page shows no chat")
         self.assertEqual(relocked["bodyMargin"], "0px", "and keeps no room for a hidden panel")
+
+    def test_a_locked_page_keeps_its_keys_when_the_chat_was_open(self):
+        keys = self.r[("chat-lock", 1400)]["lockedKeys"]
+        self.assertTrue(keys["retryShown"], "the card offers Try again")
+        self.assertEqual(keys["errors"], [])
+        self.assertEqual((keys["tab"], keys["shiftTab"], keys["esc"]), (False, False, False), "left to the browser, so Tab reaches Try again")
+        self.assertTrue(keys["stillOpen"], "Esc does nothing to a window nobody can see")
+
+    def test_one_press_never_reaches_the_control_that_takes_its_place(self):
+        r = self.r[("chat-press", 1400)]["press"]
+        self.assertTrue(r["bubbleTwice"]["open"], "a double click on the bubble does not close the window")
+        self.assertEqual((r["sendTwice"]["sent"], r["sendTwice"]["stops"]), (1, 0), "a double click on Send does not stop it")
+        self.assertEqual(r["stopOwnPress"]["stops"], 1, "a press of its own stops")
+        self.assertEqual((r["stopTwice"]["sent"], r["stopTwice"]["input"]), (1, "a draft"), "a double click on Stop does not send the draft")
+        self.assertEqual((r["sendHeld"]["sent"], r["sendHeld"]["stops"]), (2, 2), "Enter held on Send")
+        self.assertEqual((r["retryHeld"]["sent"], r["retryHeld"]["stops"]), (3, 2), "Enter held on Try again")
+        self.assertEqual((r["boxHeld"]["sent"], r["boxHeld"]["stops"]), (4, 2), "Enter held in the box sends once")
+        self.assertFalse(r["closeHeld"]["open"], "Enter held on the X does not open it again")
+        self.assertEqual((r["whyHeld"]["open"], r["whyHeld"]["sent"], r["whyHeld"]["input"]), (True, 4, WHY_Q), "Enter held on Ask Claude why never sends")
+        self.assertEqual((r["bubbleHeld"]["open"], r["bubbleHeld"]["sent"], r["bubbleHeld"]["input"]), (True, 4, "a draft"), "nor on the bubble")
+        self.assertEqual((r["closeTwice"]["open"], r["under"]), (False, 0), "a double click on the X presses nothing under it")
+        self.assertEqual((r["downOnStop"], r["downUnder"]), (False, False), "nor may it take focus or open a list as the mouse goes down")
+        self.assertEqual(r["selects"], [True, True, True], "a double click still selects a word in a question, an answer and the box")
+        self.assertEqual(r["pageOwn"], 1, "the page's own double clicks are left alone")
 
     # ---- multi-select filter
     def test_multi_select_all_first_then_items_then_back_to_all(self):
@@ -868,7 +820,9 @@ class BrowserLayout(LayoutAsserts, unittest.TestCase):
         self.assertTrue(s["ready"]["startersShown"])
         self.assertFalse(s["busy"]["startersShown"], "starters only while the chat is empty")
         self.assertTrue(s["busy"]["stopShown"] and not s["busy"]["sendShown"])
-        self.assertTrue(s["busy"]["modelDisabled"] and s["busy"]["newDisabled"])
+        self.assertTrue(s["busy"]["newDisabled"])
+        self.assertEqual((s["ready"]["status"], s["status set by the page"]["status"], s["answered"]["status"]),
+                         ("Uses your Claude usage", "Example model, uses your Claude usage", "Example model, uses your Claude usage"))
         self.assertEqual(s["busy"]["status"], "Thinking…")
         self.assertEqual(r["calls"]["stop"], 1)
         self.assertEqual(r["userHtml"], "first question &lt;b&gt;not bold&lt;/b&gt;", "user text is never HTML")
@@ -878,10 +832,6 @@ class BrowserLayout(LayoutAsserts, unittest.TestCase):
         self.assertTrue(s["error"]["reasonError"])
         self.assertTrue(s["stale"]["sendDisabled"])
         self.assertEqual(s["stale"]["reason"], "The last read failed, so the chat is off until Reload reads it again.")
-        self.assertIn("Haiku 5.5 · High reasoning", s["haiku picked"]["status"])
-        self.assertEqual(json.loads(r["stored"]), {"model": "haiku", "effort": "high"})
-        self.assertEqual(r["calls"]["picks"], [{"model": "haiku", "effort": "high"}])
-        self.assertEqual(r["reloadedPick"], {"model": "haiku", "effort": "high"}, "the choice is read back on the next mount")
         self.assertEqual(s["new chat"]["messages"], 0)
         self.assertTrue(s["new chat"]["startersShown"])
         self.assertEqual(r["calls"]["newChat"], 1)
@@ -1018,13 +968,7 @@ class BrowserLayout(LayoutAsserts, unittest.TestCase):
                 if snap["splashShown"]:
                     self.assertEqual(snap["liveRegions"], ["status//xbt-muted xbt-count"], f"{key} {snap['label']}")
 
-    def test_chat_bar_keeps_controls_right(self):
-        # Full screen at 1400px: the status line on the left and the controls on the right of one row.
-        bar = self.r[("top", 1400)]["dock"]["open"]["bar"]
-        self.assertLess(bar["kids"][0]["rect"]["top"], bar["status"]["bottom"], "status and controls share the row")
-        self.near(bar["kids"][-1]["rect"]["right"], bar["box"]["right"], "Send ends at the bar's right edge")
-        self.assertGreater(bar["kids"][0]["rect"]["left"], bar["box"]["left"] + 50, "controls are not on the left")
-        self.assertEqual(bar["kids"][-1]["name"], "Send")
+    def test_controls_at_mid_width(self):
         t = self.r[("top", 680)]["top"]
         self.near(t["controls"]["kids"][-1]["rect"]["right"], t["controls"]["box"]["right"], "Reload at the right at 680px")
         self.assertLessEqual(t["viewport"]["scrollWidth"], t["viewport"]["clientWidth"])
@@ -1205,28 +1149,35 @@ class ShellLayout(LayoutAsserts, unittest.TestCase):
             self.assertEqual(self.s(key)["log"]["changes"], [["month", "2029-12"], ["cmp", "full"], ["channel", ["c2"]]], f"{key}")
 
 
-# Ask Claude inline (#246 slice 3): Home holds the panel in its own column over 640px and a bar at the
-# bottom of a phone screen; the other pages keep the bubble; one conversation throughout. Frames are
-# 667px tall, a real phone screen.
-INLINE_FRAMES = [("inline", 1280, 667), ("inline", 375, 667), ("inline", 360, 667),
-                 ("inline-dark", 1280, 667), ("inline-dark", 375, 667)]
-# Scenarios that change their frame's width once (headless Chrome sends a frame only its first width
-# change). Each runs alone, so no other frame moves the page's focus before it is read.
-RESIZE_FRAMES = [("inline-sheet-widen", 375, 667), ("inline-ask-widen", 375, 667), ("inline-ask-narrow", 1280, 667)]
-INLINE_PHONES = [("inline", 375), ("inline", 360), ("inline-dark", 375)]
-INLINE_WIDE = [("inline", 1280), ("inline-dark", 1280)]
+# The chat (#292 row 39, owner 23 Dec 2026): one floating bubble on every page opens one window that takes most
+# of the page (the whole screen on a phone), with one conversation throughout. Frames are real screen sizes.
+CHAT_WIDE = [("chat", 1280), ("chat", 1920), ("chat", 768), ("chat-dark", 1280)]
+CHAT_PHONES = [("chat", 375), ("chat", 360), ("chat-dark", 375)]
+CHATS = CHAT_WIDE + CHAT_PHONES
+CHAT_HEIGHTS = {1280: 720, 1920: 1080, 768: 1024, 375: 667, 360: 640}
+SHEET_PHONES = [("chat-sheet", 375), ("chat-sheet", 360)]
+CLEARS = [("chat-clear", 1280), ("chat-clear", 375)]
 WHY_Q = "Why is example item one low on stock, and what is on order?"
 
 
-class InlineAsk(LayoutAsserts, unittest.TestCase):
+class ChatWindow(LayoutAsserts, unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         with tempfile.TemporaryDirectory() as tmp:
             page = build_harness(tmp)
-            got = run_chrome(page, tmp, INLINE_FRAMES, "inline")
-            for i, frame in enumerate(RESIZE_FRAMES):
-                got += run_chrome(page, tmp, [frame], "resize%d" % i)
-        cls.r = {(f["scenario"], f["width"]): f["result"] for f in got}
+
+            def frames(keys):
+                return [(n, w, CHAT_HEIGHTS[w]) for n, w in keys]
+            # Separate Chromes, side by side: the frame that changes its width needs one of its own (headless
+            # Chrome sends a frame only its first width change, and other frames would take the page's focus).
+            runs = [("chat", frames(CHATS), ()), ("clear", frames(CLEARS + SHEET_PHONES), ()),
+                    ("widen", frames([("chat-sheet-widen", 375)]), ()),
+                    ("still", frames([("chat", 1280)]), ("--force-prefers-reduced-motion",)),
+                    ("moving", frames([("chat", 1280)]), ("--force-prefers-no-reduced-motion",))]
+            with ThreadPoolExecutor(len(runs)) as pool:
+                got = list(pool.map(lambda r: run_chrome(page, tmp, r[1], r[0], r[2], bars=r[0] == "moving"), runs))
+        cls.r = {(f["scenario"], f["width"]): f["result"] for run in got[:3] for f in run}
+        cls.motion = {"still": got[3][0]["result"], "moving": got[4][0]["result"]}
 
     def s(self, key):
         res = self.r.get(key)
@@ -1237,137 +1188,174 @@ class InlineAsk(LayoutAsserts, unittest.TestCase):
         self.assertEqual(res["pageErrors"], [], f"{key}: no errors in the page's event handlers")
         return res
 
-    def test_home_puts_ask_in_its_column_on_a_wide_screen(self):
-        for key in INLINE_WIDE:
-            h = self.s(key)["home"]
-            self.assertEqual((h["placement"], h["where"]), ("inline", "column"), f"{key}: the panel sits in the page's column")
-            self.assertTrue(h["askShown"] and h["inlineClass"], key)
-            self.assertFalse(h["fabShown"] or h["barShown"] or h["dockOpen"], f"{key}: no bubble, no bar, no full-screen panel")
-            self.assertFalse(h["closeShown"], f"{key}: nothing to close in the column")
-            self.assertEqual(h["headBg"], "rgba(0, 0, 0, 0)", f"{key}: the column card has no navy heading row (one navy band)")
-            self.near(h["askRect"]["left"], h["colRect"]["left"], "the panel fills the column")
-            self.near(h["askRect"]["right"], h["colRect"]["right"], "the panel fills the column")
-            self.assertGreater(h["askRect"]["left"], h["mainRect"]["right"], f"{key}: the column is right of the figures")
-            self.assertEqual(h["overflow"], [], key)
+    def test_every_page_has_one_floating_bubble_and_nothing_else(self):
+        for key in CHATS:
+            pages = self.s(key)["pages"]
+            self.assertEqual([p["label"] for p in pages], ["home", "sales", "buying", "report"])
+            for p in pages:
+                (b,) = p["bubbles"]
+                v = p["viewport"]
+                self.assertEqual(b["name"], "Ask Claude")
+                self.near(b["rect"]["right"], v["clientWidth"] - 16, f"{key} {p['label']}: at the right")
+                self.near(b["rect"]["bottom"], v["innerHeight"] - 16, f"{key} {p['label']}: at the bottom")
+                self.near(b["rect"]["width"], b["rect"]["height"], "a round bubble")
+                self.assertGreaterEqual(b["rect"]["height"], 44)
+                self.assertFalse(p["open"], "the window starts closed")
+                self.assertEqual(p["asks"], 1, f"{key} {p['label']}: one chat on the page")
+                self.assertEqual(p["overflow"], [], f"{key} {p['label']}: nothing past the right edge")
 
-    def test_phone_shows_a_bar_that_leaves_the_headline_and_two_numbers_clear(self):
-        for key in INLINE_PHONES:
-            h = self.s(key)["home"]
-            self.assertEqual((h["placement"], h["where"]), ("inline", "dock"), key)
-            self.assertTrue(h["barShown"] and not h["fabShown"], f"{key}: the sticky bar in place of the bubble")
-            self.assertFalse(h["askShown"] or h["dockOpen"], f"{key}: the panel waits behind the bar")
-            self.assertEqual(h["viewport"]["innerHeight"], 667)
-            bar = h["barRect"]
-            self.near(bar["bottom"], 667, "the bar sits at the bottom of the screen")
-            self.near(bar["left"], 0, "full width")
-            self.near(bar["right"], key[1], "full width")
-            self.assertGreaterEqual(h["barBtnHeight"], 44 - 0.01, "the bar is a 44px target")
-            self.assertLessEqual(h["h1"]["bottom"], bar["top"], f"{key}: the headline is above the bar")
-            for k in h["kpis"][:2]:
-                self.assertLessEqual(k["bottom"], bar["top"], f"{key}: the first two numbers are above the bar")
-            self.assertTrue(h["barName"].startswith("Ask Claude about this month"), h["barName"])
-            self.assertEqual(h["overflow"], [], f"{key}: nothing past the right edge")
-            for t in h["targets"]:
-                self.assertGreaterEqual(t["height"], 44 - 0.01, f"{key}: touch target {t['name']!r}")
+    def test_the_window_takes_most_of_the_page_and_dims_the_rest(self):
+        for key in CHATS:
+            r = self.s(key)
+            o, v = r["opened"], r["opened"]["viewport"]
+            self.assertTrue(o["open"], key)
+            wide, high = o["rect"]["width"] / v["clientWidth"], o["rect"]["height"] / v["innerHeight"]
+            self.near(o["rect"]["left"], v["clientWidth"] - o["rect"]["right"], f"{key}: centred")
+            self.near(o["back"]["width"], v["clientWidth"], f"{key}: the whole page is dimmed")
+            self.near(o["back"]["height"], v["innerHeight"], f"{key}: the whole page is dimmed")
+            self.assertTrue(0.4 <= float(o["backOpacity"]) < 1, "dimmed, not hidden")
+            self.assertEqual(o["overflow"], [], key)
+            self.near(o["wrap"]["left"], r["closed"]["wrap"]["left"], f"{key}: the page behind does not jump")
+            if key in CHAT_PHONES:
+                self.assertEqual((round(wide, 3), round(high, 3)), (1, 1), f"{key}: the whole screen on a phone")
+                self.assertEqual(r["points"], {"corner": "chat window", "edge": "chat window", "middle": "chat window"})
+                for t in o["targets"]:
+                    self.assertGreaterEqual(t["height"], 44 - 0.01, f"{key}: touch target {t['name']!r}")
+            else:
+                self.assertTrue(0.85 <= wide <= 0.9, f"{key}: {wide:.2f} of the width")
+                self.assertTrue(0.85 <= high <= 0.9, f"{key}: {high:.2f} of the height")
+                self.assertEqual(r["points"], {"corner": "dimmed page", "edge": "dimmed page", "middle": "chat window"})
+        self.assertNotEqual(self.s(("chat", 1280))["opened"]["bg"], self.s(("chat-dark", 1280))["opened"]["bg"], "dark follows the page")
 
-    def test_ask_why_fills_the_box_and_never_sends(self):
-        for key in INLINE_PHONES + INLINE_WIDE:
+    def test_a_question_and_its_answer_in_turn_with_a_clear_working_state(self):
+        for key in CHATS:
+            r = self.s(key)
+            w = r["working"]
+            self.assertEqual(w["messages"], [["you", WHY_Q], ["claude", "◌Thinking…"]], key)
+            self.assertTrue(w["stopShown"] and not w["sendShown"], f"{key}: Stop in place of Send")
+            self.assertEqual((w["status"], w["logBusy"], w["input"]), ("Thinking…", "true", ""), key)
+            self.assertEqual(w["focused"], "Stop", f"{key}: focus stays on the button's place, never lost to the page")
+            you, claude = w["msgRects"]
+            self.assertGreater(you["left"], claude["left"], f"{key}: the viewer's messages on the right")
+            self.assertLessEqual(you["bottom"], claude["top"], key)
+            self.assertEqual(r["elsewhere"]["logBusy"], "false", f"{key}: a finished answer is read out once")
+            self.assertEqual(r["stops"], 1, f"{key}: Stop reaches the page")
+
+    def test_the_conversation_and_draft_stay_across_closing_and_pages(self):
+        for key in CHATS:
+            r = self.s(key)
+            closed, again = r["backClosed"], r["elsewhere"]
+            self.assertFalse(closed["open"], f"{key}: a click on the dimmed page closes it")
+            self.assertEqual(closed["focused"], "Ask Claude why", f"{key}: focus goes back to what opened it")
+            self.assertEqual(again["messages"], [["you", WHY_Q], ["claude", "Example answer 1"]], f"{key}: answered while closed")
+            self.assertEqual(again["input"], "next draft", key)
+            self.assertTrue(r["stillOpen"], f"{key}: clicks inside and drags out of it never close it")
+            self.assertEqual((r["closed"]["open"], r["closed"]["focused"]), (False, "Ask Claude"), f"{key}: the X closes it, back to the bubble")
+
+    def test_ask_why_opens_the_same_window_unsent_and_keeps_a_draft(self):
+        for key in CHATS:
             r = self.s(key)
             why = r["why"]
-            self.assertEqual(why["input"], WHY_Q, f"{key}: the question is in the box")
-            self.assertEqual(why["sentCount"], 0, f"{key}: nothing reached the engine")
-            self.assertEqual(why["messages"], [], f"{key}: nothing in the conversation")
-            self.assertTrue(why["focusOnInput"], f"{key}: focus is in the box, ready to press Send")
-            if key in INLINE_PHONES:
-                self.assertTrue(why["isOpen"] and why["dockOpen"], f"{key}: the panel opens full screen")
-            else:
-                self.assertFalse(why["isOpen"] or why["dockOpen"], f"{key}: the panel is already in the column")
-            self.assertEqual(r["why2"], {"input": "Second example question", "sentCount": 0}, f"{key}: a second Ask why replaces it")
-            self.assertEqual(r["why3"], {"input": "Example draft of my own\nThird example question", "sentCount": 0},
-                             f"{key}: a draft the viewer typed stays, with the question after it")
-            self.assertEqual(r["why4"], {"input": "Example draft of my own\nFourth example question", "sentCount": 0},
-                             f"{key}: the next Ask why swaps only the question")
-            self.assertEqual(r["salesWhy"], {"input": "Example question from Sales", "sentCount": 1}, f"{key}: with the bubble too")
-            self.assertEqual(r["sent"]["log"], [WHY_Q], f"{key}: Send is the one way it reaches the engine")
-            self.assertEqual(r["sent"]["input"], "")
+            self.assertTrue(why["open"] and why["focusOnInput"], key)
+            self.assertEqual((why["input"], why["sent"], why["messages"]), (WHY_Q, 0, []), f"{key}: filled in, not sent")
+            self.assertFalse(r["whyClosed"]["open"], f"{key}: Esc closes it")
+            self.assertEqual(r["whyClosed"]["focused"], "Ask Claude why", f"{key}: focus goes back to what opened it")
+            self.assertEqual(r["why3"], "My own draft\nThird example question", f"{key}: a typed draft stays")
+            self.assertEqual(r["why4"], "My own draft\nFourth example question", f"{key}: only the question is swapped")
+            self.assertEqual(r["whyFull"], {"kept": True, "reason": "There is no room for that question. Send or shorten what you typed, then try again."})
+            self.assertEqual(r["starter"], {"input": "My own draft\nCompare <brand> by size", "picked": "<brand>"}, f"{key}: starters keep it too")
+            self.assertEqual(r["sent"][0], WHY_Q, f"{key}: Send is the one way it leaves")
 
-    def test_inline_and_bubble_share_one_conversation(self):
-        convo = [WHY_Q, "Example answer 1"]
-        for key in INLINE_PHONES + INLINE_WIDE:
+    def test_the_typing_box_stays_put_and_new_text_comes_into_view(self):
+        for key in CHATS:
             r = self.s(key)
-            self.assertEqual(r["sent"]["messages"], convo, key)
-            sales = r["sales"]
-            self.assertEqual((sales["placement"], sales["where"]), ("bubble", "dock"), f"{key}: other pages use the bubble")
-            self.assertTrue(sales["fabShown"] and not sales["barShown"], key)
-            opened = r["salesOpen"]
-            self.assertTrue(opened["dockOpen"], key)
-            self.assertEqual(opened["messages"], convo, f"{key}: the bubble's panel holds the same conversation")
-            self.assertEqual(r["salesClosed"]["focused"], "Ask Claude", f"{key}: closing goes back to the bubble")
-            back = r["back"]
-            self.assertEqual(back["messages"], convo, f"{key}: and Home holds it again")
-            self.assertEqual(back["input"], "Example question from Sales", f"{key}: with the text left in the box")
-            self.assertEqual(back["where"], "dock" if key in INLINE_PHONES else "column", key)
-            self.assertEqual(r["log"]["sent"], [WHY_Q], f"{key}: one question sent in the whole walk")
+            long = r["long"]
+            before, after = long["box"]
+            self.near(before["top"], after["top"], f"{key}: the typing box does not move")
+            self.assertGreaterEqual(after["top"], long["log"]["bottom"] - TOL, f"{key}: under the conversation, never over it")
+            self.assertGreater(after["bottom"], r["opened"]["rect"]["bottom"] - 190, f"{key}: at the bottom of the window")
+            self.assertGreater(long["log"]["bottom"] - long["log"]["top"], 0.4 * r["opened"]["rect"]["height"], f"{key}: the conversation gets the room")
+            self.assertTrue(long["atEnd"], f"{key}: streamed text is scrolled into view")
+            self.assertEqual(long["readingUp"], 0, f"{key}: a viewer reading further up is not pulled down")
+            self.assertTrue(long["afterSend"], f"{key}: a new question is")
+            self.assertTrue(long["afterReopen"], f"{key}: text that came while it was closed is in view")
 
-    def test_closing_the_full_screen_panel_returns_to_the_ask_why_button(self):
-        for key in INLINE_PHONES:
-            closed = self.s(key)["closed"]
-            self.assertFalse(closed["dockOpen"], key)
-            self.assertTrue(closed["barShown"], f"{key}: the bar is back")
-            self.assertEqual(closed["focused"], "Ask Claude why", f"{key}: focus goes back to what opened it")
-
-    def test_focus_order_ends_with_ask(self):
-        for key in INLINE_PHONES + INLINE_WIDE:
-            tabs = self.s(key)["home"]["tabbables"]
-            regions = [t["region"] for t in tabs]
-            self.assertNotIn("other", regions, key)
-            first_ask = regions.index("ask")
-            self.assertEqual(set(regions[first_ask:]), {"ask"}, f"{key}: Ask Claude comes last ({regions})")
-            if key in INLINE_PHONES:
-                self.assertEqual(tabs[-1]["name"], "Ask Claude about this monthAsk", f"{key}: the bar is last")
-            self.assertEqual(self.s(key)["homeBreakers"], [], key)
-
-    def test_a_bad_placement_is_refused(self):
-        for key in INLINE_PHONES + INLINE_WIDE:
-            self.assertEqual(self.s(key)["badPlacement"], "XBT_CONFIG", key)
-
-    def test_splash_hides_ask_until_every_file_has_loaded(self):
-        for key in INLINE_PHONES + INLINE_WIDE:
+    def test_new_chat_empties_the_conversation_and_keeps_the_draft(self):
+        for key in CHATS:
             r = self.s(key)
-            self.assertEqual(r["locked"], {"askShown": False, "barShown": False}, f"{key}: no panel and no bar while locked")
-            self.assertEqual(r["unlocked"], {"askShown": True}, key)
+            self.assertEqual((r["fresh"]["messages"], r["fresh"]["input"], r["newChats"]), ([], "kept draft", 1), key)
 
-    def test_widening_moves_the_open_panel_into_the_column(self):
-        r = self.s(("inline-ask-widen", 375))
-        b, a = r["before"], r["after"]
-        self.assertIsNotNone(a, "the frame's width change reached the page")
-        self.assertTrue(b["isOpen"] and b["dockOpen"] and b["where"] == "dock", "open full screen at phone width")
-        self.assertEqual(a["viewport"]["innerWidth"], 1280, "the frame widened")
-        self.assertFalse(a["isOpen"] or a["dockOpen"], "the full-screen panel closed")
-        self.assertEqual(a["where"], "column")
-        self.assertNotIn("xbt-dock-open", a["htmlClass"])
-        self.assertNotIn("xbt-dock-full", a["htmlClass"], "the page scrolls again")
-        self.assertEqual(a["messages"], [WHY_Q, "Example answer 1"], "the conversation came along")
-        self.assertEqual(a["input"], "Example draft", "the draft came along")
-        self.assertTrue(a["focusOnInput"], "focus stayed in the box")
-        self.assertFalse(a["barShown"] or a["fabShown"])
+    def test_try_again_after_an_error(self):
+        q1 = "a question that fails"
+        for key in CHATS:
+            r = self.s(key)
+            self.assertEqual(r["failed"]["retries"], ["on"], f"{key}: an answer that failed offers Try again")
+            self.assertEqual(r["failed"]["messages"][0], ["you", q1])
+            refused = r["retryRefused"]
+            self.assertEqual((len(refused["messages"]), refused["retries"]), (2, ["on"]), f"{key}: a page that refuses loses nothing")
+            again = r["retrying"]
+            self.assertEqual(again["messages"], [["you", q1], ["claude", "◌Thinking…"]], f"{key}: asked again in place, not twice")
+            self.assertEqual(again["input"], "half typed", f"{key}: what was being typed stays")
+            self.assertEqual(again["focused"], "Stop", f"{key}: focus is not lost with the button")
+            self.assertEqual((r["partial"]["messages"][1], r["partial"]["retries"]), (["claude", "Partial example"], ["on"]), key)
+            self.assertEqual((r["retried"]["messages"], r["retried"]["retries"]), ([["you", q1], ["claude", "Example answer 2"]], []), key)
+            self.assertEqual(r["noRetry"]["retries"], [], f"{key}: none where the page says it cannot help")
+            self.assertEqual(r["movedOn"]["retries"], [], f"{key}: none on an earlier failure")
+            self.assertEqual(r["sent"].count(q1), 3, f"{key}: once typed, twice retried")
 
-    def test_narrowing_moves_the_panel_behind_the_bar(self):
-        r = self.s(("inline-ask-narrow", 1280))
-        b, a = r["before"], r["after"]
-        self.assertIsNotNone(a, "the frame's width change reached the page")
-        self.assertEqual((b["where"], b["focusOnInput"]), ("column", True))
-        self.assertEqual(a["viewport"]["innerWidth"], 375, "the frame narrowed")
-        self.assertEqual(a["where"], "dock")
-        self.assertFalse(a["isOpen"] or a["dockOpen"], "it does not jump open full screen")
-        self.assertTrue(a["barShown"])
-        self.assertEqual(a["focused"], "Ask Claude about this monthAsk", "focus goes to the bar, not into a hidden panel")
-        self.assertEqual(a["input"], "Example draft")
-        self.assertEqual(a["messages"], [WHY_Q, "Example answer 1"])
+    def test_keyboard_focus_stays_inside_the_window(self):
+        for key in CHATS:
+            r = self.s(key)
+            self.assertEqual((r["tabFromWindow"], r["shiftTabFromPage"]), ("New chat", "inside"), key)
 
-    # ---- The phone filter sheet from slice 1, with the #467 review's LATER items L1 and L2.
+    def test_the_bubble_never_covers_a_last_row_or_an_export_button(self):
+        for key in CLEARS:
+            r = self.s(key)
+            tried = {x["el"] for x in r["clear"] if x["centred"]}
+            self.assertEqual(tried, {"last row", "export"}, f"{key}: both were really brought to the bubble's place")
+            for x in r["clear"]:
+                self.assertFalse(x["hit"], f"{key}: {x['el']} at {x['offset']}px is under the bubble")
+                self.assertTrue(x["onScreen"], f"{key}: the bubble stays on screen")
+            end = r["endOfPage"]
+            self.assertTrue(end["scrolled"])
+            self.assertFalse(end["hit"] or end["hitFoot"], f"{key}: the end of the page is clear")
+            self.assertEqual((end["home"], r["rest"]), (16, 16), f"{key}: it goes back to its own place")
+            self.assertFalse(r["redraw"], f"{key}: also when the page redraws under it")
+
+    def test_motion_follows_the_viewers_setting(self):
+        for name, moves in (("still", False), ("moving", True)):
+            r = self.motion[name]
+            self.assertFalse(r.get("error"), r.get("error"))
+            self.assertEqual(r["opened"]["animation"] != "none", moves, name)
+            self.assertEqual(any(float(t.strip().rstrip("s")) for t in r["opened"]["fabMoves"].split(",")), moves, name)
+
+    def test_no_chat_text_is_kept_in_the_browser(self):
+        for key in CHATS:
+            kept = self.s(key)["kept"]
+            self.assertEqual((kept["local"], kept["session"], kept["cookies"], kept["state"], kept["databases"]), ({}, {}, [], None, []), key)
+
+    def test_the_chat_does_not_print(self):
+        for key in CHATS:
+            for name in ("printed", "printedClosed"):
+                got = self.s(key)[name]
+                self.assertGreater(got.pop("rules"), 0, "the print rules were found")
+                self.assertEqual(got, {"page": True, "bubble": False, "chat": False, "back": False}, f"{key}: {name}")
+
+    def test_the_page_behind_does_not_move_when_its_scroll_bar_goes(self):
+        opened, closed = self.motion["moving"]["opened"], self.motion["moving"]["closed"]
+        self.assertGreater(closed["scrollBar"], 0, "this run shows scroll bars")
+        self.assertEqual(opened["scrollBar"], 0, "open, the page behind has none")
+        self.assertEqual(opened["pageRight"], closed["pageRight"])
+        self.assertEqual(opened["back"]["right"], opened["viewport"]["innerWidth"], "the dimming covers the bar's room")
+
+    def test_splash_hides_the_bubble_until_every_file_has_loaded(self):
+        for key in CHATS:
+            r = self.s(key)
+            self.assertEqual((r["locked"], r["unlocked"]), (0, 1), key)
+
+    # ---- The phone filter sheet (#246 slice 1), with the #467 review's LATER items L1 and L2.
     def test_open_sheet_is_a_modal_dialog_for_screen_readers(self):
-        for key in INLINE_PHONES:
+        for key in SHEET_PHONES:
             r = self.s(key)
             opened, closed = r["sheet"]["state"], r["sheetClosed"]
             self.assertEqual((opened["role"], opened["modal"]), ("dialog", "true"), f"{key}: open, it is a modal dialog")
@@ -1376,21 +1364,21 @@ class InlineAsk(LayoutAsserts, unittest.TestCase):
             self.assertTrue(closed["focusOnChip"])
 
     def test_tab_and_shift_tab_wrap_inside_the_open_sheet(self):
-        for key in INLINE_PHONES:
+        for key in SHEET_PHONES:
             sh = self.s(key)["sheet"]
             self.assertTrue(sh["tabFromLast"]["isFirst"], f"{key}: Tab on the last control goes to the first ({sh['tabFromLast']})")
             self.assertTrue(sh["shiftTabFromFirst"]["isLast"], f"{key}: Shift+Tab on the first goes to the last ({sh['shiftTabFromFirst']})")
 
-    def test_sheet_covers_the_bubble_and_the_ask_panel_covers_the_sheet(self):
-        for key in INLINE_PHONES:
+    def test_sheet_covers_the_bubble_and_the_chat_window_covers_the_sheet(self):
+        for key in SHEET_PHONES:
             sh = self.s(key)["sheet"]
             self.assertIn(sh["overBubble"], ("sheet", "sheet backdrop"), f"{key}: the open sheet is above the bubble")
             self.assertEqual(sh["overPage"], "sheet backdrop", f"{key}: the backdrop covers the page")
-            self.assertEqual(sh["askOverSheet"], "ask panel", f"{key}: Ask Claude opened over the sheet is on top")
-            self.assertTrue(sh["afterAskClose"]["open"], f"{key}: closing Ask Claude leaves the sheet open")
+            self.assertEqual(sh["askOverSheet"], "chat window", f"{key}: the chat opened over the sheet is on top")
+            self.assertTrue(sh["afterAskClose"]["open"], f"{key}: closing the chat leaves the sheet open")
 
     def test_widening_past_640px_closes_the_sheet_without_holding_esc(self):
-        r = self.s(("inline-sheet-widen", 375))
+        r = self.s(("chat-sheet-widen", 375))
         self.assertTrue(r["before"]["open"] and r["before"]["focused"] == "Done", r["before"])
         w = r["widened"]
         self.assertIsNotNone(w, "the frame's width change reached the page")
