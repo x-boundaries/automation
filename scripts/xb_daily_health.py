@@ -130,6 +130,8 @@ REASONS: dict[str, dict[str, str]] = {
         "weekly_secret_unavailable": WARN, "weekly_error": WARN, "ap_reminder_send_failed": WARN,
         "ap_reminder_secret_unavailable": WARN, "ap_reminder_state_unreadable": WARN, "ap_reminder_error": WARN,
         "ap_reminder_missed": WARN,
+        # #197: the account and tax code lists of AP approvals.
+        "ap_lists_failed": WARN,
     },
     # #321 L3: the AR/AP alert route, judged exactly like the stock alert route.
     "arap_alert_route": {
@@ -316,6 +318,8 @@ ARAP_STEP_REASONS = (
     ("reminder_status", {"send_failed": "ap_reminder_send_failed",
                          "secret_unavailable": "ap_reminder_secret_unavailable",
                          "state_unreadable": "ap_reminder_state_unreadable", "error": "ap_reminder_error"}),
+    ("ap_lists_status", dict.fromkeys(
+        ("read_failed", "not_usable", "write_failed", "delivery_failed", "error"), "ap_lists_failed")),
 )
 # reminder_status values of a reminder that is on and read its state: then the last reminder must have
 # gone out yesterday or today. The 07:30 check reads a run before the send hour (always not_due), so a

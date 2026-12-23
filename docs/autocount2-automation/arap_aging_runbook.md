@@ -134,6 +134,7 @@ Unknown keys, bad values, a missing `source.expected_database`, or `schedule.fre
 | `tracker.*`, `summary.*` | off | Per-party tracker files and the weekly summary email. See "Tracker and weekly summary". |
 | `ap_scope.*` | none | Which suppliers the emails name: a list of codes or `"all"`. See "Supplier scope". |
 | `reminder.*` | off | The daily AP due reminder. See "AP due reminder". |
+| `ap_lists.enabled` | `false` | The accounts and tax code lists of AP approvals. See "Lists for AP approvals". |
 
 ## Outputs (all replaced together, every successful run)
 
@@ -148,6 +149,8 @@ Unknown keys, bad values, a missing `source.expected_database`, or `schedule.fre
 With `tracker.enabled`, two more files sit beside the set (`ar_tracker_latest.csv`,
 `ap_tracker_latest.csv`, archive and Drive) and `arap_tracker_state.json` in the archive root only.
 They are written after the set and are not in the manifest; see "Tracker and weekly summary".
+With `ap_lists.enabled`, `ac2_accounts_latest.csv` and `ac2_tax_codes_latest.csv` sit there too, also
+outside the manifest; see "Lists for AP approvals".
 
 - Amounts are local currency (SGD) unless named `_doc`; credits are negative. `days_past_due` is
   from the due date (document date when no due date); `days_since_doc` from the document date.
@@ -748,6 +751,59 @@ rollback window is closed.
 Due Reminder` on the server PC (it then accepts `v1` and `v2`), then move the VM's pinned clone to
 the code that sends `v2`. Both stay in test mode. Rollback: re-point the VM first, then re-apply the
 workflow backup. The step prompts are private (mailbox).
+
+## Lists for AP approvals
+
+Two small files that fill the account and tax code choices of the AP approvals sheet. The n8n
+workflow AP Approvals - Refresh Lists reads them, with `ap_parties_latest.csv`, every hour at :45
+([AP approvals](../ap_approvals.md)). Code: `scripts/autocount_ap_lists.py`, the last step of the
+hourly export. **Off by default** (`ap_lists.enabled: false`).
+
+| File | One row per | Columns |
+| --- | --- | --- |
+| `ac2_accounts_latest.csv` | ordinary account (`GLMast`): no customer (`Debtor`), supplier (`Creditor`) or header account (one that another account sits under) | `as_at_local, code, name, type, active` |
+| `ac2_tax_codes_latest.csv` | active purchase tax code (`TaxCode` with `SupplyPurchase` `P` and `IsActive` `T`) | `as_at_local, code, rate, description` |
+
+- **`active` is always `true`:** AutoCount has no active mark for an account. An account that should
+  not be used any more stays in the list until it is deleted in AutoCount.
+- `type` is the account type's name (its code when it has none). `rate` is a percentage: `9` means 9%.
+- **It never holds up the AR/AP files or emails.** The step runs after all of them, on its own
+  connection with shorter limits (15 s a query, 5 s for a lock, two tries), and never changes the run's
+  status or exit code. It also runs after a failed AR/AP run, but not without the run lock.
+- **It never publishes an empty or doubtful list.** Each list is read twice and must be the same both
+  times (`dbo.ChangeCount` is not used: nobody has proved that it moves with `GLMast`). An empty list,
+  a code that is empty, repeated or not plain ASCII, or an unknown mark stops both files. The last good
+  files then stay, and the next hour tries again.
+- **`ap_lists_status`** in `last_run_status.json`: `disabled`, `updated`, `read_failed` (AutoCount could
+  not be read, or the lists kept changing), `not_usable` (a list failed the checks above),
+  `write_failed` (archive), `delivery_failed` (archive written, Drive copy failed), `error`
+  (unexpected; report with the run id), `skipped_locked`, `skipped_config_invalid`.
+  `ap_lists_rows` holds the two row counts after `updated`, else `null`.
+- **How a problem is noticed:** the 07:30 daily health email shows a WARN on the AR/AP export line
+  (`ap_lists_failed`), once step HA2 of the [daily health check](../daily_health_check.md) is live. The
+  approval page also shows "AutoCount lists as at ...", the time of the oldest of the three files.
+
+### Step AL1: switch the lists on (needs the owner's OK)
+
+Do step HA2 of the daily health check first, so that a problem is reported from the first day.
+
+1. **New clone and re-point.** Steps 1 and 2 of "Step T1", at the approved merge commit. The re-point
+   needs an Administrator window; it asks for no password. The settings file does not change yet.
+2. **One run by hand, straight after,** at a minute clear of :30:
+   `Start-ScheduledTask -TaskPath "\XB\" -TaskName "AC2 ARAP Aging"`. Pass: last result `0`,
+   `status: success`, `delivery_status: handed_to_drive_sync_folder`, `ap_lists_status: disabled`.
+3. **Lists on.** Between :36 and :50, back up the settings file, add `"ap_lists": {"enabled": true}` and
+   run `--dry-run-config` from the new clone. Pass: `"status": "valid"`, `"ap_lists_enabled": true`.
+4. **Second run by hand.** Pass: as in 2, but `ap_lists_status: updated`, and `ap_lists_rows` equals the
+   counts of the read-only check (23 Dec 2026: 123 accounts, 5 tax codes; a later change in AutoCount
+   moves them). Both files are in the archive root and in the Drive folder, once each.
+5. **The reader.** Run AP Approvals - Refresh Lists once by hand
+   ([its step](../ap_approvals.md#v2-supplier-bills)) and read back the `Lists` tab: the same counts.
+
+**Undo, in this order:** remove the `ap_lists` block (or restore the settings backup) and run
+`--dry-run-config`; only then, if needed, re-point to the old clone. Older code refuses the block, and
+every hourly run would fail. If Refresh Lists is on, switch it off first. The two files stay in the
+folder and grow old; leave them, because Refresh Lists stops when one is missing.
 
 ## What happens next
 

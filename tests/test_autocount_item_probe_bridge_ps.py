@@ -132,6 +132,13 @@ class ItemBridgeTests(unittest.TestCase):
         code, out, book = self.probe("run", "--write", mode="barcode_only")
         self.assertEqual((code, out["facts"]["duplicate"], book.codes()), (2, {"outcome": "saved_over_the_first"}, []), out)
 
+    def test_a_missing_value_the_database_refuses_still_names_the_needed_fields(self):
+        code, out, _book = self.probe("run", "--write", mode="null_refused")
+        required = out["facts"]["required_fields"]
+        self.assertEqual((code, required["outcome"], required["accepted_with"]), (0, "accepted", ["ItemCode", "Description", "ItemGroup"]), out)
+        self.assertEqual(required["tries"][0]["refusal"], {"code": "ac2_call_failed", "exception_type": "System.Data.NoNullAllowedException",
+                                                           "call": "ItemDataAccess.SaveData", "hints": "required,item_group"})
+
     def test_an_item_that_does_not_hold_the_fake_code_is_never_saved(self):
         code, out, _book = self.probe("run", "--write", mode="own_code")
         self.assertEqual((code, out["facts"]["create"]["error"], out["item_left"], list(self.store.iterdir())), (2, "item_not_ours", "none", []), out)
@@ -371,6 +378,7 @@ namespace AutoCount.Stock.Item {
       }
 #endif
       if (File.Exists(path)) { throw new AppException("vendor text: Item Code " + item.ItemCode + " already exists."); }
+      if (Mode == "null_refused" && string.IsNullOrEmpty(item.ItemGroup.ToString())) { throw new System.Data.NoNullAllowedException("vendor text: Column 'ItemGroup' does not allow nulls."); }
       if (string.IsNullOrEmpty(item.ItemGroup.ToString())) { throw new AppException("vendor text: Item Group cannot be empty."); }
       List<string> lines = new List<string>();
       Action<string, string, object> put = (table, column, value) => {

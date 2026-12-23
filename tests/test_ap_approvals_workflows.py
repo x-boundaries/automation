@@ -190,8 +190,8 @@ def run_cases(cases: list[dict]) -> list[dict]:
         script.write_text(HARNESS, encoding="utf-8")
         cases_path = Path(temp) / "cases.json"
         cases_path.write_text(json.dumps(cases), encoding="utf-8")
-        done = subprocess.run([node, str(script), str(cases_path)], capture_output=True, text=True, timeout=120,
-                              check=False)
+        done = subprocess.run([node, str(script), str(cases_path)], capture_output=True, encoding="utf-8",
+                              timeout=120, check=False)
     if done.returncode != 0:
         raise AssertionError(done.stderr[-2000:])
     return json.loads(done.stdout)
