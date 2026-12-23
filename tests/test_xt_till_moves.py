@@ -732,6 +732,23 @@ class MembershipEndTests(TripBase):
         after = self.on(9)
         self.assertEqual((after["alerts"], len(self.shopify.writes), len(self.ac2.saves)), ([], 3, 2))
 
+    def test_uses_on_the_trip_type_stay_counted_after_the_traveller_becomes_a_member(self):
+        """The usual way in: the run put the record on the trip type, so that
+        type's days are days seen as no member. Without them, every use since
+        the last GUEST sighting would be given back."""
+        code, member_no = self.traveller(1)
+        self.on(0)
+        self.assertEqual(self.book.members[member_no], XT)
+        for n, uses in ((1, 1), (2, 2)):
+            self.sale(n)
+            self.assertEqual(self.on(n)["counts"]["in_store_uses"], uses)
+        lowered = [("limit", code.gid, 2), ("limit", code.gid, 1)]
+        self.assertEqual(self.shopify.writes, lowered)
+        self.sale(3)  # the member rate
+        for n in (3, 4):
+            self.assertEqual(self.on(n, "MEMBER")["counts"]["in_store_uses"], 2)
+        self.assertEqual((self.shopify.writes, self.shopify.store[code.gid].usage_limit), (lowered, 1))
+
     def test_a_membership_end_after_the_code_closed_or_ended_changes_nothing(self):
         """Closure matrix, "Code reaches 3 uses or ends": the record stays
         MEMBER while it is one, then GUEST; the code is never touched again."""

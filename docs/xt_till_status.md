@@ -64,7 +64,7 @@ One completed till receipt (not cancelled, total above zero) **rung at the till*
 
 ### When a membership ends (owner rule INT-AUT355-007, 22 Dec 2026)
 
-A membership end is a change of the record's type only (`MEMBER` to `GUEST`); the record itself stays as it is. From then on the traveller's shop sales count against a live trip code again. Sales rung while they were a `MEMBER` never count.
+A membership end is a change of the record's type only (`MEMBER` to `GUEST`); the record itself stays as it is. From then on the traveller's shop sales count against a live trip code again. Sales rung while the tool saw them as a `MEMBER` never count; the few member sales it can miss are listed under the table.
 
 The tool goes by the type it sees each hour, not by the end date in AutoCount, so a normal end, a refund and a change by hand all work the same way. For each code it keeps the days it saw the record as `MEMBER` and as another type (ledger table `type_spans`).
 
@@ -74,14 +74,20 @@ The tool goes by the type it sees each hour, not by the end date in AutoCount, s
 | Sale from the first day the record is no longer `MEMBER` | Counts |
 | The type is changed during the day | That whole day is a member day; the next day counts |
 | The membership lapses and is renewed later | Only the days in between count |
-| The tool was off when the membership started or ended | The days nobody saw are taken as member days, so they do not count |
+| The tool was off when the membership started or ended, and saw the record as `MEMBER` at some time during it | The days nobody saw next to those `MEMBER` days are taken as member days, so they do not count |
+| The tool never saw that membership for this code: the code was first read after the end, or the tool was off for the whole of it | Every sale in that time counts, member sales too (see "Small over-counts left") |
 | The type is one the tool does not know, the record is missing, or another member number matches | Nothing changes: a member stays a member |
 | The code was already closed or had ended | Nothing: it is never reopened, and the record stays `GUEST` |
-| Two codes for one person | Each code keeps its own days |
+| Two codes for one person | Each code keeps its own days, from the first run that read it |
 
 - **In the run:** the run that sees the end shows a count `membership_ended` and the code with the masked member number. No email: there is nothing to do.
 - **Known gap at the till:** a record that keeps an old end date may not show up in a normal member search. A sale then rung with no member number is not counted by itself; add it with `add-use` (below), which accepts receipts from after the end.
-- **Small over-count left:** if staff take `MEMBER` off by hand after a member sale that morning and before the day's first run at 10:20, that one sale can count as a use.
+- **Small over-counts left** (a member sale that counts as a use):
+  - Staff take `MEMBER` off by hand after a member sale that morning and before the day's first run at 10:20: that one sale can count.
+  - The code was first read after the membership ended: a code made the evening before the end, a second code made on the end day, or the tool off from the code's first day until after the end. Member sales rung in that code's days before the first run read it count. The tool did the same before this rule.
+  - The tool was off for a whole membership (a renewal too): it saw no `MEMBER` day, so member sales in that time count.
+  - A roll back and a return: see "Roll back the membership end rule" under Recovery.
+- **First run on an existing ledger:** it counts every code as the older code did, with one exception. A code the older code first saw with a type the tool does not know (`type_other`), and whose record is `MEMBER` on this first run, loses its earlier uses, so its limit can go back up (the safe side). Step ME-L1 (4) compares the counts and stops on it.
 
 ## What the tool does with a code
 
@@ -350,7 +356,7 @@ Agent UAT on the Shopify test store and a staff test receipt before L4. Owner UA
 | A use added wrongly | `remove-use --code <code> --receipt <DocNo> --by <job-tag>` (dry run), then `--apply`. The next run counts without it: an open code's limit goes back up; a code the tool closed stays closed (`closed_then_voided`), and the owner reopens it by hand in Shopify admin if wanted. |
 | `added_use_not_counted:<reason>` in a run | The added receipt no longer qualifies (voided, a member number put on it, its day is a member day, the code is no longer read) or another match counts it. Nothing to do unless the reason is unexpected; `remove-use` clears it from the counts. |
 | Roll back to S1 code | S2 code upgrades the ledger to v2 in place, and S1 code refuses a v2 ledger loudly. So copy the ledger folder and the private config just before the first S2 run (step S2-L3). To roll back: disable the task, put the copy back and repoint the task to the S1 clone. Without that copy, disable the task instead. |
-| Roll back the membership end rule (ME-L1) | Repoint the task to the clone before it (`-RestoreFromXml`). The ledger stays as it is: older code opens it, ignores `type_spans` and stops counting again from the first day it saw the traveller as `MEMBER`. A limit lowered under the new rule goes back up on the next run; a code the new rule closed stays closed and can send one `closed_then_voided` email. |
+| Roll back the membership end rule (ME-L1) | Repoint the task to the clone before it (`-RestoreFromXml`). The ledger stays as it is: older code opens it, ignores `type_spans` and stops counting again from the first day it saw the traveller as `MEMBER`. A limit lowered under the new rule goes back up on the next run; a code the new rule closed stays closed and can send one `closed_then_voided` email. **Going back to this code later:** repeat ME-L1 steps (3) and (4), and before the repoint compare `in_store_uses` and the `would_*` codes with the older code's last run, for travellers who were `MEMBER` at any time while the older code ran. More uses are right only for sales rung after a membership ended. Member sales can count too when a second membership started and ended in that time, or when the type changed on the day of the roll back or of the return: the limit would be too low, or the code closed early. If any do, stop and list the codes, masked, for the Controller. |
 | Stop everything | `STOP` file in the state root, or disable the task `\XB\XB-XtTillStatus`. |
 
 ## Later slices

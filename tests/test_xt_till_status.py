@@ -2814,6 +2814,7 @@ class MemberDaysTests(Base):
             3: ("GUEST", None, "GUEST", 2, 3),  # never one
             4: ("GUEST", "2026-11-20", "GUEST", 1, 2),  # became one, and it ended before the update
             5: ("Default", None, "MEMBER", 2, 2),  # first seen as MEMBER by the first run after the update
+            6: ("OTHER", None, "MEMBER", 0, 0),  # the one exception: first seen with an unknown type, so its 2 uses go
         }
         self.old_ledger([(code_gid(n), sg(n), first, seen, since) for n, (first, since, _t, _a, _b) in people.items()])
         for n, (_first, _since, member_type, _a, _b) in people.items():
@@ -2830,7 +2831,32 @@ class MemberDaysTests(Base):
         conn = self.ledgers[0].conn
         self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 2)
         self.assertEqual([row[0] for row in conn.execute("SELECT member_since FROM travellers ORDER BY rowid")],
-                         ["2026-11-01", "2026-11-20", None, "2026-11-20", TODAY.isoformat()])  # as the old code writes it
+                         ["2026-11-01", "2026-11-20", None, "2026-11-20", TODAY.isoformat(), TODAY.isoformat()])  # as the old code writes it
+
+    def test_a_member_whose_number_changed_can_still_end(self):
+        """The code's link moves to another record that is a MEMBER too; that
+        record's end is then the membership's end."""
+        self.guest_code(1, member_type="MEMBER")
+        self.on(0)
+        self.sync_links[:] = [(customer_gid(1), sg(9))]
+        self.on(1, "MEMBER", person=9)
+        self.sale(2, person=9)
+        self.assertEqual(self.uses(self.on(2)), 0)
+        self.sale(3, person=9)
+        ended = self.on(3, "GUEST", person=9)
+        self.assertEqual((self.uses(ended), ended["counts"].get("membership_ended")), (1, 1))
+
+    def test_an_older_record_keeps_its_own_member_number(self):
+        """The older code saw record 1 as MEMBER. The first run finds the code
+        on record 9, a GUEST: that is another record, so it ends nothing."""
+        self.old_ledger([(code_gid(1), sg(1), "MEMBER", "2026-11-10T04:00:00Z", "2026-11-01")])
+        self.guest_code(1, member_type="MEMBER")
+        self.sync_links[:] = [(customer_gid(1), sg(9))]
+        for n in (0, 1):
+            self.sale(n, person=9)
+            result = self.on(n, "GUEST", person=9)
+            self.assertEqual((self.uses(result), result["counts"].get("membership_ended")), (0, None))
+        self.assertEqual({row[1] for row in self.spans()}, {sg(1)})
 
     # -- guards: true before the type history too, and must stay so ----------
     def test_only_a_known_type_on_the_same_record_ends_a_membership(self):
