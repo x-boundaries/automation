@@ -19,6 +19,7 @@ if str(ROOT / "directlocal") not in sys.path:
 
 import xb_directlocal  # noqa: E402
 import xb_member_import_sitting as sitting  # noqa: E402
+import xb_member_sync as member_sync  # noqa: E402
 import xb_member_sync_alert as alert  # noqa: E402
 
 SGT = timezone(timedelta(hours=8))
@@ -649,6 +650,26 @@ class MissedMatchTests(WrapperTestCase):
         text = json.dumps(poster.posts[1]["body"])
         self.assertNotIn(CANARY, text)
         self.assertEqual(set(poster.posts[1]["body"]["cases"][0]), set(alert.MISSED_CASE_KEYS))
+
+    def test_the_wrapper_takes_every_case_code_the_sync_keeps(self):
+        self.assertEqual(alert.MISSED_CODES, member_sync.MISSED_MATCH_CODES)
+        near = case(1, code="memberno_one_slip_away")
+        _c, status, _o, err, poster = self.go(FakeRunner(missed_answer=missed(near)), now=TUE)
+        self.assertEqual((status["codes"], self.missed_status(err)["member_sync_missed_match"]), ([], "sent"))
+        self.assertEqual([c["code"] for b in self.missed_posts(poster) for c in b["cases"]], ["memberno_one_slip_away"])
+
+    def test_a_near_case_replaced_by_the_right_number_is_sent_again_once(self):
+        near, right = case(1, code="memberno_one_slip_away"), dict(case(1), member_ref=case(9)["member_ref"])
+        for when, later in ((TUE, TUE_LATER), (MON, MON_LATER)):  # announced as new, and in a Monday reminder
+            with self.subTest(when=when):
+                (self.out_dir / alert.MISSED_STATE_NAME).unlink(missing_ok=True)
+                runner = FakeRunner(missed_answer=missed(near))
+                sent = []
+                for answer in (near, near, right, right):
+                    runner.missed_answer = missed(answer)
+                    _c, _s, _o, _e, poster = self.go(runner, now=when if not sent else later)
+                    sent.append([c["code"] for b in self.missed_posts(poster) for c in b["cases"]])
+                self.assertEqual(sent, [["memberno_one_slip_away"], [], ["memberno_exists_outside_window"], []])
 
     def test_a_missed_match_bug_never_changes_the_exit(self):
         runner = FakeRunner(3, completed("completed_with_alerts", ["memberno_conflict"]), missed_answer=missed(case(1)))

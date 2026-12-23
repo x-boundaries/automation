@@ -219,7 +219,7 @@ So an unknown customer's sale counts as `wholesale`, not `other`.
 
 **Where:** `consignment_<YYYY-MM>.json.gz` and `stock_issues_<YYYY-MM>.json.gz` (one of each per closed month, from December 2026) and `consignment_mtd.json.gz` (the running month), in the same folder.
 
-**Status: built, not switched on yet.** Check `analysis_manifest.json`: use a file only if its `files` list names it and its `consignment` block says `status: published`. `closed_months` lists the months that are final. If the block says `failed`, the closed months it lists are still good; there is no fresh running month.
+**Status: built, not switched on yet.** Check `analysis_manifest.json`: use a file only if its `files` list names it and its `consignment` block says `status: published`. `closed_months` lists the months that are final. If the block says `failed`, the closed months it lists are still good; there is no fresh running month. The XB Performance Hub's Consignment page (built, not published yet) shows these months and makes each vendor's Excel file.
 
 **Contents:** `vendors` (names), `items` (see `item_fields`), then rows with their own field lists:
 
