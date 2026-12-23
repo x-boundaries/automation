@@ -147,7 +147,6 @@ async function run(s, job, blocks) {
   const limits = s.limits !== undefined ? s.limits : { tools: { maxCount: s.maxCount || 0 }, maxPromptBytes: 200000 };
   warned = [];
   const sample = async (turns, opts) => {
-    if (typeof turns === 'string') return { text: 'ok' };      // a try for a newer model: NEWEST below covers those
     rec.calls++;
     rec.turns.push(turns);
     rec.opts.push({ model: opts.model, modelTier: opts.modelTier, effort: opts.effort, tools: !!opts.tools });
@@ -221,7 +220,6 @@ async function call(c) {
       const toolErr = [];
       const views = c.views.map((v) => ({ key: v.key, label: v.key, source: 'fake file', snapshot: () => JSON.parse(JSON.stringify(v.data)) }));
       const sample = async (turns, opts) => {
-        if (typeof turns === 'string') return { text: 'ok' };
         sent = turns[0].content;
         Limits.request(turns, opts, c.limits);
         if (opts.tools) for (const k of (c.read || [])) { try { await opts.tools[0].execute({ view: k }); } catch (e) { toolErr.push(String(e.code)); } }
@@ -243,9 +241,8 @@ async function call(c) {
     case 'md': return A.mdHtml(c.text);
     case 'copy': return A.copyPayload(c.text);
     case 'err': { const e = new Error(c.code); e.code = c.code; if (c.reason) e.reason = c.reason; return A.describeError(e, (x) => 'REF-' + x); }
-    case 'who': return A.answeredBy(c.res, A.MODEL.id);
-    case 'model': return Object.assign({ label: A.modelName(A.MODEL.id) }, A.MODEL);
-    case 'next': return c.ids.map((id) => ({ name: A.modelName(id), next: A.nextModels(id) }));
+    case 'who': return A.answeredBy(c.res);
+    case 'model': return A.MODEL;
     case 'stale': {
       let release; const gate = new Promise((r) => { release = r; });
       const sample = async () => { await gate; return { text: 'old answer 999', modelApplied: A.MODEL.id }; };
@@ -323,7 +320,7 @@ class TestPlanReplay(T):
         self.assertTrue(c["firstLine"].startswith("Yes, partly"))
         self.assertGreaterEqual(len(c["figures"]["verified"]), 12, c["figures"])
         self.assertFalse(r["res"]["warn"])
-        self.assertRegex(r["res"]["meta"], r"^Answered by Opus [\d.]+ \u00b7 High\.$")
+        self.assertRegex(r["res"]["meta"], r"^Answered by Opus [\d.]+, High reasoning\.$")
         # Every tool result carries its source files and period (ruling 1).
         for res in r["results"]:
             self.assertTrue(res["source"]["files"] and res["source"]["period"], res)
@@ -499,7 +496,7 @@ class TestHallucination(T):
         c = self.ok(r)
         self.assertEqual(sum(len(v) for v in c["figures"].values()), 0)
         self.assertEqual(c["firstLine"], "Marketing spend is not in the data: AutoCount does not hold it. Tell me the figure and I will use it, labelled.")
-        self.assertRegex(r["res"]["meta"], r"^Answered by Opus [\d.]+ \u00b7 High\.$")
+        self.assertRegex(r["res"]["meta"], r"^Answered by Opus [\d.]+, High reasoning\.$")
 
     def test_h3_not_in_the_data_without_a_hint_fails(self):
         r = scenarios({"page": "hub", "view": "home", "question": self.Q, "answer": "Marketing spend is not in the data."})[0]
@@ -532,197 +529,6 @@ HUB_FIXTURE = ROOT / "tests" / "fixtures" / "hub_metrics.fake.fixture"
 # The Hub's Home view as the private page builds it (#246 slice 3): the figures plus `summary`, the
 # headline and line Home shows, from hub_metrics.homeSummary on the same month and channels. Runs the
 # real summary on the fake fixture and the real engine, in tools mode and in snapshot mode.
-NEWEST_DRIVER = r"""
-const A = require(process.argv[1]), Limits = require(process.argv[2]);
-console.warn = () => {};
-let input = '';
-process.stdin.on('data', (c) => { input += c; });
-process.stdin.on('end', async () => {
-  const out = [];
-  for (const s of JSON.parse(input).scenarios) out.push(await run(s));
-  process.stdout.write(JSON.stringify(out));
-});
-const idle = () => new Promise((r) => setTimeout(r, 15));
-// The real rule for a named model: modelApplied is that name when it answered; any other name runs on the tier, with no error.
-async function run(s) {
-  const kept = Object.assign({}, s.kept), log = [];
-  const storage = s.storage === 'none' ? null : s.storage === 'blocked'
-    ? { getItem() { throw new Error('blocked'); }, setItem() { throw new Error('blocked'); } }
-    : { getItem: (k) => (k in kept ? kept[k] : null), setItem: (k, v) => { kept[k] = String(v); } };
-  let step = {}, inFlight = 0, most = 0, release = null;
-  const sample = async (turns, opts) => {
-    const isTry = typeof turns === 'string';
-    log.push(Object.assign({ isTry }, isTry ? { text: turns, opts } : { model: opts.model, modelTier: opts.modelTier, effort: opts.effort }));
-    if (isTry) { inFlight++; most = Math.max(most, inFlight); }
-    try {
-      Limits.request(turns, opts, limits);
-      await null;
-      if (isTry && step.hang) await new Promise((r) => { release = r; });
-      const code = (step.fails || {})[opts.model] || (isTry && step.tryFails);
-      if (code) { const e = { code, message: 'fake refusal' }; throw e; }
-      if (!isTry && step.releaseDuring) { release(); await idle(); }      // the waiting try ends while this answer is being written
-      const ok = (step.works || []).indexOf(opts.model) >= 0;
-      return ok ? { text: 'ok', truncated: false, modelTierApplied: 'complex', modelApplied: opts.model }
-        : { text: 'ok', truncated: false, modelTierApplied: step.tier || opts.modelTier };
-    } finally { if (isTry) inFlight--; }
-  };
-  const limits = { tools: { maxCount: 0 }, maxPromptBytes: 200000 };
-  sample.limits = async () => limits;
-  const make = () => A.createAsk({ sample, storage, today: () => step.day, views: [{ key: 'v', label: 'v', source: 'f', snapshot: () => ({ period: 'p' }) }],
-    guard: s.guard ? () => ({ blocked: true, text: 'no' }) : null, rules: { skeleton: 'Answer first. {{mode}}', page: 'p' } });
-  step = s.steps[0];
-  let ask = make();
-  const out = { atOpen: ask.status(), steps: [] };
-  await idle();
-  out.callsAtOpen = log.length;
-  for (step of s.steps) {
-    if (step.reload) { ask = make(); out.reopened = ask.status(); }
-    const from = log.length;
-    const res = await ask.send('a private question', {});
-    const status = ask.status();
-    await idle();
-    if (step.release && release) { release(); await idle(); }
-    const mine = log.slice(from);
-    out.steps.push({ meta: res.meta, warn: res.warn, error: res.error || '', off: !!res.off, status,
-      asked: mine.filter((x) => !x.isTry).map((x) => x.model), sent: mine.filter((x) => !x.isTry), tries: mine.filter((x) => x.isTry).map((x) => x.opts.model),
-      tryCalls: mine.filter((x) => x.isTry), first: mine.length ? mine[0].isTry : null });
-  }
-  out.most = most; out.kept = kept;
-  return out;
-}
-"""
-
-
-class TestNewestOpus(T):
-    """The chat follows the newest Opus by itself and names the model that really answered (INT-AUT292-014)."""
-
-    @classmethod
-    def setUpClass(cls):
-        cls.known = unit({"fn": "model"})[0]
-        major, minor = (cls.known["label"].split(" ")[1].split(".") + ["0"])[:2]
-        cls.major, cls.minor = int(major), int(minor)
-
-    def opus(self, step):
-        """The id and name of the Opus that is `step` minor versions after the known one."""
-        return f"claude-opus-{self.major}-{self.minor + step}", f"Opus {self.major}.{self.minor + step}"
-
-    def run_steps(self, *steps, **kw):
-        steps = [dict({"day": "23 Dec 2026", "works": [self.known["id"]]}, **x) for x in steps]
-        return run_js(NEWEST_DRIVER, {"scenarios": [dict({"steps": steps}, **kw)]})[0]
-
-    def test_the_names_tried_are_few_and_newest_first(self):
-        five, next_major, long = unit({"fn": "next", "ids": ["claude-opus-7-2", "claude-opus-8", "claude-opus-7-9"]})[0]
-        self.assertEqual(five, {"name": "Opus 7.2", "next": ["claude-opus-8", "claude-opus-7-6", "claude-opus-7-5", "claude-opus-7-4", "claude-opus-7-3"]})
-        self.assertEqual((next_major["name"], next_major["next"][0], next_major["next"][-1]), ("Opus 8", "claude-opus-9", "claude-opus-8-1"))
-        self.assertEqual(long["next"][-1], "claude-opus-7-10")
-
-    def test_a_newer_opus_is_picked_up_and_shown(self):
-        new, name = self.opus(1)
-        works = [self.known["id"], new]
-        r = self.run_steps({"works": works}, {"works": works}, {"works": works, "reload": True, "day": "24 Dec 2026"})
-        a, b, c = r["steps"]
-        self.assertEqual(a["asked"], [self.known["id"]])
-        self.assertFalse(a["first"], "the person's question goes first; the tries follow its answer")
-        self.assertEqual(a["tries"][-1], new)
-        self.assertEqual((b["asked"], b["tries"]), ([new], []))
-        self.assertIn(f"Answered by {name} \u00b7 High.", b["meta"])
-        self.assertEqual(b["status"], f"{name} \u00b7 High, uses your Claude usage")
-        self.assertEqual({k: b["sent"][0][k] for k in ("modelTier", "effort")}, {"modelTier": "complex", "effort": "high"})
-        self.assertEqual(r["reopened"], b["status"], "remembered in this browser")
-        self.assertEqual(c["asked"], [new])
-        self.assertNotIn(new, c["tries"], "the next day looks past the one in use")
-        self.assertIn(self.opus(2)[0], c["tries"])
-
-    def test_the_tries_are_small_cheap_and_one_at_a_time(self):
-        r = self.run_steps({})
-        tries = r["steps"][0]["tryCalls"]
-        self.assertEqual(len(tries), 5)
-        self.assertEqual(r["most"], 1)
-        for t in tries:
-            self.assertEqual({k: v for k, v in t["opts"].items() if k != "model"}, {"modelTier": "quick", "effort": "low", "cache": False})
-            self.assertLess(len(t["text"]), 40)
-            self.assertNotIn("private", t["text"])
-
-    def test_no_newer_opus_keeps_the_known_one(self):
-        r = self.run_steps({}, {}, {"reload": True})
-        self.assertEqual([s["asked"] for s in r["steps"]], [[self.known["id"]]] * 3)
-        for s in r["steps"]:
-            self.assertIn(f"Answered by {self.known['label']} \u00b7 High.", s["meta"])
-            self.assertFalse(s["warn"])
-
-    def test_the_tries_run_at_most_once_a_day_and_never_on_opening(self):
-        r = self.run_steps({}, {}, {"reload": True}, {"day": "24 Dec 2026"}, {"day": "24 Dec 2026", "reload": True})
-        self.assertEqual(r["callsAtOpen"], 0)
-        self.assertEqual([len(s["tries"]) for s in r["steps"]], [5, 0, 0, 5, 0])
-        blocked = self.run_steps({}, guard=True)
-        self.assertEqual((blocked["steps"][0]["asked"], blocked["steps"][0]["tries"]), ([], []), "a question the page answers itself asks Claude nothing")
-
-    def test_without_browser_storage_it_still_works(self):
-        new, name = self.opus(2)
-        works = [self.known["id"], new]
-        for storage in ("none", "blocked"):
-            r = self.run_steps({"works": works}, {"works": works}, storage=storage)
-            self.assertEqual([s["asked"] for s in r["steps"]], [[self.known["id"]], [new]], storage)
-            self.assertEqual(r["steps"][1]["tries"], [], storage)
-            self.assertIn(name, r["steps"][1]["status"])
-
-    def test_a_remembered_opus_that_stops_working_falls_back(self):
-        new, name = self.opus(1)
-        works = [self.known["id"], new]
-        r = self.run_steps({"works": works}, {"works": works}, {}, {})
-        lost, after = r["steps"][2:]
-        self.assertEqual(lost["asked"], [new], "Claude's own fallback answers this one, so it is not asked twice")
-        self.assertTrue(lost["meta"].startswith("Claude's most capable model answered, and Claude did not say which one. " + name + " was not available"), lost["meta"])
-        self.assertTrue(lost["warn"])
-        self.assertEqual(lost["status"], "Claude's most capable model (name not given), uses your Claude usage")
-        self.assertEqual(after["asked"], [self.known["id"]])
-        self.assertIn(f"Answered by {self.known['label']} \u00b7 High.", after["meta"])
-
-    def test_a_remembered_opus_on_hold_asks_the_known_one_instead(self):
-        # Claude refuses a model the viewer's access is held for; the chat must not switch itself off for that.
-        new, _ = self.opus(1)
-        works = [self.known["id"], new]
-        r = self.run_steps({"works": works}, {"works": works, "fails": {new: "sampling_disabled"}})
-        self.assertEqual(r["steps"][1]["asked"], [new, self.known["id"]])
-        self.assertEqual((r["steps"][1]["error"], r["steps"][1]["off"]), ("", False))
-        off = self.run_steps({"fails": {self.known["id"]: "sampling_disabled"}})["steps"][0]
-        self.assertEqual((off["asked"], off["off"], off["tries"]), ([self.known["id"]], True, []))
-
-    def test_a_refused_or_slow_try_never_touches_the_answer(self):
-        r = self.run_steps({"tryFails": "rate_limited"}, {})
-        self.assertEqual([(len(s["tries"]), s["error"]) for s in r["steps"]], [(1, ""), (0, "")], "a refusal ends the tries for the day")
-        r = self.run_steps({"hang": True}, {"release": True})
-        self.assertEqual([s["asked"] for s in r["steps"]], [[self.known["id"]]] * 2, "answers come back while a try is still waiting")
-        # One name on hold says nothing about the others.
-        new, _ = self.opus(1)
-        works = [self.known["id"], new]
-        r = self.run_steps({"works": works, "fails": {f"claude-opus-{self.major + 1}": "sampling_disabled"}}, {"works": works})
-        self.assertEqual(r["steps"][1]["asked"], [new])
-
-    def test_a_late_answer_from_the_old_opus_does_not_undo_the_find(self):
-        new, _ = self.opus(1)
-        works = [self.known["id"], new]
-        r = self.run_steps({"works": works, "hang": True}, {"works": works, "releaseDuring": True}, {"works": works})
-        self.assertEqual(r["steps"][1]["asked"], [self.known["id"]])
-        self.assertEqual(r["steps"][2]["asked"], [new])
-
-    def test_a_name_shows_only_once_it_has_answered(self):
-        r = self.run_steps({"works": []}, {"works": [], "tier": "default"})
-        self.assertEqual(r["atOpen"], "Newest Opus \u00b7 High, uses your Claude usage")
-        self.assertEqual([s["status"].split(",")[0] for s in r["steps"]],
-                         ["Claude's most capable model (name not given)", "Claude's everyday model (name not given)"])
-        for s in r["steps"]:
-            self.assertNotIn("Answered by Opus", s["meta"])
-
-    def test_what_the_browser_keeps_is_checked_before_use(self):
-        r = self.run_steps({})
-        key = list(r["kept"])[0]
-        self.assertEqual(json.loads(r["kept"][key]), {"id": self.known["id"], "day": "23 Dec 2026"}, "a model name and a day, nothing else")
-        for kept in ("not json", "null", '{"id": 7}', '{"id": "claude-haiku-9-9"}', '{"id": "claude-opus-1-0"}', '{"id": "<b>claude-opus-9</b>"}'):
-            r = self.run_steps({}, kept={key: kept})
-            self.assertEqual((r["atOpen"].split(" \u00b7")[0], r["steps"][0]["asked"]), ("Newest Opus", [self.known["id"]]), kept)
-
-
 HOME_DRIVER = r"""
 const A = require(process.argv[1]);
 const H = require(process.argv[2]), Limits = require(process.argv[3]);
@@ -749,7 +555,6 @@ process.stdin.on('end', async () => {
     for (const answer of job.answers) {
       let got = null;
       const sample = async (turns, opts) => {
-        if (typeof turns === 'string') return { text: 'ok' };
         Limits.request(turns, opts, mode === 'tools' ? { tools: { maxCount: 0 } } : null);
         if (opts.tools) got = await opts.tools.find((x) => x.name === 'get_view').execute({ view: 'home' });
         else { const lead = turns[0].content, at = lead.indexOf('DATA SNAPSHOT ('); got = JSON.parse(lead.slice(lead.indexOf('{', at))).views.home.data; }
@@ -1232,30 +1037,30 @@ class TestTurnsAndSession(T):
     def test_models_errors_and_fallback(self):
         who = unit({"fn": "who", "res": {"modelTierApplied": "default"}})[0]
         self.assertTrue(who["warn"])
-        self.assertIn("Claude's everyday model answered", who["text"])
+        self.assertIn("the Balanced tier answered", who["text"])
         self.assertTrue(unit({"fn": "err", "code": "not_granted"})[0]["off"])
         self.assertTrue(unit({"fn": "err", "code": "tools_unavailable"})[0]["noTools"])
         self.assertIn("usage limit", unit({"fn": "err", "code": "rate_limited", "reason": "usage_limit"})[0]["text"])
         self.assertIn("REF-weird", unit({"fn": "err", "code": "weird"})[0]["text"])
         r = scenarios({"page": "hub", "view": "top", "question": "q", "answer": "No figures.", "fallback": True})[0]
         self.assertTrue(r["res"]["warn"])
-        self.assertRegex(r["res"]["meta"], r"^Claude's everyday model answered, and Claude did not say which one\. Opus [\d.]+ was not available")
+        self.assertRegex(r["res"]["meta"], r"Opus [\d.]+ was not available for this answer")
 
-    def test_every_question_asks_opus_at_high(self):
-        # Owner, 23 Dec 2026 (INT-AUT292-013 and 014): no Model or Reasoning choice, the newest Opus, always High.
-        # The one version in the code is the newest known when it was written; the page finds newer ones (TestNewestOpus).
+    def test_every_question_uses_the_one_model_at_high(self):
+        # Owner, 23 Dec 2026 (INT-AUT292-013 and 015): no Model or Reasoning choice; one name, in one place. The version is
+        # read from MODEL, so a newer Opus is a one-line change; the name shown must match the model asked for.
         model = unit({"fn": "model"})[0]
         label = model["label"]
         self.assertRegex(label, r"^Opus \d+(\.\d+)?$")
         self.assertEqual((model["id"], model["tier"], model["effort"]), ("claude-" + re.sub(r"[ .]", "-", label.lower()), "complex", "high"))
         r = scenarios({"page": "hub", "view": "top", "question": "q", "answer": "No figures."})[0]
         self.assertEqual(r["opts"], [{"model": model["id"], "modelTier": "complex", "effort": "high", "tools": True}])
-        self.assertEqual(r["status"], label + " \u00b7 High, uses your Claude usage")
-        self.assertIn(f"Answered by {label} \u00b7 High.", r["res"]["meta"])
+        self.assertEqual(r["status"], label + ", High reasoning, uses your Claude usage")
+        self.assertIn(f"Answered by {label}, High reasoning.", r["res"]["meta"])
         self.assertFalse(r["res"]["warn"])
         for f in (ROOT / "dashboards" / "shared").glob("*.js"):
             names = re.findall(r"claude-(?:opus|sonnet|haiku|fable)-[\d-]+|(?:Opus|Sonnet|Haiku|Fable) \d[\d.]*", f.read_text(encoding="utf-8"))
-            self.assertEqual(names, [model["id"]] if f == MODULE else [], f"{f.name}: one version, named once, in MODEL")
+            self.assertEqual(names, [label, model["id"]] if f == MODULE else [], f"{f.name}: the model is named once, in MODEL")
 
     def test_an_interrupted_answer_is_checked_too(self):
         # G2 round 1 L5: the partial text came back with check: null.
