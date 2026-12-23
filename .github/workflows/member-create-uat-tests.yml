@@ -281,7 +281,7 @@ on:
       - "tests/test_buying_tools_forecast.py"
       - "tests/fixtures/buying_tools.fake.fixture"
       - "docs/autocount2-automation/sales_margin_runbook.md"
-      # Shared dashboard top section, Ask Claude panel shell and preload splash (#246 Hub L1), and the
+      # Shared dashboard top section, Ask Claude chat window and preload splash (#246 Hub L1), and the
       # script that inlines shared parts into the private page sources. The Windows suite runs
       # tests/test_xb_dash_top.py (Node plus headless Chrome on the runner image, fake data) and
       # tests/test_dashboard_embed.py (temp folders only). Exact entries, not globs.
