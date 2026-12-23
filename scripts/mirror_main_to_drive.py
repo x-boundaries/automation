@@ -21,10 +21,14 @@ What it does, in order:
    run ``running`` in the target, then syncs staging into the target: adds and replaces changed
    files, deletes files that are no longer in ``main`` (re-checking the marker and folder
    identity before every delete), removes links without following them, never deletes the
-   marker, and never touches anything outside the target. Internal temp files are always created
-   new, never written through an existing file or link.
+   marker, and never touches anything outside the target. Every file in the target is written in
+   place with the exporters' Drive-safe writer and read back by sha256: Drive for desktop keeps
+   each file a rename replaces as a stray copy, so nothing is renamed into the target and no temp
+   file is made there. A link found where a file belongs is removed, never written through.
 6. Writes ``last_run_status.json`` (log folder, and the target when the target was updated or a
-   run failed after the guard passed), then ``_MIRROR_INFO.txt`` last.
+   run failed after the guard passed), then ``_MIRROR_INFO.txt`` last. Without a complete info
+   file the copy counts as unfinished: the next run compares every file by its bytes and writes
+   the ones that differ.
 
 A run marks the log status ``running`` as soon as it holds the lock, so a run that was killed
 (time limit, restart) stays visible: the next run reports the left-over lock, and ``--status``
@@ -38,7 +42,8 @@ refused; 4 fetch failed; 5 export failed; 6 sync failed; 7 another run holds the
 ``--status``: 0 when the last run finished well (or a run is going now), 1 otherwise, 2 settings
 invalid.
 
-Python standard library only. Requires ``git`` on PATH.
+Python standard library and ``autocount_stock_balance_hourly.py`` next to this file (the writer).
+Requires ``git`` on PATH.
 """
 
 from __future__ import annotations
@@ -48,7 +53,6 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import stat
 import subprocess
 import sys
@@ -57,6 +61,12 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import autocount_stock_balance_hourly as stock  # noqa: E402 - the exporters' Drive-safe writer
 
 DEFAULT_REPO_URL = "https://github.com/x-boundaries/automation.git"
 # The only accepted sources (compared lower-case): this public repository over https.
@@ -75,6 +85,7 @@ STATUS_NAME = "last_run_status.json"
 RESERVED_ROOT_NAMES = (MARKER_NAME, INFO_NAME, STATUS_NAME)
 LOG_NAME = "mirror_main_to_drive.log"
 STATUS_SCHEMA = "xb_mirror_main_to_drive_status/v1"
+INFO_LAST_LINE = "\nbranch: " + ALLOWED_BRANCH + "\n"
 INFO_NOTICE = "Read-only copy of GitHub main. Do not edit here: changes are overwritten."
 
 CACHE_REPO_NAME = "repo.git"
@@ -84,12 +95,13 @@ LOCK_NAME = "mirror.lock"
 LOCK_STALE_SECONDS = 2 * 60 * 60  # the scheduled task is capped at 30 minutes
 RUN_CAP_SECONDS = 35 * 60  # a lock older than this outlived the task's 30-minute limit
 # Google Drive for desktop root folders (compared case-folded). A target with one of these names,
-# or directly inside "Shared drives" / "Other computers", is refused. English names only.
-DRIVE_ROOT_FOLDER_NAMES = {"my drive", "shared drives", "other computers"}
-DRIVE_CONTAINER_NAMES = {"shared drives", "other computers"}
+# or directly inside one of the container folders, is refused. English names only. Folders shared
+# through a Drive shortcut appear under ".shortcut-targets-by-id", one folder per shared folder id.
+DRIVE_ROOT_FOLDER_NAMES = {"my drive", "shared drives", "other computers", ".shortcut-targets-by-id"}
+DRIVE_CONTAINER_NAMES = {"shared drives", "other computers", ".shortcut-targets-by-id"}
 STAGING_SUFFIX = ".mirror-staging"
 STAGING_MARKER_NAME = ".xb-mirror-staging"
-TEMP_SUFFIX = ".xbmirror-tmp"
+TEMP_SUFFIX = ".xbmirror-tmp"  # local files only (cache and log folders), never in the target
 
 SGT = timezone(timedelta(hours=8))
 IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003  # Windows directory junction
@@ -231,22 +243,39 @@ def open_exclusive_temp(path: str):
 
 
 def write_text_atomic(path, text: str) -> None:
+    """Local files only (cache and log folders): a rename in a Drive folder leaves a stray copy."""
     tmp = os.fspath(path) + TEMP_SUFFIX
     with open_exclusive_temp(tmp) as handle:
         handle.write(text.encode("utf-8"))
     os.replace(tmp, path)
 
 
-def copy_file_into(source: str, destination: str) -> None:
-    """Copy via a fresh temp file next to ``destination``, then rename over it."""
-    temporary = destination + TEMP_SUFFIX
-    with open(source, "rb") as src, open_exclusive_temp(temporary) as out:
-        shutil.copyfileobj(src, out, 1024 * 1024)
-    st = lstat_or_none(destination)
-    if (st is not None and stat.S_ISREG(st.st_mode) and not is_link_stat(st)
-            and not st.st_mode & stat.S_IWRITE and st.st_nlink <= 1):
-        os.chmod(destination, stat.S_IWRITE)  # a read-only mirrored file must not block updates
-    os.replace(temporary, destination)
+def write_in_place(path: str, data: bytes) -> None:
+    """Write a file in the target with the exporters' writer, then read it back by sha256.
+
+    The existing file is written again (the same Drive file), never renamed over. A link at that
+    name is removed first, so the file behind it is never changed. Raises OSError, or
+    ``stock.VerifyError`` (an OSError) when the file does not read back.
+    """
+    st = lstat_or_none(path)
+    if st is not None:
+        if is_link_stat(st):
+            remove_link(path)
+        elif stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
+            os.unlink(path)  # a hard link loses only this name; the other file is untouched
+        elif stat.S_ISREG(st.st_mode) and not st.st_mode & stat.S_IWRITE:
+            os.chmod(path, stat.S_IWRITE)  # a read-only mirrored file must not block updates
+    stock._overwrite_with_retry(path, data)
+    if stock.file_sha256(path) != hashlib.sha256(data).hexdigest():
+        raise stock.VerifyError("file did not read back")
+
+
+def copy_file_into(source: str, destination: str, digest: str) -> None:
+    """Copy one exported file, whose sha256 is ``digest``, into the target."""
+    data = Path(source).read_bytes()
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise stock.VerifyError("staged file changed since the export")
+    write_in_place(destination, data)
 
 
 def remove_link(path: str) -> None:
@@ -664,6 +693,8 @@ def export_commit(settings: dict, sha: str) -> tuple[dict, set, int]:
                         size += len(chunk)
                         out.write(chunk)
                 files[rel] = (digest.hexdigest(), size)
+        while proc.stdout.read(1024 * 1024):
+            pass  # padding after the end mark: closing the pipe before it makes git fail
     except MirrorError:
         proc.kill()
         raise
@@ -763,6 +794,8 @@ def sync_into_target(settings: dict, files: dict, folders: set, confirm) -> dict
     staging = settings["staging_dir"]
     counts = {"files_written": 0, "files_unchanged": 0, "entries_deleted": 0}
     manifest = load_manifest(settings)
+    if read_info_commit(target) is None:
+        manifest = {}  # the last copy did not finish: check every file by its bytes
     info = os.path.join(target, INFO_NAME)
     confirm()
     if lstat_or_none(info) is not None:
@@ -778,18 +811,16 @@ def sync_into_target(settings: dict, files: dict, folders: set, confirm) -> dict
         if not is_within(destination, target):
             raise MirrorError("SYNC_FAILED", "write_outside_target")
         st = lstat_or_none(destination)
-        previous = manifest.get(rel)
         if (st is not None and stat.S_ISREG(st.st_mode) and not is_link_stat(st)
-                and isinstance(previous, list) and len(previous) == 3
-                and previous[0] == digest and previous[1] == size == st.st_size
-                and previous[2] == st.st_mtime_ns):
+                and st.st_size == size
+                and (manifest.get(rel) == [digest, size, st.st_mtime_ns]
+                     or stock.file_sha256(destination) == digest)):
             counts["files_unchanged"] += 1
-            new_manifest[rel] = previous
-            continue
-        copy_file_into(os.path.join(staging, *rel.split("/")), destination)
-        written = os.lstat(destination)
-        new_manifest[rel] = [digest, size, written.st_mtime_ns]
-        counts["files_written"] += 1
+        else:
+            copy_file_into(os.path.join(staging, *rel.split("/")), destination, digest)
+            st = os.lstat(destination)
+            counts["files_written"] += 1
+        new_manifest[rel] = [digest, size, st.st_mtime_ns]
     save_manifest(settings, new_manifest)
     return counts
 
@@ -798,14 +829,20 @@ def sync_into_target(settings: dict, files: dict, folders: set, confirm) -> dict
 
 
 def read_info_commit(target: str):
+    """The commit of the last finished copy, or None.
+
+    A file cut off before its last line (a run stopped while writing it) does not count.
+    """
     try:
-        with open(os.path.join(target, INFO_NAME), "r", encoding="utf-8") as handle:
-            for line in handle:
-                if line.startswith("commit: "):
-                    value = line[len("commit: "):].strip()
-                    return value if SHA_RE.match(value) else None
+        text = Path(target, INFO_NAME).read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
         return None
+    if not text.endswith(INFO_LAST_LINE):
+        return None
+    for line in text.splitlines():
+        if line.startswith("commit: "):
+            value = line[len("commit: "):].strip()
+            return value if SHA_RE.match(value) else None
     return None
 
 
@@ -852,11 +889,25 @@ def build_running(sha=None, commit_date=None) -> dict:
     return record
 
 
-def write_status(folder, record: dict) -> bool:
-    if not folder:
+def status_text(record: dict) -> str:
+    return json.dumps(record, indent=2) + "\n"
+
+
+def write_status(log_dir, record: dict) -> bool:
+    """The status file in the local log folder (the one the daily health check reads)."""
+    if not log_dir:
         return False
     try:
-        write_text_atomic(Path(folder, STATUS_NAME), json.dumps(record, indent=2) + "\n")
+        write_text_atomic(Path(log_dir, STATUS_NAME), status_text(record))
+        return True
+    except OSError:
+        return False
+
+
+def write_target_status(target: str, record: dict) -> bool:
+    """The status file in the Drive folder."""
+    try:
+        write_in_place(os.path.join(target, STATUS_NAME), status_text(record).encode("utf-8"))
         return True
     except OSError:
         return False
@@ -875,7 +926,8 @@ def append_log(log_dir, record: dict) -> None:
         pass
 
 
-def write_info(target: str, settings: dict, sha: str, commit_date: str) -> None:
+def write_info(target: str, settings: dict, sha: str, commit_date: str, confirm) -> None:
+    """Written last. A file that did not read back is removed, so the copy reads as unfinished."""
     text = "\n".join([
         INFO_NOTICE,
         "",
@@ -883,10 +935,14 @@ def write_info(target: str, settings: dict, sha: str, commit_date: str) -> None:
         "commit_date: " + commit_date,
         "copied_at: " + now_sgt(),
         "source: " + settings["repo_url"],
-        "branch: " + settings["branch"],
-        "",
-    ])
-    write_text_atomic(Path(target, INFO_NAME), text)
+    ]) + INFO_LAST_LINE
+    path = os.path.join(target, INFO_NAME)
+    try:
+        write_in_place(path, text.encode("utf-8"))
+    except OSError:
+        confirm()
+        remove_tree(path, target)
+        raise
 
 
 # --------------------------------------------------------------------------- lock
@@ -967,7 +1023,7 @@ def run(config_path: str) -> dict:
         if read_info_commit(target) == sha:
             record = build_status("no_change", None, "main_unchanged", sha, commit_date, extra)
             if not target_status_is_ok(target):
-                write_status(target, record)  # clear a stale failure, otherwise untouched
+                write_target_status(target, record)  # clear a stale failure, otherwise untouched
             write_status(log_dir, record)
             append_log(log_dir, record)
             return record
@@ -976,22 +1032,26 @@ def run(config_path: str) -> dict:
         # export can take minutes, and the marker may have been removed (or Drive switched).
         if guard_target(settings) != identity:
             raise MirrorError("TARGET_GUARD", "target_changed")
+        confirm = make_confirm(target, identity)
         try:
             save_adopted(settings)
-            write_status(target, build_running(sha, commit_date))
-            counts = sync_into_target(settings, files, folders, make_confirm(target, identity))
+            if not write_target_status(target, build_running(sha, commit_date)):
+                raise MirrorError("SYNC_FAILED", "status_write_failed")
+            counts = sync_into_target(settings, files, folders, confirm)
         except MirrorError:
             raise
+        except stock.VerifyError:
+            raise MirrorError("SYNC_FAILED", "readback_mismatch") from None
         except OSError:
             raise MirrorError("SYNC_FAILED", "copy_failed") from None
         counts["files_total"] = len(files)
         counts["links_skipped"] = links_skipped
         counts.update(extra)
         record = build_status("ok", None, "mirror_updated", sha, commit_date, counts)
-        if not write_status(target, record):
+        if not write_target_status(target, record):
             raise MirrorError("SYNC_FAILED", "status_write_failed")
         try:
-            write_info(target, settings, sha, commit_date)
+            write_info(target, settings, sha, commit_date, confirm)
         except OSError:
             raise MirrorError("SYNC_FAILED", "info_write_failed") from None
         try:
@@ -1011,7 +1071,7 @@ def run(config_path: str) -> dict:
         release_lock(lock)
     # A refused guard (including a marker removed mid-run) writes nothing more to the target.
     if target_ours and record["failure_class"] not in ("LOCKED", "TARGET_GUARD"):
-        write_status(settings["target_dir"], record)
+        write_target_status(settings["target_dir"], record)
     if log_dir is None:
         log_dir = reporting_log_dir(config_path, settings)
     write_status(log_dir, record)

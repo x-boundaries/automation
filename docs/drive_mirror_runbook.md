@@ -1,6 +1,6 @@
 # Drive mirror of `main` (weekly, read-only)
 
-Issue: #273 (parent #117).
+Issues: #273 (parent #117); #538 row 9 (in-place writing, move to the shared drive).
 
 ## What it does
 
@@ -21,8 +21,16 @@ read the current automation work.
   `.xb-mirror-target`, and it never deletes anything outside that folder (or the marker itself).
   It checks the marker again just before copying and before every delete. The very first run
   only starts in an empty folder (just the marker). It refuses Drive's own top folders
-  (`My Drive`, `Shared drives` and each shared drive, `Other computers`), drive roots, user
+  (`My Drive`, `Shared drives` and each shared drive, `Other computers`, and
+  `.shortcut-targets-by-id` with each id folder in it), drive roots, user
   profile folders and network (`\\server\...`) paths, also when reached through a link.
+- **Written in place, then read back.** Each file is written into the existing Drive file and its
+  sha256 is read back. Nothing is renamed into the Drive folder and no temp file is made there,
+  because Drive for desktop keeps every file a rename replaces as a stray copy. The writer is the
+  AutoCount exporters' own (`scripts/autocount_stock_balance_hourly.py`).
+- **A copy that stopped half way is never shown as finished.** `_MIRROR_INFO.txt` is removed
+  before the copy starts and written last. When it is missing or cut off, the next run compares
+  every file by its bytes and writes the ones that differ.
 - **Nothing changes when `main` has not moved.** If the Drive copy already shows the newest
   commit, the run ends without touching the Drive folder.
 - **No AI.** It is a plain Python script run by Windows Task Scheduler. It uses no Claude usage.
@@ -66,10 +74,16 @@ three. Keys starting with `_` are treated as comments.
    or a shared drive's top folder: those are refused. Use a new folder: everything inside it
    that is not in `main` is deleted, so the first run refuses a folder that holds anything but
    the marker (`reason` `first_run_target_not_empty`).
+   A folder in a shared drive that is reached through a Drive shortcut also works. On Windows its
+   path looks like `G:\.shortcut-targets-by-id\<folder id>\<shared folder>\<subfolder>\automation`.
+   That path stops working if the shortcut is deleted or the shared folder is renamed; the run
+   then refuses with `target_missing` and changes nothing.
 3. Inside that folder, create an empty file named exactly `.xb-mirror-target`. This is the
    marker that tells the script the folder is its own. In PowerShell:
    `New-Item -ItemType File -Path "G:\My Drive\<your folder>\.xb-mirror-target"`
-4. Share the Drive folder with staff as **Viewer** only, never Editor. Anything staff save,
+4. Share the Drive folder with staff as **Viewer** only, never Editor. (Inside a shared drive,
+   access comes from the shared drive or the folder above, so some people may be able to edit; the
+   next lines matter even more there.) Anything staff save,
    edit or add inside it is deleted on the next update, and their own files must never live
    there. Do not put Drive shortcuts inside it either: how shortcuts appear on Windows has not
    been checked yet, and if they show as plain folders their contents would be deleted.
@@ -95,14 +109,59 @@ three. Keys starting with `_` are treated as comments.
    the next logon.
 
 A manual run (step 6) can be done any time, for example after a big merge. It is safe to repeat.
-To force a full re-copy even though `main` has not moved, delete `_MIRROR_INFO.txt` in the Drive
-folder, then do a manual run.
+To check the whole copy even though `main` has not moved, delete `_MIRROR_INFO.txt` in the Drive
+folder, then do a manual run: it compares every file by its bytes and rewrites only the ones that
+differ (`files_written` in the status says how many).
+
+## Moving the copy to another Drive folder (#538 row 9)
+
+For example from `G:\My Drive\<old folder>` to a folder in the shared drive. Needs the owner's OK,
+because it writes to Drive and changes live settings. Do it on a day other than Sunday, with no
+run going. The scheduled task, `cache_dir` and `log_dir` stay as they are, so the daily health
+check needs no change.
+
+**Undo (know this first):**
+
+- **Before step 7:** put the dated settings copy from step 3 back, then do one manual run. The old
+  folder was not touched. The run answers `no_change`, or updates it if `main` has moved.
+- **After step 7:** first restore the old folder from the Drive bin (possible for 30 days) and wait
+  until its files, including `.xb-mirror-target`, are back on the PC. Then do the same.
+- The new folder can stay. Nothing writes to it once `target_dir` points elsewhere.
+
+**Steps:**
+
+1. Find the clone the task runs from: Task Scheduler, `XB Drive Mirror of main (weekly)`, Actions,
+   "Start in". Work in that folder. Update it with `git pull --ff-only`, and check that
+   `scripts\mirror_main_to_drive.py` contains `write_in_place`. An older version would rename
+   files into the shared drive.
+2. Make the new folder and its marker, and nothing else in it:
+   `New-Item -ItemType Directory -Path "G:\.shortcut-targets-by-id\<folder id>\<shared folder>\<subfolder>\automation"`
+   `New-Item -ItemType File -Path "G:\.shortcut-targets-by-id\<folder id>\<shared folder>\<subfolder>\automation\.xb-mirror-target"`
+3. Copy `config\mirror_main_to_drive.local.json` to a dated name beside it that ends in
+   `.local.json`, for example `mirror_main_to_drive.before-move-20260101.local.json`.
+   `git status` must not list the copy.
+4. In `config\mirror_main_to_drive.local.json`, change only `target_dir` to the new folder. Each
+   backslash is written twice in this file. Read the file back.
+5. Do one manual run (Setup, step 6). Expect exit 0, `status=ok` and `reason=mirror_updated`.
+   The time limit of the scheduled task does not apply to a manual run.
+6. Read back:
+   - `--status` says `verdict: OK`, and `drive_info_file` shows the newest commit on GitHub `main`.
+   - In `log_dir\last_run_status.json`, `files_written` equals `files_total`.
+   - Wait until Drive has finished syncing. Delete `_MIRROR_INFO.txt` in the new folder and do a
+     second manual run. If `main` has not moved, `files_written` is 0 and `files_unchanged` equals
+     `files_total`: every file was read again and is right.
+   - On the Drive website, the new folder shows the files, and the top level of My Drive has no
+     new stray files.
+   - If any of these fails, stop and use the undo.
+7. Only then move the old folder to the Drive bin. Do not empty the bin.
+8. After the next Sunday run, check that `--status` still says `verdict: OK` and that the daily
+   health check shows Drive mirror as OK.
 
 ## Reading the status
 
 - **In Drive:** `_MIRROR_INFO.txt` says which commit the copy is, its commit date, when it was
-  copied (+08:00), and the source address. If it is missing, a copy was interrupted and the
-  next run redoes it.
+  copied (+08:00), and the source address. If it is missing or cut off, a copy was interrupted
+  and the next run redoes it.
 - **On the PC:** `log_dir\last_run_status.json` is rewritten on every run, and one line per run
   is added to `log_dir\mirror_main_to_drive.log`. The Drive folder also gets
   `last_run_status.json` when the copy was updated or a run failed after the folder check
@@ -127,7 +186,7 @@ folder, then do a manual run.
 | `failed` | 3 | `TARGET_GUARD` | Check the Drive folder: Drive signed in, marker present, right folder (`reason` says why). `first_run_target_not_empty`: empty the folder (or pick a new one) before the first run. `marker_missing` or `target_changed` during a run: the run stopped before deleting anything more. |
 | `failed` | 4 | `FETCH_FAILED` | Usually no internet or GitHub down. The next run retries. |
 | `failed` | 5 | `EXPORT_FAILED` | Ask a developer; the Drive copy was not changed. |
-| `failed` | 6 | `SYNC_FAILED` | The copy stopped part way (for example Drive was full or offline). The next run redoes it. |
+| `failed` | 6 | `SYNC_FAILED` | The copy stopped part way (for example Drive was full or offline). The next run redoes it. `reason` `readback_mismatch`: a file did not read back as written. `status_write_failed`: the status file in the Drive folder could not be written; if that happened before the copy started, the last finished copy is still whole. |
 | `failed` | 7 | `LOCKED` | This run changed nothing. `reason` `lock_held`: another run started less than 35 minutes ago and may still be going; wait. `reason` `previous_run_unfinished`: an earlier run was stopped part way (for example by a restart) and left its lock; the Drive copy may be incomplete. The first run more than 2 hours after that takes over the lock and redoes the copy. To redo it sooner, check no run is going (`--status`), delete `cache_dir\mirror.lock`, then do a manual run. |
 | `failed` | 1 | `UNEXPECTED` | Ask a developer. |
 
