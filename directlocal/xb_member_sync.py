@@ -1013,22 +1013,17 @@ def _decide_by_time(exact: list[Ac2Member], window: timedelta, signed_up: dateti
     return Decision("SKIP", "memberno_exists_outside_window", exact[0].member_no)
 
 
-def plus_form(phone_digits: str) -> str:
-    """#268 row 56: the same number as a MemberNo typed with a ``+``."""
-
-    return "+" + phone_digits
-
-
 def phone_member_rows(rows: Iterable[Ac2Member], phone_digits: str) -> list[Ac2Member]:
     """The records whose MemberNo is exactly this phone: by one of its number
-    forms (round 7c), else (#268 row 56) typed with a ``+`` in front. The
-    ``+`` form counts only when no record has a number form, so a pair
-    decided by a number form is decided as before."""
+    forms (round 7c), else (#268 row 56) typed with a ``+`` in front, with or
+    without spaces, dashes, dots or brackets: the number it holds is compared,
+    not the text. A ``+`` MemberNo counts only when no record has a number
+    form, so a pair decided by a number form is decided as before."""
 
     found = list(rows)
     forms = member_no_forms(phone_digits)
     return ([r for r in found if member_no_key(r.member_no) in forms]
-            or [r for r in found if member_no_key(r.member_no) == plus_form(phone_digits)])
+            or [r for r in found if _plus_member_no(r) == phone_digits])
 
 
 def decide_shopify_to_ac2(customer: ShopifyCustomer, phone_digits: str | None, candidates: Iterable[Ac2Member], window: timedelta = timedelta(days=1),
@@ -3967,9 +3962,7 @@ class SyncEngine:
         digits, phone_status = phone_member_no(customer.phone)
         if phone_status == "invalid":
             self.summary.count("shopify_phone_invalid_treated_as_absent", ref)
-        # #268 row 56: also the MemberNo typed with a "+" (the bridge compares
-        # a phone with digits only, so a foreign one is not found by it).
-        candidates = self.ac2.lookup(digits, [plus_form(digits)]) if digits is not None else []
+        candidates = self.ac2.lookup(digits, []) if digits is not None else []
         decision = decide_shopify_to_ac2(customer, digits, candidates, timedelta(minutes=self.config.memberno_link_window_minutes), signed_up=instant)
         if decision.action == "SKIP" and decision.code == "memberno_exists_outside_window" and self._made_by_xt(gid, decision.member_no):
             # XT till status slice S4: the phone MemberNo is a record the XT
@@ -4749,10 +4742,11 @@ def _foreign_member_no(member: Ac2Member) -> str | None:
 
 def _plus_member_no(member: Ac2Member) -> str | None:
     """#268 row 43: the number a ``+`` MemberNo holds, whatever MobilePhone
-    says. Only for "does another member hold this phone?", so it also reads
-    the shapes the import never sends (spaces, 8 digits)."""
+    says. Only for "is this member's number that phone?", so it also reads
+    the shapes the import never sends (spaces, brackets, also around the
+    ``+``, 8 digits)."""
 
-    number = member.member_no.strip()
+    number = _PHONE_SEPARATORS_RE.sub("", member.member_no)
     return phone_member_no(number)[0] if number.startswith("+") else None
 
 
@@ -6320,7 +6314,7 @@ def link_pair(ledger: SyncLedger, config: SyncConfig, *, shopify: Any, ac2: Any,
     digits, _ = phone_member_no(customer.phone)
     if digits is None:
         raise dl.DirectLocalError("link_pair_phone_missing")
-    exact = list({member_no_key(r.member_no): r for r in phone_member_rows(ac2.lookup(digits, [plus_form(digits)]), digits)}.values())
+    exact = list({member_no_key(r.member_no): r for r in phone_member_rows(ac2.lookup(digits, []), digits)}.values())
     if not exact:
         raise dl.DirectLocalError("link_pair_phone_not_member_no")
     if len(exact) > 1:
@@ -6494,6 +6488,22 @@ def _emit_now(value: Mapping[str, Any]) -> None:
     sys.stdout.flush()
 
 
+def sitting_creates(root: Path, since: str) -> int:
+    """The customers an import sitting made: the ledger's Shopify creates from ``since`` on, also
+    of a call that never gave its answer (the same creates as the report's undo list)."""
+
+    try:
+        conn = sqlite3.connect((Path(root) / LEDGER_FILE).resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
+        try:
+            return conn.execute(
+                "SELECT COUNT(*) FROM writes WHERE direction = 'ac2_to_shopify' AND created_at >= ? AND ((state = 'DONE' AND code = 'created') "
+                "OR (state = 'RESOLVED' AND code = 'uncertain_write_found'))", (since,)).fetchone()[0]
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        raise dl.DirectLocalError("sync_ledger_unreadable") from None
+
+
 def import_sitting_command(config: SyncConfig, command: str, *, apply: bool, max_creates: int, total: int | None, minutes: int, check_minutes: int) -> int:
     """``import-sitting``, ``import-sitting-status`` and ``import-sitting-end``."""
 
@@ -6511,7 +6521,14 @@ def import_sitting_command(config: SyncConfig, command: str, *, apply: bool, max
     dl.verify_private_state(root)
     if command == "import-sitting-status":
         core = None if config.member_core_state_root is None else dl.validate_state_root(config.member_core_state_root)
-        _emit({**sitting.sitting_status(root), "import_stop_file": import_stop_requested(root),
+        status = sitting.sitting_status(root)
+        record = status["sitting"]
+        if record is not None and record["mode"] == "apply" and record["held_from"] is not None and record["phase"] != sitting.PHASE_ENDED:
+            try:  # a crash in a call left the number behind
+                record["created"] = sitting_creates(root, record["held_from"])
+            except dl.DirectLocalError:
+                record["created"] = None  # unknown; the hold must still be shown
+        _emit({**status, "import_stop_file": import_stop_requested(root),
                "member_core_stop_file": None if core is None else (core / STOP_FILE).exists()})
         return 0
     if command == "import-sitting-end":
@@ -6538,6 +6555,7 @@ def import_sitting_command(config: SyncConfig, command: str, *, apply: bool, max
     return sitting.ImportSitting(
         root, tools, open_ledger=lambda: SyncLedger(root), run_call=run_call, emit=_emit_now,
         stop_requested=lambda: import_stop_requested(root), operator_stops=BF2_OPERATOR_STOPS,
+        count_created=lambda since: sitting_creates(root, since),
     ).run(mode="apply" if apply else "dry_run", minutes=minutes, check_minutes=check_minutes, total=total)
 
 

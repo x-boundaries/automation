@@ -243,7 +243,9 @@ class FakeAc2:
         for m in self.members:
             key = sync.member_no_key(m.member_no)
             mobile = "".join(ch for ch in (m.mobile_phone or "") if ch.isdigit())
-            if (phone_digits and (key in {phone_digits, local_digits} or mobile in {phone_digits, local_digits})) or (local_digits and local_digits in m.member_no) or key in keys:
+            typed = "".join(ch for ch in m.member_no if ch not in " -+().")  # the bridge's REPLACE list
+            if (phone_digits and (key in {phone_digits, local_digits} or mobile in {phone_digits, local_digits} or typed == phone_digits)) or (
+                    local_digits and local_digits in m.member_no) or key in keys:
                 found.append(m)
         return found
 
@@ -2541,6 +2543,43 @@ class PlusMemberNoSignUpTests(SyncTestCase):
                             self.fresh()
                             self.sign_up(typed, plus(digits), first=first, last=last, staff=staff)
                             self.assertEqual((self.ac2.creates, len(self.ac2.members)), ([], 1))
+
+    @staticmethod
+    def typed_with_gaps(digits: str) -> tuple[str, ...]:
+        code, rest = digits[:2], digits[2:]
+        return (f"+{code} {rest}", f"+{code}-{rest}", f"+{code} {rest[:4]} {rest[4:]}", f"+{code}-{rest[:4]}-{rest[4:]}",
+                f"+{code}.{rest[:4]}.{rest[4:]}", f"+({code}) {rest[:4]}-{rest[4:]}", f"(+{code}) {rest[:4]} {rest[4:]}", f"+ {code} ({rest})")
+
+    def test_no_second_member_when_the_plus_number_is_typed_with_gaps(self):
+        # PR 596 review M1: the reviewer's 32 cases (the first four shapes), and dots and brackets.
+        for digits in (sg(1), FOREIGN_DIGITS):
+            for typed in self.typed_with_gaps(digits):
+                for last in (None, "Tester"):
+                    for staff in (timedelta(minutes=5), timedelta(days=-400)):
+                        with self.subTest(shape=re.sub("[0-9]", "9", typed), full_name=last is not None, staff=staff):
+                            self.fresh()
+                            self.sign_up(typed, plus(digits), last=last, staff=staff)
+                            self.assertEqual((len(self.ac2.creates), len(self.ac2.members)), (0, 1))
+
+    def test_a_plus_number_typed_with_gaps_is_decided_as_one_without(self):
+        # The same link, or the same case for the owner, as for "+" and the digits alone.
+        for digits in (sg(1), FOREIGN_DIGITS):
+            for staff, last in ((timedelta(minutes=5), None), (timedelta(days=-400), None), (None, None), (timedelta(minutes=5), "Tester")):
+                answers = set()
+                for typed in (plus(digits), *self.typed_with_gaps(digits)):
+                    self.fresh()
+                    result = self.sign_up(typed, plus(digits), last=last, staff=staff)
+                    answers.add((tuple(self.links().values()) == (typed,), tuple(result["alerts"])))
+                with self.subTest(length=len(digits), staff=staff, full_name=last is not None):
+                    self.assertEqual(len(answers), 1, answers)
+
+    def test_a_number_that_only_looks_alike_when_tidied_is_another_person(self):
+        # The lookup finds these; the rule reads the number itself. No "+": as before, a new member.
+        for typed in ("60-12000000-1", "(60) 120 000 001"):
+            with self.subTest(shape=re.sub("[0-9]", "9", typed)):
+                self.fresh()
+                self.sign_up(typed, plus(FOREIGN_DIGITS), first="Bravo", last="Other")
+                self.assertEqual([number for number, _ in self.ac2.creates], [FOREIGN_DIGITS])
 
     def test_keyed_within_the_window_links_by_time_as_the_plain_number_does(self):
         for digits in (sg(1), FOREIGN_DIGITS):
@@ -11509,15 +11548,17 @@ class LinkPairTests(SyncTestCase):
 
     def test_a_member_number_typed_with_a_plus_is_linked_on_the_owners_word(self):
         # #268 row 56: the case the sign-up leaves for the owner can also be answered LINK.
-        for n, digits in ((21, sg(21)), (22, FOREIGN_DIGITS)):
-            with self.subTest(length=len(digits)):
+        other = FOREIGN_DIGITS[:-1] + "7"
+        for n, digits, typed in ((21, sg(21), plus(sg(21))), (22, FOREIGN_DIGITS, plus(FOREIGN_DIGITS)),
+                                 (23, sg(23), f"+65 {local(23)[:4]}-{local(23)[4:]}"), (24, other, f"+{other[:2]} {other[2:]}")):
+            with self.subTest(length=len(digits), gaps=typed != plus(digits)):
                 self.shopify.add(replace(customer(n, first="Ann", last=None, phone=plus(digits)), created_at=T0))
-                self.ac2.add(sync.Ac2Member(plus(digits), "ANN LEE", None, created_at=T0 - timedelta(days=40)))
+                self.ac2.add(sync.Ac2Member(typed, "ANN LEE", None, created_at=T0 - timedelta(days=40)))
                 self.run_sync("shopify_to_ac2")
-                refs = {"cref": self.ledger.ref("c", gid(n)), "mref": self.ledger.ref("m", plus(digits))}
+                refs = {"cref": self.ledger.ref("c", gid(n)), "mref": self.ledger.ref("m", typed)}
                 self.assertEqual(self.link(**refs)["result"], "would_link")
                 self.assertEqual(self.link(**refs, apply=True)["result"], "linked")
-                self.assertEqual(self.links()[gid(n)], plus(digits))
+                self.assertEqual(self.links()[gid(n)], typed)
 
     def test_dry_run_shows_the_pair_masked_and_writes_nothing(self):
         result = self.link()

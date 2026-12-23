@@ -26,7 +26,8 @@ root and checks the sitting's own lock, so a file left by a crash is shown as ``
 never as a hold.
 
 Only ``xb_directlocal`` is imported: the member sync's alert wrapper reads ``sitting_status`` too.
-Codes, counts and times only: never a name, phone, email or MemberNo.
+Codes, counts and times only: never a name, phone, email or MemberNo. The customers made are
+counted from the ledger, so the number is right also when a call never gave its answer.
 """
 
 from __future__ import annotations
@@ -135,8 +136,8 @@ def sitting_status(root: Path) -> dict[str, Any]:
     return {
         "status": "ok", "running": running, "holding": running and phase in (PHASE_CALLS, PHASE_CHECKS),
         "left_behind": not running and record is not None and phase != PHASE_ENDED,
-        "sitting": {key: record.get(key) for key in ("sitting_id", "mode", "phase", "started_at", "hold_until", "ended_at", "reason", "calls",
-                                                     "created")} if record is not None else None,
+        "sitting": {key: record.get(key) for key in ("sitting_id", "mode", "phase", "started_at", "held_from", "hold_until", "ended_at", "reason",
+                                                     "calls", "created")} if record is not None else None,
     }
 
 
@@ -161,11 +162,13 @@ def _arm_watchdog(seconds: float) -> threading.Timer:
 class ImportSitting:
     """One sitting. ``open_ledger`` opens the sync's ledger (and so takes the sync's lock);
     ``run_call(ledger, remaining, stop_reason)`` runs one import call and returns its result
-    (``remaining``: customers this sitting may still create, None for no limit)."""
+    (``remaining``: customers this sitting may still create, None for no limit).
+    ``count_created(since)`` counts the customers in the ledger made from that time on."""
 
     def __init__(self, root: Path, tools: Sequence[HeldTool], *, open_ledger: Callable[[], Any],
                  run_call: Callable[[Any, int | None, Callable[[], str | None]], Mapping[str, Any]], emit: Callable[[Mapping[str, Any]], None],
-                 stop_requested: Callable[[], bool], operator_stops: Sequence[str], clock: Callable[[], datetime] = dl.utc_now,
+                 stop_requested: Callable[[], bool], operator_stops: Sequence[str], count_created: Callable[[str], int],
+                 clock: Callable[[], datetime] = dl.utc_now,
                  monotonic: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep,
                  arm_watchdog: Callable[[float], Any] = _arm_watchdog):
         self.root = Path(root)
@@ -175,6 +178,7 @@ class ImportSitting:
         self.emit = emit
         self.stop_requested = stop_requested
         self.operator_stops = frozenset(operator_stops)
+        self.count_created = count_created
         self.clock = clock
         self.monotonic = monotonic
         self.sleep = sleep
@@ -208,7 +212,8 @@ class ImportSitting:
         own = self._take(lambda: dl._OwnerLock(self.root / SITTING_LOCK_FILE), "import_sitting_already_running", now + 3 * POLL_SECONDS)
         self._releases.append(own.release)
         self.record = {"schema": SITTING_SCHEMA, "sitting_id": f"sitting-{uuid.uuid4().hex}", "mode": mode, "phase": PHASE_WAITING,
-                       "started_at": self._stamp(), "hold_until": None, "ended_at": None, "reason": None, "calls": 0, "created": 0}
+                       "started_at": self._stamp(), "held_from": None, "hold_until": None, "ended_at": None, "reason": None,
+                       "calls": 0, "created": 0}
         self._write_record()
         wait_until = now + WAIT_MINUTES * 60
         for tool in self.tools:
@@ -216,6 +221,7 @@ class ImportSitting:
         ledger = self._take(self.open_ledger, "import_sitting_member_sync_busy", wait_until)
         self._releases.append(ledger.close)
         self._calls_until = self.monotonic() + minutes * 60
+        self.record["held_from"] = self._stamp()
         self._phase(PHASE_CALLS, minutes + (check_minutes if mode == "apply" else 0))
         return ledger
 
@@ -272,6 +278,13 @@ class ImportSitting:
 
     # -- the sitting ------------------------------------------------------------
 
+    def _count(self) -> int:
+        """The customers this sitting has made: nothing else makes one while it holds the sync."""
+
+        self.record["created"] = None  # unknown, never 0, if the ledger cannot be read
+        self.record["created"] = self.count_created(self.record["held_from"]) if self.record["mode"] == "apply" else 0
+        return self.record["created"]
+
     def _calls(self, ledger: Any, total: int | None) -> tuple[str, int]:
         """The calls, until one has nothing to follow it: (why they ended, exit code)."""
 
@@ -282,15 +295,16 @@ class ImportSitting:
             remaining = None if total is None else total - self.record["created"]
             if remaining is not None and remaining <= 0:
                 return "sitting_total_reached", 0
+            before = self.record["created"]
             try:
                 result = self.run_call(ledger, remaining, self._stop_reason)
+                self.emit(result)
+                self.record["calls"] += 1
+                created = self._count() - before
             except dl.DirectLocalError as exc:
                 self.emit({"status": "refused", "code": exc.code})
+                self._try_count()
                 return exc.code, EXIT_REFUSED
-            self.emit(result)
-            created = int(result["counts"].get("bf2_created", 0))
-            self.record["calls"] += 1
-            self.record["created"] += created
             self._write_record()
             stopped = result["stopped"]
             if stopped in self.operator_stops:
@@ -299,6 +313,12 @@ class ImportSitting:
                 return "complete", 0
             if stopped not in NEXT_CALL_CODES or (stopped == "backfill_max_reached" and created == 0):
                 return stopped or "call_not_complete", 0
+
+    def _try_count(self) -> None:
+        try:
+            self._count()
+        except dl.DirectLocalError:
+            pass  # shown as unknown
 
     def _wait_for_checks(self, minutes: int) -> str:
         until = self.monotonic() + minutes * 60
@@ -320,7 +340,7 @@ class ImportSitting:
             ledger = self._hold(mode=mode, minutes=minutes, check_minutes=check_minutes)
             held = True
             reason, code = self._calls(ledger, total)
-            if mode == "apply" and (self.record["created"] or code):
+            if mode == "apply" and (self.record["created"] != 0 or code):
                 self.record["reason"] = reason
                 reason = self._wait_for_checks(check_minutes)
             return code
@@ -333,6 +353,8 @@ class ImportSitting:
 
     def _end(self, reason: str, held: bool) -> None:
         try:
+            if held:
+                self._try_count()  # a call that an error or Ctrl+C cut off gave no answer
             if self.record:
                 self.record.update(phase=PHASE_ENDED, reason=reason, hold_until=None, ended_at=self._stamp())
                 self._write_record()

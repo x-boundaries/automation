@@ -170,7 +170,7 @@ instead; after it, every create also raises `created_after_wait`.
 | Round 7: that MemberNo exists, outside the window | No link, no create (pending `SKIPPED`); alert with the MemberNo masked to its last 3 characters | `memberno_exists_outside_window` |
 | XT till status slice S4 (only with `xt_state_root`): that MemberNo exists outside the window, and the XT till status tool created exactly that record for exactly this Shopify customer (its ledger, read only) | Link, no create, no alert. AutoCount -> Shopify applies the same rule when it finds the traveller's customer by phone (the record is out of scope while it is on the traveller type; the daily out-of-scope recheck decides it once it is `GUEST`) | `xt_created_record` |
 | Round 7: that MemberNo exists, but a time is missing or unreadable | No link, no create (pending `SKIPPED`); alert | `created_time_missing` |
-| A MemberNo is the phone typed with a `+` in front (`+65` or a foreign number), no MemberNo has a number form above, and the name rule below does not match | Never a second member: decided by time exactly as the four rows above (link inside the window, else no link, no create and the alert). With a matching name it links whatever the time, as before. Only `+` and the digits: a `+` number typed with spaces or dashes is not found | the codes of the rows above |
+| A MemberNo is the phone typed with a `+` in front (`+65` or a foreign number), with or without spaces, dashes, dots or brackets; no MemberNo has a number form above, and the name rule below does not link it | Never a second member: decided by time exactly as the four rows above (link inside the window, else no link, no create and the alert). The number is compared, not the way it is typed. The name rule finds only a Singapore number whose 8 digits stand together, as before | the codes of the rows above |
 | No MemberNo is the phone, but the phone is in AC2 otherwise (MobilePhone normalises to it, or the 8 digits are embedded in a longer MemberNo) and the name rule below matches | Link, no create | `phone_and_name_match` |
 | Several such records match the name | Skip (never guessed, never merged) | `phone_on_multiple_records` |
 | Phone matches that way, the name rule does not match (people sharing a phone) | Create with `<phone digits><FIRST+LAST letters A-Z>` truncated to 20 characters | `shared_phone_name_fallback` |
@@ -607,7 +607,9 @@ example) is `membership.birthday_month` / `single_line_text_field` (13 Nov
   `changelog_max_id`), the `sync-changelog` template (only `TOP (1-1000)` and
   the checked `[column]` vary) or the `sync-lookup` template (only the
   condition list varies: phone block, Singapore block, up to 20 MemberNo
-  conditions, at most 25 parameters; round 7, Owner-approved: the template
+  conditions, at most 26 parameters; the phone block also compares MemberNo
+  with spaces, dashes, dots, brackets and `+` taken out, as it does
+  MobilePhone; round 7, Owner-approved: the template
   also reads `CONVERT(varchar(23), CreatedTime, 126) AS created_time`, the
   one change to the book guard, so the lookup without it is refused), with exactly one parameter per `?`
   (`vendor_query_not_allowlisted` otherwise). Python builds no AutoCount SQL
@@ -1058,7 +1060,7 @@ Refusals, each with its own code (exit 2):
 | `link_pair_customer_unknown` | no sign-up in this ledger, its cases or the member's phone search has this ref |
 | `link_pair_customer_not_found` | Shopify has no such customer now |
 | `link_pair_phone_missing` | the customer has no usable mobile number |
-| `link_pair_phone_not_member_no` | no AutoCount MemberNo is exactly that mobile number (with or without a `+` in front) |
+| `link_pair_phone_not_member_no` | no AutoCount MemberNo is exactly that mobile number (with or without a `+`, spaces, dashes, dots or brackets) |
 | `link_pair_memberno_conflict` | both number forms are MemberNos in AutoCount |
 | `link_pair_member_mismatch` | the member with that MemberNo is not the named member |
 | `link_pair_not_skipped` | the pair was not skipped with one of the two codes (nor undone before) |
@@ -1483,8 +1485,11 @@ phone for the probe (design 6.1).
    dates" Flow run ending "None", nothing in the test mailbox after 30
    minutes. Delete the probe customer by hand. Pass needed before step 5.
 5. **P1 pilot of 3:** the backfill copy with `backfill_members_enabled:
-   true` and `shopify_create_enabled: true`, `--apply --max 1`, three calls
-   (the first three would-creates in MemberNo order, not hand-picked). Each
+   true` and `shopify_create_enabled: true`, then
+   `import-sitting --config <copy> --apply --max 1 --total 3`: three calls
+   (the first three would-creates in MemberNo order, not hand-picked), with
+   the tasks held by the sitting ("An import sitting" below;
+   `backfill-members --apply` alone is refused on the live book). Each
    checked in the admin as P0 (timeline and Flow runs).
 6. Resume the three tasks (S6 is live). Watch the next run, then
    `digest --hours 1` after about an hour.
@@ -1731,9 +1736,20 @@ python directlocal\xb_member_sync.py import-sitting-end --config <copy>
 | Applied sitting whose calls created a customer, or ended with exit 2 or 3 | it prints `held_for_checks` and waits: at `import-sitting-end`, at a stop file, or by itself after `--check-minutes` |
 | `import-sitting-end`, or a stop file (`STOP-backfill-members` or `STOP`), during the calls or the checks | the call stops before its next member, then at once: check the customers it made straight away |
 | `--minutes` is over | the call stops before its next member, then as the first two rows |
-| A refusal at the start, an unexpected error or Ctrl+C | at once |
-| Crash, closed window, stopped process, restart or power cut | at once, by Windows: the locks belong to the process. `import-sitting-status` shows `left_behind` true; nothing is held and nothing needs cleaning |
-| The sitting hangs | its own time limit ends the process (exit 4): the 25 minutes, `--minutes` and `--check-minutes` together, plus 10 minutes |
+| A refusal at the start, an unexpected error or Ctrl+C | at once. **After an error or Ctrl+C, do the check below straight away** |
+| Crash, closed window, stopped process, restart or power cut | at once, by Windows: the locks belong to the process. `import-sitting-status` shows `left_behind` true; nothing is held and nothing needs cleaning. **Do the check below straight away** |
+| The sitting hangs | its own time limit ends the process (exit 4): the 25 minutes, `--minutes` and `--check-minutes` together, plus 10 minutes. **Do the check below straight away** |
+
+**After an error, Ctrl+C, a crash or a hang, straight away:** the tools run
+again, but nobody has checked the customers the sitting made. Run
+`import-sitting-status` (`created` is the number the ledger holds, also when
+the call was cut off; `null` means it could not be read), then
+`backfill-members-report --since <held_from> --until <now>`, and check every
+customer on it in the admin as in L1. A customer whose create was cut off
+half way is on neither yet: the next run of the sync finds it, or `status`
+shows it under `uncertain_writes`; the notes for `bf2_create_uncertain` below
+apply. No further
+call until the Controller says.
 
 - **How to see it.** `import-sitting-status` (read only) shows `running`,
   `holding`, `left_behind`, since when and until when at the latest, and
@@ -1756,7 +1772,7 @@ foreach ($Name in 'XB_SHOPIFY_IMPORT_CLIENT_ID', 'XB_SHOPIFY_IMPORT_CLIENT_SECRE
 ```
 
 No scheduled task is paused by hand in any step: `import-sitting` holds the
-three member tools itself (above). **Any exit 2 or 3: stop, no
+three member tools itself (above). **Any exit code but 0: stop, no
 further call,** and read the exit notes below and in step 7 of the older backfill's
 procedure above.
 
@@ -1791,17 +1807,22 @@ procedure above.
    reads at most 200 members in Shopify (`backfill_members_lookups_per_call`,
    phone-only members included) and then stops with
    `backfill_lookup_budget_reached`: normal, exit 0, and the next call goes
-   on from there (about 13 calls for 2,500 members). If the sitting ends with
+   on from there (one call for every 200 members). If the sitting ends with
    `sitting_time_up`, run it again: it goes on too. The first call prints
    `population`; its `scanned` must match the count's. (An empty `population`
    on the first call means an older dry run was left part-way: finish it,
    then start again.) Then `backfill-members-report --since/--until` for the
    hold list, to staff. Nothing to undo (a dry run).
-6. **P0, the probe.** Set up the test book first: a new, empty private folder
-   as `state_root`, a test-book config that points to it, with
-   the import app's two variable names,
+6. **P0, the probe.** Set up the test book first. Make its private folder with
+   `python directlocal\xb_directlocal.py --state-root <new folder> prepare-state-root`:
+   the command makes the folder itself, and a folder made by hand is refused
+   (`state_root_acl_inherited`). Then a test-book config with that folder as
+   `state_root`, the import app's two variable names,
    `token_cache` `none`, `shopify_create_enabled` true and
-   `shopify_create_member_types` set to the fake member's type only; then
+   `shopify_create_member_types` set to the fake member's type only. Leave
+   `member_core_state_root` and `member_tags_state_root` out: they belong to
+   the live book, and the member core's is refused here
+   (`member_core_ledger_binding_mismatch`). Then
    `check-config` and `init --config <test copy>`. Then step 4 of the older
    backfill's procedure above: the dry run first, between two runs of the live
    sync, and the applied call only when it shows the fake member alone. Set

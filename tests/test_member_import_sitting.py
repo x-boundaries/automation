@@ -12,6 +12,7 @@ import io
 import json
 import subprocess
 import sys
+import time
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -254,6 +255,76 @@ class SittingEndsTests(SittingTestCase):
                 self.assert_free()
                 self.assertEqual(self.status()["sitting"]["phase"], "ended")
 
+    def cut_off_after(self, count: int, error: BaseException) -> None:
+        """The call dies in the read that follows create number ``count`` (that customer is made)."""
+
+        real = self.shopify.consent_states
+
+        def consent_states(gid):
+            if len(self.shopify.created) == count:
+                raise error
+            return real(gid)
+        self.shopify.consent_states = consent_states
+
+    def test_a_call_cut_off_half_way_still_reports_the_customers_it_made(self):
+        # PR 596 review L1: counted from the ledger, not from the answer of a call that never came.
+        for error in (KeyboardInterrupt(), RuntimeError("boom")):
+            with self.subTest(error=type(error).__name__):
+                self.tearDown()
+                self.setUp()
+                self.members(6)
+                self.cut_off_after(4, error)
+                said = []
+                with mock.patch.object(sync, "_emit_now", side_effect=said.append), self.assertRaises(type(error)):
+                    self.command("import-sitting", "--apply", "--max", "5")
+                self.assertEqual((len(self.shopify.created), said[-1]["status"], said[-1]["created"]), (4, "released", 4))
+                self.assertEqual(self.command("import-sitting-status")[1][0]["sitting"]["created"], 4)
+                self.assert_free()
+
+    def test_a_call_refused_half_way_still_reports_the_customers_it_made(self):
+        self.members(6)
+        real = sync.run_backfill_members
+
+        def refused_at_the_end(*args, **kwargs):
+            real(*args, **kwargs)
+            raise dl.DirectLocalError("ledger_write_failed")
+        self.on_sleep = self.end
+        with mock.patch.object(sync, "run_backfill_members", side_effect=refused_at_the_end):
+            code, lines = self.command("import-sitting", "--apply", "--max", "4")
+        self.assertEqual((code, len(self.shopify.created)), (2, 4))
+        self.assertEqual([(line["status"], line.get("created")) for line in lines], [("holding", 0), ("refused", None), ("held_for_checks", 4), ("released", 4)])
+
+    def test_the_status_after_a_crash_counts_from_the_ledger(self):
+        self.members(6)
+        self.cut_off_after(3, KeyboardInterrupt())
+        with self.assertRaises(KeyboardInterrupt):
+            self.command("import-sitting", "--apply", "--max", "5")
+        path = self.sync_root / sitting.SITTING_FILE
+        record = json.loads(path.read_text(encoding="utf-8"))
+        # As a killed process leaves it: still in its first call, nothing counted yet.
+        path.write_text(json.dumps({**record, "phase": sitting.PHASE_CALLS, "ended_at": None, "created": 0}), encoding="utf-8")
+        status = self.command("import-sitting-status")[1][0]
+        self.assertEqual((status["left_behind"], status["sitting"]["created"]), (True, 3))
+        with mock.patch.object(sync, "sitting_creates", side_effect=dl.DirectLocalError("sync_ledger_unreadable")):
+            code, (status,) = self.command("import-sitting-status")
+        self.assertEqual((code, status["left_behind"], status["sitting"]["created"]), (0, True, None))
+
+    def test_only_this_sittings_customers_are_counted(self):
+        self.members(4)
+        self.on_sleep = self.end
+        self.assertEqual(self.command("import-sitting", "--apply", "--max", "2", "--total", "2")[1][-1]["created"], 2)
+        time.sleep(1.1)  # the ledger's times are whole seconds
+        self.assertEqual(self.command("import-sitting", "--apply", "--max", "1", "--total", "1")[1][-1]["created"], 1)
+        self.assertEqual(self.command("import-sitting")[1][-1]["created"], 0)  # a dry run makes none
+
+    def test_a_count_that_cannot_be_read_is_never_shown_as_none_made(self):
+        self.members(2)
+        self.on_sleep = self.end
+        with mock.patch.object(sync, "sitting_creates", side_effect=dl.DirectLocalError("ledger_unreadable")):
+            code, lines = self.command("import-sitting", "--apply", "--max", "5")
+        self.assertEqual((code, lines[2], lines[-1]["status"], lines[-1]["created"]), (2, {"status": "refused", "code": "ledger_unreadable"}, "released", None))
+        self.assert_free()
+
     def test_a_broken_output_still_lets_go(self):
         self.members(1)
         with mock.patch.object(sync, "_emit_now", side_effect=OSError("closed")), self.assertRaises(OSError):
@@ -294,7 +365,7 @@ tools = [sitting.HeldTool("member_tags", tags, "member_tags.sqlite3", "xb268_mem
          sitting.HeldTool("member_core", core, "member_benefits.sqlite3", "xb268_member_benefits", "member_benefits.lock")]
 arm = sitting._arm_watchdog if len(sys.argv) < 6 else lambda seconds: sitting._arm_watchdog(float(sys.argv[5]))
 sitting.ImportSitting(root, tools, open_ledger=lambda: sync.SyncLedger(root), run_call=call, emit=lambda value: None,
-                      stop_requested=lambda: False, operator_stops=(), arm_watchdog=arm).run(mode="apply")
+                      stop_requested=lambda: False, operator_stops=(), count_created=lambda since: 0, arm_watchdog=arm).run(mode="apply")
 """
 
 
