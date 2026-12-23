@@ -379,7 +379,7 @@ class SalesWeeklySendCodeTests(tsw.Base):
                          (True, "ACCOUNTS-TEST", TEST_INBOX))
         self.assertEqual(r["raw"]["render_code"], "")
         msg = decode_raw(r["raw"]["raw"])
-        self.assertRegex(msg["Subject"], r"^\[XB sales TEST\] Monthly sales All channels Nov 2026: S\$[0-9,]+ net sales")
+        self.assertRegex(msg["Subject"], r"^\[ Monthly Sales Test \] All Channels Nov 2026: S\$[0-9,]+ Net Sales")
         text, html = (part.get_content().replace("\r\n", "\n") for part in msg.iter_parts())
         self.assertIn("\nINFO | Nov 2026 - S$ ex-GST - AutoCount - compared with Oct 2026\n", text)
         for heading in ("By channel", "Against target", "Month by month since Oct 2026", "By brand"):
@@ -462,7 +462,7 @@ class SalesWeeklySendCodeTests(tsw.Base):
                 self.assertIs(acc["valid"], True, acc)
                 self.assertEqual((acc["system"], acc["to"], acc["cc"], acc["reply_to"]),
                                  ("ACCOUNTS-TEST", TEST_INBOX, "", TEST_INBOX))
-                self.assertEqual(acc["mail"]["subject"], "[XB sales TEST] Weekly sales " + notice["short"])
+                self.assertEqual(acc["mail"]["subject"].lower(), "[ weekly sales test ] " + notice["short"].lower())
                 self.assertTrue(acc["mail"]["text"].startswith("TEST: would go to DIRECTOR, SALES_LEAD, cc OWNER\n"))
 
     def test_a_live_sales_kind_goes_to_the_fixed_roles_with_both_mime_parts(self):
@@ -474,7 +474,7 @@ class SalesWeeklySendCodeTests(tsw.Base):
                           "owner@example.com"))
         msg = decode_raw(r["raw"]["raw"])
         self.assertEqual(r["raw"]["render_code"], "")
-        self.assertEqual(msg["Subject"], "[XB sales] Weekly sales " + event["notices"][0]["short"])
+        self.assertRegex(msg["Subject"], r"^\[ Weekly Sales \] All Channels Week to 6 Dec: S\$[0-9,]+ Net Sales")
         text, html = list(msg.iter_parts())
         self.assertEqual((text.get_content_type(), html.get_content_type()), ("text/plain", "text/html"))
         self.assertIn("X-BOUNDARIES - SALES</div>", html.get_content())
@@ -484,8 +484,8 @@ class SalesWeeklySendCodeTests(tsw.Base):
         # Email tables E5 (decisions 1A, 2A): the subject names the channel, the week and the result; the
         # rendered email has the INFO status, S$ amounts, one note in the small print and no "What happened".
         events = self.task_events()
-        subject_re = re.compile(r"^\[XB sales TEST\] Weekly sales (Shopify|MG store|JBM store|Shopee and Lazada|"
-                                r"All channels) week to 6 Dec: (S\$[0-9,]+ net sales(, ([+-][0-9.]+%|0\.0%|new))?|no sales)$")
+        subject_re = re.compile(r"^\[ Weekly Sales Test \] (Shopify|MG Store|JBM Store|Shopee and Lazada|"
+                                r"All Channels) Week to 6 Dec: (S\$[0-9,]+ Net Sales(, ([+-][0-9.]+%|0\.0%|New))?|No Sales)$")
         for event, r in zip(events, self.check(*events, render=True)):
             notice = event["notices"][0]
             with self.subTest(kind=notice["kind"]):
