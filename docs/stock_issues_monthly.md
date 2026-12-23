@@ -1,6 +1,6 @@
 # Monthly stock issue email
 
-On the 1st of each month, one email reports the stock issues of the month that just closed: units by reason, brand, model and location, straight from AutoCount. It goes to the owner first ([#292](https://github.com/x-boundaries/automation/issues/292), [#197](https://github.com/x-boundaries/automation/issues/197)).
+On the 1st of each month, one email reports the stock issues of the month that just closed: units by reason, brand, model and location, straight from AutoCount. It goes to the owner first.
 
 **Status:** built, not live. No task is installed, the workflow is not in n8n, and the files it reads are not published yet (see [Live steps](#live-steps)). This page holds no real figures, names or codes.
 

@@ -122,6 +122,7 @@ class ShapeTests(unittest.TestCase):
         for text in list(PLACEHOLDERS.values()) + [self.workflow["name"], "STOCK-ISSUES", si.KIND,
                                                    "[ Monthly Stock Issues Test ]"]:
             self.assertIn(text, runbook)
+        self.assertIn("### " + WORKFLOW.name, sales.README.read_text(encoding="utf-8"))
         self.assertIn("`STOCK-ISSUES`", sales.TABLE_DOC.read_text(encoding="utf-8"))
         for path in (sales.ROOT_README, sales.SENDER_RUNBOOK):
             self.assertIn(self.workflow["name"], path.read_text(encoding="utf-8"), path.name)
