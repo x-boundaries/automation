@@ -9,18 +9,22 @@ the source can change without touching them. marketplace_match.py runs them. See
   by up to ROUNDING cents and still be equal.
 - A return that the payment report does not show was taken back after the payout. It is taken off at the
   price on the AutoCount invoice, after the order's discounts, because the return list only shows what the
-  buyer got back.
+  buyer got back. That is exact when all that was sold came back, and an estimate when a part did.
+- An order that came back whole is not a sale. What Lazada's report still holds of it is taken out.
+- Amounts that can still move are listed per month (`Compared.not_final`), so that nobody takes them as exact.
 
 Every order that differs gets one named reason. Two of them fail the run, because then the figure itself may
 be wrong: NO_REASON and NOT_IN_REPORT.
 """
 
 import json
+import re
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, timedelta
 from decimal import Decimal
 from fractions import Fraction
+from itertools import combinations
 
 import marketplace_statements as ms
 from csv_safety import coerce_csv_cell
@@ -36,11 +40,19 @@ REBATE = "platform rebate not in AutoCount"
 CREDIT_EARLY = "credit note, return not in SiteGiant's report yet"
 NOT_CREDITED = "cancelled or lost, invoice not credited"
 NO_AMOUNTS = "no amounts in SiteGiant's report yet"
+NOTHING_YET = "no amounts in SiteGiant's report and no invoice yet"
 NOT_INVOICED = "no invoice in AutoCount"
 CREDIT_ALONE = "credit note without an invoice"
 NOT_IN_REPORT = "not in SiteGiant's report"
 NO_REASON = "no reason found"
 FAILING = (NO_REASON, NOT_IN_REPORT)
+
+# What is not final yet. The first three are also the order's reason.
+LEFT_OUT = "returned, not all taken back in SiteGiant's report yet: taken out of net sales"
+STARTED = "return started in SiteGiant's report, sale not taken back yet: still in net sales"
+MORE_ON_LIST = "more came back on the return list than SiteGiant's report shows: still in net sales"
+ESTIMATE = "part of an order returned after the payout, valued by estimate: taken out of net sales"
+NOT_FINAL = {LEFT_OUT: "taken out", STARTED: "still in", MORE_ON_LIST: "still in", ESTIMATE: "taken out"}
 
 ENDED = ("cancelled", "lost or damaged")
 REPORTED_FILE = "reported.json"
@@ -92,6 +104,7 @@ class Compared:
     refund: Fraction  # what all its returns took off
     reason: str
     note: str = ""
+    not_final: dict = field(default_factory=dict)  # one of NOT_FINAL -> cents that can still move
 
     @property
     def autocount(self):
@@ -112,10 +125,38 @@ class Comparer:
         return Fraction(cents) * 100 / (100 + self._gst_percent)
 
     def compare(self, order, booked):
-        later, problem = self._returned_later(order, booked)
+        later, not_final, problem = self._returned_later(order, booked)
+        if order.net_sale and (order.returned_whole or order.return_started and not later and not problem):
+            return self._half_shown(order, booked)
         net, refund = self._ex(order.net_sale - later), self._ex(order.refund + later)
         reason, note = (NO_REASON, problem) if problem else self._reason(order, booked, net, later)
-        return Compared(order.platform, order.number, Month.of(order.day), order, booked, net, refund, reason, note)
+        if ESTIMATE in not_final:
+            note = _join(note, "the return is an estimate")
+        if MORE_ON_LIST in not_final:
+            note = _join(f"still in net sales {cash(not_final[MORE_ON_LIST])}", "" if reason == EQUAL else reason, note)
+            reason = reason if reason in FAILING else MORE_ON_LIST
+        return Compared(order.platform, order.number, Month.of(order.day), order, booked, net, refund, reason, note, not_final)
+
+    def _half_shown(self, order, booked):
+        """A return the report does not show in full. A credit note in AutoCount, or none yet, changes nothing here.
+
+        An order that came back whole is not a sale, so the rest is taken out. Otherwise it stays in, and is named.
+        """
+        rest, sold = self._ex(order.net_sale), self._ex(order.net_sale + order.refund)
+        what = LEFT_OUT if order.returned_whole else STARTED
+        reason, booked_sales = what, booked.sales()
+        if not booked.of("IV"):
+            state = "no invoice in AutoCount"
+            reason = CREDIT_ALONE if booked.of("CN") else what
+        elif abs(booked_sales) <= ROUNDING:
+            state = "credit note booked"
+        elif any(abs(booked_sales - sale) <= ROUNDING for sale in (sold, sold - self._ex(order.rebate))):
+            state = "no credit note yet"
+        else:
+            reason, state = NO_REASON, "AutoCount holds neither the whole sale nor nothing"
+        net, refund = (Fraction(0), sold) if order.returned_whole else (rest, self._ex(order.refund))
+        note = f"{'taken out of' if order.returned_whole else 'still in'} net sales {cash(rest)}; {state}"
+        return Compared(order.platform, order.number, Month.of(order.day), order, booked, net, refund, reason, note, {what: rest})
 
     @staticmethod
     def only_in_autocount(key, booked):
@@ -126,27 +167,48 @@ class Comparer:
             reason = EQUAL
         return Compared(*key, Month.of(booked.first_day), None, booked, zero, zero, reason)
 
-    @staticmethod
-    def _returned_later(order, booked):
-        """What a return takes off that the payment report does not show: (cents with GST, why it cannot be worked out)."""
-        nothing_sold = not (order.net_sale or order.refund)
-        if not order.returned or nothing_sold or order.refund and order.platform == "Lazada":  # Lazada's report shows every refund
-            return 0, ""
-        units, value = booked.units("IV"), Counter()
-        for line in booked.of("IV"):
-            if line.kind == "product":
-                value[line.code] += line.cents
-        unknown = sorted(item for item, n in order.returned.items() if n > units[item])
-        if unknown or not sum(value.values()):
-            if order.refund:
-                return 0, ""  # the report has the refund itself
-            return 0, f"returned item {', '.join(unknown) or 'unknown'} is not on the invoice in that number, so its price is not known"
-        share = sum(Fraction(value[item] * n, units[item]) for item, n in order.returned.items()) / sum(value.values())
-        if not order.refund:
-            return share * order.net_sale, ""
-        if share * (order.net_sale + order.refund) > order.refund + ROUNDING:
-            return 0, "more items came back than the refund in the report covers, so a second refund may be missing"
-        return 0, ""
+    def _returned_later(self, order, booked):
+        """What the return list has and the report does not.
+
+        Returns the cents with GST to take off, what is not final about it, and why it cannot be worked out.
+        """
+        sold = order.net_sale + order.refund
+        if not order.returned or not (order.net_sale or order.refund):
+            return 0, {}, ""
+        kept = list(self._sold_lines(order, booked))
+        if not kept and not order.refund_shown:
+            return 0, {}, "the sale in the report is neither the invoice nor what a credit note leaves of it, so a return cannot be valued"
+        shares = [share for lines in kept or [booked.of("IV")] if (share := _share(lines, order.returned)) is not None]
+        if order.refund_shown:
+            # The refund leaves out the rebate, so compare it with the sale without the rebate.
+            missing = max(shares, default=0) * (sold - order.rebate) - order.refund
+            if missing <= ROUNDING:
+                return 0, {}, ""
+            if order.platform == "Lazada":  # its report shows every refund in the end
+                return 0, {MORE_ON_LIST: self._ex(missing)}, ""
+            return 0, {}, "more items came back than the refund in the report covers, so a second refund may be missing"
+        if not shares:
+            return 0, {}, f"returned item {', '.join(sorted(order.returned))} is not on the invoice in that number, so its price is not known"
+        if (max(shares) - min(shares)) * order.net_sale > ROUNDING:
+            return 0, {}, "it is not clear which credit note is for a cancelled item, so the return cannot be valued"
+        later = shares[0] * order.net_sale
+        return later, {} if shares[0] == 1 else {ESTIMATE: self._ex(later)}, ""
+
+    def _sold_lines(self, order, booked):
+        """AutoCount's lines for what the report counts as sold, before any return.
+
+        That is the invoice, or the invoice with the credit notes for items that were cancelled before delivery.
+        The sale in the report tells which. Usually there is one answer; two credit notes of one amount give two.
+        """
+        sold = order.net_sale + order.refund
+        sales = self._ex(sold), self._ex(sold - order.rebate)
+        notes = booked.documents("CN")
+        for n in range(len(notes) + 1):
+            for cancelled in combinations(notes, n):
+                lines = [line for line in booked.lines if line.doc_type == "IV" or line.doc_no in cancelled]
+                total = sum(line.cents for line in lines if line.kind != "fee")
+                if booked.of("IV") and any(abs(total - sale) <= ROUNDING for sale in sales):
+                    yield lines
 
     def _reason(self, order, booked, net, later):
         nothing = not (order.net_sale or order.refund or later)
@@ -155,6 +217,8 @@ class Comparer:
                 return CREDIT_ALONE, ""
             if abs(net) > ROUNDING:
                 return NOT_INVOICED, ""
+            if nothing and order.status.casefold() not in ENDED:
+                return NOTHING_YET, f"SiteGiant status: {order.status}"
             return EQUAL, f"no invoice, but the platform paid {cash(order.payout)} with GST" if order.payout > 0 else ""
         difference = net - booked.sales()
         if abs(difference) <= ROUNDING:
@@ -189,6 +253,23 @@ class Comparer:
         off = lambda chosen: abs(difference - sum(parts[name] for name in chosen))  # noqa: E731
         fitting = [chosen for chosen in choices if chosen and off(chosen) <= ROUNDING]
         return min(fitting, key=lambda chosen: (off(chosen), len(chosen)), default=None)
+
+
+def _share(lines, returned):
+    """The returned items' part of the product value of the lines, or None when they are not on them in that number."""
+    units, value = Counter(), Counter()
+    for line in lines:
+        if line.kind == "product":
+            units[line.code] += abs(line.qty) if line.doc_type == "IV" else -abs(line.qty)
+            value[line.code] += line.cents
+    total = sum(value.values())
+    if total <= 0 or any(n > units[item] for item, n in returned.items()):
+        return None
+    return sum(Fraction(value[item] * n, units[item]) for item, n in returned.items()) / total
+
+
+def _join(*notes):
+    return "; ".join(note for note in notes if note)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -227,12 +308,12 @@ class MonthlySales:
         for month in self.left_out:
             if month == self.month or month in self._reported.months:
                 raise ms.StatementError(f"no SiteGiant orders for {month}; add its payment reports")
-        days, refunds, returns = defaultdict(set), Counter(), Counter()
+        days, not_listed = defaultdict(set), defaultdict(list)
         for order in data.orders.values():
             key = (Month.of(order.day), order.platform)
             days[key].add(order.day)
-            refunds[key] += bool(order.refund)
-            returns[key] += bool(order.returned)
+            if order.refund_shown and not order.returned:
+                not_listed[key].append(f"..{order.number[-4:]}")
         for month in self.months:
             for platform in self.platforms:
                 covered = tuple((day, day) for day in days[(month, platform)])
@@ -240,8 +321,12 @@ class MonthlySales:
                 if gaps:
                     text = ", ".join(f"{a} to {b}" for a, b in gaps)
                     raise ms.StatementError(f"{platform}: the payment report has no order for {text}; export the whole month")
-            if refunds[(month, "Shopee")] and not returns[(month, "Shopee")]:
-                raise ms.StatementError(f"the return list has no Shopee return for {month}, but the payment report has refunds; add that month's list")
+            lacks = not_listed[(month, "Shopee")]
+            if lacks:  # then later refunds, which only the list can show, are missing too
+                raise ms.StatementError(
+                    f"the return list lacks {len(lacks)} Shopee refund{'' if len(lacks) == 1 else 's'} of {month} that the payment report has "
+                    f"({', '.join(sorted(lacks))}); press Sync in SiteGiant's return list and export the whole month again")
+        self.not_listed = {key: len(orders) for key, orders in not_listed.items()}
 
     def _compare(self, data, booked_orders, nothing_booked, comparer):
         compared = []
@@ -275,6 +360,15 @@ class MonthlySales:
             cents[EQUAL] = rounding
         return {reason: (counts[reason], cents[reason]) for reason in sorted(cents, key=lambda r: (r == EQUAL, cents[r], r))}
 
+    def not_final(self, month, platform):
+        """{what can still move: (orders, cents)}, in the order of NOT_FINAL."""
+        found = {}
+        for what in NOT_FINAL:
+            cents = [c.not_final[what] for c in self.of(month, platform) if what in c.not_final]
+            if cents:
+                found[what] = (len(cents), whole(sum(cents)))
+        return found
+
     def late_changes(self):
         """Orders whose net sale is not what the last run reported: (order's month, platform, number, before, now, what)."""
         changes = []
@@ -293,8 +387,8 @@ class MonthlySales:
     def reported_before(self, month, platform):
         return self._reported.figure(month, platform)
 
-    def to_report(self):
-        """What the next run needs. Months this run did not read again are carried over."""
+    def to_report(self, files):
+        """What the next run needs. Months this run did not read again are carried over. `files` are checksums."""
         months = dict(self._reported.months)
         for month in self.months:
             months[month] = {
@@ -302,7 +396,7 @@ class MonthlySales:
                     "net_sales": self.figures[(month, platform)].net_sales, "autocount": self.figures[(month, platform)].autocount,
                     "orders": {c.number: [whole(c.net), whole(c.refund)] for c in self.of(month, platform) if c.order},
                 } for platform in self.platforms}
-        return Reported(months)
+        return Reported(months, files)
 
 
 def _what_changed(old, new):
@@ -318,14 +412,16 @@ def _what_changed(old, new):
 class Reported:
     """What earlier runs reported, so that a later change to a closed month shows. Cents without GST."""
 
-    def __init__(self, months=None):
-        self.months = months or {}
+    def __init__(self, months=None, files=()):
+        self.months, self.files = months or {}, frozenset(files)  # files: the SHA-256 of each SiteGiant file that was read
 
     @classmethod
     def load(cls, text):
         try:
             raw = json.loads(text)
-            if set(raw) != {"format", "months"} or raw["format"] != REPORTED_FORMAT:
+            if set(raw) != {"format", "months", "files"} or raw["format"] != REPORTED_FORMAT:
+                raise ValueError
+            if not all(re.fullmatch("[0-9a-f]{64}", checksum) for checksum in raw["files"]):
                 raise ValueError
             months = {}
             for name, platforms in raw["months"].items():
@@ -336,13 +432,13 @@ class Reported:
                     if not all(type(n) is int for n in numbers) or any(len(pair) != 2 for pair in entry["orders"].values()):
                         raise ValueError
                 months[Month.parse(name)] = platforms
-            return cls(months)
+            return cls(months, raw["files"])
         except (AttributeError, KeyError, TypeError, ValueError, ms.StatementError):
             raise ms.StatementError(f"{REPORTED_FILE} of the last run cannot be read") from None
 
     def dump(self):
         months = {str(month): platforms for month, platforms in self.months.items()}
-        return json.dumps({"format": REPORTED_FORMAT, "months": months}, indent=1, sort_keys=True) + "\n"
+        return json.dumps({"format": REPORTED_FORMAT, "months": months, "files": sorted(self.files)}, indent=1, sort_keys=True) + "\n"
 
     def figure(self, month, platform):
         entry = self.months.get(month, {}).get(platform)
@@ -371,7 +467,7 @@ def cash(cents):
 
 MONTH_COLUMNS = (
     "Month", "Channel", "SiteGiant net sales ex GST", "AutoCount net sales ex GST", "Difference", "Reported last time",
-    "Change since then", "Difference last time", "Orders", "Orders that differ",
+    "Change since then", "Difference last time", "Orders", "Orders that differ", "Orders not final",
 )
 REASON_COLUMNS = ("Month", "Channel", "Reason", "Orders", "SiteGiant minus AutoCount ex GST")
 ORDER_COLUMNS = (
@@ -379,6 +475,7 @@ ORDER_COLUMNS = (
     "SiteGiant net sale ex GST", "AutoCount net sale ex GST", "Difference", "Returns ex GST", "Fees incl GST",
     "Affiliate commission incl GST", "Shipping incl GST", "Other charges incl GST", "Payout incl GST", "Note",
 )
+NOT_FINAL_COLUMNS = ("Month", "Channel", "What", "Net sales", "Orders", "Amount ex GST")
 CHANGE_COLUMNS = ("Month", "Channel", "Order number", "Reported last time ex GST", "Now ex GST", "Change", "What changed")
 
 
@@ -389,6 +486,9 @@ def tables(sales):
         "why_different.csv": _table(REASON_COLUMNS, (
             (str(m), p, reason, orders, cash(cents))
             for m, p in sales.figures for reason, (orders, cents) in sales.reasons(m, p).items())),
+        "not_final.csv": _table(NOT_FINAL_COLUMNS, (
+            (str(m), p, what, NOT_FINAL[what], orders, cash(cents))
+            for m, p in sales.figures for what, (orders, cents) in sales.not_final(m, p).items())),
         "sitegiant_orders.csv": _table(ORDER_COLUMNS, map(_order_row, sales.compared)),
         "late_changes.csv": _table(CHANGE_COLUMNS, (
             (str(m), p, number, cash(old), cash(new), cash((new or 0) - (old or 0)), what)
@@ -406,7 +506,8 @@ def _month_rows(sales):
         yield (
             str(month), platform, cash(figure.net_sales), cash(figure.autocount), cash(figure.difference),
             cash(before.net_sales) if before else "not reported before", cash(figure.net_sales - before.net_sales) if before else "",
-            cash(before.difference) if before else "", len(rows), sum(c.reason != EQUAL for c in rows))
+            cash(before.difference) if before else "", len(rows), sum(c.reason != EQUAL for c in rows),
+            sum(bool(c.not_final) for c in rows))
 
 
 def _order_row(c):

@@ -33,6 +33,7 @@ See docs/marketplace_returns.md.
 
 import argparse
 import csv
+import hashlib
 import io
 import json
 import sys
@@ -920,19 +921,21 @@ def run_sales(args):
             raise MatchError("--out is the folder of the last run; choose a new folder, so that what was reported stays")
         reported = marketplace_sales.Reported.load(_read_text(previous / marketplace_sales.REPORTED_FILE, "the last run"))
     data = SiteGiantFiles(args.sitegiant_payments, args.sitegiant_returns).read()
+    checksums = {path: hashlib.sha256(Path(path).read_bytes()).hexdigest() for path in (*args.sitegiant_payments, *args.sitegiant_returns)}
+    again = [Path(path).name for path, checksum in checksums.items() if checksum in reported.files]
     extract = read_sales_files(args.sales_lines, set(settings.platforms), settings.created_from, read_on)
     comparer = marketplace_sales.Comparer(settings.gst_percent, settings.platforms["Shopee"]["refund_line_code"])
     sales = marketplace_sales.MonthlySales(data, extract.orders, Booked(), comparer, month, reported, tuple(PLATFORM_KEYS))
     if sales.months[0].first < settings.created_from:
         raise MatchError(f"AutoCount holds full orders from {settings.created_from} only, so {sales.months[0]} cannot be compared")
     files = {name: _csv(rows[0], rows[1:]) for name, rows in marketplace_sales.tables(sales).items()}
-    files[marketplace_sales.REPORTED_FILE] = sales.to_report().dump().encode("utf-8")
+    files[marketplace_sales.REPORTED_FILE] = sales.to_report(checksums.values()).dump().encode("utf-8")
     _write(out, files)
-    _print_sales(sales, data.newest_return, read_on)
+    _print_sales(sales, data.newest_return, read_on, again)
     return 1 if sales.failing else 0
 
 
-def _print_sales(sales, newest_return, read_on):
+def _print_sales(sales, newest_return, read_on, again):
     """Counts and dates only. The amounts are in the files."""
     print(f"AutoCount read on {read_on}")
     print(f"Newest return on SiteGiant's list: {newest_return or 'none'}")
@@ -946,6 +949,11 @@ def _print_sales(sales, newest_return, read_on):
         print(f"{month} {platform}:")
         for reason, (orders, _) in sales.reasons(month, platform).items():
             print(f"  {orders:5d}  {reason}")
+        for what, (orders, _) in sales.not_final(month, platform).items():
+            print(f"         {orders} order{'' if orders == 1 else 's'} not final: {what}")
+        count = sales.not_listed.get((month, platform))
+        if count:
+            print(f"         {count} {platform} refund{' in the payment report is' if count == 1 else 's in the payment report are'} not on the return list")
         if sales.reported_before(month, platform) is None:
             print("         not reported before, so no late change can be shown")
     changes = Counter((month, platform) for month, platform, *_ in sales.late_changes())
@@ -953,6 +961,9 @@ def _print_sales(sales, newest_return, read_on):
         print(f"Changed since the last run: {count} {platform} order{'' if count == 1 else 's'} of {month}")
     if not changes:
         print("Changed since the last run: nothing")
+    if again:
+        same = "is the same file" if len(again) == 1 else "are the same files"
+        print(f"  CHECK: {', '.join(again)} {same} as in the last run. Export again, or later changes are missed")
     for c in sales.failing:
         print(f"{c.reason[0].upper()}{c.reason[1:]}: {c.platform} ..{c.number[-4:]} ({', '.join(c.booked.documents('IV'))})")
 

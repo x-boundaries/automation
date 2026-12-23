@@ -44,6 +44,14 @@ class SiteGiantOrder:
     shipping: int = 0
     other: int = 0  # claims, corrections and adjustments
     returned: Counter = field(default_factory=Counter)  # accepted returned units by item, from the return list
+    # Lazada takes a return back in steps, so its report can hold a part of the sale for a while after the return.
+    returned_whole: bool = False  # the whole order came back, even when some of the sale is still there
+    return_started: bool = False  # small amounts are taken back, the item price is not
+
+    @property
+    def refund_shown(self):
+        """The report has the refund of an item. Small amounts taken back before it are not that yet."""
+        return bool(self.refund) and not self.return_started
 
     @property
     def payout(self):
@@ -291,8 +299,11 @@ def _lazada_order(row, returned):
     affiliate = -total(lambda fee: ms.LAZADA_FEES[fee] == ms.AFFILIATE)
     shipping = -total(lambda fee: "Shipping" in fee or ms.LAZADA_FEES[fee] == ms.RETURN_SHIPPING)
     other = -total(lambda fee: ms.LAZADA_FEES[fee] in (ms.CORRECTION, ms.OTHER, ms.BOOST))
-    number = row.number(_LAZADA_ORDER)
+    number, status = row.number(_LAZADA_ORDER), row.needed(_LAZADA_STATUS)
+    sold, sold_back = amounts.get(ms.ITEM_SOLD, 0), amounts.get(ms.ITEM_RETURNED, 0)
     return SiteGiantOrder(
-        LAZADA, number, row.day(_DAY), row.needed(_LAZADA_STATUS), net, -back, rebate,
+        LAZADA, number, row.day(_DAY), status, net, -back, rebate,
         net - affiliate - shipping - other - sum(amounts.values()), affiliate, shipping, other,
-        returned.get((LAZADA, number), Counter()))
+        returned.get((LAZADA, number), Counter()),
+        returned_whole=status.casefold() == "returned" or bool(sold) and sold == -sold_back,
+        return_started=not sold_back and any(cents for fee, cents in amounts.items() if fee.startswith(("Reversal", "Reverse -"))))
