@@ -79,6 +79,7 @@ from autocount_stock_extract import (  # noqa: E402 - reuse, the daily extractor
 )
 from csv_safety import safe_csv_row  # noqa: E402
 import autocount_consignment_month as consignment_month  # noqa: E402 - #197 monthly consignment and stock issue units.
+import autocount_purchase_orders as purchase_orders  # noqa: E402 - #292 row 20 hourly purchase order file.
 import autocount_stock_analysis as analysis  # noqa: E402 - #292 S2 nightly buying-analysis files.
 
 JOB = "ac2_hourly_stock_balance"
@@ -231,6 +232,11 @@ HISTORY_FAILED = "failed"
 # #292 S4: the purchasing file inside the analysis set. Its failure never stops the buying files.
 FAILURE_PURCHASING_READ = "purchasing_read_failed"
 FAILURE_PURCHASING_BUILD = "purchasing_build_failed"
+
+# #292 row 20: the hourly purchase order file (autocount_purchase_orders has its failure classes).
+PO_PUBLISHED = "published"
+PO_FAILED = "failed"
+PO_SKIPPED = "skipped_failed_run"
 
 CLOSE_NOT_DUE = "not_due"
 CLOSE_PUBLISHED = "published"
@@ -550,10 +556,13 @@ DEFAULT_SETTINGS = {
     # #292 S2 nightly buying-analysis files. Off by default; validated by
     # autocount_stock_analysis.validate_analysis (nested blocks are closed sets too).
     "analysis": copy.deepcopy(analysis.DEFAULT_ANALYSIS),
+    # #292 row 20: the hourly purchase order file for the delivery tracker page. Off by default.
+    "purchase_orders": dict(purchase_orders.DEFAULT_PURCHASE_ORDERS),
 }
 # Sections whose keys are a closed set. location_labels is an open code -> label map.
 CLOSED_SECTIONS = (
     "schedule", "source", "identity", "read", "rows", "output", "daily_close", "retention", "feed", "alert",
+    "purchase_orders",
 )
 
 
@@ -702,6 +711,8 @@ def validate_settings(raw):
         settings["analysis"] = analysis.validate_analysis(raw.get("analysis"))
     except analysis.AnalysisSettingsError as exc:
         raise ConfigError(str(exc)) from exc
+    _require_bool(settings["purchase_orders"]["enabled"], "purchase_orders.enabled")
+    _require_int(settings["purchase_orders"]["recent_days"], "purchase_orders.recent_days", 1, 366)
     return settings
 
 
@@ -783,11 +794,14 @@ def settings_sha256(settings):
 
     #292 S4 (G2 L1), #246 L8-A: while an optional block (analysis.OPTIONAL_BLOCKS) is off, that block
     (the default one included) is left out, the same rule as the analysis settings_digest. So
-    pulling that code does not change the hash of settings that do not switch it on.
+    pulling that code does not change the hash of settings that do not switch it on. #292 row 20:
+    the purchase_orders block follows the same rule.
     """
     analysis_cfg = settings.get("analysis") if isinstance(settings, dict) else None
     if isinstance(analysis_cfg, dict):
         settings = dict(settings, analysis=analysis.inert_blocks_removed(analysis_cfg))
+    if isinstance(settings, dict) and not settings.get("purchase_orders", {}).get("enabled"):
+        settings = {key: value for key, value in settings.items() if key != "purchase_orders"}
     return hashlib.sha256(json.dumps(settings, sort_keys=True).encode("utf-8")).hexdigest()
 
 
@@ -1068,6 +1082,10 @@ class SqlServerSession:
     def read_consignment(self, sql, params):
         """#197 S1: one consignment or stock issue read (autocount_consignment_month.queries)."""
         return self._fetch_dicts(sql, params)
+
+    def read_purchase_orders(self, sql):
+        """#292 row 20: one purchase order read (autocount_purchase_orders.queries)."""
+        return self._fetch_dicts(sql)
 
     def read_sync(self):
         try:
@@ -2565,6 +2583,58 @@ def read_analysis_rows(source, settings, environ, start, last_day, consignment=N
         return rows, purchasing, adjust_rows
 
 
+def run_purchase_orders(settings, source, environ, archive_root, delivery_root, work, run_id, written_at, as_of_local,
+                        monotonic=time.monotonic):
+    """Read, build and publish the hourly purchase order file (#292 row 20). Never raises.
+
+    Runs every hour after the hourly files are in place, on its own connection with the identity checked
+    again, so its failure can never fail or delay them. A failure keeps the previous file, and the
+    manifest then lists no file. Returns {"status", "failure_class", "seconds"}.
+    """
+    cfg = settings["purchase_orders"]
+    began = monotonic()
+    roots = [root for root in (archive_root, delivery_root) if root]
+    header = {"job": JOB, "run_id": run_id, "as_of_local": as_of_local, "timezone": settings["timezone"]}
+    tag = run_id[:8]
+    failure = purchase_orders.FAILURE_READ
+    try:
+        with source.open_session() as session:
+            check_identity(session.read_identity(), settings, environ)
+            rows = {name: session.read_purchase_orders(sql) for name, sql in purchase_orders.queries().items()}
+        failure = purchase_orders.FAILURE_BUILD
+        items = work["ledger"]["items"]
+        payload = purchase_orders.build(
+            rows, items, lambda code: code in items and is_non_stock_item(items[code], settings["rows"]),
+            analysis.excluded_codes(settings["analysis"]),
+            lambda item: analysis.item_attributes(item, settings["analysis"]["attributes"]),
+            work["today"], cfg["recent_days"], settings["stale_after_minutes"], header,
+        )
+        data = gzip_json_bytes(payload)
+        entry = {
+            "name": purchase_orders.FILE_NAME,
+            "schema": purchase_orders.FILE_SCHEMA,
+            "schema_version": purchase_orders.SCHEMA_VERSION,
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "bytes": len(data),
+            "counts": payload["counts"],
+        }
+        manifest_data = json_bytes(purchase_orders.manifest(header, written_at, "published", None, entry))
+        failure = purchase_orders.FAILURE_PUBLISH
+        for root in roots:
+            publish_verified_set(
+                [(root / purchase_orders.FILE_NAME, data), (root / purchase_orders.MANIFEST_NAME, manifest_data)], tag)
+        failure = None
+    except Exception:  # noqa: BLE001 - read, build or publish failure: this file only, never the hourly files.
+        for root in roots:
+            try:
+                publish_verified(root / purchase_orders.MANIFEST_NAME,
+                                 json_bytes(purchase_orders.manifest(header, written_at, "failed", failure)), tag)
+            except OSError:
+                pass  # last_run_status.json still says failed.
+    return {"status": PO_FAILED if failure else PO_PUBLISHED, "failure_class": failure,
+            "seconds": round(monotonic() - began, 3)}
+
+
 def _analysis_result(status, failure_class=None):
     return {"status": status, "failure_class": failure_class, "published_close_day": None, "seconds": None,
             "purchasing_status": None, "purchasing_failure_class": None, "built_close_day": None,
@@ -3123,6 +3193,10 @@ def run_hourly(settings, source=None, environ=None, clock=None, sleep=time.sleep
                      for name, sql in consignment_month.query_texts(settings["analysis"]).items()}
                     if analysis.consignment_enabled(settings["analysis"]) else {}
                 ),
+                **(
+                    {"purchase_orders_" + name: query_sha256(sql) for name, sql in purchase_orders.queries().items()}
+                    if settings["purchase_orders"]["enabled"] else {}
+                ),
             },
             "settings_sha256": settings_sha256(settings),
             "git_commit": git_commit(),
@@ -3351,6 +3425,16 @@ def run_hourly(settings, source=None, environ=None, clock=None, sleep=time.sleep
     elif manifest["status"] != "success" and delivery_root and manifest["delivery"]["status"] == DELIVERY_PENDING:
         final_delivery = DELIVERY_SKIPPED
 
+    # #292 row 20: after every hourly file is in place, and before the nightly build so it stays quick.
+    po_result = None
+    if settings["purchase_orders"]["enabled"]:
+        po_result = {"status": PO_SKIPPED, "failure_class": None, "seconds": None}
+        if manifest["status"] == "success" and work is not None:
+            po_result = run_purchase_orders(
+                settings, source, environ, archive_root, delivery_root, work, run_id, started.isoformat(),
+                manifest["as_of_local"],
+            )
+
     # #292 S2: last, after every hourly file is in place, so the nightly build can never delay or
     # block them. Its outcome is recorded in last_run_status.json and analysis_manifest.json (both
     # replaced) and, per build attempt, in the local analysis_build_history.jsonl.
@@ -3403,6 +3487,11 @@ def run_hourly(settings, source=None, environ=None, clock=None, sleep=time.sleep
         # #197 S1: the same rule for consignment. Null when this run built nothing.
         status["analysis_consignment_status"] = analysis_result.get("consignment_status")
         status["analysis_consignment_failure_class"] = analysis_result.get("consignment_failure_class")
+    if po_result is not None:
+        # #292 row 20: only with purchase_orders on, so the status file is unchanged while it is off.
+        status["po_status"] = po_result["status"]
+        status["po_failure_class"] = po_result["failure_class"]
+        status["po_seconds"] = po_result["seconds"]
     if settings["analysis"]["enabled"]:
         # #292: only with the analysis on. written / failed when this run attempted a build,
         # null otherwise. A failed history line or write never changes the run's status or exit code.
@@ -3944,6 +4033,7 @@ def main(argv=None, source=None, environ=None, clock=None, alert_transport=None,
                if "analysis_consignment_status" in status else {}),
             **({"analysis_history_status": status["analysis_history_status"]}
                if "analysis_history_status" in status else {}),
+            **({"po_status": status["po_status"]} if "po_status" in status else {}),
         }
     )
     return run_exit_code(status)
@@ -3967,6 +4057,9 @@ def run_exit_code(status):
         return EXIT_FAILED
     if status.get("analysis_consignment_status") == ANALYSIS_FAILED:
         # #197 S1: the same rule for a consignment failure.
+        return EXIT_FAILED
+    if status.get("po_status") == PO_FAILED:
+        # #292 row 20: the same rule for the hourly purchase order file.
         return EXIT_FAILED
     # alert_status and analysis_history_status are deliberately not read: neither the alert outcome
     # nor the local build history ever changes the exit code.
