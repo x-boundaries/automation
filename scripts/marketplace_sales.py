@@ -565,9 +565,9 @@ class ConfirmRule:
     """When the figure of an order cannot be expected to change any more (owner decision INT-AUT520-007)."""
 
     return_days: int  # the usual return time: days from the order to the start of a return
-    newest_return: date  # how far the return list goes; None when it is empty
+    newest_returns: dict  # platform -> how far the return list goes for it. A platform without a return is not there
     read_on: date  # the day AutoCount was read
-    old_files: bool = False  # a payment report of the last run was given again, so it cannot show what changed since
+    old_files: bool = False  # a payment report of an earlier run was given again, so it cannot show what changed since
 
     def open_points(self, c):
         """Everything that can still change the order, or nothing."""
@@ -575,7 +575,7 @@ class ConfirmRule:
         if c.order and not self._is_paid(c.order):
             why.append("not paid out yet")
         why += [what for what in NOT_FINAL if what in c.not_final]
-        seen_to = min(self.newest_return or date.min, self.read_on)
+        seen_to = min(self.newest_returns.get(c.platform, date.min), self.read_on)
         if (seen_to - c.day).days <= self.return_days:
             why.append(f"a return is still usual until {c.day + timedelta(days=self.return_days)}")
         return _join(*why)
@@ -659,7 +659,7 @@ class MonthlySales:
             c.still_open = self._rule.open_points(c)
             if c.confirmed is None:
                 if self._rule.old_files and not c.still_open:
-                    c.still_open = "a payment report of the last run was given again"
+                    c.still_open = "a payment report of an earlier run was given again"
                 c.confirmed = None if c.still_open else whole(c.net)
 
     def is_over(self, month):
@@ -824,12 +824,20 @@ class MonthlySales:
         """Orders whose net sale is no longer what it was Confirmed at."""
         return sum(o["confirmed"] is not None and o["confirmed"] != (o["net"] or 0) for o in self.entries[(month, platform)]["orders"].values())
 
+    def moved_after_confirmed(self, month, platform):
+        """(whether the month moved, how many of its days did) after they were Confirmed.
+
+        They can move without an order that did: one that came back before its month was Confirmed, and was sold after all.
+        """
+        entry = self.entries[(month, platform)]
+        return bool(Marked(entry["net_sales"], entry["confirmed"]).changed), sum(bool(Marked(*day).changed) for day in entry["days"].values())
+
     def reported_before(self, month, platform):
         return self._reported.figure(month, platform)
 
     def to_report(self, files):
-        """What the next run needs. Months this run did not read again are carried over. `files` are checksums."""
-        return Reported(self.all_months(), files)
+        """What the next run needs. Months this run did not read again are carried over, and so are the checksums (`files`)."""
+        return Reported(self.all_months(), {*self._reported.files, *files})
 
     def all_months(self):
         """{month: {platform: entry}} of every month reported so far. One this run did not read stays as it was."""
@@ -858,7 +866,7 @@ class Reported:
     _ORDER = {"day", "net", "refund", "confirmed", "why", "returns"}
 
     def __init__(self, months=None, files=()):
-        self.months, self.files = months or {}, frozenset(files)  # files: the SHA-256 of each SiteGiant file that was read
+        self.months, self.files = months or {}, frozenset(files)  # files: the SHA-256 of each SiteGiant file any run read
 
     @classmethod
     def load(cls, text):
@@ -1012,9 +1020,10 @@ def net_sales_json(sales):
         marked = Marked(now, confirmed)
         return [marked.shown, marked.status, marked.changed]
     rule = sales.rule
+    returns_to = min(rule.newest_returns.get(platform, date.min) for platform in sales.platforms)  # for every channel
     return {
         "schema": NET_SALES_SCHEMA, "version": 1, "autocount_read_on": str(rule.read_on),
-        "returns_to": rule.newest_return and str(rule.newest_return), "return_days": rule.return_days,
+        "returns_to": None if returns_to == date.min else str(returns_to), "return_days": rule.return_days,
         "months": [{
             "month": str(month), "platform": platform, "figure": figure(entry["net_sales"], entry["confirmed"]),
             "orders_count": entry["count"], "open": entry["open"], "no_reason": entry["no_reason"],

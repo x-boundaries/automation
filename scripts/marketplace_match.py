@@ -953,7 +953,7 @@ def run_sales(args):
     shopee = settings.platforms["Shopee"]
     comparer = marketplace_sales.Comparer(settings.gst_percent, shopee["refund_line_code"], shopee["bundle_code"])
     old_files = any(checksums[path] in reported.files for path in args.sitegiant_payments)
-    rule = marketplace_sales.ConfirmRule(settings.return_days, data.newest_return, read_on, old_files)
+    rule = marketplace_sales.ConfirmRule(settings.return_days, data.newest_returns, read_on, old_files)
     sales = marketplace_sales.MonthlySales(data, extract.orders, Booked(), comparer, month, reported, tuple(PLATFORM_KEYS), rule)
     if sales.months[0].first < settings.created_from:
         raise MatchError(f"AutoCount holds full orders from {settings.created_from} only, so {sales.months[0]} cannot be compared")
@@ -961,16 +961,18 @@ def run_sales(args):
     files[marketplace_sales.NET_SALES_FILE] = (json.dumps(marketplace_sales.net_sales_json(sales), indent=1) + "\n").encode("utf-8")
     files[marketplace_sales.REPORTED_FILE] = sales.to_report(checksums.values()).dump().encode("utf-8")
     _write(out, files)
-    _print_sales(sales, data.newest_return, read_on, again)
+    _print_sales(sales, data.newest_returns, read_on, again)
     return 1 if sales.failing else 0
 
 
-def _print_sales(sales, newest_return, read_on, again):
+def _print_sales(sales, newest_returns, read_on, again):
     """Counts and dates only. The amounts are in the files."""
     print(f"AutoCount read on {read_on}")
-    print(f"Newest return on SiteGiant's list: {newest_return or 'none'}")
-    if newest_return is None or newest_return < read_on - MAX_QUIET:
-        print("  CHECK: that is old. Press Sync in SiteGiant's return list and export it again, or later returns are missing")
+    for platform in sales.platforms:
+        newest = newest_returns.get(platform)
+        print(f"Newest {platform} return on SiteGiant's list: {newest or 'none'}")
+        if newest is None or newest < read_on - MAX_QUIET:
+            print("  CHECK: that is old. Press Sync in SiteGiant's return list and export it again, or later returns are missing")
     for month in sales.left_out:
         print(f"{month}: not checked, no payment reports for it")
     if sales.not_used:
@@ -987,6 +989,10 @@ def _print_sales(sales, newest_return, read_on, again):
         changed = sales.changed_after_confirmed(month, platform)
         if changed:
             print(f"  CHECK: {changed} order{'' if changed == 1 else 's'} changed after Confirmed; see changed_after_confirmed.csv")
+        month_moved, days_moved = sales.moved_after_confirmed(month, platform)
+        if month_moved or days_moved:
+            moved = ["the month"] * month_moved + [f"{days_moved} day{'' if days_moved == 1 else 's'}"] * bool(days_moved)
+            print(f"  CHECK: {' and '.join(moved)} changed after Confirmed; see net_sales.csv and net_sales_by_day.csv")
         orders = sales.not_listed.get((month, platform))
         if orders:
             many = "s in the payment report are" if len(orders) > 1 else " in the payment report is"
@@ -1003,7 +1009,7 @@ def _print_sales(sales, newest_return, read_on, again):
         print(f"  CHECK: {orders} {platform} order{many[0]} of {month} {many[1]} a new return on the list, but this run does not read that month. Run {month} again")
     if again:
         same = "is the same file" if len(again) == 1 else "are the same files"
-        print(f"  CHECK: {', '.join(again)} {same} as in the last run. Export again, or later changes are missed")
+        print(f"  CHECK: {', '.join(again)} {same} as in an earlier run. Export again, or later changes are missed")
     if sales.repeated:
         many = "orders are twice in one payment file and count" if len(sales.repeated) > 1 else "order is twice in one payment file and counts"
         print(f"  CHECK: {len(sales.repeated)} {many} once: {', '.join(f'{platform} ..{number[-4:]}' for platform, number in sales.repeated)}")

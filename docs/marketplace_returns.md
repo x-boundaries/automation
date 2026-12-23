@@ -49,7 +49,7 @@ The zip files can be used as downloaded. They and the results hold real orders, 
 | `not_final.csv` | What can still move, per month and channel: the number of orders, the amount, and whether it is `taken out` of the net sales figure, `still in` it or `not in it yet`. No line means that these exports show nothing open, as long as the screen shows no `CHECK` line and the exit code is 0. A buyer can still start a new return, so it does not mean that the month can never change |
 | `late_changes.csv` | Every order whose net sale is not what the last run reported, and what changed |
 | `marketplace_net_sales.json` | The same figures and marks for the Performance Hub, page Sales & margin, view Marketplace net sales. Copy it into the finance folder that the Hub reads; the tool does not copy it. It has order numbers, so finance only |
-| `reported.json` | What this run reported, what is Confirmed, and a checksum of each SiteGiant file it read, for the next run. Do not edit it |
+| `reported.json` | What this run reported, what is Confirmed, and a checksum of each SiteGiant file that this run and the runs before it read, for the next run. Do not edit it |
 
 The screen shows counts and dates only. Exit codes are the same as for the other check: 0 every order has a reason, 1 at least one has none, 2 stopped and nothing written.
 
@@ -61,9 +61,9 @@ An order is **Confirmed** when all of these hold:
 
 - **Paid out:** the platform's report shows it as finished and with its amounts, or it was cancelled or lost and nothing is left of the sale.
 - **No open return:** no return of it is undecided, and nothing of it is in `not_final.csv`.
-- **The usual return time is over:** more than `return_days` days have passed since the order, and the return list and the AutoCount files both reach past that day.
+- **The usual return time is over:** more than `return_days` days have passed since the order, and the return list and the AutoCount files both reach past that day. How far the list goes is looked at for each channel by itself: the day of its newest return. A channel without any return on the list stays Provisional.
 - **AutoCount agrees, or the difference has a reason.** `no reason found` and `not in SiteGiant's report` keep it Provisional.
-- **Fresh files:** no payment report of the last run was given again.
+- **Fresh files:** no payment report of an earlier run was given again.
 
 A **day** becomes Confirmed when none of its orders is open. A **month** becomes Confirmed when none of its orders is open and the month is over.
 
@@ -78,7 +78,7 @@ A **day** becomes Confirmed when none of its orders is open. A **month** becomes
 
 **`return_days`** is the usual return time in days, one number in the settings. It was set from the returns on file: the days from the order to the start of its return, for every return where the money went back. The number covers all of them on Shopee and Lazada, plus a few days. Look at it again when many `Changed after Confirmed` lines appear. A larger number is safer and confirms later.
 
-**A month can wait for a few orders for a long time**, for example for a Lazada share that is never taken back, or for a refund that is only an estimate. `Orders still open` in `net_sales.csv` shows how many orders the month waits for, and `sitegiant_orders.csv` shows which ones and why. When that is 0 and the month is over but still Provisional, a payment report of the last run was given again: the screen has a `CHECK` line for it. The tool never confirms an order because of its age alone.
+**A month can wait for a few orders for a long time**, for example for a Lazada share that is never taken back, or for a refund that is only an estimate. `Orders still open` in `net_sales.csv` shows how many orders the month waits for, and `sitegiant_orders.csv` shows which ones and why. When that is 0 and the month is over but still Provisional, a payment report of an earlier run was given again: the screen has a `CHECK` line for it. The tool never confirms an order because of its age alone.
 
 ### What the figures mean
 
@@ -146,9 +146,10 @@ An order with several causes is named after its return, and the note lists each 
 These `CHECK` lines on the screen do not stop the run:
 
 - **`CHECK: <n> orders changed after Confirmed`:** see `changed_after_confirmed.csv`. Tell finance, because the Confirmed figure was already in use.
-- **`CHECK: <n> orders of <month> have a new return on the list, but this run does not read that month`:** a run reads only its month and the two before it, so the figure of that older month does not show the return. Run the older month again with `--month <month>`: give its payment reports, those of the two months before it when they were reported, the newest return list, and the newest result folder as `--previous`. Use the new folder as `--previous` in the next run.
-- **`CHECK: that is old`:** the newest return on the list is more than 3 days older than the AutoCount files.
-- **`CHECK: ... the same file as in the last run`:** an old export was given again, so it cannot show a later change. Export that month again.
+- **`CHECK: the month and <n> days changed after Confirmed`:** see the `Changed after Confirmed` lines in `net_sales.csv` and `net_sales_by_day.csv`, and tell finance too. It can appear without the line above. Example: an order came back before its month was Confirmed, and was sold after all.
+- **`CHECK: <n> orders of <month> have a new return on the list, but this run does not read that month`:** a run reads only its month and the two before it, so the figure of that older month does not show the return. Export the payment reports of that month again first, and those of the two months before it when they were reported: files that an earlier run read confirm nothing. Then run the older month again with `--month <month>`: give those new exports, the newest return list, and the newest result folder as `--previous`. Use the new folder as `--previous` in the next run.
+- **`CHECK: that is old`:** the channel's newest return on the list is more than 3 days older than the AutoCount files, or it has none. Press Sync and export the whole list again. If nothing newer appears, the channel had no newer return, and its latest orders stay Provisional until it has one.
+- **`CHECK: ... the same file as in an earlier run`:** an old export was given again, so it cannot show a later change. Export that month again.
 - **`CHECK: <n> orders are twice in one payment file and count once`:** the two rows are the same. If they were two real payments, the order's sale is too low: compare it with the order in SiteGiant.
 - **`CHECK: <n> Lazada refunds in the payment report are not on the return list`:** the refunds are in the figure, because Lazada's report shows them. SiteGiant's list is known to miss some, but many of them mean that the export lacks its Lazada rows: press Sync and export the whole list again. An order is also named when it has returns on the list and the refund fits none of them. The screen names the orders by their last 4 characters, and their note says it too.
 
@@ -222,7 +223,7 @@ The first three hold real orders. Keep them in a private folder. The tool refuse
 | `not on a statement yet`, `not in AutoCount` | One side is missing |
 | `no reason found` | No rule explains the difference, or a credit note names an item that does not fit the order. The run fails so that a person looks |
 
-A refund leaves the list once its credit note is in AutoCount, so the run can be repeated. When only part is credited, only the rest is listed, always `Held`: the tool takes the credited items' amount off the refund and checks that the order then ties. If the rest could be more than one amount, the result is `no reason found`. The nightly files hold no price with GST, so the tool works the credited amount out from the price without GST. The listed rest can therefore be one cent off for each credited line. Check it against the Shopee return.
+A refund leaves the list once its credit note is in AutoCount, so the run can be repeated. When only part is credited, only the rest is listed, always `Held`: the tool takes the credited items' amount, less their discounts, off the refund and checks that the order then ties. If the rest could be more than one amount, the result is `no reason found`. The nightly files hold no price with GST, so the tool works the credited amount out from the price without GST. The listed rest can therefore be one cent off for each credited line. Check it against the Shopee return.
 
 When an order has several causes, the result names the return first, then the largest amount. `Missing in AutoCount` shows them all, GST included.
 
@@ -232,7 +233,7 @@ Shopee's workbook has two sheets with money. `Income` has the sale and any refun
 
 The `Adjustment` sheet does not name the returned item, so these refunds are always `Held`. A person looks up the item in the Shopee return.
 
-The sheet can show a refund for a sale that is on no statement yet. Then no total can be checked, so only the amount decides. The refund is not listed when the invoice has a refund line, or a credit note has items, for that same amount. For any other amount it is listed and `Held`.
+The sheet can show a refund for a sale that is on no statement yet. Then no total can be checked, so only the amount decides. The refund is not listed when the invoice has a refund line, or a credit note has items less discounts, for that same amount. For any other amount it is listed and `Held`.
 
 The sheet can also show money Shopee pays us: compensation for a lost parcel, logistics compensation, or a refund paid to us. Their names come from Shopee's balance report, because no income workbook with one has been read yet. If the sheet uses another name, the run stops and shows it. It also stops when an amount under one of these names is not a plus amount, because that may be a refund.
 
@@ -244,14 +245,18 @@ A credit note typed on the wrong order leaves the real refund looking open, and 
 
 - **Shopee, or no statement yet:** the invoice has it, in at least that many units. Shopee's statement names no items.
 - **Lazada:** the statement shows that it came back, or the invoice has more units than the statement (cancelled before delivery). When invoice and credit note cancel out, it is enough that the order has the item.
+  - A credit note for a part of the order can be ahead of the statement. It then reads as a wrong item until the statement catches up. Look in Lazada for a return that the statement does not show yet before you correct the credit note.
 
-**The item fits, but the order does not fully explain the credit note.** Then it may still belong to another order. This is so when the order has no invoice, is on no statement yet, shows no return on its statement, has a Shopee refund that is still partly open, or ends as `no reason found`. A cancelled order whose invoice and credit note cancel out does not count.
+**The item fits, but the order does not fully explain the credit note.** Then it may still belong to another order. This is so when the order has no invoice, is on no statement yet, shows no return on its statement, has a Shopee refund that is still partly open, has more credited than the refund Shopee shows before the payout, or ends as `no reason found`. Two kinds of order do not count:
+
+- A cancelled order whose invoice and credit note cancel out.
+- A Shopee order that came back whole, when each credit note names items at the invoice's price and has no discount that the invoice lacks. The rest of that refund is still open, so the order needs that credit note itself. With a refund line on the invoice it does count.
 
 In both cases every `Exact match` the credit note could belong to is `Held`:
 
 - **Which matches:** the same item on the same platform, or every match on that platform when the credit note names no item. Also the same order number on the other platform's customer account.
 
-**What nobody can tell from these files:** a Shopee credit note for an item its order also has, for exactly the amount of that order's refund. It counts as that order's own.
+**What nobody can tell from these files:** a Shopee credit note for an item its order also has, for exactly the amount of that order's refund. It counts as that order's own. The same goes for a credit note without units, for exactly the amount of the refund: it names no item that could be wrong.
 
 ### When a return is an exact match
 

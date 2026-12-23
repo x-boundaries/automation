@@ -92,18 +92,23 @@ def column(index):
     return letters
 
 
-def write_xlsx(path, sheets, shared=False):
-    """A small workbook. Text is inline (as Shopee writes it) or in the shared table (as Excel does)."""
+def write_xlsx(path, sheets, shared=False, export=1):
+    """A small workbook. Text is inline (as Shopee writes it) or in the shared table (as Excel does).
+
+    The same rows give the same bytes, whatever the clock says. A real export has the time in it, so another
+    number for `export` makes it another file.
+    """
     texts = []
+    part = lambda name: zipfile.ZipInfo(name, (2000, 1, 1, 0, export, 0))  # noqa: E731
     with zipfile.ZipFile(path, "w") as z:
         names = "".join(
             f'<sheet name="{escape(n)}" sheetId="{i}" r:id="rId{i}"/>' for i, n in enumerate(sheets, 1))
-        z.writestr("xl/workbook.xml", (
+        z.writestr(part("xl/workbook.xml"), (
             '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
             'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
             f"<sheets>{names}</sheets></workbook>"))
         rels = "".join(f'<Relationship Id="rId{i}" Target="worksheets/sheet{i}.xml"/>' for i in range(1, len(sheets) + 1))
-        z.writestr("xl/_rels/workbook.xml.rels", (
+        z.writestr(part("xl/_rels/workbook.xml.rels"), (
             f'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{rels}</Relationships>'))
         for i, rows in enumerate(sheets.values(), 1):
             out = []
@@ -122,12 +127,12 @@ def write_xlsx(path, sheets, shared=False):
                     else:
                         cells.append(f'<c r="{ref}" t="inlineStr"><is><t>{escape(value)}</t></is></c>')
                 out.append(f'<row r="{r}">{"".join(cells)}</row>')
-            z.writestr(f"xl/worksheets/sheet{i}.xml", (
+            z.writestr(part(f"xl/worksheets/sheet{i}.xml"), (
                 '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
                 f'<sheetData>{"".join(out)}</sheetData></worksheet>'))
         if shared:
             items = "".join(f"<si><t>{escape(t)}</t></si>" for t in texts)
-            z.writestr("xl/sharedStrings.xml", (
+            z.writestr(part("xl/sharedStrings.xml"), (
                 f'<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">{items}</sst>'))
 
 
