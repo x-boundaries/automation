@@ -1638,6 +1638,33 @@ class ConsignmentApprovalRowTests(unittest.TestCase):
                           payload["invoice_date"], payload["due_date"]))
         self.assertEqual("https://drive.google.com/file/d/" + PDF_ID + "/view", payload["drive_link"])
 
+    def test_prices_of_the_price_list_go_to_the_poster_and_not_into_the_sheet(self) -> None:
+        """#197 slice S3: the supplier's report has no cost, so the posting lines carry the price list's price."""
+        planned = self.plan(consign.list_checked()["json"])
+        self.assertFalse(planned["approval_problem"])
+        (valid,) = out(ADD, "Validate Row Request", [], {"Approval Settings": [ADD_SETTINGS],
+                                                         "When Called By Another Workflow": [planned["approval_request"]]})
+        self.assertTrue(valid["valid"], valid)
+        payload = json.loads(valid["pending_content"])["payload"]
+        assert_poster_accepts_payload(self, payload)
+        self.assertEqual([(g[0], str(g[3]), price) for g, price in zip(consign.GOODS, consign.LIST_PRICES)],
+                         [(line["item_code"], line["qty"], line["unit_cost"]) for line in payload["lines"]])
+        for price in consign.LIST_PRICES:
+            self.assertNotIn(price, json.dumps(valid["sheet_row"]))
+
+    def test_a_check_again_that_matches_adds_the_row(self) -> None:
+        """A filed MISMATCH, the price list corrected, the email run again: the new note is a MATCH, so the row comes."""
+        wrong = consign.price_sheet(consign.price_rows(consign.changed(consign.GOODS, 0, price=11.40)))
+        filed = consign.ok(consign.decide(consign.list_checked(sheet=wrong)))
+        check = consign.list_checked(list_time="2026-11-06T02:00:00.000Z")
+        prepared = consign.ok(consign.decide(check, consign.as_filed(filed, "FIRST_FILE_")))
+        (verified,) = consign.ok(consign.FilingTests.upload_round(None, prepared, file_id="SECOND_FILE_%d"))
+        refs = {"Supplier Settings": [dict(consign.list_settings(), approval_rows=True)], "Check Invoice": [check["json"]],
+                "Decide What To File": [prepared[0]["json"]], "Verify Stored Files": [verified["json"]]}
+        (planned,) = out(CONSIGN, "Plan Approval Row", [{"gmail_message_id": "18f0a1b2c3d4e5f6"}], refs)
+        self.assertEqual(("FIRST_FILE_0", "SECOND_FILE_0"),
+                         (planned["approval_request"]["pdf_file_id"], planned["approval_request"]["check_note_file_id"]))
+
     def test_no_row_unless_switched_on_and_filed_as_match(self) -> None:
         check = self.match()
         self.assertIsNone(self.plan(check, approval_rows=False)["approval_request"])
