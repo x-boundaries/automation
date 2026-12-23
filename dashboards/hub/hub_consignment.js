@@ -27,7 +27,7 @@
     no_vendor: { why: "No vendor: it is on no Purchase Consignment", fix: "Key the vendor's Purchase Consignment with this item." },
     two_vendors: { why: "On the Purchase Consignments of two or more vendors", fix: "Correct the wrong Purchase Consignment." },
     other_group: { why: "On a Purchase Consignment, but its item group is not a consignment group", fix: "Correct the item group, or the Purchase Consignment." },
-    not_consignment: { why: "No longer a consignment item, with units no vendor was told about or that changed since", fix: "Check why the item changed. If that is wrong, undo it. If it is right, settle these units with the vendor by hand." }
+    not_consignment: { why: "No longer a consignment item, with units no vendor was told about or that changed since", fix: "Check why the item changed. If that is wrong, undo it. If it is right, settle these units with the vendor by hand, once." }
   };
 
   function fail(code, msg) { var e = new Error(msg || code); e.code = code; return e; }
@@ -38,8 +38,13 @@
   function monthLabel(ym) { return MONTHS[+ym.slice(5, 7) - 1] + " " + ym.slice(0, 4); }
   function dayLabel(iso) { return +iso.slice(8, 10) + " " + monthLabel(iso); }
 
+  // Builds that stopped on a lost or damaged private record. They list no month, though earlier ones may be final, and
+  // no later night puts it right: the record has to be restored.
+  var NEEDS_RESTORE = ["consignment_record_failed", "consignment_status_failed"];
+
   /* months(manifest): the months that can be shown, the open one first, then the closed ones, newest first.
-   * state "not_ready": no consignment file has been written yet. first: the month to open on (the newest closed one).
+   * state "not_ready": no month to show yet. "needs_restore": none can be shown until the owner restores the private
+   * record. first: the month to open on (the newest closed one).
    * failed: last night's consignment part did not finish; closed months are still right. missing: closed months the
    * manifest names without a file. */
   function months(man) {
@@ -55,7 +60,8 @@
       else missing.push(monthLabel(m));
     });
     var final = out.filter(function (m) { return m.closed; })[0];
-    return { state: out.length ? "ready" : "not_ready", months: out, first: out.length ? (final || out[0]).key : null, failed: block.status !== "published", missing: missing };
+    var none = NEEDS_RESTORE.indexOf(block.failure_class) >= 0 ? "needs_restore" : "not_ready";
+    return { state: out.length ? "ready" : none, months: out, first: out.length ? (final || out[0]).key : null, failed: block.status !== "published", missing: missing };
   }
 
   // One table of the file as objects, fields found by name.
@@ -126,14 +132,19 @@
     var toFix = table(raw, "to_fix").map(function (r) {
       var reason = REASONS[r.reason];
       if (!reason || !Array.isArray(r.pc_vendors)) throw bad("an item to fix has no known reason");
-      return Object.assign(line(r, screenUnits(r)), { reason: r.reason, why: reason.why, fix: reason.fix, vendors: r.pc_vendors.map(function (v) { return at(raw.vendors, v, "vendor"); }) });
+      var l = line(r, screenUnits(r)), fix = reason.fix;
+      // Units of a month a vendor was told about stay on this list in every later month, settled or not.
+      if (r.reason === "not_consignment" && l.lateFrom.length) fix += " Units of " + l.lateFrom.map(function (m) { return m.month; }).join(", ") + " stay on this list every month: if they are already settled, leave them.";
+      return Object.assign(l, { reason: r.reason, why: reason.why, fix: fix, vendors: r.pc_vendors.map(function (v) { return at(raw.vendors, v, "vendor"); }) });
     }).sort(function (a, b) { return Math.abs(b.total) - Math.abs(a.total) || natural(a.code, b.code); });
     var toFixUnits = addUp(toFix).total;
     if (toFix.length !== counts.to_fix_items || tidy(toFixUnits - counts.to_fix_units) !== 0) throw bad("items to fix are missing");
 
-    var vendors = [], quiet = [];
+    // A vendor named on an item to fix may be owed those units, so it is not one with no units.
+    var vendors = [], quiet = [], named = {};
+    toFix.forEach(function (f) { f.vendors.forEach(function (name) { named[name] = 1; }); });
     raw.vendors.forEach(function (name, i) {
-      if (!byVendor[i]) { quiet.push(name); return; }
+      if (!byVendor[i]) { if (!named[name]) quiet.push(name); return; }
       var list = byVendor[i].sort(function (a, b) { return natural(a.code, b.code); });
       vendors.push(Object.assign({ name: name, items: list, lines: list.filter(function (l) { return l.total; }).length }, addUp(list)));
     });
@@ -181,7 +192,7 @@
   function bytes(o) { return new TextEncoder().encode(JSON.stringify(o)).length; }
   function snapshotAt(model, max) {
     function units(r) { return { sold_before_returns: r.sold, returned: r.returned, stock_issues: r.issued, late_units: r.late, total_units: r.total }; }
-    function withItem(i) { return Object.assign({ item: i.code, description: i.desc }, units(i)); }
+    function withItem(i) { return Object.assign({ item: i.code, description: i.desc }, units(i), i.lateFrom.length ? { late_from: i.lateFrom } : {}); }
     function largest(list) { return max === Infinity ? list : list.slice().sort(function (a, b) { return Math.abs(b.total) - Math.abs(a.total) || natural(a.code, b.code); }).slice(0, max); }
     return {
       period: model.period,
@@ -194,7 +205,7 @@
       totals: units(model.totals), vendors_with_no_units: model.quiet,
       items_to_fix: {
         items: model.toFix.length, units: model.toFixUnits, meaning: "consignment items whose vendor is not clear in AutoCount: in no vendor's figures",
-        list: largest(model.toFix).map(function (f) { return Object.assign(withItem(f), { reason: f.why, vendors: f.vendors }); }), not_listed: Math.max(0, model.toFix.length - max)
+        list: largest(model.toFix).map(function (f) { return Object.assign(withItem(f), { reason: f.why, what_to_do: f.fix, vendors: f.vendors }); }), not_listed: Math.max(0, model.toFix.length - max)
       }
     };
   }

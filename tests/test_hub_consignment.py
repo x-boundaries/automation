@@ -133,6 +133,23 @@ class HubConsignmentTests(nightly.NightTestCase):
         nothing = one("months", {"files": [], "consignment": dict(block, closed_months=[])})
         self.assertEqual((nothing["state"], nothing["failed"]), ("not_ready", True))
 
+    def test_a_lost_private_record_is_never_called_not_ready(self):
+        # The builder then lists no month at all, though earlier ones are final. Waiting does not help: only a restore does.
+        (self.archive / "consignment_reported" / "2026-12.json").write_text("{", encoding="utf-8")
+        result = self.night(nightly.date(2027, 1, 16))
+        self.assertEqual((result.block["failure_class"], result.block["closed_months"]), ("consignment_record_failed", []))
+        status = dict(result.block, failure_class="consignment_status_failed")
+        for block in (result.block, status):
+            got = one("months", {"files": result.files, "consignment": block})
+            self.assertEqual((got["state"], got["months"], got["first"], got["failed"]), ("needs_restore", [], None, True))
+
+    def test_final_months_are_listed_newest_first(self):
+        self.ok(self.night(nightly.date(2027, 3, 1)))
+        result = self.ok(self.night(nightly.date(2027, 3, 2)))
+        got = one("months", {"files": result.files, "consignment": result.block})
+        self.assertEqual([m["key"] for m in got["months"]], ["mtd", "2027-02", "2027-01", "2026-12"])
+        self.assertEqual(got["first"], "2027-02")
+
     def test_a_damaged_manifest_block_never_stops_the_hub(self):
         for block in ("on", {}, {"status": "published", "closed_months": "2026-12", "month_to_date": 5}, {"status": "published", "closed_months": [7, None]}):
             self.assertEqual(one("months", {"files": [None, {}], "consignment": block})["state"], "not_ready")
@@ -181,6 +198,58 @@ class HubConsignmentTests(nightly.NightTestCase):
         self.assertEqual(m["toFixUnits"], 9)
         self.assertNotIn("FAKE-NOPC", [i["code"] for v in m["vendors"] for i in v["items"]])
 
+    def test_a_two_vendor_item_says_correct_the_purchase_consignment(self):
+        fix = next(f for f in one("parse", self.december)["toFix"] if f["reason"] == "two_vendors")
+        self.assertRegex(fix["why"], "two or more vendors")
+        self.assertRegex(fix["fix"], "wrong Purchase Consignment")
+
+    def leave(self):
+        """FAKE-1 was told to its vendor for December, then a December return is keyed and it leaves consignment."""
+        self.book.move("FAKE-1", "2026-12-31", "CN", 2)
+        self.book.con.execute("DELETE FROM dbo.PurchaseConsignmentDTL WHERE ItemCode='FAKE-1'")
+        self.items["FAKE-1"] = nightly.master("FAKE-1", group="XB")
+
+    def test_an_item_that_left_consignment_names_the_month_and_is_settled_once(self):
+        self.leave()
+        seen = []
+        for today, month in ((nightly.date(2027, 2, 1), "2027-01"), (nightly.date(2027, 3, 1), "2027-02")):
+            self.ok(self.night(today))
+            raw = self.file("consignment", month)
+            fix = next(f for f in one("parse", raw)["toFix"] if f["code"] == "FAKE-1")
+            self.assertEqual(fix["reason"], "not_consignment")
+            self.assertRegex(fix["why"], "No longer a consignment item")
+            self.assertRegex(fix["fix"], r"by hand, once\..*Dec 2026.*every month.*already settled")
+            self.assertIn({"month": "Dec 2026", "units": 3}, fix["lateFrom"])      # 5 keyed late, 2 back
+            seen.append(fix["lateFrom"])
+            chat = next(f for f in one("snapshot", raw, 0)["items_to_fix"]["list"] if f["item"] == "FAKE-1")
+            self.assertEqual((chat["late_from"], chat["what_to_do"]), (fix["lateFrom"], fix["fix"]))
+        self.assertGreater(len(seen[1]), len(seen[0]))              # January's own units come up again in February
+
+    def test_only_an_item_that_left_is_told_to_settle_once(self):
+        for f in one("parse", self.january)["toFix"]:
+            self.assertNotRegex(f["fix"], "once|every month")
+            self.assertEqual(f["lateFrom"], [{"month": "Dec 2026", "units": f["late"]}])
+
+    def test_stock_issues_found_late_are_late_units(self):
+        self.book.issue("2026-12-22", "Fake warranty", [("FAKE-3", 4)])
+        self.ok(self.night(nightly.date(2027, 1, 16)))
+        item = self.vendor(one("parse", self.mtd[-1]), "Fake Lamps")["items"][0]
+        self.assertEqual([item[k] for k in ("code", "sold", "issued", "late", "total")], ["FAKE-3", 0, 0, 4, 4])
+        self.assertEqual(item["lateFrom"], [{"month": "Dec 2026", "units": 4}])
+
+    def test_a_vendor_with_units_on_items_to_fix_is_not_said_to_have_none(self):
+        # Fake Lamps sold only the two-vendor item and the wrong-group item: no row of its own, but not "no units".
+        raw = copy.deepcopy(self.december)
+        for r in [r for r in raw["rows"] if raw["vendors"][r[0]] == "Fake Lamps"]:
+            raw["rows"].remove(r)
+            for name, n in zip(raw["fields"][2:], r[2:]):
+                raw["counts"][name] -= n
+            raw["counts"]["rows"] -= 1
+            raw["counts"]["vendors_with_units"] -= 1
+        m, chat = run(["parse", raw], ["snapshot", raw, 0])
+        self.assertEqual([v["name"] for v in m["vendors"]], ["Fake Bottles Pte Ltd"])
+        self.assertEqual((m["quiet"], chat["vendors_with_no_units"]), (["Fake Quiet Vendor"], ["Fake Quiet Vendor"]))
+
     def test_units_to_check_by_hand_are_listed(self):
         raw = copy.deepcopy(self.december)
         raw["own_stock"] = [[0, 0, "2026-12", 4, 1]]
@@ -212,6 +281,9 @@ class HubConsignmentTests(nightly.NightTestCase):
                                                                              r["counts"].update(qty=r["counts"]["qty"] + 1)), "consign_unreadable"),
             "a late row with no month": (lambda r: r["late"].append([0, 0, "2026-13", 1, 0]), "consign_unreadable"),
             "a row missing": (lambda r: r["rows"].pop(), "consign_unreadable"),
+            "more rows counted than listed": (lambda r: r["counts"].update(rows=r["counts"]["rows"] + 1), "consign_unreadable"),
+            "more vendors counted than listed": (lambda r: r["counts"].update(vendors_with_units=9), "consign_unreadable"),
+            "an unknown reason": (lambda r: r["to_fix"][0].__setitem__(1, "new_reason"), "consign_unreadable"),
             "a to-fix row missing": (lambda r: r["to_fix"].pop(), "consign_unreadable"),
             "a total changed": (lambda r: r["counts"].update(sold=1), "consign_unreadable"),
             "no such vendor": (lambda r: r["rows"][0].__setitem__(0, 7), "consign_unreadable"),
@@ -293,7 +365,10 @@ class HubConsignmentTests(nightly.NightTestCase):
         self.assertEqual(full["items_to_fix"]["units"], 9)
         self.assertEqual(len(full["vendors"][0]["items"]), 4)
         self.assertEqual((len(short["vendors"][0]["items"]), short["vendors"][0]["items_not_listed"]), (0, 4))
-        self.assertIn("still open", one("snapshot", self.january, 0)["status"])
+        january = one("snapshot", self.january, 0)
+        self.assertIn("still open", january["status"])
+        self.assertEqual(january["vendors"][0]["items"][0]["late_from"], [{"month": "Dec 2026", "units": 5}])
+        self.assertNotIn("late_from", full["vendors"][0]["items"][0])
 
     def test_a_big_month_still_fits_what_the_chat_may_read(self):
         # The chat refuses a view over 31,000 bytes, so long lists are cut, said so, and every total stays.
