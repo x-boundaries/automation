@@ -1,0 +1,7 @@
+{
+  "schema": "xb.directlocal.member_email_fill.settings.v1",
+  "mode": "off",
+  "shop_email_domains": ["shop.example.com"],
+  "birthday_month_metafield": {"namespace": "custom", "key": "birthday_month"},
+  "max_saves_per_run": 3
+}

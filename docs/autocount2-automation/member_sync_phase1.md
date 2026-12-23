@@ -1208,7 +1208,9 @@ python directlocal\xb_member_sync.py link-pair --config <config> --undo --custom
 - **What an undo does not take back** (listed in its output as
   `not_taken_back`): anything a tool already did from the link in its own
   system, namely Shopify customer tags the tags tool set, a member discount
-  or claim in the member core, and any AutoCount change (MemberType). The
+  or claim in the member core, and any AutoCount change (MemberType, or the
+  sign-up's email: the member core takes that one back itself on its next
+  run when its email step is on, else with `email-undo`). The
   output's `seen` shows what the sync can see of those: whether the member
   core holds a claim for either side, and the sync's own writes for either
   side since the link. Check and reverse those by hand.

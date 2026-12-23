@@ -56,6 +56,7 @@ Some runbooks still quote the older style. Read them with this table.
 | `[XB accounts] Invoices to approve ...`, `Invoice posting ...` | `[ AP Approvals ] ...` |
 | `[XB accounts TEST] Intake trial copy ...` | `[ SIMBA Bills Test ] ...`, `[ Town Council Notices Test ] ...` or `[ Consignment Check Test ] ...` |
 | `[XB sales] Weekly sales ...`, `Monthly sales ...` | `[ Weekly Sales ] ...`, `[ Monthly Sales ] ...` |
+| (new) the monthly stock issue email, and its alert | `[ Monthly Stock Issues ] ...`, `[ Monthly Stock Issues ] Email Not Sent` |
 
 Not changed: the member welcome email, and the EnergyGrid downloader's own bill emails (planned for its next release).
 
