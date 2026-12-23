@@ -1134,6 +1134,29 @@ class DriveSafeWriteTests(MirrorTestBase):
         self.assertEqual(self.log_status()["reason"], "marker_missing")
         self.assertTrue(folder.is_dir())
 
+    def test_folder_that_appears_at_the_status_name_during_a_copy_is_kept(self):  # #538 row 17
+        """The check before the copy saw a file there; the clean-up then finds somebody's folder instead."""
+        self.assertEqual(self.run_mirror(), 0)
+        head = self.commit_changes()
+        real_sync, made = mirror.sync_into_target, []
+
+        def folder_appears_then_sync(*args):
+            self.assertEqual(self.target_status()["status"], "running", "the copy must be under way")
+            made.append(self.folder_at_status_name("figures.csv"))
+            return real_sync(*args)
+
+        with mock.patch("time.sleep"), \
+                mock.patch.object(mirror, "sync_into_target", side_effect=folder_appears_then_sync):
+            code = self.run_mirror()
+        kept = made[0] / "figures.csv"
+        self.assertTrue(kept.is_file(), "the clean-up deleted somebody's folder at the status file's name")
+        self.assertEqual(kept.read_bytes(), b"somebody's file\n")
+        self.assertFalse((self.target / "docs" / "old").exists(), "the clean-up itself must have run")
+        self.assertEqual((code, self.log_status()["reason"]), (mirror.EXIT_SYNC, "status_write_failed"))
+        os.rename(made[0], self.shared / "moved out")
+        self.assertEqual(self.run_mirror(), 0, self.last_stdout)
+        self.assert_complete_copy_of(head)
+
     def test_file_held_for_a_moment_is_retried(self):
         real, calls = exporter.overwrite_in_place, []
 
