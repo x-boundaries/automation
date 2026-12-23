@@ -10,7 +10,8 @@
  * ever written, so a cell starting "=", "+", "-" or "@" stays text. The file holds no author, no time and nothing
  * about the viewer.
  *
- * Input: { sheets: [{ name, columns: [{ label }], rows: [[cell]] }] }, a cell being null (empty), { t: "s", v: text },
+ * Input: { sheets: [{ name, columns: [{ label }], rows: [[cell]], notes: [text] }] }, notes (optional) being lines
+ * under the table after an empty row, a cell being null (empty), { t: "s", v: text },
  * { t: "n", v: number, fmt } or { t: "d", v: days since 1 Jan 1970, fmt } (XBHubTables.sheet makes these).
  */
 (function (root, factory) {
@@ -88,7 +89,7 @@
     return c.t === "d" ? 11 : String(Math.round(Math.abs(c.v))).length + 5;
   }
   function sheetXml(s) {
-    var cols = s.columns, rows = s.rows, width = cols.length;
+    var cols = s.columns, rows = s.rows, width = cols.length, notes = s.notes || [];
     rows.forEach(function (r) { if (!Array.isArray(r) || r.length !== width) throw fail("xlsx_shape", "a row does not match the columns"); });
     var widths = cols.map(function (c, j) {
       var w = String(c.label).length + 2;
@@ -96,7 +97,7 @@
       return Math.min(Math.max(w, 8), 60);
     });
     var out = [XML, '<worksheet xmlns="' + NS_MAIN + '" xmlns:r="' + NS_REL + '">',
-      '<dimension ref="A1:' + colName(Math.max(width, 1) - 1) + (rows.length + 1) + '"/>',
+      '<dimension ref="A1:' + colName(Math.max(width, 1) - 1) + (rows.length + 1 + (notes.length ? notes.length + 1 : 0)) + '"/>',
       '<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>',
       "<cols>" + widths.map(function (w, j) { return '<col min="' + (j + 1) + '" max="' + (j + 1) + '" width="' + w + '" customWidth="1"/>'; }).join("") + "</cols>",
       "<sheetData>",
@@ -105,6 +106,10 @@
       }).join("") + "</row>"];
     rows.forEach(function (r, i) {
       out.push('<row r="' + (i + 2) + '">' + r.map(function (c, j) { return cellXml(c, colName(j) + (i + 2)); }).join("") + "</row>");
+    });
+    notes.forEach(function (n, i) {
+      var at = rows.length + 3 + i;
+      out.push('<row r="' + at + '">' + cellXml({ t: "s", v: n }, "A" + at) + "</row>");
     });
     out.push("</sheetData></worksheet>");
     return out.join("");

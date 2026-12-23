@@ -1,9 +1,10 @@
 {
+  "cost_note": "Example only: costs of FAKE-BRAND are being checked, so its margin can still change.",
   "notes": [
     "Example settings for scripts/sales_margin_build.py. Every code here is fake; the real settings file lives on the AutoCount VM only.",
     "Store views follow the read-only VM proof of 1 Dec 2026: the MG store is till (POS) receipts by till outlet. The JBM store is the receipts of the JBM till, which posts as its own till outlet and sells from the marketplace stock location (owner, 1 Dec 2026, after checking with the store). See docs/autocount2-automation/sales_margin_runbook.md.",
     "The Unicart+ order status is not stored per order, so the job passes no --pending-orders and Lazada months turn final by the re-save window. pending_orders stays as an option.",
-    "customer_groups splits the rest channel (other) by customer. The real customer list is private and lives only in the VM settings; a customer not listed takes default_group and is counted on Data checks (owner, 8 Dec 2026). placeholder_item_codes: the order sync's item for a line it could not match to a SKU."
+    "customer_groups splits the rest channel (other) by customer. The real customer list is private and lives only in the VM settings; a customer not listed takes default_group and is counted on Data checks (owner, 8 Dec 2026). placeholder_item_codes: the order sync's item for a line it could not match to a SKU. cost_note: one line shown beside every margin (feed, workbooks, Hub); leave it out when there is nothing to say. The real wording is private."
   ],
   "platforms": {
     "FAKE-DEBTOR-SHOPEE": "Shopee",

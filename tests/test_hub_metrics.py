@@ -571,6 +571,35 @@ class ReportTests(HubCase):
         self.assertEqual(r["marketing"]["state"], "none")
         self.assertEqual(r["marketing"]["text"], "Marketing spend outside AutoCount is not included.")
 
+    def moved(self, change=-2.05, **entry):
+        """The fixture's feed with a cost note, and a Final month (Oct) whose cost has moved in AutoCount since."""
+        f = copy.deepcopy(self.main["feed"])
+        f["cost_note"] = "Made-up cost note."
+        f["months"][0]["changed_since_final"] = {"checked": True, "documents": 0,
+                                                 "cost": {"documents": 3, "then": 100.10, "now": round(100.10 + change, 2), "change": change, **entry}}
+        return f
+
+    def test_the_report_carries_the_cost_note_and_a_moved_cost(self):
+        # #520 row 43. The screen, the email copy, the PDF and the sent copy all print these notes.
+        before = self.main_call("report", month="2026-10")["notes"]
+        said = "AutoCount now has another cost for 3 documents of Oct 2026: S$2.05 less in all, every channel together. Figures shown here stay as they were read."
+        self.assertEqual(self.call(fn="report", itemDays=self.main["item_days"], feed=self.moved(), month="2026-10")["notes"], before + ["Made-up cost note.", said])
+        level = self.call(fn="report", itemDays=self.main["item_days"], feed=self.moved(change=0), month="2026-10")["notes"][-1]
+        self.assertIn(": the same in all", level)  # two documents that cancel out still moved
+        self.assertEqual(self.call(fn="report", itemDays=self.main["item_days"], feed=self.moved(), month="2026-11")["notes"][3:], ["Made-up cost note."])
+
+    def test_a_moved_cost_that_does_not_add_up_is_refused(self):
+        self.assertEqual(self.error(fn="report", itemDays=self.main["item_days"], feed=self.moved(change=1.0, now=100.10), month="2026-10"), "feed_inconsistent")
+        note = {**self.main["feed"], "cost_note": 5}
+        self.assertEqual(self.error(fn="report", itemDays=self.main["item_days"], feed=note, month="2026-10"), "shape")
+
+    def test_home_names_a_final_month_whose_cost_moved_whatever_month_is_open(self):
+        alerts = self.call(fn="alerts", itemDays=self.main["item_days"], feed=self.moved(), month="2026-11")
+        (item,) = [a for a in self.call(fn="attention", alerts=alerts)["items"] if a["kind"] == "cost_moved"]
+        self.assertEqual((item["title"], item["open"], item["page"]), ("The cost of Oct 2026 changed in AutoCount after the month was final", "Open Data issues", "checks"))
+        self.assertIn("S$2.05 less", item["detail"])
+        self.assertNotIn("cost_moved", {a["kind"] for a in self.main_call("alerts", month="2026-11")})
+
     def test_missing_budget_shows_no_budget_loaded_yet(self):
         """Draft UAT: a missing budget gives "No budget loaded yet"; never a made-up figure."""
         r = self.main_call("report", month="2026-10")

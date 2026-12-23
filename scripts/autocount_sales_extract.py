@@ -24,6 +24,9 @@ notes of every kept month that AutoCount changed after that month was last read 
 Final": shown on Data checks and in the warnings, never re-read automatically; a re-read still
 needs the owner's OK and the archived file set aside by hand), and (b) the delivery-order units
 not yet invoiced. Counts only, in the manifest; no figure in the feed or the workbooks changes.
+It also reads the cost AutoCount has now for each document of a kept month and says how many differ from
+the archived file ("cost moved since Final", #520 row 43): AutoCount works costs out again without
+saving the document, so (a) cannot see it. The kept month stays as it was here too.
 It also notes when the newest Shopee, Lazada and Shopify invoice was created (a time per channel,
 nothing else), so the daily health check can say when SiteGiant stops posting one (#520 row 11a).
 
@@ -309,11 +312,31 @@ DELIVERED_NOT_INVOICED_QUERY = (
 NEWEST_INVOICE_CREATED_QUERY = (
     "SELECT MAX(x.CreatedTimeStamp) AS LastCreated FROM dbo.IV AS x WHERE x.Cancelled = N'F' AND x.DebtorCode = ?"
 )
+# "Cost moved since Final" (#520 row 43): the cost AutoCount has now, per document of one kept month. The
+# same tables, columns, signs and filters as the two line queries above, so an untouched month gives the
+# archived file's own costs. Till cost counts only the items on the receipt, as the line query does.
+COST_NOW_QUERY = (
+    "SELECT N'IV' AS DocType, x.DocNo, SUM(t.LocalTotalCost) AS Cost FROM dbo.IV AS x "
+    "INNER JOIN dbo.IVDTL AS t ON t.DocKey = x.DocKey "
+    "WHERE x.Cancelled = N'F' AND x.DocDate >= ? AND x.DocDate < ? GROUP BY x.DocNo "
+    "UNION ALL SELECT N'CN' AS DocType, x.DocNo, -SUM(CAST(t.Qty * t.UnitCost AS decimal(25, 8))) AS Cost FROM dbo.CN AS x "
+    "INNER JOIN dbo.CNDTL AS t ON t.DocKey = x.DocKey "
+    "WHERE x.Cancelled = N'F' AND x.DocDate >= ? AND x.DocDate < ? GROUP BY x.DocNo"
+)
+POS_COST_NOW_QUERY = (
+    "SELECT N'POS' AS DocType, p.DocNo, -SUM(s.Qty * s.Cost) AS Cost FROM dbo.Pos AS p "
+    "INNER JOIN dbo.PosTerminal AS t ON t.TerminalID = p.TerminalID "
+    "INNER JOIN dbo.StockDTL AS s ON s.DocKey = p.DocKey AND s.DocType = N'OS' "
+    "WHERE p.Cancelled = N'F' AND p.DocDate >= ? AND p.DocDate < ? "
+    "AND EXISTS (SELECT 1 FROM dbo.PosDtl AS d WHERE d.DocKey = p.DocKey AND d.ItemCode = s.ItemCode) GROUP BY p.DocNo"
+)
 # Query name -> (text, marker count).
 CHECK_QUERIES = {
     "changed_since_read": (CHANGED_SINCE_READ_QUERY, 6),
     "delivered_not_invoiced": (DELIVERED_NOT_INVOICED_QUERY, 0),
     "newest_invoice_created": (NEWEST_INVOICE_CREATED_QUERY, 1),
+    "cost_now": (COST_NOW_QUERY, 4),
+    "pos_cost_now": (POS_COST_NOW_QUERY, 2),
 }
 
 # Contract: one SELECT each. No write or DDL keyword, no INTO, EXEC, separator or comment. Same
@@ -914,6 +937,29 @@ def changed_summary(rows, since, basis):
             "last_change": last.isoformat() if last else None}
 
 
+def cost_moved(archived_body, rows):
+    """How far the cost of one kept month has moved since it was read: its archived file against the cost
+    AutoCount has now for each document (rows of the cost_now queries). Pure.
+
+    Documents are compared to the cent. One that is only on one side (added, cancelled or moved to another
+    month) counts too. Till receipts count only when the archived file has them: a month read before
+    they were switched on is not short of them."""
+    cents = Decimal("0.01")
+    then, now = {}, {}
+    for row in csv.DictReader(io.StringIO(gzip.decompress(archived_body).decode("utf-8"), newline="")):
+        key = (row["doc_type"], row["doc_no"])
+        then[key] = then.get(key, Decimal(0)) + Decimal(row["cost"])
+    kinds = {"IV", "CN"} | {doc_type for doc_type, _ in then}
+    for row in rows:
+        key = (_text(row.get("DocType")), _text(row.get("DocNo")))
+        if key[0] in kinds:
+            now[key] = now.get(key, Decimal(0)) + _number(row.get("Cost"))
+    moved = [key for key in then.keys() | now.keys()
+             if then.get(key, Decimal(0)).quantize(cents) != now.get(key, Decimal(0)).quantize(cents)]
+    before, after = (sum(part.values(), Decimal(0)).quantize(cents) for part in (then, now))
+    return {"documents": len(moved), "then": float(before), "now": float(after), "change": float(after - before)}
+
+
 def delivered_summary(rows):
     """Delivery-order units not yet invoiced, per DO month and location, sorted. Counts only."""
     out = []
@@ -1100,7 +1146,7 @@ class SalesExtractRun:
     def read_months(self, months_for, checks_for=None, accounts=None):
         """Open a session per attempt, check the identity, read the SQL time, plan the months
         (months_for(current month) -> months) and read each month twice. Then, on the same
-        connection, the checks: checks_for() -> {kept month: last read time}, and accounts, channel ->
+        connection, the checks: checks_for() -> {kept month: last read time or None}, and accounts, channel ->
         customer accounts whose newest invoice is dated. Returns a snapshot."""
         read = self.settings["read"]
         include_pos = self.settings["extract"]["include_pos"]
@@ -1130,7 +1176,7 @@ class SalesExtractRun:
                             stable = False
                             break
                         data[month] = first
-                    checks = self._read_checks(session, checks_for, accounts) if stable else None
+                    checks = self._read_checks(session, checks_for, accounts, include_pos) if stable else None
             except SourceLockTimeout:
                 last_failure = (FAILURE_LOCK_TIMEOUT, "Lock timeout on every attempt")
                 continue
@@ -1145,16 +1191,20 @@ class SalesExtractRun:
         raise failure
 
     @staticmethod
-    def _read_checks(session, checks_for, accounts=None):
-        """Counts and times only, read once: changed documents per kept month, DO units not invoiced
-        and when each channel's newest invoice was created."""
-        changed = {}
+    def _read_checks(session, checks_for, accounts=None, include_pos=False):
+        """Read once: per kept month its changed documents and the cost its documents have now, DO units not
+        invoiced and when each channel's newest invoice was created. The costs are only compared here."""
+        changed, costs = {}, {}
         for month, since in sorted((checks_for() if checks_for else {}).items()):
             start, end = month_window(month)
-            changed[month] = session.read_check("changed_since_read", (start, end, since) * 2)
+            if since is not None:
+                changed[month] = session.read_check("changed_since_read", (start, end, since) * 2)
+            costs[month] = session.read_check("cost_now", (start, end) * 2)
+            if include_pos:
+                costs[month] = costs[month] + session.read_check("pos_cost_now", (start, end))
         arrivals = {channel: [row for code in codes for row in session.read_check("newest_invoice_created", (code,))]
                     for channel, codes in (accounts or {}).items()}
-        return {"changed": changed, "delivered": session.read_check("delivered_not_invoiced", ()),
+        return {"changed": changed, "costs": costs, "delivered": session.read_check("delivered_not_invoiced", ()),
                 "arrivals": arrivals}
 
     @staticmethod
@@ -1189,6 +1239,8 @@ class SalesExtractRun:
             "warning_count": 0,
             # Kept (Final) months that AutoCount changed after their last read: {month: documents}.
             "changed_since_final": None,
+            # Kept months whose cost is no longer what was read: {month: documents}.
+            "cost_moved_since_final": None,
         }
         lock_path = None
         staging = None
@@ -1215,7 +1267,7 @@ class SalesExtractRun:
                     if month not in read_at:
                         body = self.line_path(self.archive_root / LINES_DIR, month).read_bytes()
                         read_at[month] = month_read_at(month, previous_manifest, body)
-                return {m: read_at[m][0] for m in plan["kept"] if read_at[m][0] is not None}
+                return {m: read_at[m][0] for m in plan["kept"]}
 
             self.source = self.source or SqlServerSource(self.settings, **(
                 {"credential_reader": self.credential_reader} if self.credential_reader else {}))
@@ -1249,6 +1301,7 @@ class SalesExtractRun:
                 body = path.read_bytes()
                 since, basis = read_at[month]
                 changed[month] = changed_summary(snapshot["checks"]["changed"].get(month), since, basis)
+                changed[month]["cost"] = cost_moved(body, snapshot["checks"]["costs"][month])
                 summaries[month] = {"source": "kept", "sha256": hashlib.sha256(body).hexdigest(),
                                     # Carried forward only when an earlier run recorded it.
                                     "read_at_local": since.isoformat() if basis == READ_AT_RECORDED else None,
@@ -1258,7 +1311,13 @@ class SalesExtractRun:
                     self.warnings.append(
                         "%s: %d document(s) changed in AutoCount after this kept month was last read; "
                         "it is not read again without an owner OK" % (month, changed[month]["documents"]))
+                if changed[month]["cost"]["documents"]:
+                    self.warnings.append(
+                        "%s: AutoCount now has another cost for %d document(s) of this kept month; its figures stay as "
+                        "they were read, and it is not read again without an owner OK" % (month, changed[month]["cost"]["documents"]))
             status["changed_since_final"] = {m: c["documents"] for m, c in sorted(changed.items()) if c["documents"]}
+            status["cost_moved_since_final"] = {
+                m: c["cost"]["documents"] for m, c in sorted(changed.items()) if c["cost"]["documents"]}
             changed_path = staging / CHANGED_SINCE_FINAL_NAME
             changed_path.write_bytes(stock.json_bytes(changed))
             line_paths = [month_files[m][0] if m in month_files else self.line_path(self.archive_root / LINES_DIR, m)
@@ -1308,6 +1367,7 @@ class SalesExtractRun:
                 # Data checks (#246 L8-B, #520 row 11a): counts and times only, never a customer, document or
                 # amount.
                 "changed_since_final": status["changed_since_final"],
+                "cost_moved_since_final": status["cost_moved_since_final"],
                 "data_checks": {
                     "delivered_not_invoiced": delivered_summary(snapshot["checks"]["delivered"]),
                     "customer_group_unmatched": summary.get("customer_group_unmatched"),

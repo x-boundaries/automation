@@ -11,9 +11,10 @@ import json
 import shutil
 import tempfile
 import unittest
+import zipfile
 from decimal import Decimal
 
-from tests.test_sales_margin_build import BuildRun, TempDirCase, model
+from tests.test_sales_margin_build import SETTINGS, BuildRun, TempDirCase, model
 
 
 def lines_total(rows, month, debtors, field="subtotal"):
@@ -153,6 +154,31 @@ class HubDataCompletenessTest(TempDirCase):
             self.assertEqual(len(books), 2)
             for book in books:
                 self.assertEqual(book.read_bytes(), (without.out / "finance" / month / book.name).read_bytes(), book.name)
+
+    def test_the_cost_note_is_beside_every_margin_or_nowhere(self):
+        """#520 row 43. The example settings carry a made-up note; the real one is in the private settings."""
+        note = json.loads(SETTINGS.read_text(encoding="utf-8"))["cost_note"]
+        with_note = self.ok()
+        without = self.other_build(settings=self.settings_with(lambda raw: raw.pop("cost_note")))
+        self.assertEqual(with_note.feed["cost_note"], note)
+        self.assertNotIn("cost_note", without.feed)
+        for run, wanted in ((with_note, True), (without, False)):
+            books = sorted((run.out / "finance").glob("*/*.xlsx"))
+            self.assertEqual(len(books), 2 * len(run.feed["months"]))
+            for book in books:
+                with zipfile.ZipFile(book) as parts:
+                    text = "".join(parts.read(name).decode("utf-8") for name in parts.namelist())
+                self.assertEqual(text.count(note), 1 if wanted else 0, book.name)
+        # Nothing for the sales team: their files hold no margin.
+        self.assertFalse([p for p in (with_note.out / "sales").rglob("*") if p.is_file() and note.encode() in p.read_bytes()])
+        for m, other in zip(with_note.feed["months"], without.feed["months"]):
+            self.assertEqual(m, other)
+
+    def test_a_cost_note_must_be_one_short_line(self):
+        for bad in (5, None, "two\nlines", " padded", "x" * 401):
+            with self.subTest(bad=bad), self.assertRaises(model.BuildError) as caught:
+                model.load_settings({**json.loads(SETTINGS.read_text(encoding="utf-8")), "cost_note": bad})
+            self.assertEqual(caught.exception.failure_class, "settings")
 
     def test_changed_since_final_is_shown_and_changes_no_figure(self):
         # The VM saw 67 October invoices edited after October went Final (8 Dec 2026, check C10).
