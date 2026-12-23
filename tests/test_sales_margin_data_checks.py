@@ -7,12 +7,14 @@ config/sales_margin.example.json); every expected figure is worked out from the 
 """
 
 import gzip
+import hashlib
 import json
 import shutil
 import tempfile
 import unittest
 import zipfile
 from decimal import Decimal
+from pathlib import Path
 
 from tests.test_sales_margin_build import SETTINGS, BuildRun, TempDirCase, model
 
@@ -154,6 +156,8 @@ class HubDataCompletenessTest(TempDirCase):
         lines = (self.write_lines("lines.csv", header, rows),)
         item_list = self.write("item_brands.json", json.dumps({"zp003": " Icebreaker ", "ZP999": "NOT-SOLD"}))
         run = self.ok("--item-brands", item_list, lines=lines)
+        self.assertEqual(run.feed["inputs"]["item_brands"],
+                         {"name": "item_brands.json", "rows": 2, "sha256": hashlib.sha256(Path(item_list).read_bytes()).hexdigest()})
         oct_items = {(i["platform"], i["item_code"]): i for i in run.month("2026-10")["items"]}
         self.assertEqual((oct_items[("Shopee", "ZP003")]["brand"], oct_items[("Shopee", "ZP003")]["brand_source"]),
                          ("ICEBREAKER", "item_brand"))

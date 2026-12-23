@@ -360,6 +360,8 @@ on:
       - "dashboards/hub/hub_notes.css"
       - "dashboards/hub/hub_notes.js"
       - "tests/test_hub_notes.py"
+      - "dashboards/hub/hub_marketplace.js"
+      - "tests/test_hub_marketplace.py"
       - "dashboards/ap_approvals/approval_page.html"
       - "tests/test_ap_approval_page.py"
       - "tests/fixtures/ap_approval_page_stub.js"

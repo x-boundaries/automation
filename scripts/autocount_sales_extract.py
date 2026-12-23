@@ -1218,7 +1218,16 @@ class SalesExtractRun:
         arrivals = {channel: [row for code in codes for row in session.read_check("newest_invoice_created", (code,))]
                     for channel, codes in (accounts or {}).items()}
         return {"changed": changed, "costs": costs, "delivered": session.read_check("delivered_not_invoiced", ()),
-                "arrivals": arrivals, "item_brands": session.read_check("item_brands", ())}
+                "arrivals": arrivals, "item_brands": SalesExtractRun._read_item_brands(session)}
+
+    @staticmethod
+    def _read_item_brands(session):
+        """The item list only names brands, so when this one query fails the night goes on without it (None).
+        Read last, and not again: a lock timeout here must not read every month again."""
+        try:
+            return session.read_check("item_brands", ())
+        except (SourceLockTimeout, SourceReadError):
+            return None
 
     @staticmethod
     def _read_month(session, start, end, include_pos):
@@ -1333,8 +1342,16 @@ class SalesExtractRun:
                 m: c["cost"]["documents"] for m, c in sorted(changed.items()) if c["cost"]["documents"]}
             changed_path = staging / CHANGED_SINCE_FINAL_NAME
             changed_path.write_bytes(stock.json_bytes(changed))
-            brands_path = staging / ITEM_BRANDS_NAME
-            brands_path.write_bytes(stock.json_bytes(item_brands(snapshot["checks"]["item_brands"])))
+            brand_rows = snapshot["checks"]["item_brands"]
+            brands, brands_path = item_brands(brand_rows or []), None
+            if brands:
+                brands_path = staging / ITEM_BRANDS_NAME
+                brands_path.write_bytes(stock.json_bytes(brands))
+            else:
+                self.warnings.append(
+                    "item_brands: the item list %s, so brands come from the sales lines this time. An item whose brand "
+                    "was filled in later can read \"Brand missing in AutoCount\". No figure is affected"
+                    % ("could not be read" if brand_rows is None else "came back empty"))
             line_paths = [month_files[m][0] if m in month_files else self.line_path(self.archive_root / LINES_DIR, m)
                           for m in sorted(plan["read"] + plan["kept"])]
 
