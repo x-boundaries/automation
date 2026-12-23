@@ -299,7 +299,8 @@ GROUP BY h.Cancelled;
 --     12c. Consignment units per month and DocType: items of the consignment group, or on a Purchase
 --     Consignment that is not cancelled. For one month, UnitsOut minus UnitsIn of OS, IV, DO and CN
 --     together is sold, and of SI is issued. Compare them with the month file's vendor rows plus its
---     to_fix rows. Use the VM's groups, doc_types and exclude_item_codes if they differ.
+--     to_fix rows (not the not_consignment ones) plus its own_stock rows of that month: this query knows
+--     only what is consignment now. Use the VM's groups, doc_types and exclude_item_codes if they differ.
 SELECT
     CONVERT(char(7), d.DocDate, 126) AS StockMonth,
     d.DocType,

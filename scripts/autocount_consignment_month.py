@@ -13,6 +13,8 @@ Files:
 * consignment_mtd.json.gz         the running month, replaced nightly, not for invoicing
 * consignment_reported/<YYYY-MM>.json  the private record of what each closed month reported (server
                                   only, never in Drive). It is what makes a month closed.
+* consignment_status.json         the private record of which items were consignment, and since when, as
+                                  the builds saw it (server only, never in Drive)
 
 How units are counted (VM data check, 22 Dec 2026): sold = units out on the sales DocTypes minus
 units back, the same rule as the sales file; issued = units out on stock issues (SI, header ISS) that
@@ -23,6 +25,11 @@ Each unit is reported to a vendor once. A closed month's file never changes. Eve
 month since first_month again, and when an earlier month now has more or fewer units than were reported,
 the difference goes into the new month as late units. Units without a clear vendor stay on the to-fix
 list, month after month, until purchasing fixes AutoCount.
+
+Units count only from the days an item was consignment. AutoCount keeps no history of that, and a
+Purchase Consignment is often keyed after the first sale, so its date cannot tell: each build notes
+which items it saw as consignment. Units an item sold before it was first seen as consignment were our
+own stock: they go to no vendor and are listed once under own_stock.
 
 Privacy: no price, cost, amount, document number, creditor code, debtor or customer leaves SQL Server.
 The issue description is free text that holds staff names, so it is only compared inside SQL Server
@@ -47,9 +54,11 @@ MONTH_NAME = "consignment_%s.json.gz"
 ISSUES_NAME = "stock_issues_%s.json.gz"
 MTD_NAME = "consignment_mtd.json.gz"
 RECORD_DIR = "consignment_reported"
+STATUS_NAME = "consignment_status.json"
 MONTH_SCHEMA = "xb.ac2.consignment_month"
 ISSUES_SCHEMA = "xb.ac2.stock_issues_month"
 RECORD_SCHEMA = "xb.ac2.consignment_reported"
+STATUS_SCHEMA = "xb.ac2.consignment_status"
 SCHEMA_VERSION = 1
 RECORD_FILE_RE = re.compile(r"\A(\d{4}-\d{2})\.json\Z")
 
@@ -73,7 +82,7 @@ ZERO = Decimal(0)
 
 
 class RecordError(ValueError):
-    """The private record is missing, damaged or out of order. Never repaired by a new count."""
+    """A private record is missing, damaged or out of order. Never repaired by a new count."""
 
 
 # ---------------------------------------------------------------------------------------------
@@ -233,6 +242,10 @@ class Scope:
     def is_consignment(self, code):
         return self.in_group(code) or code in self._names
 
+    def codes(self):
+        """Every item AutoCount knows now: the item master and the Purchase Consignment lines."""
+        return set(self._items) | set(self._names)
+
     def pc_vendors(self, code):
         return sorted(n for n in self._names.get(code, ()) if n)
 
@@ -256,12 +269,80 @@ class Scope:
                 analysis.clean(item.get("ItemBrand")), analysis.clean(item.get("ItemClass")), analysis.group_of(item)]
 
 
-def count_units(rows, cfg, scope, last_day):
-    """{month: {item: {sold, returned, issued, adjusted_out}}} from the units read, every item."""
-    out = {}
+class ItemStatus:
+    """Which days each item was consignment, as the builds saw it.
+
+    A change counts from the day of the first build that sees it: units dated earlier are not certain, so
+    they never go to a vendor. An item seen for the first time is taken as always having been what it is.
+    """
+
+    def __init__(self, start=None, now=None, changes=None):
+        self.start = start            # day of the first build that looked, as text
+        self._now = now or {}         # {item: True while consignment}
+        self._changes = changes or {}  # {item: [[day, True or False], ...]}, oldest first, each one a switch
+
+    @classmethod
+    def first(cls, told):
+        """Nothing noted yet. Items a vendor was told about were consignment then."""
+        return cls(now=dict.fromkeys(told, True))
+
+    def observe(self, scope, today):
+        """Note what every item is today."""
+        day = today.isoformat()
+        self.start = self.start or day
+        for code in scope.codes() | {c for c, on in self._now.items() if on}:
+            on = scope.is_consignment(code)
+            if self._now.get(code, on) != on:
+                changes = self._changes.setdefault(code, [])
+                if changes and changes[-1][0] == day:
+                    changes.pop()  # Switched back the same day.
+                else:
+                    changes.append([day, on])
+                if not changes:
+                    del self._changes[code]
+            self._now[code] = on
+
+    def was_consignment(self, code, day):
+        on = self._now.get(code, False)
+        for since, value in reversed(self._changes.get(code, ())):
+            if day.isoformat() >= since:
+                return value
+            on = not value
+        return on
+
+    def body(self):
+        return {"schema": STATUS_SCHEMA, "schema_version": SCHEMA_VERSION, "item_status_from": self.start,
+                "consignment": sorted(c for c, on in self._now.items() if on),
+                "own": sorted(c for c, on in self._now.items() if not on), "changes": self._changes}
+
+    @classmethod
+    def from_body(cls, raw):
+        """Raises ValueError, KeyError, TypeError or AttributeError on a damaged file."""
+        if raw["schema"] != STATUS_SCHEMA:
+            raise ValueError("not the item status file")
+        now = dict.fromkeys(raw["own"], False)
+        now.update(dict.fromkeys(raw["consignment"], True))
+        changes = {code: [[date.fromisoformat(day).isoformat(), bool(on)] for day, on in v]
+                   for code, v in raw["changes"].items()}
+        return cls(date.fromisoformat(raw["item_status_from"]).isoformat(), now, changes)
+
+
+def count_units(rows, cfg, scope, last_day, status):
+    """(units, own), each {month: {item: {sold, returned, issued, adjusted_out}}} from the units read.
+
+    units: dated on days the item was consignment. own: dated on days it was our own stock, for items that
+    are consignment now.
+    """
+    counted, own = {}, {}
     for r in rows:
         code, day = scope.code(r["ItemCode"]), analysis.as_day(r["DocDay"])
         if scope.is_excluded(code) or day > last_day:
+            continue
+        if status.was_consignment(code, day):
+            out = counted
+        elif scope.is_consignment(code):
+            out = own
+        else:
             continue
         units = out.setdefault(month_of(day), {}).setdefault(
             code, {"sold": ZERO, "returned": ZERO, "issued": ZERO, "adjusted_out": ZERO})
@@ -273,12 +354,16 @@ def count_units(rows, cfg, scope, last_day):
         else:
             units["sold"] -= analysis.to_dec(r["Qty"])
             units["returned"] += analysis.to_dec(r["QtyIn"])
-    return out
+    return counted, own
 
 
 def empty_record():
-    """counted and reported: {month: {item: (sold, issued)}}; vendors: {item: vendor last reported to}."""
-    return {"counted": {}, "reported": {}, "vendors": {}}
+    """counted, reported and own_stock: {month: {item: (sold, issued)}}; vendors: {item: vendor last reported to}.
+
+    counted is what the ledger said at the close. No build reads it back: it is kept for checking a month by
+    hand, and because the code before the item status needs it after a rollback.
+    """
+    return {"counted": {}, "reported": {}, "own_stock": {}, "vendors": {}}
 
 
 def months_to_count(cfg, month):
@@ -290,22 +375,38 @@ def months_to_count(cfg, month):
     return months
 
 
-def build_month(cfg, month, units, scope, prior, header, closed):
+def build_month(cfg, month, units, own, scope, prior, header, closed):
     """(payload, record) of one month. Pure; `prior` is the record of the month before.
 
     counted holds what the ledger says each month sold and issued today. reported holds what vendors
     were already told. The difference in an earlier month is late now: to the vendor, or to the to-fix
     list while the item has no clear vendor, so it stays listed until it is fixed and is never reported
-    twice. An item that is no longer consignment keeps the months it was counted in only if a vendor
-    was told about it; with no vendor told, nothing is owed and nothing is left to fix.
+    twice. An item that is no longer consignment has its units of this month listed, up to the day it
+    changed. Its earlier months count only if a vendor was told about it: with no vendor told, nothing is
+    owed and nothing is left to fix. own_stock holds the own-stock units already listed, so each shows once.
     """
     told_items = {code for v in prior["reported"].values() for code in v}
-    counted = {}
-    for m in months_to_count(cfg, month):
-        known = (set(prior["counted"].get(m, ())) | set(prior["reported"].get(m, ()))) & told_items
-        counted[m] = {code: (u["sold"], u["issued"]) for code, u in units.get(m, {}).items()
-                      if scope.is_consignment(code) or code in known}
+    months = months_to_count(cfg, month)
+    counted = {m: {code: (u["sold"], u["issued"]) for code, u in units.get(m, {}).items()
+                   if scope.is_consignment(code) or code in told_items} for m in months}
     reported = {m: dict(v) for m, v in prior["reported"].items()}
+
+    def differences(now, before):
+        """[(item, month, sold, issued)] where two {month: {item: (sold, issued)}} differ."""
+        found = []
+        for m in sorted(set(now) | set(before)):
+            for code in sorted(set(now.get(m, ())) | set(before.get(m, ()))):
+                new, old = now.get(m, {}).get(code, (ZERO, ZERO)), before.get(m, {}).get(code, (ZERO, ZERO))
+                if new != old:
+                    found.append((code, m, new[0] - old[0], new[1] - old[1]))
+        return found
+
+    # Units of an item that is not consignment now stay as they were listed.
+    listed = {m: dict(v) for m, v in prior["own_stock"].items()}
+    for m in months:
+        kept = {code: v for code, v in listed.get(m, {}).items() if not scope.is_consignment(code)}
+        listed[m] = dict(kept, **{code: (u["sold"], u["issued"]) for code, u in own.get(m, {}).items()})
+    own_rows = differences(listed, prior["own_stock"])
 
     acc = {}
 
@@ -313,19 +414,15 @@ def build_month(cfg, month, units, scope, prior, header, closed):
         return acc.setdefault(code, dict.fromkeys(UNIT_FIELDS, ZERO))
 
     for code, u in units.get(month, {}).items():
-        if scope.is_consignment(code):
-            entry(code).update(u)
-    late = []
-    for m in sorted(set(counted) | set(reported)):
-        for code in sorted(set(counted.get(m, ())) | set(reported.get(m, ()))):
-            now, told = counted.get(m, {}).get(code, (ZERO, ZERO)), reported.get(m, {}).get(code, (ZERO, ZERO))
-            if m != month and now != told:
-                sold, issued = now[0] - told[0], now[1] - told[1]
-                late.append((code, m, sold, issued))
-                entry(code)["late_sold"] += sold
-                entry(code)["late_issued"] += issued
+        entry(code).update(u)
+    late = [d for d in differences(counted, reported) if d[1] != month]
+    for code, _m, sold, issued in late:
+        entry(code)["late_sold"] += sold
+        entry(code)["late_issued"] += issued
+    for m in set(counted) | set(reported):
+        for code in set(counted.get(m, ())) | set(reported.get(m, ())):
             if scope.vendor(code) is not None:
-                reported.setdefault(m, {})[code] = now
+                reported.setdefault(m, {})[code] = counted.get(m, {}).get(code, (ZERO, ZERO))
 
     rows, to_fix, changed = [], [], []
     last_vendor = dict(prior["vendors"])
@@ -346,7 +443,7 @@ def build_month(cfg, month, units, scope, prior, header, closed):
     rows.sort(key=lambda r: r[:2])
 
     # A late item with no row of its own moved between two closed months: nothing more is owed, but it shows.
-    codes = sorted({r[1] for r in rows} | {f[0] for f in to_fix} | {c[0] for c in late})
+    codes = sorted({r[1] for r in rows} | {f[0] for f in to_fix} | {c[0] for c in late + own_rows})
     item_pos = {c: n for n, c in enumerate(codes)}
     vendor_pos = {v: n for n, v in enumerate(scope.vendors)}
 
@@ -357,7 +454,8 @@ def build_month(cfg, month, units, scope, prior, header, closed):
         return None if scope.vendor(code) is None else vendor_pos[scope.vendor(code)]
 
     counts = {"rows": len(rows), "vendors_with_units": len({r[0] for r in rows}), "to_fix_items": len(to_fix),
-              "to_fix_units": analysis.num(sum((u["qty"] for _c, u in to_fix), ZERO))}
+              "to_fix_units": analysis.num(sum((u["qty"] for _c, u in to_fix), ZERO)),
+              "own_stock_units": analysis.num(sum((s + i for _c, _m, s, i in own_rows), ZERO))}
     counts.update({k: analysis.num(sum((r[2][k] for r in rows), ZERO)) for k in UNIT_FIELDS})
     payload = dict(header)
     payload.update({
@@ -376,6 +474,8 @@ def build_month(cfg, month, units, scope, prior, header, closed):
             "qty": "sold + issued + late_sold + late_issued",
             "vendor": "the one creditor on the item's Purchase Consignments; vendors lists every such creditor",
             "to_fix": "units with no clear vendor, in no vendor's rows; earlier months stay listed until fixed",
+            "own_stock": "units dated before the item was first seen as consignment; told to no vendor, listed once",
+            "item_status_from": "the first day a build noted which items are consignment; a change before it is not known",
         },
         "vendors": scope.vendors,
         "item_fields": list(ITEM_FIELDS),
@@ -387,11 +487,13 @@ def build_month(cfg, month, units, scope, prior, header, closed):
                    for c, u in to_fix],
         "late_fields": ["item", "vendor", "month", "sold", "issued"],
         "late": [[item_pos[c], vendor_index(c), m, analysis.num(s), analysis.num(i)] for c, m, s, i in late],
+        "own_stock_fields": ["item", "vendor", "month", "sold", "issued"],
+        "own_stock": [[item_pos[c], vendor_index(c), m, analysis.num(s), analysis.num(i)] for c, m, s, i in own_rows],
         "vendor_changed_fields": ["item", "reported_vendor", "vendor", "units"],
         "vendor_changed": [[item_pos[c]] + rest for c, *rest in changed],
         "counts": counts,
     })
-    return payload, {"counted": counted, "reported": reported, "vendors": last_vendor}
+    return payload, {"counted": counted, "reported": reported, "own_stock": listed, "vendors": last_vendor}
 
 
 def build_issues(cfg, month, line_rows, doc_rows, scope, header):
@@ -430,6 +532,7 @@ def build_issues(cfg, month, line_rows, doc_rows, scope, header):
             "units": "units out on stock issues that are not cancelled",
             "reason": "a group found from words in the issue's description; the text itself is never written",
             "docs": "documents with that item, location and reason; add up reason_docs for the month's documents",
+            "late": "an issue keyed, changed or cancelled after its month was closed is not in any stock issue file",
         },
         "item_fields": list(ITEM_FIELDS) + ["vendor", "consignment"],
         "items": [scope.details(c) + [scope.vendor(c), scope.is_consignment(c)] for c in codes],
@@ -447,7 +550,7 @@ def build_issues(cfg, month, line_rows, doc_rows, scope, header):
 
 
 # ---------------------------------------------------------------------------------------------
-# Closed months on disk
+# Closed months and the item status on disk
 # ---------------------------------------------------------------------------------------------
 
 
@@ -457,6 +560,8 @@ class ClosedMonthStore:
     Order of a close: both files in the archive, then the record, then Drive. Without the record the
     month is not closed and the next run builds it again; with it the files are fixed, and a missing
     or damaged copy is only ever replaced by the same bytes from the other folder.
+
+    It also keeps the item status, in the archive only.
     """
 
     def __init__(self, archive_root, delivery_root, first_month, publish, replace, tag):
@@ -488,7 +593,8 @@ class ClosedMonthStore:
                 if f["name"] not in (MONTH_NAME % month, ISSUES_NAME % month):
                     raise ValueError("unknown file name")
                 f["sha256"], f["bytes"], f["counts"]  # noqa: B018 - a missing key is a damaged record.
-            for part in ("counted", "reported"):
+            raw.setdefault("own_stock", {})  # A record written before the item status existed has none.
+            for part in ("counted", "reported", "own_stock"):
                 raw[part] = {m: {code: (Decimal(s), Decimal(i)) for code, (s, i) in v.items()}
                              for m, v in raw[part].items()}
             raw["vendors"] = dict(raw["vendors"])
@@ -499,6 +605,25 @@ class ClosedMonthStore:
     def record(self, months):
         """The record to build the next month on: the last closed month's, else an empty one."""
         return self._load(months[-1]) if months else empty_record()
+
+    def status(self, prior):
+        """The item status to go on from. `prior` is the last closed month's record, or an empty one."""
+        path = self._archive / STATUS_NAME
+        if not path.exists():
+            if prior.get("item_status_from"):
+                raise RecordError("the item status file is missing")
+            return ItemStatus.first({code for v in prior["reported"].values() for code in v})
+        try:
+            return ItemStatus.from_body(json.loads(path.read_text(encoding="utf-8")))
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise RecordError("the item status file cannot be read") from exc
+
+    def keep_status(self, status):
+        """Write the item status when it changed. Raises OSError when it cannot."""
+        path = self._archive / STATUS_NAME
+        data = (json.dumps(status.body(), sort_keys=True) + "\n").encode("utf-8")
+        if not path.exists() or path.read_bytes() != data:
+            self._replace(path, data, self._tag)
 
     def files(self, months):
         """The manifest entries of every closed month's files, oldest month first."""
@@ -517,7 +642,8 @@ class ClosedMonthStore:
                     for m, v in sorted(part.items())}
 
         body = dict(header, schema=RECORD_SCHEMA, schema_version=SCHEMA_VERSION, month=month, files=files,
-                    counted=text(record["counted"]), reported=text(record["reported"]), vendors=record["vendors"])
+                    counted=text(record["counted"]), reported=text(record["reported"]),
+                    own_stock=text(record["own_stock"]), vendors=record["vendors"])
         self._publish([(self._archive / name, data) for name, data in entries], self._tag)
         path = self._record_path(month)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -574,6 +700,7 @@ class ConsignmentRun:
         try:
             self._closed = store.closed_months()
             self._prior = store.record(self._closed)
+            self._status = store.status(self._prior)
         except (RecordError, OSError):
             self._fail(FAILURE_RECORD)
         self._due = []
@@ -607,18 +734,22 @@ class ConsignmentRun:
         """Close every due month, then build the running month's file."""
         cfg, reads = self._cfg, self._reads
         scope = Scope(cfg, items, reads["vendors"])
-        units = count_units(reads["units"], cfg, scope, self._last_day)
+        # Kept before anything is counted: a later build must still know the day a change was first seen.
+        self._status.observe(scope, self._last_day + timedelta(days=1))
+        self._store.keep_status(self._status)
+        since = {"item_status_from": self._status.start}
+        units, own = count_units(reads["units"], cfg, scope, self._last_day, self._status)
         for month in self._due:
             head = dict(header, through_day=(first_day(add_months(month, 1)) - timedelta(days=1)).isoformat())
-            payload, record = build_month(cfg, month, units, scope, self._prior, head, True)
+            payload, record = build_month(cfg, month, units, own, scope, self._prior, dict(head, **since), True)
             issues = build_issues(cfg, month, reads["issue_lines"], reads["issue_docs"], scope, head)
             made = [self._payload_file(MONTH_NAME % month, payload, MONTH_SCHEMA),
                     self._payload_file(ISSUES_NAME % month, issues, ISSUES_SCHEMA)]
-            self._store.close(month, [m[0] for m in made], [m[1] for m in made], record, header)
+            self._store.close(month, [m[0] for m in made], [m[1] for m in made], record, dict(header, **since))
             self._closed.append(month)
             self._prior = record
-        head = dict(header, through_day=self._last_day.isoformat())
-        payload, _record = build_month(cfg, self._running, units, scope, self._prior, head, False)
+        head = dict(header, through_day=self._last_day.isoformat(), **since)
+        payload, _record = build_month(cfg, self._running, units, own, scope, self._prior, head, False)
         return self._payload_file(MTD_NAME, payload, MONTH_SCHEMA)
 
     def finish(self, items, header, built_at):
