@@ -410,7 +410,7 @@ Switching it on: steps V2 and V3 in the [delivery tracker runbook](../delivery_t
 
 ### Consignment and stock issue month files
 
-Built by `scripts/autocount_consignment_month.py` for purchasing's monthly consignment report. Off by default. Units only: no price, cost, amount, document number, creditor code, customer or issue text is ever written.
+Built by `scripts/autocount_consignment_month.py` for purchasing's monthly consignment report. Read by the XB Performance Hub's [Consignment page](sales_margin_runbook.md#xb-performance-hub-finance-dashboard) (built, not published yet), which gives one Excel file per vendor. Off by default. Units only: no price, cost, amount, document number, creditor code, customer or issue text is ever written.
 
 **How it reads.** With `analysis.consignment.enabled` (and `analysis.enabled`), four more grouped `SELECT`s run last on the analysis connection:
 
