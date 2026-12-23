@@ -243,7 +243,9 @@ class FakeAc2:
         for m in self.members:
             key = sync.member_no_key(m.member_no)
             mobile = "".join(ch for ch in (m.mobile_phone or "") if ch.isdigit())
-            if (phone_digits and (key in {phone_digits, local_digits} or mobile in {phone_digits, local_digits})) or (local_digits and local_digits in m.member_no) or key in keys:
+            typed = "".join(ch for ch in m.member_no if ch not in " -+().")  # the bridge's REPLACE list
+            if (phone_digits and (key in {phone_digits, local_digits} or mobile in {phone_digits, local_digits} or typed == phone_digits)) or (
+                    local_digits and local_digits in m.member_no) or key in keys:
                 found.append(m)
         return found
 
@@ -2517,6 +2519,104 @@ class OneDayMatchWindowTests(SyncTestCase):
         second = self.run_sync("shopify_to_ac2")
         self.assertEqual((self.links(), second["alerts"]), ({}, []))
         self.assertEqual(self.shopify_pending(62), ("SKIPPED", "memberno_exists_outside_window"))
+
+
+class PlusMemberNoSignUpTests(SyncTestCase):
+    """#268 row 56 (G0 older-link F1): a member number typed with a ``+`` is the person's phone, so
+    their online sign-up never makes a second AutoCount member."""
+
+    def sign_up(self, member_no: str, phone: str, *, name="Alpha Tester", first="Alpha", last="Tester", staff=timedelta(minutes=5), mobile=None):
+        self.shopify.add(customer(1, first=first, last=last, phone=phone))
+        self.ac2.add(sync.Ac2Member(member_no, name, mobile, created_at=None if staff is None else T0 + staff))
+        return self.run_sync("shopify_to_ac2")
+
+    def fresh(self) -> None:
+        self.tearDown()
+        self.setUp()
+
+    def test_no_second_member_whatever_the_name_or_time(self):
+        for kind, digits in (("65", sg(1)), ("foreign", FOREIGN_DIGITS)):
+            for first, last in (("Alpha", None), ("Bravo", "Other"), ("Alpha", "Tester")):
+                for staff in (timedelta(minutes=5), timedelta(days=-400), None):
+                    for typed in (plus(digits), " " + plus(digits)):
+                        with self.subTest(kind=kind, first=first, last=last, staff=staff, space=typed[0] == " "):
+                            self.fresh()
+                            self.sign_up(typed, plus(digits), first=first, last=last, staff=staff)
+                            self.assertEqual((self.ac2.creates, len(self.ac2.members)), ([], 1))
+
+    @staticmethod
+    def typed_with_gaps(digits: str) -> tuple[str, ...]:
+        code, rest = digits[:2], digits[2:]
+        return (f"+{code} {rest}", f"+{code}-{rest}", f"+{code} {rest[:4]} {rest[4:]}", f"+{code}-{rest[:4]}-{rest[4:]}",
+                f"+{code}.{rest[:4]}.{rest[4:]}", f"+({code}) {rest[:4]}-{rest[4:]}", f"(+{code}) {rest[:4]} {rest[4:]}", f"+ {code} ({rest})")
+
+    def test_no_second_member_when_the_plus_number_is_typed_with_gaps(self):
+        # PR 596 review M1: the reviewer's 32 cases (the first four shapes), and dots and brackets.
+        for digits in (sg(1), FOREIGN_DIGITS):
+            for typed in self.typed_with_gaps(digits):
+                for last in (None, "Tester"):
+                    for staff in (timedelta(minutes=5), timedelta(days=-400)):
+                        with self.subTest(shape=re.sub("[0-9]", "9", typed), full_name=last is not None, staff=staff):
+                            self.fresh()
+                            self.sign_up(typed, plus(digits), last=last, staff=staff)
+                            self.assertEqual((len(self.ac2.creates), len(self.ac2.members)), (0, 1))
+
+    def test_a_plus_number_typed_with_gaps_is_decided_as_one_without(self):
+        # The same link, or the same case for the owner, as for "+" and the digits alone.
+        for digits in (sg(1), FOREIGN_DIGITS):
+            for staff, last in ((timedelta(minutes=5), None), (timedelta(days=-400), None), (None, None), (timedelta(minutes=5), "Tester")):
+                answers = set()
+                for typed in (plus(digits), *self.typed_with_gaps(digits)):
+                    self.fresh()
+                    result = self.sign_up(typed, plus(digits), last=last, staff=staff)
+                    answers.add((tuple(self.links().values()) == (typed,), tuple(result["alerts"])))
+                with self.subTest(length=len(digits), staff=staff, full_name=last is not None):
+                    self.assertEqual(len(answers), 1, answers)
+
+    def test_a_number_that_only_looks_alike_when_tidied_is_another_person(self):
+        # The lookup finds these; the rule reads the number itself. No "+": as before, a new member.
+        for typed in ("60-12000000-1", "(60) 120 000 001"):
+            with self.subTest(shape=re.sub("[0-9]", "9", typed)):
+                self.fresh()
+                self.sign_up(typed, plus(FOREIGN_DIGITS), first="Bravo", last="Other")
+                self.assertEqual([number for number, _ in self.ac2.creates], [FOREIGN_DIGITS])
+
+    def test_keyed_within_the_window_links_by_time_as_the_plain_number_does(self):
+        for digits in (sg(1), FOREIGN_DIGITS):
+            for typed in (digits, plus(digits)):
+                with self.subTest(length=len(digits), plus=typed[0] == "+"):
+                    self.fresh()
+                    result = self.sign_up(typed, plus(digits), first="Alpha", last=None)
+                    self.assertEqual((self.links(), result["counts"].get("memberno_and_created_time_match")), ({gid(1): typed}, 1))
+
+    def test_keyed_outside_the_window_is_kept_for_the_owner(self):
+        for digits in (sg(1), FOREIGN_DIGITS):
+            with self.subTest(length=len(digits)):
+                self.fresh()
+                result = self.sign_up(plus(digits), plus(digits), first="Alpha", last=None, staff=timedelta(days=-400))
+                self.assertEqual((self.links(), result["alerts"]), ({}, ["memberno_exists_outside_window"]))
+                self.assertIsNotNone(self.ledger.missed_match_case(self.ledger.ref("c", gid(1))))
+
+    def test_links_made_today_are_made_the_same_way(self):
+        # +65 with the full name, any day; and a plain number wins over a "+" one.
+        self.sign_up(plus(sg(1)), plus(sg(1)), staff=timedelta(days=-400))
+        self.assertEqual([tuple(row) for row in self.ledger.conn.execute("SELECT member_no, origin, code FROM links")],
+                         [(plus(sg(1)), "matched", "phone_and_name_match")])
+        self.fresh()
+        self.ac2.add(sync.Ac2Member(plus(sg(1)), "Bravo Other", None, created_at=T0))
+        self.sign_up(sg(1), plus(sg(1)))
+        self.assertEqual(self.links(), {gid(1): sg(1)})
+
+    def test_two_plus_records_are_a_conflict(self):
+        self.ac2.add(sync.Ac2Member(" " + plus(FOREIGN_DIGITS), "Bravo Other", None, created_at=T0))
+        result = self.sign_up(plus(FOREIGN_DIGITS), plus(FOREIGN_DIGITS))
+        self.assertEqual((self.links(), self.ac2.creates, result["alerts"]), ({}, [], ["memberno_conflict"]))
+
+    def test_other_people_still_get_a_member(self):
+        self.ac2.add(sync.Ac2Member(plus(FOREIGN_DIGITS) + "5", "Bravo Other", None, created_at=T0))  # another number
+        self.shopify.add(customer(1, phone=plus(FOREIGN_DIGITS)))
+        self.run_sync("shopify_to_ac2")
+        self.assertEqual([number for number, _ in self.ac2.creates], [FOREIGN_DIGITS])
 
 
 class Ac2CreatedTimeTests(unittest.TestCase):
@@ -9989,6 +10089,79 @@ class ImportForeignMemberNoTests(ImportTestCase):
         self.assertNotIn("phone", self.shopify.created[0])
 
 
+def sg_typed_loosely(n: int) -> tuple[str, ...]:
+    """#268 row 58: ``sg(n)`` as staff could type it as a member number."""
+
+    first, last = local(n)[:4], local(n)[4:]
+    en_dash, long_dash, minus = "\u2013", "\u2014", "\u2212"
+    return (f"(+65) {first} {last}", f"(65) {first} {last}", f"+65 {first}{en_dash}{last}", f"+65{long_dash}{first}{long_dash}{last}", f"+65 {first}{minus}{last}",
+            f"+65 {first} {last}-2", f"+65 {first} {last} AT", f"+65 {first} {last} (son)", f"+65{first} {last}23",
+            f"65 {first} {last}", f"65-{first}-{last}", f"0065 {first} {last}", f"00 65 {first}{last}", f"{first} {last}", f"{first}-{last}",
+            f"{first} {last}-2", f"{first} {last} AT", f" {first} {last}")
+
+
+class ImportTypedSingaporeNumberTests(ImportTestCase):
+    """#268 row 58 (PR 587 G2 L1): the shared-number hold and the count see another member's Singapore
+    number however staff typed it. A real foreign number is still sent in full."""
+
+    MADE_UP = local(1) + "12"  # the other member's 8 digits with two more
+
+    def test_a_made_up_number_is_held(self):
+        for typed in sg_typed_loosely(1):
+            for phone in (None, "+99", plus(sg(2))):
+                with self.subTest(shape=re.sub("[0-9]", "9", typed), phone=phone is not None):
+                    self.fresh()
+                    self.add(typed, "Bravo Other", phone=phone, email=None)
+                    self.add(self.MADE_UP, phone=None, email=em(1))
+                    result = self.import_call(apply=True)
+                    self.assertEqual((self.codes_for(result, self.MADE_UP), self.shopify.created), (["bf2_phone_shared_in_ac2"], []))
+
+    def test_the_count_shows_it(self):
+        for typed in sg_typed_loosely(1):
+            with self.subTest(shape=re.sub("[0-9]", "9", typed)):
+                group = sync.member_number_count([ac2m(typed), ac2m(self.MADE_UP)], frozenset(), ("MEMBER",), "2026-10-22")["to_import"]
+                self.assertEqual((group["starts_with_singapore_number"], group["held"]), (1, 1))
+
+    def test_the_number_itself_is_shared_too(self):
+        # As a "+65" member number already was (row 43): the same number held by two members.
+        for typed in sg_typed_loosely(1):
+            with self.subTest(shape=re.sub("[0-9]", "9", typed)):
+                self.fresh()
+                self.add(typed, "Bravo Other", phone=None, email=None)
+                self.add("IMPT01", phone=plus(sg(1)), email=em(1))
+                result = self.import_call(apply=True)
+                self.assertEqual((self.codes_for(result, "IMPT01"), self.shopify.created), (["bf2_phone_shared_in_ac2"], []))
+
+    def test_real_foreign_numbers_are_sent_in_full_beside_every_shape(self):
+        # The numbers of ImportForeignMemberNoTests and more countries, each beside a Singapore number.
+        foreign = (FOREIGN_DIGITS, "44" + "7700" + "900" + "123", "1" + "202" + "555" + "0123", "61" + "491" + "570" + "006", "33" + "6" + "0000" + "0001",
+                   "62" + "812" + "0000" + "00001", "86" + "138" + "0000" + "0000", "852" + "9000" + "0001", "91" + "90000" + "00001", "81" + "90" + "0000" + "0001",
+                   "971" + "50" + "000" + "0001")
+        for digits in foreign:
+            for number in (digits, "+" + digits):
+                with self.subTest(length=len(digits), code=digits[:2], plus=number[0] == "+"):
+                    self.fresh()
+                    for n, typed in enumerate(sg_typed_loosely(1), start=10):
+                        self.add(typed, f"Bravo Other{n}", phone=None, email=None)
+                    self.add(number, phone=None, email=em(1))
+                    self.import_call(apply=True)
+                    self.assertEqual([c["phone"] for c in self.shopify.created], [plus(digits)])
+
+    def test_a_foreign_number_typed_with_gaps_is_not_a_singapore_number(self):
+        # Two foreign numbers with the same first 8 digits, one of them typed with gaps, brackets or words.
+        head, tail = FOREIGN_DIGITS[:8], FOREIGN_DIGITS[8:]
+        other = head + str((int(tail[0]) + 5) % 10) + tail[1:]
+        a, b, c = FOREIGN_DIGITS[:2], FOREIGN_DIGITS[2:4], FOREIGN_DIGITS[4:]
+        for typed in (f"{a}{b} {c[:3]} {c[3:]}", f"{a} {b} {c}", f"+{a} {b}-{c}", f"(+{a}) {b} {c}", f"00{a} {b} {c}", f"+{a} {b} {c} AT", f"00{a} {b} {c} AT",
+                      f"{head[:4]} {head[4:]} {tail}"):
+            with self.subTest(shape=re.sub("[0-9]", "9", typed)):
+                self.fresh()
+                self.add(typed, "Bravo Other", phone=None, email=None)
+                self.add(other, phone=None, email=em(1))
+                self.import_call(apply=True)
+                self.assertEqual([item["phone"] for item in self.shopify.created], [plus(other)])
+
+
 class MemberNumberCountTests(GoLiveTestCase):
     """#268 row 44: ``member-number-count``, the read-only count of member
     numbers that are 10 to 15 digits alone."""
@@ -10611,7 +10784,12 @@ class ImportConfigExampleTests(unittest.TestCase):
         self.assertEqual(config.shopify.token_cache, "none")  # the live sync's token cache is never replaced
         self.assertEqual((config.backfill_members_enabled, config.shopify_create_enabled), (False, True))
         self.assertEqual(config.shopify_create_member_types, ("MEMBER",))
-        self.assertEqual(config.import_refused_email_domains, ("example.com",))
+        # The shop's own domain (a placeholder here) and the reserved test domains; the real list goes in at step V1.
+        self.assertEqual(config.import_refused_email_domains, ("shop.example.com", "example.com", "example.net", "example.org"))
+        # One dry pass in few calls: phone-only members count towards this limit too.
+        self.assertEqual(config.backfill_members_lookups_per_call, 200)
+        value["member_core_state_root"], value["member_tags_state_root"] = "C:\\XB\\core", "C:\\XB\\tags"
+        self.assertEqual(sync.parse_config(value).summary()["member_tags_state_root_set"], True)  # an import sitting needs both
         self.assertEqual(config.autocount_book, PROD_BOOK)
         self.assertEqual((config.backfill_members_max_per_call, config.backfill_members_max_per_hour), (5, 20))
 
@@ -11367,6 +11545,20 @@ class LinkPairTests(SyncTestCase):
         with self.assertRaises(dl.DirectLocalError) as caught:
             self.link(**kwargs)
         return caught.exception.code
+
+    def test_a_member_number_typed_with_a_plus_is_linked_on_the_owners_word(self):
+        # #268 row 56: the case the sign-up leaves for the owner can also be answered LINK.
+        other = FOREIGN_DIGITS[:-1] + "7"
+        for n, digits, typed in ((21, sg(21), plus(sg(21))), (22, FOREIGN_DIGITS, plus(FOREIGN_DIGITS)),
+                                 (23, sg(23), f"+65 {local(23)[:4]}-{local(23)[4:]}"), (24, other, f"+{other[:2]} {other[2:]}")):
+            with self.subTest(length=len(digits), gaps=typed != plus(digits)):
+                self.shopify.add(replace(customer(n, first="Ann", last=None, phone=plus(digits)), created_at=T0))
+                self.ac2.add(sync.Ac2Member(typed, "ANN LEE", None, created_at=T0 - timedelta(days=40)))
+                self.run_sync("shopify_to_ac2")
+                refs = {"cref": self.ledger.ref("c", gid(n)), "mref": self.ledger.ref("m", typed)}
+                self.assertEqual(self.link(**refs)["result"], "would_link")
+                self.assertEqual(self.link(**refs, apply=True)["result"], "linked")
+                self.assertEqual(self.links()[gid(n)], typed)
 
     def test_dry_run_shows_the_pair_masked_and_writes_nothing(self):
         result = self.link()

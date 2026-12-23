@@ -18,6 +18,7 @@ if str(ROOT / "directlocal") not in sys.path:
     sys.path.insert(0, str(ROOT / "directlocal"))
 
 import xb_directlocal  # noqa: E402
+import xb_member_import_sitting as sitting  # noqa: E402
 import xb_member_sync_alert as alert  # noqa: E402
 
 SGT = timezone(timedelta(hours=8))
@@ -219,6 +220,43 @@ class RunTests(WrapperTestCase):
         runner = FakeRunner(3, completed("completed_with_alerts", ["waiting_for_staff"]))
         code, status, *_rest, poster = self.go(runner)
         self.assertEqual((code, status["member_sync_error_alert"], poster.posts), (3, "none", []))
+
+    def sitting(self, phase="calls"):
+        """A live import sitting (#268 row 55) in this process: its own lock and its record."""
+
+        (self.state_root / sitting.SITTING_FILE).write_text(json.dumps(
+            {"schema": sitting.SITTING_SCHEMA, "sitting_id": "sitting-" + "0" * 32, "phase": phase}), encoding="utf-8")
+        return xb_directlocal._OwnerLock(self.state_root / sitting.SITTING_LOCK_FILE)
+
+    def test_a_run_held_by_a_live_import_sitting_sends_nothing(self):
+        lock = self.sitting()
+        try:
+            code, status, _out, err, poster = self.go(FakeRunner(2, run_text=refused(sitting.LOCK_BUSY)))
+        finally:
+            lock.release()
+        self.assertEqual((code, status["codes"], poster.posts), (2, [], []))  # the exit code is the sync's own, as before
+        self.assertIn('{"member_sync_held": "import_sitting"}', err)
+
+    def test_a_locked_ledger_without_a_live_sitting_is_still_sent(self):
+        self.sitting().release()  # the record a crash leaves; nothing is held
+        for name in ("left behind", "no record", "waiting"):
+            with self.subTest(name=name):
+                lock = self.sitting("waiting") if name == "waiting" else None
+                if name == "no record":
+                    (self.state_root / sitting.SITTING_FILE).unlink()
+                (self.out_dir / alert.STATE_NAME).unlink(missing_ok=True)
+                _code, status, _out, _err, poster = self.go(FakeRunner(2, run_text=refused(sitting.LOCK_BUSY)))
+                if lock is not None:
+                    lock.release()
+                self.assertEqual((status["codes"], len(poster.posts)), (["sync_refused"], 1))
+
+    def test_another_problem_during_a_sitting_is_still_sent(self):
+        lock = self.sitting()
+        try:
+            _code, status, _out, _err, poster = self.go(FakeRunner(2, run_text=refused("sync_config_unreadable")))
+        finally:
+            lock.release()
+        self.assertEqual((status["codes"], len(poster.posts)), (["sync_refused"], 1))
 
     def test_a_refusal_is_sent_once_per_day_and_again_the_next_day(self):
         runner = FakeRunner(2, run_text=json.dumps({"code": "autocount_login_failed", "status": "refused"}) + "\n")

@@ -52,13 +52,18 @@
   "probe_wake_enabled": false,
   "probe_max_wakes_per_day": 60,
   "member_core_state_root": "<set at V1: the member core's state root (read-only)>",
+  "member_tags_state_root": "<set at V1: the member tags tool's state root (only its lock is taken)>",
   "backfill_members_enabled": false,
   "shopify_create_member_types": [
     "MEMBER"
   ],
+  "backfill_members_lookups_per_call": 200,
   "backfill_members_max_per_call": 5,
   "backfill_members_max_per_hour": 20,
   "import_refused_email_domains": [
-    "example.com"
+    "shop.example.com",
+    "example.com",
+    "example.net",
+    "example.org"
   ]
 }
