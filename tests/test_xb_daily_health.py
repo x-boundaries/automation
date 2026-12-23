@@ -93,7 +93,11 @@ def healthy_obs():
                          "finished_at": "2026-11-19T02:40:11.192742+08:00", "as_of_local": "2026-11-19T02:40:02",
                          "delivery_status": "handed_to_drive_sync_folder", "alert_status": "disabled"},
         "sales_manifest": {"status": "success", "started_at": "2026-11-19T02:40:01.990825+08:00",
-                           "as_of_local": "2026-11-19T02:40:02"},
+                           "as_of_local": "2026-11-19T02:40:02",
+                           # #520 row 11a: when each SiteGiant channel's newest invoice was created.
+                           "data_checks": {"channel_last_invoice": {
+                               "shopee": "2026-11-18T22:10:00", "lazada": "2026-11-18T15:00:00",
+                               "shopify": "2026-11-18T19:45:00"}}},
         "mirror_status": {"status": "ok"},
         "drive_root_ok": True,
         # The member removals wrapper's status file after the 07:10 hourly run (the R1 shared fixture).
@@ -245,11 +249,12 @@ class RuleTests(unittest.TestCase):
         # 18 jobs: every job but the member-sync daily summary (owner, 6 Dec 2026), plus the nightly sales
         # extract and its alert route (#246 L8-D), plus the member removals task (#268 R2), plus the courier
         # statement downloader (#342 S2), plus the AP poster (#117 AUTOPOST S3), plus the member sync, member core
-        # and XT till status did-it-run checks and the n8n backup age (#325 rows 3 and 4): 22 jobs.
+        # and XT till status did-it-run checks and the n8n backup age (#325 rows 3 and 4), plus the SiteGiant
+        # orders into AutoCount (#520 row 11a): 23 jobs.
         self.assertEqual([e["job"] for e in event["jobs"]], [
             "member_sync", "member_core", "member_tags", "member_removals", "xt_till_status", "ac2_stock_export",
-            "stock_alert_route", "arap_export", "arap_alert_route", "ac2_sales_export", "sales_alert_route", "ap_poster",
-            "energygrid_daily_bills", "energygrid_retention", "courier_statements", "drive_mirror", "n8n_backup",
+            "stock_alert_route", "arap_export", "arap_alert_route", "ac2_sales_export", "sales_alert_route",
+            "sitegiant_orders", "ap_poster", "energygrid_daily_bills", "energygrid_retention", "courier_statements", "drive_mirror", "n8n_backup",
             "n8n_workflows", "simba_intake", "server_tasks", "checker", "drive_folder"])
         self.assertEqual(event["schema"], "xb.daily_health.v1")
         self.assertEqual((event["date"], event["checked_at"]), ("2026-11-19", "2026-11-19T07:30+08:00"))
@@ -258,7 +263,8 @@ class RuleTests(unittest.TestCase):
         for e in event["jobs"]:
             with self.subTest(job=e["job"]):
                 if e["job"] in ("member_sync", "member_core", "member_tags", "member_removals", "xt_till_status",
-                                "simba_intake", "sales_alert_route", "courier_statements", "ap_poster", "n8n_backup"):
+                                "simba_intake", "sales_alert_route", "sitegiant_orders", "courier_statements", "ap_poster",
+                                "n8n_backup"):
                     self.assertEqual((e["state"], e["verdict"]), ("not_installed", "NA"))
                 elif e["job"] == "n8n_workflows":
                     self.assertEqual((e["state"], e["verdict"]), ("on", "N8N"))
@@ -285,6 +291,9 @@ class RuleTests(unittest.TestCase):
               "analysis_purchasing_failure_class": "purchasing_read_failed"}, "WARN", ["analysis_failed"]),
             ({"analysis_failure_class": None, "analysis_purchasing_status": "failed",
               "analysis_purchasing_failure_class": "purchasing_build_failed"}, "WARN", ["analysis_failed"]),
+            # A consignment-only failure (#197): same rule.
+            ({"analysis_failure_class": None, "analysis_consignment_status": "failed",
+              "analysis_consignment_failure_class": "consignment_record_failed"}, "WARN", ["analysis_failed"]),
             # Both set: one reason, never two.
             ({"analysis_failure_class": "analysis_read_failed", "analysis_purchasing_status": "failed",
               "analysis_purchasing_failure_class": "purchasing_read_failed"}, "WARN", ["analysis_failed"]),
@@ -449,7 +458,7 @@ class RuleTests(unittest.TestCase):
 
     def test_job_list_puts_the_arap_route_right_after_the_arap_export(self):
         jobs = list(health.JOBS)
-        self.assertEqual(len(jobs), 22)
+        self.assertEqual(len(jobs), 23)
         self.assertEqual(jobs.index("arap_alert_route"), jobs.index("arap_export") + 1)
         self.assertEqual(health.REASONS["arap_alert_route"], health.REASONS["stock_alert_route"])
 
@@ -583,6 +592,198 @@ def sales_judge(now=NOW, expected=None, **changes):
 
 def problems(event):
     return [(e["job"], e["verdict"], e["reasons"]) for e in event["jobs"] if e["verdict"] in ("WARN", "FAIL")]
+
+
+CHANNEL_TIMES = {"shopee": "2026-11-18T22:10:00", "lazada": "2026-11-18T15:00:00", "shopify": "2026-11-18T19:45:00"}
+
+
+def quiet_judge(now=NOW, thresholds=None, pauses=None, expected="on", block=CHANNEL_TIMES, as_of="2026-11-19T02:40:02",
+                records=None, **times):
+    """The event with the SiteGiant job `expected`, the sales read at `as_of` and channel times changed by name.
+    ``block=None`` leaves the manifest without the channel times (an export before this change)."""
+
+    raw = raw_settings("C:\\fake-root", pauses=pauses or [])
+    raw["expected"]["sitegiant_orders"] = expected
+    raw["thresholds"].update(thresholds or {})
+    obs = healthy_obs()
+    obs["sales_manifest"] = {"as_of_local": as_of, "data_checks": (
+        {} if block is None else {"channel_last_invoice": dict(block, **times)})}
+    return health.judge(health.parse_settings(raw, now), obs, records or {}, now)
+
+
+def replay_quiet_days(channel, days, first_day, limit=None):
+    """Replay a channel's daily arrivals (one count per day from ``first_day``) through the real rule: every night's
+    02:40 read, judged at 07:30, with the hardest case for a false alarm (the last day that had an invoice had
+    only one, at 00:00). Returns the mornings that warn. The day before ``first_day`` counts as one with an invoice."""
+
+    last, warned = datetime.combine(first_day - timedelta(days=1), datetime.min.time()), []
+    for offset in range(1, len(days) + 1):
+        if days[offset - 1]:
+            last = datetime.combine(first_day + timedelta(days=offset - 1), datetime.min.time())
+        read = datetime.combine(first_day + timedelta(days=offset), datetime.min.time()) + timedelta(hours=2, minutes=40)
+        fresh = {name: read.isoformat() for name in CHANNEL_TIMES}
+        event = quiet_judge(now=(read + timedelta(hours=4, minutes=50)).replace(tzinfo=SGT), as_of=read.isoformat(),
+                            block=dict(fresh, **{channel: last.isoformat()}),
+                            thresholds={channel + "_quiet_age": limit} if limit else None)
+        if entry(event, "sitegiant_orders")["reasons"]:
+            warned.append(read.date())
+    return warned
+
+
+class SiteGiantOrdersTests(unittest.TestCase):
+    """#520 row 11a: SiteGiant posts Shopee, Lazada and Shopify orders into AutoCount; one channel going quiet is a
+    WARN, judged on when its newest invoice was created, measured at the time of the night read."""
+
+    def job(self, **changes):
+        return entry(quiet_judge(**changes), "sitegiant_orders")
+
+    def test_a_normal_night_is_ok_and_checked(self):
+        event = quiet_judge()
+        self.assertEqual((entry(event, "sitegiant_orders")["verdict"], event["quiet_channels"]), ("OK", []))
+        self.assertEqual(problems(event), [])
+
+    def test_one_quiet_channel_warns_with_its_hours_and_date(self):
+        # Read 19 Nov 02:40:02. Lazada's newest invoice was created 97 h before it; its limit is 96 h.
+        event = quiet_judge(lazada="2026-11-15T01:40:00")
+        self.assertEqual(problems(event), [("sitegiant_orders", "WARN", ["lazada_quiet"])])
+        self.assertEqual(event["quiet_channels"], [{"channel": "lazada", "hours": 97, "last_on": "2026-11-15"}])
+        self.assertEqual(entry(event, "sitegiant_orders")["since"], "2026-11-19")
+
+    def test_each_limit_is_more_than_not_at_least(self):
+        read = datetime(2026, 11, 19, 2, 40, 2)
+        for channel, hours in (("shopee", 48), ("lazada", 96), ("shopify", 72)):
+            self.assertEqual(health.THRESHOLDS[channel + "_quiet_age"][0], hours * 60, channel)
+            at = (read - timedelta(hours=hours)).isoformat()
+            over = (read - timedelta(hours=hours, seconds=1)).isoformat()
+            self.assertEqual(self.job(**{channel: at})["reasons"], [], channel)
+            self.assertEqual(self.job(**{channel: over})["reasons"], [channel + "_quiet"], channel)
+
+    def test_the_age_is_measured_at_the_read_not_at_the_check(self):
+        # 47 h before the read, 52 h before the 07:30 check: the invoices of the morning are not read yet.
+        self.assertEqual(self.job(shopee="2026-11-17T03:40:02")["reasons"], [])
+
+    def test_all_channels_quiet_is_one_job_with_every_channel(self):
+        old = "2026-11-10T09:00:00"
+        event = quiet_judge(shopee=old, lazada=old, shopify=old)
+        self.assertEqual(problems(event), [("sitegiant_orders", "WARN", ["shopee_quiet", "lazada_quiet", "shopify_quiet"])])
+        self.assertEqual([q["channel"] for q in event["quiet_channels"]], ["shopee", "lazada", "shopify"])
+
+    def test_old_or_missing_sales_data_is_the_exports_problem_only(self):
+        old = "2026-11-10T09:00:00"
+        event = quiet_judge(as_of="2026-11-18T01:30:00", shopee=old)  # 30 h old
+        self.assertEqual(problems(event), [("ac2_sales_export", "WARN", ["data_old"])])
+        self.assertIsNone(event["quiet_channels"])  # not checked, and the event says so
+        event = quiet_judge(as_of=None, shopee=old)
+        self.assertEqual(problems(event), [("ac2_sales_export", "FAIL", ["data_missing"])])
+        self.assertIsNone(event["quiet_channels"])
+        obs = dict(healthy_obs(), sales_manifest=None)
+        on = dict(json.loads(EXAMPLE.read_text(encoding="utf-8"))["expected"], sitegiant_orders="on")
+        self.assertIsNone(health.judge(settings(expected=on), obs, {}, NOW)["quiet_channels"])
+
+    def test_missing_channel_times_warn(self):
+        self.assertEqual(self.job(block=None)["reasons"], ["channel_dates_missing"])  # the VM clone is not repinned
+        for value in (None, "", "not a time", 20261118):
+            event = quiet_judge(shopify=value)
+            self.assertEqual(problems(event), [("sitegiant_orders", "WARN", ["channel_dates_missing"])], value)
+            self.assertEqual(event["quiet_channels"], [])
+        event = quiet_judge(shopify=None, shopee="2026-11-10T09:00:00")
+        self.assertEqual(entry(event, "sitegiant_orders")["reasons"], ["shopee_quiet", "channel_dates_missing"])
+        for block in ([], "x", {"shopee": CHANNEL_TIMES["shopee"]}):
+            obs = healthy_obs()
+            obs["sales_manifest"]["data_checks"] = {"channel_last_invoice": block}
+            on = dict(json.loads(EXAMPLE.read_text(encoding="utf-8"))["expected"], sitegiant_orders="on")
+            event = health.judge(settings(expected=on), obs, {}, NOW)
+            self.assertEqual(entry(event, "sitegiant_orders")["reasons"], ["channel_dates_missing"], block)
+
+    def test_a_created_time_after_the_read_is_no_time(self):
+        """#520 row 16: a wrong clock must not hide a stopped channel. Up to an hour ahead of the read is clock drift."""
+
+        read = datetime(2026, 11, 19, 2, 40, 2)
+        for channel in CHANNEL_TIMES:
+            at = (read + timedelta(hours=1)).isoformat()
+            self.assertEqual(self.job(**{channel: at})["reasons"], [], channel)
+            for ahead in (timedelta(hours=1, seconds=1), timedelta(days=400)):
+                event = quiet_judge(**{channel: (read + ahead).isoformat()})
+                self.assertEqual(problems(event), [("sitegiant_orders", "WARN", ["channel_dates_missing"])], channel)
+                self.assertEqual(event["quiet_channels"], [])
+
+    def test_a_paused_or_off_sales_export_leaves_the_channels_unchecked(self):
+        """#520 row 15: nobody reads new invoices while the sales export is paused or off, so this job takes over the
+        export's state instead of staying OK (or going quiet) on old data."""
+
+        def judged(expected="on", pauses=(), **times):
+            raw = raw_settings("C:\\fake-root", pauses=list(pauses))
+            raw["expected"].update(ac2_sales_export=expected, sitegiant_orders="on")
+            obs = healthy_obs()
+            obs["sales_manifest"]["data_checks"]["channel_last_invoice"].update(times)
+            event = health.judge(health.parse_settings(raw, NOW), obs, {}, NOW)
+            e = entry(event, "sitegiant_orders")
+            self.assertEqual((e["reasons"], e["age_min"], e["since"]), ([], None, None))
+            self.assertIsNone(event["quiet_channels"])
+            return e["state"], e["verdict"], e["until"], e["pause_reason"]
+
+        pause = {"job": "ac2_sales_export", "until": "2026-11-22T07:30", "reason_code": "vm_work"}
+        for times in ({}, {"shopee": "2026-11-10T09:00:00"}):
+            self.assertEqual(judged(pauses=[pause], **times), ("paused", "NA", "2026-11-22T07:30", "vm_work"))
+            self.assertEqual(judged("off", **times), ("off", "NA", None, None))
+            self.assertEqual(judged("not_installed", **times), ("not_installed", "NA", None, None))
+        # The job's own pause is shown as its own.
+        own = {"job": "sitegiant_orders", "until": "2026-11-20T18:00", "reason_code": "owner_request"}
+        self.assertEqual(judged(pauses=[pause, own]), ("paused", "NA", "2026-11-20T18:00", "owner_request"))
+        # Once the export's pause has run out, the channels are checked again.
+        event = quiet_judge(pauses=[dict(pause, until="2026-11-19T07:00")], lazada="2026-11-10T09:00:00")
+        self.assertEqual(problems(event), [("sitegiant_orders", "WARN", ["lazada_quiet"])])
+
+    def test_not_installed_and_paused_are_not_judged(self):
+        old = "2026-11-10T09:00:00"
+        event = quiet_judge(expected="not_installed", shopee=old)
+        e = entry(event, "sitegiant_orders")
+        self.assertEqual((e["state"], e["verdict"], event["quiet_channels"]), ("not_installed", "NA", None))
+        pause = {"job": "sitegiant_orders", "until": "2026-11-22T07:30", "reason_code": "maintenance"}
+        event = quiet_judge(pauses=[pause], shopee=old)
+        self.assertEqual((entry(event, "sitegiant_orders")["state"], event["quiet_channels"]), ("paused", None))
+        event = quiet_judge(pauses=[dict(pause, until="2026-11-18T07:30")], shopee=old)
+        self.assertEqual(problems(event), [("sitegiant_orders", "FAIL", ["pause_expired", "shopee_quiet"])])
+        self.assertEqual([q["channel"] for q in event["quiet_channels"]], ["shopee"])
+
+    def test_settings_need_the_job_and_limits_in_range(self):
+        def refused(mutate):
+            raw = raw_settings("C:\\fake-root")
+            mutate(raw)
+            with self.assertRaises(health.SettingsError) as caught:
+                health.parse_settings(raw, NOW)
+            return caught.exception.code
+
+        self.assertEqual(refused(lambda r: r["expected"].pop("sitegiant_orders")), "settings_expected_keys")
+        for hours in (12, 300):
+            self.assertEqual(refused(lambda r: r["thresholds"].update(lazada_quiet_age=hours * 60)),
+                             "settings_threshold_invalid", hours)
+        self.assertEqual(json.loads(EXAMPLE.read_text(encoding="utf-8"))["expected"]["sitegiant_orders"],
+                         "not_installed")
+
+    def test_normal_gaps_never_warn_over_sixty_days(self):
+        """Fake days (1 = some invoices, 0 = none) with the same longest gaps as the read-only 60-day check of
+        22 Dec 2026: Shopee has an invoice every day, Shopify misses single days, Lazada up to 2 days in a row."""
+
+        first = date(2026, 9, 1)
+        shopee = [1] * 60
+        shopify = [0 if day in (9, 30, 48) else 1 for day in range(60)]
+        lazada = [0 if day in (5, 6, 14, 20, 21, 27, 36, 43, 50, 57) else 1 for day in range(60)]
+        for channel, days in (("shopee", shopee), ("shopify", shopify), ("lazada", lazada)):
+            self.assertEqual(replay_quiet_days(channel, days, first), [], channel)
+        # One 48 h limit for all, the first idea, would cry wolf on both.
+        for channel, days in (("shopify", shopify), ("lazada", lazada)):
+            self.assertNotEqual(replay_quiet_days(channel, days, first, limit=48 * 60), [], channel)
+
+    def test_a_channel_that_stops_warns_within_days(self):
+        # Invoices up to 9 Sep, then none: the first morning each channel warns when its last invoice came at 00:00
+        # (one morning later when it came late that day), and every morning after it.
+        first = date(2026, 9, 1)
+        for channel, morning in (("shopee", date(2026, 9, 11)), ("shopify", date(2026, 9, 12)),
+                                 ("lazada", date(2026, 9, 13))):
+            warned = replay_quiet_days(channel, [1] * 9 + [0] * 8, first)
+            self.assertEqual(warned[0], morning, channel)
+            self.assertEqual(len(warned), (date(2026, 9, 19) - morning).days, channel)
 
 
 class SalesExportTests(unittest.TestCase):
@@ -791,6 +992,7 @@ class MemberRemovalsTests(unittest.TestCase):
             ("needs_person", removals_status(alerts_24h__revoke_needs_person=2), "WARN", 2, None),
             ("run_problems", removals_status(alerts_24h__clock_mismatch=1), "WARN", None, None),
             ("removal_surge", removals_status(alerts_24h__removal_surge=1), "WARN", None, None),
+            ("paused_by_stop_file", removals_status(run_stopped="stop_file_present"), "WARN", None, None),
         )
         for reason, status, verdict, count, detail in cases:
             with self.subTest(reason=reason):
@@ -836,9 +1038,16 @@ class MemberRemovalsTests(unittest.TestCase):
                                   ("crashed", 1), ("crashed", 4294967295), ("crashed", -1)):
             e = self.removals(removals_status(result=result, exit=exit_code))
             self.assertEqual((e["verdict"], e["reasons"]), ("FAIL", ["run_crashed"]), (result, exit_code))
-        # The tool's own stop codes (STOP file, writer busy) are not judged here; writer_busy_again is.
-        for stopped in ("stop_file_present", "writer_busy", "uncertain:writer_timeout_exit_unconfirmed"):
+        # The tool's own stop codes (writer busy, an unclear write) are not judged here; writer_busy_again is.
+        for stopped in ("writer_busy", "uncertain:writer_timeout_exit_unconfirmed"):
             self.assertEqual(self.removals(removals_status(run_stopped=stopped))["verdict"], "OK", stopped)
+        # Except its STOP file (#325 row 13): the task runs but removes nobody until the file is gone.
+        e = self.removals(removals_status(run_stopped="stop_file_present"))
+        self.assertEqual((e["verdict"], e["reasons"]), ("WARN", ["paused_by_stop_file"]))
+        # Also when the 24-hour digest did not answer.
+        unread = dict.fromkeys(health.MemberRemovalsRules.blocks)
+        e = self.removals(removals_status(run_stopped="stop_file_present", digest_ok=False, **unread))
+        self.assertEqual(e["reasons"], ["run_problems", "paused_by_stop_file"])
         # Any well-formed refusal code goes out as the detail of run_refused, and only there.
         for code in ("member_core_ledger_missing", "removals_rule_settings_changed", "bridge_failed:login_timeout",
                      "unreadable_refusal"):
@@ -1749,7 +1958,7 @@ class PauseTests(unittest.TestCase):
 
 
 class PrivacyTests(unittest.TestCase):
-    EVENT_KEYS = {"schema", "date", "checked_at", "jobs", "notes"}
+    EVENT_KEYS = {"schema", "date", "checked_at", "jobs", "notes", "quiet_channels"}
     ENTRY_KEYS = {"job", "state", "verdict", "reasons", "since", "until", "pause_reason", "age_min", "exit", "count",
                   "detail"}
 
@@ -2384,12 +2593,47 @@ class VmJobRunTests(unittest.TestCase):
         self.assertEqual(e["verdict"], "OK")
         # G2 r1 L1 on PR 541: an XT till run that found the run before still holding the ledger did nothing and
         # exited 0 (#508); it is not a failed run. Only the XT till job says busy, and only with exit 0.
-        e = vm_judge("xt_till_status", task_run_status("xt_till_status", "2026-11-18T22:21:09+08:00", result="busy"))
+        e = vm_judge("xt_till_status", task_run_status("xt_till_status", "2026-11-18T22:21:09+08:00", result="busy",
+                                                       busy_since="2026-11-18T22:21:09+08:00"))
         self.assertEqual((e["verdict"], e["reasons"]), ("OK", []))
         for job, exit_code in (("member_core", 0), ("xt_till_status", 3)):
             with self.subTest(job=job, exit=exit_code):
-                e = vm_judge(job, task_run_status(job, "2026-11-19T07:16:02+08:00", result="busy", exit=exit_code))
+                e = vm_judge(job, task_run_status(job, "2026-11-19T07:16:02+08:00", result="busy", exit=exit_code,
+                                                  busy_since="2026-11-19T07:16:02+08:00"))
                 self.assertEqual((e["verdict"], e["reasons"]), ("FAIL", ["status_missing"]))
+
+    def test_a_run_ended_by_its_stop_file_shows_as_paused(self):
+        """#325 row 13: the tool finished (exit 0, or 3 with an alert) but wrote nothing, so it is not OK."""
+
+        for job in VM_JOBS:
+            good = healthy_obs()[job + "_status"]
+            for result, code in (("completed", 0), ("completed_with_alerts", 3)):
+                with self.subTest(job=job, result=result):
+                    e = vm_judge(job, dict(good, result=result, exit=code, run_stopped="stop_file_present"))
+                    self.assertEqual((e["verdict"], e["reasons"]), ("WARN", ["paused_by_stop_file"]))
+        # An old file still says so next to its age; any other stop code is the tool's own alert.
+        old = task_run_status("member_core", "2026-11-18T05:00:00+08:00", run_stopped="stop_file_present")
+        self.assertEqual(vm_judge("member_core", old)["reasons"], ["last_run_too_old", "paused_by_stop_file"])
+        other = task_run_status("member_core", "2026-11-19T07:16:02+08:00", run_stopped="write_uncertain")
+        self.assertEqual(vm_judge("member_core", other)["verdict"], "OK")
+
+    def test_a_ledger_held_past_a_few_hours_warns(self):
+        """Row 8: every run since `busy_since` found the XT till ledger held by another command."""
+        def busy(since, finished="2026-11-18T22:20:09+08:00"):
+            e = vm_judge("xt_till_status", task_run_status("xt_till_status", finished, result="busy", busy_since=since))
+            return e["verdict"], e["reasons"], e["count"]
+
+        self.assertEqual(busy("2026-11-18T20:20:07+08:00"), ("OK", [], None))
+        # Four hourly runs in a row, a few seconds short of 3 h apart, count as 3 h.
+        self.assertEqual(busy("2026-11-18T19:20:11+08:00"), ("WARN", ["ledger_held"], 3))
+        self.assertEqual(busy("2026-11-18T10:20:07+08:00"), ("WARN", ["ledger_held"], 12))
+        self.assertEqual(busy("2020-01-01T10:20:07+08:00")[2], 9999)  # n8n accepts at most 10000
+        for bad in (None, "", 7, "2026-11-18T22:20:10+08:00", "2026-11-18 19:20:11", "2026-02-31T19:20:11+08:00"):
+            with self.subTest(busy_since=bad):
+                self.assertEqual(busy(bad)[1], ["status_missing"])
+        e = vm_judge("xt_till_status", task_run_status("xt_till_status", "2026-11-18T22:20:09+08:00",
+                                                       busy_since="2026-11-18T19:20:11+08:00"))
+        self.assertEqual(e["reasons"], ["status_missing"])  # only a busy run says since when
 
     def test_not_installed_jobs_are_not_judged(self):
         e = vm_judge("member_sync", None, expected="not_installed")
@@ -2450,6 +2694,61 @@ class N8nBackupTests(unittest.TestCase):
         obs = health.observe(health.parse_settings(raw_settings(str(tmp), n8n_backup_folder=str(tmp)), NOW),
                              task_reader=lambda p: [], json_reader=lambda p: None, is_dir=lambda p: True)
         self.assertEqual(obs["n8n_backup_newest"], datetime.fromtimestamp(1700003600, SGT))
+
+    def test_the_reader_looks_inside_the_dated_subfolders_of_the_backup_job(self):
+        """Row 10 (live step HG2, 22 Dec 2026): the backup job puts each zip in its own dated subfolder."""
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+
+        def write(path, stamp, data=b"fake"):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+            os.utime(path, (stamp, stamp))
+
+        def verdict():
+            now = datetime.fromtimestamp(1700100000, SGT)
+            raw = raw_settings(str(tmp), n8n_backup_folder=str(tmp))
+            raw["expected"]["n8n_backup"] = "on"
+            obs = dict(healthy_obs(), n8n_backup_newest=health.newest_zip_time(tmp))
+            e = entry(health.judge(health.parse_settings(raw, now), obs, {}, now), "n8n_backup")
+            return e["verdict"], e["reasons"]
+
+        (tmp / "n8n-production-20231116-0300").mkdir()  # a run that made its folder but no zip
+        self.assertEqual(verdict(), ("WARN", ["backup_missing"]))
+        write(tmp / "n8n-production-20231116-0300" / "n8n-production-20231116-0300.zip", 1700090000, b"")  # an empty zip
+        write(tmp / "n8n-production-20231116-0300" / "notes.txt", 1700090000)
+        write(tmp / "n8n-production-20231116-0300" / "deeper" / "other.zip", 1700090000)  # one level down only
+        self.assertEqual(verdict(), ("WARN", ["backup_missing"]))
+        write(tmp / "n8n-production-20231113-0300" / "n8n-production-20231113-0300.zip", 1700000000)
+        self.assertEqual(verdict(), ("WARN", ["backup_old"]))
+        write(tmp / "n8n-production-20231115-0300" / "n8n-production-20231115-0300.zip", 1700080000)
+        self.assertEqual(health.newest_zip_time(tmp), datetime.fromtimestamp(1700080000, SGT))
+        self.assertEqual(verdict(), ("OK", []))
+
+    def test_a_zip_left_by_a_run_that_failed_partway_is_not_a_backup(self):
+        """Row 11: the job deletes its source files only once the zip is complete, so a zip that still has them (or
+        anything else) beside it in its dated subfolder is a broken one, whatever its size."""
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+
+        def run_folder(day, stamp, *left_over):
+            folder = tmp / ("n8n-production-202311%s-0300" % day)
+            folder.mkdir()
+            for name in (folder.name + ".zip",) + left_over:
+                (folder / name).write_bytes(b"fake" * 30)
+                os.utime(folder / name, (stamp, stamp))
+            return folder
+
+        sources = ("backup.log", "database.sql", "restore-manifest.json")
+        broken = run_folder("16", 1700090000, *sources)
+        self.assertIsNone(health.newest_zip_time(tmp))
+        good = run_folder("15", 1700000000)
+        self.assertEqual(health.newest_zip_time(tmp), datetime.fromtimestamp(1700000000, SGT))  # the last good one
+        (good / "extra").mkdir()  # a folder beside the zip is a leftover too
+        self.assertIsNone(health.newest_zip_time(tmp))
+        for name in sources:
+            (broken / name).unlink()
+        self.assertEqual(health.newest_zip_time(tmp), datetime.fromtimestamp(1700090000, SGT))
 
 
 # --------------------------------------------------------------------------------------------- #

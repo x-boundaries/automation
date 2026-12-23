@@ -463,7 +463,8 @@ Every `customerCreate` (S6 and `backfill-members`) sends exactly
 trimmed; refused before the send without one), `phone` (E.164, only when the
 member has a usable phone), the tags (`ac2-member`, plus `ac2-backfill` in
 the backfill only) and the metafields: `custom.ac2_member_no` holding the
-AC2 MemberNo (Owner round 2, Q2), plus the birthday month when AC2 has a DOB.
+AC2 MemberNo (Owner round 2, Q2), plus the birthday month when AC2 has a real
+DOB (a date before 1901-01-01 is a placeholder and gives none).
 #155 BF2a: the birthday month is the English month NAME (`January` ..
 `December`, the store's choice list) when the configured type is
 `single_line_text_field` (live: `membership.birthday_month`), the number for
@@ -742,6 +743,10 @@ example) is `membership.birthday_month` / `single_line_text_field` (13 Nov
   | `65` + 8 digits starting with another digit | none |
   | A leading `0`, or a phone + initials | none |
 
+  The member import also reads a foreign number in full (see
+  [AutoCount member import](#autocount-member-import-clean-matches-only)); the
+  live run does not.
+
   A member with no phone is skipped and counted (`ac2_member_without_phone`).
 - A number without `+` that is not a Singapore number is sent to Shopify as
   `+` and its digits, which Shopify reads as a country code. Owner Q2
@@ -913,8 +918,9 @@ largest value allowed), either way, in both directions.
   `SKIPPED` with the alert `ac2_customer_held_by_open_write` (emailed as an
   unexpected alert). Otherwise a create that lands late would leave both
   number forms in AutoCount, one of them linked to nobody, with no conflict
-  alert. The operator checks whether the create landed and links or fixes by
-  hand.
+  alert. The sign-up side does the same (`customer_held_by_open_write`).
+  What to do: step 4a of
+  [Releasing a customer held by an open write](#releasing-a-customer-held-by-an-open-write).
 - A sign-up with no AutoCount record is created at 06:00 the next morning
   anyway (or at once with the immediate path), so the wider window does not
   hold anyone up.
@@ -1362,7 +1368,7 @@ created, a link is permanent):
 | A5 | No usable phone and no usable email | person | `bf2_no_contact` |
 | A6 | Email shared with another member (trim + casefold) | person | `bf2_email_shared_in_ac2` |
 | A8 | Both forms of the number are MemberNos (or two MemberNos with the same key) | person | `bf2_memberno_conflict` |
-| A7 | Phone shared with another member (the sync's phone rule) | person | `bf2_phone_shared_in_ac2` |
+| A7 | Phone shared with another member (the sync's phone rule, or that member's `+` member number even when their MobilePhone is another number), or a foreign member number made from another member's number: a digit 2-9 added, or a Singapore number with digits added (member import) | person | `bf2_phone_shared_in_ac2` |
 | A9 | Name blank, over 255 characters or with a control character | person | `bf2_no_name` |
 | H7 | A `MEMBER` whose expiry is blank, not a date, or before 2020-01-01 (member import; checked right after the type and active checks, before the expiry rule) | person | `bf2_member_expiry_unreadable` |
 | H5 | A placeholder email: local part (any case) `na`, `nil`, `none`, `no`, `noemail`, `nomail`, `null`, `test`, `xxx`, `abc`, `-` or `.`, or a domain listed in `import_refused_email_domains` (member import) | person; never linked or created on it | `bf2_email_placeholder` |
@@ -1381,7 +1387,7 @@ created, a link is permanent):
 | D1 | Nobody found, no usable email | count, never created (owner 12 Nov) | `bf2_phone_only_not_created` |
 | D2 | Nobody found, decline marker (or the row did not say) | never created | `bf2_declined_not_created` |
 | D3 | Nobody found, the member's uncertain create was settled in this call | wait for the next call | `bf2_member_linked_elsewhere` |
-| D4 | Nobody found, usable email | **create** | dry run `bf2_would_create`, apply `bf2_created` |
+| D4 | Nobody found, usable email | **create** | dry run `bf2_would_create`, apply `bf2_created`; plus the count `bf2_dob_placeholder` when the birth date is before 1901-01-01. An empty birth date gives no month either, but is not counted (member import) |
 | D5 | Shopify refused the create (nothing made) | hold, the call stops (exit 3); later calls hold it (A10) | `bf2_create_rejected` |
 | D6 | Outcome unknown | UNCERTAIN, never re-sent, the call stops (exit 3) | `bf2_create_uncertain` |
 | C1 (consent) | After a create is DONE (or an uncertain create is found by the settle at the start of a call), one read of the new customer's email and SMS marketing state shows anything but `NOT_SUBSCRIBED` (SMS: absent is fine when no phone was sent), or the read fails (member import) | the customer stays (linked, on the undo list); the call stops (exit 3). The next daily summary stops too (`shopify_write`, shown as `backfill_members_consent_unexpected`) only once the summary's own clone runs the import commit or later (see "Which clone the daily summary reads" below) | `bf2_created_consent_unexpected`, class `bf2_consent_email_unexpected`, `bf2_consent_sms_unexpected` or `bf2_consent_read_failed` |
@@ -1563,6 +1569,60 @@ import's G0 design of 1 Dec 2026. This first slice adds to the BF2 command; noth
   `backfill-members --apply` is refused (`import_refused_email_domains_unset`)
   until the key is stated; `[]` states "none".
 
+**Birth date and foreign number guard (22 Dec 2026)**
+
+- **Birth date.** 1753-01-01 and 1900-01-01 are placeholders, not
+  birthdays. A birth date before 1901-01-01 gives
+  the new customer **no** birthday month, so nobody gets a birthday benefit in
+  January by mistake. The customer is still created. Each one is counted as
+  `bf2_dob_placeholder`, in a dry run too (a count only; no name or number).
+  2000-01-01 still gives January: the sync itself writes `2000-MM-01`. No
+  other year is checked: only the month matters (owner, 22 Dec 2026), so a
+  birth date typed with a year in the future still gives its month.
+- **Foreign mobile kept only in the member number.** When MobilePhone gives no
+  phone, the import also reads these member numbers as the phone, looks for
+  that customer in Shopify, and sends the number with `+`:
+
+  | Member number | Phone |
+  |---|---|
+  | `+` and 9-15 digits (`+65` needs a Singapore mobile after it) | the number in full |
+  | 10-15 digits, not starting with `0` or `65` | the number in full |
+  | 9 digits alone | none: till generator numbers and Singapore numbers with one digit too many look the same |
+  | Letters, spaces or `-` in or after the number | none |
+  | Another member's number with a digit 2-9 added | held for a person (`bf2_phone_shared_in_ac2`) |
+  | Another member's Singapore 8 digits with more digits added | held for a person (`bf2_phone_shared_in_ac2`) |
+
+  A member with such a number and no email is now looked up by phone and is
+  linked, held or counted (`bf2_phone_only_not_created`), no longer
+  `bf2_no_contact`. If Shopify refuses a number, the call stops
+  (`bf2_create_rejected`, exit 3) and that member is held until staff put the
+  right number in MobilePhone; run the next call to go on. The same fix
+  releases a member held because the number looks like another member's.
+- **Count these numbers before the first real batch.** The import trusts 10-15
+  digits alone. `member-number-count --config <import copy>` reads the
+  AutoCount member list and the two link ledgers, writes nothing and calls no
+  Shopify. It takes no lock, but it does sign in to AutoCount, so run it
+  between two runs of the live sync. It prints counts only:
+
+  | Field | Meaning |
+  |---|---|
+  | `classes` | Every member number that is 10-15 digits alone, once: `mobile_phone_used` (MobilePhone wins), `singapore_number`, `not_a_phone`, `read_as_phone` |
+  | `read_as_phone`, `to_import` | The same counts for all `read_as_phone` members, and for those in scope and not linked yet |
+  | `with_email` | Could be created. Without an email they are only looked up |
+  | `by_length` | Members per number of digits |
+  | `by_country_code` | Members per country code; `none` = no country has it, so the number is probably not a phone |
+  | `consecutive` | Numbers that follow each other: `runs`, the `numbers` in them and the `longest_run`. Long runs look like a number generator |
+  | `starts_with_singapore_number` | Another member's Singapore number with digits added |
+  | `held` | Held by the A7 rule (the row above included) |
+
+  Stop and ask before the batch if `to_import` has `none` country codes or a
+  long run: those members would be sent a number that is not theirs.
+- **The live 15-minute run** still reads no phone from a foreign member number.
+  It can settle an import create whose outcome was unknown. A live clone from
+  before this change leaves such a create with a foreign member number open
+  (`uncertain_write_identity_changed`) when Shopify has no customer with that
+  email; the next import call settles it.
+
 **Separate Shopify app.** The import uses its own app ("XB Member Import",
 `read_customers` and `write_customers`), created and installed by the owner
 (step O1), never `write_customers` on the live sync app: the live run's scope
@@ -1578,7 +1638,8 @@ task's config is never changed. Uninstalling the app at the end removes all
 write power.
 
 **Steps after merge (each with its own owner OK; design section 6):** R0
-read-only counts; O1 the app; V1 a pinned clone and the config copy
+read-only counts (with `member-number-count`, above); O1 the app; V1 a pinned
+clone and the config copy
 (`check-config`; the live config's sha256 unchanged); D1 a full dry run with
 `XB-MemberSync` and `XB-MemberBenefits` paused (resumed in `finally`), then
 `backfill-members-report --since/--until` for the hold list; W1 the summary's
@@ -1693,12 +1754,14 @@ ledger found without its sidecar reads as "no voids" with no refusal, so
 voided links would come back and relinks would disappear.
 
 **R1: readers' move and the readers-ready mark (after the slice merges;
-its own owner OK; before L2).** Readers before writers: move the live
-member-sync clone (the `XB-MemberSync` task and the daily summary run it),
-the tags tool's clone and the member core's clone to the merge commit (the
-member-removals tool, not installed yet, also reads the links through the
-member core: install it at or after this commit), each
-after the usual full-diff check and two clean scheduled runs; then
+its own owner OK; before L2).** Readers before writers: every live tool that
+reads the sync's links must run the link-void commit (a63bf74) or later. As
+of 23 Dec 2026 they all do: the live sync (509f121), the member core
+(509f121), the member removals (6b0d02c), the XT till status tool (06423e8)
+and the tags tool (e89ddeb). The daily summary task is switched off, and its
+clone (4b83e9d) is older: move it before it is switched on again. Check each
+clone's commit again on the day; move an older one after the usual full-diff
+check and two clean scheduled runs. Then run
 `link-void-readers-ready --config <live config> --apply`. Rollback before
 any void: move the clones back (the sidecar then sits unread). After a
 void, moving a reader back makes it see the deleted customer's old link
@@ -1716,7 +1779,8 @@ found under that MemberNo has the intended identity (G2 B2). Crash recovery
 the write is `INTENT` or `UNCERTAIN`. A held customer is released only by
 that lookup succeeding:
 
-1. Signs: the alert `customer_held_by_open_write` (or the count
+1. Signs: the alert `customer_held_by_open_write` or
+   `ac2_customer_held_by_open_write` (or the count
    `ac2_create_uncertain`); later runs count `uncertain_write_unresolved`;
    `status` shows `uncertain_writes` above 0.
 2. Wait past the 120-second write-once deadline, with no sync run and no
@@ -1732,14 +1796,30 @@ that lookup succeeding:
    python -c "import sqlite3, sys, pathlib; c = sqlite3.connect(pathlib.Path(sys.argv[1]).resolve().as_uri() + '?mode=ro', uri=True); print(c.execute('SELECT write_id, member_no, customer_gid, created_at, code FROM writes WHERE state = ? AND direction = ?', ('UNCERTAIN', 'shopify_to_ac2')).fetchall())" $ledger
    ```
 
-4. Check that MemberNo in the AutoCount screens.
-   - Absent: the Owner may (an approved live step) create it by hand under
-     exactly that MemberNo, with the customer's first + last name (the same
+4. Check that MemberNo in the AutoCount screens, then search AutoCount for the
+   same person under any other number (the 8 digits without `65`, the phone,
+   the name). If staff already keyed them, go to step 4a.
+   - That MemberNo is absent and the person has no record at all: the Owner
+     may (an approved live step) create it by hand under exactly that
+     MemberNo, with the customer's first + last name (the same
      words in the same order) and phone (none when the customer had no valid
      phone). The next run links it through B2.
    - `uncertain_write_identity_mismatch` on the next run means the typed
      name or phone differs (the Owner corrects it and runs again) or another
      person holds the number: then never link by hand.
+
+   **4a. Staff already keyed this person under another number.** Never create
+   a second member.
+   - The sync's create landed (its MemberNo is in AutoCount): the next run
+     links the sign-up to it. Staff remove or merge the record they keyed.
+     Nothing else to link.
+   - The create is not in AutoCount: staff renumber the record they keyed to
+     the open write's MemberNo, with the sign-up's name (the same words in the
+     same order) and phone. The next run links it and closes the write.
+   - The record cannot be renumbered (for example a number with sales): leave
+     it held and tell the Controller. Not checked: whether AutoCount allows it
+     for a member with sales.
+   - `link-pair` refuses these pairs on purpose.
 5. Never edit ledger rows. The pending row stays `SKIPPED`; the link is the
    record. A customer that stays held is safe: the sync fails closed and
    never creates a second member.
@@ -2909,6 +2989,7 @@ python directlocal\xb_member_sync.py probe --config <config>
 python directlocal\xb_member_sync.py backfill-registrations --config <config> [--apply] [--max N]
 python directlocal\xb_member_sync.py coverage --config <config>
 python directlocal\xb_member_sync.py backfill-members --config <config> [--apply] [--max N]
+python directlocal\xb_member_sync.py member-number-count --config <config>
 python directlocal\xb_member_sync.py missed-matches --config <config>
 python directlocal\xb_member_sync.py dismiss-missed-match --config <config> --customer-ref c-... [--apply]
 python directlocal\xb_member_sync.py link-pair --config <config> --customer-ref c-... --member-ref m-... [--apply]
@@ -2921,6 +3002,10 @@ python directlocal\xb_member_sync.py link-undo-readers-ready --config <config> [
 `missed-matches` is read-only like `digest` (no lock, no login) and exits 0,
 or 2 when refused; the others exit 0, or 2 when refused. `link-pair --undo`
 and `link-undo-readers-ready` need no login.
+
+`member-number-count` is described in "AutoCount member import" above.
+It is read-only (one AutoCount read, no lock, no Shopify) and exits 0, or 2
+when refused.
 
 `backfill-members` (#155 slice BF2a) is described in "Backfill of AutoCount
 members to Shopify" above. It exits 0, or 3 when an operator must look

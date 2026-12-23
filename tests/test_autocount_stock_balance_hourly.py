@@ -246,14 +246,25 @@ class FakeSession:
             raise hourly.SourceReadError("SQL read failed")
         return copy.deepcopy(self.source.adjust_rows)
 
+    def read_consignment(self, sql, params):
+        self.source.consignment_reads.append((sql, list(params)))
+        if self.source.consignment_error:
+            raise hourly.SourceReadError("SQL read failed")
+        name = ("vendors" if "VendorName" in sql else "units" if "s.DocType" in sql
+                else "issue_lines" if "s.Location" in sql else "issue_docs")
+        return copy.deepcopy(self.source.consignment_rows.get(name, []))
+
 
 class FakeSource:
     def __init__(self, balances=None, no_row_items=None, sync_rows=None, identity=None,
                  changecounts=None, multi_uom=0, lock_timeouts=None, sync_error=False, ledger=None,
                  item_master=None, locations=None, item_uoms=None, sql_now=SQL_NOW, analysis_rows=None,
                  analysis_error=False, purchasing_rows=None, purchasing_error=False, adjust_rows=None,
-                 adjust_error=False):
+                 adjust_error=False, consignment_rows=None, consignment_error=False):
         self.sql_now = sql_now
+        self.consignment_rows = dict(consignment_rows or {})
+        self.consignment_error = consignment_error
+        self.consignment_reads = []
         self.adjust_rows = list(adjust_rows or [])
         self.adjust_error = adjust_error
         self.adjust_reads = []
@@ -2039,6 +2050,25 @@ class LiveCheckSqlTests(unittest.TestCase):
         self.assertIn("LIKE N'%s%%'" % defaults["stock_take_prefixes"][0], code)
         self.assertIn("LIKE N'%%%s%%'" % defaults["staff_purchase_markers"][0], code)
 
+    def test_step12_checks_the_consignment_columns_and_returns_totals_only(self):
+        # #197 S1: every column the consignment reads use, and totals with no text, item or party.
+        for table, columns in (("PurchaseConsignment", ("DocKey", "CreditorCode", "CreditorName", "Cancelled")),
+                               ("PurchaseConsignmentDTL", ("DocKey", "ItemCode")),
+                               ("ISS", ("DocKey", "Description", "Cancelled")),
+                               ("StockDTL", ("ItemCode", "Location", "DocDate", "DocType", "DocKey", "Qty"))):
+            for column in columns:
+                self.assertIn("COL_LENGTH(N'dbo.%s', N'%s')" % (table, column), self.code)
+        step12 = self.text.split("-- 12.", 1)[1].split("SET NOEXEC OFF", 1)[0]
+        code = "\n".join(line.split("--", 1)[0] for line in step12.splitlines())
+        selects = [s for s in re.findall(r"SELECT(.*?)FROM", code, flags=re.S)]
+        self.assertGreaterEqual(len(selects), 4)
+        for select in selects:
+            for word in ("DocNo", "CreditorCode", "CreditorName", "ItemCode", "Description", "Price", "Amount"):
+                self.assertNotIn(word, re.sub(r"COL_LENGTH\([^)]*\)( AS \w+)?", "", select), word)
+        defaults = hourly.analysis.DEFAULT_ANALYSIS["consignment"]
+        self.assertIn("i.ItemGroup IN (N'%s')" % defaults["groups"][0], code)
+        self.assertIn("d.DocDate >= '%s-01'" % defaults["first_month"], code)
+
     def test_step8_leaves_out_the_placeholder_item(self):
         step8 = self.text.split("-- 8.", 1)[1].split("-- 9.", 1)[0]
         self.assertIn("d.ItemCode NOT IN (N'Default Item')", step8)
@@ -2067,7 +2097,7 @@ class LiveCheckSqlTests(unittest.TestCase):
                     continue
                 read = hourly.analysis.PO_LINES_QUERY + hourly.analysis.GR_LINES_QUERY
                 self.assertIn(column, read, "a checked column the reads do not use")
-        lines = self.text.split("-- 10.", 1)[1].splitlines()
+        lines = self.text.split("-- 10.", 1)[1].split("-- 11.", 1)[0].splitlines()
         step10 = "\n".join(line.split("--", 1)[0] for line in lines)
         selects = re.findall(r"SELECT(.*?)FROM", step10, flags=re.S)
         for select in selects:
@@ -4371,7 +4401,7 @@ class AnalysisRunTests(AnalysisTestCase):
         # #246 L8-A: the same holds for an inert adjustments block.
         def legacy(settings, keep=()):
             old = dict(settings, analysis={k: v for k, v in settings["analysis"].items()
-                                           if k in keep or k not in ("purchasing", "adjustments")})
+                                           if k in keep or k not in ("purchasing", "adjustments", "consignment")})
             return hashlib.sha256(json.dumps(old, sort_keys=True).encode("utf-8")).hexdigest()
 
         inert = copy.deepcopy(ANALYSIS_ON)
@@ -4397,6 +4427,149 @@ class AnalysisRunTests(AnalysisTestCase):
         printed = json.loads(out.getvalue())
         self.assertEqual(code, hourly.EXIT_FAILED)
         self.assertEqual((printed["analysis_status"], printed["analysis_purchasing_status"]), ("published", "failed"))
+
+    # #197 S1: consignment and stock issue months ------------------------------------------------
+
+    def consignment_on(self, **overrides):
+        raw = copy.deepcopy(ANALYSIS_ON)
+        raw["consignment"] = {"enabled": True, "groups": ["FAKE-GRP"], "first_month": "2026-08"}
+        return self.settings(analysis=raw, **overrides)
+
+    @staticmethod
+    def consignment_rows():
+        def unit(item, day, doc_type, qty):
+            qty = Decimal(qty)
+            return {"ItemCode": item, "DocDay": day, "DocType": doc_type, "Qty": qty,
+                    "QtyIn": max(qty, Decimal(0)), "QtyOut": max(-qty, Decimal(0))}
+
+        return {
+            "vendors": [{"ItemCode": "FAKE-A", "VendorName": "Vendor A"}],
+            "units": [unit("FAKE-A", date(2026, 8, 2), "OS", -2), unit("FAKE-A", date(2026, 8, 3), "SI", -1),
+                      unit("FAKE-B", date(2026, 8, 3), "OS", -4)],
+            "issue_lines": [{"ItemCode": "FAKE-A", "Location": "LOC-A", "DocDay": date(2026, 8, 3), "Reason": 1,
+                             "Units": Decimal(1), "Docs": 1}],
+            "issue_docs": [{"DocDay": date(2026, 8, 3), "Reason": 1, "Docs": 1}],
+        }
+
+    def go_consignment(self, when, settings=None, **kwargs):
+        kwargs.setdefault("consignment_rows", self.consignment_rows())
+        settings = settings or self.consignment_on(output={"delivery_root": str(self.delivery)})
+        return self.go(settings, when, self.source(when, **kwargs))
+
+    def manifest_file(self, root=None):
+        return json.loads((Path(root or self.delivery) / hourly.analysis.MANIFEST_NAME).read_text(encoding="utf-8"))
+
+    def test_consignment_off_reads_nothing_and_changes_no_output(self):
+        settings = self.on(output={"delivery_root": str(self.delivery)})
+        manifest, source = self.go_consignment(at(2026, 9, 1), settings)
+        self.assertEqual(source.consignment_reads, [])
+        for root in (self.archive, self.delivery):
+            self.assertEqual([p.name for p in root.rglob("*") if "consignment" in p.name or "stock_issues" in p.name], [])
+            self.assertNotIn("consignment", self.manifest_file(root))
+            self.assertFalse([k for k in self.status(root) if "consignment" in k])
+        self.assertFalse([k for k in manifest["source"]["queries_sha256"] if "consignment" in k])
+        history = (self.archive / hourly.BUILD_HISTORY_NAME).read_text(encoding="utf-8")
+        self.assertNotIn("consignment", history)
+
+    def test_consignment_month_to_date_then_the_closed_month(self):
+        manifest, source = self.go_consignment(at(2026, 8, 4))
+        self.assertEqual(manifest["status"], "success")
+        self.assertEqual(len(source.consignment_reads), 4)
+        self.assertEqual(source.identity_reads, 2, "same analysis session, identity checked once more")
+        status = self.status(self.delivery)
+        self.assertEqual((status["analysis_status"], status["analysis_consignment_status"],
+                          status["analysis_consignment_failure_class"]), ("published", "published", None))
+        self.assertEqual(self.manifest_file()["consignment"], {
+            "status": "published", "failure_class": None, "first_month": "2026-08", "closed_months": [],
+            "month_to_date": "2026-08"})
+        payload = self.gz(self.delivery, "consignment_mtd.json.gz")
+        self.assertEqual(payload["rows"], [[0, 0, 2, 0, 1, 0, 0, 0, 3]])
+        self.assertEqual([(payload["items"][f[0]][0], f[1], f[-1]) for f in payload["to_fix"]], [("FAKE-B", "no_vendor", 4)])
+        hashes = manifest["source"]["queries_sha256"]
+        self.assertEqual(sorted(k for k in hashes if "consignment" in k),
+                         ["analysis_consignment_issue_docs", "analysis_consignment_issue_lines",
+                          "analysis_consignment_units", "analysis_consignment_vendors"])
+        self.assertEqual(set(hashes[k] for k in hashes if "consignment" in k),
+                         {hourly.query_sha256(sql) for sql, _params in source.consignment_reads})
+
+        self.go_consignment(at(2026, 9, 1))
+        meta = self.manifest_file()
+        self.assertEqual((meta["consignment"]["closed_months"], meta["consignment"]["month_to_date"]), (["2026-08"], "2026-09"))
+        names = ["consignment_2026-08.json.gz", "stock_issues_2026-08.json.gz", "consignment_mtd.json.gz"]
+        self.assertEqual([f["name"] for f in meta["files"]], ANALYSIS_FILES[:-1] + names)
+        for f in meta["files"]:
+            for root in (self.archive, self.delivery):
+                self.assertEqual(hashlib.sha256((root / f["name"]).read_bytes()).hexdigest(), f["sha256"], f["name"])
+        self.assertTrue((self.archive / "consignment_reported" / "2026-08.json").exists())
+        self.assertFalse((self.delivery / "consignment_reported").exists(), "the record never goes to Drive")
+        self.assertEqual(self.manifest_file(self.archive), meta)
+
+        frozen = (self.delivery / names[0]).read_bytes()
+        self.go(self.consignment_on(output={"delivery_root": str(self.delivery)}), at(2026, 9, 1, 2),
+                self.source(at(2026, 9, 1, 2)), force=True)
+        self.assertEqual((self.delivery / names[0]).read_bytes(), frozen, "--backfill never rewrites a closed month")
+        line = json.loads((self.archive / hourly.BUILD_HISTORY_NAME).read_text(encoding="utf-8").splitlines()[-1])
+        self.assertEqual((line["consignment_status"], line["consignment_failure_class"]), ("published", None))
+
+    def test_consignment_never_changes_the_buying_files(self):
+        self.go(self.on(output={"delivery_root": str(self.delivery)}), at(2026, 8, 4))
+        run_ids = re.compile(rb'"run_id": ?"[0-9a-f]+"')
+
+        def buying():
+            return {n: run_ids.sub(b"", gzip.decompress(d)) for n, d in self.files(self.delivery).items()
+                    if n != hourly.analysis.MANIFEST_NAME}
+
+        before = buying()
+        # The settings digest names the switched-on block; every other byte of the set stays.
+        digest = re.compile(rb'"settings_digest": ?"[0-9a-f]+"')
+        self.go_consignment(at(2026, 8, 4))
+        self.assertEqual({n: digest.sub(b"", d) for n, d in buying().items()},
+                         {n: digest.sub(b"", d) for n, d in before.items()})
+
+    def test_switching_consignment_on_makes_the_set_due_the_same_day(self):
+        off = self.on(output={"delivery_root": str(self.delivery)})
+        self.go(off, at(2026, 8, 4))
+        _manifest, source = self.go_consignment(at(2026, 8, 4, 1))
+        self.assertEqual(len(source.consignment_reads), 4)
+        _manifest, source = self.go_consignment(at(2026, 8, 4, 2))
+        self.assertEqual((source.consignment_reads, self.status()["analysis_status"]), ([], "not_due"))
+        self.assertIsNone(self.status()["analysis_consignment_status"])
+
+    def test_consignment_failures_keep_the_buying_files_and_are_retried(self):
+        self.go_consignment(at(2026, 9, 1))
+        self.go_consignment(at(2026, 9, 2), consignment_error=True)
+        status = self.status(self.delivery)
+        self.assertEqual((status["feed_status"], status["analysis_status"], status["analysis_consignment_status"],
+                          status["analysis_consignment_failure_class"]),
+                         ("published", "published", "failed", "consignment_read_failed"))
+        meta = self.manifest_file()
+        self.assertEqual([f["name"] for f in meta["files"]][-2:], ["consignment_2026-08.json.gz", "stock_issues_2026-08.json.gz"])
+        self.assertEqual(meta["built_from_close_day"], "2026-09-01")
+        _manifest, source = self.go_consignment(at(2026, 9, 2, 1))
+        self.assertEqual(len(source.consignment_reads), 4, "retried by the next run")
+        self.assertEqual(self.status()["analysis_consignment_status"], "published")
+
+    def test_a_failed_analysis_read_or_build_reports_consignment_too(self):
+        self.go_consignment(at(2026, 9, 1), analysis_error=True)
+        self.assertEqual((self.status()["analysis_failure_class"], self.status()["analysis_consignment_failure_class"]),
+                         ("analysis_read_failed", "consignment_read_failed"))
+        with mock.patch.object(hourly.analysis, "build_analysis", side_effect=RuntimeError("bug")):
+            self.go_consignment(at(2026, 9, 1, 1))
+        self.assertEqual((self.status()["analysis_failure_class"], self.status()["analysis_consignment_failure_class"]),
+                         ("analysis_build_failed", "consignment_build_failed"))
+        self.assertFalse((self.archive / "consignment_reported").exists(), "no month is closed by a failed build")
+        self.go_consignment(at(2026, 9, 1, 2))
+        self.assertEqual(self.manifest_file()["consignment"]["closed_months"], ["2026-08"])
+
+    def test_consignment_failure_exits_one(self):
+        path = Path(self.tmp) / "settings.local.json"
+        raw_analysis = dict(copy.deepcopy(ANALYSIS_ON), consignment={"enabled": True, "first_month": "2026-10"})
+        path.write_text(json.dumps(raw_settings(self.tmp, analysis=raw_analysis)), encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            code = hourly.main(["--config", str(path)], source=FakeSource(consignment_error=True), environ=ENV, clock=clock_at())
+        printed = json.loads(out.getvalue())
+        self.assertEqual(code, hourly.EXIT_FAILED)
+        self.assertEqual((printed["analysis_status"], printed["analysis_consignment_status"]), ("published", "failed"))
 
     def test_item_index_attributes_are_additive_and_keep_the_page_contract(self):
         items = [attr_master("FAKE-A", size="2XL"), attr_master("FAKE-B", size="DEFAULT", gender="BOTH"),

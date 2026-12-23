@@ -113,6 +113,10 @@ class FakeSession:
         self.source.check_calls.append((key,) + tuple(params[:3]))
         if key == "delivered_not_invoiced":
             return [dict(r) for r in self.source.delivered]
+        if key == "newest_invoice_created":
+            (account,) = params
+            times = [t for t in self.source.created.get(account, []) if t is not None]
+            return [{"LastCreated": max(times) if times else None}]
         start, end, since = params[:3]
         self.source.test.assertEqual(tuple(params[3:]), (start, end, since))
         out = []
@@ -135,6 +139,7 @@ class FakeSource:
         self.check_calls = []
         self.cancelled = []  # cancelled documents: not sales, but a change to their month
         self.delivered = []  # delivered_not_invoiced rows
+        self.created = {}  # customer account -> created times of its invoices
         self.test = unittest.TestCase()
         self.on_read = None
         self.opened = 0
@@ -861,6 +866,72 @@ class ChangedSinceFinalTests(unittest.TestCase):
         session = ext.SqlServerSession.__new__(ext.SqlServerSession)
         with self.assertRaises(ext.SourceReadError):
             session.read_check("changed_since_read", (1, 2, 3))
+
+
+class ChannelArrivalTests(unittest.TestCase):
+    """#520 row 11a: when SiteGiant last created an invoice per sales channel, in the manifest (times only)."""
+
+    NOW = datetime(2026, 12, 1, 2, 40, tzinfo=SGT)
+    CREATED = {
+        "FAKE-DEBTOR-SHOPEE": [datetime(2026, 11, 29, 9, 0), datetime(2026, 11, 30, 21, 15, 7, 160000)],
+        "FAKE-DEBTOR-LAZADA": [datetime(2026, 11, 28, 14, 5)],
+        "FAKE-DEBTOR-SHOPIFY": [datetime(2026, 11, 30, 8, 30)],
+        "FAKE-DEBTOR-WHOLESALE": [datetime(2026, 12, 1, 1, 0)],
+    }
+
+    def manifest(self, created):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        (tmp / "finance").mkdir()
+        source = FakeSource(now=self.NOW)
+        source.created = created
+        result = run(settings_for(tmp, finance_delivery_root=str(tmp / "finance")), source)
+        self.assertEqual(result["status"], "success", result)
+        return json.loads((tmp / "finance" / "latest_manifest.json").read_text(encoding="utf-8")), source
+
+    def test_the_manifest_carries_each_channels_newest_created_time_only(self):
+        manifest, source = self.manifest(self.CREATED)
+        # Whole seconds, SGT, and nothing but the three channel names and their times.
+        self.assertEqual(manifest["data_checks"]["channel_last_invoice"], {
+            "shopee": "2026-11-30T21:15:07", "lazada": "2026-11-28T14:05:00", "shopify": "2026-11-30T08:30:00"})
+        asked = [c[1] for c in source.check_calls if c[0] == "newest_invoice_created"]
+        self.assertEqual(sorted(asked), ["FAKE-DEBTOR-LAZADA", "FAKE-DEBTOR-SHOPEE", "FAKE-DEBTOR-SHOPIFY"])
+        self.assertNotIn("FAKE-DEBTOR", json.dumps(manifest["data_checks"]))
+
+    def test_a_channel_with_no_invoice_is_null_and_the_run_still_succeeds(self):
+        created = dict(self.CREATED)
+        del created["FAKE-DEBTOR-LAZADA"]
+        manifest, _ = self.manifest(created)
+        block = manifest["data_checks"]["channel_last_invoice"]
+        self.assertIsNone(block["lazada"])
+        self.assertEqual(block["shopee"], "2026-11-30T21:15:07")
+
+    def test_a_channel_with_two_accounts_takes_the_newest_and_an_unset_channel_is_null(self):
+        raw = json.loads(BUILDER_SETTINGS.read_text(encoding="utf-8"))
+        raw["platforms"]["FAKE-DEBTOR-SHOPEE-2"] = "Shopee"
+        raw["views"] = [v for v in raw["views"] if v["name"] != "shopify"]
+        raw["weekly_report_views"] = [v for v in raw["weekly_report_views"] if v != "shopify"]
+        raw["views"][0]["debtor_codes"].append("FAKE-DEBTOR-SHOPEE-2")
+        accounts = ext.channel_accounts(ext.model.load_settings(raw))
+        self.assertEqual(accounts, {"shopee": ("FAKE-DEBTOR-SHOPEE", "FAKE-DEBTOR-SHOPEE-2"),
+                                    "lazada": ("FAKE-DEBTOR-LAZADA",), "shopify": ()})
+        rows = {"shopee": [{"LastCreated": datetime(2026, 11, 30, 1, 0)}, {"LastCreated": datetime(2026, 11, 30, 2, 0)}],
+                "lazada": [{"LastCreated": None}], "shopify": []}
+        self.assertEqual(ext.arrival_summary(rows), {"shopee": "2026-11-30T02:00:00", "lazada": None, "shopify": None})
+
+    def test_the_query_reads_the_created_time_of_live_invoices_only(self):
+        text = ext.NEWEST_INVOICE_CREATED_QUERY
+        ext.assert_read_only(text)
+        self.assertIn("MAX(x.CreatedTimeStamp)", text)
+        self.assertIn("FROM dbo.IV AS x", text)
+        self.assertIn("x.Cancelled = N'F'", text)
+        # #520 row 17: one channel's own customer account. Without it every channel shows the newest invoice of all.
+        where = text.split(" WHERE ")[1]
+        self.assertEqual(where.split(" AND "), ["x.Cancelled = N'F'", "x.DebtorCode = ?"])
+        # Most invoices are changed again days later, so the last-change time never shows arrival.
+        self.assertNotIn("LastModified", text)
+        self.assertEqual(text.count("?"), ext.CHECK_QUERIES["newest_invoice_created"][1])
+        self.assertIn("newest_invoice_created", ext.queries_sha256())
 
 
 class AlertTests(unittest.TestCase):

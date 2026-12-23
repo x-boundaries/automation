@@ -7,7 +7,7 @@ Read-only. Once a day (task ``\\XB\\XB-DailyHealth``, 07:30 SGT) it reads:
 - the AC2 VM's status files that already reach this PC through Google Drive for desktop: the hourly
   stock export, the AR/AP aging export and the nightly sales extract (its finance folder), each a
   ``last_run_status.json`` + ``latest_manifest.json`` pair (from the sales manifest only its data time,
-  ``as_of_local``, is read: no figure leaves the file);
+  ``as_of_local``, and when each SiteGiant channel's newest invoice was created are read: no figure leaves the file);
 - the member removals task's codes-only ``last_run_status.json`` (#268), written by the VM wrapper
   ``directlocal/xb_member_removals_status.py`` into its own Drive-synced folder (no member data in it);
 - the courier statement downloader's codes-only ``last_run_status.json`` (#342), written by its daily run into
@@ -18,7 +18,8 @@ Read-only. Once a day (task ``\\XB\\XB-DailyHealth``, 07:30 SGT) it reads:
 - the "did it run?" ``last_run_status.json`` of the member sync, member core, member tags and XT till status tasks
   (#325 row 3), each written by the VM wrapper ``directlocal/xb_task_run_status.py`` into its own Drive-synced folder
   after every run (the job, its result code and exit code only);
-- the modification time of the newest ``*.zip`` in the n8n backup folder on this PC (#325 row 4; names and times
+- the modification time of the newest ``*.zip`` in the n8n backup folder on this PC or in one of its dated
+  subfolders (#325 rows 4, 10 and 11; names, sizes and times
   only, no zip is opened);
 - when the settings have a ``proof`` block (#268 not-yet-proven list): the codes-only ``write_proof_status.json``
   that the VM proof writer ``directlocal/xb_write_proof_status.py`` puts into its own Drive-synced folder every hour
@@ -88,6 +89,7 @@ JOBS = (
     "arap_alert_route",
     "ac2_sales_export",
     "sales_alert_route",
+    "sitegiant_orders",
     "ap_poster",
     "energygrid_daily_bills",
     "energygrid_retention",
@@ -144,6 +146,11 @@ REASONS: dict[str, dict[str, str]] = {
     "sales_alert_route": {
         "pause_expired": FAIL, "alert_send_failed": WARN, "alert_secret_unavailable": WARN, "alert_error": WARN,
     },
+    # #520 row 11a: a sales channel SiteGiant posts into AutoCount went quiet (see SiteGiantOrders below).
+    "sitegiant_orders": {
+        "pause_expired": FAIL, "shopee_quiet": WARN, "lazada_quiet": WARN, "shopify_quiet": WARN,
+        "channel_dates_missing": WARN,
+    },
     # #117 AUTOPOST S3: the AP poster's 15-minute task on the AC2 VM, judged from its codes-only status file (see
     # ApPosterRules below). A refused login by day waits for the night retry and heals by itself (no reason); a
     # refusal at the night retry, or a hold still set after a night, repeats every morning until it clears.
@@ -173,7 +180,7 @@ REASONS: dict[str, dict[str, str]] = {
     "member_removals": {
         "pause_expired": FAIL, "status_missing": FAIL, "last_run_too_old": FAIL, "run_refused": FAIL,
         "run_crashed": FAIL, "writes_open": FAIL, "last_run_old": WARN, "needs_person": WARN, "run_problems": WARN,
-        "removal_surge": WARN,
+        "removal_surge": WARN, "paused_by_stop_file": WARN,
     },
     # #342 S2: the courier statement downloader's daily run on this PC, judged from its codes-only status file
     # (see CourierStatementsRules below). A stopped run or a statement still missing after the 12th repeats every
@@ -185,7 +192,11 @@ REASONS: dict[str, dict[str, str]] = {
     # #325 row 3: the VM jobs' did-it-run files (see TaskRunRules below). Their own error emails cover a run that
     # starts and fails; these catch a task that stopped running (disabled, stuck, VM clock, wrapper broken).
     **{job: {"pause_expired": FAIL, "status_missing": FAIL, "last_run_too_old": FAIL, "last_run_old": WARN,
-             "last_run_refused": WARN, "last_run_failed": WARN}
+             "last_run_refused": WARN, "last_run_failed": WARN,
+             # #325 row 13: its STOP file ended the last run, so the task runs but writes nothing.
+             "paused_by_stop_file": WARN,
+             # #325 row 8: another command has held the XT till ledger for hours, so no run did anything.
+             **({"ledger_held": WARN} if job == "xt_till_status" else {})}
        for job in ("member_sync", "member_core", "member_tags", "xt_till_status")},
     # #325 row 4: the newest n8n backup zip on this PC (WARN only, by the row).
     "n8n_backup": {"pause_expired": FAIL, "backup_missing": WARN, "backup_old": WARN},
@@ -193,6 +204,11 @@ REASONS: dict[str, dict[str, str]] = {
     "checker": {"pause_expired": FAIL, "previous_send_failed": WARN},
     "drive_folder": {"pause_expired": FAIL, "folder_missing": FAIL},
 }
+# The stop code (``run_stopped``) the VM member and till tools give a run that their STOP file ended (#325 row 13).
+STOP_FILE_CODE = "stop_file_present"
+# A job that only reads what another job fetched: while that export is paused or off, nothing new is read, so this
+# job is not checked either and shows the export's own state (#520 row 15).
+FED_BY = {"sitegiant_orders": "ac2_sales_export"}
 MAX_REASONS = 6
 # A job may carry one `detail` code that explains one of its reasons (the n8n workflow holds the same map):
 # the closed refusal code of a refused removals run, for example `removal_uncertain_unresolved`, or the
@@ -219,6 +235,12 @@ THRESHOLDS: dict[str, tuple[int, int, int]] = {
     # over 51 h, two nights (FAIL).
     "sales_warn_age": (27 * 60, 60, 7 * 1440),
     "sales_fail_age": (51 * 60, 60, 7 * 1440),
+    # #520 row 11a: no new invoice for longer than this, at the time of the night read, means the channel is quiet.
+    # Each leaves room for the longest normal gap of the 60 days to 21 Dec 2026 (whole days with no new invoice:
+    # Shopee 0, Shopify 1, Lazada 2, which at the 02:40 read is at most 27, 51 and 75 h).
+    "shopee_quiet_age": (48 * 60, 1440, 10080),
+    "lazada_quiet_age": (96 * 60, 1440, 10080),
+    "shopify_quiet_age": (72 * 60, 1440, 10080),
     "energygrid_bills_warn_age": (26 * 60, 60, 7 * 1440),
     "energygrid_bills_fail_age": (50 * 60, 60, 7 * 1440),
     "energygrid_retention_warn_age": (26 * 60, 60, 7 * 1440),
@@ -511,23 +533,37 @@ def read_json_file(path: Path) -> dict[str, Any] | None:
 
 
 def newest_zip_time(folder: str | Path) -> datetime | None:
-    """The modification time of the newest ``*.zip`` file directly in ``folder`` (#325 row 4), or None when the
-    folder cannot be listed or holds none. Names and times only: no file is opened."""
+    """The modification time of the newest finished ``*.zip`` file in ``folder`` or one level down (#325 rows 4 and
+    10: the backup job puts each zip in its own dated subfolder), or None when the folder cannot be listed or holds
+    none. An empty file is not a backup, and neither is a zip with anything beside it in its subfolder (row 11): the
+    job deletes its source files only once the zip is complete, so a run that failed partway leaves both. Names,
+    sizes and times only: no file is opened."""
 
-    newest = None
-    try:
-        with os.scandir(folder) as entries:
-            for item in entries:
-                try:
-                    if not (item.name.lower().endswith(".zip") and item.is_file(follow_symlinks=False)):
-                        continue
-                    stamp = item.stat(follow_symlinks=False).st_mtime
-                except OSError:
-                    continue
-                newest = stamp if newest is None else max(newest, stamp)
-    except OSError:
-        return None
-    return None if newest is None else datetime.fromtimestamp(newest, SGT)
+    def entries(path: str | Path) -> list[os.DirEntry[str]]:
+        try:
+            with os.scandir(path) as found:
+                return list(found)
+        except OSError:
+            return []  # a folder that cannot be listed adds nothing: no zip found at all is a WARN
+
+    def stamp(item: os.DirEntry[str]) -> list[float]:
+        try:
+            if not (item.name.lower().endswith(".zip") and item.is_file(follow_symlinks=False)):
+                return []
+            info = item.stat(follow_symlinks=False)
+        except OSError:
+            return []
+        return [info.st_mtime] if info.st_size else []
+
+    stamps = []
+    for item in entries(folder):
+        try:
+            is_folder = item.is_dir(follow_symlinks=False)
+        except OSError:
+            continue
+        inside = entries(item.path) if is_folder else [item]
+        stamps += stamp(inside[0]) if len(inside) == 1 else []
+    return datetime.fromtimestamp(max(stamps), SGT) if stamps else None
 
 
 def observe(settings: Mapping[str, Any], *, task_reader: Callable[[str], list[dict[str, Any]] | None] = read_tasks,
@@ -676,10 +712,11 @@ def judge_export(job: str, status: Mapping[str, Any] | None, manifest: Mapping[s
     if prefix == "stock":
         if status.get("daily_close_status") == "failed":
             reasons.append("daily_close_failed")
-        # The analysis set failed, or only its purchasing block did: a purchasing read or build failure
-        # still publishes the buying files, so it leaves analysis_failure_class null (#292).
+        # The analysis set failed, or only its purchasing (#292) or consignment (#197) block did: such a
+        # failure still publishes the buying files, so it leaves analysis_failure_class null.
         if (status.get("analysis_failure_class") not in (None, "")
-                or status.get("analysis_purchasing_status") == "failed"):
+                or status.get("analysis_purchasing_status") == "failed"
+                or status.get("analysis_consignment_status") == "failed"):
             reasons.append("analysis_failed")
         if finished is not None and started is not None:
             seconds = (finished - started).total_seconds()
@@ -727,6 +764,42 @@ def judge_sales_export(status: Mapping[str, Any] | None, manifest: Mapping[str, 
     if status.get("delivery_status") in SALES_DELIVERY_FAILURES:
         reasons.append("delivery_failed")
     return _judged(job, reasons, age=age)
+
+
+class SiteGiantOrders:
+    """SiteGiant posts the Shopee, Lazada and Shopify orders into AutoCount as invoices (#520 row 11a). Judged from
+    the sales manifest's ``data_checks.channel_last_invoice`` (when each channel's newest invoice was created): a
+    channel is quiet when that is longer before the night read (``as_of_local``) than its own limit. A created time
+    more than an hour after the read (a wrong clock) is no time at all (#520 row 16): it would hide a stop until that
+    date. With no sales data, or data older than ``sales_warn_age``, nothing is checked: ``ac2_sales_export`` already
+    reports that. While that export is paused or off, the job shows the export's state instead (FED_BY)."""
+
+    job = "sitegiant_orders"
+    max_ahead = timedelta(hours=1)
+    channels = ("shopee", "lazada", "shopify")
+
+    @classmethod
+    def judge(cls, manifest: Mapping[str, Any] | None, now: datetime,
+              limits: Mapping[str, int]) -> tuple[dict[str, Any], list[dict[str, Any]] | None]:
+        """The job's entry and the event's ``quiet_channels``: one item per quiet channel, None = not checked."""
+
+        manifest = manifest or {}
+        read_at = parse_time(manifest.get("as_of_local"))
+        age = age_minutes(read_at, now)
+        if age is None or age > limits["sales_warn_age"]:
+            return _judged(cls.job, []), None
+        checks = manifest.get("data_checks")
+        times = checks.get("channel_last_invoice") if isinstance(checks, dict) else None
+        reasons, quiet = [], []
+        for channel in cls.channels:
+            last = parse_time(times.get(channel)) if isinstance(times, dict) else None
+            if last is None or last - read_at > cls.max_ahead:
+                reasons.append("channel_dates_missing")
+            elif read_at - last > timedelta(minutes=limits[channel + "_quiet_age"]):
+                reasons.append(channel + "_quiet")
+                quiet.append({"channel": channel, "hours": age_minutes(last, read_at) // 60,
+                              "last_on": last.astimezone(SGT).date().isoformat()})
+        return _judged(cls.job, reasons), quiet
 
 
 def judge_alert_route(job: str, status: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -817,6 +890,8 @@ class MemberRemovalsRules:
             reasons.append("run_refused")
         elif status["result"] in self.crashed:
             reasons.append("run_crashed")
+        if status["run_stopped"] == STOP_FILE_CODE:
+            reasons.append("paused_by_stop_file")
         if not status["digest_ok"]:
             # The 24-hour digest did not answer: nothing below can be judged, and that is a run problem.
             return reasons + ["run_problems"], {"detail": status["refusal_code"]}
@@ -1023,18 +1098,21 @@ class TaskRunRules:
     status task on the AC2 VM, written by ``directlocal/xb_task_run_status.py`` after every run (schema
     ``xb.directlocal.task_run.status.v1``; shared fake example ``tests/fixtures/task_run_status.fake.fixture``, which
     the wrapper's own tests also check). Default-deny: a file that is not exactly that shape, or names another job,
-    is ``status_missing``. Only the job, the result code and the exit code are read. The reader adds the age
+    is ``status_missing``. Only the job, its closed codes and its times are read. The reader adds the age
     reasons; this adds the last run's result. A refused or crashed run already sends that job's own error email,
     so both are WARN here (they repeat each morning only while the last run still ends that way). ``busy`` (XT till
-    status only, exit 0) is a run that found the run of the hour before still holding its ledger and did nothing;
-    the next run tries again, so it is not a failed run (OK)."""
+    status only, exit 0) is a run that found another command of the tool holding its ledger and did nothing (the
+    hourly run of the hour before is stopped long before the next one). The next run tries again, so it is not a
+    failed run (OK), until every run for about 3 hours was busy (``busy_since``): then ``ledger_held``. A finished
+    run that the tool's STOP file ended (``run_stopped``) wrote nothing more: ``paused_by_stop_file`` (#325 row 13)."""
 
     schema = "xb.directlocal.task_run.status.v1"
-    keys = ("schema", "job", "finished_at", "mode", "result", "exit", "refusal_code", "run_stopped")
+    keys = ("schema", "job", "finished_at", "mode", "result", "exit", "refusal_code", "run_stopped", "busy_since")
     results = ("completed", "completed_with_alerts", "refused", "stopped_at_limit", "no_answer", "crashed",
                "not_started", "busy")
     failed = ("stopped_at_limit", "no_answer", "crashed", "not_started")
     busy_jobs = ("xt_till_status",)
+    held_warn_minutes = 170  # 3 h of hourly runs, less 10 min because no run ends at exactly the same minute
     modes = {"member_sync": ("run",), "member_core": ("observe", "apply"), "member_tags": ("observe", "apply"),
              "xt_till_status": ("observe", "apply")}
     finished_re = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+08:00$")
@@ -1057,6 +1135,12 @@ class TaskRunRules:
             return False
         if status["result"] == "busy" and (self.job not in self.busy_jobs or status["exit"] != 0):
             return False
+        since = status["busy_since"]
+        if (since is not None) != (status["result"] == "busy"):
+            return False
+        if since is not None and not (isinstance(since, str) and self.finished_re.fullmatch(since)
+                                      and parse_time(since) is not None and since <= status["finished_at"]):
+            return False
         refused = status["result"] == "refused"
         if (status["exit"] == 2) != refused or (status["refusal_code"] is not None) != refused:
             return False
@@ -1070,7 +1154,11 @@ class TaskRunRules:
             return ["last_run_refused"], {}
         if status["result"] in self.failed:
             return ["last_run_failed"], {}
-        return [], {}
+        if status["result"] == "busy":
+            held = age_minutes(parse_time(status["busy_since"]), parse_time(status["finished_at"]))
+            if held is not None and held >= self.held_warn_minutes:
+                return ["ledger_held"], {"count": min(round(held / 60), 9999)}  # whole hours; n8n takes up to 10000
+        return (["paused_by_stop_file"] if status["run_stopped"] == STOP_FILE_CODE else []), {}
 
 
 class StatusFileJob:
@@ -1128,7 +1216,7 @@ STATUS_FILE_JOBS = (
 
 
 def judge_n8n_backup(newest: datetime | None, now: datetime, limits: Mapping[str, int]) -> dict[str, Any]:
-    """The newest n8n backup zip on this PC (#325 row 4): missing or over 26 h old is a WARN."""
+    """The newest finished n8n backup zip on this PC (#325 row 4): missing or over 26 h old is a WARN."""
 
     if newest is None:
         return _judged("n8n_backup", ["backup_missing"])
@@ -1445,6 +1533,20 @@ def _since(job: str, today: date, records: Mapping[str, Mapping[str, Any]]) -> s
     return since.isoformat()
 
 
+def _not_watched(job: str, settings: Mapping[str, Any], now: datetime) -> dict[str, Any] | None:
+    """The job's entry while the settings keep it off, not installed or paused (the longest pause), else None."""
+
+    expected = settings["expected"][job]
+    if expected != "on":
+        return _job(job, expected, "NA")
+    active = [p for p in settings["pauses"] if p["job"] == job and p["until"] > now]
+    if not active:
+        return None
+    pause = max(active, key=lambda p: p["until"])
+    return dict(_job(job, "paused", "NA"), until=pause["until"].strftime("%Y-%m-%dT%H:%M"),
+                pause_reason=pause["reason_code"])
+
+
 def judge(settings: Mapping[str, Any], obs: Mapping[str, Any], records: Mapping[str, Mapping[str, Any]],
           now: datetime) -> dict[str, Any]:
     """Build the closed ``xb.daily_health.v1`` event from the observations. Pure."""
@@ -1454,6 +1556,7 @@ def judge(settings: Mapping[str, Any], obs: Mapping[str, Any], records: Mapping[
     limits = settings["thresholds"]
     tasks = obs["tasks"]
     names = settings["tasks"]
+    sitegiant, quiet_channels = SiteGiantOrders.judge(obs["sales_manifest"], now, limits)
     judged = {
         "ac2_stock_export": judge_export("ac2_stock_export", obs["stock_status"], obs["stock_manifest"], now,
                                          limits, "stock"),
@@ -1462,6 +1565,7 @@ def judge(settings: Mapping[str, Any], obs: Mapping[str, Any], records: Mapping[
         "arap_alert_route": judge_alert_route("arap_alert_route", obs["arap_status"]),
         "ac2_sales_export": judge_sales_export(obs["sales_status"], obs["sales_manifest"], now, limits),
         "sales_alert_route": judge_alert_route("sales_alert_route", obs["sales_status"]),
+        "sitegiant_orders": sitegiant,
         "energygrid_daily_bills": judge_task("energygrid_daily_bills", names["energygrid_daily_bills"], tasks, now,
                                              limits["energygrid_bills_warn_age"], limits["energygrid_bills_fail_age"]),
         "energygrid_retention": judge_task("energygrid_retention", names["energygrid_retention"], tasks, now,
@@ -1477,21 +1581,16 @@ def judge(settings: Mapping[str, Any], obs: Mapping[str, Any], records: Mapping[
     }
     jobs = []
     for job in JOBS:
-        expected = settings["expected"][job]
-        pauses = [p for p in settings["pauses"] if p["job"] == job]
-        active = [p for p in pauses if p["until"] > now]
-        if expected != "on":
-            entry = _job(job, expected, "NA")
-        elif active:
-            pause = max(active, key=lambda p: p["until"])
-            entry = _job(job, "paused", "NA")
-            entry["until"] = pause["until"].strftime("%Y-%m-%dT%H:%M")
-            entry["pause_reason"] = pause["reason_code"]
-        elif job in N8N_JOBS:
+        entry = _not_watched(job, settings, now)
+        if entry is None and job in FED_BY:
+            source = _not_watched(FED_BY[job], settings, now)
+            entry = dict(source, job=job) if source else None
+        if entry is None and job in N8N_JOBS:
             entry = _job(job, "on", "N8N")
-        else:
+        elif entry is None:
             entry = judged[job]
-            expired = [p for p in pauses if now - p["until"] <= timedelta(days=EXPIRED_PAUSE_LOOKBACK_DAYS)]
+            expired = [p for p in settings["pauses"]
+                       if p["job"] == job and now - p["until"] <= timedelta(days=EXPIRED_PAUSE_LOOKBACK_DAYS)]
             if expired and entry["verdict"] != "OK":
                 entry = _judged(job, ["pause_expired"] + entry["reasons"], age=entry["age_min"],
                                 exit_code=entry["exit"], count=entry["count"], detail=entry["detail"])
@@ -1507,7 +1606,8 @@ def judge(settings: Mapping[str, Any], obs: Mapping[str, Any], records: Mapping[
             and abs(stock["age_min"] - arap["age_min"]) <= limits["vm_down_similar_age"]:
         notes.append("vm_or_drive_down")
     event = {"schema": EVENT_SCHEMA, "date": today.isoformat(), "checked_at": now.strftime("%Y-%m-%dT%H:%M+08:00"),
-             "jobs": jobs, "notes": notes}
+             "jobs": jobs, "notes": notes,
+             "quiet_channels": quiet_channels if by_job["sitegiant_orders"]["state"] == "on" else None}
     if settings.get("proof"):
         # INFO only: the list never changes a job's verdict (a tool's own problems are its own job's row).
         event["proof"] = WriteProof.judge(settings["proof"], obs.get("proof_status"), now)

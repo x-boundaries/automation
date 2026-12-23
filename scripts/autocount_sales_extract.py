@@ -24,11 +24,14 @@ notes of every kept month that AutoCount changed after that month was last read 
 Final": shown on Data checks and in the warnings, never re-read automatically; a re-read still
 needs the owner's OK and the archived file set aside by hand), and (b) the delivery-order units
 not yet invoiced. Counts only, in the manifest; no figure in the feed or the workbooks changes.
+It also notes when the newest Shopee, Lazada and Shopify invoice was created (a time per channel,
+nothing else), so the daily health check can say when SiteGiant stops posting one (#520 row 11a).
 
 Safety contract (docs/autocount2-automation/sales_extract_runbook.md):
 
-* Read-only. Fixed SELECT texts with parameter markers for the month window only (no comments, no
-  ";"), pinned by SHA-256 in the manifest. READ COMMITTED, SET LOCK_TIMEOUT, a query timeout, one
+* Read-only. Fixed SELECT texts (no comments, no ";"), pinned by SHA-256 in the manifest. Parameter
+  markers only for the month window, the saved-after time of the changed-since-Final check and the
+  customer account of the newest-invoice check. READ COMMITTED, SET LOCK_TIMEOUT, a query timeout, one
   connection per attempt. Each month is read twice on the same connection and both reads must
   give the same rows and sums, or the attempt is retried.
 * The identity is checked on every connection before any business query, with the stock
@@ -131,6 +134,10 @@ FAILURE_UNSUPPORTED_DOCUMENTS = "unsupported_documents"
 FAILURE_PREVIOUS_FEED = "previous_feed_unreadable"
 FAILURE_BUILD = "build_failed"
 
+# The sales channels SiteGiant posts into AutoCount, as named in the manifest's
+# data_checks.channel_last_invoice (the daily health check's job sitegiant_orders reads them by name).
+ARRIVAL_CHANNELS = ("shopee", "lazada", "shopify")
+
 DELIVERY_NOT_CONFIGURED = stock.DELIVERY_NOT_CONFIGURED
 DELIVERY_HANDED = stock.DELIVERY_HANDED
 DELIVERY_FOLDER_MISSING = "folder_missing"
@@ -209,8 +216,8 @@ RUN_TIME_RE = re.compile(r"\A([01]\d|2[0-3]):([0-5]\d)\Z")
 LINE_FILE_RE = re.compile(r"\A" + re.escape(LINE_FILE_PREFIX) + r"(\d{4}-\d{2})\.csv\.gz\Z")
 
 # ---------------------------------------------------------------------------------------------
-# SQL. Fixed texts: the only parameters are the month window's start and end (datetime), bound
-# with "?" markers. Columns proven by the read-only VM checks of 1 Dec 2026 (D0 and D1) and the S2
+# SQL. Fixed texts: the only parameters are the month window's start and end (datetime) and, in the
+# check queries, a kept month's last read time and one customer account, all bound with "?" markers. Columns proven by the read-only VM checks of 1 Dec 2026 (D0 and D1) and the S2
 # dry run (the till line amount PosDtl.SubTotalExTax matched every receipt's ex-GST total).
 # Money is decimal(19,2), cost decimal(25,8).
 # ---------------------------------------------------------------------------------------------
@@ -296,10 +303,17 @@ DELIVERED_NOT_INVOICED_QUERY = (
     "WHERE h.Cancelled = N'F' AND l.Qty - ISNULL(l.TransferedQty, 0) > 0 "
     "GROUP BY YEAR(h.DocDate), MONTH(h.DocDate), l.Location"
 )
+# When the newest invoice of one customer account was created (#520 row 11a: SiteGiant posts the Shopee,
+# Lazada and Shopify orders). The created time, not LastModified: most of these invoices are changed again
+# days later. CreatedTimeStamp proven by the read-only VM check of 22 Dec 2026 (filled on every invoice).
+NEWEST_INVOICE_CREATED_QUERY = (
+    "SELECT MAX(x.CreatedTimeStamp) AS LastCreated FROM dbo.IV AS x WHERE x.Cancelled = N'F' AND x.DebtorCode = ?"
+)
 # Query name -> (text, marker count).
 CHECK_QUERIES = {
     "changed_since_read": (CHANGED_SINCE_READ_QUERY, 6),
     "delivered_not_invoiced": (DELIVERED_NOT_INVOICED_QUERY, 0),
+    "newest_invoice_created": (NEWEST_INVOICE_CREATED_QUERY, 1),
 }
 
 # Contract: one SELECT each. No write or DDL keyword, no INTO, EXEC, separator or comment. Same
@@ -911,6 +925,24 @@ def delivered_summary(rows):
     return sorted(out, key=lambda r: (r["month"], r["location"]))
 
 
+def channel_accounts(builder_settings):
+    """Channel -> its customer accounts: the builder's `platforms` of that name, else the channel view of
+    that name (Shopify). A channel the settings do not name has none, so its time is null."""
+    out = {}
+    for channel in ARRIVAL_CHANNELS:
+        codes = [code for code, name in builder_settings.platforms.items() if name.lower() == channel]
+        if not codes:
+            codes = [code for view in builder_settings.views if view.name == channel for code in view.debtor_codes]
+        out[channel] = tuple(codes)
+    return out
+
+
+def arrival_summary(rows_by_channel):
+    """Channel -> when its newest invoice was created (local time, whole seconds), or None. Times only."""
+    return {channel: max((_local_time(row.get("LastCreated")) for row in rows), default="") or None
+            for channel, rows in rows_by_channel.items()}
+
+
 def control_sums(rows):
     """Row count plus the sum of every numeric column (the double-read stability check)."""
     columns = {}
@@ -1065,10 +1097,11 @@ class SalesExtractRun:
         return manifest if isinstance(manifest, dict) else None
 
     # -- read -----------------------------------------------------------------------------
-    def read_months(self, months_for, checks_for=None):
+    def read_months(self, months_for, checks_for=None, accounts=None):
         """Open a session per attempt, check the identity, read the SQL time, plan the months
         (months_for(current month) -> months) and read each month twice. Then, on the same
-        connection, the checks: checks_for() -> {kept month: last read time}. Returns a snapshot."""
+        connection, the checks: checks_for() -> {kept month: last read time}, and accounts, channel ->
+        customer accounts whose newest invoice is dated. Returns a snapshot."""
         read = self.settings["read"]
         include_pos = self.settings["extract"]["include_pos"]
         identity = {"checked": False}
@@ -1097,7 +1130,7 @@ class SalesExtractRun:
                             stable = False
                             break
                         data[month] = first
-                    checks = self._read_checks(session, checks_for) if stable else None
+                    checks = self._read_checks(session, checks_for, accounts) if stable else None
             except SourceLockTimeout:
                 last_failure = (FAILURE_LOCK_TIMEOUT, "Lock timeout on every attempt")
                 continue
@@ -1112,13 +1145,17 @@ class SalesExtractRun:
         raise failure
 
     @staticmethod
-    def _read_checks(session, checks_for):
-        """Counts only, read once: changed documents per kept month and DO units not invoiced."""
+    def _read_checks(session, checks_for, accounts=None):
+        """Counts and times only, read once: changed documents per kept month, DO units not invoiced
+        and when each channel's newest invoice was created."""
         changed = {}
         for month, since in sorted((checks_for() if checks_for else {}).items()):
             start, end = month_window(month)
             changed[month] = session.read_check("changed_since_read", (start, end, since) * 2)
-        return {"changed": changed, "delivered": session.read_check("delivered_not_invoiced", ())}
+        arrivals = {channel: [row for code in codes for row in session.read_check("newest_invoice_created", (code,))]
+                    for channel, codes in (accounts or {}).items()}
+        return {"changed": changed, "delivered": session.read_check("delivered_not_invoiced", ()),
+                "arrivals": arrivals}
 
     @staticmethod
     def _read_month(session, start, end, include_pos):
@@ -1162,7 +1199,7 @@ class SalesExtractRun:
             self.archive_root.mkdir(parents=True, exist_ok=True)
             lock_path = self._acquire_lock(started)
             builder_settings = self.settings["build"]["settings_path"]
-            load_builder_settings(builder_settings)
+            accounts = channel_accounts(load_builder_settings(builder_settings))
             feed = self.previous_feed()
             archived = self.archived_months()
             first_month = self.settings["extract"]["first_month"]
@@ -1182,7 +1219,7 @@ class SalesExtractRun:
 
             self.source = self.source or SqlServerSource(self.settings, **(
                 {"credential_reader": self.credential_reader} if self.credential_reader else {}))
-            snapshot = self.read_months(months_for, checks_for)
+            snapshot = self.read_months(months_for, checks_for, accounts)
             if snapshot["identity"].get("privileged"):
                 self.warnings.append("Privileged read identity (sysadmin or db_owner) allowed by allow_privileged_identity")
             as_of = snapshot["local_now"].replace(microsecond=0).isoformat()
@@ -1268,12 +1305,14 @@ class SalesExtractRun:
                 "attempts": snapshot["attempts"],
                 "months": {m: summaries[m] for m in sorted(summaries)},
                 "month_status": status["month_status"],
-                # Data checks (#246 L8-B): counts only, never a customer, document or amount.
+                # Data checks (#246 L8-B, #520 row 11a): counts and times only, never a customer, document or
+                # amount.
                 "changed_since_final": status["changed_since_final"],
                 "data_checks": {
                     "delivered_not_invoiced": delivered_summary(snapshot["checks"]["delivered"]),
                     "customer_group_unmatched": summary.get("customer_group_unmatched"),
                     "placeholder_item_lines": summary.get("placeholder_item_lines"),
+                    "channel_last_invoice": arrival_summary(snapshot["checks"]["arrivals"]),
                 },
                 "outputs": {t: {rel: hashlib.sha256(data).hexdigest() for rel, data in outputs[t]} for t in DELIVERY_TARGETS},
                 "warnings": list(self.warnings),

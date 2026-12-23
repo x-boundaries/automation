@@ -1,6 +1,6 @@
 # Sales margin builder runbook
 
-**Status:** live since 2 Dec 2026: it runs nightly (02:40 SGT) inside the [AC2 sales extract](sales_extract_runbook.md), which reads AutoCount, runs this builder and delivers its files to the two Drive folders. The live pinned clone (`automation-sales-a0e8d5f` since 14 Dec 2026, the Hub data build) also delivers the per-item, per-day file (`sales_item_days.json.gz`). The dashboard that reads the feed is slice S3. Reading the delivered files: [AC2 data guide, section 7](AC2_DATA_GUIDE.md#7-sales-and-margin).
+**Status:** live since 2 Dec 2026: it runs nightly (02:40 SGT) inside the [AC2 sales extract](sales_extract_runbook.md), which reads AutoCount, runs this builder and delivers its files to the two Drive folders. The live pinned clone (`automation-sales-ed7a9df` since 18 Dec 2026, margin by channel) also delivers the per-item, per-day file (`sales_item_days.json.gz`). The dashboard that reads the feed is slice S3. Reading the delivered files: [AC2 data guide, section 7](AC2_DATA_GUIDE.md#7-sales-and-margin).
 
 Every example value in this file is fake. This repository is public: never add real figures, codes, order numbers or folder IDs to it.
 
@@ -165,7 +165,7 @@ Under `--out-dir`:
   - `changed_since_final`: the extract's count for a kept month (`checked`, `since`, `basis`, `documents`, `by_doc_type`, `last_change`), else `null`;
   - `workbooks`: the two file names in `finance/<YYYY-MM>/`.
 - `stores`: `views`, `weeks[]` (up to 8 complete weeks, newest first) and `months[]`, each with per-view `sales`, `documents`, `returns_documents`, `units`, `average_basket`, `top_items`, `top_brands`; `weekly_file`.
-- `location_views[]`: per overlay view and month, `by_channel` sales, discounts, fees, other charges, units and documents. `fees` are marketplace fees (0 on every other channel); `other_charges` (from the location overlay fix of 19 Dec 2026; read it by name, 0 when absent) are fee-coded lines on other channels, today Shopify shipping: not sales, not fees, the same rule as the per-item file.
+- `location_views[]`: per overlay view and month, `by_channel` sales, discounts, fees, other charges, units and documents. `fees` are marketplace fees (0 on every other channel); `other_charges` (live at the next sales repin, not yet in the delivered feed; read it by name, 0 when absent) are fee-coded lines on other channels, today Shopify shipping: not sales, not fees, the same rule as the per-item file.
 - `customer_groups`: `groups`, `channels`, `default_group` and `months[]`, each with `by_group.<name>` and `unmatched`: `sales` (SubTotal, discounts included), `discounts`, `cost`, `units`, `documents`, `customers` (counts). Per month the groups add up to the split channels' lines. Empty lists without the setting.
 - `placeholder_items[]`: `month`, `channel`, `doc_type`, `doc_no`, `date`, `item_code`, `qty`, `sales`, `cost` of every line on a placeholder item.
 

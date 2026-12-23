@@ -4,22 +4,28 @@ name: windows-full-suite
 # exact head (#211). It runs when member-gateway-tests or member-create-uat-tests would run: its
 # pull request paths are both of their path lists, so a pull request that touches both member
 # areas runs these legs once, and only this workflow reports their check names (#211 rows 8
-# and 9). Main pushes on the member-gateway paths, a weekly run and manual runs cover main, as
-# member-gateway-tests did. No job contacts AutoCount, n8n, Google or any live system.
+# and 9). A pull request that touches any workflow file runs it too, so none can take a leg's
+# check name (row 10). Main pushes on the member-gateway paths, a weekly run and manual runs
+# cover main, as member-gateway-tests did. No job contacts AutoCount, n8n, Google or any live
+# system.
 #
 # tests/_run_ci_full_suite.py names every leg (each targeted job's last leg and
 # full-offline-regression's last leg take the rest, so a new test or module always runs), and
 # tests/test_windows_full_suite_ci.py pins this whole file, checks its path lists against the
-# two member workflows and proves the legs run every accepted test exactly once.
+# two member workflows and its check names against every other workflow, and proves the legs run
+# every accepted test exactly once.
 
 on:
   pull_request:
     paths:
-      # This workflow and its guard, then every member-gateway-tests path, then the
-      # member-create-uat-tests paths that list does not name. Those two files say why each
-      # path is there; tests/test_windows_full_suite_ci.py fails when this list drifts from them.
+      # This workflow and its guard, every workflow file (none may take a leg's check name),
+      # then every member-gateway-tests path, then the member-create-uat-tests paths that list
+      # does not name. Those two files say why each path is there;
+      # tests/test_windows_full_suite_ci.py fails when this list drifts from them.
       - ".github/workflows/windows-full-suite.yml"
       - "tests/test_windows_full_suite_ci.py"
+      - ".github/workflows/*.yml"
+      - ".github/workflows/*.yaml"
       - "member_gateway/**"
       - "schemas/member_gateway_source_event.v1.schema.json"
       - "schemas/member_gateway_job.v1.schema.json"
@@ -96,6 +102,8 @@ on:
       - "config/member_tags.example.json"
       - "config/member_tags.live.example.json"
       - "docs/autocount2-automation/member_tags_runbook.md"
+      - "tests/test_member_birthday_fill.py"
+      - "docs/autocount2-automation/member_birthday_fill_runbook.md"
       - "tests/test_xt_till_status.py"
       - "tests/test_xt_till_status_ps.py"
       - "scripts/install_xt_till_status_task.ps1"
@@ -221,6 +229,8 @@ on:
       - "sql/autocount2/arap_aging_live_check.readonly.template.sql"
       - "scripts/autocount_stock_analysis.py"
       - "tests/test_autocount_stock_analysis.py"
+      - "scripts/autocount_consignment_month.py"
+      - "tests/test_autocount_consignment_month.py"
       - "scripts/ac1_sales_history_build.py"
       - "tests/test_ac1_sales_history_build.py"
       - "docs/autocount2-automation/ac1_sales_history_runbook.md"
@@ -416,6 +426,8 @@ on:
       - "config/member_tags.example.json"
       - "config/member_tags.live.example.json"
       - "docs/autocount2-automation/member_tags_runbook.md"
+      - "tests/test_member_birthday_fill.py"
+      - "docs/autocount2-automation/member_birthday_fill_runbook.md"
       - "tests/test_xt_till_status.py"
       - "tests/test_xt_till_status_ps.py"
       - "scripts/install_xt_till_status_task.ps1"

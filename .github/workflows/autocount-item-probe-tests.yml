@@ -1,0 +1,72 @@
+name: autocount-item-probe-tests
+
+on:
+  pull_request:
+    paths:
+      # AutoCount item probe (#546): the engine, its bridge and settings template, its runbook, its tests and
+      # their stand-ins, the AP poster code both build on (settings and SQL readers, credential, bridge caller,
+      # shared bridge helpers), the reviewed login adapter those helpers load, and this workflow.
+      - "autocount-item-probe/**"
+      - "docs/autocount2-automation/item_create_runbook.md"
+      - "tests/_item_probe_support.py"
+      - "tests/test_autocount_item_probe.py"
+      - "tests/test_autocount_item_probe_bridge_ps.py"
+      - "autocount-ap-poster/xb_ap_poster.py"
+      - "autocount-ap-poster/ac2_bridge_common.ps1"
+      - "scripts/ac2_member_gateway_autocount_adapter.ps1"
+      - ".github/workflows/autocount-item-probe-tests.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  engine:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Assert literal exact-head checkout
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          ACTUAL_SHA="$(git rev-parse HEAD)"
+          test "${ACTUAL_SHA}" = "${EXPECTED_SHA}"
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Probe engine tests (fake test book and fake bridge)
+        shell: bash
+        run: python -m unittest tests.test_autocount_item_probe -v
+      - name: Whitespace check
+        shell: bash
+        run: git diff --check "$(git merge-base HEAD origin/main)" HEAD
+
+  bridge:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Assert literal exact-head checkout
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          ACTUAL_SHA="$(git rev-parse HEAD)"
+          test "${ACTUAL_SHA}" = "${EXPECTED_SHA}"
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Bridge tests on Windows PowerShell 5.1 (compiled stand-in AutoCount DLLs)
+        shell: pwsh
+        env:
+          XB_ITEM_PROBE_TESTS_REQUIRED: "1"
+        run: python -m unittest tests.test_autocount_item_probe_bridge_ps -v
