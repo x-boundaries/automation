@@ -261,6 +261,8 @@ class CodeTests(tsi.StockFolder):
             with self.subTest(reason=reason, body=str(body)[:80]):
                 self.assertEqual(r["out"], [{"json": {"valid": False, "reason": reason}}])
                 self.assertIsNone(r["call"])
+        (two,) = self.run_cases([{"bodies": [good, good], "now_ms": NOW_MS, "settings": sales.SENDER_TEST}])
+        self.assertEqual(two["out"], [{"json": {"valid": False, "reason": "STOCK_ITEM_COUNT"}}])
 
     def test_the_month_just_closed_is_accepted_on_any_singapore_day_of_the_next(self):
         good = self.sent_event()
