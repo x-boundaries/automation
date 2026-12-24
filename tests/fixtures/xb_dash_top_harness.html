@@ -393,8 +393,8 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
 
   // ---- The calmer page shell (#246): slim band with tabs, controls hidden on Home, the phone chip
   // and its sheet, and the footer line with Reload. The page's own main part is a stand-in.
-  var PAGES = [{ id: "home", label: "Home" }, { id: "sales", label: "Sales & margin", short: "Sales" },
-               { id: "buying", label: "Buying" }, { id: "report", label: "Monthly report", short: "Report" }];
+  var PAGES = [{ id: "home", label: "Home" }, { id: "report", label: "Marketplace report", short: "Market" },
+               { id: "sales", label: "Sales & margin", short: "Sales" }, { id: "buying", label: "Buying" }];
   var CHANNELS = [{ value: "c1", label: "Example channel one" }, { value: "c2", label: "Example channel two" },
                   { value: "c3", label: "Example channel three" }];
   function shellFilters(page) {
@@ -421,7 +421,7 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
     sales: '<h1 class="demo-h1">Sales &amp; margin</h1><p class="demo-sub">Example channel one is most of the gap.</p>' +
       '<ul class="demo-list"><li><span>Trend and fees</span><button type="button" class="xbt-btn">Open</button></li></ul>',
     buying: '<h1 class="demo-h1">Buying</h1><p class="demo-sub">Order 12 units of example item one.</p>',
-    report: '<h1 class="demo-h1">Monthly report</h1><p class="demo-sub">December 2029, example figures.</p>' +
+    report: '<h1 class="demo-h1">Marketplace report</h1><p class="demo-sub">December 2029, example figures.</p>' +
       '<button type="button" class="xbt-btn">Copy for email</button>'
   };
 

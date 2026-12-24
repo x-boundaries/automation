@@ -85,7 +85,7 @@ class SiteGiantOrder:
 @dataclass(frozen=True)
 class SalesData:
     orders: dict  # (platform, order number) -> SiteGiantOrder
-    newest_return: date = None  # the day of the newest return on the list, whatever its status
+    newest_returns: dict = field(default_factory=dict)  # platform -> the day of its newest return on the list, whatever its status
     repeated: frozenset = frozenset()  # keys of orders that are twice in one payment file; they count once
     accepted: dict = field(default_factory=dict)  # the same key -> how many of its returns were given back, for every order on the list
 
@@ -233,7 +233,7 @@ class SiteGiantFiles(SalesSource):
             raise ms.StatementError(f"{name}: the file is empty")
 
     def _read_returns(self):
-        """Returned units per answer and order, and the day of the newest return. A return in two files counts once."""
+        """Returned units per answer and order, and the day of each platform's newest return. A return in two files counts once."""
         lines = {}  # (platform, order, return number, item, how often seen in this file) -> (answer, units, day)
         for path in self._return_paths:
             for name, rows in ms.export_tables(path):
@@ -252,9 +252,11 @@ class SiteGiantFiles(SalesSource):
                 if header is None:
                     raise ms.StatementError(f"{name}: the file is empty")
         returns = {GIVEN_BACK: {}, STANDS: {}, UNDECIDED: {}}  # one rejected return says nothing about the next one
-        for (platform, number, return_number, item, _), (answer, units, _) in lines.items():
+        newest = {}
+        for (platform, number, return_number, item, _), (answer, units, day) in lines.items():
             returns[answer].setdefault((platform, number), []).append((return_number, item, units))
-        return returns, max((day for _, _, day in lines.values()), default=None)
+            newest[platform] = max(day, newest.get(platform, day))
+        return returns, newest
 
 
 class _Row:

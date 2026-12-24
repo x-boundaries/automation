@@ -305,9 +305,9 @@ class ItemDaysVariantTest(TempDirCase):
             r.pop("item_category")
             r.pop("item_brand")
         _, _, data = self.built(rows, header)
-        # No ItemBrand column: the brand falls back to the description prefix, labelled as such.
+        # No ItemBrand column: every item is in the one missing group.
         self.assertEqual({(i[2], i[3]) for i in data["items"]},
-                         {("", "ZZ (from description)"), ("", "YY (from description)")})
+                         {("", "Brand missing in AutoCount")})
 
     def test_newest_category_wins_and_blank_does_not_hide_it(self):
         header, rows = self.fixture_rows()

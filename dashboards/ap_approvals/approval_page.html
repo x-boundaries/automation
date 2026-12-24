@@ -638,6 +638,14 @@ select { font: inherit; min-height: 44px; padding: 8px 10px; border: 1px solid v
     if (!item.active) return CODE_NAMES[name] + ' ' + value + ' is not active in AutoCount';
     return '';
   }
+  // The sync refused this row's last tick and takes no new one until it has seen Approve cleared and changed the note.
+  // A "Not sent" note without these words (a stored file it could not read once) leaves the tick standing.
+  const NOTE_NOT_SENT = 'Not sent for posting: ', TICK_USED = 'This tick is not used again';
+  const TICK_USED_UP = 'The last tick was not sent. Approve opens after the next sync, within about 15 minutes.';
+  function tickUsedUp(r) {
+    const note = String(r.note || '');
+    return r.status === 'WAITING' && note.startsWith(NOTE_NOT_SENT) && note.includes(TICK_USED);
+  }
   function billProblems(r) { return r.bill ? CODES.map((n) => codeProblem(n, r[n])).filter(Boolean) : []; }
 
   // ---------- rendering ----------
@@ -674,7 +682,7 @@ select { font: inherit; min-height: 44px; padding: 8px 10px; border: 1px solid v
     const posted = rows.filter((r) => usable(r) && r.status === 'POSTED');
     const other = rows.filter((r) => !noSup.includes(r) && !waiting.includes(r) && !tickedRows.includes(r) && !posted.includes(r));
     // Approve all takes only rows that can be approved as they stand (bills with good codes).
-    const approvable = waiting.filter((r) => !billProblems(r).length && (!r.bill || state.lists));
+    const approvable = waiting.filter((r) => !tickUsedUp(r) && !billProblems(r).length && (!r.bill || state.lists));
     return { noSup, waiting, tickedRows, posted, other, approvable };
   }
   function optionsFor(name) {
@@ -706,7 +714,7 @@ select { font: inherit; min-height: 44px; padding: 8px 10px; border: 1px solid v
     const { noSup, waiting, tickedRows, posted, other, approvable } = groups();
     $('cWaiting').textContent = String(waiting.length);
     $('cNoSup').textContent = String(noSup.length);
-    $('cTicked').textContent = String(tickedRows.filter((r) => r.approve && !r.undo).length);
+    $('cTicked').textContent = String(tickedRows.filter((r) => r.approve && !r.undo && !tickUsedUp(r)).length);
     $('cPosted').textContent = String(posted.length);
     $('cAttention').textContent = String(state.rows.filter((r) => r.status === 'HELD' || r.status === 'DRY_RUN').length);
 
@@ -737,15 +745,19 @@ select { font: inherit; min-height: 44px; padding: 8px 10px; border: 1px solid v
 
     const waitItems = waiting.map((r) => {
       const problems = billProblems(r);
-      const blocked = r.bill && (!state.lists || problems.length);
+      const used = tickUsedUp(r);
+      const blocked = used || (r.bill && (!state.lists || problems.length));
+      const why = [used ? TICK_USED_UP : '', problems.length ? 'Fix first: ' + problems.join('; ') + '.' : '',
+        r.bill && !state.lists ? 'The AutoCount lists could not be read.' : ''].filter(Boolean).join(' ');
       const act = el('div', { class: 'act' }, [
         el('button', { type: 'button', class: 'big', 'data-approve': r.row_id, 'aria-label': 'Approve ' + labelOf(r), text: 'Approve' }),
-        blocked ? el('span', { class: 'sub', text: problems.length ? 'Fix first: ' + problems.join('; ') + '.' : 'The AutoCount lists could not be read.' }) : null]);
+        blocked ? el('span', { class: 'sub', text: why }) : null]);
       if (blocked) act.firstChild.setAttribute('data-blocked', '1');
       return item([el('div', { class: 'who' }, [who(r, [checkChip(r)]), r.bill ? codeBlock(r) : null]), amount(r), act]);
     }).concat(tickedRows.map((r) => {
       const shown = r.approve && r.undo ? [chip('Both boxes ticked', 'crit'), 'Clear Undo in the Sheet.']
-        : r.approve ? [chip('Approved', 'good'), r.note && r.note.startsWith('Not sent for posting') ? r.note : 'Waiting for the next sync, within about 15 minutes.']
+        : r.approve && tickUsedUp(r) ? [chip('Not sent', 'crit'), r.note]
+        : r.approve ? [chip('Approved', 'good'), r.note && r.note.startsWith(NOTE_NOT_SENT) ? r.note : 'Waiting for the next sync, within about 15 minutes.']
           : [chip('Undo ticked', 'warn'), 'Undo does nothing on a waiting invoice: clear it in the Sheet.'];
       return item([who(r, [checkChip(r)]), amount(r), el('div', { class: 'act' }, [shown[0], el('span', { class: 'sub', text: shown[1] })])]);
     }));
@@ -922,6 +934,7 @@ select { font: inherit; min-height: 44px; padding: 8px 10px; border: 1px solid v
         if (hits.length !== 1 || !r.valid) { refused.push([want.label, 'the row is missing or doubled in the Sheet']); continue; }
         if (kind === 'approve' && (r.status !== 'WAITING' || r.approve || r.undo)) { refused.push([want.label, 'it is no longer waiting (now ' + (r.status || 'no status') + ')']); continue; }
         if (kind === 'undo' && (r.status !== 'POSTED' || r.undo)) { refused.push([want.label, 'it is no longer posted (now ' + (r.status || 'no status') + ')']); continue; }
+        if (kind === 'approve' && tickUsedUp(r)) { refused.push([want.label, 'its last tick was not sent, and the next sync (within about 15 minutes) has to see the cleared box first']); continue; }
         if (money(r.total).n !== want.total_n) { refused.push([want.label, 'its total changed since you looked']); continue; }
         if (kind === 'approve' && CODES.some((n) => r[n] !== want.codes[n])) { refused.push([want.label, 'its AutoCount codes changed since you looked']); continue; }
         plan.push({ want, row_number: r.row_number });
@@ -973,8 +986,19 @@ select { font: inherit; min-height: 44px; padding: 8px 10px; border: 1px solid v
     return rows.find((s) => s.row_number !== keep && s.source === v.source
       && (matchKey(s.match_value) === '' || matchKey(v.match_value) === '' || matchKey(s.match_value) === matchKey(v.match_value)));
   }
-  function saveSupplier(rowNumber, seen, v) {
-    return guarded(async () => {
+  // A bill carries both its sender and its registration number, so a row that matches by sender and a row that matches
+  // by registration number both match a bill that has both. The table cannot tell whether two such rows are one
+  // supplier: the same creditor is refused, another creditor needs a yes that names the rows.
+  function crossRows(rows, keep, v) {
+    const bySender = (value) => matchKey(value).includes('@');
+    return rows.filter((s) => s.row_number !== keep && s.source === v.source && s.match_value !== '' && v.match_value !== ''
+      && bySender(s.match_value) !== bySender(v.match_value));
+  }
+  const crossLine = (s) => 'Row ' + s.row_number + ' (' + (s.supplier_label || 'no name') + '): matches ' + s.match_value + ', creditor ' + (s.creditor_code || '-');
+  // agreed: the crossLine texts a person has said yes to.
+  async function saveSupplier(rowNumber, seen, v, agreed) {
+    let unsure = [];
+    await guarded(async () => {
       const fresh = parseSuppliers(await readTab(SUP_TAB));
       const refuse = (why) => ({ kind: 'crit', title: 'The supplier table was not changed.', detail: why });
       let target = fresh.next;
@@ -987,6 +1011,11 @@ select { font: inherit; min-height: 44px; padding: 8px 10px; border: 1px solid v
       }
       const other = conflict(fresh.rows, rowNumber || 0, v);
       if (other) return refuse('Row ' + other.row_number + ' (' + (other.supplier_label || 'no name') + ') already matches these bills. Two matching rows stop the bills: change or clear that row instead.');
+      const cross = crossRows(fresh.rows, rowNumber || 0, v);
+      const twin = cross.find((s) => s.creditor_code === v.creditor_code);
+      if (twin) return refuse('Row ' + twin.row_number + ' (' + (twin.supplier_label || 'no name') + ') already sends bills of this supplier (creditor ' + twin.creditor_code + ') by ' + twin.match_value + '. A bill with that and ' + v.match_value + ' would match both rows, and two matching rows stop the bill: change that row instead.');
+      unsure = cross.map(crossLine).filter((line) => !(agreed || []).includes(line));
+      if (unsure.length) return { kind: 'warn', title: 'The supplier table was not changed yet.', detail: 'Check the other rows of this source first.' };
       const cells = Object.assign({}, v, { handling: 'post' });
       const idx = Object.keys(cells).map((n) => fresh.col[n]);
       const from = Math.min(...idx), to = Math.max(...idx);
@@ -1005,6 +1034,10 @@ select { font: inherit; min-height: 44px; padding: 8px 10px; border: 1px solid v
         detail: v.supplier_label + ': creditor ' + v.creditor_code + ', account ' + v.account_code + ', tax ' + v.tax_code
           + '. Matching bills move to Waiting at the next sync, within about 15 minutes.' };
     });
+    if (unsure.length) {
+      ask('Are these different suppliers?', 'This row matches by ' + v.match_value + '. A bill that also carries a match value below would match two rows, and two matching rows stop the bill. Only save if they are two different suppliers.',
+        unsure, 'Save', () => saveSupplier(rowNumber, seen, v, (agreed || []).concat(unsure)));
+    }
   }
 
   // ---------- dialogs ----------
@@ -1099,7 +1132,7 @@ select { font: inherit; min-height: 44px; padding: 8px 10px; border: 1px solid v
     if (state.busy) return;
     if (a) {
       const r = state.rows.find((x) => x.row_id === a.getAttribute('data-approve'));
-      if (!r || r.status !== 'WAITING' || (r.bill && (!state.lists || billProblems(r).length))) return;
+      if (!r || r.status !== 'WAITING' || tickUsedUp(r) || (r.bill && (!state.lists || billProblems(r).length))) return;
       const items = [labelOf(r)].concat(r.bill ? ['Creditor ' + r.creditor_code + ', account ' + r.account_code + ', tax code ' + r.tax_code] : []);
       ask('Approve this invoice?', 'It will be posted into AutoCount as a Purchase Invoice on the poster\'s next run.', items, 'Approve', () => tick('approve', [expect(r)], a));
     } else if (u) {
