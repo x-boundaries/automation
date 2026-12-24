@@ -499,9 +499,9 @@ ROW_FIELDS = ("day", "channel", "item", "units", "gross", "discount", "net_sale"
 UNALLOCATED_FIELDS = ("month", "channel", "discounts", "fees", "customer_group", "other_charges")
 ITEM_DAYS_BASIS = (
     "Ex-GST. Sales after shared vouchers and discounts. Credit notes and till returns negative. "
-    "Cost = AutoCount stock cost. Fees = marketplace fees, shared over marketplace items only (other channels' "
-    "own fees are not in AutoCount). Other charges = fee-coded lines on other channels, such as Shopify shipping: "
-    "not sales and not fees"
+    "Cost = AutoCount stock cost, with goods from overseas suppliers at the supplier's full price. "
+    "Fees = marketplace fees, shared over marketplace items only (other channels' own fees are not in "
+    "AutoCount). Other charges = fee-coded lines on other channels, such as Shopify shipping: not sales and not fees"
 )
 _ONE = Decimal("1")
 _NONE = ((), "")

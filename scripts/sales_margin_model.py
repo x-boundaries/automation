@@ -22,14 +22,17 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 
+import overseas_cost
+
 LINE_COLUMNS = (
     "doc_type", "doc_no", "doc_date", "order_id", "mp_order_id", "debtor_code", "company_name",
     "item_code", "item_description", "item_group", "qty", "subtotal", "cost", "location", "outlet",
     "last_modified",
 )
 # Optional: the till receipt a cash sale or invoice came from (double-count guard), and the item
-# master's category and brand (written by the S2 extract; read by the per-item, per-day file).
-OPTIONAL_LINE_COLUMNS = ("source_ref", "item_category", "item_brand")
+# master's category and brand (written by the S2 extract; read by the per-item, per-day file), and what the
+# extract adds to AutoCount's cost for goods from overseas suppliers (overseas_cost.py).
+OPTIONAL_LINE_COLUMNS = ("source_ref", "item_category", "item_brand", "cost_added")
 DOC_TYPES = ("IV", "CN", "POS", "CS", "DN")
 KINDS = ("product", "discount", "fee")
 CENT = Decimal("0.01")
@@ -373,13 +376,24 @@ class Line:
     item_group: str
     qty: Decimal
     subtotal: Decimal
-    cost: Decimal
+    book_cost: Decimal  # AutoCount's own stock cost
     location: str
     outlet: str
     last_modified: object  # datetime or None
     source_ref: str = ""
     item_category: str = ""
     item_brand: str = ""
+    cost_added: Decimal = ZERO
+
+    @property
+    def cost(self):
+        """The cost every output shows: goods from overseas suppliers at the supplier's full price."""
+        return self.book_cost + self.cost_added
+
+    @property
+    def overseas_part(self):
+        """What the notes report as added. An impossible cost that was replaced by the average is not such a part."""
+        return ZERO if overseas_cost.impossible_line(self.book_cost, self.qty) else self.cost_added
 
     @property
     def month(self):
@@ -462,13 +476,14 @@ def parse_lines(rows, header, source, start_seq=0):
             item_group=get("item_group"),
             qty=_decimal(get("qty") or "0", "qty", where),
             subtotal=_cents(_decimal(get("subtotal"), "subtotal", where), where),
-            cost=_decimal(get("cost") or "0", "cost", where),
+            book_cost=_decimal(get("cost") or "0", "cost", where),
             location=get("location"),
             outlet=get("outlet"),
             last_modified=_datetime(get("last_modified"), "last_modified", where),
             source_ref=get("source_ref"),
             item_category=get("item_category"),
             item_brand=get("item_brand"),
+            cost_added=_decimal(get("cost_added") or "0", "cost_added", where),
         ))
     return lines
 
@@ -868,8 +883,9 @@ def ratio(numerator, denominator):
 
 
 def month_fingerprint(docs, platform, month):
+    """Changes when a document of the month changes in AutoCount, not when only the added overseas part does."""
     rows = sorted(
-        (d.doc_no, str(l.item_code), str(l.subtotal), str(l.cost))
+        (d.doc_no, str(l.item_code), str(l.subtotal), str(l.book_cost))
         for d in docs.values() if d.platform == platform and d.month == month for l in d.lines
     )
     return hashlib.sha256(json.dumps(rows).encode("utf-8")).hexdigest()
