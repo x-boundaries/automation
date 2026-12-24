@@ -31,9 +31,6 @@ from tests import n8n_code_runtime as runtime  # noqa: E402
 EXPORTS = ROOT / "n8n-workflows"
 CODE = "n8n-nodes-base.code"
 
-# Its own pull request (#634) corrects the same faults there. Remove this line once that is merged.
-LEFT_OUT = {"ap_bills_read_invoice.workflow.json"}
-
 # `require` works only for a module the instance allows (NODE_FUNCTION_ALLOW_BUILTIN). Exact steps, exact module.
 REQUIRE_ALLOWED = {
     ("member_forms_gateway_ingest.workflow.json", "Canonicalize source page"): "crypto",
@@ -53,6 +50,9 @@ FILE_READERS = {
     "n8n-nodes-base.httpRequest": lambda p: p.get("contentType") == "binaryData",
 }
 
+# Steps that hand on their input item and never make a file, so a file lost before them is still lost after them.
+PASS_ON = {"n8n-nodes-base." + kind for kind in ("if", "switch", "filter", "noOp", "limit", "set")}
+
 PDF = {"data": base64.b64encode(b"%PDF-1.7\n% made-up file\n" + b"0" * 2048 + b"\n%%EOF\n").decode("ascii"),
        "mimeType": "application/pdf", "fileName": "made-up.pdf", "fileExtension": "pdf"}
 
@@ -66,7 +66,7 @@ def exports():
     for path in sorted(EXPORTS.rglob("*.json")):
         name = path.relative_to(EXPORTS).as_posix()
         data = json.loads(path.read_text(encoding="utf-8"))
-        if name not in LEFT_OUT and isinstance(data, dict) and isinstance(data.get("nodes"), list):
+        if isinstance(data, dict) and isinstance(data.get("nodes"), list):
             found.append((name, data))
     return found
 
@@ -118,15 +118,25 @@ def rough_run_findings(steps):
 
 
 def lost_file_findings(name, workflow):
-    """Each step right after a file hash that still takes the file from its own input."""
+    """Each step after a file hash, directly or behind steps that only pass the item on, that still takes the file
+    from its own input."""
     nodes = by_name(workflow)
     findings = []
     for node in workflow["nodes"]:
         if not runtime.hashes_a_file(node):
             continue
         hashed = runtime.crypto_step_output(node, {"json": {}, "binary": {node["parameters"]["binaryPropertyName"]: PDF}})
-        for follower in runtime.next_steps(workflow, node["name"]):
+        seen, queue = set(), runtime.next_steps(workflow, node["name"])
+        while queue:
+            follower = queue.pop(0)
+            if follower in seen:
+                continue
+            seen.add(follower)
             step = nodes[follower]
+            if step["type"] in PASS_ON:
+                for output in range(len(workflow["connections"].get(follower, {}).get("main") or [])):
+                    queue += runtime.next_steps(workflow, follower, output)
+                continue
             if step["type"] == CODE:
                 (result,) = runtime.run_code_steps([{"code": step["parameters"]["jsCode"], "input": [hashed]}])
                 reads = result["reads_own_file"]
@@ -264,6 +274,36 @@ class FileAfterHashTests(unittest.TestCase):
             self.assertEqual(lost_file_findings(name, workflow), [])
             workflow["connections"][hash_step]["main"][0][0]["node"] = target
             self.assertEqual(lost_file_findings(name, workflow), [(name, hash_step, target)])
+
+    def test_the_guard_sees_a_file_lost_behind_an_if_step(self):
+        # The hash step, then If steps that only pass the item on, then the step that needs the file.
+        for name, (_source, _key, target, _earlier) in self.CHAINS.items():
+            for output in (0, 1):
+                with self.subTest(name=name, if_output=output):
+                    workflow = copy.deepcopy(load(name))
+                    hash_step = next(node["name"] for node in workflow["nodes"] if runtime.hashes_a_file(node))
+                    for step in ("First If", "Second If"):
+                        workflow["nodes"].append({"name": step, "type": "n8n-nodes-base.if", "parameters": {}})
+                    links = workflow["connections"]
+                    links[hash_step]["main"][0][0]["node"] = "First If"
+                    # The second If can also lead back to the first: the walk must end.
+                    links["First If"] = {"main": [[{"node": "Second If", "type": "main", "index": 0}], []]}
+                    to_target = [{"node": target, "type": "main", "index": 0}]
+                    back = [{"node": "First If", "type": "main", "index": 0}]
+                    links["Second If"] = {"main": [to_target, back] if output == 0 else [back, to_target]}
+                    self.assertEqual(lost_file_findings(name, workflow), [(name, hash_step, target)])
+
+    def test_the_guard_stops_where_the_file_is_put_back(self):
+        # An If step in front of the step that puts the file back loses nothing.
+        for name in self.CHAINS:
+            with self.subTest(name):
+                workflow = copy.deepcopy(load(name))
+                hash_step = next(node["name"] for node in workflow["nodes"] if runtime.hashes_a_file(node))
+                (keep,) = runtime.next_steps(workflow, hash_step)
+                workflow["nodes"].append({"name": "An If", "type": "n8n-nodes-base.if", "parameters": {}})
+                workflow["connections"][hash_step]["main"][0][0]["node"] = "An If"
+                workflow["connections"]["An If"] = {"main": [[{"node": keep, "type": "main", "index": 0}], []]}
+                self.assertEqual(lost_file_findings(name, workflow), [])
 
 
 # $('Step').first(), .last() or .all() with no output number, in a Code step or an expression.

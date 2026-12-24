@@ -637,8 +637,8 @@ class ClassifyTests(unittest.TestCase):
     def test_a_colleagues_reply_that_quotes_a_bill_is_ignored(self) -> None:
         quoted = ("Thanks, paid.\n\n> From: Simba Mobile <bills@my.simba.sg>\n> Subject: Your SIMBA Invoice\n> "  # personal-data-guard: allow SIMBA's published billing sender address, not a person
                   + body_text().replace("\n", "\n> "))
-        def reply(sender="Colleague <colleague@example.com>", subject="Re: Your SIMBA Invoice", files=()):
-            msg = message([("From", sender), ("Subject", subject)], plain=quoted)
+        def reply(sender="Colleague <colleague@example.com>", subject="Re: Your SIMBA Invoice", files=(), extra=()):
+            msg = message([("From", sender), ("Subject", subject), *extra], plain=quoted)
             for mime in files:
                 msg["payload"]["parts"].append({"mimeType": mime, "filename": "file", "body": {"attachmentId": "A1", "size": 10}})
             return decision_for(msg)
@@ -654,6 +654,7 @@ class ClassifyTests(unittest.TestCase):
                                 ("a reply with a file", reply(files=("application/pdf",))),
                                 ("a reply with a logo and a file", reply(files=("image/png", "application/pdf"))),
                                 ("two senders", reply(sender="A <a@example.com>, B <b@example.com>")),
+                                ("two subject lines", reply(extra=[("Subject", "Fwd: Your SIMBA Invoice")])),
                                 ("a fake SIMBA sender", reply(sender="Simba Mobile <bills@my.simba.sg>"))):  # personal-data-guard: allow SIMBA's published billing sender address, not a person
             with self.subTest(label):
                 self.assertEqual("REVIEW", decision["route"])

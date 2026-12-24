@@ -821,6 +821,16 @@ class StoreTests(unittest.TestCase):
         for leaked in (CANARY, "Service & Conservancy", "password to open", PDF_NAME):
             self.assertNotIn(leaked, note)
 
+    def test_review_note_gives_the_name_a_filed_notice_would_have(self) -> None:
+        filed = pipeline(direct())["json"]["upload"]["name"]
+        self.assertTrue(filed.startswith("Nov 2026 - Town Council - S&CC Tax Invoice - "), filed)
+        several = (attachment_part(), attachment_part(name="TPTS0000000000Y.pdf"))
+        for month in ("Nov 2026", "Jan 2027"):
+            with self.subTest(month):
+                out = pipeline(direct(month=month, attachments=several))
+                note = base64.b64decode(out["binary"]["file"]["data"]).decode("utf-8")
+                self.assertIn(f'as "{month} - Town Council - S&CC Tax Invoice - <file name>.pdf"', note)
+
     def test_review_note_keeps_only_a_strict_message_id(self) -> None:
         several = (attachment_part(), attachment_part(name="TPTS0000000000Y.pdf"))
         hostile = {
