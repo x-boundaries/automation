@@ -44,7 +44,7 @@ The zip files can be used as downloaded. They and the results hold real orders, 
 
 SiteGiant is the source of the monthly figures, and no month needs Shopee's files to become Confirmed (owner decision, 24 December 2026). They are an extra check, because SiteGiant does not show every amount that Shopee takes back after the payout.
 
-**Each week, download these two from Shopee**, both for the same days:
+**Finance downloads these two from Shopee** and puts them in the shared folder, both for the same days. Copy them from there. Nobody needs a Shopee login for this check, and without new files the month runs as usual:
 
 | File | Name as downloaded |
 | --- | --- |
@@ -58,6 +58,7 @@ SiteGiant is the source of the monthly figures, and no month needs Shopee's file
 
 **What the check does:**
 
+- **Order by order:** each order counts in the month it was placed. Never compare a month's total of Shopee's files with a month here: Shopee's files go by the day the money moved.
 - **It adds up:** for every order, the income file (`Income` and `Adjustment`) must equal the balance report to the cent. The report's own running balance and totals must add up too, so a missing line is found.
 - **Money taken back that SiteGiant does not show** is taken off the net sales of its order.
   - For a part of the goods, Shopee takes back the same part of what it had paid out. That part comes off when it fits some of the units on the invoice, to the cent.
@@ -76,14 +77,14 @@ SiteGiant is the source of the monthly figures, and no month needs Shopee's file
 
 | Reason why the check is not done | What to do |
 | --- | --- |
-| `none were given`, `the income file is missing`, `the balance report is missing` | Give both files |
-| `no income file covers <days>`, `no balance report covers <days>`, `no files cover <days>` | Download those days too |
+| `none were given`, `the income file is missing`, `the balance report is missing` | Give both files. When finance has not put them in the shared folder, there is nothing to do |
+| `no income file covers <days>`, `no balance report covers <days>`, `no files cover <days>` | Ask finance for those days too |
 | `they start on <day>, after the month began` | Give older files as well |
 | `they end on <day>, before the month began` | Give newer files |
 | `<file> is the same file as <file>` | Give each file once |
-| `the income file and the balance report differ on <n> orders` | Download both again. If they still differ, look at the named orders in Shopee. `shopee_own_files.csv` has both amounts |
+| `the income file and the balance report differ on <n> orders` | Ask finance to download both again. If they still differ, look at the named orders in Shopee. `shopee_own_files.csv` has both amounts |
 | `unknown line`, unknown sheets or columns | Shopee has something new. Find out what it means, then add it in `scripts/marketplace_statements.py` |
-| `the balance after each line does not add up`, `the lines do not add up to the report's own totals` | The file was changed or is not complete. Download it again |
+| `the balance after each line does not add up`, `the lines do not add up to the report's own totals` | The file was changed or is not complete. Ask finance to download it again |
 
 Vouchers that Shopee pays back to the shop and marketing packages belong to no order, so they are in no figure here.
 
