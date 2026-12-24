@@ -22,6 +22,9 @@ import xb_item_probe as ip  # noqa: E402
 PINS = {name: "a" * 64 for name in ip.ASSEMBLIES}
 USER = "ITEMTEST"
 MASTERS = {"ItemGroup": "GRP-EX", "ItemType": "TYPE-EX", "ItemBrand": "BRAND-EX", "ItemCategory": "CAT-EX", "ItemClass": "CLASS-EX"}
+# The codes the probe sends first, and the other ones this book has of what AutoCount can fill in by itself.
+FIRST = {**MASTERS, "UOM": "PAIR"}
+OTHER = {"ItemGroup": "GRP-EX2", "ItemType": "TYPE-EX2", "UOM": "UNIT"}
 RIGHTS = ("STK_ITEM_NEW", "STK_ITEM_EDIT")
 TABLES = {
     "Item": ("ItemCode", "Description", "Desc2", "ItemGroup", "ItemType", "ItemBrand", "ItemCategory", "ItemClass", "LeadTime", "StockControl",
@@ -42,8 +45,9 @@ class Book:
     """The test book over SQLite, spoken to the way SqlReader speaks to pyodbc. With `store`, the items are
     read from the files the compiled stand-in SDK writes, before every query."""
 
-    def __init__(self, *, login="EXAMPLE\\xb-task", database=ip.BOOK, sysadmin=0, rights=RIGHTS, admins=(), masters=MASTERS, drop=(), store: Path | None = None):
+    def __init__(self, *, login="EXAMPLE\\xb-task", database=ip.BOOK, sysadmin=0, rights=RIGHTS, admins=(), masters=MASTERS, others=OTHER, drop=(), store: Path | None = None):
         self.store = store
+        self.units = [{"ItemCode": "ITEMU-" + unit, "UOM": unit} for unit in (FIRST["UOM"], others.get("UOM")) if unit]
         self.texts: list[str] = []
         conn = self.conn = sqlite3.connect(":memory:")
         conn.create_function("DB_NAME", 0, lambda: database)
@@ -56,7 +60,8 @@ class Book:
             conn.execute(f"CREATE TABLE {table} ({', '.join(columns)})")
             conn.executemany("INSERT INTO INFORMATION_SCHEMA.COLUMNS VALUES (?, ?)", [(table, c) for c in columns if f"{table}.{c}" not in drop])
         for table, code in masters.items():
-            conn.executemany(f"INSERT INTO {table} VALUES (?)", [("",), (code,)])
+            conn.executemany(f"INSERT INTO {table} VALUES (?)", [("",), (code,)] + ([(others[table],)] if table in others else []))
+        self._put_units()
         conn.execute("INSERT INTO UsersGroup VALUES (?, 'ITEM-GROUP')", (USER,))
         conn.executemany("INSERT INTO UsersGroup VALUES (?, 'ADMINS')", [(a,) for a in admins])
         conn.executemany("INSERT INTO AccessRight VALUES (?, 'ITEM-GROUP')", [(r,) for r in rights])
@@ -65,6 +70,11 @@ class Book:
         for table, row in (("Item", item), ("ItemUOM", unit)):
             if row is not None:
                 self.conn.execute(f"INSERT INTO {table} ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})", list(row.values()))
+
+    def _put_units(self) -> None:
+        """Unit rows of the book's other items: which units it knows."""
+        for unit in self.units:
+            self.put(None, unit)
 
     def drop_item(self, code: str) -> None:
         for table in ("Item", "ItemUOM"):
@@ -79,6 +89,7 @@ class Book:
             return
         self.conn.execute("DELETE FROM Item")
         self.conn.execute("DELETE FROM ItemUOM")
+        self._put_units()
         for path in sorted(self.store.glob("*.item")):
             rows: dict[str, dict] = {"Item": {}, "ItemUOM": {}}
             for line in path.read_text(encoding="utf-8").splitlines():
