@@ -1,6 +1,6 @@
 # The AR AP Tracker and AP Approvals pages
 
-Two private claude.ai pages for accounts, in the dashboards' shared design (#292). They only show and record what is
+Two private claude.ai pages for accounts, in the dashboards' shared design. They only show and record what is
 described here; the AR/AP export and the AP approvals automation do the rest.
 
 | Page | Source | Reads | Writes |
