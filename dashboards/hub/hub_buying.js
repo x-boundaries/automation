@@ -98,6 +98,25 @@
       : early || late ? "You picked " + daysWords(a, b) + ". " + file + ", so the figures are for " + daysWords(lo, hi) + "." : "" };
   }
 
+  // ---- Long lists of sizes. All brands together hold far more sizes than one brand (#292 row 115: the page opens on
+  // all of them), so a list of more than FIRST_ROWS sizes starts short; the page's Show all button shows the rest.
+  var FIRST_ROWS = 20, FIRST_BARS = 10;
+  function isLong(rows) { return rows.length > FIRST_ROWS; }
+  /* firstBars(rows, value(row), all) -> { shown, more, units }: the sizes to draw as bars, in their own order. Of a long
+   * list these are the FIRST_BARS largest; more and units say how many sizes are not drawn and what they add up to. */
+  function firstBars(rows, value, all) {
+    if (all || !isLong(rows)) return { shown: rows, more: 0, units: 0 };
+    var keep = rows.map(function (r, i) { return i; }).sort(function (a, b) { return value(rows[b]) - value(rows[a]) || a - b; }).slice(0, FIRST_BARS);
+    var left = rows.filter(function (r, i) { return keep.indexOf(i) < 0; });
+    return { shown: rows.filter(function (r, i) { return keep.indexOf(i) >= 0; }), more: left.length, units: left.reduce(function (n, r) { return n + value(r); }, 0) };
+  }
+  // The class of row i of a table of sizes: a row after the first ones of a long list hides until Show all.
+  function rowCls(rows, i) { return isLong(rows) && i >= FIRST_ROWS ? ' class="older"' : ""; }
+  // An order suggestion for every brand at once is one sum per size, whatever the brand: the page says so.
+  function mixedNote(s) {
+    return s.brand || s.style ? "" : "All brands are added together here, so one brand\u2019s stock is taken off another brand\u2019s demand in the same size. Pick a brand for an order you can place.";
+  }
+
   function make(ui) {
     var esc = ui.esc, cls = ui.cls, pct = ui.pct, tbar = ui.tbar, segHtml = ui.segHtml, moreBtn = ui.moreBtn, moreCls = ui.moreCls, allBtn = ui.allBtn, howBox = ui.howBox, notesList = ui.notesList;
     function filterOf(s) { var f = {}; ["brand", "gender", "category", "style"].forEach(function (k) { if (s[k]) f[k] = s[k]; }); return f; }
@@ -248,6 +267,6 @@
     }
     return { sizeRows: sizeRows, sizeFilter: sizeFilter, filterOf: filterOf, sizesHtml: sizesHtml, speedResult: speedResult, speedHtml: speedHtml };
   }
-  return { LEVELS: LEVELS, make: make, sizePeriods: sizePeriods, speedPeriods: speedPeriods, speedDays: speedDays, speedDates: speedDates, period: period,
+  return { LEVELS: LEVELS, make: make, sizePeriods: sizePeriods, speedPeriods: speedPeriods, speedDays: speedDays, speedDates: speedDates, period: period, isLong: isLong, firstBars: firstBars, rowCls: rowCls, mixedNote: mixedNote,
     attrWord: attrWord, attrReal: attrReal, genderWord: genderWord, nice: nice, dayWords: dayWords };
 });

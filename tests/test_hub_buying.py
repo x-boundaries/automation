@@ -38,6 +38,8 @@ let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => {
       if (c.fn === 'result') return view.speedResult(d, pick);
       if (c.fn === 'tool') return B.salesClearSpeed(model, d.btIndex, state, d.purchasing, c.opts);
       if (c.fn === 'sizes') return view.sizesHtml(d, pick);
+      if (c.fn === 'long') { const v = (r) => r.need, b = V.firstBars(c.rows, v, c.all); return { long: V.isLong(c.rows), shown: b.shown.map((r) => r.key), more: b.more, units: b.units, older: c.rows.filter((r, i) => V.rowCls(c.rows, i)).length }; }
+      if (c.fn === 'mixed') return V.mixedNote(pick);
       if (c.fn === 'rows') return view.sizeRows(d, pick, c.by, {}, V.period(V.sizePeriods(d), pick.period));
       return { error: 'unknown call' };
     } catch (e) { return { error: e.code || String(e) }; }
@@ -183,6 +185,21 @@ class BuyingViews(unittest.TestCase):
         h = words(self.run_(dict(fn="sizes", s={"period": old["value"], "channels": ["mg_pos"], "channelLabel": "MG store"}))[0])
         self.assertIn("all channels (the old AutoCount did not record the channel)", h)
         self.assertIn("MG store", h, "the new book's seasons still follow the channel")
+
+    def test_a_long_list_of_sizes_starts_short_and_says_what_is_left_out(self):
+        rows = [{"key": "S%02d" % i, "need": (i * 7) % 25} for i in range(25)]      # 0 to 24, each once
+        cut, whole, few = self.run_(dict(fn="long", rows=rows), dict(fn="long", rows=rows, all=True), dict(fn="long", rows=rows[:20]))
+        top = [r["key"] for r in rows if r["need"] >= 15]
+        self.assertEqual(cut, {"long": True, "shown": top, "more": 15, "units": sum(range(15)), "older": 5}, "the ten largest, in size order")
+        self.assertEqual((whole["shown"], whole["more"]), ([r["key"] for r in rows], 0))
+        self.assertEqual((few["long"], len(few["shown"]), few["more"], few["older"]), (False, 20, 0, 0), "one brand's sizes show as before")
+        flat = self.run_(dict(fn="long", rows=[dict(r, need=0) for r in rows]))[0]
+        self.assertEqual((flat["shown"], flat["units"]), (["S%02d" % i for i in range(10)], 0))
+
+    def test_an_order_for_all_brands_says_that_brands_are_added_together(self):
+        both, brand, style = self.run_(dict(fn="mixed"), dict(fn="mixed", s={"brand": "ZZ"}), dict(fn="mixed", s={"style": "ZZ1"}))
+        self.assertIn("Pick a brand", both)
+        self.assertEqual((brand, style), ("", ""))
 
 
 if __name__ == "__main__":
