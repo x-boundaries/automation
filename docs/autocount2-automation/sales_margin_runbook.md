@@ -274,7 +274,7 @@ The finance dashboard is the **XB Performance Hub**, a private claude.ai page. I
 - **Also:** the marketplace chart on Trend and fees shows the sales bars only (the margins are on the month cards and in the months table), and the summary's "to check" mark on Data issues opens it on the platform with the open check (both platforms when each has one).
 
 <a id="margin-per-item-from-sitegiant"></a>
-**Margin per item from SiteGiant** (built, #520; live when the page is next published and the weekly file carries the figures). Shopee and Lazada from September 2026, in Top sellers, Items and brands and the order card:
+**Margin per item from SiteGiant** (built; live when the page is next published and the weekly file carries the figures). Shopee and Lazada from September 2026, in Top sellers, Items and brands and the order card:
 
 - **Source:** the optional key `sitegiant` of `marketplace_net_sales.json`: per order SiteGiant's payout and, per item, units, units back, price, discounts, returns, six kinds of fees (whole cents with GST) and AutoCount's cost (cents without GST; `null` when AutoCount has none). `items()` in `hub_marketplace.js` reads and checks it.
 - **One set of rows:** `shared()` gives back the per-item sales file in the same shape, with the marketplace rows replaced by these orders, on the day of the order. Both views and the order cards add up those rows and never round or divide by themselves. GST comes off there once, per month and platform, fitted to the month's figure on Marketplace net sales.
