@@ -159,7 +159,7 @@ These cannot be proven offline:
 - Drive's property search shows a newly uploaded file straight away. If two emails for one invoice arrive in one poll and both are filed, the duplicate check lagged; report it.
 - The daily mailbox check runs once a day on the same Gmail credential as the trigger, and a failure of it reaches the error workflow (observe after activation, for example from the first 08:00 run's execution).
 - A redirect answer from the PDF host (with redirects off) reaches the download error output, which sends the invoice to review.
-- Checked in a separate n8n 3.6.4 with made-up mail (24 Dec 2026): `$('Node').first()` gives the current email's data, and `Keep PDF With Fingerprint` puts the PDF back after the Crypto step, which leaves the file behind.
+- Checked in a separate n8n 3.6.4 with made-up mail (24 Dec 2026): `$('Node').first()` gives the current email's data, and `Keep PDF With Fingerprint` puts the PDF back after the Crypto step, which leaves the file behind. Two made-up bills in one check were each filed once, labelled and archived; the same bills again stored nothing new.
 - A poll with two or more SIMBA emails stores each one once (the one-at-a-time loop).
 - Drive returns `sha256Checksum` on read-back for the uploaded PDF.
 - The filed email carries `Automation/SIMBA` and is archived, and nothing else about it changed: read state unchanged, no other label added or removed. A review email carries both labels and stays in the inbox. The labels are created on first use and found (not created again) on the next email. A second run on the same email stores nothing and adds nothing.

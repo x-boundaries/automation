@@ -178,7 +178,7 @@ These cannot be proven offline:
 - Drive returns `sha256Checksum` and `description` on read-back.
 - The intake mailbox's Gmail credential may list, create and apply labels: the first filed notice is labelled `Automation/Town Council` and archived, with no `run_failed:gmail_label_failed` alert.
 - The first monthly check on the 18th after activation finds that month's notice (or its review note) and ends quietly, with no alert. If activation comes after the 10th, the first check may alert `no_notice_this_month` simply because that month's notice arrived before activation: then confirm it was filed by hand.
-- Checked in a separate n8n 3.6.4 with made-up mail (24 Dec 2026): `$('Node').first()` gives the current email's data, and `Keep PDF With Fingerprint` puts the PDF back after the Crypto step, which leaves the file behind.
+- Checked in a separate n8n 3.6.4 with made-up mail (24 Dec 2026): `$('Node').first()` gives the current email's data, and `Keep PDF With Fingerprint` puts the PDF back after the Crypto step, which leaves the file behind. A made-up notice was filed, labelled and archived; the same notice again, and `Run Again For One Email`, stored nothing new.
 
 ## Not covered
 

@@ -7,7 +7,11 @@ plain Node is more generous than n8n:
 - the Crypto step hands on a file's hash and leaves the file behind, so the next step had no PDF
   (FileAfterHashTests).
 
-tests/n8n_code_runtime.py holds the model of both and says where in n8n it was read.
+The proof run in a separate n8n 3.6.4 then found a third: $('Step').first() reads the output of that step wired
+nearest to the asking step, so a step also wired to its error output reads that empty output on a good run
+(EarlierStepOutputTests).
+
+tests/n8n_code_runtime.py holds the model of all three and says where in n8n it was read.
 """
 
 import base64
@@ -260,6 +264,51 @@ class FileAfterHashTests(unittest.TestCase):
             self.assertEqual(lost_file_findings(name, workflow), [])
             workflow["connections"][hash_step]["main"][0][0]["node"] = target
             self.assertEqual(lost_file_findings(name, workflow), [(name, hash_step, target)])
+
+
+# $('Step').first(), .last() or .all() with no output number, in a Code step or an expression.
+EARLIER_STEP = re.compile(r"""\$\(\s*(['"])((?:(?!\1).)+)\1\s*\)\s*\.\s*(?:first|last|all)\(\s*\)""")
+
+
+def texts_in(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, (dict, list)):
+        for inner in value.values() if isinstance(value, dict) else value:
+            yield from texts_in(inner)
+
+
+def unclear_output_findings(name, workflow):
+    """Reads of an earlier step that reach the asking step from several of its outputs, with no output named."""
+    found = set()
+    for node in workflow["nodes"]:
+        if node["type"] == "n8n-nodes-base.stickyNote":
+            continue
+        for text in texts_in(node.get("parameters", {})):
+            for match in EARLIER_STEP.finditer(text):
+                if len(runtime.outputs_leading_to(workflow, match[2], node["name"])) > 1:
+                    output = runtime.nearest_output(workflow, node["name"], match[2])
+                    found.add((name, node["name"], match[2], f"n8n reads output {output}"))
+    return sorted(found)
+
+
+class EarlierStepOutputTests(unittest.TestCase):
+    CASE = ("town_council_notice_intake.workflow.json", "Verify Stored File", "Upload File Bytes")
+
+    def test_no_step_leaves_the_output_to_n8n_when_several_lead_to_it(self):
+        found = []
+        for name, workflow in exports():
+            found += unclear_output_findings(name, workflow)
+        self.assertEqual(found, [], "name the output: $('Step').first(0) is the normal one")
+
+    def test_the_guard_sees_the_error_output_being_read(self):
+        # Mutation proof: the Town Council read-back check as it was; n8n read the upload step's error output (1).
+        name, step, earlier = self.CASE
+        workflow = load(name)
+        code = by_name(workflow)[step]["parameters"]
+        self.assertIn(f"$('{earlier}').first(0)", code["jsCode"])
+        code["jsCode"] = code["jsCode"].replace(f"$('{earlier}').first(0)", f"$('{earlier}').first()")
+        self.assertEqual(unclear_output_findings(name, workflow), [(name, step, earlier, "n8n reads output 1")])
 
 
 if __name__ == "__main__":

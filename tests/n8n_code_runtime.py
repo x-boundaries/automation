@@ -223,3 +223,50 @@ def code_only(source: str) -> str:
             last = char
         i += 1
     return "".join(out)
+
+
+def nearest_output(workflow: dict, step: str, earlier: str) -> int | None:
+    """Which output of `earlier` n8n reads for `$('earlier').first()` (or .last(), .all()) written in `step`.
+
+    n8n 3.6.4, Workflow.getNodeConnectionIndexes: with no output number given, it walks back from the step, nearest
+    connection first, and takes the output it meets. That can be the error output, which is empty on a good run.
+    """
+    sources: dict[str, dict[int, list[tuple[str, int]]]] = {}
+    for source, kinds in workflow["connections"].items():
+        for output, targets in enumerate(kinds.get("main") or []):
+            for target in targets or []:
+                sources.setdefault(target["node"], {}).setdefault(target["index"], []).append((source, output))
+    seen: set[str] = set()
+    queue = [step]
+    while queue:
+        current = queue.pop(0)
+        if current in seen:
+            continue
+        seen.add(current)
+        for index in sorted(sources.get(current, {})):
+            for source, output in sources[current][index]:
+                if source == earlier:
+                    return output
+                if source not in seen:
+                    queue.append(source)
+    return None
+
+
+def outputs_leading_to(workflow: dict, earlier: str, step: str) -> list[int]:
+    """The outputs of `earlier` from which `step` is reached for the same email (a loop step ends the walk)."""
+    kinds = {node["name"]: node["type"] for node in workflow["nodes"]}
+    connections = workflow["connections"]
+    found = []
+    for output, targets in enumerate(connections.get(earlier, {}).get("main") or []):
+        seen: set[str] = set()
+        queue = [target["node"] for target in targets or []]
+        while queue:
+            current = queue.pop()
+            if current == step:
+                found.append(output)
+                break
+            if current in seen or current == earlier or kinds[current] == "n8n-nodes-base.splitInBatches":
+                continue
+            seen.add(current)
+            queue += [target["node"] for row in connections.get(current, {}).get("main") or [] for target in row or []]
+    return found
