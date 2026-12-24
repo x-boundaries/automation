@@ -119,7 +119,8 @@ never read. What could hold a value is masked: digits in the host name (`{n}`),
 a path part that is not made of plain words (`{x}`), a query word without a value
 (`{k}`) and a method outside the usual ones (`{m}`). Two plain words joined by a
 colon show (`authTokens:generate`); the part after `projects` or `installations`
-is an id and never shows, and neither does a part of more than 24 characters.
+is an id and never shows, also after a doubled slash, and neither does a part of
+more than 24 characters.
 `session-info` shows the newest such run as `last_guard_stop`, with the same
 masks on a stop that an older version stored.
 Writes the portal fires by itself (for

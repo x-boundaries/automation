@@ -88,7 +88,9 @@ const XB_SHEET_REFERENCES = ['sc#', 'so#', 'so no', 'order#', 'order no', 'order
   'customer po', 'customer po number'];
 const XB_SHEET_NUMBERS = ['quantity', 'unit_price', 'amount'];
 // A row under the lines that starts with one of these words holds a total. "Amount due" is one too, never a charge.
-const XB_TOTAL_WORDS = /^((grand |sub ?-?)?total|(amount|balance) (due|payable))\b/i;
+const XB_TOTAL_WORDS = /^(((grand|net|gross|order|invoice|final) |sub ?-?)?total[es]?|(net )?(amount|balance) (due|payable))\b/i;
+// These say total, but not of the money.
+const XB_OTHER_TOTALS = /^total (cartons?|ctns?|boxes|packages|pallets|(gross |net )?weight|volume|cbm)\b/i;
 const XB_CHARGE_WORDS = [
   ['freight', /\b(freight|shipping|carriage|postage|delivery|courier)\b/i],
   ['insurance', /\binsurance\b/i],
@@ -226,13 +228,17 @@ function xbReadSheet(rows, needs, headingsGiven = {}) {
     const code = [printedBarcode, line.supplier_item].find((text) => /\d/.test(text));
     const item = printedBarcode || line.supplier_item || line.description;
     const amount = xbDec.parse(line.amount);
-    const saysTotal = !code && words.some((word) => XB_TOTAL_WORDS.test(word));
+    // The word may stand in any column, also under the pieces, the unit or the currency.
+    const label = cells.filter((cell) => typeof cell === 'string').map(xbSheetText).find((word) => XB_TOTAL_WORDS.test(word)) || '';
+    const saysTotal = !code && label !== '';
+    const withoutNumber = saysTotal && line.quantity === '' && line.amount === '' && !/\d/.test(xbSheetText(cells[columns.quantity])) && !XB_OTHER_TOTALS.test(label);
     if (!written('quantity') && !written('amount')) {
-      if (saysTotal) totalWithoutNumber += 1;
-      else if (code || line.unit_price) withoutQuantity += 1;
+      if (withoutNumber) totalWithoutNumber += 1;
+      else if (!saysTotal && (code || line.unit_price)) withoutQuantity += 1;
     } else if (saysTotal
       // A total row without the word: no text at all, or the sum of the lines above it.
       || (!code && !written('unit_price') && (!words.length || (!item && amount && lines.length && xbDec.cmp(amount, goods) === 0)))) {
+      if (withoutNumber) totalWithoutNumber += 1;
       const withCharges = above.amount.map((sum, i) => xbDec.add(sum, above.charge[i]));
       totals.push({
         row, quantity: line.quantity, amount: line.amount, currency: line.currency,
@@ -504,6 +510,15 @@ function xbCheckBill(draft, file) {
   return form;
 }
 
+// A currency sign beside a total is the bill's own currency when it can stand for it.
+const XB_SIGNS = {
+  '\u20ac': ['EUR'], '\u00a3': ['GBP'], '\u00a5': ['JPY', 'CNY'], '\uffe5': ['JPY', 'CNY'], '\u20a9': ['KRW'], '\u0e3f': ['THB'],
+  '\u20ab': ['VND'], '\u20b9': ['INR'], '\u20b1': ['PHP'],
+};
+function xbSameCurrency(printed, code) {
+  return printed.toUpperCase() === code.toUpperCase() || (XB_SIGNS[printed] || []).includes(code.toUpperCase());
+}
+
 // One form per invoice number in the Excel file, in the order of the file (a supplier may put several in one file).
 // An order confirmation is always one form: its lines carry their own order_ref.
 function xbBillsFromSheet(rows, file, layout) {
@@ -554,7 +569,7 @@ function xbBillsFromSheet(rows, file, layout) {
       document_type: order ? layout.document_type : xbDec.cmp(amounts.reduce(xbDec.add, xbDec.zero), xbDec.zero) < 0 ? 'credit_note' : 'invoice',
       invoice_no: invoiceNo, currency: currency.toUpperCase(), ...invoiceDate, ...dueDate,
       not_read: [twoDates, twoDueDates, !currency && besideTotal.length ? 'currency' : ''].filter(Boolean),
-      second_currency: currency !== '' && [...besideTotal, ...named(charges)].some((r) => r.currency.toUpperCase() !== currency.toUpperCase()),
+      second_currency: currency !== '' && [...besideTotal, ...named(charges)].some((r) => !xbSameCurrency(r.currency, currency)),
       references: lines.flatMap((l) => l.references), lines,
       charges, without_quantity: sheet.without_quantity,
       no_amounts: sheet.columns.amount === undefined,

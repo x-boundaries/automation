@@ -26,6 +26,7 @@ runs only when a listed path changes. Main only requires the `personal-data`,
 | `pii-guard.yml` | Pull request | This repository's personal-data guard over every commit of the pull request |
 | `plain-text.yml` | Pull request, main push | Toolkit template: references outside readers cannot follow in user-facing docs |
 | `simba-invoice-intake-tests.yml` | Pull request (paths), manual | SIMBA invoice intake n8n Code-node contracts and export validation |
+| `stock-bills-tests.yml` | Pull request (paths), manual | Both stock bill n8n workflows walked offline, shared code check and export validation |
 | `toolkit-programme-sweep-gate.yml` | Schedule, issues, comments, pull request, manual | Toolkit template: starts the programme sweep only when there is work |
 | `toolkit-programme-sweep.yml` | Main push, schedule, manual | Toolkit template: the programme records refresh |
 | `town-council-notice-intake-tests.yml` | Pull request (paths), manual | Town council notice intake n8n Code-node contracts and export validation |

@@ -16,7 +16,7 @@ another workflow --> AP Bills - Read Invoice --> Excel: headings ---------------
 ```
 
 It never writes to AutoCount, Google Drive or a Sheet, and it never moves or renames the file. The caller decides what
-to do with the form. The planned caller is the stock bill check, which is not built yet.
+to do with the form. The caller is [Stock Bills - Find New Invoices](stock_bills.md).
 
 ## Files
 
@@ -137,8 +137,10 @@ amount or file name. If the alert itself cannot be sent, the run fails, so it sh
 - The same heading twice (a second, empty currency block) is fine while the second one is empty, zero or equal.
 - Every row with an amount comes back: as a line, as a charge (it has a name but no quantity, like a bank fee), or as a
   total row that is checked against the lines. A line without a barcode keeps its item number and name.
-- A total row says "total", "amount due" or "balance due", has no text, or holds the sum of the lines above it. Under
-  it, a row with only a name and a number (the order's value in two currencies) is a note and is skipped.
+- A total row starts a cell, in any column, with "total" (also "grand", "net", "invoice" or "sub" total), "amount due" or
+  "balance due". A row without any text is one too, and so is a row without an item name whose amount is the sum of the
+  lines above it. A label in the name column that is none of these words ("Sum") makes the row a charge. Under a total row, a row with
+  only a name and a number (the order's value in two currencies) is a note and is skipped.
 - `total` is the last total row with an amount, `printed_pieces` the last one with a quantity: they may stand in two rows.
   Every total row above those is checked too, against all lines above it or those since the total row before it.
 
@@ -196,9 +198,10 @@ Nothing here is done yet. Each step needs the owner's OK.
 2. Import the export. It arrives unpublished.
 3. Connect the Google Drive login to `Download File From Drive`, the Anthropic login to `Ask AI` and `Ask Stronger AI`,
    and set the id of XB Ops Alert Email in `Send Ops Alert`.
-4. **Publish it, before anything calls it.** n8n 3.6.4 refuses to run an unpublished workflow for another one
-   ("Workflow is not active and cannot be executed"); seen in the closed test copy, where the caller was started from
-   the command line. Publishing starts nothing: the reader has no trigger of its own and runs only when it is called.
+4. **Publish it, before anything calls it.** In a real run n8n 3.6.4 refuses to run an unpublished workflow for another
+   one ("Workflow is not active and cannot be executed"); seen in the closed test copy, where the caller was started from
+   the command line. A caller started by hand in the editor does not refuse: it runs the unpublished draft, so a trial
+   before publishing would test the draft. Publishing starts nothing: the reader has no trigger of its own and runs only when it is called.
    XB Ops Alert Email must be published too. After a change to the reader, publish it again.
 5. Private trial, read only: read the PDFs named in the private plan with a small test caller. Pass means every line,
    charge and total is right on all of them. Compare a scan with the Excel copy of the same invoice.

@@ -269,8 +269,8 @@ NOTICES = [
      "[ Monthly Sales ] All Channels Dec 2026: S$12,341 Net Sales, +8.1%"),
     ("STOCK_ISSUES_MONTHLY", "Dec 2026: 123 units in 45 documents",
      "[ Monthly Stock Issues ] Dec 2026: 123 Units in 45 Documents"),
-    ("RESTOCK_WEEKLY", "28 Dec 2026: 63 low, 45 with nothing on order",
-     "[ Weekly Restock ] 28 Dec 2026: 63 Low, 45 with Nothing on Order"),
+    ("RESTOCK_WEEKLY", "28 Dec 2026: 63 to order, 45 to move", "[ Weekly Restock ] 28 Dec 2026: 63 to Order, 45 to Move"),
+    ("RESTOCK_WEEKLY", "28 Dec 2026: nothing new to order or move", "[ Weekly Restock ] 28 Dec 2026: Nothing New to Order or Move"),
     ("RESTOCK_WEEKLY", "28 Dec 2026: nothing is low", "[ Weekly Restock ] 28 Dec 2026: Nothing Is Low"),
 ]
 
