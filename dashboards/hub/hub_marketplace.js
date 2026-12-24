@@ -7,6 +7,12 @@
  *
  * A figure that was Confirmed never moves. What changed later is a row of its own under it, "Changed after
  * Confirmed", so today's figure is the two rows added. Money is in cents without GST.
+ *
+ * The optional key "sitegiant" holds SiteGiant's figures per order and item, with GST (#520 rows 1 and 96). items()
+ * reads and checks it on its own: when it is wrong it is refused as a whole and the figures above still show. shared()
+ * gives the nightly item file back in the same shape with Shopee and Lazada replaced by those figures, so Top sellers
+ * and Items and brands read one set of rows. GST comes off there, once per month and platform, to whole cents that add
+ * up to the month above; every view only adds after that.
  */
 (function (root, factory) {
   "use strict";
@@ -117,6 +123,169 @@
     return Object.keys(n).map(function (w) { return { why: w, orders: n[w] }; }).sort(function (a, b) { return b.orders - a.orders || (a.why < b.why ? -1 : 1); });
   }
 
+  // ---- SiteGiant's figures per order and item.
+  var FEES = ["commission", "payment", "programme", "shipping", "affiliate", "other"], SALE = ["price", "discounts", "returns"];
+  var ORDER_COLUMNS = ["number", "day", "payout", "net_sale", "not_in_payout", "note", "split", "items"];
+  var ITEM_COLUMNS = ["code", "units", "back", "back_in_stock"].concat(SALE, FEES, ["cost"]);
+  var MONTH_CENTS = 5;      // how far a month may be from its net sales figure above; the cents are then fitted to that figure
+  var EXTRA = ["platform", "order"].concat(SALE, FEES, ["no_cost", "back", "not_back"]);     // what a shared row has more than the nightly file's
+
+  function columns(have, need, what) {
+    var at = {};
+    list(have, what).forEach(function (c, i) { at[c] = i; });
+    need.forEach(function (c) { if (at[c] === undefined) throw bad(what + " without " + c); });
+    return at;
+  }
+  function sum(rows, of) { return rows.reduce(function (n, r) { return n + of(r); }, 0); }
+  function feesOf(l) { return sum(FEES, function (k) { return l[k]; }); }
+  function netOf(l) { return sum(SALE, function (k) { return l[k]; }); }
+  // Whole cents of each amount divided by den / 100 that add up to total: down, then the largest parts left over get a cent.
+  function fit(amounts, den, total) {
+    var out = amounts.map(function (a) { return Math.floor(a * 100 / den); }), left = total - sum(out, function (n) { return n; }), step = left < 0 ? -1 : 1;
+    var order = amounts.map(function (a, i) { return { i: i, part: a * 100 / den - out[i] }; }).filter(function (x) { return amounts[x.i]; }).sort(function (a, b) { return step * (b.part - a.part) || a.i - b.i; });
+    if (left && !order.length) throw bad("cents without an order");
+    for (var n = 0; n < Math.abs(left); n++) out[order[n % order.length].i] += step;
+    return out;
+  }
+  // An amount's parts without GST. What rounding leaves goes to its largest part, so a part of nothing stays nothing.
+  function parts(line, keys, den, total) {
+    var out = {}, big = keys.reduce(function (a, k) { return Math.abs(line[k]) > Math.abs(line[a]) ? k : a; });
+    keys.forEach(function (k) { out[k] = Math.round(line[k] * 100 / den) || 0; });
+    out[big] += total - sum(keys, function (k) { return out[k]; });
+    return out;
+  }
+  function readBlock(b, data) {
+    if (b.version !== 1) throw bad("sitegiant version " + b.version);
+    if (!isDay(b.reports_read_on) || typeof b.gst_percent !== "number" || !(b.gst_percent >= 0 && b.gst_percent < 100)) throw bad("sitegiant date or GST missing");
+    var O = columns(b.order_columns, ORDER_COLUMNS, "order columns"), I = columns(b.item_columns, ITEM_COLUMNS, "item columns"), den = 100 + b.gst_percent, months = {}, numbers = {};
+    var orders = flat(list(b.months, "sitegiant months").map(function (m) {
+      var what = "sitegiant " + m.month + " " + m.platform, above = data.months.filter(function (x) { return x.month === m.month && x.platform === m.platform; })[0];
+      if (!above || months[what]) throw bad(what + (above ? " twice" : " has no net sales"));
+      months[what] = 1;
+      var mine = list(m.orders, what + " orders").map(function (r) {
+        var o = { platform: m.platform, number: r[O.number], day: r[O.day], payout: whole(r[O.payout], what + " payout"), notInPayout: whole(r[O.not_in_payout], what + " not in payout"), note: String(r[O.note] || ""), split: String(r[O.split] || "") };
+        var key = o.platform + "|" + o.number, net = whole(r[O.net_sale], what + " net sale");
+        if (typeof o.number !== "string" || !o.number || numbers[key] || !isDay(o.day) || o.day.slice(0, 7) !== m.month) throw bad(what + " order twice or of another month");
+        numbers[key] = 1;
+        o.lines = list(r[O.items], what + " items").map(function (x) {
+          var l = { code: x[I.code], units: x[I.units], back: x[I.back], inStock: x[I.back_in_stock], cost: x[I.cost], gst: {} };
+          if (typeof l.code !== "string" || !l.code.trim() || !(l.units >= l.back && l.back >= l.inStock && l.inStock >= 0)) throw bad(what + " item without a code or with more back than sold");
+          SALE.concat(FEES).forEach(function (k) { l.gst[k] = whole(x[I[k]], what + " " + k); });
+          if (l.cost !== null) whole(l.cost, what + " cost");
+          return l;
+        });
+        if (sum(o.lines, function (l) { return netOf(l.gst); }) !== net) throw bad(what + " items do not add up to an order's net sale");
+        if (o.lines.length && net - sum(o.lines, function (l) { return feesOf(l.gst); }) !== o.payout + o.notInPayout) throw bad(what + " items do not add up to an order's payout");
+        o.net = net;
+        return o;
+      });
+      var t = m.totals || {}, lost = mine.filter(function (o) { return !o.lines.length; });
+      [["payout", mine, "payout"], ["net_sale", mine, "net"], ["not_in_payout", mine, "notInPayout"], ["no_goods", lost, "payout"]].forEach(function (x) {
+        if (sum(x[1], function (o) { return o[x[2]]; }) !== whole(t[x[0]], what + " " + x[0])) throw bad(what + " orders do not add up to " + x[0]);
+      });
+      var lines = flat(mine.map(function (o) { return o.lines; })), figure = above.figure.cents + above.figure.changed;
+      if (Math.abs(sum(mine, function (o) { return o.net; }) * 100 / den - figure) > MONTH_CENTS) throw bad(what + " is not the month's net sales");
+      var net = fit(lines.map(function (l) { return netOf(l.gst); }), den, figure);
+      var fees = lines.map(function (l) { return feesOf(l.gst); }), fee = fit(fees, den, Math.round(sum(fees, function (n) { return n; }) * 100 / den));
+      lines.forEach(function (l, i) {
+        // The price keeps its own division when a discount or a return can take the cent that rounding leaves.
+        var cut = l.gst.discounts || l.gst.returns, price = cut ? Math.round(l.gst.price * 100 / den) : net[i];
+        Object.assign(l, { price: price, discounts: 0, returns: 0 }, cut ? parts(l.gst, ["discounts", "returns"], den, net[i] - price) : {});
+        l.net = net[i];
+        Object.assign(l, parts(l.gst, FEES, den, fee[i]));
+      });
+      return mine;
+    }));
+    return { readOn: b.reports_read_on, gst: b.gst_percent, first: Object.keys(months).sort()[0].slice(10, 17), orders: orders };
+  }
+  /* items(raw, data): raw = the file, data = parse(raw) -> { block, why, detail }. why: "" read, "absent" (a file from
+   * before it), "refused" (it does not add up; detail says where, without an order number). */
+  function items(raw, data) {
+    if (raw.sitegiant === undefined || raw.sitegiant === null) return { block: null, why: "absent", detail: "" };
+    try { return { block: readBlock(raw.sitegiant, data), why: "", detail: "" }; }
+    catch (e) { return { block: null, why: "refused", detail: e.code ? e.message : "not in the agreed shape" }; }
+  }
+
+  /* shared(days, feed, read) -> { on, why, detail, days, orders, first }: days = sales_item_days as read, feed = the margin
+   * feed as read, read = items(). Without SiteGiant's part the nightly file comes back untouched (on: false), so the views
+   * show AutoCount's figures and say why; that way can go once every file has the key. With it, its orders give the marketplace rows, on the day of the order. An order of the feed that is not in it counts
+   * with AutoCount's sale, fees and cost on the day of its first document, so a credit note stays with its order. */
+  function shared(days, feed, read) {
+    var off = function (why, detail) { return { on: false, why: why, detail: detail, days: days, orders: [], first: "" }; };
+    if (!read.block) return off(read.why, read.detail);
+    try { return replaced(days, feed, read.block); }
+    catch (e) { return off("refused", e.code ? e.message : "not in the agreed shape"); }
+  }
+  function replaced(days, feed, block) {
+    var DAY = 864e5, start = Date.parse(days.data_from), last = (Date.parse(days.data_to) - start) / DAY, F = {}, IF = {}, U = {}, at = {}, orders = [], rows, off, known = {};
+    days.row_fields.forEach(function (f, i) { F[f] = i; });
+    days.item_fields.forEach(function (f, i) { IF[f] = i; });
+    days.unallocated_fields.forEach(function (f, i) { U[f] = i; });
+    var market = days.channels.map(function (c) { return c.name; }).indexOf("marketplace"), codes = days.items.slice(), none = EXTRA.map(function () { return null; });
+    if (market < 0) throw bad("no marketplace in the item file");
+    codes.forEach(function (r, i) { at[String(r[IF.code]).trim().toUpperCase()] = i; });
+    rows = days.rows.filter(function (r) { return r[F.channel] !== market; }).map(function (r) { return r.concat(none); });
+    off = days.unallocated.filter(function (u) { return u[U.channel] !== market; }).map(function (u) { return u.concat([null]); });
+    function itemAt(code, description) {
+      var k = code.trim().toUpperCase();
+      if (at[k] === undefined) { at[k] = codes.length; codes.push(days.item_fields.map(function (f) { return f === "code" ? code : f === "description" ? description || "" : ""; })); }
+      return at[k];
+    }
+    // The nightly file ends on its last day. An order of a later day waits for that file.
+    function add(o) {
+      var day = (Date.parse(o.day) - start) / DAY;
+      if (day < 0) throw bad("an order before the item file starts");
+      if (day > last) return;
+      o.lines.forEach(function (l) {
+        var row = days.row_fields.map(function () { return 0; }).concat(none), put = function (f, v) { if (F[f] !== undefined) row[F[f]] = v; }, extra = { platform: o.platform, order: orders.length, no_cost: l.cost === null ? 1 : 0, back: l.back, not_back: l.back - l.inStock };
+        put("day", day); put("channel", market); put("item", itemAt(l.code, l.description)); put("customer_group", null);
+        put("units", l.units - l.back); put("gross", l.price); put("discount", l.discounts + l.returns); put("net_sale", l.net); put("cost", l.cost || 0); put("fees", -feesOf(l) || 0);
+        put("returned_units", l.back); put("returned_sales", -l.returns || 0);
+        EXTRA.forEach(function (k, i) { row[days.row_fields.length + i] = k in extra ? extra[k] : FEES.indexOf(k) < 0 ? l[k] : -l[k] || 0; });
+        rows.push(row);
+      });
+      orders.push(o);
+    }
+    var found = {}, docs = [];
+    feed.months.forEach(function (m) {
+      m.orders.forEach(function (o) {
+        var k = o.platform + "|" + (o.mp_order_id || "-" + o.order_id);
+        if (!found[k]) docs.push(found[k] = { platform: o.platform, number: String(o.mp_order_id || o.order_id), feed: [], docs: [] });
+        found[k].feed.push(o);
+        o.documents.forEach(function (d) { found[k].docs.push({ number: d.doc_no, day: d.date, credit: d.doc_type === "CN" }); });
+      });
+    });
+    block.orders.forEach(function (o) {
+      var k = o.platform + "|" + o.number;
+      known[k] = 1;
+      add(Object.assign({}, o, { source: "SiteGiant", docs: found[k] ? found[k].docs : [], feed: [] }));
+    });
+    docs.forEach(function (o) {
+      if (known[o.platform + "|" + o.number]) return;
+      var c = function (v) { return Math.round((v || 0) * 100); }, loose = { discounts: 0, fees: 0 };
+      o.source = "AutoCount"; o.lines = []; o.note = ""; o.split = ""; o.payout = null; o.notInPayout = 0;
+      o.day = o.docs.map(function (d) { return d.day; }).sort()[0];
+      o.feed.forEach(function (f) {
+        f.documents.forEach(function (d) {
+          d.discounts.forEach(function (x) { loose.discounts += c(x[1]); });
+          d.fees.forEach(function (x) { loose.fees += c(x[1]); });
+          d.products.forEach(function (p) {     // [code, description, qty, gross, cost, voucher share, fees, late fees]
+            var gross = c(p[3]), share = c(p[5]), credit = p[2] < 0, l = { code: String(p[0]), description: String(p[1] || ""), units: credit ? 0 : p[2], back: credit ? -p[2] : 0, inStock: credit ? -p[2] : 0, price: credit ? 0 : gross, discounts: credit ? 0 : share, returns: credit ? gross + share : 0, net: gross + share };
+            FEES.forEach(function (k) { l[k] = 0; });
+            l.other = -c(p[6]) || 0;
+            l.cost = c(p[4]) === 0 && l.net > 0 ? null : c(p[4]);
+            loose.discounts -= share; loose.fees -= c(p[6]);
+            o.lines.push(l);
+          });
+        });
+      });
+      o.net = null;
+      add(o);
+      if (loose.discounts || loose.fees) off.push(days.unallocated_fields.map(function (f) { return f === "month" ? o.day.slice(0, 7) : f === "channel" ? market : f === "discounts" ? loose.discounts : f === "fees" ? loose.fees : f === "customer_group" ? null : 0; }).concat([o.platform]));
+    });
+    return { on: true, why: "", detail: "", first: block.first, orders: orders, days: Object.assign({}, days, { items: codes, rows: rows, row_fields: days.row_fields.concat(EXTRA), unallocated: off, unallocated_fields: days.unallocated_fields.concat(["platform"]) }) };
+  }
+
   /* rule(data): the rule in words, for "How this is worked out". */
   function rule(data) {
     return "Net sales per order from the platform's own report, without GST, matched with AutoCount order by order. When Shopee finished an order and the report never got its amounts, AutoCount's net sale is used once the return time is over. An order is Confirmed when it is paid out, no return of it is open or half shown, more than " +
@@ -132,6 +301,6 @@
       }), waiting_for: reasons(data, sel || {}) };
   }
 
-  return { parse: parse, monthRows: monthRows, dayRows: dayRows, orderRows: orderRows, reasons: reasons, rule: rule, snapshot: snapshot,
+  return { parse: parse, monthRows: monthRows, dayRows: dayRows, orderRows: orderRows, reasons: reasons, rule: rule, snapshot: snapshot, items: items, shared: shared, FEES: FEES,
     PROVISIONAL: PROVISIONAL, CONFIRMED: CONFIRMED };
 });

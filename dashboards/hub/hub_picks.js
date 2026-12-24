@@ -5,10 +5,11 @@
  *
  * Owner, 24 Dec 2026: every filter that has an "All" choice opens on All. Each of them is one line of FILTERS, and the
  * page takes its first choice (option, options), its start (start) and its way back to All (all, clear) from that line,
- * so they cannot differ. A picker without an All (a month, a season, a period of Sizes and colours) is not here: the
+ * so they cannot differ. The one exception is the channel of Items and brands: it opens on Shopee and Lazada, because
+ * the steps of the margin are theirs (owner, INT-AUT520-030); All is still its first choice. A picker without an All (a month, a season, a period of Sizes and colours) is not here: the
  * page sets its start itself, in rest.
  *
- *   start("state" | "top", rest) -> what the page opens with: rest and the All of each filter kept there. A rest that
+ *   start("state" | "top", rest) -> what the page opens with: rest and the start of each filter kept there. A rest that
  *                             sets a listed filter itself is refused (pick_owned), so the page cannot open on it.
  *   option(id)             -> { value, label } of the All choice
  *   options(id, list)      -> the filter's list with that choice first, once (a filter of several picks, whose All is
@@ -23,11 +24,11 @@
   else root.XBHubPicks = api;
 })(typeof self !== "undefined" ? self : this, function () {
   "use strict";
-  // Filter id: [the page's object that holds the pick, its name there, the value of All, the words of All].
+  // Filter id: [the page's object that holds the pick, its name there, the value of All, the words of All, what it opens on when that is not All].
   var FILTERS = {
     channels: ["state", "channels", [], "All channels"],
     platform: ["state", "platform", "all", "Shopee and Lazada"],
-    iChan: ["state", "iChan", "all", "All channels"],
+    iChan: ["state", "iChan", "all", "All channels", "marketplace"],
     iBrand: ["state", "itemBrand", "", "All brands"],
     tChans: ["top", "chans", [], "All channels"],
     hYear: ["state", "hYear", "", "All years"],
@@ -50,7 +51,7 @@
     IDS.forEach(function (id) {
       if (FILTERS[id][0] !== holder) return;
       if (Object.prototype.hasOwnProperty.call(out, FILTERS[id][1])) { var e = new Error("the start of " + id + " comes from hub_picks.js"); e.code = "pick_owned"; throw e; }
-      out[FILTERS[id][1]] = all(id);
+      out[FILTERS[id][1]] = FILTERS[id][4] || all(id);
     });
     return out;
   }

@@ -1,6 +1,7 @@
 """Offline tests for what the Hub's filters open on (dashboards/hub/hub_picks.js, #292 row 115).
 
-Owner, 24 Dec 2026: every filter that has an "All" choice opens on All, the Buying page's brand included. Node runs the
+Owner, 24 Dec 2026: every filter that has an "All" choice opens on All, the Buying page's brand included, but for the
+channel of Items and brands, which opens on Shopee and Lazada (INT-AUT520-030). Node runs the
 real modules over made-up items; no network. A missing Node fails the tests.
 """
 
@@ -47,6 +48,8 @@ EXPECTED = {
     "bColour": ("state", "bColour", "", "All colours"), "bDates": ("state", "bDates", "all", "All days"),
 }
 
+OPENS_ON = {"iChan": "marketplace"}
+
 
 class HubPicks(unittest.TestCase):
     def run_(self, *picks, items=ITEMS, channels=("all", "mg")):
@@ -64,7 +67,7 @@ class HubPicks(unittest.TestCase):
         for fid, (where, key, all_, label) in EXPECTED.items():
             self.assertEqual(out["filters"][fid]["where"], {"in": where, "key": key}, fid)
             self.assertEqual(out["filters"][fid]["option"], {"value": all_, "label": label}, fid)
-            self.assertEqual(out["start"][where][key], all_, "%s opens on something other than %s" % (fid, label))
+            self.assertEqual(out["start"][where][key], OPENS_ON.get(fid, all_), "%s opens on something else" % fid)
         self.assertEqual(sum(len(v) for v in out["start"].values()), len(EXPECTED))
         self.assertEqual(out["fresh"], [], "one page's pick must not change what the next start gives")
 

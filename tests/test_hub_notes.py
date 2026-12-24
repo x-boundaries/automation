@@ -136,6 +136,15 @@ class BoxTests(unittest.TestCase):
             self.assertNotIn(tag, box)
         self.assertEqual(box.count("</details>"), 1)
 
+    def test_a_guide_is_one_closed_box_and_its_words_stay_words(self):
+        bad = '<img src=x onerror=1>"&'
+        entry = {"answers": bad, "steps": [[bad, bad]], "example": {"title": bad, "cols": [bad], "key": [bad], "rows": [[bad, "1.00"]], "note": bad}, "missing": bad}
+        g = run(("guide", [entry, "g1"]))[0]
+        self.assertTrue(g.startswith('<details class="how-t how-box guide" id="g1"><summary>How this is worked out</summary>'))
+        self.assertNotIn("<img", g)
+        self.assertEqual(g.count(html.escape(bad)), 8)
+        self.assertIn('<dl class="colmeans"></dl>', g)
+
     def test_a_sentence_keeps_its_own_semicolons(self):
         # Only a break between two figures' names or two sums may take a ";" away: nowhere else is it layout.
         sentence = "It compares sales with 1 Oct 2026; within 1% either way it says level; no more. The next one."
