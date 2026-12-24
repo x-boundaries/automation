@@ -90,5 +90,8 @@
   },
   "ap_lists": {
     "enabled": false
+  },
+  "purchase_documents": {
+    "enabled": false
   }
 }
