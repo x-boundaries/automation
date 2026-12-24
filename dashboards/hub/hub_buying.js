@@ -137,11 +137,11 @@
     fields.forEach(function (f) { out[f] = all.every(function (r) { return r[f] == null; }) ? null : Math.round((sum(all, f) - sum(kept, f)) * 100) / 100; });
     return out;
   }
-  // An order suggestion for Claude: the sizes to order first, then those that sell most.
+  // An order suggestion for Claude: the sizes and styles to order first, then those that sell most.
   function askOrder(r, level) {
     return askFit(function (sizes, styles) {
-      var rows = largest(r.rows, function (x) { return (x.need || 0) + x.demand / 1e9; }, sizes), st = r.styles.slice(0, styles);
-      return Object.assign({}, r, { rows: rows, sizes_left_out: leftOut(r.rows, rows, "largest sizes", ["base", "demand", "stock", "open", "need"]), styles: st, styles_left_out: leftOut(r.styles, st, "largest styles", ["sold", "base"]) });
+      var rows = largest(r.rows, function (x) { return (x.need || 0) + x.demand / 1e9; }, sizes), st = largest(r.styles, function (x) { return (x.need || 0) + x.base / 1e9; }, styles);
+      return Object.assign({}, r, { rows: rows, sizes_left_out: leftOut(r.rows, rows, "largest sizes", ["base", "demand", "stock", "open", "need"]), styles: st, styles_left_out: leftOut(r.styles, st, "largest styles", ["sold", "base", "need"]) });
     }, level);
   }
   // Seasons and the size split for Claude: the same sizes in every season, those that sold most over all of them.

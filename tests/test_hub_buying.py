@@ -45,6 +45,7 @@ let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => {
         const tool = A.buildTools(views, {}, [], null)[0];
         return tool.execute({ view: c.view }).then((r) => ({ bytes: new TextEncoder().encode(JSON.stringify(r)).length, max: A.RESULT_MAX_BYTES, r }), (e) => ({ error: e.code || String(e) }));
       }
+      if (c.fn === 'order_list') { const r = V.askOrder(c.r, c.level); return { r, bytes: new TextEncoder().encode(JSON.stringify(r)).length }; }
       if (c.fn === 'rows') return view.sizeRows(d, pick, c.by, {}, V.period(V.sizePeriods(d), pick.period));
       return { error: 'unknown call' };
     } catch (e) { return { error: e.code || String(e) }; }
@@ -241,12 +242,32 @@ class BuyingViews(unittest.TestCase):
             self.assertRegex(left["note"], r"^The \d+ largest sizes are listed; the totals cover all \d+\.$")
         styles = got["forecast"]["r"]["order_suggestion"]
         self.assertEqual(len(styles["styles"]) + styles["styles_left_out"]["rows"], styles["styles_left_out"]["of"])
-        self.assertEqual(styles["mix"]["of"], "brands", "Claude reads that the figure is too low to order from")
+        self.assertAlmostEqual(sum(x["need"] for x in styles["styles"]) + styles["styles_left_out"]["need"], styles["totals"]["need"], delta=0.02, msg="the styles add up to the order")
+        self.assertEqual(styles["mix"]["of"], "brands", "Claude reads that the figure is every brand added up")
+        self.assertNotIn("too low to order", json.dumps(styles))
         seasons = got["seasons"]["r"]
         for s in seasons["season_history"]["seasons"]:
             self.assertAlmostEqual(sum(x["units"] for x in s["rows"]) + (s["sizes_left_out"] or {"units": 0})["units"], s["total"], delta=0.02)
         self.assertTrue(any(s["sizes_left_out"] for s in seasons["season_history"]["seasons"]))
         self.assertTrue(seasons["size_split"]["sizes_left_out"])
+
+    def test_a_long_order_for_ask_claude_lists_what_to_order_first_and_shrinks_until_it_fits(self):
+        # 100 sizes and 100 styles: the ones to order are those that sell least, so only the order can bring them first.
+        def order(name):
+            return {"rows": [{"key": "Z%02d" % i, "label": {"size": "Z%02d" % i}, "pct": 1, "base": i, "demand": i, "stock": 0, "open": 0, "need": 5 if i < 12 else 0} for i in range(100)],
+                    "styles": [{"key": "S%02d" % i, "label": {"styleName": name}, "sold": i, "base": i, "items": 1, "corrected": 0, "need": 6 if i < 10 else 0} for i in range(100)]}
+        got = self.run_(*[dict(fn="order_list", r=order("short"), level=n) for n in range(4)], dict(fn="order_list", r=order("a long name " * 60), level=0))
+        self.assertEqual([(len(g["r"]["rows"]), len(g["r"]["styles"])) for g in got[:4]], [(60, 60), (60, 30), (40, 15), (15, 5)], "a lower level of detail lists fewer rows")
+        fat = got[4]
+        self.assertLess(len(fat["r"]["styles"]), 60, "too long at first, so fewer rows")
+        self.assertLessEqual(fat["bytes"], 28000)
+        for g in got:
+            r = g["r"]
+            first = {"Z%02d" % i for i in range(12)}
+            self.assertTrue(first <= {x["key"] for x in r["rows"]}, "every size to order is listed")
+            self.assertEqual(sum(x["need"] for x in r["styles"]), 6 * min(10, len(r["styles"])), "the styles to order come first")
+            for part, left, total in (("rows", "sizes_left_out", 60), ("styles", "styles_left_out", 60)):
+                self.assertEqual(sum(x["need"] for x in r[part]) + r[left]["need"], total, part)
 
     def test_ask_claude_reads_a_short_list_whole(self):
         order = {"target": "27SS", "growthPct": 0}
