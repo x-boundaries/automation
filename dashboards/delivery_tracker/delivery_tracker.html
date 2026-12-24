@@ -509,7 +509,9 @@ summary { cursor: pointer; min-height: 44px; display: flex; align-items: center;
   const STATUS = { upcoming: ['Upcoming', 'info'], part: ['Part arrived', 'info'], arrived: ['Arrived', 'good'], early: ['Arrived early', 'good'],
     late: ['Late', 'crit'], not_coming: ['Not coming', 'warn'], gone: ['Order cancelled or removed in AutoCount', 'warn'] };
   const CHECKS = { over: 'Entries cover more than is still open: check', reversed: 'Receipt reversed in AutoCount: check',
-    unsure: 'Goods arrived, but it is not clear for which entry: check' };
+    unsure: 'Goods arrived, but it is not clear for which entry: check',
+    no_link: 'Goods with no order link used up units marked as not coming here, but may be for another order: check',
+    no_link_other: 'Goods with no order link were counted on another order, but may be for this one: check' };
   function statusChip(d) { return chip(d.status === 'late' ? 'Late ' + count(d.lateDays, 'day', 'days') : STATUS[d.status][0], STATUS[d.status][1]); }
 
   /* A sortable table. columns: {label, num, cell(row) -> node or text, value(row) -> what it sorts and exports by}. */
@@ -742,7 +744,7 @@ summary { cursor: pointer; min-height: 44px; display: flex; align-items: center;
       const rows = o.lines.filter((l) => this.lineMatches(l, f, [o.no]));
       const more = el('details', null, [el('summary', { text: 'Items on this order (' + rows.length + ')' })]);
       more.addEventListener('toggle', () => { if (more.open && more.children.length === 1) more.appendChild(tableNode(columns, rows)); });
-      const checks = [...new Set(o.lines.map((l) => l.check).filter(Boolean))], unlinked = o.lines.reduce((n, l) => n + l.unlinked, 0);
+      const over = o.lines.some((l) => l.check === 'over'), unlinked = o.lines.reduce((n, l) => n + l.unlinked, 0);
       return el('section', { class: 'card', 'data-order': o.key }, [
         el('div', { class: 'card-head' }, [
           el('div', null, [el('h2', { text: o.no }), el('p', { class: 'sub', text: o.vendor + ' · ordered ' + day(o.day) })]),
@@ -751,9 +753,18 @@ summary { cursor: pointer; min-height: 44px; display: flex; align-items: center;
             button('Add expected delivery', '', () => this.openForm({ state: 'active', poKey: o.key }), { 'data-write': '', 'data-add': o.key })]) : null]),
         el('p', { text: units(o.open) + ' still to arrive · ' + units(o.dated) + ' with a date · ' + units(o.undated) + ' no date yet' + (o.notComing ? ' · ' + units(o.notComing) + ' not coming' : '') }),
         unlinked ? el('p', { class: 'sub', text: count(unlinked, 'unit', 'units') + ' received with no order link ' + (unlinked === 1 ? 'is' : 'are') + ' counted on this order, the oldest open one for the item.' }) : null,
-        checks.length ? el('div', null, checks.map((c) => chip(CHECKS[c], 'warn'))) : null,
+        over ? el('div', null, [chip(CHECKS.over, 'warn')]) : null,
+        this.checkBox(o),
         mine.length ? el('div', { class: 'deliveries' }, mine.map((d) => this.deliveryRow(d))) : el('p', { class: 'empty', text: 'No expected delivery entered yet.' }),
         more]);
+    }
+    // Every item the data cannot settle, by name, so a person can. The other order of a receipt with no link has no button: it goes with the first.
+    checkBox(o) {
+      const lines = o.lines.filter((l) => l.check && l.check !== 'over');
+      return lines.length ? msgBox('warn', { title: count(lines.length, 'item needs', 'items need') + ' a check.', detail: 'Correct the entries first if they are wrong. "Mark as checked" changes no count.',
+        list: lines.slice(0, 10).map((l) => el('span', null, [l.item + ': ' + CHECKS[l.check] + ' ', D.SETTLED_BY_HAND.includes(l.check)
+          ? button('Mark as checked', 'link', () => this.askCheck(o, l), { 'data-write': '', 'data-check': o.key + '|' + l.item, 'aria-label': 'Mark ' + l.item + ' on ' + o.no + ' as checked' }) : null]))
+          .concat(lines.length > 10 ? ['and ' + (lines.length - 10) + ' more'] : []) }) : null;
     }
     deliveryRow(d, title) {
       const items = d.items.filter((i) => i.left > 0 || i.arrived > 0);
@@ -782,14 +793,14 @@ summary { cursor: pointer; min-height: 44px; display: flex; align-items: center;
     }
 
     historyView() {
-      const f = this.filters(), words = { added: 'Added', changed: 'Changed', removed: 'Removed', not_coming: 'Marked as not coming' };
+      const f = this.filters(), words = { added: 'Added', changed: 'Changed', removed: 'Removed', not_coming: 'Marked as not coming', checked: 'Marked as checked' };
       const say = (s) => (s ? (s.date ? day(s.date) + ', ' : '') + count(s.units, 'unit', 'units') + (s.note ? ', "' + s.note + '"' : '') : '');
       const orderNo = (h) => { const o = this.book.orders.get(h.poKey); return o ? o.no : h.poNo; };
       const columns = [
         { label: 'When', value: (h) => time(h.at), key: (h) => Math.round(Date.parse(h.at) / 1000) },
         { label: 'Who', value: (h) => this.people.name(h.by), cell: (h) => this.people.node(h.by) },
         { label: 'What', value: (h) => words[h.what] }, { label: 'Order', value: orderNo }, { label: 'Vendor', value: (h) => h.vendor },
-        { label: 'Before', value: (h) => say(h.before) }, { label: 'After', value: (h) => say(h.after) }];
+        { label: 'Before', value: (h) => say(h.before) }, { label: 'After', value: (h) => (h.item ? h.item + ': ' + CHECKS[h.check] : say(h.after)) }];
       const rows = sorted(columns, this.view.history.filter((h) => (!f.vendor || h.vendor === f.vendor)
         && (!f.text || [orderNo(h), h.before && h.before.note, h.after && h.after.note].some((x) => String(x || '').toLowerCase().includes(f.text)))), this.sort.history);
       const pager = this.pager(rows.length, ROWS_PER_PAGE, 'Changes');
@@ -893,15 +904,29 @@ summary { cursor: pointer; min-height: 44px; display: flex; align-items: center;
       if (!newer && errors[0].code !== 'page_fault') this.followCounts(errors.flatMap((e) => (e.code === 'changed' ? e.items : [])));
       this.people.fill();
     }
-    errorLines(errors) {
+    errorLines(errors, confirmed) {
+      const spread = (i) => [['dated', 'with a date'], ['undated', 'with no date yet'], ['notComing', 'not coming']].filter(([k]) => i.was[k] !== i.now[k])
+        .map(([k, label]) => '; ' + label + ' was ' + units(i.was[k]) + ', now ' + units(i.now[k])).join('');
       const say = (i) => i.item + (i.was ? ': received was ' + units(i.was.received) + ', now ' + units(i.now.received)
-        + (i.was.left === i.now.left ? '' : '; to come on this delivery was ' + units(i.was.left) + ', now ' + units(i.now.left))
+        + (i.was.left === i.now.left ? '' : '; to come on this delivery was ' + units(i.was.left) + ', now ' + units(i.now.left)) + (confirmed ? spread(i) : '')
         : i.max === undefined ? '' : ': ' + units(i.units) + ' entered, ' + units(i.max) + ' can still be dated');
       return errors.flatMap((e) => [e.message].concat((e.items || []).slice(0, 10).map(say), (e.items || []).length > 10 ? ['and ' + (e.items.length - 10) + ' more items'] : []));
     }
     askRemove(d, label) {
       const draft = { id: d.id, basedOn: d.heads, seen: D.shown(this.view, d.poKey, d.id), poKey: d.poKey, state: 'removed' };
-      $('askText').textContent = label + ': ' + count(d.left, 'unit goes', 'units go') + ' back to "No date yet". History keeps the entry.';
+      this.ask('Remove', 'danger', label + ': ' + count(d.left, 'unit goes', 'units go') + ' back to "No date yet". History keeps the entry.', draft);
+    }
+    askCheck(o, l) {
+      this.ask('Mark as checked', '', CHECKS[l.check] + '. ' + l.item + ' on ' + o.no + ': ' + units(l.received) + ' of ' + units(l.ordered) + ' received, ' + units(l.dated) + ' with a date, ' + units(l.undated) + ' with no date yet, '
+        + units(l.notComing) + ' not coming. '
+        + (l.check === 'reversed' ? 'If the receipt is keyed again, it counts where it did before. If the goods will come later, select Cancel and put the units on a delivery instead. ' : '')
+        + 'This says that these counts are right. The check goes, and History keeps your name.',
+        { id: null, basedOn: [], seen: D.shown(this.view, o.key, null), poKey: o.key, state: 'checked', note: l.check, items: { [l.item]: 0 } });
+    }
+    ask(what, look, text, draft) {
+      $('askTitle').textContent = $('askOk').textContent = what;
+      $('askOk').className = look;
+      $('askText').textContent = text;
       $('askOk').onclick = () => { this.hide('askOverlay'); this.direct(draft); };
       this.show('askOverlay', 'askCancel');
     }
@@ -913,7 +938,7 @@ summary { cursor: pointer; min-height: 44px; display: flex; align-items: center;
     async direct(draft) {
       const errors = await this.save(draft);
       if (!errors) return;
-      this.notice = ['crit', { title: errors[0].title || 'Nothing was saved.', list: this.errorLines(errors) }];
+      this.notice = ['crit', { title: errors[0].title || 'Nothing was saved.', list: this.errorLines(errors, draft.state === 'checked') }];
       this.notices();
       this.top();
     }
@@ -949,7 +974,8 @@ summary { cursor: pointer; min-height: 44px; display: flex; align-items: center;
       } finally { this.setBusy(false); }
     }
     outcomeNotice(o, failed, draft) {
-      if (o.result === 'saved') return ['good', { title: draft.state === 'removed' ? 'Removed.' : 'Saved.' }];
+      if (o.result === 'saved') return ['good', { title: draft.state === 'removed' ? 'Removed.' : draft.state === 'checked' ? 'Marked as checked.' : 'Saved.' }];
+      if (o.result === 'still') return ['warn', { title: 'Saved, but the item needs a check again.', detail: 'Its count changed in the same moment. Look at it once more.' }];
       if (o.result === 'two_changes') return ['warn', { title: 'Two changes at once.', detail: 'Someone changed the same delivery in the same moment. Both are kept. Open By order and pick the right one.' }];
       if (o.result === 'over') return ['warn', { title: 'Saved, but the entries for these items now cover more than is still open.', detail: 'Someone saved for the same items in the same moment. Dates and "not coming" count together. Check these items and change or remove one entry.', list: o.items.slice(0, 10) }];
       if (o.result === 'changed_by_sheet') return ['crit', { title: 'The Sheet changed what was saved.', detail: 'Tell the automation owner: both tabs must be formatted as plain text. Remove this delivery and enter it again after that.' }];

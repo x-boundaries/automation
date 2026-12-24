@@ -53,6 +53,7 @@ process.stdin.on('end', () => {
       const draft = Object.assign({}, step.draft);
       if (draft.ref) { draft.id = draft.ref; delete draft.ref; }
       if (draft.id) draft.basedOn = mine.byId[draft.id].heads;
+      if (draft.state === 'checked') draft.note = mine.orders.filter((o) => o.key === draft.poKey).flatMap((o) => o.lines.filter((l) => l.item in draft.items)).map((l) => l.check)[0];
       draft.seen = D.shown(mine, draft.poKey, draft.id, draft.pick);
       const errors = D.checkDraft(now, draft);
       if (errors.length) { out.push({ saved: false, errors }); continue; }
@@ -101,6 +102,11 @@ def add(date, items, who="a", order="101", note="", **extra):
 def edit(ref, who="a", **draft):
     extra = {k: draft.pop(k) for k in ("blind", "lost") if k in draft}
     return dict({"do": "save", "who": who, "draft": dict({"ref": ref, "state": "active", "poKey": "101", "note": ""}, **draft)}, **extra)
+
+
+def checked(item="FAKE-A", who="a", order="101", **extra):
+    """The button "Mark as checked" beside an item."""
+    return dict({"do": "save", "who": who, "draft": {"state": "checked", "poKey": order, "items": {item: 0}}}, **extra)
 
 
 VIEW = {"do": "view"}
@@ -395,7 +401,7 @@ class TwoPeopleTests(unittest.TestCase):
                 self.assertEqual(got[2].get("errors", [{}])[0].get("code"), "changed" if refused else None)
                 self.assertEqual(delivery(got[3], "d-1")["left"], 2)
         (e,) = play(self.FILE, *start, edit("d-1", who="ann", date="2027-01-06", items={"FAKE-A": 6}))[2]["errors"]
-        self.assertEqual(e["items"], [{"item": "FAKE-A", "was": {"left": 6, "received": 0}, "now": {"left": 2, "received": 4}}])
+        self.assertEqual([(i["item"], *(i[k][n] for k in ("was", "now") for n in ("left", "received"))) for i in e["items"]], [("FAKE-A", 6, 0, 2, 4)])
 
     def test_dates_and_not_coming_together_are_checked_but_late_arrivals_are_not(self):
         def drop(units, who):
@@ -448,9 +454,11 @@ class NeverStopsTests(unittest.TestCase):
         got = json.loads(proc.stdout)
         self.assertEqual(got["bad"], [], json.dumps(got["bad"][:2], indent=1))
         self.assertGreater(got["judged"], 50000, "deliveries compared with their own running count")
+        self.assertGreater(got["pressed"], 500, "checks settled on a copy, and more units counted with and without that")
         for what in ("date", "not coming", "new date", "new units", "item dropped", "remove", "keep", "date, same moment", "arrive", "arrive, no order link",
                      "receipt reversed", "quantity cut", "item taken off the order", "order renumbered", "order cancelled or back",
-                     "order removed or back", "order closed or back", "row deleted by hand", "cell changed by hand", "empty row", "refused: changed"):
+                     "order removed or back", "order closed or back", "row deleted by hand", "cell changed by hand", "empty row", "refused: changed",
+                     "mark as checked", "saved on an older file", "no order link, not coming"):
             self.assertGreater(got["did"].get(what, 0), 20, what)
 
     def test_a_fault_in_one_order_leaves_only_that_order_out_and_says_so(self):
@@ -586,14 +594,349 @@ class ArrivedUnitsStayTests(unittest.TestCase):
         for name, off, change in (("item off the order", self.without(later, "FAKE-A"), edit("d-1", date="2027-01-29", items=self.REST)),
                                   ("item off, delivery removed", self.without(later, "FAKE-A"), edit("d-1", state="removed")),
                                   ("order cancelled, delivery removed", {"do": "file", "file": cancelled}, edit("d-1", state="removed"))):
-            got = play(self.FILE, *self.ENTRIES, up, off, change, up, VIEW, edit("d-2", date="2027-01-21", items={"FAKE-A": 2}), VIEW, more, VIEW)
+            got = play(self.FILE, *self.ENTRIES, up, off, change, up, VIEW, checked(), VIEW, more, VIEW)
             with self.subTest(name):
                 self.assertTrue(got[2]["saved"], got[2])
                 self.assertEqual([x["check"] for x in got[3]["orders"][0]["lines"]], ["unsure", "", ""])
-                self.assertEqual(line(got[5])["check"], "", "a save for the item settles it")
+                self.assertEqual((got[4]["outcome"], line(got[5])["check"]), ({"result": "saved"}, ""), "marked as checked")
                 self.assertEqual((line(got[6])["check"], self.held(got[6])["d-2"]), ("", {"A": (1, 5)}), "also when more arrives later")
             got = play(self.FILE, *self.ENTRIES, off, change, {"do": "file", "file": self.FILE}, VIEW)
             self.assertEqual(line(got[-1])["check"], "", "nothing had arrived")
+
+
+class ChecksStayTests(unittest.TestCase):
+    """A check on an item goes only when someone sets that item's units, or marks it as checked."""
+
+    # d-1 holds the 4 of FAKE-A that arrive and 5 of FAKE-B, d-2 the next 6 of FAKE-A. The receipt of the 4 is then reversed.
+    FILE = book([("101", "FAKE-A", 10, 0), ("101", "FAKE-B", 20, 0)])
+    ENTRIES = [add("2027-01-08", {"FAKE-A": 4, "FAKE-B": 5}, id="d-1"), add("2027-01-20", {"FAKE-A": 6}, id="d-2")]
+    REST = {"FAKE-B": 5}
+
+    def setUp(self):
+        self.up, half = arrive(self.FILE, {"FAKE-A": 4})
+        self.down, less = arrive(half, {"FAKE-A": 0}, hour=17)
+        self.again, _ = arrive(less, {"FAKE-A": 4}, hour=18)
+        self.start = [*self.ENTRIES, self.up, edit("d-1", date="2027-01-11", items=self.REST)]
+
+    def units(self, view, ref="d-2"):
+        d = delivery(view, ref)
+        return next((i["left"], i["arrived"]) for i in d["items"] if i["item"] == "FAKE-A")
+
+    def test_a_save_for_another_item_keeps_the_reversed_check_and_the_next_receipt_right(self):
+        for name, save in (("date of the rest", edit("d-1", date="2027-01-12", items=self.REST)), ("units of the other item", edit("d-1", date="2027-01-11", items={"FAKE-B": 3})),
+                           ("the delivery removed", edit("d-1", state="removed")), ("only the date of the other delivery", edit("d-2", date="2027-01-25", items={"FAKE-A": 6}))):
+            got = play(self.FILE, *self.start, self.down, VIEW, save, VIEW, self.again, VIEW)
+            with self.subTest(name):
+                self.assertTrue(got[4]["saved"], got[4])
+                self.assertEqual([line(v)["check"] for v in (got[3], got[5], got[6])], ["reversed", "reversed", ""])
+                self.assertEqual((self.units(got[6]), self.units(got[6], "d-1")), ((6, 0), (0, 4)))
+
+    def test_a_form_opened_before_the_receipt_was_reversed_keeps_it_too(self):
+        got = play(self.FILE, *self.start, {"do": "open", "who": "ann"}, self.down, edit("d-1", who="ann", date="2027-01-12", items=self.REST), VIEW, self.again, VIEW)
+        self.assertTrue(got[3]["saved"], got[3])
+        self.assertEqual((line(got[4])["check"], self.units(got[5])), ("reversed", (6, 0)))
+
+    def test_picking_one_of_two_versions_keeps_it(self):
+        both = [{"do": "open", "who": "ann"}, {"do": "open", "who": "ben"}, edit("d-1", who="ann", date="2027-01-12", items=self.REST, blind=True),
+                edit("d-1", who="ben", date="2027-01-13", items={"FAKE-B": 1}, blind=True)]
+        got = play(self.FILE, *self.start, *both, self.down, edit("d-1", date="2027-01-12", items=self.REST), VIEW)
+        self.assertEqual((delivery(got[-1], "d-1")["choices"], line(got[-1])["check"]), ([], "reversed"))
+
+    def test_settling_a_reversed_receipt_never_moves_the_receipt_keyed_again_to_another_entry(self):
+        # Left alone, marked as checked, or the units put back on the entry they came off: the end is the same.
+        back = edit("d-1", date="2027-01-11", items={"FAKE-A": 4, "FAKE-B": 5})
+        for name, saves, check, between in (("left alone", [], "reversed", (0, 4)), ("marked", [checked()], "", (0, 4)), ("units put back", [back], "", (4, 0)),
+                                            ("marked, then put back", [checked(), back], "", (4, 0))):
+            got = play(self.FILE, *self.start, self.down, *saves, VIEW, self.again, VIEW)
+            with self.subTest(name):
+                self.assertEqual([s["outcome"] for s in got[3:-2]], [{"result": "saved"}] * len(saves))
+                self.assertEqual((line(got[-2])["check"], self.units(got[-2], "d-1"), self.units(got[-2])), (check, between, (6, 0)))
+                self.assertEqual((line(got[-1])["check"], self.units(got[-1], "d-1"), self.units(got[-1])), ("", (0, 4), (6, 0)))
+
+    def test_only_units_put_back_on_an_entry_count_as_the_reversed_ones(self):
+        # Fewer units on another entry say nothing about them: the check stays, and the receipt keyed again is still right.
+        got = play(self.FILE, *self.start, self.down, edit("d-2", date="2027-01-20", items={"FAKE-A": 5}), VIEW, self.again, VIEW)
+        self.assertEqual((got[3]["saved"], line(got[4])["check"], self.units(got[5], "d-1"), self.units(got[5])), (True, "reversed", (0, 4), (5, 0)))
+        # 3 of the 4 go back on d-1: the last one still asks, and takes nothing off d-2 when all 4 are back.
+        got = play(self.FILE, *self.start, self.down, edit("d-1", date="2027-01-11", items={"FAKE-A": 3, "FAKE-B": 5}), VIEW, checked(), VIEW, self.again, VIEW)
+        self.assertEqual([line(got[n])["check"] for n in (4, 6, 7)], ["reversed", "", ""])
+        self.assertEqual([(self.units(got[n], "d-1"), self.units(got[n])) for n in (4, 6, 7)], [((3, 1), (6, 0)), ((3, 1), (6, 0)), ((0, 4), (6, 0))])
+        # They will come with d-2 instead: they leave d-1, and what comes next comes off d-2.
+        got = play(self.FILE, *self.start, self.down, edit("d-2", date="2027-01-20", items={"FAKE-A": 10}), VIEW, self.again, VIEW)
+        self.assertEqual((line(got[4])["check"], self.units(got[5]), delivery(got[5], "d-1")["arrived"]), ("", (6, 4), 0))
+
+    def test_units_put_back_leave_the_entry_they_are_put_on_first_then_the_latest_arrivals(self):
+        # 7 arrive: 4 on d-1, 3 on d-2. 4 are reversed and go back on d-1, though the latest came off d-2.
+        seven, half = arrive(self.FILE, {"FAKE-A": 7})
+        three, _ = arrive(half, {"FAKE-A": 3}, hour=17)
+        seen = edit("d-1", date="2027-01-09", items=self.REST)          # a save that records the higher count
+        got = play(self.FILE, *self.ENTRIES, seven, seen, three, edit("d-1", date="2027-01-08", items={"FAKE-A": 4, "FAKE-B": 5}), VIEW)
+        self.assertEqual((line(got[-1])["check"], self.units(got[-1], "d-1"), self.units(got[-1])), ("", (4, 0), (3, 3)))
+        # 8 arrive: 4 on d-1, 4 on no entry. The last 4 are reversed and will come with a new delivery: d-1 keeps its 4.
+        eight, more = arrive(self.FILE, {"FAKE-A": 8})
+        four, _ = arrive(more, {"FAKE-A": 4}, hour=17)
+        got = play(self.FILE, self.ENTRIES[0], eight, seen, four, add("2027-01-20", {"FAKE-A": 4}, id="d-2"), VIEW)
+        self.assertEqual((line(got[-1])["check"], self.units(got[-1], "d-1"), self.units(got[-1])), ("", (0, 4), (4, 0)))
+
+    def test_a_reversal_marked_as_checked_asks_again_only_when_more_is_reversed(self):
+        half, _ = arrive(self.down["file"], {"FAKE-A": 2}, hour=18)
+        less, _ = arrive(half["file"], {"FAKE-A": 1}, hour=19)
+        half2, less2, again = (arrive(self.down["file"], {"FAKE-A": n}, hour=h)[0] for n, h in ((2, 20), (1, 21), (4, 22)))
+        got = play(self.FILE, *self.start, half, checked(), VIEW, less, VIEW, checked(), VIEW, half2, VIEW, edit("d-1", date="2027-01-12", items=self.REST), less2, VIEW, again, VIEW)
+        self.assertEqual([line(v)["check"] for v in got if "orders" in v], ["", "reversed", "", "", "reversed", ""], "2, then 1, then 2 again, which a save records, then 1, then all 4")
+        self.assertEqual((self.units(got[-1], "d-1"), self.units(got[-1])), ((0, 4), (6, 0)))
+
+    def test_a_receipt_keyed_again_and_reversed_again_asks_again(self):
+        # The date of d-2 is saved while the receipt is back: that save must record its count, or the second reversal goes unseen.
+        twice, _ = arrive(self.again["file"], {"FAKE-A": 0}, hour=19)
+        got = play(self.FILE, *self.start, self.down, checked(), self.again, edit("d-2", date="2027-01-22", items={"FAKE-A": 6}), VIEW, twice, VIEW)
+        self.assertEqual([line(got[n])["check"] for n in (5, 6)], ["", "reversed"])
+
+    def test_a_save_on_an_older_file_after_a_marked_reversal_asks_nothing(self):
+        # ben's page read the file of the hour before. Its count is the same, so his save missed nothing.
+        later = {"do": "file", "file": dict(self.down["file"], as_of_local="2026-12-22T18:00:06+08:00")}
+        got = play(self.FILE, *self.start, self.down, {"do": "open", "who": "ben"}, later, checked(), edit("d-2", who="ben", date="2027-01-20", items={"FAKE-A": 5}, blind=True), VIEW, self.again, VIEW)
+        self.assertEqual([line(got[n])["check"] for n in (5, 6)], ["", ""])
+        self.assertEqual((self.units(got[6], "d-1"), self.units(got[6])), ((0, 4), (5, 0)))
+
+    def test_a_person_cannot_confirm_counts_that_changed_after_the_question(self):
+        # ann reads "2 with a date, 4 with no date yet". ben then changes the entry, or marks units as not coming.
+        drop = {"do": "save", "who": "ben", "draft": {"state": "not_coming", "poKey": "101", "date": "", "note": "Discontinued", "items": {"FAKE-A": 1}}}
+        for name, bens, now in (("units", edit("d-2", who="ben", date="2027-01-20", items={"FAKE-A": 1}), (1, 5, 0)), ("not coming", drop, (2, 3, 1))):
+            got = play(self.FILE, *self.ENTRIES, self.off(self.FILE), edit("d-1", date="2027-01-09", items=self.REST), self.up, {"do": "open", "who": "ann"}, VIEW, bens, checked(who="ann"), VIEW, checked(), VIEW)
+            with self.subTest(name):
+                self.assertEqual([line(got[3])[k] for k in ("dated", "undated", "notComing", "check")], [2, 4, 0, "unsure"])
+                self.assertEqual([e["code"] for e in got[5].get("errors", [])], ["changed"])
+                self.assertEqual(tuple(got[5]["errors"][0]["items"][0]["now"][k] for k in ("dated", "undated", "notComing")), now)
+                self.assertEqual((line(got[6])["check"], got[7]["saved"], line(got[8])["check"]), ("unsure", True, ""), "from a fresh screen it goes")
+
+    def test_a_second_doubt_never_hides_the_first(self):
+        up, later = arrive(self.FILE, {"FAKE-A": 4}, hour=17)
+        gone = self.off(later)
+        gone["file"]["as_of_local"] = "2026-12-22T18:00:06+08:00"
+        got = play(self.FILE, self.ENTRIES[0], add("2027-01-20", {"FAKE-A": 6, "FAKE-B": 1}, id="d-2"), self.off(self.FILE), edit("d-1", date="2027-01-08", items=self.REST), up, VIEW,
+                   edit("d-2", date="2027-01-20", items={"FAKE-A": 1, "FAKE-B": 1}), gone, edit("d-2", date="2027-01-20", items={"FAKE-B": 1}),
+                   {"do": "file", "file": dict(later, as_of_local="2026-12-22T19:00:06+08:00")}, VIEW)
+        self.assertEqual([line(got[n])["check"] for n in (3, 6)], ["unsure", "unsure"])
+
+    def test_keeping_either_of_two_versions_keeps_the_reversed_check(self):
+        for ann, ben, units in ((6, 3, 6), (6, 3, 3), (3, 6, 6), (3, 6, 3)):
+            got = play(self.FILE, add("2027-01-08", {"FAKE-A": 4}, id="d-0"), add("2027-01-20", {"FAKE-A": 5}, id="d-1"), self.up, add("2027-01-25", {"FAKE-A": 1}, id="d-2"), edit("d-2", state="removed"),
+                       {"do": "open", "who": "ann"}, {"do": "open", "who": "ben"}, edit("d-1", who="ann", date="2027-01-20", items={"FAKE-A": ann}, blind=True),
+                       edit("d-1", who="ben", date="2027-01-21", items={"FAKE-A": ben}, blind=True), self.down, VIEW, edit("d-1", date="2027-01-20", items={"FAKE-A": units}), VIEW, self.again, VIEW)
+            with self.subTest((ann, ben, units)):
+                self.assertEqual((line(got[-4])["check"], got[-3]["saved"], line(got[-2])["check"]), ("reversed", True, "reversed"))
+                self.assertEqual((self.units(got[-1], "d-0"), self.units(got[-1], "d-1")), ((0, 4), (units, 0)))
+
+    def test_marking_as_checked_changes_no_count_and_is_in_the_history(self):
+        got = play(self.FILE, *self.start, self.down, VIEW, checked(who="ann"), VIEW, {"do": "sheet"})
+        before, after = got[3], got[5]
+        self.assertEqual((after["totals"], after["deliveries"]), (before["totals"], before["deliveries"]))
+        self.assertEqual({k: after["history"][0][k] for k in ("what", "by", "item", "check", "poNo")}, {"what": "checked", "by": "ann", "item": "FAKE-A", "check": "reversed", "poNo": "PO-FAKE-01"})
+        self.assertEqual((got[6]["deliveries"][-1][7:11], got[6]["items"][-1][2:]), (["reversed", "checked", 0, 1], ["FAKE-A", 0, 0]))
+
+    def off(self, file):
+        gone = copy.deepcopy(file)
+        gone.update(lines=[r for r in gone["lines"] if r[1] != "FAKE-A"], receipts=[])
+        return {"do": "file", "file": gone}
+
+    def test_marking_one_check_never_clears_another_that_was_not_shown(self):
+        # It is not clear for which entry 4 arrived. Then the receipt goes down to 2: only that shows, until it is settled.
+        less, _ = arrive(self.up["file"], {"FAKE-A": 2}, hour=17)
+        got = play(self.FILE, *self.ENTRIES, self.off(self.FILE), edit("d-1", date="2027-01-09", items=self.REST), self.up, VIEW, edit("d-2", date="2027-01-20", items={"FAKE-A": 1}), VIEW,
+                   less, VIEW, {"do": "open", "who": "ann"}, checked(), VIEW, checked(who="ann"), checked(), VIEW)
+        self.assertEqual([line(got[n])["check"] for n in (3, 5, 6, 8, 11)], ["unsure", "unsure", "reversed", "unsure", ""], "setting units does not settle the first either")
+        self.assertEqual([e["code"] for e in got[9]["errors"]], ["no_check"], "ann's screen still showed the one that is settled")
+
+    def test_an_item_back_with_no_more_received_needs_no_check_later(self):
+        more, _ = arrive(self.FILE, {"FAKE-A": 1}, hour=18)
+        got = play(self.FILE, *self.ENTRIES, self.off(self.FILE), edit("d-1", date="2027-01-09", items=self.REST), {"do": "file", "file": self.FILE},
+                   edit("d-2", date="2027-01-20", items={"FAKE-A": 5}), more, VIEW)
+        self.assertEqual((line(got[-1])["check"], self.units(got[-1])), ("", (4, 1)))
+
+    def test_marking_as_checked_from_an_old_screen_or_twice_is_refused(self):
+        more, _ = arrive(self.down["file"], {"FAKE-A": 1}, hour=18)
+        got = play(self.FILE, *self.start, self.down, {"do": "open", "who": "ann"}, {"do": "open", "who": "ben"}, more, checked(who="ann"), self.down, checked(), checked(who="ben"))
+        self.assertEqual([e["code"] for e in got[3]["errors"]], ["changed"])
+        self.assertEqual(got[3]["errors"][0]["items"][0]["now"]["received"], 1)
+        self.assertEqual([e["code"] for e in got[5]["errors"]], ["no_check"])
+        got = play(self.FILE, *self.start, self.down, {"do": "open", "who": "ann"}, edit("d-1", who="ben", date="2027-01-11", items={"FAKE-B": 2}), checked(who="ann"))
+        self.assertTrue(got[-1]["saved"], "only another item changed")
+        self.assertEqual([e["code"] for e in play(self.FILE, checked())[0]["errors"]], ["no_check"], "an item that needs no check")
+
+    def test_the_unclear_entry_check_of_an_item_no_entry_holds_can_be_cleared(self):
+        # All 4 ordered arrive while the item is off the order and d-1 is changed. Nothing is open, so no entry can hold it.
+        file = book([("101", "FAKE-A", 4, 0), ("101", "FAKE-B", 20, 0)])
+        up, later = arrive(file, {"FAKE-A": 4})
+        off = copy.deepcopy(later)
+        off["lines"] = [r for r in off["lines"] if r[1] != "FAKE-A"]
+        off["receipts"] = []
+        got = play(file, add("2027-01-08", {"FAKE-A": 4, "FAKE-B": 5}), {"do": "file", "file": off}, edit("d-1", date="2027-01-09", items=self.REST), up, VIEW,
+                   edit("d-1", date="2027-01-12", items=self.REST), VIEW, checked(), VIEW)
+        self.assertEqual([line(got[n])["check"] for n in (2, 4, 6)], ["unsure", "unsure", ""], "a save for another item does not clear it either")
+        # The same when the whole order was received by then.
+        got = play(file, add("2027-01-08", {"FAKE-A": 4}), {"do": "file", "file": book([("101", "FAKE-B", 20, 0)])}, edit("d-1", state="removed"),
+                   {"do": "file", "file": book([("101", "FAKE-A", 4, 4)], [["101", "PO-FAKE-01", 0, "2026-11-17", "received"]], as_of="2026-12-22T17:00:06+08:00")}, VIEW, checked(), VIEW)
+        self.assertEqual((line(got[2])["check"], got[3]["saved"], line(got[4])["check"]), ("unsure", True, ""))
+
+
+class OlderFileTests(unittest.TestCase):
+    """The hourly file is replaced between the reads of two people who save in the same moment. Ben's page read the older one, and his rows land last."""
+
+    FILE = book([("101", "FAKE-A", 20, 0), ("101", "FAKE-B", 5, 0)])
+
+    def run_it(self, bens, anns=None, start=None, newer=None):
+        up, _ = arrive(self.FILE, {"FAKE-A": 4})
+        return play(self.FILE, start or add("2026-12-28", {"FAKE-A": 6, "FAKE-B": 2}, id="d-1"), {"do": "open", "who": "ben"}, newer or up,
+                    anns or add("2027-01-15", {"FAKE-A": 3}, who="ann", id="d-2"), bens, VIEW, {"do": "file", "file": up["file"]}, VIEW, checked(), VIEW)
+
+    def test_arrived_units_never_go_back_without_a_check(self):
+        for name, bens in (("more units", edit("d-1", who="ben", date="2026-12-28", items={"FAKE-A": 7, "FAKE-B": 2}, blind=True)),
+                           ("another item changed", edit("d-1", who="ben", date="2026-12-28", items={"FAKE-A": 6, "FAKE-B": 1}, blind=True)),
+                           ("a new delivery", add("2026-12-27", {"FAKE-A": 5}, who="ben", blind=True))):
+            got = self.run_it(bens)
+            with self.subTest(name):
+                self.assertEqual((line(got[3])["check"], line(got[3], "FAKE-B")["check"]), ("unsure", ""))
+                self.assertEqual((got[5]["saved"], line(got[6])["check"]), (True, ""), "and it can be cleared")
+
+    def test_a_save_that_puts_nothing_back_shows_none(self):
+        got = self.run_it(edit("d-1", who="ben", date="2026-12-29", items={"FAKE-A": 6, "FAKE-B": 2}, blind=True))
+        self.assertEqual((line(got[3])["check"], delivery(got[3], "d-1")["left"], delivery(got[3], "d-1")["arrived"]), ("", 4, 4), "only the date: 2 of FAKE-A and 2 of FAKE-B are still to come")
+        got = self.run_it(edit("d-1", who="ben", state="removed", blind=True))
+        self.assertEqual((line(got[3])["check"], delivery(got[3], "d-1")["left"]), ("", 0))
+
+    def test_an_older_file_that_changes_no_units_of_the_item_asks_nothing(self):
+        # The 4 come off d-0. ben, on the older file, changes another item of d-1, or keeps one of its two versions.
+        up, _ = arrive(self.FILE, {"FAKE-A": 4})
+        start = [add("2026-12-24", {"FAKE-A": 4}, id="d-0"), add("2026-12-28", {"FAKE-A": 6, "FAKE-B": 2}, id="d-1")]
+        two = [{"do": "open", "who": "x"}, {"do": "open", "who": "y"}, edit("d-1", who="x", date="2026-12-28", items={"FAKE-A": 5, "FAKE-B": 2}, blind=True), edit("d-1", who="y", date="2026-12-29", items={"FAKE-A": 3, "FAKE-B": 2}, blind=True)]
+        for name, more, units in (("another item", [], 6), ("the first version", two, 5), ("the second version", two, 3)):
+            got = play(self.FILE, *start, *more, {"do": "open", "who": "ben"}, up, add("2027-01-15", {"FAKE-A": 3}, who="ann", id="d-2"),
+                       edit("d-1", who="ben", date="2026-12-28", items={"FAKE-A": units, "FAKE-B": 1}, blind=True), VIEW)
+            with self.subTest(name):
+                self.assertEqual((line(got[-1])["check"], delivery(got[-1], "d-0")["arrived"], delivery(got[-1], "d-1")["left"], delivery(got[-1], "d-1")["choices"]), ("", 4, units + 1, []))
+
+    def test_an_item_only_in_the_older_file_asks_for_a_check_once_goods_arrive(self):
+        # Both change d-1: ben on the older file, which has FAKE-A, ann on the newer one, which does not. Then FAKE-A is back with 4 received.
+        off = copy.deepcopy(self.FILE)
+        off.update(as_of_local="2026-12-22T15:30:06+08:00", lines=[r for r in self.FILE["lines"] if r[1] != "FAKE-A"])
+        up, _ = arrive(self.FILE, {"FAKE-A": 4})
+        old, new = {"do": "file", "file": self.FILE}, {"do": "file", "file": off}
+        start = [add("2026-12-28", {"FAKE-A": 4, "FAKE-B": 2}, id="d-1"), add("2027-01-15", {"FAKE-A": 9}, id="d-2"), {"do": "open", "who": "ben"}, new, {"do": "open", "who": "ann"}]
+        ben = edit("d-1", who="ben", date="2026-12-29", items={"FAKE-A": 3, "FAKE-B": 2}, blind=True)
+        ann = edit("d-1", who="ann", date="2026-12-30", items={"FAKE-B": 1}, blind=True)
+        for name, saves in (("the newer file last", (ben, ann)), ("the older file last", (ann, ben))):
+            got = play(self.FILE, *start, *saves, up, VIEW, checked(), VIEW, old, VIEW)
+            with self.subTest(name):
+                self.assertEqual(len(delivery(got[4], "d-1")["choices"]), 2)
+                self.assertEqual((line(got[4])["check"], line(got[6])["check"]), ("unsure", ""))
+            got = play(self.FILE, *start, *saves, old, VIEW)
+            self.assertEqual(line(got[-1])["check"], "", "nothing arrived")
+
+
+class NotComingTests(unittest.TestCase):
+    FILE = book([("101", "FAKE-A", 10, 0)])
+
+    def drop(self, units, who="a", order="101", **extra):
+        return dict({"do": "save", "who": who, "draft": {"state": "not_coming", "poKey": order, "date": "", "note": "Discontinued", "items": {"FAKE-A": units}}}, **extra)
+
+    def test_units_that_came_after_all_give_no_warning_however_many_entries_there_are(self):
+        up, later = arrive(self.FILE, {"FAKE-A": 7})
+        note = {"do": "save", "who": "a", "draft": {"ref": "d-1", "state": "not_coming", "poKey": "101", "date": "", "note": "Vendor confirmed", "items": {"FAKE-A": 2}}}
+        for name, entries in (("one", [self.drop(4)]), ("two", [self.drop(2), self.drop(2)])):
+            got = play(self.FILE, *entries, up, VIEW)
+            with self.subTest(name):
+                self.assertEqual([line(got[-1])[k] for k in ("open", "notComing", "undated", "check")], [3, 3, 0, ""])
+        got = play(self.FILE, self.drop(2), self.drop(2), up, note, VIEW)
+        self.assertEqual((got[2]["outcome"], line(got[3])["check"]), ({"result": "saved"}, ""), "the next save blames nobody")
+
+    def test_a_reversed_receipt_is_no_clash_for_units_that_fit_without_it(self):
+        # 8 of 10 are not coming, 4 arrive and are reversed. The 2 dated then fit. The 4 keyed again blame nobody.
+        up, more = arrive(self.FILE, {"FAKE-A": 4})
+        down, less = arrive(more, {"FAKE-A": 0}, hour=17)
+        again, _ = arrive(less, {"FAKE-A": 4}, hour=18)
+        got = play(self.FILE, self.drop(4), self.drop(4), up, {"do": "save", "who": "a", "draft": {"ref": "d-1", "state": "not_coming", "poKey": "101", "date": "", "note": "Vendor confirmed", "items": {"FAKE-A": 4}}},
+                   down, checked(), add("2027-01-20", {"FAKE-A": 2}), again, VIEW)
+        self.assertEqual((got[4]["outcome"], line(got[-1])["check"]), ({"result": "saved"}, ""))
+
+    def test_entries_that_never_fitted_are_still_flagged_after_goods_arrive(self):
+        both = [{"do": "open", "who": "ann"}, {"do": "open", "who": "ben"}]
+        dated = add("2027-01-09", {"FAKE-A": 6}, who="ben", blind=True)
+        up, _ = arrive(self.FILE, {"FAKE-A": 3})
+        for name, saves in (("not coming twice", (self.drop(6, "ann", blind=True), self.drop(6, "ben", blind=True))), ("not coming, then a date", (self.drop(6, "ann", blind=True), dated)),
+                            ("a date, then not coming", (dated, self.drop(6, "ann", blind=True)))):
+            got = play(self.FILE, *both, *saves, VIEW, up, VIEW)
+            with self.subTest(name):
+                self.assertEqual((got[1]["outcome"]["result"], line(got[2])["check"], line(got[3])["check"]), ("over", "over", "over"))
+        got = play(self.FILE, *both, self.drop(6, "ann", blind=True), self.drop(6, "ben", blind=True), edit("d-2", state="removed"), up, VIEW)
+        self.assertEqual(line(got[-1])["check"], "", "one of the two removed")
+        for name, cure in (("one lowered", [self.drop(4, "ann")]), ("one removed, a smaller one added", [edit("d-2", state="removed"), self.drop(4)])):
+            if name == "one lowered":
+                cure[0]["draft"]["ref"] = "d-2"
+            got = play(self.FILE, *both, self.drop(6, "ann", blind=True), self.drop(6, "ben", blind=True), VIEW, *cure, up, VIEW)
+            with self.subTest(name):
+                self.assertEqual((line(got[2])["check"], line(got[-1])["check"]), ("over", ""), "put right, so units that come after all are no clash")
+        cut = {"do": "file", "file": book([("101", "FAKE-A", 3, 0)])}
+        self.assertEqual(line(play(self.FILE, self.drop(2), self.drop(2), cut, VIEW)[-1])["check"], "over", "the order was cut below them")
+
+
+class NoLinkToNotComingTests(unittest.TestCase):
+    """#292 row 30: a receipt with no order link, while the oldest open order's units are marked as not coming."""
+
+    ORDERS = [["101", "PO-FAKE-01", 0, "2026-08-14", "open"], ["102", "PO-FAKE-02", 0, "2026-11-17", "open"]]
+    LINES = [("101", "FAKE-A", 4, 0), ("102", "FAKE-A", 10, 0)]
+    DROP = {"do": "save", "who": "a", "id": "d-old", "draft": {"state": "not_coming", "poKey": "101", "date": "", "note": "Discontinued", "items": {"FAKE-A": 4}}}
+    ENTRIES = [DROP, add("2026-12-20", {"FAKE-A": 10}, order="102", id="d-new")]
+
+    def came(self, units=4, lines=LINES, orders=ORDERS, day="2026-12-22"):
+        return {"do": "file", "file": book(lines, orders, unlinked=[("FAKE-A", 0, day, units)], as_of="2026-12-22T16:00:06+08:00")}
+
+    def checks(self, view):
+        return [line(view, order=k)["check"] for k in ("101", "102")]
+
+    def test_it_stays_on_the_oldest_order_and_both_orders_ask_for_a_check(self):
+        file, day = book(self.LINES, self.ORDERS), {"do": "today", "today": "2026-12-19"}
+        got = play(file, day, *self.ENTRIES, VIEW, self.came(), VIEW, checked(who="ann"), VIEW, self.came(5), VIEW)
+        self.assertEqual((self.checks(got[2]), self.checks(got[3])), (["", ""], ["no_link", "no_link_other"]))
+        self.assertEqual([(line(got[3], order=k)["open"], line(got[3], order=k)["unlinked"]) for k in ("101", "102")], [(0, 4), (10, 0)])
+        self.assertEqual((got[4]["saved"], self.checks(got[5])), (True, ["", ""]), "marked as checked on the order that holds the receipt")
+
+    def test_more_with_no_link_after_it_was_checked_asks_again(self):
+        lines = [("101", "FAKE-A", 6, 0), ("102", "FAKE-A", 10, 0)]
+        drop = dict(self.DROP, draft=dict(self.DROP["draft"], items={"FAKE-A": 6}))
+        four, five = self.came(4, lines), self.came(5, lines)
+        got = play(book(lines, self.ORDERS), drop, four, checked(), VIEW, five, VIEW, {"do": "open", "who": "ann"}, self.came(6, lines), checked(who="ann", blind=True), VIEW)
+        self.assertEqual((got[1]["outcome"], self.checks(got[2]), self.checks(got[3])), ({"result": "saved"}, ["", ""], ["no_link", "no_link_other"]))
+        self.assertEqual((got[4]["outcome"], self.checks(got[5])), ({"result": "still"}, ["no_link", "no_link_other"]), "one more came in the moment of the save")
+
+    def test_it_shows_once_the_check_before_it_is_settled(self):
+        lines = [("101", "FAKE-A", 6, 0), ("101", "FAKE-B", 5, 0), ("102", "FAKE-A", 10, 0)]
+        got = play(book(lines, self.ORDERS), self.DROP, add("2027-01-08", {"FAKE-A": 2, "FAKE-B": 5}, id="d-1"), {"do": "file", "file": book(lines[1:], self.ORDERS)},
+                   edit("d-1", date="2027-01-09", items={"FAKE-B": 5}), self.came(4, lines), VIEW, checked(), VIEW, checked(), VIEW)
+        self.assertEqual([line(got[n])["check"] for n in (3, 5, 7)], ["unsure", "no_link", ""])
+
+    def test_marking_units_as_not_coming_never_moves_a_receipt_to_another_order(self):
+        lines = [("101", "FAKE-A", 8, 0), ("102", "FAKE-A", 10, 0)]
+        got = play(self.came(lines=lines)["file"], VIEW, self.DROP, VIEW)
+        self.assertEqual([[line(v, order=k)["received"] for k in ("101", "102")] for v in (got[0], got[2])], [[4, 0], [4, 0]])
+        self.assertEqual(self.checks(got[2]), ["", ""], "the 4 still open are the ones not coming: nothing is unclear")
+
+    def test_no_check_when_only_one_order_can_be_meant(self):
+        file, day = book(self.LINES, self.ORDERS), {"do": "today", "today": "2026-12-19"}
+        later = [self.ORDERS[0], ["102", "PO-FAKE-02", 0, "2026-12-23", "open"]]
+        other = [self.ORDERS[0], ["102", "PO-FAKE-02", 1, "2026-11-17", "open"]]
+        full = [self.LINES[0], ("102", "FAKE-A", 10, 10)]
+        for name, step in (("the other order is newer than the receipt", self.came(orders=later)), ("another vendor", self.came(orders=other)), ("the other order has it all", self.came(lines=full))):
+            with self.subTest(name):
+                self.assertEqual(self.checks(play(file, day, *self.ENTRIES, step, VIEW)[-1])[0], "")
+        # Not coming on the other order either: no order waits for it.
+        both = dict(self.DROP, id="d-new", draft=dict(self.DROP["draft"], poKey="102", items={"FAKE-A": 10}))
+        self.assertEqual(self.checks(play(file, self.DROP, both, self.came(), VIEW)[-1]), ["", ""])
+        some = dict(both, draft=dict(both["draft"], items={"FAKE-A": 9}))
+        self.assertEqual(self.checks(play(file, self.DROP, some, self.came(), VIEW)[-1]), ["no_link", "no_link_other"], "it waits for 1")
+        # 6 of 10 are still expected on the oldest order: 3 with no link are some of those.
+        wide = [("101", "FAKE-A", 10, 0), ("102", "FAKE-A", 10, 0)]
+        self.assertEqual(self.checks(play(book(wide, self.ORDERS), self.DROP, self.came(3, lines=wide), VIEW)[-1]), ["", ""])
 
 
 class SheetRowTests(unittest.TestCase):
@@ -611,7 +954,9 @@ class SheetRowTests(unittest.TestCase):
         for name, steps in (("date", [good_item, row(_6="5/1/2027")]), ("state", [good_item, row(_8="maybe")]),
                             ("units", [good_item, row(_9="four")]), ("items missing", [row()]),
                             ("items do not add up", [good_item, row(_9=5)]), ("based on nothing", [row(_10=0)]),
-                            ("item units", [{"do": "raw", "tab": "items", "row": ["c-9", "d-9", "FAKE-A", "x", 0]}, row()])):
+                            ("item units", [{"do": "raw", "tab": "items", "row": ["c-9", "d-9", "FAKE-A", "x", 0]}, row()]),
+                            ("a check that holds units", [good_item, row(_7="reversed", _8="checked")]),
+                            ("a check of nothing known", [{"do": "raw", "tab": "items", "row": ["c-9", "d-9", "FAKE-A", 0, 0]}, row(_8="checked", _9=0)])):
             with self.subTest(name):
                 view = play(self.FILE, *steps, VIEW)[0]
                 self.assertEqual((view["deliveries"], view["totals"]["dated"]), ([], 0))
