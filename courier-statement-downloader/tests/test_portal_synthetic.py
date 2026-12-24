@@ -413,7 +413,7 @@ class PortalSyntheticTests(unittest.TestCase):
         self.assertEqual(portal.count("POST", "/api/telemetry"), 0)
         stop = StatementStore(self.root / "state", self.root / "staging").last_guard_stop()
         self.assertEqual([(r["reason"], r["method"], r["host"], r["path"]) for r in stop["requests"]],
-                         [("write_not_allowed", "POST", "127.0.0.1", "/api/telemetry")])
+                         [("write_not_allowed", "POST", "{n}.{n}.{n}.{n}", "/api/telemetry")])  # host digits masked
 
         self.fresh_root()
         quiet = {"quiet_writes": [{"purpose": "ignored", "method": "POST", "host": "127.0.0.1",

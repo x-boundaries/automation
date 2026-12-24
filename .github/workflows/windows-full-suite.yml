@@ -276,6 +276,7 @@ on:
       - "scripts/install_write_proof_task.ps1"
       - "tests/test_write_proof_installer_ps.py"
       - "docs/autocount2-automation/write_proof_status_runbook.md"
+      - "courier-statement-downloader/courier_statement_downloader/drive_copy.py"
       - "courier-statement-downloader/courier_statement_downloader/errors.py"
       - "courier-statement-downloader/courier_statement_downloader/files.py"
       - "courier-statement-downloader/courier_statement_downloader/run.py"

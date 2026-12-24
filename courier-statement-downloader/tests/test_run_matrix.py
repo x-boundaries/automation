@@ -103,7 +103,7 @@ class ScriptedPortal:
         return self.script.files[kind], False
 
 
-def config_for(root: Path, **session):
+def config_for(root: Path, drive_dir: Path | None = None, **session):
     return parse_config({
         "schema": "courier-statement-config/v2",
         "portal": {"name": "Courier", "base_url": "https://portal.example.com",
@@ -118,7 +118,8 @@ def config_for(root: Path, **session):
         "selectors": {k: "#" + k for k in ("logged_in", "statement_row", "row_month",
                                             "summary_download", "breakdown_download")},
         "files": {"label": "Courier"},
-        "paths": {"state_dir": str(root / "state"), "staging_dir": str(root / "staging")},
+        "paths": {"state_dir": str(root / "state"), "staging_dir": str(root / "staging"),
+                  **({"drive_dir": str(drive_dir)} if drive_dir else {})},
     })
 
 
