@@ -7,8 +7,8 @@ posted without a tick, and this lane never touches AutoCount itself.
 
 Status (24 Dec 2026): **set up, off**. In n8n, Add Row and Save Queue File are published (they run only when called);
 Sync, Daily Notices and Refresh Lists are switched off. The Sheet (with its version 2 tabs) and the queue folders are in
-the company shared drive since 24 Dec 2026, where a made-up bill passed the whole flow in dry run. No real bill has gone
-through. In this repository: five inactive n8n exports (v2 adds `AP Approvals - Refresh Lists` and the bill rows; its
+the company shared drive since 24 Dec 2026, where a made-up bill passed the whole flow in dry run. The approval page is
+live in the shared dashboard design, with the supplier table, since 24 Dec 2026. No real bill has gone through. In this repository: five inactive n8n exports (v2 adds `AP Approvals - Refresh Lists` and the bill rows; its
 own live steps are under [v2: supplier bills](#v2-supplier-bills)), a change to the consignment check (switched off by its
 `approval_rows` setting) and two new kinds in `XB Accounts Notice Email`. Every live step below needs its own owner
 OK. The AutoCount AP poster is a separate lane (`autocount-ap-poster/`, its own switch-on holds).
@@ -227,8 +227,7 @@ those messages) lets a viewer pick one Sheet by its link; that choice is kept in
 "Sheet chosen by hand" while it is on, and **Find it automatically again** clears it. The page holds no Sheet id
 and no invoice data: it reads the Sheet at view time through the viewer's own Google Sheets connector. It shows
 waiting rows first (supplier, invoice, dates, total, links) with **Approve** per row and
-**Approve all** (a confirm dialog lists the rows), and **Undo** on posted rows (confirm dialog). Which rows Approve all
-takes depends on the page that is live: the first version takes every waiting row; the page in the shared dashboard design
+**Approve all** (a confirm dialog lists the rows), and **Undo** on posted rows (confirm dialog). Approve all
 takes only the invoices on screen, and its button and confirmation say how many a filter hides. Before each
 write it reads the row again by `row_id`: a row that is no longer `WAITING` (approve) or `POSTED` (undo), or whose
 total changed, is refused. It writes only the `approve` or `undo` cell, as the viewer, so the Sheet's version
@@ -411,7 +410,7 @@ Plan r2 (slices R1 to R5). Readers go live before writers: nothing writes a v2 b
    tabs.
 2. **The poster (R4)**: its own switch-on steps; it must accept `xb.ap_posting.approved.v2` before any bill can be
    ticked.
-3. **"OK AP approvals v2 page"**: republish the approval page from the merged source to the same link; open it as
+3. **Done 24 Dec 2026. "OK AP approvals v2 page"**: republish the approval page from the merged source to the same link; open it as
    digital@ and check it reads all three tabs.
 4. **"OK AP approvals v2 workflows"**, in this order, each backed up first and read back after (private values,
    bindings and published state kept; Code nodes match the export):

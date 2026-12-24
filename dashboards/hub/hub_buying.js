@@ -98,6 +98,73 @@
       : early || late ? "You picked " + daysWords(a, b) + ". " + file + ", so the figures are for " + daysWords(lo, hi) + "." : "" };
   }
 
+  // ---- Long lists of sizes. All brands together hold far more sizes than one brand (#292 row 115: the page opens on
+  // all of them), so a list of more than FIRST_ROWS sizes starts short; the page's Show all button shows the rest.
+  var FIRST_ROWS = 20, FIRST_BARS = 10;
+  function isLong(rows) { return rows.length > FIRST_ROWS; }
+  // The n rows of a list with the largest value, in the list's own order.
+  function largest(rows, value, n) {
+    var keep = rows.map(function (r, i) { return i; }).sort(function (a, b) { return value(rows[b]) - value(rows[a]) || a - b; }).slice(0, n);
+    return rows.filter(function (r, i) { return keep.indexOf(i) >= 0; });
+  }
+  /* firstBars(rows, value(row), all) -> { shown, more, units }: the sizes to draw as bars, in their own order. Of a long
+   * list these are the FIRST_BARS largest; more and units say how many sizes are not drawn and what they add up to. */
+  function firstBars(rows, value, all) {
+    if (all || !isLong(rows)) return { shown: rows, more: 0, units: 0 };
+    var shown = largest(rows, value, FIRST_BARS), left = rows.filter(function (r) { return shown.indexOf(r) < 0; });
+    return { shown: shown, more: left.length, units: left.reduce(function (n, r) { return n + value(r); }, 0) };
+  }
+  // The class of row i of a table of sizes: a row after the first ones of a long list hides until Show all.
+  function rowCls(rows, i) { return isLong(rows) && i >= FIRST_ROWS ? ' class="older"' : ""; }
+
+  // ---- What Ask Claude reads. One reading holds at most 31,000 bytes (xb_ask.js), and all brands hold over a hundred
+  // sizes and thousands of styles. So a long list keeps its largest rows, says how many it leaves out and what they add
+  // up to, and the totals stay those of every row. ASK_ROWS: [sizes, styles] kept, tried until the reading fits.
+  var ASK_BYTES = 28000, ASK_ROWS = [[60, 60], [60, 30], [40, 15], [25, 10], [15, 5], [8, 3]], ASK_FROM = [0, 1, 2, 4];
+  function askBytes(x) { return new TextEncoder().encode(JSON.stringify(x)).length; }
+  // build(sizes, styles) -> a reading; level 0 to 3 is the detail xb_ask.js asks for.
+  function askFit(build, level) {
+    for (var i = ASK_FROM[level || 0] || 0; ; i++) {
+      var out = build(ASK_ROWS[i][0], ASK_ROWS[i][1]);
+      if (i === ASK_ROWS.length - 1 || askBytes(out) <= ASK_BYTES) return out;
+    }
+  }
+  // leftOut(all, kept, what, fields) -> null when nothing is left out, else how many rows and their sums.
+  function leftOut(all, kept, what, fields) {
+    if (kept.length === all.length) return null;
+    var out = { rows: all.length - kept.length, of: all.length, note: "The " + kept.length + " " + what + " are listed; the totals cover all " + all.length + "." };
+    var sum = function (rows, f) { return rows.reduce(function (n, r) { return n + (r[f] || 0); }, 0); };
+    fields.forEach(function (f) { out[f] = all.every(function (r) { return r[f] == null; }) ? null : Math.round((sum(all, f) - sum(kept, f)) * 100) / 100; });
+    return out;
+  }
+  // An order suggestion for Claude: the sizes to order first, then those that sell most.
+  function askOrder(r, level) {
+    return askFit(function (sizes, styles) {
+      var rows = largest(r.rows, function (x) { return (x.need || 0) + x.demand / 1e9; }, sizes), st = r.styles.slice(0, styles);
+      return Object.assign({}, r, { rows: rows, sizes_left_out: leftOut(r.rows, rows, "largest sizes", ["base", "demand", "stock", "open", "need"]), styles: st, styles_left_out: leftOut(r.styles, st, "largest styles", ["sold", "base"]) });
+    }, level);
+  }
+  // Seasons and the size split for Claude: the same sizes in every season, those that sold most over all of them.
+  function askSeasons(hist, split, level) {
+    var sum = {};
+    hist.seasons.forEach(function (s) { s.rows.forEach(function (x) { sum[x.key] = (sum[x.key] || 0) + x.units; }); });
+    var keys = Object.keys(sum).map(function (k) { return { key: k, units: sum[k] }; });
+    return askFit(function (sizes) {
+      var on = {}, cut = function (rows, f) { var kept = rows.filter(function (x) { return on[x.key]; }); return { rows: kept, sizes_left_out: leftOut(rows, kept, "sizes that sold most over all seasons", [f]) }; };
+      largest(keys, function (x) { return x.units; }, sizes).forEach(function (x) { on[x.key] = 1; });
+      return { season_history: Object.assign({}, hist, { seasons: hist.seasons.map(function (s) { return Object.assign({}, s, cut(s.rows, "units")); }) }), size_split: Object.assign({}, split, cut(split.rows, "pct")) };
+    }, level);
+  }
+  function askStock(r, level) {
+    return askFit(function (sizes) {
+      var rows = largest(r.rows, function (x) { return (x.stock || 0) + (x.open || 0); }, sizes);
+      return Object.assign({}, r, { rows: rows, sizes_left_out: leftOut(r.rows, rows, "largest sizes", ["stock", "negative", "ordered", "received", "open"]) });
+    }, level);
+  }
+  function askSpeed(r, level) {
+    return askFit(function (sizes, n) { return Object.assign({}, r, { rows: r.rows.slice(0, n), listed: Math.min(n, r.rows.length) }); }, level);
+  }
+
   function make(ui) {
     var esc = ui.esc, cls = ui.cls, pct = ui.pct, tbar = ui.tbar, segHtml = ui.segHtml, moreBtn = ui.moreBtn, moreCls = ui.moreCls, allBtn = ui.allBtn, howBox = ui.howBox, notesList = ui.notesList;
     function filterOf(s) { var f = {}; ["brand", "gender", "category", "style"].forEach(function (k) { if (s[k]) f[k] = s[k]; }); return f; }
@@ -246,8 +313,19 @@
           : '<p class="empty">No sales or stock for these items in the period.</p>') +
         howBox([how, "Stock now and On order are of the last night in the file, whichever dates you pick.", ui.adjustText()]) + notesList(r.notes.concat(d.purchasing ? [] : [d.purchasingNote]));
     }
-    return { sizeRows: sizeRows, sizeFilter: sizeFilter, filterOf: filterOf, sizesHtml: sizesHtml, speedResult: speedResult, speedHtml: speedHtml };
+    /* askView(d, s, view, order, level) -> what Ask Claude reads of one Buying view ("seasons", "speed", "stock" or
+     * "forecast"): the page's own figures for the picks, cut to what one reading holds. order = { target, growthPct }. */
+    function askView(d, s, view, order, level) {
+      var o = { by: "size", channels: s.channels, filter: filterOf(s) };
+      if (view === "seasons") return askSeasons(BT.seasonHistory(d.btModel, d.ac1, d.btIndex, o), BT.sizeSplit(d.btModel, d.ac1, d.btIndex, d.stockState, o), level);
+      if (view === "stock") return { stock_and_pos: askStock(BT.stockBySize(d.btModel, d.btIndex, d.stockState, d.purchasing, o), level) };
+      if (view === "forecast") return { order_suggestion: askOrder(BT.orderSuggestion(d.btModel, d.ac1, d.btIndex, d.stockState, d.purchasing, Object.assign({}, o, order)), level) };
+      var days = speedPicked(d, s), out = days.note ? { dates_note: days.note } : {};
+      if (days.held) out.clear_speed = askSpeed(speedResult(d, s), level);
+      return out;
+    }
+    return { sizeRows: sizeRows, sizeFilter: sizeFilter, askView: askView, filterOf: filterOf, sizesHtml: sizesHtml, speedResult: speedResult, speedHtml: speedHtml };
   }
-  return { LEVELS: LEVELS, make: make, sizePeriods: sizePeriods, speedPeriods: speedPeriods, speedDays: speedDays, speedDates: speedDates, period: period,
+  return { LEVELS: LEVELS, make: make, sizePeriods: sizePeriods, speedPeriods: speedPeriods, speedDays: speedDays, speedDates: speedDates, period: period, isLong: isLong, firstBars: firstBars, rowCls: rowCls, askOrder: askOrder,
     attrWord: attrWord, attrReal: attrReal, genderWord: genderWord, nice: nice, dayWords: dayWords };
 });

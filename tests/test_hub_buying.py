@@ -29,7 +29,7 @@ let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => {
   let state = B.parseStockState(raw.state); if (state.adjustFields) state = B.applyAdjustRule(state, model);
   const d = { btModel: model, btIndex: B.parseItemIndex(raw.index), stockState: state, purchasing: B.parsePurchasing(raw.purchasing), purchasingNote: '', ac1: B.parseAc1(raw.ac1) };
   const view = V.make(ui), base = { period: '', size: '', colour: '', hist: 'size', brand: '', gender: '', category: '', style: '', channels: null, channelLabel: 'All channels', level: 'style', sort: 'speed', showAll: {} };
-  process.stdout.write(JSON.stringify(job.calls.map((c) => {
+  Promise.all(job.calls.map((c) => {
     try {
       const pick = Object.assign({}, base, c.s);
       if (c.fn === 'periods') return { sizes: V.sizePeriods(d), speed: V.speedPeriods(d), held: V.speedDays(d) };
@@ -38,10 +38,17 @@ let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => {
       if (c.fn === 'result') return view.speedResult(d, pick);
       if (c.fn === 'tool') return B.salesClearSpeed(model, d.btIndex, state, d.purchasing, c.opts);
       if (c.fn === 'sizes') return view.sizesHtml(d, pick);
+      if (c.fn === 'long') { const v = (r) => r.need, b = V.firstBars(c.rows, v, c.all); return { long: V.isLong(c.rows), shown: b.shown.map((r) => r.key), more: b.more, units: b.units, older: c.rows.filter((r, i) => V.rowCls(c.rows, i)).length }; }
+      if (c.fn === 'ask') {        // through the real Ask Claude tool, with the words the page adds around it
+        const A = require(process.argv[1].replace('hub/hub_buying', 'shared/xb_ask').replace('hub\\hub_buying', 'shared\\xb_ask'));
+        const views = ['seasons', 'speed', 'stock', 'forecast'].map((k) => ({ key: k, label: 'Buying > ' + k, source: ['a file'], snapshot: (p, level) => Object.assign({ items: 'All brands', as_of: 'sales to 2026-11-30' }, view.askView(d, pick, k, c.order || {}, c.level || level)) }));
+        const tool = A.buildTools(views, {}, [], null)[0];
+        return tool.execute({ view: c.view }).then((r) => ({ bytes: new TextEncoder().encode(JSON.stringify(r)).length, max: A.RESULT_MAX_BYTES, r }), (e) => ({ error: e.code || String(e) }));
+      }
       if (c.fn === 'rows') return view.sizeRows(d, pick, c.by, {}, V.period(V.sizePeriods(d), pick.period));
       return { error: 'unknown call' };
     } catch (e) { return { error: e.code || String(e) }; }
-  })));
+  })).then((out) => process.stdout.write(JSON.stringify(out)));
 });
 """
 
@@ -183,6 +190,77 @@ class BuyingViews(unittest.TestCase):
         h = words(self.run_(dict(fn="sizes", s={"period": old["value"], "channels": ["mg_pos"], "channelLabel": "MG store"}))[0])
         self.assertIn("all channels (the old AutoCount did not record the channel)", h)
         self.assertIn("MG store", h, "the new book's seasons still follow the channel")
+
+    def test_a_long_list_of_sizes_starts_short_and_says_what_is_left_out(self):
+        rows = [{"key": "S%02d" % i, "need": (i * 7) % 25} for i in range(25)]      # 0 to 24, each once
+        cut, whole, few = self.run_(dict(fn="long", rows=rows), dict(fn="long", rows=rows, all=True), dict(fn="long", rows=rows[:20]))
+        top = [r["key"] for r in rows if r["need"] >= 15]
+        self.assertEqual(cut, {"long": True, "shown": top, "more": 15, "units": sum(range(15)), "older": 5}, "the ten largest, in size order")
+        self.assertEqual((whole["shown"], whole["more"]), ([r["key"] for r in rows], 0))
+        self.assertEqual((few["long"], len(few["shown"]), few["more"], few["older"]), (False, 20, 0, 0), "one brand's sizes show as before")
+        flat = self.run_(dict(fn="long", rows=[dict(r, need=0) for r in rows]))[0]
+        self.assertEqual((flat["shown"], flat["units"]), (["S%02d" % i for i in range(10)], 0))
+
+    def full_size(self):
+        """All brands as they are on the real page: 130 sizes, 1,560 styles of 12 brands with long names, sold in every season."""
+        raw = json.loads(json.dumps(self.raw))
+        f, days, ac1, ledger = raw["index"]["item_fields"], raw["item_days"], raw["ac1"], raw["stock_ledger"]
+        col = {k: days["row_fields"].index(k) for k in ("day", "channel", "item", "units")}
+        for n in range(1560):
+            code, size = "BIG%04d-COL-%03d" % (n, n % 130), "%dCM" % (30 + n % 130)
+            it = dict(zip(f, raw["index"]["items"][0]), code=code, description="Made-up item \u2013 " + code, brand="MADE-UP BRAND %02d" % (n % 12), size=size, size_raw=size, size_order=None,
+                      category="FAKE CATEGORY %d" % (n % 7), style_code="BIG%04d" % n, style_name="Made-up \u201cstyle\u201d with a rather long name %04d" % n)
+            raw["index"]["items"].append([it[k] for k in f])
+            days["items"].append([code, it["description"]] + [""] * (len(days["item_fields"]) - 2))
+            row = [0] * len(days["row_fields"])
+            row[col["day"]], row[col["channel"]], row[col["item"]], row[col["units"]] = n % 100, 0, len(days["items"]) - 1, 1 + n % 9
+            days["rows"].append(row)
+            ac1["items"].append(code)
+            ac1["item_mapped"].append(True)
+            for month in ("2025-04", "2025-09", "2026-03"):
+                for k, v in zip(ac1["fields"], (len(ac1["items"]) - 1, ac1["months"].index(month), 3 + n % 11)):
+                    ac1["columns"][k].append(v)
+            ledger["moves"].append(["2026-08-10", code, "ES1", 5 + n % 13, "GR"])
+        raw["state"] = l3.build_state(days, ledger)
+        return raw
+
+    def test_ask_claude_can_read_all_four_views_as_they_open(self):
+        raw, order = self.full_size(), {"target": "27SS", "growthPct": 0}
+        views = ("seasons", "speed", "stock", "forecast")
+        got = dict(zip(views, self.run_(*[dict(fn="ask", view=v, order=order) for v in views], raw=raw)))
+        for v, g in got.items():
+            self.assertNotIn("error", g, v)
+            self.assertLessEqual(g["bytes"], g["max"], v)
+        cuts = [(got["stock"]["r"]["stock_and_pos"], "stock", "totals"), (got["forecast"]["r"]["order_suggestion"], "demand", "totals"), (got["forecast"]["r"]["order_suggestion"], "need", "totals")]
+        for r, field, totals in cuts:
+            left = r["sizes_left_out"]
+            self.assertGreaterEqual(left["of"], 130)
+            self.assertEqual(len(r["rows"]) + left["rows"], left["of"])
+            self.assertGreaterEqual(len(r["rows"]), 8)
+            self.assertAlmostEqual(sum(x[field] for x in r["rows"]) + left[field], r[totals][field], delta=0.02, msg="listed and left out add up to the total: " + field)
+            self.assertRegex(left["note"], r"^The \d+ largest sizes are listed; the totals cover all \d+\.$")
+        styles = got["forecast"]["r"]["order_suggestion"]
+        self.assertEqual(len(styles["styles"]) + styles["styles_left_out"]["rows"], styles["styles_left_out"]["of"])
+        self.assertEqual(styles["mix"]["of"], "brands", "Claude reads that the figure is too low to order from")
+        seasons = got["seasons"]["r"]
+        for s in seasons["season_history"]["seasons"]:
+            self.assertAlmostEqual(sum(x["units"] for x in s["rows"]) + (s["sizes_left_out"] or {"units": 0})["units"], s["total"], delta=0.02)
+        self.assertTrue(any(s["sizes_left_out"] for s in seasons["season_history"]["seasons"]))
+        self.assertTrue(seasons["size_split"]["sizes_left_out"])
+
+    def test_ask_claude_reads_a_short_list_whole(self):
+        order = {"target": "27SS", "growthPct": 0}
+        stock, forecast, seasons, low = self.run_(*[dict(fn="ask", view=v, order=order, s={"brand": "FAKEBRAND"}, **k) for v, k in (("stock", {}), ("forecast", {}), ("seasons", {}), ("forecast", {"level": 3}))])
+        self.assertIsNone(stock["r"]["stock_and_pos"]["sizes_left_out"])
+        o = forecast["r"]["order_suggestion"]
+        self.assertEqual((o["sizes_left_out"], o["styles_left_out"]), (None, None))
+        self.assertEqual([s["sizes_left_out"] for s in seasons["r"]["season_history"]["seasons"]], [None] * len(seasons["r"]["season_history"]["seasons"]))
+        self.assertLessEqual(len(low["r"]["order_suggestion"]["styles"]), 5, "a lower level of detail lists fewer styles")
+
+    def test_ask_claude_reads_clear_speed_for_the_picked_dates(self):
+        a, b = self.shift(self.held["from"], 5), self.shift(self.held["from"], 25)
+        got, want = self.run_(dict(fn="ask", view="speed", s={"period": "d|%s|%s" % (a, b)}), dict(fn="result", s={"period": "d|%s|%s" % (a, b)}))
+        self.assertEqual((got["r"]["clear_speed"]["period"], got["r"]["clear_speed"]["totals"]), (want["period"], want["totals"]))
 
 
 if __name__ == "__main__":

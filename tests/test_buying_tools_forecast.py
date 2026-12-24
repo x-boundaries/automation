@@ -441,9 +441,14 @@ class StockAndOrderTests(unittest.TestCase):
         # Owner UAT 11 Dec 2026 (#246): growth 10 left the order at 0 with no reason given. FAKEBRAND 27SS:
         # target demand 60 (66 at +10%) against stock 136 and open PO 40; every size is covered.
         stock, po = self.sizes_now()
+        # One category, as the reason speaks for one kind of item: every fake item is a tee here.
+        one = copy.deepcopy(self.raw)
+        f = one["index"]["item_fields"].index("category")
+        for it in one["index"]["items"]:
+            it[f] = "FAKE TEES"
         for growth in (0, 10):
-            out = self.order({"target": "27SS", "growthPct": growth})
-            self.assertEqual(out["totals"]["need"], 0)
+            out = self.order({"target": "27SS", "growthPct": growth}, raw=one)
+            self.assertEqual((out["totals"]["need"], out["mix"]), (0, None))
             x = self.first_growth(out)
             self.assertEqual(x, 30)     # size S: (19 + 0 + 0.5) / (60 x 25%) - 1 = 30%
             self.assertEqual(self.why_zero(out), [
@@ -471,7 +476,7 @@ class StockAndOrderTests(unittest.TestCase):
         self.assertGreater(self.first_growth(out), 1000)
         why = self.why_zero(out)
         self.assertEqual(len(why), 1)
-        self.assertTrue(why[0].endswith("in every size, so the suggestion is 0."), why[0])
+        self.assertTrue(why[0].endswith("so the suggestion is 0. One category by itself can still need an order."), why[0])
 
     def test_no_why_zero_note_without_demand_or_without_a_worked_out_need(self):
         self.assertEqual(self.why_zero(self.order({"target": "27SS", "growthPct": -100})), [])   # demand 0
@@ -480,6 +485,53 @@ class StockAndOrderTests(unittest.TestCase):
         grown = self.order({"target": "27SS", "growthPct": 200})
         self.assertGreater(grown["totals"]["need"], 0)
         self.assertEqual(self.why_zero(grown), [])
+
+    def two_brands(self):
+        """Brand A sold 100 M and holds none; brand B sold 10 M and holds 500: together 0, A by itself 100."""
+        raw = copy.deepcopy(self.raw)
+        f = raw["index"]["item_fields"]
+        for it in raw["index"]["items"]:
+            if it[f.index("code")] == "FKB200-BLK-M":
+                it[f.index("brand")] = "OTHERBRAND"
+        raw["stock_ledger"] = dict(raw["stock_ledger"], moves=raw["stock_ledger"]["moves"] + [["2026-11-01", "FKB200-BLK-M", "ES1", 500, "GR"]])
+        raw["state"] = l3.build_state(raw["item_days"], raw["stock_ledger"])
+        return raw
+
+    def test_brands_added_together_say_the_order_is_too_low(self):
+        note = ("This is too low to order from: the stock and open POs of one brand are taken off the demand of another in the same size. "
+                "Pick a brand, then a category or a style.")
+        for opts in ({"filter": {}}, {"filter": {"gender": "MEN"}}, {"filter": {}, "growthPct": 300}):
+            out = self.order(dict(opts, target="27SS"), raw=self.two_brands())
+            self.assertEqual(out["mix"], {"of": "brands", "lead": "All brands together: %s units" % format(out["totals"]["need"], ","), "note": note}, opts)
+            text = self.call({"fn": "draft", "opts": dict(opts, target="27SS"), "title": "All brands"}, raw=self.two_brands())[0]["text"].split("\n")
+            self.assertEqual(text[1], out["mix"]["lead"] + ". " + note, "the copied draft says it before its first figure")
+            self.assertFalse([n for n in out["notes"] if "in every size" in n], opts)
+        zero = self.why_zero(self.order({"target": "27SS", "filter": {}}, raw=self.two_brands()))
+        self.assertEqual(len(zero), 1)
+        self.assertIn("all brands added together, leave nothing to order", zero[0])
+        self.assertIn("so the suggestion is 0. One brand by itself can still need an order.", zero[0])
+        self.assertRegex(zero[0], r"for all brands together an order first appears at a growth of \d+% or more\.$")
+
+    def test_categories_of_one_brand_added_together_say_so_in_their_own_words(self):
+        out = self.order({"target": "27SS"})
+        self.assertEqual(out["mix"], {"of": "categories", "lead": "All categories together: 0 units", "note": "This can be too low to order from: the stock and open POs of one category are taken off "
+                                      "the demand of another in the same size. Pick a category or a style."})
+        self.assertIn("One category by itself can still need an order.", self.why_zero(out)[0])
+        for picked in ({"brand": "FAKEBRAND", "category": "FAKE TEES"}, {"brand": "FAKEBRAND", "style": "FKA100"}, {"style": "FKA100"}):
+            self.assertIsNone(self.order({"target": "27SS", "filter": picked})["mix"], picked)
+
+    def test_only_what_sold_or_is_held_or_ordered_counts_as_mixed(self):
+        # The jackets never sold, are not in stock and not on order: the tees stand alone.
+        raw = copy.deepcopy(self.raw)
+        raw["purchasing"]["po_rows"] = []
+        for key, keep in (("rows", lambda r: raw["item_days"]["items"][r[2]][0] != "FKB200-BLK-M"),):
+            raw["item_days"][key] = [r for r in raw["item_days"][key] if keep(r)]
+        raw["stock_ledger"] = dict(raw["stock_ledger"], moves=[m for m in raw["stock_ledger"]["moves"] if m[1] != "FKB200-BLK-M"])
+        raw["state"] = l3.build_state(raw["item_days"], raw["stock_ledger"])
+        code = raw["ac1"]["items"].index("FKB200-BLK-M") if "FKB200-BLK-M" in raw["ac1"]["items"] else -1
+        self.assertFalse([1 for i in raw["ac1"]["columns"]["item"] if i == code])
+        self.assertIsNone(self.order({"target": "27SS"}, raw=raw)["mix"])
+        self.assertIsNone(self.order({"target": "27SS"}, noPo=True)["mix"], "no order worked out, so nothing to warn about")
 
     def test_order_draft_text_carries_the_label_table_and_inputs(self):
         text = self.call({"fn": "draft", "opts": {"target": "27SS", "filter": {"brand": "FAKEBRAND"}}, "title": "FAKEBRAND"})[0]["text"]

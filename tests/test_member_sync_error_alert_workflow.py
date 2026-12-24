@@ -27,6 +27,7 @@ if str(ROOT / "directlocal") not in sys.path:
     sys.path.insert(0, str(ROOT / "directlocal"))
 
 import xb_directlocal  # noqa: E402
+import xb_member_match as member_match  # noqa: E402
 import xb_member_sync_alert as alert  # noqa: E402
 
 if str(ROOT) not in sys.path:
@@ -466,6 +467,88 @@ class MissedMatchEmailTests(unittest.TestCase):
         self.assertEqual([r["sub"]["checked"]["key"] for r in (near, right)], [r["out"][0]["json"]["key"] for r in (near, right)])
         self.assertEqual(near["sub"]["subject"], "[ Member Sync ] Almost the Same Mobile Number, Not Linked")
 
+    def test_each_question_of_the_matching_rule_says_what_fits_and_what_to_reply(self):  # row 82
+        why = {
+            "match_other_mobile": "Same email, another mobile number",
+            "match_near_mobile_other_name": "Same email, mobile one digit off, name not the same",
+            "match_name_unsure": "Same email, a mobile is missing, names unclear",
+            "match_same_mobile_other_name": "Same mobile, an email is missing, name not the same",
+            "match_same_mobile_other_email": "Same mobile, another email",
+            "match_near_mobile": "Same name, mobile one digit off, email not the same",
+            "match_other_birthday": "Same mobile and name, another birthday month",
+            "match_email_unclear": "The shop record does not hold one clear email",
+            "match_second_candidate": "They fit, but so does another record",
+            "match_record_not_active": "Shop record inactive or of another type",
+            "match_record_ours": "The sync made a record for one of them before",
+            "match_linked_record_gone": "The linked shop record is inactive or gone",
+        }
+        self.assertEqual(tuple(why), member_match.QUESTION_CODES)
+        first = {"match_record_not_active": "Same person: staff correct the shop record first. If not: ",
+                 "match_linked_record_gone": "Same person: forward to Claude, the old link goes first. If not: "}
+        ref, member_ref = mm_case(1)["case_ref"], mm_case(1)["member_ref"]
+        for code, result in zip(why, self.run_cases([mm_event(cases=[mm_case(1, code=code)]) for code in why])):
+            with self.subTest(code=code):
+                self.assertTrue(result["ok"], result)
+                j = result["out"][0]["json"]
+                self.assertEqual((j["valid"], j["severity"], j["key"]), (True, "WARN", "missed_match_new:" + ref))
+                self.assertEqual((j["report"]["title"], j["report"]["headline"]),
+                                 ("Member sync: maybe the same person, not linked",
+                                  "An online customer and an AutoCount member may be the same person. The sync did not link them."))
+                (row,) = j["report"]["sections"][0]["rows"]
+                self.assertEqual((row["cells"], row["tag"]), ([
+                    "Member *******001, online ***001", "TO DO",
+                    why[code] + ". Online 3 Dec 2026, shop 5 Dec 2026, names partly match: yes",
+                    first.get(code, "LINK %s %s or " % (ref, member_ref)) + "NOT SAME " + ref], code))
+                self.assertIs(result["sub"]["checked"]["valid"], True, result["sub"])
+                self.assertEqual((result["sub"]["subject"], result["sub"]["render_code"]), ("[ Member Sync ] Maybe the Same Person, Not Linked", ""))
+                html, text = mail_parts(result["sub"]["raw"])
+                for part in (why[code], "NOT SAME " + ref):
+                    self.assertIn(part, html)
+                    self.assertIn(part, text)
+
+    def test_questions_beside_older_cases_ten_of_them_and_on_monday(self):  # row 82
+        codes = member_match.QUESTION_CODES
+        ask = mm_case(2, code="match_near_mobile", names_match=False)
+        wide = [{**mm_case(n, code=code), "signed_up_day": "2026-12-30", "member_created_day": "2026-12-30", "member_no_masked": "*" * 17 + "%03d" % n}
+                for n, code in enumerate(codes, start=1)]
+        mixed, monday, *tens = self.run_cases([mm_event(cases=[mm_case(1), ask, mm_case(3, code="memberno_one_slip_away")]), mm_event("monday", [mm_case(1), ask]),
+                                               mm_event(cases=wide[:10], more=990), mm_event(cases=wide[2:], more=990)])
+        for result in (mixed, monday, *tens):
+            self.assertIs(result["sub"]["checked"]["valid"], True, result["sub"])
+            self.assertEqual(result["sub"]["render_code"], "")
+        report = mixed["out"][0]["json"]["report"]
+        self.assertEqual((report["title"], report["headline"]), (
+            "Member sync: maybe the same person, not linked",
+            "3 pairs of an online customer and an AutoCount member may be the same person. The sync did not link them."))
+        cells = [row["cells"] for row in report["sections"][0]["rows"]]
+        (alone,) = self.run_cases([mm_event(cases=[mm_case(1)])])
+        self.assertEqual(cells[0], alone["out"][0]["json"]["report"]["sections"][0]["rows"][0]["cells"])  # an older case reads as before
+        self.assertIn("names partly match: no", cells[1][2])
+        self.assertTrue(cells[2][3].startswith("Same person: correct the number"))
+        report = monday["out"][0]["json"]["report"]
+        self.assertEqual((report["title"], report["headline"]), (
+            "Member sync: missed matches still open (Monday reminder)",
+            "2 open: online customers and AutoCount members that may be the same person wait for your decision."))
+
+    def test_the_last_line_asks_for_a_link_only_when_a_row_offers_one(self):  # row 98
+        blocked = [mm_case(1, code="match_record_not_active"), mm_case(2, code="match_linked_record_gone")]
+        near = mm_case(3, code="memberno_one_slip_away")
+        link = "Reply LINK (same person) or NOT SAME for each pair, with its codes, or forward this email to Claude."
+        none = "Do what each row says first, or reply NOT SAME with its code, or forward this email to Claude."
+        for cases, wanted in ((blocked, none), (blocked[:1], none), (blocked[1:], none), ([*blocked, near], none), ([*blocked, mm_case(4)], link),
+                              ([*blocked, mm_case(4, code="match_other_mobile")], link), ([mm_case(4, code="memberno_conflict")], link)):
+            for kind in ("new", "monday"):
+                with self.subTest(codes=[c["code"] for c in cases], kind=kind):
+                    (result,) = self.run_cases([mm_event(kind, cases)])
+                    j = result["out"][0]["json"]
+                    self.assertEqual((j["report"]["next"], j["lines"][-1]), (wanted, "Next: " + wanted))
+                    self.assertIs(result["sub"]["checked"]["valid"], True, result["sub"])
+
+    def test_a_member_number_with_nothing_to_show_is_all_stars(self):
+        (result,) = self.run_cases([mm_event(cases=[dict(mm_case(1, code="match_other_mobile"), member_no_masked="***")])])
+        self.assertIs(result["sub"]["checked"]["valid"], True, result["sub"])
+        self.assertEqual(result["out"][0]["json"]["report"]["sections"][0]["rows"][0]["cells"][0], "Member ***, online ***001")
+
     def test_the_runbook_section_the_email_names_exists(self):
         runbook = RUNBOOK.read_text(encoding="utf-8")
         for heading in ("### Missed matches", "### Linking a skipped pair"):
@@ -485,6 +568,11 @@ class MissedMatchEmailTests(unittest.TestCase):
                      dict(one, case_ref="gid://shopify/Customer/700001"), dict(one, member_ref=one["case_ref"]),
                      dict(one, member_no_masked="65" + "8000" + "0001"), dict(one, customer_masked="700001"),
                      dict(one, code="memberno_and_created_time_match"), dict(one, names_match="yes"),
+                     dict(one, code="match_something_else"), dict(one, code="side_already_linked"), dict(one, code="toString"),
+                     dict(one, code="match_other_mobile", member_no_masked="65" + "8000" + "0001"),
+                     dict(one, member_no_masked="*******0 W"), dict(one, member_no_masked="***01"), dict(one, member_no_masked="**001"),
+                     dict(one, member_no_masked="*" * 18 + "001"),
+                     dict(one, code="match_other_mobile", customer_masked="65" + "8000" + "0001"),
                      dict(one, signed_up_day="3 Dec"), dict(one, found_day=None), dict(one, member_created_day="2026-13-01")]
         cases = [{**base, "cases": [c]} for c in bad_cases] + [
             {**base, "cases": []}, {**base, "cases": [one, one]}, {**base, "cases": [mm_case(n) for n in range(11)]},
