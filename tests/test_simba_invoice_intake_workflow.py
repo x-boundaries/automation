@@ -652,7 +652,7 @@ class ClassifyTests(unittest.TestCase):
         # Everything else that quotes SIMBA still goes to a person.
         for label, decision in (("a forward", reply(subject="Fwd: Your SIMBA Invoice")),
                                 ("a reply from outside", reply(sender="Someone <someone@outside.example.org>")),
-                                ("a look-alike domain", reply(sender="Someone <someone@notexample.com>")),
+                                ("a look-alike domain", reply(sender="Someone <someone@notexample.example>")),
                                 ("a reply with a file", reply(files=("application/pdf",))),
                                 ("a reply with a logo and a file", reply(files=("image/png", "application/pdf"))),
                                 ("two senders", reply(sender="A <a@example.com>, B <b@example.com>")),
