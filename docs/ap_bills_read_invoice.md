@@ -94,7 +94,7 @@ Only in `problem_details` (a note for the person; it does not ask the stronger m
 
 What the checks cannot see, so a person still compares the form with the invoice:
 
-- A wrong description, colour, size or supplier name.
+- A wrong supplier name, description, colour, size or unit, or a wrong name for a charge.
 - A wrong number that stands elsewhere in the PDF and still adds up.
 - Day and month swapped: `5/10/2026` fits 5 October and 10 May.
 - The document type: a credit note read as an invoice, with its minus signs lost.
