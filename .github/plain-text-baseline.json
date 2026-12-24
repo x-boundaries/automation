@@ -857,12 +857,6 @@
     {
       "file": "README.md",
       "rule": "github-link",
-      "fingerprint": "03408816336bb87180a1f61d6c276a8766cbe88100926ff8e268336ece2fb8d3",
-      "count": 1
-    },
-    {
-      "file": "README.md",
-      "rule": "github-link",
       "fingerprint": "1b04463de1284984c549a0e02f0a589fbbfa6a12f73d8090f926885f12bdd651",
       "count": 5
     },
@@ -875,19 +869,7 @@
     {
       "file": "README.md",
       "rule": "github-link",
-      "fingerprint": "949f7b5cac5b93ab97faf64c4631eb8b5f6d26b2b46154c529f854ac88a68596",
-      "count": 1
-    },
-    {
-      "file": "README.md",
-      "rule": "github-link",
       "fingerprint": "b2b588ed019258f4cd5ce872bfea9601dcf7a5c1e32aabb10f6dbfa483a4c1cd",
-      "count": 1
-    },
-    {
-      "file": "README.md",
-      "rule": "github-link",
-      "fingerprint": "c545c6a6ca93096aea13f1d986ddec0914a31a21b69022403d7cd362e07ae4de",
       "count": 1
     },
     {
@@ -900,7 +882,7 @@
       "file": "README.md",
       "rule": "github-link",
       "fingerprint": "cddf0dda7502c2cd02eb0f44d077b520fee5205cc5d50dbec087973cebadfa8b",
-      "count": 2
+      "count": 1
     },
     {
       "file": "README.md",
@@ -917,12 +899,6 @@
     {
       "file": "README.md",
       "rule": "number-reference",
-      "fingerprint": "061f1fe5e39a9ba6265bca4cf39a5e6e459c303272ce0c88fb828b32be4ac72f",
-      "count": 1
-    },
-    {
-      "file": "README.md",
-      "rule": "number-reference",
       "fingerprint": "0c18a3a3e5f8178716c6a248465b0b5eb42e4cf95f432541378589e87a738750",
       "count": 1
     },
@@ -930,7 +906,7 @@
       "file": "README.md",
       "rule": "number-reference",
       "fingerprint": "1ef0687e0908e6a05b10708befe92c9ea264234afee02c0fa7e4184767075f58",
-      "count": 10
+      "count": 8
     },
     {
       "file": "README.md",
@@ -984,7 +960,7 @@
       "file": "README.md",
       "rule": "number-reference",
       "fingerprint": "9f110f760741f6aa9f32e27f3ad38bd5d8dee5a6dc49be72490166dddb7ff478",
-      "count": 4
+      "count": 3
     },
     {
       "file": "README.md",

@@ -2,7 +2,7 @@
 
 Export: [`n8n-workflows/town_council_notice_intake.workflow.json`](../n8n-workflows/town_council_notice_intake.workflow.json), live name `Town Council Notices - Email To Drive`.
 
-This repository copy is inactive and holds no login or private value. n8n has an inactive import with its settings filled in; it still needs the Gmail credential and this newer version. Each live step below needs the owner's own OK.
+**Status (24 Dec 2026):** built, off. This repository copy is inactive and holds no login or private value. The n8n copy was updated to this version on 24 Dec 2026 and is switched off. It has its logins and most settings, but not the parent folder and year path, and it refuses to run until they are filled. A trial with test copies passed the same day, before the year folders were added. Each live step below needs the owner's own OK.
 
 ## What it does
 

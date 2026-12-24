@@ -2,7 +2,7 @@
 
 Tracking: #244 (child of #117). Exports: [`n8n-workflows/simba_invoice_intake.workflow.json`](../n8n-workflows/simba_invoice_intake.workflow.json) (live name `SIMBA Invoices - Email To Drive`) and its error workflow [`n8n-workflows/simba_invoice_intake_error_alert.workflow.json`](../n8n-workflows/simba_invoice_intake_error_alert.workflow.json) (live name `SIMBA Invoices - Error Alert`).
 
-These repository copies are inactive and hold no login or private value. n8n holds an older, inactive import of this design (with Telegram alerts); the live steps replace it. Import, credential binding, folder, account and alert setup, and activation each need the owner's separate approval ([Live steps](#live-steps-replace-the-old-simba-pair-s9-s10)).
+These repository copies are inactive and hold no login or private value. **Status (24 Dec 2026):** built, off. n8n has this version, switched off, since 24 Dec 2026; a trial with test copies passed that day, before the year folders were added. It refuses to run until the parent folder and year path are filled. The older pair (with Telegram alerts) is still in n8n, off; the live steps remove it. Import, credential binding, folder, account and alert setup, and activation each need the owner's separate approval ([Live steps](#live-steps-replace-the-old-simba-pair-s9-s10)).
 
 ## What it does
 
