@@ -377,6 +377,7 @@ def empty_record():
 
     counted is what the ledger said at the close, of every item on its consignment days. For an item that left
     with no vendor told it is what the files have listed so far, so only units found later are listed again.
+    reported keeps an item at 0 when all the units a vendor was told have cancelled out: it was still told.
     left_items_counted: False in a record of the code before that (see with_left_items).
     """
     return {"counted": {}, "reported": {}, "own_stock": {}, "vendors": {}, "left_items_counted": True}
@@ -466,7 +467,9 @@ def build_month(cfg, month, units, own, scope, prior, header, closed):
     for m in set(counted) | set(reported):
         for code in set(counted.get(m, ())) | set(reported.get(m, ())):
             if scope.vendor(code) is not None:
-                told = reported.setdefault(m, {})[code] = counted.get(m, {}).get(code, (ZERO, ZERO))
+                told = counted.get(m, {}).get(code, (ZERO, ZERO))
+                if any(told) or code in reported.get(m, ()):  # Net nothing from the start: never told.
+                    reported.setdefault(m, {})[code] = told
                 if any(told):  # Also when the months cancel out and the item has no row of its own.
                     last_vendor.setdefault(code, scope.vendor(code))
 
@@ -696,13 +699,13 @@ class ClosedMonthStore:
                 # Drive only ever gets a month after its record, so the record was lost.
                 raise RecordError("a published month has no record")
 
-        def text(part):
-            # An item with no units in a month is left out: nothing was told about it.
-            return {m: {code: [str(s), str(i)] for code, (s, i) in sorted(v.items()) if s or i}
+        def text(part, zeros=False):
+            # An item with no units in a month is left out, but not from reported: there 0 means it was told.
+            return {m: {code: [str(s), str(i)] for code, (s, i) in sorted(v.items()) if zeros or s or i}
                     for m, v in sorted(part.items())}
 
         body = dict(header, schema=RECORD_SCHEMA, schema_version=SCHEMA_VERSION, month=month, files=files,
-                    counted=text(record["counted"]), reported=text(record["reported"]),
+                    counted=text(record["counted"]), reported=text(record["reported"], zeros=True),
                     own_stock=text(record["own_stock"]), vendors=record["vendors"],
                     left_items_counted=record["left_items_counted"])
         self._publish([(self._archive / name, data) for name, data in entries], self._tag)

@@ -234,7 +234,7 @@ So an unknown customer's sale counts as `wholesale`, not `other`.
 
 - **Sold and issued are two different things.** Always show them apart. A vendor's own report shows one combined quantity and does not mention stock issues.
 - **Always say how many units are on the to-fix list.** They are in no vendor's total, so a vendor's figure can be too low until AutoCount is fixed.
-- **A closed month never changes.** Documents keyed, changed or removed later are in a later month as late units, however old their own month is. To get one month's full figure, add `sold` and `issued` (never the late columns), in this order:
+- **A closed month never changes.** Documents keyed, changed or removed later are in a later month as late units, however old their own month is. To get one month's full figure, add `sold` and `issued` (never the late columns), in the order below. Between two closes, `consignment_mtd.json.gz` counts as a later file and as the **newest** one in every step (an item taken off by mistake and put back since the last close has its units only there), and the figure can still change until the running month closes:
   - that month's `rows`;
   - the `late` rows for that month in every later file **that name a vendor**;
   - from the **newest** file only, what is still on `to_fix` for that month: its `late` rows with no vendor, or its `to_fix` rows if that month is the newest file. Units on the to-fix list are repeated as `late` rows in every later file, so adding those from each file counts them again each time. Leave out items with the reason `not_consignment` and no `reported_vendor`;
