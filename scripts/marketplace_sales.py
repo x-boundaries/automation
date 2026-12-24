@@ -96,7 +96,7 @@ ONLY_SHOPEE = "not in SiteGiant: taken off net sales"
 NOT_PROVEN = "not proven for which goods: still in net sales"
 GAVE_BACK = "taken back and given back by Shopee: the sale stands"
 NOT_TAKEN = "on SiteGiant's list, but Shopee took nothing back: taken off net sales"
-KEPT_AT_MOST = 1000  # cents. Shopee takes back the sale less its fees, plus something for the parcel: 2.82 to 4.98 on 17 real returns
+KEPT_AT_MOST = 1000  # cents. Shopee takes back the sale less its fees, plus something for the parcel: less than half of this on every return looked at
 ON_LIST, IN_SHOPEES_FILES = "refund only on the return list", "refund only in Shopee's own files"
 
 ENDED = ("cancelled", "lost or damaged")
