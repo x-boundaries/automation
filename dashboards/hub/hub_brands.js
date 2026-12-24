@@ -185,10 +185,10 @@
   function brandNames(v) { return Array.from(new Set(v.items.map(function (i) { return i.brand; }))).sort(); }
 
   // ---- What the page says about the figures, in plain words.
-  /* notes(view) -> { top: [lines that stand open], how: [the closed box] }. */
-  function notes(v) {
-    var top = [], how = [], market = v.parts.some(function (p) { return p.marketplace; }), other = v.parts.some(function (p) { return !p.marketplace; });
-    if (v.compare && v.partial) top.push(v.label + " runs to " + v.partial + ", so Change compares it with the same days of the month before: " + v.compare.label + ".");
+  /* notes(view, "items" when the items stand open) -> { top: [lines that stand open], how: [the closed box] }. */
+  function notes(v, tab) {
+    var top = [], how = [], change = v.compare && tab !== "items", market = v.parts.some(function (p) { return p.marketplace; }), other = v.parts.some(function (p) { return !p.marketplace; });
+    if (change && v.partial) top.push(v.label + " runs to " + v.partial + ", so Change compares it with the same days of the month before: " + v.compare.label + ".");
     if (market && !v.hasFeed) top.push("Shopee and Lazada have no sales in " + v.label + " yet.");
     if (v.offItem) top.push("Vouchers on no item, S$" + HM.formatCents(v.offItem) + ", are in the month's net sales but in no brand.");
     if (other) top.push((market ? "Fees are Shopee and Lazada fees only. " : "") + "AutoCount has no fees for " + (market ? "the other channels" : v.channelLabel) + ", so " + (market ? "they are not in Margin after fees." : "there is no Margin after fees here."));
@@ -197,7 +197,7 @@
     if (market) how.push("Shopee and Lazada: net sale = gross sale + the item's share of its order's vouchers; fees are shared over an order's items by sale value.");
     if (other) how.push("Other channels: net sale = the item's sales lines after discounts, with returns taken off, from the per-item sales file. Gross sale and voucher share are kept for Shopee and Lazada only.");
     how.push("Net margin = (net sale - cost) / net sale." + (market ? " Margin after fees = (net sale - cost + fees) / net sale." : ""));
-    if (v.compare) how.push("Change = (this month - " + v.compare.label + ") / " + v.compare.label + ". A brand that sold only then keeps its line, with 0 now.");
+    if (change) how.push("Change = (this month - " + v.compare.label + ") / " + v.compare.label + ". A brand that sold only then keeps its line, with 0 now.");
     return { top: top, how: how };
   }
 
@@ -244,7 +244,7 @@
     var span = 4 + (c ? 2 : 0) + (fees ? 2 : 0);
     return "<div>" + ui.tbar(o.title, fees ? ui.moreBtn("brands") : "") + '<div class="scroll cx' + ui.moreCls("brands") + '"><table id="' + ui.esc(o.id) + '" class="pin1" data-tkey="' + ui.esc(o.id) + '" data-ttitle="' + ui.esc(o.sheet) + '"><thead><tr>' + head + "</tr></thead><tbody>" +
       (rows.length ? rows.map(function (b) { return "<tr><td>" + ui.esc(b.brand) + "</td>" + cells(b) + "</tr>"; }).join("") + '<tr class="total"><td>All brands</td>' + cells(tot) + "</tr>"
-        : '<tr><td colspan="' + span + '" class="empty">Nothing sold on ' + ui.esc(o.where) + " this month.</td></tr>") + "</tbody></table></div></div>";
+        : '<tr><td colspan="' + span + '" class="empty">Nothing sold on ' + ui.esc(o.where) + " this month.</td></tr>") + "</tbody></table></div>" + (o.how ? ui.howBox(o.how) : "") + "</div>";
   }
   function byChannelTable(v, ui) {
     var ps = v.parts.filter(function (p) { return p.brands.length; }), t = v.together;
@@ -260,7 +260,7 @@
     return [["code", "Item", "item"]].concat(one ? [] : [["channel", "Platform", "text"]], [["units", "Units", "units"], ["gross", "Gross sale", "money", 1], ["discount", "Voucher share", "money", 1], ["net", "Net sale", "money"], ["cost", "Cost", "money", 1],
       ["margin", "Net margin", "pct", 1], ["fees", "Fee share", "money", 1], ["profitAfterFees", "Profit after fees", "money", 1], ["marginAfterFees", "Margin after fees", "pct"]]);
   }
-  function itemTable(v, sel, ui) {
+  function itemTable(v, sel, ui, how) {
     var rows = itemRows(v, sel), cols = itemColumns(v), key = sel.sort || "net", dir = sel.dir || -1, shown = sel.all ? rows : rows.slice(0, LONG), more = cols.some(function (c) { return c[3]; });
     function cell(i, c) {
       var x = c[3] ? " x" : "", val = c[0].indexOf("by:") === 0 ? i.by[c[0].slice(3)] || 0 : i[c[0]];
@@ -272,20 +272,22 @@
       '<div class="scroll cx' + ui.moreCls("items") + '"><table id="items" class="pin1" data-ttitle="Items on ' + ui.esc(v.channelLabel) + ", " + ui.esc(v.label) + '"><thead><tr>' + cols.map(function (c) {
         var on = key === c[0];
         return '<th class="sort' + (c[2] === "item" || c[2] === "text" ? "" : " n") + (c[3] ? " x" : "") + '" data-key="' + ui.esc(c[0]) + '" tabindex="0" aria-sort="' + (on ? (dir < 0 ? "descending" : "ascending") : "none") + '">' + ui.esc(c[1]) + (on ? (dir < 0 ? " \u2193" : " \u2191") : "") + "</th>";
-      }).join("") + "</tr></thead><tbody>" + (shown.map(function (i) { return "<tr>" + cols.map(function (c) { return cell(i, c); }).join("") + "</tr>"; }).join("") || '<tr><td colspan="' + cols.length + '" class="empty">No item matches.</td></tr>') + "</tbody></table></div>" +
+      }).join("") + "</tr></thead><tbody>" + (shown.map(function (i) { return "<tr>" + cols.map(function (c) { return cell(i, c); }).join("") + "</tr>"; }).join("") || '<tr><td colspan="' + cols.length + '" class="empty">No item matches.</td></tr>') + "</tbody></table></div>" + ui.howBox(how) +
       (shown.length < rows.length ? '<p class="note">The first ' + LONG + " of " + rows.length.toLocaleString("en-SG") + " items are listed. Show all, or use the filters, to see the rest.</p>" : "");
   }
-  /* html(view, { tab: "brands" or "items", query, brand, sort, dir, all }, ui) -> the whole view. */
+  /* The notes stand in the "How this is worked out" box of the first table, or the one box
+   * two tables side by side share.
+   * html(view, { tab: "brands" or "items", query, brand, sort, dir, all }, ui) -> the whole view. */
   function html(v, sel, ui) {
-    var tab = sel.tab === "items" ? "items" : "brands", n = notes(v), all = !!v.together, body;
-    if (tab === "items") body = itemTable(v, sel, ui);
-    else if (all) body = brandTable(v, v.together.brands, v.together.total, { id: "brandsAll", title: "All channels together", sheet: "Brands, " + v.label, where: "any channel", fees: v.hasFeed, feesLater: true }, ui) + byChannelTable(v, ui);
+    var tab = sel.tab === "items" ? "items" : "brands", n = notes(v, tab), all = !!v.together, body;
+    if (tab === "items") body = itemTable(v, sel, ui, n.how);
+    else if (all) body = brandTable(v, v.together.brands, v.together.total, { id: "brandsAll", title: "All channels together", sheet: "Brands, " + v.label, where: "any channel", fees: v.hasFeed, feesLater: true, how: n.how }, ui) + byChannelTable(v, ui);
     else {
-      var pair = v.parts.map(function (p) { return brandTable(v, p.brands, p.total, { id: "brands-" + p.key.toLowerCase(), title: p.label, sheet: "Brands on " + p.label + ", " + v.label, where: p.label, fees: p.marketplace }, ui); });
-      body = pair.length > 1 ? '<div class="pair">' + pair.join("") + "</div>" : pair[0];
+      var pair = v.parts.map(function (p) { return brandTable(v, p.brands, p.total, { id: "brands-" + p.key.toLowerCase(), title: p.label, sheet: "Brands on " + p.label + ", " + v.label, where: p.label, fees: p.marketplace, how: v.parts.length > 1 ? null : n.how }, ui); });
+      body = pair.length > 1 ? '<div class="pair">' + pair.join("") + "</div>" + ui.howBox(n.how) : pair[0];
     }
     return '<div class="panel-head"><div><h2>Items and brands, ' + ui.esc(v.label) + " \u00b7 " + ui.esc(v.channelLabel) + "</h2></div>" + ui.seg("data-itab", [["brands", "Brands"], ["items", "Items"]], tab, "Show") + "</div>" +
-      n.top.map(function (t) { return '<p class="facts">' + ui.esc(t) + "</p>"; }).join("") + '<div data-ipanel="' + tab + '">' + body + "</div>" + ui.howBox(n.how);
+      n.top.map(function (t) { return '<p class="facts">' + ui.esc(t) + "</p>"; }).join("") + '<div data-ipanel="' + tab + '">' + body + "</div>";
   }
 
   return { ALL: ALL, BOTH: BOTH, NO_BRAND: NO_BRAND, channels: channels, view: view, itemRows: itemRows, brandNames: brandNames, notes: notes, snapshot: snapshot, html: html };

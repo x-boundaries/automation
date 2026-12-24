@@ -97,6 +97,13 @@ class HandSums(unittest.TestCase):
         j = self.one(month="2026-11", channel="jbm")["parts"][0]
         self.assertEqual((j["brands"], j["total"]["prev"]), ([], 0), "the JBM sale of 21 Oct is not in the same days")
 
+    def test_the_items_list_says_nothing_of_change_and_two_tables_share_one_box(self):
+        h = self.one(fn="html", month="2026-11", channel="all", sel={"tab": "items"})
+        self.assertNotIn("Change", h, "the items list has no Change column")
+        self.assertIn("Change compares", self.one(fn="html", month="2026-11", channel="all"))
+        pair = self.one(fn="html", month="2026-10", channel="marketplace")
+        self.assertEqual((pair.count("<table"), pair.count("<details>")), (2, 1))
+
     def test_a_brand_that_sold_only_before_keeps_its_line(self):
         days = json.loads(json.dumps(self.fx["item_days"]))
         days["rows"] = [r for r in days["rows"] if r[0] != 32]      # no Shopify sale in November
