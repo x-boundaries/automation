@@ -1,6 +1,6 @@
 # Stock bills: compare supplier invoices with the order and the goods received
 
-Two n8n workflows for bills of goods we sell (issue #197, supplier invoices into AutoCount, row 24). **Built and switched
+Two n8n workflows for bills of goods we sell (part of getting supplier invoices into AutoCount). **Built and switched
 off.** They were never imported into our n8n, and nothing here has run on a real bill yet.
 
 ```text
