@@ -1376,6 +1376,24 @@ class OverseasCostTests(unittest.TestCase):
                 january = next(m for m in self.feed["cost_added"] if m["month"] == "2027-01")
                 self.assertTrue(0 <= january["all_channels"] <= 20, january)  # never more than the receipt lacked
 
+    def test_what_the_limit_cuts_is_in_the_note_of_its_month(self):
+        """98 of 100 units sell at the item list's cost, so nearly all that the receipt lacked is on the 2 units left. The
+        limit gives the sale of one its normal share, and the note names December for the rest."""
+        book = Book(item_costs={"X": Decimal("48.40")})
+        book.start = datetime(2026, 12, 10)
+        for _ in range(98):
+            book.sale("X", 1)
+            book.movements[-1] = book.movements[-1]._replace(cost=Decimal("48.40"))
+        book.overseas("X", 100, "50")
+        book.movements[-1] = book.movements[-1]._replace(day=datetime(2026, 12, 9))
+        book.sale("X", 1)
+        self.night(book)
+        december = next(m for m in self.feed["cost_added"] if m["month"] == "2026-12")
+        self.assertLessEqual(december["all_channels"], 2)
+        self.assertGreater(december["points_at_most"], 0.05)
+        self.assertRegex(self.feed["cost_note"], r" In December 2026, S\$\d+\.\d\d of cost could not be followed to a receipt, "
+                                                 r"so its margin could be off by up to \d+\.\d\d points\.$")
+
     def test_a_damaged_file_of_an_open_month_is_read_again_and_of_a_kept_month_stops_the_night(self):
         book, wanted = self.ledger()
         self.night(book)
