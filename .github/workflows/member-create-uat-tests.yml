@@ -199,6 +199,7 @@ on:
       # The courier statements job (#342 S2) reads the status file the courier downloader's daily run
       # writes: its tests pin the checker's copy of that contract (codes, exits, keys) to the downloader
       # and to the shared fixture, and run the real daily run against a fake portal.
+      - "courier-statement-downloader/courier_statement_downloader/drive_copy.py"
       - "courier-statement-downloader/courier_statement_downloader/errors.py"
       - "courier-statement-downloader/courier_statement_downloader/files.py"
       - "courier-statement-downloader/courier_statement_downloader/run.py"

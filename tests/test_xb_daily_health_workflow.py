@@ -25,9 +25,10 @@ sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "tests"))
 
 import xb_daily_health as health  # noqa: E402
-from test_xb_daily_health import (MISSING, POSTER_REASON_STATUS, courier_judge, courier_status,  # noqa: E402
-                                  healthy_obs, poster_failed, poster_judge, poster_status, proof_raw, proof_status,
-                                  quiet_judge, record, removals_judge, removals_on, removals_status, settings, unread)
+from test_xb_daily_health import (MISSING, POSTER_REASON_STATUS, courier_copy_status, courier_judge,  # noqa: E402
+                                  courier_status, healthy_obs, poster_failed, poster_judge, poster_status,
+                                  proof_raw, proof_status, quiet_judge, record, removals_judge, removals_on,
+                                  removals_status, settings, unread)
 
 WORKFLOW = ROOT / "n8n-workflows" / "xb_daily_health.workflow.json"
 SENDER = ROOT / "n8n-workflows" / "ops_alert_email.workflow.json"
@@ -2063,6 +2064,7 @@ COURIER_REASON_STATUS = {
     "last_run_old": courier_status(finished_at="2026-11-18T05:29:00+08:00"),
     "sign_in_needed": courier_status(code="LL_SIGN_IN_NEEDED", action="latched", exit=20),
     "months_missed": courier_status(missed_months=2),
+    "copy_failed": courier_copy_status(1, code="LL_COPY_FAILED", action="download", exit=30),
 }
 COURIER_FAIL_STATUS = courier_status(code="LL_LAYOUT_DRIFT", action="download", exit=30, last_filed_month="2026-09")
 COURIER_FAIL_RECORDS = {d: record(d, {"courier_statements": "FAIL"}) for d in ("2026-11-17", "2026-11-18")}
@@ -2165,6 +2167,9 @@ class CourierStatementsEmailTests(unittest.TestCase):
         plan = judge_plan(courier_judge(COURIER_REASON_STATUS["months_missed"]))
         self.assertEqual(problem_lines(plan), ["- Courier statements | WARN | 19 Nov | 2 older statement month(s) are "
                                                "no longer listed and were not filed"])
+        plan = judge_plan(courier_judge(COURIER_REASON_STATUS["copy_failed"]))
+        self.assertEqual(problem_lines(plan), ["- Courier statements | WARN | 19 Nov | A filed statement is not in the "
+                                               "shared drive folder yet (each daily run tries again)"])
         # A normal morning: no row, and an OK weekday sends nothing.
         plan = judge_plan(courier_judge())
         self.assertIs(plan["send"], False)

@@ -91,6 +91,44 @@ class RefusedRequestTests(unittest.TestCase):
         for value in ("canary-", "77001234", "person", "abcdef0123456789"):
             self.assertNotIn(value, stored)
 
+    def kept(self, method: str, url: str) -> dict:
+        self.run_on([(method, url, False)])
+        (request,) = self.store.last_guard_stop()["requests"]
+        return request
+
+    def test_digits_in_the_host_name_are_masked(self) -> None:
+        self.assertEqual(self.kept("POST", "https://shop-4071.eu2.example.com/v3/ping")["host"],
+                         "shop-{n}.eu{n}.example.com")
+
+    def test_a_path_part_that_is_not_a_plain_word_is_masked(self) -> None:
+        self.assertEqual(self.kept("POST", "https://api.example.com/v3/widget/index.php/ORD-88/jtan-7/kX9b/")["path"],
+                         "/v{n}/widget/index.php/{x}/{x}/{x}/")
+        self.assertEqual(self.kept("POST", "https://api.example.com/123/checkEligibility")["path"],
+                         "/{n}/checkEligibility")
+
+    def test_a_bare_query_word_is_masked(self) -> None:
+        self.assertEqual(self.kept("POST", UNKNOWN_WRITE + "?johntan&city=x&_m=check_trial&jane=")["query"],
+                         "{k}&city={v}&_m=check_trial&{k}")
+
+    def test_an_unknown_method_is_masked(self) -> None:
+        self.assertEqual(self.kept("JOHNTAN", UNKNOWN_WRITE)["method"], "{m}")
+        for method in ("PUT", "PATCH", "DELETE"):
+            self.assertEqual(self.kept(method, UNKNOWN_WRITE)["method"], method)
+
+    def test_two_stops_stay_apart_and_the_newest_is_shown(self) -> None:
+        self.run_on([("POST", "https://api.example.com/first/ping", False)], date(2026, 12, 21))
+        self.run_on([("POST", "https://api.example.com/second/ping", False)] * 2, date(2026, 12, 22))
+        stop = self.store.last_guard_stop()
+        self.assertEqual((stop["day"], [(r["path"], r["count"]) for r in stop["requests"]]),
+                         ("2026-12-22", [("/second/ping", 2)]))
+
+    def test_a_repeat_after_the_cap_is_still_counted(self) -> None:
+        flood = [("POST", f"https://api.example.com/{a}/ping", False) for a in "abcdefghijklmnopqrstuvwxy"]
+        self.run_on(flood + [flood[0], flood[19], flood[19], flood[24]])
+        requests = self.store.last_guard_stop()["requests"]
+        self.assertEqual([(r["path"], r["count"]) for r in requests],
+                         [(f"/{a}/ping", {"a": 2, "t": 3}.get(a, 1)) for a in "abcdefghijklmnopqrst"])
+
     def test_a_good_run_keeps_no_refusal_and_the_last_stop_stays_readable(self) -> None:
         refused_read = [("GET", "https://tracker.example.net/t.js", False)]  # never stops a run
         self.assertEqual(self.run_on(refused_read, date(2026, 12, 22))["code"], "LL_OK")

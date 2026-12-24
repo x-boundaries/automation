@@ -338,7 +338,7 @@ class CliSessionInfoTests(unittest.TestCase):
             self.assertEqual(status, 0)
             self.assertEqual(printed["profile"], "missing")
             self.assertEqual(set(printed), {"command", "profile", "acl", "last_sign_in", "last_alive", "latch",
-                                            "last_guard_stop", "next_action", "numbers", "code", "message", "exit_status"})
+                                            "last_guard_stop", "shared_drive", "next_action", "numbers", "code", "message", "exit_status"})
             self.assertIsNone(printed["numbers"])
             self.assertNotIn(str(root), out.getvalue())
 

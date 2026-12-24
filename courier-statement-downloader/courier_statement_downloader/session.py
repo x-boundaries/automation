@@ -28,6 +28,7 @@ import time
 from typing import Callable, Protocol
 
 from .config import Config, folder_within
+from .drive_copy import DriveFolder
 from .errors import CODES, CourierError
 from .measure import SessionMeter
 from .portal import PlaywrightPortal
@@ -88,7 +89,7 @@ class ShownOnScreen:
     the next daily run sends the latch's one email (the console closes by
     itself, and the person may have walked away)."""
 
-    def send(self, payload: dict[str, str]) -> str:
+    def send(self, payload: dict[str, object]) -> str:
         return "shown"
 
 
@@ -170,6 +171,9 @@ class SignInConsole:
         code = check["code"]
         account = check.get("account") or {}
         masked = account.get("masked", self._config.masked_account) if isinstance(account, dict) else ""
+        if code == "LL_COPY_FAILED":
+            return (f"Signed in as {masked}. {name} is connected again. A statement is not in the shared drive yet; "
+                    "the daily run tries again.")
         if code in ("LL_OK", "LL_ALREADY_FILED", "LL_NOT_YET_AVAILABLE"):
             line = f"Signed in as {masked}. {name} is connected again."
             if check.get("action") == "download" and code == "LL_OK":
@@ -191,11 +195,22 @@ _STOP_LINES = {
 }
 
 
+def _shared_drive(config: Config, store: StatementStore) -> dict[str, object] | None:
+    if config.drive_dir is None:
+        return None
+    waiting: dict[str, str | None] = {}
+    for statement in store.uncopied(DriveFolder(config.drive_dir).key):
+        waiting[statement.month] = waiting.get(statement.month) or statement.copy_reason
+    return {"copied_months": len(set(store.filed_months()) - set(waiting)),
+            "waiting": [{"month": month, "reason": reason} for month, reason in waiting.items()]}
+
+
 def session_info(config: Config, *, today: date, profile: SessionProfile | None = None,
                  meter: SessionMeter | None = None) -> dict[str, object]:
     """The session's state from the local records and its numbers (SessionMeter):
     days, counts, codes, fixed words and the shapes of the requests that last made
-    the guard stop a run (``last_guard_stop``). Never visits the portal and never
+    the guard stop a run (``last_guard_stop``), and the months still to be copied to
+    the shared drive folder (``shared_drive``; None while no folder is set). Never visits the portal and never
     reads a cookie name or value or a token. While the bot or the sign-in window
     holds the profile, the numbers read ``"busy"``."""
 
@@ -212,6 +227,7 @@ def session_info(config: Config, *, today: date, profile: SessionProfile | None 
         "last_alive": last_alive.isoformat() if last_alive else None,
         "latch": None,
         "last_guard_stop": store.last_guard_stop(),
+        "shared_drive": _shared_drive(config, store),
         "next_action": "latched",
     }
     if latch is not None:
