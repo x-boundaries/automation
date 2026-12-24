@@ -116,8 +116,12 @@ the state file (table `refused_requests`, at most 20 different ones a run):
 category, reason, method, host, path shape, query key names, and how many
 times. Of the query values only the operation name (`_m`) is kept; the body is
 never read. What could hold a value is masked: digits in the host name (`{n}`),
-a path part that is not a plain word (`{x}`), a query word without a value
-(`{k}`) and a method outside the usual ones (`{m}`). `session-info` shows the newest such run as `last_guard_stop`.
+a path part that is not made of plain words (`{x}`), a query word without a value
+(`{k}`) and a method outside the usual ones (`{m}`). Two plain words joined by a
+colon show (`authTokens:generate`); the part after `projects` or `installations`
+is an id and never shows, and neither does a part of more than 24 characters.
+`session-info` shows the newest such run as `last_guard_stop`, with the same
+masks on a stop that an older version stored.
 Writes the portal fires by itself (for
 example usage tracking) can be listed under `quiet_writes`: they stay refused,
 but no longer stop the run. A quiet entry may use `{n}` once for a run of 1-12
