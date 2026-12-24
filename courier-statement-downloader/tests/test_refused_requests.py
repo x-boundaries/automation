@@ -117,6 +117,10 @@ class RefusedRequestTests(unittest.TestCase):
                 ("accounts:signUp", "accounts:signUp"),
                 ("accounts:signInWithIdp", "accounts:signInWithIdp"),
                 ("signUp", "signUp"),
+                ("lookAt", "lookAt"),
+                ("listOfOrders", "listOfOrders"),
+                ("logOn", "logOn"),
+                ("goTo", "goTo"),
                 ("widgets/getById", "widgets/getById")):
             with self.subTest(sent):
                 self.assertEqual(self.kept("POST", base + sent)["path"], "/v{n}/projects/{x}/" + kept)
@@ -144,7 +148,8 @@ class RefusedRequestTests(unittest.TestCase):
                      "exampleUp7", "ex4mpleIn", "EXAMPLEUp", "exampleUP", "exampleGo", "exampleLiMei",
                      "ExampleInPerson", "Example-In-Person", "example-In-Person",
                      "exampleUp@example.com", "exampleUp%40example",
-                     "exampleword:exampleQz", "signUp:signIn:signUp", "exampleOneInTwoByThree"):
+                     "exampleword:exampleQz", "signUp:signIn:signUp", "exampleOneInTwoByThree",
+                     "oneInTwoOnUp", "oneTwoThreeFourFive"):
             with self.subTest(part):
                 self.assertEqual(self.kept("POST", f"https://api.example.com/v3/{part}/ping")["path"],
                                  "/v{n}/{x}/ping")
