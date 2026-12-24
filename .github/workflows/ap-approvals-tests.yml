@@ -21,6 +21,9 @@ on:
       # The AR/AP export step that writes the account and tax code lists, checked against Refresh Lists.
       - "scripts/autocount_ap_lists.py"
       - "tests/test_autocount_ap_lists.py"
+      # The AR/AP export step that writes the orders, receipts and purchase invoices of the bill check.
+      - "scripts/autocount_purchase_documents.py"
+      - "tests/test_autocount_purchase_documents.py"
       - "n8n-workflows/consignment_invoice_check.workflow.json"
       - "tests/test_consignment_invoice_check_workflow.py"
       - "n8n-workflows/accounts_notice_email.workflow.json"
@@ -66,7 +69,7 @@ jobs:
         run: python n8n-workflows/scripts/generate_ap_approvals_code.py --check
       - name: Run AP approvals offline contracts (Node executes the committed Code nodes)
         shell: bash
-        run: python -m unittest tests.test_ap_approvals_workflows tests.test_autocount_ap_lists -v
+        run: python -m unittest tests.test_ap_approvals_workflows tests.test_autocount_ap_lists tests.test_autocount_purchase_documents -v
       - name: Whitespace check
         shell: bash
         run: git diff --check "$(git merge-base HEAD origin/main)" HEAD

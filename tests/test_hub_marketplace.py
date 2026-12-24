@@ -148,6 +148,7 @@ class HubMarketplaceTest(made_up.SalesCase):
             self.assertNotIn(number, text)
         self.assertEqual(snapshot["months"][1]["net_sales_sgd"], -100)
         self.assertIn("more than 35 days have passed", snapshot["rule"])
+        self.assertIn("the report never got its amounts, AutoCount's net sale is used once the return time is over", snapshot["rule"])
         self.assertEqual(snapshot["waiting_for"], [{"why": "not paid out yet", "orders": 1}])
 
     def test_a_file_that_does_not_add_up_is_refused(self):

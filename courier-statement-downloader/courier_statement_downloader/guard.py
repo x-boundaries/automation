@@ -39,9 +39,12 @@ and ``{month}`` as whole segments, and an optional trailing slash (a
 telemetry path such as ``/api/{n}/envelope/`` ends with one; matching stays
 exact, so ``/a/`` matches only ``/a/``). Quiet-write templates may also hold
 ``{n}`` (1-12 ASCII digits) once, inside one segment, and their host may hold
-``{n}`` once in its first label. A download path may start with exactly one
-``//`` (a file store's pre-signed file URL whose key itself starts with "/");
-it then matches only a path starting with exactly ``//`` whose rest is plain.
+``{n}`` once in its first label. Only a quiet write's literal segment may also
+hold one ``:`` between two plain texts, matched exactly (a web service's action
+name, ``authTokens:generate``): that request stays refused. A download path may
+start with exactly one ``//`` (a file store's pre-signed file URL whose key
+itself starts with "/"); it then matches only a path starting with exactly
+``//`` whose rest is plain.
 Nothing else (no regex, no wildcards).
 """
 
@@ -91,6 +94,7 @@ _SEGMENT_PATTERNS = {
     "{month}": re.compile(r"(?:\d{4}-\d{2}|\d{6})\Z"),
 }
 _LITERAL_SEGMENT = re.compile(r"[A-Za-z0-9._~-]{1,128}\Z")
+_COLON_SEGMENT = re.compile(r"[A-Za-z0-9._~-]{1,64}:[A-Za-z0-9._~-]{1,64}\Z")   # quiet writes only
 _DIGITS_SEGMENT = re.compile(r"([A-Za-z0-9._~-]{0,64})\{n\}([A-Za-z0-9._~-]{0,64})\Z")
 _HOST_LABEL = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\Z")
 # A read operation's host may start with {region}: 2-12 lower-case ASCII letters.
@@ -123,8 +127,10 @@ class PathTemplate:
     segments: tuple[str, ...]
 
     @classmethod
-    def parse(cls, text: object, *, digits: bool = False, leading_empty: bool = False) -> "PathTemplate":
+    def parse(cls, text: object, *, digits: bool = False, colon: bool = False,
+              leading_empty: bool = False) -> "PathTemplate":
         """digits: the template is a quiet write's and may hold ``{n}`` once.
+        colon: the template is a quiet write's and a literal segment may hold one ":".
         leading_empty: the template is a download path's and may start with
         exactly one "//" (a file store key that itself starts with "/"); the
         rest is read as any other template."""
@@ -149,6 +155,8 @@ class PathTemplate:
             if part in (".", ".."):
                 raise TemplateError("path template segment is not a plain literal or placeholder")
             if _LITERAL_SEGMENT.match(part) or _DIGITS_SEGMENT.match(part):
+                continue
+            if colon and _COLON_SEGMENT.match(part):
                 continue
             raise TemplateError("path template segment is not a plain literal or placeholder")
         return cls(text, tuple(parts))
@@ -438,6 +446,9 @@ class ReadOnlyGuard:
                     or has_forbidden_token(rule.path.text, *rule.operations)
                     or any(host_matches(rule.host, h) for h in CAPTCHA_HOSTS)):
                 raise ValueError("a read operation needs name=value pins, no forbidden action, no bot-check host")
+        if any(":" in t.text for t in (*self._navigation_paths, *self._login_paths, *self._download_paths,
+                                       *(rule.path for rule in (*self._writes, *self._read_operations)))):
+            raise ValueError("only a quiet write's path may hold a colon")
         self.refused: list[Decision] = []
         self.violations: list[Decision] = []
         self._open: dict[str, _WriteWindow] = {}

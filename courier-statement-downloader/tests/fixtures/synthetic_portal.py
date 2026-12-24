@@ -73,7 +73,7 @@ class Scenario:
     refused_post_on_download: bool = False      # download click also fires an unknown write
     export_on_download: int = 0                 # export POSTs each download click sends first
     export_on_load: bool = False                # the statement page sends an export POST by itself
-    telemetry_patterns: bool = False            # pages fire three telemetry beacons (fake shapes)
+    telemetry_patterns: bool = False            # pages fire the TELEMETRY_PATHS beacons (fake shapes)
     order_to_refresh_path: bool = False         # the page posts an order body to the renewal path
     refresh_redirect_to_orders: bool = False    # the renewal POST is answered 307 to an order path
     year_picker: str = ""                       # "select" or "combobox": rows show the month name only
@@ -96,7 +96,8 @@ class Scenario:
 _MONTH_LABELS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 _MONTH_NAMES = ["JANUARY", "FEBRUARY", "MARCH", "APRIL", "MAY", "JUNE", "JULY", "AUGUST", "SEPTEMBER",
                 "OCTOBER", "NOVEMBER", "DECEMBER"]
-TELEMETRY_PATHS = ("/api/v2/collect", "/cdn-cgi/rum", "/api/4501/envelope/")
+TOKEN_PATH = "/v1/projects/example-app/installations/cFakeInstall-Id_abcde/authTokens:generate"   # a made-up id
+TELEMETRY_PATHS = ("/api/v2/collect", "/cdn-cgi/rum", "/api/4501/envelope/", TOKEN_PATH)
 FAKE_ACCOUNT = "00000999"
 
 

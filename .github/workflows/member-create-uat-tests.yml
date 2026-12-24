@@ -107,6 +107,9 @@ on:
       # Its account and tax code lists for AP approvals (#197) and their offline test (Windows suite).
       - "scripts/autocount_ap_lists.py"
       - "tests/test_autocount_ap_lists.py"
+      # Its purchase documents file for the bill check (#197) and its offline test (Windows suite).
+      - "scripts/autocount_purchase_documents.py"
+      - "tests/test_autocount_purchase_documents.py"
       - "tests/fixtures/arap_dashboard_feed.fake.fixture"
       - "scripts/install_autocount_arap_aging_task.ps1"
       - "config/autocount_arap_aging.example.json"

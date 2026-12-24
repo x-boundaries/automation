@@ -195,10 +195,10 @@ class _Reader:
             raise self.fail(where + " must be a short list")
         return tuple(self.host(v, where) for v in value)
 
-    def template(self, value: Any, where: str, *, digits: bool = False, leading_empty: bool = False) -> PathTemplate:
+    def template(self, value: Any, where: str, *, quiet: bool = False, leading_empty: bool = False) -> PathTemplate:
         self.text(value, where, 256)
         try:
-            return PathTemplate.parse(value, digits=digits, leading_empty=leading_empty)
+            return PathTemplate.parse(value, digits=quiet, colon=quiet, leading_empty=leading_empty)
         except TemplateError as exc:
             raise self.fail(where + " is not a plain path template") from exc
 
@@ -242,7 +242,7 @@ class _Reader:
                 raise self.fail(where + " renewal entry must pin " + REFRESH_OPERATION + " and nothing else")
             rules.append(WriteRule(entry["purpose"], entry["method"],
                                    self.host(entry["host"], where, allow_digits=quiet),
-                                   self.template(entry["path"], where, digits=quiet), operations))
+                                   self.template(entry["path"], where, quiet=quiet), operations))
         if sum(1 for rule in rules if rule.purpose == REFRESH_PURPOSE) > 1:
             raise self.fail(where + " holds more than one renewal entry")
         return tuple(rules)
