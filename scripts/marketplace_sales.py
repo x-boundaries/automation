@@ -191,6 +191,7 @@ class Returns:
     note: str = ""
     refund_not_listed: bool = False
     own_files: str = ""  # see Compared
+    closed_settled: bool = False  # Shopee took money back for the closed ones too
     where: str = ON_LIST  # where `later` was found
 
 
@@ -256,7 +257,7 @@ class Comparer:
             if SECOND in not_final:
                 note = _join(note, f"{len(order.given_back)} returns beside one refund; find out in Shopee if {cash(not_final[SECOND])} was refunded too")
             left = net - sum(cents for what, cents in not_final.items() if NOT_FINAL[what] == "still in")
-            if order.closed and left > ROUNDING and not settled and returns.own_files != ONLY_SHOPEE:
+            if order.closed and left > ROUNDING and not settled and not returns.closed_settled:
                 not_final[CLOSED_RETURN] = left
                 note = _join(note, f"a return is closed on the list; Shopee can have taken back up to {cash(left)} for it all the same")
             note = _join(note, named, commission, returns.note)
@@ -520,15 +521,19 @@ class Comparer:
         lines = [(what, cents) for what, cents in order.after_payout if what in sf.OF_THE_SALE]
         taken = _taken_back(order)
         known = not any(what == sf.UNKNOWN for what, _ in lines)
+        deductions = sum(cents < 0 for _, cents in lines)
+        accepted = max(0, len(order.given_back) - bool(order.refund))  # one of them is the refund in the report
         if returns.problem:  # the list has returns that nobody can value. Shopee's files can, when they show all of them
-            if not known or taken <= 0 or len(lines) + bool(order.refund) < len(order.given_back):
+            if not known or taken <= 0 or deductions < accepted:
                 return
+        returns.closed_settled = known and deductions >= accepted + order.closed
+        all_there = settled or deductions >= accepted  # else the deduction for another return can still come
         if settled:
             returns.not_final.pop(SECOND, None)
         if not lines:
             returns.own_files = NOT_TAKEN if settled and returns.later else ""
             return
-        if known and not taken:
+        if known and not taken and all_there:
             returns.later, returns.lacks, returns.own_files = Fraction(0), "", GAVE_BACK
             returns.not_final.pop(ESTIMATE, None)
             return
@@ -538,10 +543,14 @@ class Comparer:
         if returns.later and known and -ROUNDING <= more <= at_most:
             returns.own_files = SAME_RETURN
             return
-        if known and more > 0 and not returns.lacks and (share := self._share_taken(order, booked, lines, taken, released)):
+        if known and more > 0 and not returns.lacks and (found := self._share_taken(order, booked, lines, taken, released)):
+            share, certain = found
             returns.later, returns.problem = max(returns.later, share * order.net_sale), ""
             returns.own_files, returns.where = ONLY_SHOPEE, IN_SHOPEES_FILES
-            returns.not_final.pop(SECOND, None)
+            if not certain:
+                returns.not_final[ESTIMATE] = self._ex(returns.later)
+            if all_there:
+                returns.not_final.pop(SECOND, None)
             if UNDECIDED in returns.not_final:
                 left = self._ex(order.net_sale - returns.later)
                 returns.not_final[UNDECIDED] = min(returns.not_final[UNDECIDED], left)
@@ -554,25 +563,26 @@ class Comparer:
         returns.own_files = NOT_CLEAR
 
     def _share_taken(self, order, booked, lines, taken, released):
-        """The part of the sale that Shopee took back, or None when it had paid nothing out.
+        """(the part of the sale that Shopee took back, whether that is certain), or None when it had paid nothing out.
 
         For a part quantity Shopee takes back the same part of what it had paid out, to the cent. Otherwise it takes the
         sale less its fees, and something for the parcel. That is told apart only when the rest is the price of some of
-        the goods in one way. If not, the money itself is the part.
+        the goods in one way. If not, the money itself is about the part.
         """
         paid = {what: released if what == sf.PART_REFUND else order.net_sale - order.fees for what, _ in lines}
         if min(paid.values()) <= 0:
             return None
         if any(cents > 0 for _, cents in lines):  # Shopee gave some of it back
-            return min(Fraction(1), Fraction(taken) / max(paid.values()))
+            return min(Fraction(1), Fraction(taken) / max(paid.values())), False
         shares = {Fraction(1)}
         if not order.refund:  # else nobody knows which goods were left
             shares.update(share for choice in list(self._sold_lines(order, booked)) or [booked.of("IV")] for share in _unit_shares(choice))
-        found = Fraction(0)
+        found, certain = Fraction(0), True
         for what, cents in lines:
             fits = [share for share in shares if -1 <= -cents - share * paid[what] <= KEPT_AT_MOST] if what == sf.REFUND else ()
             found += fits[0] if len(fits) == 1 else Fraction(-cents) / paid[what]
-        return min(Fraction(1), found)
+            certain = certain and (what == sf.PART_REFUND or len(fits) == 1 and not order.refund)
+        return min(Fraction(1), found), certain
 
     def _part_return(self, order, estimate):
         """Our refund for a part return after the payout: the part of what the buyer paid that went back, of the whole sale."""
@@ -885,7 +895,7 @@ class MonthlySales:
         self.not_listed = self._refunds_not_listed()
         self.figures = {(m, p): self._figure(m, p) for m in self.months for p in platforms}
         self._accepted, self._closed = data.accepted, data.closed
-        self._coins = {order.number: order.coins for order in data.orders.values() if order.coins is not None}
+        self._coins = {order.number: order.typed_coins for order in data.orders.values() if order.typed_coins is not None}
         self._confirm()
         self.entries = {(m, p): self._entry(m, p) for m in self.months for p in platforms}
 
@@ -1081,7 +1091,8 @@ class MonthlySales:
                 yield c, c.own_files
             if c.platform == SHOPEE and c.number in differ:
                 income, balance = differ[c.number]
-                yield c, f"Shopee's two files differ: {cash(income)} in the income file, {cash(balance)} in the balance report"
+                yield c, "Shopee's two files differ: " + (
+                    f"{cash(income)} in the income file, {cash(balance)} in the balance report" if income != balance else "the same total, but not the same lines")
 
     def _files_to_keep(self):
         """Shopee's own files as the next run needs them, with what they took back of the orders this run read."""
@@ -1162,7 +1173,7 @@ class Reported:
     One entry per month and platform. `confirmed` is the figure when it was Confirmed, and None while it is
     Provisional. `days` has [now, confirmed] for each day. An order that is not in SiteGiant's report, or no longer,
     has no `net`. `count` and `open` count these orders. `returns` is how many returns of the order were given back.
-    `coins` has the Shopee coins of every order that any run was given, in cents with GST: without them a part return
+    `coins` has the Shopee coins of every order that a person typed for any run, in cents with GST: without them a part return
     that is Confirmed would turn into an estimate again. `shopee_files` is what Shopee's own files showed so far, so that
     each run needs only the newest ones.
     """

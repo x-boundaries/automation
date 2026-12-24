@@ -573,7 +573,7 @@ class Matcher:
     def _shopee(self, order, booked):
         price = sum(l.cents for l in order.named(ms.SHOPEE_PRICE))
         refund = -sum(l.cents for l in order.named(ms.SHOPEE_REFUND))
-        later = max(0, -sum(l.cents for l in order.named(ms.SHOPEE_LATER_REFUND)))
+        later = max(0, -sum(l.cents for l in order.named(*ms.SHOPEE_LATER_REFUNDS)))
         if not booked.of("IV"):
             return self._not_in_autocount(order.platform, order.number, booked, order.total())
         if not order.named(ms.SHOPEE_PRICE):
@@ -630,7 +630,7 @@ class Matcher:
     @staticmethod
     def _more_given_back(order):
         """Shopee can give back more than it took under the same name. That is money paid to us, not a refund."""
-        return max(0, sum(l.cents for l in order.named(ms.SHOPEE_LATER_REFUND)))
+        return max(0, sum(l.cents for l in order.named(*ms.SHOPEE_LATER_REFUNDS)))
 
     @staticmethod
     def _refund_given_back(order):
@@ -638,7 +638,7 @@ class Matcher:
 
         Not the compensation for a lost parcel: there the goods are gone, and the credit note is right.
         """
-        return any(l.cents > 0 for l in order.named(ms.SHOPEE_LATER_REFUND)) or bool(order.named(ms.SHOPEE_REFUND_PAID_BACK))
+        return any(l.cents > 0 for l in order.named(*ms.SHOPEE_LATER_REFUNDS)) or bool(order.named(ms.SHOPEE_REFUND_PAID_BACK))
 
     def _partly_credited(self, booked, missing):
         """The refund less every amount the credited items and discounts can add up to, earlier refund first. The total tells which."""
@@ -650,7 +650,7 @@ class Matcher:
 
     def _shopee_missing(self, order, booked, price, result):
         refund, later = -result.missing[REFUND], -result.missing[LATER_REFUND]
-        whole = [-sum(l.cents for l in order.named(n)) for n in (ms.SHOPEE_REFUND, ms.SHOPEE_LATER_REFUND)]
+        whole = [-sum(l.cents for l in order.named(*names)) for names in ((ms.SHOPEE_REFUND,), ms.SHOPEE_LATER_REFUNDS)]
         part = bool(booked.of("CN")) and any(0 < left < all_of_it for left, all_of_it in zip((refund, later), whole))
         on_invoice = booked.has(self.settings.platforms["Shopee"]["refund_line_code"])
         full = refund == price or part and not on_invoice and sum(whole) == price  # every unit came back
@@ -673,10 +673,10 @@ class Matcher:
             held.append("Shopee paid us compensation for this order")
         if result.reason == NO_REASON:
             held.append("the rest of the invoice does not match the statement to the cent")
-        names = [n for n, cents in ((ms.SHOPEE_REFUND, refund), (ms.SHOPEE_LATER_REFUND, later)) if cents]
+        names = [n for of_these, cents in (((ms.SHOPEE_REFUND,), refund), (ms.SHOPEE_LATER_REFUNDS, later)) if cents for n in of_these]
         return MissingReturn(
             GROUP_PART if part else GROUP_A if full else GROUP_C if refund else GROUP_LATER, held,
-            min(l.day for n in names for l in order.named(n)),
+            min(l.day for l in order.named(*names)),
             booked.units("IV") - booked.units("CN") if full else Counter(), refund + later,
             fees if full else 0)
 
@@ -711,7 +711,7 @@ class Matcher:
                 held.append("the order has a credit note for another amount")
                 result.stray_credit = True
             result.missing_return = MissingReturn(
-                GROUP_LATER, held, min(l.day for l in order.named(ms.SHOPEE_LATER_REFUND)), refund=later)
+                GROUP_LATER, held, min(l.day for l in order.named(*ms.SHOPEE_LATER_REFUNDS)), refund=later)
         return result
 
     def _fees_worked_out_again(self, order, booked, price, missing, result):
@@ -1041,6 +1041,10 @@ def _print_sales(sales, newest_returns, read_on, again):
         if waiting:
             many = "s wait for Shopee's own files past their" if len(waiting) > 1 else " waits for Shopee's own files past its"
             print(f"  {len(waiting)} order{many} return time: {', '.join(waiting)}; the amount is in not_final.csv")
+        typed = [f"..{c.number[-4:]}" for c in sales.of(month, platform) if c.order and c.order.typed_coins not in (None, c.order.coins)]
+        if typed:
+            print(f"  {len(typed)} order{' has' if len(typed) == 1 else 's have'} other Shopee coins typed in than Shopee's own file shows. "
+                  f"The file counts: {', '.join(typed)}")
         not_taken = [f"..{c.number[-4:]}" for c in sales.of(month, platform) if c.own_files == marketplace_sales.NOT_TAKEN]
         if not_taken:
             print(f"  CHECK: {len(not_taken)} return{'' if len(not_taken) == 1 else 's'} on SiteGiant's list for which Shopee's own files "

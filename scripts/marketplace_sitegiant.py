@@ -65,11 +65,12 @@ class SiteGiantOrder:
     undecided: Counter = field(default_factory=Counter)  # units of returns that can still go either way
     returns: int = 0  # how many returns those two are
     refused: bool = False  # the list also has a return that was closed, cancelled or rejected
-    closed: bool = False  # Shopee only: one of those was closed. Shopee may have taken money back for it all the same
+    closed: int = 0  # Shopee only: how many of those were closed. Shopee may have taken money back for them all the same
     listed: bool = False  # the list has any return of this order, whatever its status
     buyer_refund: int = 0  # Shopee only: what the buyer got back for the returns that were given back
     platform_voucher: int = 0  # Shopee only: Shopee's own voucher. The buyer paid that much less, and we did not
     coins: int = None  # Shopee only: the same for Shopee coins; None when they are not known
+    typed_coins: int = None  # what a person typed for them. Shopee's own file wins over it
     after_payout: tuple = ()  # Shopee only, from its own files: (what, cents) of every line after the payout. SiteGiant lacks them
     last_entry: date = None  # Lazada only: the day of its newest entry for this order
     exported: date = field(default=None, compare=False)  # the day of the report it is from, which shows nothing later. None: not known
@@ -403,7 +404,7 @@ def _units(returns, key):
         undecided[item] += n
         numbers.add(number)
     return {"given_back": tuple(given_back.values()), "undecided": undecided, "returns": len(numbers | set(given_back)),
-            "refused": key in returns[STANDS] or key in returns[CLOSED], "closed": key in returns[CLOSED],
+            "refused": key in returns[STANDS] or key in returns[CLOSED], "closed": len({number for number, *_ in returns[CLOSED].get(key, ())}),
             "listed": any(key in lines for lines in returns.values()), "buyer_refund": sum(refunds.values())}
 
 
@@ -428,7 +429,7 @@ def _shopee_order(row, returns, coins):
     return SiteGiantOrder(
         SHOPEE, number, row.day(_DAY), row.needed(_SHOPEE_STATUS), net, -sums[_REFUND], sums[_REBATE], fees, affiliate, shipping, other,
         unknown_charge=0 if sums[_ADJUSTMENT] == HANDLING_FEE else other, voucher=sums[_VOUCHER], unpaid_shipping=unpaid,
-        platform_voucher=sums[_PLATFORM_VOUCHER], coins=coins.get(number), **_units(returns, (SHOPEE, number)))
+        platform_voucher=sums[_PLATFORM_VOUCHER], coins=coins.get(number), typed_coins=coins.get(number), **_units(returns, (SHOPEE, number)))
 
 
 def _lazada_order(row, returns):
