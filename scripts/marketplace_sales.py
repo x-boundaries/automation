@@ -760,7 +760,7 @@ class MonthlySales:
         self.compared = self._compare(data, booked_orders, nothing_booked, comparer)
         self.not_listed = self._refunds_not_listed()
         self.figures = {(m, p): self._figure(m, p) for m in self.months for p in platforms}
-        self._accepted = data.accepted
+        self._accepted, self._closed = data.accepted, data.closed
         self._coins = {order.number: order.coins for order in data.orders.values() if order.coins is not None}
         self._confirm()
         self.entries = {(m, p): self._entry(m, p) for m in self.months for p in platforms}
@@ -942,13 +942,20 @@ class MonthlySales:
         """{(month, platform): (open orders, {reason: orders}, whether a new run can settle any)} of the months before the
         ones this run reads.
 
-        No later run reads such a month by itself, so nothing would settle its orders. A closed return stays open in a new
-        run too: no export shows what Shopee took back for it.
+        No later run reads such a month by itself, so nothing would settle its orders.
         """
         return {(month, platform): (entry["open"], _reasons(o["why"] for o in entry["orders"].values()),
-                                    any(o["why"] not in ("", CLOSED_RETURN) for o in entry["orders"].values()))
+                                    any(self._new_run_helps(platform, number, o) for number, o in entry["orders"].items()))
                 for month, platforms in sorted(self._reported.months.items(), key=lambda pair: str(pair[0])) if month.first < self.months[0].first
                 for platform, entry in platforms.items() if entry["open"]}
+
+    def _new_run_helps(self, platform, number, reported):
+        """Whether a new run can settle an order of an earlier run. A closed return stays open in it: no export shows what
+        Shopee took back for it. But not when the list has changed since: no longer closed, or a new return beside it.
+        """
+        key = (platform, number)
+        same_list = key in self._closed and self._accepted.get(key, 0) <= reported["returns"]
+        return bool(reported["why"]) and not (reported["why"] == CLOSED_RETURN and same_list)
 
     def changed_after_confirmed(self, month, platform):
         """Orders whose net sale is no longer what it was Confirmed at."""
