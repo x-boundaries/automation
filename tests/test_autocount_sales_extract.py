@@ -1197,7 +1197,7 @@ class OverseasCostTests(unittest.TestCase):
                         for cost, more in self.lines(month).values():
                             self.assertIn(cents(cost + more), (50, 100), month)
                     # The note's amounts leave the replaced cost out.
-                    self.assertTrue(all(m["all_channels"] <= 8 for m in self.feed["cost_added"]), self.feed["cost_added"])
+                    self.assertTrue(all(0 <= m["all_channels"] <= 8 for m in self.feed["cost_added"]), self.feed["cost_added"])
 
     def test_an_impossible_cost_before_the_first_reported_month_is_not_said_every_night(self):
         book = Book()
@@ -1356,6 +1356,41 @@ class OverseasCostTests(unittest.TestCase):
                 row = next(r for r in source.rows if r["DocType"] == "POS" and r["ItemCode"] == "X1")
                 row["Cost"] += Decimal(more)
             self.assertEqual(self.night(book, 11, dearer)["cost_moved_since_final"], moved)
+
+    def test_goods_sold_before_their_receipt_was_keyed_get_no_wild_cost(self):
+        """The receipt is keyed after nine sales, with the day the goods came, and those sales keep the item list's cost."""
+        for listed in ("53", "54"):  # what is left in the book is close to nil, and below nil
+            with self.subTest(listed=listed):
+                self.start()
+                book = Book(item_costs={"X": Decimal(listed)})
+                book.start = self.JANUARY
+                for _ in range(9):
+                    book.sale("X", 1)
+                book.overseas("X", 10, "50")  # 2.00 a unit short
+                book.movements[-1] = book.movements[-1]._replace(day=datetime(2027, 1, 5))
+                sale = book.sale("X", 1)
+                self.night(book)
+                cost, more = self.lines("2027-01")[("FAKE-IV-%s" % sale, "X")]
+                self.assertEqual(cost, 48)
+                self.assertTrue(0 <= more <= 2, more)
+                january = next(m for m in self.feed["cost_added"] if m["month"] == "2027-01")
+                self.assertTrue(0 <= january["all_channels"] <= 20, january)  # never more than the receipt lacked
+
+    def test_a_damaged_file_of_an_open_month_is_read_again_and_of_a_kept_month_stops_the_night(self):
+        book, wanted = self.ledger()
+        self.night(book)
+        whole = self.path("2026-10").read_bytes()
+        for damage in (b"", bytes(200), whole[:10], whole[:100]):  # a stopped write or a power cut
+            with self.subTest(damage=damage[:4], length=len(damage)):
+                self.path("2027-01").write_bytes(damage)
+                self.night(book, 11)
+                self.assert_right("2027-01", wanted)
+                self.path("2026-10").write_bytes(damage)
+                feed = (self.archive / "sales_margin_feed.json").read_bytes()
+                result = run(self.settings, with_book(FakeSource(now=datetime(2027, 1, 12, 2, 40, tzinfo=SGT)), book))
+                self.assertEqual(result["status"], "failed")
+                self.assertEqual((self.archive / "sales_margin_feed.json").read_bytes(), feed)
+                self.path("2026-10").write_bytes(whole)
 
     def test_a_failed_stock_query_stops_the_night(self):
         """Without the stock movements every margin would quietly go back to reading too high."""

@@ -38,7 +38,9 @@ KNOWN_KINDS = SALE_KINDS + ("GR", "PI", "SA", "SI", "SR", "ST")
 
 IMPOSSIBLE_UNIT_COST = Decimal(100000)  # S$ a unit, far above anything sold here
 LARGEST_SHARE = Decimal("0.10")  # a receipt lacking more than this share of its stock cost is not of the known kind
+CENT = Decimal("0.01")
 LINE_ROUNDING = Decimal("0.02")  # S$ a receipt line: rounding of very cheap goods
+FROM_AVERAGE = ("average", "last average", "estimate", IMPOSSIBLE_COST)  # parts worked out from an average
 SAME_COST = (Decimal("0.011"), Decimal("0.0001"))  # two unit costs are the same within S$0.011, or this share
 
 
@@ -164,6 +166,7 @@ class _Follower:
         self.moved, self.sold = {}, {}  # transfer or order -> (AutoCount's cost, cost used, missing part)
         self.totals = dict.fromkeys(("receipts", "sold", "other", "in_stock", "sold_before", "made_good"), ZERO)
         self.shares = {}  # overseas item -> the largest share a receipt of it lacked
+        self.lacked = {}  # the same, from the receipts up to the movement at hand
         self.parts = self._receipt_parts(receipts)  # (doc type, line) -> missing part a unit
         self.coming = defaultdict(list)  # place -> overseas receipts still to come
         self.next_row = {}
@@ -201,10 +204,26 @@ class _Follower:
             if lacks < -LINE_ROUNDING or lacks > LARGEST_SHARE * cost + LINE_ROUNDING:
                 self._find(LEFT_OUT, rows[0], receipt.doc_no)
                 continue
-            if cost:
-                self.shares[item] = max(self.shares[item], lacks / cost)
+            self.shares[item] = max(self.shares[item], self._share(lacks, cost))
             parts[(receipt.doc_type, receipt.dtl_key)] = lacks / units
         return parts
+
+    @staticmethod
+    def _share(part, cost):
+        """The rounding of a line of a few cents can be a large share of it, so the known limit holds here too."""
+        return min(max(part / cost, ZERO), LARGEST_SHARE) if cost > 0 else ZERO
+
+    def _within_receipts(self, m, cost, part, how):
+        """A part worked out from an average must stay within what the item's receipts lacked. When goods left at another
+        cost than the average's, what is left can be close to nil or below it, and dividing by it could give any amount.
+
+        An average is sound while no more of it is missing than a receipt can lack (LARGEST_SHARE), give or take a cent a
+        unit. Otherwise, and for every estimate, the part stays between nil and the largest share that the item's receipts
+        lacked so far. Later receipts do not count: they would change the estimates of a kept month."""
+        if how != "estimate" and -CENT <= part <= LARGEST_SHARE * cost + CENT:
+            return part, how
+        limited = min(max(part, ZERO), self.lacked.get(name_key(m.item), ZERO) * max(cost, ZERO))
+        return limited, how if how == IMPOSSIBLE_COST else "estimate"
 
     def _value_only(self, m):
         """An adjustment of value alone. The next movement out shows whether AutoCount took it into the average."""
@@ -232,7 +251,7 @@ class _Follower:
             own = pair or (sale if sale and sale[0] == m.cost else None)
             if own:
                 return own[1], own[2], IMPOSSIBLE_COST
-            return (base, base_part, IMPOSSIBLE_COST) if base is not None else (listed or ZERO, ZERO, IMPOSSIBLE_COST)
+            return (base, base_part, IMPOSSIBLE_COST) if base is not None and base > 0 else (listed or ZERO, ZERO, IMPOSSIBLE_COST)
         if m.qty > 0 and (m.doc_type, m.dtl_key) in self.parts:
             return m.cost, self.parts[(m.doc_type, m.dtl_key)], "receipt"
         if m.qty > 0 and m.doc_type in ("GR", "PI"):
@@ -256,7 +275,7 @@ class _Follower:
             if later:
                 return m.cost, self.parts[(later.doc_type, later.dtl_key)], "later receipt"
         if base:
-            # Between the low and the full average: up to the full one. Else the same share of its own cost.
+            # Between the low and the full average: up to the full one. Else the same share of its own cost. walk() limits it.
             between = base < m.cost < base + base_part
             return m.cost, base + base_part - m.cost if between else base_part * m.cost / base, "estimate"
         return m.cost, ZERO, "no history"
@@ -271,6 +290,8 @@ class _Follower:
                 continue
             place, pool = self._place(m), self.pools[self._place(m)]
             cost, part, how = self._judge(m, pool)
+            if how in FROM_AVERAGE:
+                part, how = self._within_receipts(m, cost, part, how)
             if self.coming[place] and self.coming[place][-1] is m:
                 self.coming[place].pop()
             if how == IMPOSSIBLE_COST:
@@ -283,6 +304,7 @@ class _Follower:
             self.totals["sold_before"] += pool.move(m.qty, cost, part)
             if how == "receipt":
                 self.totals["receipts"] += m.qty * part
+                self.lacked[name_key(m.item)] = max(self.lacked.get(name_key(m.item), ZERO), self._share(part, cost))
             else:
                 self.totals["sold" if m.doc_type in SALE_KINDS else "other"] -= m.qty * part
             yield m, cost, part, how

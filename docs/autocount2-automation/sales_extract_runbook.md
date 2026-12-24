@@ -27,6 +27,7 @@ A failed step before 4 (the `item_brands` query excepted, see [What it reads](#w
 | --- | --- |
 | No archived file yet (from `extract.first_month` on: the first run reads them all) | Yes |
 | An archived file without the column `cost_added` (read before [overseas costs](#goods-from-overseas-suppliers)) | Yes, once |
+| A damaged archived file | As if it were whole: an open month is read again and its file written new. A kept month stops the night: set its file aside as in [Take a change in](#take-a-change-in) |
 | The current month and the previous month | Yes, always |
 | Any other month the last feed shows **Provisional** for any platform | Yes, until it is Final |
 | A month the last feed shows **Final** for every platform | No: its archived file is used as it is |
@@ -64,8 +65,9 @@ AutoCount takes some receipts from overseas suppliers into stock below the suppl
 
 1. A goods receipt or supplier invoice that moved stock and is not in SGD is an overseas receipt. What it lacks is its line amount in S$ less its cost in stock.
 2. That part is followed through all stock movements, in date order: into the average, to other locations, to sales and returns. AutoCount's own cost of each movement stays the base. Goods that never came on such a receipt keep AutoCount's cost exactly.
-3. An invoice made from a delivery order takes the order's part, in the invoice's month.
-4. The result is the column `cost_added` in the month's line file. `cost` stays AutoCount's own. Every report shows `cost` + `cost_added`.
+3. **A sale never gets more than the receipts explain.** A sale whose cost matches no average gets an estimate: never below nil, and never over the largest share that the item's receipts lacked so far. The same limit holds when an average is not sound. That happens when goods were sold before their receipt was keyed and AutoCount kept their cost: what is left can then be close to nil or below it. An average is not sound when over a tenth of it is missing, the most that a receipt may lack.
+4. An invoice made from a delivery order takes the order's part, in the invoice's month.
+5. The result is the column `cost_added` in the month's line file. `cost` stays AutoCount's own. Every report shows `cost` + `cost_added`.
 
 It ends by itself: a receipt that holds the full price lacks nothing. A kept month keeps what was added when it was read.
 
@@ -78,7 +80,7 @@ It ends by itself: a receipt that holds the full price lacks nothing. A kept mon
 | Value without a quantity | A stock adjustment changed a value only. If the next sale shows that AutoCount took it into the average, it counts as making up for the missing part first, so nothing is added twice | Check that this is what the adjustment was for |
 | A kind of movement this job does not know | It is followed at the average like the others | Tell the maintainer: add it to `KNOWN_KINDS` after a check |
 | Sale lines with a cost but no stock movement and no delivery order | Nothing is added to them | Look the documents up in AutoCount |
-| Many estimates | A sale whose cost matches no average gets an estimated part. Their share is over twice the first night's, and over 2%. Usual cause: receipts were corrected, but AutoCount has not worked out its costs again | Ask for AutoCount's cost recalculation. Until then margins can read too high, and the note says so |
+| Many estimates | The share of sales with an estimated part is over twice the first night's, and over 2%. Usual cause: receipts were corrected, but AutoCount has not worked out its costs again | Ask for AutoCount's cost recalculation. Until then margins can read too high, and the note says so |
 
 **The note beside the margins** is written by the builder: the amounts for the newest month and since the first month. It names a month when cost that could not be followed to a receipt could move that month's margin by over 0.05 points. It goes when nothing is added. A `cost_note` in the settings comes first; if both do not fit in 400 characters, only the builder's note shows and a warning says so.
 

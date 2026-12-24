@@ -72,6 +72,7 @@ import subprocess
 import sys
 import time
 import uuid
+import zlib
 from collections import Counter
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -1321,9 +1322,14 @@ class SalesExtractRun:
 
     @staticmethod
     def _has_added_cost(path):
-        """A month read before cost_added existed does not count as archived, so it is read again."""
-        with gzip.open(path, "rt", encoding="utf-8", newline="") as file:
-            return "cost_added" in next(csv.reader(file), ())
+        """A month read before cost_added existed does not count as archived, so it is read again. A damaged file does
+        count: an open month is read again anyway, and a kept one must stop the night, not be replaced quietly."""
+        try:
+            with gzip.open(path, "rt", encoding="utf-8", newline="") as file:
+                header = next(csv.reader(file), None)
+        except (OSError, EOFError, zlib.error, UnicodeDecodeError, csv.Error):
+            return True
+        return header is None or "cost_added" in header
 
     def previous_feed(self):
         path = self.archive_root / FEED_NAME

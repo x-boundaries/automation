@@ -421,6 +421,151 @@ class FollowTests(unittest.TestCase):
         self.assertEqual(result.counts["estimates"], 4)
         self.assertEqual(result.estimate_share, 1)
 
+    # A part that is worked out stays between nil and the largest share that the item's receipts lacked so far
+    def sold_before_the_receipt(self, listed, sold, received=10, item_costs=True):
+        """Goods sell at the item list's cost while the book has no stock. Their receipt is keyed later, with the day the
+        goods came, and those sales keep their cost. What is left in the book then has a cost far from the goods'."""
+        book = Book(item_costs={"X": D(listed)})
+        for _ in range(sold):
+            book.sale("X", 1)
+        book.overseas("X", received, "50")  # 48.00 a unit, 2.00 short
+        book.movements[-1] = book.movements[-1]._replace(day=START - timedelta(days=1))
+        return book
+
+    def at_cost(self, book, cost):
+        """Give the last movement this cost, as AutoCount might."""
+        book.movements[-1] = book.movements[-1]._replace(cost=D(cost))
+
+    def test_an_estimate_never_gets_more_than_the_receipts_lacked_nor_less_than_nothing(self):
+        for listed, sold in (("53", 9), ("51", 9), ("49", 9), ("60", 7), ("54", 9)):  # the last one: average below nil
+            with self.subTest(listed=listed, sold=sold):
+                book = self.sold_before_the_receipt(listed, sold)
+                sale = book.sale("X", 1)  # 48.00
+                result = book.follow()
+                self.assertGreaterEqual(added(result, sale), 0)
+                self.assertLessEqual(added(result, sale), D("2.00"))
+                self.assertEqual(result.counts["estimates"], 1)
+                self.assert_adds_up(result)
+
+    def test_the_amount_of_an_estimate(self):
+        book = Book()
+        book.opening("X", 5, "30")
+        book.overseas("X", 5, "50")  # average 39.00, 1.00 of it missing
+        sale = book.sale("X", 1)
+        for cost, part in (("19.50", "0.50"), ("39.40", "0.60")):  # the same share; between the low and the full average
+            self.at_cost(book, cost)
+            self.assertEqual(added(book.follow(), sale), D(part), cost)
+
+    def test_a_later_receipt_does_not_change_an_older_estimate(self):
+        book = self.sold_before_the_receipt("53", 9)
+        sale = book.sale("X", 1)
+        before = added(book.follow(), sale)
+        book.overseas("X", 10, "50")
+        book.receipts[-1] = book.receipts[-1]._replace(amount=D("510"))  # lacks a larger share than the first one
+        self.assertEqual(added(book.follow(), sale), before)
+        self.assertEqual(before, D("2.00"))
+
+    def test_a_line_of_a_few_cents_does_not_raise_the_limit_of_dear_goods(self):
+        book = Book(item_costs={"X": D("53")})
+        book.overseas("X", 1, "0.04", low=False)
+        self.at_cost(book, "0.02")  # rounding: half of its price is missing
+        book.sale("X", 1)
+        self.at_cost(book, "0.02")
+        for _ in range(9):
+            book.sale("X", 1)
+            self.at_cost(book, "53")
+        book.overseas("X", 10, "50")
+        book.movements[-1] = book.movements[-1]._replace(day=book.movements[1].day)
+        sale = book.sale("X", 1)
+        self.at_cost(book, "48")
+        self.assertLessEqual(added(book.follow(), sale), D("4.80"))
+
+    def test_a_sale_at_an_average_that_is_not_sound_keeps_to_the_limit_too(self):
+        """99 of 100 units left at the item list's cost, so the last one carries 8.40 of cost and all 200.00 that the
+        receipt lacked. AutoCount's cost matches that average, also for the sales in short stock after it."""
+        book = self.sold_before_the_receipt("48.40", 99, received=100)
+        sales = []
+        for _ in range(3):
+            sales.append(book.sale("X", 1))
+            self.at_cost(book, "8.40")
+        result = book.follow()
+        for sale in sales:
+            self.assertGreater(added(result, sale), 0)
+            self.assertLessEqual(added(result, sale), D("8.40") * 2 / 48 + D("0.0001"))
+        self.assertEqual(result.counts["estimates"], 3)  # said, not silent
+        self.assert_adds_up(result)
+
+    def test_a_sound_average_keeps_its_part_when_other_goods_left_at_the_item_lists_cost(self):
+        """One unit left a little dearer without a part, so the others carry a little more than 2.00 each."""
+        book = Book()
+        book.overseas("X", 10, "50")
+        book.item_costs["X"] = D("48.50")
+        book.sale("X", 1)
+        self.at_cost(book, "48.50")
+        sale = book.sale("X", 9)
+        self.at_cost(book, "47.9444")
+        result = book.follow()
+        self.assertEqual((cents(added(result, sale)), result.counts["estimates"]), (D("20.00"), 0))
+
+    def test_an_impossible_cost_beside_an_average_below_nil_takes_the_item_lists_cost(self):
+        book = self.sold_before_the_receipt("60", 9)
+        sale = book.sale("X", 1)
+        self.at_cost(book, "900000")
+        result = book.follow()
+        self.assertEqual(result.sales[oc.sale_key("IV", sale, "X", "HQ")].right, D("60"))
+        self.assert_adds_up(result)
+
+    # Rules that no other test here would miss
+    def test_a_return_at_another_cost_than_its_sale_does_not_take_the_sales_part(self):
+        book = Book()
+        book.overseas("X", 4, "50")
+        book.sale("X", 2, ref="A")  # 2.00 a unit
+        book.local("X", 6, "60")
+        average = book.average("X", "HQ")
+        back = book.back("X", 1, ref="A")
+        self.at_cost(book, average)  # AutoCount took the average instead
+        result = book.follow()
+        self.assertEqual(added(result, back, kind="CN"), D("-0.50"))  # 4.00 left over 8 units
+        self.assertEqual(result.counts["estimates"], 0)
+
+    def test_sales_after_the_stock_ran_out_take_the_last_average_and_are_no_estimates(self):
+        book = Book()
+        book.overseas("X", 2, "50")
+        book.sale("X", 2)
+        sale = book.sale("X", 1)
+        result = book.follow()
+        self.assertEqual((added(result, sale), result.counts["estimates"]), (D("2.00"), 0))
+
+    def test_an_impossible_value_adjustment_is_named_and_changes_nothing(self):
+        book = Book()
+        book.overseas("X", 5, "50")
+        book.value_only("X", "9000000")
+        book.overseas("X", 5, "50")  # a receipt next, so no sale shows whether AutoCount took the value in
+        sale = book.sale("X", 1)
+        result = book.follow()
+        self.assertEqual(self.kinds(result), {oc.VALUE_ONLY: 1})
+        self.assertEqual((added(result, sale), result.totals["made_good"], result.counts["estimates"]), (D("2.00"), 0, 0))
+
+    def test_a_value_taken_off_adds_nothing_to_what_is_missing(self):
+        book = Book()
+        book.overseas("X", 5, "50")  # 10.00 missing
+        book.value_only("X", "-6")
+        book.v[("X", "HQ")] -= 6
+        sale = book.sale("X", 1)
+        result = book.follow()
+        self.assertEqual((added(result, sale), result.totals["made_good"]), (D("2.00"), 0))
+        self.assert_adds_up(result)
+
+    def test_what_is_left_when_the_stock_is_nil_counts_as_sold_before(self):
+        book = Book(item_costs={"X": D("30")})
+        book.overseas("X", 2, "50")
+        for _ in range(2):
+            book.sale("X", 1)
+            self.at_cost(book, "30")  # the item list's cost: nothing is added
+        result = book.follow()
+        self.assertEqual((result.totals["sold"], result.totals["in_stock"], result.totals["sold_before"]), (0, 0, D("4.00")))
+        self.assert_adds_up(result)
+
     # 12
     def test_made_up_ledgers_match_the_same_ledger_keyed_right(self):
         for seed in (7, 11, 23, 42):
