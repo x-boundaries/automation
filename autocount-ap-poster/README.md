@@ -178,7 +178,7 @@ A private JSON file on the server (template: [settings.example.json](settings.ex
 | `from_date` | default `2027-01-01` |
 | `max_posts_per_run` | default 10 (1-50) |
 | `run_budget_seconds` | default 240 (60-840): no new AutoCount call after this many seconds of a run; the rest waits for the next run (`post_deferred` or `undo_waiting`, reason `run_budget`) |
-| `queue_root` | folder holding `approved/`, `undo/` and `results/`: the `AP posting queue` folder as Drive for desktop shows it on the server, `<Drive for desktop drive>\My Drive\Automation\AC2\AP posting queue` (it moved there from the My Drive root in December 2026; the folder itself is the same) |
+| `queue_root` | folder holding `approved/`, `undo/` and `results/`: the `AP posting queue` folder as Drive for desktop shows it on the server, `<automation folder in the company shared drive>\AP Bills to AutoCount\AP posting queue` (a new folder since 24 Dec 2026; the old one in My Drive is no longer read) |
 | `state_root` | private local folder: `audit.jsonl`, `poster.lock`, `claims/`, `STOP` |
 | `ac2.assembly_root` | AutoCount 2.2 program folder |
 | `ac2.server` | AutoCount SQL instance as AutoCount names it |
@@ -296,8 +296,8 @@ AutoCount's own SDK connects to SQL Server with its built-in admin login whichev
 1. **Test-book proof passed** on `AED_TESTINGAPI`: PC to PI partial transfer, read-back by SELECT, cancel (and whether the PC quantities come back), AutoCount's duplicate refusal, a dry run that writes nothing.
 2. **AutoCount licence:** the owner accepted the seat risk on 15 Dec 2026, and the dealer is not asked. `AUTOPOST` takes its own seat for a few seconds per post or cancel (one login each). A refused login waits for the night retry (Failure and recovery). The poster never reuses an `ADMINS` login.
 3. **Invoice approval workflow** (built separately) merged and set up, writing this file contract. On the server:
-   - the Google account that Drive for desktop uses there can see `My Drive\Automation\AC2` (the approvals Sheet and the `AP posting queue` folder sit there);
-   - the live settings' `queue_root` is `<Drive for desktop drive>\My Drive\Automation\AC2\AP posting queue`, not the old My Drive root path;
+   - the Google account that Drive for desktop uses there can see `AP Bills to AutoCount` in the company shared drive (the approvals Sheet, the `AP posting queue` folder and the status folder `ap_poster_status` sit there);
+   - the live settings' `queue_root` is `<automation folder in the company shared drive>\AP Bills to AutoCount\AP posting queue`, not an old My Drive path;
    - `check-config` with the live settings answers `ok` (a `queue_root_missing` answer means a wrong path or a folder the server's Drive account cannot see);
    - the live `AP Approvals - Sync Ticks And Results`, `AP Approvals - Daily Notices` and `XB Accounts Notice Email` run the merged exports ([docs/ap_approvals.md](../docs/ap_approvals.md), Live steps 4.1, read back again at step 5). The copies imported on 10 Dec 2026 run older code, which tells staff that a refused approval (`retry: "new_tick"`) is tried again by itself.
 4. **Brimag goes live on tax code `NR`** (the accountant's answer, 10 Dec 2026): the live settings carry `suppliers.brimag.tax_code` `NR`, and Brimag's live PC lines carry `NR` (otherwise every row holds with `pc_tax_code_mismatch`). The accountant still confirms the creditor terms. The test proof runs on `TX`, the test PC's tax code.
