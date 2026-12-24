@@ -7,6 +7,7 @@ Every value here is synthetic.
 
 import io
 import json
+import shutil
 import sys
 import tempfile
 import unittest
@@ -14,11 +15,15 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT / "directlocal") not in sys.path:
-    sys.path.insert(0, str(ROOT / "directlocal"))
+WORKFLOW = ROOT / "n8n-workflows" / "member_sync_error_alert.workflow.json"
+for folder in (ROOT / "directlocal", ROOT / "tests"):
+    if str(folder) not in sys.path:
+        sys.path.insert(0, str(folder))
 
+import test_member_sync as ms  # noqa: E402  (its made-up numbers and records)
 import xb_directlocal  # noqa: E402
 import xb_member_import_sitting as sitting  # noqa: E402
+import xb_member_match as member_match  # noqa: E402
 import xb_member_sync as member_sync  # noqa: E402
 import xb_member_sync_alert as alert  # noqa: E402
 
@@ -657,6 +662,70 @@ class MissedMatchTests(WrapperTestCase):
         _c, status, _o, err, poster = self.go(FakeRunner(missed_answer=missed(near)), now=TUE)
         self.assertEqual((status["codes"], self.missed_status(err)["member_sync_missed_match"]), ([], "sent"))
         self.assertEqual([c["code"] for b in self.missed_posts(poster) for c in b["cases"]], ["memberno_one_slip_away"])
+
+    def test_the_questions_of_the_matching_rule_are_taken_and_masked(self):  # row 82
+        for code in member_match.QUESTION_CODES:
+            with self.subTest(code=code):
+                (self.out_dir / alert.MISSED_STATE_NAME).unlink(missing_ok=True)
+                question = case(1, code=code)
+                _c, status, _o, err, poster = self.go(FakeRunner(missed_answer=missed(question)), now=TUE)
+                self.assertEqual((status["codes"], self.missed_status(err)["member_sync_missed_match"]), ([], "sent"))
+                self.assertEqual([c for b in self.missed_posts(poster) for c in b["cases"]], [question])
+        full_number = "65" + "8000" + "0001"
+        for bad in (dict(case(1, code="match_other_mobile"), member_no_masked=full_number), dict(case(1, code="match_other_mobile"), customer_masked=full_number),
+                    case(1, code="match_something_else"), case(1, code="pair_already_answered"), case(1, code="side_already_linked")):
+            with self.subTest(bad=bad):
+                (self.out_dir / alert.STATE_NAME).unlink(missing_ok=True)
+                _c, status, _o, _e, poster = self.go(FakeRunner(missed_answer=missed(bad)), now=TUE)
+                self.assertEqual((status["codes"], self.missed_posts(poster)), (["missed_matches_failed"], []))
+                self.assertNotIn(full_number, json.dumps(poster.posts))
+
+    def test_every_question_the_rule_gives_passes_the_list_the_wrapper_and_the_workflows_mask(self):
+        """The real chain for odd member numbers: the rule, the question file, ``missed-matches``, the wrapper."""
+
+        code = json.loads(WORKFLOW.read_text(encoding="utf-8"))["nodes"]
+        code = next(node for node in code if node["name"] == "Validate Alert Event")["parameters"]["jsCode"]
+        self.assertIn("/" + alert.MASKED_RE["member_no_masked"].pattern + "/.test(c.member_no_masked)", code)
+        eight = ms.local(7)
+        masks = {eight + " W": "*******07W", eight + "-1": "*******071", eight + "/2": "*******072", eight + " (W)": "*********07W", eight + " \u592b": "*******007",
+                 " " + ms.sg(7): "********007", "+" + ms.sg(7): "********007", ms.sg(7) + "1234": "***********234", ms.em(7): None, "A long name typed as a number": "*****************ber",
+                 "XB-2024-00123": "**********123", "A1": "***", "ABC": "***", "\u592b": "***"}
+        customer = member_sync.match_customer(ms.customer(7, first="Alpha", last="Tester", phone="+" + ms.sg(7), email=ms.em(7)))
+        folder = Path(tempfile.mkdtemp())
+        ledger = member_sync.SyncLedger(folder, clock=lambda: ms.T0, check_custody=False)
+        try:
+            ledger.init_meta(autocount_book=ms.TEST_BOOK, store_gid=ms.STORE, shop_domain=ms.DOMAIN)
+            for number in masks:
+                member = member_sync.Ac2Member(number, "ALPHA OTHER", ms.sg(7), None, member_type="MEMBER", is_active="T")
+                (answer,) = member_match.decide([customer], [member_sync.match_member(member)])
+                self.assertIsNotNone(answer.question, ascii(number))
+                ledger.record_missed_match(customer.key, number, answer.question, signed_up=ms.T0, member_created=ms.T0, names_match=True)
+            report = member_sync.missed_matches_report(folder, ms.make_config())
+            refs = {number: ledger.ref("m", member_sync.member_no_key(number)) for number in masks}
+        finally:
+            ledger.close()
+            shutil.rmtree(folder, ignore_errors=True)
+        shown = {item["member_ref"]: item["member_no_masked"] for item in report["open"]}
+        for number, mask in masks.items():
+            with self.subTest(number=ascii(number)):
+                found = shown[refs[number]]
+                self.assertRegex(found, alert.MASKED_RE["member_no_masked"])
+                self.assertEqual(found, mask or "*" * min(len(number) - 3, 17) + number[-3:])
+        judged = alert.judge_missed_matches(json.loads(json.dumps(report)))
+        self.assertEqual((len(judged["cases"]), judged["refused"]), (len(masks), 0))
+
+    def test_one_bad_case_never_holds_back_the_others(self):
+        full_number = "65" + "8000" + "0001"
+        for bad in (dict(case(2), member_no_masked=full_number), case(2, code="match_something_else"), dict(case(2), name="Alpha Tester"), "text"):
+            with self.subTest(bad=bad):
+                for name in (alert.MISSED_STATE_NAME, alert.STATE_NAME):
+                    (self.out_dir / name).unlink(missing_ok=True)
+                _c, status, _o, err, poster = self.go(FakeRunner(missed_answer=missed(case(1), bad, case(3, code="match_near_mobile"))), now=TUE)
+                (body,) = self.missed_posts(poster)
+                self.assertEqual(([c["case_ref"] for c in body["cases"]], body["open_count"]), ([case(1)["case_ref"], case(3)["case_ref"]], 3))
+                self.assertEqual((status["codes"], self.missed_status(err)["member_sync_missed_match"]), (["missed_matches_failed"], "sent"))  # and it is said
+                self.assertNotIn(full_number, json.dumps(poster.posts))
+                self.assertNotIn("Alpha", json.dumps(poster.posts))
 
     def test_a_near_case_replaced_by_the_right_number_is_sent_again_once(self):
         near, right = case(2, code="memberno_one_slip_away"), case(1)  # a near number has a case ref of its own

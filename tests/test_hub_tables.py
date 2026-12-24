@@ -225,6 +225,16 @@ class SheetTests(unittest.TestCase):
         (got,) = run(("sheet", [{"name": "Weeks", "columns": [{"label": "Week"}], "rows": [["2026-11-02 to 2026-11-08"], ["2026-11-09 to 2026-11-15"]]}]))
         self.assertEqual(got["rows"], [[{"t": "s", "v": "2026-11-02 to 2026-11-08"}], [{"t": "s", "v": "2026-11-09 to 2026-11-15"}]])
 
+    def test_a_file_with_a_total_holds_the_rows_that_do_not_show(self):
+        row, hidden, total = {"hidden": False, "total": False}, {"hidden": True, "total": False}, {"hidden": False, "total": True}
+        self.assertEqual(run(("needsAll", [[row, hidden, total]]), ("needsAll", [[row, row, total]]), ("needsAll", [[row, hidden]]), ("needsAll", [[]])), [True, False, False, False])
+
+    def test_a_table_can_say_something_over_its_rows(self):
+        spec = {"name": "Order", "columns": [{"label": "Size"}], "rows": [["M"]]}
+        plain, said = run(("sheet", [spec]), ("sheet", [dict(spec, title="All brands together: 24 units", sub=["Too low."])]))
+        self.assertNotIn("title", plain)
+        self.assertEqual((said["title"], said["sub"], said["rows"]), ("All brands together: 24 units", ["Too low."], plain["rows"]))
+
     def test_rows_must_match_the_columns(self):
         (got,) = run(("sheet", [{"name": "X", "columns": [{"label": "A"}], "rows": [["1", "2"]]}]))
         self.assertEqual(got, {"error": "sheet_shape"})

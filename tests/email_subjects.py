@@ -38,6 +38,7 @@ ALERT_TITLES = {
         "Member sync: missed matches still open (Monday reminder)":
             "[ Member Sync ] Missed Matches Still Open (Monday Reminder)",
         "Member sync: same mobile number, not linked": "[ Member Sync ] Same Mobile Number, Not Linked",
+        "Member sync: maybe the same person, not linked": "[ Member Sync ] Maybe the Same Person, Not Linked",
         "Member sync refused to run": "[ Member Sync ] Refused to Run",
         "Member sync run took too long": "[ Member Sync ] Run Took Too Long",
         "Member sync ended on an error": "[ Member Sync ] Ended on an Error",
