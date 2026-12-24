@@ -369,10 +369,10 @@ OVERSEAS_RECEIPTS_QUERY = (
 )
 # The item list's cost of one stock unit: AutoCount takes it when an item has no stock.
 ITEM_COSTS_QUERY = "SELECT u.ItemCode, u.Cost FROM dbo.ItemUOM AS u WHERE u.Rate = 1 AND u.Cost <> 0"
-# Which delivery order line each invoice line was made from. DocTransfer keeps its rows after an undo, so only
-# invoices that stand count. IVDTL.FromDocDtlKey is empty: never use it.
+# Which delivery order line each invoice line was made from, and the invoice's day. DocTransfer keeps its rows after an
+# undo, so only invoices that stand count. IVDTL.FromDocDtlKey is empty: never use it.
 ORDER_LINKS_QUERY = (
-    "SELECT x.DocKey, x.DocNo, l.ItemCode, l.Location, t.FromDocDtlKey AS OrderLine, t.Qty AS Units "
+    "SELECT x.DocKey, x.DocNo, x.DocDate, l.ItemCode, l.Location, t.FromDocDtlKey AS OrderLine, t.Qty AS Units "
     "FROM dbo.DocTransfer AS t INNER JOIN dbo.IVDTL AS l ON l.DtlKey = t.ToDocDtlKey "
     "INNER JOIN dbo.IV AS x ON x.DocKey = l.DocKey "
     "WHERE t.ToDocType = N'IV' AND t.FromDocType = N'DO' AND x.Cancelled = N'F'"
@@ -1008,7 +1008,7 @@ class OverseasCosts:
              for r in rows["overseas_receipts"]],
             {_text(r.get("ItemCode")): _number(r.get("Cost")) for r in rows["item_costs"]},
             [overseas_cost.OrderLink(r.get("DocKey"), _text(r.get("ItemCode")), _text(r.get("Location")), r.get("OrderLine"),
-                                     _number(r.get("Units")), _text(r.get("DocNo"))) for r in rows["order_links"]])
+                                     _number(r.get("Units")), r.get("DocDate"), _text(r.get("DocNo"))) for r in rows["order_links"]])
         self.documents = {}  # (doc type, doc no) -> its sales
         for key, sale in self.result.sales.items():
             self.documents.setdefault((key[0], sale.doc_no), []).append(sale)

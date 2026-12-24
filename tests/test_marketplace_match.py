@@ -1766,6 +1766,41 @@ class MisplacedCreditNoteTest(Case):
                 self.held(self.REAL, "0009")
                 self.assertIn("Shopee paid us compensation", self.listed(self.OTHER)["Why held"])
 
+    def test_a_whole_credit_when_shopee_gave_the_refund_back_holds(self):
+        """Nothing is open there any more, but the sale may stand after all, so the credit note may be the other order's."""
+        whole = (("SKU-B", 1, 10900), ("SKU-C", 1, 5450))
+        for given_back in ({"cents": 16350}, {"cents": 1090}, {"cents": 16350, "kind": COMPENSATION, "reason": "(MP) Refund (Return & Refund) for order {}"}):
+            with self.subTest(given_back):
+                self.setUp()
+                self.fully_returned(whole)
+                self.run_match()
+                self.assertEqual(self.listed(self.REAL)["Decision"], "Exact match")
+                self.adjust(self.OTHER, **given_back)
+                self.run_match()
+                self.held(self.REAL, "0009")
+                self.assertIsNone(self.listed(self.OTHER))
+                self.assertIn("Shopee gave the refund back, so a credit note here may belong to another order", self.order(self.OTHER)["Note"])
+
+    def test_a_whole_credit_of_a_lost_parcel_that_shopee_paid_for_holds_no_other(self):
+        """The goods are gone and the buyer has the money, so the sale does not stand and the credit note is right."""
+        for paid in ("Compensation as Parcel was Lost", "Logistics Related Compensation"):
+            for kind, reason in ((paid, ""), (COMPENSATION, paid)):
+                with self.subTest(kind=kind, reason=reason):
+                    self.setUp()
+                    self.fully_returned((("SKU-B", 1, 10900), ("SKU-C", 1, 5450)))
+                    self.adjust(self.OTHER, 16350, kind, reason)
+                    self.run_match()
+                    self.assertEqual(self.listed(self.REAL)["Decision"], "Exact match")
+                    self.assertNotIn("may belong to another order", self.order(self.OTHER)["Note"])
+
+    def test_a_refund_given_back_without_a_credit_note_holds_no_other(self):
+        self.fully_returned()
+        self.sales = [r for r in self.sales if r[2] != "CN-9"]
+        self.adjust(self.OTHER, 16350)
+        self.run_match()
+        self.assertEqual(self.listed(self.REAL)["Decision"], "Exact match")
+        self.assertNotIn("a credit note here", self.order(self.OTHER)["Note"])
+
     def test_a_part_credit_with_the_discount_of_the_invoice_is_its_own(self):
         """The invoice has the same discount, to the cent."""
         for discount, decision in (("10.00", "Exact match"), ("10.01", "Held")):
@@ -2062,6 +2097,44 @@ class BeforeThePayoutTest(Case):
                 self.assertIsNone(self.order_with())
                 self.assertIn("The credit note covers the refund", self.order(self.ORDER)["Note"])
                 self.assertEqual("More than that is credited" in self.order(self.ORDER)["Note"], more)
+
+    def test_the_discount_of_one_credit_note_is_not_taken_off_the_items_of_another(self):
+        """54.50, and on another credit note 32.70 less 10.90. A refund of 43.60 is none of 54.50, 21.80 and 76.30."""
+        ShopeeTest.full_refund(self, order=self.PAID, doc="IV-8")
+        self.invoice("Shopee", self.ORDER, "IV-3", "2026-09-01", [("SKU-A", 1, 5450), ("SKU-B", 1, 5450)], [("ZF004", -1090)])
+        self.invoice("Shopee", self.ORDER, "CN-3", "2026-09-25", [("SKU-A", 1, 5450)], doc_type="CN")
+        self.invoice("Shopee", self.ORDER, "CN-4", "2026-09-26", [("SKU-B", 1, 3270)], doc_type="CN")
+        self.sale_row("Shopee", self.ORDER, "CN-4", "2026-09-26", "discount", "ZB002", -1, "10.00", "CN")
+        self.adjust(self.ORDER, -4360)
+        self.run_match()
+        self.assertEqual(self.listed(self.ORDER)["Refund incl GST"], "43.60")
+
+    def test_a_second_credit_note_without_an_item_amount_holds_the_other_order(self):
+        """The first one covers the refund. The second names no item, so nobody can tell which order it belongs to."""
+        for kind, code, qty, cents in (("fee", "ZF010", -1, -10900), ("fee", "ZF010", 1, 300), ("discount", "ZB002", -1, -1090),
+                                       ("discount", "ZB002", -1, 1090), ("product", "SKU-MISC", 0, 0)):
+            with self.subTest(kind=kind, cents=cents):
+                self.setUp()
+                self.order_with(credit=5450)
+                self.assertEqual(self.listed(self.PAID)["Decision"], "Exact match")
+                self.sale_row("Shopee", self.ORDER, "CN-4", "2026-09-26", kind, code, qty, ex(cents), "CN")
+                self.run_match()
+                self.assertIsNone(self.listed(self.ORDER))
+                self.assertRegex(self.order(self.ORDER)["Note"], r"^The credit note covers the refund\. .* may belong to another order$")
+                self.assertEqual(self.listed(self.PAID)["Decision"], "Held")
+
+    def test_a_fee_line_on_the_credit_note_that_covers_the_refund_holds_nothing(self):
+        """Also when the note's item has no units: its amount is the refund."""
+        for units in (1, 0):
+            with self.subTest(units=units):
+                self.setUp()
+                self.order_with()
+                self.sale_row("Shopee", self.ORDER, "CN-3", "2026-09-25", "product", "SKU-A", units, ex(-5450), "CN")
+                self.sale_row("Shopee", self.ORDER, "CN-3", "2026-09-25", "fee", "ZF004", 1, "5.00", "CN")
+                self.run_match()
+                self.assertIsNone(self.listed(self.ORDER))
+                self.assertEqual(self.order(self.ORDER)["Note"], "The credit note covers the refund")
+                self.assertEqual(self.listed(self.PAID)["Decision"], "Exact match")
 
     def nothing_left(self, refund, *notes, line=0):
         """Credit notes and invoice cancel out. PAID needs a credit note for SKU-B."""

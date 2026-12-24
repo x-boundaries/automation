@@ -13,6 +13,11 @@ Two real paths, fake data only:
   #197 v2 (plan r2, slice R3): bills with no matching supplier come first and cannot be approved, a supplier-table
   row is added or changed from the page, a bill's AutoCount codes are changed in one cell, and a row changed under
   the page is refused.
+  #292 row 88 (the dashboards' shared design): on the same made-up Sheets the page shows the same rows, totals, marks,
+  links, buttons, confirmation words and messages, and writes the same cells, as the page it replaces
+  (tests/fixtures/ap_approval_page_before.fake.fixture, recorded from that page at f53f0871). Every filter offers every
+  value of the Sheet, and Approve all never ticks an invoice that a filter hides, even when the page stays open past
+  midnight. No bill is approved or changed while the supplier table or the AutoCount lists cannot be read.
 
 No Google Drive, Google Sheets, Claude or network access (the page's web font link may fail offline; layout uses the
 fallback fonts). A missing Chrome fails the tests (set XB_CHROME to the browser path if it is not in a standard place).
@@ -32,8 +37,14 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from scripts import dashboard_embed  # noqa: E402
+
 PAGE = ROOT / "dashboards" / "ap_approvals" / "approval_page.html"
 STUB = ROOT / "tests" / "fixtures" / "ap_approval_page_stub.js"
+BEFORE = ROOT / "tests" / "fixtures" / "ap_approval_page_before.fake.fixture"
 SHARED = ROOT / "n8n-workflows" / "shared" / "xb_ap_approvals.js"
 DOC = ROOT / "docs" / "ap_approvals.md"
 
@@ -49,6 +60,12 @@ FRAMES = [
     ("bills", 1400), ("bills", 375), ("addsup", 1400), ("addclash", 1400), ("setcode", 1400), ("raced", 1400),
     ("supraced", 1400), ("notabs", 1400), ("supbad", 1400),
     ("crosssame", 1400), ("crossother", 1400), ("crossyes", 1400), ("crossraced", 1400), ("usedtick", 1400), ("usedraced", 1400),
+    ("crosssource", 1400), ("crosssourcematch", 1400), ("editself", 1400), ("editsame", 1400),
+    ("filterone", 1400), ("filterone", 375), ("filterlone", 1400), ("filterall", 1400), ("approveall", 1400),
+    ("mix", 1400), ("mix", 375), ("midnight", 1400), ("nosup", 1400), ("suphead", 1400), ("nolists", 1400), ("listhead", 1400),
+    ("lostsup", 1400), ("lostlists", 1400), ("lostcode", 1400), ("lostall", 1400), ("raceall", 1400), ("moved", 1400),
+    ("nocode", 1400), ("doubletap", 1400), ("midnightweek", 1400), ("doubled", 1400),
+    ("undoheld", 1400), ("undotwice", 1400), ("undonosup", 1400), ("undolostlists", 1400),
 ]
 READS = [{"spreadsheetId": ONE, "range": "'Approvals'"}, {"spreadsheetId": ONE, "range": "'Suppliers'"},
          {"spreadsheetId": ONE, "range": "'Lists'"}]
@@ -104,8 +121,14 @@ def js_string(text):
     return json.dumps(text).replace("</", "<\\/")
 
 
-def run_chrome(tmp, frames=FRAMES):
-    page, stub = PAGE.read_text(encoding="utf-8"), STUB.read_text(encoding="utf-8")
+def built_page():
+    """The page as it is published: the shared parts embedded."""
+    return dashboard_embed.embed(PAGE.read_text(encoding="utf-8"), ROOT)[0]
+
+
+def run_chrome(tmp, frames=FRAMES, page=None, stub=None):
+    """Every (scenario, width) of frames in one headless Chrome. Also used by tests/test_arap_tracker_page.py."""
+    page, stub = page or built_page(), stub or STUB.read_text(encoding="utf-8")
     runner = Path(tmp) / "runner.html"
     runner.write_text(RUNNER % (js_string(page), js_string(stub), json.dumps(frames)), encoding="utf-8")
     cmd = chrome_cmd(tmp, "runner", "--window-size=1500,1200", "--virtual-time-budget=60000", "--dump-dom", runner.as_uri())
@@ -127,7 +150,7 @@ class PageContract(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.page = PAGE.read_text(encoding="utf-8")
-        cls.script = cls.page[cls.page.index("<script>"):]
+        cls.script = cls.page[cls.page.rindex("<script>"):]
 
     def test_headers_equal_the_shared_sheet_contract(self):
         def headers(src, name):
@@ -156,6 +179,7 @@ class PageContract(unittest.TestCase):
     def test_page_holds_no_sheet_id_and_no_pasted_link_box_on_first_view(self):
         # Long id-like tokens (Google file ids are 25 to 60 characters) must not appear in the public source.
         self.assertEqual(re.findall(r"[A-Za-z0-9_-]{25,}", re.sub(r"https?://\S+", "", self.page)), [])
+        self.assertNotIn("TEST_PAGE", self.page)
         self.assertNotIn("/spreadsheets/d/1", self.page)
         self.assertNotIn('id="sheetInput"', self.page)
 
@@ -201,7 +225,7 @@ class PageInChrome(unittest.TestCase):
         self.assertEqual(r["sheetLink"], "https://docs.google.com/spreadsheets/d/" + ONE + "/edit")
         # No box to paste a link or a tab name into on the page itself: only the hidden fallback dialog's one field
         # and the hidden supplier-table form's two text fields.
-        self.assertEqual(r["inputs"], ["supMatch", "supLabel", "pickInput"])
+        self.assertEqual(r["inputs"], ["supLabel", "supMatch", "pickInput"])
         self.assertFalse(r["pickOpen"])
 
     def test_zero_matches_stop_with_a_plain_message_and_read_nothing(self):
@@ -283,12 +307,14 @@ class PageInChrome(unittest.TestCase):
         self.assertEqual(r["counts"], ["3", "0", "1", "2", "2"])
         self.assertEqual(r["approveAll"], "Approve all 3")
         self.assertIn("Example Gear Co", r["wait"])
-        self.assertIn("S$1,234.50", r["wait"])
-        self.assertIn("APPROVED Waiting for the next sync", r["wait"])
-        self.assertIn("AutoCount PI PI-FAKE-0101", r["posted"])
-        self.assertIn("UNDO ASKED Waiting for the next sync.", r["posted"])
-        self.assertIn("HELD", r["other"])
-        self.assertIn("DRY RUN", r["other"])
+        self.assertIn("1,234.50", r["wait"])
+        self.assertIn("Total (S$)", r["wait"])
+        self.assertIn("Approved Waiting for the next sync", r["wait"])
+        self.assertIn("AutoCount invoice", r["posted"])
+        self.assertIn("PI-FAKE-0101 9 Dec 2026, 10:15 Matches our sales report 640.00", r["posted"])
+        self.assertIn("Undo asked Waiting for the next sync.", r["posted"])
+        self.assertIn("Held", r["other"])
+        self.assertIn("Dry run", r["other"])
         self.assertIn("supplier code is not in AutoCount", r["other"])
 
     def test_values_from_the_sheet_are_shown_as_text_never_markup(self):
@@ -334,11 +360,13 @@ class PageInChrome(unittest.TestCase):
                 lay = self.r[(scn, 375)]["layout"]
                 self.assertEqual(lay["innerWidth"], 375)
                 self.assertLessEqual(lay["scrollWidth"], 375)
+                self.assertTrue(all(w <= 375 for w in self.r[(scn, 375)]["widths"].values()), self.r[(scn, 375)]["widths"])
         lay = self.r[("demo", 375)]["layout"]
         self.assertTrue(lay["actionHeights"])
         self.assertTrue(all(h >= 44 for h in lay["actionHeights"]), lay["actionHeights"])
         self.assertTrue(all(w >= 375 - 2 * 16 - 2 * 16 - 2 for w in lay["actionWidths"]), lay["actionWidths"])
-        self.assertTrue(all(h >= 44 for h in self.r[("demo", 1400)]["layout"]["actionHeights"]))
+        # With a mouse the buttons take the shared design's compact height; a touch screen gets 44 px (shared stylesheet).
+        self.assertTrue(all(h >= 36 for h in self.r[("demo", 1400)]["layout"]["actionHeights"]))
 
         bills = self.r[("bills", 375)]["layout"]
         self.assertTrue(all(h >= 44 for h in bills["actionHeights"]), bills["actionHeights"])
@@ -357,7 +385,7 @@ class PageInChrome(unittest.TestCase):
         self.assertIn("Or ask accounts to create creditor 400-E002 in AutoCount.", r["noSup"])
         self.assertEqual(r["addSupIds"], ["energygrid-fake00000001"])
         # The creditor-missing bill offers its one matching supplier-table row (Sheet row 3).
-        self.assertIn("3", r["editSupRows"])
+        self.assertEqual(r["noSupEdit"], ["3"])
         self.assertNotIn("4", r["editSupRows"])  # the consignment row is edited in the Sheet only
         self.assertEqual(self.calls("bills", tool="update_values"), [])
 
@@ -369,11 +397,13 @@ class PageInChrome(unittest.TestCase):
         self.assertIs(ids["town_council-fake00005"], True)  # creditor 400-E002 is not active in AutoCount
         self.assertIn("Fix first: Creditor 400-E002 is not active in AutoCount.", r["wait"])
         self.assertEqual(r["flagChips"], ["Scanned bill", "Sums do not add up", "GST is not 9%"])
-        courier = {s["code"]: s for s in r["selects"] if s["row"] == "courier-fake0000000003"}
-        self.assertEqual({k: v["value"] for k, v in courier.items()},
-                         {"creditor_code": "400-E003", "account_code": "6100-000", "tax_code": "TX-9"})
-        self.assertNotIn("6300-000", courier["account_code"]["options"])  # inactive accounts are not offered
-        self.assertNotIn("400-E002", courier["creditor_code"]["options"])
+        courier = r["codes"]["courier-fake0000000003"]
+        self.assertEqual({k: v["options"] for k, v in courier.items()}, {
+            "creditor_code": ["400-C001 \u00b7 Example Consignor", "400-E001 \u00b7 Example Power Pte Ltd", "400-E003 \u00b7 Example Courier"],
+            "account_code": ["6100-000 \u00b7 Utilities", "6200-000 \u00b7 Freight"],  # inactive codes are not offered
+            "tax_code": ["NR-0 \u00b7 No GST", "TX-9 \u00b7 Purchases with GST"]})
+        for code, value in (("creditor_code", "400-E003"), ("account_code", "6100-000"), ("tax_code", "TX-9")):
+            self.assertIn(value, courier[code]["value"])
         self.assertEqual(r["approveAll"], "Approve all 2")  # the blocked bill is left out
 
     def test_add_a_mapping_writes_one_supplier_row_and_reads_it_back(self):
@@ -421,13 +451,36 @@ class PageInChrome(unittest.TestCase):
         self.assertEqual(self.calls("crossraced", tool="update_values"), [])
         self.assertIn("matches accounts@example.com", raced["dialog"])
 
+    def test_the_supplier_check_looks_only_at_rows_of_the_same_source(self):
+        # #538 row 24: the Example Power row of another source sends to the same creditor by sender. It is no reason to stop,
+        # and the same match value on it is not "already in the table".
+        for scn, match in (("crosssource", "EX-REG-0009"), ("crosssourcematch", "billing@example.com")):
+            with self.subTest(scn):
+                r = self.r[(scn, 1400)]
+                self.assertEqual([w["input"] for w in self.calls(scn, tool="update_values")],
+                                 [{"spreadsheetId": ONE, "range": "'Suppliers'!A6:H6", "values": [
+                                     ["town_council", match, "Example Power Council", "post", "400-E001", "6100-000", "TX-9", ""]]}])
+                self.assertIsNone(r["dialog"])
+                self.assertIn("Added to the supplier table.", r["msg"])
+
+    def test_an_edited_supplier_row_is_not_compared_with_itself(self):
+        # #538 row 24: the row's own old match value is not another row, whether the match changes or stays.
+        for scn, match, label in (("editself", "EX-REG-0001", "Example Power"), ("editsame", "billing@example.com", "Example Power Renamed")):
+            with self.subTest(scn):
+                r = self.r[(scn, 1400)]
+                self.assertEqual([w["input"] for w in self.calls(scn, tool="update_values")],
+                                 [{"spreadsheetId": ONE, "range": "'Suppliers'!A5:H5", "values": [
+                                     ["energygrid", match, label, "post", "400-E001", "6100-000", "TX-9", ""]]}])
+                self.assertIsNone(r["dialog"])
+                self.assertIn("Supplier-table row 5 changed.", r["msg"])
+
     def test_a_bill_whose_tick_was_refused_cannot_be_approved_before_the_next_sync(self):
         # #197 row 9: a tick set before the sync has seen the cleared box would never be sent.
         r = self.r[("usedtick", 1400)]
         self.assertEqual(dict(r["approveIds"]), {"courier-fake0000000003": True, "courier-fake0000000007": False,
                                                  "courier-fake0000000008": False})
         self.assertIn("The last tick was not sent. Approve opens after the next sync, within about 15 minutes.", r["wait"])
-        self.assertIn("NOT SENT Not sent for posting: tax_code ZZ", r["wait"])  # the ticked one is not called approved
+        self.assertIn("Not sent Not sent for posting: tax_code ZZ", r["wait"])  # the ticked one is not called approved
         self.assertEqual(r["approveAll"], "Approve all 2")
         self.assertEqual(r["counts"][2], "0")
         raced = self.r[("usedraced", 1400)]
@@ -440,6 +493,194 @@ class PageInChrome(unittest.TestCase):
         for words in ("Not sent for posting: ", "This tick is not used again"):
             self.assertIn("'" + words, sync)
             self.assertIn("'" + words, page)
+
+    # ---- the new design against the page it replaces (#292 row 88)
+    def test_same_rows_words_and_writes_as_the_page_it_replaces(self):
+        before = json.loads(BEFORE.read_text(encoding="utf-8"))
+        self.assertEqual(len(before), 15)
+        for scn, old in before.items():
+            r = self.r[(scn, 1400)]
+            with self.subTest(scn):
+                self.assertEqual(r["counts"], old["counts"])
+                self.assertEqual(r["approveAll"], old["approveAll"])
+                self.assertEqual(r["msg"], old["msg"])
+                self.assertEqual(r["rows"], old["rows"])
+                self.assertEqual(r["dialogs"], old["dialogs"])
+                self.assertEqual({row: {c: len(v["options"]) for c, v in codes.items()} for row, codes in r["codes"].items()},
+                                 {row: {c: n for c, n in codes.items()} for row, codes in old["codes"].items()})
+                self.assertEqual([c["input"] for c in self.calls(scn, tool="update_values")], old["writes"])
+
+    def test_looking_around_reads_and_writes_nothing(self):
+        for (scn, width), r in self.r.items():
+            with self.subTest(scn, width=width):
+                self.assertEqual(r["callsAfter"], len(r["calls"]))
+
+    def test_filters_offer_every_value_the_sheet_has(self):
+        for scn in ("demo", "bills", "usedtick"):
+            with self.subTest(scn):
+                r, rows = self.r[(scn, 1400)], self.r[(scn, 1400)]["tabs"]["Approvals"][1:]
+                names = [o.rstrip("0123456789") for o in r["offered"]["supplier"]]
+                self.assertEqual(names, ["All suppliers"] + sorted({x[1] for x in rows}))
+                self.assertEqual(len(r["offered"]["source"]) - 1, len({x[0].split("-")[0] for x in rows}))
+        self.assertEqual(self.r[("bills", 1400)]["offered"]["check"], ["All invoices", "Something to check", "Nothing to check",
+                         "A code to fix", "GST is not 9%", "Scanned bill", "Sums do not add up"])
+        self.assertEqual(self.r[("demo", 1400)]["offered"]["status"], ["All", "Dry run1", "Held1"])
+
+    # ---- Approve all takes only what is on screen
+    def test_approve_all_without_a_filter_ticks_every_ready_invoice(self):
+        r = self.r[("approveall", 1400)]
+        self.assertEqual([w["input"]["range"] for w in self.calls("approveall", tool="update_values")],
+                         ["'Approvals'!J2", "'Approvals'!J3", "'Approvals'!J4", "'Approvals'!J5"])
+        self.assertIn("These are the 4 on screen.", r["allDialog"])
+        self.assertNotIn("filter", r["allDialog"])
+
+    def test_approve_all_says_what_is_on_screen_and_what_a_filter_hides(self):
+        for width in (1400, 375):
+            with self.subTest(width=width):
+                r = self.r[("filterone", width)]
+                self.assertEqual(r["shownRows"], ["consign-fake-201", "consign-fake-203"])
+                self.assertEqual(r["approveAll"], "Approve all 2 on screen")
+                self.assertEqual(r["hiddenNote"], "A filter hides 2 more invoices ready to approve. Approve all leaves them out.")
+        self.assertEqual(self.r[("filterone", 1400)]["counts"][0], "4")  # the counts are of the whole Sheet
+        # One invoice left on screen: it has its own button, so there is no Approve all and nothing said about it.
+        lone = self.r[("filterlone", 1400)]
+        self.assertEqual((lone["shownRows"], lone["approveAll"], lone["hiddenNote"]), (["consign-fake-204"], None, None))
+
+    def test_approve_all_never_ticks_a_hidden_invoice(self):
+        r = self.r[("filterall", 1400)]
+        self.assertEqual([w["input"] for w in self.calls("filterall", tool="update_values")],
+                         [{"spreadsheetId": ONE, "range": "'Approvals'!J2", "values": [[True]]},
+                          {"spreadsheetId": ONE, "range": "'Approvals'!J4", "values": [[True]]}])
+        self.assertEqual([x[9] for x in r["tabs"]["Approvals"][1:]], [True, False, True, False])
+        self.assertIn("These are the 2 on screen. A filter hides 2 more invoices ready to approve. Approve all leaves them out.", r["allDialog"])
+        for hidden in ("SO-2002", "TT-2004"):
+            self.assertNotIn(hidden, r["allDialog"])
+        self.assertIn("Approved 2 invoices.", r["msg"])
+
+    def ticked(self, scn):
+        return [w["input"]["range"].split("!")[1] for w in self.calls(scn, tool="update_values")]
+
+    def test_approve_all_after_midnight_takes_the_rows_that_were_drawn(self):
+        # Read on 24 Dec at 23:50 with "Past due" on; pressed an hour later, when the row due on 24 Dec is past due too.
+        r = self.r[("midnight", 1400)]
+        self.assertIn("These are the 2 on screen. A filter hides 4 more invoices ready to approve.", r["allDialog"])
+        self.assertNotIn("EX-3003", r["allDialog"])
+        self.assertEqual(self.ticked("midnight"), ["J2", "J3"])
+        self.assertIn("Approved 2 invoices.", r["msg"])
+
+    def test_approve_all_after_midnight_keeps_a_drawn_row_whose_due_choice_changed(self):
+        # "Next 7 days" shows the row due on 24 Dec. An hour later it is past due, but it is still on screen, so it is taken.
+        r = self.r[("midnightweek", 1400)]
+        self.assertIn("These are the 2 on screen.", r["allDialog"])
+        self.assertIn("EX-3003", r["allDialog"])
+        self.assertEqual(self.ticked("midnightweek"), ["J4", "J5"])
+        self.assertIn("Approved 2 invoices.", r["msg"])
+
+    def test_every_filter_shows_its_rows_and_approve_all_follows(self):
+        # Today is 24 Dec 2026: the 23rd is past due, the 31st is the last of the next 7 days, 1 Jan is later.
+        want = {"Past due": ("301 302", 2), "Next 7 days": ("303 304", 2), "Later": ("305", 1), "No due date": ("306", 1),
+                "Consignment": ("301 303 305 306", 4), "Courier": ("302 304", 2),
+                "Something to check": ("302 305", 2), "Nothing to check": ("301 303 304 306", 4),
+                "Sums do not add up": ("302", 1), "Sales report check": ("305", 1)}
+        for width in (1400, 375):
+            mix = self.r[("mix", width)]["mix"]
+            for words, (rows, n) in want.items():
+                with self.subTest(words, width=width):
+                    self.assertEqual(mix[words], {"rows": rows, "all": "Approve all %d on screen" % n if n > 1 else None})
+            self.assertEqual(mix["late"], ["307 Past due", "301 Past due", "302 Past due"])
+
+    def test_no_bill_is_approved_or_changed_without_both_tables(self):
+        # A missing tab or a renamed header, of either table: bills are on hold, consignment invoices go on.
+        for scn, why in (("nosup", "the supplier table"), ("suphead", "the supplier table"),
+                         ("nolists", "the AutoCount lists"), ("listhead", "the AutoCount lists")):
+            with self.subTest(scn):
+                r = self.r[(scn, 1400)]
+                self.assertEqual(self.ticked(scn), ["J2", "J4", "J6", "J7"])
+                self.assertIn("These are the 4 on screen.", r["allDialog"])
+                self.assertEqual(dict(r["approveIds"]), {"courier-fake0000000302": True, "courier-fake0000000304": True})
+                self.assertEqual(r["codesIds"], [])
+                self.assertIn("Bills are on hold: " + why + " could not be read.", r["wait"])
+                self.assertIn("bills cannot be changed or approved here until this is fixed", r["tablesMsg"])
+
+    def test_a_table_lost_while_the_page_is_open_stops_the_write(self):
+        for scn, why in (("lostsup", "the supplier table"), ("lostlists", "the AutoCount lists"), ("lostcode", "the supplier table")):
+            with self.subTest(scn):
+                self.assertEqual(self.ticked(scn), [])
+                self.assertIn("because " + why + " could not be read.", self.r[(scn, 1400)]["msg"])
+        self.assertEqual(self.ticked("lostall"), ["J2", "J4", "J6", "J7"])
+        self.assertIn("Not ticked: Example Courier invoice EC-3002", self.r[("lostall", 1400)]["msg"])
+
+    def test_buttons_that_need_the_lists_are_off_without_them(self):
+        for scn in ("nolists", "listhead"):
+            with self.subTest(scn):
+                r = self.r[(scn, 1400)]
+                self.assertEqual((r["addSupOff"], r["editOff"]), ([True, True], [True, True]))
+        self.assertEqual((self.r[("mix", 1400)]["addSupOff"], self.r[("mix", 1400)]["editOff"]), ([False, False], [False, False]))
+
+    def test_a_changed_total_or_a_row_no_longer_waiting_is_refused(self):
+        r = self.r[("raceall", 1400)]
+        self.assertEqual(self.ticked("raceall"), ["J3", "J5", "J7"])
+        self.assertIn("invoice EX-3001, S$10.00, because its total changed since you looked.", r["msg"])
+        self.assertIn("invoice EX-3003, S$30.00, because it is no longer waiting", r["msg"])
+        self.assertIn("invoice TT-3005, S$50.00, because it is no longer waiting (now HELD).", r["msg"])
+        self.assertIn("Approved 3 invoices.", r["msg"])
+
+    def test_a_row_that_is_in_the_sheet_twice_is_never_ticked(self):
+        r = self.r[("doubled", 1400)]
+        self.assertEqual(self.ticked("doubled"), ["J3", "J4", "J5", "J6", "J7"])
+        self.assertIn("invoice EX-3001, S$10.00, because the row is missing or doubled in the Sheet.", r["msg"])
+
+    def test_an_undo_is_refused_when_the_invoice_is_no_longer_posted(self):
+        for scn, now in (("undoheld", "HELD"), ("undotwice", "POSTED")):
+            with self.subTest(scn):
+                self.assertEqual(self.ticked(scn), [])
+                self.assertIn(f"invoice EC-3009, S$90.00, because it is no longer posted (now {now}).", self.r[(scn, 1400)]["msg"])
+
+    def test_an_undo_needs_neither_table(self):
+        # The sync cancels a posted bill without the supplier table or the lists.
+        for scn in ("undonosup", "undolostlists"):
+            with self.subTest(scn):
+                self.assertEqual(self.ticked(scn), ["K10"])
+                self.assertIn("Undo asked for 1 invoice.", self.r[(scn, 1400)]["msg"])
+
+    def test_a_row_that_moved_while_writing_is_reported(self):
+        r = self.r[("moved", 1400)]
+        self.assertEqual(self.ticked("moved"), ["J5"])
+        self.assertIn("Check the Sheet now.", r["msg"])
+        self.assertIn("Sheet row 5 was ticked for Example Courier invoice EC-3004", r["msg"])
+        self.assertIn("that row now holds Test Trail Supplies invoice TT-3005", r["msg"])
+        self.assertNotIn("Approved 1", r["msg"])
+
+    def test_a_supplier_row_needs_all_three_codes(self):
+        self.assertEqual(self.r[("nocode", 1400)]["form"], {"#supCreditorBar": "Creditor is empty", "#supAccountBar": "Account is empty",
+                                                            "#supTaxBar": "Tax code is empty"})
+        self.assertEqual(self.calls("nocode", tool="update_values"), [])
+
+    def test_a_double_tap_never_confirms(self):
+        self.assertEqual(self.r[("doubletap", 1400)]["form"], {"open": True, "calls": 0})
+        self.assertEqual(self.ticked("doubletap"), ["J5"])  # a press after half a second does
+
+    def test_posted_and_held_show_the_due_date_and_what_was_odd(self):
+        for width in (1400, 375):
+            r = self.r[("mix", width)]
+            with self.subTest(width=width):
+                self.assertIn("19 Dec 2026", r["posted"])
+                self.assertIn("29 Dec 2026", r["posted"])
+                self.assertIn("Sums do not add up GST is not 9% Scanned bill Total much higher than usual", r["posted"])
+                self.assertIn("18 Dec 2026", r["other"])
+                self.assertNotIn("Past due", r["posted"] + r["other"])  # nothing is late once it is posted or held
+                self.assertEqual(r["lists"], "AutoCount lists as at 9 Dec 2026, 09:45")
+        self.assertIsNone(self.r[("nolists", 1400)]["lists"])
+
+    def test_a_refused_undo_says_so_and_why(self):
+        words = "Undo refused (undo_fake_reason): the PI is still in AutoCount. Clear Undo, then tick it again to retry."
+        posted = self.r[("mix", 1400)]["posted"]
+        self.assertEqual(posted.count(words), 2)
+        self.assertEqual(posted.count("Undo refused Clear Undo in the Sheet."), 1)
+        self.assertEqual(posted.count("Undo is cleared. Wait for the next sync, within about 15 minutes, before you ask again."), 1)
+        self.assertNotIn("Undo asked", posted)
+        sync = (ROOT / "n8n-workflows" / "ap_approvals_sync.workflow.json").read_text(encoding="utf-8")
+        self.assertIn("note: 'Undo refused (' + r.reason + ')", sync)
 
     def test_change_a_code_then_approve(self):
         r = self.r[("setcode", 1400)]
@@ -491,7 +732,7 @@ SHOT_PAGE = """<script>window.__AP_SCENARIO = %s;</script><script>%s</script>%s"
 def write_screenshots(out_dir):
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
-    page, stub = PAGE.read_text(encoding="utf-8"), STUB.read_text(encoding="utf-8")
+    page, stub = built_page(), STUB.read_text(encoding="utf-8")
     shots = [("demo", 1400, 1500, "desktop"), ("demo", 375, 3300, "phone"), ("several", 375, 900, "phone-several"),
              ("zero", 1400, 700, "desktop-zero"), ("bills", 1400, 2400, "desktop-bills"), ("bills", 375, 4400, "phone-bills")]
     with tempfile.TemporaryDirectory() as tmp:

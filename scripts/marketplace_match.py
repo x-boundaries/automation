@@ -205,6 +205,11 @@ class Booked:
         return set(self.documents("CN")) - {l.doc_no for l in self.of("CN") if l.kind == "product" and l.qty}
 
     @property
+    def gives_back_no_item(self):
+        """Whether a credit note has no amount for any item, so that it is no part of a refund."""
+        return bool(set(self.documents("CN")) - {l.doc_no for l in self.of("CN") if l.kind == "product" and l.cents})
+
+    @property
     def credited_at_its_own_price(self):
         """Every credit note names an item, at the unit price it has on this invoice, and no discount the invoice lacks."""
         value, invoiced, credited = Counter(), self.units("IV"), self.units("CN")
@@ -360,6 +365,10 @@ class Matcher:
                 if result.reason != NO_STATEMENT:
                     result.statement = self.ex(order.total())
                     result.gap = booked.total() - result.statement
+                if own.of("CN") and self._refund_given_back(order):  # the sale may stand, also when nothing is open here
+                    result.stray_credit = True
+                    result.note = "; ".join(filter(None, (
+                        result.note, "Shopee gave the refund back, so a credit note here may belong to another order")))
             if misfits:
                 self._name_misfits(result, booked, misfits)
             results.append(result)
@@ -620,6 +629,11 @@ class Matcher:
         """Shopee can give back more than it took under the same name. That is money paid to us, not a refund."""
         return max(0, sum(l.cents for l in order.named(ms.SHOPEE_LATER_REFUND)))
 
+    @staticmethod
+    def _refund_given_back(order):
+        """Not the compensation for a lost parcel: there the goods are gone, and the credit note is right."""
+        return Matcher._more_given_back(order) > 0 or bool(order.named(ms.SHOPEE_REFUND_PAID_BACK))
+
     def _partly_credited(self, booked, missing):
         """The refund less every amount the credited items and discounts can add up to, earlier refund first. The total tells which."""
         refund, later = -missing[REFUND], -missing[LATER_REFUND]
@@ -680,7 +694,9 @@ class Matcher:
             result.note = f"The {'refund line on the invoice' if by_line else 'credit note'} covers the refund"
             if surplus:
                 result.note += ". More than that is credited, so a credit note may belong to another order"
-                result.stray_credit = True
+            elif booked.gives_back_no_item:
+                result.note += ". Another credit note gives back no item, so it may belong to another order"
+            result.stray_credit = surplus or booked.gives_back_no_item
         else:
             held = ["the sale is not on a statement yet, so only the refund is known"]
             if line:
@@ -1032,9 +1048,10 @@ def _print_sales(sales, newest_returns, read_on, again):
     for (month, platform), orders in sales.late_returns().items():
         many = ("s", "have") if orders > 1 else ("", "has")
         print(f"  CHECK: {orders} {platform} order{many[0]} of {month} {many[1]} a new return on the list, but this run does not read that month. Run {month} again")
-    for (month, platform), (orders, reasons) in sales.left_open().items():
+    for (month, platform), (orders, reasons, can_settle) in sales.left_open().items():
         many = "s of {} are" if orders > 1 else " of {} is"
-        print(f"  CHECK: {orders} {platform} order{many.format(month)} still open, but this run does not read that month. Run {month} again")
+        then = f"Run {month} again" if can_settle else f"A new run cannot settle {'them' if orders > 1 else 'it'} yet"
+        print(f"  CHECK: {orders} {platform} order{many.format(month)} still open, but this run does not read that month. {then}")
         for why, waiting in reasons.items():
             print(f"         {waiting} order{' waits' if waiting == 1 else 's wait'} for: {why}")
     if again:

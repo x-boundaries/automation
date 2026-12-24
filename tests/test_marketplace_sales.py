@@ -2050,6 +2050,59 @@ class KeptShareTest(ConfirmedCase):
         self.run_sales("last", previous="newest too", month="2027-02", fill=False)
         self.assertNotIn("does not read that month", self.stdout)
 
+    def closed(self, order, status="CLOSED"):
+        self.shopee_sold(order, 10900)
+        self.came_back(order, "SKU-A", status=status)
+
+    def test_no_new_run_is_asked_for_when_only_closed_returns_are_left(self):
+        """Only Shopee's own deductions settle them, and no export shows those (#520 row 67)."""
+        left = "still open, but this run does not read that month."
+        waits = f"for: {ClosedReturnTest.CLOSED}"
+        self.closed(self.ORDER)
+        self.run_sales("january")
+        self.february("february", "january")
+        self.assertIn(f"CHECK: 1 Shopee order of 2026-11 is {left} A new run cannot settle it yet\n         1 order waits {waits}\n", self.stdout)
+        self.assertNotIn("Run 2026-11 again", self.stdout)
+
+    def test_two_closed_returns_ask_for_no_new_run_either(self):
+        self.closed(self.ORDER)
+        self.closed("2611FAKE000002")
+        self.run_sales("january")
+        self.february("february", "january")
+        self.assertIn("CHECK: 2 Shopee orders of 2026-11 are still open, but this run does not read that month. A new run cannot settle them yet\n"
+                      f"         2 orders wait for: {ClosedReturnTest.CLOSED}\n", self.stdout)
+
+    def test_a_new_run_is_asked_for_when_it_can_settle_one_of_the_orders_or_a_part_of_it(self):
+        """Another order that waits, and a closed return whose order waits for something else too."""
+        def other_order():
+            self.closed("2611FAKE000002", status="PROCESSING")
+
+        def same_order():
+            self.came_back(self.ORDER, "SKU-A", status="PROCESSING", number="R2")
+        for more, told in ((other_order, "2 Shopee orders of 2026-11 are"), (same_order, "1 Shopee order of 2026-11 is")):
+            with self.subTest(more.__name__):
+                self.setUp()
+                self.shopee_sold(self.ORDER, 10900, items=[("SKU-A", 2, 10900)])
+                self.came_back(self.ORDER, "SKU-A", status="CLOSED")
+                more()
+                self.run_sales("january")
+                self.february("february", "january")
+                self.assertIn(f"CHECK: {told} still open, but this run does not read that month. Run 2026-11 again\n", self.stdout)
+                self.assertNotIn("cannot settle", self.stdout)
+
+    def test_a_confirmed_older_month_with_an_open_order_is_named_and_says_no_day(self):
+        self.shopee_sold(self.ORDER, 10900)
+        self.run_sales("january")
+        path = self.dir / "january" / "reported.json"  # as a later run leaves it when a return starts after the month was Confirmed
+        kept = json.loads(path.read_text(encoding="utf-8"))
+        entry = kept["months"]["2026-11"]["Shopee"]
+        entry["open"], entry["orders"][self.ORDER]["why"] = 1, "a return is still usual until 2026-12-15"
+        path.write_text(json.dumps(kept), encoding="utf-8")
+        self.assertIsNotNone(entry["confirmed"])
+        self.february("february", "january")
+        self.assertIn("CHECK: 1 Shopee order of 2026-11 is still open, but this run does not read that month. Run 2026-11 again\n"
+                      "         1 order waits for: a return is still usual\n", self.stdout)
+
     def test_an_entry_after_the_day_autocount_was_read_does_not_help(self):
         self.sold()["Transaction Date"] = "28 Dec 2026"  # 34 days before 31 January
         self.report_goes_to("28 Feb 2027")
