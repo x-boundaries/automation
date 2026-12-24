@@ -661,7 +661,8 @@ class ClassifyTests(unittest.TestCase):
     def test_a_github_notice_that_quotes_a_bill_is_ignored(self) -> None:
         # GitHub mails an issue's title and comments, which can name SIMBA and its sender; they are never a bill.
         def notice(sender):
-            return decision_for(message([("From", sender), ("Subject", "Re: [example/repo] SIMBA Invoice")], plain=body_text()))
+            return decision_for(message([("From", sender), ("Subject", "Re: [example/repo] SIMBA Invoice")],
+                                        plain="From: Simba Mobile <bills@my.simba.sg>\n" + body_text()))  # personal-data-guard: allow SIMBA's published billing sender address, not a person
         decision = notice("Someone <notifications@github.com>")  # personal-data-guard: allow GitHub's notification sender, not a person; pii-guard: allow (GitHub's notification sender)
         self.assertEqual(("IGNORE", "GITHUB_NOTICE", [], ""),
                          (decision["route"], decision["kind"], decision["review_reasons"], decision["pdf_url"]))
