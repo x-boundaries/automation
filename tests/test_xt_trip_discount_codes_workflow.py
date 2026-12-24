@@ -4251,9 +4251,9 @@ class XtFollowUpRowsTests(XtBase):
     def sheet_rollbacks(self):
         runbook = RUNBOOK.read_text(encoding="utf-8")
         cells = {line.split("|")[1].strip(): line.rstrip().rstrip("|").split("|")[-1]
-                 for line in runbook.splitlines() if re.match(r"\| X1[467] \|", line)}
-        self.assertEqual(sorted(cells), ["X14", "X16", "X17"])
-        start = "**Sheet rollback rules (X14, X16 and X17):**"
+                 for line in runbook.splitlines() if re.match(r"\| X1[1467] \|", line)}
+        self.assertEqual(sorted(cells), ["X11", "X14", "X16", "X17"])
+        start = "**Sheet rollback rules (X11, X14, X16 and X17):**"
         self.assertEqual(runbook.count(start), 1)
         rules = runbook[runbook.index(start):runbook.index("**Live-update pause")]
         numbered = dict(re.findall(r"^(\d)\. (.*)$", rules, re.M))
@@ -4293,6 +4293,34 @@ class XtFollowUpRowsTests(XtBase):
             self.assertIn(text, rule["2"])
         self.assertIn("if its name has moved or gone, stop and report", rule["3"])
         self.assertIn("matching rows by their words and not by their row number", rule["4"])
+
+    # X11 (live) wrote a column in the tab that holds the travellers' data, and its live report gives some of its texts
+    # only by their meaning. A `Cancelled` the consultant picked is not X11's, so the column is deleted only when blank.
+    def test_x11_rollback_keeps_the_consultants_picks_and_saves_no_traveller_data(self):
+        x11 = self.sheet_rollbacks()[0]["X11"]
+        for text in ("Only after X12 is rolled back", "-x11-rollback-before.md", "hold only row 1's headers and the `Trip "
+                     "status` column, because no traveller's data goes into the mailbox",
+                     "The names are the `Trip status` header, the `CANCELLED` status on both other tabs, and items 4, 8, 9, "
+                     "11 and 12", "come from its live report", "version history of 17 Dec 2026 between 21:54 and 22:04 SGT",
+                     "and leave them and report it if they cannot be read there", "delete it only if every cell below the header is blank",
+                     "then the column stays and is reported", "`CANCELLED` goes back to the `(spare)` it replaced",
+                     "each only if it still reads as X11 wrote it", "put back only the column letters X11 changed, and only "
+                     "if the column was deleted", "If another column is gone in place of `Trip status`, stop and report"):
+            self.assertIn(text, x11)
+        self.assertIn("a column by its header", self.sheet_rollbacks()[2]["2"])
+        # Why a column left standing is safe: the workflow reads only the columns its layout names.
+        self.assertIn("adding other columns is fine", RUNBOOK.read_text(encoding="utf-8"))
+
+    # The X16 edit itself: its check afterwards leaves a colleague's edit alone too, and puts back only its own slip.
+    def test_x16_check_after_the_edit_reports_any_other_difference_and_leaves_it(self):
+        (x16,) = [line for line in RUNBOOK.read_text(encoding="utf-8").splitlines() if line.startswith("| X16 |")]
+        what = x16.split("|")[3]
+        check = what[what.index("After the edit, read every cell of the tab again"):]
+        for text in ("matching rows as in rule 4 of the sheet rollback rules below", "Any other difference is someone's edit: "
+                     "name it in the report and leave it as it is", "The one exception is a slip of this step itself, a wrong "
+                     "cell that now holds one of the new words"):
+            self.assertIn(text, check)
+        self.assertNotIn("is put back from the before-copy at once", what)
 
     # X14 ran without saving a copy, so its live report gives the words it wrote. The text also names what a plain
     # compare would trip on: the rows below the removed row move up, and saving the validation rule in Chrome resets its
