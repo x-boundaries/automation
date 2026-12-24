@@ -6,7 +6,7 @@
   "record_dir": "REPLACE_WITH_FULL_PATH_TO_A_PRIVATE_RECORD_FOLDER",
   "max_age_minutes": 70,
   "way_days": 14,
-  "consignment_groups": [],
+  "consignment_groups": ["REPLACE_WITH_CONSIGNMENT_ITEM_GROUP"],
   "total": { "label": "Shops and online total", "header": "Reorder Level: Total" },
   "places": [
     { "id": "main", "label": "Example main store", "code": "REPLACE_WITH_MAIN_STORE_CODE", "header": null,

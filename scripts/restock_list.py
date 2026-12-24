@@ -93,7 +93,7 @@ DATE_NUMBERS = range(36526, 73051)
 DATE_TEXT_RE = re.compile(r"\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}|\d.*\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)|"
                           r"\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b.*\d", re.IGNORECASE)
 COLUMN_EMPTIED = "column_emptied"
-ROW_REASONS = ("no_item_code", "not_in_autocount", "consignment", "two_levels")
+ROW_REASONS = ("no_item_code", "not_in_autocount", "consignment", "part_units", "two_levels")
 # Every reason a level is not used, in the words of the email and the page.
 REASON_WORDS = {
     "not_whole_number": "the level is not a whole number",
@@ -104,6 +104,7 @@ REASON_WORDS = {
     "no_item_code": "there is a level but no item code",
     "not_in_autocount": "the item code is not an active item in AutoCount",
     "consignment": "a consignment item is not watched",
+    "part_units": "AutoCount shows part of a unit for this item, in stock or on order",
     "two_levels": "another row has a different level for this item",
     COLUMN_EMPTIED: "the column had levels last week and has none now",
 }
@@ -433,7 +434,8 @@ def judge(places, units, levels, way_is_recent):
 
     A place is low at or below its own level and needs enough to be one above it. Each low place gets one answer:
     `on_the_way`, `move` (others can spare enough) or `order`. The place that needs least goes first, so that most
-    places are helped, and the same units are never promised twice. A giver keeps one more than its own level.
+    places are helped, and the same units are never promised twice in a `move`. A giver keeps one more than its own level.
+    `can_move_now` of an `order` promises nothing: it is for that place by itself, so two places can show the same units.
     """
     have = {p.id: units.get(p.id, 0) for p in places}
     stock = sum(have[p.id] for p in places if p.in_total)
@@ -470,7 +472,13 @@ def judge(places, units, levels, way_is_recent):
 # The list (pure): xb.restock_list.v1
 # --------------------------------------------------------------------------------------------- #
 
-def usable_levels(settings, rows, stock):
+def _whole_units(settings, code, stock, on_order):
+    """False when a place of the settings, or an open order, has part of a unit: the rule counts whole ones only."""
+    units = stock.units.get(code, {})
+    return all(float(n).is_integer() for n in (on_order.get(code, 0), *(units.get(p.code, 0) for p in settings["places"])))
+
+
+def usable_levels(settings, rows, stock, on_order):
     """({item code: {TOTAL or place id: level}}, problems): every cell checked, every one that is not used named."""
     keys = [key for key, _ in level_columns(settings)]
     levels, clashes, problems = {}, set(), []
@@ -492,6 +500,8 @@ def usable_levels(settings, rows, stock):
             problems.append(Problem(row[0], None, code, "not_in_autocount"))
         elif item["group"] in settings["consignment_groups"]:
             problems.append(Problem(row[0], None, code, "consignment"))
+        elif not _whole_units(settings, code, stock, on_order):
+            problems.append(Problem(row[0], None, code, "part_units"))
         else:
             mine = levels.setdefault(code, {})
             for key, level in found.items():
@@ -531,11 +541,7 @@ def is_low(size):
 
 def _size_entry(settings, code, levels, stock, on_order, today):
     places, item = settings["places"], stock.items[code]
-    units = {p.id: stock.units.get(code, {}).get(p.code, 0) for p in places}
-    waiting = on_order.get(code, 0)
-    _need(all(n == int(n) for n in units.values()), sw.HOLD_UNREADABLE, "stock")
-    _need(waiting == int(waiting), sw.HOLD_UNREADABLE, "orders")
-    units = {place: int(n) for place, n in units.items()}
+    units = {p.id: int(stock.units.get(code, {}).get(p.code, 0)) for p in places}  # whole: usable_levels has checked
     way = [stock.moved.get((code, p.code)) for p in places if p.on_the_way]
     recent = bool(way) and way[0] is not None and (today - way[0]).days <= settings["way_days"]
     result = judge(places, units, levels, recent)
@@ -548,7 +554,7 @@ def _size_entry(settings, code, levels, stock, on_order, today):
         "answer": {place: a["state"] for place, a in answers.items()},
         "can_spare": {place: a["can_spare"] for place, a in answers.items() if "can_spare" in a},
         "can_move_now": {place: a["can_move_now"] for place, a in answers.items() if "can_move_now" in a},
-        "to_order": result["to_order"], "on_order": int(waiting), "count_needed": any(n < 0 for n in units.values()),
+        "to_order": result["to_order"], "on_order": int(on_order.get(code, 0)), "count_needed": any(n < 0 for n in units.values()),
     }
 
 
@@ -576,7 +582,7 @@ def _iso(moment):
 
 def build_list(settings, levels, stock, on_order, now, run_id, filled):
     """The list file: every size with a usable level, and every cell that could not be used."""
-    watched, problems = usable_levels(settings, levels.rows, stock)
+    watched, problems = usable_levels(settings, levels.rows, stock, on_order)
     # No usable level at all is a wiped column or the wrong tab, never "nothing to do".
     _need(watched, sw.HOLD_UNREADABLE, "levels", "no_levels")
     problems = emptied_columns(settings, levels.rows, filled, now.date()) + problems
@@ -593,21 +599,37 @@ def build_list(settings, levels, stock, on_order, now, run_id, filled):
     }
 
 
+def _put_back(path, data):
+    """The last good list again, after a write that did not end well."""
+    try:
+        if path.read_bytes() != data:
+            path.write_bytes(data)
+    except OSError:
+        pass  # the caller tries again, and says so when nothing helps
+
+
 def write_list(folder, payload):
-    """True when the file reads back as written. It is written over in place: Google Drive keeps a stray copy of a file
-    that a rename replaces. A moment's lock by Drive is waited out."""
+    """True when the file reads back as written; otherwise the last good list is put back. It is written over in place:
+    Google Drive keeps a stray copy of a file that a rename replaces. A moment's lock by Drive is waited out."""
     path = Path(folder) / LIST_FILE
     data = json.dumps(payload, separators=(",", ":")).encode("ascii")
+    before, written = None, False
     for wait in (1, 3, 0):
         try:
+            if before is None:
+                before = path.read_bytes() if path.exists() else b""
             with open(path, "wb") as stream:
                 stream.write(data)
                 stream.flush()
                 os.fsync(stream.fileno())
-            if path.read_bytes() == data:
-                return True
+            written = path.read_bytes() == data
         except OSError:
             pass
+        finally:  # also when the run itself is stopped here
+            if before and not written:
+                _put_back(path, before)
+        if written:
+            return True
         _sleep(wait)
     return False
 

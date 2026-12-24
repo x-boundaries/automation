@@ -172,6 +172,11 @@ class ReaderTests(unittest.TestCase):
         self.assertEqual(set(answer), {"ok", "schema", "run_id", "read_at", "headers", "rows"})
         self.assertRegex(answer["read_at"], r"\A\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z\Z")
 
+    def test_a_level_typed_below_the_last_item_code_still_comes_back(self):
+        """Google ends each column at its last filled cell, so here the code column is the shorter one."""
+        status, answer = self.call(item("FAKE-1", 5, "", "", ""), item("", "", "", "", ""), item("", "", 7, "", ""))
+        self.assertEqual((status, answer["rows"]), (200, [[2, "FAKE-1", 5, None, None, None], [4, None, None, 7, None, None]]))
+
     def test_only_the_header_row_and_our_own_columns_are_asked_for(self):
         self.call(item("FAKE-1", 5, 1, 1, 1))
         header, columns = map(unquote, self.walk.google.urls)
@@ -261,6 +266,7 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(NODES["Reorder Levels Webhook"]["parameters"]["path"], "REPLACE_WITH_REORDER_LEVELS_WEBHOOK_PATH")
         self.assertEqual(WORKFLOW["settings"]["saveDataSuccessExecution"], "none")
         self.assertEqual(WORKFLOW["settings"]["saveDataErrorExecution"], "none")
+        self.assertIs(WORKFLOW["settings"]["availableInMCP"], False)
 
     def test_it_can_only_read(self):
         calls = [n for n in WORKFLOW["nodes"] if n["type"] == "n8n-nodes-base.httpRequest"]

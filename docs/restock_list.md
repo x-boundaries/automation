@@ -28,10 +28,11 @@ A place, or the total, is **low** when its stock is at or below its level.
 | --- | --- |
 | On the way | What is on the way is enough |
 | Move | What is on the way plus what the other places can spare is enough. The list says who can spare how much |
-| Order | It is not enough. The list says how many could be moved now |
+| Order | It is not enough. The list says how many could be moved now, for this place by itself |
 
 - **What a place can spare:** its stock down to one above its own level. A place without a level can give everything it has. Wholesale never gives.
-- **The place that needs least goes first,** and the same units are never promised twice. The main store is asked first.
+- **The place that needs least goes first,** and the same units are never promised twice in a Move. The main store is asked first.
+- **"Could be moved now" is not a promise.** The list says it for each Order place by itself (`can_move_now`), so two places can show the same units. The page must say so beside the figure and never add them up. The email does not show it.
 - **What to order:** low in total says order, once, for the total. Otherwise the places with the answer Order.
 - **On order** (open purchase orders) is shown, never added to the stock.
 
@@ -46,7 +47,7 @@ Made-up examples, with a level of 3 for the shop and 6 for the marketplaces:
 
 ## Levels that cannot be used
 
-The sheet has its own rule for these cells, but a pasted value or a new row can get past it. So the job checks every cell. A cell it cannot use loses only that one level; the item's other levels still count. The email and the list name the row and the column.
+The sheet has its own rule for these cells, but a pasted value or a new row can get past it. So the job checks every cell. A cell it cannot use loses only that one level; the item's other levels still count. A row it cannot use loses only that row. The email and the list name the row and the column.
 
 | The email says | Do |
 | --- | --- |
@@ -58,12 +59,15 @@ The sheet has its own rule for these cells, but a pasted value or a new row can 
 | there is a level but no item code | Fill in the item code |
 | the item code is not an active item in AutoCount | Check the code against AutoCount, also its leading zeros |
 | a consignment item is not watched | Remove the level |
+| AutoCount shows part of a unit for this item, in stock or on order | Correct the count or the order in AutoCount: it says 2.5, for example. The whole size is off the list until then |
 | another row has a different level for this item | Keep one row for the item, or make the levels the same. That level is not used until then |
 | the column had levels last week and has none now | Undo the change in the sheet's version history. If it was on purpose, do nothing: it stops after a Monday or two |
 
 ## The checks (all or nothing)
 
-The list is written only when all of these hold. Otherwise the last good list stays, with its time on it.
+The list is written only when all of these hold. Otherwise the last good list stays, with its time on it. When the write itself fails, the run puts the last good list back and ends with an error.
+
+**A run that is cut off while it writes** (the PC loses power, or the task is ended) can leave an empty or half-written `restock_list.json`. It cannot be read as a list, so nobody sees wrong figures; the page should then say that the list is being written. The next good hour replaces it.
 
 1. The reader answers, for exactly this request, within the last few minutes. Each of the wanted headers is in the sheet exactly once.
 2. At least one level can be used.
@@ -94,7 +98,7 @@ Before the job posts the email, it reads its own text back and counts again. An 
 | Monday 13:15 to 23:15 | Sends no email. Only an alert that did not go out is tried again |
 | Tuesday to Sunday | Writes the list only. The email can be sent by hand: `run --email` |
 
-If the PC was off at 12:15 on Monday, the first run after it is the last try.
+If the PC was off at 12:15 on Monday, the first run after it is the last try. **One exception:** when the task cannot read its own note (`unreadable`, `state`), only the 12:15 run sends the alert. With the PC off at that time, no alert goes at all that Monday, and no email either.
 
 **Nobody is told by itself when the task did not run, or when n8n gave no answer.** Daily health counts a send that n8n could not hand on, but it does not watch this task's own result yet. That is a condition of step 6 below.
 
@@ -108,7 +112,7 @@ The alert is `[ Weekly Restock ] Email Not Sent`. Its last line reads `Code: <ho
 | `files_missing` | `levels` | n8n did not answer, the reader is not published, or Google refused (`LEVELS_GOOGLE_REFUSED`: the sheet, its tab or the account's access) | Check n8n, then the reader's `Sheet Settings` and credential |
 | `stale_data` | `stock` | The hourly export has stopped | Check the stock export's own alerts |
 | `unreadable` | `levels` | A header is missing or there twice (`LEVELS_HEADER_MISSING`, `LEVELS_HEADER_TWICE`), a column was moved while it was read (`LEVELS_SHEET_CHANGED`), or no level can be used (`no_levels`) | Put the headers back exactly as they were. Columns may be moved, not renamed |
-| `unreadable` | `stock`, `orders` | A half-synced file, a file in a new form, or a place code that AutoCount does not have (`place_code_unknown`) | Wait for the next hour. If it repeats, check the place codes in the settings, then report it with the run id |
+| `unreadable` | `stock`, `orders` | A half-synced file, a file in a new form, or a place code that is not in the stock file (`place_code_unknown`): mistyped, or a new place that no goods have moved to yet | Wait for the next hour. If it repeats, check the place codes in the settings; take a new place out until it has stock. Then report it with the run id |
 | `unreadable` | `state` | The task cannot read its own note of what it already sent (`restock_list_state.json` in the record folder). It sends no email, so nothing goes twice. The list is still written | Look at the file. Move it aside only if this week's email has not arrived |
 | `tie_out` | `stock`, `orders` | A file does not match its manifest, or the two files are from different runs: usually a sync caught half-way | Wait for the next hour. If it repeats, report it with the run id |
 | `report_invalid` | `report` | The built email broke one of its own rules: a bug | Report it with the run id and the `reason` |
@@ -126,13 +130,13 @@ Copy [`config/restock_list.example.json`](../config/restock_list.example.json) t
 | `record_dir` | A private folder for the state file and one record per week |
 | `max_age_minutes` | `70`: how old the stock may be |
 | `way_days` | `14`: how long goods on the way count for a single place |
-| `consignment_groups` | AutoCount item groups that are never watched |
+| `consignment_groups` | AutoCount item groups that are never watched, because the stock is not ours. `[]` only when there are none |
 | `total` | The name of the total in the email, and its column header |
 | `places` | One entry per place: `id`, `label` (at most 30 characters), `code` (AutoCount location), `header` (its level column, or `null`), `in_total`, `gives`, `on_the_way`. The order is the order in which they are asked to give stock |
 | `levels` | The reader's address, header name and Credential Manager entry. `timeout_seconds` 60 |
 | `send` | The send workflow's address, header name and Credential Manager entry. `enabled` stays `false` until step 4 |
 
-**A new place:** add its column to the sheet with the header `Reorder Level: <name>`, then its entry to `places`. The code does not change. A place that is in AutoCount but not in the settings is not counted anywhere, so add it here when it opens.
+**A new place:** add its column to the sheet with the header `Reorder Level: <name>`, then its entry to `places`. Add the entry only after goods have moved there: until then AutoCount's stock file does not name the place, and the list is held for every place (`place_code_unknown`). `check` shows whether it is known. The code does not change. A place that is in AutoCount but not in the settings is not counted anywhere, so add it here when it opens.
 
 ## Commands
 

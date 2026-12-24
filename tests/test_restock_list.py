@@ -140,6 +140,11 @@ class RuleTests(unittest.TestCase):
         self.assertEqual(self.states(r), {"shop": "move", "market": "order"})
         self.assertEqual(r["places"]["market"]["can_move_now"], 0, "the same units are never promised twice")
 
+    def test_what_can_move_now_is_said_for_each_order_place_by_itself(self):
+        r = self.judge(dict(main=4, shop=0, market=0), dict(shop=5, market=6))
+        self.assertEqual(self.states(r), {"shop": "order", "market": "order"})
+        self.assertEqual([r["places"][p]["can_move_now"] for p in ("shop", "market")], [4, 4], "one and the same 4 units")
+
     def test_the_total_counts_the_right_places_and_takes_off_a_minus(self):
         r = self.judge(dict(main=5, shop=-2, market=3, wholesale=50, way=4), dict(total=10), recent=False)
         self.assertEqual((r["stock"], r["total_low"]), (10, True))
@@ -440,6 +445,52 @@ class ListTests(RestockFolder):
             code, summary = self.hour(MONDAY.replace(hour=6))
         self.assertEqual((code, summary["outcome"]), (1, "list_not_written"))
 
+    def test_a_write_that_fails_or_is_stopped_puts_the_last_good_list_back(self):
+        self.example()
+        target = self.list_dir / rl.LIST_FILE
+        self.assertEqual(self.hour(MONDAY.replace(hour=5))[0], 0)
+        good, real = target.read_bytes(), open
+
+        class Broken:
+            """The list file, whose write ends half-way with `fault`. It is empty from the moment it is opened."""
+
+            def __init__(self, fault):
+                self.fault = fault
+
+            def __call__(self, path, *mode, **more):
+                self.stream = real(path, *mode, **more)
+                return self if Path(path) == target else self.stream
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self.stream.close()
+
+            def write(self, data):
+                self.stream.write(data[:len(data) // 2])
+                self.stream.flush()
+                raise self.fault
+
+        with unittest.mock.patch.object(rl, "_sleep", lambda s: None):
+            with unittest.mock.patch.object(rl, "open", Broken(OSError(28, "No space left")), create=True):
+                code, summary = self.hour(MONDAY.replace(hour=6))
+            self.assertEqual((code, summary["outcome"]), (1, "list_not_written"))
+            self.assertEqual(target.read_bytes(), good)
+            with unittest.mock.patch.object(rl, "open", Broken(KeyboardInterrupt()), create=True):
+                with self.assertRaises(KeyboardInterrupt):
+                    self.hour(MONDAY.replace(hour=6))
+            self.assertEqual(target.read_bytes(), good)
+            # The next good hour writes as always.
+            self.assertEqual(self.hour(MONDAY.replace(hour=7))[0], 0)
+        self.assertEqual(self.the_list()["built_at"], "2026-12-28T07:15:00+08:00")
+
+    def test_a_list_that_a_stopped_run_left_half_written_is_replaced(self):
+        self.example()
+        (self.list_dir / rl.LIST_FILE).write_bytes(b'{"schema":"xb.rest')
+        self.assertEqual(self.hour(MONDAY.replace(hour=5))[0], 0)
+        self.assertEqual(self.the_list()["counts"]["sizes"], 9)
+
     def test_goods_on_the_way_help_a_place_for_fourteen_days_and_always_count_in_the_total(self):
         for days, answer in ((0, "on_the_way"), (14, "on_the_way"), (15, "order"), (None, "order")):
             with self.subTest(days=days):
@@ -524,6 +575,21 @@ class ListTests(RestockFolder):
         self.level("FAKE-2", total=1)
         self.assertEqual([s["code"] for s in self.problems()[1]["sizes"]], ["FAKE-2"])
 
+    def test_a_size_with_part_units_is_named_and_the_others_stay_on_the_list(self):
+        for code in ("FAKE-STOCK", "FAKE-ORDER", "FAKE-ELSEWHERE", "FAKE-CLOSED"):
+            self.item(code, units=dict(main=1))
+            self.level(code, total=3)
+        self.stock[0][2] = 2.5
+        self.order("FAKE-ORDER", 4.5)
+        self.stock.append(["FAKE-ELSEWHERE", "LOC-DEFECT", 0.5, None])      # a place that counts nowhere
+        self.order("FAKE-CLOSED", 4.5, state=po.RECEIVED)
+        self.item("FAKE-UNWATCHED", units=dict(main=0.5))
+        problems, payload = self.problems()
+        self.assertEqual(problems, [(2, None, "part_units"), (3, None, "part_units")])
+        self.assertEqual([s["code"] for s in payload["sizes"]], ["FAKE-CLOSED", "FAKE-ELSEWHERE"])
+        self.assertIn(["Row 2: AutoCount shows part of a unit for this item, in stock or on order"],
+                      self.cells(rl.build_notice(payload, MONDAY.date()), "Please fix in the stock master sheet"))
+
     def test_the_place_settings_decide_not_their_names(self):
         """A place added later is one more line in the settings and one more column in the sheet."""
         extra = {"id": "kiosk", "label": "Example kiosk", "code": "LOC-KIOSK", "header": "Reorder Level: Example Kiosk",
@@ -600,7 +666,7 @@ class HoldTests(RestockFolder):
         good = self.index()
         changes = [
             dict(schema="xb.other"), dict(schema_version=2), dict(item_fields=good["item_fields"][:-1]), dict(items=[["x"]]),
-            dict(stock_fields=["item", "location", "last_movement", "qty"]), dict(stock=[[0, 1, 1.5, None]]),
+            dict(stock_fields=["item", "location", "last_movement", "qty"]),
             dict(stock=[[0, 0, True, None]]), dict(stock=[[0, 99, 1, None]]), dict(stock=[[-1, 0, 1, None]]),
             dict(stock=[[0, 0, 1, "yesterday"]]), dict(stock=[[0, 0, 1, None]] * 2), dict(items=good["items"][:1] * 2),
             dict(locations=None),
@@ -917,6 +983,15 @@ class EmailTests(RestockFolder):
         self.assertEqual(set(rows(self.built(low_last_week=None)[1])), {None})
         self.assertEqual(set(rows(self.built(low_last_week=[])[1])), {"New"})
 
+    def test_an_item_is_new_only_when_none_of_its_low_sizes_was_low_last_week(self):
+        for size in "SM":
+            self.item("FAKE-" + size, size=size, units=dict(main=0))
+            self.level("FAKE-" + size, total=2, shop=0)
+        tag = lambda *last: self.section(self.built(low_last_week=last)[1], "Order, nothing on order yet")["rows"][0].get("tag")  # noqa: E731
+        self.assertIsNone(tag("FAKE-S|total"))
+        self.assertIsNone(tag("FAKE-M|total"))
+        self.assertEqual(tag("FAKE-S|shop"), "New", "low in another way last week")
+
 
 class OwnCheckTests(RestockFolder):
     """Row 94: the job holds an email that breaks a rule of the runbook, and never sends it."""
@@ -1115,6 +1190,24 @@ class MondayTests(RestockFolder):
             self.assertEqual(self.events(), [("held", "unreadable", "state")], "once: from the 12:15 run")
             self.assertEqual(path.read_text(encoding="utf-8"), text)
             self.assertEqual(self.the_list()["counts"]["sizes"], 9, "the list does not need the record")
+            for day in range(1, 7):
+                self.assertEqual(self.at(12, day=day)[1]["email"], "record_unreadable")
+            self.assertEqual(len(self.posted), 1, "no alert on another day")
+
+    def test_no_alert_goes_about_an_unreadable_record_when_the_pc_was_off_at_1215(self):
+        """As the runbook says: such an alert cannot be remembered, so only the 12:15 run may send it."""
+        self.record.mkdir()
+        (self.record / rl.STATE_FILE).write_text("half a file", encoding="utf-8")
+        self.assertEqual([self.at(h)[1]["email"] for h in (11, 13, 14)], ["record_unreadable"] * 3)
+        self.assertEqual(self.posted, [])
+
+    def test_the_weeks_email_is_kept_as_it_was_built(self):
+        self.answers = [503, 200]
+        for hour, post in ((8, "failed"), (9, "posted")):
+            self.at(hour)
+            kept = json.loads((self.record / "restock_weekly_2026-12-28.json").read_text(encoding="utf-8"))
+            self.assertEqual((kept["schema"], kept["notice"]), (rl.RECORD_SCHEMA, self.posted[-1]["event"]["notices"][0]))
+            self.assertEqual(kept["post"] == "posted", post == "posted")
 
     def test_the_record_keeps_twelve_weeks(self):
         for week in range(14):
@@ -1208,6 +1301,8 @@ class SettingsTests(RestockFolder):
             self.assertTrue(place["code"].startswith("REPLACE_WITH_"), place)
         with self.assertRaises(sw.SettingsError):
             rl.load_settings(EXAMPLE)
+        # Left as it is, no private value passes as an answer, the consignment groups included.
+        self.assertEqual(self.code(consignment_groups=raw["consignment_groups"]), "settings_consignment_groups_invalid")
         # With the REPLACE values filled in, the example is a good settings file.
         text = json.dumps(raw).replace("REPLACE_WITH_WEBHOOK_PATH", "example-path-0001")
         text = text.replace("REPLACE_WITH_LEVELS_WEBHOOK_PATH", "example-path-0002")
@@ -1274,6 +1369,9 @@ class RunbookTests(unittest.TestCase):
         for word in (*rl.HOLD_CODES, *rl.HELD_PARTS, *rl.REASON_WORDS.values(), *rl.NOTICE_FAULTS, "## A held week",
                      "XB-RestockList", "Reorder Levels - Read", rl.LIST_SCHEMA, rl.LIST_FILE, "run --email", "12:15", "23:15",
                      "live_kinds"):
+            self.assertIn(word, text)
+        # What a stopped run leaves, and the two cases that surprise: a new place, and an unreadable record.
+        for word in ("place_code_unknown", "can_move_now", "half-written", "after goods have moved there", "no alert goes at all"):
             self.assertIn(word, text)
         # One end time, said the same way everywhere (row 95).
         for path in (RUNBOOK, SENDER_RUNBOOK, SCRIPTS / "restock_list.py",
