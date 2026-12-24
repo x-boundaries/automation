@@ -1,9 +1,9 @@
 """Weekly marketplace net sales, part 1: everything after SiteGiant's files are there (#520 row 89).
 
 One command takes a complete set of files from SiteGiant, last night's AutoCount files, the newest list of goods received
-back and any new file that finance saved from Shopee, runs the match for the newest three months (marketplace_match.py) and puts the result where the
-Performance Hub reads it. How the files arrived is one setting, `route`. Only `folder` is built: somebody puts the set
-into a folder. There is no browser, no sign-in and no schedule here.
+back and any new file that finance saved from Shopee, runs the match for the newest three months (marketplace_match.py)
+and puts the result where the Performance Hub reads it. How the files arrived is one setting, `route`. Only `folder` is
+built: somebody puts the set into a folder. There is no browser, no sign-in and no schedule here.
 
     python scripts/marketplace_weekly.py check-settings --config FILE
     python scripts/marketplace_weekly.py check-files    --config FILE [--files FOLDER] [--month YYYY-MM]
