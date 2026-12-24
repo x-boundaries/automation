@@ -2,7 +2,7 @@
   "notes": [
     "Example settings for scripts/marketplace_match.py. Every item code here is fake; the real file stays private, off this repository.",
     "created_from: first order date to match. AutoCount 2 holds full marketplace orders from 1 Aug 2026.",
-    "return_days: the usual return time, in days from the order to the start of a return. An order is not called Confirmed before it has passed. See 'Provisional or Confirmed' in docs/marketplace_returns.md for how it was set.",
+    "return_days: the usual return time, in days from the order to the start of a return. An order is not called Confirmed before it has passed, and old orders settle by it. See 'Provisional or Confirmed' in docs/marketplace_returns.md for how it was set.",
     "refund_line_code: the item code the plugin uses when it books a Shopee part refund as a line on the invoice. An order that has it is never listed for a credit note.",
     "bundle_code: the item code of Shopee's bundle discount, which the statement counts inside the sale price.",
     "affiliate_code and customer_shipping_code: the item codes of the affiliate fee and of the shipping a customer paid.",

@@ -30,11 +30,33 @@ It is offline and read only: it reads files you exported and writes into one new
    python scripts\marketplace_match.py --settings C:\private\marketplace_match.json --out C:\private\sales_2026-11 --previous C:\private\sales_2026-10 --month 2026-11 --autocount-read-on 2026-12-22 --sitegiant-payments C:\private\shopee_09.zip C:\private\shopee_10.zip C:\private\shopee_11.zip C:\private\lazada_09.zip C:\private\lazada_10.zip C:\private\lazada_11.zip --sitegiant-returns C:\private\returns_all.xlsx --sales-lines C:\private\sales_lines_2026-08.csv C:\private\sales_lines_2026-09.csv C:\private\sales_lines_2026-10.csv C:\private\sales_lines_2026-11.csv C:\private\sales_lines_2026-12.csv
    ```
 
+5. When the screen says `still open: the Shopee coins the buyer used are not known`, look those few orders up and run again. See [Shopee coins](#shopee-coins).
+
 - **`--previous`** is the result folder of the last run. The very first time, give `--first-run` instead. Then the earlier months may be left out.
 - **`--out`** must be a new folder each time, so that what was reported stays.
 - **Running the same month again:** give `--previous` the folder of the month before, not of the first try. Compared with the first try, a late change it already showed would read 0.00.
 
 The zip files can be used as downloaded. They and the results hold real orders, and the return list can hold remarks from customers: keep them in a private folder. The results hold no names, addresses or phone numbers.
+
+### Shopee coins
+
+Some old orders can only settle when it is known how many Shopee coins the buyer used. SiteGiant shows them on the order page, but not in any export. Nothing is guessed: until the coins are given, the order stays Provisional.
+
+1. Open `sitegiant_orders.csv` and filter `Still open` on `Shopee coins`. It is a few orders a month.
+2. Open each order in SiteGiant and read `Platform Coins`.
+3. Write them into a CSV file with this first line, in the same private folder. Write 0 when the page shows none, and never a minus:
+
+   ```text
+   Shopee Order No,Platform Coins (SGD)
+   2611FAKE000001,28.00
+   2611FAKE000002,0
+   ```
+
+4. Run the same command again with a new `--out` folder and `--shopee-coins C:\private\coins.csv`. Keep the same `--previous`.
+
+- **Later runs remember them** through `--previous`, so the next file needs only the new orders. A number that was typed wrong is corrected by giving that order again.
+- **An order that is not in the file** is not known. It is never taken as 0.
+- **Another reader** (see [Adding another source later](#adding-another-source-later)) can bring the coins itself. Then this file is not needed.
 
 ### What it writes
 
@@ -49,7 +71,7 @@ The zip files can be used as downloaded. They and the results hold real orders, 
 | `not_final.csv` | What can still move, per month and channel: the number of orders, the amount, and whether it is `taken out` of the net sales figure, `still in` it or `not in it yet`. No line means that these exports show nothing open, as long as the screen shows no `CHECK` line and the exit code is 0. A buyer can still start a new return, so it does not mean that the month can never change |
 | `late_changes.csv` | Every order whose net sale is not what the last run reported, and what changed |
 | `marketplace_net_sales.json` | The same figures and marks for the Performance Hub, page Sales & margin, view Marketplace net sales. Copy it into the finance folder that the Hub reads; the tool does not copy it. It has order numbers, so finance only |
-| `reported.json` | What this run reported, what is Confirmed, and a checksum of each SiteGiant file that this run and the runs before it read, for the next run. Do not edit it |
+| `reported.json` | What this run reported, what is Confirmed, the Shopee coins given so far, and a checksum of each SiteGiant file that this run and the runs before it read, for the next run. Do not edit it |
 
 The screen shows counts and dates only. Exit codes are the same as for the other check: 0 every order has a reason, 1 at least one has none, 2 stopped and nothing written.
 
@@ -59,7 +81,7 @@ Every order, day and month says one of the two (owner decision, 23 December 2026
 
 An order is **Confirmed** when all of these hold:
 
-- **Paid out:** the platform's report shows it as finished and with its amounts, or it was cancelled or lost and nothing is left of the sale.
+- **Paid out:** the platform's report shows it as finished and with its amounts, or it was cancelled or lost and nothing is left of the sale. A finished Shopee order whose amounts never came settles by [its own rule](#how-old-orders-settle).
 - **No open return:** no return of it is undecided, and nothing of it is in `not_final.csv`.
 - **The usual return time is over:** more than `return_days` days have passed since the order, and the return list and the AutoCount files both reach past that day. How far the list goes is looked at for each channel by itself: the day of its newest return. A channel without any return on the list stays Provisional.
 - **AutoCount agrees, or the difference has a reason.** `no reason found` and `not in SiteGiant's report` keep it Provisional.
@@ -78,18 +100,38 @@ A **day** becomes Confirmed when none of its orders is open. A **month** becomes
 
 **`return_days`** is the usual return time in days, one number in the settings. It was set from the returns on file: the days from the order to the start of its return, for every return where the money went back. The number covers all of them on Shopee and Lazada, plus a few days. Look at it again when many `Changed after Confirmed` lines appear. A larger number is safer and confirms later.
 
-**A month can wait for a few orders for a long time**, for example for a Lazada share that is never taken back, or for a refund that is only an estimate. `Orders still open` in `net_sales.csv` shows how many orders the month waits for, and `sitegiant_orders.csv` shows which ones and why. When that is 0 and the month is over but still Provisional, a payment report of an earlier run was given again: the screen has a `CHECK` line for it. The tool never confirms an order because of its age alone.
+**A month can wait for a few orders for a long time**, for example for a closed Shopee return, or for a part return whose Shopee coins nobody has looked up. `Orders still open` in `net_sales.csv` shows how many orders the month waits for, and `sitegiant_orders.csv` shows which ones and why. When that is 0 and the month is over but still Provisional, a payment report of an earlier run was given again: the screen has a `CHECK` line for it. The tool never confirms an order because of its age alone, or because its amount is small.
+
+### How old orders settle
+
+Nobody checks old orders by hand, and there is no cut-off by amount (owner decision INT-AUT520-012). Each kind settles by a rule that was tested on real orders. "The return time" is `return_days`.
+
+| What is open | Rule | Then |
+| --- | --- | --- |
+| **Completed, no amounts** (Shopee) | The return time is over, the order has no return of any status on the list, the report has no other amount for it, and AutoCount has the invoice without a credit note or a refund line | AutoCount's net sale counts, with a reason of its own. If SiteGiant shows the amounts later, the difference is a change after Confirmed. It can only miss Shopee's rebate |
+| **Lazada's share of a refund** | Lazada has booked nothing for the order (`Transaction Date`) for longer than the return time, counted to the newest entry of any order in its report | The share stays in net sales, because Lazada paid it and left it with us. If Lazada takes it back after all, that is a change after Confirmed. When the whole order came back and only that share is left, the share counts from then on |
+| **Part return after the payout** (Shopee) | `our refund = buyer's refund x order total / (order total - Shopee's voucher - coins)`. The order total is after the seller's voucher and bundle discount, without shipping | The refund is no estimate any more. It needs the [Shopee coins](#shopee-coins) |
+| **Unknown adjustment** (Shopee) | The return time is over, the order has no return on the list and no affiliate commission yet, and the amount is a whole percent, 1 to 20, plus GST of what the buyer paid (order total less Shopee's voucher and coins) | It is an affiliate commission that Shopee booked late: a fee, and the sale stands. It needs the coins too |
+
+**What these rules do not settle.** The order stays Provisional, and `Still open` says why:
+
+- **`return closed on the list`:** see [What a return status means](#what-a-return-status-means).
+- **`the order has a platform rebate too`:** no part return of such an order has been seen yet, so nobody knows how Shopee shares the rebate.
+- **`the buyer's refund does not fit what the buyer paid`:** the refund is 0 or more than the buyer paid. First check the coins you typed.
+
+None of these rules makes a credit note or suggests one.
 
 ### What the figures mean
 
 - **Net sale:** product price less seller discounts and returns, plus what the platform pays towards a discount. Platform fees, affiliate commission and shipping are not in it. Without GST.
 - **Month:** the order date decides, on both sides. A return or credit note counts in the month of its order. The platforms' own statements go by payout date, so their month totals differ.
 - **Difference:** SiteGiant minus AutoCount. A minus means that AutoCount is too high.
-- **Refunds after the payout:** Shopee's payment report does not show them. They come from the return list. That list shows only what the buyer got back, so the item is valued at its price on the AutoCount invoice after the order's discounts. An item that was cancelled and credited before delivery is left out of that sum.
-- **Estimates:** that value is exact when everything that was sold came back. When only a part came back it is an **estimate**: Shopee seems to share the discounts out in another way, so the real refund can differ. `not_final.csv` shows how many orders and how much. The exact refund is only in Shopee's own statement. If AutoCount gets a credit note for the exact refund, and it differs from the estimate, the order ends as `no reason found` and a person must check it.
+- **Refunds after the payout:** Shopee's payment report does not show them. They come from the return list. When everything that was sold came back, the whole sale is taken off. For a part, [the rule](#how-old-orders-settle) turns what the buyer got back into our refund. Shopee's own income file does not show our refund either: there the fees we get back are already taken off.
+- **Estimates:** without the coins, a part return is an **estimate**: the item's price on the AutoCount invoice after the order's discounts. An item that was cancelled and credited before delivery is left out of that sum. The real refund can differ, because Shopee gives a discount only to the items that qualify. `not_final.csv` shows how many orders and how much.
+- **A credit note for a part return:** the rule was within a few cents on most orders it was tested on, but not on all. If AutoCount gets a credit note for another amount, the order ends as `no reason found` and a person must check it.
 - **Returns on Lazada:** Lazada's payment report decides whether money went back, and how much. What only the return list has stays in net sales and is shown in `not_final.csv`. The price of the refund tells which goods it was for. When goods with the same price fit, the ones on the return list count.
-- **Lazada's share of a refund:** Lazada pays a part of some vouchers, price cuts and LazCoins discounts. It takes back the item price first and its own part later. Until then that part is still in net sales, and it is in `not_final.csv`.
-- **Returns that are not decided:** see [What a return status means](#what-a-return-status-means). The sale stays in net sales, and the order is in `not_final.csv` until the return ends one way or the other.
+- **Lazada's share of a refund:** Lazada pays a part of some vouchers, price cuts and LazCoins discounts. It takes back the item price first and its own part later. Until then that part is still in net sales, and it is in `not_final.csv`. When it never does, see [How old orders settle](#how-old-orders-settle).
+- **Returns that are not decided:** see [What a return status means](#what-a-return-status-means). The sale stays in net sales, and the order is in `not_final.csv` until the return ends one way or the other. A closed one on Shopee counts as open too.
 - **Sales still to come:** an order without amounts is in `not_final.csv` too, with its AutoCount amount. Without an invoice nobody knows the amount, so that cell is empty.
 - **Refund shown before the seller voucher:** Shopee sometimes shows a refund at the price before the seller's voucher. When the voucher that is gone from the report explains it exactly, the refund is shown after the voucher, and the note says so. Net sales are the same either way.
 - **Returned orders on Lazada:** Lazada's report takes a return back in steps. An order with status `Returned`, or with its whole item price taken back, is not a sale (Controller decision, 23 December 2026). What the report still holds of it is taken out of net sales and shown in `not_final.csv`. The figure is the same before and after AutoCount has the credit note.
@@ -103,7 +145,8 @@ A **day** becomes Confirmed when none of its orders is open. A **month** becomes
 | `REFUND_SUCCESS`, `REFUND_PENDING` | Lazada | Given back for the returned items, once the payment report shows it |
 | `BUYER_RETURN_ITEM`, `SELLER_AGREE_RETURN` | Lazada | Undecided. Given back once the payment report has taken back the price of those items |
 | `PROCESSING` | Shopee | Undecided, unless nothing is left of the sale |
-| `CLOSED`, `CANCELLED` | Shopee | The sale stands |
+| `CANCELLED` | Shopee | The sale stands |
+| `CLOSED` | Shopee | **Proves nothing.** Shopee took money back for a return that the list calls closed, and SiteGiant does not show it. The sale stays in net sales and the order stays Provisional, with all that is left of it in `not_final.csv`, until the tool reads Shopee's own deductions (planned) |
 | `REFUND_REJECT`, `REQUEST_CANCEL` | Lazada | The sale stands, for that return only |
 
 - **Shopee's payment report cannot decide alone.** It leaves out refunds after the payout, so a refund of 0 there proves nothing.
@@ -122,10 +165,12 @@ A **day** becomes Confirmed when none of its orders is open. A **month** becomes
 | `returned, not all taken back in SiteGiant's report yet: taken out of net sales` | Lazada only. The order came back, so it is not a sale. The note says how much the report still holds, and whether AutoCount has the credit note |
 | `return started in SiteGiant's report, sale not taken back yet: still in net sales` | Lazada only. Small amounts are taken back, the item price is not. Look at the order in Lazada: its sale is probably about to drop |
 | `more came back on the return list than SiteGiant's report shows: still in net sales` | Lazada only. The report has no refund for this return yet, or only one for other goods. The amount shown is still counted |
-| `unknown adjustment in SiteGiant's report, counted as a charge: still in net sales` | Shopee only. The adjustment is not the return handling fee of 4.47. It may be a refund, so look at the order in Shopee. An order with another reason keeps that one, and its note has the adjustment. When a return of the order is already taken out as an estimate, the adjustment may be its refund, so only what it has on top is in `not_final.csv` |
+| `unknown adjustment in SiteGiant's report, counted as a charge: still in net sales` | Shopee only. The adjustment is not the return handling fee of 4.47. It may be a refund, so look at the order in Shopee. A late affiliate commission is [recognised](#how-old-orders-settle) and does not end here. An order with another reason keeps that one, and its note has the adjustment. When a return of the order is already taken out as an estimate, the adjustment may be its refund, so only what it has on top is in `not_final.csv` |
 | `discounts missing on the AutoCount invoice` | Lazada only. The invoice lacks exactly the discounts of the order, so AutoCount is too high. The note has the amount |
 | `cancelled or lost, invoice not credited` | No sale in SiteGiant, but the invoice still stands |
 | `no amounts in SiteGiant's report yet` | The order is not finished, so its sale is missing from the figure until a later run |
+| `no amounts in SiteGiant's report after the return time: AutoCount's net sale is used` | Shopee finished the order and SiteGiant never got its amounts. See [How old orders settle](#how-old-orders-settle) |
+| `Lazada never took back its share of a refund: it stays in net sales` | AutoCount's credit note has the share already, but Lazada left it with us. See [How old orders settle](#how-old-orders-settle) |
 | `no amounts in SiteGiant's report and no invoice yet` | The order is still open on both sides |
 | `no invoice in AutoCount`, `credit note without an invoice` | One side is missing |
 | `not in SiteGiant's report` | **Fails the run.** The export is not complete, or Lazada cancelled the order and its invoice was not credited |
@@ -142,6 +187,10 @@ An order with several causes is named after its return, and the note lists each 
 - **`no SiteGiant orders for <month>`:** the last run reported this month, so it must be read again.
 - **In two files with different amounts:** an old and a new export of the same month were both given. Keep only the newest.
 - **`is there twice with different amounts`:** one payment file has the order twice. Find out in SiteGiant which row is right.
+
+- **`Total Refund Amount ... is not an amount in SGD`, or `a return has two different refunds`:** the rows of one Shopee return must all show the same refund. Find out in SiteGiant which is right.
+- **A message about the coins file:** it names the row and what is wrong with it.
+- **`Transaction Date ... is not a date`:** Lazada's report writes its days in another way than before, so nobody can tell how old its last entry is.
 
 These `CHECK` lines on the screen do not stop the run:
 

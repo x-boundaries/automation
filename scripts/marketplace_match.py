@@ -48,7 +48,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import marketplace_sales  # noqa: E402
 import marketplace_statements as ms  # noqa: E402
-from marketplace_sitegiant import SiteGiantFiles  # noqa: E402
+from marketplace_sitegiant import COINS_COLUMNS, SiteGiantFiles, read_coins  # noqa: E402
 
 MATCHES = "matches"
 NOT_BOOKED = "return not booked"
@@ -970,14 +970,15 @@ def run_sales(args):
         if previous == out:
             raise MatchError("--out is the folder of the last run; choose a new folder, so that what was reported stays")
         reported = marketplace_sales.Reported.load(_read_text(previous / marketplace_sales.REPORTED_FILE, "the last run"))
-    data = SiteGiantFiles(args.sitegiant_payments, args.sitegiant_returns).read()
+    coins = {**reported.coins, **(read_coins(args.shopee_coins) if args.shopee_coins else {})}
+    data = SiteGiantFiles(args.sitegiant_payments, args.sitegiant_returns, coins).read()
     checksums = {path: hashlib.sha256(Path(path).read_bytes()).hexdigest() for path in (*args.sitegiant_payments, *args.sitegiant_returns)}
     again = [Path(path).name for path, checksum in checksums.items() if checksum in reported.files]
     extract = read_sales_files(args.sales_lines, set(settings.platforms), settings.created_from, read_on)
     shopee = settings.platforms["Shopee"]
     comparer = marketplace_sales.Comparer(settings.gst_percent, shopee["refund_line_code"], shopee["bundle_code"])
     old_files = any(checksums[path] in reported.files for path in args.sitegiant_payments)
-    rule = marketplace_sales.ConfirmRule(settings.return_days, data.newest_returns, read_on, old_files)
+    rule = marketplace_sales.ConfirmRule(settings.return_days, data.newest_returns, read_on, old_files, data.newest_entry)
     sales = marketplace_sales.MonthlySales(data, extract.orders, Booked(), comparer, month, reported, tuple(PLATFORM_KEYS), rule)
     if sales.months[0].first < settings.created_from:
         raise MatchError(f"AutoCount holds full orders from {settings.created_from} only, so {sales.months[0]} cannot be compared")
@@ -1105,11 +1106,13 @@ def main(argv=None):
     sitegiant = parser.add_argument_group("monthly net sales from SiteGiant (instead of --shopee, --lazada and --statements-to)")
     sitegiant.add_argument("--sitegiant-payments", nargs="+", default=[], help="Shopee and Lazada payment reconciliation exports")
     sitegiant.add_argument("--sitegiant-returns", nargs="+", default=[], help="marketplace order return exports")
+    sitegiant.add_argument("--shopee-coins", metavar="FILE",
+                           help=f"CSV file with the columns {','.join(COINS_COLUMNS)}, for the orders the last try named; later runs remember them")
     sitegiant.add_argument("--month", metavar="YYYY-MM", help="the month to report, which stays Provisional until it is over; the two before it are checked for late changes")
     sitegiant.add_argument("--previous", metavar="FOLDER", help="the result folder of the last run")
     sitegiant.add_argument("--first-run", action="store_true", help="there is no last run, so late changes cannot be shown")
     args = parser.parse_args(argv)
-    from_sitegiant = args.sitegiant_payments or args.sitegiant_returns or args.month or args.previous or args.first_run
+    from_sitegiant = args.sitegiant_payments or args.sitegiant_returns or args.shopee_coins or args.month or args.previous or args.first_run
     if from_sitegiant:
         if args.shopee or args.lazada or args.statements_to:
             parser.error("SiteGiant's exports and the platforms' statements are two different checks; run them one at a time")
