@@ -4219,7 +4219,8 @@ class XtFollowUpRowsTests(XtBase):
         # #512 row 18 (PR 531 G2 L1): an X17 rollback puts back only the NEEDS_PHONE row (items 4 and 8 hold without
         # X17). X16 itself starts only after X18 (#355 row 18), not after X17's dry run.
         self.assertNotIn("X17's read-back", x16)
-        self.assertIn("A rollback of X17 puts back only the `NEEDS_PHONE` row's two cells from the before-copy", x16)
+        self.assertIn("A rollback of X17 puts back only the `NEEDS_PHONE` row's two cells from that first before-copy",
+                      x16)
         self.assertIn("items 4 and 8 stay", x16)
         self.assertNotIn("rolls X16 back too", x16)
         # L2: would-CREATE rows, would-SET phone and trip_notes reported, a first-run read-back, and the rollback says
@@ -4303,8 +4304,10 @@ class XtFollowUpRowsTests(XtBase):
         self.assertIn("If its name is gone or there twice, stop, report what was put back and what was not, and ask",
                       rule["3"])
         self.assertNotIn("moved or gone", rule["3"])
-        self.assertIn("A second try after a stop starts at rule 1 with a new fresh copy. A place that the first report "
-                      "lists as put back is done, and its name is not looked for again", rule["6"])
+        # PR 653 G2 L7: so does a row that a colleague deleted for good, once the answer says so.
+        self.assertIn("A second try after a stop starts at rule 1 with a new fresh copy. It skips a place that an earlier "
+                      "report lists as put back, or whose name the answer says is gone for good: that name is not looked "
+                      "for again", rule["6"])
         self.assertIn("matching rows by their words and not by their row number", rule["4"])
         self.assertIn("what stood below a removed row or right of a removed column has moved up or left, word for word the "
                       "same", rule["4"])
@@ -4366,6 +4369,7 @@ class XtFollowUpRowsTests(XtBase):
 
     # X14 ran without saving a copy, so its live report gives the words it wrote. Saving the validation rule in Chrome
     # resets its help text (seen at X14): it goes back at once, or a second try would copy the reset text as the old one.
+    # PR 653 G2 L6: it is read again just before the save, so a colleague's newer help text is what goes back.
     # PR 653 G2 L5: the live workflow writes `NEEDS_PHONE` until X15 is rolled back.
     def test_x14_rollback_puts_back_only_what_x14_wrote(self):
         x14 = self.sheet_rollbacks()[0]["X14"]
@@ -4374,10 +4378,12 @@ class XtFollowUpRowsTests(XtBase):
                      "rule (range and help text)", "-x14-rollback-before.md", "X14 saved no before-copy",
                      "come from its live report"):
             self.assertIn(text, x14)
+        self.assertNotIn("help text from the fresh copy", x14)
         marks = [x14.index(text) for text in (
             "(1) On `Lists`, clear the one cell that holds exactly `NEEDS_PHONE` (or put back the `(spare)` it held)",
-            "(2) Put the validation rule's range back only if it is still the range X14 set, and at once its help text from "
-            "the fresh copy: saving the rule in Chrome resets it to Google's default",
+            "(2) Put the validation rule's range back only if it is still the range X14 set. Saving the rule in Chrome "
+            "resets its help text to Google's default",
+            "so read the help text again straight before the save and put that text back at once",
             "(3) On `How to use`, remove the `NEEDS_PHONE` row")]
         self.assertEqual(marks, sorted(marks))
 
@@ -4386,7 +4392,7 @@ class XtFollowUpRowsTests(XtBase):
         full = x16[:x16.index("A rollback of X17 puts back only")]
         for text in ("-x16-rollback-before.md", "only where X16's new words still stand exactly",
                      "The names are the `NEEDS_PHONE` row of the status table, item 4 and item 8",
-                     "from X16's before-copy, found there by the same names",
+                     "from X16's first before-copy, found there by the same names",
                      "only X16's own sentence goes back; the rest of the item stays as it reads now"):
             self.assertIn(text, full)
         x18_alone = x16[x16.index("A rollback of X18 alone"):]
@@ -4394,6 +4400,34 @@ class XtFollowUpRowsTests(XtBase):
                       "copy `...-x18-rollback-before.md`)", x18_alone)
         (x18,) = [line for line in RUNBOOK.read_text(encoding="utf-8").splitlines() if line.startswith("| X18 |")]
         self.assertIn("If X16 already ran, roll its item 4 back too (X16's rollback column)", x18)
+
+    # PR 653 G2 L8: the X16 change can stop half-way and run again. The second run leaves the texts already changed, so its
+    # before-copy holds new words: every rollback that takes old words from X16's copies reads the first one.
+    def test_x16_run_twice_is_rolled_back_from_its_first_before_copy(self):
+        cells = self.sheet_rollbacks()[0]
+        (x16,) = [line for line in RUNBOOK.read_text(encoding="utf-8").splitlines() if line.startswith("| X16 |")]
+        what = x16.split("|")[3]
+        for text in ("If X16 runs more than once, the copy to undo from is the first one from a run that changed a text: a "
+                     "later copy already holds new words", "(a text that already reads its new words exactly is left as it is "
+                     "and reported)", "put that cell back from this run's before-copy"):
+            self.assertIn(text, what)
+        for step, count in (("X16", 2), ("X17", 1)):
+            with self.subTest(step=step):
+                self.assertEqual(len(re.findall(r"\bbefore-copy", cells[step])), count)
+                self.assertEqual(cells[step].count("first before-copy"), count)
+
+    # PR 653 G2 L9: each workflow rollback puts a whole older workflow back, so the later steps are rolled back first, each
+    # by its own column (which also puts its sheet texts back).
+    def test_workflow_rollbacks_undo_the_later_steps_first(self):
+        runbook = RUNBOOK.read_text(encoding="utf-8")
+        cells = {line.split("|")[1].strip(): line.rstrip().rstrip("|").split("|")[-1]
+                 for line in runbook.splitlines() if re.match(r"\| X1[0-9] \|", line)}
+        for step, later, included in (("X12", "X15", "X17 and X18 included"), ("X15", "X17", "X18 included")):
+            with self.subTest(step=step):
+                first = (f"If {later} already ran, roll {later} back first (its rollback column, {included}), so {step}'s "
+                         "backup never undoes a later step unseen; then PUT the backup's nodes")
+                self.assertTrue(cells[step].strip().startswith(first), cells[step])
+        self.assertIn("If X18 already ran, roll X18 back first (its rollback column", cells["X17"])
 
     # #355 row 18 (owner INT-AUT355-006, 19 Dec 2026): X18 takes the export live inside a live-update pause, which
     # replaces the off-hours window for every later live write (none is left once runs go around the clock).

@@ -172,7 +172,8 @@ contract". The poster reads `approved/` and `undo/` and writes `results/`; n8n w
   and undo files, and copies it only when its key is the one in those files now. A result with another key, or none
   (an older poster), is never copied: alert `AP_RESULT_KEY_MISMATCH`. An answer the row has already moved past waits
   (for example the `POSTED` answer while the row waits for its undo). `APPROVED`, `HELD`, `DRY_RUN` and `POSTED` rows
-  take approval answers; `UNDO_REQUESTED`, `POSTED` and `CANCELLED` rows take undo answers. A new PI for a
+  take approval answers; `UNDO_REQUESTED`, `POSTED` and `CANCELLED` rows take undo answers. A bill's answers (approved v2)
+  are read the same way as a consignment invoice's (approved v1). A new PI for a
   `CANCELLED` or `WAITING` row is never copied: alert `AP_RESULT_POSTED_AFTER_UNDO`.
 
 Add Row refuses (answer `rejected`, nothing written) what the poster would refuse. For a bill (v2, input `kind`
@@ -223,7 +224,9 @@ those messages) lets a viewer pick one Sheet by its link; that choice is kept in
 "Sheet chosen by hand" while it is on, and **Find it automatically again** clears it. The page holds no Sheet id
 and no invoice data: it reads the Sheet at view time through the viewer's own Google Sheets connector. It shows
 waiting rows first (supplier, invoice, dates, total, links) with **Approve** per row and
-**Approve all waiting** (a confirm dialog lists the rows), and **Undo** on posted rows (confirm dialog). Before each
+**Approve all** (a confirm dialog lists the rows), and **Undo** on posted rows (confirm dialog). Which rows Approve all
+takes depends on the page that is live: the first version takes every waiting row; the page in the shared dashboard design
+takes only the invoices on screen, and its button and confirmation say how many a filter hides. Before each
 write it reads the row again by `row_id`: a row that is no longer `WAITING` (approve) or `POSTED` (undo), or whose
 total changed, is refused. It writes only the `approve` or `undo` cell, as the viewer, so the Sheet's version
 history shows who approved. After writing it reads the Sheet back: if rows were sorted or moved during the write,
@@ -288,7 +291,7 @@ new one (see [the queue files](#the-queue-files-the-contract-with-the-autocount-
 | `AP_PENDING_MISSING` | the stored invoice file of a ticked row, or of a `NO_SUPPLIER` bill, is not in `pending/`. In Sync it can also be there twice: `AP_QUEUE_FILE_DUPLICATE` then comes with it | delete nothing at first. Check the row's status: a row that is approved or posted (`APPROVED`, `UNDO_REQUESTED`, `HELD`, `DRY_RUN`, `POSTED` or `CANCELLED` now or before) must stay, so tell the automation owner. Then check `pending_folder_id` and that digital@ can open that folder: with a wrong folder every file looks missing. If the file is there twice, move the older one out and leave the row. Only if the file is really gone and the row was never approved, delete that row, then run its email again (a consignment invoice: in the consignment check): the row and its pending file are added again. Running it again while the row is there changes nothing |
 | `AP_PENDING_INVALID` | Sync could not use the stored invoice file of a ticked row, or of a `NO_SUPPLIER` bill. Either Google did not give the file this once (a passing error), or the file is damaged. Nothing was sent for posting. (From Add Row the file was read, so it is damaged) | from Sync, delete nothing at first: leave the tick and look at the row again after the next run (15 minutes). After a passing Google error, that run approves the ticked row by itself. If the row still says `Not sent for posting: the stored invoice data is missing or damaged` (or the bill's alert keeps coming), check that digital@ can open its file in `pending/`. If it opens, it is damaged: delete that row and that file, then run its email again (a consignment invoice: in the consignment check): both are added again |
 | `AP_RESULT_FILE_INVALID` | a result file from the poster could not be used: Google did not give it this once (a passing error), or the file is damaged. Nothing was copied | nothing at first: the next run (15 minutes) reads it again. If the alert comes back, check the poster on the AutoCount server |
-| `AP_RESULT_KEY_MISMATCH` | a poster result does not echo the row's current approval or undo (an older poster, or a file changed by hand), or Google did not give the row's approved or undo file this once (a passing error); nothing was copied | nothing at first: after a passing error the next run copies it. If the alert comes back, check that PI in AutoCount and the poster version; the alert repeats every run until the next answer arrives |
+| `AP_RESULT_KEY_MISMATCH` | a poster result does not echo the row's current approval or undo (an older poster, or a file changed by hand), or Google did not give the row's approved or undo file this once (a passing error); nothing was copied. On a bill's row it can also be a poster that does not read bills yet: it holds the approved file with `approval_shape_invalid` and names no approval | nothing at first: after a passing error the next run copies it. If the alert comes back, check that PI in AutoCount and the poster version (a bill needs the poster of step 2 under [v2: supplier bills](#v2-supplier-bills)); the alert repeats every run until the next answer arrives |
 | `AP_RESULT_POSTED_AFTER_UNDO` | the poster posted a new PI for a row that was cancelled | check that PI in AutoCount and cancel it there if it is not wanted; tell the automation owner (the poster should never do this) |
 | `AP_NOTICE_FAILED` | `XB Accounts Notice Email` did not send | check that workflow; tomorrow's run sends again |
 | `AP_SUPPLIER_AMBIGUOUS` (v2) | two or more supplier-table rows match one bill; nothing was written for it | change or clear the extra row (give each a different `match_value`) |
@@ -296,6 +299,7 @@ new one (see [the queue files](#the-queue-files-the-contract-with-the-autocount-
 | `AP_SUPPLIERS_COLUMNS`, `AP_LISTS_COLUMNS` (v2) | a header in row 1 of the `Suppliers` or `Lists` tab is missing, renamed or doubled, or that tab has more than 2000 rows under the header, counted down to the last row that holds anything; bills stop, consignment rows carry on | restore the header text, or delete the spare rows (on the `Lists` tab also anything typed below the lists). Then clear and tick again each bill with the note `Not sent for posting: ...` |
 | `AP_LISTS_FILE_MISSING`, `AP_LISTS_FILE_DUPLICATE` (v2, Refresh Lists) | an AutoCount list file is not in the AR/AP export folder, or is there twice | check `ap_lists_status` of the AR/AP export (its runbook, "Lists for AP approvals"); the `Lists` tab keeps its last good copy |
 | `AP_LISTS_FILE_INVALID`, `AP_LISTS_TOO_LONG` (v2, Refresh Lists) | a list file has the wrong columns, a bad code, or more rows than the tab may hold | check the AutoCount list export; nothing was written |
+| `AP_LISTS_FILE_EMPTY` (v2, Refresh Lists) | a list file holds only its header row. Written, it would empty that list, and every bill would stop | nothing was written: the `Lists` tab keeps its last good copy, and the next hour tries again. If it comes back, check the AR/AP export ([Lists for AP approvals](autocount2-automation/arap_aging_runbook.md#lists-for-ap-approvals)) |
 | `AP_LISTS_STALE` (v2, Refresh Lists) | the oldest of the three AutoCount list files was last written more than 3 hours ago, so an export on the AutoCount server has stopped (it writes all three every hour). The lists were still written to the `Lists` tab, but a new creditor, account or tax code may be missing from them. It comes every hour until the file is fresh | check the AR/AP export: its last run, and `ap_lists_status` ([Lists for AP approvals](autocount2-automation/arap_aging_runbook.md#lists-for-ap-approvals)). Bills can still be approved with the codes that are there |
 | `AP_LISTS_NOT_READ_BACK` (v2, Refresh Lists) | the `Lists` tab did not read back as written | check the tab's protection (only digital@ edits it); the next hour writes it again |
 | `ap_approvals:unexpected_error` (the alert's key; no `AP_...` code) | the run stopped on an error without a code of its own, for example Google or n8n did not answer at all. The alert gives the n8n execution number | nothing at first: the next run tries again, and ticks stay. If it comes back, tell the automation owner, who opens that execution in n8n |
@@ -421,6 +425,40 @@ Rollback for v2: deactivate Refresh Lists, and stop the reader (R5) from calling
 Sheet stay; the v1 copies of Add Row, Sync, Daily Notices and the notice email (the step 4 backups) do not know
 `NO_SUPPLIER` or approved v2, so re-apply them only after the bill rows are finished.
 
+### Update the live Sync and Refresh Lists (poster answers for bills, empty list files)
+
+One live step for two workflows. Do it **before the poster's step for bills** (step 2 above) and before Refresh Lists runs
+for the first time. What it brings:
+
+- **Sync** copies the poster's answers to an approved bill into its row. The older copy knows only approved v1, so each
+  answer to a bill gives `AP_RESULT_KEY_MISMATCH`, the row stays `APPROVED` without its AutoCount number, and Undo does
+  nothing. Its alert email also says to wait for the next run first, as the table above does, and stays short enough to be
+  sent when many problems come together.
+- **Refresh Lists** refuses a list file that holds only its header row (`AP_LISTS_FILE_EMPTY`).
+
+| Workflow | Steps to take from the merged export |
+| --- | --- |
+| AP Approvals - Sync Ticks And Results | `Decide Changes`, `Report Problems` |
+| AP Approvals - Refresh Lists | `Build Lists Update` and the note `Start Here`; for the copy imported on 23 Dec 2026 also `Pick AC2 Files`, `Check Lists Written`, `Build Error Alert` (the `AP_LISTS_STALE` alert) and the note `Required manual configuration` |
+
+1. **Check first (read only).** Write down each workflow's `versionId` and whether it is active. Compare each with the
+   export it was last updated from (the private report of that update names it): only the private values (Approval Settings,
+   workflow ids) and the credential bindings may differ. Then compare it with the merged export: only the steps in the
+   table may differ besides those. Anything else: stop and report.
+2. **Back up.** Export both live workflows with the date in the file name, outside this repository.
+3. **Update** each one with a `PUT`: replace the whole `parameters` of the steps in the table and nothing else. Keep each
+   step's id, the credentials, settings, workflow ids and connections. A workflow that is off stays off: this step switches
+   nothing on. If one is already on, also `POST /workflows/<id>/activate`, or it keeps running the old version.
+4. **Read back** each workflow: active or not as before (when on, `activeVersionId` equals the new `versionId`), every step in
+   the table equals the merged export, and nothing else differs from the backup.
+5. **Prove it.** Refresh Lists: its first run by hand (step 4.1 above) writes the three lists. Sync: with the poster that
+   reads bills in **dry run**, one made-up bill ticked Approve turns `DRY_RUN` after the poster's run and the next sync, with
+   no alert; then clean up as in step 5 of [When the queue folders move](#when-the-queue-folders-move-into-a-shared-drive).
+   Until that poster is installed, only the read-back can be done.
+
+**Undo:** `PUT` the backup of the workflow concerned and read it back as in step 4 (activate it again only if it was on). With
+the older Sync, answers to bills are refused again: the poster's result files stay, and are copied once the new Sync is back.
+
 ### Shared drives: update the live copies
 
 One live step brings three fixes to the copies imported in step 2:
@@ -542,7 +580,8 @@ validator, the real poster's result files (fake book and bridge) read by the rea
 tick on it is refused and writes no file; a mapping gives `WAITING` with the codes; a changed account at the tick goes
 into approved v2; two matching rows alert and write nothing; consignment unchanged), the supplier table moving a row
 from `NO_SUPPLIER` to `WAITING`, a refused tick that is never sent later, the `NO_SUPPLIER` notice rows, and Refresh
-Lists (old files included). The page tests add the bill
+Lists (old files and files with only a header row included). Bills answered by the poster: each answer to an approved v2 file is
+copied, then Undo and a new tick work, and an answer to another approval is still refused. The page tests add the bill
 sections in headless Chrome: add a mapping, change a code then approve, a row changed under the page refused, a sender row
 and a registration row that clash, a refused tick, a
 `NO_SUPPLIER` bill with no Approve, missing tabs. Shared drives: every Drive call carries the shared-drive parameters, and
