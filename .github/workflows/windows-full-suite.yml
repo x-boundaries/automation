@@ -384,6 +384,13 @@ on:
       - "dashboards/ap_approvals/approval_page.html"
       - "tests/test_ap_approval_page.py"
       - "tests/fixtures/ap_approval_page_stub.js"
+      - "dashboards/shared/xb_ap_pages.css"
+      - "tests/fixtures/ap_approval_page_before.fake.fixture"
+      - "dashboards/arap_tracker/arap_tracker.html"
+      - "tests/test_arap_tracker_page.py"
+      - "tests/fixtures/arap_tracker_page_stub.js"
+      - "tests/fixtures/arap_tracker_page_before.fake.fixture"
+      - "tests/fixtures/fake_sample_limits.js"
       - "n8n-workflows/shared/xb_ap_approvals.js"
   push:
     branches:
