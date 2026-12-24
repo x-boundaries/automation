@@ -2,20 +2,20 @@
 
 For people, and for their Claude Code or other AI agents. Point your agent at this file (or install it as a skill, see [Use it as a Claude Code skill](#use-it-as-a-claude-code-skill)) before you ask it about stock, sales, sales margin, buying, purchasing, or what customers owe us and what we owe suppliers.
 
-A copy of this guide lives at the top of the Drive `Automation/Report` folder as `README - for AI agents.md`. The repository version (`docs/autocount2-automation/AC2_DATA_GUIDE.md` in the automation repository) is the source; if the two differ, the repository wins. A PR that changes AC2 data (files, fields, schedules or switches) updates this guide in the same PR, and the Drive copy is updated in place after it merges (it is kept, never replaced: it may carry private detail this public file cannot).
+A copy of this guide lives in the `Reports` folder of the company shared drive as `README - for AI agents.md`. The repository version (`docs/autocount2-automation/AC2_DATA_GUIDE.md` in the automation repository) is the source; if the two differ, the repository wins. A PR that changes AC2 data (files, fields, schedules or switches) updates this guide in the same PR, and the Drive copy is updated in place after it merges (it is kept, never replaced: it may carry private detail this public file cannot).
 
-**Status (2 Dec 2026):** hourly stock balance, daily close, buying analysis, the purchasing file and AR/AP aging are all live. The purchasing file has been on since 22 Nov 2026 (see [section 4](#4-purchasing-file-292)). The nightly sales and margin files went live on 2 Dec 2026; the first nightly run is 3 Dec 2026 (see [section 7](#7-sales-and-margin)). The [consignment and stock issue months](#consignment-and-stock-issue-months) are built but not switched on yet. So is the hourly [open purchase order file](#open-purchase-orders-hourly).
+**Status (last updated 24 Dec 2026):** all four data folders moved from the owner's My Drive into the company shared drive on 23 Dec 2026; their names stayed the same. Hourly stock balance, daily close, buying analysis, the purchasing file and AR/AP aging are all live. The purchasing file has been on since 22 Nov 2026 (see [section 4](#4-purchasing-file-292)). The nightly sales and margin files went live on 2 Dec 2026 (see [section 7](#7-sales-and-margin)). The [consignment and stock issue months](#consignment-and-stock-issue-months) are built but not switched on yet. So is the hourly [open purchase order file](#open-purchase-orders-hourly).
 
 Every example value in this guide is fake (`FAKE-0201`, `LOC-A`, `C-001`, `Example Vendor`). This repository is public: never add real figures, names, codes or folder IDs to it.
 
 ## Start here
 
 1. **The data is files in Google Drive**, written by scheduled jobs on the AutoCount 2 (AC2) server. Nothing here talks to AutoCount directly, and nothing here may write to AutoCount.
-2. **All of it is under `My Drive/Automation/Report`** in the owner's Drive, in four folders:
-   - `AC2 Stock Balance (daily)`: stock, sales units, buying analysis, purchasing units, and the one-off AC1 sales history (units);
-   - `AC2 ARAP Aging (latest)`: what customers owe us (AR) and what we owe suppliers (AP);
-   - `AC2 Sales Margin - finance (cost)`: sales with cost and margin, the finance team's monthly margin workbooks, the margin feed, and the one-off AC1 money history;
-   - `AC2 Sales - stores and channels (no cost)`: sales lines, marketplace deductions and the weekly store sales file, without cost or margin.
+2. **All of it is in the company shared drive**, in four folders under `Reports` and `Finance`:
+   - `Reports/AC2 Stock Balance (daily)`: stock, sales units, buying analysis, purchasing units, and the one-off AC1 sales history (units);
+   - `Finance/AC2 ARAP Aging (latest)`: what customers owe us (AR) and what we owe suppliers (AP);
+   - `Finance/AC2 Sales Margin - finance (cost)`: sales with cost and margin, the finance team's monthly margin workbooks, the margin feed, and the one-off AC1 money history;
+   - `Reports/AC2 Sales - stores and channels (no cost)`: sales lines, marketplace deductions and the weekly store sales file, without cost or margin.
 3. **You can only read what has been shared with you.** The owner shares the folders with the staff who need them. If your agent cannot see a folder, ask the owner; do not ask anyone to make it public. See [Access](#access).
 4. **Check freshness first, every time,** from the published data's own as-of time in the folder's `latest_manifest.json` (for the sales files, the one in the finance folder; see [section 7](#7-sales-and-margin)). `last_run_status.json` only explains a failed or undelivered run. See [Rules for reading](#rules-for-reading).
 5. **It is confidential.** Stock, sales, cost, margin, vendor and AR/AP data is company business data. Keep it inside company tools. See [Privacy](#privacy).
@@ -51,7 +51,7 @@ Full technical detail lives in the runbooks; this guide summarises them:
 ### Getting at the files
 
 - **Google Drive connector** (for example Claude's Google Drive connector): search for the folder by its name (`AC2 Stock Balance (daily)`, `AC2 ARAP Aging (latest)`, `AC2 Sales Margin - finance (cost)` or `AC2 Sales - stores and channels (no cost)`), then for the file by its exact name inside it. Find files by name on every read and never reuse a file ID from an earlier chat: the jobs replace the files every hour. If more than one copy turns up, take the newest by modified time and say so. Files named like `latest_manifest (187).json` or `stock_balance_latest (93).csv` loose in the owner's My Drive root are leftovers of an old write method (Dec 2026), not data: ignore them. Claude's connector returns a downloaded file's content as base64: decode it first (then gunzip a `.json.gz`).
-- **Google Drive for desktop** on your own PC: the same folders appear as local files. The local path depends on how the folder was shared with you (a shortcut in your My Drive, or under "Shared with me"); find it by folder name.
+- **Google Drive for desktop** on your own PC: the same folders appear as local files. The local path depends on how you got access (under `Shared drives`, a shortcut in your My Drive, or "Shared with me"); find it by folder name. An old copy in the owner's My Drive is no longer updated: check the as-of time.
 - **`.json.gz` files are gzip-compressed JSON.** Download them and decompress (for example Python `gzip.open(path, "rt", encoding="utf-8")` then `json.load`). If your tool can only read text and cannot decompress gzip, use the CSV files instead, or the local Drive for desktop copy.
 - **CSV files** are UTF-8 with a header row. The stock CSVs have no byte-order mark; the AR/AP CSVs have one (read them as `utf-8-sig`, or strip the mark from the first header name). Text cells that started with `=`, `+`, `-` or `@` were made safe with a leading quote (`'`). That includes codes: an item code or location that starts with one of those characters appears with a leading `'`, so allow for it in exact-match lookups. Numbers are plain numbers (negative quantities stay negative). The JSON files are not escaped.
 
@@ -81,7 +81,7 @@ Full technical detail lives in the runbooks; this guide summarises them:
 
 **Answers:** how many units of an item are at each outlet or store right now; where an item can be found; which items are negative or low.
 
-**Where:** `My Drive/Automation/Report/AC2 Stock Balance (daily)`, top level.
+**Where:** `Reports/AC2 Stock Balance (daily)` in the company shared drive, top level.
 
 **Updates:** every hour at :00, 24 hours a day. Each run reads AutoCount's own stored stock balance and proves it against the stock ledger before publishing. If they disagree, nothing new is published that hour.
 
@@ -292,7 +292,7 @@ So an unknown customer's sale counts as `wholesale`, not `other`.
 
 **Answers:** how much each customer owes us and how overdue; unapplied customer receipts and credit notes; how much we owe each supplier and when it falls due.
 
-**Where:** `My Drive/Automation/Report/AC2 ARAP Aging (latest)`.
+**Where:** `Finance/AC2 ARAP Aging (latest)` in the company shared drive.
 
 **Updates:** every hour at :30. **Latest picture only:** no history, no daily files. "What did this customer owe last month?" cannot be answered from these files. The tracker files (when switched on) compare with one earlier week only: "then" is the snapshot named in `compared_with_as_at` (normally last Monday's first run); blank in the first week.
 
@@ -341,10 +341,10 @@ So an unknown customer's sale counts as `wholesale`, not `other`.
 
 **Answers:** sales value by month, channel, store, platform, item and brand, after discounts; marketplace vouchers and fees per order; marketplace margin before and after platform fees (finance folder only); last week's sales per store against the week before and the same week last year.
 
-**Where:** two folders in `My Drive/Automation/Report`, written by the same nightly run:
+**Where:** two folders in the company shared drive, written by the same nightly run:
 
-- `AC2 Sales Margin - finance (cost)` (folder **F**): cost and margin. Owner-restricted: shared only with the people the owner names.
-- `AC2 Sales - stores and channels (no cost)` (folder **C**): the same sales without cost or margin.
+- `Finance/AC2 Sales Margin - finance (cost)` (folder **F**): cost and margin. Owner-restricted: shared only with the people the owner names.
+- `Reports/AC2 Sales - stores and channels (no cost)` (folder **C**): the same sales without cost or margin.
 
 **Updates:** nightly at 02:40 SGT. Each night re-reads the current month, the previous month and every month that is not yet Final for a marketplace platform, and rebuilds those months' files; Final months are kept as they are. Data starts in **Aug 2026**. A night publishes only when every step passed, so a failed night leaves the previous files. A file whose content did not change is not rewritten, so a file's Drive modified time is **not** its data time.
 
@@ -463,7 +463,7 @@ Always check freshness first ([rule 1](#rules-for-reading)) and quote the data's
 
 ## Access
 
-- All four folders are in the owner's **My Drive**. The owner shares them with the staff who need them; a staff member's agent can read only what is shared with that staff member's own Google account (the folders appear under "Shared with me", or as a shortcut the staff member adds to their own My Drive).
+- All four folders are in the **company shared drive**, two under `Reports` and two under `Finance`. The owner decides who may open each one; a staff member's agent can read only what that staff member's own Google account can open (the folders appear under the shared drive, or under "Shared with me" when only a folder was shared).
 - If your agent cannot see a folder, ask the owner. Who gets access, and to which folder, is the **owner's decision**. The AR/AP folder holds customer and supplier names and amounts, and the finance sales folder holds cost and margin: both are more sensitive than the stock folder. Ask the owner; do not change sharing yourself, and never use "anyone with the link".
 
 ## Privacy
