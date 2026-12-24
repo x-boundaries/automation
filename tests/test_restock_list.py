@@ -500,8 +500,8 @@ class ListTests(RestockFolder):
         self.item("456")
         self.item("FAKE-OLD", active=False)
         self.item("FAKE-SKIP", excluded=True)
-        self.item("FAKE-CSGN", group="CONSIGN")
-        for code in ("00123", 456, 123, "FAKE-NONE", "FAKE-OLD", "FAKE-SKIP", "FAKE-CSGN", None, "fake-old"):
+        self.item("FAKE-CONS", group="CONSIGN")
+        for code in ("00123", 456, 123, "FAKE-NONE", "FAKE-OLD", "FAKE-SKIP", "FAKE-CONS", None, "fake-old"):
             self.level(code, total=1)
         problems, payload = self.problems()
         self.assertEqual([s["code"] for s in payload["sizes"]], ["00123", "456"])
