@@ -18,11 +18,17 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tests import test_town_council_notice_intake_workflow as tc_intake  # noqa: E402
+
 TC = ROOT / "n8n-workflows" / "town_council_notice_intake.workflow.json"
 CONSIGN = ROOT / "n8n-workflows" / "consignment_invoice_check.workflow.json"
 ACCOUNTS = ROOT / "n8n-workflows" / "accounts_notice_email.workflow.json"
@@ -348,9 +354,9 @@ class TownCouncilPlanTests(unittest.TestCase):
     SETTINGS = {"gmail_label": SOURCE + " ", "review_label": REVIEW, "trial_copy": True}
     DECISION = {"gmail_message_id": GMAIL_ID, "month_label": "Nov 2026"}
 
-    def plan_for(self, stored: dict, **settings) -> dict:
+    def plan_for(self, stored: dict, decision: dict | None = None, **settings) -> dict:
         (item,) = out(TC, PLAN, [stored], {"Intake Settings": [dict(self.SETTINGS, **settings)],
-                                           "Decide Whether To Store": [self.DECISION]})
+                                           "Decide Whether To Store": [decision or self.DECISION]})
         return item
 
     def test_filed_notice_is_labelled_archived_and_copied(self) -> None:
@@ -372,6 +378,16 @@ class TownCouncilPlanTests(unittest.TestCase):
         self.assertEqual("TC REVIEW NOV 2026", item["trial"]["short"])
         self.assertEqual("Drive file: none", item["trial"]["lines"][4])
         self.assertIs(True, trial_accepted(item["trial"])["valid"])
+
+    def test_a_notice_without_a_clear_month_names_no_month_in_the_trial_copy(self) -> None:
+        # The real classifier: no month in the email, or two different ones. The arrival month is never shown.
+        for month in (None, "Dec 2026 and Tax Invoice for the month of Nov 2026"):
+            with self.subTest(month):
+                decision = tc_intake.decision_for(tc_intake.direct(month=month))
+                self.assertEqual(["MONTH_NOT_CLEAR"], decision["review_reasons"])
+                trial = self.plan_for({"stored": True, "route": "REVIEW", "drive_file_id": FILE_ID}, decision)["trial"]
+                self.assertEqual(("TC REVIEW month unknown", "Month: unknown"), (trial["short"], trial["lines"][2]))
+                self.assertIs(True, trial_accepted(trial, real_mode=True)["valid"])
 
 
 class ConsignmentPlanTests(unittest.TestCase):

@@ -114,7 +114,8 @@ The workflow looks for the folder just before it stores the bill. If a folder on
 Every morning at 08:30 SGT the workflow takes the emails with that label (at most 100) through the same steps again. A filed bill gets its normal labels, is archived and loses the waiting label. While the folder is still not ready, one alert comes each morning. The monthly check on the 18th may also alert while a notice waits, because nothing is in Drive yet.
 
 - **Hand an email in again:** put the label `Automation/Town Council/Waiting for year folder` on it in Gmail. The next morning the workflow handles it like a new one; a bill already in Drive is not stored twice.
-- **A Google fault is not a missing folder.** If Drive does not answer or gives an incomplete list, the run stops with the failure alert, as for any other Drive step. The alert codes are `drive_search_failed`, `waiting_not_noted` and `waiting_look_failed`.
+- **Filed a waiting bill by hand?** Take the label `Automation/Town Council/Waiting for year folder` off its email. The workflow does not know a file that a person saved, so with the label on it files a second copy once the folder is ready.
+- **A Google fault is not a missing folder.** If Drive does not answer or gives an incomplete list, the run stops with the failure alert, as for any other Drive step. The alert codes are `drive_search_failed`, `waiting_not_noted`, `waiting_look_failed` and `waiting_label_stayed`.
 - **Already filed** still works across years and folders: the duplicate check looks for the bill's own mark in the whole Drive, not in one folder. A bill filed before this change counts too.
 
 ### Every January
@@ -133,8 +134,8 @@ Its own live step, with the owner's OK, while the workflow is switched off. Fold
    - Drive credential: `Open Parent Folder`, `Look For Year Folder`.
    - The `XB Ops Alert Email` id: `Send Waiting Alert`.
 5. **Read back:** the difference from the export is those settings, credentials and ids only, and the workflow is still inactive.
-6. **Trial** with [test copies](simba_invoice_intake.md#trial-with-test-copies): a test parent folder without a year folder first (the email waits, one alert), then with it (the bill is filed).
-7. **Put back:** restore the backup from step 2 and read it back. Files already stored stay where they are. Take the waiting label off any email that still has it, and file that bill by hand.
+6. **Trial** with [test copies](simba_invoice_intake.md#trial-with-test-copies): a test parent folder without the folder of the test notice's year first (the email waits, one alert), then with it (the notice is filed). The test copy has no daily timer, but its temporary timer hands the same email in again, which goes through the same steps. To see the waiting label come off, let one run start from `Intake Settings` without an email `id`, as the daily look does.
+7. **Put back:** restore the backup from step 2 and read it back. Files already stored stay where they are. File by hand any notice that still waits, and take the waiting label off its email.
 
 ## Failures
 
@@ -154,6 +155,7 @@ A Gmail or Drive step that fails after its retries, a setting still left as `REP
 | `internal_fault` | The PDF and its fingerprint did not arrive together (`Keep PDF With Fingerprint`, or the check after it), or a notice reached the folder step without a month. A fault in the workflow, not in the email: report it. Nothing was filed for that email. |
 | `waiting_not_noted` | A notice has no year folder ready, and it could not be labelled as waiting or its alert was not sent. Nothing was filed: check the folder, then run the email again. |
 | `waiting_look_failed` | The 08:30 look for waiting notices could not read the mailbox. The next morning looks again. |
+| `waiting_label_stayed` | The waiting label could not be taken off an email that no longer waits. Every email of that run was handled, so nothing needs filing or running again. The next morning takes the label off by itself. |
 | `step_failed` | Any other step stopped on an unexpected error. |
 | `monthly_check_failed` | The monthly check on the 18th could not search Drive (`TC_MONTHLY_CHECK_FAILED`). |
 
@@ -174,7 +176,7 @@ The Gmail Trigger does not offer an email again after a failed run, and a failur
 2. Fix the cause (for example reconnect the Google credential, or fill in Intake Settings).
 3. In the failed execution, click its first node (`Watch Mailbox For Town Council Notices`) and copy the email's `id`. Open the workflow, put it in `Email To Run Again`, and click `Execute workflow` on `Run Again For One Email`. It runs the same steps for that one email, and a notice already in Drive is not stored twice. If the read-back had failed, first look in the folder for a half-stored copy and remove it. Repeat for any other email of the same minute.
 4. Put the placeholder back (`REPLACE_WITH_GMAIL_MESSAGE_ID`) and save.
-5. Only if running it again is not possible, file the notice by hand: save its PDF in the folder of the notice's year as `<Mon YYYY> - Town Council - S&CC Tax Invoice - <original file name>.pdf`.
+5. Only if running it again is not possible, file the notice by hand: save its PDF in the folder of the notice's year as `<Mon YYYY> - Town Council - S&CC Tax Invoice - <original file name>.pdf`, and take the waiting label off its email if it is there.
 6. Delete the failed execution once the email is handled: it holds that email's content.
 
 Do not use n8n's "Retry" on the failed execution: every error goes through the alert, so a retry only repeats `End Run As Failed`.
@@ -227,7 +229,7 @@ The intake mailbox is the operations inbox today; the accounts inbox may take ov
 - **S0:** the intake mailbox's Gmail credential exists (name and type), and the live `XB Accounts Notice Email` accepts `INTAKE_TRIAL` and `XB Ops Alert Email` accepts `TC-NOTICE`. Both did on 24 Dec 2026, so S0b and A-L3 are done; repeat them only if this check fails.
 - **S0b (done; only if S0 fails):** back up the live `XB Accounts Notice Email` and update it from the merged export so it accepts `INTAKE_TRIAL`, keeping every private value, `test_mode`, `live_kinds` and its published state. Read back: the diff is the kind list, its checks and the two notes only (see [accounts_notice_email.md](accounts_notice_email.md), "Live steps" step 6). Rollback: restore the backup.
 - **Trial:** the [trial with test copies](simba_invoice_intake.md#trial-with-test-copies), undone before the switch-on.
-- **S2 / S5:** update the inactive import from the merged export (71 nodes), keeping its settings and credentials (what is new: [Year folders](#live-update-to-this-version)). Intake Settings `trial_copy` = true, `gmail_label` = `Automation/Town Council`, `review_label` = `Automation/Needs review`; the intake mailbox's Gmail credential on every Gmail node, the label nodes included (`List Mailbox Labels`, `Create Gmail Label`, `Label And Archive Email`); `Send Trial Copy` gets the id of `XB Accounts Notice Email`.
+- **S2 / S5:** update the inactive import from the merged export (73 nodes), keeping its settings and credentials (what is new: [Year folders](#live-update-to-this-version)). Intake Settings `trial_copy` = true, `gmail_label` = `Automation/Town Council`, `review_label` = `Automation/Needs review`; the intake mailbox's Gmail credential on every Gmail node, the label nodes included (`List Mailbox Labels`, `Create Gmail Label`, `Label And Archive Email`); `Send Trial Copy` gets the id of `XB Accounts Notice Email`.
 - **S8:** the daily health entries for this workflow and for the consignment check get their ids. Set the id in place in the live copy's existing `WATCH` list (no re-import). A re-import of `XB Daily Health` from main needs the daily health step HS1 (watching the nightly AC2 sales extract) first; it looks done (24 Dec 2026), so confirm it before relying on that.
 - **Pass:** one `INTAKE_TRIAL` email in the operations inbox per email acted on; the email is labelled in the intake mailbox, and archived when filed.
 

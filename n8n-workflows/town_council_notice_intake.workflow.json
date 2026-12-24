@@ -713,7 +713,7 @@
       ],
       "parameters": {
         "mode": "runOnceForAllItems",
-        "jsCode": "\n// Turns the failure of any step into one fixed TC-NOTICE alert for the shared XB Ops Alert Email.\n// Only a known code at the start of the error (TC_...:) is read. The error text itself, which can hold\n// email or Drive details, never reaches the email. Anything without a known code is \"step_failed\".\nconst CODES = {\n  TC_SETTINGS: ['settings', 'the Intake Settings node is not filled in correctly (a REPLACE_WITH_ value is left, or a value is not valid).'],\n  TC_GMAIL_READ_FAILED: ['gmail_read_failed', 'Gmail did not return the email.'],\n  TC_ATTACHMENT_READ_FAILED: ['attachment_read_failed', 'Gmail did not return the notice PDF attachment.'],\n  TC_DRIVE_SEARCH_FAILED: ['drive_search_failed', 'a Google Drive search (the duplicate check, or the look for the year folder) failed or was incomplete.'],\n  TC_DRIVE_UPLOAD_FAILED: ['drive_upload_failed', 'Google Drive did not accept the upload, or the stored file could not be read back.'],\n  TC_DRIVE_READBACK_MISMATCH: ['drive_readback_mismatch', 'the file stored in Google Drive does not match what was sent (name, folder, size, checksum, description or properties).'],\n  TC_INTERNAL: ['internal_fault', 'a step did not get what the step before it should give (the notice PDF, its fingerprint or its month). This is a fault in the workflow, not in the email.'],\n  TC_WAITING_NOT_NOTED: ['waiting_not_noted', 'a notice has no year folder ready, and it could not be labelled as waiting or its alert was not sent. Check the folder for its year.'],\n  TC_WAITING_LOOK_FAILED: ['waiting_look_failed', 'the daily look for notices that wait for their year folder could not read the intake mailbox.'],\n  TC_MONTHLY_CHECK_FAILED: ['monthly_check_failed', 'the monthly check could not search Google Drive for this month\\'s notice.'],\n  TC_NO_NOTICE_THIS_MONTH: ['no_notice_this_month', ''],\n};\n// The scheduled checks' own lines: no single email stopped, so the run-stopped lines below do not fit them.\nconst CHECK_LINES = {\n  waiting_look_failed: [\n    'Town Council notice intake: ' + CODES.TC_WAITING_LOOK_FAILED[1],\n    'Notices that wait stay labelled as waiting in the inbox. Nothing was filed or changed.',\n    'What to do: check the intake mailbox Gmail credential in n8n. The next morning looks again by itself.',\n    'More: docs/town_council_notice_intake.md, \"Year folders\".',\n  ],\n  no_notice_this_month: [\n    'Town Council notice check (18th of the month): no Town Council notice was filed and no review note was written this month.',\n    'Likely causes: the intake mailbox Gmail credential stopped working (a failed Gmail poll is only logged on the n8n server),',\n    'the info@ forward stopped, the Town Council changed its subject or sender, or the notice is simply late this month.',\n    'What to do: follow docs/town_council_notice_intake.md (Missing notice), then file the notice by hand.',\n  ],\n  monthly_check_failed: [\n    'Town Council notice check (18th of the month) stopped: the monthly check could not search Google Drive for this month\\'s notice.',\n    'Nothing was filed or changed by this check.',\n    'What to do: open the failed execution in n8n (failed runs are kept), fix the Drive credential, then check the',\n    \"Town Council folder for this month's notice by hand as described in docs/town_council_notice_intake.md (Missing notice).\",\n  ],\n};\nconst STEP_FAILED = ['step_failed', 'a step stopped on an unexpected error.'];\nfunction errorText(error) {\n  if (typeof error === 'string') return error;\n  if (error && typeof error === 'object' && typeof error.message === 'string') return error.message;\n  return '';\n}\nlet found = null;\nfor (const item of $input.all()) {\n  const match = errorText(item.json && item.json.error).match(/\\b(TC_[A-Z_]+):/);\n  if (match && Object.prototype.hasOwnProperty.call(CODES, match[1])) {\n    found = CODES[match[1]];\n    break;\n  }\n}\nconst [code, what] = found || STEP_FAILED;\nconst key = code === 'no_notice_this_month' ? code : 'run_failed:' + code;\nreturn [{\n  json: {\n    alert: {\n      severity: 'ERROR',\n      key,\n      short: key,\n      lines: CHECK_LINES[code] || [\n        'Town Council notice intake stopped: ' + what,\n        'Nothing more was filed in this run; any other Town Council email in the same check was not processed either.',\n        'What to do: open the failed execution in n8n (failed runs are kept), fix the cause, then run that',\n        'one email again as described in docs/town_council_notice_intake.md (Recovery).',\n      ],\n    },\n  },\n}];\n"
+        "jsCode": "\n// Turns the failure of any step into one fixed TC-NOTICE alert for the shared XB Ops Alert Email.\n// Only a known code at the start of the error (TC_...:) is read. The error text itself, which can hold\n// email or Drive details, never reaches the email. Anything without a known code is \"step_failed\".\nconst CODES = {\n  TC_SETTINGS: ['settings', 'the Intake Settings node is not filled in correctly (a REPLACE_WITH_ value is left, or a value is not valid).'],\n  TC_GMAIL_READ_FAILED: ['gmail_read_failed', 'Gmail did not return the email.'],\n  TC_ATTACHMENT_READ_FAILED: ['attachment_read_failed', 'Gmail did not return the notice PDF attachment.'],\n  TC_DRIVE_SEARCH_FAILED: ['drive_search_failed', 'a Google Drive search (the duplicate check, or the look for the year folder) failed or was incomplete.'],\n  TC_DRIVE_UPLOAD_FAILED: ['drive_upload_failed', 'Google Drive did not accept the upload, or the stored file could not be read back.'],\n  TC_DRIVE_READBACK_MISMATCH: ['drive_readback_mismatch', 'the file stored in Google Drive does not match what was sent (name, folder, size, checksum, description or properties).'],\n  TC_INTERNAL: ['internal_fault', 'a step did not get what the step before it should give (the notice PDF, its fingerprint or its month). This is a fault in the workflow, not in the email.'],\n  TC_WAITING_NOT_NOTED: ['waiting_not_noted', 'a notice has no year folder ready, and it could not be labelled as waiting or its alert was not sent. Check the folder for its year.'],\n  TC_WAITING_LOOK_FAILED: ['waiting_look_failed', 'the daily look for notices that wait for their year folder could not read the intake mailbox.'],\n  TC_WAITING_LABEL_STAYED: ['waiting_label_stayed', 'the waiting label could not be taken off an email that no longer waits.'],\n  TC_MONTHLY_CHECK_FAILED: ['monthly_check_failed', 'the monthly check could not search Google Drive for this month\\'s notice.'],\n  TC_NO_NOTICE_THIS_MONTH: ['no_notice_this_month', ''],\n};\n// The scheduled checks' own lines: no single email stopped, so the run-stopped lines below do not fit them.\nconst CHECK_LINES = {\n  waiting_look_failed: [\n    'Town Council notice intake: ' + CODES.TC_WAITING_LOOK_FAILED[1],\n    'Notices that wait stay labelled as waiting in the inbox. Nothing was filed or changed.',\n    'What to do: check the intake mailbox Gmail credential in n8n. The next morning looks again by itself.',\n    'More: docs/town_council_notice_intake.md, \"Year folders\".',\n  ],\n  waiting_label_stayed: [\n    'Town Council notice intake: ' + CODES.TC_WAITING_LABEL_STAYED[1],\n    'Every email of this run was handled before this. Nothing needs to be filed or run again.',\n    'What to do: nothing now. The next morning takes the label off by itself and stores nothing twice.',\n    'If this alert comes again, check the intake mailbox Gmail credential in n8n.',\n    'More: docs/town_council_notice_intake.md, \"Failures\".',\n  ],\n  no_notice_this_month: [\n    'Town Council notice check (18th of the month): no Town Council notice was filed and no review note was written this month.',\n    'Likely causes: the intake mailbox Gmail credential stopped working (a failed Gmail poll is only logged on the n8n server),',\n    'the info@ forward stopped, the Town Council changed its subject or sender, or the notice is simply late this month.',\n    'What to do: follow docs/town_council_notice_intake.md (Missing notice), then file the notice by hand.',\n  ],\n  monthly_check_failed: [\n    'Town Council notice check (18th of the month) stopped: the monthly check could not search Google Drive for this month\\'s notice.',\n    'Nothing was filed or changed by this check.',\n    'What to do: open the failed execution in n8n (failed runs are kept), fix the Drive credential, then check the',\n    \"Town Council folder for this month's notice by hand as described in docs/town_council_notice_intake.md (Missing notice).\",\n  ],\n};\nconst STEP_FAILED = ['step_failed', 'a step stopped on an unexpected error.'];\nfunction errorText(error) {\n  if (typeof error === 'string') return error;\n  if (error && typeof error === 'object' && typeof error.message === 'string') return error.message;\n  return '';\n}\nlet found = null;\nfor (const item of $input.all()) {\n  const match = errorText(item.json && item.json.error).match(/\\b(TC_[A-Z_]+):/);\n  if (match && Object.prototype.hasOwnProperty.call(CODES, match[1])) {\n    found = CODES[match[1]];\n    break;\n  }\n}\nconst [code, what] = found || STEP_FAILED;\nconst key = code === 'no_notice_this_month' ? code : 'run_failed:' + code;\nreturn [{\n  json: {\n    alert: {\n      severity: 'ERROR',\n      key,\n      short: key,\n      lines: CHECK_LINES[code] || [\n        'Town Council notice intake stopped: ' + what,\n        'Nothing more was filed in this run; any other Town Council email in the same check was not processed either.',\n        'What to do: open the failed execution in n8n (failed runs are kept), fix the cause, then run that',\n        'one email again as described in docs/town_council_notice_intake.md (Recovery).',\n      ],\n    },\n  },\n}];\n"
       }
     },
     {
@@ -1009,7 +1009,7 @@
         400
       ],
       "parameters": {
-        "jsCode": "// After a notice or review note is stored and read back (#117 G1-T, owner 8 Dec 2026): plans this email's\n// Gmail labels in the intake mailbox and the owner's trial copy. Filing is done, so nothing from here on can\n// undo it: a label, archive or trial copy problem is noted on the email, the batch carries on, and the run\n// fails after the batch (Report Problems After Filing) with one TC-NOTICE alert.\n// - Labels (names from Intake Settings, found or created by name): gmail_label on every filed notice and\n//   every review note's email, plus review_label on a review.\n// - Archive (remove INBOX) only when the PDF itself was filed (FILED): a review stays in the inbox.\n// - It never marks read, deletes, moves to trash or removes another label.\n// - Trial copy (trial_copy true): one INTAKE_TRIAL request for XB Accounts Notice Email with six fixed\n//   lines (source, result, month, invoice number, Drive link, Gmail message id last 3). No amounts.\nconst settings = $('Intake Settings').first().json;\nconst decision = $('Decide Whether To Store').first().json;\nconst stored = $input.first().json;\nconst filed = stored.route === 'FILE';\nconst id = decision.gmail_message_id;\nconst result = filed ? 'FILED' : 'REVIEW';\n// The trial copy's month is in capitals (OCT 2026): XB Accounts Notice Email accepts only that form.\nconst month = /^[A-Z][a-z]{2} \\d{4}$/.test(decision.month_label) ? decision.month_label.toUpperCase() : 'unknown';\nconst driveId = typeof stored.drive_file_id === 'string' && /^[A-Za-z0-9_-]{10,100}$/.test(stored.drive_file_id)\n  ? stored.drive_file_id : '';\nconst source = settings.gmail_label.trim();\nreturn [{ json: {\n  gmail_message_id: id,\n  label_names: filed ? [source] : [source, settings.review_label.trim()],\n  archive: filed,\n  trial_copy: settings.trial_copy === true,\n  trial: {\n    kind: 'INTAKE_TRIAL',\n    ref: 'trial:tc-' + id,\n    short: 'TC ' + result + ' ' + (month === 'unknown' ? 'month unknown' : month),\n    lines: ['Source: TC', 'Result: ' + result, 'Month: ' + month, 'Invoice number: none',\n      'Drive file: ' + (driveId ? 'https://drive.google.com/file/d/' + driveId + '/view' : 'none'),\n      'Gmail message: ...' + id.slice(-3)],\n  },\n} }];\n"
+        "jsCode": "// After a notice or review note is stored and read back (#117 G1-T, owner 8 Dec 2026): plans this email's\n// Gmail labels in the intake mailbox and the owner's trial copy. Filing is done, so nothing from here on can\n// undo it: a label, archive or trial copy problem is noted on the email, the batch carries on, and the run\n// fails after the batch (Report Problems After Filing) with one TC-NOTICE alert.\n// - Labels (names from Intake Settings, found or created by name): gmail_label on every filed notice and\n//   every review note's email, plus review_label on a review.\n// - Archive (remove INBOX) only when the PDF itself was filed (FILED): a review stays in the inbox.\n// - It never marks read, deletes, moves to trash or removes another label.\n// - Trial copy (trial_copy true): one INTAKE_TRIAL request for XB Accounts Notice Email with six fixed\n//   lines (source, result, month, invoice number, Drive link, Gmail message id last 3). No amounts.\nconst settings = $('Intake Settings').first().json;\nconst decision = $('Decide Whether To Store').first().json;\nconst stored = $input.first().json;\nconst filed = stored.route === 'FILE';\nconst id = decision.gmail_message_id;\nconst result = filed ? 'FILED' : 'REVIEW';\n// The trial copy's month is in capitals (OCT 2026): XB Accounts Notice Email accepts only that form.\n// A notice without one clear month says \"unknown\": its month_label is only the month the email arrived.\nconst month = decision.month_from_email_date !== true && /^[A-Z][a-z]{2} \\d{4}$/.test(decision.month_label) ? decision.month_label.toUpperCase() : 'unknown';\nconst driveId = typeof stored.drive_file_id === 'string' && /^[A-Za-z0-9_-]{10,100}$/.test(stored.drive_file_id)\n  ? stored.drive_file_id : '';\nconst source = settings.gmail_label.trim();\nreturn [{ json: {\n  gmail_message_id: id,\n  label_names: filed ? [source] : [source, settings.review_label.trim()],\n  archive: filed,\n  trial_copy: settings.trial_copy === true,\n  trial: {\n    kind: 'INTAKE_TRIAL',\n    ref: 'trial:tc-' + id,\n    short: 'TC ' + result + ' ' + (month === 'unknown' ? 'month unknown' : month),\n    lines: ['Source: TC', 'Result: ' + result, 'Month: ' + month, 'Invoice number: none',\n      'Drive file: ' + (driveId ? 'https://drive.google.com/file/d/' + driveId + '/view' : 'none'),\n      'Gmail message: ...' + id.slice(-3)],\n  },\n} }];\n"
       },
       "onError": "continueErrorOutput"
     },
@@ -1981,6 +1981,56 @@
         "content": "# The folder of the bill's own year\n\n- The year comes from the bill (\"Tax Invoice for the month of ...\"), never from the day the email arrives.\n- `year_folder_path` is the way from the parent folder to it, with `{YYYY}` where the year goes. Exactly one folder must match at every level, and this Google account must be able to add files to it.\n- Not ready (missing, two with the same name, or no access): nothing is stored. The email gets the waiting label and stays in the inbox, and one WARN alert says what to do.\n- Every morning (08:30 SGT) the waiting emails go through the same steps again. Once handled, they lose the waiting label.\n- Each January a person creates the folder of the new year. Nothing in this workflow changes.\n",
         "height": 420,
         "width": 1060
+      }
+    },
+    {
+      "id": "00000000-0000-4117-8244-000000000030",
+      "name": "Waiting Emails Not Listed",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        1320,
+        760
+      ],
+      "notesInFlow": true,
+      "notes": "Names the failure, so the alert says what really happened.",
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "00000000-0000-4117-8244-000000000031",
+              "name": "error",
+              "value": "TC_WAITING_LOOK_FAILED: Gmail did not list the emails that wait for their year folder.",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "00000000-0000-4117-8244-000000000032",
+      "name": "Waiting Label Stayed On",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        1360,
+        -140
+      ],
+      "notesInFlow": true,
+      "notes": "All emails of the run were handled before this. Names the failure, so the alert says so.",
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "00000000-0000-4117-8244-000000000033",
+              "name": "error",
+              "value": "TC_WAITING_LABEL_STAYED: the waiting label could not be taken off.",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
       }
     }
   ],
@@ -2959,7 +3009,7 @@
         ],
         [
           {
-            "node": "Build Failure Alert",
+            "node": "Waiting Emails Not Listed",
             "type": "main",
             "index": 0
           }
@@ -2977,7 +3027,7 @@
         ],
         [
           {
-            "node": "Build Failure Alert",
+            "node": "Waiting Label Stayed On",
             "type": "main",
             "index": 0
           }
@@ -2989,7 +3039,7 @@
         [],
         [
           {
-            "node": "Build Failure Alert",
+            "node": "Waiting Label Stayed On",
             "type": "main",
             "index": 0
           }
@@ -3019,6 +3069,28 @@
         [
           {
             "node": "Intake Settings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Waiting Emails Not Listed": {
+      "main": [
+        [
+          {
+            "node": "Build Failure Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Waiting Label Stayed On": {
+      "main": [
+        [
+          {
+            "node": "Build Failure Alert",
             "type": "main",
             "index": 0
           }

@@ -501,7 +501,8 @@ class StaticContractTests(unittest.TestCase):
                     MONTH_SEARCH: MONTH_CHECK, "Open Parent Folder": "Look For Year Folder",
                     "Look For Year Folder": "Pick Year Folder", "Read Labels For Waiting Bill": "Build Waiting Alert",
                     "Put On Waiting Label": "Build Waiting Alert", "List Labels For Daily Look": "Find Waiting Label",
-                    "Take Off Waiting Label": FAILURE, "List Waiting Emails": FAILURE}
+                    # These two run apart from any one email, so a step names the failure on the way to the alert.
+                    "Take Off Waiting Label": "Waiting Label Stayed On", "List Waiting Emails": "Waiting Emails Not Listed"}
         for http, checker in checkers.items():
             with self.subTest(http):
                 self.assertEqual([checker], self.target(http, 1))
@@ -515,7 +516,7 @@ class StaticContractTests(unittest.TestCase):
         for name in CODE_NODES + ("Fingerprint PDF",):
             with self.subTest(name):
                 self.assertEqual("continueErrorOutput", self.nodes[name]["onError"])
-                self.assertEqual([FAILURE], self.target(name, 1))
+                self.assertEqual(["Waiting Label Stayed On" if name == "Find Emails No Longer Waiting" else FAILURE], self.target(name, 1))
         self.assertEqual([SEND], self.target(FAILURE))
         self.assertEqual([STOP], self.target(SEND))
         self.assertNotIn(STOP, self.connections)
@@ -1022,6 +1023,7 @@ class FailureAlertTests(unittest.TestCase):
         "TC_MONTHLY_CHECK_FAILED": "monthly_check_failed",
         "TC_WAITING_NOT_NOTED": "waiting_not_noted",
         "TC_WAITING_LOOK_FAILED": "waiting_look_failed",
+        "TC_WAITING_LABEL_STAYED": "waiting_label_stayed",
         "TC_INTERNAL": "internal_fault",
     }
 
@@ -1055,6 +1057,33 @@ class FailureAlertTests(unittest.TestCase):
         monthly = "\n".join(failure_alert("TC_MONTHLY_CHECK_FAILED: 403")["lines"])
         self.assertIn("monthly", monthly)
         self.assertNotIn("same check was not processed", monthly)
+
+    def test_a_daily_look_step_that_fails_says_what_really_happened(self) -> None:
+        # The alert as it is really built: from the failed step, through the step that names the failure.
+        workflow = json.loads(WORKFLOW.read_text(encoding="utf-8"))
+        nodes = {node["name"]: node for node in workflow["nodes"]}
+        cases = {
+            "List Waiting Emails": ("waiting_look_failed", "stay labelled as waiting"),
+            "Take Off Waiting Label": ("waiting_label_stayed", "Every email of this run was handled"),
+            "Find Emails No Longer Waiting": ("waiting_label_stayed", "Every email of this run was handled"),
+        }
+        for step, (code, words) in cases.items():
+            with self.subTest(step):
+                (link,) = workflow["connections"][step]["main"][1]
+                self.assertEqual("n8n-nodes-base.set", nodes[link["node"]]["type"])
+                self.assertNotIn("onError", nodes[link["node"]])
+                self.assertEqual([[FAILURE]], [[one["node"] for one in links]
+                                               for links in workflow["connections"][link["node"]]["main"]])
+                (field,) = nodes[link["node"]]["parameters"]["assignments"]["assignments"]
+                self.assertEqual("error", field["name"])
+                alert = failure_alert(field["value"])
+                text = "\n".join(alert["lines"])
+                self.assertEqual("run_failed:" + code, alert["key"])
+                self.assertIn(words, text)
+                self.assertIn("next morning", text)
+                for wrong in ("Nothing more was filed", "was not processed", "run that"):
+                    self.assertNotIn(wrong, text)
+                self.assertIs(True, self.ops_validate(alert)["valid"], alert)
 
     def test_uncoded_error_is_a_generic_step_failure(self) -> None:
         for error in ("Cannot read properties of undefined", {"message": "socket hang up", "name": "NodeApiError"},

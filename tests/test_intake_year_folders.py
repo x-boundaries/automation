@@ -57,6 +57,16 @@ class Intake:
         assert result["ok"], result
         return [one["json"] for one in result["output"]]
 
+    def gmail_call(self, node: str, item: dict, refs: dict | None = None) -> tuple[str, dict]:
+        """The address and the body one Gmail step really sends, worked out from its two expressions."""
+        parameters = self.nodes[node]["parameters"]
+        address, body = (parameters[key].removeprefix("={{").removesuffix("}}") for key in ("url", "jsonBody"))
+        code = f"return [{{ json: (($json) => ({{ url: {address}, body: JSON.parse({body}) }}))($input.first().json) }}];"
+        result = run_code_steps([{"code": code, "input": [{"json": item}],
+                                  "refs": {name: [{"json": value}] for name, value in (refs or {}).items()}}])[0]
+        assert result["ok"], result
+        return result["output"][0]["json"]["url"], result["output"][0]["json"]["body"]
+
     def links(self, name: str) -> list[list[str]]:
         return [[link["node"] for link in links] for links in self.workflow["connections"].get(name, {}).get("main", [])]
 
@@ -108,6 +118,7 @@ class WhichFolderTests(unittest.TestCase):
                 self.assertEqual(["Accounts 2027"], intake.plan("2027-01-03", "Accounts {YYYY}")["names"])
                 self.assertEqual(["FY2027", "2027 Bills"],
                                  intake.plan("2027-01-03", "FY{YYYY}/{YYYY} Bills")["names"])
+                self.assertEqual(["2027 Bills 2027"], intake.plan("2027-01-03", "{YYYY} Bills {YYYY}")["names"])
 
     def test_a_december_bill_that_arrives_in_january_belongs_to_december(self) -> None:
         # Real classifiers on real-looking emails: only the date in the bill counts, not the day it arrives.
@@ -168,6 +179,10 @@ class PickTests(unittest.TestCase):
             "two year folders": ([self.YEAR, folder("Y2", "2026", PARENT), self.BILLS], None, "FOLDER_TWICE", "2026"),
             "two folders inside": ([self.YEAR, self.BILLS, folder("B2", "Bills", "Y2026")], None, "FOLDER_TWICE", "2026/Bills"),
             "may not add files": ([self.YEAR, folder("B", "Bills", "Y2026", can_add=False)], None, "FOLDER_READ_ONLY", "2026/Bills"),
+            "only a file has the name": ([self.YEAR, dict(folder("F", "Bills", "Y2026"), mimeType="application/pdf")],
+                                         None, "FOLDER_MISSING", "2026/Bills"),
+            "another folder opened": ([self.YEAR, self.BILLS], answer({"id": "OTHER", "mimeType": FOLDER, "trashed": False}),
+                                      "PARENT_NOT_OPEN", ""),
             "parent not shared": ([], answer({"error": {"code": 404}}, 404), "PARENT_NOT_OPEN", ""),
             "parent refused": ([], answer({"error": {"code": 403, "errors": [{"reason": "forbidden"}]}}, 403), "PARENT_NOT_OPEN", ""),
             "parent in the bin": ([self.YEAR, self.BILLS], answer({"id": PARENT, "mimeType": FOLDER, "trashed": True}), "PARENT_NOT_OPEN", ""),
@@ -251,9 +266,33 @@ class WaitingTests(unittest.TestCase):
                     self.assertFalse(result["ok"], lost)
                     self.assertIn("alert about it was not sent", result["error"])
 
+    def test_the_waiting_label_goes_on_and_comes_off_the_right_email(self) -> None:
+        # Two labels of the same name: Gmail's own one is never used.
+        for intake in INTAKES:
+            with self.subTest(intake.system):
+                labels = self.labels(intake)
+                labels["labels"].insert(0, {"id": "SYSTEM_1", "name": intake.waiting_label, "type": "system"})
+                url, body = intake.gmail_call("Put On Waiting Label", labels, {"Plan Year Folder": intake.plan()})
+                self.assertEqual((f"https://gmail.googleapis.com/gmail/v1/users/me/messages/{MAIL}/modify",
+                                  {"addLabelIds": [self.LABEL_ID]}), (url, body))
+                url, body = intake.gmail_call("Take Off Waiting Label", {"id": "bb2", "label_id": self.LABEL_ID})
+                self.assertEqual(("https://gmail.googleapis.com/gmail/v1/users/me/messages/bb2/modify",
+                                  {"removeLabelIds": [self.LABEL_ID]}), (url, body))
+
+    def test_a_waiting_label_that_exists_already_is_no_fault(self) -> None:
+        # Gmail answers 409 for a label that exists. The step passes any answer on, and the next one reads the list.
+        for intake in INTAKES:
+            with self.subTest(intake.system):
+                make = intake.nodes["Make Waiting Label"]
+                self.assertIs(True, make["parameters"]["options"]["response"]["response"]["neverError"])
+                self.assertEqual("continueRegularOutput", make["onError"])
+                self.assertEqual([["Read Labels For Waiting Bill"]], intake.links("Make Waiting Label"))
+
     def test_the_daily_look_finds_the_label_or_ends_quietly(self) -> None:
         for intake in INTAKES:
             with self.subTest(intake.system):
+                gmails_own = {"labels": [{"id": "SYSTEM_1", "name": intake.waiting_label, "type": "system"}]}
+                self.assertEqual([], intake.out("Find Waiting Label", gmails_own))
                 self.assertEqual([{"label_id": self.LABEL_ID}], intake.out("Find Waiting Label", self.labels(intake)))
                 self.assertEqual([], intake.out("Find Waiting Label", {"labels": []}))
                 for bad in ({"error": "401"}, {}):
@@ -346,6 +385,9 @@ class WiringTests(unittest.TestCase):
                     self.assertEqual([following], intake.links(step)[0])
                 listing = intake.nodes["List Waiting Emails"]["parameters"]
                 self.assertEqual({"labelIds": "={{ [$json.label_id] }}"}, listing["filters"])
+                self.assertEqual((False, 100), (listing["returnAll"], listing["limit"]))
+                # The daily time is Singapore time.
+                self.assertEqual("Asia/Singapore", intake.workflow["settings"]["timezone"])
 
     def test_the_waiting_label_comes_off_before_the_end_of_run_report(self) -> None:
         # n8n runs the higher step first; the report may fail the run, and the labels must be done by then.
