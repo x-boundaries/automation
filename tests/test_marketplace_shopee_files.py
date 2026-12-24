@@ -18,7 +18,7 @@ import test_marketplace_match as base  # noqa: E402
 import test_marketplace_sales as sales_tests  # noqa: E402
 
 CLOSED = sales_tests.ClosedReturnTest.CLOSED
-NOT_PROVEN = "Shopee took money back after the payout, and nothing proves for which goods: still in net sales"
+NOT_CLEAR = "Shopee's own files do not show clearly what it took back after the payout: still in net sales"
 WALLET = "Wallet adjustment for order {} due to Return/Refund after escrow release"
 PART = "(MP) Deduction (Return Refund) for order {} ; Partial Quantity Return Refund Change of mind"
 HANDLING = "(MP) Returns Quality Check Handling Fee for order {}"
@@ -145,15 +145,15 @@ class ControlTotalTest(OwnFilesCase):
         self.assertIn("differ on 2 orders (..0002, ..0003)", self.sentence())
 
     def test_a_deduction_that_only_one_file_has_still_counts(self):
-        """Also beside another one that both have. Only the balance report says that a deduction is for a part of the goods."""
-        for has, net, mark in (("balance", "100.00", ("Confirmed", "")), ("income", "300.00", ("Provisional", NOT_PROVEN))):
+        """Also beside another one that both have."""
+        for has in ("balance", "income"):
             with self.subTest(has=has):
                 self.setUp()
                 self.three_items()
                 self.adjusted(self.ORDER, -9000, PART, files=("income", "balance"))
                 self.adjusted(self.ORDER, -9000, PART, day="2026-12-08", files=(has,))
                 self.run_own()
-                self.assertEqual((self.own()[0][0], self.result(self.ORDER)[1], self.mark()), ("180.00", net, mark))
+                self.assertEqual((self.own()[0][0], self.result(self.ORDER)[1], self.mark()), ("180.00", "100.00", ("Confirmed", "")))
 
     def test_a_line_that_only_one_file_has_is_a_difference(self):
         for lacks in ("income", "balance"):
@@ -267,8 +267,8 @@ class NotDoneTest(OwnFilesCase):
         self.run_own(fill=False)
         self.assertIn("unknown line 'Adjustment', 'Brand new deduction for order ..'", self.sentence())
         self.assertNotIn(self.ORDER, self.sentence())
-        self.assertEqual(self.mark(), ("Provisional", NOT_PROVEN))
-        self.assertEqual((self.sale(self.ORDER)["SiteGiant net sale ex GST"], self.not_final("Shopee")), ("300.00", {NOT_PROVEN: ("still in", 1, "12.11")}))  # with the fees on it
+        self.assertEqual(self.mark(), ("Provisional", NOT_CLEAR))
+        self.assertEqual((self.sale(self.ORDER)["SiteGiant net sale ex GST"], self.not_final("Shopee")), ("300.00", {NOT_CLEAR: ("still in", 1, "12.11")}))  # with the fees on it
 
     def test_a_deduction_that_was_read_counts_all_the_same(self):
         self.adjusted(self.ORDER, -18000, PART)
@@ -279,7 +279,13 @@ class NotDoneTest(OwnFilesCase):
 class DeductionTest(OwnFilesCase):
     """Money Shopee took back after the payout, which SiteGiant does not show."""
 
-    PART_TAKEN = "not in SiteGiant: taken off net sales"
+    PART_TAKEN = "taken back by Shopee, not shown in SiteGiant: taken off net sales"
+
+    def settles_at(self, net):
+        """Where SiteGiant does not show it, Shopee's file is right: it counts, and it does not hold the order (INT-AUT520-024)."""
+        self.run_own()
+        self.assertEqual((self.result(self.ORDER)[1], self.mark(), self.own()[0][1]), (net, ("Confirmed", ""), self.PART_TAKEN))
+        self.assertIn("taken back by Shopee, not shown in SiteGiant", self.sale(self.ORDER)["Note"])
 
     def test_a_part_quantity_return_takes_its_share_out(self):
         """Two of three equal items: Shopee takes back two thirds of what it paid. The list calls the return closed."""
@@ -288,16 +294,16 @@ class DeductionTest(OwnFilesCase):
         self.run_own()
         self.assertEqual((self.result(self.ORDER), self.mark()), (("return not booked", "100.00", "-200.00"), ("Confirmed", "")))
         self.assertEqual(self.own(), [("180.00", self.PART_TAKEN, "200.00")])
-        self.assertIn("refund only in Shopee's own files -200.00", self.sale(self.ORDER)["Note"])
+        self.assertIn("taken back by Shopee, not shown in SiteGiant -200.00", self.sale(self.ORDER)["Note"])
         self.assertEqual(self.sentence(), self.CHECKED)
 
-    def test_a_share_that_fits_no_goods_is_not_guessed(self):
-        self.three_items()
-        self.adjusted(self.ORDER, -13500, PART)  # half of three items
-        self.run_own()
-        self.assertEqual((self.result(self.ORDER)[1], self.mark()), ("300.00", ("Provisional", NOT_PROVEN)))
-        self.assertEqual(self.not_final("Shopee"), {NOT_PROVEN: ("still in", 1, "150.00")})
-        self.assertEqual(self.own(), [("135.00", "not proven for which goods: still in net sales", "0.00")])
+    def test_a_share_that_fits_no_goods_counts_as_the_same_part_of_the_sale(self):
+        for cents, net in ((-13500, "150.00"), (-9720, "192.00")):  # half of three items; a little more than one
+            with self.subTest(cents):
+                self.setUp()
+                self.three_items()
+                self.adjusted(self.ORDER, cents, PART)
+                self.settles_at(net)
 
     def test_everything_that_was_left_after_a_refund_is_taken_out(self):
         """The report has a refund for one item. Later Shopee takes back all it had paid for the rest."""
@@ -307,12 +313,11 @@ class DeductionTest(OwnFilesCase):
         self.run_own()
         self.assertEqual((self.result(self.ORDER), self.mark()), (("return not booked", "0.00", "-300.00"), ("Confirmed", "")))
 
-    def test_a_part_of_what_was_left_after_a_refund_is_not_guessed(self):
+    def test_a_part_of_what_was_left_after_a_refund_counts_as_that_part(self):
         self.shopee_sold(self.ORDER, 32700, items=self.THREE, refund=-10900, commission=3800)
         self.released(self.ORDER, 18000, price=32700, refund=-10900, commission=-3800)
-        self.adjusted(self.ORDER, -6000, PART)  # a third of what was left, like one item of three
-        self.run_own()
-        self.assertEqual((self.result(self.ORDER)[1], self.mark()), ("200.00", ("Provisional", NOT_PROVEN)))
+        self.adjusted(self.ORDER, -4500, PART)  # nobody knows which goods were left, so no price is looked for
+        self.settles_at("150.00")
 
     def test_what_sitegiant_shows_as_an_adjustment_was_paid_out_first(self):
         """SiteGiant's payout is after the handling fee. Shopee's part is of what it paid out before."""
@@ -323,12 +328,11 @@ class DeductionTest(OwnFilesCase):
         self.run_own()
         self.assertEqual((self.result(self.ORDER)[1], self.mark()), ("100.00", ("Confirmed", "")))
 
-    def test_a_part_of_the_price_of_one_item_is_not_guessed(self):
+    def test_a_part_of_the_price_of_one_item_counts_as_that_part(self):
         self.shopee_sold(self.ORDER, 10900, commission=1900)
         self.released(self.ORDER, 9000, price=10900, commission=-1900)
-        self.adjusted(self.ORDER, -5000)
-        self.run_own()
-        self.assertEqual((self.result(self.ORDER)[1], self.mark()), ("100.00", ("Provisional", NOT_PROVEN)))
+        self.adjusted(self.ORDER, -4500)
+        self.settles_at("50.00")
 
     def test_a_refund_after_the_payout_of_an_order_with_one_item(self):
         """Shopee takes back the sale less its fees, and keeps something for the parcel."""
@@ -338,15 +342,89 @@ class DeductionTest(OwnFilesCase):
         self.run_own()
         self.assertEqual((self.result(self.ORDER)[1], self.mark()), ("0.00", ("Confirmed", "")))
 
-    def test_a_refund_after_the_payout_without_a_return_on_the_list_names_no_goods(self):
-        """Also when it is the whole sale: a cheap item can hide in what Shopee keeps for the parcel."""
-        for cents in (-9285, -27483):
+    def test_a_refund_after_the_payout_without_a_return_on_the_list_counts(self):
+        """What Shopee keeps for the parcel is no part of the sale when the rest is the price of some of the goods."""
+        for cents, net in ((-9285, "200.00"), (-18285, "100.00"), (-27483, "0.00")):
             with self.subTest(cents):
                 self.setUp()
                 self.three_items()
                 self.adjusted(self.ORDER, cents)
-                self.run_own()
-                self.assertEqual((self.result(self.ORDER)[1], self.mark()), ("300.00", ("Provisional", NOT_PROVEN)))
+                self.settles_at(net)
+
+    def test_two_deductions_count_each(self):
+        self.three_items()
+        self.adjusted(self.ORDER, -9285)
+        self.adjusted(self.ORDER, -9000, PART, day="2026-12-08")
+        self.settles_at("100.00")
+
+    def test_goods_that_fit_in_two_ways_are_not_chosen(self):
+        """109.00 or 109.00 with a cheap item of 5.45: the amount itself is the part."""
+        self.shopee_sold(self.ORDER, 32700, items=[("SKU-A", 1, 10900), ("SKU-B", 1, 545), ("SKU-C", 1, 21255)], commission=5700)
+        self.released(self.ORDER, 27000, price=32700, commission=-5700)
+        self.adjusted(self.ORDER, -9720)
+        self.settles_at("192.00")
+
+    def test_the_whole_sale_and_all_but_a_cheap_item_are_two_ways_too(self):
+        self.shopee_sold(self.ORDER, 32700, items=[("SKU-A", 1, 10900), ("SKU-B", 1, 545), ("SKU-C", 1, 21255)], commission=5700)
+        self.released(self.ORDER, 27000, price=32700, commission=-5700)
+        self.adjusted(self.ORDER, -27483)
+        self.settles_at("0.00")
+
+    def test_a_refund_beside_an_earlier_one_looks_for_no_goods(self):
+        """A third of what was left is 60.00, but nobody knows which goods were left."""
+        self.shopee_sold(self.ORDER, 32700, items=self.THREE, refund=-10900, commission=3800)
+        self.released(self.ORDER, 18000, price=32700, refund=-10900, commission=-3800)
+        self.adjusted(self.ORDER, -6300)
+        self.settles_at("130.00")
+
+    def test_never_more_than_the_whole_sale(self):
+        self.three_items()
+        self.adjusted(self.ORDER, -30000)
+        self.settles_at("0.00")
+
+    def test_a_refund_that_shopee_gave_back_in_part_counts_for_the_rest(self):
+        self.three_items()
+        self.adjusted(self.ORDER, -9400)
+        self.adjusted(self.ORDER, 4000, GIVEN_BACK, day="2026-12-09")
+        self.settles_at("240.00")
+
+    def test_the_part_is_of_what_shopee_paid_out(self):
+        """It had kept an affiliate commission of 27.00 too."""
+        self.shopee_sold(self.ORDER, 32700, items=self.THREE, commission=5700, ams=2700)
+        self.released(self.ORDER, 24300, price=32700, commission=-5700, ams=-2700)
+        self.adjusted(self.ORDER, -16200, PART)
+        self.settles_at("100.00")
+
+    def test_an_order_that_shopee_paid_nothing_for_is_held(self):
+        self.shopee_sold(self.ORDER, 10900, commission=10900)
+        self.adjusted(self.ORDER, -500)
+        self.run_own()
+        self.assertEqual(self.mark()[0], "Provisional")
+
+    def test_a_deduction_for_a_return_that_the_list_cannot_value_counts(self):
+        """The list names an item that is not on the invoice."""
+        self.three_items()
+        self.came_back(self.ORDER, "SKU-X")
+        self.run_sales("without", expect=1)
+        self.assertEqual(self.result(self.ORDER)[0], "no reason found")
+        self.adjusted(self.ORDER, -9000, PART)
+        self.settles_at("200.00")
+
+    def test_one_deduction_does_not_value_two_returns(self):
+        self.three_items()
+        self.came_back(self.ORDER, "SKU-X")
+        self.came_back(self.ORDER, "SKU-Y", number="R2")
+        self.adjusted(self.ORDER, -9000, PART)
+        self.run_own(expect=1)
+        self.assertEqual((self.result(self.ORDER)[0], self.mark()[0]), ("no reason found", "Provisional"))
+
+    def test_the_expense_line_in_autocount_is_still_seen(self):
+        self.shopee_sold(self.ORDER, 32700, items=self.THREE, fees=(("ZF008", -21800),), commission=5700)
+        self.released(self.ORDER, 27000, price=32700, commission=-5700)
+        self.adjusted(self.ORDER, -18000, PART)
+        self.run_own()
+        self.assertEqual(self.result(self.ORDER)[0], "return booked as an expense line, not taken off sales")
+        self.assertNotIn("the expense line is", self.sale(self.ORDER)["Note"])
 
     def test_what_can_still_come_back_is_only_what_shopee_did_not_take(self):
         """Another return is not decided yet."""
@@ -416,35 +494,52 @@ class SameReturnTest(OwnFilesCase):
         self.run_own()
         self.assertEqual((self.result(self.ORDER)[1], self.mark(), self.own()), ("200.00", ("Confirmed", ""), [("90.00", self.LISTED, "100.00")]))
 
-    def test_what_shopee_took_on_top_of_the_listed_return_holds_the_order(self):
-        self.one_of_three()
-        self.adjusted(self.ORDER, -9285, day="2026-12-07")
-        self.run_own()
-        self.assertEqual((self.result(self.ORDER)[1], self.mark()), ("200.00", ("Provisional", NOT_PROVEN)))
-        self.assertEqual(self.not_final("Shopee")[NOT_PROVEN][:2], ("still in", 1))
+    def test_what_shopee_took_on_top_of_the_listed_return_counts_too(self):
+        for more, net in ((-9285, "100.00"), (-1350, "185.00")):
+            with self.subTest(more):
+                self.setUp()
+                self.one_of_three()
+                self.adjusted(self.ORDER, more, day="2026-12-07")
+                self.run_own()
+                self.assertEqual((self.result(self.ORDER)[1], self.mark(), self.own()[0][1]), (net, ("Confirmed", ""), DeductionTest.PART_TAKEN))
 
-    def test_a_small_second_deduction_holds_the_order(self):
-        """Together they still look like one return and its parcel, but a cheap item can be the second one."""
-        self.one_of_three()
-        self.adjusted(self.ORDER, -500, day="2026-12-07")
+    def test_one_return_taken_back_in_two_parts_counts_once(self):
+        self.one_of_three(taken=-4000)
+        self.adjusted(self.ORDER, -5000, day="2026-12-07")
         self.run_own()
-        self.assertEqual((self.result(self.ORDER)[1], self.mark()), ("200.00", ("Provisional", NOT_PROVEN)))
+        self.assertEqual((self.result(self.ORDER)[1], self.own()), ("200.00", [("90.00", self.LISTED, "100.00")]))
+
+    def test_a_small_second_deduction_counts_too(self):
+        """Together they still look like one return and its parcel, but it is more than SiteGiant shows."""
+        self.one_of_three()
+        self.adjusted(self.ORDER, -540, day="2026-12-07")
+        self.run_own()
+        self.assertEqual((self.result(self.ORDER)[1], self.mark()), ("194.00", ("Confirmed", "")))
 
     def test_an_unknown_line_that_makes_up_for_a_deduction_is_not_guessed(self):
         self.one_of_three()
         self.lines_out.append(("2026-12-09", "Adjustment", f"Brand new payment for order {self.ORDER}", self.ORDER, 9285))
         self.run_own()
-        self.assertEqual((self.result(self.ORDER)[1], self.mark()), ("200.00", ("Provisional", NOT_PROVEN)))
+        self.assertEqual((self.result(self.ORDER)[1], self.mark()), ("200.00", ("Provisional", NOT_CLEAR)))
 
     def test_one_deduction_that_is_too_small_for_the_listed_return_holds_the_order(self):
         self.one_of_three(taken=-5000)
         self.run_own()
-        self.assertEqual((self.result(self.ORDER)[1], self.mark()), ("200.00", ("Provisional", NOT_PROVEN)))
+        self.assertEqual((self.result(self.ORDER)[1], self.mark()), ("200.00", ("Provisional", NOT_CLEAR)))
 
-    def test_one_deduction_that_is_too_large_for_the_listed_return_holds_the_order(self):
+    def test_one_deduction_that_is_larger_than_the_listed_return_counts_in_full(self):
         self.one_of_three(taken=-18285)
         self.run_own()
-        self.assertEqual((self.result(self.ORDER)[1], self.mark()), ("200.00", ("Provisional", NOT_PROVEN)))
+        self.assertEqual((self.result(self.ORDER)[1], self.mark()), ("100.00", ("Confirmed", "")))
+
+    def test_an_estimate_is_not_replaced(self):
+        """SiteGiant shows this return, but not what the buyer paid. So nobody knows whether Shopee took more than that."""
+        self.three_items("ACCEPTED")
+        self.shopee[-1][-1] = ""
+        self.adjusted(self.ORDER, -18285)
+        self.run_own()
+        self.assertEqual((self.result(self.ORDER)[1], self.mark()[0]), ("200.00", "Provisional"))
+        self.assertIn(sales_tests.sales.NO_COINS, self.mark()[1])
 
     def test_an_unknown_deduction_beside_a_listed_return_holds_the_order(self):
         """Also while the listed return itself is only an estimate."""
@@ -452,7 +547,7 @@ class SameReturnTest(OwnFilesCase):
         self.shopee[-1][-1] = ""  # the file does not say what the buyer paid
         self.lines_out.append(("2026-12-05", "Adjustment", f"Brand new deduction for order {self.ORDER}", self.ORDER, -9285))
         self.run_own()
-        self.assertIn(NOT_PROVEN, self.mark()[1])
+        self.assertIn(NOT_CLEAR, self.mark()[1])
         self.assertIn(sales_tests.sales.NO_COINS, self.mark()[1])
 
     def test_an_accepted_return_that_shopee_took_nothing_back_for_is_named(self):
@@ -484,7 +579,7 @@ class SameReturnTest(OwnFilesCase):
         self.one_of_three()
         self.adjusted(self.ORDER, 4000, GIVEN_BACK, day="2026-12-09")
         self.run_own()
-        self.assertEqual(self.mark(), ("Provisional", NOT_PROVEN))
+        self.assertEqual(self.mark(), ("Provisional", NOT_CLEAR))
 
 
 class SettledTest(OwnFilesCase):
@@ -511,13 +606,13 @@ class SettledTest(OwnFilesCase):
         self.assertEqual(self.mark(), ("Provisional", CLOSED))
         self.assertEqual(self.sentence(), "not checked against Shopee's own files: they start on 11 November 2026, after the month began")
 
-    def test_a_deduction_does_not_settle_a_closed_return_before_the_files_go_far_enough(self):
+    def test_a_deduction_settles_the_closed_return_it_is_for(self):
+        """Also when the files do not go past the return time yet. A later one would be a change after Confirmed."""
         self.three_items("CLOSED")
         self.adjusted(self.ORDER, -9000, PART)
         self.period = ("2026-11-01", "2026-12-10")
         self.run_own()
-        self.assertEqual((self.result(self.ORDER)[1], self.mark()), ("200.00", ("Provisional", CLOSED)))
-        self.assertEqual(self.not_final("Shopee"), {CLOSED: ("still in", 1, "200.00")})
+        self.assertEqual((self.result(self.ORDER)[1], self.mark()), ("200.00", ("Confirmed", "")))
 
     def test_an_adjustment_that_shopee_names_is_no_unknown_one(self):
         self.shopee_sold(self.ORDER, 10900, adjustment=-668)
@@ -647,7 +742,7 @@ class LaterRunTest(OwnFilesCase):
         self.adjusted(self.ORDER, -9000, PART, files=("income",))
         self.adjusted(self.ORDER, -20000, PART, files=("balance",))
         self.run_own(out="first")
-        self.assertEqual((self.own()[0][:2], self.mark()), (("200.00", "not proven for which goods: still in net sales"), ("Provisional", NOT_PROVEN)))
+        self.assertEqual((self.own()[0][:2], self.mark()), (("200.00", "not clear from Shopee's own files: still in net sales"), ("Provisional", NOT_CLEAR)))
         self.adjustments, self.lines_out = [], self.lines_out[:1]
         self.adjusted(self.ORDER, -18000, PART)
         self.export_number += 1
@@ -659,7 +754,7 @@ class LaterRunTest(OwnFilesCase):
         self.three_items()
         self.lines_out.append(("2026-12-05", "Adjustment", f"Brand new deduction for order {self.ORDER}", self.ORDER, -32700))
         self.run_own(out="first")
-        self.assertEqual(self.mark(), ("Provisional", NOT_PROVEN))
+        self.assertEqual(self.mark(), ("Provisional", NOT_CLEAR))
         self.adjusted(self.ORDER, -32700, files=("income",))
         self.adjusted(self.ORDER, 32700, GIVEN_BACK, files=("income",))
         self.export_number += 1
