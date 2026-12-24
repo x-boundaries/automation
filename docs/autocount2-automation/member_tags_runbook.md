@@ -28,7 +28,7 @@ Never:
 ## 2. The rule for `member-qualified`
 
 - **On** only for one clean link to an AutoCount `MEMBER` with `IsActive` `T` and an `ExpiryDate` that is readable and on or after **today in Singapore** (valid through the expiry day; off from the next day).
-- **Off** only on a positive fact: the member is in the `GUEST` or `Default` scan, `IsActive` is `F`, the expiry is before today, or the customer's only link was voided in the member core.
+- **Off** only on a positive fact: the member is in the `GUEST` or `Default` scan, `IsActive` is `F`, the expiry is before today, or the customer's only link was voided in the member core or undone in the sign-up sync (`link-pair --undo`).
 - Everything else is left alone with an alert.
 
 An `ExpiryDate` before 2020-01-01 (a placeholder such as 2000-01-01) is read as unreadable, never as expired.
@@ -51,7 +51,7 @@ An `ExpiryDate` before 2020-01-01 (a placeholder such as 2000-01-01) is read as 
 | 11c | in no scan; single read cap reached | leave alone | `member_reads_capped` |
 | 11d | in no scan; single read: the XT traveller type (only with `xt_status_config`; XT till status slice S3) | off | `untag_reason:member_traveller` |
 | 12 | member in two scans (moved while the scans ran) | leave alone | `member_reads_conflict` |
-| 13 | carries the tag, no basis, the member core voided a pair for this customer | off | `untag_reason:link_voided` |
+| 13 | carries the tag, no basis, the member core voided a pair for this customer or the sign-up sync's link was undone | off | `untag_reason:link_voided` |
 | 14 | carries the tag, no basis, no voided pair | leave alone; off only with the C2 switch (section 4) | `tag_without_basis` / `untag_reason:tag_without_basis` |
 | 15 | desired state already true | nothing | `kept_tagged`, `no_change_untagged` |
 | 16 | an open write that could not be settled this run | leave alone | `write_unresolved` |
@@ -80,7 +80,7 @@ Alerts of rows 1 to 3, 5, 9 to 11b, 12, 14 and 16 are raised once per customer (
 | D9 | Q `leave`, and the month is not another valid month (D4) | `B` with the month missing or unreadable: as D6 (off when this tool's add was in an earlier month and no `DONE` birthday removal by this tool came after it; slices D2 and D3); otherwise leave alone, both ways | `bday_untag_reason:bday_added_earlier_month` / `bday_left_with_member` (counted every run; the row's alert is already raised) |
 | D10 | add path: `member-mg` (any case or spaces) and no `membership.start_date` | no add | `flow_dates_guard` (alert) |
 | D11 | add path: two `DONE` birthday adds in the last 24 hours and the tag gone again | no add | `bday_tag_keeps_disappearing` (alert) |
-| D12 | `B`, no basis, a voided pair for the customer | off | `bday_untag_reason:link_voided` |
+| D12 | `B`, no basis, a voided or undone pair for the customer | off | `bday_untag_reason:link_voided` |
 | D13 | `B`, no basis, no voided pair, and the month is not another valid month (D4) | month missing or unreadable: as D6 (off when this tool's add was in an earlier month and no `DONE` birthday removal by this tool came after it; slices D2 and D3, before the C2 switch); otherwise leave alone; off only with the C2 switch (section 4) | `bday_untag_reason:bday_added_earlier_month` / `bday_tag_without_basis` (alert once, counted every run) / `bday_untag_reason:tag_without_basis` |
 | D14 | `bday_tag_enabled` false | decide and count as above, send nothing, even in `apply` | `bday_writes_disabled` (count of birthday writes not sent) |
 | D15 | `bday_only_customers` not empty and the customer not in it | decide and count, send nothing for that customer | `bday_not_in_pilot` |

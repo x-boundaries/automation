@@ -337,12 +337,23 @@ def query_shape(query: str) -> str:
 STOP_SHAPE_KEYS = ("category", "reason", "method", "host", "path", "query", "count")
 
 
+_KNOWN_METHODS = READ_METHODS | {"POST", "PUT", "PATCH", "DELETE"}
+_STOP_PATH_PARTS = frozenset({"", "{n}", "{x}", "v{n}"})   # v{n}: a version part, such as "/v3/"
+
+
+def _stop_path(shape: str) -> str:
+    """A path shape with every part masked that is not a plain word, a number or a version."""
+
+    return "/".join(part if part in _STOP_PATH_PARTS or shown_word(part) else "{x}" for part in shape.split("/"))
+
+
 def _operation_only(shape: str) -> str:
-    """A query shape with every value masked but the operation name's."""
+    """A query shape with every value masked but the operation name's. A bare
+    word (no "=") may be a value itself, so it is masked too."""
 
     operation = REFRESH_OPERATION.partition("=")[0] + "="
-    return "&".join(part if "=" not in part or part.startswith(operation) else part.partition("=")[0] + "={v}"
-                    for part in shape.split("&"))
+    return "&".join(part if not part or part.startswith(operation)
+                    else part.partition("=")[0] + "={v}" if "=" in part else "{k}" for part in shape.split("&"))
 
 
 def _path_is_plain(path: str) -> bool:
@@ -574,11 +585,14 @@ class ReadOnlyGuard:
     def stop_shapes(self) -> list[dict[str, object]]:
         """The refusals that end a run (``violations``), as shapes for the state
         file: each different one once, in order, with its count. Tighter than
-        shape_log: of the query values only the operation name (``_m``) is kept."""
+        shape_log, because it stays on disk: of the query values only the operation
+        name (``_m``) is kept, and a digit in the host name, a path part that is not
+        a plain word, a bare query word and an unknown method are masked."""
 
         shapes: dict[tuple, int] = {}
         for d in self.violations:
-            key = (d.category, d.reason, d.method, d.host, d.path_shape, _operation_only(d.query_shape))
+            key = (d.category, d.reason, d.method if d.method in _KNOWN_METHODS else "{m}",
+                   re.sub(r"\d+", "{n}", d.host), _stop_path(d.path_shape), _operation_only(d.query_shape))
             if key in shapes or len(shapes) < MAX_STOP_SHAPES:
                 shapes[key] = shapes.get(key, 0) + 1
         return [dict(zip(STOP_SHAPE_KEYS, (*key, count))) for key, count in shapes.items()]

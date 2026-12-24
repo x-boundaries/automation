@@ -659,7 +659,7 @@ class MissedMatchTests(WrapperTestCase):
         self.assertEqual([c["code"] for b in self.missed_posts(poster) for c in b["cases"]], ["memberno_one_slip_away"])
 
     def test_a_near_case_replaced_by_the_right_number_is_sent_again_once(self):
-        near, right = case(1, code="memberno_one_slip_away"), dict(case(1), member_ref=case(9)["member_ref"])
+        near, right = case(2, code="memberno_one_slip_away"), case(1)  # a near number has a case ref of its own
         for when, later in ((TUE, TUE_LATER), (MON, MON_LATER)):  # announced as new, and in a Monday reminder
             with self.subTest(when=when):
                 (self.out_dir / alert.MISSED_STATE_NAME).unlink(missing_ok=True)
@@ -670,6 +670,44 @@ class MissedMatchTests(WrapperTestCase):
                     _c, _s, _o, _e, poster = self.go(runner, now=when if not sent else later)
                     sent.append([c["code"] for b in self.missed_posts(poster) for c in b["cases"]])
                 self.assertEqual(sent, [["memberno_one_slip_away"], [], ["memberno_exists_outside_window"], []])
+
+    def test_a_case_found_while_an_email_is_unanswered_goes_in_an_email_of_its_own(self):  # row 74
+        """The real sender: a repeat of the same key within 60 minutes is answered 200 and not mailed."""
+
+        for first, later in ((TUE, TUE_LATER), (MON, MON_LATER)):
+            with self.subTest(first=first):
+                (self.out_dir / alert.MISSED_STATE_NAME).unlink(missing_ok=True)
+                mailed, keys = [], set()
+
+                def sender(event):
+                    key = event["run_day_local"] if event["kind"] == "monday" else event["cases"][0]["case_ref"]
+                    if key not in keys:
+                        keys.add(key)
+                        mailed.extend(c["case_ref"] for c in event["cases"])
+
+                runner = FakeRunner(missed_answer=missed(case(1)))
+                _c, _s, _o, err, poster = self.go(runner, poster=FakePoster(OSError("no answer")), now=first)
+                self.assertEqual(self.missed_status(err)["member_sync_missed_match"], "send_failed")
+                for body in self.missed_posts(poster):
+                    sender(body)
+                runner.missed_answer = missed(case(1), case(2))
+                for _ in range(3):
+                    _c, _s, _o, _e, poster = self.go(runner, now=later)
+                    for body in self.missed_posts(poster):
+                        sender(body)
+                self.assertEqual(mailed, [case(1)["case_ref"], case(2)["case_ref"]])
+
+    def test_an_answered_email_leaves_nothing_for_a_later_one_to_repeat(self):  # row 74
+        def cases_sent(answer, now, poster=None):
+            _c, _s, _o, _e, poster = self.go(FakeRunner(missed_answer=missed(*answer)), poster=poster, now=now)
+            return [[c["case_ref"] for c in body["cases"]] for body in self.missed_posts(poster)]
+
+        one, two, three = (case(n) for n in (1, 2, 3))
+        refs = [item["case_ref"] for item in (one, two, three)]
+        cases_sent([one], TUE, FakePoster(OSError("no answer")))
+        self.assertEqual(cases_sent([one], TUE), [refs[:1]])  # the retry is answered
+        self.assertEqual(cases_sent([two], TUE), [refs[1:2]])  # case 1 was linked
+        self.assertEqual(cases_sent([one, two, three], TUE_LATER), [[refs[0], refs[2]]])  # and undone: one email, not two
 
     def test_a_missed_match_bug_never_changes_the_exit(self):
         runner = FakeRunner(3, completed("completed_with_alerts", ["memberno_conflict"]), missed_answer=missed(case(1)))
