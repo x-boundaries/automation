@@ -70,6 +70,8 @@ def sheet(data):
         row = [None] * 4
         for c in r.findall("m:c", NS):
             inline = c.get("t") == "inlineStr"
+            if not inline and c.find("m:v", NS) is None:
+                continue                                    # an empty cell has a look and no value
             row["ABCD".index(c.get("r")[0])] = "".join(c.find("m:is", NS).itertext()) if inline else float(c.findtext("m:v", None, NS))
         rows.append(row)
     return names, rows
@@ -142,6 +144,22 @@ class HubConsignmentTests(nightly.NightTestCase):
         for block in (result.block, status):
             got = one("months", {"files": result.files, "consignment": block})
             self.assertEqual((got["state"], got["months"], got["first"], got["failed"]), ("needs_restore", [], None, True))
+
+    def test_a_month_file_lost_for_good_says_when_to_tell_the_owner(self):
+        # Both copies of a final month's file are gone: the builder lists no month, and no later night puts it right.
+        for root in (self.archive, self.drive):
+            self.path("consignment", "2026-12", root).unlink()
+        result = self.night(nightly.date(2027, 1, 16))
+        self.assertEqual((result.block["failure_class"], result.block["closed_months"]), ("consignment_publish_failed", []))
+        lost = one("months", {"files": result.files, "consignment": result.block})
+        off = one("months", {"files": []})
+        self.assertEqual((lost["state"], off["state"]), ("not_ready", "not_ready"))
+        words, waiting = run(["notReady", lost], ["notReady", off])
+        for text in words.values():
+            self.assertRegex(text, r"could not be made.*for two days, tell the owner: .*restoring\.$")
+        self.assertRegex(words["page"], "fills in by itself after the next good night")
+        for text in waiting.values():                              # not switched on yet: nothing to tell the owner
+            self.assertNotRegex(text, "two days|owner")
 
     def test_final_months_are_listed_newest_first(self):
         self.ok(self.night(nightly.date(2027, 3, 1)))
@@ -225,6 +243,85 @@ class HubConsignmentTests(nightly.NightTestCase):
             self.assertEqual((chat["late_from"], chat["what_to_do"]), (fix["lateFrom"], fix["fix"]))
         self.assertGreater(len(seen[1]), len(seen[0]))              # January's own units come up again in February
 
+    def test_an_item_that_left_names_the_vendor_it_was_told_to(self):
+        # 2 units come back late, then the item leaves. Its vendor has nothing else in February: not "no units".
+        self.book.pc("Fake Solo", ["FAKE-SOLO", "FAKE-SOLO-2"])
+        self.items["FAKE-SOLO"] = nightly.master("FAKE-SOLO")
+        self.book.move("FAKE-SOLO", "2027-01-08", "IV", -6)
+        self.ok(self.night(nightly.date(2027, 2, 1)))
+        self.book.move("FAKE-SOLO", "2027-01-30", "CN", 2)
+        self.items["FAKE-SOLO"] = nightly.master("FAKE-SOLO", group="XB")
+        self.book.con.execute("DELETE FROM dbo.PurchaseConsignmentDTL WHERE ItemCode='FAKE-SOLO'")
+        self.ok(self.night(nightly.date(2027, 3, 1)))
+        raw = self.file("consignment", "2027-02")
+        self.assertIn("Fake Solo", raw["vendors"])
+        old = copy.deepcopy(raw)                                   # a file of the export before it named the vendor
+        where = old["to_fix_fields"].index("reported_vendor")
+        for r in [old["to_fix_fields"]] + old["to_fix"]:
+            r.pop(where)
+        m, chat, before = run(["parse", raw], ["snapshot", raw, 0], ["parse", old])
+        fix = next(f for f in m["toFix"] if f["code"] == "FAKE-SOLO")
+        self.assertEqual((fix["total"], fix["vendors"]), (-2, ["Fake Solo"]))
+        self.assertRegex(fix["fix"], "settle these units with Fake Solo, the last vendor told about it, by hand, once")
+        self.assertNotIn("Fake Solo", m["quiet"])
+        self.assertIn("Fake Quiet Vendor", m["quiet"])
+        self.assertNotIn("Fake Solo", chat["vendors_with_no_units"])
+        line = next(f for f in chat["items_to_fix"]["list"] if f["item"] == "FAKE-SOLO")
+        self.assertEqual((line["vendors"], line["what_to_do"]), (["Fake Solo"], fix["fix"]))
+        fix = next(f for f in before["toFix"] if f["code"] == "FAKE-SOLO")
+        self.assertEqual(fix["vendors"], [])
+        self.assertRegex(fix["fix"], "with the vendor by hand, once.*every month")
+
+    def test_a_told_item_now_on_two_vendors_names_those_two(self):
+        # FAKE-10 was told to its vendor in December. A second Purchase Consignment is a mistake to correct, not a
+        # last vendor to settle with.
+        self.book.pc("Fake Second", ["FAKE-10"])
+        self.book.move("FAKE-10", "2026-12-28", "IV", -3)
+        self.ok(self.night(nightly.date(2027, 1, 20)))
+        raw = self.mtd[-1]
+        told = next(r for r in self.rows(raw, "to_fix") if r["item"] == "FAKE-10")
+        self.assertEqual(told["reported_vendor"], "Fake Bottles Pte Ltd")
+        fix = next(f for f in one("parse", raw)["toFix"] if f["code"] == "FAKE-10")
+        self.assertEqual((fix["reason"], fix["vendors"]), ("two_vendors", ["Fake Bottles Pte Ltd", "Fake Second"]))
+        self.assertEqual((fix["fix"], len(fix["lateFrom"])), ("Correct the wrong Purchase Consignment.", 1))
+
+    def test_an_item_that_left_with_no_earlier_month_has_no_word_of_other_months(self):
+        # FAKE-10 leaves in January with 3 units of January alone; December's were told and have not changed.
+        self.book.move("FAKE-10", "2027-01-15", "IV", -3)
+        self.items["FAKE-10"] = nightly.master("FAKE-10", group="XB")
+        self.book.con.execute("DELETE FROM dbo.PurchaseConsignmentDTL WHERE ItemCode='FAKE-10'")
+        self.ok(self.night(nightly.date(2027, 1, 20)))
+        fix = next(f for f in one("parse", self.mtd[-1])["toFix"] if f["code"] == "FAKE-10")
+        self.assertEqual((fix["reason"], fix["total"], fix["lateFrom"]), ("not_consignment", 3, []))
+        self.assertRegex(fix["fix"], r"by hand, once\.$")
+
+    def test_late_units_of_an_item_that_left_untold_are_not_said_to_stay_on_the_list(self):
+        self.items["FAKE-NEW"] = nightly.master("FAKE-NEW", group="CSGN")
+        self.ok(self.night(nightly.date(2027, 1, 16)))
+        self.book.move("FAKE-NEW", "2026-12-28", "IV", -5)
+        self.items["FAKE-NEW"] = nightly.master("FAKE-NEW", group="XB")
+        self.ok(self.night(nightly.date(2027, 1, 17)))
+        fix = next(f for f in one("parse", self.mtd[-1])["toFix"] if f["code"] == "FAKE-NEW")
+        self.assertEqual((fix["reason"], fix["vendors"], fix["lateFrom"]), ("not_consignment", [], [{"month": "Dec 2026", "units": 5}]))
+        self.assertRegex(fix["fix"], r"with the vendor by hand, once\.$")
+
+    def test_an_item_with_no_vendor_or_the_wrong_group_says_what_to_correct(self):
+        got = {f["reason"]: f for f in one("parse", self.december)["toFix"]}
+        self.assertRegex(got["no_vendor"]["why"], "^No vendor: it is on no Purchase Consignment")
+        self.assertRegex(got["no_vendor"]["fix"], "^Key the vendor's Purchase Consignment with this item")
+        self.assertRegex(got["other_group"]["why"], "On a Purchase Consignment, but its item group is not a consignment group")
+        self.assertRegex(got["other_group"]["fix"], "^Correct the item group, or the Purchase Consignment")
+
+    def test_the_second_vendor_of_a_two_vendor_item_is_not_said_to_have_no_units(self):
+        self.book.pc("Fake Second", ["FAKE-TWO"])                  # sorts after both others, with nothing else sold
+        self.ok(self.night(nightly.date(2027, 1, 16)))
+        self.book.move("FAKE-TWO", "2027-01-15", "IV", -1)
+        self.ok(self.night(nightly.date(2027, 1, 17)))
+        m = one("parse", self.mtd[-1])
+        fix = next(f for f in m["toFix"] if f["code"] == "FAKE-TWO")
+        self.assertEqual(fix["vendors"], ["Fake Bottles Pte Ltd", "Fake Lamps", "Fake Second"])
+        self.assertEqual(m["quiet"], ["Fake Quiet Vendor"])
+
     def test_only_an_item_that_left_is_told_to_settle_once(self):
         for f in one("parse", self.january)["toFix"]:
             self.assertNotRegex(f["fix"], "once|every month")
@@ -284,6 +381,7 @@ class HubConsignmentTests(nightly.NightTestCase):
             "more rows counted than listed": (lambda r: r["counts"].update(rows=r["counts"]["rows"] + 1), "consign_unreadable"),
             "more vendors counted than listed": (lambda r: r["counts"].update(vendors_with_units=9), "consign_unreadable"),
             "an unknown reason": (lambda r: r["to_fix"][0].__setitem__(1, "new_reason"), "consign_unreadable"),
+            "a vendor last told that is no name": (lambda r: r["to_fix"][0].__setitem__(r["to_fix_fields"].index("reported_vendor"), 7), "consign_unreadable"),
             "a to-fix row missing": (lambda r: r["to_fix"].pop(), "consign_unreadable"),
             "a total changed": (lambda r: r["counts"].update(sold=1), "consign_unreadable"),
             "no such vendor": (lambda r: r["rows"][0].__setitem__(0, 7), "consign_unreadable"),
@@ -382,7 +480,7 @@ class HubConsignmentTests(nightly.NightTestCase):
                 raw["counts"]["sold"] += n
                 raw["counts"]["qty"] += n
             else:
-                raw["to_fix"].append([at, "no_vendor", [], n + 1, 0, 0, 0, 0, 0, n + 1])
+                raw["to_fix"].append([at, "no_vendor", [], None, n + 1, 0, 0, 0, 0, 0, n + 1])
                 raw["counts"]["to_fix_items"] += 1
                 raw["counts"]["to_fix_units"] += n + 1
         got, small = run(["snapshot", raw, 0], ["snapshot", self.december, 0])

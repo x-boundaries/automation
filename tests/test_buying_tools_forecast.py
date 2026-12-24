@@ -29,7 +29,7 @@ from scripts import autocount_stock_analysis as writer  # noqa: E402
 import test_sales_margin_desk_buying_tools as l3  # noqa: E402
 
 MODULE = l3.MODULE
-AC1_MAY_READ_LOW = "AC1 may not cover every channel or location, so an AC1 base may read low: compare it with the AC2 seasons on Seasons and sizes."
+AC1_MAY_READ_LOW = "AC1 may not cover every channel or location, so an AC1 base may read low: compare it with the AC2 seasons on Sizes and colours."
 
 # Node driver: {raw, calls}; each call parses the files, applies the L8 rule unless told not to, and runs one tool.
 DRIVER = r"""
