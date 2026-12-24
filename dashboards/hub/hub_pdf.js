@@ -37,7 +37,7 @@
   var WIN_W = { 0x80: 556, 0x82: 222, 0x84: 333, 0x85: 1000, 0x91: 222, 0x92: 222, 0x93: 333, 0x94: 333, 0x95: 350, 0x96: 556, 0x97: 1000, 0xb7: 278, 0xa0: 278 };
 
   var PAGE = { w: 595.28, h: 841.89, left: 42, right: 42, top: 48, bottom: 52 };
-  // Brand guide colours as PDF RGB (0-1): ink #1c1d1d, muted #6b6661, line-strong #8c867d (rules that must be seen).
+  // Colours from the private XB brand guide (Drive) as PDF RGB (0-1). Change them there first.
   var INK = "0.11 0.11 0.11", GREY = "0.42 0.40 0.38", LINE = "0.55 0.53 0.49";
 
   function str(v) { return v === null || v === undefined ? "" : String(v); }
@@ -88,83 +88,111 @@
   var NUMERIC = /^(-?[\d,]+(\.\d+)?%?|n\/a)$/;
 
   /* reportPdf(view, opts) -> { bytes: Uint8Array, pages, replaced }.
-   * opts: { heading: "As sent 11 Dec 2026, 10:15" or "Current figures ...", changes: [lines], made: footer text }. */
+   * opts: { heading: "AutoCount sales as of ...", made: footer text }. Page 1 opens with the navy band; a later page
+   * has a one-line header. A table stays on one page when it fits; a longer one repeats its column titles. How each
+   * figure is worked out comes last, so the tables are read first. */
+  var NAVY = "0.059 0.118 0.239", WHITE = "1 1 1", ONNAVY = "0.788 0.824 0.890", DIM = "0.949 0.949 0.949", SAND = "0.965 0.957 0.933", SOFTLINE = "0.890 0.875 0.824";
+  var GOOD = "0.122 0.318 0.247", GOODSOFT = "0.894 0.937 0.914", WARN = "0.541 0.325 0", WARNSOFT = "0.984 0.941 0.863";
   function reportPdf(view, opts) {
     opts = opts || {};
     if (!view || !Array.isArray(view.tables)) throw new Error("report_missing");
     var seen = { replaced: 0 }, pages = [], ops = null, y = 0;
-    var cw = PAGE.w - PAGE.left - PAGE.right;
-    function newPage() { ops = []; pages.push(ops); y = PAGE.h - PAGE.top; }
-    function text(x, yy, s, bold, size, grey) {
-      ops.push("BT " + (grey ? GREY : INK) + " rg /" + (bold ? "F2" : "F1") + " " + size + " Tf 1 0 0 1 " + n2(x) + " " + n2(yy) + " Tm " + pdfString(s, seen) + " Tj ET");
+    var cw = PAGE.w - PAGE.left - PAGE.right, ROW = 15, SIZE = 9;
+    function text(x, yy, s, bold, size, grey) { ink(x, yy, s, bold, size, grey ? GREY : INK); }
+    function ink(x, yy, s, bold, size, colour) {
+      ops.push("BT " + colour + " rg /" + (bold ? "F2" : "F1") + " " + size + " Tf 1 0 0 1 " + n2(x) + " " + n2(yy) + " Tm " + pdfString(s, seen) + " Tj ET");
     }
-    function rule(x1, x2, yy, wgt) { ops.push((wgt || 0.5) + " w " + LINE + " RG " + n2(x1) + " " + n2(yy) + " m " + n2(x2) + " " + n2(yy) + " l S"); }
+    function fill(x, yy, w, h, colour) { ops.push(colour + " rg " + n2(x) + " " + n2(yy) + " " + n2(w) + " " + n2(h) + " re f"); }
+    function rule(yy, wgt, colour) { ops.push(wgt + " w " + colour + " RG " + n2(PAGE.left) + " " + n2(yy) + " m " + n2(PAGE.left + cw) + " " + n2(yy) + " l S"); }
+    function newPage() {
+      ops = []; pages.push(ops); y = PAGE.h - PAGE.top;
+      if (pages.length === 1) return;
+      text(PAGE.left, y + 8, view.title, true, 8, true);
+      var w = widthOf("X-BOUNDARIES", false, 8);
+      text(PAGE.left + cw - w, y + 8, "X-BOUNDARIES", false, 8, true);
+      rule(y + 2, 0.6, LINE); y -= 6;
+    }
     function room(h) { if (y - h < PAGE.bottom) newPage(); }
     function para(s, bold, size, grey, gap) {
-      wrap(s, bold, size, cw).forEach(function (ln) { room(size + 3); y -= size + 3; text(PAGE.left, y, ln, bold, size, grey); });
+      wrap(s, bold, size, cw).forEach(function (ln) { room(size + 3.5); y -= size + 3.5; text(PAGE.left, y, ln, bold, size, grey); });
       y -= gap || 0;
     }
     newPage();
-    y -= 4;
-    text(PAGE.left, y - 12, view.title, true, 17, false);
-    y -= 22;
-    para([view.unit].concat(opts.heading ? [opts.heading] : []).join(" · "), false, 9, true, 0);
-    para(view.status.map(function (s) { return s.platform + ": " + s.text; }).join("   |   "), false, 9, true, 8);
-    if (opts.changes && opts.changes.length) {
-      para("Changed since the report was saved:", true, 9.5, false, 0);
-      opts.changes.forEach(function (c) { para("- " + c, false, 9, false, 0); });
-      y -= 6;
-    }
-    view.tables.forEach(function (t) {
-      room(48);
-      y -= 10;
-      para(t.title, true, 11.5, false, 2);
-      if (t.note) para(t.note, false, 8.5, true, 2);
-      if (t.text) para(t.text, false, 9, false, 2);
-      if (t.rows.length) drawTable(t);
-      (t.how || []).forEach(function (h) { para("How this is worked out: " + h, true, 7, false, 1); });
+    var subs = wrap([view.unit].concat(opts.heading ? [opts.heading] : []).join(" · "), false, 9, cw - 32), band = 52 + subs.length * 13;
+    fill(PAGE.left, y - band, cw, band, NAVY);
+    ink(PAGE.left + 16, y - 20, "X-BOUNDARIES · MARKETPLACES", false, 8, ONNAVY);
+    ink(PAGE.left + 16, y - 41, view.title, true, 18, WHITE);
+    subs.forEach(function (ln, i) { ink(PAGE.left + 16, y - 57 - i * 13, ln, false, 9, ONNAVY); });
+    y -= band + 8;
+    var badge = Math.max.apply(null, view.status.map(function (s) { return widthOf(s.state === "final" ? "FINAL" : "PROVISIONAL", true, 7.5); }).concat([0])) + 18;
+    view.status.forEach(function (s) {
+      var final = s.state === "final", word = final ? "FINAL" : "PROVISIONAL", w = widthOf(word, true, 7.5) + 10;
+      var lines = wrap(s.platform + (final ? ", " : ": ") + str(s.text).replace(/^(Final|Provisional):?\s*/, ""), false, 9, cw - badge);
+      y -= 14;
+      fill(PAGE.left, y - 3.5, w, 13, final ? GOODSOFT : WARNSOFT);
+      ink(PAGE.left + 5, y, word, true, 7.5, final ? GOOD : WARN);
+      lines.forEach(function (ln, i) { if (i) y -= 12; text(PAGE.left + badge, y, ln, false, 9, false); });
+      y -= 3;
     });
-    if (view.notes && view.notes.length) { y -= 8; view.notes.forEach(function (n) { para(n, false, 7.5, true, 0); }); }
+    view.tables.forEach(function (t) {
+      var T = t.rows.length ? measure(t) : null, head = 32 + (t.note ? wrap(t.note, false, 8.5, cw).length * 12 : 0) + (t.text ? wrap(t.text, false, 9, cw).length * 12.5 : 0);
+      var all = head + (T ? T.head + T.heights.reduce(function (n, v) { return n + v; }, 0) : 0), page = PAGE.h - PAGE.top - PAGE.bottom - 10;
+      room(all <= page ? all : head + (T ? T.head + ROW * 3 : 0));
+      y -= 10;
+      para(t.title, true, 12, false, 3);
+      if (t.note) para(t.note, false, 8.5, true, 3);
+      if (T) y -= 3;
+      if (t.text) para(t.text, false, 9, false, 2);
+      if (T) drawTable(t, T);
+    });
+    var hows = view.tables.filter(function (t) { return (t.how || []).length; });
+    if (hows.length || (view.notes || []).length) {
+      room(80); y -= 12;
+      para("How the figures are worked out", true, 12, false, 4);
+      (view.notes || []).forEach(function (n) { para(n, false, 8, false, 1); });
+      hows.forEach(function (t) {
+        room(30); y -= 4;
+        para(t.title, true, 8.5, false, 0);
+        t.how.forEach(function (h) { para(str(h).split(" Here: ")[0], false, 8, true, 1.5); });
+      });
+    }
+    if (hows.length) { y -= 4; para("The sums behind each figure are in the Hub and in its Excel file.", false, 8, true, 0); }
     if (seen.replaced) { y -= 4; para("Some characters (for example Chinese) cannot be shown in this PDF and print as \"?\". The Hub page shows them in full.", false, 7.5, true, 0); }
 
-    function drawTable(t) {
-      var ncol = t.columns.length, size = 9, rowH = 14;
+    // Number columns share one width, so a table reads as a grid; the first column takes the rest.
+    function measure(t) {
       var numeric = t.columns.map(function (c, j) { return j > 0 && t.rows.every(function (r) { return NUMERIC.test(str(r.cells[j - 1])); }); });
-      var widths = t.columns.map(function (c, j) {
-        if (!j || !numeric[j]) return 0;
-        return Math.max(56, widthOf(c, true, 8) + 10, Math.max.apply(null, t.rows.map(function (r) { return widthOf(r.cells[j - 1], true, size) + 12; })));
-      });
-      var fixed = widths.reduce(function (n, v) { return n + v; }, 0), free = t.columns.filter(function (c, j) { return !j || !numeric[j]; }).length;
-      var share = Math.max(80, (cw - fixed) / free);
-      widths = widths.map(function (v, j) { return !j || !numeric[j] ? share : v; });
-      var xs = [];
+      var need = 64;
+      t.columns.forEach(function (c, j) { if (numeric[j]) need = Math.max(need, widthOf(c, true, 8) + 12, Math.max.apply(null, t.rows.map(function (r) { return widthOf(r.cells[j - 1], true, SIZE) + 14; }))); });
+      var count = numeric.filter(Boolean).length, free = t.columns.length - count, num = Math.min(need, (cw - 120 * free) / Math.max(count, 1));
+      var widths = numeric.map(function (n) { return n ? num : (cw - num * count) / free; }), xs = [];
       widths.reduce(function (x, v, j) { xs[j] = x; return x + v; }, PAGE.left);
-      function head() {
-        room(rowH + 4);
-        y -= rowH;
-        t.columns.forEach(function (c, j) {
-          var w = widthOf(c, true, 8);
-          text(numeric[j] ? xs[j] + widths[j] - 4 - w : xs[j] + (j ? 4 : 0), y + 4, c, true, 8, true);
+      var titles = t.columns.map(function (c, j) { return wrap(c, true, 8, widths[j] - 10); });
+      var lines = t.rows.map(function (r) { return [r.label].concat(r.cells).map(function (c, j) { return numeric[j] ? [str(c)] : wrap(c, r.total, SIZE, widths[j] - 10); }); });
+      var most = function (ls) { return Math.max.apply(null, ls.map(function (l) { return l.length; })); };
+      return { numeric: numeric, widths: widths, xs: xs, titles: titles, head: most(titles) * 10 + 8, lines: lines, heights: lines.map(function (l) { return ROW + (most(l) - 1) * 12; }) };
+    }
+    function drawTable(t, T) {
+      function put(ls, j, top, step, bold, size) {
+        ls.forEach(function (ln, k) {
+          var x = T.numeric[j] ? T.xs[j] + T.widths[j] - 5 - widthOf(ln, bold, size) : T.xs[j] + 5;
+          text(x, top - step * k, ln, bold, size, false);
         });
-        rule(PAGE.left, PAGE.left + cw, y, 0.8);
+      }
+      function head() {
+        fill(PAGE.left, y - T.head, cw, T.head, DIM);
+        T.titles.forEach(function (ls, j) { put(ls, j, y - T.head + 5 + (ls.length - 1) * 10, 10, true, 8); });
+        y -= T.head; rule(y, 0.8, LINE);
       }
       head();
-      t.rows.forEach(function (r) {
-        var cells = [r.label].concat(r.cells), lines = cells.map(function (c, j) { return numeric[j] ? [str(c)] : wrap(c, r.total, size, widths[j] - (j ? 8 : 4)); });
-        var h = Math.max.apply(null, lines.map(function (l) { return l.length; })) * (size + 3) + 5;
+      t.rows.forEach(function (r, i) {
+        var h = T.heights[i];
         if (y - h < PAGE.bottom) { newPage(); head(); }
-        if (r.total) rule(PAGE.left, PAGE.left + cw, y, 0.9);
-        lines.forEach(function (ls, j) {
-          ls.forEach(function (ln, k) {
-            var yy = y - (k + 1) * (size + 3) + 1;
-            if (numeric[j]) text(xs[j] + widths[j] - 4 - widthOf(ln, r.total, size), yy, ln, r.total, size, false);
-            else text(xs[j] + (j ? 4 : 0), yy, ln, r.total, size, false);
-          });
-        });
-        y -= h;
-        rule(PAGE.left, PAGE.left + cw, y, 0.3);
+        if (r.total) { fill(PAGE.left, y - h, cw, h, SAND); rule(y, 0.8, LINE); }
+        T.lines[i].forEach(function (ls, j) { put(ls, j, y - 10.5, 12, r.total, SIZE); });
+        y -= h; rule(y, 0.4, SOFTLINE);
       });
-      y -= 4;
+      y -= 6;
     }
 
     // Footer on every page, then the file: catalog, pages, two fonts, then a page and its stream per page.
