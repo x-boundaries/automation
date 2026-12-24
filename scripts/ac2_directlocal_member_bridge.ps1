@@ -163,8 +163,9 @@ function ConvertFrom-XbDirectLocalJsonRows {
 function Invoke-XbDirectLocalSyncLookup {
     # Read-only: members whose MemberNo or MobilePhone is the phone, whose
     # MemberNo embeds the Singapore 8 digits, whose MemberNo is the phone typed
-    # with a "+", gaps, dashes, dots or brackets (#268 row 56: tidied as
-    # MobilePhone is; the sync then reads the number itself), or whose MemberNo equals one of
+    # with a "+", gaps, dashes, dots or brackets (#268 row 56; row 63: also a
+    # "(0)", a slash, square brackets, a tab, a no-break space or a long dash;
+    # the sync then reads the number itself), or whose MemberNo equals one of
     # the given numbers (trimmed, case-insensitive). #155 BF2a: or, alone,
     # whose EmailAddress is exactly one email (trimmed, case-insensitive),
     # for S6's AutoCount-side shared-email check; never mixed with the others.
@@ -185,7 +186,7 @@ function Invoke-XbDirectLocalSyncLookup {
     }
     $keyExpr = "UPPER(LTRIM(RTRIM(MemberNo)))"
     $mobileExpr = "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(ISNULL(MobilePhone, ''), ' ', ''), '-', ''), '+', ''), '(', ''), ')', ''), '.', '')"
-    $typedExpr = "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(MemberNo, ' ', ''), '-', ''), '+', ''), '(', ''), ')', ''), '.', '')"
+    $typedExpr = "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(MemberNo, '(0)', ''), '/', ''), '[', ''), ']', ''), CHAR(9), ''), NCHAR(160), ''), NCHAR(8211), ''), NCHAR(8212), ''), ' ', ''), '-', ''), '+', ''), '(', ''), ')', ''), '.', '')"
     $conditions = @()
     $params = @()
     if ($null -ne $phone) {

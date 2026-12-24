@@ -186,8 +186,10 @@ def changelog_sql(limit, column: str = "Content") -> str:
 LOOKUP_KEY = "UPPER(LTRIM(RTRIM(MemberNo))) = ?"
 LOOKUP_MOBILE = "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(ISNULL(MobilePhone, ''), ' ', ''), '-', ''), '+', ''), '(', ''), ')', ''), '.', '') = ?"
 LOOKUP_EMBEDDED = "CHARINDEX(?, MemberNo) > 0"
-# #268 row 56 (PR 596 review M1): a MemberNo typed with a "+", gaps or brackets, tidied as MobilePhone is.
-LOOKUP_TYPED = LOOKUP_MOBILE.replace("ISNULL(MobilePhone, '')", "MemberNo")
+# #268 rows 56 and 63: a MemberNo tidied of what staff type around a number.
+LOOKUP_TYPED = LOOKUP_MOBILE.replace(
+    "ISNULL(MobilePhone, '')", "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(MemberNo, '(0)', ''), '/', ''), '[', ''), ']', ''), "
+    "CHAR(9), ''), NCHAR(160), ''), NCHAR(8211), ''), NCHAR(8212), '')")
 LOOKUP_PHONE = [LOOKUP_KEY, LOOKUP_MOBILE, LOOKUP_TYPED]
 LOOKUP_NUMBER = "UPPER(LTRIM(RTRIM(MemberNo))) = UPPER(LTRIM(RTRIM(?)))"
 LOOKUP_EMAIL = "LOWER(LTRIM(RTRIM(EmailAddress))) = LOWER(?)"  # #155 BF2a, alone only
@@ -345,7 +347,7 @@ class SqlAllowlistGuardTests(unittest.TestCase):
             (lookup_sql(["|".join(LOOKUP_PHONE)]), ("1", "2", "3")),  # one condition that only reads like three
             (lookup_sql([*LOOKUP_PHONE, LOOKUP_EMBEDDED]), ("1",) * 4),
             (lookup_sql([LOOKUP_KEY, LOOKUP_MOBILE, LOOKUP_KEY, LOOKUP_MOBILE, LOOKUP_EMBEDDED]), ("1",) * 5),
-            (lookup_sql([LOOKUP_KEY, LOOKUP_MOBILE, LOOKUP_TYPED.replace("'.'", "'/'")]), ("1", "2", "3")),
+            (lookup_sql([LOOKUP_KEY, LOOKUP_MOBILE, LOOKUP_TYPED.replace("'.'", "'_'")]), ("1", "2", "3")),
             (lookup_sql([LOOKUP_NUMBER] * 21), ("1",) * 21),
             (lookup_sql(LOOKUP_PHONE).replace(" OR ", "  OR "), ("1", "2", "3")),
             # Round 7: the lookup without CreatedTime is no longer allowlisted.
@@ -564,8 +566,10 @@ class SyncBridgeTests(unittest.TestCase):
         for digits, local_digits in ((sg(1), sg(1)[2:]), (foreign, None)):
             code, rest = digits[:2], digits[2:]
             typed = [f"+{code}{rest}", f"+{code} {rest}", f"+{code}-{rest}", f"+{code} {rest[:4]} {rest[4:]}", f"+{code}-{rest[:4]}-{rest[4:]}",
-                     f"+{code}.{rest[:4]}.{rest[4:]}", f"(+{code}) {rest[:4]} {rest[4:]}", digits]
-            others = [f"+{code} {rest[:4]} {rest[4:]}5", f"+{code}/{rest[:4]}/{rest[4:]}", "+99 " + rest, "ALPHA"]
+                     f"+{code}.{rest[:4]}.{rest[4:]}", f"(+{code}) {rest[:4]} {rest[4:]}", digits,
+                     f"+{code}/{rest[:4]}/{rest[4:]}", f"+{code}\u2013{rest[:4]}\u2014{rest[4:]}", f"+{code}\u00a0{rest}", f"+{code}\t{rest}",
+                     f"[+{code}] {rest}", f"+{code} (0) {rest}", f"+{code}(0){rest}", f"++{code}{rest}"]  # row 63
+            others = [f"+{code} {rest[:4]} {rest[4:]}5", f"+{code} {rest}/2", "+99 " + rest, "ALPHA"]
             self.assertEqual(self.run_bridge("sync-lookup", {"phone_digits": digits, "sg_local": local_digits, "member_nos": []})[:2], (0, {"members": []}))
             state = self.fake()
             sql, params = state["sql"][-1], state["params"][-1]
@@ -573,6 +577,7 @@ class SyncBridgeTests(unittest.TestCase):
             phone_block = sql[len(LOOKUP_PREFIX):-len(LOOKUP_SUFFIX)].split(" OR ")[:len(LOOKUP_PHONE)]
             conn = sqlite3.connect(":memory:")
             self.addCleanup(conn.close)
+            conn.create_function("NCHAR", 1, chr)
             conn.execute("CREATE TABLE Member(MemberNo TEXT NOT NULL, MobilePhone TEXT)")
             conn.executemany("INSERT INTO Member VALUES (?, NULL)", [(number,) for number in typed + others])
             found = [row[0] for row in conn.execute("SELECT MemberNo FROM Member WHERE " + " OR ".join(phone_block).replace("ISNULL(", "IFNULL(") + " ORDER BY rowid", params[:len(phone_block)])]
