@@ -87,7 +87,7 @@ Not between 09:15 and 09:45. The bot does not open the portal in this step. The 
 1. Move the task and the shortcut to a clone at the commit that adds this step, or later, as in step L3a (all its steps).
 2. Back up the private config. Add one entry to `guard.quiet_writes`, exactly as in `config/courier.example.json`, with the project name that the config's own `/installations` entry already holds. Keep `{n}` and `{id}` as written: `{id}` stands for the browser profile's own installation id, which never goes into the config.
 3. From the new clone, `check-config` ends `LL_OK` and lists the entry under `quiet_writes`. That entry is the only difference from the backup.
-4. **After the next 09:30 run:** `last_run_status.json` shows `LL_OK`, and `last_guard_stop` in `session-info` is still an older day. If the run stopped on another request, `last_guard_stop` names it: report it to the Controller, and do not add it by yourself.
+4. **After the next 09:30 run:** `last_run_status.json` shows `LL_OK`, and `last_guard_stop` in `session-info` is still an older day. If the run stopped on another request, `last_guard_stop` holds its method, host and path. In the path plain words show, also two joined by a colon (`authTokens:generate`), while the project name after `projects`, the installation id and anything else that is not plain words are `{x}`. Some request names are `{x}` too: one with a two-letter word (`accounts:signUp`), one with a word over 16 letters, one over 24 characters, and every name with a colon while the task is still at 9fe4b1d. What to do then: a supervised run by hand, with the Controller's OK, prints the path, and that output stays private. A name over 24 characters is `{x}` even there: it needs a reviewed change to the mask first. Report the request to the Controller, and do not add it by yourself.
 
 Steps L6 and L6a and the older months wait for that good run.
 
@@ -119,7 +119,7 @@ python -m courier_statement_downloader --config <courier.local.json> session-inf
 ```
 
 - `latch` not null: the session ended on `since` for `reason`; `alert` says whether the email went out (`sent`, `send_failed`, `pending`, `disabled` or `shown`; `shown` means the stop was on the sign-in console's screen only, and the next daily run sends the email). The fix is always the owner's sign-in.
-- `last_guard_stop`: the newest run the guard stopped, with the day, the code and each refused request (see below); `null` when there was none since step L3a.
+- `last_guard_stop`: the newest run the guard stopped, with the day, the code and, for each refused request, the reason, method, host, masked path, query names and count (see below); never the installation id, the project name after `projects`, or a query value except the operation name (`_m`). The host is shown with only its digits masked and can itself hold a project name, so do not copy a stop into public text. A request name can be `{x}`: step L3b says when, and what to do. A stop kept by an older version is masked the same way when it is shown. `null` when there was none since step L3a.
 - `shared_drive`: `null` until step L6a; then how many months are in the shared drive folder (`copied_months`) and which filed months are not yet, with the reason (`waiting`).
 - `next_action`: `download`, `keep_alive`, `none` or `latched`.
 - `numbers`: how long the session may last (see the package README). `"busy"` means a run or the sign-in window holds the profile.
