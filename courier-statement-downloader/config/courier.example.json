@@ -14,7 +14,10 @@
       {"purpose": "refresh", "method": "POST", "host": "REPLACE_WITH_REGIONAL_GATEWAY_HOST",
        "path": "/REPLACE_WITH_GATEWAY_PATH", "operations": ["_m=refresh_token"]}
     ],
-    "quiet_writes": [],
+    "quiet_writes": [
+      {"purpose": "ignored", "method": "POST", "host": "firebaseinstallations.googleapis.com",
+       "path": "/v{n}/projects/REPLACE_WITH_WEB_APP_PROJECT/installations/{id}/authTokens:generate"}
+    ],
     "answer_hosts": ["REPLACE_WITH_REGIONAL_GATEWAY_HOST"],
     "download_hosts": [],
     "download_paths": ["/REPLACE_WITH_DOWNLOAD_PATH/{id}"]

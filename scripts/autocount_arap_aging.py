@@ -31,8 +31,10 @@ Safety contract (see docs/autocount2-automation/arap_aging_runbook.md):
   only) to an n8n webhook, which emails it through the shared XB Ops Alert Email sub-workflow. A
   still-open problem repeats at most once a day. The outcome is recorded as alert_status and
   alert_http_status in last_run_status.json and never changes the run's result or exit code.
-* The accounts and tax code lists of AP approvals (#197, off by default) are a separate last step on
+* The accounts and tax code lists of AP approvals (#197, off by default) are a separate step on
   their own connection (autocount_ap_lists.py). They never change the run's result, files or emails.
+* The purchase documents of the bill check (#197, off by default) come after that, on their own connection
+  and with a time limit (autocount_purchase_documents.py). The run's status is saved before they start.
 
 pyodbc is imported only inside SqlServerSource so the tests run without it.
 """
@@ -64,6 +66,7 @@ from autocount_stock_extract import sanitize_error  # noqa: E402
 from csv_safety import safe_csv_row  # noqa: E402
 import autocount_ap_lists as ap_lists  # noqa: E402
 import autocount_arap_tracking as tracking  # noqa: E402
+import autocount_purchase_documents as purchase_documents  # noqa: E402
 
 ConfigError = stock.ConfigError
 TimezoneUnavailableError = stock.TimezoneUnavailableError
@@ -302,8 +305,8 @@ QUERIES = {
     "ap_knockoffs": _knockoff_query("AP", "APPayment", "APCN"),
 }
 BUSINESS_QUERY_KEYS = tuple(QUERIES)
-# Every text read_rows may send: the AR/AP reads and the two list reads of AP approvals.
-ROW_QUERIES = {**QUERIES, **ap_lists.QUERIES}
+# Every text read_rows may send: the AR/AP reads, the two list reads of AP approvals and the reads of the bill check.
+ROW_QUERIES = {**QUERIES, **ap_lists.QUERIES, **purchase_documents.QUERIES}
 
 # Contract: business queries are one SELECT statement each. No write or DDL keyword, no INTO,
 # EXEC, statement separator or comment. The tests apply this to every query text.
@@ -400,10 +403,14 @@ DEFAULT_SETTINGS = {
     # The accounts and tax code lists of AP approvals (#197). Off by default; see
     # scripts/autocount_ap_lists.py and the runbook.
     "ap_lists": copy.deepcopy(ap_lists.DEFAULT_AP_LISTS),
+    # Orders, receipts and purchase invoices line by line for the bill check (#197). Off by default;
+    # see scripts/autocount_purchase_documents.py and the runbook.
+    "purchase_documents": copy.deepcopy(purchase_documents.DEFAULT_PURCHASE_DOCUMENTS),
 }
 CLOSED_SECTIONS = (
     "schedule", "source", "identity", "read", "output", "aging", "parties", "knockoff_target_types", "guess_sources",
     "alert", "tracker", "summary", "ap_scope", "reminder", "ap_lists",
+    "purchase_documents",
 )
 
 _require_str = stock._require_str
@@ -536,6 +543,7 @@ def validate_settings(raw):
     stock._validate_alert_settings(settings["alert"], schedule["logon_type"])
     tracking.validate(settings)
     ap_lists.validate(settings)
+    purchase_documents.validate(settings)
     return settings
 
 
@@ -1498,7 +1506,8 @@ def run_once(settings, source=None, environ=None, clock=None, sleep=time.sleep, 
         "warning_count": 0,
         "next_run_local": stock.next_run_local(started, settings["schedule"]["run_minute"]),
     }
-    lists_source = source or SqlServerSource(ap_lists.bounded(settings))
+    # For the steps after the AR/AP work: shorter limits, and a new connection for each.
+    extra_source = source or SqlServerSource(ap_lists.bounded(settings))
     lock_path = None
     entries = None
     manifest = None
@@ -1603,19 +1612,31 @@ def run_once(settings, source=None, environ=None, clock=None, sleep=time.sleep, 
     status["alert_status"], status["alert_http_status"] = send_run_alert(
         settings, archive_root, status, started, run_id, environ, alert_transport, credential_reader
     )
-    # Last, after every AR/AP file and email: the lists of AP approvals (#197), on their own
+    # After every AR/AP file and email: the lists of AP approvals (#197), on their own
     # connection. Never changes the status, the exit code or a file of the set.
     status.update(ap_lists.ApListsExport(
-        settings, lists_source, archive_root, delivery_root, environ, sleep,
+        settings, extra_source, archive_root, delivery_root, environ, sleep,
     ).run(lock_path is not None, run_id))
-    for root in (archive_root, delivery_root):
-        if root is None:
-            continue
-        try:
-            root.mkdir(parents=True, exist_ok=True)
-            stock.publish_verified(root / LAST_RUN_STATUS_NAME, stock.json_bytes(status), run_id[:8])
-        except OSError:
-            pass
+
+    def save_status():
+        for root in (archive_root, delivery_root):
+            if root is None:
+                continue
+            try:
+                root.mkdir(parents=True, exist_ok=True)
+                stock.publish_verified(root / LAST_RUN_STATUS_NAME, stock.json_bytes(status), run_id[:8])
+            except OSError:
+                pass
+
+    # Last: the purchase documents of the bill check (#197), on their own connection and with a time limit.
+    # The status is saved first, so nothing of the AR/AP run waits for this step or is lost with it.
+    documents = purchase_documents.PurchaseDocumentsExport(
+        settings, extra_source, archive_root, delivery_root, environ, sleep)
+    if documents.will_read(lock_path is not None):
+        status.update(purchase_documents.outcome(purchase_documents.RUNNING))
+        save_status()
+    status.update(documents.run(lock_path is not None, run_id))
+    save_status()
     if lock_path is not None:
         stock.release_lock(lock_path, run_id)
     result = dict(status)
@@ -1827,6 +1848,7 @@ def config_failure_status(raw, message, failure_class, clock=None):
         "reminder_status": tracking.SKIPPED_CONFIG, "reminder_http_status": None,
         "reminder_last_sent_day": None,
         "ap_lists_status": ap_lists.SKIPPED_CONFIG, "ap_lists_rows": None,
+        **purchase_documents.outcome(purchase_documents.SKIPPED_CONFIG),
     }
     roots = [root]
     delivery = output.get("delivery_root")
@@ -1888,6 +1910,7 @@ def main(argv=None, source=None, environ=None, clock=None, alert_transport=None,
             "ap_scope_creditors": (tracking.AP_SCOPE_ALL if tracking.all_suppliers(settings["ap_scope"])
                                    else len(settings["ap_scope"]["creditors"])),
             "ap_lists_enabled": settings["ap_lists"]["enabled"],
+            "purchase_documents_enabled": settings["purchase_documents"]["enabled"],
         })
         return EXIT_OK
     if args.check_latest:
