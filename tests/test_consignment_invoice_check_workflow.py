@@ -16,11 +16,17 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tests.n8n_code_runtime import RUNNER_JS, crypto_step_output  # noqa: E402
+
 WORKFLOW = ROOT / "n8n-workflows" / "consignment_invoice_check.workflow.json"
 SENDER = ROOT / "n8n-workflows" / "ops_alert_email.workflow.json"
 README = ROOT / "n8n-workflows" / "README.md"
@@ -169,12 +175,11 @@ def report_rows(lines=LINES) -> list[dict]:
     return rows
 
 
-HARNESS = r"""
+HARNESS = RUNNER_JS + r"""
 const fs = require('fs');
 const [workflowPath, senderPath, casesPath] = process.argv.slice(2);
 const workflows = { main: JSON.parse(fs.readFileSync(workflowPath, 'utf8')), sender: JSON.parse(fs.readFileSync(senderPath, 'utf8')) };
 const cases = JSON.parse(fs.readFileSync(casesPath, 'utf8'));
-const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 (async () => {
   const results = [];
   for (const c of cases) {
@@ -196,7 +201,7 @@ const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
         if (!value.startsWith('={{') || !value.endsWith('}}')) throw new Error('not an expression');
         output = new Function('$json', '$', 'return (' + value.slice(3, -2) + ');')(input[0].json, $);
       } else {
-        output = await new AsyncFunction('$input', '$', node.parameters.jsCode)({ all: () => input, first: () => input[0] }, $);
+        output = await runCodeStep(node.parameters.jsCode, { $input: { all: () => input, first: () => input[0] }, $ });
       }
       results.push({ ok: true, output });
     } catch (error) {
@@ -246,6 +251,9 @@ def attachment(data: bytes) -> dict:
     return j({"statusCode": 200, "body": {"size": len(data), "data": b64url(data)}})
 
 
+HASH_STEP = next(n for n in json.loads(WORKFLOW.read_text(encoding="utf-8"))["nodes"] if n["name"] == "Fingerprint Invoice")
+
+
 def check_through(decision: dict, text: str | None, rows: list[dict] | None, pdf: bytes = PDF_BYTES,
                   extract_error: bool = False, sheet: dict | None = None, list_time: str = "2026-11-01T02:00:00.000Z") -> dict:
     """Runs the read stage nodes in order, as the workflow does, and returns the Check Invoice item."""
@@ -253,9 +261,9 @@ def check_through(decision: dict, text: str | None, rows: list[dict] | None, pdf
     if decision["route"] != "CHECK":
         return ok(run("Check Invoice", pairing))[0]
     (to_file,) = ok(run("Invoice To File", [attachment(pdf)], {"Read And Pair Thread": pairing}))
-    to_file["json"]["invoice_sha256"] = hashlib.sha256(pdf).hexdigest()  # the Crypto node's job
+    (kept,) = ok(run("Keep Invoice With Fingerprint", [crypto_step_output(HASH_STEP, to_file)], {"Invoice To File": [to_file]}))
     extracted = [j({"error": "PDF is encrypted"})] if extract_error else [j({"text": text})]
-    (collected,) = ok(run("Collect Invoice Text", extracted, {"Fingerprint Invoice": [to_file]}))
+    (collected,) = ok(run("Collect Invoice Text", extracted, {"Keep Invoice With Fingerprint": [kept]}))
     if collected["json"]["report"] is None:
         return ok(run("Check Invoice", [collected]))[0]
     (report,) = ok(run("Report To File", [attachment(XLSX_BYTES)], {"Collect Invoice Text": [collected]}))
@@ -536,7 +544,7 @@ class PairingTests(unittest.TestCase):
         (item,) = ok(pair(thread(report_message(), invoice_message())))
         d = item["json"]
         self.assertEqual(d["route"], "CHECK")
-        self.assertEqual((d["supplier"], d["month"], d["month_label"]), (SUPPLIER, "2026-10", "OCT 2026"))
+        self.assertEqual((d["supplier"], d["month"], d["month_label"]), (SUPPLIER, "2026-10", "Oct 2026"))
         self.assertEqual(d["invoice"]["message_id"], INVOICE_ID)
         self.assertEqual(d["invoice"]["filename"], "INV-0042.pdf")
         self.assertEqual(d["report"]["message_id"], REPORT_ID)
@@ -911,8 +919,8 @@ class FilingTests(unittest.TestCase):
         items = ok(decide(self.match))
         self.assertEqual([i["json"]["kind"] for i in items], ["INVOICE", "CHECK"])
         pdf, note = items
-        self.assertEqual(pdf["json"]["upload"]["name"], f"OCT 2026 - {SUPPLIER} - Invoice INV-0042.pdf")
-        self.assertEqual(note["json"]["upload"]["name"], f"OCT 2026 - {SUPPLIER} - Invoice INV-0042 - MATCH.txt")
+        self.assertEqual(pdf["json"]["upload"]["name"], f"Oct 2026 - {SUPPLIER} - Invoice INV-0042.pdf")
+        self.assertEqual(note["json"]["upload"]["name"], f"Oct 2026 - {SUPPLIER} - Invoice INV-0042 - MATCH.txt")
         self.assertEqual(pdf["json"]["upload"]["sha256"], self.sha)
         self.assertEqual(pdf["binary"]["file"]["data"], base64.b64encode(PDF_BYTES).decode("ascii"))
         self.assertEqual(pdf["json"]["upload"]["properties"], {
@@ -926,9 +934,9 @@ class FilingTests(unittest.TestCase):
         notice = pdf["json"]["summary"]["notice"]
         self.assertEqual(notice["kind"], "CONSIGN_MATCH")
         self.assertEqual(notice["ref"], "consign:Example_Consignor-INV-0042")
-        self.assertEqual(notice["short"], f"{SUPPLIER} OCT 2026 invoice ...042: MATCH")
+        self.assertEqual(notice["short"], f"{SUPPLIER} Oct 2026 invoice ...042: MATCH")
         self.assertEqual(notice["lines"][:3], [
-            "Consignment invoice check: MATCH", f"Supplier: {SUPPLIER}. Sales month: OCT 2026.",
+            "Consignment invoice check: MATCH", f"Supplier: {SUPPLIER}. Sales month: Oct 2026.",
             "Invoice number: INV-0042. Invoice date: 2026-11-05. Due date: 2026-11-12."])
 
     def test_note_checksum_matches_sha256(self) -> None:
@@ -1011,7 +1019,7 @@ class FilingTests(unittest.TestCase):
         answer = drive(stored("INVOICE", self.key, "b" * 64, month="2026-09"), stored("CHECK", self.key, "b" * 64))
         items = ok(decide(self.match, answer))
         self.assertEqual([i["json"]["kind"] for i in items], ["INVOICE", "CHECK"])
-        self.assertEqual(items[0]["json"]["upload"]["name"], f"OCT 2026 - {SUPPLIER} - Invoice INV-0042 (2).pdf")
+        self.assertEqual(items[0]["json"]["upload"]["name"], f"Oct 2026 - {SUPPLIER} - Invoice INV-0042 (2).pdf")
         notice = items[0]["json"]["summary"]["notice"]
         self.assertEqual(items[0]["json"]["summary"]["result"], "MISMATCH")
         self.assertEqual((notice["kind"], notice["ref"]), ("CONSIGN_REVIEW", "consign:Example_Consignor-INV-0042-c2"))
@@ -1118,7 +1126,7 @@ class FilingTests(unittest.TestCase):
         for name, file in others.items():
             items = ok(decide(self.match, drive(file)))
             self.assertEqual(items[0]["json"]["summary"]["result"], "MATCH", name)
-            self.assertEqual(items[0]["json"]["upload"]["name"], f"OCT 2026 - {SUPPLIER} - Invoice INV-0042.pdf", name)
+            self.assertEqual(items[0]["json"]["upload"]["name"], f"Oct 2026 - {SUPPLIER} - Invoice INV-0042.pdf", name)
 
     def test_a_refused_bill_checked_again_after_its_replacement_matched(self) -> None:
         # INV-0042 is refused, the supplier replaces it with INV-0043 (MATCH), then the price list is corrected and
@@ -1363,7 +1371,7 @@ class PriceListTests(unittest.TestCase):
             self.assertIsNone(c["json"]["posting_lines"])
             items = ok(decide(c))
             text = note_text(items[1])
-            self.assertIn("Items with no price in the price list for OCT 2026: FAKE0203", text)
+            self.assertIn("Items with no price in the price list for Oct 2026: FAKE0203", text)
             self.assertNotIn("FAKE0201", text)
             self.assertIn("Add the missing prices to the price list", "\n".join(items[0]["json"]["summary"]["notice"]["lines"]))
         self.assertEqual(list_checked(sheet=price_sheet([]))["json"]["price_missing"], [g[0] for g in GOODS])
