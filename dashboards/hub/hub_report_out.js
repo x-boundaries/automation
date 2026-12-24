@@ -1,0 +1,141 @@
+/* XB Performance Hub: the Marketplace report's one layout for screen, email, PDF and Excel, and what changed between
+ * two versions in plain words (#292 row 85).
+ *
+ * Embedded in the private Hub page by scripts/dashboard_embed.py, after hub_metrics.js. tests/test_hub_report.py runs it
+ * with Node on made-up data. Pure: no DOM, no network, no clock. Every figure comes in as a display string from
+ * XBHubMetrics.reportTables(); nothing here works one out, so all four outputs show the same strings.
+ */
+(function (root, factory) {
+  "use strict";
+  var api = factory(typeof module === "object" && module.exports ? require("./hub_metrics.js") : root.XBHubMetrics);
+  if (typeof module === "object" && module.exports) module.exports = api;
+  else root.XBReportOut = api;
+})(typeof self !== "undefined" ? self : this, function (HM) {
+  "use strict";
+  // Colours and fonts from the private XB brand guide (Drive). Change them there first.
+  var C = { ink: "#1c1d1d", muted: "#6b6661", dim: "#f2f2f2", sand: "#f6f4ee", line: "#e3dfd2", strong: "#8c867d", navy: "#0f1e3d", onNavy: "#ffffff", onNavyMuted: "#c9d2e3",
+    good: "#1f513f", goodSoft: "#e4efe9", warn: "#8a5300", warnSoft: "#fbf0dc" };
+  var ORDER = ["summary", "expenses", "brands", "items", "marketing", "pace"];
+  function esc(s) { return String(s == null ? "" : s).replace(/[&<>"]/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]; }); }
+  function titleOf(t) {
+    if (t.key === "brands" || t.key === "items") return "Top " + t.rows.length + " " + t.key + " by profit after fees";
+    return t.title.replace(/^\d+\. /, "");
+  }
+  // Nothing was supplied to show: the page keeps its line, a file or an email leaves the table out.
+  function idle(t) {
+    if (t.key === "marketing") return !t.rows.length;
+    return t.key === "pace" && t.rows.every(function (r) { return r.cells.every(function (c) { return /^No (budget|target)/i.test(c); }); });
+  }
+  /* layout(view, forFile): the tables in reading order, the answer first, without their old numbers. */
+  function layout(view, forFile) {
+    var known = view.tables.filter(function (t) { return ORDER.indexOf(t.key) >= 0; }).sort(function (a, b) { return ORDER.indexOf(a.key) - ORDER.indexOf(b.key); });
+    var rest = view.tables.filter(function (t) { return ORDER.indexOf(t.key) < 0; }), notes = view.notes.slice();
+    var tables = known.concat(rest).filter(function (t) { return !forFile || !idle(t); }).map(function (t) {
+      var o = Object.assign({}, t, { title: titleOf(t) });
+      if (t.key === "brands" || t.key === "items") o.note = String(t.note || "").replace(/^.*?highest profit after fees\.\s*/, "");
+      if (t.key === "summary") o.columns = ["Figure"].concat(t.columns.slice(1));
+      return o;
+    });
+    if (forFile && known.some(function (t) { return t.key === "marketing" && idle(t); })) notes.push("Margins are before marketing spend, which AutoCount does not hold.");
+    return Object.assign({}, view, { tables: tables, notes: notes });
+  }
+  function rowsOf(view, key) { var t = view.tables.filter(function (x) { return x.key === key; })[0]; return t ? t.rows : []; }
+  /* changes(old, now) -> { same, namesOnly, main: [lines], more: [lines] }. A row that left and one that came with
+   * the very same figures is one row under a new name, not two changes. */
+  function changes(old, now) {
+    var d = HM.reportDiff(old, now), main = [], more = [], names = [], gone = d.removedRows.slice(), came = [];
+    d.addedRows.forEach(function (a) {
+      var cells = JSON.stringify(rowsOf(now, a.table).filter(function (r) { return r.id === a.id; })[0].cells);
+      var k = gone.findIndex(function (g) { return g.table === a.table && JSON.stringify(rowsOf(old, g.table).filter(function (r) { return r.id === g.id; })[0].cells) === cells; });
+      if (k < 0) { came.push(a); return; }
+      names.push(gone[k].label + " is now " + a.label); gone.splice(k, 1);
+    });
+    var last = {};
+    rowsOf(now, "summary").forEach(function (r) { last[r.id] = d.cells.some(function (c) { return c.table === "summary" && c.id === r.id && c.column === "Whole month"; }); });
+    d.cells.forEach(function (c) {
+      var said = " changed from " + (c.sent || "blank") + " to " + (c.now || "blank") + ".";
+      if (c.table !== "summary") more.push(titleOf({ key: "", title: c.title, rows: [] }) + ", " + c.label + ", " + c.column + said);
+      else if (c.column === "Whole month") main.push(c.label + said);
+      else (last[c.id] ? more : main).push(c.label + ", " + c.column + "," + said);
+    });
+    function list(x) { return x === "items" ? "the top items" : x === "brands" ? "the top brands" : "the list"; }
+    came.forEach(function (r) { more.push(r.label + " came into " + list(r.table) + "."); });
+    gone.forEach(function (r) { more.push(r.label + " left " + list(r.table) + "."); });
+    d.tables.forEach(function (t) { more.push(t.title.replace(/^\d+\. /, "") + " changed."); });
+    var figures = main.length + more.length > 0;
+    if (names.length) main.push((names.length === 1 ? "One name is written another way: " : names.length + " names are written another way: ") + names.join(", ") + "." + (figures ? "" : " No figure changed."));
+    return { same: !figures && !names.length, namesOnly: !figures && names.length > 0, main: main, more: more };
+  }
+
+  // ---- Email: Arial, inline styles and table cells only, because Gmail drops anything else on paste.
+  var F = "font-family:Arial,Helvetica,sans-serif;";
+  function badge(final) {
+    return '<span style="' + F + "font-size:11px;font-weight:bold;color:" + (final ? C.good : C.warn) + ";background-color:" + (final ? C.goodSoft : C.warnSoft) + ';padding:2px 6px;">' + (final ? "FINAL" : "PROVISIONAL") + "</span>";
+  }
+  function plainStatus(text) { return String(text).replace(/^(Final|Provisional):?\s*/, ""); }
+  // "Shopee, since 10 Dec 2026" when final, "Lazada: <why not yet>" when not.
+  function statusLine(s) { var rest = plainStatus(s.text); return s.platform + (rest ? (s.state === "final" ? ", " : ": ") + rest : ""); }
+  function statusLines(view) { return view.status.map(function (s) { return { final: s.state === "final", text: statusLine(s) }; }); }
+  var NUM = /^(-?[\d,]+(\.\d+)?%?|n\/a)$/;
+  function numeric(t) { return t.columns.map(function (c, j) { return j > 0 && t.rows.length > 0 && t.rows.every(function (r) { return NUM.test(r.cells[j - 1]); }); }); }
+  /* email(view, { heading }): view from layout(view, true) -> { html, plain }. */
+  function email(view, opts) {
+    var h = [], p = [], T = '<table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="border-collapse:collapse;width:100%;">';
+    h.push('<div style="' + F + "max-width:640px;font-size:13px;line-height:1.45;color:" + C.ink + ';">' + T + '<tr><td bgcolor="' + C.navy + '" style="background-color:' + C.navy + ';padding:14px 16px;">' +
+      '<div style="' + F + "font-size:11px;letter-spacing:1px;color:" + C.onNavyMuted + ';">X-BOUNDARIES &middot; MARKETPLACES</div>' +
+      '<div style="' + F + "font-size:20px;line-height:1.3;font-weight:bold;color:" + C.onNavy + ';">' + esc(view.title) + "</div>" +
+      '<div style="' + F + "font-size:12px;color:" + C.onNavyMuted + ';">' + esc([view.unit, opts.heading].filter(Boolean).join(" \u00b7 ")) + "</div></td></tr></table>");
+    p.push(view.title, [view.unit, opts.heading].filter(Boolean).join(" \u00b7 "));
+    h.push('<div style="padding:10px 0 2px;">' + statusLines(view).map(function (s) { return '<div style="' + F + 'font-size:12px;margin:0 0 4px;">' + badge(s.final) + " " + esc(s.text) + "</div>"; }).join("") + "</div>");
+    view.status.forEach(function (s) { p.push(s.platform + ": " + s.text); });
+    p.push("");
+    view.tables.forEach(function (t) {
+      var n = numeric(t);
+      h.push('<div style="' + F + 'font-size:15px;font-weight:bold;margin:14px 0 4px;">' + esc(t.title) + "</div>"); p.push(t.title);
+      if (t.note) { h.push('<div style="' + F + "font-size:12px;color:" + C.muted + ';margin:0 0 4px;">' + esc(t.note) + "</div>"); p.push(t.note); }
+      if (t.text) { h.push('<div style="' + F + '">' + esc(t.text) + "</div>"); p.push(t.text); }
+      if (t.rows.length) {
+        h.push('<table cellpadding="0" cellspacing="0" border="0" width="100%" style="border-collapse:collapse;width:100%;"><thead><tr>' + t.columns.map(function (c, j) {
+          return '<th align="' + (n[j] ? "right" : "left") + '" valign="bottom" bgcolor="' + C.dim + '" style="' + F + "font-size:12px;font-weight:bold;color:" + C.ink + ";background-color:" + C.dim + ";border-bottom:1px solid " + C.strong + ";padding:6px 6px;text-align:" + (n[j] ? "right" : "left") + ';">' + esc(c) + "</th>";
+        }).join("") + "</tr></thead><tbody>" + t.rows.map(function (r) {
+          return "<tr>" + [r.label].concat(r.cells).map(function (c, j) {
+            return '<td align="' + (n[j] ? "right" : "left") + '" valign="top"' + (r.total ? ' bgcolor="' + C.sand + '"' : "") + ' style="' + F + "font-size:13px;color:" + C.ink + ";padding:6px 6px;border-bottom:1px solid " + C.line + ";text-align:" + (n[j] ? "right;white-space:nowrap" : "left") +
+              (r.total ? ";font-weight:bold;background-color:" + C.sand + ";border-top:1px solid " + C.strong : "") + ';">' + esc(c) + "</td>";
+          }).join("") + "</tr>";
+        }).join("") + "</tbody></table>");
+        p.push(t.columns.join("\t")); t.rows.forEach(function (r) { p.push([r.label].concat(r.cells).join("\t")); });
+      }
+      p.push("");
+    });
+    var small = view.notes.concat(["How each figure is worked out: XB Performance Hub, Marketplace report."]);
+    h.push('<div style="' + F + "font-size:11px;line-height:1.5;color:" + C.muted + ';margin:14px 0 0;">' + esc(small.join(" ")) + "</div></div>");
+    p.push(small.join(" "));
+    return { html: h.join(""), plain: p.join("\n") + "\n" };
+  }
+
+  // ---- Excel: one sheet for each table, real numbers, and a last sheet with the notes.
+  function cell(text) {
+    if (text === "") return null;
+    if (!/^-?[\d,]+(\.\d+)?%?$/.test(text)) return { t: "s", v: text };
+    var pct = /%$/.test(text), raw = text.replace(/[,%]/g, ""), dec = (raw.split(".")[1] || "").length;
+    return pct ? { t: "n", v: +(+raw / 100).toFixed(dec + 2), fmt: ["0%", "0.0%", "0.00%"][Math.min(dec, 2)] } : { t: "n", v: +raw, fmt: ["#,##0", "#,##0.0", "#,##0.00"][Math.min(dec, 2)] };
+  }
+  var SHEET = { summary: "Sales and margin", expenses: "Expenses", brands: "Top brands", items: "Top items", marketing: "Marketing", pace: "Budget and target" };
+  /* book(view, { heading }): view from layout(view, true) -> what the workbook writer takes. */
+  function book(view, opts) {
+    var sub = [[view.unit, opts.heading].filter(Boolean).join(" \u00b7 "), statusLines(view).map(function (s) { return (s.final ? "Final: " : "Provisional: ") + s.text; }).join("; ")];
+    var sheets = view.tables.filter(function (t) { return t.rows.length; }).map(function (t) {
+      var split = t.key === "items";     // the label is "<code> <name>": two columns in a sheet, so a code can be looked up
+      return { name: SHEET[t.key] || t.title, title: view.title + " \u00b7 " + t.title, sub: sub.concat(t.note ? [t.note] : []),
+        columns: (split ? ["Item code", "Item"].concat(t.columns.slice(1)) : t.columns).map(function (c) { return { label: c }; }),
+        rows: t.rows.map(function (r) { return (split ? [{ t: "s", v: r.id }, r.label === r.id ? null : { t: "s", v: r.label.slice(r.id.length + 1) }] : [{ t: "s", v: r.label }]).concat(r.cells.map(cell)); }),
+        totals: t.rows.map(function (r) { return r.total; }) };
+    });
+    var how = [];
+    view.tables.forEach(function (t) { (t.how || []).forEach(function (x) { how.push([{ t: "s", v: t.title }, { t: "s", v: x }]); }); });
+    view.notes.forEach(function (x) { how.push([{ t: "s", v: "Note" }, { t: "s", v: x }]); });
+    sheets.push({ name: "How it is worked out", title: view.title + " \u00b7 How it is worked out", sub: [], columns: [{ label: "Table" }, { label: "How" }], rows: how, wide: 110 });
+    return { sheets: sheets };
+  }
+  return { layout: layout, changes: changes, email: email, book: book, statusLine: statusLine };
+});

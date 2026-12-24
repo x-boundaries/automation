@@ -332,14 +332,14 @@ PLAN_ROWS = [
 class FilterTests(HubCase):
     def test_all_is_first_and_no_filter(self):
         self.assertEqual(self.call(fn="options", values=["esales", "jbm", "esales", "All", ""]), ["All", "esales", "jbm"])
-        opts = ["esales", "shopify_mg", "jbm"]
+        opts = ["esales", "shopify", "mg", "jbm"]
         self.assertEqual(self.call(fn="selection", picked=["All"], options=opts), {"all": True, "values": opts})
         self.assertEqual(self.call(fn="selection", picked=[], options=opts), {"all": True, "values": opts})
         # "All" ticked with others is still no filter.
         self.assertEqual(self.call(fn="selection", picked=["jbm", "All"], options=opts)["all"], True)
 
     def test_picks_come_back_in_option_order_and_unknown_throws(self):
-        opts = ["esales", "shopify_mg", "jbm"]
+        opts = ["esales", "shopify", "mg", "jbm"]
         self.assertEqual(self.call(fn="selection", picked=["jbm", "esales"], options=opts), {"all": False, "values": ["esales", "jbm"]})
         self.assertEqual(self.error(fn="selection", picked=["zz_unknown"], options=opts), "selection_unknown")
         self.assertEqual(self.error(fn="selection", picked="esales", options=opts), "selection")
@@ -348,32 +348,34 @@ class FilterTests(HubCase):
 class ChannelGroupTests(HubCase):
     def test_groups_follow_the_files_customer_groups(self):
         out = self.main_call("parse")
-        self.assertEqual([g["key"] for g in out["groups"]], ["esales", "shopify_mg", "jbm", "wholesale", "key_account", "other"])
+        self.assertEqual([g["key"] for g in out["groups"]], ["esales", "shopify", "mg", "jbm", "wholesale", "key_account", "other"])
         self.assertEqual(out["months"], ["2026-10", "2026-11"])
         # Without customer groups the rest channel is one row, never silently dropped.
         out = self.call(fn="parse", itemDays=self.pace["item_days"])
-        self.assertEqual([g["key"] for g in out["groups"]], ["esales", "shopify_mg", "jbm", "rest"])
+        self.assertEqual([g["key"] for g in out["groups"]], ["esales", "shopify", "mg", "jbm", "rest"])
 
     def test_october_rows_add_up_to_the_all_channels_row(self):
         t = self.main_call("groups", month="2026-10")
         sales = {r["key"]: r["totals"]["sales"] for r in t["rows"]}
         # Hand sums (cents): marketplace 60000+50000+41000-1000 voucher on no item; Shopify 20000 + MG 10000;
         # JBM 12000; wholesale 50000-500 trade discount on no item; key account 25000.
-        self.assertEqual(sales, {"esales": 150000, "shopify_mg": 30000, "jbm": 12000, "wholesale": 49500, "key_account": 25000, "other": 0})
+        self.assertEqual(sales, {"esales": 150000, "shopify": 20000, "mg": 10000, "jbm": 12000, "wholesale": 49500, "key_account": 25000, "other": 0})
         self.assertEqual(t["total"]["totals"]["sales"], 266500)
         self.assertEqual(t["total"]["totals"]["sales"], sum(sales.values()))
         self.assertEqual(t["total"]["totals"]["cost"], sum(r["totals"]["cost"] for r in t["rows"]))
         self.assertEqual(t["total"]["totals"]["fees"], -24000)
         self.assertAlmostEqual(sum(r["share"] for r in t["rows"]), 1.0)
         self.assertIsNone(t["compare"])  # September is before the file starts
-        self.assertEqual(t["total"]["how"], "All channels = the sum of the rows above. Here: net sales 1,500.00 + 300.00 + 120.00 + 495.00 + 250.00 + 0.00 = 2,665.00.")
+        self.assertEqual(t["total"]["how"], "All channels = the sum of the rows above. Here: net sales 1,500.00 + 200.00 + 100.00 + 120.00 + 495.00 + 250.00 + 0.00 = 2,665.00.")
 
     def test_november_to_date_compares_with_the_same_days_on_item_lines(self):
         t = self.main_call("groups", month="2026-11")
         rows = {r["key"]: r for r in t["rows"]}
         self.assertEqual(t["compare"], {"from": "2026-10-01", "to": "2026-10-10", "basis": "item_lines"})
         self.assertAlmostEqual(rows["esales"]["change"], (60000 - 110000) / 110000)
-        self.assertAlmostEqual(rows["shopify_mg"]["change"], (25000 - 30000) / 30000)
+        # Shopify and the MG store are channels of their own (#292 row 86); together 250.00 against 300.00.
+        self.assertEqual((rows["shopify"]["now"] + rows["mg"]["now"], rows["shopify"]["then"] + rows["mg"]["then"]), (25000, 30000))
+        self.assertEqual((rows["shopify"]["then"], rows["mg"]["then"]), (20000, 10000))
         self.assertAlmostEqual(rows["wholesale"]["change"], (20000 - 50000) / 50000)
         self.assertIsNone(rows["jbm"]["change"])  # nothing to compare with: not a 0% or -100%
         # The figures include the Nov wholesale voucher on no item (-3.00); the change uses item lines on both
@@ -674,7 +676,7 @@ class PaceTests(HubCase):
         self.assertIn("The budget is a Manual figure: fake budget typed for the test.", b["how"])
 
     def test_budget_pace_two_groups_and_all_without_every_group(self):
-        b = self.pace_call("budget", supplied=self.fx["supplied_2027"], sel={"asOfMonth": "2027-03", "channels": ["esales", "shopify_mg"]})
+        b = self.pace_call("budget", supplied=self.fx["supplied_2027"], sel={"asOfMonth": "2027-03", "channels": ["esales", "shopify", "mg"]})
         # Actual: item lines 3,400.00 plus the Feb Shopify voucher on no item -10.00 (whole months count it).
         self.assertEqual((b["plan"], b["expectedToDate"], b["actualToDate"], b["gap"]), (1785000, 355000, 339000, -16000))
         self.assertEqual(b["neededPerMonth"], 151143)  # (17,850.00 - 3,390.00) / (291 / 365 x 12)
@@ -683,6 +685,14 @@ class PaceTests(HubCase):
         self.assertEqual(b["state"], "none")
         self.assertEqual(b["text"], "No budget loaded yet for JBM store, Wholesale and other (not split by customer yet).")
         self.assertNotIn("plan", b)
+
+    def test_the_joint_shopify_and_mg_budget_needs_both(self):
+        call = dict(fn="budget", itemDays=self.pace["item_days"], feed=self.pace["feed"], sel={"asOfMonth": "2027-03", "channels": ["shopify"]})
+        b = self.call(supplied=self.fx["supplied_2027"], **call)
+        self.assertEqual((b["state"], b["text"]), ("none", "No budget loaded yet for Shopify."))
+        twice = json.loads(json.dumps(self.fx["supplied_2027"]))
+        twice["budget"]["groups"]["shopify"] = twice["budget"]["groups"]["shopify_mg"]
+        self.assertEqual(self.error(supplied=twice, **call), "supplied_shape")
 
     def test_target_pace_shopee(self):
         t = self.pace_call("target", supplied=self.fx["supplied_2027"], sel={"platform": "Shopee", "asOfMonth": "2027-03"})
@@ -789,7 +799,7 @@ class HowTextTests(HubCase):
             "groups_nov": self.main_call("groups", month="2026-11"),
             "report_oct": self.main_call("report", month="2026-10", opts={"supplied": self.fx["supplied_2026"]}),
             "report_nov": self.main_call("report", month="2026-11"),
-            "budget": self.pace_call("budget", supplied=self.fx["supplied_2027"], sel={"asOfMonth": "2027-03", "channels": ["esales", "shopify_mg"]}),
+            "budget": self.pace_call("budget", supplied=self.fx["supplied_2027"], sel={"asOfMonth": "2027-03", "channels": ["esales", "shopify", "mg"]}),
             "target": target,
             "stock": self.call(fn="stock", itemDays=self.main["item_days"], index=self.fx["index"], sel={"from": "2026-10-01", "to": "2026-10-31", "channels": ["All"]}),
             "plan": self.call(fn="plan", rows=PLAN_ROWS),
@@ -1015,7 +1025,7 @@ class HomeSummaryTests(HubCase):
     def test_running_month_ahead(self):
         # Shopify + MG store: 1-10 Oct 300.00; 1-10 Nov 250.00 + 100.00 more = 350.00, 16.7% ahead.
         d = days_with(self.main["item_days"], [(36, self.SHOPIFY, 3, 1, 10000, 6000)])
-        s = self.summary(d, {"month": "2026-11", "channels": ["shopify_mg"]})
+        s = self.summary(d, {"month": "2026-11", "channels": ["shopify", "mg"]})
         self.assertEqual(s["headline"], "November is 16.7% ahead of October so far.")
         self.assertEqual(s["tone"], "ahead")
         self.assertTrue(s["line"].startswith("S$350.00 net sales from 1 Nov 2026 to 10 Nov 2026, against S$300.00 from 1 Oct 2026 to 10 Oct 2026."))
@@ -1027,7 +1037,7 @@ class HomeSummaryTests(HubCase):
                  (5300, "level", "November is level with October so far.")]          # +1.0%
         for extra, tone, headline in cases:
             d = days_with(self.main["item_days"], [(36, self.SHOPIFY, 3, 1, extra, 0)])
-            s = self.summary(d, {"month": "2026-11", "channels": ["shopify_mg"]})
+            s = self.summary(d, {"month": "2026-11", "channels": ["shopify", "mg"]})
             self.assertEqual((s["tone"], s["headline"]), (tone, headline), extra)
 
     def test_finished_month_compares_with_the_whole_month_before(self):
@@ -1076,7 +1086,7 @@ class HomeSummaryTests(HubCase):
         # The same rows a year-end later: December 2026 and January 2027.
         d = days_with(self.main["item_days"], data_from="2026-12-01", data_to="2027-01-10")
         d["unallocated"] = [[{"2026-10": "2026-12", "2026-11": "2027-01"}[u[0]]] + u[1:] for u in d["unallocated"]]
-        s = self.summary(d, {"month": "2027-01", "channels": ["shopify_mg"]})
+        s = self.summary(d, {"month": "2027-01", "channels": ["shopify", "mg"]})
         self.assertEqual(s["headline"], "January 2027 is 16.7% behind December 2026 so far.")
 
     def test_target_pace_behind_ahead_and_none(self):
@@ -1097,7 +1107,7 @@ class HomeSummaryTests(HubCase):
         groups = self.main_call("parse")["groups"]
         n = 0
         for month in ("2026-10", "2026-11"):
-            for channels in [["All"]] + [[g["key"]] for g in groups] + [["esales", "jbm"], ["shopify_mg", "wholesale"]]:
+            for channels in [["All"]] + [[g["key"]] for g in groups] + [["esales", "jbm"], ["shopify", "wholesale"]]:
                 out = self.main_call("summary", sel={"month": month, "channels": channels})
                 n += check_summary_ties(self, out["summary"], out["tiles"], where=month + " " + ",".join(channels))
                 for text in (out["summary"]["headline"], out["summary"]["line"]):
@@ -1290,10 +1300,10 @@ class OtherChargesRealBuilderTests(unittest.TestCase):
                              {"fn": "groups", "itemDays": self.base_days, "month": "2026-11"}])
         rows = {r["key"]: r["totals"] for r in new["rows"]}
         before = {r["key"]: r["totals"] for r in old["rows"]}
-        shop = rows["shopify_mg"]
+        shop = rows["shopify"]
         self.assertEqual(shop["fees"], 0)
         self.assertEqual(shop["marginAfterFees"], shop["marginBeforeFees"])
-        self.assertEqual((shop["sales"], shop["cost"]), (before["shopify_mg"]["sales"], before["shopify_mg"]["cost"]),
+        self.assertEqual((shop["sales"], shop["cost"]), (before["shopify"]["sales"], before["shopify"]["cost"]),
                          "shipping is not a sale")
         self.assertEqual(rows["esales"], before["esales"], "marketplace figures do not move")
         self.assertEqual(new["total"]["totals"]["fees"], old["total"]["totals"]["fees"])
