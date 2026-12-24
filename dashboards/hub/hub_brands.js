@@ -476,6 +476,12 @@
     return out;
   }
 
+  /* waiting(shared, ui) -> what a view with these figures shows while the weekly file is still on its way, else "". Without it
+   * the view would show AutoCount's figures first and other ones a moment later. */
+  function waiting(sh, ui) {
+    return sh.why === "loading" ? '<p class="empty" role="status">' + ui.esc("Loading the Shopee and Lazada figures. This page opens when they are in.") + "</p>" : "";
+  }
+
   /* html(view, { tab: "items" or "brands", query, brand, sort, dir, open: an item code, order: a place in shared.orders },
    * ui) -> the whole view. The guide stands closed at the top. */
   function html(v, sel, ui) {
@@ -490,6 +496,6 @@
       notes(v, tab).map(function (t) { return '<p class="facts">' + ui.esc(t) + "</p>"; }).join("") + '<div data-ipanel="' + tab + '">' + body + under(v.facts, ui) + "</div>";
   }
 
-  return { ALL: ALL, BOTH: BOTH, NO_BRAND: NO_BRAND, channels: channels, view: view, rows: rows, catalogue: catalogue, itemRows: itemRows, brandNames: brandNames, notes: notes, facts: facts, lines: lines, under: under, snapshot: snapshot, html: html,
+  return { ALL: ALL, BOTH: BOTH, NO_BRAND: NO_BRAND, channels: channels, view: view, rows: rows, catalogue: catalogue, itemRows: itemRows, brandNames: brandNames, notes: notes, facts: facts, lines: lines, waiting: waiting, under: under, snapshot: snapshot, html: html,
     panel: panel, ordersOf: ordersOf, order: order, orderCard: orderCard, findOrders: findOrders };
 });

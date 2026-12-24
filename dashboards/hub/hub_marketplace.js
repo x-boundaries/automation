@@ -207,11 +207,12 @@
   }
 
   /* shared(days, feed, read) -> { on, why, detail, days, orders, first }: days = sales_item_days as read, feed = the margin
-   * feed as read, read = items(). Without SiteGiant's part the nightly file comes back untouched (on: false), so the views
+   * feed as read, read = items(), or nothing while that file is still on its way (why: "loading"). Without SiteGiant's part the nightly file comes back untouched (on: false), so the views
    * show AutoCount's figures and say why; that way can go once every file has the key. With it, its orders give the marketplace rows, on the day of the order. An order of the feed that is not in it counts
    * with AutoCount's sale, fees and cost on the day of its first document, so a credit note stays with its order. */
   function shared(days, feed, read) {
     var off = function (why, detail) { return { on: false, why: why, detail: detail, days: days, orders: [], first: "" }; };
+    if (!read) return off("loading", "");
     if (!read.block) return off(read.why, read.detail);
     try { return replaced(days, feed, read.block); }
     catch (e) { return off("refused", e.code ? e.message : "not in the agreed shape"); }

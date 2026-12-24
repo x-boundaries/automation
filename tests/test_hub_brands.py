@@ -268,7 +268,7 @@ const D = process.argv[1], HM = require(D + '/hub/hub_metrics.js'), HB = require
 const esc = (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => {
   const job = JSON.parse(s), before = JSON.stringify(job.days);
-  const read = job.net ? M.items(job.net, M.parse(job.net)) : { block: null, why: '' }, sh = M.shared(job.days, job.feed, read);
+  const read = job.net === 'loading' ? undefined : job.net ? M.items(job.net, M.parse(job.net)) : { block: null, why: '' }, sh = M.shared(job.days, job.feed, read);
   const model = HM.parseItemDays(sh.days), ts = TS.parseItemDays(sh.days), rows = HB.rows(sh.days, model), cat = HB.catalogue(ts.items, null), day = TS.dayNum, open = new Set(job.all || []);
   const ui = { esc, tbar: (t, r) => '<div class="tbar">' + (t ? '<h3>' + t + '</h3>' : '') + (r || '') + '</div>', moreBtn: (k) => '<button data-more="' + k + '">', moreCls: () => '', shortCls: () => ' rows-short', allBtn: (k, n) => '<button data-showall="' + k + '">Show all ' + n + '</button>', isAll: (k) => open.has(k),
     cls: (v) => (v < 0 ? ' neg' : ''), arrow: (c) => (c == null ? 'no %' : (c * 100).toFixed(1) + '%'), seg: () => '<seg>', guide: () => N.guide(W.GUIDES.itemMargin, 'itemGuide'), time: (t) => t };
@@ -277,6 +277,7 @@ let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => {
   const out = job.calls.map((c) => {
     if (c.fn === 'state') return { why: sh.why, on: sh.on, orders: sh.orders.length, same: sh.days === job.days, untouched: JSON.stringify(job.days) === before };
     if (c.fn === 'rows') return rows.list;
+    if (c.fn === 'waiting') return HB.waiting(sh, ui);
     if (c.fn === 'orders') return sh.orders.map((o, i) => Object.assign({ i }, o, { feed: null, figures: HB.order(rows, sh, i) }));
     if (c.fn === 'card') return HB.orderCard(rows, sh, sh.orders.findIndex((o) => o.number === c.number), ui);
     if (c.fn === 'find') return HB.findOrders(sh, c.sel).map((i) => sh.orders[i].number);
@@ -534,6 +535,42 @@ class SharedRowsRefused(unittest.TestCase):
                 self.assertEqual((state["why"], state["on"], state["same"]), ("refused", False, True))
                 self.assertEqual([i["net"] for i in mg["items"]], [20000])
                 self.assertEqual(top["total"]["sales"], 65000)
+
+    def test_money_without_goods_is_in_the_payout_and_no_goods_makes_up_the_rest(self):
+        month = next(m for m in self.fx.net["sitegiant"]["months"] if (m["platform"], m["month"]) == ("Lazada", "2026-10"))
+        items = sum(self.fx.sums(line)[0] - self.fx.sums(line)[1] for o in month["orders"] for line in o[7])
+        self.assertEqual((month["totals"]["no_goods"], items + month["totals"]["no_goods"]), (7484, month["totals"]["payout"]))
+        self.assertEqual(self.fx.run({"fn": "state"})[0]["why"], "")
+        i = self.fx.net["sitegiant"]["months"].index(month)
+        for what, name, by in (("a payout without the lost parcel", "payout", -7484), ("no goods one cent off", "no_goods", 1)):
+            with self.subTest(what):
+                state = self.broken(lambda b: b["months"][i]["totals"].__setitem__(name, month["totals"][name] + by))[0]
+                self.assertEqual((state["why"], state["on"]), ("refused", False))
+
+    def test_only_an_order_that_is_not_listed_is_counted_from_the_sales_feed(self):
+        calls = [{"fn": "top", "from": "2026-10-01", "to": "2026-10-31", "channels": ["marketplace"]}, {"fn": "view", "month": "2026-10", "channel": "Shopee"},
+                 {"fn": "html", "month": "2026-10", "channel": "Shopee", "sel": {"tab": "items"}}, {"fn": "orders"}]
+        before = self.fx.run(*calls)
+        sold = [["CAP-ONE", "Made-up Cap", 2, 60.0, 20.0, -6.0, -9.0, 0]]
+        self.fx.invoice("Shopee", "CANCELLED", "IV-CANCELLED", "2026-10-10", sold)
+        listed = self.fx.run(*calls)
+        self.assertEqual(listed[0]["total"], before[0]["total"], "AutoCount's invoice of a cancelled order is not a sale")
+        self.assertEqual([(i["code"], i["units"], i["net"], i["fees"]) for i in listed[1]["items"]], [(i["code"], i["units"], i["net"], i["fees"]) for i in before[1]["items"]])
+        self.assertEqual(listed[2], before[2], "and the page stays quiet about it")
+        self.assertEqual([o["number"] for o in listed[3]].count("CANCELLED"), 1)
+        self.fx.invoice("Shopee", "NOT-LISTED", "IV-NOT-LISTED", "2026-10-10", sold)
+        more = self.fx.run(*calls)
+        self.assertEqual((more[0]["total"]["units"] - before[0]["total"]["units"], more[0]["total"]["sales"] - before[0]["total"]["sales"]), (2, 5400), "60.00 less its voucher of 6.00")
+
+    def test_while_the_weekly_file_is_not_in_yet_the_page_says_so(self):
+        """Not "no figures", not "they do not add up", and not AutoCount's figures that change once the file is in."""
+        state, words = self.fx.run({"fn": "state"}, {"fn": "waiting"}, net="loading")
+        self.assertEqual((state["why"], state["on"], state["untouched"]), ("loading", False, True))
+        self.assertIn('role="status"', words)
+        self.assertIn("Loading", words)
+        self.assertNotRegex(words, r"\d|<table")
+        for net in (None, {k: v for k, v in self.fx.net.items() if k != "sitegiant"}):
+            self.assertEqual(self.fx.run({"fn": "waiting"}, net=net)[0], "", "a file that is in, with or without the key, is shown")
 
     def test_a_month_that_is_not_the_version_1_figure(self):
         for by, why in ((5, ""), (6, "refused")):
