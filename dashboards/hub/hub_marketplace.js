@@ -241,7 +241,7 @@
         put("day", day); put("channel", market); put("item", itemAt(l.code, l.description)); put("customer_group", null);
         put("units", l.units - l.back); put("gross", l.price); put("discount", l.discounts + l.returns); put("net_sale", l.net); put("cost", l.cost || 0); put("fees", -feesOf(l) || 0);
         put("returned_units", l.back); put("returned_sales", -l.returns || 0);
-        EXTRA.forEach(function (k, i) { row[days.row_fields.length + i] = k in extra ? extra[k] : FEES.indexOf(k) < 0 ? l[k] : -l[k] || 0; });
+        EXTRA.forEach(function (k, i) { row[days.row_fields.length + i] = k in extra ? extra[k] : FEES.indexOf(k) < 0 || l[k] === null ? l[k] : -l[k] || 0; });
         rows.push(row);
       });
       orders.push(o);
@@ -271,7 +271,7 @@
           d.fees.forEach(function (x) { loose.fees += c(x[1]); });
           d.products.forEach(function (p) {     // [code, description, qty, gross, cost, voucher share, fees, late fees]
             var gross = c(p[3]), share = c(p[5]), credit = p[2] < 0, l = { code: String(p[0]), description: String(p[1] || ""), units: credit ? 0 : p[2], back: credit ? -p[2] : 0, inStock: credit ? -p[2] : 0, price: credit ? 0 : gross, discounts: credit ? 0 : share, returns: credit ? gross + share : 0, net: gross + share };
-            FEES.forEach(function (k) { l[k] = 0; });
+            FEES.forEach(function (k) { l[k] = null; });            // AutoCount has one fee figure: which kind it is, is not known
             l.other = -c(p[6]) || 0;
             l.cost = c(p[4]) === 0 && l.net > 0 ? null : c(p[4]);
             loose.discounts -= share; loose.fees -= c(p[6]);

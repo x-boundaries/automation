@@ -286,7 +286,7 @@ let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => {
     if (c.fn === 'guide') return N.guide(W.GUIDES.itemMargin, 'itemGuide');
     const v = HB.view({ model, rows, shared: sh, catalogue: cat, raw: job.feed, month: c.month, channel: c.channel, compare: true });
     if (c.fn === 'html') return HB.html(v, c.sel || {}, ui);
-    if (c.fn === 'snapshot') return HB.snapshot(v, HB.itemRows(v, {}), 50);
+    if (c.fn === 'snapshot') return HB.snapshot(v, HB.itemRows(v, {}).flatMap((r) => Array(c.times || 1).fill(r)), 60);
     return v;
   });
   process.stdout.write(JSON.stringify(out));
@@ -477,6 +477,10 @@ class OneFigure(unittest.TestCase):
         before = self.fx.run(call)[0]
         self.assertEqual([(i["code"], i["units"], i["net"], i["cost"], i["fees"], i["other"]) for i in before["items"]], [("SOCK-S", 1, 1100, 400, -250, -250)])
         self.assertEqual(before["facts"]["newOrders"], 1)
+        self.assertEqual({k: before["items"][0][k] for k in FEES if k != "other"}, dict.fromkeys(("commission", "payment", "programme", "shipping", "affiliate")), "AutoCount has one fee figure: the kinds are not known, which is not 0")
+        page = self.fx.run({"fn": "html", "month": "2026-11", "channel": "Shopee", "sel": {"tab": "items"}})[0]
+        self.assertNotIn(">Commission<", page, "a kind of fee that nothing here has gets no column")
+        self.assertIn(">Other<", page)
         later = self.fx.file(self.fx.orders + [("Shopee", "NEW-ORDER", "2026-11-03", [["SOCK-S", 1, 0, 0, 1308, -109, 0, 109, 0, 109, 0, 0, 0, 400]])])
         after = self.fx.run(call, net=later)[0]
         self.assertEqual([(i["code"], i["units"], i["net"], i["cost"], i["fees"], i["other"]) for i in after["items"]], [("SOCK-S", 1, 1100, 400, -200, 0)])
@@ -545,6 +549,9 @@ class SharedRowsRefused(unittest.TestCase):
         net = dict(self.fx.net)
         net.pop("sitegiant")
         self.assertEqual(self.fx.run({"fn": "state"}, net=net)[0], {"why": "absent", "on": False, "orders": 0, "same": True, "untouched": True})
+        for channel in ("marketplace", "Shopee", "all"):
+            page = self.fx.run({"fn": "html", "month": "2026-10", "channel": channel, "sel": {"tab": "items"}}, net=net)[0]
+            self.assertIn("SiteGiant's figures per item are not in the weekly file yet.", page, channel + ": the page says whose fees it shows")
         self.assertTrue(self.fx.run({"fn": "state"})[0]["untouched"], "Home, Trend and Buying read the nightly file, which must not change under them")
 
 
@@ -597,6 +604,20 @@ class ItemMarginPages(unittest.TestCase):
             net = self.ALL_COLUMNS.index("Net sale")
             self.assertEqual(sum(num(r[net]) for r in cells[:-1]), num(cells[-1][net]), sel)
 
+    def test_goods_only_brought_back_have_no_price_and_no_discount(self):
+        fx = MadeUp()
+        fx.days["rows"].append([(date(2026, 11, 5) - date(2026, 8, 1)).days, 1, 2, -1, -5000, 500, -4500, -1500, 0, 0, 1, 4500, None])
+        cap = fx.run({"fn": "view", "month": "2026-11", "channel": "shopify"})[0]["items"][0]
+        self.assertEqual((cap["units"], cap["price"], cap["discounts"], cap["returns"], cap["net"]), (-1, 0, 0, -4500, -4500))
+
+    def test_what_claude_reads_stays_within_one_answer(self):
+        """A month holds hundreds of items with a dozen figures each; an answer over 31,000 bytes is refused whole."""
+        few, many = self.fx.run({"fn": "snapshot", "month": "2026-10", "channel": "all"}, {"fn": "snapshot", "month": "2026-10", "channel": "all", "times": 100})
+        self.assertEqual(few["items_listed"], "5 of 5 shown (5 items for this month and channel)")
+        self.assertLess(len(json.dumps(many)), 30000)
+        self.assertGreater(len(many["items"]), 20)
+        self.assertEqual(many["items_listed"], "%d of 500 shown (5 items for this month and channel)" % len(many["items"]))
+
     def test_no_cost_is_no_margin_and_not_zero(self):
         h, top, snap = self.fx.run({"fn": "html", "month": "2026-10", "channel": "Lazada", "sel": {"tab": "items", "query": "warmer"}},
                                    dict(self.OCT, fn="topHtml", channels=["marketplace"], sel={"open": {"g|CAPS": True}}), {"fn": "snapshot", "month": "2026-10", "channel": "Lazada"})
@@ -638,7 +659,7 @@ class ItemMarginPages(unittest.TestCase):
             got = [re.search(r'<table[^>]*data-tkey="%s".*?</table>' % key, h) for h in (a, b)]
             self.assertTrue(all(got), key)
             self.assertEqual(got[0].group(0), got[1].group(0))
-        self.assertEqual(len(re.findall(r'<tr class="ord[^>]*>', a)) - len(re.findall(r'<tr class="ord older', a)), 10, "the latest ten first")
+        self.assertEqual(len(re.findall(r'<tr class="ord"', a)), 10, "the latest ten first")
         order = b.index('class="prod"'), b.index("itemSteps"), b.index('class="sku"'), b.index("itemOrders")
         self.assertEqual(list(order), sorted(order), "its steps, its sizes, its orders")
 
