@@ -175,7 +175,7 @@ class NightTestCase(unittest.TestCase):
         parts += [(item, n) for item, (n, reason, told) in on_list((files or [own])[-1]).items()
                   if reason != "not_consignment" or told]
         still = on_pc | {code for code, m in self.items.items() if m["ItemGroup"] == "CSGN"}  # In AutoCount now.
-        counted = {item for item, _units in parts} | still
+        counted = {item for item, n in parts if n} | still
         untold = {}
         for payload in [own] + files:
             for item, (n, reason, _told) in on_list(payload).items():
@@ -988,6 +988,21 @@ class StatusChangeTests(NightTestCase):
         self.ok(self.night(date(2027, 1, 10)))
         self.ok(self.night(FEB_1))
         self.assertIsNone(self.one(self.file("consignment", "2027-01"), "FAKE-1", "to_fix")["reported_vendor"])
+
+    def test_the_data_guides_way_does_not_take_a_row_with_0_units_as_counted(self):
+        # Only a stock adjustment in December, so December's file has a row with 0 units. The item leaves, and 3 units
+        # for December are keyed late: January's file lists them once, with no vendor.
+        self.book.pc("Vendor A", ["FAKE-1"])
+        self.book.move("FAKE-1", "2026-12-05", "SA", -2)
+        self.ok(self.night(JAN_1))
+        self.assertEqual(self.full_figure("2026-12", []), 0)
+        self.leave()
+        self.book.move("FAKE-1", "2026-12-28", "OS", -3)
+        later = []
+        for month in (2, 3):
+            self.ok(self.night(date(2027, month, 1)))
+            later.append("2027-%02d" % (month - 1))
+            self.assertEqual(self.full_figure("2026-12", later), 3)
 
     def test_the_data_guides_way_counts_an_item_that_was_on_the_list_and_left_later(self):
         # FAKE-NOPC: 4 units on December's list for another reason, 1 more keyed while it is still there, 2 more
