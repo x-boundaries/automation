@@ -192,6 +192,8 @@ ALERT_CODES = [
      "[ Weekly Sales ] Email Not Sent"),
     ("AC2-STOCK", "ERROR", "stock_issues_monthly_held:stale_data:manifest", "stock_issues_monthly_held:stale_data:manifest",
      "[ Monthly Stock Issues ] Email Not Sent"),
+    ("AC2-STOCK", "ERROR", "restock_weekly_held:unreadable:list", "restock_weekly_held:unreadable:list",
+     "[ Weekly Restock ] Email Not Sent"),
     ("AC2-SALES", "ERROR", "sales_monthly_held:tie_out", "sales_monthly_held:tie_out", "[ Monthly Sales ] Email Not Sent"),
     ("SIMBA-INV", "WARN", "needs_review_abc", "needs_review", "[ SIMBA Bills ] A Bill Needs a Check"),
     ("SIMBA-INV", "ERROR", "run_stopped_read_mail", "run_stopped", "[ SIMBA Bills ] Run Stopped"),
@@ -263,6 +265,8 @@ NOTICES = [
      "[ Monthly Sales ] All Channels Dec 2026: S$12,341 Net Sales, +8.1%"),
     ("STOCK_ISSUES_MONTHLY", "Dec 2026: 123 units in 45 documents",
      "[ Monthly Stock Issues ] Dec 2026: 123 Units in 45 Documents"),
+    ("RESTOCK_WEEKLY", "28 Dec 2026: 45 to order now, 18 soon", "[ Weekly Restock ] 28 Dec 2026: 45 to Order Now, 18 Soon"),
+    ("RESTOCK_WEEKLY", "28 Dec 2026: nothing is low", "[ Weekly Restock ] 28 Dec 2026: Nothing Is Low"),
 ]
 
 # (short, subject) of an intake trial copy (kind INTAKE_TRIAL), which is always a test email.

@@ -21,7 +21,7 @@ Built, not live yet: it goes live with the [live steps](#live-steps) below. Unti
 One block of code, `subject`, in `n8n-workflows/shared/xb_email_render.js`. It holds the only name list and all the wording. `python n8n-workflows/scripts/generate_email_render.py` copies it into the two workflows that send email:
 
 - `XB Ops Alert Email`: alerts, the daily member summary, the daily health check, the heartbeat.
-- `XB Accounts Notice Email`: accounts, AP approval, consignment and sales notices.
+- `XB Accounts Notice Email`: accounts, AP approval, consignment, sales and stock notices.
 
 The workflows that call them send the same titles and codes as before. Folding repeats, the flood limit, duplicate checks and the email logs use the system and key, never the subject.
 
@@ -57,6 +57,7 @@ Some runbooks still quote the older style. Read them with this table.
 | `[XB accounts TEST] Intake trial copy ...` | `[ SIMBA Bills Test ] ...`, `[ Town Council Notices Test ] ...` or `[ Consignment Check Test ] ...` |
 | `[XB sales] Weekly sales ...`, `Monthly sales ...` | `[ Weekly Sales ] ...`, `[ Monthly Sales ] ...` |
 | (new) the monthly stock issue email, and its alert | `[ Monthly Stock Issues ] ...`, `[ Monthly Stock Issues ] Email Not Sent` |
+| (new) the weekly restock email, and its alert | `[ Weekly Restock ] ...`, `[ Weekly Restock ] Email Not Sent` |
 
 Not changed: the member welcome email, and the EnergyGrid downloader's own bill emails (planned for its next release).
 
