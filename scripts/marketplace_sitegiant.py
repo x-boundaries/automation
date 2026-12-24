@@ -11,8 +11,11 @@ Files it reads, as downloaded (a workbook, or the zip SiteGiant puts it in):
 - Marketplace Order Return Management: one row per returned item. It is needed because the Shopee report
   does not show a refund that was taken back after the payout.
 
-A return has one of three answers: the sale is given back, the sale stands, or it is undecided. An undecided
-return is passed on as such, so that nobody guesses.
+A person can add one small file (`read_coins`): the Shopee coins of the few orders that need them, because no
+export has them.
+
+A return has one of four answers: the sale is given back, the sale stands, it is undecided, or it is closed,
+which proves nothing on Shopee. The last two are passed on as such, so that nobody guesses.
 
 Net sale is product price less seller discounts and refunds, plus what the platform pays towards a discount.
 Fees, affiliate commission and shipping are not in it. All amounts here are cents with GST included.
@@ -21,11 +24,15 @@ A column, return status or channel this module does not know stops the read, and
 unexpected sign or in a column that never held money: a person must find out what it is first.
 """
 
+import csv
+import re
 from abc import ABC, abstractmethod
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date
 from fractions import Fraction
+from functools import partial
+from pathlib import Path
 
 import marketplace_statements as ms
 
@@ -58,6 +65,13 @@ class SiteGiantOrder:
     undecided: Counter = field(default_factory=Counter)  # units of returns that can still go either way
     returns: int = 0  # how many returns those two are
     refused: bool = False  # the list also has a return that was closed, cancelled or rejected
+    closed: bool = False  # Shopee only: one of those was closed. Shopee may have taken money back for it all the same
+    listed: bool = False  # the list has any return of this order, whatever its status
+    buyer_refund: int = 0  # Shopee only: what the buyer got back for the returns that were given back
+    platform_voucher: int = 0  # Shopee only: Shopee's own voucher. The buyer paid that much less, and we did not
+    coins: int = None  # Shopee only: the same for Shopee coins; None when nobody has looked them up
+    last_entry: date = None  # Lazada only: the day of its newest entry for this order
+    exported: date = field(default=None, compare=False)  # the day of the report it is from, which shows nothing later. None: not known
     # Lazada takes a return back in steps, so its report can hold a part of the sale for a while after the return.
     returned_whole: bool = False  # the whole order came back, even when some of the sale is still there
     return_started: bool = False  # small amounts are taken back, the item price is not
@@ -88,6 +102,7 @@ class SalesData:
     newest_returns: dict = field(default_factory=dict)  # platform -> the day of its newest return on the list, whatever its status
     repeated: frozenset = frozenset()  # keys of orders that are twice in one payment file; they count once
     accepted: dict = field(default_factory=dict)  # the same key -> how many of its returns were given back, for every order on the list
+    newest_entry: date = None  # the day of the newest entry of any Lazada order: how far Lazada's report goes
 
 
 class SalesSource(ABC):
@@ -105,12 +120,14 @@ _INFO = "not money we use"
 _NEVER = "never held money yet"  # an amount here changes the payout in a way nobody has seen
 _FEE, _AFFILIATE, _SHIPPING_IN, _SHIPPING_OUT, _RETURN_SHIPPING = "fee", "affiliate", "shipping in", "shipping out", "return shipping"
 _REFUND, _REBATE, _VOUCHER, _ADJUSTMENT, _PAYOUT = "refund", "rebate", "voucher", "adjustment", "payout"
+_PLATFORM_VOUCHER = "platform voucher"
 _MINUS = (_REFUND, _SHIPPING_OUT)  # these are shown as minus amounts
 _ANY_SIGN = (_ADJUSTMENT, _PAYOUT)
 
 _SHOPEE_ORDER, _LAZADA_ORDER, _DAY, _SHOPEE_STATUS, _LAZADA_STATUS = (
     "Shopee Order No", "Lazada Order No", "Order Date", "SiteGiant Order Status", "Sitegiant Order Status")
 _BUYER_SHIPPING = "Customer Paid Shipping (SGD)"
+_ENTRY_DAYS = "Transaction Date"  # every day on which Lazada booked something for the order: "12 Nov 2026, 13 Dec 2026"
 HANDLING_FEE = -447  # Shopee's fee for checking a returned parcel: the only adjustment anyone has explained
 SHOPEE_COLUMNS = {
     "Order ID": _INFO, _SHOPEE_ORDER: _INFO, _DAY: _INFO, _SHOPEE_STATUS: _INFO, "Shopee Order Status": _INFO,
@@ -128,7 +145,7 @@ SHOPEE_COLUMNS = {
     "Seller Return Refund (SGD)": _REFUND,
     "Reverse Shipping Fee (SGD)": _RETURN_SHIPPING,
     "Reverse Shipping Fee SST (SGD)": _NEVER,
-    "Shopee Voucher (SGD)": _INFO, "Voucher From Seller (SGD)": _VOUCHER, "Seller Voucher Code": _INFO,
+    "Shopee Voucher (SGD)": _PLATFORM_VOUCHER, "Voucher From Seller (SGD)": _VOUCHER, "Seller Voucher Code": _INFO,
     "Vouchers & Rebates (SGD)": _REBATE,
     "Shipping Seller Proctection Fee (SGD)": _NEVER,  # spelled like this in the export
     "AMS Commission Fee (SGD)": _AFFILIATE,
@@ -140,7 +157,7 @@ SHOPEE_COLUMNS = {
 
 LAZADA_TEXT_COLUMNS = (
     "Order ID", _LAZADA_ORDER, _DAY, _LAZADA_STATUS, "Lazada Order Status", "Courier Company", "Tracking No",
-    "Total Order Weight (KG)", "Transaction Date",
+    "Total Order Weight (KG)", _ENTRY_DAYS,
 )
 # Every other Lazada column is a fee name of Lazada's own statement, so ms.LAZADA_FEES says what it is.
 # These are the ones finance counts as net sale.
@@ -160,21 +177,24 @@ LAZADA_SHARE = {
     "Seller Virtual Credit-LazCoins Discount Rebate": ms.REBATE_REVERSAL,
 }
 
-_CHANNEL, _RETURN_ORDER, _RETURN_STATUS, _RETURN_ITEM, _RETURN_UNITS, _RETURN_DAY = (
-    "Channel", "COID", "Return Order Status", "iSKU", "Returned Quantity", "Create Time")
+_CHANNEL, _RETURN_ORDER, _RETURN_STATUS, _RETURN_ITEM, _RETURN_UNITS, _RETURN_DAY, _RETURN_REFUND = (
+    "Channel", "COID", "Return Order Status", "iSKU", "Returned Quantity", "Create Time", "Total Refund Amount")
 RETURN_COLUMNS = (
-    "No.", "Return SN", "Order ID", _RETURN_ORDER, _CHANNEL, "Return Tracking No", "Total Refund Amount", _DAY, _RETURN_DAY,
+    "No.", "Return SN", "Order ID", _RETURN_ORDER, _CHANNEL, "Return Tracking No", _RETURN_REFUND, _DAY, _RETURN_DAY,
     "Due Time", "Received", "Draft", "Restored", "Date Restored", "Parcel Received Date", "Remark", "Return Reason",
     "Return Reason Description", _RETURN_STATUS, "Product Name", _RETURN_ITEM, "SKU", "Parent SKU", "Variant SKU",
     _RETURN_UNITS, "Restored Quantity",
 )
+COINS_COLUMNS = (_SHOPEE_ORDER, "Platform Coins (SGD)")  # of the file a person fills in; SiteGiant's order page has them
+
 GIVEN_BACK, STANDS, UNDECIDED = "given back", "the sale stands", "undecided"
+CLOSED = "closed"  # no proof that the sale stands: Shopee took money back for one, and only its own files show that
 # Each platform has its own words. A word is only known for the platform where its orders were looked at.
 RETURN_STATUSES = {
     (SHOPEE, "ACCEPTED"): GIVEN_BACK,
     (SHOPEE, "PROCESSING"): UNDECIDED,
     (SHOPEE, "CANCELLED"): STANDS,
-    (SHOPEE, "CLOSED"): STANDS,
+    (SHOPEE, "CLOSED"): CLOSED,
     (LAZADA, "REFUND_SUCCESS"): GIVEN_BACK,
     (LAZADA, "REFUND_PENDING"): GIVEN_BACK,
     (LAZADA, "BUYER_RETURN_ITEM"): UNDECIDED,  # the buyer is sending it back; the refund comes later
@@ -191,15 +211,17 @@ RETURN_STATUSES = {
 class SiteGiantFiles(SalesSource):
     """The two payment reports and the return list, as a person exports them from SiteGiant."""
 
-    def __init__(self, payment_paths, return_paths):
-        self._payment_paths, self._return_paths = payment_paths, return_paths
+    def __init__(self, payment_paths, return_paths, coins=None):
+        """`coins`: {Shopee order number: the coins the buyer used, in cents}, for the orders where they are known."""
+        self._payment_paths, self._return_paths, self._coins = payment_paths, return_paths, coins or {}
 
     def read(self):
         returns, newest = self._read_returns()
         orders, repeated = {}, set()
         for path in self._payment_paths:
             in_file = set()
-            for name, rows in ms.export_tables(path):
+            for name, workbook, rows in ms.export_tables(path):
+                exported = ms.export_day(workbook, name)
                 for order in self._read_payments(name, rows, returns):
                     key = (order.platform, order.number)
                     twice = key in in_file
@@ -210,18 +232,19 @@ class SiteGiantFiles(SalesSource):
                         if twice:
                             raise ms.StatementError(f"{name}: order ..{order.number[-4:]} is there twice with different amounts; find out which is right")
                         raise ms.StatementError(f"{name}: an order is in two files with different amounts; keep only the newest export")
-        accepted = {key: len({number for number, _, _ in lines}) for key, lines in returns[GIVEN_BACK].items()}
-        return SalesData(orders, newest, frozenset(repeated), accepted)
+                    orders[key] = replace(order, exported=max(exported, orders[key].exported or exported))
+        accepted = {key: len({number for number, *_ in lines}) for key, lines in returns[GIVEN_BACK].items()}
+        entries = [order.last_entry for order in orders.values() if order.last_entry]
+        return SalesData(orders, newest, frozenset(repeated), accepted, max(entries, default=None))
 
-    @staticmethod
-    def _read_payments(name, rows, returns):
+    def _read_payments(self, name, rows, returns):
         header = None
         for n, cells in enumerate(rows, 1):
             if header is None:
                 header = _header(cells, name)
                 if _SHOPEE_ORDER in header:
                     _check_columns(header, SHOPEE_COLUMNS, (), name)
-                    build = _shopee_order
+                    build = partial(_shopee_order, coins=self._coins)
                 elif _LAZADA_ORDER in header:
                     _check_columns(header, (*LAZADA_TEXT_COLUMNS, ms.ITEM_SOLD), ms.LAZADA_FEES, name)
                     build = _lazada_order
@@ -234,9 +257,10 @@ class SiteGiantFiles(SalesSource):
 
     def _read_returns(self):
         """Returned units per answer and order, and the day of each platform's newest return. A return in two files counts once."""
-        lines = {}  # (platform, order, return number, item, how often seen in this file) -> (answer, units, day)
+        refunds = {}  # (platform, order, return number) -> what the buyer got back for all of it, repeated on each of its rows
+        lines = {}  # (platform, order, return number, item, how often seen in this file) -> (answer, units, day, refund)
         for path in self._return_paths:
-            for name, rows in ms.export_tables(path):
+            for name, _, rows in ms.export_tables(path):
                 header, seen = None, Counter()
                 for n, cells in enumerate(rows, 1):
                     if header is None:
@@ -246,17 +270,47 @@ class SiteGiantFiles(SalesSource):
                         row = _Row(cells, header, f"{name} row {n}")
                         key = (row.channel(), row.number(_RETURN_ORDER), row.needed("Return SN"), row.needed(_RETURN_ITEM))
                         seen[key] += 1
-                        line = (row.answer(), row.units(), row.day(_RETURN_DAY))
+                        answer = row.answer()
+                        refund = row.refund() if (key[0], answer) == (SHOPEE, GIVEN_BACK) else 0
+                        line = (answer, row.units(), row.day(_RETURN_DAY), refund)
                         if lines.setdefault((*key, seen[key]), line) != line:
-                            raise ms.StatementError(f"{row.where}: a return is in two files with a different status; keep only the newest list")
+                            raise ms.StatementError(f"{row.where}: a return is in two files with a different status or refund; keep only the newest list")
+                        if (key[0], answer) == (SHOPEE, GIVEN_BACK) and refunds.setdefault(key[:3], refund) != refund:
+                            raise ms.StatementError(f"{row.where}: a return has two different refunds; find out which is right")
                 if header is None:
                     raise ms.StatementError(f"{name}: the file is empty")
-        returns = {GIVEN_BACK: {}, STANDS: {}, UNDECIDED: {}}  # one rejected return says nothing about the next one
+        returns = {GIVEN_BACK: {}, STANDS: {}, UNDECIDED: {}, CLOSED: {}}  # one rejected return says nothing about the next one
         newest = {}
-        for (platform, number, return_number, item, _), (answer, units, day) in lines.items():
-            returns[answer].setdefault((platform, number), []).append((return_number, item, units))
+        for (platform, number, return_number, item, _), (answer, units, day, refund) in lines.items():
+            returns[answer].setdefault((platform, number), []).append((return_number, item, units, refund))
             newest[platform] = max(day, newest.get(platform, day))
         return returns, newest
+
+
+def read_coins(path):
+    """{Shopee order number: cents} from the small file a person fills in. An order that is not in it is not known, never 0."""
+    name, coins = Path(path).name, {}
+    try:
+        with open(path, encoding="utf-8-sig", newline="") as handle:
+            rows = list(csv.reader(handle))
+    except (OSError, UnicodeDecodeError, csv.Error):
+        raise ms.StatementError(f"{name}: not a readable CSV file") from None
+    if not rows or [cell.strip() for cell in rows[0]] != list(COINS_COLUMNS):
+        raise ms.StatementError(f"{name}: the first line must be {','.join(COINS_COLUMNS)}")
+    for n, row in enumerate(rows[1:], 2):
+        cells, where = [cell.strip() for cell in row], f"{name} row {n}"
+        if not any(cells):
+            continue
+        if len(cells) != len(COINS_COLUMNS):
+            raise ms.StatementError(f"{where}: not an order number and an amount")
+        number, cents = cells[0], ms.to_cents(cells[1], where)
+        if not number:
+            raise ms.StatementError(f"{where}: no order number")
+        if cents < 0:
+            raise ms.StatementError(f"{where}: write the coins without a minus")
+        if coins.setdefault(number, cents) != cents:
+            raise ms.StatementError(f"{where}: order ..{number[-4:]} is there twice with different coins")
+    return coins
 
 
 class _Row:
@@ -286,6 +340,18 @@ class _Row:
 
     def cents(self, column):
         return ms.to_cents(self.text(column), f"{self.where}, {column}")
+
+    def refund(self):
+        """What the buyer got back, written as SGD 1,075.00."""
+        text = self.text(_RETURN_REFUND)
+        if not re.fullmatch(r"SGD (\d+|\d{1,3}(,\d{3})+)\.\d\d", text):
+            raise ms.StatementError(f"{self.where}: {_RETURN_REFUND} {text!r} is not an amount in SGD")
+        return ms.to_cents(text[4:].replace(",", ""), f"{self.where}, {_RETURN_REFUND}")
+
+    def newest_day(self, column):
+        """The newest of several days in one cell, or None when it is empty."""
+        days = [text.strip() for text in self.text(column).split(",") if text.strip()]
+        return max((ms.to_day(day, f"{self.where}, {column}") for day in days), default=None)
 
     def channel(self):
         text = self.text(_CHANNEL)
@@ -326,17 +392,19 @@ def _check_columns(header, needed, allowed, name):
 
 def _units(returns, key):
     """The returned units of one order, by return where the money went back, and in how many returns."""
-    given_back, undecided, numbers = {}, Counter(), set()
-    for number, item, n in returns[GIVEN_BACK].get(key, ()):
+    given_back, undecided, numbers, refunds = {}, Counter(), set(), {}
+    for number, item, n, refund in returns[GIVEN_BACK].get(key, ()):
         given_back.setdefault(number, Counter())[item] += n
-    for number, item, n in returns[UNDECIDED].get(key, ()):
+        refunds[number] = refund
+    for number, item, n, _ in returns[UNDECIDED].get(key, ()):
         undecided[item] += n
         numbers.add(number)
     return {"given_back": tuple(given_back.values()), "undecided": undecided, "returns": len(numbers | set(given_back)),
-            "refused": key in returns[STANDS]}
+            "refused": key in returns[STANDS] or key in returns[CLOSED], "closed": key in returns[CLOSED],
+            "listed": any(key in lines for lines in returns.values()), "buyer_refund": sum(refunds.values())}
 
 
-def _shopee_order(row, returns):
+def _shopee_order(row, returns, coins):
     """Shopee's report has no net sale column. The payout has everything in it, so take the rest out again."""
     sums = Counter()
     for column, kind in SHOPEE_COLUMNS.items():
@@ -357,7 +425,7 @@ def _shopee_order(row, returns):
     return SiteGiantOrder(
         SHOPEE, number, row.day(_DAY), row.needed(_SHOPEE_STATUS), net, -sums[_REFUND], sums[_REBATE], fees, affiliate, shipping, other,
         unknown_charge=0 if sums[_ADJUSTMENT] == HANDLING_FEE else other, voucher=sums[_VOUCHER], unpaid_shipping=unpaid,
-        **_units(returns, (SHOPEE, number)))
+        platform_voucher=sums[_PLATFORM_VOUCHER], coins=coins.get(number), **_units(returns, (SHOPEE, number)))
 
 
 def _lazada_order(row, returns):
@@ -378,5 +446,5 @@ def _lazada_order(row, returns):
         LAZADA, number, row.day(_DAY), status, net, -back, rebate,
         net - affiliate - shipping - other - sum(amounts.values()), affiliate, shipping, other,
         items_back=-sold_back, discounts=sold - total(lambda fee: fee in LAZADA_SALE), share_left=sum(left.values()), rebate_left=left[ms.REBATE_REVERSAL], **_units(returns, (LAZADA, number)),
-        returned_whole=status.casefold() == "returned" or bool(sold) and sold == -sold_back,
+        last_entry=row.newest_day(_ENTRY_DAYS), returned_whole=status.casefold() == "returned" or bool(sold) and sold == -sold_back,
         return_started=not sold_back and any(cents for fee, cents in amounts.items() if fee.startswith(("Reversal", "Reverse -"))))

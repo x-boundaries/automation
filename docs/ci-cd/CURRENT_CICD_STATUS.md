@@ -9,6 +9,7 @@ runs only when a listed path changes. Main only requires the `personal-data`,
 | Workflow | Runs on | What it checks |
 |---|---|---|
 | `ap-approvals-tests.yml` | Pull request (paths), manual | AP approvals n8n Code-node contracts and export validation |
+| `bill-reader-tests.yml` | Pull request (paths), manual | Bill reader n8n workflow walked offline, shared code check and export validation |
 | `autocount-ap-poster-tests.yml` | Pull request (paths), manual | AP poster engine with a fake book (Linux); Windows bridge tests and task installer dry runs |
 | `autocount-item-probe-tests.yml` | Pull request (paths), manual | AutoCount item probe engine with a fake test book (Linux); its bridge against stand-in DLLs (Windows) |
 | `consignment-invoice-check-tests.yml` | Pull request (paths), manual | Consignment invoice check n8n Code-node contracts and export validation |
