@@ -1967,6 +1967,7 @@ class KeptShareTest(ConfirmedCase):
     KEPT = "Lazada never took back its share of a refund: it stays in net sales"
     LAST = "13 Dec 2026"  # the order's last entry in Lazada's report
     TAKEN = "Reverse - Seller Virtual Credit - Co-fund Voucher"
+    NEWEST = "Lazada's reports do not reach the day its share is final: give its newest payment report too"
 
     def sold(self, back=-5450, **amounts):
         row = self.lazada_row(self.LAZADA, price=10900, back=back, **{"voucher": -2180, "voucher_back": 1090, "cofund": 1090, **amounts})
@@ -1986,7 +1987,7 @@ class KeptShareTest(ConfirmedCase):
     def test_the_share_is_final_after_more_than_35_days_without_an_entry(self):
         self.sold()
         for day, mark, not_final in (
-                ("17 Jan 2027", ("Provisional", self.SHARE), {self.SHARE: ("still in", 1, "5.00")}), ("18 Jan 2027", ("Confirmed", ""), {})):
+                ("17 Jan 2027", ("Provisional", f"{self.SHARE}; {self.NEWEST}"), {self.SHARE: ("still in", 1, "5.00")}), ("18 Jan 2027", ("Confirmed", ""), {})):
             with self.subTest(day):
                 self.report_goes_to(day)
                 self.run_sales(day)
@@ -1999,7 +2000,55 @@ class KeptShareTest(ConfirmedCase):
         """AutoCount was read on 31 January, but the report is older: its last entry of any order is of 13 December."""
         self.sold()
         self.run_sales()
+        self.assertEqual(self.mark(self.LAZADA), ("Provisional", f"{self.SHARE}; {self.NEWEST}"))
+        self.assertIn(f"1 order still open: {self.NEWEST}", self.stdout)
+
+    def test_the_share_of_a_whole_return_says_too_that_it_waits_for_the_newest_report(self):
+        self.sold(back=-10900, voucher_back=2180)
+        self.came_back(self.LAZADA, "SKU-A", platform="Lazada")
+        self.run_sales("share only")
+        self.assertEqual(self.mark(self.LAZADA), ("Provisional", f"{HalfShownReturnTest.LEFT_OUT}; {self.NEWEST}"))
+        self.payments["Lazada"][0]["Reversal Promotional Charges Vouchers"] = "27.25"  # more is left than the share: no report settles that
+        self.run_sales("more left")
+        self.assertEqual(self.mark(self.LAZADA), ("Provisional", HalfShownReturnTest.LEFT_OUT))
+
+    def february(self, out, previous):
+        """The run for February. It reads December to February."""
+        self.months, self.payments = ["2026-12", "2027-01", "2027-02"], {"Shopee": [], "Lazada": []}
+        self.sales = [r for r in self.sales if not r[4].endswith("NEWEST")]
+        self.read_on, self.month_end = "2027-03-31", "28"
+        self.invoice("Shopee", "2703FAKENEWEST", "IV-K", "2027-03-05", [("SKU-Z", 1, 1090)])
+        self.list_goes_to("2027-03-30")
+        self.export_number += 1
+        self.run_sales(out, previous=previous)
+
+    def test_an_open_order_of_a_month_not_read_again_is_told_until_it_is_settled(self):
+        """The last entry is of 10 January, so the share is final from 15 February: after the last run that reads November."""
+        told = "CHECK: 1 Lazada order of 2026-11 is still open, but this run does not read that month. Run 2026-11 again"
+        self.sold()["Transaction Date"] = "12 Nov 2026, 10 Jan 2027"
+        self.run_sales("january")
         self.assertEqual(self.mark(self.LAZADA), ("Provisional", self.SHARE))
+        self.assertNotIn("does not read that month", self.stdout)
+        november = self.payments
+        self.february("february", "january")
+        self.assertIn(f"{told}\n         1 order waits for: {self.SHARE}\n", self.stdout)
+        self.assertNotIn("Shopee order of 2026-11", self.stdout)
+        self.assertNotIn(self.LAZADA, self.stdout)
+        # November again with new exports of its own months: nothing in them is newer than January.
+        later, self.payments = self.payments, november
+        self.export_number += 1
+        self.run_sales("own files", previous="february", month="2026-11", fill=False)
+        self.assertEqual(self.mark(self.LAZADA), ("Provisional", f"{self.SHARE}; {self.NEWEST}"))
+        self.assertNotIn("does not read that month", self.stdout)  # the later months are not older ones
+        # With the newest Lazada report too.
+        later["Lazada"][-1]["Transaction Date"] = "28 Mar 2027"
+        self.extra = [self.export("newest", self.headers["Lazada"], later["Lazada"])]
+        self.export_number += 1
+        self.run_sales("newest too", previous="own files", month="2026-11", fill=False)
+        self.assertEqual((self.mark(self.LAZADA), self.lines(channel="Lazada")[0][2]), (("Confirmed", ""), "Confirmed"))
+        self.extra, self.payments = [], later
+        self.run_sales("last", previous="newest too", month="2027-02", fill=False)
+        self.assertNotIn("does not read that month", self.stdout)
 
     def test_an_entry_after_the_day_autocount_was_read_does_not_help(self):
         self.sold()["Transaction Date"] = "28 Dec 2026"  # 34 days before 31 January
@@ -2092,7 +2141,7 @@ class OldReportTest(ConfirmedCase):
         KeptShareTest.sold(self)
         row = self.payments["Lazada"][-1]
         KeptShareTest.report_goes_to(self, "28 Jan 2027")
-        for made, mark in (("2026-12-15", ("Provisional", f"{self.SHARE}; {self.OLD}")), ("2027-01-17", ("Provisional", self.SHARE)),
+        for made, mark in (("2026-12-15", ("Provisional", f"{self.SHARE}; {self.OLD}")), ("2027-01-17", ("Provisional", f"{self.SHARE}; {self.OLD}")),
                            ("2027-01-18", ("Confirmed", ""))):
             with self.subTest(made=made):
                 self.settle("Lazada", row, made, mark)
