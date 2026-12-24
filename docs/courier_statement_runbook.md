@@ -2,7 +2,7 @@
 
 The courier statement downloader (`courier-statement-downloader/`) files the courier's monthly statement (a PDF summary and an Excel breakdown) in a staging folder on the server PC. It reuses a sign-in the owner made by hand: the bot never signs in and never answers a human check. How it works, its guard and its result codes are in the [package README](../courier-statement-downloader/README.md).
 
-**Status:** the daily task has run since 17 Dec 2026 and only keeps the sign-in fresh (`session.keep_alive_only: true`). Steps P0 to L4 are done; L5 (alert email), L6 (daily download) and L7 are not. Every live step needs the owner's OK through the Controller at the time, and every step where the bot opens the portal gets an external-operation preflight first. Merging changes nothing live.
+**Status (24 Dec 2026):** the daily task (09:30 SGT, since 17 Dec 2026) only keeps the sign-in fresh (`session.keep_alive_only: true`); it downloads nothing. Steps P0 to L5 are done: the November 2026 statement was filed by the supervised test (L4), and the sign-in alert email is on since 24 Dec 2026 (L5). The runs of 23 and 24 Dec stopped with `LL_GUARD_BLOCKED` on a new token request of the portal's page, so step L3b moved the task to a version that refuses the request without ending the run; its first run is 25 Dec 2026, 09:30. **Not live yet:** L6 (daily download), L6a (copy to the shared drive) and L7. Every live step needs the owner's OK through the Controller at the time, and every step where the bot opens the portal gets an external-operation preflight first. Merging changes nothing live.
 
 ## For the owner
 
