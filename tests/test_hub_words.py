@@ -59,6 +59,18 @@ class Words(unittest.TestCase):
         missing = [p for p, m in zip(pairs, self.meanings(pairs)) if not m and p[1] not in ("Style", "Size")]
         self.assertEqual(missing, [])
 
+    def test_the_order_columns_give_the_rule_the_page_follows(self):
+        # The private page draws these two tables, so their titles are named here (PR 678 review, M1).
+        size = ["Suggestion: split", "Base season, full", "Suggestion: target demand", "Stock now", "Open PO", "Suggestion: order"]
+        style = ["Sold in base (actual)", "Base, full season", "Items", "Stock-out corrected", "Suggestion: order"]
+        got = dict(zip([("bForecast", c) for c in size] + [("bStyles", c) for c in style], self.meanings([["bForecast", c] for c in size] + [["bStyles", c] for c in style])))
+        self.assertEqual([k for k, m in got.items() if not m], [])
+        for c in ("Stock now", "Open PO"):
+            self.assertIn("off the order of its own style, colour and size only", got["bForecast", c])
+        self.assertIn("each colour of each style still needs after its own stock and open orders, added up", got["bForecast", "Suggestion: order"])
+        self.assertIn("Every style is shared over its sizes by its own past sales", got["bForecast", "Suggestion: split"])
+        self.assertIn("colours of this style still need", got["bStyles", "Suggestion: order"])
+
     def test_the_compared_days_and_channels_get_their_own_words(self):
         got = self.meanings([["brandsAll", "1 to 10 Oct 2026"], ["brandsAll", "Oct 2026"], ["brandsByChannel", "MG store"], ["brandsAll", "ZZ unknown"]])
         self.assertTrue(got[0].startswith("Sales of the same days one month earlier."))

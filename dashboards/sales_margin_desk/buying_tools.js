@@ -908,10 +908,11 @@
         (noBrand ? " " + noBrand.toLocaleString("en-SG") + (noBrand === 1 ? " unit is" : " units are") + " for items with no brand in the item list, so no brand shows them." : "") };
   }
   /* What one order line is worked out for: one colour of one style. Brand, gender and category are part of the key, so
-   * every pick on the page takes whole units. An item with no style code is a unit of its own. */
+   * every pick on the page takes whole units. An item with no style code is a unit of its own. The items of a colour that
+   * have no size are a unit apart from those that have one: no one can tell which size their stock would cover. */
   function unitKeys(code, a) {
     var style = [a ? a.brand : "", a ? a.gender : "", a ? a.category : "", a && a.styleCode ? a.styleCode : "item " + code].map(codeKey).join("\u0001");
-    return { style: style, unit: style + "\u0001" + codeKey(a ? a.colour : "") };
+    return { style: style, unit: style + "\u0001" + codeKey(a ? a.colour : "") + (a && a.size ? "" : "\u0001" + NO_SIZE) };
   }
   // The size row of an order: an item with no size, or not in the item list, goes on the one "(no size)" row.
   function orderSize(a) { return a && a.size ? { key: a.size, label: { size: a.size, sizeOrder: a.sizeOrder } } : { key: NO_SIZE, label: { size: NO_SIZE } }; }
@@ -925,11 +926,11 @@
       .slice(0, Math.round(sumOf(raw) + 1e-9) - given).forEach(function (k) { out[k]++; });
     return out;
   }
-  /* orderUnits(items, shareOf) -> the units of an order, one per colour of a style.
+  /* orderUnits(items, shareOf) -> the units of an order, one per colour of a style (two where some of its items have no size).
    * items: [{ code, a, base, stock, open }]; shareOf(style key, item codes) -> { size: weight } from the past seasons of the style.
    * Each unit: { style, item (one of its items), share { size: part of its demand }, base, stock { size }, open { size } }. Its demand is shared
-   * over the sizes this colour is made in as its style sold them, else as it sold in the base season, else it is one
-   * "(no size)" row against all its stock. from: which of the three. */
+   * over the sizes this colour is made in as its style sold them, else as it sold in the base season; items with no size
+   * are one "(no size)" row. from: which of the three. */
   function orderUnits(index, items, shareOf) {
     var units = {}, sells = {}, made = {};
     function unitOf(code, a) {
@@ -957,23 +958,21 @@
       Object.keys(past).forEach(function (z) { if (made[k] && made[k][z]) w[z] = past[z]; });
       u.from = "seasons";
       if (!sumOf(w)) { w = u.own; u.from = "base"; }
-      if (!sumOf(w)) {
-        w = {}; w[NO_SIZE] = 1; u.from = "none";
-        ["stock", "open"].forEach(function (f) { var all = sumOf(u[f]); u[f] = {}; u[f][NO_SIZE] = all; });
-      }
+      if (!sumOf(w)) { w = {}; w[NO_SIZE] = 1; u.from = "none"; }
       var all = sumOf(w);
       Object.keys(w).forEach(function (z) { u.share[z] = w[z] / all; });
       return u;
     });
   }
-  /* unitNeed(unit, factor) -> { size: whole units to order }: demand less stock now and open PO units of the same size,
-   * never below 0. A size cannot hold fewer than no units, so a balance below zero (a sale booked before its goods)
-   * comes off the open PO units and never adds to the order. */
-  function unitNeed(u, factor) {
+  /* unitLeft(unit, factor) -> { size: units still needed }: demand less stock now and open PO units of the same size,
+   * never below 0. unitNeed: the same as whole units to order. A size cannot hold fewer than no units, so a balance below
+   * zero (a sale booked before its goods) comes off the open PO units and never adds to the order. */
+  function unitLeft(u, factor) {
     var raw = {};
     Object.keys(u.share).forEach(function (z) { raw[z] = Math.max(0, u.base * factor * u.share[z] - Math.max(0, (u.stock[z] || 0) + (u.open[z] || 0))); });
-    return wholeUnits(raw);
+    return raw;
   }
+  function unitNeed(u, factor) { return wholeUnits(unitLeft(u, factor)); }
   function orderSuggestion(model, ac1, index, state, purchasing, opts) {
     opts = opts || {};
     if (!model) throw fail("item_days_missing");
@@ -1180,6 +1179,7 @@
     result.assumptions = [
       "Demand is AC2 sales lines only (units net of returns, giveaways left out), or AC1 units before go-live; never stock movements.",
       "The target season sells like the base season, times the growth you type.",
+      "A colour that sold in the base season is counted as needed again, even if it is no longer made.",
       "Stock now and open PO units are all still on hand for the target season; nothing sells or arrives before it starts.",
       "Case packs and minimum order quantities are not in the data, so units are not rounded to packs.",
       "Orders go to suppliers about 18 months ahead; the target starts " + leadMonths + " month" + (leadMonths === 1 ? "" : "s") + " after the last sales day."
@@ -1203,7 +1203,10 @@
     if (counted && negative < 0) result.notes.push("Stock now includes negative balances (" + negative + " units). They never add to the order: check stock before ordering.");
     if (state.heavyRows) result.notes.push(adjustNote(state));
     if (baseTotal <= 0) result.notes.push("Nothing sold in the base season for these items, so the suggestion is 0.");
-    if (needOk && tot.need === 0 && demand > 0) result.notes.push(whyZeroNote(order, tot));
+    if (needOk && tot.need === 0 && demand > 0) {
+      var left = units.reduce(function (n, u) { var l = unitLeft(u, 1 + growth / 100); return n + Object.keys(l).filter(shown).reduce(function (m, z) { return m + l[z]; }, 0); }, 0);
+      result.notes.push(whyZeroNote(order, tot, left));
+    }
     return result;
   }
 
@@ -1211,17 +1214,22 @@
   function splitWords(from, base) {
     var season = base.season + " " + base.source;
     return "Suggestion. Each style is shared over its sizes as it sold in its own last complete seasons (the newest counts most: see Suggested size split), " +
-      "over the sizes the colour is made in. " + from.seasons + " colour" + (from.seasons === 1 ? "" : "s") + " of a style that way; " + from.base + " by the sizes sold in " + season + "; " + from.none + " with no size at all.";
+      "over the sizes the colour is made in. " + from.seasons + " colour" + (from.seasons === 1 ? "" : "s") + " of a style that way; " + from.base + " by the sizes sold in " + season + "; " + from.none + " with items that have no size.";
   }
 
-  // Owner UAT 11 Dec 2026: a 0 order says why (stock now and open POs cover it) and, when the page's growth range can
-  // reach one, the smallest whole growth % at which anything is ordered. order(growth) is the sum of the page itself.
-  function whyZeroNote(order, tot) {
+  // Owner UAT 11 Dec 2026: a 0 order says why and, when the page's growth range can reach one, the smallest whole growth %
+  // at which anything is ordered. order(growth) is the sum of the page itself. left: the part units still needed after
+  // stock and open POs. With none left they cover everything; else what is left rounds to 0, and that is the reason.
+  function whyZeroNote(order, tot, left) {
     function orders(g) { return order(g).some(function (need) { return sumOf(need) > 0; }); }
     var lo = -100, hi = GROWTH_MAX;
     if (orders(hi)) while (hi - lo > 1) { var mid = Math.floor((lo + hi) / 2); if (orders(mid)) hi = mid; else lo = mid; }
     else hi = null;
-    return "Stock now (" + tot.stock + " units) and open PO units (" + tot.open + ") already cover the target demand (" + Math.round(tot.demand) + " units) in every size of every style and colour, so the suggestion is 0." +
+    var held = "Stock now (" + tot.stock + " units) and open PO units (" + tot.open + ")", demand = "the target demand (" + Math.round(tot.demand) + " units)";
+    var part = "only part of a unit in each style and colour, which rounds to 0, so the suggestion is 0.";
+    var why = left < 1e-6 ? held + " already cover " + demand + " in every size of every style and colour, so the suggestion is 0."
+      : tot.demand - left < 1e-6 ? "The target demand is " + part : held + " cover part of " + demand + ". The rest is " + part;
+    return why +
       (hi === null ? "" : " Growth raises the target demand; an order first appears at a growth of " + hi + "% or more.");
   }
 

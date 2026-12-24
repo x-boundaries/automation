@@ -483,10 +483,10 @@ class StockAndOrderTests(unittest.TestCase):
 
 
 def made_up(items):
-    """The fake files with only these items. items: {code: dict(brand, category, gender, style, colour, size, sold (in 26SS), stock, open)}.
-    Target 27SS then starts from 26SS, sold in one month of the old AutoCount book."""
+    """The fake files with only these items. items: {code: dict(brand, category, gender, style, colour, size, sold (in 26SS), sold_fw (in 26FW), stock, open)}.
+    Target 27SS then starts from 26SS, sold in one month of the old AutoCount book; 27FW from 26FW, still running in the new book."""
     base = l3.load_fixture()
-    raw = l3.small_raw(base, [], [["2026-07-03", c, "ES1", x["stock"], "OPEN"] for c, x in items.items() if x.get("stock", 0) > 0] +
+    raw = l3.small_raw(base, [("2026-10-01", c, x["sold_fw"]) for c, x in items.items() if x.get("sold_fw")], [["2026-07-03", c, "ES1", x["stock"], "OPEN"] for c, x in items.items() if x.get("stock", 0) > 0] +
                        [m for c, x in items.items() if x.get("stock", 0) < 0 for m in (["2026-07-03", c, "ES1", 1, "OPEN"], ["2026-08-01", c, "ES1", x["stock"] - 1, "TR"])])
     f, blank = raw["index"]["item_fields"], dict(zip(raw["index"]["item_fields"], raw["index"]["items"][-1]))
     raw["index"]["items"] = [[dict(blank, code=c, description=c, brand=x.get("brand", ""), category=x.get("category", ""), gender=x.get("gender", ""), style_code=x.get("style", ""), style_name=x.get("style", ""),
@@ -627,6 +627,73 @@ class OrderAddsUpTests(unittest.TestCase):
         self.assertEqual({r["key"]: r["need"] for r in out["rows"]}, {"M": 10, "(no size)": 9})
         self.assertEqual(out["mix"]["note"], "This is the order of every brand added up. Pick a brand to see its own order. 4 units are for items with no brand in the item list, so no brand shows them.")
         self.assertEqual(self.order(raw=raw, filter={"brand": "A"})["totals"]["need"], 15)
+
+    def test_a_colour_with_and_without_sizes_is_two_orders(self):
+        # The items with no size keep their own row (row 124): their stock covers only them, and their sales are not shared over sizes.
+        a = dict(brand="A", category="TEES", style="S1", colour="RED", sold=10)
+        for stock_m, stock_none, want in ((0, 100, {"M": 10, "(no size)": 0}), (100, 0, {"M": 0, "(no size)": 10})):
+            out = self.order(raw=made_up({"RED-M": dict(a, size="M", stock=stock_m), "RED": dict(a, stock=stock_none)}))
+            self.assertEqual({r["key"]: r["need"] for r in out["rows"]}, want)
+            self.assertEqual([round(r["demand"]) for r in out["rows"]], [10, 10])
+
+    def test_items_with_no_style_code_never_share_stock(self):
+        a = dict(brand="A", category="TEES", colour="RED", size="M")
+        self.assertEqual(self.order(raw=made_up({"ONE": dict(a, sold=10), "TWO": dict(a, stock=50)}))["totals"]["need"], 10)
+
+    def test_upper_and_lower_case_are_the_same_style_and_colour(self):
+        a = dict(brand="A", category="TEES", gender="MEN", style="S1a", colour="RED", size="M")
+        for k in ("brand", "category", "gender", "style", "colour"):
+            out = self.order(raw=made_up({"ONE": dict(a, sold=10), "TWO": dict(a, stock=4, **{k: a[k].swapcase()})}))
+            self.assertEqual(out["totals"]["need"], 6, k)
+
+    def test_a_style_with_no_past_season_uses_the_sizes_it_sold_in_the_base_season(self):
+        a = dict(brand="A", category="TEES", style="NEW", colour="RED")
+        out = self.order(raw=made_up({"NEW-S": dict(a, size="S", sold_fw=10), "NEW-M": dict(a, size="M", sold_fw=30)}), target="27FW")
+        self.assertEqual((out["base"]["season"], out["base"]["running"], out["split"]["from"]), ("26FW", True, {"seasons": 0, "base": 1, "none": 0}))
+        self.assertEqual({r["key"]: r["pct"] for r in out["rows"]}, {"S": 25, "M": 75})
+        self.assertEqual(out["totals"]["need"], round(out["demand"]))
+
+    def test_each_brand_category_and_gender_of_a_style_has_its_own_size_split(self):
+        a = dict(brand="A", category="TEES", gender="MEN", style="S1", colour="RED")
+        for other in ({"brand": "B"}, {"category": "HATS"}, {"gender": "WOMEN"}):
+            b = dict(a, **other)
+            raw = made_up({"1S": dict(a, size="S", sold=30), "1M": dict(a, size="M", sold=10), "2S": dict(b, size="S", sold=10), "2M": dict(b, size="M", sold=30)})
+            k = next(iter(other))
+            self.assertEqual([{r["key"]: r["need"] for r in self.order(raw=raw, filter={k: x[k]})["rows"]} for x in (a, b)], [{"S": 30, "M": 10}, {"S": 10, "M": 30}], other)
+
+    def test_returns_above_the_sales_of_an_item_count_as_nothing_sold(self):
+        a = dict(brand="A", category="TEES", style="S1", colour="RED")
+        for sold, target in (("sold", "27SS"), ("sold_fw", "27FW")):
+            back, one, two = [self.order(raw=made_up(x), target=target) for x in (
+                {"RED-S": dict(a, size="S", **{sold: -5}), "RED-M": dict(a, size="M", **{sold: 10})}, {"RED-M": dict(a, size="M", **{sold: 10})}, {"RED-M": dict(a, size="M", **{sold: 5})})]
+            self.assertEqual(back["totals"]["need"], one["totals"]["need"], target)
+            self.assertGreater(back["totals"]["need"], two["totals"]["need"], "5 returned S never come off the 10 sold M")
+
+    def test_the_units_that_cover_nothing_else_follow_the_growth_and_reach_the_page(self):
+        raw = made_up({"RED-M": dict(brand="A", category="TEES", style="S1", colour="RED", size="M", sold=10, stock=45, open=5)})
+        for growth, spare in ((0, 40), (100, 30), (400, 0)):
+            out = self.order(raw=raw, growthPct=growth)
+            self.assertEqual(out["spare"], spare, "the page's answer card reads this field")
+            self.assertEqual([n.split(" ")[0] for n in out["notes"] if "are taken off nothing else" in n], [str(spare)] if spare else [])
+
+    def test_the_page_says_that_colours_no_longer_made_are_still_counted(self):
+        # Red sold 30 and is gone; blue replaces it, 36 on order. The order is still 30 red, so the reader is told why.
+        a = dict(brand="A", category="TEES", style="S1", size="M")
+        raw, says = made_up({"RED": dict(a, colour="RED", sold=30), "BLUE": dict(a, colour="BLUE", open=36)}), "A colour that sold in the base season is counted as needed again, even if it is no longer made."
+        out, draft = run_node(raw, [{"fn": f, "opts": {"target": "27SS"}, "title": "A"} for f in ("order", "draft")])
+        self.assertEqual(out["totals"]["need"], 30)
+        self.assertIn(says, out["assumptions"])
+        self.assertIn("- " + says, draft["text"].split("\n"))
+
+    def test_a_zero_order_that_only_rounds_to_0_does_not_say_that_stock_covers_it(self):
+        a = dict(brand="A", category="TEES", style="S1", colour="RED", size="M")
+        small, held = dict(a, sold=1), dict(a, style="S2", sold=10, stock=50)
+        part = "only part of a unit in each style and colour, which rounds to 0, so the suggestion is 0. Growth raises the target demand; an order first appears at a growth of -50% or more."
+        for items, why in (({"ONE": small}, "The target demand is " + part),
+                           ({"ONE": small, "TWO": held}, "Stock now (50 units) and open PO units (0) cover part of the target demand (4 units). The rest is " + part)):
+            out = self.order(raw=made_up(items), growthPct=-60)
+            self.assertEqual((out["totals"]["need"], [n for n in out["notes"] if "suggestion is 0" in n]), (0, [why]))
+        self.assertIn("already cover the target demand (4 units) in every size", " ".join(self.order(raw=made_up({"TWO": held}), growthPct=-60)["notes"]))
 
     def test_several_brands_are_named_as_a_sum_and_nothing_says_too_low(self):
         everything = self.order()

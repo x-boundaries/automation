@@ -46,6 +46,7 @@ let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => {
         return tool.execute({ view: c.view }).then((r) => ({ bytes: new TextEncoder().encode(JSON.stringify(r)).length, max: A.RESULT_MAX_BYTES, r }), (e) => ({ error: e.code || String(e) }));
       }
       if (c.fn === 'order_list') { const r = V.askOrder(c.r, c.level); return { r, bytes: new TextEncoder().encode(JSON.stringify(r)).length }; }
+      if (c.fn === 'order_styles') return V.orderStyles(c.styles);
       if (c.fn === 'rows') return view.sizeRows(d, pick, c.by, {}, V.period(V.sizePeriods(d), pick.period));
       return { error: 'unknown call' };
     } catch (e) { return { error: e.code || String(e) }; }
@@ -268,6 +269,16 @@ class BuyingViews(unittest.TestCase):
             self.assertEqual(sum(x["need"] for x in r["styles"]), 6 * min(10, len(r["styles"])), "the styles to order come first")
             for part, left, total in (("rows", "sizes_left_out", 60), ("styles", "styles_left_out", 60)):
                 self.assertEqual(sum(x["need"] for x in r[part]) + r[left]["need"], total, part)
+
+    def test_the_styles_to_order_come_first_and_the_rest_are_counted(self):
+        # Row 126: 50 styles; the ones that sold least need an order. The order is n/a without the purchasing file.
+        styles = [{"key": "S%02d" % i, "base": 100 - i, "need": i if i >= 15 else 0} for i in range(50)]
+        got, short, na = self.run_(dict(fn="order_styles", styles=styles), dict(fn="order_styles", styles=styles[:20]), dict(fn="order_styles", styles=[dict(s, need=None) for s in styles]))
+        self.assertEqual([s["key"] for s in got["shown"]], ["S%02d" % i for i in range(49, 19, -1)], "the most to order first")
+        self.assertEqual(sum(s["need"] for s in got["shown"]) + got["units"], sum(s["need"] for s in styles), "listed and not listed add up to the order")
+        self.assertEqual((got["more"], got["units"]), (20, 15 + 16 + 17 + 18 + 19))
+        self.assertEqual(([s["key"] for s in short["shown"]][:6], short["more"], short["units"]), (["S19", "S18", "S17", "S16", "S15", "S00"], 0, 0), "nothing to order: what sold most")
+        self.assertEqual(([s["key"] for s in na["shown"]], na["more"], na["units"]), (["S%02d" % i for i in range(30)], 20, None))
 
     def test_ask_claude_reads_a_short_list_whole(self):
         order = {"target": "27SS", "growthPct": 0}
