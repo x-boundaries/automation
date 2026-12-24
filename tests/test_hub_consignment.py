@@ -70,6 +70,8 @@ def sheet(data):
         row = [None] * 4
         for c in r.findall("m:c", NS):
             inline = c.get("t") == "inlineStr"
+            if not inline and c.find("m:v", NS) is None:
+                continue                                    # an empty cell has a look and no value
             row["ABCD".index(c.get("r")[0])] = "".join(c.find("m:is", NS).itertext()) if inline else float(c.findtext("m:v", None, NS))
         rows.append(row)
     return names, rows
