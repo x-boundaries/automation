@@ -5,7 +5,7 @@
  * Sheets get_values / update_values from the scenario below, on the Approvals, Suppliers and Lists tabs
  * (update_values really changes the fake Sheet, null cells are skipped as the real tool does, so the page's
  * read-back sees it), and an in-memory localStorage per frame. Then it drives the page (clicks, typing) and
- * leaves what it saw in window.__ap_result, with window.__ap_done = true.
+ * leaves what it saw on every tab in window.__ap_result, with window.__ap_done = true.
  */
 (function () {
   "use strict";
@@ -79,6 +79,14 @@
       bill("courier-fake0000000007", "Example Courier", "EC-0007", "43.60", "WAITING", with_({ note: FILE_ONCE })),
       bill("courier-fake0000000008", "Example Courier", "EC-0008", "54.50", "WAITING", with_({}))];
   }
+  // Four invoices ready to approve, two of them of one supplier, with one of that supplier between the others.
+  function filterRows() {
+    return [HEAD.slice(),
+      row("consign-fake-201", "Example Gear Co", "EX-2001", "10.00", "WAITING"),
+      row("consign-fake-202", "Sample Outdoor Pte Ltd", "SO-2002", "20.00", "WAITING"),
+      row("consign-fake-203", "Example Gear Co", "EX-2003", "30.00", "WAITING"),
+      row("consign-fake-204", "Test Trail Supplies", "TT-2004", "40.00", "WAITING")];
+  }
   // One Example Power row that matches by sender (#197 row 7).
   function crossSupRows() {
     return supRows().concat([["energygrid", "billing@example.com", "Example Power", "post", "400-E001", "6100-000", "TX-9", "", ""]]);
@@ -135,11 +143,22 @@
     crossother: { drive: [[file(ONE, "AP approvals")]], sheets: {}, crossSup: true, steps: ["crossOther"] },
     crossyes: { drive: [[file(ONE, "AP approvals")]], sheets: {}, crossSup: true, steps: ["crossOther", "confirm"] },
     crossraced: { drive: [[file(ONE, "AP approvals")]], sheets: {}, crossSup: true, steps: ["crossOther", "raceCross", "confirm"] },
+    // #538 row 24: only rows of the same source, and never the edited row itself, count in the supplier check.
+    crosssource: { drive: [[file(ONE, "AP approvals")]], sheets: {}, crossSup: true, steps: ["otherSource"] },
+    crosssourcematch: { drive: [[file(ONE, "AP approvals")]], sheets: {}, crossSup: true, steps: ["otherSourceSameMatch"] },
+    editself: { drive: [[file(ONE, "AP approvals")]], sheets: {}, crossSup: true, steps: ["editSelf"] },
+    editsame: { drive: [[file(ONE, "AP approvals")]], sheets: {}, crossSup: true, steps: ["editSameMatch"] },
+    // Approve all under a filter: the invoices it hides are never ticked.
+    filterone: { drive: [[file(ONE, "AP approvals")]], sheets: {}, steps: ["filterGear"] },
+    filterlone: { drive: [[file(ONE, "AP approvals")]], sheets: {}, steps: ["filterTrail"] },
+    filterall: { drive: [[file(ONE, "AP approvals")]], sheets: {}, steps: ["filterGear", "openAll", "confirm"] },
+    approveall: { drive: [[file(ONE, "AP approvals")]], sheets: {}, steps: ["openAll", "confirm"] },
     usedtick: { drive: [[file(ONE, "AP approvals")]], sheets: {} },
     usedraced: { drive: [[file(ONE, "AP approvals")]], sheets: {}, steps: ["raceUsed"] }
   };
   ["bills", "supbad", "addsup", "addclash", "setcode", "raced", "supraced"].forEach(function (k) { S[k].sheets[ONE] = billRows(); });
-  ["crosssame", "crossother", "crossyes", "crossraced"].forEach(function (k) { S[k].sheets[ONE] = billRows(); });
+  ["crosssame", "crossother", "crossyes", "crossraced", "crosssource", "crosssourcematch", "editself", "editsame"].forEach(function (k) { S[k].sheets[ONE] = billRows(); });
+  ["filterone", "filterlone", "filterall", "approveall"].forEach(function (k) { S[k].sheets[ONE] = filterRows(); });
   S.usedtick.sheets[ONE] = usedRows();
   S.usedraced.sheets[ONE] = usedRows();
   S.notabs.sheets[ONE] = demoRows();
@@ -224,16 +243,55 @@
   }
   function q(sel) { var n = document.querySelector(sel); if (!n) throw new Error("missing " + sel); return n; }
   function typeInto(sel, text) { var n = q(sel); n.value = text; n.dispatchEvent(new Event("input", { bubbles: true })); }
-  function choose(sel, value) { var n = q(sel); n.value = value; n.dispatchEvent(new Event("change", { bubbles: true })); }
+  // One choice in a shared list (dashboards/shared/xb_filterbar.js), found by the start of its words.
+  function choose(host, words) {
+    q(host + " .fb-b").click();
+    var hit = Array.prototype.filter.call(document.querySelectorAll(host + " .fb-opt"), function (o) { return o.textContent.trim().indexOf(words) === 0; })[0];
+    if (!hit) throw new Error("no choice " + words + " in " + host);
+    hit.click();
+  }
+  function choices(host) {
+    q(host + " .fb-b").click();
+    var list = Array.prototype.map.call(document.querySelectorAll(host + " .fb-opt"), function (o) { return o.textContent.trim(); });
+    q(host + " .fb-b").click();
+    return list;
+  }
+  function filter(id) { return "#bar [data-xbt-filter='" + id + "']"; }
+  async function view(name) {
+    Array.prototype.filter.call(document.querySelectorAll("#top button"), function (b) { return b.textContent.trim() === name; })[0].click(); await sleep(5);
+  }
   // Someone else changes the Sheet after the page has read it.
   function poke(tab, rowNo, header, colName, value) { tabs[ONE][tab][rowNo - 1][header.indexOf(colName)] = value; }
+  async function openCodes(id) { var b = q("[data-codes='" + id + "']"); if (b.getAttribute("aria-expanded") !== "true") { b.click(); await sleep(5); } }
+  async function addCouncil(match) {
+    await view("Supplier table"); q("#supAddBtn").click(); await sleep(20);
+    choose("#supSourceBar", "Town Council"); typeInto("#supMatch", match); typeInto("#supLabel", "Example Power Council");
+    choose("#supCreditorBar", "400-E001"); choose("#supAccountBar", "6100-000"); choose("#supTaxBar", "TX-9");
+    q("#supSave").click(); await sleep(20); await settle();
+  }
   async function addPower(creditor) {
-    q("#supAddBtn").click(); await sleep(20);
-    choose("#supSource", "energygrid"); typeInto("#supMatch", "EX-REG-0001"); typeInto("#supLabel", "Example Power Two");
-    choose("#supCreditor", creditor); choose("#supAccount", "6100-000"); choose("#supTax", "TX-9");
+    await view("Supplier table"); q("#supAddBtn").click(); await sleep(20);
+    choose("#supSourceBar", "Electricity"); typeInto("#supMatch", "EX-REG-0001"); typeInto("#supLabel", "Example Power Two");
+    choose("#supCreditorBar", creditor); choose("#supAccountBar", "6100-000"); choose("#supTaxBar", "TX-9");
     q("#supSave").click(); await sleep(20); await settle();
   }
   var STEPS = {
+    // The one other-source row sends to the same creditor by sender: it is no reason to refuse or to ask.
+    otherSource: async function () { await addCouncil("EX-REG-0009"); },
+    // The same sender address on a row of another source is a different rule: nothing is taken yet.
+    otherSourceSameMatch: async function () { await addCouncil("billing@example.com"); },
+    // The sender row is changed to match by registration number: its own old self is not another row.
+    editSelf: async function () {
+      await view("Supplier table"); q("[data-editsup='5']").click(); await sleep(20);
+      typeInto("#supMatch", "EX-REG-0001"); q("#supSave").click(); await sleep(20); await settle();
+    },
+    editSameMatch: async function () {
+      await view("Supplier table"); q("[data-editsup='5']").click(); await sleep(20);
+      typeInto("#supLabel", "Example Power Renamed"); q("#supSave").click(); await sleep(20); await settle();
+    },
+    filterGear: async function () { choose(filter("supplier"), "Example Gear Co"); await sleep(5); },
+    filterTrail: async function () { choose(filter("supplier"), "Test Trail Supplies"); await sleep(5); },
+    openAll: async function () { q("#approveAllBtn").click(); await sleep(20); window.__ap_all = text("#dlgBody"); },
     crossSame: async function () { await addPower("400-E001"); },
     crossOther: async function () { await addPower("400-E003"); },
     confirm: async function () { q("#dlgOk").click(); await sleep(20); await settle(); },
@@ -245,32 +303,32 @@
       q("#dlgOk").click(); await sleep(20); await settle();
     },
     approveFirst: async function () { q("[data-approve]").click(); await sleep(20); q("#dlgOk").click(); await sleep(20); await settle(); },
-    undoFirst: async function () { q("[data-undo]").click(); await sleep(20); q("#dlgOk").click(); await sleep(20); await settle(); },
+    undoFirst: async function () { await view("Posted"); q("[data-undo]").click(); await sleep(20); q("#dlgOk").click(); await sleep(20); await settle(); },
     addSupFirst: async function () {
       q("[data-addsup]").click(); await sleep(20);
       window.__ap_form = { source: q("#supSource").value, match: q("#supMatch").value, label: q("#supLabel").value };
-      choose("#supCreditor", "400-E001"); choose("#supAccount", "6100-000"); choose("#supTax", "TX-9");
+      choose("#supCreditorBar", "400-E001"); choose("#supAccountBar", "6100-000"); choose("#supTaxBar", "TX-9");
       q("#supSave").click(); await sleep(20); await settle();
     },
     addClash: async function () {
-      q("#supAddBtn").click(); await sleep(20);
-      choose("#supSource", "courier"); typeInto("#supLabel", "Second Courier");
-      choose("#supCreditor", "400-E001"); choose("#supAccount", "6200-000"); choose("#supTax", "TX-9");
+      await view("Supplier table"); q("#supAddBtn").click(); await sleep(20);
+      choose("#supSourceBar", "Courier"); typeInto("#supLabel", "Second Courier");
+      choose("#supCreditorBar", "400-E001"); choose("#supAccountBar", "6200-000"); choose("#supTaxBar", "TX-9");
       q("#supSave").click(); await sleep(20); await settle();
     },
-    setAccount: async function () { choose("[data-code=account_code][data-row=courier-fake0000000003]", "6200-000"); await sleep(20); await settle(); },
+    setAccount: async function () { await openCodes("courier-fake0000000003"); choose("[data-pick=account_code]", "6200-000"); await sleep(20); await settle(); },
     raceAccount: async function () { poke("Approvals", 4, HEAD, "account_code", "6200-000"); },
     approveCourier: async function () {
       q("[data-approve=courier-fake0000000003]").click(); await sleep(20); q("#dlgOk").click(); await sleep(20); await settle();
     },
     editSupRaced: async function () {
-      q("[data-editsup='2']").click(); await sleep(20);
+      await view("Supplier table"); q("[data-editsup='2']").click(); await sleep(20);
       poke("Suppliers", 2, SUP_HEAD, "supplier_label", "Changed By Someone");
-      choose("#supAccount", "6200-000");
+      choose("#supAccountBar", "6200-000");
       q("#supSave").click(); await sleep(20); await settle();
     },
     pickGood: async function () {
-      q("#pageMsg button.link").click(); await sleep(20);
+      q("#pageMsg button.lnk").click(); await sleep(20);
       typeInto("#pickInput", "https://docs.google.com/spreadsheets/d/" + PICK + "/edit#gid=0");
       q("#pickForm button[type=submit]").click(); await sleep(20); await settle();
     },
@@ -280,68 +338,103 @@
       q("#pickForm button[type=submit]").click(); await sleep(50);
     },
     pickAuto: async function () {
-      window.__ap_before = snapshot();
+      window.__ap_before = await snapshot();
       q("#pickBtn").click(); await sleep(20);
       q("#pickAuto").click(); await sleep(20); await settle();
     }
   };
   function text(sel) { var n = document.querySelector(sel); return n ? (n.innerText || n.textContent).replace(/\s+/g, " ").trim() : null; }
   function vis(sel) { var n = document.querySelector(sel); return !!n && !n.closest("[hidden]") && n.getClientRects().length > 0; }
-  function snapshot() {
-    var band = document.querySelector(".band");
+  function each(sel, fn, root) { return Array.prototype.map.call((root || document).querySelectorAll(sel), fn); }
+  // What one table row says, in the words of tests/fixtures/ap_approval_page_before.json.
+  function rowFacts(out, where, sel) {
+    each(sel, function (r) {
+      var b = r.querySelector("[data-approve],[data-undo],[data-addsup],[data-editsup]");
+      var a = b && ["data-approve", "data-undo", "data-addsup", "data-editsup"].filter(function (x) { return b.hasAttribute(x); })[0];
+      var word = function (s) { var n = r.querySelector(s); return n ? n.textContent.replace(/\s+/g, " ").trim() : ""; };
+      out[where + " " + word(".nm-t") + " " + word(".who [data-raw]")] = {
+        total: word("td.total"), act: a ? a + (b.disabled ? " off" : " on") + "=" + b.getAttribute(a) : "none",
+        links: each("a", function (x) { return x.href; }, r).join(),
+        flags: each("td[data-l='To check'] .pill.crit, td[data-l='Status'] .pill.crit", function (x) { return x.textContent; }, r)
+          .filter(function (t) { return !/^(Held|Check:|No status)/.test(t); }).join()
+      };
+    });
+  }
+  function layout(band) {
     return {
-      phase: phase(),
-      msg: vis("#pageMsg") ? text("#pageMsg") : "",
-      msgKind: (document.querySelector("#pageMsg .msg") || { className: "" }).className,
-      work: vis("#work"),
-      wait: text("#waitBody"), posted: text("#postedBody"), other: text("#otherBody"),
-      noSup: vis("#noSupSection") ? text("#noSupBody") : null, sup: text("#supBody"),
-      dialog: vis("#overlay") ? text("#overlay") : null,
+      innerWidth: window.innerWidth, scrollWidth: document.documentElement.scrollWidth,
+      bandBg: band ? getComputedStyle(band).backgroundColor : null, bandRadius: band ? getComputedStyle(band).borderTopLeftRadius : null,
+      actionHeights: each("#work [data-approve], #work [data-addsup]", function (b) { return b.getBoundingClientRect().height; }),
+      actionWidths: each("#work [data-approve]", function (b) { return Math.round(b.getBoundingClientRect().width); }),
+      reloadRight: Math.round((document.querySelector("#bar [data-xbt-action=reload]") || document.body).getBoundingClientRect().right),
+      shellRight: Math.round(q("#bar").getBoundingClientRect().right),
+      firstSection: (document.querySelectorAll("#work section h2")[0] || { textContent: "" }).textContent
+    };  }
+  async function snapshot() {
+    var band = document.querySelector(".xbt-band"), ready = vis("#work"), rows = {}, seen = {}, offered = {};
+    var dialog = vis("#overlay") ? text("#overlay") : null, msg = vis("#pageMsg") ? text("#pageMsg") : "";
+    var out = {
+      phase: phase(), msg: msg, msgKind: (document.querySelector("#pageMsg .notice") || { className: "" }).className, work: ready, dialog: dialog,
+      allDialog: window.__ap_all || null, form: window.__ap_form || null,
       tablesMsg: vis("#tablesMsg") ? text("#tablesMsg") : "",
-      counts: ["cWaiting", "cNoSup", "cTicked", "cPosted", "cAttention"].map(function (id) { return text("#" + id); }),
-      approveIds: Array.prototype.map.call(document.querySelectorAll("[data-approve]"), function (b) {
-        return [b.getAttribute("data-approve"), b.disabled]; }),
-      addSupIds: Array.prototype.map.call(document.querySelectorAll("[data-addsup]"), function (b) { return b.getAttribute("data-addsup"); }),
-      editSupRows: Array.prototype.map.call(document.querySelectorAll("[data-editsup]"), function (b) { return b.getAttribute("data-editsup"); }),
-      selects: Array.prototype.map.call(document.querySelectorAll("[data-code]"), function (s) {
-        return { row: s.getAttribute("data-row"), code: s.getAttribute("data-code"), value: s.value,
-          options: Array.prototype.map.call(s.options, function (o) { return o.value; }) }; }),
-      flagChips: Array.prototype.map.call(document.querySelectorAll(".flags .chip.crit"), function (c) { return c.textContent; }),
-      form: window.__ap_form || null,
-      tabs: JSON.parse(JSON.stringify(tabs[ONE] || {})),
-      approveAll: vis("#approveAllBtn") ? text("#approveAllBtn") : null,
-      sheetLine: text("#sheetLine"),
-      sheetLink: vis("#sheetLink") ? document.querySelector("#sheetLink").getAttribute("href") : null,
-      pickOpen: vis("#pickOverlay"),
-      pickErr: vis("#pickErr") ? text("#pickErr") : "",
-      inputs: Array.prototype.map.call(document.querySelectorAll("input"), function (n) { return n.id; }),
-      imgs: document.querySelectorAll("img").length,
-      bolds: document.querySelectorAll(".shell b").length,
-      scripts: document.querySelectorAll(".shell script").length,
-      hrefs: Array.prototype.map.call(document.querySelectorAll(".shell a[href]"), function (a) { return a.getAttribute("href"); }),
-      xss: window.__xss || null,
-      store: JSON.parse(JSON.stringify(store)),
-      calls: calls.slice(),
-      layout: {
-        innerWidth: window.innerWidth,
-        scrollWidth: document.documentElement.scrollWidth,
-        bandBg: band ? getComputedStyle(band).backgroundColor : null,
-        bandRadius: band ? getComputedStyle(band).borderTopLeftRadius : null,
-        actionHeights: Array.prototype.map.call(document.querySelectorAll("[data-approve],[data-undo]"), function (b) { return b.getBoundingClientRect().height; }),
-        actionWidths: Array.prototype.map.call(document.querySelectorAll("[data-approve]"), function (b) { return Math.round(b.getBoundingClientRect().width); }),
-        reloadRight: Math.round(q("#refreshBtn").getBoundingClientRect().right),
-        shellRight: Math.round(q(".controls").getBoundingClientRect().right),
-        firstSection: (Array.prototype.find.call(document.querySelectorAll("#work section"), function (n) { return !n.hidden; })
-          || { querySelector: function () { return { textContent: "" }; } }).querySelector("h2").textContent
-      }
+      sheetLine: text("#sheetLine"), sheetLink: vis("#sheetLink") ? document.querySelector("#sheetLink").getAttribute("href") : null,
+      pickOpen: vis("#pickOverlay"), pickErr: vis("#pickErr") ? text("#pickErr") : "",
+      inputs: each("input:not([type=hidden])", function (n) { return n.id; }),
+      tabs: JSON.parse(JSON.stringify(tabs[ONE] || {})), store: JSON.parse(JSON.stringify(store)), calls: calls.slice(),
+      hrefs: [], imgs: 0, bolds: 0, scripts: 0, approveIds: [], addSupIds: [], editSupRows: [], codes: {}, flagChips: [], counts: [], dialogs: {}
     };
+    var look = function () {
+      out.hrefs = out.hrefs.concat(each("#app a[href]", function (a) { return a.getAttribute("href"); }));
+      out.imgs += document.querySelectorAll("img").length; out.bolds += document.querySelectorAll("#app b").length; out.scripts += document.querySelectorAll("#app script").length;
+      out.editSupRows = out.editSupRows.concat(each("[data-editsup]", function (b) { return b.getAttribute("data-editsup"); }));
+    };
+    if (dialog) q("#dlgCancel").click();
+    if (vis("#supOverlay")) q("#supCancel").click();
+    if (!ready) { look(); out.layout = layout(band); }
+    if (ready) {
+      await view("To approve"); look();
+      out.counts = ["cWaiting", "cNoSup", "cTicked", "cPosted", "cAttention"].map(function (id) { return text("#" + id); });
+      out.wait = text("#wait"); out.noSup = vis("#noSup") ? text("#noSup") : null;
+      out.approveAll = vis("#approveAllBtn") ? text("#approveAllBtn") : null; out.hiddenNote = text("#hiddenNote");
+      out.approveIds = each("[data-approve]", function (b) { return [b.getAttribute("data-approve"), b.disabled]; });
+      out.addSupIds = each("[data-addsup]", function (b) { return b.getAttribute("data-addsup"); });
+      out.noSupEdit = each("#noSup [data-editsup]", function (b) { return b.getAttribute("data-editsup"); });
+      out.flagChips = each("#noSup td[data-l='To check'] .pill.crit, #wait td[data-l='To check'] .pill.crit", function (c) { return c.textContent; });
+      out.shownRows = each("#wait tr[data-row]", function (r) { return r.getAttribute("data-row"); });
+      rowFacts(rows, "nosup", "#noSupTable tbody tr[data-row]"); rowFacts(rows, "wait", "#waitTable tbody tr[data-row]");
+      out.layout = layout(band);
+      for (var id of each("[data-approve]:not([disabled])", function (b) { return b.getAttribute("data-approve"); })) {
+        q("[data-approve='" + id + "']").click(); out.dialogs[id] = q("#dlgBody").textContent.replace(/\s+/g, " ").trim(); q("#dlgCancel").click();
+      }
+      for (var one of each("[data-codes]", function (b) { return b.getAttribute("data-codes"); })) {
+        await openCodes(one); out.codes[one] = {};
+        var host = q("[data-codes='" + one + "']").closest("tr").nextElementSibling;
+        for (var n of ["creditor_code", "account_code", "tax_code"]) {
+          host.querySelector("[data-pick=" + n + "] .fb-b").click();
+          out.codes[one][n] = { value: host.querySelector("[data-pick=" + n + "] .fb-b").textContent, options: each("[data-pick=" + n + "] .fb-opt", function (o) { return o.textContent.trim(); }, host) };
+          host.querySelector("[data-pick=" + n + "] .fb-b").click();
+        }
+        q("[data-codes='" + one + "']").click(); await sleep(5);
+      }
+      if (window.innerWidth > 640) ["due", "source", "supplier", "check"].forEach(function (f) { offered[f] = choices(filter(f)); });
+      await view("Posted"); look(); out.posted = text("#posted"); rowFacts(rows, "posted", "#postedTable tbody tr[data-row]");
+      out.undoHeights = each("[data-undo]", function (b) { return b.getBoundingClientRect().height; });
+      seen.posted = document.documentElement.scrollWidth;
+      await view("Held and other"); look(); out.other = text("#other"); rowFacts(rows, "other", "#otherTable tbody tr[data-row]");
+      if (window.innerWidth > 640) offered.status = choices(filter("status"));
+      seen.other = document.documentElement.scrollWidth;
+      await view("Supplier table"); look(); out.sup = text("#sup"); rowFacts(rows, "sup", "#supTable tbody tr");
+      seen.sup = document.documentElement.scrollWidth;
+    }
+    out.rows = rows; out.widths = seen; out.offered = offered; out.xss = window.__xss || null; out.callsAfter = calls.length;
+    return out;
   }
   window.addEventListener("load", function () {
     (async function () {
       try {
         await settle();
         for (var i = 0; i < (scn.steps || []).length; i++) await STEPS[scn.steps[i]]();
-        window.__ap_result = snapshot();
+        window.__ap_result = await snapshot();
         if (window.__ap_before) window.__ap_result.before = window.__ap_before;
       } catch (e) {
         window.__ap_result = { error: String(e && e.message || e) };

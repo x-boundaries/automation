@@ -1,0 +1,142 @@
+/* Style shared by the AR AP Tracker and AP Approvals pages (#292 row 88): the colour and font names, and the page parts
+ * that xb_look.css does not cover. Goes before xb_look.css. */
+/* Colours and fonts from the private XB brand guide (Drive). Change them there first. */
+:root {
+  --bg: #f6f4ee; --surface: #ffffff; --sunk: #f2f2f2; --ink: #1c1d1d; --muted: #6b6661; --line: #e3dfd2; --line-strong: #8c867d;
+  --accent: #0f1e3d; --accent-soft: #eef1f7; --ok: #1f513f; --ok-soft: #e4efe9; --warn: #8a5300; --warn-soft: #fbf0dc;
+  --crit: #b3261e; --crit-soft: #fbe4e2; --action: #393939; --on-action: #ffffff;
+  --navy: #0f1e3d; --on-navy: #ffffff; --on-navy-muted: #c9d2e3; --focus: #0f1e3d;
+  --font-display: "Abel", "Arial Narrow", "Helvetica Neue", Arial, sans-serif;
+  --font-body: "Open Sans", -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-code: ui-monospace, "Cascadia Mono", Consolas, Menlo, monospace;
+  --radius: 10px; --radius-control: 0;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #141312; --surface: #1e1c1b; --sunk: #262422; --ink: #e8e8e1; --muted: #a8a29a; --line: #34312e; --line-strong: #6e6862;
+    --accent: #9fb4dd; --accent-soft: #1a2640; --ok: #7fc4a3; --ok-soft: #1b2f26; --warn: #e6b35c; --warn-soft: #33260f;
+    --crit: #f28b82; --crit-soft: #3d1d1b; --action: #e8e8e1; --on-action: #141312; --focus: #9fb4dd;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #141312; --surface: #1e1c1b; --sunk: #262422; --ink: #e8e8e1; --muted: #a8a29a; --line: #34312e; --line-strong: #6e6862;
+  --accent: #9fb4dd; --accent-soft: #1a2640; --ok: #7fc4a3; --ok-soft: #1b2f26; --warn: #e6b35c; --warn-soft: #33260f;
+  --crit: #f28b82; --crit-soft: #3d1d1b; --action: #e8e8e1; --on-action: #141312; --focus: #9fb4dd;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body {
+  margin: 0; background: var(--bg); color: var(--ink); font: 15px/1.55 var(--font-body);
+  padding: 16px max(16px, env(safe-area-inset-right, 0px)) 48px max(16px, env(safe-area-inset-left, 0px));
+}
+.wrap { max-width: 1200px; margin: 0 auto; display: grid; gap: 16px; min-width: 0; }
+main.wrap { width: 100%; }
+.wrap > *, .stack > *, section.panel > * { min-width: 0; }
+.stack { display: grid; gap: 10px; }
+h1, h2, h3 { font-family: var(--font-display); font-weight: 400; letter-spacing: .02em; margin: 0; text-wrap: balance; }
+h1 { font-size: 1.85rem; line-height: 1.25; overflow-wrap: anywhere; }
+h2 { font-size: 1.25rem; line-height: 1.3; }
+h3 { font-family: var(--font-body); font-weight: 600; font-size: 1rem; line-height: 1.4; letter-spacing: 0; }
+p { margin: 0; }
+a { color: var(--accent); text-underline-offset: 3px; }
+.muted { color: var(--muted); }
+.small { font-size: .85rem; }
+.neg { color: var(--crit); }
+.nowrap { white-space: nowrap; }
+.empty { color: var(--muted); padding: 8px 0; }
+button, select, input, textarea { font: inherit; color: inherit; }
+button { cursor: pointer; border: 1px solid var(--line-strong); background: var(--surface); border-radius: var(--radius-control); padding: 6px 12px; min-height: 36px; font-weight: 600; }
+button:hover { border-color: var(--accent); }
+button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-visible, a:focus-visible, summary:focus-visible, [tabindex]:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+button.primary { background: var(--action); color: var(--on-action); border-color: var(--action); }
+button.danger { color: var(--crit); border-color: var(--crit); }
+button:disabled { opacity: .55; cursor: not-allowed; }
+/* A name or a word that opens something */
+button.nm, .tbar-r button, button.lnk { border: 0; background: none; padding: 0; min-height: 0; text-align: left; color: var(--accent); font-weight: 600; }
+button.nm:hover, .tbar-r button:hover, button.lnk:hover { text-decoration: underline; text-underline-offset: 3px; }
+button.nm, td .nm-t { overflow-wrap: anywhere; }
+.tbar-r button { font-size: .9rem; }
+.tbar-r .seg button { color: var(--ink); padding: 4px 12px; min-height: 34px; font-size: .88rem; text-decoration: none; }
+.tbar-r .seg button[aria-pressed="true"] { background: var(--action); color: var(--on-action); }
+input[type="date"], input[type="text"], textarea { background: var(--surface); border: 1px solid var(--line-strong); border-radius: var(--radius-control); padding: 6px 10px; min-height: 36px; max-width: 100%; }
+textarea { width: 100%; min-height: 64px; resize: vertical; }
+
+section.panel { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 16px; display: grid; gap: 12px; min-width: 0; align-content: start; }
+section.panel > .tbar h2 + .say { margin-top: 2px; }
+.top-line { display: flex; flex-wrap: wrap; gap: 4px 16px; align-items: center; justify-content: space-between; font-size: .88rem; color: var(--muted); }
+.top-line > span { min-width: 0; }
+
+/* The key figures: one ruled row, no boxes */
+.figs { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px 24px; border-top: 1px solid var(--line-strong); padding-top: 12px; }
+.fig { display: grid; gap: 1px; align-content: start; min-width: 0; }
+.fig .l { font-size: .85rem; color: var(--muted); }
+.fig .v { font-size: 1.35rem; line-height: 1.35; font-weight: 600; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+button.fig { border: 0; background: none; padding: 0; text-align: left; font-weight: 400; }
+button.fig:hover .l { color: var(--accent); text-decoration: underline; text-underline-offset: 3px; }
+
+/* Bars: a name, a bar and its amount */
+.bars { display: grid; }
+.bar-row { display: grid; grid-template-columns: minmax(0, 17rem) minmax(0, 1fr) 9rem; gap: 12px; align-items: center; border-top: 1px solid var(--line); padding: 6px 0; min-height: 36px; }
+.bar-row .track { height: 12px; display: block; }
+.bar-row .fill { display: block; height: 100%; min-width: 1px; background: var(--accent); border-radius: 0 3px 3px 0; }
+.bar-row .fill.late { background: var(--crit); }
+.bar-row .fill.credit { background: repeating-linear-gradient(135deg, var(--accent) 0 2px, transparent 2px 5px); border: 1px solid var(--accent); }
+.bar-row .val { font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; font-weight: 600; }
+.bar-row.total { border-top: 2px solid var(--line-strong); font-weight: 600; }
+.bar-row.total .val { grid-column: 3; }
+
+/* Table parts both pages use */
+td .under { display: block; font-size: .84rem; color: var(--muted); font-weight: 400; overflow-wrap: anywhere; }
+td .under.w { color: var(--warn); } td .under.c { color: var(--crit); }
+td.acts { white-space: nowrap; }
+tr.total td { font-weight: 600; border-top: 2px solid var(--line-strong); }
+tr.quiet td { color: var(--muted); }
+tr.on > td { background: var(--accent-soft); }
+tr.open-row > td { background: var(--bg); padding: 12px; }
+table tbody tr.open-row:hover > td { background: var(--bg); }
+tr.sub > td:first-child { padding-left: 28px; }
+th.sort { cursor: pointer; }
+th button.s { border: 0; background: none; padding: 0; min-height: 0; font: inherit; color: inherit; text-decoration: inherit; }
+.pills { display: flex; flex-wrap: wrap; gap: 4px 6px; }
+.pill { white-space: normal; }
+.pill::before { flex: none; }
+.facts { display: flex; flex-wrap: wrap; gap: 4px 20px; align-items: center; }
+.facts > span { overflow-wrap: anywhere; }
+
+/* Something the reader must know, and what stops the page */
+.notice { border-left: 4px solid var(--line-strong); background: var(--surface); padding: 10px 14px; display: grid; gap: 4px; }
+.notice.warn { border-left-color: var(--warn); background: var(--warn-soft); }
+.notice.crit { border-left-color: var(--crit); background: var(--crit-soft); }
+.notice.good { border-left-color: var(--ok); background: var(--ok-soft); }
+.notice .ref { font-size: .8rem; color: var(--muted); }
+.notice ul { margin: 0; padding-left: 20px; display: grid; gap: 4px; }
+.notice .next { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; }
+
+footer { font-size: .84rem; color: var(--muted); display: grid; gap: 8px; }
+footer details summary { cursor: pointer; color: var(--accent); font-weight: 600; }
+footer details > div { margin-top: 6px; max-width: 90ch; display: grid; gap: 6px; }
+
+@media (pointer: coarse) {
+  button:not(.nm):not(.lnk):not(.s):not(.fig), input[type="date"], input[type="text"] { min-height: 44px; }
+  button.nm, button.lnk, .tbar-r button { min-height: 44px; }
+}
+@media (max-width: 640px) {
+  input, textarea { font-size: 16px; }
+  h1 { font-size: 1.55rem; }
+  .figs { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .fig .v { font-size: 1.15rem; }
+  .bar-row { grid-template-columns: minmax(0, 1fr) auto; gap: 2px 12px; }
+  .bar-row .track { grid-column: 1 / -1; grid-row: 2; }
+  .bar-row.total .val { grid-column: 2; }
+  table.pin1 td:first-child, table.pin1 th:first-child { min-width: 148px; max-width: 176px; }
+  table.pin1 tr.on > td:first-child { background: var(--accent-soft); }
+  table.pin1 tr.open-row > td:first-child { background: var(--bg); }
+  /* A row's own details stay the width of the screen while the table around them scrolls. */
+  table.pin1 tr.open-row > td:first-child { position: static; max-width: none; box-shadow: none; }
+  tr.open-row > td > * { position: sticky; left: 12px; width: calc(100vw - 90px); }
+  /* One bar of buttons under a single filter, however many there are. */
+  body .fb-solo .fb-end { grid-template-columns: none; grid-auto-flow: column; grid-auto-columns: 1fr; }
+}

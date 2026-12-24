@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Shared look harness (made-up data)</title>
+<style>
+:root { --navy: #0f1e3d; --on-navy: #ffffff; --surface: #ffffff; --sunk: #f2f2f2; --ink: #1c1d1d; --muted: #6b6661; --line: #e3dfd2; --line-strong: #8c867d;
+  --accent: #0f1e3d; --accent-soft: #eef1f7; --action: #393939; --on-action: #ffffff; --ok: #1f513f; --ok-soft: #e4efe9; --warn: #8a5300; --warn-soft: #fbf0dc;
+  --crit: #b3261e; --crit-soft: #fbe4e2; --radius-control: 0; --font-body: Arial, sans-serif; }
+* { box-sizing: border-box; } [hidden] { display: none !important; } body { margin: 0; padding: 16px; font: 15px/1.55 var(--font-body); } p { margin: 0; }
+button, input { font: inherit; } button { min-height: 34px; padding: 6px 12px; cursor: pointer; }
+</style>
+<!-- EMBED dashboards/shared/xb_look.css -->
+</head>
+<body>
+<nav class="subtabs" aria-label="Views"><button type="button" aria-current="page">First</button><button type="button">Second</button></nav>
+<div id="bar"></div>
+<main id="view" tabindex="-1"></main>
+<!-- EMBED dashboards/shared/xb_filterbar.js -->
+<!-- EMBED dashboards/shared/xb_columns.js -->
+<script>
+(function () {
+  "use strict";
+  var out = {}, seen = [], $ = function (s) { return document.querySelector(s); }, $$ = function (s) { return Array.prototype.slice.call(document.querySelectorAll(s)); };
+  var brands = [{ value: "", label: "All brands" }]; for (var i = 1; i <= 120; i++) brands.push({ value: "B" + i, label: "Brand " + i, note: "code " + i });
+  var state = { period: "m1", chan: [], brand: "", q: "" }, bar;
+  function said(id) { return function (v) { state[id] = v; seen.push([id, v]); }; }
+  function mount() {
+    bar = XBFilterBar.mount($("#bar"), { label: "Filters", filters: [
+      { id: "period", label: "Period", options: [{ value: "m1", label: "Nov 2026" }, { value: "m2", label: "Oct 2026" }], value: state.period, customLabel: "Own dates", onChange: said("period"),
+        custom: { from: "2026-11-01", to: "2026-11-20", min: "2026-10-01", max: "2026-11-20", onApply: function (a, b) { state.period = a + "|" + b; seen.push(["dates", a, b]); mount(); } } },
+      { id: "chan", label: "Channel", kind: "multi", plural: "channels", allLabel: "All channels", options: [{ value: "a", label: "Shop A" }, { value: "b", label: "Online" }, { value: "c", label: "Wholesale" }], value: state.chan, onChange: said("chan") },
+      { id: "brand", label: "Brand", options: brands, value: state.brand, onChange: said("brand") },
+      { id: "size", label: "Size", options: [{ value: "", label: "All sizes" }], value: "", disabled: "Pick a brand first", disabledLabel: "All sizes", onChange: said("size") },
+      { id: "q", label: "Find", kind: "search", placeholder: "Item", value: state.q, onChange: said("q") }
+    ], actions: [{ id: "save", label: "Save", onClick: function () { seen.push(["save"]); } }, { id: "reload", label: "Reload", onClick: function () { seen.push(["reload"]); } }] });
+  }
+  mount();
+  var box = function (id) { return $('[data-xbt-filter="' + id + '"]'); }, word = function (id) { return box(id).querySelector(".fb-v").textContent; };
+  function key(el, k) { el.dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true, cancelable: true })); }
+  function rect(el) { var r = el.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height }; }
+
+  var phone = matchMedia("(max-width: 640px)").matches;
+  out.phone = phone; out.width = document.documentElement.clientWidth;
+  out.start = { bar: rect($(".fb")), first: rect(phone ? $(".fb-open") : box("period")), end: phone ? null : rect($(".fb-end")), clear: $(".fb-clear").hidden, order: $$(".fb-f").map(function (f) { return f.getAttribute("data-xbt-filter"); }),
+    off: { disabled: box("size").querySelector(".fb-b").disabled, why: box("size").querySelector(".fb-b").title } };
+  if (phone) { $(".fb-open").focus(); $(".fb-open").click(); out.sheet = { role: $(".fb-sheet").getAttribute("role"), rect: rect($(".fb-sheet")), low: $$(".fb-sheet button").filter(function (b) { return b.getClientRects().length && b.getBoundingClientRect().height < 43.5; }).map(function (b) { return b.className; }) }; }
+
+  // By keyboard: down opens the list, typing finds, Enter picks, focus comes back to the filter.
+  var bb = box("brand").querySelector(".fb-b"); bb.focus(); key(bb, "ArrowDown");
+  var find = $(".fb-find"); out.cut = $(".fb-more").textContent; find.focus();
+  find.value = "17 brand"; find.dispatchEvent(new Event("input", { bubbles: true })); out.found = $$(".fb-opt").map(function (o) { return o.textContent; });
+  key(find, "Enter"); out.brand = { value: bar.value("brand"), word: word("brand"), on: box("brand").classList.contains("on"), focus: document.activeElement === bb, open: !!$(".fb-panel") };
+  // Several at once: the list stays open; every one ticked is All again.
+  var cb = box("chan").querySelector(".fb-b"); cb.click();
+  $$(".fb-opt")[1].click(); $$(".fb-opt")[2].click(); out.two = { value: bar.value("chan"), word: word("chan"), open: !!$(".fb-panel") };
+  $$(".fb-opt")[3].click(); out.all = { value: bar.value("chan"), word: word("chan") };
+  $$(".fb-opt")[1].click(); key($(".fb-list"), "Escape"); out.esc = { open: !!$(".fb-panel"), focus: document.activeElement === cb, word: word("chan") };
+  // Own dates: the end before the start is refused and says so.
+  box("period").querySelector(".fb-b").click(); $(".fb-from").value = "2026-11-10"; $(".fb-to").value = "2026-11-02"; $(".fb-apply").click();
+  out.badDates = { text: $(".fb-more").textContent, open: !!$(".fb-panel") };
+  $(".fb-to").value = "2026-11-12"; $(".fb-apply").click(); out.dates = { word: word("period"), sheetKept: !!$(".fb-sheet-on"), focus: document.activeElement === box("period").querySelector(".fb-b") };
+  if (phone) { out.count = $(".fb-count").textContent; key(document.activeElement, "Escape"); out.closed = { on: !!$(".fb-sheet-on"), focus: document.activeElement === $(".fb-open"), chips: $$(".fb-chip").map(function (c) { return c.textContent; }) }; }
+  // One X, then Clear all.
+  box("brand").querySelector(".fb-x").click(); out.x = { value: bar.value("brand"), chan: bar.value("chan") };
+  $(".fb-clear").click(); out.cleared = { period: bar.value("period"), chan: bar.value("chan"), clear: $(".fb-clear").hidden };
+  $('[data-xbt-action="save"]').click(); bar.setDisabled("save", true); out.save = $('[data-xbt-action="save"]').disabled;
+  out.seen = seen;
+
+  // Tables: the words on the title, in the hint and in the box are the same.
+  var cols = XBColumns.make({ common: { "Net sales": "What the customers paid.", "Units": "Pieces sold." }, tables: { t1: { say: "How much each shop sold.", cols: { "Units": "Pieces, this table's own words." } }, "pair*": { say: "" } },
+    other: function (label) { return /^[A-Z][a-z]{2} \d{4}$/.test(label) ? "Sales in " + label + "." : ""; } });
+  var many = ""; for (i = 0; i < 9; i++) many += '<th class="n">Column ' + i + "</th>";
+  $("#view").innerHTML = '<div class="tbar"><h3>Shops, 2026-11-01 to 2026-11-20</h3><div class="tbar-r"></div></div><div class="scroll cx"><table id="t1" class="pin1"><thead><tr><th>Shop</th><th class="n">Units \u2193</th><th class="n">Net sales</th><th>Oct 2026</th><th class="x">Extra</th>' + many + '</tr></thead><tbody><tr><td data-raw>Shop A <b>2026-11</b> 2026-11-09</td><td class="n">3</td><td class="n">10.00</td><td>2026-10-05</td><td class="x">e</td></tr></tbody></table></div><details class="how-t how-box"><summary>How this is worked out</summary><p>Units x price.</p></details><ul class="notes"><li>A note.</li></ul>' +
+    '<div class="pair"><div><table data-tkey="pair-a"><thead><tr><th class="n">Units</th></tr></thead><tbody><tr><td>1</td></tr></tbody></table></div></div>';
+  cols.listen($("#view")); cols.dress($("#view")); cols.dress($("#view"));
+  var th = $$("#t1 th"); th[2].focus();
+  out.table = { say: $$(".say").map(function (p) { return p.textContent; }), title: $("h3").textContent, means: th.map(function (t) { return t.getAttribute("data-mean"); }), transform: getComputedStyle(th[0]).textTransform, extra: getComputedStyle(th[4]).display,
+    box: $$("#view > details.how-box:first-of-type dt").map(function (x) { return x.textContent; }), boxes: $$("details.how-box").length, notesIn: !!$("details.how-box ul.notes"), tip: $("#colTip").textContent, tipShown: !$("#colTip").hidden,
+    raw: [$("#t1 td").textContent, $("#t1 td").getAttribute("data-v")], cell: [$("#t1 td:nth-child(4)").textContent, $("#t1 td:nth-child(4)").getAttribute("data-v")], pin: getComputedStyle($("#t1 td")).position, wide: document.documentElement.scrollWidth - document.documentElement.clientWidth };
+  key(document, "Escape"); out.table.tipGone = $("#colTip").hidden;
+  window.__xbt_result = out; window.__xbt_done = true;
+})();
+</script>
+</body>
+</html>

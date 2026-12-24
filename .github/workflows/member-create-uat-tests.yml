@@ -297,6 +297,13 @@ on:
       - "scripts/dashboard_embed.py"
       - "tests/fixtures/xb_dash_top_harness.html"
       - "tests/test_xb_dash_top.py"
+      # The dashboards' shared look (#292): filter bar, column meanings, table styles. The Windows suite runs
+      # tests/test_xb_look.py (Node plus headless Chrome on the runner image, fake data).
+      - "dashboards/shared/xb_filterbar.js"
+      - "dashboards/shared/xb_columns.js"
+      - "dashboards/shared/xb_look.css"
+      - "tests/fixtures/xb_look_harness.html"
+      - "tests/test_xb_look.py"
       - "tests/test_dashboard_embed.py"
       # Nightly AC2 sales extract (#246 S2). The Windows job's full-repository suite
       # exercises tests/test_autocount_sales_extract.py (fake SQL source, the real builder, temp
@@ -371,6 +378,14 @@ on:
       - "dashboards/ap_approvals/approval_page.html"
       - "tests/test_ap_approval_page.py"
       - "tests/fixtures/ap_approval_page_stub.js"
+      - "dashboards/shared/xb_ap_pages.css"
+      - "tests/fixtures/ap_approval_page_before.json"
+      # AR AP Tracker page (#292): the Windows suite runs tests/test_arap_tracker_page.py (headless Chrome, fake file).
+      - "dashboards/arap_tracker/arap_tracker.html"
+      - "tests/test_arap_tracker_page.py"
+      - "tests/fixtures/arap_tracker_page_stub.js"
+      - "tests/fixtures/arap_tracker_page_before.json"
+      - "tests/fixtures/fake_sample_limits.js"
       # The page's column lists must equal the shared Sheet contract (#197 v2): a header change there reruns it.
       - "n8n-workflows/shared/xb_ap_approvals.js"
   workflow_dispatch:
