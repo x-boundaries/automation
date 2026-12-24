@@ -130,18 +130,18 @@ Each is a **table-first report** with one fixed table, **Supplier / Invoice / Da
 
 ### Weekly restock email (`RESTOCK_WEEKLY`)
 
-Every Monday one email lists the sizes that need reordering, in units: those whose stock is at or below the **Reorder Level** typed for them in the stock master sheet. An empty level means the size is not tracked. The restock job (`scripts/restock_list.py`, built next, runbook `docs/restock_list.md`) works out the list on the server PC and posts it to **Stock Issues Monthly - Send**, the workflow that already sends the monthly stock issue email. That workflow checks it and hands it to this sender. Built, not live.
+Every Monday one email says what to order and what to move, in units. Staff type reorder levels in the stock master sheet: one for the total, and one for each place that wants its own. A size is low when its stock is at or below a level. An empty level is not watched. The restock job ([scripts/restock_list.py](../scripts/restock_list.py), runbook [restock_list.md](restock_list.md)) works out the list on the server PC every hour, and on Monday posts the email to **Stock Issues Monthly - Send**, the workflow that already sends the monthly stock issue email. That workflow checks it and hands it to this sender. Built, not live.
 
 The workflow keeps its name because the monthly task's live steps, its runbook and the tests use it. Rename it only together with those.
 
 - **Recipient:** BUYING_LEAD only, no Cc; replies go to OWNER. In test mode it goes to the operations inbox.
-- **Subject:** `[ Weekly Restock ] 28 Dec 2026: 3 Low, 2 with Nothing on Order`.
+- **Subject:** `[ Weekly Restock ] 28 Dec 2026: 3 to Order, 2 to Move`.
 - **Duplicate key:** `RESTOCK_WEEKLY:week:<Monday>`, so one week's email goes once.
 - **A held week** sends no restock email. `XB Ops Alert Email` sends operations one alert, `[ Weekly Restock ] Email Not Sent` (system `AC2-STOCK`, key `restock_weekly_held:<hold code>:<part>`).
 
 #### What the restock job sends
 
-This is the agreement the restock job is built to. [tests/test_stock_issues_monthly_send_workflow.py](../tests/test_stock_issues_monthly_send_workflow.py) sends these two examples through the real workflow code, so they cannot go out of date. Every item, place and figure is made up.
+The first example is what the job builds from a made-up week, and [tests/test_restock_list.py](../tests/test_restock_list.py) fails when the two differ. [tests/test_stock_issues_monthly_send_workflow.py](../tests/test_stock_issues_monthly_send_workflow.py) sends both examples through the real workflow code. Every item, place and figure is made up.
 
 One POST to the same webhook, with the same header and secret, as the monthly stock issue task. A week with an email:
 
@@ -157,47 +157,59 @@ One POST to the same webhook, with the same header and secret, as the monthly st
   "notices": [{
     "kind": "RESTOCK_WEEKLY",
     "ref": "week:2026-12-28",
-    "short": "28 Dec 2026: 3 low, 2 with nothing on order",
+    "short": "28 Dec 2026: 3 to order, 2 to move",
     "lines": [
-      "3 of the 12 items on the list are low (4 of 31 sizes).",
-      "## Low, nothing on order",
-      "- Example Trail Jacket, Black; Stock 5; Level 26; On order 0",
-      "- Example Camp Mug, Green; Stock 0; Level 4; On order 0"
+      "5 of the 6 items on the list are low (8 of 9 sizes).",
+      "## Order, nothing on order yet",
+      "- Example Camp Mug, Green; Stock 0; Level 4; Shops and online total: 0 of 4",
+      "- Example Trail Jacket, Black; Stock 5; Level 26; Shops and online total: S 0 of 9; M 5 of 17",
+      "- Example Wool Socks, Grey; Stock 5; Level 5; Shops and online total: M 5 of 5",
+      "## Please fix in the stock master sheet",
+      "- Row 12, Example marketplaces: the level is not a whole number",
+      "## Notes",
+      "- The total is the main store, the shops, online and goods on the way. Wholesale is not in it.",
+      "- A place without a level is not watched. A place is never asked to give stock it needs for its own level."
     ],
     "report": {
-      "title": "28 Dec 2026: 3 low, 2 with nothing on order",
+      "title": "28 Dec 2026: 3 to order, 2 to move",
       "status": "TO DO",
       "period": "Stock at 08:00, Mon 28 Dec 2026 - units - AutoCount",
-      "headline": "3 of the 12 items on the list are low (4 of 31 sizes).",
+      "headline": "5 of the 6 items on the list are low (8 of 9 sizes).",
       "kpis": [],
       "sections": [
-        {"heading": "Low, nothing on order", "kind": "table",
-         "intro": "Stock is at or below the reorder level.",
-         "columns": [{"label": "Item", "align": "left"}, {"label": "Stock", "align": "right"},
-                      {"label": "Level", "align": "right"}, {"label": "On order", "align": "right"}],
+        {"heading": "Order, nothing on order yet", "kind": "table",
+         "intro": "Stock is at or below the level, and moving stock does not solve it.",
+         "columns": [{"label": "Item", "align": "left"}, {"label": "Stock", "align": "right"}, {"label": "Level", "align": "right"}],
          "rows": [
-           {"cells": ["Example Trail Jacket, Black", "5", "26", "0"], "tag": "New", "sub": "S: 0 of 9, M: 5 of 17"},
-           {"cells": ["Example Camp Mug, Green", "0", "4", "0"]}]},
-        {"heading": "Low, already on order", "kind": "table",
-         "columns": [{"label": "Item", "align": "left"}, {"label": "Stock", "align": "right"},
-                      {"label": "Level", "align": "right"}, {"label": "On order", "align": "right"}],
+           {"cells": ["Example Camp Mug, Green", "0", "4"], "sub": "Shops and online total: 0 of 4"},
+           {"cells": ["Example Trail Jacket, Black", "5", "26"], "sub": "Shops and online total: S 0 of 9; M 5 of 17", "tag": "New"},
+           {"cells": ["Example Wool Socks, Grey", "5", "5"], "sub": "Shops and online total: M 5 of 5"}]},
+        {"heading": "Order, already on order", "kind": "table",
+         "columns": [{"label": "Item", "align": "left"}, {"label": "Stock", "align": "right"}, {"label": "Level", "align": "right"}, {"label": "On order", "align": "right"}],
          "rows": [
-           {"cells": ["Example Wool Socks, Grey", "8", "14", "24"], "sub": "L: 8 of 14"}]},
+           {"cells": ["Example Wool Socks, Grey", "4", "6", "24"], "sub": "Example shop and website: L 4 of 6 (24 on order)"}]},
+        {"heading": "Move stock", "kind": "table",
+         "intro": "The place is low, and another place can spare enough.",
+         "columns": [{"label": "Item", "align": "left"}, {"label": "Stock", "align": "right"}, {"label": "Level", "align": "right"}, {"label": "Can spare", "align": "right"}],
+         "rows": [
+           {"cells": ["Example Trail Jacket, Black", "1", "3", "7"], "sub": "To Example shop and website, from Example main store 6, Example marketplaces 1: L 1 of 3"},
+           {"cells": ["Example Rain Shell, Blue", "2", "5", "10"], "sub": "To Example wholesale, from Example main store 10: M 2 of 5"}]},
         {"heading": "By place", "kind": "table",
-         "intro": "Sizes on the list that a place has run out of.",
-         "columns": [{"label": "Place", "align": "left"}, {"label": "Sold out", "align": "right"},
-                      {"label": "Refill", "align": "right"}, {"label": "Order", "align": "right"}],
+         "intro": "Sizes at or below the place's own level.",
+         "columns": [{"label": "Place", "align": "left"}, {"label": "Low", "align": "right"}, {"label": "Move", "align": "right"}, {"label": "Order", "align": "right"}],
          "rows": [
-           {"cells": ["Example shop and website", "2", "1", "1"]},
-           {"cells": ["Example marketplaces", "3", "2", "1"]},
-           {"cells": ["Example wholesale", "1", "0", "1"]}]},
-        {"heading": "Please fix in the stock master sheet", "kind": "bullets", "columns": [],
-         "rows": [{"cells": ["Row 12: the reorder level is not a whole number"]}]}
+           {"cells": ["Example shop and website", "2", "1", "1"], "sub": "3 sizes watched"},
+           {"cells": ["Example marketplaces", "1", "0", "0"], "sub": "3 sizes watched, 1 on the way"},
+           {"cells": ["Example wholesale", "1", "1", "0"], "sub": "1 size watched"}]},
+        {"heading": "Please fix in the stock master sheet", "kind": "bullets",
+         "columns": [],
+         "rows": [
+           {"cells": ["Row 12, Example marketplaces: the level is not a whole number"]}]}
       ],
-      "next": "Order what is low, and move stock to a place that can be refilled.",
+      "next": "Order the first list. Move what the Move stock list shows.",
       "notes": [
-        "Stock is the shops, online, the main store and goods on the way between them. Wholesale stock is not counted.",
-        "Refill: another place has some, or it is on the way. Order: nothing is left anywhere."
+        "The total is the main store, the shops, online and goods on the way. Wholesale is not in it.",
+        "A place without a level is not watched. A place is never asked to give stock it needs for its own level."
       ]
     }
   }]
@@ -227,36 +239,39 @@ All eight top-level keys are always there, and no others.
 | `week` | The Monday of the current Singapore week, `YYYY-MM-DD`. Accepted from that Monday to its Sunday, so a run by hand later in the week works |
 | `outcome` | `send`: exactly one notice, `hold_code` and `held_part` null. `held`: both filled, `notices` empty |
 | `hold_code` | `files_missing`, `stale_data`, `unreadable`, `tie_out` or `report_invalid` |
-| `held_part` | `stock` (the hourly stock files), `orders` (the open orders file), `levels` (the Reorder Level column in the stock master sheet), `state` (the job's own record) or `report` (the built report) |
+| `held_part` | `stock` (the hourly stock files), `orders` (the open orders file), `levels` (the Reorder Level columns in the stock master sheet), `state` (the job's own record) or `report` (the built report) |
 | notice | `kind` `RESTOCK_WEEKLY`, `ref` `week:<week>`, and `short`, `lines` and `report` as in [Input](#input) |
 
 What goes in the notice:
 
 | Field | Rule |
 | --- | --- |
-| `short` and the report's `title` | The same text: `<d Mon YYYY>: <n> low, <m> with nothing on order`, counted in items, or `<d Mon YYYY>: nothing is low`. The counts are of all low items, also when the tables are cut |
-| `headline` | How many of the tracked items and sizes are low, so lost levels show |
-| `status` | `TO DO` when something is low, `OK` when nothing is, `WARN` when the tables are cut |
-| Low tables | "Low, nothing on order" first, then "Low, already on order", with the four columns above. An item goes in the first table when any of its low sizes has nothing on order. The lowest stock against its level comes first, so a cut list loses the least urgent. A list over 25 rows goes on in a second table (`Low, nothing on order, 2 of 3`). An empty list has no table |
-| A row in them | One item and colour (at most 60 characters), then whole units: its low sizes added up. `sub`: those sizes as `<size>: <stock> of <level>` (at most 120), left out for a one-size item. `tag`: `New` when it was not low last week |
-| Most rows | 60 rows in both low tables together. With more low items, the last row says `And <n> more items` with the other three cells blank |
-| By place | Always there: one row for each of the three stock places (name at most 60 characters), counted in tracked sizes. **Sold out** is **Refill** plus **Order**. Refill: another place has some, or some is on the way. Order: nothing is left anywhere |
-| Bad cells | Last section, `Please fix in the stock master sheet`: bullets of at most 120 characters that name the row, at most 10. With more, the last one says how many |
-| Nothing low | The email still goes, with By place and no low tables. **Order** is then 0 for every place, because a size with nothing left anywhere is always low. `next` speaks of moving stock only, and is left out when no place needs a refill |
-| `lines` | The text-only fallback, 1-40 lines: the headline and the first table, as `report_lines` in `scripts/sales_weekly.py` writes them |
+| `short` and the report's `title` | The same text: `<d Mon YYYY>: <n> to order, <m> to move`, counted in items (a style in one colour). `to order` is the first table, so units already on order do not count. Both numbers are always there when one of them is not 0. Else `<d Mon YYYY>: nothing new to order or move`, or `<d Mon YYYY>: nothing is low`. The counts are of everything, also when a table is cut |
+| `headline` | How many of the items and sizes on the list are low, so lost levels show |
+| `status` | `TO DO` when there is something to order or move, else `OK`. `WARN` when a table is cut, or when a level column that had levels last week has none now |
+| `next` | `Order the first list.` and `Move what the Move stock list shows.`, each only when it applies, then `The full list is on the restock page.` when a table is cut. Left out when none applies |
+| Tables | In this order, and an empty one is left out: **Order, nothing on order yet** (Item, Stock, Level), **Order, already on order** (also On order), **Move stock** (also Can spare). The lowest stock against its level comes first, so a cut table loses the least urgent |
+| A row in them | One item and colour (at most 60 characters), and what it is low for: the total or one place. The figures are whole units, its low sizes added up. A size with nothing on order is always in the first table, also when another size of the same item is on order. A size low in total is listed under the total only |
+| `sub` | At most 200 characters: the total or the place, then each size as `<size> <stock> of <level>`, with ` (<n> on order)` in the second table and ` (count needed)` when AutoCount shows less than zero. The Move table says `To <place>, from <place> <units>, ...`. Sizes that do not fit are counted: `and <n> more sizes` |
+| `tag` | `New` when none of its sizes was low there in last week's email. Left out everywhere when last week had no email |
+| Most rows | 20 in each table. With more, the last one says `And <n> more on the restock page` and its other cells are blank |
+| By place | Always there: one row for each place with a level column (name at most 30 characters), counted in sizes. **Low** is **Move** plus **Order** plus what is on the way to it. `sub`: how many sizes it watches, or `No levels typed yet` |
+| Bad cells | Last section, `Please fix in the stock master sheet`: bullets of at most 120 characters that name the row and the column, at most 10. With more, the last one says how many |
+| `lines` | The text-only fallback, 1-40 lines: the headline, the first table with its `sub`, what to fix, and the notes |
 | Never | A price, a cost, an address or a supplier's terms. Goods on order are shown, never added to stock. Text is plain ASCII, so a trademark sign or an accent is changed first |
 
-The limits of 60 rows, 60 and 120 characters are lower than the shared report check, which does not enforce them. With more rows the tables can need a seventh section, and a report has at most six. An email over 80,000 characters also loses its tables and goes as plain `lines`. A test proves that the largest email within these limits keeps its tables.
+These limits are lower than the shared report check, which does not enforce them. An email over 80,000 characters would lose its tables and go as plain `lines`. A test proves that the largest email within these limits keeps its tables. The job checks its own email against these rules before it sends it, and holds the week when one is broken ([restock_list.md](restock_list.md#the-email-checks-itself)).
 
 What the job does with the answer:
 
 | Answer | Meaning | The job |
 | --- | --- | --- |
 | 200 | Sent, already sent, or the held alert went | Marks the week, or that held cause, done |
-| 503 | The send failed or was held back | Tries again at the next hour |
-| 400, 422, 502, 500 | The event was refused, the sender refused it, the call failed, or an internal error | Exits with an error and tries again at the next hour. 422 and 502 also leave a `STOCK-ISSUES` row in the log with the key above, which daily health counts |
+| 503 | The send failed or was held back | Tries again at the next hour, up to the 12:15 run on Monday |
+| 400, 422, 502, 500 | The event was refused, the sender refused it, the call failed, or an internal error | The same. 422 and 502 also leave a `STOCK-ISSUES` row in the log with the key above, which daily health counts |
+| None | n8n did not answer | The same. Nothing is logged in n8n, so only the task's own error shows it |
 
-Post a held event only from the last try on Monday (12:15): until then a held run just waits. The alert tells the reader that the job tries hourly up to 12:15 on Monday, that it can be run by hand until Sunday, and to read "A held week" in `docs/restock_list.md`. So the job's runbook needs that heading.
+The job posts a held event only from the last try on Monday (12:15): until then a held run just waits. A send that still fails at 12:15 raises no alert, because an alert would use the same route: the task then ends with an error every hour until the email is sent by hand. The alert tells the reader that the job tries hourly up to 12:15 on Monday, that it can be run by hand until Sunday, and to read "A held week" in `docs/restock_list.md`.
 
 ### Duplicates and flood
 
@@ -325,7 +340,7 @@ The four Data Table nodes carry `REPLACE_WITH_ALERT_LOG_TABLE_ID`: the ID of the
     - Update this one from the merged export. The new `buying_lead` setting and the new code must go in **one** update: the code refuses every kind (`NOTICE_SETTINGS`) while the setting is missing. Leave `buying_lead` as its placeholder. Keep every private value, `test_mode`, `live_kinds` and the credential.
     - Update `XB Ops Alert Email` (the two new names only), then `Stock Issues Monthly - Send` (its check and notes), keeping their private values and credentials. Publish each.
     - Read back: `active` true, `activeVersionId` equal to the new `versionId`, only those differences from the backups, and `RESTOCK_WEEKLY` not in `live_kinds`.
-    - The first email is the restock job's own first run, by hand, in test mode. It goes live with its own owner OK: fill `buying_lead` and `owner`, and add `RESTOCK_WEEKLY` to `live_kinds`.
+    - The first email is the restock job's own first run, by hand, in test mode (step 4 of [restock_list.md](restock_list.md#live-steps)). It goes live with its own owner OK (step 6 there): fill `buying_lead` and `owner`, and add `RESTOCK_WEEKLY` to `live_kinds`.
     - Rollback: re-apply the backups, `Stock Issues Monthly - Send` first.
 
 ## Rollback

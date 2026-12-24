@@ -1,0 +1,36 @@
+{
+  "_comment": "Example settings for scripts/restock_list.py (#292). Copy to a file OUTSIDE the clone, fill in every REPLACE value with the real place names, AutoCount place codes and column headers, then run: python scripts/restock_list.py check-settings --config <file>. The order of the places is the order in which they are asked to give stock. See docs/restock_list.md.",
+  "schema": "xb.restock_list.settings.v1",
+  "stock_folder": "REPLACE_WITH_FULL_PATH_TO_THE_AC2_STOCK_BALANCE_FOLDER",
+  "list_folder": "REPLACE_WITH_FULL_PATH_TO_THE_FOLDER_THE_RESTOCK_PAGE_READS",
+  "record_dir": "REPLACE_WITH_FULL_PATH_TO_A_PRIVATE_RECORD_FOLDER",
+  "max_age_minutes": 70,
+  "way_days": 14,
+  "consignment_groups": [],
+  "total": { "label": "Shops and online total", "header": "Reorder Level: Total" },
+  "places": [
+    { "id": "main", "label": "Example main store", "code": "REPLACE_WITH_MAIN_STORE_CODE", "header": null,
+      "in_total": true, "gives": true, "on_the_way": false },
+    { "id": "shop", "label": "Example shop and website", "code": "REPLACE_WITH_SHOP_CODE", "header": "Reorder Level: Example Shop",
+      "in_total": true, "gives": true, "on_the_way": false },
+    { "id": "market", "label": "Example marketplaces", "code": "REPLACE_WITH_MARKETPLACES_CODE", "header": "Reorder Level: Example Marketplaces",
+      "in_total": true, "gives": true, "on_the_way": false },
+    { "id": "wholesale", "label": "Example wholesale", "code": "REPLACE_WITH_WHOLESALE_CODE", "header": "Reorder Level: Example Wholesale",
+      "in_total": false, "gives": false, "on_the_way": false },
+    { "id": "way", "label": "On the way", "code": "REPLACE_WITH_ON_THE_WAY_CODE", "header": null,
+      "in_total": true, "gives": false, "on_the_way": true }
+  ],
+  "levels": {
+    "webhook_url": "http://127.0.0.1:5678/webhook/REPLACE_WITH_LEVELS_WEBHOOK_PATH",
+    "auth_header_name": "X-XB-Reorder-Levels",
+    "secret_credential_target": "REPLACE_WITH_LEVELS_CREDENTIAL_MANAGER_TARGET",
+    "timeout_seconds": 60
+  },
+  "send": {
+    "enabled": false,
+    "webhook_url": "http://127.0.0.1:5678/webhook/REPLACE_WITH_WEBHOOK_PATH",
+    "auth_header_name": "X-XB-Stock-Issues",
+    "secret_credential_target": "REPLACE_WITH_CREDENTIAL_MANAGER_TARGET",
+    "timeout_seconds": 10
+  }
+}

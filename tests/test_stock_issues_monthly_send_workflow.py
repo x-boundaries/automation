@@ -344,7 +344,7 @@ class RestockTests(NodeRuns, unittest.TestCase):
     def setUp(self):
         self.good, self.held = documented("send"), documented("held")
 
-    def with_report(self, short="28 Dec 2026: 63 low, 45 with nothing on order", **over):
+    def with_report(self, short="28 Dec 2026: 63 to order, 45 to move", **over):
         event = copy.deepcopy(self.good)
         event["notices"][0]["short"] = short
         event["notices"][0]["report"].update(over)
@@ -361,15 +361,18 @@ class RestockTests(NodeRuns, unittest.TestCase):
                          (True, "ACCOUNTS-TEST", sales.TEST_INBOX, "", sales.TEST_INBOX))
         self.assertEqual(r["raw"]["render_code"], "")
         message = sales.decode_raw(r["raw"]["raw"])
-        self.assertEqual(message["Subject"], "[ Weekly Restock Test ] 28 Dec 2026: 3 Low, 2 with Nothing on Order")
+        self.assertEqual(message["Subject"], "[ Weekly Restock Test ] 28 Dec 2026: 3 to Order, 2 to Move")
         text, html = (part.get_content().replace("\r\n", "\n") for part in message.iter_parts())
         self.assertTrue(text.startswith("TEST: would go to BUYING_LEAD\n"), text[:80])
         self.assertIn("X-BOUNDARIES - STOCK", html)
-        # The text part keeps the table: the item with its New tag, its figures, then its low sizes.
-        self.assertIn("LOW, NOTHING ON ORDER\nStock is at or below the reorder level.\nItem | Stock | Level | On order\n"
-                      "- Example Trail Jacket, Black [New] | 5 | 26 | 0\n    S: 0 of 9, M: 5 of 17\n", text)
-        self.assertIn("Place | Sold out | Refill | Order\n- Example shop and website | 2 | 1 | 1\n", text)
-        for word in ("Low, already on order", "By place", "Please fix in the stock master sheet", "Row 12"):
+        # The text part keeps the tables: the item with its New tag, its figures, then its low sizes.
+        self.assertIn("ORDER, NOTHING ON ORDER YET\nStock is at or below the level, and moving stock does not solve it.\n"
+                      "Item | Stock | Level\n- Example Camp Mug, Green | 0 | 4\n    Shops and online total: 0 of 4\n"
+                      "- Example Trail Jacket, Black [New] | 5 | 26\n    Shops and online total: S 0 of 9; M 5 of 17\n", text)
+        self.assertIn("Item | Stock | Level | Can spare\n- Example Trail Jacket, Black | 1 | 3 | 7\n    To Example shop and website, from "
+                      "Example main store 6, Example marketplaces 1: L 1 of 3\n", text)
+        self.assertIn("Place | Low | Move | Order\n- Example shop and website | 2 | 1 | 1\n    3 sizes watched\n", text)
+        for word in ("Order, already on order", "Move stock", "By place", "Please fix in the stock master sheet", "Row 12"):
             self.assertIn(word.upper(), text.upper())
             self.assertIn(word, html)
 
@@ -380,43 +383,18 @@ class RestockTests(NodeRuns, unittest.TestCase):
                          ("ACCOUNTS", "buying-lead@example.com", "", "owner@example.com"))
         message = sales.decode_raw(r["raw"]["raw"])
         self.assertEqual((message["Subject"], message["To"], message["Cc"], message["Bcc"]),
-                         ("[ Weekly Restock ] 28 Dec 2026: 3 Low, 2 with Nothing on Order", "buying-lead@example.com", None, None))
+                         ("[ Weekly Restock ] 28 Dec 2026: 3 to Order, 2 to Move", "buying-lead@example.com", None, None))
         self.assertNotIn("TEST", message.as_string())
         # The monthly stock issue kind being live does not switch this one on.
         (r,) = self.check(self.good, settings=SENDER_LIVE)
         self.assertEqual((r["accepted"]["system"], r["accepted"]["to"]), ("ACCOUNTS-TEST", sales.TEST_INBOX))
 
-    def test_the_documented_example_adds_up(self):
-        """The example is what the restock job is built from, so its own figures must follow the documented rules."""
-        report = self.good["notices"][0]["report"]
-        tables = {s["heading"]: s for s in report["sections"] if s["kind"] == "table"}
-        self.assertEqual(list(tables), ["Low, nothing on order", "Low, already on order", "By place"])
-        items = {name: tables[name]["rows"] for name in list(tables)[:2]}
-        for name, rows in items.items():
-            self.assertEqual([c["label"] for c in tables[name]["columns"]], ["Item", "Stock", "Level", "On order"])
-            for row in rows:
-                stock, level, on_order = map(int, row["cells"][1:])
-                self.assertLessEqual(stock, level)
-                self.assertEqual(on_order > 0, name == "Low, already on order")
-                sizes = re.findall(r"(\d+) of (\d+)", row.get("sub", ""))
-                if sizes:
-                    self.assertEqual((stock, level), tuple(sum(map(int, column)) for column in zip(*sizes)))
-        self.assertEqual([c["label"] for c in tables["By place"]["columns"]], ["Place", "Sold out", "Refill", "Order"])
-        for row in tables["By place"]["rows"]:
-            sold_out, refill, order = map(int, row["cells"][1:])
-            self.assertEqual(sold_out, refill + order)
-        low, bare = (len(items["Low, nothing on order"]) + len(items["Low, already on order"]), len(items["Low, nothing on order"]))
-        self.assertEqual(report["title"], "28 Dec 2026: %d low, %d with nothing on order" % (low, bare))
-        self.assertEqual(self.good["notices"][0]["short"], report["title"])
-
     def test_a_week_with_nothing_low_still_sends_an_email_with_the_places(self):
-        # A size with nothing left anywhere is always low, so no place has one to order.
-        places = [dict(s, rows=[{"cells": ["Example shop and website", "2", "2", "0"]}, {"cells": ["Example marketplaces", "1", "1", "0"]},
-                                {"cells": ["Example wholesale", "0", "0", "0"]}])
+        places = [dict(s, rows=[dict(row, cells=[row["cells"][0], "0", "0", "0"], sub="3 sizes watched") for row in s["rows"]])
                   for s in self.good["notices"][0]["report"]["sections"] if s["heading"] == "By place"]
         event = self.with_report(short="28 Dec 2026: nothing is low", title="28 Dec 2026: nothing is low", status="OK",
-                                 headline="None of the 12 items on the list is low.", sections=places,
-                                 next="Move stock to a place that can be refilled.")
+                                 headline="None of the 12 items on the list is low.", sections=places)
+        del event["notices"][0]["report"]["next"]
         (r,) = self.check(event, render=True)
         self.assertEqual(r["raw"]["render_code"], "")
         message = sales.decode_raw(r["raw"]["raw"])
@@ -424,18 +402,17 @@ class RestockTests(NodeRuns, unittest.TestCase):
         self.assertIn("Example shop and website", [part.get_content() for part in message.iter_parts()][1])
 
     def test_the_longest_email_the_contract_allows_still_has_its_tables(self):
-        """60 item rows, every text at its documented limit and full of characters that grow when escaped."""
-        columns, places = (self.good["notices"][0]["report"]["sections"][n]["columns"] for n in (0, 2))
-        row = {"cells": [("Example 'A' & 'B' jacket " * 3)[:60], "12,345", "12,345", "12,345"], "tag": "New",
-               "sub": ("XXL: 1,234 of 5,678, " * 6)[:120]}
-        sections = [{"heading": "Low, nothing on order, %d of 3" % n, "kind": "table", "columns": columns, "rows": [row] * size}
-                    for n, size in enumerate((25, 25, 1), 1)]
-        sections += [{"heading": "Low, already on order", "kind": "table", "columns": columns, "rows": [row] * 9},
-                     {"heading": "By place", "kind": "table", "intro": "i" * 200, "columns": places,
-                      "rows": [{"cells": [("Example 'shop' & website " * 3)[:60], "12,345", "12,345", "12,345"]}] * 3},
-                     {"heading": "Please fix in the stock master sheet", "kind": "bullets", "columns": [],
-                      "rows": [{"cells": [("Row 123: the 'level' is not a number & " * 4)[:120]]}] * 10}]
-        self.assertEqual(sum(len(s["rows"]) for s in sections[:4]), 60)
+        """Three tables of 20 rows, every text at its documented limit and full of characters that grow when escaped."""
+        by_heading = {s["heading"]: s for s in self.good["notices"][0]["report"]["sections"]}
+
+        def longest(heading, figures, rows):
+            name = ("Example 'A' & 'B' jacket " * 3)[:60 if heading != "By place" else 30]
+            row = {"cells": [name] + ["12,345,678"] * figures, "tag": "New", "sub": ("'XXL' & 'S' 1,234 of 5,678; " * 8)[:200]}
+            return dict(by_heading[heading], intro="i" * 200, rows=[row] * rows)
+        sections = [longest("Order, nothing on order yet", 2, 20), longest("Order, already on order", 3, 20), longest("Move stock", 3, 20),
+                    longest("By place", 3, 7),  # the reader takes 8 level columns: the total and 7 places
+                    {"heading": "Please fix in the stock master sheet", "kind": "bullets", "columns": [],
+                     "rows": [{"cells": [("Row 123: the 'level' is not a number & " * 4)[:120]]}] * 10}]
         (r,) = self.check(self.with_report(sections=sections, status="WARN", notes=["n" * 200] * 2, next="x" * 200),
                           settings=RESTOCK_LIVE, render=True)
         self.assertIs(r["accepted"]["valid"], True, r["accepted"])
@@ -446,7 +423,7 @@ class RestockTests(NodeRuns, unittest.TestCase):
                "unreadable": "something it needs is damaged, empty or not in the expected form", "tie_out": "do not match",
                "report_invalid": "did not pass the email check"}
         files = {"stock": "the hourly stock files", "orders": "the open orders file",
-                 "levels": "the Reorder Level column in the stock master sheet", "report": "the built report"}
+                 "levels": "the Reorder Level columns in the stock master sheet", "report": "the built report"}
         cases = [(code, part) for code in RESTOCK_CODES for part in RESTOCK_PARTS]
         events = [dict(self.held, hold_code=code, held_part=part) for code, part in cases]
         for (code, part), r in zip(cases, self.check(*events)):
@@ -514,10 +491,12 @@ class RestockTests(NodeRuns, unittest.TestCase):
                 self.assertEqual(r["out"], [{"json": {"valid": False, "reason": reason}}])
                 self.assertIsNone(r["call"])
 
-    def test_no_weeks_of_sales_or_order_quantities_are_left(self):
-        """The owner chose one reorder level (#292): these words belong to the rule it replaced."""
+    def test_no_words_of_the_rules_it_replaced_are_left(self):
+        """First weeks of sales, then one level for each size (#292): these words belong to those rules."""
         gone = re.compile(r"order now|order soon|weeks? left|short by|to order now|weeks of sales|weeks to cover|quiet until|"
-                          r"restock list workbook|core items?|evergreen|before a new order can arrive|restock_weekly\.(py|md)", re.I)
+                          r"restock list workbook|core items?|evergreen|before a new order can arrive|restock_weekly\.(py|md)|"
+                          r"refill|sold out|low, nothing on order|low, already on order|low, \S+ with nothing on order|reorder level column\b|"
+                          r"built next", re.I)
         paths = [sales.SENDER_RUNBOOK, ROOT / "docs" / "email_subjects.md", ROOT / "n8n-workflows" / "README.md",
                  ROOT / "n8n-workflows" / "accounts_notice_email.workflow.json", WORKFLOW]
         for path in paths:

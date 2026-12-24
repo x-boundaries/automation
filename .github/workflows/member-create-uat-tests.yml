@@ -336,6 +336,15 @@ on:
       - "n8n-workflows/stock_issues_monthly_send.workflow.json"
       - "tests/test_stock_issues_monthly.py"
       - "tests/test_stock_issues_monthly_send_workflow.py"
+      # The hourly restock list and its Monday email (#292): its script, installer, example settings, runbook, the
+      # n8n level reader and offline tests (made-up sheet and stock files, temp folders, fake poster). Exact entries.
+      - "scripts/restock_list.py"
+      - "scripts/install_restock_list_task.ps1"
+      - "config/restock_list.example.json"
+      - "docs/restock_list.md"
+      - "n8n-workflows/reorder_levels_read.workflow.json"
+      - "tests/test_restock_list.py"
+      - "tests/test_reorder_levels_read_workflow.py"
       # Shared Ask Claude engine for the dashboards (#246 Hub L2). The Windows suite runs
       # tests/test_xb_ask.py (Node over fake pages, fake tools and a scripted fake Claude). Exact entries.
       - "dashboards/shared/xb_ask.js"
