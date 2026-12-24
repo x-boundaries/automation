@@ -536,7 +536,9 @@ class MissedMatchEmailTests(unittest.TestCase):
         link = "Reply LINK (same person) or NOT SAME for each pair, with its codes, or forward this email to Claude."
         none = "Do what each row says first, or reply NOT SAME with its code, or forward this email to Claude."
         for cases, wanted in ((blocked, none), (blocked[:1], none), (blocked[1:], none), ([*blocked, near], none), ([*blocked, mm_case(4)], link),
-                              ([*blocked, mm_case(4, code="match_other_mobile")], link), ([mm_case(4, code="memberno_conflict")], link)):
+                              ([*blocked, mm_case(4, code="match_other_mobile")], link), ([mm_case(4, code="memberno_conflict")], none),
+                              ([mm_case(4, code="memberno_conflict"), mm_case(5, code="memberno_one_slip_away")], none),
+                              ([mm_case(4, code="memberno_conflict"), mm_case(5)], link)):
             for kind in ("new", "monday"):
                 with self.subTest(codes=[c["code"] for c in cases], kind=kind):
                     (result,) = self.run_cases([mm_event(kind, cases)])

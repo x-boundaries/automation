@@ -417,10 +417,10 @@ class CheckTests(Base):
         """A new kind of link in the sync fails this until someone decides it."""
 
         source = (ROOT / "directlocal" / "xb_member_sync.py").read_text(encoding="utf-8")
-        constants = {name: getattr(sync, name) for name in ("OLDER_MEMBER_LINK_CODE", "LINK_PAIR_CODE", "XT_CREATED_LINK_CODE")}
+        constants = {name: getattr(sync, name) for name in ("OLDER_MEMBER_LINK_CODE", "MATCH_RULE_LINK_CODE", "LINK_PAIR_CODE", "XT_CREATED_LINK_CODE")}
         found = set(re.findall(r'Decision\("LINK", "([a-z0-9_]+)"', source)) | set(re.findall(r'"matched", "([a-z0-9_]+)"', source))
         found |= set(re.findall(r'_bf2_link\(member, found, "([a-z0-9_]+)"', source))
-        found |= {constants[name] for name in re.findall(r'(?:Decision\("LINK", |"matched", |code = )([A-Z_]+_CODE)\b', source)}
+        found |= {constants[name] for name in re.findall(r'(?:Decision\("LINK", |"matched", |code = |_link_sign_up\([^\n]*, )([A-Z_]+_CODE)\b', source)}
         self.assertGreaterEqual(len(found), 11)
         self.assertEqual(found, ef.COVERED_LINK_CODES | ef.NOT_COVERED_LINK_CODES)
         self.assertFalse(ef.COVERED_LINK_CODES & ef.NOT_COVERED_LINK_CODES)

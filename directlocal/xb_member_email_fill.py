@@ -74,7 +74,7 @@ EMAIL_WIDTH = dl.AUTOCOUNT_FIELD_WIDTHS["email_address"]
 # with is in one of the two sets (a test reads the sync's source), so a new
 # kind of link is never filled before someone decided it.
 COVERED_LINK_CODES = frozenset({
-    sync.OLDER_MEMBER_LINK_CODE, sync.LINK_PAIR_CODE, "memberno_and_created_time_match", "phone_and_name_match",
+    sync.OLDER_MEMBER_LINK_CODE, sync.MATCH_RULE_LINK_CODE, sync.LINK_PAIR_CODE, "memberno_and_created_time_match", "phone_and_name_match",
     "backfill_member_no", "backfill_phone_and_name", "initial_link_member_no", "bf2_phone_and_name", "shopify_phone_and_name_match",
 })
 # Matched by email, or made with whatever email there was: a blank there now
