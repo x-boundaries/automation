@@ -38,7 +38,7 @@ def _parser() -> argparse.ArgumentParser:
     sub.add_parser("keep-alive", help="visit the statement page once with the saved sign-in; no download")
     listing = sub.add_parser("list", help="list the statement months; no download")
     listing.add_argument("--shapes", action="store_true", help="also print every request as a shape")
-    download = sub.add_parser("download", help="download and file one month's statement")
+    download = sub.add_parser("download", help="download and file one month's statement, and copy it to the shared drive folder")
     download.add_argument("--month", help="statement month as YYYY-MM (default: last month, Singapore time)")
     download.add_argument("--shapes", action="store_true", help="also print every request as a shape")
     return parser
@@ -86,6 +86,7 @@ def main(argv: list[str] | None = None) -> int:
             "account_source": {"operation": config.account_source.operation,
                                "field": config.account_source.field_text},
             "alert": config.alert.enabled,
+            "shared_drive_copy": config.drive_dir is not None,
         })
     if args.command == "sign-in":
         result = SignInConsole(config, today=today_sgt, check=not args.no_run,

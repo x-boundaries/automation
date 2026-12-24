@@ -48,7 +48,8 @@
   "files": {"label": "REPLACE_WITH_FILE_LABEL"},
   "paths": {
     "state_dir": "C:\\REPLACE_WITH_PRIVATE_STATE_FOLDER",
-    "staging_dir": "C:\\REPLACE_WITH_STAGING_FOLDER"
+    "staging_dir": "C:\\REPLACE_WITH_STAGING_FOLDER",
+    "drive_dir": null
   },
   "timeouts": {"step_ms": 30000, "download_ms": 60000}
 }

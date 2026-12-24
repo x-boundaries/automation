@@ -2434,6 +2434,44 @@ class BirthdayDecisionTests(BirthdayBase):
         row = self.rows()[0]
         self.assertEqual((row["tag"], row["reason"], row["basis"], row["member_no"]), (BDAY, "link_voided", "voided", None))
 
+    def test_an_undone_link_takes_both_tags_off_and_so_the_discounts(self):  # #268 row 60
+        for code in (sync.LINK_PAIR_CODE, sync.OLDER_MEMBER_LINK_CODE, "memberno_and_created_time_match", "initial_link_member_no"):
+            with self.subTest(code=code):
+                self.tearDown()
+                self.setUp()
+                make_undone_sync_ledger(self.sync_root, STORE_GID, SHOP, code)
+                self.private |= {customer_gid(1), customer_gid(2), sg(1), sg(2)}
+                self.shopify.add(1, [TAG, BDAY], birthday=NOV)
+                self.shopify.add(2, [TAG, BDAY], birthday=NOV)  # an ordinary link keeps both
+                self.book.add(sg(1)), self.book.add(sg(2))
+                result = self.run_tool()
+                self.assertEqual(sorted(self.shopify.writes), [("remove", customer_gid(1), [BDAY]), ("remove", customer_gid(1), [TAG])])
+                self.assertEqual({(row["reason"], row["basis"]) for row in self.rows()}, {("link_voided", "voided")})
+                self.assertEqual(result["alerts"], [])
+
+    def test_an_undone_link_with_a_claim_or_linked_again_keeps_the_tags(self):  # #268 row 60
+        for what in ("claim", "linked again"):
+            with self.subTest(what=what):
+                self.tearDown()
+                self.setUp()
+                make_undone_sync_ledger(self.sync_root, STORE_GID, SHOP)
+                self.private |= {customer_gid(1), customer_gid(2), sg(1), sg(2)}
+                if what == "claim":
+                    self.make_core([(1, sg(1))])
+                else:
+                    ledger = sync.SyncLedger(self.sync_root, check_custody=False)
+                    try:
+                        with ledger.tx() as conn:  # the row link-pair --apply adds after an undo
+                            conn.execute(f"INSERT INTO lu.pair_relinks({sync.LINK_COLUMNS}) VALUES (?, ?, ?, 'matched', ?, ?)",
+                                         (customer_gid(1), sg(1), sync.member_no_key(sg(1)), sync.LINK_PAIR_CODE, "2026-12-01T00:00:00Z"))
+                    finally:
+                        ledger.close()
+                for n in (1, 2):
+                    self.shopify.add(n, [TAG, BDAY], birthday=NOV)
+                    self.book.add(sg(n))
+                result = self.run_tool()
+                self.assertEqual((self.shopify.writes, result["alerts"]), ([], []))
+
     def test_d13_a_tag_with_no_basis_is_left_with_an_alert(self):
         self.shopify.add(1, [BDAY], birthday=NOV)
         self.shopify.add(2, [TAG, BDAY])  # fix round 1: no month on record (another valid month comes off: SectionNineTests)
