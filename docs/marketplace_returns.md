@@ -60,13 +60,13 @@ SiteGiant is the source of the monthly figures, and no month needs Shopee's file
 
 - **Order by order:** each order counts in the month it was placed. Never compare a month's total of Shopee's files with a month here: Shopee's files go by the day the money moved.
 - **It adds up:** for every order, the income file (`Income` and `Adjustment`) must equal the balance report to the cent. The report's own running balance and totals must add up too, so a missing line is found.
-- **Money taken back that SiteGiant does not show** is taken off the net sales of its order.
-  - For a part of the goods, Shopee takes back the same part of what it had paid out. That part comes off when it fits some of the units on the invoice, to the cent.
-  - When it is all that was left of the payout, or a refund on an order with one unit, the whole sale comes off.
-- **The same return on SiteGiant's list counts once.** SiteGiant's figure stays, and the deduction only confirms it.
+- **Money taken back that SiteGiant does not show:** Shopee's file is right (owner decision INT-AUT520-024). It counts as money given back in the month the order was placed, and it does not hold the order. The note of the order says `taken back by Shopee, not shown in SiteGiant`. Nobody has to ask Shopee.
+  - **How much net sales come off:** Shopee takes back what it had paid out, which is the sale less its fees. So the same part of the sale comes off: half of the payout is half of the sale.
+  - A refund can hold a few dollars more, for the parcel. They are left out when the rest is the price of some of the goods on the invoice in one way only. Otherwise they stay in, so the part can be a few dollars too large.
+- **The same return on SiteGiant's list counts once.** SiteGiant's figure stays, and the deduction only confirms it. When Shopee took back more than that return, the rest counts too.
 - **Money that Shopee gave back again** leaves the sale as it was.
-- **Anything else is named and never guessed.** The sale stays in net sales, and the order stays Provisional with `Shopee took money back after the payout, and nothing proves for which goods`. Look at that order in Shopee.
-- **A closed return settles** once the check has passed the return time of its order: by the deduction, or as a sale that stands when there is none.
+- **What the files do not say clearly is named and never guessed.** The order stays Provisional with `Shopee's own files do not show clearly what it took back after the payout`. That is only so for a kind of line nobody has seen yet, for two files that contradict each other, and when Shopee took back less than the return on SiteGiant's list or the coins for that return are not known.
+- **A closed return settles** by the deduction. Without one, the sale stands once the check has passed the return time of its order.
 - **Late charges get a name:** a late affiliate commission, for example, is no unknown adjustment any more.
 - **The coins** come from the income file. See [Shopee coins](#shopee-coins).
 
@@ -171,7 +171,7 @@ Nobody checks old orders by hand, and there is no cut-off by amount (owner decis
 **What these rules do not settle.** The order stays Provisional, and `Still open` says why:
 
 - **`return closed on the list`:** give [Shopee's own files](#shopees-own-files-an-extra-check) past the return time of the order. The screen names these orders, and `not_final.csv` has the amount.
-- **`Shopee took money back after the payout`:** look at the order in Shopee. Its own files do not prove which goods it was for.
+- **`Shopee's own files do not show clearly what it took back`:** see [Shopee's own files](#shopees-own-files-an-extra-check) for when that is so. `shopee_own_files.csv` has the amount.
 - **`the order has a platform rebate too`:** no part return of such an order has been seen yet, so nobody knows how Shopee shares the rebate.
 - **`the buyer's refund does not fit what the buyer paid`:** the refund is 0 or more than the buyer paid. First check the coins, if you typed them.
 - **`the payment report with this order was exported before the return time was over`:** export that month again and run again. For Lazada's share of a refund, the return time starts at the order's last entry.
