@@ -332,8 +332,22 @@ def _workbook_rows(path, pick, name=None):
         raise StatementError(f"{name}: not a readable workbook") from None
 
 
+def export_day(path, name):
+    """The day a SiteGiant workbook was exported. It is written inside the workbook, so a copy or a download keeps it."""
+    try:
+        with zipfile.ZipFile(path) as archive:
+            made = ET.fromstring(archive.read("docProps/core.xml")).findtext("{http://purl.org/dc/terms/}created")
+    except (KeyError, ET.ParseError):
+        made = None
+    except (zipfile.BadZipFile, OSError):
+        raise StatementError(f"{name}: not a readable workbook") from None
+    if not made:
+        raise StatementError(f"{name}: the workbook does not say when it was exported; export it from SiteGiant again")
+    return to_day(made, f"{name}, day of the export")
+
+
 def export_tables(path):
-    """Yield (file name, rows) for a workbook with one sheet, or for each such workbook inside a zip file."""
+    """Yield (file name, workbook, rows) for a workbook with one sheet, or for each such workbook inside a zip file."""
     only_sheet = lambda book: next(iter(book.sheets)) if len(book.sheets) == 1 else None  # noqa: E731
     name = Path(path).name
     try:
@@ -343,7 +357,7 @@ def export_tables(path):
     except (zipfile.BadZipFile, OSError):
         raise StatementError(f"{name}: not a readable workbook or zip file") from None
     for label, source in inside or [(name, path)]:
-        yield label, _workbook_rows(source, only_sheet, label)
+        yield label, source, _workbook_rows(source, only_sheet, label)
 
 
 # ---------------------------------------------------------------------------------------------

@@ -119,7 +119,7 @@
 
   /* rule(data): the rule in words, for "How this is worked out". */
   function rule(data) {
-    return "Net sales per order from the platform's own report, without GST, matched with AutoCount order by order. An order is Confirmed when it is paid out, no return of it is open or half shown, more than " +
+    return "Net sales per order from the platform's own report, without GST, matched with AutoCount order by order. When Shopee finished an order and the report never got its amounts, AutoCount's net sale is used once the return time is over. An order is Confirmed when it is paid out, no return of it is open or half shown, more than " +
       plural(data.returnDays, "day has", "days have") + " passed since it was placed, and AutoCount agrees or the difference has a reason. A day or month becomes Confirmed when none of its orders is open, and a month only once it is over. " +
       "A Confirmed figure stays; a later change is a row of its own, so today's figure is the two rows added. A day is rounded to the cent on its own, so the days can differ from their month by a few cents.";
   }
