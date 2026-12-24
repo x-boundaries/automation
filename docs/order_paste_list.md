@@ -14,15 +14,18 @@ Staff drop a supplier's confirmed order in a folder. The server PC checks every 
 | The last prices | `ac2_purchase_documents_latest.json.gz`, from the AR/AP export (`purchase_documents.enabled`, off today). Same age limit. Without it (`prices_folder` is `null`) every summary says PRICES WERE NOT COMPARED |
 | The result | `<orders folder>/<supplier>/Checked/<file> - checked.xlsx` |
 
-A file is checked once. It is checked again when the file changes, or when its result is deleted. A result that a person changed is kept until then. A file that was refused, or that waits for a fresh item list, is tried again on every run.
+A file is checked once. It is checked again when the file changes, or when its result is deleted, damaged or without its sheet Summary. A result that a person changed is kept until then. A file that was refused, that waits for a fresh item list or that failed is tried again on every run. A file that fails never stops the others: it gets a result of its own that says NOT CHECKED.
 
 ## The rules
 
-- **The layout is never guessed.** A supplier's folder has one or more layouts: the exact headings of the columns. Capitals and extra blanks make no difference. All the headings must stand in one row, in the first 40 rows, on exactly one sheet. Otherwise the file is refused, and the summary names the headings it looked for.
+- **The layout is never guessed.** A supplier's folder has one or more layouts: the exact headings of the columns. Capitals and extra blanks make no difference. All the headings must stand in one row, in the first 40 rows, on exactly one sheet. Otherwise the file is refused, and the summary names the headings it looked for. It is also refused when the headings stand twice on the sheet, or when that sheet is hidden.
+- **Nothing is left out without a word.** Each row of the sheet is a line, a total, or named under What was read, and so is each other sheet with rows and each column that is not used. "All lines are in the paste list" shows only when no sheet and no row with a number was left unread. A row with a quantity but no code and no price is a line that is held, also below the total. Hidden rows count as lines and are named.
+- **A number is used only when the cell says plainly that it is one.** A date, TRUE, a formula without a saved result, a number of 1,000,000,000 or more, and text such as 1.250 that can mean two things are held. In a CSV file parted by `;` or tabs, 1,250 is held too, and in any CSV file a row with more cells than the heading row.
 - **An item is found by barcode or exact item code**, never by its name. The item code column counts only when the barcode cell is empty. A code that differs by a blank, a zero at the start or a capital is shown, not used.
 - **Not in the paste list, with the reason:** not found (a new item), two items fit, item switched off, quantity not a whole number above zero, price not a number above zero, another currency, the same item twice in one order, no order number where the layout has that column.
-- **A price rise** above `price_rise_percent` (5) stays in the paste list, in yellow, and is shown under Check first. The last price is the one of the newest order, receipt or invoice in the same currency, after discount. Several on one day: the lowest.
-- **The total:** units and amount of the file against the supplier's own total, when the layout says where it stands. A last row that holds only the sum of the quantities counts as the supplier's total too.
+- **A price rise** above `price_rise_percent` (5), or a fall above `price_fall_percent` (50, for a slipped decimal point), stays in the paste list, in yellow, and is shown under Check first. The last price is the one of the newest order, receipt or invoice in the same currency and the same unit, after discount. Several on one day: the lowest.
+- **The unit is AutoCount's.** The job does not convert boxes or sets into pieces; every summary says so.
+- **The total:** units and amount of the file against the supplier's own total, when the layout says where it stands. When no row has that label, a last row that holds only the sum of the quantities counts as the supplier's total.
 - **Rows without a quantity** are shown as faults. For a price list with an order column, set `rows_without_quantity` to `not_ordered`: they are then only counted.
 - **Text stays text.** Codes keep their blanks and zeros, and no cell can run as a formula.
 
@@ -38,11 +41,12 @@ Copy [`config/order_paste_list.example.json`](../config/order_paste_list.example
 | `prices_folder` | The Drive folder with the purchase price file, or `null` while that file is off |
 | `max_age_minutes` | `180`: how old both may be |
 | `price_rise_percent` | `5`: a price above this rise is shown under Check first |
+| `price_fall_percent` | `50`: the same for a fall |
 | `paste_tested_on` | `null` until the paste is proved, then the day (`2026-12-31`). While it is `null`, every summary warns |
 | `paste_columns` | The columns of Ready to paste, in the order of AutoCount's screen. Each has a `heading` and either a `field` (`item_code`, `description`, `unit`, `quantity`, `price`, `tax_code`) or a fixed `text` (may be empty). Code, quantity and price are required |
 | `suppliers` | One entry per folder: `folder`, `currency`, `overseas`, `tax_code` (empty for overseas; AutoCount's code for a local supplier) and `layouts` |
 
-A layout has a `name`, its `columns` (field to heading: `barcode` or `item_code` or both, `quantity`, `price`, and if the file has them `currency`, `order_no`, `description`), and if needed `totals` (`units` and `amount`, each with the `label` of the row and the `column` where the figure stands) and `rows_without_quantity`.
+A layout has a `name`, its `columns` (field to heading: `barcode` or `item_code` or both, `quantity`, `price`, and if the file has them `currency`, `order_no`, `description`), and if needed `totals` (`units` and `amount`, each with the `label` of the row and the `column` where the figure stands), `not_lines` (how a cell begins in a row that is never an order line, such as `FOB SGD`) and `rows_without_quantity`.
 
 **A new supplier or layout:** add it to the settings, run `check-settings`, make the folder. Files that were refused before are checked by themselves on the next run. Compare the first result with an order that is already in AutoCount.
 
@@ -51,7 +55,7 @@ A layout has a `name`, its `columns` (field to heading: `barcode` or `item_code`
 | The task prints | Meaning | Do |
 | --- | --- | --- |
 | `"waiting"` above 0 | The item list or price file is missing, damaged or too old | Check Google Drive for desktop on the server PC, then the hourly export's own alerts. The task catches up by itself |
-| `"failed"` above 0 | A file or a result could not be read or written: Drive is still syncing, or someone has it open | Nothing at first: it is tried again. If it stays, close the file or restart Google Drive |
+| `"failed"` above 0 | A file or a result could not be read or written (Drive is still syncing, or someone has it open), or the check itself has a fault with this file | Nothing at first: it is tried again. If the result says NOT CHECKED YET, close the file or restart Google Drive. If it says that the check itself has a fault, report it with the file |
 | `orders_folder_missing` | The order folder is not there | Check Google Drive for desktop, then the settings |
 | `settings_...` | The settings file is not valid | Correct the key it names |
 | `internal_error` | A bug | Report it with the time |

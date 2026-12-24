@@ -4,7 +4,7 @@ Runs on the server PC as the scheduled task \\XB\\XB-OrderPasteList, every 10 mi
 (.xlsx or .csv) into the supplier's folder. Each run looks for files without a result and, for each one,
 
   1. finds the order lines by the exact headings that the settings name for this supplier (its layouts). A file that
-     fits no layout is refused: nothing is guessed,
+     fits no layout is refused: nothing is guessed. What the job does not read or use is named in the summary,
   2. finds each line's item in the hourly AutoCount item list by barcode or exact item code, never by its name,
   3. compares each price with the last one in AutoCount's purchase documents,
   4. writes "<file> - checked.xlsx" into the folder Checked beside the file: a summary, what to check first, and the
@@ -30,8 +30,10 @@ import csv
 import hashlib
 import io
 import re
+import struct
 import sys
 import zipfile
+import zlib
 import xml.etree.ElementTree as ET
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -59,14 +61,20 @@ HEADING_ROWS = 40  # how far down the headings may start
 MAX_TEXT = 200
 
 SETTINGS_KEYS = {"schema", "orders_folder", "stock_folder", "prices_folder", "max_age_minutes", "price_rise_percent",
-                 "paste_tested_on", "paste_columns", "suppliers"}
+                 "price_fall_percent", "paste_tested_on", "paste_columns", "suppliers"}
 SUPPLIER_KEYS = {"folder", "currency", "overseas", "tax_code", "layouts"}
-LAYOUT_KEYS = {"name", "columns", "totals", "rows_without_quantity"}
+LAYOUT_KEYS = {"name", "columns", "totals", "not_lines", "rows_without_quantity"}
 COLUMN_FIELDS = {"barcode", "item_code", "quantity", "price", "currency", "order_no", "description"}
 PASTE_FIELDS = ("item_code", "description", "unit", "quantity", "price", "tax_code")
 PASTE_NEEDS = ("item_code", "quantity", "price")
 FOLDER_RE = re.compile(r"^[^\x00-\x1f<>:\"/\\|?*]{1,80}$")
 NOT_TEXT_RE = re.compile("[\x00-\x1f\x7f\ud800-\udfff\ufffe\uffff]+")
+# What a damaged or odd workbook can raise while it is read from memory.
+UNREADABLE = (zipfile.BadZipFile, zlib.error, struct.error, ET.ParseError, EOFError, OSError, RuntimeError, LookupError, ValueError,
+              TypeError, AttributeError)
+A_DATE, NO_RESULT = "a date", "a formula without a result"  # the text of a cell that holds no usable value
+DATE_FORMATS = {str(n) for n in (*range(14, 23), *range(27, 37), *range(45, 48), *range(50, 59))}  # Excel's own ones
+LARGEST_NUMBER = 10 ** 9
 NUMBER_RE = re.compile(r"^-?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?(?:[eE][+-]?\d{1,2})?$", re.ASCII)
 
 
@@ -89,9 +97,9 @@ def _layout(raw):
     sw._require(isinstance(totals, dict) and set(totals) <= {"units", "amount"}
                 and all(isinstance(t, dict) and set(t) == {"label", "column"} and all(_words(v) for v in t.values())
                         for t in totals.values()), code)
-    empty = raw.get("rows_without_quantity", "check")
-    sw._require(empty in ("check", "not_ordered"), code)
-    return Layout(raw["name"], columns, totals, empty == "not_ordered")
+    empty, not_lines = raw.get("rows_without_quantity", "check"), raw.get("not_lines", [])
+    sw._require(empty in ("check", "not_ordered") and isinstance(not_lines, list) and all(map(_words, not_lines)), code)
+    return Layout(raw["name"], columns, totals, tuple(map(_same, not_lines)), empty == "not_ordered")
 
 
 def _supplier(raw):
@@ -113,7 +121,8 @@ def parse_settings(raw):
     s = {key: sw._folder(raw[key], "settings_%s_invalid" % key) for key in ("orders_folder", "stock_folder")}
     s["prices_folder"] = None if raw["prices_folder"] is None else sw._folder(raw["prices_folder"], "settings_prices_folder_invalid")
     sw._require(sw._int_in(raw["max_age_minutes"], 10, 1440), "settings_max_age_minutes_invalid")
-    sw._require(sw._int_in(raw["price_rise_percent"], 0, 100), "settings_price_rise_percent_invalid")
+    for key in ("price_rise_percent", "price_fall_percent"):
+        sw._require(sw._int_in(raw[key], 0, 100), "settings_%s_invalid" % key)
     tested = raw["paste_tested_on"]
     try:
         sw._require(tested is None or date.fromisoformat(tested).isoformat() == tested, "settings_paste_tested_on_invalid")
@@ -129,8 +138,8 @@ def parse_settings(raw):
     sw._require(isinstance(raw["suppliers"], list) and bool(raw["suppliers"]), "settings_suppliers_invalid")
     suppliers = {s.folder.casefold(): s for s in map(_supplier, raw["suppliers"])}
     sw._require(len(suppliers) == len(raw["suppliers"]), "settings_suppliers_invalid")
-    s.update(max_age_minutes=raw["max_age_minutes"], price_rise_percent=raw["price_rise_percent"], paste_tested_on=tested,
-             paste_columns=columns, suppliers=suppliers)
+    s.update(max_age_minutes=raw["max_age_minutes"], price_rise_percent=raw["price_rise_percent"],
+             price_fall_percent=raw["price_fall_percent"], paste_tested_on=tested, paste_columns=columns, suppliers=suppliers)
     return s
 
 
@@ -139,6 +148,7 @@ class Layout:
     name: str
     columns: dict  # field -> heading
     totals: dict  # "units" or "amount" -> the label of the row and the heading of the column it stands in
+    not_lines: tuple  # how the cell begins that marks a row as no order line
     empty_is_not_ordered: bool
 
 
@@ -174,21 +184,57 @@ class Line:
     problems: list = field(default_factory=list)
     is_new: bool = False
     item: dict = None  # AutoCount's item, once found
-    rise: str = ""
+    price_change: str = ""  # a rise or fall above the set level
+    is_rise: bool = False
 
     @property
     def ready(self):
         return not self.problems
 
 
+@dataclass(frozen=True)
+class Row:
+    """One row of a sheet that has something in it."""
+
+    number: int  # as Excel shows it
+    cells: dict  # column -> text
+    hidden: bool = False
+    unclear: frozenset = frozenset()  # columns with a number that can mean two things: 1.250
+    width: int = 0  # the cells of a CSV row
+
+    def plain_number(self, column):
+        return None if column in self.unclear else number(self.cells.get(column))
+
+
+@dataclass(frozen=True)
+class Table:
+    """One sheet of the file."""
+
+    rows: list
+    hidden: bool = False
+
+
 @dataclass
 class Order:
-    """The lines of one file and what the supplier's own totals say."""
+    """The lines of one file, what the supplier's own totals say, and all that is not a line."""
 
     layout: Layout
-    lines: list
-    not_ordered: int
-    totals: dict  # "units" and "amount": Decimal or None
+    sheet: str
+    lines: list = field(default_factory=list)
+    totals: dict = field(default_factory=lambda: {"units": None, "amount": None})
+    not_ordered: int = 0
+    hidden_lines: list = field(default_factory=list)  # this and the next five: row numbers
+    not_read: list = field(default_factory=list)
+    above: list = field(default_factory=list)
+    words: list = field(default_factory=list)
+    sums: list = field(default_factory=list)
+    known: list = field(default_factory=list)
+    unread_sheets: list = field(default_factory=list)  # [(name, how many rows)]
+    unused_columns: list = field(default_factory=list)
+
+    @property
+    def is_read_whole(self):
+        return not (self.unread_sheets or self.not_read)
 
 
 def _same(text):
@@ -205,7 +251,8 @@ def number(text):
     text = (text or "").strip()
     if not NUMBER_RE.match(text):
         return None
-    return tidy(round(Decimal(text.replace(",", "")), 6))
+    value = Decimal(text.replace(",", ""))
+    return tidy(round(value, 6)) if abs(value) < LARGEST_NUMBER else None
 
 
 def tidy(value):
@@ -232,18 +279,73 @@ def code_text(raw):
     return (text if text.isdigit() else raw), False
 
 
+class _OrderWorkbook(ms._Workbook):
+    """The shared Excel reader, plus what decides whether a cell can be trusted: hidden sheets and rows, dates, TRUE,
+    and formulas that were saved without their result."""
+
+    def __init__(self, archive):
+        super().__init__(archive)
+        book = ET.fromstring(archive.read("xl/workbook.xml"))
+        self.hidden = {s.get("name") for s in book.iter(ms._M + "sheet") if s.get("state", "visible") != "visible"}
+        self._date_styles = self._read_date_styles(archive) if "xl/styles.xml" in archive.namelist() else set()
+
+    @staticmethod
+    def _read_date_styles(archive):
+        """The style numbers that show a number as a date or a time."""
+        styles = ET.fromstring(archive.read("xl/styles.xml"))
+        dates = set(DATE_FORMATS)
+        for own in styles.iter(ms._M + "numFmt"):
+            code = re.sub(r'"[^"]*"|\\.|_.|\*.', "", own.get("formatCode") or "")  # without quoted and escaped text
+            is_date = re.search(r"\[(h+|m+|s+)\]", code, re.I) or re.search("[dmyhs]", re.sub(r"\[[^\]]*\]", "", code), re.I)
+            (dates.add if is_date else dates.discard)(own.get("numFmtId"))
+        looks = styles.find(ms._M + "cellXfs")
+        return {str(n) for n, look in enumerate(looks if looks is not None else ()) if look.get("numFmtId") in dates}
+
+    def table(self, sheet):
+        rows, number_ = [], 0
+        for element, cells in self._elements(sheet):
+            number_ = int(element.get("r") or number_ + 1)
+            texts = {column: text for column, cell in cells if (text := self._text(cell)) is not None and text.strip()}
+            typed = {column for column, cell in cells if cell.get("t") in ("s", "str", "inlineStr")}
+            # A number that was typed as text: 1.250 is a thousand to one supplier and a price to another.
+            unclear = frozenset(c for c in typed & set(texts) if re.fullmatch(r"\s*-?\d{1,3}(\.\d{3})+\s*", texts[c], re.ASCII))
+            if texts:
+                rows.append(Row(number_, texts, element.get("hidden") in ("1", "true"), unclear))
+        return Table(rows, sheet in self.hidden)
+
+    def _text(self, cell):
+        kind, value = cell.get("t") or "n", cell.find(ms._M + "v")
+        if value is None and cell.find(ms._M + "f") is not None:
+            return NO_RESULT
+        if kind == "d" or kind == "n" and value is not None and value.text and (cell.get("s") or "0") in self._date_styles:
+            return A_DATE
+        text = super()._text(cell)
+        return {"1": "TRUE", "0": "FALSE"}.get(text, text) if kind == "b" else text
+
+
+def _read_csv(data):
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = data.decode("cp1252", "replace")
+    mark = max(",;\t", key=text[:4096].count)
+    # Where the comma does not part the cells it may be the decimal mark, so 1.250 and 1,250 can both mean two things.
+    two_ways = re.compile(r"\s*-?\d{1,3}([.,]\d{3})+\s*", re.ASCII) if mark != "," else None
+    rows = []
+    for number_, row in enumerate(csv.reader(io.StringIO(text), delimiter=mark), 1):
+        cells = {column: cell for column, cell in enumerate(row) if cell.strip()}
+        unclear = frozenset(c for c, cell in cells.items() if two_ways and two_ways.fullmatch(cell))
+        if cells:
+            rows.append(Row(number_, cells, unclear=unclear, width=len(row)))
+    return {"CSV": Table(rows)}
+
+
 def read_sheets(name, data):
-    """{sheet name: [(row number, {column: text})]} of an .xlsx or .csv file."""
+    """{sheet name: Table} of an .xlsx or .csv file."""
     kind = Path(name).suffix.lower()
     if kind == ".csv":
         try:
-            text = data.decode("utf-8-sig")
-        except UnicodeDecodeError:
-            text = data.decode("cp1252", "replace")
-        first = text[:4096]
-        mark = max(",;\t", key=first.count)
-        try:
-            return {"CSV": [(n, dict(enumerate(row))) for n, row in enumerate(csv.reader(io.StringIO(text), delimiter=mark), 1)]}
+            return _read_csv(data)
         except csv.Error:
             raise Refused("The file cannot be opened. Open it in Excel, save it as a new .xlsx file and drop that one.") from None
     if kind not in (".xlsx", ".xlsm"):
@@ -251,92 +353,141 @@ def read_sheets(name, data):
                       "drop that file. A PDF or a scan has to be typed into Excel first.")
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
-            book = ms._Workbook(archive)
-            return {sheet: list(book.numbered_rows(sheet)) for sheet in book.sheets}
-    except (zipfile.BadZipFile, OSError, RuntimeError, KeyError, IndexError, ValueError, ET.ParseError):
+            book = _OrderWorkbook(archive)
+            return {sheet: book.table(sheet) for sheet in book.sheets}
+    except UNREADABLE:
         raise Refused("The file cannot be opened: it is damaged or has a password. Open it in Excel, save it as a new .xlsx "
                       "file without a password and drop that one.") from None
 
 
 def _find_table(sheets, supplier):
-    """(layout, rows, heading row's position): the one sheet and layout whose headings are all there."""
+    """(sheet name, layout, heading row's position): the one sheet and layout whose headings are all there, once."""
     found, twice = [], []
-    for sheet, rows in sheets.items():
+    for sheet, table in sheets.items():
         for layout in supplier.layouts:
             wanted = {_same(h) for h in layout.columns.values()}
-            for at, (_, cells) in enumerate(rows[:HEADING_ROWS]):
-                headings = [_same(t) for t in cells.values() if t]
-                if wanted <= set(headings):
-                    twice += [h for h in layout.columns.values() if headings.count(_same(h)) > 1]
-                    found.append((sheet, layout, rows, at))
-                    break
+            heads = [at for at, row in enumerate(table.rows) if wanted <= set(map(_same, row.cells.values()))]
+            if not heads or heads[0] >= HEADING_ROWS:
+                continue
+            if len(heads) > 1:
+                raise Refused("The headings stand more than once on sheet %s, in rows %s. Put each table in a file of its own."
+                              % (sheet, " and ".join(str(table.rows[at].number) for at in heads)))
+            headings = [_same(t) for t in table.rows[heads[0]].cells.values()]
+            twice += [h for h in layout.columns.values() if headings.count(_same(h)) > 1]
+            found.append((sheet, layout, heads[0]))
     if not found:
         raise Refused("No sheet has the headings that are set up for %s. Needed in one row, spelled like this: %s. Put the "
                       "headings back, or ask for this new layout to be set up." % (supplier.folder, ", or ".join(
                           " + ".join(layout.columns.values()) for layout in supplier.layouts)))
     if len(found) > 1:
         raise Refused("More than one table looks like the order: %s. Keep only the right one in the file."
-                      % ", ".join("sheet %s (%s)" % (sheet, layout.name) for sheet, layout, _, _ in found))
+                      % ", ".join("sheet %s (%s)" % (sheet, layout.name) for sheet, layout, _ in found))
     if twice:
         raise Refused("This heading stands twice in the heading row: %s. Rename the one that is not meant." % ", ".join(twice))
-    return found[0][1:]
+    if sheets[found[0][0]].hidden:
+        raise Refused("The order stands on the hidden sheet %s. Unhide it if it is the right one, or put the headings back on the "
+                      "sheet that is." % found[0][0])
+    return found[0]
 
 
-def _own_total(rows, at, total):
-    """(the supplier's own total or None, the row positions of its label). Two rows with the label: unknown."""
-    column = next((c for c, t in rows[at][1].items() if t and _same(t) == _same(total["column"])), None)
-    places = [n for n, (_, cells) in enumerate(rows)
-              if n != at and any(t and _same(t) == _same(total["label"]) for t in cells.values())]
-    return (number(rows[places[0]][1].get(column)) if len(places) == 1 else None), places
+class _OrderReader:
+    """Puts every row of the order's sheet in one place: a line, a total, or one of the lists of rows that are no line."""
+
+    def __init__(self, sheets, supplier):
+        sheet, self._layout, at = _find_table(sheets, supplier)
+        self._supplier, self._rows, self._at, self._head = supplier, sheets[sheet].rows, at, sheets[sheet].rows[at]
+        self._column = {f: self._column_of(heading) for f, heading in self._layout.columns.items()}
+        self._labels = {_same(total["label"]) for total in self._layout.totals.values()}
+        self.order = Order(self._layout, sheet)
+        self.order.unread_sheets = [(name, len(table.rows)) for name, table in sheets.items() if name != sheet and table.rows]
+        self.order.unused_columns = [t for c, t in sorted(self._head.cells.items()) if c not in self._column.values()]
+
+    def _column_of(self, heading):
+        return next((c for c, t in self._head.cells.items() if _same(t) == _same(heading)), None)
+
+    def read(self):
+        order = self.order
+        labelled = {key: self._own_total(key, total) for key, total in self._layout.totals.items()}
+        order.above = [row.number for row in self._rows[:self._at] if not self._has_label(row)]
+        unlabelled = None
+        for row in self._rows[self._at + 1:]:
+            where = self._place(row)
+            if where == "line":
+                order.lines.append(self._line(row))
+                order.hidden_lines += [row.number] if row.hidden else []
+                unlabelled = None  # a sum with lines below it is not the supplier's total
+            elif where == "not ordered":
+                order.not_ordered += 1
+            elif where is not None:
+                getattr(order, where).append(row.number)
+                if where == "sums":
+                    unlabelled = row.plain_number(self._column["quantity"])
+        if not order.lines:
+            raise Refused("There are no lines under the headings.")
+        if unlabelled is not None and not labelled.get("units"):
+            order.totals["units"] = unlabelled
+        return order
+
+    def _has_label(self, row):
+        return any(_same(t) in self._labels for t in row.cells.values())
+
+    def _own_total(self, key, total):
+        """Sets the supplier's own total. A label on two rows: unknown. Returns whether there is any row with the label."""
+        rows = [row for n, row in enumerate(self._rows) if n != self._at and _same(total["label"]) in map(_same, row.cells.values())]
+        if len(rows) == 1:
+            self.order.totals[key] = rows[0].plain_number(self._column_of(total["column"]))
+        return bool(rows)
+
+    def _place(self, row):
+        """What the row is: "line", "not ordered", None for a labelled total, or the name of the list it belongs in."""
+        filled = {f for f, c in self._column.items() if c in row.cells}
+        codes = [_same(row.cells[self._column[f]]) for f in filled & {"barcode", "item_code"}]
+        if all(code in self._labels for code in codes) and self._has_label(row):
+            return None
+        if all(code.startswith(self._layout.not_lines) for code in codes) \
+                and any(_same(t).startswith(self._layout.not_lines) for t in row.cells.values()):
+            return "known"
+        if not codes and not filled & {"quantity", "price"}:
+            return "not_read" if any(NUMBER_RE.match(t.strip()) or t in (NO_RESULT, A_DATE) for t in row.cells.values()) else "words"
+        if self._layout.empty_is_not_ordered and "quantity" not in filled:
+            return "not ordered"
+        if filled == {"quantity"} and len(self.order.lines) > 1 \
+                and row.plain_number(self._column["quantity"]) == sum(line.quantity or 0 for line in self.order.lines):
+            return "sums"
+        return "line"
+
+    def _line(self, row):
+        cell = {f: row.cells.get(c) for f, c in self._column.items()}
+
+        def shown(f):
+            text = NOT_TEXT_RE.sub(" ", cell.get(f) or "").strip()[:MAX_TEXT] or "empty"
+            return text + " (thousands or decimals?)" if self._column.get(f) in row.unclear else text
+
+        code = cell["barcode"] if not _empty(cell.get("barcode")) else cell.get("item_code") or ""
+        order_no = "" if _empty(cell.get("order_no")) else NOT_TEXT_RE.sub(" ", code_text(cell["order_no"])[0]).strip()
+        line = Line(row.number, order_no, code, "" if _empty(cell.get("description")) else shown("description"),
+                    row.plain_number(self._column["quantity"]), row.plain_number(self._column["price"]))
+        if row.width > self._head.width:
+            line.problems.append("The row has more cells than the heading row: a comma inside a number moves the cells after it")
+        if line.quantity is None or line.quantity <= 0 or line.quantity != line.quantity.to_integral_value():
+            line.problems.append("The quantity is not a whole number above zero: %s" % shown("quantity"))
+            line.quantity = None
+        if line.price is None or line.price <= 0:
+            line.problems.append("The price is not a number above zero: %s" % shown("price"))
+            line.price = None
+        if "currency" in cell and shown("currency").upper() != self._supplier.currency:
+            line.problems.append("The currency is %s, not %s" % (shown("currency"), self._supplier.currency))
+        if order_no in (A_DATE, NO_RESULT):
+            line.problems.append("The order number is %s" % order_no)
+            line.order_no = ""
+        elif "order_no" in cell and not order_no:
+            line.problems.append("No order number")
+        return line
 
 
 def read_order(name, data, supplier):
-    """Every line of the file, or Refused. A row that is no line is a total, a note without code and price, or empty."""
-    layout, rows, at = _find_table(read_sheets(name, data), supplier)
-    column = {f: next(c for c, t in rows[at][1].items() if t and _same(t) == _same(h)) for f, h in layout.columns.items()}
-    totals, total_rows = {"units": None, "amount": None}, []
-    for key, total in layout.totals.items():
-        totals[key], places = _own_total(rows, at, total)
-        total_rows += places
-    below = min((p for p in total_rows if p > at), default=len(rows))
-    lines, not_ordered = [], 0
-    for n, (row, cells) in enumerate(rows[at + 1:], at + 1):
-        cell = {f: cells.get(c) for f, c in column.items()}
-        has_code = not (_empty(cell.get("barcode")) and _empty(cell.get("item_code")))
-        if not has_code and (n in total_rows or _empty(cell["price"]) and (n > below or _empty(cell["quantity"]))):
-            continue
-        if layout.empty_is_not_ordered and _empty(cell["quantity"]):
-            not_ordered += 1
-            continue
-        if len(lines) > 1 and all(_empty(t) for f, t in cell.items() if f != "quantity") \
-                and number(cell["quantity"]) == sum(line.quantity or 0 for line in lines):
-            totals["units"] = number(cell["quantity"])  # a total without a label: nothing but the sum of the lines above
-            continue
-        lines.append(_line(row, cell, supplier, "order_no" in column))
-    if not lines:
-        raise Refused("There are no lines under the headings.")
-    return Order(layout, lines, not_ordered, totals)
-
-
-def _line(row, cell, supplier, has_order_no):
-    def shown(f):
-        return NOT_TEXT_RE.sub(" ", cell.get(f) or "").strip()[:MAX_TEXT] or "empty"
-
-    code = cell["barcode"] if not _empty(cell.get("barcode")) else cell.get("item_code") or ""
-    order_no = "" if _empty(cell.get("order_no")) else NOT_TEXT_RE.sub(" ", code_text(cell["order_no"])[0]).strip()
-    line = Line(row, order_no, code, "" if _empty(cell.get("description")) else shown("description"),
-                number(cell["quantity"]), number(cell["price"]))
-    if line.quantity is None or line.quantity <= 0 or line.quantity != line.quantity.to_integral_value():
-        line.problems.append("The quantity is not a whole number above zero: %s" % shown("quantity"))
-        line.quantity = None
-    if line.price is None or line.price <= 0:
-        line.problems.append("The price is not a number above zero: %s" % shown("price"))
-        line.price = None
-    if "currency" in cell and shown("currency").upper() != supplier.currency:
-        line.problems.append("The currency is %s, not %s" % (shown("currency"), supplier.currency))
-    if has_order_no and not order_no:
-        line.problems.append("No order number")
-    return line
+    """The Order in the file, or Refused."""
+    return _OrderReader(read_sheets(name, data), supplier).read()
 
 
 # --------------------------------------------------------------------------------------------- #
@@ -363,6 +514,9 @@ class ItemList:
         """Sets line.item, or says why not."""
         if _empty(line.code):
             line.problems.append("No barcode or item code")
+            return
+        if line.code in (A_DATE, NO_RESULT):
+            line.problems.append("The code is %s: type it again as text" % line.code)
             return
         text, shortened = code_text(line.code)
         codes = set()
@@ -392,7 +546,7 @@ class LastPrices:
         self.as_of, self._payload = as_of, payload
 
     def of(self, supplier):
-        """{item code: (day, price)}. On one day the lowest price counts, so that a rise is never missed."""
+        """{(item code, unit): (day, price)}. On one day the lowest price counts, so that a rise is never missed."""
         # Overseas documents had GST taken out by mistake, so there the amount as keyed is the price.
         amount = "amount" if supplier.overseas else "amount_before_tax"
         newest = {}
@@ -404,9 +558,10 @@ class LastPrices:
                 if not quantity or not total or quantity < 0 or total < 0:
                     continue
                 day, price = document["day"], tidy(round(total / quantity, 4))
-                known = newest.get(line["item"])
+                key = line["item"], _same(line["unit"] or "")
+                known = newest.get(key)
                 if known is None or day > known[0] or day == known[0] and price < known[1]:
-                    newest[line["item"]] = (day, price)
+                    newest[key] = (day, price)
         return newest
 
 
@@ -441,7 +596,7 @@ def _age(settings):
 # The checks
 # --------------------------------------------------------------------------------------------- #
 
-def check_order(order, supplier, items, prices, rise_percent):
+def check_order(order, supplier, items, prices, rise_percent, fall_percent):
     """Matches and checks every line. Returns how many found items have no earlier price (None: not compared)."""
     rows_of = defaultdict(list)
     for line in order.lines:
@@ -459,13 +614,15 @@ def check_order(order, supplier, items, prices, rise_percent):
     for line in order.lines:
         if line.item is None or line.price is None:
             continue
-        if line.item["code"] not in last:
+        key = line.item["code"], _same(line.item["uom"] or "")
+        if key not in last:
             unknown += 1
             continue
-        day, before = last[line.item["code"]]
-        if line.price * 100 > before * (100 + rise_percent):
-            line.rise = "Price up %s%%: %s on %s, now %s" % (
-                tidy(round((line.price / before - 1) * 100, 1)), before, day, line.price)
+        day, before = last[key]
+        line.is_rise = line.price * 100 > before * (100 + rise_percent)
+        if line.is_rise or line.price * 100 < before * (100 - fall_percent):
+            line.price_change = "Price %s %s%%: %s on %s, now %s" % (
+                "up" if line.is_rise else "down", tidy(round(abs(line.price / before - 1) * 100, 1)), before, day, line.price)
     return unknown
 
 
@@ -478,11 +635,23 @@ NUMBER = Style()
 HEAD = Style(bold=True, fill="D9E2EC", number_format="@")
 BIG = Style(bold=True, size=14, number_format="@")
 ALARM = Style(bold=True, size=14, color="B00020", number_format="@")
+NOT_READ = Style(bold=True, color="B00020", number_format="@")
 BOLD = Style(bold=True, number_format="@")
-RISE, RISE_TEXT = Style(fill="FFE699"), Style(fill="FFE699", number_format="@")
+MOVED, MOVED_TEXT = Style(fill="FFE699"), Style(fill="FFE699", number_format="@")
 
 
-class _Table:
+def _ranges(numbers):
+    """[3, 4, 5, 9] as "3 to 5, 9"."""
+    runs = []
+    for n in numbers:
+        if runs and n == runs[-1][1] + 1:
+            runs[-1][1] = n
+        else:
+            runs.append([n, n])
+    return ", ".join(str(a) if a == b else "%d to %d" % (a, b) for a, b in runs)
+
+
+class _SheetWriter:
     """Appends rows to a sheet. Text is always a text cell, so nothing in it can run as a formula."""
 
     def __init__(self, book, name, widths):
@@ -513,8 +682,8 @@ def _sheet_names(order_numbers):
     names = {}
     for n, order_no in enumerate(order_numbers, 1):
         name = "%s %s" % (READY, re.sub(r"[\[\]:*?/\\']", "-", order_no))
-        if len(name) > 31 or name.casefold() in {known.casefold() for known in names.values()}:
-            name = "%s (%d)" % (READY, n)
+        while len(name) > 31 or name.casefold() in {known.casefold() for known in names.values()}:
+            name, n = "%s (%d)" % (READY, n), n + 1
         names[order_no] = name
     return names
 
@@ -522,7 +691,7 @@ def _sheet_names(order_numbers):
 def message_book(title, name, text):
     """The result of a file that was not checked."""
     book = Workbook()
-    table = _Table(book, SUMMARY, [120])
+    table = _SheetWriter(book, SUMMARY, [120])
     table.add(title, text=ALARM)
     table.add("File: " + name)
     table.add(text)
@@ -547,17 +716,19 @@ class ResultBook:
         return book
 
     def _summary(self, book):
-        table = _Table(book, SUMMARY, [46, 18, 12, 16, 34])
+        table = _SheetWriter(book, SUMMARY, [46, 18, 12, 16, 34])
         lines, own = self.order.lines, self.order.totals
         held = [line for line in lines if not line.ready]
-        rises = [line for line in lines if line.rise]
         everything = _figures(lines)
-        gaps = {key: value - own[key] for key, value in zip(("units", "amount"), everything[1:]) if own[key] is not None}
+        gaps = {key: tidy(value - own[key]) for key, value in zip(("units", "amount"), everything[1:]) if own[key] is not None}
         if held:
             table.add("THE PASTE LIST IS NOT COMPLETE: %d of %d lines %s not in it. See '%s'." % (
                 len(held), len(lines), "is" if len(held) == 1 else "are", CHECK_FIRST), text=ALARM)
-        else:
+        elif self.order.is_read_whole:
             table.add("All %d lines are in the paste list." % len(lines), text=BIG)
+        if not self.order.is_read_whole:
+            table.add("PARTS OF THE FILE WERE NOT READ, see 'What was read' below: look there for order lines. %d of the %d lines that "
+                      "were read are in the paste list." % (len(lines) - len(held), len(lines)), text=ALARM)
         if any(gaps.values()):
             table.add("THE TOTAL DIFFERS FROM THE SUPPLIER'S OWN. Find out why before you save the order.", text=ALARM)
         if self.prices is None:
@@ -587,11 +758,16 @@ class ResultBook:
         table.add()
         table.add("New items", sum(line.is_new for line in lines))
         if self.prices is not None:
-            table.add("Price rises above %d%%" % self.settings["price_rise_percent"], len(rises))
+            changed = [line.is_rise for line in lines if line.price_change]
+            table.add("Price rises above %d%%" % self.settings["price_rise_percent"], sum(changed))
+            table.add("Price falls above %d%%" % self.settings["price_fall_percent"], len(changed) - sum(changed))
             table.add("No earlier price in %s" % self.supplier.currency, self.unknown_prices)
-        if self.order.not_ordered:
-            table.add("Rows without a quantity, taken as not ordered", self.order.not_ordered)
+        self._what_was_read(table)
         table.add()
+        units = sorted({line.item["uom"] or "no unit" for line in lines if line.item})
+        if units:
+            table.add("Quantities and prices are taken per unit of AutoCount (%s). Does the supplier count in boxes or sets? Then "
+                      "correct both." % ", ".join(units))
         if "currency" not in self.order.layout.columns:
             table.add("The file does not name a currency: its prices are taken as %s." % self.supplier.currency)
         if self.supplier.overseas:
@@ -609,27 +785,48 @@ class ResultBook:
         table.add("To check this file again, delete this result. A new one comes within about 10 minutes.")
         table.add(FINGERPRINT, self.fingerprint)
 
+    def _what_was_read(self, table):
+        """Everything in the file that is no line, with its place."""
+        order = self.order
+        table.add()
+        table.add("What was read", text=HEAD)
+        table.add("Sheet that was read", order.sheet)
+        for name, rows in order.unread_sheets:
+            table.add("SHEET NOT READ", name, "%d rows" % rows, text=NOT_READ)
+        if order.not_read:
+            table.add("ROWS NOT READ", _ranges(order.not_read), text=NOT_READ)
+        for title, rows in (("Hidden rows that are lines too", order.hidden_lines), ("Rows above the headings", order.above),
+                            ("Row that is only the sum of the lines above it", order.sums), ("Rows of words only", order.words),
+                            ("Rows that the settings name as no order line", order.known)):
+            if rows:
+                table.add(title, _ranges(rows))
+        if order.not_ordered:
+            table.add("Rows without a quantity, taken as not ordered", order.not_ordered)
+        if order.unused_columns:
+            table.add("Columns that were not used", ", ".join(order.unused_columns))
+
     def _check_first(self, book):
-        table = _Table(book, CHECK_FIRST, [10, 18, 18, 60, 14, 40, 10, 14, 40])
+        table = _SheetWriter(book, CHECK_FIRST, [10, 18, 18, 60, 14, 40, 10, 14, 40])
         table.add("Row in the file", "Order number", "Code in the file", "Reason", "In the paste list", "Name in the file",
                   "Quantity", "Price", "Item in AutoCount", text=HEAD)
         rank = {True: 0, False: 2}
-        shown = [line for line in self.order.lines if line.problems or line.rise]
-        for line in sorted(shown, key=lambda line: 1 if line.rise else rank[line.is_new]):
-            reason = "; ".join(([line.rise] if line.rise else []) + line.problems)
+        shown = [line for line in self.order.lines if line.problems or line.price_change]
+        for line in sorted(shown, key=lambda line: 1 if line.price_change else rank[line.is_new]):
+            reason = "; ".join(([line.price_change] if line.price_change else []) + line.problems)
             item = "%s %s" % (line.item["code"], line.item["description"] or "") if line.item else ""
             table.add(line.row, line.order_no, line.code, reason, "Yes" if line.ready else "No", line.description,
-                      line.quantity, line.price, item, text=RISE_TEXT if line.rise else TEXT, figure=RISE if line.rise else NUMBER)
+                      line.quantity, line.price, item, text=MOVED_TEXT if line.price_change else TEXT,
+                      figure=MOVED if line.price_change else NUMBER)
 
     def _ready(self, book, sheet, lines):
         columns = self.settings["paste_columns"]
-        table = _Table(book, sheet, [16 if c.get("field") != "description" else 50 for c in columns])
+        table = _SheetWriter(book, sheet, [16 if c.get("field") != "description" else 50 for c in columns])
         table.add(*(c["heading"] for c in columns), text=HEAD)
         for line in lines:
             values = {"item_code": line.item["code"], "description": line.item["description"] or "", "unit": line.item["uom"] or "",
                       "quantity": line.quantity, "price": line.price, "tax_code": self.supplier.tax_code}
             table.add(*(values[c["field"]] if "field" in c else c["text"] for c in columns),
-                      text=RISE_TEXT if line.rise else TEXT, figure=RISE if line.rise else NUMBER)
+                      text=MOVED_TEXT if line.price_change else TEXT, figure=MOVED if line.price_change else NUMBER)
 
 
 # --------------------------------------------------------------------------------------------- #
@@ -651,25 +848,43 @@ class PasteListRun:
             return sw.EXIT_POST_FAILED, {"ok": False, "code": "orders_folder_missing"}
         for source in self._sources():
             self.counts["files"] += 1
-            try:
-                outcome = self._one(source)
-            except OSError:  # Drive is still fetching it, or someone holds it: the next run tries again.
-                outcome = "failed"
-            self.counts[outcome] += 1
+            self.counts[self._one(source)] += 1
         ok = not (self.counts["waiting"] or self.counts["failed"])
         return (sw.EXIT_OK if ok else sw.EXIT_POST_FAILED), {"ok": ok, **self.counts}
 
     def _sources(self):
         folders = [self.root] + sorted(p for p in self.root.iterdir() if p.is_dir() and p.name.casefold() != RESULT_FOLDER.casefold())
         for folder in folders:
-            for path in sorted(folder.iterdir()):
+            try:
+                paths = sorted(folder.iterdir())
+            except OSError:  # one folder that Drive cannot show now does not hold the others
+                self.counts["failed"] += 1
+                continue
+            for path in paths:
                 if path.is_file() and not path.name.startswith(("~$", ".")) and path.name.casefold() != "desktop.ini":
                     yield path
 
     def _one(self, source):
+        """What became of this file. Whatever goes wrong with it stays with it: the next file still gets its turn."""
+        target = source.parent / RESULT_FOLDER / (source.name + RESULT_ENDING)
+        try:
+            return self._result_of(source, target)
+        except OSError:  # Drive is still fetching it, or someone holds it. A result that is there stays.
+            title, text = "NOT CHECKED YET", "The file or its result cannot be opened now. Close it in Excel: it is tried again by itself."
+            write = not target.exists()
+        except Exception:  # noqa: BLE001 - a fault of this job, told to staff and counted; see the note above
+            title, text = "NOT CHECKED", "This file cannot be checked because of a fault in the check itself. Tell the automation team."
+            write = True
+        if write:
+            try:
+                self._write(target, message_book(title, source.name, text))
+            except OSError:
+                pass  # counted as failed either way
+        return "failed"
+
+    def _result_of(self, source, target):
         data = b"" if source.stat().st_size > MAX_FILE_BYTES or source.suffix.lower().startswith(".g") else source.read_bytes()
         fingerprint = hashlib.sha256(data).hexdigest()
-        target = source.parent / RESULT_FOLDER / (source.name + RESULT_ENDING)
         if self._is_done(target, fingerprint):
             return "kept"
         try:
@@ -695,22 +910,22 @@ class PasteListRun:
         if self._autocount is None:
             self._autocount = read_items(self.settings, self.now), read_prices(self.settings, self.now)
         items, prices = self._autocount
-        unknown = check_order(order, supplier, items, prices, self.settings["price_rise_percent"])
+        unknown = check_order(order, supplier, items, prices, self.settings["price_rise_percent"],
+                              self.settings["price_fall_percent"])
         return ResultBook(source.name, supplier, order, unknown, items, prices, self.settings, self.now, fingerprint).build()
 
     @staticmethod
     def _is_done(target, fingerprint):
-        """A finished result of this very file, or a workbook that a person made of it. Never one that says NOT CHECKED."""
+        """Whether the result is of this very file. Its Summary says so, also when a person added notes to it."""
         try:
-            with zipfile.ZipFile(target) as archive:
-                book = ms._Workbook(archive)
-                rows = list(book.rows(SUMMARY)) if SUMMARY in book.sheets else []
-        except (zipfile.BadZipFile, FileNotFoundError, KeyError, IndexError, ValueError, ET.ParseError):
+            data = target.read_bytes()
+        except FileNotFoundError:
             return False
-        known = next((row.get(1) for row in rows if row.get(0) == FINGERPRINT), None)
-        if known is not None:
-            return known == fingerprint
-        return not (rows and (rows[0].get(0) or "").startswith("NOT CHECKED"))
+        try:
+            with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                return any(row.get(0) == FINGERPRINT and row.get(1) == fingerprint for row in ms._Workbook(archive).rows(SUMMARY))
+        except UNREADABLE:
+            return False
 
     @staticmethod
     def _write(target, book):

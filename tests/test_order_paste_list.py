@@ -20,7 +20,7 @@ import unittest
 import unittest.mock
 import xml.etree.ElementTree as ET
 import zipfile
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
@@ -55,7 +55,8 @@ COLUMNS = {"barcode": "ITEMCODE", "quantity": "Qty", "price": "Unit"}
 OUTDOOR = {
     "folder": "Example Outdoor", "currency": "JPY", "overseas": True, "tax_code": "",
     "layouts": [{"name": "order sheet", "columns": {**COLUMNS, "description": "Name"},
-                 "totals": {"units": {"label": "TOTAL", "column": "Qty"}, "amount": {"label": "FOB JPY", "column": "Qty"}}}],
+                 "totals": {"units": {"label": "TOTAL", "column": "Qty"}, "amount": {"label": "FOB JPY", "column": "Qty"}},
+                 "not_lines": ["FOB SGD"]}],
 }
 KNIVES = {
     "folder": "Example Tools", "currency": "USD", "overseas": True, "tax_code": "",
@@ -81,15 +82,39 @@ HEAD = ["ITEMCODE", "Name", "Qty", "Unit"]
 
 
 def write_xlsx(path, sheets):
-    """sheets: {name: [[cell, ...], ...]}; None leaves a cell out."""
+    """sheets: {name: [[cell, ...], ...]}; None leaves a cell out, (value, number format) gives it a format."""
     book = xlsx.Workbook()
     for name, rows in sheets.items():
         sheet = book.add_sheet(name)
         for r, row in enumerate(rows, 1):
             for c, value in enumerate(row, 1):
+                value, look = value if isinstance(value, tuple) else (value, "General")
                 if value is not None:
-                    sheet.set(r, c, value)
+                    sheet.set(r, c, value, xlsx.Style(number_format=look))
     book.save(path)
+
+
+def edit(path, part, *changes):
+    """Change the text of one part inside a workbook, for what the small writer cannot make."""
+    with zipfile.ZipFile(path) as archive:
+        parts = {name: archive.read(name) for name in archive.namelist()}
+    for old, new in changes:
+        assert old.encode() in parts[part], old
+        parts[part] = parts[part].replace(old.encode(), new.encode())
+    with zipfile.ZipFile(path, "w") as archive:
+        for name, data in parts.items():
+            archive.writestr(name, data)
+
+
+def damage(path):
+    """Spoil some bytes inside the first sheet; the zip file itself still opens."""
+    with zipfile.ZipFile(path) as archive:
+        sheet = archive.getinfo("xl/worksheets/sheet1.xml")
+    data = bytearray(path.read_bytes())
+    start = sheet.header_offset + 30 + len(sheet.filename) + 60
+    for at in range(start, start + 40):
+        data[at] ^= 0xFF
+    path.write_bytes(bytes(data))
 
 
 def cells(path):
@@ -120,7 +145,7 @@ class PasteFolder(unittest.TestCase):
         self.as_of = self.prices_as_of = NOW.replace(minute=0)
         self.raw = {
             "schema": opl.SETTINGS_SCHEMA, "orders_folder": str(self.orders), "stock_folder": str(self.stock),
-            "prices_folder": str(self.prices), "max_age_minutes": 180, "price_rise_percent": 5,
+            "prices_folder": str(self.prices), "max_age_minutes": 180, "price_rise_percent": 5, "price_fall_percent": 50,
             "paste_tested_on": "2026-12-28", "paste_columns": copy.deepcopy(PASTE),
             "suppliers": copy.deepcopy([OUTDOOR, KNIVES, WOOL, LOCAL]),
         }
@@ -139,7 +164,7 @@ class PasteFolder(unittest.TestCase):
         self.documents[kind].append({
             "key": "1", "number": "FAKE-1", "day": day, "supplier_code": "400-X001", "currency": currency,
             "tax_inclusive": inclusive,
-            "lines": [{"item": code, "quantity": quantity, "unit_price": price, "amount": amount,
+            "lines": [{"item": code, "unit": "PCS", "quantity": quantity, "unit_price": price, "amount": amount,
                        "amount_before_tax": amount, **line}]})
 
     def write_autocount(self):
@@ -368,7 +393,7 @@ class PriceTests(PasteFolder):
     def test_above_the_level_only(self):
         self.bought(JACKET_S, "100")
         self.assertIsNone(self.rise("105", name="A.xlsx")[1])
-        self.assertIsNone(self.rise("60", name="B.xlsx")[1])
+        self.assertIsNone(self.rise("50", name="B.xlsx")[1])
         self.assertEqual(self.rise("105.1", name="C.xlsx")[1], "Price up 5.1%: 100 on 2026-11-01, now 105.1")
         self.raw["price_rise_percent"] = 10
         self.assertIsNone(self.rise("110", name="D.xlsx")[1])
@@ -400,6 +425,32 @@ class PriceTests(PasteFolder):
             self.bought(JACKET_S, price)
         self.assertEqual(self.rise("120")[1], "Price up 20%: 100 on 2026-11-01, now 120")
 
+    def test_a_price_far_below_the_last_one_is_shown_too(self):
+        self.bought(JACKET_S, "11049")
+        summary, reason = self.rise("110.49")
+        self.assertEqual(reason, "Price down 99%: 11049 on 2026-11-01, now 110.49")
+        self.assertIn("Price rises above 5% | 0", summary)
+        self.assertIn("Price falls above 50% | 1", summary)
+
+    def test_a_price_is_compared_within_the_same_unit_only(self):
+        self.bought(JACKET_S, "1200", unit="BOX")
+        summary, reason = self.rise("100", name="A.xlsx")
+        self.assertIsNone(reason)
+        self.assertIn("No earlier price in JPY | 1", summary)
+        self.bought(JACKET_S, "50", day="2026-10-01", unit="pcs")
+        self.assertIn("50 on 2026-10-01", self.rise("100", name="B.xlsx")[1])
+        self.item(JACKET_S, uom="SET")
+        self.assertIsNone(self.rise("100", name="C.xlsx")[1])
+
+    def test_the_unit_of_the_figures_is_said(self):
+        self.assertIn("per unit of AutoCount (PCS)", self.rise("100")[0])
+
+    def test_a_price_file_in_another_form_waits(self):
+        for change in ({"schema": "xb.other"}, {"schema_version": 2}):
+            with self.subTest(change=change):
+                self.documents = {"orders": [], "receipts": [], "invoices": [], **change}
+                self.assertIn("price file", self.check([HEAD, [JACKET_S, "x", 1, 5]], exit_code=1)[0])
+
     def test_without_the_price_file_the_summary_says_so(self):
         self.raw["prices_folder"] = None
         summary, reason = self.rise("100")
@@ -411,7 +462,7 @@ class PriceTests(PasteFolder):
 class TotalsTests(PasteFolder):
     def test_a_line_that_is_left_out_shows_in_the_figures(self):
         summary, _, _ = self.check([HEAD, [JACKET_S, "x", 4, 100], [None, "x", 6, 50], [None, "TOTAL", 10, None], [None, "FOB JPY", 700, None],
-                                    [None, "FOB SGD", 5.83, None]])
+                                    [None, "FOB SGD @120", 5, None]])
         for line in ("In the file | 2 | 10 | 700", "Ready to paste | 1 | 4 | 400", "Not in the paste list | 1 | 6 | 300",
                      "Supplier's own total |  | 10 | 700", "Difference |  | 0 | 0"):
             self.assertIn(line, summary)
@@ -455,10 +506,142 @@ class TotalsTests(PasteFolder):
         _, first, ready = self.check([HEAD, [JACKET_S, "x", 1, 5], [None, "TOTAL", 1, None], [JACKET_M, "x", 1, 5], [None, "late", 1, 5]])
         self.assertEqual(([r[0] for r in ready], [f["Row in the file"] for f in first]), ([JACKET_S, JACKET_M], ["5"]))
 
+    def test_a_row_below_the_total_without_code_and_price_is_shown(self):
+        summary, first, _ = self.check([HEAD, [JACKET_S, "x", 4, 100], [None, "TOTAL", 4, None], [None, "EXAMPLE TENT", 3, None]])
+        self.assertIn("NOT COMPLETE: 1 of 2 lines", summary)
+        self.assertEqual([(f["Row in the file"], f["Name in the file"]) for f in first], [("4", "EXAMPLE TENT")])
+
+    def test_a_sum_without_a_label_never_replaces_the_labelled_total(self):
+        lines = [HEAD, [JACKET_S, "x", 4, 100], [JACKET_M, "x", 2, 100], [None, None, 6, None]]
+        summary, _, _ = self.check([*lines, [None, "TOTAL", 8, None]], name="A.xlsx")
+        self.assertIn("THE TOTAL DIFFERS", summary)
+        self.assertIn("Supplier's own total |  | 8", summary)
+        summary, _, _ = self.check([*lines, [JACKET_L, "x", 1, 100], [None, "TOTAL", 7, None]], name="B.xlsx")
+        self.assertNotIn("DIFFERS", summary)
+        self.assertIn("Row that is only the sum of the lines above it | 4", summary)
+        # Without a labelled total, a sum with more lines below it is not the total either.
+        summary, _, _ = self.check([*lines, [JACKET_L, "x", 1, 100]], name="C.xlsx")
+        self.assertNotIn("DIFFERS", summary)
+        self.assertIn("no total of the supplier was found", summary)
+
+    def test_a_line_whose_name_is_the_label_is_still_a_line(self):
+        _, _, ready = self.check([HEAD, [JACKET_S, "TOTAL", 4, 100], [JACKET_M, "x", 1, 100]])
+        self.assertEqual(len(ready), 2)
+
+    def test_the_total_label_may_stand_in_the_barcode_column(self):
+        summary, first, _ = self.check([HEAD, [JACKET_S, "x", 4, 100], ["TOTAL", None, 4, None], ["FOB JPY", None, 400, None]])
+        self.assertEqual(first, [])
+        self.assertIn("All 1 lines are in the paste list.", summary)
+        self.assertIn("Supplier's own total |  | 4 | 400", summary)
+
     def test_excel_noise_in_a_price_does_not_make_a_difference(self):
         summary, _, ready = self.check([HEAD, [JACKET_S, "x", 3, 10.900000000000001], [None, "TOTAL", 3, None], [None, "FOB JPY", 32.7, None]])
         self.assertEqual(ready[0][5], "10.9")
         self.assertIn("Difference |  | 0 | 0", summary)
+
+
+class NothingLeftOutTests(PasteFolder):
+    """Each sheet and row of the file is a line, a total, or named in the summary."""
+
+    LINE = [JACKET_S, "x", 4, 100]
+
+    def test_a_sheet_that_is_not_read_is_named(self):
+        other = [["ITEMCODE", "Name", "Q'ty", "Unit"], [JACKET_M, "x", 99, 100]]
+        summary, _, ready = self.check(None, sheets={"Men": [HEAD, self.LINE], "Women": other, "Empty": []})
+        self.assertNotIn("All 1 lines", summary)
+        self.assertIn("PARTS OF THE FILE WERE NOT READ", summary)
+        self.assertIn("Sheet that was read | Men", summary)
+        self.assertIn("SHEET NOT READ | Women | 2 rows", summary)
+        self.assertNotIn("Empty", summary)
+        self.assertEqual(len(ready), 1)
+
+    def test_an_order_on_a_hidden_sheet_is_refused(self):
+        source = self.drop(None, sheets={"v2": [["ITEMCODE", "Name", "Q'ty", "Unit"], [JACKET_S, "x", 99, 100]], "v1": [HEAD, self.LINE]})
+        for state in ("hidden", "veryHidden"):
+            self.drop(None, sheets={"v2": [["ITEMCODE", "Name", "Q'ty", "Unit"], [JACKET_S, "x", 99, 100]], "v1": [HEAD, self.LINE]})
+            edit(source, "xl/workbook.xml", ('<sheet name="v1"', '<sheet state="%s" name="v1"' % state))
+            self.assertEqual(self.run_job()[1]["refused"], 1)
+            self.assertIn("hidden sheet v1", self.parts(source)[0])
+
+    def test_a_row_with_a_number_that_fits_nowhere_is_named(self):
+        summary, _, _ = self.check([[*HEAD, "More"], self.LINE, [None, None, None, None, JACKET_M], [None, None, None, None, JACKET_L]])
+        self.assertNotIn("All 1 lines", summary)
+        self.assertIn("PARTS OF THE FILE WERE NOT READ", summary)
+        self.assertIn("ROWS NOT READ | 3 to 4", summary)
+        self.assertIn("Columns that were not used | More", summary)
+
+    def test_words_and_known_rows_are_named_and_do_no_harm(self):
+        summary, _, _ = self.check([["Order 2026"], [], HEAD, self.LINE, [None, "Ship by sea"], [None, "FOB SGD @120", 3, None]])
+        self.assertIn("All 1 lines are in the paste list.", summary)
+        self.assertIn("Rows above the headings | 1", summary)
+        self.assertIn("Rows of words only | 5", summary)
+        self.assertIn("Rows that the settings name as no order line | 6", summary)
+
+    def test_a_second_table_on_the_same_sheet_is_refused(self):
+        source = self.drop([HEAD, self.LINE, [None], ["ITEMCODE", "Name", "Unit", "Qty"], [JACKET_M, "x", 100, 3]])
+        self.assertEqual(self.run_job()[1]["refused"], 1)
+        self.assertIn("rows 1 and 4", self.parts(source)[0])
+
+    def test_hidden_rows_in_the_list_are_counted(self):
+        source = self.drop([HEAD, self.LINE, [JACKET_M, "x", 9, 100], [JACKET_L, "x", 1, 100]])
+        self.run_job()
+        self.assertNotIn("Hidden", self.parts(source)[0])
+        edit(source, "xl/worksheets/sheet1.xml", ('<row r="3">', '<row r="3" hidden="1">'))
+        self.run_job()
+        self.assertIn("Hidden rows that are lines too | 3", self.parts(source)[0])
+
+
+class PlainNumberTests(PasteFolder):
+    """A quantity or a price is used only when the cell says plainly that it is one."""
+
+    def held(self, reason, rows, changes=(), **where):
+        source = self.drop(rows, **where)
+        if changes:
+            edit(source, "xl/worksheets/sheet1.xml", *changes)
+        self.assertEqual(self.run_job()[0], 0)
+        summary, first, ready = self.parts(source)
+        self.assertEqual((len(first), ready), (1, []), summary)
+        self.assertIn(reason, first[0]["Reason"])
+
+    def test_a_date_is_no_quantity_and_no_price(self):
+        day = date(2026, 1, 2)
+        for n, look in enumerate(("yyyy-mm-dd", "d/m", "[$-409]mmm\\-yy;@", "[h]:mm")):
+            self.held("whole number above zero: a date", [HEAD, [JACKET_S, "x", (day, look), 100]], name="Q%d.xlsx" % n)
+            self.held("number above zero: a date", [HEAD, [JACKET_S, "x", 4, (day, look)]], name="P%d.xlsx" % n)
+        source = self.drop([HEAD, [JACKET_S, "x", (777, "0.00"), 100]], name="B.xlsx")
+        edit(source, "xl/styles.xml", ('numFmtId="2"', 'numFmtId="14"'))  # Excel's own short date
+        self.run_job()
+        self.assertIn("a date", self.parts(source)[1][0]["Reason"])
+
+    def test_a_money_format_is_a_number(self):
+        for n, look in enumerate(('"USD" #,##0.00', "[Red]0.00", "[$JPY] #,##0", "0.00E+00", "\\d0")):
+            self.assertEqual(len(self.check([HEAD, [JACKET_S, "x", 4, (100, look)]], name="M%d.xlsx" % n)[2]), 1, look)
+
+    def test_true_is_no_number(self):
+        self.held("whole number above zero: TRUE", [HEAD, [JACKET_S, "x", 777, 100]],
+                  [('<c r="C2" s="0"><v>777</v>', '<c r="C2" s="0" t="b"><v>1</v>')])
+
+    def test_a_formula_without_a_result_is_not_empty(self):
+        head = ["XB", "ITEM NO", "UPC", "APAC PRICE", "TOTAL"]
+        self.held("a formula without a result", [head, [xlsx.Formula("1+2"), "2", JACKET_M, 5, 15]], supplier="Example Tools")
+        self.held("code is a formula without a result", [HEAD, [xlsx.Formula("A9"), "x", 1, 5]])
+
+    def test_a_code_or_order_number_that_became_a_date(self):
+        day = (date(2026, 1, 2), "yyyy-mm-dd")
+        self.held("code is a date", [HEAD, [day, "x", 1, 5]])
+        self.held("The order number is a date", [SeveralOrdersTests.HEAD, [day, JACKET_S, 1, 5, "USD"]], supplier="Example Wool")
+
+    def test_points_and_commas_that_can_mean_two_things(self):
+        for n, (quantity, price) in enumerate((("1.000", "11"), ("1", "11.049"), ("1", "1,250"))):
+            self.held("thousands or decimals?", [["ITEMCODE;Name;Qty;Unit"], ["%s;x;%s;%s" % (JACKET_S, quantity, price)]], name="S%d.csv" % n)
+        self.held("thousands or decimals?", [HEAD, [JACKET_S, "x", 1, "11.049"]])  # typed as text in Excel
+        for n, price in enumerate(("11.05", "11.0495")):
+            _, _, ready = self.check([["ITEMCODE;Name;Qty;Unit"], ["%s;x;1;%s" % (JACKET_S, price)]], name="G%d.csv" % n)
+            self.assertEqual(ready[0][5], price)
+        self.assertEqual(self.check([HEAD, [JACKET_S, "x", 1, Decimal("11.049")]], name="N.xlsx")[2][0][5], "11.049")
+
+    def test_a_csv_row_with_a_cell_too_many(self):
+        self.held("more cells than the heading row", [HEAD, [JACKET_S, "x", "1,250", 11049]], name="A.csv")
 
 
 class SeveralOrdersTests(PasteFolder):
@@ -483,10 +666,10 @@ class SeveralOrdersTests(PasteFolder):
         self.assertIn("9002 | 0 of 1 lines", self.parts(source)[0])
 
     def test_order_numbers_that_no_sheet_name_can_hold(self):
-        numbers = ["PO/1", "PO?1", "X" * 40, "X" * 41]
+        numbers = ["PO/1", "PO?1", "X" * 40, "X" * 41, "(6)", "(7)", "Y" * 40, '12" A']
         source = self.drop([self.HEAD, *[[n, JACKET_S, 1, 5, "USD"] for n in numbers]], supplier="Example Wool")
         self.assertEqual(self.run_job()[0], 0)
-        self.assertEqual(len([n for n in self.result(source) if n.startswith(opl.READY)]), 4)
+        self.assertEqual(len([n for n in self.result(source) if n.startswith(opl.READY)]), 8)
 
 
 class RefusedTests(PasteFolder):
@@ -538,6 +721,14 @@ class RefusedTests(PasteFolder):
         path = self.drop([HEAD])
         path.write_bytes(b"not a zip")
         self.refused(path, "cannot be opened")
+        damage(self.drop([HEAD, *[[JACKET_S, "x%d" % n, n, 5] for n in range(1, 400)]]))
+        self.refused(path, "cannot be opened")
+
+    def test_a_file_that_is_too_large(self):
+        path = self.drop([HEAD, [JACKET_S, "x", 1, 5]])
+        with unittest.mock.patch.object(opl, "MAX_FILE_BYTES", path.stat().st_size - 1):
+            self.refused(path, "over 32 MB")
+        self.assertEqual(self.run_job()[1]["checked"], 1)
 
     def test_a_refused_file_is_checked_when_its_layout_is_added(self):
         source = self.drop([["EAN", "Pieces", "Cost"], [JACKET_S, 1, 5]])
@@ -605,14 +796,34 @@ class RunTests(PasteFolder):
         self.assertEqual(self.run_job()[1]["checked"], 1)
         self.assertEqual(len(self.parts(source)[2]), 2)
 
-    def test_a_result_that_a_person_changed_is_kept_and_a_half_written_one_is_made_again(self):
+    def test_a_result_that_a_person_changed_is_kept_until_the_order_changes(self):
         source = self.drop(self.ROWS)
         self.run_job()
         path = self.result_path(source)
-        write_xlsx(path, {"Mine": [["my notes"]]})
+        write_xlsx(path, {**cells(path), "Mine": [["my notes"]]})
         self.assertEqual(self.run_job()[1]["kept"], 1)
-        path.write_bytes(path.read_bytes()[:50])
+        self.assertIn("Mine", cells(path))
+        self.drop([HEAD, [JACKET_S, "x", 9, 5]])
         self.assertEqual(self.run_job()[1]["checked"], 1)
+        self.assertEqual(self.parts(source)[2][0][4], "9")
+
+    def test_a_result_without_its_summary_or_that_is_damaged_is_made_again(self):
+        source = self.drop([HEAD, *[[JACKET_S, "x%d" % n, n, 5] for n in range(1, 300)]])
+        good = self.drop(self.ROWS, name="Z.xlsx")
+        self.run_job()
+        path = self.result_path(source)
+        for spoil in (lambda: write_xlsx(path, {opl.READY: [["Item Code"], [JACKET_S]]}), lambda: path.write_bytes(path.read_bytes()[:50]),
+                      lambda: damage(path)):
+            spoil()
+            code, said = self.run_job()
+            self.assertEqual((code, said["checked"], said["kept"]), (0, 1, 1))
+            self.assertIn("NOT COMPLETE", self.parts(source)[0])
+        self.assertTrue(self.result_path(good).exists())
+
+    def test_characters_that_a_workbook_cannot_hold(self):
+        source = self.drop([["ITEMCODE,Name,Qty,Unit"], ["%s\x01,a\x0bb\x02,1,5" % JACKET_S]], name="A.csv")
+        self.assertEqual(self.run_job()[0], 0)
+        self.assertEqual(len(self.parts(source)[1]), 1)  # readable, and the odd code is not taken for the item
 
     def test_the_dropped_file_and_what_else_lies_there_are_never_touched(self):
         source = self.drop(self.ROWS)
@@ -632,6 +843,38 @@ class RunTests(PasteFolder):
             code, said = self.run_job()
         self.assertEqual((code, said["failed"], said["checked"]), (1, 1, 1))
         self.assertTrue(self.result_path(good).exists())
+        self.assertIn("NOT CHECKED YET", self.parts(self.orders / "Example Outdoor" / "A.xlsx")[0])
+
+    def test_a_result_stays_when_its_file_cannot_be_read_for_a_moment(self):
+        source = self.drop(self.ROWS)
+        self.run_job()
+        real = Path.read_bytes
+        with unittest.mock.patch.object(Path, "read_bytes", lambda p: (_ for _ in ()).throw(OSError()) if p == source else real(p)):
+            self.assertEqual(self.run_job()[1]["failed"], 1)
+        self.assertEqual(len(self.parts(source)[2]), 1)
+
+    def test_a_fault_in_one_file_gets_its_own_result_and_the_next_file_is_checked(self):
+        bad, good = self.drop(self.ROWS, name="A.xlsx"), self.drop(self.ROWS, name="B.xlsx")
+        real = opl.read_order
+        with unittest.mock.patch.object(opl, "read_order", lambda name, *a: 1 / 0 if name == "A.xlsx" else real(name, *a)):
+            code, said = self.run_job()
+        self.assertEqual((code, said["failed"], said["checked"]), (1, 1, 1))
+        summary = self.parts(bad)[0]
+        self.assertTrue(summary.startswith("NOT CHECKED\n"), summary)
+        self.assertNotIn("division", summary)
+        self.assertEqual(len(self.parts(good)[2]), 1)
+        self.assertEqual(self.run_job()[1]["checked"], 1)  # tried again, and fine this time
+
+    def test_numbers_beyond_all_reason_are_held(self):
+        rows = [HEAD, [JACKET_S, "x", 4, "12345678901234567890123456"], [JACKET_M, "x", "1E+30", 5], [JACKET_L, "x", 1, 5]]
+        _, first, ready = self.check(rows)
+        self.assertEqual(([f["Row in the file"] for f in first], [r[0] for r in ready]), (["2", "3"], [JACKET_L]))
+
+    def test_a_result_that_does_not_read_back_counts_as_failed(self):
+        self.drop(self.ROWS)
+        with unittest.mock.patch.object(Path, "write_bytes", lambda p, data: open(p, "wb").write(data[:-1])):
+            code, said = self.run_job()
+        self.assertEqual((code, said["failed"], said["checked"]), (1, 1, 0))
 
     def test_a_missing_order_folder_is_an_error(self):
         shutil.rmtree(self.orders)
@@ -662,6 +905,7 @@ class SettingsTests(PasteFolder):
             "settings_prices_folder_invalid": [dict(self.raw, prices_folder="")],
             "settings_max_age_minutes_invalid": [dict(self.raw, max_age_minutes=v) for v in (0, 1441, "180", None)],
             "settings_price_rise_percent_invalid": [dict(self.raw, price_rise_percent=v) for v in (-1, 101, "5", True, None)],
+            "settings_price_fall_percent_invalid": [dict(self.raw, price_fall_percent=v) for v in (-1, 101, None)],
             "settings_paste_tested_on_invalid": [dict(self.raw, paste_tested_on=v) for v in ("yes", "28/12/2026", 1)],
             "settings_paste_columns_invalid": [dict(self.raw, paste_columns=v) for v in (
                 [], [{"heading": "x", "field": "colour"}], [PASTE[0], PASTE[0]], [PASTE[0], PASTE[4]], [{"heading": "x"}],
@@ -677,6 +921,7 @@ class SettingsTests(PasteFolder):
                 {**layout, "columns": {"barcode": "A", "quantity": "B"}}, {**layout, "columns": {"quantity": "A", "price": "B"}},
                 {**layout, "columns": {**COLUMNS, "size": "C"}}, {**layout, "columns": {**COLUMNS, "price": "qty"}},
                 {**layout, "columns": {**COLUMNS, "price": ""}}, {**layout, "rows_without_quantity": "skip"},
+                {**layout, "not_lines": "FOB SGD"}, {**layout, "not_lines": [""]},
                 {**layout, "totals": {"weight": {"label": "A", "column": "Qty"}}}, {**layout, "totals": {"units": "TOTAL"}}, "x")],
         }
         for code, raws in cases.items():
@@ -689,7 +934,7 @@ class SettingsTests(PasteFolder):
         self.assertEqual(self.code_of(raw), "settings_orders_folder_invalid")
         # Not tried in AutoCount yet, and no price file yet: both are said on every result.
         self.assertEqual((raw["paste_tested_on"], raw["prices_folder"]), (None, None))
-        self.assertEqual((raw["max_age_minutes"], raw["price_rise_percent"]), (180, 5))
+        self.assertEqual((raw["max_age_minutes"], raw["price_rise_percent"], raw["price_fall_percent"]), (180, 5, 50))
         folder = json.dumps(str(self.root))[1:-1]
         self.assertIsNone(self.code_of(json.loads(re.sub(r"REPLACE_WITH_[A-Z_]+", lambda _: folder, json.dumps(raw)))))
 

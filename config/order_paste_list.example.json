@@ -6,6 +6,7 @@
   "prices_folder": null,
   "max_age_minutes": 180,
   "price_rise_percent": 5,
+  "price_fall_percent": 50,
   "paste_tested_on": null,
   "paste_columns": [
     { "heading": "Item Code", "field": "item_code" },
@@ -28,7 +29,8 @@
           "totals": {
             "units": { "label": "TOTAL", "column": "Qty" },
             "amount": { "label": "FOB JPY", "column": "Qty" }
-          }
+          },
+          "not_lines": ["FOB SGD"]
         }
       ]
     },
