@@ -4,8 +4,10 @@ Every item, price and quantity here is made up. `Book` keeps stock the way AutoC
 item and location); the same events booked at the supplier's full price give the right answer to compare with.
 """
 
+import gzip
 import random
 import sys
+import tempfile
 import unittest
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta
@@ -16,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
 
+import autocount_sales_extract as ext  # noqa: E402
 import overseas_cost as oc  # noqa: E402
 
 D = Decimal
@@ -603,6 +606,268 @@ class FollowTests(unittest.TestCase):
         doc = book.sale("X")
         book.movements[1] = book.movements[1]._replace(item="x ", location="hq")
         self.assertEqual(added(book.follow(), doc, item=" X", loc="Hq"), D("2.00"))
+
+
+class ParcelTests(unittest.TestCase):
+    """An order sent in two parcels at different costs: a return takes the part of its own parcel."""
+
+    def two_parcels(self):
+        book = Book()
+        book.overseas("X", 2, "50")
+        self.first, self.first_cost = book.sale("X", 1, ref="A"), book.average("X", "HQ")  # 48.00, 2.00 short
+        book.local("X", 1, "60")
+        self.second, self.second_cost = book.sale("X", 1, ref="A"), book.average("X", "HQ")  # 54.00, 1.00 short
+        book.local("X", 5, "90")  # the average moves away from both
+        return book
+
+    def back_at(self, book, cost):
+        doc = book.back("X", 1, ref="A")
+        book.movements[-1] = book.movements[-1]._replace(cost=cost)
+        return doc
+
+    def test_a_return_takes_the_part_of_its_own_parcel(self):
+        for cost, part in ((D(48), "-2.00"), (D(54), "-1.00")):
+            with self.subTest(cost=cost):
+                book = self.two_parcels()
+                self.assertEqual((self.first_cost, self.second_cost), (48, 54))
+                back = self.back_at(book, cost)
+                result = book.follow()
+                self.assertEqual(added(result, back, kind="CN"), D(part))
+                self.assertEqual(result.counts["estimates"], 0)
+
+    def test_parcels_of_nearly_the_same_cost_are_told_apart(self):
+        """Two costs within a cent count as the same, so the nearest one decides, not the last one."""
+        book = Book()
+        book.overseas("X", 1, "50")
+        book.sale("X", 1, ref="A")  # 48.00, 2.00 short
+        book.local("X", 1, "48.01")
+        book.sale("X", 1, ref="A")  # 48.01, nothing short
+        back = self.back_at(book, D(48))
+        self.assertEqual(added(book.follow(), back, kind="CN"), D("-2.00"))
+
+    def test_two_parcels_of_one_cost_go_by_the_last_one(self):
+        book = Book()
+        book.overseas("X", 1, "50")
+        book.sale("X", 1, ref="A")  # 48.00, 2.00 short
+        book.local("X", 1, "48")
+        book.sale("X", 1, ref="A")  # 48.00, nothing short
+        back = self.back_at(book, D(48))
+        self.assertEqual(added(book.follow(), back, kind="CN"), 0)
+
+    def test_an_impossible_cost_goes_back_with_its_own_parcel(self):
+        book = self.two_parcels()
+        wild = D(900000)
+        book.movements[1] = book.movements[1]._replace(cost=wild)  # the first parcel; it moves at the average, 48.00
+        back = self.back_at(book, wild)
+        sale = book.follow().sales[oc.sale_key("CN", back, "X", "HQ")]
+        self.assertEqual((sale.right, sale.impossible), (-50, True))
+
+
+class CouldBeOffTests(unittest.TestCase):
+    """What the note's "could be off by up to" counts."""
+
+    def one_left_of(self, early, units=100):
+        """`early` units leave at the item list's cost and take no part with them, so all of it stays on what is left."""
+        book = Book(item_costs={"X": D("48.40")})
+        book.overseas("X", units, "50")  # 2.00 a unit short
+        for _ in range(early):
+            book.sale("X", 1)
+            book.movements[-1] = book.movements[-1]._replace(cost=D("48.40"))
+        self.average = (units * 48 - early * D("48.40")) / (units - early)
+        return book
+
+    def sell(self, book, n=1, cost=None, day=None):
+        cost = round(self.average, 4) if cost is None else D(cost)
+        docs = []
+        for _ in range(n):
+            docs.append(book.sale("X", 1))
+            book.movements[-1] = book.movements[-1]._replace(cost=cost, day=day or book.movements[-1].day)
+        return docs
+
+    def off(self, result, docs):
+        return sum(result.sales[oc.sale_key("IV", doc, "X", "HQ")].could_be_off for doc in docs)
+
+    def test_what_the_limit_cuts_is_counted(self):
+        book = self.one_left_of(98)  # 200.00 is missing on the 2 units left: 100.00 each
+        docs = self.sell(book)
+        result = book.follow()
+        given = added(result, docs[0])
+        self.assertAlmostEqual(given, self.average * 2 / 48, 4)
+        self.assertAlmostEqual(self.off(result, docs), 100 - given, 4)
+        self.assertEqual(result.counts["estimates"], 1)
+
+    def test_one_amount_is_not_counted_again_for_every_sale(self):
+        """Each sale leaves nearly all of it for the next one, but there is only one 200.00, and 18.50 of it was given."""
+        book = self.one_left_of(90)
+        docs = self.sell(book, 10)
+        result = book.follow()
+        self.assertGreaterEqual(self.off(result, docs), 200 - sum(added(result, doc) for doc in docs))
+        self.assertLessEqual(self.off(result, docs), 200)
+
+    def test_each_month_counts_all_that_can_be_missing_in_it(self):
+        book = self.one_left_of(90)
+        first = self.sell(book, 5)
+        later = self.sell(book, 5, day=datetime(2026, 10, 5))
+        result = book.follow()
+        for docs in (first, later):
+            self.assertGreater(self.off(result, docs), 100)
+            self.assertLessEqual(self.off(result, docs), D("200.0001"))
+
+    def test_goods_that_come_after_the_stock_ran_out_count_anew(self):
+        """Three times: 10 units come 20.00 short, 9 leave without a part, and the last one gets its normal share only."""
+        book, docs = Book(item_costs={"X": D("48.60")}), []
+        for _ in range(3):
+            book.overseas("X", 10, "50")
+            for _ in range(9):
+                book.sale("X", 1)
+                book.movements[-1] = book.movements[-1]._replace(cost=D("48.60"))
+            docs += self.sell(book, cost="42.60")
+        result = book.follow()
+        self.assertEqual(result.totals["sold_before"], 60 - sum(added(result, doc) for doc in docs))
+        self.assertEqual(cents(self.off(result, docs)), cents(result.totals["sold_before"]))
+
+    def test_a_transfer_does_not_use_up_what_the_sales_after_it_count(self):
+        """The limit cuts a transfer too, but that is no sale of the month."""
+        def off(transfer):
+            book = self.one_left_of(90)
+            if transfer:
+                book.transfer("X", 5, "SHOP")
+                book.movements[-2:] = [m._replace(cost=round(self.average, 4)) for m in book.movements[-2:]]
+            docs = self.sell(book, 5)
+            return self.off(book.follow(), docs)
+        self.assertGreater(off(False), 100)
+        self.assertGreater(off(True), 170)  # half of the units carry nearly all of it now
+
+    def test_sales_in_short_stock_have_nothing_more_cut(self):
+        book = self.one_left_of(99)
+        first = self.sell(book, cost="8.40")
+        book.sale("X", 5)
+        book.movements[-1] = book.movements[-1]._replace(cost=D("8.40"))
+        last = self.sell(book, cost="8.40")
+        result = book.follow()
+        self.assertGreater(self.off(result, first), 199)
+        self.assertEqual(self.off(result, last), added(result, last[0]))
+
+    def test_a_wild_estimate_counts_no_more_than_what_is_missing(self):
+        """The average left is 0.40 a unit, so its share on a cost of 48.00 would be thousands of dollars."""
+        book = Book(item_costs={"X": D("53.2889")})
+        book.overseas("X", 10, "50")
+        for _ in range(9):
+            book.sale("X", 1)
+            book.movements[-1] = book.movements[-1]._replace(cost=D("53.2889"))
+        docs = self.sell(book, cost=48)
+        result = book.follow()
+        self.assertEqual(cents(added(result, docs[0])), D("2.00"))
+        self.assertEqual(cents(self.off(result, docs)), D("18.00"))  # the receipt lacked 20.00 in all
+
+    def test_a_limited_impossible_cost_counts_too(self):
+        book = self.one_left_of(98)
+        docs = self.sell(book, cost=900000)
+        self.assertGreater(self.off(book.follow(), docs), 90)
+
+    def test_an_average_below_what_was_there_counts_what_was_cut_off_at_nil(self):
+        book = Book()
+        book.overseas("X", 10, "50")
+        for _ in range(9):
+            book.sale("X", 1)
+            book.movements[-1] = book.movements[-1]._replace(cost=D(90))  # 3.75 each: 13.75 more than came in
+        book.local("X", 10, "50")
+        docs = self.sell(book, cost=round(D(170) / 11, 4))
+        result = book.follow()
+        self.assertEqual(added(result, docs[0]), 0)
+        self.assertGreater(self.off(result, docs), 1)
+
+    def test_a_sale_that_carries_clearly_more_than_any_receipt_lacked_is_an_estimate(self):
+        """10 units come 2.00 short each; those that left at the item list's cost took nothing, so the others carry more."""
+        for at_list, share, estimates in ((1, D(20) / 9, 0), (3, D(20) / 7, 1), (5, D(20) / 5, 1)):
+            with self.subTest(at_list=at_list):
+                book = self.one_left_of(at_list, units=10)
+                docs = self.sell(book)
+                result = book.follow()
+                self.assertEqual(cents(added(result, docs[0])), cents(share))  # the amount stays
+                self.assertEqual(result.counts["estimates"], estimates)
+                self.assertEqual(cents(self.off(result, docs)), cents(share) * estimates)
+
+    def test_a_part_of_a_cent_makes_no_estimate(self):
+        """Cheap goods: 0.002 a unit is missing, and the last units carry five times that, which is still a cent."""
+        book = Book(item_costs={"X": D("0.22")})
+        book.overseas("X", 10, "0.202", low=False)
+        book.movements[-1] = book.movements[-1]._replace(cost=D("0.20"))
+        for _ in range(8):
+            book.sale("X", 1)
+            book.movements[-1] = book.movements[-1]._replace(cost=D("0.22"))
+        docs = self.sell(book, cost="0.12")
+        result = book.follow()
+        self.assertEqual((added(result, docs[0]), result.counts["estimates"]), (D("0.01"), 0))
+
+
+class LimitRuleTests(unittest.TestCase):
+    """The limit of a part that is worked out from an average. Each test fails when one of its rules is undone."""
+
+    SHARE = D(2) / 48  # what the receipts below lack
+
+    def left_over(self, at_list, listed="48.40"):
+        """10 units come 2.00 short; `at_list` of them leave at the item list's cost and take no part with them."""
+        book = Book(item_costs={"X": D(listed)})
+        book.overseas("X", 10, "50")
+        for _ in range(at_list):
+            book.sale("X", 1)
+            book.movements[-1] = book.movements[-1]._replace(cost=D(listed))
+        self.average = (480 - at_list * D(listed)) / (10 - at_list)
+        return book
+
+    def sell(self, book, cost):
+        sale = book.sale("X", 1)
+        book.movements[-1] = book.movements[-1]._replace(cost=D(cost))
+        return sale, book.follow()
+
+    def test_an_estimate_keeps_to_the_limit_when_the_average_lacks_less_than_a_tenth(self):
+        sale, result = self.sell(self.left_over(5), 40)  # the average lacks 4.00 on 47.60
+        self.assertAlmostEqual(added(result, sale), 40 * self.SHARE, 6)
+
+    def test_an_average_that_lacks_a_little_over_a_tenth_is_not_sound(self):
+        book = self.left_over(7)  # 6.67 on 47.07
+        sale, result = self.sell(book, round(self.average, 4))
+        self.assertAlmostEqual(added(result, sale), self.average * self.SHARE, 4)
+        self.assertEqual(result.counts["estimates"], 1)
+
+    def test_an_exact_match_never_takes_a_part_below_nil(self):
+        book = Book()
+        book.overseas("X", 10, "50")
+        for _ in range(9):
+            book.sale("X", 1)
+            book.movements[-1] = book.movements[-1]._replace(cost=D(90))  # they take more than came in
+        book.local("X", 10, "50")  # value -330 + 500 on 11 units
+        sale, result = self.sell(book, round(D(170) / 11, 4))
+        self.assertEqual(added(result, sale), 0)
+
+    def test_a_cost_below_nil_gets_nothing(self):
+        sale, result = self.sell(self.left_over(9, listed="54"), -6)  # 480 - 486
+        self.assertEqual(added(result, sale), 0)
+
+    def test_an_impossible_cost_beside_an_average_that_is_not_sound_is_named_and_limited(self):
+        book = self.left_over(7)
+        sale, result = self.sell(book, 900000)
+        row = result.sales[oc.sale_key("IV", sale, "X", "HQ")]
+        self.assertTrue(row.impossible)
+        self.assertEqual([f.kind for f in result.findings], [oc.IMPOSSIBLE_COST])
+        self.assertAlmostEqual(row.right, self.average * (1 + self.SHARE), 4)
+
+    def test_the_limit_is_the_largest_share_so_far_not_the_last(self):
+        book = Book()
+        book.overseas("X", 10, "50")
+        book.overseas("X", 1, "48", low=False)
+        book.receipts[-1] = book.receipts[-1]._replace(amount=D("48.10"))  # lacks 0.10 only
+        sale, result = self.sell(book, 40)
+        self.assertAlmostEqual(added(result, sale), 40 * D("20.10") / 528, 6)
+
+    def test_a_file_with_a_broken_stream_counts_as_archived(self):
+        body = bytearray(gzip.compress(b"doc_type,doc_no\n" * 500, mtime=0))
+        body[10] = 0xFF  # no such block type
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "x.csv.gz"
+            path.write_bytes(body)
+            self.assertTrue(ext.SalesExtractRun._has_added_cost(path))
 
 
 def random_events(seed, short):

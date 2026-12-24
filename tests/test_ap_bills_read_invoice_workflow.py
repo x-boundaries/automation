@@ -7,7 +7,9 @@ called. Its answers here are written in the service's own stream format.
 
 What Extract From File hands over follows n8n's source at tag n8n@3.6.4 (Extract From File 1.2: the stored value of a
 cell, dates as ISO text, `{ row: [...] }` items with Header Row off). The number-format case is real output of that
-library on a made-up workbook: Excel shows the barcode as 2E+12, the stored value has all 13 digits.
+library on a made-up workbook: Excel shows the barcode as 2E+12, the stored value has all 13 digits. An Excel error comes
+out as an empty cell and, without the Range option, empty rows above the first filled one are left out: both were seen in
+a closed n8n 3.6.4.
 
 Every supplier, number, barcode and amount is invented. Nothing imports, activates or runs a live n8n workflow.
 """
@@ -147,7 +149,10 @@ async function run(c) {
       const sheets = Array.isArray(c.sheet) ? { INV: c.sheet } : c.sheet;
       const name = value(p.options.sheetName, items[0]) || Object.keys(sheets)[0];
       if (!sheets[name]) throw new Error('Spreadsheet does not contain sheet called "' + name + '"!');
-      const rows = sheets[name].map((row) => ({ json: { row } }));
+      const { range = '' } = p.options;
+      if (range !== '' && range !== '0') throw new Error('Excel range not known');
+      const start = range === '0' ? 0 : Math.max(0, sheets[name].findIndex((row) => row.some((cell) => cell !== '')));
+      const rows = sheets[name].slice(start).map((row) => ({ json: { row: row.map((cell) => (cell.excel_error ? '' : cell)) } }));
       return [rows.length || !node.alwaysOutputData ? rows : [{ json: {} }]];
     },
     async executeWorkflow(node, items) {
@@ -266,6 +271,7 @@ def sheet_row(i: int, invoice=70001, quantity=4, price=1500, amount=None, **othe
 
 
 BLANK = [""] * len(SHEET_HEAD)
+EXCEL_ERROR = {"excel_error": "#REF!"}  # a cell whose formula failed; typed as text it is just text
 
 
 def total_row(quantity="", amount="") -> list:
@@ -602,6 +608,17 @@ class ExcelTests(Case):
                 form = self.one(read_sheet(rows))
                 self.assertEqual((total, "8", wanted), (form["total"], form["printed_pieces"], codes(form)))
                 self.assertEqual({code for code, _, _ in wanted}, set(form["problems"]))
+        # The freight of the first block does not belong to the subtotal of the second one.
+        form = self.one(read_sheet([SHEET_HEAD, sheet_row(0), sheet_cells(c4="FREIGHT", c11=800), sheet_cells(c4="Subtotal", c11=6800),
+                                    sheet_row(1), sheet_cells(c4="Subtotal", c11=6800), sheet_cells(c4="TOTAL", c11=12800)]))
+        self.assertEqual({("total_off", "sheet row 6", None)}, codes(form))
+
+    def test_a_row_is_named_as_excel_counts_it(self) -> None:
+        above = [BLANK] * 3
+        block = [SHEET_HEAD, sheet_row(0), sheet_cells(c4="Subtotal", c7=5, c11=6100), BLANK, sheet_row(1), sheet_cells(c4="TOTAL", c7=8, c11=12000)]
+        self.assertEqual({("total_off", "sheet row 6", None), ("pieces_off", "sheet row 6", None)}, codes(self.one(read_sheet(above + block))))
+        form = self.one(read_sheet([*above, SHEET_HEAD, sheet_row(0), sheet_row(1, invoice="")]))
+        self.assertEqual({("invoice_number_missing", "invoice_no", 6)}, codes(form))
 
     def test_the_total_of_a_file_with_several_invoices_is_checked(self) -> None:
         rows = [SHEET_HEAD, sheet_row(0, 70001), sheet_row(1, 70002)]
@@ -615,6 +632,11 @@ class ExcelTests(Case):
                 forms = self.forms(read_sheet(rows + more, "x.XLSX"))
                 self.assertEqual([wanted] * 2, [codes(form) for form in forms])
                 self.assertEqual([sorted({code for code, _, _ in wanted})] * 2, [form["problems"] for form in forms])
+        # An invoice that could not be read gives an empty form: what is wrong with the file stands on the others.
+        mixed = [*rows, sheet_row(2, 70001, currency="USD"), sheet_cells(c4="TOTAL", c11=99999)]
+        refused, read = self.forms(read_sheet(mixed, "x.XLSX"))
+        self.assertEqual(("several_currencies", [], []), (refused["reason"], refused["problems"], refused["problem_details"]))
+        self.assertEqual({("total_off", "total", None)}, codes(read))
 
     def test_a_cell_nobody_understands_is_named(self) -> None:
         """An empty field means "not in the file", so a cell that is there but was not understood must be named."""
@@ -631,7 +653,13 @@ class ExcelTests(Case):
                 ("two dates", [dated, [*sheet_row(0), "2026-11-05"], [*sheet_row(1), "2026-11-06"]], "invoice_date", "invoice_date"),
                 ("a typed due date", [due, [*sheet_row(0), "end of November 2026"]], "due_date", "due_date"),
                 ("a total with its currency", [SHEET_HEAD, sheet_row(0), sheet_cells(c4="TOTAL", c11="JPY 6,000")], "total", "total"),
-                ("an Excel error as total", [SHEET_HEAD, sheet_row(0), sheet_cells(c4="TOTAL", c11="#REF!")], "total", "total"),
+                ("an Excel error as total", [SHEET_HEAD, sheet_row(0), sheet_cells(c4="TOTAL", c11=EXCEL_ERROR)], "total", "total"),
+                ("an Excel error pasted as text", [SHEET_HEAD, sheet_row(0), sheet_cells(c4="TOTAL", c11="#REF!")], "total", "total"),
+                ("a total inside its label", [SHEET_HEAD, sheet_row(0), sheet_cells(c4="TOTAL JPY 6,000")], "total", "total"),
+                ("a total in another column", [SHEET_HEAD, sheet_row(0), sheet_cells(c4="Amount due", c17=6000)], "total", "total"),
+                ("a total under the price", [SHEET_HEAD, sheet_row(0), sheet_cells(c4="TOTAL", c10=6000)], "total", "total"),
+                ("two rows without their total", [SHEET_HEAD, sheet_row(0), sheet_cells(c4="Subtotal"), sheet_cells(c4="TOTAL", c11="JPY 6,000")],
+                 "total", "total"),
                 ("a total too long to be exact", [SHEET_HEAD, sheet_row(0), sheet_cells(c4="TOTAL", c11=1e22)], "total", "total"),
                 ("pieces with their unit", [SHEET_HEAD, sheet_row(0), sheet_cells(c4="TOTAL", c7="4 PCS")], "printed_pieces", "printed_pieces")):
             with self.subTest(name):
@@ -642,6 +670,31 @@ class ExcelTests(Case):
         self.assertEqual(("JPY", set()), (beside["currency"], codes(beside)))
         label = self.one(read_sheet([*plain, sheet_cells(c7="PCS", c9="TOTAL", c11=6000)]))
         self.assertEqual(("", "6000.00", set()), (label["currency"], label["total"], codes(label)))
+        # A word like Total without a number is only a title when another row has the total, and an item may be called Total.
+        for rows in ([sheet_cells(c4="Total"), sheet_cells(c4="Grand total", c11=6000)], [sheet_row(1, name="TOTAL JACKET", quantity="", amount="")]):
+            self.assertEqual(set(), codes(self.one(read_sheet([SHEET_HEAD, sheet_row(0), *rows]))))
+        # The runbook names what stays unseen: pieces that are an Excel error, and the amount of a total row that has its pieces.
+        for row in (sheet_cells(c4="TOTAL", c7=EXCEL_ERROR, c11=6000), sheet_cells(c4="TOTAL", c7=4, c11=EXCEL_ERROR)):
+            self.assertEqual(set(), codes(self.one(read_sheet([SHEET_HEAD, sheet_row(0), row]))))
+
+    def test_an_amount_due_is_a_total_not_a_charge(self) -> None:
+        two = [SHEET_HEAD, sheet_row(0), sheet_row(1)]
+        for words in ("Amount due", "BALANCE  DUE:", "Amount payable"):
+            for amount, wanted in ((12000, []), (12500, ["total_off"])):
+                with self.subTest(words=words, amount=amount):
+                    form = self.one(read_sheet([*two, sheet_cells(c4=words, c11=amount)]))
+                    self.assertEqual(([], str(amount), wanted), (form["charges"], form["total"], form["problems"]))
+
+    def test_a_second_currency_is_named(self) -> None:
+        two, note = [SHEET_HEAD, sheet_row(0), sheet_row(1)], {("currency_unsure", "currency", None)}
+        for name, rows, wanted in (
+                ("beside the total", [sheet_cells(c4="TOTAL", c9="USD", c11=12000)], note),
+                ("a sign beside the total", [sheet_cells(c4="TOTAL", c9="US$", c11=12000)], note),
+                ("beside a charge", [sheet_cells(c4="FREIGHT", c9="USD", c11=800)], note),
+                ("the same one", [sheet_cells(c4="FREIGHT", c9="jpy", c11=800), sheet_cells(c4="TOTAL", c9="jpy", c11=12800)], set())):
+            with self.subTest(name):
+                form = self.one(read_sheet([*two, *rows]))
+                self.assertEqual(("JPY", wanted, []), (form["currency"], codes(form), form["problems"]))
 
     def test_a_line_without_an_invoice_number_is_refused(self) -> None:
         form = self.one(read_sheet([SHEET_HEAD, sheet_row(0), sheet_row(1, invoice="")]))
@@ -828,6 +881,22 @@ class PdfTests(Case):
         form = self.one(read_pdf(answer(wrong), answer(half)))
         self.assertEqual((3, "claude-haiku-5-5"), (len(form["lines"]), form["model"]))
 
+    def test_every_sum_counts_when_two_answers_are_compared(self) -> None:
+        # One wrong sum weighs more than two values that are not in the PDF.
+        two_notes = draft(references=[{"label": "PO", "value": "PO:90007%d" % i} for i in range(2)])
+        for name, wrong, code in (("pieces", draft(printed_pieces="10.00"), "pieces_off"),
+                                  ("a line", draft(lines=[line("830001", "3.00", "27.10", "358.50"), *DRAFT["lines"][1:]]), "line_sum_off")):
+            with self.subTest(name):
+                self.assertEqual([code], self.one(read_pdf(answer(wrong), answer(wrong)))["problems"])
+                form = self.one(read_pdf(answer(two_notes), answer(wrong)))
+                self.assertEqual(("claude-haiku-5-5", ["not_in_pdf"]), (form["model"], form["problems"]))
+
+    def test_of_two_equal_answers_the_one_with_more_lines_is_kept(self) -> None:
+        # The free line changes no sum, so nothing but the count tells that the second answer lost it.
+        whole = draft(references=[{"label": "PO", "value": "PO:900010"}], goods_total="", discount_total="")
+        form = self.one(read_pdf(answer(whole), answer({**whole, "lines": whole["lines"][:2]})))
+        self.assertEqual((3, "claude-haiku-5-5", ["not_in_pdf"]), (len(form["lines"]), form["model"], form["problems"]))
+
     def test_the_stronger_model_wins_a_draw(self) -> None:
         same = answer(draft(references=[{"label": "PO", "value": "PO:900010"}]))
         self.assertEqual("claude-sonnet-5-6", self.one(read_pdf(same, same))["model"])
@@ -854,6 +923,8 @@ class PdfTests(Case):
                 ("not a code", "US$", PAGE, ("", {("not_read", "currency", None)}), 1),
                 ("only a sign is printed", "USD", no_code, ("USD", {("currency_unsure", "currency", None)}), 1),
                 ("part of a word", "USD", no_code + " USDA", ("USD", {("currency_unsure", "currency", None)}), 1),
+                ("a second one in the bank lines", "EUR", PAGE + "\nBank accounts: USD 000-1, EUR 000-2", ("EUR", {("currency_unsure", "currency", None)}), 1),
+                ("the same one twice", "USD", PAGE + "\nBank account: USD 000-1", ("USD", set()), 1),
                 ("a scan", "USD", "", ("USD", {("scan", "pages", None)}), 1),
                 ("a scan, left empty", "", "", ("", {("scan", "pages", None), ("currency_unsure", "currency", None)}), 1)):
             with self.subTest(name):
@@ -874,6 +945,8 @@ class PdfTests(Case):
         form = self.one(read_pdf(open_line, open_line))
         self.assertEqual("", form["lines"][0]["discount"])
         self.assertIn(("not_read", "discount", 1), codes(form))
+        nothing_off = answer(draft(lines=[line("830001", "3.00", "119.50", "", "0.00"), *DRAFT["lines"][1:]]))
+        self.assertNotIn(("not_read", "discount", 1), codes(self.one(read_pdf(nothing_off, nothing_off))))
 
     def test_a_date_must_fit_what_is_printed(self) -> None:
         for change in ({"invoice_date": "2026-09-17"}, {"invoice_date": "2026-16-09"},

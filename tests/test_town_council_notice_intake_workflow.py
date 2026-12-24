@@ -15,11 +15,17 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from tests.n8n_code_runtime import RUNNER_JS  # noqa: E402
+
 WORKFLOW = REPO_ROOT / "n8n-workflows" / "town_council_notice_intake.workflow.json"
 OPS_ALERT = REPO_ROOT / "n8n-workflows" / "ops_alert_email.workflow.json"
 RUNBOOK = REPO_ROOT / "docs" / "town_council_notice_intake.md"
@@ -29,11 +35,12 @@ ALLOWED_TYPES = {
     "n8n-nodes-base.gmailTrigger", "n8n-nodes-base.set", "n8n-nodes-base.splitInBatches", "n8n-nodes-base.noOp",
     "n8n-nodes-base.httpRequest", "n8n-nodes-base.code", "n8n-nodes-base.if", "n8n-nodes-base.crypto",
     "n8n-nodes-base.executeWorkflow", "n8n-nodes-base.stopAndError", "n8n-nodes-base.stickyNote",
-    "n8n-nodes-base.scheduleTrigger",
+    "n8n-nodes-base.scheduleTrigger", "n8n-nodes-base.manualTrigger",
 }
 LOOP = "One Email At A Time"
 CLASSIFY = "Read And Classify Notice Email"
 TURN = "Turn Attachment Into File"
+KEEP = "Keep PDF With Fingerprint"
 CHECK = "Check Notice PDF"
 READY = "Ready For Duplicate Check"
 SEARCH = "Look For Existing Copy In Drive"
@@ -50,7 +57,7 @@ MONTH_SEARCH = "Look For This Month's Notice In Drive"
 MONTH_CHECK = "Check Monthly Notice Search"
 PLAN_LABELS = "Plan Gmail Labels"
 REPORT_AFTER = "Report Problems After Filing"
-CODE_NODES = (CLASSIFY, TURN, CHECK, DECIDE, PREPARE, ATTACH, VERIFY, PLAN, MONTH_CHECK, PLAN_LABELS)
+CODE_NODES = (CLASSIFY, TURN, KEEP, CHECK, DECIDE, PREPARE, ATTACH, VERIFY, PLAN, MONTH_CHECK, PLAN_LABELS)
 # Gmail labels and the trial copy after filing (#117 G1-T): tests/test_intake_after_filing_chain.py.
 AFTER_FILING_HTTP = {"List Mailbox Labels": "GET", "Create Gmail Label": "POST", "Label And Archive Email": "POST"}
 # 18 Dec 2026 09:00 SGT, when the monthly check runs.
@@ -92,7 +99,7 @@ FWD_AUTH = ("mx.google.com;\r\n       dkim=pass header.i=@example.com header.s=s
 PDF_BYTES = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n1 0 obj << /Encrypt 2 0 R >> endobj\n" + b"0" * 2048 + b"\ntrailer << >>\n%%EOF\n"
 MIB = 1024 * 1024
 
-HARNESS = r"""
+HARNESS = RUNNER_JS + r"""
 const fs = require('fs');
 const [casesPath] = process.argv.slice(2);
 const cases = JSON.parse(fs.readFileSync(casesPath, 'utf8'));
@@ -120,8 +127,8 @@ const load = (path) => (workflows[path] = workflows[path] || JSON.parse(fs.readF
         output = new Function('$json', 'return (' + body + ');')(input[0].json);
       } else {
         const context = { helpers: { getBinaryDataBuffer: async (index, key) => Buffer.from(input[index].binary[key].data, 'base64') } };
-        const fn = new (Object.getPrototypeOf(async function () {}).constructor)('$input', '$', node.parameters.jsCode);
-        output = await fn.call(context, { all: () => input, first: () => input[0] }, lookup);
+        output = await runCodeStep(node.parameters.jsCode, { $input: { all: () => input, first: () => input[0] }, $: lookup, ...context },
+          { now: testCase.now_ms });
       }
       results.push({ ok: true, output });
     } catch (error) {
@@ -439,7 +446,9 @@ class StaticContractTests(unittest.TestCase):
         self.assertEqual(["Fetch Notice Attachment"], self.target("Needs PDF Download", 0))
         self.assertEqual([READY], self.target("Needs PDF Download", 1))
         self.assertEqual(["Fingerprint PDF"], self.target(TURN))
-        self.assertEqual([CHECK], self.target("Fingerprint PDF", 0))
+        # The Crypto step leaves the PDF behind (tests/test_n8n_code_step_runtime.py), so it is put back first.
+        self.assertEqual([KEEP], self.target("Fingerprint PDF", 0))
+        self.assertEqual([CHECK], self.target(KEEP, 0))
         self.assertEqual([READY], self.target(CHECK))
         self.assertEqual([SEARCH], self.target(READY))
         self.assertEqual(["Needs Storing"], self.target(DECIDE))
@@ -455,6 +464,16 @@ class StaticContractTests(unittest.TestCase):
         self.assertNotIn("All New Emails Handled", self.nodes)
         self.assertNotIn("Start Drive Upload", downstream(self.workflow, "Is Town Council Notice", 1))
         self.assertNotIn("Start Drive Upload", downstream(self.workflow, "Needs Storing", 1))
+
+    def test_one_email_can_be_run_again_by_hand(self) -> None:
+        self.assertEqual("n8n-nodes-base.manualTrigger", self.nodes["Run Again For One Email"]["type"])
+        self.assertEqual(["Email To Run Again"], self.target("Run Again For One Email"))
+        self.assertEqual(["Intake Settings"], self.target("Email To Run Again"))
+        values = {a["name"]: a["value"] for a in self.nodes["Email To Run Again"]["parameters"]["assignments"]["assignments"]}
+        self.assertEqual({"id": "REPLACE_WITH_GMAIL_MESSAGE_ID"}, values)
+        # Intake Settings passes the id on, and the full email is fetched by that id alone.
+        self.assertIs(True, self.nodes["Intake Settings"]["parameters"]["includeOtherFields"])
+        self.assertIn("$json.id", self.nodes["Fetch Full Email"]["parameters"]["url"])
 
     def test_http_failures_reach_a_checker_that_stops_the_run(self) -> None:
         # Both outputs of each HTTP node go to the node that checks its answer; that node throws a coded error.
@@ -527,7 +546,7 @@ class ClassifyTests(unittest.TestCase):
     def test_direct_notice_is_filed_with_its_month(self) -> None:
         decision = decision_for(direct())
         self.assertEqual(("FILE", "DIRECT_VERIFIED", []), (decision["route"], decision["kind"], decision["review_reasons"]))
-        self.assertEqual(("2026-11", "NOV 2026", False),
+        self.assertEqual(("2026-11", "Nov 2026", False),
                          (decision["month"], decision["month_label"], decision["month_from_email_date"]))
         self.assertEqual(("TPTS0000000000X", "ANGjdJ8SYNTHETIC0", "2026-11-10"),
                          (decision["attachment_name"], decision["attachment_id"], decision["received_date"]))
@@ -615,18 +634,18 @@ class ClassifyTests(unittest.TestCase):
         for label, month in (("no month", "soon"), ("not a month", "Smarch 2026"), ("bad year", "Nov 1899")):
             with self.subTest(label):
                 decision = decision_for(direct(month=month))
-                self.assertEqual(("FILE", "2026-11", "NOV 2026", True),
+                self.assertEqual(("FILE", "2026-11", "Nov 2026", True),
                                  (decision["route"], decision["month"], decision["month_label"],
                                   decision["month_from_email_date"]))
         full_name = decision_for(direct(month="December 2026"))
-        self.assertEqual(("2026-12", "DEC 2026", False),
+        self.assertEqual(("2026-12", "Dec 2026", False),
                          (full_name["month"], full_name["month_label"], full_name["month_from_email_date"]))
 
     def test_two_different_months_use_the_email_date_and_say_so(self) -> None:
         msg = direct(month="Oct 2026")
         msg["payload"]["parts"][0]["body"]["data"] = b64url(notice_text("Oct 2026") + notice_text("Sep 2026"))
         decision = decision_for(msg)
-        self.assertEqual(("FILE", "2026-11", "NOV 2026", True),
+        self.assertEqual(("FILE", "2026-11", "Nov 2026", True),
                          (decision["route"], decision["month"], decision["month_label"],
                           decision["month_from_email_date"]))
         same = direct(month="Oct 2026")
@@ -742,7 +761,7 @@ class DuplicateTests(unittest.TestCase):
     def test_corrected_notice_for_the_same_month_is_a_second_copy(self) -> None:
         other = existing("2026-11-ffffffffffffffff")
         out = pipeline(direct(), files=[other])
-        self.assertEqual("NOV 2026 - Town Council - S&CC Tax Invoice - TPTS0000000000X (2).pdf",
+        self.assertEqual("Nov 2026 - Town Council - S&CC Tax Invoice - TPTS0000000000X (2).pdf",
                          out["json"]["upload"]["name"])
         third = pipeline(direct(), files=[other, existing("2026-11-eeeeeeeeeeeeeeee"),
                                           existing("2026-10-dddddddddddddddd", month="2026-10"),
@@ -771,7 +790,7 @@ class StoreTests(unittest.TestCase):
         upload = out["json"]["upload"]
         sha = hashlib.sha256(PDF_BYTES).hexdigest()
         self.assertEqual("FILE", out["json"]["route"])
-        self.assertEqual("NOV 2026 - Town Council - S&CC Tax Invoice - TPTS0000000000X.pdf", upload["name"])
+        self.assertEqual("Nov 2026 - Town Council - S&CC Tax Invoice - TPTS0000000000X.pdf", upload["name"])
         self.assertEqual(("FOLDER_NOTICES", "application/pdf", len(PDF_BYTES), sha),
                          (upload["folder_id"], upload["mime_type"], upload["size"], upload["sha256"]))
         self.assertEqual({"tcNoticeKey": "2026-11-" + sha[:16], "tcStatus": "FILED", "tcGmailId": GMAIL_ID,
@@ -784,7 +803,7 @@ class StoreTests(unittest.TestCase):
 
     def test_month_from_email_date_is_marked_in_the_name(self) -> None:
         out = pipeline(direct(month="soon"))
-        self.assertEqual("NOV 2026 - Town Council - S&CC Tax Invoice - TPTS0000000000X (month from email date).pdf",
+        self.assertEqual("Nov 2026 - Town Council - S&CC Tax Invoice - TPTS0000000000X (month from email date).pdf",
                          out["json"]["upload"]["name"])
 
     def test_review_note_explains_without_copying_the_email(self) -> None:
@@ -801,6 +820,16 @@ class StoreTests(unittest.TestCase):
         self.assertIn(GMAIL_ID, note)
         for leaked in (CANARY, "Service & Conservancy", "password to open", PDF_NAME):
             self.assertNotIn(leaked, note)
+
+    def test_review_note_gives_the_name_a_filed_notice_would_have(self) -> None:
+        filed = pipeline(direct())["json"]["upload"]["name"]
+        self.assertTrue(filed.startswith("Nov 2026 - Town Council - S&CC Tax Invoice - "), filed)
+        several = (attachment_part(), attachment_part(name="TPTS0000000000Y.pdf"))
+        for month in ("Nov 2026", "Jan 2027"):
+            with self.subTest(month):
+                out = pipeline(direct(month=month, attachments=several))
+                note = base64.b64decode(out["binary"]["file"]["data"]).decode("utf-8")
+                self.assertIn(f'as "{month} - Town Council - S&CC Tax Invoice - <file name>.pdf"', note)
 
     def test_review_note_keeps_only_a_strict_message_id(self) -> None:
         several = (attachment_part(), attachment_part(name="TPTS0000000000Y.pdf"))
@@ -957,7 +986,7 @@ class FailureAlertTests(unittest.TestCase):
         "TC_DRIVE_UPLOAD_FAILED": "drive_upload_failed",
         "TC_DRIVE_READBACK_MISMATCH": "drive_readback_mismatch",
         "TC_MONTHLY_CHECK_FAILED": "monthly_check_failed",
-        "TC_INTERNAL": "step_failed",
+        "TC_INTERNAL": "internal_fault",
     }
 
     def ops_validate(self, alert: dict) -> dict:

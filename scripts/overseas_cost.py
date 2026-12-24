@@ -38,6 +38,7 @@ KNOWN_KINDS = SALE_KINDS + ("GR", "PI", "SA", "SI", "SR", "ST")
 
 IMPOSSIBLE_UNIT_COST = Decimal(100000)  # S$ a unit, far above anything sold here
 LARGEST_SHARE = Decimal("0.10")  # a receipt lacking more than this share of its stock cost is not of the known kind
+CLEARLY_MORE = Decimal("1.25")  # a sale carrying over this many times the largest share its receipts lacked is an estimate
 CENT = Decimal("0.01")
 LINE_ROUNDING = Decimal("0.02")  # S$ a receipt line: rounding of very cheap goods
 FROM_AVERAGE = ("average", "last average", "estimate", IMPOSSIBLE_COST)  # parts worked out from an average
@@ -80,7 +81,7 @@ class Sale:
     estimates: int = 0
     no_history: int = 0
     not_followed: Decimal = ZERO  # cost of units that could not be followed to a receipt, returns counted as well
-    could_be_off: Decimal = ZERO  # how much too low their cost could be, at most
+    could_be_off: Decimal = ZERO  # how much too high or too low their cost could be, at most
 
     def on_top_of(self, line_cost, units=1):
         """What to add to AutoCount's cost of the line. An impossible cost is replaced this way too."""
@@ -104,11 +105,12 @@ class Result:
 class _Pool:
     """AutoCount's average of one item at one location: units, value and the missing part in that value."""
 
-    __slots__ = ("units", "value", "missing", "last")
+    __slots__ = ("units", "value", "missing", "last", "cut", "cut_month")
 
     def __init__(self):
         self.units = self.value = self.missing = ZERO
         self.last = (None, None)
+        self.cut, self.cut_month = ZERO, None  # how much of `missing` was already counted as cut from sales of that month
 
     def average(self):
         return (self.value / self.units, self.missing / self.units) if self.units > 0 else (None, None)
@@ -128,7 +130,20 @@ class _Pool:
         elif self.units == 0:
             sold_before += self.missing
             self.value = self.missing = ZERO
+        self.cut = min(self.cut, abs(self.missing))  # what has left cannot be cut again
         return sold_before
+
+    def cut_from_sale(self, m, wanted, given):
+        """How much a unit the limit cut from a sale, wanted and given being a unit too. It stays in the average, so the
+        next sale has it cut again. One amount can only be wrong once in a month, and never for more than is missing."""
+        if wanted == given or self.units <= 0:
+            return ZERO
+        month, units = (m.day.year, m.day.month), abs(m.qty)
+        if month != self.cut_month:
+            self.cut, self.cut_month = ZERO, month
+        cut = min(abs(wanted - given) * units, max(abs(self.missing) - abs(given) * units - self.cut, ZERO))
+        self.cut += cut
+        return cut / units
 
     def add_value(self, value):
         """A value booked without a quantity fills up what is missing first. Returns what it filled."""
@@ -163,7 +178,8 @@ class _Follower:
         self.item_costs = {name_key(item): cost for item, cost in item_costs.items()}
         self.findings = []
         self.pools = defaultdict(_Pool)
-        self.moved, self.sold = {}, {}  # transfer or order -> (AutoCount's cost, cost used, missing part)
+        self.moved = {}  # transfer -> (AutoCount's cost, cost used, missing part)
+        self.sold = defaultdict(list)  # order -> the same for each of its parcels
         self.totals = dict.fromkeys(("receipts", "sold", "other", "in_stock", "sold_before", "made_good"), ZERO)
         self.shares = {}  # overseas item -> the largest share a receipt of it lacked
         self.lacked = {}  # the same, from the receipts up to the movement at hand
@@ -219,11 +235,21 @@ class _Follower:
 
         An average is sound while no more of it is missing than a receipt can lack (LARGEST_SHARE), give or take a cent a
         unit. Otherwise, and for every estimate, the part stays between nil and the largest share that the item's receipts
-        lacked so far. Later receipts do not count: they would change the estimates of a kept month."""
-        if how != "estimate" and -CENT <= part <= LARGEST_SHARE * cost + CENT:
+        lacked so far. Later receipts do not count: they would change the estimates of a kept month.
+
+        A sound average can still carry clearly more than any receipt lacked: what other sales, at the item list's cost, did
+        not take with them. The amount stays, so that the total is right, but it is an estimate."""
+        most = self.lacked.get(name_key(m.item), ZERO) * max(cost, ZERO)
+        if how == "estimate" or not -CENT <= part <= LARGEST_SHARE * cost + CENT:
+            part = min(max(part, ZERO), most)
+        elif part <= CLEARLY_MORE * most + CENT:
             return part, how
-        limited = min(max(part, ZERO), self.lacked.get(name_key(m.item), ZERO) * max(cost, ZERO))
-        return limited, how if how == IMPOSSIBLE_COST else "estimate"
+        return part, how if how == IMPOSSIBLE_COST else "estimate"
+
+    def _parcel(self, m):
+        """The parcel of its order that a return came from: the one with the nearest cost, of equal ones the last."""
+        parcels = self.sold.get((m.order_ref, name_key(m.item))) if m.qty > 0 and m.order_ref else None
+        return min(reversed(parcels), key=lambda sale: abs(sale[0] - m.cost)) if parcels else None
 
     def _value_only(self, m):
         """An adjustment of value alone. The next movement out shows whether AutoCount took it into the average."""
@@ -244,7 +270,7 @@ class _Follower:
         last, last_part = pool.last
         base, base_part = (average, part) if average is not None else (last, last_part)
         pair = self.moved.get((m.doc_type, m.doc_key, name_key(m.item))) if m.qty > 0 else None
-        sale = self.sold.get((m.order_ref, name_key(m.item))) if m.qty > 0 and m.order_ref else None
+        sale = self._parcel(m)
         listed = self.item_costs.get(name_key(m.item))
         if impossible(m.cost):
             # Its units move at the average, and its own cost counts nowhere.
@@ -281,7 +307,7 @@ class _Follower:
         return m.cost, ZERO, "no history"
 
     def walk(self):
-        """Yields (movement, cost used, missing part a unit, how) for every movement with a quantity."""
+        """Yields (movement, cost used, missing part a unit, how, what the limit cut a unit) for every movement with a quantity."""
         for m in self.rows:
             if m.doc_type not in KNOWN_KINDS and (m.cost or m.value):
                 self._find(UNKNOWN_KIND, m)
@@ -289,9 +315,12 @@ class _Follower:
                 self._value_only(m)
                 continue
             place, pool = self._place(m), self.pools[self._place(m)]
-            cost, part, how = self._judge(m, pool)
+            cost, wanted, how = self._judge(m, pool)
+            part, cut = wanted, ZERO
             if how in FROM_AVERAGE:
-                part, how = self._within_receipts(m, cost, part, how)
+                part, how = self._within_receipts(m, cost, wanted, how)
+                if m.doc_type in SALE_KINDS:
+                    cut = pool.cut_from_sale(m, wanted, part)
             if self.coming[place] and self.coming[place][-1] is m:
                 self.coming[place].pop()
             if how == IMPOSSIBLE_COST:
@@ -300,14 +329,14 @@ class _Follower:
                 if m.doc_type == "ST":
                     self.moved[(m.doc_type, m.doc_key, name_key(m.item))] = (m.cost, cost, part)
                 if m.order_ref:
-                    self.sold[(m.order_ref, name_key(m.item))] = (m.cost, cost, part)
+                    self.sold[(m.order_ref, name_key(m.item))].append((m.cost, cost, part))
             self.totals["sold_before"] += pool.move(m.qty, cost, part)
             if how == "receipt":
                 self.totals["receipts"] += m.qty * part
                 self.lacked[name_key(m.item)] = max(self.lacked.get(name_key(m.item), ZERO), self._share(part, cost))
             else:
                 self.totals["sold" if m.doc_type in SALE_KINDS else "other"] -= m.qty * part
-            yield m, cost, part, how
+            yield m, cost, part, how, cut
         self.totals["in_stock"] = sum((p.missing for p in self.pools.values()), ZERO)
 
 
@@ -321,23 +350,23 @@ def follow(movements, receipts, item_costs, links):
     counts = dict.fromkeys(("followed", "estimates", "no_history"), 0)
 
     def add(key, units, row):
-        m, cost, part, how = row
+        m, cost, part, how, cut = row
         sale = sales[key]
         sale.book += units * m.cost
         sale.right += units * (cost + part)
         sale.added += units * part
         sale.impossible = sale.impossible or how == IMPOSSIBLE_COST
         share = follower.shares.get(name_key(m.item))
-        if share is not None and how in ("estimate", "no history"):
+        if share is not None and (cut or how in ("estimate", "no history")):
             sale.estimates += how == "estimate"
             sale.no_history += how == "no history"
             given = abs(units * part)
             sale.not_followed += abs(units * cost)
-            sale.could_be_off += max(given, abs(units * cost) * share - given)
+            sale.could_be_off += max(given, abs(units * cost) * share - given, abs(units * cut))
         return sale
 
     for row in follower.walk():
-        m, _, _, how = row
+        m, _, _, how, _ = row
         if m.doc_type in SALE_KINDS and name_key(m.item) in follower.shares:
             counts[{"estimate": "estimates", "no history": "no_history"}.get(how, "followed")] += 1
         if m.doc_type == "DO":

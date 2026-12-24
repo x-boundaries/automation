@@ -56,9 +56,12 @@ const xbDec = (() => {
 // barcode keeps all its digits even where Excel shows 2E+12. Headings nobody listed here are ignored.
 // `needs` lists the fields that must have a column; an inner list means any one of them. `headings` (from xbSheetLayout)
 // names the headings of one supplier's sheet and replaces the list below for those fields.
-// Returns { ok: true, header_row, columns, lines, totals, charges, without_quantity } or { ok: false, reason, missing }.
+// Returns { ok: true, header_row, columns, lines, totals, charges, without_quantity, total_without_number } or
+// { ok: false, reason, missing }.
 // Every row with a quantity or an amount comes back as a line, a charge or a total. without_quantity counts the item rows
-// that have neither (a price list row nobody ordered). Only notes under the total row are skipped without a trace.
+// that have neither (a price list row nobody ordered), total_without_number the rows that say total and have neither: the
+// number stands in another column or is an Excel error, which n8n hands over as an empty cell. Only notes under the total
+// row are skipped without a trace.
 // Each total row says whether it fits the lines above it (amount_off, quantity_off) and what in it could not be read.
 // Every value is text. An empty text means "not in the file"; nothing is guessed. A cell that holds something else than
 // its column should is named in not_read.
@@ -84,6 +87,8 @@ const XB_SHEET_HEADINGS = {
 const XB_SHEET_REFERENCES = ['sc#', 'so#', 'so no', 'order#', 'order no', 'order number', 'po#', 'po no', 'po number',
   'customer po', 'customer po number'];
 const XB_SHEET_NUMBERS = ['quantity', 'unit_price', 'amount'];
+// A row under the lines that starts with one of these words holds a total. "Amount due" is one too, never a charge.
+const XB_TOTAL_WORDS = /^((grand |sub ?-?)?total|(amount|balance) (due|payable))\b/i;
 const XB_CHARGE_WORDS = [
   ['freight', /\b(freight|shipping|carriage|postage|delivery|courier)\b/i],
   ['insurance', /\binsurance\b/i],
@@ -191,6 +196,7 @@ function xbReadSheet(rows, needs, headingsGiven = {}) {
   const totals = [];
   const charges = [];
   let withoutQuantity = 0;
+  let totalWithoutNumber = 0;
   let goods = xbDec.zero;
   // What a total row may add up to: everything above it, or only the rows since the total row before it.
   const above = { amount: [xbDec.zero, xbDec.zero], charge: [xbDec.zero, xbDec.zero], quantity: [xbDec.zero, xbDec.zero] };
@@ -220,16 +226,18 @@ function xbReadSheet(rows, needs, headingsGiven = {}) {
     const code = [printedBarcode, line.supplier_item].find((text) => /\d/.test(text));
     const item = printedBarcode || line.supplier_item || line.description;
     const amount = xbDec.parse(line.amount);
+    const saysTotal = !code && words.some((word) => XB_TOTAL_WORDS.test(word));
     if (!written('quantity') && !written('amount')) {
-      if (code || line.unit_price) withoutQuantity += 1;
-    } else if (!code && (words.some((word) => /^(grand |sub ?-?)?total\b/i.test(word))
+      if (saysTotal) totalWithoutNumber += 1;
+      else if (code || line.unit_price) withoutQuantity += 1;
+    } else if (saysTotal
       // A total row without the word: no text at all, or the sum of the lines above it.
-      || (!written('unit_price') && (!words.length || (!item && amount && lines.length && xbDec.cmp(amount, goods) === 0))))) {
+      || (!code && !written('unit_price') && (!words.length || (!item && amount && lines.length && xbDec.cmp(amount, goods) === 0)))) {
       const withCharges = above.amount.map((sum, i) => xbDec.add(sum, above.charge[i]));
       totals.push({
         row, quantity: line.quantity, amount: line.amount, currency: line.currency,
         amount_off: !fits(line.amount, [...above.amount, ...withCharges]), quantity_off: !fits(line.quantity, above.quantity),
-        // A cell with a digit or an Excel error in it holds a number nobody could read. Words alone are a label.
+        // A cell with a digit in it, or an Excel error pasted as text, holds a number nobody could read. Words alone are a label.
         not_read: ['quantity', 'amount'].filter((field) => line[field] === '' && /\d|^#/.test(xbSheetText(cells[columns[field]]))),
       });
       for (const kind of Object.keys(above)) above[kind][1] = xbDec.zero;
@@ -237,7 +245,7 @@ function xbReadSheet(rows, needs, headingsGiven = {}) {
     } else if (!totals.length || item || written('unit_price') || written('amount')) {
       const kind = XB_CHARGE_WORDS.find(([, re]) => words.some((word) => re.test(word)));
       if (!written('quantity') && words.length && (kind || !code)) {
-        charges.push({ row, kind: kind ? kind[0] : 'other', description: line.description || words[0], amount: line.amount, invoice_no: line.invoice_no });
+        charges.push({ row, kind: kind ? kind[0] : 'other', description: line.description || words[0], amount: line.amount, currency: line.currency, invoice_no: line.invoice_no });
         count('charge', line.amount);
       } else {
         lines.push(line);
@@ -248,7 +256,7 @@ function xbReadSheet(rows, needs, headingsGiven = {}) {
     }
   }
   return {
-    ok: true, header_row: headerAt + 1, lines, totals, charges, without_quantity: withoutQuantity,
+    ok: true, header_row: headerAt + 1, lines, totals, charges, without_quantity: withoutQuantity, total_without_number: totalWithoutNumber,
     columns: Object.fromEntries(Object.entries({ ...columns, ...(orders.length ? { order_ref: orders[0] } : {}) }).map(([field, j]) => [field, xbSheetText(rows[headerAt][j])])),
   };
 }
@@ -317,11 +325,13 @@ function xbNameHas(name, number) {
 const XB_CURRENCIES = ['AUD', 'CAD', 'CHF', 'CNY', 'DKK', 'EUR', 'GBP', 'HKD', 'IDR', 'INR', 'JPY', 'KRW', 'MYR', 'NOK', 'NZD', 'PHP',
   'SEK', 'SGD', 'THB', 'TWD', 'USD', 'VND'];
 
-// '' when the PDF prints this currency, 'other' when it prints only other ones, 'none' when it prints no code at all.
+// '' when the PDF prints only this currency, 'several' when it prints another one too, 'other' when it prints only other
+// ones, 'none' when it prints no code at all.
 function xbCurrencyInPdf(pdf, currency) {
   const printed = (code) => new RegExp('(?<![A-Za-z])' + code + '(?![A-Za-z])').test(pdf);
-  if (currency && printed(currency)) return '';
-  return XB_CURRENCIES.some(printed) ? 'other' : 'none';
+  const others = XB_CURRENCIES.some((code) => code !== currency && printed(code));
+  if (currency && printed(currency)) return others ? 'several' : '';
+  return others ? 'other' : 'none';
 }
 
 // 2026-10-05 fits "05/10/2026", "10/5/26", "5 Oct 2026" and "20261005". An impossible date fits nothing.
@@ -388,13 +398,14 @@ function xbCheckBill(draft, file) {
   form.currency = /^[A-Z]{3}$/.test(draft.currency) ? draft.currency : '';
   // An empty field means "not in the file". Something that is there but was not understood is named here.
   for (const field of draft.not_read || []) say('not_read', field);
-  // The currency decides what every amount is worth. Many papers print only a sign, so "no code printed" is a note.
+  // The currency decides what every amount is worth. Many papers print only a sign, or a second currency beside the bank
+  // account, so "no code printed" and "another one too" are notes.
   if (String(draft.currency || '').trim() !== '' && !form.currency) say('not_read', 'currency');
   else if (file.read_from !== 'spreadsheet') {
     const seen = pdf === null ? 'none' : xbCurrencyInPdf(pdf, form.currency);
     if (seen === 'other' && form.currency) say('not_in_pdf', 'currency');
     else if (seen && !(pdf === null && form.currency)) say('currency_unsure', 'currency');
-  }
+  } else if (draft.second_currency) say('currency_unsure', 'currency');
   // An order confirmation has no invoice number; its own number stands in the references.
   const mustHaveNumber = form.document_type !== 'order_confirmation';
   if ((form.invoice_no === '' && mustHaveNumber) || !inPdf(form.invoice_no)) say('not_in_pdf', 'invoice_no');
@@ -515,6 +526,10 @@ function xbBillsFromSheet(rows, file, layout) {
     ...(t.quantity_off && t.row !== lastWith('quantity').row ? [{ code: 'pieces_off', field: 'sheet row ' + t.row }] : []),
     ...t.not_read.map((field) => ({ code: 'not_read', field: { amount: 'total', quantity: 'printed_pieces' }[field] })),
   ]);
+  // An Excel file often has no money total at all. One that says total and gives no number anywhere is named.
+  if (sheet.total_without_number && sheet.columns.amount !== undefined && !sheet.totals.some((t) => t.amount || t.not_read.includes('amount'))) {
+    rowDetails.push({ code: 'not_read', field: 'total' });
+  }
   const one = (lines, field) => { const all = [...new Set(lines.map((l) => l[field]).filter(Boolean))]; return all.length === 1 ? all[0] : ''; };
   const forms = numbers.map((invoiceNo) => {
     const lines = sheet.lines.filter((line) => order || line.invoice_no === invoiceNo);
@@ -530,15 +545,18 @@ function xbBillsFromSheet(rows, file, layout) {
     const { not_read: twoDates, ...invoiceDate } = date('invoice_date');
     const { not_read: twoDueDates, ...dueDate } = date('due_date');
     // Some files name the currency only beside the total. A word there (TOTAL) is a label, not a currency.
-    const besideTotal = sheet.totals.filter((t) => XB_CURRENCIES.includes(t.currency.toUpperCase()) || /\p{Sc}/u.test(t.currency));
+    const named = (rowsOf) => rowsOf.filter((r) => XB_CURRENCIES.includes(r.currency.toUpperCase()) || /\p{Sc}/u.test(r.currency));
+    const besideTotal = named(sheet.totals);
+    const charges = sheet.charges.filter((c) => c.invoice_no === invoiceNo || only);
     const currency = one(lines, 'currency') || one(besideTotal, 'currency');
     const amounts = lines.map((l) => xbDec.parse(l.amount)).filter(Boolean);
     return xbCheckBill({
       document_type: order ? layout.document_type : xbDec.cmp(amounts.reduce(xbDec.add, xbDec.zero), xbDec.zero) < 0 ? 'credit_note' : 'invoice',
       invoice_no: invoiceNo, currency: currency.toUpperCase(), ...invoiceDate, ...dueDate,
       not_read: [twoDates, twoDueDates, !currency && besideTotal.length ? 'currency' : ''].filter(Boolean),
+      second_currency: currency !== '' && [...besideTotal, ...named(charges)].some((r) => r.currency.toUpperCase() !== currency.toUpperCase()),
       references: lines.flatMap((l) => l.references), lines,
-      charges: sheet.charges.filter((c) => c.invoice_no === invoiceNo || only), without_quantity: sheet.without_quantity,
+      charges, without_quantity: sheet.without_quantity,
       no_amounts: sheet.columns.amount === undefined,
       // Excel files usually print no money total; a total row of several invoices belongs to the file, not to one of them.
       total: only ? last.amount : '', printed_pieces: only ? last.quantity : '',

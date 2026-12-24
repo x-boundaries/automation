@@ -97,13 +97,14 @@ PINNED_QUERY_SHA256 = {
     "ar_payment": "a28ab6e2f2d6e0aa5ff014e29ef2ce329414f9d2ad5ee594dfc30160511d7d90",
     "change_count": "3850a407d60499abce7344bd47075ba967e771eef5d5b0c86a30b66c7100493a",
     "identity": "5429df38941a267a8ece8d3c8e3a6b4b9543974ee4e11d13d0386b1d17ba36f6",
-    "purchase_invoice_lines": "1ef68b61612ee65f1a854afcae63132e37da5b2716258f1f9ed3367c1df40ac2",
+    "purchase_invoice_lines": "831304d41ae036231719139e94e2d011efdb1f1be18d73aeb3a55ce292f77f69",
     "purchase_invoices": "1a5844b12552ad06e09e39ddc8d89e8ec773c7113665b138d9f0fb3287a450a9",
-    "purchase_links": "4a943a018c06cac7b11aa475c8af08ebf8c0010187866c703b7382725b88c75c",
-    "purchase_order_lines": "344c85d60a95246aee29a16f0668237117fe54d07bbe5fb4239b85339ae6e661",
+    "purchase_links": "53c01fda42fc269941eb9221933b864425616172aa0d205b381898727be8e88a",
+    "purchase_order_lines": "dcb3852e024df9e1cb6ca66c669bfb9d3a887180310864c303655b8dc0e3b1e2",
     "purchase_orders": "895634138128e923e980549ee3c813a248212289843e8767f782d3c0280fee8f",
-    "purchase_receipt_lines": "fd2129f42f28b9d9b5d7a7a51f0964386f5053114427e16316b01bdc1b8a48d4",
+    "purchase_receipt_lines": "1dfdac09900048bdd3ffb01dabdc6c492f6d33ccd18ddf34a82201cc4431725b",
     "purchase_receipts": "d56ff8ba1d6b7ede8429e565feba9a7399e1327ee315e35605db96e482716e6c",
+    "purchase_returns": "aa62d9417f8d562af61d4a54018fdac2d4985e930f7e619db153e9f5fb52711a",
     "sql_time": "55ea2791766679fd010ed952b66c92c99af438d8d8b1f972a256b83a251217bd",
 }
 
@@ -1340,9 +1341,9 @@ class ReadOnlyContractFix1Tests(unittest.TestCase):
         with self.assertRaises(arap.ConfigError):
             arap.assert_read_only("  VALUES (1)")
 
-    def test_the_26_pinned_query_texts_still_pass_the_stricter_check(self):
+    def test_the_27_pinned_query_texts_still_pass_the_stricter_check(self):
         texts = arap.all_query_texts()
-        self.assertEqual(len(texts), 26)
+        self.assertEqual(len(texts), 27)
         self.assertEqual(set(texts), set(PINNED_QUERY_SHA256))
         for name, text in texts.items():
             with self.subTest(name=name):

@@ -1032,6 +1032,11 @@ def _print_sales(sales, newest_returns, read_on, again):
     for (month, platform), orders in sales.late_returns().items():
         many = ("s", "have") if orders > 1 else ("", "has")
         print(f"  CHECK: {orders} {platform} order{many[0]} of {month} {many[1]} a new return on the list, but this run does not read that month. Run {month} again")
+    for (month, platform), (orders, reasons) in sales.left_open().items():
+        many = "s of {} are" if orders > 1 else " of {} is"
+        print(f"  CHECK: {orders} {platform} order{many.format(month)} still open, but this run does not read that month. Run {month} again")
+        for why, waiting in reasons.items():
+            print(f"         {waiting} order{' waits' if waiting == 1 else 's wait'} for: {why}")
     if again:
         same = "is the same file" if len(again) == 1 else "are the same files"
         print(f"  CHECK: {', '.join(again)} {same} as in an earlier run. Export again, or later changes are missed")
