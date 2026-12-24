@@ -14,6 +14,8 @@ the private Finance folder. It holds purchase prices.
   cover several receipts and orders, or part of one. A line lists each line it was made from.
 * Documents of the last DAYS_BACK days, and older ones that a recent document was made from. Cancelled ones are
   left out. A receipt line's billed units count every bill, also one that is too old to be in the file.
+* AutoCount keeps free units (FOCQty) apart from the normal quantity, so every quantity has a free one beside it.
+  Goods sent back to a supplier are not in the file. While there are any, the file is not published.
 * The status carries closed codes and counts only. No supplier name, contact or customer data is read.
 """
 
@@ -47,6 +49,7 @@ EMPTY = "empty"
 ODD_VALUE = "odd_value"
 REPEATED_KEY = "repeated_key"
 LINE_WITHOUT_DOCUMENT = "line_without_document"
+GOODS_RETURNED = "goods_returned"
 
 DEFAULT_PURCHASE_DOCUMENTS = {"enabled": False}
 
@@ -81,7 +84,7 @@ def _headers(table, keys, extra):
 
 def _lines(table, keys, extra=""):
     # SubTotal is the amount as keyed, which is what the supplier's paper shows.
-    return ("SELECT l.DocKey, l.DtlKey, l.ItemCode, l.UOM, l.Qty, l.UnitPrice, l.DiscountAmt, l.SubTotal, "
+    return ("SELECT l.DocKey, l.DtlKey, l.ItemCode, l.UOM, l.Qty, l.FOCQty, l.UnitPrice, l.DiscountAmt, l.SubTotal, "
             "l.SubTotalExTax, l.TaxCode, l.Tax%s FROM dbo.%sDTL AS l JOIN dbo.%s AS h ON h.DocKey = l.DocKey "
             "WHERE %s AND h.DocKey IN (%s) ORDER BY l.DocKey, l.DtlKey" % (extra, table, table, _LIVE, keys))
 
@@ -89,14 +92,24 @@ def _lines(table, keys, extra=""):
 def _links(to_table, which):
     # Joined to the live document and line: AutoCount keeps the link rows of a cancelled document.
     return ("SELECT t.FromDocType, t.FromDocKey, t.FromDocDtlKey, t.ToDocType, t.ToDocKey, t.ToDocDtlKey, "
-            "t.Qty AS Units FROM dbo.DocTransfer AS t JOIN dbo.%s AS h ON h.DocKey = t.ToDocKey "
+            "t.Qty AS Units, t.FOCQty AS FreeUnits FROM dbo.DocTransfer AS t JOIN dbo.%s AS h ON h.DocKey = t.ToDocKey "
             "JOIN dbo.%sDTL AS l ON l.DocKey = t.ToDocKey AND l.DtlKey = t.ToDocDtlKey "
             "WHERE t.ToDocType = '%s' AND %s AND %s" % (to_table, to_table, to_table, _LIVE, which))
 
 
+def _returns():
+    """The documents that take goods of the file back out: purchase returns (PR) that are not cancelled, and whatever
+    else a receipt or bill was made into (a goods return). Of that other kind a cancelled one counts too."""
+    made_from_file = ("((t.FromDocType = 'GR' AND t.FromDocKey IN (%s)) OR (t.FromDocType = 'PI' AND t.FromDocKey IN (%s)))"
+                      % (_GR_KEYS, _PI_KEYS))
+    return ("%s UNION SELECT h.DocKey FROM dbo.PR AS h JOIN dbo.DocTransfer AS t ON t.ToDocType = 'PR' AND t.ToDocKey = h.DocKey "
+            "WHERE %s AND %s UNION SELECT t.ToDocKey FROM dbo.DocTransfer AS t WHERE t.ToDocType NOT IN ('GR', 'PI', 'PR') AND %s "
+            "ORDER BY DocKey" % (_recent("PR"), _LIVE, made_from_file, made_from_file))
+
+
 QUERIES = {
     "purchase_orders": _headers("PO", _PO_KEYS, "h.Description"),
-    "purchase_order_lines": _lines("PO", _PO_KEYS, ", l.TransferedQty"),
+    "purchase_order_lines": _lines("PO", _PO_KEYS, ", l.TransferedQty, l.FOCTransferedQty"),
     "purchase_receipts": _headers("GR", _GR_KEYS, "h.SupplierDONo"),
     "purchase_receipt_lines": _lines("GR", _GR_KEYS),
     "purchase_invoices": _headers("PI", _PI_KEYS, "h.SupplierDONo, h.SupplierInvoiceNo"),
@@ -104,8 +117,9 @@ QUERIES = {
     "purchase_links": (
         _links("GR", "t.ToDocKey IN (%s)" % _GR_KEYS) + " UNION ALL "
         + _links("PI", "(t.ToDocKey IN (%s) OR (t.FromDocType = 'GR' AND t.FromDocKey IN (%s)))" % (_PI_KEYS, _GR_KEYS))
-        + " ORDER BY ToDocType, ToDocKey, ToDocDtlKey, FromDocType, FromDocKey, FromDocDtlKey, Units"
+        + " ORDER BY ToDocType, ToDocKey, ToDocDtlKey, FromDocType, FromDocKey, FromDocDtlKey, Units, FreeUnits"
     ),
+    "purchase_returns": _returns(),
 }
 
 
@@ -169,7 +183,8 @@ def _header(row, supplier_reference):
 def _line(row):
     return {
         "key": str(row["DtlKey"]), "item": _text(row["ItemCode"]), "quantity": _number(row["Qty"]),
-        "unit": _text(row["UOM"]), "unit_price": _number(row["UnitPrice"]), "discount": _number(row["DiscountAmt"]),
+        "free_quantity": _number(row["FOCQty"]), "unit": _text(row["UOM"]),
+        "unit_price": _number(row["UnitPrice"]), "discount": _number(row["DiscountAmt"]),
         "amount": _number(row["SubTotal"]), "amount_before_tax": _number(row["SubTotalExTax"]),
         "tax_code": _text(row["TaxCode"]), "tax_amount": _number(row["Tax"]),
     }
@@ -201,10 +216,13 @@ def _documents(headers, lines, supplier_reference, header_extra=None, line_extra
 
 
 def build(rows, as_at_local):
-    """The file's payload from the seven reads. Pure. Raises NotUsable."""
+    """The file's payload from the eight reads. Pure. Raises NotUsable."""
+    if rows["purchase_returns"]:
+        raise NotUsable(GOODS_RETURNED)
     orders, order_lines = _documents(
         rows["purchase_orders"], rows["purchase_order_lines"], None,
-        lambda row: {"description": _text(row["Description"])}, lambda row: {"received": _number(row["TransferedQty"])})
+        lambda row: {"description": _text(row["Description"])},
+        lambda row: {"received": _number(row["TransferedQty"]), "received_free": _number(row["FOCTransferedQty"])})
     receipts, receipt_lines = _documents(
         rows["purchase_receipts"], rows["purchase_receipt_lines"], "SupplierDONo",
         line_extra=lambda row: {"sources": []})
@@ -213,20 +231,25 @@ def build(rows, as_at_local):
         lambda row: {"supplier_delivery": _text(row["SupplierDONo"])}, lambda row: {"sources": []})
 
     lines_of = {"PO": order_lines, "GR": receipt_lines, "PI": invoice_lines}
-    billed, without_document = {}, 0
+    billed, billed_free, without_document = {}, {}, 0
     for row in rows["purchase_links"]:
         kind, source = _text(row["FromDocType"]), (str(row["FromDocKey"]), str(row["FromDocDtlKey"]))
-        units = _decimal(row["Units"])
+        units, free = _decimal(row["Units"]), row["FreeUnits"]
         if (kind, row["ToDocType"]) == ("GR", "PI"):
             billed[source] = billed.get(source, Decimal(0)) + units
+            # One link without its free units makes the sum unknown.
+            so_far = billed_free.get(source, Decimal(0))
+            billed_free[source] = None if so_far is None or free is None else so_far + _decimal(free)
         target = lines_of[row["ToDocType"]].get((str(row["ToDocKey"]), str(row["ToDocDtlKey"])))
         if target is None:
             continue  # A bill older than the file. Its units are counted above.
-        target["sources"].append({"kind": kind, "key": source[0], "line": source[1], "quantity": _number(units)})
+        target["sources"].append({"kind": kind, "key": source[0], "line": source[1], "quantity": _number(units),
+                                  "free_quantity": _number(free)})
         if kind in lines_of and source not in lines_of[kind]:
             without_document += 1
     for key, line in receipt_lines.items():
         line["billed"] = _number(billed.get(key, Decimal(0)))
+        line["billed_free"] = _number(billed_free.get(key, Decimal(0)))
 
     as_at = datetime.fromisoformat(as_at_local)
     return {
@@ -313,7 +336,7 @@ class PurchaseDocumentsExport:
             return outcome(ERROR), None
 
     def _read(self):
-        """All seven reads, twice on one connection until the two passes agree."""
+        """All eight reads, twice on one connection until the two passes agree."""
         for attempt in range(1, ATTEMPTS + 1):
             if attempt > 1:
                 self.sleep(self.settings["read"]["retry_backoff_seconds"])

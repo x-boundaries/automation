@@ -300,8 +300,8 @@ class SalesMarginBuild:
         """The months whose margin could be off by more than NOT_FOLLOWED_POINTS: the newest ones that fit."""
         loose = [(m, e) for m, e in self.cost_added.items() if e["points"] > NOT_FOLLOWED_POINTS]
         for start in range(len(loose) - 1):
-            text = " Some cost could not be followed to a receipt, so margins could read too high: " + ", ".join(
-                f"{outputs.month_labels(m)[1]} {dollars(e['not_followed'])} (up to {e['points']:.2f} points)"
+            text = " Some cost could not be followed to a receipt, so margins could be off by up to: " + ", ".join(
+                f"{outputs.month_labels(m)[1]} {e['points']:.2f} points ({dollars(e['not_followed'])})"
                 for m, e in loose[start:]) + "."
             if len(text) <= room:
                 return text
@@ -309,7 +309,7 @@ class SalesMarginBuild:
             return ""
         month, e = loose[-1]
         return (f" In {long(month)}, {dollars(e['not_followed'])} of cost could not be followed to a receipt, so its "
-                f"margin could read up to {e['points']:.2f} points too high.")
+                f"margin could be off by up to {e['points']:.2f} points.")
 
     def _workbook_note(self, month):
         """The same for one month's workbooks, whose cost is the marketplace's only."""

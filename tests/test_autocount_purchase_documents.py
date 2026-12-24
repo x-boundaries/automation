@@ -25,20 +25,22 @@ docs = arap.purchase_documents
 
 STATUS_KEYS = ("purchase_documents_status", "purchase_documents_problem", "purchase_documents_counts")
 TODAY = base.SQL_NOW.date()
-DECIMALS = ("CurrencyRate", "Qty", "UnitPrice", "DiscountAmt", "SubTotal", "SubTotalExTax", "Tax", "TransferedQty", "Units")
+DECIMALS = ("CurrencyRate", "Qty", "UnitPrice", "DiscountAmt", "SubTotal", "SubTotalExTax", "Tax", "TransferedQty", "Units",
+            "FOCQty", "FOCTransferedQty", "FreeUnits")
 
 HEADER = ("DocKey", "DocNo", "DocDate", "CreditorCode", "CurrencyCode", "CurrencyRate", "InclusiveTax", "Ref",
           "Cancelled")
 LINE = ("DocKey", "DtlKey", "ItemCode", "UOM", "Qty", "UnitPrice", "DiscountAmt", "SubTotal", "SubTotalExTax",
-        "TaxCode", "Tax")
+        "TaxCode", "Tax", "FOCQty")
 TABLES = {
     "PO": (*HEADER, "Description"),
-    "PODTL": (*LINE, "TransferedQty"),
+    "PODTL": (*LINE, "TransferedQty", "FOCTransferedQty"),
     "GR": (*HEADER, "SupplierDONo"),
     "GRDTL": LINE,
     "PI": (*HEADER, "SupplierDONo", "SupplierInvoiceNo"),
     "PIDTL": LINE,
-    "DocTransfer": ("FromDocType", "FromDocKey", "FromDocDtlKey", "ToDocType", "ToDocKey", "ToDocDtlKey", "Qty"),
+    "DocTransfer": ("FromDocType", "FromDocKey", "FromDocDtlKey", "ToDocType", "ToDocKey", "ToDocDtlKey", "Qty", "FOCQty"),
+    "PR": HEADER,
 }
 
 
@@ -51,13 +53,13 @@ def header(key, number, days_ago=30, **fields):
 def line(doc, key, item, qty, price="10.00000000", **fields):
     amount = str((Decimal(qty) * Decimal(price)).quantize(Decimal("0.01")))
     row = {"DocKey": doc, "DtlKey": key, "ItemCode": item, "UOM": "PCS", "Qty": qty, "UnitPrice": price,
-           "DiscountAmt": "0.00", "SubTotal": amount, "SubTotalExTax": amount, "TaxCode": None, "Tax": "0.00"}
+           "DiscountAmt": "0.00", "SubTotal": amount, "SubTotalExTax": amount, "TaxCode": None, "Tax": "0.00", "FOCQty": "0.00000000"}
     return dict(row, **fields)
 
 
-def link(source, target, qty):
-    """((kind, document key, line key), (kind, document key, line key), units)"""
-    return dict(zip(TABLES["DocTransfer"], (*source, *target, qty)))
+def link(source, target, qty, free="0.00000000"):
+    """((kind, document key, line key), (kind, document key, line key), units, free units)"""
+    return dict(zip(TABLES["DocTransfer"], (*source, *target, qty, free)))
 
 
 def example():
@@ -88,6 +90,7 @@ def example():
             link(("GR", 22, 221), ("PI", 31, 313), "3"), link(("GR", 22, 221), ("PI", 32, 321), "1"),
             link(("GR", 22, 222), ("PI", 32, 322), "4"),
         ],
+        "PR": [],
     }
 
 
@@ -222,9 +225,9 @@ class ContentTests(DocumentsTestCase):
         self.assertEqual((invoice["supplier_reference"], invoice["supplier_delivery"], invoice["reference"]),
                          ("INV 1", "DO 1", "note"))
         self.assertEqual(invoice["lines"][0], {
-            "key": "311", "item": "ITEM-A", "quantity": "10", "unit": "PCS", "unit_price": "10", "discount": "5.5",
+            "key": "311", "item": "ITEM-A", "quantity": "10", "free_quantity": "0", "unit": "PCS", "unit_price": "10", "discount": "5.5",
             "amount": "94.5", "amount_before_tax": "86.7", "tax_code": "TX-9", "tax_amount": "7.8",
-            "sources": [{"kind": "GR", "key": "21", "line": "211", "quantity": "10"}]})
+            "sources": [{"kind": "GR", "key": "21", "line": "211", "quantity": "10", "free_quantity": "0"}]})
 
     def test_one_bill_over_several_orders_and_part_of_a_receipt_links_line_by_line(self):
         payload = self.documents_of(example())
@@ -265,15 +268,63 @@ class ContentTests(DocumentsTestCase):
         data["DocTransfer"].append(link(("PO", 21, 211), ("PI", 32, 323), "1"))
         payload = self.documents_of(data)
         self.assertEqual(lines_of(payload, "receipts", "GR-FAKE-1")["211"]["sources"],
-                         [{"kind": "PO", "key": "21", "line": "211", "quantity": "10"}])
+                         [{"kind": "PO", "key": "21", "line": "211", "quantity": "10", "free_quantity": "0"}])
         self.assertEqual(lines_of(payload, "receipts", "GR-FAKE-1")["211"]["billed"], "10")
+
+    def test_free_units_stand_beside_the_paid_ones_on_lines_and_links(self):
+        """AutoCount keeps free units apart from Qty: 12 for the price of 10 is Qty 10 and FOCQty 2."""
+        data = example()
+        data["PODTL"][1].update(FOCQty="3", FOCTransferedQty="2")
+        data["GRDTL"][2].update(FOCQty="2")
+        data["DocTransfer"][2] = link(("PO", 11, 112), ("GR", 22, 221), "4", "2")
+        data["PIDTL"][2].update(FOCQty="1.50000000")
+        data["DocTransfer"][6] = link(("GR", 22, 221), ("PI", 31, 313), "3", "1.50000000")
+        data["DocTransfer"][7] = link(("GR", 22, 221), ("PI", 32, 321), "1", "0.50000000")
+        payload = self.documents_of(data)
+        order, receipt = lines_of(payload, "orders", "PO-FAKE-1")["112"], lines_of(payload, "receipts", "GR-FAKE-2")["221"]
+        bill = lines_of(payload, "invoices", "PI-FAKE-1")["313"]
+        self.assertEqual([order[k] for k in ("quantity", "free_quantity", "received", "received_free")], ["5", "3", "4", "2"])
+        self.assertEqual([receipt[k] for k in ("quantity", "free_quantity", "billed", "billed_free")], ["4", "2", "4", "2"])
+        self.assertEqual([(s["quantity"], s["free_quantity"]) for s in receipt["sources"]], [("4", "2")])
+        self.assertEqual((bill["quantity"], bill["free_quantity"]), ("3", "1.5"))
+        self.assertEqual([(s["quantity"], s["free_quantity"]) for s in bill["sources"]], [("3", "1.5")])
+        # The next receipt line has none, and says 0.
+        other = lines_of(payload, "receipts", "GR-FAKE-2")["222"]
+        self.assertEqual((other["free_quantity"], other["billed_free"]), ("0", "0"))
+
+    def test_free_units_nobody_filled_in_are_unknown_not_zero(self):
+        data = example()
+        data["GRDTL"][2].update(FOCQty=None)
+        data["DocTransfer"][6] = link(("GR", 22, 221), ("PI", 31, 313), "3", None)
+        data["DocTransfer"][7] = link(("GR", 22, 221), ("PI", 32, 321), "1", "1")
+        payload = self.documents_of(data)
+        receipt = lines_of(payload, "receipts", "GR-FAKE-2")["221"]
+        self.assertEqual([receipt[k] for k in ("free_quantity", "billed", "billed_free")], ["", "4", ""])
+        self.assertEqual(lines_of(payload, "invoices", "PI-FAKE-1")["313"]["sources"][0]["free_quantity"], "")
+
+    def test_an_old_order_that_a_new_bill_was_made_from_comes_along(self):
+        data = example()
+        data["PO"].append(header(13, "PO-FAKE-OLD", 500))
+        data["PODTL"].append(line(13, 131, "ITEM-C", "1", TransferedQty="1"))
+        data["PIDTL"].append(line(32, 323, "ITEM-C", "1"))
+        data["DocTransfer"].append(link(("PO", 13, 131), ("PI", 32, 323), "1"))
+        payload = self.documents_of(data)
+        self.assertIn("PO-FAKE-OLD", by_number(payload, "orders"))
+        self.assertEqual(payload["counts"]["links_without_document"], 0)
+
+    def test_a_return_that_is_cancelled_or_too_old_to_matter_changes_nothing(self):
+        data = example()
+        data["PR"] = [header(41, "PR-FAKE-1", Cancelled="T"), header(42, "PR-FAKE-2", 401)]
+        data["DocTransfer"] += [link(("GR", 22, 221), ("PR", 41, 411), "1"),  # AutoCount keeps the links of a cancelled document
+                                link(("GR", 99, 991), ("PR", 42, 421), "1"), link(("GR", 99, 991), ("GT", 51, 511), "1")]
+        self.assertEqual(self.documents_of(data), self.documents_of(example()))
 
     def test_an_invoice_made_straight_from_an_order_names_the_order(self):
         data = example()
         data["PIDTL"].append(line(32, 323, "ITEM-B", "1"))
         data["DocTransfer"].append(link(("PO", 11, 112), ("PI", 32, 323), "1"))
         row = lines_of(self.documents_of(data), "invoices", "PI-FAKE-2")["323"]
-        self.assertEqual(row["sources"], [{"kind": "PO", "key": "11", "line": "112", "quantity": "1"}])
+        self.assertEqual(row["sources"], [{"kind": "PO", "key": "11", "line": "112", "quantity": "1", "free_quantity": "0"}])
 
     def test_cancelled_documents_and_their_links_are_left_out(self):
         data = example()
@@ -351,7 +402,7 @@ class ContentTests(DocumentsTestCase):
                 return Cursor()
 
         session = arap.SqlServerSession(Connection(), self.on(), RuntimeError)
-        self.assertEqual([session.read_rows(key) for key in docs.QUERIES], [[{"DocKey": 1}]] * 7)
+        self.assertEqual([session.read_rows(key) for key in docs.QUERIES], [[{"DocKey": 1}]] * 8)
         self.assertEqual(sent[2:], list(docs.QUERIES.values()))
 
 
@@ -372,7 +423,7 @@ class SeparationTests(DocumentsTestCase):
         for table in TABLES:
             with self.subTest(table):
                 self.assert_kept("read_failed", None, DocumentsSession(book(without=(table,))))
-        for table, column in (("PO", "Description"), ("GRDTL", "Tax"), ("PI", "SupplierInvoiceNo")):
+        for table, column in (("PO", "Description"), ("GRDTL", "Tax"), ("PI", "SupplierInvoiceNo"), ("PIDTL", "FOCQty")):
             with self.subTest(table=table, column=column):
                 db = book()
                 db.execute("ALTER TABLE dbo.%s DROP COLUMN %s" % (table, column))
@@ -404,6 +455,29 @@ class SeparationTests(DocumentsTestCase):
         for label, (problem, change) in cases.items():
             with self.subTest(label):
                 self.assert_kept("not_usable", problem, DocumentsSession(change=change))
+
+    def test_goods_sent_back_to_a_supplier_keep_the_last_file(self):
+        """The file cannot show a return, and its receipt would look as if the goods were still here."""
+        def returned(kind, source, *returns):
+            data = example()
+            data["PR"] = list(returns)
+            data["DocTransfer"] += [link(source, (kind, 41, 411), "1")] if source else []
+            return data
+
+        cases = {
+            "a purchase return of its own": returned(None, None, header(41, "PR-FAKE-1")),
+            "an older one of goods in the file": returned("PR", ("PI", 31, 311), header(41, "PR-FAKE-1", 500)),
+            "a goods return of a receipt": returned("GT", ("GR", 21, 211)),
+            "another document made from a bill": returned("XX", ("PI", 31, 311)),
+        }
+        for label, data in cases.items():
+            with self.subTest(label):
+                self.assert_kept("not_usable", "goods_returned", DocumentsSession(book(data)))
+
+    def test_the_lock_is_held_while_the_documents_are_read(self):
+        lock, held = self.tmp / "archive" / arap.LOCK_NAME, []
+        self.run_documents(DocumentsSession(change=lambda key, rows: held.append(lock.exists()) or rows))
+        self.assertTrue(held and all(held))
 
     def test_documents_that_change_while_they_are_read_are_read_again_then_given_up(self):
         def moved():
