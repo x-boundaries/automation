@@ -59,14 +59,17 @@
   var NO_TARGET = "No target loaded yet";
   var MARKETPLACE = "marketplace";
   var REST_CHANNEL = "other";
-  // Channel groups for Home and the channel filter (plan r2 section 9; the 2027 budget groups Shopify
-  // with the MG store). The rest channel ("other") is split by the file's customer groups when the sales
-  // extract writes them (#246 L8-B), else it is one row.
+  // Channel groups for Home and the channel filter: every channel the file has, each on its own (#292 row 86).
+  // The rest channel ("other") is split by the file's customer groups when the sales extract writes them
+  // (#246 L8-B), else it is one row.
   var FIXED_GROUPS = [
     { key: "esales", label: "Esales (XB05 Marketplace: Shopee + Lazada)", channels: [MARKETPLACE] },
-    { key: "shopify_mg", label: "Shopify + MG store", channels: ["shopify", "mg_pos"] },
+    { key: "shopify", label: "Shopify", channels: ["shopify"] },
+    { key: "mg", label: "MG store", channels: ["mg_pos"] },
     { key: "jbm", label: "JBM store", channels: ["jbm_pos"] }
   ];
+  // The 2027 budget has one figure for Shopify and the MG store together (plan r2 section 9).
+  var BUDGET_JOINS = { shopify_mg: ["shopify", "mg"] };
   var REST_UNSPLIT = { key: "rest", label: "Wholesale and other (not split by customer yet)" };
   var SOURCE_LABELS = { manual: "Manual figure", ai_analysis: "AI analysis" };
   var DEFAULTS = { top: 5, topSellers: 20, lowCoverWeeks: 2 };
@@ -724,21 +727,28 @@
   }
 
   /* budgetPace(model, supplied, sel) -> sales against the budget for the picked channel groups.
-   * supplied: null, or { budget: { source, note, year, groups: { <group key>: { months: {ym: cents} } or
-   * { annual_cents } } } }. sel: { asOfMonth, channels }. The as-of day is the file's last day in its
+   * supplied: null, or { budget: { source, note, year, groups: { <group key, or a BUDGET_JOINS key>: { months: {ym: cents} }
+   * or { annual_cents } } } }. A joint figure counts only when all of its groups are picked. sel: { asOfMonth, channels }. The as-of day is the file's last day in its
    * last month, else the month end. */
   function budgetPace(model, supplied, sel) {
     var b = supplied && supplied.budget;
     if (!b) return { state: "none", text: NO_BUDGET, how: "No budget figure has been supplied, so nothing is compared." };
     var label = suppliedLabel(b, "budget");
     var pick = selection(sel.channels || [], groupOptions(model)), keys = pick.values;
-    Object.keys(b.groups || {}).forEach(function (k) { if (groupOptions(model).indexOf(k) < 0) throw fail("supplied_shape", "budget group " + k + " is not a channel group"); });
-    var lacking = keys.filter(function (k) { return !b.groups || !b.groups[k]; });
+    var plansFor = {};    // budget key -> the picked groups it covers
+    Object.keys(b.groups || {}).forEach(function (k) {
+      var parts = has(BUDGET_JOINS, k) ? BUDGET_JOINS[k] : [k];
+      if (parts.some(function (x) { return groupOptions(model).indexOf(x) < 0; })) throw fail("supplied_shape", "budget group " + k + " is not a channel group");
+      if (parts.length > 1 && parts.some(function (x) { return has(b.groups, x); })) throw fail("supplied_shape", "budget group " + k + " is also given in parts");
+      if (parts.every(function (x) { return keys.indexOf(x) >= 0; })) plansFor[k] = parts;
+    });
+    var budgeted = [].concat.apply([], Object.keys(plansFor).map(function (k) { return plansFor[k]; }));
+    var lacking = keys.filter(function (k) { return budgeted.indexOf(k) < 0; });
     if (lacking.length) {
       return { state: "none", label: label, text: NO_BUDGET + " for " + lacking.map(function (k) { return groupLabel(model, k); }).join(", ") + ".",
         how: "A budget is compared only when every picked channel group has one." };
     }
-    var plans = keys.map(function (k) { return planOf(Object.assign({ year: b.year }, b.groups[k]), "budget " + k); });
+    var plans = Object.keys(plansFor).map(function (k) { return planOf(Object.assign({ year: b.year }, b.groups[k]), "budget " + k); });
     var byMonth = plans.every(function (pl) { return pl.months; }), annualOnly = plans.every(function (pl) { return !pl.months; });
     if (!byMonth && !annualOnly) throw fail("supplied_shape", "budget groups mix monthly and annual figures");
     var planMonths = null, annual = 0;
@@ -793,7 +803,7 @@
   }
 
   // ---- Marketplace report (its old name, Monthly report, stays in the ids and saved copies): laid out like the finance lead's monthly Esales email.
-  // The result is plain data, so H3 can keep it as the frozen sent copy and build the PDF and CSV from it.
+  // The result is plain data, so H3 can keep it as a version and build the email, PDF and Excel file from it.
   var UNMATCHED_ITEM = "Product not matched in AutoCount";
   var UNMATCHED_NOTE = UNMATCHED_ITEM + " = AutoCount's Default Item: the order's product code is not in AutoCount. Its cost is missing, so its margin reads too high.";
   function topBy(rows, key, n) {
@@ -968,22 +978,7 @@
     };
   }
 
-  /* saveHoldText(view) -> why "Save as the sent report" is off for a month that is not yet final on every
-   * platform, naming each provisional platform with its reason and when months turn final; "" when every
-   * platform is final. view: reportTables() (status: [{ platform, state, text }]). By design (owner rule, H3):
-   * a report is kept as sent only once its figures can no longer change. */
-  function saveHoldText(view) {
-    var st = (view && view.status) || [], open = st.filter(function (s) { return s.state !== "final"; });
-    if (!open.length) return "";
-    var each = open.map(function (s) {
-      var why = str(s.text).replace(/^(Provisional(: )?)+/, "");
-      return str(s.platform) + (why ? " (" + why + ")" : "");
-    });
-    return monthLabel(view.month) + " can be saved as the sent report once " + (st.length === 2 ? "both platforms are" : "every platform is") +
-      " final; until then its figures can still change. Not final yet: " + each.join("; ") + ". " + FINAL_RULE;
-  }
-
-  /* reportSnapshot(view, meta) -> the frozen copy kept when a report is saved as sent. meta: { savedAt (ISO
+  /* reportSnapshot(view, meta) -> the frozen copy of a report version. meta: { savedAt (ISO
    * time), dataAsOf, builtAt } from the page (this module has no clock). Strings only, no functions. */
   function reportSnapshot(view, meta) {
     if (!view || view.schema !== REPORT_TABLES_SCHEMA) throw fail("snapshot_shape", "not a report view");
@@ -1042,17 +1037,17 @@
     return out;
   }
 
-  /* reportDiff(sent, now) -> what changed since the report was saved: cells by table, row id and column
+  /* reportDiff(sent, now) -> what changed since that version: cells by table, row id and column
    * name; rows in one copy only; tables in one copy only. sent and now: reportTables() or parseSnapshot()
    * results. same: true when every table, row and cell is unchanged. */
   function reportDiff(sent, now) {
     var cells = [], added = [], removed = [], tables = [];
     var byKey = function (v) { var m = {}; v.tables.forEach(function (t) { m[t.key] = t; }); return m; };
     var a = byKey(sent), b = byKey(now);
-    sent.tables.forEach(function (t) { if (!b[t.key]) tables.push({ table: t.key, title: t.title, change: "only in the sent copy" }); });
+    sent.tables.forEach(function (t) { if (!b[t.key]) tables.push({ table: t.key, title: t.title, change: "only in the earlier version" }); });
     now.tables.forEach(function (t) {
       var s = a[t.key];
-      if (!s) { tables.push({ table: t.key, title: t.title, change: "not in the sent copy" }); return; }
+      if (!s) { tables.push({ table: t.key, title: t.title, change: "not in the earlier version" }); return; }
       if (str(s.text) !== str(t.text)) tables.push({ table: t.key, title: t.title, change: "text changed" });
       var rowsA = {}, rowsB = {};
       s.rows.forEach(function (r) { rowsA[r.id] = r; });
@@ -1069,74 +1064,6 @@
     });
     return { same: !cells.length && !added.length && !removed.length && !tables.length, cells: cells, addedRows: added, removedRows: removed, tables: tables };
   }
-  /* diffLines(diff) -> plain lines saying what changed, for the screen, the copy and the PDF. */
-  function diffLines(diff) {
-    var out = [];
-    diff.cells.forEach(function (c) { out.push(c.title + ", " + c.label + ", " + c.column + ": was " + (c.sent || "blank") + ", now " + c.now); });
-    diff.addedRows.forEach(function (r) { out.push(r.title + ": " + r.label + " is new"); });
-    diff.removedRows.forEach(function (r) { out.push(r.title + ": " + r.label + " is no longer in the list"); });
-    diff.tables.forEach(function (t) { out.push(t.title + ": " + t.change); });
-    return out;
-  }
-
-  /* reportEmail(view, opts) -> { html, plain } for "Copy for email": tables kept as tables in Gmail (inline
-   * styles only), and a tab-separated plain text. opts: { heading (e.g. "As sent 11 Dec 2026, 10:15"),
-   * changes: diffLines() result }. Every value is escaped; nothing here is sent anywhere. */
-  function escHtml(v) {
-    return str(v).replace(/[&<>"']/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]; });
-  }
-  // Brand guide colours (mail apps ignore CSS variables, so the hex values go inline): ink, muted text,
-  // dimmed header cells and the borders that must be seen.
-  var EMAIL_C = { ink: "#1c1d1d", muted: "#6b6661", dim: "#f2f2f2", lineStrong: "#8c867d" };
-  function reportEmail(view, opts) {
-    opts = opts || {};
-    var F = "font-family:Arial,Helvetica,sans-serif;", cellB = "border:1px solid " + EMAIL_C.lineStrong + ";padding:4px 8px;";
-    var h = ['<div style="' + F + 'font-size:13px;color:' + EMAIL_C.ink + ';">', '<p style="margin:0 0 4px;font-size:18px;font-weight:bold;">' + escHtml(view.title) + "</p>"];
-    var p = [view.title];
-    var sub = [view.unit].concat(opts.heading ? [opts.heading] : []).join(" · ");
-    h.push('<p style="margin:0 0 4px;color:' + EMAIL_C.muted + ';">' + escHtml(sub) + "</p>");
-    p.push(sub);
-    var st = view.status.map(function (s) { return s.platform + ": " + s.text; }).join(" | ");
-    h.push('<p style="margin:0 0 12px;color:' + EMAIL_C.muted + ';">' + escHtml(st) + "</p>");
-    p.push(st, "");
-    if (opts.changes && opts.changes.length) {
-      h.push('<p style="margin:0 0 4px;font-weight:bold;">Changed since the report was saved:</p><ul style="margin:0 0 12px;">' +
-        opts.changes.map(function (c) { return "<li>" + escHtml(c) + "</li>"; }).join("") + "</ul>");
-      p.push("Changed since the report was saved:");
-      opts.changes.forEach(function (c) { p.push("- " + c); });
-      p.push("");
-    }
-    view.tables.forEach(function (t) {
-      h.push('<p style="margin:12px 0 4px;font-weight:bold;font-size:14px;">' + escHtml(t.title) + "</p>");
-      p.push(t.title);
-      if (t.note) { h.push('<p style="margin:0 0 4px;color:' + EMAIL_C.muted + ';">' + escHtml(t.note) + "</p>"); p.push(t.note); }
-      if (t.text) { h.push('<p style="margin:0 0 4px;">' + escHtml(t.text) + "</p>"); p.push(t.text); }
-      if (t.rows.length) {
-        h.push('<table style="border-collapse:collapse;' + F + 'font-size:13px;"><thead><tr>' + t.columns.map(function (c, i) {
-          return '<th style="' + cellB + "background:" + EMAIL_C.dim + ";text-align:" + (i ? "right" : "left") + ';">' + escHtml(c) + "</th>";
-        }).join("") + "</tr></thead><tbody>" + t.rows.map(function (r) {
-          var b = r.total ? "font-weight:bold;" : "";
-          return "<tr>" + '<td style="' + cellB + b + '">' + escHtml(r.label) + "</td>" + r.cells.map(function (c) {
-            return '<td style="' + cellB + b + 'text-align:right;white-space:nowrap;">' + escHtml(c) + "</td>";
-          }).join("") + "</tr>";
-        }).join("") + "</tbody></table>");
-        p.push(t.columns.join("\t"));
-        t.rows.forEach(function (r) { p.push([r.label].concat(r.cells).join("\t")); });
-      }
-      t.how.forEach(function (x) {
-        h.push('<p style="margin:4px 0 0;font-size:11px;font-weight:bold;">How this is worked out: ' + escHtml(x) + "</p>");
-        p.push("How this is worked out: " + x);
-      });
-      p.push("");
-    });
-    if (view.notes.length) {
-      h.push('<p style="margin:12px 0 0;font-size:11px;color:' + EMAIL_C.muted + ';">' + view.notes.map(escHtml).join("<br>") + "</p>");
-      view.notes.forEach(function (n) { p.push(n); });
-    }
-    h.push("</div>");
-    return { html: h.join(""), plain: p.join("\n").replace(/\n+$/, "") + "\n" };
-  }
-
   // ---- Home alerts (plan r2 section 9, without AR and AP: owner, 9 Dec 2026), in the plan's order. A
   // source the page has not loaded gives a "Not loaded" line instead of disappearing.
   function notLoaded(kind, title, page) {
@@ -1671,7 +1598,7 @@
     }
     var open = feed.platforms.filter(function (p) { return fm.status[p].state !== "final"; });
     out.final = !open.length;
-    out.statusText = out.final ? "Final: every platform is final, so these figures will not change." :
+    out.statusText = out.final ? "Final: every platform has finished sending the month. A later correction can still change it." :
       "Provisional: the figures can still change. Not final yet: " + open.map(function (p) {
         var why = fm.status[p].reasons.join("; ");
         return p + (why ? " (" + why + ")" : "");
@@ -1699,7 +1626,7 @@
 
   return {
     ALL: ALL, NO_BUDGET: NO_BUDGET, NO_TARGET: NO_TARGET, UNMATCHED_ITEM: UNMATCHED_ITEM, UNMATCHED_NOTE: UNMATCHED_NOTE, DEFAULTS: DEFAULTS, SOURCE_LABELS: SOURCE_LABELS, FIXED_GROUPS: FIXED_GROUPS,
-    dayNum: dayNum, dayIso: dayIso, monthLabel: monthLabel,
+    dayNum: dayNum, dayIso: dayIso, monthLabel: monthLabel, comparePeriod: comparePeriod,
     filterOptions: filterOptions, selection: selection, selectionLabel: selectionLabel,
     parseItemDays: parseItemDays, parseMarginFeed: parseMarginFeed, reconcile: reconcile,
     groupOptions: groupOptions, groupLabel: groupLabel, monthPeriod: monthPeriod, totals: totals, seasonOf: seasonOf, seasonList: seasonList, dataChecks: dataChecks, costMovedText: costMovedText,
@@ -1707,8 +1634,7 @@
     budgetPace: budgetPace, targetPace: targetPace, monthlyReport: monthlyReport,
     topSellerStock: topSellerStock, rowName: rowName, homeAlerts: homeAlerts, homeSummary: homeSummary, homeAttention: homeAttention, orderPlan: orderPlan,
     parseAc1Money: parseAc1Money, ac1History: ac1History, ac1BesideAc2: ac1BesideAc2, feedSource: feedSource, financeWorkbooks: financeWorkbooks,
-    reportTables: reportTables, reportSnapshot: reportSnapshot, parseSnapshot: parseSnapshot, reportDiff: reportDiff, diffLines: diffLines,
-    reportEmail: reportEmail, saveHoldText: saveHoldText,
+    reportTables: reportTables, reportSnapshot: reportSnapshot, parseSnapshot: parseSnapshot, reportDiff: reportDiff,
     formatCents: formatCents, formatPct: formatPct, formatUnits: formatUnits, moneyDeltaText: moneyDeltaText, costDeltaText: costDeltaText
   };
 });
