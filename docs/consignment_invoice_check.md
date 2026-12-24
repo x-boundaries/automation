@@ -2,7 +2,7 @@
 
 Checks each consignment supplier's monthly invoice against our sales report for the same supplier and month, files the invoice in the supplier's Drive folder and tells accounts the result. Workflow export: [`n8n-workflows/consignment_invoice_check.workflow.json`](../n8n-workflows/consignment_invoice_check.workflow.json), live name `Consignment Invoices - Check Against Sales Report`.
 
-Status: imported into n8n and inactive (checked 16 Dec 2026, when it was re-imported for n8n 3 readiness). It cannot run yet: its trigger has no Gmail credential, and its `Supplier Settings` and the ids of the workflows it calls are still `REPLACE_WITH_` placeholders. It goes live with the other invoice intakes on the accounts mailbox ([below](#go-live-with-the-other-invoice-intakes)). Each live step below needs its own owner OK. Prices from the price list ([below](#prices-from-the-price-list)) are built and not live yet: the imported copy does not have them, and they stay off for a supplier until its row has `price_source`.
+Status: imported into n8n and inactive (checked 16 Dec 2026, when it was re-imported for n8n 3 readiness). It cannot run yet: its settings and the ids of the workflows it calls are filled in, but its seven Gmail nodes have no Gmail credential, and it is an older version than this export (checked 24 Dec 2026). It goes live with the other invoice intakes on the intake mailbox ([below](#go-live-with-the-other-invoice-intakes)), which is the operations inbox today. Each live step below needs its own owner OK. Prices from the price list ([below](#prices-from-the-price-list)) are built and not live yet: the imported copy does not have them, and they stay off for a supplier until its row has `price_source`.
 
 ## What it does
 
@@ -23,7 +23,7 @@ Status: imported into n8n and inactive (checked 16 Dec 2026, when it was re-impo
    - `MATCH`: ready to key into AutoCount (transfer the sold lines of the supplier's Purchase Consignment to a Purchase Invoice).
    - `MISMATCH`: the note lists what differs, item by item; check with the supplier first.
    - `CANNOT_CHECK`: the note says why (a scan with no text, a locked PDF, an invoice layout it does not know, report columns not found, no report in the thread...); check by hand.
-6. It stores in the supplier's Drive folder the invoice PDF, `<MON YYYY> - <Supplier> - Invoice <number>.pdf`, and a plain-text check note, `... - <RESULT>.txt`, reads both back and checks them, then sends one result to accounts through `XB Accounts Notice Email`.
+6. It stores in the supplier's Drive folder the invoice PDF, `<Mon YYYY> - <Supplier> - Invoice <number>.pdf`, and a plain-text check note, `... - <RESULT>.txt`, reads both back and checks them, then sends one result to accounts through `XB Accounts Notice Email`.
 
 7. After accounts were told, it labels the supplier's invoice email in the intake mailbox, archives it only on `MATCH`, and (while `trial_copy` is true) sends the owner one trial copy. See "After filing".
 
@@ -150,10 +150,10 @@ The check calls `XB Accounts Notice Email` once per filed result with exactly fo
 {
   "kind": "CONSIGN_MATCH",
   "ref": "consign:Example_Consignor-INV-0042",
-  "short": "Example Consignor OCT 2026 invoice ...042: MATCH",
+  "short": "Example Consignor Oct 2026 invoice ...042: MATCH",
   "lines": [
     "Consignment invoice check: MATCH",
-    "Supplier: Example Consignor. Sales month: OCT 2026.",
+    "Supplier: Example Consignor. Sales month: Oct 2026.",
     "Invoice number: INV-0042. Invoice date: 2026-11-05. Due date: 2026-11-12.",
     "Next step: Ready to key into AutoCount: ...",
     "Amounts and the item-by-item comparison are in the check note in Drive.",
@@ -231,13 +231,14 @@ Built, not live yet. Nothing here switches the check itself on: it stays inactiv
 
 ### Go-live with the other invoice intakes
 
-When the check moves to the accounts@ mailbox with the other invoice intakes, the go-live executor adds these to its steps (owner phrases "OK invoice intakes setup", then "OK invoice intakes on"):
+The intake mailbox is the operations inbox today; the accounts inbox may take over later. The go-live executor adds these to its steps (owner phrase "OK invoice intakes on"):
 
-- **S0:** the accounts@ Gmail credential exists (name and type), and `XB Accounts Notice Email` accepts `INTAKE_TRIAL` (after S0b).
-- **S0b (part of "OK invoice intakes setup"):** back up the live `XB Accounts Notice Email` and update it from the merged export so it accepts `INTAKE_TRIAL`, keeping every private value, `test_mode`, `live_kinds` and its published state. Read back: the diff is the kind list, its checks and the two notes only (see [accounts_notice_email.md](accounts_notice_email.md), "Live steps" step 6). Rollback: restore the backup.
-- **S2 / S5:** `Supplier Settings` `trial_copy` = true, `review_label` = `Automation/Needs review`, and each supplier row's `gmail_label` (for example `Automation/Example Consignor`); the accounts@ Gmail credential on every Gmail node, the label nodes included; `Send Trial Copy` gets the id of `XB Accounts Notice Email`.
-- **S8:** the `XB Daily Health` entry `REPLACE_WITH_CONSIGN_CHECK_WORKFLOW_ID` (label `consignment invoice check`) gets this workflow's id. Order: until the daily health step HS1 (from the change that makes the daily health check watch the nightly AC2 sales extract) is done, nothing may update the live `XB Daily Health` from main. So either set this id in place in the live copy's existing `WATCH` list (no re-import), or wait until HS1 is done. See [daily_health_check.md](daily_health_check.md).
-- **Pass:** one `INTAKE_TRIAL` email in the operations inbox per invoice email acted on; the supplier's invoice email is labelled in accounts@, and archived on `MATCH`.
+- **S0:** the intake mailbox's Gmail credential exists (name and type), and the live `XB Accounts Notice Email` accepts `INTAKE_TRIAL`. It did on 24 Dec 2026, so S0b is done; repeat it only if this check fails.
+- **S0b (done; only if S0 fails):** back up the live `XB Accounts Notice Email` and update it from the merged export so it accepts `INTAKE_TRIAL`, keeping every private value, `test_mode`, `live_kinds` and its published state. Read back: the diff is the kind list, its checks and the two notes only (see [accounts_notice_email.md](accounts_notice_email.md), "Live steps" step 6). Rollback: restore the backup.
+- **Trial:** the [trial with test copies](simba_invoice_intake.md#trial-with-test-copies), undone before the switch-on.
+- **S2 / S5:** update the inactive import from the merged export (66 nodes), keeping its settings and credentials. `Supplier Settings` `trial_copy` = true, `review_label` = `Automation/Needs review`, and each supplier row's `gmail_label` (for example `Automation/Example Consignor`); the intake mailbox's Gmail credential on every Gmail node, the label nodes included; `Send Trial Copy` gets the id of `XB Accounts Notice Email`.
+- **S8:** the `XB Daily Health` entry `REPLACE_WITH_CONSIGN_CHECK_WORKFLOW_ID` (label `consignment invoice check`) gets this workflow's id. Set the id in place in the live copy's existing `WATCH` list (no re-import). A re-import of `XB Daily Health` from main needs the daily health step HS1 (watching the nightly AC2 sales extract) first; it looks done (24 Dec 2026), so confirm it before relying on that. See [daily_health_check.md](daily_health_check.md).
+- **Pass:** one `INTAKE_TRIAL` email in the operations inbox per invoice email acted on; the supplier's invoice email is labelled in the intake mailbox, and archived on `MATCH`.
 
 ## When it stops
 
@@ -255,6 +256,7 @@ The run stops, with one email to the operations inbox through `XB Ops Alert Emai
 | `consign_drive_verify_failed` | A stored file did not match what was sent. | Look at the folder; remove a damaged copy by hand, then run the email again. |
 | `consign_too_many_copies` | More than 9 PDFs for one invoice number. | Clean up the folder by hand. |
 | `consign_notice_failed` | Files are in Drive, but the accounts email was not sent (or was held by the flood cap, or refused). | Fix `XB Accounts Notice Email` (or wait a day after a flood hold), then run the email again: nothing is filed twice and the notice is sent. |
+| `consign_internal_fault` | The invoice PDF and its fingerprint did not arrive together (`Keep Invoice With Fingerprint`). A fault in the workflow, not in the email; nothing was filed. | Report it; run the email again once it is corrected. |
 | `unexpected_error` | Anything else. | Open the failed execution. |
 
 The alert carries only the key, the last 3 characters of the Gmail message id and the n8n execution id; never an amount, a supplier or an invoice number. Failed executions are kept; successful ones are not.

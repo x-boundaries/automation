@@ -4,7 +4,7 @@
 
 - **What starts it:** another n8n workflow, through Execute Workflow. It has no webhook and no schedule.
 - **Callers:** the weekly AR/AP summary and the AP due reminder (AR/AP accounts notices), the consignment invoice check, **Sales Reports - Send** (the weekly and monthly sales reports, [sales_weekly.md](sales_weekly.md)), **Stock Issues Monthly - Send** (the monthly stock issue email, built, not live: [stock_issues_monthly.md](stock_issues_monthly.md)), the Town Council notice intake and the SIMBA invoice intake (trial copies only, see [Intake trial copy](#intake-trial-copy-intake_trial)), and AP Approvals - Daily Notices ([AP approval notices](#ap-approval-notices-ap_approve-ap_posted)).
-- **Status:** live in test mode. It was imported and published at weekly sales step W2, with `test_mode` true and no kind in `live_kinds`, so every notice goes as a TEST email to the operations inbox. Each further live step below needs its own owner OK.
+- **Status:** live. `test_mode` is false and seven kinds are in `live_kinds` (checked 24 Dec 2026); a kind that is not there still goes only to `test_recipient`, the operations inbox. No consignment kind is live yet. It was first imported at weekly sales step W2, in test mode. Each further live step below needs its own owner OK.
 
 ## The contract
 

@@ -343,7 +343,7 @@ class ReportTests(unittest.TestCase):
 
 class TownCouncilPlanTests(unittest.TestCase):
     SETTINGS = {"gmail_label": SOURCE + " ", "review_label": REVIEW, "trial_copy": True}
-    DECISION = {"gmail_message_id": GMAIL_ID, "month_label": "NOV 2026"}
+    DECISION = {"gmail_message_id": GMAIL_ID, "month_label": "Nov 2026"}
 
     def plan_for(self, stored: dict, **settings) -> dict:
         (item,) = out(TC, PLAN, [stored], {"Intake Settings": [dict(self.SETTINGS, **settings)],
@@ -373,7 +373,7 @@ class TownCouncilPlanTests(unittest.TestCase):
 
 class ConsignmentPlanTests(unittest.TestCase):
     SETTINGS = {"review_label": REVIEW, "trial_copy": True}
-    CHECK = {"gmail_id": GMAIL_ID, "month_label": "OCT 2026", "invoice": {"number": "INV-0042"}}
+    CHECK = {"gmail_id": GMAIL_ID, "month_label": "Oct 2026", "invoice": {"number": "INV-0042"}}
 
     def plan_for(self, request: dict, store=True, from_forward=False, check=None) -> dict:
         refs = {"Supplier Settings": [self.SETTINGS], "Check Invoice": [check or self.CHECK],

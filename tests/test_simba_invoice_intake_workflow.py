@@ -14,12 +14,18 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from urllib.parse import quote
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from tests.n8n_code_runtime import RUNNER_JS  # noqa: E402
+
 WORKFLOW = REPO_ROOT / "n8n-workflows" / "simba_invoice_intake.workflow.json"
 ERROR_WORKFLOW = REPO_ROOT / "n8n-workflows" / "simba_invoice_intake_error_alert.workflow.json"
 OPS_ALERT_WORKFLOW = REPO_ROOT / "n8n-workflows" / "ops_alert_email.workflow.json"
@@ -62,7 +68,7 @@ GOOD_AUTH = ("mx.google.com;\r\n       dkim=pass header.i=@my.simba.sg header.s=
              "       dmarc=pass (p=NONE sp=NONE dis=NONE) header.from=my.simba.sg")
 PDF_BYTES = b"%PDF-1.7\n% synthetic invoice\n1 0 obj << >> endobj\ntrailer << >>\n%%EOF\n"
 
-HARNESS = r"""
+HARNESS = RUNNER_JS + r"""
 const fs = require('fs');
 const [workflowPath, casesPath] = process.argv.slice(2);
 const wf = JSON.parse(fs.readFileSync(workflowPath, 'utf8'));
@@ -90,9 +96,8 @@ const byName = Object.fromEntries(wf.nodes.map((node) => [node.name, node]));
       continue;
     }
     const context = { helpers: { getBinaryDataBuffer: async (index, key) => Buffer.from(input[index].binary[key].data, 'base64') } };
-    const fn = new (Object.getPrototypeOf(async function () {}).constructor)('$input', '$', node.parameters.jsCode);
     try {
-      const output = await fn.call(context, { all: () => input, first: () => input[0] }, lookup);
+      const output = await runCodeStep(node.parameters.jsCode, { $input: { all: () => input, first: () => input[0] }, $: lookup, ...context });
       results.push({ ok: true, output });
     } catch (error) {
       results.push({ ok: false, error: String(error && error.message || error) });
@@ -309,7 +314,7 @@ class StaticContractTests(unittest.TestCase):
         self.assertEqual("Report Failures", connections[LOOP]["main"][0][0]["node"])
         self.assertEqual("Fetch Full Email", connections[LOOP]["main"][1][0]["node"])
         self.assertEqual(LOOP, connections["Is SIMBA Invoice Email"]["main"][1][0]["node"])
-        for name in ("Download Invoice PDF", "Fingerprint PDF"):
+        for name in ("Download Invoice PDF", "Fingerprint PDF", "Keep PDF With Fingerprint"):
             self.assertEqual("continueErrorOutput", self.nodes[name]["onError"], name)
             self.assertEqual("Prepare Drive File", connections[name]["main"][1][0]["node"], name)
         self.assertEqual("Prepare Drive File", connections["Has PDF Link"]["main"][1][0]["node"])
@@ -629,6 +634,42 @@ class ClassifyTests(unittest.TestCase):
         decision = decision_for(msg)
         self.assertEqual(("IGNORE", "NOT_SIMBA", ""), (decision["route"], decision["kind"], decision["pdf_url"]))
 
+    def test_a_colleagues_reply_that_quotes_a_bill_is_ignored(self) -> None:
+        quoted = ("Thanks, paid.\n\n> From: Simba Mobile <bills@my.simba.sg>\n> Subject: Your SIMBA Invoice\n> "  # personal-data-guard: allow SIMBA's published billing sender address, not a person
+                  + body_text().replace("\n", "\n> "))
+        def reply(sender="Colleague <colleague@example.com>", subject="Re: Your SIMBA Invoice", files=()):
+            msg = message([("From", sender), ("Subject", subject)], plain=quoted)
+            for mime in files:
+                msg["payload"]["parts"].append({"mimeType": mime, "filename": "file", "body": {"attachmentId": "A1", "size": 10}})
+            return decision_for(msg)
+        for label, decision in (("reply", reply()), ("reply to a forward", reply(subject="RE: FW: Your SIMBA Invoice")),
+                                ("signature logo", reply(files=("image/png",)))):
+            with self.subTest(label):
+                self.assertEqual(("IGNORE", "OWN_REPLY", [], ""),
+                                 (decision["route"], decision["kind"], decision["review_reasons"], decision["pdf_url"]))
+        # Everything else that quotes SIMBA still goes to a person.
+        for label, decision in (("a forward", reply(subject="Fwd: Your SIMBA Invoice")),
+                                ("a reply from outside", reply(sender="Someone <someone@outside.example.org>")),
+                                ("a look-alike domain", reply(sender="Someone <someone@notexample.example>")),
+                                ("a reply with a file", reply(files=("application/pdf",))),
+                                ("a reply with a logo and a file", reply(files=("image/png", "application/pdf"))),
+                                ("two senders", reply(sender="A <a@example.com>, B <b@example.com>")),
+                                ("a fake SIMBA sender", reply(sender="Simba Mobile <bills@my.simba.sg>"))):  # personal-data-guard: allow SIMBA's published billing sender address, not a person
+            with self.subTest(label):
+                self.assertEqual("REVIEW", decision["route"])
+
+    def test_a_github_notice_that_quotes_a_bill_is_ignored(self) -> None:
+        # GitHub mails an issue's title and comments, which can name SIMBA and its sender; they are never a bill.
+        def notice(sender):
+            return decision_for(message([("From", sender), ("Subject", "Re: [example/repo] SIMBA Invoice")],
+                                        plain="From: Simba Mobile <bills@my.simba.sg>\n" + body_text()))  # personal-data-guard: allow SIMBA's published billing sender address, not a person
+        decision = notice("Someone <notifications@github.com>")  # personal-data-guard: allow GitHub's notification sender, not a person; pii-guard: allow (GitHub's notification sender)
+        self.assertEqual(("IGNORE", "GITHUB_NOTICE", [], ""),
+                         (decision["route"], decision["kind"], decision["review_reasons"], decision["pdf_url"]))
+        for sender in ("Someone <someone@github.com.example>", "Someone <someone@notgithub.example>"):
+            with self.subTest(sender):
+                self.assertEqual("REVIEW", notice(sender)["route"])
+
     def test_unclear_content_goes_to_review(self) -> None:
         cases = {
             "SEVERAL_INVOICE_NUMBERS": direct(invoice=INVOICE + " and S0000054321"),
@@ -661,6 +702,60 @@ class ClassifyTests(unittest.TestCase):
         direct_link = direct(link=PDF_URL + "?lang=en&amp;x=1")
         direct_link["payload"]["parts"] = direct_link["payload"]["parts"][:1]
         self.assertTrue(decision_for(direct_link)["pdf_url"].startswith(PDF_URL))
+
+    def link_in(self, *links: str) -> str:
+        """The PDF link the classifier takes from an email whose text holds exactly these links."""
+        msg = direct(link=links[0])
+        msg["payload"]["parts"] = msg["payload"]["parts"][1:]
+        html = "".join('<a href="%s">x</a>' % link.replace("&", "&amp;") for link in links)
+        msg["payload"]["parts"][0]["body"]["data"] = b64url("<p>Your SIMBA invoice " + INVOICE + "</p><p>Issued On: 15-Oct-2026</p>" + html)
+        decision = decision_for(msg)
+        self.assertEqual("FILE" if decision["pdf_url"] else "REVIEW", decision["route"])
+        return decision["pdf_url"]
+
+    def test_links_are_read_without_the_url_helper(self) -> None:
+        # n8n's Code steps have no URL (24 Dec 2026): the link is taken apart as text, by the same strict rules.
+        host = "https://billing-invoice-pdf.amdocs-dbs.com"
+        tracked = "https://abcd1234.r.ap-southeast-1.awstrack.me/L0/%s/1/0100018f-synthetic-0000/AbCdEfSynthetic=123"
+        for link, expected in {
+            PDF_URL: PDF_URL,
+            PDF_URL + "#page=1": PDF_URL,
+            PDF_URL + "?lang=en&x=1": PDF_URL + "?lang=en&x=1",
+            PDF_URL.replace(host, "HTTPS://Billing-Invoice-PDF.amdocs-dbs.com:443"): PDF_URL,
+            host + "/v1/A.b_c~d%2Be=/PDF": host + "/v1/A.b_c~d%2Be=/PDF",
+            tracked % quote(PDF_URL, safe=""): PDF_URL,
+            tracked % quote(PDF_URL, safe=":"): PDF_URL,
+        }.items():
+            with self.subTest(accepted=link):
+                self.assertEqual(expected, self.link_in(link))
+        for label, link in {
+            "a login name": PDF_URL.replace("https://", "https://user@"),
+            "a login name and password": PDF_URL.replace("https://", "https://user:pass@"),
+            "the host only as a login name": PDF_URL.replace("dbs.com/", "dbs.com@evil.example.com/"),
+            "another port": PDF_URL.replace("dbs.com/", "dbs.com:8443/"),
+            "a sub-domain": PDF_URL.replace("https://", "https://evil."),
+            "a trailing dot": PDF_URL.replace("dbs.com/", "dbs.com./"),
+            "a backslash": PDF_URL.replace("dbs.com/", "dbs.com\\evil.example.com/"),
+            "a space": PDF_URL.replace("/v1/", "/v1 /"),
+            "a line break": PDF_URL.replace("/v1/", "/v1\n/"),
+            "a broken percent code": PDF_URL.replace("/v1/", "/v1%zz/"),
+            "a step up": host + "/v1/../x/pdf",
+            "a hidden step up": host + "/v1/%2E%2e/x/pdf",
+            "pdf only in the query": host + "/v1/view?x=/pdf",
+            "pdf only after the hash": host + "/v1/view#/pdf",
+            "no path": host,
+            "another scheme": PDF_URL.replace("https://", "ftp://"),
+            "a tracker of a tracker": tracked % quote(tracked % quote(PDF_URL, safe=""), safe=""),
+            "a tracker link to a login": tracked % quote(PDF_URL.replace("https://", "https://user@"), safe=""),
+            "a tracker link that does not decode": tracked % "https%3A%2F%2F%FF",
+            "a tracker look-alike": (tracked % quote(PDF_URL, safe="")).replace("awstrack.me", "awstrack.me.example.com"),
+        }.items():
+            with self.subTest(refused=label):
+                self.assertEqual("", self.link_in(link))
+
+    def test_one_pdf_link_written_in_several_ways_is_one_link(self) -> None:
+        self.assertEqual(PDF_URL, self.link_in(PDF_URL, TRACKER, PDF_URL.replace("dbs.com/", "DBS.com:443/"), PDF_URL + "#a"))
+        self.assertEqual("", self.link_in(PDF_URL, PDF_URL.replace("TOKEN123", "TOKEN456")))
 
     def test_numbers_inside_links_are_not_invoice_numbers(self) -> None:
         link = TRACKER.replace("AbCdEfSynthetic", "S0000099999")
