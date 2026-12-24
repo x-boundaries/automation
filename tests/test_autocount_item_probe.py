@@ -146,6 +146,11 @@ class FieldMappingTests(ProbeCase):
         rows = re.findall(r'(?m)^    (\w+)\s*= @\{ Level = "(item|unit)"', block)
         self.assertEqual(rows, [(name, "item" if spec.table == "Item" else "unit") for name, spec in ip.FIELDS.items()])
 
+    def test_the_bridge_and_the_engine_pin_the_same_autocount_files(self):
+        self.assertIn("AutoCount.Accounting.dll", ip.ASSEMBLIES)  # holds ItemDataAccess in the installed build
+        # Every file name in the bridge script, so a second list there fails too.
+        self.assertEqual(tuple(re.findall(r'"(AutoCount[\w.]*\.dll)"', BRIDGE_SOURCE)), ip.ASSEMBLIES)
+
     def test_the_payload_is_fake_complete_and_uses_the_books_own_master_codes(self):
         bridge = FakeBridge(book := Book())
         self.assertEqual(self.main("run", "--write", book=book, bridge=bridge)[0], 0)
@@ -191,8 +196,10 @@ class RefusalTests(ProbeCase):
         self.assert_refused("ac2_user_is_admins_member", book=Book(admins=[USER]))
 
     def test_missing_dll_pins_are_refused(self):
-        for pins in ({}, dict(list(support.PINS.items())[:2])):
-            self.assert_refused("assembly_pins_required", raw=support.settings(self.tmp, ac2={"assembly_pins": pins}))
+        for missing in (set(support.PINS), *({name} for name in support.PINS)):
+            with self.subTest(missing=missing):
+                pins = {name: value for name, value in support.PINS.items() if name not in missing}
+                self.assert_refused("assembly_pins_required", raw=support.settings(self.tmp, ac2={"assembly_pins": pins}))
         self.assert_refused("settings_ac2_assembly_pins_invalid", raw=support.settings(self.tmp, ac2={"assembly_pins": {"AutoCount.Purchase.dll": "a" * 64}}))
 
     def test_without_the_write_switch_it_is_a_dry_run(self):
@@ -402,6 +409,7 @@ class RunTests(ProbeCase):
             "the item code and the barcode": ({**other, "hints": "duplicate,item_code,barcode"}, "refused_unclear"),
             "a right too": ({**other, "hints": "duplicate,access_right"}, "refused_unclear"),
             "a unit too": ({**other, "hints": "duplicate,uom"}, "refused_unclear"),
+            "an item in use too": ({**other, "hints": "duplicate,in_use"}, "refused_unclear"),
             "a duplicate type about the barcode": ({**DUPLICATE, "hints": "barcode"}, "refused_unclear"),
             "a missing right that says exists": ({**other, "code": "ac2_refused_no_access_right", "hints": "duplicate"}, "refused_unclear"),
             "a failed call that says duplicate": ({**other, "code": "ac2_call_failed", "hints": "duplicate"}, "refused_unclear"),
@@ -488,6 +496,25 @@ class RunTests(ProbeCase):
                 self.assertEqual((required["outcome"], required.get("accepted_with")), (outcome, ["ItemCode", "Description"] if clean else None))
                 self.assertEqual((code, out["ok"], out["item_left"], book.codes()), (0 if clean else 2, clean, "none", []))
                 self.assertEqual([t["saved"] for t in required["tries"]], [False, True])  # what was saved is still shown
+
+    def test_every_shorter_list_must_be_refused_for_a_missing_field(self):
+        right = {**MISSING, "code": "ac2_refused_no_access_right", "hints": "access_right"}
+
+        def last_try_saves(refusals):
+            def answer(bridge, payload):
+                *shorter, accepted = payload["tries"][:len(refusals) + 1]
+                bridge._save(payload["fields"], only=accepted)
+                return {"tries": [*({"fields": n, "saved": False, "refusal": r} for n, r in zip(shorter, refusals)),
+                                  {"fields": accepted, "saved": True, "refusal": None}]}
+            return answer
+
+        cases = {"all for a missing field": ([MISSING] * 3, "accepted"), "the first for a right": ([right, MISSING, MISSING], "refused_unclear"),
+                 "the middle one for a right": ([MISSING, right, MISSING], "refused_unclear"), "the last for a right": ([MISSING, MISSING, right], "refused_unclear")}
+        for name, (refusals, outcome) in cases.items():
+            with self.subTest(name=name):
+                book = Book()
+                code, out = self.main("run", "--write", book=book, bridge=FakeBridge(book, required=last_try_saves(refusals)))
+                self.assertEqual((code, out["ok"], out["facts"]["required_fields"]["outcome"]), (0, True, outcome) if outcome == "accepted" else (2, False, outcome))
 
     def test_a_save_or_delete_the_book_does_not_show_is_never_a_clean_answer(self):
         book = Book()
@@ -669,6 +696,34 @@ class RunTests(ProbeCase):
                 book = left()
                 code, out = self.main("cleanup", "--write", book=book, bridge=FakeBridge(book, **on))
                 self.assertEqual((code, out["ok"], out["result"], out["left"]), (2, False, "done", {CODE: state}))
+
+    def test_cleanup_of_several_items_is_clean_only_when_every_delete_is(self):
+        codes = ["XBPROBE-20270109090000", "XBPROBE-20270109100000", CODE]
+
+        def refuses(bad, gone):
+            def delete(bridge, payload):
+                code = payload["item_code"]
+                if code != bad or gone:
+                    bridge.book.drop_item(code)
+                return {"done": False, "refusal": IN_USE} if code == bad else {"done": True, "refusal": None}
+            return delete
+
+        for bad in (None, *codes):
+            for gone in (True, False):
+                with self.subTest(refused=bad, gone_all_the_same=gone):
+                    book = Book()
+                    for code in codes:
+                        book.put({**support.DEFAULTS, "ItemCode": code}, {"ItemCode": code})
+                    exit_code, out = self.main("cleanup", "--write", book=book, bridge=FakeBridge(book, delete=refuses(bad, gone)))
+                    self.assertEqual((exit_code, out["ok"]), (0, True) if bad is None else (2, False))
+                    self.assertEqual(out["left"], {c: "inactive" if c == bad and not gone else "none" for c in codes})
+
+    def test_a_dry_cleanup_of_an_empty_book_is_not_clean_while_something_is_missing(self):
+        for name, rights, pins, problem in (("right", ("STK_ITEM_NEW",), support.PINS, "ac2_right_missing:STK_ITEM_EDIT"),
+                                            ("hashes", support.RIGHTS, {}, "assembly_pins_required")):
+            with self.subTest(missing=name):
+                code, out = self.main("cleanup", book=Book(rights=rights), raw=support.settings(self.tmp, ac2={"assembly_pins": pins}))
+                self.assertEqual((code, out["ok"], out["problems"], out["items"], out["unit_rows"]), (2, False, [problem], {}, []))
 
     def test_cleanup_names_a_unit_row_that_its_own_delete_left(self):
         def item_only(bridge, payload):

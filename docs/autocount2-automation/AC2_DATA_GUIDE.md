@@ -388,12 +388,19 @@ The CSVs are UTF-8 with a header row and no byte-order mark; text cells are made
 - **Final months are not read again.** Once a month is Final, a later change to it in AutoCount does not reach these files. With the Hub data build, `months[].changed_since_final.documents` in the feed counts those changes (invoices and credit notes only): when it is above 0, say the month's figures predate that many changes.
 - **Delivery orders are not sales until invoiced.** A customer that trades on delivery orders only shows 0 in these files until the delivery orders are invoiced; the manifest's `data_checks.delivered_not_invoiced` (Hub data build) shows the units waiting.
 - **Lazada orders not yet in AutoCount are missing.** They reach AutoCount only after Lazada's payment reconciliation, so a recent Lazada month is understated until they arrive. There is no file of these held orders today.
-- **Margins: use the feed, do not recompute.** Margin before fees = (net sale - cost) / net sale; margin after fees = profit after fees / net sale, with vouchers and fees shared over each order's products. Cost is AutoCount's stock cost for the line and never moves in the sharing.
+- **Margins: use the feed, do not recompute.** Margin before fees = (net sale - cost) / net sale; margin after fees = profit after fees / net sale, with vouchers and fees shared over each order's products. Cost never moves in the sharing. It is AutoCount's stock cost for the line, plus, for goods from overseas suppliers, the part of the supplier's price that AutoCount leaves out (built, live at the next sales repin: from then the feed has `cost_added[]` with the amounts per month, and `cost_note` says them in words; without `cost_added` the cost is AutoCount's own). So cost here is higher than in AutoCount's own reports by that amount.
 - **Item rows do not add up to platform totals exactly.** A voucher or fee on a document with no product, and no earlier invoice of the same order, counts in the platform totals but in no item (feed `unallocated`). Free gifts (zero SubTotal) keep their cost and are flagged.
 - **`NO-ITEM-CODE`** is an invoice line with no item (for example a trade discount): `kind` `discount`, shared over its document's products, never an item sale. The manifest counts these per month.
 - **Not the buying analysis.** These figures come from the sales documents; the buying analysis (section 3) counts units from the stock ledger with its own channel rules. Do not mix the two in one total.
 - **No cost in folder C, and never move cost there.** Do not copy folder F files, or figures from them, into folder C or anywhere shared more widely.
 - **History:** from Aug 2026 only. For earlier months use the [AC1 money history](#ac1-money-history) (Feb 2023 to Jul 2026, its own series) or the AC1 units file and the buying analysis.
+
+**Where the cost comes from in AutoCount** (for whoever changes the extract; read-only checks of 24 Dec 2026):
+
+- **Stock ledger** `StockDTL`: one row per movement; stock out is negative, and `Cost` is per stock unit. `DocType`: `IV` invoice, `CN` credit note, `OS` till sale or return, `DO` delivery order, `GR` goods received, `PI` supplier invoice that moved stock itself, `SA` adjustment, `SI` issue, `SR` receive, `ST` transfer (one row out, one row in). An adjustment can hold a value and no quantity.
+- **Supplier's price:** `GRDTL` and `PIDTL`, `LocalSubTotal` = the line amount as keyed, in S$. The document's `CurrencyCode` says if it is an overseas one.
+- **Sale on a delivery order:** the order moves the stock and the invoice does not. `DocTransfer` links them (`ToDocType` `IV`, `FromDocType` `DO`, `ToDocDtlKey`, `FromDocDtlKey`, `Qty`). It keeps its rows after an undo, so count only invoices that are not cancelled. The invoice line's own `FromDocDtlKey` is empty.
+- **How they are used:** [sales extract runbook, Goods from overseas suppliers](sales_extract_runbook.md#goods-from-overseas-suppliers).
 
 ## Example questions
 
