@@ -14,7 +14,7 @@ Tool: `autocount-item-probe/xb_item_probe.py` and its AutoCount bridge `ac2_item
 4. saves a second item with the same code but its own description and barcode, and records what AutoCount answers;
 5. deletes the item, or makes it inactive.
 
-So there is never more than one fake item in the book. The master codes (group, type, brand, category, class) and the units are taken from the test book itself; they are never shown. The book needs at least two groups, two types and two units in use.
+So there is never more than one fake item in the book. The master codes (group, type, brand, category, class) and the units are taken from the test book itself. The ones the probe sends are never shown, but `defaults` in the result can show the unit code that AutoCount filled in by itself (see [Reading the result](#reading-the-result)). The book needs at least two groups, two types and two units in use.
 
 - **Who starts it:** a person or VM chat, by hand. Nothing runs on a schedule.
 - **What it writes:** the fake item, a result file in `<state_root>\results\`, and empty claim files in `<state_root>\claims\`.
@@ -183,7 +183,7 @@ The rows can hold real item codes and descriptions from the test book: keep them
 | `reads_back_different` | the API took the value and stored something else. For group, type or unit, AutoCount may have kept its own value |
 | `not_set` | nothing took it. `set` says why: `no_member`, `read_only` or `refused` (with the refusal) |
 
-`not_proved` lists the fields that need another way. `defaults` shows what a new item gets for costing method, flags and units that the sheet does not carry; `as_sent` is the unit the probe sent.
+`not_proved` lists the fields that need another way. `defaults` shows what a new item gets for costing method, flags and units that the sheet does not carry; `as_sent` is the unit the probe sent. When the book kept another unit, its own unit code is shown there, for example `PAIR`; a code that is not up to 8 letters and digits shows as `other`.
 
 **`facts.create`** is the save of the full item. `reason` says why it was not made: `own_values_unknown` (the needed-fields part gave no clear item, so nothing could be told apart) or `item_not_deleted` (the first item is still there, and there is never a second one).
 
