@@ -406,7 +406,7 @@ The live book was checked on 23 Dec 2026: `TransferedQty` equals the linked unit
 
 **If it fails** (`po_read_failed`, `po_build_failed`, `po_publish_failed`): the hourly files are already published and stay so. `last_run_status.json` shows `po_status: failed` with the class, the exit code is `1`, the last good order file stays, and the next hour tries again. After 70 minutes the page warns that its data is old. There is no alert email or daily health warning for it yet.
 
-Switching it on: steps V2 and V3 in the [delivery tracker runbook](../delivery_tracker.md#live-steps).
+Switching it on: step V3 in the [delivery tracker runbook](../delivery_tracker.md#live-steps).
 
 ### Consignment and stock issue month files
 

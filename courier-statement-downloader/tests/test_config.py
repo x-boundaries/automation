@@ -86,6 +86,14 @@ class ConfigReaderTests(unittest.TestCase):
                          ("_m=get_corporate", ("data", "corp_name")))
         self.assertTrue(config.alert.enabled)
         self.assertEqual(config.alert.timeout_seconds, 20)
+        self.assertIsNone(config.drive_dir)  # nothing is copied until the folder is set
+
+    def test_the_shared_drive_folder_is_optional(self) -> None:
+        data = filled_example()
+        data["paths"]["drive_dir"] = ROOT + "-drive\\Finance"
+        self.assertEqual(parse_config(data).drive_dir, Path(ROOT + "-drive\\Finance"))
+        del data["paths"]["drive_dir"]
+        self.assertIsNone(parse_config(data).drive_dir)
 
     def test_password_login_config_is_refused(self) -> None:
         """A v1 (bot password login) config can never run in session mode."""
@@ -226,6 +234,16 @@ class ConfigReaderTests(unittest.TestCase):
             "empty selector": lambda d: d["selectors"].update(logged_in=" "),
             "label with slash": lambda d: d["files"].update(label="a/b"),
             "relative folder": lambda d: d["paths"].update(state_dir="state"),
+            "relative shared drive folder": lambda d: d["paths"].update(drive_dir="Finance"),
+            "blank shared drive folder": lambda d: d["paths"].update(drive_dir=""),
+            "shared drive placeholder": lambda d: d["paths"].update(drive_dir=ROOT + "\\REPLACE_WITH_FOLDER"),
+            "shared drive folder is the staging folder": lambda d: d["paths"].update(
+                drive_dir=d["paths"]["staging_dir"]),
+            "shared drive folder around the state folder": lambda d: d["paths"].update(
+                drive_dir=str(Path(d["paths"]["state_dir"]).parent)),
+            "shared drive folder inside the profile": lambda d: d["paths"].update(
+                drive_dir=d["session"]["profile_dir"] + "\\x"),
+            "shared drive folder in the repository": lambda d: d["paths"].update(drive_dir=str(REPO_ROOT / "out")),
             "timeout too long": lambda d: d["timeouts"].update(step_ms=999999),
             "timeout bool": lambda d: d["timeouts"].update(step_ms=True),
             "not an object": lambda d: d.update(portal=[]),

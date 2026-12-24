@@ -50,7 +50,7 @@ columns are found by header name, so a moved column still works; a missing or do
 | `supplier` | automation | the supplier name from the consignment supplier table |
 | `invoice_no`, `invoice_date`, `due_date` | automation | from the invoice (`due_date` may be empty) |
 | `total` | automation | the invoice total, a decimal string such as `318.50` |
-| `check_result` | automation | `MATCH` (consignment); a bill: what the reader found |
+| `check_result` | automation | `MATCH`, or `MATCH (totals only)` when the invoice's lines could not be read and only the totals were compared (consignment); a bill: what the reader found |
 | `pdf_link`, `check_note_link` | automation | Drive links to the filed invoice PDF and the check note |
 | `approve` | people | checkbox: tick to approve this invoice for posting |
 | `undo` | people | checkbox: tick on a `POSTED` row to cancel its PI |
@@ -141,7 +141,8 @@ contract". The poster reads `approved/` and `undo/` and writes `results/`; n8n w
   The payload: `supplier` (the supplier key: the supplier name lowercased, other characters as `-`), `creditor_name`,
   `invoice_no`, `invoice_date`, `due_date` (left out when the invoice has none), `currency` `SGD`, `check_result`
   `MATCH`, `lines` (`item_code` = our AutoCount item code from our sales report, `description`, `qty`, `unit_cost`
-  before GST), `subtotal`, `tax`, `total`, `pdf_sha256`, `drive_link`. Every amount and quantity is an exact decimal
+  before GST), `subtotal`, `tax`, `total`, `pdf_sha256`, `drive_link`. The payload says `MATCH` also for a
+  `MATCH (totals only)` row: that wording is for people, in the Sheet. Every amount and quantity is an exact decimal
   string. `payload_sha256` is SHA-256 of the canonical JSON (keys sorted, no whitespace).
 - `pending/<row_id>.json` for a bill (v2): `{ schema: "xb.ap_posting.pending.v2", row_id, created_at, payload,
   payload_sha256 }`. The payload is the reader's bill request less its routing fields: `kind` `expense_ap`, `source`, `sender`, `reg_no`, `printed_supplier`, `invoice_no`, `invoice_date`, `due_date`, `currency` `SGD`,
@@ -180,6 +181,10 @@ an unknown flag, more than 50 lines, a line without `description`, `amount` or `
 or links that are not Drive links. For a consignment invoice: an unknown key, a bad supplier
 name or invoice number, more than 100 lines, a quantity or cost with more than 4 decimals, lines that do not add up
 to the subtotal within S$0.05, or a subtotal plus tax that is not the total within S$0.01.
+
+A consignment request with `check_result` `LOOK_ONLY` never writes anything: the consignment check sends it for an
+invoice that was filed as `MATCH` but no longer checks as one. Add Row answers `exists` when the row is in the Sheet,
+else `failed` with `AP_ROW_MISSING`.
 
 ## Notices to accounts
 
@@ -305,6 +310,8 @@ The consignment check never stops a batch for an approval row. After the batch i
 | `REPORT_HAS_NO_ITEM_CODES` | our sales report has no item code on every row | fix the report's item codes; post this invoice by hand |
 | `REPORT_NUMBER_NOT_EXACT`, `REPORT_ITEM_CODE_INVALID`, `TOO_MANY_LINES` | the report's quantities, costs or codes cannot be posted exactly | post this invoice by hand |
 | `AP_ROW_PAYLOAD_CHANGED` | the same invoice came again with different data | compare the pending file with the new check note; a person decides (delete the row and its pending file to add it again) |
+| `AP_ROW_MISSING` | the invoice was filed as `MATCH`, but it has no approval row, and a new check of it is no longer a `MATCH` (for example a price was changed), so the row cannot be added by itself | open the filed check note and the invoice PDF. If the `MATCH` was right, post this invoice by hand; if not, ask the supplier |
+| `AP_ROW_NOT_MATCH` | AP Approvals - Add Row in n8n is older than the consignment check: it does not know `MATCH (totals only)` or `LOOK_ONLY`. It added no row | update Add Row (v2, step 4), then run that email again. Until then, post a totals-only invoice by hand |
 | `AP_ROW_TOTAL`, `AP_ROW_LINES_NOT_SUBTOTAL` and other `AP_ROW_*` | the invoice data breaks a poster rule | post this invoice by hand |
 | `AP_SHEET_*`, `AP_DRIVE_*`, `AP_PENDING_*` | as in the table above (for a new invoice, most Drive problems show as `AP_PENDING_NOT_SAVED`) | fix the cause, then run that email again from Run Again For One Email |
 
@@ -365,7 +372,9 @@ Running the email again files nothing twice, sends no second notice, and adds th
    2. publish AP Approvals - Save Queue File, then AP Approvals - Add Row (skip any already published in step 2;
       both run only when called);
    3. activate Sync and Daily Notices;
-   4. set `approval_rows` to `true` in the consignment check (and publish that change if the check is published);
+   4. set `approval_rows` to `true` in the consignment check (and publish that change if the check is published). With
+      an Add Row from before `MATCH (totals only)` and `LOOK_ONLY` (it gets them with the v2 update below), such an
+      invoice gets no row and an alert with `AP_ROW_NOT_MATCH`; every other `MATCH` works;
    5. share the Sheet (editor) and the page to accounts@.
 
    Read back that all four AP workflows are published. The poster stays in dry run, so a tick gives `DRY_RUN` rows

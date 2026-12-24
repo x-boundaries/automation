@@ -21,6 +21,7 @@ Usage:
       --lines lines_2026-10.csv --lines lines_2026-11.csv --out-dir out \
       [--as-of 2026-12-01T09:00:00] [--pending-orders unicart_status.csv] [--previous-feed feed.json]
       [--changed-since-final changed.json] [--item-brands item_brands.json]
+      [--cost-not-followed cost_not_followed.json]
 
 Runbook: docs/autocount2-automation/sales_margin_runbook.md
 """
@@ -51,10 +52,17 @@ FEED_VERSION = 1
 FEED_NAME = "sales_margin_feed.json"
 FEED_GZ_NAME = FEED_NAME + ".gz"
 MAX_WEEKS_IN_FEED = 8
+COST_NOTE_LIMIT = 400  # characters, as in the settings
+NOT_FOLLOWED_POINTS = Decimal("0.05")  # the note names a month whose margin could be off by more than this
 
 
 def money(value):
     return None if value is None else float(Decimal(value).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+
+def dollars(value):
+    amount = money(value)
+    return f"{'-' if amount < 0 else ''}S${abs(amount):,.2f}"
 
 
 def rate(value):
@@ -87,6 +95,7 @@ class SalesMarginBuild:
         # month was last read. Shown, never acted on: re-reading needs an owner OK.
         self.changed_since_final = {}
         self.item_list, self.item_list_input = {}, None
+        self.not_followed, self.estimates_jumped = {}, False
 
     # -- inputs ---------------------------------------------------------------------------
     def read_lines(self, paths):
@@ -135,6 +144,16 @@ class SalesMarginBuild:
         self.item_list = data
         self.item_list_input = {"name": Path(path).name, "sha256": hashlib.sha256(body).hexdigest(), "rows": len(data)}
 
+    def read_cost_not_followed(self, path):
+        """{"estimates_jumped": bool, "months": {month: {"not_followed": S$, "could_be_off": S$}}} from the extract."""
+        try:
+            data = json.loads(Path(path).read_text(encoding="utf-8"))
+            self.estimates_jumped = data["estimates_jumped"] is True
+            self.not_followed = {month: {k: Decimal(entry[k]) for k in ("not_followed", "could_be_off")}
+                                 for month, entry in data["months"].items()}
+        except (OSError, ValueError, ArithmeticError, KeyError, TypeError, AttributeError) as exc:
+            raise model.BuildError("arguments", f"cannot read --cost-not-followed: {exc.__class__.__name__}")
+
     # -- run ------------------------------------------------------------------------------
     def run(self):
         s = self.settings
@@ -177,6 +196,7 @@ class SalesMarginBuild:
         finance.mkdir(parents=True, exist_ok=True)
         sales.mkdir(parents=True, exist_ok=True)
         months = sorted({d.month for d in self.docs.values()})
+        self.cost_added = self._cost_added()
         month_entries = [self._month(m, finance) for m in months]
         stores = self._stores(sales)
         written = self._sales_csvs(sales)
@@ -194,15 +214,19 @@ class SalesMarginBuild:
             "location_views": self._location_views(),
             "customer_groups": self._customer_groups(),
             "placeholder_items": self._placeholder_items(),
+            "cost_added": [{"month": m, "all_channels": money(e["all"]), "platforms": {p: money(v) for p, v in e["platforms"].items()},
+                            "not_followed": money(e["not_followed"]), "points_at_most": rate(float(e["points"]))}
+                           for m, e in self.cost_added.items()],
             "notes": [
                 "Sales are ex-GST and net of vouchers and discounts; credit notes are included in their own month.",
                 "Item and brand margins share each document's vouchers and fees pro rata to SubTotal; cost never moves.",
                 "Marketing spend outside AutoCount is not included.",
             ],
         }
-        if s.cost_note:
+        cost_note = self._with_settings_note(self._overseas_note())
+        if cost_note:
             # Shown by every reader beside a margin; absent when there is nothing to say.
-            feed["cost_note"] = s.cost_note
+            feed["cost_note"] = cost_note
         feed_path = finance / FEED_NAME
         feed_body = json.dumps(feed, indent=1, ensure_ascii=False).encode("utf-8")
         feed_path.write_bytes(feed_body)
@@ -236,6 +260,76 @@ class SalesMarginBuild:
         if got_d != discounts or got_f != fees:
             raise model.BuildError("allocation_mismatch", "allocated deductions do not add up to the documents")
 
+    # -- goods from overseas suppliers ------------------------------------------------------
+    def _cost_added(self):
+        """Per month: what was added to AutoCount's cost, and how far the cost that could not be followed to a receipt
+        could move the margin of all channels, in points at most."""
+        months = {m: {"all": model.ZERO, "sales": model.ZERO, "platforms": dict.fromkeys(self.settings.platform_names, model.ZERO)}
+                  for m in sorted({l.month for l in self.lines})}
+        for l in self.lines:
+            entry = months[l.month]
+            entry["all"] += l.overseas_part
+            if self.kinds[l.seq] != "fee":
+                entry["sales"] += l.subtotal
+            if l.doc_key in self.docs:
+                entry["platforms"][self.docs[l.doc_key].platform] += l.overseas_part
+        for month, entry in months.items():
+            loose = self.not_followed.get(month, {})
+            entry["not_followed"] = loose.get("not_followed", model.ZERO)
+            entry["points"] = 100 * loose.get("could_be_off", model.ZERO) / entry["sales"] if entry["sales"] > 0 else model.ZERO
+        return months
+
+    def _overseas_note(self):
+        """The line beside every margin, or nothing when no cost was added."""
+        jumped = ("Many sales could not be followed this time, as happens while AutoCount's costs are being corrected, "
+                  "so margins can read too high.")
+        if not any(money(e["all"]) for e in self.cost_added.values()):
+            return jumped if self.estimates_jumped else ""
+        long = lambda m: f"{outputs.month_labels(m)[2]} {m[:4]}"  # noqa: E731
+        first, last = min(self.cost_added), max(self.cost_added)
+        note = ("Goods from overseas suppliers are at the supplier's full price. AutoCount's own stock cost is lower, by "
+                f"{dollars(self.cost_added[last]['all'])} in {long(last)}")
+        if first != last:
+            note += f" and {dollars(sum(e['all'] for e in self.cost_added.values()))} since {long(first)}"
+        note += ", all channels."
+        if self.estimates_jumped:
+            return f"{note} {jumped}"
+        return note + self._not_followed_note(COST_NOTE_LIMIT - len(note), long)
+
+    def _not_followed_note(self, room, long):
+        """The months whose margin could be off by more than NOT_FOLLOWED_POINTS: the newest ones that fit."""
+        loose = [(m, e) for m, e in self.cost_added.items() if e["points"] > NOT_FOLLOWED_POINTS]
+        for start in range(len(loose) - 1):
+            text = " Some cost could not be followed to a receipt, so margins could read too high: " + ", ".join(
+                f"{outputs.month_labels(m)[1]} {dollars(e['not_followed'])} (up to {e['points']:.2f} points)"
+                for m, e in loose[start:]) + "."
+            if len(text) <= room:
+                return text
+        if not loose:
+            return ""
+        month, e = loose[-1]
+        return (f" In {long(month)}, {dollars(e['not_followed'])} of cost could not be followed to a receipt, so its "
+                f"margin could read up to {e['points']:.2f} points too high.")
+
+    def _workbook_note(self, month):
+        """The same for one month's workbooks, whose cost is the marketplace's only."""
+        added = self.cost_added[month]["platforms"]
+        if not any(money(v) for v in added.values()):
+            return ""
+        parts = " and ".join(f"{dollars(v)} ({p})" for p, v in added.items())
+        return f"Local Total Cost is {parts} above AutoCount's own, for goods from overseas suppliers."
+
+    def _with_settings_note(self, note):
+        """The settings' own note first. When both do not fit one line, the settings' note stays out and a warning says so."""
+        own = self.settings.cost_note
+        both = " ".join(part for part in (own, note) if part)
+        if len(both) <= COST_NOTE_LIMIT:
+            return both
+        text = "cost_note in the settings left no room for the note on goods from overseas suppliers, so it is not shown: shorten it"
+        if text not in self.warnings:
+            self.warnings.append(text)
+        return note
+
     # -- months ---------------------------------------------------------------------------
     def _month(self, month, finance):
         s = self.settings
@@ -243,9 +337,10 @@ class SalesMarginBuild:
         month_dir = finance / month
         month_dir.mkdir(parents=True, exist_ok=True)
         margin_name, expenses_name = outputs.workbook_names(month)
-        margin = outputs.margin_workbook(month_dir / margin_name, self.docs, month, platforms, s.cost_note)
+        cost_note = self._with_settings_note(self._workbook_note(month))
+        margin = outputs.margin_workbook(month_dir / margin_name, self.docs, month, platforms, cost_note)
         expenses = outputs.expenses_workbook(month_dir / expenses_name, self.docs, month, platforms,
-                                             margin["totals"], s.cost_note)
+                                             margin["totals"], cost_note)
         figures = {p: model.platform_month_figures(self.docs, p, month) for p in platforms}
         # The workbooks and the feed must agree to the cent (they are built from the same lines).
         for p in platforms:
@@ -789,6 +884,7 @@ def parse_args(argv):
     ap.add_argument("--pending-orders", help="Unicart+ order status export (only when it is stored)")
     ap.add_argument("--previous-feed", help="the last published feed, to keep Final months Final")
     ap.add_argument("--changed-since-final", help="JSON {month: {...}}: documents changed after a kept month was read")
+    ap.add_argument("--cost-not-followed", help="JSON: per month, the cost that could not be followed to a receipt")
     ap.add_argument("--item-brands", help="JSON {item code: brand} of AutoCount's item list now (filled brands only)")
     return ap.parse_args(argv)
 
@@ -816,6 +912,8 @@ def main(argv=None):
             build.read_changed_since_final(args.changed_since_final)
         if args.item_brands:
             build.read_item_brands(args.item_brands)
+        if args.cost_not_followed:
+            build.read_cost_not_followed(args.cost_not_followed)
         previous_feed = "not given"
         if args.previous_feed:
             # The first run has no published feed yet; say so instead of failing.

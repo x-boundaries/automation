@@ -19,7 +19,7 @@ import unittest
 from courier_statement_downloader.config import parse_config
 from courier_statement_downloader.errors import CourierError
 from courier_statement_downloader.guard import PathTemplate, ReadRule
-from courier_statement_downloader.portal import PlaywrightPortal, account_digest, answer_json, as_attachment, ret_of
+from courier_statement_downloader.portal import PlaywrightPortal, account_digest, answer_json, ret_of
 
 PORTAL = "https://portal.example.com"
 API = "https://api.example.com"
@@ -80,11 +80,19 @@ class FakeRequest:
 
 class FakeResponse:
     def __init__(self, request: FakeRequest | None, status: int = 200, location: str | None = None,
-                 body: bytes = b"", headers: dict[str, str] | None = None) -> None:
+                 body: bytes = b"", headers: dict[str, str] | list[tuple[str, str]] | None = None) -> None:
         self.request = request
         self.status = status
-        self.headers = {"location": location} if location else {}
-        self.headers.update(headers or {})
+        # As Playwright's APIResponse: headers_array holds every header the server sent, in order; headers has
+        # lower-case names and one string each, a repeated header joined by ", " (set-cookie by a newline).
+        sent = ([("location", location)] if location else []) + list(
+            headers.items() if isinstance(headers, dict) else headers or [])
+        self.headers_array = [{"name": name, "value": value} for name, value in sent]
+        self.headers: dict[str, str] = {}
+        for name, value in sent:
+            name = name.lower()
+            joint = "\n" if name == "set-cookie" else ", "
+            self.headers[name] = self.headers[name] + joint + value if name in self.headers else value
         self._body = body
         self.body_reads = 0
 
@@ -373,12 +381,19 @@ class PortalWiringTests(unittest.TestCase):
                                    FakeResponse(None, status, headers={"content-type": "text/html"}))
                 self.assertEqual((route.actions, route.fulfilled_headers), (["fetch", "fulfill"], None))
 
-    def test_as_attachment_keeps_other_headers_and_the_first_disposition_only(self) -> None:
-        self.assertEqual(as_attachment({"Content-Type": "application/pdf", "Content-Length": "9"}),
-                         {"Content-Type": "application/pdf", "Content-Length": "9", "content-disposition": "attachment"})
-        self.assertEqual(as_attachment({"content-disposition": 'inline; filename="a.pdf"\nattachment; filename="b"'}),
-                         {"content-disposition": 'attachment; filename="a.pdf"'})
-        self.assertEqual(as_attachment({"content-disposition": "inline;  "}), {"content-disposition": "attachment"})
+    def test_a_repeated_disposition_keeps_the_first_value_only(self) -> None:
+        # Two headers reach the page handler joined by ", ", which a file name may hold too: only the header
+        # list tells them apart.
+        for first, sent in (('inline; filename="a.pdf"', 'attachment; filename="a.pdf"'),
+                            ('inline; filename="a, b.pdf"', 'attachment; filename="a, b.pdf"'),
+                            ("inline", "attachment"), ("inline;  ", "attachment")):
+            with self.subTest(first=first):
+                response = FakeResponse(None, 200, headers=[
+                    ("Content-Type", "application/pdf"), ("Content-Disposition", first),
+                    ("Content-Length", "9"), ("content-disposition", 'attachment; filename="b.pdf"')])
+                route = self.route(FakeRequest("GET", PORTAL + "/files/a1b2c3.pdf", navigation=True), response)
+                self.assertEqual(route.fulfilled_headers, {"content-type": "application/pdf", "content-length": "9",
+                                                           "content-disposition": sent})
 
     def test_page_redirect_to_an_order_page_is_never_followed(self) -> None:
         route = self.route(FakeRequest("GET", PORTAL + "/settings/statements", navigation=True),

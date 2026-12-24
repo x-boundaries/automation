@@ -113,6 +113,11 @@ def message(message_id: str, when_ms: int, sender: str, subject: str, attachment
 XLSX = ("Consignor sales Oct 2026.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", 9000)
 PDF = ("INV-0042.pdf", "application/pdf", 2048)
 LOGO = ("logo.png", "image/png", 3000)
+DAY_MS = 24 * 60 * 60 * 1000
+
+
+def report_named(name: str) -> tuple:
+    return (name, XLSX[1], XLSX[2])
 
 
 def report_message(**kw) -> dict:
@@ -213,7 +218,7 @@ def run_cases(cases: list[dict]) -> list[dict]:
         cases_path = Path(temp) / "cases.json"
         cases_path.write_text(json.dumps(cases), encoding="utf-8")
         done = subprocess.run([node, str(script), str(WORKFLOW), str(SENDER), str(cases_path)], capture_output=True,
-                              text=True, timeout=120, check=False)
+                              encoding="utf-8", timeout=120, check=False)
     if done.returncode != 0:
         raise AssertionError(done.stderr[-2000:])
     return json.loads(done.stdout)
@@ -627,6 +632,124 @@ class PairingTests(unittest.TestCase):
         (item,) = ok(pair(thread(unproven)))
         self.assertEqual((item["json"]["route"], item["json"]["problems"]), ("NOTE_ONLY", ["FORWARD_NOT_PROVEN"]))
 
+    def report_problems(self, name: str, config: dict | None = None, **report) -> list[str]:
+        (item,) = ok(pair(thread(report_message(attachments=(report_named(name),), **report), invoice_message()), config))
+        self.assertEqual(item["json"]["route"], "CHECK")
+        self.assertEqual(item["json"]["report"]["filename"], name)  # the check note still names the file
+        return item["json"]["problems"]
+
+    def test_the_report_file_must_name_this_vendor_and_month(self) -> None:
+        cases = {
+            # As the Hub's Consignment page names it: the vendor must be exactly ours.
+            f"{SUPPLIER} Sales Report Oct 2026.xlsx": [],
+            "EXAMPLE CONSIGNOR sales report October 2026.XLSX": [],
+            f"{SUPPLIER} Sales Report Oct 2026 (1).xlsx": [],
+            "Example_Consignor_Sales_Report_Oct_2026.xlsx": [],
+            f"{SUPPLIER} Sales Report Sep 2026.xlsx": ["REPORT_OTHER_MONTH"],
+            f"{SUPPLIER} Sales Report Oct 2025.xlsx": ["REPORT_OTHER_MONTH"],
+            "Another Vendor Sales Report Oct 2026.xlsx": ["REPORT_OTHER_VENDOR"],
+            "Example Sales Report Oct 2026.xlsx": ["REPORT_OTHER_VENDOR"],
+            f"{SUPPLIER} Trading Sales Report Oct 2026.xlsx": ["REPORT_OTHER_VENDOR"],
+            # Named by hand: only our name for the vendor, and one month.
+            XLSX[0]: [],
+            "Oct 2026 Example Consignor.xlsx": [],
+            "Consignor sales Sep 2026.xlsx": ["REPORT_OTHER_MONTH"],
+            "Another Vendor sales Oct 2026.xlsx": ["REPORT_FILE_NAME_UNKNOWN"],
+            "Consignor Trading sales Oct 2026.xlsx": ["REPORT_FILE_NAME_UNKNOWN"],
+            "Consignor sales.xlsx": ["REPORT_FILE_NAME_UNKNOWN"],
+            "Consignor sales Oct.xlsx": ["REPORT_FILE_NAME_UNKNOWN"],
+            "Consignor sales Sep 2026 Oct 2026.xlsx": ["REPORT_FILE_NAME_UNKNOWN"],
+            "Consignor sales Sep-Oct 2026.xlsx": ["REPORT_FILE_NAME_UNKNOWN"],
+            "Consignor sales 2026-09 Oct 2026.xlsx": ["REPORT_FILE_NAME_UNKNOWN"],
+            "Sales Oct 2026.xlsx": ["REPORT_FILE_NAME_UNKNOWN"],
+            "report.xlsx": ["REPORT_FILE_NAME_UNKNOWN"],
+        }
+        reports = [thread(report_message(attachments=(report_named(name),)), invoice_message()) for name in cases]
+        for config in (settings(), list_settings()):  # with a cost column, and with the price list
+            refs = {"Supplier Settings": [j(config)], LOOP: [j({"id": INVOICE_ID, "threadId": REPORT_ID})]}
+            results = run_cases([{"node": "Read And Pair Thread", "input": [j(answer)], "refs": refs} for answer in reports])
+            for (name, problems), result in zip(cases.items(), results):
+                (item,) = ok(result)
+                self.assertEqual((item["json"]["route"], item["json"]["problems"]), ("CHECK", problems), name)
+
+    def test_the_vendor_name_in_the_file_can_differ_from_the_subject(self) -> None:
+        """The Hub writes the vendor's full AutoCount name; the email subject may use a short one."""
+        full = "EXAMPLE CONSIGNOR / TRADING (S) PTE LTD"
+        config = list_settings(supplier=list_supplier(report_vendor=full))
+        self.assertEqual(self.report_problems("EXAMPLE CONSIGNOR TRADING (S) PTE LTD Sales Report Oct 2026.xlsx", config), [])
+        self.assertEqual(self.report_problems(f"{SUPPLIER} Sales Report Oct 2026.xlsx", config), ["REPORT_OTHER_VENDOR"])
+        for value in ("", "  ", 5, None, "x" * 101, "a\nb", "??"):
+            result = pair(thread(report_message(), invoice_message()), list_settings(supplier=list_supplier(report_vendor=value)))
+            self.assertIn("CONSIGN_SETTINGS_INVALID: suppliers[0].report_vendor", result.get("error", ""), value)
+
+    def test_a_file_name_that_fits_two_suppliers_is_unknown(self) -> None:
+        other = json.loads(list_settings()["suppliers"])[0]
+        other.update(name="Example Other", sender_addresses=["accounts@other.example.com"], gmail_label="Automation/Example Other")
+        for config in (settings(), list_settings()):
+            both = dict(config, suppliers=json.dumps(json.loads(config["suppliers"]) + [other]), price_list_file_id=list_settings()["price_list_file_id"])
+            self.assertEqual(self.report_problems("Example sales Oct 2026.xlsx", config), [])  # nobody else it can be
+            self.assertEqual(self.report_problems("Example sales Oct 2026.xlsx", both), ["REPORT_FILE_NAME_UNKNOWN"])
+            self.assertEqual(self.report_problems(XLSX[0], both), [])
+            self.assertEqual(self.report_problems(f"{SUPPLIER} Sales Report Oct 2026.xlsx", both), [])
+
+    def test_a_report_of_an_open_month_is_not_checked(self) -> None:
+        name = f"{SUPPLIER} Sales Report Oct 2026.xlsx"
+        first = 1793462400000  # 2026-11-01 00:00 SGT
+        self.assertEqual(self.report_problems(name, when_ms=first), [])
+        self.assertEqual(self.report_problems(name, when_ms=first - 1000), ["REPORT_MONTH_OPEN"])
+        december = SUBJECT.replace("Oct", "Dec")
+        for when, problems in ((1798732800000, []), (1798732799000, ["REPORT_MONTH_OPEN"])):  # 2027-01-01 00:00 SGT
+            answer = thread(report_message(subject=december, when_ms=when, attachments=(report_named(december + ".xlsx"),)),
+                            invoice_message(subject="RE: " + december, when_ms=when + DAY_MS))
+            self.assertEqual(ok(pair(answer))[0]["json"]["problems"], problems, when)
+
+    def test_a_word_in_another_script_makes_the_file_name_unknown(self) -> None:
+        for name in ("Consignor \u4e5d\u6708 sales Oct 2026.xlsx", "Consignor sales Oct 2026 \u4e5d\u6708.xlsx"):  # "September"
+            self.assertEqual(self.report_problems(name), ["REPORT_FILE_NAME_UNKNOWN"], ascii(name))
+
+    def corrected(self, check, days: int, first: dict, **reply) -> dict:
+        """The right file goes out some days after the invoice date, in the same thread, and the supplier replies to it."""
+        hour = DAY_MS // 24
+        right = report_message(message_id="a1b2c3d4e5f60003", when_ms=INVOICE_MS + days * DAY_MS + hour,
+                               attachments=(report_named(f"{SUPPLIER} Sales Report Oct 2026.xlsx"),))
+        return check(answer=thread(first, right, invoice_message(when_ms=INVOICE_MS + days * DAY_MS + 2 * hour)), **reply)
+
+    def test_a_corrected_report_file_gives_the_match(self) -> None:
+        """The runbook's correction of a report file. The invoice keeps its date, which is before the second email."""
+        wrong = report_message(attachments=(report_named("Oct sales.xlsx"),))
+        for check in (checked, list_checked):
+            first = check(answer=thread(wrong, invoice_message()))
+            self.assertEqual(first["json"]["result"], "CANNOT_CHECK")
+            for days in (0, 1, 3):
+                with self.subTest(check=check.__name__, days_after_the_invoice_date=days):
+                    (note,) = ok(decide(self.corrected(check, days, wrong), as_filed(ok(decide(first)))))
+                    self.assertEqual(note["json"]["summary"]["result"], "MATCH", note_text(note))
+                    self.assertIn(f"Sales report: emailed 2026-11-0{5 + days} (first sent 2026-11-03), file ", note_text(note))
+
+    def test_only_a_report_sent_after_the_month_counts_for_the_invoice_date(self) -> None:
+        name = f"{SUPPLIER} Sales Report Oct 2026.xlsx"
+        early = report_message(when_ms=REPORT_MS - 10 * DAY_MS, attachments=(report_named(name),))  # the month was still open
+        no_file = report_message(attachments=())
+        for why, first in (("sent before the month ended", early), ("no report in that email", no_file)):
+            c = self.corrected(checked, 3, first)["json"]
+            self.assertEqual((c["result"], c["reasons"]), ("MISMATCH", ["INVOICE_BEFORE_REPORT"]), why)
+        # Older than every report.
+        c = self.corrected(checked, 3, report_message(), text=invoice_text(date="2 Nov 2026"))["json"]
+        self.assertEqual((c["result"], c["reasons"]), ("MISMATCH", ["INVOICE_BEFORE_REPORT"]))
+
+    def test_a_wrong_report_file_is_never_a_match(self) -> None:
+        for check in (checked, list_checked):
+            for name, when, reason, words in (
+                    (f"{SUPPLIER} Sales Report Sep 2026.xlsx", REPORT_MS, "REPORT_OTHER_MONTH", "named for another month"),
+                    ("Another Vendor Sales Report Oct 2026.xlsx", REPORT_MS, "REPORT_OTHER_VENDOR", "named for another vendor"),
+                    ("report.xlsx", REPORT_MS, "REPORT_FILE_NAME_UNKNOWN", "does not say clearly"),
+                    (XLSX[0], REPORT_MS - 10 * DAY_MS, "REPORT_MONTH_OPEN", "before its month was over")):
+                c = check(answer=thread(report_message(attachments=(report_named(name),), when_ms=when), invoice_message()))
+                self.assertEqual((c["json"]["result"], c["json"]["reasons"]), ("CANNOT_CHECK", [reason]), name)
+                pdf, note = ok(decide(c))
+                self.assertIn(words, note_text(note))
+                FilingTests.assert_notice_limits(self, pdf["json"]["summary"]["notice"])
+
     def test_placeholder_or_bad_settings_stop_the_run(self) -> None:
         placeholders = {"suppliers": "REPLACE_WITH_SUPPLIER_TABLE_PLACEHOLDER", "internal_domain": "REPLACE_WITH_INTERNAL_DOMAIN",
                         "forwarder_addresses": "REPLACE_WITH_FORWARDER_ADDRESSES_PLACEHOLDER", "gst_rate": "0.09"}
@@ -665,8 +788,11 @@ class CheckTests(unittest.TestCase):
         self.assertEqual((c["invoice"]["subtotal_cents"], c["report_total_cents"]), (31850, 31850))
         self.assertEqual(c["invoice"]["line_count"], 3)
         self.assertEqual(c["consign_key"], SUPPLIER + "-INV-0042")
-        self.assertEqual(c["drive_query"], f"'{FOLDER}' in parents and properties has {{ key='consignKey' and "
-                                           f"value='{SUPPLIER}-INV-0042' }} and trashed = false")
+        # This invoice's own files, and the files of every MATCH of the same month.
+        self.assertEqual(c["drive_query"], f"'{FOLDER}' in parents and (properties has {{ key='consignKey' and "
+                                           f"value='{SUPPLIER}-INV-0042' }} or (properties has {{ key='consignMonth' and "
+                                           "value='2026-10' } and properties has { key='consignResult' and value='MATCH' }))"
+                                           " and trashed = false")
 
     def test_one_quantity_off_lists_the_line(self) -> None:
         changed = [LINES[0], (LINES[1][0], LINES[1][1], 4, LINES[1][3]), LINES[2]]
@@ -894,6 +1020,134 @@ class FilingTests(unittest.TestCase):
         many = drive(*[stored("INVOICE", self.key, str(i) * 64, copy=str(i)) for i in range(1, 10)])
         self.assertTrue(decide(self.match, many)["error"].startswith("CONSIGN_TOO_MANY_COPIES"))
 
+    def test_a_second_pdf_of_a_used_number_is_flagged_in_every_new_check(self) -> None:
+        """#197 row 39: also for a supplier without a price list."""
+        other = [stored("INVOICE", self.key, "b" * 64, "MATCH", ref="x"), stored("CHECK", self.key, "b" * 64, "MATCH", ref="x")]
+        mine = stored("INVOICE", self.key, self.sha, "CANNOT_CHECK", copy="2")
+        for name, files, ref in (("was CANNOT_CHECK, checked again", [mine, stored("CHECK", self.key, self.sha, "CANNOT_CHECK", copy="2")], "-r2"),
+                                 ("its run stopped before the note", [mine], "-c2")):
+            with self.subTest(name):
+                (note,) = ok(decide(self.match, drive(*other, *files)))
+                summary = note["json"]["summary"]
+                self.assertEqual((summary["result"], summary["notice"]["kind"]), ("MISMATCH", "CONSIGN_REVIEW"))
+                self.assertEqual(summary["notice"]["ref"], "consign:Example_Consignor-INV-0042" + ref)
+                self.assertIn("already filed for this supplier with a different PDF", note_text(note))
+                # Without the other PDF it becomes the MATCH it is.
+                (alone,) = ok(decide(self.match, drive(*files)))
+                self.assertEqual(alone["json"]["summary"]["result"], "MATCH")
+
+    def other_match(self, supplier: str = SUPPLIER, number: str = "INV-0041", **kw) -> dict:
+        return stored("CHECK", supplier + "-" + number, "c" * 64, **kw)
+
+    def test_a_second_match_for_one_month_is_flagged(self) -> None:
+        """#197 row 40: each MATCH is the whole month's report, so a second one would bill the month twice."""
+        for check in (self.match, list_checked()):
+            items = ok(decide(check, drive(self.other_match())))
+            self.assertEqual([i["json"]["kind"] for i in items], ["INVOICE", "CHECK"])
+            summary = items[0]["json"]["summary"]
+            self.assertEqual((summary["result"], summary["notice"]["kind"]), ("MISMATCH", "CONSIGN_REVIEW"))
+            self.assertIn(" - Another invoice of this supplier (INV-0041) was already filed as MATCH for this sales month.",
+                          summary["notice"]["lines"])
+            self.assertIn("Next step: Do not key this invoice yet", "\n".join(summary["notice"]["lines"]))
+            self.assertIn("Do not key this invoice yet", note_text(items[1]))
+            self.assertEqual({i["json"]["upload"]["properties"]["consignResult"] for i in items}, {"MISMATCH"})
+            self.assert_notice_limits(summary["notice"])
+        # Also when this PDF was stored before: its run stopped, or it could not be checked then.
+        pdf = stored("INVOICE", self.key, self.sha, "CANNOT_CHECK")
+        for files in ([pdf], [pdf, stored("CHECK", self.key, self.sha, "CANNOT_CHECK")]):
+            (note,) = ok(decide(self.match, drive(self.other_match(), *files)))
+            self.assertEqual(note["json"]["summary"]["result"], "MISMATCH")
+
+    def test_a_bill_held_for_another_reason_also_names_the_matched_month(self) -> None:
+        other = self.other_match()
+        dearer = [(code, desc, qty, price + (0.02 if i == 0 else 0)) for i, (code, desc, qty, price) in enumerate(LINES)]
+        unread = thread(report_message(attachments=(report_named("report.xlsx"),)), invoice_message())
+        named = "Another invoice of this supplier (INV-0041) was already filed as MATCH for this sales month."
+        for result, check in (("MISMATCH", checked(text=invoice_text(dearer))), ("CANNOT_CHECK", checked(answer=unread)),
+                              ("CANNOT_CHECK", list_checked(answer=unread))):
+            with self.subTest(result):
+                items = ok(decide(check, drive(other)))
+                notice = items[0]["json"]["summary"]["notice"]
+                self.assertEqual(items[0]["json"]["summary"]["result"], result)
+                for text in (note_text(items[-1]), "\n".join(notice["lines"])):
+                    self.assertIn(named, text)
+                    self.assertIn("Next step: Do not key this invoice yet", text)
+                self.assert_notice_limits(notice)
+                # What else is wrong is still named, and without the other MATCH nothing about the month is said.
+                alone = note_text(ok(decide(check))[-1])
+                self.assertNotIn("already filed as MATCH", alone)
+                for reason in [line for line in alone.splitlines() if line.startswith(" - ")]:
+                    self.assertIn(reason, note_text(items[-1]))
+
+    def test_a_bill_without_a_readable_number_may_be_the_matched_one(self) -> None:
+        # Its number is unknown, so it can be the filed invoice itself, sent again as a scan.
+        note = note_text(ok(decide(checked(text=""), drive(self.other_match(number="INV-0042"))))[-1])
+        self.assertIn("An invoice of this supplier (INV-0042) was already filed as MATCH for this sales month.", note)
+        self.assertNotIn("Another invoice", note)
+
+    def test_the_month_warning_survives_a_run_that_stopped_before_its_email(self) -> None:
+        """Both files were stored but no email went out: the next run's email is the first one accounts get."""
+        dearer = [(code, desc, qty, price + (0.02 if i == 0 else 0)) for i, (code, desc, qty, price) in enumerate(LINES)]
+        unread = thread(report_message(attachments=(report_named("report.xlsx"),)), invoice_message())
+        for name, check in (("a MATCH but for the month", self.match), ("MISMATCH", checked(text=invoice_text(dearer))),
+                            ("CANNOT_CHECK", checked(answer=unread))):
+            with self.subTest(name):
+                stopped = ok(decide(check, drive(self.other_match())))
+                answer = as_filed(stopped)
+                answer["json"]["body"]["files"].append(self.other_match())
+                (again,) = ok(decide(check, answer))
+                self.assertIs(again["json"]["store"], False)
+                self.assertEqual(again["json"]["kind"], "CONSIGN_REVIEW")
+                self.assertEqual(again["json"]["trial_result"], stopped[0]["json"]["summary"]["result"])
+                said = stopped[0]["json"]["summary"]["notice"]["lines"]
+                self.assertEqual(again["json"]["lines"][:len(said)], said)
+        # Filed as MISMATCH, and this run cannot check it: the filed note counts, and the month is still named.
+        answer = as_filed(ok(decide(self.match, drive(self.other_match()))))
+        answer["json"]["body"]["files"].append(self.other_match())
+        (again,) = ok(decide(checked(answer=unread), answer))
+        text = "\n".join(again["json"]["lines"])
+        self.assertIn("Read the filed check note before keying it.", text)
+        self.assertIn("(INV-0041) was already filed as MATCH", text)
+
+    def test_other_files_do_not_block_the_months_first_match(self) -> None:
+        others = {"another month": self.other_match(month="2026-09"), "a refused invoice": self.other_match(result="MISMATCH"),
+                  "not checked": self.other_match(result="CANNOT_CHECK"), "another supplier": self.other_match(supplier="Example Other"),
+                  "in the bin": dict(self.other_match(), trashed=True), "a stopped run's PDF": dict(
+                      self.other_match(), properties=dict(self.other_match()["properties"], consignKind="INVOICE")),
+                  "no properties": {"id": "X", "name": "x", "trashed": False}}
+        for name, file in others.items():
+            items = ok(decide(self.match, drive(file)))
+            self.assertEqual(items[0]["json"]["summary"]["result"], "MATCH", name)
+            self.assertEqual(items[0]["json"]["upload"]["name"], f"OCT 2026 - {SUPPLIER} - Invoice INV-0042.pdf", name)
+
+    def test_a_refused_bill_checked_again_after_its_replacement_matched(self) -> None:
+        # INV-0042 is refused, the supplier replaces it with INV-0043 (MATCH), then the price list is corrected and
+        # INV-0042 is run again: it must not become a second MATCH.
+        wrong = price_sheet(price_rows(changed(GOODS, 0, price=11.40)))
+        refused = ok(decide(list_checked(sheet=wrong)))
+        replaced = ok(decide(list_checked(text=goods_invoice(number="INV-0043"), pdf=PDF_BYTES + b"replacement")))
+        self.assertEqual([p[0]["json"]["summary"]["result"] for p in (refused, replaced)], ["MISMATCH", "MATCH"])
+        answer = as_filed(refused)
+        answer["json"]["body"]["files"] += as_filed(replaced, "NEW")["json"]["body"]["files"]
+        (note,) = ok(decide(list_checked(list_time="2026-11-06T02:00:00.000Z"), answer))
+        self.assertEqual(note["json"]["summary"]["result"], "MISMATCH")
+        self.assertIn("(INV-0043) was already filed as MATCH", note_text(note))
+
+    def test_a_repeated_notice_of_a_filed_match_keeps_its_text(self) -> None:
+        """#197 row 49: a second PDF, or another MATCH of the month, never changes the wording of a filed MATCH."""
+        for make in (checked, list_checked):
+            first, second = make(), make(pdf=PDF_BYTES + b"another file")
+            filed = ok(decide(first))
+            filed_second = ok(decide(second, as_filed(filed)))
+            (again,) = ok(decide(first, as_filed(filed)))
+            self.assertIn("Next step: Ready to key into AutoCount", "\n".join(again["json"]["lines"]))
+            for name, more in (("second PDF", as_filed(filed_second, "SECOND")["json"]["body"]["files"]),
+                               ("another MATCH of the month", [self.other_match()])):
+                answer = as_filed(filed)
+                answer["json"]["body"]["files"] += more
+                (later,) = ok(decide(first, answer))
+                self.assertEqual(later["json"], again["json"], name)
+
     def test_note_only_is_noted_once(self) -> None:
         note_only = checked(answer=thread(report_message(), invoice_message(sender="X <x@elsewhere.example.com>")))
         items = ok(decide(note_only))
@@ -1090,8 +1344,11 @@ class PriceListTests(unittest.TestCase):
         def month(report_month: str, price: float) -> dict:
             rows = price_rows() + [[SUPPLIER, "FAKE0201", 13, "2026-11"], [SUPPLIER, "fake 0201", "13.50", "2027-01", "rise"]]
             subject = SUBJECT.replace("Oct 2026", report_month)
-            answer = thread(report_message(subject=subject), invoice_message(subject="RE: " + subject))
-            return list_checked(answer=answer, sheet=price_sheet(rows), text=goods_invoice(changed(GOODS, 0, price=price)))["json"]
+            # The report is emailed on 3 March 2027, when all these months are over.
+            answer = thread(report_message(subject=subject, when_ms=REPORT_MS + 120 * DAY_MS, attachments=(report_named(subject + ".xlsx"),)),
+                            invoice_message(subject="RE: " + subject, when_ms=INVOICE_MS + 120 * DAY_MS))
+            text = goods_invoice(changed(GOODS, 0, price=price), date="5 Mar 2027")
+            return list_checked(answer=answer, sheet=price_sheet(rows), text=text)["json"]
         for report_month, price in (("Sep 2026", 12.40), ("Oct 2026", 12.40), ("Nov 2026", 13.00), ("Dec 2026", 13.00),
                                     ("Jan 2027", 13.50), ("Feb 2027", 13.50)):
             self.assertEqual(month(report_month, price)["result"], "MATCH", report_month)
@@ -1246,6 +1503,46 @@ class PriceListMatchingTests(unittest.TestCase):
             self.assertEqual(result(tees(("S", 3), ("M", 3)), lines)["result"], "MATCH", lines)
         returned = [("FAKE0301", "Tee", -1), ("TEE1", "Tee", 3)]
         self.assertEqual(result(tees(("S", -1), ("M", 3)), returned)["result"], "MATCH")
+
+    def overlap(self, goods, lines) -> dict:
+        text = invoice_text([(code, desc, qty, 30.00) for code, desc, qty in lines])
+        return list_checked(text=text, rows=vendor_export(goods), sheet=price_sheet(price_rows(goods)))["json"]
+
+    def test_lines_that_overlap_in_a_chain_are_checked_together(self) -> None:
+        """#197 row 48. TEE-3 is the red style, TEE-1 the blue one; the description says only the size."""
+        goods = [("FAKE0301", "Tee S", "TEE-3", 1, 30.00, ""), ("FAKE0302", "Tee L", "TEE-3", 1, 30.00, ""),
+                 ("FAKE0303", "Tee L", "TEE-1", 2, 30.00, ""), ("FAKE0304", "Tee S", "TEE-1", 4, 30.00, "")]
+        # 2 red and 3 of size L can only be red S, red L and blue L, of which we report 4.
+        c = self.overlap(goods, [("TEE3", "Tee", 2), ("ZZ-9", "Tee L", 3), ("TEE1", "Tee", 3)])
+        self.assertEqual((c["result"], c["reasons"], c["posting_lines"]), ("MISMATCH", ["QTY_DIFFERS"], None))
+        self.assertEqual([(d["item"], d["report_qty"], d["invoice_qty"]) for d in c["diffs"]],
+                         [("FAKE0301 + FAKE0302 + FAKE0303 Tee S", 4, 5)])
+        # The same lines with units that fit.
+        self.assertEqual(self.overlap(goods, [("TEE3", "Tee", 2), ("ZZ-9", "Tee L", 2), ("TEE1", "Tee", 4)])["result"], "MATCH")
+        # A smaller set that is wrong by itself is named once, not again with every set around it.
+        c = self.overlap(goods, [("TEE3", "Tee", 3), ("ZZ-9", "Tee L", 2), ("TEE1", "Tee", 3)])
+        self.assertEqual([d["item"] for d in c["diffs"]], ["FAKE0301 + FAKE0302 Tee S"])
+
+    def test_lines_are_joined_more_than_once(self) -> None:
+        """This bill is only wrong for a set that takes two rounds of joining."""
+        goods = [("FAKE0901", "Tee A", "TEE-0", 2, 30.00, ""), ("FAKE0902", "Tee B", "TEE-0", 2, 30.00, ""), ("FAKE0903", "Tee C", "TEE-0", 2, 30.00, ""),
+                 ("FAKE0911", "Tee A", "TEE-1", 3, 30.00, ""), ("FAKE0912", "Tee B", "TEE-1", 3, 30.00, ""),
+                 ("FAKE0922", "Tee B", "TEE-2", 4, 30.00, ""), ("FAKE0923", "Tee C", "TEE-2", 3, 30.00, "")]
+        lines = [("ZZ-9", "Tee A", 1), ("FAKE0902", "Tee B", 2), ("ZZ-9", "Tee C", 3), ("TEE1", "Tee", 4), ("FAKE0911", "Tee A", 1),
+                 ("TEE-2", "Tee B", 3), ("ZZ-9", "Tee B", 2), ("TEE2", "Tee", 3)]
+        c = self.overlap(goods, lines)
+        self.assertEqual((c["result"], c["reasons"]), ("MISMATCH", ["QTY_DIFFERS"]))
+
+    def test_too_many_overlapping_lines_are_not_a_match(self) -> None:
+        # Twelve styles in twelve sizes: more ways to join the lines than the check goes through.
+        goods = [(f"FAKE{style:02d}{size:02d}", f"Tee {chr(65 + size)}", f"TEE-{style}", 2, 30.00, "")
+                 for style in range(12) for size in range(12)]
+        lines = [(f"TEE{style}", "Tee", 12) for style in range(12)] + [("ZZ-9", f"Tee {chr(65 + size)}", 12) for size in range(12)]
+        c = self.overlap(goods, lines)
+        self.assertEqual((c["result"], c["reasons"], c["posting_lines"]), ("CANNOT_CHECK", ["TOO_MANY_OVERLAPS"], None))
+        # A difference that was found stays a MISMATCH.
+        c = self.overlap(goods, [("TEE0", "Tee", 30), ("TEE1", "Tee", 1), ("TEE2", "Tee", 5)] + lines[3:])
+        self.assertEqual((c["result"], c["reasons"]), ("MISMATCH", ["QTY_DIFFERS"]))
 
     def test_an_unknown_item_is_named_from_both_sides(self) -> None:
         c = list_checked(text=goods_invoice(changed(GOODS, 1, code="ZZ-99", desc="Something else")))["json"]

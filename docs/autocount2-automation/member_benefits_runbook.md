@@ -460,7 +460,7 @@ Keep `member_email_fills.sqlite3` in the folder: the older code leaves it alone,
 
 - **Refund undo and restore.** A take-back on an undone link, or an email staff typed, changes the record after an upgrade. Member removals then leaves a refund on that member for a person.
 - **A member's screen left open in AutoCount** may save the old blank back over the email. Nothing is harmed, but the email is lost and is not written again.
-- **Links that no command can undo today:** links made inside the sign-up window or by the first-link pass. Use `email-undo` for their email.
+- **A wrong link of the sign-up sync, however it was made,** is undone with that tool's `link-pair --undo`; its `links` command gives the two codes. In mode `on` the next run then clears the email this tool wrote; in any other mode use `email-undo`.
 
 ### Live steps
 

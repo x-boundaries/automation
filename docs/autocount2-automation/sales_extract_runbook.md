@@ -26,6 +26,8 @@ A failed step before 4 (the `item_brands` query excepted, see [What it reads](#w
 | Month | Read again tonight? |
 | --- | --- |
 | No archived file yet (from `extract.first_month` on: the first run reads them all) | Yes |
+| An archived file without the column `cost_added` (read before [overseas costs](#goods-from-overseas-suppliers)) | Yes, once |
+| A damaged archived file | As if it were whole: an open month is read again and its file written new. A kept month stops the night: set its file aside as in [Take a change in](#take-a-change-in) |
 | The current month and the previous month | Yes, always |
 | Any other month the last feed shows **Provisional** for any platform | Yes, until it is Final |
 | A month the last feed shows **Final** for every platform | No: its archived file is used as it is |
@@ -49,11 +51,44 @@ Not seen by this check: till receipts (the check reads invoices and credit notes
 
 ### Cost moved since Final
 
-AutoCount works out the cost of old documents again when stock entries before them change, and does not save the document. So `LastModified` stays the same and the check above cannot see it. Every night the job therefore also reads the cost AutoCount has **now** for each document of a kept month (queries `cost_now` and `pos_cost_now`) and compares it with the month's archived file, to the cent.
+AutoCount works out the cost of old documents again when stock entries before them change, and does not save the document. So `LastModified` stays the same and the check above cannot see it. Every night the job therefore also reads the cost AutoCount has **now** for each document of a kept month (queries `cost_now` and `pos_cost_now`) and compares it with the month's archived file, to the cent. Both sides include what is added for [goods from overseas suppliers](#goods-from-overseas-suppliers), so a cost that AutoCount has corrected since does not read as moved. A document with such goods may differ by one cent for each of those lines, two cents at least (rounding).
 
 - **What counts:** a document with another cost, and one that is only on one side (added, cancelled, deleted, or moved to another month). Till receipts count when the archived file has them.
 - **What you see:** a run warning (counts only), `cost_moved_since_final` in `last_run_status.json` and the manifest, and `months[].changed_since_final.cost` in the feed (`documents`, `then`, `now`, `change`). The Performance Hub shows it under Needs attention and on Data issues. The amount is all channels together.
 - **What does not happen:** no figure changes and the month is not read again.
+
+### Goods from overseas suppliers
+
+AutoCount takes some receipts from overseas suppliers into stock below the supplier's price. It keeps one moving average per item and stock location, so the cost of every later sale reads a little too low. AutoCount is not changed. The reports add the missing part (built, live at the next sales repin).
+
+**How it works, every night** ([`scripts/overseas_cost.py`](../../scripts/overseas_cost.py)):
+
+1. A goods receipt or supplier invoice that moved stock and is not in SGD is an overseas receipt. What it lacks is its line amount in S$ less its cost in stock.
+2. That part is followed through all stock movements, in date order: into the average, to other locations, to sales and returns. AutoCount's own cost of each movement stays the base. Goods that never came on such a receipt keep AutoCount's cost exactly.
+3. **A sale never gets more than the receipts explain.** A sale whose cost matches no average gets an estimate: never below nil, and never over the largest share that the item's receipts lacked so far. The same limit holds when an average is not sound. That happens when goods were sold before their receipt was keyed and AutoCount kept their cost: what is left can then be close to nil or below it. An average is not sound when over a tenth of it is missing, the most that a receipt may lack.
+4. An invoice made from a delivery order takes the order's part, in the invoice's month.
+5. The result is the column `cost_added` in the month's line file. `cost` stays AutoCount's own. Every report shows `cost` + `cost_added`.
+
+It ends by itself: a receipt that holds the full price lacks nothing. A kept month keeps what was added when it was read.
+
+**What each warning means.** They start with `overseas_cost:` and give item codes. `overseas_cost_check.json` in the archive folder names the documents. It never goes to Drive.
+
+| Warning | Meaning | What to do |
+| --- | --- | --- |
+| Receipt lines do not look right | The missing part is below zero or over a tenth of the stock cost. Nothing is added for them | Check the receipt's price and cost in AutoCount |
+| Impossible cost | A movement costs over S$100,000 a unit. The reports show the average for it, and no other sale is touched | Correct the document in AutoCount. The line then rights itself |
+| Value without a quantity | A stock adjustment changed a value only. If the next sale shows that AutoCount took it into the average, it counts as making up for the missing part first, so nothing is added twice | Check that this is what the adjustment was for |
+| A kind of movement this job does not know | It is followed at the average like the others | Tell the maintainer: add it to `KNOWN_KINDS` after a check |
+| Sale lines with a cost but no stock movement and no delivery order | Nothing is added to them | Look the documents up in AutoCount |
+| Many estimates | The share of sales with an estimated part is over twice the first night's, and over 2%. Usual cause: receipts were corrected, but AutoCount has not worked out its costs again | Ask for AutoCount's cost recalculation. Until then margins can read too high, and the note says so |
+
+**The note beside the margins** is written by the builder: the amounts for the newest month and since the first month. It names a month when cost that could not be followed to a receipt could move that month's margin by over 0.05 points. It goes when nothing is added. A `cost_note` in the settings comes first; if both do not fit in 400 characters, only the builder's note shows and a warning says so.
+
+**Counts** are in `last_run_status.json` (`overseas_cost`) and the manifest (`data_checks.overseas_cost`): receipts left out, impossible costs, values without a quantity, unknown movements, sales without a movement, the share of estimates tonight and on the first night, and per month the lines with an added part, the estimates and the sales with no history.
+
+**First night.** Every archived month has no `cost_added` yet, so all months are read again once. Final months stay Final, and the added cost alone does not show as `restated`: that mark follows AutoCount's own figures. A document that changed in AutoCount after its month went Final is taken in on this night too, and does show as `restated`.
+
+**Undo.** Copy the archive folder before the switch. To go back, point the task at the old clone **and** put the copied archive folder back. The clone alone is not enough: the old builder refuses a line file with the new column.
 
 ### Take a change in
 
@@ -74,6 +109,10 @@ Fixed `SELECT` texts. Their `?` parameter markers take only the month window and
 | `delivered_not_invoiced` (check) | Delivery orders (`DO`/`DODTL`, not cancelled) with units not yet carried to an invoice (`Qty - TransferedQty`), counted per DO month and stock location: documents, lines, units. A customer that trades on delivery orders only is not in sales until invoiced; this shows how much is waiting | Read-only VM check of 8 Dec 2026 |
 | `newest_invoice_created` (check) | Per customer account of Shopee, Lazada and Shopify (the builder settings' `platforms`, or the view named `shopify`): the newest `CreatedTimeStamp` of its invoices that are not cancelled. One time per channel, for the daily health check's "Marketplace orders (SiteGiant)" row | Read-only VM check of 22 Dec 2026: `CreatedTimeStamp` is filled on every invoice; `LastModified` moves again days later, so it cannot show when an order arrived |
 | `item_brands` (check) | `ItemCode` and `ItemBrand` of the item list, filled brands only, read once a night. The builder gets it as `--item-brands`, so a brand filled in AutoCount later reaches every month, kept ones too ([Brand](sales_margin_runbook.md#brand)); no month is read again for it. It only names brands, so it never stops the run: if it fails or comes back empty, the files are written with the brands on the sales lines and the manifest has a warning starting `item_brands:` | Not run on the live database yet. The same two columns `invoice_lines` already reads from the same table. On the first night after the update, an item whose brand was filled after its month was Final must show that brand in the feed. Before that night, run it once by hand, read only |
+| `stock_movements` (check) | Every row of the stock ledger (`StockDTL`) since the first, with the document number of an invoice, credit note or till receipt and the marketplace order number. For [goods from overseas suppliers](#goods-from-overseas-suppliers), as the next three. Read once a night; a failure stops the run | Read-only VM check of 24 Dec 2026: under a second |
+| `overseas_receipts` (check) | Lines of goods receipts (`GR`/`GRDTL`) and supplier invoices (`PI`/`PIDTL`), not cancelled, in another currency than SGD: `LocalSubTotal`, the line amount in S$ | As above |
+| `item_costs` (check) | The item list's cost of one stock unit (`ItemUOM`, `Rate = 1`), which AutoCount takes when an item has no stock | As above |
+| `order_links` (check) | Which delivery order line each invoice line was made from (`DocTransfer`, invoices not cancelled) | As above |
 
 Lines with no item code keep their amounts as item `NO-ITEM-CODE` ("Line without an item code"); the manifest counts them per month (`no_item_code_rows`).
 
@@ -82,7 +121,7 @@ Lines with no item code keep their amounts as item `NO-ITEM-CODE` ("Line without
 - **Read-only.** `SELECT` only (each text is checked for write, DDL, `INTO`, `EXEC`, separators and comments before use), `ApplicationIntent=ReadOnly`, `READ COMMITTED`, `SET LOCK_TIMEOUT`, a query timeout, one connection per attempt.
 - **Identity**, on every connection before any business query (the stock export's check): the `sa` login is always refused; `DB_NAME()` must be `source.expected_database`; login, user and database must equal the machine's `AUTOCOUNT_EXPECTED_SQL_*` variables (the ones the stock export already uses); a sysadmin or db_owner identity only with `identity.allow_privileged_identity: true` (a warning is recorded).
 - **Fail closed:** two documents with one number in a month (`duplicate_document`), a row outside its month, a non-number in a number column, cash sales or debit notes, an unreadable archived feed, a builder stop or a failed archive write publish nothing.
-- **Privacy:** the console output, `last_run_status.json` and `latest_manifest.json` carry counts, sums per month, file hashes, status texts, month reasons and the builder's warnings (item codes only): never a customer name or code or a document number. The line files (with cost, customer codes and document numbers) stay in the VM archive and are never copied to Drive. The finance folder holds cost and margin (finance team and owner only); the sales folder holds no cost.
+- **Privacy:** the console output, `last_run_status.json` and `latest_manifest.json` carry counts, sums per month, file hashes, status texts, month reasons and the builder's warnings (item codes only): never a customer name or code or a document number. The line files (with cost, customer codes and document numbers) and `overseas_cost_check.json` (document numbers) stay in the VM archive and are never copied to Drive. The finance folder holds cost and margin (finance team and owner only); the sales folder holds no cost.
 - A lock (`.ac2_sales.lock`, the stock export's rule) stops a second run from overlapping.
 
 ## Settings
@@ -94,12 +133,12 @@ Example: [`config/autocount_sales_extract.example.json`](../../config/autocount_
 | `timezone` | `Asia/Singapore` (needs `tzdata` for the task's Python) |
 | `schedule.run_time`, `schedule.logon_type` | Daily start `HH:MM`; `S4U` with Windows sign-in (or `Password` with a SQL login) |
 | `source.*`, `identity.*`, `read.*` | As the stock and AR/AP exports. `identity.allow_privileged_identity` must be `true` while the task account is a sysadmin |
-| `output.archive_root` | Local VM folder: `lines\`, `sales_margin_feed.json`, `latest_manifest.json`, `last_run_status.json`, `alert_state.json`, `staging\`, the lock |
+| `output.archive_root` | Local VM folder: `lines\`, `sales_margin_feed.json`, `latest_manifest.json`, `overseas_cost_check.json`, `last_run_status.json`, `alert_state.json`, `staging\`, the lock |
 | `output.finance_delivery_root` | The finance Drive for desktop folder (feed, workbooks, per-item per-day file, manifest, status). `null` = not delivered |
 | `output.sales_delivery_root` | The sales Drive for desktop folder (sales lines, deductions, weekly store file: no cost). `null` = not delivered |
 | `extract.first_month` | The first month ever read (`YYYY-MM`) |
 | `extract.include_pos` | Read till receipts too. `true` for install (the dry run proved the till line amount); `false` leaves the store views without till sales |
-| `build.settings_path` | The builder's settings file on the VM ([sales margin runbook, Settings](sales_margin_runbook.md#settings)): real customer codes, fee codes, views. Its `discount_item_codes` must list `NO-ITEM-CODE` (the extract's placeholder for a line with no item code), or the settings check refuses it. Its optional `cost_note` is one line shown beside every margin (the feed, both workbooks, the Hub and its Excel exports), for example while some costs are being corrected. Take it out when it no longer holds. The wording can be private, so it is never in this repository. Margins always use AutoCount's own cost as it is, moving average included; nothing is corrected here |
+| `build.settings_path` | The builder's settings file on the VM ([sales margin runbook, Settings](sales_margin_runbook.md#settings)): real customer codes, fee codes, views. Its `discount_item_codes` must list `NO-ITEM-CODE` (the extract's placeholder for a line with no item code), or the settings check refuses it. Its optional `cost_note` is one line shown beside every margin (the feed, both workbooks, the Hub and its Excel exports), for example while some costs are being corrected. Take it out when it no longer holds. The wording can be private, so it is never in this repository. Margins use AutoCount's own cost, plus the missing part of [goods from overseas suppliers](#goods-from-overseas-suppliers), whose note the builder writes itself |
 | `build.timeout_seconds` | The builder's time limit (default 900, at most 1800: half the task's 60-minute limit, so a slow build is a failed run with a status and an alert, not a silent kill) |
 | `alert.*` | Error alerts, below. Off by default |
 
@@ -110,9 +149,9 @@ Example: [`config/autocount_sales_extract.example.json`](../../config/autocount_
 - `0`: success, and each configured Drive folder got its files.
 - `1`: anything else (failed run, or a Drive copy failed). Task Scheduler shows the code; `last_run_status.json` says why.
 
-`last_run_status.json`: `status`, `failure_class`, `build_failure_class`, `build_warnings` (the builder's warnings: item codes only, for example a fee-group item nobody listed that was shared as a discount; also in the manifest's `warnings`), `message`, `as_of_local`, `months_read`, `months_kept`, `month_status` (the builder's reason text per month and platform), `changed_since_final` (kept month -> documents changed since its last read; months with none are left out), `cost_moved_since_final` (kept month -> documents with another cost now; months with none are left out), `delivery` (`finance`, `sales`), `delivery_status`, `files_written`, `alert_status`, `alert_http_status`.
+`last_run_status.json`: `status`, `failure_class`, `build_failure_class`, `build_warnings` (the builder's warnings: item codes only, for example a fee-group item nobody listed that was shared as a discount; also in the manifest's `warnings`), `message`, `as_of_local`, `months_read`, `months_kept`, `month_status` (the builder's reason text per month and platform), `changed_since_final` (kept month -> documents changed since its last read; months with none are left out), `cost_moved_since_final` (kept month -> documents with another cost now; months with none are left out), `overseas_cost` (counts, see [Goods from overseas suppliers](#goods-from-overseas-suppliers)), `delivery` (`finance`, `sales`), `delivery_status`, `files_written`, `alert_status`, `alert_http_status`.
 
-`latest_manifest.json`: per month, the rows, documents, source lines, qty, SubTotal and cost in all and per document type, the no-item-code row count and the line file's SHA-256, with `read_at_local` (or `"source": "kept"` with the carried `read_at_local` and `changed_since_read`: `checked`, `since`, `basis`, `documents`, `by_doc_type`, `last_change`, and `cost` with `documents`, `then`, `now`, `change`); `changed_since_final`; `cost_moved_since_final`; `data_checks` (`delivered_not_invoiced` rows, `customer_group_unmatched`, `placeholder_item_lines`: counts only; `channel_last_invoice`: when the newest `shopee`, `lazada` and `shopify` invoice was created, `null` when the settings name no account for it or it has none); the query and settings hashes; every output file's SHA-256.
+`latest_manifest.json`: per month, the rows, documents, source lines, qty, SubTotal and cost in all and per document type, the no-item-code row count and the line file's SHA-256, with `read_at_local` (or `"source": "kept"` with the carried `read_at_local` and `changed_since_read`: `checked`, `since`, `basis`, `documents`, `by_doc_type`, `last_change`, and `cost` with `documents`, `then`, `now`, `change`); `changed_since_final`; `cost_moved_since_final`; `data_checks` (`delivered_not_invoiced` rows, `customer_group_unmatched`, `placeholder_item_lines`: counts only; `channel_last_invoice`: when the newest `shopee`, `lazada` and `shopify` invoice was created, `null` when the settings name no account for it or it has none; `overseas_cost`: counts). The cost per month is AutoCount's own, without the added part; the query and settings hashes; every output file's SHA-256.
 
 ### Failure classes
 
@@ -189,4 +228,5 @@ Only after the PR is merged, the read-only dry run has passed and the owner has 
 ## Tests
 
 - [`tests/test_autocount_sales_extract.py`](../../tests/test_autocount_sales_extract.py): the read-only query contract, settings, the month windows and the open-month matrix, the line rows, end to end with a fake SQL source and the real builder (first run, unchanged second run, Final month kept, changes after Final counted but never re-read, every fail-closed path publishing nothing, Drive folder missing, till receipts, the newest invoice time per channel, privacy canaries), alerts, the CLI and the installer (static, parse, Windows PowerShell 5.1 `-DryRun`).
+- [`tests/test_overseas_cost.py`](../../tests/test_overseas_cost.py): the rules for goods from overseas suppliers, on made-up stock ledgers checked against the same ledgers booked at the full price.
 - [`tests/test_ac2_sales_alert_workflow.py`](../../tests/test_ac2_sales_alert_workflow.py): the n8n alert export, run with Node against real events and the shared sender's own check.

@@ -37,7 +37,10 @@ $ErrorActionPreference = "Stop"
 $script:XbItemBook = "AED_TESTINGAPI"
 # Must equal ITEM_CODE_RE in xb_item_probe.py: no real item code looks like this.
 $script:XbItemCodePattern = '^XBPROBE-[0-9]{14}\z'
-$script:XbApAssemblies = @("AutoCount.dll", "AutoCount.Stock.dll", "AutoCount.StockMaint.dll")
+# The one list of AutoCount files this bridge checks and loads; must equal
+# ASSEMBLIES in xb_item_probe.py. ItemDataAccess is in AutoCount.Accounting.dll
+# in the installed build (2.2.0.0).
+$script:XbApAssemblies = @("AutoCount.dll", "AutoCount.Stock.dll", "AutoCount.StockMaint.dll", "AutoCount.Accounting.dll")
 $script:XbItemAccessType = "AutoCount.Stock.Item.ItemDataAccess"
 # Must equal FIELDS in xb_item_probe.py, in the same order. Members: the
 # properties to try, first match wins. Udf: the user field's name.
@@ -199,7 +202,7 @@ function New-XbItemAccess {
     $user = [Environment]::GetEnvironmentVariable("XB_AC2_USER_ID", "Process")
     if ($null -ne $user -and $user.Trim().ToLowerInvariant() -eq "admin") { throw "ac2_user_refused" }
     $real = Connect-XbApReviewedSession -Root $AcRoot -Book $TargetBook -Pins $Pins
-    foreach ($name in @("AutoCount.Stock.dll", "AutoCount.StockMaint.dll")) { [void][System.Reflection.Assembly]::LoadFrom((Join-Path $AcRoot $name)) }
+    foreach ($name in $script:XbApAssemblies) { [void][System.Reflection.Assembly]::LoadFrom((Join-Path $AcRoot $name)) }
     Write-XbApStep -Name "Bridge.ItemType"
     $type = Find-XbApType -Name $script:XbItemAccessType
     if ($null -eq $type) { throw "sdk_surface_item_unknown" }

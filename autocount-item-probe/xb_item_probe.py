@@ -40,7 +40,8 @@ import xb_ap_poster as ap  # noqa: E402
 SETTINGS_SCHEMA = "xb.item_probe.settings.v1"
 RESULT_SCHEMA = "xb.item_probe.result.v1"
 BOOK = ap.TEST_BOOK
-ASSEMBLIES = ("AutoCount.dll", "AutoCount.Stock.dll", "AutoCount.StockMaint.dll")
+# The AutoCount files whose hashes must be pinned. Must equal XbApAssemblies in the bridge, which loads them.
+ASSEMBLIES = ("AutoCount.dll", "AutoCount.Stock.dll", "AutoCount.StockMaint.dll", "AutoCount.Accounting.dll")
 REFUSED_USERS = ("sa", "admin")
 # New to create the item; Edit so that an item AutoCount will not delete can still be made inactive.
 NEEDED_RIGHTS = ("STK_ITEM_NEW", "STK_ITEM_EDIT")

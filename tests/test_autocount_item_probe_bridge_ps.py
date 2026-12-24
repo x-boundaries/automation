@@ -29,6 +29,8 @@ from _item_probe_support import ROOT, USER, Book, ap, ip  # noqa: E402
 BRIDGE = ROOT / "autocount-item-probe" / "ac2_item_probe_bridge.ps1"
 CODE = "XBPROBE-20270110100005"
 REAL_CODE = "ITEMA01-EX"
+ITEM_FILE = "AutoCount.Accounting.dll"  # the only stand-in file that holds the item types
+FILES = ("AutoCount.dll", "AutoCount.Stock.dll", "AutoCount.StockMaint.dll", ITEM_FILE)
 
 
 def powershell() -> str | None:
@@ -148,7 +150,7 @@ class ItemBridgeTests(unittest.TestCase):
     def test_a_refused_login_or_a_wrong_dll_writes_nothing(self):
         code, out, book = self.probe("run", "--write", password="example-wrong")
         self.assertEqual((code, out["facts"]["create"]["error"], out["item_left"], book.codes()), (2, "ac2_login_refused", "none", []))
-        code, out, book = self.probe("run", "--write", pins={**self.pins(), "AutoCount.StockMaint.dll": "0" * 64})
+        code, out, book = self.probe("run", "--write", pins={**self.pins(), ITEM_FILE: "0" * 64})
         self.assertEqual((code, out["facts"]["create"]["error"], out["facts"]["create"]["step"]), (2, "autocount_build_not_qualified", "Bridge.Pins"))
         self.assertEqual((book.codes(), list((self.tmp / "state" / "claims").iterdir())), ([], []))
 
@@ -160,6 +162,23 @@ class ItemBridgeTests(unittest.TestCase):
         self.assertIn("BarCode : System.String", out["members"][2]["properties"])
         _code, out, _book = self.probe("members", root="bare")
         self.assertEqual((out["fields"]["BarCode"], out["calls"]["Delete"]), ("no_member", None))
+
+    def test_the_item_class_is_found_in_the_one_file_that_holds_it(self):
+        holds = [p.name for p in sorted(self.root().glob("*.dll")) if b"ItemDataAccess" in p.read_bytes()]
+        self.assertEqual(holds, [ITEM_FILE])
+        code, out, _book = self.probe("members")
+        self.assertEqual((code, out["supported"], sorted(out["assembly_sha256"])), (0, True, sorted(ip.ASSEMBLIES)), out)
+        self.assertIn(ITEM_FILE, out["assembly_sha256"])
+
+    def test_without_the_file_that_holds_the_item_class_nothing_runs(self):
+        folder = self.tmp / "no-item-file"
+        shutil.copytree(self.root(), folder)
+        (folder / ITEM_FILE).unlink()
+        code, out, _book = self.probe("members", root=folder, pins=self.pins())
+        self.assertEqual((code, out["error"]), (2, "autocount_assembly_missing"), out)
+        code, out, book = self.probe("run", "--write", root=folder, pins=self.pins())
+        self.assertEqual((code, out["facts"]["create"]["error"], out["facts"]["create"]["step"]), (2, "autocount_build_not_qualified", "Bridge.Pins"), out)
+        self.assertEqual((book.codes(), list((self.tmp / "state" / "claims").iterdir())), ([], []))
 
     # the bridge's own gates -----------------------------------------------
 
@@ -196,6 +215,8 @@ class ItemBridgeTests(unittest.TestCase):
             "sa": (("delete",), {"user": "sa"}, "ac2_user_refused"),
             "administrator": (("delete",), {"user": "ADMIN"}, "ac2_user_refused"),
             "no pins": (("delete",), {"pins": {}}, "autocount_build_not_qualified"),
+            **{"no hash for " + n: (("delete",), {"pins": {k: v for k, v in self.pins().items() if k != n}}, "autocount_build_not_qualified") for n in FILES},
+            **{"another hash for " + n: (("delete",), {"pins": {**self.pins(), n: "0" * 64}}, "autocount_build_not_qualified") for n in FILES},
             "digest": (("delete",), {"tamper": True}, "payload_digest_mismatch"),
             "fence": (("delete",), {"fence": "fence-" + "b" * 32}, "fence_binding_mismatch"),
             "deadline": (("delete",), {"minutes": -5}, "writer_deadline_expired"),
@@ -246,7 +267,8 @@ class ItemBridgeTests(unittest.TestCase):
 
 
 # Two stand-in AutoCount folders: "full" has every member the probe looks for, "bare" lacks the user fields, the
-# barcode and Delete and has a read-only LeadTime. Member names follow AutoCount's Stock Item v2 page; the user
+# barcode and Delete and has a read-only LeadTime. As in the installed build (2.2.0.0), the item types are in
+# AutoCount.Accounting.dll and in no other file. Member names follow AutoCount's Stock Item v2 page; the user
 # fields, the barcode and the refusals are assumptions the test-book run is there to check.
 STAND_IN = r"""
 param([string]$Root)
@@ -413,10 +435,10 @@ foreach ($name in "full", "bare") {
     New-Item -ItemType Directory -Force $folder | Out-Null
     $dll = Join-Path $folder "AutoCount.dll"
     Build-XbStandIn -Out $dll -Source $core
-    foreach ($part in "Accounting", "Invoicing", "ImportExport", "Tools", "Stock") {
+    foreach ($part in "Invoicing", "ImportExport", "Tools", "Stock", "StockMaint") {
         Build-XbStandIn -Out (Join-Path $folder "AutoCount.$part.dll") -Source "namespace AutoCount.$part { public class Placeholder {} }"
     }
-    Build-XbStandIn -Out (Join-Path $folder "AutoCount.StockMaint.dll") -References $dll -Source $(if ($name -eq "full") { "#define FULL`n" + $stock } else { $stock })
+    Build-XbStandIn -Out (Join-Path $folder "AutoCount.Accounting.dll") -References $dll -Source $(if ($name -eq "full") { "#define FULL`n" + $stock } else { $stock })
 }
 """
 

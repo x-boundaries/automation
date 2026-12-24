@@ -797,6 +797,170 @@ class FeedShapeTest(TempDirCase):
         self.assertEqual(run.result["previous_feed"], "not given")
 
 
+class OverseasCostTest(TempDirCase):
+    """#520 row 66: goods from overseas suppliers at the supplier's full price. Made-up amounts."""
+
+    ADDED = {("IV-2610-0001", "ZP001"): "3.10", ("IV-2610-0104", "ZP001"): "2.25"}  # one Shopee, one Lazada
+
+    def lines(self, name="added.csv", added=None, change=None):
+        header, rows = self.fixture_rows()
+        added = self.ADDED if added is None else added
+        for r in rows:
+            r["cost_added"] = added.get((r["doc_no"], r["item_code"]), "0.00")
+            if change:
+                change(r)
+        return self.write_lines(name, header + ["cost_added"], rows)
+
+    def plain(self):
+        return self.settings_with(lambda raw: raw.pop("cost_note"))
+
+    def loose(self, months, jumped=False):
+        return self.write("loose.json", json.dumps({"estimates_jumped": jumped, "months": {
+            m: {"not_followed": cost, "could_be_off": off} for m, (cost, off) in months.items()}}))
+
+    def again(self, *extra, **kw):
+        shutil.rmtree(Path(self.tmp) / "out", ignore_errors=True)
+        return self.ok(*extra, **kw)
+
+    def workbook_text(self, run, month):
+        out = []
+        for book in sorted((run.out / "finance" / month).glob("*.xlsx")):
+            with zipfile.ZipFile(book) as parts:
+                out.append("".join(parts.read(n).decode("utf-8") for n in parts.namelist()))
+        return out
+
+    # 16
+    def test_the_first_night_moves_the_cost_everywhere_alike_and_restates_nothing(self):
+        as_of = "2027-01-10T09:00:00"
+        before = self.ok(as_of=as_of).feed
+        previous = self.write("prev.json", json.dumps(before))
+        run = self.again("--previous-feed", previous, lines=[self.lines()], as_of=as_of)
+        month, old = run.month("2026-10"), next(m for m in before["months"] if m["month"] == "2026-10")
+
+        def apart_from_cost(figures):
+            return {k: v for k, v in figures.items() if not any(word in k for word in ("cost", "profit", "margin"))}
+        for platform, more in (("Shopee", 3.10), ("Lazada", 2.25)):
+            self.assertEqual(old["status"][platform]["state"], "final")
+            self.assertEqual(month["status"][platform], old["status"][platform])  # no "restated"
+            now, then = month["platforms"][platform], old["platforms"][platform]
+            self.assertAlmostEqual(now["cost"] - then["cost"], more, places=6)
+            self.assertAlmostEqual(then["profit_after_fees"] - now["profit_after_fees"], more, places=6)
+            self.assertEqual(apart_from_cost(now), apart_from_cost(then))
+            for table in ("items", "brands"):
+                self.assertAlmostEqual(sum(i["cost"] for i in month[table] if i["platform"] == platform), now["cost"], places=2)
+        cells = read_xlsx(run.out / "finance" / "2026-10" / month["workbooks"]["margin"])["Summary"]
+        self.assertAlmostEqual(cells["D6"][1], month["whole"]["cost"], places=2)
+        self.assertEqual(run.feed["cost_added"][0], {
+            "month": "2026-10", "all_channels": 5.35, "platforms": {"Shopee": 3.1, "Lazada": 2.25}, "not_followed": 0.0,
+            "points_at_most": 0.0})
+
+    def test_a_change_in_autocounts_own_cost_of_a_final_month_still_shows_as_restated(self):
+        as_of = "2027-01-10T09:00:00"
+        previous = self.write("prev.json", json.dumps(self.ok(lines=[self.lines()], as_of=as_of).feed))
+
+        def dearer(r):
+            if (r["doc_no"], r["item_code"]) == ("IV-2610-0104", "ZP001"):
+                r["cost"], r["cost_added"] = str(Decimal(r["cost"]) + 2), "0.25"
+        run = self.again("--previous-feed", previous, lines=[self.lines(change=dearer)], as_of=as_of)
+        self.assertEqual(len(run.month("2026-10")["status"]["Lazada"]["restated"]), 1)
+
+    def test_customer_groups_carry_the_added_cost(self):
+        rows = self.fixture_rows()[1]
+        row = next(r for r in rows if r["doc_type"] == "IV" and Decimal(r["cost"])
+                   and r["debtor_code"] not in ("FAKE-DEBTOR-SHOPEE", "FAKE-DEBTOR-LAZADA", "FAKE-DEBTOR-SHOPIFY"))
+
+        def cost(run):
+            entry = next(m for m in run.feed["customer_groups"]["months"] if m["month"] == row["doc_date"][:7])
+            return sum(group["cost"] for group in entry["by_group"].values())
+        before = cost(self.ok())
+        after = cost(self.again(lines=[self.lines(added={(row["doc_no"], row["item_code"]): "1.75"})]))
+        self.assertAlmostEqual(after - before, 1.75, places=6)
+
+    # 17
+    def test_the_note_gives_the_amounts_and_goes_when_nothing_is_added(self):
+        settings = self.plain()
+        november = next(r for r in self.fixture_rows()[1] if r["doc_date"].startswith("2026-11") and Decimal(r["cost"]) > 0)
+        added = dict(self.ADDED)
+        added[(november["doc_no"], november["item_code"])] = "1234.50"
+        run = self.ok(lines=[self.lines(added=added)], settings=settings)
+        self.assertEqual(run.feed["cost_note"], (
+            "Goods from overseas suppliers are at the supplier's full price. AutoCount's own stock cost is lower, by S$1,234.50 in "
+            "November 2026 and S$1,239.85 since October 2026, all channels."))
+        texts = self.workbook_text(run, "2026-10")
+        self.assertEqual(len(texts), 2)
+        for text in texts:
+            self.assertEqual(text.count("Local Total Cost is S$3.10 (Shopee) and S$2.25 (Lazada) above AutoCount's own, for goods "
+                                        "from overseas suppliers."), 1)
+        run = self.again(lines=[self.lines(added={})], settings=settings)
+        self.assertNotIn("cost_note", run.feed)
+        self.assertFalse(any("overseas suppliers" in t for m in ("2026-10", "2026-11") for t in self.workbook_text(run, m)))
+
+    def sales(self, month):
+        fees = set(json.loads(SETTINGS.read_text(encoding="utf-8"))["fee_item_codes"])
+        return sum(Decimal(r["subtotal"]) for r in self.fixture_rows()[1]
+                   if r["doc_date"].startswith(month) and r["item_code"] not in fees)
+
+    def test_the_extra_sentence_comes_only_past_the_limit(self):
+        settings, sales = self.plain(), self.sales("2026-11")
+        for points, said in (("0.04", False), ("0.06", True)):
+            off = str(sales * Decimal(points) / 100)
+            run = self.again("--cost-not-followed", self.loose({"2026-10": ("9.99", "0"), "2026-11": ("88.80", off)}),
+                             lines=[self.lines()], settings=settings)
+            sentence = (" In November 2026, S$88.80 of cost could not be followed to a receipt, so its margin could read up to "
+                        "0.06 points too high.")
+            self.assertEqual(run.feed["cost_note"].endswith(sentence), said, points)
+            self.assertEqual("could not be followed" in run.feed["cost_note"], said, points)
+            self.assertAlmostEqual(run.feed["cost_added"][1]["points_at_most"], float(points), places=6)
+
+    def test_two_months_past_the_limit_share_one_sentence(self):
+        loose = self.loose({m: ("70.00", str(self.sales(m) / 100)) for m in ("2026-10", "2026-11")})
+        run = self.ok("--cost-not-followed", loose, lines=[self.lines()], settings=self.plain())
+        self.assertTrue(run.feed["cost_note"].endswith(
+            "so margins could read too high: Oct 2026 S$70.00 (up to 1.00 points), Nov 2026 S$70.00 (up to 1.00 points)."))
+        self.assertLessEqual(len(run.feed["cost_note"]), 400)
+
+    def test_a_long_run_of_months_past_the_limit_keeps_to_the_newest_that_fit(self):
+        header, rows = self.fixture_rows()
+        months = ["2026-%02d" % n for n in range(3, 12)]
+        shop = next(r for r in rows if r["doc_type"] == "POS" and Decimal(r["subtotal"]) > 0)
+        rows += [dict(shop, doc_no="POS-T-%s" % m, doc_date=m + "-05", last_modified="") for m in months]
+        for r in rows:
+            r["cost_added"] = "1000.00" if r["doc_no"].startswith("POS-T-") else "0"
+        loose = self.loose({m: ("1234.56", "5000") for m in months})
+        lines = self.write_lines("long.csv", header + ["cost_added"], rows)
+        note = self.ok("--cost-not-followed", loose, lines=[lines], settings=self.plain()).feed["cost_note"]
+        self.assertLessEqual(len(note), 400)
+        self.assertIn("Nov 2026 S$1,234.56", note)
+        self.assertNotIn("Mar 2026", note.split("could not be followed")[1])
+
+    def test_when_autocount_is_being_corrected_the_note_says_so(self):
+        for added in (self.ADDED, {}):
+            run = self.again("--cost-not-followed", self.loose({}, jumped=True), lines=[self.lines(added=added)], settings=self.plain())
+            self.assertIn("costs are being corrected, so margins can read too high.", run.feed["cost_note"])
+
+    def test_the_settings_note_stays_and_gives_way_only_when_there_is_no_room(self):
+        own = json.loads(SETTINGS.read_text(encoding="utf-8"))["cost_note"]
+        run = self.ok(lines=[self.lines()])
+        self.assertTrue(run.feed["cost_note"].startswith(own + " Goods from overseas suppliers"))
+        self.assertFalse(any("cost_note" in w for w in run.result["warnings"]))
+        run = self.again(lines=[self.lines()], settings=self.settings_with(lambda raw: raw.update(cost_note="x" * 390)))
+        self.assertTrue(run.feed["cost_note"].startswith("Goods from overseas suppliers"))
+        self.assertEqual(sum("cost_note in the settings" in w for w in run.result["warnings"]), 1)
+
+    def test_a_replaced_impossible_cost_is_not_counted_as_added(self):
+        def wild(r):
+            if (r["doc_no"], r["item_code"]) == ("IV-2610-0104", "ZP001"):
+                r["cost"], r["cost_added"] = "9000000.00", "-8999960.00"
+        run = self.ok(lines=[self.lines(change=wild)], settings=self.plain())
+        self.assertEqual(run.feed["cost_added"][0]["platforms"], {"Shopee": 3.1, "Lazada": 0.0})
+        self.assertLess(run.month("2026-10")["platforms"]["Lazada"]["cost"], 1000)
+
+    def test_a_broken_cost_file_stops_the_run(self):
+        for bad in ("[1]", "{}", '{"estimates_jumped": false, "months": {"2026-10": {"not_followed": "x", "could_be_off": "0"}}}'):
+            run = self.build("--cost-not-followed", self.write("bad.json", bad))
+            self.assertEqual((run.proc.returncode, run.result["failure_class"]), (2, "arguments"), bad)
+
+
 # ---------------------------------------------------------------------------------------------
 # #520 S3b: margin by channel. The settings guard (L8), Shopify by customer account (L5), fee lines
 # off the marketplace (L1), the zero-value return (X10), and the channel, allocation and boundary-day

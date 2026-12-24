@@ -1687,8 +1687,65 @@ class ConsignmentApprovalRowTests(unittest.TestCase):
         check = self.match()
         self.assertIsNone(self.plan(check, approval_rows=False)["approval_request"])
         self.assertIsNone(self.plan(check, trial_result="MISMATCH")["approval_request"])
-        self.assertIsNone(self.plan(dict(check, result="MISMATCH"))["approval_request"])
+        self.assertIsNone(self.plan(dict(check, result="MISMATCH"), trial_result="MISMATCH")["approval_request"])
+        self.assertIsNone(self.plan(dict(check, result="MISMATCH"), approval_rows=False)["approval_request"])
         self.assertFalse(self.plan(check, approval_rows=False)["approval_problem"])
+
+    def add_row(self, request: dict, rows: list[dict]) -> tuple[dict, dict]:
+        """Validate Row Request, then Find Existing Row on a Sheet that holds these rows."""
+        (valid,) = out(ADD, "Validate Row Request", [], {"Approval Settings": [ADD_SETTINGS], "When Called By Another Workflow": [request]})
+        self.assertTrue(valid["valid"], valid)
+        return valid, run(ADD, "Find Existing Row", [batch(rows)], {"Validate Row Request": [valid]})
+
+    def test_a_match_on_totals_only_says_so_in_the_sheet(self) -> None:
+        """#197 row 43: the invoice's lines contradict themselves, but its subtotal is right."""
+        check = consign.checked(text=consign.invoice_text(amounts=[200.00, 80.00, 38.50]))["json"]
+        self.assertEqual(("MATCH", True), (check["result"], check["total_only"]))
+        valid, found = self.add_row(self.plan(check)["approval_request"], [])
+        self.assertEqual("MATCH (totals only)", valid["sheet_row"]["check_result"])
+        self.assertIn("MATCH (totals only)", found["output"][0]["json"]["row_values"])
+        # The file for the poster is the same as for a full MATCH.
+        full, _ = self.add_row(self.plan(self.match())["approval_request"], [])
+        self.assertEqual("MATCH", full["sheet_row"]["check_result"])
+        self.assertEqual(full["payload_sha256"], valid["payload_sha256"])
+        assert_poster_accepts_payload(self, json.loads(valid["pending_content"])["payload"])
+
+    def test_a_filed_match_that_is_no_longer_one_reports_a_missing_row(self) -> None:
+        """#197 row 42: the row was never added, then a price was changed, so no later check can add it."""
+        wrong = consign.price_sheet(consign.price_rows(consign.changed(consign.GOODS, 0, price=11.40)))
+        for name, check in {"MISMATCH": consign.list_checked(sheet=wrong)["json"],
+                            "CANNOT_CHECK": consign.list_checked(sheet=consign.price_sheet([]))["json"]}.items():
+            with self.subTest(name):
+                self.assertEqual(name, check["result"])
+                request = self.plan(check)["approval_request"]
+                self.assertIsNotNone(request)
+                self.assertEqual(("LOOK_ONLY", []), (request["check_result"], request["lines"]))
+                self.assertEqual(set(row_request()), set(request))
+                valid, missing = self.add_row(request, [sheet_row("consign-aaaaaaaaaaaa0001")])
+                self.assertEqual((False, "AP_ROW_MISSING"), (missing["ok"], missing.get("error")))
+                self.assertNotIn("pending_content", valid)
+                # The row is there: Add Row answers `exists`, whatever the stored figures are, and nobody is told.
+                stored, _ = self.add_row(self.plan(consign.list_checked()["json"])["approval_request"], [])
+                self.assertEqual(stored["row_id"], valid["row_id"])
+                _, found = self.add_row(request, [sheet_row(valid["row_id"], status="POSTED")])
+                there = found["output"][0]["json"]
+                self.assertIs(there["row_exists"], True)
+                (answer,) = out(ADD, "Compare Pending File", [{"statusCode": 200, "body": json.loads(stored["pending_content"])}],
+                                {"Find Existing Row": [there]})
+                self.assertEqual({"outcome": "exists", "reason": "", "row_id": valid["row_id"]}, answer)
+                bad = validate_row(dict(request, intake_key=""))
+                self.assertEqual("AP_ROW_INTAKE_KEY", bad["output"][0]["json"]["reason"])
+
+    def test_a_missing_row_reaches_one_alert_that_says_so(self) -> None:
+        planned = {"gmail_message_id": "18f0a1b2c3d4e5f6", "approval_problem": False, "approval_code": ""}
+        refs = {"Plan Approval Row": [planned]}
+        message = error(CONSIGN, "Check Approval Row Added", [{"outcome": "failed", "reason": "AP_ROW_MISSING"}], refs)
+        (noted,) = out(CONSIGN, "Note Approval Row Problem", [{"error": message}], refs)
+        (item,) = out(CONSIGN, "Report Problems After Filing", [noted])
+        text = " ".join(item["alert"]["lines"])
+        self.assertIn("...5f6 (AP_ROW_MISSING).", text)
+        self.assertIn("filed as MATCH but has no approval row", text)
+        self.assertTrue(run(OPS, "Validate Alert Request", [dict(item["alert"], system="CONSIGN-INV")])["ok"])
 
     def test_add_row_answers_and_problem_codes(self) -> None:
         planned = {"gmail_message_id": "18f0a1b2c3d4e5f6", "approval_problem": False, "approval_code": ""}
