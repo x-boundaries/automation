@@ -39,6 +39,7 @@ SETTING_PLACEHOLDERS = {
     "accounts_inbox": "REPLACE_WITH_ACCOUNTS_INBOX_EMAIL",
     "sales_lead": "REPLACE_WITH_SALES_LEAD_EMAIL",
     "owner": "REPLACE_WITH_OWNER_EMAIL",
+    "buying_lead": "REPLACE_WITH_BUYING_LEAD_EMAIL",
 }
 INPUT_FIELDS = [("kind", "string"), ("ref", "string"), ("short", "string"), ("lines", "array"), ("report", "object")]
 LOG_COLUMNS = ["system", "key", "severity", "outcome", "code", "folded_count", "sent_at"]
@@ -93,6 +94,8 @@ KINDS = {
     "SALES_MONTHLY_ALL": ("Monthly Sales", "2026-12-07", ["DIRECTOR", "SALES_LEAD"], ["OWNER"]) + SALES,
     # The monthly stock issue email (#197, #292): the owner only.
     "STOCK_ISSUES_MONTHLY": ("Monthly Stock Issues", "2026-12-07", ["OWNER"], []) + SALES,
+    # The weekly restock email (#292): the buying lead only, replies to the owner.
+    "RESTOCK_WEEKLY": ("Weekly Restock", "2026-12-07", ["BUYING_LEAD"], []) + SALES,
 }
 SALES_KINDS = [k for k in KINDS if k.startswith("SALES_")]
 ACCOUNT_KINDS = [k for k in KINDS if k not in SALES_KINDS]
@@ -103,6 +106,7 @@ ROLE_ADDRESS = {
     "ACCOUNTS_INBOX": "accounts@example.com",
     "SALES_LEAD": "sales-lead@example.com",
     "OWNER": "owner@example.com",
+    "BUYING_LEAD": "buying-lead@example.com",
 }
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 AMOUNT = "S$12,345.67"
@@ -176,6 +180,7 @@ def settings(test_mode=True, **overrides):
         "accounts_inbox": ROLE_ADDRESS["ACCOUNTS_INBOX"],
         "sales_lead": ROLE_ADDRESS["SALES_LEAD"],
         "owner": ROLE_ADDRESS["OWNER"],
+        "buying_lead": ROLE_ADDRESS["BUYING_LEAD"],
     }
     value.update(overrides)
     return value
@@ -896,6 +901,19 @@ class AccountsNoticeEmailCodeTests(unittest.TestCase):
             test_mode=False, accounts_lead=SETTING_PLACEHOLDERS["accounts_lead"],
             accounts_inbox=SETTING_PLACEHOLDERS["accounts_inbox"]))
         self.assertIs(sales["valid"], True)
+        # The restock kind needs BUYING_LEAD and OWNER (Reply-To). An older live copy without the new setting refuses
+        # every kind, so the setting and the code go live in one update.
+        for role in ("buying_lead", "owner"):
+            (out,) = self.validate(request(kind="RESTOCK_WEEKLY"),
+                                   config=settings(test_mode=False, **{role: SETTING_PLACEHOLDERS[role]}))
+            self.assertEqual(out, {"valid": False, "reason": "NOTICE_SETTINGS"}, role)
+        (other,) = self.validate(request(), config=settings(
+            test_mode=False, buying_lead=SETTING_PLACEHOLDERS["buying_lead"]))
+        self.assertIs(other["valid"], True, "a placeholder buying lead holds back no other kind")
+        older = settings()
+        del older["buying_lead"]
+        (out,) = self.validate(request(), config=older)
+        self.assertEqual(out, {"valid": False, "reason": "NOTICE_SETTINGS"})
         # The committed settings themselves: test mode with the placeholder recipient is refused, not sent.
         committed = {"test_mode": True, "live_kinds": "", **SETTING_PLACEHOLDERS}
         (out,) = self.validate(request(), config=committed)
