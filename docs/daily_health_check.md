@@ -100,24 +100,24 @@ Python never sends email itself: that would copy a credential out of n8n.
 
 | Job id | Line label | Judged by | Starts as |
 | --- | --- | --- | --- |
-| `member_sync` | Member sync | checker: the sync task's did-it-run file in its Drive status folder | `not_installed`; `on` at step HG4, after the task runs through the status wrapper (HG3) |
-| `member_core` | Member core | checker: the member benefits task's did-it-run file | `not_installed`; the same |
-| `member_tags` | Member tags | checker: the member tags task's did-it-run file | `not_installed`; the same |
-| `member_removals` | Member removals | checker: the removals status file in its Drive status folder | `not_installed`; set to `on` only at step HR1b, after the removals install X2 (the status file reaches this PC) |
-| `xt_till_status` | XT till status | checker: the XT till status task's did-it-run file | `not_installed`; the same |
+| `member_sync` | Member sync | checker: the sync task's did-it-run file in its Drive status folder | `on` since 23 Dec 2026 (step HG4) |
+| `member_core` | Member core | checker: the member benefits task's did-it-run file | `not_installed` (24 Dec 2026); `on` at step HG4, after the task runs through the status wrapper (HG3b) |
+| `member_tags` | Member tags | checker: the member tags task's did-it-run file | `on` since 23 Dec 2026 (step HG4) |
+| `member_removals` | Member removals | checker: the removals status file in its Drive status folder | `on` since 17 Dec 2026 (step HR1b) |
+| `xt_till_status` | XT till status | checker: the XT till status task's did-it-run file | `on` since 23 Dec 2026 (step HG4) |
 | `ac2_stock_export` | AC2 hourly stock export | checker: stock status pair on Drive | `on` |
 | `stock_alert_route` | Stock alert route | checker: `alert_status` in the stock status file | `on` |
 | `arap_export` | AR/AP export | checker: AR/AP status pair on Drive | `on` |
 | `arap_alert_route` | AR/AP alert route | checker: `alert_status` in the AR/AP status file (#321 L3) | `on` |
 | `ac2_sales_export` | AC2 nightly sales export | checker: the sales status pair in the finance folder | `on` |
-| `sales_alert_route` | Sales alert route | checker: `alert_status` in the sales status file | `not_installed`; set to `on` only at step HS2, after the sales extract runbook's step E5 (the alert is active); in the planned order, after E6 |
-| `sitegiant_orders` | Marketplace orders (SiteGiant) | checker: `data_checks.channel_last_invoice` in the sales manifest | `not_installed`; set to `on` only at step HQ4, after the sales manifest carries the times (HQ2) |
-| `ap_poster` | AP poster | checker: the AP poster's status file in its Drive status folder | `not_installed`; set to `on` only at step HP2, after the poster's switch-on step 4 (the task is installed with `--status-dir` and its first run wrote the file) |
+| `sales_alert_route` | Sales alert route | checker: `alert_status` in the sales status file | `on` since 19 Dec 2026 (step HS2) |
+| `sitegiant_orders` | Marketplace orders (SiteGiant) | checker: `data_checks.channel_last_invoice` in the sales manifest | `on` since 24 Dec 2026 (step HQ4) |
+| `ap_poster` | AP poster | checker: the AP poster's status file in its Drive status folder | `on` since 16 Dec 2026 (step HP2) |
 | `energygrid_daily_bills` | EnergyGrid daily bills | checker: its server task (liveness only) | `on` |
 | `energygrid_retention` | EnergyGrid retention | checker: its server task (liveness only) | `on` |
-| `courier_statements` | Courier statements | checker: the courier downloader's status file in its state folder on this PC | `not_installed`; set to `on` only at step HC2, after the courier runbook's step L3 (the daily task is installed and its first run wrote the file) |
+| `courier_statements` | Courier statements | checker: the courier downloader's status file in its state folder on this PC | `on` since 17 Dec 2026 (step HC2) |
 | `drive_mirror` | Drive mirror | checker: its server task and status file | `on` |
-| `n8n_backup` | n8n backup | checker: the newest zip in the n8n backup folder on this PC | `not_installed`; `on` at step HG2 |
+| `n8n_backup` | n8n backup | checker: the newest zip in the n8n backup folder on this PC | `on` since 23 Dec 2026 (step HG2) |
 | `n8n_workflows` | n8n workflows | n8n: expected workflows active, error runs, alert emails not sent | `on` |
 | `simba_intake` | SIMBA intake | n8n: the SIMBA workflows active, error runs | `not_installed` |
 | `server_tasks` | Server task list | checker: tasks in `\XB\` that the settings do not name | `on` |

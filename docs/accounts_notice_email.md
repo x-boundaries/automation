@@ -4,7 +4,7 @@
 
 - **What starts it:** another n8n workflow, through Execute Workflow. It has no webhook and no schedule.
 - **Callers:** the weekly AR/AP summary and the AP due reminder (AR/AP accounts notices), the consignment invoice check, **Sales Reports - Send** (the weekly and monthly sales reports, [sales_weekly.md](sales_weekly.md)), **Stock Issues Monthly - Send** (the monthly stock issue email, built, not live: [stock_issues_monthly.md](stock_issues_monthly.md); and the [weekly restock email](#weekly-restock-email-restock_weekly), built, not live), the Town Council notice intake and the SIMBA invoice intake (trial copies only, see [Intake trial copy](#intake-trial-copy-intake_trial)), and AP Approvals - Daily Notices ([AP approval notices](#ap-approval-notices-ap_approve-ap_posted)).
-- **Status:** live. `test_mode` is false and seven kinds are in `live_kinds` (checked 24 Dec 2026); a kind that is not there still goes only to `test_recipient`, the operations inbox. No consignment kind is live yet. It was first imported at weekly sales step W2, in test mode. Each further live step below needs its own owner OK.
+- **Status (24 Dec 2026):** live. `test_mode` is false and seven kinds are in `live_kinds`: the weekly AR/AP summary and the AP due reminder (real emails since 18 Dec 2026) and the five weekly sales reports (since 19 Dec 2026). The owner's mailbox stands in for every recipient role until the owner names the real ones. A kind that is not there goes only to `test_recipient`, the operations inbox; no consignment, AP approval, monthly sales, stock issue or restock kind is live yet. It was first imported at weekly sales step W2, in test mode. Each further live step below needs its own owner OK.
 
 ## The contract
 

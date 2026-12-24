@@ -1,5 +1,7 @@
 # The AR AP Tracker and AP Approvals pages
 
+**Status:** both pages are live in this design since 24 Dec 2026.
+
 Two private claude.ai pages for accounts, in the dashboards' shared design. They only show and record what is
 described here; the AR/AP export and the AP approvals automation do the rest.
 
