@@ -17,6 +17,8 @@
  *     zero_intervals_ex_adjust, adjust_days and adjust_units per row; applyAdjustRule (H4) then picks,
  *     per row, the closes without manual adjustments, or the real closes when adjustments moved 10% or
  *     more of the row's units sold plus received (a write-off added back would hide later sell-outs).
+ *     Pools may overlap (one place can sit in several), so units are only ever added over the pools
+ *     oncePerPlace picks, never over every pool in use.
  *   - analysis_purchasing.json.gz       xb.ac2.analysis_purchasing v1: open PO units per item.
  *   - ac1_sales_monthly.json.gz         xb.ac1.sales_monthly v1: sales before go-live, units per item
  *     and month. Never added to AC2 figures.
@@ -28,7 +30,7 @@
  *   seasonHistory    units by season (FW = Aug-Jan, SS = Feb-Jul) and attribute, AC1 and AC2 apart
  *   openPoBySize     ordered, received and open PO units by attribute
  *   sizeSplit        suggested size split: weighted share of the last complete seasons, labelled
- *   stockBySize      stock now and open PO units by size (or another attribute), for the pools in use
+ *   stockBySize      stock now and open PO units by size (or another attribute), at the places in use
  *   orderSuggestion  suggested order for a target season (labelled "Suggestion"), with every input
  */
 (function (root, factory) {
@@ -79,6 +81,7 @@
   }
   function str(v) { return v === null || v === undefined ? "" : String(v); }
   function codeKey(c) { return str(c).trim().toUpperCase(); }
+  function uniqueList(list) { return list.filter(function (x, i) { return list.indexOf(x) === i; }); }
   function num(v) { return typeof v === "number" && isFinite(v) ? v : 0; }
   function fieldMap(fields, need, what) {
     if (!Array.isArray(fields)) throw fail("shape", what + " fields missing");
@@ -173,7 +176,11 @@
     var hasAdjust = trusted;
     var day0 = dayNum(raw.day0), closeDay = dayNum(raw.built_from_close_day);
     if (closeDay < day0) throw fail("shape", "close day before day0");
-    var pools = (raw.pools || []).map(function (p) { return str(p.id); });
+    var places = {}, pools = (raw.pools || []).map(function (p) {
+      if (!Array.isArray(p.locations)) throw fail("shape", "stock state pool " + str(p.id) + " does not say its places");
+      places[str(p.id)] = uniqueList(p.locations.map(str));
+      return str(p.id);
+    });
     var items = (raw.items || []).map(str);
     var byItem = {}, fallbackRows = 0;
     (raw.rows || []).forEach(function (r) {
@@ -197,7 +204,7 @@
         qtyNow: num(r[F.qty_now]), opening: num(r[F.opening_at_golive]), received: recTotal
       });
     });
-    return { day0: day0, closeDay: closeDay, pools: pools, trusted: trusted, fallbackRows: fallbackRows, byItem: byItem,
+    return { day0: day0, closeDay: closeDay, pools: pools, places: places, trusted: trusted, fallbackRows: fallbackRows, byItem: byItem,
       adjustFields: hasAdjust, adjustRuleApplied: !hasAdjust, heavyRows: 0, adjustShare: null };
   }
 
@@ -334,6 +341,27 @@
     list.forEach(function (p) { if (state.pools.indexOf(p) < 0) throw fail("pool", p); });
     return list;
   }
+  // ---- Adding units up over pools. The pools of the stock file overlap: a shop can sit in its own pool, in
+  // the retail network and in the online pool. So units are added over a set of the file's pools that holds
+  // each place of the given pools exactly once. Of the sets that do, the one with the fewest pools is used:
+  // the file has no row for an item in a pool where it never held stock, so an item sold below 0 at such a
+  // place is only counted in a wider pool. With no such set the sum would be wrong, so there is none.
+  function oncePerPlace(state, pools) {
+    var need = uniqueList([].concat.apply([], pools.map(function (p) { return state.places[p]; }))).sort(), best = null;
+    var fits = state.pools.filter(function (p) { return state.places[p].length && state.places[p].every(function (x) { return need.indexOf(x) >= 0; }); });
+    (function add(left, used) {
+      if (best && used.length >= best.length) return;
+      if (!left.length) { best = used; return; }
+      fits.forEach(function (p) {
+        var own = state.places[p];
+        if (own.indexOf(left[0]) < 0 || !own.every(function (x) { return left.indexOf(x) >= 0; })) return;
+        add(left.filter(function (x) { return own.indexOf(x) < 0; }), used.concat(p));
+      });
+    })(need, []);
+    if (!best) throw fail("places_overlap", "the stock file's groups of places overlap, so " + need.join(", ") + " cannot each be counted once");
+    return { pools: best, places: need };
+  }
+  function rowsIn(state, k, pools) { return (state.byItem[k] || []).filter(function (r) { return pools.indexOf(r.pool) >= 0; }); }
 
   // ---- Days in stock. One state per day from day0 to the close day:
   //   0 = not yet stocked; 1 = in stock (close above 0);
@@ -349,7 +377,7 @@
     return into;
   }
   function itemDays(state, code, pools) {
-    var rows = (state.byItem[codeKey(code)] || []).filter(function (r) { return pools.indexOf(r.pool) >= 0; });
+    var rows = rowsIn(state, codeKey(code), pools);
     var len = state.closeDay - state.day0 + 1, days = null;
     rows.forEach(function (r) {
       if (r.first === null || r.first > state.closeDay) return;
@@ -388,6 +416,12 @@
     return out;
   }
 
+  function stockNowNote(state, now, whole) {
+    var rest = whole.places.filter(function (x) { return now.places.indexOf(x) < 0; });
+    return (now.places.length ? "Stock now = the close on " + dayIso(state.closeDay) + " at " + now.places.join(", ") + ", each place counted once." : "Stock now is 0 here: no picked channel sells from a place in the stock file.") +
+      (now.places.length && rest.length ? " Not in it, because no picked channel sells from there: " + rest.join(", ") + "." : "");
+  }
+
   // ---- Tool: sales clear speed
   // opts: {from, to (ISO days), channels, pools, level: style|colour|size|item, filter, sort: speed|units,
   //        minDays, fewSales, lostWithinDays}
@@ -402,13 +436,15 @@
     var lostWithin = opts.lostWithinDays === undefined ? DEFAULTS.lostWithinDays : opts.lostWithinDays;
     var channels = channelSet(model, opts.channels);
     var pools = poolsFor(channels, state, opts.pools);
+    // Days in stock join the pools of the picked channels day by day; units are added once per place.
+    var now = oncePerPlace(state, pools), whole = oncePerPlace(state, state.pools);
     // The period is clipped to days both the sales file and the stock file hold.
     var lo = Math.max(model.dataFrom, state.day0), hi = Math.min(model.dataTo, state.closeDay);
     var from = Math.max(opts.from ? dayNum(opts.from) : lo, lo), to = Math.min(opts.to ? dayNum(opts.to) : hi, hi);
     if (from > to) throw fail("period", "no day held by both the sales and the stock files");
 
     // Demand per item and day (all days held, for sell-out spells). Sell-through counts every channel:
-    // stock moves between pools by transfer (the e-sales pool receives no goods directly), so only the
+    // stock moves between places by transfer (the e-sales place receives no goods directly), so only the
     // whole company's sales over the whole company's stock is a fair ratio.
     var demand = {}, codes = {}, life = {};
     model.rows.forEach(function (r) {
@@ -423,8 +459,7 @@
     });
     // Items stocked in the pools count too: in stock with no sales is a speed of 0.
     Object.keys(state.byItem).forEach(function (k) {
-      var rows = state.byItem[k].filter(function (r) { return pools.indexOf(r.pool) >= 0; });
-      if (!rows.length || codes[k]) return;
+      if (codes[k] || !rowsIn(state, k, pools).length) return;
       var code = k, a = attrsOf(index, k);
       if (a) code = a.code;
       if (!passes(opts.filter, a)) return;
@@ -443,15 +478,15 @@
       G.items++;
       G.units += e.units; G.returned += e.returned; G.giveaway += e.giveaway; G.life += life[k] || 0;
       Object.keys(e.byDay).forEach(function (d) { G.byDay[d] = (G.byDay[d] || 0) + e.byDay[d]; });
-      // Stock now and the negative check follow the selected pools; the stock base for sell-through and
-      // the source check take every pool, so transfers between pools cancel out.
+      // Stock now and the negative check follow the picked channels' places; the stock base for
+      // sell-through and the source check take every place. Each place is counted once.
+      rowsIn(state, k, now.pools).forEach(function (r) { G.qtyNow += r.qtyNow; });
       sd.rows.forEach(function (r) {
-        G.qtyNow += r.qtyNow;
         if (r.qtyNow < 0) G.flags.check_stock = true;
         if (r.adjustHeavy) G.flags.check_adjustments = true;
       });
       var all = state.byItem[k] || [], base = 0;
-      all.forEach(function (r) { G.opening += r.opening; G.received += r.received; base += r.opening + r.received; });
+      rowsIn(state, k, whole.pools).forEach(function (r) { G.opening += r.opening; G.received += r.received; base += r.opening + r.received; });
       // Stocked somewhere, yet no go-live stock and no goods receipt in any pool: a manual adjustment
       // (or a transfer from a location outside the pools), so its days in stock are doubtful.
       if (base <= 0 && all.some(function (r) { return r.first !== null; })) G.flags.stock_source_unclear = true;
@@ -535,7 +570,8 @@
     var notes = [NOTE_DEMAND, state.trusted ? NOTE_ADJUST_EX : NOTE_ADJUST, NOTE_SELL_OUT_DAY,
       "Speed = units sold in the period / days in stock in the period. Ranked with at least " + minDays + " days in stock, or with fewer when it sold out and is still out (lost demand); fewer than " + fewSales + " units is marked few sales.",
       "Lost demand = sold out within " + lostWithin + " days of stocking and still out on " + dayIso(state.closeDay) + "; open PO units are shown beside it.",
-      "Sell-through = units sold in all channels from " + dayIso(lo) + " to " + dayIso(hi) + " / (stock at go-live + goods received) in all pools; transfers between pools cancel out.",
+      stockNowNote(state, now, whole),
+      "Sell-through counts all channels and every place for the items listed; the channel you pick only decides which items are listed. It is units sold from " + dayIso(lo) + " to " + dayIso(hi) + " / (stock at go-live + goods received), each place counted once (" + whole.places.join(", ") + ").",
       "Stock source unclear = stocked, but no go-live stock and no goods receipt in any pool (a manual adjustment, or a transfer from a location outside the pools)."];
     notes.push("Stock at go-live is the close on the go-live day; any sales between go-live and " + dayIso(lo) + " are not counted, so sell-through may read low.");
     if (state.fallbackRows) notes.push(state.fallbackRows + " stock rows had no adjusted intervals, so their raw intervals were used.");
@@ -544,7 +580,7 @@
     if (!purchasing) notes.push("Open PO units not loaded.");
     return {
       period: { from: dayIso(from), to: dayIso(to), days: to - from + 1 }, closeDay: dayIso(state.closeDay),
-      level: level, sort: sort, channels: channels, pools: pools,
+      level: level, sort: sort, channels: channels, pools: pools, places: now.places,
       rows: all, totals: tot,
       counts: {
         rows: all.length, ranked: ranked.length,
@@ -779,6 +815,7 @@
     return { current: list[0], list: list, defaultTarget: list[1] };
   }
   // Pools for stock now: every pool when every channel is picked, else the pools those channels sell from.
+  // once: the pools to add units up over, so each of those places is counted once.
   // noPool: picked channels that sell from no stock pool (other: wholesale and the rest). When no picked
   // channel has a pool, stock now is not counted (n/a), never 0 by omission.
   function stockPools(model, state, channels) {
@@ -786,14 +823,14 @@
     var all = !channels || !channels.length || model.channels.every(function (c) { return list.indexOf(c) >= 0; });
     var noPool = all ? [] : list.filter(function (c) { return !(CHANNEL_POOLS[c] || []).length; });
     var pools = all ? state.pools.slice() : poolsFor(list, state, null);
-    return { channels: list, all: all, pools: pools, noPool: noPool, counted: pools.length > 0 };
+    return { channels: list, all: all, pools: pools, once: oncePerPlace(state, pools), noPool: noPool, counted: pools.length > 0 };
   }
   function noPoolWords(sp) {
     return sp.noPool.join(", ") + (sp.noPool.length === 1 ? " sells" : " sell") + " from no stock pool in the stock file";
   }
 
   // ---- Tool: stock now and open PO units by size (or another attribute). Stock is the close of the
-  // nightly stock build in the pools in use; open PO units are company-wide (POs have no location).
+  // nightly stock build at the places in use, each counted once; open PO units are company-wide (POs have no location).
   // opts: {by, filter, channels}
   function stockBySize(model, index, state, purchasing, opts) {
     opts = opts || {};
@@ -808,7 +845,7 @@
     Object.keys(state.byItem).forEach(function (k) {
       var a = attrsOf(index, k), code = a ? a.code : k;
       if (!passes(opts.filter, a)) return;
-      var rows = state.byItem[k].filter(function (r) { return sp.pools.indexOf(r.pool) >= 0; });
+      var rows = rowsIn(state, k, sp.once.pools);
       if (!rows.length) return;
       var g = G(code, a);
       rows.forEach(function (r) {
@@ -836,11 +873,11 @@
     }
     if (by === "size") rows.sort(bySizeThenKey); else rows.sort(function (a, b) { return (b.stock || 0) - (a.stock || 0) || (a.key < b.key ? -1 : 1); });
     var notes = sp.counted
-      ? ["Stock now = the close on " + dayIso(state.closeDay) + " in " + (sp.all ? "every pool (" + sp.pools.join(", ") + ")" : "the pools " + sp.channels.join(", ") + " sells from (" + sp.pools.join(", ") + ")") + "; negative balances are counted as they stand and shown apart."]
-      : ["Stock now is not counted (n/a): " + noPoolWords(sp) + ", so its stock is not known. Pick All channels to count every pool."];
+      ? ["Stock now = the close on " + dayIso(state.closeDay) + " at " + (sp.all ? "every place in the stock file" : "the places " + sp.channels.join(", ") + (sp.channels.length === 1 ? " sells" : " sell") + " from") + " (" + sp.once.places.join(", ") + "), each counted once; negative balances are counted as they stand and shown apart."]
+      : ["Stock now is not counted (n/a): " + noPoolWords(sp) + ", so its stock is not known. Pick All channels to count every place."];
     if (sp.counted && sp.noPool.length) notes.push(noPoolWords(sp) + ", so stock now counts only the pools of the other picked channels.");
     notes.push(purchasing ? "Open PO units are company-wide (a PO has no location): ordered - received on each PO line, never below 0." : "Open PO units not loaded.");
-    return { by: by, closeDay: dayIso(state.closeDay), channels: sp.channels, pools: sp.pools, allPools: sp.all, stockCounted: sp.counted, noPoolChannels: sp.noPool,
+    return { by: by, closeDay: dayIso(state.closeDay), channels: sp.channels, pools: sp.once.pools, places: sp.once.places, allPools: sp.all, stockCounted: sp.counted, noPoolChannels: sp.noPool,
       rows: rows, totals: tot, notes: notes };
   }
 
@@ -1031,7 +1068,7 @@
       { name: "Target demand", value: r1(demand) + " units = base x " + (1 + growth / 100).toFixed(2) },
       { name: "Size split", value: splitMethod },
       { name: "Stock now", value: counted
-        ? stock.totals.stock + " units at the close on " + dayIso(state.closeDay) + " (" + (sp.all ? "every pool" : "pools " + sp.pools.join(", ")) + ")" + (sp.noPool.length ? "; " + noPoolWords(sp) : "")
+        ? stock.totals.stock + " units at the close on " + dayIso(state.closeDay) + " (" + sp.once.places.join(", ") + ", each counted once)" + (sp.noPool.length ? "; " + noPoolWords(sp) : "")
         : "not counted (n/a): " + noPoolWords(sp) + ", so no need is worked out" },
       { name: "Open PO units", value: purchasing ? stock.totals.open + " units (company-wide)" : "not available, so no need is worked out" },
       { name: "Suggested order", value: needOk ? tot.need + " units = per size, target demand x split - stock now - open PO units, rounded, never below 0" : "not worked out: " + needReason },
@@ -1058,7 +1095,7 @@
     var noSize = (baseBySize[BLANK] || 0) + (baseBySize[NOT_IN_INDEX] || 0);
     if (noSize > 0 && splitFrom !== "none") result.notes.push(Math.round(noSize) + " base units have no size (or are not in today's item list): they count in the target demand and are spread by the split.");
     if (splitFrom === "none") result.notes.push("No size split could be worked out: no season has sales with a size for these items, so the suggestion is one " + NO_SIZE + " row for all of them.");
-    if (!counted) result.notes.push("Stock now is not counted (n/a): " + noPoolWords(sp) + ", so the need is not worked out. Pick All channels to count every pool.");
+    if (!counted) result.notes.push("Stock now is not counted (n/a): " + noPoolWords(sp) + ", so the need is not worked out. Pick All channels to count every place.");
     if (!purchasing) result.notes.push("Open PO units are not available, so the need per size is not worked out.");
     if (purchasing && !sp.all) result.notes.push("Open PO units are company-wide (a PO has no channel), so with " + channels.join(", ") + " picked they may cover other channels too and the need may read low.");
     if (counted && stock.totals.negative < 0) result.notes.push("Stock now includes negative balances (" + stock.totals.negative + " units): check stock before ordering.");
