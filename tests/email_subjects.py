@@ -196,7 +196,7 @@ ALERT_CODES = [
      "[ Weekly Sales ] Email Not Sent"),
     ("AC2-STOCK", "ERROR", "stock_issues_monthly_held:stale_data:manifest", "stock_issues_monthly_held:stale_data:manifest",
      "[ Monthly Stock Issues ] Email Not Sent"),
-    ("AC2-STOCK", "ERROR", "restock_weekly_held:unreadable:list", "restock_weekly_held:unreadable:list",
+    ("AC2-STOCK", "ERROR", "restock_weekly_held:unreadable:levels", "restock_weekly_held:unreadable:levels",
      "[ Weekly Restock ] Email Not Sent"),
     ("AC2-SALES", "ERROR", "sales_monthly_held:tie_out", "sales_monthly_held:tie_out", "[ Monthly Sales ] Email Not Sent"),
     ("SIMBA-INV", "WARN", "needs_review_abc", "needs_review", "[ SIMBA Bills ] A Bill Needs a Check"),
@@ -269,7 +269,8 @@ NOTICES = [
      "[ Monthly Sales ] All Channels Dec 2026: S$12,341 Net Sales, +8.1%"),
     ("STOCK_ISSUES_MONTHLY", "Dec 2026: 123 units in 45 documents",
      "[ Monthly Stock Issues ] Dec 2026: 123 Units in 45 Documents"),
-    ("RESTOCK_WEEKLY", "28 Dec 2026: 45 to order now, 18 soon", "[ Weekly Restock ] 28 Dec 2026: 45 to Order Now, 18 Soon"),
+    ("RESTOCK_WEEKLY", "28 Dec 2026: 63 low, 45 with nothing on order",
+     "[ Weekly Restock ] 28 Dec 2026: 63 Low, 45 with Nothing on Order"),
     ("RESTOCK_WEEKLY", "28 Dec 2026: nothing is low", "[ Weekly Restock ] 28 Dec 2026: Nothing Is Low"),
 ]
 

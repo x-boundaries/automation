@@ -6,8 +6,8 @@ nights of tests/test_stock_issues_monthly.py), and each accepted event is passed
 mapping, to the real validators of XB Accounts Notice Email and XB Ops Alert Email. The graph is the one of the sales
 reports' send workflow, so its shape is checked against that file. Every value here is fake.
 
-The same workflow takes the weekly restock event (`xb.restock_weekly.v1`). Its weekly check is built after it, so the
-events here start from the two written down in docs/accounts_notice_email.md: the check must send exactly that shape.
+The same workflow takes the weekly restock event (`xb.restock_weekly.v1`). The restock job that posts it is built after
+it, so the events here start from the two written down in docs/accounts_notice_email.md: the job must send that shape.
 """
 
 import copy
@@ -38,9 +38,9 @@ PLACEHOLDERS[WEBHOOK] = "REPLACE_WITH_STOCK_ISSUES_WEBHOOK_PATH"
 SENDER_LIVE = dict(sales.SENDER_TEST, test_mode=False, live_kinds=si.KIND)
 RESTOCK_KIND, RESTOCK_SCHEMA = "RESTOCK_WEEKLY", "xb.restock_weekly.v1"
 RESTOCK_CODES = ("files_missing", "stale_data", "unreadable", "tie_out", "report_invalid")
-RESTOCK_PARTS = ("manifest", "sales", "stock_state", "purchasing", "close", "index", "list", "state", "report")
+RESTOCK_PARTS = ("stock", "orders", "levels", "state", "report")
 RESTOCK_LIVE = dict(sales.SENDER_TEST, test_mode=False, live_kinds=RESTOCK_KIND)
-MONDAY_MS = int(datetime(2026, 12, 28, 0, 5, tzinfo=timezone.utc).timestamp() * 1000)  # Mon 28 Dec 2026, 08:05 SGT
+MONDAY_MS = int(datetime(2026, 12, 28, 0, 15, tzinfo=timezone.utc).timestamp() * 1000)  # Mon 28 Dec 2026, 08:15 SGT
 NOW_MS = int(datetime(2027, 1, 1, 1, 0, tzinfo=timezone.utc).timestamp() * 1000)  # 1 Jan 2027, 09:00 SGT
 
 
@@ -328,15 +328,15 @@ class CodeTests(NodeRuns, tsi.StockFolder):
 
 
 def documented(outcome):
-    """The example event of docs/accounts_notice_email.md ("What the weekly check sends") with this outcome."""
-    section = sales.SENDER_RUNBOOK.read_text(encoding="utf-8").split("#### What the weekly check sends\n")[1].split("\n### ")[0]
+    """The example event of docs/accounts_notice_email.md ("What the restock job sends") with this outcome."""
+    section = sales.SENDER_RUNBOOK.read_text(encoding="utf-8").split("#### What the restock job sends\n")[1].split("\n### ")[0]
     events = {e["outcome"]: e for e in map(json.loads, re.findall(r"```json\n(.*?)```", section, re.DOTALL))}
     return events[outcome]
 
 
 @unittest.skipUnless(shutil.which("node"), "a Node runtime is required to execute the committed Code nodes")
 class RestockTests(NodeRuns, unittest.TestCase):
-    """The weekly restock event: made-up items, sizes and quantities only."""
+    """The weekly restock event: made-up items, places, sizes and quantities only."""
 
     def check(self, *bodies, now_ms=MONDAY_MS, **more):
         return super().check(*bodies, now_ms=now_ms, **more)
@@ -344,7 +344,7 @@ class RestockTests(NodeRuns, unittest.TestCase):
     def setUp(self):
         self.good, self.held = documented("send"), documented("held")
 
-    def with_report(self, short="28 Dec 2026: 45 to order now, 18 soon", **over):
+    def with_report(self, short="28 Dec 2026: 63 low, 45 with nothing on order", **over):
         event = copy.deepcopy(self.good)
         event["notices"][0]["short"] = short
         event["notices"][0]["report"].update(over)
@@ -361,14 +361,15 @@ class RestockTests(NodeRuns, unittest.TestCase):
                          (True, "ACCOUNTS-TEST", sales.TEST_INBOX, "", sales.TEST_INBOX))
         self.assertEqual(r["raw"]["render_code"], "")
         message = sales.decode_raw(r["raw"]["raw"])
-        self.assertEqual(message["Subject"], "[ Weekly Restock Test ] 28 Dec 2026: 2 to Order Now, 1 Soon")
+        self.assertEqual(message["Subject"], "[ Weekly Restock Test ] 28 Dec 2026: 3 Low, 2 with Nothing on Order")
         text, html = (part.get_content().replace("\r\n", "\n") for part in message.iter_parts())
         self.assertTrue(text.startswith("TEST: would go to BUYING_LEAD\n"), text[:80])
         self.assertIn("X-BOUNDARIES - STOCK", html)
         # The text part keeps the table: the item with its New tag, its figures, then its low sizes.
-        self.assertIn("ORDER NOW\nThese run out before a new order can arrive.\nItem | Stock + order | Weeks left | Short by\n"
-                      "- Example Trail Jacket, Black [New] | 14 | 3 | 21\n    S: 0 of 9, M: 5 of 17\n", text)
-        for word in ("Order soon", "Please fix in the list", "row 12"):
+        self.assertIn("LOW, NOTHING ON ORDER\nStock is at or below the reorder level.\nItem | Stock | Level | On order\n"
+                      "- Example Trail Jacket, Black [New] | 5 | 26 | 0\n    S: 0 of 9, M: 5 of 17\n", text)
+        self.assertIn("Place | Sold out | Refill | Order\n- Example shop and website | 2 | 1 | 1\n", text)
+        for word in ("Low, already on order", "By place", "Please fix in the stock master sheet", "Row 12"):
             self.assertIn(word.upper(), text.upper())
             self.assertIn(word, html)
 
@@ -379,44 +380,73 @@ class RestockTests(NodeRuns, unittest.TestCase):
                          ("ACCOUNTS", "buying-lead@example.com", "", "owner@example.com"))
         message = sales.decode_raw(r["raw"]["raw"])
         self.assertEqual((message["Subject"], message["To"], message["Cc"], message["Bcc"]),
-                         ("[ Weekly Restock ] 28 Dec 2026: 2 to Order Now, 1 Soon", "buying-lead@example.com", None, None))
+                         ("[ Weekly Restock ] 28 Dec 2026: 3 Low, 2 with Nothing on Order", "buying-lead@example.com", None, None))
         self.assertNotIn("TEST", message.as_string())
         # The monthly stock issue kind being live does not switch this one on.
         (r,) = self.check(self.good, settings=SENDER_LIVE)
         self.assertEqual((r["accepted"]["system"], r["accepted"]["to"]), ("ACCOUNTS-TEST", sales.TEST_INBOX))
 
-    def test_a_week_with_nothing_low_still_sends_an_email(self):
+    def test_the_documented_example_adds_up(self):
+        """The example is what the restock job is built from, so its own figures must follow the documented rules."""
+        report = self.good["notices"][0]["report"]
+        tables = {s["heading"]: s for s in report["sections"] if s["kind"] == "table"}
+        self.assertEqual(list(tables), ["Low, nothing on order", "Low, already on order", "By place"])
+        items = {name: tables[name]["rows"] for name in list(tables)[:2]}
+        for name, rows in items.items():
+            self.assertEqual([c["label"] for c in tables[name]["columns"]], ["Item", "Stock", "Level", "On order"])
+            for row in rows:
+                stock, level, on_order = map(int, row["cells"][1:])
+                self.assertLessEqual(stock, level)
+                self.assertEqual(on_order > 0, name == "Low, already on order")
+                sizes = re.findall(r"(\d+) of (\d+)", row.get("sub", ""))
+                if sizes:
+                    self.assertEqual((stock, level), tuple(sum(map(int, column)) for column in zip(*sizes)))
+        self.assertEqual([c["label"] for c in tables["By place"]["columns"]], ["Place", "Sold out", "Refill", "Order"])
+        for row in tables["By place"]["rows"]:
+            sold_out, refill, order = map(int, row["cells"][1:])
+            self.assertEqual(sold_out, refill + order)
+        low, bare = (len(items["Low, nothing on order"]) + len(items["Low, already on order"]), len(items["Low, nothing on order"]))
+        self.assertEqual(report["title"], "28 Dec 2026: %d low, %d with nothing on order" % (low, bare))
+        self.assertEqual(self.good["notices"][0]["short"], report["title"])
+
+    def test_a_week_with_nothing_low_still_sends_an_email_with_the_places(self):
+        # A size with nothing left anywhere is always low, so no place has one to order.
+        places = [dict(s, rows=[{"cells": ["Example shop and website", "2", "2", "0"]}, {"cells": ["Example marketplaces", "1", "1", "0"]},
+                                {"cells": ["Example wholesale", "0", "0", "0"]}])
+                  for s in self.good["notices"][0]["report"]["sections"] if s["heading"] == "By place"]
         event = self.with_report(short="28 Dec 2026: nothing is low", title="28 Dec 2026: nothing is low", status="OK",
-                                 headline="All 12 items on the list are at or above their level.", sections=[
-                                     {"heading": "", "kind": "bullets", "columns": [],
-                                      "rows": [{"cells": ["No item needs an order this week."]}]}])
-        del event["notices"][0]["report"]["next"]
+                                 headline="None of the 12 items on the list is low.", sections=places,
+                                 next="Move stock to a place that can be refilled.")
         (r,) = self.check(event, render=True)
         self.assertEqual(r["raw"]["render_code"], "")
-        self.assertEqual(sales.decode_raw(r["raw"]["raw"])["Subject"], "[ Weekly Restock Test ] 28 Dec 2026: Nothing Is Low")
+        message = sales.decode_raw(r["raw"]["raw"])
+        self.assertEqual(message["Subject"], "[ Weekly Restock Test ] 28 Dec 2026: Nothing Is Low")
+        self.assertIn("Example shop and website", [part.get_content() for part in message.iter_parts()][1])
 
     def test_the_longest_email_the_contract_allows_still_has_its_tables(self):
-        """80 item rows, every text at its documented limit and full of characters that grow when escaped."""
-        columns = self.good["notices"][0]["report"]["sections"][0]["columns"]
-        row = {"cells": [("Example 'A' & 'B' jacket " * 3)[:60], "12,345", "12.5", "12,345"], "tag": "New",
+        """60 item rows, every text at its documented limit and full of characters that grow when escaped."""
+        columns, places = (self.good["notices"][0]["report"]["sections"][n]["columns"] for n in (0, 2))
+        row = {"cells": [("Example 'A' & 'B' jacket " * 3)[:60], "12,345", "12,345", "12,345"], "tag": "New",
                "sub": ("XXL: 1,234 of 5,678, " * 6)[:120]}
-        sections = [{"heading": "Order now, %d of 4" % n, "kind": "table", "columns": columns, "rows": [row] * size}
+        sections = [{"heading": "Low, nothing on order, %d of 3" % n, "kind": "table", "columns": columns, "rows": [row] * size}
                     for n, size in enumerate((25, 25, 1), 1)]
-        sections += [{"heading": "Order soon, %d of 2" % n, "kind": "table", "columns": columns, "rows": [row] * size}
-                     for n, size in enumerate((25, 4), 1)]
-        sections.append({"heading": "Please fix in the list", "kind": "bullets", "columns": [],
-                         "rows": [{"cells": [("Row 123: 'weeks' is not a number & " * 4)[:120]]}] * 10})
+        sections += [{"heading": "Low, already on order", "kind": "table", "columns": columns, "rows": [row] * 9},
+                     {"heading": "By place", "kind": "table", "intro": "i" * 200, "columns": places,
+                      "rows": [{"cells": [("Example 'shop' & website " * 3)[:60], "12,345", "12,345", "12,345"]}] * 3},
+                     {"heading": "Please fix in the stock master sheet", "kind": "bullets", "columns": [],
+                      "rows": [{"cells": [("Row 123: the 'level' is not a number & " * 4)[:120]]}] * 10}]
+        self.assertEqual(sum(len(s["rows"]) for s in sections[:4]), 60)
         (r,) = self.check(self.with_report(sections=sections, status="WARN", notes=["n" * 200] * 2, next="x" * 200),
                           settings=RESTOCK_LIVE, render=True)
         self.assertIs(r["accepted"]["valid"], True, r["accepted"])
         self.assertEqual(r["raw"]["render_code"], "", "over the sender's size limit the tables are lost")
 
     def test_every_held_week_becomes_one_operations_alert_in_plain_words(self):
-        why = {"files_missing": "a file it needs is not in the shared drive folder", "stale_data": "too old",
-               "unreadable": "damaged", "tie_out": "do not match", "report_invalid": "did not pass the email check"}
-        files = {"manifest": "the stock file manifest", "sales": "the daily sales file", "list": "the Restock list workbook",
-                 "stock_state": "the days in stock file", "purchasing": "the open orders file",
-                 "close": "last night's closing stock", "index": "the item list from AutoCount", "report": "the built report"}
+        why = {"files_missing": "something it needs could not be found or opened", "stale_data": "too old",
+               "unreadable": "something it needs is damaged, empty or not in the expected form", "tie_out": "do not match",
+               "report_invalid": "did not pass the email check"}
+        files = {"stock": "the hourly stock files", "orders": "the open orders file",
+                 "levels": "the Reorder Level column in the stock master sheet", "report": "the built report"}
         cases = [(code, part) for code in RESTOCK_CODES for part in RESTOCK_PARTS]
         events = [dict(self.held, hold_code=code, held_part=part) for code, part in cases]
         for (code, part), r in zip(cases, self.check(*events)):
@@ -433,8 +463,8 @@ class RestockTests(NodeRuns, unittest.TestCase):
                                     lines[0])
                     self.assertIn(why[code], lines[0])
                     self.assertIn("(%s)" % files[part], lines[0])
-                self.assertIn('Next: see docs/restock_weekly.md, "A held week".', lines)
-                self.assertIn("The task tries every hour up to 12:00 on Monday. After that, run it by hand by 3 Jan 2027, or "
+                self.assertIn('Next: see docs/restock_list.md, "A held week".', lines)
+                self.assertIn("The task tries every hour up to 12:15 on Monday. After that, run it by hand by 3 Jan 2027, or "
                               "the list waits for the next Monday.", lines)
                 self.assertEqual(lines[-1], "Code: %s | Part: %s | Run: %s" % (code, part, self.held["run_id"]))
                 self.assertNotIn("stock issue", "\n".join(lines))
@@ -466,8 +496,9 @@ class RestockTests(NodeRuns, unittest.TestCase):
                            send(week="2026-12-28\n"), send(week=None), send(week=20261228)],
             "STOCK_STALE": [send(week="2026-12-21"), send(week="2027-01-04"), send(week="2025-12-29")],
             "STOCK_OUTCOME": [send(outcome="sent")],
-            "STOCK_HOLD": [send(hold_code="tie_out"), send(held_part="list"), dict(held, hold_code="disk_full"),
+            "STOCK_HOLD": [send(hold_code="tie_out"), send(held_part="levels"), dict(held, hold_code="disk_full"),
                            dict(held, hold_code="constructor"), dict(held, held_part="month_file"),
+                           dict(held, held_part="list"), dict(held, held_part="purchasing"),
                            dict(held, held_part="constructor"), dict(held, held_part=None)],
             "STOCK_NOTICES": [send(notices=[]), send(notices=good["notices"] * 2), dict(held, notices=good["notices"])],
             "STOCK_NOTICE_KEYS": [notice(to="spy@example.com")],
@@ -482,6 +513,15 @@ class RestockTests(NodeRuns, unittest.TestCase):
             with self.subTest(reason=reason, body=str(body)[:120]):
                 self.assertEqual(r["out"], [{"json": {"valid": False, "reason": reason}}])
                 self.assertIsNone(r["call"])
+
+    def test_no_weeks_of_sales_or_order_quantities_are_left(self):
+        """The owner chose one reorder level (#292): these words belong to the rule it replaced."""
+        gone = re.compile(r"order now|order soon|weeks? left|short by|to order now|weeks of sales|weeks to cover|quiet until|"
+                          r"restock list workbook|core items?|evergreen|before a new order can arrive|restock_weekly\.(py|md)", re.I)
+        paths = [sales.SENDER_RUNBOOK, ROOT / "docs" / "email_subjects.md", ROOT / "n8n-workflows" / "README.md",
+                 ROOT / "n8n-workflows" / "accounts_notice_email.workflow.json", WORKFLOW]
+        for path in paths:
+            self.assertEqual([m.group(0) for m in gone.finditer(path.read_text(encoding="utf-8"))], [], path.name)
 
     def test_a_send_problem_is_logged_under_the_restock_key(self):
         (r,) = self.run_cases([{"judge": True, "now_ms": MONDAY_MS, "answer": {"outcome": "rejected", "reason": "NOTICE_KIND"},
