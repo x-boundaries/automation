@@ -755,6 +755,15 @@ class FindTests(Case):
         world.file("INV 70001 corrected.pdf", form())
         self.assertEqual([("CHECK", "70001")], [(r["status"], r["invoice_no"]) for r in self.hour(world)])
 
+    def test_a_readable_bill_never_becomes_file_gone(self) -> None:
+        # Someone emptied its number, and its file is deleted. It is still a bill to pay, and its reading knows the number.
+        world = World(ac=books([PO], [GR]))
+        old = world.file("INV 70001.pdf", form())
+        self.hour(world)
+        world.fill(invoice_no="")
+        world.gone(old["id"])
+        self.assertEqual([("CHECK", "70001")], [(r["status"], r["invoice_no"]) for r in self.hour(world)])
+
     def test_an_unreadable_file_replaced_by_another_unreadable_one(self) -> None:
         world = World(ac=books([PO], [GR]))
         locked = world.file("scan.pdf", unread())
@@ -1433,6 +1442,12 @@ class MatchTests(Case):
                 self.assertEqual(("CHECK", "GR-000001, GR-000002"), self.status(form(), ac, fill={"use_receipts": typed})[::2])
         self.assertIn("No goods receipt GR 000077 of this supplier", self.status(form(), ac, fill={"use_receipts": "GR 000001 GR 000077"})[1])
 
+    def test_receipt_numbers_typed_on_two_lines(self) -> None:
+        # Numbers with blanks of their own: each line is one number.
+        two = [ac_doc(str(i), "GR 2026 00%d" % i, [ac_line("%d1" % i, qty=5)]) for i in (2, 3)]
+        row = self.compared(form(), books([], two), fill={"use_receipts": "GR 2026 002\nGR 2026 003"}).row()
+        self.assertEqual("GR 2026 002, GR 2026 003", row["receipts"])
+
     def test_typed_receipts_need_no_number_on_the_bill(self) -> None:
         loose = books([PO], [{**GR, "supplier_reference": ""}])
         self.assertEqual("", self.compared(form(), loose, fill={"use_receipts": "GR-000001"}).row()["differences"])
@@ -1831,6 +1846,15 @@ class SharedReceiptTests(Case):
                 world.books(books([PO], [big], [self.keyed(1, 6), *invoices]))
                 self.quiet(world.run("check"))
                 self.assertEqual(status, world.row()["status"])
+
+    def test_its_own_invoice_is_not_one_of_the_ten(self) -> None:
+        # Ticked first, then ten others and at last the bill itself are keyed, all within the hour.
+        big = {**self.SHARED, "lines": [ac_line("21", qty=20, sources=[("PO", "1", "11", 10)])]}
+        world = self.parts(6, ac=books([PO], [big]))
+        seen = world.approve()
+        world.books(books([PO], [big], [*[{**self.keyed(i + 2, 1), "key": str(i + 10), "number": "PI-0001%02d" % i} for i in range(10)], {**self.keyed(1, 6), "key": "99"}]))
+        self.quiet(world.run("check"))
+        self.assertEqual(("IN AUTOCOUNT", seen), (world.row()["status"], world.row()["check_id"]))
 
     def test_units_that_a_later_invoice_took_from_an_approved_bill(self) -> None:
         # Keyed at the right total, but only 6 of the 10 units come from the receipt. Another invoice then takes the 4.
