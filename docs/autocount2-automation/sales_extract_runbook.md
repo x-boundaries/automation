@@ -58,7 +58,7 @@ AutoCount works out the cost of old documents again when stock entries before th
 
 ### Goods from overseas suppliers
 
-AutoCount takes some receipts from overseas suppliers into stock below the supplier's price. It keeps one moving average per item and stock location, so the cost of every later sale reads a little too low. AutoCount is not changed. The reports add the missing part (#520 row 66; built, live at the next sales repin).
+AutoCount takes some receipts from overseas suppliers into stock below the supplier's price. It keeps one moving average per item and stock location, so the cost of every later sale reads a little too low. AutoCount is not changed. The reports add the missing part (built, live at the next sales repin).
 
 **How it works, every night** ([`scripts/overseas_cost.py`](../../scripts/overseas_cost.py)):
 
