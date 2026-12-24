@@ -59,7 +59,7 @@ The sheet has its own rule for these cells, but a pasted value or a new row can 
 | the item code is not an active item in AutoCount | Check the code against AutoCount, also its leading zeros |
 | a consignment item is not watched | Remove the level |
 | another row has a different level for this item | Keep one row for the item, or make the levels the same. That level is not used until then |
-| the column had levels last week and has none now | Undo the change in the sheet's version history. If it was on purpose, do nothing: it is said on one Monday only |
+| the column had levels last week and has none now | Undo the change in the sheet's version history. If it was on purpose, do nothing: it stops after a Monday or two |
 
 ## The checks (all or nothing)
 
@@ -73,7 +73,7 @@ The list is written only when all of these hold. Otherwise the last good list st
 
 ### The email checks itself
 
-Before the job posts the email, it reads its own text back and counts again. An email that breaks a rule is held as `report_invalid` and never sent. The task's log then has one of these as `reason`:
+Before the job posts the email, it reads its own text back and counts again. An email that breaks a rule is held as `report_invalid` and never sent. `check` then prints one of these as `reason`:
 
 | Reason | The rule that was broken |
 | --- | --- |
@@ -111,9 +111,9 @@ The alert is `[ Weekly Restock ] Email Not Sent`. Its last line reads `Code: <ho
 | `unreadable` | `stock`, `orders` | A half-synced file, a file in a new form, or a place code that AutoCount does not have (`place_code_unknown`) | Wait for the next hour. If it repeats, check the place codes in the settings, then report it with the run id |
 | `unreadable` | `state` | The task cannot read its own note of what it already sent (`restock_list_state.json` in the record folder). It sends no email, so nothing goes twice. The list is still written | Look at the file. Move it aside only if this week's email has not arrived |
 | `tie_out` | `stock`, `orders` | A file does not match its manifest, or the two files are from different runs: usually a sync caught half-way | Wait for the next hour. If it repeats, report it with the run id |
-| `report_invalid` | `report` | The built email broke one of its own rules: a bug | Report it with the run id and the `reason` in the task's log |
+| `report_invalid` | `report` | The built email broke one of its own rules: a bug | Report it with the run id and the `reason` |
 
-The `reason` is in the line that `check` prints.
+The reasons in brackets are not in the alert: run `check` by hand to see them. Windows keeps nothing of what the task itself prints.
 
 ## Settings
 

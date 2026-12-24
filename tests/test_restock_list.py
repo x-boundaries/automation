@@ -10,6 +10,7 @@ import contextlib
 import copy
 import gzip
 import hashlib
+import http.server
 import io
 import itertools
 import json
@@ -19,6 +20,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 import unittest.mock
 from datetime import datetime, timedelta
@@ -655,17 +657,79 @@ class HoldTests(RestockFolder):
                 self.assertHeld("unreadable", "levels")
         self.fetcher = original
         # The job asks for exactly its own five columns, with the secret in the header and nowhere else.
-        self.job(self.at).run()
+        self.assertEqual(self.job(self.at).run()[0], 0)
         sent = self.requests[-1]
         self.assertEqual(sent["body"], {"schema": rl.REQUEST_SCHEMA, "run_id": sent["body"]["run_id"],
                                         "item_header": "ItemCode", "level_headers": [HEADERS[k] for k in WATCHED]})
         self.assertEqual((sent["headers"]["X-Fake-Auth"], sent["timeout"]), ("FAKE-SECRET-xb-fake-levels", 60))
+
+    def test_a_secret_that_cannot_be_read(self):
+        def no_secret(target):
+            raise RuntimeError("FAKE-SECRET not found")
+        job = self.job(self.at)
+        job.cred_reader = no_secret
+        summary = job.run()[1]
+        self.assertEqual((summary["held_part"], summary["reason"], self.requests[1:]), ("levels", "secret_unavailable", []))
+        self.assertNotIn("FAKE-SECRET", json.dumps(summary))
 
     def test_no_level_anywhere_is_a_fault_not_an_empty_list(self):
         for rows in ([], [[2, "FAKE-MUG", "", None, "  ", None]], [[2, "FAKE-MUG", "x", None, None, None]],
                      [[2, "FAKE-NONE", 5, None, None, None]]):
             self.rows = rows
             self.assertHeld("unreadable", "levels", "no_levels")
+
+
+class FetchTests(RestockFolder):
+    """The job's own request, over a real socket on this PC."""
+
+    def setUp(self):
+        super().setUp()
+        self.replies, self.seen = [], []
+        test = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                test.seen.append((self.path, self.headers["X-Fake-Auth"], body))
+                self.wfile.write(test.replies.pop(0))
+                self.close_connection = True
+
+            def do_GET(self):
+                test.seen.append((self.path, "a redirect was followed", b""))
+
+            def log_message(self, *args):
+                pass
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        thread.start()
+        self.addCleanup(lambda: (server.shutdown(), server.server_close(), thread.join(5)))
+        self.url = "http://127.0.0.1:%d/webhook/levels-test-0001" % server.server_port
+
+    def fetch(self, reply):
+        self.replies.append(reply)
+        return rl.fetch(self.url, {"X-Fake-Auth": "FAKE", "Content-Type": "application/json"}, b"{}", 5)
+
+    def test_an_answer_and_a_refusal_come_back_with_their_body(self):
+        self.assertEqual(self.fetch(b'HTTP/1.0 200 OK\r\n\r\n{"ok":true}'), (200, b'{"ok":true}'))
+        self.assertEqual(self.fetch(b'HTTP/1.0 422 No\r\n\r\n{"ok":false}'), (422, b'{"ok":false}'))
+        self.assertEqual(self.seen, [("/webhook/levels-test-0001", "FAKE", b"{}")] * 2)
+
+    def test_a_redirect_is_never_followed_with_the_secret(self):
+        reply = b"HTTP/1.0 302 Found\r\nLocation: /elsewhere\r\n\r\n"
+        self.assertEqual(self.fetch(reply)[0], 302)
+        self.assertEqual(len(self.seen), 1)
+
+    def test_an_endless_or_broken_answer_is_no_answer(self):
+        with unittest.mock.patch.object(rl, "MAX_ANSWER_BYTES", 10), self.assertRaises(OSError):
+            self.fetch(b"HTTP/1.0 200 OK\r\n\r\n" + b"x" * 11)
+        for reply, code in ((b"", "files_missing"), (b"not http at all\r\n\r\n", "files_missing"),
+                            (b'HTTP/1.0 200 OK\r\nContent-Length: 50\r\n\r\n{"ok":tr', "unreadable")):
+            with self.subTest(reply=reply):
+                self.replies.append(reply)
+                settings = rl.parse_settings(self.raw_settings(levels={"webhook_url": self.url, "timeout_seconds": 10}))
+                with self.assertRaises(rl.Hold) as held:
+                    rl.read_levels(settings, "rw-x", MONDAY, cred_reader=lambda t: "FAKE")
+                self.assertEqual((held.exception.code, held.exception.channel), (code, "levels"))
 
 
 class ColumnEmptiedTests(RestockFolder):
@@ -772,8 +836,10 @@ class EmailTests(RestockFolder):
 
     def test_twenty_rows_are_shown_whole_and_the_twenty_first_makes_the_list_cut(self):
         self.many(20, total=4)
-        _, notice = self.built()
+        payload, notice = self.built()
         self.assertEqual((len(self.cells(notice, "Order, nothing on order yet")), notice["report"]["status"]), (20, "TO DO"))
+        self.assertNotIn("more on the restock page", json.dumps(notice))
+        self.assertEqual(rl.notice_fault(notice, payload), "")
         self.item("FAKE-LAST", name="Example Last Item", units=dict(main=0))
         self.level("FAKE-LAST", total=5)
         payload, notice = self.built()

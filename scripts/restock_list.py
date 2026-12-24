@@ -33,6 +33,7 @@ Docs: docs/restock_list.md
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -131,7 +132,7 @@ EmailRow = namedtuple("EmailRow", "label sub_start sizes stock level more new")
 
 
 class Hold(sw.Hold):
-    """A held run: hold code, part, and for the task's own log one more closed reason."""
+    """A held run: hold code, part, and for the printed line one more closed reason."""
 
     def __init__(self, code, part, reason=None):
         super().__init__(code, part)
@@ -255,7 +256,7 @@ def read_levels(settings, run_id, now, *, fetcher=fetch, cred_reader=sw.read_cre
     sent = {"Content-Type": "application/json", "User-Agent": USER_AGENT, hook["auth_header_name"]: secret}
     try:
         status, data = fetcher(hook["webhook_url"], sent, json.dumps(request).encode("ascii"), hook["timeout_seconds"])
-    except OSError:
+    except (OSError, http.client.HTTPException):  # no answer, or one that breaks off
         raise Hold(sw.HOLD_FILES_MISSING, part) from None
     try:
         answer = json.loads(data.decode("utf-8"))
@@ -952,7 +953,7 @@ class RestockRun:
         return notice
 
     def summary(self, outcome, hold=None, payload=None, **more):
-        """Codes and counts only: this line is the task's own log."""
+        """The line a run prints: codes and counts only."""
         counts = payload["counts"] if payload else {}
         return dict({"outcome": outcome, "week": self.monday.isoformat(), "hold_code": hold.code if hold else None,
                      "held_part": hold.channel if hold else None, "reason": getattr(hold, "reason", None)},
