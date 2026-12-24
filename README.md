@@ -4,7 +4,9 @@ This page lists the automations that are running today, what is built but waitin
 
 **Keep this page current: every PR that ships or changes a live automation updates it.**
 
-No runtime below uses an AI model. Every live change (installing, importing, switching on, scheduling) needs the owner's OK for that step, as each runbook says.
+**AI models:** no job on this page that runs by itself today uses one (the **Ask Claude** box on the dashboards answers only when a person asks). One job that is built and still **off** does: the [bill reader](docs/ap_bills_read_invoice.md) (`AP Bills - Read Invoice`) sends supplier invoices that are PDFs or scans to an AI service (Anthropic). Excel invoices are read without AI. It was never imported into our n8n; the PR that switches it on changes this line.
+
+Every live change (installing, importing, switching on, scheduling) needs the owner's OK for that step, as each runbook says.
 
 Each task on the AC2 server runs its code from its own **pinned clone** (`C:\XB\golive\automation-<purpose>-<sha7>`), updated only by an approved step; the installers refuse any other folder. See [pinned clones runbook](docs/autocount2-automation/vm_pinned_clones_runbook.md). The hourly stock export and AR/AP aging moved onto their own pinned clones on 1 Dec 2026 (`automation-stock-d92bfce` and `automation-arap-534d9a0`), so a merge to `main` no longer reaches them; each new commit needs its own re-point step. Their settings files stay where they were (stock: `C:\XB\automation\config`; AR/AP: `C:\XB\automation-arap\config`), named by absolute path in each task's `--config`.
 
