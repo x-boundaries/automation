@@ -25,7 +25,9 @@
 })(typeof self !== "undefined" ? self : this, function (HM, TS, BT, XC) {
   "use strict";
   var LEVELS = [["style", "Style"], ["colour", "Colour"], ["size", "Size"], ["item", "Item"]], MAX_ROWS = 100;
-  function fail(code) { var e = new Error(code); e.code = code; return e; }
+  function fail(code, detail) { var e = new Error(code + (detail ? ": " + detail : "")); e.code = code; return e; }
+  // A real day as YYYY-MM-DD: 2026-02-31 is not one.
+  function isDay(v) { return /^\d{4}-\d\d-\d\d$/.test(v) && !isNaN(Date.parse(v + "T00:00:00Z")) && TS.dayIso(TS.dayNum(v)) === v; }
   function same(a, b) { return String(a || "").toUpperCase() === String(b || "").toUpperCase(); }
   function units(v) { return v == null ? "n/a" : nf(v); }
   function nf(v) { return Math.round(v).toLocaleString("en-SG"); }
@@ -83,11 +85,13 @@
   /* period(list, value) -> the picked one, own dates ("d|from|to") included; the first when the value is not known. */
   function period(list, value) {
     var hit = list.filter(function (x) { return x.value === value; })[0], own = /^d\|(\d{4}-\d\d-\d\d)\|(\d{4}-\d\d-\d\d)$/.exec(value || "");
-    return hit || (own && own[1] <= own[2] ? { value: value, label: "Own dates", a: own[1], b: own[2], note: daysWords(own[1], own[2]) } : list[0]);
+    return hit || (own && isDay(own[1]) && isDay(own[2]) && own[1] <= own[2] ? { value: value, label: "Own dates", a: own[1], b: own[2], note: daysWords(own[1], own[2]) } : list[0]);
   }
   /* speedDates(d, from, to) -> { from, to: the days counted, held: is any of them in the data, note: the plain line when
-   * the picked dates start before the data or end after it, else "" }. Empty dates mean no limit. */
+   * the picked dates start before the data or end after it, else "" }. Empty dates mean no limit; a date that is no day, or an end before the start, is refused. */
   function speedDates(d, from, to) {
+    [from, to].forEach(function (v) { if (v && !isDay(String(v))) throw fail("date", "from and to must be real days written YYYY-MM-DD"); });
+    if (from && to && from > to) throw fail("period", "the end is before the start; ask for the dates again");
     var held = speedDays(d), a = from || held.from, b = to || held.to, early = a < held.from, late = b > held.to, lo = early ? held.from : a, hi = late ? held.to : b, any = lo <= hi;
     var file = early && late ? "Sales and stock data run from " + daysWords(held.from, held.to) : early ? "Sales and stock data start on " + dayWords(held.from) : "Sales and stock data end on " + dayWords(held.to);
     return { from: lo, to: hi, held: any, note: !any ? "You picked " + daysWords(a, b) + ". Sales and stock data run from " + daysWords(held.from, held.to) + ", so there is nothing to show for these dates."

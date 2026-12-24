@@ -19,10 +19,10 @@ sys.path.insert(0, str(ROOT / "tests"))
 import test_sales_margin_desk_buying_tools as l3  # noqa: E402
 
 DRIVER = r"""
-const V = require(process.argv[1]), B = require(process.argv[2]);
+const V = require(process.argv[1]), B = require(process.argv[2]), N = require(process.argv[1].replace('hub_buying', 'hub_notes'));
 const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const ui = { esc, cls: (v) => (v < 0 ? ' neg' : ''), pct: (v, n) => (v * 100).toFixed(n) + '%', tbar: (t, r) => '<h3>' + t + '</h3>' + r, segHtml: () => '<seg>', moreBtn: () => '', moreCls: () => '',
-  allBtn: (id) => '<button data-showall="' + id + '">', howBox: (l) => '<details>' + [].concat(l).join(' ') + '</details>', notesList: (l) => '<ul>' + (l || []).map((x) => '<li>' + esc(x) + '</li>').join('') + '</ul>',
+  allBtn: (id) => '<button data-showall="' + id + '">', howBox: (l) => N.box([].concat(l)), notesList: (l) => '<ul>' + (l || []).map((x) => '<li>' + esc(x) + '</li>').join('') + '</ul>',
   flagWords: (l) => l, head: (t, s) => '<h2>' + esc(t) + '</h2><p>' + esc(s) + '</p>', adjustText: () => '', rowName: (r) => r.key };
 let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => {
   const job = JSON.parse(s), raw = job.raw, model = B.parseItemDays(raw.item_days);
@@ -58,8 +58,8 @@ class BuyingViews(unittest.TestCase):
         cls.held = cls.run_(dict(fn="periods"))[0]["held"]
 
     @classmethod
-    def run_(cls, *calls):
-        p = subprocess.run(["node", "-e", DRIVER, str(ROOT / "dashboards" / "hub" / "hub_buying.js"), str(l3.MODULE)], input=json.dumps({"raw": cls.raw, "calls": calls}),
+    def run_(cls, *calls, raw=None):
+        p = subprocess.run(["node", "-e", DRIVER, str(ROOT / "dashboards" / "hub" / "hub_buying.js"), str(l3.MODULE)], input=json.dumps({"raw": raw or cls.raw, "calls": calls}),
                            capture_output=True, text=True, encoding="utf-8", timeout=120)
         if p.returncode:
             raise AssertionError("node failed: " + p.stderr[-2000:])
@@ -76,6 +76,51 @@ class BuyingViews(unittest.TestCase):
             self.assertTrue(self.held["from"] <= p["a"] <= p["b"] <= self.held["to"], p)
         self.assertEqual(len({(p["a"], p["b"]) for p in out["speed"]}), len(out["speed"]))
         self.assertTrue([p for p in out["sizes"] if "season" in p], "Sizes and colours still has the old seasons")
+
+    def test_periods_stay_inside_the_data_and_count_their_days(self):
+        # Sales from 10 Aug to 18 Nov; the stock file starts on 20 Aug.
+        raw = json.loads(json.dumps(self.raw))
+        d = raw["item_days"]
+        at = {k: (date.fromisoformat(k) - date.fromisoformat(d["data_from"])).days for k in ("2026-08-10", "2026-11-18")}
+        day = d["row_fields"].index("day")
+        d["rows"] = [[v - at["2026-08-10"] if i == day else v for i, v in enumerate(r)] for r in d["rows"] if at["2026-08-10"] <= r[day] <= at["2026-11-18"]]
+        d["data_from"], d["data_to"] = "2026-08-10", "2026-11-18"
+        out = self.run_(dict(fn="periods"), raw=raw)[0]
+        self.assertEqual(out["held"], {"from": "2026-08-10", "to": "2026-11-18"})
+        for name in ("sizes", "speed"):
+            got = {p["label"]: (p["a"], p["b"]) for p in out[name] if "season" not in p}
+            self.assertEqual((got["Last 30 days"], got["Last 90 days"]), (("2026-10-20", "2026-11-18"), ("2026-08-21", "2026-11-18")), name)
+            self.assertEqual((got["Aug 2026"], got["Nov 2026"], got["Oct 2026"]), (("2026-08-10", "2026-08-31"), ("2026-11-01", "2026-11-18"), ("2026-10-01", "2026-10-31")), name)
+            self.assertTrue(all("2026-08-10" <= a <= b <= "2026-11-18" for a, b in got.values()), name)
+        late = json.loads(json.dumps(raw))
+        late["state"]["day0"] = "2026-08-20"
+        held = self.run_(dict(fn="periods"), raw=late)[0]
+        self.assertEqual(held["held"], {"from": "2026-08-20", "to": "2026-11-18"}, "the first day both files hold")
+        self.assertEqual(min(p["a"] for p in held["speed"]), "2026-08-20")
+        self.assertEqual(min(p["a"] for p in held["sizes"] if "a" in p), "2026-08-10", "Sizes and colours needs no stock")
+
+    def test_wrong_dates_are_refused(self):
+        bad = [("2026-10-31", "2026-10-01"), ("2026-02-31", ""), ("", "2026-13-01"), ("last week", ""), ("2026-10-1", "2026-10-31"), ("2026-10-01T00:00:00", "")]
+        got = self.run_(*[dict(fn="dates", **{"from": a, "to": b}) for a, b in bad])
+        self.assertEqual(got, [{"error": "period"}] + [{"error": "date"}] * 5)
+        same = self.run_(dict(fn="dates", **{"from": self.held["to"], "to": self.held["to"]}))[0]
+        self.assertEqual((same["from"], same["held"], same["note"]), (self.held["to"], True, ""))
+
+    def test_names_from_autocount_stay_words(self):
+        bad = '<img src=x onerror=1>"&'
+        raw = json.loads(json.dumps(self.raw))
+        f = {k: i for i, k in enumerate(raw["index"]["item_fields"])}
+        for r in raw["index"]["items"]:
+            for k in ("brand", "category", "size", "colour", "style_code", "style_name", "description"):
+                if r[f[k]]:
+                    r[f[k]] = bad + r[f[k]]
+        picks = [{}, {"level": "item"}, {"level": "size"}, {"level": "colour"}, {"hist": "colour"}, {"channelLabel": bad}]
+        calls = [dict(fn=fn, s=s) for fn in ("speed", "sizes") for s in picks]
+        for call, h in zip(calls, self.run_(*calls, raw=raw)):
+            self.assertIsInstance(h, str, "%s: %s" % (call, h))
+            self.assertNotRegex(h, "(?i)<img", str(call))
+            if call["s"].get("level") != "item":       # that level shows item codes only
+                self.assertRegex(h, "(?i)&lt;img", str(call))
 
     def test_dates_that_start_before_the_data_say_so(self):
         early, late, both, inside, none = self.run_(
@@ -115,6 +160,7 @@ class BuyingViews(unittest.TestCase):
         a, b, c = self.run_(dict(fn="speed", s={"period": "all"}), dict(fn="speed", s={"period": "d|2026-10-01|2026-09-01"}), dict(fn="speed", s={"period": "x"}))
         self.assertEqual(a, b)
         self.assertEqual(a, c)
+        self.assertEqual(a, self.run_(dict(fn="speed", s={"period": "d|2026-02-31|2026-10-31"}))[0])
 
     def test_every_period_of_sizes_draws_and_its_grid_ties(self):
         periods = self.run_(dict(fn="periods"))[0]["sizes"]

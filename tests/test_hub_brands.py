@@ -21,9 +21,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tests"))
 HUB = ROOT / "dashboards" / "hub"
 DRIVER = r"""
-const [,, ...m] = process.argv; const HM = require(process.argv[1]), B = require(process.argv[2]);
+const [,, ...m] = process.argv; const HM = require(process.argv[1]), B = require(process.argv[2]), N = require(process.argv[2].replace('hub_brands', 'hub_notes'));
 const ui = { esc: (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])), tbar: (t, r) => '<h3>' + t + '</h3>' + r, moreBtn: (k) => '<button data-more="' + k + '">',
-  moreCls: () => '', allBtn: () => '<button data-showall>', cls: (v) => (v < 0 ? ' neg' : ''), arrow: (c) => (c == null ? 'no %' : (c * 100).toFixed(1) + '%'), howBox: (l) => '<details>' + l.join(' ') + '</details>', seg: () => '<seg>' };
+  moreCls: () => '', allBtn: () => '<button data-showall>', cls: (v) => (v < 0 ? ' neg' : ''), arrow: (c) => (c == null ? 'no %' : (c * 100).toFixed(1) + '%'), howBox: (l) => N.box([].concat(l)), seg: () => '<seg>' };
 let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => {
   const job = JSON.parse(s), model = HM.parseItemDays(job.days), cat = {};
   job.days.items.forEach((r) => { cat[r[0].toUpperCase()] = { description: r[1], brand: r[3] }; });
@@ -97,12 +97,45 @@ class HandSums(unittest.TestCase):
         j = self.one(month="2026-11", channel="jbm")["parts"][0]
         self.assertEqual((j["brands"], j["total"]["prev"]), ([], 0), "the JBM sale of 21 Oct is not in the same days")
 
+    def test_missing_fees_are_never_read_as_nothing_charged(self):
+        v = self.one(month="2026-10", channel="mg")
+        echo = v["parts"][0]["brands"][0]
+        self.assertEqual((echo["net"] - echo["cost"], echo["profitAfterFees"], echo["marginAfterFees"]), (5000, None, None))
+        self.assertEqual((v["parts"][0]["total"]["profitAfterFees"], v["items"][0]["profitAfterFees"]), (None, None))
+        sold = {b["brand"]: b for b in self.one(month="2026-10", channel="all")["together"]["brands"]}
+        self.assertEqual((sold["ZZ ALPHA"]["profitAfterFees"], sold["ZZ DELTA"]["profitAfterFees"]), (113000 - 69200 - 18000, None))
+
+    def test_all_channels_compare_with_every_channels_earlier_days(self):
+        # 1 to 10 Oct, with ZZ Alpha sold in two channels: Shopify 30.00 and the MG store 70.00. The marketplace's earlier
+        # days come from its orders, which this fixture has none of; the real builder's files below do.
+        days = json.loads(json.dumps(self.fx["item_days"]))
+        days["rows"][1:1] = [[1, 1, 0, 1, 3000, 0, 3000, 1000, 0, 0, 0, 0, None], [1, 2, 0, 1, 7000, 0, 7000, 4000, 0, 0, 0, 0, None]]
+        t = run(days, self.fx["feed"], [{"fn": "view", "month": "2026-11", "channel": "all"}])[0]["together"]
+        self.assertEqual({b["brand"]: b["prev"] for b in t["brands"]}, {"ZZ ALPHA": 10000, "ZZ BETA": None, "ZZ DELTA": 20000, "ZZ ECHO": 10000, "ZZ FOXTROT": 50000})
+        self.assertEqual(t["total"]["prev"], 90000)
+
+    def test_names_from_autocount_stay_words(self):
+        bad = '<img src=x onerror=1>"&'
+        days, feed = json.loads(json.dumps(self.fx["item_days"])), json.loads(json.dumps(self.fx["feed"]))
+        for i, r in enumerate(days["items"]):
+            r[0], r[1], r[3] = "%s%d" % (bad, i), bad, "%s%d" % (bad, i)
+        for m in feed["months"]:
+            for r in m["brands"] + m["items"]:
+                for k in ("brand", "item", "code", "description"):
+                    if isinstance(r.get(k), str):
+                        r[k] = bad + r[k]
+        calls = [{"fn": "html", "month": "2026-11", "channel": c, "sel": {"tab": tab}} for c in ("all", "marketplace", "Shopee", "shopify", "mg", "wholesale") for tab in ("brands", "items")]
+        for call, h in zip(calls, run(days, feed, calls)):
+            self.assertIsInstance(h, str, "%s: %s" % (call, h))
+            self.assertNotRegex(h, "(?i)<img", str(call))
+            self.assertRegex(h, "(?i)&lt;img src=x onerror=1&gt;", str(call))
+
     def test_the_items_list_says_nothing_of_change_and_two_tables_share_one_box(self):
         h = self.one(fn="html", month="2026-11", channel="all", sel={"tab": "items"})
         self.assertNotIn("Change", h, "the items list has no Change column")
         self.assertIn("Change compares", self.one(fn="html", month="2026-11", channel="all"))
         pair = self.one(fn="html", month="2026-10", channel="marketplace")
-        self.assertEqual((pair.count("<table"), pair.count("<details>")), (2, 1))
+        self.assertEqual((pair.count("<table"), pair.count("<details")), (2, 1))
 
     def test_a_brand_that_sold_only_before_keeps_its_line(self):
         days = json.loads(json.dumps(self.fx["item_days"]))
@@ -171,6 +204,19 @@ class RealBuilder(unittest.TestCase):
             self.assertEqual({k: n for k, n in got.items() if n}, {k: n for k, n in want.items() if n}, to)
             checked += len(want)
         self.assertGreater(checked, 3)
+
+    def test_all_channels_same_days_equal_the_sales_file(self):
+        cut = (date(2026, 11, 20) - date.fromisoformat(self.days["data_from"])).days
+        part = dict(self.days, data_to="2026-11-20", rows=[r for r in self.days["rows"] if r[0] <= cut])
+        t = run(part, self.feed, [{"fn": "view", "month": "2026-11", "channel": "all"}])[0]["together"]
+        want, sold = defaultdict(int), 0
+        for c in self.days["channels"]:
+            for b, n in self.lines(c["name"], date(2026, 10, 1), date(2026, 10, 20)).items():
+                want[b] += n
+                sold += 1
+        self.assertGreater(sold, 1)
+        self.assertEqual({b["brand"]: b["prev"] for b in t["brands"] if b["prev"]}, {b: n for b, n in want.items() if n})
+        self.assertEqual(t["total"]["prev"], sum(want.values()))
 
     def test_a_whole_month_is_set_against_the_whole_month_before(self):
         days = dict(self.days, data_to="2026-11-30")

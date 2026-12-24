@@ -1598,7 +1598,7 @@
     }
     var open = feed.platforms.filter(function (p) { return fm.status[p].state !== "final"; });
     out.final = !open.length;
-    out.statusText = out.final ? "Final: every platform is final, so these figures will not change." :
+    out.statusText = out.final ? "Final: every platform has finished sending the month. A later correction can still change it." :
       "Provisional: the figures can still change. Not final yet: " + open.map(function (p) {
         var why = fm.status[p].reasons.join("; ");
         return p + (why ? " (" + why + ")" : "");

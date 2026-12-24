@@ -1,8 +1,8 @@
 /* XB Performance Hub: the Marketplace report on screen and its kept versions (#292 row 85).
  *
  * Embedded in the private Hub page by scripts/dashboard_embed.py, after hub_metrics.js and hub_report_out.js.
- * tests/test_hub_report.py runs it with Node on made-up data. Pure: no DOM, no network, no clock; the page reads and
- * writes the stored versions and passes the time in.
+ * tests/test_hub_report.py runs it with Node on made-up data. No DOM, no network, no clock: the page passes in the
+ * store's read and write and the time.
  *
  * The page always shows the latest figures. A version is kept by itself (owner, 24 Dec 2026, INT-AUT292-028): when the
  * Hub's owner opens the Hub and a month's figures differ from the newest kept version, toKeep() returns the copy to
@@ -46,6 +46,41 @@
     return kept.some(function (v) { return v.id === id; }) ? null : { id: id, doc: HM.reportSnapshot(now, meta) };
   }
 
+  /* keeper({ has(id) -> promise of true or false, put(id, doc) -> promise, changed() }): stores the versions toKeep() asks
+   * for and remembers, for each month, a save that failed.
+   *   run(job)     job = { months, live() still the data on screen, one(month) toKeep()'s answer, or undefined when the
+   *                month's kept versions cannot be read }. One month's failure never stops the others.
+   *   failed()     { month: code }. A month leaves it only when it is stored (or nothing needs storing any more) or on
+   *                reset(); a run or a save of another month never clears it.
+   *   reset()      at a load or Reload: every month may be tried again. A run on its way then says nothing more.
+   * A version is tried once for each load, so a store that refuses is not asked again and again. */
+  function keeper(store) {
+    var bad = {}, tried = {}, turn = 0, busy = false, next = null;
+    function set(ym, code) { if (bad[ym] === code) return; if (code) bad[ym] = code; else delete bad[ym]; store.changed(); }
+    async function month(ym, job, mine) {
+      try {
+        var one = job.one(ym);
+        if (one === undefined || (one && tried[one.id])) return;
+        if (one) {
+          tried[one.id] = true;
+          var there = await store.has(one.id);
+          if (mine !== turn || !job.live()) return;
+          if (!there) await store.put(one.id, one.doc);
+        }
+        if (mine === turn) set(ym);
+      } catch (e) { if (mine === turn) set(ym, String((e && e.code) || "unavailable")); }
+    }
+    async function run(job) {
+      if (busy) { next = job; return; }
+      busy = true;
+      try {
+        for (var mine = turn, i = 0; i < job.months.length && mine === turn && job.live(); i++) await month(job.months[i], job, mine);
+      } finally { busy = false; }
+      if (next) { var again = next; next = null; await run(again); }
+    }
+    return { run: run, failed: function () { return Object.assign({}, bad); }, reset: function () { turn++; bad = {}; tried = {}; } };
+  }
+
   /* make(env): env = the page's own helpers { esc, howBox, dayOf(iso) "3 Dec 2026", timeOf(iso), refCode(code) }. */
   function make(env) {
     var esc = env.esc, NUM = /^(-?[\d,]+(\.\d+)?%?|n\/a)$/;
@@ -83,7 +118,7 @@
         (c.main.length && c.more.length ? "<details><summary>" + c.more.length + " smaller change" + (c.more.length === 1 ? "" : "s") + "</summary>" + lines(c.more) + "</details>" : "");
     }
     function versionsHtml(r) {
-      if (r.trouble) return '<p class="facts">Earlier versions could not be read. The figures below are not affected. Reference: ' + esc(env.refCode(r.trouble)) + ".</p>";
+      if (r.trouble) return '<p class="facts">Earlier versions could not be read, so no new one is kept either. The figures below are not affected. Reference: ' + esc(env.refCode(r.trouble)) + ".</p>";
       if (r.canRead === false) return '<p class="facts">Earlier versions are kept for the Hub\'s owner only.</p>';
       if (!r.list.length) return r.ready ? '<p class="facts">No earlier version of ' + esc(HM.monthLabel(r.view.month)) + " is kept yet.</p>" : "";
       var shown = r.all ? r.list : r.list.slice(0, SHORT);
@@ -96,19 +131,27 @@
         }).join("") + "</ol>" + (shown.length < r.list.length ? '<button type="button" class="link" data-allvers>Show all ' + r.list.length + " versions</button>" : "") + "</details>";
     }
     function heading(r) { return r.old ? "Version of " + nameOf(r.old, r.list) + ", not the latest" : "AutoCount sales as of " + env.timeOf(r.asOf); }
+    // Months whose latest figures could not be stored, whatever month or version is on screen.
+    function notKeptHtml(failed) {
+      var ms = Object.keys(failed || {}).sort();
+      if (!ms.length) return "";
+      return '<div class="banner" role="status">The latest figures of ' + esc(ms.map(HM.monthLabel).join(" and ")) + " could not be kept as a version. The report itself is not affected. Press Reload to try again. Reference: " +
+        esc(ms.map(function (m) { return env.refCode("keep_" + failed[m]); }).filter(function (c, i, a) { return a.indexOf(c) === i; }).join(", ")) + ".</div>";
+    }
     /* html({ view, old (the version on screen, or null), list (versions()), asOf, moved { platform: [ISO] }, ready, canRead,
-     * trouble (code), open, all, message, messageLevel }) */
+     * trouble (code), open, all, notKept (keeper's failed()), message, messageLevel }) */
     function html(r) {
       var v = RO.layout(r.view);
       v.tables[0].how = v.notes.concat(v.tables[0].how);   // one box, under the first table
       return '<div class="panel-head"><div class="rhead"><h2>' + esc(v.title) + '</h2><span class="small muted">' + esc(v.unit + " \u00b7 " + heading(r)) + "</span></div></div>" +
         '<div class="report-state">' + statusHtml(r) + versionsHtml(r) + "</div>" +
         (r.old ? '<div class="banner verbar" role="status"><span>You are reading the version of ' + esc(nameOf(r.old, r.list)) + ', not the latest figures.</span><button type="button" data-ver="">Back to the latest</button></div>' : "") +
+        notKeptHtml(r.notKept) +
         (r.message ? '<div class="banner' + (r.messageLevel === "crit" ? " crit" : r.messageLevel === "ok" ? " ok" : "") + '" role="status">' + esc(r.message) + "</div>" : '<div role="status" class="sr"></div>') +
         '<div class="report-body">' + v.tables.map(tableHtml).join("") + "</div>";
     }
     function fileName(r, ext) { return ("Esales report " + HM.monthLabel(r.view.month) + (r.old ? " (version of " + nameOf(r.old, r.list) + ")" : "")).replace(/[:,]/g, "") + "." + ext; }
     return { html: html, heading: heading, fileName: fileName };
   }
-  return { readVersions: readVersions, versions: versions, toKeep: toKeep, make: make };
+  return { readVersions: readVersions, versions: versions, toKeep: toKeep, keeper: keeper, make: make };
 });

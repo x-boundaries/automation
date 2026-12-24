@@ -146,7 +146,7 @@ details.how-t summary { cursor: pointer; color: var(--accent); font-weight: 600;
 details.how-t summary::-webkit-details-marker { display: none; }
 details.how-t summary::before { content: "+ "; }
 details.how-t[open] summary::before { content: "\2212  "; }
-@media (pointer: coarse) { details.how-t summary { padding: 10px 0; } }
+@media (pointer: coarse), (max-width: 640px) { details.how-t summary { padding: 11px 0; min-height: 44px; } }
 details.how-t ul.notes { margin-top: 8px; font-size: .84rem; }
 @media (max-width: 640px) {
   dl.colmeans > div { grid-template-columns: 1fr; gap: 0; }

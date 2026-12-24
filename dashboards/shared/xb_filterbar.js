@@ -9,7 +9,7 @@
  *   bar.value(id)   bar.setValue(id, value)   bar.setDisabled(actionId, true)
  *
  * The same calls as mountControls in xb_dash_top.js, so a page changes one line. Mount again when options change:
- * focus and an open phone sheet are kept. A filter is
+ * an open phone sheet is kept, and so is the focus when it is in the bar (never taken from elsewhere on the page). A filter is
  *   { id, label, options: [{ value, label, note, group, short }], value, onChange(value),
  *     def              what "cleared" means; without it, the first option
  *     kind             "multi" (value is a list; [] = all; allLabel, plural) or "search" (placeholder)
@@ -42,8 +42,18 @@
   // Every word typed must be in the option, in any order.
   function matches(o, needle) { var t = (o.label + " " + (o.note || "")).toLowerCase(); return needle.split(/\s+/).every(function (w) { return t.indexOf(w) >= 0; }); }
 
+  /* Where the focus is in the bar about to be drawn again: { sel: the same control in the new bar, from, to: the caret
+   * of a search box }, or null when it is elsewhere, so a bar that is drawn again never takes it. */
+  function focusIn(root) {
+    var a = document.activeElement;
+    if (!a || a === root || !root.contains(a)) return null;
+    var f = a.closest("[data-xbt-filter]"), act = a.closest("[data-xbt-action]");
+    if (f) return { sel: '[data-xbt-filter="' + f.getAttribute("data-xbt-filter") + '"] ' + (a.classList.contains("fb-q") ? ".fb-q" : ".fb-b"), from: a.selectionStart, to: a.selectionEnd };
+    return { sel: act ? '[data-xbt-action="' + act.getAttribute("data-xbt-action") + '"]' : a.classList.contains("fb-open") ? ".fb-open" : ".fb-b" };
+  }
+
   function mount(root, cfg) {
-    var was = root.__fb || {};
+    var was = root.__fb || {}, held = focusIn(root);
     if (was.destroy) was.destroy();
     var ac = new AbortController(), sig = { signal: ac.signal };
     var F = cfg.filters || [], A = cfg.actions || [], by = {}, val = {};
@@ -84,7 +94,7 @@
       q(".fb-count").textContent = n ? " (" + n + ")" : "";
       q(".fb-clear").hidden = !n || solo;
     }
-    // A change tells the page; the page may mount the bar again, so focus is remembered by filter id.
+    // A change tells the page; the page may mount the bar again (see focusIn).
     function change(id, v) {
       val[id] = v; paint();
       q("[data-fb-say]").textContent = by[id].label + ": " + (words(by[id], v) || "none");
@@ -152,7 +162,6 @@
         return;
       }
       closePanel(true);
-      root.__fb.focus = id;
       if (String(o.value) !== String(val[id])) change(id, o.value);
     }
     function sheet(on, quiet) {
@@ -165,26 +174,27 @@
       else { closePanel(); s.removeAttribute("role"); s.removeAttribute("aria-modal"); s.removeAttribute("aria-label"); if (!quiet) q(".fb-open").focus(); }
       root.__fb.sheet = on;
     }
-    function clear(id) { root.__fb.focus = id; change(id, defOf(by[id])); if (by[id].kind === "search") box(id).querySelector(".fb-q").value = ""; }
+    function clear(id) { change(id, defOf(by[id])); if (by[id].kind === "search") box(id).querySelector(".fb-q").value = ""; }
 
     el.addEventListener("click", function (e) {
       var b = e.target.closest("button, .fb-opt, .fb-back");
       if (!b) return;
       if (b.classList.contains("fb-opt")) { pick(+b.dataset.i); return; }
       if (b.classList.contains("fb-b")) { openPanel(b.parentNode.getAttribute("data-xbt-filter")); return; }
-      if (b.classList.contains("fb-x")) { var xid = b.parentNode.getAttribute("data-xbt-filter"); closePanel(); clear(xid); var bb = box(xid); if (bb && bb.isConnected && bb.querySelector(".fb-b")) bb.querySelector(".fb-b").focus(); return; }
-      if (b.hasAttribute("data-clear")) { clear(b.getAttribute("data-clear")); return; }
+      if (b.classList.contains("fb-x")) { var xid = b.parentNode.getAttribute("data-xbt-filter"); closePanel(); b.parentNode.querySelector(".fb-b").focus(); clear(xid); return; }
+      if (b.hasAttribute("data-clear")) { q(".fb-open").focus(); clear(b.getAttribute("data-clear")); return; }
       if (b.classList.contains("fb-open")) { sheet(true); return; }
       if (b.classList.contains("fb-done") || b.classList.contains("fb-back")) { sheet(false); return; }
       if (b.classList.contains("fb-ok")) { closePanel(true); return; }
       if (b.classList.contains("fb-apply")) {
         var from = q(".fb-from").value, to = q(".fb-to").value, c = by[open].custom;
-        if (from && to && from <= to) { root.__fb.focus = open; closePanel(true); c.onApply(from, to); }
+        if (from && to && from <= to) { closePanel(true); c.onApply(from, to); }
         else q(".fb-more").textContent = "Pick a start date on or before the end date.";
         return;
       }
       if (b.classList.contains("fb-clear")) {
         closePanel();
+        var first = q(".fb-b"); if (first) first.focus();   // the pressed button goes away
         if (cfg.onClearAll) { cfg.onClearAll(); return; }
         F.forEach(function (f) { if (isSet(f, val[f.id])) clear(f.id); });
         return;
@@ -218,10 +228,14 @@
     var mq = window.matchMedia(PHONE);
     if (mq.addEventListener) mq.addEventListener("change", function () { if (!mq.matches) sheet(false, true); }, sig);
 
-    root.__fb = { destroy: function () { ac.abort(); }, focus: null, sheet: false };
+    root.__fb = { destroy: function () { ac.abort(); }, sheet: false };
     paint();
     if (was.sheet && mq.matches && !hide) sheet(true, true);
-    if (was.focus && by[was.focus]) { var fb = box(was.focus).querySelector(".fb-b"); if (fb && fb.getClientRects().length) fb.focus({ preventScroll: true }); }
+    var again = held && q(held.sel);
+    if (again && again.getClientRects().length) {
+      again.focus({ preventScroll: true });
+      if (again.classList.contains("fb-q") && held.from !== null) again.setSelectionRange(held.from, held.to);
+    }
     return {
       value: function (id) { return isMulti(by[id]) ? val[id].slice() : val[id]; },
       setValue: function (id, v) { if (!by[id]) return; val[id] = isMulti(by[id]) ? (v || []).slice() : v; if (by[id].kind === "search") { var i = box(id).querySelector(".fb-q"); if (i !== document.activeElement) i.value = v || ""; } paint(); },

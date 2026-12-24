@@ -40,13 +40,16 @@
     return Object.assign({}, view, { tables: tables, notes: notes });
   }
   function rowsOf(view, key) { var t = view.tables.filter(function (x) { return x.key === key; })[0]; return t ? t.rows : []; }
+  // The same code or name written another way: only capitals, spaces and signs differ.
+  function sameName(a, b) { var plain = function (s) { return s.toLowerCase().replace(/[^\p{L}\p{N}]/gu, ""); }; return plain(a) !== "" && plain(a) === plain(b); }
   /* changes(old, now) -> { same, namesOnly, main: [lines], more: [lines] }. A row that left and one that came with
-   * the very same figures is one row under a new name, not two changes. */
+   * the very same figures and the same letters in its code or name is one row written another way. With other letters it
+   * is another item or brand, also when the figures happen to be equal. */
   function changes(old, now) {
     var d = HM.reportDiff(old, now), main = [], more = [], names = [], gone = d.removedRows.slice(), came = [];
     d.addedRows.forEach(function (a) {
       var cells = JSON.stringify(rowsOf(now, a.table).filter(function (r) { return r.id === a.id; })[0].cells);
-      var k = gone.findIndex(function (g) { return g.table === a.table && JSON.stringify(rowsOf(old, g.table).filter(function (r) { return r.id === g.id; })[0].cells) === cells; });
+      var k = gone.findIndex(function (g) { return g.table === a.table && sameName(g.id, a.id) && JSON.stringify(rowsOf(old, g.table).filter(function (r) { return r.id === g.id; })[0].cells) === cells; });
       if (k < 0) { came.push(a); return; }
       names.push(gone[k].label + " is now " + a.label); gone.splice(k, 1);
     });

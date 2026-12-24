@@ -84,6 +84,45 @@ process.stdin.on('end', () => {
 """
 
 
+# The Hub's own order of events: every store event reads the kept versions again and starts a run (report_page.js).
+KEEPER = r"""
+const H = require(process.argv[1]), V = require(process.argv[2]);
+let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', async () => {
+  const job = JSON.parse(s), docs = {}, puts = [], log = [], fail = new Set(job.fail || []), wait = {};
+  let vers = {}, data = 1; const drawn = [];
+  const err = () => Object.assign(new Error('no room'), { code: 'quota_exceeded' });
+  const keeper = V.keeper({ changed: () => { drawn.push(keeper.failed()); },
+    has: async (id) => { if (fail.has('has ' + id.slice(0, 7))) throw err(); return id in docs; },
+    put: async (id, doc) => { const ym = id.slice(0, 7); puts.push(ym);
+      if (job.slow === ym && !wait.done) { wait.done = true; await new Promise((ok) => { wait.go = ok; }); throw err(); }
+      if (fail.has(ym)) throw err();
+      docs[id] = JSON.parse(JSON.stringify(doc)); event(); } });
+  const load = () => { const mine = data; return { months: Object.keys(job.now), live: () => data === mine,
+    one: (ym) => (job.unreadable === ym ? undefined : V.toKeep(vers[ym], job.now[ym], job.meta)) }; };
+  function event() { vers = V.readVersions(Object.keys(docs).map((id) => ({ id, data: docs[id] }))).vers; keeper.run(load()); }
+  const settle = () => new Promise((ok) => setTimeout(ok, 20));
+  for (const step of job.steps) {
+    if (step === 'load') event();
+    if (step === 'event') event();
+    if (step === 'mend') fail.clear();
+    if (step === 'release') wait.go();
+    if (step === 'elsewhere') { job.now && Object.keys(job.now).forEach((ym) => { const one = V.toKeep(vers[ym], job.now[ym], job.meta); if (one) docs[one.id] = one.doc; }); event(); }
+    if (step === 'reload') { data++; keeper.reset(); keeper.run(load()); }
+    await settle();
+    log.push({ step, failed: keeper.failed(), kept: Object.keys(docs).map((k) => k.slice(0, 7)).sort(), puts: puts.length, drawn: drawn.slice() });
+  }
+  process.stdout.write(JSON.stringify(log));
+});
+"""
+
+
+def run_keeper(**job):
+    p = subprocess.run(["node", "-e", KEEPER, str(METRICS), str(VIEW)], input=json.dumps(job), capture_output=True, text=True, timeout=60, encoding="utf-8")
+    if p.returncode != 0:
+        raise AssertionError("node failed: " + p.stderr[-2000:])
+    return json.loads(p.stdout)
+
+
 def run_node(calls):
     proc = subprocess.run(["node", "-e", DRIVER, str(METRICS), str(PDF), str(OUT), str(VIEW)], input=json.dumps({"calls": calls}),
                           capture_output=True, text=True, timeout=120, encoding="utf-8")
@@ -307,7 +346,7 @@ class FinanceWorkbooksTests(ReportCase):
         m["status"]["Lazada"] = dict(m["status"]["Lazada"], state="final", final_since="2026-12-08", reason="Final", reasons=[])
         out = self.call(fn="workbooks", manifest=self.manifest(), feed=feed, month="2026-10")
         self.assertTrue(out["final"])
-        self.assertEqual(out["statusText"], "Final: every platform is final, so these figures will not change.")
+        self.assertEqual(out["statusText"], "Final: every platform has finished sending the month. A later correction can still change it.")
         self.assertEqual(len(out["files"]), 2)
 
     def test_a_month_the_manifest_does_not_list_is_not_offered(self):
@@ -503,6 +542,16 @@ class DiffTests(ReportCase):
         self.assertEqual((said["same"], said["namesOnly"], said["more"]), (False, True, []))
         self.assertEqual(said["main"], ["One name is written another way: ZZ Gamma is now ZZ GAMMA. No figure changed."])
 
+    def test_another_item_with_the_same_figures_is_not_a_new_name(self):
+        sent = self.call(fn="snapshot", view=self.view(), meta=SAVED)
+        for key, name, label in (("items", "ZZH777", "ZZH777 ZZ Hotel Test Lamp"), ("brands", "ZZ Hotel", "ZZ Hotel")):
+            now = copy.deepcopy(sent)
+            row = [t for t in now["tables"] if t["key"] == key][0]["rows"][2]
+            old, row["id"], row["label"] = row["label"], name, label
+            said = self.call(fn="diff", sent=sent, now=now)["said"]
+            self.assertEqual((said["same"], said["namesOnly"], said["main"]), (False, False, []), key)
+            self.assertEqual(said["more"], ["%s came into the top %s." % (label, key), "%s left the top %s." % (old, key)])
+
 
 class VersionTests(ReportCase):
     """Owner, 24 Dec 2026 (INT-AUT292-028): no "Save as sent"; the latest version keeps itself when anything changes."""
@@ -533,6 +582,66 @@ class VersionTests(ReportCase):
         self.assertIsNone(self.keep([], self.now, dataAsOf=""), "no as-of time, no version")
         first = self.keep([], self.now)
         self.assertIsNone(self.keep([{"id": first["id"], "byHand": False, "view": first["doc"]}], self.changed), "a kept version is never written over")
+
+    def test_a_version_of_the_same_minute_is_not_stored_twice(self):
+        first = self.keep([], self.now)
+        kept = {"id": first["id"], "byHand": False, "view": first["doc"]}
+        self.assertIsNone(self.keep([kept], self.changed, dataAsOf="2026-12-20T02:40:30"), "its id is taken: a kept version is never written over")
+        self.assertEqual(self.keep([kept], self.changed, dataAsOf="2026-12-20T02:41:00")["id"], "2026-10_2026-12-20-0241")
+
+    def keeper(self, *steps, **job):
+        return run_keeper(now={"2026-10": self.now, "2026-11": self.view(month="2026-11")}, meta=self.NEW, steps=steps, **job)
+
+    def test_a_failed_save_stays_named_until_that_month_is_stored(self):
+        # November is refused; October's own save starts another run, which must not clear November's failure.
+        a = self.keeper("load", "event", "event", fail=["2026-11"])
+        self.assertEqual([(x["failed"], x["kept"]) for x in a], [({"2026-11": "quota_exceeded"}, ["2026-10"])] * 3)
+        self.assertEqual(a[-1]["puts"], 2, "a store that refuses is asked once for each load")
+        # October is refused: November is still stored, and its event does not clear October's failure.
+        b = self.keeper("load", "event", fail=["2026-10"])
+        self.assertEqual([(x["failed"], x["kept"]) for x in b], [({"2026-10": "quota_exceeded"}, ["2026-11"])] * 2)
+        both = self.keeper("load", "event", fail=["2026-10", "has 2026-11"])[-1]
+        self.assertEqual((both["failed"], both["kept"]), ({"2026-10": "quota_exceeded", "2026-11": "quota_exceeded"}, []))
+        self.assertEqual(both["drawn"][-1], both["failed"], "the page is told")
+
+    def test_reload_tries_again_and_a_month_stored_elsewhere_is_no_longer_named(self):
+        r = self.keeper("load", "mend", "event", "reload", fail=["2026-10"])
+        self.assertEqual([x["failed"] for x in r], [{"2026-10": "quota_exceeded"}] * 3 + [{}])
+        self.assertEqual(r[-1]["kept"], ["2026-10", "2026-11"])
+        again = self.keeper("load", "reload", fail=["2026-10"])
+        self.assertEqual([x["failed"] for x in again], [{"2026-10": "quota_exceeded"}] * 2)
+        other = self.keeper("load", "elsewhere", fail=["2026-10"])
+        self.assertEqual([x["failed"] for x in other], [{"2026-10": "quota_exceeded"}, {}])
+
+    def test_reload_during_a_save_starts_afresh(self):
+        r = self.keeper("load", "reload", "release", slow="2026-10")
+        self.assertEqual((r[-1]["failed"], r[-1]["kept"]), ({}, ["2026-10", "2026-11"]), "the old save's failure is not the new load's")
+        self.assertEqual(r[-1]["drawn"], [], "and is never shown")
+
+    def test_a_month_whose_versions_cannot_be_read_is_left_alone(self):
+        r = self.keeper("load", unreadable="2026-10")[-1]
+        self.assertEqual((r["failed"], r["kept"]), ({}, ["2026-11"]))
+
+    def test_the_page_names_every_month_not_kept_beside_any_other_message(self):
+        h = self.screen(notKept={"2026-11": "quota_exceeded"}, message="The report is copied.", messageLevel="ok")
+        self.assertIn("The latest figures of Nov 2026 could not be kept as a version. The report itself is not affected. Press Reload to try again. Reference: REF-keep_quota_exceeded.", h)
+        self.assertIn("The report is copied.", h)
+        self.assertIn("The latest figures of Oct 2026 and Nov 2026 could not", self.screen(notKept={"2026-11": "a", "2026-10": "b"}))
+        self.assertNotIn("could not be kept", self.screen(notKept={}))
+
+    def test_names_and_words_from_the_data_stay_words(self):
+        bad = '<img src=x onerror=1>"&'
+        v = copy.deepcopy(self.now)
+        for t in v["tables"]:
+            t["note"] = t["title"] = bad
+            t["columns"] = [bad] * len(t["columns"])
+            for r in t["rows"]:
+                r["label"], r["cells"] = bad, [bad] * len(r["cells"])
+        v["status"][0]["text"], v["status"][0]["platform"], v["title"], v["unit"] = bad, bad, bad, bad
+        after = {"same": False, "main": [bad], "more": [bad]}
+        h = self.screen(view=v, list=[{"id": bad, "byHand": True, "view": dict(self.old["view"]), "after": after}], message=bad)
+        self.assertNotIn("<img", h)
+        self.assertGreater(h.count("&lt;img src=x onerror=1&gt;&quot;&amp;"), 40)
 
     def test_a_damaged_or_foreign_document_is_named_and_not_drawn(self):
         got = self.call(fn="read", docs=[{"id": "2026-10", "data": {"schema": "other"}}, {"id": "note", "data": {}}, {"id": "2026-11_2026-12-20", "data": {}}])
@@ -574,7 +683,7 @@ class VersionTests(ReportCase):
         self.assertEqual(self.screen(list=got, all=True).count("data-ver="), 12)
 
     def test_trouble_and_viewers_get_a_plain_line(self):
-        self.assertIn("Earlier versions could not be read. The figures below are not affected. Reference: REF-db_late.", self.screen(trouble="db_late"))
+        self.assertIn("Earlier versions could not be read, so no new one is kept either. The figures below are not affected. Reference: REF-db_late.", self.screen(trouble="db_late"))
         self.assertIn("kept for the Hub's owner only", self.screen(canRead=False))
         self.assertIn("No earlier version of Oct 2026 is kept yet.", self.screen())
 
@@ -607,6 +716,14 @@ class EmailTests(ReportCase):
         self.assertIn("AutoCount sales as of 11 Dec 2026", plain)
         self.assertNotRegex(html, r"<style|class=|<script|https?:", "mail apps drop these on paste")
 
+    def test_each_platform_says_final_or_provisional_as_it_is(self):
+        v = self.view()
+        self.assertEqual([s["state"] for s in v["status"]], ["final", "provisional"])
+        html = self.call(fn="email", view=v, opts={"heading": "x"})["html"]
+        self.assertEqual(re.findall(r">(FINAL|PROVISIONAL)</span>.*?(Shopee|Lazada)", html), [("FINAL", "Shopee"), ("PROVISIONAL", "Lazada")])
+        self.assertIn("Final: Shopee", self.call(fn="book", view=v, opts={"heading": "x"})["sheets"][0]["sub"][1])
+        self.assertIn("Provisional: Lazada", self.call(fn="book", view=v, opts={"heading": "x"})["sheets"][0]["sub"][1])
+
     def test_the_answer_comes_first_and_the_old_numbers_are_gone(self):
         laid = self.call(fn="layout", view=self.view(), forFile=False)
         self.assertEqual([t["title"] for t in laid["tables"]], ["Sales, profit and margin", "Expenses by fee line", "Top 3 brands by profit after fees",
@@ -633,6 +750,9 @@ class ExcelTests(ReportCase):
                     self.assertEqual(c["t"], "n", text)
                     want = float(text.replace(",", "").rstrip("%")) / (100 if text.endswith("%") else 1)
                     self.assertAlmostEqual(c["v"], want, places=9)
+            self.assertEqual(s["totals"], [r["total"] for r in t["rows"]], "a total row looks like one")
+        self.assertEqual(book["sheets"][0]["totals"].count(True), 2)
+        self.assertEqual(book["sheets"][1]["totals"], [False] * 4 + [True])
         self.assertEqual([c["v"] for c in book["sheets"][3]["rows"][0][:2]], ["ZZA001", "ZZ Alpha Test Jacket"], "code and name stand apart")
         self.assertEqual(len(book["sheets"][-1]["rows"]), sum(len(t["how"]) for t in laid["tables"]) + len(laid["notes"]))
 
