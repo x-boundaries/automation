@@ -436,6 +436,11 @@ class SameReturnTest(OwnFilesCase):
         self.run_own()
         self.assertEqual((self.result(self.ORDER)[1], self.mark()), ("200.00", ("Provisional", NOT_PROVEN)))
 
+    def test_one_deduction_that_is_too_small_for_the_listed_return_holds_the_order(self):
+        self.one_of_three(taken=-5000)
+        self.run_own()
+        self.assertEqual((self.result(self.ORDER)[1], self.mark()), ("200.00", ("Provisional", NOT_PROVEN)))
+
     def test_one_deduction_that_is_too_large_for_the_listed_return_holds_the_order(self):
         self.one_of_three(taken=-18285)
         self.run_own()
