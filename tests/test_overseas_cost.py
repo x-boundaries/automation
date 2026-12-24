@@ -1,0 +1,505 @@
+"""Offline tests for the cost of goods from overseas suppliers (scripts/overseas_cost.py, #520 row 66).
+
+Every item, price and quantity here is made up. `Book` keeps stock the way AutoCount does (one moving average per
+item and location); the same events booked at the supplier's full price give the right answer to compare with.
+"""
+
+import random
+import sys
+import unittest
+from collections import Counter, defaultdict
+from datetime import datetime, timedelta
+from decimal import ROUND_HALF_UP, Decimal
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(ROOT / "scripts"))
+
+import overseas_cost as oc  # noqa: E402
+
+D = Decimal
+LOW = D("0.96")  # made up: the share of the supplier's price that the made-up book takes into stock
+CENT = D("0.01")
+START = datetime(2026, 9, 1)
+
+
+def cents(value):
+    return value.quantize(CENT, rounding=ROUND_HALF_UP)
+
+
+class Book:
+    """A made-up stock book. low=True books every overseas receipt below the supplier's price."""
+
+    def __init__(self, low=True, item_costs=None, places=4):
+        self.low, self.item_costs, self.places = low, item_costs or {}, places
+        self.q, self.v, self.last = defaultdict(D), defaultdict(D), {}
+        self.movements, self.receipts, self.links = [], [], []
+        self.sold, self.n = {}, 0
+        self.invoiced = {}  # invoice of a delivery order -> its day
+        self.start = START  # the day of the events that follow
+
+    # -- the average ----------------------------------------------------------------------------
+    def average(self, item, loc):
+        at = (item, loc)
+        if self.q[at] > 0:
+            return round(self.v[at] / self.q[at], self.places)
+        return self.last.get(at, self.item_costs.get(item, D(0)))
+
+    def _move(self, kind, doc, item, loc, qty, cost, ref=None, day=None):
+        at, key = (item, loc), len(self.movements) + 1
+        if qty > 0 and self.q[at] <= 0:
+            self.q[at] += qty
+            self.v[at] = self.q[at] * cost
+        else:
+            self.q[at] += qty
+            self.v[at] += qty * cost
+        if self.q[at] > 0:
+            self.last[at] = round(self.v[at] / self.q[at], self.places)
+        self.movements.append(oc.Movement(
+            key=key, doc_type=kind, doc_key=doc, dtl_key=key, day=day or self.start + timedelta(minutes=key), item=item,
+            location=loc, qty=D(qty), cost=cost, value=D(qty) * cost, order_ref=ref, doc_no="FAKE-%s-%s" % (kind, doc)))
+        return key
+
+    def _doc(self):
+        self.n += 1
+        return self.n
+
+    # -- documents ------------------------------------------------------------------------------
+    def overseas(self, item, qty, price, loc="HQ", kind="GR", low=None):
+        """A receipt keyed at `price` a unit in S$; the book takes less than that into stock."""
+        price, low = D(price), self.low if low is None else low
+        cost = round(price * LOW, 6) if low else price
+        doc = self._doc()
+        key = self._move(kind, doc, item, loc, qty, cost)
+        self.receipts.append(oc.Receipt(kind, key, price * qty, "FAKE-%s-%s" % (kind, doc)))
+        return key
+
+    def local(self, item, qty, price, loc="HQ"):
+        return self._move("GR", self._doc(), item, loc, qty, D(price))
+
+    def opening(self, item, qty, cost, loc="HQ"):
+        return self._move("SA", self._doc(), item, loc, qty, D(cost))
+
+    def sale(self, item, qty=1, loc="HQ", ref=None, kind="IV", doc=None):
+        doc, cost = doc or self._doc(), self.average(item, loc)
+        self._move(kind, doc, item, loc, -qty, cost, ref)
+        if ref:
+            self.sold[(ref, item)] = cost
+        return doc
+
+    def back(self, item, qty=1, loc="HQ", ref=None, kind="CN"):
+        doc = self._doc()
+        self._move(kind, doc, item, loc, qty, self.sold[(ref, item)] if ref else self.average(item, loc), ref)
+        return doc
+
+    def transfer(self, item, qty, to, loc="HQ"):
+        doc, cost = self._doc(), self.average(item, loc)
+        self._move("ST", doc, item, loc, -qty, cost)
+        self._move("ST", doc, item, to, qty, cost)
+
+    def value_only(self, item, value, loc="HQ"):
+        """A stock adjustment with a value and no quantity."""
+        self._move("SA", self._doc(), item, loc, 0, D(value))
+        self.movements[-1] = self.movements[-1]._replace(value=D(value))
+
+    def order(self, item, qty, loc="HQ"):
+        """A delivery order: it moves the stock. Returns its line key for invoice()."""
+        self.sale(item, qty, loc, kind="DO")
+        return self.movements[-1].dtl_key
+
+    def invoice(self, order_line, item, units, loc="HQ"):
+        doc = self._doc()
+        self.invoiced[doc] = self.start
+        self.links.append(oc.OrderLink(doc, item, loc, order_line, D(units), "FAKE-IV-%s" % doc))
+        return doc
+
+    def follow(self, receipts=None):
+        return oc.follow(self.movements, self.receipts if receipts is None else receipts, self.item_costs, self.links)
+
+
+def added(result, doc, item="X", loc="HQ", kind="IV"):
+    """What is added to one sale, or None when there is no such sale."""
+    sale = result.sales.get(oc.sale_key(kind, doc, item, loc))
+    return None if sale is None else sale.added
+
+
+def pair(events, **kw):
+    """The same events in a low and in a right book: (low book, its result, {sale key: right part})."""
+    low, right = Book(True, **kw), Book(False, **kw)
+    events(low)
+    events(right)
+    wanted = defaultdict(D)
+    for a, b in zip(low.movements, right.movements):
+        if a.doc_type in ("IV", "CN", "OS"):
+            wanted[oc.sale_key(a.doc_type, a.doc_key, a.item, a.location)] += -a.qty * (b.cost - a.cost)
+    return low, low.follow(), wanted
+
+
+class FollowTests(unittest.TestCase):
+    def assert_right(self, result, wanted, off=CENT):
+        for key in set(wanted) | set(result.sales):
+            got = result.sales[key].added if key in result.sales else D(0)
+            self.assertLessEqual(abs(got - wanted.get(key, D(0))), off, key)
+
+    def assert_adds_up(self, result):
+        t = result.totals
+        self.assertEqual(cents(t["receipts"]), cents(t["sold"] + t["other"] + t["in_stock"] + t["sold_before"] + t["made_good"]))
+
+    def kinds(self, result):
+        return Counter(f.kind for f in result.findings)
+
+    # 1
+    def test_only_sales_after_the_receipt_change_and_by_the_mixed_share(self):
+        book = Book()
+        book.opening("X", 6, "30")
+        before = book.sale("X", 2)
+        book.overseas("X", 4, "50")  # 4 in at 48.00, 2.00 a unit short; 4 old units at 30.00 with nothing missing
+        after = book.sale("X", 3)
+        result = book.follow()
+        self.assertEqual(added(result, before), 0)
+        self.assertEqual(added(result, after), D("3.00"))  # 8.00 over 8 units, times 3
+        self.assertEqual(result.totals["in_stock"], D("5.00"))
+        self.assert_adds_up(result)
+
+    # 2
+    def test_a_local_receipt_shares_the_average_and_brings_nothing_itself(self):
+        for price in ("20", "48", "49"):  # below the average, exactly on it, above it
+            with self.subTest(price=price):
+                book = Book()
+                book.overseas("X", 5, "50")
+                book.local("X", 5, price)
+                sale = book.sale("X", 1)
+                result = book.follow()
+                self.assertEqual(result.totals["receipts"], D("10.00"))
+                self.assertEqual(added(result, sale), D("1.00"))  # 10.00 over 10 units
+                self.assertEqual(result.totals["in_stock"], D("9.00"))
+
+    # 3
+    def test_a_transfer_takes_the_part_to_the_shop(self):
+        book = Book()
+        book.opening("X", 5, "46", loc="SHOP")
+        book.overseas("X", 10, "50")
+        book.transfer("X", 5, "SHOP")
+        shop, main = book.sale("X", 1, "SHOP", kind="OS"), book.sale("X", 1)
+        result = book.follow()
+        self.assertEqual(added(result, shop, loc="SHOP", kind="POS"), D("1.00"))  # half of the shop's units
+        self.assertEqual(added(result, main), D("2.00"))
+        self.assert_adds_up(result)
+
+    def test_a_transfer_in_with_the_lower_key_still_comes_after_its_transfer_out(self):
+        book = Book()
+        book.overseas("X", 10, "50")
+        book.transfer("X", 5, "SHOP")
+        out, into = book.movements[-2:]
+        book.movements[-2:] = [into._replace(key=out.key, day=out.day), out._replace(key=into.key)]
+        shop = book.sale("X", 1, "SHOP")
+        self.assertEqual(added(book.follow(), shop, loc="SHOP"), D("2.00"))
+
+    # 4
+    def test_a_return_takes_its_sales_part_or_the_averages(self):
+        book = Book()
+        book.overseas("X", 4, "50")
+        sale = book.sale("X", 2, ref="ORDER-1")
+        book.local("X", 6, "30")  # the average moves: 2 old units, 6 new, 0.50 a unit
+        named, unnamed = book.back("X", 1, ref="ORDER-1"), None
+        result = book.follow()
+        self.assertEqual((added(result, sale), added(result, named, kind="CN")), (D("4.00"), D("-2.00")))
+        unnamed = book.back("X", 1)
+        result = book.follow()
+        average = (D("4.00") + D("2.00")) / 9
+        self.assertAlmostEqual(added(result, unnamed, kind="CN"), -average, places=6)
+        self.assert_adds_up(result)
+
+    # 5
+    def test_a_sale_in_short_stock_follows_autocounts_own_cost(self):
+        for full_after in (True, False):
+            with self.subTest(full_after=full_after):
+                book = Book(item_costs={"X": D("50")})
+                early = book.sale("X", 2)  # nothing in stock: AutoCount takes the item list's cost, already the full one
+                book.overseas("X", 5, "50")
+                late = book.sale("X", 1)
+                result = book.follow()
+                self.assertEqual((added(result, early), added(result, late)), (0, D("2.00")))
+                self.assertEqual(result.totals["sold_before"], D("4.00"))
+                self.assertEqual(result.totals["in_stock"], D("4.00"))
+                self.assert_adds_up(result)
+        # Costed again by the receipt that came later: the sale is at the receipt's low cost, so it lacks the same part.
+        book.movements[0] = book.movements[0]._replace(cost=book.movements[1].cost)
+        result = book.follow()
+        self.assertEqual(added(result, early), D("4.00"))
+        self.assertEqual(result.totals["sold_before"], 0)
+        self.assert_adds_up(result)
+
+    # 6
+    def test_receipts_that_lack_nothing_add_nothing(self):
+        book = Book()
+        book.overseas("X", 1, "9.80", low=False)  # the price as keyed is already the stock cost
+        book.local("Y", 5, "30")
+        sales = [(book.sale("X"), "X"), (book.sale("Y"), "Y")]
+        result = book.follow()
+        self.assertEqual([added(result, doc, item) for doc, item in sales], [0, 0])
+        self.assertEqual((result.totals["receipts"], result.findings), (0, []))
+
+    def test_a_supplier_invoice_that_moved_a_unit_itself_brings_its_own_part(self):
+        book = Book()
+        book.overseas("X", 1, "25", kind="PI")
+        sale = book.sale("X")
+        self.assertEqual(added(book.follow(), sale), D("1.00"))
+
+    # 7
+    def test_a_receipt_that_does_not_look_right_is_left_out_and_named(self):
+        for price, cost, kept in (("50", "40", False), ("50", "52", False), ("50", "45.46", True), ("50", "50.003", True)):
+            with self.subTest(price=price, cost=cost):
+                book = Book()
+                book.overseas("X", 5, price)
+                book.movements[0] = book.movements[0]._replace(cost=D(cost))
+                book.v[("X", "HQ")], book.last[("X", "HQ")] = 5 * D(cost), D(cost)
+                sale = book.sale("X")
+                result = book.follow()
+                self.assertEqual(added(result, sale), D(price) - D(cost) if kept else 0)
+                self.assertEqual(self.kinds(result), {} if kept else {oc.LEFT_OUT: 1})
+                if not kept:
+                    (finding,) = result.findings
+                    self.assertEqual((finding.doc_no, finding.item, finding.doc_type), ("FAKE-GR-1", "X", "GR"))
+
+    def test_the_rounding_of_a_line_of_a_few_cents_is_no_reason_to_leave_it_out(self):
+        book = Book()
+        book.overseas("X", 2, "0.05")  # keyed 0.10, in stock 0.09 after rounding: over the limit, but by a rounding
+        book.movements[0] = book.movements[0]._replace(cost=D("0.0450"))
+        book.v[("X", "HQ")], book.last[("X", "HQ")] = D("0.09"), D("0.0450")
+        sale = book.sale("X", 2)
+        result = book.follow()
+        self.assertEqual((added(result, sale), result.findings), (D("0.01"), []))
+
+    def test_a_receipt_line_on_two_stock_rows_is_priced_once(self):
+        book = Book()
+        first = book.overseas("X", 2, "50")
+        second = book.overseas("X", 3, "50")
+        book.movements[1] = book.movements[1]._replace(dtl_key=first, doc_key=book.movements[0].doc_key)
+        receipts = [book.receipts[0]._replace(amount=D("250"))]
+        self.assertNotEqual(first, second)
+        sale = book.sale("X")
+        result = book.follow(receipts)
+        self.assertEqual((added(result, sale), result.findings), (D("2.00"), []))
+
+    # 8
+    def test_an_unknown_kind_of_movement_is_named(self):
+        book = Book()
+        book.overseas("X", 5, "50")
+        book.sale("X", 1, kind="ZZ")
+        book.sale("Y", 1, kind="YY")  # carries no cost, so it changes none
+        self.assertEqual([(f.kind, f.doc_type) for f in book.follow().findings], [(oc.UNKNOWN_KIND, "ZZ")])
+
+    def test_a_value_only_adjustment_is_named_and_never_corrects_twice(self):
+        for value, left in (("6", "4"), ("10", "0"), ("25", "0")):  # part of what is missing, all of it, more than it
+            with self.subTest(value=value):
+                book = Book()
+                book.overseas("X", 5, "50")  # 10.00 missing
+                book.value_only("X", value)
+                book.v[("X", "HQ")] += D(value)
+                sale = book.sale("X", 1)
+                result = book.follow()
+                self.assertEqual(self.kinds(result), {oc.VALUE_ONLY: 1})
+                self.assertEqual(added(result, sale), D(left) / 5)
+                self.assertEqual(result.totals["made_good"], D(10) - D(left))
+                self.assert_adds_up(result)
+
+    def test_a_value_only_adjustment_that_autocount_did_not_average_in_changes_nothing(self):
+        book = Book()
+        book.overseas("X", 5, "50")
+        book.value_only("X", "6")
+        sale = book.sale("X", 1)  # still at the old average
+        result = book.follow()
+        self.assertEqual((added(result, sale), result.totals["made_good"]), (D("2.00"), 0))
+        self.assertEqual(self.kinds(result), {oc.VALUE_ONLY: 1})
+
+    def test_a_movement_with_neither_quantity_nor_value_is_not_named(self):
+        book = Book()
+        book.overseas("X", 5, "50")
+        book.value_only("X", "0")
+        self.assertEqual(book.follow().findings, [])
+
+    # 9
+    def test_a_delivery_orders_part_follows_the_units_to_each_invoice(self):
+        book = Book()
+        book.overseas("X", 10, "50")
+        whole, pieces, never = book.order("X", 2), book.order("X", 5), book.order("X", 1)
+        one = book.invoice(whole, "X", 2)
+        two, three = book.invoice(pieces, "X", 1), book.invoice(pieces, "X", 4)
+        lost = book.invoice(999, "X", 1)  # its order has no stock movement
+        result = book.follow()
+        self.assertEqual([added(result, doc) for doc in (one, two, three, lost)], [D("4.00"), D("2.00"), D("8.00"), None])
+        self.assertEqual(set(result.sales), {oc.sale_key("IV", doc, "X", "HQ") for doc in (one, two, three)})
+        self.assertTrue(never)
+        self.assertEqual(result.totals["sold"], D("16.00"))  # the order that was never invoiced left the stock too
+        self.assert_adds_up(result)
+
+    # 10
+    def test_an_impossible_cost_moves_no_other_sale_and_shows_the_average(self):
+        wild = D("40000000000.12")  # made up
+
+        def events(book, wrong=True):
+            book.opening("X", 5, "30")
+            book.overseas("X", 5, "50")
+            docs = [book.sale("X", 1)]
+            bad = book._doc()
+            book._move("OS", bad, "X", "HQ", -1, book.average("X", "HQ"))
+            docs += [book.sale("X", 1) for _ in range(3)]
+            book._move("SA", book._doc(), "X", "HQ", 1, book.average("X", "HQ"))
+            docs.append(book.sale("X", 2))
+            if wrong:
+                for i, m in enumerate(book.movements):
+                    if m.doc_key == bad or (m.doc_type == "SA" and i > 2):
+                        book.movements[i] = m._replace(cost=wild, value=m.qty * wild)
+            return docs, bad
+
+        wrong, right = Book(), Book()
+        (docs, bad), (_, _) = events(wrong), events(right, wrong=False)
+        a, b = wrong.follow(), right.follow()
+        for doc in docs:
+            self.assertAlmostEqual(added(a, doc), added(b, doc), places=4)
+        key = oc.sale_key("POS", bad, "X", "HQ")
+        self.assertAlmostEqual(a.sales[key].right, b.sales[key].right, places=4)  # the average, with its part
+        self.assertTrue(a.sales[key].impossible and not b.sales[key].impossible)
+        self.assertAlmostEqual(a.sales[key].on_top_of(wild) + wild, b.sales[key].right, places=4)
+        self.assertEqual(self.kinds(a), {oc.IMPOSSIBLE_COST: 2})
+        self.assertEqual({(f.doc_no, f.item) for f in a.findings if f.doc_type == "OS"}, {("FAKE-OS-%s" % bad, "X")})
+        self.assertLess(abs(a.totals["sold"] + a.totals["other"]), 100)
+        self.assert_adds_up(a)
+
+    def test_an_impossible_cost_without_stock_takes_the_item_lists_cost(self):
+        book = Book(item_costs={"X": D("44")})
+        doc = book.sale("X", 1, kind="OS")
+        book.movements[0] = book.movements[0]._replace(cost=D("5000000"))
+        self.assertEqual(book.follow().sales[oc.sale_key("POS", doc, "X", "HQ")].right, D("44"))
+
+    # 11, the part that needs no database: AutoCount corrected in full, in part, in another way, undone
+    def test_the_right_cost_stays_the_same_whatever_autocount_has_corrected(self):
+        def events(book, corrected=()):
+            docs = []
+            book.opening("X", 5, "30")
+            for n in range(4):
+                book.overseas("X", 6, "50", low=book.low and n not in corrected)
+                docs += [book.sale("X", 2), book.sale("X", 3)]
+            return docs
+
+        right = Book(low=False)
+        docs = events(right)
+        wanted = {m.doc_key: -m.qty * m.cost for m in right.movements if m.doc_type == "IV"}
+        for name, corrected in (("today", ()), ("some receipts", (1, 3)), ("new receipts only", (2, 3)), ("all", (0, 1, 2, 3))):
+            with self.subTest(name):
+                book = Book()
+                self.assertEqual(events(book, corrected), docs)
+                result = book.follow()
+                for m in book.movements:
+                    if m.doc_type == "IV":
+                        self.assertLessEqual(abs(-m.qty * m.cost + added(result, m.doc_key) - wanted[m.doc_key]), CENT)
+                self.assertEqual(any(cents(s.added) for s in result.sales.values()), len(corrected) < 4)
+                self.assertEqual((result.counts["estimates"], result.counts["no_history"]), (0, 0))
+
+    def test_sales_already_at_the_full_cost_get_nothing_while_the_receipts_are_still_low(self):
+        low, right = Book(), Book(low=False)
+        for book in (low, right):
+            book.overseas("X", 6, "50")
+            book.sale("X", 2)
+            book.sale("X", 1)
+        mixed = [b if b.doc_type == "IV" else a for a, b in zip(low.movements, right.movements)]
+        result = oc.follow(mixed, low.receipts, {}, [])
+        self.assertEqual([s.added for s in result.sales.values()], [0, 0])
+
+    def test_receipts_corrected_but_sales_not_worked_out_again_show_as_estimates(self):
+        low, right = Book(), Book(low=False)
+        for book in (low, right):
+            book.opening("X", 5, "30")
+            book.overseas("X", 6, "50")
+            for _ in range(4):
+                book.sale("X", 1)
+        mixed = [b if b.doc_type == "GR" else a for a, b in zip(low.movements, right.movements)]
+        self.assertEqual(low.follow().estimate_share, 0)
+        result = oc.follow(mixed, low.receipts, {}, [])
+        self.assertEqual(result.counts["estimates"], 4)
+        self.assertEqual(result.estimate_share, 1)
+
+    # 12
+    def test_made_up_ledgers_match_the_same_ledger_keyed_right(self):
+        for seed in (7, 11, 23, 42):
+            for short in (False, True):
+                with self.subTest(seed=seed, short=short):
+                    events, item_costs = random_events(seed, short)
+                    book, result, wanted = pair(events, item_costs=item_costs)
+                    self.assertGreater(sum(m.doc_type == "IV" for m in book.movements), 1300)
+                    self.assert_right(result, wanted)
+                    total = sum((s.added for s in result.sales.values()), D(0))
+                    self.assertGreater(total, 1000)
+                    self.assertLessEqual(abs(total - sum(wanted.values())), CENT)
+                    self.assert_adds_up(result)
+
+    # -- what could not be followed ---------------------------------------------------------------
+    def test_only_rows_of_items_that_ever_came_from_overseas_count_as_doubtful(self):
+        book = Book()
+        for item in ("X", "Y"):
+            book.opening(item, 5, "30")
+        book.overseas("X", 5, "50")  # 2.00 on 48.00
+        docs = [book.sale(item, 1) for item in ("X", "Y")]
+        for i in (-2, -1):
+            book.movements[i] = book.movements[i]._replace(cost=D("60"))  # nothing explains this cost
+        result = book.follow()
+        self.assertEqual(result.counts, {"followed": 0, "estimates": 1, "no_history": 0})
+        x, y = (result.sales[oc.sale_key("IV", doc, item, "HQ")] for doc, item in zip(docs, "XY"))
+        self.assertEqual((y.not_followed, y.could_be_off), (0, 0))
+        self.assertEqual(x.not_followed, D("60"))
+        whole = D("60") * 2 / 48  # the share the overseas receipts lack, on this sale's cost
+        self.assertAlmostEqual(x.could_be_off, max(x.added, whole - x.added), places=6)
+
+    def test_keys_ignore_case_and_outer_spaces_like_the_database(self):
+        book = Book()
+        book.overseas("X", 5, "50")
+        doc = book.sale("X")
+        book.movements[1] = book.movements[1]._replace(item="x ", location="hq")
+        self.assertEqual(added(book.follow(), doc, item=" X", loc="Hq"), D("2.00"))
+
+
+def random_events(seed, short):
+    """About 1,500 sales of 40 made-up items: overseas and local receipts, transfers, returns, opening stock."""
+    R = random.Random(seed)
+    items = ["I%d" % i for i in range(40)]
+    item_costs = {i: D(R.randint(500, 9000)) / 100 for i in items}
+    onhand, steps, sales = Counter(), [], []
+    for i in items:
+        if R.random() < .6:
+            n = R.randint(2, 20)
+            steps.append(("opening", i, n, item_costs[i]))
+            onhand[i, "HQ"] += n
+    for n in range(2300 if short else 3600):
+        i, x, loc = R.choice(items), R.random(), R.choice(["HQ", "A", "B"])
+        if x < .06:
+            units = R.randint(10, 50)
+            price = (item_costs[i] * R.randint(90, 115) / 100).quantize(D("0.0001"))
+            steps.append(("overseas" if R.random() < .7 else "local", i, units, price))
+            onhand[i, "HQ"] += units
+        elif x < .25:
+            units, to = R.randint(1, 8), loc if loc != "HQ" else "A"
+            if onhand[i, "HQ"] >= units:
+                steps.append(("transfer", i, units, to))
+                onhand[i, "HQ"] -= units
+                onhand[i, to] += units
+        elif x < .32 and sales:
+            ref, item, at, units = sales.pop(R.randrange(len(sales)))
+            steps.append(("back", item, units, at, ref))
+            onhand[item, at] += units
+        else:
+            units = R.randint(1, 3)
+            if short or onhand[i, loc] >= units:
+                steps.append(("sale", i, units, loc, "ORDER-%d" % n))
+                onhand[i, loc] -= units
+                sales.append(("ORDER-%d" % n, i, loc, units))
+
+    def play(book):
+        for name, *args in steps:
+            getattr(book, name)(*args)
+    return play, item_costs
+
+
+if __name__ == "__main__":
+    unittest.main()

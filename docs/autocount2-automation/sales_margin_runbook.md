@@ -43,11 +43,12 @@ One CSV row per AutoCount document and item code (the AMD report's own row shape
 | `order_id`, `mp_order_id` | The AMD "Order ID" and the marketplace order number (required for marketplace documents) |
 | `debtor_code`, `company_name` | The customer account and its name |
 | `item_code`, `item_description`, `item_group` | The item, its master description (not the line text) and its item group |
-| `qty`, `subtotal`, `cost` | Signed: credit notes and returns are negative. `subtotal` is the ex-GST local SubTotal, `cost` the stock cost |
+| `qty`, `subtotal`, `cost` | Signed: credit notes and returns are negative. `subtotal` is the ex-GST local SubTotal, `cost` AutoCount's own stock cost |
 | `location`, `outlet` | Stock location and till outlet (blank when not used) |
 | `last_modified` | The document header's last save time (local, ISO) |
 | `source_ref` | Optional: the till receipt a cash sale or invoice was made from (double-count guard) |
 | `item_category`, `item_brand` | Optional: the item master's category and brand (the S2 extract writes them). Older archived files without them still build; the per-day file then leaves them blank |
+| `cost_added` | Optional: what the extract adds to `cost` so that goods from overseas suppliers are at the supplier's full price ([how](sales_extract_runbook.md#goods-from-overseas-suppliers)). Every output shows `cost` + `cost_added`. Blank or missing counts as 0 |
 
 Fixture: `tests/fixtures/sales_margin_lines.fake.fixture`.
 
@@ -108,7 +109,7 @@ Per document (one invoice or one credit note) of the marketplace view (discounts
 3. **Discount share** = the document's voucher and discount total x weight. **Net sale** = SubTotal + discount share.
 4. **Fee share** = the document's fee total x weight. **Profit after fees** = net sale - cost + fee share.
 5. Shares are whole cents; leftover cents go to the largest remainders (ties: the earlier line), so every document still adds up exactly.
-6. **Cost never changes.**
+6. **Sharing never changes cost.**
 
 Margins use the finance team's denominators: net margin = (net sale - cost) / net sale; margin after fees = profit after fees / net sale.
 
@@ -140,7 +141,7 @@ Each platform's month is **Provisional** until its rule passes; the first reason
 
 **Held orders tile:** with the Unicart+ status, "N Lazada orders awaiting reconciliation (S$X ex-GST)", or "(value not available)" when the tax basis is unknown. These orders are not in AutoCount yet, so they are not in sales, margin or items: the tile only says the month is understated. Without the status: "Lazada reconciliation status not available; month final by re-save window (5 Jan)".
 
-**Once Final, always Final:** with `--previous-feed`, a month that was Final stays Final. If its documents change later (a fingerprint of every line's SubTotal and cost), the change is added to `restated` with the time it was seen.
+**Once Final, always Final:** with `--previous-feed`, a month that was Final stays Final. If its documents change later (a fingerprint of every line's SubTotal and AutoCount's own cost, without `cost_added`), the change is added to `restated` with the time it was seen.
 
 ## Outputs
 
@@ -177,6 +178,8 @@ Under `--out-dir`:
 - `stores`: `views`, `weeks[]` (up to 8 complete weeks, newest first) and `months[]`, each with per-view `sales`, `documents`, `returns_documents`, `units`, `average_basket`, `top_items`, `top_brands`; `weekly_file`.
 - `location_views[]`: per overlay view and month, `by_channel` sales, discounts, fees, other charges, units and documents. `fees` are marketplace fees (0 on every other channel); `other_charges` (live at the next sales repin, not yet in the delivered feed; read it by name, 0 when absent) are fee-coded lines on other channels, today Shopify shipping: not sales, not fees, the same rule as the per-item file.
 - `customer_groups`: `groups`, `channels`, `default_group` and `months[]`, each with `by_group.<name>` and `unmatched`: `sales` (SubTotal, discounts included), `discounts`, `cost`, `units`, `documents`, `customers` (counts). Per month the groups add up to the split channels' lines. Empty lists without the setting.
+- `cost_added[]`, one per month (built, live at the next sales repin): what was added to AutoCount's cost for goods from overseas suppliers, `all_channels` and per `platforms`; `not_followed` (cost that could not be followed to a receipt) and `points_at_most` (how many points too high that could make the month's margin). A replaced impossible cost is not counted in it.
+- `cost_note`: the line shown beside every margin; absent when there is nothing to say. The settings' `cost_note`, then the note on goods from overseas suppliers. Each month's workbooks carry that month's own amounts per platform instead.
 - `placeholder_items[]`: `month`, `channel`, `doc_type`, `doc_no`, `date`, `item_code`, `qty`, `sales`, `cost` of every line on a placeholder item.
 
 Money is rounded to cents and ratios to 6 places; amounts are signed as in AutoCount.

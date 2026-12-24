@@ -270,6 +270,23 @@ class ItemDaysVariantTest(TempDirCase):
             fees += sum(u[3] for u in data["unallocated"] if u[0] == m["month"] and u[1] == 0)
             self.assertEqual(fees, sum(cents(p["fees"]) for p in m["platforms"].values()), m["month"])
 
+    def test_goods_from_overseas_carry_their_added_cost(self):
+        """#520 row 66: the file, its tie-out with the feed and its basis text."""
+        header, rows = self.fixture_rows()
+        for r in rows:
+            r["cost_added"] = "3.10" if (r["doc_no"], r["item_code"]) == ("IV-2610-0001", "ZP001") else "0"
+        before = self.ok()
+        plain = load(before)[1]
+        shutil.rmtree(before.out)
+        run = self.ok(lines=[self.write_lines("added.csv", header + ["cost_added"], rows)])
+        data = load(run)[1]
+        self.assertIn("goods from overseas suppliers at the supplier's full price", data["basis"])
+        old, new = (find(rows_as_dicts(d), "2026-10-01", "marketplace", "ZP001") for d in (plain, data))
+        self.assertEqual(new["cost"] - old["cost"], 310)
+        self.assertEqual({k: v for k, v in new.items() if k != "cost"}, {k: v for k, v in old.items() if k != "cost"})
+        october = sum(r["cost"] for r in rows_as_dicts(data) if r["channel_name"] == "marketplace" and r["date"][:7] == "2026-10")
+        self.assertEqual(october, cents(run.month("2026-10")["whole"]["cost"]))
+
     def test_part_cent_costs_round_so_the_month_still_ties(self):
         # Shopee October: 40.0025 + 5.0025 + 30.50 + ... = 75.505 -> 75.51 (rounding each row would give
         # 75.50). Lazada October: 8.0051 + ... = 89.5051 -> 89.51. Rounded per platform, as the feed

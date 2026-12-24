@@ -27,6 +27,10 @@ not yet invoiced. Counts only, in the manifest; no figure in the feed or the wor
 It also reads the cost AutoCount has now for each document of a kept month and says how many differ from
 the archived file ("cost moved since Final", #520 row 43): AutoCount works costs out again without
 saving the document, so (a) cannot see it. The kept month stays as it was here too.
+Goods from overseas suppliers (#520 row 66): AutoCount takes some of their receipts into stock below the
+supplier's price. The job reads the stock movements once a night, works out what each of these receipts lacks
+and adds it to the sales it reaches, in the line files' column cost_added (scripts/overseas_cost.py). The
+column cost stays AutoCount's own. Nothing is written to AutoCount.
 It also notes when the newest Shopee, Lazada and Shopify invoice was created (a time per channel,
 nothing else), so the daily health check can say when SiteGiant stops posting one (#520 row 11a).
 
@@ -43,8 +47,8 @@ Safety contract (docs/autocount2-automation/sales_extract_runbook.md):
 * Fail closed: two documents with one number, cash sales or debit notes in a window (not yet
   supported), a builder failure or a failed archive write publish nothing.
 * Console output, the manifest and last_run_status.json carry counts, sums per month, hashes and
-  status texts and the builder's warnings (item codes only): never a customer name or code or a
-  document number.
+  status texts and warnings (item codes only): never a customer name or code or a document number.
+  overseas_cost_check.json names documents and stays in the archive folder.
 * Error alerts are off by default. When on, a failed run or a failed Drive delivery POSTs at most
   one sanitized xb.ac2.sales_alert.v1 event (closed codes only) to an n8n webhook that emails it
   through the shared XB Ops Alert Email sub-workflow (system AC2-SALES). A still-open problem
@@ -68,6 +72,7 @@ import subprocess
 import sys
 import time
 import uuid
+from collections import Counter
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -79,6 +84,7 @@ if str(SCRIPT_DIR) not in sys.path:
 # Reuse, unchanged: settings helpers, identity check, SQL error classes, verified publish, lock and
 # alert helpers of the stock exporter (the AR/AP export does the same).
 import autocount_stock_balance_hourly as stock  # noqa: E402
+import overseas_cost  # noqa: E402
 import sales_margin_build as builder  # noqa: E402
 import sales_margin_model as model  # noqa: E402
 from autocount_stock_extract import sanitize_error  # noqa: E402
@@ -108,6 +114,10 @@ STAGING_DIR = "staging"
 LAST_FAILED_DIR = "last_failed_run"
 CHANGED_SINCE_FINAL_NAME = "changed_since_final.json"
 ITEM_BRANDS_NAME = "item_brands.json"
+COST_NOT_FOLLOWED_NAME = "cost_not_followed.json"
+# Names the documents behind the overseas cost warnings. It stays in the archive folder on this computer: the
+# status and the manifest go to Drive and carry no document number.
+OVERSEAS_CHECK_NAME = "overseas_cost_check.json"
 # Where a kept month's "last read" time came from: recorded by an earlier run, or (first run after
 # this change only) the newest document change inside its archived file, which can only be earlier.
 READ_AT_RECORDED = "recorded"
@@ -115,7 +125,11 @@ READ_AT_FROM_FILE = "latest_change_in_file"
 READ_AT_UNKNOWN = "unknown"
 # The line dataset the builder reads, plus the item category and brand for the top-sellers view
 # (the builder accepts both as optional columns).
-EXTRACT_COLUMNS = model.LINE_COLUMNS + ("item_category", "item_brand")
+# cost_added is what goes on top of AutoCount's own cost (cost) for goods from overseas suppliers (overseas_cost.py).
+EXTRACT_COLUMNS = model.LINE_COLUMNS + ("item_category", "item_brand", "cost_added")
+COST_ADDED_PLACES = Decimal("0.00000001")  # as fine as AutoCount's own cost
+# Estimates among the sales of overseas goods: say so when their share passes twice the first night's, and this.
+ESTIMATE_SHARE_FLOOR = 0.02
 NO_ITEM_CODE = "NO-ITEM-CODE"
 NO_ITEM_DESCRIPTION = "Line without an item code"
 
@@ -334,6 +348,35 @@ POS_COST_NOW_QUERY = (
 # The brand each item has in AutoCount now (#292). A kept month's file keeps the brand of the night it was
 # read, so a brand filled later would never reach it. The same two columns the invoice query reads. No marker.
 ITEM_BRANDS_QUERY = "SELECT i.ItemCode, i.ItemBrand FROM dbo.Item AS i WHERE i.ItemBrand <> N''"
+# Goods from overseas suppliers at the supplier's full price (#520 row 66, overseas_cost.py). Every stock movement
+# since the first one, with the document number and order of a sale; columns proven by the read-only VM checks of
+# 24 Dec 2026. No marker.
+STOCK_MOVEMENTS_QUERY = (
+    "SELECT s.StockDTLKey, s.DocType, s.DocKey, s.DtlKey, s.DocDate, s.ItemCode, s.Location, s.Qty, s.Cost, s.TotalCost, "
+    "COALESCE(iv.DocNo, cn.DocNo, p.DocNo) AS DocNo, COALESCE(iv.UDF_MpOrderId, cn.UDF_MpOrderId) AS OrderRef "
+    "FROM dbo.StockDTL AS s "
+    "LEFT JOIN dbo.IV AS iv ON s.DocType = N'IV' AND iv.DocKey = s.DocKey "
+    "LEFT JOIN dbo.CN AS cn ON s.DocType = N'CN' AND cn.DocKey = s.DocKey "
+    "LEFT JOIN dbo.Pos AS p ON s.DocType = N'OS' AND p.DocKey = s.DocKey"
+)
+# Lines of goods receipts and supplier invoices in another currency than SGD: the line amount as keyed, in S$.
+OVERSEAS_RECEIPTS_QUERY = (
+    "SELECT N'GR' AS DocType, x.DocNo, t.DtlKey, t.LocalSubTotal AS Amount FROM dbo.GR AS x "
+    "INNER JOIN dbo.GRDTL AS t ON t.DocKey = x.DocKey WHERE x.Cancelled = N'F' AND x.CurrencyCode <> N'SGD' "
+    "UNION ALL SELECT N'PI' AS DocType, x.DocNo, t.DtlKey, t.LocalSubTotal AS Amount FROM dbo.PI AS x "
+    "INNER JOIN dbo.PIDTL AS t ON t.DocKey = x.DocKey WHERE x.Cancelled = N'F' AND x.CurrencyCode <> N'SGD'"
+)
+# The item list's cost of one stock unit: AutoCount takes it when an item has no stock.
+ITEM_COSTS_QUERY = "SELECT u.ItemCode, u.Cost FROM dbo.ItemUOM AS u WHERE u.Rate = 1 AND u.Cost <> 0"
+# Which delivery order line each invoice line was made from. DocTransfer keeps its rows after an undo, so only
+# invoices that stand count. IVDTL.FromDocDtlKey is empty: never use it.
+ORDER_LINKS_QUERY = (
+    "SELECT x.DocKey, x.DocNo, l.ItemCode, l.Location, t.FromDocDtlKey AS OrderLine, t.Qty AS Units "
+    "FROM dbo.DocTransfer AS t INNER JOIN dbo.IVDTL AS l ON l.DtlKey = t.ToDocDtlKey "
+    "INNER JOIN dbo.IV AS x ON x.DocKey = l.DocKey "
+    "WHERE t.ToDocType = N'IV' AND t.FromDocType = N'DO' AND x.Cancelled = N'F'"
+)
+OVERSEAS_QUERIES = ("stock_movements", "overseas_receipts", "item_costs", "order_links")
 # Query name -> (text, marker count).
 CHECK_QUERIES = {
     "changed_since_read": (CHANGED_SINCE_READ_QUERY, 6),
@@ -342,6 +385,10 @@ CHECK_QUERIES = {
     "cost_now": (COST_NOW_QUERY, 4),
     "pos_cost_now": (POS_COST_NOW_QUERY, 2),
     "item_brands": (ITEM_BRANDS_QUERY, 0),
+    "stock_movements": (STOCK_MOVEMENTS_QUERY, 0),
+    "overseas_receipts": (OVERSEAS_RECEIPTS_QUERY, 0),
+    "item_costs": (ITEM_COSTS_QUERY, 0),
+    "order_links": (ORDER_LINKS_QUERY, 0),
 }
 
 # Contract: one SELECT each. No write or DDL keyword, no INTO, EXEC, separator or comment. Same
@@ -839,7 +886,9 @@ def to_line_rows(month, invoice_rows, pos_rows):
                 "last_modified": _local_time(row.get("LastModified")),
                 "item_category": _text(row.get("ItemCategory")),
                 "item_brand": _text(row.get("ItemBrand")),
+                "cost_added": Decimal(0),
                 "_source_lines": int(_number(row.get("SourceLines"))),
+                "_sale_key": overseas_cost.sale_key(doc_type, row.get("DocKey"), row.get("ItemCode"), row.get("Location")),
             })
     lines.sort(key=lambda r: (r["doc_date"], r["doc_type"], r["doc_no"], r["item_code"], r["location"]))
     return lines
@@ -942,25 +991,159 @@ def changed_summary(rows, since, basis):
             "last_change": last.isoformat() if last else None}
 
 
-def cost_moved(archived_body, rows):
+class OverseasCosts:
+    """The overseas cost rules (overseas_cost.py) on one night's rows: gives each line its cost_added, says what a
+    kept month's documents need now, and collects what a person should look at."""
+
+    def __init__(self, rows, first_month):
+        self.result = overseas_cost.follow(
+            [overseas_cost.Movement(
+                key=int(_number(r.get("StockDTLKey"))), doc_type=_text(r.get("DocType")), doc_key=r.get("DocKey"),
+                dtl_key=r.get("DtlKey"), day=r.get("DocDate"), item=_text(r.get("ItemCode")), location=_text(r.get("Location")),
+                qty=_number(r.get("Qty")), cost=_number(r.get("Cost")), value=_number(r.get("TotalCost")),
+                order_ref=_text(r.get("OrderRef")) or None, doc_no=_text(r.get("DocNo")) or None)
+             for r in rows["stock_movements"]],
+            [overseas_cost.Receipt(_text(r.get("DocType")), r.get("DtlKey"), _number(r.get("Amount")), _text(r.get("DocNo")))
+             for r in rows["overseas_receipts"]],
+            {_text(r.get("ItemCode")): _number(r.get("Cost")) for r in rows["item_costs"]},
+            [overseas_cost.OrderLink(r.get("DocKey"), _text(r.get("ItemCode")), _text(r.get("Location")), r.get("OrderLine"),
+                                     _number(r.get("Units")), _text(r.get("DocNo"))) for r in rows["order_links"]])
+        self.documents = {}  # (doc type, doc no) -> its sales
+        for key, sale in self.result.sales.items():
+            self.documents.setdefault((key[0], sale.doc_no), []).append(sale)
+        # An impossible cost before the first month the reports show changes nothing in them.
+        start = month_window(first_month)[0].date()
+        self.findings = [f for f in self.result.findings
+                         if f.kind != overseas_cost.IMPOSSIBLE_COST or _day(f.day) >= start]
+        self.unmoved = []  # lines with a cost that the stock ledger does not know
+        self.months = {}
+
+    def price(self, month, lines):
+        """Fill cost_added of a month's lines."""
+        sales = []
+        for line in lines:
+            sale = self.result.sales.get(line["_sale_key"])
+            if sale:
+                sales.append(sale)
+                line["cost_added"] = sale.on_top_of(line["cost"], line["qty"]).quantize(COST_ADDED_PLACES)
+            elif line["cost"]:
+                self.unmoved.append(line)
+        self._count(month, sales, sum(1 for line in lines if line["cost_added"]))
+
+    def kept(self, month, cost_rows):
+        """Count a kept month's documents, given its cost_now rows. Returns {(doc type, doc no): its sales}."""
+        documents = {key: self.documents.get(key, []) for key in
+                     ((_text(r.get("DocType")), _text(r.get("DocNo"))) for r in cost_rows)}
+        self._count(month, [sale for sales in documents.values() for sale in sales], None)
+        return documents
+
+    def _count(self, month, sales, lines_added):
+        self.months[month] = {
+            "lines_added": lines_added, "estimates": sum(s.estimates for s in sales),
+            "no_history": sum(s.no_history for s in sales),
+            "not_followed": sum((s.not_followed for s in sales), Decimal(0)),
+            "could_be_off": sum((s.could_be_off for s in sales), Decimal(0))}
+
+    def jumped(self, first_share):
+        return self.result.estimate_share > max(2 * first_share, ESTIMATE_SHARE_FLOOR)
+
+    def for_builder(self, first_share):
+        """What the builder needs for the note beside the margins."""
+        return {"estimates_jumped": self.jumped(first_share),
+                "months": {m: {k: str(c[k].quantize(COST_ADDED_PLACES)) for k in ("not_followed", "could_be_off")}
+                           for m, c in sorted(self.months.items())}}
+
+    def summary(self, first_share):
+        """Counts only, for the status and the manifest."""
+        kinds = Counter(f.kind for f in self.findings)
+        return {"receipts_left_out": kinds[overseas_cost.LEFT_OUT], "impossible_costs": kinds[overseas_cost.IMPOSSIBLE_COST],
+                "values_without_quantity": kinds[overseas_cost.VALUE_ONLY],
+                "unknown_movements": kinds[overseas_cost.UNKNOWN_KIND], "sales_without_movement": len(self.unmoved),
+                "estimate_share": round(self.result.estimate_share, 6), "first_estimate_share": first_share,
+                "months": {m: {k: c[k] for k in ("lines_added", "estimates", "no_history")}
+                           for m, c in sorted(self.months.items())}}
+
+    def warnings(self, first_share):
+        """Plain words, with item codes. The documents are named in OVERSEAS_CHECK_NAME."""
+        def items(codes):
+            codes = sorted(set(codes))
+            return ", ".join(codes[:10]) + (" and %d more" % (len(codes) - 10) if len(codes) > 10 else "")
+        texts = (
+            (overseas_cost.LEFT_OUT, "%d overseas receipt line(s) do not look right, so their goods stay at AutoCount's cost"),
+            (overseas_cost.IMPOSSIBLE_COST, "%d stock movement(s) have an impossible cost in AutoCount; the reports use the average"),
+            (overseas_cost.VALUE_ONLY, "%d stock adjustment(s) change a value without a quantity"),
+            (overseas_cost.UNKNOWN_KIND, "%d stock movement(s) are of a kind this job does not know"),
+        )
+        out = []
+        for kind, text in texts:
+            found = [f for f in self.findings if f.kind == kind]
+            if found:
+                out.append("%s (items %s)" % (text % len(found), items(f.item for f in found)))
+        if self.unmoved:
+            out.append("%d sale line(s) have a cost but no stock movement and no delivery order, so nothing is added to them "
+                       "(items %s)" % (len(self.unmoved), items(line["item_code"] for line in self.unmoved)))
+        if self.jumped(first_share):
+            out.append("%.1f%% of the sales of overseas goods are estimates, against %.1f%% on the first night. AutoCount's costs "
+                       "may be partly corrected: ask for its cost recalculation"
+                       % (100 * self.result.estimate_share, 100 * first_share))
+        return ["overseas_cost: %s. Documents: %s in the archive folder" % (text, OVERSEAS_CHECK_NAME) for text in out]
+
+    def check_file(self, as_of):
+        """Names the documents and shows that the amounts add up. Private: it stays in the archive folder."""
+        return {"as_of_local": as_of,
+                "findings": [{"kind": f.kind, "doc_type": f.doc_type, "doc_key": f.doc_key, "doc_no": f.doc_no, "item_code": f.item,
+                              "date": _day(f.day).isoformat()} for f in self.findings],
+                "sales_without_movement": [{k: line[k] for k in ("doc_type", "doc_no", "doc_date", "item_code", "location")}
+                                           for line in self.unmoved],
+                "totals": {k: _plain(v.quantize(Decimal("0.01"))) for k, v in self.result.totals.items()},
+                "sales_movements": dict(self.result.counts)}
+
+
+def first_estimate_share(previous_manifest, tonight):
+    """The share of estimates on the first night, carried from manifest to manifest."""
+    try:
+        share = previous_manifest["data_checks"]["overseas_cost"]["first_estimate_share"]
+    except (KeyError, TypeError):
+        share = None
+    return share if isinstance(share, (int, float)) and not isinstance(share, bool) else round(tonight, 6)
+
+
+def cost_moved(archived_body, rows, documents=None):
     """How far the cost of one kept month has moved since it was read: its archived file against the cost
     AutoCount has now for each document (rows of the cost_now queries). Pure.
 
-    Documents are compared to the cent. One that is only on one side (added, cancelled or moved to another
+    Both sides include what is added for goods from overseas suppliers (documents: {(doc type, doc no): its
+    overseas_cost.Sale list}), so a cost that AutoCount has since corrected does not read as moved. A document with
+    such goods may differ by the rounding of the average: a cent for each of those lines, two at least. Every other
+    document is compared to the cent. One that is only on one side (added, cancelled or moved to another
     month) counts too. Till receipts count only when the archived file has them: a month read before
     they were switched on is not short of them."""
     cents = Decimal("0.01")
     then, now = {}, {}
+    then_lines, now_lines = Counter(), Counter()  # lines with an added part
     for row in csv.DictReader(io.StringIO(gzip.decompress(archived_body).decode("utf-8"), newline="")):
         key = (row["doc_type"], row["doc_no"])
-        then[key] = then.get(key, Decimal(0)) + Decimal(row["cost"])
+        added = Decimal(row.get("cost_added") or 0)
+        then[key] = then.get(key, Decimal(0)) + Decimal(row["cost"]) + added
+        then_lines[key] += added != 0
     kinds = {"IV", "CN"} | {doc_type for doc_type, _ in then}
     for row in rows:
         key = (_text(row.get("DocType")), _text(row.get("DocNo")))
         if key[0] in kinds:
             now[key] = now.get(key, Decimal(0)) + _number(row.get("Cost"))
-    moved = [key for key in then.keys() | now.keys()
-             if then.get(key, Decimal(0)).quantize(cents) != now.get(key, Decimal(0)).quantize(cents)]
+    for key in now:
+        for added in (sale.on_top_of(sale.book) for sale in (documents or {}).get(key, ())):
+            now[key] += added
+            now_lines[key] += added.quantize(COST_ADDED_PLACES) != 0
+
+    def differs(key):
+        before, after = then.get(key, Decimal(0)), now.get(key, Decimal(0))
+        added_lines = max(then_lines[key], now_lines[key])
+        if added_lines and key in then and key in now:
+            return abs(before - after) > cents * max(added_lines, 2)
+        return before.quantize(cents) != after.quantize(cents)
+
+    moved = [key for key in then.keys() | now.keys() if differs(key)]
     before, after = (sum(part.values(), Decimal(0)).quantize(cents) for part in (then, now))
     return {"documents": len(moved), "then": float(before), "now": float(after), "change": float(after - before)}
 
@@ -1070,7 +1253,7 @@ def combined_delivery(statuses):
 
 
 def run_builder(python, settings_path, line_paths, out_dir, as_of, data_from, previous_feed, timeout,
-                changed_since_final=None, item_brands=None):
+                changed_since_final=None, item_brands=None, cost_not_followed=None):
     """Run the builder as a child process. Returns (exit code, parsed JSON summary or None).
     -I: isolated mode, so no module is picked up from the working folder or PYTHONPATH."""
     argv = [python, "-I", str(BUILDER_SCRIPT), "--settings", str(settings_path), "--out-dir", str(out_dir),
@@ -1079,6 +1262,8 @@ def run_builder(python, settings_path, line_paths, out_dir, as_of, data_from, pr
         argv += ["--changed-since-final", str(changed_since_final)]
     if item_brands is not None:
         argv += ["--item-brands", str(item_brands)]
+    if cost_not_followed is not None:
+        argv += ["--cost-not-followed", str(cost_not_followed)]
     for path in line_paths:
         argv += ["--lines", str(path)]
     try:
@@ -1131,7 +1316,14 @@ class SalesExtractRun:
         folder = self.archive_root / LINES_DIR
         if not folder.is_dir():
             return set()
-        return {m.group(1) for m in (LINE_FILE_RE.match(p.name) for p in folder.iterdir()) if m}
+        return {m.group(1) for m in (LINE_FILE_RE.match(p.name) for p in folder.iterdir())
+                if m and self._has_added_cost(folder / m.group(0))}
+
+    @staticmethod
+    def _has_added_cost(path):
+        """A month read before cost_added existed does not count as archived, so it is read again."""
+        with gzip.open(path, "rt", encoding="utf-8", newline="") as file:
+            return "cost_added" in next(csv.reader(file), ())
 
     def previous_feed(self):
         path = self.archive_root / FEED_NAME
@@ -1205,8 +1397,8 @@ class SalesExtractRun:
     @staticmethod
     def _read_checks(session, checks_for, accounts=None, include_pos=False):
         """Read once: per kept month its changed documents and the cost its documents have now, DO units not
-        invoiced, when each channel's newest invoice was created and every item's brand now. The costs are only
-        compared here."""
+        invoiced, when each channel's newest invoice was created, the stock movements behind the cost of overseas
+        goods and every item's brand now. The month's costs are only compared here."""
         changed, costs = {}, {}
         for month, since in sorted((checks_for() if checks_for else {}).items()):
             start, end = month_window(month)
@@ -1218,7 +1410,8 @@ class SalesExtractRun:
         arrivals = {channel: [row for code in codes for row in session.read_check("newest_invoice_created", (code,))]
                     for channel, codes in (accounts or {}).items()}
         return {"changed": changed, "costs": costs, "delivered": session.read_check("delivered_not_invoiced", ()),
-                "arrivals": arrivals, "item_brands": SalesExtractRun._read_item_brands(session)}
+                "arrivals": arrivals, "overseas": {name: session.read_check(name, ()) for name in OVERSEAS_QUERIES},
+                "item_brands": SalesExtractRun._read_item_brands(session)}
 
     @staticmethod
     def _read_item_brands(session):
@@ -1263,6 +1456,8 @@ class SalesExtractRun:
             "changed_since_final": None,
             # Kept months whose cost is no longer what was read: {month: documents}.
             "cost_moved_since_final": None,
+            # Goods from overseas suppliers at the supplier's full price: counts only.
+            "overseas_cost": None,
         }
         lock_path = None
         staging = None
@@ -1304,6 +1499,7 @@ class SalesExtractRun:
             staging = self.archive_root / STAGING_DIR / self.run_id
             (staging / LINES_DIR).mkdir(parents=True)
             month_files, summaries = {}, {}
+            overseas = OverseasCosts(snapshot["checks"]["overseas"], first_month)
             for month in plan["read"]:
                 data = snapshot["data"][month]
                 for row in data["other_documents"]:
@@ -1311,6 +1507,7 @@ class SalesExtractRun:
                         raise RunFailure(FAILURE_UNSUPPORTED_DOCUMENTS,
                                          "%s has %s documents, which this job does not extract yet" % (month, _text(row.get("DocType"))))
                 lines = to_line_rows(month, data["invoice_lines"], data["pos_lines"])
+                overseas.price(month, lines)
                 body = render_lines(lines)
                 path = self.line_path(staging / LINES_DIR, month)
                 path.write_bytes(body)
@@ -1323,7 +1520,8 @@ class SalesExtractRun:
                 body = path.read_bytes()
                 since, basis = read_at[month]
                 changed[month] = changed_summary(snapshot["checks"]["changed"].get(month), since, basis)
-                changed[month]["cost"] = cost_moved(body, snapshot["checks"]["costs"][month])
+                changed[month]["cost"] = cost_moved(body, snapshot["checks"]["costs"][month],
+                                                    overseas.kept(month, snapshot["checks"]["costs"][month]))
                 summaries[month] = {"source": "kept", "sha256": hashlib.sha256(body).hexdigest(),
                                     # Carried forward only when an earlier run recorded it.
                                     "read_at_local": since.isoformat() if basis == READ_AT_RECORDED else None,
@@ -1342,6 +1540,11 @@ class SalesExtractRun:
                 m: c["cost"]["documents"] for m, c in sorted(changed.items()) if c["cost"]["documents"]}
             changed_path = staging / CHANGED_SINCE_FINAL_NAME
             changed_path.write_bytes(stock.json_bytes(changed))
+            first_share = first_estimate_share(previous_manifest, overseas.result.estimate_share)
+            status["overseas_cost"] = overseas.summary(first_share)
+            self.warnings.extend(overseas.warnings(first_share))
+            not_followed_path = staging / COST_NOT_FOLLOWED_NAME
+            not_followed_path.write_bytes(stock.json_bytes(overseas.for_builder(first_share)))
             brand_rows = snapshot["checks"]["item_brands"]
             brands, brands_path = item_brands(brand_rows or []), None
             if brands:
@@ -1359,7 +1562,7 @@ class SalesExtractRun:
             code, summary = self.builder_runner(
                 self.python, builder_settings, line_paths, out_dir, as_of, first_month + "-01",
                 self.archive_root / FEED_NAME, self.settings["build"]["timeout_seconds"], changed_path,
-                brands_path,
+                brands_path, not_followed_path,
             )
             if code != 0 or not isinstance(summary, dict) or summary.get("status") != "success":
                 cls = summary.get("failure_class") if isinstance(summary, dict) else None
@@ -1406,12 +1609,14 @@ class SalesExtractRun:
                     "customer_group_unmatched": summary.get("customer_group_unmatched"),
                     "placeholder_item_lines": summary.get("placeholder_item_lines"),
                     "channel_last_invoice": arrival_summary(snapshot["checks"]["arrivals"]),
+                    "overseas_cost": status["overseas_cost"],
                 },
                 "outputs": {t: {rel: hashlib.sha256(data).hexdigest() for rel, data in outputs[t]} for t in DELIVERY_TARGETS},
                 "warnings": list(self.warnings),
             }
             archive_set = [(self.line_path(self.archive_root / LINES_DIR, m), month_files[m][1]) for m in sorted(month_files)]
             archive_set.append((self.archive_root / FEED_NAME, feed_bytes))
+            archive_set.append((self.archive_root / OVERSEAS_CHECK_NAME, stock.json_bytes(overseas.check_file(as_of))))
             archive_set.append((self.archive_root / LATEST_MANIFEST_NAME, stock.json_bytes(manifest)))
             status["status"] = "success"
         except RunFailure as exc:
