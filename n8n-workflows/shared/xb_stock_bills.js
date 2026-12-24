@@ -1,0 +1,1113 @@
+// Shared code of the stock bill check (#197 row 24). Edit here, then run
+//   python n8n-workflows/scripts/generate_stock_bills_code.py
+// which copies each named block into the n8n Code nodes that use it (--check in CI).
+//
+// Blocks, in the order a node must carry them (after "decimal" of xb_bill_reader.js and "hash" of xb_ap_approvals.js):
+//   bills    the two tabs, the supplier table, one bill out of its copies (needs decimal)
+//   find     which files to read and which row each invoice belongs to (needs decimal, hash, bills)
+//   compare  one bill against AutoCount's orders and goods received (needs decimal, hash, bills)
+// Nothing here writes anywhere. Amounts and quantities are exact text; an empty text means unknown, never 0.
+
+// ==== BEGIN xb_stock_bills.js block "bills" (generated: edit n8n-workflows/shared/xb_stock_bills.js, then run n8n-workflows/scripts/generate_stock_bills_code.py) ====
+const SB_COLUMNS = ['row_id', 'supplier', 'invoice_no', 'document', 'invoice_date', 'due_date', 'currency', 'goods', 'freight',
+  'other_charges', 'discount', 'tax', 'total', 'file_link', 'other_copies', 'orders', 'receipts', 'result', 'differences', 'difference_count',
+  'checked_at', 'check_id', 'approve', 'approved_check', 'status', 'ac2_invoice', 'use_receipts', 'set_aside', 'note', 'read_files'];
+// People (and the approval page) fill these. The workflows only read them.
+const SB_PEOPLE = ['approve', 'approved_check', 'use_receipts', 'set_aside'];
+const SB_HEAD = ['supplier', 'invoice_no', 'invoice_date', 'due_date', 'currency', 'goods', 'freight', 'other_charges', 'discount',
+  'tax', 'total'];
+const SB_SUPPLIER_COLUMNS = ['supplier', 'creditor_code', 'currency', 'file_name_contains', 'folder_id', 'printed_name',
+  'tax_expected', 'active'];
+const SB_READING_SCHEMA = 'xb.stock_bill_reading.v1';
+const SB_NO_CENTS = ['JPY', 'KRW', 'VND'];
+const SB_ID_RE = /^[A-Za-z0-9_-]{10,100}$/;
+
+const sbText = (value) => String(value === null || value === undefined ? '' : value).replace(/\s+/g, ' ').trim();
+const sbName = (value) => sbText(value).normalize('NFKC').toUpperCase().replace(/[^\p{L}\p{N}]/gu, '');
+// An invoice, order or receipt number as people type it: INV#70001, Inv-70001 and 70001 are the same one.
+const sbKey = (value) => sbName(value).replace(/^(?:INVOICE|INV)(?:NO|NUMBER)?(?=\d)/, '');
+// A number as text, up to 10 decimals (AutoCount keeps 8 in a price). Anything else is null: unknown.
+function sbNum(value) {
+  const m = /^(-?)(\d{1,15})(?:\.(\d{1,10}))?$/.exec(sbText(value));
+  return m ? xbDec.make(BigInt(m[1] + m[2] + (m[3] || '')), (m[3] || '').length) : null;
+}
+// The sum, or null when one of them is unknown.
+const sbSum = (list) => list.reduce((sum, d) => (sum && d ? xbDec.add(sum, d) : null), xbDec.zero);
+const sbPlaces = (currency) => (SB_NO_CENTS.includes(currency) ? 0 : 2);
+const sbMoney = (d, currency) => (d ? xbDec.text(d, sbPlaces(currency)) : '');
+const sbLink = (fileId) => 'https://drive.google.com/file/d/' + fileId + '/view';
+const sbLinkId = (link) => (/\/file\/d\/([A-Za-z0-9_-]{10,100})\//.exec(String(link || '')) || [])[1] || '';
+
+// Rows of one tab by column name. `values` is a Sheets answer (row 1 = headings, UNFORMATTED_VALUE: a ticked box is true).
+function sbReadTab(values, columns) {
+  if (!Array.isArray(values) || !Array.isArray(values[0])) throw new Error('SB_SHEET_COLUMNS: no heading row');
+  const heading = values[0].map(sbText);
+  const col = {};
+  for (const name of columns) {
+    col[name] = heading.indexOf(name);
+    if (col[name] < 0 || heading.lastIndexOf(name) !== col[name]) throw new Error('SB_SHEET_COLUMNS: ' + name);
+  }
+  const rows = values.slice(1).map((cells, i) => ({
+    row: i + 2, cells: Object.fromEntries(columns.map((name) => [name, cells[col[name]] === undefined || cells[col[name]] === null ? '' : cells[col[name]]])),
+  }));
+  return { rows, col };
+}
+function sbColumnLetter(index) {
+  let letters = '';
+  for (let n = index + 1; n > 0; n = Math.floor((n - 1) / 26)) letters = String.fromCharCode(65 + ((n - 1) % 26)) + letters;
+  return letters;
+}
+// The rows that hold a bill, by row_id. A row_id that stands twice belongs to no row: nothing is written to either.
+function sbRowsById(rows) {
+  const byId = new Map();
+  const twice = [];
+  for (const row of rows) {
+    const id = sbText(row.cells.row_id);
+    if (!id) continue;
+    if (byId.has(id)) twice.push(id); else byId.set(id, row);
+  }
+  for (const id of twice) byId.delete(id);
+  return { byId, twice: [...new Set(twice)] };
+}
+// One Sheets batchUpdate body for [{ row, cells }], cell by cell. Never a column that people fill.
+function sbSheetUpdate(tab, col, writes) {
+  const data = [];
+  for (const { row, cells } of writes) {
+    for (const [name, value] of Object.entries(cells)) {
+      if (SB_PEOPLE.includes(name) || !(name in col)) throw new Error('SB_WRITE_COLUMN: ' + name);
+      data.push({ range: "'" + tab.replace(/'/g, "''") + "'!" + sbColumnLetter(col[name]) + row, values: [[value]] });
+    }
+  }
+  return { valueInputOption: 'RAW', data };
+}
+// After a write: which rows do not hold what was written (moved by a sort, or changed by hand)?
+function sbNotWritten(rows, wanted) {
+  const { byId } = sbRowsById(rows);
+  return wanted.filter(({ row_id: id, cells }) => {
+    const row = byId.get(id);
+    return !row || Object.entries(cells).some(([name, value]) => String(row.cells[name]) !== String(value));
+  }).map(({ row_id: id }) => id);
+}
+
+// The supplier table. `problem` says in plain words why a row cannot be used; a row that is not active is left out.
+function sbSuppliers(rows) {
+  const yes = (value) => value === true || /^(yes|true)$/i.test(sbText(value));
+  const parts = (value) => sbText(value).split('|').map(sbText).filter(Boolean);
+  const list = rows.filter(({ cells }) => yes(cells.active)).map(({ row, cells }) => {
+    const folder = sbText(cells.folder_id);
+    const tax = sbText(cells.tax_expected).toLowerCase();
+    const s = {
+      row, supplier: sbText(cells.supplier), creditor_code: sbText(cells.creditor_code), currency: sbText(cells.currency).toUpperCase(),
+      patterns: parts(cells.file_name_contains).map((p) => p.toLowerCase()),
+      // The folder's web address may be pasted instead of its id.
+      folder_id: (/\/folders\/([A-Za-z0-9_-]+)/.exec(folder) || [])[1] || folder,
+      printed: parts(cells.printed_name).map(sbName).filter(Boolean),
+      tax_expected: ['yes', 'true'].includes(tax), problem: '',
+    };
+    if (!s.supplier) s.problem = 'supplier is empty';
+    else if (!s.creditor_code) s.problem = 'creditor_code is empty';
+    else if (!/^[A-Z]{3}$/.test(s.currency)) s.problem = 'currency is not a code like USD';
+    else if (s.folder_id && !SB_ID_RE.test(s.folder_id)) s.problem = 'folder_id is not a Google Drive folder';
+    else if (!['yes', 'no', 'true', 'false'].includes(tax)) s.problem = 'tax_expected must be yes or no';
+    return s;
+  });
+  // One supplier may have two rows (two folders). They must then say the same, and two names never share one code.
+  for (const s of list) {
+    const clash = list.find((o) => o !== s && (o.supplier === s.supplier
+      ? o.creditor_code !== s.creditor_code || o.currency !== s.currency || o.tax_expected !== s.tax_expected
+      : o.creditor_code !== '' && o.creditor_code === s.creditor_code));
+    if (!s.problem && clash) s.problem = 'it does not fit row ' + clash.row + ' (same supplier or same creditor_code)';
+  }
+  return list;
+}
+// Which supplier sent this file? By the printed name and by the folder it lies in; both must fit where both are known.
+// Returns { supplier } or { supplier: null, reason }.
+function sbFindSupplier(file, printedName, suppliers) {
+  const fileName = sbText(file.file_name).toLowerCase();
+  const printed = sbName(printedName);
+  const named = (s) => s.patterns.some((p) => fileName.includes(p));
+  const once = (list) => [...new Map(list.map((s) => [s.supplier + '|' + s.problem, s])).values()];
+  const byPlace = once(suppliers.filter((s) => s.folder_id && file.folders.includes(s.folder_id) && (!s.patterns.length || named(s))));
+  const byPrint = printed ? once(suppliers.filter((s) => s.printed.some((p) => printed.includes(p)))) : [];
+  const says = printedName ? ' The bill prints "' + sbText(printedName).slice(0, 80) + '".' : '';
+  let found = [];
+  if (byPrint.length) {
+    found = byPlace.length ? byPrint.filter((s) => byPlace.some((o) => o.supplier === s.supplier)) : byPrint;
+    if (!found.length) return { supplier: null, reason: 'The bill lies in the folder of ' + byPlace[0].supplier + ' but prints the name of ' + byPrint[0].supplier + '.' };
+  } else if (byPlace.length) {
+    found = byPlace;
+    if (printed && found.every((s) => s.printed.length)) {
+      return { supplier: null, reason: 'The folder is the one of ' + found[0].supplier + ', but its printed_name in Stock suppliers does not fit.' + says };
+    }
+  } else if (!printed) {
+    found = once(suppliers.filter(named));
+  }
+  if (!found.length) return { supplier: null, reason: 'No active row in Stock suppliers fits this bill.' + says };
+  const bad = found.find((s) => s.problem);
+  if (bad) return { supplier: null, reason: 'Row ' + bad.row + ' of Stock suppliers cannot be used: ' + bad.problem + '.' };
+  if (found.length > 1) return { supplier: null, reason: 'More than one row in Stock suppliers fits this bill: ' + found.map((s) => s.supplier || 'row ' + s.row).join(', ') + '.' };
+  return { supplier: found[0], reason: '' };
+}
+
+// The invoice number stands in the file name (INV/2026/0012 may be INV-2026-0012 there).
+function sbNameHas(fileName, number) {
+  const parts = sbText(number).split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+  return parts.join('').length >= 4 && new RegExp('(?<![\\p{L}\\p{N}])(?:inv(?:oice)?(?:no)?)?' + parts.join('[^\\p{L}\\p{N}]*') + '(?![\\p{L}\\p{N}])', 'iu').test(sbText(fileName));
+}
+
+const SB_CANNOT_READ = {
+  headings_unknown: 'the column headings of the Excel file are not known', invoice_number_missing: 'no invoice number could be read',
+  no_lines: 'the file has no lines', several_currencies: 'the file has two currencies in one invoice', several_invoices: 'the PDF holds more than one invoice: split it',
+  file_locked_or_damaged: 'the file is locked or damaged: save a copy without the password', not_excel_or_pdf: 'the file is no PDF or Excel file',
+  file_too_big: 'the file is too big', too_many_pages: 'the PDF has too many pages', too_long: 'the bill is too long to keep',
+  sheet_not_found: 'the Excel file does not have the sheet it should', cut_off: 'the bill is too long for the AI service',
+  ai_refused: 'the AI service would not read it', ai_unusable: 'the AI service gave no usable answer',
+};
+const SB_READER_WORDS = {
+  line_sum_off: 'does not add up', total_off: 'printed, but could not be read', pieces_off: 'the printed piece count differs from the lines',
+  not_in_pdf: 'was read, but does not stand in the text of the PDF', file_name_differs: 'the file name holds another number than the bill',
+  scan: 'a scan: check every line by eye', not_read: 'printed, but could not be read', currency_unsure: 'the currency is not certain',
+  barcode_not_read: 'the barcode could not be read', order_ref_unclear: 'two order numbers on one line', more_sheets: 'only the first sheet of the Excel file was read',
+};
+// These say all without the name of the field.
+const SB_READER_NO_FIELD = ['pieces_off', 'file_name_differs', 'scan', 'currency_unsure', 'more_sheets'];
+// What the reader was not sure about, one sentence per kind. A warning that nobody knows here is told by its own name.
+function sbReaderNotes(form) {
+  const kinds = new Map();
+  for (const { code, field, line } of form.problem_details || []) {
+    let words = SB_READER_WORDS[code] || sbText(code).replace(/_/g, ' ');
+    let where = line ? 'line ' + line : sbText(field).replace(/_/g, ' ');
+    if (code === 'total_off' && field === 'total') {
+      // sbBill adds up a bill with a total again, with all copies at hand. The total of a whole Excel file it never sees.
+      if (form.read_from !== 'spreadsheet' || form.total) continue;
+      words = 'the total in the Excel file could not be read, or does not fit its lines and charges';
+      where = '';
+    } else if (code === 'total_off' && field === 'charges') {
+      words = 'a charge in the file has no amount, or belongs to no invoice';
+      where = '';
+    } else if (code === 'total_off' && /^sheet row/.test(field)) words = 'a total there does not fit the lines above it';
+    else if (!line && !/^(sheet row|page) \d/.test(field) && SB_READER_NO_FIELD.includes(code)) where = '';
+    kinds.set(words, new Set([...(kinds.get(words) || []), where]));
+  }
+  const notes = [...kinds].map(([words, set]) => {
+    const places = [...set].filter(Boolean);
+    if (!places.length) return (words === SB_READER_WORDS.scan ? 'the bill is ' : '') + words;
+    return places.slice(0, 20).join(', ') + (places.length > 20 ? ' and ' + (places.length - 20) + ' more' : '') + ': ' + words;
+  });
+  if (Number(form.rows_without_quantity) > 0) notes.push(form.rows_without_quantity + ' item rows of the Excel file have no quantity and were left out');
+  return notes;
+}
+
+// One bill out of all its copies. `copies` is [{ file_id, file_name, folders, form }], every copy of one invoice.
+// The best copy gives the lines: a readable one before an unreadable one, Excel before PDF, PDF text before a scan.
+// What it does not say (Excel prints no total) comes from another copy, only when both have the same goods total. What the
+// reader was not sure about there comes along, and a copy that cannot be read is named.
+const SB_FROM_COPY = ['total', 'tax_amount', 'due_date', 'invoice_date', 'currency', 'charges', 'discount_total'];
+function sbBill(copies) {
+  const rank = ({ form }) => (form.outcome === 'read' ? 0 : 100) + { spreadsheet: 0, text: 10, picture: 20 }[form.read_from || 'picture'] + Math.min(9, (form.problems || []).length);
+  const sorted = [...copies].sort((a, b) => rank(a) - rank(b) || (a.file_id < b.file_id ? -1 : 1));
+  const best = sorted[0];
+  const form = JSON.parse(JSON.stringify(best.form));
+  const notes = [];
+  const goods = sbNum(form.goods_total);
+  const has = (f, field) => (field === 'charges' ? f.charges.length > 0 : field === 'discount_total' ? !xbDec.isZero(sbNum(f[field]) || xbDec.zero) : Boolean(f[field]));
+  const gaps = SB_FROM_COPY.filter((field) => !has(form, field));
+  const gave = new Map();
+  const equal = [];
+  for (const other of sorted.slice(1).filter((c) => c.form.outcome === 'read')) {
+    const o = other.form;
+    const oGoods = sbNum(o.goods_total);
+    if (o.document_type !== form.document_type || (form.currency && o.currency && o.currency !== form.currency) || !goods || !oGoods || xbDec.cmp(goods, oGoods) !== 0) {
+      notes.push('the copies of this bill are not the same: ' + best.file_name + ' has goods of ' + (form.currency + ' ' + form.goods_total).trim()
+        + ', ' + other.file_name + ' has ' + (o.currency + ' ' + o.goods_total).trim());
+      continue;
+    }
+    const total = [sbNum(form.total), sbNum(o.total)];
+    if (total[0] && total[1] && xbDec.cmp(...total) !== 0) {
+      notes.push('the copies of this bill have different totals: ' + best.file_name + ' ' + form.total + ', ' + other.file_name + ' ' + o.total);
+    }
+    for (const field of gaps) if (!gave.has(field) && has(o, field)) { form[field] = o[field]; gave.set(field, other); }
+    if (!form.supplier_name) form.supplier_name = o.supplier_name;
+    const known = form.references.map((r) => sbKey(r.value));
+    const more = o.references.filter((r) => !known.includes(sbKey(r.value)));
+    form.references.push(...more);
+    equal.push({ copy: other, references: more.length > 0 });
+  }
+  for (const { copy, references } of equal) {
+    const o = copy.form;
+    const taken = [...gaps.filter((field) => gave.get(field) === copy), ...(references ? ['references'] : [])];
+    // A gap that no copy could fill: the copy that prints something there says so.
+    const fields = [...taken, ...gaps.filter((field) => !gave.has(field))];
+    const details = (o.problem_details || []).filter((d) => !d.line && fields.includes(d.field) && !(d.code === 'total_off' && d.field === 'total'));
+    notes.push(...sbReaderNotes({ problem_details: details }).map((text) => text + ' (' + copy.file_name + ')'));
+    if (taken.length && (o.read_from === 'picture' || (o.problem_details || []).some((d) => d.code === 'scan'))) {
+      notes.push('read from a scan (' + copy.file_name + '), check on the bill: ' + taken.map((field) => field.replace(/_/g, ' ')).join(', '));
+    }
+  }
+  if (form.outcome === 'read') {
+    const lost = new Map(sorted.filter((c) => c.form.outcome !== 'read').map((c) => [c.md5, c]));
+    for (const c of lost.values()) {
+      notes.push(sorted.some((o) => o.md5 === c.md5 && o.form.outcome === 'read')
+        ? 'a part of ' + c.file_name + ' cannot be read (' + (SB_CANNOT_READ[c.form.reason] || 'check it by hand') + '), so another bill may stand there'
+        : 'a copy of this bill cannot be read, look at it yourself: ' + c.file_name);
+    }
+  }
+  const charge = (list) => sbSum(list.map((c) => sbNum(c.amount)));
+  const freight = charge(form.charges.filter((c) => c.kind === 'freight'));
+  const others = charge(form.charges.filter((c) => c.kind !== 'freight'));
+  const orZero = (text) => (text ? sbNum(text) : xbDec.zero);
+  const worked = sbSum([goods, freight, others, orZero(form.tax_amount), orZero(form.discount_total) && xbDec.neg(xbDec.abs(orZero(form.discount_total)))]);
+  const total = sbNum(form.total);
+  if (total && worked && xbDec.cmp(total, worked) !== 0) {
+    notes.push('goods, charges, tax and discount of the bill give ' + sbMoney(worked, form.currency) + ', the printed total is ' + sbMoney(total, form.currency));
+  } else if (!worked) notes.push('an amount on the bill could not be read, so its total is not checked');
+  if (!total && sorted.some((c) => c.form.outcome === 'read' && c.form.read_from !== 'spreadsheet')) notes.push('the bill has no total that could be read');
+  return {
+    best, copies: sorted, form, freight, others, goods, total: total || worked,
+    notes: [...notes, ...(form.outcome === 'read' ? sbReaderNotes(best.form) : [])],
+    cells: {
+      invoice_no: form.invoice_no, invoice_date: form.invoice_date, due_date: form.due_date, currency: form.currency,
+      goods: sbMoney(goods, form.currency), freight: sbMoney(form.charges.some((c) => c.kind === 'freight') ? freight : null, form.currency),
+      other_charges: sbMoney(form.charges.some((c) => c.kind !== 'freight') ? others : null, form.currency),
+      discount: sbMoney(sbNum(form.discount_total), form.currency), tax: sbMoney(sbNum(form.tax_amount), form.currency), total: sbMoney(total, form.currency),
+    },
+  };
+}
+// An invoice and its credit note may carry the same number: each has its own row.
+const sbDocument = (form) => (form.outcome !== 'read' ? '' : form.document_type === 'credit_note' ? 'credit note' : 'invoice');
+// The cells every row starts with, and why a bill cannot be compared (state '' = it can).
+function sbHead(bill, suppliers) {
+  // Any copy may lie in the supplier's folder; the best copy's reason is shown when none does.
+  const tried = bill.copies.map((copy) => sbFindSupplier(copy, bill.form.supplier_name, suppliers));
+  const found = tried.find((r) => r.supplier) || tried[0];
+  const cells = { supplier: found.supplier ? found.supplier.supplier : sbText(bill.form.supplier_name), document: sbDocument(bill.form), ...bill.cells, file_link: sbLink(bill.best.file_id) };
+  let state = '';
+  let reason = '';
+  if (bill.form.outcome !== 'read') {
+    state = 'CANNOT READ';
+    reason = 'This file cannot be read: ' + (SB_CANNOT_READ[bill.form.reason] || 'check it by hand') + '. Compare this bill by hand.';
+  } else if (bill.form.document_type === 'credit_note') {
+    state = 'BY HAND';
+    reason = 'This is a credit note. Check and key it by hand.';
+  } else if (!found.supplier) {
+    state = 'NO SUPPLIER';
+    reason = found.reason + ' Add or correct the row there; the next hourly check uses it.';
+  }
+  return { supplier: found.supplier, cells, state, reason };
+}
+// `read_files` holds one line per copy that was read: <md5 of the file>=<Drive id of its saved reading>@<day>@<Drive id of
+// the file>. The day is when the file came to Drive or was changed last; 'gone' = this version of it is not in Drive any more.
+function sbReadFiles(cell) {
+  return String(cell || '').split(/\s+/).map((part) => /^([0-9a-f]{32})=([A-Za-z0-9_-]{10,100})(?:@(gone|\d{4}-\d\d-\d\d)@([A-Za-z0-9_-]{10,100}))?$/.exec(part)).filter(Boolean)
+    .map((m) => ({ md5: m[1], reading_id: m[2], day: m[3] || '', file_id: m[4] || '' }));
+}
+const sbReadFilesText = (list) => list.map((r) => r.md5 + '=' + r.reading_id + (r.day && r.file_id ? '@' + r.day + '@' + r.file_id : '')).join('\n');
+// Every form in the readings of a row that belongs to its bill. A form nobody could read belongs to the row too, unless it
+// is known to be another bill.
+function sbCopies(readings, cells) {
+  const number = sbKey(cells.invoice_no);
+  const kind = sbText(cells.document);
+  const all = readings.flatMap((r) => r.forms.map((form) => ({ md5: r.md5, file_id: r.file_id, file_name: r.file_name, folders: r.folders, form })));
+  const same = (form) => !number || sbKey(form.invoice_no) === number;
+  return [...all.filter(({ form }) => form.outcome === 'read' && same(form) && (!kind || sbDocument(form) === kind)),
+    ...all.filter(({ form }) => form.outcome !== 'read' && (!sbKey(form.invoice_no) || same(form)))];
+}
+// A saved reading, or null when the file is not one.
+function sbParseReading(text, md5) {
+  let r = null;
+  try { r = JSON.parse(text); } catch (error) { return null; }
+  return r && r.schema === SB_READING_SCHEMA && r.md5 === md5 && Array.isArray(r.forms) && r.forms.length && Array.isArray(r.folders) ? r : null;
+}
+// A thing that lasts is told once when it has lasted `limit` hours, then once a day (in the hour from 09:00).
+function sbTellNow(hours, limit, nowMs) {
+  return hours >= limit && (hours < limit + 1 || new Date(nowMs + 8 * 3600000).getUTCHours() === 9);
+}
+function sbSettings(settings, ids) {
+  for (const name of ids) if (!SB_ID_RE.test(sbText(settings[name])) || /^REPLACE_/.test(settings[name])) throw new Error('SB_SETTINGS: ' + name);
+  if (!sbText(settings.bills_tab) || !sbText(settings.suppliers_tab)) throw new Error('SB_SETTINGS: tab name');
+}
+// The two tabs out of one Sheets batchGet answer.
+function sbTabs(answer) {
+  if (!answer || answer.statusCode !== 200 || !answer.body || !Array.isArray(answer.body.valueRanges) || answer.body.valueRanges.length !== 2) {
+    throw new Error('SB_SHEET_READ: HTTP ' + (answer && answer.statusCode));
+  }
+  const [bills, suppliers] = answer.body.valueRanges.map((range) => range.values);
+  return { bills: sbReadTab(bills, SB_COLUMNS), suppliers: sbSuppliers(sbReadTab(suppliers, SB_SUPPLIER_COLUMNS).rows) };
+}
+// ==== END xb_stock_bills.js block "bills" ====
+
+// ==== BEGIN xb_stock_bills.js block "find" (generated: edit n8n-workflows/shared/xb_stock_bills.js, then run n8n-workflows/scripts/generate_stock_bills_code.py) ====
+// All files of a paged Google Drive list (one item per page). A list that is not complete is never used.
+function sbDriveFiles(pages, code) {
+  const files = [];
+  pages.forEach((page, i) => {
+    const body = page && page.statusCode === 200 ? page.body : null;
+    if (!body || !Array.isArray(body.files)) throw new Error(code + ': HTTP ' + (page && page.statusCode));
+    if (body.incompleteSearch === true || Boolean(body.nextPageToken) !== (i < pages.length - 1)) throw new Error(code + ': the list is not complete');
+    files.push(...body.files);
+  });
+  if (!pages.length) throw new Error(code + ': no answer');
+  return files;
+}
+// The PDF and Excel files that may be a bill: in a supplier's folder with a fitting name, or anywhere in the inbox.
+function sbBillFiles(folders, files, suppliers, inboxId) {
+  const parents = new Map(folders.map((f) => [f.id, (f.parents || [])[0] || '']));
+  const above = (id) => { const path = []; for (let at = id; at && !path.includes(at); at = parents.get(at) || '') path.push(at); return path; };
+  return files.filter((f) => /\.(pdf|xls|xlsx)$/i.test(f.name) && /^[0-9a-f]{32}$/.test(f.md5Checksum || '')).map((f) => ({
+    file_id: f.id, file_name: sbText(f.name), md5: f.md5Checksum, folders: above((f.parents || [])[0] || ''),
+    since: Math.max(Date.parse(f.createdTime) || 0, Date.parse(f.modifiedTime) || 0),
+  })).filter((f) => f.folders.includes(inboxId) || suppliers.some((s) => s.folder_id && f.folders.includes(s.folder_id)
+    && (!s.patterns.length || s.patterns.some((p) => f.file_name.toLowerCase().includes(p)))))
+    .sort((a, b) => (a.file_id < b.file_id ? -1 : 1));
+}
+// The saved readings by the md5 of the file: { reading_id, tag }, tag = latest invoice date YYYYMMDD, 'undated' or 'skip'.
+function sbReadings(files) {
+  const found = new Map();
+  for (const f of files) {
+    const m = /^([0-9a-f]{32})-(\d{8}|undated|skip)\.json$/.exec(f.name || '');
+    if (m && (!found.has(m[1]) || f.createdTime > found.get(m[1]).created)) found.set(m[1], { reading_id: f.id, tag: m[2], created: f.createdTime });
+  }
+  return found;
+}
+// Files nobody read yet, each content once. When there are more than fit in one run, the next hour starts further on,
+// so files that keep failing never hold up the others.
+function sbToRead(files, readings, limit, nowMs) {
+  const byContent = new Map();
+  for (const f of files.filter((x) => !readings.has(x.md5)).sort((a, b) => (a.md5 < b.md5 ? -1 : 1))) {
+    const same = byContent.get(f.md5);
+    byContent.set(f.md5, same ? { ...same, folders: [...new Set([...same.folders, ...f.folders])] } : f);
+  }
+  const open = [...byContent.values()];
+  const start = open.length > limit ? (Math.floor(nowMs / 3600000) * limit) % open.length : 0;
+  return [...open.slice(start), ...open.slice(0, start)].slice(0, limit);
+}
+// What is kept of one file: a small JSON text in plain ASCII, and its name. null = the reader was down, read it again later.
+function sbReadingFile(file, forms) {
+  if (!forms.length || forms.some((f) => !f || !['read', 'cannot_read'].includes(f.outcome))) return null;
+  const isBill = (f) => f.outcome !== 'read' || ['invoice', 'credit_note'].includes(f.document_type);
+  const text = (kept) => JSON.stringify({ schema: SB_READING_SCHEMA, md5: file.md5, file_id: file.file_id, file_name: file.file_name, folders: file.folders, since: file.since, forms: kept })
+    .replace(/[\u007f-\uffff]/g, (c) => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
+  // Without its number a bill has no row of its own and matches nothing in AutoCount.
+  let kept = forms.filter(isBill).map((f) => (f.outcome === 'read' && !sbKey(f.invoice_no) ? { ...f, outcome: 'cannot_read', reason: 'invoice_number_missing', invoice_no: '' } : f));
+  const tag = !kept.length ? 'skip' : kept.some((f) => f.outcome !== 'read' || !/^\d{4}-\d\d-\d\d$/.test(f.invoice_date)) ? 'undated'
+    : kept.map((f) => f.invoice_date).sort().pop().replace(/-/g, '');
+  if (!kept.length) kept = [{ outcome: 'read', document_type: 'other' }];
+  let content = text(kept);
+  // The saving workflow takes 200,000 bytes. A longer one becomes a row that says so.
+  if (content.length > 190000) content = text(kept.map((f) => ({ ...f, outcome: 'cannot_read', reason: 'too_long', lines: [], problem_details: [], references: [] })));
+  return { file_name: file.md5 + '-' + tag + '.json', content };
+}
+// Saved readings that no row knows yet. Bills before the start date never make a row.
+function sbToPlace(readings, rows, startDate, limit) {
+  const known = new Set(rows.flatMap(({ cells }) => sbReadFiles(cells.read_files).map((r) => r.md5 + '=' + r.reading_id)));
+  const start = startDate.replace(/-/g, '');
+  return [...readings].filter(([md5, r]) => r.tag !== 'skip' && (r.tag === 'undated' || r.tag >= start) && !known.has(md5 + '=' + r.reading_id))
+    .map(([md5, r]) => ({ md5, reading_id: r.reading_id })).slice(0, limit);
+}
+// Puts each invoice of the new readings into its row: one row per supplier and invoice number, however many copies.
+// `files` are the supplier files, `drive` is the whole list of the shared drive: what is in neither, but should be, is gone.
+// Returns { added: [cells], changed: [{ row_id, cells }], problems: [code] }. Rows of the Sheet are not changed here.
+function sbPlace(newReadings, sheetRows, suppliers, files, drive, startDate, nowMs) {
+  const { byId, twice } = sbRowsById(sheetRows);
+  const names = new Set(suppliers.map((s) => s.supplier));
+  const fileNames = new Map(files.map((f) => [f.md5, f.file_name]));
+  const rows = [...byId.values()].map(({ cells }) => ({ before: cells, cells: { ...cells }, isNew: false }));
+  const problems = twice.length ? ['SB_ROW_ID_TWICE'] : [];
+  // The same supplier. Where one of the two is not known yet, the date and the currency must fit instead.
+  const fits = (row, head) => {
+    const known = names.has(row.cells.supplier) && row.cells.status !== 'NO SUPPLIER';
+    if (known && head.supplier) return row.cells.supplier === head.supplier.supplier;
+    if (!known && !head.supplier && sbName(row.cells.supplier) && sbName(row.cells.supplier) === sbName(head.cells.supplier)) return true;
+    return row.cells.invoice_date === head.cells.invoice_date && (!row.cells.currency || !head.cells.currency || row.cells.currency === head.cells.currency);
+  };
+  const samePlace = (row, head) => !names.has(row.cells.supplier) || !head.supplier || row.cells.supplier === head.supplier.supplier;
+  const dayOf = (ms) => (ms ? new Date(ms).toISOString().slice(0, 10) : '');
+  const attach = (row, reading) => {
+    const kept = sbReadFiles(row.cells.read_files).filter((r) => r.md5 !== reading.md5);
+    row.cells.read_files = sbReadFilesText([...kept, { md5: reading.md5, reading_id: reading.reading_id, day: dayOf(reading.since), file_id: reading.file_id }]);
+  };
+  const bills = newReadings.flatMap((reading) => reading.forms.map((form) => {
+    const bill = sbBill([{ file_id: reading.file_id, file_name: reading.file_name, folders: reading.folders, form }]);
+    return { reading, form, head: sbHead(bill, suppliers) };
+  })).filter(({ form }) => !(form.outcome === 'read' && form.invoice_date && form.invoice_date < startDate));
+  // Readable copies first, so an unreadable copy finds the row of its invoice.
+  const order = ({ form }) => (form.outcome !== 'read' ? 2 : form.read_from === 'spreadsheet' ? 0 : 1);
+  bills.sort((a, b) => order(a) - order(b) || (a.reading.md5 < b.reading.md5 ? -1 : 1));
+  for (const { reading, form, head } of bills) {
+    const start = { ...head.cells, status: head.state || 'CHECK', result: head.reason || 'Not compared yet' };
+    const readable = form.outcome === 'read';
+    const number = sbKey(form.invoice_no);
+    const kind = head.cells.document;
+    const reads = (r, test) => sbReadFiles(r.cells.read_files).some(test);
+    const sameContent = (f) => f.md5 === reading.md5;
+    const sameFile = (f) => f.file_id === reading.file_id;
+    const sameBill = (r) => sbKey(r.cells.invoice_no) === number && (!kind || !r.cells.document || r.cells.document === kind);
+    let row;
+    if (number) {
+      row = rows.find((r) => reads(r, sameContent) && (!r.cells.invoice_no || sameBill(r)))
+        || rows.find((r) => sameBill(r) && (readable ? fits(r, head) : samePlace(r, head)))
+        // A row nobody could read, whose file was replaced or holds this number in its name: the readable copy takes it over.
+        || (readable && rows.find((r) => r.cells.status === 'CANNOT READ' && !r.cells.invoice_no && samePlace(r, head)
+          && reads(r, (f) => sameFile(f) || sbNameHas(fileNames.get(f.md5), form.invoice_no))));
+    } else {
+      row = rows.find((r) => reads(r, sameContent)) || rows.find((r) => reads(r, sameFile));
+      const named = rows.filter((r) => r.cells.invoice_no && samePlace(r, head) && sbNameHas(reading.file_name, r.cells.invoice_no));
+      if (!row && named.length === 1) row = named[0];
+    }
+    if (row) {
+      attach(row, reading);
+      if (readable && !(row.cells.invoice_no && row.cells.document)) Object.assign(row.cells, start);
+      continue;
+    }
+    const id = 'sb-' + apSha256Text(number ? sbName(head.supplier ? head.supplier.supplier : '? ' + form.supplier_name) + '|' + number + (kind === 'credit note' ? '|credit note' : '') : 'file|' + reading.md5).slice(0, 12);
+    if (twice.includes(id) || rows.some((r) => r.cells.row_id === id)) { problems.push('SB_ROW_ID_TAKEN'); continue; }
+    const blank = Object.fromEntries(SB_COLUMNS.filter((name) => !SB_PEOPLE.includes(name)).map((name) => [name, '']));
+    const added = { before: null, isNew: true, cells: { ...blank, row_id: id, ...start } };
+    attach(added, reading);
+    rows.push(added);
+  }
+  // Which copies are still there? The search sees files that are new or changed in the last 120 days and since the start
+  // date. One that must be seen and is not was deleted or replaced. A day is left out at the edge, to be sure.
+  const seenFrom = Math.max(Date.parse(startDate + 'T00:00:00+08:00'), nowMs - 120 * 24 * 3600000) + 24 * 3600000;
+  const listed = new Map();
+  for (const f of drive) if (f.md5Checksum) listed.set(f.md5Checksum, [...(listed.get(f.md5Checksum) || []), f]);
+  const contentOf = new Map(drive.map((f) => [f.id, f.md5Checksum]));
+  for (const row of rows) {
+    const before = sbReadFiles(row.cells.read_files);
+    const after = before.map((r) => {
+      const there = listed.get(r.md5);
+      if (!there) return Date.parse(r.day) > seenFrom ? { ...r, day: 'gone' } : r;
+      const since = Math.min(...there.map((f) => Math.max(Date.parse(f.createdTime) || 0, Date.parse(f.modifiedTime) || 0)));
+      return { ...r, day: dayOf(since), file_id: there.some((f) => f.id === r.file_id) ? r.file_id : there[0].id };
+    });
+    const live = after.filter((r) => r.day !== 'gone');
+    row.cells.read_files = sbReadFilesText(after);
+    const was = before.findIndex((r) => r.file_id && r.file_id === sbLinkId(row.cells.file_link));
+    const now = was < 0 ? null : after[was].day === 'gone' ? live[0] : after[was];
+    if (now && now.file_id) row.cells.file_link = sbLink(now.file_id);
+    // Every other file with the same content, or read for the same row, is named as a copy.
+    const own = new Set(live.map((r) => r.md5));
+    const old = live.some((r) => !listed.has(r.md5));
+    const lines = new Map(String(row.cells.other_copies || '').split('\n').filter(Boolean).map((line) => [sbLinkId(line), line])
+      .filter(([id]) => (contentOf.has(id) ? own.has(contentOf.get(id)) : old)));
+    for (const f of files) if (own.has(f.md5)) lines.set(f.file_id, f.file_name + ' ' + sbLink(f.file_id));
+    lines.delete(sbLinkId(row.cells.file_link));
+    row.cells.other_copies = [...lines.values()].join('\n');
+  }
+  return {
+    added: rows.filter((r) => r.isNew).map((r) => r.cells), problems: [...new Set(problems)],
+    changed: rows.filter((r) => !r.isNew).map((r) => ({ row_id: r.cells.row_id,
+      cells: Object.fromEntries(Object.entries(r.cells).filter(([name, value]) => value !== r.before[name])) })).filter((r) => Object.keys(r.cells).length),
+  };
+}
+// Rows for new bills go under the last row with a row_id. Anything a person typed there stops the run.
+function sbFreeRows(rows, count) {
+  const last = rows.reduce((at, { row, cells }) => (sbText(cells.row_id) ? row : at), 1);
+  const taken = rows.filter(({ row }) => row > last && row <= last + count).some(({ cells }) => Object.values(cells).some((v) => v !== '' && v !== false));
+  if (taken) throw new Error('SB_ROW_NOT_EMPTY: row ' + (last + 1));
+  return Array.from({ length: count }, (_, i) => last + 1 + i);
+}
+// ==== END xb_stock_bills.js block "find" ====
+
+// ==== BEGIN xb_stock_bills.js block "compare" (generated: edit n8n-workflows/shared/xb_stock_bills.js, then run n8n-workflows/scripts/generate_stock_bills_code.py) ====
+// AutoCount's purchase file, ready for looking things up. Units that arrived are quantity plus free quantity.
+function sbAutoCount(file) {
+  if (!file || file.schema !== 'xb.ac2.purchase_documents' || file.schema_version !== 1 || !['orders', 'receipts', 'invoices'].every((k) => Array.isArray(file[k]))
+    || !Number.isFinite(Date.parse(file.as_at_local))) throw new Error('SB_AC_FILE: not the purchase documents file');
+  const byKey = (docs) => new Map(docs.map((d) => [String(d.key), d]));
+  const lineKey = (doc, line) => doc + '/' + line;
+  // Which invoices bill which receipt line.
+  const billedBy = new Map();
+  for (const invoice of file.invoices) {
+    for (const line of invoice.lines) {
+      for (const source of line.sources || []) {
+        if (source.kind !== 'GR') continue;
+        const at = lineKey(source.key, source.line);
+        billedBy.set(at, [...(billedBy.get(at) || []), { invoice, quantity: sbNum(source.quantity), free: sbNum(source.free_quantity) }]);
+      }
+    }
+  }
+  return { orders: file.orders, receipts: file.receipts, invoices: file.invoices, order: byKey(file.orders), receipt: byKey(file.receipts), lineKey, billedBy };
+}
+// AutoCount's item list: by code, by barcode and by the words of its description (the supplier's own item number is one).
+function sbItems(file, ac) {
+  if (!file || file.schema !== 'xb.ac2.stock_item_index' || !Array.isArray(file.items) || !Array.isArray(file.item_fields)) throw new Error('SB_AC_FILE: not the stock item file');
+  const at = Object.fromEntries(['code', 'description', 'barcode'].map((name) => [name, file.item_fields.indexOf(name)]));
+  if (at.code < 0 || at.description < 0) throw new Error('SB_AC_FILE: item fields');
+  const items = new Map();
+  const byCode = new Map();
+  const byWord = new Map();
+  const put = (map, key, code) => { if (key) map.set(key, (map.get(key) || new Set()).add(code)); };
+  const stock = new Set(file.items.map((row) => sbText(row[at.code])));
+  const add = (code, description, barcode) => {
+    if (!code || items.has(code)) return;
+    const words = sbWords(description + ' ' + code);
+    items.set(code, { code, description, words });
+    put(byCode, sbCode(code), code);
+    put(byCode, sbCode(barcode), code);
+    for (const word of new Set(words)) put(byWord, word, code);
+  };
+  for (const row of file.items) add(sbText(row[at.code]), sbText(row[at.description]), at.barcode < 0 ? '' : sbText(row[at.barcode]));
+  // An item that is newer than the daily list still counts when it stands on an order or a receipt.
+  for (const doc of [...ac.orders, ...ac.receipts]) for (const line of doc.lines) add(sbText(line.item), '', '');
+  return { items, byCode, byWord, stock };
+}
+const sbWords = (text) => sbText(text).normalize('NFKC').toUpperCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+const sbCode = (text) => sbText(text).toUpperCase().replace(/^0+(?=\d)/, '');
+// The AutoCount items one bill line can mean: { codes, exact }. No code = not in AutoCount. exact = false: only the style fits.
+function sbFindItem(line, index, onDocuments) {
+  const bySomeCode = line.barcode ? [...(index.byCode.get(sbCode(line.barcode)) || [])] : [];
+  if (bySomeCode.length === 1) return { codes: bySomeCode, exact: true };
+  const number = sbWords(line.supplier_item);
+  if (number.join('').length < 4) return { codes: bySomeCode, exact: false };
+  const inOrder = (words) => words.some((_, i) => number.every((word, j) => words[i + j] === word));
+  let codes = [...(index.byWord.get(number[0]) || [])].filter((code) => inOrder(index.items.get(code).words));
+  // An item whose code is a barcode would have been found by the bill's barcode: this one is another colour or size.
+  if (line.barcode) codes = codes.filter((code) => !/^\d{8,14}$/.test(code));
+  const direct = index.byCode.get(sbCode(line.supplier_item));
+  if (direct && direct.size === 1) return { codes: [...direct], exact: true };
+  let confirmed = true;
+  for (const text of [line.colour, line.size]) {
+    const words = sbWords(text);
+    if (!words.length) continue;
+    const left = codes.filter((code) => words.every((word) => index.items.get(code).words.includes(word)));
+    if (left.length) codes = left; else confirmed = false;
+  }
+  if (codes.length > 1) {
+    const near = codes.filter((code) => onDocuments.has(code));
+    if (near.length) { codes = near; confirmed = false; }
+  }
+  return { codes, exact: codes.length === 1 && confirmed };
+}
+
+const sbUnits = (line) => sbSum([sbNum(line.quantity), sbNum(line.free_quantity)]);
+const sbShow = (d) => (d ? xbDec.text(d) : 'unknown');
+const sbSame = (a, b) => Boolean(a && b) && xbDec.cmp(a, b) === 0;
+const sbList = (docs) => docs.map((d) => d.number).join(', ');
+// a / b as text, for people only; every comparison is done without dividing.
+function sbEach(amount, units, currency) {
+  if (!amount || !units || xbDec.isZero(units)) return 'unknown';
+  const places = sbPlaces(currency) + 2;
+  const s = Math.max(amount.s, units.s);
+  const top = amount.u * 10n ** BigInt(s - amount.s + places) * 2n;
+  const bottom = units.u * 10n ** BigInt(s - units.s);
+  const q = top / bottom;
+  const text = xbDec.text(xbDec.make((q + (q < 0n ? -1n : 1n)) / 2n, places), sbPlaces(currency));
+  return text;
+}
+// Do two prices per unit differ by more than half a cent (half a yen)?
+function sbPricesDiffer(a, aUnits, b, bUnits, currency) {
+  const apart = xbDec.abs(xbDec.sub(xbDec.mul(a, bUnits), xbDec.mul(b, aUnits)));
+  return xbDec.cmp(apart, xbDec.mul(xbDec.parse(sbPlaces(currency) ? '0.005' : '0.5'), xbDec.abs(xbDec.mul(aUnits, bUnits)))) > 0;
+}
+const sbTiny = (d, currency) => xbDec.cmp(xbDec.abs(d), xbDec.parse(sbPlaces(currency) ? '0.05' : '5')) <= 0;
+
+// The numbers in a text as people and papers write them, whole and in parts.
+const sbNumbers = (text, marks = /[\s,;&]+/) => [sbKey(text), ...String(text || '').split(marks).map(sbKey).filter((t) => t.length >= 5)].filter((t) => t.length >= 4 && /\d/.test(t));
+const sbNumbersOf = (doc) => new Set([doc.number, doc.supplier_reference, doc.reference, doc.description].flatMap((text) => sbNumbers(text, /[\s,;&/]+/)));
+// Every number printed on the bill, each as its list of spellings. `order`: it is said to be one of our orders.
+const sbPrinted = (form) => [{ text: form.invoice_no, order: false },
+  ...form.references.map((r) => ({ text: r.value, order: /\bp\W?o\b|purchase|(your|customer\W?s?)\W+(order|ref)/i.test(r.label || '') })),
+  ...form.lines.map((l) => ({ text: l.order_ref, order: true }))].map((n) => ({ ...n, words: sbNumbers(n.text) })).filter((n) => n.words.length);
+// How sure is it that these receipts are the bill's? The same is said before and after the invoice is keyed, so an approval stays.
+function sbMatchNotes(form, supplier, ac, receipts, orders, typed) {
+  const printed = sbPrinted(form);
+  const words = new Set(printed.flatMap((n) => n.words));
+  const named = (doc) => [...sbNumbersOf(doc)].some((word) => words.has(word));
+  const notes = [];
+  const loose = sbText(typed) ? [] : receipts.filter((r) => !named(r)
+    && !orders.some((o) => named(o) && r.lines.some((l) => (l.sources || []).some((s) => s.kind === 'PO' && String(s.key) === String(o.key)))));
+  if (loose.length) {
+    notes.push('no number on the bill names ' + sbList(loose) + ', only the items fit'
+      + loose.filter((r) => sbText(r.supplier_reference)).map((r) => '; ' + r.number + ' carries the number ' + sbText(r.supplier_reference)).join(''));
+  }
+  const known = new Set([...ac.receipts, ...ac.orders].filter((d) => d.supplier_code === supplier.creditor_code).flatMap((d) => [...sbNumbersOf(d)]));
+  // Suppliers print many numbers of their own. One that is unknown matters when it should be our order, or when nothing else fits.
+  const unknown = printed.slice(sbKey(form.invoice_no) ? 1 : 0).filter((n) => (n.order || loose.length) && sbKey(n.text) !== sbKey(form.invoice_no) && !n.words.some((word) => known.has(word)));
+  const list = [...new Map(unknown.map((n) => [sbKey(n.text), sbText(n.text)])).values()];
+  if (list.length) {
+    notes.push(list.slice(0, 20).join(', ') + (list.length > 20 ? ' and ' + (list.length - 20) + ' more' : '') + (list.length > 1 ? ' are' : ' is')
+      + " printed on the bill, but on no order or receipt of this supplier in AutoCount's file");
+  }
+  return notes;
+}
+
+// Which receipts belong to this bill? Returns { receipts, orders } or { stop: 'CANNOT MATCH' | 'WAITING FOR GOODS', reason }.
+// Nothing is guessed: two possible receipts, or none, are for a person, who types the receipt numbers in use_receipts.
+function sbFindReceipts(bill, supplier, ac, typed, billItems) {
+  const mine = (docs) => docs.filter((d) => d.supplier_code === supplier.creditor_code);
+  const receipts = mine(ac.receipts);
+  const orders = mine(ac.orders);
+  const cannot = (reason) => ({ stop: 'CANNOT MATCH', reason: reason + ' Type the right receipt numbers in use_receipts.' });
+  const orderKeys = (receipt) => new Set(receipt.lines.flatMap((l) => (l.sources || []).filter((s) => s.kind === 'PO').map((s) => String(s.key))));
+  const done = (chosen, moreOrders = []) => {
+    const list = [...new Map(chosen.map((r) => [String(r.key), r])).values()].sort((a, b) => (a.number < b.number ? -1 : 1));
+    const keys = new Set([...list.flatMap((r) => [...orderKeys(r)]), ...moreOrders.map((o) => String(o.key))]);
+    return { receipts: list, orders: [...keys].map((k) => ac.order.get(k)).filter(Boolean).sort((a, b) => (a.number < b.number ? -1 : 1)) };
+  };
+
+  // 1. AutoCount already has this invoice: the receipts it was made from.
+  const number = sbKey(bill.form.invoice_no);
+  const keyed = mine(ac.invoices).filter((d) => number && sbKey(d.supplier_reference) === number);
+  if (keyed.length > 1) return { stop: 'CANNOT MATCH', reason: 'AutoCount has this invoice number more than once: ' + sbList(keyed) + '. Was it keyed twice?', invoice: null };
+  const invoice = keyed[0] || null;
+  const from = invoice ? invoice.lines.flatMap((l) => l.sources || []).filter((s) => s.kind === 'GR').map((s) => ac.receipt.get(String(s.key))).filter(Boolean) : [];
+  if (from.length) return { invoice, ...done(from) };
+  // 2. The receipt numbers a person typed.
+  const names = String(typed || '').split(/[\s,;]+/).filter(Boolean);
+  if (names.length) {
+    const hits = names.map((name) => receipts.filter((r) => sbKey(r.number) === sbKey(name)));
+    const wrong = names.filter((_, i) => hits[i].length !== 1);
+    if (wrong.length) return { invoice, ...cannot('No goods receipt ' + wrong.join(', ') + ' of this supplier in AutoCount.') };
+    return { invoice, ...done(hits.flat()) };
+  }
+  // 3. Every number printed on the bill, against the numbers and references of receipts and orders.
+  const open = (r) => r.lines.some((l) => { const left = sbLeft(l, r, ac, null); return !left.all || xbDec.cmp(left.all, xbDec.zero) > 0; });
+  const receiptKeys = receipts.map((r) => [r, sbNumbersOf(r), open(r)]);
+  const orderKeysList = orders.map((o) => [o, sbNumbersOf(o)]);
+  const printed = [...new Set(sbPrinted(bill.form).flatMap((n) => n.words))];
+  const chosen = [];
+  const known = [];
+  for (const word of printed) {
+    const all = receiptKeys.filter(([, keys]) => keys.has(word));
+    const left = all.filter(([, , isOpen]) => isOpen);
+    let hits = (left.length ? left : all).map(([r]) => r);
+    if (!hits.length) {
+      const of = orderKeysList.filter(([, keys]) => keys.has(word)).map(([o]) => o);
+      if (of.length > 1) return { invoice, ...cannot('The number ' + word + ' stands on more than one order: ' + sbList(of) + '.') };
+      if (!of.length) continue;
+      known.push(of[0]);
+      hits = receiptKeys.filter(([r, , isOpen]) => isOpen && orderKeys(r).has(String(of[0].key))).map(([r]) => r);
+    }
+    if (hits.length > 1) return { invoice, ...cannot('More than one goods receipt fits the number ' + word + ': ' + sbList(hits) + '.') };
+    chosen.push(...hits);
+  }
+  if (chosen.length) return { invoice, ...done(chosen, known) };
+  if (known.length) {
+    return { invoice, stop: 'WAITING FOR GOODS', reason: 'Nothing is received yet on ' + sbList(done([], known).orders) + '.', orders: done([], known).orders };
+  }
+  // 4. Receipts of this supplier that are not billed yet and hold the same items.
+  const shares = receiptKeys.filter(([, , isOpen]) => isOpen).map(([r]) => {
+    const codes = new Set(r.lines.map((l) => sbText(l.item)));
+    return { receipt: r, hits: billItems.map((set, i) => (set.some((code) => codes.has(code)) ? i : -1)).filter((i) => i >= 0) };
+  }).filter(({ hits }) => hits.length);
+  if (!shares.length) return { invoice, ...cannot('No goods receipt in AutoCount fits this bill yet.') };
+  const all = new Set(shares.flatMap(({ hits }) => hits));
+  const best = shares.filter(({ hits }) => hits.length === all.size && hits.length * 2 >= billItems.length);
+  if (shares.length === 1 && best.length === 1) return { invoice, ...done([best[0].receipt]) };
+  return { invoice, ...cannot((shares.length > 1 ? 'More than one goods receipt could belong to this bill: ' : 'Only a small part of this bill is on ')
+    + shares.map(({ receipt }) => receipt.number).sort().join(', ') + '.') };
+}
+// What of a receipt line is there for this bill: all units, paid units and free units that no other invoice bills.
+function sbLeft(line, receipt, ac, invoice) {
+  const own = invoice ? (ac.billedBy.get(ac.lineKey(receipt.key, line.key)) || []).filter((b) => b.invoice === invoice) : [];
+  const less = (total, billed, mine) => { const b = sbNum(billed); const o = sbSum(mine); return total && b && o ? xbDec.add(xbDec.sub(total, b), o) : null; };
+  const paid = less(sbNum(line.quantity), line.billed, own.map((b) => b.quantity));
+  const free = less(sbNum(line.free_quantity), line.billed_free, own.map((b) => b.free));
+  return { all: sbSum([paid, free]), paid, free };
+}
+
+// Compares one bill. Returns { status, reason, say, claims, orders, receipts, invoice, invoiceProblems, canApprove }.
+// `say` holds the differences by group. `claims` is what the bill takes of each receipt, for sbShared.
+// `say` depends only on the bill, the orders and the receipts: an AutoCount invoice that agrees changes nothing.
+function sbCompare(bill, supplier, ac, index, typed, gstPercent) {
+  const { form } = bill;
+  const currency = form.currency;
+  const amountOf = (line) => sbNum(supplier.tax_expected ? line.amount_before_tax : line.amount);
+  const onDocuments = new Set([...ac.receipts, ...ac.orders].filter((d) => d.supplier_code === supplier.creditor_code).flatMap((d) => d.lines.map((l) => sbText(l.item))));
+  const found = form.lines.map((line) => ({ line, ...sbFindItem(line, index, onDocuments) }));
+  const match = sbFindReceipts(bill, supplier, ac, typed, found.map((f) => f.codes));
+  const { invoice } = match;
+  const say = { Units: [], Price: [], Items: [], Money: [], Trust: [] };
+  const claims = [];
+  const out = { orders: match.orders || [], receipts: match.receipts || [], invoice, invoiceProblems: [], say, claims, canApprove: false };
+  if (invoice) out.invoiceProblems = sbInvoiceProblems(bill, supplier, invoice, amountOf);
+  if (match.stop) return { ...out, status: match.stop, reason: match.reason };
+
+  const { receipts, orders } = match;
+  const names = sbList(receipts);
+  const lineName = ({ line }) => sbText([line.supplier_item || line.barcode || line.description || 'line ' + line.no, line.colour, line.size].filter(Boolean).join(' ')).slice(0, 80);
+
+  // Bill lines and AutoCount items that belong together form one group, so a style is compared as a whole.
+  const parent = new Map();
+  const root = (x) => { let at = x; while (parent.get(at) !== at) at = parent.get(at); return at; };
+  const join = (codes) => codes.forEach((code) => { if (!parent.has(code)) parent.set(code, code); parent.set(root(code), root(codes[0])); });
+  found.forEach(({ codes }) => join(codes));
+  // `free` is what no AutoCount invoice bills, `left` also counts what this bill's own invoice took.
+  const receiptLines = receipts.flatMap((r) => r.lines.map((line) => ({ doc: r, line, code: sbText(line.item), key: ac.lineKey(r.key, line.key), left: sbLeft(line, r, ac, invoice), free: sbLeft(line, r, ac, null).all })));
+  const orderLines = orders.flatMap((o) => o.lines.map((line) => ({ doc: o, line, code: sbText(line.item) })));
+
+  // Freight and other charges: is there a receipt line for the same amount that is no goods? Goods are what the bill names,
+  // what stands in the item list (it holds stock items only), and anything that came in more than one piece.
+  const one = (line) => { const units = sbUnits(line); return !units || sbSame(units, xbDec.parse('1')); };
+  const spare = receiptLines.filter(({ code, line, left }) => !parent.has(code) && !index.stock.has(code) && one(line)
+    && sbNum(line.amount) && !xbDec.isZero(sbNum(line.amount)) && !(left.all && xbDec.isZero(left.all)));
+  const used = new Set();
+  for (const charge of form.charges) {
+    const amount = sbNum(charge.amount);
+    if (amount && xbDec.isZero(amount)) continue;
+    const fitting = spare.filter((l) => sbSame(amountOf(l.line), amount));
+    const hit = fitting.find((l) => !used.has(l));
+    const label = (charge.kind === 'other' ? 'charge "' + sbText(charge.description).slice(0, 60) + '"' : charge.kind) + ' of ' + (sbMoney(amount, currency) || 'an unknown amount');
+    if (!hit) { say.Money.push(label + ' is on the bill, not on ' + names); continue; }
+    used.add(hit);
+    if (sbSame(sbUnits(hit.line), hit.free) || !hit.free) claims.push({ group: 'Money', label, need: xbDec.parse('1'), lines: fitting.map((l) => ({ key: l.key, number: l.doc.number, left: xbDec.parse('1') })) });
+  }
+  [...receiptLines, ...orderLines].forEach(({ code }) => { if (code) join([code]); });
+
+  const groups = new Map();
+  const groupOf = (code) => { const key = root(code); if (!groups.has(key)) groups.set(key, { bill: [], received: [], ordered: [] }); return groups.get(key); };
+  const missing = [];
+  for (const f of found) if (f.codes.length) groupOf(f.codes[0]).bill.push(f); else missing.push(f);
+  for (const l of receiptLines) if (!used.has(l) && l.code) groupOf(l.code).received.push(l);
+  for (const l of orderLines) if (l.code) groupOf(l.code).ordered.push(l);
+  for (const l of receiptLines) {
+    const amount = sbNum(l.line.amount);
+    if (!l.code && !used.has(l) && amount && !xbDec.isZero(amount)) say.Money.push(l.doc.number + ' has a line without an item for ' + sbMoney(amount, currency));
+  }
+
+  for (const f of missing) {
+    const amount = sbNum(f.line.amount);
+    say.Items.push(lineName(f) + ': ' + sbShow(sbNum(f.line.quantity)) + ' billed, not found in AutoCount' + (amount && xbDec.isZero(amount) ? ' (no charge)' : ''));
+  }
+  const byStyle = [];
+  let toCome = 0;
+  for (const g of groups.values()) {
+    const stillOrdered = sbSum(g.ordered.map(({ line }) => { const a = sbUnits(line); const b = sbSum([sbNum(line.received), sbNum(line.received_free)]); return a && b ? xbDec.sub(a, b) : null; }));
+    if (!g.bill.length && !g.received.length) {
+      if (!stillOrdered || xbDec.cmp(stillOrdered, xbDec.zero) > 0) toCome += 1;
+      continue;
+    }
+    const label = g.bill.length ? [...new Set(g.bill.map(lineName))].slice(0, 3).join(' / ') + (new Set(g.bill.map(lineName)).size > 3 ? ' and more' : '')
+      : g.received[0].code + ' ' + ((index.items.get(g.received[0].code) || {}).description || '').slice(0, 60);
+    if (g.bill.some((f) => !f.exact)) byStyle.push(label.trim());
+    const received = sbSum(g.received.map((l) => l.left.all));
+    const free = sbSum(g.received.map((l) => l.left.free));
+    // Of an order only what no other receipt or invoice took: ordered - received so far + what these receipts brought.
+    const linked = g.received.filter((l) => (l.line.sources || []).some((s) => s.kind === 'PO'));
+    const ordered = g.ordered.length ? sbSum([stillOrdered, ...linked.map((l) => l.left.all)]) : null;
+
+    // The same item on several lines with the same units and other prices is one item in parts (a jacket's shell and
+    // lining), or really several. What arrived decides, then what was ordered; when neither says it, what is nearer.
+    const clusters = new Map();
+    for (const f of g.bill) {
+      const key = f.exact ? f.codes[0] : [f.line.barcode, f.line.supplier_item, f.line.colour, f.line.size].map(sbName).join('|');
+      clusters.set(key, [...(clusters.get(key) || []), f]);
+    }
+    const several = [...clusters.values()].filter((c) => c.length > 1).map((c) => {
+      const first = sbNum(c[0].line.quantity);
+      const prices = new Set(c.map(({ line }) => { const p = sbNum(line.unit_price); return p ? xbDec.text(p) : ''; }));
+      const parts = first && c.every(({ line }) => sbSame(sbNum(line.quantity), first) && sbNum(line.amount) && !xbDec.isZero(sbNum(line.amount)))
+        && prices.size === c.length && !prices.has('');
+      return { lines: c, first, parts };
+    });
+    const units = (once, list) => sbSum(list.filter((f) => !once || !several.some((c) => c.parts && c.lines.indexOf(f) > 0)).map(({ line }) => sbNum(line.quantity)));
+    const full = units(false, g.bill);
+    const folded = units(true, g.bill);
+    let once = false;
+    if (several.some((c) => c.parts) && full) {
+      const apart = (d) => xbDec.abs(xbDec.sub(received, d));
+      if (g.received.length && sbSame(received, full)) once = false;
+      else if (sbSame(ordered, full)) once = false;
+      else if (sbSame(ordered, folded) || (g.received.length && sbSame(received, folded))) once = true;
+      else once = Boolean(g.received.length && received) && xbDec.cmp(apart(folded), apart(full)) < 0;
+    }
+    const billed = once ? folded : full;
+    if (g.bill.length && g.received.length) {
+      // What the bill's own AutoCount invoice took from the receipt is not asked for again.
+      const own = sbSum(g.received.map((l) => (l.left.all && l.free ? xbDec.sub(l.left.all, l.free) : null)));
+      const need = billed && own ? xbDec.sub(billed, own) : null;
+      if (!need || xbDec.cmp(need, xbDec.zero) > 0) claims.push({ group: 'Units', label, need, lines: g.received.map((l) => ({ key: l.key, number: l.doc.number, left: l.free })) });
+    }
+    const charged = units(once, g.bill.filter(({ line }) => !(sbNum(line.amount) && xbDec.isZero(sbNum(line.amount)))));
+    const amount = sbSum(g.bill.map(({ line }) => sbNum(line.amount)));
+    for (const c of several) {
+      say.Units.push([...new Set(c.lines.map(lineName))].slice(0, 3).join(' / ') + ': billed on ' + c.lines.length + ' lines (' + c.lines.map(({ line }) => sbShow(sbNum(line.quantity)) + ' at ' + (line.unit_price || '?')).join(', ') + '), counted as '
+        + sbShow(once && c.parts ? c.first : units(false, c.lines)) + (once && c.parts ? ': the prices are added up, the units count once' : ''));
+    }
+
+    const facts = [];
+    if (!g.bill.length) {
+      if (received && xbDec.isZero(received)) continue;
+      facts.push(sbShow(received) + ' received but not billed');
+      if (free && !xbDec.isZero(free) && sbSame(free, received)) facts.push('free goods');
+    } else if (!billed || !received) facts.push('units are unknown');
+    else {
+      const apart = xbDec.sub(billed, received);
+      if (xbDec.cmp(apart, xbDec.zero) > 0) facts.push(sbShow(apart) + ' billed but not received');
+      if (xbDec.cmp(apart, xbDec.zero) < 0) facts.push(sbShow(xbDec.neg(apart)) + ' received but not billed' + (sbSame(free, xbDec.neg(apart)) ? ' (free goods)' : ''));
+    }
+    if (orders.length && g.ordered.length && g.bill.length) {
+      if (!ordered) facts.push('ordered units are unknown');
+      else {
+        const more = billed ? xbDec.sub(billed, ordered) : null;
+        if (more && xbDec.cmp(more, xbDec.zero) > 0) facts.push(sbShow(more) + ' more than ordered');
+        const open = received ? xbDec.sub(ordered, received) : null;
+        if (open && xbDec.cmp(open, xbDec.zero) > 0) facts.push(sbShow(open) + ' ordered but not received yet');
+      }
+    }
+    if (facts.length) {
+      const others = [...new Set(g.received.flatMap((l) => (ac.billedBy.get(ac.lineKey(l.doc.key, l.line.key)) || []).filter((b) => b.invoice !== invoice).map((b) => b.invoice.number)))];
+      say.Units.push(label + ': billed ' + (g.bill.length ? sbShow(billed) : '0') + ', received ' + sbShow(received) + (g.ordered.length ? ', ordered ' + sbShow(ordered) : '')
+        + ': ' + facts.join(', ') + (others.length ? '; other units are billed on ' + others.join(', ') : ''));
+    }
+    if (orders.length && !g.ordered.length) say.Items.push(label + ': not on ' + sbList(orders));
+    const unit = new Set([...g.received, ...g.ordered].map((l) => sbText(l.line.unit).toUpperCase()).filter(Boolean));
+    if (unit.size > 1) say.Units.push(label + ': AutoCount counts in ' + [...unit].join(' and ') + ', so the units may not compare');
+
+    // Prices, after discount, per unit that is charged for.
+    if (!g.bill.length) continue;
+    const wrong = [];
+    for (const [name, lines] of [['receipt', g.received], ['order', g.ordered]]) {
+      if (!lines.length) continue;
+      const theirs = sbSum(lines.map((l) => amountOf(l.line)));
+      const paid = sbSum(lines.map((l) => sbNum(l.line.quantity)));
+      // 12 for the price of 10 may be keyed as 12 cheaper ones: the same units for the same money is no difference.
+      if (sbSame(theirs, amount) && sbSame(sbSum(lines.map((l) => sbUnits(l.line))), billed)) continue;
+      const nothing = (d) => d && xbDec.isZero(d);
+      if (!amount || !charged || !theirs || !paid) wrong.push([name, 'unknown']);
+      else if (nothing(charged) && nothing(theirs)) continue;
+      else if (nothing(charged) || nothing(paid)) wrong.push([name, nothing(paid) ? 'free' : sbEach(theirs, paid, currency)]);
+      else if (sbPricesDiffer(amount, charged, theirs, paid, currency)) wrong.push([name, sbEach(theirs, paid, currency)]);
+    }
+    if (wrong.length) {
+      say.Price.push(label + ': billed at ' + (charged && xbDec.isZero(charged) ? 'no charge' : sbEach(amount, charged, currency)) + ' each, ' + wrong.map(([name, price]) => name + ' ' + price).join(', '));
+    }
+  }
+
+  if (toCome) say.Items.push((toCome === 1 ? '1 item' : toCome + ' items') + ' of ' + sbList(orders) + ' not on this bill and not received yet');
+
+  // Money.
+  const docs = [...receipts, ...orders];
+  const otherCurrency = docs.filter((d) => sbText(d.currency) !== currency);
+  if (!currency) say.Money.push('the bill names no currency');
+  else if (otherCurrency.length) say.Money.push('the bill is in ' + currency + ', AutoCount has ' + otherCurrency.map((d) => d.number + ' in ' + (d.currency || 'no currency')).join(', '));
+  if (currency && currency !== supplier.currency) say.Money.push('the bill is in ' + currency + ', Stock suppliers says ' + supplier.currency);
+  const tax = form.tax_amount ? sbNum(form.tax_amount) : null;
+  if (!supplier.tax_expected) {
+    const taken = receipts.filter((r) => r.lines.some((l) => (sbNum(l.tax_amount) && !xbDec.isZero(sbNum(l.tax_amount))) || (sbNum(l.amount) && sbNum(l.amount_before_tax) && !sbSame(sbNum(l.amount), sbNum(l.amount_before_tax)))));
+    if (taken.length) say.Money.push('AutoCount took GST out of the prices of ' + sbList(taken) + ', but this supplier charges none');
+    if (tax && !xbDec.isZero(tax)) say.Money.push('the bill charges tax of ' + sbMoney(tax, currency) + ', but this supplier normally charges none');
+  } else if (!tax) say.Money.push('the bill shows no GST');
+  else {
+    const before = sbSum([bill.goods, bill.freight, bill.others, xbDec.neg(xbDec.abs(sbNum(form.discount_total || '0') || xbDec.zero))]);
+    const should = before ? xbDec.mul(before, xbDec.mul(xbDec.parse(gstPercent), xbDec.parse('0.01'))) : null;
+    if (!should || !sbTiny(xbDec.sub(should, tax), currency)) say.Money.push('the GST on the bill is ' + sbMoney(tax, currency) + ', ' + gstPercent + '% of the amount before GST is ' + (should ? sbEach(should, xbDec.parse('1'), currency) : 'unknown'));
+  }
+  const discount = form.discount_total ? sbNum(form.discount_total) : xbDec.zero;
+  if (!discount || !xbDec.isZero(discount)) say.Money.push('the bill takes off ' + (sbMoney(discount, currency) || 'an unknown discount') + ' for the whole invoice');
+  const whole = receiptLines.every((l) => sbSame(l.left.all, sbUnits(l.line)));
+  const theirs = sbSum(receiptLines.map((l) => amountOf(l.line)));
+  const ours = sbSum([bill.goods, ...[...used].map((l) => amountOf(l.line)), discount ? xbDec.neg(xbDec.abs(discount)) : null]);
+  if (!whole) say.Money.push('part of ' + names + ' is billed on another invoice, so the totals are not compared');
+  else if (!theirs || !ours) say.Money.push('the total could not be compared, because an amount is unknown');
+  else if (xbDec.cmp(theirs, ours) !== 0) {
+    const apart = xbDec.sub(ours, theirs);
+    say.Money.push('goods on the bill are ' + sbMoney(ours, currency) + ', on ' + names + ' ' + sbMoney(theirs, currency) + ': ' + sbMoney(xbDec.abs(apart), currency) + (sbTiny(apart, currency) ? ' apart (rounding)' : ' apart'));
+  }
+
+  // Trust: how far this comparison can be believed.
+  const late = orders.filter((o) => form.invoice_date && o.day > form.invoice_date);
+  if (late.length) say.Trust.push(sbList(late) + ' was made after the invoice date, so it may be copied from the bill');
+  if (!orders.length) say.Trust.push(names + ' has no purchase order, so nothing was compared with an order');
+  if (!form.invoice_date) say.Trust.push('the invoice date is unknown');
+  const elsewhere = invoice ? [] : ac.invoices.filter((d) => d.supplier_code !== supplier.creditor_code && sbKey(d.supplier_reference) === sbKey(form.invoice_no)
+    && !sbInvoiceProblems(bill, supplier, d, amountOf).some((text) => /^(it is in|its total)/.test(text)));
+  if (elsewhere.length) say.Trust.push('the same invoice number and total is keyed under another supplier code: ' + elsewhere.map((d) => d.number + ' (' + d.supplier_code + ')').join(', '));
+  say.Trust.push(...sbMatchNotes(form, supplier, ac, receipts, orders, typed));
+  if (byStyle.length) say.Trust.push('compared by style only, not by colour and size: ' + byStyle.slice(0, 20).join('; ') + (byStyle.length > 20 ? ' and ' + (byStyle.length - 20) + ' more' : ''));
+  say.Trust.push(...bill.notes);
+  return { ...out, status: 'CHECK', reason: '', canApprove: receipts.length > 0 };
+}
+// Where the invoice keyed in AutoCount does not agree with the bill. Empty = it agrees (a rounding is named apart).
+function sbInvoiceProblems(bill, supplier, invoice, amountOf) {
+  const { currency } = bill.form;
+  const list = [];
+  if (sbText(invoice.currency) !== currency) list.push('it is in ' + (invoice.currency || 'no currency') + ', the bill in ' + (currency || 'no currency'));
+  const taxes = sbSum(invoice.lines.map((l) => (l.tax_amount === '' ? xbDec.zero : sbNum(l.tax_amount))));
+  const lines = sbSum(invoice.lines.filter((l) => sbText(l.item) || sbText(l.amount)).map(amountOf));
+  const keyed = supplier.tax_expected ? sbSum([lines, taxes]) : lines;
+  if (!supplier.tax_expected && taxes && !xbDec.isZero(taxes)) list.push('AutoCount took GST out of it, but this supplier charges none');
+  if (!keyed || !bill.total) list.push('its total could not be compared');
+  else if (!sbTiny(xbDec.sub(keyed, bill.total), currency)) list.push('its total is ' + sbMoney(keyed, currency) + ', the bill says ' + sbMoney(bill.total, currency));
+  if (!invoice.lines.some((l) => (l.sources || []).some((s) => s.kind === 'GR'))) list.push('it was not made from a goods receipt');
+  return list;
+}
+
+// Open bills that together take more of a receipt than it has. `list` is every compared row as { number, supplier, r }, `blocked`
+// every row that could not be compared this time as { number, supplier, receipts }. Says it in each row that is part of it.
+// Bills that share receipts only in part are looked at in every combination of the receipt lines they can use.
+function sbShared(list, blocked) {
+  const found = new Map(list.map((row) => [row, new Set()]));
+  const tell = (row, group, text) => found.get(row).add(group + '|' + text);
+  const bills = new Map();
+  for (const row of list) {
+    row.bill = row.supplier + '|' + sbKey(row.number);
+    bills.set(row.bill, [...(bills.get(row.bill) || []), row]);
+    for (const other of blocked) {
+      const both = row.r.receipts.map((d) => d.number).filter((number) => other.receipts.includes(number));
+      if (other.supplier === row.supplier && both.length) tell(row, 'Trust', other.number + ' also uses ' + both.join(', ') + ' and could not be compared this time');
+    }
+  }
+  for (const rows of bills.values()) if (rows.length > 1) for (const row of rows) tell(row, 'Trust', 'this invoice stands in ' + rows.length + ' rows of this tab: keep one and set the other aside');
+
+  // Claims that share a receipt line, directly or through another bill, belong together.
+  const claims = list.flatMap((row) => row.r.claims.map((claim) => ({ ...claim, row, keys: claim.lines.map((l) => claim.group + '|' + row.supplier + '|' + l.key) })));
+  const byKey = new Map();
+  for (const claim of claims) for (const key of claim.keys) byKey.set(key, [...(byKey.get(key) || []), claim]);
+  const done = new Set();
+  for (const first of claims) {
+    if (done.has(first)) continue;
+    done.add(first);
+    const near = [first];
+    for (const claim of near) for (const key of claim.keys) for (const next of byKey.get(key)) if (!done.has(next)) { done.add(next); near.push(next); }
+    if (new Set(near.map((c) => c.row.bill)).size < 2) continue;
+    const lines = new Map(near.flatMap((c) => c.lines.map((l, i) => [c.keys[i], l])));
+    const sets = new Map(near.map((c) => [[...c.keys].sort().join(), new Set(c.keys)]));
+    const single = sets.size;
+    for (const a of sets.values()) {
+      for (const b of [...sets.values()]) {
+        const all = new Set([...a, ...b]);
+        if (sets.size < 300 && all.size < a.size + b.size) sets.set([...all].sort().join(), all);
+      }
+    }
+    sets.set([...lines.keys()].sort().join(), new Set(lines.keys()));
+    [...sets.values()].forEach((set, at) => {
+      const inside = near.filter((c) => c.keys.every((key) => set.has(key)));
+      const together = [...new Map(inside.map((c) => [c.row.bill, sbText(c.row.number)])).entries()].sort((a, b) => (a[1] < b[1] ? -1 : 1));
+      if (together.length < 2) return;
+      // One invoice in two rows is one bill: the row that takes more counts.
+      const needs = together.map(([bill]) => bills.get(bill).map((row) => sbSum(inside.filter((c) => c.row === row).map((c) => c.need)))
+        .reduce((most, d) => (!most || !d ? null : xbDec.cmp(d, most) > 0 ? d : most)));
+      const need = sbSum(needs);
+      const own = [...set].map((key) => lines.get(key));
+      const left = sbSum(own.map((l) => l.left));
+      if (need && left ? xbDec.cmp(need, left) <= 0 : at >= single) return;
+      const receipts = [...new Set(own.map((l) => l.number))].sort().join(', ');
+      const names = 'the open bills ' + together.map(([, number]) => number).join(', ');
+      const what = first.group === 'Money' ? ' all bill the same ' + (own.length > 1 ? own.length + ' lines' : 'line') + ' of ' + receipts
+        : need && left ? ' together bill ' + sbShow(need) + ', ' + receipts + (receipts.includes(',') ? ' have ' : ' has ') + sbShow(left) + ' left'
+          : ' all bill from ' + receipts + ', and not all units are known';
+      for (const c of inside) tell(c.row, c.group, c.label + ': ' + names + what);
+    });
+  }
+  // In a fixed order, so sorting the Sheet never changes a check_id.
+  for (const [row, texts] of found) for (const t of [...texts].sort()) row.r.say[t.slice(0, t.indexOf('|'))].push(t.slice(t.indexOf('|') + 1));
+}
+
+// One row against AutoCount, on its own. `copies` are the readings that belong to it. `r` is null when it cannot be compared.
+function sbCompareRow(cells, copies, gone, suppliers, ac, index, gstPercent) {
+  const bill = sbBill(copies);
+  if (gone) bill.notes.unshift('no readable file of this bill is in Google Drive any more, so an old reading was compared');
+  const head = sbHead(bill, suppliers);
+  return { head, r: head.state ? null : sbCompare(bill, head.supplier, ac, index, cells.use_receipts, gstPercent) };
+}
+// The cells of one row. `cells` is the row as it stands in the Sheet. Returns only cells that the workflow owns.
+// A tick counts only when it carries the check_id of this very result.
+function sbRowCells(cells, { head, r }, checkedAt) {
+  const out = { ...head.cells, orders: '', receipts: '', result: head.reason, differences: '', difference_count: 0, checked_at: checkedAt, check_id: '', status: head.state, ac2_invoice: '', note: '' };
+  if (!r) return { ...out, note: cells.approve === true ? 'The tick is not used: there is nothing to approve yet.' : '' };
+
+  const agrees = Boolean(r.invoice) && !r.invoiceProblems.length;
+  const differences = Object.entries(r.say).flatMap(([group, list]) => list.map((text) => group + ': ' + text));
+  if (r.invoice && !agrees) differences.push('Trust: already keyed as ' + r.invoice.number + ', but ' + r.invoiceProblems.join('; '));
+  out.orders = sbList(r.orders);
+  out.receipts = sbList(r.receipts);
+  out.ac2_invoice = r.invoice ? r.invoice.number : '';
+  out.difference_count = differences.length;
+  out.differences = differences.map((d) => '- ' + d).join('\n');
+  // A Sheet cell takes 50,000 characters. A list that does not fit was never seen in full, so it cannot be approved.
+  const tooLong = out.differences.length > 45000;
+  if (tooLong) out.differences = out.differences.slice(0, 44000) + '\n(the list is longer than a cell can hold: compare this bill by hand)';
+  const canApprove = r.canApprove && !tooLong;
+  if (canApprove) {
+    out.check_id = 'c-' + apSha256Text(JSON.stringify([...SB_HEAD.map((name) => out[name]), out.orders, out.receipts, differences])).slice(0, 16);
+  }
+  const approved = canApprove && cells.approve === true && sbText(cells.approved_check) === out.check_id;
+  const count = differences.length === 1 ? '1 difference' : differences.length + ' differences';
+  const already = r.invoice ? 'Already keyed in AutoCount as ' + r.invoice.number + '. ' : '';
+  if (r.status !== 'CHECK') {
+    // The invoice may agree although nobody can say which receipt it belongs to.
+    out.status = r.status;
+    out.result = already + r.reason;
+  } else if (agrees && (approved || !differences.length)) {
+    out.status = 'IN AUTOCOUNT';
+    out.result = 'In AutoCount: ' + r.invoice.number + (approved && differences.length ? ', approved with ' + count : '');
+  } else {
+    out.status = approved ? 'APPROVED' : 'CHECK';
+    out.result = already + (differences.length ? count : 'The bill agrees with ' + out.receipts);
+  }
+  if (cells.approve === true && !approved && out.status !== 'IN AUTOCOUNT') {
+    if (!canApprove) out.note = 'The tick is not used: there is nothing to approve yet.';
+    else if (!sbText(cells.approved_check)) out.note = 'The tick is not used: it does not say which check was seen.';
+    else out.note = 'The check changed after the tick. Look at it again and tick once more.';
+  }
+  return out;
+}
+const SB_MINUTES_AHEAD = 10;
+// The copies of one row that count. A version that is gone from Drive counts only while no readable one is there.
+function sbRowCopies(files, readings, cells) {
+  const read = (list) => list.map((f) => { const r = readings.get(f.md5); return r && { ...r, file_id: f.file_id || r.file_id }; });
+  const readable = ({ form }) => form.outcome === 'read';
+  const live = read(files.filter((f) => f.day !== 'gone'));
+  const now = sbCopies(live.filter(Boolean), cells);
+  if (!files.length || live.some((r) => !r)) return { missing: true };
+  if (now.some(readable)) return { copies: now };
+  const old = read(files.filter((f) => f.day === 'gone'));
+  const before = sbCopies(old.filter(Boolean), cells);
+  if (before.some(readable)) return { copies: [...before.filter(readable), ...now], gone: true };
+  return old.some((r) => !r) ? { missing: true } : { copies: now.length ? now : before };
+}
+// Every open row against files that are fresh enough. Returns { rows: [{ row_id, seen, cells }], problems }, only cells that
+// differ from the Sheet. `seen` is what people had filled in: a row changed since then waits for the next hour.
+// AutoCount's file older than 3 hours: nothing is compared and no tick is accepted, the rows only say from when the data is.
+function sbCheckAll(rows, readings, suppliers, purchaseFile, itemFile, gstPercent, nowMs) {
+  const problems = [];
+  const asAt = Date.parse(purchaseFile && purchaseFile.as_at_local);
+  const ac = sbAutoCount(purchaseFile);
+  const index = sbItems(itemFile, ac);
+  const hours = (nowMs - asAt) / 3600000;
+  // A clock may be some minutes ahead. A later date is a wrong one, and would look fresh for ever.
+  if (hours * 60 < -SB_MINUTES_AHEAD) throw new Error('SB_AC_FILE: dated in the future');
+  const stale = hours >= 3;
+  if (stale && sbTellNow(hours, 3, nowMs)) problems.push('SB_AC_FILE_OLD');
+  const day = new Date(asAt + 8 * 3600000).toISOString();
+  const month = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][Number(day.slice(5, 7)) - 1];
+  const from = 'AutoCount data from ' + Number(day.slice(8, 10)) + ' ' + month + ' ' + day.slice(0, 4) + ' ' + day.slice(11, 16) + ', not compared since';
+  const { byId, twice } = sbRowsById(rows);
+  if (twice.length) problems.push('SB_ROW_ID_TWICE');
+  const work = [];
+  for (const [id, { cells }] of byId) {
+    if (sbIsClosed(cells, nowMs)) continue;
+    const own = sbRowCopies(sbReadFiles(cells.read_files), readings, cells);
+    const row = { id, cells };
+    if (cells.set_aside === true) row.wanted = { status: 'SET ASIDE', result: 'Set aside by a person', check_id: '', note: '' };
+    else if (own.missing) {
+      problems.push('SB_READING_MISSING');
+      row.wanted = { note: 'A saved reading of this bill is missing, so it was not compared.' };
+      row.blocked = true;
+    } else if (!own.copies.length) {
+      problems.push('SB_ROW_CHANGED');
+      row.wanted = { note: 'The invoice number of this row was changed by hand and stands on none of its files. Restore it.' };
+      row.blocked = true;
+    } else if (stale) row.wanted = { note: from };
+    else row.checked = sbCompareRow(cells, own.copies, own.gone, suppliers, ac, index, gstPercent);
+    work.push(row);
+  }
+  const unsure = [...work.filter((row) => row.blocked), ...rows.filter(({ cells }) => twice.includes(sbText(cells.row_id)) && cells.set_aside !== true)];
+  sbShared(work.filter((row) => row.checked && row.checked.r && row.checked.r.status === 'CHECK').map(({ checked }) => ({ number: checked.head.cells.invoice_no, supplier: checked.head.supplier.supplier, r: checked.r })),
+    unsure.map(({ cells }) => ({ number: sbText(cells.invoice_no), supplier: sbText(cells.supplier), receipts: sbText(cells.receipts).split(/[\s,]+/).filter(Boolean) })));
+  const checkedAt = apNowSgt(nowMs).slice(0, 16).replace('T', ' ');
+  const out = [];
+  for (const { id, cells, checked, wanted = sbRowCells(cells, checked, checkedAt) } of work) {
+    const changed = Object.fromEntries(Object.entries(wanted).filter(([name, value]) => String(cells[name]) !== String(value)));
+    if (Object.keys(changed).length) out.push({ row_id: id, seen: Object.fromEntries(SB_PEOPLE.map((name) => [name, cells[name]])), cells: changed });
+  }
+  return { rows: out, problems: [...new Set(problems)] };
+}
+// A row that needs no check any more: set aside, or in AutoCount for a bill older than 90 days.
+function sbIsClosed(cells, nowMs) {
+  if (cells.set_aside === true) return cells.status === 'SET ASIDE';
+  return cells.status === 'IN AUTOCOUNT' && Date.parse(cells.invoice_date) < nowMs - 90 * 24 * 3600000;
+}
+// ==== END xb_stock_bills.js block "compare" ====
