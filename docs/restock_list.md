@@ -164,7 +164,7 @@ Nothing here has been run by the build, except step 1. Each step is run through 
 | 5 | **Switch on:** enable the task. The email stays in test | The list's time moves every hour. On the next Monday the test email arrives after 08:15 | `Disable-ScheduledTask -TaskPath '\XB\' -TaskName 'XB-RestockList'` |
 | 6 | **Email live, with the owner's OK and its recipient named.** First: the restock page is published, because a long email points to it, and daily health watches this task. Then fill `buying_lead` and `owner` in the sender's settings and add `RESTOCK_WEEKLY` to its `live_kinds` | The next subject has no `Test` | Take the kind out of `live_kinds` |
 
-**Owner test, after step 5:** pick one size. Type a level above its stock for one selling place and 0 for the other. An hour later only the first place is on the list. Clear both.
+**Owner test, after step 5:** pick one size. Type a level above its stock for one selling place and 0 for the other. An hour later only the first place is on the list. Clear both. If a column held no other level, the list and the next Monday email then say that the column had levels last week and has none now: that is right here, and it stops by itself.
 
 The installer refuses a task that already exists; move it to a newer version with `scripts/xb_repoint_task_clone.ps1`.
 
