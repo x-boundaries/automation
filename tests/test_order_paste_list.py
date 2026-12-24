@@ -1,0 +1,771 @@
+"""Tests for scripts/order_paste_list.py (#546 row 11): a supplier's confirmed order, checked and ready to paste.
+
+Everything is made up: suppliers, items, barcodes, prices. The item list and the price file are written to a temp folder
+in the exporters' own layout. The files a run makes are read back as a person's Excel would get them. Nothing opens
+AutoCount. The installer runs only with -DryRun.
+"""
+
+import contextlib
+import copy
+import gzip
+import hashlib
+import io
+import json
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+import unittest.mock
+import xml.etree.ElementTree as ET
+import zipfile
+from datetime import datetime, timedelta
+from decimal import Decimal
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / "scripts"
+for folder in (SCRIPTS, ROOT / "tests"):
+    if str(folder) not in sys.path:
+        sys.path.insert(0, str(folder))
+
+import autocount_purchase_documents as documents  # noqa: E402  (the exporter's own file name and schema)
+import autocount_stock_analysis as analysis  # noqa: E402
+import autocount_stock_balance_hourly as hourly  # noqa: E402
+import marketplace_statements as ms  # noqa: E402
+import order_paste_list as opl  # noqa: E402
+import sales_margin_xlsx as xlsx  # noqa: E402
+from test_xb_pinned_clone_ps import strip_comments  # noqa: E402
+
+EXAMPLE = ROOT / "config" / "order_paste_list.example.json"
+INSTALLER = SCRIPTS / "install_order_paste_list_task.ps1"
+RUNBOOK = ROOT / "docs" / "order_paste_list.md"
+STAFF_GUIDE = ROOT / "docs" / "order_paste_list_staff_guide.md"
+
+NOW = datetime(2026, 12, 28, 10, 5)
+M = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+
+# Made-up barcodes with a right check digit.
+JACKET_S, JACKET_M, JACKET_L = "2000000000015", "2000000000022", "2000000000039"
+ENDS_IN_ZERO = "2000000000060"
+SOCKS, OLD_CAP, NEW_ONE = "012345678905", "2000000000046", "2000000000053"
+
+COLUMNS = {"barcode": "ITEMCODE", "quantity": "Qty", "price": "Unit"}
+OUTDOOR = {
+    "folder": "Example Outdoor", "currency": "JPY", "overseas": True, "tax_code": "",
+    "layouts": [{"name": "order sheet", "columns": {**COLUMNS, "description": "Name"},
+                 "totals": {"units": {"label": "TOTAL", "column": "Qty"}, "amount": {"label": "FOB JPY", "column": "Qty"}}}],
+}
+KNIVES = {
+    "folder": "Example Tools", "currency": "USD", "overseas": True, "tax_code": "",
+    "layouts": [{"name": "order form", "rows_without_quantity": "not_ordered",
+                 "columns": {"barcode": "UPC", "item_code": "ITEM NO", "quantity": "XB", "price": "APAC PRICE"},
+                 "totals": {"amount": {"label": "XB ORDER IN USD", "column": "TOTAL"}}}],
+}
+WOOL = {
+    "folder": "Example Wool", "currency": "USD", "overseas": True, "tax_code": "",
+    "layouts": [{"name": "spring", "columns": {"barcode": "GTIN", "quantity": "Actual Quantity", "price": "Unit price",
+                                               "currency": "Currency", "order_no": "PO Number"}},
+                {"name": "autumn", "columns": {"barcode": "GTIN", "quantity": "Open Quantity", "price": "Unit price (USD)",
+                                               "order_no": "PO Number"}}],
+}
+LOCAL = {
+    "folder": "Example Local", "currency": "SGD", "overseas": False, "tax_code": "TX-EXAMPLE",
+    "layouts": [{"name": "list", "columns": {"item_code": "Code", "quantity": "Qty", "price": "Price"}}],
+}
+PASTE = [{"heading": "Item Code", "field": "item_code"}, {"heading": "Description", "field": "description"},
+         {"heading": "Location", "text": "MAIN"}, {"heading": "UOM", "field": "unit"}, {"heading": "Qty", "field": "quantity"},
+         {"heading": "Unit Price", "field": "price"}, {"heading": "Tax Code", "field": "tax_code"}]
+HEAD = ["ITEMCODE", "Name", "Qty", "Unit"]
+
+
+def write_xlsx(path, sheets):
+    """sheets: {name: [[cell, ...], ...]}; None leaves a cell out."""
+    book = xlsx.Workbook()
+    for name, rows in sheets.items():
+        sheet = book.add_sheet(name)
+        for r, row in enumerate(rows, 1):
+            for c, value in enumerate(row, 1):
+                if value is not None:
+                    sheet.set(r, c, value)
+    book.save(path)
+
+
+def cells(path):
+    """{sheet: [[text or None, ...], ...]} of a result, through the repository's reader."""
+    with zipfile.ZipFile(path) as archive:
+        book = ms._Workbook(archive)
+        return {name: [[row.get(c) for c in range(max(row, default=-1) + 1)] for row in book.rows(name)] for name in book.sheets}
+
+
+class PasteFolder(unittest.TestCase):
+    """A temp order folder beside an item list and a price file as the hourly exports leave them."""
+
+    RUN_ID = "a" * 32
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.orders, self.stock, self.prices = (self.root / n for n in ("orders", "stock", "prices"))
+        for folder in (self.orders, self.stock, self.prices):
+            folder.mkdir()
+        self.items = {}
+        for code, name in ((JACKET_S, "Example Jacket S"), (JACKET_M, "Example Jacket M"), (JACKET_L, "Example Jacket L"),
+                           (ENDS_IN_ZERO, "Example Vest"), (SOCKS, "Example Socks")):
+            self.item(code, name)
+        self.item(OLD_CAP, "Example Old Cap", active=False)
+        self.documents = {"orders": [], "receipts": [], "invoices": []}
+        self.as_of = self.prices_as_of = NOW.replace(minute=0)
+        self.raw = {
+            "schema": opl.SETTINGS_SCHEMA, "orders_folder": str(self.orders), "stock_folder": str(self.stock),
+            "prices_folder": str(self.prices), "max_age_minutes": 180, "price_rise_percent": 5,
+            "paste_tested_on": "2026-12-28", "paste_columns": copy.deepcopy(PASTE),
+            "suppliers": copy.deepcopy([OUTDOOR, KNIVES, WOOL, LOCAL]),
+        }
+
+    # -- the made-up AutoCount ----------------------------------------------------------------------------
+    def item(self, code, name="Example Thing", **over):
+        fields = dict.fromkeys(["code", "description", "barcode", "group", "brand", "uom", "active", "reorder_level", "min_qty",
+                                *analysis.ATTRIBUTE_FIELDS, "excluded"])
+        fields.update(code=code, description=name, barcode="", group="XB", brand="Example Brand", uom="PCS", active=True,
+                      excluded=False)
+        fields.update(over)
+        self.items[code] = fields
+
+    def bought(self, code, price, day="2026-11-01", kind="receipts", currency="JPY", quantity="2", inclusive=True, **line):
+        amount = str(Decimal(price) * Decimal(quantity))
+        self.documents[kind].append({
+            "key": "1", "number": "FAKE-1", "day": day, "supplier_code": "400-X001", "currency": currency,
+            "tax_inclusive": inclusive,
+            "lines": [{"item": code, "quantity": quantity, "unit_price": price, "amount": amount,
+                       "amount_before_tax": amount, **line}]})
+
+    def write_autocount(self):
+        fields = list(next(iter(self.items.values())))
+        index = {"schema": hourly.ITEM_INDEX_SCHEMA, "schema_version": 1, "run_id": self.RUN_ID, "locations": ["LOC-MAIN"],
+                 "item_fields": fields, "items": [[i[f] for f in fields] for i in self.items.values()],
+                 "stock_fields": ["item", "location", "qty", "last_movement"], "stock": [],
+                 "counts": {"items": len(self.items), "stock_keys": 0}}
+        data = gzip.compress(json.dumps(index).encode())
+        (self.stock / "stock_item_index.json.gz").write_bytes(data)
+        (self.stock / "latest_manifest.json").write_text(json.dumps({
+            "status": "success", "run_id": self.RUN_ID, "as_of_local": self.as_of.isoformat() + "+08:00",
+            "item_index": {"status": "built", "sha256": hashlib.sha256(data).hexdigest()}}))
+        (self.prices / documents.FILE_NAME).write_bytes(gzip.compress(json.dumps({
+            "schema": documents.FILE_SCHEMA, "schema_version": documents.SCHEMA_VERSION,
+            "as_at_local": self.prices_as_of.isoformat() + "+08:00", **self.documents}).encode()))
+
+    # -- dropping a file and running ----------------------------------------------------------------------
+    def drop(self, rows, name="FAKE-SC1.xlsx", supplier="Example Outdoor", sheets=None):
+        folder = self.orders / supplier
+        folder.mkdir(exist_ok=True)
+        path = folder / name
+        if name.endswith(".csv"):
+            path.write_text("\n".join(",".join("" if c is None else str(c) for c in row) for row in rows), encoding="utf-8")
+        else:
+            write_xlsx(path, sheets or {"Sheet1": rows})
+        return path
+
+    def run_job(self, now=NOW):
+        self.write_autocount()
+        config = self.root / "settings.json"
+        config.write_text(json.dumps(self.raw))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = opl.main(["run", "--config", str(config)], now=now)
+        return code, json.loads(out.getvalue())
+
+    def result_path(self, source):
+        return source.parent / opl.RESULT_FOLDER / (source.name + opl.RESULT_ENDING)
+
+    def result(self, source):
+        return cells(self.result_path(source))
+
+    def check(self, rows, exit_code=0, **where):
+        """Drop, run, and give back (summary text, Check first rows as dicts, Ready to paste rows)."""
+        source = self.drop(rows, **where)
+        code, self.said = self.run_job()
+        self.assertEqual(code, exit_code, self.said)
+        return self.parts(source)
+
+    def parts(self, source):
+        book = self.result(source)
+        summary = "\n".join(" | ".join(c or "" for c in row) for row in book[opl.SUMMARY])
+        head, *rows = book.get(opl.CHECK_FIRST) or [[]]
+        first = [dict(zip(head, row + [None] * (len(head) - len(row)))) for row in rows]
+        ready = [row + [None] * (len(self.raw["paste_columns"]) - len(row)) for row in (book.get(opl.READY) or [None])[1:]]
+        return summary, first, ready
+
+
+class ReadyTests(PasteFolder):
+    def test_a_good_order_is_all_in_the_paste_list_in_the_order_of_the_settings(self):
+        summary, first, ready = self.check([HEAD, [JACKET_S, "x", 4, 11049], [JACKET_M, "x", 2, Decimal("10.5")],
+                                            [None, "TOTAL", 6, None], [None, "FOB JPY", 44217, None]])
+        self.assertEqual(ready, [[JACKET_S, "Example Jacket S", "MAIN", "PCS", "4", "11049", None],
+                                 [JACKET_M, "Example Jacket M", "MAIN", "PCS", "2", "10.5", None]])
+        self.assertEqual(first, [])
+        self.assertIn("All 2 lines are in the paste list.", summary)
+        self.assertIn("In the file | 2 | 6 | 44217", summary)
+        self.assertIn("Ready to paste | 2 | 6 | 44217", summary)
+        self.assertIn("Supplier's own total |  | 6 | 44217", summary)
+        self.assertIn("Difference |  | 0 | 0", summary)
+        self.assertNotIn("NOT COMPLETE", summary)
+        book = self.result(self.orders / "Example Outdoor" / "FAKE-SC1.xlsx")
+        self.assertEqual(list(book), [opl.SUMMARY, opl.CHECK_FIRST, opl.READY])
+        self.assertEqual(book[opl.READY][0], [c["heading"] for c in PASTE])
+
+    def test_the_columns_follow_the_settings(self):
+        self.raw["paste_columns"] = [PASTE[5], PASTE[4], PASTE[0]]
+        _, _, ready = self.check([HEAD, [JACKET_S, "x", 4, 11049]])
+        self.assertEqual(ready, [["11049", "4", JACKET_S]])
+
+    def test_codes_keep_blanks_and_zeros_and_text_never_runs(self):
+        for code in ("EX 12  B", "007", "=1+1", "+65", "-5 PACK", "@SUM"):
+            self.item(code, "=HYPERLINK(\"x\")")
+        rows = [["Code", "Qty", "Price"]] + [[c, 1, 5] for c in ("EX 12  B", "007", "=1+1", "+65", "-5 PACK", "@SUM")]
+        _, _, ready = self.check(rows + [["=NEW()", 1, 5]], supplier="Example Local")
+        self.assertEqual([r[0] for r in ready], ["EX 12  B", "007", "=1+1", "+65", "-5 PACK", "@SUM"])
+        with zipfile.ZipFile(self.result_path(self.orders / "Example Local" / "FAKE-SC1.xlsx")) as archive:
+            sheets = [ET.fromstring(archive.read(n)) for n in archive.namelist() if "/worksheets/" in n]
+            styles = ET.fromstring(archive.read("xl/styles.xml"))
+        formats = [xf.get("numFmtId") for xf in styles.find(M + "cellXfs")]
+        dangerous = 0
+        for sheet in sheets:
+            self.assertEqual(list(sheet.iter(M + "f")), [])
+            for cell in sheet.iter(M + "c"):
+                text = "".join(t.text or "" for t in cell.iter(M + "t"))
+                if text[:1] in tuple("=+-@"):
+                    dangerous += 1
+                    self.assertEqual((cell.get("t"), formats[int(cell.get("s"))]), ("inlineStr", "49"), text)  # 49: text
+        self.assertGreater(dangerous, 8)
+
+    def test_a_barcode_stored_as_a_number_is_read_whole(self):
+        path = self.drop([HEAD, [111, "x", 1, 5], [222, "x", 1, 5], [333, "x", 1, 5]])
+        # As Excel itself stores 13 digits; a zero at the end is left out.
+        with zipfile.ZipFile(path) as archive:
+            parts = {n: archive.read(n) for n in archive.namelist()}
+        sheet = parts["xl/worksheets/sheet1.xml"]
+        for short, stored in ((b"111", b"2.000000000015E12"), (b"222", b"2.00000000006E12"), (b"333", b"2000000000022.0")):
+            sheet = sheet.replace(b"<v>" + short + b"</v>", b"<v>" + stored + b"</v>")
+        parts["xl/worksheets/sheet1.xml"] = sheet
+        with zipfile.ZipFile(path, "w") as archive:
+            for name, data in parts.items():
+                archive.writestr(name, data)
+        self.assertEqual(self.run_job()[0], 0)
+        self.assertEqual([r[0] for r in self.parts(path)[2]], [JACKET_S, ENDS_IN_ZERO, JACKET_M])
+
+    def test_the_barcode_field_of_autocount_finds_the_item_too(self):
+        self.item("EX-900", "Example Mug", barcode="2000000000107")
+        _, _, ready = self.check([HEAD, ["2000000000107", "x", 1, 5]])
+        self.assertEqual(ready[0][0], "EX-900")
+
+    def test_overseas_has_no_gst_code_and_a_local_order_has_its_own(self):
+        summary, _, ready = self.check([HEAD, [JACKET_S, "x", 1, 5]])
+        self.assertIsNone(ready[0][6])
+        self.assertIn("the tax must be 0", summary)
+        summary, _, ready = self.check([["Code", "Qty", "Price"], [JACKET_S, 1, 5]], supplier="Example Local")
+        self.assertEqual(ready[0][6], "TX-EXAMPLE")
+        self.assertNotIn("the tax must be 0", summary)
+
+    def test_a_csv_file(self):
+        _, first, ready = self.check([HEAD, [SOCKS, "x", 3, '"1,250.50"'], ["2E+12", "x", 1, 5]], name="FAKE.csv")
+        self.assertEqual([(r[0], r[5]) for r in ready], [(SOCKS, "1250.5")])
+        self.assertIn("shortened", first[0]["Reason"])
+
+    def test_an_untested_paste_order_is_said_on_every_result(self):
+        rows = [HEAD, [JACKET_S, "x", 1, 5]]
+        self.assertNotIn("not been tried in AutoCount", self.check(rows)[0])
+        self.raw["paste_tested_on"] = None
+        self.assertIn("not been tried in AutoCount", self.check(rows, name="B.xlsx")[0])
+
+
+class CheckFirstTests(PasteFolder):
+    def reasons(self, *rows, head=HEAD, **where):
+        summary, first, ready = self.check([head, *rows], **where)
+        return summary, [(r["Row in the file"], r["Reason"], r["In the paste list"]) for r in first], [r[0] for r in ready]
+
+    def test_every_line_that_is_not_ready_says_why(self):
+        self.item("EX-1", barcode="2000000000107")
+        self.item("EX-2", barcode="2000000000107")
+        self.item("PLACEHOLDER", excluded=True)
+        cases = [
+            ([NEW_ONE, "x", 1, 5], "New item: not in AutoCount"),
+            (["PLACEHOLDER", "x", 1, 5], "New item: not in AutoCount"),
+            (["2000000000107", "x", 1, 5], "Two items in AutoCount fit: EX-1, EX-2"),
+            ([OLD_CAP, "x", 1, 5], "The item is switched off in AutoCount"),
+            (["12345678905", "x", 1, 5], "Not the same as AutoCount's code " + SOCKS),
+            (["2E+12", "x", 1, 5], "The barcode was shortened by Excel"),
+            ([None, "x", 6, 5], "No barcode or item code"),
+            ([JACKET_S, "x", 0, 5], "The quantity is not a whole number above zero: 0"),
+            ([JACKET_S, "x", -2, 5], "The quantity is not a whole number above zero: -2"),
+            ([JACKET_S, "x", 1.5, 5], "The quantity is not a whole number above zero: 1.5"),
+            ([JACKET_S, "x", "6 pcs", 5], "The quantity is not a whole number above zero: 6 pcs"),
+            ([JACKET_S, "x", None, 5], "The quantity is not a whole number above zero: empty"),
+            ([JACKET_S, "x", 1, None], "The price is not a number above zero: empty"),
+            ([JACKET_S, "x", 1, 0], "The price is not a number above zero: 0"),
+            ([JACKET_S, "x", 1, "12,50"], "The price is not a number above zero: 12,50"),
+        ]
+        for n, (row, reason) in enumerate(cases):
+            with self.subTest(reason=reason):
+                summary, first, ready = self.reasons([JACKET_M, "x", 1, 5], row, name="F%d.xlsx" % n)
+                self.assertEqual((len(first), first[0][0], first[0][2], ready), (1, "3", "No", [JACKET_M]))
+                self.assertIn(reason, first[0][1])
+                self.assertIn("THE PASTE LIST IS NOT COMPLETE: 1 of 2 lines is not in it", summary)
+
+    def test_the_name_never_finds_an_item(self):
+        _, first, ready = self.reasons([None, "Example Jacket S", 1, 5], [NEW_ONE, "Example Jacket S", 1, 5])
+        self.assertEqual((len(first), ready), (2, []))
+
+    def test_an_item_code_counts_only_when_there_is_no_barcode(self):
+        self.item("833076", "Example Tool")
+        head = ["XB", "ITEM NO", "UPC", "APAC PRICE", "TOTAL"]
+        _, first, ready = self.reasons([1, "833076", NEW_ONE, 5, 5], [2, "833076", None, 5, 10], head=head, supplier="Example Tools")
+        self.assertEqual((first[0][0], ready), ("2", ["833076"]))
+
+    def test_a_line_twice_holds_both(self):
+        _, first, ready = self.reasons([JACKET_S, "x", 1, 5], [JACKET_M, "x", 1, 5], [JACKET_S, "x", 2, 5])
+        self.assertEqual(ready, [JACKET_M])
+        self.assertEqual([f[0] for f in first], ["2", "4"])
+        for f in first:
+            self.assertIn("The same item is on rows 2, 4", f[1])
+
+    def test_a_line_with_two_faults_names_both(self):
+        _, first, _ = self.reasons([NEW_ONE, "x", 0, 5])
+        self.assertIn("New item", first[0][1])
+        self.assertIn("whole number", first[0][1])
+
+    def test_a_wrong_or_missing_currency(self):
+        head = ["GTIN", "Actual Quantity", "Unit price", "Currency", "PO Number"]
+        _, first, ready = self.reasons([JACKET_S, 1, 5, "USD", "9001"], [JACKET_M, 1, 5, "EUR", "9001"], [JACKET_L, 1, 5, None, "9001"],
+                                       head=head, supplier="Example Wool")
+        self.assertEqual(ready, [JACKET_S])
+        self.assertIn("The currency is EUR, not USD", first[0][1])
+        self.assertIn("The currency is empty, not USD", first[1][1])
+
+    def test_a_file_without_a_currency_column_says_which_one_is_taken(self):
+        self.assertIn("The file does not name a currency: its prices are taken as JPY.", self.reasons([JACKET_S, "x", 1, 5])[0])
+
+    def test_new_items_come_first_then_price_rises_then_the_rest(self):
+        self.bought(JACKET_S, "100")
+        summary, first, ready = self.reasons([OLD_CAP, "x", 1, 5], [JACKET_S, "x", 1, 110], [NEW_ONE, "What the file calls it", 7, 5])
+        self.assertEqual([(f[0], f[2]) for f in first], [("4", "No"), ("3", "Yes"), ("2", "No")])
+        self.assertEqual(ready, [JACKET_S])
+        self.assertIn("New items | 1", summary)
+        self.assertIn("Price rises above 5% | 1", summary)
+        book = self.result(self.orders / "Example Outdoor" / "FAKE-SC1.xlsx")
+        self.assertIn("What the file calls it", book[opl.CHECK_FIRST][1])
+
+
+class PriceTests(PasteFolder):
+    def rise(self, price, supplier="Example Outdoor", name="P.xlsx"):
+        head = HEAD if supplier == "Example Outdoor" else ["Code", "x", "Qty", "Price"]
+        summary, first, ready = self.check([head, [JACKET_S, "x", 1, Decimal(price)]], name=name, supplier=supplier)
+        self.assertEqual(len(ready), 1)
+        return summary, first[0]["Reason"] if first else None
+
+    def test_above_the_level_only(self):
+        self.bought(JACKET_S, "100")
+        self.assertIsNone(self.rise("105", name="A.xlsx")[1])
+        self.assertIsNone(self.rise("60", name="B.xlsx")[1])
+        self.assertEqual(self.rise("105.1", name="C.xlsx")[1], "Price up 5.1%: 100 on 2026-11-01, now 105.1")
+        self.raw["price_rise_percent"] = 10
+        self.assertIsNone(self.rise("110", name="D.xlsx")[1])
+
+    def test_the_latest_document_counts_whatever_its_kind(self):
+        self.bought(JACKET_S, "100", day="2026-09-01")
+        self.bought(JACKET_S, "200", day="2026-10-01", kind="orders")
+        self.assertIsNone(self.rise("150", name="A.xlsx")[1])
+        self.bought(JACKET_S, "120", day="2026-10-02", kind="invoices")
+        self.assertIn("120 on 2026-10-02", self.rise("150", name="B.xlsx")[1])
+
+    def test_the_price_after_discount_in_the_same_currency(self):
+        self.bought(JACKET_S, "100", amount="160", amount_before_tax="146.79")  # 2 pieces at 20% off, 9% wrongly taken out
+        self.bought(JACKET_S, "1", day="2026-12-01", currency="USD")
+        self.assertIn("80 on 2026-11-01", self.rise("100")[1])
+
+    def test_a_local_price_is_compared_without_gst(self):
+        self.bought(JACKET_S, "109", currency="SGD", amount_before_tax="200")
+        self.assertIn("100 on", self.rise("108", supplier="Example Local")[1])
+
+    def test_no_earlier_price_is_counted_and_a_free_line_is_no_price(self):
+        self.bought(JACKET_S, "0")
+        summary, reason = self.rise("100")
+        self.assertIsNone(reason)
+        self.assertIn("No earlier price in JPY | 1", summary)
+
+    def test_the_lowest_price_of_a_day_counts_and_a_line_below_zero_never(self):
+        for price in ("200", "100", "150", "-5"):
+            self.bought(JACKET_S, price)
+        self.assertEqual(self.rise("120")[1], "Price up 20%: 100 on 2026-11-01, now 120")
+
+    def test_without_the_price_file_the_summary_says_so(self):
+        self.raw["prices_folder"] = None
+        summary, reason = self.rise("100")
+        self.assertIsNone(reason)
+        self.assertIn("PRICES WERE NOT COMPARED", summary)
+        self.assertNotIn("Price rises above", summary)
+
+
+class TotalsTests(PasteFolder):
+    def test_a_line_that_is_left_out_shows_in_the_figures(self):
+        summary, _, _ = self.check([HEAD, [JACKET_S, "x", 4, 100], [None, "x", 6, 50], [None, "TOTAL", 10, None], [None, "FOB JPY", 700, None],
+                                    [None, "FOB SGD", 5.83, None]])
+        for line in ("In the file | 2 | 10 | 700", "Ready to paste | 1 | 4 | 400", "Not in the paste list | 1 | 6 | 300",
+                     "Supplier's own total |  | 10 | 700", "Difference |  | 0 | 0"):
+            self.assertIn(line, summary)
+
+    def test_a_different_total_is_said_at_the_top(self):
+        summary, _, _ = self.check([HEAD, [JACKET_S, "x", 4, 100], [None, "TOTAL", 5, None], [None, "FOB JPY", 500, None]])
+        self.assertIn("THE TOTAL DIFFERS FROM THE SUPPLIER'S OWN", summary)
+        self.assertIn("Difference |  | -1 | -100", summary)
+
+    def test_the_total_may_stand_above_the_lines(self):
+        rows = [["LIST"], [None, "XB ORDER IN USD", None, None, 25.5], [], ["XB", "ITEM NO", "UPC", "APAC PRICE", "TOTAL"],
+                [2, "1", JACKET_S, 12.75, 25.5], [None, "2", JACKET_M, 9, 0]]
+        summary, first, ready = self.check(rows, supplier="Example Tools")
+        self.assertEqual((first, len(ready)), ([], 1))
+        self.assertIn("Supplier's own total |  |  | 25.5", summary)
+        self.assertIn("Rows without a quantity, taken as not ordered | 1", summary)
+
+    def test_a_heading_with_the_same_word_as_the_label_is_not_the_total(self):
+        self.raw["suppliers"][0]["layouts"][0]["totals"] = {"amount": {"label": "TOTAL", "column": "TOTAL"}}
+        summary, _, _ = self.check([[*HEAD, "TOTAL"], [JACKET_S, "x", 4, 100, 400], [None, "TOTAL", None, None, 400]])
+        self.assertIn("Supplier's own total |  |  | 400", summary)
+
+    def test_no_total_or_two_is_unknown_not_zero(self):
+        for n, extra in enumerate(([], [[None, "FOB JPY", 5, None], [None, "FOB JPY", 6, None]], [[None, "FOB JPY", "see mail", None]])):
+            summary, _, _ = self.check([HEAD, [JACKET_S, "x", 1, 5], *extra], name="T%d.xlsx" % n)
+            self.assertIn("no total of the supplier was found: compare the total yourself", summary)
+            self.assertNotIn("DIFFERS", summary)
+
+    def test_a_total_without_a_label_is_known_by_its_sum(self):
+        rows = [HEAD, [JACKET_S, "x", 4, 100], [JACKET_M, "x", 2, 100]]
+        summary, first, _ = self.check([*rows, [None, None, 6, None]])
+        self.assertIn("All 2 lines are in the paste list.", summary)
+        self.assertIn("Supplier's own total |  | 6", summary)
+        self.assertIn("No total amount of the supplier was found: compare the amount yourself.", summary)
+        self.assertEqual(first, [])
+        for last in ([None, None, 5, None], [None, "a name", 6, None], [None, None, 6, 100]):
+            with self.subTest(last=last):
+                self.assertIn("NOT COMPLETE: 1 of 3 lines", self.check([*rows, last])[0])
+
+    def test_a_line_below_the_total_still_counts(self):
+        _, first, ready = self.check([HEAD, [JACKET_S, "x", 1, 5], [None, "TOTAL", 1, None], [JACKET_M, "x", 1, 5], [None, "late", 1, 5]])
+        self.assertEqual(([r[0] for r in ready], [f["Row in the file"] for f in first]), ([JACKET_S, JACKET_M], ["5"]))
+
+    def test_excel_noise_in_a_price_does_not_make_a_difference(self):
+        summary, _, ready = self.check([HEAD, [JACKET_S, "x", 3, 10.900000000000001], [None, "TOTAL", 3, None], [None, "FOB JPY", 32.7, None]])
+        self.assertEqual(ready[0][5], "10.9")
+        self.assertIn("Difference |  | 0 | 0", summary)
+
+
+class SeveralOrdersTests(PasteFolder):
+    HEAD = ["PO Number", "GTIN", "Actual Quantity", "Unit price", "Currency"]
+
+    def test_each_order_number_has_its_own_sheet(self):
+        rows = [self.HEAD, ["9001", JACKET_S, 1, 5, "USD"], ["9002", JACKET_S, 2, 5, "USD"], ["9001", JACKET_M, 3, 5, "USD"],
+                [None, JACKET_L, 1, 5, "USD"]]
+        source = self.drop(rows, supplier="Example Wool")
+        self.assertEqual(self.run_job()[0], 0)
+        book = self.result(source)
+        self.assertEqual([n for n in book if n.startswith(opl.READY)], ["Ready to paste 9001", "Ready to paste 9002"])
+        self.assertEqual([[r[0], r[4]] for r in book["Ready to paste 9001"][1:]], [[JACKET_S, "1"], [JACKET_M, "3"]])
+        self.assertEqual([[r[0], r[4]] for r in book["Ready to paste 9002"][1:]], [[JACKET_S, "2"]])
+        summary, first, _ = self.parts(source)
+        self.assertIn("9001 | 2 of 2 lines | 4 | 20 | Ready to paste 9001", summary)
+        self.assertEqual([f["Reason"] for f in first], ["No order number"])
+
+    def test_an_order_with_no_ready_line_is_named_too(self):
+        source = self.drop([self.HEAD, ["9001", JACKET_S, 1, 5, "USD"], ["9002", NEW_ONE, 2, 5, "USD"]], supplier="Example Wool")
+        self.run_job()
+        self.assertIn("9002 | 0 of 1 lines", self.parts(source)[0])
+
+    def test_order_numbers_that_no_sheet_name_can_hold(self):
+        numbers = ["PO/1", "PO?1", "X" * 40, "X" * 41]
+        source = self.drop([self.HEAD, *[[n, JACKET_S, 1, 5, "USD"] for n in numbers]], supplier="Example Wool")
+        self.assertEqual(self.run_job()[0], 0)
+        self.assertEqual(len([n for n in self.result(source) if n.startswith(opl.READY)]), 4)
+
+
+class RefusedTests(PasteFolder):
+    def refused(self, source, *words):
+        code, said = self.run_job()
+        self.assertEqual((code, said["refused"]), (0, 1), said)
+        book = self.result(source)
+        self.assertEqual(list(book), [opl.SUMMARY])
+        text = "\n".join(" ".join(c or "" for c in row) for row in book[opl.SUMMARY])
+        for word in ("NOT CHECKED", *words):
+            self.assertIn(word, text)
+
+    def test_an_unknown_layout(self):
+        self.refused(self.drop([["Barcode", "Name", "Qty", "Unit"], [JACKET_S, "x", 1, 5]]), "ITEMCODE", "Qty", "Unit")
+
+    def test_a_heading_that_stands_twice(self):
+        self.refused(self.drop([[*HEAD, "Qty"], [JACKET_S, "x", 1, 5, 2]]), "Qty")
+
+    def test_two_sheets_that_both_look_like_the_order(self):
+        rows = [HEAD, [JACKET_S, "x", 1, 5]]
+        self.refused(self.drop(None, sheets={"v1": rows, "v2": rows}), "v1", "v2")
+
+    def test_other_sheets_and_the_second_layout_of_a_supplier_are_fine(self):
+        source = self.drop(None, supplier="Example Wool", sheets={
+            "Pivot": [["PO Number", "Sum"], ["9001", 1]],
+            "Lines": [["PO Number", "GTIN", "Open Quantity", "Unit price (USD)"], ["9001", JACKET_S, 1, 5]]})
+        self.assertEqual(self.run_job()[0], 0)
+        self.assertEqual(len(self.parts(source)[2]), 1)
+
+    def test_no_lines_under_the_headings(self):
+        self.refused(self.drop([HEAD]), "no lines")
+
+    def test_a_folder_without_a_layout_and_no_folder_at_all(self):
+        self.refused(self.drop([HEAD, [JACKET_S, "x", 1, 5]], supplier="Example Unknown"), "Example Unknown", "Example Outdoor")
+        shutil.rmtree(self.orders / "Example Unknown")
+        path = self.orders / "loose.xlsx"
+        write_xlsx(path, {"Sheet1": [HEAD]})
+        self.refused(path, "supplier's folder")
+
+    def test_files_that_are_not_excel_or_csv(self):
+        for name in ("order.pdf", "order.xls", "order.gsheet", "order"):
+            path = self.orders / "Example Outdoor" / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(b"x")
+            self.refused(path, "Excel")
+            shutil.rmtree(path.parent)
+
+    def test_a_damaged_or_locked_workbook(self):
+        path = self.drop([HEAD])
+        path.write_bytes(b"not a zip")
+        self.refused(path, "cannot be opened")
+
+    def test_a_refused_file_is_checked_when_its_layout_is_added(self):
+        source = self.drop([["EAN", "Pieces", "Cost"], [JACKET_S, 1, 5]])
+        self.refused(source, "ITEMCODE")
+        self.raw["suppliers"][0]["layouts"].append({"name": "new", "columns": {"barcode": "EAN", "quantity": "Pieces", "price": "Cost"}})
+        self.assertEqual(self.run_job()[1]["checked"], 1)
+        self.assertEqual(len(self.parts(source)[2]), 1)
+
+
+class OldListTests(PasteFolder):
+    ROWS = [HEAD, [JACKET_S, "x", 1, 5]]
+
+    def test_up_to_three_hours_then_it_waits_and_catches_up_by_itself(self):
+        self.as_of = self.prices_as_of = NOW - timedelta(minutes=180)
+        self.assertIn("All 1 lines", self.check(self.ROWS)[0])
+        self.as_of -= timedelta(minutes=1)
+        summary, first, ready = self.check(self.ROWS, name="B.xlsx", exit_code=1)
+        self.assertIn("NOT CHECKED YET", summary)
+        self.assertIn("item list", summary)
+        self.assertEqual((first, ready, self.said["waiting"]), ([], [], 1))
+        path = self.result_path(self.orders / "Example Outdoor" / "B.xlsx")
+        before = path.stat().st_mtime_ns
+        self.run_job(NOW + timedelta(minutes=10))
+        self.assertEqual(path.stat().st_mtime_ns, before)  # the same words are not written again
+        self.as_of = self.prices_as_of = NOW
+        self.assertEqual(self.run_job()[0], 0)
+        self.assertEqual(len(self.parts(path.parent.parent / "B.xlsx")[2]), 1)
+
+    def test_an_old_or_missing_price_file_waits_too(self):
+        self.prices_as_of = NOW - timedelta(hours=4)
+        self.assertIn("price file", self.check(self.ROWS, exit_code=1)[0])
+        self.write_autocount()
+        source = self.drop(self.ROWS, name="B.xlsx")
+        with unittest.mock.patch.object(self, "write_autocount", lambda: (self.prices / documents.FILE_NAME).unlink(missing_ok=True)):
+            self.assertEqual(self.run_job()[0], 1)
+        self.assertIn("price file", self.parts(source)[0])
+
+    def test_an_item_list_that_does_not_match_its_manifest_waits(self):
+        source = self.drop(self.ROWS)
+        self.write_autocount()
+        (self.stock / "stock_item_index.json.gz").write_bytes(b"half")
+        with unittest.mock.patch.object(self, "write_autocount"):
+            code, said = self.run_job()
+        self.assertEqual((code, said["waiting"]), (1, 1))
+        self.assertIn("NOT CHECKED YET", self.parts(source)[0])
+
+
+class RunTests(PasteFolder):
+    ROWS = [HEAD, [JACKET_S, "x", 1, 5]]
+
+    def test_a_checked_file_is_left_alone_until_it_changes_or_its_result_is_deleted(self):
+        source = self.drop(self.ROWS)
+        self.assertEqual(self.run_job()[1], {"ok": True, "files": 1, "checked": 1, "kept": 0, "refused": 0, "waiting": 0, "failed": 0})
+        path = self.result_path(source)
+        before = path.read_bytes()
+        self.bought(JACKET_S, "1")  # the order itself, once it is in AutoCount, must not change its own check
+        self.assertEqual(self.run_job(NOW + timedelta(minutes=30))[1]["kept"], 1)
+        self.assertEqual(path.read_bytes(), before)
+        self.drop([*self.ROWS, [NEW_ONE, "x", 1, 5]])
+        self.assertEqual(self.run_job()[1]["checked"], 1)
+        self.assertIn("NOT COMPLETE", self.parts(source)[0])
+        self.item(NEW_ONE, "Made since")
+        self.assertEqual(self.run_job()[1]["kept"], 1)
+        path.unlink()
+        self.assertEqual(self.run_job()[1]["checked"], 1)
+        self.assertEqual(len(self.parts(source)[2]), 2)
+
+    def test_a_result_that_a_person_changed_is_kept_and_a_half_written_one_is_made_again(self):
+        source = self.drop(self.ROWS)
+        self.run_job()
+        path = self.result_path(source)
+        write_xlsx(path, {"Mine": [["my notes"]]})
+        self.assertEqual(self.run_job()[1]["kept"], 1)
+        path.write_bytes(path.read_bytes()[:50])
+        self.assertEqual(self.run_job()[1]["checked"], 1)
+
+    def test_the_dropped_file_and_what_else_lies_there_are_never_touched(self):
+        source = self.drop(self.ROWS)
+        for name in ("~$FAKE-SC1.xlsx", "desktop.ini", ".hidden"):
+            (source.parent / name).write_bytes(b"x")
+        before = source.read_bytes()
+        self.assertEqual(self.run_job()[1]["files"], 1)
+        self.assertEqual(source.read_bytes(), before)
+        self.assertEqual(sorted(p.name for p in source.parent.iterdir()),
+                         sorted([opl.RESULT_FOLDER, source.name, "~$FAKE-SC1.xlsx", "desktop.ini", ".hidden"]))
+
+    def test_one_file_that_fails_does_not_stop_the_others(self):
+        self.drop(self.ROWS, name="A.xlsx")
+        good = self.drop(self.ROWS, name="B.xlsx")
+        real = Path.read_bytes
+        with unittest.mock.patch.object(Path, "read_bytes", lambda p: (_ for _ in ()).throw(OSError()) if p.name == "A.xlsx" else real(p)):
+            code, said = self.run_job()
+        self.assertEqual((code, said["failed"], said["checked"]), (1, 1, 1))
+        self.assertTrue(self.result_path(good).exists())
+
+    def test_a_missing_order_folder_is_an_error(self):
+        shutil.rmtree(self.orders)
+        code, said = self.run_job()
+        self.assertEqual((code, said["code"]), (1, "orders_folder_missing"))
+
+    def test_a_crash_shows_no_detail(self):
+        self.drop(self.ROWS)
+        with unittest.mock.patch.object(opl, "PasteListRun", side_effect=RuntimeError("private")):
+            self.assertEqual(self.run_job(), (3, {"ok": False, "code": "internal_error"}))
+
+
+class SettingsTests(PasteFolder):
+    def code_of(self, raw):
+        try:
+            opl.parse_settings(raw)
+        except opl.sw.SettingsError as exc:
+            return exc.code
+        return None
+
+    def test_every_wrong_value_has_its_code(self):
+        self.assertIsNone(self.code_of(self.raw))
+        layout = self.raw["suppliers"][0]["layouts"][0]
+        cases = {
+            "settings_keys": [dict(self.raw, extra=1), {k: v for k, v in self.raw.items() if k != "paste_tested_on"}],
+            "settings_schema": [dict(self.raw, schema="x")],
+            "settings_orders_folder_invalid": [dict(self.raw, orders_folder="relative")],
+            "settings_prices_folder_invalid": [dict(self.raw, prices_folder="")],
+            "settings_max_age_minutes_invalid": [dict(self.raw, max_age_minutes=v) for v in (0, 1441, "180", None)],
+            "settings_price_rise_percent_invalid": [dict(self.raw, price_rise_percent=v) for v in (-1, 101, "5", True, None)],
+            "settings_paste_tested_on_invalid": [dict(self.raw, paste_tested_on=v) for v in ("yes", "28/12/2026", 1)],
+            "settings_paste_columns_invalid": [dict(self.raw, paste_columns=v) for v in (
+                [], [{"heading": "x", "field": "colour"}], [PASTE[0], PASTE[0]], [PASTE[0], PASTE[4]], [{"heading": "x"}],
+                [PASTE[0], PASTE[4], PASTE[5], {"heading": "x", "field": "unit", "text": "y"}])],
+            "settings_suppliers_invalid": [dict(self.raw, suppliers=v) for v in (
+                [], [OUTDOOR, OUTDOOR], [OUTDOOR, dict(OUTDOOR, folder="EXAMPLE outdoor")], [dict(OUTDOOR, folder="a/b")],
+                [dict(OUTDOOR, folder="Checked")], [dict(OUTDOOR, currency="yen")], [dict(OUTDOOR, overseas="yes")],
+                [dict(OUTDOOR, folder="REPLACE_ME")])],
+            # An overseas order never carries a GST code; a local one always names its own.
+            "settings_tax_code_invalid": [dict(self.raw, suppliers=[dict(OUTDOOR, tax_code="TX")]),
+                                          dict(self.raw, suppliers=[dict(LOCAL, tax_code="")])],
+            "settings_layouts_invalid": [dict(self.raw, suppliers=[dict(OUTDOOR, layouts=[v])]) for v in (
+                {**layout, "columns": {"barcode": "A", "quantity": "B"}}, {**layout, "columns": {"quantity": "A", "price": "B"}},
+                {**layout, "columns": {**COLUMNS, "size": "C"}}, {**layout, "columns": {**COLUMNS, "price": "qty"}},
+                {**layout, "columns": {**COLUMNS, "price": ""}}, {**layout, "rows_without_quantity": "skip"},
+                {**layout, "totals": {"weight": {"label": "A", "column": "Qty"}}}, {**layout, "totals": {"units": "TOTAL"}}, "x")],
+        }
+        for code, raws in cases.items():
+            for raw in raws:
+                with self.subTest(code=code, raw=raw):
+                    self.assertEqual(self.code_of(raw), code)
+
+    def test_the_example_is_made_up_and_refused_until_filled_in(self):
+        raw = json.loads(EXAMPLE.read_text(encoding="utf-8"))
+        self.assertEqual(self.code_of(raw), "settings_orders_folder_invalid")
+        # Not tried in AutoCount yet, and no price file yet: both are said on every result.
+        self.assertEqual((raw["paste_tested_on"], raw["prices_folder"]), (None, None))
+        self.assertEqual((raw["max_age_minutes"], raw["price_rise_percent"]), (180, 5))
+        folder = json.dumps(str(self.root))[1:-1]
+        self.assertIsNone(self.code_of(json.loads(re.sub(r"REPLACE_WITH_[A-Z_]+", lambda _: folder, json.dumps(raw)))))
+
+    def test_check_settings(self):
+        config = self.root / "s.json"
+        for text, expected in ((json.dumps(self.raw), (0, '{"ok":true}')), ("{", (2, '{"code":"settings_unreadable","ok":false}'))):
+            config.write_text(text)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = opl.main(["check-settings", "--config", str(config)])
+            self.assertEqual((code, out.getvalue().strip()), expected)
+
+
+class InstallerStaticTests(unittest.TestCase):
+    def test_disabled_from_a_pinned_clone(self):
+        INSTALLER.read_bytes().decode("ascii")
+        code = strip_comments(INSTALLER.read_text(encoding="utf-8"))
+        for part in ('[string]$TaskName = "XB-OrderPasteList"', '[string]$TaskPath = "\\XB\\"',
+                     'Join-Path $RepoRoot "scripts\\order_paste_list.py"', "-RepetitionInterval (New-TimeSpan -Minutes 10)",
+                     "-StartWhenAvailable", "-Disable", "Disable-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath",
+                     "Assert-XbPinnedClone $pinProblem", "-MultipleInstances IgnoreNew", "-LogonType Interactive",
+                     "-RunLevel Limited", "check-settings"):
+            self.assertIn(part, code)
+        for part in ("Enable-ScheduledTask", "Start-ScheduledTask", "-Force"):
+            self.assertNotIn(part, code)
+        dry = code.index("if ($DryRun)")
+        for later in ("Register-ScheduledTask", "Assert-XbPinnedClone"):
+            self.assertGreater(code.index(later), dry, later)
+
+
+class InstallerPowerShell51Tests(PasteFolder):
+    """The installer under Windows PowerShell 5.1 with -DryRun only: nothing is registered."""
+
+    TASK_NAME = "XB order paste list installer test (never registered)"
+
+    def setUp(self):
+        if sys.platform != "win32":
+            self.skipTest("Windows PowerShell 5.1 runs only on Windows")
+        super().setUp()
+
+    def run_installer(self, config):
+        args = [shutil.which("powershell"), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(INSTALLER),
+                "-PythonExe", sys.executable, "-UserId", "EXAMPLE-PC\\example-user", "-TaskName", self.TASK_NAME,
+                "-ConfigPath", str(config), "-DryRun"]
+        done = subprocess.run(args, capture_output=True, text=True, timeout=180, cwd=str(self.root))
+        return done.returncode, done.stdout + done.stderr
+
+    def test_dry_run_and_the_example_settings_are_refused(self):
+        config = self.root / "order_paste_list.local.json"
+        config.write_text(json.dumps(self.raw))
+        code, out = self.run_installer(config)
+        self.assertEqual(code, 0, out)
+        for line in ("Dry run: would register \\XB\\" + self.TASK_NAME + " (disabled)", "every 10 minutes",
+                     'Settings check: {"ok":true}', "Pinned clone: NO", "Nothing was registered."):
+            self.assertIn(line, out)
+        code, out = self.run_installer(EXAMPLE)
+        self.assertNotEqual(code, 0, out)
+        self.assertIn("settings_orders_folder_invalid", out)
+        self.assertNotIn("Dry run:", out)
+
+
+class DocumentTests(unittest.TestCase):
+    def test_the_pages_name_what_the_job_uses(self):
+        for path, words in ((STAFF_GUIDE, (opl.SUMMARY, opl.CHECK_FIRST, opl.READY, opl.RESULT_FOLDER, "NOT COMPLETE", "NOT CHECKED YET")),
+                            (RUNBOOK, ("XB-OrderPasteList", opl.SETTINGS_SCHEMA, "paste_tested_on", "price_rise_percent",
+                                       "max_age_minutes", documents.FILE_NAME, "stock_item_index.json.gz", *opl.PASTE_FIELDS))):
+            text = path.read_text(encoding="utf-8")
+            for word in words:
+                self.assertIn(word, text, path.name)
+
+    def test_no_private_word_in_the_new_files(self):
+        for path in (RUNBOOK, STAFF_GUIDE, EXAMPLE, INSTALLER, SCRIPTS / "order_paste_list.py"):
+            text = path.read_text(encoding="utf-8")
+            self.assertTrue(text.isascii(), path.name)
+            self.assertIsNone(re.search(r"montbell|leatherman|icebreaker|kolon|\bVF\b|400-[A-Z]\d{3}|\bHQ\b", text, re.IGNORECASE), path.name)
+
+
+if __name__ == "__main__":
+    unittest.main()
