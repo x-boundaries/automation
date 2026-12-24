@@ -37,7 +37,7 @@ Row 1 holds these headings, in any order. Other columns may stand beside them.
 
 | Column | Filled by | Meaning |
 | --- | --- | --- |
-| `row_id` | workflow | fixed id of the row. Never change it |
+| `row_id` | workflow | fixed id of the row, made from the bill it was made for. Never change it |
 | `document` | workflow | `invoice` or `credit note`. Both may carry the same number: each has its own row |
 | `supplier`, `invoice_no`, `invoice_date`, `due_date`, `currency` | workflow | the head of the bill |
 | `goods`, `freight`, `other_charges`, `discount`, `tax`, `total` | workflow | as on the bill, in its own currency. Empty = the bill does not say |
@@ -50,20 +50,30 @@ Row 1 holds these headings, in any order. Other columns may stand beside them.
 | `approve` | **person** | tick box: "I checked this bill against the order and what we received" |
 | `approved_check` | **page** | the `check_id` the person saw when ticking |
 | `use_receipts` | **person** | receipt numbers, when the check cannot tell which ones belong to the bill (`GR-000001, GR-000002`; `gr 000001` with a space is fine too) |
-| `set_aside` | **person** | tick box: leave this bill alone. Untick to bring it back |
+| `set_aside` | **person** | tick box: leave this bill alone. Untick to bring it back. A new file of it that nobody can read still gets a row of its own |
 
 The workflows never write into the last four.
+
+**When someone types over a cell of the workflow,** the next hourly check writes it again. Only `invoice_no` and `document` say
+which bill the row is about, so they are not guessed:
+
+- A number that was typed over or emptied, or a `document` that was typed over, is told as `SB_ROW_CHANGED` every hour, and the
+  note says so. The row keeps its last result and is not compared. Put the right value back: the next check goes on as before.
+- An invoice that belongs to the typed number may have come into the row meanwhile. It is let go when the number is right
+  again, and has its own row an hour later.
+- An emptied `document` is filled in again without an alert, when the row still says what it was.
+- A number may be typed into a `CANNOT READ` row while none of its files shows any. The readable copy then finds that row.
 
 | `status` | Meaning | Who acts |
 | --- | --- | --- |
 | `CHECK` | compared (or new and not compared yet). Look at the differences, then approve | approver |
 | `WAITING FOR GOODS` | the order is known, nothing is received on it yet | nobody; it is compared again every hour |
 | `CANNOT MATCH` | two receipts could belong to it, or none does, or AutoCount has the number twice | type the receipts in `use_receipts`, or wait for the goods |
-| `CANNOT READ` | nobody could read the file; `result` says why. Such a file never hides in the row of a credit note | replace the file by a better copy, or compare by hand |
+| `CANNOT READ` | nobody could read the file; `result` says why. Such a file never hides in the row of a credit note, of a bill that is set aside, or of one that was finished more than 90 days ago | replace the file by a better copy, or compare by hand |
 | `NO SUPPLIER` | no usable row in `Stock suppliers` fits | add or correct that row |
 | `BY HAND` | a credit note. The invoice it belongs to keeps its own row and is compared as usual | key it by hand |
 | `APPROVED` | approved, not yet in AutoCount | key the invoice from the goods receipt |
-| `IN AUTOCOUNT` | AutoCount has the invoice and its total and currency agree | nobody |
+| `IN AUTOCOUNT` | AutoCount has the invoice and its total and currency agree. 90 days after the invoice date the row is not looked at any more | nobody |
 | `SET ASIDE` | a person took it out | nobody |
 | `FILE GONE` | nobody could read the file, and it was deleted or replaced in Drive. A readable copy has its own row, or stands in the row of its bill | nobody |
 
@@ -120,7 +130,16 @@ papers are skipped.
 - A copy that cannot be read is named in the row of its invoice. Delete it, or replace it by a readable one, and the hint
   goes away. When a file of its row showed the invoice number, the row keeps that number and stays `CANNOT READ` until a
   readable copy comes. When its invoice is not known it has a `CANNOT READ` row of its own, which becomes `FILE GONE` then. That is
-  also so when only a credit note has the number that stands in its name.
+  also so when only a credit note has the number that stands in its name, or when the bill with that number is set aside or was
+  finished more than 90 days ago (one day earlier already, so no file is missed in between).
+- **A corrected invoice** takes over the `CANNOT READ` row with its number. That also works after the supplier was renamed in
+  `Stock suppliers`, and when the first file came from the inbox and nobody knew its supplier. A file of the old row that still
+  cannot be read is named in the differences: look at it, it could be another supplier's.
+- **What can be left over:** the old `CANNOT READ` row stays beside the corrected invoice when the two show another date or
+  currency, when the old row was set aside, or when nobody knows the supplier of the corrected invoice either and it is not the
+  same file with new content. Look at both, then tick `set_aside` in the old row.
+- **Two bills with one number from suppliers that nobody knows** stay two rows, unless they print the same name or the same
+  date. Complete `Stock suppliers`; when both were the same bill, set one row aside.
 - A bill longer than about 190,000 characters is not kept: `CANNOT READ`.
 
 ## How a bill is compared
@@ -131,7 +150,8 @@ papers are skipped.
 2. The numbers typed in `use_receipts`.
 3. Numbers printed on the bill (invoice, order, confirmation) that equal a receipt's or an order's number or reference.
    Through an order: the one receipt of it that is not billed yet. That is also how the bill of a second delivery is found
-   when its number was noted on the first receipt only, and that one is billed already.
+   when its number was noted on the first receipt only, and that one is billed already. The row then names the billed receipt,
+   because the bill of the first delivery under a new number looks the same.
 4. The only receipt of this supplier that is not fully billed and shares items with the bill, when it holds at least half
    of the bill's items.
 
@@ -151,7 +171,7 @@ AutoCount already has is taken off the receipt first, so it does not count twice
 | Price | the price after discount against the receipt and the order, when more than half a cent (half a yen) apart |
 | Items | not on the order; not found in AutoCount (and since when, when the item list is older than 48 hours: then look the item up in AutoCount); ordered but neither billed nor received |
 | Money | another currency; freight or a charge that is not on the receipt; a discount on the whole bill; GST taken out of an overseas receipt; wrong or missing GST on a local bill; another total ("rounding" up to 5 cents or 5 yen, still listed). GST on a local bill may be up to 5 cents off: that is not listed |
-| Trust | the order was made after the bill; no order; no number on the bill names the receipt, only the items fit; an order number that is unknown in AutoCount (any unknown number, when only the items fit); compared by style only; copies that differ or cannot be read; no copy left in Drive; the same invoice in two rows; another company's name on the bill, when `printed_name` is empty; another bill on the same receipt that could not be compared this time; a scan; what the reader was not sure about; keyed in AutoCount, but not the same |
+| Trust | a number of the bill also stands on another receipt that is billed already (it may be the same bill again under a new number; what is billed after this bill was keyed does not count); the order was made after the bill; no order; no number on the bill names the receipt, only the items fit; an order number that is unknown in AutoCount (any unknown number, when only the items fit); compared by style only; copies that differ or cannot be read; no copy left in Drive; the same invoice in two rows; another company's name on the bill, when `printed_name` is empty; another bill on the same receipt that could not be compared this time; a scan; what the reader was not sure about; keyed in AutoCount, but not the same |
 
 **An item on two lines with the same units and two prices** (a jacket billed as shell and lining) counts its units once
 when what arrived or was ordered says so. The prices are then added up. The row always says what was done.
@@ -218,6 +238,8 @@ Nothing here is done yet. Each step needs the owner's OK. Real names, prices and
    - [ ] `APPROVED`
    - [ ] change one character of `approved_check` and run again: `CHECK`, and the note asks for a new tick
    - [ ] sort the tab by another column and run again: every row still holds its own result
+   - [ ] type another number over one `invoice_no` and run again: one alert email with `SB_ROW_CHANGED`. Put the number back and
+     run again: the row is as before
 9. **Alert:** set a wrong purchase folder id and run the check. One alert email comes with `SB_AC_FILE_FIND`, the rows stay
    as they were. Put the right id back.
 10. **Go live:** make the two tabs in the real Sheet, fill `folder_id`, set the real Sheet, inbox and start date, empty the
@@ -240,12 +262,12 @@ goes on by itself; no bill is lost, because its file is still in Drive.
 | `SB_SHEET_COLUMNS` | a heading is missing, renamed or doubled. Restore it |
 | `SB_ROW_NOT_EMPTY` | something is typed under the last row. Move it to another tab |
 | `SB_ROW_ID_TWICE` | a row was copied. Delete the copy (keep the row with the tick). Neither is updated until then |
-| `SB_ROW_ID_TAKEN` | a new bill would get the id of another row, so it has no row yet. Either someone changed that row's supplier, document or invoice number (restore it from version history), or the row is there twice (delete the copy), or two bills have one number and no known supplier (complete `Stock suppliers`). When `Stock suppliers` was just corrected, the next hour puts it right |
+| `SB_ROW_ID_TAKEN` | a new bill would get the id of another row, so it has no row yet. Either someone changed that row's supplier, document or invoice number (restore it from version history), or the row is there twice (delete the copy). When `Stock suppliers` was just corrected, the next hour puts it right |
 | `SB_ROWS_MOVED` | someone sorted the Sheet in the second it was written. The next hour puts results right. Compare with version history if a row looks wrong |
 | `SB_DRIVE_LIST` | Google Drive gave no complete list. Look again after an hour |
 | `SB_FILE_NOT_READ` | for 6 hours a new file could not be read, or its reading could not be saved: the AI service or Google Drive is down, or one of the two workflows is not published. See the runs of AP Bills - Read Invoice and AP Approvals - Save Queue File. Told once, then once a day at 09:00 |
 | `SB_READING_MISSING` | a saved reading could not be opened. When it was deleted, the bill is read again within the hour, if its file is not older than 120 days. For an older one restore the reading from Drive's bin |
-| `SB_ROW_CHANGED` | someone changed the `invoice_no` of a row. Restore it from version history. The other rows are compared as usual |
+| `SB_ROW_CHANGED` | someone changed or emptied the `invoice_no` of a row, or changed its `document`. Its note says so. Restore the value from version history: the row then goes on by itself. The other rows are compared as usual |
 | `SB_AC_FILE_FIND` | a file of AutoCount is not in its folder, or is there twice |
 | `SB_AC_FILE_DOWNLOAD`, `SB_AC_FILE` | the file is damaged, cut off, empty or without a date, or dated in the future (check the clock of the AutoCount server). The next export writes a new one |
 | `unexpected_error` | a step failed without a code of its own. A packed AutoCount file that cannot be unpacked at all gives this one, from the step Unpack File: the next export puts it right. Else open the run named in the email |
