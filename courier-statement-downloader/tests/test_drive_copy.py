@@ -7,9 +7,11 @@ shared drive. Fake data only.
 
 from __future__ import annotations
 
+import contextlib
 from datetime import date, datetime, timezone
 import json
 from pathlib import Path
+import sqlite3
 import tempfile
 import unittest
 from unittest import mock
@@ -19,7 +21,7 @@ from courier_statement_downloader.alert import ALERT_SCHEMA
 from courier_statement_downloader.run import run_command
 from courier_statement_downloader.session import SignInConsole, session_info
 from courier_statement_downloader.status import STATUS_FILENAME, StatusFile
-from courier_statement_downloader.store import StatementStore
+from courier_statement_downloader.store import STATE_FILENAME, StatementStore
 from tests.fixtures.fake_files import fake_pdf, fake_xlsx
 from tests.fixtures.session_fakes import RecordingSender
 from tests.test_run_matrix import (NAMES, STOP, TODAY, Script, ScriptedPortal, config_for, file_month,
@@ -201,20 +203,91 @@ class CopyTests(DriveCopyCase):
         self.assertNotIn("disk full", json.dumps(result))
 
     def test_a_run_killed_half_way_through_a_copy_is_finished_by_the_next_one(self) -> None:
+        self.leave_half_a_copy()
+        self.assertEqual(self.in_drive(), [NAMES["summary"]])
+        result = self.run_on()
+        self.assertEqual((result["code"], result["copy"]["failed"]), ("LL_OK", []))
+        self.assertEqual((self.drive / NAMES["summary"]).read_bytes(), fake_pdf())
+
+    def leave_half_a_copy(self) -> Path:
+        """A run killed while it wrote the summary: the folder holds the start of our own file."""
         file_month(self.store, "2026-11")
 
         def killed(handle, data):
             handle.write(data[:20])
             raise KeyboardInterrupt
 
-        with mock.patch.object(drive_copy, "write_all", killed):
-            with self.assertRaises(KeyboardInterrupt):
-                self.run_on()
-        self.assertEqual(self.in_drive(), [NAMES["summary"]])
-        self.assertEqual((self.drive / NAMES["summary"]).read_bytes(), fake_pdf()[:20])
-        result = self.run_on()
-        self.assertEqual((result["code"], result["copy"]["failed"]), ("LL_OK", []))
-        self.assertEqual((self.drive / NAMES["summary"]).read_bytes(), fake_pdf())
+        with mock.patch.object(drive_copy, "write_all", killed), self.assertRaises(KeyboardInterrupt):
+            self.run_on()
+        target = self.drive / NAMES["summary"]
+        self.assertEqual(target.read_bytes(), fake_pdf()[:20])
+        return target
+
+    def assert_finished(self, target: Path) -> None:
+        """The next run completes the unfinished copy."""
+        self.assertEqual(self.failed(self.run_on()), [])
+        self.assertEqual(target.read_bytes(), fake_pdf())
+
+    def test_an_unfinished_copy_is_overwritten_only_while_it_is_the_start_of_ours(self) -> None:
+        target = self.leave_half_a_copy()
+        for theirs in (b"a person's own file", fake_pdf()[:19] + b"?", fake_pdf() + b" with a note"):
+            with self.subTest(theirs=theirs[-12:]):
+                target.write_bytes(theirs)
+                self.assertEqual(self.failed(self.run_on()), [("2026-11", "summary", "different_file")])
+                self.assertEqual(target.read_bytes(), theirs)
+
+    def test_an_unfinished_copy_is_still_finished_after_the_folder_was_gone(self) -> None:
+        target = self.leave_half_a_copy()
+        self.drive.rename(self.root / "away")
+        self.assertIn(("2026-11", "summary", "folder_missing"), self.failed(self.run_on()))
+        (self.root / "away").rename(self.drive)
+        self.assert_finished(target)
+
+    def test_an_unfinished_copy_is_still_finished_after_the_staged_file_was_wrong(self) -> None:
+        target = self.leave_half_a_copy()
+        staged = self.config.staging_dir / NAMES["summary"]
+        staged.write_bytes(b"changed")
+        self.assertEqual(self.failed(self.run_on()), [("2026-11", "summary", "staged_file")])
+        staged.write_bytes(fake_pdf())
+        self.assert_finished(target)
+
+    def test_a_bad_copy_that_could_not_be_taken_away_is_finished_by_the_next_run(self) -> None:
+        real_write, real_unlink = drive_copy.write_all, Path.unlink
+
+        def full(handle, data):
+            handle.write(data[:20])
+            raise OSError("disk full")
+
+        def short(handle, data):
+            real_write(handle, data[:20])
+
+        def held(path, *args, **kwargs):   # the folder does not let go of its files
+            if path.parent == self.drive:
+                raise PermissionError("in use")
+            return real_unlink(path, *args, **kwargs)
+
+        file_month(self.store, "2026-11")
+        for index, (write, reason) in enumerate(((full, "write_failed"), (short, "readback_mismatch"))):
+            with self.subTest(reason):
+                self.drive = self.root / "drive" / f"Finance {index}"
+                self.drive.mkdir()
+                self.config = config_for(self.root, drive_dir=self.drive)
+                target = self.drive / NAMES["summary"]
+                with mock.patch.object(drive_copy, "write_all", write), mock.patch.object(Path, "unlink", held):
+                    self.assertIn(("2026-11", "summary", reason), self.failed(self.run_on()))
+                self.assertEqual(target.read_bytes(), fake_pdf()[:20])
+                self.assert_finished(target)
+
+    def test_a_state_file_error_during_the_copy_is_the_runs_result(self) -> None:
+        file_month(self.store, "2026-11")
+        with contextlib.closing(sqlite3.connect(self.config.state_dir / STATE_FILENAME)) as db, db:
+            db.execute("CREATE TRIGGER broken BEFORE INSERT ON copies BEGIN SELECT RAISE(ABORT, 'synthetic'); END")
+        result = self.run_on(command="download")
+        self.assertEqual((result["code"], result["copy_error"]), ("LL_STATE_ERROR", "database"))
+        self.assertNotEqual(result["exit_status"], 0)
+        # A run the portal had already stopped keeps its own code.
+        result = self.run_on(command="download", script=Script(list_error="LL_LAYOUT_DRIFT"), month="2026-10")
+        self.assertEqual((result["code"], result["copy_error"]), ("LL_LAYOUT_DRIFT", "database"))
 
     def test_a_new_folder_gets_every_filed_month(self) -> None:
         self.run_on()
@@ -247,6 +320,16 @@ class CopyAlertTests(DriveCopyCase):
         for day in (7, 8):
             self.assertNotIn("alert", self.run_on(date(2026, 12, day))["copy"])
         self.assertEqual(len(self.sender.payloads), 1)
+
+    def test_a_failed_copy_is_told_while_last_month_is_not_listed_yet(self) -> None:
+        file_month(self.store, "2026-10")
+        self.drive.rmdir()
+        result = self.run_on(script=Script(months=("2026-10",)))
+        self.assertIn("alert_due", result)   # the portal step itself ended LL_NOT_YET_AVAILABLE
+        self.assertEqual((result["code"], result["exit_status"], result["copy"]["alert"]),
+                         ("LL_COPY_FAILED", 30, "sent"))
+        self.assertEqual([p["failures"] for p in self.sender.payloads],
+                         [[{"month": "2026-10", "reason": "folder_missing"}]])
 
     def test_an_alert_that_did_not_go_out_is_sent_by_the_next_run(self) -> None:
         self.drive.rmdir()
