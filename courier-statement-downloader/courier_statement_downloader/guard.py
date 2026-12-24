@@ -52,7 +52,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 import re
-from typing import Iterable
+from typing import Iterable, Mapping
 from urllib.parse import parse_qsl, urlsplit
 
 READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
@@ -347,12 +347,22 @@ STOP_SHAPE_KEYS = ("category", "reason", "method", "host", "path", "query", "cou
 
 _KNOWN_METHODS = READ_METHODS | {"POST", "PUT", "PATCH", "DELETE"}
 _STOP_PATH_PARTS = frozenset({"", "{n}", "{x}", "v{n}"})   # v{n}: a version part, such as "/v3/"
+# As _PLAIN_WORD, but each word up to 16 letters, so "installations" shows.
+_PATH_WORD = re.compile(r"_?(?:[A-Za-z]|[A-Za-z][a-z]{1,15}(?:(?:[._-][A-Z]?|[A-Z])[a-z]{2,15}){0,3})\Z")
+_ID_FOLLOWS = frozenset({"projects", "installations"})   # the next part is an id, even when it reads as a word
 
 
 def _stop_path(shape: str) -> str:
-    """A path shape with every part masked that is not a plain word, a number or a version."""
+    """A path shape with every part masked that is not a plain word, two plain
+    words joined by one colon (a web service's action), a number or a version."""
 
-    return "/".join(part if part in _STOP_PATH_PARTS or shown_word(part) else "{x}" for part in shape.split("/"))
+    kept: list[str] = []
+    for part in shape.split("/"):
+        words = part.split(":")
+        plain = (len(words) <= 2 and all(_PATH_WORD.match(word) for word in words)
+                 and not (kept and kept[-1].lower() in _ID_FOLLOWS))
+        kept.append(part if part in _STOP_PATH_PARTS or plain else "{x}")
+    return "/".join(kept)
 
 
 def _operation_only(shape: str) -> str:
@@ -362,6 +372,16 @@ def _operation_only(shape: str) -> str:
     operation = REFRESH_OPERATION.partition("=")[0] + "="
     return "&".join(part if not part or part.startswith(operation)
                     else part.partition("=")[0] + "={v}" if "=" in part else "{k}" for part in shape.split("&"))
+
+
+def kept_shape(shape: Mapping[str, object]) -> dict[str, object]:
+    """One refusal as the stop record shows it (see ReadOnlyGuard.stop_shapes).
+    Masking twice changes nothing, so a row an older version stored is masked again when it is read."""
+
+    method = shape["method"]
+    return {**shape, "method": method if method in _KNOWN_METHODS else "{m}",
+            "host": re.sub(r"\d+", "{n}", str(shape["host"])), "path": _stop_path(str(shape["path"])),
+            "query": _operation_only(str(shape["query"]))}
 
 
 def _path_is_plain(path: str) -> bool:
@@ -597,13 +617,13 @@ class ReadOnlyGuard:
         """The refusals that end a run (``violations``), as shapes for the state
         file: each different one once, in order, with its count. Tighter than
         shape_log, because it stays on disk: of the query values only the operation
-        name (``_m``) is kept, and a digit in the host name, a path part that is not
-        a plain word, a bare query word and an unknown method are masked."""
+        name (``_m``) is kept, and a digit in the host name, a path part that is an
+        id or not plain words, a bare query word and an unknown method are masked."""
 
         shapes: dict[tuple, int] = {}
         for d in self.violations:
-            key = (d.category, d.reason, d.method if d.method in _KNOWN_METHODS else "{m}",
-                   re.sub(r"\d+", "{n}", d.host), _stop_path(d.path_shape), _operation_only(d.query_shape))
+            key = tuple(kept_shape({"category": d.category, "reason": d.reason, "method": d.method, "host": d.host,
+                                    "path": d.path_shape, "query": d.query_shape}).values())
             if key in shapes or len(shapes) < MAX_STOP_SHAPES:
                 shapes[key] = shapes.get(key, 0) + 1
         return [dict(zip(STOP_SHAPE_KEYS, (*key, count))) for key, count in shapes.items()]
