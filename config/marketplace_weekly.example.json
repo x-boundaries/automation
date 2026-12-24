@@ -3,8 +3,9 @@
     "Example settings for scripts/marketplace_weekly.py. Copy it to a private folder outside any clone and fill in every REPLACE value. See 'The weekly job' in docs/marketplace_returns.md.",
     "route: how SiteGiant's files arrive. Only 'folder' is built: somebody puts a complete set into incoming_folder.",
     "match_settings: the private settings file of scripts/marketplace_match.py.",
-    "autocount_finance_folder has latest_manifest.json of the nightly sales extract, autocount_sales_folder its sales_lines_<YYYY-MM>.csv files.",
+    "autocount_finance_folder has latest_manifest.json and sales_margin_feed.json.gz of the nightly sales extract, autocount_sales_folder its sales_lines_<YYYY-MM>.csv files.",
     "shopee_folder: where finance saves Shopee's own files, or null. The job only reads it, and never needs a file there.",
+    "stock_receives_folder: where the list of goods received back is put, as stock-receives-<anything>-<YYYYMMDD>.csv, or null. The newest day counts. With null, returned goods without a credit note keep their cost.",
     "hub_file: the full path of marketplace_net_sales.json in the finance folder that the Hub reads. The file must be there already.",
     "work_folder: results and state, in the backup. raw_folder: copies of the files that were read, not in the backup and not inside work_folder."
   ],
@@ -15,6 +16,7 @@
   "autocount_finance_folder": "REPLACE_WITH_THE_AC2_FINANCE_FOLDER",
   "autocount_sales_folder": "REPLACE_WITH_THE_AC2_SALES_FOLDER",
   "shopee_folder": "REPLACE_WITH_THE_SHARED_FOLDER_OF_SHOPEE_FILES",
+  "stock_receives_folder": "REPLACE_WITH_THE_PRIVATE_FOLDER_OF_STOCK_RECEIVE_LISTS",
   "hub_file": "REPLACE_WITH_THE_AC2_FINANCE_FOLDER/marketplace_net_sales.json",
   "work_folder": "REPLACE_WITH_A_PRIVATE_FOLDER_IN_THE_BACKUP",
   "raw_folder": "REPLACE_WITH_A_PRIVATE_FOLDER_OUTSIDE_THE_BACKUP",

@@ -44,6 +44,7 @@ from itertools import combinations
 import marketplace_shopee_files as sf
 import marketplace_statements as ms
 from csv_safety import coerce_csv_cell
+from marketplace_items import OrderMoney, dump_months, load_months
 from marketplace_sitegiant import HANDLING_FEE, LAZADA, SHOPEE
 
 ROUNDING = 3  # cents without GST
@@ -98,6 +99,7 @@ GAVE_BACK = "taken back and given back by Shopee: the sale stands"
 NOT_TAKEN = "on SiteGiant's list, but Shopee took nothing back: taken off net sales"
 KEPT_AT_MOST = 1000  # cents. Shopee takes back the sale less its fees, plus something for the parcel: less than half of this on every return looked at
 ON_LIST, IN_SHOPEES_FILES = "refund only on the return list", "taken back by Shopee, not shown in SiteGiant"
+HALF_SHOWN = "the order came back whole, and Lazada's report still holds a part of it"
 
 ENDED = ("cancelled", "lost or damaged")
 COMPLETED = "completed"
@@ -159,6 +161,7 @@ class Compared:
     lacks: str = ""  # what is missing before a rule can settle it
     refund_not_listed: bool = False  # the report has a refund that no return on the list explains
     own_files: str = ""  # what Shopee's own files showed after the payout: one of SAME_RETURN to NOT_TAKEN
+    where: str = ""  # where a return was found that the report does not show
     from_own_files: Fraction = Fraction(0)  # what the return they show took off, in cents without GST
     confirmed: int = None  # cents this order was Confirmed at, in this run or an earlier one; None while it is Provisional
     still_open: str = ""  # what can still change it, also after it was Confirmed; never empty while it is Provisional
@@ -264,6 +267,7 @@ class Comparer:
                 reason = ADJUSTED
             result = Compared(order.platform, order.number, Month.of(order.day), order, booked, net, refund, reason, note, not_final, _join(returns.lacks, lacks))
         result.refund_not_listed, result.own_files = returns.refund_not_listed, returns.own_files
+        result.where = HALF_SHOWN if LEFT_OUT in result.not_final else returns.where
         if returns.own_files:
             result.from_own_files = self._ex(returns.later)
         result.note = _join(result.note, fitted, "this refund has no return on the return list" if result.refund_not_listed else "")
@@ -375,6 +379,18 @@ class Comparer:
         net, refund = (Fraction(0), sold) if order.returned_whole else (rest, self._ex(order.refund))
         note = f"{'taken out of' if order.returned_whole else 'still in'} net sales {cash(rest)}; {state}"
         return Compared(order.platform, order.number, Month.of(order.day), order, booked, net, refund, reason, note, {what: rest})
+
+    def money(self, c):
+        """What the margin per item needs from the report (marketplace_items.py). None when the report has no amounts yet, or no such order."""
+        order, loaded = c.order, c.reason != FROM_AUTOCOUNT
+        if order is None or loaded and not _has_amounts(order) and order.status.casefold() not in ENDED:
+            return None
+        day = min((day for *_, day in order.back_lines), default=order.return_day or order.last_entry or order.day)
+        return OrderMoney(
+            order.platform, order.number, str(order.day), loaded, order.net_sale, order.refund, whole(c.net * (100 + self._gst_percent) / 100),
+            order.commission, order.payment, order.programme, order.affiliate, order.shipping - order.return_shipping, order.return_shipping,
+            order.other + order.fees - order.commission - order.payment - order.programme, order.list_price,
+            tuple((item, units, str(back)) for item, units, back in order.back_lines), str(day), c.where)
 
     @staticmethod
     def only_in_autocount(key, booked):
@@ -883,6 +899,7 @@ class MonthlySales:
         self.repeated = sorted(key for key in data.repeated if Month.of(data.orders[key].day) in self.months)
         self.compared = self._compare(data, booked_orders, nothing_booked, comparer)
         self.not_listed = self._refunds_not_listed()
+        self._money = {(m, p): [money for c in self.of(m, p) if (money := comparer.money(c))] for m in self.months for p in platforms}
         self.figures = {(m, p): self._figure(m, p) for m in self.months for p in platforms}
         self._accepted, self._closed = data.accepted, data.closed
         self._coins = {order.number: order.coins for order in data.orders.values() if order.coins is not None}
@@ -1156,7 +1173,11 @@ class MonthlySales:
 
     def to_report(self, files):
         """What the next run needs. Months this run did not read again are carried over, and so are the checksums (`files`)."""
-        return Reported(self.all_months(), {*self._reported.files, *files}, {**self._reported.coins, **self._coins}, self._files_to_keep())
+        return Reported(self.all_months(), {*self._reported.files, *files}, {**self._reported.coins, **self._coins}, self._files_to_keep(), self.order_money())
+
+    def order_money(self):
+        """{(month, platform): [OrderMoney]} of every month that a run with this tool ever read."""
+        return {**self._reported.order_money, **self._money}
 
     def all_months(self):
         """{month: {platform: entry}} of every month reported so far. One this run did not read stays as it was."""
@@ -1199,21 +1220,22 @@ class Reported:
     has no `net`. `count` and `open` count these orders. `returns` is how many returns of the order were given back.
     `coins` has the Shopee coins of every order that any run was given, in cents with GST: without them a part return
     that is Confirmed would turn into an estimate again. `shopee_files` is what Shopee's own files showed so far, so that
-    each run needs only the newest ones.
+    each run needs only the newest ones. `sitegiant` is each order's money in SiteGiant, for the margin per item of the
+    months that a later run does not read (marketplace_items.py). A file from before it has none.
     """
 
     _ENTRY = {"net_sales", "autocount", "confirmed", "count", "open", "no_reason", "days", "orders"}
     _ORDER = {"day", "net", "refund", "confirmed", "why", "returns"}
 
-    def __init__(self, months=None, files=(), coins=None, shopee_files=None):
+    def __init__(self, months=None, files=(), coins=None, shopee_files=None, order_money=None):
         self.months, self.files = months or {}, frozenset(files)  # files: the SHA-256 of each SiteGiant file any run read
-        self.coins, self.shopee_files = coins or {}, shopee_files or sf.ShopeeFiles()
+        self.coins, self.shopee_files, self.order_money = coins or {}, shopee_files or sf.ShopeeFiles(), order_money or {}
 
     @classmethod
     def load(cls, text):
         try:
             raw = json.loads(text)
-            if set(raw) - {"coins", "shopee_files"} != {"format", "months", "files"} or raw["format"] != REPORTED_FORMAT:  # none given, not there
+            if set(raw) - {"coins", "shopee_files", "sitegiant"} != {"format", "months", "files"} or raw["format"] != REPORTED_FORMAT:  # none given, not there
                 raise ValueError
             coins = raw.get("coins", {})
             if not all(type(cents) is int and cents >= 0 for cents in coins.values()):
@@ -1225,7 +1247,10 @@ class Reported:
                 for entry in platforms.values():
                     cls._check(entry)
                 months[Month.parse(name)] = platforms
-            return cls(months, raw["files"], coins, sf.ShopeeFiles.load(raw["shopee_files"]) if "shopee_files" in raw else None)
+            order_money = load_months(raw["sitegiant"], Month.parse) if "sitegiant" in raw else {}
+            if not all(platform in months.get(month, ()) for month, platform in order_money):
+                raise ValueError
+            return cls(months, raw["files"], coins, sf.ShopeeFiles.load(raw["shopee_files"]) if "shopee_files" in raw else None, order_money)
         except (AttributeError, KeyError, TypeError, ValueError, ms.StatementError):
             raise ms.StatementError(f"{REPORTED_FILE} of the last run cannot be read") from None
 
@@ -1244,7 +1269,8 @@ class Reported:
 
     def dump(self):
         months = {str(month): platforms for month, platforms in self.months.items()}
-        given = {name: kept for name, kept in (("coins", self.coins), ("shopee_files", self.shopee_files.dump())) if kept}
+        given = {name: kept for name, kept in (
+            ("coins", self.coins), ("shopee_files", self.shopee_files.dump()), ("sitegiant", self.order_money and dump_months(self.order_money))) if kept}
         return json.dumps({"format": REPORTED_FORMAT, "months": months, "files": sorted(self.files), **given}, indent=1, sort_keys=True) + "\n"
 
     def entry(self, month, platform):

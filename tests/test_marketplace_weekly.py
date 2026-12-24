@@ -6,6 +6,7 @@ it, over files that have the shape of the real ones, in a temp folder. Nothing i
 
 import contextlib
 import csv
+import gzip
 import hashlib
 import io
 import json
@@ -23,6 +24,7 @@ for folder in (REPO / "scripts", REPO / "tests"):
 
 import marketplace_match as mm  # noqa: E402
 import marketplace_weekly as weekly  # noqa: E402
+import test_marketplace_items as items_tests  # noqa: E402
 import test_marketplace_match as base  # noqa: E402
 import test_marketplace_shopee_files as own_tests  # noqa: E402
 
@@ -49,7 +51,7 @@ class WeeklyCase(own_tests.OwnFilesCase):
         self.addCleanup(waits.stop)
         self.sales = [row for row in self.sales if row[0] <= "2026-12-20"]
         self.months = ["2026-10", "2026-11", "2026-12", "2027-01"]
-        for name in ("incoming", "finance", "sales", "shopee_drive", "work", "raw"):
+        for name in ("incoming", "finance", "sales", "shopee_drive", "receives", "work", "raw"):
             (self.dir / name).mkdir()
         self.hub = self.dir / "finance" / HUB_NAME
         self.settings_file = self.dir / "weekly.json"
@@ -57,18 +59,19 @@ class WeeklyCase(own_tests.OwnFilesCase):
             "schema": "xb.marketplace_weekly.settings.v1", "route": "folder",
             "incoming_folder": str(self.dir / "incoming"), "match_settings": str(self.dir / "settings.json"),
             "autocount_finance_folder": str(self.dir / "finance"), "autocount_sales_folder": str(self.dir / "sales"),
-            "shopee_folder": str(self.dir / "shopee_drive"), "hub_file": str(self.hub),
+            "shopee_folder": str(self.dir / "shopee_drive"), "stock_receives_folder": str(self.dir / "receives"), "hub_file": str(self.hub),
             "work_folder": str(self.dir / "work"), "raw_folder": str(self.dir / "raw"),
             "max_autocount_age_hours": 30, "max_files_age_days": 3,
         }
         self.shopee_sold(ORDER, 10900)
         self.every_day()
         self.on_screen = {}
+        self.receives("20261201", ["SR-1", "2026-11-28", "SKU-A", "1", "yes"])
 
     # --- the files of one week
     def nightly(self, status="success"):
         """AutoCount's files of the night before `read_on`, with their manifest."""
-        folder, names, day = self.dir / "sales", {}, date(2026, 8, 1)
+        folder, names, day, written = self.dir / "sales", {}, date(2026, 8, 1), []
         for old in folder.iterdir():
             old.unlink()
         while str(day) <= self.read_on:
@@ -79,15 +82,29 @@ class WeeklyCase(own_tests.OwnFilesCase):
             with open(path, "w", newline="", encoding="utf-8") as handle:
                 writer = csv.writer(handle)
                 writer.writerow(base.SALES_HEADER)
-                writer.writerows(r for r in self.sales if r[0][:7] == month and r[0] <= self.read_on)
+                lines = [r for r in self.sales if r[0][:7] == month and r[0] <= self.read_on]
+                writer.writerows(lines)
+                written += lines
                 writer.writerow([last, "IV", f"IV-S{month}", "1", "S1", "shopify", "", "FAKE-LOC", "", "SKU-S", "x", "product", "1.00", "1.00", "0.00", "1.00"])
             names[path.name] = sha(path)
             day = following
+        self.feed.write_bytes(gzip.compress(json.dumps(items_tests.feed_of(written, {}, self.read_on)).encode("utf-8")))
         self.write_manifest(names, status)
+
+    @property
+    def feed(self):
+        return self.dir / "finance" / "sales_margin_feed.json.gz"
 
     def write_manifest(self, names, status="success"):
         (self.dir / "finance" / "latest_manifest.json").write_text(json.dumps(
-            {"status": status, "as_of_local": f"{self.read_on}T02:40:11", "outputs": {"finance": {}, "sales": names}}), encoding="utf-8")
+            {"status": status, "as_of_local": f"{self.read_on}T02:40:11", "outputs": {"finance": {self.feed.name: sha(self.feed)}, "sales": names}}), encoding="utf-8")
+
+    def receives(self, day, *rows):
+        """A list of the goods received back, as somebody puts it into its folder."""
+        path = self.dir / "receives" / f"stock-receives-FAKE-{day}.csv"
+        with open(path, "w", newline="", encoding="utf-8") as handle:
+            csv.writer(handle).writerows([["document_number", "date", "item_code", "quantity", "return"], *rows])
+        return path
 
     def pull(self, read_on=None, months=None, returned=()):
         """A new set of files from SiteGiant, exported on the day of the run, with its receipt."""
@@ -946,6 +963,84 @@ class ShopeeFilesTest(WeeklyCase):
         self.assertEqual((tree(self.drive), self.status()["shopee_note"]), (before, "used"))
 
 
+class MarginTest(WeeklyCase):
+    """What the margin per item needs: AutoCount's margin feed of the night, and the newest list of goods received back."""
+
+    ROW = ["SR-1", "2026-11-28", "SKU-A", "1", "yes"]
+
+    def setUp(self):
+        super().setUp()
+        self.started()
+        self.pull("2026-12-21", returned=[ORDER])
+
+    def margins(self):
+        return self.hub_data()["sitegiant"]
+
+    def item(self):
+        """The one item of the returned order, by column."""
+        block = self.margins()
+        order = next(o for m in block["months"] for o in m["orders"] if o[0] == ORDER)
+        return dict(zip(block["item_columns"], order[-1][0]))
+
+    def test_the_hub_gets_the_margin_per_item(self):
+        self.receives("20261220", ["SR-9", "2026-12-20", "SKU-A", "1", "yes"])  # newer than the list of setUp
+        before = tree(self.dir / "receives")
+        self.command("run")
+        block = self.margins()
+        self.assertEqual([block[k] for k in ("reports_read_on", "cost_read_on", "stock_receives_read_on")], ["2026-12-21", "2026-12-21", "2026-12-20"])
+        self.assertEqual([m["month"] for m in block["months"][::2]], ["2026-10", "2026-11", "2026-12"])
+        self.assertEqual([self.item()[k] for k in ("back", "back_in_stock", "cost")], [1, 1, 0])
+        self.assertEqual(tree(self.dir / "receives"), before)
+        self.assertEqual({p.name for p in (self.dir / "raw" / "0002-20261221").rglob("*") if p.is_file()} & {self.feed.name, "stock-receives-FAKE-20261220.csv"},
+                         {self.feed.name, "stock-receives-FAKE-20261220.csv"})
+
+    def test_a_feed_that_is_not_there_or_not_of_that_night(self):
+        good = self.feed.read_bytes()
+        self.feed.write_bytes(good[:-1])
+        self.stops("autocount_incomplete", where="margin feed")
+        self.feed.unlink()
+        self.stops("autocount_missing", where="margin feed")
+        self.feed.write_bytes(good)
+        path = self.dir / "finance" / "latest_manifest.json"
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        manifest["outputs"]["finance"] = {}
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        self.stops("autocount_missing", where="margin feed")
+
+    def test_no_list_is_wanted(self):
+        self.raw_settings["stock_receives_folder"] = None
+        self.command("run")
+        self.assertEqual((self.margins()["stock_receives_read_on"], self.item()["cost"]), (None, 3000))
+
+    def test_a_list_that_is_wanted_must_be_there(self):
+        """Without it every returned item would look lost, so the profit would fall for no reason."""
+        for left in (self.dir / "receives").iterdir():
+            left.rename(left.with_name("stock-receives-FAKE.csv"))  # no day in its name
+        self.stops("receives_missing")
+        shutil.rmtree(self.dir / "receives")
+        self.stops("receives_missing")
+
+    def test_a_list_that_got_shorter_is_not_whole(self):
+        self.receives("20261220", self.ROW, ["SR-2", "2026-12-02", "SKU-B", "1", "yes"])
+        self.command("run")
+        self.pull("2026-12-28")
+        self.receives("20261227", self.ROW)
+        self.stops("fewer_rows", where="stock receives")
+        self.command("run", "--fewer-rows-ok")
+        self.assertEqual(self.margins()["stock_receives_read_on"], "2026-12-27")
+
+    def test_the_same_list_again_is_fine_and_shows_its_day(self):
+        self.command("run")
+        self.pull("2026-12-28")
+        self.command("run")
+        self.assertEqual((self.margins()["stock_receives_read_on"], self.margins()["cost_read_on"]), ("2026-12-01", "2026-12-28"))
+
+    def test_a_list_that_cannot_be_read_stops_the_run(self):
+        self.receives("20261220", ["SR-1", "yesterday", "SKU-A", "1", "yes"])
+        self.stops("match_stopped")
+        self.assertIn("row 2", self.stop_text())
+
+
 class SettingsTest(WeeklyCase):
     def test_good(self):
         self.assertIn("(settings_ok)", self.command("check-settings"))
@@ -954,7 +1049,7 @@ class SettingsTest(WeeklyCase):
         good = dict(self.raw_settings)
         for key, value in (("schema", "x"), ("route", "script"), ("work_folder", "work"), ("raw_folder", str(REPO / "raw")), ("work_folder", str(REPO)),
                            ("hub_file", str(self.dir / "finance" / "other.json")), ("incoming_folder", "REPLACE_WITH_THE_FOLDER"), ("max_files_age_days", 0),
-                           ("max_autocount_age_hours", True), ("raw_folder", str(self.dir / "work" / "raw")), ("shopee_folder", ""), ("unknown", 1)):
+                           ("max_autocount_age_hours", True), ("raw_folder", str(self.dir / "work" / "raw")), ("shopee_folder", ""), ("stock_receives_folder", ""), ("unknown", 1)):
             with self.subTest(key=key, value=value):
                 self.raw_settings = {**good, key: value}
                 self.command("check-settings", expect=2)

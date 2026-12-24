@@ -6,6 +6,7 @@ on:
       # Marketplace match (#520): the offline readers and matchers, their example settings,
       # runbook and tests. Without this file the tests would first run in the weekly full suite.
       # Exact entries keep the trigger surface owned.
+      - "scripts/marketplace_items.py"
       - "scripts/marketplace_match.py"
       - "scripts/marketplace_sales.py"
       - "scripts/marketplace_shopee_files.py"
@@ -15,6 +16,7 @@ on:
       - "config/marketplace_match.example.json"
       - "config/marketplace_weekly.example.json"
       - "docs/marketplace_returns.md"
+      - "tests/test_marketplace_items.py"
       - "tests/test_marketplace_match.py"
       - "tests/test_marketplace_sales.py"
       - "tests/test_marketplace_shopee_files.py"
@@ -47,7 +49,7 @@ jobs:
           python-version: "3.12"
       - name: Run the marketplace match tests (made-up data, temp folders only)
         shell: bash
-        run: python -m unittest tests.test_marketplace_match tests.test_marketplace_sales tests.test_marketplace_shopee_files tests.test_marketplace_weekly -v
+        run: python -m unittest tests.test_marketplace_items tests.test_marketplace_match tests.test_marketplace_sales tests.test_marketplace_shopee_files tests.test_marketplace_weekly -v
       - name: Whitespace check
         shell: bash
         run: git diff --check "$(git merge-base HEAD origin/main)" HEAD

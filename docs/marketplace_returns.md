@@ -32,6 +32,8 @@ It is offline and read only: it reads files you exported and writes into one new
 
    Add Shopee's own two files at the end when you have them: `--shopee-files C:\private\income.xlsx C:\private\balance.xlsx`. See [Shopee's own files](#shopees-own-files-an-extra-check).
 
+   For the margin per item, add `--sales-feed C:\private\sales_margin_feed.json.gz --stock-receives C:\private\stock-receives-XB05-20261222.csv`. See [Margin per item](#margin-per-item).
+
 5. When the screen says `still open: the Shopee coins the buyer used are not known`, give Shopee's own files, or look those few orders up, and run again. See [Shopee coins](#shopee-coins).
 
 - **`--previous`** is the result folder of the last run. The very first time, give `--first-run` instead. Then the earlier months may be left out.
@@ -111,6 +113,53 @@ Look them up by hand only without those files, or when the buyer paid more than 
 - **An order that is not in the file** is not known. It is never taken as 0.
 - **Coins typed by hand win** over the ones from Shopee's income file.
 
+### Margin per item
+
+SiteGiant has one line per order, and AutoCount has the items and their cost. With `--sales-feed` the run splits each order's money in SiteGiant over its items and adds it to `marketplace_net_sales.json`, as one more key, `sitegiant`. The Performance Hub works out the margin of every item, brand and category from it. No other figure or file changes.
+
+**What it needs, beside the monthly files:**
+
+| Option | File | What for |
+| --- | --- | --- |
+| `--sales-feed` | `sales_margin_feed.json.gz` of the nightly sales extract, in its finance folder. It must be from the same night as the `sales_lines` files | The cost of each item sold |
+| `--stock-receives` | The goods received at the shop, read from AutoCount: a CSV file with the first line `document_number,date,item_code,quantity,return`. Its name ends with the day it was made, for example `stock-receives-XB05-20261222.csv` | Which returned goods are back. Without it, only goods with a credit note count as back |
+
+- **Always the whole list of goods received, from 1 August 2026.** A part of it would leave out goods that are back.
+- `return` is `yes` when the goods came in for a return, `exchange` or `no` when not. Only `yes` counts.
+- Never put the reference of a document in that file: it can hold a customer's name.
+- Both files have cost or stock figures, so they stay in the private folder.
+
+**How an order is split:**
+
+| Money | Goes to the items by |
+| --- | --- |
+| Shopee bundle | The items it covered, when one way of 0, 5, 10 or 15% per item gives its amount. Else by price, and the order is marked `open` |
+| Other discounts | Price after the bundle. Money that the platform pays towards the sale is taken off them, so this can be a small plus |
+| Refund | The item on the return list, or the one with the credit note. When nobody knows which: all items by price, marked `item unknown`, and the cost stays |
+| Commission, payment and programme fee | Net sale of the item, as the platforms charge it |
+| Affiliate commission and other charges | Net sale of the item. This is our own choice |
+| Shipping | Number of pieces. Return shipping goes to the returned item. This is our own choice |
+
+Every part is a whole cent, and the parts always add up to the order in SiteGiant.
+
+**When a returned item's cost comes out:** AutoCount has a credit note for it, or the same item was received for a return 7 days before to 60 days after the return. Each received piece counts for one order only, the oldest return first. Until then the cost stays, so the margin is never too high for goods that are lost.
+
+**Orders that are different.** Each has a note in the file:
+
+| Order | What happens |
+| --- | --- |
+| SiteGiant's payout does not show a refund | The refund comes off, and its part of the percentage fees too. `not_in_payout` has the difference from SiteGiant's payout |
+| SiteGiant never got the amounts | AutoCount's sale and fees are used. The payout is 0, and `not_in_payout` has all of it |
+| An item was cancelled before delivery (Lazada) | It is left out, also its cost |
+| Money without goods, such as a claim for a lost parcel | Listed without an item, under `no_goods` |
+| A sale without an invoice in AutoCount yet | One line with the item `NOT IN AUTOCOUNT YET` and no cost |
+
+An order that still waits for its amounts, or that only AutoCount has, is not in the key. The Hub takes it from AutoCount until it is. A cancelled order is listed without items. **An item without a cost in AutoCount** has no cost here either, never 0.
+
+**Earlier months** stay in the key. `reported.json` keeps what SiteGiant showed for each order, and the cost and the goods received are read again each time. A month that was last read before the tool had this key comes in when it is read again.
+
+**It writes nothing when the money does not add up:** an order, or a month more than 5 cents away from its net sales figure. See [When it stops](#when-it-stops).
+
 ### What it writes
 
 | File | What it holds |
@@ -124,8 +173,8 @@ Look them up by hand only without those files, or when the buyer paid more than 
 | `not_final.csv` | What can still move, per month and channel: the number of orders, the amount, and whether it is `taken out` of the net sales figure, `still in` it or `not in it yet`. No line means that these exports show nothing open, as long as the screen shows no `CHECK` line and the exit code is 0. A buyer can still start a new return, so it does not mean that the month can never change |
 | `shopee_own_files.csv` | Every Shopee order for which Shopee's own files show money taken back, or differ from each other: the amount, what it is, and what came off net sales for it |
 | `late_changes.csv` | Every order whose net sale is not what the last run reported, and what changed |
-| `marketplace_net_sales.json` | The same figures and marks for the Performance Hub, page Sales & margin, view Marketplace net sales. Copy it into the finance folder that the Hub reads; this tool does not copy it, [the weekly job](#the-weekly-job) does. It also says from and up to which day Shopee's own files were checked. It has order numbers, so finance only |
-| `reported.json` | What this run reported, what is Confirmed, the Shopee coins known so far, what Shopee's own files showed, and a checksum of each SiteGiant file that this run and the runs before it read, for the next run. Do not edit it |
+| `marketplace_net_sales.json` | The same figures and marks for the Performance Hub, page Sales & margin, view Marketplace net sales. Copy it into the finance folder that the Hub reads; this tool does not copy it, [the weekly job](#the-weekly-job) does. It also says from and up to which day Shopee's own files were checked. With `--sales-feed` it has the [margin per item](#margin-per-item) too. It has order numbers and cost, so finance only |
+| `reported.json` | What this run reported, what is Confirmed, the Shopee coins known so far, what Shopee's own files showed, each order's money in SiteGiant, and a checksum of each SiteGiant file that this run and the runs before it read, for the next run. Do not edit it |
 
 The screen shows counts and dates only. Exit codes are the same as for the other check: 0 every order has a reason, 1 at least one has none, 2 stopped and nothing written.
 
@@ -254,6 +303,9 @@ An order with several causes is named after its return, and the note lists each 
 - **A message about the coins file:** it names the row and what is wrong with it.
 - **`the workbook does not say when it was exported`:** the file was made or saved by another program. Export it from SiteGiant again and give the file as downloaded.
 - **`Transaction Date ... is not a date`:** Lazada's report writes its days in another way than before, so nobody can tell how old its last entry is.
+- **`the margin feed was read on <day>`, or `the margin feed and its sales files do not have the same items`:** the feed and the `sales_lines` files are not of the same night. Copy both again.
+- **A message about the list of goods received back:** it names the file and the row. Read the list from AutoCount again.
+- **`the items of ... do not add up`, or `the items of <month> are ... away from the month's net sales`:** a fault in the tool, not in the files. Nothing was written. Run without `--sales-feed` until it is found.
 
 These `CHECK` lines on the screen do not stop the run:
 
@@ -292,7 +344,7 @@ It begins when SiteGiant's files are there. How they arrive is the setting `rout
 
 1. Reads the last good run, and finishes a copy to the Hub that an earlier command could not.
 2. Checks SiteGiant's set. It is used whole or not at all, and only once.
-3. Copies last night's AutoCount files and checks each against the manifest of that night.
+3. Copies last night's AutoCount files, the margin feed too, and checks each against the manifest of that night. Then it copies the newest list of goods received back from `stock_receives_folder`.
 4. Takes new files that finance saved from Shopee, when there are any. Without them, or with one that cannot be read, the run goes on.
 5. Runs the match with `--previous` on the last good run.
 6. Makes sure that every Confirmed figure of the last run is still there at its amount.
@@ -330,6 +382,14 @@ A set is refused, with the name of the report, when:
 - a file was not exported on the day of `pulled_on`, that day is more than `max_files_age_days` ago, or it is before the files of the last run;
 - an earlier run read one of the files.
 
+#### The list of goods received back
+
+Put each new list into `stock_receives_folder` as `stock-receives-<anything>-<YYYYMMDD>.csv`. The newest day in a name counts, and the job only reads there. What the list is: [Margin per item](#margin-per-item).
+
+- **Always the whole list from 1 August 2026.** A list with fewer lines than last time is refused as `fewer_rows`. When a person looked and it is right, give `--fewer-rows-ok`.
+- Without a new list the last one is used again. The Hub shows its day.
+- With `null` in the settings, only goods with a credit note count as back.
+
 #### What it keeps
 
 | In the work folder (private, in the backup) | What it is |
@@ -349,6 +409,8 @@ The screen has one plain sentence and a code. Exit code 0 is done, 1 not done, 2
 | Code | What to do |
 | --- | --- |
 | `no_files`, `receipt_invalid`, `set_incomplete`, `file_...`, `wrong_report`, `wrong_month`, `empty_report`, `rows_differ`, `fewer_rows`, `old_export`, `already_used` | Export again and put a new set there |
+| `fewer_rows: stock receives` | Read the whole list of goods received from AutoCount again, from 1 August 2026 |
+| `receives_missing` | Put the list of goods received back into its folder, with its day in the name |
 | `returns_missing` | `last_stop.txt` has the ends of the order and return numbers. Export the whole list again, every page of it. When a return is really gone from SiteGiant, find out what became of that order, make a run by hand, and give it with `start-from`. It says how many returns of the last run are not on the list. No option skips this check |
 | `wrong_returns` | Give `start-from` the return list that the run by hand read, unchanged |
 | `autocount_...` | Usually nothing: the next night brings new files. When it stays, look at the nightly sales extract |
