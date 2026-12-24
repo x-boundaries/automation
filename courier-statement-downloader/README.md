@@ -122,8 +122,10 @@ Writes the portal fires by itself (for
 example usage tracking) can be listed under `quiet_writes`: they stay refused,
 but no longer stop the run. A quiet entry may use `{n}` once for a run of 1-12
 digits: in one path segment (`/api/v{n}/collect`, `/api/{n}/envelope/`), or
-once in the first label of its host (`o{n}.ingest.example.net`). Nothing
-broader is accepted.
+once in the first label of its host (`o{n}.ingest.example.net`). A fixed part of
+its path may also hold one colon (`authTokens:generate`, the token renewal of the
+page's Google Firebase component, listed in the example config); no other kind of
+entry may. Nothing broader is accepted.
 
 When the session ends in several ways at once, the reason is chosen in this
 order: `human_check`, `login_page`, `session_refused`, `refresh_refused`,
@@ -250,9 +252,9 @@ Copy `config/courier.example.json` to a private folder outside the repository
 and fill every `REPLACE_WITH_` value. The reader refuses unknown keys, leftover
 placeholders, plain http (except a loopback test portal), and path patterns
 other than these: literal segments, `{id}` or `{month}` as a whole segment, an
-optional trailing slash, for quiet writes only `{n}` once and, for
-`guard.download_paths` only, exactly one leading `//` (a file store's pre-signed
-file URL whose key itself starts with `/`, such as
+optional trailing slash, for quiet writes only `{n}` once and one colon inside a
+fixed part and, for `guard.download_paths` only, exactly one leading `//` (a
+file store's pre-signed file URL whose key itself starts with `/`, such as
 `//statement/{id}/{id}/{id}/{id}`; such an entry matches only a path starting
 with exactly `//` whose rest is plain, never `///`). Page paths are
 literal. It also refuses page paths and allowed writes that name a money or
