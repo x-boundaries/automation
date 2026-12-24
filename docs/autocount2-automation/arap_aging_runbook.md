@@ -822,7 +822,7 @@ folder and grow old; leave them, because Refresh Lists stops when one is missing
 ## Purchase documents for the bill check
 
 One private file with the purchase orders, goods received notes and purchase invoices of AutoCount, line by
-line and **with purchase prices**. The bill check (#197 row 24, not built yet) compares a supplier's bill with
+line and **with purchase prices**. The check of supplier bills (not built yet) compares a supplier's bill with
 it. Code: `scripts/autocount_purchase_documents.py`, the last step of the hourly export. **Off by default**
 (`purchase_documents.enabled: false`).
 
