@@ -1,0 +1,577 @@
+{
+  "id": "xbReorderLevelsRd1",
+  "name": "Reorder Levels - Read",
+  "active": false,
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "REPLACE_WITH_REORDER_LEVELS_WEBHOOK_PATH",
+        "authentication": "headerAuth",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "00000000-0000-4000-8292-000000000101",
+      "name": "Reorder Levels Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "00000000-0000-4000-8292-000000000102",
+              "leftValue": "={{ Object.keys($json.headers || {}).map((name) => name.toLowerCase()).some((name) => ['cf-ray', 'cf-connecting-ip', 'cf-ipcountry', 'cf-visitor', 'x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto', 'x-real-ip'].includes(name)) }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "00000000-0000-4000-8292-000000000103",
+      "name": "Request Came Through Proxy",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        220,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "noData",
+        "options": {
+          "responseCode": 404
+        }
+      },
+      "id": "00000000-0000-4000-8292-000000000104",
+      "name": "Respond Not Found",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.3,
+      "position": [
+        440,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Closed request of the restock job (scripts/restock_list.py, #292): which columns to read, by their exact header text.\n// The item code column and the reorder level columns are all that can be asked for, so this workflow can never hand\n// out a price, a cost or a margin, whatever the caller sends. A wrong request reads nothing and answers 400.\nconst KEYS = ['item_header', 'level_headers', 'run_id', 'schema'];\nconst ITEM_HEADER = 'ItemCode';\nconst LEVEL_HEADER = /^Reorder Level: [\\x21-\\x7E][\\x20-\\x7E]{0,59}$/;\nconst MAX_LEVELS = 8;\n\nfunction problem(body) {\n  if (!body || typeof body !== 'object' || Array.isArray(body)) return 'LEVELS_KEYS';\n  if (Object.keys(body).sort().join() !== KEYS.join()) return 'LEVELS_KEYS';\n  if (body.schema !== 'xb.reorder_levels.request.v1') return 'LEVELS_SCHEMA';\n  if (typeof body.run_id !== 'string' || !/^rw-\\d{8}T\\d{6}-[0-9a-f]{6}$/.test(body.run_id)) return 'LEVELS_RUN_ID';\n  if (body.item_header !== ITEM_HEADER) return 'LEVELS_ITEM_HEADER';\n  const levels = body.level_headers;\n  if (!Array.isArray(levels) || levels.length < 1 || levels.length > MAX_LEVELS || new Set(levels).size !== levels.length\n    || !levels.every((h) => typeof h === 'string' && LEVEL_HEADER.test(h))) return 'LEVELS_LEVEL_HEADERS';\n  return '';\n}\n\nconst body = $input.first().json.body;\nconst reason = problem(body);\nif (reason) return [{ json: { valid: false, status: 400, reason } }];\nreturn [{ json: { valid: true, run_id: body.run_id, headers: [body.item_header, ...body.level_headers] } }];\n"
+      },
+      "id": "00000000-0000-4000-8292-000000000105",
+      "name": "Check Level Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        440,
+        400
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "00000000-0000-4000-8292-000000000106",
+              "leftValue": "={{ $json.valid === true }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "00000000-0000-4000-8292-000000000107",
+      "name": "Request Is Valid",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        660,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "00000000-0000-4000-8292-000000000108",
+              "name": "spreadsheet_id",
+              "value": "REPLACE_WITH_STOCK_MASTER_SPREADSHEET_ID",
+              "type": "string"
+            },
+            {
+              "id": "00000000-0000-4000-8292-000000000109",
+              "name": "sheet_tab",
+              "value": "REPLACE_WITH_STOCK_MASTER_TAB_NAME",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "00000000-0000-4000-8292-000000000110",
+      "name": "Sheet Settings",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        880,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ 'https://sheets.googleapis.com/v4/spreadsheets/' + $('Sheet Settings').first().json.spreadsheet_id + '/values/' + encodeURIComponent(\"'\" + $('Sheet Settings').first().json.sheet_tab.replace(/'/g, \"''\") + \"'!\" + '1:1') + '?valueRenderOption=UNFORMATTED_VALUE&dateTimeRenderOption=FORMATTED_STRING&majorDimension=ROWS' }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleDriveOAuth2Api",
+        "sendQuery": false,
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "json"
+            }
+          },
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          },
+          "timeout": 25000
+        }
+      },
+      "id": "00000000-0000-4000-8292-000000000111",
+      "name": "Read Header Row",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1100,
+        200
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Finds the wanted columns in the sheet's header row. Every header must be there exactly once, by its exact text: staff\n// may move the columns, and a guess could read a price. Other headers may repeat; they are not ours.\n// Google's answer, or a closed reason. Its own error text is never passed on: it may name the sheet or an account.\nfunction googleProblem(answer) {\n  if (!answer || answer.statusCode === undefined) return 'LEVELS_GOOGLE_NO_ANSWER';\n  if (answer.statusCode !== 200) return 'LEVELS_GOOGLE_REFUSED';\n  return '';\n}\n\nfunction columnLetters(index) {\n  let letters = '';\n  for (let n = index + 1; n > 0; n = Math.floor((n - 1) / 26)) letters = String.fromCharCode(65 + ((n - 1) % 26)) + letters;\n  return letters;\n}\n\nconst stop = (status, reason) => [{ json: { found: false, status, reason } }];\nconst answer = $input.first().json;\nconst refused = googleProblem(answer);\nif (refused) return stop(502, refused);\nconst rows = answer.body && answer.body.values;\nif (!Array.isArray(rows) || !Array.isArray(rows[0])) return stop(502, 'LEVELS_GOOGLE_UNREADABLE');\n\nconst columns = [];\nfor (const header of $('Check Level Request').first().json.headers) {\n  const places = rows[0].flatMap((cell, index) => (cell === header ? [index] : []));\n  if (places.length === 0) return stop(422, 'LEVELS_HEADER_MISSING');\n  if (places.length > 1) return stop(422, 'LEVELS_HEADER_TWICE');\n  columns.push(columnLetters(places[0]));\n}\nreturn [{ json: { found: true, columns } }];\n"
+      },
+      "id": "00000000-0000-4000-8292-000000000112",
+      "name": "Find Columns",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1320,
+        200
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "00000000-0000-4000-8292-000000000113",
+              "leftValue": "={{ $json.found === true }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "00000000-0000-4000-8292-000000000114",
+      "name": "Columns Found",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1540,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ 'https://sheets.googleapis.com/v4/spreadsheets/' + $('Sheet Settings').first().json.spreadsheet_id + '/values:batchGet?' + $json.columns.map((column) => 'ranges=' + encodeURIComponent(\"'\" + $('Sheet Settings').first().json.sheet_tab.replace(/'/g, \"''\") + \"'!\" + column + ':' + column)).join('&') + '&valueRenderOption=UNFORMATTED_VALUE&dateTimeRenderOption=FORMATTED_STRING&majorDimension=COLUMNS' }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleDriveOAuth2Api",
+        "sendQuery": false,
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "json"
+            }
+          },
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          },
+          "timeout": 25000
+        }
+      },
+      "id": "00000000-0000-4000-8292-000000000115",
+      "name": "Read Level Columns",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1760,
+        100
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// The answer to the job: every row with something typed in a level column, as [sheet row, item code, level cells...].\n// The cells go on as they are; the job checks each one and names the bad ones by row. Nothing but these columns was read.\n// Google's answer, or a closed reason. Its own error text is never passed on: it may name the sheet or an account.\nfunction googleProblem(answer) {\n  if (!answer || answer.statusCode === undefined) return 'LEVELS_GOOGLE_NO_ANSWER';\n  if (answer.statusCode !== 200) return 'LEVELS_GOOGLE_REFUSED';\n  return '';\n}\n\nconst stop = (status, reason) => [{ json: { ready: false, status, reason } }];\nconst cellOut = (value, longest) => {\n  if (typeof value === 'string') return value.trim() === '' ? null : value.slice(0, longest);\n  return typeof value === 'number' || typeof value === 'boolean' ? value : null;\n};\n\nconst answer = $input.first().json;\nconst refused = googleProblem(answer);\nif (refused) return stop(502, refused);\nconst request = $('Check Level Request').first().json;\nconst ranges = answer.body && answer.body.valueRanges;\nif (!Array.isArray(ranges) || ranges.length !== request.headers.length) return stop(502, 'LEVELS_GOOGLE_UNREADABLE');\nconst columns = ranges.map((range) => (range && Array.isArray(range.values) && Array.isArray(range.values[0]) ? range.values[0] : []));\n// A column moved between the two reads: the next hour reads it again.\nif (columns.some((column, n) => column[0] !== request.headers[n])) return stop(422, 'LEVELS_SHEET_CHANGED');\n\nconst [codes, ...levels] = columns;\nconst rows = [];\nfor (let n = 1; n < Math.max(...levels.map((column) => column.length)); n += 1) {\n  const cells = levels.map((column) => cellOut(column[n], 40));\n  if (cells.some((cell) => cell !== null)) rows.push([n + 1, cellOut(codes[n], 64), ...cells]);\n}\nreturn [{ json: { ready: true, answer: { ok: true, schema: 'xb.reorder_levels.v1', run_id: request.run_id,\n  read_at: new Date().toISOString(), headers: request.headers, rows } } }];\n"
+      },
+      "id": "00000000-0000-4000-8292-000000000116",
+      "name": "Build Answer",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1980,
+        100
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "00000000-0000-4000-8292-000000000117",
+              "leftValue": "={{ $json.ready === true }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "00000000-0000-4000-8292-000000000118",
+      "name": "Answer Is Ready",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2200,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $json.answer }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "00000000-0000-4000-8292-000000000119",
+      "name": "Respond Levels",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.3,
+      "position": [
+        2420,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { ok: false, reason: $json.reason } }}",
+        "options": {
+          "responseCode": "={{ $json.status }}"
+        }
+      },
+      "id": "00000000-0000-4000-8292-000000000120",
+      "name": "Respond Problem",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.3,
+      "position": [
+        2420,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { ok: false, reason: 'LEVELS_INTERNAL_ERROR' } }}",
+        "options": {
+          "responseCode": 500
+        }
+      },
+      "id": "00000000-0000-4000-8292-000000000121",
+      "name": "Respond Internal Error",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.3,
+      "position": [
+        2420,
+        700
+      ]
+    },
+    {
+      "parameters": {
+        "content": "# START HERE: Reorder Levels - Read\n\n- **What it is for:** it reads the reorder levels that staff type in the stock master sheet, for the restock list. It only reads: it never changes the sheet.\n- **When:** the restock job on the server PC (`\\XB\\XB-RestockList`, `scripts/restock_list.py`) calls it once every hour at :15.\n- **Input (closed):** `xb.reorder_levels.request.v1`: `schema`, `run_id`, `item_header` (always `ItemCode`), `level_headers` (1 to 8 headers that start with `Reorder Level: `). No other column can be asked for, so no price, cost or margin can leave the sheet.\n- **Flow:** Header Auth on the webhook -> proxy headers present: 404 -> strict check of the request -> read row 1 -> find each header by its exact text, exactly once -> read only those columns -> check that their headers are still the same -> answer with the rows that have a level.\n- **Output (200):** `xb.reorder_levels.v1`: `run_id`, `read_at`, `headers`, `rows` as `[sheet row, item code, level cells...]`. An empty cell is `null`. The job checks every cell itself.\n- **When it cannot read:** 400 the request is wrong; 422 a header is missing (`LEVELS_HEADER_MISSING`), there twice (`LEVELS_HEADER_TWICE`) or moved while it was reading (`LEVELS_SHEET_CHANGED`); 502 Google did not answer or refused; 500 internal error. The answer holds only the reason, never a cell value. The job then keeps its last good list and tries again the next hour.\n- **Who acts:** a missing or doubled header is fixed in the sheet, by its owner. See docs/restock_list.md, \"A held week\".\n- **Privacy:** no executions are saved: the webhook item holds the Header Auth secret. Request headers are never read except the proxy check.",
+        "height": 560,
+        "width": 960
+      },
+      "id": "00000000-0000-4000-8292-000000000122",
+      "name": "Start Here",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -40,
+        -560
+      ]
+    },
+    {
+      "parameters": {
+        "content": "# Setup (local import copy only)\n\n- Import inactive; publishing is a separate owner OK.\n\n## Required manual configuration:\n\n- **Reorder Levels Webhook**\n  - `Path`: replace `REPLACE_WITH_REORDER_LEVELS_WEBHOOK_PATH` with a new private path (8-128 of A-Z a-z 0-9 _ -); the job's `levels.webhook_url` ends with the same path.\n- **Sheet Settings**\n  - `spreadsheet_id`: replace `REPLACE_WITH_STOCK_MASTER_SPREADSHEET_ID` with the ID of the stock master sheet.\n  - `sheet_tab`: replace `REPLACE_WITH_STOCK_MASTER_TAB_NAME` with the name of its tab.\n- **Read Header Row** and **Read Level Columns**\n  - `Google Drive OAuth2 API`: choose the credential whose account can open the sheet.\n\nThe Header Auth credential is bound on the webhook in n8n only; its header name is the job's `levels.auth_header_name`. Runbook: docs/restock_list.md.",
+        "height": 560,
+        "width": 680
+      },
+      "id": "00000000-0000-4000-8292-000000000123",
+      "name": "Setup",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        960,
+        -560
+      ]
+    }
+  ],
+  "connections": {
+    "Reorder Levels Webhook": {
+      "main": [
+        [
+          {
+            "node": "Request Came Through Proxy",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Request Came Through Proxy": {
+      "main": [
+        [
+          {
+            "node": "Respond Not Found",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Check Level Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Level Request": {
+      "main": [
+        [
+          {
+            "node": "Request Is Valid",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Internal Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Request Is Valid": {
+      "main": [
+        [
+          {
+            "node": "Sheet Settings",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Problem",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sheet Settings": {
+      "main": [
+        [
+          {
+            "node": "Read Header Row",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Header Row": {
+      "main": [
+        [
+          {
+            "node": "Find Columns",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Find Columns": {
+      "main": [
+        [
+          {
+            "node": "Columns Found",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Internal Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Columns Found": {
+      "main": [
+        [
+          {
+            "node": "Read Level Columns",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Problem",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Level Columns": {
+      "main": [
+        [
+          {
+            "node": "Build Answer",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Answer": {
+      "main": [
+        [
+          {
+            "node": "Answer Is Ready",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Internal Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Answer Is Ready": {
+      "main": [
+        [
+          {
+            "node": "Respond Levels",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Problem",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "availableInMCP": false,
+    "timezone": "Asia/Singapore",
+    "saveDataErrorExecution": "none",
+    "saveDataSuccessExecution": "none",
+    "saveManualExecutions": false,
+    "saveExecutionProgress": false
+  },
+  "staticData": null,
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "nodeGroups": [],
+  "versionId": "00000000-0000-4000-8292-000000001100"
+}
