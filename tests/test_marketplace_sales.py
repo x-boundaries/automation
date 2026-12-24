@@ -1806,6 +1806,7 @@ class ConfirmedTest(ConfirmedCase):
         self.assertIn(["2026-11-10", 11000, "Confirmed", -10000], shopee["days"])
         self.assertIn([self.ORDER, "2026-11-10", 10000, "Confirmed", -10000, ""], shopee["orders"])
         self.assertEqual((shopee["orders_count"], shopee["open"], shopee["no_reason"]), (11, 0, 0))
+        self.assertEqual((data["shopee_checked_from"], data["shopee_checked_to"]), (None, None))  # no files of Shopee's own were given
 
     # --- a return of a month that is not read again
     def february(self, first=None, **returned):

@@ -1,0 +1,915 @@
+"""Offline tests for the weekly marketplace job after the files are there (scripts/marketplace_weekly.py, #520 row 89).
+
+Every order number, item code and price here is made up. Each test runs the real command, with the real match behind
+it, over files that have the shape of the real ones, in a temp folder. Nothing is signed in to, opened or sent.
+"""
+
+import contextlib
+import csv
+import hashlib
+import io
+import json
+import shutil
+import sys
+import unittest
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from unittest import mock
+
+REPO = Path(__file__).resolve().parents[1]
+for folder in (REPO / "scripts", REPO / "tests"):
+    if str(folder) not in sys.path:
+        sys.path.insert(0, str(folder))
+
+import marketplace_match as mm  # noqa: E402
+import marketplace_weekly as weekly  # noqa: E402
+import test_marketplace_match as base  # noqa: E402
+import test_marketplace_shopee_files as own_tests  # noqa: E402
+
+ORDER = "2611FAKE000001"
+HUB_NAME = "marketplace_net_sales.json"
+
+
+def sha(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def tree(folder):
+    """Every file below a folder with its bytes, to show that nothing in it changed."""
+    return {str(p.relative_to(folder)): p.read_bytes() for p in sorted(Path(folder).rglob("*")) if p.is_file()}
+
+
+class WeeklyCase(own_tests.OwnFilesCase):
+    """A shop with an equal order every third day. The first run by hand was on 7 December; the job goes on from there."""
+
+    def setUp(self):
+        super().setUp()
+        waits = mock.patch.object(weekly.time, "sleep")
+        self.sleep = waits.start()
+        self.addCleanup(waits.stop)
+        self.sales = [row for row in self.sales if row[0] <= "2026-12-20"]
+        self.months = ["2026-10", "2026-11", "2026-12", "2027-01"]
+        for name in ("incoming", "finance", "sales", "shopee_drive", "work", "raw"):
+            (self.dir / name).mkdir()
+        self.hub = self.dir / "finance" / HUB_NAME
+        self.settings_file = self.dir / "weekly.json"
+        self.raw_settings = {
+            "schema": "xb.marketplace_weekly.settings.v1", "route": "folder",
+            "incoming_folder": str(self.dir / "incoming"), "match_settings": str(self.dir / "settings.json"),
+            "autocount_finance_folder": str(self.dir / "finance"), "autocount_sales_folder": str(self.dir / "sales"),
+            "shopee_folder": str(self.dir / "shopee_drive"), "hub_file": str(self.hub),
+            "work_folder": str(self.dir / "work"), "raw_folder": str(self.dir / "raw"),
+            "max_autocount_age_hours": 30, "max_files_age_days": 3,
+        }
+        self.shopee_sold(ORDER, 10900)
+        self.every_day()
+        self.on_screen = {}
+
+    # --- the files of one week
+    def nightly(self, status="success"):
+        """AutoCount's files of the night before `read_on`, with their manifest."""
+        folder, names, day = self.dir / "sales", {}, date(2026, 8, 1)
+        for old in folder.iterdir():
+            old.unlink()
+        while str(day) <= self.read_on:
+            month = str(day)[:7]
+            following = (day + timedelta(days=31)).replace(day=1)
+            path = folder / f"sales_lines_{month}.csv"
+            last = min(str(following - timedelta(days=1)), self.read_on)
+            with open(path, "w", newline="", encoding="utf-8") as handle:
+                writer = csv.writer(handle)
+                writer.writerow(base.SALES_HEADER)
+                writer.writerows(r for r in self.sales if r[0][:7] == month and r[0] <= self.read_on)
+                writer.writerow([last, "IV", f"IV-S{month}", "1", "S1", "shopify", "", "FAKE-LOC", "", "SKU-S", "x", "product", "1.00", "1.00", "0.00", "1.00"])
+            names[path.name] = sha(path)
+            day = following
+        self.write_manifest(names, status)
+
+    def write_manifest(self, names, status="success"):
+        (self.dir / "finance" / "latest_manifest.json").write_text(json.dumps(
+            {"status": status, "as_of_local": f"{self.read_on}T02:40:11", "outputs": {"finance": {}, "sales": names}}), encoding="utf-8")
+
+    def pull(self, read_on=None, months=None, returned=()):
+        """A new set of files from SiteGiant, exported on the day of the run, with its receipt."""
+        self.export_number += 1
+        self.read_on = read_on or self.read_on
+        self.list_goes_to(str(date.fromisoformat(self.read_on) - timedelta(days=1)))
+        for order in returned:
+            self.came_back(order, "SKU-A", number="R1", day=str(date.fromisoformat(self.read_on) - timedelta(days=2)))
+        self.nightly()
+        for old in (self.dir / "incoming").iterdir():
+            old.unlink()
+        newest = date.fromisoformat(self.read_on) - timedelta(days=5)
+        if months is None:
+            months = [str(newest)[:7]]
+            for _ in range(2):
+                months.insert(0, str(date.fromisoformat(f"{months[0]}-01") - timedelta(days=1))[:7])
+        self.entries = []
+        for month in months:
+            for channel in ("Shopee", "Lazada"):
+                rows = [r for r in self.payments[channel] if r["Order Date"][:7] == month and r["Order Date"][:10] <= self.read_on]
+                self.put(f"{channel} payments", month, self.export(f"{channel.lower()}-{month}", self.headers[channel], rows, "incoming", zipped=True), len(rows))
+        for left in (self.dir / "incoming").glob("*-2*.xlsx"):
+            left.unlink()  # only the zip is what was downloaded
+        self.put("returns", None, self.export("returns", self.headers["returns"], self.returns, "incoming"), len(self.returns))
+        self.receipt()
+
+    def put(self, what, month, path, rows):
+        self.entries.append({"what": what, "name": path.name, "on_screen": rows, "sha256": sha(path), **({"month": month} if month else {})})
+
+    def receipt(self, **changes):
+        receipt = {"schema": "xb.sitegiant.pulled_files.v1", "pulled_on": self.read_on, "files": self.entries, **changes}
+        (self.dir / "incoming" / "pulled_files.json").write_text(json.dumps(receipt), encoding="utf-8")
+
+    def entry(self, what, month=None):
+        return next(e for e in self.entries if (e["what"], e.get("month")) == (what, month))
+
+    # --- running
+    def command(self, *argv, expect=0, now=None):
+        self.settings_file.write_text(json.dumps(self.raw_settings), encoding="utf-8")
+        (self.dir / "settings.json").write_text(json.dumps(self.settings), encoding="utf-8")
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = weekly.main([*argv, "--config", str(self.settings_file)], now=lambda: now or datetime.fromisoformat(f"{self.read_on}T06:15:00"))
+        self.said = out.getvalue() + err.getvalue()
+        self.assertEqual(code, expect, self.said + self.stop_text())
+        return self.said
+
+    def stop_text(self):
+        path = self.dir / "work" / "last_stop.txt"
+        return path.read_text(encoding="utf-8") if path.exists() else ""
+
+    def stops(self, code, *argv, where=None, **options):
+        """The command ends with that code, and neither the chain nor the Hub's file moved."""
+        before = self.kept()
+        self.command(*(argv or ("run",)), expect=1, **options)
+        self.assertIn(f"({code})", self.said)
+        if where is not None:
+            self.assertIn(where, self.said)
+        self.assertEqual(self.kept(), before)
+
+    def kept(self):
+        return tree(self.dir / "work" / "runs"), self.hub.read_bytes() if self.hub.exists() else None
+
+    def status(self):
+        return json.loads((self.dir / "work" / "last_run_status.json").read_text(encoding="utf-8"))
+
+    def runs(self):
+        return sorted(p.name for p in (self.dir / "work" / "runs").iterdir())
+
+    def record(self, name=None):
+        return json.loads((self.dir / "work" / "runs" / (name or self.runs()[-1]) / "run.json").read_text(encoding="utf-8"))
+
+    def by_hand(self, out="by_hand", read_on="2026-12-07"):
+        """The first run, made by a person as in the runbook. Its result is on the Hub."""
+        self.pull(read_on)
+        payments = [str(self.dir / "incoming" / e["name"]) for e in self.entries if e["what"] != "returns"]
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+            (self.dir / "settings.json").write_text(json.dumps(self.settings), encoding="utf-8")
+            code = mm.main(["--settings", str(self.dir / "settings.json"), "--out", str(self.dir / out), "--first-run", "--month", read_on[:7],
+                            "--autocount-read-on", read_on, "--sales-lines", *map(str, (self.dir / "sales").iterdir()), "--sitegiant-payments", *payments,
+                            "--sitegiant-returns", str(self.dir / "incoming" / "returns.xlsx")])
+        self.assertEqual(code, 0, err.getvalue())
+        shutil.copyfile(self.dir / out / HUB_NAME, self.hub)
+
+    def started(self):
+        self.by_hand(read_on="2026-12-07")
+        self.command("start-from", "--folder", str(self.dir / "by_hand"))
+
+    def hub_data(self, path=None):
+        return json.loads(Path(path or self.hub).read_text(encoding="utf-8"))
+
+    def on_hub(self, order=ORDER, path=None):
+        """[as shown in cents, mark, changed after Confirmed] of an order in the Hub's file."""
+        return next(o[2:5] for m in self.hub_data(path)["months"] for o in m["orders"] if o[0] == order)
+
+
+class ChainTest(WeeklyCase):
+    """Four weeks in a row: Confirmed marks are never lost, and a change is told once."""
+
+    def test_four_weeks(self):
+        self.started()
+        self.assertEqual(self.on_hub(), [10000, "Provisional", 0])
+
+        self.pull("2026-12-14")
+        self.command("run")
+        self.assertEqual(self.on_hub(), [10000, "Provisional", 0])
+        self.assertEqual((self.record()["month"], self.record()["previous"]), ("2026-12", "0001-20261207"))
+
+        self.pull("2026-12-21")
+        self.command("run")
+        self.assertEqual(self.on_hub(), [10000, "Confirmed", 0])
+        self.assertEqual(self.status()["confirmed_changed"], 0)
+
+        self.pull("2026-12-28", returned=[ORDER])  # row 20 of the plan's test matrix
+        self.command("run")
+        self.assertEqual(self.on_hub(), [10000, "Confirmed", -10000])
+        self.assertEqual(self.status()["confirmed_changed"], 1)
+        self.assertEqual([c for c in self.record()["changed_after_confirmed"] if c["new"]], [{
+            "month": "2026-11", "channel": "Shopee", "orders": 1, "orders_confirmed": 10000, "orders_now": 0,
+            "month_confirmed": None, "month_now": None, "new": True}])
+
+        self.pull("2027-01-04")
+        self.command("run")
+        self.assertEqual(self.on_hub(), [10000, "Confirmed", -10000])
+        self.assertEqual(self.status()["confirmed_changed"], 0)
+        self.assertEqual([c["new"] for c in self.record()["changed_after_confirmed"]], [False])
+        self.assertEqual(self.runs(), ["0001-20261207", "0002-20261214", "0003-20261221", "0004-20261228", "0005-20270104"])
+        self.assertEqual([p.name for p in (self.dir / "finance").iterdir() if "net_sales" in p.name], [HUB_NAME])  # no second copy beside it
+
+    def test_another_change_beside_an_old_one_is_new(self):
+        self.shopee_sold("2611FAKE000002", 10900)
+        self.started()
+        self.pull("2026-12-21")
+        self.command("run")
+        self.pull("2026-12-28", returned=[ORDER])
+        self.command("run")
+        self.pull("2027-01-04", returned=["2611FAKE000002"])
+        self.command("run")
+        self.assertEqual((self.status()["confirmed_changed"], self.record()["changed_after_confirmed"][0]["orders"]), (1, 2))
+
+    def test_a_change_that_grows_is_new_again(self):
+        order = "2611FAKE000002"
+        self.shopee_sold(order, 21800, items=[("SKU-A", 1, 10900), ("SKU-B", 1, 10900)])
+        self.started()
+        self.pull("2026-12-21")
+        self.command("run")
+        for number, item, day, now in (("R1", "SKU-A", "2026-12-28", 10000), ("R2", "SKU-B", "2027-01-04", 0)):
+            self.came_back(order, item, number=number, day=day)
+            self.pull(day)
+            self.command("run")
+            self.assertEqual((self.on_hub(order), self.status()["confirmed_changed"]), ([20000, "Confirmed", now - 20000], 1))
+
+    def test_a_missed_week_leaves_no_gap(self):
+        self.started()
+        self.pull("2026-12-21")
+        self.command("run")
+        self.pull("2027-01-11", returned=[ORDER])  # nothing ran on 28 December and 4 January
+        self.command("run")
+        self.assertEqual(self.on_hub(), [10000, "Confirmed", -10000])
+        self.assertEqual((self.record()["month"], [m["month"] for m in self.hub_data()["months"][::2]]),
+                         ("2027-01", ["2026-10", "2026-11", "2026-12", "2027-01"]))
+
+    def test_the_job_never_starts_a_chain_by_itself(self):
+        self.by_hand()
+        self.pull("2026-12-14")
+        self.stops("no_chain")
+
+    def test_a_damaged_last_run_is_not_passed_over(self):
+        self.started()
+        self.pull("2026-12-14")
+        self.command("run")
+        self.pull("2026-12-21")
+        reported = self.dir / "work" / "runs" / "0002-20261214" / "reported.json"
+        good = reported.read_bytes()
+        other = good.replace(b'"confirmed": null', b'"confirmed": 1', 1)
+        self.assertNotEqual(other, good)
+        for damage in (lambda: reported.write_bytes(good[:-20]), lambda: reported.write_bytes(other), reported.unlink, lambda: (reported.parent / "run.json").write_text("{}", encoding="utf-8")):
+            damage()
+            self.stops("last_run_damaged")
+            reported.write_bytes(good)
+
+    def test_the_pc_stops_before_a_run_is_finished(self):
+        """The half result is thrown away, the last good run stays, and the same files can be used again."""
+        self.started()
+        self.pull("2026-12-14")
+        before = self.kept()
+        with mock.patch.object(weekly.RunHistory, "commit", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.command("run")
+        self.assertEqual(self.kept(), before)
+        for left in ("runs/0002-20261214.partial", "raw/0002-20261214.partial", "raw/0002-20261214"):  # what a power cut leaves
+            folder = self.dir / ("work" if left.startswith("runs") else "") / left
+            folder.mkdir()
+            (folder / "reported.json").write_text("half", encoding="utf-8")
+        self.command("run")
+        self.assertEqual(self.runs(), ["0001-20261207", "0002-20261214"])
+        self.assertFalse((self.dir / "raw" / "0002-20261214" / "reported.json").exists())
+
+    def test_a_result_that_lost_a_confirmed_figure_is_refused(self):
+        self.started()
+        self.pull("2026-12-21")
+        self.command("run")
+        self.pull("2026-12-28")
+        real = mm.run_sales
+
+        def forgets(args):
+            facts = real(args)
+            path = Path(args.out) / "reported.json"
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            raw["months"]["2026-11"]["Shopee"]["orders"][ORDER].update(confirmed=None, why="x")
+            path.write_text(json.dumps(raw), encoding="utf-8")
+            return facts
+        with mock.patch.object(mm, "run_sales", forgets):
+            self.stops("confirmed_lost")
+        self.command("run")
+
+    def test_another_run_at_the_same_time_changes_nothing(self):
+        self.started()
+        self.pull("2026-12-14")
+        with weekly.RunLock(self.dir / "work"):
+            self.stops("run_in_progress")
+        self.assertFalse((self.dir / "work" / "last_run_status.json").exists())
+        self.command("run")
+
+
+class StartFromTest(WeeklyCase):
+    def test_a_later_run_by_hand_can_take_over(self):
+        self.started()
+        self.pull("2026-12-14")
+        self.command("run")
+        out, last = self.dir / "second", self.dir / "work" / "runs" / "0002-20261214"
+        shutil.copytree(last, out)
+        self.command("start-from", "--folder", str(out))
+        self.assertEqual((self.runs()[-1], self.record()["started_from_hand"]), ("0003-20261214", True))
+
+    def test_its_two_files_must_belong_together(self):
+        self.started()
+        self.pull("2026-12-21")
+        self.command("run")
+        last = self.dir / "work" / "runs" / self.runs()[-1]
+        shutil.copyfile(last / "reported.json", self.dir / "by_hand" / "reported.json")
+        self.stops("not_a_result", "start-from", "--folder", str(self.dir / "by_hand"))
+
+    def test_the_job_does_not_copy_a_result_made_by_hand(self):
+        self.started()
+        self.hub.write_text(json.dumps({**self.hub_data(), "return_days": 34}), encoding="utf-8")
+        self.stops("already_used")
+        self.assertEqual(self.status()["hub"], "not_tried")
+
+    def test_one_that_lacks_a_confirmed_figure_cannot(self):
+        self.started()
+        self.pull("2026-12-21")
+        self.command("run")
+        self.stops("confirmed_lost", "start-from", "--folder", str(self.dir / "by_hand"))
+
+    def test_a_folder_without_a_result_is_refused(self):
+        self.pull("2026-12-14")
+        self.stops("not_a_result", "start-from", "--folder", str(self.dir / "incoming"))
+
+
+class FileCheckTest(WeeklyCase):
+    """Rows 16 and 17 of the plan's test matrix: a set is used whole or not at all."""
+
+    def setUp(self):
+        super().setUp()
+        self.started()
+        self.pull("2026-12-14")
+
+    def incoming(self, name):
+        return self.dir / "incoming" / name
+
+    def test_a_good_set(self):
+        self.assertIn("(files_ok)", self.command("check-files"))
+        self.assertEqual(list((self.dir / "raw").iterdir()), [])
+
+    def test_no_receipt_or_a_broken_one(self):
+        self.incoming("pulled_files.json").unlink()
+        self.stops("no_files")
+        self.incoming("pulled_files.json").write_text("{", encoding="utf-8")
+        self.stops("receipt_invalid")
+        for change in ({"schema": "x"}, {"files": []}, {"files": [{**self.entries[0], "name": "../x.zip"}]}, {"files": [{**self.entries[0], "on_screen": "9"}]},
+                       {"files": [*self.entries[1:], self.entries[1]]}, {"pulled_on": "today"}, {"more": 1}):
+            self.receipt(**change)
+            self.stops("receipt_invalid")
+
+    def test_half_a_file(self):
+        path = self.incoming("shopee-2026-11.zip")
+        path.write_bytes(path.read_bytes()[:-100])
+        self.stops("file_incomplete", where="Shopee payments 2026-11")
+        self.entry("Shopee payments", "2026-11")["sha256"] = sha(path)  # a receipt written over half a file
+        self.receipt()
+        self.stops("file_unreadable", where="Shopee payments 2026-11")
+
+    def test_a_file_is_missing(self):
+        self.incoming("lazada-2026-10.zip").unlink()
+        self.stops("file_missing", where="Lazada payments 2026-10")
+
+    def test_a_month_or_the_return_list_is_not_in_the_set(self):
+        for left_out in (("Shopee payments", "2026-10"), ("returns", None)):
+            self.receipt(files=[e for e in self.entries if (e["what"], e.get("month")) != left_out])
+            self.stops("set_incomplete", where=" ".join(filter(None, left_out)))
+
+    def test_a_file_too_many(self):
+        extra = self.export("shopee-2026-09", self.headers["Shopee"], self.payments["Shopee"], "incoming")
+        self.put("Shopee payments", "2026-09", extra, 9)
+        self.receipt()
+        self.stops("set_incomplete", where="Shopee payments 2026-09")
+
+    def test_the_months_must_be_the_newest_three(self):
+        self.pull("2026-12-14", months=["2026-09", "2026-10", "2026-11"])
+        self.stops("set_incomplete", where="Shopee payments 2026-12")
+
+    def test_an_older_month_can_be_asked_for(self):
+        self.pull("2026-12-14", months=["2026-10", "2026-11", "2026-12"])
+        self.pull("2027-01-18", months=["2026-10", "2026-11", "2026-12"])
+        self.command("run", "--month", "2026-12")
+        self.assertEqual(self.record()["month"], "2026-12")
+
+    def test_an_empty_report(self):
+        entry = self.entry("Lazada payments", "2026-11")
+        path = self.export("lazada-2026-11", self.headers["Lazada"], [], "incoming")
+        entry.update(name=path.name, sha256=sha(path), on_screen=0)
+        self.receipt()
+        self.stops("empty_report", where="Lazada payments 2026-11")
+
+    def test_two_reports_with_their_months_swapped(self):
+        one, other = self.entry("Shopee payments", "2026-10"), self.entry("Shopee payments", "2026-11")
+        for key in ("name", "sha256", "on_screen"):
+            one[key], other[key] = other[key], one[key]
+        self.receipt()
+        self.stops("wrong_month", where="Shopee payments 2026-10")
+
+    def test_two_reports_with_their_channels_swapped(self):
+        one, other = self.entry("Shopee payments", "2026-11"), self.entry("Lazada payments", "2026-11")
+        for key in ("name", "sha256", "on_screen"):
+            one[key], other[key] = other[key], one[key]
+        self.receipt()
+        self.stops("wrong_report", where="2026-11")
+
+    def test_shopee_and_the_return_list_must_have_the_rows_of_the_screen(self):
+        for what, month in (("Shopee payments", "2026-11"), ("returns", None)):
+            for more in (1, -1):
+                with self.subTest(what=what, more=more):
+                    self.entry(what, month)["on_screen"] += more
+                    self.receipt()
+                    self.stops("rows_differ", where=what)
+                    self.entry(what, month)["on_screen"] -= more
+
+    def test_a_return_with_two_items_is_one_on_the_screen(self):
+        self.pull("2026-12-14", returned=[ORDER])
+        self.returns.append({**self.returns[-1], "iSKU": "SKU-B"})
+        self.returns.append({**self.returns[-1], "iSKU": "SKU-B"})
+        path, entry = self.export("returns", self.headers["returns"], self.returns, "incoming"), self.entry("returns")
+        entry["sha256"] = sha(path)
+        self.receipt()
+        self.command("check-files")
+
+    def test_lazada_shows_more_than_it_exports_but_never_fewer(self):
+        entry = self.entry("Lazada payments", "2026-11")
+        entry["on_screen"] += 28
+        self.receipt()
+        self.command("check-files")
+        entry["on_screen"] -= 29
+        self.receipt()
+        self.stops("rows_differ", where="Lazada payments 2026-11")
+
+    def test_fewer_rows_than_last_time(self):
+        """A Lazada report or a return list that shrinks is not whole, and a return that is not seen lets an order close wrongly."""
+        self.command("run")
+        for what, month, drop in (("Lazada payments", "2026-11", self.payments["Lazada"]), ("returns", None, self.returns)):
+            with self.subTest(what=what):
+                kept = list(drop)
+                if month:
+                    drop.remove(next(r for r in drop if r["Order Date"][:10] == "2026-11-10"))
+                else:
+                    self.pull("2026-12-21", returned=[ORDER])
+                    self.command("run")
+                    self.returns[:] = [r for r in self.returns if r["COID"] != ORDER]
+                self.pull("2026-12-21" if month else "2026-12-28")
+                self.stops("fewer_rows", where=what)
+                self.assertIn("(files_ok)", self.command("check-files", "--fewer-rows-ok"))
+                drop[:] = kept
+
+    def test_the_rows_of_a_month_are_remembered_over_runs_that_did_not_read_it(self):
+        self.command("run")
+        self.pull("2027-01-11")
+        self.command("run")
+        self.payments["Lazada"].remove(next(r for r in self.payments["Lazada"] if r["Order Date"][:10] == "2026-10-10"))
+        self.pull("2027-01-18", months=["2026-10", "2026-11", "2026-12"])
+        self.stops("fewer_rows", "run", "--month", "2026-12", where="Lazada payments 2026-10")
+
+    def test_an_old_export(self):
+        self.read_on = "2026-12-20"
+        self.nightly()
+        self.stops("old_export")
+
+    def test_a_set_older_than_the_last_one(self):
+        """It was never used, but it cannot show what changed since. Its return list could even take a return away again."""
+        older = [(p.name, p.read_bytes()) for p in (self.dir / "incoming").iterdir()]
+        self.pull("2026-12-15")
+        self.command("run")
+        for name, data in older:
+            self.incoming(name).write_bytes(data)
+        self.stops("old_export")
+
+    def test_a_file_of_another_day_than_the_receipt_says(self):
+        self.receipt(pulled_on="2026-12-13")
+        self.stops("old_export", where="Shopee payments 2026-10")
+
+    def test_files_that_were_used_before(self):
+        self.command("run")
+        self.stops("already_used")
+        used = [e for e in self.entries if e["what"] == "Shopee payments" and e["month"] == "2026-10"][0]
+        kept = self.incoming(used["name"]).read_bytes()
+        self.pull("2026-12-14")
+        self.incoming(used["name"]).write_bytes(kept)
+        self.entry("Shopee payments", "2026-10").update(sha256=used["sha256"])
+        self.receipt()
+        self.stops("already_used", where="Shopee payments 2026-10")
+
+    def test_the_files_given_are_left_alone(self):
+        before = tree(self.dir / "incoming")
+        self.command("run")
+        self.assertEqual(tree(self.dir / "incoming"), before)
+        self.assertEqual([p.name for p in (self.dir / "raw").iterdir()], ["0002-20261214"])
+
+    def test_a_refused_set_leaves_no_copy(self):
+        self.entry("Shopee payments", "2026-11")["on_screen"] += 1
+        self.receipt()
+        self.stops("rows_differ")
+        self.assertEqual(list((self.dir / "raw").iterdir()), [])
+
+
+class AutoCountFilesTest(WeeklyCase):
+    def setUp(self):
+        super().setUp()
+        self.started()
+        self.pull("2026-12-14")
+        self.manifest = self.dir / "finance" / "latest_manifest.json"
+
+    def test_older_than_30_hours(self):
+        self.stops("autocount_old", now=datetime(2026, 12, 15, 9, 0))
+
+    def test_older_than_those_of_the_last_run(self):
+        self.command("run")
+        self.pull("2026-12-14")
+        self.read_on = "2026-12-13"
+        self.nightly()
+        self.stops("autocount_old", now=datetime(2026, 12, 14, 7, 0))
+
+    def test_the_night_failed_or_left_no_manifest(self):
+        self.nightly(status="failed")
+        self.stops("autocount_failed")
+        self.manifest.write_text("[]", encoding="utf-8")
+        self.stops("autocount_missing")
+        self.manifest.unlink()
+        self.stops("autocount_missing")
+
+    def test_a_half_synced_or_missing_file(self):
+        path = self.dir / "sales" / "sales_lines_2026-11.csv"
+        path.write_bytes(path.read_bytes()[:-5])
+        self.stops("autocount_incomplete", where="2026-11")
+        path.unlink()
+        self.stops("autocount_missing", where="2026-11")
+
+    def test_a_month_that_the_manifest_does_not_have(self):
+        raw = json.loads(self.manifest.read_text(encoding="utf-8"))
+        del raw["outputs"]["sales"]["sales_lines_2026-09.csv"]
+        self.manifest.write_text(json.dumps(raw), encoding="utf-8")
+        self.stops("autocount_missing", where="2026-09")
+
+
+class MatchTest(WeeklyCase):
+    def setUp(self):
+        super().setUp()
+        self.started()
+
+    def test_the_match_stops(self):
+        """Row 18. The words of the match stay in the private folder: they can hold the end of an order number."""
+        self.came_back(ORDER, "SKU-A", status="BRAND_NEW")
+        self.pull("2026-12-14")
+        self.stops("match_stopped")
+        self.assertIn("unknown return status 'BRAND_NEW'", self.stop_text())
+        self.assertNotIn("BRAND_NEW", self.said + json.dumps(self.status()))
+        self.assertEqual((self.status()["code"], self.status()["exit"]), ("match_stopped", 1))
+
+    def test_an_order_without_a_reason_is_shown_all_the_same(self):
+        """Row 19."""
+        self.shopee_row("2611FAKE000007", 10900)
+        self.invoice("Shopee", "2611FAKE000007", "IV-7", "2026-11-10", [("SKU-A", 1, 10000)])
+        self.pull("2026-12-14")
+        self.command("run")
+        self.assertEqual((self.status()["code"], self.status()["orders_without_reason"]), ("done", 1))
+        self.assertEqual(self.on_hub("2611FAKE000007")[0], 10000)
+
+    def test_what_the_match_said_is_kept_beside_the_result(self):
+        self.pull("2026-12-14")
+        self.command("run")
+        self.assertIn("2026-11 Shopee: Provisional", (self.dir / "work" / "runs" / self.runs()[-1] / "screen.txt").read_text(encoding="utf-8"))
+        self.assertNotIn("Provisional", self.said)
+
+    def february(self, last_seen, **returned):
+        """The run of February reads December to February, so November is as it was when it was last seen."""
+        self.months.append("2027-02")
+        self.every_day()
+        self.pull(last_seen)
+        self.command("run")
+        self.assertEqual(self.status()["run_again"], [])
+        self.pull("2027-02-08", **returned)
+        self.command("run")
+
+    def test_an_older_month_that_was_closed_is_left_alone(self):
+        self.february("2027-01-11")
+        self.assertEqual((self.record()["month"], self.status()["run_again"]), ("2027-02", []))
+
+    def test_an_older_month_that_can_close_now_is_named(self):
+        self.february("2026-12-21")
+        self.assertEqual(self.status()["run_again"], ["2026-11"])
+
+    def test_an_older_month_with_a_new_return_is_named(self):
+        self.february("2027-01-11", returned=[ORDER])
+        self.assertEqual((self.record()["month"], self.status()["run_again"]), ("2027-02", ["2026-11"]))
+        self.assertIn("CHECK: 2026-11 can settle now.", self.said)
+
+    def test_nothing_private_is_said(self):
+        """Row 28, over a good run and every kind of stop."""
+        said = []
+        self.pull("2026-12-14", returned=[ORDER])
+        said.append(self.command("run") + json.dumps(self.status()))
+        self.pull("2026-12-21")
+        self.payments["Shopee"].append({**self.payments["Shopee"][0], "Shopee Payout Amount (SGD)": "1.00"})
+        self.pull("2026-12-21")
+        self.stops("match_stopped")
+        said.append(self.said + json.dumps(self.status()))
+        with mock.patch.object(mm, "run_sales", side_effect=KeyError(ORDER)):
+            self.command("run", expect=3)
+        said.append(self.said + json.dumps(self.status()))
+        for text in said:
+            for private in (ORDER, ORDER[-4:], str(self.dir), self.dir.name, "http", "Fake shop", "100.00", "10000", "109"):
+                self.assertNotIn(private, text)
+
+
+class HubCopyTest(WeeklyCase):
+    """Rows 21 and 22."""
+
+    def setUp(self):
+        super().setUp()
+        self.started()
+        self.first = self.hub.read_bytes()
+        self.pull("2026-12-14")
+
+    def result(self, run="0002-20261214"):
+        return (self.dir / "work" / "runs" / run / HUB_NAME).read_bytes()
+
+    def failing(self, code, **options):
+        """The run is good and kept, but the Hub's file did not change."""
+        self.command("run", expect=1, **options)
+        self.assertIn(f"({code})", self.said)
+        self.assertEqual((self.status()["code"], self.runs()[-1]), (code, "0002-20261214"))
+
+    def test_the_file_is_written_over_in_place(self):
+        node = self.hub.stat().st_ino
+        self.command("run")
+        self.assertEqual((self.hub.read_bytes(), self.hub.stat().st_ino), (self.result(), node))
+
+    def test_undo_gives_back_the_file_before_it(self):
+        self.command("run")
+        self.command("undo-hub-copy")
+        self.assertEqual(self.hub.read_bytes(), self.first)
+        self.assertEqual(self.runs()[-1], "0002-20261214")  # the result itself stays
+        self.command("undo-hub-copy", expect=1)
+        self.assertIn("(nothing_to_undo)", self.said)
+        self.stops("already_used")  # and the job does not put it back by itself
+        self.pull("2026-12-21")
+        self.command("run")
+        self.assertEqual(self.hub.read_bytes(), self.result("0003-20261221"))
+        self.command("undo-hub-copy")
+        self.assertEqual(self.hub.read_bytes(), self.first)
+
+    def test_undo_does_not_write_over_a_file_of_somebody_else(self):
+        self.command("run")
+        self.hub.write_bytes(self.first)
+        self.stops("hub_changed_since", "undo-hub-copy")
+
+    def test_nothing_to_undo(self):
+        self.command("undo-hub-copy", expect=1)
+        self.assertIn("(nothing_to_undo)", self.said)
+
+    def test_missing(self):
+        self.hub.unlink()
+        self.failing("hub_missing")
+        self.assertFalse(self.hub.exists())  # a wrong path or a drive that is not there: never make a new file
+
+    def test_locked(self):
+        with mock.patch.object(weekly, "_open_in_place", side_effect=PermissionError):
+            self.failing("hub_copy_failed")
+        self.assertTrue(self.sleep.called)
+        self.assertEqual(self.hub.read_bytes(), self.first)
+        self.command("run")  # next morning, with the same files
+        self.assertIn("(hub_caught_up)", self.said)
+        self.assertEqual(self.hub.read_bytes(), self.result())
+        self.command("undo-hub-copy")
+        self.assertEqual(self.hub.read_bytes(), self.first)
+
+    def test_it_reads_back_something_else(self):
+        real, calls = weekly._write_in_place, []
+
+        def half(path, data):
+            calls.append(len(data))
+            real(path, data[:100] if len(calls) == 1 else data)
+        with mock.patch.object(weekly, "_write_in_place", half):
+            self.failing("hub_copy_failed")
+        self.assertEqual((self.hub.read_bytes(), len(calls)), (self.first, 2))
+
+    def test_the_pc_stops_in_the_middle_of_the_copy(self):
+        real = weekly._write_in_place
+
+        def dies(path, data):
+            real(path, data[:100])
+            raise KeyboardInterrupt
+        with mock.patch.object(weekly, "_write_in_place", dies), self.assertRaises(KeyboardInterrupt):
+            self.command("run")
+        self.assertEqual(len(self.hub.read_bytes()), 100)
+        self.command("run")
+        self.assertIn("(hub_caught_up)", self.said)
+        self.assertEqual(self.hub.read_bytes(), self.result())
+        self.command("undo-hub-copy")
+        self.assertEqual(self.hub.read_bytes(), self.first)
+
+    def test_the_pc_stops_between_the_result_and_the_copy(self):
+        with mock.patch.object(weekly.HubCopy, "copy", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.command("run")
+        self.pull("2026-12-21")
+        self.receipt(files=[])
+        self.command("run", expect=1)  # a set that is no good does not hold up the result that waits
+        self.assertEqual((self.hub.read_bytes(), self.status()["hub"]), (self.result(), "copied"))
+
+    def test_the_pc_stops_before_the_next_copy(self):
+        self.command("run")
+        self.pull("2026-12-21")
+        with mock.patch.object(weekly.HubCopy, "copy", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.command("run")
+        self.command("run")
+        self.assertIn("(hub_caught_up)", self.said)
+        self.assertEqual(self.hub.read_bytes(), self.result("0003-20261221"))
+
+    def test_a_confirmed_figure_on_the_hub_is_never_dropped(self):
+        """Somebody put a newer result there by hand, which the job's own chain does not know."""
+        data = json.loads(self.first)
+        november = next(m for m in data["months"] if (m["month"], m["platform"]) == ("2026-11", "Shopee"))
+        for order in november["orders"]:
+            if order[0] == ORDER:
+                order[3:] = ["Confirmed", 0, ""]
+                november["open"] -= 1
+        self.hub.write_text(json.dumps(data), encoding="utf-8")
+        there = self.hub.read_bytes()
+        self.failing("hub_has_more")
+        self.assertEqual(self.hub.read_bytes(), there)
+
+    def test_a_newer_file_on_the_hub_stays(self):
+        data = json.loads(self.first)
+        data["autocount_read_on"] = "2026-12-15"
+        self.hub.write_text(json.dumps(data), encoding="utf-8")
+        self.failing("hub_has_more")
+
+    def test_another_file_at_that_place(self):
+        for text in ("{}", "{", '{"schema": "xb.marketplace.net_sales", "version": 2}'):
+            self.hub.write_text(text, encoding="utf-8")
+            with self.subTest(text=text):
+                self.command("run", expect=1)
+                self.assertEqual((self.status()["hub"], self.hub.read_text(encoding="utf-8")), ("hub_unreadable", text))
+
+    def test_a_trial_changes_nothing(self):
+        before = self.kept()
+        self.command("run", "--no-hub")
+        self.assertIn("(tried)", self.said)
+        self.assertEqual(self.kept(), before)
+        self.assertFalse((self.dir / "work" / "last_run_status.json").exists())
+        trial = next((self.dir / "work" / "trials").iterdir())
+        self.command("run")  # the same files are not used up
+        self.assertEqual((trial / HUB_NAME).read_bytes(), self.result())
+
+
+class ShopeeFilesTest(WeeklyCase):
+    """Rows 29 to 32: finance's files are an extra, and never needed."""
+
+    CHECK = ("shopee_checked_from", "shopee_checked_to")
+
+    def setUp(self):
+        super().setUp()
+        self.started()
+        self.released(ORDER, 10900)
+        self.drive = self.dir / "shopee_drive"
+
+    def finance(self, last="2026-12-19", first="2026-10-01"):
+        """Finance saves a new pair, with the names Shopee gives them."""
+        days = (first, last)
+        names = [f"Income.released.sg.{first.replace('-', '')}_{last.replace('-', '')}.xlsx",
+                 f"my_balance_transaction_report.shopee.{first.replace('-', '')}_{last.replace('-', '')}.xlsx"]
+        self.income_file(f"shopee_drive/{names[0]}", period=days)
+        self.balance_file(f"shopee_drive/{names[1]}", period=days)
+        return [self.drive / name for name in names]
+
+    def checked(self):
+        return [self.hub_data()[key] for key in self.CHECK]
+
+    def test_a_new_pair_is_used_once_and_the_day_moves(self):
+        self.pull("2026-12-14")
+        self.command("run")
+        self.assertEqual((self.checked(), self.status()["shopee_checked_to"], self.status()["shopee_note"]), ([None, None], None, "no_new_file"))
+        self.finance()
+        self.pull("2026-12-21")
+        self.command("run")
+        self.assertEqual((self.checked(), self.status()["shopee_checked_to"], self.status()["shopee_note"]), (["2026-10-01", "2026-12-18"], "2026-12-18", "used"))
+        self.pull("2026-12-28")
+        self.command("run")
+        self.assertEqual((self.checked()[1], self.status()["shopee_note"]), ("2026-12-18", "no_new_file"))
+        self.assertEqual(self.record()["shopee_used"], sorted(sha(p) for p in self.drive.iterdir()))
+        self.adjusted(ORDER, -10900, day="2026-12-22")
+        self.finance("2026-12-31", "2026-12-19")
+        self.pull("2027-01-04")
+        self.command("run")
+        self.assertEqual((self.checked()[1], self.on_hub()), ("2026-12-30", [10000, "Confirmed", -10000]))
+        self.assertEqual(self.record()["shopee_used"], sorted(sha(p) for p in self.drive.iterdir()))
+
+    def test_no_folder(self):
+        self.pull("2026-12-14")
+        for hour, drop in ((7, lambda: self.drive.rmdir()), (8, lambda: self.raw_settings.update(shopee_folder=None))):
+            drop()
+            self.command("run", "--no-hub", now=datetime(2026, 12, 14, hour))
+            self.assertIn("no_folder", self.said)
+
+    def test_half_a_pair_waits_for_the_other_half(self):
+        pair = self.finance()
+        late = pair[1].read_bytes()
+        pair[1].unlink()
+        self.pull("2026-12-14")
+        self.command("run")
+        self.assertEqual((self.checked(), self.status()["shopee_note"]), ([None, None], "check_not_done"))
+        pair[1].write_bytes(late)
+        self.pull("2026-12-21")
+        self.command("run")
+        self.assertEqual((self.checked()[1], self.status()["shopee_note"]), ("2026-12-18", "used"))
+
+    def test_a_file_that_cannot_be_read_is_left_out(self):
+        self.pull("2026-12-14")
+        self.command("run", "--no-hub")
+        without = next((self.dir / "work" / "trials").iterdir())
+        figures = tree(without)
+        for damage in ("half", "sheet", "not a workbook"):
+            with self.subTest(damage=damage):
+                for old in self.drive.iterdir():
+                    old.unlink()
+                income, balance = self.finance()
+                balance.unlink()
+                if damage == "half":
+                    income.write_bytes(income.read_bytes()[:-200])
+                elif damage == "sheet":
+                    self.income_workbook(income, period=("2026-10-01", "2026-12-19"), sheets=("New sheet",))
+                else:
+                    income.write_text("synchronising", encoding="utf-8")
+                shutil.rmtree(self.dir / "work" / "trials")
+                self.command("run", "--no-hub")
+                self.assertIn("file_not_readable", self.said)
+                self.assertEqual(tree(next((self.dir / "work" / "trials").iterdir())), figures)
+
+    def test_a_broken_file_does_not_hold_up_a_good_pair(self):
+        self.finance()
+        (self.drive / "Income.released.sg.20260901_20260930.xlsx").write_text("x", encoding="utf-8")
+        self.pull("2026-12-21")
+        self.command("run")
+        self.assertEqual((self.checked()[1], self.status()["shopee_note"]), ("2026-12-18", "file_not_readable"))
+
+    def test_other_files_are_ignored_and_the_folder_stays_as_it_was(self):
+        self.finance()
+        for name in ("Notes for Income.released.txt", "Order.completed.20261101_20261130.xlsx", "~$Income.released.sg.20261101_20261130.xlsx"):
+            (self.drive / name).write_text("made up", encoding="utf-8")
+        before = tree(self.drive)
+        self.pull("2026-12-21")
+        self.command("run")
+        self.assertEqual((tree(self.drive), self.status()["shopee_note"]), (before, "used"))
+
+
+class SettingsTest(WeeklyCase):
+    def test_good(self):
+        self.assertIn("(settings_ok)", self.command("check-settings"))
+
+    def test_every_wrong_value_is_named(self):
+        good = dict(self.raw_settings)
+        for key, value in (("schema", "x"), ("route", "script"), ("work_folder", "work"), ("raw_folder", str(REPO / "raw")), ("work_folder", str(REPO)),
+                           ("hub_file", str(self.dir / "finance" / "other.json")), ("incoming_folder", "REPLACE_WITH_THE_FOLDER"), ("max_files_age_days", 0),
+                           ("max_autocount_age_hours", True), ("raw_folder", str(self.dir / "work" / "raw")), ("shopee_folder", ""), ("unknown", 1)):
+            with self.subTest(key=key, value=value):
+                self.raw_settings = {**good, key: value}
+                self.command("check-settings", expect=2)
+                self.assertIn(f"(settings_invalid): {key}", self.said)
+
+    def test_the_settings_of_the_match(self):
+        del self.settings["return_days"]
+        self.command("check-settings", expect=2)
+        self.assertIn("(settings_invalid): match_settings", self.said)
+
+    def test_a_key_is_missing(self):
+        del self.raw_settings["hub_file"]
+        self.command("run", expect=2)
+        self.assertIn("(settings_invalid): hub_file", self.said)
+
+    def test_the_example_has_every_key_and_no_real_value(self):
+        example = json.loads((REPO / "config" / "marketplace_weekly.example.json").read_text(encoding="utf-8"))
+        self.assertEqual(set(example) - {"notes"}, set(self.raw_settings))
+        self.raw_settings = example
+        self.command("check-settings", expect=2)
+
+
+class StatusTest(unittest.TestCase):
+    def test_every_code_has_a_plain_sentence_and_every_code_used_is_known(self):
+        import re
+        source = (REPO / "scripts" / "marketplace_weekly.py").read_text(encoding="utf-8")
+        used = set(re.findall(r'(?:JobError|_said)\("([a-z_]+)"', source))
+        self.assertLessEqual(used, set(weekly.CODES))
+        for code, (number, sentence) in weekly.CODES.items():
+            self.assertTrue(number in (0, 1, 2, 3) and sentence.endswith("."), code)
+
+
+if __name__ == "__main__":
+    unittest.main()

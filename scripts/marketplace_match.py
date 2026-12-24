@@ -978,8 +978,24 @@ def run(args):
     return 1 if report.unexplained else 0
 
 
+@dataclass(frozen=True)
+class SalesFacts:
+    """What a monthly run found, as data for a job that must act on it (marketplace_weekly.py). A person reads the screen."""
+
+    without_reason: int  # orders that differ from AutoCount and that no rule explains
+    changed_after_confirmed: list  # one entry per month and channel; see MonthlySales.confirmed_changes
+    run_again: list  # earlier months, as text, that this run did not read and that a new run can settle
+    same_files: list  # names of files that an earlier run read too
+    shopee_check_done: bool  # Shopee's own files of this run were usable for the check
+    shopee_checked: tuple  # (first day, last day) checked so far, over all runs; None and None when it never was
+
+    @property
+    def exit_code(self):
+        return 1 if self.without_reason else 0
+
+
 def run_sales(args):
-    """Monthly net sales from SiteGiant against AutoCount."""
+    """Monthly net sales from SiteGiant against AutoCount. Returns SalesFacts."""
     settings = load_settings(_read_json(args.settings))
     out = _private_folder(args.out)
     read_on = _parse(date.fromisoformat, args.autocount_read_on, "--autocount-read-on", "the day")
@@ -1010,7 +1026,9 @@ def run_sales(args):
     files[marketplace_sales.REPORTED_FILE] = sales.to_report(checksums.values()).dump().encode("utf-8")
     _write(out, files)
     _print_sales(sales, data.newest_returns, read_on, again)
-    return 1 if sales.failing else 0
+    return SalesFacts(
+        len(sales.failing), sales.confirmed_changes(), [str(month) for month in sales.months_to_run_again()], again,
+        bool(args.shopee_files) and not shopee_files.reasons, (shopee_files.first, shopee_files.last))
 
 
 def _print_sales(sales, newest_returns, read_on, again):
@@ -1134,7 +1152,8 @@ def _print(report):
         print(f"No reason found: {r.platform} ..{r.number[-4:]} ({Report._invoice(r)})")
 
 
-def main(argv=None):
+def read_arguments(argv=None):
+    """The command line, checked. `month` is given for the monthly net sales, and only then."""
     parser = argparse.ArgumentParser(
         description="Match marketplace statements, or SiteGiant's monthly exports, with AutoCount (offline, read only).")
     parser.add_argument("--settings", required=True, help="private settings file; see config/marketplace_match.example.json")
@@ -1167,8 +1186,13 @@ def main(argv=None):
             parser.error("give the last run's folder with --previous, or --first-run when there is none")
     elif not args.statements_to:
         parser.error("the following arguments are required: --statements-to")
+    return args
+
+
+def main(argv=None):
+    args = read_arguments(argv)
     try:
-        return run_sales(args) if from_sitegiant else run(args)
+        return run_sales(args).exit_code if args.month else run(args)
     except (MatchError, ms.StatementError) as error:
         print(f"Stopped, nothing written: {error}", file=sys.stderr)
         return 2

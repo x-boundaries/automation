@@ -1,0 +1,984 @@
+"""Weekly marketplace net sales, part 1: everything after SiteGiant's files are there (#520 row 89).
+
+One command takes a complete set of files from SiteGiant, last night's AutoCount files and any new file that finance
+saved from Shopee, runs the match for the newest three months (marketplace_match.py) and puts the result where the
+Performance Hub reads it. How the files arrived is one setting, `route`. Only `folder` is built: somebody puts the set
+into a folder. There is no browser, no sign-in, no email and no schedule here.
+
+    python scripts/marketplace_weekly.py check-settings --config FILE
+    python scripts/marketplace_weekly.py check-files    --config FILE [--files FOLDER] [--month YYYY-MM]
+    python scripts/marketplace_weekly.py run            --config FILE [--files FOLDER] [--month YYYY-MM] [--no-hub]
+    python scripts/marketplace_weekly.py start-from     --config FILE --folder RESULT_OF_A_RUN_BY_HAND
+    python scripts/marketplace_weekly.py undo-hub-copy  --config FILE
+
+What always holds:
+
+- A set of files is used whole or not at all, and once.
+- Each run goes on from the last good run, which carries the Confirmed marks. A run counts only once its folder has its
+  final name. A result that lacks a Confirmed figure of the last run, or of the Hub's file, is refused.
+- The Hub's file changes only after that. It is written over in place and read back, and the file before it is kept.
+  A copy that was cut short is put right by the next command.
+- The screen and the status file have codes, months and counts only. What the match said, which can hold the end of an
+  order number, stays in the private work folder.
+
+Exit codes: 0 done; 1 not done, the reason is on the screen; 2 the settings are not right; 3 a fault in this program.
+Standard library only. Docs: docs/marketplace_returns.md, "The weekly job".
+"""
+
+import argparse
+import contextlib
+import hashlib
+import io
+import json
+import os
+import re
+import shutil
+import sys
+import time
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+
+import marketplace_match
+import marketplace_sales
+import marketplace_statements as ms
+
+REPO = Path(__file__).resolve().parent.parent
+SGT = timezone(timedelta(hours=8))
+SETTINGS_SCHEMA = "xb.marketplace_weekly.settings.v1"
+RECEIPT_SCHEMA = "xb.sitegiant.pulled_files.v1"
+RUN_SCHEMA = "xb.marketplace_weekly.run.v1"
+STATUS_SCHEMA = "xb.marketplace_weekly.status.v1"
+HUB_COPY_SCHEMA = "xb.marketplace_weekly.hub_copy.v1"
+RECEIPT_FILE, RUN_FILE, SCREEN_FILE = "pulled_files.json", "run.json", "screen.txt"
+STATUS_FILE, STOP_FILE, HUB_COPY_FILE = "last_run_status.json", "last_stop.txt", "hub_copy.json"
+MANIFEST_FILE = "latest_manifest.json"
+REPORTED_FILE, NET_SALES_FILE = marketplace_sales.REPORTED_FILE, marketplace_sales.NET_SALES_FILE
+
+ROUTES = ("folder",)  # `script` comes with the SiteGiant pull (#520 row 91)
+SHOPEE_PAYMENTS, LAZADA_PAYMENTS, RETURNS = "Shopee payments", "Lazada payments", "returns"
+PAYMENTS = {SHOPEE_PAYMENTS: "Shopee Order No", LAZADA_PAYMENTS: "Lazada Order No"}  # and the column only that report has
+RETURN_NUMBER = "Return SN"
+MONTHS = marketplace_sales.EARLIER_MONTHS + 1
+MONTH_STARTS_AFTER = timedelta(days=5)  # in the first days of a month its own report is almost empty
+FUTURE = timedelta(minutes=10)
+PARTIAL = ".partial"
+
+CODES = {
+    "done": (0, "The new result is kept, and the Hub's file is written over with it."),
+    "hub_caught_up": (0, "These files were used already. The Hub still lacked their result and has it now."),
+    "tried": (0, "A trial: the result is in the trials folder. The Hub's file and the next run are not touched."),
+    "files_ok": (0, "The files are complete and can be used."),
+    "settings_ok": (0, "The settings are complete."),
+    "started": (0, "The next run goes on from this result."),
+    "undone": (0, "The Hub's file is again the one from before the last copy. The result itself is kept."),
+    "settings_invalid": (2, "The settings file is not right. The name of the key is given."),
+    "internal_error": (3, "A fault in this program. Nothing was finished."),
+    "run_in_progress": (1, "Another run is busy. This one changed nothing."),
+    "work_folder_error": (1, "A file in the work folder or the raw folder cannot be read or written."),
+    "no_chain": (1, "There is no earlier run to go on from. A person gives the first one with start-from."),
+    "last_run_damaged": (1, "The last good run cannot be read. Put its folder back from the backup; do not start again without it."),
+    "confirmed_lost": (1, "The new result lacks a figure that was Confirmed before, so it is not used."),
+    "not_a_result": (1, "That folder does not hold the result of a monthly run."),
+    "no_files": (1, "There is no set of files in the folder."),
+    "receipt_invalid": (1, "The list of the files is not right."),
+    "set_incomplete": (1, "The set must have Shopee's and Lazada's report of the three months and the return list, each once."),
+    "file_missing": (1, "A file on the list is not in the folder."),
+    "file_incomplete": (1, "A file is not the one on the list. It may be half downloaded."),
+    "file_unreadable": (1, "A file cannot be read."),
+    "wrong_report": (1, "A file holds another report than the list says."),
+    "empty_report": (1, "A report is empty."),
+    "wrong_month": (1, "A report has orders of another month than the list says."),
+    "rows_differ": (1, "A file does not have the number of rows that SiteGiant showed."),
+    "fewer_rows": (1, "A file has fewer rows than last time, so it is not whole."),
+    "old_export": (1, "A file was not exported on the day the list says, or too long ago, or before the files of the last run."),
+    "already_used": (1, "A file was used by an earlier run. Export again, or later changes are missed."),
+    "autocount_missing": (1, "A nightly file of AutoCount is not there."),
+    "autocount_failed": (1, "The last nightly run of AutoCount's files failed."),
+    "autocount_old": (1, "AutoCount's files are too old, or older than those of the last run."),
+    "autocount_incomplete": (1, "A nightly file of AutoCount is not the one in its manifest. It may still be synchronising."),
+    "match_stopped": (1, "The match stopped. Its own words are in last_stop.txt in the work folder."),
+    "hub_missing": (1, "The Hub's file is not there, so the drive or the path is not right."),
+    "hub_unreadable": (1, "The file at the Hub's place cannot be read as marketplace net sales."),
+    "hub_has_more": (1, "The Hub's file is newer, or has a Confirmed figure that this result lacks. It was left as it is."),
+    "hub_copy_failed": (1, "The Hub's file could not be written over. The one from before is there."),
+    "hub_restore_failed": (1, "The Hub's file could not be written over, and not put back either. The next command tries again."),
+    "nothing_to_undo": (1, "There is no copy to undo."),
+    "hub_changed_since": (1, "Somebody changed the Hub's file after the last copy, so it was left as it is."),
+}
+
+
+class JobError(Exception):
+    """The run ends here. `where` is safe to show: a report, a month or a settings key. `detail` is private."""
+
+    def __init__(self, code, where="", detail=""):
+        super().__init__(code)
+        self.code, self.where, self.detail = code, where, detail
+
+
+# ---------------------------------------------------------------------------------------------
+# Files
+
+
+def _sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def _json(data):
+    """The object in it, or None."""
+    try:
+        raw = json.loads(data.decode("utf-8-sig"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    return raw if isinstance(raw, dict) else None
+
+
+def _patiently(action):
+    """Another program (a backup, a virus scan) can hold a new file or folder for a moment."""
+    for wait in (0.2, 1, 3, None):
+        try:
+            return action()
+        except PermissionError:
+            if wait is None:
+                raise
+            time.sleep(wait)
+
+
+def _write_whole(path, data):
+    """Write a file of our own beside its place and move it there, so that nobody ever reads half of it."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    new = path.with_name(path.name + ".new")
+    with open(new, "wb") as handle:
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+    _patiently(lambda: os.replace(new, path))
+
+
+def _write_json(path, raw):
+    _write_whole(path, (json.dumps(raw, indent=1, sort_keys=True) + "\n").encode("utf-8"))
+
+
+def _open_in_place(path):
+    return open(path, "r+b")
+
+
+def _write_in_place(path, data):
+    """Write over a file in the shared drive. Never a rename: the drive would keep the old file as a second one."""
+    with _patiently(lambda: _open_in_place(path)) as handle:
+        handle.write(data)
+        handle.truncate()
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+class RunLock:
+    """One run at a time. The system drops the lock when the program ends, however it ends."""
+
+    def __init__(self, work_folder):
+        self._path, self._handle = Path(work_folder) / "run.lock", None
+
+    def __enter__(self):
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        self._handle = open(self._path, "a+b")
+        try:
+            self._handle.seek(0)
+            _lock(self._handle.fileno())
+        except OSError:
+            self._handle.close()
+            raise JobError("run_in_progress") from None
+        return self
+
+    def __exit__(self, *_):
+        self._handle.close()
+
+
+if os.name == "nt":
+    import msvcrt
+
+    def _lock(handle):
+        msvcrt.locking(handle, msvcrt.LK_NBLCK, 1)
+else:
+    import fcntl
+
+    def _lock(handle):
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+# ---------------------------------------------------------------------------------------------
+# Settings
+
+
+@dataclass(frozen=True)
+class Settings:
+    incoming_folder: Path
+    match_settings: Path
+    autocount_finance_folder: Path
+    autocount_sales_folder: Path
+    shopee_folder: Path  # or None: finance's files are an extra
+    hub_file: Path
+    work_folder: Path  # results and state, in the backup
+    raw_folder: Path  # copies of the files that were read, not in the backup
+    max_autocount_age_hours: int
+    max_files_age_days: int
+    first_day: date  # from when AutoCount holds full orders; from the settings of the match
+
+    PATHS = ("incoming_folder", "match_settings", "autocount_finance_folder", "autocount_sales_folder", "shopee_folder",
+             "hub_file", "work_folder", "raw_folder")
+    NUMBERS = {"max_autocount_age_hours": 72, "max_files_age_days": 14}  # and the most that makes sense
+    PRIVATE = ("incoming_folder", "work_folder", "raw_folder")
+
+    @classmethod
+    def load(cls, path):
+        try:
+            raw = _json(Path(path).read_bytes())
+        except OSError:
+            raw = None
+        if raw is None:
+            raise JobError("settings_invalid", "the file cannot be read")
+        keys = {"schema", "route", *cls.PATHS, *cls.NUMBERS}
+        for key in sorted(keys ^ (set(raw) - {"notes"})):
+            raise JobError("settings_invalid", key)
+        cls._require(raw["schema"] == SETTINGS_SCHEMA, "schema")
+        cls._require(raw["route"] in ROUTES, "route")
+        values = {}
+        for key in cls.PATHS:
+            text = raw[key]
+            if key == "shopee_folder" and text is None:
+                values[key] = None
+                continue
+            cls._require(isinstance(text, str) and os.path.isabs(text) and "REPLACE" not in text and ".." not in Path(text).parts, key)
+            values[key] = Path(text)
+        for key, most in cls.NUMBERS.items():
+            cls._require(type(raw[key]) is int and 1 <= raw[key] <= most, key)
+            values[key] = raw[key]
+        for key in cls.PRIVATE:  # real orders: never inside a clone that could be published
+            folder = values[key].resolve()
+            cls._require(not any((place / ".git").exists() for place in (folder, *folder.parents)), key)
+        cls._require(values["hub_file"].name == NET_SALES_FILE, "hub_file")
+        work, raw_folder = values["work_folder"].resolve(), values["raw_folder"].resolve()
+        cls._require(work != raw_folder and work not in raw_folder.parents, "raw_folder")
+        try:
+            first_day = marketplace_match.load_settings(_json(values["match_settings"].read_bytes())).created_from
+        except (OSError, marketplace_match.MatchError):
+            raise JobError("settings_invalid", "match_settings") from None
+        return cls(**values, first_day=first_day)
+
+    @staticmethod
+    def _require(good, key):
+        if not good:
+            raise JobError("settings_invalid", key)
+
+
+# ---------------------------------------------------------------------------------------------
+# What a run reads
+
+
+class AutoCountFiles:
+    """The nightly sales files that Google Drive brings, checked against the manifest of the same night."""
+
+    def __init__(self, settings, now):
+        self._finance, self._sales = settings.autocount_finance_folder, settings.autocount_sales_folder
+        self._now, self._max_age = now, timedelta(hours=settings.max_autocount_age_hours)
+        self._names, self.read_on = self._manifest()
+
+    def _manifest(self):
+        try:
+            raw = _json((self._finance / MANIFEST_FILE).read_bytes())
+            read_at = datetime.fromisoformat(raw["as_of_local"])
+            names = raw["outputs"]["sales"]
+            if read_at.tzinfo is not None or not isinstance(names, dict):
+                raise ValueError
+        except (OSError, KeyError, TypeError, ValueError):
+            raise JobError("autocount_missing", "the manifest") from None
+        if raw.get("status") != "success":
+            raise JobError("autocount_failed")
+        if not -FUTURE <= self._now - read_at <= self._max_age:
+            raise JobError("autocount_old")
+        return names, read_at.date()
+
+    @property
+    def newest_month(self):
+        """The newest month worth reporting."""
+        return marketplace_sales.Month.of(self.read_on - MONTH_STARTS_AFTER)
+
+    def copy_to(self, folder, first_day, not_before):
+        """Copies of every month from `first_day` on. Each copy must be the file the manifest names.
+
+        `not_before` is the day AutoCount was read for the last run: the job never goes back.
+        """
+        if self.read_on < not_before:
+            raise JobError("autocount_old")
+        folder.mkdir(parents=True)
+        month, paths = marketplace_sales.Month.of(self.read_on), []
+        while month.last >= first_day:
+            name = f"sales_lines_{month}.csv"
+            if name not in self._names:
+                raise JobError("autocount_missing", str(month))
+            try:
+                data = (self._sales / name).read_bytes()
+            except OSError:
+                raise JobError("autocount_missing", str(month)) from None
+            if _sha(data) != self._names[name]:
+                raise JobError("autocount_incomplete", str(month))
+            (folder / name).write_bytes(data)
+            paths.append(folder / name)
+            month = month.before
+        return paths
+
+
+@dataclass(frozen=True)
+class PulledFile:
+    what: str
+    month: marketplace_sales.Month  # None for the return list
+    name: str
+    on_screen: int  # how many rows SiteGiant showed; for the return list how many returns
+    checksum: str
+
+    @property
+    def label(self):
+        return f"{self.what} {self.month}" if self.month else self.what
+
+
+class PulledFiles:
+    """One set of files from SiteGiant with its receipt: what each file is, as whoever pulled it saw it on the screen.
+
+    The set is complete once the receipt is there. Nothing here knows how the files came.
+    """
+
+    _FILE = {"what", "name", "on_screen", "sha256"}
+
+    def __init__(self, folder):
+        self._folder = Path(folder)
+        try:
+            data = (self._folder / RECEIPT_FILE).read_bytes()
+        except OSError:
+            raise JobError("no_files") from None
+        try:
+            self.pulled_on, self.files = self._read(_json(data))
+        except (AttributeError, KeyError, TypeError, ValueError, ms.StatementError):
+            raise JobError("receipt_invalid") from None
+
+    def _read(self, raw):
+        if set(raw) != {"schema", "pulled_on", "files"} or raw["schema"] != RECEIPT_SCHEMA or not raw["files"]:
+            raise ValueError
+        files = []
+        for entry in raw["files"]:
+            month = entry.get("month")
+            if set(entry) - {"month"} != self._FILE or entry["what"] not in (*PAYMENTS, RETURNS) or (month is None) != (entry["what"] == RETURNS):
+                raise ValueError
+            if not re.fullmatch(r"[^\\/:*?\"<>|.][^\\/:*?\"<>|]*\.(xlsx|zip)", entry["name"]) or not re.fullmatch("[0-9a-f]{64}", entry["sha256"]):
+                raise ValueError
+            if type(entry["on_screen"]) is not int or entry["on_screen"] < 0:
+                raise ValueError
+            files.append(PulledFile(entry["what"], month and marketplace_sales.Month.parse(month), entry["name"], entry["on_screen"], entry["sha256"]))
+        if len({f.name for f in files}) != len(files) or len({(f.what, f.month) for f in files}) != len(files):
+            raise ValueError
+        return date.fromisoformat(raw["pulled_on"]), files
+
+    def copy_to(self, folder):
+        """The set as it is now, in a folder of the job. What is checked there is what the match reads."""
+        folder.mkdir(parents=True)
+        for name in (RECEIPT_FILE, *(f.name for f in self.files)):
+            with contextlib.suppress(FileNotFoundError):  # check() names it
+                shutil.copyfile(self._folder / name, folder / name)
+        return PulledFiles(folder)
+
+    def paths(self, *kinds):
+        return [str(self._folder / f.name) for f in self.files if f.what in kinds]
+
+    def check(self, month, today, max_age_days, last, fewer_ok=False):
+        """Raise JobError unless the whole set can be used after the good run `last`. Returns {label: rows} for the next run."""
+        self._check_complete(month)
+        for f in self.files:
+            self._check_checksum(f)
+        known = [f for f in self.files if f.checksum in last.reported.files]
+        if known:
+            raise JobError("already_used", "" if len(known) == len(self.files) else known[0].label)
+        if not 0 <= (today - self.pulled_on).days <= max_age_days or str(self.pulled_on) < (last.record["pulled_on"] or ""):
+            raise JobError("old_export")
+        return {f.label: self._check_content(f, 0 if fewer_ok else last.record["rows"].get(f.label, 0)) for f in self.files}
+
+    def _check_complete(self, month):
+        wanted = [(RETURNS, None)]
+        for _ in range(MONTHS):
+            wanted += [(what, month) for what in PAYMENTS]
+            month = month.before
+        there = {(f.what, f.month): f.label for f in self.files}
+        for what, month in wanted:
+            if (what, month) not in there:
+                raise JobError("set_incomplete", f"{what} {month}" if month else what)
+        for key, label in there.items():
+            if key not in wanted:
+                raise JobError("set_incomplete", f"{label} is not needed")
+
+    def _check_checksum(self, f):
+        try:
+            data = (self._folder / f.name).read_bytes()
+        except OSError:
+            raise JobError("file_missing", f.label) from None
+        if _sha(data) != f.checksum:
+            raise JobError("file_incomplete", f.label)
+
+    def _check_content(self, f, at_least):
+        try:
+            rows, days, exported = self._content(f)
+        except ms.StatementError as error:
+            raise JobError("file_unreadable", f.label, str(error)) from None
+        if not rows:
+            raise JobError("empty_report", f.label)
+        if exported != {self.pulled_on}:
+            raise JobError("old_export", f.label)
+        if any(marketplace_sales.Month.of(day) != f.month for day in days):
+            raise JobError("wrong_month", f.label)
+        # Lazada's screen counts cancelled orders too, which its export leaves out. So there the last run is the measure.
+        if rows > f.on_screen or rows < f.on_screen and f.what != LAZADA_PAYMENTS:
+            raise JobError("rows_differ", f.label)
+        if f.what != SHOPEE_PAYMENTS and rows < at_least:
+            raise JobError("fewer_rows", f.label)
+        return rows
+
+    def _content(self, f):
+        """(rows as the screen counts them, the order dates, the days of the export) of one file."""
+        rows, days, exported = [], set(), set()
+        for name, book, lines in ms.export_tables(self._folder / f.name):
+            exported.add(ms.export_day(book, name))
+            header = None
+            for n, cells in enumerate(lines, 1):
+                if header is None:
+                    header = {text.strip(): i for i, text in cells.items()}
+                    needed = [RETURN_NUMBER, "Channel", "COID"] if f.what == RETURNS else [PAYMENTS[f.what], "Order Date"]
+                    if any(column not in header for column in needed):
+                        raise JobError("wrong_report", f.label)
+                elif any(text.strip() for text in cells.values()):
+                    found = tuple(cells.get(header[column], "").strip() for column in needed)
+                    rows.append(found if f.what == RETURNS else n)
+                    if f.what != RETURNS:
+                        days.add(ms.to_day(found[1], f"{name} row {n}, Order Date"))
+        return len(set(rows)), days, exported  # a return with several items has several rows, and is one on the screen
+
+
+class ShopeeOwnFiles:
+    """New files that finance saved from Shopee. An extra: none of them, or a bad one, never stops a run (INT-AUT520-021)."""
+
+    _DAYS = r"\.\d{8}_\d{8}( ?\(\d+\))?\.xlsx"
+    NAMES = re.compile(rf"(Income\.released\.sg|my_balance_transaction_report\.shopee){_DAYS}")
+
+    def __init__(self, folder):
+        self._folder = folder
+        self.note = "no_new_file"
+        self.checksums = []
+
+    def copy_new_to(self, folder, used):
+        """Copies of the files that no run has used, each read alone first. The folder itself is only read."""
+        try:
+            found = sorted(p for p in self._folder.iterdir() if self.NAMES.fullmatch(p.name)) if self._folder else None
+        except OSError:
+            found = None
+        if found is None:
+            self.note = "no_folder"
+            return []
+        paths = []
+        for path in found:
+            try:
+                data = path.read_bytes()
+                if _sha(data) in {*used, *self.checksums}:
+                    continue
+                folder.mkdir(exist_ok=True)
+                (folder / path.name).write_bytes(data)
+                self._read_alone(folder / path.name)
+            except Exception:  # whatever is wrong with it: it is left out, and the status says so
+                self.note = "file_not_readable"
+                continue
+            self.checksums.append(_sha(data))
+            paths.append(folder / path.name)
+        return paths
+
+    @staticmethod
+    def _read_alone(path):
+        if ms.is_balance_report(path):
+            ms.read_shopee_balance(path)
+        else:
+            ms.read_shopee([path])
+
+    def used(self, check_done):
+        """The files count as used once the check with them is done. Else the next run gets them again, beside newer ones."""
+        if self.checksums and self.note != "file_not_readable":
+            self.note = "used" if check_done else "check_not_done"
+        return self.checksums if check_done else []
+
+
+# ---------------------------------------------------------------------------------------------
+# What a run leaves
+
+
+def _confirmed(months):
+    """{(month, channel, day or order, its name): cents} of every Confirmed figure in what the runs kept (Reported)."""
+    marks = {}
+    for month, platforms in months.items():
+        for platform, entry in platforms.items():
+            figures = {("month", ""): entry["confirmed"], **{("day", day): pair[1] for day, pair in entry["days"].items()},
+                       **{("order", number): o["confirmed"] for number, o in entry["orders"].items()}}
+            marks.update({(str(month), platform, *key): cents for key, cents in figures.items() if cents is not None})
+    return marks
+
+
+class NetSales:
+    """The content of marketplace_net_sales.json: how far it goes, and what is Confirmed in it."""
+
+    def __init__(self, data):
+        raw = _json(data)
+        try:
+            if (raw["schema"], raw["version"]) != (marketplace_sales.NET_SALES_SCHEMA, 1):
+                raise ValueError
+            self.read_on = date.fromisoformat(raw["autocount_read_on"])
+            self.confirmed = {}
+            for entry in raw["months"]:
+                figures = {("month", ""): entry["figure"], **{("day", d[0]): d[1:] for d in entry["days"]},
+                           **{("order", o[0]): o[2:5] for o in entry["orders"]}}
+                self.confirmed.update({(entry["month"], entry["platform"], *key): shown for key, (shown, status, _) in figures.items()
+                                       if status == marketplace_sales.CONFIRMED})
+        except (KeyError, IndexError, TypeError, ValueError):
+            raise ValueError("not marketplace net sales") from None
+
+
+def _keeps(new, old):
+    """Whether every Confirmed figure of `old` is still in `new`, at the same amount."""
+    return all(new.get(key) == cents for key, cents in old.items())
+
+
+class GoodRun:
+    """The folder of one finished run. It is never changed."""
+
+    def __init__(self, folder):
+        self.folder, self.id = folder, folder.name
+        try:
+            self.record = _json((folder / RUN_FILE).read_bytes())
+            self.net_sales = self._file(NET_SALES_FILE)
+            self.reported = marketplace_sales.Reported.load(self._file(REPORTED_FILE).decode("utf-8"))
+            if self.record["schema"] != RUN_SCHEMA or self.record["run"] != self.id:
+                raise ValueError
+        except (OSError, KeyError, TypeError, ValueError, ms.StatementError):
+            raise JobError("last_run_damaged", self.id) from None
+
+    def _file(self, name):
+        data = (self.folder / name).read_bytes()
+        if _sha(data) != self.record["files"][name]:
+            raise ValueError
+        return data
+
+
+class RunHistory:
+    """The chain of good runs, one folder each. A run is good once its folder has its final name; until then it is `.partial`."""
+
+    _ID = re.compile(r"(\d{4,})-\d{8}")
+
+    def __init__(self, work_folder, raw_folder):
+        self._runs, self._raw = work_folder / "runs", raw_folder
+
+    def last(self):
+        """The newest good run, or None when there is none. A damaged one is never passed over for an older one."""
+        if not self._runs.is_dir():
+            return None
+        runs = {int(match[1]): p for p in self._runs.iterdir() if (match := self._ID.fullmatch(p.name))}
+        return GoodRun(runs[max(runs)]) if runs else None
+
+    def begin(self, last, day):
+        """(id, folder for the result, folder for the files read) of a new run. What an unfinished run left is cleared."""
+        for place in (self._runs, self._raw):
+            place.mkdir(parents=True, exist_ok=True)
+            for left in place.iterdir():
+                if left.name.endswith(PARTIAL) and self._ID.fullmatch(left.name[:-len(PARTIAL)]):
+                    _patiently(lambda left=left: shutil.rmtree(left))
+        number = int(self._ID.fullmatch(last.id)[1]) + 1 if last else 1
+        run = f"{number:04d}-{day:%Y%m%d}"
+        if (self._raw / run).exists():  # the files of a run that stopped just before it was finished
+            shutil.rmtree(self._raw / run)
+        return run, self._runs / (run + PARTIAL), self._raw / (run + PARTIAL)
+
+    def commit(self, run, result, raw, record):
+        """Finish the run. The very last step gives its folder the final name."""
+        files = {name: _sha((result / name).read_bytes()) for name in (REPORTED_FILE, NET_SALES_FILE)}
+        _write_json(result / RUN_FILE, {"schema": RUN_SCHEMA, "run": run, "files": files, **record})
+        if raw.exists():
+            _patiently(lambda: os.rename(raw, self._raw / run))
+        _patiently(lambda: os.rename(result, self._runs / run))
+        return GoodRun(self._runs / run)
+
+
+class HubCopy:
+    """The one file the Performance Hub reads. A small note beside the results says how far the last copy came."""
+
+    def __init__(self, hub_file, work_folder):
+        self._hub, self._note, self._before = hub_file, work_folder / HUB_COPY_FILE, work_folder / "hub_before"
+
+    def pending(self, last):
+        """Whether the last good run still has to reach the Hub. Not after somebody undid its copy."""
+        if last is None or last.record["started_from_hand"]:
+            return False
+        note = self._heal()
+        return note is None or note["run"] != last.id or note["state"] == "failed"
+
+    def copy(self, run):
+        """Write the result of a good run over the Hub's file, and read it back."""
+        self._heal()
+        old, new = self._read(), run.net_sales
+        try:
+            there, ours = NetSales(old), NetSales(new)
+        except ValueError:
+            raise JobError("hub_unreadable") from None
+        if there.read_on > ours.read_on or not _keeps(ours.confirmed, there.confirmed):
+            raise JobError("hub_has_more")
+        _write_whole(self._before / f"{run.id}.json", old)
+        note = {"schema": HUB_COPY_SCHEMA, "run": run.id, "state": "copying", "before": _sha(old), "after": _sha(new)}
+        _write_json(self._note, note)
+        if not self._put(new):
+            self._put_back(note, old, "failed")
+            raise JobError("hub_copy_failed")
+        _write_json(self._note, {**note, "state": "copied"})
+
+    def undo(self):
+        """The file from before the last copy, byte for byte. Once only."""
+        note = self._heal()
+        if note is None or note["state"] != "copied":
+            raise JobError("nothing_to_undo")
+        old = self._kept(note)
+        if _sha(self._read()) != note["after"]:
+            raise JobError("hub_changed_since")
+        note = {**note, "state": "undoing"}
+        _write_json(self._note, note)
+        self._put_back(note, old, "undone")
+
+    def _heal(self):
+        """Put right a copy or an undo that the last command could not finish. Returns the note, or None when there is none."""
+        try:
+            note = _json(self._note.read_bytes())
+        except FileNotFoundError:
+            return None
+        if note is None or note.get("schema") != HUB_COPY_SCHEMA:
+            raise JobError("work_folder_error")
+        if note["state"] not in ("copying", "undoing"):
+            return note
+        there = self._read()
+        if _sha(there) == note["after"]:
+            state = "copied"
+        else:
+            state = "failed" if note["state"] == "copying" else "undone"
+            try:
+                NetSales(there)  # the file from before, or a whole one that somebody else put there since: both stay
+            except ValueError:
+                self._put_back(note, self._kept(note), state)
+        _write_json(self._note, {**note, "state": state})
+        return {**note, "state": state}
+
+    def _kept(self, note):
+        try:
+            data = (self._before / f"{note['run']}.json").read_bytes()
+        except OSError:
+            data = b""
+        if _sha(data) != note["before"]:
+            raise JobError("work_folder_error")
+        return data
+
+    def _read(self):
+        try:
+            return _patiently(self._hub.read_bytes)
+        except FileNotFoundError:
+            raise JobError("hub_missing") from None
+        except OSError:
+            raise JobError("hub_unreadable") from None
+
+    def _put(self, data):
+        """Whether the file now holds exactly that."""
+        try:
+            _write_in_place(self._hub, data)
+            return self._hub.read_bytes() == data
+        except OSError:
+            return False
+
+    def _put_back(self, note, old, state):
+        try:
+            same = self._hub.read_bytes() == old
+        except OSError:
+            same = False
+        if not same and not self._put(old):
+            raise JobError("hub_restore_failed")
+        _write_json(self._note, {**note, "state": state})
+
+
+class RunStatus:
+    """The one small file that says how the last run ended: codes, months and counts, for the daily health check."""
+
+    def __init__(self, work_folder):
+        self._path, self._stop = work_folder / STATUS_FILE, work_folder / STOP_FILE
+
+    def write(self, now, code, where, hub, last):
+        record = last.record if last else {}
+        _write_json(self._path, {
+            "schema": STATUS_SCHEMA, "finished_at": now.strftime("%Y-%m-%dT%H:%M:%S+08:00"), "route": ROUTES[0],
+            "code": code, "exit": CODES[code][0], "where": where, "hub": hub,
+            # The last good run, which can be an older one when this one ended early.
+            "good_run": last.id if last else None, "good_run_files_of": record.get("pulled_on"), "month": record.get("month"),
+            "orders_without_reason": record.get("orders_without_reason"), "run_again": record.get("run_again", []),
+            "confirmed_changed": sum(change["new"] for change in record.get("changed_after_confirmed", [])),
+            "shopee_checked_to": record.get("shopee_checked_to"), "shopee_note": record.get("shopee_note")})
+
+    def keep_words(self, text):
+        """The private words of a stop. A run that ends well takes the old ones away."""
+        if text:
+            _write_whole(self._stop, text.encode("utf-8"))
+        else:
+            self._stop.unlink(missing_ok=True)
+
+
+# ---------------------------------------------------------------------------------------------
+# The job
+
+
+@dataclass
+class Outcome:
+    """What a run came to, before it is said."""
+
+    code: str = "done"
+    where: str = ""
+    detail: str = ""
+    hub: str = "not_tried"
+    good: GoodRun = None  # the last good run by then
+    trial: dict = None
+
+    def fail(self, error):
+        self.code, self.where, self.detail = error.code, error.where, error.detail
+
+
+class WeeklyJob:
+    """Puts the parts together. `now` is Singapore time without a zone, as in AutoCount's manifest."""
+
+    def __init__(self, settings, now):
+        self._settings, self._now = settings, now
+        self._history = RunHistory(settings.work_folder, settings.raw_folder)
+        self._hub = HubCopy(settings.hub_file, settings.work_folder)
+        self._status = RunStatus(settings.work_folder)
+
+    def check_files(self, folder, month, fewer_ok):
+        last, (_, month, pulled) = self._last(), self._sources(folder, month)
+        self._check(pulled, last, month, fewer_ok)
+
+    def run(self, folder, month, fewer_ok, to_hub):
+        """The whole run. Whatever happens after the lock is in the status file, except for a trial."""
+        outcome = Outcome()
+        try:
+            self._run(outcome, folder, month, fewer_ok, to_hub)
+        except JobError as error:
+            outcome.fail(error)
+        except OSError as error:
+            outcome.fail(JobError("work_folder_error", detail=repr(error)))
+        except Exception as error:  # say that it failed, and keep what failed private
+            outcome.fail(JobError("internal_error", detail=repr(error)))
+        if to_hub:
+            self._status.write(self._now, outcome.code, outcome.where, outcome.hub, outcome.good)
+        self._status.keep_words(outcome.detail)
+        return outcome
+
+    def _run(self, outcome, folder, month, fewer_ok, to_hub):
+        outcome.good = last = self._last()
+        caught_up = to_hub and self._catch_up(outcome, last)
+        try:
+            new, trial = self._new_result(last, folder, month, fewer_ok, to_hub)
+        except JobError as error:
+            if caught_up and error.code == "already_used" and not error.where:
+                outcome.code = "hub_caught_up"
+                return
+            raise
+        if not to_hub:
+            outcome.code, outcome.trial = "tried", trial
+            return
+        outcome.good = new
+        self._copy(outcome, new)
+
+    def _last(self):
+        last = self._history.last()
+        if last is None:
+            raise JobError("no_chain")
+        return last
+
+    def _catch_up(self, outcome, last):
+        """Give the Hub the last good run when an earlier command could not. A failure here does not stop a new run."""
+        try:
+            if not self._hub.pending(last):
+                return False
+            self._copy(outcome, last)
+        except JobError as error:
+            outcome.hub = error.code
+            return False
+        return True
+
+    def _copy(self, outcome, run):
+        try:
+            self._hub.copy(run)
+        except JobError as error:
+            outcome.hub = error.code
+            raise
+        outcome.hub = "copied"
+
+    def _sources(self, folder, month):
+        """(AutoCount's files, the month to report, the set from SiteGiant)"""
+        autocount = AutoCountFiles(self._settings, self._now)
+        return autocount, month or autocount.newest_month, PulledFiles(folder or self._settings.incoming_folder)
+
+    def _check(self, pulled, last, month, fewer_ok):
+        return pulled.check(month, self._now.date(), self._settings.max_files_age_days, last, fewer_ok)
+
+    def _new_result(self, last, folder, month, fewer_ok, keep):
+        """(the good run, None), or for a trial (None, its facts)."""
+        autocount, month, pulled = self._sources(folder, month)
+        run, result, raw = self._history.begin(last, self._now.date())
+        try:
+            pulled = pulled.copy_to(raw)
+            rows = self._check(pulled, last, month, fewer_ok)
+            sales_files = autocount.copy_to(raw / "autocount", self._settings.first_day, NetSales(last.net_sales).read_on)
+            shopee = ShopeeOwnFiles(self._settings.shopee_folder)
+            shopee_files = shopee.copy_new_to(raw / "shopee", last.record["shopee_used"])
+            facts = self._match(result, last, month, autocount.read_on, pulled, sales_files, shopee_files)
+            used = shopee.used(facts.shopee_check_done)
+            self._check_chain(result, last)
+            if not keep:
+                trials = self._settings.work_folder / "trials"
+                trials.mkdir(exist_ok=True)
+                name = f"{self._now:%Y%m%d-%H%M%S}"
+                _patiently(lambda: os.rename(result, trials / name))
+                return None, {"month": str(month), "orders_without_reason": facts.without_reason, "shopee_note": shopee.note}
+            good = self._history.commit(run, result, raw, {
+                "previous": last.id, "made_at": self._now.isoformat(timespec="seconds"), "started_from_hand": False, "month": str(month),
+                "autocount_read_on": str(autocount.read_on), "pulled_on": str(pulled.pulled_on), "rows": {**last.record["rows"], **rows},
+                "orders_without_reason": facts.without_reason, "changed_after_confirmed": facts.changed_after_confirmed,
+                "run_again": facts.run_again, "shopee_used": sorted({*last.record["shopee_used"], *used}),
+                "shopee_checked_to": facts.shopee_checked[1] and str(facts.shopee_checked[1]), "shopee_note": shopee.note})
+            return good, None
+        except (marketplace_match.MatchError, ms.StatementError) as error:
+            raise JobError("match_stopped", detail=str(error)) from None
+        finally:
+            for left in (result, raw):
+                shutil.rmtree(left, ignore_errors=True)  # after a good run neither is there any more
+
+    def _match(self, result, last, month, read_on, pulled, sales_files, shopee_files):
+        """The same command a person gives, with its screen kept beside the result."""
+        screen = io.StringIO()
+        args = marketplace_match.read_arguments([
+            "--settings", str(self._settings.match_settings), "--out", str(result), "--previous", str(last.folder), "--month", str(month),
+            "--autocount-read-on", str(read_on), "--sales-lines", *map(str, sales_files), "--sitegiant-payments", *pulled.paths(*PAYMENTS),
+            "--sitegiant-returns", *pulled.paths(RETURNS), *(["--shopee-files", *map(str, shopee_files)] if shopee_files else [])])
+        with contextlib.redirect_stdout(screen):
+            facts = marketplace_match.run_sales(args)
+        (result / SCREEN_FILE).write_text(screen.getvalue(), encoding="utf-8")
+        return facts
+
+    @staticmethod
+    def _check_chain(result, last):
+        """The match keeps every Confirmed figure. This makes sure of it, whatever is changed there one day."""
+        new = marketplace_sales.Reported.load((result / REPORTED_FILE).read_text(encoding="utf-8"))
+        before = _confirmed(last.reported.months)
+        if not _keeps(_confirmed(new.months), before) or not _keeps(NetSales((result / NET_SALES_FILE).read_bytes()).confirmed, before):
+            raise JobError("confirmed_lost")
+
+    def start_from(self, folder):
+        """Take the result of a run by hand as the last good run. The Hub's file is not touched."""
+        last = self._history.last()
+        try:
+            files = {name: (Path(folder) / name).read_bytes() for name in (REPORTED_FILE, NET_SALES_FILE)}
+            confirmed = _confirmed(marketplace_sales.Reported.load(files[REPORTED_FILE].decode("utf-8")).months)
+            if confirmed != NetSales(files[NET_SALES_FILE]).confirmed:
+                raise ValueError
+        except (OSError, ValueError, ms.StatementError):
+            raise JobError("not_a_result") from None
+        if last and not _keeps(confirmed, _confirmed(last.reported.months)):
+            raise JobError("confirmed_lost")
+        run, result, raw = self._history.begin(last, self._now.date())
+        result.mkdir()
+        for name, data in files.items():
+            (result / name).write_bytes(data)
+        self._history.commit(run, result, raw, {
+            "previous": last.id if last else None, "made_at": self._now.isoformat(timespec="seconds"), "started_from_hand": True, "month": None, "pulled_on": None,
+            "rows": last.record["rows"] if last else {}, "shopee_used": last.record["shopee_used"] if last else []})
+
+    def undo_hub_copy(self):
+        self._hub.undo()
+
+
+# ---------------------------------------------------------------------------------------------
+# Command line
+
+
+def _said(code, where="", *more):
+    """Say how it ended, in one or two plain lines, and return the exit code."""
+    number, sentence = CODES[code]
+    print(f"{sentence} ({code}){': ' + where if where else ''}", *more, sep="\n", file=sys.stderr if number else sys.stdout)
+    return number
+
+
+def _run_said(outcome):
+    facts = outcome.trial or (outcome.good.record if outcome.good and outcome.code in ("done", "hub_caught_up") else None)
+    more = []
+    if facts:
+        more.append(f"Newest month: {facts['month']}. Orders without a reason: {facts['orders_without_reason']}. Shopee's own files: {facts['shopee_note']}.")
+        changed = [c for c in facts.get("changed_after_confirmed", []) if c["new"]]
+        more += [f"CHECK: {c['channel']} {c['month']} changed after it was Confirmed." for c in changed]
+        more += [f"CHECK: {month} can settle now. Export its reports and run it again." for month in facts.get("run_again", [])]
+    elif outcome.hub == "copied":
+        more.append("The result of the run before reached the Hub.")
+    return _said(outcome.code, outcome.where, *more)
+
+
+def _month(text):
+    try:
+        return marketplace_sales.Month.parse(text)
+    except ms.StatementError:
+        raise argparse.ArgumentTypeError("write the month as YYYY-MM") from None
+
+
+def _arguments(argv):
+    parser = argparse.ArgumentParser(description="Weekly marketplace net sales, after SiteGiant's files are there.")
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name, text in (("check-settings", "read the settings and stop"), ("check-files", "check a set of files and stop"),
+                       ("run", "check the files, run the match, give the Hub the result"),
+                       ("start-from", "go on from the result folder of a run by hand"),
+                       ("undo-hub-copy", "put the Hub's file from before the last copy back")):
+        command = commands.add_parser(name, help=text)
+        command.add_argument("--config", required=True, help="private settings file; see config/marketplace_weekly.example.json")
+        if name in ("check-files", "run"):
+            command.add_argument("--files", help="folder with the set and its pulled_files.json; without it the incoming folder of the settings")
+            command.add_argument("--month", type=_month, help="the newest month of the set, when it is not the newest one there is")
+            command.add_argument("--fewer-rows-ok", action="store_true", help="a person looked: Lazada's report or the return list really got shorter")
+        if name == "run":
+            command.add_argument("--no-hub", action="store_true", help="a trial: keep the result apart and change nothing else")
+        if name == "start-from":
+            command.add_argument("--folder", required=True, help="the --out folder of the run by hand")
+    return parser.parse_args(argv)
+
+
+def main(argv=None, now=None):
+    args = _arguments(argv)
+    clock = (now or (lambda: datetime.now(SGT)))().replace(tzinfo=None)
+    try:
+        settings = Settings.load(args.config)
+        if args.command == "check-settings":
+            return _said("settings_ok")
+        with RunLock(settings.work_folder):
+            job = WeeklyJob(settings, clock)
+            if args.command == "run":
+                return _run_said(job.run(args.files, args.month, args.fewer_rows_ok, not args.no_hub))
+            if args.command == "check-files":
+                job.check_files(args.files, args.month, args.fewer_rows_ok)
+                return _said("files_ok")
+            if args.command == "start-from":
+                job.start_from(args.folder)
+                return _said("started")
+            job.undo_hub_copy()
+            return _said("undone")
+    except JobError as error:
+        return _said(error.code, error.where)
+    except OSError:
+        return _said("work_folder_error")
+
+
+if __name__ == "__main__":
+    sys.exit(main())
