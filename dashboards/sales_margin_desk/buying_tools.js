@@ -893,7 +893,22 @@
   //          else the base season's own size shares.
   //   Need per size = target demand x split - stock now - open PO units, rounded to whole units, never
   //          below 0. Without the purchasing file no need is worked out (never a guess at the POs).
+  // Every item the filter leaves is added up per size first, so with several brands (or several categories of one
+  //          brand) the stock of one covers the demand of another and the sum comes out low: mix says so.
   // opts: {target ("27SS"), filter, channels, growthPct, baseMinDays, baseMinShare, seasons, weights}
+  /* mixOf(items' attributes) -> "brands" when they are of more than one brand, else "categories" when of more than one
+   * category, else null. An item with no brand, or missing from the item list, counts as a brand of its own. */
+  function mixOf(list) {
+    var of = function (a, k) { return a ? codeKey(a[k]) : ""; }, several = function (k) { return list.some(function (a) { return of(a, k) !== of(list[0], k); }); };
+    return several("brand") ? "brands" : several("category") ? "categories" : null;
+  }
+  // The words of a mixed suggestion: its lead in place of "Order N units", and why nobody can order from it.
+  function mixWords(of, need) {
+    var one = of === "brands" ? "brand" : "category";
+    return { of: of, lead: "All " + of + " together: " + need.toLocaleString("en-SG") + " unit" + (need === 1 ? "" : "s"),
+      note: "This " + (of === "brands" ? "is" : "can be") + " too low to order from: the stock and open POs of one " + one + " are taken off the demand of another in the same size. " +
+        (of === "brands" ? "Pick a brand, then a category or a style." : "Pick a category or a style.") };
+  }
   function orderSuggestion(model, ac1, index, state, purchasing, opts) {
     opts = opts || {};
     if (!model) throw fail("item_days_missing");
@@ -1050,6 +1065,11 @@
     result.needReason = needReason;
     result.rows = rows;
     result.totals = tot;
+    // mix: only with an order worked out, over the items that sold in the base season, are in stock or are on order.
+    var mixed = needOk ? mixOf(Object.keys(perItem).map(function (k) { return perItem[k].a; }).concat(
+      Object.keys(state.byItem).filter(function (k) { return passes(opts.filter, attrsOf(index, k)) && rowsIn(state, k, sp.once.pools).some(function (r) { return r.qtyNow; }); }).map(function (k) { return attrsOf(index, k); }),
+      purchasing.lines.filter(function (l) { return l.open && passes(opts.filter, attrsOf(index, l.item)); }).map(function (l) { return attrsOf(index, l.item); }))) : null;
+    result.mix = mixed ? mixWords(mixed, tot.need) : null;
     result.ageMonths = ageMonths;
     result.leadMonths = leadMonths;
     result.styles = Object.keys(styles).map(function (k) {
@@ -1101,14 +1121,15 @@
     if (counted && stock.totals.negative < 0) result.notes.push("Stock now includes negative balances (" + stock.totals.negative + " units): check stock before ordering.");
     if (state.heavyRows) result.notes.push(adjustNote(state));
     if (baseTotal <= 0) result.notes.push("Nothing sold in the base season for these items, so the suggestion is 0.");
-    if (needOk && tot.need === 0 && demand > 0) result.notes.push(whyZeroNote(rows, baseTotal, stock.totals, demand));
+    if (needOk && tot.need === 0 && demand > 0) result.notes.push(whyZeroNote(rows, baseTotal, stock.totals, demand, mixed));
     return result;
   }
 
   // Owner UAT 11 Dec 2026: a 0 order says why (stock now and open POs cover every size) and, when the page's
   // growth range can reach one, the smallest whole growth % at which a size orders. Each size orders once
   // round(base x (1 + g/100) x split/100 - stock - open) >= 1; the estimate is checked with that same sum.
-  function whyZeroNote(rows, baseTotal, totals, demand) {
+  // Mixed brands or categories: the sum is 0, which does not say that each of them has enough.
+  function whyZeroNote(rows, baseTotal, totals, demand, mixed) {
     function orders(g) {
       var d = baseTotal * (1 + g / 100);
       return rows.some(function (r) { return r.pct > 0 && Math.round(d * r.pct / 100 - r.stock - r.open) > 0; });
@@ -1123,6 +1144,9 @@
     if (est !== null && est <= GROWTH_MAX) {
       for (var g = Math.max(Math.floor(est) - 1, -100); g <= GROWTH_MAX; g++) if (orders(g)) { first = g; break; }
     }
+    if (mixed) return "Stock now (" + totals.stock + " units) and open PO units (" + totals.open + "), all " + mixed + " added together, leave nothing to order against the target demand (" + Math.round(demand) +
+      " units), so the suggestion is 0. One " + (mixed === "brands" ? "brand" : "category") + " by itself can still need an order." +
+      (first === null ? "" : " Growth raises the target demand; for all " + mixed + " together an order first appears at a growth of " + first + "% or more.");
     return "Stock now (" + totals.stock + " units) and open PO units (" + totals.open + ") already cover the target demand (" + Math.round(demand) + " units) in every size, so the suggestion is 0." +
       (first === null ? "" : " Growth raises the target demand; an order first appears at a growth of " + first + "% or more.");
   }
@@ -1130,7 +1154,7 @@
   // Plain-text order draft from an orderSuggestion result (the page's "Copy as order draft").
   function orderDraftText(res, title) {
     if (!res || !res.available) return "";
-    var lines = ["SUGGESTION (not an order): " + (title || "order draft") + ", target " + res.target, "", "Size\tSplit %\tTarget demand\tStock now\tOpen PO\tSuggested units"];
+    var lines = ["SUGGESTION (not an order): " + (title || "order draft") + ", target " + res.target].concat(res.mix ? [res.mix.lead + ". " + res.mix.note] : [], "", "Size\tSplit %\tTarget demand\tStock now\tOpen PO\tSuggested units");
     res.rows.forEach(function (r) {
       lines.push((r.label.size || r.key) + "\t" + r.pct.toFixed(1) + "\t" + Math.round(r.demand) + "\t" + (r.stock === null ? "n/a" : r.stock) + "\t" + (r.open === null ? "n/a" : r.open) + "\t" + (r.need === null ? "n/a" : r.need));
     });

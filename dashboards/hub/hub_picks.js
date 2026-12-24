@@ -4,11 +4,16 @@
  * Pure: no DOM, no network, no clock.
  *
  * Owner, 24 Dec 2026: every filter that has an "All" choice opens on All. Each of them is one line of FILTERS, and the
- * page takes both its first choice (option) and its start (start) from that line, so the two cannot differ. A picker
- * without an All (a month, a season, a period of Sizes and colours) is not here: the page sets its start itself.
+ * page takes its first choice (option, options), its start (start) and its way back to All (all, clear) from that line,
+ * so they cannot differ. A picker without an All (a month, a season, a period of Sizes and colours) is not here: the
+ * page sets its start itself, in rest.
  *
- *   start("state" | "top") -> the picks to open with, by the name the page keeps them under
- *   option(id)             -> { value, label } of the All choice, the first in the filter's list
+ *   start("state" | "top", rest) -> what the page opens with: rest and the All of each filter kept there. A rest that
+ *                             sets a listed filter itself is refused (pick_owned), so the page cannot open on it.
+ *   option(id)             -> { value, label } of the All choice
+ *   options(id, list)      -> the filter's list with that choice first, once (a filter of several picks, whose All is
+ *                             an empty list, shows option(id).label instead)
+ *   clear(picks, ids)      -> picks, with those filters back on All
  *   settleBuying(picks, items, channels) -> picks, with each Buying pick that the items no longer hold back on All
  */
 (function (root, factory) {
@@ -40,11 +45,20 @@
   function all(id) { var v = FILTERS[id][2]; return Array.isArray(v) ? v.slice() : v; }
   function where(id) { return { in: FILTERS[id][0], key: FILTERS[id][1] }; }
   function option(id) { return { value: all(id), label: FILTERS[id][3] }; }
-  function start(holder) {
-    var out = {};
-    IDS.forEach(function (id) { if (FILTERS[id][0] === holder) out[FILTERS[id][1]] = all(id); });
+  function start(holder, rest) {
+    var out = Object.assign({}, rest);
+    IDS.forEach(function (id) {
+      if (FILTERS[id][0] !== holder) return;
+      if (Object.prototype.hasOwnProperty.call(out, FILTERS[id][1])) { var e = new Error("the start of " + id + " comes from hub_picks.js"); e.code = "pick_owned"; throw e; }
+      out[FILTERS[id][1]] = all(id);
+    });
     return out;
   }
+  function options(id, list) {
+    var o = option(id), own = list.filter(function (x) { return x.value === o.value; })[0];
+    return [Object.assign({}, own, o)].concat(list.filter(function (x) { return x.value !== o.value; }));
+  }
+  function clear(picks, ids) { ids.forEach(function (id) { picks[FILTERS[id][1]] = all(id); }); return picks; }
 
   function same(a, b) { return String(a || "").toUpperCase() === String(b || "").toUpperCase(); }
   // Brand, gender, category and style narrow each other in this order. A brand that is gone takes the picks under it along.
@@ -54,11 +68,11 @@
     STEPS.forEach(function (s) {
       var v = picks[s[0]], left = v ? pool.filter(function (a) { return same(a[s[1]], v); }) : pool;
       if (v && !left.length) {
-        (s[0] === "bBrand" ? ["bBrand", "bGender", "bCategory", "bStyle", "bSize", "bColour"] : [s[0]]).forEach(function (id) { picks[id] = all(id); });
+        clear(picks, s[0] === "bBrand" ? ["bBrand", "bGender", "bCategory", "bStyle", "bSize", "bColour"] : [s[0]]);
       } else pool = left;
     });
     if (channels.indexOf(picks.bChan) < 0) picks.bChan = all("bChan");
     return picks;
   }
-  return { IDS: IDS, all: all, where: where, option: option, start: start, settleBuying: settleBuying };
+  return { IDS: IDS, all: all, where: where, option: option, options: options, start: start, clear: clear, settleBuying: settleBuying };
 });

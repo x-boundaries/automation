@@ -115,12 +115,19 @@
   /* nextDir(current, col): a click on a column title sorts it ascending, a second click descending, then back. */
   function nextDir(current, col) { return current && current.col === col && current.dir === 1 ? -1 : 1; }
 
+  /* needsAll([{hidden, total}]): true when a table with a Total starts short. The Total covers the rows that do not
+   * show too, so the file holds every row, whatever is showing; without a Total the file is what shows. */
+  function needsAll(rows) {
+    return rows.some(function (r) { return r.total; }) && rows.some(function (r) { return r.hidden; });
+  }
+
   /* sheet({name, columns: [{label, num}], rows: [[text or {text, v}]]}): a table as it shows on screen, as typed
    * cells for XBHubXlsx.build. A cell is its words, or {text, v} when the page gives it a sort value (cellValue's
    * sortAs). A number column writes numbers with their format; a date column writes days; text stays text. A blank
    * keeps its words (n/a, Gap) as text; an empty cell is left empty.
    * marginNote (optional): what a reader of a margin must know. It goes under the table when the table shows a
-   * margin or a profit (a column title or a row's first cell says so), and nowhere else. */
+   * margin or a profit (a column title or a row's first cell says so), and nowhere else.
+   * title and sub (optional): a line and smaller lines over the table, for a figure that must not travel without them. */
   function showsMargin(cols, rows) {
     return cols.map(function (c) { return c.label; }).concat(rows.map(function (r) { return r[0] && typeof r[0] === "object" ? r[0].text : r[0]; }))
       .some(function (t) { return /\b(margins?|profits?|(before|after) fees)\b/i.test(String(t == null ? "" : t)); });
@@ -132,7 +139,7 @@
       return r.map(function (c) { return c !== null && typeof c === "object" ? cellValue(c.text, c.v) : cellValue(c); });
     });
     var kinds = cols.map(function (c, j) { return columnKind(!!c.num, parsed.map(function (r) { return r[j]; })); });
-    return {
+    return Object.assign(spec.title ? { title: String(spec.title), sub: (spec.sub || []).map(String) } : {}, {
       name: String(spec.name || ""),
       notes: spec.marginNote && showsMargin(cols, rows) ? [String(spec.marginNote)] : [],
       columns: cols.map(function (c) { return { label: String(c.label == null ? "" : c.label) }; }),
@@ -143,7 +150,7 @@
           return { t: "s", v: c.text };
         });
       })
-    };
+    });
   }
 
   /* fileName(parts): "XB Hub - <view> - <table> - <period>.xlsx" with the characters Windows refuses taken out; a
@@ -158,5 +165,5 @@
     return base.slice(0, 145).replace(/[ .]+$/, "") + ".xlsx";
   }
 
-  return { cellValue: cellValue, columnKind: columnKind, sortOrder: sortOrder, nextDir: nextDir, sheet: sheet, fileName: fileName };
+  return { cellValue: cellValue, columnKind: columnKind, sortOrder: sortOrder, nextDir: nextDir, needsAll: needsAll, sheet: sheet, fileName: fileName };
 });

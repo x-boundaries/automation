@@ -15,6 +15,11 @@ const P = require(process.argv[1] + '/hub_picks.js'), HB = require(process.argv[
 let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => {
   const job = JSON.parse(s), out = { ids: P.IDS, start: { state: P.start('state'), top: P.start('top') }, filters: {} };
   P.IDS.forEach((id) => { out.filters[id] = { where: P.where(id), all: P.all(id), option: P.option(id) }; });
+  const code = (f) => { try { return f(); } catch (e) { return { error: e.code || String(e) }; } };
+  out.opens = P.IDS.map((id) => { const w = P.where(id); return [id, code(() => P.start(w.in, { [w.key]: 'ZZ' }))]; });
+  out.rest = P.start('state', { page: 'home', bGrowth: 0 });
+  out.lists = P.IDS.filter((id) => !Array.isArray(P.all(id))).map((id) => { const o = P.option(id); return [id, P.options(id, [{ value: 'x', label: 'X' }])[0], P.options(id, [{ value: o.value, label: 'Montbell first', a: 1 }, { value: 'x', label: 'X' }])]; });
+  out.cleared = P.clear({ bBrand: 'A', bSize: 'M', bGrowth: 5 }, ['bBrand', 'bSize']);
   const a = P.start('state'); a.channels.push('mg'); out.fresh = P.start('state').channels;
   out.settled = job.picks.map((p) => P.settleBuying(Object.assign(P.start('state'), p), job.items, job.channels));
   out.itemChannels = HB.channels({ groups: [{ key: 'mg', label: 'MG store' }] }, ['Shopee', 'Lazada'])[0];
@@ -62,6 +67,20 @@ class HubPicks(unittest.TestCase):
             self.assertEqual(out["start"][where][key], all_, "%s opens on something other than %s" % (fid, label))
         self.assertEqual(sum(len(v) for v in out["start"].values()), len(EXPECTED))
         self.assertEqual(out["fresh"], [], "one page's pick must not change what the next start gives")
+
+    def test_the_page_cannot_open_a_filter_on_something_else(self):
+        out = self.run_()
+        self.assertEqual(out["opens"], [[fid, {"error": "pick_owned"}] for fid in out["ids"]], "a start the page writes for a listed filter is refused")
+        self.assertEqual((out["rest"]["page"], out["rest"]["bGrowth"], out["rest"]["bBrand"]), ("home", 0, ""))
+        self.assertEqual(out["cleared"], {"bBrand": "", "bSize": "", "bGrowth": 5})
+
+    def test_the_first_choice_of_every_filter_comes_from_the_list(self):
+        lists = self.run_()["lists"]
+        self.assertEqual(len(lists), len(EXPECTED) - 2, "the two filters that take several picks show the list's words as allLabel")
+        for fid, first, twice in lists:
+            option = {"value": EXPECTED[fid][2], "label": EXPECTED[fid][3]}
+            self.assertEqual(first, option, fid)
+            self.assertEqual(twice, [dict(option, a=1), {"value": "x", "label": "X"}], "%s: one All, in the list's words" % fid)
 
     def test_all_is_the_first_choice_the_other_modules_offer(self):
         out = self.run_()
