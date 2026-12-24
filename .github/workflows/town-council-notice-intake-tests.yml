@@ -11,6 +11,7 @@ on:
       - "n8n-workflows/ops_alert_email.workflow.json"
       - "n8n-workflows/xb_daily_health.workflow.json"
       - "tests/test_town_council_notice_intake_workflow.py"
+      - "tests/n8n_code_runtime.py"
       - "docs/town_council_notice_intake.md"
       - "n8n-workflows/scripts/validate-n8n-workflows.cjs"
       - "n8n-workflow-policy.json"

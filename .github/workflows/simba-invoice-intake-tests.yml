@@ -9,6 +9,7 @@ on:
       - "n8n-workflows/simba_invoice_intake.workflow.json"
       - "n8n-workflows/simba_invoice_intake_error_alert.workflow.json"
       - "tests/test_simba_invoice_intake_workflow.py"
+      - "tests/n8n_code_runtime.py"
       - "docs/simba_invoice_intake.md"
       - "n8n-workflows/scripts/validate-n8n-workflows.cjs"
       - "n8n-workflow-policy.json"
