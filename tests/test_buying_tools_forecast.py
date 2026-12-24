@@ -600,6 +600,12 @@ class OrderAddsUpTests(unittest.TestCase):
         self.assertEqual(out["totals"]["need"], 20)
         self.assertTrue(all(isinstance(r["need"], int) for r in out["rows"]))
 
+    def test_an_exact_half_unit_rounds_up_however_its_parts_are_stored(self):
+        # The style sells M 50%, L 33.3%, S 16.7%. Red sold 1 and holds M, so it needs 0.333 + 0.167: a half, so 1 unit.
+        a = dict(brand="A", category="TEES", style="S1")
+        items = {c + z: dict(a, colour=c, size=z, order=i, sold=n, stock=9 if c == "BLUE" or z == "M" else 0) for c, sold in (("RED", (0, 1, 0)), ("BLUE", (1, 2, 2))) for i, (z, n) in enumerate(zip("SML", sold))}
+        self.assertEqual({r["key"]: r["need"] for r in self.order(raw=made_up(items))["rows"]}, {"S": 0, "M": 0, "L": 1})
+
     def test_a_balance_below_zero_never_adds_to_an_order(self):
         # Never sold: nothing to order. Sold 10 with 5 below zero and 8 on order: 3 of those 8 are free, so 7 to order.
         a = dict(brand="A", category="TEES", style="S1", colour="RED", size="M")

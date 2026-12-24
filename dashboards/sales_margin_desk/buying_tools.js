@@ -917,11 +917,12 @@
   function orderSize(a) { return a && a.size ? { key: a.size, label: { size: a.size, sizeOrder: a.sizeOrder } } : { key: NO_SIZE, label: { size: NO_SIZE } }; }
   function sumOf(o) { return Object.keys(o).reduce(function (n, k) { return n + o[k]; }, 0); }
   // Whole units that add up: the total rounds once, and the sizes with the largest part left over get the odd units.
+  // 1e-9: a half made of parts (0.333 + 0.167) can be stored a hair under a half, and still rounds up.
   function wholeUnits(raw) {
     var out = {}, given = 0, keys = Object.keys(raw);
     keys.forEach(function (k) { out[k] = Math.floor(raw[k]); given += out[k]; });
     keys.sort(function (a, b) { return (raw[b] - Math.floor(raw[b])) - (raw[a] - Math.floor(raw[a])) || (a < b ? -1 : 1); })
-      .slice(0, Math.round(sumOf(raw)) - given).forEach(function (k) { out[k]++; });
+      .slice(0, Math.round(sumOf(raw) + 1e-9) - given).forEach(function (k) { out[k]++; });
     return out;
   }
   /* orderUnits(items, shareOf) -> the units of an order, one per colour of a style.
