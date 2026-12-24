@@ -87,6 +87,27 @@
       row("consign-fake-203", "Example Gear Co", "EX-2003", "30.00", "WAITING"),
       row("consign-fake-204", "Test Trail Supplies", "TT-2004", "40.00", "WAITING")];
   }
+  // For the filters, on 24 Dec 2026 just before midnight: every due band with its edges, two kinds of bill, one thing to
+  // check of each sort, and rows of every other view. Approve all may take the first six.
+  function mixRows() {
+    var codes = { creditor_code: "400-E003", account_code: "6100-000", tax_code: "TX-9" };
+    var with_ = function (extra) { return Object.assign({}, codes, extra); };
+    return [HEAD.slice(),
+      row("consign-fake-301", "Example Gear Co", "EX-3001", "10.00", "WAITING", { due_date: "2026-12-20" }),
+      bill("courier-fake0000000302", "Example Courier", "EC-3002", "20.00", "WAITING", with_({ due_date: "2026-12-23", check_flags: "sums_off" })),
+      row("consign-fake-303", "Example Gear Co", "EX-3003", "30.00", "WAITING", { due_date: "2026-12-24" }),
+      bill("courier-fake0000000304", "Example Courier", "EC-3004", "40.00", "WAITING", with_({ due_date: "2026-12-31" })),
+      row("consign-fake-305", "Test Trail Supplies", "TT-3005", "50.00", "WAITING", { due_date: "2027-01-01", check_result: "DIFF" }),
+      row("consign-fake-306", "Test Trail Supplies", "TT-3006", "60.00", "WAITING", { due_date: "" }),
+      bill("energygrid-fake00000307", "Example Power Pte Ltd", "EB-3007", "70.00", "NO_SUPPLIER", { due_date: "2026-12-22", note: NO_MAPPING }),
+      bill("simba-fake000000000308", "Example Freight Pte Ltd", "SF-3008", "80.00", "NO_SUPPLIER", { due_date: "2026-12-28", note: NO_CREDITOR }),
+      bill("courier-fake0000000309", "Example Courier", "EC-3009", "90.00", "POSTED", with_({ due_date: "2026-12-19", check_flags: "sums_off,gst_off,scanned,total_jump", ac2_doc_no: "PI-FAKE-0309" })),
+      row("consign-fake-310", "Example Gear Co", "EX-3010", "11.00", "POSTED", { due_date: "2026-12-29", ac2_doc_no: "PI-FAKE-0310", undo: true, note: REFUSED }),
+      row("consign-fake-311", "Example Gear Co", "EX-3011", "12.00", "POSTED", { due_date: "2026-12-29", ac2_doc_no: "PI-FAKE-0311", note: REFUSED }),
+      bill("courier-fake0000000312", "Example Courier", "EC-3012", "13.00", "HELD", with_({ due_date: "2026-12-18", check_flags: "scanned", note: "Held: made-up reason." }))];
+  }
+  // As the sync writes it (n8n-workflows/ap_approvals_sync.workflow.json, Decide Changes).
+  var REFUSED = "Undo refused (undo_fake_reason): the PI is still in AutoCount. Clear Undo, then tick it again to retry.";
   // One Example Power row that matches by sender (#197 row 7).
   function crossSupRows() {
     return supRows().concat([["energygrid", "billing@example.com", "Example Power", "post", "400-E001", "6100-000", "TX-9", "", ""]]);
@@ -153,12 +174,28 @@
     filterlone: { drive: [[file(ONE, "AP approvals")]], sheets: {}, steps: ["filterTrail"] },
     filterall: { drive: [[file(ONE, "AP approvals")]], sheets: {}, steps: ["filterGear", "openAll", "confirm"] },
     approveall: { drive: [[file(ONE, "AP approvals")]], sheets: {}, steps: ["openAll", "confirm"] },
+    // #292 row 88, after the first review: the filters by date and kind, the page left open past midnight, bills
+    // without one of the two tables, what the page checks again before it writes, and a double tap.
+    mix: { mix: true, steps: ["everyFilter"] },
+    midnight: { mix: true, steps: ["filterPastDue", "midnight", "openAll", "confirm"] },
+    nosup: { mix: true, broken: "Suppliers", steps: ["openAll", "confirm"] }, suphead: { mix: true, broken: "Suppliers header", steps: ["openAll", "confirm"] },
+    nolists: { mix: true, broken: "Lists", steps: ["openAll", "confirm"] }, listhead: { mix: true, broken: "Lists header", steps: ["openAll", "confirm"] },
+    lostsup: { mix: true, steps: ["openCourier", "loseSuppliers", "confirm"] }, lostlists: { mix: true, steps: ["openCourier", "loseLists", "confirm"] },
+    lostcode: { mix: true, steps: ["codesOpen", "loseSuppliers", "pickAccount"] },
+    lostall: { mix: true, steps: ["openAll", "loseSuppliers", "confirm"] },
+    raceall: { mix: true, steps: ["openAll", "raceTotalAndTick", "confirm"] },
+    moved: { mix: true, sortOnWrite: true, steps: ["openCourier", "confirm"] },
+    nocode: { mix: true, steps: ["formWithoutCodes"] },
+    doubletap: { mix: true, steps: ["doubleTap"] },
     usedtick: { drive: [[file(ONE, "AP approvals")]], sheets: {} },
     usedraced: { drive: [[file(ONE, "AP approvals")]], sheets: {}, steps: ["raceUsed"] }
   };
   ["bills", "supbad", "addsup", "addclash", "setcode", "raced", "supraced"].forEach(function (k) { S[k].sheets[ONE] = billRows(); });
   ["crosssame", "crossother", "crossyes", "crossraced", "crosssource", "crosssourcematch", "editself", "editsame"].forEach(function (k) { S[k].sheets[ONE] = billRows(); });
   ["filterone", "filterlone", "filterall", "approveall"].forEach(function (k) { S[k].sheets[ONE] = filterRows(); });
+  Object.keys(S).filter(function (k) { return S[k].mix; }).forEach(function (k) {
+    S[k].drive = [[file(ONE, "AP approvals")]]; S[k].sheets = {}; S[k].sheets[ONE] = mixRows(); S[k].now = "2026-12-24T23:50:00+08:00";
+  });
   S.usedtick.sheets[ONE] = usedRows();
   S.usedraced.sheets[ONE] = usedRows();
   S.notabs.sheets[ONE] = demoRows();
@@ -184,6 +221,22 @@
     tabs[id] = { Approvals: scn.sheets[id] };
     if (!scn.noTabs) { tabs[id].Suppliers = scn.badSup ? badSupRows() : scn.crossSup ? crossSupRows() : supRows(); tabs[id].Lists = listRows(); }
   });
+  function breakTab(what) {
+    var t = what.split(" ")[0];
+    if (what.indexOf("header") > 0) tabs[ONE][t][0][0] += "_renamed"; else delete tabs[ONE][t];
+  }
+  if (scn.broken) breakTab(scn.broken);
+  // A scenario with a time runs on that clock; the step "midnight" moves it on by an hour.
+  var Real = Date, off = scn.now ? Real.parse(scn.now) - Real.now() : 0;
+  if (scn.now) {
+    window.Date = function Fake() {
+      var a = Array.prototype.slice.call(arguments);
+      if (!(this instanceof Fake)) return new Real(Real.now() + off).toString();
+      return a.length ? new (Function.prototype.bind.apply(Real, [null].concat(a)))() : new Real(Real.now() + off);
+    };
+    window.Date.prototype = Real.prototype; window.Date.now = function () { return Real.now() + off; };
+    window.Date.parse = Real.parse; window.Date.UTC = Real.UTC;
+  }
   var calls = [];
   var store = {};
   if (scn.store) store["xb-ap-approvals-pick"] = JSON.stringify({ sheetId: scn.store });
@@ -223,6 +276,8 @@
         if (input.values[0].length !== c1 - c0 + 1) return Promise.reject({ code: "tool_error" });
         while (target.length <= r) target.push([]);
         input.values[0].forEach(function (v, i) { if (v !== null) target[r][c0 + i] = v; });
+        // Someone sorts the Sheet at the moment of the write: the row under the ticked one takes its place.
+        if (scn.sortOnWrite && m[1] === "Approvals") target.splice(r, 2, target[r + 1], target[r]);
         return later({ payload: { updatedCells: input.values[0].filter(function (v) { return v !== null; }).length } });
       }
       return Promise.reject({ code: "not_in_manifest" });
@@ -241,6 +296,8 @@
     }
     throw new Error("page never settled (phase " + phase() + ")");
   }
+  // OK opens half a second after the box does.
+  async function okReady() { for (var i = 0; i < 100 && q("#dlgOk").disabled; i++) await sleep(20); }
   function q(sel) { var n = document.querySelector(sel); if (!n) throw new Error("missing " + sel); return n; }
   function typeInto(sel, text) { var n = q(sel); n.value = text; n.dispatchEvent(new Event("input", { bubbles: true })); }
   // One choice in a shared list (dashboards/shared/xb_filterbar.js), found by the start of its words.
@@ -294,16 +351,52 @@
     openAll: async function () { q("#approveAllBtn").click(); await sleep(20); window.__ap_all = text("#dlgBody"); },
     crossSame: async function () { await addPower("400-E001"); },
     crossOther: async function () { await addPower("400-E003"); },
-    confirm: async function () { q("#dlgOk").click(); await sleep(20); await settle(); },
+    everyFilter: async function () {
+      var out = window.__ap_mix = {};
+      for (var f of [["due", "Past due"], ["due", "Next 7 days"], ["due", "Later"], ["due", "No due date"], ["source", "Consignment"], ["source", "Courier"],
+        ["check", "Something to check"], ["check", "Nothing to check"], ["check", "Sums do not add up"], ["check", "Sales report check"]]) {
+        choose(filter(f[0]), f[1]); await sleep(5);
+        var all = document.querySelector("#approveAllBtn");
+        out[f[1]] = { rows: each("#wait tr[data-row]", function (r) { return r.getAttribute("data-row").slice(-3); }).join(" "), all: all ? all.textContent : null };
+        choose(filter(f[0]), { due: "Any date", source: "All kinds", check: "All invoices" }[f[0]]); await sleep(5);
+      }
+      out.late = each("#work td[data-l=Due] .under", function (n) { return n.closest("tr").getAttribute("data-row").slice(-3) + " " + n.textContent; });
+    },
+    filterPastDue: async function () { choose(filter("due"), "Past due"); await sleep(5); },
+    midnight: async function () { off += 3600000; },
+    openCourier: async function () { q("[data-approve=courier-fake0000000304]").click(); await sleep(20); },
+    loseSuppliers: async function () { breakTab("Suppliers"); },
+    loseLists: async function () { breakTab("Lists header"); },
+    codesOpen: async function () { await openCodes("courier-fake0000000304"); },
+    pickAccount: async function () { choose("[data-pick=account_code]", "6200-000"); await sleep(20); await settle(); },
+    raceTotalAndTick: async function () { poke("Approvals", 2, HEAD, "total", "10.01"); poke("Approvals", 4, HEAD, "approve", true); poke("Approvals", 6, HEAD, "status", "HELD"); },
+    // Each of the three codes left out in turn: nothing is saved and the form says which one is missing.
+    formWithoutCodes: async function () {
+      var picks = { "#supCreditorBar": "400-E001", "#supAccountBar": "6100-000", "#supTaxBar": "TX-9" };
+      window.__ap_form = {}; await view("Supplier table");
+      for (var left of Object.keys(picks)) {
+        q("#supAddBtn").click(); await sleep(20);
+        choose("#supSourceBar", "Electricity"); typeInto("#supMatch", "EX-REG-0001"); typeInto("#supLabel", "Example Power");
+        Object.keys(picks).forEach(function (p) { if (p !== left) choose(p, picks[p]); });
+        q("#supSave").click(); await sleep(20); window.__ap_form[left] = vis("#supErr") ? text("#supErr") : "saved"; q("#supCancel").click();
+      }
+    },
+    // The second tap of a double tap lands on the confirmation that has just opened.
+    doubleTap: async function () {
+      q("[data-approve=courier-fake0000000304]").click(); await sleep(200); q("#dlgOk").click(); await sleep(20);
+      window.__ap_form = { open: vis("#overlay"), calls: calls.filter(function (c) { return c.tool === "update_values"; }).length };
+      await sleep(400); q("#dlgOk").click(); await sleep(20); await settle();
+    },
+    confirm: async function () { await okReady(); q("#dlgOk").click(); await sleep(20); await settle(); },
     raceCross: async function () { poke("Suppliers", 5, SUP_HEAD, "match_value", "accounts@example.com"); },
     raceUsed: async function () {
       // The page offers Approve on the good bill; the sync refuses a tick on it before the person confirms.
       q("[data-approve=courier-fake0000000008]").click(); await sleep(20);
       poke("Approvals", 5, HEAD, "note", USED);
-      q("#dlgOk").click(); await sleep(20); await settle();
+      await okReady(); q("#dlgOk").click(); await sleep(20); await settle();
     },
-    approveFirst: async function () { q("[data-approve]").click(); await sleep(20); q("#dlgOk").click(); await sleep(20); await settle(); },
-    undoFirst: async function () { await view("Posted"); q("[data-undo]").click(); await sleep(20); q("#dlgOk").click(); await sleep(20); await settle(); },
+    approveFirst: async function () { q("[data-approve]").click(); await sleep(20); await okReady(); q("#dlgOk").click(); await sleep(20); await settle(); },
+    undoFirst: async function () { await view("Posted"); q("[data-undo]").click(); await sleep(20); await okReady(); q("#dlgOk").click(); await sleep(20); await settle(); },
     addSupFirst: async function () {
       q("[data-addsup]").click(); await sleep(20);
       window.__ap_form = { source: q("#supSource").value, match: q("#supMatch").value, label: q("#supLabel").value };
@@ -319,7 +412,7 @@
     setAccount: async function () { await openCodes("courier-fake0000000003"); choose("[data-pick=account_code]", "6200-000"); await sleep(20); await settle(); },
     raceAccount: async function () { poke("Approvals", 4, HEAD, "account_code", "6200-000"); },
     approveCourier: async function () {
-      q("[data-approve=courier-fake0000000003]").click(); await sleep(20); q("#dlgOk").click(); await sleep(20); await settle();
+      q("[data-approve=courier-fake0000000003]").click(); await sleep(20); await okReady(); q("#dlgOk").click(); await sleep(20); await settle();
     },
     editSupRaced: async function () {
       await view("Supplier table"); q("[data-editsup='2']").click(); await sleep(20);
@@ -376,7 +469,7 @@
     var out = {
       phase: phase(), msg: msg, msgKind: (document.querySelector("#pageMsg .notice") || { className: "" }).className, work: ready, dialog: dialog,
       allDialog: window.__ap_all || null, form: window.__ap_form || null,
-      tablesMsg: vis("#tablesMsg") ? text("#tablesMsg") : "",
+      mix: window.__ap_mix || null, lists: vis("#listsAt") ? text("#listsAt") : null, tablesMsg: vis("#tablesMsg") ? text("#tablesMsg") : "",
       sheetLine: text("#sheetLine"), sheetLink: vis("#sheetLink") ? document.querySelector("#sheetLink").getAttribute("href") : null,
       pickOpen: vis("#pickOverlay"), pickErr: vis("#pickErr") ? text("#pickErr") : "",
       inputs: each("input:not([type=hidden])", function (n) { return n.id; }),
@@ -397,6 +490,8 @@
       out.wait = text("#wait"); out.noSup = vis("#noSup") ? text("#noSup") : null;
       out.approveAll = vis("#approveAllBtn") ? text("#approveAllBtn") : null; out.hiddenNote = text("#hiddenNote");
       out.approveIds = each("[data-approve]", function (b) { return [b.getAttribute("data-approve"), b.disabled]; });
+      out.codesIds = each("[data-codes]", function (b) { return b.getAttribute("data-codes"); });
+      out.addSupOff = each("[data-addsup], #noSup [data-editsup]", function (b) { return b.disabled; });
       out.addSupIds = each("[data-addsup]", function (b) { return b.getAttribute("data-addsup"); });
       out.noSupEdit = each("#noSup [data-editsup]", function (b) { return b.getAttribute("data-editsup"); });
       out.flagChips = each("#noSup td[data-l='To check'] .pill.crit, #wait td[data-l='To check'] .pill.crit", function (c) { return c.textContent; });
@@ -424,6 +519,7 @@
       if (window.innerWidth > 640) offered.status = choices(filter("status"));
       seen.other = document.documentElement.scrollWidth;
       await view("Supplier table"); look(); out.sup = text("#sup"); rowFacts(rows, "sup", "#supTable tbody tr");
+      out.editOff = each("#sup [data-editsup]", function (b) { return b.disabled; });
       seen.sup = document.documentElement.scrollWidth;
     }
     out.rows = rows; out.widths = seen; out.offered = offered; out.xss = window.__xss || null; out.callsAfter = calls.length;

@@ -67,7 +67,7 @@ td.act .under { max-width: 230px; }
 <div class="wrap" id="app">
   <div id="top"></div>
   <div id="bar"></div>
-  <p class="facts"><span id="sheetLine">Finding the Sheet…</span><span id="readAt">Not read yet</span><a id="sheetLink" href="#" target="_blank" rel="noopener" hidden>Open the Sheet ↗</a></p>
+  <p class="facts"><span id="sheetLine">Finding the Sheet…</span><span id="readAt">Not read yet</span><span id="listsAt" hidden></span><a id="sheetLink" href="#" target="_blank" rel="noopener" hidden>Open the Sheet ↗</a></p>
   <div id="pageMsg" hidden></div>
   <div id="tablesMsg" hidden></div>
   <main id="work" class="wrap" hidden></main>
@@ -462,6 +462,10 @@ td.act .under { max-width: 230px; }
     const note = String(r.note || '');
     return r.status === 'WAITING' && note.startsWith(NOTE_NOT_SENT) && note.includes(TICK_USED);
   }
+  // Without the supplier table or the AutoCount lists no bill can be approved or have its codes changed (Sync refuses
+  // such a tick, and the tick is then used up). Consignment invoices need neither.
+  function billLocked(r) { return r.bill && !(state.sup && state.lists); }
+  function missingTables(t) { return [t.sup ? '' : 'the supplier table', t.lists ? '' : 'the AutoCount lists'].filter(Boolean).join(' and '); }
   function billProblems(r) { return r.bill ? CODES.map((n) => codeProblem(n, r[n])).filter(Boolean) : []; }
 
   // ---------- rendering ----------
@@ -472,7 +476,7 @@ td.act .under { max-width: 230px; }
   };
   const VIEWS = { approve: 'To approve', posted: 'Posted', other: 'Held and other', suppliers: 'Supplier table' };
   const NO_FILTER = { due: '', source: '', supplier: '', check: '', status: '', supRow: '', fix: '' };
-  const ui = { view: 'approve', open: {}, filter: Object.assign({}, NO_FILTER) };
+  const ui = { view: 'approve', open: {}, filter: Object.assign({}, NO_FILTER), drawn: { ids: [], hidden: 0 } };
   let top = null, foot = null, bar = null, cols = null;
 
   function plural(n, one, many) { return n + ' ' + (n === 1 ? one : many || one + 's'); }
@@ -490,8 +494,8 @@ td.act .under { max-width: 230px; }
     const tickedRows = rows.filter((r) => usable(r) && r.status === 'WAITING' && (r.approve || r.undo));
     const posted = rows.filter((r) => usable(r) && r.status === 'POSTED');
     const other = rows.filter((r) => !noSup.includes(r) && !waiting.includes(r) && !tickedRows.includes(r) && !posted.includes(r));
-    // Approve all takes only rows that can be approved as they stand (bills with good codes).
-    const approvable = waiting.filter((r) => !tickUsedUp(r) && !billProblems(r).length && (!r.bill || state.lists));
+    // Approve all takes only rows that can be approved as they stand (bills with good codes, and both tables read).
+    const approvable = waiting.filter((r) => !tickUsedUp(r) && !billLocked(r) && !billProblems(r).length);
     return { noSup, waiting, tickedRows, posted, other, approvable };
   }
 
@@ -590,10 +594,11 @@ td.act .under { max-width: 230px; }
     return td('Due', [day(r.due_date) || '\u2014', late ? under(['Past due'], 'c') : null], 'nowrap');
   }
   function flagPills(r) { return r.flags.map((f) => pill(FLAG_WORDS[f] || f, 'crit')); }
-  function checkCell(r, more) {
+  // why: a note that says what went wrong, shown under the marks.
+  function checkCell(r, why) {
     const list = (r.bill ? [] : [checkMatch(r) ? pill('Matches our sales report', 'ok') : pill('Check: ' + (String(r.check_result || '').trim().toUpperCase() || 'none'), 'crit')])
-      .concat(flagPills(r), more || []);
-    return td('To check', [list.length ? el('div', { class: 'pills' }, list) : el('span', { class: 'muted', text: 'Nothing found' })]);
+      .concat(flagPills(r));
+    return td('To check', [list.length ? el('div', { class: 'pills' }, list) : why ? null : el('span', { class: 'muted', text: 'Nothing found' }), why ? under([raw(why)], 'c') : null]);
   }
   function codeLine(name, value) {
     const l = state.lists, item = l && (name === 'creditor_code' ? l.creditor[value] : name === 'account_code' ? l.account[value] : l.tax[value]);
@@ -633,6 +638,8 @@ td.act .under { max-width: 230px; }
         detail: state.tablesErr + ' Consignment invoices can still be approved; bills cannot be changed or approved here until this is fixed.' }));
       tm.hidden = false;
     } else { tm.hidden = true; tm.replaceChildren(); }
+    $('listsAt').hidden = !state.lists;
+    if (state.lists) $('listsAt').textContent = 'AutoCount lists as at ' + (state.lists.as_at ? stamp(state.lists.as_at) : 'unknown');
     main.replaceChildren(...[summary(g)].concat(ui.view === 'posted' ? postedPanel(g) : ui.view === 'other' ? otherPanel(g) : ui.view === 'suppliers' ? supplierPanel() : [noSupPanel(g), waitPanel(g)]).filter(Boolean));
     cols.dress(main);
     main.querySelectorAll('[data-approve],[data-undo],[data-addsup],[data-editsup],[data-codes],#approveAllBtn,#supAddBtn')
@@ -653,15 +660,17 @@ td.act .under { max-width: 230px; }
     ]);
   }
 
+  // The supplier-table form offers codes from the AutoCount lists: without them its buttons are off.
+  function needsLists() { return state.lists ? {} : { 'data-blocked': '1' }; }
   function noSupPanel(g) {
     if (!g.noSup.length) return null;
     const rows = g.noSup.filter(shown).map((r) => {
       const f = noSupplierFacts(r), acts = [];
       if (r.approve || r.undo) acts.push(pill('Box ticked', 'crit'), under(['A tick here does nothing: clear it in the Sheet.']));
-      if (state.sup && f.reason !== 'creditor_missing') acts.push(btn('Add to supplier table', { 'data-addsup': r.row_id }, 'primary'));
+      if (state.sup && f.reason !== 'creditor_missing') acts.push(btn('Add to supplier table', Object.assign({ 'data-addsup': r.row_id }, needsLists()), 'primary'));
       else if (state.sup && f.reason === 'creditor_missing') {
         const hits = supplierHits(state.sup, r.source, [f.reg, f.sender]);
-        if (hits.length === 1) acts.push(btn('Change the creditor', { 'data-editsup': String(hits[0].row_number) }));
+        if (hits.length === 1) acts.push(btn('Change the creditor', Object.assign({ 'data-editsup': String(hits[0].row_number) }, needsLists())));
         acts.push(under(['Or ask accounts to create creditor ' + (f.creditor || '?') + ' in AutoCount.']));
       }
       return el('tr', { 'data-row': r.row_id }, [who(r), dueCell(r), td('What is missing', [raw(r.note || '\u2014', 'note')], 'wide'), checkCell(r), amountCell(r), td('', acts, 'act')]);
@@ -677,14 +686,14 @@ td.act .under { max-width: 230px; }
     const all = g.waiting.length + g.tickedRows.length, rows = [];
     const span = 6, list = g.waiting.filter(shown), late = g.tickedRows.filter(shown);
     list.forEach((r) => {
-      const problems = billProblems(r), used = tickUsedUp(r), blocked = used || (r.bill && (!state.lists || problems.length));
+      const problems = billProblems(r), used = tickUsedUp(r), locked = billLocked(r), blocked = used || locked || problems.length;
       const why = [used ? TICK_USED_UP : '', problems.length ? 'Fix first: ' + problems.join('; ') + '.' : '',
-        r.bill && !state.lists ? 'The AutoCount lists could not be read.' : ''].filter(Boolean).join(' ');
-      const open = r.bill && state.lists && (r.row_id in ui.open ? ui.open[r.row_id] : problems.length > 0);
+        locked ? 'Bills are on hold: ' + missingTables(state) + ' could not be read.' : ''].filter(Boolean).join(' ');
+      const open = r.bill && !locked && (r.row_id in ui.open ? ui.open[r.row_id] : problems.length > 0);
       const approve = btn('Approve', { 'data-approve': r.row_id, 'aria-label': 'Approve ' + labelOf(r) }, 'primary');
       if (blocked) approve.setAttribute('data-blocked', '1');
       rows.push(el('tr', { 'data-row': r.row_id, class: open ? 'has-open' : '' }, [who(r), dueCell(r),
-        td('Posts to', r.bill ? CODES.map((n) => codeLine(n, r[n])).concat(state.lists ? btn(open ? 'Close codes' : 'Change codes', { 'data-codes': r.row_id, 'data-fk': 'codes-' + r.row_id, 'aria-expanded': String(Boolean(open)) }, 'lnk') : null)
+        td('Posts to', r.bill ? CODES.map((n) => codeLine(n, r[n])).concat(!locked ? btn(open ? 'Close codes' : 'Change codes', { 'data-codes': r.row_id, 'data-fk': 'codes-' + r.row_id, 'aria-expanded': String(Boolean(open)) }, 'lnk') : null)
           : [el('span', { class: 'muted', text: 'No codes to set here' })], 'wide'),
         checkCell(r), amountCell(r), td('', [approve, blocked ? under([why], 'c') : null], 'act')]));
       if (open) rows.push(codeRow(r, span));
@@ -697,6 +706,7 @@ td.act .under { max-width: 230px; }
       rows.push(el('tr', { 'data-row': r.row_id }, [who(r), dueCell(r), td('Posts to', r.bill ? CODES.map((n) => codeLine(n, r[n])) : [el('span', { class: 'muted', text: 'No codes to set here' })], 'wide'), checkCell(r), amountCell(r), td('', [s[0], under([s[1]])], 'act')]));
     });
     const ok = g.approvable.filter(shown), hidden = g.approvable.length - ok.length;
+    ui.drawn = { ids: ok.map((r) => r.row_id), hidden };
     return panel('wait', 'Waiting for approval', 'Open the bill before you approve. ' + countWords(list.length + late.length, all, 'invoice'),
       ok.length > 1 ? [btn('Approve all ' + ok.length + (hidden ? ' on screen' : ''), { id: 'approveAllBtn' }, 'boxed')] : null, [
         hidden && ok.length > 1 ? el('p', { class: 'small', id: 'hiddenNote', text: hiddenWords(hidden) }) : null,
@@ -706,21 +716,29 @@ td.act .under { max-width: 230px; }
           'A red mark under To check is something the reader found odd on the bill. Consignment invoices were compared with our own sales report.',
           'Approve all takes only the invoices on screen that can be approved as they stand. It lists them before anything is ticked.'])]);
   }
+  // The sync writes "Undo refused (why): what to do" as the row's note, and takes the note away once Undo is cleared.
+  function undoRefused(r) { return String(r.note || '').startsWith('Undo refused'); }
+  function undoCell(r) {
+    const refused = undoRefused(r);
+    if (r.undo) return td('', refused ? [pill('Undo refused', 'crit'), under(['Clear Undo in the Sheet.'])] : [pill('Undo asked', 'warn'), under(['Waiting for the next sync.'])], 'act');
+    return td('', [btn('Undo', { 'data-undo': r.row_id, 'aria-label': 'Undo ' + labelOf(r) }, 'danger'),
+      refused ? under(['Undo is cleared. Wait for the next sync, within about 15 minutes, before you ask again.']) : null], 'act');
+  }
   function postedPanel(g) {
-    const rows = g.posted.filter(shown).map((r) => el('tr', { 'data-row': r.row_id }, [who(r), td('AutoCount invoice', [raw(r.ac2_doc_no || '-')]), td('Posted on', [r.status_at ? stamp(r.status_at) : '\u2014']), amountCell(r),
-      r.undo ? td('', [pill('Undo asked', 'warn'), under(['Waiting for the next sync.'])], 'act') : td('', [btn('Undo', { 'data-undo': r.row_id, 'aria-label': 'Undo ' + labelOf(r) }, 'danger')], 'act')]));
+    const rows = g.posted.filter(shown).map((r) => el('tr', { 'data-row': r.row_id }, [who(r), dueCell(r), td('AutoCount invoice', [raw(r.ac2_doc_no || '-')]), td('Posted on', [r.status_at ? stamp(r.status_at) : '\u2014']),
+      checkCell(r, undoRefused(r) ? r.note : ''), amountCell(r), undoCell(r)]));
     return [panel('posted', 'Posted into AutoCount', 'Undo cancels the Purchase Invoice. Use it only for an invoice posted by mistake. ' + countWords(rows.length, g.posted.length, 'invoice'), null, [
-      rows.length ? table('postedTable', 'posted', [['Supplier and invoice'], ['AutoCount invoice'], ['Posted on'], ['Total (S$)', 'n'], ['Undo']], rows)
+      rows.length ? table('postedTable', 'posted', [['Supplier and invoice'], ['Due'], ['AutoCount invoice'], ['Posted on'], ['To check'], ['Total (S$)', 'n'], ['Undo']], rows)
         : g.posted.length ? empty('No posted invoice matches the filters.') : empty('No posted invoice in the Sheet.')])];
   }
   function otherPanel(g) {
     const rows = g.other.filter(shown).map((r) => {
       const note = !r.valid ? 'This row id was edited by hand: restore it from the Sheet\'s version history.'
         : r.duplicate ? 'This row id appears twice: delete the extra row in the Sheet.' : (r.note || '');
-      return el('tr', { 'data-row': r.row_id }, [who(r), td('Status', [el('div', { class: 'pills' }, [statusPill(r)].concat(flagPills(r)))]), td('Since', [r.status_at ? stamp(r.status_at) : '\u2014']), td('What to do', [raw(note || '\u2014', 'note')], 'wide'), amountCell(r)]);
+      return el('tr', { 'data-row': r.row_id }, [who(r), dueCell(r), td('Status', [el('div', { class: 'pills' }, [statusPill(r)].concat(flagPills(r)))]), td('Since', [r.status_at ? stamp(r.status_at) : '\u2014']), td('What to do', [raw(note || '\u2014', 'note')], 'wide'), amountCell(r)]);
     });
     return [panel('other', 'Held and other invoices', 'Each note says what to do next; act on it in the Sheet. ' + countWords(rows.length, g.other.length, 'invoice'), null, [
-      rows.length ? table('otherTable', 'other', [['Supplier and invoice'], ['Status'], ['Since'], ['What to do'], ['Total (S$)', 'n']], rows)
+      rows.length ? table('otherTable', 'other', [['Supplier and invoice'], ['Due'], ['Status'], ['Since'], ['What to do'], ['Total (S$)', 'n']], rows)
         : g.other.length ? empty('No invoice here matches the filters.') : empty('No other invoices.')])];
   }
   function supplierPanel() {
@@ -732,15 +750,14 @@ td.act .under { max-width: 230px; }
         td('Matches', s.match_value ? [raw(s.match_value)] : ['Every bill of this kind']),
         td('Posts to', CODES.map((n) => codeLine(n, s[n])).concat(s.nontax_code ? el('span', { class: 'code-line' }, ['No GST ', raw(s.nontax_code)]) : null), 'wide'),
         td('State', [bad ? pill(bad, s.problem ? 'crit' : 'warn') : pill('Ready', 'ok')]),
-        td('', [s.handling === 'post' ? btn('Edit', { 'data-editsup': String(s.row_number), 'aria-label': 'Edit ' + (s.supplier_label || 'row ' + s.row_number) }) : under(['Edit in the Sheet'])], 'act')]);
+        td('', [s.handling === 'post' ? btn('Edit', Object.assign({ 'data-editsup': String(s.row_number), 'aria-label': 'Edit ' + (s.supplier_label || 'row ' + s.row_number) }, needsLists())) : under(['Edit in the Sheet'])], 'act')]);
     });
     return [panel('sup', 'Supplier table', 'Which AutoCount creditor, account and tax code each kind of bill posts to. ' + countWords(rows.length, all.length, 'row'),
       state.sup && state.lists ? [btn('Add a supplier row', { id: 'supAddBtn' }, 'boxed')] : null, [
         rows.length ? table('supTable', 'sup', [['Supplier'], ['Matches'], ['Posts to'], ['State'], ['Edit']], rows)
           : all.length ? empty('No row matches the filters.') : empty(state.sup ? 'The supplier table is empty.' : 'The supplier table could not be read.'),
         how(['A row with no match value takes every bill of its kind. Give the registration number or the sender address when one kind has several suppliers.',
-          'The creditor must already exist in AutoCount; accounts create it there.',
-          state.lists ? 'AutoCount lists as at ' + (state.lists.as_at ? stamp(state.lists.as_at) : 'unknown') + '.' : 'The AutoCount lists could not be read.'])])];
+          'The creditor must already exist in AutoCount; accounts create it there.'])])];
   }
 
   // What each column means: the hint on the title and the list in "How this is worked out" are the same words.
@@ -764,7 +781,7 @@ td.act .under { max-width: 230px; }
   }
   function stop(kind, parts) {
     state.rows = []; state.col = null; state.sup = null; state.lists = null; state.stopped = parts.title;
-    $('work').hidden = true; $('tablesMsg').hidden = true;
+    $('work').hidden = true; $('tablesMsg').hidden = true; $('listsAt').hidden = true;
     $('readAt').textContent = 'Not read';
     renderBar();
     showSheetMeta();
@@ -775,16 +792,16 @@ td.act .under { max-width: 230px; }
   // The Suppliers and Lists tabs. A missing tab or a bad header leaves the approvals readable (consignment invoices
   // keep working) and says what is wrong; any other error stops the load like the Approvals tab.
   async function readTables() {
-    state.sup = null; state.lists = null; state.tablesErr = '';
-    const errs = [];
+    const out = { sup: null, lists: null, err: '' }, errs = [];
     for (const [tab, parser, key] of [[SUP_TAB, parseSuppliers, 'sup'], [LIST_TAB, parseLists, 'lists']]) {
-      try { state[key] = parser(await readTab(tab)); } catch (err) {
+      try { out[key] = parser(await readTab(tab)); } catch (err) {
         if (err && err.sheet) errs.push(err.sheet);
         else if (err && err.code === 'tool_error') errs.push('The ' + tab + ' tab is missing or cannot be read.');
         else throw err;
       }
     }
-    state.tablesErr = errs.join(' ');
+    out.err = errs.join(' ');
+    return out;
   }
 
   async function load(quiet) {
@@ -824,7 +841,8 @@ td.act .under { max-width: 230px; }
       }
       if (!quiet) showMsg('', { title: 'Reading the Sheet…' });
       const parsed = parse(await readSheet());
-      await readTables();
+      const tables = await readTables();
+      state.sup = tables.sup; state.lists = tables.lists; state.tablesErr = tables.err;
       state.rows = parsed.rows; state.col = parsed.col;
       $('readAt').textContent = 'Read at ' + new Date().toLocaleTimeString('en-SG', { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'Asia/Singapore' }) + ' SGT';
       if (!quiet) clearMsg();
@@ -869,6 +887,8 @@ td.act .under { max-width: 230px; }
     return guarded(async () => {
       const done = [], refused = [], unsure = [];
       const colName = kind === 'approve' ? 'approve' : 'undo';
+      // Read before the rows, so nothing comes between reading a row and ticking it.
+      const missing = kind === 'approve' && expected.some((w) => w.bill) ? missingTables(await readTables()) : '';
       const fresh = parse(await readSheet());
       const letter = colLetter(fresh.col[colName]);
       const plan = [];
@@ -879,6 +899,7 @@ td.act .under { max-width: 230px; }
         if (kind === 'approve' && (r.status !== 'WAITING' || r.approve || r.undo)) { refused.push([want.label, 'it is no longer waiting (now ' + (r.status || 'no status') + ')']); continue; }
         if (kind === 'undo' && (r.status !== 'POSTED' || r.undo)) { refused.push([want.label, 'it is no longer posted (now ' + (r.status || 'no status') + ')']); continue; }
         if (kind === 'approve' && tickUsedUp(r)) { refused.push([want.label, 'its last tick was not sent, and the next sync (within about 15 minutes) has to see the cleared box first']); continue; }
+        if (r.bill && missing) { refused.push([want.label, missing + ' could not be read']); continue; }
         if (money(r.total).n !== want.total_n) { refused.push([want.label, 'its total changed since you looked']); continue; }
         if (kind === 'approve' && CODES.some((n) => r[n] !== want.codes[n])) { refused.push([want.label, 'its AutoCount codes changed since you looked']); continue; }
         plan.push({ want, row_number: r.row_number });
@@ -906,6 +927,7 @@ td.act .under { max-width: 230px; }
   // One AutoCount code cell of a waiting bill.
   function setCode(rowId, name, value, seen) {
     return guarded(async () => {
+      const missing = missingTables(await readTables());
       const fresh = parse(await readSheet());
       const hits = fresh.rows.filter((r) => r.row_id === rowId);
       const r = hits[0];
@@ -915,6 +937,7 @@ td.act .under { max-width: 230px; }
       if (r.status !== 'WAITING' || r.approve || r.undo) return refuse('it is no longer waiting with both boxes clear');
       if (r[name] !== seen) return refuse('its ' + CODE_NAMES[name].toLowerCase() + ' changed in the Sheet since you looked (now ' + (r[name] || 'empty') + ')');
       if (value !== '' && !CODE_RE.test(value)) return refuse('that code is not valid');
+      if (missing) return refuse(missing + ' could not be read');
       await writeCells(TAB, colLetter(fresh.col[name]) + r.row_number, [[value]]);
       const after = parse(await readSheet()).rows.find((x) => x.row_number === r.row_number);
       if (!after || after.row_id !== rowId || after[name] !== value) {
@@ -985,7 +1008,7 @@ td.act .under { max-width: 230px; }
   }
 
   // ---------- dialogs ----------
-  let lastFocus = null;
+  let lastFocus = null, okTimer = 0;
   function openDialog(id, focusId) { lastFocus = document.activeElement; $(id).hidden = false; $(focusId).focus(); }
   function closeDialog(id) { $(id).hidden = true; if (lastFocus && lastFocus.focus && document.contains(lastFocus)) lastFocus.focus(); }
   function ask(title, intro, items, okText, onOk, danger) {
@@ -995,6 +1018,10 @@ td.act .under { max-width: 230px; }
     ok.textContent = okText;
     ok.className = danger ? 'danger' : 'primary';
     ok.onclick = () => { closeDialog('overlay'); onOk(); };
+    // The box opens under the finger on a phone: OK stays off long enough for the second tap of a double tap.
+    ok.disabled = true;
+    clearTimeout(okTimer);
+    okTimer = setTimeout(() => { ok.disabled = false; }, 500);
     openDialog('overlay', 'dlgCancel');
   }
   $('dlgCancel').addEventListener('click', () => closeDialog('overlay'));
@@ -1064,7 +1091,7 @@ td.act .under { max-width: 230px; }
 
   function labelOf(r) { return (r.supplier || 'Unknown supplier') + ' invoice ' + (r.invoice_no || '-') + ', ' + money(r.total).text; }
   function expect(r) {
-    return { row_id: r.row_id, total_n: money(r.total).n, label: labelOf(r),
+    return { row_id: r.row_id, bill: r.bill, total_n: money(r.total).n, label: labelOf(r),
       codes: Object.fromEntries(CODES.map((n) => [n, r[n]])) };
   }
 
@@ -1081,7 +1108,7 @@ td.act .under { max-width: 230px; }
     if (e.target.closest('#approveAllBtn')) { approveAll(); return; }
     if (a) {
       const r = state.rows.find((x) => x.row_id === a.getAttribute('data-approve'));
-      if (!r || r.status !== 'WAITING' || tickUsedUp(r) || (r.bill && (!state.lists || billProblems(r).length))) return;
+      if (!r || r.status !== 'WAITING' || tickUsedUp(r) || billLocked(r) || billProblems(r).length) return;
       const items = [labelOf(r)].concat(r.bill ? ['Creditor ' + r.creditor_code + ', account ' + r.account_code + ', tax code ' + r.tax_code] : []);
       ask('Approve this invoice?', 'It will be posted into AutoCount as a Purchase Invoice on the poster\'s next run.', items, 'Approve', () => tick('approve', [expect(r)], a));
     } else if (u) {
@@ -1099,8 +1126,10 @@ td.act .under { max-width: 230px; }
         Object.fromEntries(SUP_HEADERS.map((n) => [n, s[n]])));
     }
   });
+  // Exactly the rows that were drawn with the button. The filter is not worked out again here: a due date moves to
+  // another choice at midnight, while the page still shows yesterday's rows.
   function approveAll() {
-    const every = groups().approvable, list = every.filter(shown), hidden = every.length - list.length;
+    const { ids, hidden } = ui.drawn, list = groups().approvable.filter((r) => ids.includes(r.row_id));
     if (!list.length || state.busy) return;
     ask('Approve ' + list.length + ' invoice' + (list.length === 1 ? '' : 's') + '?', 'Each one will be posted into AutoCount as a Purchase Invoice on the poster\'s next run. These are the ' + list.length + ' on screen.' + (hidden ? ' ' + hiddenWords(hidden) : ''),
       list.map(labelOf), 'Approve all', () => tick('approve', list.map(expect), $('approveAllBtn')));

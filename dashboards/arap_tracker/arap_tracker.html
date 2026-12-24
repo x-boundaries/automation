@@ -693,10 +693,10 @@ td.note-txt { min-width: 220px; overflow-wrap: anywhere; }
     renderBar(); renderNotices(); renderDates();
     // Totals wait for the saved start dates (at most 10 s), so figures never show on the wrong date basis.
     if (state.settings.state === "loading") put(main, [h("div", { class: "empty", text: "Reading saved start dates\u2026" })]);
-    else if (state.view === "notes") put(main, [followUpsView(), notesView()]);
+    else if (state.view === "notes") put(main, [freshRow(), followUpsView(), notesView()]);
     else {
       var code = state.detail[state.view], P = code && state.model[state.view].parties[code];
-      put(main, P ? [accountView(state.view, code)] : sideView(state.view));
+      put(main, P ? [freshRow(), accountView(state.view, code)] : sideView(state.view));
     }
     dress(main);
     if (fk) { var el = main.querySelector('[data-fk="' + fk.replace(/["\\]/g, "\\$&") + '"]'); if (el) { el.focus({ preventScroll: true }); if (sel) el.setSelectionRange(sel[0], sel[1]); } }
@@ -861,6 +861,8 @@ td.note-txt { min-width: 220px; overflow-wrap: anywhere; }
     if (ms <= 0) return "The next update was due at " + fmtTime(f.next_run_local) + (m ? ", " + m + " min ago" : "") + ". Press Reload to check.";
     return "Next update at " + fmtTime(f.next_run_local) + (m ? ", in " + m + " min" : "");
   }
+  // paintFresh fills this line. Every view has it, so a late or failed file is said wherever its figures show.
+  function freshRow() { return h("div", { class: "facts", id: "freshLine" }); }
   function paintFresh() {
     var f = state.feed, line = $("freshLine");
     if (!f) return;
@@ -891,7 +893,7 @@ td.note-txt { min-width: 220px; overflow-wrap: anywhere; }
     var invoiceTotal = BANDS.reduce(function (s, k) { return s + M.schedule[k].total; }, 0), bills = side === "ar" ? "Invoices" : "Bills";
     return [
       h("section", { class: "panel", "aria-labelledby": side + "Head" }, [
-        h("div", { class: "facts", id: "freshLine" }),
+        freshRow(),
         h("h1", { id: side + "Head", text: headline(side, T) }),
         h("div", { class: "figs" }, [
           fig(bills + " before credits", s$(invoiceTotal), { id: side + "Invoices" }),

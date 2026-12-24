@@ -16,13 +16,17 @@
     savedates: { steps: "savedates" }, cleardates: { dates: { ar_start_date: "2026-08-15", ap_start_date: "2026-05-01" }, steps: "cleardates" },
     savenotes: { steps: "savenotes" }, savefails: { saveError: true, steps: "savenotes" },
     notes: { steps: "notes" }, filters: { steps: "filters" }, layout: { steps: "layout" },
+    // The file's age and its last run, on every view; a file with 60 customers; the shown order of the list.
+    fresh: { steps: "everyView" }, late: { now: "2026-11-17T16:00:00+08:00", steps: "everyView" }, old: { now: "2026-11-19T09:00:00+08:00", steps: "everyView" },
+    failed: { run: { status: "failed", finished_at: "2026-11-17T14:40:00+08:00", failure_class: "made_up" }, steps: "everyView" },
+    paid: { feed: "paid", steps: "everyView" }, many: { feed: "many", steps: "many" }, sorts: { steps: "sorts" },
     nodb: { noDb: true, steps: "nodb" },
     ask: { steps: "ask" }, norules: { steps: "norules" },
     gate: { drive: "gate", locked: true }, nofolder: { drive: "nofolder", locked: true }, nomcp: { noMcp: true, locked: true }, testfeed: { drive: "testfeed", locked: true }
   };
   var scn = S[window.__AP_SCENARIO];
 
-  var Real = Date, off = Real.parse("2026-11-17T14:45:00+08:00") - Real.now();
+  var Real = Date, off = Real.parse(scn.now || "2026-11-17T14:45:00+08:00") - Real.now();
   function Fake() {
     var a = Array.prototype.slice.call(arguments);
     if (!(this instanceof Fake)) return new Real(Real.now() + off).toString();
@@ -46,9 +50,11 @@
     if (server === "Google Drive" && tool === "search_files") {
       if (/google-apps\.folder/.test(String(input.query || "")) && input.query.indexOf("title = 'AC2 ARAP Aging (latest)' and ") !== 0) throw new Error("another folder search: " + input.query);
       if (/google-apps\.folder/.test(String(input.query || ""))) return { payload: { files: scn.drive === "nofolder" ? [] : [{ id: "fold-1", title: "AC2 ARAP Aging (latest)", modifiedTime: "2026-11-17T06:30:00Z" }] } };
-      return { payload: { files: [{ id: "feed-1", title: "arap_dashboard_feed.json.gz", modifiedTime: "2026-11-17T06:30:06Z" }] } };
+      return { payload: { files: [{ id: "feed-1", title: "arap_dashboard_feed.json.gz", modifiedTime: "2026-11-17T06:30:06Z" }]
+        .concat(scn.run ? [{ id: "run-1", title: "last_run_status.json", modifiedTime: "2026-11-17T06:40:00Z" }] : []) } };
     }
-    if (server === "Google Drive" && tool === "download_file_content") return { payload: { content: window.__ARAP_FEED[scn.drive === "testfeed" ? "test" : "live"] } };
+    if (server === "Google Drive" && tool === "download_file_content" && input.fileId === "run-1") return { payload: { content: btoa(JSON.stringify(scn.run)) } };
+    if (server === "Google Drive" && tool === "download_file_content") return { payload: { content: window.__ARAP_FEED[scn.drive === "testfeed" ? "test" : scn.feed || "live"] } };
     throw new Error("the page called " + server + " " + tool);
   } };
 
@@ -94,6 +100,7 @@
   function q(sel, root) { var n = (root || document).querySelector(sel); if (!n) throw new Error("missing " + sel); return n; }
   function all(sel, root) { return Array.prototype.slice.call((root || document).querySelectorAll(sel)); }
   function text(n) { return n ? n.textContent.replace(/\s+/g, " ").trim() : null; }
+  function vis(n) { return !n.closest("[hidden]") && n.getClientRects().length > 0; }
   function num(n) { return n ? text(n).replace(/S\$/g, "").trim() : null; }
   async function press(sel) { (typeof sel === "string" ? q(sel) : sel).click(); await sleep(0); }
   async function view(name) { await press(all("#top button").filter(function (b) { return text(b) === name; })[0]); await sleep(5); }
@@ -134,6 +141,13 @@
     }
     return out;
   }
+  // The words around the figures: the headline, the first figure and every line that says what is left out or wrong.
+  function said(side) {
+    var by = function (id) { var n = document.getElementById(id); return n ? text(n) : null; };
+    return { head: by(side + "Head"), before: [text(q("#" + side + "Invoices").previousElementSibling), num(q("#" + side + "Invoices"))],
+      facts: all("#main > section:first-child > p.facts").map(text), months: by(side + "MonthCheck") };
+  }
+  function listed(side) { return all("#" + side + "List tbody tr").map(function (r) { return r.getAttribute("data-code"); }); }
   function noteTables() { var out = {}; ["followTable", "allNotes"].forEach(function (id) { out[id] = all("#" + id + " tbody tr").map(text); }); return out; }
   var SIDE = { ar: "Money in", ap: "Money out" };
   var STEPS = {
@@ -154,7 +168,35 @@
     notes: async function () {
       await view("Notes"); var out = { page: text(q("#main")), offered: { party: choices("nparty"), side: choices("nside"), state: choices("nstate") } };
       out.tables = noteTables();
-      await pick("nstate", "Settled in AutoCount"); out.settled = noteTables();
+      await pick("nstate", "Settled in AutoCount"); out.settled = noteTables(); await pick("nstate", "Open or settled");
+      await pick("nside", "Money out"); out.out = noteTables(); await press('[data-xbt-filter="nside"] .fb-b'); await press(all('[data-xbt-filter="nside"] .fb-opt').filter(function (o) { return text(o) === "Money in"; })[0]); out.in = noteTables();
+      return out;
+    },
+    // What the page says about the file on each view: the line with its age, the red words in it, and the notices.
+    everyView: async function () {
+      var out = {}, see = function (name) {
+        var n = q("#freshLine");
+        out[name] = { pill: text(q(".pill", n)), kind: q(".pill", n).className, line: text(n), seen: n.getClientRects().length > 0, count: all("#freshLine").length, notices: vis(q("#notices")) ? text(q("#notices")) : "" };
+      };
+      for (var v of ["Money in", "Money out", "Notes"]) { await view(v); see(v); }
+      await view("Money in"); await press('#arList [data-party="DEBT-A01"]'); see("customer"); await press('[data-act="close-detail"]');
+      await view("Money out"); await press('#apList [data-party="CRED-B01"]'); see("supplier");
+      return out;
+    },
+    many: async function () {
+      await view("Money in"); var out = { first: listed("ar").length, count: text(q("#arListCount")), button: text(q('[data-act="list-all"]')) };
+      await press('[data-act="list-all"]'); out.all = listed("ar").length; out.after = all('[data-act="list-all"]').length;
+      return out;
+    },
+    sorts: async function () {
+      var out = {};
+      for (var s of ["ar", "ap"]) {
+        await view(SIDE[s]); await press('[data-zero="1"]'); out[s] = { start: listed(s) };
+        for (var k of ["name", "outstanding", "overdue", "oldest", "unapplied", "docs"]) for (var n of [1, 2]) {
+          await press("#" + s + 'List [data-sort="' + k + '"]');
+          out[s][k + " " + q("#" + s + 'List [data-sort="' + k + '"]').closest("th").getAttribute("aria-sort")] = listed(s);
+        }
+      }
       return out;
     },
     filters: async function () {
@@ -185,7 +227,7 @@
       for (var i = 0; i < 400 && q("#app").hidden && !(scn.locked && i > 60); i++) await sleep(25);
       await sleep(40);
       var out = { appHidden: q("#app").hidden };
-      if (scn.side) { await view(SIDE[scn.side]); out.facts = {}; for (var b of ["month", "due", "doc"]) out.facts[b] = await facts(scn.side, b); }
+      if (scn.side) { await view(SIDE[scn.side]); out.said = said(scn.side); out.facts = {}; for (var b of ["month", "due", "doc"]) out.facts[b] = await facts(scn.side, b); }
       if (scn.steps) out.did = await STEPS[scn.steps]();
       if (scn.locked) out.splash = q("#splash").innerText;
       out.errors = errs; out.drive = drive; out.used = used; out.writes = writes; out.asked = asked.length; out.tools = tools.length;
