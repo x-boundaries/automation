@@ -257,7 +257,7 @@ def _matches(name: str, found: Any, wanted: str) -> bool:
             return Decimal(str(found)) == Decimal(wanted)
         except InvalidOperation:
             return False
-    return str(found).strip() == wanted
+    return str(found).strip() == wanted.strip()  # a code of the book can start or end with a blank
 
 
 def _cell(name: str, item: Mapping[str, Any], unit: Mapping[str, Any]) -> Any:

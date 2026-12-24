@@ -339,6 +339,33 @@ class RunTests(ProbeCase):
                     self.assertEqual(out["facts"]["required_fields"]["accepted_with"], ["ItemCode"])
                     self.assertEqual((bridge.most_items, book.codes()), (1, []))
 
+    def test_a_code_with_a_blank_at_either_end_is_proved_when_the_book_kept_it(self):
+        blanks = {"ItemGroup": "GRP-EX2 ", "ItemType": " TYPE-EX3", "UOM": "UNIT "}
+        for name, sent in blanks.items():
+            for ignores in ((), (name,)):
+                with self.subTest(name=name, ignores=ignores):
+                    others = {**support.OTHER, name: sent}
+                    bridge = FakeBridge(book := Book(others=others), last=dict(support.FIRST), ignores=ignores)
+                    code, out = self.main("run", "--write", book=book, bridge=bridge)
+                    used = [payload["fields"][name] for operation, payload in bridge.calls if operation in ("required", "create")]
+                    self.assertIn(sent, used)
+                    wanted = (2, "reads_back_different") if ignores else (0, "proved")
+                    self.assertEqual((code, out["facts"]["fields"][name]["outcome"]), wanted, out["facts"]["fields"][name])
+
+    def test_after_a_refusal_that_was_not_clear_the_full_item_is_still_made(self):
+        no_right = {**MISSING, "code": "ac2_refused_no_access_right", "hints": "access_right"}
+
+        def unclear(bridge, payload):
+            names = payload["tries"][1]
+            bridge._save(payload["fields"], only=names)
+            return {"tries": [{"fields": payload["tries"][0], "saved": False, "refusal": no_right}, {"fields": names, "saved": True, "refusal": None}]}
+
+        bridge = FakeBridge(book := Book(), required=unclear)
+        code, out = self.main("run", "--write", book=book, bridge=bridge)
+        facts = out["facts"]
+        self.assertEqual((facts["required_fields"]["outcome"], facts["create"], facts["not_proved"]), ("refused_unclear", {"saved": True}, []))
+        self.assertEqual((code, out["ok"], facts["duplicate"]["outcome"], out["item_left"], book.codes()), (2, False, "refused", "none", []))
+
     def test_without_a_clear_first_item_the_full_item_is_not_made(self):
         def silent(bridge, payload):
             bridge._save(payload["fields"], only=("ItemCode",))
