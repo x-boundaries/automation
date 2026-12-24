@@ -58,7 +58,7 @@
         out += '<div class="scroll"><table class="report" data-tkey="rpt-' + esc(t.key) + '"><thead><tr>' + t.columns.map(function (c, j) {
           return "<th" + (numeric[j] ? ' class="n"' : "") + ">" + esc(c) + "</th>";
         }).join("") + "</tr></thead><tbody>" + t.rows.map(function (row) {
-          return "<tr" + (row.total ? ' class="total"' : "") + "><td>" + esc(row.label) + "</td>" + row.cells.map(function (c, j) { return "<td" + (numeric[j + 1] ? ' class="n"' : "") + ">" + esc(c) + "</td>"; }).join("") + "</tr>";
+          return "<tr" + (row.total ? ' class="total"' : "") + "><td data-raw>" + esc(row.label) + "</td>" + row.cells.map(function (c, j) { return "<td" + (numeric[j + 1] ? ' class="n"' : "") + ">" + esc(c) + "</td>"; }).join("") + "</tr>";
         }).join("") + "</tbody></table></div>";
       }
       return out + env.howBox(t.how) + "</div>";

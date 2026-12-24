@@ -100,6 +100,7 @@ class SharedLookInTheBrowser(unittest.TestCase):
                 t = r["table"]
                 self.assertEqual(t["title"], "Shops, 1 to 20 Nov 2026")
                 self.assertEqual(t["cell"], ["5 Oct 2026", "2026-10-05"], "the cell still sorts by its date")
+                self.assertEqual(t["raw"], ["Shop A 2026-11 2026-11-09", None], "a number marked data-raw is never read as a date")
                 self.assertEqual((t["transform"], t["extra"]), ("none", "none"))
                 self.assertLessEqual(t["wide"], 0)
         self.assertEqual(self.phone["table"]["pin"], "sticky")

@@ -264,7 +264,7 @@
     var rows = itemRows(v, sel), cols = itemColumns(v), key = sel.sort || "net", dir = sel.dir || -1, shown = sel.all ? rows : rows.slice(0, LONG), more = cols.some(function (c) { return c[3]; });
     function cell(i, c) {
       var x = c[3] ? " x" : "", val = c[0].indexOf("by:") === 0 ? i.by[c[0].slice(3)] || 0 : i[c[0]];
-      if (c[2] === "item") return "<td>" + ui.esc(i.code) + '<div class="muted small" data-xsub="Description">' + ui.esc(i.description) + (i.gift ? " \u00b7 free gift" : "") + "</div></td>";
+      if (c[2] === "item") return "<td data-raw>" + ui.esc(i.code) + '<div class="muted small" data-xsub="Description">' + ui.esc(i.description) + (i.gift ? " \u00b7 free gift" : "") + "</div></td>";
       if (c[2] === "text") return "<td" + (x ? ' class="x"' : "") + ">" + ui.esc(val) + "</td>";
       return num(ui, val, c[2] === "units" ? units(val) : c[2] === "pct" ? pct(val) : money(val), x);
     }

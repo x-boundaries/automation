@@ -9,7 +9,8 @@
  * One dictionary for the hint on a column title and for the list in the table's own "How this is worked out" box,
  * so the words never differ. A table is found by data-tkey, else its id, else "top" for class top; a key that ends
  * in * covers every table whose key starts so. dress also writes ISO dates in plain words and keeps each table's
- * notes inside its box. XBColumns.dates(text) is the date part on its own.
+ * notes inside its box. Put data-raw on whatever holds a document number, a code or a name: its text is never reworded,
+ * because a number such as 2026-11 is not a date. XBColumns.dates(text) is the date part on its own.
  * Only the words it is given and the page it is handed: no data, no network, no storage.
  */
 (function (root, factory) {
@@ -66,7 +67,7 @@
 
     function plainDates(root) {
       var w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT), n, list = [];
-      while ((n = w.nextNode())) if (/20\d\d/.test(n.nodeValue)) list.push(n);
+      while ((n = w.nextNode())) if (/20\d\d/.test(n.nodeValue) && !(n.parentNode.closest && n.parentNode.closest("[data-raw]"))) list.push(n);
       list.forEach(function (x) {
         var s = dates(x.nodeValue), td;
         if (s === x.nodeValue) return;
