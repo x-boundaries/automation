@@ -11,7 +11,7 @@ price lacks nothing, so the added part ends by itself once AutoCount is correcte
 Runbook: docs/autocount2-automation/sales_extract_runbook.md, "Goods from overseas suppliers".
 """
 
-from collections import defaultdict, namedtuple
+from collections import Counter, defaultdict, namedtuple
 from dataclasses import dataclass
 from decimal import Decimal
 
@@ -22,8 +22,9 @@ ZERO = Decimal(0)
 Movement = namedtuple("Movement", "key doc_type doc_key dtl_key day item location qty cost value order_ref doc_no")
 # One line of an overseas goods receipt or supplier invoice: the line amount as keyed, in S$.
 Receipt = namedtuple("Receipt", "doc_type dtl_key amount doc_no")
-# Units of one delivery order line taken into one invoice (the order moved the stock, the invoice did not).
-OrderLink = namedtuple("OrderLink", "doc_key item location order_line units doc_no", defaults=(None,))
+# Units of one delivery order line taken into one invoice (the order moved the stock, the invoice did not). day is the
+# invoice's: the sale is reported in its month.
+OrderLink = namedtuple("OrderLink", "doc_key item location order_line units day doc_no", defaults=(None,))
 Finding = namedtuple("Finding", "kind doc_type doc_key doc_no item day")
 
 LEFT_OUT = "receipt_left_out"
@@ -63,6 +64,10 @@ def sale_key(doc_type, doc_key, item, location):
     """One row of the line file. A till row has the till's location, not the ledger's, so it goes without."""
     kind = REPORTED_KINDS[doc_type]
     return kind, doc_key, name_key(item), "" if kind == "POS" else name_key(location)
+
+
+def month_of(day):
+    return day.year, day.month
 
 
 def _same(a, b):
@@ -105,12 +110,12 @@ class Result:
 class _Pool:
     """AutoCount's average of one item at one location: units, value and the missing part in that value."""
 
-    __slots__ = ("units", "value", "missing", "last", "cut", "cut_month")
+    __slots__ = ("units", "value", "missing", "last", "cut")
 
     def __init__(self):
         self.units = self.value = self.missing = ZERO
         self.last = (None, None)
-        self.cut, self.cut_month = ZERO, None  # how much of `missing` was already counted as cut from sales of that month
+        self.cut = {}  # month -> how much of `missing` was already counted as cut from sales reported in it
 
     def average(self):
         return (self.value / self.units, self.missing / self.units) if self.units > 0 else (None, None)
@@ -130,19 +135,19 @@ class _Pool:
         elif self.units == 0:
             sold_before += self.missing
             self.value = self.missing = ZERO
-        self.cut = min(self.cut, abs(self.missing))  # what has left cannot be cut again
+        if self.cut:  # what has left cannot be cut again
+            self.cut = {month: min(cut, abs(self.missing)) for month, cut in self.cut.items()}
         return sold_before
 
-    def cut_from_sale(self, m, wanted, given):
-        """How much a unit the limit cut from a sale, wanted and given being a unit too. It stays in the average, so the
-        next sale has it cut again. One amount can only be wrong once in a month, and never for more than is missing."""
-        if wanted == given or self.units <= 0:
+    def cut_from_sale(self, qty, wanted, given, units, month):
+        """How much a unit the limit cut from `units` of a movement of `qty`, wanted and given being a unit too. It stays in
+        the average, so the next sale has it cut again. One amount can only be wrong once in a month, and never for more
+        than is missing. The month is the one that reports the sale: an order's units count in the month of their invoice."""
+        if wanted == given or self.units <= 0 or not units:
             return ZERO
-        month, units = (m.day.year, m.day.month), abs(m.qty)
-        if month != self.cut_month:
-            self.cut, self.cut_month = ZERO, month
-        cut = min(abs(wanted - given) * units, max(abs(self.missing) - abs(given) * units - self.cut, ZERO))
-        self.cut += cut
+        counted, units = self.cut.get(month, ZERO), abs(units)
+        cut = min(abs(wanted - given) * units, max(abs(self.missing) - abs(given * qty) - counted, ZERO))
+        self.cut[month] = counted + cut
         return cut / units
 
     def add_value(self, value):
@@ -173,9 +178,13 @@ def _in_order(movements):
 class _Follower:
     """Walks the ledger once and gives every movement the missing part of its own units."""
 
-    def __init__(self, movements, receipts, item_costs):
+    def __init__(self, movements, receipts, item_costs, links):
         self.rows = _in_order(movements)
         self.item_costs = {name_key(item): cost for item, cost in item_costs.items()}
+        self.invoiced = defaultdict(Counter)  # delivery order line -> month of the invoice -> its units
+        for link in links:
+            self.invoiced[link.order_line][month_of(link.day)] += link.units
+        self.order_cuts = {}  # (delivery order line, month of the invoice) -> what the limit cut a unit
         self.findings = []
         self.pools = defaultdict(_Pool)
         self.moved = {}  # transfer -> (AutoCount's cost, cost used, missing part)
@@ -307,7 +316,8 @@ class _Follower:
         return m.cost, ZERO, "no history"
 
     def walk(self):
-        """Yields (movement, cost used, missing part a unit, how, what the limit cut a unit) for every movement with a quantity."""
+        """Yields (movement, cost used, missing part a unit, how, what the limit cut a unit) for every movement with a quantity.
+        A delivery order is no sale by itself: what was cut from it is in order_cuts, for each month that invoices it."""
         for m in self.rows:
             if m.doc_type not in KNOWN_KINDS and (m.cost or m.value):
                 self._find(UNKNOWN_KIND, m)
@@ -319,8 +329,11 @@ class _Follower:
             part, cut = wanted, ZERO
             if how in FROM_AVERAGE:
                 part, how = self._within_receipts(m, cost, wanted, how)
-                if m.doc_type in SALE_KINDS:
-                    cut = pool.cut_from_sale(m, wanted, part)
+                if m.doc_type in REPORTED_KINDS:
+                    cut = pool.cut_from_sale(m.qty, wanted, part, m.qty, month_of(m.day))
+                elif m.doc_type == "DO":
+                    for month, units in self.invoiced.get(m.dtl_key, {}).items():
+                        self.order_cuts[(m.dtl_key, month)] = pool.cut_from_sale(m.qty, wanted, part, units, month)
             if self.coming[place] and self.coming[place][-1] is m:
                 self.coming[place].pop()
             if how == IMPOSSIBLE_COST:
@@ -344,8 +357,8 @@ def follow(movements, receipts, item_costs, links):
     """Follow what the overseas receipts lack through every stock movement.
 
     movements: the whole ledger, any order. receipts: overseas receipt lines. item_costs: {item: the item list's
-    cost}. links: delivery order lines taken into invoices that are not cancelled."""
-    follower = _Follower(movements, receipts, item_costs)
+    cost}. links: delivery order lines taken into invoices that are not cancelled, any order."""
+    follower = _Follower(movements, receipts, item_costs, links)
     sales, orders = defaultdict(Sale), {}
     counts = dict.fromkeys(("followed", "estimates", "no_history"), 0)
 
@@ -375,5 +388,6 @@ def follow(movements, receipts, item_costs, links):
             add(sale_key(m.doc_type, m.doc_key, m.item, m.location), -m.qty, row).doc_no = m.doc_no
     for link in links:
         if link.order_line in orders:
-            add(sale_key("IV", link.doc_key, link.item, link.location), link.units, orders[link.order_line]).doc_no = link.doc_no
+            row = (*orders[link.order_line][:4], follower.order_cuts.get((link.order_line, month_of(link.day)), ZERO))
+            add(sale_key("IV", link.doc_key, link.item, link.location), link.units, row).doc_no = link.doc_no
     return Result(dict(sales), follower.findings, counts, follower.totals)

@@ -23,6 +23,7 @@ import zipfile
 from datetime import date, datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "scripts") not in sys.path:
@@ -1105,7 +1106,7 @@ def with_book(source, book, cancelled=()):
         "overseas_receipts": [{"DocType": r.doc_type, "DocNo": r.doc_no, "DtlKey": r.dtl_key, "Amount": r.amount} for r in book.receipts],
         "item_costs": [{"ItemCode": item, "Cost": cost} for item, cost in book.item_costs.items()],
         "order_links": [{"DocKey": k.doc_key, "DocNo": k.doc_no, "ItemCode": k.item, "Location": k.location, "OrderLine": k.order_line,
-                         "Units": k.units} for k in links]}
+                         "Units": k.units, "DocDate": k.day} for k in links]}
     return source
 
 
@@ -1394,6 +1395,28 @@ class OverseasCostTests(unittest.TestCase):
         self.assertRegex(self.feed["cost_note"], r" In December 2026, S\$\d+\.\d\d of cost could not be followed to a receipt, "
                                                  r"so its margin could be off by up to \d+\.\d\d points\.$")
 
+    def test_an_order_counts_in_the_note_of_its_invoices_month_and_never_more_than_is_missing(self):
+        """90 of 100 units left without a part, so 200.00 is on 10 units. 9 go on an order of 30 December that is invoiced
+        in January, and the last one is sold in January (#520 row 82)."""
+        book = Book(item_costs={"X": Decimal("48.40")})
+        book.start = datetime(2026, 10, 5)
+        book.overseas("X", 100, "50")
+
+        def at(made, cost, day):
+            book.movements[-1] = book.movements[-1]._replace(cost=Decimal(cost), day=day)
+            return made
+        for _ in range(90):
+            at(book.sale("X", 1), "48.40", book.movements[-1].day)
+        line = at(book.order("X", 9), "44.40", datetime(2026, 12, 30))
+        book.invoice(line, "X", 9, day=self.JANUARY)
+        at(book.sale("X", 1), "44.40", self.JANUARY)
+        with mock.patch.object(ext.OverseasCosts, "for_builder", autospec=True, side_effect=ext.OverseasCosts.for_builder) as told:
+            self.night(book)
+        months = ext.OverseasCosts.for_builder(*told.call_args.args)["months"]
+        off = {month: Decimal(c["could_be_off"]) for month, c in months.items()}
+        self.assertEqual(off["2026-12"], 0)
+        self.assertTrue(170 < off["2027-01"] <= 200, off)
+
     def test_a_damaged_file_of_an_open_month_is_read_again_and_of_a_kept_month_stops_the_night(self):
         book, wanted = self.ledger()
         self.night(book)
@@ -1432,7 +1455,8 @@ class OverseasQueryTests(unittest.TestCase):
             (1, "GR", 1, 11, "2026-10-01", "X", "HQ", 5, 48, 240), (2, "IV", 1, 21, "2026-10-02", "X", "HQ", -1, 48, -48),
             (3, "OS", 1, 31, "2026-10-02", "X", "SHOP", -1, 48, -48), (4, "CN", 1, 41, "2026-10-03", "X", "HQ", 1, 48, 48),
             (5, "SA", 1, 51, "2026-10-04", "X", "HQ", 0, 6, 6)]),
-        "IV": ("DocKey DocNo UDF_MpOrderId Cancelled", [(1, "IV-1", "M-1", "F"), (2, "IV-2", None, "F"), (3, "IV-UNDONE", None, "T")]),
+        "IV": ("DocKey DocNo DocDate UDF_MpOrderId Cancelled", [
+            (1, "IV-1", "2026-10-02", "M-1", "F"), (2, "IV-2", "2026-10-05", None, "F"), (3, "IV-UNDONE", "2026-10-05", None, "T")]),
         "CN": ("DocKey DocNo UDF_MpOrderId", [(1, "CN-1", "M-1")]), "Pos": ("DocKey DocNo", [(1, "POS-1")]),
         "GR": ("DocKey DocNo CurrencyCode Cancelled", [(1, "GR-1", "USD", "F"), (2, "GR-LOCAL", "SGD", "F"), (3, "GR-CANCELLED", "USD", "T")]),
         "GRDTL": ("DocKey DtlKey LocalSubTotal", [(1, 11, 250), (2, 12, 10), (3, 13, 10)]),
@@ -1470,7 +1494,8 @@ class OverseasQueryTests(unittest.TestCase):
 
     def test_only_delivery_order_lines_on_invoices_that_stand(self):
         self.assertEqual(self.rows("order_links"), [
-            {"DocKey": 2, "DocNo": "IV-2", "ItemCode": "X", "Location": "HQ", "OrderLine": 71, "Units": 2}])
+            {"DocKey": 2, "DocNo": "IV-2", "ItemCode": "X", "Location": "HQ", "OrderLine": 71, "Units": 2,
+             "DocDate": "2026-10-05"}])
 
 
 class ChannelArrivalTests(unittest.TestCase):
