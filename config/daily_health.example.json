@@ -20,7 +20,10 @@
     "energygrid_daily_bills": "REPLACE-WITH-ENERGYGRID-BILLS-TASK",
     "energygrid_retention": "REPLACE-WITH-ENERGYGRID-RETENTION-TASK",
     "drive_mirror": "XB Drive Mirror of main (weekly)",
-    "checker": "XB-DailyHealth"
+    "checker": "XB-DailyHealth",
+    "sales_weekly": "XB-SalesWeekly",
+    "stock_issues_monthly": "XB-StockIssuesMonthly",
+    "restock_list": "XB-RestockList"
   },
   "known_tasks": [],
   "expected": {
@@ -37,6 +40,9 @@
     "sales_alert_route": "not_installed",
     "sitegiant_orders": "not_installed",
     "ap_poster": "not_installed",
+    "sales_weekly": "not_installed",
+    "stock_issues_monthly": "not_installed",
+    "restock_list": "not_installed",
     "energygrid_daily_bills": "on",
     "energygrid_retention": "on",
     "courier_statements": "not_installed",
