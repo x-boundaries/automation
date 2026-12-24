@@ -28,7 +28,7 @@ WORKFLOW = json.loads(EXPORT.read_text(encoding="utf-8"))
 NODES = {n["name"]: n for n in WORKFLOW["nodes"]}
 LEVEL_HEADERS = [HEADERS[k] for k in WATCHED]
 RUN_ID = "rw-20261228T081500-a1b2c3"
-# As the real sheet is laid out: the levels after the retail price, UOM and Rate twice, the item code far right.
+# Shaped like the real sheet: the levels in the middle, UOM and Rate twice, prices and costs around them.
 HEADER_ROW = ["Name", "UOM", "Rate", "Retail Price (SGD)", *LEVEL_HEADERS, "Margin", "Unit Cost", "UOM", "Rate", "ItemCode"]
 SECRETS = ("77.7", "SECRET-NAME", "88.8", "99.9")  # a name, a price, a margin and a cost: never asked for
 
