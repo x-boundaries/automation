@@ -199,6 +199,23 @@ class Booked:
         documents = {l.doc_no for l in self.of("CN") if l.kind == "product" and l.code in items}
         return Booked([l for l in self.lines if l.doc_type != "CN" or l.doc_no not in documents])
 
+    @property
+    def unnamed_credit_notes(self):
+        """The credit notes without a unit of any item. Nobody can tell from them what came back."""
+        return set(self.documents("CN")) - {l.doc_no for l in self.of("CN") if l.kind == "product" and l.qty}
+
+    @property
+    def credited_at_its_own_price(self):
+        """Every credit note names an item, at the unit price it has on this invoice, and no discount the invoice lacks."""
+        value, invoiced, credited = Counter(), self.units("IV"), self.units("CN")
+        for l in self.lines:
+            if l.kind != "fee":
+                value[(l.doc_type, l.kind, l.code)] += abs(l.cents)
+        return not self.unnamed_credit_notes and all(  # one cent of rounding for each unit
+            abs(value[("CN", "product", code)] * invoiced[code] - value[("IV", "product", code)] * n) <= n * invoiced[code]
+            for code, n in credited.items()) and all(
+            cents <= value[("IV", kind, code)] for (doc_type, kind, code), cents in value.items() if (doc_type, kind) == ("CN", "discount"))
+
     def code_cents(self, code):
         return sum(l.cents for l in self.of("IV") if l.code == code)
 
@@ -378,13 +395,13 @@ class Matcher:
         """A credit note that its own order does not explain may be typed with a wrong order number or account.
 
         Every exact match it could belong to is held, so that one refund is never credited twice: the same
-        item on the same platform (any item when the note names none), or the same number on the other one.
+        item on the same platform (any item when one of its notes names none), or the same number on the other one.
         """
         exact = [r for r in results if r.missing_return and not r.missing_return.held]
         for stray in (r for r in results if r.stray_credit or r.reason == NO_REASON and r.booked.of("CN")):
-            items = stray.booked.units("CN")
+            any_item, items = bool(stray.booked.unnamed_credit_notes), stray.booked.units("CN")
             for r in exact:
-                same_item = r.platform == stray.platform and (not items or items & r.missing_return.items)
+                same_item = r.platform == stray.platform and (any_item or items & r.missing_return.items)
                 if same_item or (r.number == stray.number and r is not stray):
                     r.missing_return.held.append(
                         f"a credit note on {stray.platform} order ..{stray.number[-4:]}, which that order does not fully explain, may belong here")
@@ -491,9 +508,21 @@ class Matcher:
                 return found[0] if len(found) == 1 else None
         return None
 
-    def _credited_amounts(self, booked):
-        """GST-inclusive amounts that some of the credited items add up to: which ones, only the total can tell."""
-        return _sums(self.with_gst(-l.cents) for l in booked.of("CN") if l.kind == "product")
+    def _credited(self, booked):
+        """What each item and discount line of the credit notes gives back, with GST. A discount line takes a part off again."""
+        return [self.with_gst(-l.cents) for l in booked.of("CN") if l.kind != "fee"]
+
+    def _can_cover(self, booked):
+        """Every amount with GST the credit notes can stand for: any of a note's items, always less all discounts of that note."""
+        amounts = {0}
+        for number in booked.documents("CN"):
+            lines = [l for l in booked.of("CN") if l.doc_no == number]
+            off = sum(self.with_gst(-l.cents) for l in lines if l.kind == "discount")
+            items = _sums(self.with_gst(-l.cents) for l in lines if l.kind == "product")
+            amounts = {a + b for a in amounts for b in (0, *(cents + off for cents in items if cents))}
+            if len(amounts) > MAX_SUMS:
+                return set()
+        return amounts
 
     def _leftover(self, order, booked, rest):
         """Name a rest that only an order with a part credit note can have. Empty when no rule fits."""
@@ -563,8 +592,18 @@ class Matcher:
         if REFUND in result.missing or LATER_REFUND in result.missing:
             result.missing_return = self._shopee_missing(order, booked, price, result)
             # The statement names no item, so a credit note that leaves a refund open may belong to another order.
-            result.stray_credit = bool(booked.of("CN"))
+            # When every unit came back, this order needs a credit note for each of them itself.
+            result.stray_credit = bool(booked.of("CN")) and not (
+                self._all_came_back(order, booked, price, refund, later) and booked.credited_at_its_own_price)
         return result
+
+    def _all_came_back(self, order, booked, price, refund, later):
+        """Every unit came back, and the order needs a credit note for all of it.
+
+        A refund line on the invoice covers a part that nobody can name. When Shopee paid us, the sale may stand after all.
+        """
+        on_invoice, paid_to_us = booked.has(self.settings.platforms["Shopee"]["refund_line_code"]), self._after_the_payout(order)[ms.COMPENSATION]
+        return bool(price) and not on_invoice and not paid_to_us and price in (refund, refund + later)
 
     @staticmethod
     def _after_the_payout(order):
@@ -582,9 +621,9 @@ class Matcher:
         return max(0, sum(l.cents for l in order.named(ms.SHOPEE_LATER_REFUND)))
 
     def _partly_credited(self, booked, missing):
-        """The refund less every amount the credited items can add up to, earlier refund first."""
+        """The refund less every amount the credited items and discounts can add up to, earlier refund first. The total tells which."""
         refund, later = -missing[REFUND], -missing[LATER_REFUND]
-        for credited in self._credited_amounts(booked):
+        for credited in _sums(self._credited(booked)):
             if 0 < credited < refund + later:
                 first = min(credited, refund)
                 yield Counter({**missing, REFUND: first - refund, LATER_REFUND: credited - first - later})
@@ -609,6 +648,7 @@ class Matcher:
         if booked.of("CN"):
             held.append("part of the invoice already has a credit note")
         paid_to_us = self._after_the_payout(order)[ms.COMPENSATION]
+        fees = price - whole[0] - max(0, whole[1]) + paid_to_us - order.total()  # what the payout lacks beside all refunds
         if paid_to_us:
             held.append("Shopee paid us compensation for this order")
         if result.reason == NO_REASON:
@@ -618,22 +658,29 @@ class Matcher:
             GROUP_PART if part else GROUP_A if full else GROUP_C if refund else GROUP_LATER, held,
             min(l.day for n in names for l in order.named(n)),
             booked.units("IV") - booked.units("CN") if full else Counter(), refund + later,
-            paid_to_us - order.total() if full else 0)
+            fees if full else 0)
 
     def _shopee_not_paid_out(self, order, booked, later):
         """Shopee already lists an adjustment, but the sale itself is on none of the statements."""
         result = Result(order.platform, order.number, booked, NO_STATEMENT, missing=self._unbooked(order, booked))
+        line, credited = booked.code_cents(self.settings.platforms["Shopee"]["refund_line_code"]), self._credited(booked)
+        by_line = bool(line) and abs(line + self.ex(later)) <= 1
+        # One cent of rounding for each line is no surplus.
+        surplus = bool(booked.of("CN")) and (by_line or sum(credited) > later + max(1, len(credited)))
         if booked.credited_whole:
+            if later and surplus:  # not a cancelled order: Shopee gave back less than the credit notes do
+                result.note = "More is credited than Shopee gave back, so a credit note may belong to another order"
+                result.stray_credit = True
             return result
         if not later:
             result.stray_credit = bool(booked.of("CN"))
             return self._lost_its_fees(result)
         # No total can decide here, so only the refund's own amount counts as booked.
-        line = booked.code_cents(self.settings.platforms["Shopee"]["refund_line_code"])
-        if line and abs(line + self.ex(later)) <= 1:
-            result.note = "The refund line on the invoice covers the refund"
-        elif any(abs(cents - later) <= 1 for cents in self._credited_amounts(booked)):
-            result.note = "The credit note covers the refund"
+        if by_line or any(abs(cents - later) <= 1 for cents in self._can_cover(booked)):
+            result.note = f"The {'refund line on the invoice' if by_line else 'credit note'} covers the refund"
+            if surplus:
+                result.note += ". More than that is credited, so a credit note may belong to another order"
+                result.stray_credit = True
         else:
             held = ["the sale is not on a statement yet, so only the refund is known"]
             if line:
@@ -930,7 +977,7 @@ def run_sales(args):
     shopee = settings.platforms["Shopee"]
     comparer = marketplace_sales.Comparer(settings.gst_percent, shopee["refund_line_code"], shopee["bundle_code"])
     old_files = any(checksums[path] in reported.files for path in args.sitegiant_payments)
-    rule = marketplace_sales.ConfirmRule(settings.return_days, data.newest_return, read_on, old_files)
+    rule = marketplace_sales.ConfirmRule(settings.return_days, data.newest_returns, read_on, old_files)
     sales = marketplace_sales.MonthlySales(data, extract.orders, Booked(), comparer, month, reported, tuple(PLATFORM_KEYS), rule)
     if sales.months[0].first < settings.created_from:
         raise MatchError(f"AutoCount holds full orders from {settings.created_from} only, so {sales.months[0]} cannot be compared")
@@ -938,16 +985,18 @@ def run_sales(args):
     files[marketplace_sales.NET_SALES_FILE] = (json.dumps(marketplace_sales.net_sales_json(sales), indent=1) + "\n").encode("utf-8")
     files[marketplace_sales.REPORTED_FILE] = sales.to_report(checksums.values()).dump().encode("utf-8")
     _write(out, files)
-    _print_sales(sales, data.newest_return, read_on, again)
+    _print_sales(sales, data.newest_returns, read_on, again)
     return 1 if sales.failing else 0
 
 
-def _print_sales(sales, newest_return, read_on, again):
+def _print_sales(sales, newest_returns, read_on, again):
     """Counts and dates only. The amounts are in the files."""
     print(f"AutoCount read on {read_on}")
-    print(f"Newest return on SiteGiant's list: {newest_return or 'none'}")
-    if newest_return is None or newest_return < read_on - MAX_QUIET:
-        print("  CHECK: that is old. Press Sync in SiteGiant's return list and export it again, or later returns are missing")
+    for platform in sales.platforms:
+        newest = newest_returns.get(platform)
+        print(f"Newest {platform} return on SiteGiant's list: {newest or 'none'}")
+        if newest is None or newest < read_on - MAX_QUIET:
+            print("  CHECK: that is old. Press Sync in SiteGiant's return list and export it again, or later returns are missing")
     for month in sales.left_out:
         print(f"{month}: not checked, no payment reports for it")
     if sales.not_used:
@@ -964,6 +1013,10 @@ def _print_sales(sales, newest_return, read_on, again):
         changed = sales.changed_after_confirmed(month, platform)
         if changed:
             print(f"  CHECK: {changed} order{'' if changed == 1 else 's'} changed after Confirmed; see changed_after_confirmed.csv")
+        month_moved, days_moved = sales.moved_after_confirmed(month, platform)
+        if month_moved or days_moved:
+            moved = ["the month"] * month_moved + [f"{days_moved} day{'' if days_moved == 1 else 's'}"] * bool(days_moved)
+            print(f"  CHECK: {' and '.join(moved)} changed after Confirmed; see net_sales.csv and net_sales_by_day.csv")
         orders = sales.not_listed.get((month, platform))
         if orders:
             many = "s in the payment report are" if len(orders) > 1 else " in the payment report is"
@@ -980,7 +1033,7 @@ def _print_sales(sales, newest_return, read_on, again):
         print(f"  CHECK: {orders} {platform} order{many[0]} of {month} {many[1]} a new return on the list, but this run does not read that month. Run {month} again")
     if again:
         same = "is the same file" if len(again) == 1 else "are the same files"
-        print(f"  CHECK: {', '.join(again)} {same} as in the last run. Export again, or later changes are missed")
+        print(f"  CHECK: {', '.join(again)} {same} as in an earlier run. Export again, or later changes are missed")
     if sales.repeated:
         many = "orders are twice in one payment file and count" if len(sales.repeated) > 1 else "order is twice in one payment file and counts"
         print(f"  CHECK: {len(sales.repeated)} {many} once: {', '.join(f'{platform} ..{number[-4:]}' for platform, number in sales.repeated)}")

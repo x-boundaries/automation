@@ -792,8 +792,10 @@
     return out;
   }
 
-  // ---- Monthly report (plan r2 section 10): laid out like the finance lead's monthly Esales email.
+  // ---- Marketplace report (its old name, Monthly report, stays in the ids and saved copies): laid out like the finance lead's monthly Esales email.
   // The result is plain data, so H3 can keep it as the frozen sent copy and build the PDF and CSV from it.
+  var UNMATCHED_ITEM = "Product not matched in AutoCount";
+  var UNMATCHED_NOTE = UNMATCHED_ITEM + " = AutoCount's Default Item: the order's product code is not in AutoCount. Its cost is missing, so its margin reads too high.";
   function topBy(rows, key, n) {
     var by = {};
     rows.forEach(function (r) {
@@ -949,10 +951,14 @@
           cells: (units ? [formatUnits(x.units)] : [fc(x.netSale)]).concat([fc(x.profitAfterFees), fp(x.marginAfterFees)]), total: false };
       });
     };
-    tables.push({ key: "brands", title: "4. Top brands by margin after fees", note: ps.join(" + ") + ". The " + r.topBrands.length + " brands with the highest profit after fees.",
+    // The builder's word for AutoCount's placeholder item (sales_margin_model.UNMATCHED_ITEM).
+    var unmatched = function (list) {
+      return list.some(function (x) { return x.brand === UNMATCHED_ITEM; }) ? " " + UNMATCHED_NOTE : "";
+    };
+    tables.push({ key: "brands", title: "4. Top brands by margin after fees", note: ps.join(" + ") + ". The " + r.topBrands.length + " brands with the highest profit after fees." + unmatched(r.topBrands),
       columns: ["Brand", "Sales", "Profit after fees", "Margin after fees"], rows: topRows(r.topBrands, false),
       how: [joinHow("Each brand's platforms added together; margin = profit after fees / sales.", r.topBrands.map(function (x) { return { label: x.key, how: x.how }; }))] });
-    tables.push({ key: "items", title: "5. Top items by margin after fees", note: ps.join(" + ") + ". The " + r.topItems.length + " items with the highest profit after fees.",
+    tables.push({ key: "items", title: "5. Top items by margin after fees", note: ps.join(" + ") + ". The " + r.topItems.length + " items with the highest profit after fees." + unmatched(r.topItems),
       columns: ["Item", "Units", "Profit after fees", "Margin after fees"], rows: topRows(r.topItems, true),
       how: [joinHow("Each item's platforms added together; margin = profit after fees / sales.", r.topItems.map(function (x) { return { label: x.key, how: x.how }; }))] });
     return {
@@ -1326,7 +1332,7 @@
   // "Open ..." link words for an attention item's page, and the question "Ask Claude why" puts in the box
   // (prefill only: the page never sends it without a press).
   // The words name the page or view as its tab does ("Data issues", "Top sellers").
-  var OPEN_WORDS = { sales: "Open Sales & margin", report: "Open Monthly report", checks: "Open Data issues", buying: "Open Buying", stock: "Open Top sellers" };
+  var OPEN_WORDS = { sales: "Open Sales & margin", report: "Open Marketplace report", checks: "Open Data issues", buying: "Open Buying", stock: "Open Top sellers" };
   var ASK_WHY = {
     target: "Why are we behind target pace, and what would it take to catch up?",
     data_checks: "Which sales data checks are open this month, and what needs fixing?",
@@ -1643,7 +1649,7 @@
   }
 
   /* financeWorkbooks(manifest, raw, feed, ym) -> the finance team's two workbooks for one month (#292 row 18,
-   * INT-AUT292-005), for the Monthly report's Finance workbooks button. Never a guessed name: the feed's
+   * INT-AUT292-005), for the Marketplace report's Finance workbooks button. Never a guessed name: the feed's
    * months[].workbooks names each file (the builder's own record) and the finance folder's latest_manifest.json
    * must list it at "<YYYY-MM>/<name>" with a sha256, which the page checks on the bytes it reads.
    * manifest: latest_manifest.json (null when the folder has none); raw: the margin feed as read; feed:
@@ -1692,7 +1698,7 @@
   }
 
   return {
-    ALL: ALL, NO_BUDGET: NO_BUDGET, NO_TARGET: NO_TARGET, DEFAULTS: DEFAULTS, SOURCE_LABELS: SOURCE_LABELS, FIXED_GROUPS: FIXED_GROUPS,
+    ALL: ALL, NO_BUDGET: NO_BUDGET, NO_TARGET: NO_TARGET, UNMATCHED_ITEM: UNMATCHED_ITEM, UNMATCHED_NOTE: UNMATCHED_NOTE, DEFAULTS: DEFAULTS, SOURCE_LABELS: SOURCE_LABELS, FIXED_GROUPS: FIXED_GROUPS,
     dayNum: dayNum, dayIso: dayIso, monthLabel: monthLabel,
     filterOptions: filterOptions, selection: selection, selectionLabel: selectionLabel,
     parseItemDays: parseItemDays, parseMarginFeed: parseMarginFeed, reconcile: reconcile,

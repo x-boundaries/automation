@@ -1184,6 +1184,10 @@ class HomeAttentionTests(HubCase):
                                                            {"platform": "Lazada", "reasons": [""]}]}
         self.assertEqual(self.call(fn="attention", alerts=[prov])["quiet"],
                          "Nov 2026 figures are still provisional. Shopee final from 10 Dec; 1 Shopee documents changed in the last 3 days. Lazada is not final yet.")
+        # Every page an item can point to is named as its tab reads.
+        opened = self.call(fn="attention", alerts=[dict(prov, kind="files", level="crit", page=p) for p in ("sales", "report", "checks", "buying", "stock")])
+        self.assertEqual([a["open"] for a in opened["items"]],
+                         ["Open Sales & margin", "Open Marketplace report", "Open Data issues", "Open Buying", "Open Top sellers"])
         self.assertEqual(self.error(fn="attention", alerts=[dict(alerts[0], level="loud")]), "alerts")
         self.assertEqual(self.error(fn="attention", alerts=None), "alerts")
 

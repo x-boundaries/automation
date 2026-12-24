@@ -235,8 +235,8 @@ class PureParts(unittest.TestCase):
         self.assertEqual(c["error"], "XBT_CONFIG")
 
     # ---- the calmer page shell (#246, owner 12 Dec 2026)
-    PAGES = [{"id": "home", "label": "Home"}, {"id": "sales", "label": "Sales & margin", "short": "Sales"},
-             {"id": "buying", "label": "Buying"}, {"id": "report", "label": "Monthly report", "short": "Report"}]
+    PAGES = [{"id": "home", "label": "Home"}, {"id": "report", "label": "Marketplace report", "short": "Market"},
+             {"id": "sales", "label": "Sales & margin", "short": "Sales"}, {"id": "buying", "label": "Buying"}]
 
     def test_slim_band_holds_the_tabs_and_marks_the_current_page(self):
         slim, first, eyebrow, unknown, dup, empty = run_node([
@@ -251,13 +251,13 @@ class PureParts(unittest.TestCase):
         self.assertIn('class="xbt-band xbt-band-slim"', html)
         self.assertIn('<p class="xbt-wordmark">Example Co · Hub</p>', html, "the title is the wordmark line")
         self.assertNotIn("<h1", html, "the page's own heading is in its main part, not the band")
-        # The tabs sit inside the band, in page order, Monthly report a tab like the others.
+        # The tabs sit inside the band, in page order, Marketplace report a tab like the others.
         self.assertLess(html.index('<nav class="xbt-tabs" aria-label="Pages">'), html.index("</header>"))
         order = [html.index('data-xbt-tab="' + p["id"] + '"') for p in self.PAGES]
         self.assertEqual(order, sorted(order))
         self.assertEqual(html.count('aria-current="page"'), 1)
         self.assertIn('data-xbt-tab="sales" aria-current="page" aria-label="Sales &amp; margin">', html)
-        self.assertIn('<span class="xbt-tab-short" aria-hidden="true">Report</span>', html)
+        self.assertIn('<span class="xbt-tab-short" aria-hidden="true">Market</span>', html)
         self.assertIn('class="xbt-tab" data-xbt-tab="buying">', html, "a tab without a short label has no extra name")
         self.assertIn('data-xbt-tab="home" aria-current="page"', first["value"], "the first tab is current by default")
         for r in (eyebrow, unknown, dup, empty):
@@ -1016,7 +1016,7 @@ class BrowserLayout(LayoutAsserts, unittest.TestCase):
 
 # The harness's "shell" scenario mounts the slim band with the four page tabs, the controls row per page
 # (hidden on Home, the phone chip elsewhere), the footer line and the bubble, around a stand-in main part,
-# then walks Home, Sales & margin (changing filters, opening the sheet), Monthly report and Buying.
+# then walks Home, Sales & margin (changing filters, opening the sheet), Marketplace report and Buying.
 SHELL_FRAMES = [("shell", 1280), ("shell", 680), ("shell", 375), ("shell", 360),
                 ("shell-dark", 1280), ("shell-dark", 375), ("remount", 1280)]
 PHONES = [("shell", 375), ("shell", 360), ("shell-dark", 375)]
@@ -1050,8 +1050,8 @@ class ShellLayout(LayoutAsserts, unittest.TestCase):
             self.assertTrue(home["band"]["slim"], f"{key}: the slim band")
             self.assertEqual(home["band"]["wordmark"], "Example Co · Performance Hub")
             self.assertFalse(home["band"]["h1InBand"], "the page's heading is in its main part")
-            self.assertEqual([t["id"] for t in home["tabs"]], ["home", "sales", "buying", "report"],
-                             "Home, Sales & margin, Buying and Monthly report, the report a tab like the others")
+            self.assertEqual([t["id"] for t in home["tabs"]], ["home", "report", "sales", "buying"],
+                             "Home, Marketplace report, Sales & margin and Buying, the report a tab like the others")
             for t in home["tabs"]:
                 self.assertTrue(t["inBand"] and t["tag"] == "BUTTON", f"{key}: tab {t['id']} is a button inside the band")
                 self.assertGreaterEqual(t["rect"]["height"], 44 - 0.01, f"{key}: tab {t['id']} is a 44px target")
@@ -1072,10 +1072,10 @@ class ShellLayout(LayoutAsserts, unittest.TestCase):
             home = self.s(key)["home"]
             shown = [t["shown"] for t in home["tabs"]]
             if key in PHONES:
-                self.assertEqual(shown, ["Home", "Sales", "Buying", "Report"], f"{key}: short labels")
+                self.assertEqual(shown, ["Home", "Market", "Sales", "Buying"], f"{key}: short labels")
             else:
-                self.assertEqual(shown, ["Home", "Sales & margin", "Buying", "Monthly report"], f"{key}: full labels")
-            self.assertEqual([t["name"] for t in home["tabs"]], ["Home", "Sales & margin", "Buying", "Monthly report"],
+                self.assertEqual(shown, ["Home", "Marketplace report", "Sales & margin", "Buying"], f"{key}: full labels")
+            self.assertEqual([t["name"] for t in home["tabs"]], ["Home", "Marketplace report", "Sales & margin", "Buying"],
                              f"{key}: every tab keeps its full name for screen readers")
             for t in home["tabs"]:
                 self.assertLessEqual(t["rect"]["right"], home["viewport"]["clientWidth"] + TOL, f"{key}: {t['id']} fits the screen")
@@ -1232,7 +1232,7 @@ class ChatWindow(LayoutAsserts, unittest.TestCase):
     def test_every_page_has_one_floating_bubble_and_nothing_else(self):
         for key in CHATS:
             pages = self.s(key)["pages"]
-            self.assertEqual([p["label"] for p in pages], ["home", "sales", "buying", "report"])
+            self.assertEqual([p["label"] for p in pages], ["home", "report", "sales", "buying"])
             for p in pages:
                 (b,) = p["bubbles"]
                 v = p["viewport"]
