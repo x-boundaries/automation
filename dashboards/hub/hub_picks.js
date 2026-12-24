@@ -1,0 +1,78 @@
+/* XB Performance Hub: what its filters open on (#292 row 115).
+ *
+ * Embedded in the private Hub page by scripts/dashboard_embed.py. tests/test_hub_picks.py runs it with Node.
+ * Pure: no DOM, no network, no clock.
+ *
+ * Owner, 24 Dec 2026: every filter that has an "All" choice opens on All. Each of them is one line of FILTERS, and the
+ * page takes its first choice (option, options), its start (start) and its way back to All (all, clear) from that line,
+ * so they cannot differ. A picker without an All (a month, a season, a period of Sizes and colours) is not here: the
+ * page sets its start itself, in rest.
+ *
+ *   start("state" | "top", rest) -> what the page opens with: rest and the All of each filter kept there. A rest that
+ *                             sets a listed filter itself is refused (pick_owned), so the page cannot open on it.
+ *   option(id)             -> { value, label } of the All choice
+ *   options(id, list)      -> the filter's list with that choice first, once (a filter of several picks, whose All is
+ *                             an empty list, shows option(id).label instead)
+ *   clear(picks, ids)      -> picks, with those filters back on All
+ *   settleBuying(picks, items, channels) -> picks, with each Buying pick that the items no longer hold back on All
+ */
+(function (root, factory) {
+  "use strict";
+  var api = factory();
+  if (typeof module === "object" && module.exports) module.exports = api;
+  else root.XBHubPicks = api;
+})(typeof self !== "undefined" ? self : this, function () {
+  "use strict";
+  // Filter id: [the page's object that holds the pick, its name there, the value of All, the words of All].
+  var FILTERS = {
+    channels: ["state", "channels", [], "All channels"],
+    platform: ["state", "platform", "all", "Shopee and Lazada"],
+    iChan: ["state", "iChan", "all", "All channels"],
+    iBrand: ["state", "itemBrand", "", "All brands"],
+    tChans: ["top", "chans", [], "All channels"],
+    hYear: ["state", "hYear", "", "All years"],
+    bChan: ["state", "bChan", "all", "All channels"],
+    bBrand: ["state", "bBrand", "", "All brands"],
+    bGender: ["state", "bGender", "", "All"],
+    bCategory: ["state", "bCategory", "", "All"],
+    bStyle: ["state", "bStyle", "", "All styles"],
+    bSize: ["state", "bSize", "", "All sizes"],
+    bColour: ["state", "bColour", "", "All colours"],
+    bDates: ["state", "bDates", "all", "All days"]
+  };
+  var IDS = Object.keys(FILTERS);
+
+  function all(id) { var v = FILTERS[id][2]; return Array.isArray(v) ? v.slice() : v; }
+  function where(id) { return { in: FILTERS[id][0], key: FILTERS[id][1] }; }
+  function option(id) { return { value: all(id), label: FILTERS[id][3] }; }
+  function start(holder, rest) {
+    var out = Object.assign({}, rest);
+    IDS.forEach(function (id) {
+      if (FILTERS[id][0] !== holder) return;
+      if (Object.prototype.hasOwnProperty.call(out, FILTERS[id][1])) { var e = new Error("the start of " + id + " comes from hub_picks.js"); e.code = "pick_owned"; throw e; }
+      out[FILTERS[id][1]] = all(id);
+    });
+    return out;
+  }
+  function options(id, list) {
+    var o = option(id), own = list.filter(function (x) { return x.value === o.value; })[0];
+    return [Object.assign({}, own, o)].concat(list.filter(function (x) { return x.value !== o.value; }));
+  }
+  function clear(picks, ids) { ids.forEach(function (id) { picks[FILTERS[id][1]] = all(id); }); return picks; }
+
+  function same(a, b) { return String(a || "").toUpperCase() === String(b || "").toUpperCase(); }
+  // Brand, gender, category and style narrow each other in this order. A brand that is gone takes the picks under it along.
+  var STEPS = [["bBrand", "brand"], ["bGender", "gender"], ["bCategory", "category"], ["bStyle", "styleCode"]];
+  function settleBuying(picks, items, channels) {
+    var pool = items;
+    STEPS.forEach(function (s) {
+      var v = picks[s[0]], left = v ? pool.filter(function (a) { return same(a[s[1]], v); }) : pool;
+      if (v && !left.length) {
+        clear(picks, s[0] === "bBrand" ? ["bBrand", "bGender", "bCategory", "bStyle", "bSize", "bColour"] : [s[0]]);
+      } else pool = left;
+    });
+    if (channels.indexOf(picks.bChan) < 0) picks.bChan = all("bChan");
+    return picks;
+  }
+  return { IDS: IDS, all: all, where: where, option: option, options: options, start: start, clear: clear, settleBuying: settleBuying };
+});

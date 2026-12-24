@@ -386,12 +386,14 @@ on:
       # and its kept versions. The Windows suite runs the tests below (Node over fake data). Exact entries.
       - "dashboards/hub/hub_brands.js"
       - "dashboards/hub/hub_buying.js"
+      - "dashboards/hub/hub_picks.js"
       - "dashboards/hub/hub_words.js"
       - "dashboards/hub/hub_look.css"
       - "dashboards/hub/hub_report_out.js"
       - "dashboards/hub/hub_report_view.js"
       - "tests/test_hub_brands.py"
       - "tests/test_hub_buying.py"
+      - "tests/test_hub_picks.py"
       - "tests/test_hub_words.py"
       # AP approvals page (#117). The Windows suite runs tests/test_ap_approval_page.py (the real page in headless
       # Chrome on the runner image behind fake Google Drive and Sheets connectors, fake rows). Exact entries.
