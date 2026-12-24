@@ -8,6 +8,7 @@ import json
 import re
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -15,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tests"))
 import test_hub_brands as brands  # noqa: E402
 import test_hub_buying as buying  # noqa: E402
+from test_xb_dash_top import run_chrome  # noqa: E402
 
 NODE = r"""
 const W = require(process.argv[1]), C = require(process.argv[2]).make(W);
@@ -63,6 +65,23 @@ class Words(unittest.TestCase):
         self.assertTrue(got[1].startswith("Sales in Oct 2026."))
         self.assertTrue(got[2].startswith("Net sale in MG store."))
         self.assertEqual(got[3], "")
+
+
+class PhoneSizes(unittest.TestCase):
+    """What a finger presses is at least 44 px high on a phone (XB brand guide). Headless Chrome, the real style files."""
+
+    PARTS = {"more": '<details class="more"><summary>Fee lines</summary></details>', "rows": '<details class="rows"><summary>Show the rows</summary></details>',
+             "how": '<details class="how-t"><summary>How this is worked out</summary></details>', "vers": '<details class="vers"><summary>Earlier versions (2)</summary></details>',
+             "ctl": '<label class="ctl">Growth<input type="number"></label>'}
+
+    def test_closed_parts_and_boxes(self):
+        css = "".join((ROOT / "dashboards" / p).read_text(encoding="utf-8") for p in ("shared/xb_look.css", "hub/hub_look.css"))
+        html = ("<!doctype html><html><head><meta charset='utf-8'><style>details.more > summary, details.rows > summary { padding: 2px 0; }" + css + "</style></head><body>" + "".join(self.PARTS.values()) +
+                "<script>window.__xbt_result = [].map.call(document.querySelectorAll('summary, input'), function (n) { return Math.round(n.getBoundingClientRect().height); }); window.__xbt_done = true;</script></body></html>")
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            got = run_chrome(html, tmp, [("phone", 375, 700)], "sizes")[0]["result"]
+        self.assertEqual({k: n for k, n in zip(self.PARTS, got) if n < 44}, {})
+        self.assertEqual(len(got), len(self.PARTS))
 
 
 if __name__ == "__main__":

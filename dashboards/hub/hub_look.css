@@ -71,4 +71,5 @@ table.top td, table.top th { padding-inline: 7px; }
   #ctrls:has([data-xbt-action="rcopy"]) { position: static; }
   table.report { font-size: 12.5px; } table.report td, table.report th { padding: 6px 4px; min-width: 0; } table.report th { white-space: normal; vertical-align: bottom; } table.report td.n { white-space: nowrap; }
   .vhead button.link, .vers summary { min-height: 44px; } }
+@media (pointer: coarse), (max-width: 640px) { details.more > summary, details.rows > summary { padding: 11px 0; min-height: 44px; } label.ctl input, label.ctl select { min-height: 44px; } }
 @media print { .vers, .verbar { display: none !important; } }
