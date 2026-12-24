@@ -531,7 +531,7 @@ class ShopeeOwnFiles:
         if ms.is_balance_report(path):
             ms.read_shopee_balance(path)
         else:
-            ms.read_shopee([path])
+            ms.read_shopee([path], [])  # an adjustment nobody knows yet is no reason to leave the file out: the match holds its order
 
     def used(self, check_done):
         """The files count as used once the check with them is done. Else the next run gets them again, beside newer ones."""

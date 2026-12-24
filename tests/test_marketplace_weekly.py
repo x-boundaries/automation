@@ -1204,6 +1204,49 @@ class ShopeeFilesTest(WeeklyCase):
                 self.assertIn("file_not_readable", self.said)
                 self.assertEqual(tree(next((self.dir / "work" / "trials").iterdir())), figures)
 
+    def test_a_part_refund_is_the_same_from_one_file_as_from_both(self):
+        """Three items, two of them taken back. The first week only one of the files is there, or the other cannot be read."""
+        order = "2611FAKE000099"
+        self.shopee_sold(order, 32700, items=(("SKU-A", 1, 10900), ("SKU-B", 1, 10900), ("SKU-C", 1, 10900)), commission=5700, ams=2700)
+        self.released(order, 24300, price=32700, commission=-5700, ams=-2700)
+        self.adjusted(order, -16200, own_tests.PART)
+        self.pull("2026-12-21")
+        both = [path.read_bytes() for path in self.finance()]
+        results = []
+        for there in ((0,), (1,), (0, "broken"), (0, 1)):
+            for path in self.drive.iterdir():
+                path.unlink()
+            for path, data, n in zip(self.finance(), both, (0, 1)):
+                if n in there:
+                    path.write_bytes(data)
+                elif "broken" in there:
+                    path.write_text("synchronising", encoding="utf-8")
+                else:
+                    path.unlink()
+            with self.subTest(there=there):
+                self.command("run", "--no-hub")
+                trial = next((self.dir / "work" / "trials").iterdir())
+                self.assertEqual(self.on_hub(order, trial / HUB_NAME)[0], 10000)
+                results.append(self.on_hub(order, trial / HUB_NAME))
+                shutil.rmtree(trial)
+        self.assertEqual(len({str(result) for result in results}), 1)
+        (self.drive / "my_balance_transaction_report.shopee.20261001_20261219.xlsx").unlink()
+        self.command("run")
+        first = self.on_hub(order)
+        self.finance()
+        self.pull("2026-12-28")
+        self.command("run")
+        self.assertEqual((self.on_hub(order), first[0], self.status()["confirmed_changed"]), (first, 10000, 0))
+
+    def test_an_adjustment_nobody_knows_yet_is_not_left_out(self):
+        """The order waits for a person. Without the file it would be Confirmed as if Shopee had taken nothing."""
+        self.adjust(ORDER, -5000, "Something new", "", day="2026-12-05")
+        self.finance()
+        self.drive.joinpath("my_balance_transaction_report.shopee.20261001_20261219.xlsx").unlink()
+        self.pull("2026-12-21")
+        self.command("run")
+        self.assertEqual((self.on_hub()[1], self.status()["shopee_note"]), ("Provisional", "check_not_done"))
+
     def test_a_file_that_is_open_in_another_program_is_left_out(self):
         self.finance()
         self.pull("2026-12-21")
