@@ -2,18 +2,19 @@
 
 Tool: `autocount-item-probe/xb_item_probe.py` and its AutoCount bridge `ac2_item_probe_bridge.ps1`. It builds on the [AP poster](../../autocount-ap-poster/README.md)'s settings, login, DLL pin and refusal code.
 
-**Status: built, no item made in AutoCount yet.** Proven offline only, with fake data and stand-in DLLs; on the AutoCount server only the look-only check of step 6 has run. It works on the test book `AED_TESTINGAPI` and has no live switch. The item sync itself (product sheet to AutoCount) is not built; this probe answers the questions it depends on.
+**Status: run once on the test book (24 Dec 2026).** That run proved 15 fields, the refusal of a duplicate code and the delete. Item group, item type and unit came back as `default`: AutoCount had filled in the same values by itself. The order below, which tells the two apart, has only run offline, with fake data and stand-in DLLs. The probe works on the test book `AED_TESTINGAPI` and has no live switch. The item sync itself (product sheet to AutoCount) is not built; this probe answers the questions it depends on.
 
 ## What it does
 
 `run --write` makes **one** fake stock item, named `XB PROBE FAKE ITEM` with a code like `XBPROBE-20270110100005`, through AutoCount's own API, then:
 
-1. reads the item and its unit back by SQL and compares every field;
-2. saves a second item with the same code but its own description and barcode, and records what AutoCount answers;
-3. deletes the item, or makes it inactive when AutoCount will not delete it;
-4. only if it was deleted: tries the same code again with a few fields only, adding fields until AutoCount accepts one, then deletes that one too. SQL shows what was really saved, and which values AutoCount fills in by itself.
+1. saves it with only its code, adding fields until AutoCount accepts it (the needed-fields part). SQL shows what was really saved, and which values AutoCount fills in by itself;
+2. deletes that item. When AutoCount will not delete it, makes it inactive and ends the run here;
+3. saves the same code again with every field. Its group, type and unit are **other ones than the first item got**, because AutoCount may reuse the last ones. It reads the item and its unit back by SQL and compares every field;
+4. saves a second item with the same code but its own description and barcode, and records what AutoCount answers;
+5. deletes the item, or makes it inactive.
 
-So there is never more than one fake item in the book. The master codes (group, type, brand, category, class) are taken from the test book itself, because AutoCount accepts no others; they are never shown.
+So there is never more than one fake item in the book. The master codes (group, type, brand, category, class) and the units are taken from the test book itself; they are never shown. The book needs at least two groups, two types and two units in use.
 
 - **Who starts it:** a person or VM chat, by hand. Nothing runs on a schedule.
 - **What it writes:** the fake item, a result file in `<state_root>\results\`, and empty claim files in `<state_root>\claims\`.
@@ -42,7 +43,10 @@ So there is never more than one fake item in the book. The master codes (group, 
 | a user in the `ADMINS` group | `ac2_user_is_admins_member` |
 | no DLL hashes in the settings | `assembly_pins_required` |
 | a DLL that is missing or does not match its hash | `autocount_build_not_qualified`; in `members`, a missing one: `autocount_assembly_missing` |
+| the item class comes from a DLL whose hash was not checked | `sdk_surface_item_unpinned` |
 | an item that does not hold the fake code just before a save | `item_not_ours` |
+| the book has no code for a master field, or no unit | `master_code_missing:<field>` |
+| the book has only one group, type or unit, so a value that was sent cannot be told apart | `second_code_missing:<field>`: add a second one by hand in the test book (OK), or report it |
 | the fake code, or one of its two barcodes, is already in the book | `item_code_in_use` |
 | another run is going | `probe_already_running`, exit 4 |
 | no `--write` | not an error: it is a dry run |
@@ -57,7 +61,7 @@ Each step that changes something (marked **OK**) needs the owner's OK. Close Aut
 1. **Clone (OK).** Make a pinned clone of the merged commit in `C:\XB\golive`, as in the [pinned clones runbook](vm_pinned_clones_runbook.md).
 2. **AutoCount user (OK).** This is saved by hand in AutoCount: [check the book](#check-the-book-before-every-save-by-hand) before each save. On the test book only, use a user that is not in `ADMINS` and give it:
    - `STK_ITEM_NEW` and `STK_ITEM_EDIT`, which the probe checks;
-   - the stock item delete right, if the test should prove deletion. The probe does not check it; without it the item ends inactive, the needed-fields part is skipped and the run exits 2.
+   - the stock item delete right, if the test should prove deletion. The probe does not check it; without it the first item ends inactive, the full item is not made and the run exits 2.
 
    If this is `AUTOPOST`, its rights then differ from the AP poster's `expected_rights` on the test book until step 10.
 3. **Credential (OK).** The person who knows the password stores it in Windows Credential Manager as a generic entry named `XB-AC2-ItemProbe-Test`, for the Windows account that runs the probe. Never put it in a file or a chat.
@@ -75,7 +79,7 @@ Each step that changes something (marked **OK**) needs the owner's OK. Close Aut
    python autocount-item-probe\xb_item_probe.py members --settings C:\example\item_probe.json
    ```
 
-   - `supported` must be `true`. `false` means that the item class is not in the files the probe loads, or that a call it needs is missing: stop and report it.
+   - `supported` must be `true`. `false` means that the item class is not in the files the probe loads, or that a call it needs is missing: stop and report it. `sdk_surface_item_unpinned` means that the class came from another file than the four: stop and report that too.
    - Copy all four `assembly_sha256` lines (`AutoCount.dll`, `AutoCount.Stock.dll`, `AutoCount.StockMaint.dll`, `AutoCount.Accounting.dll`) into `ac2.assembly_pins`. With one missing, `run` answers `assembly_pins_required`. In the installed build (2.2.0.0) the item class is in `AutoCount.Accounting.dll`.
    - `fields` shows the member each field would use. `no_member` or `read_only` means that field needs another way: keep the `members` list for the report.
 7. **Dry run.** SQL reads only, no AutoCount login. It must say `"ok": true` with an empty `problems` list:
@@ -107,11 +111,13 @@ Each step that changes something (marked **OK**) needs the owner's OK. Close Aut
 
 The live book and the test book show the same company name in AutoCount, so that name does not say which book is open. The title bar can add `[TEST]`, but do not rely on it. Before **each** save or delete in an AutoCount window, look at that window's own SQL session:
 
-1. On the AutoCount server, find the window's process number:
+1. Have only **one** AutoCount window open, so that the window you check is the one you save in. On the AutoCount server, list the windows of your own sign-in:
 
    ```powershell
-   Get-Process Accounting | Select-Object Id, MainWindowTitle
+   Get-Process Accounting | Where-Object SessionId -eq (Get-Process -Id $PID).SessionId | Select-Object Id, MainWindowTitle
    ```
+
+   When the list shows more than one, close the others first and list again. Save only when it shows exactly one. Its `Id` is the process number.
 
 2. Ask SQL Server which book that process has open, with that number in place of `1234`. It only reads. Run it on the same computer, never as `sa`:
 
@@ -172,12 +178,14 @@ The rows can hold real item codes and descriptions from the test book: keep them
 
 | `outcome` | Meaning for the item sync |
 | --- | --- |
-| `proved` | set through the API and read back the same. `set` names the member (`property:...` or `udf:...`). In a run where the needed-fields part was not `accepted`, AutoCount's own value could still be the same: do not rely on it for `UDF_UOM_AutoSync` |
+| `proved` | set through the API and read back the same, and AutoCount did not fill in that value by itself in the first item. `set` names the member (`property:...` or `udf:...`) |
 | `default` | AutoCount fills in the same value by itself, so the setter is not proved. Enough for `Rate` only |
-| `reads_back_different` | the API took the value and stored something else |
+| `reads_back_different` | the API took the value and stored something else. For group, type or unit, AutoCount may have kept its own value |
 | `not_set` | nothing took it. `set` says why: `no_member`, `read_only` or `refused` (with the refusal) |
 
-`not_proved` lists the fields that need another way. `defaults` shows what a new item gets for costing method, flags and units that the sheet does not carry.
+`not_proved` lists the fields that need another way. `defaults` shows what a new item gets for costing method, flags and units that the sheet does not carry; `as_sent` is the unit the probe sent.
+
+**`facts.create`** is the save of the full item. `reason` says why it was not made: `own_values_unknown` (the needed-fields part gave no clear item, so nothing could be told apart) or `item_not_deleted` (the first item is still there, and there is never a second one).
 
 **`facts.duplicate`**, the second save with the same code. Its barcode and description are new, so a refusal can only be about the code:
 
@@ -197,10 +205,10 @@ The rows can hold real item codes and descriptions from the test book: keep them
 | --- | --- |
 | `accepted` | `accepted_with` is the shortest of the four lists that AutoCount saved, SQL found the item with those values, and every shorter list was refused because a field was missing |
 | `refused_unclear` | a list was saved, but a shorter one was refused for another reason, such as a right, a failed call or a duplicate, so it may have been enough. `tries` shows which list was saved and why each other one was refused |
-| `all_tries_refused` | none of the four lists was enough. With the hint `duplicate`, AutoCount may be refusing the code of the deleted item instead |
+| `all_tries_refused` | none of the four lists was enough |
 | `answer_and_book_differ` | AutoCount's answer and SQL disagree: do not use it |
 | `answer_incomplete`, `no_answer` | the call failed or answered only in part |
-| `not_tried` | skipped. `reason` `item_not_deleted`: the first item could not be deleted, and there is never a second one |
+| `not_tried` | the run was stopped before it |
 
 A `refusal` holds a fixed code, the .NET exception name, the call, and `hints`: what AutoCount's message was about (for example `duplicate,item_code`). The message itself is never kept.
 
