@@ -95,7 +95,8 @@ def alert(system, severity, key, short, title=None):
 
 SETTINGS = {"test_recipient": "ops-inbox@example.com", "director": "director@example.com",
             "accounts_lead": "lead@example.com", "accounts_inbox": "accounts@example.com",
-            "sales_lead": "sales@example.com", "owner": "owner@example.com"}
+            "sales_lead": "sales@example.com", "owner": "owner@example.com",
+            "buying_lead": "buying@example.com"}
 AP_STATES = {"waiting": "WAITING", "no supplier": "NO_SUPPLIER", "posted": "POSTED", "held": "HELD",
              "not posted": "NOT_POSTED", "cancelled": "CANCELLED", "dry run": "DRY_RUN"}
 
