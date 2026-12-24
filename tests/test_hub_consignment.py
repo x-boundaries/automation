@@ -270,6 +270,19 @@ class HubConsignmentTests(nightly.NightTestCase):
         self.assertEqual(fix["vendors"], [])
         self.assertRegex(fix["fix"], "with the vendor by hand, once.*every month")
 
+    def test_a_told_item_now_on_two_vendors_names_those_two(self):
+        # FAKE-10 was told to its vendor in December. A second Purchase Consignment is a mistake to correct, not a
+        # last vendor to settle with.
+        self.book.pc("Fake Second", ["FAKE-10"])
+        self.book.move("FAKE-10", "2026-12-28", "IV", -3)
+        self.ok(self.night(nightly.date(2027, 1, 20)))
+        raw = self.mtd[-1]
+        told = next(r for r in self.rows(raw, "to_fix") if r["item"] == "FAKE-10")
+        self.assertEqual(told["reported_vendor"], "Fake Bottles Pte Ltd")
+        fix = next(f for f in one("parse", raw)["toFix"] if f["code"] == "FAKE-10")
+        self.assertEqual((fix["reason"], fix["vendors"]), ("two_vendors", ["Fake Bottles Pte Ltd", "Fake Second"]))
+        self.assertEqual((fix["fix"], len(fix["lateFrom"])), ("Correct the wrong Purchase Consignment.", 1))
+
     def test_an_item_that_left_with_no_earlier_month_has_no_word_of_other_months(self):
         # FAKE-10 leaves in January with 3 units of January alone; December's were told and have not changed.
         self.book.move("FAKE-10", "2027-01-15", "IV", -3)
