@@ -801,7 +801,9 @@ Do step HA2 of the daily health check first, so that a problem is reported from 
    `"status": "valid"` and the same settings as in the first answer (`tracker_enabled`, `summary_enabled`,
    `reminder_enabled`, `ap_scope_creditors`, the schedule and the sign-in), plus `"ap_lists_enabled": false`.
    Two lines differ because the code is newer: `settings_sha256`, and `queries_sha256`, which gains
-   `ap_list_accounts` and `ap_list_tax_codes`. Any other difference: stop before the re-point. The
+   `ap_list_accounts` and `ap_list_tax_codes`. A clone that also holds the purchase documents step shows
+   `"purchase_documents_enabled": false` and eight more reads (`purchase_*`): expected too, unless the old
+   clone had them already. Any other difference: stop before the re-point. The
    re-point needs an Administrator window; it asks for no password. The settings file does not change yet.
 2. **One run by hand, straight after,** at a minute clear of :30:
    `Start-ScheduledTask -TaskPath "\XB\" -TaskName "AC2 ARAP Aging"`. Pass: last result `0`,
@@ -836,37 +838,50 @@ Schema `xb.ac2.purchase_documents` version 1: `as_at_local`, `from_day`, `counts
 | `supplier_reference` | the supplier's own number: invoice number on a purchase invoice, delivery number on a receipt, always empty on an order. `reference` is AutoCount's `Ref` on all three |
 | orders also | `description` (the text in the order's header) |
 | invoices also | `supplier_delivery` (the supplier's delivery number) |
-| every line | `key, item, quantity, unit, unit_price, discount, amount, amount_before_tax, tax_code, tax_amount` |
-| order lines also | `received`: AutoCount's own count of units received or billed straight from the order |
-| receipt lines also | `sources`, and `billed`: units on purchase invoices that are not cancelled, also invoices too old to be in the file |
+| every line | `key, item, quantity, free_quantity, unit, unit_price, discount, amount, amount_before_tax, tax_code, tax_amount` |
+| order lines also | `received`, `received_free`: AutoCount's own count of units received or billed straight from the order |
+| receipt lines also | `sources`, and `billed`, `billed_free`: units on purchase invoices that are not cancelled, also invoices too old to be in the file |
 | invoice lines also | `sources` |
-| `sources` | each line this line was made from: `kind` (`PO` or `GR`), `key` (the document), `line`, `quantity` |
+| `sources` | each line this line was made from: `kind` (`PO`, `GR` or another AutoCount code, see below), `key` (the document), `line`, `quantity`, `free_quantity` |
 
 - **Match by receipt and line, never by order number alone.** A bill can cover several receipts and orders,
   or part of one receipt line. `sources` says so line by line (from `dbo.DocTransfer`, by key).
+- **Units that arrived are `quantity` plus `free_quantity`.** AutoCount keeps free units apart (12 for the price
+  of 10 is 10 and 2), on the lines and on the links. A check that looks at `quantity` alone says "billed but not
+  received" for goods that did arrive.
+- **Goods sent back to a supplier stop the file.** They are not in it, so their receipt would look as if the goods
+  were still here. The file is not published while there is a purchase return of the last 400 days, or an older one
+  of goods in the file, that is not cancelled; nor when a receipt or bill in the file was made into another kind of
+  document, such as a goods return (there a cancelled one counts too). There were no purchase returns on
+  23 Dec 2026. The first one needs a change here first: show returns in the file.
 - **Compare a bill with `amount`** (`SubTotal`, the amount as keyed). `amount_before_tax` is lower when
   AutoCount took tax out of the price (`tax_inclusive`), which is wrong for an overseas bill.
 - Amounts, quantities and rates are text (`"94.5"`), in the document's own currency. An unknown value is empty.
 - **Which documents:** the last 400 days (`from_day`), and older receipts and orders that a newer document was
-  made from. Cancelled documents are left out. `counts.links_without_document` should be 0: a line made from a
-  document that is not in the file.
+  made from. Cancelled documents are left out. `counts.links_without_document` should be 0: a line made from an
+  order, receipt or invoice that is not in the file.
+- **A bill made from a purchase consignment has a source of kind `PG`.** That document is not in the file, and
+  `links_without_document` does not count it. Treat such a line as "source not in the file", not as "no receipt".
 - No supplier name, contact, user or customer data is read.
 - **It never holds up the AR/AP files, emails or status.** The step runs after all of them and after
   `last_run_status.json` is saved (with `running`), on its own connection (15 s a query, 5 s for a lock, two
   tries). Connecting and reading may take 120 seconds together; then the run goes on without an answer. It
   never changes the run's status or exit code. It also runs after a failed AR/AP run, not without the run lock.
-- **It never publishes empty or odd data.** Everything is read twice and must be the same both times. On any
-  problem the last good file stays and the next hour tries again. Check the file's own `as_at_local`.
-- **After a failed copy to the drive (`delivery_failed`) the file there can be damaged** until the next good run;
-  the archive copy is the good one.
+- **It never publishes empty or odd data.** Everything is read twice and must be the same both times. When the
+  data cannot be read or used, the last good file stays in both folders, and the next hour tries again. Check the
+  file's own `as_at_local`.
+- **A write that stops halfway can leave a damaged file** until the next good run. The archive is written first, then
+  the drive. After `write_failed` the archive copy can be damaged, and the drive copy is the last good one. After
+  `delivery_failed` it is the other way round: the drive copy can be damaged, and the archive copy is good and new.
 - **`purchase_documents_status`** in `last_run_status.json`: `disabled`, `updated`, `read_failed` (AutoCount
   could not be read, a table or column is missing, or the documents kept changing), `timed_out` (no answer in
   120 seconds), `not_usable` (see the next key), `write_failed` (archive), `delivery_failed` (Drive), `error`
-  (unexpected; report with the run id), `skipped_locked`, `skipped_config_invalid`. `running` stays there only
-  when the run was stopped halfway.
+  (unexpected; report with the run id), `skipped_locked`, `skipped_config_invalid`. `running` stays there when the
+  run was stopped halfway. It can also stay when this step went well but the status could not be saved a second time,
+  for example because the drive program held the file: the file's own `as_at_local` then shows the new time.
 - **`purchase_documents_problem`** after `not_usable`: `empty` (no lines for orders, receipts or invoices),
   `odd_value` (a number, date, document number or tax mark that is not one), `repeated_key`,
-  `line_without_document`. `purchase_documents_counts` holds the counts after `updated`, else `null`.
+  `line_without_document`, `goods_returned` (goods sent back to a supplier, see above). `purchase_documents_counts` holds the counts after `updated`, else `null`.
 - **How a problem is noticed:** only in `last_run_status.json` today. The daily health check does not look at
   these keys until the bill check's own slice adds that.
 
@@ -877,12 +892,15 @@ has agreed may see purchase prices.
 
 1. **Columns (read only).** In SQL Server, as the task's own login, never `sa`:
    `SELECT TABLE_NAME, COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = 'dbo' AND TABLE_NAME IN
-   ('PO', 'PODTL', 'GR', 'GRDTL', 'PI', 'PIDTL', 'DocTransfer') ORDER BY TABLE_NAME, COLUMN_NAME`.
+   ('PO', 'PODTL', 'GR', 'GRDTL', 'PI', 'PIDTL', 'PR', 'DocTransfer') ORDER BY TABLE_NAME, COLUMN_NAME`.
    Pass: every column named in `QUERIES` of `scripts/autocount_purchase_documents.py` is listed. A missing one:
-   stop, the file would stay at `read_failed`.
+   stop, the file would stay at `read_failed`. Then run the text of `purchase_returns` from `QUERIES`. Pass: no
+   rows. Any row: stop, the file would stay at `not_usable` with `goods_returned`.
 2. **New clone and re-point.** As step 1 of "Step AL1", at the approved merge commit: compare `--dry-run-config`
    from the old and the new clone. Pass: the same settings, plus `"purchase_documents_enabled": false`. Only
-   `settings_sha256` and `queries_sha256` differ (seven new `purchase_*` reads). Any other difference: stop
+   `settings_sha256` and `queries_sha256` differ (eight new `purchase_*` reads). If step AL1 was not done yet,
+   `"ap_lists_enabled": false` and its two reads (`ap_list_accounts`, `ap_list_tax_codes`) are new as well. If the
+   clone from AL1 already has the purchase documents step, there may be nothing new. Any other difference: stop
    before the re-point.
 3. **One run by hand, straight after,** at a minute clear of :30:
    `Start-ScheduledTask -TaskPath "\XB\" -TaskName "AC2 ARAP Aging"`. Pass: last result `0`, `status: success`,
