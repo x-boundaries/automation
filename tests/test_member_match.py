@@ -185,6 +185,7 @@ class TrickyPairTests(unittest.TestCase):
         ("cut by a comma", lambda eight: eight[:4] + "," + eight[4:]),
         ("cut by a slash", lambda eight: eight[:4] + "/" + eight[4:]),
         ("cut by an underscore", lambda eight: "65" + eight[:4] + "_" + eight[4:]),
+        *((f"cut by {ascii(sign)}", lambda eight, sign=sign: eight[:4] + sign + eight[4:]) for sign in ";:*#'&\\|=~\u00b7\u200b\u2060\uff0f"),
         ("cut twice", lambda eight: "65/" + eight[:4] + "/" + eight[4:]),
         ("cut after a word", lambda eight: "HP " + eight[:4] + "/" + eight[4:]),
         ("65 with a digit missing after a word", lambda eight: "HP 65" + eight[:3] + eight[4:]))

@@ -2249,7 +2249,9 @@ MISSED_MATCHES_FILE = "missed_matches.sqlite3"
 MISSED_MATCHES_VERSION = 1
 # #268 row 23, near numbers: the one code whose MemberNo is not the phone.
 NEAR_NUMBER_CODE = "memberno_one_slip_away"
-MISSED_MATCH_CODES = ("memberno_exists_outside_window", "created_time_missing", "memberno_conflict", NEAR_NUMBER_CODE, *member_match.QUESTION_CODES)
+# #268 row 83: no pair to decide, but a person: this sign-up got no member, because its mobile is on somebody else's.
+NO_MEMBER_CODE = "sign_up_without_member"
+MISSED_MATCH_CODES = ("memberno_exists_outside_window", "created_time_missing", "memberno_conflict", NEAR_NUMBER_CODE, *member_match.QUESTION_CODES, NO_MEMBER_CODE)
 NEAR_NUMBERS_SCHEMA = """
 CREATE TABLE IF NOT EXISTS near_numbers(
   customer_gid TEXT NOT NULL, member_no TEXT NOT NULL, member_no_key TEXT NOT NULL, signed_up_at TEXT, member_created_at TEXT,
@@ -2276,6 +2278,17 @@ CREATE TRIGGER IF NOT EXISTS match_questions_immutable BEFORE UPDATE ON match_qu
 CREATE TRIGGER IF NOT EXISTS match_questions_no_delete BEFORE DELETE ON match_questions BEGIN SELECT RAISE(ABORT, 'missed_match_immutable'); END;
 CREATE TRIGGER IF NOT EXISTS match_answers_immutable BEFORE UPDATE ON match_answers BEGIN SELECT RAISE(ABORT, 'missed_match_immutable'); END;
 CREATE TRIGGER IF NOT EXISTS match_answers_no_delete BEFORE DELETE ON match_answers BEGIN SELECT RAISE(ABORT, 'missed_match_immutable'); END;
+"""
+# One line per customer, made with the first one; ``member_no``: the member that has the mobile.
+NO_MEMBER_SCHEMA = """
+CREATE TABLE IF NOT EXISTS no_member_cases(
+  customer_gid TEXT PRIMARY KEY, member_no TEXT NOT NULL, member_no_key TEXT NOT NULL, signed_up_at TEXT, member_created_at TEXT,
+  names_match INTEGER NOT NULL CHECK (names_match IN (0, 1)), found_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS no_member_closures(customer_gid TEXT PRIMARY KEY REFERENCES no_member_cases(customer_gid), closed_at TEXT NOT NULL);
+CREATE TRIGGER IF NOT EXISTS no_member_cases_immutable BEFORE UPDATE ON no_member_cases BEGIN SELECT RAISE(ABORT, 'missed_match_immutable'); END;
+CREATE TRIGGER IF NOT EXISTS no_member_cases_no_delete BEFORE DELETE ON no_member_cases BEGIN SELECT RAISE(ABORT, 'missed_match_immutable'); END;
+CREATE TRIGGER IF NOT EXISTS no_member_closures_immutable BEFORE UPDATE ON no_member_closures BEGIN SELECT RAISE(ABORT, 'missed_match_immutable'); END;
+CREATE TRIGGER IF NOT EXISTS no_member_closures_no_delete BEFORE DELETE ON no_member_closures BEGIN SELECT RAISE(ABORT, 'missed_match_immutable'); END;
 """
 # #268 row 83: the owner's recorded word on one pair (``link-pair --owner-word``),
 # made with the first one. A word counts once for a pair: after a later undo or
@@ -2310,6 +2323,9 @@ NEAR_CASES_SQL = (f"SELECT n.customer_gid, n.member_no, n.member_no_key, '{NEAR_
 MATCH_QUESTIONS_SQL = ("SELECT q.customer_gid, q.member_no, q.member_no_key, q.code, q.signed_up_at, q.member_created_at, q.names_match, q.found_at, "
                        "a.reason AS closed, a.closed_at FROM match_questions q "
                        "LEFT JOIN match_answers a ON a.customer_gid = q.customer_gid AND a.member_no_key = q.member_no_key")
+NO_MEMBER_SQL = (f"SELECT n.customer_gid, n.member_no, n.member_no_key, '{NO_MEMBER_CODE}' AS code, n.signed_up_at, n.member_created_at, n.names_match, "
+                 "n.found_at, CASE WHEN x.customer_gid IS NULL THEN NULL ELSE 'done' END AS closed, x.closed_at FROM no_member_cases n "
+                 "LEFT JOIN no_member_closures x ON x.customer_gid = n.customer_gid")
 MISSED_MATCH_MAX_LISTED = 200  # cases on screen; the count is always complete
 
 
@@ -2348,11 +2364,13 @@ def _sgt_day(text: str | None) -> str | None:
 
 
 def missed_match_rows(conn: sqlite3.Connection) -> list[sqlite3.Row]:
-    """Every case, near-number line and match question, oldest first, with
-    ``closed``: None, ``not_same`` (the owner's answer) or ``replaced``."""
+    """Every case, near-number line, match question and sign-up without a
+    member, oldest first, with ``closed``: None, ``not_same`` (the owner's
+    answer about the pair), ``done`` (the last kind) or ``replaced``."""
 
     tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-    parts = [CASES_SQL] + [sql for table, sql in (("near_numbers", NEAR_CASES_SQL), ("match_questions", MATCH_QUESTIONS_SQL)) if table in tables]
+    parts = [CASES_SQL] + [sql for table, sql in (("near_numbers", NEAR_CASES_SQL), ("match_questions", MATCH_QUESTIONS_SQL),
+                                                       ("no_member_cases", NO_MEMBER_SQL)) if table in tables]
     return conn.execute(f"SELECT * FROM ({' UNION ALL '.join(parts)}) ORDER BY found_at, customer_gid, member_no_key").fetchall()
 
 
@@ -2370,8 +2388,11 @@ def missed_match_settled(code: str, *, gid_link: str | None, key_link: str | Non
     either side is linked to a person's own record (row 99: any link but one
     we made with a create); the one about a record that is gone when both
     sides are linked. A near number also stays closed after a link of either
-    side was undone (row 73), a match question after a link of this pair was."""
+    side was undone (row 73), a match question after a link of this pair was.
+    A sign-up without a member: only a link of that customer."""
 
+    if code == NO_MEMBER_CODE:
+        return gid_link is not None
     if code == member_match.RECORD_OURS:
         return "matched" in (gid_link, key_link) or pair_undone
     if code in member_match.LINKED_SIDE_CODES:
@@ -2382,8 +2403,11 @@ def missed_match_settled(code: str, *, gid_link: str | None, key_link: str | Non
 def missed_match_ref(row: Mapping[str, Any], ref_key: str) -> str:
     """The code the owner's email gives a case. A same-number case: the
     customer's own ref. A near number (row 71) and a match question: a ref of
-    this customer and this member together, so it fits no other case."""
+    this customer and this member together, so it fits no other case. A
+    sign-up without a member: a ref of its own, as it is about no pair."""
 
+    if row["code"] == NO_MEMBER_CODE:
+        return _keyed_ref(ref_key, "c", f"no_member:{row['customer_gid']}")
     kind = "near" if row["code"] == NEAR_NUMBER_CODE else "match" if is_match_question(row["code"]) else None
     return _keyed_ref(ref_key, "c", f"{kind}:{row['customer_gid']}:{row['member_no_key']}" if kind else row["customer_gid"])
 
@@ -2473,7 +2497,7 @@ def missed_matches_report(root: Path, config: SyncConfig) -> dict[str, Any]:
     open_rows = []
     for row in rows:
         gid, key = row["customer_gid"], row["member_no_key"]
-        if row["closed"] == "not_same":
+        if row["closed"] in ("not_same", "done"):
             result["dismissed"] += 1
         elif row["closed"] == "replaced":
             continue  # its same-number case is counted instead
@@ -2923,8 +2947,9 @@ class SyncLedger:
                             member_created: datetime | None, names_match: bool) -> bool:
         """One same-number case per customer (the first one found stays; it
         closes the customer's near lines), and one line per near number and
-        per match question (the first reason found stays). True when new. A
-        case that is not kept raises: never silently."""
+        per match question (the first reason found stays); one line per
+        sign-up without a member. True when new. A case that is not kept
+        raises: never silently."""
 
         if code not in MISSED_MATCH_CODES:
             raise dl.DirectLocalError("missed_match_code_invalid")
@@ -2942,6 +2967,13 @@ class SyncLedger:
                 if conn.execute(f"SELECT 1 FROM ({MATCH_QUESTIONS_SQL}) WHERE customer_gid = ? AND member_no_key = ? AND closed IS NULL",
                                 (gid, key)).fetchone() is None:
                     raise dl.DirectLocalError("missed_match_code_not_kept")  # answered already: never asked again
+                conn.execute("COMMIT")
+                return added
+            if code == NO_MEMBER_CODE:
+                for statement in dl._split_sql(NO_MEMBER_SCHEMA):
+                    conn.execute(statement)  # made with the first one
+                added = conn.execute("INSERT OR IGNORE INTO no_member_cases(customer_gid, member_no, member_no_key, signed_up_at, member_created_at, "
+                                     "names_match, found_at) VALUES (?, ?, ?, ?, ?, ?, ?)", values).rowcount == 1
                 conn.execute("COMMIT")
                 return added
             for statement in dl._split_sql(NEAR_NUMBERS_SCHEMA):
@@ -3016,9 +3048,11 @@ class SyncLedger:
         return dict(sorted(found, key=lambda item: item[1][1]))
 
     def open_cases(self, *, gid: str, key: str | None = None) -> list[sqlite3.Row]:
-        """The cases of this customer (and this member) that still wait for an answer."""
+        """The cases about this customer and a member (this one, or any) that
+        still wait for an answer. A sign-up without a member asks nothing
+        about a pair, so it holds nothing."""
 
-        return [row for row in self._case_rows() if row["customer_gid"] == gid and key in (None, row["member_no_key"])
+        return [row for row in self._case_rows() if row["customer_gid"] == gid and key in (None, row["member_no_key"]) and row["code"] != NO_MEMBER_CODE
                 and row["closed"] is None and not self._settled(row)]
 
     def record_owner_word(self, gid: str, key: str, word: str, *, since: str | None) -> None:
@@ -3056,7 +3090,8 @@ class SyncLedger:
         """The owner's "not the same person" to the case with this ref: it
         closes for good (a same-number pair is never offered again and
         ``link-pair`` refuses it; a match question closes for its one pair,
-        and nothing else changes). Dry run by default; ``apply`` adds the
+        and nothing else changes). For a sign-up without a member it is the
+        owner's "done": no answer about any pair. Dry run by default; ``apply`` adds the
         answer and reads it back."""
 
         if not isinstance(case_ref, str) or not re.fullmatch(r"c-[0-9a-f]{%d}" % dl.MEMBER_REF_HEX, case_ref):
@@ -3077,13 +3112,15 @@ class SyncLedger:
         conn = self._missed_matches(create=False)
         table = "near_closures" if row["code"] == NEAR_NUMBER_CODE else "match_answers" if is_match_question(row["code"]) else None
         try:
-            if table is not None:
+            if row["code"] == NO_MEMBER_CODE:
+                conn.execute("INSERT INTO no_member_closures(customer_gid, closed_at) VALUES (?, ?)", (gid, dl.ts(self.now())))
+            elif table is not None:
                 conn.execute(f"INSERT INTO {table}(customer_gid, member_no_key, reason, closed_at) VALUES (?, ?, 'not_same', ?)", (gid, key, dl.ts(self.now())))
             else:
                 conn.execute("INSERT INTO dismissals(customer_gid, dismissed_at) VALUES (?, ?)", (gid, dl.ts(self.now())))
         except sqlite3.Error:
             raise dl.DirectLocalError("missed_matches_unreadable") from None
-        return {"status": "ok", "mode": "applied", "case": case, "dismissed": self.missed_match_case(case_ref)["closed"] == "not_same"}
+        return {"status": "ok", "mode": "applied", "case": case, "dismissed": self.missed_match_case(case_ref)["closed"] in ("not_same", "done")}
 
     def watermark(self, name: str) -> str | None:
         row = self.conn.execute("SELECT value FROM watermarks WHERE name = ?", (name,)).fetchone()
@@ -4594,6 +4631,9 @@ class SyncEngine:
             if member_no != decision.member_no and decision.code == "shared_phone_name_fallback":
                 self.summary.count("shared_phone_suffix_digit")
             decision = replace(decision, member_no=member_no)
+        if self.config.match_rule_enabled and self.ledger.link_for_member(member_no) is not None:
+            self._no_member(customer, None, member_no, "member_linked_to_other_customer", instant, ref)
+            return
         if self._member_is_linked(gid, member_no, ref):
             return
         if self.ledger.open_write_for_member(member_no) is not None:
@@ -4653,16 +4693,19 @@ class SyncEngine:
     def _made_by_xt_in(self, look: MatchLook) -> tuple[str, Ac2Member] | None:
         """XT till status slice S4, as without the rule: a record the XT tool
         made for this very customer is theirs; nothing is compared. Not after
-        a person answered the pair, and not when a side is linked."""
+        a person answered the pair, and not when a side is linked or had a
+        link that was undone: the rule asks about those."""
 
         return next(((gid, member) for gid in look.customers for key, member in look.members.items()
-                     if self._made_by_xt(gid, member.member_no) and (gid, key) not in self.desk.answered
+                     if self._made_by_xt(gid, member.member_no) and (gid, key) not in self.desk.answered and not self.ledger.undone_links(gid, key)
                      and link_blocker(self.ledger, self.desk.claims, gid, member.member_no, same_claim_ok=True) is None), None)
 
-    def _ask(self, look: MatchLook, ref: str) -> None:
+    def _ask(self, look: MatchLook, ref: str) -> bool:
         """Keep each question of this look; one that is open already, in any
-        form the owner can answer with LINK, is not asked twice."""
+        form the owner can answer with LINK, is not asked twice. False when
+        one could not be kept: the caller must look again."""
 
+        kept = True
         for answer in look.questions:
             customer, member = look.customers[answer.customer], look.members[answer.member]
             self.summary.count(answer.question, ref)
@@ -4674,6 +4717,20 @@ class SyncEngine:
                     member_created=member.created_at, names_match=answer.name in (member_match.CLOSE, member_match.PART))
             except (dl.DirectLocalError, OSError):
                 self.summary.alert("missed_match_unrecorded", ref)
+                kept = False
+        return kept
+
+    def _no_member(self, customer: ShopifyCustomer, holder: Ac2Member | None, member_no: str, code: str, signed_up: datetime, ref: str) -> None:
+        """This sign-up gets no member: its mobile is on somebody else's
+        (``holder``, where AutoCount has it). Kept as a line of the
+        missed-match list, which is emailed until this person has a member or
+        the owner says done; the sign-up is closed only once it is kept."""
+
+        if not self._record_missed_match(customer, holder, member_no, NO_MEMBER_CODE, signed_up, ref):
+            self._shopify_pending(customer.gid, "PENDING", "missed_match_unrecorded")
+            return
+        self._shopify_pending(customer.gid, "SKIPPED", code)
+        self.summary.count(code, ref)
 
     def _register_by_rule(self, customer: ShopifyCustomer, digits: str | None, instant: datetime, ref: str) -> None:
         """One sign-up under the matching rule: linked, asked, or (nobody in
@@ -4712,15 +4769,15 @@ class SyncEngine:
             return
         # Nobody fits, or only a member the owner said is someone else, or one
         # that has its own customer. A new member needs a free number.
-        same_mobile = {a.code: look.members[a.member].member_no for a in look.answers if a.mobile == member_match.SAME}
+        same_mobile = {a.code: look.members[a.member] for a in look.answers if a.mobile == member_match.SAME}
         if member_match.ALREADY_LINKED in same_mobile:
-            self._shopify_pending(gid, "SKIPPED", "member_linked_to_other_customer")
-            self.summary.alert("member_linked_to_other_customer", ref, member_no=same_mobile[member_match.ALREADY_LINKED])
+            holder = same_mobile[member_match.ALREADY_LINKED]
+            self._no_member(customer, holder, holder.member_no, "member_linked_to_other_customer", instant, ref)
             return
         decision = decide_shopify_to_ac2(customer, digits, look.members.values(), signed_up=instant)
         if decision.action != "CREATE" or same_mobile:
-            self._shopify_pending(gid, "SKIPPED", "sign_up_mobile_on_other_member")
-            self.summary.alert("sign_up_mobile_on_other_member", ref, member_no=decision.member_no)
+            holder = next(iter((*same_mobile.values(), *look.members.values())))  # the look lists the mobile's own hits first
+            self._no_member(customer, holder, holder.member_no, "sign_up_mobile_on_other_member", instant, ref)
             return
         self._create_when_due(customer, digits, decision, instant, ref)
 
@@ -4736,7 +4793,7 @@ class SyncEngine:
         try:
             look = self.desk.look_member(member, also=waiting)
         except MemberNumberTwice as twice:
-            self._ac2_done(key, "SKIPPED", twice.code)
+            self._ac2_done(key, "PENDING", twice.code)  # decided once staff corrected one of the two
             self.summary.alert(twice.code, ref, member_no=twice.member_no)
             return True
         if not look.customers:
@@ -4752,8 +4809,9 @@ class SyncEngine:
             self._ac2_done(key, "DONE", code)
             self.summary.count(code, ref, "link")
             return True
-        self._ask(look, ref)
-        if look.questions:
+        if not self._ask(look, ref):
+            self._ac2_done(key, "PENDING", "missed_match_unrecorded")
+        elif look.questions:
             self._ac2_done(key, "SKIPPED", look.questions[0].question)
         elif any(a.code == member_match.ALREADY_LINKED for a in look.answers):
             self._ac2_done(key, "SKIPPED", "shopify_customer_linked_to_other_member")
@@ -5382,18 +5440,20 @@ class SyncEngine:
         self.summary.count(code, ref, "link")
 
     def _record_missed_match(self, customer: ShopifyCustomer, member: Ac2Member | None, member_no: str, code: str,
-                             signed_up: datetime | None, ref: str) -> None:
+                             signed_up: datetime | None, ref: str) -> bool:
         """#268 row 23: keep the case for the owner (sign-up and member days,
         the name rule's yes or no, ``case_names_match``). A case that cannot be kept is an
         alert of its own (default-deny: the wrapper emails it), never a
-        stopped run: the skip itself is already recorded."""
+        stopped run: the skip itself is already recorded. True when kept."""
 
         try:
             self.ledger.record_missed_match(
                 customer.gid, member_no, code, signed_up=signed_up, member_created=member.created_at if member else None,
                 names_match=member is not None and case_names_match(self.config, customer, member, code))
+            return True
         except (dl.DirectLocalError, OSError):
             self.summary.alert("missed_match_unrecorded", ref)
+            return False
 
     def _pending_sign_ups_with_phone(self, digits: str) -> tuple[list[ShopifyCustomer], bool]:
         """Round 8 (G2 H1): pending Shopify sign-ups (not linked yet) with this
@@ -5572,13 +5632,13 @@ def _import_phone(member: Ac2Member) -> str | None:
 # pure).
 _EMAIL_BOX_SPLIT_RE = re.compile(r"[\s;,/|<>()]+")
 MIN_PHONE_DIGITS = 7
-_NUMBER_CUT_RE = re.compile(r"[,/_]")
+_NUMBER_CUT_RE = re.compile(r"[\W_]")  # any sign, also one nobody sees; never a letter
 
 
 def _digit_groups(text: str) -> list[str]:
     """The groups of digits in a typed number, without separators and leading
-    zeros (0065), and those that appear once a comma, slash or underscore
-    inside the number is taken out (#268 row 101)."""
+    zeros (0065), and those that appear once the signs inside the number (a
+    comma, a slash, a zero-width space) are taken out (#268 rows 101, 103)."""
 
     plain = _PHONE_SEPARATORS_RE.sub("", _plain_dashes(text))
     return [group.lstrip("0") for part in dict.fromkeys((plain, _NUMBER_CUT_RE.sub("", plain))) for group in re.split(r"[^0-9]+", part)]

@@ -27,6 +27,7 @@ from tests.test_member_sync import T0, em, gid, local, plus, sg  # noqa: E402
 
 RULE = "match_rule_same_person"
 WAITING = ("PENDING", "match_question_waiting")
+NO_MEMBER = "sign_up_without_member"
 WORD, SECOND_WORD = "INT-AUT268-901", "INT-AUT268-902"
 MIN = timedelta(minutes=1)
 
@@ -91,6 +92,22 @@ class MatchRuleTestCase(base.OlderMemberTestCase):
     def ac2_pending(self, member_no: str) -> tuple | None:
         row = self.ledger.conn.execute("SELECT state, code FROM ac2_pending WHERE member_no_key = ?", (sync.member_no_key(member_no),)).fetchone()
         return None if row is None else tuple(row)
+
+    def no_member_cases(self) -> list[tuple[str, str, str]]:
+        """The open "has no member" cases of the list the alert wrapper emails: (ref, masked customer, masked member)."""
+
+        report = sync.missed_matches_report(self.temp, base.make_config(**self.settings()))
+        self.assert_no_pii(report)
+        return [(case["case_ref"], case["customer_masked"], case["member_no_masked"]) for case in report["open"] if case["code"] == NO_MEMBER]
+
+    def no_member(self, n: int, member_no: str) -> tuple[str, str, str]:
+        return self.ledger.ref("c", f"no_member:{gid(n)}"), sync.customer_masked(gid(n)), sync.member_no_masked(member_no)
+
+    @staticmethod
+    def unkept():
+        """The question file cannot be written."""
+
+        return base.mock.patch.object(sync.SyncLedger, "record_missed_match", side_effect=dl.DirectLocalError("missed_matches_unreadable"))
 
     def assert_nothing_made(self) -> None:
         self.assertEqual((self.ac2.creates, self.shopify.created), ([], []))
@@ -189,8 +206,9 @@ class SignUpByRuleTests(MatchRuleTestCase):
                 self.not_same(1, number)
                 result = self.next_day()
                 self.assertEqual((self.pending(1), len(self.ac2.creates)), (wanted, creates))
-                self.assertEqual(result["alerts"], ["created_after_wait"] if creates else ["sign_up_mobile_on_other_member"])
-                self.assertEqual(self.next_day()["alerts"], [])  # told once
+                self.assertEqual(result["alerts"], ["created_after_wait"] if creates else [])
+                self.assertEqual(self.no_member_cases(), [] if creates else [self.no_member(1, number)])
+                self.assertEqual((self.next_day()["alerts"], len(self.no_member_cases())), ([], 0 if creates else 1))  # one line, kept
                 self.assertNotIn(number, self.in_use().values())
 
     def test_nobody_fits_a_sign_up_waits_for_the_morning_and_gets_its_member(self):
@@ -201,15 +219,16 @@ class SignUpByRuleTests(MatchRuleTestCase):
         self.next_day()
         self.assertEqual((self.links(), self.link_code(1)), ({gid(1): sg(1)}, "new_member_phone"))
 
-    def test_a_member_with_its_own_customer_stays_with_it_and_staff_are_told_once(self):
+    def test_a_member_with_its_own_customer_stays_with_it_and_the_sign_up_is_kept_as_without_member(self):
         self.member(sg(1))
         with self.ledger.tx() as conn:
             self.ledger.add_link(conn, gid(5), sg(1), "matched", "test_link")
         self.sign_up(1)
         result = self.run_sync("shopify_to_ac2")
         self.assertEqual((self.pending(1), result["alerts"]),
-                         (("SKIPPED", "member_linked_to_other_customer"), ["member_linked_to_other_customer"]))
+                         (("SKIPPED", "member_linked_to_other_customer"), []))
         self.assertEqual((self.links(), self.open(), self.next_day()["alerts"]), ({gid(5): sg(1)}, set(), []))
+        self.assertEqual(self.no_member_cases(), [self.no_member(1, sg(1))])
         self.assert_nothing_made()
 
     def test_a_waiting_sign_up_is_read_once_an_hour_until_it_is_answered(self):
@@ -331,14 +350,14 @@ class SignUpByRuleTests(MatchRuleTestCase):
                 self.later()
                 self.assertEqual((self.in_use(), self.open()), ({}, {(gid(2), sg(1), "match_record_ours")}))
 
-    def test_a_member_claimed_for_someone_else_in_the_member_core_is_told_not_asked(self):
+    def test_a_member_claimed_for_someone_else_in_the_member_core_is_no_question(self):
         self.tearDown()
         self.CLAIMS = ((gid(5), sg(1)),)
         self.setUp()
         self.member(sg(1), "BRAVO OTHER")
         self.sign_up(1)
-        self.assertEqual(self.run_sync("shopify_to_ac2")["alerts"], ["member_linked_to_other_customer"])
-        self.assertEqual((self.links(), self.open()), ({}, set()))
+        self.assertEqual(self.run_sync("shopify_to_ac2")["alerts"], [])
+        self.assertEqual((self.links(), self.open(), self.no_member_cases()), ({}, set(), [self.no_member(1, sg(1))]))
 
     def test_a_record_the_till_status_tool_made_for_this_customer_links_whatever_the_name(self):
         for side in ("sign-up", "member"):
@@ -392,6 +411,199 @@ class SignUpByRuleTests(MatchRuleTestCase):
         result = self.run_sync("shopify_to_ac2")
         self.assertEqual((self.links(), self.pending(1)), ({}, ("PENDING", "match_member_number_on_two_records")))
         self.assertEqual(result["alerts"], ["match_member_number_on_two_records"])
+
+
+    def test_the_other_online_customers_who_fit_the_same_member_are_read_too(self):
+        self.member(sg(1), email_address=em(2))
+        self.shopify.add(replace(base.customer(2, phone=None, email=em(2), tags=()), created_at=T0))  # an account that never signed up
+        self.sign_up(1, email=None)
+        self.run_sync("shopify_to_ac2")
+        self.assertEqual((self.links(), self.open()), ({}, {(gid(1), sg(1), "match_second_candidate")}))
+
+    def test_a_pair_staff_unlinked_in_the_member_core_never_links_by_itself(self):
+        self.tearDown()
+        self.VOIDED = ((gid(1), sg(1)),)
+        self.setUp()
+        self.member(sg(1), email_address=em(1))
+        self.sign_up(1)
+        self.run_sync("both")
+        self.next_day()
+        self.assertEqual((self.in_use(), self.open()), ({}, set()))
+        self.assert_nothing_made()
+
+    def test_a_question_that_cannot_be_kept_is_told_and_asked_again(self):
+        self.member(sg(1), "BRAVO OTHER")
+        self.sign_up(1)
+        with self.unkept():
+            result = self.run_sync("shopify_to_ac2")
+        self.assertEqual((self.pending(1), result["alerts"], self.open()), (WAITING, ["missed_match_unrecorded"], set()))
+        self.later(15 * MIN, "shopify_to_ac2")
+        self.assertEqual(self.open(), {(gid(1), sg(1), "match_same_mobile_other_name")})
+
+
+class NoMemberTests(MatchRuleTestCase):
+    """A sign-up that got no member, because its mobile is on somebody else's: kept, one line per person, until it is settled."""
+
+    def refused(self, *people: int) -> None:
+        for n in people:
+            self.member(sg(n), "BRAVO OTHER")
+            self.sign_up(n)
+        self.run_sync("shopify_to_ac2")
+        for n in people:
+            self.not_same(n, sg(n))
+        self.later(15 * MIN)
+
+    def test_the_line_names_the_member_that_holds_the_number_not_another_that_was_asked_about(self):
+        self.member("M000777", "ALPHA OTHER", email_address=em(1))
+        self.member(local(1) + " W")  # the number with something typed after it: never "the same" mobile
+        self.sign_up(1)
+        self.run_sync("shopify_to_ac2")
+        for number in ("M000777", local(1) + " W"):
+            self.not_same(1, number)
+        for _ in range(2):
+            self.next_day()
+        self.assertEqual((self.pending(1), self.no_member_cases()), (("SKIPPED", "sign_up_mobile_on_other_member"), [self.no_member(1, local(1) + " W")]))
+        self.assert_nothing_made()
+
+    def test_two_people_on_one_day_are_two_lines_and_both_stay_on_the_list(self):
+        self.refused(1, 2)
+        both = {self.no_member(n, sg(n)) for n in (1, 2)}
+        self.assertEqual(set(self.no_member_cases()), both)
+        for _ in range(8):
+            self.assertEqual(self.next_day()["alerts"], [])
+        self.assertEqual(set(self.no_member_cases()), both)
+
+    def test_the_persons_own_member_links_and_closes_the_line(self):
+        self.member("M000777", "BRAVO OTHER", phone=plus(sg(1)))
+        self.sign_up(1)
+        self.run_sync("shopify_to_ac2")
+        self.not_same(1, "M000777")
+        self.later(15 * MIN)
+        self.assertEqual(self.no_member_cases(), [self.no_member(1, "M000777")])
+        self.ac2.members[0] = replace(self.ac2.members[0], mobile_phone=None)  # staff take the number off the wrong member
+        self.till(sg(1), email_address=em(1))
+        self.later(15 * MIN)
+        self.assertEqual((self.in_use(), self.no_member_cases()), ({gid(1): sg(1)}, []))
+
+    def test_not_same_stays_with_the_number_so_the_line_stays_until_the_owners_new_word(self):
+        self.refused(1, 2)
+        self.ac2.members[0] = replace(self.ac2.members[0], member_no="M000500", mobile_phone=None)
+        self.till(sg(1), email_address=em(1))  # the right person now, under the number the owner said NOT SAME about
+        self.later(15 * MIN)
+        self.assertEqual((self.in_use(), len(self.no_member_cases())), ({}, 2))
+        self.assertEqual(self.link_pair(1, sg(1), word=WORD, apply=True)["result"], "linked")
+        self.assertEqual((self.in_use(), self.no_member_cases()), ({gid(1): sg(1)}, [self.no_member(2, sg(2))]))
+
+    def test_done_closes_one_line_for_good_and_answers_no_pair(self):
+        self.refused(1, 2)
+        ref = self.no_member(1, sg(1))[0]
+        answers = self.ledger.answered_pairs()
+        self.assertEqual(self.ledger.dismiss_missed_match(ref, apply=False)["mode"], "dry_run")
+        self.assertEqual(len(self.no_member_cases()), 2)
+        self.assertTrue(self.ledger.dismiss_missed_match(ref, apply=True)["dismissed"])
+        self.assertEqual((self.no_member_cases(), self.ledger.answered_pairs()), ([self.no_member(2, sg(2))], answers))
+        self.assertEqual(self.code(lambda: self.ledger.dismiss_missed_match(ref, apply=True)), "missed_match_already_dismissed")
+        self.next_day()
+        self.assertEqual(self.no_member_cases(), [self.no_member(2, sg(2))])
+
+    def test_its_ref_is_no_ref_for_link_pair(self):
+        self.refused(1)
+        self.assertEqual(self.code(lambda: self.link_pair(1, sg(1), customer_ref=self.no_member(1, sg(1))[0], word=WORD)), "link_pair_customer_unknown")
+
+    def test_a_line_that_cannot_be_kept_leaves_the_sign_up_waiting_and_is_tried_again(self):
+        self.member(sg(1), "BRAVO OTHER")
+        self.sign_up(1)
+        self.run_sync("shopify_to_ac2")
+        self.not_same(1, sg(1))
+        with self.unkept():
+            result = self.later(15 * MIN, "shopify_to_ac2")
+        self.assertEqual((self.pending(1), result["alerts"], self.no_member_cases()), (("PENDING", "missed_match_unrecorded"), ["missed_match_unrecorded"], []))
+        self.later(15 * MIN, "shopify_to_ac2")
+        self.assertEqual((self.pending(1), self.no_member_cases()), (("SKIPPED", "sign_up_mobile_on_other_member"), [self.no_member(1, sg(1))]))
+
+    def test_a_run_that_stopped_after_the_line_was_kept_does_not_leave_the_sign_up_waiting(self):
+        self.refused(1)
+        with self.ledger.tx() as conn:
+            conn.execute("UPDATE shopify_pending SET state = 'PENDING', code = 'match_question_waiting' WHERE customer_gid = ?", (gid(1),))
+        self.later()
+        self.assertEqual((self.pending(1), len(self.no_member_cases())), (("SKIPPED", "sign_up_mobile_on_other_member"), 1))
+
+    def test_a_number_whose_linked_member_is_gone_from_autocount_is_kept_too(self):
+        with self.ledger.tx() as conn:
+            self.ledger.add_link(conn, gid(5), sg(1), "matched", "test_link")
+        self.sign_up(1)
+        self.run_sync("shopify_to_ac2")
+        result = self.next_day()
+        self.assertEqual((self.pending(1), result["alerts"]), (("SKIPPED", "member_linked_to_other_customer"), []))
+        self.assertEqual(self.no_member_cases(), [self.no_member(1, sg(1))])
+        self.assert_nothing_made()
+
+    def test_the_lines_are_never_changed_or_deleted(self):
+        self.refused(1)
+        self.ledger.dismiss_missed_match(self.no_member(1, sg(1))[0], apply=True)
+        with closing(sqlite3.connect(self.temp / sync.MISSED_MATCHES_FILE)) as conn:
+            for statement in ("UPDATE no_member_cases SET member_no = 'x'", "DELETE FROM no_member_cases",
+                              "UPDATE no_member_closures SET closed_at = 'x'", "DELETE FROM no_member_closures"):
+                with self.assertRaises(sqlite3.DatabaseError):
+                    conn.execute(statement)
+
+
+class TillToolRecordTests(MatchRuleTestCase, base.XtLedgerTestCase):
+    """A record the XT till status tool made for this very customer, read from that tool's own ledger, where one
+    side has a history: never linked by itself, and never a stopped run."""
+
+    def settings(self, **overrides) -> dict:
+        return super().settings(**{"xt_state_root": str(self.xt_root), **overrides})
+
+    def linked_and_undone(self, customer: int, number: str) -> None:
+        self.member(number, phone=plus(sg(customer)))
+        self.sign_up(customer)
+        self.run_sync("shopify_to_ac2")
+        self.assertEqual(self.in_use(), {gid(customer): number})
+        self.undo_pair(customer, number)
+        self.ac2.members.clear()  # the wrong record is gone; only the undone link is left
+
+    def test_the_customer_had_a_link_that_was_undone(self):
+        self.linked_and_undone(1, "M000555")
+        self.till(sg(1), "TRAVELLER", member_type="GUEST")
+        self.xt_period(1)
+        self.sign_up(2)
+        self.assertEqual(self.later()["alerts"], [])
+        self.assertEqual((self.in_use(), {row[:2] for row in self.open()}), ({}, {(gid(1), sg(1))}))
+        self.next_day()
+        self.assertEqual(self.in_use(), {gid(2): sg(2)})  # the others go on
+        self.assertEqual(self.link_pair(1, sg(1), apply=True)["result"], "linked")
+
+    def test_the_record_had_a_link_that_was_undone(self):
+        self.member(sg(1))
+        self.xt_period(1)
+        self.shopify.add(replace(base.customer(2, tags=()), phone=plus(sg(1)), created_at=T0))
+        with self.ledger.tx() as conn:
+            self.ledger.add_link(conn, gid(2), sg(1), "matched", "test_link")
+        self.undo_pair(2, sg(1))
+        self.change(2, phone=None, email="moved@example.com")
+        self.sign_up(1)
+        self.assertEqual(self.later()["alerts"], [])
+        self.assertEqual((self.in_use(), self.open()), ({}, {(gid(1), sg(1), "match_second_candidate")}))
+
+    def test_the_customer_has_a_link(self):
+        with self.ledger.tx() as conn:
+            self.ledger.add_link(conn, gid(1), "M000555", "matched", "test_link")
+        self.sign_up(1)
+        self.till(sg(1), "TRAVELLER", member_type="GUEST")
+        self.xt_period(1)
+        self.assertEqual(self.later()["alerts"], ["shopify_customer_linked_to_other_member"])
+        self.assertEqual(self.in_use(), {gid(1): "M000555"})
+
+    def test_the_owner_said_not_same_to_this_pair(self):
+        self.member(sg(1), "TRAVELLER", member_type="GUEST")
+        self.sign_up(1)
+        self.run_sync("shopify_to_ac2", xt_state_root=None)  # the till tool's ledger was not read yet
+        self.not_same(1, sg(1))
+        self.xt_period(1)
+        self.later()
+        self.next_day()
+        self.assertEqual(self.in_use(), {})
 
 
 class NewMemberByRuleTests(MatchRuleTestCase):
@@ -458,6 +670,42 @@ class NewMemberByRuleTests(MatchRuleTestCase):
         self.later(15 * MIN, "ac2_to_shopify", import_refused_email_domains=["till.test"])
         self.assertEqual((self.in_use(), self.ac2_pending("M000777"), self.open()), ({}, ("SKIPPED", "ac2_email_on_other_customer"), set()))
         self.assert_nothing_made()
+
+    def test_the_online_customer_is_read_in_full_so_another_birthday_month_is_asked(self):
+        self.signed_up()
+        self.till(sg(1), dob="1990-06-17")
+        self.later(15 * MIN, "ac2_to_shopify")
+        self.assertEqual((self.in_use(), self.open()), ({}, {(gid(1), sg(1), "match_other_birthday")}))
+
+    def test_every_email_in_a_box_with_several_is_searched(self):
+        for box in (f"{em(8)}; {em(1)}", f"{em(1)} {em(8)}"):
+            with self.subTest(box=box):
+                self.tearDown()
+                self.setUp()
+                self.signed_up(phone=None)
+                self.till("M000777", email_address=box)
+                self.later(15 * MIN, "ac2_to_shopify")
+                self.assertEqual((self.in_use(), self.open()), ({}, {(gid(1), "M000777", "match_email_unclear")}))
+
+    def test_a_question_that_cannot_be_kept_is_told_and_asked_again_at_the_next_run(self):
+        self.shopify.add(replace(base.customer(1, tags=()), created_at=T0))  # no sign-up: only this side can ask
+        self.till(sg(1), "BRAVO OTHER")
+        with self.unkept():
+            result = self.later(15 * MIN, "ac2_to_shopify")
+        self.assertEqual((self.ac2_pending(sg(1)), result["alerts"]), (("PENDING", "missed_match_unrecorded"), ["missed_match_unrecorded"]))
+        self.later(15 * MIN, "ac2_to_shopify")
+        self.assertEqual((self.ac2_pending(sg(1))[0], self.open()), ("SKIPPED", {(gid(1), sg(1), "match_same_mobile_other_name")}))
+
+    def test_a_number_on_two_records_is_decided_once_staff_corrected_one(self):
+        self.signed_up()
+        self.till("Vip01", phone=plus(sg(1)))
+        self.member("VIP01", "BRAVO OTHER", phone=plus(sg(1)))
+        result = self.later(15 * MIN, "ac2_to_shopify")
+        self.assertEqual((self.ac2_pending("Vip01"), result["alerts"], self.in_use()),
+                         (("PENDING", "match_member_number_on_two_records"), ["match_member_number_on_two_records"], {}))
+        del self.ac2.members[-1]
+        self.later(15 * MIN, "ac2_to_shopify")
+        self.assertEqual(self.in_use(), {gid(1): "Vip01"})
 
     def test_a_member_with_the_mobile_or_email_of_a_linked_customer_makes_no_second_customer(self):
         with self.ledger.tx() as conn:
@@ -684,7 +932,7 @@ class LinkPairByRuleTests(MatchRuleTestCase):
 
 class SwitchTests(MatchRuleTestCase):
     def test_what_the_rule_cannot_settle_by_a_question_is_emailed_not_left_to_a_list_nobody_reads(self):
-        for code in ("sign_up_mobile_on_other_member", sync.MATCH_NOT_READY_CODE, sync.MATCH_UNREADABLE_CODE):
+        for code in ("missed_match_unrecorded", sync.MATCH_NOT_READY_CODE, sync.MATCH_UNREADABLE_CODE):
             self.assertFalse(sync_alert.is_staff_or_own(code), code)
 
     def test_off_by_default_shown_only_when_on_and_needs_the_member_core(self):

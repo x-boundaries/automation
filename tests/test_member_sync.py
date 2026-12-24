@@ -128,6 +128,8 @@ def changelog_xml(member_no: str, name: str, mobile: str | None = None, email: s
 class FakeShopify:
     CONSENT_DEFAULT = "default"  # what Shopify gives a customer created without consent keys
 
+    phone_search_gives_email = False  # the real one asks for none; only ``ImportTestCase`` still says True
+
     def __init__(self):
         self.customers: dict[str, sync.ShopifyCustomer] = {}
         self.created: list[dict] = []
@@ -163,16 +165,22 @@ class FakeShopify:
     def customer(self, customer_gid, birthday):
         return self.customers.get(customer_gid)
 
+    @staticmethod
+    def _as_found(item, **left_out):
+        # What the real searches ask for: id, names and phone, and the email in the email search only.
+        return replace(item, created_at=None, updated_at=None, tags=(), registration_at=None, registration_value=None, birthday_value=None, **left_out)
+
     def find_by_phone(self, phone_e164):
         digits = phone_e164[1:]
-        return [c for c in self.customers.values() if sync.phone_member_no(c.phone)[0] == digits and c.gid not in self.unindexed]
+        return [self._as_found(c, email=c.email if self.phone_search_gives_email else None) for c in self.customers.values()
+                if sync.phone_member_no(c.phone)[0] == digits and c.gid not in self.unindexed]
 
     def find_by_email(self, email):
         # #155 BF2a: customerByIdentifier (one customer per email in Shopify).
         self.email_reads.append(email)
         if self.email_read_error:
             raise direct.ShopifyDirectError("shopify_transport_failed")
-        found = [c for c in self.customers.values() if sync.email_key(c.email) == sync.email_key(email)]
+        found = [self._as_found(c) for c in self.customers.values() if sync.email_key(c.email) == sync.email_key(email)]
         return found[0] if found else None
 
     def create_customer(self, customer_input):
@@ -3002,17 +3010,8 @@ class StaffMemberBeforeSignUpLinkTests(SyncTestCase):
 
 
 
-class XtCreatedRecordLinkTests(SyncTestCase):
-    """XT till status slice S4. The XT till status tool creates an AutoCount
-    record for a traveller with a live trip code and no record (MemberNo =
-    the phone, the sync's create rules), days or weeks before the person may
-    sign up online. Under the round 7 time rule that sign-up would only alert
-    ``memberno_exists_outside_window``. With ``xt_state_root`` set, the sync
-    reads the XT tool's ledger (read only) and links instead, but only for
-    exactly that MemberNo and exactly the Shopify customer the XT tool
-    created it for, and only for a record it created (not one it moved or
-    adopted). The XT ledger here is the XT tool's own (its ledger class and
-    schema), never a hand-made table."""
+class XtLedgerTestCase(SyncTestCase):
+    """A world with the XT till status tool's own ledger (its class and schema), never a hand-made table."""
 
     def setUp(self):
         super().setUp()
@@ -3043,6 +3042,18 @@ class XtCreatedRecordLinkTests(SyncTestCase):
         self.xt_ledger.open_period(member_no=member_no or sg(n), xt_type="TRIPX", origin=origin, original_type="GUEST", customer_gid=gid(n),
                                    code_gid=f"gid://shopify/DiscountCodeNode/{800000 + n}",
                                    move_id=None if origin == "adopted" else "xm-" + f"{n:032x}")
+
+
+class XtCreatedRecordLinkTests(XtLedgerTestCase):
+    """XT till status slice S4. The XT till status tool creates an AutoCount
+    record for a traveller with a live trip code and no record (MemberNo =
+    the phone, the sync's create rules), days or weeks before the person may
+    sign up online. Under the round 7 time rule that sign-up would only alert
+    ``memberno_exists_outside_window``. With ``xt_state_root`` set, the sync
+    reads the XT tool's ledger (read only) and links instead, but only for
+    exactly that MemberNo and exactly the Shopify customer the XT tool
+    created it for, and only for a record it created (not one it moved or
+    adopted)."""
 
     def xt_made(self, n: int, *, days_before: int = 10) -> None:
         """The record the XT tool created for traveller n, days before the sign-up."""
@@ -9678,6 +9689,12 @@ IMPORT_DOMAIN = "shop.example.com"  # a fake "own domain" for the refused-domain
 
 
 class ImportTestCase(Bf2TestCase):
+    def setUp(self):
+        super().setUp()
+        # Not as Shopify answers: the import's check H1 (both emails usable and different) reads the email of the phone
+        # search, which PHONE_LOOKUP_QUERY does not ask for. To be fixed with the import (#268 row 85); then this goes.
+        self.shopify.phone_search_gives_email = True
+
     def import_call(self, *, apply: bool = False, max_creates: int = 5, claims=None, **overrides) -> dict:
         return self.bf2(apply=apply, max_creates=max_creates, claims=claims, **overrides)
 

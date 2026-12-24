@@ -530,6 +530,37 @@ class MissedMatchEmailTests(unittest.TestCase):
             "Member sync: missed matches still open (Monday reminder)",
             "2 open: online customers and AutoCount members that may be the same person wait for your decision."))
 
+    def test_a_sign_up_without_a_member_says_who_acts_and_is_never_a_pair_to_link(self):  # row 83
+        alone, other = mm_case(1, code="sign_up_without_member"), mm_case(2, code="sign_up_without_member", member_created_day=None)
+        ref, pair = alone["case_ref"], mm_case(3, code="match_near_mobile")
+        do = "Do what the row says, or reply DONE with its code, or forward this email to Claude."
+        mix = "Do what each row says, or reply with the words and codes of its last column, or forward this email to Claude."
+        title, monday = "Member sync: sign-up without a member", "Member sync: missed matches still open (Monday reminder)"
+        cases = [
+            (mm_event(cases=[alone]), title, "A sign-up got no member, because the mobile is on another member.", do),
+            (mm_event(cases=[alone, other]), title, "2 sign-ups got no member, because the mobile is on another member.", do),
+            (mm_event(cases=[alone, pair]), "Member sync: maybe the same person, not linked",
+             "An online customer and an AutoCount member may be the same person. The sync did not link them. "
+             "A sign-up got no member, because the mobile is on another member.", mix),
+            (mm_event(cases=[mm_case(4), alone, other]), "Member sync: same mobile number, not linked",
+             "The sync found a sign-up and an AutoCount member with the same mobile number but did not link them. "
+             "2 sign-ups got no member, because the mobile is on another member.", mix),
+            (mm_event("monday", [alone, other]), monday, "2 open: sign-ups without a member, because the mobile is on another member.", do),
+            (mm_event("monday", [alone, pair]), monday, "2 open: sign-ups without a member, and pairs that wait for your decision.", mix),
+            (mm_event("monday", [alone], more=3), monday, "4 open: sign-ups without a member, and pairs that wait for your decision.", do)]
+        for (body, title, headline, last), result in zip(cases, self.run_cases([body for body, *_ in cases])):
+            with self.subTest(codes=[c["code"] for c in body["cases"]], kind=body["kind"]):
+                self.assertTrue(result["ok"], result)
+                report = result["out"][0]["json"]["report"]
+                self.assertEqual((report["title"], report["headline"], report["next"]), (title, headline, last))
+                row = next(row for row in report["sections"][0]["rows"] if row["cells"][3].endswith(ref))
+                self.assertEqual((row["cells"], row["tag"]), ([
+                    "Sign-up ***001, number on member *******001", "TO DO", "Signed up 3 Dec 2026. No member was made: the mobile is on another member",
+                    "Staff: free the number, then key this person's own member. Not needed: DONE " + ref], "sign_up_without_member"))
+                self.assertIs(result["sub"]["checked"]["valid"], True, result["sub"])
+                self.assertEqual((result["sub"]["subject"], result["sub"]["render_code"]), (alert_subject("MEMBER-SYNC", title), ""))
+                self.assertIn("DONE " + ref, mail_parts(result["sub"]["raw"])[1])
+
     def test_the_last_line_asks_for_a_link_only_when_a_row_offers_one(self):  # row 98
         blocked = [mm_case(1, code="match_record_not_active"), mm_case(2, code="match_linked_record_gone")]
         near = mm_case(3, code="memberno_one_slip_away")
