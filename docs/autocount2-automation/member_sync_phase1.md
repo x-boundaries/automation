@@ -1149,7 +1149,8 @@ the cases already sent, the last Monday sent and the cases of an email that
 got no answer; only n8n's 200 answer
 counts as sent. The read and its POST run only when they still fit before
 the task's 10-minute limit; a long run leaves them for the next run. A list
-that cannot be read is the error alert `missed_matches_failed`.
+that cannot be read is the error alert `missed_matches_failed`; one case that
+does not fit is left out with the same alert, and the others are still sent.
 
 **Acting on a reply** (Claude, on the VM, from the owner's forwarded email):
 
@@ -1173,9 +1174,15 @@ member are the same person. It reads and writes nothing: `match_customer` and
 `match_member` in `xb_member_sync.py` turn the two records into what it
 compares, and `decide` answers for each pair:
 
-- **Link:** two facts agree and none disagrees, no other record on either side
-  fits, the shop record is active, and neither side is linked, made by the
-  sync or import, or part of an undone or NOT SAME pair.
+- **Link:** two facts agree, no other record on either side fits, the shop
+  record is active, and neither side is linked, made by the
+  sync or import, or part of an undone or NOT SAME pair. The two facts are:
+  - the same email and the same mobile, whatever the name and birthday month;
+  - the same email and a matching name, when the mobile is one digit off or
+    missing on one side (an online account that holds nothing but the email
+    links on the email alone);
+  - the same mobile and a matching name, when the email is missing on one side
+    and the birthday months do not differ.
 - **Ask:** something fits but not enough, or something disagrees. The owner
   gets a question; the pair is never linked by itself.
 - **Separate:** nothing fits. `decide` leaves these pairs out.
@@ -1192,12 +1199,17 @@ email only learned to read the new questions:
 | `match_same_mobile_other_email` | same mobile, another email | LINK or NOT SAME |
 | `match_near_mobile` | same name, the mobile is one digit off, and the email is not the same | LINK or NOT SAME |
 | `match_other_birthday` | same mobile and name, another birthday month | LINK or NOT SAME |
-| `match_email_unclear` | the shop record holds more than one email | LINK or NOT SAME |
+| `match_email_unclear` | the shop record does not hold one clear email: several in the box, or one typed as the member number | LINK or NOT SAME |
 | `match_second_candidate` | the two fit, but so does another record | LINK or NOT SAME |
 | `match_record_not_active` | the shop record is inactive or of a type that is not linked | staff correct the record first; or NOT SAME |
 | `match_record_ours` | the sync or import made a record for one of them before | LINK or NOT SAME |
 | `match_linked_record_gone` | one side is linked to a shop record that is inactive or gone | the old link goes first; or NOT SAME |
 
+- **A member number that holds a phone** counts as a mobile, however staff
+  typed it. With something around the number, or with a wrong length, it is
+  never "the same": it is one digit off, or another number. Up to 9 digits
+  alone (the till's own numbers) are no mobile, and a code that starts with a
+  letter is one only when a Singapore number stands by itself in it.
 - **One line per customer and member**, in the tables `match_questions` and
   `match_answers` of `missed_matches.sqlite3`, made with the first question.
   Until then the file stays as it is. The first reason found stays.

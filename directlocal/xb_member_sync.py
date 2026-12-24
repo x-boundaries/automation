@@ -2310,6 +2310,15 @@ def customer_masked(gid: str) -> str:
     return mask_last3(gid.rsplit("/", 1)[-1])
 
 
+def member_no_masked(member_no: str) -> str:
+    """The last three letters (A-Z) or digits of a MemberNo behind 3 to 17
+    stars, whatever staff typed around them: the one shape the alert wrapper
+    and the workflow take. Only stars when that would show all of it."""
+
+    shown = re.findall(r"[0-9A-Za-z]", member_no)
+    return "*" * min(max(len(member_no) - 3, 3), 17) + ("".join(shown[-3:]) if len(shown) > 3 else "")
+
+
 def _sgt_day(text: str | None) -> str | None:
     when = dl.parse_created_at(text) if text else None
     return when.astimezone(SGT).strftime("%Y-%m-%d") if when is not None else None
@@ -2360,7 +2369,7 @@ def _missed_match_view(row: Mapping[str, Any], ref_key: str) -> dict[str, Any]:
         "case_ref": missed_match_ref(row, ref_key),
         "member_ref": _keyed_ref(ref_key, "m", row["member_no_key"]),
         "customer_masked": customer_masked(row["customer_gid"]),
-        "member_no_masked": mask_last3(row["member_no"]),
+        "member_no_masked": member_no_masked(row["member_no"]),
         "code": row["code"],
         "signed_up_day": _sgt_day(row["signed_up_at"]),
         "member_created_day": _sgt_day(row["member_created_at"]),
@@ -5246,6 +5255,12 @@ _TYPED_SG_RE = re.compile(rf"{_TYPED_GAP}(?:(?:\+|00)?{_TYPED_GAP}65{_TYPED_GAP}
                           rf"|([3689][0-9]{{3}}){_TYPED_GAP}([0-9]{{4}})(?![0-9]))", re.ASCII)
 
 
+def _plain_dashes(text: str) -> str:
+    """Full-width characters as plain ones, and any dash as "-"."""
+
+    return "".join("-" if unicodedata.category(ch) == "Pd" or ch == "\u2212" else ch for ch in unicodedata.normalize("NFKC", text))
+
+
 def _typed_sg_member_no(member: Ac2Member) -> str | None:
     """#268 rows 43 and 58: the Singapore number (``65`` + 8 digits) a
     MemberNo holds, however it was typed: brackets, any dash or gap, ``65``
@@ -5255,7 +5270,7 @@ def _typed_sg_member_no(member: Ac2Member) -> str | None:
 
     known = _plus_member_no(member) or _foreign_member_no(member)
     if known is None:
-        text = "".join("-" if unicodedata.category(ch) == "Pd" or ch == "\u2212" else ch for ch in unicodedata.normalize("NFKC", member.member_no)).strip()
+        text = _plain_dashes(member.member_no).strip()
         # Row 61: a number with a word after it is read as the number alone.
         number = re.split(r"[^\W\d_]", text, maxsplit=1)[0]
         tidy = _PHONE_SEPARATORS_RE.sub("", number if any(ch.isdigit() for ch in number) else text)
@@ -5281,10 +5296,31 @@ _EMAIL_BOX_SPLIT_RE = re.compile(r"[\s;,/|<>()]+")
 MIN_PHONE_DIGITS = 7
 
 
+def _holds_typed_phone(member_no: str, groups: Iterable[str]) -> bool:
+    """A MemberNo that holds a phone nobody can read for sure: a number with
+    something typed around it, or with a wrong length. Never the till's own
+    numbers (up to 9 digits alone). In a code that starts with a letter only a
+    Singapore number standing by itself counts. ``groups``: its digits,
+    without separators and leading zeros."""
+
+    text = member_no.strip()
+    if text.isdigit() and len(text) <= 9:
+        return False
+    if text[:1].isalpha():
+        return any(sg_local(phone_member_no(group)[0]) for group in groups)
+    return any(len(group) >= 8 for group in groups)
+
+
 def _match_side(key: str, name: Any, email: Any, mobile: Any, birthday: Any, *, member_no: str | None = None,
                 refused_domains: Iterable[str] = (), **known: Any) -> member_match.Side:
     own_email, box = email_key(email), email if isinstance(email, str) else ""
     in_box = {email_key(part) for part in _EMAIL_BOX_SPLIT_RE.split(box)} - {None} if own_email is None else set()
+    email_unread = own_email is None and "@" in box
+    if email_placeholder(email, refused_domains):
+        own_email = None
+    if own_email is None and email_key(member_no) and not email_placeholder(member_no, refused_domains):
+        # Staff typed the email as the member number: a doubt, never the one usable email.
+        in_box, email_unread = in_box | {email_key(member_no)}, True
     phones, typed = {phone_member_no(mobile)[0]}, [mobile if isinstance(mobile, str) else ""]
     if member_no is not None:
         # A member number is a phone when it is one in full: with a "+", 10 to 15
@@ -5295,14 +5331,14 @@ def _match_side(key: str, name: Any, email: Any, mobile: Any, birthday: Any, *, 
     phones -= {None}
     # What else was typed that may be a number: its groups of digits, without
     # separators and leading zeros (0065).
-    groups = [[group.lstrip("0") for group in re.split(r"[^0-9]+", _PHONE_SEPARATORS_RE.sub("", unicodedata.normalize("NFKC", text)))] for text in typed]
+    groups = [[group.lstrip("0") for group in re.split(r"[^0-9]+", _PHONE_SEPARATORS_RE.sub("", _plain_dashes(text)))] for text in typed]
     digits = {group for part in groups for group in part if len(group) >= MIN_PHONE_DIGITS}
+    unread = phone_member_no(mobile)[0] is None and any(len(group) >= MIN_PHONE_DIGITS for group in groups[0])
     till_word = name_placeholder(name)
     return member_match.Side(
-        key=key, email=None if email_placeholder(email, refused_domains) else own_email, emails_in_box=frozenset(in_box),
-        email_unread=own_email is None and "@" in box, phones=frozenset(phones),
+        key=key, email=own_email, emails_in_box=frozenset(in_box), email_unread=email_unread, phones=frozenset(phones),
         digits=frozenset(digits.union(*(member_no_forms(phone) for phone in phones))),
-        phone_unread=phone_member_no(mobile)[0] is None and any(len(group) >= MIN_PHONE_DIGITS for group in groups[0]),
+        phone_unread=unread or (member_no is not None and _holds_typed_phone(member_no, groups[1])),
         words=() if till_word else _name_tokens(name), till_word=till_word, birthday_month=known_birthday_month(birthday), **known)
 
 

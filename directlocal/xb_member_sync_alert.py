@@ -101,7 +101,7 @@ ALERT_CODES = (
     "shopify_write",              # a Shopify create while creates are off, or an uncertain one
     "alert_unexpected",           # any run alert that is not a staff matter (default-deny), with its code
     "digest_failed",              # the digest after a completed run refused or did not answer
-    "missed_matches_failed",      # #268 row 23: the missed-match list after a completed run refused or did not answer
+    "missed_matches_failed",      # #268 row 23: the missed-match list after a completed run refused, did not answer or held a case that does not fit
 )
 # Run alerts emailed under their own code (above).
 OWN_CODE_ALERTS = ("possible_duplicate_member", "member_type_unknown")
@@ -450,7 +450,7 @@ MISSED_CODES = ("memberno_exists_outside_window", "created_time_missing", "membe
 MISSED_CASES_MAX = 10  # cases per email; the rest are counted (``more``) and go out at the next run
 MISSED_ANNOUNCED_MAX = 5000
 REF_RE = {"case_ref": re.compile(r"^c-[0-9a-f]{20}$"), "member_ref": re.compile(r"^m-[0-9a-f]{20}$")}
-MASKED_RE = {"customer_masked": re.compile(r"^\*{3,}[0-9]{3}$"), "member_no_masked": re.compile(r"^\*{3,17}[0-9A-Za-z]{3}$")}
+MASKED_RE = {"customer_masked": re.compile(r"^\*{3,}[0-9]{3}$"), "member_no_masked": re.compile(r"^\*{3,17}(?:[0-9A-Za-z]{3})?$")}
 DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 MISSED_STATUSES = ("none", "sent", "send_failed", "secret_unavailable", "disabled", "settings_missing", "settings_refused",
                    "output_dir_invalid", "state_write_failed", "internal_error", "skipped_not_completed", "skipped_no_time")
@@ -471,21 +471,21 @@ def check_case(case: Any) -> bool:
 
 
 def judge_missed_matches(answer: Any) -> dict[str, Any] | None:
-    """The open cases from ``missed-matches`` ({"open_count", "cases"}), or None when the list did
-    not answer or does not fit the closed shape (then ``missed_matches_failed`` is emailed)."""
+    """The open cases from ``missed-matches`` ({"open_count", "cases", "refused"}), or None when the
+    list did not answer or does not fit the closed shape. A case that does not fit is left out and
+    counted (``refused``), so it never holds back the others. Either way ``missed_matches_failed``
+    is emailed."""
 
     if not isinstance(answer, dict) or answer.get("status") != "ok" or not isinstance(answer.get("open"), list):
         return None
-    cases = [{key: case.get(key) for key in MISSED_CASE_KEYS} if isinstance(case, dict) else None for case in answer["open"]]
-    if not all(isinstance(case, dict) and set(case_raw) == set(MISSED_CASE_KEYS) and check_case(case)
-               for case, case_raw in zip(cases, answer["open"])):
-        return None
+    cases = [{key: case[key] for key in MISSED_CASE_KEYS} for case in answer["open"] if isinstance(case, dict) and set(case) == set(MISSED_CASE_KEYS)]
+    cases = [case for case in cases if check_case(case)]
     count = answer.get("open_count")
-    if not isinstance(count, int) or isinstance(count, bool) or not len(cases) <= count <= COUNT_MAX:
+    if not isinstance(count, int) or isinstance(count, bool) or not len(answer["open"]) <= count <= COUNT_MAX:
         return None
     if len({case["case_ref"] for case in cases}) != len(cases):
         return None
-    return {"open_count": count, "cases": cases}
+    return {"open_count": count, "cases": cases, "refused": len(answer["open"]) - len(cases)}
 
 
 def build_missed_event(kind: str, cases: list[dict[str, Any]], *, more: int, open_count: int, now: datetime) -> dict[str, Any]:
@@ -741,7 +741,7 @@ def run(sync_config: str, direction: str, *, now: Callable[[], datetime] | None 
             except (OSError, subprocess.SubprocessError, ValueError):
                 missed_code, missed_out = None, ""
             cases = judge_missed_matches(last_json(missed_out) if missed_code == 0 else None)
-            if cases is None:
+            if cases is None or cases["refused"]:
                 problems["missed_matches_failed"] = None
         else:
             missed = ("skipped_no_time", None)

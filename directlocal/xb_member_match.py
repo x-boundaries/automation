@@ -82,11 +82,11 @@ class Side:
 
     key: str  # the customer's GID, or the member number's key
     email: str | None  # the one usable email, cleaned; None when blank or a placeholder
-    emails_in_box: frozenset[str]  # the addresses in a box that is not one usable email
-    email_unread: bool  # that box holds an "@": there is an email, it cannot be read
+    emails_in_box: frozenset[str]  # without one: the addresses in the email box, or typed as the member number
+    email_unread: bool  # there is an "@" in one of them: there is an email, it is not clear
     phones: frozenset[str]  # every valid number the record holds
     digits: frozenset[str]  # every form of those numbers, and what else was typed that may be a number
-    phone_unread: bool  # the mobile box holds a number that is not valid
+    phone_unread: bool  # the mobile box or the member number holds a phone that cannot be read for sure
     words: tuple[str, ...]  # the name; empty for a blank one and for a till word such as "Cash"
     till_word: bool
     birthday_month: int | None

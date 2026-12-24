@@ -97,6 +97,8 @@ class TableTests(unittest.TestCase):
         # Not when the shop is the side without a name or a mobile, nor for a till word as the name.
         self.assertEqual(one(online(phone=None), shop(None)), self.NAME)
         self.assertEqual(one(online("Guest", phone=None), shop()), self.NAME)
+        # Nor when the online mobile holds a number nobody can read.
+        self.assertEqual(one(online(None, phone="+65" + "1234567"), shop(number=NO_PHONE)), self.NAME)
 
     def test_every_question_code_is_listed_once(self):
         used = {code for row in self.TABLE.values() for _result, code in row if code}
@@ -121,6 +123,7 @@ class TrickyPairTests(unittest.TestCase):
             ("words in another order", *names("Tester Alpha", "ALPHA TESTER"), LINK),
             ("a space moved, same order", *names("Fay Lin Tester", "FAYLIN TESTER"), LINK),
             ("a space moved and another order", *names("Faylin Tester", "TESTER FAY LIN"), ASK),
+            ("one letter missing makes it a short word", *names("Alph Tester", "ALPHA TESTER"), ASK),
             ("one letter wrong in a long word", *names("Alpho Tester", "ALPHA TESTER"), LINK),
             ("one letter missing in a long word", *names("Alpha Testr", "ALPHA TESTER"), LINK),
             ("two neighbouring letters swapped", *names("Alpah Tester", "ALPHA TESTER"), LINK),
@@ -158,6 +161,53 @@ class TrickyPairTests(unittest.TestCase):
             ("a number nobody can read in the mobile box", online(), shop(number=NO_PHONE, box="1" + ms.local(55)[1:]), ASK),
             ("a foreign number, the same", online(phone=foreign), shop(number=foreign, email=None), LINK),
         ])
+
+    def test_a_member_number_that_holds_another_mobile_is_never_an_empty_box(self):
+        """Same email and name: the table says ask for another mobile, however staff typed it."""
+
+        four, last = ms.local(55)[:4], ms.local(55)[4:]
+        foreign = ms.FOREIGN_DIGITS
+        for number in ("0065 " + four + " " + last, "0065" + four + last, "[65] " + four + " " + last, four + "\u2013" + last, "+65 " + four + "\u2212" + last + " W",
+                       four + last + " W", four + " " + last + " WIFE", four + last + "-1", four + last + "/2", four + last + " (\u592b)", OTHER + "ALPHATESTE",
+                       "HP " + four + " " + last, "+" + OTHER + "1", OTHER + "1", OTHER + "1234", OTHER + "123456",  # 65 with a wrong length, 14 and 16 digits
+                       " " + OTHER, "+" + OTHER, foreign[:2] + " " + foreign[2:5] + "-" + foreign[5:], foreign + " W", "0" + foreign[2:]):
+            with self.subTest(number=ascii(number)):
+                (answer,) = match.decide([online()], [shop(number=number)])
+                self.assertEqual((answer.mobile, answer.result, answer.code), ("other", ASK, "match_other_mobile"))
+        with self.subTest(what="a long dash in the mobile box"):
+            self.assertEqual(one(online(), shop(number=NO_PHONE, box=four + "\u2013" + last)), (ASK, "match_other_mobile"))
+
+    def test_a_member_number_that_is_no_phone_stays_an_empty_box(self):
+        till = "2" + ms.local(55)  # 9 digits alone: the till's own numbers
+        for number in (till, " " + till + " ", "8" + ms.local(55), "12345678", NO_PHONE, "XB-2024-00123", "AB12-34567", ""):
+            with self.subTest(number=number):
+                (answer,) = match.decide([online()], [shop(number=number)])
+                self.assertEqual((answer.mobile, answer.result, answer.code), ("empty", LINK, None))
+
+    def test_nine_digits_alone_are_never_the_same_mobile(self):
+        nine = "8" + ms.local(55)
+        self.assertEqual(one(online(phone=nine), shop(number="+" + nine, email=None)), (LINK, None))
+        self.assertEqual(one(online(phone=nine), shop(number=nine, email=None)), (ASK, "match_near_mobile"))
+
+    def test_the_same_mobile_with_something_extra_is_a_doubt_or_backed_by_the_email(self):
+        for number in (" " + SAME, "+" + SAME):
+            self.assertEqual(one(online(), shop(number=number, email=None)), (LINK, None))
+        for number in (ms.local(7) + " W", SAME + "1", SAME + "ALPHATESTE", ms.local(7)[:4] + "\u2013" + ms.local(7)[4:]):
+            with self.subTest(number=ascii(number)):
+                self.assertEqual(one(online(), shop(number=number)), (LINK, None))
+                self.assertEqual(one(online(), shop(number=number, email=None)), (ASK, "match_near_mobile"))
+
+    def test_an_email_address_as_the_member_number(self):
+        """Staff typed it in the wrong box: a doubt to ask about, never a link and never silent."""
+
+        for box in (None, "nil@example.com"):
+            with self.subTest(box=box):
+                self.assertEqual(one(online(), shop(number=" " + MAIL.upper(), email=box)), (ASK, "match_email_unclear"))
+                self.assertEqual(one(online(), shop(number=MAIL, box=SAME, email=box)), (ASK, "match_email_unclear"))
+                self.assertEqual(one(online(), shop(number=MAIL2, box=SAME, email=box)), (ASK, "match_same_mobile_other_email"))
+        self.assertEqual(one(online(), shop(number=MAIL)), (LINK, None))  # the email box says the same
+        self.assertEqual(one(online(), shop(number=MAIL, email=MAIL2)), (SEPARATE, None))  # the email box counts first
+        self.assertEqual(one(online(), shop(number="nil@example.com", box=SAME, email=None)), (LINK, None))  # a placeholder is no email
 
     def test_no_shop_email_and_the_birthday_month(self):
         self.check([
@@ -294,6 +344,11 @@ class RivalTests(unittest.TestCase):
         customer, member = online(email=None), shop(email=None)
         self.assertEqual(self.same_in_every_order([customer], [member, traveller]),
                          {(customer.key, member.key): (ASK, "match_second_candidate"), (customer.key, traveller.key): (ASK, "match_record_not_active")})
+
+    def test_an_inactive_record_and_an_answered_pair_are_no_second_candidate(self):
+        customer, member, double = online(email=None), shop(email=None), shop(number=NO_PHONE, box=SAME, email=None)
+        self.assertEqual(self.same_in_every_order([customer], [member, replace(double, active=False)]), {(customer.key, member.key): (LINK, None)})
+        self.assertEqual(self.same_in_every_order([customer], [member, double], answered={(customer.key, double.key)}), {(customer.key, member.key): (LINK, None)})
 
     def test_a_linked_side_still_competes(self):
         taken = shop(number=NO_PHONE, box=SAME, email=None, link=match.LINKED)

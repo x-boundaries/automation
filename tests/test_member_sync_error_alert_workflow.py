@@ -476,7 +476,7 @@ class MissedMatchEmailTests(unittest.TestCase):
             "match_same_mobile_other_email": "Same mobile, another email",
             "match_near_mobile": "Same name, mobile one digit off, email not the same",
             "match_other_birthday": "Same mobile and name, another birthday month",
-            "match_email_unclear": "More than one email in the shop record",
+            "match_email_unclear": "The shop record does not hold one clear email",
             "match_second_candidate": "They fit, but so does another record",
             "match_record_not_active": "Shop record inactive or of another type",
             "match_record_ours": "The sync made a record for one of them before",
@@ -530,6 +530,25 @@ class MissedMatchEmailTests(unittest.TestCase):
             "Member sync: missed matches still open (Monday reminder)",
             "2 open: online customers and AutoCount members that may be the same person wait for your decision."))
 
+    def test_the_last_line_asks_for_a_link_only_when_a_row_offers_one(self):  # row 98
+        blocked = [mm_case(1, code="match_record_not_active"), mm_case(2, code="match_linked_record_gone")]
+        near = mm_case(3, code="memberno_one_slip_away")
+        link = "Reply LINK (same person) or NOT SAME for each pair, with its codes, or forward this email to Claude."
+        none = "Do what each row says first, or reply NOT SAME with its code, or forward this email to Claude."
+        for cases, wanted in ((blocked, none), (blocked[:1], none), (blocked[1:], none), ([*blocked, near], none), ([*blocked, mm_case(4)], link),
+                              ([*blocked, mm_case(4, code="match_other_mobile")], link), ([mm_case(4, code="memberno_conflict")], link)):
+            for kind in ("new", "monday"):
+                with self.subTest(codes=[c["code"] for c in cases], kind=kind):
+                    (result,) = self.run_cases([mm_event(kind, cases)])
+                    j = result["out"][0]["json"]
+                    self.assertEqual((j["report"]["next"], j["lines"][-1]), (wanted, "Next: " + wanted))
+                    self.assertIs(result["sub"]["checked"]["valid"], True, result["sub"])
+
+    def test_a_member_number_with_nothing_to_show_is_all_stars(self):
+        (result,) = self.run_cases([mm_event(cases=[dict(mm_case(1, code="match_other_mobile"), member_no_masked="***")])])
+        self.assertIs(result["sub"]["checked"]["valid"], True, result["sub"])
+        self.assertEqual(result["out"][0]["json"]["report"]["sections"][0]["rows"][0]["cells"][0], "Member ***, online ***001")
+
     def test_the_runbook_section_the_email_names_exists(self):
         runbook = RUNBOOK.read_text(encoding="utf-8")
         for heading in ("### Missed matches", "### Linking a skipped pair"):
@@ -551,6 +570,8 @@ class MissedMatchEmailTests(unittest.TestCase):
                      dict(one, code="memberno_and_created_time_match"), dict(one, names_match="yes"),
                      dict(one, code="match_something_else"), dict(one, code="side_already_linked"), dict(one, code="toString"),
                      dict(one, code="match_other_mobile", member_no_masked="65" + "8000" + "0001"),
+                     dict(one, member_no_masked="*******0 W"), dict(one, member_no_masked="***01"), dict(one, member_no_masked="**001"),
+                     dict(one, member_no_masked="*" * 18 + "001"),
                      dict(one, code="match_other_mobile", customer_masked="65" + "8000" + "0001"),
                      dict(one, signed_up_day="3 Dec"), dict(one, found_day=None), dict(one, member_created_day="2026-13-01")]
         cases = [{**base, "cases": [c]} for c in bad_cases] + [
