@@ -4307,7 +4307,10 @@ class XtFollowUpRowsTests(XtBase):
         # PR 653 G2 L7: so does a row that a colleague deleted for good, once the answer says so.
         self.assertIn("A second try after a stop starts at rule 1 with a new fresh copy. It skips a place that an earlier "
                       "report lists as put back, or whose name the answer says is gone for good: that name is not looked "
-                      "for again", rule["6"])
+                      "for again in that place, and is still looked for in every other place", rule["6"])
+        # PR 663 G2 L4: `CANCELLED` stands on two tabs, and X11's undo writes in item 8 twice.
+        self.assertIn("One name can stand in two places (`CANCELLED` is on two tabs), and one item can have two texts to "
+                      "put back (item 8 in X11's undo): each counts on its own", rule["6"])
         self.assertIn("matching rows by their words and not by their row number", rule["4"])
         self.assertIn("what stood below a removed row or right of a removed column has moved up or left, word for word the "
                       "same", rule["4"])
@@ -4415,6 +4418,9 @@ class XtFollowUpRowsTests(XtBase):
             with self.subTest(step=step):
                 self.assertEqual(len(re.findall(r"\bbefore-copy", cells[step])), count)
                 self.assertEqual(cells[step].count("first before-copy"), count)
+        # PR 663 G2 L3: somebody who undoes X17 reads only X17's row, so it says which first copy counts.
+        self.assertIn("from X16's first before-copy (the first one from a run that changed a text), by the sheet rollback "
+                      "rules below", cells["X17"])
 
     # PR 653 G2 L9: each workflow rollback puts a whole older workflow back, so the later steps are rolled back first, each
     # by its own column (which also puts its sheet texts back).
@@ -4428,6 +4434,67 @@ class XtFollowUpRowsTests(XtBase):
                          "backup never undoes a later step unseen; then PUT the backup's nodes")
                 self.assertTrue(cells[step].strip().startswith(first), cells[step])
         self.assertIn("If X18 already ran, roll X18 back first (its rollback column", cells["X17"])
+
+    # PR 663 G2 L1 and L2: the undo of X8, X9 and X10 puts a whole older workflow back too, and every workflow undo from X8
+    # on runs inside one live-update pause.
+    def workflow_undo(self):
+        runbook = RUNBOOK.read_text(encoding="utf-8")
+        cells = {line.split("|")[1].strip(): line.rstrip().rstrip("|").split("|")[-1].strip()
+                 for line in runbook.splitlines() if re.match(r"\| X[0-9]+ \|", line)}
+        start = "**Workflow undo order (X8, X9, X10, X12, X15, X17 and X18):**"
+        self.assertEqual(runbook.count(start), 1)
+        rules = runbook[runbook.index(start):runbook.index("**Sheet rollback rules")]
+        numbered = dict(re.findall(r"^(\d)\. (.*)$", rules, re.M))
+        self.assertEqual(sorted(numbered), list("1234"))
+        return runbook, cells, rules, numbered
+
+    def test_every_workflow_undo_runs_newest_first_inside_one_pause(self):
+        runbook, cells, _, rule = self.workflow_undo()
+        for step in ("X8", "X9", "X10"):
+            with self.subTest(step=step):
+                self.assertTrue(cells[step].startswith(
+                    "First undo every later workflow step that ran, newest first, all inside one live-update pause (workflow "
+                    "undo order below); then PUT the backup's nodes, connections and settings back (without `staticData`); "
+                    "read back."), cells[step])
+        for step in ("X12", "X15"):
+            with self.subTest(step=step):
+                self.assertIn("read back. All of it runs inside one live-update pause (workflow undo order below", cells[step])
+        self.assertIn("First undo every later step of this list that ran, newest first, each by its own rollback column",
+                      rule["1"])
+        for text in ("X12 and X15 included, runs inside one live-update pause", "only one resume, after the last PUT",
+                     "after the undo of X9 or X8 that is 10:00 SGT, once a day"):
+            self.assertIn(text, rule["2"])
+        pause = runbook[runbook.index("**Live-update pause"):runbook.index("Agent UAT after X6")]
+        self.assertIn("(X17 and later, and the undo of any step from X8 on;", pause)
+        self.assertIn("After the undo of X9 or X8 the workflow starts once a day, at 10:00 SGT, so the proof waits for 10:00",
+                      pause)
+        self.assertIn("X9's undo takes X10 to X18 away too", runbook[runbook.index("- Back to once a day"):])
+
+    # The versions before X12 do not know `CANCELLED`: run on a made-up sheet, they give a ticked `CANCELLED` row its ended
+    # code back with the full end date (or make the code that was never made).
+    def test_undo_of_x12_or_an_older_step_leaves_cancelled_codes_ended(self):
+        _, cells, _, rule = self.workflow_undo()
+        marks = [rule["3"].index(text) for text in (
+            "the versions before X12 do not know `CANCELLED`", "Before the pause, the consultant unticks Ready on every row "
+            "that is `CANCELLED` or has `Cancelled` picked", "Read the sheet again inside the pause, straight before the "
+            "first PUT", "If one is still ticked, PUT nothing, resume and ask")]
+        self.assertEqual(marks, sorted(marks))
+        for text in ("what to do first with the cancelled rows", "undo X11 next or tell the consultant", "set the live "
+                     "`trip_status` role to `''` instead"):
+            self.assertIn(text, cells["X12"])
+
+    # The sender and the health workflow serve every other alert too, so an old backup never goes over their later changes.
+    def test_older_undos_never_take_other_changes_away(self):
+        _, cells, rules, rule = self.workflow_undo()
+        self.assertIn("goes away too: name it in the report", rule["4"])
+        for step in ("X2", "X7"):
+            with self.subTest(step=step):
+                self.assertIn("only if nothing else changed there since", cells[step])
+        self.assertIn("The undo of X2 to X6 is only for the time before the next step ran", rules)
+        # X18's undo leaves item 4 at the day window; without X9 the workflow runs once a day.
+        for text in ('If X16 ran, item 4 of the `How to use` tab then goes back to "runs every morning at 10:00"',
+                     "by the sheet rollback rules below", "-x9-rollback-before.md"):
+            self.assertIn(text, cells["X9"])
 
     # #355 row 18 (owner INT-AUT355-006, 19 Dec 2026): X18 takes the export live inside a live-update pause, which
     # replaces the off-hours window for every later live write (none is left once runs go around the clock).
