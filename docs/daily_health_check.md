@@ -578,7 +578,7 @@ What the owner sees: every weekday morning (Monday to Friday) while the list is 
 
 ### Report jobs that did not run
 
-Three jobs on this PC send a report by themselves: the weekly sales email, the monthly stock issue email and the restock list with its Monday email. When one of them runs and finds bad data, it sends its own alert. When it did not run at all (PC off, task switched off, or a crash), nobody was told. Now the 07:30 check looks at the three tasks (#292).
+Three jobs on this PC send a report by themselves: the weekly sales email, the monthly stock issue email and the restock list with its Monday email. When one of them runs and finds bad data, it sends its own alert. When it did not run at all (PC off, task switched off, or a crash), nobody was told. Now the 07:30 check looks at the three tasks.
 
 - **What the owner sees:** one row in the usual 07:30 email, for example `Weekly sales report | FAIL | 29 Dec | It did not run when due, Mon 28 Dec 09:00 (last run 21 Dec 12:00)`, with the usual Next line. It is repeated each morning until the job has run. Several missed jobs are rows in the same email.
 - **A late run clears it.** Windows starts a missed run by itself when the PC is back (`StartWhenAvailable`), so a short stop shows nothing.
