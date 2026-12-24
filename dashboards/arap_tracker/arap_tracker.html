@@ -332,7 +332,7 @@ td.note-txt { min-width: 220px; overflow-wrap: anywhere; }
   }
   async function readFeed() {
     var folders = filesOf(await drive("search_files", {
-      query: "title = '" + DRIVE_FOLDER_NAME.replace(/'/g, "\\'") + "' and mimeType = 'application/vnd.google-apps.folder'",
+      query: "title = '" + DRIVE_FOLDER_NAME + "' and mimeType = 'application/vnd.google-apps.folder'",
       excludeContentSnippets: true, pageSize: 10
     }));
     if (!folders.length) throw fail("folder_missing");

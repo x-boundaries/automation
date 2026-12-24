@@ -379,12 +379,12 @@ on:
       - "tests/test_ap_approval_page.py"
       - "tests/fixtures/ap_approval_page_stub.js"
       - "dashboards/shared/xb_ap_pages.css"
-      - "tests/fixtures/ap_approval_page_before.json"
+      - "tests/fixtures/ap_approval_page_before.fake.fixture"
       # AR AP Tracker page (#292): the Windows suite runs tests/test_arap_tracker_page.py (headless Chrome, fake file).
       - "dashboards/arap_tracker/arap_tracker.html"
       - "tests/test_arap_tracker_page.py"
       - "tests/fixtures/arap_tracker_page_stub.js"
-      - "tests/fixtures/arap_tracker_page_before.json"
+      - "tests/fixtures/arap_tracker_page_before.fake.fixture"
       - "tests/fixtures/fake_sample_limits.js"
       # The page's column lists must equal the shared Sheet contract (#197 v2): a header change there reruns it.
       - "n8n-workflows/shared/xb_ap_approvals.js"

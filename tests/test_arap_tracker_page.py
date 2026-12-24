@@ -1,7 +1,7 @@
 """The AR AP Tracker page (dashboards/arap_tracker/arap_tracker.html, #292 row 88) in headless Chrome, on made-up data.
 
 - every figure, customer, supplier, document, age and due date is the same as on the page it replaces, in the three age
-  views, with a start date on either side and with the online shop left out (tests/fixtures/arap_tracker_page_before.json,
+  views, with a start date on either side and with the online shop left out (tests/fixtures/arap_tracker_page_before.fake.fixture,
   recorded from the live page of 17 Dec 2026 on tests/fixtures/arap_dashboard_feed.fake.fixture)
 - start dates and notes are saved in the same documents and shapes as before, and a save that fails says so
 - the page only searches and downloads from Google Drive; every other write is one of those two documents
@@ -33,7 +33,7 @@ from tests import test_ap_approval_page as chrome  # noqa: E402
 PAGE = ROOT / "dashboards" / "arap_tracker" / "arap_tracker.html"
 STUB = ROOT / "tests" / "fixtures" / "arap_tracker_page_stub.js"
 FEED = ROOT / "tests" / "fixtures" / "arap_dashboard_feed.fake.fixture"
-BEFORE = ROOT / "tests" / "fixtures" / "arap_tracker_page_before.json"
+BEFORE = ROOT / "tests" / "fixtures" / "arap_tracker_page_before.fake.fixture"
 FAKE_RULES = ROOT / "tests" / "fixtures" / "xb_ask_rules.fake.md"
 CLAUDE_LIMITS = ROOT / "tests" / "fixtures" / "fake_sample_limits.js"
 RULES_SLOT = '<script type="text/plain" id="askRules"></script>'

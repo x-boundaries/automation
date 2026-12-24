@@ -36,5 +36,5 @@ Neither source holds a customer, supplier, document, amount or Sheet id.
 - Fill the lines before publishing: `python scripts/dashboard_embed.py <page> --out <folder outside the repository>/index.html`.
   The publish and undo steps are kept in the private store.
 - Tests, in headless Chrome on made-up data: `tests/test_arap_tracker_page.py` and `tests/test_ap_approval_page.py`. The
-  `*_page_before.json` files hold what the pages showed and wrote before the shared design. A change to a figure, a
+  `*_page_before.fake.fixture` files hold what the pages showed and wrote before the shared design. A change to a figure, a
   message or a saved document fails there: update them only when that change is the purpose.

@@ -44,6 +44,7 @@
     drive.push(server + ":" + tool); await sleep(5);
     if (scn.drive === "gate") throw fail("server_not_connected");
     if (server === "Google Drive" && tool === "search_files") {
+      if (/google-apps\.folder/.test(String(input.query || "")) && input.query.indexOf("title = 'AC2 ARAP Aging (latest)' and ") !== 0) throw new Error("another folder search: " + input.query);
       if (/google-apps\.folder/.test(String(input.query || ""))) return { payload: { files: scn.drive === "nofolder" ? [] : [{ id: "fold-1", title: "AC2 ARAP Aging (latest)", modifiedTime: "2026-11-17T06:30:00Z" }] } };
       return { payload: { files: [{ id: "feed-1", title: "arap_dashboard_feed.json.gz", modifiedTime: "2026-11-17T06:30:06Z" }] } };
     }
@@ -105,7 +106,7 @@
     await press(all('[data-xbt-filter="' + id + '"] .fb-opt').filter(function (o) { return text(o).indexOf(words) >= 0; })[0]);
   }
 
-  // Every figure of one side in one age view, in the words of tests/fixtures/arap_tracker_page_before.json.
+  // Every figure of one side in one age view, in the words of tests/fixtures/arap_tracker_page_before.fake.fixture.
   async function facts(side, basis) {
     var f = function (id) { return document.querySelector("#" + side + id); }, out = { rows: {}, parties: {} };
     await press('[data-basis="' + basis + '"]'); await press('[data-zero="1"]');

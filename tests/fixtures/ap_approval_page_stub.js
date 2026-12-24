@@ -346,7 +346,7 @@
   function text(sel) { var n = document.querySelector(sel); return n ? (n.innerText || n.textContent).replace(/\s+/g, " ").trim() : null; }
   function vis(sel) { var n = document.querySelector(sel); return !!n && !n.closest("[hidden]") && n.getClientRects().length > 0; }
   function each(sel, fn, root) { return Array.prototype.map.call((root || document).querySelectorAll(sel), fn); }
-  // What one table row says, in the words of tests/fixtures/ap_approval_page_before.json.
+  // What one table row says, in the words of tests/fixtures/ap_approval_page_before.fake.fixture.
   function rowFacts(out, where, sel) {
     each(sel, function (r) {
       var b = r.querySelector("[data-approve],[data-undo],[data-addsup],[data-editsup]");

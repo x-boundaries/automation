@@ -15,7 +15,7 @@ Two real paths, fake data only:
   the page is refused.
   #292 row 88 (the dashboards' shared design): on the same made-up Sheets the page shows the same rows, totals, marks,
   links, buttons, confirmation words and messages, and writes the same cells, as the page it replaces
-  (tests/fixtures/ap_approval_page_before.json, recorded from that page at f53f0871). Every filter offers every value of the
+  (tests/fixtures/ap_approval_page_before.fake.fixture, recorded from that page at f53f0871). Every filter offers every value of the
   Sheet, and Approve all never ticks an invoice that a filter hides.
 
 No Google Drive, Google Sheets, Claude or network access (the page's web font link may fail offline; layout uses the
@@ -43,7 +43,7 @@ from scripts import dashboard_embed  # noqa: E402
 
 PAGE = ROOT / "dashboards" / "ap_approvals" / "approval_page.html"
 STUB = ROOT / "tests" / "fixtures" / "ap_approval_page_stub.js"
-BEFORE = ROOT / "tests" / "fixtures" / "ap_approval_page_before.json"
+BEFORE = ROOT / "tests" / "fixtures" / "ap_approval_page_before.fake.fixture"
 SHARED = ROOT / "n8n-workflows" / "shared" / "xb_ap_approvals.js"
 DOC = ROOT / "docs" / "ap_approvals.md"
 
