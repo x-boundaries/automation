@@ -36,7 +36,7 @@ Every example value in this guide is fake (`FAKE-0201`, `LOC-A`, `C-001`, `Examp
 | [Sales margin, finance](#7-sales-and-margin) | `AC2 Sales Margin - finance (cost)` | Nightly at 02:40 | `sales_margin_feed.json`, `<YYYY-MM>/Mkp Margin ...xlsx`, `<YYYY-MM>/Mkp Expenses ...xlsx` | Marketplace margin before and after fees by month, platform, item and brand; sales with cost |
 | [Sales, stores and channels](#7-sales-and-margin) | `AC2 Sales - stores and channels (no cost)` | Nightly at 02:40 | `sales_lines_<YYYY-MM>.csv`, `marketplace_deductions_<YYYY-MM>.csv`, `store_sales_week_ending_<YYYY-MM-DD>.xlsx` | Sales value by month, channel, store, item and brand after discounts; marketplace vouchers and fees; last week per store |
 
-**Money is in three places only.** The stock and buying files hold quantities only: no cost, price, sales value, margin or customer data. Money appears in the AR/AP files and the two sales folders; cost and margin only in the finance sales folder (which also holds the AC1 money history).
+**Money is in three places only.** The stock and buying files hold quantities only: no cost, price, sales value, margin or customer data. Money appears in the AR/AP files and the two sales folders; cost and margin only in the finance sales folder (which also holds the AC1 money history). Once the purchase documents file is switched on, the AR/AP folder holds purchase prices too.
 
 Full technical detail lives in the runbooks; this guide summarises them:
 
@@ -307,6 +307,7 @@ So an unknown customer's sale counts as `wholesale`, not `other`.
 | `ar_tracker_latest.csv`, `ap_tracker_latest.csv` (only when the tracker is switched on) | customer / supplier with anything open now or in the compared week | `party_code, party_name, outstanding, overdue, unapplied, oldest_overdue_days, last_payment_date, last_payment_amount, compared_with_as_at, outstanding_then, overdue_then, outstanding_change, overdue_change`; AP also `due_overdue, due_this_week, due_next_week` |
 | `ac2_accounts_latest.csv` (only when the lists are switched on) | ordinary AutoCount account; no customer, supplier or header accounts | `code, name, type, active` (always `true`: AutoCount has no active mark) |
 | `ac2_tax_codes_latest.csv` (only when the lists are switched on) | active purchase tax code | `code, rate` (`9` means 9%), `description` |
+| `ac2_purchase_documents_latest.json.gz` (**built, off**; only when `purchase_documents` is switched on) | purchase order, goods received note and purchase invoice, each with its lines and purchase prices | `as_at_local`, `from_day`, `orders`, `receipts`, `invoices`. See the trap below and the [runbook](arap_aging_runbook.md#purchase-documents-for-the-bill-check) |
 
 **Document types:** AR `IV` invoice, `CN` credit note, `PM` payment (receipt); AP `PI` supplier invoice, `SC` credit note, `PV` payment. Debit notes and deposits are not exported today (see traps).
 
@@ -331,6 +332,7 @@ So an unknown customer's sale counts as `wholesale`, not `other`.
 - **Foreign currency.** SGD figures for foreign-currency documents use the rate stored on the document (`currency_rate`), not today's rate. For a foreign-currency supplier, quote `outstanding_doc` with its currency. On payment rows `currency_rate` is blank (that rate source is switched off as a guess source); their SGD figure comes from AutoCount's own SGD amount.
 - **Debit notes and deposits** are not exported until proven against AutoCount (they are switched off as "guess sources"). If any open ones exist, the manifest counts them under `guess_rows_skipped` and warns. None existed at the 18 Nov 2026 check.
 - `days_past_due` counts from the due date, or the document date when there is no due date.
+- **Purchase documents: match by receipt and line, never by order number alone.** A bill can cover several receipts and orders, or part of one line: each line's `sources` lists the lines it was made from, by `key`. Compare a supplier's bill with `amount`, not `amount_before_tax`. Its data time is its own `as_at_local`; it is not in `latest_manifest.json`. Amounts are text in the document's own currency, and an empty value is unknown, not 0. Purchase prices are confidential: never copy them anywhere shared more widely.
 - **Purchase Invoices with `RefNo2` starting `AUTO-`** are made by the AutoCount AP poster from an approved consignment supplier invoice (built, off; nothing posts until the owner switches it on, and then only invoices dated from 1 Jan 2027). They are ordinary AP invoices for ageing. One that was undone is cancelled in AutoCount, not deleted, and is not in these files. See the [AP poster runbook](../../autocount-ap-poster/README.md).
 
 ## 7. Sales and margin
