@@ -852,8 +852,9 @@ Schema `xb.ac2.purchase_documents` version 1: `as_at_local`, `from_day`, `counts
 - **Goods sent back to a supplier stop the file.** They are not in it, so their receipt would look as if the goods
   were still here. The file is not published while there is a purchase return of the last 400 days, or an older one
   of goods in the file, that is not cancelled; nor when a receipt or bill in the file was made into another kind of
-  document, such as a goods return (there a cancelled one counts too). There were no purchase returns on
-  23 Dec 2026. The first one needs a change here first: show returns in the file.
+  document, such as a goods return (there a cancelled one counts too). A goods return keyed without a link to its
+  receipt is not seen. There were no purchase returns on 23 Dec 2026. The first one needs a change here first: show
+  returns in the file.
 - **Compare a bill with `amount`** (`SubTotal`, the amount as keyed). `amount_before_tax` is lower when
   AutoCount took tax out of the price (`tax_inclusive`), which is wrong for an overseas bill.
 - Amounts, quantities and rates are text (`"94.5"`), in the document's own currency. An unknown value is empty.
