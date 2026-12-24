@@ -103,27 +103,27 @@ Python never sends email itself: that would copy a credential out of n8n.
 
 | Job id | Line label | Judged by | Starts as |
 | --- | --- | --- | --- |
-| `member_sync` | Member sync | checker: the sync task's did-it-run file in its Drive status folder | `not_installed`; `on` at step HG4, after the task runs through the status wrapper (HG3) |
-| `member_core` | Member core | checker: the member benefits task's did-it-run file | `not_installed`; the same |
-| `member_tags` | Member tags | checker: the member tags task's did-it-run file | `not_installed`; the same |
-| `member_removals` | Member removals | checker: the removals status file in its Drive status folder | `not_installed`; set to `on` only at step HR1b, after the removals install X2 (the status file reaches this PC) |
-| `xt_till_status` | XT till status | checker: the XT till status task's did-it-run file | `not_installed`; the same |
+| `member_sync` | Member sync | checker: the sync task's did-it-run file in its Drive status folder | `on` since 23 Dec 2026 (step HG4) |
+| `member_core` | Member core | checker: the member benefits task's did-it-run file | `not_installed` (24 Dec 2026); `on` at step HG4, after the task runs through the status wrapper (HG3b) |
+| `member_tags` | Member tags | checker: the member tags task's did-it-run file | `on` since 23 Dec 2026 (step HG4) |
+| `member_removals` | Member removals | checker: the removals status file in its Drive status folder | `on` since 17 Dec 2026 (step HR1b) |
+| `xt_till_status` | XT till status | checker: the XT till status task's did-it-run file | `on` since 23 Dec 2026 (step HG4) |
 | `ac2_stock_export` | AC2 hourly stock export | checker: stock status pair on Drive | `on` |
 | `stock_alert_route` | Stock alert route | checker: `alert_status` in the stock status file | `on` |
 | `arap_export` | AR/AP export | checker: AR/AP status pair on Drive | `on` |
 | `arap_alert_route` | AR/AP alert route | checker: `alert_status` in the AR/AP status file (#321 L3) | `on` |
 | `ac2_sales_export` | AC2 nightly sales export | checker: the sales status pair in the finance folder | `on` |
-| `sales_alert_route` | Sales alert route | checker: `alert_status` in the sales status file | `not_installed`; set to `on` only at step HS2, after the sales extract runbook's step E5 (the alert is active); in the planned order, after E6 |
-| `sitegiant_orders` | Marketplace orders (SiteGiant) | checker: `data_checks.channel_last_invoice` in the sales manifest | `not_installed`; set to `on` only at step HQ4, after the sales manifest carries the times (HQ2) |
-| `ap_poster` | AP poster | checker: the AP poster's status file in its Drive status folder | `not_installed`; set to `on` only at step HP2, after the poster's switch-on step 4 (the task is installed with `--status-dir` and its first run wrote the file) |
+| `sales_alert_route` | Sales alert route | checker: `alert_status` in the sales status file | `on` since 19 Dec 2026 (step HS2) |
+| `sitegiant_orders` | Marketplace orders (SiteGiant) | checker: `data_checks.channel_last_invoice` in the sales manifest | `on` since 24 Dec 2026 (step HQ4) |
+| `ap_poster` | AP poster | checker: the AP poster's status file in its Drive status folder | `on` since 16 Dec 2026 (step HP2) |
 | `sales_weekly` | Weekly sales report | checker: its server task `\XB\XB-SalesWeekly` (did it run when due) | `not_installed`; set to `on` at step HJ1, because the task already runs every Monday |
 | `stock_issues_monthly` | Monthly stock issue report | checker: its server task `\XB\XB-StockIssuesMonthly` | `not_installed`; set to `on` at step HJ2, when the task is switched on |
 | `restock_list` | Restock list | checker: its server task `\XB\XB-RestockList` | `not_installed`; set to `on` at step HJ3, when the task is switched on |
 | `energygrid_daily_bills` | EnergyGrid daily bills | checker: its server task (liveness only) | `on` |
 | `energygrid_retention` | EnergyGrid retention | checker: its server task (liveness only) | `on` |
-| `courier_statements` | Courier statements | checker: the courier downloader's status file in its state folder on this PC | `not_installed`; set to `on` only at step HC2, after the courier runbook's step L3 (the daily task is installed and its first run wrote the file) |
+| `courier_statements` | Courier statements | checker: the courier downloader's status file in its state folder on this PC | `on` since 17 Dec 2026 (step HC2) |
 | `drive_mirror` | Drive mirror | checker: its server task and status file | `on` |
-| `n8n_backup` | n8n backup | checker: the newest zip in the n8n backup folder on this PC | `not_installed`; `on` at step HG2 |
+| `n8n_backup` | n8n backup | checker: the newest zip in the n8n backup folder on this PC | `on` since 23 Dec 2026 (step HG2) |
 | `n8n_workflows` | n8n workflows | n8n: expected workflows active, error runs, alert emails not sent | `on` |
 | `simba_intake` | SIMBA intake | n8n: the SIMBA workflows active, error runs | `not_installed` |
 | `server_tasks` | Server task list | checker: tasks in `\XB\` that the settings do not name | `on` |
@@ -588,11 +588,11 @@ Three jobs on this PC send a report by themselves: the weekly sales email, the m
 
 The event changes again (**26** jobs and the new key `missed_runs`), so the checker, its settings and the n8n workflow change **in one sitting**, between 08:15 and the next 07:30 (`HEALTH_KEYS` 400, or `settings_tasks_keys` or `settings_expected_keys` exit 2 otherwise, and the 08:15 dead-man mails a FAIL). Only `Validate Health Event`, `Judge And Build Email` and `Decide Dead-Man` change for this. **Until HJ1 is done, no other step updates the live `XB Daily Health` from `main`.**
 
-**Order.** The export also carries every earlier change that is not live yet, such as HA2 (AP approval lists), the courier copy line and step L4 of [email_subjects.md](email_subjects.md) (its own order: after L3). Do those first from their own merge commits, or all in this one sitting. HJ1 comes before the restock email goes out of test ([restock_list.md](restock_list.md#live-steps), step 6).
+**Order.** The live workflow is newer than the live clone. On 24 Dec 2026 the workflow was updated to the export at 201874f (step L4 of [email_subjects.md](email_subjects.md)), while the clone stood at 3b54edd. So HJ1 also gives the checker the two warnings the workflow already knows: `ap_lists_failed` (HA2) and the courier `copy_failed`. Once this change is on `main`, the clone moves to `main` only in HJ1. A step that needs the clone moved earlier takes it to a commit before this change. HJ1 comes before the restock email goes out of test ([restock_list.md](restock_list.md#live-steps), step 6).
 
 | # | Step | OK words | Rollback |
 | --- | --- | --- | --- |
-| HJ1 | **n8n first,** as HG1 (1) to (5): backup, drift check against the export of the commit the live clone stands at, private import copy, PUT only if `versionId` is unchanged, `/activate`, read back the three changed Code nodes. **Then the server, same sitting:** back up `config\daily_health.local.json` (sha256); bring the clone the task runs from to this change's merge commit or later; add the task names `sales_weekly`, `stock_issues_monthly` and `restock_list` to `tasks` as in the example; add to `expected` `"sales_weekly": "on"` (its task is live), `"stock_issues_monthly": "not_installed"` and `"restock_list": "not_installed"`; `check-settings` (`{"ok": true}`), then `run --no-send`: 26 jobs, `sales_weekly` `OK`, the other two `NA`, every other job as in that morning's record. Next morning: the 07:30 record says `posted`, no `HEALTH_*` rejection. | "HEALTH REPORT JOBS" | Return the clone to the commit it stood at and restore the settings backup, then re-apply the n8n backup (PUT, then POST `/activate`; read back), all in one sitting; then `check-settings`. |
+| HJ1 | **n8n first,** as HG1 (1) to (5): backup, drift check against the export that the last update of this workflow installed (201874f on 24 Dec 2026; see its report), private import copy, PUT only if `versionId` is unchanged, `/activate`, read back the three changed Code nodes. **Then the server, same sitting:** back up `config\daily_health.local.json` (sha256); bring the clone the task runs from to this change's merge commit or later; add the task names `sales_weekly`, `stock_issues_monthly` and `restock_list` to `tasks` as in the example; add to `expected` `"sales_weekly": "on"` (its task is live), `"stock_issues_monthly": "not_installed"` and `"restock_list": "not_installed"`; `check-settings` (`{"ok": true}`), then `run --no-send`: 26 jobs, `sales_weekly` `OK`, the other two `NA`, every other job as in that morning's record. Next morning: the 07:30 record says `posted`, no `HEALTH_*` rejection. | "HEALTH REPORT JOBS" | Return the clone to the commit it stood at and restore the settings backup, then re-apply the n8n backup (PUT, then POST `/activate`; read back), all in one sitting; then `check-settings`. |
 | HJ2 | On the day `\XB\XB-StockIssuesMonthly` is switched on ([stock_issues_monthly.md](stock_issues_monthly.md#live-steps), step 5), server only: back up the settings (sha256); set `"stock_issues_monthly": "on"`; `check-settings`, then `run --no-send`: the job is `OK` (nothing counts as missed on the day it is switched on). | part of that step | Restore the settings backup (back to `not_installed`); `check-settings`. |
 | HJ3 | The same for `\XB\XB-RestockList` ([restock_list.md](restock_list.md#live-steps), step 5) with `"restock_list": "on"`. | part of that step | As HJ2. |
 

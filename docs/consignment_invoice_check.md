@@ -2,7 +2,7 @@
 
 Checks each consignment supplier's monthly invoice against our sales report for the same supplier and month, files the invoice in the supplier's Drive folder and tells accounts the result. Workflow export: [`n8n-workflows/consignment_invoice_check.workflow.json`](../n8n-workflows/consignment_invoice_check.workflow.json), live name `Consignment Invoices - Check Against Sales Report`.
 
-Status: imported into n8n and inactive (checked 16 Dec 2026, when it was re-imported for n8n 3 readiness). It cannot run yet: its settings and the ids of the workflows it calls are filled in, but its seven Gmail nodes have no Gmail credential, and it is an older version than this export (checked 24 Dec 2026). It goes live with the other invoice intakes on the intake mailbox ([below](#go-live-with-the-other-invoice-intakes)), which is the operations inbox today. Each live step below needs its own owner OK. Prices from the price list ([below](#prices-from-the-price-list)) are built and not live yet: the imported copy does not have them, and they stay off for a supplier until its row has `price_source`.
+Status (24 Dec 2026): in n8n, updated to this version on 24 Dec 2026, switched off. It cannot run yet: most settings and the ids of the workflows it calls are filled in, but its seven Gmail nodes have no Gmail credential, and the two price list steps have no Google Drive credential or price list file. It goes live with the other invoice intakes on the intake mailbox ([below](#go-live-with-the-other-invoice-intakes)), which is the operations inbox today. Each live step below needs its own owner OK. Prices from the price list ([below](#prices-from-the-price-list)) are built and not live yet: they stay off for a supplier until its row has `price_source`.
 
 ## What it does
 
