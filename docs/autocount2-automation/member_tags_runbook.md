@@ -5,7 +5,7 @@
 - `member-qualified` (slice C1): the member discount points at a Shopify customer segment of that tag, so the tag is the only thing that gives a customer the discount online.
 - `member-bday-month` (slice D): on a Qualified member whose Shopify birthday month is this Singapore month. The birthday discount points at a segment of **both** tags, so the birthday tag alone grants nothing.
 
-Nothing runs on merge; the default is `observe`, and both write switches (`tags_write_enabled`, `bday_tag_enabled`) are off.
+**Status (24 Dec 2026): live.** The task runs `apply` every 2 hours at :11 on the AC2 server from a clone of `e89ddeb`, through the status wrapper. Both tags are on since 23 Dec 2026: `member-qualified`, and `member-bday-month` for this month's birthdays. The member and birthday discounts that would read the tags are not live. In this repository nothing runs on merge, the default is `observe`, and both write switches (`tags_write_enabled`, `bday_tag_enabled`) are off.
 
 ## 1. What it does and never does
 

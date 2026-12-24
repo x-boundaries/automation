@@ -9,7 +9,11 @@ Until the owner switches a report to staff, it goes to the operations inbox only
 
 Four more weekly emails, **Shopify**, **MG POS**, **JBM POS** and **Marketplace** (Shopee and Lazada), are built in but off (owner decision, 22 Dec 2026). The setting [`channel_emails`](#the-four-channel-emails-off-by-default) turns all four back on.
 
-Status: slice SW1 (this page's script, installer and reconciliation) is merged and its task runs every Monday (enabled at step W4, 7 Dec 2026). SW2 (the n8n send workflow **Sales Reports - Send**, called `Sales Weekly - Send Report` until its next update, and the five weekly sales kinds in the accounts notice sender) is **live in test mode**: both workflows were imported and published at step W2, and the first send by hand went to the operations inbox at step W3. The single All channels email replaces the five emails once the task runs from a clone with that change. SW3 (the daily health check watching the task) comes next. The monthly email is built and not live yet: it starts once live steps [C1 to C3](#monthly-email-live-steps) are done, first on Mon 4 Jan 2027 for Dec 2026, to the owner only.
+**Status (24 Dec 2026):** live every Monday at 09:00 SGT, to the owner's mailbox only.
+
+- **What runs:** the task `\XB\XB-SalesWeekly` (since 7 Dec 2026), the n8n workflow **Sales Reports - Send** (still called `Sales Weekly - Send Report` in n8n until its next update) and the shared accounts notice sender.
+- **Real emails:** since 19 Dec 2026 all five weekly kinds are in the sender's `live_kinds`; the owner's mailbox stands in for every recipient until the owner names them.
+- **Still five emails a week:** the task runs from a clone made before the single All channels email. That email, the monthly email and the renamed workflow are **built, not live yet**: they start when the task moves to a newer clone and the n8n workflows are updated ([install steps](#install-each-step-needs-its-own-owner-ok), [monthly email steps](#monthly-email-live-steps)).
 
 ## What it does
 

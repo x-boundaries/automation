@@ -1,6 +1,6 @@
 # AutoCount AP poster (consignment invoices)
 
-Status: **built, off.** Not installed anywhere. Proven offline with fake data, and end to end on the test book `AED_TESTINGAPI` in December 2026 (a post, its read-back, an undo, the refusals). Nothing posts into the live book until the switch-on holds at the end of this page are cleared, each with its own owner OK.
+Status (24 Dec 2026): **installed in dry run, posts nothing.** The task runs every 15 minutes on the AutoCount server since 16 Dec 2026, reads the queue and writes nothing to AutoCount; the daily health check watches it. Proven offline with fake data, and end to end on the test book `AED_TESTINGAPI` in December 2026 (a post, its read-back, an undo, the refusals). Nothing posts into the live book until the switch-on holds at the end of this page are cleared, each with its own owner OK.
 
 ## What it does
 
@@ -303,7 +303,7 @@ AutoCount's own SDK connects to SQL Server with its built-in admin login whichev
 4. **Brimag goes live on tax code `NR`** (the accountant's answer, 10 Dec 2026): the live settings carry `suppliers.brimag.tax_code` `NR`, and Brimag's live PC lines carry `NR` (otherwise every row holds with `pc_tax_code_mismatch`). The accountant still confirms the creditor terms. The test proof runs on `TX`, the test PC's tax code.
 5. **Live user:** done 15 Dec 2026. `AUTOPOST` is in its own group only (not `ADMINS`), with the 11 rights the test-book proof needed; `check-rights` and `session-smoke` answered ok. Its credential entry is stored for the Windows account that will run the scheduled task, so the task at hold 6 runs as that account (another account would need the entry stored again).
    - The rights are what the test-book proof used (the test book had a broad PI set for the proof); the live settings' `ac2.expected_rights` hold that list, and `check-rights` proves the live user holds exactly it.
-6. **Scheduled task** installed on the server from a pinned clone (Scheduled task, above), writing the status file into a Drive-synced folder, and the daily health check's `ap_poster` job reading it, so a run failure or a refused night retry reaches the 07:30 health email and from there the ops alert email. The health job is a separate change; until it is deployed nothing watches the poster.
+6. **Scheduled task** installed on the server from a pinned clone (Scheduled task, above), writing the status file into a Drive-synced folder, and the daily health check's `ap_poster` job reading it, so a run failure or a refused night retry reaches the 07:30 health email and from there the ops alert email. The health job is live since 16 Dec 2026.
 7. Owner phrase **"OK AP posting on Brimag"**: settings `book` live, `live_ok` true, `dry_run` false, Brimag `enabled` true, `from_date` 2027-01-01.
 
 ## Switch-on, in order
