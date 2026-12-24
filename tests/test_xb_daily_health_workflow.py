@@ -25,9 +25,10 @@ sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "tests"))
 
 import xb_daily_health as health  # noqa: E402
-from test_xb_daily_health import (MISSING, POSTER_REASON_STATUS, courier_judge, courier_status,  # noqa: E402
-                                  healthy_obs, poster_failed, poster_judge, poster_status, proof_raw, proof_status,
-                                  quiet_judge, record, removals_judge, removals_on, removals_status, settings, unread)
+from test_xb_daily_health import (MISSING, POSTER_REASON_STATUS, courier_copy_status, courier_judge,  # noqa: E402
+                                  courier_status, healthy_obs, poster_failed, poster_judge, poster_status,
+                                  proof_raw, proof_status, quiet_judge, record, removals_judge, removals_on,
+                                  removals_status, settings, unread)
 
 WORKFLOW = ROOT / "n8n-workflows" / "xb_daily_health.workflow.json"
 SENDER = ROOT / "n8n-workflows" / "ops_alert_email.workflow.json"
@@ -115,11 +116,11 @@ process.stdout.write(JSON.stringify(results));
 
 # The golden problem-day email (design section 6.1, rebuilt from fake records by the real code; table-first
 # since #117 email tables E2: the subject carries the date, the report is the email, the lines its fallback).
-GOLDEN_SUBJECT = "[XB health] 2 of 12 jobs need a look, Thu 19 Nov"
+GOLDEN_SUBJECT = "[ Daily Health ] 2 of 12 Jobs Need a Look, Thu 19 Nov"
 GOLDEN_REPORT = None  # filled below the class definitions
 GOLDEN_REPORT_TEXT = None
 GOLDEN_TEXT = None
-RULE = "No [XB health] email on a Monday by 09:00 means the checker is down: tell Claude."
+RULE = "No [ Daily Health ] email on a Monday by 09:00 means the checker is down: tell Claude."
 FORWARD = "Forward this email to Claude."
 ROW_RE = re.compile(r"^- [^|]+ \| (FAIL|WARN|OK|INFO) \| [^|]+ \| ")
 
@@ -888,7 +889,7 @@ class JudgeTests(unittest.TestCase):
             ["Yesterday's email", "INFO", "-"]])
 
     def test_subject_carries_the_date_for_every_verdict(self):
-        # G2 L1 (#117 E1): a report subject is `[XB health] <title>`, so the title carries the date (the #288 rule:
+        # G2 L1 (#117 E1): a report subject is made from the report title, so the title carries the date (the #288 rule:
         # a FAIL never hides in an old OK thread).
         problem = judge_plan(golden_inputs())
         obs = healthy_obs()
@@ -897,9 +898,9 @@ class JudgeTests(unittest.TestCase):
         runs = [{"date": "2026-11-18", "kind": "check", "verdict": "OK", "email": "send_failed", "fail_jobs": "",
                  "warn_jobs": ""}]
         ok = judge_plan(checker_event(), judge_reads(runs=runs))
-        cases = ((problem, "[XB health] 2 of 12 jobs need a look, Thu 19 Nov", "FAIL", "ERROR"),
-                 (one, "[XB health] 1 of 12 jobs needs a look, Thu 19 Nov", "WARN", "WARN"),
-                 (ok, "[XB health] All 12 jobs OK, Thu 19 Nov", "OK", "INFO"))
+        cases = ((problem, "[ Daily Health ] 2 of 12 Jobs Need a Look, Thu 19 Nov", "FAIL", "ERROR"),
+                 (one, "[ Daily Health ] 1 of 12 Jobs Needs a Look, Thu 19 Nov", "WARN", "WARN"),
+                 (ok, "[ Daily Health ] All 12 Jobs OK, Thu 19 Nov", "OK", "INFO"))
         for plan, subject, status, severity in cases:
             with self.subTest(subject=subject):
                 self.assertIs(plan["send"], True)
@@ -978,7 +979,7 @@ class JudgeTests(unittest.TestCase):
                       plan["mail"]["lines"])
         self.assertEqual(plan["mail"]["lines"][-1], RULE)
         checked, decided = through_sender(plan)
-        self.assertEqual(decided["mail"]["subject"], "[XB health] All 12 jobs OK, Mon 23 Nov")
+        self.assertEqual(decided["mail"]["subject"], "[ Daily Health ] All 12 Jobs OK, Mon 23 Nov")
         self.assertEqual(rendered(decided)[0], "")
         # Two missed days: 5 of 7.
         plan = judge_plan(event, judge_reads(runs=[r for r in runs if r["date"] not in ("2026-11-18", "2026-11-21")]),
@@ -1365,8 +1366,23 @@ class JudgeTests(unittest.TestCase):
             self.assertRegex(line, r"^[\x20-\x7E]*$")
         checked, decided = through_sender(plan)
         self.assertIs(checked["valid"], True, checked)
-        self.assertRegex(decided["mail"]["subject"], r"^\[XB health\] [0-9]+ of [0-9]+ jobs need a look, Thu 19 Nov$")
+        self.assertRegex(decided["mail"]["subject"], r"^\[ Daily Health \] [0-9]+ of [0-9]+ Jobs Need a Look, Thu 19 Nov$")
         self.assertEqual(rendered(decided)[0], "")
+
+    def test_ap_lists_that_were_not_updated_are_one_warn_row(self):
+        """#197 row 26: the checker's event for a failed list step passes the closed event check and reads plainly."""
+        obs = healthy_obs()
+        obs["arap_status"]["ap_lists_status"] = "not_usable"
+        event = checker_event(obs)
+        (out,) = validate(event)
+        self.assertIs(out["valid"], True, out)
+        plan = judge_plan(event)
+        (line,) = job_lines(plan, "AR/AP export")
+        self.assertIn("| WARN |", line)
+        # #197 row 30: a list on the drive can be damaged after a failed copy, and the table cell says so in full.
+        text = "he AP approvals lists were not updated; if the drive copy failed, a list there can be damaged until the next good run"
+        self.assertIn(text, line)
+        self.assertIn("T" + text, [cell for row in table_rows(plan) for cell in row])
 
     def test_a_long_held_xt_till_ledger_is_one_warn_row(self):
         """#325 row 8: the checker's event for four busy XT till runs in a row passes the closed event check."""
@@ -1629,7 +1645,7 @@ class SalesNightTests(unittest.TestCase):
             self.assertEqual(plan["mail"]["short"], "%s 1 jobs 2026-11-19" % verdict)
             checked, decided = through_sender(plan)
             self.assertIs(checked["valid"], True, checked)
-            self.assertEqual(decided["mail"]["subject"], "[XB health] 1 of 12 jobs needs a look, Thu 19 Nov")
+            self.assertEqual(decided["mail"]["subject"], "[ Daily Health ] 1 of 12 Jobs Needs a Look, Thu 19 Nov")
         # A missing status file: the existing sentence, one line.
         plan = judge_plan(sales_event(status=False))
         self.assertEqual(problem_lines(plan), ["- AC2 nightly sales export | FAIL | 19 Nov | Its status file is "
@@ -1767,7 +1783,7 @@ class SiteGiantOrdersEmailTests(unittest.TestCase):
             self.assertEqual(problem_lines(plan), [row % verdict + text])
             checked, decided = through_sender(plan)
             self.assertIs(checked["valid"], True, checked)
-            self.assertEqual(decided["mail"]["subject"], "[XB health] 1 of 13 jobs needs a look, Thu 19 Nov")
+            self.assertEqual(decided["mail"]["subject"], "[ Daily Health ] 1 of 13 Jobs Needs a Look, Thu 19 Nov")
             if verdict == "WARN":  # the whole sentence fits the email's table cell
                 self.assertEqual(table_rows(plan)[0][3], text)
 
@@ -1962,7 +1978,7 @@ class MemberRemovalsEmailTests(unittest.TestCase):
         self.assertEqual(plan["row"]["fail_jobs"], "member_removals")
         checked, decided = through_sender(plan)
         self.assertIs(checked["valid"], True, checked)
-        self.assertEqual(decided["mail"]["subject"], "[XB health] 1 of 13 jobs needs a look, Thu 19 Nov")
+        self.assertEqual(decided["mail"]["subject"], "[ Daily Health ] 1 of 13 Jobs Needs a Look, Thu 19 Nov")
         code, text, html = rendered(decided)
         self.assertEqual(code, "")
         self.assertIn("- Member removals | FAIL | 17 Nov | " + REMOVALS_FAIL_SENTENCE, text.split("\n"))
@@ -1983,7 +1999,7 @@ class MemberRemovalsEmailTests(unittest.TestCase):
         self.assertEqual(plan["row"]["warn_jobs"], "member_removals")
         checked, decided = through_sender(plan)
         self.assertIs(checked["valid"], True, checked)
-        self.assertEqual(decided["mail"]["subject"], "[XB health] 1 of 13 jobs needs a look, Thu 19 Nov")
+        self.assertEqual(decided["mail"]["subject"], "[ Daily Health ] 1 of 13 Jobs Needs a Look, Thu 19 Nov")
         code, text, _ = rendered(decided)
         self.assertEqual(code, "")
         self.assertIn("- Member removals | WARN | 19 Nov | 2 member(s) need a hand check (new in the last 24 h)",
@@ -2009,7 +2025,7 @@ class MemberRemovalsEmailTests(unittest.TestCase):
         self.assertEqual(job_lines(plan, "13 jobs"), ["- 13 jobs | OK | - | " + REMOVALS_OK_JOBS])
         checked, decided = through_sender(plan)
         self.assertIs(checked["valid"], True, checked)
-        self.assertEqual(decided["mail"]["subject"], "[XB health] All 13 jobs OK, Mon 23 Nov")
+        self.assertEqual(decided["mail"]["subject"], "[ Daily Health ] All 13 Jobs OK, Mon 23 Nov")
         code, text, _ = rendered(decided)
         self.assertEqual(code, "")
         self.assertIn("Member removals", text)
@@ -2048,6 +2064,7 @@ COURIER_REASON_STATUS = {
     "last_run_old": courier_status(finished_at="2026-11-18T05:29:00+08:00"),
     "sign_in_needed": courier_status(code="LL_SIGN_IN_NEEDED", action="latched", exit=20),
     "months_missed": courier_status(missed_months=2),
+    "copy_failed": courier_copy_status(1, code="LL_COPY_FAILED", action="download", exit=30),
 }
 COURIER_FAIL_STATUS = courier_status(code="LL_LAYOUT_DRIFT", action="download", exit=30, last_filed_month="2026-09")
 COURIER_FAIL_RECORDS = {d: record(d, {"courier_statements": "FAIL"}) for d in ("2026-11-17", "2026-11-18")}
@@ -2132,7 +2149,7 @@ class CourierStatementsEmailTests(unittest.TestCase):
         self.assertEqual(plan["row"]["fail_jobs"], "courier_statements")
         checked, decided = through_sender(plan)
         self.assertIs(checked["valid"], True, checked)
-        self.assertEqual(decided["mail"]["subject"], "[XB health] 1 of 13 jobs needs a look, Thu 19 Nov")
+        self.assertEqual(decided["mail"]["subject"], "[ Daily Health ] 1 of 13 Jobs Needs a Look, Thu 19 Nov")
         code, text, html = rendered(decided)
         self.assertEqual(code, "")
         self.assertIn("- Courier statements | FAIL | 17 Nov | " + COURIER_FAIL_SENTENCE, text.split("\n"))
@@ -2150,6 +2167,9 @@ class CourierStatementsEmailTests(unittest.TestCase):
         plan = judge_plan(courier_judge(COURIER_REASON_STATUS["months_missed"]))
         self.assertEqual(problem_lines(plan), ["- Courier statements | WARN | 19 Nov | 2 older statement month(s) are "
                                                "no longer listed and were not filed"])
+        plan = judge_plan(courier_judge(COURIER_REASON_STATUS["copy_failed"]))
+        self.assertEqual(problem_lines(plan), ["- Courier statements | WARN | 19 Nov | A filed statement is not in the "
+                                               "shared drive folder yet (each daily run tries again)"])
         # A normal morning: no row, and an OK weekday sends nothing.
         plan = judge_plan(courier_judge())
         self.assertIs(plan["send"], False)
@@ -2277,7 +2297,7 @@ class ApPosterEmailTests(unittest.TestCase):
         self.assertEqual(plan["row"]["fail_jobs"], "ap_poster")
         checked, decided = through_sender(plan)
         self.assertIs(checked["valid"], True, checked)
-        self.assertEqual(decided["mail"]["subject"], "[XB health] 1 of 13 jobs needs a look, Thu 19 Nov")
+        self.assertEqual(decided["mail"]["subject"], "[ Daily Health ] 1 of 13 Jobs Needs a Look, Thu 19 Nov")
         code, text, _ = rendered(decided)
         self.assertEqual(code, "")
         self.assertIn("- AP poster | FAIL | 17 Nov | " + POSTER_NIGHT_SENTENCE, text.split("\n"))
@@ -2352,7 +2372,7 @@ class DeadManTests(unittest.TestCase):
             self.assertEqual(plan["row"], {"date": "2026-11-20", "kind": "deadman", "verdict": "FAIL", "watched": 1,
                                            "problems": 1, "fail_jobs": "checker", "warn_jobs": ""})
             checked, decided = through_sender(plan)
-            self.assertEqual(decided["mail"]["subject"], "[XB health] FAIL 1 jobs 2026-11-20")
+            self.assertEqual(decided["mail"]["subject"], "[ Daily Health ] 1 Job Needs a Look, 20 Nov 2026")
 
     def test_an_unreadable_run_log_still_mails(self):
         (item,) = self.decide({"raw": [{"json": {"error": "Data table not found"}}]})
@@ -2379,14 +2399,14 @@ class DeadManTests(unittest.TestCase):
                     "WARN  Drive mirror. Next: forward this email to Claude.",
                     "",
                     "Full detail: health_2026-11-20.json on the server PC.",
-                    "No [XB health] email on a Monday by 09:00 means the checker is down: tell Claude.",
+                    "No [ Daily Health ] email on a Monday by 09:00 means the checker is down: tell Claude.",
                 ]})
                 self.assertEqual(plan["row"], {"date": "2026-11-20", "kind": "retry", "verdict": "FAIL", "watched": 11,
                                                "problems": 3, "fail_jobs": "ac2_stock_export,energygrid_daily_bills",
                                                "warn_jobs": "drive_mirror"})
                 checked, decided = through_sender(plan)
                 self.assertIs(checked["valid"], True, checked)
-                self.assertEqual(decided["mail"]["subject"], "[XB health] FAIL 3 jobs 2026-11-20")
+                self.assertEqual(decided["mail"]["subject"], "[ Daily Health ] 3 Jobs Need a Look, 20 Nov 2026")
 
     def test_a_row_from_before_the_member_summary_removal_retries_without_it(self):
         # A check row written before 6 Dec 2026 can still name member_sync_summary: the retry drops the
@@ -2498,13 +2518,13 @@ class ExpressionTests(unittest.TestCase):
             "",
             "FAIL  Health checker: n8n XB Daily Health failed before the email. Next: forward this email to Claude.",
             "",
-            "No [XB health] email on a Monday by 09:00 means the checker is down: tell Claude.",
+            "No [ Daily Health ] email on a Monday by 09:00 means the checker is down: tell Claude.",
         ]})
         self.assertEqual(plan["row"], {"date": "2026-11-20", "kind": "check", "verdict": "FAIL", "watched": 1,
                                        "problems": 1, "fail_jobs": "checker", "warn_jobs": ""})
         checked, decided = through_sender(plan)
         self.assertIs(checked["valid"], True, checked)
-        self.assertEqual(decided["mail"]["subject"], "[XB health] FAIL 1 jobs 2026-11-20")
+        self.assertEqual(decided["mail"]["subject"], "[ Daily Health ] 1 Job Needs a Look, 20 Nov 2026")
         plan = self.broken_check(DEADMAN, datetime(2026, 11, 2, 8, 15, tzinfo=SGT))
         self.assertEqual(plan["row"]["kind"], "deadman")
         self.assertEqual(plan["mail"]["short"], "FAIL 1 jobs 2026-11-02")

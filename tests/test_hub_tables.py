@@ -245,5 +245,20 @@ class FileNameTests(unittest.TestCase):
         self.assertEqual(got[3:], ["XB Hub - History (AC1).xlsx", "XB Hub - Buying, Clear speed.xlsx", "XB Hub - Items and brands - Brands, Nov 2026.xlsx"])
 
 
+class MarginNoteTests(unittest.TestCase):
+    """#520 row 43: every sheet that shows a margin carries the cost note, and no other sheet does."""
+
+    def test_the_note_goes_with_a_margin_and_nowhere_else(self):
+        note = "Made-up cost note."
+
+        def sheet(columns, *rows, **more):
+            return "sheet", [{"name": "T", "columns": [{"label": c} for c in columns], "rows": list(rows), **more}]
+
+        got = run(sheet(["Month", "Margin before fees"], marginNote=note), sheet(["", "Shopee"], ["Sales", "1.00"], ["Profit after fees", "1.00"], marginNote=note),
+                  sheet(["", "Shopee"], [{"text": "Margin after fees", "v": None}, "1.0%"], marginNote=note), sheet(["Item", "AC1 margin %"], marginNote=note), sheet(["Month", "After fees %"], marginNote=note),
+                  sheet(["Item", "Units"], ["Marginal gloves", "2"], marginNote=note), sheet(["Item", "Margin %"], marginNote=""), sheet(["Item", "Margin %"]))
+        self.assertEqual([g["notes"] for g in got], [[note]] * 5 + [[]] * 3)
+
+
 if __name__ == "__main__":
     unittest.main()

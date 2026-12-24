@@ -24,11 +24,12 @@ SOURCE = ROOT / "n8n-workflows" / "shared" / "xb_email_render.js"
 # workflow file -> {Code node name: [block names, in the order they appear in the node]}
 TARGETS = {
     "accounts_notice_email.workflow.json": {
-        "Validate Notice Request": ["report-check"],
+        "Validate Notice Request": ["report-check", "subject"],
         "Render Email": ["render"],
     },
     "ops_alert_email.workflow.json": {
         "Validate Alert Request": ["report-check"],
+        "Decide Fold Or Send": ["subject"],
         "Render Email": ["render"],
     },
     "ac2_arap_weekly_summary.workflow.json": {
@@ -39,6 +40,9 @@ TARGETS = {
     },
     "sales_weekly_send.workflow.json": {
         "Validate Sales Event": ["report-check"],
+    },
+    "stock_issues_monthly_send.workflow.json": {
+        "Validate Stock Issue Event": ["report-check"],
     },
     # Callers that build a table-first alert with xbBrief (#117 email tables E2, E3a and E3b), in file-name order.
     "ac2_arap_alert.workflow.json": {

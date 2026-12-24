@@ -39,9 +39,12 @@ and ``{month}`` as whole segments, and an optional trailing slash (a
 telemetry path such as ``/api/{n}/envelope/`` ends with one; matching stays
 exact, so ``/a/`` matches only ``/a/``). Quiet-write templates may also hold
 ``{n}`` (1-12 ASCII digits) once, inside one segment, and their host may hold
-``{n}`` once in its first label. A download path may start with exactly one
-``//`` (a file store's pre-signed file URL whose key itself starts with "/");
-it then matches only a path starting with exactly ``//`` whose rest is plain.
+``{n}`` once in its first label. Only a quiet write's literal segment may also
+hold one ``:`` between two plain texts, matched exactly (a web service's action
+name, ``authTokens:generate``): that request stays refused. A download path may
+start with exactly one ``//`` (a file store's pre-signed file URL whose key
+itself starts with "/"); it then matches only a path starting with exactly
+``//`` whose rest is plain.
 Nothing else (no regex, no wildcards).
 """
 
@@ -49,7 +52,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 import re
-from typing import Iterable
+from typing import Iterable, Mapping
 from urllib.parse import parse_qsl, urlsplit
 
 READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
@@ -58,6 +61,7 @@ READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 REFRESH_PURPOSE = "refresh"
 REFRESH_OPERATION = "_m=refresh_token"
 MAX_SHAPES = 300
+MAX_STOP_SHAPES = 20   # different stopping requests kept from one run (see stop_shapes)
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost"})
 
 # A write, navigation or download whose path or query holds one of these tokens
@@ -90,6 +94,7 @@ _SEGMENT_PATTERNS = {
     "{month}": re.compile(r"(?:\d{4}-\d{2}|\d{6})\Z"),
 }
 _LITERAL_SEGMENT = re.compile(r"[A-Za-z0-9._~-]{1,128}\Z")
+_COLON_SEGMENT = re.compile(r"[A-Za-z0-9._~-]{1,64}:[A-Za-z0-9._~-]{1,64}\Z")   # quiet writes only
 _DIGITS_SEGMENT = re.compile(r"([A-Za-z0-9._~-]{0,64})\{n\}([A-Za-z0-9._~-]{0,64})\Z")
 _HOST_LABEL = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\Z")
 # A read operation's host may start with {region}: 2-12 lower-case ASCII letters.
@@ -122,8 +127,10 @@ class PathTemplate:
     segments: tuple[str, ...]
 
     @classmethod
-    def parse(cls, text: object, *, digits: bool = False, leading_empty: bool = False) -> "PathTemplate":
+    def parse(cls, text: object, *, digits: bool = False, colon: bool = False,
+              leading_empty: bool = False) -> "PathTemplate":
         """digits: the template is a quiet write's and may hold ``{n}`` once.
+        colon: the template is a quiet write's and a literal segment may hold one ":".
         leading_empty: the template is a download path's and may start with
         exactly one "//" (a file store key that itself starts with "/"); the
         rest is read as any other template."""
@@ -148,6 +155,8 @@ class PathTemplate:
             if part in (".", ".."):
                 raise TemplateError("path template segment is not a plain literal or placeholder")
             if _LITERAL_SEGMENT.match(part) or _DIGITS_SEGMENT.match(part):
+                continue
+            if colon and _COLON_SEGMENT.match(part):
                 continue
             raise TemplateError("path template segment is not a plain literal or placeholder")
         return cls(text, tuple(parts))
@@ -332,6 +341,57 @@ def query_shape(query: str) -> str:
     return "&".join(shaped)
 
 
+# One stored refusal (ReadOnlyGuard.stop_shapes, the state file's refused_requests table).
+STOP_SHAPE_KEYS = ("category", "reason", "method", "host", "path", "query", "count")
+
+
+_KNOWN_METHODS = READ_METHODS | {"POST", "PUT", "PATCH", "DELETE"}
+_STOP_PATH_PARTS = frozenset({"", "{n}", "{x}", "v{n}"})   # v{n}: a version part, such as "/v3/"
+# As _PLAIN_WORD, but each word up to 16 letters, so "installations" shows, and
+# a name that starts with a small letter may hold these two-letter words after a
+# capital, so "signUp" shows. Any other one stays masked: "abCdEf" may be a token.
+_LATER_WORD = r"(?:[._-][A-Z]?|[A-Z])[a-z]{2,15}"
+_SMALL_WORD = "At|By|Id|In|Of|On|To|Up"
+_PATH_WORD = re.compile(rf"_?(?:[A-Za-z]|[A-Za-z][a-z]{{1,15}}(?:{_LATER_WORD}){{0,3}}"
+                        rf"|[a-z]{{2,16}}(?:{_LATER_WORD}|{_SMALL_WORD}){{0,3}})\Z")
+_ID_FOLLOWS = frozenset({"projects", "installations"})   # the next part is an id, even when it reads as a word
+
+
+def _stop_path(shape: str) -> str:
+    """A path shape with every part masked that is not a plain word, two plain
+    words joined by one colon (a web service's action), a number or a version.
+    The part after _ID_FOLLOWS is an id, also after a doubled slash."""
+
+    kept: list[str] = []
+    is_id = False
+    for part in shape.split("/"):
+        words = part.split(":")
+        plain = not is_id and len(words) <= 2 and all(_PATH_WORD.match(word) for word in words)
+        kept.append(part if part in _STOP_PATH_PARTS or plain else "{x}")
+        if part:   # an empty part is a doubled slash: the id is still to come
+            is_id = part.lower() in _ID_FOLLOWS
+    return "/".join(kept)
+
+
+def _operation_only(shape: str) -> str:
+    """A query shape with every value masked but the operation name's. A bare
+    word (no "=") may be a value itself, so it is masked too."""
+
+    operation = REFRESH_OPERATION.partition("=")[0] + "="
+    return "&".join(part if not part or part.startswith(operation)
+                    else part.partition("=")[0] + "={v}" if "=" in part else "{k}" for part in shape.split("&"))
+
+
+def kept_shape(shape: Mapping[str, object]) -> dict[str, object]:
+    """One refusal as the stop record shows it (see ReadOnlyGuard.stop_shapes).
+    Masking twice changes nothing, so a row an older version stored is masked again when it is read."""
+
+    method = shape["method"]
+    return {**shape, "method": method if method in _KNOWN_METHODS else "{m}",
+            "host": re.sub(r"\d+", "{n}", str(shape["host"])), "path": _stop_path(str(shape["path"])),
+            "query": _operation_only(str(shape["query"]))}
+
+
 def _path_is_plain(path: str) -> bool:
     if not path.startswith("/") or "//" in path or "\\" in path or "%" in path:
         return False
@@ -414,6 +474,9 @@ class ReadOnlyGuard:
                     or has_forbidden_token(rule.path.text, *rule.operations)
                     or any(host_matches(rule.host, h) for h in CAPTCHA_HOSTS)):
                 raise ValueError("a read operation needs name=value pins, no forbidden action, no bot-check host")
+        if any(":" in t.text for t in (*self._navigation_paths, *self._login_paths, *self._download_paths,
+                                       *(rule.path for rule in (*self._writes, *self._read_operations)))):
+            raise ValueError("only a quiet write's path may hold a colon")
         self.refused: list[Decision] = []
         self.violations: list[Decision] = []
         self._open: dict[str, _WriteWindow] = {}
@@ -557,6 +620,21 @@ class ReadOnlyGuard:
              "path": k[5], "query": k[6], "count": n}
             for k, n in self._shapes.items()
         ]
+
+    def stop_shapes(self) -> list[dict[str, object]]:
+        """The refusals that end a run (``violations``), as shapes for the state
+        file: each different one once, in order, with its count. Tighter than
+        shape_log, because it stays on disk: of the query values only the operation
+        name (``_m``) is kept, and a digit in the host name, a path part that is an
+        id or not plain words, a bare query word and an unknown method are masked."""
+
+        shapes: dict[tuple, int] = {}
+        for d in self.violations:
+            key = tuple(kept_shape({"category": d.category, "reason": d.reason, "method": d.method, "host": d.host,
+                                    "path": d.path_shape, "query": d.query_shape}).values())
+            if key in shapes or len(shapes) < MAX_STOP_SHAPES:
+                shapes[key] = shapes.get(key, 0) + 1
+        return [dict(zip(STOP_SHAPE_KEYS, (*key, count))) for key, count in shapes.items()]
 
     @property
     def captcha_seen(self) -> bool:

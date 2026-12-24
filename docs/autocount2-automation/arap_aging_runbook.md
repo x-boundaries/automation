@@ -7,7 +7,7 @@ Issue: #321 (slice A1, offline build). Script: `scripts/autocount_arap_aging.py`
 `tests/fixtures/arap_dashboard_feed.fake.fixture` (JSON content; the repo allows no `*.json` file
 under `tests/`).
 
-**Status (23 Dec 2026):** live. The hourly task `\XB\AC2 ARAP Aging` runs on the AC2 server from the
+**Status (24 Dec 2026):** live. The hourly task `\XB\AC2 ARAP Aging` runs on the AC2 server from the
 pinned clone `automation-arap-a67f552` and writes to `Finance/AC2 ARAP Aging (latest)` in the company
 shared drive `Automation Source Data` (moved there from the owner's My Drive on 23 Dec 2026).
 
@@ -15,6 +15,8 @@ shared drive `Automation Source Data` (moved there from the owner's My Drive on 
   the tracker files, and since 18 Dec 2026 the weekly summary and the daily AP due reminder.
 - **Who gets the two accounts emails:** only the owner's mailbox for now. Real recipients wait for the
   AR clean-up and the owner's OK.
+- **Built, not switched on:** the two lists for AP approvals (`ap_lists.enabled`) and the purchase documents file
+  (`purchase_documents.enabled`).
 - **"Built offline", "off by default" and "ships inactive" below** describe the code and the exports in
   this repository, not the server. The live steps stay as the record.
 
@@ -138,6 +140,8 @@ Unknown keys, bad values, a missing `source.expected_database`, or `schedule.fre
 | `tracker.*`, `summary.*` | off | Per-party tracker files and the weekly summary email. See "Tracker and weekly summary". |
 | `ap_scope.*` | none | Which suppliers the emails name: a list of codes or `"all"`. See "Supplier scope". |
 | `reminder.*` | off | The daily AP due reminder. See "AP due reminder". |
+| `ap_lists.enabled` | `false` | The accounts and tax code lists of AP approvals. See "Lists for AP approvals". |
+| `purchase_documents.enabled` | `false` | Orders, receipts and purchase invoices line by line, with prices. See "Purchase documents for the bill check". |
 
 ## Outputs (all replaced together, every successful run)
 
@@ -147,11 +151,14 @@ Unknown keys, bad values, a missing `source.expected_database`, or `schedule.fre
 | `ar_parties_latest.csv`, `ap_parties_latest.csv` | every debtor / creditor (active, inactive, zero balance) | master fields, `active`, `online_shop`, `outstanding`, `overdue`, `unapplied`, `due_<bucket>` and `doc_<bucket>` totals, `docs_open`, `oldest_open_doc_date`, `oldest_overdue_days`, `last_payment_date`, `last_payment_amount` |
 | `arap_dashboard_feed.json.gz` | the run | schema `xb.ac2.arap_dashboard_feed` v1 (below) |
 | `latest_manifest.json` | the run | status, counts, check counts, file hashes, query hashes, identity flags, warnings; moved last |
-| `last_run_status.json` | every run, failed or not | status, failure class, message (counts only), delivery status, next run, `alert_status`, `tracker_status`, `summary_status` |
+| `last_run_status.json` | every run, failed or not | status, failure class, message (counts only), delivery status, next run, `alert_status`, `tracker_status`, `summary_status`, `ap_lists_status`, `purchase_documents_status` |
 
 With `tracker.enabled`, two more files sit beside the set (`ar_tracker_latest.csv`,
 `ap_tracker_latest.csv`, archive and Drive) and `arap_tracker_state.json` in the archive root only.
 They are written after the set and are not in the manifest; see "Tracker and weekly summary".
+With `ap_lists.enabled`, `ac2_accounts_latest.csv` and `ac2_tax_codes_latest.csv` sit there too, also
+outside the manifest; see "Lists for AP approvals". With `purchase_documents.enabled`,
+`ac2_purchase_documents_latest.json.gz` does too; see "Purchase documents for the bill check".
 
 - Amounts are local currency (SGD) unless named `_doc`; credits are negative. `days_past_due` is
   from the due date (document date when no due date); `days_since_doc` from the document date.
@@ -752,6 +759,173 @@ rollback window is closed.
 Due Reminder` on the server PC (it then accepts `v1` and `v2`), then move the VM's pinned clone to
 the code that sends `v2`. Both stay in test mode. Rollback: re-point the VM first, then re-apply the
 workflow backup. The step prompts are private (mailbox).
+
+## Lists for AP approvals
+
+Two small files that fill the account and tax code choices of the AP approvals sheet. The n8n
+workflow AP Approvals - Refresh Lists reads them, with `ap_parties_latest.csv`, every hour at :45
+([AP approvals](../ap_approvals.md)). Code: `scripts/autocount_ap_lists.py`, a step of the
+hourly export after its files and emails. **Off by default** (`ap_lists.enabled: false`).
+
+| File | One row per | Columns |
+| --- | --- | --- |
+| `ac2_accounts_latest.csv` | ordinary account (`GLMast`): no customer (`Debtor`), supplier (`Creditor`) or header account (one that another account sits under) | `as_at_local, code, name, type, active` |
+| `ac2_tax_codes_latest.csv` | active purchase tax code (`TaxCode` with `SupplyPurchase` `P` and `IsActive` `T`) | `as_at_local, code, rate, description` |
+
+- **`active` is always `true`:** AutoCount has no active mark for an account. An account that should
+  not be used any more stays in the list until it is deleted in AutoCount.
+- `type` is the account type's name (its code when it has none). `rate` is a percentage: `9` means 9%.
+- **It never holds up the AR/AP files or emails.** The step runs after all of them, on its own
+  connection with shorter limits (15 s a query, 5 s for a lock, two tries), and never changes the run's
+  status or exit code. It also runs after a failed AR/AP run, but not without the run lock.
+- **It never publishes an empty or doubtful list.** Each list is read twice and must be the same both
+  times (`dbo.ChangeCount` is not used: nobody has proved that it moves with `GLMast`). An empty list,
+  a code that is empty, repeated or not plain ASCII, or an unknown mark stops both files. The last good
+  files then stay, and the next hour tries again.
+- **After a failed copy to the drive, a list there can be damaged until the next good run.** Both files are
+  prepared before either is replaced, but each is then written over in place, so a write that stops halfway
+  (`delivery_failed`) can leave a new, an old or a half-written file. The next good run writes both again.
+  Until then do not use the drive files by hand; the archive copy is the good one.
+- **`ap_lists_status`** in `last_run_status.json`: `disabled`, `updated`, `read_failed` (AutoCount could
+  not be read, or the lists kept changing), `not_usable` (a list failed the checks above),
+  `write_failed` (archive), `delivery_failed` (archive written, Drive copy failed: see above), `error`
+  (unexpected; report with the run id), `skipped_locked`, `skipped_config_invalid`.
+  `ap_lists_rows` holds the two row counts after `updated`, else `null`.
+- **How a problem is noticed:** the 07:30 daily health email shows a WARN on the AR/AP export line
+  (`ap_lists_failed`), once step HA2 of the [daily health check](../daily_health_check.md) is live. The
+  approval page also shows "AutoCount lists as at ...", the time of the oldest of the three files, and
+  Refresh Lists sends an alert (`AP_LISTS_STALE`) when that file is more than 3 hours old.
+
+### Step AL1: switch the lists on (needs the owner's OK)
+
+Do step HA2 of the daily health check first, so that a problem is reported from the first day.
+
+1. **New clone and re-point.** Steps 1 and 2 of "Step T1", at the approved merge commit, but not that
+   step's pass values for the tracker and the weekly summary: they date from before both were on.
+   Instead, first run `--dry-run-config` from the clone the task runs from now (the task's `python.exe`
+   and the absolute settings path) and keep the answer. Then run it from the new clone. Pass:
+   `"status": "valid"` and the same settings as in the first answer (`tracker_enabled`, `summary_enabled`,
+   `reminder_enabled`, `ap_scope_creditors`, the schedule and the sign-in), plus `"ap_lists_enabled": false`.
+   Two lines differ because the code is newer: `settings_sha256`, and `queries_sha256`, which gains
+   `ap_list_accounts` and `ap_list_tax_codes`. A clone that also holds the purchase documents step shows
+   `"purchase_documents_enabled": false` and eight more reads (`purchase_*`): expected too, unless the old
+   clone had them already. Any other difference: stop before the re-point. The
+   re-point needs an Administrator window; it asks for no password. The settings file does not change yet.
+2. **One run by hand, straight after,** at a minute clear of :30:
+   `Start-ScheduledTask -TaskPath "\XB\" -TaskName "AC2 ARAP Aging"`. Pass: last result `0`,
+   `status: success`, `delivery_status: handed_to_drive_sync_folder`, `ap_lists_status: disabled`.
+3. **Lists on.** Between :36 and :50, back up the settings file, add `"ap_lists": {"enabled": true}` and
+   run `--dry-run-config` from the new clone. Pass: `"status": "valid"`, `"ap_lists_enabled": true`.
+4. **Second run by hand.** Pass: as in 2, but `ap_lists_status: updated`, and `ap_lists_rows` equals the
+   counts of the read-only check (23 Dec 2026: 123 accounts, 5 tax codes; a later change in AutoCount
+   moves them). Both files are in the archive root and in the Drive folder, once each.
+5. **The reader.** Run AP Approvals - Refresh Lists once by hand
+   ([its step](../ap_approvals.md#v2-supplier-bills)) and read back the `Lists` tab: the same counts.
+
+**Undo, in this order:** remove the `ap_lists` block (or restore the settings backup) and run
+`--dry-run-config`; only then, if needed, re-point to the old clone. Older code refuses the block, and
+every hourly run would fail. If Refresh Lists is on, switch it off first. The two files stay in the
+folder and grow old; leave them, because Refresh Lists stops when one is missing.
+
+## Purchase documents for the bill check
+
+One private file with the purchase orders, goods received notes and purchase invoices of AutoCount, line by
+line and **with purchase prices**. The check of supplier bills ([stock bills](../stock_bills.md), built, off) compares a supplier's bill with
+it. Code: `scripts/autocount_purchase_documents.py`, the last step of the hourly export. **Off by default**
+(`purchase_documents.enabled: false`).
+
+`ac2_purchase_documents_latest.json.gz` sits beside the AR/AP files (archive and Drive), outside the manifest.
+Schema `xb.ac2.purchase_documents` version 1: `as_at_local`, `from_day`, `counts`, `orders`, `receipts`,
+`invoices`.
+
+| Part | Fields |
+| --- | --- |
+| every document | `key, number, day, supplier_code, currency, rate, tax_inclusive, supplier_reference, reference, lines` |
+| `supplier_reference` | the supplier's own number: invoice number on a purchase invoice, delivery number on a receipt, always empty on an order. `reference` is AutoCount's `Ref` on all three |
+| orders also | `description` (the text in the order's header) |
+| invoices also | `supplier_delivery` (the supplier's delivery number) |
+| every line | `key, item, quantity, free_quantity, unit, unit_price, discount, amount, amount_before_tax, tax_code, tax_amount` |
+| order lines also | `received`, `received_free`: AutoCount's own count of units received or billed straight from the order |
+| receipt lines also | `sources`, and `billed`, `billed_free`: units on purchase invoices that are not cancelled, also invoices too old to be in the file |
+| invoice lines also | `sources` |
+| `sources` | each line this line was made from: `kind` (`PO`, `GR` or another AutoCount code, see below), `key` (the document), `line`, `quantity`, `free_quantity` |
+
+- **Match by receipt and line, never by order number alone.** A bill can cover several receipts and orders,
+  or part of one receipt line. `sources` says so line by line (from `dbo.DocTransfer`, by key).
+- **Units that arrived are `quantity` plus `free_quantity`.** AutoCount keeps free units apart (12 for the price
+  of 10 is 10 and 2), on the lines and on the links. A check that looks at `quantity` alone says "billed but not
+  received" for goods that did arrive.
+- **Goods sent back to a supplier stop the file.** They are not in it, so their receipt would look as if the goods
+  were still here. The file is not published while there is a purchase return of the last 400 days, or an older one
+  of goods in the file, that is not cancelled; nor when a receipt or bill in the file was made into another kind of
+  document, such as a goods return (there a cancelled one counts too). A goods return keyed without a link to its
+  receipt is not seen. There were no purchase returns on 23 Dec 2026. The first one needs a change here first: show
+  returns in the file.
+- **Compare a bill with `amount`** (`SubTotal`, the amount as keyed). `amount_before_tax` is lower when
+  AutoCount took tax out of the price (`tax_inclusive`), which is wrong for an overseas bill.
+- Amounts, quantities and rates are text (`"94.5"`), in the document's own currency. An unknown value is empty.
+- **Which documents:** the last 400 days (`from_day`), and older receipts and orders that a newer document was
+  made from. Cancelled documents are left out. `counts.links_without_document` should be 0: a line made from an
+  order, receipt or invoice that is not in the file.
+- **A bill made from a purchase consignment has a source of kind `PG`.** That document is not in the file, and
+  `links_without_document` does not count it. Treat such a line as "source not in the file", not as "no receipt".
+- No supplier name, contact, user or customer data is read.
+- **It never holds up the AR/AP files, emails or status.** The step runs after all of them and after
+  `last_run_status.json` is saved (with `running`), on its own connection (15 s a query, 5 s for a lock, two
+  tries). Connecting and reading may take 120 seconds together; then the run goes on without an answer. It
+  never changes the run's status or exit code. It also runs after a failed AR/AP run, not without the run lock.
+- **It never publishes empty or odd data.** Everything is read twice and must be the same both times. When the
+  data cannot be read or used, the last good file stays in both folders, and the next hour tries again. Check the
+  file's own `as_at_local`.
+- **A write that stops halfway can leave a damaged file** until the next good run. The archive is written first, then
+  the drive. After `write_failed` the archive copy can be damaged, and the drive copy is the last good one. After
+  `delivery_failed` it is the other way round: the drive copy can be damaged, and the archive copy is good and new.
+- **`purchase_documents_status`** in `last_run_status.json`: `disabled`, `updated`, `read_failed` (AutoCount
+  could not be read, a table or column is missing, or the documents kept changing), `timed_out` (no answer in
+  120 seconds), `not_usable` (see the next key), `write_failed` (archive), `delivery_failed` (Drive), `error`
+  (unexpected; report with the run id), `skipped_locked`, `skipped_config_invalid`. `running` stays there when the
+  run was stopped halfway. It can also stay when this step went well but the status could not be saved a second time,
+  for example because the drive program held the file: the file's own `as_at_local` then shows the new time.
+- **`purchase_documents_problem`** after `not_usable`: `empty` (no lines for orders, receipts or invoices),
+  `odd_value` (a number, date, document number or tax mark that is not one), `repeated_key`,
+  `line_without_document`, `goods_returned` (goods sent back to a supplier, see above). `purchase_documents_counts` holds the counts after `updated`, else `null`.
+- **How a problem is noticed:** only in `last_run_status.json` today. The daily health check does not look at
+  these keys until the bill check's own slice adds that.
+
+### Step PD1: switch the file on (needs the owner's OK)
+
+The file adds purchase prices to the AR/AP folder. First check who can open that folder: only people the owner
+has agreed may see purchase prices.
+
+1. **Columns (read only).** In SQL Server, as the task's own login, never `sa`:
+   `SELECT TABLE_NAME, COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = 'dbo' AND TABLE_NAME IN
+   ('PO', 'PODTL', 'GR', 'GRDTL', 'PI', 'PIDTL', 'PR', 'DocTransfer') ORDER BY TABLE_NAME, COLUMN_NAME`.
+   Pass: every column named in `QUERIES` of `scripts/autocount_purchase_documents.py` is listed. A missing one:
+   stop, the file would stay at `read_failed`. Then run the text of `purchase_returns` from `QUERIES`. Pass: no
+   rows. Any row: stop, the file would stay at `not_usable` with `goods_returned`.
+2. **New clone and re-point.** As step 1 of "Step AL1", at the approved merge commit: compare `--dry-run-config`
+   from the old and the new clone. Pass: the same settings, plus `"purchase_documents_enabled": false`. Only
+   `settings_sha256` and `queries_sha256` differ (eight new `purchase_*` reads). If step AL1 was not done yet,
+   `"ap_lists_enabled": false` and its two reads (`ap_list_accounts`, `ap_list_tax_codes`) are new as well. If the
+   clone from AL1 already has the purchase documents step, there may be nothing new. Any other difference: stop
+   before the re-point.
+3. **One run by hand, straight after,** at a minute clear of :30:
+   `Start-ScheduledTask -TaskPath "\XB\" -TaskName "AC2 ARAP Aging"`. Pass: last result `0`, `status: success`,
+   `delivery_status: handed_to_drive_sync_folder`, `purchase_documents_status: disabled`.
+4. **File on.** Between :36 and :50, back up the settings file, add `"purchase_documents": {"enabled": true}` and
+   run `--dry-run-config` from the new clone. Pass: `"status": "valid"`, `"purchase_documents_enabled": true`.
+5. **Second run by hand.** Pass: as in 3, but `purchase_documents_status: updated`,
+   `links_without_document: 0`, and the run took less than a minute longer than in 3. The file is in the archive
+   root and in the Drive folder, once each.
+6. **Compare with AutoCount.** Open three purchase invoices on screen: one that covers several receipts, one that
+   bills part of a receipt, and one in another currency. Pass: number, supplier invoice number, lines, prices and
+   amounts are the same in the file, and `sources` names the receipts shown in AutoCount. Keep the figures in the
+   private store.
+
+**Undo, in this order:** remove the `purchase_documents` block (or restore the settings backup) and run
+`--dry-run-config`; only then, if needed, re-point to the old clone. Older code refuses the block, and every
+hourly run would fail. The file stays in both folders and grows old: move it out of the Drive folder if the
+prices should not stay there.
 
 ## What happens next
 

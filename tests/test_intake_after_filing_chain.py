@@ -18,11 +18,17 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tests import test_town_council_notice_intake_workflow as tc_intake  # noqa: E402
+
 TC = ROOT / "n8n-workflows" / "town_council_notice_intake.workflow.json"
 CONSIGN = ROOT / "n8n-workflows" / "consignment_invoice_check.workflow.json"
 ACCOUNTS = ROOT / "n8n-workflows" / "accounts_notice_email.workflow.json"
@@ -58,7 +64,8 @@ def accounts_settings(test_mode: bool = True) -> dict:
     return {"test_mode": test_mode, "live_kinds": "AR_OVERDUE_WEEKLY,AP_DUE,CONSIGN_MATCH,CONSIGN_REVIEW",
             "test_recipient": TEST_INBOX, "director": "director@example.com",
             "accounts_lead": "accounts-lead@example.com", "accounts_inbox": "accounts@example.com",
-            "sales_lead": "sales-lead@example.com", "owner": "owner@example.com"}
+            "sales_lead": "sales-lead@example.com", "owner": "owner@example.com",
+            "buying_lead": "buying-lead@example.com"}
 
 HARNESS = r"""
 const fs = require('fs');
@@ -209,7 +216,9 @@ class ShapeTests(unittest.TestCase):
                 self.assertEqual([[CHECK_TRIAL], [NOTE_TRIAL]], self.links(wf, SEND_TRIAL))
                 self.assertEqual([[after], [NOTE_TRIAL]], self.links(wf, CHECK_TRIAL))
                 self.assertEqual([[after]], self.links(wf, NOTE_TRIAL))
-                self.assertEqual([REPORT], self.links(wf, LOOP)[0])
+                # Town Council also takes the waiting label off (tests/test_intake_year_folders.py).
+                release = ["Find Emails No Longer Waiting"] if system == "TC-NOTICE" else []
+                self.assertEqual([REPORT] + release, self.links(wf, LOOP)[0])
                 nodes = {n["name"]: n for n in wf["nodes"]}
                 self.assertEqual("continueRegularOutput", nodes[CREATE]["onError"])
                 for name in (NOTE_LABEL, NOTE_TRIAL, REPORT):
@@ -343,11 +352,11 @@ class ReportTests(unittest.TestCase):
 
 class TownCouncilPlanTests(unittest.TestCase):
     SETTINGS = {"gmail_label": SOURCE + " ", "review_label": REVIEW, "trial_copy": True}
-    DECISION = {"gmail_message_id": GMAIL_ID, "month_label": "NOV 2026"}
+    DECISION = {"gmail_message_id": GMAIL_ID, "month_label": "Nov 2026"}
 
-    def plan_for(self, stored: dict, **settings) -> dict:
+    def plan_for(self, stored: dict, decision: dict | None = None, **settings) -> dict:
         (item,) = out(TC, PLAN, [stored], {"Intake Settings": [dict(self.SETTINGS, **settings)],
-                                           "Decide Whether To Store": [self.DECISION]})
+                                           "Decide Whether To Store": [decision or self.DECISION]})
         return item
 
     def test_filed_notice_is_labelled_archived_and_copied(self) -> None:
@@ -370,10 +379,20 @@ class TownCouncilPlanTests(unittest.TestCase):
         self.assertEqual("Drive file: none", item["trial"]["lines"][4])
         self.assertIs(True, trial_accepted(item["trial"])["valid"])
 
+    def test_a_notice_without_a_clear_month_names_no_month_in_the_trial_copy(self) -> None:
+        # The real classifier: no month in the email, or two different ones. The arrival month is never shown.
+        for month in (None, "Dec 2026 and Tax Invoice for the month of Nov 2026"):
+            with self.subTest(month):
+                decision = tc_intake.decision_for(tc_intake.direct(month=month))
+                self.assertEqual(["MONTH_NOT_CLEAR"], decision["review_reasons"])
+                trial = self.plan_for({"stored": True, "route": "REVIEW", "drive_file_id": FILE_ID}, decision)["trial"]
+                self.assertEqual(("TC REVIEW month unknown", "Month: unknown"), (trial["short"], trial["lines"][2]))
+                self.assertIs(True, trial_accepted(trial, real_mode=True)["valid"])
+
 
 class ConsignmentPlanTests(unittest.TestCase):
     SETTINGS = {"review_label": REVIEW, "trial_copy": True}
-    CHECK = {"gmail_id": GMAIL_ID, "month_label": "OCT 2026", "invoice": {"number": "INV-0042"}}
+    CHECK = {"gmail_id": GMAIL_ID, "month_label": "Oct 2026", "invoice": {"number": "INV-0042"}}
 
     def plan_for(self, request: dict, store=True, from_forward=False, check=None) -> dict:
         refs = {"Supplier Settings": [self.SETTINGS], "Check Invoice": [check or self.CHECK],

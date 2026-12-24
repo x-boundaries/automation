@@ -59,14 +59,17 @@
   var NO_TARGET = "No target loaded yet";
   var MARKETPLACE = "marketplace";
   var REST_CHANNEL = "other";
-  // Channel groups for Home and the channel filter (plan r2 section 9; the 2027 budget groups Shopify
-  // with the MG store). The rest channel ("other") is split by the file's customer groups when the sales
-  // extract writes them (#246 L8-B), else it is one row.
+  // Channel groups for Home and the channel filter: every channel the file has, each on its own (#292 row 86).
+  // The rest channel ("other") is split by the file's customer groups when the sales extract writes them
+  // (#246 L8-B), else it is one row.
   var FIXED_GROUPS = [
     { key: "esales", label: "Esales (XB05 Marketplace: Shopee + Lazada)", channels: [MARKETPLACE] },
-    { key: "shopify_mg", label: "Shopify + MG store", channels: ["shopify", "mg_pos"] },
+    { key: "shopify", label: "Shopify", channels: ["shopify"] },
+    { key: "mg", label: "MG store", channels: ["mg_pos"] },
     { key: "jbm", label: "JBM store", channels: ["jbm_pos"] }
   ];
+  // The 2027 budget has one figure for Shopify and the MG store together (plan r2 section 9).
+  var BUDGET_JOINS = { shopify_mg: ["shopify", "mg"] };
   var REST_UNSPLIT = { key: "rest", label: "Wholesale and other (not split by customer yet)" };
   var SOURCE_LABELS = { manual: "Manual figure", ai_analysis: "AI analysis" };
   var DEFAULTS = { top: 5, topSellers: 20, lowCoverWeeks: 2 };
@@ -333,6 +336,23 @@
 
   // ---- Margin feed: marketplace months per platform, checked to add up.
   var PLATFORM_KEYS = ["sales", "discounts", "cost", "profit_before_fees", "fees", "profit_after_fees"];
+  /* costMoved(entry, what): how far AutoCount's cost of a kept (Final) month has moved since it was read (#520
+   * row 43), or null when it has not or the month is still read every night. The whole month, every channel, in
+   * cents. The month's own figures stay as they were read. */
+  function costMoved(entry, what) {
+    var c = entry && entry.cost;
+    if (!c || number(c.documents, what + " cost documents") === 0) return null;
+    var out = { documents: c.documents, then: toCents(c.then, what + " cost then"), now: toCents(c.now, what + " cost now") };
+    if (toCents(c.change, what + " cost change") !== out.now - out.then) throw fail("feed_inconsistent", what + " cost change is not cost now - cost then");
+    out.change = out.now - out.then;
+    return out;
+  }
+  function costMovedText(m) {
+    var c = m.costMoved;
+    return "AutoCount now has another cost for " + plural(c.documents, "document", "documents") + " of " + m.label + ": " +
+      (c.change ? moneyText(Math.abs(c.change)) + (c.change > 0 ? " more" : " less") : "the same") + " in all, every channel together. Figures shown here stay as they were read.";
+  }
+
   function parseMarginFeed(raw) {
     if (!raw || raw.schema !== FEED_SCHEMA) throw fail("feed_schema");
     if (raw.version !== 1) throw fail("feed_version");
@@ -411,19 +431,22 @@
         feeLines: lines(m.fee_items, "fees", "fee"), discountLines: lines(m.discount_items, "discounts", "voucher"),
         brands: rowsOf(m.brands, "brand"), items: rowsOf(m.items, "item_code"),
         issues: { noFee: count("no_fee_orders"), unallocated: count("unallocated") },
+        costMoved: costMoved(m.changed_since_final, what),
         held: Object.keys(m.held_orders || {}).map(function (p) { var h = m.held_orders[p] || {}; return { platform: p, stored: h.stored !== false, orders: Array.isArray(h.orders) ? h.orders.length : 0, text: str(h.text) }; })
       };
     });
     // The writer sorts months; the latest month (target pace's as-of day) relies on that, so check it.
     months.forEach(function (m, i) { if (i && m.month <= months[i - 1].month) throw fail("feed_inconsistent", "feed months are not in order at " + m.month); });
-    return { asOf: str(raw.as_of_local), dataFrom: raw.data_from ? dayNum(raw.data_from) : null, platforms: platforms, months: months };
+    // What a reader of a margin must know about the cost behind it (private wording from the builder's settings).
+    if (raw.cost_note !== undefined && typeof raw.cost_note !== "string") throw fail("shape", "feed cost note");
+    return { costNote: str(raw.cost_note), asOf: str(raw.as_of_local), dataFrom: raw.data_from ? dayNum(raw.data_from) : null, platforms: platforms, months: months };
   }
   /* dataChecks(feedMonth, platform): the one rule for the Hub's marketplace data checks (#292), so the Sales &
    * margin summary's "To check" and the Data issues view agree. feedMonth is one month of parseMarginFeed;
-   * platform is "all" (or empty) or one platform. Needs a check: a platform month restated after it was final,
+   * platform is "all" (or empty) or one platform. Needs a check: a platform month restated after it was final, a cost that moved after the month was final (every channel),
    * held orders, invoices with products but no fees, vouchers or fees on no item (the last three are Home's data
    * check). A held-orders check the feed could not store (no pending-orders file) is never clear: it is listed
-   * in `unconfirmed` with the feed's own text and is not counted. toCheck = restated platforms + platforms with
+   * in `unconfirmed` with the feed's own text and is not counted. toCheck = restated platforms + 1 for a moved cost + platforms with
    * held orders + 1 for any no-fee invoice + 1 for any unallocated line (one per item the Data issues view lists).
    * openOn = the one platform with an open check, else "all" (both or none): where the summary's "To check" link
    * opens Data issues, so the check it points at is on screen. */
@@ -442,7 +465,8 @@
     return {
       restated: restated, heldOrders: heldWith.reduce(function (n, h) { return n + h.orders; }, 0), noFee: noFee, unallocated: unallocated,
       unconfirmed: held.filter(function (h) { return !h.stored; }).map(function (h) { return { platform: h.platform, text: h.text }; }),
-      toCheck: restated.length + heldWith.length + (noFee ? 1 : 0) + (unallocated ? 1 : 0),
+      costMoved: m.costMoved || null,
+      toCheck: restated.length + (m.costMoved ? 1 : 0) + heldWith.length + (noFee ? 1 : 0) + (unallocated ? 1 : 0),
       openOn: openList.length === 1 ? openList[0] : "all"
     };
   }
@@ -703,21 +727,28 @@
   }
 
   /* budgetPace(model, supplied, sel) -> sales against the budget for the picked channel groups.
-   * supplied: null, or { budget: { source, note, year, groups: { <group key>: { months: {ym: cents} } or
-   * { annual_cents } } } }. sel: { asOfMonth, channels }. The as-of day is the file's last day in its
+   * supplied: null, or { budget: { source, note, year, groups: { <group key, or a BUDGET_JOINS key>: { months: {ym: cents} }
+   * or { annual_cents } } } }. A joint figure counts only when all of its groups are picked. sel: { asOfMonth, channels }. The as-of day is the file's last day in its
    * last month, else the month end. */
   function budgetPace(model, supplied, sel) {
     var b = supplied && supplied.budget;
     if (!b) return { state: "none", text: NO_BUDGET, how: "No budget figure has been supplied, so nothing is compared." };
     var label = suppliedLabel(b, "budget");
     var pick = selection(sel.channels || [], groupOptions(model)), keys = pick.values;
-    Object.keys(b.groups || {}).forEach(function (k) { if (groupOptions(model).indexOf(k) < 0) throw fail("supplied_shape", "budget group " + k + " is not a channel group"); });
-    var lacking = keys.filter(function (k) { return !b.groups || !b.groups[k]; });
+    var plansFor = {};    // budget key -> the picked groups it covers
+    Object.keys(b.groups || {}).forEach(function (k) {
+      var parts = has(BUDGET_JOINS, k) ? BUDGET_JOINS[k] : [k];
+      if (parts.some(function (x) { return groupOptions(model).indexOf(x) < 0; })) throw fail("supplied_shape", "budget group " + k + " is not a channel group");
+      if (parts.length > 1 && parts.some(function (x) { return has(b.groups, x); })) throw fail("supplied_shape", "budget group " + k + " is also given in parts");
+      if (parts.every(function (x) { return keys.indexOf(x) >= 0; })) plansFor[k] = parts;
+    });
+    var budgeted = [].concat.apply([], Object.keys(plansFor).map(function (k) { return plansFor[k]; }));
+    var lacking = keys.filter(function (k) { return budgeted.indexOf(k) < 0; });
     if (lacking.length) {
       return { state: "none", label: label, text: NO_BUDGET + " for " + lacking.map(function (k) { return groupLabel(model, k); }).join(", ") + ".",
         how: "A budget is compared only when every picked channel group has one." };
     }
-    var plans = keys.map(function (k) { return planOf(Object.assign({ year: b.year }, b.groups[k]), "budget " + k); });
+    var plans = Object.keys(plansFor).map(function (k) { return planOf(Object.assign({ year: b.year }, b.groups[k]), "budget " + k); });
     var byMonth = plans.every(function (pl) { return pl.months; }), annualOnly = plans.every(function (pl) { return !pl.months; });
     if (!byMonth && !annualOnly) throw fail("supplied_shape", "budget groups mix monthly and annual figures");
     var planMonths = null, annual = 0;
@@ -771,8 +802,10 @@
     return out;
   }
 
-  // ---- Monthly report (plan r2 section 10): laid out like the finance lead's monthly Esales email.
-  // The result is plain data, so H3 can keep it as the frozen sent copy and build the PDF and CSV from it.
+  // ---- Marketplace report (its old name, Monthly report, stays in the ids and saved copies): laid out like the finance lead's monthly Esales email.
+  // The result is plain data, so H3 can keep it as a version and build the email, PDF and Excel file from it.
+  var UNMATCHED_ITEM = "Product not matched in AutoCount";
+  var UNMATCHED_NOTE = UNMATCHED_ITEM + " = AutoCount's Default Item: the order's product code is not in AutoCount. Its cost is missing, so its margin reads too high.";
   function topBy(rows, key, n) {
     var by = {};
     rows.forEach(function (r) {
@@ -867,6 +900,7 @@
       marketing: marketing, pace: pace,
       topBrands: topBy(m.brands, "key", top), topItems: topBy(m.items, "key", top),
       notes: [NOTE_SALES, "Margin = profit / sales (sales before fees).", "Figures include credit notes dated in the month, so reversed fees on returns appear as positive amounts."]
+        .concat(feed.costNote ? [feed.costNote] : [], m.costMoved ? [costMovedText(m)] : [])
     };
   }
 
@@ -927,10 +961,14 @@
           cells: (units ? [formatUnits(x.units)] : [fc(x.netSale)]).concat([fc(x.profitAfterFees), fp(x.marginAfterFees)]), total: false };
       });
     };
-    tables.push({ key: "brands", title: "4. Top brands by margin after fees", note: ps.join(" + ") + ". The " + r.topBrands.length + " brands with the highest profit after fees.",
+    // The builder's word for AutoCount's placeholder item (sales_margin_model.UNMATCHED_ITEM).
+    var unmatched = function (list) {
+      return list.some(function (x) { return x.brand === UNMATCHED_ITEM; }) ? " " + UNMATCHED_NOTE : "";
+    };
+    tables.push({ key: "brands", title: "4. Top brands by margin after fees", note: ps.join(" + ") + ". The " + r.topBrands.length + " brands with the highest profit after fees." + unmatched(r.topBrands),
       columns: ["Brand", "Sales", "Profit after fees", "Margin after fees"], rows: topRows(r.topBrands, false),
       how: [joinHow("Each brand's platforms added together; margin = profit after fees / sales.", r.topBrands.map(function (x) { return { label: x.key, how: x.how }; }))] });
-    tables.push({ key: "items", title: "5. Top items by margin after fees", note: ps.join(" + ") + ". The " + r.topItems.length + " items with the highest profit after fees.",
+    tables.push({ key: "items", title: "5. Top items by margin after fees", note: ps.join(" + ") + ". The " + r.topItems.length + " items with the highest profit after fees." + unmatched(r.topItems),
       columns: ["Item", "Units", "Profit after fees", "Margin after fees"], rows: topRows(r.topItems, true),
       how: [joinHow("Each item's platforms added together; margin = profit after fees / sales.", r.topItems.map(function (x) { return { label: x.key, how: x.how }; }))] });
     return {
@@ -940,22 +978,7 @@
     };
   }
 
-  /* saveHoldText(view) -> why "Save as the sent report" is off for a month that is not yet final on every
-   * platform, naming each provisional platform with its reason and when months turn final; "" when every
-   * platform is final. view: reportTables() (status: [{ platform, state, text }]). By design (owner rule, H3):
-   * a report is kept as sent only once its figures can no longer change. */
-  function saveHoldText(view) {
-    var st = (view && view.status) || [], open = st.filter(function (s) { return s.state !== "final"; });
-    if (!open.length) return "";
-    var each = open.map(function (s) {
-      var why = str(s.text).replace(/^(Provisional(: )?)+/, "");
-      return str(s.platform) + (why ? " (" + why + ")" : "");
-    });
-    return monthLabel(view.month) + " can be saved as the sent report once " + (st.length === 2 ? "both platforms are" : "every platform is") +
-      " final; until then its figures can still change. Not final yet: " + each.join("; ") + ". " + FINAL_RULE;
-  }
-
-  /* reportSnapshot(view, meta) -> the frozen copy kept when a report is saved as sent. meta: { savedAt (ISO
+  /* reportSnapshot(view, meta) -> the frozen copy of a report version. meta: { savedAt (ISO
    * time), dataAsOf, builtAt } from the page (this module has no clock). Strings only, no functions. */
   function reportSnapshot(view, meta) {
     if (!view || view.schema !== REPORT_TABLES_SCHEMA) throw fail("snapshot_shape", "not a report view");
@@ -1014,17 +1037,17 @@
     return out;
   }
 
-  /* reportDiff(sent, now) -> what changed since the report was saved: cells by table, row id and column
+  /* reportDiff(sent, now) -> what changed since that version: cells by table, row id and column
    * name; rows in one copy only; tables in one copy only. sent and now: reportTables() or parseSnapshot()
    * results. same: true when every table, row and cell is unchanged. */
   function reportDiff(sent, now) {
     var cells = [], added = [], removed = [], tables = [];
     var byKey = function (v) { var m = {}; v.tables.forEach(function (t) { m[t.key] = t; }); return m; };
     var a = byKey(sent), b = byKey(now);
-    sent.tables.forEach(function (t) { if (!b[t.key]) tables.push({ table: t.key, title: t.title, change: "only in the sent copy" }); });
+    sent.tables.forEach(function (t) { if (!b[t.key]) tables.push({ table: t.key, title: t.title, change: "only in the earlier version" }); });
     now.tables.forEach(function (t) {
       var s = a[t.key];
-      if (!s) { tables.push({ table: t.key, title: t.title, change: "not in the sent copy" }); return; }
+      if (!s) { tables.push({ table: t.key, title: t.title, change: "not in the earlier version" }); return; }
       if (str(s.text) !== str(t.text)) tables.push({ table: t.key, title: t.title, change: "text changed" });
       var rowsA = {}, rowsB = {};
       s.rows.forEach(function (r) { rowsA[r.id] = r; });
@@ -1041,74 +1064,6 @@
     });
     return { same: !cells.length && !added.length && !removed.length && !tables.length, cells: cells, addedRows: added, removedRows: removed, tables: tables };
   }
-  /* diffLines(diff) -> plain lines saying what changed, for the screen, the copy and the PDF. */
-  function diffLines(diff) {
-    var out = [];
-    diff.cells.forEach(function (c) { out.push(c.title + ", " + c.label + ", " + c.column + ": was " + (c.sent || "blank") + ", now " + c.now); });
-    diff.addedRows.forEach(function (r) { out.push(r.title + ": " + r.label + " is new"); });
-    diff.removedRows.forEach(function (r) { out.push(r.title + ": " + r.label + " is no longer in the list"); });
-    diff.tables.forEach(function (t) { out.push(t.title + ": " + t.change); });
-    return out;
-  }
-
-  /* reportEmail(view, opts) -> { html, plain } for "Copy for email": tables kept as tables in Gmail (inline
-   * styles only), and a tab-separated plain text. opts: { heading (e.g. "As sent 11 Dec 2026, 10:15"),
-   * changes: diffLines() result }. Every value is escaped; nothing here is sent anywhere. */
-  function escHtml(v) {
-    return str(v).replace(/[&<>"']/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]; });
-  }
-  // Brand guide colours (mail apps ignore CSS variables, so the hex values go inline): ink, muted text,
-  // dimmed header cells and the borders that must be seen.
-  var EMAIL_C = { ink: "#1c1d1d", muted: "#6b6661", dim: "#f2f2f2", lineStrong: "#8c867d" };
-  function reportEmail(view, opts) {
-    opts = opts || {};
-    var F = "font-family:Arial,Helvetica,sans-serif;", cellB = "border:1px solid " + EMAIL_C.lineStrong + ";padding:4px 8px;";
-    var h = ['<div style="' + F + 'font-size:13px;color:' + EMAIL_C.ink + ';">', '<p style="margin:0 0 4px;font-size:18px;font-weight:bold;">' + escHtml(view.title) + "</p>"];
-    var p = [view.title];
-    var sub = [view.unit].concat(opts.heading ? [opts.heading] : []).join(" · ");
-    h.push('<p style="margin:0 0 4px;color:' + EMAIL_C.muted + ';">' + escHtml(sub) + "</p>");
-    p.push(sub);
-    var st = view.status.map(function (s) { return s.platform + ": " + s.text; }).join(" | ");
-    h.push('<p style="margin:0 0 12px;color:' + EMAIL_C.muted + ';">' + escHtml(st) + "</p>");
-    p.push(st, "");
-    if (opts.changes && opts.changes.length) {
-      h.push('<p style="margin:0 0 4px;font-weight:bold;">Changed since the report was saved:</p><ul style="margin:0 0 12px;">' +
-        opts.changes.map(function (c) { return "<li>" + escHtml(c) + "</li>"; }).join("") + "</ul>");
-      p.push("Changed since the report was saved:");
-      opts.changes.forEach(function (c) { p.push("- " + c); });
-      p.push("");
-    }
-    view.tables.forEach(function (t) {
-      h.push('<p style="margin:12px 0 4px;font-weight:bold;font-size:14px;">' + escHtml(t.title) + "</p>");
-      p.push(t.title);
-      if (t.note) { h.push('<p style="margin:0 0 4px;color:' + EMAIL_C.muted + ';">' + escHtml(t.note) + "</p>"); p.push(t.note); }
-      if (t.text) { h.push('<p style="margin:0 0 4px;">' + escHtml(t.text) + "</p>"); p.push(t.text); }
-      if (t.rows.length) {
-        h.push('<table style="border-collapse:collapse;' + F + 'font-size:13px;"><thead><tr>' + t.columns.map(function (c, i) {
-          return '<th style="' + cellB + "background:" + EMAIL_C.dim + ";text-align:" + (i ? "right" : "left") + ';">' + escHtml(c) + "</th>";
-        }).join("") + "</tr></thead><tbody>" + t.rows.map(function (r) {
-          var b = r.total ? "font-weight:bold;" : "";
-          return "<tr>" + '<td style="' + cellB + b + '">' + escHtml(r.label) + "</td>" + r.cells.map(function (c) {
-            return '<td style="' + cellB + b + 'text-align:right;white-space:nowrap;">' + escHtml(c) + "</td>";
-          }).join("") + "</tr>";
-        }).join("") + "</tbody></table>");
-        p.push(t.columns.join("\t"));
-        t.rows.forEach(function (r) { p.push([r.label].concat(r.cells).join("\t")); });
-      }
-      t.how.forEach(function (x) {
-        h.push('<p style="margin:4px 0 0;font-size:11px;font-weight:bold;">How this is worked out: ' + escHtml(x) + "</p>");
-        p.push("How this is worked out: " + x);
-      });
-      p.push("");
-    });
-    if (view.notes.length) {
-      h.push('<p style="margin:12px 0 0;font-size:11px;color:' + EMAIL_C.muted + ';">' + view.notes.map(escHtml).join("<br>") + "</p>");
-      view.notes.forEach(function (n) { p.push(n); });
-    }
-    h.push("</div>");
-    return { html: h.join(""), plain: p.join("\n").replace(/\n+$/, "") + "\n" };
-  }
-
   // ---- Home alerts (plan r2 section 9, without AR and AP: owner, 9 Dec 2026), in the plan's order. A
   // source the page has not loaded gives a "Not loaded" line instead of disappearing.
   function notLoaded(kind, title, page) {
@@ -1144,10 +1099,21 @@
         low: rows.filter(function (r) { return r.state === "low"; }).length, notInItemList: rows.filter(function (r) { return r.state === "not_in_item_list"; }).length } };
   }
 
+  // The readable name of one buying tool row. Its label is a set of parts, and the level ranked decides which:
+  // brand, style and style name, then the colour, the size or both. The item code leads where there is one, and
+  // where an item has no style code to be known by (its key is then "item <code>").
+  function rowName(row) {
+    var l = row && row.label;
+    if (!l || typeof l !== "object") throw fail("row_label", "a buying tool row is needed");
+    var code = l.item || (!l.style && /^item /.test(str(row.key)) ? row.key.slice(5).split(" | ")[0] : "");
+    return [code, [l.brand, l.style, l.styleName].filter(Boolean).join(" "), l.colour, l.size].filter(Boolean).join(" \u00b7 ");
+  }
+
   /* homeAlerts(input) -> the Needs attention list.
    * input: { feed, month, marketplaceSold (false: the item days hold no marketplace line in the month, so a month
  *   missing from the feed is not an error), targetPace, speed (buying_tools salesClearSpeed result), stock (topSellerStock),
-   *   files: [{ name, asOf (ISO with offset), staleAfterMinutes }], now (ISO with offset) }. */
+   *   files: [{ name, asOf (ISO with offset), staleAfterMinutes }], now (ISO with offset) }.
+   * detail is text: the lost demand one has a line per item, so the page shows its line breaks. */
   function homeAlerts(input) {
     var out = [], m = null;
     if (input.feed) {
@@ -1184,6 +1150,13 @@
             detail: "Margin after fees is overstated for orders whose fees have not arrived.", page: "checks", counts: { noFee: nf, unallocated: un, held: held }, how: dcHow }
         : { kind: "data_checks", level: "ok", word: "Data", title: "No open sales data checks for " + m.label, detail: "", page: "checks", counts: { noFee: 0, unallocated: 0, held: 0 }, how: dcHow });
     }
+    // A Final month whose cost has moved since (#520 row 43): any month, since nobody opens an old one to look.
+    var moved = input.feed ? input.feed.months.filter(function (x) { return x.costMoved; }) : [];
+    if (moved.length) {
+      out.push({ kind: "cost_moved", level: "warn", word: "Cost moved", title: "The cost of " + moved.map(function (x) { return x.label; }).join(", ") + " changed in AutoCount after the month was final",
+        detail: moved.map(costMovedText).join("\n"), page: "checks", month: moved[moved.length - 1].month, count: moved.length,
+        how: "Every night the cost AutoCount has now for each document of a Final month is compared with the cost the month was read with. AutoCount works costs out again when a goods receipt is entered late or costs are recalculated. The month is only read again after the owner's OK." });
+    }
     // 4. Lost demand.
     var sp = input.speed;
     if (!sp) out.push(notLoaded("lost_demand", "Lost demand", "buying"));
@@ -1194,7 +1167,7 @@
       if (!ldHow) throw fail("speed_shape", "the buying tool result has no lost demand rule note");
       out.push(lost.length
         ? { kind: "lost_demand", level: "crit", word: "Lost demand", title: lost.length + " sold out fast and are still out",
-            detail: lost.slice(0, 3).map(function (r) { return r.label + ": " + r.signal + (r.onOrder ? " (" + r.onOrder + " on order)" : ""); }).join(" "), page: "buying", count: lost.length, how: ldHow }
+            detail: lost.slice(0, 3).map(function (r) { return rowName(r) + ": " + r.signal + (r.onOrder ? " (" + r.onOrder + " on order)" : ""); }).join("\n"), page: "buying", count: lost.length, how: ldHow }
         : { kind: "lost_demand", level: "ok", word: "Lost demand", title: "Nothing sold out fast and stayed out", detail: "", page: "buying", count: 0, how: ldHow });
     }
     // 5. Top sellers at or below zero, or low.
@@ -1286,12 +1259,13 @@
   // "Open ..." link words for an attention item's page, and the question "Ask Claude why" puts in the box
   // (prefill only: the page never sends it without a press).
   // The words name the page or view as its tab does ("Data issues", "Top sellers").
-  var OPEN_WORDS = { sales: "Open Sales & margin", report: "Open Monthly report", checks: "Open Data issues", buying: "Open Buying", stock: "Open Top sellers" };
+  var OPEN_WORDS = { sales: "Open Sales & margin", report: "Open Marketplace report", checks: "Open Data issues", buying: "Open Buying", stock: "Open Top sellers" };
   var ASK_WHY = {
     target: "Why are we behind target pace, and what would it take to catch up?",
     data_checks: "Which sales data checks are open this month, and what needs fixing?",
     lost_demand: "Which items sold out fast and are still out, and what is on order?",
     stock: "Which top sellers are low, out or below zero, and what is on order?",
+    cost_moved: "Which final months have another cost in AutoCount now, and by how much?",
     files: "Which data files are late, and what does that mean for today's figures?",
     provisional: "Why are this month's figures still provisional, and when do they turn final?"
   };
@@ -1602,7 +1576,7 @@
   }
 
   /* financeWorkbooks(manifest, raw, feed, ym) -> the finance team's two workbooks for one month (#292 row 18,
-   * INT-AUT292-005), for the Monthly report's Finance workbooks button. Never a guessed name: the feed's
+   * INT-AUT292-005), for the Marketplace report's Finance workbooks button. Never a guessed name: the feed's
    * months[].workbooks names each file (the builder's own record) and the finance folder's latest_manifest.json
    * must list it at "<YYYY-MM>/<name>" with a sha256, which the page checks on the bytes it reads.
    * manifest: latest_manifest.json (null when the folder has none); raw: the margin feed as read; feed:
@@ -1624,7 +1598,7 @@
     }
     var open = feed.platforms.filter(function (p) { return fm.status[p].state !== "final"; });
     out.final = !open.length;
-    out.statusText = out.final ? "Final: every platform is final, so these figures will not change." :
+    out.statusText = out.final ? "Final: every platform has finished sending the month. A later correction can still change it." :
       "Provisional: the figures can still change. Not final yet: " + open.map(function (p) {
         var why = fm.status[p].reasons.join("; ");
         return p + (why ? " (" + why + ")" : "");
@@ -1651,17 +1625,16 @@
   }
 
   return {
-    ALL: ALL, NO_BUDGET: NO_BUDGET, NO_TARGET: NO_TARGET, DEFAULTS: DEFAULTS, SOURCE_LABELS: SOURCE_LABELS, FIXED_GROUPS: FIXED_GROUPS,
-    dayNum: dayNum, dayIso: dayIso, monthLabel: monthLabel,
+    ALL: ALL, NO_BUDGET: NO_BUDGET, NO_TARGET: NO_TARGET, UNMATCHED_ITEM: UNMATCHED_ITEM, UNMATCHED_NOTE: UNMATCHED_NOTE, DEFAULTS: DEFAULTS, SOURCE_LABELS: SOURCE_LABELS, FIXED_GROUPS: FIXED_GROUPS,
+    dayNum: dayNum, dayIso: dayIso, monthLabel: monthLabel, comparePeriod: comparePeriod,
     filterOptions: filterOptions, selection: selection, selectionLabel: selectionLabel,
     parseItemDays: parseItemDays, parseMarginFeed: parseMarginFeed, reconcile: reconcile,
-    groupOptions: groupOptions, groupLabel: groupLabel, monthPeriod: monthPeriod, totals: totals, seasonOf: seasonOf, seasonList: seasonList, dataChecks: dataChecks,
+    groupOptions: groupOptions, groupLabel: groupLabel, monthPeriod: monthPeriod, totals: totals, seasonOf: seasonOf, seasonList: seasonList, dataChecks: dataChecks, costMovedText: costMovedText,
     homeTiles: homeTiles, channelGroupTable: channelGroupTable,
     budgetPace: budgetPace, targetPace: targetPace, monthlyReport: monthlyReport,
-    topSellerStock: topSellerStock, homeAlerts: homeAlerts, homeSummary: homeSummary, homeAttention: homeAttention, orderPlan: orderPlan,
+    topSellerStock: topSellerStock, rowName: rowName, homeAlerts: homeAlerts, homeSummary: homeSummary, homeAttention: homeAttention, orderPlan: orderPlan,
     parseAc1Money: parseAc1Money, ac1History: ac1History, ac1BesideAc2: ac1BesideAc2, feedSource: feedSource, financeWorkbooks: financeWorkbooks,
-    reportTables: reportTables, reportSnapshot: reportSnapshot, parseSnapshot: parseSnapshot, reportDiff: reportDiff, diffLines: diffLines,
-    reportEmail: reportEmail, saveHoldText: saveHoldText,
+    reportTables: reportTables, reportSnapshot: reportSnapshot, parseSnapshot: parseSnapshot, reportDiff: reportDiff,
     formatCents: formatCents, formatPct: formatPct, formatUnits: formatUnits, moneyDeltaText: moneyDeltaText, costDeltaText: costDeltaText
   };
 });

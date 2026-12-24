@@ -37,7 +37,10 @@ $ErrorActionPreference = "Stop"
 $script:XbItemBook = "AED_TESTINGAPI"
 # Must equal ITEM_CODE_RE in xb_item_probe.py: no real item code looks like this.
 $script:XbItemCodePattern = '^XBPROBE-[0-9]{14}\z'
-$script:XbApAssemblies = @("AutoCount.dll", "AutoCount.Stock.dll", "AutoCount.StockMaint.dll")
+# The one list of AutoCount files this bridge checks and loads; must equal
+# ASSEMBLIES in xb_item_probe.py. ItemDataAccess is in AutoCount.Accounting.dll
+# in the installed build (2.2.0.0).
+$script:XbApAssemblies = @("AutoCount.dll", "AutoCount.Stock.dll", "AutoCount.StockMaint.dll", "AutoCount.Accounting.dll")
 $script:XbItemAccessType = "AutoCount.Stock.Item.ItemDataAccess"
 # Must equal FIELDS in xb_item_probe.py, in the same order. Members: the
 # properties to try, first match wins. Udf: the user field's name.
@@ -193,15 +196,25 @@ function Get-XbItemCalls {
     }
 }
 
+function Get-XbItemAccessType {
+    # ItemDataAccess from the loaded files, or $null. The login loads files
+    # whose hash nobody checked, so the class counts only from a pinned one.
+    $type = Find-XbApType -Name $script:XbItemAccessType
+    if ($null -eq $type) { return $null }
+    $pinned = @($script:XbApAssemblies | ForEach-Object { [System.IO.Path]::GetFullPath((Join-Path $AcRoot $_)) })
+    if ($pinned -notcontains $type.Assembly.Location) { throw "sdk_surface_item_unpinned" }
+    return $type
+}
+
 function New-XbItemAccess {
     # The real session and ItemDataAccess on the test book.
     param($Pins)
     $user = [Environment]::GetEnvironmentVariable("XB_AC2_USER_ID", "Process")
     if ($null -ne $user -and $user.Trim().ToLowerInvariant() -eq "admin") { throw "ac2_user_refused" }
     $real = Connect-XbApReviewedSession -Root $AcRoot -Book $TargetBook -Pins $Pins
-    foreach ($name in @("AutoCount.Stock.dll", "AutoCount.StockMaint.dll")) { [void][System.Reflection.Assembly]::LoadFrom((Join-Path $AcRoot $name)) }
+    foreach ($name in $script:XbApAssemblies) { [void][System.Reflection.Assembly]::LoadFrom((Join-Path $AcRoot $name)) }
     Write-XbApStep -Name "Bridge.ItemType"
-    $type = Find-XbApType -Name $script:XbItemAccessType
+    $type = Get-XbItemAccessType
     if ($null -eq $type) { throw "sdk_surface_item_unknown" }
     $calls = Get-XbItemCalls -Type $type
     foreach ($name in @("Create", "NewItem", "SaveData")) { if ($null -eq $calls[$name]) { throw "sdk_surface_item_unknown" } }
@@ -334,7 +347,7 @@ function Invoke-XbItemProbe {
         $hashes[$name] = Get-XbApSha256Hex -Path $path
         [void][System.Reflection.Assembly]::LoadFrom($path)
     }
-    $type = Find-XbApType -Name $script:XbItemAccessType
+    $type = Get-XbItemAccessType
     if ($null -eq $type) { return [ordered]@{ ok = $true; supported = $false; assembly_sha256 = $hashes; calls = $null } }
     $found = Get-XbItemCalls -Type $type
     $calls = [ordered]@{}

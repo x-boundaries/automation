@@ -246,6 +246,13 @@ class FakeSession:
             raise hourly.SourceReadError("SQL read failed")
         return copy.deepcopy(self.source.adjust_rows)
 
+    def read_purchase_orders(self, sql):
+        self.source.po_reads.append(sql)
+        if self.source.po_error:
+            raise hourly.SourceReadError("SQL read failed")
+        names = {text: name for name, text in hourly.purchase_orders.queries().items()}
+        return copy.deepcopy(self.source.po_rows.get(names[sql], []))
+
     def read_consignment(self, sql, params):
         self.source.consignment_reads.append((sql, list(params)))
         if self.source.consignment_error:
@@ -260,8 +267,11 @@ class FakeSource:
                  changecounts=None, multi_uom=0, lock_timeouts=None, sync_error=False, ledger=None,
                  item_master=None, locations=None, item_uoms=None, sql_now=SQL_NOW, analysis_rows=None,
                  analysis_error=False, purchasing_rows=None, purchasing_error=False, adjust_rows=None,
-                 adjust_error=False, consignment_rows=None, consignment_error=False):
+                 adjust_error=False, consignment_rows=None, consignment_error=False, po_rows=None, po_error=False):
         self.sql_now = sql_now
+        self.po_rows = dict(po_rows or {})
+        self.po_error = po_error
+        self.po_reads = []
         self.consignment_rows = dict(consignment_rows or {})
         self.consignment_error = consignment_error
         self.consignment_reads = []
@@ -394,6 +404,7 @@ class ConfigValidationTests(TempDirTestCase):
         self.assertEqual(settings["daily_close"], {"backfill_start": "2026-08-01", "restate_days": 7})
         self.assertFalse(settings["retention"]["prune_enabled"], "pruning is switched on at the VM step only")
         self.assertTrue(settings["rows"]["exclude_non_stock_items"])
+        self.assertEqual(settings["purchase_orders"], {"enabled": False, "recent_days": 30})
         # #246 L8-A: adjustments off until the VM step; till rows at the e-sales location are outlet
         # sales (S7), never "other".
         analysis_cfg = settings["analysis"]
@@ -2058,7 +2069,7 @@ class LiveCheckSqlTests(unittest.TestCase):
                                ("StockDTL", ("ItemCode", "Location", "DocDate", "DocType", "DocKey", "Qty"))):
             for column in columns:
                 self.assertIn("COL_LENGTH(N'dbo.%s', N'%s')" % (table, column), self.code)
-        step12 = self.text.split("-- 12.", 1)[1].split("SET NOEXEC OFF", 1)[0]
+        step12 = self.text.split("-- 12.", 1)[1].split("-- 13.", 1)[0]
         code = "\n".join(line.split("--", 1)[0] for line in step12.splitlines())
         selects = [s for s in re.findall(r"SELECT(.*?)FROM", code, flags=re.S)]
         self.assertGreaterEqual(len(selects), 4)
@@ -2068,6 +2079,29 @@ class LiveCheckSqlTests(unittest.TestCase):
         defaults = hourly.analysis.DEFAULT_ANALYSIS["consignment"]
         self.assertIn("i.ItemGroup IN (N'%s')" % defaults["groups"][0], code)
         self.assertIn("d.DocDate >= '%s-01'" % defaults["first_month"], code)
+
+    def test_step13_checks_the_purchase_order_columns_and_returns_totals_only(self):
+        # #292 row 20: every column the hourly order reads use; totals with no order, item or vendor.
+        step13 = self.text.split("-- 13.", 1)[1].split("SET NOEXEC OFF", 1)[0]
+        code = "\n".join(line.split("--", 1)[0] for line in step13.splitlines())
+        reads = "".join(hourly.purchase_orders.queries().values())
+        header = ("DocKey", "DocDate", "CreditorCode", "CreditorName", "Cancelled")
+        for table, columns in (("PO", header + ("DocNo",)), ("GR", header), ("PI", ("DocKey", "DocDate", "Cancelled")),
+                               ("PODTL", ("DocKey", "DtlKey", "ItemCode", "Qty", "TransferedQty")),
+                               ("GRDTL", ("DocKey", "DtlKey", "ItemCode", "Qty")),
+                               ("DocTransfer", ("FromDocType", "FromDocKey", "FromDocDtlKey", "ToDocType", "ToDocKey",
+                                                "ToDocDtlKey", "Qty"))):
+            self.assertIn("dbo.%s AS" % table if table != "DocTransfer" else "dbo.DocTransfer AS t", reads)
+            for column in columns:
+                self.assertIn("COL_LENGTH(N'dbo.%s', N'%s')" % (table, column), code)
+        selects = re.findall(r"SELECT(.*?)FROM", code, flags=re.S)
+        self.assertGreaterEqual(len(selects), 4)
+        for select in selects:
+            shown = re.sub(r"COL_LENGTH\([^)]*\)( AS \w+)?", "", select)
+            for word in ("DocNo", "Creditor", "ItemCode", "Price", "Amount"):
+                self.assertNotIn(word, shown)
+        self.assertNotIn("FromDocNo", code)
+        self.assertIn("NOT IN (N'Default Item')", code)
 
     def test_step8_leaves_out_the_placeholder_item(self):
         step8 = self.text.split("-- 8.", 1)[1].split("-- 9.", 1)[0]
@@ -4402,6 +4436,8 @@ class AnalysisRunTests(AnalysisTestCase):
         def legacy(settings, keep=()):
             old = dict(settings, analysis={k: v for k, v in settings["analysis"].items()
                                            if k in keep or k not in ("purchasing", "adjustments", "consignment")})
+            # #292 row 20: main had no purchase_orders block either; it is off in every case here.
+            old.pop("purchase_orders")
             return hashlib.sha256(json.dumps(old, sort_keys=True).encode("utf-8")).hexdigest()
 
         inert = copy.deepcopy(ANALYSIS_ON)
@@ -4884,6 +4920,131 @@ class AnalysisBuildHistoryTests(AnalysisTestCase):
         active = {"analysis_failed"}
         self.assertEqual(hourly.build_alert_payload(dict(status, analysis_history_status="failed"), active, "new", started),
                          hourly.build_alert_payload(without, active, "new", started))
+
+
+class PurchaseOrderFileTests(AnalysisTestCase):
+    """#292 row 20: the hourly purchase order file (purchase_orders.enabled, default off)."""
+
+    DATA, META = "purchase_orders_open.json.gz", "purchase_orders_manifest.json"
+
+    def rows(self, received=2):
+        return {
+            "order_items": [{"PoKey": 101, "PoNo": "PO-FAKE-01", "PoDay": date(2026, 7, 20), "VendorName": "Vendor A",
+                             "Cancelled": 0, "ItemCode": "FAKE-A", "Ordered": Decimal(5), "Received": Decimal(received),
+                             "PoLines": 1}],
+            "receipts": [{"PoKey": 101, "ItemCode": "FAKE-A", "DocKind": "GR", "DocDay": date(2026, 8, 1),
+                          "Units": Decimal(received)}],
+            "unlinked": [{"ItemCode": "FAKE-B", "VendorName": "Vendor A", "GrDay": date(2026, 8, 2), "Units": Decimal(1),
+                          "GrLines": 1}],
+        }
+
+    def po_on(self, **overrides):
+        return self.settings(purchase_orders={"enabled": True}, output={"delivery_root": str(self.delivery)}, **overrides)
+
+    def meta(self, root=None):
+        return json.loads((Path(root or self.delivery) / self.META).read_text(encoding="utf-8"))
+
+    def test_off_reads_nothing_and_every_file_is_byte_for_byte_the_same(self):
+        trees = []
+        for name, extra in (("absent", {}), ("off", {"purchase_orders": {"enabled": False, "recent_days": 9}})):
+            root = Path(self.tmp) / "same"
+            self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+            settings = self.settings(output={"archive_root": str(root / "a"), "delivery_root": str(root / "d")}, **extra)
+            source = self.source(at(2026, 8, 4), po_rows=self.rows())
+            with mock.patch.object(hourly.uuid, "uuid4", return_value=mock.Mock(hex="ab" * 16)):
+                self.go(settings, at(2026, 8, 4), source)
+            self.assertEqual(source.po_reads, [], name)
+            trees.append(tree_bytes(root))
+            status = self.status(root / "d")
+            self.assertFalse([k for k in status if k.startswith("po_")])
+            # The hash is the one the settings had before this block existed.
+            legacy = {k: v for k, v in settings.items() if k != "purchase_orders"}
+            legacy["analysis"] = hourly.analysis.inert_blocks_removed(legacy["analysis"])
+            self.assertEqual(hourly.settings_sha256(settings),
+                             hashlib.sha256(json.dumps(legacy, sort_keys=True).encode("utf-8")).hexdigest())
+            shutil.rmtree(root)
+        self.assertEqual(sorted(trees[0]), sorted(trees[1]))
+        self.assertEqual(trees[0], trees[1])
+        self.assertFalse([n for n in trees[0] if "purchase_orders" in n])
+        self.assertNotEqual(hourly.settings_sha256(self.po_on()),
+                            hourly.settings_sha256(self.settings(output={"delivery_root": str(self.delivery)})))
+
+    def test_on_publishes_the_file_and_its_manifest_every_hour(self):
+        settings = self.po_on()
+        for hour, received in ((9, 2), (10, 4)):
+            source = self.source(at(2026, 8, 4, hour), po_rows=self.rows(received))
+            manifest, _ = self.go(settings, at(2026, 8, 4, hour), source)
+            self.assertEqual(source.po_reads, list(hourly.purchase_orders.queries().values()))
+            self.assertEqual(source.identity_reads, 2, "the order read checks its own connection's identity")
+            status = self.status(self.delivery)
+            self.assertEqual((status["po_status"], status["po_failure_class"]), ("published", None))
+            self.assertEqual(hourly.run_exit_code(status), hourly.EXIT_OK)
+            payload = self.gz(self.delivery, self.DATA)
+            self.assertEqual(payload["lines"], [["101", "FAKE-A", 5, received, 1]])
+            self.assertEqual((payload["as_of_local"], payload["stale_after_minutes"]), (manifest["as_of_local"], 70))
+            for root in (self.archive, self.delivery):
+                data = (root / self.DATA).read_bytes()
+                (entry,) = self.meta(root)["files"]
+                self.assertEqual((entry["name"], entry["sha256"], entry["bytes"]),
+                                 (self.DATA, hashlib.sha256(data).hexdigest(), len(data)))
+            hashes = manifest["source"]["queries_sha256"]
+            self.assertEqual(hashes["purchase_orders_order_items"],
+                             hourly.query_sha256(hourly.purchase_orders.ORDER_ITEMS_QUERY))
+
+    def test_a_failure_never_touches_the_hourly_files_and_is_retried(self):
+        settings = self.po_on()
+        self.go(settings, at(2026, 8, 4, 9), self.source(at(2026, 8, 4, 9), po_rows=self.rows()))
+        before = (self.delivery / self.DATA).read_bytes()
+        real = hourly.publish_verified_set
+
+        def refuse_orders(entries, tag):
+            if any(Path(p).name == self.DATA for p, _ in entries):
+                raise OSError("held")
+            return real(entries, tag)
+
+        cases = (
+            ("po_read_failed", {"po_error": True}, contextlib.nullcontext()),
+            ("po_build_failed", {}, mock.patch.object(hourly.purchase_orders, "build", side_effect=RuntimeError("bug"))),
+            ("po_publish_failed", {}, mock.patch.object(hourly, "publish_verified_set", refuse_orders)),
+        )
+        for i, (failure, kwargs, patch) in enumerate(cases):
+            when = at(2026, 8, 4, 10 + i)
+            with self.subTest(failure), patch:
+                manifest, _ = self.go(settings, when, self.source(when, po_rows=self.rows(5), **kwargs))
+                self.assertEqual(manifest["status"], "success")
+                status = self.status(self.delivery)
+                self.assertEqual((status["status"], status["delivery_status"], status["feed_status"]),
+                                 ("success", hourly.DELIVERY_HANDED, "published"))
+                self.assertEqual(status["as_of_local"], manifest["as_of_local"])
+                self.assertEqual((status["po_status"], status["po_failure_class"]), ("failed", failure))
+                self.assertEqual(hourly.run_exit_code(status), hourly.EXIT_FAILED)
+                self.assertEqual((self.delivery / self.DATA).read_bytes(), before, "the older file stays")
+                meta = self.meta()
+                self.assertEqual((meta["status"], meta["failure_class"], meta["files"]), ("failed", failure, []))
+        self.go(settings, at(2026, 8, 4, 14), self.source(at(2026, 8, 4, 14), po_rows=self.rows(5)))
+        self.assertEqual(self.status(self.delivery)["po_status"], "published")
+        self.assertNotEqual((self.delivery / self.DATA).read_bytes(), before)
+
+    def test_a_failed_hourly_run_skips_the_order_file(self):
+        source = self.source(at(2026, 8, 4), po_rows=self.rows())
+        source.multi_uom = 1
+        manifest, _ = self.go(self.po_on(), at(2026, 8, 4), source)
+        self.assertEqual((manifest["status"], source.po_reads), ("failed", []))
+        self.assertEqual(self.status(self.delivery)["po_status"], "skipped_failed_run")
+
+    def test_settings_are_checked(self):
+        for block, fragment in (({"enabled": "yes"}, "purchase_orders.enabled"), ({"recent_days": 0}, "purchase_orders.recent_days"),
+                                ({"other": 1}, "purchase_orders.other"), (3, "purchase_orders")):
+            with self.subTest(fragment), self.assertRaises(hourly.ConfigError) as ctx:
+                hourly.validate_settings(dict(raw_settings(self.tmp), purchase_orders=block))
+            self.assertIn(fragment, str(ctx.exception))
+
+    def test_the_command_prints_the_order_status(self):
+        path = Path(self.tmp) / "settings.local.json"
+        path.write_text(json.dumps(raw_settings(self.tmp, purchase_orders={"enabled": True})), encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            code = hourly.main(["--config", str(path)], source=FakeSource(po_error=True), environ=ENV, clock=clock_at())
+        self.assertEqual((code, json.loads(out.getvalue())["po_status"]), (hourly.EXIT_FAILED, "failed"))
 
 
 if __name__ == "__main__":

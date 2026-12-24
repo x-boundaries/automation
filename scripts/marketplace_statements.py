@@ -11,12 +11,21 @@ Files it reads:
 - Lazada income report, as downloaded (`;` or `,` CSV, or the Income Overview workbook), or the
   workbook finance joins them into. All have one row per fee.
 
-Files may overlap: the same row in two files counts once. A fee name, amount column, adjustment or
+Each statement also says which days its files cover (`Statement.missing_days`), so that a file that was
+left out can stop a run. Files may overlap: the same row in two files counts once. A fee name, amount column, adjustment or
 Shopee sheet this module does not know stops the read, because an unknown charge must be classified by a person, not guessed.
+
+Run on its own, it compares a raw Lazada export with finance's joined file, line by line:
+
+    python scripts/marketplace_statements.py --raw-lazada income.csv [...] --joined-lazada joined.xlsx
+
+Exit codes: 0 equal, 1 different, 2 stopped. It writes no file and shows no order number.
 """
 
+import argparse
 import csv
 import io
+import sys
 import xml.etree.ElementTree as ET
 import zipfile
 from collections import Counter
@@ -34,6 +43,7 @@ BOOST = "Product 360 Boost"
 RETURN_SHIPPING = "return shipping"
 HANDLING = "return handling fee"
 CORRECTION = "fee correction or claim"
+COMPENSATION = "compensation paid to us"
 OTHER = "other charge"
 
 ITEM_SOLD = "Item Price Credit"
@@ -43,6 +53,8 @@ REBATE_REVERSAL = "Reversal of Seller Virtual Credit-LazCoins Discount Rebate"
 SHOPEE_PRICE = "Product Price"
 SHOPEE_REFUND = "Refund Amount"
 SHOPEE_LATER_REFUND = "Refund after the payout"
+SHOPEE_REFUND_PAID_BACK = "Refund paid to us"
+SHOPEE_LATER_AFFILIATE = "BD Marketing"  # Shopee's balance report calls it an affiliate commission
 
 SHOPEE_COLUMNS = {
     SHOPEE_PRICE: SALE,
@@ -79,8 +91,15 @@ SHOPEE_ADJUSTMENTS = {
     ("Return Refund Adjustment After Order Completed", ""): (SHOPEE_LATER_REFUND, RETURN),
     (ADJUSTMENT_WITH_REASON, "(MP) Deduction (Return Refund)"): (SHOPEE_LATER_REFUND, RETURN),
     (ADJUSTMENT_WITH_REASON, "(MP) Returns Quality Check Handling Fee"): ("Returns Quality Check Handling Fee", HANDLING),
-    ("BD Marketing", ""): ("BD Marketing", OTHER),
+    (SHOPEE_LATER_AFFILIATE, ""): (SHOPEE_LATER_AFFILIATE, AFFILIATE),
 }
+# Money Shopee pays us. The names are from its balance report; whether the Adjustment sheet shows them as the
+# type or as the reason is not known yet, so both are accepted.
+for _name in ("Compensation as Parcel was Lost", "Logistics Related Compensation"):
+    SHOPEE_ADJUSTMENTS[(_name, "")] = SHOPEE_ADJUSTMENTS[(ADJUSTMENT_WITH_REASON, _name)] = (_name, COMPENSATION)
+SHOPEE_ADJUSTMENTS[(ADJUSTMENT_WITH_REASON, "(MP) Refund (Return & Refund)")] = (SHOPEE_REFUND_PAID_BACK, COMPENSATION)
+# Charges and payments that come after the payout, so the plugin cannot have had them on the invoice.
+SHOPEE_LATER_KINDS = {name: kind for name, kind in SHOPEE_ADJUSTMENTS.values() if kind != RETURN}
 
 LAZADA_FEES = {
     ITEM_SOLD: SALE,
@@ -140,6 +159,7 @@ LAZADA_COLUMNS = (
     "Statement Number", "Transaction Date", "Fee Name", "Order Creation Date", "Order Number", "Order Line ID",
     "Seller SKU",
 )
+LAZADA_QUIET_DAYS = 3  # a Lazada report names no period, but the shop has a line on almost every day
 
 _M = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 _R = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
@@ -186,6 +206,17 @@ class Statement:
     orders: dict
     last: date
     lines_without_order: int = 0
+    covered: tuple = ()  # (first day, last day) of every stretch the files cover
+    quiet_days: int = 0  # so many days in a row may be missing without a statement being left out
+
+    def missing_days(self, first, last):
+        """The stretches of days from first to last that no file covers."""
+        gaps, reached, day = [], first - timedelta(days=1), timedelta(days=1)
+        for start, end in (*sorted(self.covered), (last + day, last + day)):
+            if (min(start, last + day) - reached).days - 1 > self.quiet_days:
+                gaps.append((reached + day, min(start, last + day) - day))
+            reached = max(reached, end)
+        return gaps
 
 
 def ex_gst(cents, gst_percent):
@@ -288,17 +319,46 @@ class _Workbook:
         return self._shared[int(value.text)] if cell.get("t") == "s" else value.text
 
 
-def _workbook_rows(path, pick):
+def _workbook_rows(path, pick, name=None):
     """Rows of the sheet `pick(workbook)` names. Any structural fault is one clear error."""
+    name = name or Path(path).name
     try:
         with zipfile.ZipFile(path) as archive:
             book = _Workbook(archive)
             sheet = pick(book)
             if sheet is None:
-                raise StatementError(f"{Path(path).name}: no statement sheet found")
+                raise StatementError(f"{name}: no statement sheet found")
             yield from book.rows(sheet)
     except (zipfile.BadZipFile, OSError, KeyError, IndexError, ValueError, ET.ParseError):
-        raise StatementError(f"{Path(path).name}: not a readable workbook") from None
+        raise StatementError(f"{name}: not a readable workbook") from None
+
+
+def export_day(path, name):
+    """The day a SiteGiant workbook was exported. It is written inside the workbook, so a copy or a download keeps it."""
+    try:
+        with zipfile.ZipFile(path) as archive:
+            made = ET.fromstring(archive.read("docProps/core.xml")).findtext("{http://purl.org/dc/terms/}created")
+    except (KeyError, ET.ParseError):
+        made = None
+    except (zipfile.BadZipFile, OSError):
+        raise StatementError(f"{name}: not a readable workbook") from None
+    if not made:
+        raise StatementError(f"{name}: the workbook does not say when it was exported; export it from SiteGiant again")
+    return to_day(made, f"{name}, day of the export")
+
+
+def export_tables(path):
+    """Yield (file name, workbook, rows) for a workbook with one sheet, or for each such workbook inside a zip file."""
+    only_sheet = lambda book: next(iter(book.sheets)) if len(book.sheets) == 1 else None  # noqa: E731
+    name = Path(path).name
+    try:
+        with zipfile.ZipFile(path) as archive:
+            files = archive.namelist()
+            inside = [] if "xl/workbook.xml" in files else [(f"{name}, {n}", io.BytesIO(archive.read(n))) for n in files]
+    except (zipfile.BadZipFile, OSError):
+        raise StatementError(f"{name}: not a readable workbook or zip file") from None
+    for label, source in inside or [(name, path)]:
+        yield label, source, _workbook_rows(source, only_sheet, label)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -308,7 +368,7 @@ def _workbook_rows(path, pick):
 def read_shopee(paths):
     """Read one or more Shopee income workbooks into a Statement."""
     payouts = {}  # (order, refund id, payout day) -> (created, amounts by name)
-    adjustments = Counter()
+    adjustments, covered = Counter(), []
     for path in paths:
         name = Path(path).name
         header = None
@@ -334,7 +394,9 @@ def read_shopee(paths):
                 raise StatementError(f"{where}: this order has two different payouts for the same day")
         if header is None:
             raise StatementError(f"{name}: the Income sheet is empty")
-        adjustments |= _shopee_adjustments(path)
+        found, period = _shopee_adjustments(path)
+        adjustments |= found
+        covered.append(period)
     orders = {}
     for (number, _, paid), (created, amounts) in sorted(payouts.items()):
         order = orders.setdefault(number, Order("Shopee", number, created))
@@ -345,7 +407,7 @@ def read_shopee(paths):
         if number not in orders:
             orders[number] = Order("Shopee", number, _shopee_day(number))
         orders[number].lines.extend([Amount(day, name, kind, cents)] * count)
-    return _statement("Shopee", orders)
+    return _statement("Shopee", orders, covered)
 
 
 def _shopee_sheet(wanted):
@@ -361,11 +423,13 @@ def _shopee_sheet(wanted):
 
 
 def _shopee_adjustments(path):
-    """Count each row of the Adjustment sheet: (day, name, kind, cents, order number) -> how often."""
+    """Read the Adjustment sheet: ({(day, name, kind, cents, order number): how often}, (From day, To day))."""
     name = Path(path).name
-    header, total, found = None, None, Counter()
+    header, total, found, period = None, None, Counter(), None
     for n, cells in enumerate(_workbook_rows(path, _shopee_sheet("Adjustment")), 1):
         if header is None:
+            if cells.get(0, "").strip() == "From" and cells.get(2, "").strip() == "to":
+                period = tuple(to_day(cells.get(i, ""), f"{name}, Adjustment row {n}") for i in (1, 3))
             columns = {text.strip(): i for i, text in cells.items()}
             header = columns if all(c in columns for c in ADJUSTMENT_COLUMNS) else None
             continue
@@ -378,10 +442,15 @@ def _shopee_adjustments(path):
             if what is None or not order:
                 shown = reason.replace(order, "..") if order else reason
                 raise StatementError(f"{where}: unknown adjustment {kind!r}, {shown!r}; classify it before the next run")
-            found[(to_day(day, where), *what, to_cents(amount, where), _identifier(order))] += 1
+            cents = to_cents(amount, where)
+            if what[1] == COMPENSATION and cents <= 0:
+                raise StatementError(f"{where}: {what[0]!r} is not a plus amount; it may be a refund, so find out what Shopee did")
+            found[(to_day(day, where), *what, cents, _identifier(order))] += 1
     if header is None or total != sum(key[3] * count for key, count in found.items()):
         raise StatementError(f"{name}: the Adjustment sheet does not add up to its own total")
-    return found
+    if period is None or period[0] > period[1]:
+        raise StatementError(f"{name}: the Adjustment sheet does not state its From and To dates")
+    return found, period
 
 
 def _shopee_day(number):
@@ -412,6 +481,20 @@ def _shopee_header(cells, name):
 
 def read_lazada(paths):
     """Read one or more Lazada income reports into a Statement."""
+    seen = _lazada_lines(paths)
+    orders, without_order = {}, 0
+    for (_, day, fee, cents, number, line_id, sku, created), count in sorted(seen.items(), key=str):
+        if not number:
+            without_order += count
+            continue
+        order = orders.setdefault(number, Order("Lazada", number, created))
+        order.created = min(order.created, created)
+        order.lines.extend([Amount(day, fee, LAZADA_FEES[fee], cents, line_id, sku)] * count)
+    return _statement("Lazada", orders, {(key[1], key[1]) for key in seen}, LAZADA_QUIET_DAYS, without_order)
+
+
+def _lazada_lines(paths):
+    """Count each line of the reports; the fields of a line are LAZADA_LINE_FIELDS."""
     seen = Counter()
     for path in paths:
         name = Path(path).name
@@ -428,15 +511,7 @@ def read_lazada(paths):
             raise StatementError(f"{name}: the file is empty")
         # The same charge can appear twice for real, so keep the most any one file shows.
         seen |= in_file
-    orders, without_order = {}, 0
-    for (_, day, fee, cents, number, line_id, sku, created), count in sorted(seen.items(), key=str):
-        if not number:
-            without_order += count
-            continue
-        order = orders.setdefault(number, Order("Lazada", number, created))
-        order.created = min(order.created, created)
-        order.lines.extend([Amount(day, fee, LAZADA_FEES[fee], cents, line_id, sku)] * count)
-    return _statement("Lazada", orders, without_order)
+    return seen
 
 
 def _lazada_rows(path):
@@ -482,9 +557,71 @@ def _lazada_key(cells, header, where):
     )
 
 
-def _statement(platform, orders, without_order=0):
+def _statement(platform, orders, covered, quiet_days=0, without_order=0):
     if not orders:
         raise StatementError(f"{platform}: the statement files hold no orders")
     for order in orders.values():
         order.lines.sort()
-    return Statement(platform, orders, max(o.last for o in orders.values()), without_order)
+    return Statement(platform, orders, max(o.last for o in orders.values()), without_order, tuple(covered), quiet_days)
+
+
+# ---------------------------------------------------------------------------------------------
+# The raw Lazada export against finance's joined file
+
+
+LAZADA_LINE_FIELDS = (
+    "Statement Number", "Transaction Date", "Fee Name", "Amount", "Order Number", "Order Line ID", "Seller SKU",
+    "Order Creation Date",
+)
+SAME_MONEY = (1, 2, 3, 4)  # day, fee, amount and order
+
+
+def compare_lazada(raw_paths, joined_paths):
+    """Compare both sources on the days of the raw export. Returns (is equal, text lines without order numbers)."""
+    raw, joined = _lazada_lines(raw_paths), _lazada_lines(joined_paths)
+    if not raw:
+        raise StatementError("the raw Lazada export holds no lines")
+    first, last = min(key[1] for key in raw), max(key[1] for key in raw)
+    joined = Counter({key: n for key, n in joined.items() if first <= key[1] <= last})
+    only_raw, only_joined = raw - joined, joined - raw
+    text = [f"Lazada lines from {first} to {last}: {raw.total()} in the raw export, {joined.total()} in the joined file"]
+    if not only_raw and not only_joined:
+        return True, [*text, "The two sources are equal"]
+    for lines, where in ((only_raw, "the raw export"), (only_joined, "the joined file")):
+        cents = sum(key[3] * n for key, n in lines.items())
+        text.append(f"{lines.total()} line{'' if lines.total() == 1 else 's'} only in {where}, {Decimal(cents) / 100:.2f} in total")
+        text.extend(f"  {fee}: {n}" for fee, n in sorted(_count(lines, lambda key: key[2]).items()))
+    # The same charge with another line number or date would count twice when both files are given to the match.
+    money = lambda key: tuple(key[i] for i in SAME_MONEY)  # noqa: E731
+    others = {money(key): key for key in only_joined}
+    differ = Counter()
+    for key, n in only_raw.items():
+        if money(key) in others:
+            differ[", ".join(f for f, a, b in zip(LAZADA_LINE_FIELDS, key, others[money(key)]) if a != b)] += n
+    text.extend(f"{n} of them has the same day, fee, amount and order, but another {fields}" for fields, n in sorted(differ.items()))
+    return False, text
+
+
+def _count(lines, what):
+    counts = Counter()
+    for key, n in lines.items():
+        counts[what(key)] += n
+    return counts
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Compare a raw Lazada export with finance's joined file (offline, read only).")
+    parser.add_argument("--raw-lazada", nargs="+", required=True, help="Lazada income reports as downloaded")
+    parser.add_argument("--joined-lazada", nargs="+", required=True, help="finance's joined workbook for the same days")
+    args = parser.parse_args(argv)
+    try:
+        equal, text = compare_lazada(args.raw_lazada, args.joined_lazada)
+    except StatementError as error:
+        print(f"Stopped: {error}", file=sys.stderr)
+        return 2
+    print("\n".join(text))
+    return 0 if equal else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

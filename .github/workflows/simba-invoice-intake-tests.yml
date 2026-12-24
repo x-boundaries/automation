@@ -9,6 +9,8 @@ on:
       - "n8n-workflows/simba_invoice_intake.workflow.json"
       - "n8n-workflows/simba_invoice_intake_error_alert.workflow.json"
       - "tests/test_simba_invoice_intake_workflow.py"
+      - "tests/test_intake_year_folders.py"
+      - "tests/n8n_code_runtime.py"
       - "docs/simba_invoice_intake.md"
       - "n8n-workflows/scripts/validate-n8n-workflows.cjs"
       - "n8n-workflow-policy.json"
@@ -45,7 +47,7 @@ jobs:
         run: node n8n-workflows/scripts/validate-n8n-workflows.cjs
       - name: Run SIMBA intake offline contracts (Node executes the committed Code nodes)
         shell: bash
-        run: python -m unittest tests.test_simba_invoice_intake_workflow -v
+        run: python -m unittest tests.test_simba_invoice_intake_workflow tests.test_intake_year_folders -v
       - name: Whitespace check
         shell: bash
         run: git diff --check "$(git merge-base HEAD origin/main)" HEAD

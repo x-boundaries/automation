@@ -39,6 +39,7 @@ SETTING_PLACEHOLDERS = {
     "accounts_inbox": "REPLACE_WITH_ACCOUNTS_INBOX_EMAIL",
     "sales_lead": "REPLACE_WITH_SALES_LEAD_EMAIL",
     "owner": "REPLACE_WITH_OWNER_EMAIL",
+    "buying_lead": "REPLACE_WITH_BUYING_LEAD_EMAIL",
 }
 INPUT_FIELDS = [("kind", "string"), ("ref", "string"), ("short", "string"), ("lines", "array"), ("report", "object")]
 LOG_COLUMNS = ["system", "key", "severity", "outcome", "code", "folded_count", "sent_at"]
@@ -74,22 +75,27 @@ EXPECTED_EDGES = {
     ("Log Send Failed", 0, "Return Send Failed"),
     ("Log Not Sent", 0, "Return Not Sent"),
 }
-# kind -> (subject label, to roles, cc roles, subject tag, Reply-To role, footer line in real mode)
-ACCOUNTS = ("XB accounts", "ACCOUNTS_INBOX", "Replies go to the accounts inbox.")
-SALES = ("XB sales", "OWNER", "Replies go to the owner.")
+# kind -> (name in the subject's bracket, subject words for short "2026-12-07", to roles, cc roles, Reply-To role,
+# footer line in real mode)
+ACCOUNTS = ("ACCOUNTS_INBOX", "Replies go to the accounts inbox.")
+SALES = ("OWNER", "Replies go to the owner.")
 KINDS = {
-    "AR_OVERDUE_WEEKLY": ("Overdue customers", ["DIRECTOR"], ["ACCOUNTS_LEAD"]) + ACCOUNTS,
-    "AP_DUE": ("Supplier payment due", ["DIRECTOR"], ["ACCOUNTS_LEAD"]) + ACCOUNTS,
-    "CONSIGN_MATCH": ("Invoice check", ["ACCOUNTS_INBOX"], []) + ACCOUNTS,
-    "CONSIGN_REVIEW": ("Invoice check - please review", ["ACCOUNTS_INBOX"], ["DIRECTOR"]) + ACCOUNTS,
+    "AR_OVERDUE_WEEKLY": ("Accounts", "Overdue Customers, Week of 7 Dec 2026", ["DIRECTOR"], ["ACCOUNTS_LEAD"]) + ACCOUNTS,
+    "AP_DUE": ("Accounts", "Supplier Payments Due, 7 Dec 2026", ["DIRECTOR"], ["ACCOUNTS_LEAD"]) + ACCOUNTS,
+    "CONSIGN_MATCH": ("Consignment Check", "2026-12-07", ["ACCOUNTS_INBOX"], []) + ACCOUNTS,
+    "CONSIGN_REVIEW": ("Consignment Check", "2026-12-07", ["ACCOUNTS_INBOX"], ["DIRECTOR"]) + ACCOUNTS,
     # The weekly sales reports (#246 SW2): to the director and the sales lead, cc and replies to the owner.
-    "SALES_WEEKLY_SHOPIFY": ("Weekly sales", ["DIRECTOR", "SALES_LEAD"], ["OWNER"]) + SALES,
-    "SALES_WEEKLY_MG": ("Weekly sales", ["DIRECTOR", "SALES_LEAD"], ["OWNER"]) + SALES,
-    "SALES_WEEKLY_JBM": ("Weekly sales", ["DIRECTOR", "SALES_LEAD"], ["OWNER"]) + SALES,
-    "SALES_WEEKLY_MARKETPLACE": ("Weekly sales", ["DIRECTOR", "SALES_LEAD"], ["OWNER"]) + SALES,
-    "SALES_WEEKLY_ALL": ("Weekly sales", ["DIRECTOR", "SALES_LEAD"], ["OWNER"]) + SALES,
+    "SALES_WEEKLY_SHOPIFY": ("Weekly Sales", "2026-12-07", ["DIRECTOR", "SALES_LEAD"], ["OWNER"]) + SALES,
+    "SALES_WEEKLY_MG": ("Weekly Sales", "2026-12-07", ["DIRECTOR", "SALES_LEAD"], ["OWNER"]) + SALES,
+    "SALES_WEEKLY_JBM": ("Weekly Sales", "2026-12-07", ["DIRECTOR", "SALES_LEAD"], ["OWNER"]) + SALES,
+    "SALES_WEEKLY_MARKETPLACE": ("Weekly Sales", "2026-12-07", ["DIRECTOR", "SALES_LEAD"], ["OWNER"]) + SALES,
+    "SALES_WEEKLY_ALL": ("Weekly Sales", "2026-12-07", ["DIRECTOR", "SALES_LEAD"], ["OWNER"]) + SALES,
     # The monthly All channels report (#292), same roles.
-    "SALES_MONTHLY_ALL": ("Monthly sales", ["DIRECTOR", "SALES_LEAD"], ["OWNER"]) + SALES,
+    "SALES_MONTHLY_ALL": ("Monthly Sales", "2026-12-07", ["DIRECTOR", "SALES_LEAD"], ["OWNER"]) + SALES,
+    # The monthly stock issue email (#197, #292): the owner only.
+    "STOCK_ISSUES_MONTHLY": ("Monthly Stock Issues", "2026-12-07", ["OWNER"], []) + SALES,
+    # The weekly restock email (#292): the buying lead only, replies to the owner.
+    "RESTOCK_WEEKLY": ("Weekly Restock", "2026-12-07", ["BUYING_LEAD"], []) + SALES,
 }
 SALES_KINDS = [k for k in KINDS if k.startswith("SALES_")]
 ACCOUNT_KINDS = [k for k in KINDS if k not in SALES_KINDS]
@@ -100,6 +106,7 @@ ROLE_ADDRESS = {
     "ACCOUNTS_INBOX": "accounts@example.com",
     "SALES_LEAD": "sales-lead@example.com",
     "OWNER": "owner@example.com",
+    "BUYING_LEAD": "buying-lead@example.com",
 }
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 AMOUNT = "S$12,345.67"
@@ -173,6 +180,7 @@ def settings(test_mode=True, **overrides):
         "accounts_inbox": ROLE_ADDRESS["ACCOUNTS_INBOX"],
         "sales_lead": ROLE_ADDRESS["SALES_LEAD"],
         "owner": ROLE_ADDRESS["OWNER"],
+        "buying_lead": ROLE_ADDRESS["BUYING_LEAD"],
     }
     value.update(overrides)
     return value
@@ -472,7 +480,7 @@ class AccountsNoticeEmailShapeTests(unittest.TestCase):
         runbook = RUNBOOK.read_text(encoding="utf-8")
         for text in list(KINDS) + list(SETTING_PLACEHOLDERS.values()) + [
                 TABLE_PLACEHOLDER, "NOTICE_DUPLICATE", "NOTICE_FLOOD", "NOTICE_SETTINGS", "NOTICE_LOG_READ_FAILED",
-                "NOTICE_INTERNAL", "Rollback", "test_mode", "live_kinds", "[XB sales TEST]",
+                "NOTICE_INTERNAL", "Rollback", "test_mode", "live_kinds", "[ Accounts Test ]",
                 "Sales Reports - Send", "INTAKE_TRIAL", "Intake trial copy", "trial:<source>-"]:
             self.assertIn(text, runbook)
         doc = TABLE_DOC.read_text(encoding="utf-8")
@@ -549,7 +557,7 @@ class AccountsNoticeEmailCodeTests(unittest.TestCase):
         msg, code = self.render(validated)
         self.assertEqual(code, "")
         self.assertEqual((msg["To"], msg["Cc"], msg["Reply-To"]), (TEST_INBOX, None, TEST_INBOX))
-        self.assertEqual(msg["Subject"], "[XB accounts TEST] Overdue customers 2026-12-07")
+        self.assertEqual(msg["Subject"], "[ Accounts Test ] Overdue Customers, Week of 7 Dec 2026")
         self.assertEqual(msg["Date"].datetime.isoformat(), "2026-12-07T01:30:00+00:00")
         text, html = list(msg.iter_parts())
         self.assertEqual((text.get_content_type(), html.get_content_type()), ("text/plain", "text/html"))
@@ -571,7 +579,7 @@ class AccountsNoticeEmailCodeTests(unittest.TestCase):
         self.assertEqual((msg["To"], msg["Cc"], msg["Reply-To"]),
                          (ROLE_ADDRESS["DIRECTOR"], ROLE_ADDRESS["ACCOUNTS_LEAD"], ROLE_ADDRESS["ACCOUNTS_INBOX"]))
         self.assertIsNone(msg["Bcc"])
-        self.assertEqual(msg["Subject"], "[XB accounts] Overdue customers 2026-12-07")
+        self.assertEqual(msg["Subject"], "[ Accounts ] Overdue Customers, Week of 7 Dec 2026")
         text, html = (text_of(p) for p in msg.iter_parts())
         self.assertTrue(text.startswith("WEEKLY AR/AP SUMMARY\nWeek of Mon 7 Dec 2026\n\nCustomers owe " + AMOUNT), text)
         self.assertTrue(text.endswith("--\nAR_OVERDUE_WEEKLY | week:2026-12-07 | Replies go to the accounts inbox."), text)
@@ -646,7 +654,7 @@ class AccountsNoticeEmailCodeTests(unittest.TestCase):
         self.assertEqual(code, "")
         self.assertEqual((msg["To"], msg["Cc"], msg["Reply-To"]),
                          (ROLE_ADDRESS["DIRECTOR"], ROLE_ADDRESS["ACCOUNTS_LEAD"], ROLE_ADDRESS["ACCOUNTS_INBOX"]))
-        self.assertEqual(msg["Subject"], "[XB accounts] Overdue customers 2026-12-07", "the subject is the kind's")
+        self.assertEqual(msg["Subject"], "[ Accounts ] Overdue Customers, Week of 7 Dec 2026", "the subject is the kind's")
         text, html = (text_of(p) for p in msg.iter_parts())
         self.assertEqual(text, "\n".join([
             "3 INVOICES TO APPROVE", "TO DO | Fri 11 Dec 2026", "", "3 supplier invoices wait for approval.", "",
@@ -669,7 +677,7 @@ class AccountsNoticeEmailCodeTests(unittest.TestCase):
         msg, code = self.render(validated)
         self.assertEqual(code, "")
         self.assertEqual((msg["To"], msg["Cc"], msg["Reply-To"]), (TEST_INBOX, None, TEST_INBOX))
-        self.assertEqual(msg["Subject"], "[XB accounts TEST] Supplier payment due 2026-12-07")
+        self.assertEqual(msg["Subject"], "[ Accounts Test ] Supplier Payments Due, 7 Dec 2026")
         text, html = (text_of(p) for p in msg.iter_parts())
         self.assertTrue(text.startswith("TEST: would go to DIRECTOR, cc ACCOUNTS_LEAD\n\n3 INVOICES TO APPROVE\nWARN | "),
                         text)
@@ -699,7 +707,7 @@ class AccountsNoticeEmailCodeTests(unittest.TestCase):
                        .replace("'", "&#39;"))
             self.assertIn(escaped, html, value)
             self.assertTrue(value in text or value.upper() in text, value)
-        self.assertEqual(msg["Subject"], "[XB accounts TEST] Overdue customers 2026-12-07", "never from the report")
+        self.assertEqual(msg["Subject"], "[ Accounts Test ] Overdue Customers, Week of 7 Dec 2026", "never from the report")
 
     def test_a_table_first_report_that_cannot_render_sends_the_lines_text_alone(self):
         (validated,) = self.validate(request())
@@ -714,13 +722,13 @@ class AccountsNoticeEmailCodeTests(unittest.TestCase):
     def test_test_mode_sends_every_kind_only_to_the_test_recipient(self):
         bodies = [request(kind=kind) for kind in KINDS]
         for body, out in zip(bodies, self.validate(*bodies)):
-            label, to_roles, cc_roles, tag, _, _ = KINDS[body["kind"]]
+            name, words, to_roles, cc_roles, _, _ = KINDS[body["kind"]]
             with self.subTest(kind=body["kind"]):
                 self.assertIs(out["valid"], True)
                 self.assertEqual(out["system"], "ACCOUNTS-TEST")
                 self.assertEqual(out["key"], body["kind"] + ":week:2026-12-07")
                 self.assertEqual((out["to"], out["cc"], out["reply_to"]), (TEST_INBOX, "", TEST_INBOX))
-                self.assertEqual(out["mail"]["subject"], "[%s TEST] %s 2026-12-07" % (tag, label))
+                self.assertEqual(out["mail"]["subject"], "[ %s Test ] %s" % (name, words))
                 text = out["mail"]["text"]
                 first = text.split("\n")[0]
                 self.assertEqual(first, "TEST: would go to " + ", ".join(to_roles)
@@ -729,19 +737,18 @@ class AccountsNoticeEmailCodeTests(unittest.TestCase):
                 self.assertIn("\n".join(body["lines"]), text)
                 self.assertTrue(text.endswith("\n--\n%s | week:2026-12-07 | Test mode: sent to the operations inbox only."
                                               % body["kind"]), text)
-                self.assertNotIn("TEST", out["mail"]["subject"].replace("[%s TEST]" % tag, ""))
 
     def test_real_mode_sends_each_kind_to_its_fixed_roles(self):
         bodies = [request(kind=kind) for kind in KINDS]
         for body, out in zip(bodies, self.validate(*bodies, config=settings(test_mode=False))):
-            label, to_roles, cc_roles, tag, reply_role, replies = KINDS[body["kind"]]
+            name, words, to_roles, cc_roles, reply_role, replies = KINDS[body["kind"]]
             with self.subTest(kind=body["kind"]):
                 self.assertIs(out["valid"], True)
                 self.assertEqual(out["system"], "ACCOUNTS")
                 self.assertEqual(out["to"], ", ".join(ROLE_ADDRESS[r] for r in to_roles))
                 self.assertEqual(out["cc"], ", ".join(ROLE_ADDRESS[r] for r in cc_roles))
                 self.assertEqual(out["reply_to"], ROLE_ADDRESS[reply_role])
-                self.assertEqual(out["mail"]["subject"], "[%s] %s 2026-12-07" % (tag, label))
+                self.assertEqual(out["mail"]["subject"], "[ %s ] %s" % (name, words))
                 text = out["mail"]["text"]
                 self.assertTrue(text.startswith(body["lines"][0]), text)
                 self.assertNotIn("TEST", text)
@@ -756,17 +763,17 @@ class AccountsNoticeEmailCodeTests(unittest.TestCase):
         for config, live in ((sales_live, SALES_KINDS), (accounts_live, ACCOUNT_KINDS), (nothing_live, [])):
             bodies = [request(kind=kind) for kind in KINDS]
             for body, out in zip(bodies, self.validate(*bodies, config=config)):
-                tag = KINDS[body["kind"]][3]
+                name = KINDS[body["kind"]][0]
                 with self.subTest(live=config["live_kinds"][:20], kind=body["kind"]):
                     self.assertIs(out["valid"], True)
                     if body["kind"] in live:
                         self.assertEqual(out["system"], "ACCOUNTS")
                         self.assertNotEqual(out["to"], TEST_INBOX)
-                        self.assertTrue(out["mail"]["subject"].startswith("[%s] " % tag))
+                        self.assertTrue(out["mail"]["subject"].startswith("[ %s ] " % name))
                     else:
                         self.assertEqual((out["system"], out["to"], out["cc"], out["reply_to"]),
                                          ("ACCOUNTS-TEST", TEST_INBOX, "", TEST_INBOX))
-                        self.assertTrue(out["mail"]["subject"].startswith("[%s TEST] " % tag))
+                        self.assertTrue(out["mail"]["subject"].startswith("[ %s Test ] " % name))
                         self.assertTrue(out["mail"]["text"].startswith("TEST: would go to "))
         # test_mode true still forces every kind to test, listed or not.
         bodies = [request(kind=kind) for kind in KINDS]
@@ -788,7 +795,7 @@ class AccountsNoticeEmailCodeTests(unittest.TestCase):
                          (ROLE_ADDRESS["DIRECTOR"] + ", " + ROLE_ADDRESS["SALES_LEAD"], ROLE_ADDRESS["OWNER"],
                           ROLE_ADDRESS["OWNER"]))
         self.assertIsNone(msg["Bcc"])
-        self.assertEqual(msg["Subject"], "[XB sales] Weekly sales All channels: week to Sun 6 Dec 2026")
+        self.assertEqual(msg["Subject"], "[ Weekly Sales ] All Channels: Week to Sun 6 Dec 2026")
         text, html = (text_of(p) for p in msg.iter_parts())
         self.assertTrue(text.endswith("--\nSALES_WEEKLY_ALL | week:2026-12-06 | Replies go to the owner."), text)
         self.assertIn("X-BOUNDARIES - SALES</div>", html)
@@ -796,7 +803,7 @@ class AccountsNoticeEmailCodeTests(unittest.TestCase):
         (test,) = self.validate(body, config=settings(test_mode=False, live_kinds="SALES_WEEKLY_MG"))
         msg, _ = self.render(test)
         self.assertEqual((msg["To"], msg["Cc"], msg["Reply-To"]), (TEST_INBOX, None, TEST_INBOX))
-        self.assertEqual(msg["Subject"], "[XB sales TEST] Weekly sales All channels: week to Sun 6 Dec 2026")
+        self.assertEqual(msg["Subject"], "[ Weekly Sales Test ] All Channels: Week to Sun 6 Dec 2026")
         text, html = (text_of(p) for p in msg.iter_parts())
         self.assertTrue(text.startswith("TEST: would go to DIRECTOR, SALES_LEAD, cc OWNER\n"), text)
         self.assertIn(">TEST: would go to DIRECTOR, SALES_LEAD, cc OWNER</td>", html)
@@ -894,6 +901,19 @@ class AccountsNoticeEmailCodeTests(unittest.TestCase):
             test_mode=False, accounts_lead=SETTING_PLACEHOLDERS["accounts_lead"],
             accounts_inbox=SETTING_PLACEHOLDERS["accounts_inbox"]))
         self.assertIs(sales["valid"], True)
+        # The restock kind needs BUYING_LEAD and OWNER (Reply-To). An older live copy without the new setting refuses
+        # every kind, so the setting and the code go live in one update.
+        for role in ("buying_lead", "owner"):
+            (out,) = self.validate(request(kind="RESTOCK_WEEKLY"),
+                                   config=settings(test_mode=False, **{role: SETTING_PLACEHOLDERS[role]}))
+            self.assertEqual(out, {"valid": False, "reason": "NOTICE_SETTINGS"}, role)
+        (other,) = self.validate(request(), config=settings(
+            test_mode=False, buying_lead=SETTING_PLACEHOLDERS["buying_lead"]))
+        self.assertIs(other["valid"], True, "a placeholder buying lead holds back no other kind")
+        older = settings()
+        del older["buying_lead"]
+        (out,) = self.validate(request(), config=older)
+        self.assertEqual(out, {"valid": False, "reason": "NOTICE_SETTINGS"})
         # The committed settings themselves: test mode with the placeholder recipient is refused, not sent.
         committed = {"test_mode": True, "live_kinds": "", **SETTING_PLACEHOLDERS}
         (out,) = self.validate(request(), config=committed)
@@ -909,7 +929,7 @@ class AccountsNoticeEmailCodeTests(unittest.TestCase):
                 self.assertIs(out["valid"], True, out)
                 self.assertEqual((out["to"], out["cc"], out["reply_to"], out["system"]),
                                  (TEST_INBOX, "", TEST_INBOX, "ACCOUNTS-TEST"))
-                self.assertEqual(out["mail"]["subject"], "[XB accounts TEST] Intake trial copy TC FILED NOV 2026")
+                self.assertEqual(out["mail"]["subject"], "[ Town Council Notices Test ] Filed, Nov 2026")
                 text = out["mail"]["text"]
                 self.assertTrue(text.startswith("TEST: intake trial copy, always sent to the operations inbox only\n"))
                 self.assertIn("\n".join(body["lines"]), text)

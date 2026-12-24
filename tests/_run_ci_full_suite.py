@@ -60,12 +60,26 @@ MEMBER_GATEWAY_TARGETED_JOBS = {
         "test_member_sync_bridge_ps",
         "test_member_type_move_ps",
         "test_member_benefits_ps",
+        "test_member_email_fill_ps",
         "test_member_removals_ps",
         "test_member_tags_ps",
         "test_xt_till_status_ps",
         "test_xt_till_moves_ps",
+        # Not member-gateway tests: these start PowerShell too, and run here only to keep every
+        # Windows leg about equally long (#211 row 17).
+        "test_autocount_ap_poster_installer_ps",
+        "test_autocount_item_probe_bridge_ps",
+        "test_member_create_uat_runner_ps",
+        "test_task_run_status_ps",
+        "test_write_proof_installer_ps",
+        "test_xb_pinned_clone_ps",
     ),
-    "powershell-worker-tooling": ("test_member_gateway_worker_deployment",),
+    "powershell-worker-tooling": (
+        "test_member_gateway_worker_deployment",
+        # Here only to keep every Windows leg about equally long (#211 row 17).
+        "test_ac2_member_expiry_capability_probe",
+        "test_mirror_main_to_drive",
+    ),
     "bounded-import-security": (
         "test_member_gateway_bounded_import_security",
         "test_member_welcome_email_bounded_import_security",
@@ -83,28 +97,33 @@ _BOUNDED_FORMS = "test_member_gateway_bounded_import_security.MemberGatewayBound
 MEMBER_GATEWAY_TARGETED_SHARDS = {
     "powershell-static": (
         (
+            "test_member_create_uat_runner_ps",
+            "test_xb_pinned_clone_ps",
             "test_directlocal_bridge_ps",
             "test_member_directlocal_realcore",
             "test_directlocal_code_custody_ps",
             "test_member_sync_bridge_ps",
             "test_member_benefits_ps",
+            "test_member_email_fill_ps",
             "test_member_removals_ps",
         ),
     ),
-    # The slowest test (about 3-3.5 min) and five mid-size ones; the other leg (rest) holds the
-    # second-slowest test (NativeAstResultConsistencyTests, about 2-3 min), the hosted
-    # task-boundary class (about 2 min of class setup) and everything else.
+    # The expiry probe (about 4 min), the Drive mirror and four mid-size deployment tests; the
+    # other leg (rest) holds the two slowest deployment tests (the identity matrix, about 3 min,
+    # and NativeAstResultConsistencyTests, about 2.3 min) and everything else.
     "powershell-worker-tooling": (
-        tuple(
-            "test_member_gateway_worker_deployment.MemberGatewayWorkerDeploymentTests." + name
-            for name in (
-                "test_g2_identity_operator_context_matrix",
-                "test_g2_indirect_mutation_matrix",
-                "test_autocount_probe_binds_member_command_to_invoicing",
-                "test_g2_collection_and_method_matrix",
-                "test_g3_native_relationship_context_matrix_and_regressions",
-                "test_g2_positive_controls",
-            )
+        (
+            "test_ac2_member_expiry_capability_probe",
+            "test_mirror_main_to_drive",
+            *(
+                "test_member_gateway_worker_deployment.MemberGatewayWorkerDeploymentTests." + name
+                for name in (
+                    "test_g2_indirect_mutation_matrix",
+                    "test_autocount_probe_binds_member_command_to_invoicing",
+                    "test_g2_collection_and_method_matrix",
+                    "test_g3_native_relationship_context_matrix_and_regressions",
+                )
+            ),
         ),
     ),
     # The 20 slowest forms-importer tests; rest is the other forms-importer tests plus the
@@ -140,17 +159,15 @@ MEMBER_GATEWAY_TARGETED_SHARDS = {
 # Legs of the windows-full-suite workflow's full-offline-regression matrix (CI speed-up, owner
 # 18 Dec): the suite left after the targeted modules, legs 1-4 named, leg 5 (rest) taking every
 # other test, so a new module always runs. Split by hosted Windows per-module seconds (each leg's
-# log ends with them), about 34 min in all: the averages of eight runs on 22-23 Dec put about
-# 6.6-6.9 min in each leg (#211 rows 6, 12 and 14). The whole modules whose times swing most from run
-# to run (the expiry probe, stock balance, create-UAT approval and member sync) are in four
-# different legs, so one slow runner does not slow them all at once. The AP poster bridge module
-# (each test starts Windows PowerShell 5.1; about 7.3 min in all) is split by test across legs 1
-# and 3.
+# log ends with them): the averages of eight main runs on 23 Dec put about 6.2-6.6 min in legs
+# 1-4 and about 5 min in rest, which has room because every new module lands there (#211 row 17).
+# The modules whose times swing most from run to run are apart (member tags in leg 2, member sync
+# in leg 4), so one slow runner does not slow them all at once. The AP poster bridge module (each
+# test starts Windows PowerShell 5.1; about 8 min in all) is split by test across legs 1 and 3.
 _AP_BRIDGE = "test_autocount_ap_poster_bridge_ps.BridgeTests."
 FULL_OFFLINE_SHARDS = (
-    # About 271 s of AP bridge tests, then 60 + 49 + 32 s.
+    # About 301 s of AP bridge tests, then 64 + 26 s.
     (
-        "test_member_tags",
         "test_ap_approvals_workflows",
         "test_member_birthday_fill",
         *(
@@ -172,23 +189,26 @@ FULL_OFFLINE_SHARDS = (
             )
         ),
     ),
-    # About 232 + 84 s, then four modules of 14-27 s.
+    # About 83 + 75 + 71 s, then seven modules of 16-24 s.
     (
-        "test_ac2_member_expiry_capability_probe",
         "test_xt_trip_discount_codes_workflow",
-        "test_task_run_status_ps",
+        "test_member_tags",
+        "test_member_create_uat_approval",
+        "test_member_directlocal",
+        "test_xt_till_status",
         "test_autocount_sales_extract",
-        "test_autocount_ap_poster_installer_ps",
         "test_sales_weekly",
+        "test_member_import_sitting",
+        "test_member_removals",
+        "test_consignment_invoice_check_workflow",
     ),
-    # About 167 s of AP bridge tests, then 108 s of stock balance and 51 + 17 + 21 + 20 + 18 s.
+    # About 181 s of AP bridge tests, then 100 s of stock balance and 54 + 19 + 16 + 10 s.
     (
         "test_autocount_stock_balance_hourly",
         "test_pii_guard",
         "test_xt_till_moves",
         "test_write_proof_status",
         "test_simba_invoice_intake_workflow",
-        "test_consignment_invoice_check_workflow",
         *(
             _AP_BRIDGE + name
             for name in (
@@ -209,13 +229,11 @@ FULL_OFFLINE_SHARDS = (
             )
         ),
     ),
-    # About 120 s of member sync, then mid-size modules of 13-60 s.
+    # About 180 s of member sync, then mid-size modules of 15-55 s.
     (
         "test_member_sync",
         "test_member_benefits",
-        "test_mirror_main_to_drive",
         "test_xb_daily_health_workflow",
-        "test_xb_pinned_clone_ps",
         "test_autocount_arap_aging",
         "test_autocount_arap_tracking",
         "test_ops_alert_email_workflow",

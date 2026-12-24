@@ -9,6 +9,7 @@ runs only when a listed path changes. Main only requires the `personal-data`,
 | Workflow | Runs on | What it checks |
 |---|---|---|
 | `ap-approvals-tests.yml` | Pull request (paths), manual | AP approvals n8n Code-node contracts and export validation |
+| `bill-reader-tests.yml` | Pull request (paths), manual | Bill reader n8n workflow walked offline, shared code check and export validation |
 | `autocount-ap-poster-tests.yml` | Pull request (paths), manual | AP poster engine with a fake book (Linux); Windows bridge tests and task installer dry runs |
 | `autocount-item-probe-tests.yml` | Pull request (paths), manual | AutoCount item probe engine with a fake test book (Linux); its bridge against stand-in DLLs (Windows) |
 | `consignment-invoice-check-tests.yml` | Pull request (paths), manual | Consignment invoice check n8n Code-node contracts and export validation |
@@ -25,6 +26,7 @@ runs only when a listed path changes. Main only requires the `personal-data`,
 | `pii-guard.yml` | Pull request | This repository's personal-data guard over every commit of the pull request |
 | `plain-text.yml` | Pull request, main push | Toolkit template: references outside readers cannot follow in user-facing docs |
 | `simba-invoice-intake-tests.yml` | Pull request (paths), manual | SIMBA invoice intake n8n Code-node contracts and export validation |
+| `stock-bills-tests.yml` | Pull request (paths), manual | Both stock bill n8n workflows walked offline, shared code check and export validation |
 | `toolkit-programme-sweep-gate.yml` | Schedule, issues, comments, pull request, manual | Toolkit template: starts the programme sweep only when there is work |
 | `toolkit-programme-sweep.yml` | Main push, schedule, manual | Toolkit template: the programme records refresh |
 | `town-council-notice-intake-tests.yml` | Pull request (paths), manual | Town council notice intake n8n Code-node contracts and export validation |
@@ -80,25 +82,29 @@ reported the same ten check names. Now only this workflow runs them.
   tzdata, runs the PowerShell parse check of the create-UAT scripts and runs with
   `PYTHONPATH=member_gateway/src`: the union of the two old setups. The
   `powershell-static` legs also run the DirectLocal ACL diagnostic.
-- `powershell-worker-tooling` runs only
+- `powershell-worker-tooling` runs
   `tests.test_member_gateway_worker_deployment`, the largest single module, in
-  parallel with `powershell-static` (CI speed-up).
+  parallel with `powershell-static` (CI speed-up). Since 23 Dec 2026 the two jobs
+  also run eight modules that `full-offline-regression` used to run, only to keep
+  every Windows leg about equally long: the expiry probe and the Drive mirror in
+  `powershell-worker-tooling`, and six small PowerShell modules in
+  `powershell-static`.
 - `powershell-static`, `powershell-worker-tooling` and `bounded-import-security`
   each run as a two-leg `fail-fast: false` matrix (`leg: [1, 2]`, CI speed-up, owner
   18 Dec). Each leg runs
   `tests/_ci_annotated_unittest.py --member-gateway-shard <job> <leg>`, which
   loads the job's modules and keeps that leg's tests:
   `MEMBER_GATEWAY_TARGETED_SHARDS` in `tests/_run_ci_full_suite.py` names leg 1
-  (whole modules for `powershell-static`, the slowest worker-deployment test and
-  five mid-size ones for `powershell-worker-tooling`, the 20 slowest forms-importer
+  (whole modules for `powershell-static`, the expiry probe, the Drive mirror and four
+  mid-size worker-deployment tests for `powershell-worker-tooling`, the 20 slowest forms-importer
   tests for `bounded-import-security`) and leg 2 takes the rest, so a new test or class
   always runs. A stale selector, a test two legs select or an empty leg fails
   the leg. `tests/test_windows_full_suite_ci.py` proves the matrix equals the
   runner's legs and `tests/test_member_gateway_ci.py` that the legs run every
   test of the job's modules exactly once. Measured on hosted Windows before the split (Dec 2026): about 7-9.5 min,
   5.5-9 min and 6.5-13.5 min per job. Split by measured per-test times, the
-  legs hold about 4.4/4.4, 4/4 (re-split after three main runs showed
-  5-6.5 min against 2-4.5 min) and 5.7/5.7 min of test time.
+  legs hold about 5.6/5.8, 6.4/6.3 and 5.4/5.7 min of test time (averages of the
+  main runs of 23 Dec).
 - `full-offline-regression` runs in parallel with the targeted jobs as a five-leg
   `fail-fast: false` matrix (`leg: [1, 2, 3, 4, 5]`, CI speed-up). Each leg runs
   `tests/_run_ci_full_suite.py --full-offline-leg <leg>`, which skips only the
@@ -114,17 +120,17 @@ reported the same ten check names. Now only this workflow runs them.
   module's, and add up to the leg's whole test run. Unsplit it took about 23-32
   min on hosted Windows (Dec 2026). Four legs took 6-10.8 min a job over six
   main runs (18-21 Dec; about 30.5 min of test time in all), over the 5-7 min
-  target, so a fifth leg was added. Over the first seven main runs (22 Dec) the
-  five legs took a median 6.7, 6.8, 7.3, 7.9 and 7.7 min a job (4.3-7.2,
-  5.3-8.0, 5.8-11.0, 5.7-8.8 and 6.1-8.1), so on 23 Dec they were split again by
-  the average per-module seconds of those runs and one more: from 332, 371, 446,
-  427 and 457 s of test time to about 413, 398, 400, 415 and 406 s, near 7.3 min
-  a job. The four whole modules whose times swing most (the expiry probe, stock
-  balance, create-UAT approval and member sync) are in four different legs. One
-  slow runner can still add 2 min to a leg, and five legs cannot go below about
-  6.8 min of test time each, so 5-7 min a job needs a sixth. The AP poster
-  bridge module (each test starts Windows PowerShell 5.1; about 7.3 min in all)
-  is split by test across legs 1 and 3.
+  target, so a fifth leg was added. New tests then all landed in leg 5: over nine
+  main runs of 23 Dec the five legs took a median 9.0, 8.1, 7.7, 8.5 and 9.1 min
+  a job, against 4.2-6.2 min for the six legs of the other three jobs, and the
+  slowest leg took 4.4-10.9 min longer than the fastest. So on 23 Dec all eleven
+  legs were split again together, by the average per-module and per-test seconds
+  of those runs: legs 1 to 4 hold about 6.2-6.6 min of test time and leg 5 about
+  5.2 min, which leaves room for new modules. A job adds about half a minute of
+  set-up. The same test can take twice as long on a slow runner, so one run can
+  still show a wider gap than the averages. The AP poster bridge module (each
+  test starts Windows PowerShell 5.1; about 8 min in all) is split by test across
+  legs 1 and 3.
   `tests/test_windows_full_suite_ci.py` proves the matrix equals the runner's
   legs and, test by test against a plain discover, that the targeted jobs plus
   the five legs run every accepted test exactly once.

@@ -29,6 +29,10 @@ if str(ROOT / "directlocal") not in sys.path:
 import xb_directlocal  # noqa: E402
 import xb_member_sync_alert as alert  # noqa: E402
 
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from tests.email_subjects import alert_subject  # noqa: E402
+
 WORKFLOW = ROOT / "n8n-workflows" / "member_sync_error_alert.workflow.json"
 SALES_WORKFLOW = ROOT / "n8n-workflows" / "ac2_sales_alert.workflow.json"
 SUB_WORKFLOW = ROOT / "n8n-workflows" / "ops_alert_email.workflow.json"
@@ -247,7 +251,7 @@ class WorkflowCodeExecutionTests(unittest.TestCase):
                 for leak in ("FAKE-SECRET",) + OTHER_SYSTEMS:
                     self.assertNotIn(leak, json.dumps(item))
                 self.assertIs(result["sub"]["checked"]["valid"], True, result["sub"])
-                self.assertEqual(result["sub"]["subject"], "[XB alert] " + title)
+                self.assertEqual(result["sub"]["subject"], alert_subject("MEMBER-SYNC", title))
 
     def test_every_code_and_the_full_set_are_accepted_by_the_shared_email_sub_workflow(self):
         cases = [event(code) for code in alert.ALERT_CODES]
@@ -296,7 +300,7 @@ class WorkflowCodeExecutionTests(unittest.TestCase):
         expected = list(subjects.values()) + [subjects["uncertain_writes"], subjects["runs_unfinished"]]
         for body, title, result in zip(cases, expected, self.run_cases(cases)):
             with self.subTest(codes=body["codes"]):
-                self.assertEqual(result["sub"]["subject"], "[XB alert] " + title)
+                self.assertEqual(result["sub"]["subject"], alert_subject("MEMBER-SYNC", title))
 
     def test_the_email_renders_the_table_and_its_text_part(self):
         body = event("sync_refused", "uncertain_writes", sync_refused=LOGIN_REJECTED, uncertain_writes=4)
@@ -407,7 +411,7 @@ class MissedMatchEmailTests(unittest.TestCase):
             "names partly match: yes | LINK %s %s or NOT SAME %s" % (mm_case(1)["case_ref"], mm_case(1)["member_ref"], mm_case(1)["case_ref"]),
             "Next: Reply LINK (same person) or NOT SAME for each pair, with its codes, or forward this email to Claude."])
         self.assertIs(result["sub"]["checked"]["valid"], True, result["sub"])
-        self.assertEqual(result["sub"]["subject"], "[XB alert] Member sync: same mobile number, not linked")
+        self.assertEqual(result["sub"]["subject"], "[ Member Sync ] Same Mobile Number, Not Linked")
         self.assertEqual(result["sub"]["render_code"], "")
         html, text = mail_parts(result["sub"]["raw"])
         for part in ("LINK " + mm_case(1)["case_ref"], "names partly match: yes", "Missed matches", "Dates and names"):
@@ -426,7 +430,41 @@ class MissedMatchEmailTests(unittest.TestCase):
         self.assertIn("member made unknown", cells[2][2])
         self.assertEqual(j["report"]["notes"][1], "4 more open pairs are in the next email")
         self.assertIs(result["sub"]["checked"]["valid"], True, result["sub"])
-        self.assertEqual(result["sub"]["subject"], "[XB alert] Member sync: missed matches still open (Monday reminder)")
+        self.assertEqual(result["sub"]["subject"], "[ Member Sync ] Missed Matches Still Open (Monday Reminder)")
+
+    def test_a_number_one_slip_away_has_its_own_wording_and_never_offers_link(self):
+        near = "memberno_one_slip_away"
+        events = [mm_event(cases=[mm_case(1, code=near)]), mm_event(cases=[mm_case(1, code=near), mm_case(2, code=near)]),
+                  mm_event(cases=[mm_case(1), mm_case(2, code=near)]), mm_event("monday", [mm_case(1, code=near)])]
+        one, two, mixed, monday = self.run_cases(events)
+        for result in (one, two, mixed, monday):
+            self.assertIs(result["sub"]["checked"]["valid"], True, result["sub"])
+            self.assertEqual(result["sub"]["render_code"], "")
+        report = one["out"][0]["json"]["report"]
+        self.assertEqual(report["title"], "Member sync: almost the same mobile number, not linked")
+        self.assertEqual(report["headline"], "A new AutoCount member has almost the same mobile number as a sign-up (one digit wrong, or two digits "
+                                             "swapped). No second member is made while this is open.")
+        reply = "Same person: correct the number in AutoCount and they link by themselves. If not: NOT SAME " + mm_case(1)["case_ref"]
+        self.assertEqual(report["sections"][0]["rows"][0]["cells"][3], reply)
+        self.assertEqual(report["next"], "Correct the wrong number, or reply NOT SAME with the code, or forward this email to Claude.")
+        self.assertNotIn("LINK ", "".join(one["out"][0]["json"]["lines"]))
+        self.assertTrue(two["out"][0]["json"]["report"]["headline"].startswith("2 new AutoCount members have almost the same"))
+        mixed_report = mixed["out"][0]["json"]["report"]
+        self.assertEqual(mixed_report["title"], "Member sync: same mobile number, not linked")
+        self.assertEqual(mixed_report["headline"], "The sync found 2 sign-ups with the same or almost the same mobile number as an AutoCount member "
+                                                   "but did not link them.")
+        self.assertEqual([row["cells"][3].startswith("LINK ") for row in mixed_report["sections"][0]["rows"]], [True, False])
+        self.assertIn("the same or almost the same mobile number", monday["out"][0]["json"]["report"]["headline"])
+
+    def test_a_replaced_near_case_is_never_folded_into_the_email_before_it(self):
+        """The sender holds back a repeat of the same system and key for 60 minutes: the near case and
+        the same-number case that replaces it carry the same case ref, so the keys must differ."""
+
+        near, right = self.run_cases([mm_event(cases=[mm_case(1, code="memberno_one_slip_away")]), mm_event(cases=[mm_case(1)])])
+        self.assertEqual([r["out"][0]["json"]["key"] for r in (near, right)],
+                         ["missed_match_near:" + mm_case(1)["case_ref"], "missed_match_new:" + mm_case(1)["case_ref"]])
+        self.assertEqual([r["sub"]["checked"]["key"] for r in (near, right)], [r["out"][0]["json"]["key"] for r in (near, right)])
+        self.assertEqual(near["sub"]["subject"], "[ Member Sync ] Almost the Same Mobile Number, Not Linked")
 
     def test_the_runbook_section_the_email_names_exists(self):
         runbook = RUNBOOK.read_text(encoding="utf-8")

@@ -56,14 +56,24 @@ class DataChecksTests(unittest.TestCase):
     def test_unallocated_only_month_needs_a_check(self):
         # Oct: one Lazada voucher-and-fee line on no item, nothing else. Home counts it, so the Hub does too.
         all_, shopee, lazada = checks(feed(), ("2026-10", "all"), ("2026-10", "Shopee"), ("2026-10", "Lazada"))
-        self.assertEqual(all_, {"restated": [], "heldOrders": 0, "noFee": 0, "unallocated": 1, "unconfirmed": [], "toCheck": 1, "openOn": "Lazada"})
+        self.assertEqual(all_, {"restated": [], "heldOrders": 0, "noFee": 0, "unallocated": 1, "unconfirmed": [], "costMoved": None, "toCheck": 1, "openOn": "Lazada"})
         self.assertEqual(shopee["toCheck"], 0)
         self.assertEqual(lazada["toCheck"], 1)
 
     def test_held_orders_and_no_fee_invoices_each_count(self):
         # Nov: one invoice with no fees and one Lazada order held for reconciliation (an older feed: no stored flag).
         (nov,) = checks(feed(), ("2026-11", "all"))
-        self.assertEqual(nov, {"restated": [], "heldOrders": 1, "noFee": 1, "unallocated": 0, "unconfirmed": [], "toCheck": 2, "openOn": "all"})
+        self.assertEqual(nov, {"restated": [], "heldOrders": 1, "noFee": 1, "unallocated": 0, "unconfirmed": [], "costMoved": None, "toCheck": 2, "openOn": "all"})
+
+    def test_a_cost_that_moved_after_final_is_one_check_on_any_platform(self):
+        # #520 row 43: the whole month's cost, every channel, so the platform picked does not hide it.
+        f = feed()
+        entry = {"checked": True, "documents": 0, "cost": {"documents": 3, "then": 100.10, "now": 98.05, "change": -2.05}}
+        month(f, "2026-10")["changed_since_final"] = entry
+        for got in checks(f, ("2026-10", "all"), ("2026-10", "Lazada")):
+            self.assertEqual((got["costMoved"], got["toCheck"]), ({"documents": 3, "then": 10010, "now": 9805, "change": -205}, 2))
+        entry["cost"]["documents"] = 0  # a night when nothing differs
+        self.assertIsNone(checks(f, ("2026-10", "all"))[0]["costMoved"])
 
     def test_a_held_check_with_no_stored_status_is_unconfirmed_not_clear(self):
         f = feed()
@@ -135,9 +145,9 @@ class DataChecksTests(unittest.TestCase):
         nov["issues"]["unallocated"] = [{"platform": "Lazada", "doc_no": "FAKE-CN-000%d" % i, "discounts": -1.0, "fees": -1.0} for i in (1, 2)]
         nov["held_orders"] = {"Lazada": {"stored": True, "text": "2 orders waiting", "orders": [{"mp_order_id": "FAKE-ORDER-000%d" % i, "amount": 1.0} for i in (1, 2)]}}
         all_, shopee, lazada = checks(f, ("2026-11", "all"), ("2026-11", "Shopee"), ("2026-11", "Lazada"))
-        self.assertEqual(all_, {"restated": [], "heldOrders": 2, "noFee": 3, "unallocated": 2, "unconfirmed": [], "toCheck": 3, "openOn": "all"})
-        self.assertEqual(shopee, {"restated": [], "heldOrders": 0, "noFee": 2, "unallocated": 0, "unconfirmed": [], "toCheck": 1, "openOn": "Shopee"})
-        self.assertEqual(lazada, {"restated": [], "heldOrders": 2, "noFee": 1, "unallocated": 2, "unconfirmed": [], "toCheck": 3, "openOn": "Lazada"})
+        self.assertEqual(all_, {"restated": [], "heldOrders": 2, "noFee": 3, "unallocated": 2, "unconfirmed": [], "costMoved": None, "toCheck": 3, "openOn": "all"})
+        self.assertEqual(shopee, {"restated": [], "heldOrders": 0, "noFee": 2, "unallocated": 0, "unconfirmed": [], "costMoved": None, "toCheck": 1, "openOn": "Shopee"})
+        self.assertEqual(lazada, {"restated": [], "heldOrders": 2, "noFee": 1, "unallocated": 2, "unconfirmed": [], "costMoved": None, "toCheck": 3, "openOn": "Lazada"})
 
     # G2 PR 527 r2 L2: the summary's "To check" link opens Data issues on the platform that has the open check.
     def test_open_on_names_the_one_platform_with_an_open_check(self):

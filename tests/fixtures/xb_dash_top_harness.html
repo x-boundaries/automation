@@ -36,17 +36,10 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
 .demo-list li { display: flex; justify-content: space-between; align-items: center; gap: 12px; background: var(--surface);
   border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 14px; }
 #main { display: grid; gap: 16px; min-width: 0; }
-/* The "inline" scenarios: Home with Ask Claude in its own column, as in the Option A mock-up. */
-.demo-grid { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 28px; align-items: start; min-width: 0; }
-.demo-grid > * { min-width: 0; }
-#askcol:empty { display: none; }
 @media (max-width: 640px) {
   .demo-h1 { font-size: 1.6rem; }
   .demo-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
   .demo-kpi b { font-size: 1.3rem; }
-  .demo-grid { grid-template-columns: minmax(0, 1fr); gap: 16px; }
-  /* The page keeps room at its bottom for the Ask bar. */
-  body.demo-inline { padding-bottom: 96px; }
 }
 </style>
 <!-- EMBED dashboards/shared/xb_dash_top.css -->
@@ -62,6 +55,8 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
 (function () {
   "use strict";
   var T = window.XBDashTop;
+  // Chrome's --virtual-time-budget runs timers but no animation frames, so a timer stands in for the frame clock.
+  window.requestAnimationFrame = function (f) { return setTimeout(function () { f(performance.now()); }, 16); };
   var scenario = window.name || "top";
   var out = { scenario: scenario, steps: [], pageErrors: [] };
   // Errors thrown in event handlers (a width change, a click) do not stop a scenario; they are kept here.
@@ -154,10 +149,10 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
               eyebrow: rect(q(".xbt-eyebrow")), title: rect(q(".xbt-title")), titleText: q(".xbt-title").textContent, meta: rect(q(".xbt-band-meta")) },
       controls: { box: contentBox(controls), kids: kids(controls) },
       askInTop: !!q("#top .xbt-ask"),
-      bubble: { shown: visible(fab), tag: fab.tagName, type: fab.type, name: fab.textContent.trim(), rect: rect(fab),
+      bubble: { shown: visible(fab), tag: fab.tagName, type: fab.type, name: name(fab), rect: rect(fab),
                 expanded: fab.getAttribute("aria-expanded"), controls: fab.getAttribute("aria-controls"),
                 lastInBody: document.body.lastElementChild.contains(fab) },
-      dockShown: visible(q(".xbt-dock")),
+      chatShown: visible(q(".xbt-chat")),
       wrap: rect(q(".wrap")),
       tabbables: tabbables(),
       breakers: layoutBreakers(document.getElementById("top")),
@@ -173,60 +168,69 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
   }
 
   // The open Ask panel.
-  function measureDock(label) {
-    var dock = q(".xbt-dock"), ask = q(".xbt-dock .xbt-ask"), bar = q(".xbt-dock .xbt-bar"), starters = q(".xbt-dock .xbt-starters");
+  function measureChat(label) {
+    var win = q(".xbt-chat"), ask = q(".xbt-chat .xbt-ask"), starters = q(".xbt-chat .xbt-starters");
     var active = document.activeElement;
     return {
       label: label,
-      shown: visible(dock), rect: rect(dock), ariaModal: dock.getAttribute("aria-modal"), role: dock.getAttribute("role"),
-      labelledBy: document.getElementById(dock.getAttribute("aria-labelledby")).textContent,
+      shown: visible(win), rect: rect(win), dialog: dialogSnap(),
+      send: rect(q('.xbt-chat [data-xbt="send"]')), bubble: rect(q(".xbt-fab")),
       bubbleShown: visible(q(".xbt-fab")), bubbleExpanded: q(".xbt-fab").getAttribute("aria-expanded"),
-      focused: active ? name(active) : "", focusInDock: !!active && dock.contains(active), focusTag: active ? active.tagName : "",
+      focused: active ? name(active) : "", focusInChat: !!active && win.contains(active), focusTag: active ? active.tagName : "",
       htmlClass: document.documentElement.className, bodyOverflow: getComputedStyle(document.body).overflow,
-      wrap: rect(q(".wrap")), viewport: viewport(),
-      ask: { box: contentBox(ask), bg: getComputedStyle(ask).backgroundColor, h2: rect(q(".xbt-dock .xbt-ask-head h2")),
-             head: contentBox(q(".xbt-dock .xbt-ask-headrow")), headBg: getComputedStyle(q(".xbt-dock .xbt-ask-headrow")).backgroundColor,
-             headColor: getComputedStyle(q(".xbt-dock .xbt-ask-head h2")).color, inBox: contentBox(q(".xbt-dock .xbt-in")),
-             newChat: rect(q('.xbt-dock [data-xbt="new"]')), newInHead: !!q('.xbt-dock .xbt-ask-headrow [data-xbt="new"]'),
-             subline: rect(q(".xbt-dock .xbt-ask-head p")), close: rect(q('[data-xbt="close"]')), closeName: q('[data-xbt="close"]').getAttribute("aria-label"),
-             inputLabel: rect(q(".xbt-dock .xbt-in label")), textarea: rect(q(".xbt-dock .xbt-in textarea")) },
+      wrap: rect(q(".wrap")), viewport: viewport(), back: visible(q(".xbt-chat-back")) ? rect(q(".xbt-chat-back")) : null,
+      ask: { box: contentBox(ask), bg: getComputedStyle(win).backgroundColor, h2: rect(q(".xbt-chat .xbt-ask-head h2")),
+             head: contentBox(q(".xbt-chat .xbt-ask-headrow")), headBg: getComputedStyle(q(".xbt-chat .xbt-ask-headrow")).backgroundColor,
+             headColor: getComputedStyle(q(".xbt-chat .xbt-ask-head h2")).color, inBox: contentBox(q(".xbt-chat .xbt-in")),
+             newChat: rect(q('.xbt-chat [data-xbt="new"]')), newInHead: !!q('.xbt-chat .xbt-ask-headrow [data-xbt="new"]'),
+             subline: rect(q(".xbt-chat .xbt-ask-head p")), close: rect(q('[data-xbt="close"]')), closeName: q('[data-xbt="close"]').getAttribute("aria-label"),
+             inputLabel: rect(q(".xbt-chat .xbt-in label")), textarea: rect(q(".xbt-chat .xbt-in textarea")) },
       starters: { box: contentBox(starters), kids: visible(starters) ? kids(starters) : [] },
-      bar: { box: contentBox(bar), status: rect(q(".xbt-dock .xbt-status")), statusText: q(".xbt-dock .xbt-status").textContent,
-             kids: kids(q(".xbt-dock .xbt-bar-controls")),
-             fieldLabels: Array.prototype.map.call(document.querySelectorAll(".xbt-dock .xbt-pick"), function (f) {
-               return { label: rect(f.querySelector(".xbt-label")), select: rect(f.querySelector("select")) };
-             }) },
-      messages: q(".xbt-dock [data-xbt=log]").children.length, input: q(".xbt-dock [data-xbt=input]").value,
-      tabbables: tabbablesIn(dock), breakers: layoutBreakers(dock), targets: targets(dock)
+      status: { box: contentBox(q(".xbt-chat .xbt-status")), text: q(".xbt-chat .xbt-status").textContent },
+      messages: q(".xbt-chat [data-xbt=log]").children.length, input: q(".xbt-chat [data-xbt=input]").value,
+      tabbables: tabbablesIn(win), breakers: layoutBreakers(win), targets: targets(win)
     };
+  }
+  // The dialog a screen reader is told about: what it holds, and that nothing says "dialog" while it is closed.
+  function dialogSnap() {
+    var all = document.querySelectorAll('.xbt-chat-root[role="dialog"], .xbt-chat-root [role="dialog"], [aria-modal]'), d = all[0];
+    if (!d) return null;
+    var by = document.getElementById(d.getAttribute("aria-labelledby") || "");
+    return { count: all.length, role: d.getAttribute("role"), modal: d.getAttribute("aria-modal"), name: by ? by.textContent : "",
+             window: d.contains(q(".xbt-chat")), bubble: d.contains(q(".xbt-fab")), page: d.contains(q("#app")) };
   }
 
   function closedSnap(label) {
     var active = document.activeElement;
-    return { label: label, dockShown: visible(q(".xbt-dock")), bubbleShown: visible(q(".xbt-fab")),
+    return { label: label, chatShown: visible(q(".xbt-chat")), dialog: dialogSnap(), bubbleShown: visible(q(".xbt-fab")),
              bubbleExpanded: q(".xbt-fab").getAttribute("aria-expanded"), focused: active ? name(active) : "",
              htmlClass: document.documentElement.className, wrap: rect(q(".wrap")), viewport: viewport() };
   }
 
   // Open the panel, measure it, then check Esc, Close, the kept conversation and the focus return.
-  function dockFlow(m) {
+  function chatFlow(m) {
     var res = { steps: [] }, fab = q(".xbt-fab"), ask = m.top.ask;
     fab.focus(); fab.click();
-    var open = measureDock("open");
+    var open = measureChat("open");
     res.open = open;
-    var input = q(".xbt-dock [data-xbt=input]");
+    var input = q(".xbt-chat [data-xbt=input]");
     // Tab trap at full screen: Tab on the last control goes back to the first.
     var list = open.tabbables;
-    var lastEl = Array.prototype.filter.call(q(".xbt-dock").querySelectorAll("button, select, textarea, input"), function (el) {
+    var lastEl = Array.prototype.filter.call(q(".xbt-chat").querySelectorAll("button, select, textarea, input"), function (el) {
       return visible(el) && !el.disabled;
     }).pop();
     lastEl.focus();
-    key(lastEl, "Tab");
-    res.tabFromLast = { from: name(lastEl), to: document.activeElement ? name(document.activeElement) : "", first: list.length ? list[0].name : "" };
+    // From the window's last control the browser's own Tab goes on, to the next control in the page's order. The
+    // bubble is the dialog's last control, and from there Tab goes back to the first; Shift+Tab the other way.
+    var root = tabbablesIn(document).map(function (t) { return t.name; });
+    res.tabs = { last: name(lastEl), held: key(lastEl, "Tab"), next: root[root.lastIndexOf(name(lastEl)) + 1] };
+    fab.focus(); key(fab, "Tab"); res.tabs.fromBubble = name(document.activeElement);
+    key(document.activeElement, "Tab", true); res.tabs.back = name(document.activeElement);
+    res.tabs.backHeld = key(fab, "Tab", true);
     // A short conversation with the shell's Copy and "Answered by" line, and a draft in the box.
     ask.addMessage({ role: "user", text: "Which example item sold best?" });
     var reply = ask.addMessage({ role: "assistant", text: "Example item one." });
-    reply.setMeta("Answered by Opus 5.5", false);
+    reply.setMeta("Answered by Example model", false);
     reply.setActions([{ label: "Copy", onClick: function () {} }]);
     input.value = "draft kept";
     key(input, "Escape");
@@ -234,9 +238,9 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
     // The page changes tab: its content is redrawn, the panel is not.
     document.getElementById("figures").innerHTML = "<p>Another example tab</p>";
     fab.click();
-    var again = measureDock("reopened");
-    again.meta = q(".xbt-dock .xbt-assistant .xbt-meta").textContent;
-    again.copy = q(".xbt-dock .xbt-assistant .xbt-who-actions button") ? q(".xbt-dock .xbt-assistant .xbt-who-actions button").textContent : "";
+    var again = measureChat("reopened");
+    again.meta = q(".xbt-chat .xbt-assistant .xbt-meta").textContent;
+    again.copy = q(".xbt-chat .xbt-assistant .xbt-who-actions button") ? q(".xbt-chat .xbt-assistant .xbt-who-actions button").textContent : "";
     res.steps.push({ label: "reopened", messages: again.messages, input: again.input, meta: again.meta, copy: again.copy, focused: again.focused });
     q('[data-xbt="close"]').click();
     res.steps.push(closedSnap("close button"));
@@ -255,7 +259,7 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
     key(document.body, "Escape");
     res.steps.push(closedSnap("esc outside the panel"));
     function mountAgain(prefix) {
-      try { T.mountAskDock(document.body, { idPrefix: prefix }); return "mounted"; } catch (e) { return e.code; }
+      try { T.mountAskChat(document.body, { idPrefix: prefix }); return "mounted"; } catch (e) { return e.code; }
     }
     res.secondMount = mountAgain("h");
     res.secondMountOtherPrefix = mountAgain("other");
@@ -272,7 +276,7 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
   }
   // The open panel while things load: every state must show a visible status, never a blank box.
   function waitSnap(label) {
-    var s = function (n) { return q('.xbt-dock [data-xbt="' + n + '"]'); };
+    var s = function (n) { return q('.xbt-chat [data-xbt="' + n + '"]'); };
     var wait = s("wait"), spin = wait && wait.querySelector(".xbt-spin");
     return {
       label: label,
@@ -282,7 +286,7 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
       sendDisabled: s("send").disabled, sendShown: visible(s("send")), stopShown: visible(s("stop")),
       reason: visible(s("reason")) ? s("reason").textContent : "", off: visible(s("off")) ? s("off").textContent : "",
       status: s("status").textContent,
-      messages: Array.prototype.map.call(document.querySelectorAll(".xbt-dock .xbt-msg.xbt-assistant"), msgSnap)
+      messages: Array.prototype.map.call(document.querySelectorAll(".xbt-chat .xbt-msg.xbt-assistant"), msgSnap)
     };
   }
 
@@ -310,15 +314,16 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
       label: label,
       offShown: visible(s("off")), bodyShown: visible(s("body")),
       sendShown: visible(s("send")), sendDisabled: s("send").disabled, stopShown: visible(s("stop")),
-      modelDisabled: s("model").disabled, newDisabled: s("new").disabled,
+      newDisabled: s("new").disabled,
       reason: visible(s("reason")) ? s("reason").textContent : "", reasonError: s("reason").classList.contains("xbt-error"),
       status: s("status").textContent, startersShown: visible(s("starters")), starterCount: s("starters").children.length,
       logShown: visible(s("log")), messages: s("log").children.length, input: s("input").value
     };
   }
 
+  // Returns true when the page took the key, false when it is left to the browser.
   function key(el, k, shift) {
-    el.dispatchEvent(new KeyboardEvent("keydown", { key: k, shiftKey: !!shift, bubbles: true, cancelable: true }));
+    return !el.dispatchEvent(new KeyboardEvent("keydown", { key: k, shiftKey: !!shift, bubbles: true, cancelable: true }));
   }
 
   function fakeFiles(spec, log) {
@@ -388,8 +393,8 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
 
   // ---- The calmer page shell (#246): slim band with tabs, controls hidden on Home, the phone chip
   // and its sheet, and the footer line with Reload. The page's own main part is a stand-in.
-  var PAGES = [{ id: "home", label: "Home" }, { id: "sales", label: "Sales & margin", short: "Sales" },
-               { id: "buying", label: "Buying" }, { id: "report", label: "Monthly report", short: "Report" }];
+  var PAGES = [{ id: "home", label: "Home" }, { id: "report", label: "Marketplace report", short: "Market" },
+               { id: "sales", label: "Sales & margin", short: "Sales" }, { id: "buying", label: "Buying" }];
   var CHANNELS = [{ value: "c1", label: "Example channel one" }, { value: "c2", label: "Example channel two" },
                   { value: "c3", label: "Example channel three" }];
   function shellFilters(page) {
@@ -416,7 +421,7 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
     sales: '<h1 class="demo-h1">Sales &amp; margin</h1><p class="demo-sub">Example channel one is most of the gap.</p>' +
       '<ul class="demo-list"><li><span>Trend and fees</span><button type="button" class="xbt-btn">Open</button></li></ul>',
     buying: '<h1 class="demo-h1">Buying</h1><p class="demo-sub">Order 12 units of example item one.</p>',
-    report: '<h1 class="demo-h1">Monthly report</h1><p class="demo-sub">December 2029, example figures.</p>' +
+    report: '<h1 class="demo-h1">Marketplace report</h1><p class="demo-sub">December 2029, example figures.</p>' +
       '<button type="button" class="xbt-btn">Copy for email</button>'
   };
 
@@ -457,7 +462,7 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
     if (el.closest("#ctrls")) return "controls";
     if (el.closest(".xbt-ask")) return "ask";
     if (el.closest("#figures")) return "main";
-    if (el.closest(".xbt-dock-root")) return "ask";
+    if (el.closest(".xbt-chat-root")) return "ask";
     return "other";
   }
   function shellTabbables() {
@@ -495,7 +500,7 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
       rowValues: row ? rowValues() : [], rowKids: row && visible(row) ? kids(row) : [],
       focused: active ? name(active) : "", focusInSheet: !!sheet && sheet.contains(active),
       // Anything drawn past the right edge of the screen (a cause of sideways scroll).
-      overflow: Array.prototype.filter.call(document.querySelectorAll("#app *, .xbt-dock-root *"), function (el) {
+      overflow: Array.prototype.filter.call(document.querySelectorAll("#app *, .xbt-chat-root *"), function (el) {
         return visible(el) && rect(el).right > document.documentElement.clientWidth + 0.5;
       }).map(function (el) { return el.className || el.tagName; }),
       foot: { text: q(".xbt-foot").textContent, rect: rect(q(".xbt-foot")), reload: rect(q('#foot [data-xbt="reload"]')) },
@@ -548,55 +553,373 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
     try { m.top.band.setCurrent("nope"); out.badCurrent = "accepted"; } catch (e) { out.badCurrent = e.code; }
   }
 
-  // ---- Ask Claude inline (#246 slice 3): Home holds the panel in its own column (a bar at phone
-  // width), the other pages use the bubble, and there is one conversation throughout.
+  // ---- The chat window (#292 row 39): one bubble on every page, one window over the dimmed page, one conversation.
   var WHY_Q = "Why is example item one low on stock, and what is on order?";
-  function mountInline(theme) {
+  function pad(n, tag) { var h = ""; for (var i = 1; i <= n; i++) h += tag.replace(/#/g, i); return h; }
+  function mountWindow(theme) {
     if (theme) document.documentElement.setAttribute("data-theme", theme);
-    document.body.classList.add("demo-inline");
-    var log = { sent: [], tabs: [] };
-    var main = document.getElementById("figures");
-    // As in the mock-up: the figures and the footer line on the left, Ask Claude's column on the right.
-    main.innerHTML = '<div class="demo-grid"><div><main id="main" tabindex="-1"></main><div id="foot"></div></div><aside id="askcol"></aside></div>';
-    var askcol = document.getElementById("askcol");
+    var log = { sent: [], tabs: [], stops: 0, newChats: 0, refuse: false }, last = null;
     var top = T.mountTop(document.getElementById("top"), {
       idPrefix: "i",
       band: { title: "Example Co · Performance Hub", meta: "Figures to 21 Jan, 03:00", tabs: PAGES, current: "home",
               onTab: function (id) { log.tabs.push(id); show(id); } },
       ask: {
-        placement: "inline", inline: askcol, barText: "Ask Claude about this month",
-        starters: ["Why is January behind December?", "Which example brands sold slower?"],
-        // A stand-in engine: on Send it adds the question and an answer, as the pages' engines do.
+        starters: ["Compare <brand> by size", "Which example brands sold slower?"],
+        // A stand-in engine, wired as the pages wire theirs: the question, an empty answer, then busy.
         onSend: function (t) {
+          if (log.refuse) return false;
           log.sent.push(t);
           top.ask.addMessage({ role: "user", text: t });
-          top.ask.addMessage({ role: "assistant", text: "Example answer " + log.sent.length });
-        }
+          last = top.ask.addMessage({ role: "assistant", text: "" });
+          top.ask.setState({ busy: true });
+        },
+        onStop: function () { log.stops++; },
+        onNewChat: function () { log.newChats++; }
       }
     });
     top.ask.setState({ ready: true });
-    var ctrlsEl = document.createElement("div");
+    var main = document.getElementById("figures"), ctrlsEl = document.createElement("div");
     ctrlsEl.id = "ctrls";
     main.parentNode.insertBefore(ctrlsEl, main);
+    main.innerHTML = '<main id="main" tabindex="-1"></main><div id="foot"></div>';
     T.mountFoot(document.getElementById("foot"), { readAt: "21 Jan, 03:00", onReload: function () {} });
-    var m = { top: top, log: log, controls: null };
     function show(id) {
-      m.controls = T.mountControls(ctrlsEl, { idPrefix: "i", label: "Filters and page actions", hidden: id === "home", chip: true,
+      T.mountControls(ctrlsEl, { idPrefix: "i", label: "Filters and page actions", hidden: id === "home", chip: true,
         filters: shellFilters(id), actions: [{ id: "reload", label: "Reload", primary: true, onClick: function () {} }] });
-      document.getElementById("main").innerHTML = MAIN[id] + (id === "home"
-        ? '<button type="button" class="xbt-btn" data-why>Ask Claude why</button>' : "");
-      var why = q("#main [data-why]");
-      if (why) why.addEventListener("click", function () { top.ask.open({ question: WHY_Q }); });
-      top.ask.setPlacement(id === "home" ? "inline" : "bubble");
+      document.getElementById("main").innerHTML = MAIN[id] + '<button type="button" class="xbt-btn" data-why>Ask Claude why</button>';
+      q("#main [data-why]").addEventListener("click", function () { top.ask.open({ question: WHY_Q }); });
     }
     show("home");
-    m.show = show;
-    return m;
+    // Ends the answer in progress as a page's engine does.
+    function answer(text, meta, retry) {
+      last.setText(text);
+      if (meta) last.setMeta(meta, true);
+      if (retry !== undefined) last.setRetry(retry);
+      top.ask.setState({ busy: false });
+    }
+    return { top: top, ask: top.ask, log: log, answer: answer, stream: function (t) { last.setText(t); } };
+  }
+  function part(n) { return q('.xbt-chat [data-xbt="' + n + '"]'); }
+  function press(n) { part(n).focus(); part(n).click(); }   // as a real press does
+  function type(t) { part("input").value = t; part("input").dispatchEvent(new Event("input", { bubbles: true })); }
+  // What shows with the print rules in force (Chrome's own print view cannot be opened from a page).
+  function printed() {
+    var rules = [];
+    Array.prototype.forEach.call(document.styleSheets, function (s) {
+      Array.prototype.forEach.call(s.cssRules, function (r) { if (r.media && r.media.mediaText === "print") rules.push(r); });
+    });
+    rules.forEach(function (r) { r.media.mediaText = "all"; });
+    var got = { rules: rules.length, page: visible(q("#main")), bubble: visible(q(".xbt-fab")), chat: visible(q(".xbt-chat")), back: visible(q(".xbt-chat-back")) };
+    rules.forEach(function (r) { r.media.mediaText = "print"; });
+    return got;
+  }
+  function atEnd() { var l = part("log"); return l.scrollHeight - l.scrollTop - l.clientHeight < 2; }
+  // What is drawn at a point: the topmost element's part of the page.
+  function topAt(x, y) {
+    var el = document.elementFromPoint(x, y);
+    if (!el) return "nothing";
+    if (el.closest(".xbt-chat")) return "chat window";
+    if (el.closest(".xbt-chat-back")) return "dimmed page";
+    if (el.closest(".xbt-sheet")) return "sheet";
+    if (el.closest(".xbt-sheet-back")) return "sheet backdrop";
+    if (el.closest(".xbt-fab")) return "bubble";
+    return "page";
+  }
+  function windowSnap(label) {
+    var win = q(".xbt-chat"), back = q(".xbt-chat-back"), fab = q(".xbt-fab"), input = part("input"), active = document.activeElement;
+    return {
+      label: label, viewport: viewport(), open: visible(win), rect: visible(win) ? rect(win) : null,
+      expanded: fab.getAttribute("aria-expanded"), overBubble: visible(fab) ? topAt((rect(fab).left + rect(fab).right) / 2, (rect(fab).top + rect(fab).bottom) / 2) : "",
+      back: visible(back) ? rect(back) : null, backOpacity: getComputedStyle(back).opacity,
+      bubbles: Array.prototype.filter.call(document.querySelectorAll(".xbt-fab"), visible).map(function (b) { return { name: name(b), rect: rect(b) }; }),
+      scrollBar: window.innerWidth - document.documentElement.clientWidth, pageRight: rect(q("#main")).right,
+      asks: document.querySelectorAll(".xbt-ask").length, bodyOverflow: getComputedStyle(document.body).overflow,
+      bg: getComputedStyle(win).backgroundColor, animation: getComputedStyle(win).animationName, fabMoves: getComputedStyle(fab).transitionDuration,
+      input: input.value, inputRect: visible(input) ? rect(input) : null, focusOnInput: active === input, focused: active ? name(active) : "",
+      messages: Array.prototype.map.call(document.querySelectorAll(".xbt-chat .xbt-msg"), function (m) {
+        return [m.classList.contains("xbt-user") ? "you" : "claude", m.querySelector(".xbt-body").textContent];
+      }),
+      msgRects: Array.prototype.map.call(document.querySelectorAll(".xbt-chat .xbt-msg"), rect), logRect: visible(part("log")) ? rect(part("log")) : null,
+      logBusy: part("log").getAttribute("aria-busy"), stopShown: visible(part("stop")), sendShown: visible(part("send")), status: part("status").textContent,
+      retries: Array.prototype.filter.call(document.querySelectorAll('.xbt-chat [data-xbt="retry"]'), visible).map(function (b) { return b.disabled ? "off" : "on"; }),
+      wrap: rect(q(".wrap")),
+      overflow: Array.prototype.filter.call(document.querySelectorAll("#app *, .xbt-chat-root *"), function (el) {
+        return visible(el) && rect(el).right > document.documentElement.clientWidth + 0.5;
+      }).map(function (el) { return el.className || el.tagName; }),
+      targets: visible(win) ? targets(win) : []
+    };
+  }
+  async function windowFlow(theme) {
+    // Writes are recorded, not read back: a page opened from a file keeps no cookies, so document.cookie is always empty here.
+    var databases = [], cookies = [];
+    Object.defineProperty(document, "cookie", { configurable: true, get: function () { return ""; }, set: function (v) { cookies.push(v); } });
+    IDBFactory.prototype.open = function (n) { databases.push(n); throw new Error("no database is expected"); };
+    var m = mountWindow(theme), ask = m.ask, w = window.innerWidth, h = window.innerHeight;
+    out.pages = PAGES.map(function (p) { q('[data-xbt-tab="' + p.id + '"]').click(); return windowSnap(p.id); });
+    q('[data-xbt-tab="home"]').click();
+    // The bubble opens the window; an unsent question from "Ask why" lands in the same window.
+    q("#main").style.minHeight = "1400px";   // a page that scrolls, so it has a scroll bar where bars take room
+    q(".xbt-fab").focus(); q(".xbt-fab").click();
+    [q(".xbt-chat"), q(".xbt-chat-back")].forEach(function (e) { e.getAnimations().forEach(function (a) { a.finish(); }); });   // past the fade-in
+    out.opened = windowSnap("opened");
+    out.points = { corner: topAt(3, 3), edge: topAt(w - 3, h - 3), middle: topAt(w / 2, h / 2) };
+    // The same bubble closes it, and opens it again.
+    q(".xbt-fab").click(); out.toggledShut = windowSnap("closed by the bubble");
+    q(".xbt-fab").click(); out.toggledOpen = windowSnap("opened again by the bubble");
+    // A starter never writes over a typed draft, and selects its <...> part.
+    type("My own draft");
+    q(".xbt-chat [data-starter]").click();
+    out.starter = { input: part("input").value, picked: part("input").value.slice(part("input").selectionStart, part("input").selectionEnd) };
+    type("");
+    ask.close();
+    q("#main [data-why]").focus(); q("#main [data-why]").click();
+    out.why = windowSnap("ask why");
+    out.why.sent = m.log.sent.length;
+    key(part("input"), "Escape");
+    out.whyClosed = windowSnap("ask why, closed by Esc");
+    type("My own draft");
+    ask.open({ question: "Third example question" });
+    out.why3 = part("input").value;
+    ask.open({ question: "Fourth example question" });
+    out.why4 = part("input").value;
+    // A draft that leaves no room for the question stays whole, and the window says so.
+    var long = new Array(T.Q_MAX - 4).join("d") + "END";
+    type(long);
+    ask.open({ question: "Fifth example question" });
+    out.whyFull = { kept: part("input").value === long, reason: visible(part("reason")) ? part("reason").textContent : "" };
+    type("");
+    ask.open({ question: WHY_Q });
+    // Send: the question, then a clear working state with Stop.
+    press("send");
+    out.working = windowSnap("working");
+    // Closed and moved to another page while Claude works: the answer lands in the same conversation.
+    type("next draft");
+    q(".xbt-chat-back").click();
+    out.backClosed = windowSnap("closed by a click outside");
+    q('[data-xbt-tab="sales"]').click();
+    m.answer("Example answer 1");
+    q(".xbt-fab").click();
+    out.elsewhere = windowSnap("reopened on another page");
+    // Clicks inside, and a drag that starts inside and ends outside, never close it.
+    part("log").click();
+    part("input").dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    q(".xbt-chat-back").dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+    q(".xbt-chat-root").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    out.stillOpen = ask.isOpen();
+    // Tab stays inside, also when focus is on the window itself (a click on its background).
+    q(".xbt-chat").focus(); key(document.activeElement, "Tab"); out.tabFromWindow = name(document.activeElement);
+    if (document.activeElement) document.activeElement.blur();
+    key(document.body, "Tab", true); out.shiftTabFromPage = name(document.activeElement);
+    // A long conversation: the typing box does not move, and new text is scrolled into view.
+    var before = rect(part("input"));
+    type("long one"); press("send");
+    m.stream(new Array(120).join("Example line of a long answer.\n"));
+    await sleep(60);
+    out.long = { box: [before, rect(part("input"))], atEnd: atEnd(), log: rect(part("log")) };
+    // The viewer scrolls up to read: streaming text does not pull them down again. A new question does.
+    part("log").scrollTop = 0;
+    part("log").dispatchEvent(new Event("scroll"));
+    m.stream(new Array(140).join("Example line of a long answer.\n"));
+    out.long.readingUp = part("log").scrollTop;
+    m.answer(new Array(140).join("Example line of a long answer.\n"));
+    type("after the long one"); press("send");
+    out.long.afterSend = atEnd();
+    // Closed at the end, more text arrives, reopened: the newest text is in view.
+    ask.close(); m.stream(new Array(150).join("Another example line.\n")); q(".xbt-fab").click(); await sleep(60);
+    out.long.afterReopen = atEnd();
+    press("stop");
+    out.stops = m.log.stops;
+    m.answer("", "Stopped.");
+    // New chat empties the conversation and keeps what is typed.
+    type("kept draft"); press("new");
+    out.fresh = windowSnap("new chat");
+    out.newChats = m.log.newChats;
+    // Try again: an answer that ended with no text offers it; pressing it asks the same question once more, in place.
+    type("a question that fails"); press("send"); type("half typed");
+    m.answer("", "Claude could not answer just now. Reference: XB-TEST-1");
+    out.failed = windowSnap("failed");
+    m.log.refuse = true; press("retry");
+    out.retryRefused = windowSnap("retry refused by the page");
+    m.log.refuse = false;
+    part("retry").focus(); press("retry");
+    out.retrying = windowSnap("retrying");
+    m.answer("Partial example", "Answer interrupted.", true);
+    out.partial = windowSnap("cut short");
+    press("retry"); m.answer("Example answer 2");
+    out.retried = windowSnap("answered after retry");
+    // The page can say that asking again cannot help; and an earlier failure loses its button once the chat moves on.
+    type("switched off"); press("send"); m.answer("", "Ask Claude is turned off for this page.", false);
+    out.noRetry = windowSnap("no retry");
+    type("fails again"); press("send"); m.answer("", "No.");
+    type("moves on"); press("send"); m.answer("Example answer 3");
+    out.movedOn = windowSnap("moved on");
+    out.sent = m.log.sent;
+    // What a chat leaves in the browser: nothing.
+    type("a draft being typed");
+    out.kept = { local: Object.assign({}, localStorage), session: Object.assign({}, sessionStorage), cookies: cookies, state: history.state, databases: databases };
+    type("");
+    // Printed, open or closed: the page prints and the chat does not. The print rules are switched on to look.
+    out.printed = printed(); press("close"); out.printedClosed = printed(); q(".xbt-fab").click();
+    press("close");
+    out.closed = windowSnap("closed by X");
+    // The splash hides both until every file has loaded.
+    var s = splash(fakeFiles(EIGHT.slice(0, 2), {}), { onReady: function () {} });
+    out.locked = windowSnap("locked").bubbles.length;
+    await s.ctl.start();
+    out.unlocked = windowSnap("unlocked").bubbles.length;
+  }
+
+  // A page with a column of its own width.
+  function pageWidthFlow() {
+    var m = mountWindow();
+    document.documentElement.style.setProperty("--xbt-page-w", "900px");
+    q(".wrap").style.maxWidth = "900px";
+    out.closed = windowSnap("closed");
+    m.ask.open();
+    out.opened = windowSnap("opened");
+  }
+
+  // A very short screen: what must stay on it, with the starter questions, a refused question and a long draft.
+  async function shortFlow() {
+    var m = mountWindow();
+    m.ask.setStatus("Example model 1.0, High reasoning, uses your Claude usage");
+    m.ask.open();
+    function boxes(label) {
+      var got = { label: label, window: rect(q(".xbt-chat")), bubble: rect(q(".xbt-fab")), viewport: viewport() };
+      ["new", "close", "input", "send", "status"].forEach(function (n) { got[n] = visible(part(n)) ? rect(part(n)) : null; });
+      // The status line's own text, not the room around it.
+      var r = document.createRange(); r.selectNodeContents(part("status")); got.statusText = rect(r);
+      got.reason = visible(part("reason")) ? rect(part("reason")) : null;
+      got.starters = visible(part("starters")) ? { rect: rect(part("starters")), sideways: part("starters").scrollWidth - part("starters").clientWidth, scrolls: part("starters").scrollHeight > part("starters").clientHeight + 1,
+                                                   can: getComputedStyle(part("starters")).overflowY } : null;
+      got.log = visible(part("log")) ? rect(part("log")) : null;
+      return got;
+    }
+    out.short = [boxes("starters")];
+    m.ask.showError("Example reason why the question was not sent.", "XB-TEST-1");
+    type(new Array(30).join("a long draft\n"));
+    out.short.push(boxes("starters, a reason and a long draft"));
+    type("");
+    type("one question"); press("send"); m.answer(new Array(60).join("Example line of a long answer.\n"));
+    out.short.push(boxes("an answer"));
+  }
+
+  // An answer with a table wider than the window: the browser lets Tab stop on what scrolls sideways.
+  function wideTableFlow() {
+    var m = mountWindow();
+    m.ask.open();
+    m.ask.addMessage({ role: "user", text: "Which example item sold best, by month?" });
+    var reply = m.ask.addMessage({ role: "assistant", text: "Example", actions: [{ label: "Copy", onClick: function () {} }] });
+    reply.el.querySelector(".xbt-body").innerHTML = '<div id="wide" style="overflow-x:auto"><table><tbody><tr>' +
+      pad(40, '<td style="white-space:nowrap">Example month #</td>') + "</tr></tbody></table></div>";
+    var wide = q("#wide"), nw = part("new");
+    // What a Tab does from el: taken by the page (and where it put focus), or left to the browser.
+    function tab(el, shift) {
+      el.focus();
+      var on = document.activeElement === el, taken = key(el, "Tab", shift);
+      return { on: on, taken: taken, focused: document.activeElement === el ? "same" : name(document.activeElement) };
+    }
+    out.wide = { scrolls: wide.scrollWidth > wide.clientWidth, tab: tab(wide), shiftTab: tab(wide, true),
+                 last: tab(q(".xbt-fab")), first: tab(nw, true) };
+    // New chat goes off while it has focus (Claude starts to answer): no control comes before it in the window.
+    nw.focus(); m.ask.setState({ busy: true });
+    out.off = { disabled: nw.disabled, on: document.activeElement === nw, taken: key(nw, "Tab", true), focused: name(document.activeElement) };
+  }
+
+  // The bubble against what a page draws at its bottom right: a table's last row, an export button.
+  async function clearFlow() {
+    var m = mountWindow(), main = q("#main"), fab = q(".xbt-fab"), W = document.documentElement.clientWidth;
+    function hits(el) {
+      var a = rect(fab), b = rect(el);
+      return a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+    }
+    // Two frames, then end the 0.16 s move, which has no frames to run on (see requestAnimationFrame above).
+    function frame() { return new Promise(function (r) { requestAnimationFrame(r); }); }
+    async function settle() { await frame(); await frame(); fab.getAnimations().forEach(function (a) { a.finish(); }); }
+    main.innerHTML = '<div style="width:100%"><table style="width:100%;border-collapse:collapse"><tbody>' +
+      pad(60, "<tr><td>Example item #</td><td style=\"text-align:right\">12#</td></tr>") + "</tbody></table></div>" +
+      '<div style="display:flex;justify-content:flex-end;margin-top:12px"><button type="button" class="xbt-btn" id="xport">Export to Excel</button></div>' +
+      '<div style="height:900px">Example text</div><table id="t2" style="width:100%"><tbody>' + pad(3, "<tr><td>Row #</td><td style=\"text-align:right\">#</td></tr>") + "</tbody></table>";
+    var row = q("#main table tr:last-child"), xport = q("#xport"), end = q("#t2 tr:last-child");
+    out.clear = [];
+    // Bring each one to the bubble's own place on screen, at several offsets, and read both boxes.
+    var home = window.innerHeight - 16 - rect(fab).height / 2;
+    for (var i = 0; i < 2; i++) {
+      var el = [row, xport][i];
+      for (var d = -24; d <= 24; d += 12) {
+        window.scrollTo(0, 0);
+        window.scrollTo(0, rect(el).top + rect(el).height / 2 - home + d);
+        window.dispatchEvent(new Event("scroll"));
+        await settle();
+        // Pressed where it moved to, the window still opens with the bubble in its own place, under the window.
+        if (Math.round(window.innerHeight - rect(fab).bottom) !== 16) {
+          m.ask.open(); await settle();
+          out.raised = { gap: Math.round(rect(fab).top - rect(q(".xbt-chat")).bottom), bottom: Math.round(window.innerHeight - rect(fab).bottom) };
+          m.ask.close(); await settle();
+        }
+        out.clear.push({ el: i ? "export" : "last row", offset: d, hit: hits(el), onScreen: rect(fab).top >= 0 && rect(fab).bottom <= window.innerHeight,
+                         centred: Math.abs(rect(el).top + rect(el).height / 2 - home) < 40 });
+      }
+    }
+    // The end of the page: nothing is left under the bubble, whatever the page's own padding.
+    window.scrollTo(0, document.documentElement.scrollHeight);
+    window.dispatchEvent(new Event("scroll"));
+    await settle();
+    out.endOfPage = { hit: hits(end), hitFoot: hits(q("#foot")), scrolled: window.scrollY > 0, home: Math.round(window.innerHeight - rect(fab).bottom) };
+    // Plain text under it: the bubble rests at its own place.
+    window.scrollTo(0, rect(xport).bottom + window.scrollY + 40 - 0);
+    window.dispatchEvent(new Event("scroll"));
+    await settle();
+    out.rest = Math.round(window.innerHeight - rect(fab).bottom);
+    // A redraw with no scroll: an export button drawn under it moves it.
+    window.scrollTo(0, 0);
+    main.innerHTML = '<div style="height:' + (window.innerHeight * 2) + 'px"></div>';
+    var late = document.createElement("button");
+    late.type = "button"; late.textContent = "Export to Excel";
+    late.style.cssText = "position:absolute;height:40px;width:140px;left:" + (W - 170) + "px;top:" + (window.innerHeight - 60) + "px";
+    main.appendChild(late);
+    await settle();
+    out.redraw = hits(late);
+  }
+
+  function sheetState() {
+    var sheet = q("#ctrls .xbt-sheet"), chip = q("#ctrls .xbt-chip"), active = document.activeElement;
+    return { open: !!sheet && q("#ctrls .xbt-ctl").classList.contains("xbt-open"), shown: !!sheet && visible(sheet) && getComputedStyle(sheet).position === "fixed",
+             role: sheet.getAttribute("role"), modal: sheet.getAttribute("aria-modal"), labelledBy: sheet.getAttribute("aria-labelledby"),
+             chipExpanded: chip.getAttribute("aria-expanded"), focused: active ? name(active) : "",
+             focusOnChip: active === chip, focusVisible: !!active && active !== document.body && active.getClientRects().length > 0,
+             focusInRow: !!active && !!active.closest("#ctrls .xbt-controls") };
+  }
+  // The phone's filter sheet against the bubble and the chat window.
+  function sheetFlow() {
+    var m = mountWindow(), W = window.innerWidth;
+    q('[data-xbt-tab="sales"]').click();
+    var chip = q("#ctrls .xbt-chip"), b = rect(q(".xbt-fab"));
+    chip.focus(); chip.click();
+    out.sheet = { state: sheetState() };
+    out.sheet.overBubble = topAt((b.left + b.right) / 2, (b.top + b.bottom) / 2);
+    out.sheet.overPage = topAt(W / 2, 20);
+    // Tab and Shift+Tab stay inside the open sheet.
+    var list = Array.prototype.filter.call(q("#ctrls .xbt-sheet").querySelectorAll("button, select, textarea, input"), function (el) {
+      return visible(el) && !el.disabled && el.tabIndex >= 0;
+    });
+    var first = list[0], last = list[list.length - 1];
+    last.focus(); key(last, "Tab");
+    out.sheet.tabFromLast = { focused: name(document.activeElement), isFirst: document.activeElement === first };
+    first.focus(); key(first, "Tab", true);
+    out.sheet.shiftTabFromFirst = { focused: name(document.activeElement), isLast: document.activeElement === last };
+    // The chat opened over the open sheet goes on top of it.
+    m.ask.open();
+    out.sheet.askOverSheet = topAt(W / 2, window.innerHeight / 2);
+    m.ask.close();
+    out.sheet.afterAskClose = sheetState();
+    key(document.activeElement, "Escape");
+    out.sheetClosed = sheetState();
   }
   // Changes the frame's width and resolves with snap() once the width-change event has come and gone,
-  // or null if none came. The test runs these scenarios each in a Chrome of its own: other frames
-  // would take the page's focus in the meantime. Headless Chrome draws a frame (and sends media query
-  // changes) only when something asks for one, so a running animation keeps frames coming meanwhile.
+  // or null if none came. The test runs this scenario in a Chrome of its own: other frames would take the
+  // page's focus in the meantime. Headless Chrome draws a frame (and sends media query changes) only when
+  // something asks for one, so a running animation keeps frames coming meanwhile.
   function resizeFrame(w, snap) {
     var pump = document.createElement("div");
     pump.style.cssText = "position:fixed;left:0;top:0;width:2px;height:2px;pointer-events:none;animation:xbt-spin 1s linear infinite";
@@ -608,137 +931,10 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
       return changed ? sleep(50).then(snap) : null;
     }).then(function (res) { pump.remove(); return res; });
   }
-  function askWhere() {
-    var sec = q(".xbt-ask");
-    return sec.closest("#askcol") ? "column" : sec.closest(".xbt-dock") ? "dock" : "other";
-  }
-  function inlineSnap(label) {
-    var sec = q(".xbt-ask"), input = q('.xbt-ask [data-xbt="input"]'), bar = q(".xbt-askbar"), fab = q(".xbt-fab");
-    var active = document.activeElement;
-    return {
-      label: label, viewport: viewport(), where: askWhere(), placement: null, phone: window.matchMedia(T.PHONE_QUERY).matches,
-      askShown: visible(sec), inlineClass: sec.classList.contains("xbt-ask-inline"),
-      dockOpen: visible(q(".xbt-dock")), dockModal: q(".xbt-dock").getAttribute("aria-modal"),
-      barShown: visible(bar), barRect: visible(bar) ? rect(bar) : null, barName: name(q('[data-xbt="barbtn"]')),
-      barBtnHeight: rect(q('[data-xbt="barbtn"]')).height,
-      fabShown: visible(fab), closeShown: visible(q('.xbt-ask [data-xbt="close"]')),
-      askRect: visible(sec) ? rect(sec) : null, colRect: rect(q("#askcol")), mainRect: rect(q("#main")),
-      headBg: getComputedStyle(q(".xbt-ask-headrow")).backgroundColor,
-      input: input.value, focused: active ? name(active) : "", focusOnInput: active === input,
-      messages: Array.prototype.map.call(document.querySelectorAll(".xbt-ask .xbt-msg .xbt-body"), function (b) { return b.textContent; }),
-      h1: rect(q("#main .demo-h1")), kpis: Array.prototype.map.call(document.querySelectorAll("#main .demo-kpi"), rect),
-      overflow: Array.prototype.filter.call(document.querySelectorAll("#app *, .xbt-dock-root *"), function (el) {
-        return visible(el) && rect(el).right > document.documentElement.clientWidth + 0.5;
-      }).map(function (el) { return el.className || el.tagName; }),
-      targets: targets(document.querySelector(".xbt-dock-root")).concat(visible(sec) ? targets(sec) : []),
-      tabbables: shellTabbables().map(function (t) { return { name: t.name, region: t.region }; })
-    };
-  }
-  function sheetState() {
-    var sheet = q("#ctrls .xbt-sheet"), chip = q("#ctrls .xbt-chip"), active = document.activeElement;
-    return { open: !!sheet && q("#ctrls .xbt-ctl").classList.contains("xbt-open"), shown: !!sheet && visible(sheet) && getComputedStyle(sheet).position === "fixed",
-             role: sheet.getAttribute("role"), modal: sheet.getAttribute("aria-modal"), labelledBy: sheet.getAttribute("aria-labelledby"),
-             chipExpanded: chip.getAttribute("aria-expanded"), focused: active ? name(active) : "",
-             focusOnChip: active === chip, focusVisible: !!active && active !== document.body && active.getClientRects().length > 0,
-             focusInRow: !!active && !!active.closest("#ctrls .xbt-controls") };
-  }
-  // What is drawn at a point: the topmost element's part of the page.
-  function topAt(x, y) {
-    var el = document.elementFromPoint(x, y);
-    if (!el) return "nothing";
-    if (el.closest(".xbt-dock")) return "ask panel";
-    if (el.closest(".xbt-sheet")) return "sheet";
-    if (el.closest(".xbt-sheet-back")) return "sheet backdrop";
-    if (el.closest(".xbt-fab")) return "bubble";
-    if (el.closest(".xbt-askbar")) return "ask bar";
-    return "page";
-  }
-  // The frame is 667px tall (a real phone screen), set by the test, so the first screen is measured as is.
-  async function inlineFlow(theme) {
-    var startW = window.innerWidth;
-    var m = mountInline(theme), ask = m.top.ask;
-    out.home = inlineSnap("home");
-    out.home.placement = ask.placement();
-    out.homeBreakers = layoutBreakers(document.getElementById("app"));
-    // "Ask Claude why": the question goes into the box, and nothing is sent.
-    q("#main [data-why]").focus();
-    q("#main [data-why]").click();
-    out.why = inlineSnap("ask why");
-    out.why.sentCount = m.log.sent.length;
-    out.why.isOpen = ask.isOpen();
-    // A second "Ask why" replaces the text in the box, still unsent.
-    ask.open({ question: "Second example question" });
-    out.why2 = { input: q('.xbt-ask [data-xbt="input"]').value, sentCount: m.log.sent.length };
-    // A draft the viewer typed stays: the question goes on the line after it, and the next "Ask why"
-    // swaps only the question.
-    var box = q('.xbt-ask [data-xbt="input"]');
-    box.value = "Example draft of my own";
-    box.dispatchEvent(new Event("input", { bubbles: true }));
-    ask.open({ question: "Third example question" });
-    out.why3 = { input: box.value, sentCount: m.log.sent.length };
-    ask.open({ question: "Fourth example question" });
-    out.why4 = { input: box.value, sentCount: m.log.sent.length };
-    box.value = "";
-    box.dispatchEvent(new Event("input", { bubbles: true }));
-    ask.open({ question: WHY_Q });
-    // The viewer presses Send: the one way a question reaches the engine.
-    q('.xbt-ask [data-xbt="send"]').click();
-    out.sent = inlineSnap("sent");
-    out.sent.log = m.log.sent.slice();
-    if (ask.isOpen()) ask.close();
-    out.closed = inlineSnap("closed");
-    // Another page: the bubble, with the same conversation in its panel.
-    q('[data-xbt-tab="sales"]').click();
-    out.sales = inlineSnap("sales");
-    out.sales.placement = ask.placement();
-    q(".xbt-fab").click();
-    out.salesOpen = inlineSnap("sales, bubble opened");
-    ask.open({ question: "Example question from Sales" });
-    out.salesWhy = { input: q('.xbt-ask [data-xbt="input"]').value, sentCount: m.log.sent.length };
-    ask.close();
-    out.salesClosed = inlineSnap("sales, closed");
-    // The filter sheet against Ask Claude (phone width shows the chip).
-    var chip = q("#ctrls .xbt-chip");
-    if (visible(chip)) {
-      chip.focus(); chip.click();
-      out.sheet = { state: sheetState() };
-      out.sheet.overBubble = topAt(startW - 40, window.innerHeight - 30);
-      out.sheet.overPage = topAt(startW / 2, 20);
-      // Tab and Shift+Tab stay inside the open sheet.
-      var list = Array.prototype.filter.call(q("#ctrls .xbt-sheet").querySelectorAll("button, select, textarea, input"), function (el) {
-        return visible(el) && !el.disabled && el.tabIndex >= 0;
-      });
-      var first = list[0], last = list[list.length - 1];
-      last.focus(); key(last, "Tab");
-      out.sheet.tabFromLast = { focused: name(document.activeElement), isFirst: document.activeElement === first };
-      first.focus(); key(first, "Tab", true);
-      out.sheet.shiftTabFromFirst = { focused: name(document.activeElement), isLast: document.activeElement === last };
-      // Ask Claude opened from the page over the open sheet goes on top of it.
-      ask.open();
-      out.sheet.askOverSheet = topAt(startW / 2, window.innerHeight / 2);
-      ask.close();
-      out.sheet.afterAskClose = sheetState();
-      key(document.activeElement, "Escape");
-      out.sheetClosed = sheetState();
-    }
-    // Back to Home: the conversation is in the column (or behind the bar) again.
-    q('[data-xbt-tab="home"]').click();
-    out.back = inlineSnap("back home");
-    // A bad placement is refused.
-    try { ask.setPlacement("side"); out.badPlacement = "accepted"; } catch (e) { out.badPlacement = e.code; }
-    // The splash hides the panel in the column too, until every file has loaded.
-    var s = splash(fakeFiles(EIGHT.slice(0, 2), {}), { onReady: function () {} });
-    out.locked = { askShown: visible(q(".xbt-ask")), barShown: visible(q(".xbt-askbar")) };
-    await s.ctl.start();
-    out.unlocked = { askShown: visible(q(".xbt-ask")) || visible(q(".xbt-askbar")) };
-    out.log = m.log;
-  }
-
-  // One width change per frame: headless Chrome sends a frame only its first width change event.
   // The window widens past 640px with the filter sheet open and focus on Done: the sheet closes, Esc is
   // not held by it, and focus goes to a control that is shown, not to the hidden chip.
   async function sheetWiden() {
-    mountInline();
+    mountWindow();
     q('[data-xbt-tab="sales"]').click();
     q("#ctrls .xbt-chip").click();
     q('#ctrls [data-xbt="done"]').focus();
@@ -752,30 +948,16 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
       return st;
     });
   }
-  // The width changes with the panel in use: the conversation, a draft in the box and focus move along.
-  async function askResize(toW) {
-    var m = mountInline(), ask = m.top.ask;
-    ask.open({ question: WHY_Q });
-    q('.xbt-ask [data-xbt="send"]').click();
-    if (window.innerWidth <= 640) q(".xbt-askbar button").click(); else q('.xbt-ask [data-xbt="input"]').focus();
-    q('.xbt-ask [data-xbt="input"]').value = "Example draft";
-    out.before = inlineSnap("before");
-    out.before.isOpen = ask.isOpen();
-    out.after = await resizeFrame(toW, function () {
-      var a = inlineSnap("after");
-      a.isOpen = ask.isOpen();
-      a.htmlClass = document.documentElement.className;
-      return a;
-    });
-    out.log = m.log;
-  }
 
   var scenarios = {
-    inline: function () { return inlineFlow(); },
-    "inline-dark": function () { return inlineFlow("dark"); },
-    "inline-sheet-widen": sheetWiden,
-    "inline-ask-widen": function () { return askResize(1280); },
-    "inline-ask-narrow": function () { return askResize(375); },
+    chat: function () { return windowFlow(); },
+    "chat-dark": function () { return windowFlow("dark"); },
+    "chat-page-width": pageWidthFlow,
+    "chat-short": shortFlow,
+    "chat-wide-table": wideTableFlow,
+    "chat-clear": clearFlow,
+    "chat-sheet": sheetFlow,
+    "chat-sheet-widen": sheetWiden,
     shell: function () { shellFlow(); },
     "shell-dark": function () { shellFlow("dark"); },
     // A page redraws its controls row on every page change: only the newest mount may answer a change.
@@ -798,8 +980,8 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
       out.calls = calls; out.brand = ctl.value("brand");
       out.summary = q('[data-xbt-filter="brand"] .xbt-multi-val').textContent;
     },
-    top: function () { var m = mountFull(); out.top = measureTop(); out.dock = dockFlow(m); },
-    "top-dark": function () { var m = mountFull("dark"); out.top = measureTop(); out.dock = dockFlow(m); },
+    top: function () { var m = mountFull(); out.top = measureTop(); out.chat = chatFlow(m); },
+    "top-dark": function () { var m = mountFull("dark"); out.top = measureTop(); out.chat = chatFlow(m); },
     // Every waiting state of the open chat, wired the way the AR/AP tracker wires its engine: on Send
     // it adds the question, adds an empty answer, sets busy, then streams text into the answer.
     "ask-waits": async function () {
@@ -816,8 +998,8 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
           }
         }
       });
-      var ask = top.ask, input = q('.xbt-dock [data-xbt="input"]');
-      function sendQ(t) { input.value = t; q('.xbt-dock [data-xbt="send"]').click(); }
+      var ask = top.ask, input = q('.xbt-chat [data-xbt="input"]');
+      function sendQ(t) { input.value = t; q('.xbt-chat [data-xbt="send"]').click(); }
       ask.open();
       out.steps.push(waitSnap("opened before ready"));
       ask.setState({ ready: true });
@@ -828,7 +1010,7 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
       out.steps.push(waitSnap("slow first answer"));
       reply.setText("Partial example answer");
       out.steps.push(waitSnap("first text"));
-      reply.setMeta("Answered by Opus 5.5", false);
+      reply.setMeta("Answered by Example model", false);
       ask.setState({ busy: false });
       out.steps.push(waitSnap("answered"));
       sendQ("Second example question");
@@ -854,10 +1036,10 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
       sendQ("Fifth example question");
       ask.clear();
       await sleep(250);
-      out.afterClear = { messages: document.querySelectorAll(".xbt-dock .xbt-msg").length };
+      out.afterClear = { messages: document.querySelectorAll(".xbt-chat .xbt-msg").length };
     },
     // The splash hides the bubble until every file has loaded.
-    "dock-lock": async function () {
+    "chat-lock": async function () {
       var m = mountFull();
       var log = {}, s = splash(fakeFiles(EIGHT, log));
       out.steps.push({ label: "locked", bubbleShown: visible(q(".xbt-fab")), htmlClass: document.documentElement.className });
@@ -865,8 +1047,62 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
       out.steps.push({ label: "unlocked", bubbleShown: visible(q(".xbt-fab")), htmlClass: document.documentElement.className });
       m.top.ask.open();
       s.ctl.lock({ key: "po", label: "Purchase orders", error: { code: "denied" } });
-      out.steps.push({ label: "locked while open", bubbleShown: visible(q(".xbt-fab")), dockShown: visible(q(".xbt-dock")),
+      out.steps.push({ label: "locked while open", bubbleShown: visible(q(".xbt-fab")), chatShown: visible(q(".xbt-chat")),
                        bodyMargin: getComputedStyle(document.body).marginRight });
+      // The card has the keyboard: the hidden window takes neither Tab nor Esc, and throws nothing.
+      var errors = [], retryBtn = q('#splash [data-xbt="retry"]');
+      window.addEventListener("error", function (e) { errors.push(e.message); e.preventDefault(); });
+      function taken(el, k, shift) {
+        var ev = new KeyboardEvent("keydown", { key: k, shiftKey: !!shift, bubbles: true, cancelable: true });
+        el.dispatchEvent(ev);
+        return ev.defaultPrevented;
+      }
+      out.lockedKeys = { from: name(document.activeElement), tab: taken(document.activeElement, "Tab"), shiftTab: taken(retryBtn, "Tab", true), esc: taken(retryBtn, "Escape"),
+                         retryShown: visible(retryBtn), errors: errors, stillOpen: m.top.ask.isOpen() };
+    },
+    // One press belongs to the control it started on: what takes that control's place gets nothing from it.
+    "chat-press": async function () {
+      var m = mountWindow(), ask = m.ask, r = out.press = {};
+      // A real press: the browser counts the clicks of a double click in detail, whatever is under the second one.
+      // Returns whether the browser may still act on the mouse going down: take focus, open a list, select a word.
+      function click(el, n) {
+        return ["mousedown", "mouseup", "click"].map(function (t) { return el.dispatchEvent(new MouseEvent(t, { bubbles: true, cancelable: true, detail: n })); })[0];
+      }
+      // Enter held on el: each keydown goes to whatever has focus, and presses it when it is a button (the browser's own default).
+      function hold(el) {
+        el.focus();
+        for (var i = 0; i < 5; i++) {
+          var at = document.activeElement;
+          if (at.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", repeat: i > 0, bubbles: true, cancelable: true })) && at.tagName === "BUTTON") at.click();
+        }
+      }
+      function log() { return { open: ask.isOpen(), sent: m.log.sent.length, stops: m.log.stops, input: part("input").value }; }
+      var fab = q(".xbt-fab"), back = q(".xbt-chat-back"), why = q("#main [data-why]");
+      // The second press lands on the bubble, or on what the window drew there when the bubble had moved up.
+      click(fab, 1); r.downTwice = click(fab, 2); r.bubbleTwice = log(); r.bubbleTwice.focusOnInput = document.activeElement === part("input");
+      click(fab, 1); click(fab, 2); r.bubbleTwiceOpen = log();
+      click(fab, 1); click(back, 2); r.bubbleThenPage = log();
+      type("one question"); click(part("send"), 1); r.downOnStop = click(part("stop"), 2); r.sendTwice = log();
+      click(part("stop"), 1); r.stopOwnPress = log();
+      type("a draft"); click(part("stop"), 1); m.answer("", "Stopped."); click(part("send"), 2); r.stopTwice = log();
+      m.answer("Example"); type("held on Send"); hold(part("send")); r.sendHeld = log();
+      m.answer("", "No."); type(""); hold(part("retry")); r.retryHeld = log();
+      m.answer("Example"); type("held in the box"); hold(part("input")); r.boxHeld = log();
+      m.answer("Example"); hold(part("close")); r.closeHeld = log();
+      why = q("#main [data-why]"); hold(why); r.whyHeld = log();
+      ask.close(); type("a draft"); hold(fab); r.bubbleHeld = log();
+      hold(fab); r.bubbleHeldOpen = log(); ask.open();
+      // Closing with a double click presses nothing on the page underneath.
+      var under = 0; why.addEventListener("click", function () { under++; });
+      type(""); click(part("close"), 1); r.downUnder = click(why, 2); r.closeTwice = log(); r.under = under;
+      // A double click on one thing is that thing's own: it selects a word in a question, an answer or the box.
+      ask.open(); type("two words");
+      r.selects = [q(".xbt-chat .xbt-user .xbt-body"), q(".xbt-chat .xbt-assistant .xbt-body"), part("input")].map(function (el) { return click(el, 1) && click(el, 2); });
+      ask.close();
+      // The page's own controls keep their double clicks, also when a redraw puts a new control there.
+      var a = document.createElement("button"), b = document.createElement("button"), got = 0;
+      q("#main").append(a, b); b.addEventListener("click", function () { got++; });
+      click(a, 1); click(b, 2); r.pageOwn = got;
     },
     multi: function () {
       var calls = [];
@@ -919,19 +1155,22 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
       out.viewport = viewport();
     },
     "ask-states": function () {
-      var calls = { stop: 0, newChat: 0, picks: [] }, sent = [];
-      try { localStorage.removeItem("xb.dash.ask.pick"); } catch (e) { /* no store */ }
-      var ask = T.mountAsk(document.getElementById("top"), {
+      var calls = { stop: 0, newChat: 0 }, sent = [];
+      var ask = T.mountAskChat(document.body, {
         idPrefix: "s", starters: ["Compare <brand> by size", "Second starter"],
         onSend: function (t) { sent.push(t); return t.indexOf("keep") >= 0 ? false : undefined; },
-        onStop: function () { calls.stop++; }, onNewChat: function () { calls.newChat++; }, onPick: function (p) { calls.picks.push(p); }
+        onStop: function () { calls.stop++; }, onNewChat: function () { calls.newChat++; }
       });
       var input = q('[data-xbt="input"]');
+      ask.open();
       out.steps.push(askSnap("waiting"));
       input.value = "early question"; q('[data-xbt="send"]').click();
       out.steps.push(askSnap("send while waiting"));
       ask.setState({ ready: true });
       out.steps.push(askSnap("ready"));
+      ask.setStatus("Example model, uses your Claude usage");
+      out.steps.push(askSnap("status set by the page"));
+      input.value = "";
       q('[data-xbt="starters"] button').click();
       out.starter = { value: input.value, selStart: input.selectionStart, selEnd: input.selectionEnd, focused: document.activeElement === input };
       input.value = "line one"; key(input, "Enter", true);
@@ -947,7 +1186,7 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
       out.steps.push(askSnap("busy"));
       q('[data-xbt="stop"]').click();
       reply.setText("Answer **one**");
-      reply.setMeta("Answered by Opus 5.5", false);
+      reply.setMeta("Answered by Example model", false);
       ask.setState({ busy: false });
       out.userHtml = q(".xbt-user .xbt-body").innerHTML;
       out.steps.push(askSnap("answered"));
@@ -959,19 +1198,11 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
       out.steps.push(askSnap("error kept until the next question"));
       input.value = "next question"; q('[data-xbt="send"]').click();
       out.steps.push(askSnap("sent after error"));
-      var model = q('[data-xbt="model"]');
-      model.value = "haiku"; model.dispatchEvent(new Event("change", { bubbles: true }));
-      var stored = null;
-      try { stored = localStorage.getItem("xb.dash.ask.pick"); } catch (e) { stored = "blocked"; }
-      out.steps.push(askSnap("haiku picked"));
       q('[data-xbt="new"]').click();
       out.steps.push(askSnap("new chat"));
       ask.setState({ available: false });
       out.steps.push(askSnap("not available"));
-      out.calls = calls; out.sent = sent; out.stored = stored;
-      // A second mount reads the stored choice back.
-      var again = T.mountAsk(document.createElement("div"), { idPrefix: "s2" });
-      out.reloadedPick = again.getPick();
+      out.calls = calls; out.sent = sent;
     },
     "splash-ok": async function () {
       var log = {}, s = splash(fakeFiles(EIGHT, log));
@@ -1002,13 +1233,17 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
       out.ok = res.ok; out.ready = s.ready;
     },
     "splash-slow": async function () {
-      var spec = EIGHT.map(function (f) { return Object.assign({}, f, { ms: f.key === "days" ? 600 : 10 }); });
-      var log = {}, s = splash(fakeFiles(spec, log), { slowAfterMs: 100 });
+      var spec = EIGHT.map(function (f) { return Object.assign({}, f, { ms: f.key === "days" ? 3000 : 10 }); });
+      var log = {}, s = splash(fakeFiles(spec, log), { slowAfterMs: 400 });
       var p = s.ctl.start();
       await sleep(50);
       out.steps.push(splashSnap("before slow line"));
-      await sleep(250);
-      out.steps.push(splashSnap("slow"));
+      // Wait for the state, not a fixed time: a slow runner may still be loading another file at a fixed mark.
+      var t0 = Date.now(), snap = splashSnap("slow");
+      while (Date.now() - t0 < 2500 && (!snap.slow || snap.rows.filter(function (r) { return r[1] === "Loading" || r[1] === "Waiting"; }).length !== 1)) {
+        await sleep(20); snap = splashSnap("slow");
+      }
+      out.steps.push(snap);
       await p;
       out.steps.push(splashSnap("done"));
       out.ready = s.ready;
@@ -1089,18 +1324,22 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
   // Only the scenarios defined above may run; any other frame name is an error.
   function pick(n) {
     switch (n) {
-      case "inline": return scenarios.inline;
-      case "inline-dark": return scenarios["inline-dark"];
-      case "inline-sheet-widen": return scenarios["inline-sheet-widen"];
-      case "inline-ask-widen": return scenarios["inline-ask-widen"];
-      case "inline-ask-narrow": return scenarios["inline-ask-narrow"];
+      case "chat": return scenarios.chat;
+      case "chat-dark": return scenarios["chat-dark"];
+      case "chat-page-width": return scenarios["chat-page-width"];
+      case "chat-short": return scenarios["chat-short"];
+      case "chat-wide-table": return scenarios["chat-wide-table"];
+      case "chat-clear": return scenarios["chat-clear"];
+      case "chat-sheet": return scenarios["chat-sheet"];
+      case "chat-sheet-widen": return scenarios["chat-sheet-widen"];
       case "shell": return scenarios.shell;
       case "shell-dark": return scenarios["shell-dark"];
       case "remount": return scenarios.remount;
       case "top": return scenarios.top;
       case "top-dark": return scenarios["top-dark"];
       case "ask-waits": return scenarios["ask-waits"];
-      case "dock-lock": return scenarios["dock-lock"];
+      case "chat-lock": return scenarios["chat-lock"];
+      case "chat-press": return scenarios["chat-press"];
       case "multi": return scenarios.multi;
       case "ask-states": return scenarios["ask-states"];
       case "splash-ok": return scenarios["splash-ok"];

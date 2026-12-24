@@ -16,6 +16,11 @@ Session state (times, codes and counts only, never a token):
   and ``shown`` by the sign-in console, so the next daily run still emails).
 * ``runs``: each run's day, action, code and whether the portal was opened and
   answered with a live session (``alive``), for the keep-alive spacing.
+* ``refused_requests``: for a run the guard stopped, each request that stopped
+  it: method, host, path shape and query keys, never a value or a body.
+* ``copies``: for each shared drive folder (named by a hash of its path), which
+  filed statement is there, or why the last try failed and whether its one
+  alert went out (see drive_copy.py).
 
 The ``attempts`` table of the old password-login version is left untouched in
 an existing state file and no longer written.
@@ -24,14 +29,17 @@ an existing state file and no longer written.
 from __future__ import annotations
 
 import contextlib
+from dataclasses import dataclass
 from datetime import date, datetime, timezone
 import hashlib
 import os
 from pathlib import Path
 import secrets
 import sqlite3
+from typing import Iterable, Mapping
 
 from .errors import CourierError
+from .guard import STOP_SHAPE_KEYS, kept_shape
 
 LOCK_FILENAME = "courier.run.lock"
 STATE_FILENAME = "courier_state.sqlite3"
@@ -78,11 +86,45 @@ CREATE TABLE IF NOT EXISTS runs (
     alive INTEGER NOT NULL DEFAULT 0,
     at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS refused_requests (
+    run_id INTEGER NOT NULL,
+    category TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    method TEXT NOT NULL,
+    host TEXT NOT NULL,
+    path TEXT NOT NULL,
+    query TEXT NOT NULL,
+    count INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS copies (
+    folder TEXT NOT NULL,
+    month TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    copied INTEGER NOT NULL DEFAULT 0,
+    begun INTEGER NOT NULL DEFAULT 0,
+    reason TEXT,
+    alert TEXT,
+    at TEXT NOT NULL,
+    PRIMARY KEY (folder, month, kind)
+);
 """
 
 
 def sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+@dataclass(frozen=True)
+class FiledStatement:
+    """One filed statement file and where its copy to one shared drive folder stands."""
+
+    month: str
+    kind: str
+    filename: str
+    sha256: str
+    copy_begun: bool = False         # an earlier run began this copy and may have left a part of it
+    copy_reason: str | None = None   # why the last try failed; None before the first try
+    copy_alert: str | None = None    # the outcome of its one alert
 
 
 class RunLock:
@@ -195,6 +237,15 @@ class StatementStore:
             result.setdefault(month, []).append(kind)
         return result
 
+    def uncopied(self, folder: str) -> list[FiledStatement]:
+        """The filed statements ``folder`` does not have yet, oldest month first, summary first."""
+        with self._connect() as db:
+            rows = db.execute(
+                "SELECT f.month, f.kind, f.filename, f.sha256, COALESCE(c.begun, 0), c.reason, c.alert "
+                "FROM filed f LEFT JOIN copies c ON c.folder = ? AND c.month = f.month AND c.kind = f.kind "
+                "WHERE COALESCE(c.copied, 0) = 0 ORDER BY f.month, f.kind DESC", (folder,)).fetchall()
+        return [FiledStatement(*row[:4], bool(row[4]), *row[5:]) for row in rows]
+
     def latch(self) -> dict[str, object] | None:
         """The open latch ({id, code, reason, since}), or None when the newest
         session event is a sign-in (or there is none)."""
@@ -224,6 +275,19 @@ class StatementStore:
             row = db.execute("SELECT MAX(day) FROM runs WHERE alive = 1").fetchone()
         return date.fromisoformat(row[0]) if row and row[0] else None
 
+    def last_guard_stop(self) -> dict[str, object] | None:
+        """The newest run that kept a refused request: its day, code and the requests' shapes,
+        masked as today's version masks them (an older version stored more of a path)."""
+        columns = ", ".join(STOP_SHAPE_KEYS)
+        with self._connect() as db:
+            run = db.execute("SELECT id, day, code FROM runs WHERE id = (SELECT MAX(run_id) FROM refused_requests)"
+                             ).fetchone()
+            if run is None:
+                return None
+            rows = db.execute(f"SELECT {columns} FROM refused_requests WHERE run_id = ? ORDER BY rowid",
+                              (run[0],)).fetchall()
+        return {"day": run[1], "code": run[2], "requests": [kept_shape(dict(zip(STOP_SHAPE_KEYS, row))) for row in rows]}
+
     # --- writes ----------------------------------------------------------
 
     def record_sign_in(self, day: date) -> int:
@@ -244,12 +308,32 @@ class StatementStore:
             db.execute("INSERT INTO alerts (event_id, outcome, at) VALUES (?, ?, ?)", (event_id, outcome, _now()))
 
     def record_run(self, day: date, command: str, action: str, month: str | None, code: str,
-                   reason: str | None, alive: bool) -> None:
+                   reason: str | None, alive: bool, refused: Iterable[Mapping[str, object]] = ()) -> None:
+        """``refused``: the shapes of the requests that stopped the run (ReadOnlyGuard.stop_shapes)."""
         with self._connect() as db:
-            db.execute(
+            cursor = db.execute(
                 "INSERT INTO runs (day, command, action, month, code, reason, alive, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (day.isoformat(), command, action, month, code, reason, 1 if alive else 0, _now()),
             )
+            db.executemany(
+                f"INSERT INTO refused_requests (run_id, {', '.join(STOP_SHAPE_KEYS)}) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                [(cursor.lastrowid, *(shape[key] for key in STOP_SHAPE_KEYS)) for shape in refused])
+
+    def record_copy(self, folder: str, statement: FiledStatement, *, copied: bool = False, begun: bool = False,
+                    reason: str | None = None) -> None:
+        """Where one copy stands now. Its alert outcome is kept until the copy succeeds, so a
+        copy that keeps failing is alerted once."""
+        with self._connect() as db:
+            db.execute(
+                "INSERT INTO copies (folder, month, kind, copied, begun, reason, at) VALUES (?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT (folder, month, kind) DO UPDATE SET copied = excluded.copied, begun = excluded.begun, "
+                "reason = excluded.reason, at = excluded.at, alert = CASE excluded.copied WHEN 1 THEN NULL ELSE alert END",
+                (folder, statement.month, statement.kind, int(copied), int(begun), reason, _now()))
+
+    def record_copy_alert(self, folder: str, statements: Iterable[FiledStatement], outcome: str) -> None:
+        with self._connect() as db:
+            db.executemany("UPDATE copies SET alert = ? WHERE folder = ? AND month = ? AND kind = ?",
+                           [(outcome, folder, s.month, s.kind) for s in statements])
 
     def stage(self, month: str, kind: str, filename: str, data: bytes) -> str:
         """File one statement. Returns 'filed' or 'already_filed'; never replaces."""

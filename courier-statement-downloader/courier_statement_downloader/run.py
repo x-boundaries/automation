@@ -3,8 +3,14 @@
 lock -> latch check (no browser while latched; resend the latch's email only
 if it was not delivered) -> choose the action -> profile checks -> open the
 portal with the saved sign-in -> account check -> keep-alive, list or
-download -> validate (all) -> guard check -> stage -> record -> the codes-only
-status file for the daily health check (daily ``run`` only; status.py).
+download -> validate (all) -> guard check -> stage -> copy to the shared drive
+folder (drive_copy.py) -> record -> the codes-only status file for the daily
+health check (daily ``run`` only; status.py).
+
+The copy needs no portal. ``run`` and ``download`` make it whatever the portal
+step ended with (nothing due, latched, stopped), so a copy that failed is tried
+again by the next run. It sends one alert per failed copy. A failed copy turns
+a good or not-yet-listed run into LL_COPY_FAILED; any other stop keeps its code.
 
 Actions:
 
@@ -26,9 +32,10 @@ from __future__ import annotations
 from datetime import date, timedelta
 from typing import Callable, Mapping
 
-from .alert import WRONG_ACCOUNT_REASON, AlertSender, WebhookAlertSender, build_payload
+from .alert import WRONG_ACCOUNT_REASON, AlertSender, WebhookAlertSender, build_copy_payload, build_payload
 from .config import Config
-from .errors import CODES, LATCH_CODES, CourierError
+from .drive_copy import CopyResult, DriveFolder, StatementCopier
+from .errors import CODES, EXIT_NOT_YET, EXIT_OK, LATCH_CODES, CourierError
 from .files import (KINDS, FileInvalid, alert_due, month_key, previous_month, statement_filename,
                     validate_statement)
 from .guard import ReadOnlyGuard
@@ -39,6 +46,7 @@ from .store import ALERT_DONE, RunLock, StatementStore, sha256_hex
 
 PortalFactory = Callable[[Config, ReadOnlyGuard], object]
 COMMANDS = ("run", "keep-alive", "list", "download")
+COPY_COMMANDS = ("run", "download")
 FIRST_DOWNLOAD_DAY = 2   # last month's statement is looked for from the 2nd
 CATCH_UP_LIMIT = 12      # at most this many months in one daily run (the portal lists about a year)
 
@@ -99,6 +107,7 @@ class StatementRun:
         self._shapes = shapes
         self._status = status_file or StatusFile(config.state_dir)
         self._guard = config.build_guard()
+        self._drive = DriveFolder(config.drive_dir) if config.drive_dir else None
         self._alive = False
         self._action = "none"
 
@@ -133,9 +142,11 @@ class StatementRun:
                     # Fail closed with a coded result; the type name only, never its text.
                     code = "LL_UNEXPECTED_ERROR"
                     result["detail"] = type(exc).__name__
+                if command in COPY_COMMANDS and self._drive is not None:
+                    code = self._copy_step(store, self._drive, code, result)
                 result["action"] = self._action
                 store.record_run(self._today, command, self._action, result.get("month"), code, reason,
-                                 self._alive)
+                                 self._alive, refused=self._guard.stop_shapes())
                 if command == "run":
                     self._write_status(store, code, result)
         except CourierError as error:
@@ -157,12 +168,51 @@ class StatementRun:
 
         try:
             last_filed = newest_filed_month(store.filed_months())
+            waiting = None if self._drive is None else len({s.month for s in store.uncopied(self._drive.key)})
             self._status.write(build_status(
                 finished_at=self._status.now(), action=self._action, code=code,
                 keep_alive_only=self._config.keep_alive_only, last_filed_month=last_filed,
-                missed_months=len(result.get("missed") or ())))
+                missed_months=len(result.get("missed") or ()), copies_waiting=waiting))
         except (CourierError, OSError):
             result["status_file"] = "write_failed"
+
+    # --- the copy to the shared drive -------------------------------------
+
+    def _copy_step(self, store: StatementStore, drive: DriveFolder, code: str, result: dict[str, object]) -> str:
+        """Copy what the shared drive folder does not have yet. Returns the run's code."""
+
+        good = CODES[code][0] in (EXIT_OK, EXIT_NOT_YET)
+        try:
+            outcomes = StatementCopier(store, drive).run()
+            failed = [o for o in outcomes if o.reason]
+            result["copy"] = {
+                "copied": [{"month": o.statement.month, "kind": o.statement.kind} for o in outcomes if not o.reason],
+                "failed": [{"month": o.statement.month, "kind": o.statement.kind, "reason": o.reason} for o in failed]}
+            alert = self._send_copy_alert(store, drive, failed)
+            if alert:
+                result["copy"]["alert"] = alert
+        except CourierError as error:
+            result["copy_error"] = error.detail
+            return error.code if good else code
+        except Exception as exc:
+            result["copy_error"] = type(exc).__name__   # the type name only, never its text
+            return "LL_UNEXPECTED_ERROR" if good else code
+        return "LL_COPY_FAILED" if failed and good else code
+
+    def _send_copy_alert(self, store: StatementStore, drive: DriveFolder, failed: list[CopyResult]) -> str | None:
+        """One event for the failed copies whose alert has not gone out yet."""
+
+        new = [o for o in failed if o.statement.copy_alert not in ALERT_DONE]
+        if not new:
+            return None
+        statements = [o.statement for o in new]
+        reasons: dict[str, str] = {}
+        for outcome in new:
+            reasons.setdefault(outcome.statement.month, str(outcome.reason))   # one line a month: its first file's
+        store.record_copy_alert(drive.key, statements, "pending")
+        sent = self._alert_sender.send(build_copy_payload(list(reasons.items()), self._today, self._config.name))
+        store.record_copy_alert(drive.key, statements, sent)
+        return sent
 
     # --- latch and alert -------------------------------------------------
 

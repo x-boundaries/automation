@@ -2,7 +2,7 @@
 
 Tool: `directlocal/xb_member_removals.py`, its AutoCount child `scripts/ac2_member_removals_bridge.ps1` + `scripts/ac2_member_removals.ps1` (profiles `benefit_x1` and `benefit_x1r`), the status wrapper `directlocal/xb_member_removals_status.py` (what the task runs, section 5), the task installer `scripts/install_member_removals_task.ps1`, configs `config/member_removals.example.json` (test book) and `config/member_removals.live.example.json`. Tests: `tests/test_member_removals.py`, `tests/test_member_removals_ps.py`, `tests/test_member_removals_status.py`; the status file example `tests/fixtures/member_removals_status.fake.fixture`.
 
-**Status (23 Dec 2026): expiry live, the rest off.** The task runs hourly at :40 on the AC2 server from a clone of `6b0d02c`, in `apply` since 22 Dec 2026 with `expire_write_enabled` on and at most 3 moves a run. Nobody is due yet (the first real date is in July 2027), so no real member has been moved. Refund revoke and restore are switched off. The test-book rehearsal (X1) passed on 24 Nov 2026. In this repository every write switch defaults to `false` and observe is the default; each VM step in section 6 needs its own owner OK.
+**Status (24 Dec 2026): expiry live, the rest off.** The task runs hourly at :40 on the AC2 server from a clone of `6b0d02c`, in `apply` since 22 Dec 2026 with `expire_write_enabled` on and at most 3 moves a run. A test member with a past date was moved correctly on 24 Dec 2026. No real member is due yet (the first date is in July 2027), so none has been moved. Refund revoke and restore are switched off. The test-book rehearsal (X1) passed on 24 Nov 2026. In this repository every write switch defaults to `false` and observe is the default; each VM step in section 6 needs its own owner OK.
 
 ## 1. What it does, in plain words
 
@@ -33,7 +33,7 @@ Residual gap (Controller, 22 Nov 2026): a refund made more than 60 days after th
 
 **Writes.** One `SaveMember` per member through the child: `INTENT` before the child; `DONE`, `SKIPPED`, `NOT_WRITTEN`, `UNCERTAIN` or `HELD` after. Just before `SaveMember` the child re-reads the member and skips (`type_changed_since_read`, `type_not_in_scope_now`, `changed_since_read`, `not_due_now`) when the type, `LastModified` or `ExpiryDate` is not what the parent read (staff win; tried again next run). The read-back compares every other column by salted digest, `ExpiryDate` included. `UNCERTAIN` is settled only by read-back (`resolve`), never re-sent. `HELD` latches the tool until `release-held`.
 
-**Put back.** A member this tool expired who is `MEMBER` again with the same `ExpiryDate` (a `restore`, or a hand undo) is never expired again until the `ExpiryDate` changes (`put_back_kept`).
+**Put back.** A member this tool expired who is `MEMBER` again with the same `ExpiryDate` (a `restore`, or a hand undo) is never expired again until the `ExpiryDate` changes (`put_back_kept`). When the member core's email step wrote or took back an email on the member after the removal, `restore` skips it as changed since the removal: a person sets the type back by hand.
 
 ## 2. What it never does
 
@@ -98,7 +98,7 @@ python directlocal\xb_member_removals_status.py scheduled --config <config> --st
 
 ## 5. Alerts and who acts (hands-off rule)
 
-Every alert is "no write, logged". It reaches people only through the 07:30 daily health email (`[XB health]`), as one "Member removals" row that ends "Forward this email to Claude", never as a decision email to the owner and never as a per-run or "success" email (owner, 21 Nov 2026: set up once, email only on errors to fix). There is no daily summary block and no real-time email for this tool (Controller, 14 Dec 2026). **The health line must be on before any write switch** (step HR1b before X4).
+Every alert is "no write, logged". It reaches people only through the 07:30 daily health email (`[ Daily Health ]`), as one "Member removals" row that ends "Forward this email to Claude", never as a decision email to the owner and never as a per-run or "success" email (owner, 21 Nov 2026: set up once, email only on errors to fix). There is no daily summary block and no real-time email for this tool (Controller, 14 Dec 2026). **The health line must be on before any write switch** (step HR1b before X4).
 
 **How the health line gets its facts.** The task runs the status wrapper, not the tool directly:
 

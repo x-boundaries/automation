@@ -29,8 +29,9 @@ from courier_statement_downloader.run import run_command
 from courier_statement_downloader.store import STATE_FILENAME, StatementStore
 from tests.fixtures.fake_files import fake_html, fake_pdf, fake_xlsx
 from tests.fixtures.session_fakes import RecordingSender, private_profile
-from tests.fixtures.synthetic_portal import (FAKE_ACCOUNT_NAME, OTHER_ACCOUNT_NAME, STORE_KEYS, FakeFileStore,
-                                             Scenario, SyntheticPortal, owner_sign_in, portal_config)
+from tests.fixtures.synthetic_portal import (FAKE_ACCOUNT_NAME, OTHER_ACCOUNT_NAME, STORE_KEYS, TELEMETRY_PATHS,
+                                             FakeFileStore, Scenario, SyntheticPortal, owner_sign_in,
+                                             portal_config)
 
 try:
     import playwright  # noqa: F401
@@ -411,6 +412,9 @@ class PortalSyntheticTests(unittest.TestCase):
         portal, result = self.run_case(Scenario(telemetry_on_load=True))
         self.assertEqual(result["code"], "LL_GUARD_BLOCKED")
         self.assertEqual(portal.count("POST", "/api/telemetry"), 0)
+        stop = StatementStore(self.root / "state", self.root / "staging").last_guard_stop()
+        self.assertEqual([(r["reason"], r["method"], r["host"], r["path"]) for r in stop["requests"]],
+                         [("write_not_allowed", "POST", "{n}.{n}.{n}.{n}", "/api/telemetry")])  # host digits masked
 
         self.fresh_root()
         quiet = {"quiet_writes": [{"purpose": "ignored", "method": "POST", "host": "127.0.0.1",
@@ -553,15 +557,25 @@ class PortalSyntheticTests(unittest.TestCase):
 
     QUIET = [{"purpose": "ignored", "method": "POST", "host": "127.0.0.1", "path": "/api/v{n}/collect"},
              {"purpose": "ignored", "method": "POST", "host": "127.0.0.1", "path": "/cdn-cgi/rum"},
-             {"purpose": "ignored", "method": "POST", "host": "127.0.0.1", "path": "/api/{n}/envelope/"}]
+             {"purpose": "ignored", "method": "POST", "host": "127.0.0.1", "path": "/api/{n}/envelope/"},
+             {"purpose": "ignored", "method": "POST", "host": "127.0.0.1",
+              "path": "/v{n}/projects/example-app/installations/{id}/authTokens:generate"}]
 
     def test_quiet_telemetry_patterns_are_refused_without_stopping(self) -> None:
         portal, result = self.run_case(Scenario(telemetry_patterns=True), command="list",
                                        guard={"quiet_writes": self.QUIET})
         self.assertEqual(result["code"], "LL_OK", result)
-        for path in ("/api/v2/collect", "/cdn-cgi/rum", "/api/4501/envelope/"):
+        for path in TELEMETRY_PATHS:
             self.assertEqual(portal.count("POST", path), 0)
         self.assertEqual({r["reason"] for r in result["guard"]["refused"]}, {"quiet_refused"})
+
+    def test_the_token_request_alone_stops_the_run_when_it_is_not_listed(self) -> None:
+        portal, result = self.run_case(Scenario(telemetry_patterns=True), command="list",
+                                       guard={"quiet_writes": self.QUIET[:-1]})
+        self.assertEqual(result["code"], "LL_GUARD_BLOCKED", result)
+        self.assertEqual({r["path"].rpartition("/")[2] for r in result["guard"]["refused"]
+                          if r["reason"] != "quiet_refused"}, {"authTokens:generate"})
+        self.assertEqual(portal.count("POST", TELEMETRY_PATHS[-1]), 0)
 
     def test_telemetry_without_quiet_entries_stops_the_run(self) -> None:
         _, result = self.run_case(Scenario(telemetry_patterns=True), command="list")

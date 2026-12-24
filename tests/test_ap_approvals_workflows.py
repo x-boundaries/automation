@@ -20,6 +20,7 @@ import base64
 import datetime as dt
 import email
 import email.policy
+import functools
 import hashlib
 import json
 from pathlib import Path
@@ -110,7 +111,38 @@ def assert_poster_accepts_approved(test: unittest.TestCase, approved: dict) -> N
     assert_poster_accepts_payload(test, approved["payload"])
 
 
-HARNESS = r"""
+# What n8n's HTTP Request step (4.2) hands to the next step, from n8n's source at tag n8n@3.6.4. A test only says what
+# Google answers ({ statusCode, body }); the committed step's own response settings decide which field it lands in.
+# - The request (legacy-request.ts, axios/legacy.ts, axios 1.20.0 lib/adapters/http.js and lib/defaults/index.js): for a
+#   text response as for a JSON one, the answer is read as UTF-8 without its byte-order mark and parsed when it is JSON;
+#   an empty answer is undefined. Never Error keeps an error status as an ordinary answer.
+# - The step (HttpRequestV3.node.ts, execute): a text response goes into the field `outputPropertyName` names, `data`
+#   when it is not set, and never into `body`; a parsed JSON text is written out again (toText), so spacing and the last
+#   line break are not the file's own. A JSON response goes into `body`, and text that is not JSON is an error.
+# Every AP step asks for text or JSON, the full response and Never Error; any other setting stops the test.
+HTTP_ANSWER = r"""
+const httpItem = ({ params, reply }) => {
+  const { responseFormat, fullResponse, neverError, outputPropertyName = 'data' } = params.options.response.response;
+  if (!['text', 'json'].includes(responseFormat) || fullResponse !== true || neverError !== true || params.contentType === 'raw') {
+    throw new Error('response settings this pretend HTTP step does not know');
+  }
+  const rest = { headers: {}, statusCode: reply.statusCode, statusMessage: '' };
+  let body = reply.text.replace(/^\uFEFF/, '');
+  try { body = JSON.parse(body); } catch (error) { /* not JSON: it stays text */ }
+  if (body === '') body = undefined;
+  if (responseFormat === 'text') {
+    return { json: { [outputPropertyName]: typeof body === 'object' && body !== null ? JSON.stringify(body) : body, ...rest } };
+  }
+  if (typeof body === 'string') {
+    if (body.trim() !== '') return { json: { error: 'Response body is not valid JSON. Change "Response Format" to "Text"' } };
+    body = {};
+  }
+  return { json: { body, ...rest } };
+};
+const received = (item) => (item && item.http ? httpItem(item.http) : item);
+"""
+
+HARNESS = HTTP_ANSWER + r"""
 const fs = require('fs');
 const [casesPath] = process.argv.slice(2);
 const cases = JSON.parse(fs.readFileSync(casesPath, 'utf8'));
@@ -122,12 +154,12 @@ const RealDate = Date;
   const results = [];
   for (const c of cases) {
     const node = load(c.workflow).nodes.find((n) => n.name === c.node);
-    const refs = c.refs || {};
+    const refs = Object.fromEntries(Object.entries(c.refs || {}).map(([name, items]) => [name, items.map(received)]));
     const $ = (name) => {
       if (!(name in refs)) throw new Error('node not executed: ' + name);
       return { first: () => refs[name][0], all: () => refs[name] };
     };
-    const input = c.input || [];
+    const input = (c.input || []).map(received);
     if (c.now_ms) {
       globalThis.Date = class extends RealDate {
         constructor(...args) { if (args.length === 0) super(c.now_ms); else super(...args); }
@@ -158,8 +190,8 @@ def run_cases(cases: list[dict]) -> list[dict]:
         script.write_text(HARNESS, encoding="utf-8")
         cases_path = Path(temp) / "cases.json"
         cases_path.write_text(json.dumps(cases), encoding="utf-8")
-        done = subprocess.run([node, str(script), str(cases_path)], capture_output=True, text=True, timeout=120,
-                              check=False)
+        done = subprocess.run([node, str(script), str(cases_path)], capture_output=True, encoding="utf-8",
+                              timeout=120, check=False)
     if done.returncode != 0:
         raise AssertionError(done.stderr[-2000:])
     return json.loads(done.stdout)
@@ -174,9 +206,38 @@ def run_items(workflow: Path, node: str, items: list[dict], refs: dict, now_ms: 
     return run_cases([{"workflow": str(workflow), "node": node, "input": items, "refs": refs, "now_ms": now_ms}])[0]
 
 
+@functools.lru_cache(maxsize=None)
+def export(workflow: Path) -> dict:
+    return json.loads(workflow.read_text(encoding="utf-8"))
+
+
+def http_steps(workflow: Path) -> dict[str, dict]:
+    """The parameters of the workflow's HTTP Request steps, by name."""
+    return {n["name"]: n["parameters"] for n in export(workflow)["nodes"] if n["type"] == "n8n-nodes-base.httpRequest"}
+
+
+def http_before(workflow: Path, node: str) -> str | None:
+    """The HTTP Request step whose answer the node gets as its input, if there is one."""
+    steps = http_steps(workflow)
+    found = [name for name, links in export(workflow)["connections"].items() if name in steps
+             and any(link["node"] == node for link in links["main"][0])]
+    assert len(found) <= 1, (node, found)
+    return found[0] if found else None
+
+
+def step_item(workflow: Path, step: str | None, value: dict) -> dict:
+    """One item of a step. Google's answer { statusCode, body } becomes what the committed HTTP step makes of it."""
+    if "statusCode" not in value:
+        return j(value)
+    assert step in http_steps(workflow) and set(value) == {"statusCode", "body"}, (step, "is not an HTTP step's answer")
+    text = value["body"] if isinstance(value["body"], str) else json.dumps(value["body"])
+    return {"http": {"params": http_steps(workflow)[step], "reply": {"statusCode": value["statusCode"], "text": text}}}
+
+
 def run(workflow: Path, node: str, input_items=None, refs=None, now_ms: int | None = NOW_MS) -> dict:
-    return run_items(workflow, node, [j(i) for i in input_items or []],
-                     {k: [j(i) for i in v] for k, v in (refs or {}).items()}, now_ms)
+    before = http_before(workflow, node)
+    return run_items(workflow, node, [step_item(workflow, before, i) for i in input_items or []],
+                     {k: [step_item(workflow, k, i) for i in v] for k, v in (refs or {}).items()}, now_ms)
 
 
 def out(workflow: Path, node: str, input_items=None, refs=None, now_ms: int | None = NOW_MS) -> list[dict]:
@@ -226,10 +287,7 @@ def validate_row(request: dict, settings: dict | None = None) -> dict:
 
 def sheet(rows: list[dict], headers: list[str] = HEADERS) -> dict:
     """A Sheets values.get answer (UNFORMATTED_VALUE): row 1 headers, then each row's cells in header order."""
-    values = [list(headers)]
-    for row in rows:
-        values.append([row.get(name, "") for name in headers])
-    return {"statusCode": 200, "body": {"range": "'Approvals'!A1:Z1000", "majorDimension": "ROWS", "values": values}}
+    return {"statusCode": 200, "body": value_range("Approvals", table(headers, rows))}
 
 
 def sheet_row(row_id: str, status: str = "WAITING", status_at: str | None = None, approve=False, undo=False,
@@ -249,15 +307,27 @@ def table(headers: list[str], rows: list[dict]) -> list[list]:
     return [list(headers)] + [[row.get(name, "") for name in headers] for row in rows]
 
 
+def value_range(tab: str, values: list[list]) -> dict:
+    """A Sheets ValueRange. Google leaves out the empty cells at the end of a row, the empty rows at the end of the
+    range, and `values` itself when the range is empty."""
+    rows = [list(row) for row in values]
+    for row in rows:
+        while row and row[-1] == "":
+            row.pop()
+    while rows and not rows[-1]:
+        rows.pop()
+    return {"range": tab + "!A1:Z1000", "majorDimension": "ROWS", **({"values": rows} if rows else {})}
+
+
 def batch(rows: list[dict], headers: list[str] = HEADERS, suppliers: list[dict] | None = None,
           lists: list[dict] | None = None, tab_values: dict | None = None) -> dict:
     """A Sheets values.batchGet answer of the Approvals, Suppliers and Lists tabs (Add Row and Sync read all three).
     tab_values replaces a tab's raw values (a damaged header)."""
     raw = tab_values or {}
     return {"statusCode": 200, "body": {"spreadsheetId": SHEET_ID, "valueRanges": [
-        {"range": "'Approvals'!A1:Z1000", "values": sheet(rows, headers)["body"]["values"]},
-        {"range": "'Suppliers'!A1:Z1000", "values": raw.get("Suppliers", table(SUPPLIER_HEADERS, suppliers or []))},
-        {"range": "'Lists'!A1:Z1000", "values": raw.get("Lists", table(LISTS_HEADERS, lists or []))}]}}
+        value_range("Approvals", table(headers, rows)),
+        value_range("Suppliers", raw.get("Suppliers", table(SUPPLIER_HEADERS, suppliers or []))),
+        value_range("Lists", raw.get("Lists", table(LISTS_HEADERS, lists or [])))]}}
 
 
 class GeneratedCodeTests(unittest.TestCase):
@@ -612,6 +682,27 @@ class SaveQueueFileTests(unittest.TestCase):
         self.assertEqual([{"outcome": "saved", "reason": "", "file_id": "FILE_EXISTING_01"}],
                          out(SAVE, "Check File Saved", [{"statusCode": 200, "body": back}], refs))
         self.assertIn("checksum", error(SAVE, "Check File Saved", [{"statusCode": 200, "body": dict(back, sha256Checksum="0" * 64)}], refs))
+
+    def test_a_read_back_without_a_checksum_is_refused(self) -> None:
+        # Google may answer without sha256Checksum: the stored bytes are then not proven, so the file is not "saved".
+        class LeavesOutTheChecksum(FakeDrive):
+            answer: dict = {}
+
+            def request(self, method: str, url: str, query: dict, body: bytes | None) -> dict:
+                reply = super().request(method, url, query, body)
+                if "sha256Checksum" in query.get("fields", ""):
+                    del reply["body"]["sha256Checksum"]
+                    reply["body"].update(self.answer)
+                return reply
+
+        request = self.request()
+        for label, answer in (("no field", {}), ("null", {"sha256Checksum": None}), ("empty", {"sha256Checksum": ""})):
+            with self.subTest(label):
+                drive = LeavesOutTheChecksum({FOLDERS["approved"]: False})
+                drive.answer = answer
+                end, (item,) = run_branch(SAVE, "Validate Save Request", [request],
+                                          {"When Called By Another Workflow": [request]}, drive)
+                self.assertEqual(("Return Failed", "failed", "AP_DRIVE_VERIFY_FAILED"), (end, item["outcome"], item["reason"]))
 
 
 # ------------------------------------------------------------------------------------------------ Sync
@@ -1094,6 +1185,58 @@ class SyncTests(unittest.TestCase):
         self.assertTrue(accepted["output"][0]["json"].get("valid", True), accepted)
         self.assertEqual([], out(SYNC, "Report Problems", [{"problems": []}]))
 
+    def test_the_alert_for_a_missing_or_damaged_stored_file_gives_advice_that_works(self) -> None:
+        """#538 row 21: Add Row changes nothing while the row is there, so running the email again is never the first
+        step, and a row that is approved or posted must stay."""
+        lines = {}
+        for code in ("AP_PENDING_MISSING", "AP_PENDING_INVALID"):
+            # Eleven rows: the longest list of row ids still fits the alert's line limit.
+            (alert,) = out(SYNC, "Report Problems", [{"problems": [{"code": code, "row": "...%03d" % n} for n in range(11)]}])
+            accepted = run(OPS, "Validate Alert Request", [dict(alert["alert"], system="CONSIGN-INV")])
+            self.assertTrue(accepted["output"][0]["json"]["valid"], accepted)
+            lines[code] = " ".join(alert["alert"]["lines"])
+            self.assertIn("running the email again changes nothing while the row is there", lines[code])
+        missing, invalid = lines["AP_PENDING_MISSING"], lines["AP_PENDING_INVALID"]
+        self.assertLess(missing.index("check the row status"), missing.index("Delete a row only when"))
+        self.assertIn("pending_folder_id", missing)
+        self.assertIn("approved or posted row must stay", missing)
+        self.assertIn("Delete nothing at first: after a passing Google error the next run", invalid)
+
+    def test_the_alert_for_a_poster_result_says_to_wait_for_the_next_run_first(self) -> None:
+        """#538 row 25: one passing Google error gives both codes, so the email says what the runbook says: wait for the
+        next run, and look at the poster only when the alert comes back."""
+        for code, then in (("AP_RESULT_FILE_INVALID", "check the poster on the AutoCount server"),
+                           ("AP_RESULT_KEY_MISMATCH", "check that PI in AutoCount and the poster version")):
+            with self.subTest(code):
+                (alert,) = out(SYNC, "Report Problems", [{"problems": [{"code": code, "row": "...%03d" % n} for n in range(11)]}])
+                accepted = run(OPS, "Validate Alert Request", [dict(alert["alert"], system="CONSIGN-INV")])
+                self.assertTrue(accepted["output"][0]["json"]["valid"], accepted)
+                text = " ".join(alert["alert"]["lines"])
+                wait = "Do nothing at first: after a passing Google error the next run (15 minutes)"
+                self.assertIn(wait, text)
+                self.assertIn("If the alert comes back, " + then, text)
+                self.assertEqual(1, text.count(then))
+                self.assertLess(text.index(wait), text.index(then))
+
+    def test_an_alert_with_every_problem_at_once_is_still_sent(self) -> None:
+        """XB Ops Alert Email refuses more than 4000 characters or 30 lines, and then no email goes out at all."""
+        (step,) = [n for n in export(SYNC)["nodes"] if n["name"] == "Report Problems"]
+        codes = re.findall(r"^  (AP_[A-Z_]+):", step["parameters"]["jsCode"], re.MULTILINE)
+        self.assertIn("AP_RESULT_KEY_MISMATCH", codes)
+
+        def alert(some: list[str]) -> dict:
+            problems = [{"code": code, "row": "...%03d" % n} for code in some for n in range(11)]
+            return out(SYNC, "Report Problems", [{"problems": problems}])[0]["alert"]
+
+        longest_first = sorted(codes, key=lambda code: -len("\n".join(alert([code])["lines"])))
+        for count in (1, 4, 8, 9, len(codes)):
+            with self.subTest(problems=count):
+                sent = alert(longest_first[:count])
+                accepted = run(OPS, "Validate Alert Request", [dict(sent, system="CONSIGN-INV")])
+                self.assertTrue(accepted["output"][0]["json"]["valid"], len("\n".join(sent["lines"])))
+                for code in longest_first[:count]:
+                    self.assertIn(code + " (rows ending ...000, ", " ".join(sent["lines"]))
+
     def test_only_automation_cells_are_written_wherever_the_columns_are(self) -> None:
         moved = ["approve", "undo", "note", "row_id", "supplier", "invoice_no", "invoice_date", "due_date", "total",
                  "check_result", "pdf_link", "check_note_link", "ac2_doc_no", "status", "status_at", *HEADERS[15:]]
@@ -1135,7 +1278,8 @@ NOTICE_SETTINGS = {"spreadsheet_id": SHEET_ID, "sheet_tab": "Approvals", "page_u
 def notice_accepted(request: dict) -> dict:
     config = {"test_mode": False, "live_kinds": "AP_APPROVE,AP_POSTED", "test_recipient": "ops-inbox@example.com",
               "director": "director@example.com", "accounts_lead": "accounts-lead@example.com",
-              "accounts_inbox": "accounts@example.com", "sales_lead": "sales-lead@example.com", "owner": "owner@example.com"}
+              "accounts_inbox": "accounts@example.com", "sales_lead": "sales-lead@example.com", "owner": "owner@example.com",
+              "buying_lead": "buying-lead@example.com"}
     return out(ACCOUNTS, "Validate Notice Request", [config],
                {"When Called By Another Workflow": [request], "Notice Settings": [config]})[0]
 
@@ -1547,12 +1691,96 @@ class ConsignmentApprovalRowTests(unittest.TestCase):
                           payload["invoice_date"], payload["due_date"]))
         self.assertEqual("https://drive.google.com/file/d/" + PDF_ID + "/view", payload["drive_link"])
 
+    def test_prices_of_the_price_list_go_to_the_poster_and_not_into_the_sheet(self) -> None:
+        """#197 slice S3: the supplier's report has no cost, so the posting lines carry the price list's price."""
+        planned = self.plan(consign.list_checked()["json"])
+        self.assertFalse(planned["approval_problem"])
+        (valid,) = out(ADD, "Validate Row Request", [], {"Approval Settings": [ADD_SETTINGS],
+                                                         "When Called By Another Workflow": [planned["approval_request"]]})
+        self.assertTrue(valid["valid"], valid)
+        payload = json.loads(valid["pending_content"])["payload"]
+        assert_poster_accepts_payload(self, payload)
+        self.assertEqual([(g[0], str(g[3]), price) for g, price in zip(consign.GOODS, consign.LIST_PRICES)],
+                         [(line["item_code"], line["qty"], line["unit_cost"]) for line in payload["lines"]])
+        for price in consign.LIST_PRICES:
+            self.assertNotIn(price, json.dumps(valid["sheet_row"]))
+
+    def test_a_check_again_that_matches_adds_the_row(self) -> None:
+        """A filed MISMATCH, the price list corrected, the email run again: the new note is a MATCH, so the row comes."""
+        wrong = consign.price_sheet(consign.price_rows(consign.changed(consign.GOODS, 0, price=11.40)))
+        filed = consign.ok(consign.decide(consign.list_checked(sheet=wrong)))
+        check = consign.list_checked(list_time="2026-11-06T02:00:00.000Z")
+        prepared = consign.ok(consign.decide(check, consign.as_filed(filed, "FIRST_FILE_")))
+        (verified,) = consign.ok(consign.FilingTests.upload_round(None, prepared, file_id="SECOND_FILE_%d"))
+        refs = {"Supplier Settings": [dict(consign.list_settings(), approval_rows=True)], "Check Invoice": [check["json"]],
+                "Decide What To File": [prepared[0]["json"]], "Verify Stored Files": [verified["json"]]}
+        (planned,) = out(CONSIGN, "Plan Approval Row", [{"gmail_message_id": "18f0a1b2c3d4e5f6"}], refs)
+        self.assertEqual(("FIRST_FILE_0", "SECOND_FILE_0"),
+                         (planned["approval_request"]["pdf_file_id"], planned["approval_request"]["check_note_file_id"]))
+
     def test_no_row_unless_switched_on_and_filed_as_match(self) -> None:
         check = self.match()
         self.assertIsNone(self.plan(check, approval_rows=False)["approval_request"])
         self.assertIsNone(self.plan(check, trial_result="MISMATCH")["approval_request"])
-        self.assertIsNone(self.plan(dict(check, result="MISMATCH"))["approval_request"])
+        self.assertIsNone(self.plan(dict(check, result="MISMATCH"), trial_result="MISMATCH")["approval_request"])
+        self.assertIsNone(self.plan(dict(check, result="MISMATCH"), approval_rows=False)["approval_request"])
         self.assertFalse(self.plan(check, approval_rows=False)["approval_problem"])
+
+    def add_row(self, request: dict, rows: list[dict]) -> tuple[dict, dict]:
+        """Validate Row Request, then Find Existing Row on a Sheet that holds these rows."""
+        (valid,) = out(ADD, "Validate Row Request", [], {"Approval Settings": [ADD_SETTINGS], "When Called By Another Workflow": [request]})
+        self.assertTrue(valid["valid"], valid)
+        return valid, run(ADD, "Find Existing Row", [batch(rows)], {"Validate Row Request": [valid]})
+
+    def test_a_match_on_totals_only_says_so_in_the_sheet(self) -> None:
+        """#197 row 43: the invoice's lines contradict themselves, but its subtotal is right."""
+        check = consign.checked(text=consign.invoice_text(amounts=[200.00, 80.00, 38.50]))["json"]
+        self.assertEqual(("MATCH", True), (check["result"], check["total_only"]))
+        valid, found = self.add_row(self.plan(check)["approval_request"], [])
+        self.assertEqual("MATCH (totals only)", valid["sheet_row"]["check_result"])
+        self.assertIn("MATCH (totals only)", found["output"][0]["json"]["row_values"])
+        # The file for the poster is the same as for a full MATCH.
+        full, _ = self.add_row(self.plan(self.match())["approval_request"], [])
+        self.assertEqual("MATCH", full["sheet_row"]["check_result"])
+        self.assertEqual(full["payload_sha256"], valid["payload_sha256"])
+        assert_poster_accepts_payload(self, json.loads(valid["pending_content"])["payload"])
+
+    def test_a_filed_match_that_is_no_longer_one_reports_a_missing_row(self) -> None:
+        """#197 row 42: the row was never added, then a price was changed, so no later check can add it."""
+        wrong = consign.price_sheet(consign.price_rows(consign.changed(consign.GOODS, 0, price=11.40)))
+        for name, check in {"MISMATCH": consign.list_checked(sheet=wrong)["json"],
+                            "CANNOT_CHECK": consign.list_checked(sheet=consign.price_sheet([]))["json"]}.items():
+            with self.subTest(name):
+                self.assertEqual(name, check["result"])
+                request = self.plan(check)["approval_request"]
+                self.assertIsNotNone(request)
+                self.assertEqual(("LOOK_ONLY", []), (request["check_result"], request["lines"]))
+                self.assertEqual(set(row_request()), set(request))
+                valid, missing = self.add_row(request, [sheet_row("consign-aaaaaaaaaaaa0001")])
+                self.assertEqual((False, "AP_ROW_MISSING"), (missing["ok"], missing.get("error")))
+                self.assertNotIn("pending_content", valid)
+                # The row is there: Add Row answers `exists`, whatever the stored figures are, and nobody is told.
+                stored, _ = self.add_row(self.plan(consign.list_checked()["json"])["approval_request"], [])
+                self.assertEqual(stored["row_id"], valid["row_id"])
+                _, found = self.add_row(request, [sheet_row(valid["row_id"], status="POSTED")])
+                there = found["output"][0]["json"]
+                self.assertIs(there["row_exists"], True)
+                (answer,) = out(ADD, "Compare Pending File", [{"statusCode": 200, "body": json.loads(stored["pending_content"])}],
+                                {"Find Existing Row": [there]})
+                self.assertEqual({"outcome": "exists", "reason": "", "row_id": valid["row_id"]}, answer)
+                bad = validate_row(dict(request, intake_key=""))
+                self.assertEqual("AP_ROW_INTAKE_KEY", bad["output"][0]["json"]["reason"])
+
+    def test_a_missing_row_reaches_one_alert_that_says_so(self) -> None:
+        planned = {"gmail_message_id": "18f0a1b2c3d4e5f6", "approval_problem": False, "approval_code": ""}
+        refs = {"Plan Approval Row": [planned]}
+        message = error(CONSIGN, "Check Approval Row Added", [{"outcome": "failed", "reason": "AP_ROW_MISSING"}], refs)
+        (noted,) = out(CONSIGN, "Note Approval Row Problem", [{"error": message}], refs)
+        (item,) = out(CONSIGN, "Report Problems After Filing", [noted])
+        text = " ".join(item["alert"]["lines"])
+        self.assertIn("...5f6 (AP_ROW_MISSING).", text)
+        self.assertIn("filed as MATCH but has no approval row", text)
+        self.assertTrue(run(OPS, "Validate Alert Request", [dict(item["alert"], system="CONSIGN-INV")])["ok"])
 
     def test_add_row_answers_and_problem_codes(self) -> None:
         planned = {"gmail_message_id": "18f0a1b2c3d4e5f6", "approval_problem": False, "approval_code": ""}
@@ -1837,14 +2065,73 @@ class BillSyncTests(unittest.TestCase):
                 update = sync.update(row_id)
                 self.assertEqual("WAITING", update["status"])
                 self.assertTrue(update["note"].startswith("Not sent for posting: " + problem + ". "), update["note"])
-                # The page refuses code changes on a ticked row, so the note sends people to the Sheet or AutoCount.
-                self.assertIn("The approval page cannot change a ticked row: fix the code in this row in the Sheet", update["note"])
-                self.assertIn("clear Approve in the Sheet to stop", update["note"])
-                self.assertNotIn("Fix it on the approval page", update["note"])
+                # This tick is used up (#197 row 9): the note says to clear it, fix the code, then approve again.
+                self.assertIn("This tick is not used again: clear Approve in the Sheet and wait for this note to change",
+                              update["note"])
+                self.assertIn("fix the code of this row, on the approval page or in the Sheet", update["note"])
+                self.assertTrue(update["note"].endswith("Then approve again."), update["note"])
+                self.assertNotIn("sent at", update["note"])
         twin = self.round(bill_row(row_id, approve=True), pending, suppliers=[POWER, dict(POWER, supplier_label="Twin")])
         self.assertEqual([], twin.writes)
         self.assertIn("no longer has exactly one usable row", twin.update(row_id)["note"])
-        self.assertIn("Fix the supplier table, on the approval page (Supplier table) or in the Suppliers tab", twin.update(row_id)["note"])
+        self.assertIn("fix the supplier table, on the approval page (Supplier table) or in the Suppliers tab", twin.update(row_id)["note"])
+
+    def test_a_tick_left_on_after_not_sent_is_never_sent_later(self) -> None:
+        """#197 row 9: the first sync refuses the tick; once the cause is fixed, later syncs still send nothing."""
+        row_id, pending = bill_pending()
+        good = ("400-E001", "6100-000", "TX-9")
+        deposit = {"lines": [{"description": "Deposit", "amount": "100.00", "taxable": False}], "tax": "0.00", "total": "100.00"}
+        nontax_id, nontax = bill_pending(**deposit)
+        cases = {  # what was wrong at the first sync; the row and tables are right again at the next ones
+            "a code of the row": (bill_row(row_id, codes=("400-E001", "6100-000", "ZZ"), approve=True), pending, {}),
+            "the supplier table": (bill_row(nontax_id, approve=True), nontax, {"suppliers": [dict(POWER, nontax_code="")]}),
+            "a damaged Lists tab": (bill_row(row_id, approve=True), pending, {"tab_values": {"Lists": [["code", "name"]]}}),
+        }
+        for label, (row, stored, broken) in cases.items():
+            with self.subTest(label):
+                refused = self.round(row, stored, **broken).update(row["row_id"])
+                self.assertTrue(refused["note"].startswith("Not sent for posting: "), refused)
+                fixed = dict(row, creditor_code=good[0], account_code=good[1], tax_code=good[2], **refused)
+                # The same fixed row with a fresh tick is sent, so only the used-up tick holds it back below.
+                self.assertEqual(1, len(self.round(dict(fixed, note=""), stored).writes))
+                for ticks in ({}, {"undo": True}):  # Undo ticked as well must not wipe the refusal
+                    later = self.round(dict(fixed, **ticks), stored, now_ms=NOW_MS + 15 * MINUTE)
+                    self.assertEqual([], later.writes)
+                    self.assertIsNone(later.update(row["row_id"]))
+                    self.assertEqual([], later.codes())
+                # Approve cleared: the note changes and keeps the reason; a new tick then sends the bill.
+                cleared = self.round(dict(fixed, approve=False), stored, now_ms=NOW_MS + 30 * MINUTE).update(row["row_id"])
+                self.assertEqual("WAITING", cleared["status"])
+                reason = refused["note"][len("Not sent for posting: "):].split(". ")[0]
+                self.assertEqual("Ready to approve again (last tick not sent: " + reason
+                                 + "): tick Approve once the cause is fixed.", cleared["note"])
+                again = self.round(dict(fixed, **cleared), stored, now_ms=NOW_MS + 45 * MINUTE)
+                self.assertEqual(["approved"], [w["kind"] for w in again.writes])
+                self.assertEqual("APPROVED", again.update(row["row_id"])["status"])
+
+    def test_a_refused_tick_never_hides_a_damaged_tab_or_a_saved_approval(self) -> None:
+        row_id, pending = bill_pending()
+        damaged = {"tab_values": {"Lists": [["code", "name"]]}}
+        row = dict(bill_row(row_id, approve=True), **self.round(bill_row(row_id, approve=True), pending, **damaged).update(row_id))
+        still = self.round(row, pending, now_ms=NOW_MS + 15 * MINUTE, **damaged)
+        self.assertEqual(["AP_LISTS_COLUMNS"], still.codes())  # alerted on every run until the tab is restored
+        self.assertIsNone(still.update(row_id))
+        # An approved file newer than the row's status is in the poster's queue: the row must say APPROVED.
+        files = [queue_file("pending", row_id, NOW_MS - 90 * MINUTE), queue_file("approved", row_id, NOW_MS + 10 * MINUTE)]
+        sync = SyncRound([row], files, {files[0]["id"]: pending}, suppliers=[POWER], lists=LIST_ROWS, now_ms=NOW_MS + 15 * MINUTE)
+        self.assertEqual([], sync.writes)
+        self.assertEqual("APPROVED", sync.update(row_id)["status"])
+
+    def test_a_stored_file_that_could_not_be_read_once_still_goes_at_the_next_run(self) -> None:
+        """One passing Google error (docs/ap_approvals.md, AP_PENDING_INVALID): nothing for a person to fix, so the
+        same tick stands."""
+        row_id, pending = bill_pending()
+        files = [queue_file("pending", row_id, NOW_MS - 90 * MINUTE)]
+        failed = SyncRound([bill_row(row_id, approve=True)], files, {}, suppliers=[POWER], lists=LIST_ROWS)
+        self.assertEqual(["AP_PENDING_INVALID"], failed.codes())
+        row = dict(bill_row(row_id, approve=True), **failed.update(row_id))
+        self.assertTrue(row["note"].startswith("Not sent for posting: the stored invoice data"), row["note"])
+        self.assertEqual(1, len(self.round(row, pending, now_ms=NOW_MS + 15 * MINUTE).writes))
 
     def test_a_missing_nontax_code_is_not_sent_and_points_at_the_supplier_table(self) -> None:
         row_id, pending = bill_pending(lines=[{"description": "Deposit", "amount": "100.00", "taxable": False}],
@@ -1853,8 +2140,9 @@ class BillSyncTests(unittest.TestCase):
         self.assertEqual([], sync.writes)
         note = sync.update(row_id)["note"]
         self.assertTrue(note.startswith("Not sent for posting: this bill has lines without GST and the supplier table has no"
-                                        " usable nontax_code for it. Fix the supplier table, on the approval page"), note)
-        self.assertNotIn("cannot change a ticked row", note)
+                                        " usable nontax_code for it. "), note)
+        self.assertIn("fix the supplier table, on the approval page (Supplier table) or in the Suppliers tab", note)
+        self.assertNotIn("the code of this row", note)
 
     def test_two_matching_supplier_rows_alert_and_write_nothing(self) -> None:
         row_id, pending = bill_pending()
@@ -1876,6 +2164,84 @@ class BillSyncTests(unittest.TestCase):
         self.assertEqual("WAITING", sync.update(row_id)["status"])
         self.assertTrue(sync.update(row_id)["note"].startswith("Not sent for posting: the supplier table or the AutoCount lists"))
         self.assertEqual(["AP_LISTS_COLUMNS"], sync.codes())
+
+    def answered(self, stored: dict, row: dict, now_ms: int, **answer) -> SyncRound:
+        """The next sync after the poster answered the approved file `stored`."""
+        files = [queue_file("approved", row["row_id"], NOW_MS), queue_file("results", row["row_id"], now_ms - 5 * MINUTE)]
+        contents = {files[0]["id"]: stored,
+                    files[1]["id"]: result_file(row["row_id"], at_ms=now_ms - 5 * MINUTE,
+                                                **{"approved_at": stored.get("approved_at"), **answer})}
+        return SyncRound([row], files, contents, suppliers=[POWER], lists=LIST_ROWS, now_ms=now_ms)
+
+    def approved_bill(self) -> tuple[dict, dict]:
+        """A bill a person ticked: the approved v2 file Sync itself wrote, and the row as Sync left it."""
+        row_id, pending = bill_pending()
+        ticked = bill_row(row_id, approve=True)
+        sync = self.round(ticked, pending)
+        stored = json.loads(sync.writes[0]["content"])
+        self.assertEqual("xb.ap_posting.approved.v2", stored["schema"])
+        return stored, dict(ticked, **sync.update(row_id))
+
+    def test_the_posters_answers_to_an_approved_bill_are_copied_into_its_row(self) -> None:
+        """#538 row 22: Sync knew only approved v1, so each answer to a bill gave AP_RESULT_KEY_MISMATCH and the row
+        stayed APPROVED."""
+        stored, row = self.approved_bill()
+        later = NOW_MS + 15 * MINUTE
+        cases = [
+            ({"status": "POSTED", "doc": "AP-00123"}, ("POSTED", "AP-00123", "Posted into AutoCount.")),
+            ({"status": "HELD", "reason": "creditor_not_found", "retry": "auto"}, ("HELD", "", "Held (creditor_not_found): the poster tries it again")),
+            ({"status": "HELD", "reason": "ac2_refused_other", "retry": "new_tick"}, ("HELD", "", "Not posted (ac2_refused_other): ")),
+            ({"status": "DRY_RUN", "would": "post"}, ("DRY_RUN", "", "Dry run: would post. Nothing was posted.")),
+            ({"status": "DRY_RUN", "would": "hold", "reason": "total_mismatch"},
+             ("DRY_RUN", "", "Dry run: would hold (total_mismatch). Nothing was posted.")),
+        ]
+        for answer, (status, doc, note) in cases:
+            with self.subTest(status=status, note=note):
+                sync = self.answered(stored, row, later, **answer)
+                self.assertEqual([], sync.codes())
+                self.assertEqual([], sync.writes)
+                update = sync.update(row["row_id"])
+                self.assertEqual((status, doc), (update["status"], update["ac2_doc_no"]))
+                self.assertTrue(update["note"].startswith(note), update["note"])
+
+    def test_a_posted_bill_can_be_undone_and_a_refused_one_approved_again(self) -> None:
+        """#538 row 22: what follows from the answer. Undo needs the row to be POSTED; a new tick needs the refusal."""
+        stored, row = self.approved_bill()
+        row_id, t1, t2 = row["row_id"], NOW_MS + 15 * MINUTE, NOW_MS + 30 * MINUTE
+        posted = dict(row, **self.answered(stored, row, t1, status="POSTED", doc="AP-00123").update(row_id))
+        undo = self.answered(stored, dict(posted, undo=True), t2, status="POSTED", doc="AP-00123")
+        self.assertEqual(["undo"], [w["kind"] for w in undo.writes])
+        self.assertEqual("UNDO_REQUESTED", undo.update(row_id)["status"])
+        asked = json.loads(undo.writes[0]["content"])
+        files = [queue_file("approved", row_id, NOW_MS), queue_file("undo", row_id, t2), queue_file("results", row_id, t2 + 10 * MINUTE)]
+        cancelled = SyncRound([dict(posted, undo=True, **undo.update(row_id))], files, {
+            files[0]["id"]: stored, files[1]["id"]: asked,
+            files[2]["id"]: result_file(row_id, "CANCELLED", t2 + 10 * MINUTE, doc="AP-00123", approved_at=stored["approved_at"],
+                                        requested_at=asked["requested_at"])}, now_ms=t2 + 15 * MINUTE)
+        self.assertEqual(([], "CANCELLED"), (cancelled.codes(), cancelled.update(row_id)["status"]))
+        cleared = self.answered(stored, dict(row, approve=False), t1, status="HELD", reason="ac2_refused_other", retry="new_tick")
+        self.assertEqual("WAITING", cleared.update(row_id)["status"])
+        self.assertTrue(cleared.update(row_id)["note"].startswith("Ready to approve again (last try not posted: ac2_refused_other)"))
+
+    def test_an_answer_that_is_not_to_this_bills_approval_is_still_never_copied(self) -> None:
+        """The key check stays as strict for bills. The poster without its bills part cannot read an approved bill:
+        it holds it with approval_shape_invalid and approved_at null."""
+        stored, row = self.approved_bill()
+        later = NOW_MS + 15 * MINUTE
+        cases = {
+            "an earlier approval": (stored, {"status": "POSTED", "doc": "AP-00123", "approved_at": sgt(NOW_MS - 60 * MINUTE)}),
+            "a poster that cannot read bills": (stored, {"status": "HELD", "reason": "approval_shape_invalid", "retry": "auto",
+                                                         "approved_at": None}),
+            "an approved file of an unknown version": (dict(stored, schema="xb.ap_posting.approved.v3"), {"status": "POSTED", "doc": "AP-00123"}),
+            "an approved file of another row": (dict(stored, row_id="energygrid-0123456789abcdef"), {"status": "POSTED", "doc": "AP-00123"}),
+            "a bill file that is not marked as a bill": (dict(stored, kind="consignment_pi"), {"status": "POSTED", "doc": "AP-00123"}),
+        }
+        for label, (file, answer) in cases.items():
+            with self.subTest(label):
+                sync = self.answered(file, row, later, **answer)
+                self.assertEqual(["AP_RESULT_KEY_MISMATCH"], sync.codes())
+                self.assertIsNone(sync.update(row["row_id"]))
+                self.assertEqual([], sync.writes)
 
     def test_a_consignment_tick_still_writes_approved_v1(self) -> None:
         row_id = "consign-0123456789ab0001"
@@ -2014,6 +2380,29 @@ class RefreshListsTests(unittest.TestCase):
         failed = [{"statusCode": 200, "body": CSV[p["name"]]} for p in refs["Pick AC2 Files"][:2]] + [{"statusCode": 404, "body": ""}]
         self.assertTrue(error(LISTS, "Build Lists Update", failed, refs).startswith("AP_DRIVE_DOWNLOAD_FAILED"))
 
+    def test_a_list_file_with_only_its_header_row_stops_the_run(self) -> None:
+        """#538 row 23: it would empty that list in the tab, and every bill would stop. The last good list stays."""
+        refs = self.refs()
+        for name in LIST_FILES:
+            header = CSV[name].splitlines()[0]
+            for label, text in {"one line": header, "a line break": header + "\r\n", "blank lines": header + "\n\n\n"}.items():
+                with self.subTest(name=name, after=label):
+                    csv = dict(CSV, **{name: text})
+                    answers = [{"statusCode": 200, "body": csv[p["name"]]} for p in refs["Pick AC2 Files"]]
+                    self.assertEqual("AP_LISTS_FILE_EMPTY: " + name, error(LISTS, "Build Lists Update", answers, refs))
+        # The whole branch, from the files in Drive: one alert that names the code, and the tab is never written.
+        folder = LISTS_SETTINGS["ac2_folder_id"]
+        drive = FakeDrive({folder: True})
+        for index, name in enumerate(LIST_FILES):
+            drive.add("FILE_LIST_%04d" % index, name, folder, CSV[name] if index else CSV[name].splitlines()[0] + "\r\n")
+        step, (item,) = run_branch(LISTS, "Find AC2 Files", [{}], {
+            "Approval Settings": [LISTS_SETTINGS], "Read Lists Tab": [{"statusCode": 200, "body": {}}]}, drive)
+        self.assertEqual(("Send Ops Alert", "ap_approvals:ap_lists_file_empty"), (step, item["alert"]["key"]))
+        self.assertIn("keeps its last lists", " ".join(item["alert"]["lines"]))
+        self.assertTrue(run(OPS, "Validate Alert Request", [dict(item["alert"], system="CONSIGN-INV")])["output"][0]["json"]["valid"])
+        # A list with one row is a list.
+        self.assertEqual(1, self.build(dict(CSV, **{LIST_FILES[0]: "code,name,active\n400-E001,Example Power,1\n"}))["counts"]["creditors"])
+
     def test_every_cell_must_read_back(self) -> None:
         built = self.build()
         refs = {"Build Lists Update": [built], "Write Lists Tab": [{"statusCode": 200, "body": {"updatedCells": 33}}]}
@@ -2028,6 +2417,35 @@ class RefreshListsTests(unittest.TestCase):
         refs["Write Lists Tab"] = [{"statusCode": 403, "body": {}}]
         self.assertTrue(error(LISTS, "Check Lists Written", [{"statusCode": 200, "body": {"values": back}}], refs)
                         .startswith("AP_SHEET_WRITE_FAILED"))
+
+    def check(self, now_ms: int, change: str = "") -> dict:
+        """Check Lists Written, `now_ms` after files whose oldest is 30 minutes older than NOW_MS."""
+        built = self.build()
+        back = [list(r) for r in built["values"]]
+        back[1][0] = change or back[1][0]
+        refs = {"Build Lists Update": [built], "Write Lists Tab": [{"statusCode": 200, "body": {}}]}
+        return run(LISTS, "Check Lists Written", [{"statusCode": 200, "body": {"values": back}}], refs, now_ms)
+
+    def test_old_list_files_are_written_then_alerted(self) -> None:
+        """#197 row 10: the exports are written every hour, so a file more than 3 hours old means they stopped."""
+        oldest = NOW_MS - 30 * MINUTE
+        self.assertTrue(self.check(oldest + 180 * MINUTE)["ok"])
+        stale = self.check(oldest + 180 * MINUTE + 1000)
+        self.assertFalse(stale["ok"], stale)
+        self.assertTrue(stale["error"].startswith("AP_LISTS_STALE"), stale)
+        # A tab that did not read back is the worse problem, and is named first.
+        self.assertTrue(self.check(oldest + 300 * MINUTE, change="400-E009")["error"].startswith("AP_LISTS_NOT_READ_BACK"))
+        step = next(n for n in json.loads(LISTS.read_text(encoding="utf-8"))["nodes"] if n["name"] == "Build Error Alert")
+        value = step["parameters"]["assignments"]["assignments"][0]["value"]
+        alert, other = (evaluate([value], {"error": code}, {})[0] for code in (stale["error"], "AP_LISTS_FILE_MISSING"))
+        accepted = run(OPS, "Validate Alert Request", [dict(alert, system="CONSIGN-INV")])
+        self.assertTrue(accepted["output"][0]["json"]["valid"], accepted)
+        self.assertIn("keeps its last lists", " ".join(other["lines"]))
+        text = " ".join(alert["lines"])
+        self.assertEqual("ap_approvals:ap_lists_stale", alert["key"])
+        self.assertIn("more than 3 hours old", text)
+        self.assertIn("were written", text)
+        self.assertNotIn("keeps its last lists", text)
 
 
 # ------------------------------------------------------------------------------------------------ Shared drives (#538)
@@ -2075,7 +2493,7 @@ process.stdout.write(sent.toString('base64'));
 """
 
 
-def run_script(source: str, case: dict) -> str:
+def run_script(source: str, case: dict | list) -> str:
     with tempfile.TemporaryDirectory() as temp:
         script, path = Path(temp) / "script.js", Path(temp) / "case.json"
         script.write_text(source, encoding="utf-8")
@@ -2100,6 +2518,16 @@ def sent_body(params: dict, item: dict, refs: dict) -> bytes | None:
     return base64.b64decode(run_script(HTTP_BODY, {
         "type": params["contentType"], "body": body, "content_type": params.get("rawContentType", ""),
         "file": item.get("binary", {}).get(params.get("inputDataFieldName"))}))
+
+
+def received(items: list[dict]) -> list[dict]:
+    """The whole items as the next step gets them: each pretend HTTP answer worked out."""
+    if not any("http" in item for item in items):
+        return items
+    return json.loads(run_script(HTTP_ANSWER + r"""
+const items = JSON.parse(require('fs').readFileSync(process.argv[2], 'utf8'));
+process.stdout.write(JSON.stringify(items.map(received)));
+""", items))
 
 
 class FakeDrive:
@@ -2137,19 +2565,25 @@ class FakeDrive:
                 return missing
             file_id = "FILE_NEW_%05d" % (len(self.files) + 1)
             self.add(file_id, wanted["name"], wanted["parents"][0])
-            return {"statusCode": 200, "body": {"id": file_id}}
+            return {"statusCode": 200, "body": self.shown(self.files[file_id], query["fields"])}
         file = self.files.get(url.rsplit("/", 1)[1])
         if file is None or (self.folders[file["parents"][0]] and not all_drives):
             return missing
         if method == "PATCH" and url.startswith(self.UPLOAD):
             file["content"] = body
-            return {"statusCode": 200, "body": {"id": file["id"]}}
+            return {"statusCode": 200, "body": self.shown(file, query["fields"])}
         assert method == "GET", method
         if query.get("alt") == "media":
             return {"statusCode": 200, "body": file["content"].decode("utf-8")}
+        return {"statusCode": 200, "body": self.shown(file, query["fields"])}
+
+    @staticmethod
+    def shown(file: dict, fields: str) -> dict:
+        """Google answers only the fields a call asks for."""
         content = file["content"]
-        return {"statusCode": 200, "body": {**{k: file[k] for k in ("id", "name", "parents", "trashed")},
-                                            "size": str(len(content)), "sha256Checksum": hashlib.sha256(content).hexdigest()}}
+        known = {**{k: file[k] for k in ("id", "name", "parents", "trashed", "modifiedTime")},
+                 "size": str(len(content)), "sha256Checksum": hashlib.sha256(content).hexdigest()}
+        return {name: known[name] for name in fields.split(",")}
 
     def search(self, query: dict) -> dict:
         every_drive = (query.get("corpora"), query.get("includeItemsFromAllDrives"), query.get("supportsAllDrives")) \
@@ -2157,7 +2591,8 @@ class FakeDrive:
         folders = re.findall(r"'([^']+)' in parents", query["q"])
         names = re.findall(r"name = '([^']+)'", query["q"])
         assert folders and "trashed = false" in query["q"], query["q"]
-        found = [{k: f[k] for k in ("id", "name", "parents", "modifiedTime")} for f in self.files.values()
+        fields = re.search(r"files\(([^)]+)\)", query["fields"]).group(1)
+        found = [self.shown(f, fields) for f in self.files.values()
                  if f["parents"][0] in folders and (not names or f["name"] in names)
                  and (every_drive or not self.folders[f["parents"][0]])]
         body = {"files": found}
@@ -2171,9 +2606,9 @@ def run_branch(path: Path, start: str, items: list[dict], refs: dict, drive: Fak
     expressions for real, Drive calls against the fake Drive. Stops at the end of a branch, or before a node that
     would leave Drive (a Sheets call or another workflow). Items keep their files (binary) as in n8n: a Code node
     returns its own, an IF passes them on, a Set or HTTP step drops them. Returns that node's name and its items."""
-    workflow = json.loads(path.read_text(encoding="utf-8"))
+    workflow = export(path)
     nodes = {node["name"]: node for node in workflow["nodes"]}
-    refs, name = {k: [j(i) for i in v] for k, v in refs.items()}, start
+    refs, name = {k: received([step_item(path, k, i) for i in v]) for k, v in refs.items()}, start
     items = [j(i) for i in items]
     while True:
         node = nodes[name]
@@ -2195,9 +2630,9 @@ def run_branch(path: Path, start: str, items: list[dict], refs: dict, drive: Fak
             answers = []
             for item in items:
                 url, *values = evaluate([params["url"], *(q["value"] for q in sent)], item["json"], refs)
-                answers.append(j(drive.request(params["method"], url, dict(zip([q["name"] for q in sent], values)),
-                                               sent_body(params, item, refs))))
-            items = answers
+                answers.append(step_item(path, name, drive.request(
+                    params["method"], url, dict(zip([q["name"] for q in sent], values)), sent_body(params, item, refs))))
+            items = received(answers)
         else:
             return name, [i["json"] for i in items]
         refs[name] = items
@@ -2207,6 +2642,33 @@ def run_branch(path: Path, start: str, items: list[dict], refs: dict, drive: Fak
             return name, [i["json"] for i in items]
         (link,) = following
         name = link["node"]
+
+
+class PretendHttpStepTests(unittest.TestCase):
+    """The pretend HTTP step stays as strict as n8n's own (#538 row 8: a kinder one hid the live AP_PENDING_READ_FAILED)."""
+
+    def answer(self, response: dict, text: str, status: int = 200) -> dict:
+        params = {"options": {"response": {"response": {"fullResponse": True, "neverError": True, **response}}}}
+        (item,) = received([{"http": {"params": params, "reply": {"statusCode": status, "text": text}}}])
+        return {k: v for k, v in item["json"].items() if k not in ("headers", "statusMessage")}
+
+    def test_each_response_setting_fills_the_field_n8n_fills(self) -> None:
+        text, named = {"responseFormat": "text"}, {"responseFormat": "text", "outputPropertyName": "body"}
+        as_json = {"responseFormat": "json"}
+        file = '{ "a": 1 }\n'
+        for label, response, content, status, expected in (
+                ("text without a field name is in data, never in body", text, file, 200, {"data": '{"a":1}', "statusCode": 200}),
+                ("text in the named field", named, file, 200, {"body": '{"a":1}', "statusCode": 200}),
+                ("text that is not JSON is unchanged but for its byte-order mark", named, "\ufeffcode,name\n1,a\n", 200,
+                 {"body": "code,name\n1,a\n", "statusCode": 200}),
+                ("an empty file has no field", named, "", 200, {"statusCode": 200}),
+                ("a refusal is an ordinary answer, as text", named, '{"error": {"code": 404}}', 404,
+                 {"body": '{"error":{"code":404}}', "statusCode": 404}),
+                ("JSON is parsed into body", as_json, file, 200, {"body": {"a": 1}, "statusCode": 200}),
+                ("an error page is not JSON", as_json, "<html></html>", 502,
+                 {"error": 'Response body is not valid JSON. Change "Response Format" to "Text"'})):
+            with self.subTest(label):
+                self.assertEqual(expected, self.answer(response, content, status))
 
 
 class SharedDriveTests(unittest.TestCase):
@@ -2361,6 +2823,90 @@ class StoredBytesTests(unittest.TestCase):
             "pending_folder_id": FOLDERS["pending"], "pending_name": "consign-0123456789abcdef.json",
             "pending_content": '{"a":1}\n'}, LosesLastByte({FOLDERS["pending"]: False}))
         self.assertEqual(("Return Failed", "failed", "AP_DRIVE_VERIFY_FAILED"), (end, answer["outcome"], answer["reason"]))
+
+
+class CountCheckTests(unittest.TestCase):
+    """Each AP step that pairs answers with what it asked for stops when their number differs (#538 row 15). n8n can
+    lose an item (a call that fails leaves by the error output, or not at all), and the answers left would then be
+    read as the answers to other files."""
+
+    ROWS = ("consign-0123456789ab0001", "consign-0123456789ab0002")
+
+    def assert_only_the_full_count_passes(self, code: str, workflow: Path, node: str, answers: list[dict], refs: dict) -> None:
+        out(workflow, node, answers, refs)  # one answer for each: passes
+        for label, wrong in (("the first answer is lost", answers[1:]), ("the last answer is lost", answers[:-1]),
+                             ("no answer", []), ("one answer too many", [*answers, answers[-1]])):
+            with self.subTest(label):
+                self.assertEqual(code, error(workflow, node, wrong, refs))
+
+    def two_approvals(self) -> SyncRound:
+        files = [queue_file("pending", row, NOW_MS - 90 * MINUTE) for row in self.ROWS]
+        return SyncRound([sheet_row(row, approve=True) for row in self.ROWS], files,
+                         {file["id"]: pending_for(row) for file, row in zip(files, self.ROWS)})
+
+    def test_sync_marks_no_row_when_a_save_answer_is_missing(self) -> None:
+        # Without the check, a lost first answer marks the first bill APPROVED with no file stored for the poster.
+        sync = self.two_approvals()
+        self.assertEqual(list(self.ROWS), [write["row_id"] for write in sync.writes])
+        self.assert_only_the_full_count_passes(
+            "AP_SAVE_COUNT", SYNC, "Build Sheet Update",
+            [{"outcome": "saved", "reason": "", "file_id": "FILE_SAVED_%04d" % index} for index in range(2)],
+            {"Decide Changes": [sync.decided], "One Item Per File Write": sync.writes})
+
+    def test_sync_decides_nothing_when_a_download_is_missing(self) -> None:
+        rows = [sheet_row(row, approve=True) for row in self.ROWS]
+        downloads = self.two_approvals().plan["downloads"]
+        self.assertEqual(list(self.ROWS), [wanted["row_id"] for wanted in downloads])
+        self.assert_only_the_full_count_passes(
+            "AP_DOWNLOAD_COUNT", SYNC, "Decide Changes",
+            [{"statusCode": 200, "body": json.dumps(pending_for(row))} for row in self.ROWS],
+            {"Approval Settings": [SYNC_SETTINGS], "Read Approval Sheet": [batch(rows)],
+             "Plan Sync": [self.two_approvals().plan], "One Item Per Download": downloads})
+
+    def test_refresh_lists_writes_nothing_when_a_download_is_missing(self) -> None:
+        listing = {"statusCode": 200, "body": {"files": [
+            {"id": "FILE_LIST_%04d" % index, "name": name, "parents": [LISTS_SETTINGS["ac2_folder_id"]],
+             "modifiedTime": iso_z(NOW_MS)} for index, name in enumerate(LIST_FILES)]}}
+        settings = {"Approval Settings": [LISTS_SETTINGS]}
+        self.assert_only_the_full_count_passes(
+            "AP_LISTS_DOWNLOAD_COUNT", LISTS, "Build Lists Update",
+            [{"statusCode": 200, "body": CSV[name]} for name in LIST_FILES],
+            {**settings, "Pick AC2 Files": out(LISTS, "Pick AC2 Files", [listing], settings),
+             "Read Lists Tab": [{"statusCode": 200, "body": {}}]})
+
+    def test_a_notice_without_an_answer_is_not_counted_as_sent(self) -> None:
+        self.assert_only_the_full_count_passes(
+            "AP_NOTICE_FAILED: count", NOTICES, "Check Notices Sent", [{"outcome": "sent", "reason": "RENDER_OK"}] * 2,
+            {"Build Daily Notices": [{"kind": "AP_APPROVE"}, {"kind": "AP_POSTED"}]})
+
+    def test_add_row_and_save_queue_file_take_exactly_one_request(self) -> None:
+        # Both answer for one request only: a second one would be dropped without a word.
+        save = {"folder_id": FOLDERS["approved"], "file_name": self.ROWS[0] + ".json", "content": "{}\n"}
+        for code, workflow, node, request, refs in (
+                ("AP_ROW_ITEM_COUNT", ADD, "Validate Row Request", row_request(), {"Approval Settings": [ADD_SETTINGS]}),
+                ("AP_SAVE_ITEM_COUNT", SAVE, "Validate Save Request", save, {})):
+            with self.subTest(code):
+                def answer(requests: list[dict]) -> dict:
+                    (item,) = out(workflow, node, [], {**refs, "When Called By Another Workflow": requests})
+                    return item
+
+                self.assertTrue(answer([request])["valid"])
+                self.assertEqual({"valid": False, "reason": code}, answer([request, request]))
+
+    def test_the_three_sheet_tabs_must_all_be_answered(self) -> None:
+        # The tabs are read by position: with one missing, Lists would be read as Suppliers.
+        listing = {"statusCode": 200, "body": {"files": []}}
+        request = validate_row(row_request())["output"][0]["json"]
+        for workflow, node, items, refs in (
+                (SYNC, "Plan Sync", lambda sheets: [listing], {"Approval Settings": [SYNC_SETTINGS]}),
+                (ADD, "Find Existing Row", lambda sheets: [sheets], {"Validate Row Request": [request]})):
+            with self.subTest(node):
+                sheets = batch([])
+                out(workflow, node, items(sheets), {**refs, "Read Approval Sheet": [sheets]})
+                short = batch([])
+                short["body"]["valueRanges"].pop()
+                self.assertEqual("AP_SHEET_READ_FAILED: HTTP 200",
+                                 error(workflow, node, items(short), {**refs, "Read Approval Sheet": [short]}))
 
 
 if __name__ == "__main__":

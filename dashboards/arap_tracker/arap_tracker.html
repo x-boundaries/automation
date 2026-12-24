@@ -1,0 +1,1717 @@
+<title>AR AP Tracker</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Abel&family=Open+Sans:wght@400;600&display=swap">
+<!-- EMBED dashboards/shared/xb_dash_top.css -->
+<!-- EMBED dashboards/shared/xb_ap_pages.css -->
+<style>
+/* AR AP Tracker (#292 row 88, #321; docs/arap_pages.md). What customers owe and what is owed to suppliers, from the
+   hourly AR/AP file that the page finds in the viewer's own Google Drive. The page's own database holds the start
+   dates and the notes; no figure is stored and no customer, supplier or document is in this file. The Ask Claude
+   rules are private: the askRules slot is filled at publish. Before publishing, fill the EMBED lines with
+   scripts/dashboard_embed.py. */
+/* AR AP Tracker only */
+.largest { display: flex; flex-wrap: wrap; gap: 0 18px; font-size: .88rem; }
+.largest button.nm { font-weight: 400; }
+@media (min-width: 641px) { #arDays td:first-child, #apDays td:first-child { min-width: 190px; } }
+/* On a phone the largest names wait inside the row: pressing it lists every document with its customer or supplier. */
+@media (max-width: 640px) { #arDays > * > tr:not(.open-row) > :nth-child(4), #apDays > * > tr:not(.open-row) > :nth-child(4) { display: none; } }
+.dates { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: flex-end; }
+.dates label { display: grid; gap: 2px; font-size: .85rem; color: var(--muted); }
+.dates input { color: var(--ink); }
+.notes, .note-form { display: grid; gap: 8px; }
+.note-list { list-style: none; margin: 0; padding: 0; display: grid; }
+.note-list li { border-top: 1px solid var(--line); padding: 8px 0; }
+.note-list .txt { white-space: pre-wrap; overflow-wrap: anywhere; }
+td.note-txt { min-width: 220px; overflow-wrap: anywhere; }
+.splash-extra { display: grid; gap: 8px; }
+.splash-extra .actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+/* Ask Claude answers (the shell draws the window; the engine's Markdown needs table and heading styles) */
+.xbt-body p { margin: 0 0 8px; }
+.xbt-body h4 { font-family: var(--font-body); font-weight: 600; font-size: 1rem; margin: 10px 0 4px; }
+.xbt-body ul, .xbt-body ol { margin: 0 0 8px; padding-left: 22px; }
+.xbt-body .tbl { overflow-x: auto; margin: 4px 0 8px; }
+.xbt-body table { width: auto; min-width: 50%; }
+.xbt-body th, .xbt-body td { padding: 4px 8px; white-space: nowrap; }
+.xbt-body code, .xbt-body pre { font-family: var(--font-code); font-size: .85rem; }
+.xbt-body pre { white-space: pre-wrap; background: var(--surface); padding: 6px 8px; margin: 0 0 8px; }
+</style>
+<!-- EMBED dashboards/shared/xb_look.css -->
+
+<div id="splash"></div>
+
+<div class="wrap" id="app" hidden inert>
+  <div id="top"></div>
+  <div id="bar"></div>
+  <div id="notices" class="stack" hidden></div>
+  <section class="panel" id="datesPanel" hidden aria-labelledby="datesHead"></section>
+  <main id="main" class="wrap"></main>
+  <footer>
+    <div id="foot"></div>
+    <details><summary>About these figures</summary><div>
+      <p>The figures come from one file that AutoCount 2 exports every hour. The page reads the newest one from your own Google Drive when you open it or press Reload, and stores no figures itself.</p>
+      <p>Amounts are in S$ unless a document's own currency is shown. In the month view, payments and credit notes are taken off the month they are dated, as AutoCount's aging menus do. In the 30-day views they have their own line.</p>
+      <p>Notes and start dates are saved with this page, and only its owner sees them. Ask Claude reads the AR and AP figures when you press Send, never the notes. Nothing here changes AutoCount.</p>
+    </div></details>
+  </footer>
+</div>
+
+<script type="text/plain" id="askRules"></script>
+<!-- EMBED dashboards/shared/xb_dash_top.js -->
+<!-- EMBED dashboards/shared/xb_ask.js -->
+<!-- EMBED dashboards/shared/xb_filterbar.js -->
+<!-- EMBED dashboards/shared/xb_columns.js -->
+<script>
+(function () {
+  "use strict";
+
+  // ---- Fixed names (no data). The feed is found by folder name + file title on every read, never by a stored id.
+  // #321 B2: the real owner-only folder written by the hourly VM task (My Drive/Automation/Report).
+  var DRIVE_FOLDER_NAME = "AC2 ARAP Aging (latest)";
+  var SERVER = "Google Drive";
+  var FEED_TITLE = "arap_dashboard_feed.json.gz";
+  var STATUS_TITLE = "last_run_status.json";
+  var FEED_SCHEMA = "xb.ac2.arap_dashboard_feed";
+  var FEED_MAJOR = 1;
+  var CRIT_AGE_MIN = 180;
+  var LIST_LIMIT = 500;
+  var NOTE_MAX = 1000;
+  var NOTE_ENTRIES_MAX = 150;
+  var DATE_HISTORY_MAX = 50;
+  var SIDES = {
+    ar: { view: "Money in", party: "customer", Party: "Customer", parties: "Customers", short: "AR" },
+    ap: { view: "Money out", party: "supplier", Party: "Supplier", parties: "Suppliers", short: "AP" }
+  };
+  var VIEWS = { "money-in": "ar", "money-out": "ap", notes: "notes" };
+  // #321 B1.1: the online-shop hide is remembered per viewer only (a convenience; default off = shown).
+  var LS_HIDE_SHOP = "xb-arap-tracker-hide-shop-v1";
+  function lsGetHideShop() { try { return window.localStorage.getItem(LS_HIDE_SHOP) === "1"; } catch (e) { return false; } }
+  function lsSetHideShop(v) { try { window.localStorage.setItem(LS_HIDE_SHOP, v ? "1" : "0"); } catch (e) { /* storage blocked: the choice lasts this visit only */ } }
+  // #246 L7: the shared top (band, controls, Ask Claude) and the preload splash.
+  var FILE_FEED = "AR and AP figures", FILE_SAVED = "Start dates and notes";
+  var top = null, splash = null, ask = null, askEngine = null, sampleCap = null;
+  var dbReady = null, reloadSilent = false, reloadFailed = false, askCtl = null, askBlocked = "", lastLoadCode = "load";
+  // #321 B2: the age view (month = as AutoCount's aging menus, the default; due / doc = the feed's 30-day columns),
+  // remembered per viewer only.
+  var LS_BASIS = "xb-arap-tracker-basis-v1";
+  var BASES = { month: 1, due: 1, doc: 1 };
+  function lsGetBasis() { try { var v = window.localStorage.getItem(LS_BASIS); return BASES[v] ? v : "month"; } catch (e) { return "month"; } }
+  function lsSetBasis(v) { try { window.localStorage.setItem(LS_BASIS, v); } catch (e) { /* storage blocked: the choice lasts this visit only */ } }
+  var MONTHS = 6;   // Current, 1, 2, 3, 4 months, 5 months & over (AutoCount's Debtor / Creditor Aging columns)
+
+  var state = {
+    feed: null, status: null, source: null, loadedAt: null, busy: false, unlocked: false, autoTries: {},
+    view: "ar", basis: lsGetBasis(), showPre: false, hideShop: lsGetHideShop(), showZero: false, dayOpen: { ar: null, ap: null }, dueView: "week",
+    listAll: { ar: false, ap: false }, moreDocs: false, noteFilter: { side: "", party: "", state: "" },
+    sort: { ar: { key: "outstanding", dir: -1 }, ap: { key: "outstanding", dir: -1 } },
+    detail: { ar: null, ap: null }, openDocNote: null,
+    // Start dates and notes come from the artifact db. settings.state: "loading" | "ready" | "slow" | "off" | "error".
+    settings: { state: "loading", ar: null, ap: null, history: [] },
+    notes: { state: "loading", map: {} },
+    drafts: {}, saving: {}, noteMsg: {}, readOnly: false, datesMsg: "", model: null
+  };
+  var mcp = null, db = null, permissions = null;
+  var $ = function (id) { return document.getElementById(id); };
+
+  // ---- Small helpers. Every value from the feed or the db is set as text, never parsed as HTML.
+  function h(tag, attrs, kids) {
+    var el = document.createElement(tag);
+    if (attrs) Object.keys(attrs).forEach(function (k) {
+      var v = attrs[k];
+      if (v === null || v === undefined || v === false) return;
+      if (k === "class") el.className = v;
+      else if (k === "text") el.textContent = v;
+      else if (k === "hidden") el.hidden = true;
+      else if (k === "checked") el.checked = true;
+      else if (k === "disabled") el.disabled = true;
+      else if (k === "value") el.value = v;
+      else el.setAttribute(k, v === true ? "" : String(v));
+    });
+    (kids || []).forEach(function (c) {
+      if (c === null || c === undefined || c === false) return;
+      el.appendChild(typeof c === "string" || typeof c === "number" ? document.createTextNode(String(c)) : c);
+    });
+    return el;
+  }
+  function clear(el) { while (el.firstChild) el.removeChild(el.firstChild); return el; }
+  function put(el, kids) { clear(el); (kids || []).forEach(function (c) { if (c) el.appendChild(c); }); }
+  var nf2 = new Intl.NumberFormat("en-SG", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  var nf0 = new Intl.NumberFormat("en-SG");
+  function cents(v) { var n = Number(v); return isFinite(n) ? Math.round(n * 100) : 0; }
+  function money(c) { if (c === null || c === undefined) return "—"; return (c < 0 ? "−" : "") + nf2.format(Math.abs(c) / 100); }
+  function count(n) { return nf0.format(n); }
+  function tz() { return (state.feed && state.feed.timezone) || "Asia/Singapore"; }
+  function fmtTime(iso, withDay) {
+    var d = new Date(iso);
+    if (!iso || isNaN(d)) return "—";
+    var o = { timeZone: tz(), hour: "2-digit", minute: "2-digit", hour12: false };
+    if (withDay) { o.weekday = "short"; o.day = "numeric"; o.month = "short"; o.year = "numeric"; }
+    return new Intl.DateTimeFormat("en-SG", o).format(d);
+  }
+  function isDay(s) { return typeof s === "string" && /^\d{4}-\d{2}-\d{2}$/.test(s) && !isNaN(new Date(s + "T00:00:00Z")); }
+  function fmtDay(day) {
+    if (!isDay(day)) return day ? String(day) : "—";
+    return new Intl.DateTimeFormat("en-SG", { timeZone: "UTC", day: "numeric", month: "short", year: "numeric" }).format(new Date(day + "T00:00:00Z"));
+  }
+  function dayNum(day) { return Math.round(new Date(day + "T00:00:00Z").getTime() / 864e5); }
+  function dayOf(num) { return new Date(num * 864e5).toISOString().slice(0, 10); }
+  function localDay(iso) {
+    var d = new Date(iso);
+    if (isNaN(d)) return null;
+    var p = new Intl.DateTimeFormat("en-CA", { timeZone: tz(), year: "numeric", month: "2-digit", day: "2-digit" }).format(d);
+    return isDay(p) ? p : null;
+  }
+  function ago(iso) {
+    var ms = Date.now() - new Date(iso).getTime();
+    if (isNaN(ms)) return "—";
+    var m = Math.round(ms / 60000);
+    if (m < 1) return "just now";
+    if (m < 60) return m + " min ago";
+    var hh = Math.floor(m / 60);
+    if (hh < 48) return hh + " h " + (m % 60) + " min ago";
+    return Math.floor(hh / 24) + " days ago";
+  }
+  function refCode(code) {
+    return "ARAP-" + String(code || "x").toUpperCase().replace(/[^A-Z0-9_]/g, "").slice(0, 14) + "-" +
+      new Date().toISOString().slice(0, 16).replace(/[-:T]/g, "").slice(4);
+  }
+  function fail(code) { var e = new Error(code); e.code = code; return e; }
+  function fold(s) { return String(s === null || s === undefined ? "" : s).toLowerCase(); }
+  function isUnapplied(d) { return !!(d && ((d.flags && d.flags.unapplied) || d.bucket_due === "unapplied")); }
+
+  // ---- Notices (support-safe: short text and a reference; never raw connector messages)
+  function noticeEl(kind, title, body, opts) {
+    opts = opts || {};
+    var el = h("div", { class: "notice " + kind, role: kind === "crit" ? "alert" : "status" }, [h("strong", { text: title }), body ? h("div", { text: body }) : null]);
+    if (opts.ref) el.appendChild(h("div", { class: "ref", text: "Reference: " + opts.ref }));
+    if (opts.retry) el.appendChild(h("div", { class: "actions" }, [h("button", { type: "button", "data-act": "reload", text: opts.retry })]));
+    return el;
+  }
+  var pageNotice = null;   // one transient notice (reload failure)
+
+  var AUTHZ = { needs_reauth: 1, server_not_connected: 1, not_in_manifest: 1, blocked_by_policy: 1, approval_required: 1, selection_required: 1, consent_required: 1, not_granted: 1, capability_disabled: 1, capability_removed: 1 };
+  function explain(err) {
+    var code = (err && err.code) || "unknown", ref = refCode(code);
+    switch (code) {
+      case "no_mcp": case "not_granted": case "capability_disabled": case "capability_removed":
+        return { kind: "crit", title: "This view cannot read Google Drive", body: "Open this tracker on claude.ai (signed in as the owner) so it can use your Google Drive connector.", ref: ref };
+      case "server_not_connected": case "server_not_found":
+        return { kind: "crit", title: "Google Drive is not connected", body: "Add Google Drive in claude.ai Settings → Connectors, then press Reload.", ref: ref, retry: "Try again" };
+      case "needs_reauth":
+        return { kind: "crit", title: "Google Drive needs to be reconnected", body: "Reconnect Google Drive in claude.ai Settings → Connectors, then press Reload.", ref: ref, retry: "Try again" };
+      case "selection_required":
+        return { kind: "crit", title: "Choose which Google Drive to use", body: "You have more than one Google Drive connector. Pick one when claude.ai asks, then press Reload.", ref: ref, retry: "Try again" };
+      case "approval_required": case "consent_required": case "not_in_manifest":
+        return { kind: "warn", title: "This page needs your OK to read Google Drive", body: "Allow Google Drive for this page when claude.ai asks. If you declined, turn it on in this artifact's Permissions menu.", ref: ref, retry: "Allow and load" };
+      case "blocked_by_policy":
+        return { kind: "crit", title: "Google Drive is blocked for this account", body: "Your organisation's policy blocks this connector. Ask the claude.ai admin to allow Google Drive.", ref: ref };
+      case "folder_missing":
+        return { kind: "crit", title: "Feed folder not found", body: "No folder named “" + DRIVE_FOLDER_NAME + "” is visible in your Google Drive. Check that you are signed in as the owner and the folder has not been renamed.", ref: ref, retry: "Try again" };
+      case "feed_missing":
+        return { kind: "crit", title: "Feed file not found", body: "The folder is there but has no " + FEED_TITLE + ". The export may not have run yet; check the VM task.", ref: ref, retry: "Try again" };
+      case "feed_unreadable":
+        return { kind: "crit", title: "Feed file could not be read", body: "The feed file is damaged, half synced or not an AR/AP feed. Wait a few minutes and press Reload.", ref: ref, retry: "Try again" };
+      case "feed_test":
+        return { kind: "crit", title: "A test feed is in the Drive folder", body: "The file in “" + DRIVE_FOLDER_NAME + "” is the fake test feed, not the hourly AutoCount export. Check the VM task and the folder.", ref: ref, retry: "Try again" };
+      case "feed_version":
+        return { kind: "crit", title: "This page is older than the feed", body: "The feed uses a newer format than this tracker understands. Ask for the tracker to be updated.", ref: ref };
+      case "server_unavailable": case "rate_limited":
+        return { kind: "warn", title: "Google Drive did not answer", body: "Drive was briefly unreachable. Press Reload in a minute.", ref: ref, retry: "Try again" };
+      default:
+        return { kind: "warn", title: "Could not read the feed", body: "Something went wrong while reading Google Drive. Press Reload; if it keeps failing, report the reference.", ref: ref, retry: "Try again" };
+    }
+  }
+
+  // ---- Drive access gate (stock dashboard pattern): until a feed has been read, only the gate shows.
+  var CONNECTOR_CODES = { no_mcp: 1, not_granted: 1, capability_disabled: 1, capability_removed: 1, server_not_connected: 1, server_not_found: 1, needs_reauth: 1, selection_required: 1, approval_required: 1, consent_required: 1, not_in_manifest: 1, blocked_by_policy: 1 };
+  var ACCESS_CODES = { folder_missing: 1, feed_missing: 1 };
+  // Assumption (as the stock dashboard): the Drive connector reports a file it cannot open as tool_error
+  // with a 403/404-style message; anything else is "other".
+  var DENIED_RE = /\b(403|404)\b|forbidden|permission|access denied|not authori[sz]ed|insufficient|not ?found|cannot access|does not have access/i;
+  function gateCause(err) {
+    var code = (err && err.code) || "unknown";
+    if (CONNECTOR_CODES[code]) return "connector";
+    if (ACCESS_CODES[code]) return "access";
+    if (code === "tool_error") {
+      var text = String((err && err.message) || "");
+      try { text += " " + JSON.stringify(err.result === undefined ? "" : err.result); } catch (e) { /* not serialisable */ }
+      if (DENIED_RE.test(text)) return "access";
+    }
+    return "other";
+  }
+  // #246 L7: the shared splash (xb_dash_top.js mountSplash) replaces the old gate. It names the file that failed
+  // and its cause; this page adds the cause text (same wording per cause as the old gate) and, inside the card,
+  // the permissions button.
+  function describeLoadError(err) {
+    var code = (err && err.code) || "unknown", cause = gateCause(err), x = explain(err);
+    lastLoadCode = cause === "access" && code === "tool_error" ? "feed_denied" : code;
+    showSplashExtras(cause);
+    if (cause === "access" && code === "tool_error") return { text: "Your Google account cannot open the feed file. It must sit in the owner's own Drive folder." };
+    // On the splash the button is "Try again", not Reload.
+    return { text: (x.title + ". " + x.body).replace(/press Reload/g, "press Try again") };
+  }
+  function mountSplashExtras() {
+    var card = $("splash").querySelector(".xbt-splash-card");
+    if (!card || $("splashExtra")) return;
+    card.appendChild(h("div", { class: "splash-extra", id: "splashExtra" }, [
+      h("div", { class: "actions", id: "splashPerms", hidden: true }, [h("button", { type: "button", "data-act": "perms", text: "Open page permissions" })]),
+      h("p", { class: "small muted", id: "gatePermsNote", hidden: true })
+    ]));
+  }
+  function showSplashExtras(cause) {
+    var perms = $("splashPerms"), note = $("gatePermsNote");
+    if (!perms || !note) return;
+    perms.hidden = !(cause === "connector" && permissions);
+    note.hidden = !(cause === "connector");
+    note.textContent = cause !== "connector" ? "" : permissions ? "Or open this page's Permissions menu in Claude." : "To allow it, open this page's Permissions menu in Claude.";
+  }
+  // Block the page and drop every figure read so far, in memory and on screen.
+  function dropFigures() {
+    state.unlocked = false; state.feed = null; state.status = null; state.source = null; state.loadedAt = null;
+    state.model = null; state.detail = { ar: null, ap: null }; state.openDocNote = null; pageNotice = null; reloadFailed = false;
+    clear($("main")); clear($("notices")); clear($("bar")); bar = null; barKey = ""; clear($("datesPanel")); $("datesPanel").hidden = true;
+    if (foot) foot.setReadAt("");
+    if (top) top.band.setMeta("");
+    askSync();
+  }
+  function lock(err) {
+    dropFigures();
+    if (splash) splash.lock({ key: "feed", label: FILE_FEED, error: err });
+  }
+
+  // ---- Drive access through the viewer's own connector (same calls as the stock dashboard)
+  function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+  async function drive(tool, input) {
+    try {
+      var res = await mcp.callTool(SERVER, tool, input, { cache: false });
+      return res && res.payload !== undefined ? res.payload : res;
+    } catch (e) {
+      if (e && e.retryable) {
+        await sleep(Math.min(e.retryAfterMs || 0, 15000) + 600 + Math.random() * 900);
+        var res2 = await mcp.callTool(SERVER, tool, input, { cache: false });
+        return res2 && res2.payload !== undefined ? res2.payload : res2;
+      }
+      throw e;
+    }
+  }
+  function filesOf(payload) {
+    if (payload && Array.isArray(payload.files)) return payload.files;
+    if (typeof payload === "string") { try { return JSON.parse(payload).files || []; } catch (e) { return []; } }
+    return [];
+  }
+  function newest(list) { return list.slice().sort(function (a, b) { return String(b.modifiedTime || "").localeCompare(String(a.modifiedTime || "")); })[0]; }
+  function base64Of(payload) {
+    if (payload && typeof payload.content === "string") return payload.content;
+    if (typeof payload === "string") { try { var p = JSON.parse(payload); if (p && typeof p.content === "string") return p.content; } catch (e) { /* not JSON */ } }
+    return null;
+  }
+  function bytesOf(b64) {
+    var bin = atob(b64.replace(/\s+/g, ""));
+    var out = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+  async function gunzipText(bytes) {
+    var stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
+    return await new Response(stream).text();
+  }
+  // Feed check: identity, version and the fields the tracker reads. Anything else is "unreadable".
+  function checkFeed(feed) {
+    if (!feed || typeof feed !== "object" || feed.schema !== FEED_SCHEMA) throw fail("feed_unreadable");
+    if (parseInt(feed.schema_version, 10) !== FEED_MAJOR) throw fail("feed_version");
+    if (typeof feed.as_at_local !== "string" || isNaN(new Date(feed.as_at_local))) throw fail("feed_unreadable");
+    if (!feed.aging || !Array.isArray(feed.aging.bucket_labels)) throw fail("feed_unreadable");
+    ["ar", "ap"].forEach(function (s) {
+      var S = feed[s];
+      if (!S || !Array.isArray(S.docs) || !Array.isArray(S.parties)) throw fail("feed_unreadable");
+      S.docs.forEach(function (d) { if (!d || typeof d.party !== "string" || typeof d.doc_no !== "string") throw fail("feed_unreadable"); });
+      S.parties.forEach(function (p) { if (!p || typeof p.code !== "string") throw fail("feed_unreadable"); });
+    });
+    return feed;
+  }
+  async function readFeed() {
+    var folders = filesOf(await drive("search_files", {
+      query: "title = '" + DRIVE_FOLDER_NAME + "' and mimeType = 'application/vnd.google-apps.folder'",
+      excludeContentSnippets: true, pageSize: 10
+    }));
+    if (!folders.length) throw fail("folder_missing");
+    folders.sort(function (a, b) { return String(b.modifiedTime || "").localeCompare(String(a.modifiedTime || "")); });
+    // #321 B2: if more than one folder has this name, use the newest feed file across all of them
+    // (with the status file from the same folder), not the first folder that has one.
+    var feedFile = null, statusFile = null;
+    for (var i = 0; i < folders.length; i++) {
+      var kids = filesOf(await drive("search_files", {
+        query: "parentId = '" + String(folders[i].id).replace(/'/g, "") + "' and (title = '" + FEED_TITLE + "' or title = '" + STATUS_TITLE + "')",
+        excludeContentSnippets: true, pageSize: 20
+      }));
+      var f1 = newest(kids.filter(function (f) { return f.title === FEED_TITLE; })) || null;
+      if (f1 && (!feedFile || String(f1.modifiedTime || "") > String(feedFile.modifiedTime || ""))) {
+        feedFile = f1;
+        statusFile = newest(kids.filter(function (f) { return f.title === STATUS_TITLE; })) || null;
+      }
+    }
+    if (!feedFile) throw fail("feed_missing");
+    var got = await Promise.all([
+      drive("download_file_content", { fileId: feedFile.id }),
+      statusFile ? drive("download_file_content", { fileId: statusFile.id }).catch(function () { return null; }) : Promise.resolve(null)
+    ]);
+    var b64 = base64Of(got[0]);
+    if (!b64) throw fail("feed_unreadable");
+    var feed;
+    try { feed = JSON.parse(await gunzipText(bytesOf(b64))); } catch (e) { throw fail("feed_unreadable"); }
+    checkFeed(feed);
+    // The fake test fixture carries an all-zero run id. From Drive only the real export counts.
+    if (/^0+$/.test(String(feed.run_id || ""))) throw fail("feed_test");
+    var status = null, sb64 = got[1] ? base64Of(got[1]) : null;
+    if (sb64) { try { status = JSON.parse(new TextDecoder().decode(bytesOf(sb64))); } catch (e) { status = null; } }
+    return { feed: feed, status: status };
+  }
+
+  // #246 L7: the splash loads both files (the feed with its run-status file, and the saved start dates and
+  // notes) and unlocks the page only when both have loaded. Reload reads them again behind a thin
+  // "Reloading…" bar and swaps the figures at once.
+  function splashFiles() {
+    return [
+      { key: "feed", label: FILE_FEED, load: async function () {
+        if (!mcp && window.claude && typeof window.claude.use === "function") { try { mcp = await window.claude.use("mcp"); } catch (e) { mcp = null; } }
+        if (!mcp) throw fail("no_mcp");
+        return readFeed();
+      } },
+      { key: "saved", label: FILE_SAVED, load: function () { return dbReady || Promise.resolve("off"); } }
+    ];
+  }
+  function onSplashReady(results, timings) {
+    state.timings = timings;
+    try { console.info("AR AP Tracker: preload ms", JSON.stringify(timings)); } catch (e) { /* console blocked */ }
+    reloadFailed = false;
+    accept(results.feed.feed, results.feed.status, { kind: "drive" });
+  }
+  function onReloadFail(f) {
+    var err = f && f.error, silent = reloadSilent;
+    // After a good read, a temporary failure keeps the last figures, labelled with their as-at time.
+    // A connector or access failure blocks the page again and drops the figures held in memory.
+    if (state.unlocked && state.feed && gateCause(err) === "other") {
+      if (silent) return;
+      var x = explain(err);
+      pageNotice = noticeEl("warn", "Reload failed: still showing figures as at " + fmtTime(state.feed.as_at_local, true), x.title + ". " + x.body, { ref: x.ref, retry: x.retry });
+      reloadFailed = true;
+      renderNotices(); askSync();
+      return;
+    }
+    lock(err);
+  }
+  function doReload(silent) {
+    if (state.busy || !splash) return;
+    state.busy = true; reloadSilent = !!silent;
+    if (bar) bar.setDisabled("reload", true);
+    var p;
+    if (splash.isUnlocked()) p = splash.reload();
+    else {
+      // After a failure: a full splash read.
+      p = splash.start();
+    }
+    Promise.resolve(p).catch(function () { return null; }).then(function () {
+      state.busy = false; reloadSilent = false;
+      if (bar) bar.setDisabled("reload", false);
+      tick();
+    });
+  }
+  function accept(feed, status, source) {
+    state.feed = feed; state.status = status; state.source = source;
+    state.loadedAt = new Date().toISOString();
+    state.unlocked = true;
+    pageNotice = null;
+    ["ar", "ap"].forEach(function (s) {
+      if (state.detail[s] && !feed[s].parties.some(function (p) { return p.code === state.detail[s]; }) && !feed[s].docs.some(function (d) { return d.party === state.detail[s]; })) state.detail[s] = null;
+    });
+    rebuild();
+    askSync();
+  }
+
+  // ---- Freshness, countdown, auto re-read (stock dashboard pattern, as_at_local)
+  function freshness() {
+    var f = state.feed, s = state.status;
+    if (!f) return null;
+    var asAt = new Date(f.as_at_local).getTime();
+    var ageMin = (Date.now() - asAt) / 60000;
+    var staleAfter = Number(f.stale_after_minutes) || 70;
+    if (s && s.status === "failed" && new Date(s.finished_at || s.as_at_local || 0).getTime() > asAt) {
+      return { kind: "crit", label: "Last run failed", note: "The latest export run failed" + (s.failure_class ? " (" + String(s.failure_class).slice(0, 40) + ")" : "") + ". Figures are from the last good run." };
+    }
+    if (ageMin > CRIT_AGE_MIN) return { kind: "crit", label: "Feed is old", note: "No new data for " + ago(f.as_at_local).replace(" ago", "") + ". These are not current figures; check the VM task." };
+    if (ageMin > staleAfter) return { kind: "warn", label: "Stale", note: "The hourly update is late: figures may be out of date." };
+    if (f.health && f.health.status && f.health.status !== "success") return { kind: "warn", label: "Check feed", note: "The export reported status “" + String(f.health.status).slice(0, 30) + "”." };
+    return { kind: "ok", label: "Fresh", note: "" };
+  }
+  function startLabel(side) {
+    var st = state.settings;
+    if (st.state === "off") return SIDES[side].short + ": start date not available here";
+    if (st.state === "loading") return SIDES[side].short + ": reading start date…";
+    if (st.state === "slow" || st.state === "error") return SIDES[side].short + ": start date not loaded (all items count)";
+    return st[side] ? SIDES[side].short + " from " + fmtDay(st[side]) : SIDES[side].short + ": no start date set";
+  }
+  function tick() {
+    if (!state.feed) return;
+    paintFresh();
+    autoCheck();
+  }
+  // One quiet re-read a few minutes after each due hour (and one more later), only while visible and on Drive data.
+  function autoCheck() {
+    var f = state.feed;
+    if (!f || !f.next_run_local || state.busy || document.hidden || !state.source || state.source.kind !== "drive") return;
+    var since = Date.now() - new Date(f.next_run_local).getTime();
+    var tries = state.autoTries[f.next_run_local] || 0;
+    if ((tries === 0 && since > 4 * 60000) || (tries === 1 && since > 12 * 60000)) {
+      state.autoTries[f.next_run_local] = tries + 1;
+      doReload(true);
+    }
+  }
+
+  // ---- The model: every total is computed here from the item rows, so the owner's start dates apply.
+  function startsUsable() { return state.settings.state === "ready"; }
+  function startOf(side) { return startsUsable() ? state.settings[side] : null; }
+  function emptyAgg() { return { outstanding: 0, overdue: 0, unapplied: 0, due: {}, doc: {}, docs: 0, oldest: null, month: zeros(), monthCur: {} }; }
+  function zeros() { var z = []; for (var i = 0; i < MONTHS; i++) z.push(0); return z; }
+  // #321 B2 month view, as AutoCount's Debtor / Creditor Aging reports (V3 finding): age by DOCUMENT date in
+  // CALENDAR months against the feed's own date: 0 = this month (Current), 1-4 months, 5 = 5 months & over.
+  // Credits (receipts, credit notes, unapplied) go into their own month and net against invoices there.
+  // A document dated after the feed date (post-dated) or with no usable date counts as Current.
+  var monthRef = null;   // year*12 + month of the feed date, set by buildModel
+  function ymOf(day) { return Number(day.slice(0, 4)) * 12 + Number(day.slice(5, 7)) - 1; }
+  function monthIdx(d) {
+    if (monthRef === null || !isDay(d.doc_date)) return 0;
+    return Math.max(0, Math.min(MONTHS - 1, monthRef - ymOf(d.doc_date)));
+  }
+  function docCur(d) { return (d && d.currency) || (state.feed && state.feed.currency_local) || "SGD"; }
+  function addDoc(a, d) {
+    var c = cents(d.outstanding);
+    a.outstanding += c; a.docs++;
+    var k = monthIdx(d), cur = docCur(d);
+    a.month[k] += c;
+    var mc = a.monthCur[cur] || (a.monthCur[cur] = { b: zeros(), total: 0, docs: 0 });
+    var cd = cents(d.outstanding_doc === undefined || d.outstanding_doc === null ? d.outstanding : d.outstanding_doc);
+    mc.b[k] += cd; mc.total += cd; mc.docs++;
+    if (isUnapplied(d)) { a.unapplied += c; return; }
+    a.due[d.bucket_due] = (a.due[d.bucket_due] || 0) + c;
+    a.doc[d.bucket_doc] = (a.doc[d.bucket_doc] || 0) + c;
+    var late = Number(d.days_past_due);
+    if (isFinite(late) && late > 0) { a.overdue += c; if (a.oldest === null || late > a.oldest) a.oldest = late; }
+  }
+  function mondayOf(day) { var n = dayNum(day); var dow = (new Date(day + "T00:00:00Z").getUTCDay() + 6) % 7; return dayOf(n - dow); }
+  var BANDS = ["overdue", "due_today", "this_week", "next_week", "later"];
+  // #321 B1.1: "today" is the feed's own date (as_at_local), never the viewer's clock.
+  function band(d, today, ws) {
+    var late = Number(d.days_past_due), due = isDay(d.due_date) ? d.due_date : null;
+    if ((isFinite(late) && late > 0) || (due && due < today)) return "overdue";
+    if (!due) return "later";
+    if (due === today) return "due_today";
+    var off = dayNum(due) - dayNum(ws);
+    if (off <= 6) return "this_week";
+    if (off <= 13) return "next_week";
+    return "later";
+  }
+  function isShop(P) { return !!(P && P.p && P.p.flags && P.p.flags.online_shop); }
+  function buildModel() {
+    var f = state.feed, m = { labels: f.aging.bucket_labels.slice() };
+    var today = localDay(f.as_at_local) || String(f.as_at_local).slice(0, 10);
+    monthRef = isDay(today) ? ymOf(today) : null;
+    ["ar", "ap"].forEach(function (side) {
+      var S = f[side], start = startOf(side), parties = {}, order = [];
+      function party(code) {
+        if (!parties[code]) { parties[code] = { code: code, p: null, inDocs: [], preDocs: [], agg: emptyAgg(), hidden: false }; order.push(code); }
+        return parties[code];
+      }
+      S.parties.forEach(function (p) { party(p.code).p = p; });
+      var tot = emptyAgg(), pre = emptyAgg(), shop = emptyAgg(), labels = m.labels;
+      // Week of "today": the feed's week_starts when it holds today, else the Monday of today.
+      var wsFeed = S.schedule && isDay(S.schedule.week_starts) ? S.schedule.week_starts : null;
+      var ws = wsFeed && dayNum(today) >= dayNum(wsFeed) && dayNum(today) <= dayNum(wsFeed) + 6 ? wsFeed : mondayOf(today);
+      var sched = {}, days = {};
+      BANDS.forEach(function (k) { sched[k] = { total: 0, count: 0, parties: {}, docs: [] }; });
+      for (var n = dayNum(today); n <= dayNum(ws) + 13; n++) days[dayOf(n)] = { total: 0, count: 0, docs: [] };
+      S.docs.forEach(function (d) {
+        var P = party(d.party);
+        if (state.hideShop && isShop(P)) P.hidden = true;
+        var isPre = !!(start && isDay(d.doc_date) && d.doc_date < start);
+        [d.bucket_due, d.bucket_doc].forEach(function (b) { if (b && b !== "unapplied" && labels.indexOf(b) < 0) labels.push(b); });
+        if (isPre) { P.preDocs.push(d); addDoc(pre, d); return; }
+        if (P.hidden) { addDoc(shop, d); return; }   // hidden online shop: out of every figure on this side
+        P.inDocs.push(d); addDoc(P.agg, d); addDoc(tot, d);
+        if (!isUnapplied(d)) {
+          var k = band(d, today, ws), b = sched[k], c = cents(d.outstanding);
+          b.total += c; b.count++; b.docs.push(d); b.parties[d.party] = (b.parties[d.party] || 0) + c;
+          if (k !== "overdue" && k !== "later" && days[d.due_date]) { days[d.due_date].total += c; days[d.due_date].count++; days[d.due_date].docs.push(d); }
+        }
+      });
+      m[side] = { start: start, parties: parties, order: order, totals: tot, pre: pre, shop: shop, today: today, weekStarts: ws, schedule: sched, days: days,
+        check: crossCheck(side, S, tot, sched, start, labels, shop.docs > 0), monthCheck: monthCheck(tot) };
+    });
+    return m;
+  }
+  // With no start date and nothing hidden, the page's own totals must equal the feed's totals to the cent.
+  // A mismatch is shown, never hidden. With a filter on, the page says the difference is by design.
+  function crossCheck(side, S, tot, sched, start, labels, filtered) {
+    if (start || filtered) return { state: "filters" };
+    var T = S.totals || {}, bad = [];
+    function cmp(name, a, b) { if (b === undefined || b === null) return; if (a !== cents(b)) bad.push(name); }
+    cmp("outstanding", tot.outstanding, T.outstanding);
+    cmp("overdue", tot.overdue, T.overdue);
+    cmp("unapplied", tot.unapplied, T.unapplied);
+    if (T.docs_open !== undefined && tot.docs !== Number(T.docs_open)) bad.push("open documents");
+    (S.totals ? [["by_bucket_due", "due"], ["by_bucket_doc", "doc"]] : []).forEach(function (pair) {
+      var arr = T[pair[0]];
+      if (!Array.isArray(arr)) return;
+      arr.forEach(function (v, i) { if ((tot[pair[1]][labels[i]] || 0) !== cents(v)) bad.push(pair[0] + " " + labels[i]); });
+    });
+    // The feed's "this_week" band includes bills due today; the page shows those as their own band.
+    if (S.schedule) ["overdue", "this_week", "next_week", "later"].forEach(function (k) {
+      var page = k === "this_week" ? sched.this_week.total + sched.due_today.total : sched[k].total;
+      if (S.schedule[k] && S.schedule[k].total !== undefined && page !== cents(S.schedule[k].total)) bad.push("schedule " + k);
+    });
+    return { state: bad.length ? "mismatch" : "ok", bad: bad };
+  }
+  // The month buckets must add up to the side's total after credits (SGD), and each currency's buckets to that
+  // currency's own total. Shown on the page; a mismatch is never hidden.
+  function monthCheck(tot) {
+    var sum = tot.month.reduce(function (s, v) { return s + v; }, 0);
+    var curOk = Object.keys(tot.monthCur).every(function (c) {
+      var M = tot.monthCur[c]; return M.b.reduce(function (s, v) { return s + v; }, 0) === M.total;
+    });
+    return sum === tot.outstanding && curOk ? "ok" : "mismatch";
+  }
+  function rebuild() { if (!state.feed) return; state.model = buildModel(); renderAll(); }
+
+  // ---- Notes and start dates (artifact db). Notes: one document per party or per document, entries appended.
+  function enc(s) {
+    var b = new TextEncoder().encode(String(s)), out = "";
+    for (var i = 0; i < b.length; i++) {
+      var ch = String.fromCharCode(b[i]);
+      out += /[A-Za-z0-9_.-]/.test(ch) && b[i] < 128 ? ch : "~" + (b[i] < 16 ? "0" : "") + b[i].toString(16).toUpperCase();
+    }
+    return out;
+  }
+  function noteKey(side, code, docNo) { return "n+" + side + "+" + enc(code) + (docNo === null || docNo === undefined ? "" : "+" + enc(docNo)); }
+  function cleanNote(d) {
+    if (!d || typeof d !== "object" || !SIDES[d.side] || typeof d.code !== "string") return null;
+    var entries = Array.isArray(d.entries) ? d.entries.filter(function (e) { return e && typeof e.text === "string"; }) : [];
+    return { side: d.side, code: d.code, doc_no: typeof d.doc_no === "string" ? d.doc_no : null, entries: entries };
+  }
+  function notesFor(side, code, docNo) { return state.notes.map[noteKey(side, code, docNo)] || null; }
+  // #246 L7: dbReady settles (never rejects) once the saved start dates and notes have been read from the
+  // server, or after 10 s ("slow": totals then include every item, with a notice), or at once when the db is
+  // off. The splash waits for it, so no figure shows on the wrong date basis and no "Reading…" text is left.
+  function startDb() {
+    var ready;
+    dbReady = new Promise(function (r) { ready = r; });
+    if (!db) { state.settings.state = "off"; state.notes.state = "off"; ready("off"); return; }
+    var timer = setTimeout(function () {
+      if (state.settings.state === "loading") state.settings.state = "slow";
+      if (state.notes.state === "loading") state.notes.state = "slow";
+      rebuild(); tick(); ready("slow");
+    }, 10000);
+    var setOk = false, notesOk = false;
+    function settle() { if (setOk && notesOk) { clearTimeout(timer); ready("ready"); } }
+    try {
+      db.doc("settings/start_dates").onSnapshot(function (s) {
+        var d = s.exists ? (s.data() || {}) : {};
+        state.settings = { state: "ready", ar: isDay(d.ar_start_date) ? d.ar_start_date : null, ap: isDay(d.ap_start_date) ? d.ap_start_date : null, history: Array.isArray(d.history) ? d.history.slice(-DATE_HISTORY_MAX) : [] };
+        if (!s.metadata || !s.metadata.fromCache) { setOk = true; settle(); }
+        rebuild(); tick();
+      }, function () { state.settings.state = "error"; setOk = true; settle(); rebuild(); tick(); });
+      db.collection("notes").onSnapshot(function (q) {
+        var map = {};
+        q.docs.forEach(function (doc) { var n = cleanNote(doc.data()); if (n) map[doc.id] = n; });
+        state.notes = { state: "ready", map: map };
+        if (!q.metadata || !q.metadata.fromCache) { notesOk = true; settle(); }
+        if (state.feed) renderAll();
+      }, function () { state.notes.state = "error"; notesOk = true; settle(); if (state.feed) renderAll(); });
+    } catch (e) {
+      clearTimeout(timer); state.settings.state = "error"; state.notes.state = "error"; ready("error");
+    }
+  }
+  function dbErrorText(e) {
+    var code = e && e.code;
+    if (code === "invalid_argument") { state.readOnly = true; return "Not saved: only the tracker's owner can save here."; }
+    if (code === "quota_exceeded") return "Not saved: the page's storage is full.";
+    if (code === "not_granted" || code === "capability_disabled" || code === "revoked") return "Not saved: saving is not available in this view.";
+    return "Not saved: please try again. Reference: " + refCode(code || "db");
+  }
+  async function addNote(side, code, docNo) {
+    var key = noteKey(side, code, docNo), dr = state.drafts[key] || {};
+    var text = String(dr.text || "").trim(), date = dr.date || "";
+    if (!db || state.notes.state !== "ready") { state.noteMsg[key] = "Notes are not available right now."; renderAll(); return; }
+    if (!text) { state.noteMsg[key] = "Write a note first."; renderAll(); return; }
+    if (text.length > NOTE_MAX) { state.noteMsg[key] = "Keep a note under " + NOTE_MAX + " characters."; renderAll(); return; }
+    if (date && !isDay(date)) { state.noteMsg[key] = "The date is not valid."; renderAll(); return; }
+    if (key.length > 190) { state.noteMsg[key] = "This code is too long to hold a note."; renderAll(); return; }
+    var cur = state.notes.map[key], entries = cur ? cur.entries.slice() : [];
+    if (entries.length >= NOTE_ENTRIES_MAX) { state.noteMsg[key] = "This note is full (" + NOTE_ENTRIES_MAX + " entries)."; renderAll(); return; }
+    var now = new Date().toISOString();
+    entries.push({ text: text, date: date || null, saved_at: now });
+    state.saving[key] = true; state.noteMsg[key] = ""; renderAll();
+    try {
+      await db.doc("notes/" + key).set({ side: side, code: code, doc_no: docNo === undefined ? null : docNo, entries: entries, updated_at: now });
+      delete state.drafts[key]; state.noteMsg[key] = "Saved.";
+    } catch (e) {
+      state.noteMsg[key] = dbErrorText(e);
+    } finally {
+      delete state.saving[key]; renderAll();
+    }
+  }
+  async function saveDates(clearAll) {
+    var arIn = $("startAr"), apIn = $("startAp");
+    var ar = clearAll ? null : (arIn && arIn.value) || null, ap = clearAll ? null : (apIn && apIn.value) || null;
+    if ((ar && !isDay(ar)) || (ap && !isDay(ap))) { state.datesMsg = "A date is not valid."; renderDates(); return; }
+    if (!db || state.settings.state !== "ready") { state.datesMsg = "Start dates cannot be saved right now."; renderDates(); return; }
+    if (ar === state.settings.ar && ap === state.settings.ap) { state.datesMsg = "No change."; renderDates(); return; }
+    var now = new Date().toISOString();
+    var hist = state.settings.history.slice(-(DATE_HISTORY_MAX - 1));
+    hist.push({ ar_start_date: ar, ap_start_date: ap, saved_at: now });
+    state.saving.dates = true; state.datesMsg = ""; renderDates();
+    try {
+      await db.doc("settings/start_dates").set({ ar_start_date: ar, ap_start_date: ap, history: hist, updated_at: now });
+      state.datesMsg = "Saved.";
+    } catch (e) { state.datesMsg = dbErrorText(e); }
+    finally { delete state.saving.dates; renderDates(); }
+  }
+
+  // ---- Rendering. The figures come from the model above; nothing is worked out again here.
+  var bar = null, barKey = "", foot = null, cols = null;
+  var LIST_FIRST = 50;
+  function s$(c) { return (c < 0 ? "\u2212" : "") + "S$" + nf2.format(Math.abs(c) / 100); }
+  function plural(n, one, many) { return count(n) + " " + (n === 1 ? one : many || one + "s"); }
+  function pill(kind, text) { return h("span", { class: "pill " + kind, text: text }); }
+  // A document number or a code as AutoCount writes it: kept out of the plain-date wording of xb_columns.js.
+  function raw(text, cls) { return h("span", { class: cls || null, "data-raw": "", text: text }); }
+
+  function renderAll() {
+    if (!state.feed || !state.model) return;
+    var main = $("main"), keepY = window.scrollY, was = document.activeElement, fk = was && main.contains(was) ? was.getAttribute("data-fk") : null;
+    var sel = fk && was.tagName === "TEXTAREA" ? [was.selectionStart, was.selectionEnd] : null;
+    if (top) top.band.setCurrent(state.view);
+    renderBar(); renderNotices(); renderDates();
+    // Totals wait for the saved start dates (at most 10 s), so figures never show on the wrong date basis.
+    if (state.settings.state === "loading") put(main, [h("div", { class: "empty", text: "Reading saved start dates\u2026" })]);
+    else if (state.view === "notes") put(main, [freshRow(), followUpsView(), notesView()]);
+    else {
+      var code = state.detail[state.view], P = code && state.model[state.view].parties[code];
+      put(main, P ? [freshRow(), accountView(state.view, code)] : sideView(state.view));
+    }
+    dress(main);
+    if (fk) { var el = main.querySelector('[data-fk="' + fk.replace(/["\\]/g, "\\$&") + '"]'); if (el) { el.focus({ preventScroll: true }); if (sel) el.setSelectionRange(sel[0], sel[1]); } }
+    window.scrollTo(0, keepY);
+    paintFresh();
+  }
+  function dress(root) {
+    cols.dress(root);
+  }
+
+  // ---- The filter bar: when, where, what. Remounted only when a choice, a pick or a view changes.
+  function partyName(P) { return P.p && P.p.name ? P.p.name : P.code; }
+  // Every customer or supplier the file holds, whatever its state, so the list never offers less than the data.
+  function partyOptions(side) {
+    var M = state.model[side], L = SIDES[side], groups = [[], [], [], []];
+    M.order.forEach(function (c) {
+      var P = M.parties[c], open = P.inDocs.length, g = P.hidden ? 3 : open ? 0 : P.preDocs.length ? 1 : 2;
+      groups[g].push({ value: c, label: partyName(P), short: partyName(P), amount: P.agg.outstanding,
+        note: c + (g === 0 ? " \u00b7 " + s$(P.agg.outstanding) + " open" : ""),
+        group: ["With open documents, largest first", "Only documents before the start date", "Nothing open", "Online shop, left out"][g] });
+    });
+    groups.forEach(function (list, g) { list.sort(function (a, b) { return (g === 0 ? b.amount - a.amount : 0) || a.label.localeCompare(b.label) || a.value.localeCompare(b.value); }); });
+    return [{ value: "", label: "All " + L.parties.toLowerCase() }].concat(groups[0], groups[1], groups[2], groups[3]);
+  }
+  function hasShop(side) { var M = state.model[side]; return M.order.some(function (c) { return isShop(M.parties[c]); }); }
+  function pickParty(side) {
+    var L = SIDES[side];
+    return { id: "party", label: L.Party, options: partyOptions(side), value: state.detail[side] || "", def: "",
+      onChange: function (v) { state.detail[side] = v || null; state.openDocNote = null; renderAll(); } };
+  }
+  function barFilters() {
+    if (state.view === "notes") {
+      var N = noteRows(), F = state.noteFilter, seen = {}, st = {};
+      N.forEach(function (r) { seen[r.key] = r; st[r.state] = 1; });
+      return [
+        { id: "nside", label: "Side", options: [{ value: "", label: "Money in and out" }, { value: "ar", label: "Money in" }, { value: "ap", label: "Money out" }], value: F.side, onChange: function (v) { F.side = v; renderAll(); } },
+        { id: "nparty", label: "Customer or supplier", options: [{ value: "", label: "All" }].concat(Object.keys(seen).map(function (k) { return { value: k, label: seen[k].name, note: SIDES[seen[k].side].Party + " \u00b7 " + seen[k].code }; }).sort(function (a, b) { return a.label.localeCompare(b.label); })), value: F.party, def: "", onChange: function (v) { F.party = v; renderAll(); } },
+        { id: "nstate", label: "Document", options: [{ value: "", label: "Open or settled" }].concat(Object.keys(st).sort().map(function (k) { return { value: k, label: k }; })), value: F.state, def: "", onChange: function (v) { F.state = v; renderAll(); } }
+      ];
+    }
+    var side = state.view, list = [];
+    if (hasShop(side)) list.push({ id: "shop", label: "Online shop", options: [{ value: "in", label: "Counted" }, { value: "out", label: "Left out", note: "Also out of every total here" }], value: state.hideShop ? "out" : "in",
+      onChange: function (v) {
+        state.hideShop = v === "out"; lsSetHideShop(state.hideShop);
+        rebuild();
+      } });
+    list.push(pickParty(side));
+    return list;
+  }
+  function renderBar() {
+    var F = barFilters(), key = JSON.stringify([state.view, F.map(function (f) { return [f.id, f.value, f.options]; })]);
+    if (key === barKey && bar) return;
+    barKey = key;
+    bar = XBFilterBar.mount($("bar"), {
+      label: "Filters", filters: F,
+      actions: [
+        { id: "dates", label: "Start dates", title: "Count only documents from a date", onClick: toggleDates },
+        { id: "reload", label: "Reload", title: "Read the latest file from Google Drive (it updates hourly)", onClick: function () { doReload(false); } }
+      ],
+      onClearAll: function () {
+        if (state.view === "notes") state.noteFilter = { side: "", party: "", state: "" };
+        else { state.detail[state.view] = null; state.openDocNote = null; if (state.hideShop) { state.hideShop = false; lsSetHideShop(false); rebuild(); return; } }
+        renderAll();
+      }
+    });
+    var btn = $("bar").querySelector('[data-xbt-action="dates"]');
+    if (btn) { btn.id = "datesBtn"; btn.setAttribute("aria-controls", "datesPanel"); btn.setAttribute("aria-expanded", $("datesPanel").hidden ? "false" : "true"); }
+    bar.setDisabled("reload", state.busy);
+  }
+
+  function renderNotices() {
+    var out = [];
+    if (pageNotice) out.push(pageNotice);
+    var m = state.model;
+    if (m) ["ar", "ap"].forEach(function (s) {
+      if (m[s].check.state === "mismatch") out.push(noticeEl("crit", SIDES[s].view + ": the page's totals do not match the feed's totals", "Mismatch in " + m[s].check.bad.slice(0, 6).join(", ") + ". Do not rely on these figures; report the reference.", { ref: refCode("totals_" + s) }));
+    });
+    var st = state.settings.state;
+    if (st === "slow" || st === "error") out.push(noticeEl("warn", "Start dates could not be read", "Totals below include every item, whatever its date. Press Reload or reopen the page to try again."));
+    else if (st === "off") out.push(noticeEl("warn", "Start dates and notes are not available in this view", "Totals include every item. Open the tracker on claude.ai as its owner to use start dates and notes."));
+    var f = state.feed;
+    if (f && f.health && f.health.self_checks) {
+      var failed = Object.keys(f.health.self_checks).filter(function (k) { return f.health.self_checks[k] !== "pass"; });
+      if (failed.length) out.push(noticeEl("warn", "The export's own checks did not all pass", "Not passing: " + failed.slice(0, 6).join(", ") + "."));
+    }
+    if (state.view === "ap" && f && f.ap_payments_recorded === false) out.push(noticeEl("warn", "Supplier payments are not recorded in AutoCount yet: amounts show as unpaid.", ""));
+    put($("notices"), out);
+    $("notices").hidden = !out.length;
+  }
+
+  // ---- Start dates
+  function toggleDates() { var p = $("datesPanel"); p.hidden = !p.hidden; state.datesMsg = ""; renderDates(); if (!p.hidden) { var i = $("startAr"); if (i && !i.disabled) i.focus(); } }
+  function renderDates() {
+    var p = $("datesPanel"), st = state.settings, btn = $("datesBtn");
+    if (btn) btn.setAttribute("aria-expanded", p.hidden ? "false" : "true");
+    if (p.hidden) return;
+    var ready = st.state === "ready" && !!db, busy = !!state.saving.dates;
+    var hist = st.history.slice().reverse().slice(0, 10), off = !ready || busy || state.readOnly;
+    put(p, [
+      h("div", { class: "tbar" }, [h("div", {}, [h("h2", { id: "datesHead", text: "Start dates" }), h("p", { class: "say", text: "Count only documents dated on or after these dates. Empty counts everything." })]),
+        h("div", { class: "tbar-r" }, [h("button", { type: "button", "data-act": "dates-close", text: "Close" })])]),
+      h("div", { class: "dates" }, [
+        h("label", { for: "startAr" }, ["Money in, from", h("input", { type: "date", id: "startAr", value: st.ar || "", disabled: !ready || busy })]),
+        h("label", { for: "startAp" }, ["Money out, from", h("input", { type: "date", id: "startAp", value: st.ap || "", disabled: !ready || busy })]),
+        h("button", { type: "button", class: "primary", "data-act": "dates-save", disabled: off, text: busy ? "Saving\u2026" : "Save start dates" }),
+        h("button", { type: "button", "data-act": "dates-clear", disabled: off || (!st.ar && !st.ap), text: "Clear both" })
+      ]),
+      h("p", { class: "small", role: "status", text: !ready ? (st.state === "loading" ? "Reading saved start dates\u2026" : "Start dates cannot be read or saved in this view.") : state.datesMsg }),
+      hist.length ? h("div", { class: "tbar" }, [h("h3", { text: "Changes" })]) : null,
+      hist.length ? h("div", { class: "scroll" }, [h("table", { id: "dateChanges" }, [
+        thead([["Saved"], ["Money in from"], ["Money out from"]]),
+        h("tbody", {}, hist.map(function (x) {
+          return h("tr", {}, [h("td", { text: fmtTime(x.saved_at, true) }), h("td", { text: x.ar_start_date ? fmtDay(x.ar_start_date) : "none" }), h("td", { text: x.ap_start_date ? fmtDay(x.ap_start_date) : "none" })]);
+        }))
+      ])]) : h("p", { class: "small muted", text: "No start date has been saved yet." })
+    ]);
+    dress(p);
+  }
+
+  // ---- Table and text parts
+  // heads: [label, class, sort key]
+  function thead(heads, sort) {
+    return h("thead", {}, [h("tr", {}, heads.map(function (t) {
+      if (!t[2]) return h("th", { class: t[1] || null, text: t[0] });
+      var on = sort.key === t[2];
+      return h("th", { class: "sort " + (t[1] || ""), tabindex: "-1", "aria-sort": on ? (sort.dir > 0 ? "ascending" : "descending") : null }, [
+        h("button", { type: "button", class: "s", "data-sort": t[2], "data-fk": "sort-" + t[2], text: t[0] + (on ? (sort.dir > 0 ? " \u2191" : " \u2193") : "") })]);
+    }))]);
+  }
+  function how(paras) { return h("details", { class: "how-t how-box" }, [h("summary", { text: "How this is worked out" })].concat(paras.filter(Boolean).map(function (t) { return h("p", { class: "muted", text: t }); }))); }
+  function tbar(level, id, title, right) { return h("div", { class: "tbar" }, [h("div", {}, [h(level, { id: id, text: title })]), right ? h("div", { class: "tbar-r" }, right) : null]); }
+  function seg(label, attr, list, on) {
+    return h("div", { class: "seg", role: "group", "aria-label": label }, list.map(function (x) {
+      var a = { type: "button", "aria-pressed": on === x[0] ? "true" : "false", "data-fk": attr + "-" + x[0], text: x[1] };
+      a["data-" + attr] = x[0];
+      return h("button", a);
+    }));
+  }
+  function fig(label, value, opts) { opts = opts || {}; return h("div", { class: "fig" }, [h("span", { class: "l", text: label }), h("span", { class: "v" + (opts.crit ? " neg" : ""), id: opts.id || null, text: value })]); }
+  function lateCell(d) { var late = Number(d.days_past_due), known = isFinite(late) && d.days_past_due !== null; return h("td", { class: "n" + (known && late > 0 ? " neg" : ""), text: !known ? "\u2014" : late > 0 ? count(late) : "not due" }); }
+  function bucketName(label, basis) {
+    var map = basis === "due"
+      ? { current: "Not yet due", over_120: "Over 120 days late" }
+      : { current: "Dated today", over_120: "Over 120 days old" };
+    if (map[label]) return map[label];
+    return label + (basis === "due" ? " days late" : " days old");
+  }
+  function filterWords(side) {
+    var M = state.model[side], out = [];
+    if (M.start) out.push("documents dated before " + fmtDay(M.start) + " are left out");
+    if (side === "ar" && state.hideShop) out.push("the online-shop customer is left out");
+    return out.length ? "Now: " + out.join("; ") + "." : "";
+  }
+
+  // When the figures are from, whether that is late, and when the next ones come.
+  function nextUpdate() {
+    var f = state.feed;
+    if (!f || !f.next_run_local) return "";
+    var ms = new Date(f.next_run_local).getTime() - Date.now();
+    if (isNaN(ms)) return "";
+    var m = Math.round(Math.abs(ms) / 60000);
+    if (ms <= 0) return "The next update was due at " + fmtTime(f.next_run_local) + (m ? ", " + m + " min ago" : "") + ". Press Reload to check.";
+    return "Next update at " + fmtTime(f.next_run_local) + (m ? ", in " + m + " min" : "");
+  }
+  // paintFresh fills this line. Every view has it, so a late or failed file is said wherever its figures show.
+  function freshRow() { return h("div", { class: "facts", id: "freshLine" }); }
+  function paintFresh() {
+    var f = state.feed, line = $("freshLine");
+    if (!f) return;
+    var asAt = fmtTime(f.as_at_local, true), fr = freshness();
+    if (top) top.band.setMeta("AutoCount figures as at " + asAt);
+    if (foot) foot.setReadAt(fmtTime(state.loadedAt, true));
+    if (!line) return;
+    var parts = [fr.kind, fr.label, fr.note, "Updated " + ago(f.as_at_local), nextUpdate(), startLabel("ar"), startLabel("ap")], key = parts.join("|");
+    if (line.getAttribute("data-key") === key) return;
+    line.setAttribute("data-key", key);
+    put(line, [
+      pill(fr.kind, fr.label), fr.note ? h("span", { class: fr.kind === "crit" ? "neg" : null, text: fr.note }) : null,
+      h("span", { text: parts[3] }), parts[4] ? h("span", { text: parts[4] }) : null,
+      f.reconciled_on ? h("span", { text: "Agreed with AutoCount's own aging reports on " + fmtDay(f.reconciled_on) }) : pill("warn", "Not yet proven against AutoCount"),
+      state.view === "notes" ? null : h("span", { text: startOf(state.view) ? "Counting documents from " + fmtDay(startOf(state.view)) : startsUsable() ? "Counting documents of any date" : startLabel(state.view) })
+    ]);
+  }
+
+  // ---- Money in, Money out
+  function partyCount(M) { return M.order.filter(function (c) { return M.parties[c].inDocs.length; }).length; }
+  function headline(side, T) {
+    var owed = T.outstanding < 0 ? "Credits are larger than open " + (side === "ar" ? "invoices" : "bills") + " by " + s$(-T.outstanding) + "."
+      : side === "ar" ? s$(T.outstanding) + " is owed to us." : "We owe suppliers " + s$(T.outstanding) + ".";
+    return owed + (T.overdue ? " " + s$(T.overdue) + " is overdue." : " Nothing is overdue.");
+  }
+  function sideView(side) {
+    var M = state.model[side], T = M.totals, f = state.feed, L = SIDES[side];
+    var invoiceTotal = BANDS.reduce(function (s, k) { return s + M.schedule[k].total; }, 0), bills = side === "ar" ? "Invoices" : "Bills";
+    return [
+      h("section", { class: "panel", "aria-labelledby": side + "Head" }, [
+        freshRow(),
+        h("h1", { id: side + "Head", text: headline(side, T) }),
+        h("div", { class: "figs" }, [
+          fig(bills + " before credits", s$(invoiceTotal), { id: side + "Invoices" }),
+          fig(side === "ar" ? "Payments and credits not matched" : "Supplier credits not matched", s$(T.unapplied), { id: side + "Unapplied" }),
+          fig(side === "ar" ? "Owed after credits" : "To pay after credits", s$(T.outstanding), { id: side + "Outstanding" }),
+          fig("Overdue", s$(T.overdue), { id: side + "Overdue", crit: T.overdue > 0 }),
+          fig("Open documents", count(T.docs), { id: side + "Docs" }),
+          fig(L.parties + " with open documents", count(partyCount(M)), { id: side + "Parties" })
+        ]),
+        M.start && M.pre.docs ? h("p", { class: "facts", text: plural(M.pre.docs, "older open document") + " (" + s$(M.pre.outstanding) + ") dated before " + fmtDay(M.start) + " are outside every total." }) : null,
+        hasShop(side) && state.hideShop ? h("p", { class: "facts", id: side + "ShopOut", text: "Left out: " + plural(M.shop.docs, "online-shop document") + ", " + s$(M.shop.outstanding) + "." }) : null,
+        how([
+          side === "ar" ? "Owed after credits is every open customer invoice, less payments and credit notes not yet matched to an invoice, in S$."
+            : "To pay after credits is every unpaid supplier invoice, less supplier credits not yet matched, in S$.",
+          "Overdue is invoices whose due date had passed on " + fmtDay(M.today) + ". Credits are not taken off it.",
+          M.check.state === "ok" ? "Checked: these totals equal the export's own totals to the cent." : M.check.state === "filters" ? "These totals differ from the export's own totals on purpose, because a start date or the online-shop filter is on." : "",
+          filterWords(side)
+        ])
+      ]),
+      agePanel(M, side), duePanel(side), listPanel(side)
+    ];
+  }
+
+  // Month names for the month view: "Current · Nov 2026", "1 month · Oct 2026", ... "5 months & over · Jun 2026 and earlier".
+  function monthName(k, today) {
+    var ym = ymOf(today) - k, y = Math.floor(ym / 12), mo = ym % 12;
+    var cal = new Intl.DateTimeFormat("en-SG", { timeZone: "UTC", month: "short", year: "numeric" }).format(new Date(Date.UTC(y, mo, 1)));
+    if (k === 0) return "Current \u00b7 " + cal;
+    if (k === MONTHS - 1) return (MONTHS - 1) + " months & over \u00b7 " + cal + " and earlier";
+    return k + (k === 1 ? " month \u00b7 " : " months \u00b7 ") + cal;
+  }
+  function monthShort(k) { return k === 0 ? "Current" : k === MONTHS - 1 ? (MONTHS - 1) + " & over" : k + (k === 1 ? " month" : " months"); }
+  function barRow(label, c, cls, attr, max) {
+    var w = Math.max(0, Math.min(100, (Math.abs(c) / max) * 100)), v = { class: "val" };
+    v[attr[0]] = attr[1]; v.text = money(c);
+    return h("div", { class: "bar-row" }, [h("span", { class: "lab", text: label }), h("span", { class: "track", "aria-hidden": "true" }, [c ? h("span", { class: "fill " + (c < 0 ? "credit" : cls), style: "width:" + w.toFixed(2) + "%" }) : null]), h("span", v)]);
+  }
+  function agePanel(M, side) {
+    var basis = state.basis, T = M.totals, today = M.today, labels = state.model.labels, month = basis === "month", bars, max = 1;
+    var totalLabel = side === "ar" ? "Owed after credits" : "To pay after credits";
+    if (month) {
+      T.month.forEach(function (v) { max = Math.max(max, Math.abs(v)); });
+      bars = T.month.map(function (c, k) { return barRow(monthName(k, today), c, "", ["data-month", String(k)], max); });
+    } else {
+      var vals = labels.map(function (l) { return T[basis][l] || 0; });
+      max = Math.max.apply(null, [1].concat(vals.map(Math.abs), [Math.abs(T.unapplied)]));
+      bars = labels.map(function (l, i) { return barRow(bucketName(l, basis), vals[i], basis === "due" && l !== "current" ? "late" : "", ["data-bucket", l], max); });
+      bars.push(barRow(side === "ar" ? "Payments and credits not matched" : "Supplier credits not matched", T.unapplied, "", ["data-bucket", "unapplied"], max));
+    }
+    bars.push(h("div", { class: "bar-row total" }, [h("span", { text: totalLabel }), h("span", { class: "val", id: side + "AgeTotal", text: money(T.outstanding) })]));
+    var cur = month ? monthCurTable(T, side + "MonthCur", side) : null;
+    var say = month ? "By the month each document is dated, the way AutoCount's " + (side === "ar" ? "Debtor" : "Creditor") + " Aging report counts it. S$."
+      : basis === "due" ? "By days past the due date, in 30-day steps. Credits have their own line. S$." : "By days since the document date, in 30-day steps. Credits have their own line. S$.";
+    var ok = M.monthCheck === "ok";
+    return h("section", { class: "panel", "aria-labelledby": side + "AgeHead" }, [
+      h("div", { class: "tbar" }, [h("div", {}, [h("h2", { id: side + "AgeHead", text: side === "ar" ? "How long it has been owed" : "How long we have owed it" }), h("p", { class: "say", text: say })]),
+        h("div", { class: "tbar-r" }, [seg("Count the age by", "basis", [["month", "Month, as AutoCount"], ["due", "Days late"], ["doc", "Days old"]], basis)])]),
+      month && !ok ? h("p", { class: "notice crit", role: "alert", id: side + "MonthCheck", text: "The months do not add up to the total. Do not rely on this view." }) : null,
+      h("div", { class: "bars", id: side + (month ? "MonthBars" : "AgeBars") }, bars)
+    ].concat(cur || []).concat([
+      how(month ? [
+        "Each open document sits in the calendar month of its document date, counted back from the month of " + fmtDay(today) + ". Payments and credit notes sit in the month they are dated and take that month down.",
+        ok ? "Checked: the months add up to the total." : "", cur ? "Each currency row is in the document's own currency, as AutoCount's aging menu prints it. Different currencies are never added together; the last row is the S$ amount AutoCount holds." : "", filterWords(side)
+      ] : [
+        (basis === "due" ? "Days late run from each invoice's due date to " : "Days old run from each invoice's document date to ") + fmtDay(today) + ".",
+        "These steps do not match AutoCount's aging menus. Use Month, as AutoCount for that.", filterWords(side)
+      ])
+    ]));
+  }
+  // Per-currency month table (document currency, as the AutoCount menu prints it), with an SGD row; only when the
+  // side has more than one currency or a foreign one.
+  function monthCurTable(T, id, side) {
+    var curs = Object.keys(T.monthCur).sort(function (a, b) { return T.monthCur[b].docs - T.monthCur[a].docs || a.localeCompare(b); });
+    var local = (state.feed && state.feed.currency_local) || "SGD";
+    if (!curs.length || (curs.length === 1 && curs[0] === local)) return null;
+    return [tbar("h3", null, "By currency"), monthTable(T, curs, id, "All, in S$")];
+  }
+  function monthTable(T, curs, id, sgdLabel) {
+    function tr(label, b, total, cls) {
+      return h("tr", { class: cls || null }, [h("td", { text: label })].concat(b.map(function (v) { return h("td", { class: "n", text: v ? money(v) : "\u2014" }); }), [h("td", { class: "n", text: money(total) })]));
+    }
+    var rows = curs.map(function (c) { return tr(c, T.monthCur[c].b, T.monthCur[c].total); });
+    if (sgdLabel) rows.push(tr(sgdLabel, T.month, T.outstanding, "total"));
+    return h("div", { class: "scroll" }, [h("table", { id: id, "data-tkey": "months", class: "pin1" }, [
+      thead([["Currency"]].concat(zeros().map(function (z, k) { return [monthShort(k), "n"]; }), [["Total", "n"]])), h("tbody", {}, rows)])]);
+  }
+
+  function dayLabel(day) {
+    return new Intl.DateTimeFormat("en-SG", { timeZone: "UTC", weekday: "short", day: "numeric", month: "short" }).format(new Date(day + "T00:00:00Z"));
+  }
+  function partyLink(side, code, extra) {
+    var P = state.model[side].parties[code];
+    return h("button", { type: "button", class: "nm", "data-party": code, "data-side": side, text: P ? partyName(P) : code });
+  }
+  // When it falls due. By week: the five bands with their largest customers or suppliers. Day by day: every day from
+  // today to the end of next week, empty days included, so the fortnight reads like a calendar. Credits are in neither.
+  function duePanel(side) {
+    var M = state.model[side], S = M.schedule, today = M.today, L = SIDES[side], byDay = state.dueView === "day", rows = [];
+    function docTable(docs) {
+      return h("div", { class: "scroll" }, [h("table", { "data-tkey": "dueDocs", class: "pin1" }, [
+        thead([[L.Party], ["Document"], ["Due date"], ["Days late", "n"], ["Open (S$)", "n"]]),
+        h("tbody", {}, docs.slice().sort(function (a, b) { return String(a.due_date || "").localeCompare(String(b.due_date || "")) || cents(b.outstanding) - cents(a.outstanding); }).map(function (d) {
+          return h("tr", {}, [h("td", {}, [partyLink(side, d.party)]), h("td", {}, [raw(d.doc_no)]), h("td", { class: "nowrap", text: d.due_date ? fmtDay(d.due_date) : "\u2014" }), lateCell(d), h("td", { class: "n", text: money(cents(d.outstanding)) })]);
+        }))])]);
+    }
+    function row(key, label, under, B, id) {
+      var open = state.dayOpen[side] === key && B.count > 0, codes = B.parties ? Object.keys(B.parties).sort(function (x, y) { return B.parties[y] - B.parties[x]; }) : [];
+      rows.push(h("tr", { class: (B.count ? "" : "quiet") + (open ? " on" : "") }, [
+        h("td", {}, [B.count ? h("button", { type: "button", class: "nm", "data-dayrow": key, "data-side": side, "data-fk": "due-" + key, "aria-expanded": open ? "true" : "false", text: label }) : label, under ? h("span", { class: "under", text: under }) : null]),
+        h("td", { class: "n" + (key === "overdue" && B.total ? " neg" : ""), id: id || null, "data-dayval": key, text: B.count ? money(B.total) : byDay ? "nothing due" : money(0) }),
+        h("td", { class: "n", text: B.count ? count(B.count) : "\u2014" }),
+        byDay ? null : h("td", {}, codes.length ? [h("div", { class: "largest" }, codes.slice(0, 5).map(function (c) { return h("span", {}, [partyLink(side, c), " " + money(B.parties[c])]); }).concat(codes.length > 5 ? [h("span", { class: "muted", text: "and " + (codes.length - 5) + " more" })] : []))] : [h("span", { class: "muted", text: "None" })])
+      ]));
+      if (open) rows.push(h("tr", { class: "open-row" }, [h("td", { colspan: byDay ? "3" : "4" }, [docTable(B.docs)])]));
+    }
+    row("overdue", "Overdue", byDay ? "" : "Due before " + fmtDay(today), S.overdue, "sched-" + side + "-overdue");
+    if (byDay) {
+      var nextWeek = dayNum(M.weekStarts) + 7;
+      Object.keys(M.days).sort().forEach(function (day) { row(day, dayLabel(day), day === today ? "Today" : dayNum(day) === nextWeek ? "Next week starts" : "", M.days[day]); });
+      row("later", "Later", "From " + fmtDay(dayOf(dayNum(M.weekStarts) + 14)), S.later);
+    } else ["due_today", "this_week", "next_week", "later"].forEach(function (k) { var w = bandDates(M, k); row(k, BAND_NAMES[k], w.charAt(0).toUpperCase() + w.slice(1), S[k], "sched-" + side + "-" + k); });
+    rows.push(h("tr", { class: "total" }, [h("td", { text: side === "ar" ? "All invoices before credits" : "All bills before credits" }),
+      h("td", { class: "n", "data-dayval": "total", text: money(BANDS.reduce(function (s, k) { return s + S[k].total; }, 0)) }),
+      h("td", { class: "n", text: count(BANDS.reduce(function (s, k) { return s + S[k].count; }, 0)) }), byDay ? null : h("td", {})]));
+    return h("section", { class: "panel", "aria-labelledby": side + "DueHead" }, [
+      h("div", { class: "tbar" }, [h("div", {}, [h("h2", { id: side + "DueHead", text: side === "ar" ? "When customers should pay" : "When bills fall due" }), h("p", { class: "say", text: "By due date, from " + fmtDay(today) + ". Press a row to list its documents." })]),
+        h("div", { class: "tbar-r" }, [seg("One row per", "due", [["week", "By week"], ["day", "Day by day"]], state.dueView)])]),
+      h("div", { class: "scroll" }, [h("table", { id: side + "Days", "data-tkey": "due", class: "pin1" }, [
+        thead([["Due"], ["Amount (S$)", "n"], ["Documents", "n"]].concat(byDay ? [] : [["Largest " + L.parties.toLowerCase()]])), h("tbody", {}, rows)])]),
+      how(["Each open invoice sits in one row by its due date against the file's date, " + fmtDay(today) + ". Weeks run Monday to Sunday.",
+        "Payments and credit notes are left out, so the rows add up to all " + (side === "ar" ? "invoices" : "bills") + " before credits.", filterWords(side)])
+    ]);
+  }
+
+  // Party list rows for the current filters. Pre-start-only parties appear greyed when the toggle is on.
+  function listRows(side) {
+    var M = state.model[side];
+    var rows = M.order.map(function (c) { return M.parties[c]; }).filter(function (P) {
+      var p = P.p || {}, flags = p.flags || {};
+      var live = P.inDocs.length > 0, preOnly = !live && P.preDocs.length > 0;
+      if (!live && !(state.showPre && preOnly) && !state.showZero) return false;
+      if (P.hidden || (state.hideShop && flags.online_shop)) return false;
+      return true;
+    });
+    var k = state.sort[side];
+    function val(P) {
+      var p = P.p || {};
+      switch (k.key) {
+        case "code": return P.code; case "name": return fold(p.name || P.code);
+        case "overdue": return P.agg.overdue; case "unapplied": return P.agg.unapplied;
+        case "oldest": return P.agg.oldest === null ? -1 : P.agg.oldest; case "docs": return P.agg.docs;
+        default: return P.agg.outstanding;
+      }
+    }
+    rows.sort(function (a, b) { var x = val(a), y = val(b); var r = x < y ? -1 : x > y ? 1 : 0; return r * k.dir || a.code.localeCompare(b.code); });
+    return rows;
+  }
+  function flagPills(P, side) {
+    var flags = (P.p && P.p.flags) || {}, out = [];
+    if (flags.online_shop) out.push(pill("", "Online shop"));
+    if (flags.active === false) out.push(pill("", "Inactive"));
+    if (!P.inDocs.length && P.preDocs.length) out.push(pill("", "Before the start date"));
+    return out;
+  }
+  function listPanel(side) {
+    var L = SIDES[side], rows = listRows(side), all = state.listAll[side] || rows.length <= LIST_FIRST, shown = all ? rows : rows.slice(0, LIST_FIRST);
+    var low = L.parties.toLowerCase();
+    return h("section", { class: "panel", "aria-labelledby": side + "ListHead" }, [
+      h("div", { class: "tbar" }, [h("div", {}, [h("h2", { id: side + "ListHead", text: L.parties }), h("p", { class: "say", id: side + "ListCount", text: "What each " + L.party + " has open. Press a name for its documents and notes. " + plural(rows.length, L.party) + "." })]),
+        h("div", { class: "tbar-r" }, [
+          startOf(side) ? seg("Documents before the start date", "pre", [["0", "From the start date"], ["1", "Older too"]], state.showPre ? "1" : "0") : null,
+          seg("Which " + low, "zero", [["0", "With open documents"], ["1", "Every " + L.party]], state.showZero ? "1" : "0")])]),
+      rows.length ? h("div", { class: "scroll" }, [h("table", { id: side + "List", "data-tkey": "parties", class: "pin1" }, [
+        thead([[L.Party, "", "name"], ["Owed after credits", "n", "outstanding"], ["Overdue", "n", "overdue"], ["Oldest, days late", "n", "oldest"], ["Credits", "n", "unapplied"], ["Documents", "n", "docs"]].map(function (t) { return side === "ap" && t[2] === "outstanding" ? ["To pay after credits", "n", "outstanding"] : t; }), state.sort[side]),
+        h("tbody", {}, shown.map(function (P) {
+          var preOnly = !P.inDocs.length && P.preDocs.length, a = P.agg, tags = flagPills(P, side);
+          var noteN = (notesFor(side, P.code) ? 1 : 0) + P.inDocs.concat(P.preDocs).filter(function (d) { return notesFor(side, P.code, d.doc_no); }).length;
+          if (noteN) tags.push(pill("info", plural(noteN, "note")));
+          return h("tr", { class: preOnly ? "quiet" : null, "data-code": P.code }, [
+            h("td", {}, [h("button", { type: "button", class: "nm", "data-party": P.code, "data-side": side, "data-fk": "p-" + P.code, text: (P.p && P.p.name) || "(not in the " + L.party + " list)" }), h("span", { class: "under" }, [raw(P.code)]), tags.length ? h("div", { class: "pills" }, tags) : null]),
+            h("td", { class: "n", text: preOnly ? "\u2014" : money(a.outstanding) }),
+            h("td", { class: "n" + (a.overdue ? " neg" : ""), text: preOnly ? "\u2014" : money(a.overdue) }),
+            h("td", { class: "n", text: a.oldest === null ? "\u2014" : count(a.oldest) }),
+            h("td", { class: "n", text: preOnly ? "\u2014" : money(a.unapplied) }),
+            h("td", { class: "n", text: count(preOnly ? P.preDocs.length : a.docs) })
+          ]);
+        }))
+      ])]) : h("p", { class: "empty", text: "No " + low + " to show." }),
+      all ? null : h("div", {}, [h("button", { type: "button", "data-act": "list-all", text: "Show all " + count(rows.length) + " " + low })])
+    ]);
+  }
+
+  // ---- One customer or supplier: what it owes, its documents, its notes
+  function accountView(side, code) {
+    var M = state.model[side], P = M.parties[code], L = SIDES[side], p = P.p || {}, a = P.agg;
+    var all = P.inDocs.concat(state.showPre ? P.preDocs : []).sort(function (x, y) { return String(x.doc_date || "").localeCompare(String(y.doc_date || "")) || x.doc_no.localeCompare(y.doc_no); });
+    var open = {}, local = state.feed.currency_local || "SGD", more = !!state.moreDocs;
+    P.inDocs.concat(P.preDocs).forEach(function (d) { open[d.doc_no] = d; });
+    var foreignDocs = all.some(function (d) { return d.currency && d.currency !== local; });
+    // Notes on documents of this party that are no longer in the open list: settled in AutoCount.
+    var settled = Object.keys(state.notes.map).map(function (k) { return state.notes.map[k]; })
+      .filter(function (n) { return n.side === side && n.code === code && n.doc_no !== null && !open[n.doc_no]; });
+    var span = 7 + (foreignDocs ? 1 : 0), rows = [];
+    all.forEach(function (d) {
+      var isPre = P.preDocs.indexOf(d) >= 0, key = noteKey(side, code, d.doc_no), n = notesFor(side, code, d.doc_no), credit = isUnapplied(d);
+      var bucket = credit ? "Credit" : state.basis === "month" ? monthShort(monthIdx(d)) : bucketName(state.basis === "due" ? d.bucket_due : d.bucket_doc, state.basis);
+      if (credit && state.basis === "month") bucket = "Credit, " + monthShort(monthIdx(d));
+      var tags = [];
+      if (credit) tags.push(pill("info", "Credit not matched"));
+      if (isPre) tags.push(pill("", "Before the start date"));
+      if (d.flags && d.flags.post_dated) tags.push(pill("warn", "Post-dated"));
+      var isOpen = state.openDocNote === key;
+      rows.push(h("tr", { class: (isPre ? "quiet" : "") + (isOpen ? " on" : ""), "data-doc": d.doc_no }, [
+        h("td", {}, [raw(d.doc_no, "nm-t"), d.type ? h("span", { class: "under", text: DOC_TYPES[d.type] || d.type }) : null, tags.length ? h("div", { class: "pills" }, tags) : null]),
+        h("td", { class: "nowrap", text: fmtDay(d.doc_date) }),
+        h("td", { class: "nowrap", text: d.due_date ? fmtDay(d.due_date) : "\u2014" }),
+        lateCell(d),
+        h("td", { class: "x", text: bucket }),
+        foreignDocs ? h("td", { class: "n", text: d.currency && d.currency !== local ? d.currency + " " + nf2.format(Number(d.outstanding_doc) || 0) : "\u2014" }) : null,
+        h("td", { class: "n", text: money(cents(d.outstanding)) }),
+        h("td", { class: "acts" }, [h("button", { type: "button", class: "lnk", "data-docnote": d.doc_no, "data-side": side, "data-party": code, "data-fk": "dn-" + d.doc_no, "aria-expanded": isOpen ? "true" : "false", text: n ? "Notes (" + n.entries.length + ")" : "Add note" })])
+      ]));
+      if (isOpen) rows.push(h("tr", { class: "open-row" }, [h("td", { colspan: String(more ? span : span - 1) }, [notesBlock(side, code, d.doc_no, "Notes on " + d.doc_no)])]));
+    });
+    return h("section", { class: "panel", id: "detailPanel", "aria-labelledby": "detailHead" }, [
+      h("div", { class: "top-line" }, [h("span", {}, [L.Party + " \u00b7 ", raw(code)]), h("button", { type: "button", class: "lnk", "data-act": "close-detail", "data-side": side, text: "Back to all " + L.parties.toLowerCase() })]),
+      h("h1", { id: "detailHead", text: p.name || code }),
+      h("div", { class: "facts" }, [
+        p.terms ? h("span", { text: "Terms: " + p.terms }) : null,
+        p.credit_limit !== null && p.credit_limit !== undefined ? h("span", { text: "Credit limit: " + s$(cents(p.credit_limit)) }) : null,
+        p.currency ? h("span", { text: "Currency: " + p.currency }) : null,
+        p.last_payment_date ? h("span", { text: "Last payment: " + fmtDay(p.last_payment_date) + (p.last_payment_amount !== null && p.last_payment_amount !== undefined ? ", " + s$(cents(p.last_payment_amount)) : "") }) : h("span", { text: "Last payment: none recorded" })
+      ].concat(flagPills(P, side))),
+      h("div", { class: "figs" }, [
+        fig(side === "ar" ? "Owed after credits" : "To pay after credits", s$(a.outstanding), { id: "dOutstanding" }), fig("Overdue", s$(a.overdue), { id: "dOverdue", crit: a.overdue > 0 }),
+        fig("Credits not matched", s$(a.unapplied), { id: "dUnapplied" }), fig("Open documents", count(a.docs), { id: "dDocs" })
+      ])
+    ].concat(a.docs && state.basis === "month" ? [
+      tbar("h2", null, "By month, as AutoCount"),
+      monthTable(a, Object.keys(a.monthCur).sort(), "detailMonths", Object.keys(a.monthCur).some(function (c) { return c !== local; }) ? "All, in S$" : "")
+    ] : []).concat([
+      h("div", { class: "tbar" }, [h("div", {}, [h("h2", { text: "Open documents" }), h("p", { class: "say", text: "Oldest first." })]),
+        h("div", { class: "tbar-r" }, [
+          P.preDocs.length ? seg("Documents before the start date", "pre", [["0", "From the start date"], ["1", "Older too"]], state.showPre ? "1" : "0") : null,
+          all.length ? h("button", { type: "button", "data-act": "more-docs", "data-fk": "more-docs", "aria-expanded": more ? "true" : "false", text: more ? "Fewer columns" : "More columns" }) : null])]),
+      all.length ? h("div", { class: "scroll cx" + (more ? " more-on" : "") }, [h("table", { id: "detailDocs", "data-tkey": "docs", class: "pin1" }, [
+        thead([["Document"], ["Dated"], ["Due date"], ["Days late", "n"], [state.basis === "month" ? "Age by month" : state.basis === "due" ? "Age by due date" : "Age by document date", "x"]].concat(foreignDocs ? [["Own currency", "n"]] : [], [["Open (S$)", "n"], ["Notes"]])),
+        h("tbody", {}, rows)
+      ])]) : h("p", { class: "empty", text: P.hidden ? "The online-shop customer is left out of the totals. Set Online shop to Counted to see its documents." : P.preDocs.length ? "Only documents dated before the start date are open. Choose Older too to see them." : "Nothing open." }),
+      settled.length ? h("div", { class: "stack" }, [h("h3", { text: "Notes on settled documents" })].concat(settled.map(function (n) {
+        return h("div", { class: "stack" }, [h("p", { class: "facts" }, [raw(n.doc_no, "nm-t"), h("span", { text: "Settled in AutoCount, no longer open" })]), entryList(n)]);
+      }))) : null,
+      notesBlock(side, code, null, "Notes on this " + L.party)
+    ]));
+  }
+  var DOC_TYPES = { IV: "Invoice", PI: "Invoice", PM: "Payment", CN: "Credit note", DN: "Debit note" };
+
+  // ---- Notes
+  function entryList(n) {
+    if (!n || !n.entries.length) return null;
+    return h("ul", { class: "note-list" }, n.entries.slice().reverse().map(function (e) {
+      return h("li", {}, [h("p", { class: "txt", "data-raw": "", text: e.text }), h("p", { class: "small muted", text: "Saved " + fmtTime(e.saved_at, true) + (e.date ? " \u00b7 follow up on " + fmtDay(e.date) : "") })]);
+    }));
+  }
+  function notesBlock(side, code, docNo, title) {
+    var key = noteKey(side, code, docNo), n = notesFor(side, code, docNo), dr = state.drafts[key] || {};
+    var st = state.notes.state, can = !!db && st === "ready" && !state.readOnly, busy = !!state.saving[key];
+    var idT = "nt-" + key, idD = "nd-" + key;
+    return h("div", { class: "notes" }, [
+      h("h3", {}, [raw(title)]),
+      entryList(n) || h("p", { class: "small muted", text: st === "ready" ? "No notes yet." : st === "loading" ? "Reading notes\u2026" : "Notes cannot be read in this view." }),
+      can ? h("div", { class: "note-form" }, [
+        h("textarea", { id: idT, "data-fk": idT, "data-note-text": key, maxlength: String(NOTE_MAX), placeholder: "For example a promised or planned pay date", "aria-label": title + ": new note", value: dr.text || "" }),
+        h("div", { class: "dates" }, [
+          h("label", { for: idD }, ["Follow up on (optional)", h("input", { type: "date", id: idD, "data-fk": idD, "data-note-date": key, value: dr.date || "" })]),
+          h("button", { type: "button", class: "primary", "data-addnote": key, "data-side": side, "data-party": code, "data-doc": docNo === null ? null : docNo, disabled: busy, text: busy ? "Saving\u2026" : (n ? "Add another note" : "Save note") }),
+          h("span", { class: "small", role: "status", text: state.noteMsg[key] || "" })
+        ])
+      ]) : (state.noteMsg[key] ? h("p", { class: "small", role: "status", text: state.noteMsg[key] }) : null)
+    ]);
+  }
+
+  // #321 S2: follow-ups due. A note's date is the date on its newest entry that has one. The note is listed
+  // once that date is on or before the feed's own date, while its item is still open in the page's figures:
+  // the document is still in the file (a note on a whole customer or supplier: it still has an open invoice),
+  // not before the start date and not a hidden online-shop customer. Oldest first. Party, document, date and
+  // open amount only: no note text, no author. Never sent to Claude: no view, tool or VIEW NOW field reads it.
+  function followUpDate(n) {
+    for (var i = n.entries.length - 1; i >= 0; i--) if (isDay(n.entries[i].date)) return n.entries[i].date;
+    return null;
+  }
+  function followUpsDue() {
+    var m = state.model, today = m && m.ar.today, out = [];
+    if (!isDay(today)) return out;
+    Object.keys(state.notes.map).forEach(function (k) {
+      var n = state.notes.map[k], day = followUpDate(n), P = m[n.side] && m[n.side].parties[n.code], open;
+      if (!day || day > today || !P || P.hidden) return;
+      if (n.doc_no === null) {
+        if (!P.inDocs.some(function (d) { return !isUnapplied(d); })) return;
+        open = P.agg.outstanding;
+      } else {
+        var d = P.inDocs.filter(function (x) { return x.doc_no === n.doc_no; })[0];
+        if (!d) return;
+        open = cents(d.outstanding);
+      }
+      out.push({ n: n, P: P, day: day, open: open });
+    });
+    return out.sort(function (a, b) {
+      return a.day.localeCompare(b.day) || (a.n.side === b.n.side ? 0 : a.n.side === "ar" ? -1 : 1) ||
+        a.n.code.localeCompare(b.n.code) || String(a.n.doc_no || "").localeCompare(String(b.n.doc_no || ""));
+    });
+  }
+  // One row per note, newest first: the rows of All notes and the choices of its filters.
+  function noteRows() {
+    var f = state.feed;
+    return Object.keys(state.notes.map).map(function (k) {
+      var n = state.notes.map[k], M = state.model[n.side], P = M.parties[n.code], status, last = n.entries[n.entries.length - 1] || null;
+      if (P && P.hidden) status = "Online shop, left out";
+      else if (n.doc_no === null) status = P ? "Open" : SIDES[n.side].Party + " not in the file";
+      else {
+        var d = f[n.side].docs.filter(function (x) { return x.party === n.code && x.doc_no === n.doc_no; })[0];
+        status = !d ? "Settled in AutoCount" : P && P.preDocs.indexOf(d) >= 0 ? "Open, before the start date" : "Open";
+      }
+      return { key: n.side + "+" + n.code, side: n.side, code: n.code, name: P ? partyName(P) : n.code, doc: n.doc_no, state: status,
+        text: last ? last.text : "", saved: last ? last.saved_at : "", day: last ? last.date : null, entries: n.entries.length };
+    }).sort(function (a, b) { return String(b.saved).localeCompare(String(a.saved)); });
+  }
+  function noteShown(r) { var F = state.noteFilter; return (!F.side || r.side === F.side) && (!F.party || r.key === F.party) && (!F.state || r.state === F.state); }
+  function whoCell(r) {
+    return h("td", {}, [h("button", { type: "button", class: "nm", "data-party": r.code, "data-side": r.side, text: r.name }),
+      h("span", { class: "under" }, [SIDES[r.side].Party + " \u00b7 ", raw(r.code)])]);
+  }
+  function docCell(doc) { return h("td", {}, [doc ? raw(doc) : "Whole account"]); }
+  function followUpsView() {
+    if (state.notes.state !== "ready" || !state.model) return null;
+    var today = fmtDay(state.model.ar.today), rows = followUpsDue().map(function (r) {
+      return { side: r.n.side, code: r.n.code, key: r.n.side + "+" + r.n.code, name: partyName(r.P), doc: r.n.doc_no, day: r.day, open: r.open, state: "Open" };
+    });
+    rows = rows.filter(noteShown);
+    return h("section", { class: "panel", id: "followUps", "aria-labelledby": "dueHead" }, [
+      h("div", { class: "tbar" }, [h("div", {}, [h("h2", { id: "dueHead", text: "Follow-ups due" }), h("p", { class: "say", text: "Notes to follow up on or before " + today + ", oldest first." })])]),
+      rows.length ? h("div", { class: "scroll" }, [h("table", { id: "followTable", "data-tkey": "follow", class: "pin1" }, [
+        thead([["Customer or supplier"], ["Follow up on"], ["Document"], ["Open (S$)", "n"]]),
+        h("tbody", {}, rows.map(function (r) { return h("tr", { "data-followup": r.day }, [whoCell(r), h("td", { class: "nowrap", text: fmtDay(r.day) }), docCell(r.doc), h("td", { class: "n", text: money(r.open) })]); }))
+      ])]) : h("p", { class: "empty", text: "Nothing due: no open item has a note dated on or before " + today + "." }),
+      rows.length ? how(["A note's date is the date on its newest entry that has one. It is listed from that date while its document is still open in the file, or, for a note on a whole account, while that account still has an open invoice.",
+        "Settled items, items before the start date and a left-out online shop drop off."]) : null
+    ]);
+  }
+  function notesView() {
+    var st = state.notes.state, every = st === "ready" ? noteRows() : [], rows = every.filter(noteShown);
+    return h("section", { class: "panel", "aria-labelledby": "notesHead" }, [
+      h("div", { class: "tbar" }, [h("div", {}, [h("h2", { id: "notesHead", text: "All notes" }), h("p", { class: "say", text: "Newest first. To add one, open a customer or supplier in Money in or Money out." })])]),
+      st !== "ready" ? h("p", { class: "empty", text: st === "loading" ? "Reading notes\u2026" : "Notes cannot be read in this view." }) :
+      rows.length ? h("div", { class: "scroll" }, [h("table", { id: "allNotes", "data-tkey": "notes", class: "pin1" }, [
+        thead([["Customer or supplier"], ["Document"], ["Latest note"], ["Saved"], ["Status"]]),
+        h("tbody", {}, rows.map(function (r) {
+          var text = r.text.length > 140 ? r.text.slice(0, 140) + "\u2026" : r.text;
+          return h("tr", {}, [whoCell(r), docCell(r.doc),
+            h("td", { class: "note-txt" }, [h("span", { "data-raw": "", text: text }), r.day ? h("span", { class: "under", text: "Follow up on " + fmtDay(r.day) }) : null]),
+            h("td", { class: "nowrap" }, [r.saved ? fmtTime(r.saved, true) : "\u2014", h("span", { class: "under", text: plural(r.entries, "entry", "entries") })]),
+            h("td", {}, [pill(r.state === "Open" ? "ok" : "", r.state)])]);
+        }))
+      ])]) : h("p", { class: "empty", text: every.length ? "No note matches the filters." : "No notes yet. Open a customer or supplier, or one of their documents, to add one." })
+    ]);
+  }
+
+  function showView(v) {
+    state.view = v;
+    if (ask) ask.setStarters(STARTERS[v] || STARTERS.ar);
+    var hash = Object.keys(VIEWS).filter(function (k) { return VIEWS[k] === v; })[0];
+    try { if (hash && location.hash !== "#" + hash) history.replaceState(null, "", "#" + hash); } catch (e) { /* hash is a convenience */ }
+    renderAll();
+  }
+  function openParty(side, code) {
+    state.detail[side] = code; state.openDocNote = null;
+    if (state.view !== side) showView(side); else renderAll();
+    window.scrollTo(0, 0);
+    var d = $("detailPanel"), b = d && d.querySelector('[data-act="close-detail"]'); if (b) b.focus({ preventScroll: true });
+  }
+
+  // ---- What each column means: the hint on the title and the list in "How this is worked out" are the same words.
+  var AGE_WORDS = "Open documents dated in that calendar month, in the currency of the row.";
+  var COLUMN_WORDS = {
+    common: {
+      "Days late": "Days from the due date to the date of the file. Not due: the due date has not passed.",
+      "Due date": "The date AutoCount holds as the document's due date.",
+      "Open (S$)": "What is still open on the document, in S$. A minus is a payment or credit note not matched to an invoice yet.",
+      "Document": "The number in AutoCount, and what kind of document it is."
+    },
+    other: function (label, key) { return key === "months" && /^(Current|\d|Total)/.test(label) ? (label === "Total" ? "All months of the row together." : label === "Current" ? "Open documents dated in the month of the file." : AGE_WORDS) : ""; },
+    tables: {
+      parties: { cols: {
+        "Owed after credits": "Open invoices less payments and credit notes not matched to an invoice yet, in S$.",
+        "To pay after credits": "Open supplier invoices less supplier credits not matched yet, in S$.",
+        "Overdue": "Invoices past their due date, in S$. Credits are not taken off.",
+        "Oldest, days late": "Days past due of the invoice that is latest.",
+        "Credits": "Payments and credit notes not matched to an invoice yet, in S$.",
+        "Documents": "How many documents are still open, credits included."
+      } },
+      due: { cols: {
+        "Amount (S$)": "Open invoices due then, in S$. Payments and credit notes are left out.",
+        "Documents": "How many open invoices are due then.",
+        "Largest customers": "The five customers with the most due then. Press a name to open it.",
+        "Largest suppliers": "The five suppliers with the most due then. Press a name to open it."
+      } },
+      dueDocs: { cols: {} }, months: { cols: { "Currency": "The currency the documents are in." } },
+      docs: { cols: {
+        "Dated": "The document date in AutoCount.",
+        "Age by month": "Calendar months from the document date to the month of the file, as AutoCount's aging reports count.",
+        "Age by due date": "Which 30-day step the document is in, from its due date.",
+        "Age by document date": "Which 30-day step the document is in, from its document date.",
+        "Own currency": "The same open amount in the document's own currency, when that is not S$.",
+        "Notes": "Your notes on this document. They stay on this page and never go to AutoCount or Claude."
+      } },
+      follow: { cols: { "Follow up on": "The date on the newest entry of the note that has one.", "Open (S$)": "What is still open, in S$. For a whole account, after credits." } },
+      notes: { cols: { "Latest note": "The newest entry. Open the customer or supplier to read them all.", "Status": "Whether the document of the note is still open in the newest file." } }
+    }
+  };
+
+  // ---- Events
+  document.addEventListener("click", function (e) {
+    var t = e.target.closest ? e.target.closest("button") : null;
+    if (!t) return;
+    var act = t.getAttribute("data-act"), side = state.view;
+    if (act === "reload") { doReload(false); return; }
+    if (act === "perms") { openPerms(t); return; }
+    if (act === "dates-save") { saveDates(false); return; }
+    if (act === "dates-clear") { saveDates(true); return; }
+    if (act === "dates-close") { toggleDates(); var db0 = $("datesBtn"); if (db0) db0.focus(); return; }
+    if (act === "close-detail") { state.detail[t.getAttribute("data-side")] = null; state.openDocNote = null; renderAll(); window.scrollTo(0, 0); return; }
+    if (act === "list-all") { state.listAll[side] = true; renderAll(); return; }
+    if (act === "more-docs") { state.moreDocs = !state.moreDocs; renderAll(); return; }
+    if (t.hasAttribute("data-basis")) { var bv = t.getAttribute("data-basis"); if (BASES[bv]) { state.basis = bv; lsSetBasis(bv); } renderAll(); return; }
+    if (t.hasAttribute("data-due")) { state.dueView = t.getAttribute("data-due"); state.dayOpen[side] = null; renderAll(); return; }
+    if (t.hasAttribute("data-zero")) { state.showZero = t.getAttribute("data-zero") === "1"; renderAll(); return; }
+    if (t.hasAttribute("data-pre")) { state.showPre = t.getAttribute("data-pre") === "1"; renderAll(); return; }
+    if (t.hasAttribute("data-sort")) {
+      var key = t.getAttribute("data-sort"), k = state.sort[side];
+      if (k.key === key) k.dir = -k.dir; else { k.key = key; k.dir = key === "code" || key === "name" ? 1 : -1; }
+      renderAll(); return;
+    }
+    if (t.hasAttribute("data-docnote")) {
+      var dk = noteKey(t.getAttribute("data-side"), t.getAttribute("data-party"), t.getAttribute("data-docnote"));
+      state.openDocNote = state.openDocNote === dk ? null : dk; renderAll(); return;
+    }
+    if (t.hasAttribute("data-addnote")) {
+      addNote(t.getAttribute("data-side"), t.getAttribute("data-party"), t.hasAttribute("data-doc") ? t.getAttribute("data-doc") : null); return;
+    }
+    if (t.hasAttribute("data-dayrow")) { var ds = t.getAttribute("data-side"), dr = t.getAttribute("data-dayrow"); state.dayOpen[ds] = state.dayOpen[ds] === dr ? null : dr; renderAll(); return; }
+    if (t.hasAttribute("data-party")) { openParty(t.getAttribute("data-side"), t.getAttribute("data-party")); }
+  });
+  document.addEventListener("input", function (e) {
+    var el = e.target, k = el.getAttribute("data-note-text") || el.getAttribute("data-note-date");
+    if (k) { var dr = state.drafts[k] || (state.drafts[k] = {}); if (el.hasAttribute("data-note-text")) dr.text = el.value; else dr.date = el.value; state.noteMsg[k] = ""; }
+  });
+  window.addEventListener("hashchange", function () { var v = VIEWS[String(location.hash).replace(/^#/, "")]; if (v && v !== state.view && state.feed) { state.view = v; if (ask) ask.setStarters(STARTERS[v] || STARTERS.ar); renderAll(); } });
+  document.addEventListener("visibilitychange", function () { if (!document.hidden) tick(); });
+  setInterval(tick, 1000);
+
+  // ---- Ask Claude (#246 L7). The shared engine (xb_ask.js) sends the question with the rules, VIEW NOW and
+  // these read-only tools over the feed; the shared shell (xb_dash_top.js) draws the chat.
+  // Owner notes never reach Claude: no view, tool or VIEW NOW field below reads state.notes or state.drafts.
+  // Every figure is what the page shows: the same model, start dates and online-shop choice.
+  var ASK_SOURCE = FEED_TITLE + " (Google Drive folder " + DRIVE_FOLDER_NAME + ")";
+  var STARTERS = {
+    ar: ["Which customers are most overdue, and by how much?", "How much is owed to us by month, as AutoCount shows it?", "Draft a polite payment reminder to <customer>"],
+    ap: ["Which suppliers are due this week and how much in total?", "What do we owe in each currency?", "Draft a note to <supplier> asking for a statement of account"],
+    notes: ["What is overdue on both sides today?", "Which customers are most overdue, and by how much?", "Which suppliers are due this week and how much in total?"]
+  };
+  var BAND_NAMES = { overdue: "Overdue", due_today: "Due today", this_week: "Rest of this week", next_week: "Next week", later: "Later" };
+  var BASIS_NAMES = { month: "By month (as AutoCount)", due: "30 days, due date", doc: "30 days, doc date" };
+  function sgd(c) { return Math.round(c) / 100; }
+  function needModel() { if (!state.feed || !state.model) throw fail("no_data"); return state.model; }
+  function asOf() { return fmtTime(state.feed.as_at_local, true) + " (Singapore time, the feed's time)"; }
+  function sideOf(v) {
+    v = fold(v).replace(/[\s-]+/g, "_");
+    if (v === "money_in" || v === "ar" || v === "in" || v === "customers" || v === "customer") return "ar";
+    if (v === "money_out" || v === "ap" || v === "out" || v === "suppliers" || v === "supplier") return "ap";
+    return null;
+  }
+  var SIDE_SCHEMA = { type: "string", "enum": ["money_in", "money_out"], description: "money_in = customers (AR); money_out = suppliers (AP)" };
+  function nameOf(P) { return P.p && P.p.name ? P.p.name : P.code; }
+  function filtersOf(side) {
+    var M = state.model[side], st = state.settings.state, out = {};
+    out.start_date = M.start ? "documents dated before " + fmtDay(M.start) + " are left out" : "none: every open document counts";
+    if (st === "slow" || st === "error" || st === "off") out.start_date = "start dates could not be read here, so every open document counts";
+    if (side === "ar") out.online_shop = state.hideShop ? "hidden: the online-shop customer is left out of every figure" : "included";
+    return out;
+  }
+  function monthRows(T, today) {
+    return zeros().map(function (z, k) { return { age: monthName(k, today), sgd: sgd(T.month[k]) }; });
+  }
+  function currencyRows(monthCur) {
+    return Object.keys(monthCur).sort().map(function (c) {
+      var M = monthCur[c], row = { currency: c };
+      M.b.forEach(function (v, k) { row[monthShort(k)] = sgd(v); });
+      row.total = sgd(M.total);
+      return row;
+    });
+  }
+  function foreign(monthCur) {
+    var local = (state.feed && state.feed.currency_local) || "SGD", cs = Object.keys(monthCur);
+    return cs.length > 1 || (cs.length === 1 && cs[0] !== local);
+  }
+  function bandDates(M, key) {
+    var n = dayNum(M.weekStarts), tn = dayNum(M.today);
+    if (key === "overdue") return "due date before " + fmtDay(M.today);
+    if (key === "due_today") return fmtDay(M.today);
+    if (key === "this_week") return tn + 1 <= n + 6 ? fmtDay(dayOf(tn + 1)) + " to " + fmtDay(dayOf(n + 6)) : "no days left this week";
+    if (key === "next_week") return fmtDay(dayOf(n + 7)) + " to " + fmtDay(dayOf(n + 13));
+    return "from " + fmtDay(dayOf(n + 14));
+  }
+  function bandList(side, perBand) {
+    var M = state.model[side], S = M.schedule;
+    return BANDS.map(function (k) {
+      var B = S[k], codes = Object.keys(B.parties).sort(function (x, y) { return B.parties[y] - B.parties[x]; });
+      var out = { band: BAND_NAMES[k], dates: bandDates(M, k), sgd: sgd(B.total), documents: B.count, parties: codes.length };
+      if (perBand > 0) out["largest_" + SIDES[side].parties.toLowerCase()] = codes.slice(0, perBand).map(function (c) {
+        var P = M.parties[c]; return { name: P ? nameOf(P) : c, code: c, sgd: sgd(B.parties[c]) };
+      });
+      return out;
+    });
+  }
+  function partyRows(side, sortKey, n, opts) {
+    opts = opts || {};
+    var M = state.model[side];
+    var rows = M.order.map(function (c) { return M.parties[c]; }).filter(function (P) { return P.inDocs.length && !P.hidden; });
+    if (opts.minOverdue > 0) rows = rows.filter(function (P) { return P.agg.overdue >= Math.round(opts.minOverdue * 100); });
+    if (opts.currency) rows = rows.filter(function (P) { return P.inDocs.some(function (d) { return docCur(d) === opts.currency; }); });
+    var val = {
+      outstanding: function (P) { return P.agg.outstanding; }, overdue: function (P) { return P.agg.overdue; },
+      oldest_days_late: function (P) { return P.agg.oldest === null ? -1 : P.agg.oldest; }, credits: function (P) { return -P.agg.unapplied; }
+    }[sortKey] || function (P) { return P.agg.outstanding; };
+    rows.sort(function (a, b) { return val(b) - val(a) || a.code.localeCompare(b.code); });
+    return { matching: rows.length, rows: rows.slice(0, n).map(function (P) {
+      var a = P.agg, p = P.p || {};
+      var r = { name: nameOf(P), code: P.code, total_after_credits: sgd(a.outstanding), overdue: sgd(a.overdue), credits: sgd(a.unapplied),
+        oldest_days_late: a.oldest === null ? null : a.oldest, open_documents: a.docs };
+      if (p.currency && p.currency !== ((state.feed && state.feed.currency_local) || "SGD")) r.currency = p.currency;
+      return r;
+    }) };
+  }
+  // One side as the page shows it. level 0 = full ... 3 = smallest (snapshot mode shrinks it to fit).
+  function sideSnapshot(side, level) {
+    var m = needModel(), M = m[side], T = M.totals, f = state.feed, L = SIDES[side];
+    level = level || 0;
+    var out = {
+      as_of: asOf(), side: L.view + " (" + (side === "ar" ? "customers, AR" : "suppliers, AP") + ")",
+      money: "S$ (SGD) unless a row names a document currency", filters: filtersOf(side),
+      totals: { total_after_credits: sgd(T.outstanding), overdue: sgd(T.overdue), credits_unapplied: sgd(T.unapplied), open_documents: T.docs },
+      by_month_as_autocount: monthRows(T, M.today),
+      month_check: M.monthCheck === "ok" ? "the months add up to the total" : "THE MONTHS DO NOT ADD UP: the page tells the viewer not to rely on the month view",
+      feed_check: M.check.state === "ok" ? "the page's totals equal the feed's own totals" : M.check.state === "filters" ? "a start date or hidden customer is on, so totals differ from the feed's own totals by design" : "MISMATCH with the feed's own totals in: " + M.check.bad.slice(0, 6).join(", "),
+      due_bands: { today: fmtDay(M.today) + " (the feed's date)", weeks: "Monday to Sunday", credits: "left out", bands: bandList(side, [8, 5, 3, 0][level]),
+        all_invoices_before_credits: sgd(BANDS.reduce(function (s, k) { return s + M.schedule[k].total; }, 0)) },
+      reconciled: f.reconciled_on ? "reconciled with AutoCount's aging reports on " + fmtDay(f.reconciled_on) : "not yet proven against AutoCount",
+      freshness: (function () { var fr = freshness(); return fr.label + (fr.note ? ": " + fr.note : ""); })()
+    };
+    out.totals[L.parties.toLowerCase() + "_with_open_documents"] = partyCount(M);
+    if (foreign(T.monthCur)) out.by_month_document_currency = currencyRows(T.monthCur);
+    if (level <= 1) {
+      out.by_30_days_past_due_date = state.model.labels.map(function (l) { return { bucket: bucketName(l, "due"), sgd: sgd(T.due[l] || 0) }; })
+        .concat([{ bucket: "Unapplied credits", sgd: sgd(T.unapplied) }]);
+    }
+    var n = [15, 10, 5, 0][level];
+    if (n) out["largest_" + L.parties.toLowerCase()] = partyRows(side, "outstanding", n).rows;
+    if (M.start && M.pre.docs) out.before_start_date = { documents: M.pre.docs, sgd: sgd(M.pre.outstanding), note: "outside every figure above" };
+    if (side === "ap" && f.ap_payments_recorded === false) out.warning = "Supplier payments are not recorded in AutoCount yet, so every supplier invoice reads as unpaid.";
+    return out;
+  }
+  var ASK_VIEWS = [
+    { key: "money_in", label: "Money in (customers, AR)", source: ASK_SOURCE, snapshot: function (p, level) { return sideSnapshot("ar", level); } },
+    { key: "money_out", label: "Money out (suppliers, AP)", source: ASK_SOURCE, snapshot: function (p, level) { return sideSnapshot("ap", level); } }
+  ];
+  function findParties(side, q) {
+    var m = needModel(), want = fold(q).trim(), words = want.split(/\s+/).filter(Boolean), exact = [], hits = [];
+    (side ? [side] : ["ar", "ap"]).forEach(function (s) {
+      var M = m[s];
+      M.order.forEach(function (c) {
+        var P = M.parties[c];
+        if (!P.p && !P.inDocs.length && !P.preDocs.length) return;
+        if (fold(c) === want) exact.push({ side: s, P: P });
+        else if (words.length && words.every(function (w) { return fold(c + " " + nameOf(P)).indexOf(w) >= 0; })) hits.push({ side: s, P: P });
+      });
+    });
+    return exact.length ? exact : hits;
+  }
+  function docRow(d, P) {
+    var late = Number(d.days_past_due), cur = docCur(d);
+    var r = { type: d.type || "", doc_no: d.doc_no, doc_date: d.doc_date ? fmtDay(d.doc_date) : null, due_date: d.due_date ? fmtDay(d.due_date) : null,
+      days_late: isFinite(late) && d.days_past_due !== null ? late : null, age_month: monthShort(monthIdx(d)), sgd: sgd(cents(d.outstanding)) };
+    if (cur !== ((state.feed && state.feed.currency_local) || "SGD")) { r.currency = cur; r.amount_in_currency = sgd(cents(d.outstanding_doc)); }
+    if (isUnapplied(d)) r.credit = "unapplied credit";
+    if (d.flags && d.flags.post_dated) r.post_dated = true;
+    return r;
+  }
+  var ASK_TOOLS = [
+    { name: "party_detail",
+      description: "One customer (money_in) or supplier (money_out): terms, credit limit, last payment, totals, its age by month as AutoCount prints it (in its own currency), and every open document (type, number, dates, days late, amount). Find it by its code or by words from its name. When several match you get the list; ask again with the code.",
+      inputSchema: { type: "object", properties: { party: { type: "string", description: "The customer or supplier code, or words from the name" }, side: SIDE_SCHEMA }, required: ["party"] },
+      source: ASK_SOURCE,
+      run: function (input) {
+        var side = input.side ? sideOf(input.side) : null, found = findParties(side, String(input.party || ""));
+        if (!found.length) return { as_of: asOf(), found: 0, note: "No " + (side ? SIDES[side].party : "customer or supplier") + " matches \"" + String(input.party || "").slice(0, 60) + "\". Try the code, or list_parties." };
+        if (found.length > 1) return { as_of: asOf(), found: found.length, note: "Several match. Ask again with the code.",
+          matches: found.slice(0, 15).map(function (x) { return { side: SIDES[x.side].view, code: x.P.code, name: nameOf(x.P), total_after_credits: sgd(x.P.agg.outstanding) }; }) };
+        var s = found[0].side, P = found[0].P, p = P.p || {}, a = P.agg, M = state.model[s], flags = p.flags || {};
+        var docs = P.inDocs.slice().sort(function (x, y) { return String(x.doc_date || "").localeCompare(String(y.doc_date || "")) || x.doc_no.localeCompare(y.doc_no); });
+        var out = { as_of: asOf(), side: SIDES[s].view, code: P.code, name: nameOf(P), filters: filtersOf(s) };
+        if (p.terms) out.terms = p.terms;
+        if (p.currency) out.currency = p.currency;
+        if (p.credit_limit !== null && p.credit_limit !== undefined) out.credit_limit_sgd = sgd(cents(p.credit_limit));
+        out.last_payment = p.last_payment_date ? { date: fmtDay(p.last_payment_date), sgd: p.last_payment_amount === null || p.last_payment_amount === undefined ? null : sgd(cents(p.last_payment_amount)) } : "none recorded";
+        if (flags.online_shop) out.online_shop = true;
+        if (flags.active === false) out.inactive = true;
+        if (P.hidden) out.hidden = "This is the online-shop customer, hidden on the page: it is left out of every figure.";
+        out.totals = { total_after_credits: sgd(a.outstanding), overdue: sgd(a.overdue), credits: sgd(a.unapplied), open_documents: a.docs, oldest_days_late: a.oldest };
+        if (a.docs) out.by_month_as_autocount = currencyRows(a.monthCur);
+        if (a.docs && foreign(a.monthCur)) out.by_month_sgd = monthRows(a, M.today);
+        out.open_documents = docs.map(function (d) { return docRow(d, P); });
+        if (P.preDocs.length) out.before_start_date = { documents: P.preDocs.length, sgd: sgd(P.preDocs.reduce(function (t, d) { return t + cents(d.outstanding); }, 0)), note: "outside every figure above" };
+        if (s === "ap" && state.feed.ap_payments_recorded === false) out.warning = "Supplier payments are not recorded in AutoCount yet, so every supplier invoice reads as unpaid.";
+        return out;
+      },
+      trim: [function (out) {
+        if (!out.open_documents || out.open_documents.length <= 40) return "";
+        var n = out.open_documents.length; out.open_documents = out.open_documents.slice(-40);
+        return "Only the 40 newest of " + n + " open documents are listed; the totals cover all of them.";
+      }, function (out) {
+        if (!out.open_documents || out.open_documents.length <= 15) return "";
+        var n = out.open_documents.length; out.open_documents = out.open_documents.slice(-15);
+        return "Only the 15 newest of " + n + " listed documents are kept; the totals cover all of them.";
+      }] },
+    { name: "due_bands",
+      description: "When money falls due, from due dates (credits left out): Overdue, Due today, Rest of this week, Next week and Later, with the largest customers or suppliers in each, and every day from today to the end of next week. Today is the feed's date; weeks run Monday to Sunday. Give band to list that band's documents.",
+      inputSchema: { type: "object", properties: { side: SIDE_SCHEMA, band: { type: "string", "enum": ["overdue", "due_today", "this_week", "next_week", "later"], description: "this_week = the rest of this week, after today" } }, required: ["side"] },
+      source: ASK_SOURCE,
+      run: function (input) {
+        var side = sideOf(input.side);
+        if (!side) throw fail("Say money_in or money_out.");
+        var M = needModel()[side], S = M.schedule;
+        var out = { as_of: asOf(), side: SIDES[side].view, today: fmtDay(M.today) + " (the feed's date)", weeks: "Monday to Sunday", credits: "left out", filters: filtersOf(side),
+          bands: bandList(side, 10),
+          all_invoices_before_credits: sgd(BANDS.reduce(function (s, k) { return s + S[k].total; }, 0)) };
+        out.days = Object.keys(M.days).sort().map(function (day) { var D = M.days[day]; return { day: dayLabel(day) + " " + day.slice(0, 4), sgd: sgd(D.total), documents: D.count }; });
+        if (input.band && S[input.band]) {
+          out.band = BAND_NAMES[input.band] + " (" + bandDates(M, input.band) + ")";
+          out.band_documents = S[input.band].docs.slice().sort(function (a, b) { return String(a.due_date || "").localeCompare(String(b.due_date || "")) || cents(b.outstanding) - cents(a.outstanding); })
+            .map(function (d) { var P = M.parties[d.party], r = docRow(d, P); r.name = P ? nameOf(P) : d.party; r.code = d.party; return r; });
+        }
+        if (side === "ap" && state.feed.ap_payments_recorded === false) out.warning = "Supplier payments are not recorded in AutoCount yet, so every supplier invoice reads as unpaid.";
+        return out;
+      },
+      trim: [function (out) {
+        if (!out.band_documents || out.band_documents.length <= 60) return "";
+        var n = out.band_documents.length; out.band_documents = out.band_documents.slice(0, 60);
+        return "Only the first 60 of " + n + " documents in the band are listed (earliest due first); the band total covers all of them.";
+      }, function (out) {
+        if (!out.band_documents || out.band_documents.length <= 20) return "";
+        var n = out.band_documents.length; out.band_documents = out.band_documents.slice(0, 20);
+        return "Only the first 20 of " + n + " documents in the band are listed (earliest due first); the band total covers all of them.";
+      }] },
+    { name: "list_parties",
+      description: "Customers (money_in) or suppliers (money_out) with open documents, largest first by total after credits, overdue amount, days late of the oldest overdue document, or credits. Optional filters: a minimum overdue amount in S$ and a document currency (for example USD).",
+      inputSchema: { type: "object", properties: { side: SIDE_SCHEMA,
+        sort_by: { type: "string", "enum": ["outstanding", "overdue", "oldest_days_late", "credits"] },
+        min_overdue_sgd: { type: "number" }, currency: { type: "string", description: "Document currency code, for example SGD, USD or JPY" },
+        limit: { type: "integer", minimum: 1, maximum: 100, description: "Default 25" } }, required: ["side"] },
+      source: ASK_SOURCE,
+      run: function (input) {
+        var side = sideOf(input.side);
+        if (!side) throw fail("Say money_in or money_out.");
+        needModel();
+        var key = input.sort_by || "outstanding", n = Math.max(1, Math.min(100, parseInt(input.limit, 10) || 25));
+        var cur = input.currency ? String(input.currency).toUpperCase().replace(/[^A-Z]/g, "").slice(0, 3) : "";
+        var r = partyRows(side, key, n, { minOverdue: Number(input.min_overdue_sgd) || 0, currency: cur });
+        var out = { as_of: asOf(), side: SIDES[side].view, filters: filtersOf(side), sorted_by: key, matching: r.matching, listed: r.rows.length };
+        if (input.min_overdue_sgd) out.min_overdue_sgd = Number(input.min_overdue_sgd);
+        if (cur) out.currency = cur + " (" + SIDES[side].parties.toLowerCase() + " with at least one open " + cur + " document; amounts in S$)";
+        out[SIDES[side].parties.toLowerCase()] = r.rows;
+        return out;
+      },
+      trim: [function (out) {
+        var k = Object.keys(out).filter(function (x) { return Array.isArray(out[x]); })[0];
+        if (!k || out[k].length <= 30) return "";
+        out[k] = out[k].slice(0, 30); out.listed = 30;
+        return "Only the first 30 are listed.";
+      }] }
+  ];
+  // VIEW NOW: what is on screen. Never the notes, the note drafts or the note counts.
+  function viewNow() {
+    var v = state.view, out = { tab: v === "notes" ? "Notes (the owner's notes are not sent to Claude)" : SIDES[v].view, age_view: BASIS_NAMES[state.basis] };
+    if (!state.feed || !state.model) { out.data = "no figures loaded"; return out; }
+    out.as_of = asOf();
+    if (v !== "notes") {
+      var code = state.detail[v], P = code && state.model[v].parties[code];
+      if (P) out.open_customer_or_supplier = { code: P.code, name: nameOf(P) };
+    }
+    return out;
+  }
+  function askSync() {
+    if (!ask) return;
+    ask.setState({ ready: !!(state.feed && state.unlocked), stale: !!(reloadFailed && state.feed) });
+  }
+  function setupAsk(sample) {
+    if (!ask) return;
+    var docs = {};
+    try { docs = window.XBAsk ? XBAsk.parseRulesDoc($("askRules").textContent) : {}; } catch (e) { docs = {}; }
+    if (!sample || !window.XBAsk || !docs.skeleton || !docs.page_arap) {
+      if (sample && !(docs.skeleton && docs.page_arap)) try { console.warn("AR AP Tracker: Ask Claude rules are missing"); } catch (e) { /* console blocked */ }
+      ask.setState({ available: false });
+      return;
+    }
+    askEngine = XBAsk.createAsk({
+      sample: sample, rules: { skeleton: docs.skeleton, page: docs.page_arap, pageName: "XB AR/AP tracker" },
+      allowEstimates: true, views: ASK_VIEWS, tools: ASK_TOOLS, viewNow: viewNow,
+      makeRef: function (code) { return refCode("ask_" + code); }
+    });
+    askSync();
+  }
+  function copyAnswer(text, msg) {
+    var p = XBAsk.copyPayload(text);
+    function done(ok) {
+      msg.setActions([{ label: ok ? "Copied" : "Copy failed: select the text", onClick: function () { copyAnswer(text, msg); } }]);
+      setTimeout(function () { msg.setActions([{ label: "Copy", onClick: function () { copyAnswer(text, msg); } }]); }, 2500);
+    }
+    function plain() { return navigator.clipboard.writeText(p.plain).then(function () { done(true); }, function () { done(false); }); }
+    try {
+      if (navigator.clipboard && window.ClipboardItem && navigator.clipboard.write) {
+        navigator.clipboard.write([new ClipboardItem({ "text/html": new Blob([p.html], { type: "text/html" }), "text/plain": new Blob([p.plain], { type: "text/plain" }) })]).then(function () { done(true); }, plain);
+      } else if (navigator.clipboard) plain();
+      else done(false);
+    } catch (e) { done(false); }
+  }
+  function onAsk(text) {
+    if (!askEngine) return false;
+    if (askBlocked) { ask.showError(askBlocked); return false; }
+    ask.addMessage({ role: "user", text: text });
+    var msg = ask.addMessage({ role: "assistant", text: "" });
+    var ctl = new AbortController();
+    askCtl = ctl;
+    ask.setState({ busy: true });
+    askEngine.send(text, { signal: ctl.signal, onText: function (t) { msg.setText(t); } }).then(function (res) {
+      if (res.stale) return;
+      msg.setText(res.text || "");
+      if (res.meta) msg.setMeta(res.meta, res.warn);
+      if (res.text) msg.setActions([{ label: "Copy", onClick: function () { copyAnswer(res.text, msg); } }]);
+      if (res.off) askBlocked = res.meta || "Ask Claude is not available in this view.";
+      ask.setStatus(askEngine.status());
+    }, function () {
+      msg.setMeta("Claude could not answer just now. Reference: " + refCode("ask"), true);
+    }).then(function () {
+      if (askCtl === ctl) askCtl = null;
+      ask.setState({ busy: false });
+    });
+    return true;
+  }
+  function mountTopUI() {
+    top = XBDashTop.mountTop($("top"), {
+      idPrefix: "arap",
+      band: { title: "X-Boundaries \u00b7 AR AP Tracker", tabs: [{ id: "ar", label: "Money in" }, { id: "ap", label: "Money out" }, { id: "notes", label: "Notes" }], current: state.view, onTab: showView },
+      ask: {
+        subline: "Reads the AR and AP figures on this page, never the notes. Runs only when you press Send, and uses your Claude usage.",
+        placeholder: "For example: which customers are more than 60 days late?",
+        starters: STARTERS[state.view] || STARTERS.ar,
+        renderAnswer: function (t) { return XBAsk.mdHtml(t); },
+        onSend: onAsk,
+        onStop: function () { if (askCtl) askCtl.abort(); },
+        onNewChat: function () { if (askCtl) askCtl.abort(); if (askEngine) askEngine.clear(); }
+      }
+    });
+    ask = top.ask;
+    foot = XBDashTop.mountFoot($("foot"), { onReload: function () { doReload(false); } });
+    cols = XBColumns.make(COLUMN_WORDS);
+    cols.listen($("app"));
+  }
+
+  async function openPerms(btn) {
+    if (!permissions) return;
+    btn.disabled = true;
+    try { await permissions.manage(); btn.disabled = false; doReload(false); }
+    catch (e) { var note = $("gatePermsNote"); if (note) { note.hidden = false; note.textContent = "The permissions panel did not open. Open this page's Permissions menu in Claude, allow Google Drive, then press Try again."; } btn.disabled = false; }
+  }
+
+  // ---- Boot: the top and the splash show at once; the db, Drive and Ask Claude light up when they resolve.
+  async function boot() {
+    var v = VIEWS[String(location.hash || "").replace(/^#/, "")];
+    if (v) state.view = v;
+    mountTopUI();
+    splash = XBDashTop.mountSplash($("splash"), {
+      eyebrow: "X-Boundaries · AR AP Tracker",
+      intro: "This tracker reads the AutoCount 2 receivables and payables file from the company Google Drive using your own Google Drive connection.",
+      files: splashFiles(), app: $("app"),
+      describeError: describeLoadError, makeRef: function () { return refCode(lastLoadCode); },
+      onReady: onSplashReady, onReloadFail: onReloadFail
+    });
+    mountSplashExtras();
+    var cl = window.claude;
+    if (!cl || typeof cl.use !== "function") {
+      state.settings.state = "off"; state.notes.state = "off"; dbReady = Promise.resolve("off");
+      ask.setState({ available: false });
+      state.busy = true;
+      try { await splash.start(); } finally { state.busy = false; if (bar) bar.setDisabled("reload", false); }
+      return;
+    }
+    var got = await Promise.all([
+      cl.use("mcp").catch(function () { return null; }),
+      cl.use("permissions").catch(function () { return null; }),
+      cl.use("db").catch(function () { return null; }),
+      cl.use("sample").catch(function () { return null; })
+    ]);
+    mcp = got[0] || null; permissions = got[1] || null; db = got[2] || null; sampleCap = got[3] || null;
+    startDb();
+    setupAsk(sampleCap);
+    state.busy = true;
+    try { await splash.start(); } finally { state.busy = false; if (bar) bar.setDisabled("reload", false); }
+  }
+  boot();
+})();
+</script>

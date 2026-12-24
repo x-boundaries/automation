@@ -99,7 +99,7 @@ jobs:
       - name: Run offline repository/static/privacy checks
         shell: bash
         run: |
-          python -m unittest tests.test_member_gateway_n8n tests.test_member_gateway_ci tests.test_member_gateway_privacy tests.test_member_gateway_worker_static tests.test_member_directlocal tests.test_member_directlocal_realcore tests.test_member_directlocal_poller tests.test_member_sync tests.test_member_sync_forms_watch tests.test_member_type_move tests.test_member_benefits tests.test_member_removals tests.test_member_removals_status tests.test_write_proof_status tests.test_member_tags tests.test_member_birthday_fill tests.test_xt_till_status tests.test_xt_till_moves -v
+          python -m unittest tests.test_member_gateway_n8n tests.test_member_gateway_ci tests.test_member_gateway_privacy tests.test_member_gateway_worker_static tests.test_member_directlocal tests.test_member_directlocal_realcore tests.test_member_directlocal_poller tests.test_member_sync tests.test_member_sync_forms_watch tests.test_member_import_sitting tests.test_member_type_move tests.test_member_benefits tests.test_member_email_fill tests.test_member_removals tests.test_member_removals_status tests.test_write_proof_status tests.test_member_tags tests.test_member_birthday_fill tests.test_xt_till_status tests.test_xt_till_moves -v
       - name: Check whitespace
         shell: bash
         run: git diff --check HEAD^ HEAD

@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -94,7 +95,7 @@ class SqlPlaceholderStaticTests(unittest.TestCase):
         bridge = BRIDGE.read_text(encoding="utf-8")
         # sync-lookup: each condition adds exactly as many parameters as "?".
         lines = [line for line in bridge.splitlines() if "$conditions +=" in line]
-        self.assertEqual(len(lines), 7)  # BF2a: + the email condition
+        self.assertEqual(len(lines), 8)  # BF2a: + the email condition; #268 row 56: + the tidied MemberNo
         for line in lines:
             with self.subTest(line=line.strip()):
                 literal = _PS_STRING_RE.search(line).group(0)
@@ -185,6 +186,11 @@ def changelog_sql(limit, column: str = "Content") -> str:
 LOOKUP_KEY = "UPPER(LTRIM(RTRIM(MemberNo))) = ?"
 LOOKUP_MOBILE = "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(ISNULL(MobilePhone, ''), ' ', ''), '-', ''), '+', ''), '(', ''), ')', ''), '.', '') = ?"
 LOOKUP_EMBEDDED = "CHARINDEX(?, MemberNo) > 0"
+# #268 rows 56 and 63: a MemberNo tidied of what staff type around a number.
+LOOKUP_TYPED = LOOKUP_MOBILE.replace(
+    "ISNULL(MobilePhone, '')", "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(MemberNo, '(0)', ''), '/', ''), '[', ''), ']', ''), "
+    "CHAR(9), ''), NCHAR(160), ''), NCHAR(8211), ''), NCHAR(8212), '')")
+LOOKUP_PHONE = [LOOKUP_KEY, LOOKUP_MOBILE, LOOKUP_TYPED]
 LOOKUP_NUMBER = "UPPER(LTRIM(RTRIM(MemberNo))) = UPPER(LTRIM(RTRIM(?)))"
 LOOKUP_EMAIL = "LOWER(LTRIM(RTRIM(EmailAddress))) = LOWER(?)"  # #155 BF2a, alone only
 
@@ -205,8 +211,11 @@ LOOKUP_PREFIX_BEFORE_R7 = ("SELECT (SELECT TOP 50 MemberNo AS member_no, Name AS
 SCAN_VARIANTS = scan_variants()
 
 
+LOOKUP_SUFFIX = " ORDER BY MemberNo FOR JSON PATH, INCLUDE_NULL_VALUES)"
+
+
 def lookup_sql(conditions, prefix: str = LOOKUP_PREFIX) -> str:
-    return prefix + " OR ".join(conditions) + " ORDER BY MemberNo FOR JSON PATH, INCLUDE_NULL_VALUES)"
+    return prefix + " OR ".join(conditions) + LOOKUP_SUFFIX
 
 
 DENIED_WORDS = ("EXEC", "EXECUTE", "TRUNCATE", "INSERT", "UPDATE", "DELETE", "MERGE", "DROP", "ALTER", "CREATE", "GRANT", "REVOKE", "DENY",
@@ -330,25 +339,34 @@ class SqlAllowlistGuardTests(unittest.TestCase):
             (lookup_sql([LOOKUP_MOBILE, LOOKUP_KEY]), ("1", "2")),
             (lookup_sql([LOOKUP_KEY, LOOKUP_MOBILE] * 3), ("1",) * 6),
             (lookup_sql([LOOKUP_EMBEDDED]), ("1",)),
+            # #268 row 56: the tidied MemberNo only in its one place, the third condition of the phone block.
+            (lookup_sql([LOOKUP_TYPED]), ("1",)),
+            (lookup_sql([LOOKUP_KEY, LOOKUP_MOBILE]), ("1", "2")),
+            (lookup_sql([LOOKUP_KEY, LOOKUP_TYPED, LOOKUP_MOBILE]), ("1", "2", "3")),
+            (lookup_sql(LOOKUP_PHONE * 2), ("1",) * 6),
+            (lookup_sql(["|".join(LOOKUP_PHONE)]), ("1", "2", "3")),  # one condition that only reads like three
+            (lookup_sql([*LOOKUP_PHONE, LOOKUP_EMBEDDED]), ("1",) * 4),
+            (lookup_sql([LOOKUP_KEY, LOOKUP_MOBILE, LOOKUP_KEY, LOOKUP_MOBILE, LOOKUP_EMBEDDED]), ("1",) * 5),
+            (lookup_sql([LOOKUP_KEY, LOOKUP_MOBILE, LOOKUP_TYPED.replace("'.'", "'_'")]), ("1", "2", "3")),
             (lookup_sql([LOOKUP_NUMBER] * 21), ("1",) * 21),
-            (lookup_sql([LOOKUP_KEY, LOOKUP_MOBILE]).replace(" OR ", "  OR "), ("1", "2")),
+            (lookup_sql(LOOKUP_PHONE).replace(" OR ", "  OR "), ("1", "2", "3")),
             # Round 7: the lookup without CreatedTime is no longer allowlisted.
-            (lookup_sql([LOOKUP_KEY, LOOKUP_MOBILE], LOOKUP_PREFIX_BEFORE_R7), ("1", "2")),
+            (lookup_sql(LOOKUP_PHONE, LOOKUP_PREFIX_BEFORE_R7), ("1", "2", "3")),
             (lookup_sql([LOOKUP_NUMBER], LOOKUP_PREFIX_BEFORE_R7), ("1",)),
             # #155 BF2a: the lookup without the scope columns is no longer allowlisted;
             # the email condition only alone; the scan text only exactly.
-            (lookup_sql([LOOKUP_KEY, LOOKUP_MOBILE], LOOKUP_PREFIX_BEFORE_BF2A), ("1", "2")),
+            (lookup_sql(LOOKUP_PHONE, LOOKUP_PREFIX_BEFORE_BF2A), ("1", "2", "3")),
             (lookup_sql([LOOKUP_EMAIL], LOOKUP_PREFIX_BEFORE_BF2A), ("1",)),
             (lookup_sql([LOOKUP_EMAIL, LOOKUP_NUMBER]), ("1", "2")),
             (lookup_sql([LOOKUP_NUMBER, LOOKUP_EMAIL]), ("1", "2")),
-            (lookup_sql([LOOKUP_KEY, LOOKUP_MOBILE, LOOKUP_EMAIL]), ("1", "2", "3")),
+            (lookup_sql([*LOOKUP_PHONE, LOOKUP_EMAIL]), ("1",) * 4),
             (lookup_sql([LOOKUP_EMAIL, LOOKUP_EMAIL]), ("1", "2")),
             (lookup_sql([LOOKUP_EMAIL.replace("LOWER(?)", "?")]), ("1",)),
             *[(text, ("1",)) for text in SCAN_VARIANTS],
         ], "vendor_query_not_allowlisted")
 
     def test_every_allowlisted_text_runs(self):
-        phone, sg_local = [LOOKUP_KEY, LOOKUP_MOBILE], [LOOKUP_KEY, LOOKUP_MOBILE, LOOKUP_EMBEDDED]
+        phone, sg_local = LOOKUP_PHONE, [LOOKUP_KEY, LOOKUP_MOBILE, LOOKUP_EMBEDDED]
         cases = [(text, ("1",) * text.count("?")) for text in ALLOWED_SQL_TEXTS.values()]
         cases += [(changelog_sql(limit, column), ("1",)) for limit in (1, 200, 1000) for column in ("Content", "XmlData")]
         cases += [(lookup_sql(conditions), ("1",) * sum(c.count("?") for c in conditions)) for conditions in (
@@ -368,7 +386,7 @@ class SqlAllowlistGuardTests(unittest.TestCase):
         db_name = ALLOWED_SQL_TEXTS["db_name"]
         counter = ALLOWED_SQL_TEXTS["member_change_counter"]
         bases = [(text, ("1",) * text.count("?")) for text in ALLOWED_SQL_TEXTS.values()]
-        bases += [(changelog_sql(200), ("1",)), (lookup_sql([LOOKUP_KEY, LOOKUP_MOBILE]), ("1", "2"))]
+        bases += [(changelog_sql(200), ("1",)), (lookup_sql(LOOKUP_PHONE), ("1", "2", "3"))]
         cases = []
         for code in NON_ASCII_CODE_POINTS:
             for text, params in bases:
@@ -462,7 +480,7 @@ class SqlAllowlistAsciiStaticTests(unittest.TestCase):
         # Fact behind the ASCII gate: every pinned text and both templates use
         # only U+0020-U+007E, so U+0020 is the only whitespace (no tab, CR or LF).
         texts = list(ALLOWED_SQL_TEXTS.values()) + [changelog_sql(1000, "Content")]
-        texts.append(lookup_sql([LOOKUP_KEY, LOOKUP_MOBILE, LOOKUP_KEY, LOOKUP_MOBILE, LOOKUP_EMBEDDED] + [LOOKUP_NUMBER] * 20))
+        texts.append(lookup_sql([*LOOKUP_PHONE, LOOKUP_KEY, LOOKUP_MOBILE, LOOKUP_EMBEDDED] + [LOOKUP_NUMBER] * 20))
         texts.append(lookup_sql([LOOKUP_EMAIL]))  # #155 BF2a
         for text in texts:
             with self.subTest(text=text[:60]):
@@ -534,10 +552,37 @@ class SyncBridgeTests(unittest.TestCase):
         state = self.fake()
         sql, params = state["sql"][0], state["params"][0]
         self.assertEqual(sql.count("?"), len(params))
-        self.assertEqual(params, [sg(1), sg(1), sg(1)[2:], sg(1)[2:], sg(1)[2:], "ECHOTESTER"])
+        self.assertEqual(params, [sg(1), sg(1), sg(1), sg(1)[2:], sg(1)[2:], sg(1)[2:], "ECHOTESTER"])
+        self.assertEqual(sql, lookup_sql([*LOOKUP_PHONE, LOOKUP_KEY, LOOKUP_MOBILE, LOOKUP_EMBEDDED, LOOKUP_NUMBER]))
         self.assertNotIn(sg(1)[2:], sql)
         self.assertNotIn("EmailAddress =", sql)
         self.assertTrue(sql.startswith(LOOKUP_PREFIX))
+
+    def test_lookup_reads_a_member_number_typed_with_a_plus_and_gaps(self):
+        # #268 row 56: the text the bridge really sends, run on a real SQL engine (SQLite has the same
+        # REPLACE, UPPER, LTRIM and RTRIM, and IFNULL for ISNULL) over fake members.
+        self.set_state(lookup_json="")
+        foreign = "60" + "12" + "0000" + "001"
+        for digits, local_digits in ((sg(1), sg(1)[2:]), (foreign, None)):
+            code, rest = digits[:2], digits[2:]
+            typed = [f"+{code}{rest}", f"+{code} {rest}", f"+{code}-{rest}", f"+{code} {rest[:4]} {rest[4:]}", f"+{code}-{rest[:4]}-{rest[4:]}",
+                     f"+{code}.{rest[:4]}.{rest[4:]}", f"(+{code}) {rest[:4]} {rest[4:]}", digits,
+                     f"+{code}/{rest[:4]}/{rest[4:]}", f"+{code}\u2013{rest[:4]}\u2014{rest[4:]}", f"+{code}\u00a0{rest}", f"+{code}\t{rest}",
+                     f"[+{code}] {rest}", f"+{code} (0) {rest}", f"+{code}(0){rest}", f"++{code}{rest}"]  # row 63
+            others = [f"+{code} {rest[:4]} {rest[4:]}5", f"+{code} {rest}/2", "+99 " + rest, "ALPHA"]
+            self.assertEqual(self.run_bridge("sync-lookup", {"phone_digits": digits, "sg_local": local_digits, "member_nos": []})[:2], (0, {"members": []}))
+            state = self.fake()
+            sql, params = state["sql"][-1], state["params"][-1]
+            self.assertTrue(sql.startswith(LOOKUP_PREFIX) and sql.endswith(LOOKUP_SUFFIX))
+            phone_block = sql[len(LOOKUP_PREFIX):-len(LOOKUP_SUFFIX)].split(" OR ")[:len(LOOKUP_PHONE)]
+            conn = sqlite3.connect(":memory:")
+            self.addCleanup(conn.close)
+            conn.create_function("NCHAR", 1, chr)
+            conn.execute("CREATE TABLE Member(MemberNo TEXT NOT NULL, MobilePhone TEXT)")
+            conn.executemany("INSERT INTO Member VALUES (?, NULL)", [(number,) for number in typed + others])
+            found = [row[0] for row in conn.execute("SELECT MemberNo FROM Member WHERE " + " OR ".join(phone_block).replace("ISNULL(", "IFNULL(") + " ORDER BY rowid", params[:len(phone_block)])]
+            with self.subTest(length=len(digits)):
+                self.assertEqual(found, typed)
 
     def test_lookup_single_row_and_empty(self):
         row = {"member_no": sg(2), "name": "Bravo", "mobile_phone": None, "email_address": None, "dob": "2000-03-01"}

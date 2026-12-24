@@ -15,6 +15,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import unittest
@@ -26,6 +27,9 @@ SCRIPT = ROOT / "scripts" / "mirror_main_to_drive.py"
 INSTALLER = ROOT / "scripts" / "install_mirror_main_to_drive_task.ps1"
 EXAMPLE_CONFIG = ROOT / "config" / "mirror_main_to_drive.example.json"
 RUNBOOK = ROOT / "docs" / "drive_mirror_runbook.md"
+
+sys.path.insert(0, str(ROOT / "scripts"))
+import autocount_stock_balance_hourly as exporter  # noqa: E402  (the exporters' Drive-safe writer)
 
 _spec = importlib.util.spec_from_file_location("mirror_main_to_drive", SCRIPT)
 mirror = importlib.util.module_from_spec(_spec)
@@ -46,6 +50,31 @@ def snapshot(folder: Path) -> dict:
             rel = path.relative_to(folder).as_posix()
             result[rel] = (path.read_bytes(), os.lstat(path).st_mtime_ns)
     return result
+
+
+@contextlib.contextmanager
+def renames_into(folder):
+    """Records every rename whose destination is inside ``folder``. Drive for desktop keeps each
+    file a rename replaces as a stray copy, so nothing may be renamed into the target."""
+    root = os.path.normcase(os.path.abspath(folder)) + os.sep
+    seen = []
+
+    def spy(real):
+        def call(src, dst, *args, **kwargs):
+            if os.path.normcase(os.path.abspath(dst)).startswith(root):
+                seen.append(os.path.basename(os.fspath(dst)))
+            return real(src, dst, *args, **kwargs)
+        return call
+
+    with mock.patch.object(os, "replace", spy(os.replace)), \
+            mock.patch.object(os, "rename", spy(os.rename)):
+        yield seen
+
+
+def file_id(path) -> tuple:
+    """(device, file id): stays the same only when the same file is written again."""
+    st = os.lstat(path)
+    return (st.st_dev, st.st_ino)
 
 
 def make_dir_link(link: Path, target: Path) -> bool:
@@ -185,6 +214,12 @@ class MirrorTestBase(unittest.TestCase):
         self.assertEqual(self.run_mirror(), 0)
         self.write_remote({"README.md": b"# Fake repo, next commit\n"})
         return self.commit("next")
+
+    def disk_full(self, path, data):
+        """Stands in for the writer: status files can be written, mirrored files cannot."""
+        if Path(path).name != mirror.STATUS_NAME:
+            raise OSError("disk full")
+        Path(path).write_bytes(data)
 
     def run_status(self):
         out = io.StringIO()
@@ -465,7 +500,7 @@ class StatusAndFailureTests(MirrorTestBase):
         self.assertEqual(self.run_mirror(), 0)
         self.write_remote({"README.md": b"# Fake repo v3\n"})
         head = self.commit("fourth")
-        with mock.patch.object(mirror.shutil, "copyfileobj", side_effect=OSError("disk full")):
+        with mock.patch.object(exporter, "overwrite_in_place", side_effect=self.disk_full):
             self.assertEqual(self.run_mirror(), mirror.EXIT_SYNC)
         self.assertFalse((self.target / mirror.INFO_NAME).exists(),
                          "the info file must never name a commit that was not fully copied")
@@ -476,17 +511,19 @@ class StatusAndFailureTests(MirrorTestBase):
         self.assertEqual(self.mirrored()["README.md"], b"# Fake repo v3\n")
 
 
-class H1TempFileTests(MirrorTestBase):
-    """Internal temp files are created new; an existing name (link) is never written through."""
+class H1LinkedFileTests(MirrorTestBase):
+    """A link where a file belongs is replaced, never written through to the file behind it."""
 
-    def plant(self, name, kind="hard"):
+    def plant(self, path, kind="hard"):
         victim = self.root / "outside-victim.txt"
         victim.write_bytes(b"victim content\n")
+        if path.exists():
+            path.unlink()
         try:
             if kind == "hard":
-                os.link(victim, self.target / name)
+                os.link(victim, path)
             else:
-                os.symlink(victim, self.target / name)
+                os.symlink(victim, path)
         except (OSError, NotImplementedError):
             self.skipTest("this machine cannot create a %s link here" % kind)
         return victim
@@ -496,41 +533,40 @@ class H1TempFileTests(MirrorTestBase):
         not_a_repo.mkdir()
         self.write_config(repo_url=str(not_a_repo))
 
-    def test_failure_status_not_written_through_planted_hard_link(self):
-        self.assertEqual(self.run_mirror(), 0)
-        victim = self.plant(mirror.STATUS_NAME + mirror.TEMP_SUFFIX)
-        self.break_fetch()
-        self.assertEqual(self.run_mirror(), mirror.EXIT_FETCH)
-        self.assertEqual(victim.read_bytes(), b"victim content\n")
-        self.assertEqual(self.target_status()["failure_class"], "FETCH_FAILED")
-        self.assertFalse(os.path.lexists(self.target / (mirror.STATUS_NAME + mirror.TEMP_SUFFIX)))
+    def test_failure_status_not_written_through_planted_link(self):
+        for kind in ("hard", "symlink"):
+            with self.subTest(kind=kind):
+                self.write_config()
+                self.assertEqual(self.run_mirror(), 0)
+                victim = self.plant(self.target / mirror.STATUS_NAME, kind)
+                self.write_config(repo_url=str(self.root))
+                self.assertEqual(self.run_mirror(), mirror.EXIT_FETCH)
+                self.assertEqual(victim.read_bytes(), b"victim content\n")
+                self.assertEqual(self.target_status()["failure_class"], "FETCH_FAILED")
 
     def test_no_change_status_not_written_through_planted_hard_link(self):
         self.assertEqual(self.run_mirror(), 0)
-        (self.target / mirror.STATUS_NAME).write_text('{"status": "failed"}', encoding="utf-8")
-        victim = self.plant(mirror.STATUS_NAME + mirror.TEMP_SUFFIX)
+        victim = self.plant(self.target / mirror.STATUS_NAME)
         self.assertEqual(self.run_mirror(), 0)
         self.assertEqual(victim.read_bytes(), b"victim content\n")
         self.assertEqual(self.target_status()["status"], "no_change")
 
-    def test_failure_status_not_written_through_planted_symlink(self):
+    def test_mirrored_file_not_written_through_planted_hard_link(self):
+        self.adopt_then_move_main()
+        victim = self.plant(self.target / "README.md")
+        self.assertEqual(self.run_mirror(), 0, self.last_stdout)
+        self.assertEqual(victim.read_bytes(), b"victim content\n")
+        self.assertEqual(self.mirrored()["README.md"], b"# Fake repo, next commit\n")
+
+    def test_local_temp_not_written_through_planted_hard_link(self):
         self.assertEqual(self.run_mirror(), 0)
-        victim = self.plant(mirror.STATUS_NAME + mirror.TEMP_SUFFIX, kind="symlink")
+        temp = self.logs / (mirror.STATUS_NAME + mirror.TEMP_SUFFIX)
+        victim = self.plant(temp)
         self.break_fetch()
         self.assertEqual(self.run_mirror(), mirror.EXIT_FETCH)
         self.assertEqual(victim.read_bytes(), b"victim content\n")
-        self.assertEqual(self.target_status()["failure_class"], "FETCH_FAILED")
-
-    def test_copy_temp_not_written_through_planted_hard_link(self):
-        victim = self.root / "outside-victim.txt"
-        victim.write_bytes(b"victim content\n")
-        destination = self.root / "dest.txt"
-        source = self.root / "source.txt"
-        source.write_bytes(b"new content\n")
-        os.link(victim, str(destination) + mirror.TEMP_SUFFIX)
-        mirror.copy_file_into(str(source), str(destination))
-        self.assertEqual(destination.read_bytes(), b"new content\n")
-        self.assertEqual(victim.read_bytes(), b"victim content\n")
+        self.assertEqual(self.log_status()["failure_class"], "FETCH_FAILED")
+        self.assertFalse(os.path.lexists(temp))
 
 
 class H2FirstRunTests(MirrorTestBase):
@@ -555,7 +591,7 @@ class H2FirstRunTests(MirrorTestBase):
         self.assertEqual(self.run_mirror(), 0)
 
     def test_interrupted_first_copy_is_finished_but_not_carried_to_another_folder(self):
-        with mock.patch.object(mirror.shutil, "copyfileobj", side_effect=OSError("disk full")):
+        with mock.patch.object(exporter, "overwrite_in_place", side_effect=self.disk_full):
             self.assertEqual(self.run_mirror(), mirror.EXIT_SYNC)
         self.assertFalse((self.target / mirror.INFO_NAME).exists())
         self.assertEqual(self.run_mirror(), 0, self.last_stdout)
@@ -638,12 +674,32 @@ spec.loader.exec_module(m)
 m._ALLOW_LOCAL_SOURCE_FOR_TESTS = True
 real_copy = m.copy_file_into
 done = []
-def copy_then_die(source, destination):
+def copy_then_die(*args):
     if done:
         os._exit(9)  # hard kill: no finally, no lock release, no status write
     done.append(1)
-    real_copy(source, destination)
+    real_copy(*args)
 m.copy_file_into = copy_then_die
+m.main(["--config", sys.argv[2]])
+"""
+
+
+# Dies half way through the bytes of one file, as a power cut or a time limit would.
+KILL_HALF_WAY_THROUGH_A_FILE = """
+import importlib.util, os, sys
+sys.path.insert(0, os.path.dirname(sys.argv[1]))
+import autocount_stock_balance_hourly as exporter
+spec = importlib.util.spec_from_file_location("mirror_kill", sys.argv[1])
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+m._ALLOW_LOCAL_SOURCE_FOR_TESTS = True
+real_write = exporter.overwrite_in_place
+def die_half_way(path, data):
+    if os.path.basename(path) == sys.argv[3]:
+        real_write(path, data[:len(data) // 2])
+        os._exit(9)
+    real_write(path, data)
+exporter.overwrite_in_place = die_half_way
 m.main(["--config", sys.argv[2]])
 """
 
@@ -837,6 +893,359 @@ class H6SourcePinTests(MirrorTestBase):
         self.assertIn("credential.helper=", command)
 
 
+class DriveSafeWriteTests(MirrorTestBase):
+    """#538 row 9: every file in the target is written in place and read back; nothing is renamed
+    into it. Uses the folder layout of a shared drive reached through Drive's shortcut folder."""
+
+    def setUp(self):
+        super().setUp()
+        self.shared = (self.root / "G" / ".shortcut-targets-by-id" / "FAKE-FOLDER-ID"
+                       / "Shared Source Data")
+        self.old_target = self.target
+        self.target = self.shared / "System status" / "automation"
+        self.target.mkdir(parents=True)
+        (self.target / mirror.MARKER_NAME).write_bytes(b"")
+        self.sibling = self.shared / "Reports" / "figures.csv"
+        self.sibling.parent.mkdir()
+        self.sibling.write_bytes(b"fake,figures\n")
+        self.write_config()
+
+    def commit_changes(self):
+        """A usual week on main: one file longer, one shorter, one added, one folder removed."""
+        shutil.rmtree(self.remote / "docs")
+        self.write_remote({"README.md": b"# Fake repo, a longer read me than before\n",
+                           "scripts/tool.py": b"pass\n", "docs/new/guide.md": b"new guide\n"})
+        return self.commit("a usual week")
+
+    def expected_files(self):
+        listed = self.git("ls-files").splitlines()
+        return {rel: (self.remote / rel).read_bytes() for rel in listed if rel != "private-notes.txt"}
+
+    def kill_half_way_through(self, name):
+        done = subprocess.run([sys.executable, "-c", KILL_HALF_WAY_THROUGH_A_FILE, str(SCRIPT),
+                               str(self.config), name], capture_output=True, timeout=120)
+        self.assertEqual(done.returncode, 9, done.stderr)
+        old = time.time() - mirror.LOCK_STALE_SECONDS - 60
+        os.utime(self.cache / mirror.LOCK_NAME, (old, old))
+
+    def assert_complete_copy_of(self, head):
+        self.assertEqual(self.mirrored(), self.expected_files())
+        self.assertIn("commit: " + head, self.info_text())
+        self.assertEqual(self.target_status()["status"], "ok")
+        self.assertEqual(self.log_status()["status"], "ok")
+
+    def test_nothing_is_renamed_into_the_target_and_each_file_stays_the_same_file(self):
+        head = self.git("rev-parse", "HEAD")
+        with renames_into(self.target) as renamed:
+            self.assertEqual(self.run_mirror(), 0, self.last_stdout)
+            self.assert_complete_copy_of(head)
+            kept = ("README.md", "scripts/tool.py", "keep.txt", mirror.STATUS_NAME)
+            before = {rel: file_id(self.target / rel) for rel in kept}
+            head = self.commit_changes()
+            self.assertEqual(self.run_mirror(), 0, self.last_stdout)
+            after = {rel: file_id(self.target / rel) for rel in kept}
+            self.assert_complete_copy_of(head)
+            self.write_config(repo_url=str(self.root))  # a failed run writes its status there too
+            self.assertEqual(self.run_mirror(), mirror.EXIT_FETCH)
+        self.assertEqual(renamed, [])
+        self.assertEqual(after, before, "an updated file must stay the same Drive file")
+        self.assertFalse((self.target / "docs" / "old").exists())
+        self.assertEqual(self.sibling.read_bytes(), b"fake,figures\n")
+
+    def test_no_temp_file_is_ever_made_in_the_target(self):
+        real, seen = exporter.overwrite_in_place, set()
+
+        def write_and_look(path, data):
+            real(path, data)
+            seen.update(snapshot(self.target))
+
+        with mock.patch.object(exporter, "overwrite_in_place", side_effect=write_and_look):
+            self.assertEqual(self.run_mirror(), 0)
+        self.assertEqual(seen, set(self.expected_files()) | set(mirror.RESERVED_ROOT_NAMES))
+
+    def test_file_that_does_not_read_back_fails_the_run_and_is_redone(self):
+        real = exporter.overwrite_in_place
+        for name, reason in (("tool.py", "readback_mismatch"), (mirror.INFO_NAME, "info_write_failed")):
+            with self.subTest(name=name):
+                def bad_write(path, data):
+                    real(path, data[:-1] + b"?" if Path(path).name == name else data)
+
+                self.write_remote({"scripts/tool.py": b"# next version for " + name.encode()})
+                head = self.commit("next " + name)
+                with mock.patch.object(exporter, "overwrite_in_place", side_effect=bad_write):
+                    self.assertEqual(self.run_mirror(), mirror.EXIT_SYNC)
+                for status in (self.log_status(), self.target_status()):
+                    self.assertEqual((status["status"], status["failure_class"], status["reason"]),
+                                     ("failed", "SYNC_FAILED", reason))
+                self.assertFalse((self.target / mirror.INFO_NAME).exists())
+                self.assertEqual(self.run_mirror(), 0, self.last_stdout)
+                self.assert_complete_copy_of(head)
+
+    def test_status_that_does_not_read_back_fails_the_run(self):
+        self.assertEqual(self.run_mirror(), 0)
+        head = self.commit_changes()
+        real = exporter.overwrite_in_place
+
+        def bad_final_status(path, data):
+            real(path, data[:-1] if b'"mirror_updated"' in data else data)
+
+        with mock.patch.object(exporter, "overwrite_in_place", side_effect=bad_final_status):
+            self.assertEqual(self.run_mirror(), mirror.EXIT_SYNC)
+        self.assertEqual(self.log_status()["reason"], "status_write_failed")
+        self.assertFalse((self.target / mirror.INFO_NAME).exists())
+        self.assertEqual(self.run_mirror(), 0)
+        self.assert_complete_copy_of(head)
+
+    def test_copy_does_not_start_when_the_running_status_cannot_be_written(self):
+        self.assertEqual(self.run_mirror(), 0)
+        before = self.mirrored()
+        info = self.info_text()
+        self.commit_changes()
+        with mock.patch.object(exporter, "overwrite_in_place", side_effect=PermissionError("held")), \
+                mock.patch("time.sleep"):
+            self.assertEqual(self.run_mirror(), mirror.EXIT_SYNC)
+        self.assertEqual(self.log_status()["reason"], "status_write_failed")
+        self.assertEqual((self.mirrored(), self.info_text()), (before, info),
+                         "the last finished copy must stay whole")
+
+    def test_archive_cut_off_between_two_files_is_not_copied(self):  # #538 row 14
+        """The part that arrived reads as a whole, shorter archive: only git's exit code tells."""
+        self.assertEqual(self.run_mirror(), 0)
+        before = snapshot(self.target)[mirror.INFO_NAME], self.mirrored()
+        head = self.commit_changes()
+        raw = subprocess.run(["git", "archive", "--format=tar", "HEAD"], cwd=self.remote,
+                             capture_output=True, check=True).stdout
+        with tarfile.open(fileobj=io.BytesIO(raw)) as tar:
+            last = tar.getmembers()[-1]
+        cut = self.root / "cut.tar"
+        cut.write_bytes(raw[:last.offset])
+        with tarfile.open(fileobj=io.BytesIO(cut.read_bytes()), mode="r|") as tar:
+            self.assertNotIn(last.name, tar.getnames(), "the cut archive must read without an error")
+        stopped_git = ("import sys; sys.stdout.buffer.write(open(sys.argv[1], 'rb').read());"
+                       "sys.stdout.flush(); sys.exit(128)")
+        real_popen = subprocess.Popen
+
+        def popen(command, *args, **kwargs):
+            if "archive" in command:
+                command = [sys.executable, "-c", stopped_git, str(cut)]
+            return real_popen(command, *args, **kwargs)
+
+        with mock.patch.object(subprocess, "Popen", side_effect=popen):
+            self.assertEqual(self.run_mirror(), mirror.EXIT_EXPORT, self.last_stdout)
+        self.assertEqual(self.log_status()["reason"], "archive_failed")
+        self.assertEqual((snapshot(self.target)[mirror.INFO_NAME], self.mirrored()), before,
+                         "the last finished copy must stay whole")
+        self.assertEqual(self.run_mirror(), 0, self.last_stdout)
+        self.assert_complete_copy_of(head)
+
+    def test_exported_file_changed_before_its_copy_is_not_copied(self):  # #538 row 14
+        self.assertEqual(self.run_mirror(), 0)
+        head = self.commit_changes()
+        real_sync = mirror.sync_into_target
+
+        def change_then_sync(settings, *args):
+            Path(settings["staging_dir"], "scripts", "tool.py").write_bytes(b"changed on this PC\n")
+            return real_sync(settings, *args)
+
+        with mock.patch.object(mirror, "sync_into_target", side_effect=change_then_sync):
+            self.assertEqual(self.run_mirror(), mirror.EXIT_SYNC, self.last_stdout)
+        self.assertEqual(self.log_status()["reason"], "readback_mismatch")
+        self.assertEqual(self.mirrored()["scripts/tool.py"], b"print('fake tool')\n")
+        self.assertFalse((self.target / mirror.INFO_NAME).exists())
+        self.assertEqual(self.run_mirror(), 0, self.last_stdout)
+        self.assert_complete_copy_of(head)
+
+    def test_bad_info_file_is_left_alone_once_the_marker_is_gone(self):  # #538 row 14
+        self.assertEqual(self.run_mirror(), 0)
+        self.commit_changes()
+        real = exporter.overwrite_in_place
+
+        def cut_info_and_remove_marker(path, data):
+            if Path(path).name == mirror.INFO_NAME:
+                (self.target / mirror.MARKER_NAME).unlink()
+                data = data[:-1]
+            real(path, data)
+
+        with mock.patch.object(exporter, "overwrite_in_place", side_effect=cut_info_and_remove_marker):
+            self.assertEqual(self.run_mirror(), mirror.EXIT_TARGET_GUARD, self.last_stdout)
+        self.assertEqual(self.log_status()["reason"], "marker_missing")
+        self.assertTrue((self.target / mirror.INFO_NAME).exists(), "without the marker nothing is deleted")
+        self.assertIsNone(mirror.read_info_commit(str(self.target)), "and the copy reads as unfinished")
+
+    def folder_at_status_name(self, *files):
+        """Someone's folder where the status file belongs, holding ``files``."""
+        folder = self.target / mirror.STATUS_NAME
+        folder.unlink(missing_ok=True)
+        folder.mkdir()
+        for name in files:
+            (folder / name).write_bytes(b"somebody's file\n")
+        return folder
+
+    def test_empty_folder_at_the_status_name_is_cleared(self):  # #538 row 13
+        self.assertEqual(self.run_mirror(), 0)
+        head = self.commit_changes()
+        self.folder_at_status_name()
+        self.assertEqual(self.run_mirror(), 0, self.last_stdout)
+        self.assert_complete_copy_of(head)
+
+    def test_folder_with_files_at_the_status_name_is_kept_and_named(self):  # #538 row 13
+        self.assertEqual(self.run_mirror(), 0)
+        before = self.mirrored()
+        info = self.info_text()
+        head = self.commit_changes()
+        folder = self.folder_at_status_name("figures.csv")
+        for _ in range(2):  # the next run names it again and still deletes nothing
+            with mock.patch("time.sleep"):
+                self.assertEqual(self.run_mirror(), mirror.EXIT_SYNC, self.last_stdout)
+            status = self.log_status()
+            self.assertEqual((status["failure_class"], status["reason"]), ("SYNC_FAILED", "status_name_is_folder"))
+            for text in (status["message"], self.last_stdout):
+                self.assertIn("folder named " + mirror.STATUS_NAME, text)
+                self.assertIn("Move it out of the target folder", text)
+            self.assertEqual((folder / "figures.csv").read_bytes(), b"somebody's file\n")
+            kept = {rel: data for rel, data in self.mirrored().items() if not rel.startswith(mirror.STATUS_NAME)}
+            self.assertEqual((kept, self.info_text()), (before, info), "the last finished copy must stay whole")
+        os.rename(folder, self.shared / "moved out")
+        self.assertEqual(self.run_mirror(), 0, self.last_stdout)
+        self.assert_complete_copy_of(head)
+
+    def test_folder_with_files_at_the_status_name_does_not_adopt_a_new_target(self):  # #538 row 13
+        """Its run stopped before the first copy, so the folder still counts as never mirrored into."""
+        folder = self.folder_at_status_name("figures.csv")
+        with mock.patch("time.sleep"):
+            self.assertEqual(self.run_mirror(), mirror.EXIT_SYNC, self.last_stdout)
+        (self.target / "somebody.txt").write_bytes(b"somebody's file\n")
+        self.assertEqual(self.run_mirror(), mirror.EXIT_TARGET_GUARD, self.last_stdout)
+        self.assertEqual(self.log_status()["reason"], "first_run_target_not_empty")
+        self.assertTrue((self.target / "somebody.txt").exists() and (folder / "figures.csv").exists())
+
+    def test_empty_folder_at_the_status_name_stays_once_the_marker_is_gone(self):  # #538 row 13
+        self.assertEqual(self.run_mirror(), 0)
+        self.commit_changes()
+        folder = self.folder_at_status_name()
+        real = mirror.make_confirm
+
+        def confirm_after_marker_went(*args):
+            (self.target / mirror.MARKER_NAME).unlink()
+            return real(*args)
+
+        with mock.patch.object(mirror, "make_confirm", side_effect=confirm_after_marker_went):
+            self.assertEqual(self.run_mirror(), mirror.EXIT_TARGET_GUARD, self.last_stdout)
+        self.assertEqual(self.log_status()["reason"], "marker_missing")
+        self.assertTrue(folder.is_dir())
+
+    def test_folder_that_appears_at_the_status_name_during_a_copy_is_kept(self):  # #538 row 17
+        """The check before the copy saw a file there; the clean-up then finds somebody's folder instead."""
+        self.assertEqual(self.run_mirror(), 0)
+        head = self.commit_changes()
+        real_sync, made = mirror.sync_into_target, []
+
+        def folder_appears_then_sync(*args):
+            self.assertEqual(self.target_status()["status"], "running", "the copy must be under way")
+            made.append(self.folder_at_status_name("figures.csv"))
+            return real_sync(*args)
+
+        with mock.patch("time.sleep"), \
+                mock.patch.object(mirror, "sync_into_target", side_effect=folder_appears_then_sync):
+            code = self.run_mirror()
+        kept = made[0] / "figures.csv"
+        self.assertTrue(kept.is_file(), "the clean-up deleted somebody's folder at the status file's name")
+        self.assertEqual(kept.read_bytes(), b"somebody's file\n")
+        self.assertFalse((self.target / "docs" / "old").exists(), "the clean-up itself must have run")
+        self.assertEqual((code, self.log_status()["reason"]), (mirror.EXIT_SYNC, "status_write_failed"))
+        os.rename(made[0], self.shared / "moved out")
+        self.assertEqual(self.run_mirror(), 0, self.last_stdout)
+        self.assert_complete_copy_of(head)
+
+    def test_file_held_for_a_moment_is_retried(self):
+        real, calls = exporter.overwrite_in_place, []
+
+        def held_once(path, data):
+            if Path(path).name == "README.md" and not calls:
+                calls.append(path)
+                raise PermissionError("held")
+            real(path, data)
+
+        with mock.patch.object(exporter, "overwrite_in_place", side_effect=held_once), \
+                mock.patch("time.sleep"):
+            self.assertEqual(self.run_mirror(), 0, self.last_stdout)
+        self.assertEqual(len(calls), 1)
+        self.assert_complete_copy_of(self.git("rev-parse", "HEAD"))
+
+    def test_run_killed_half_way_through_a_file_is_redone(self):
+        self.assertEqual(self.run_mirror(), 0)
+        head = self.commit_changes()
+        self.kill_half_way_through("README.md")
+        self.assertNotEqual((self.target / "README.md").read_bytes(), self.expected_files()["README.md"])
+        self.assertEqual(self.target_status()["status"], "running")
+        self.assertFalse((self.target / mirror.INFO_NAME).exists())
+        self.assertEqual(self.run_mirror(), 0, self.last_stdout)
+        self.assertTrue(self.log_status()["previous_run_unfinished"])
+        self.assert_complete_copy_of(head)
+
+    def test_run_killed_half_way_through_the_info_file_does_not_read_as_finished(self):
+        self.assertEqual(self.run_mirror(), 0)
+        head = self.commit_changes()
+        self.kill_half_way_through(mirror.INFO_NAME)
+        self.assertTrue((self.target / mirror.INFO_NAME).exists())
+        self.run_status()
+        self.assertIn("drive_info_file: missing", self.last_stdout)
+        self.assertEqual(self.run_mirror(), 0, self.last_stdout)
+        self.assertEqual(self.log_status()["status"], "ok", "not no_change")
+        self.assert_complete_copy_of(head)
+
+    def test_info_file_cut_off_after_the_commit_line_does_not_read_as_finished(self):
+        self.assertEqual(self.run_mirror(), 0)
+        full = (self.target / mirror.INFO_NAME).read_bytes()
+        cut = full.index(b"commit_date: ")
+        for data in (full[:cut], full[:-1], full[:cut] + b"\0" * (len(full) - cut)):
+            (self.target / mirror.INFO_NAME).write_bytes(data)
+            self.assertIsNone(mirror.read_info_commit(str(self.target)))
+            self.assertEqual(self.run_mirror(), 0)
+            self.assertEqual(self.log_status()["reason"], "mirror_updated")
+
+    def test_after_a_stopped_copy_every_file_is_checked_by_its_bytes(self):
+        self.assertEqual(self.run_mirror(), 0)
+        path = self.target / "keep.txt"
+        st = os.lstat(path)
+        path.write_bytes(b"x" * st.st_size)  # same size and time as recorded, wrong bytes
+        os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+        (self.target / mirror.INFO_NAME).unlink()
+        self.assertEqual(self.run_mirror(), 0)
+        self.assert_complete_copy_of(self.git("rev-parse", "HEAD"))
+        status = self.log_status()
+        self.assertEqual((status["files_written"], status["files_unchanged"]), (1, 4))
+
+    def test_moving_to_the_new_folder_and_back(self):
+        """The live step and its undo: only target_dir changes."""
+        self.write_config(target_dir=str(self.old_target))
+        self.assertEqual(self.run_mirror(), 0)
+        old_copy = snapshot(self.old_target)
+        self.write_config()
+        self.assertEqual(self.run_mirror(), 0, self.last_stdout)
+        self.assertEqual(self.log_status()["status"], "ok")
+        self.assert_complete_copy_of(self.git("rev-parse", "HEAD"))
+        self.assertEqual(snapshot(self.old_target), old_copy, "the old copy is left alone")
+        new_copy = snapshot(self.target)
+        self.write_config(target_dir=str(self.old_target))
+        self.assertEqual(self.run_mirror(), 0)
+        self.assertEqual(self.log_status()["status"], "no_change")
+        self.assertEqual((snapshot(self.old_target), snapshot(self.target)), (old_copy, new_copy))
+
+    def test_drive_shortcut_root_folders_are_refused(self):
+        for folder in (self.shared.parent, self.shared.parent.parent):
+            (folder / mirror.MARKER_NAME).write_bytes(b"")
+            self.write_config(target_dir=str(folder))
+            self.assertEqual(self.run_mirror(), mirror.EXIT_TARGET_GUARD)
+            self.assertIn("reason=drive_root_folder", self.last_stdout)
+
+    def test_new_place_without_its_marker_is_refused(self):
+        (self.target / mirror.MARKER_NAME).unlink()
+        self.assertEqual(self.run_mirror(), mirror.EXIT_TARGET_GUARD)
+        self.assertIn("reason=marker_missing", self.last_stdout)
+        self.assertEqual(snapshot(self.target), {})
+
+
 class LaterItemTests(MirrorTestBase):
     def test_read_only_mirrored_file_does_not_block_the_next_update(self):  # L1
         self.assertEqual(self.run_mirror(), 0)
@@ -845,6 +1254,29 @@ class LaterItemTests(MirrorTestBase):
         self.commit("fifth")
         self.assertEqual(self.run_mirror(), 0, self.last_stdout)
         self.assertEqual(self.mirrored()["README.md"], b"# Fake repo v5\n")
+
+    def test_export_reads_git_to_the_end_whatever_the_size_of_main(self):  # #538 row 9
+        """git pads its output to blocks of 10240 bytes. When the files end just before a block
+        does, one more block follows the end mark; closing the pipe before reading it made git
+        fail, so the run stopped with archive_failed at some sizes of main."""
+        def archive():
+            return subprocess.run(["git", "archive", "--format=tar", "HEAD"], cwd=self.remote,
+                                  capture_output=True).stdout
+
+        def end_of_files(raw):
+            with tarfile.open(fileobj=io.BytesIO(raw)) as tar:
+                last = tar.getmembers()[-1]
+            return last.offset_data + (last.size + 511) // 512 * 512
+
+        self.write_remote({"zz-filler.bin": b"x" * 512})
+        self.commit("filler")
+        missing = (9728 - end_of_files(archive())) % 10240
+        self.write_remote({"zz-filler.bin": b"x" * (512 + missing)})
+        self.commit("sized filler")
+        raw = archive()
+        self.assertGreater(len(raw) - end_of_files(raw), 10240, "the extra block must be there")
+        self.assertEqual(self.run_mirror(), 0, self.last_stdout)
+        self.assertEqual(len(self.mirrored()["zz-filler.bin"]), 512 + missing)
 
     def test_staging_error_is_classed_as_export_failed(self):  # L6
         with mock.patch.object(mirror, "prepare_staging", side_effect=OSError("fake")):

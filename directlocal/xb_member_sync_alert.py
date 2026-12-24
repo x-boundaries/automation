@@ -22,6 +22,8 @@ with the same arguments (``run --config <live config> --direction both``). It:
    email. A missed match is a sign-up and an AutoCount member with the same phone MemberNo that
    the sync did not link: the owner replies LINK (``link-pair``) or NOT SAME
    (``dismiss-missed-match``);
+   A run refused because a live import sitting holds the sync on purpose (#268 row 55,
+   ``xb_member_import_sitting.py``) sends nothing;
 6. exits with the sync's own exit code (1 when the run had to be stopped), so the task's last
    result means what it meant before.
 
@@ -289,6 +291,20 @@ def judge_run(exit_code: int | None, answer: Any) -> dict[str, Any]:
     return found
 
 
+def held_by_import(problems: Mapping[str, Any], sync_config: str | Path) -> bool:
+    """#268 row 55: the run was refused only because a live import sitting holds the sync on purpose.
+    Default-deny: any other refusal, a sitting that is not alive or anything unreadable is a problem
+    as before. The sitting ends by itself (its own time limit), so this cannot hide a stuck lock."""
+
+    try:
+        import xb_member_import_sitting as sitting
+
+        root = sync_state_root(sync_config)
+        return dict(problems) == {"sync_refused": sitting.LOCK_BUSY} and root is not None and sitting.sitting_status(root)["holding"]
+    except Exception:  # noqa: BLE001 - when in doubt, the email goes out
+        return False
+
+
 def judge_digest(digest: Any) -> dict[str, Any]:
     """The digest of the last hour, read after a completed run: {code: count}."""
 
@@ -422,7 +438,8 @@ MISSED_KINDS = ("new", "monday")
 # One case as ``xb_member_sync.py missed-matches`` prints it, and as the event carries it.
 MISSED_CASE_KEYS = ("case_ref", "member_ref", "customer_masked", "member_no_masked", "code", "signed_up_day",
                     "member_created_day", "names_match", "found_day")
-MISSED_CODES = ("memberno_exists_outside_window", "created_time_missing", "memberno_conflict")
+NEAR_NUMBER_CODE = "memberno_one_slip_away"
+MISSED_CODES = ("memberno_exists_outside_window", "created_time_missing", "memberno_conflict", NEAR_NUMBER_CODE)
 MISSED_CASES_MAX = 10  # cases per email; the rest are counted (``more``) and go out at the next run
 MISSED_ANNOUNCED_MAX = 5000
 REF_RE = {"case_ref": re.compile(r"^c-[0-9a-f]{20}$"), "member_ref": re.compile(r"^m-[0-9a-f]{20}$")}
@@ -497,20 +514,25 @@ def read_missed_state(out_dir: Path) -> dict[str, Any]:
     except (OSError, ValueError):
         state = None
     if not isinstance(state, dict) or state.get("schema") != MISSED_STATE_SCHEMA:
-        return {"announced": [], "monday": None}
+        return {"announced": [], "monday": None, "unanswered": None}
     announced = state.get("announced")
     monday = state.get("monday")
+    unanswered = state.get("unanswered")
+    if not (isinstance(unanswered, dict) and isinstance(unanswered.get("email"), str) and isinstance(unanswered.get("cases"), list)):
+        unanswered = None
     return {"announced": [r for r in announced if isinstance(r, str)] if isinstance(announced, list) else [],
-            "monday": monday if isinstance(monday, str) and DAY_RE.fullmatch(monday) else None}
+            "monday": monday if isinstance(monday, str) and DAY_RE.fullmatch(monday) else None, "unanswered": unanswered}
 
 
-def write_missed_state(out_dir: Path, announced: list[str], monday: str | None, last: Mapping[str, Any]) -> None:
-    """Temp file then replace, inside the output folder only (as the error alert's state)."""
+def write_missed_state(out_dir: Path, announced: list[str], monday: str | None, last: Mapping[str, Any],
+                       unanswered: Mapping[str, Any] | None = None) -> None:
+    """Temp file then replace, inside the output folder only (as the error alert's state).
+    ``unanswered``: the last email that got no 200 (which email, its case refs)."""
 
     target = out_dir / MISSED_STATE_NAME
     temp = target.with_name(target.name + ".tmp")
     state = {"schema": MISSED_STATE_SCHEMA, "announced": sorted(set(announced))[-MISSED_ANNOUNCED_MAX:], "monday": monday,
-             "last": dict(last)}
+             "last": dict(last), "unanswered": dict(unanswered) if unanswered else None}
     try:
         temp.unlink(missing_ok=True)
         with open(temp, "x", encoding="utf-8") as handle:
@@ -549,16 +571,19 @@ def post_event(send: Mapping[str, Any], event: Mapping[str, Any], cred_reader: C
 def missed_after_run(open_cases: Mapping[str, Any], sync_config: str, *, now: datetime,
                      cred_reader: Callable[[str], str] | None = None,
                      poster: Callable[[str, Mapping[str, str], bytes, int], int] | None = None) -> tuple[str, int | None]:
-    """(status, HTTP status). Never raises. New cases go out once (on the day each is found); on a
-    Monday one reminder lists every open case, once that day. A case leaves the state when it is no
-    longer open (linked or dismissed). No open case, no email."""
+    """(status, HTTP status). Never raises. New cases go out once, on the day each is found (the
+    right number that takes a near number's place is a new case); on a Monday one reminder lists
+    every open case, once that day. A case leaves the state when it is no longer open (linked or
+    dismissed). No open case, no email. #268 row 74: after a POST without a 200 the email may still
+    have gone out, and the sender answers 200 to a repeat within 60 minutes without mailing it. So
+    the retry carries the same cases only; a case found since goes in the next email."""
 
     out_dir: Path | None = None
     local = now.astimezone(SGT)
     day = local.strftime("%Y-%m-%d")
     cases = list(open_cases["cases"]) if isinstance(open_cases, Mapping) else []
-    refs = {case["case_ref"] for case in cases}
-    state = {"announced": [], "monday": None}
+    keys = {case["case_ref"] for case in cases}
+    state: dict[str, Any] = {"announced": [], "monday": None, "unanswered": None}
 
     def finish(result: str, http_status: int | None = None, announced: list[str] | None = None,
                monday: str | None = None) -> tuple[str, int | None]:
@@ -566,7 +591,8 @@ def missed_after_run(open_cases: Mapping[str, Any], sync_config: str, *, now: da
             return result, http_status
         last = {"at": local.strftime("%Y-%m-%dT%H:%M"), "status": result, "http_status": http_status, "open_cases": len(cases)}
         try:
-            write_missed_state(out_dir, [r for r in state["announced"] if r in refs] + (announced or []), monday or state["monday"], last)
+            write_missed_state(out_dir, [k for k in state["announced"] if k in keys] + (announced or []), monday or state["monday"], last,
+                               state["unanswered"])
         except AlertError:
             return "state_write_failed", http_status
         return result, http_status
@@ -589,13 +615,18 @@ def missed_after_run(open_cases: Mapping[str, Any], sync_config: str, *, now: da
             return finish("none")
         if not settings["send"]["enabled"]:
             return finish("disabled")
-        pool = cases if monday else new
-        listed = pool[:MISSED_CASES_MAX]
+        pool, email = (cases, f"monday:{day}") if monday else (new, "new")
+        before = state["unanswered"]["cases"] if state["unanswered"] and state["unanswered"]["email"] == email else []
+        listed = [case for case in pool if case["case_ref"] in before] or pool[:MISSED_CASES_MAX]
         event = build_missed_event("monday" if monday else "new", listed, more=len(pool) - len(listed),
                                    open_count=max(len(cases), int(open_cases["open_count"])), now=now)
         result, http_status = post_event(settings["send"], event, cred_reader, poster)
+        refs = [case["case_ref"] for case in listed]
         if result == "sent":
-            return finish("sent", http_status, [case["case_ref"] for case in listed], day if monday else None)
+            state["unanswered"] = None
+            return finish("sent", http_status, refs, day if monday else None)
+        if result == "send_failed":
+            state["unanswered"] = {"email": email, "cases": refs}
         return finish(result, http_status)
     except Exception:  # noqa: BLE001 - a missed-match bug must never change the sync's result
         try:
@@ -681,6 +712,9 @@ def run(sync_config: str, direction: str, *, now: Callable[[], datetime] | None 
     stdout.write(out)
     stderr.write(err)
     problems = dict(judge_run(exit_code, last_json(out)))
+    if held_by_import(problems, sync_config):
+        problems = {}
+        stderr.write(json.dumps({"member_sync_held": "import_sitting"}) + "\n")
     completed = exit_code in (0, 3) and "sync_no_answer" not in problems
     if completed:
         try:

@@ -14,14 +14,16 @@ import io
 import json
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
 import zipfile
 from datetime import date, datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "scripts") not in sys.path:
@@ -29,6 +31,11 @@ if str(ROOT / "scripts") not in sys.path:
 
 import autocount_sales_extract as ext  # noqa: E402
 import autocount_stock_balance_hourly as stock  # noqa: E402
+
+if str(ROOT / "tests") not in sys.path:
+    sys.path.insert(0, str(ROOT / "tests"))
+
+from test_overseas_cost import Book  # noqa: E402 - the made-up stock book
 
 EXAMPLE = ROOT / "config" / "autocount_sales_extract.example.json"
 BUILDER_SETTINGS = ROOT / "config" / "sales_margin.example.json"
@@ -113,10 +120,19 @@ class FakeSession:
         self.source.check_calls.append((key,) + tuple(params[:3]))
         if key == "delivered_not_invoiced":
             return [dict(r) for r in self.source.delivered]
+        if key == "item_brands":
+            if self.source.item_brands_error:
+                raise self.source.item_brands_error
+            return [{"ItemCode": code, "ItemBrand": brand} for code, brand in self.source.item_brands]
         if key == "newest_invoice_created":
             (account,) = params
             times = [t for t in self.source.created.get(account, []) if t is not None]
             return [{"LastCreated": max(times) if times else None}]
+        if key in ("cost_now", "pos_cost_now"):
+            return self.costs(key, *params)
+        if key in ext.OVERSEAS_QUERIES:
+            self.source.test.assertEqual(params, ())
+            return [dict(r) for r in self.source.stock_rows(key)]
         start, end, since = params[:3]
         self.source.test.assertEqual(tuple(params[3:]), (start, end, since))
         out = []
@@ -127,6 +143,16 @@ class FakeSession:
             out.append({"DocType": doc_type, "Documents": len(changed),
                         "LastChange": max(changed.values()) if changed else None})
         return out
+
+    def costs(self, key, start, end, *again):
+        """What AutoCount has now: one sum per document that is not cancelled."""
+        self.source.test.assertEqual(again, (start, end) if key == "cost_now" else ())
+        sums = {}
+        for r in self.source.rows:
+            if (r["DocType"] == "POS") == (key == "pos_cost_now") and start <= r["DocDate"] < end:
+                doc = (r["DocType"], r["DocNo"])
+                sums[doc] = sums.get(doc, Decimal(0)) + r["Cost"]
+        return [{"DocType": doc_type, "DocNo": doc_no, "Cost": cost} for (doc_type, doc_no), cost in sums.items()]
 
 
 class FakeSource:
@@ -140,9 +166,23 @@ class FakeSource:
         self.cancelled = []  # cancelled documents: not sales, but a change to their month
         self.delivered = []  # delivered_not_invoiced rows
         self.created = {}  # customer account -> created times of its invoices
+        self.item_brands = [("ZP404", "FAKE-BRAND")]  # (item code, brand) of the item list now
+        self.item_brands_error = None  # raised by every read of the item list
+        self.ledger = {}  # overseas cost query -> its rows
         self.test = unittest.TestCase()
         self.on_read = None
         self.opened = 0
+
+    def stock_rows(self, key):
+        """The four overseas cost queries. Without a ledger of its own, every line has the movement behind its cost."""
+        if key in self.ledger:
+            return self.ledger[key]
+        if key != "stock_movements":
+            return []
+        return [{"StockDTLKey": n, "DocType": "OS" if r["DocType"] == "POS" else r["DocType"], "DocKey": r["DocKey"],
+                 "DtlKey": n, "DocDate": r["DocDate"], "ItemCode": r["ItemCode"], "Location": r["Location"], "Qty": -r["Qty"],
+                 "Cost": r["Cost"] / r["Qty"], "TotalCost": -r["Cost"], "DocNo": r["DocNo"], "OrderRef": r.get("MpOrderId")}
+                for n, r in enumerate(self.rows, 1) if r["Qty"] and r["Cost"]]
 
     def open_session(self):
         self.opened += 1
@@ -758,7 +798,8 @@ class ChangedSinceFinalTests(unittest.TestCase):
         entry = manifest["months"]["2026-10"]["changed_since_read"]
         self.assertEqual(entry, {"checked": True, "since": "2027-01-10T02:40:00", "basis": ext.READ_AT_RECORDED,
                                  "documents": 68, "by_doc_type": {"CN": 1, "IV": 67},
-                                 "last_change": "2027-01-10T16:06:00"})
+                                 "last_change": "2027-01-10T16:06:00", "cost": entry["cost"]})
+        self.assertEqual(entry["cost"]["documents"], 67)  # the 67 invoices the kept file does not have
         self.assertEqual(manifest["changed_since_final"], {"2026-10": 68})
         self.assertTrue(any(w.startswith("2026-10: 68 document(s) changed") for w in manifest["warnings"]))
         # The feed marks the month and no figure moves.
@@ -868,6 +909,595 @@ class ChangedSinceFinalTests(unittest.TestCase):
             session.read_check("changed_since_read", (1, 2, 3))
 
 
+class CostMovedTests(unittest.TestCase):
+    """#520 row 43: AutoCount works costs out again without saving the document. A kept (Final) month
+    then says so and keeps its figures."""
+
+    NOTE = "2026-10: AutoCount now has another cost for %d document(s) of this kept month"
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        (self.tmp / "finance").mkdir()
+        self.settings = settings_for(self.tmp, finance_delivery_root=str(self.tmp / "finance"))
+        self.archive = Path(self.settings["output"]["archive_root"])
+
+    def source(self, day):
+        """The fixture with one till receipt moved into October, which has none."""
+        source = FakeSource(now=datetime(2027, 1, day, 2, 40, tzinfo=SGT))
+        receipt = next(r for r in source.rows if r["DocType"] == "POS")
+        source.rows.append(dict(receipt, DocKey=880001, DocNo="POS-FAKE-OCT", DocDate=datetime(2026, 10, 9)))
+        return source
+
+    def first(self, include_pos=False):
+        self.settings["extract"]["include_pos"] = include_pos
+        self.assertEqual(run(self.settings, self.source(10))["status"], "success")
+        self.before = self.october()
+
+    def again(self, change=None, day=11):
+        source = self.source(day)
+        if change:
+            change([r for r in source.rows if r["DocDate"].month == 10], source)
+        result = run(self.settings, source)
+        self.assertEqual((result["status"], "2026-10" in result["months_kept"]), ("success", True), result)
+        self.manifest = json.loads((self.archive / "latest_manifest.json").read_text(encoding="utf-8"))
+        return result
+
+    def october(self):
+        feed = json.loads((self.archive / "sales_margin_feed.json").read_text(encoding="utf-8"))
+        return next(m for m in feed["months"] if m["month"] == "2026-10")
+
+    def assert_nothing_moved(self, result):
+        self.assertEqual(result["cost_moved_since_final"], {})
+        self.assertFalse(any("another cost" in w for w in self.manifest["warnings"]))
+        cost = self.october()["changed_since_final"]["cost"]
+        self.assertEqual((cost["documents"], cost["change"], cost["then"]), (0, 0, cost["now"]))
+
+    def test_a_cost_worked_out_again_is_reported_and_changes_no_figure(self):
+        self.first()
+
+        def dearer(october, _source):
+            invoice = next(r for r in october if r["DocType"] == "IV" and r["Cost"] > 0)
+            for r in october:
+                if r["DocNo"] == invoice["DocNo"] and r["ItemCode"] == invoice["ItemCode"]:
+                    r["Cost"] += Decimal("1.25")
+
+        for day in (11, 12):  # said every night, not only the first
+            result = self.again(dearer, day)
+            self.assertEqual((result["cost_moved_since_final"], result["changed_since_final"]), ({"2026-10": 1}, {}))
+            self.assertEqual(self.manifest["cost_moved_since_final"], {"2026-10": 1})
+            self.assertTrue(any(w.startswith(self.NOTE % 1) for w in self.manifest["warnings"]))
+            now = self.october()
+            cost = now["changed_since_final"]["cost"]
+            self.assertEqual((cost["documents"], cost["change"]), (1, 1.25))
+            self.assertEqual(round(cost["now"] - cost["then"], 2), 1.25)
+            for key in ("status", "platforms", "whole", "items", "brands", "orders"):
+                self.assertEqual(now[key], self.before[key], key)
+
+    def test_an_untouched_month_has_not_moved(self):
+        self.first(include_pos=True)
+
+        def noise(october, _source):
+            october[0]["Cost"] += Decimal("0.00000004")  # less than AutoCount itself shows
+
+        self.assert_nothing_moved(self.again())
+        self.assert_nothing_moved(self.again(noise, 12))
+
+    def test_moves_that_cancel_out_are_still_counted(self):
+        self.first()
+
+        def swap(october, _source):
+            one, other = [next(r for r in october if r["DocNo"] == n) for n in sorted({r["DocNo"] for r in october if r["DocType"] == "IV"})[:2]]
+            one["Cost"] += 2
+            other["Cost"] -= 2
+
+        self.assertEqual(self.again(swap)["cost_moved_since_final"], {"2026-10": 2})
+        self.assertEqual(self.october()["changed_since_final"]["cost"]["change"], 0)
+
+    def test_a_document_that_left_the_month_counts(self):
+        self.first()
+
+        def cancel(october, source):
+            gone = next(r["DocNo"] for r in october if r["DocType"] == "IV" and r["Cost"] > 0)
+            source.rows = [r for r in source.rows if r["DocNo"] != gone]
+
+        self.assertEqual(self.again(cancel)["cost_moved_since_final"], {"2026-10": 1})
+
+    def test_till_receipts_count_only_when_the_kept_file_has_them(self):
+        def till(october, _source):
+            receipt = next(r for r in october if r["DocType"] == "POS")
+            receipt["Cost"] += 3
+
+        for include_pos, moved in ((False, {}), (True, {"2026-10": 1})):
+            with self.subTest(include_pos=include_pos):
+                shutil.rmtree(self.archive, ignore_errors=True)
+                self.first(include_pos)
+                self.settings["extract"]["include_pos"] = True  # switched on later in the first case
+                self.assertEqual(self.again(till)["cost_moved_since_final"], moved)
+
+    def test_a_month_without_a_known_read_time_is_checked_too(self):
+        body = ext.render_lines(ext.to_line_rows("2026-10", fixture_rows()[:1], []))
+        self.assertEqual(ext.cost_moved(body, [])["documents"], 1)
+        self.assertEqual(ext.cost_moved(ext.render_lines([]), []), {"documents": 0, "then": 0.0, "now": 0.0, "change": 0.0})
+        session = FakeSession(FakeSource())
+        checks = ext.SalesExtractRun._read_checks(session, lambda: {"2026-10": None})
+        self.assertEqual((checks["changed"], list(checks["costs"])), ({}, ["2026-10"]))
+
+    def test_the_queries_match_the_line_queries(self):
+        for part in ("SUM(t.LocalTotalCost)", "CAST(t.Qty * t.UnitCost AS decimal(25, 8))"):
+            self.assertIn(part, ext.COST_NOW_QUERY)
+        for name in ("cost_now", "pos_cost_now"):
+            text, markers = ext.CHECK_QUERIES[name]
+            ext.assert_read_only(text)
+            self.assertEqual((text.count("?"), text.count("Cancelled = N'F'")), (markers, markers // 2))
+        self.assertIn("-SUM(s.Qty * s.Cost)", ext.POS_COST_NOW_QUERY)
+        self.assertIn("s.DocType = N'OS'", ext.POS_COST_NOW_QUERY)
+
+    TABLES = {
+        "IV": ("DocKey DocNo DocDate Cancelled", [
+            (1, "IV-1", "2026-10-01", "F"), (2, "IV-2", "2026-10-31", "F"), (3, "IV-NEXT", "2026-11-01", "F"), (4, "IV-BEFORE", "2026-09-30", "F"),
+            (5, "IV-CANCELLED", "2026-10-15", "T")]),
+        "IVDTL": ("DocKey ItemCode Qty LocalSubTotalExTax LocalTotalCost", [
+            (1, "SKU-A", 2, 90, 40), (1, "SKU-B", 1, 50, 5), (2, "SKU-A", 1, 45, 21), (3, "SKU-A", 1, 45, 20), (4, "SKU-A", 1, 45, 20), (5, "SKU-A", 1, 45, 20)]),
+        "CN": ("DocKey DocNo DocDate Cancelled", [
+            (11, "CN-1", "2026-10-20", "F"), (12, "CN-NEXT", "2026-11-01", "F"), (13, "CN-CANCELLED", "2026-10-20", "T")]),
+        "CNDTL": ("DocKey ItemCode Qty LocalSubTotalExTax UnitCost", [(11, "SKU-A", 2, 90, 20), (12, "SKU-A", 1, 45, 20), (13, "SKU-A", 1, 45, 20)]),
+        "Pos": ("DocKey DocNo DocDate TerminalID Cancelled", [
+            (21, "POS-1", "2026-10-31", 1, "F"), (22, "POS-NEXT", "2026-11-01", 1, "F"), (23, "POS-CANCELLED", "2026-10-31", 1, "T")]),
+        "PosDtl": ("DocKey ItemCode Qty SubTotalExTax", [(21, "SKU-A", 1, 45), (22, "SKU-A", 1, 45), (23, "SKU-A", 1, 45)]),
+        # The till's stock ledger also has an item that is not on the receipt, and a row of another kind of document.
+        "StockDTL": ("DocKey DocType ItemCode Qty Cost", [
+            (21, "OS", "SKU-A", -1, 20), (21, "OS", "SKU-NOT-ON-RECEIPT", -1, 7), (21, "XX", "SKU-A", -1, 100), (22, "OS", "SKU-A", -1, 20), (23, "OS", "SKU-A", -1, 20)]),
+        "PosTerminal": ("TerminalID Outlet StockLocation", [(1, "FAKE-OUTLET", "FAKE-SHOP")]),
+        "Debtor": ("AccNo CompanyName", []), "Item": ("ItemCode Description ItemGroup ItemCategory ItemBrand", []),
+    }
+
+    def test_the_queries_give_the_costs_of_the_line_queries(self):
+        """Both pairs run on the same made-up tables: the sign of a credit note, the first and last day of the month,
+        cancelled documents, and what a till receipt does not have."""
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        for table, (columns, rows) in self.TABLES.items():
+            more = " LastModified DebtorCode UDF_OrderId UDF_MpOrderId" if table in ("IV", "CN") else " Location" if table in ("IVDTL", "CNDTL") else ""
+            db.execute(f"CREATE TABLE {table} ({', '.join((columns + more).split())})")
+            for row in rows:
+                db.execute(f"INSERT INTO {table} ({', '.join(columns.split())}) VALUES ({', '.join('?' * len(row))})", row)
+
+        def costs(query):
+            """{document: cost}. SQLite knows neither N'', dbo. nor COUNT_BIG."""
+            text = query.replace("N'", "'").replace("dbo.", "").replace("COUNT_BIG", "COUNT")
+            cursor = db.execute(text, ("2026-10-01", "2026-11-01") * (query.count("?") // 2))
+            names, sums = [column[0] for column in cursor.description], {}
+            for row in (dict(zip(names, values)) for values in cursor):
+                sums[row["DocNo"]] = sums.get(row["DocNo"], 0) + row["Cost"]
+            return sums
+
+        for lines, now, wanted in ((ext.INVOICE_LINES_QUERY, ext.COST_NOW_QUERY, {"IV-1": 45, "IV-2": 21, "CN-1": -40}),
+                                   (ext.POS_LINES_QUERY, ext.POS_COST_NOW_QUERY, {"POS-1": 20})):
+            self.assertEqual((costs(lines), costs(now)), (wanted, wanted))
+
+
+def cents(value):
+    return value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+def with_book(source, book, cancelled=()):
+    """Put a made-up stock book beside the fixture's sales: its sales lines and its rows for the overseas queries.
+    Invoice costs are whole cents a line, as in AutoCount; till costs are not. cancelled: invoices of delivery orders."""
+    movements = source.stock_rows("stock_movements")
+    template = next(r for r in source.rows if r["DocType"] == "IV")
+    lines = [(m.doc_type, m.doc_key, m.item, m.location, m.day, -m.qty, -m.qty * m.cost, m.doc_no) for m in book.movements]
+    orders = {m.dtl_key: m for m in book.movements if m.doc_type == "DO"}
+    links = [link for link in book.links if link.doc_no not in cancelled]
+    lines += [("IV", k.doc_key, k.item, k.location, book.invoiced[k.doc_key], k.units, k.units * orders[k.order_line].cost, k.doc_no)
+              for k in links]
+    for kind, doc, item, location, day, qty, cost, doc_no in lines:
+        if kind in ("IV", "CN", "OS"):
+            source.rows.append(dict(
+                template, DocType="POS" if kind == "OS" else kind, DocKey=doc, DocNo=doc_no, DocDate=day.replace(hour=0, minute=0),
+                LastModified=day, OrderId=None, MpOrderId=None, DebtorCode="FAKE-DEBTOR-WHOLESALE", CompanyName="Example Trading",
+                ItemCode=item, ItemDescription=item, ItemGroup="FAKE-STOCK", Location=location, Outlet="FAKE-OUTLET-MG",
+                Qty=qty, SubTotal=100 * qty, Cost=cost if kind == "OS" else cents(cost)))
+    source.ledger = {
+        "stock_movements": movements + [
+            {"StockDTLKey": 10000 + m.key, "DocType": m.doc_type, "DocKey": m.doc_key, "DtlKey": m.dtl_key, "DocDate": m.day,
+             "ItemCode": m.item, "Location": m.location, "Qty": m.qty, "Cost": m.cost, "TotalCost": m.value, "DocNo": m.doc_no,
+             "OrderRef": m.order_ref} for m in book.movements],
+        "overseas_receipts": [{"DocType": r.doc_type, "DocNo": r.doc_no, "DtlKey": r.dtl_key, "Amount": r.amount} for r in book.receipts],
+        "item_costs": [{"ItemCode": item, "Cost": cost} for item, cost in book.item_costs.items()],
+        "order_links": [{"DocKey": k.doc_key, "DocNo": k.doc_no, "ItemCode": k.item, "Location": k.location, "OrderLine": k.order_line,
+                         "Units": k.units, "DocDate": k.day} for k in links]}
+    return source
+
+
+class OverseasCostTests(unittest.TestCase):
+    """#520 row 66: whole nights with goods from overseas suppliers, through the real builder. October is kept from the
+    second night on; December and January are open. All prices are made up."""
+
+    OCTOBER, JANUARY = datetime(2026, 10, 5), datetime(2027, 1, 6)
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.start()
+
+    def start(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+        (self.tmp / "finance").mkdir(parents=True)
+        self.settings = settings_for(self.tmp, finance_delivery_root=str(self.tmp / "finance"))
+        self.settings["extract"]["include_pos"] = True
+        self.archive = Path(self.settings["output"]["archive_root"])
+
+    def night(self, book, day=10, change=None, **kw):
+        source = with_book(FakeSource(now=datetime(2027, 1, day, 2, 40, tzinfo=SGT)), book, **kw)
+        if change:
+            change(source)
+        result = run(self.settings, source)
+        self.assertEqual(result["status"], "success", result)
+        self.manifest = json.loads((self.archive / "latest_manifest.json").read_text(encoding="utf-8"))
+        self.feed = json.loads((self.archive / "sales_margin_feed.json").read_text(encoding="utf-8"))
+        self.check = json.loads((self.archive / ext.OVERSEAS_CHECK_NAME).read_text(encoding="utf-8"))
+        return result
+
+    def path(self, month):
+        return self.archive / "lines" / ("ac2_sales_lines_%s.csv.gz" % month)
+
+    def lines(self, month):
+        """{(doc no, item): (AutoCount's cost, what was added)} of the book's sales."""
+        return {(r["doc_no"], r["item_code"]): (Decimal(r["cost"]), Decimal(r["cost_added"]))
+                for r in read_gz_csv(self.path(month)) if r["item_code"].startswith("X")}
+
+    def added(self, month):
+        return {key[0]: added for key, (_, added) in self.lines(month).items()}
+
+    def warned(self, text):
+        return [w for w in self.manifest["warnings"] if w.startswith("overseas_cost: ") and text in w]
+
+    # 9
+    def test_a_delivery_orders_part_lands_in_the_invoices_month(self):
+        book = Book()
+        book.start = datetime(2026, 12, 30)
+        book.overseas("X", 20, "50")  # 2.00 a unit short
+        whole, pieces, _never = book.order("X", 2), book.order("X", 5), book.order("X", 1)
+        book.start = datetime(2026, 12, 31)
+        same_month, first = book.invoice(whole, "X", 2), book.invoice(pieces, "X", 1)
+        book.start = self.JANUARY
+        second, undone = book.invoice(pieces, "X", 4), book.invoice(pieces, "X", 4)
+        self.night(book, cancelled=("FAKE-IV-%s" % undone,))
+        self.assertEqual(self.added("2026-12"), {"FAKE-IV-%s" % same_month: 4, "FAKE-IV-%s" % first: 2})
+        self.assertEqual(self.added("2027-01"), {"FAKE-IV-%s" % second: 8})
+        self.assertEqual(self.warned(""), [])
+
+    # 10
+    def test_an_impossible_till_cost_shows_the_average_until_autocount_is_right(self):
+        wild = Decimal("40000000000.12")
+
+        def book(wrong):
+            b, self.bad = Book(), []
+            for start in (self.OCTOBER, self.JANUARY):
+                b.start = start
+                b.overseas("X", 10, "50")
+                b.sale("X", 1)
+                self.bad.append("FAKE-OS-%s" % b.sale("X", 2, kind="OS"))
+                if wrong:
+                    b.movements[-1] = b.movements[-1]._replace(cost=wild, value=-2 * wild)
+                b.sale("X", 1)
+            return b
+
+        for nights in ((True, False), (False, True)):  # wrong, then put right; and the other way round
+            with self.subTest(nights=nights):
+                self.start()
+                for n, wrong in enumerate(nights):
+                    result = self.night(book(wrong), 10 + n)
+                    self.assertEqual(result["cost_moved_since_final"], {})
+                    named = {f["doc_no"] for f in self.check["findings"] if f["kind"] == "impossible_cost"}
+                    self.assertEqual(named, set(self.bad) if wrong else set())
+                    self.assertEqual(len(self.warned("impossible cost in AutoCount")), wrong)
+                    self.assertEqual(self.manifest["data_checks"]["overseas_cost"]["impossible_costs"], 2 if wrong else 0)
+                    for month in ("2026-10", "2027-01"):
+                        for cost, more in self.lines(month).values():
+                            self.assertIn(cents(cost + more), (50, 100), month)
+                    # The note's amounts leave the replaced cost out.
+                    self.assertTrue(all(0 <= m["all_channels"] <= 8 for m in self.feed["cost_added"]), self.feed["cost_added"])
+
+    def test_an_impossible_cost_before_the_first_reported_month_is_not_said_every_night(self):
+        book = Book()
+        book.start = datetime(2026, 7, 1)
+        book.opening("X", 5, "30")
+        book.sale("X", 1, kind="OS")
+        book.movements[-1] = book.movements[-1]._replace(cost=Decimal("900000"))
+        self.night(book)
+        self.assertEqual((self.warned(""), self.check["findings"]), ([], []))
+
+    # 11
+    ITEMS = ["X%d" % n for n in range(12)]
+
+    def ledger(self, corrected=(), new_right=False, low=True):
+        """October and January, each with a receipt of every item, one invoice of 12 lines, a till sale and a return.
+        corrected: receipts already at the full price. new_right: those of January come in right."""
+        book, right = Book(low), Book(False)
+        for b in (book, right):
+            for start in (self.OCTOBER, self.JANUARY):
+                b.start = start
+                for n, item in enumerate(self.ITEMS):
+                    full = (start == self.JANUARY and new_right) or n in corrected
+                    b.overseas(item, 7, "%d.37" % (31 + n), low=b.low and not full)
+                invoice = b._doc()
+                for n, item in enumerate(self.ITEMS):
+                    b.sale(item, 1 + n % 3, doc=invoice)
+                b.sale("X1", 1, kind="OS")
+                b.sale("X2", 1, ref="ORDER-%s" % start.month)
+                b.back("X2", 1, ref="ORDER-%s" % start.month)
+        return book, {(m.doc_no, m.item): -m.qty * m.cost for m in right.movements if m.doc_type in ("IV", "CN", "OS")}
+
+    def assert_right(self, month, wanted):
+        lines = self.lines(month)
+        self.assertEqual(len(lines), 15)
+        for key, (cost, more) in lines.items():
+            self.assertLessEqual(abs(cost + more - wanted[key]), Decimal("0.01"), key)
+
+    def test_whatever_autocount_corrects_the_open_month_is_right_and_the_kept_one_is_left(self):
+        cases = (("nothing", {}, True), ("the setting, for new receipts", {"new_right": True}, True),
+                 ("everything, worked out again", {"low": False}, False), ("some receipts", {"corrected": (0, 3, 7)}, True))
+        for name, change, still_added in cases:
+            with self.subTest(name):
+                self.start()
+                before, wanted = self.ledger()
+                self.night(before)
+                self.assert_right("2026-10", wanted)
+                kept = self.path("2026-10").read_bytes()
+                october = next(m for m in self.feed["months"] if m["month"] == "2026-10")
+                result = self.night(self.ledger(**change)[0], 11)
+                self.assertIn("2026-10", result["months_kept"])
+                self.assertEqual(self.path("2026-10").read_bytes(), kept)
+                self.assertEqual(result["cost_moved_since_final"], {})
+                self.assert_right("2027-01", wanted)
+                self.assertEqual(any(more for _, more in self.lines("2027-01").values()), still_added)
+                again = next(m for m in self.feed["months"] if m["month"] == "2026-10")
+                self.assertEqual((again["whole"], again["status"]), (october["whole"], october["status"]))
+                self.assertEqual(self.warned("are estimates"), [])
+
+    def test_receipts_corrected_but_costs_not_worked_out_again_is_said(self):
+        low, _ = self.ledger()
+        right, _ = self.ledger(low=False)
+        self.night(low)
+        self.assertEqual(self.manifest["data_checks"]["overseas_cost"]["first_estimate_share"], 0)
+        low.movements = [b if b.doc_type == "GR" else a for a, b in zip(low.movements, right.movements)]
+        for day in (11, 12):  # every night, against the first night's share
+            result = self.night(low, day)
+            self.assertEqual(len(self.warned("are estimates")), 1)
+            self.assertIn("being corrected", self.feed["cost_note"])
+            self.assertIn("2026-10", result["cost_moved_since_final"])
+
+    def test_a_correction_by_a_value_adjustment_is_named_and_not_added_on_top(self):
+        def book(adjusted):
+            b = Book()
+            b.start = self.OCTOBER
+            b.overseas("X", 10, "50")
+            b.sale("X", 2)
+            b.start = self.JANUARY
+            if adjusted:
+                b.value_only("X", "16")
+                b.v[("X", "HQ")] += 16
+            b.sale("X", 3)
+            return b
+        self.night(book(False))
+        self.assertEqual(self.lines("2027-01"), {("FAKE-IV-3", "X"): (144, 6)})
+        result = self.night(book(True), 11)
+        self.assertEqual(self.lines("2027-01"), {("FAKE-IV-4", "X"): (150, 0)})
+        self.assertEqual(result["cost_moved_since_final"], {})
+        self.assertEqual(len(self.warned("change a value without a quantity (items X)")), 1)
+
+    # 8, the third part
+    def test_a_sale_the_stock_ledger_does_not_know_is_named(self):
+        book = Book()
+        book.start = self.JANUARY
+        book.overseas("X", 10, "50")
+        book.sale("X", 1)
+
+        def forget(source):
+            source.ledger["stock_movements"] = [m for m in source.ledger["stock_movements"] if m["DocNo"] != "FAKE-IV-2"]
+        self.night(book, change=forget)
+        self.assertEqual(self.lines("2027-01"), {("FAKE-IV-2", "X"): (48, 0)})
+        self.assertEqual([r["doc_no"] for r in self.check["sales_without_movement"]], ["FAKE-IV-2"])
+        self.assertEqual(len(self.warned("1 sale line(s) have a cost but no stock movement")), 1)
+
+    def test_status_and_manifest_name_items_and_no_document(self):
+        book = Book()
+        book.start = self.JANUARY
+        book.overseas("X", 10, "50")
+        book.receipts[0] = book.receipts[0]._replace(amount=Decimal("900"))  # does not look right
+        book.sale("X", 1)
+        result = self.night(book)
+        self.assertEqual(len(self.warned("1 overseas receipt line(s) do not look right")), 1)
+        self.assertIn("FAKE-GR-1", json.dumps(self.check))
+        for text in (json.dumps({k: v for k, v in result.items() if k != "_warnings"}, default=str), json.dumps(result["_warnings"]),
+                     *(p.read_text(encoding="utf-8") for p in (self.tmp / "finance").glob("*.json") if p.name != "sales_margin_feed.json")):
+            self.assertNotIn("FAKE-GR-", text)
+            self.assertNotIn("FAKE-IV-", text)
+        self.assertFalse(list((self.tmp / "finance").rglob(ext.OVERSEAS_CHECK_NAME)))
+
+    # 13
+    def test_a_kept_file_without_the_column_is_read_again_once(self):
+        book, wanted = self.ledger()
+        self.night(book, change=lambda source: source.ledger.update(overseas_receipts=[]))
+        old = read_gz_csv(self.path("2026-10"))
+        text = io.StringIO(newline="")
+        writer = csv.DictWriter(text, [c for c in ext.EXTRACT_COLUMNS if c != "cost_added"], extrasaction="ignore", lineterminator="\n")
+        writer.writeheader()
+        writer.writerows(old)
+        self.path("2026-10").write_bytes(gzip.compress(text.getvalue().encode("utf-8"), mtime=0))
+        before = {m["month"]: m for m in self.feed["months"]}
+        result = self.night(book, 11)
+        self.assertIn("2026-10", result["months_read"])
+        self.assert_right("2026-10", wanted)
+        after = {m["month"]: m for m in self.feed["months"]}
+        self.assertEqual(after["2026-10"]["status"], before["2026-10"]["status"])  # still Final, not "restated"
+        kept = self.path("2026-10").read_bytes()
+        result = self.night(book, 12)
+        self.assertIn("2026-10", result["months_kept"])
+        self.assertEqual(self.path("2026-10").read_bytes(), kept)
+
+    # 14
+    def test_a_real_cost_change_without_overseas_goods_is_still_found_to_the_cent(self):
+        book, _ = self.ledger()
+        self.night(book)
+
+        def dearer(source):
+            row = next(r for r in source.rows if r["DocType"] == "IV" and r["DocDate"].month == 10 and r["DebtorCode"] != "FAKE-DEBTOR-WHOLESALE"
+                       and r["Cost"])
+            row["Cost"] += Decimal("0.01")
+        self.assertEqual(self.night(book, 11, dearer)["cost_moved_since_final"], {"2026-10": 1})
+
+    def test_a_real_cost_change_of_overseas_goods_is_found_past_the_rounding(self):
+        book, _ = self.ledger()
+        self.night(book)
+        for more, moved in (("0.02", {}), ("0.03", {"2026-10": 1})):  # a document of one line: two cents may be rounding
+            def dearer(source, more=more):
+                row = next(r for r in source.rows if r["DocType"] == "POS" and r["ItemCode"] == "X1")
+                row["Cost"] += Decimal(more)
+            self.assertEqual(self.night(book, 11, dearer)["cost_moved_since_final"], moved)
+
+    def test_goods_sold_before_their_receipt_was_keyed_get_no_wild_cost(self):
+        """The receipt is keyed after nine sales, with the day the goods came, and those sales keep the item list's cost."""
+        for listed in ("53", "54"):  # what is left in the book is close to nil, and below nil
+            with self.subTest(listed=listed):
+                self.start()
+                book = Book(item_costs={"X": Decimal(listed)})
+                book.start = self.JANUARY
+                for _ in range(9):
+                    book.sale("X", 1)
+                book.overseas("X", 10, "50")  # 2.00 a unit short
+                book.movements[-1] = book.movements[-1]._replace(day=datetime(2027, 1, 5))
+                sale = book.sale("X", 1)
+                self.night(book)
+                cost, more = self.lines("2027-01")[("FAKE-IV-%s" % sale, "X")]
+                self.assertEqual(cost, 48)
+                self.assertTrue(0 <= more <= 2, more)
+                january = next(m for m in self.feed["cost_added"] if m["month"] == "2027-01")
+                self.assertTrue(0 <= january["all_channels"] <= 20, january)  # never more than the receipt lacked
+
+    def test_what_the_limit_cuts_is_in_the_note_of_its_month(self):
+        """98 of 100 units sell at the item list's cost, so nearly all that the receipt lacked is on the 2 units left. The
+        limit gives the sale of one its normal share, and the note names December for the rest."""
+        book = Book(item_costs={"X": Decimal("48.40")})
+        book.start = datetime(2026, 12, 10)
+        for _ in range(98):
+            book.sale("X", 1)
+            book.movements[-1] = book.movements[-1]._replace(cost=Decimal("48.40"))
+        book.overseas("X", 100, "50")
+        book.movements[-1] = book.movements[-1]._replace(day=datetime(2026, 12, 9))
+        book.sale("X", 1)
+        self.night(book)
+        december = next(m for m in self.feed["cost_added"] if m["month"] == "2026-12")
+        self.assertLessEqual(december["all_channels"], 2)
+        self.assertGreater(december["points_at_most"], 0.05)
+        self.assertRegex(self.feed["cost_note"], r" In December 2026, S\$\d+\.\d\d of cost could not be followed to a receipt, "
+                                                 r"so its margin could be off by up to \d+\.\d\d points\.$")
+
+    def test_an_order_counts_in_the_note_of_its_invoices_month_and_never_more_than_is_missing(self):
+        """90 of 100 units left without a part, so 200.00 is on 10 units. 9 go on an order of 30 December that is invoiced
+        in January, and the last one is sold in January (#520 row 82)."""
+        book = Book(item_costs={"X": Decimal("48.40")})
+        book.start = datetime(2026, 10, 5)
+        book.overseas("X", 100, "50")
+
+        def at(made, cost, day):
+            book.movements[-1] = book.movements[-1]._replace(cost=Decimal(cost), day=day)
+            return made
+        for _ in range(90):
+            at(book.sale("X", 1), "48.40", book.movements[-1].day)
+        line = at(book.order("X", 9), "44.40", datetime(2026, 12, 30))
+        book.invoice(line, "X", 9, day=self.JANUARY)
+        at(book.sale("X", 1), "44.40", self.JANUARY)
+        with mock.patch.object(ext.OverseasCosts, "for_builder", autospec=True, side_effect=ext.OverseasCosts.for_builder) as told:
+            self.night(book)
+        months = ext.OverseasCosts.for_builder(*told.call_args.args)["months"]
+        off = {month: Decimal(c["could_be_off"]) for month, c in months.items()}
+        self.assertEqual(off["2026-12"], 0)
+        self.assertTrue(170 < off["2027-01"] <= 200, off)
+
+    def test_a_damaged_file_of_an_open_month_is_read_again_and_of_a_kept_month_stops_the_night(self):
+        book, wanted = self.ledger()
+        self.night(book)
+        whole = self.path("2026-10").read_bytes()
+        for damage in (b"", bytes(200), whole[:10], whole[:100]):  # a stopped write or a power cut
+            with self.subTest(damage=damage[:4], length=len(damage)):
+                self.path("2027-01").write_bytes(damage)
+                self.night(book, 11)
+                self.assert_right("2027-01", wanted)
+                self.path("2026-10").write_bytes(damage)
+                feed = (self.archive / "sales_margin_feed.json").read_bytes()
+                result = run(self.settings, with_book(FakeSource(now=datetime(2027, 1, 12, 2, 40, tzinfo=SGT)), book))
+                self.assertEqual(result["status"], "failed")
+                self.assertEqual((self.archive / "sales_margin_feed.json").read_bytes(), feed)
+                self.path("2026-10").write_bytes(whole)
+
+    def test_a_failed_stock_query_stops_the_night(self):
+        """Without the stock movements every margin would quietly go back to reading too high."""
+        class Broken(FakeSession):
+            def read_check(self, key, params):
+                if key == "stock_movements":
+                    raise ext.SourceReadError("made-up failure")
+                return super().read_check(key, params)
+        source = FakeSource()
+        source.open_session = lambda: Broken(source)
+        result = run(self.settings, source)
+        self.assertEqual((result["status"], result["failure_class"]), ("failed", ext.FAILURE_SOURCE))
+        self.assertFalse(self.path("2026-10").exists())
+
+
+class OverseasQueryTests(unittest.TestCase):
+    """The four queries on made-up tables (SQLite)."""
+
+    TABLES = {
+        "StockDTL": ("StockDTLKey DocType DocKey DtlKey DocDate ItemCode Location Qty Cost TotalCost", [
+            (1, "GR", 1, 11, "2026-10-01", "X", "HQ", 5, 48, 240), (2, "IV", 1, 21, "2026-10-02", "X", "HQ", -1, 48, -48),
+            (3, "OS", 1, 31, "2026-10-02", "X", "SHOP", -1, 48, -48), (4, "CN", 1, 41, "2026-10-03", "X", "HQ", 1, 48, 48),
+            (5, "SA", 1, 51, "2026-10-04", "X", "HQ", 0, 6, 6)]),
+        "IV": ("DocKey DocNo DocDate UDF_MpOrderId Cancelled", [
+            (1, "IV-1", "2026-10-02", "M-1", "F"), (2, "IV-2", "2026-10-05", None, "F"), (3, "IV-UNDONE", "2026-10-05", None, "T")]),
+        "CN": ("DocKey DocNo UDF_MpOrderId", [(1, "CN-1", "M-1")]), "Pos": ("DocKey DocNo", [(1, "POS-1")]),
+        "GR": ("DocKey DocNo CurrencyCode Cancelled", [(1, "GR-1", "USD", "F"), (2, "GR-LOCAL", "SGD", "F"), (3, "GR-CANCELLED", "USD", "T")]),
+        "GRDTL": ("DocKey DtlKey LocalSubTotal", [(1, 11, 250), (2, 12, 10), (3, 13, 10)]),
+        "PI": ("DocKey DocNo CurrencyCode Cancelled", [(1, "PI-1", "EUR", "F"), (2, "PI-LOCAL", "SGD", "F")]),
+        "PIDTL": ("DocKey DtlKey LocalSubTotal", [(1, 61, 25), (2, 62, 10)]),
+        "ItemUOM": ("ItemCode UOM Rate Cost", [("X", "UNIT", 1, 50), ("X", "BOX", 12, 600), ("Y", "UNIT", 1, 0)]),
+        "IVDTL": ("DocKey DtlKey ItemCode Location", [(1, 21, "X", "HQ"), (2, 22, "X", "HQ"), (3, 23, "X", "HQ")]),
+        "DocTransfer": ("ToDocType FromDocType ToDocDtlKey FromDocDtlKey Qty", [
+            ("IV", "DO", 22, 71, 2), ("IV", "DO", 23, 71, 2), ("IV", "SO", 21, 81, 1), ("PI", "DO", 22, 82, 1)]),
+    }
+
+    def rows(self, name):
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        for table, (columns, rows) in self.TABLES.items():
+            db.execute("CREATE TABLE %s (%s)" % (table, ", ".join(columns.split())))
+            db.executemany("INSERT INTO %s VALUES (%s)" % (table, ", ".join("?" * len(columns.split()))), rows)
+        text, markers = ext.CHECK_QUERIES[name]
+        self.assertEqual((markers, text.count("?")), (0, 0))
+        cursor = db.execute(re.sub(r"\bN'", "'", text).replace("dbo.", ""))
+        return [dict(zip([c[0] for c in cursor.description], row)) for row in cursor]
+
+    def test_every_movement_once_with_the_number_and_order_of_its_own_kind_of_document(self):
+        rows = sorted(self.rows("stock_movements"), key=lambda r: r["StockDTLKey"])
+        self.assertEqual([(r["DocType"], r["DocNo"], r["OrderRef"]) for r in rows],
+                         [("GR", None, None), ("IV", "IV-1", "M-1"), ("OS", "POS-1", None), ("CN", "CN-1", "M-1"), ("SA", None, None)])
+        self.assertEqual((rows[4]["Qty"], rows[4]["TotalCost"]), (0, 6))
+
+    def test_only_standing_receipts_in_another_currency(self):
+        self.assertEqual([(r["DocType"], r["DocNo"], r["DtlKey"], r["Amount"]) for r in self.rows("overseas_receipts")],
+                         [("GR", "GR-1", 11, 250), ("PI", "PI-1", 61, 25)])
+
+    def test_the_cost_of_one_stock_unit(self):
+        self.assertEqual(self.rows("item_costs"), [{"ItemCode": "X", "Cost": 50}])
+
+    def test_only_delivery_order_lines_on_invoices_that_stand(self):
+        self.assertEqual(self.rows("order_links"), [
+            {"DocKey": 2, "DocNo": "IV-2", "ItemCode": "X", "Location": "HQ", "OrderLine": 71, "Units": 2,
+             "DocDate": "2026-10-05"}])
+
+
 class ChannelArrivalTests(unittest.TestCase):
     """#520 row 11a: when SiteGiant last created an invoice per sales channel, in the manifest (times only)."""
 
@@ -932,6 +1562,90 @@ class ChannelArrivalTests(unittest.TestCase):
         self.assertNotIn("LastModified", text)
         self.assertEqual(text.count("?"), ext.CHECK_QUERIES["newest_invoice_created"][1])
         self.assertIn("newest_invoice_created", ext.queries_sha256())
+
+
+class ItemBrandTests(unittest.TestCase):
+    """#292: a kept month's file keeps the brand each item had when the month was read. The job reads the item
+    list every night, so an item whose brand was filled later moves to that brand in every month."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        (self.tmp / "finance").mkdir()
+        self.settings = settings_for(self.tmp, finance_delivery_root=str(self.tmp / "finance"))
+
+    def brands(self, month):
+        feed = json.loads((self.tmp / "finance" / "sales_margin_feed.json").read_text(encoding="utf-8"))
+        entry = next(m for m in feed["months"] if m["month"] == month)
+        return {(i["item_code"], i["brand"], i["brand_source"]) for i in entry["items"] if i["item_code"] == "ZP003"}
+
+    def test_a_kept_month_takes_a_brand_that_was_filled_after_it_was_read(self):
+        source = FakeSource()
+        for r in source.rows:
+            if r["ItemCode"] == "ZP003":
+                r["ItemBrand"] = None
+        self.assertEqual(run(self.settings, source)["status"], "success")
+        self.assertEqual(self.brands("2026-10"), {("ZP003", "Brand missing in AutoCount", "none")})
+        # Weeks later this run makes October Final; the next night keeps it, and the brand is in AutoCount.
+        later = FakeSource(rows=source.rows, now=datetime(2027, 1, 20, 2, 40, tzinfo=SGT))
+        self.assertEqual(run(self.settings, later)["status"], "success")
+        archived = (self.tmp / "archive" / "lines" / "ac2_sales_lines_2026-10.csv.gz").read_bytes()
+        last = FakeSource(rows=source.rows, now=datetime(2027, 1, 21, 2, 40, tzinfo=SGT))
+        last.item_brands = [("zp003 ", "Yonder"), ("ZP404", "FAKE-BRAND"), (None, "FAKE-BRAND")]
+        result = run(self.settings, last)
+        self.assertEqual((result["status"], "2026-10" in result["months_kept"]), ("success", True), result)
+        self.assertEqual(self.brands("2026-10"), {("ZP003", "YONDER", "item_brand")})
+        # The month itself was not read again and its file is the same.
+        self.assertFalse([c for c in last.calls if c[1] < datetime(2026, 11, 1)])
+        self.assertEqual((self.tmp / "archive" / "lines" / "ac2_sales_lines_2026-10.csv.gz").read_bytes(), archived)
+
+    def test_a_night_without_the_item_list_still_delivers_and_says_so(self):
+        # The item list only names brands. The sales are already read, so its failure never costs them.
+        for day, (fault, why) in enumerate(((ext.SourceReadError("SQL read failed"), "could not be read"),
+                           (ext.SourceLockTimeout("Lock timeout while reading"), "could not be read"),  # on every attempt
+                           ([], "came back empty"), ([(None, "FAKE-BRAND")], "came back empty")), start=1):
+            with self.subTest(fault=repr(fault)):
+                source = FakeSource(now=datetime(2026, 12, day, 2, 40, tzinfo=SGT))
+                source.item_brands, source.item_brands_error = ([], fault) if isinstance(fault, Exception) else (fault, None)
+                calls = []
+                result = run(self.settings, source, builder_runner=lambda *a, **kw: calls.append(a) or ext.run_builder(*a, **kw))
+                self.assertEqual((result["status"], result["delivery"]["finance"]), ("success", ext.DELIVERY_HANDED), result)
+                self.assertEqual(source.opened, 1)  # no month is read again for a brand
+                self.assertIsNone(calls[0][-2])  # the item brands file
+                finance = self.tmp / "finance"
+                feed = json.loads((finance / "sales_margin_feed.json").read_text(encoding="utf-8"))
+                self.assertEqual(feed["as_of_local"], "2026-12-0%dT02:40:00" % day)  # tonight's file, not the last one
+                self.assertIsNone(feed["inputs"]["item_brands"])
+                self.assertEqual(self.brands("2026-10"), {("ZP003", "FAKE-BRAND", "item_brand")})  # from its sales lines
+                manifest = json.loads((finance / "latest_manifest.json").read_text(encoding="utf-8"))
+                told = [w for w in manifest["warnings"] if w.startswith("item_brands: the item list %s" % why)]
+                self.assertEqual((len(told), result["warning_count"]), (1, len(manifest["warnings"])), manifest["warnings"])
+
+    def test_a_good_item_list_is_used_and_raises_no_warning(self):
+        self.assertEqual(run(self.settings, FakeSource())["status"], "success")
+        finance = self.tmp / "finance"
+        feed = json.loads((finance / "sales_margin_feed.json").read_text(encoding="utf-8"))
+        self.assertEqual((feed["inputs"]["item_brands"]["name"], feed["inputs"]["item_brands"]["rows"]), ("item_brands.json", 1))
+        manifest = json.loads((finance / "latest_manifest.json").read_text(encoding="utf-8"))
+        self.assertFalse([w for w in manifest["warnings"] if "item list" in w])
+
+    def test_a_failed_check_that_feeds_a_figure_still_stops_the_run(self):
+        class Broken(FakeSession):
+            def read_check(self, key, params):
+                if key == "delivered_not_invoiced":
+                    raise ext.SourceReadError("SQL read failed")
+                return super().read_check(key, params)
+        source = FakeSource()
+        source.open_session = lambda: Broken(source)
+        result = run(self.settings, source)
+        self.assertEqual((result["status"], result["failure_class"]), ("failed", ext.FAILURE_SOURCE))
+        self.assertEqual(list((self.tmp / "finance").glob("sales_margin_feed*")), [])
+
+    def test_the_query_reads_two_columns_of_the_item_list_only(self):
+        text, markers = ext.CHECK_QUERIES["item_brands"]
+        ext.assert_read_only(text)
+        self.assertEqual((markers, text.count("?")), (0, 0))
+        self.assertEqual(text, "SELECT i.ItemCode, i.ItemBrand FROM dbo.Item AS i WHERE i.ItemBrand <> N''")
 
 
 class AlertTests(unittest.TestCase):

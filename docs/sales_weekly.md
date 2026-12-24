@@ -9,7 +9,7 @@ Until the owner switches a report to staff, it goes to the operations inbox only
 
 Four more weekly emails, **Shopify**, **MG POS**, **JBM POS** and **Marketplace** (Shopee and Lazada), are built in but off (owner decision, 22 Dec 2026). The setting [`channel_emails`](#the-four-channel-emails-off-by-default) turns all four back on.
 
-**Status (23 Dec 2026):** live every Monday at 09:00 SGT, to the owner's mailbox only.
+**Status (24 Dec 2026):** live every Monday at 09:00 SGT, to the owner's mailbox only.
 
 - **What runs:** the task `\XB\XB-SalesWeekly` (since 7 Dec 2026), the n8n workflow **Sales Reports - Send** (still called `Sales Weekly - Send Report` in n8n until its next update) and the shared accounts notice sender.
 - **Real emails:** since 19 Dec 2026 all five weekly kinds are in the sender's `live_kinds`; the owner's mailbox stands in for every recipient until the owner names them.
@@ -108,7 +108,7 @@ All channels for one closed month, for example `All channels Dec 2026: S$12,341 
 - **By channel:** the weekly rows, for the month, the month before and the change.
 - **Against target:** each channel's net sales with **Target** and **Of target**. Both show `-` until there is a target source.
 - **Last 12 months** as Stores / Online / All, newest first, with a bar on All and a line saying where the month ranks. AutoCount 2 data begins in Aug 2026, so until the Jul 2027 report it is headed `Month by month since Aug 2026` and shows the months there are. Older AutoCount 1 sales have no channel and are never added in.
-- **By brand:** the 20 largest brands of the month against the month before, the rest in one `Other brands` row with their number, `Not on an item (discounts)` when a document's discount belongs to no product, and **Total**, which equals the By channel total. The brand is the item's brand in AutoCount today, so a corrected brand also moves past months. An item with none is under `(no brand)`. To fit a phone (360 px), this table is in whole dollars, a name in capitals with a word of 9 letters or more is shown in title case, and a change from 100% has no decimal, up to `>999%`.
+- **By brand:** the 20 largest brands of the month against the month before, the rest in one `Other brands` row with their number, `Not on an item (discounts)` when a document's discount belongs to no product, and **Total**, which equals the By channel total. The brand is the item's brand in AutoCount today, so a corrected brand also moves past months. Items with none are one row, `Brand missing in AutoCount`; AutoCount's Default Item reads `Product not matched in AutoCount` ([Brand](autocount2-automation/sales_margin_runbook.md#brand)). To fit a phone (360 px), this table is in whole dollars, a name in capitals with a word of 9 letters or more is shown in title case, and a change from 100% has no decimal, up to `>999%`.
 - **Also this month:** shown only when one applies: last month's figure changed by S$1.00 or more since its email, marketplace months still provisional, or documents changed in AutoCount after a month was final (those changes are not in the figures).
 
 ### The four channel emails (off by default)

@@ -1,9 +1,9 @@
 # AC2 hourly stock balance export runbook (#245)
 
-**Status (23 Dec 2026):** live. The hourly task runs on the AC2 server from the pinned clone `automation-stock-a0e8d5f` and writes to `Reports/AC2 Stock Balance (daily)` in the company shared drive `Automation Source Data` (moved there from the owner's My Drive on 23 Dec 2026).
+**Status (24 Dec 2026):** live. The hourly task runs on the AC2 server from the pinned clone `automation-stock-3327c3e` (since 24 Dec 2026, 01:00) and writes to `Reports/AC2 Stock Balance (daily)` in the company shared drive `Automation Source Data` (moved there from the owner's My Drive on 23 Dec 2026).
 
-- **On:** the hourly set, the daily close, the item index, the buying analysis, the purchasing file and the error emails.
-- **Built, not switched on:** stock-outs without manual adjustments (`analysis.adjustments`) and the consignment and stock issue months (`analysis.consignment`).
+- **On:** the hourly set, the daily close, the item index, the buying analysis, the purchasing file, the error emails and, since 24 Dec 2026, 12:00, the hourly open purchase order file (`purchase_orders.enabled`).
+- **Built, not switched on:** stock-outs without manual adjustments (`analysis.adjustments`) and the consignment and stock issue months (`analysis.consignment`; its settings are on the server since 24 Dec 2026, switched off).
 - **"Default off" and "ships inactive" below** describe the code and the export in this repository, not the server. The VM steps stay as the record; a repeat needs its own owner OK.
 
 Dashboard v2 (28 Oct 2026): every successful run also writes the item index `stock_item_index.json.gz` beside the feed, for the dashboard's item search, item detail and data-issues views (see [Item index](#item-index-schema-v1)). The item master read adds `ItemGroup` and `ItemBrand`, and the `dbo.ItemUOM` read adds `BarCode` and `MinQty`. Nothing else changes.
@@ -54,9 +54,11 @@ How it reads:
 | `scripts/install_autocount_stock_balance_hourly_task.ps1` | Task Scheduler installer. Not run by the build; step V7 only. |
 | `sql/autocount2/stock_balance_hourly_live_check.readonly.template.sql` | Owner-run read-only live check (step V3). Aggregates only. |
 | `scripts/autocount_stock_analysis.py` | #292 S2: pure builders for the nightly analysis files, the analysis settings check, the size and gender normalisation and the SELECT-only analysis read. No I/O. |
+| `scripts/autocount_purchase_orders.py` | The [hourly purchase order file](#hourly-purchase-order-file): its three fixed SELECTs, the builder and its small manifest. No I/O. |
 | `scripts/autocount_consignment_month.py` | The monthly consignment and stock issue units: its SELECT-only reads, the counting rules, the closed months' files and their local record. |
 | `tests/test_autocount_consignment_month.py` | Offline tests of it: the real reads on an in-memory fake book, through to files in temp folders. |
 | `tests/test_autocount_stock_balance_hourly.py` | Offline tests with in-memory fakes and temp folders. |
+| `tests/test_autocount_purchase_orders.py` | Offline tests of the purchase order reads (on an in-memory fake book) and builder. |
 | `tests/test_autocount_stock_analysis.py` | Offline tests of the analysis builders on fake rows. |
 | `n8n-workflows/ac2_stock_alert.workflow.json` | The inactive n8n workflow that turns an alert event into one alert email (see [Error alerts](#error-alerts-email-through-n8n)). |
 | `n8n-workflows/ops_alert_email.workflow.json` | The inactive shared `XB Ops Alert Email` sub-workflow that sends it (#288): the only Gmail send, the recipient, the subject format, and the fold and flood rules. |
@@ -143,6 +145,8 @@ Every business choice is a setting. The owner said answers may still change, so 
 | `alert.timeout_seconds` | `10` | One POST per run at most, 1 to 30 s. No retry inside the run. |
 | `alert.repeat_hours` | `24` | A problem that is still there is repeated after this many hours (1 to 168). |
 | `analysis.*` | off | #292 S2 nightly buying-analysis files and item attributes. See [Analysis settings](#analysis-settings). The example file holds fake codes only; the real channel, debtor, pool and placement values are filled in the VM's local settings file at VM proof step P1. |
+| `purchase_orders.enabled` | `false` | `true` publishes the [hourly purchase order file](#hourly-purchase-order-file) for the delivery tracker page. Off: nothing is read, and every file, status and the `settings_sha256` are as before. |
+| `purchase_orders.recent_days` | `30` | Whole number, 1 to 366. How long an order received in full stays in that file with its items. |
 
 ## Outputs and folder layout
 
@@ -159,7 +163,9 @@ Every business choice is a setting. The owner said answers may still change, so 
   consignment_mtd.json.gz                 (consignment on only: replaced nightly)
   consignment_<YYYY-MM>.json.gz, stock_issues_<YYYY-MM>.json.gz  (consignment on only: written once per month, never pruned)
   consignment_reported\<YYYY-MM>.json     (consignment on only: what each closed month reported; local only, never pruned)
+  consignment_status.json                 (consignment on only: which items are consignment and since when; local only, never pruned)
   analysis_build_history.jsonl            (analysis.enabled only: one line per nightly build attempt; local only, never in Drive; keeps 60 days)
+  purchase_orders_open.json.gz, purchase_orders_manifest.json  (purchase_orders.enabled only: every successful run)
   hourly\<YYYY-MM-DD>\ac2_stockbal_<YYYYMMDDTHHMMSS+0800>_<run_id first 8>\
       stock_balance.csv                   (success only; kept 48 h when pruning is on)
       manifest.json                       (every outcome; kept 48 h when pruning is on)
@@ -176,6 +182,7 @@ Every business choice is a setting. The owner said answers may still change, so 
   analysis_*.json.gz, analysis_manifest.json  (analysis.enabled only: replaced nightly, as one verified set)
   consignment_mtd.json.gz                 (consignment on only: replaced nightly)
   consignment_<YYYY-MM>.json.gz, stock_issues_<YYYY-MM>.json.gz  (consignment on only: written once per month, never pruned)
+  purchase_orders_open.json.gz, purchase_orders_manifest.json  (purchase_orders.enabled only: replaced every run)
   last_run_status.json                    (replaced every run)
   daily\<YYYY-MM>\stock_close_<YYYY-MM-DD>.csv            (one per day, never pruned)
   daily\<YYYY-MM>\stock_close_<YYYY-MM-DD>.manifest.json
@@ -313,7 +320,7 @@ Channel ids are a closed set: `outlet`, `marketplace`, `shopify`, `wholesale`, `
 | `analysis.channel_by_location` | `{}` | `location -> {DocType -> channel}`. |
 | `analysis.channel_by_debtor` | `{}` | `debtor code -> channel`. Lives only in the VM's local settings file; used only as SQL parameters; never written to any output, log or message. |
 | `analysis.debtor_default_channel` | `"wholesale"` | Channel for a debtor row that matched no other rule; `null` sends it to `other`. |
-| `analysis.pools` | `{}` | `pool id -> locations`. Required when enabled. Locations in no pool (transit, defective) never count. |
+| `analysis.pools` | `{}` | `pool id -> locations`. Required when enabled. Locations in no pool (transit, defective) never count. Pools may overlap, but some of them must together hold every pooled location exactly once (for example the retail network and wholesale): the Performance Hub adds stock up over those, and stops when there are none. |
 | `analysis.placement.min_hold` | `2` | Holder units needed for a placement day. |
 | `analysis.placement.pairs` | `[]` | Up to 20 `{id, label, zero_locations, holder_locations}`. Each zero location is checked on its own; the holder locations are summed. A location may not be on both sides. |
 | `analysis.highlights.*` | `pool` `retail_network`, `channels` outlet + marketplace + shopify, `main_groups` `["XB"]`, `top_n` 20, `placement_min_sold` 1, `sold_out_days` 28, `sell_through_pct` 80, `drift_pts` 3, `drift_min_units` 100, `slow_days` 60 | Highlight rules (design 5.3). `pool` must be one of `analysis.pools`. `main_groups` are the `ItemGroup` codes in the `main` section; every other group gets its own section. `placement_min_sold: 0` lists every open placement row. |
@@ -382,9 +389,32 @@ The analysis manifest gains a `purchasing` block (only while purchasing is on): 
 
 **Failure handling.** A purchasing read failure (`purchasing_read_failed`: a missing column, a lock or SQL error) or build failure (`purchasing_build_failed`) leaves the purchasing file **out of that night's set**: the buying files and the manifest still publish, the manifest's `purchasing.status` is `failed` with its class, `last_run_status.json` shows `analysis_purchasing_status: failed` and `analysis_purchasing_failure_class`, and the exit code is `1`. The old purchasing file may stay in the folder, but the new manifest does not list it, so the page does not read it. While purchasing is on, the set stays due until a purchasing block is published, so the next hourly run tries again (the same self-healing rule as the rest of the analysis set). A failure still in `last_run_status.json` at 07:30 shows as WARN `analysis_failed` for the AC2 stock export in the XB Daily Health email (`docs/daily_health_check.md`); the hourly AC2-STOCK alert has no purchasing condition yet (tracked in #288). With purchasing off, nothing is read, `last_run_status.json` has no purchasing fields, the manifest has no `purchasing` block and the analysis files are byte-for-byte what they were before this change.
 
+### Hourly purchase order file
+
+For the [delivery tracker page](../delivery_tracker.md). Off by default (`purchase_orders.enabled`). Unlike the purchasing file above it is written **every hour**, does not need the buying analysis, and holds the order key and order number, because people date single orders.
+
+**How it reads.** After the hourly files are in place, on its own connection with the read identity checked again, three fixed `SELECT`s under the job's normal read settings:
+
+- **Orders and their lines**: `dbo.PO` with `dbo.PODTL`, per order key (`PO.DocKey`) and item: ordered (`Qty`) and received (`TransferedQty`, AutoCount's own count; it includes purchase invoices made straight from an order). An order without lines still gives a row.
+- **Receipts of an order**, for their dates: through `dbo.DocTransfer`, by document and line key, to `dbo.GR` or `dbo.PI` (with the invoice's own date).
+- **Receipts with no order**: goods received lines with no such link.
+
+The live book was checked on 23 Dec 2026: `TransferedQty` equals the linked units on every order line. Order numbers have no fixed format, can hold a line break (taken out for display) and can be changed after goods arrived. **So nothing is matched by order number here.** The nightly purchasing file above still links receipts by `GRDTL.FromDocNo`: there, the receipt of a renumbered order counts as unlinked.
+
+| File | Schema | Content |
+| --- | --- | --- |
+| `purchase_orders_open.json.gz` | `xb.ac2.purchase_orders_open` v1 | `as_of_local`, `stale_after_minutes`, `vendors` (names). Each list has its columns in `<list>_fields`. `orders`: every order (`key, no, vendor, day, state`; `vendor` is an index into `vendors`; `state` is `open`, `received` (in full, within `recent_days`), `closed` or `cancelled`). `lines`: units per item of `open` and `received` orders. `receipts`: date, kind (`GR` or `PI`) and units of those lines. `unlinked`: receipts with no order since the oldest open order's date. `items`: description, brand, size, colour. `counts`. |
+| `purchase_orders_manifest.json` | `xb.ac2.purchase_orders_manifest` v1 | Written last: `status`, `failure_class`, and the file with its sha256, size and counts. A failed hour lists no file. |
+
+`counts.receipt_gaps` is the number of order items whose linked receipts do not add up to `TransferedQty`; it should be 0. Items that are not stock-controlled and `analysis.exclude_item_codes` are left out (`left_out_rows`). No price, cost, amount, tax, creditor code, receipt number or invoice number is written.
+
+**If it fails** (`po_read_failed`, `po_build_failed`, `po_publish_failed`): the hourly files are already published and stay so. `last_run_status.json` shows `po_status: failed` with the class, the exit code is `1`, the last good order file stays, and the next hour tries again. After 70 minutes the page warns that its data is old. There is no alert email or daily health warning for it yet.
+
+Switching it on: step V3 in the [delivery tracker runbook](../delivery_tracker.md#live-steps).
+
 ### Consignment and stock issue month files
 
-Built by `scripts/autocount_consignment_month.py` for purchasing's monthly consignment report. Off by default. Units only: no price, cost, amount, document number, creditor code, customer or issue text is ever written.
+Built by `scripts/autocount_consignment_month.py` for purchasing's monthly consignment report. Read by the XB Performance Hub's [Consignment page](sales_margin_runbook.md#xb-performance-hub-finance-dashboard) (published, "Not ready yet" until these files exist), which gives one Excel file per vendor. Off by default. Units only: no price, cost, amount, document number, creditor code, customer or issue text is ever written.
 
 **How it reads.** With `analysis.consignment.enabled` (and `analysis.enabled`), four more grouped `SELECT`s run last on the analysis connection:
 
@@ -410,27 +440,41 @@ Built by `scripts/autocount_consignment_month.py` for purchasing's monthly consi
 | `no_vendor` | In the consignment group, on no Purchase Consignment (or only on one with no creditor name). | Key the vendor's Purchase Consignment with the item. |
 | `two_vendors` | On the Purchase Consignments of two or more vendors. | Correct the wrong Purchase Consignment. |
 | `other_group` | On a Purchase Consignment, but its item group is not a consignment group. | Correct the item group, or the Purchase Consignment. |
-| `not_consignment` | No longer in the group or on a Purchase Consignment, but a vendor was told about it earlier, and units of a month it was counted in were never told or have changed since. | Check why the item changed. If the change is wrong, undo it. If it is right, settle the units with the vendor by hand: the row stays. |
+| `not_consignment` | No longer in the group or on a Purchase Consignment. The row holds its units dated before the change that no vendor was told about, or that have changed since. | Check why the item changed. If the change is wrong, undo it. If it is right, settle the units with the vendor by hand: `reported_vendor` names the vendor last told about the item. When it is empty, a return keyed later can be missing from the files: for each month, add up the item's sold and issued units in AutoCount dated while it was consignment, and settle that figure less what was already settled. Do not take a return off again by hand: it is already in that figure. The row stays when a vendor was told about the item before; otherwise each unit is listed once. |
+
+**From which day.** Units count only from the days an item was consignment. AutoCount keeps no history of that, and a Purchase Consignment is often keyed after the first sale, so its date cannot tell. Each build therefore notes which items it sees as consignment, in `consignment_status.json`. A change counts from the day of the first build that sees it (a change made on the 15th is normally seen just after midnight on the 16th). When that build starts at 06:00 or later (a catch-up after a missed night, or a run by hand), the change counts from the **next** day: sales of that morning may have come before it, so they are treated as before the change.
+
+- **An own-stock item becomes consignment:** its units dated before that day go to no vendor, in the month of the change or any earlier month. The file lists them once under `own_stock`, by month. A late own-stock document is listed there too. Purchasing looks at the list once: if some of those units were the vendor's after all (sold on the day of the change, or the item was in the wrong group all along), add them to the report by hand.
+- **An item leaves consignment:** its units dated before that day are on the to-fix list of that month's file as `not_consignment`. With no vendor ever told, units of an earlier month found later (keyed late, dated while it was still consignment) are listed once too, in the file of the month they are found.
+- **An item code new in AutoCount** is taken as never having been own stock, so all its units since `first_month` count. After a rename that can be wrong (see the rename warning below).
+- **`item_status_from`** in each month file is the first day a build looked. A change before that day is not known: the item is taken as always having been what it was that day.
 
 **Closed months never change.** The first good build after a month ends writes that month once. Later builds never rewrite it, `--backfill` included. If the server missed a month end, the next build closes every missed month in order.
 
 - Every build counts every month since `first_month` again, so a document keyed, changed, re-dated or removed after its month closed is found however old the month is. The difference (more or fewer units) goes into the month being built as late units.
 - `late` lists every such difference. A sale moved from one closed month to another shows there as a minus and a plus; nothing more is owed, so the item may have no row of its own.
-- Units on the to-fix list stay listed as late units, month after month, until AutoCount is fixed. Then they go to the vendor once, or leave the list if the item turns out not to be consignment and no vendor was ever told about it.
+- Units on the to-fix list stay listed as late units, month after month, until AutoCount is fixed. Then they go to the vendor once. If the item turns out not to be consignment and no vendor was ever told about it, its earlier months leave the list. Only units no file has listed yet still show, once.
 - **An item's vendor changes:** units already reported to the old vendor are not reported again. The file lists the item once under `vendor_changed`. A later correction to an old month (a return, a removed or late sale) goes to the **new** vendor, even when the old vendor was told about that month. Purchasing checks the item's `late` rows against `vendor_changed` and settles with the old vendor by hand.
 - **An item code is renamed in AutoCount:** the file sees a new item. Every unit reported under the old code goes to the vendor **again** under the new code as late units, and the same units show as a minus under the old code on the to-fix list (`not_consignment`). Purchasing takes the two together (they cancel out) before the report goes out. The minus row stays, so do not rename a consignment item without telling purchasing.
-- **An own-stock item becomes consignment later:** all its units since `first_month` go to the vendor as late units. Purchasing takes off the units sold before the change. This is a known gap, to be settled before the close on 1 February 2027.
+  - **An own-stock item is renamed and becomes consignment before the next nightly build:** no build saw the new code as own stock, so all its units since `first_month` go to the vendor, the own-stock ones included. Rename it first, and make it consignment only after the next nightly build. If it has already happened, purchasing takes those units off the vendor's report by hand.
+- **Never change these settings after a month has closed** without telling purchasing: every month since `first_month` is counted again with the new value.
+  - `analysis.doc_types`: units of every closed month go out again as late units, or come back as a minus.
+  - `analysis.exclude_item_codes`: an item added comes back as a minus; an item taken off sends all its units since `first_month`.
+  - `analysis.consignment.groups`: what happens to an item of a group added or removed depends on whether it is on a Purchase Consignment.
+    - **On none:** it is treated as an item that became or left consignment that day (see "From which day").
+    - **On one:** it stays a consignment item. With its group removed, its units not yet told to the vendor and its new ones go to the to-fix list as `other_group`. With its group added, its units on the to-fix list go to the vendor, those of earlier months as late units.
 - If old documents are ever cleared out of the AutoCount book, switch this off first: the missing units would come out as a minus for every vendor.
 - Nothing before `first_month` is counted: those months were reported by hand.
 - An outlet that had not sent its last day's sales to AutoCount when the month closed shows them as late units in the next month.
-- The stock issue file has no late units. An issue keyed after the month closed is in no stock issue file; if it holds consignment items, their units still arrive in the next month file as `late_issued`.
+- The stock issue file has no late units, and says so in its `rules` (`late`). An issue keyed, changed or cancelled after its month closed is not corrected in any stock issue file; if it holds consignment items, their units still arrive in the next month file as `late_issued`.
 
 | File | Schema | Content |
 | --- | --- | --- |
-| `consignment_<YYYY-MM>.json.gz` | `xb.ac2.consignment_month` v1, `month_closed: true` | `rules`, `vendors` (every vendor with a Purchase Consignment, sales or not), `items` (code, description, second description, brand, model, group), `rows` per vendor and item, `to_fix`, `late` (which month each late unit is from), `vendor_changed`, `counts`. |
+| `consignment_<YYYY-MM>.json.gz` | `xb.ac2.consignment_month` v1, `month_closed: true` | `rules`, `vendors` (every vendor with a Purchase Consignment, sales or not), `items` (code, description, second description, brand, model, group), `rows` per vendor and item, `to_fix`, `late` (which month each late unit is from), `own_stock` (units left out because they were sold as own stock), `item_status_from`, `vendor_changed`, `counts`. |
 | `consignment_mtd.json.gz` | the same, `month_closed: false` | The running month up to yesterday. Replaced nightly. Not for invoicing. |
 | `stock_issues_<YYYY-MM>.json.gz` | `xb.ac2.stock_issues_month` v1 | Issued units of **every** item, not only consignment: `rows` per item, location and reason, `reason_docs` (documents per reason), and per item its vendor and whether it is consignment. |
-| `consignment_reported\<YYYY-MM>.json` | `xb.ac2.consignment_reported` v1 | **Local only, never in Drive, never pruned.** What each closed month reported, with the files' hashes. This record is what makes a month closed. Losing it stops new months (see below). |
+| `consignment_reported\<YYYY-MM>.json` | `xb.ac2.consignment_reported` v1 | **Local only, never in Drive, never pruned.** What each closed month reported and counted, with the files' hashes. An item at 0 under `reported` means a vendor was told about it and the units were cancelled later. This record is what makes a month closed. `left_items_counted` is missing or `false` when the month was closed by the code before 24 Dec 2026: until the next month closes, every build then takes what AutoCount holds for items that had left before that close with no vendor told as already listed, so nothing shows twice. Units keyed for such an item before that next close show in no file: check those items by hand. With this code on the server before the first close, this cannot happen. Losing it stops new months (see below). |
+| `consignment_status.json` | `xb.ac2.consignment_status` v1 | **Local only, never in Drive, never pruned.** Every item code as `consignment` or `own`, and the day of each change. Written only when something changed. Losing it after a month has closed stops new months, and so does a file started again after the loss: its `item_status_from` must be the one in the last closed month's record. Lost before the first close, it starts again from that day, and `item_status_from` shows it. |
 
 The analysis manifest lists every closed file with its `sha256`, then the month-to-date file, and gains a `consignment` block: `status`, `failure_class`, `first_month`, `closed_months` and `month_to_date`.
 
@@ -440,7 +484,8 @@ The analysis manifest lists every closed file with its `sha256`, then the month-
 | --- | --- | --- |
 | `consignment_read_failed` | A read failed (lock, missing column, SQL error). The manifest still lists the closed months. | The next run retries. If it repeats, run step 12a of the live check. |
 | `consignment_build_failed` | The files could not be built. No month was closed. | The next run retries. If it repeats, report the run reference. |
-| `consignment_record_failed` | A closed month's local record is missing, damaged or out of order, or a month file is in Drive with no record. Nothing is rebuilt. | Restore the archive's `consignment_reported` folder from the backup. Never delete the Drive file to get past it. |
+| `consignment_record_failed` | A closed month's local record is missing, damaged or out of order, or a month file is in Drive with no record. Nothing is rebuilt. | Restore the archive's `consignment_reported` folder from the backup. If the whole archive was lost, restore `consignment_status.json` too, over the new one. Never delete either, or the Drive file, to get past it. |
+| `consignment_status_failed` | `consignment_status.json` is lost or damaged, or was started again after a loss, so it is not the one the last closed month was built with. Nothing is rebuilt. | Restore the archive's `consignment_status.json` from the backup, over the one there. Never delete it to get past this. |
 | `consignment_publish_failed` | A file could not be written, or no good copy of a closed file is left. | The next run retries, and puts a missing or damaged copy back from the other folder. If it repeats, report it. |
 | `analysis_publish_failed` | The nightly set itself could not be published. | As for the buying files. |
 
@@ -510,7 +555,8 @@ One exception: a run that fails only at its own manifest write (`write_failed` a
 | `item_index_publish_failed` (in the manifest `item_index`; `item_index_status: failed`) | The item index could not be built, written to the archive, or delivered to Drive. The previous index stays where it was not replaced (see [Item index](#item-index-schema-v1)). | Report the run reference. |
 | `feed_publish_failed` (in the manifest `feed`; `feed_status: failed`) | The feed could not be built, written to the archive, or delivered to Drive. The previous feed stays where it was not replaced (see [Dashboard feed](#dashboard-feed-schema-v1)). | Report the run reference. |
 | `analysis_read_failed`, `analysis_build_failed`, `analysis_publish_failed` (in `analysis_failure_class`; `status` stays `success`) | The nightly analysis set could not be read, built or published (see [Buying analysis files](#buying-analysis-files-292-s2)). The hourly files are published; the previous analysis set stays. | The next run retries. If it repeats, report the run reference. |
-| `consignment_read_failed`, `consignment_build_failed`, `consignment_record_failed`, `consignment_publish_failed` (in `analysis_consignment_failure_class`; `status` stays `success`) | The month files could not be read, built, matched to their record, or written. The buying files and the hourly files are published. | See [Consignment and stock issue month files](#consignment-and-stock-issue-month-files). |
+| `consignment_read_failed`, `consignment_build_failed`, `consignment_record_failed`, `consignment_status_failed`, `consignment_publish_failed` (in `analysis_consignment_failure_class`; `status` stays `success`) | The month files could not be read, built, matched to their record or the item status file, or written. The buying files and the hourly files are published. | See [Consignment and stock issue month files](#consignment-and-stock-issue-month-files). |
+| `po_read_failed`, `po_build_failed`, `po_publish_failed` (in `po_failure_class`; `status` stays `success`) | The hourly purchase order file could not be read, built or written (see [Hourly purchase order file](#hourly-purchase-order-file)). The hourly files are published; the previous order file stays. | The next run retries. If it repeats, report the run reference. For `po_read_failed`, run step 13a of the live check. |
 | `sync_read_failed` | SyncRegistration read failed (for example the wrong time column). | Check `source.sync_registration_time_column`. |
 | `source_error` | Connection or other read failure. | Check SQL Server and the driver. |
 | `write_failed` | The hourly CSV or manifest could not be written or re-read. | Check disk space and folder permissions. |
@@ -663,25 +709,27 @@ Each step **needs owner OK**; run them in this order after the pull request is m
   - Stop if: the check fails or the hash differs.
   - Rollback: restore the backup at once (before the next :00 run).
 - **C4 switch on and first build.**
-  - Before: the folder that holds `archive_root` is in a backup that runs at least daily, and one file from that folder has been restored from it to another place and matches the original by `sha256`. `consignment_reported` will sit in that folder, and losing it stops new months. If there is no such backup, set one up first; do not switch on.
+  - Before: the folder that holds `archive_root` is in a backup that runs at least daily, and one file from that folder has been restored from it to another place and matches the original by `sha256`. `consignment_reported` and `consignment_status.json` will sit in that folder, and losing them stops new months. If there is no such backup, set one up first; do not switch on.
   - Do: set `analysis.consignment.enabled: true`, run `--dry-run-config`, then one supervised manual run (no `--backfill`). The set is due again until it holds a published `consignment` block.
-  - Pass: every earlier status as before; `analysis_consignment_status: published`; `consignment_mtd.json.gz` in Drive, listed in the manifest with a matching `sha256`; `closed_months` empty; no `consignment_reported` folder yet; the whole run under 15 s.
+  - Pass: every earlier status as before; `analysis_consignment_status: published`; `consignment_mtd.json.gz` in Drive, listed in the manifest with a matching `sha256`; `closed_months` empty; `consignment_status.json` in the archive and not in Drive, and `item_status_from` in the month-to-date file is today; no `consignment_reported` folder yet; the whole run under 15 s.
+  - After: the earlier this step runs, the fewer items need the hand check in C6. From this day on the builds see each change by themselves.
   - Stop if: `analysis_consignment_status: failed`, a run over 15 s, or any other status changed.
   - Rollback: set `enabled: false`. The next nightly set has no consignment block; the stray `consignment_mtd.json.gz` is not listed and is not read.
 - **C5 reconcile** (read-only).
-  - Do: run step 12c again straight after C4. Compare the month to date with it, vendor rows and to-fix rows added together: `sold` = OS, IV, DO and CN units out minus units in; `issued` = SI units out minus units in.
+  - Do: run step 12c again straight after C4. Compare the month to date with it, vendor rows, to-fix rows and `own_stock` rows of that month added together, without `not_consignment` rows (12c knows only what is consignment now): `sold` = OS, IV, DO and CN units out minus units in; `issued` = SI units out minus units in.
   - Pass: both are equal. Then purchasing checks a few vendors by hand and gets the to-fix list.
   - Stop if: a total differs for a reason other than documents keyed in between.
   - Rollback: as C4.
 - **C6 first closed month** (the first run after midnight on 1 January 2027).
   - Do: read `last_run_status.json` from the 00:00 and 01:00 runs, and run steps 12c and 12d.
-  - Pass: `closed_months` is `["2026-12"]`; both December files are in Drive with the hashes in the manifest; `consignment_reported\2026-12.json` is in the archive and not in Drive, and is in the next backup; the totals match 12c and 12d for December; the 01:00 run is `not_due`.
+  - Pass: `closed_months` is `["2026-12"]`; both December files are in Drive with the hashes in the manifest; `consignment_reported\2026-12.json` is in the archive and not in Drive, and is in the next backup; the totals match 12c (added up as in C5) and 12d for December; the 01:00 run is `not_due`.
+  - By hand, once, before any vendor gets the December file: ask purchasing which items became or stopped being consignment between 1 December and the day in the file's `item_status_from`. The builds could not see those changes. For an item that became consignment, take the units sold before the change off the vendor's report. For an item that left, add the units sold before it. Later changes are already handled in the file.
   - Stop if: the status is `failed` (report the class) or a total differs. Tell purchasing not to use the file yet.
   - Rollback: see the two undo steps below.
 
 **Undo.**
 
-- **Switch it off:** set `analysis.consignment.enabled: false`. Closed files and records stay where they are and are not listed. Switching on again later closes the months missed in between. A code rollback (C1's) needs the `consignment` block taken out of the settings file first: older code refuses a block it does not know, and every hourly run would fail.
+- **Switch it off:** set `analysis.consignment.enabled: false`. Closed files and records stay where they are and are not listed. Switching on again later closes the months missed in between. Items that changed while it was off are treated as changed on the day it is switched on again: check them by hand, as in C6. A code rollback (C1's) needs the `consignment` block taken out of the settings file first: older code refuses a block it does not know, and every hourly run would fail.
 - **Redo a wrongly closed month** (only the newest closed month, and only before a vendor has been sent it; needs its own owner OK): switch off, **move** (do not delete) that month's `consignment_reported\<YYYY-MM>.json` and both month files out of the archive, and both month files out of Drive, into a dated folder outside both. Switch on and run once: the month is built again. Once a vendor has the report, leave the month closed: the correction comes by itself as late units next month.
 
 ## Retention
@@ -692,7 +740,7 @@ Each step **needs owner OK**; run them in this order after the pull request is m
   - only inside `archive_root\hourly\` and `archive_root\daily\`, and only names the exporter makes: `<YYYY-MM-DD>\ac2_stockbal_<timestamp>_<8 hex>\` with `stock_balance.csv` / `manifest.json` / `alert_record.json`, and `<YYYY-MM>\stock_close_<YYYY-MM-DD>.csv` / `.manifest.json`;
   - the age comes from the folder or file name, never from file times;
   - anything else (other names, other folders, symlinks or junctions, anything resolving outside the archive) is kept and counted as `kept_unexpected`; a folder is removed only when it is empty;
-  - the current run's folder, `daily\close_state.json.gz`, the latest pair, the feed, the analysis files (including `analysis_purchasing.json.gz`), the consignment and stock issue month files, `consignment_reported\`, `analysis_build_history.jsonl` (it caps itself), the lock and `delivery_root` are never touched.
+  - the current run's folder, `daily\close_state.json.gz`, the latest pair, the feed, the analysis files (including `analysis_purchasing.json.gz`), the consignment and stock issue month files, `consignment_reported\`, `consignment_status.json`, `analysis_build_history.jsonl` (it caps itself), the lock and `delivery_root` are never touched.
 - Before round 6 the job also wrote hourly folders into Drive; the owner removed those on 28 Oct 2026. The job does not clean Drive.
 
 ## Out of scope

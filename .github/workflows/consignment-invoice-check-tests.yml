@@ -8,6 +8,7 @@ on:
       # repo-root policy file that validator reads. Exact entries keep the trigger surface owned.
       - "n8n-workflows/consignment_invoice_check.workflow.json"
       - "tests/test_consignment_invoice_check_workflow.py"
+      - "tests/n8n_code_runtime.py"
       - "docs/consignment_invoice_check.md"
       - "n8n-workflows/ops_alert_email.workflow.json"
       - "n8n-workflows/README.md"

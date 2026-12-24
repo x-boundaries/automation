@@ -10,6 +10,7 @@ test_autocount_stock_balance_hourly.py.
 import gzip
 import json
 import re
+import shutil
 import sqlite3
 import sys
 import tempfile
@@ -111,13 +112,13 @@ class NightTestCase(unittest.TestCase):
         return cm.ClosedMonthStore(self.archive, self.drive, (config or cfg())["consignment"]["first_month"],
                                    publish=hourly.publish_verified_set, replace=hourly.replace_atomic, tag="testtag")
 
-    def night(self, today, config=None):
-        """The consignment part of the first run on `today` (data up to the day before)."""
+    def night(self, today, config=None, at="00:00"):
+        """The consignment part of the first good run on `today` (data up to the day before)."""
         config = config or cfg()
         last_day = date.fromordinal(today.toordinal() - 1)
         run = cm.ConsignmentRun(config, self.store(config), last_day, encode=hourly.gzip_json_bytes)
         run.read(self.book)
-        header = {"job": "fake_job", "run_id": "0" * 32, "as_of_local": today.isoformat() + "T00:00:00+08:00",
+        header = {"job": "fake_job", "run_id": "0" * 32, "as_of_local": "%sT%s:00+08:00" % (today.isoformat(), at),
                   "timezone": "Asia/Singapore", "built_from_close_day": last_day.isoformat()}
         result = run.finish(self.items, header, today.isoformat() + "T00:01:00+08:00")
         self.mtd = [json.loads(gzip.decompress(data)) for _name, data in result.entries]
@@ -149,6 +150,37 @@ class NightTestCase(unittest.TestCase):
         found = [r for r in self.rows(payload, name) if r["item"] == item]
         self.assertEqual(len(found), 1, (item, name, found))
         return found[0]
+
+    def full_figure(self, month, later, running=None):
+        """One month's units, added up as the data guide says. later: every month closed after it.
+
+        running: the running month's payload, when asked between two closes. It counts as the newest file.
+        """
+        on_pc = {r[0] for r in self.book.con.execute("SELECT ItemCode FROM dbo.PurchaseConsignmentDTL")}
+        own = self.file("consignment", month)
+        files = [self.file("consignment", m) for m in later] + ([running] if running else [])
+
+        def units(rows):
+            return [(r["item"], r["sold"] + r["issued"]) for r in rows]
+
+        def on_list(payload):
+            """{item: (units for the month, reason, vendor last told)} of one file's to-fix list."""
+            why = {r["item"]: (r["reason"], r.get("reported_vendor")) for r in self.rows(payload, "to_fix")}
+            rows = self.rows(own, "to_fix") if payload is own else [
+                r for r in self.rows(payload, "late") if r["month"] == month and not r["vendor"]]
+            return {item: (n,) + why[item] for item, n in units(rows)}
+
+        parts = units(self.rows(own))
+        parts += units(r for f in files for r in self.rows(f, "late") if r["month"] == month and r["vendor"])
+        parts += [(item, n) for item, (n, reason, told) in on_list((files or [own])[-1]).items()
+                  if reason != "not_consignment" or told]
+        still = on_pc | {code for code, m in self.items.items() if m["ItemGroup"] == "CSGN"}  # In AutoCount now.
+        counted = {item for item, _units in parts} | still
+        untold = {}
+        for payload in [own] + files:
+            for item, (n, reason, _told) in on_list(payload).items():
+                untold[item] = n + (untold.get(item, 0) if reason == "not_consignment" else 0)
+        return sum(n for _item, n in parts) + sum(n for item, n in untold.items() if item not in counted)
 
     def ok(self, result):
         self.assertEqual((result.block["status"], result.block["failure_class"]), ("published", None))
@@ -295,6 +327,12 @@ class MonthCountTests(NightTestCase):
         fix = self.one(self.file("consignment", "2026-12"), "FAKE-NOPC", "to_fix")
         self.assertEqual((fix["sold"], fix["qty"]), (-2, -2))
 
+    def test_an_item_with_only_a_stock_adjustment_is_not_on_the_to_fix_list(self):
+        self.book.move("FAKE-NOPC", "2026-12-09", "SA", -2)
+        self.ok(self.night(JAN_1))
+        payload = self.file("consignment", "2026-12")
+        self.assertEqual((payload["to_fix"], payload["counts"]["to_fix_items"], payload["items"]), ([], 0, []))
+
     def test_the_placeholder_item_is_left_out(self):
         self.items["Default Item"] = master("Default Item")
         self.book.pc("Vendor A", ["FAKE-1", "Default Item"])
@@ -386,6 +424,15 @@ class LateTests(NightTestCase):
         self.ok(self.night(date(2027, 3, 1)))
         self.assertEqual(self.file("consignment", "2027-02")["rows"], [], "a late unit is reported once")
 
+    def test_a_late_change_in_stock_issues_alone_is_told(self):
+        self.december()
+        self.book.issue("2026-12-30", "exchange", [("FAKE-1", 2)])
+        self.ok(self.night(FEB_1))
+        jan = self.file("consignment", "2027-01")
+        row = self.one(jan, "FAKE-1")
+        self.assertEqual((row["late_sold"], row["late_issued"], row["qty"]), (0, 2, 2))
+        self.assertEqual(self.one(jan, "FAKE-1", "late")["issued"], 2)
+
     def test_a_removed_sale_comes_back_as_minus(self):
         self.december()
         self.book.con.execute("UPDATE dbo.StockDTL SET Qty = -1 WHERE DocType = 'OS'")
@@ -425,6 +472,16 @@ class LateTests(NightTestCase):
         self.book.move("FAKE-NOPC", "2026-12-06", "OS", -1)
         self.ok(self.night(date(2027, 8, 1)))
         self.assertEqual(self.one(self.file("consignment", "2027-07"), "FAKE-NOPC", "to_fix")["late_sold"], 4)
+
+    def test_the_data_guides_way_to_one_months_full_figure(self):
+        self.book.pc("Vendor A", ["FAKE-1"])
+        for item, units in (("FAKE-1", 5), ("FAKE-NOPC", 3)):
+            self.book.move(item, "2026-12-05", "OS", -units)
+        self.ok(self.night(JAN_1))
+        self.book.move("FAKE-1", "2026-12-30", "IV", -2)
+        for month in (2, 3, 4):
+            self.ok(self.night(date(2027, month, 1)))
+        self.assertEqual(self.full_figure("2026-12", ["2027-01", "2027-02", "2027-03"]), 10)
 
     def told(self):
         """Units of FAKE-1 told to vendors, all closed months together."""
@@ -484,6 +541,7 @@ class LateTests(NightTestCase):
         self.december()
         self.items["FAKE-1"] = master("FAKE-1", group="XB")
         self.book.con.execute("DELETE FROM dbo.PurchaseConsignmentDTL")
+        self.ok(self.night(date(2027, 1, 3)))
         self.book.move("FAKE-1", "2027-01-05", "OS", -8)
         self.book.move("FAKE-1", "2026-12-28", "IV", -1)
         self.ok(self.night(FEB_1))
@@ -517,11 +575,25 @@ class LateTests(NightTestCase):
         self.assertEqual(self.one(self.file("consignment", "2027-01"), "FAKE-1", "to_fix")["reason"], "two_vendors")
         self.items["FAKE-1"] = master("FAKE-1", group="XB")
         self.book.con.execute("DELETE FROM dbo.PurchaseConsignmentDTL")
+        self.ok(self.night(date(2027, 2, 3)))
         self.book.move("FAKE-1", "2027-02-05", "OS", -8)
         for month in (3, 4):
             self.ok(self.night(date(2027, month, 1)))
             fix = self.one(self.file("consignment", "2027-%02d" % (month - 1)), "FAKE-1", "to_fix")
             self.assertEqual((fix["reason"], fix["sold"], fix["late_sold"]), ("not_consignment", 0, 4))
+
+    def test_a_told_month_that_went_to_zero_and_came_back_still_counts(self):
+        # The item has left consignment: only what a vendor was told keeps its December in the count.
+        self.december()
+        self.items["FAKE-1"] = master("FAKE-1", group="XB")
+        self.book.con.execute("DELETE FROM dbo.PurchaseConsignmentDTL")
+        self.book.con.execute("UPDATE dbo.StockDTL SET Qty = 0")
+        self.ok(self.night(FEB_1))
+        self.assertEqual(self.one(self.file("consignment", "2027-01"), "FAKE-1", "to_fix")["late_sold"], -3)
+        self.book.con.execute("UPDATE dbo.StockDTL SET Qty = -3")
+        self.ok(self.night(date(2027, 3, 1)))
+        feb = self.file("consignment", "2027-02")
+        self.assertEqual((feb["to_fix"], feb["late"]), ([], []), "all 3 units are back, as told")
 
     def test_an_item_told_as_net_nothing_counts_as_never_told(self):
         self.book.pc("Vendor A", ["FAKE-1"])
@@ -561,6 +633,543 @@ class LateTests(NightTestCase):
         self.assertEqual(self.one(jan, "FAKE-1", "vendor_changed")["reported_vendor"], "Vendor A")
 
 
+class StatusChangeTests(NightTestCase):
+    """An item that becomes consignment, or stops being it. The nights in between are what tell the days apart."""
+
+    def become(self, item="FAKE-XB", vendor="Vendor A"):
+        self.items[item] = master(item)
+        return self.book.pc(vendor, [item])
+
+    def leave(self, item="FAKE-1"):
+        self.items[item] = master(item, group="XB")
+        self.book.con.execute("DELETE FROM dbo.PurchaseConsignmentDTL WHERE ItemCode = ?", (item,))
+
+    def own_stock(self, payload):
+        return [(r["item"], r["vendor"], r["month"], r["sold"], r["issued"]) for r in self.rows(payload, "own_stock")]
+
+    def test_own_stock_sold_earlier_in_the_month_is_not_told_to_the_vendor(self):
+        self.book.move("FAKE-XB", "2026-12-05", "OS", -5)
+        self.book.issue("2026-12-06", "exchange", [("FAKE-XB", 2)])
+        self.ok(self.night(date(2026, 12, 14)))
+        self.become()
+        self.ok(self.night(date(2026, 12, 15)))
+        self.book.move("FAKE-XB", "2026-12-15", "OS", -1)
+        self.ok(self.night(JAN_1))
+        dec = self.file("consignment", "2026-12")
+        row = self.one(dec, "FAKE-XB")
+        self.assertEqual((row["vendor"], row["sold"], row["issued"], row["qty"]), ("Vendor A", 1, 0, 1))
+        self.assertEqual(self.own_stock(dec), [("FAKE-XB", "Vendor A", "2026-12", 5, 2)])
+        self.assertEqual((dec["counts"]["own_stock_units"], dec["item_status_from"]), (7, "2026-12-14"))
+        self.ok(self.night(FEB_1))
+        jan = self.file("consignment", "2027-01")
+        self.assertEqual((jan["rows"], jan["to_fix"], jan["late"], jan["own_stock"]), ([], [], [], []), "listed once")
+
+    def test_own_stock_of_closed_months_is_not_sent_as_late_units(self):
+        for month in (12, 1):
+            self.book.move("FAKE-XB", "%d-%02d-05" % (2026 if month == 12 else 2027, month), "OS", -month)
+        self.ok(self.night(JAN_1))
+        self.ok(self.night(FEB_1))
+        self.become()
+        self.ok(self.night(date(2027, 2, 10)))
+        self.book.move("FAKE-XB", "2027-02-11", "OS", -4)
+        self.ok(self.night(date(2027, 3, 1)))
+        feb = self.file("consignment", "2027-02")
+        row = self.one(feb, "FAKE-XB")
+        self.assertEqual((row["sold"], row["late_sold"], row["qty"]), (4, 0, 4))
+        self.assertEqual(self.own_stock(feb), [("FAKE-XB", "Vendor A", "2026-12", 12, 0),
+                                               ("FAKE-XB", "Vendor A", "2027-01", 1, 0)])
+        self.book.move("FAKE-XB", "2026-12-20", "IV", -3)
+        self.ok(self.night(date(2027, 4, 1)))
+        mar = self.file("consignment", "2027-03")
+        self.assertEqual((mar["rows"], self.own_stock(mar)), ([], [("FAKE-XB", "Vendor A", "2026-12", 3, 0)]),
+                         "a late own-stock sale is shown, not sent")
+
+    def test_an_item_new_in_autocount_was_never_own_stock(self):
+        # Its first sale can be dated before the day the item code was made.
+        self.ok(self.night(date(2026, 12, 10)))
+        self.items["FAKE-NEW"] = master("FAKE-NEW")
+        self.book.pc("Vendor A", ["FAKE-NEW"])
+        self.book.move("FAKE-NEW", "2026-12-08", "IV", -2)
+        self.ok(self.night(JAN_1))
+        dec = self.file("consignment", "2026-12")
+        self.assertEqual((self.one(dec, "FAKE-NEW")["sold"], dec["own_stock"]), (2, []))
+
+    def test_fixing_the_group_or_vendor_of_a_consignment_item_keeps_its_earlier_units(self):
+        self.book.pc("Vendor A", ["FAKE-XBPC"])
+        for item in ("FAKE-XBPC", "FAKE-NOPC"):
+            self.book.move(item, "2026-12-05", "OS", -3)
+        self.ok(self.night(date(2026, 12, 10)))
+        self.items["FAKE-XBPC"] = master("FAKE-XBPC")
+        self.book.pc("Vendor B", ["FAKE-NOPC"])
+        self.ok(self.night(JAN_1))
+        dec = self.file("consignment", "2026-12")
+        self.assertEqual([(r["item"], r["qty"]) for r in self.rows(dec)], [("FAKE-XBPC", 3), ("FAKE-NOPC", 3)])
+        self.assertEqual(dec["own_stock"], [])
+
+    def test_units_of_the_month_an_item_leaves_consignment_are_in_its_file(self):
+        self.book.pc("Vendor A", ["FAKE-1"])
+        self.book.move("FAKE-1", "2026-12-05", "OS", -4)
+        self.ok(self.night(date(2026, 12, 10)))
+        self.leave()
+        self.ok(self.night(date(2026, 12, 15)))
+        self.book.move("FAKE-1", "2026-12-20", "OS", -9)
+        self.ok(self.night(JAN_1))
+        fix = self.one(self.file("consignment", "2026-12"), "FAKE-1", "to_fix")
+        self.assertEqual((fix["reason"], fix["sold"], fix["qty"]), ("not_consignment", 4, 4))
+        self.ok(self.night(FEB_1))
+        self.assertEqual(self.file("consignment", "2027-01")["to_fix"], [], "listed once: no vendor was told")
+
+    def test_units_of_the_leaving_month_stay_listed_when_a_vendor_was_told_before(self):
+        self.book.pc("Vendor A", ["FAKE-1"])
+        self.book.move("FAKE-1", "2026-12-05", "OS", -3, key=9001)
+        self.ok(self.night(JAN_1))
+        self.book.move("FAKE-1", "2027-01-05", "OS", -4)
+        self.leave()
+        self.ok(self.night(date(2027, 1, 10)))
+        self.book.move("FAKE-1", "2027-01-20", "OS", -8)
+        self.ok(self.night(FEB_1))
+        fix = self.one(self.file("consignment", "2027-01"), "FAKE-1", "to_fix")
+        self.assertEqual((fix["reason"], fix["sold"], fix["late_sold"]), ("not_consignment", 4, 0))
+        # The December sale is re-dated to a January day the item was still consignment: a minus and a plus.
+        self.book.con.execute("UPDATE dbo.StockDTL SET DocDate = '2027-01-06 00:00:00' WHERE DocKey = 9001")
+        self.ok(self.night(date(2027, 3, 1)))
+        feb = self.file("consignment", "2027-02")
+        self.assertEqual([(r["month"], r["sold"]) for r in self.rows(feb, "late")], [("2026-12", -3), ("2027-01", 7)])
+
+    def test_the_data_guides_way_to_a_full_figure_counts_items_that_left_once(self):
+        # FAKE-2 leaves with no vendor ever told: only December's file has its units. FAKE-3 leaves after a
+        # vendor was told about it: every later file repeats its January units.
+        self.items["FAKE-3"] = master("FAKE-3")
+        self.book.pc("Vendor A", ["FAKE-1", "FAKE-2", "FAKE-3"])
+        for item, units in (("FAKE-1", 2), ("FAKE-2", 4), ("FAKE-3", 1)):
+            self.book.move(item, "2026-12-05", "OS", -units)
+        self.ok(self.night(date(2026, 12, 10)))
+        self.leave("FAKE-2")
+        self.ok(self.night(JAN_1))
+        self.book.move("FAKE-3", "2027-01-05", "OS", -6)
+        self.ok(self.night(date(2027, 1, 10)))
+        self.leave("FAKE-3")
+        for month in (2, 3, 4):
+            self.ok(self.night(date(2027, month, 1)))
+        self.assertEqual(self.full_figure("2026-12", ["2027-01", "2027-02", "2027-03"]), 7)
+        self.assertEqual(self.full_figure("2027-01", ["2027-02", "2027-03"]), 6)
+
+    def test_an_item_that_leaves_and_comes_back_keeps_its_told_units(self):
+        self.book.pc("Vendor A", ["FAKE-1"])
+        self.book.move("FAKE-1", "2026-12-05", "OS", -3)
+        self.ok(self.night(JAN_1))
+        self.leave()
+        self.ok(self.night(date(2027, 1, 10)))
+        self.book.move("FAKE-1", "2027-01-12", "OS", -2)
+        self.become("FAKE-1")
+        self.ok(self.night(date(2027, 1, 15)))
+        self.book.move("FAKE-1", "2027-01-16", "OS", -1)
+        self.ok(self.night(FEB_1))
+        jan = self.file("consignment", "2027-01")
+        row = self.one(jan, "FAKE-1")
+        self.assertEqual((row["sold"], row["late_sold"]), (1, 0))
+        self.assertEqual(self.own_stock(jan), [("FAKE-1", "Vendor A", "2027-01", 2, 0)])
+
+    def test_listed_own_stock_is_not_taken_back_or_listed_again_when_the_item_leaves_and_returns(self):
+        self.book.move("FAKE-XB", "2026-12-05", "OS", -5)
+        self.ok(self.night(date(2026, 12, 14)))
+        self.become()
+        self.ok(self.night(JAN_1))
+        self.assertEqual(self.own_stock(self.file("consignment", "2026-12")), [("FAKE-XB", "Vendor A", "2026-12", 5, 0)])
+        self.leave("FAKE-XB")
+        self.ok(self.night(FEB_1))
+        self.become()
+        self.ok(self.night(date(2027, 3, 1)))
+        for month in ("2027-01", "2027-02"):
+            self.assertEqual(self.file("consignment", month)["own_stock"], [], month)
+
+    def test_a_change_undone_the_same_day_leaves_no_trace(self):
+        self.book.pc("Vendor A", ["FAKE-1"])
+        self.book.move("FAKE-1", "2026-12-05", "OS", -3)
+        self.ok(self.night(date(2026, 12, 9)))
+        before = (self.archive / cm.STATUS_NAME).read_bytes()
+        self.leave()
+        self.ok(self.night(date(2026, 12, 10)))
+        self.become("FAKE-1")
+        self.ok(self.night(date(2026, 12, 10)))
+        self.assertEqual((self.archive / cm.STATUS_NAME).read_bytes(), before)
+
+    def test_a_change_first_seen_by_a_daytime_run_counts_from_the_next_day(self):
+        # The night failed and the run at 15:00 is the first to see the change: that morning's sales were own stock.
+        for at, told, own in (("15:00", 1, 6), ("06:00", 1, 6), ("05:59", 7, 0), ("00:05", 7, 0)):
+            with self.subTest(at=at):
+                self.setUp()
+                self.ok(self.night(date(2026, 12, 14)))
+                self.book.move("FAKE-XB", "2026-12-15", "OS", -6)
+                self.become()
+                self.ok(self.night(date(2026, 12, 15), at=at))
+                self.book.move("FAKE-XB", "2026-12-16", "OS", -1)
+                self.ok(self.night(JAN_1))
+                dec = self.file("consignment", "2026-12")
+                self.assertEqual((self.one(dec, "FAKE-XB")["sold"], dec["counts"]["own_stock_units"]), (told, own))
+                self.assertEqual(dec["item_status_from"], "2026-12-14")
+
+    def test_an_item_a_daytime_run_first_sees_as_left_keeps_that_mornings_units_listed(self):
+        self.book.pc("Vendor A", ["FAKE-1"])
+        self.ok(self.night(date(2026, 12, 14)))
+        self.book.move("FAKE-1", "2026-12-15", "OS", -4)
+        self.leave()
+        self.ok(self.night(date(2026, 12, 15), at="15:00"))
+        self.book.move("FAKE-1", "2026-12-16", "OS", -9)
+        self.ok(self.night(JAN_1))
+        self.assertEqual(self.one(self.file("consignment", "2026-12"), "FAKE-1", "to_fix")["sold"], 4)
+
+    def test_a_change_undone_before_it_counts_leaves_no_trace(self):
+        self.ok(self.night(date(2026, 12, 9)))
+        before = (self.archive / cm.STATUS_NAME).read_bytes()
+        self.become()
+        self.ok(self.night(date(2026, 12, 10), at="15:00"))
+        self.assertNotEqual((self.archive / cm.STATUS_NAME).read_bytes(), before)
+        self.leave("FAKE-XB")
+        self.ok(self.night(date(2026, 12, 11)))
+        self.assertEqual((self.archive / cm.STATUS_NAME).read_bytes(), before)
+
+    def late_then_left(self):
+        """FAKE-1 sells 5 on consignment in December, keyed on 5 January. It leaves on 10 January, no vendor told."""
+        self.book.pc("Vendor A", ["FAKE-1"])
+        self.ok(self.night(JAN_1))
+        self.book.move("FAKE-1", "2026-12-28", "OS", -5)
+        self.leave()
+        self.ok(self.night(date(2027, 1, 11)))
+
+    def test_units_keyed_late_for_an_item_that_left_are_listed_once(self):
+        self.late_then_left()
+        self.book.move("FAKE-1", "2027-01-20", "OS", -9)
+        self.ok(self.night(FEB_1))
+        jan = self.file("consignment", "2027-01")
+        fix = self.one(jan, "FAKE-1", "to_fix")
+        self.assertEqual((fix["reason"], fix["sold"], fix["late_sold"], fix["qty"], fix["reported_vendor"]),
+                         ("not_consignment", 0, 5, 5, None))
+        self.assertEqual(self.one(jan, "FAKE-1", "late"),
+                         {"item": "FAKE-1", "vendor": None, "month": "2026-12", "sold": 5, "issued": 0})
+        self.ok(self.night(date(2027, 3, 1)))
+        feb = self.file("consignment", "2027-02")
+        self.assertEqual((feb["to_fix"], feb["late"]), ([], []), "listed once: no vendor was told")
+        # Keyed even later, long after it left: only the new units.
+        self.book.issue("2026-12-29", "exchange", [("FAKE-1", 2)])
+        self.ok(self.night(date(2027, 4, 1)))
+        fix = self.one(self.file("consignment", "2027-03"), "FAKE-1", "to_fix")
+        self.assertEqual((fix["late_sold"], fix["late_issued"]), (0, 2))
+        self.ok(self.night(date(2027, 5, 1)))
+        self.assertEqual(self.file("consignment", "2027-04")["to_fix"], [])
+
+    def test_an_item_that_left_before_the_close_with_no_units_lists_late_ones(self):
+        # The closed month's record has nothing about it: that must read as "nothing listed yet".
+        self.book.pc("Vendor A", ["FAKE-1"])
+        self.ok(self.night(date(2026, 12, 10)))
+        self.leave()
+        self.ok(self.night(JAN_1))
+        self.book.move("FAKE-1", "2026-12-08", "OS", -5)
+        self.ok(self.night(FEB_1))
+        self.assertEqual(self.one(self.file("consignment", "2027-01"), "FAKE-1", "to_fix")["late_sold"], 5)
+
+    def test_a_listed_sale_that_became_a_stock_issue_is_not_listed_again(self):
+        self.book.pc("Vendor A", ["FAKE-1"])
+        self.book.move("FAKE-1", "2026-12-05", "OS", -5, key=9001)
+        self.ok(self.night(date(2026, 12, 10)))
+        self.leave()
+        self.ok(self.night(JAN_1))
+        self.book.con.execute("UPDATE dbo.StockDTL SET Qty = -3 WHERE DocKey = 9001")
+        self.book.issue("2026-12-05", "exchange", [("FAKE-1", 2)])
+        self.ok(self.night(FEB_1))
+        jan = self.file("consignment", "2027-01")
+        self.assertEqual((jan["to_fix"], jan["late"]), ([], []))
+
+    def test_only_units_never_listed_come_up_when_an_item_on_the_to_fix_list_leaves(self):
+        self.book.move("FAKE-NOPC", "2026-12-05", "OS", -3, key=9001)
+        self.ok(self.night(JAN_1))
+        self.leave("FAKE-NOPC")
+        self.book.move("FAKE-NOPC", "2026-12-28", "OS", -2)
+        self.ok(self.night(FEB_1))
+        self.assertEqual(self.one(self.file("consignment", "2027-01"), "FAKE-NOPC", "to_fix")["late_sold"], 2)
+        # A sale taken out and keyed again later is not news: December's list already had it.
+        self.book.con.execute("UPDATE dbo.StockDTL SET Qty = 0 WHERE DocKey = 9001")
+        self.ok(self.night(date(2027, 3, 1)))
+        self.book.con.execute("UPDATE dbo.StockDTL SET Qty = -3 WHERE DocKey = 9001")
+        self.ok(self.night(date(2027, 4, 1)))
+        for month in ("2027-02", "2027-03"):
+            self.assertEqual(self.file("consignment", month)["to_fix"], [], month)
+
+    def test_a_listed_return_removed_after_the_item_left_comes_up_as_units(self):
+        self.book.pc("Vendor A", ["FAKE-1"])
+        self.ok(self.night(date(2026, 12, 9)))
+        self.book.move("FAKE-1", "2026-12-05", "CN", 5)
+        self.leave()
+        self.ok(self.night(JAN_1))
+        self.assertEqual(self.one(self.file("consignment", "2026-12"), "FAKE-1", "to_fix")["qty"], -5)
+        self.book.con.execute("DELETE FROM dbo.StockDTL")
+        self.ok(self.night(FEB_1))
+        self.assertEqual(self.one(self.file("consignment", "2027-01"), "FAKE-1", "to_fix")["late_sold"], 5)
+
+    def test_a_month_closed_by_the_code_before_lists_nothing_twice(self):
+        # That code kept no units of an item that had left before the close in its record.
+        self.book.pc("Vendor A", ["FAKE-1", "FAKE-2"])
+        self.book.move("FAKE-1", "2026-12-05", "OS", -4)
+        self.ok(self.night(date(2026, 12, 10)))
+        self.leave("FAKE-1")
+        self.ok(self.night(JAN_1))
+        self.assertEqual(self.one(self.file("consignment", "2026-12"), "FAKE-1", "to_fix")["qty"], 4)
+        path = self.archive / cm.RECORD_DIR / "2026-12.json"
+        record = json.loads(path.read_text(encoding="utf-8"))
+        record.pop("left_items_counted", None)
+        record["counted"]["2026-12"].pop("FAKE-1", None)
+        path.write_text(json.dumps(record), encoding="utf-8")
+        self.book.move("FAKE-2", "2026-12-28", "OS", -5)
+        self.leave("FAKE-2")
+        self.ok(self.night(FEB_1))
+        jan = self.file("consignment", "2027-01")
+        self.assertEqual([(r["item"], r["late_sold"]) for r in self.rows(jan, "to_fix")], [("FAKE-2", 5)],
+                         "FAKE-1 is in December's file already; FAKE-2 was never listed")
+        self.ok(self.night(date(2027, 3, 1)))
+        self.assertEqual(self.file("consignment", "2027-02")["to_fix"], [])
+
+    def test_an_item_that_left_names_the_vendor_last_told(self):
+        self.book.pc("Vendor A", ["FAKE-1"])
+        self.book.move("FAKE-1", "2026-12-05", "OS", -3)
+        self.book.move("FAKE-NOPC", "2026-12-05", "OS", -1)
+        self.ok(self.night(JAN_1))
+        self.assertIsNone(self.one(self.file("consignment", "2026-12"), "FAKE-NOPC", "to_fix")["reported_vendor"])
+        self.book.con.execute("DELETE FROM dbo.PurchaseConsignmentDTL")
+        self.book.pc("Vendor B", ["FAKE-1"])
+        self.book.move("FAKE-1", "2027-01-05", "OS", -1)
+        self.ok(self.night(FEB_1))
+        self.leave()
+        self.book.move("FAKE-1", "2026-12-30", "CN", 3)
+        self.ok(self.night(date(2027, 3, 1)))
+        feb = self.file("consignment", "2027-02")
+        fix = self.one(feb, "FAKE-1", "to_fix")
+        self.assertEqual((fix["reason"], fix["late_sold"], fix["reported_vendor"]), ("not_consignment", -3, "Vendor B"))
+
+    def test_the_vendor_is_named_when_what_it_was_told_cancels_out(self):
+        # +4 for December and -4 for January in one file: no row for the item, but the vendor was told of both.
+        self.book.pc("Vendor A", ["FAKE-1"])
+        self.ok(self.night(JAN_1))
+        self.ok(self.night(FEB_1))
+        self.book.move("FAKE-1", "2026-12-30", "OS", -4)
+        self.book.move("FAKE-1", "2027-01-30", "CN", 4)
+        self.ok(self.night(date(2027, 3, 1)))
+        self.assertEqual(self.file("consignment", "2027-02")["rows"], [])
+        self.leave()
+        self.book.move("FAKE-1", "2026-12-31", "CN", 1)
+        self.ok(self.night(date(2027, 4, 1)))
+        fix = self.one(self.file("consignment", "2027-03"), "FAKE-1", "to_fix")
+        self.assertEqual((fix["late_sold"], fix["reported_vendor"]), (-1, "Vendor A"))
+
+    def test_the_vendor_is_named_when_all_it_was_told_was_cancelled_before_the_item_left(self):
+        # Told 5 for December, then -5 in January: nothing is left of it in the count, but the vendor was told.
+        self.book.pc("Vendor A", ["FAKE-1"])
+        self.book.move("FAKE-1", "2026-12-05", "OS", -5, key=9001)
+        self.ok(self.night(JAN_1))
+        self.book.con.execute("DELETE FROM dbo.StockDTL WHERE DocKey = 9001")
+        self.ok(self.night(FEB_1))
+        self.assertEqual(self.one(self.file("consignment", "2027-01"), "FAKE-1")["late_sold"], -5)
+        self.leave()
+        self.book.move("FAKE-1", "2026-12-28", "OS", -3)
+        later = ["2027-01"]
+        for month in (3, 4):  # Like every item a vendor was told about, it stays on the list.
+            self.ok(self.night(date(2027, month, 1)))
+            later.append("2027-%02d" % (month - 1))
+            fix = self.one(self.file("consignment", later[-1]), "FAKE-1", "to_fix")
+            self.assertEqual((fix["reason"], fix["late_sold"], fix["reported_vendor"]), ("not_consignment", 3, "Vendor A"))
+            self.assertEqual(self.full_figure("2026-12", later), 3)
+
+    def test_a_vendor_told_about_no_units_is_not_named(self):
+        # Only a stock adjustment in December: a row with 0 units, so nothing was told.
+        self.book.pc("Vendor A", ["FAKE-1"])
+        self.book.move("FAKE-1", "2026-12-05", "SA", -2)
+        self.ok(self.night(JAN_1))
+        self.book.move("FAKE-1", "2027-01-05", "OS", -1)
+        self.leave()
+        self.ok(self.night(date(2027, 1, 10)))
+        self.ok(self.night(FEB_1))
+        self.assertIsNone(self.one(self.file("consignment", "2027-01"), "FAKE-1", "to_fix")["reported_vendor"])
+
+    def test_the_data_guides_way_counts_an_item_that_was_on_the_list_and_left_later(self):
+        # FAKE-NOPC: 4 units on December's list for another reason, 1 more keyed while it is still there, 2 more
+        # keyed after it left in February. No vendor was ever told, so the newest file does not hold them.
+        self.book.pc("Vendor A", ["FAKE-1"])
+        self.book.move("FAKE-1", "2026-12-05", "OS", -2)
+        self.book.move("FAKE-NOPC", "2026-12-05", "OS", -4)
+        self.ok(self.night(JAN_1))
+        self.assertEqual(self.full_figure("2026-12", []), 6)
+        self.book.move("FAKE-NOPC", "2026-12-30", "OS", -1)
+        self.ok(self.night(FEB_1))
+        self.assertEqual(self.full_figure("2026-12", ["2027-01"]), 7)
+        self.leave("FAKE-NOPC")
+        self.book.move("FAKE-NOPC", "2026-12-31", "OS", -2)
+        for month, later in ((3, ["2027-01", "2027-02"]), (4, ["2027-01", "2027-02", "2027-03"])):
+            self.ok(self.night(date(2027, month, 1)))
+            self.assertEqual(self.full_figure("2026-12", later), 9)
+
+    def test_the_data_guides_way_leaves_out_an_item_still_on_consignment_with_no_units_left(self):
+        self.book.move("FAKE-NOPC", "2026-12-05", "OS", -3, key=9001)
+        self.ok(self.night(JAN_1))
+        self.assertEqual(self.full_figure("2026-12", []), 3)
+        self.book.con.execute("DELETE FROM dbo.StockDTL WHERE DocKey = 9001")
+        self.ok(self.night(FEB_1))
+        self.assertEqual(self.full_figure("2026-12", ["2027-01"]), 0)
+
+    def test_the_data_guides_way_counts_an_item_that_left_came_back_and_left_again_once(self):
+        # December lists it as left, January as having no vendor, then it leaves again: the same 4 units.
+        self.book.move("FAKE-NOPC", "2026-12-05", "OS", -4)
+        self.ok(self.night(date(2026, 12, 10)))
+        self.leave("FAKE-NOPC")
+        self.ok(self.night(JAN_1))
+        self.items["FAKE-NOPC"] = master("FAKE-NOPC")
+        self.ok(self.night(FEB_1))
+        self.assertEqual([self.one(self.file("consignment", m), "FAKE-NOPC", "to_fix")["reason"]
+                          for m in ("2026-12", "2027-01")], ["not_consignment", "no_vendor"])
+        self.assertEqual(self.full_figure("2026-12", ["2027-01"]), 4)
+        self.leave("FAKE-NOPC")
+        self.ok(self.night(date(2027, 3, 1)))
+        self.assertEqual(self.full_figure("2026-12", ["2027-01", "2027-02"]), 4)
+
+    def test_the_data_guides_way_between_two_closes_counts_an_item_put_back(self):
+        # It left by mistake with 4 units on December's list, and is put back in January: with no vendor, or with one.
+        for item in ("FAKE-NOPC", "FAKE-2"):
+            self.book.move(item, "2026-12-05", "OS", -4)
+        self.ok(self.night(date(2026, 12, 10)))
+        for item in ("FAKE-NOPC", "FAKE-2"):
+            self.leave(item)
+        self.ok(self.night(JAN_1))
+        self.assertEqual(self.full_figure("2026-12", [], self.mtd[0]), 8, "still off")
+        self.items["FAKE-NOPC"] = master("FAKE-NOPC")
+        self.become("FAKE-2")
+        self.ok(self.night(date(2027, 1, 11)))
+        self.assertEqual(self.full_figure("2026-12", [], self.mtd[0]), 8, "put back, January not closed yet")
+        self.ok(self.night(FEB_1))
+        self.assertEqual(self.full_figure("2026-12", ["2027-01"]), 8)
+        self.assertEqual(self.full_figure("2026-12", ["2027-01"], self.mtd[0]), 8)
+
+    def test_a_late_return_is_not_taken_off_twice_when_an_item_left_with_no_vendor_told(self):
+        # What the runbook says: settle AutoCount's figure for the month less what was already settled.
+        self.book.move("FAKE-NOPC", "2026-12-05", "OS", -5)
+        self.ok(self.night(date(2026, 12, 10)))
+        self.leave("FAKE-NOPC")
+        self.ok(self.night(JAN_1))
+        settled = self.one(self.file("consignment", "2026-12"), "FAKE-NOPC", "to_fix")["qty"]
+        self.book.move("FAKE-NOPC", "2026-12-06", "CN", 2)
+        self.book.move("FAKE-NOPC", "2026-12-07", "OS", -5)
+        self.ok(self.night(FEB_1))
+        in_autocount = -self.book.con.execute("SELECT SUM(Qty) FROM dbo.StockDTL WHERE ItemCode = 'FAKE-NOPC'").fetchone()[0]
+        self.assertEqual((settled, in_autocount), (5, 8))
+        self.assertEqual(self.one(self.file("consignment", "2027-01"), "FAKE-NOPC", "to_fix")["late_sold"],
+                         in_autocount - settled, "the return is in it already")
+
+    def test_a_listed_own_stock_sale_removed_later_shows_as_a_minus(self):
+        self.book.move("FAKE-XB", "2026-12-05", "OS", -5, key=9001)
+        self.book.move("FAKE-XB", "2026-12-06", "OS", -1)
+        self.ok(self.night(date(2026, 12, 14)))
+        self.become()
+        self.ok(self.night(JAN_1))
+        self.assertEqual(self.own_stock(self.file("consignment", "2026-12")), [("FAKE-XB", "Vendor A", "2026-12", 6, 0)])
+        self.book.con.execute("DELETE FROM dbo.StockDTL")
+        self.ok(self.night(FEB_1))
+        jan = self.file("consignment", "2027-01")
+        self.assertEqual((self.own_stock(jan), jan["counts"]["own_stock_units"], jan["rows"]),
+                         ([("FAKE-XB", "Vendor A", "2026-12", -6, 0)], -6, []))
+
+    def test_a_group_added_after_a_close_sends_no_earlier_units(self):
+        # What the runbook says about changing `groups`.
+        self.book.pc("Vendor A", ["FAKE-1"])
+        self.book.move("FAKE-XB", "2026-12-05", "OS", -5)
+        self.ok(self.night(JAN_1))
+        self.book.move("FAKE-XB", "2027-01-20", "OS", -1)
+        both = cfg(groups=["CSGN", "XB"])
+        self.ok(self.night(date(2027, 1, 15), both))
+        self.ok(self.night(FEB_1, both))
+        jan = self.file("consignment", "2027-01")
+        fix = self.one(jan, "FAKE-XB", "to_fix")
+        self.assertEqual((fix["reason"], fix["sold"], fix["late_sold"]), ("no_vendor", 1, 0))
+        self.assertEqual(self.own_stock(jan), [("FAKE-XB", None, "2026-12", 5, 0)])
+
+    def test_a_group_change_keeps_an_item_on_a_purchase_consignment_as_consignment(self):
+        # What the runbook says about changing `groups`: only items on no Purchase Consignment change status.
+        self.book.pc("Vendor A", ["FAKE-XBPC"])
+        both = cfg(groups=["CSGN", "XB"])
+        self.book.move("FAKE-XBPC", "2026-12-05", "OS", -3)
+        self.ok(self.night(date(2026, 12, 10), both))
+        self.ok(self.night(JAN_1))
+        dec = self.file("consignment", "2026-12")
+        fix = self.one(dec, "FAKE-XBPC", "to_fix")
+        self.assertEqual((fix["reason"], fix["sold"], dec["own_stock"]), ("other_group", 3, []), "group removed")
+        self.ok(self.night(FEB_1, both))
+        jan = self.file("consignment", "2027-01")
+        row = self.one(jan, "FAKE-XBPC")
+        self.assertEqual((row["vendor"], row["late_sold"], jan["own_stock"]), ("Vendor A", 3, []), "group added")
+
+    def test_own_stock_renamed_and_made_consignment_goes_out_unless_a_build_ran_in_between(self):
+        # What the runbook warns about: the builds see a new code, and nobody noted it as own stock.
+        for old, new, build_between, sold in (("FAKE-XB", "FAKE-N1", False, 5), ("FAKE-XBPC", "FAKE-N2", True, 0)):
+            self.book.move(old, "2026-12-05", "OS", -5)
+            self.ok(self.night(date(2026, 12, 10)))
+            self.book.con.execute("UPDATE dbo.StockDTL SET ItemCode = ? WHERE ItemCode = ?", (new, old))
+            self.items[new] = dict(self.items.pop(old), ItemCode=new)
+            if build_between:
+                self.ok(self.night(date(2026, 12, 11)))
+            self.become(new)
+            self.ok(self.night(date(2026, 12, 12)))
+            told = [r["sold"] for r in self.rows(self.mtd[0]) if r["item"] == new]
+            self.assertEqual(sum(told), sold, new)
+
+    def test_tracking_that_starts_after_a_close_keeps_what_a_vendor_was_told(self):
+        # A month closed by the code before the status file existed: no file, and a record that names none.
+        self.book.pc("Vendor A", ["FAKE-1"])
+        self.book.move("FAKE-1", "2026-12-05", "OS", -3)
+        self.ok(self.night(JAN_1))
+        (self.archive / cm.STATUS_NAME).unlink()
+        path = self.archive / cm.RECORD_DIR / "2026-12.json"
+        record = json.loads(path.read_text(encoding="utf-8"))
+        del record["item_status_from"], record["own_stock"]
+        path.write_text(json.dumps(record), encoding="utf-8")
+        self.leave()
+        self.ok(self.night(FEB_1))
+        jan = self.file("consignment", "2027-01")
+        self.assertEqual((jan["to_fix"], jan["late"]), ([], []), "the 3 told units are not taken back")
+
+    def test_a_lost_or_damaged_status_file_stops_the_build(self):
+        self.ok(self.night(JAN_1))
+        path = self.archive / cm.STATUS_NAME
+        kept = path.read_bytes()
+        for damage in (path.unlink, lambda: path.write_text("{", encoding="utf-8"),
+                       lambda: path.write_text(json.dumps({"schema": "other"}), encoding="utf-8")):
+            damage()
+            result = self.night(FEB_1)
+            self.assertEqual(result.block["failure_class"], cm.FAILURE_STATUS)
+            self.assertEqual((result.entries, result.files), ([], []))
+            self.assertFalse(self.path("consignment", "2027-01").exists())
+            path.write_bytes(kept)
+        self.ok(self.night(FEB_1))
+
+    def test_a_status_file_started_again_after_a_loss_is_never_accepted(self):
+        self.book.move("FAKE-XB", "2026-12-05", "OS", -5)
+        self.ok(self.night(date(2026, 12, 14)))
+        self.become()
+        self.ok(self.night(JAN_1))
+        status, record = self.archive / cm.STATUS_NAME, self.archive / cm.RECORD_DIR / "2026-12.json"
+        kept, closed = status.read_bytes(), record.read_bytes()
+        shutil.rmtree(self.archive)
+        self.archive.mkdir()
+        # The whole archive is gone: the run stops, but it has already started a new status file.
+        self.assertEqual(self.night(date(2027, 1, 2)).block["failure_class"], cm.FAILURE_RECORD)
+        self.assertNotEqual(status.read_bytes(), kept)
+        record.parent.mkdir()
+        record.write_bytes(closed)
+        result = self.night(FEB_1)
+        self.assertEqual(result.block["status"], "failed", "only the records were restored")
+        self.assertEqual(result.block["failure_class"], cm.FAILURE_STATUS)
+        self.assertFalse(self.path("consignment", "2027-01").exists())
+        status.write_bytes(kept)
+        self.ok(self.night(FEB_1))
+        jan = self.file("consignment", "2027-01")
+        self.assertEqual((jan["rows"], jan["late"], jan["own_stock"]), ([], [], []), "the 5 own-stock units stay held back")
+
+
 class FrozenMonthTests(NightTestCase):
     def setUp(self):
         super().setUp()
@@ -582,6 +1191,7 @@ class FrozenMonthTests(NightTestCase):
     def test_the_record_stays_on_the_server(self):
         self.ok(self.night(JAN_1))
         self.assertTrue((self.archive / cm.RECORD_DIR / "2026-12.json").exists())
+        self.assertTrue((self.archive / cm.STATUS_NAME).exists())
         self.assertEqual(sorted(p.name for p in self.drive.rglob("*")),
                          ["consignment_2026-12.json.gz", "stock_issues_2026-12.json.gz"])
 
@@ -681,7 +1291,8 @@ class FrozenMonthTests(NightTestCase):
         with mock.patch.object(cm, "count_units", side_effect=RuntimeError("bug")):
             result = self.night(JAN_1)
         self.assertEqual(result.block["failure_class"], cm.FAILURE_BUILD)
-        self.assertEqual([p for p in self.archive.parent.rglob("*") if p.is_file()], [])
+        self.assertEqual([p.name for p in self.archive.parent.rglob("*") if p.is_file()], [cm.STATUS_NAME],
+                         "what the night saw is kept, so a later build still knows the day")
 
 
 class MonthToDateTests(NightTestCase):
@@ -693,9 +1304,11 @@ class MonthToDateTests(NightTestCase):
         self.assertEqual([name for name, _ in result.entries], [cm.MTD_NAME])
         payload = self.mtd[0]
         self.assertEqual((payload["month"], payload["month_closed"], payload["through_day"]), ("2026-12", False, "2026-12-22"))
+        self.assertEqual(payload["item_status_from"], "2026-12-23", "step C4 of the runbook reads it here")
         self.assertEqual(self.one(payload, "FAKE-1")["qty"], 3)
         self.assertEqual((result.block["closed_months"], result.block["month_to_date"]), ([], "2026-12"))
-        self.assertEqual([p for p in self.archive.parent.rglob("*") if p.is_file()], [], "nothing is frozen mid-month")
+        self.assertEqual([p.name for p in self.archive.parent.rglob("*") if p.is_file()], [cm.STATUS_NAME],
+                         "nothing is frozen mid-month")
 
     def test_month_to_date_shows_late_units_so_far(self):
         self.book.pc("Vendor A", ["FAKE-1"])
@@ -752,6 +1365,14 @@ class StockIssueTests(NightTestCase):
             payload = self.file("stock_issues", month)
             self.assertEqual((payload["counts"]["units"], payload["counts"]["documents"]), (units, 1), month)
             self.assertEqual([r["units"] for r in self.rows(payload)], [units], month)
+
+    def test_the_file_says_it_leaves_late_issues_out(self):
+        self.ok(self.night(JAN_1))
+        self.book.issue("2026-12-30", "exchange", [("FAKE-XB", 2)])
+        self.ok(self.night(FEB_1))
+        payload = self.file("stock_issues", "2027-01")
+        self.assertEqual(payload["counts"]["units"], 0)
+        self.assertIn("not in any stock issue file", payload["rules"]["late"])
 
     def test_a_month_with_no_issue_still_has_a_file(self):
         self.ok(self.night(JAN_1))

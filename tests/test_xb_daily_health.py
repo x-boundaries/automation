@@ -399,6 +399,8 @@ class RuleTests(unittest.TestCase):
             ("summary_status", "error", "weekly_error"),
             ("reminder_status", "secret_unavailable", "ap_reminder_secret_unavailable"),
             ("reminder_status", "state_unreadable", "ap_reminder_state_unreadable"),
+            *(("ap_lists_status", value, "ap_lists_failed")
+              for value in ("read_failed", "not_usable", "write_failed", "delivery_failed", "error")),
         )
         for key, value, reason in cases:
             obs = healthy_obs()
@@ -426,6 +428,7 @@ class RuleTests(unittest.TestCase):
             "summary_status": ("disabled", "not_due", "sent", "skipped_tracker_failed", "skipped_failed_run",
                                "skipped_config_invalid", None),
             "reminder_status": ("disabled", "skipped_failed_run", "skipped_config_invalid", None),
+            "ap_lists_status": ("disabled", "updated", "skipped_locked", "skipped_config_invalid", None),
         }
         for key, values in fine.items():
             for value in values:
@@ -1083,6 +1086,9 @@ class MemberRemovalsTests(unittest.TestCase):
         for change in ({"open__uncertain": 1}, {"open__held": 2}, {"open__uncertain": 1, "open__held": 1}):
             e = self.removals(removals_status(**change))
             self.assertEqual((e["verdict"], e["reasons"]), ("FAIL", ["writes_open"]), change)
+            # A run its STOP file ended says both: the pause never hides the open write (#325 row 15).
+            e = self.removals(removals_status(run_stopped="stop_file_present", **change))
+            self.assertEqual((e["verdict"], e["reasons"]), ("FAIL", ["writes_open", "paused_by_stop_file"]), change)
 
     def test_worst_case_keeps_the_fail_reasons_and_their_detail(self):
         status = removals_status(finished_at="2026-11-18T01:00:00+08:00", result="refused", exit=2,
@@ -1238,6 +1244,12 @@ def courier_on():
     return dict(json.loads(EXAMPLE.read_text(encoding="utf-8"))["expected"], courier_statements="on")
 
 
+def courier_copy_status(waiting, **changes):
+    """The status file while a shared drive folder is set: `waiting` months are not in it yet."""
+
+    return {**courier_status(schema="xb.courier_statements.status.v2"), "copies_waiting": waiting, **changes}
+
+
 def courier_judge(status=None, now=NOW, expected=None, pauses=None, records=None, **thresholds):
     """The event with the courier job `on` (unless `expected` says otherwise) and its status file replaced by
     `status` (`None` keeps the healthy one; MISSING means no file)."""
@@ -1306,6 +1318,8 @@ class CourierStatementsTests(unittest.TestCase):
             ("sign_in_needed", courier_status(code="LL_SIGN_IN_NEEDED", action="latched", exit=20), "WARN", None,
              None),
             ("months_missed", courier_status(missed_months=2), "WARN", 2, None),
+            ("copy_failed", courier_copy_status(2, code="LL_COPY_FAILED", action="download", exit=30), "WARN", None,
+             None),
         )
         for reason, status, verdict, count, detail in cases:
             with self.subTest(reason=reason):
@@ -1316,6 +1330,21 @@ class CourierStatementsTests(unittest.TestCase):
                 self.assertEqual(problems(event), [("courier_statements", verdict, [reason])])
         # Every reason of the job is covered above (pause_expired has its own test).
         self.assertEqual({c[0] for c in cases} | {"pause_expired"}, set(health.REASONS["courier_statements"]))
+
+    def test_the_copy_to_the_shared_drive_is_judged_only_from_the_status_that_carries_it(self):
+        self.assertEqual(self.courier(courier_copy_status(0))["verdict"], "OK")
+        # The run stopped for its own reason and a copy waits too: both show, the stop's code kept.
+        e = self.courier(courier_copy_status(1, code="LL_LAYOUT_DRIFT", action="download", exit=30))
+        self.assertEqual((e["verdict"], e["reasons"], e["detail"]),
+                         ("FAIL", ["run_stopped", "copy_failed"], "ll_layout_drift"))
+        # A failed copy with no waiting month, or in a file without the count, is not the downloader's shape.
+        bad = [courier_copy_status(n) for n in (-1, 121, 1.5, True, None, "0")]
+        bad += [courier_copy_status(0, code="LL_COPY_FAILED", exit=30), courier_status(code="LL_COPY_FAILED", exit=30),
+                courier_copy_status(0, schema="xb.courier_statements.status.v1"),
+                courier_status(schema="xb.courier_statements.status.v2")]
+        for status in bad:
+            with self.subTest(status=sorted(status.items(), key=str)):
+                self.assertEqual(self.courier(status)["reasons"], ["status_missing"])
 
     def test_status_missing_covers_any_file_that_is_not_the_contract(self):
         def without(key):
@@ -1347,7 +1376,9 @@ class CourierStatementsTests(unittest.TestCase):
 
     def test_every_stopped_code_goes_out_as_the_detail(self):
         errors, _, _, _, _ = courier_package()
-        stopped = [code for code, (exit_code, _) in errors.CODES.items() if exit_code in (2, 30)]
+        # A failed copy has its own row (copy_failed): the statement is filed on this PC.
+        stopped = [code for code, (exit_code, _) in errors.CODES.items()
+                   if exit_code in (2, 30) and code != "LL_COPY_FAILED"]
         self.assertEqual(sorted(stopped), sorted([
             "LL_CONFIG_INVALID", "LL_BROWSER_UNAVAILABLE", "LL_LAYOUT_DRIFT", "LL_FILE_INVALID", "LL_GUARD_BLOCKED",
             "LL_DUPLICATE_CONFLICT", "LL_STATE_ERROR", "LL_UNEXPECTED_ERROR"]))
@@ -1465,6 +1496,8 @@ class CourierStatementsTests(unittest.TestCase):
         rules = health.CourierStatementsRules
         self.assertEqual(rules.schema, status.STATUS_SCHEMA)
         self.assertEqual(rules.keys, status.STATUS_KEYS)
+        self.assertEqual(rules.schema_copy, status.STATUS_SCHEMA_COPY)
+        self.assertEqual(rules.keys + ("copies_waiting",), status.STATUS_KEYS_COPY)
         self.assertEqual(rules.actions, status.ACTIONS)
         self.assertEqual(rules.codes, {code: exit_code for code, (exit_code, _) in errors.CODES.items()})
         self.assertEqual(rules.sign_in, errors.LATCH_CODES)
@@ -1534,6 +1567,9 @@ class CourierStatementsTests(unittest.TestCase):
              "FAIL", ["run_stopped"], "ll_layout_drift", None),
             (date(2026, 11, 3), ("2026-10", "2026-08"), None, datetime(2026, 11, 4, 7, 30, tzinfo=SGT), "WARN",
              ["months_missed"], None, 1),
+            # The shared drive folder is set but not there (Google Drive is not running on this PC).
+            (date(2026, 11, 3), ("2026-10",), "no shared drive", datetime(2026, 11, 4, 7, 30, tzinfo=SGT), "WARN",
+             ["copy_failed"], None, None),
         )
         for day, months, stop, check_at, verdict, reasons, detail, count in cases:
             with self.subTest(day=day, months=months, stop=stop), tempfile.TemporaryDirectory() as tmp:
@@ -1553,7 +1589,8 @@ class CourierStatementsTests(unittest.TestCase):
                     "selectors": {k: "#" + k for k in ("logged_in", "statement_row", "row_month",
                                                         "summary_download", "breakdown_download")},
                     "files": {"label": "Courier"},
-                    "paths": {"state_dir": str(state), "staging_dir": str(Path(tmp) / "courier" / "staging")},
+                    "paths": {"state_dir": str(state), "staging_dir": str(Path(tmp) / "courier" / "staging"),
+                              **({"drive_dir": str(Path(tmp) / "gone")} if stop == "no shared drive" else {})},
                 })
                 if count:  # August was filed long ago; September is no longer listed
                     store = run.StatementStore(cfg.state_dir, cfg.staging_dir)
@@ -1562,7 +1599,7 @@ class CourierStatementsTests(unittest.TestCase):
                         data, _ = portal.download("2026-08", kind)
                         store.stage("2026-08", kind, "2026-08 %s" % kind, data)
                 finished = check_at - timedelta(hours=22)
-                result = run.run_command(cfg, "run", today=day, portal_factory=Portal(months, stop).factory,
+                result = run.run_command(cfg, "run", today=day, portal_factory=Portal(months, stop if isinstance(stop, tuple) else None).factory,
                                          alert_sender=Silent(), profile=SignedIn(),
                                          status_file=status.StatusFile(state, clock=lambda f=finished: f))
                 self.assertNotIn("status_file", result)
@@ -2281,7 +2318,7 @@ class StaticTests(unittest.TestCase):
 
     def test_runbook_names_the_rules_pauses_off_switch_and_monday_rule(self):
         text = RUNBOOK.read_text(encoding="utf-8")
-        for phrase in ("No `[XB health]` email on a Monday by 09:00 means the checker is down: tell Claude.",
+        for phrase in ("No `[ Daily Health ]` email on a Monday by 09:00 means the checker is down: tell Claude.",
                        "Disable-ScheduledTask -TaskPath '\\XB\\' -TaskName 'XB-DailyHealth'", "pause_expired",
                        "set `expected: on`", "xb_health_runs", "HEALTH SENDER UPDATE", "HEALTH CREDENTIALS",
                        "HEALTH N8N IMPORT", "HEALTH TEST EMAIL", "HEALTH TASK"):
@@ -2294,8 +2331,8 @@ class StaticTests(unittest.TestCase):
         # run; a sender without report support would refuse every health email (OPS_ALERT_KEYS).
         text = RUNBOOK.read_text(encoding="utf-8")
         for phrase in ("## Email layout (table-first email)",
-                       "`[XB health] 2 of 12 jobs need a look, Thu 19 Nov`",
-                       "`[XB health] All 12 jobs OK, Mon 23 Nov`",
+                       "`[ Daily Health ] 2 of 12 Jobs Need a Look, Thu 19 Nov`",
+                       "`[ Daily Health ] All 12 Jobs OK, Mon 23 Nov`",
                        "**Table** `Job | Status | Since | What is wrong`",
                        "`Forward this email to Claude.` once",
                        "**Small print**: one note with the paused jobs, the jobs not watched and the Monday rule.",
@@ -2305,7 +2342,7 @@ class StaticTests(unittest.TestCase):
                        "is live.**",
                        "\"HEALTH EMAIL TABLES\""):
             self.assertIn(phrase, text)
-        self.assertNotIn("`[XB health] WARN 1 jobs 2026-11-19`", text)
+        self.assertNotIn("[XB health]", text)
 
 
 class InstallerStaticTests(unittest.TestCase):
@@ -2724,6 +2761,22 @@ class N8nBackupTests(unittest.TestCase):
         write(tmp / "n8n-production-20231115-0300" / "n8n-production-20231115-0300.zip", 1700080000)
         self.assertEqual(health.newest_zip_time(tmp), datetime.fromtimestamp(1700080000, SGT))
         self.assertEqual(verdict(), ("OK", []))
+
+    def test_an_empty_zip_alone_in_its_dated_folder_is_not_a_backup(self):
+        """#325 row 14: nothing lies beside the zip, so only its size shows that it is no backup."""
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+
+        def backup(day, stamp, data):
+            path = tmp / ("n8n-production-202311%s-0300" % day) / ("n8n-production-202311%s-0300.zip" % day)
+            path.parent.mkdir()
+            path.write_bytes(data)
+            os.utime(path, (stamp, stamp))
+
+        backup("16", 1700090000, b"")
+        self.assertIsNone(health.newest_zip_time(tmp))
+        backup("15", 1700000000, b"fake")
+        self.assertEqual(health.newest_zip_time(tmp), datetime.fromtimestamp(1700000000, SGT))  # the last good one
 
     def test_a_zip_left_by_a_run_that_failed_partway_is_not_a_backup(self):
         """Row 11: the job deletes its source files only once the zip is complete, so a zip that still has them (or

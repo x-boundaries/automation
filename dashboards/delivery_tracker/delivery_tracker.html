@@ -1,0 +1,1050 @@
+<title>Expected deliveries</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Abel&family=Open+Sans:wght@400;600&display=swap">
+<style>
+/* Delivery tracker page (#292 row 20, runbook docs/delivery_tracker.md). Shows what is still to arrive on open purchase
+   orders and lets several people enter expected dates. It reads the hourly order file from the AC2 stock folder
+   through the viewer's own Google Drive connector, and the dates from the `Expected deliveries` Sheet through the
+   viewer's own Google Sheets connector. It only ever adds rows to that Sheet. No Sheet id, order or vendor is kept
+   in this file. The rules are in dashboards/shared/xb_deliveries.js. Before publishing, fill the EMBED lines with
+   scripts/dashboard_embed.py. */
+/* Colours and fonts from the private XB brand guide (Drive). Change them there first. */
+:root {
+  --xb-font-display: "Abel", "Arial Narrow", "Helvetica Neue", Arial, sans-serif;
+  --xb-font-body: "Open Sans", -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --xb-font-num: "Open Sans", -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
+  --xb-page: #f6f4ee;
+  --xb-surface: #ffffff;
+  --xb-surface-dim: #f2f2f2;
+  --xb-ink: #1c1d1d;
+  --xb-charcoal: #343230;
+  --xb-muted: #6b6661;
+  --xb-line: #e3dfd2;
+  --xb-line-strong: #8c867d;
+  --xb-navy: #0f1e3d;
+  --xb-on-navy: #ffffff;
+  --xb-on-navy-muted: #c9d2e3;
+  --xb-accent-text: #0f1e3d;
+  --xb-action: #393939;
+  --xb-on-action: #ffffff;
+  --xb-good: #1f513f;  --xb-good-soft: #e4efe9;
+  --xb-warn: #8a5300;  --xb-warn-soft: #fbf0dc;
+  --xb-crit: #b3261e;  --xb-crit-soft: #fbe4e2;
+  --xb-focus: #0f1e3d;
+  --xb-radius-control: 0;
+  --xb-radius-card: 10px;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --xb-page: #141312;  --xb-surface: #1e1c1b;  --xb-surface-dim: #262422;
+    --xb-ink: #e8e8e1;  --xb-charcoal: #e8e8e1;  --xb-muted: #a8a29a;
+    --xb-line: #34312e;  --xb-line-strong: #6e6862;
+    --xb-accent-text: #9fb4dd;
+    --xb-action: #e8e8e1;  --xb-on-action: #141312;
+    --xb-good: #7fc4a3;  --xb-good-soft: #1b2f26;
+    --xb-warn: #e6b35c;  --xb-warn-soft: #33260f;
+    --xb-crit: #f28b82;  --xb-crit-soft: #3d1d1b;
+    --xb-focus: #9fb4dd;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --xb-page: #141312;  --xb-surface: #1e1c1b;  --xb-surface-dim: #262422;
+  --xb-ink: #e8e8e1;  --xb-charcoal: #e8e8e1;  --xb-muted: #a8a29a;
+  --xb-line: #34312e;  --xb-line-strong: #6e6862;
+  --xb-accent-text: #9fb4dd;
+  --xb-action: #e8e8e1;  --xb-on-action: #141312;
+  --xb-good: #7fc4a3;  --xb-good-soft: #1b2f26;
+  --xb-warn: #e6b35c;  --xb-warn-soft: #33260f;
+  --xb-crit: #f28b82;  --xb-crit-soft: #3d1d1b;
+  --xb-focus: #9fb4dd;
+  color-scheme: dark;
+}
+[hidden] { display: none !important; }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--xb-page); color: var(--xb-ink); font: 15px/1.55 var(--xb-font-body); }
+.shell, .work, .view { display: flex; flex-direction: column; gap: 20px; min-width: 0; }
+.shell { max-width: 1400px; margin: 0 auto;
+  padding: max(16px, env(safe-area-inset-top, 0px)) max(16px, env(safe-area-inset-right, 0px)) 48px max(16px, env(safe-area-inset-left, 0px)); }
+a { color: var(--xb-accent-text); }
+h1, h2, h3 { font-family: var(--xb-font-display); font-weight: 400; letter-spacing: 0.02em; margin: 0; text-wrap: balance; }
+h2 { font-size: 20px; line-height: 1.3; }
+h3 { font-size: 17px; line-height: 1.3; }
+p { margin: 0; }
+:focus-visible { outline: 2px solid var(--xb-focus); outline-offset: 2px; }
+
+/* Navy band card, as on the Hub. It stays navy in dark mode. */
+.band { background: var(--xb-navy); color: var(--xb-on-navy); border-radius: var(--xb-radius-card); padding: 20px 24px;
+  display: flex; flex-wrap: wrap; gap: 12px 24px; align-items: flex-end; justify-content: space-between; min-width: 0; }
+.band .eyebrow { font: 600 12px/1.4 var(--xb-font-body); letter-spacing: 0.12em; text-transform: uppercase; color: var(--xb-on-navy-muted); margin-bottom: 4px; }
+.band h1 { font-size: 32px; line-height: 1.2; color: var(--xb-on-navy); }
+.band-meta { font-size: 13px; color: var(--xb-on-navy-muted); text-align: right; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.band-meta a { color: var(--xb-on-navy); }
+.band :focus-visible { outline-color: var(--xb-on-navy); }
+
+.controls { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; justify-content: space-between; min-width: 0; }
+.lead { color: var(--xb-muted); font-size: 13px; max-width: 72ch; }
+.controls .right { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; justify-content: flex-end; margin-left: auto; }
+
+button { font: inherit; font-weight: 600; cursor: pointer; border-radius: var(--xb-radius-control); min-height: 44px; padding: 10px 18px;
+  background: var(--xb-action); color: var(--xb-on-action); border: 1px solid var(--xb-action); }
+button.quiet { background: var(--xb-surface); color: var(--xb-ink); border-color: var(--xb-line-strong); }
+button.quiet:hover { border-color: var(--xb-accent-text); }
+button.danger { background: var(--xb-surface); color: var(--xb-crit); border-color: var(--xb-crit); }
+button.link { background: none; border: 0; padding: 0; min-height: 0; color: var(--xb-accent-text); font-weight: 400; text-decoration: underline; text-underline-offset: 2px; }
+button:disabled { opacity: 0.5; cursor: not-allowed; }
+input, select { font: inherit; min-height: 44px; padding: 8px 12px; border: 1px solid var(--xb-line-strong); border-radius: var(--xb-radius-control);
+  background: var(--xb-surface); color: var(--xb-ink); width: 100%; min-width: 0; max-width: 100%; }
+input[type="checkbox"] { width: 22px; min-height: 22px; height: 22px; margin: 0; padding: 0; accent-color: var(--xb-action); }
+label { font-size: 13px; color: var(--xb-muted); display: block; margin-bottom: 4px; }
+
+/* Messages: the plain sentence first, then what to do next, then a code on a small muted line. */
+.msg { padding: 14px 16px; border-left: 4px solid var(--xb-line-strong); background: var(--xb-surface); border-radius: 0 var(--xb-radius-card) var(--xb-radius-card) 0;
+  display: flex; flex-direction: column; gap: 6px; }
+.msg.crit { border-color: var(--xb-crit); background: var(--xb-crit-soft); }
+.msg.warn { border-color: var(--xb-warn); background: var(--xb-warn-soft); }
+.msg.good { border-color: var(--xb-good); background: var(--xb-good-soft); }
+.msg strong { font-weight: 600; font-size: 16px; }
+.msg .code { font: 12px/1.4 ui-monospace, Consolas, monospace; color: var(--xb-muted); }
+.msg ul { margin: 4px 0 0; padding-left: 20px; display: flex; flex-direction: column; gap: 4px; }
+.msg .next { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; margin-top: 4px; }
+
+.strip { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; }
+.tile { background: var(--xb-surface); border: 1px solid var(--xb-line); border-radius: var(--xb-radius-card); padding: 14px 16px; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.tile .n { font: 600 28px/1.2 var(--xb-font-num); font-variant-numeric: tabular-nums; }
+.tile .l { font-size: 13px; color: var(--xb-muted); }
+.tile.lead-tile { border-color: var(--xb-line-strong); }
+.tile.late.some { border-color: var(--xb-crit); }
+.tile.late.some .n { color: var(--xb-crit); }
+
+.tabs { display: flex; flex-wrap: wrap; gap: 8px; }
+.tabs button { background: var(--xb-surface); color: var(--xb-ink); border-color: var(--xb-line-strong); }
+.tabs button[aria-selected="true"] { background: var(--xb-action); color: var(--xb-on-action); border-color: var(--xb-action); }
+.filters { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)) auto; gap: 8px 12px; align-items: end; }
+
+.card { background: var(--xb-surface); border: 1px solid var(--xb-line); border-radius: var(--xb-radius-card); padding: 20px 24px; display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.card-head { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; justify-content: space-between; }
+.card-head .btns { display: flex; flex-wrap: wrap; gap: 8px 12px; }
+.sub { color: var(--xb-muted); font-size: 13px; overflow-wrap: anywhere; }
+.empty { color: var(--xb-muted); }
+
+table { width: 100%; border-collapse: collapse; font-size: 14px; }
+th { text-align: left; font-weight: 600; font-size: 13px; color: var(--xb-muted); border-bottom: 1px solid var(--xb-line-strong); padding: 0 10px 0 0; vertical-align: bottom; }
+th button { background: none; border: 0; color: inherit; padding: 8px 0; font-size: 13px; text-align: inherit; width: 100%; }
+td { padding: 10px 10px 10px 0; border-bottom: 1px solid var(--xb-line); vertical-align: top; overflow-wrap: anywhere; }
+tr:last-child td { border-bottom: 0; }
+th.num, td.num { text-align: right; font-variant-numeric: tabular-nums; padding-right: 28px; }
+td .chip { margin-top: 4px; }
+td .line { display: block; }
+
+.deliveries { display: flex; flex-direction: column; }
+.delivery { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px 24px; align-items: start; padding: 14px 0; border-top: 1px solid var(--xb-line); }
+.delivery .what { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.delivery .when { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; font-weight: 600; }
+.delivery .btns { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
+.note { overflow-wrap: anywhere; }
+.chip { display: inline-block; padding: 2px 8px; font: 600 12px/1.6 var(--xb-font-body); border: 1px solid currentColor; }
+.chip.good { color: var(--xb-good); background: var(--xb-good-soft); }
+.chip.warn { color: var(--xb-warn); background: var(--xb-warn-soft); }
+.chip.crit { color: var(--xb-crit); background: var(--xb-crit-soft); }
+.chip.info { color: var(--xb-accent-text); background: var(--xb-surface-dim); }
+summary { cursor: pointer; min-height: 44px; display: flex; align-items: center; color: var(--xb-accent-text); text-decoration: underline; text-underline-offset: 2px; }
+.pager { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; justify-content: center; }
+.foot { color: var(--xb-muted); font-size: 13px; display: flex; flex-wrap: wrap; gap: 6px 16px; justify-content: space-between; align-items: center; }
+
+/* Dialogs (the viewer has no window.confirm) */
+.overlay { position: fixed; inset: 0; background: rgba(15, 30, 61, 0.55); display: flex; align-items: center; justify-content: center; padding: 16px; z-index: 20; }
+.dialog { background: var(--xb-surface); color: var(--xb-ink); border-radius: var(--xb-radius-card); max-width: 560px; width: 100%; max-height: 90vh; overflow: auto;
+  padding: 24px; display: flex; flex-direction: column; gap: 14px; }
+.dialog.wide { max-width: 860px; }
+.dialog .btns { display: flex; flex-wrap: wrap; gap: 12px; justify-content: flex-end; }
+.two { display: grid; grid-template-columns: 200px minmax(0, 1fr); gap: 12px 16px; }
+.picks { display: flex; flex-direction: column; max-height: 40vh; overflow: auto; border: 1px solid var(--xb-line); }
+.pick { display: grid; grid-template-columns: 22px minmax(0, 1fr) 96px; gap: 12px; align-items: center; padding: 8px 12px; border-bottom: 1px solid var(--xb-line); }
+.pick:last-child { border-bottom: 0; }
+.pick label { margin: 0; color: var(--xb-ink); font-size: 14px; overflow-wrap: anywhere; min-height: 44px; display: flex; flex-direction: column; justify-content: center; }
+.pick label .sub { display: block; }
+.pick-tools { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; }
+.pick-tools input { flex: 1 1 200px; width: auto; }
+.field-err { color: var(--xb-crit); font-size: 13px; margin-top: 6px; }
+
+@media (max-width: 1000px) { .filters { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 860px) { .strip { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 640px) {
+  .band { padding: 18px; }
+  .band-meta { text-align: left; }
+  .card { padding: 16px; }
+  .controls .right, .controls .right button, .card-head .btns, .card-head .btns button { width: 100%; }
+  .filters, .two { grid-template-columns: minmax(0, 1fr); }
+  .tabs button { flex: 1 1 auto; padding: 10px 12px; }
+  .delivery { grid-template-columns: minmax(0, 1fr); }
+  .delivery .btns button, .dialog .btns button { flex: 1 1 auto; }
+  /* A table becomes one block per row, each value with its column name. */
+  table, tbody, tr, td { display: block; width: 100%; }
+  thead { display: none; }
+  tr { padding: 10px 0; border-bottom: 1px solid var(--xb-line); }
+  tr:last-child { border-bottom: 0; }
+  td, td.num { display: grid; grid-template-columns: 112px minmax(0, 1fr); gap: 8px; padding: 3px 0; border: 0; text-align: left; }
+  td::before { content: attr(data-label); color: var(--xb-muted); font-size: 13px; }
+  td.blank { display: none; }
+}
+@media (prefers-reduced-motion: no-preference) { button { transition: border-color 0.15s, opacity 0.15s; } }
+</style>
+
+<div class="shell">
+  <header class="band">
+    <div>
+      <p class="eyebrow">X-BOUNDARIES · PURCHASING</p>
+      <h1>Expected deliveries</h1>
+    </div>
+    <div class="band-meta">
+      <span id="dataAt">Reading AutoCount data…</span>
+      <span id="sheetLine">Finding the Sheet…</span>
+      <a id="sheetLink" href="#" target="_blank" rel="noopener" hidden>Open the Sheet ↗</a>
+    </div>
+  </header>
+
+  <div class="controls">
+    <p class="lead">Open purchase orders and when the goods should arrive. AutoCount counts what was received every hour; it comes off the earliest expected delivery of that order. Dates are entered here under your name.</p>
+    <div class="right"><button id="reloadBtn" class="quiet" type="button">Reload</button></div>
+  </div>
+
+  <div id="pageMsg" hidden></div>
+
+  <div id="work" class="work" hidden>
+    <div id="notices" class="view" hidden></div>
+    <div class="strip" aria-label="Units on open orders">
+      <div class="tile lead-tile"><span class="n" id="tOpen">-</span><span class="l">Units still to arrive</span></div>
+      <div class="tile"><span class="n" id="tDated">-</span><span class="l">With a date</span></div>
+      <div class="tile"><span class="n" id="tUndated">-</span><span class="l">No date yet</span></div>
+      <div class="tile late" id="lateTile"><span class="n" id="tLate">-</span><span class="l">Late</span></div>
+      <div class="tile"><span class="n" id="tNot">-</span><span class="l">Not coming</span></div>
+    </div>
+
+    <div class="tabs" role="tablist" aria-label="Views">
+      <button type="button" role="tab" id="tab-vendor" data-tab="vendor" aria-controls="view">By vendor</button>
+      <button type="button" role="tab" id="tab-order" data-tab="order" aria-controls="view">By order</button>
+      <button type="button" role="tab" id="tab-history" data-tab="history" aria-controls="view">History</button>
+    </div>
+
+    <div class="filters">
+      <div><label for="fText">Find</label><input id="fText" type="search" autocomplete="off" spellcheck="false" placeholder="Order, item or description"></div>
+      <div><label for="fVendor">Vendor</label><select id="fVendor"></select></div>
+      <div id="fBrandBox"><label for="fBrand">Brand</label><select id="fBrand"></select></div>
+      <div id="fShowBox"><label for="fShow">Show</label><select id="fShow">
+        <option value="">Everything still to arrive</option><option value="undated">No date yet</option><option value="late">Late</option></select></div>
+      <button id="exportBtn" class="quiet" type="button" hidden>Export to Excel</button>
+    </div>
+
+    <div id="view" class="view" role="tabpanel" aria-labelledby="tab-vendor"></div>
+  </div>
+
+  <footer class="foot">
+    <span>Reads and saves with your own Google Drive and Google Sheets connections. Nothing is kept in this page.</span>
+    <button id="pickBtn" class="link" type="button">Use a different Sheet</button>
+  </footer>
+</div>
+
+<div id="formOverlay" class="overlay" hidden>
+  <div class="dialog wide" role="dialog" aria-modal="true" aria-labelledby="formTitle">
+    <h2 id="formTitle">Expected delivery</h2>
+    <p id="formIntro" class="sub"></p>
+    <div id="formErr" hidden></div>
+    <div class="two">
+      <div id="dateBox"><label for="fDate">Expected date</label><input id="fDate" type="date"></div>
+      <div id="noteBox"><label for="fNote" id="noteLabel">Note (optional)</label><input id="fNote" type="text" autocomplete="off" maxlength="300"></div>
+    </div>
+    <div class="pick-tools">
+      <input id="pickText" type="search" autocomplete="off" spellcheck="false" aria-label="Find an item" placeholder="Find an item, size or colour">
+      <button id="pickAll" class="quiet" type="button">All items with no date yet</button>
+      <button id="pickShown" class="quiet" type="button">Pick all shown</button>
+      <button id="pickNone" class="quiet" type="button">Clear</button>
+    </div>
+    <div id="picks" class="picks"></div>
+    <p id="pickCount" class="sub" aria-live="polite"></p>
+    <div class="btns">
+      <button id="formCancel" class="quiet" type="button">Cancel</button>
+      <button id="formSave" type="button">Save</button>
+    </div>
+  </div>
+</div>
+
+<div id="askOverlay" class="overlay" hidden>
+  <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="askTitle">
+    <h2 id="askTitle">Remove</h2>
+    <p id="askText"></p>
+    <div class="btns">
+      <button id="askCancel" class="quiet" type="button">Cancel</button>
+      <button id="askOk" class="danger" type="button">Remove</button>
+    </div>
+  </div>
+</div>
+
+<div id="pickOverlay" class="overlay" hidden>
+  <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="pickTitle">
+    <h2 id="pickTitle">Use a different Sheet</h2>
+    <p>Only for a test copy, or when the page finds more than one Sheet. Paste the link from the Sheet's address bar. The choice is kept in this browser only.</p>
+    <form id="pickForm">
+      <label for="pickInput">Sheet link</label>
+      <input id="pickInput" type="text" autocomplete="off" spellcheck="false" placeholder="https://docs.google.com/spreadsheets/d/...">
+      <p id="pickErr" class="field-err" role="alert" hidden></p>
+      <div class="btns" style="margin-top:16px">
+        <button id="pickAuto" class="quiet" type="button" hidden>Find it automatically again</button>
+        <button id="pickCancel" class="quiet" type="button">Cancel</button>
+        <button type="submit">Use this Sheet</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- EMBED dashboards/shared/xb_deliveries.js -->
+<!-- EMBED dashboards/hub/hub_tables.js -->
+<!-- EMBED dashboards/hub/hub_xlsx.js -->
+<script>
+(() => {
+  'use strict';
+  const D = window.XBDeliveries, T = window.XBHubTables, X = window.XBHubXlsx;
+  const DRIVE = 'Google Drive', SHEETS = 'Google Sheets';
+  // Fixed names; the runbook (docs/delivery_tracker.md) creates the Sheet so.
+  const SHEET_TITLE = 'Expected deliveries';
+  const TAB = 'Deliveries', ITEM_TAB = 'Delivery items';
+  const FOLDER_TITLE = 'AC2 Stock Balance (daily)';
+  const FILE_TITLE = 'purchase_orders_open.json.gz';
+  const SHEET_MIME = 'application/vnd.google-apps.spreadsheet';
+  const FOLDER_MIME = 'application/vnd.google-apps.folder';
+  const ID_RE = /^[A-Za-z0-9_-]{20,100}$/;
+  const STORE_KEY = 'xb-deliveries-pick';
+  const FIND_MAX_PAGES = 5, ROWS_PER_PAGE = 300, ORDERS_PER_PAGE = 25, APPEND_ROWS = 500, PICK_ROWS = 300;
+  const $ = (id) => document.getElementById(id);
+
+  // ---------- small helpers (every value from the Sheet, the file or Drive is set as text, never markup)
+  function el(tag, attrs, children) {
+    const node = document.createElement(tag);
+    for (const k of Object.keys(attrs || {})) {
+      if (k === 'text') node.textContent = attrs[k];
+      else if (k === 'class') node.className = attrs[k];
+      else node.setAttribute(k, attrs[k]);
+    }
+    (children || []).forEach((c) => { if (c || c === 0) node.appendChild(typeof c === 'object' ? c : document.createTextNode(String(c))); });
+    return node;
+  }
+  function button(text, cls, onClick, attrs) {
+    const b = el('button', Object.assign({ type: 'button', class: cls, text }, attrs || {}));
+    b.addEventListener('click', onClick);
+    return b;
+  }
+  const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  function day(v) {
+    const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(v || ''));
+    return m ? Number(m[3]) + ' ' + MONTHS[Number(m[2]) - 1] + ' ' + m[1] : String(v || '');
+  }
+  // A time as Singapore shows it, whatever zone it was written in.
+  function time(v) {
+    const t = Date.parse(v);
+    if (isNaN(t)) return String(v || '');
+    const s = D.stamp(t);
+    return day(s) + ', ' + s.slice(11, 16);
+  }
+  function units(n) { return Number(n).toLocaleString('en-SG', { maximumFractionDigits: 4 }); }
+  function count(n, one, many) { return units(n) + ' ' + (n === 1 ? one : many); }
+  function sheetUrl(id) { return 'https://docs.google.com/spreadsheets/d/' + id + '/edit'; }
+  function newId(prefix) {
+    return prefix + '-' + Array.from(crypto.getRandomValues(new Uint8Array(12)), (b) => b.toString(16).padStart(2, '0')).join('');
+  }
+  function setPhase(p) { document.documentElement.setAttribute('data-xd-state', p); }
+  function chip(text, kind) { return el('span', { class: 'chip ' + kind, text }); }
+  function msgBox(kind, m) {
+    return el('div', { class: 'msg ' + kind, role: kind === 'crit' ? 'alert' : 'status' }, [
+      el('strong', { text: m.title }), m.detail ? el('span', { text: m.detail }) : null,
+      m.list && m.list.length ? el('ul', null, m.list.map((x) => el('li', null, [x]))) : null,
+      m.next && m.next.length ? el('div', { class: 'next' }, m.next) : null,
+      m.code ? el('span', { class: 'code', text: m.code }) : null]);
+  }
+
+  // A stop the person can act on: {title, detail, list, next}.
+  class Stop extends Error { constructor(kind, message) { super(message.title); this.kind = kind; this.parts = message; } }
+  function errorParts(err) {
+    // A connection fails with a code. An Error without one was thrown by this page's own rules or drawing.
+    if (err instanceof Error && !err.code) {
+      console.error(err);
+      return { title: 'The page could not work out the counts.', detail: 'This is a fault of the page, not of your connection. Tell the automation owner.', code: 'Code: page_fault' };
+    }
+    const code = (err && err.code) || 'upstream_error', svc = (err && err.svc) || 'The connection';
+    const map = {
+      needs_reauth: [svc + ' needs to be reconnected.', 'Reconnect ' + svc + ' in claude.ai Settings > Connectors, then select Reload.'],
+      server_not_connected: [svc + ' is not connected for you.', 'Add ' + svc + ' in claude.ai Settings > Connectors, then select Reload.'],
+      selection_required: ['Choose which ' + svc + ' connection to use.', 'claude.ai asks which one; then select Reload.'],
+      not_in_manifest: ['This page is not allowed to use ' + svc + ' for you.', 'Allow ' + svc + ' in this page\'s Permissions menu, then select Reload.'],
+      blocked_by_policy: [svc + ' is not available to this page for you.', 'Ask the automation owner.'],
+      approval_required: ['This needs your approval.', 'Select Reload and allow ' + svc + ' when claude.ai asks.'],
+      tool_error: [svc + ' refused the request.', 'Check that the Sheet and the AC2 stock folder are shared with you, then select Reload.'],
+      server_unavailable: [svc + ' did not answer in time.', 'Select Reload in a minute.'],
+      response_too_large: ['The Sheet is too large to read here.', 'Tell the automation owner.'],
+      file_schema: ['The purchase order file is not one this page can read.', 'Tell the automation owner. Nothing was saved.'],
+      sheet_layout: ['The Sheet does not have the expected layout.', (err && err.message) || ''],
+    };
+    const [title, detail] = map[code] || [svc + ' could not be reached.', 'Select Reload. If it keeps failing, tell the automation owner.'];
+    return { title, detail, code: 'Code: ' + code };
+  }
+
+  /* The viewer's connectors. A failed read is tried once more; a write never is (reading back shows if it landed). */
+  class Connectors {
+    constructor(mcp) { this.mcp = mcp; }
+    async call(server, tool, input, retried) {
+      try {
+        const r = await this.mcp.callTool(server, tool, input, { cache: false });
+        let p = r && r.payload !== undefined ? r.payload : r;
+        if (p && typeof p.content === 'object' && p.content && !Array.isArray(p.content)) p = p.content;
+        if (typeof p === 'string') { try { p = JSON.parse(p); } catch (e) { /* not JSON: the caller refuses it */ } }
+        return p;
+      } catch (err) {
+        if (!retried && err && err.retryable && tool !== 'append_values') {
+          await new Promise((r) => setTimeout(r, Math.max(err.retryAfterMs || 0, 1500)));
+          return this.call(server, tool, input, true);
+        }
+        throw { code: err && err.code, message: err && err.message, svc: server };
+      }
+    }
+    // Every file with exactly this title that the viewer can see. The page never picks between several.
+    async find(query, title, mime) {
+      const found = new Map();
+      let token = '';
+      for (let page = 0; page < FIND_MAX_PAGES; page++) {
+        const input = { query, excludeContentSnippets: true, pageSize: 20 };
+        if (token) input.pageToken = token;
+        const p = await this.call(DRIVE, 'search_files', input);
+        if (!p || !Array.isArray(p.files)) throw { code: 'tool_error', svc: DRIVE };
+        for (const f of p.files) {
+          if (f && f.title === title && !(mime && f.mimeType && f.mimeType !== mime) && f.trashed !== true && ID_RE.test(String(f.id))) found.set(f.id, f);
+        }
+        token = typeof p.nextPageToken === 'string' ? p.nextPageToken : '';
+        if (!token || !p.files.length) break;
+      }
+      return [...found.values()];
+    }
+  }
+
+  /* The hourly order file, found by folder and file name. */
+  class OrderFile {
+    constructor(connectors) { this.c = connectors; this.id = ''; }
+    async locate() {
+      const folders = await this.c.find("title = '" + FOLDER_TITLE + "' and mimeType = '" + FOLDER_MIME + "' and trashed = false", FOLDER_TITLE, FOLDER_MIME);
+      if (folders.length !== 1) throw this.unclear(folders.length, 'folder', FOLDER_TITLE);
+      const files = await this.c.find("parentId = '" + folders[0].id + "' and title = '" + FILE_TITLE + "' and trashed = false", FILE_TITLE);
+      if (files.length !== 1) throw this.unclear(files.length, 'file', FILE_TITLE);
+      this.id = files[0].id;
+    }
+    unclear(n, kind, name) {
+      return new Stop('crit', n ? { title: n + ' ' + kind + 's are called "' + name + '".', detail: 'The page will not guess which one is real. Ask the automation owner to rename or remove the extra ones.' }
+        : { title: 'The ' + kind + ' "' + name + '" is not in your Google Drive.', detail: 'Ask the automation owner to share the AC2 stock folder with you, then select Reload.' });
+    }
+    async read() {
+      if (!this.id) await this.locate();
+      const p = await this.c.call(DRIVE, 'download_file_content', { fileId: this.id });
+      let payload;
+      try {
+        const bytes = Uint8Array.from(atob(String(p.content)), (ch) => ch.charCodeAt(0));
+        payload = JSON.parse(await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))).text());
+      } catch (e) { throw { code: 'file_schema', svc: DRIVE }; }
+      return D.readOrderFile(payload);
+    }
+  }
+
+  /* The Sheet people's dates are kept in. Rows are only ever added. */
+  class DeliverySheet {
+    constructor(connectors) { this.c = connectors; this.id = ''; this.picked = false; }
+    stored() { try { const v = localStorage.getItem(STORE_KEY) || ''; return ID_RE.test(v) ? v : ''; } catch (e) { return ''; } }
+    store(id) { try { if (id) localStorage.setItem(STORE_KEY, id); else localStorage.removeItem(STORE_KEY); } catch (e) { /* storage blocked: the choice is not kept */ } }
+    async locate() {
+      this.id = this.stored();
+      this.picked = !!this.id;
+      if (this.id) return;
+      const found = await this.c.find("title = '" + SHEET_TITLE + "' and mimeType = '" + SHEET_MIME + "' and trashed = false", SHEET_TITLE, SHEET_MIME);
+      if (found.length === 1) { this.id = found[0].id; return; }
+      throw new Stop('crit', found.length ? {
+        title: found.length + ' Sheets are called "' + SHEET_TITLE + '".',
+        detail: 'The page will not guess which one is real. Ask the automation owner to rename or remove the extra copies.',
+        list: found.map((f) => el('span', null, ['Last changed ' + time(f.modifiedTime) + ' · ', el('a', { href: sheetUrl(f.id), target: '_blank', rel: 'noopener', text: 'Open this copy ↗' })])),
+      } : { title: 'No Sheet called "' + SHEET_TITLE + '" is shared with you.', detail: 'Ask the automation owner to share it with you as an editor, then select Reload.' });
+    }
+    async tab(name) {
+      const p = await this.c.call(SHEETS, 'get_values', { spreadsheetId: this.id, range: "'" + name + "'" });
+      if (!p || (p.values !== undefined && !Array.isArray(p.values))) throw { code: 'tool_error', svc: SHEETS };
+      return p.values || [];
+    }
+    async read() {
+      // Items last: a delivery row read here always has its item rows, which were written before it.
+      const deliveries = await this.tab(TAB);
+      return D.parseSheet(deliveries, await this.tab(ITEM_TAB));
+    }
+    append(tab, values) { return this.c.call(SHEETS, 'append_values', { spreadsheetId: this.id, range: "'" + tab + "'!A1", values }); }
+    // The delivery row goes last: until it is there, the change does not count.
+    async add(rows) {
+      for (let i = 0; i < rows.items.length; i += APPEND_ROWS) await this.append(ITEM_TAB, rows.items.slice(i, i + APPEND_ROWS));
+      await this.append(TAB, [rows.delivery]);
+    }
+  }
+
+  /* Names of the people who saved. The Sheet keeps ids only; names are looked up each time the page shows them. */
+  class People {
+    constructor() { this.user = null; this.me = ''; this.names = {}; this.known = false; }
+    async start() {
+      this.user = await window.claude.use('user').catch(() => null);
+      this.me = this.user ? String((await this.user.id()) || '') : '';
+      this.known = true;
+    }
+    name(id) { return this.names[id] || 'Someone'; }
+    node(id) { return el('span', { 'data-who': id, text: this.name(id) }); }
+    async fill() {
+      const nodes = [...document.querySelectorAll('[data-who]')], ids = [...new Set(nodes.map((n) => n.getAttribute('data-who')).filter(Boolean))];
+      if (!this.user || !ids.length) return;
+      const found = await this.user.profiles(ids);
+      ids.forEach((id) => { this.names[id] = (found[id] && found[id].name) || ''; });
+      nodes.forEach((n) => { n.textContent = this.name(n.getAttribute('data-who')); });
+    }
+  }
+
+  const STATUS = { upcoming: ['Upcoming', 'info'], part: ['Part arrived', 'info'], arrived: ['Arrived', 'good'], early: ['Arrived early', 'good'],
+    late: ['Late', 'crit'], not_coming: ['Not coming', 'warn'], gone: ['Order cancelled or removed in AutoCount', 'warn'] };
+  const CHECKS = { over: 'Entries cover more than is still open: check', reversed: 'Receipt reversed in AutoCount: check',
+    unsure: 'Goods arrived, but it is not clear for which entry: check',
+    no_link: 'Goods with no order link used up units marked as not coming here, but may be for another order: check',
+    no_link_other: 'Goods with no order link were counted on another order, but may be for this one: check' };
+  function statusChip(d) { return chip(d.status === 'late' ? 'Late ' + count(d.lateDays, 'day', 'days') : STATUS[d.status][0], STATUS[d.status][1]); }
+
+  /* A sortable table. columns: {label, num, cell(row) -> node or text, value(row) -> what it sorts and exports by}. */
+  function tableNode(columns, rows, sort, onSort) {
+    const head = columns.map((c, i) => {
+      const on = sort && sort.col === i;
+      const label = on ? c.label + (sort.dir === 1 ? ' ▲' : ' ▼') : c.label;
+      return el('th', { class: c.num ? 'num' : '', scope: 'col', 'aria-sort': on ? (sort.dir === 1 ? 'ascending' : 'descending') : 'none' },
+        [onSort ? button(label, '', () => onSort(i), { 'data-sort': String(i) }) : label]);
+    });
+    return el('table', null, [el('thead', null, [el('tr', null, head)]), el('tbody', null, rows.map((r) => el('tr', null, columns.map((c) => {
+      const shown = c.cell ? c.cell(r) : c.value(r);
+      const blank = shown === '' || shown === null || (Array.isArray(shown) && !shown.some(Boolean));
+      return el('td', { class: (c.num ? 'num' : '') + (blank ? ' blank' : ''), 'data-label': c.label },
+        [el('div', null, Array.isArray(shown) ? shown : [shown])]);
+    }))))]);
+  }
+  function sorted(columns, rows, sort) {
+    if (!sort) return rows;
+    const c = columns[sort.col], cells = rows.map((r) => T.cellValue(c.value(r), c.key ? c.key(r) : null));
+    return T.sortOrder(cells, null, sort.dir, c.key ? 'num' : T.columnKind(c.num, cells)).map((i) => rows[i]);
+  }
+
+  /* The page. Everything it needs comes in: the order file, the Sheet, the people. */
+  class App {
+    constructor(deps) {
+      Object.assign(this, deps);
+      this.view = null; this.book = null; this.busy = false; this.refused = false;
+      this.tab = 'vendor'; this.page = 0; this.sort = { vendor: null, history: null };
+      this.form = null; this.notice = null; this.exportRows = null;
+    }
+
+    // ----- reading
+    async refresh() {
+      if (!this.sheet.id) await this.sheet.locate();
+      const book = await this.file.read(), sheet = await this.sheet.read();
+      this.book = book;
+      this.view = D.position(book, sheet, D.today(Date.now()));
+    }
+    async load() {
+      setPhase('loading');
+      this.busy = true; this.refused = false; this.notice = null; this.sheet.id = ''; this.file.id = '';
+      $('reloadBtn').disabled = true;
+      this.message('', { title: 'Reading the orders and the dates…' });
+      try {
+        await this.refresh();
+        this.busy = false;
+        this.message();
+        $('work').hidden = false;
+        this.render();
+        setPhase('ready');
+      } catch (err) {
+        this.busy = false;
+        this.stop(err);
+      }
+      $('reloadBtn').disabled = false;
+    }
+    // Without the dates the counts would mislead ("no date yet" on everything), so nothing is shown.
+    stop(err) {
+      $('work').hidden = true;
+      this.header();
+      if (err instanceof Stop) this.message(err.kind, err.parts);
+      else this.message('crit', errorParts(err));
+      setPhase('stopped');
+    }
+    message(kind, parts) {
+      $('pageMsg').replaceChildren(...(parts ? [msgBox(kind, parts)] : []));
+      $('pageMsg').hidden = !parts;
+    }
+    canSave() { return !!this.people.me && !this.refused; }
+
+    // ----- drawing
+    header() {
+      $('dataAt').textContent = this.book ? 'AutoCount data as of ' + time(this.book.asOf) : 'AutoCount data not read';
+      $('sheetLine').textContent = this.sheet.picked ? 'Dates from a Sheet chosen by hand in this browser' : 'Dates from the Sheet "' + SHEET_TITLE + '"';
+      $('sheetLink').hidden = !this.sheet.id;
+      if (this.sheet.id) $('sheetLink').href = sheetUrl(this.sheet.id);
+    }
+    render() {
+      const v = this.view, t = v.totals;
+      this.header();
+      this.notices();
+      for (const [id, n] of [['tOpen', t.open], ['tDated', t.dated], ['tUndated', t.undated], ['tLate', t.late], ['tNot', t.notComing]]) $(id).textContent = units(n);
+      $('lateTile').classList.toggle('some', t.late > 0);
+      this.options('fVendor', 'All vendors', [...new Set(v.orders.map((o) => o.vendor).concat(v.history.map((h) => h.vendor)))]);
+      this.options('fBrand', 'All brands', [...new Set(v.orders.flatMap((o) => o.lines.map((l) => l.brand)))]);
+      this.draw();
+    }
+    options(id, all, values) {
+      const now = $(id).value, list = values.filter(Boolean).sort();
+      $(id).replaceChildren(el('option', { value: '', text: all }), ...list.map((x) => el('option', { value: x, text: x })));
+      $(id).value = list.includes(now) ? now : '';
+    }
+    notices() {
+      const v = this.view, out = [];
+      if (this.notice) out.push(msgBox(this.notice[0], this.notice[1]));
+      if (D.isStale(this.book, Date.now())) {
+        out.push(msgBox('warn', { title: 'AutoCount data is old: ' + time(this.book.asOf) + '.', detail: 'It should be renewed every hour. Goods received since then are not counted yet.' }));
+      }
+      if (this.people.known && !this.canSave()) {
+        out.push(msgBox('warn', { title: 'You can look, but not save.', detail: this.refused ? 'Google Sheets refused your save. Ask the automation owner to share the Sheet with you as an editor, then select Reload.'
+          : 'This view cannot tell who you are, and every date is saved under a name. Open the page on claude.ai while signed in.' }));
+      }
+      if (v.faults.length) {
+        out.push(msgBox('crit', { title: count(v.faults.length, 'order is', 'orders are') + ' left out: the page could not work out ' + (v.faults.length === 1 ? 'its' : 'their') + ' counts.',
+          detail: 'Every number here is without ' + (v.faults.length === 1 ? 'it' : 'them') + '. The other orders are right, and nothing in the Sheet is lost. Tell the automation owner.',
+          list: v.faults.slice(0, 10).map((f) => f.no + ' · ' + f.vendor).concat(v.faults.length > 10 ? ['and ' + (v.faults.length - 10) + ' more'] : []) }));
+      }
+      if (v.gaps.length) {
+        out.push(msgBox('warn', { title: 'Saving is off: the Sheet has an empty row between its rows.', detail: 'A save could write over the rows below it. Ask the automation owner to delete the empty row, then select Reload.',
+          list: v.gaps.map((g) => g.tab + ' row ' + g.row + ' is empty') }));
+      }
+      if (v.problems.length) {
+        out.push(msgBox('warn', { title: count(v.problems.length, 'Sheet row was', 'Sheet rows were') + ' changed by hand and cannot be read.',
+          detail: 'They are left out here. Restore them from the Sheet\'s version history.',
+          list: v.problems.slice(0, 10).map((p) => p.tab + ' row ' + p.row + ': ' + p.why).concat(v.problems.length > 10 ? ['and ' + (v.problems.length - 10) + ' more'] : []) }));
+      }
+      $('notices').replaceChildren(...out);
+      $('notices').hidden = !out.length;
+    }
+    filters() {
+      return { text: $('fText').value.trim().toLowerCase(), vendor: $('fVendor').value, brand: $('fBrand').value, show: $('fShow').value };
+    }
+    lineMatches(l, f, orderNos) {
+      return (!f.brand || l.brand === f.brand) && (!f.show || l[f.show] > 0)
+        && (!f.text || [l.item, l.description, l.colour].concat(orderNos).some((x) => x.toLowerCase().includes(f.text)));
+    }
+    draw() {
+      for (const b of document.querySelectorAll('[data-tab]')) b.setAttribute('aria-selected', String(b.dataset.tab === this.tab));
+      $('view').setAttribute('aria-labelledby', 'tab-' + this.tab);
+      $('fText').placeholder = this.tab === 'history' ? 'Order or note' : 'Order, item or description';
+      $('fBrandBox').hidden = $('fShowBox').hidden = this.tab === 'history';
+      const nodes = this.tab === 'vendor' ? this.vendorView() : this.tab === 'order' ? this.orderView() : this.historyView();
+      $('view').replaceChildren(...nodes);
+      $('exportBtn').hidden = !this.downloads || !this.exportRows;
+      this.lock();
+      this.people.fill();
+    }
+    lock() {
+      for (const b of document.querySelectorAll('[data-write]')) { b.hidden = !this.canSave(); b.disabled = this.busy; }
+      $('reloadBtn').disabled = $('pickBtn').disabled = this.busy;
+    }
+    pager(total, size, noun) {
+      const pages = Math.max(Math.ceil(total / size), 1);
+      this.page = Math.min(this.page, pages - 1);
+      if (pages === 1) return null;
+      const go = (step) => () => { this.page += step; this.draw(); $('view').scrollIntoView(); };
+      const back = button('Previous', 'quiet', go(-1)), next = button('Next', 'quiet', go(1), { id: 'nextPage' });
+      back.disabled = this.page === 0;
+      next.disabled = this.page === pages - 1;
+      return el('div', { class: 'pager' }, [back, noun + ' ' + units(this.page * size + 1) + ' to ' + units(Math.min((this.page + 1) * size, total)) + ' of ' + units(total), next]);
+    }
+    sortBy(name) { return (col) => { const now = this.sort[name]; this.sort[name] = { col, dir: T.nextDir(now, col) }; this.page = 0; this.draw(); }; }
+
+    vendorView() {
+      const f = this.filters(), itemChecks = (i, vendor) => new Set(this.view.orders.filter((o) => o.vendor === vendor).flatMap((o) => o.lines.filter((l) => l.item === i.item && l.check).map((l) => l.check)));
+      const columns = [
+        { label: 'Item', value: (i) => i.item }, { label: 'Description', value: (i) => i.description },
+        { label: 'Size', value: (i) => i.size, key: (i) => (typeof i.sizeOrder === 'number' ? i.sizeOrder : null) }, { label: 'Colour', value: (i) => i.colour },
+        { label: 'Still to arrive', num: true, value: (i) => units(i.open) }, { label: 'No date yet', num: true, value: (i) => units(i.undated) },
+        { label: 'Per order: open (dated / no date)', value: (i) => i.orders.map((o) => this.perOrder(o)).join('; '),
+          cell: (i) => i.orders.map((o) => el('span', { class: 'line', text: this.perOrder(o) })) },
+        { label: 'Next date', value: (i) => (i.next ? day(i.next) : ''),
+          cell: (i) => [i.next ? el('span', { class: 'line', text: day(i.next) }) : null, i.late > 0 ? chip(units(i.late) + ' late', 'crit') : null,
+            ...[...itemChecks(i, i.vendor)].map((c) => chip(CHECKS[c], 'warn'))] },
+      ];
+      const groups = this.view.vendors.filter((v) => !f.vendor || v.name === f.vendor).map((v) => {
+        const rows = v.items.filter((i) => this.lineMatches(i, f, i.orders.map((o) => o.no))).map((i) => Object.assign({ vendor: v.name }, i));
+        return { name: v.name, rows: sorted(columns, rows, this.sort.vendor) };
+      }).filter((g) => g.rows.length);
+      const all = groups.flatMap((g) => g.rows), pager = this.pager(all.length, ROWS_PER_PAGE, 'Items');
+      const shown = new Set(all.slice(this.page * ROWS_PER_PAGE, (this.page + 1) * ROWS_PER_PAGE));
+      this.exportRows = all.length ? { name: 'By vendor', columns: [{ label: 'Vendor', value: (r) => r.vendor }].concat(columns), rows: all } : null;
+      const sum = (rows, k) => units(rows.reduce((n, r) => n + r[k], 0));
+      const cards = groups.map((g) => {
+        const rows = g.rows.filter((r) => shown.has(r));
+        return rows.length ? el('section', { class: 'card' }, [
+          el('div', { class: 'card-head' }, [el('h2', { text: g.name }),
+            el('span', { class: 'sub', text: sum(g.rows, 'open') + ' still to arrive · ' + sum(g.rows, 'dated') + ' with a date · ' + sum(g.rows, 'undated') + ' no date yet' + (g.rows.some((r) => r.notComing) ? ' · ' + sum(g.rows, 'notComing') + ' not coming' : '') })]),
+          tableNode(columns, rows, this.sort.vendor, this.sortBy('vendor'))]) : null;
+      }).filter(Boolean);
+      if (!cards.length) cards.push(el('p', { class: 'card empty', text: 'Nothing still to arrive matches.' }));
+      return cards.concat(pager || [], this.noOrderCard(f) || []);
+    }
+    perOrder(o) { return o.no + ': ' + units(o.open) + ' (' + units(o.dated) + ' / ' + units(o.undated) + ')'; }
+    noOrderCard(f) {
+      const rows = this.view.noOrder.filter((n) => (!f.vendor || n.vendor === f.vendor) && (!f.text || n.item.toLowerCase().includes(f.text)));
+      if (!rows.length || f.brand || f.show) return null;
+      return el('section', { class: 'card', id: 'noOrder' }, [el('h2', { text: 'Received with no order' }),
+        el('p', { class: 'sub', text: 'Goods receipts AutoCount did not make from an order, and that no open order of the same item and vendor can take. They change no count here.' }),
+        tableNode([{ label: 'Received', value: (n) => day(n.day) }, { label: 'Vendor', value: (n) => n.vendor }, { label: 'Item', value: (n) => n.item }, { label: 'Units', num: true, value: (n) => units(n.units) }], rows)]);
+    }
+
+    orderView() {
+      const f = this.filters();
+      const list = this.view.orders.filter((o) => (!f.vendor || o.vendor === f.vendor) && o.lines.some((l) => this.lineMatches(l, f, [o.no])));
+      const gone = this.view.deliveries.filter((d) => d.status === 'gone' && (!f.vendor || d.vendor === f.vendor) && (!f.text || d.poNo.toLowerCase().includes(f.text)));
+      const pager = this.pager(list.length, ORDERS_PER_PAGE, 'Orders');
+      const itemColumns = this.itemColumns();
+      const lines = list.flatMap((o) => o.lines.filter((l) => this.lineMatches(l, f, [o.no])).map((l) => Object.assign({ vendor: o.vendor, no: o.no }, l)));
+      this.exportRows = lines.length ? { name: 'By order', columns: [{ label: 'Vendor', value: (l) => l.vendor }, { label: 'Order', value: (l) => l.no }].concat(itemColumns,
+        [{ label: 'Received with no order link', num: true, value: (l) => units(l.unlinked) }, { label: 'Received by invoice', num: true, value: (l) => units(l.invoiced) }]), rows: lines } : null;
+      const cards = list.slice(this.page * ORDERS_PER_PAGE, (this.page + 1) * ORDERS_PER_PAGE).map((o) => this.orderCard(o, f, itemColumns));
+      if (!cards.length) cards.push(el('p', { class: 'card empty', text: 'No order matches.' }));
+      if (gone.length && !f.brand && !f.show) {
+        cards.push(el('section', { class: 'card', id: 'gone' }, [el('h2', { text: 'Orders cancelled or removed in AutoCount' }),
+          el('p', { class: 'sub', text: 'These dates count nowhere. Remove them once checked; History keeps them.' }),
+          el('div', { class: 'deliveries' }, gone.map((d) => this.deliveryRow(d, d.vendor + ' · ' + d.poNo)))]));
+      }
+      return cards.concat(pager || []);
+    }
+    itemColumns() {
+      return [
+        { label: 'Item', value: (l) => l.item }, { label: 'Description', value: (l) => l.description }, { label: 'Size', value: (l) => l.size }, { label: 'Colour', value: (l) => l.colour },
+        { label: 'Ordered', num: true, value: (l) => units(l.ordered) },
+        { label: 'Received', num: true, value: (l) => units(l.received), cell: (l) => [units(l.received), ...this.receivedNotes(l)] },
+        { label: 'Still to arrive', num: true, value: (l) => units(l.open) }, { label: 'With a date', num: true, value: (l) => units(l.dated) },
+        { label: 'No date yet', num: true, value: (l) => units(l.undated) },
+        { label: 'Next date', value: (l) => (l.next ? day(l.next) : ''), cell: (l) => [l.next ? day(l.next) : '', l.check ? el('div', null, [chip(CHECKS[l.check], 'warn')]) : null] },
+      ];
+    }
+    // Units placed on an order by a rule, not by AutoCount, are always named, so staff can see when the rule is wrong.
+    receivedNotes(l) {
+      const last = l.receipts[l.receipts.length - 1];
+      return [last ? 'last ' + day(last.day) : '', l.unlinked ? units(l.unlinked) + ' with no order link' : '', l.invoiced ? units(l.invoiced) + ' by invoice' : '']
+        .filter(Boolean).map((text) => el('div', { class: 'sub', text }));
+    }
+    orderCard(o, f, columns) {
+      const mine = this.view.deliveries.filter((d) => d.poKey === o.key), room = o.undated > 0;
+      const rows = o.lines.filter((l) => this.lineMatches(l, f, [o.no]));
+      const more = el('details', null, [el('summary', { text: 'Items on this order (' + rows.length + ')' })]);
+      more.addEventListener('toggle', () => { if (more.open && more.children.length === 1) more.appendChild(tableNode(columns, rows)); });
+      const over = o.lines.some((l) => l.check === 'over'), unlinked = o.lines.reduce((n, l) => n + l.unlinked, 0);
+      return el('section', { class: 'card', 'data-order': o.key }, [
+        el('div', { class: 'card-head' }, [
+          el('div', null, [el('h2', { text: o.no }), el('p', { class: 'sub', text: o.vendor + ' · ordered ' + day(o.day) })]),
+          room ? el('div', { class: 'btns' }, [
+            button('Mark as not coming', 'quiet', () => this.openForm({ state: 'not_coming', poKey: o.key }), { 'data-write': '', 'data-drop': o.key }),
+            button('Add expected delivery', '', () => this.openForm({ state: 'active', poKey: o.key }), { 'data-write': '', 'data-add': o.key })]) : null]),
+        el('p', { text: units(o.open) + ' still to arrive · ' + units(o.dated) + ' with a date · ' + units(o.undated) + ' no date yet' + (o.notComing ? ' · ' + units(o.notComing) + ' not coming' : '') }),
+        unlinked ? el('p', { class: 'sub', text: count(unlinked, 'unit', 'units') + ' received with no order link ' + (unlinked === 1 ? 'is' : 'are') + ' counted on this order, the oldest open one for the item.' }) : null,
+        over ? el('div', null, [chip(CHECKS.over, 'warn')]) : null,
+        this.checkBox(o),
+        mine.length ? el('div', { class: 'deliveries' }, mine.map((d) => this.deliveryRow(d))) : el('p', { class: 'empty', text: 'No expected delivery entered yet.' }),
+        more]);
+    }
+    // Every item the data cannot settle, by name, so a person can. The other order of a receipt with no link has no button: it goes with the first.
+    checkBox(o) {
+      const lines = o.lines.filter((l) => l.check && l.check !== 'over');
+      return lines.length ? msgBox('warn', { title: count(lines.length, 'item needs', 'items need') + ' a check.', detail: 'Correct the entries first if they are wrong. "Mark as checked" changes no count.',
+        list: lines.slice(0, 10).map((l) => el('span', null, [l.item + ': ' + CHECKS[l.check] + ' ', D.SETTLED_BY_HAND.includes(l.check)
+          ? button('Mark as checked', 'link', () => this.askCheck(o, l), { 'data-write': '', 'data-check': o.key + '|' + l.item, 'aria-label': 'Mark ' + l.item + ' on ' + o.no + ' as checked' }) : null]))
+          .concat(lines.length > 10 ? ['and ' + (lines.length - 10) + ' more'] : []) }) : null;
+    }
+    deliveryRow(d, title) {
+      const items = d.items.filter((i) => i.left > 0 || i.arrived > 0);
+      const amount = d.status === 'arrived' || d.status === 'early' ? (d.arrived ? units(d.arrived) + ' arrived' : 'all received') + (d.arrivedDay ? ' on ' + day(d.arrivedDay) : '')
+        : count(d.left, 'unit', 'units') + (d.status === 'not_coming' || d.status === 'gone' ? '' : ' to come') + (d.arrived ? ', ' + units(d.arrived) + ' arrived' : '');
+      const list = el('details', null, [el('summary', { text: count(items.length, 'item', 'items') })]);
+      list.addEventListener('toggle', () => {
+        if (list.open && list.children.length === 1) list.appendChild(tableNode([{ label: 'Item', value: (i) => i.item }, { label: 'To come', num: true, value: (i) => units(i.left) },
+          { label: 'Arrived', num: true, value: (i) => units(i.arrived) }, { label: 'On', value: (i) => (i.day ? day(i.day) : '') }], items));
+      });
+      const clash = d.choices.length ? msgBox('warn', { title: 'Two changes at once.', detail: 'Two people changed this delivery in the same moment. Both are kept; the later one counts until someone picks.',
+        list: d.choices.map((c) => el('span', null, [this.people.node(c.by), ', ' + time(c.at) + ': ' + (c.state === 'removed' ? 'removed it' : (c.date ? day(c.date) + ', ' : '') + count(c.units, 'unit', 'units') + (c.note ? ', "' + c.note + '"' : '')) + ' ',
+          button('Keep this', 'link', () => this.keep(d, c), { 'data-write': '', 'data-keep': c.change })])) }) : null;
+      const label = (d.date ? day(d.date) + ', ' : '') + d.poNo;
+      const change = d.left > 0 && d.status !== 'gone' && d.state !== 'removed', remove = d.state !== 'removed' && (d.left > 0 || d.status === 'gone');
+      return el('div', { class: 'delivery', 'data-delivery': d.id }, [
+        el('div', { class: 'what' }, [
+          title ? el('span', { text: title }) : null,
+          el('div', { class: 'when' }, [d.date ? el('span', { text: day(d.date) }) : null, d.state === 'removed' ? chip('Removed', 'info') : statusChip(d), el('span', { text: amount })]),
+          d.note ? el('span', { class: 'note', text: d.note }) : null,
+          el('span', { class: 'sub' }, ['Saved by ', this.people.node(d.by), ', ' + time(d.at)]),
+          clash, items.length ? list : null]),
+        el('div', { class: 'btns' }, [
+          change ? button('Change', 'quiet', () => this.openForm({ id: d.id, state: d.state, poKey: d.poKey }), { 'data-write': '', 'data-change': d.id, 'aria-label': 'Change ' + label }) : null,
+          remove ? button('Remove', 'danger', () => this.askRemove(d, label), { 'data-write': '', 'data-remove': d.id, 'aria-label': 'Remove ' + label }) : null])]);
+    }
+
+    historyView() {
+      const f = this.filters(), words = { added: 'Added', changed: 'Changed', removed: 'Removed', not_coming: 'Marked as not coming', checked: 'Marked as checked' };
+      const say = (s) => (s ? (s.date ? day(s.date) + ', ' : '') + count(s.units, 'unit', 'units') + (s.note ? ', "' + s.note + '"' : '') : '');
+      const orderNo = (h) => { const o = this.book.orders.get(h.poKey); return o ? o.no : h.poNo; };
+      const columns = [
+        { label: 'When', value: (h) => time(h.at), key: (h) => Math.round(Date.parse(h.at) / 1000) },
+        { label: 'Who', value: (h) => this.people.name(h.by), cell: (h) => this.people.node(h.by) },
+        { label: 'What', value: (h) => words[h.what] }, { label: 'Order', value: orderNo }, { label: 'Vendor', value: (h) => h.vendor },
+        { label: 'Before', value: (h) => say(h.before) }, { label: 'After', value: (h) => (h.item ? h.item + ': ' + CHECKS[h.check] : say(h.after)) }];
+      const rows = sorted(columns, this.view.history.filter((h) => (!f.vendor || h.vendor === f.vendor)
+        && (!f.text || [orderNo(h), h.before && h.before.note, h.after && h.after.note].some((x) => String(x || '').toLowerCase().includes(f.text)))), this.sort.history);
+      const pager = this.pager(rows.length, ROWS_PER_PAGE, 'Changes');
+      this.exportRows = rows.length ? { name: 'History', columns: columns.map((c) => ({ label: c.label, value: c.value })), rows } : null;
+      return [el('section', { class: 'card' }, [el('h2', { text: 'History' }), el('p', { class: 'sub', text: 'Every saved change, newest first. Nothing is ever deleted.' }),
+        rows.length ? tableNode(columns, rows.slice(this.page * ROWS_PER_PAGE, (this.page + 1) * ROWS_PER_PAGE), this.sort.history, this.sortBy('history'))
+          : el('p', { class: 'empty', text: 'No change matches.' })])].concat(pager || []);
+    }
+
+    async export() {
+      const e = this.exportRows, sheet = T.sheet({ name: e.name, columns: e.columns.map((c) => ({ label: c.label, num: c.num })), rows: e.rows.map((r) => e.columns.map((c) => c.value(r))) });
+      try {
+        await this.downloads.save({ filename: T.fileName(['XB Expected deliveries', e.name, this.view.day]), data: X.build({ sheets: [sheet] }) });
+      } catch (err) {
+        if (err && err.code === 'declined') return;
+        this.notice = ['warn', { title: 'The Excel file was not saved.', detail: 'Try again, or open the page in a browser on a computer.', code: 'Code: ' + ((err && err.code) || 'unavailable') }];
+        this.notices();
+      }
+    }
+
+    // ----- the form
+    openForm(target) {
+      const own = target.id ? this.view.byId[target.id] : null, order = this.view.orders.find((o) => o.key === target.poKey);
+      const coming = target.state === 'active';
+      const mine = new Map(own ? own.items.filter((i) => i.left > 0).map((i) => [i.item, i.left]) : []);
+      this.form = { id: target.id || null, basedOn: own ? own.heads : [], poKey: target.poKey, state: target.state, picks: new Map(mine), seen: D.shown(this.view, target.poKey, target.id) };
+      $('formTitle').textContent = !coming ? (own ? 'Change what is not coming' : 'Mark as not coming') : own ? 'Change expected delivery' : 'Add expected delivery';
+      $('formIntro').textContent = order.no + ' · ' + order.vendor + (coming ? '' : ' · These units leave "No date yet" and are shown apart. AutoCount is not changed.');
+      $('dateBox').hidden = !coming;
+      $('noteBox').style.gridColumn = coming ? '' : '1 / -1';
+      $('fDate').value = own ? own.date : '';
+      $('fDate').min = own && own.date < this.view.day ? own.date : this.view.day;
+      $('noteLabel').textContent = coming ? 'Note (optional)' : 'Why are they not coming?';
+      $('fNote').value = own ? own.note : '';
+      $('pickText').value = '';
+      this.formError();
+      this.formRows();
+      this.show('formOverlay', coming ? 'fDate' : 'fNote');
+    }
+    // The order's items this delivery can hold, with the units it may take now.
+    formRows() {
+      const f = this.form, order = this.view.orders.find((o) => o.key === f.poKey);
+      f.rows = (order ? order.lines : []).map((l) => ({ line: l, room: D.roomFor(this.view, f.poKey, l.item, f.id) })).filter((r) => r.room > 0 || f.picks.has(r.line.item));
+      this.drawPicks();
+    }
+    // After a refused save the form shows the counts just read: units nobody typed follow them, typed ones stay.
+    // Only a refusal that names the new counts settles them: after any other one the next save is still checked
+    // against the counts this person last saw.
+    followCounts(moved) {
+      const f = this.form;
+      for (const m of moved) {
+        const units = f.picks.get(m.item), row = f.rows.find((r) => r.line.item === m.item), own = units === m.was.left;
+        if (units === undefined || (!own && !(row && units === row.room))) continue;
+        const now = own ? m.now.left : D.roomFor(this.view, f.poKey, m.item, f.id);
+        if (now > 0) f.picks.set(m.item, now); else f.picks.delete(m.item);
+      }
+      if (moved.length) f.seen = D.shown(this.view, f.poKey, f.id);
+      this.formRows();
+    }
+    shownPicks() {
+      const text = $('pickText').value.trim().toLowerCase();
+      return this.form.rows.filter((r) => [r.line.item, r.line.description, r.line.size, r.line.colour, r.line.brand].join(' ').toLowerCase().includes(text));
+    }
+    drawPicks() {
+      const f = this.form, rows = this.shownPicks();
+      $('picks').replaceChildren(...rows.slice(0, PICK_ROWS).map((r, n) => {
+        const item = r.line.item, on = f.picks.has(item);
+        const box = el('input', { type: 'checkbox', id: 'pick-' + n, 'data-pick': item });
+        const number = el('input', { type: 'number', min: '1', step: 'any', inputmode: 'numeric', 'data-units': item, 'aria-label': 'Units of ' + item });
+        box.checked = on;
+        number.value = on && !Number.isNaN(f.picks.get(item)) ? f.picks.get(item) : '';
+        box.addEventListener('change', () => { if (box.checked) f.picks.set(item, r.room); else f.picks.delete(item); number.value = box.checked ? r.room : ''; this.countPicks(); });
+        number.addEventListener('input', () => { if (number.value.trim() === '' ) f.picks.set(item, NaN); else f.picks.set(item, Number(number.value)); box.checked = true; this.countPicks(); });
+        const about = [r.line.description, r.line.size, r.line.colour].filter(Boolean).join(' · ');
+        return el('div', { class: 'pick' }, [box, el('label', { for: 'pick-' + n }, [item, el('span', { class: 'sub', text: (about ? about + ' · ' : '') + 'up to ' + units(r.room) })]), number]);
+      }), ...(rows.length > PICK_ROWS ? [el('p', { class: 'pick sub', text: 'First ' + PICK_ROWS + ' of ' + rows.length + '. Type above to find the rest.' })] : []),
+      ...(rows.length ? [] : [el('p', { class: 'pick sub', text: 'No item matches.' })]));
+      this.countPicks();
+    }
+    countPicks() {
+      const list = [...this.form.picks.values()];
+      $('pickCount').textContent = count(list.length, 'item', 'items') + ' picked, ' + count(list.reduce((n, u) => n + (u || 0), 0), 'unit', 'units');
+    }
+    pick(rows) { rows.forEach((r) => { if (r.room > 0 && !this.form.picks.has(r.line.item)) this.form.picks.set(r.line.item, r.room); }); this.drawPicks(); }
+    formError(parts) {
+      $('formErr').replaceChildren(...(parts ? [msgBox('crit', parts)] : []));
+      $('formErr').hidden = !parts;
+      if (parts) $('formErr').scrollIntoView({ block: 'nearest' });
+    }
+    async saveForm() {
+      const f = this.form;
+      const draft = { id: f.id, basedOn: f.basedOn, seen: f.seen, poKey: f.poKey, state: f.state, date: f.state === 'active' ? $('fDate').value : '', note: $('fNote').value.trim(), items: Object.fromEntries(f.picks) };
+      this.formError();
+      const errors = await this.save(draft);
+      if (!errors) { this.hide('formOverlay'); this.form = null; return; }
+      const newer = errors.some((e) => e.code === 'newer'), theirs = newer ? this.view.byId[f.id] : null;
+      this.formError({ title: newer ? 'Someone changed this delivery after you opened it. Nothing was saved.' : errors[0].title || 'Not saved yet.',
+        list: newer ? [el('span', null, ['Now: ' + (theirs.state === 'removed' ? 'removed' : (theirs.date ? day(theirs.date) + ', ' : '') + count(theirs.left, 'unit', 'units') + (theirs.note ? ', "' + theirs.note + '"' : '')) + ', saved by ', this.people.node(theirs.by), ' at ' + time(theirs.at)])]
+          : this.errorLines(errors),
+        next: newer && theirs.state !== 'removed' && theirs.left > 0 && theirs.status !== 'gone' ? [button('Load their version', 'quiet', () => this.openForm({ id: f.id, state: theirs.state, poKey: f.poKey }), { id: 'loadTheirs' })] : [] });
+      if (!newer && errors[0].code !== 'page_fault') this.followCounts(errors.flatMap((e) => (e.code === 'changed' ? e.items : [])));
+      this.people.fill();
+    }
+    errorLines(errors, confirmed) {
+      const spread = (i) => [['dated', 'with a date'], ['undated', 'with no date yet'], ['notComing', 'not coming']].filter(([k]) => i.was[k] !== i.now[k])
+        .map(([k, label]) => '; ' + label + ' was ' + units(i.was[k]) + ', now ' + units(i.now[k])).join('');
+      const say = (i) => i.item + (i.was ? ': received was ' + units(i.was.received) + ', now ' + units(i.now.received)
+        + (i.was.left === i.now.left ? '' : '; to come on this delivery was ' + units(i.was.left) + ', now ' + units(i.now.left)) + (confirmed ? spread(i) : '')
+        : i.max === undefined ? '' : ': ' + units(i.units) + ' entered, ' + units(i.max) + ' can still be dated');
+      return errors.flatMap((e) => [e.message].concat((e.items || []).slice(0, 10).map(say), (e.items || []).length > 10 ? ['and ' + (e.items.length - 10) + ' more items'] : []));
+    }
+    askRemove(d, label) {
+      const draft = { id: d.id, basedOn: d.heads, seen: D.shown(this.view, d.poKey, d.id), poKey: d.poKey, state: 'removed' };
+      this.ask('Remove', 'danger', label + ': ' + count(d.left, 'unit goes', 'units go') + ' back to "No date yet". History keeps the entry.', draft);
+    }
+    askCheck(o, l) {
+      this.ask('Mark as checked', '', CHECKS[l.check] + '. ' + l.item + ' on ' + o.no + ': ' + units(l.received) + ' of ' + units(l.ordered) + ' received, ' + units(l.dated) + ' with a date, ' + units(l.undated) + ' with no date yet, '
+        + units(l.notComing) + ' not coming. '
+        + (l.check === 'reversed' ? 'If the receipt is keyed again, it counts where it did before. If the goods will come later, select Cancel and put the units on a delivery instead. ' : '')
+        + 'This says that these counts are right. The check goes, and History keeps your name.',
+        { id: null, basedOn: [], seen: D.shown(this.view, o.key, null), poKey: o.key, state: 'checked', note: l.check, items: { [l.item]: 0 } });
+    }
+    ask(what, look, text, draft) {
+      $('askTitle').textContent = $('askOk').textContent = what;
+      $('askOk').className = look;
+      $('askText').textContent = text;
+      $('askOk').onclick = () => { this.hide('askOverlay'); this.direct(draft); };
+      this.show('askOverlay', 'askCancel');
+    }
+    keep(d, c) {
+      const items = Object.fromEntries(Object.entries(c.items).filter(([, n]) => n > 0));
+      return this.direct({ id: d.id, basedOn: d.heads, seen: D.shown(this.view, d.poKey, d.id, c.change), pick: c.change, poKey: d.poKey, state: c.state, date: c.date, note: c.note, items });
+    }
+    // A save without the form: what is wrong is said at the top of the page.
+    async direct(draft) {
+      const errors = await this.save(draft);
+      if (!errors) return;
+      this.notice = ['crit', { title: errors[0].title || 'Nothing was saved.', list: this.errorLines(errors, draft.state === 'checked') }];
+      this.notices();
+      this.top();
+    }
+
+    // ----- saving: read again, check, add the rows, read back
+    async save(draft) {
+      if (this.busy) return [{ code: 'busy', message: 'The last save is still running.' }];
+      this.setBusy(true);
+      let sent = false;
+      try {
+        try { await this.refresh(); } catch (err) {
+          return [{ code: 'read', message: 'The orders and dates could not be read again, so nothing was saved. ' + (err instanceof Stop ? err.parts.title : errorParts(err).title) }];
+        }
+        const errors = D.checkDraft(this.view, draft);
+        if (errors.length) { this.render(); return errors; }
+        const rows = D.draftRows(this.view, draft, { by: this.people.me, at: D.stamp(Date.now()), change: newId('c'), id: newId('d') });
+        let failed = null;
+        sent = true;
+        try { await this.sheet.add(rows); } catch (err) { failed = err; }
+        let result;
+        try { await this.refresh(); } catch (err) { result = { result: 'unknown', why: err instanceof Stop ? err.parts.title : errorParts(err).title }; }
+        result = result || D.outcome(this.view, rows);
+        if (result.result === 'missing' && failed && failed.code === 'tool_error') this.refused = true;
+        this.notice = this.outcomeNotice(result, failed, draft);
+        this.render();
+        // Not in the Sheet: keep the form open, so nothing typed is lost.
+        if (result.result === 'missing') return [{ code: 'missing', message: this.notice[1].title + ' ' + this.notice[1].detail }].concat(D.changed(this.view, draft));
+        this.top();
+        return null;
+      } catch (err) {
+        return [{ code: 'page_fault', title: sent ? 'The save was sent, but could not be checked.' : 'Nothing was saved.',
+          message: errorParts(err).title + (sent ? ' Select Cancel, then Reload to see whether it is there before you enter it again.' : ' Tell the automation owner.') }];
+      } finally { this.setBusy(false); }
+    }
+    outcomeNotice(o, failed, draft) {
+      if (o.result === 'saved') return ['good', { title: draft.state === 'removed' ? 'Removed.' : draft.state === 'checked' ? 'Marked as checked.' : 'Saved.' }];
+      if (o.result === 'still') return ['warn', { title: 'Saved, but the item needs a check again.', detail: 'Its count changed in the same moment. Look at it once more.' }];
+      if (o.result === 'two_changes') return ['warn', { title: 'Two changes at once.', detail: 'Someone changed the same delivery in the same moment. Both are kept. Open By order and pick the right one.' }];
+      if (o.result === 'over') return ['warn', { title: 'Saved, but the entries for these items now cover more than is still open.', detail: 'Someone saved for the same items in the same moment. Dates and "not coming" count together. Check these items and change or remove one entry.', list: o.items.slice(0, 10) }];
+      if (o.result === 'changed_by_sheet') return ['crit', { title: 'The Sheet changed what was saved.', detail: 'Tell the automation owner: both tabs must be formatted as plain text. Remove this delivery and enter it again after that.' }];
+      if (o.result === 'unknown') return ['crit', { title: 'The save was sent, but could not be checked.', detail: o.why + ' Select Reload to see whether it is there before you enter it again.' }];
+      if (o.result === 'fault') return ['crit', { title: 'The save was sent, but the page could not work out the counts of this order.', detail: 'Do not enter it again. Tell the automation owner.' }];
+      return ['crit', { title: 'Not saved.', detail: failed && failed.code === 'tool_error' ? 'Google Sheets refused it. You may only be able to view the Sheet.' : 'It did not reach the Sheet. Try again.', code: failed ? 'Code: ' + (failed.code || 'upstream_error') : '' }];
+    }
+    setBusy(on) {
+      this.busy = on;
+      setPhase(on ? 'busy' : 'ready');
+      $('formSave').disabled = $('formCancel').disabled = on;
+      $('formSave').textContent = on ? 'Saving…' : 'Save';
+      this.lock();
+    }
+
+    // ----- dialogs
+    show(id, focusId) { this.lastFocus = document.activeElement; $(id).hidden = false; $(focusId).focus(); }
+    hide(id) { $(id).hidden = true; if (this.lastFocus && document.contains(this.lastFocus)) this.lastFocus.focus(); }
+    top() { $('work').scrollIntoView(); }
+    openPick() { $('pickErr').hidden = true; $('pickInput').value = ''; $('pickAuto').hidden = !this.sheet.stored(); this.show('pickOverlay', 'pickInput'); }
+    usePick(text) {
+      const m = /\/spreadsheets\/d\/([A-Za-z0-9_-]+)/.exec(text), id = m ? m[1] : text.trim();
+      if (!ID_RE.test(id)) { $('pickErr').textContent = 'That is not a Google Sheet link.'; $('pickErr').hidden = false; return; }
+      this.sheet.store(id);
+      this.hide('pickOverlay');
+      this.load();
+    }
+
+    wire() {
+      const redraw = () => { this.page = 0; this.draw(); };
+      $('reloadBtn').addEventListener('click', () => { if (!this.busy) this.load(); });
+      for (const b of document.querySelectorAll('[data-tab]')) b.addEventListener('click', () => { this.tab = b.dataset.tab; redraw(); });
+      $('fText').addEventListener('input', redraw);
+      for (const id of ['fVendor', 'fBrand', 'fShow']) $(id).addEventListener('change', redraw);
+      $('exportBtn').addEventListener('click', () => this.export());
+      $('pickText').addEventListener('input', () => this.drawPicks());
+      $('pickAll').addEventListener('click', () => this.pick(this.form.rows));
+      $('pickShown').addEventListener('click', () => this.pick(this.shownPicks()));
+      $('pickNone').addEventListener('click', () => { this.form.picks.clear(); this.formRows(); });
+      $('formSave').addEventListener('click', () => this.saveForm());
+      $('formCancel').addEventListener('click', () => this.hide('formOverlay'));
+      $('askCancel').addEventListener('click', () => this.hide('askOverlay'));
+      $('pickBtn').addEventListener('click', () => this.openPick());
+      $('pickCancel').addEventListener('click', () => this.hide('pickOverlay'));
+      $('pickAuto').addEventListener('click', () => { this.sheet.store(''); this.hide('pickOverlay'); this.load(); });
+      $('pickForm').addEventListener('submit', (e) => { e.preventDefault(); this.usePick($('pickInput').value); });
+      for (const id of ['formOverlay', 'askOverlay', 'pickOverlay']) $(id).addEventListener('keydown', (e) => { if (e.key === 'Escape' && !this.busy) this.hide(id); });
+    }
+  }
+
+  async function start() {
+    const use = (name) => (window.claude && window.claude.use ? window.claude.use(name).catch(() => null) : Promise.resolve(null));
+    setPhase('loading');
+    const mcp = await use('mcp');
+    if (!mcp) {
+      $('pageMsg').replaceChildren(msgBox('warn', { title: 'This view cannot read the orders.', detail: 'Open the page on claude.ai with Google Drive and Google Sheets connected.' }));
+      $('pageMsg').hidden = false;
+      setPhase('stopped');
+      return;
+    }
+    const connectors = new Connectors(mcp), people = new People();
+    const app = new App({ file: new OrderFile(connectors), sheet: new DeliverySheet(connectors), people, downloads: null });
+    app.wire();
+    const redraw = () => { if (app.view && !$('work').hidden) { app.notices(); app.draw(); } };
+    // Either can take a while to answer; the page shows the orders without waiting for them.
+    people.start().catch(() => { people.known = true; }).then(redraw);
+    use('downloads').then((d) => { app.downloads = d; redraw(); });
+    await app.load();
+  }
+  start();
+})();
+</script>

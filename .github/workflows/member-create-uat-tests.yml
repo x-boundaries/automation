@@ -104,6 +104,12 @@ on:
       # Its tracker files and weekly summary (#321 tracking) and their offline test (Windows suite).
       - "scripts/autocount_arap_tracking.py"
       - "tests/test_autocount_arap_tracking.py"
+      # Its account and tax code lists for AP approvals (#197) and their offline test (Windows suite).
+      - "scripts/autocount_ap_lists.py"
+      - "tests/test_autocount_ap_lists.py"
+      # Its purchase documents file for the bill check (#197) and its offline test (Windows suite).
+      - "scripts/autocount_purchase_documents.py"
+      - "tests/test_autocount_purchase_documents.py"
       - "tests/fixtures/arap_dashboard_feed.fake.fixture"
       - "scripts/install_autocount_arap_aging_task.ps1"
       - "config/autocount_arap_aging.example.json"
@@ -196,6 +202,7 @@ on:
       # The courier statements job (#342 S2) reads the status file the courier downloader's daily run
       # writes: its tests pin the checker's copy of that contract (codes, exits, keys) to the downloader
       # and to the shared fixture, and run the real daily run against a fake portal.
+      - "courier-statement-downloader/courier_statement_downloader/drive_copy.py"
       - "courier-statement-downloader/courier_statement_downloader/errors.py"
       - "courier-statement-downloader/courier_statement_downloader/files.py"
       - "courier-statement-downloader/courier_statement_downloader/run.py"
@@ -290,6 +297,13 @@ on:
       - "scripts/dashboard_embed.py"
       - "tests/fixtures/xb_dash_top_harness.html"
       - "tests/test_xb_dash_top.py"
+      # The dashboards' shared look (#292): filter bar, column meanings, table styles. The Windows suite runs
+      # tests/test_xb_look.py (Node plus headless Chrome on the runner image, fake data).
+      - "dashboards/shared/xb_filterbar.js"
+      - "dashboards/shared/xb_columns.js"
+      - "dashboards/shared/xb_look.css"
+      - "tests/fixtures/xb_look_harness.html"
+      - "tests/test_xb_look.py"
       - "tests/test_dashboard_embed.py"
       # Nightly AC2 sales extract (#246 S2). The Windows job's full-repository suite
       # exercises tests/test_autocount_sales_extract.py (fake SQL source, the real builder, temp
@@ -298,11 +312,13 @@ on:
       # request confined to the extract, its installer, example settings, runbook, workflow export or
       # tests must still trigger this workflow. Exact entries, not globs.
       - "scripts/autocount_sales_extract.py"
+      - "scripts/overseas_cost.py"
       - "scripts/install_autocount_sales_extract_task.ps1"
       - "config/autocount_sales_extract.example.json"
       - "docs/autocount2-automation/sales_extract_runbook.md"
       - "n8n-workflows/ac2_sales_alert.workflow.json"
       - "tests/test_autocount_sales_extract.py"
+      - "tests/test_overseas_cost.py"
       - "tests/test_ac2_sales_alert_workflow.py"
       # Weekly sales by channel (#246 SW1). The Windows job's full-repository suite
       # exercises tests/test_sales_weekly.py (fake extract lines through the real S2 builder, temp
@@ -318,6 +334,24 @@ on:
       # runs the task's real events through it and reads its README entry and runbooks. Exact entries.
       - "n8n-workflows/sales_weekly_send.workflow.json"
       - "tests/test_sales_weekly_send_workflow.py"
+      # The monthly stock issue email (#197, #292): its script, installer, example settings, runbook, send
+      # workflow and offline tests (fake AutoCount book, temp folders, fake poster). Exact entries.
+      - "scripts/stock_issues_monthly.py"
+      - "scripts/install_stock_issues_monthly_task.ps1"
+      - "config/stock_issues_monthly.example.json"
+      - "docs/stock_issues_monthly.md"
+      - "n8n-workflows/stock_issues_monthly_send.workflow.json"
+      - "tests/test_stock_issues_monthly.py"
+      - "tests/test_stock_issues_monthly_send_workflow.py"
+      # The hourly restock list and its Monday email (#292): its script, installer, example settings, runbook, the
+      # n8n level reader and offline tests (made-up sheet and stock files, temp folders, fake poster). Exact entries.
+      - "scripts/restock_list.py"
+      - "scripts/install_restock_list_task.ps1"
+      - "config/restock_list.example.json"
+      - "docs/restock_list.md"
+      - "n8n-workflows/reorder_levels_read.workflow.json"
+      - "tests/test_restock_list.py"
+      - "tests/test_reorder_levels_read_workflow.py"
       # Shared Ask Claude engine for the dashboards (#246 Hub L2). The Windows suite runs
       # tests/test_xb_ask.py (Node over fake pages, fake tools and a scripted fake Claude). Exact entries.
       - "dashboards/shared/xb_ask.js"
@@ -335,11 +369,43 @@ on:
       # (Node over the same fake fixture). Exact entries.
       - "dashboards/hub/hub_pdf.js"
       - "tests/test_hub_report.py"
+      # Hub Consignment page (#197 row 13): the month's figures and the vendor's Excel file, which the table and
+      # Excel modules write; the Windows suite runs tests/test_hub_consignment.py (Node over the real builder's fake files).
+      - "dashboards/hub/hub_consignment.js"
+      - "dashboards/hub/hub_tables.js"
+      - "dashboards/hub/hub_xlsx.js"
+      - "tests/test_hub_consignment.py"
+      # The one "How this is worked out" box per table (#292): the Windows suite runs tests/test_hub_notes.py (Node).
+      - "dashboards/hub/hub_notes.css"
+      - "dashboards/hub/hub_notes.js"
+      - "tests/test_hub_notes.py"
+      # Marketplace net sales on the Hub (#520 row 41): the Windows suite runs tests/test_hub_marketplace.py (Node).
+      - "dashboards/hub/hub_marketplace.js"
+      - "tests/test_hub_marketplace.py"
+      # The Hub's design (#292): items and brands for every channel, the Buying views, column words, the report
+      # and its kept versions. The Windows suite runs the tests below (Node over fake data). Exact entries.
+      - "dashboards/hub/hub_brands.js"
+      - "dashboards/hub/hub_buying.js"
+      - "dashboards/hub/hub_words.js"
+      - "dashboards/hub/hub_look.css"
+      - "dashboards/hub/hub_report_out.js"
+      - "dashboards/hub/hub_report_view.js"
+      - "tests/test_hub_brands.py"
+      - "tests/test_hub_buying.py"
+      - "tests/test_hub_words.py"
       # AP approvals page (#117). The Windows suite runs tests/test_ap_approval_page.py (the real page in headless
       # Chrome on the runner image behind fake Google Drive and Sheets connectors, fake rows). Exact entries.
       - "dashboards/ap_approvals/approval_page.html"
       - "tests/test_ap_approval_page.py"
       - "tests/fixtures/ap_approval_page_stub.js"
+      - "dashboards/shared/xb_ap_pages.css"
+      - "tests/fixtures/ap_approval_page_before.fake.fixture"
+      # AR AP Tracker page (#292): the Windows suite runs tests/test_arap_tracker_page.py (headless Chrome, fake file).
+      - "dashboards/arap_tracker/arap_tracker.html"
+      - "tests/test_arap_tracker_page.py"
+      - "tests/fixtures/arap_tracker_page_stub.js"
+      - "tests/fixtures/arap_tracker_page_before.fake.fixture"
+      - "tests/fixtures/fake_sample_limits.js"
       # The page's column lists must equal the shared Sheet contract (#197 v2): a header change there reruns it.
       - "n8n-workflows/shared/xb_ap_approvals.js"
   workflow_dispatch:

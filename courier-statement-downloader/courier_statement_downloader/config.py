@@ -112,6 +112,7 @@ class Config:
     label: str
     state_dir: Path
     staging_dir: Path
+    drive_dir: Path | None   # the shared drive folder each filed statement is copied to; None: no copy
     step_ms: int
     download_ms: int
 
@@ -194,10 +195,10 @@ class _Reader:
             raise self.fail(where + " must be a short list")
         return tuple(self.host(v, where) for v in value)
 
-    def template(self, value: Any, where: str, *, digits: bool = False, leading_empty: bool = False) -> PathTemplate:
+    def template(self, value: Any, where: str, *, quiet: bool = False, leading_empty: bool = False) -> PathTemplate:
         self.text(value, where, 256)
         try:
-            return PathTemplate.parse(value, digits=digits, leading_empty=leading_empty)
+            return PathTemplate.parse(value, digits=quiet, colon=quiet, leading_empty=leading_empty)
         except TemplateError as exc:
             raise self.fail(where + " is not a plain path template") from exc
 
@@ -241,7 +242,7 @@ class _Reader:
                 raise self.fail(where + " renewal entry must pin " + REFRESH_OPERATION + " and nothing else")
             rules.append(WriteRule(entry["purpose"], entry["method"],
                                    self.host(entry["host"], where, allow_digits=quiet),
-                                   self.template(entry["path"], where, digits=quiet), operations))
+                                   self.template(entry["path"], where, quiet=quiet), operations))
         if sum(1 for rule in rules if rule.purpose == REFRESH_PURPOSE) > 1:
             raise self.fail(where + " holds more than one renewal entry")
         return tuple(rules)
@@ -406,7 +407,7 @@ def parse_config(data: Any) -> Config:
     except ValueError as exc:
         raise r.fail("files.label") from exc
 
-    paths = r.obj(top["paths"], {"state_dir", "staging_dir"}, {"state_dir", "staging_dir"}, "paths")
+    paths = r.obj(top["paths"], {"state_dir", "staging_dir", "drive_dir"}, {"state_dir", "staging_dir"}, "paths")
     timeouts = r.obj(top.get("timeouts", {}), {"step_ms", "download_ms"}, set(), "timeouts")
 
     config = Config(
@@ -438,6 +439,7 @@ def parse_config(data: Any) -> Config:
         label=label,
         state_dir=r.folder(paths["state_dir"], "paths.state_dir"),
         staging_dir=r.folder(paths["staging_dir"], "paths.staging_dir"),
+        drive_dir=None if paths.get("drive_dir") is None else r.folder(paths["drive_dir"], "paths.drive_dir"),
         step_ms=r.number(timeouts.get("step_ms", 30000), "timeouts.step_ms", 1000, 120000),
         download_ms=r.number(timeouts.get("download_ms", 60000), "timeouts.download_ms", 1000, 300000),
     )
@@ -447,6 +449,12 @@ def parse_config(data: Any) -> Config:
                          ("the repository clone", REPO_ROOT)):
         if folder_within(config.profile_dir, other) or folder_within(other, config.profile_dir):
             raise r.fail("session.profile_dir must be apart from " + where)
+    # The shared drive folder is read by other people: nothing private, and no git folder, may be in it or around it.
+    for where, other in (("session.profile_dir", config.profile_dir), ("paths.state_dir", config.state_dir),
+                         ("paths.staging_dir", config.staging_dir), ("the repository clone", REPO_ROOT)):
+        if config.drive_dir is not None and (folder_within(config.drive_dir, other)
+                                             or folder_within(other, config.drive_dir)):
+            raise r.fail("paths.drive_dir must be apart from " + where)
     try:
         config.build_guard()
     except ValueError as exc:

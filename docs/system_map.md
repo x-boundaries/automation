@@ -1,6 +1,6 @@
 # System map: the parts, how they connect, and where each can break
 
-Status as of **23 Dec 2026**. This is the one-page picture. What is live, waiting or retired is kept in the [README](../README.md); each part's runbook is linked below. A pull request that adds, moves or switches a part updates this page too.
+Status as of **24 Dec 2026**. This is the one-page picture. What is live, waiting or retired is kept in the [README](../README.md); each part's runbook is linked below. A pull request that adds, moves or switches a part updates this page too.
 
 **In one sentence:** jobs on two machines (the AutoCount server and the server PC) read from Shopify, the shop tills, AutoCount and a few sheets and portals, write files, tags and member types, and report problems to the owner by email.
 
@@ -63,7 +63,7 @@ A dotted line is built but not running yet. If the picture does not show (for ex
 | Part | What it does here | If it stops |
 | --- | --- | --- |
 | Shopify | Web orders, customers, discount codes, tags | No new sign-ups, trip codes or tags; jobs try again on their next run |
-| SiteGiant (an outside service) | Brings Shopee, Lazada and Shopify orders into AutoCount as invoices | Sales look low but no job fails; the check for this is built and switched off |
+| SiteGiant (an outside service) | Brings Shopee, Lazada and Shopify orders into AutoCount as invoices | Sales look low but no job fails; the daily health check warns when no new marketplace or web invoice arrives |
 | Shop tills | Till receipts, saved into AutoCount | In-store sales and trip code uses arrive late |
 | AutoCount server | AutoCount 2 and its scheduled jobs | No new stock, AR/AP, sales or member updates; the last good files stay in Drive |
 | Server PC | n8n and its own scheduled jobs; the Windows user must stay signed in | No alerts, bills, weekly sales, trip codes or health check; no heartbeat email at 07:00 |
@@ -81,11 +81,11 @@ Shopify sign-up -> **member sync** (links it to the AutoCount member, or makes a
 
 | Where it can break | What you see | Who notices |
 | --- | --- | --- |
-| Member sync stops, or cannot reach Shopify or AutoCount | New sign-ups have no AutoCount member | The sync emails its own errors. If the task never starts, only the daily check by hand sees it |
-| Sign-up and AutoCount record keyed more than 60 minutes apart, or an older member signs up online | The two are not linked, so no tag | Staff; the missed-match email is built, not live |
-| Member core paused (now) | No one moves to `MEMBER` by online order | Known; it needs a new start |
+| Member sync stops, or cannot reach Shopify or AutoCount | New sign-ups have no AutoCount member | The sync emails its own errors, and the daily health check sees a task that did not run |
+| Sign-up and AutoCount record keyed more than a day apart, or an older member signs up online | The two are not linked, so no tag | The owner, by the missed-match email |
+| Member core paused (now) | No one moves to `MEMBER` by online order | Known; it needs a new start. The daily health check does not watch it yet |
 | Member removals fails | An expired member stays `MEMBER` | The daily health check |
-| Member tags stops | Tags go out of date; the birthday tag does not change with the month | Only the daily check by hand; its health check row is not switched on yet |
+| Member tags stops | Tags go out of date; the birthday tag does not change with the month | The daily health check |
 
 Runbooks: [member sync](autocount2-automation/member_sync_phase1.md), [member core](autocount2-automation/member_benefits_runbook.md), [member removals](autocount2-automation/member_removals_runbook.md), [member tags](autocount2-automation/member_tags_runbook.md).
 
@@ -97,21 +97,23 @@ Row ticked in the trip code sheet -> **trip discount codes** (n8n makes a Shopif
 | --- | --- | --- |
 | The row has no mobile number of the traveller's own | The row waits as `NEEDS_PHONE` | The trip consultant, in the sheet |
 | n8n is stopped, or cannot read the sheet or Shopify | No new codes | An error email if the run started; the heartbeat email if n8n is down |
-| XT till status stops, or a till sends its receipts late | Shop uses are counted late; it catches up on its next good run | The tool emails its own errors and late tills. If the task never starts, only the daily check by hand sees it |
+| XT till status stops, or a till sends its receipts late | Shop uses are counted late; it catches up on its next good run | The tool emails its own errors and late tills, and the daily health check sees a task that did not run |
 
 Runbooks: [trip discount codes](xt_trip_discount_codes.md), [XT till status](xt_till_status.md).
 
 ### 3. Reports
 
-AutoCount -> **stock** (hourly), **AR/AP** (hourly) and **sales** (nightly) exports -> the company shared drive -> the XB Performance Hub, the AR/AP tracker, the **weekly sales emails** and the **AR/AP emails** (both to the owner's mailbox only for now).
+AutoCount -> **stock** (hourly), **AR/AP** (hourly) and **sales** (nightly) exports -> Google Drive (the company shared drive) -> the XB Performance Hub, the AR/AP tracker, the **weekly sales emails** and the **AR/AP emails** (both to the owner's mailbox only for now).
 
 | Where it can break | What you see | Who notices |
 | --- | --- | --- |
 | An export fails its own checks | Nothing new is published; the last good files stay | An error email, and the daily health check |
-| Drive for desktop stops on the AutoCount server | Files in Drive go stale | An error email ("Drive copy not updated"), and the daily health check |
+| Drive for desktop stops on the AutoCount server | Files in Drive go stale | An error email ("Drive Copy Not Updated"), and the daily health check |
 | Drive for desktop is late on the server PC | The health check or the weekly sales emails see old files | The health check; a held weekly report emails the owner and is tried again hourly until 12:00 |
-| SiteGiant stops sending orders | Marketplace and web sales look low | Whoever reads the sales figures; the health check row for it is built and switched off |
+| SiteGiant stops sending orders | Marketplace and web sales look low | The daily health check (Shopee and Shopify after 48 and 72 hours, Lazada after 96) |
 | A shared folder is moved or its access changes | The Hub, or an export, cannot find its files | The Hub says so when opened; the export emails an error |
+
+The hourly stock export also writes what is still to arrive on open purchase orders. The pages and lists that will use it, or build on the same files, are built and off: the [delivery tracker](delivery_tracker.md) page, the [restock list](restock_list.md) and its Monday email, and the consignment and [monthly stock issue](stock_issues_monthly.md) files.
 
 Runbooks: [stock](autocount2-automation/stock_balance_hourly_runbook.md), [AR/AP](autocount2-automation/arap_aging_runbook.md), [sales extract](autocount2-automation/sales_extract_runbook.md), [weekly sales](sales_weekly.md), [how to read the files](autocount2-automation/AC2_DATA_GUIDE.md).
 
@@ -122,8 +124,8 @@ EnergyGrid portal -> **EnergyGrid bills** (daily) -> Drive and an email. Courier
 | Where it can break | What you see | Who notices |
 | --- | --- | --- |
 | The EnergyGrid portal changes or the run fails | No new bill in Drive | A failure email from the run; the run monitor if it has not reported by 14:00; the daily health check |
-| The courier portal ends the owner's sign-in | The visit stops until the owner signs in again | The daily health check the next morning; its own email is not live yet |
-| The courier portal's page changes | The run stops at its page guard and downloads nothing | The daily health check the next morning |
+| The courier portal ends the owner's sign-in | The visit stops until the owner signs in again | One "please sign in again" email, and the daily health check the next morning |
+| The courier portal's page changes (seen on 23 and 24 Dec 2026) | The run stops at its page guard and downloads nothing | The daily health check the next morning |
 
 Runbooks: [EnergyGrid daily run](../energygrid-bill-downloader/docs/native_daily_claude_free.md), [run monitor](../n8n-workflows/energygrid_local_failure_monitor/README.md), [courier statements](courier_statement_runbook.md).
 
@@ -133,10 +135,10 @@ Supplier's email -> **invoice check** (n8n, off) -> **AP approvals** sheet, wher
 
 | Where it can break | What you see | Who notices |
 | --- | --- | --- |
-| The intake workflows have no mailbox login yet | Nothing enters the chain (true today) | Known; it is the next step |
+| The invoice check has no mailbox login yet and is off | Nothing enters the chain (true today) | Known; it is a later step |
 | An approval is not picked up or AutoCount refuses the login | The invoice waits; the poster tries a refused login again once a night | The daily health check watches the poster |
 
-The Town Council notice and SIMBA invoice intakes are built beside this chain and are off too. Runbooks: [consignment invoice check](consignment_invoice_check.md), [AP approvals](ap_approvals.md), [AP poster](../autocount-ap-poster/README.md), [Town Council notices](town_council_notice_intake.md), [SIMBA invoices](simba_invoice_intake.md).
+The sheet and the queue between the two machines are in the company shared drive; a made-up bill passed from the sheet to the poster and back in dry run on 24 Dec 2026. The Town Council notice and SIMBA invoice intakes, the check of supplier bills for stock and the reader that turns a bill into a form are built beside this chain and are off too. Runbooks: [consignment invoice check](consignment_invoice_check.md), [AP approvals](ap_approvals.md), [AP poster](../autocount-ap-poster/README.md), [Town Council notices](town_council_notice_intake.md), [SIMBA invoices](simba_invoice_intake.md), [stock bills](stock_bills.md), [bill reader](ap_bills_read_invoice.md), [the approvals page](arap_pages.md).
 
 ### 6. The safety net
 
@@ -144,11 +146,11 @@ Most jobs -> an error event or a status file -> **`XB Ops Alert Email`** in n8n 
 
 | Where it can break | What you see | Who notices |
 | --- | --- | --- |
-| The server PC, n8n or the email route is down | No heartbeat email by 07:00, and no other email | The owner, by the missing email. The off-PC watch that would email about it waits for one owner step |
-| The health check itself stops | No `[XB health]` email on Monday by 09:00 | The owner; n8n also checks at 08:15 that the 07:30 result arrived |
-| A task never starts | Nothing is sent by the task itself | The health check, for the jobs it watches. Not yet for member sync, member core, member tags and XT till status |
+| The server PC, n8n or the email route is down | No heartbeat email by 07:00, and no other email | A small Google script outside the PC: it emails the owner when no heartbeat came by about 09:00 |
+| The health check itself stops | No `[ Daily Health ]` email on Monday by 09:00 | The owner; n8n also checks at 08:15 that the 07:30 result arrived |
+| A task never starts | Nothing is sent by the task itself | The health check, for the jobs it watches: all of them except the member core, which is paused |
 
-Runbooks: [daily health check](daily_health_check.md), [alert log table](ops_alert_email_log.md), [accounts notice email](accounts_notice_email.md).
+Runbooks: [daily health check](daily_health_check.md), [heartbeat watch](../apps-script/xb_heartbeat_watch/README.md), [alert log table](ops_alert_email_log.md), [accounts notice email](accounts_notice_email.md).
 
 ## What many chains share
 
@@ -163,6 +165,6 @@ If several things go quiet at once, look here first.
 ## Checking a problem quickly
 
 1. Is there a heartbeat email from 07:00 today? If not, start with the server PC and n8n.
-2. Is there an `[XB alert]` or `[XB health]` email? It names the job, the problem and the next step.
+2. Is there an email whose subject starts with the job's name in brackets, for example `[ Stock Export ]` or `[ Daily Health ]`? It names the problem and the next step ([all the names](email_subjects.md)).
 3. No email but old figures? Open `latest_manifest.json` in the report's Drive folder and read its as-of time ([how fresh each file should be](autocount2-automation/AC2_DATA_GUIDE.md#rules-for-reading)).
 4. Then open that job's runbook above.

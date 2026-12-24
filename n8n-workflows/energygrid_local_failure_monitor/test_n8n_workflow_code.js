@@ -234,12 +234,22 @@ for(const alert of emitted){
   assert.equal(verdict.system,'ENERGYGRID');
   for(const other of otherSystems) assert.ok(![alert.key,alert.short,...alert.lines].join('\n').includes(other));
 }
-// #117 E3c: every emitted alert goes through the sender's subject and render code. The subject is the report
-// title after the alert tag and is the same for every alert of one problem (stream or missed run), whatever its
-// run, date or reference; the email carries the table row, the fixed Next line and at most one caller note.
-const PROBLEM_SUBJECTS={'bill_pending:EB_BILL':'[XB alert] EnergyGrid EB Bill still pending',
-  'bill_pending:TENANT_BILL':'[XB alert] EnergyGrid Tenant Bill still pending',
-  'run_report_missing':'[XB alert] EnergyGrid daily run report missing'};
+// #117 E3c: every emitted alert goes through the sender's subject and render code. The subject comes from the
+// report title and is the same for every alert of one problem (stream or missed run), whatever its run, date or
+// reference; the email carries the table row, the fixed Next line and at most one caller note.
+// #325: the sender owns the subject style, and its file cannot change in one PR with this folder, so its old and
+// its readable style are both listed. The first alert picks the style and every later alert must keep to it.
+// Remove the '[XB alert]' style once the sender on main uses the readable one.
+const SUBJECT_STYLES=[
+  {'bill_pending:EB_BILL':'[XB alert] EnergyGrid EB Bill still pending',
+    'bill_pending:TENANT_BILL':'[XB alert] EnergyGrid Tenant Bill still pending',
+    'run_report_missing':'[XB alert] EnergyGrid daily run report missing'},
+  {'bill_pending:EB_BILL':'[ EnergyGrid ] EB Bill Still Pending',
+    'bill_pending:TENANT_BILL':'[ EnergyGrid ] Tenant Bill Still Pending',
+    'run_report_missing':'[ EnergyGrid ] Daily Run Report Missing'}];
+const firstSubject=deliver(emitted[0],at('2026-10-16T04:30:00Z')).subject;
+const PROBLEM_SUBJECTS=SUBJECT_STYLES.find(style=>style[emitted[0].key]===firstSubject);
+assert.ok(PROBLEM_SUBJECTS,'the sender wrote an unknown subject: '+JSON.stringify(firstSubject));
 const seen={};
 for(const alert of emitted){
   const mail=deliver(alert,at('2026-10-16T04:30:00Z'));
@@ -267,8 +277,8 @@ const pendBody=payload('2026-11-03T04:40:00Z',pend('EG_NATIVE_DRIVE_NAME_OCCUPIE
 pendBody.run_id='abcdef01-2345-4678-9abc-def012345678';
 const pendB=run('Validate Both Streams and Classify',[{json:{body:pendBody}}],{},at('2026-11-03T04:40:00Z'))[0].json;
 assert.notDeepEqual(pendA.report.notes,pendB.report.notes);
-assert.equal(deliver(pendA,at('2026-10-16T04:40:00Z')).subject,'[XB alert] EnergyGrid EB Bill still pending');
-assert.equal(deliver(pendB,at('2026-11-03T04:40:00Z')).subject,'[XB alert] EnergyGrid EB Bill still pending');
+assert.equal(deliver(pendA,at('2026-10-16T04:40:00Z')).subject,PROBLEM_SUBJECTS['bill_pending:EB_BILL']);
+assert.equal(deliver(pendB,at('2026-11-03T04:40:00Z')).subject,PROBLEM_SUBJECTS['bill_pending:EB_BILL']);
 // The sender's refusal is real: the same alert naming another system is refused.
 assert.equal(senderAccepts({...emitted[0],lines:[...emitted[0].lines,'see HEALTH']}).reason,'OPS_ALERT_OTHER_SYSTEM');
 // ... and so is a report that breaks the table-first contract: a second note over the status cap, or a status

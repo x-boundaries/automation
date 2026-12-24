@@ -21,9 +21,9 @@ P = PathTemplate.parse
 
 
 def Q(text: str) -> PathTemplate:
-    """A quiet write's template, which may hold {n} once."""
+    """A quiet write's template, which may hold {n} once and a fixed part with one ":"."""
 
-    return PathTemplate.parse(text, digits=True)
+    return PathTemplate.parse(text, digits=True, colon=True)
 
 
 GATEWAY = "https://api.example.com/index.php/"
@@ -325,6 +325,79 @@ class PathTemplateReader(unittest.TestCase):
             with self.subTest(text=text), self.assertRaises(TemplateError):
                 Q(text)
         self.assertEqual(Q("/api/v{n}/collect").segments, ("api", "v{n}", "collect"))
+
+
+class ColonInQuietPaths(unittest.TestCase):
+    """A web service may name its action after a colon ("authTokens:generate"). Only a quiet
+    write's path may say so, spelled out in full; the request stays refused."""
+
+    TOKEN_PATH = "/v{n}/projects/example-app/installations/{id}/authTokens:generate"
+    HOST = "installations.example.net"
+    URL = "https://installations.example.net/v1/projects/example-app/installations/cFakeInstall-Id_abcde/"
+
+    def guard(self) -> ReadOnlyGuard:
+        return make_guard(quiet_writes=[WriteRule("ignored", "POST", self.HOST, Q(self.TOKEN_PATH))])
+
+    def test_the_listed_request_stays_refused_and_does_not_stop_the_run(self) -> None:
+        guard = self.guard()
+        decision = guard.decide("POST", self.URL + "authTokens:generate", navigation=False)
+        guard.record(decision)
+        self.assertEqual((decision.allowed, decision.reason), (False, "quiet_refused"))
+        self.assertEqual((len(guard.refused), guard.violations, guard.stop_shapes()), (1, [], []))
+
+    def test_anything_else_still_stops_the_run(self) -> None:
+        listed = self.URL + "authTokens:generate"
+        cases = {
+            "another action": ("POST", self.URL + "authTokens:revoke"),
+            "a longer action": ("POST", listed + "All"),
+            "no action": ("POST", self.URL + "authTokens"),
+            "another name before the colon": ("POST", self.URL + "tokens:generate"),
+            "an encoded colon": ("POST", self.URL + "authTokens%3Agenerate"),
+            "a further part": ("POST", listed + "/x"),
+            "a trailing slash": ("POST", listed + "/"),
+            "another project": ("POST", listed.replace("example-app", "other-app")),
+            "another host": ("POST", listed.replace("installations.example.net", "other.example.net")),
+            "a host that only starts the same": ("POST", listed.replace("example.net", "example.net.evil.test")),
+            "a colon in the installation id": ("POST", listed.replace("cFake", "c:Fake")),
+            "PUT": ("PUT", listed),
+            "PATCH": ("PATCH", listed),
+            "DELETE": ("DELETE", listed),
+        }
+        for name, (method, url) in cases.items():
+            with self.subTest(name=name):
+                guard = self.guard()
+                decision = guard.decide(method, url, navigation=False)
+                guard.record(decision)
+                self.assertEqual((decision.allowed, decision.reason), (False, "write_not_allowed"))
+                self.assertEqual(len(guard.violations), 1)
+
+    def test_a_money_action_after_the_colon_is_never_quiet(self) -> None:
+        guard = make_guard(quiet_writes=[WriteRule("ignored", "POST", self.HOST, Q("/v1/wallet:topup"))])
+        guard.record(guard.decide("POST", "https://installations.example.net/v1/wallet:topup", navigation=False))
+        self.assertEqual([d.reason for d in guard.violations], ["forbidden_action"])
+
+    def test_only_one_colon_between_plain_text(self) -> None:
+        self.assertEqual(Q("/a/b:c").segments, ("a", "b:c"))
+        for text in ("/a/:c", "/a/b:", "/a/:", "/a/b:c:d", "/a/b::c", "/a/{id}:c", "/a/b:{id}", "/a/v{n}:c",
+                     "/a/b:{n}", "/a/b:*", "/a/b:c%20", "/a/b: c", "/a/b:" + "c" * 65):
+            with self.subTest(text=text), self.assertRaises(TemplateError):
+                Q(text)
+
+    def test_the_guard_refuses_a_colon_in_every_other_kind_of_entry(self) -> None:
+        colon = Q("/a/b:c")
+        for name, overrides in {
+            "page": {"navigation_paths": [colon]},
+            "sign-in page": {"login_paths": [colon]},
+            "download": {"download_paths": [colon]},
+            "allowed write": {"writes": [WriteRule("statement_export", "POST", "api.example.com", colon)]},
+            "read operation": {"read_operations": [ReadRule("gw.example.com", colon, ("_m=country_list",))]},
+        }.items():
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                make_guard(**overrides)
+        with self.assertRaises(TemplateError):
+            P("/a/b:c")
+        with self.assertRaises(TemplateError):
+            D("//a/b:c")
 
 
 def D(text: str) -> PathTemplate:

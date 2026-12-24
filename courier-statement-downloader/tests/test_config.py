@@ -26,6 +26,8 @@ FAKE_VALUES = {
     "REPLACE_WITH_REGIONAL_GATEWAY_HOST": "sg-gw.example.com",
     "/REPLACE_WITH_GATEWAY_PATH": "/index.php/",
     "/REPLACE_WITH_DOWNLOAD_PATH/{id}": "/statements/files/{id}",
+    "/v{n}/projects/REPLACE_WITH_WEB_APP_PROJECT/installations/{id}/authTokens:generate":
+        "/v{n}/projects/example-app/installations/{id}/authTokens:generate",
     "C:\\REPLACE_WITH_PRIVATE_SESSION_FOLDER\\profile": ROOT + "-session",
     "REPLACE_WITH_STATEMENT_LIST_OPERATION": "_m=statement_list",
     "REPLACE_WITH_SHA256_OF_THE_ACCOUNT_NAME": FAKE_ACCOUNT_SHA256,
@@ -86,6 +88,14 @@ class ConfigReaderTests(unittest.TestCase):
                          ("_m=get_corporate", ("data", "corp_name")))
         self.assertTrue(config.alert.enabled)
         self.assertEqual(config.alert.timeout_seconds, 20)
+        self.assertIsNone(config.drive_dir)  # nothing is copied until the folder is set
+
+    def test_the_shared_drive_folder_is_optional(self) -> None:
+        data = filled_example()
+        data["paths"]["drive_dir"] = ROOT + "-drive\\Finance"
+        self.assertEqual(parse_config(data).drive_dir, Path(ROOT + "-drive\\Finance"))
+        del data["paths"]["drive_dir"]
+        self.assertIsNone(parse_config(data).drive_dir)
 
     def test_password_login_config_is_refused(self) -> None:
         """A v1 (bot password login) config can never run in session mode."""
@@ -226,6 +236,16 @@ class ConfigReaderTests(unittest.TestCase):
             "empty selector": lambda d: d["selectors"].update(logged_in=" "),
             "label with slash": lambda d: d["files"].update(label="a/b"),
             "relative folder": lambda d: d["paths"].update(state_dir="state"),
+            "relative shared drive folder": lambda d: d["paths"].update(drive_dir="Finance"),
+            "blank shared drive folder": lambda d: d["paths"].update(drive_dir=""),
+            "shared drive placeholder": lambda d: d["paths"].update(drive_dir=ROOT + "\\REPLACE_WITH_FOLDER"),
+            "shared drive folder is the staging folder": lambda d: d["paths"].update(
+                drive_dir=d["paths"]["staging_dir"]),
+            "shared drive folder around the state folder": lambda d: d["paths"].update(
+                drive_dir=str(Path(d["paths"]["state_dir"]).parent)),
+            "shared drive folder inside the profile": lambda d: d["paths"].update(
+                drive_dir=d["session"]["profile_dir"] + "\\x"),
+            "shared drive folder in the repository": lambda d: d["paths"].update(drive_dir=str(REPO_ROOT / "out")),
             "timeout too long": lambda d: d["timeouts"].update(step_ms=999999),
             "timeout bool": lambda d: d["timeouts"].update(step_ms=True),
             "not an object": lambda d: d.update(portal=[]),
@@ -440,6 +460,42 @@ class DigitPatternsOnlyWhereRuled(unittest.TestCase):
 
     def test_page_paths_take_no_digit_pattern(self) -> None:
         self.refused(lambda c: c["portal"].update(landing_paths=["/home{n}"]))
+
+
+class ColonOnlyInQuietPaths(unittest.TestCase):
+    """The page's token request ends in "authTokens:generate": only guard.quiet_writes may say so."""
+
+    TOKEN_URL = ("https://firebaseinstallations.googleapis.com/v1/projects/example-app/installations/"
+                 "cFakeInstall-Id_abcde/authTokens:generate")
+
+    def test_the_example_entry_makes_the_token_request_quiet(self) -> None:
+        guard = parse_config(filled_example()).build_guard()
+        for url, reason in ((self.TOKEN_URL, "quiet_refused"),
+                            (self.TOKEN_URL.replace(":generate", ":revoke"), "write_not_allowed"),
+                            (self.TOKEN_URL.replace("example-app", "other-app"), "write_not_allowed")):
+            with self.subTest(url=url):
+                decision = guard.decide("POST", url, navigation=False)
+                self.assertEqual((decision.allowed, decision.reason), (False, reason))
+
+    def test_every_other_path_still_refuses_a_colon(self) -> None:
+        for name, mutate in {
+            "statements path": lambda d: d["portal"].update(statements_path="/settings/statements:list"),
+            "landing path": lambda d: d["portal"].update(landing_paths=["/home:start"]),
+            "sign-in path": lambda d: d["portal"].update(login_paths=["/login:start"]),
+            "renewal path": lambda d: d["guard"]["writes"][0].update(path="/index.php:renew"),
+            "export path": lambda d: d["guard"]["writes"].append(
+                {"purpose": "statement_export", "method": "POST", "host": "api.example.com",
+                 "path": "/api/statements:export"}),
+            "download path": lambda d: d["guard"].update(download_paths=["/files:get/{id}"]),
+            "file store download path": lambda d: d["guard"].update(download_paths=["//files:get/{id}"]),
+            "read operation path": lambda d: d["guard"]["read_operations"][0].update(path="/index:php"),
+        }.items():
+            data = with_read_operation(filled_example())
+            parse_config(copy.deepcopy(data))   # accepted before the change below
+            mutate(data)
+            with self.subTest(name=name), self.assertRaises(CourierError) as caught:
+                parse_config(data)
+            self.assertEqual(caught.exception.code, "LL_CONFIG_INVALID")
 
 
 class DoubleSlashOnlyInDownloadPaths(unittest.TestCase):

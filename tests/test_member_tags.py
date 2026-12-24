@@ -836,16 +836,16 @@ def make_voided_sync_ledger(root: Path, store: str, shop: str) -> Path:
     return root / sync.LINK_VOIDS_FILE
 
 
-def make_undone_sync_ledger(root: Path, store: str, shop: str) -> Path:
+def make_undone_sync_ledger(root: Path, store: str, shop: str, code: str = sync.LINK_PAIR_CODE) -> Path:
     """#268 row 22 undo: a sync ledger (made by the sync's own code) where
-    customer 1 was hand-linked to sg(1) by link-pair and the owner undid it;
-    customer 2 is an ordinary link."""
+    customer 1 was linked to sg(1) by link-pair (or, with ``code``, by the
+    older-member rule) and the owner undid it; customer 2 is an ordinary link."""
 
     ledger = sync.SyncLedger(root, check_custody=False)
     try:
         ledger.init_meta(autocount_book="AED_TESTINGAPI", store_gid=store, shop_domain=shop)
         with ledger.tx() as conn:
-            ledger.add_link(conn, customer_gid(1), sg(1), "matched", sync.LINK_PAIR_CODE)
+            ledger.add_link(conn, customer_gid(1), sg(1), "matched", code)
             ledger.add_link(conn, customer_gid(2), sg(2), "matched", "test")
         ledger.mark_undo_readers_ready()
         sync.undo_link_pair(ledger, claims=sync.ClaimLinks({}, {}), customer_ref=ledger.ref("c", customer_gid(1)),
@@ -878,6 +878,10 @@ class LinkVoidInputTests(Base):
         self.assertEqual(sorted(mt.read_sync_links(self.cfg())), [(customer_gid(2), sg(2))])
         self.assertEqual(sorted(self.links().basis), [customer_gid(2)])
         self.assertEqual(hashlib.sha256(sidecar.read_bytes()).hexdigest(), before)
+
+    def test_an_undone_older_member_link_is_no_basis(self):  # #268 row 53
+        make_undone_sync_ledger(self.sync_root, STORE_GID, SHOP, sync.OLDER_MEMBER_LINK_CODE)
+        self.assertEqual(sorted(mt.read_sync_links(self.cfg())), [(customer_gid(2), sg(2))])
 
     def test_no_sidecar_reads_the_links_table_as_before(self):
         self.make_sync([(1, sg(1)), (2, sg(2))])
@@ -2429,6 +2433,44 @@ class BirthdayDecisionTests(BirthdayBase):
         self.assertEqual(self.shopify.writes, [("remove", customer_gid(1), [BDAY])])
         row = self.rows()[0]
         self.assertEqual((row["tag"], row["reason"], row["basis"], row["member_no"]), (BDAY, "link_voided", "voided", None))
+
+    def test_an_undone_link_takes_both_tags_off_and_so_the_discounts(self):  # #268 row 60
+        for code in (sync.LINK_PAIR_CODE, sync.OLDER_MEMBER_LINK_CODE, "memberno_and_created_time_match", "initial_link_member_no"):
+            with self.subTest(code=code):
+                self.tearDown()
+                self.setUp()
+                make_undone_sync_ledger(self.sync_root, STORE_GID, SHOP, code)
+                self.private |= {customer_gid(1), customer_gid(2), sg(1), sg(2)}
+                self.shopify.add(1, [TAG, BDAY], birthday=NOV)
+                self.shopify.add(2, [TAG, BDAY], birthday=NOV)  # an ordinary link keeps both
+                self.book.add(sg(1)), self.book.add(sg(2))
+                result = self.run_tool()
+                self.assertEqual(sorted(self.shopify.writes), [("remove", customer_gid(1), [BDAY]), ("remove", customer_gid(1), [TAG])])
+                self.assertEqual({(row["reason"], row["basis"]) for row in self.rows()}, {("link_voided", "voided")})
+                self.assertEqual(result["alerts"], [])
+
+    def test_an_undone_link_with_a_claim_or_linked_again_keeps_the_tags(self):  # #268 row 60
+        for what in ("claim", "linked again"):
+            with self.subTest(what=what):
+                self.tearDown()
+                self.setUp()
+                make_undone_sync_ledger(self.sync_root, STORE_GID, SHOP)
+                self.private |= {customer_gid(1), customer_gid(2), sg(1), sg(2)}
+                if what == "claim":
+                    self.make_core([(1, sg(1))])
+                else:
+                    ledger = sync.SyncLedger(self.sync_root, check_custody=False)
+                    try:
+                        with ledger.tx() as conn:  # the row link-pair --apply adds after an undo
+                            conn.execute(f"INSERT INTO lu.pair_relinks({sync.LINK_COLUMNS}) VALUES (?, ?, ?, 'matched', ?, ?)",
+                                         (customer_gid(1), sg(1), sync.member_no_key(sg(1)), sync.LINK_PAIR_CODE, "2026-12-01T00:00:00Z"))
+                    finally:
+                        ledger.close()
+                for n in (1, 2):
+                    self.shopify.add(n, [TAG, BDAY], birthday=NOV)
+                    self.book.add(sg(n))
+                result = self.run_tool()
+                self.assertEqual((self.shopify.writes, result["alerts"]), ([], []))
 
     def test_d13_a_tag_with_no_basis_is_left_with_an_alert(self):
         self.shopify.add(1, [BDAY], birthday=NOV)

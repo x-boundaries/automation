@@ -2,14 +2,16 @@
 
 **Cancelled (owner, 22 Nov 2026):** AutoCount -> Shopify creates (S6) and the backfill of AutoCount members to Shopify (BF2) will not go live. The sync stays one way, Shopify -> AutoCount; this code stays in the repository, switched off (`shopify_create_enabled` and `backfill_members_enabled` false, no `write_customers` scope). The S6 and BF2 text below is kept as the record of what was built.
 
-**Status (23 Dec 2026):** live on the AutoCount server, one way (Shopify -> AutoCount), every 15 minutes
-from a pinned clone at `509f121`.
+**Status (24 Dec 2026):** live on the AutoCount server, one way (Shopify -> AutoCount), every 15 minutes
+from a pinned clone at `3b54edd` (since 23 Dec 2026).
 
 - **On:** links, `GUEST` creates in AutoCount (capped per run) and the error alert emails (since 8 Dec
   2026).
 - **Off:** the daily summary, and creates in Shopify (cancelled, above).
-- **Built, not on the server yet:** the 1-day link window (the server still uses 60 minutes; step W1-W2),
-  the missed-match email and `link-pair`.
+- **On since 23 Dec 2026:** the 1-day link window (steps W1 and W2; the W3 watch is still open), the
+  missed-match email and `link-pair`.
+- **Built, not on the server yet:** older members that link by themselves, the almost-the-same number
+  check, member numbers typed with a `+` or spaces, and undoing any link.
 - **History:** built from October 2026 and proven on the test book (owner UAT, 23-24 October 2026). In
   the code every write switch is off by default, and so are ChangeLog reads (`changelog_xml_column`
   null); turning one on, any AutoCount login and any scheduling each need their own owner approval.
@@ -177,6 +179,7 @@ instead; after it, every create also raises `created_after_wait`.
 | Round 7: that MemberNo exists, outside the window | No link, no create (pending `SKIPPED`); alert with the MemberNo masked to its last 3 characters | `memberno_exists_outside_window` |
 | XT till status slice S4 (only with `xt_state_root`): that MemberNo exists outside the window, and the XT till status tool created exactly that record for exactly this Shopify customer (its ledger, read only) | Link, no create, no alert. AutoCount -> Shopify applies the same rule when it finds the traveller's customer by phone (the record is out of scope while it is on the traveller type; the daily out-of-scope recheck decides it once it is `GUEST`) | `xt_created_record` |
 | Round 7: that MemberNo exists, but a time is missing or unreadable | No link, no create (pending `SKIPPED`); alert | `created_time_missing` |
+| A MemberNo is the phone typed with a `+` in front (`+65` or a foreign number), with or without spaces, tabs, short or long dashes, dots, slashes, round or square brackets, a `(0)` after the country code or a second `+`; no MemberNo has a number form above, and the name rule below does not link it | Never a second member: decided by time exactly as the four rows above (link inside the window, else no link, no create and the alert). The number is compared, not the way it is typed. The name rule finds only a Singapore number whose 8 digits stand together, as before | the codes of the rows above |
 | No MemberNo is the phone, but the phone is in AC2 otherwise (MobilePhone normalises to it, or the 8 digits are embedded in a longer MemberNo) and the name rule below matches | Link, no create | `phone_and_name_match` |
 | Several such records match the name | Skip (never guessed, never merged) | `phone_on_multiple_records` |
 | Phone matches that way, the name rule does not match (people sharing a phone) | Create with `<phone digits><FIRST+LAST letters A-Z>` truncated to 20 characters | `shared_phone_name_fallback` |
@@ -544,6 +547,9 @@ Unknown keys, at the top level or nested, are refused.
 | `backfill_members_max_per_hour` | `null` | #155 BF2b: 1-60 writes (all kinds, from the ledger) in any 60 minutes that a backfill call may reach before it stops (`backfill_hour_cap_reached`). `null`: 4 x `max_writes_per_run` (20), the BF2a cap. Set both in the backfill's own config copy for a sitting, with the daily summary's `backfill_members_window` declaring the same caps and dates (a backfill create outside a declared window, or over its caps, stops the next summary) |
 | `member_core_state_root` | `null` | #155 slice BF1: the member core's (#268) state root. When set, the backfill and `coverage` read its active claim links read-only (its ledger version must be 2, the one this module knows, else `member_core_ledger_version_unknown` before any decision; its meta must be the member core's, bound to the same book and store); a member is then linked if either ledger says so. A pair staff unlinked there is never linked by the backfill. `null`: not read, and the output says `"member_core_ledger": "not_configured"`. Must not be this sync's own `state_root` |
 | `xt_state_root` | `null` | XT till status slice S4: the XT till status tool's state root. When set, every sync run reads that tool's ledger once at its start, read-only (version 2, bound to the same book, store and domain), for the records it created, and links a traveller's sign-up to one (matching rules, `xt_created_record`). A ledger that cannot be read is counted (`xt_ledger_unreadable`) and the sync decides as before (the alert, an operator links by hand). Must differ from `state_root` and `member_core_state_root`. `check-config` adds `xt_state_root_set: true` only when set |
+| `older_member_link_enabled` | `false` | A sign-up links by itself to the one older member with its mobile number when the email and name agree ("Older members link by themselves" below). Needs `member_core_state_root` (else `sync_config_older_member_link_member_core_required`), and links nothing before the undo mark (`link-undo-readers-ready`). `check-config` prints it only when true. An older commit refuses the key |
+| `near_number_check_enabled` | `false` | A till member whose number is one slip away from a sign-up's becomes a missed-match case and no second member is made ("Almost the same number" below). Needs `changelog_xml_column` (else `sync_config_near_number_check_changelog_required`). Import the updated `Member Sync - Error Alert` export first: the older one refuses the new code. `check-config` prints it only when true. An older commit refuses the key |
+| `member_tags_state_root` | `null` | The member tags tool's state root. Used only by `import-sitting`, which takes that tool's lock there and writes nothing else. Only in the import's own config copy, never in the 15-minute task's live config. Must differ from the three roots above. `check-config` adds `member_tags_state_root_set: true` only when set |
 | `forms_watch_enabled` | `false` | #155 slice FH1: the forms watch (section "Forms watch" below): each run, after both directions, reads the copy records of customers tagged `xb-form-signup` and counts them. Reads only: no Shopify, AutoCount or n8n write, no new scope |
 | `forms_watch_since` | `null` | #155 FH1: a Singapore date `YYYY-MM-DD`, required when the watch is on (`sync_config_forms_watch_since_required`); records of customers updated before it are never read |
 | `forms_watch_max_pages` | `4` | #155 FH1: 1-20 pages of 50 customers per run; also bounds the K6 email reads (pages x 50 a run) |
@@ -612,7 +618,9 @@ example) is `membership.birthday_month` / `single_line_text_field` (13 Nov
   `changelog_max_id`), the `sync-changelog` template (only `TOP (1-1000)` and
   the checked `[column]` vary) or the `sync-lookup` template (only the
   condition list varies: phone block, Singapore block, up to 20 MemberNo
-  conditions, at most 25 parameters; round 7, Owner-approved: the template
+  conditions, at most 26 parameters; the phone block also compares MemberNo
+  with spaces, dashes, dots, brackets and `+` taken out, as it does
+  MobilePhone; round 7, Owner-approved: the template
   also reads `CONVERT(varchar(23), CreatedTime, 126) AS created_time`, the
   one change to the book guard, so the lookup without it is refused), with exactly one parameter per `?`
   (`vendor_query_not_allowlisted` otherwise). Python builds no AutoCount SQL
@@ -956,9 +964,10 @@ largest value allowed), either way, in both directions.
 
 **Pairs already skipped.** A sign-up already `SKIPPED` with
 `memberno_exists_outside_window` (or `created_time_missing`) is not read
-again, and changing the setting does not reopen it (pinned by a test). Such
-a pair is linked on the owner's word with `link-pair` (next section), never
-by changing the setting or editing the ledger.
+again, and changing the window does not reopen it (pinned by a test). Such
+a pair is linked on the owner's word with `link-pair` (below), or by the
+one-time look of "Older members link by themselves" once that setting is on,
+never by changing the window or editing the ledger.
 
 **Live step W1-W3 (VM, after this change is merged; the Controller sends
 it).** Offline from this repository; nothing here runs on merge.
@@ -973,6 +982,122 @@ Never set a value above 60 before W1: the older code refuses it
 (`sync_config_memberno_link_window_minutes_invalid`), which stops every run
 and the daily summary's config check until it is put back.
 
+### Older members link by themselves (owner, 23 Dec 2026)
+
+Owner decisions of 23 December 2026 (member discount task):
+
+- **INT-AUT268-027:** the same mobile number, the same email and partly the
+  same name: the sync links the sign-up, whatever the birthday month. If not,
+  the owner is emailed.
+- **INT-AUT268-028:** AutoCount has no email for the member: the birthday month
+  must be the same instead.
+- **The name alone never links,** however many words match.
+
+Off until `older_member_link_enabled` is true. Where the sync today skips a
+sign-up because the member was made more than the match window before or after
+it (or has no created time), it now asks one more question, and links with the
+code `older_member_phone_and_name` only when **every** check passes:
+
+| Check | Doubt when it fails |
+| --- | --- |
+| Exactly one AutoCount record comes back for this mobile number, in any way | `second_member` |
+| Its type is `MEMBER` or `GUEST` and it is active. The end date does not matter | `type_or_inactive` |
+| Its own mobile number is empty or this number | `other_phone` |
+| Every word of the shorter name is in the longer one | `name` |
+| Its email is the sign-up's email, or AutoCount has none | `other_email` |
+| At least one of the equal words has 2 or more characters | `one_word` |
+| With no email in AutoCount: the birthday month is known on both sides | `no_email_no_month` |
+| With no email in AutoCount: the two months are the same | `birthday_month` |
+| The undo mark is set, and the undo file takes this code | `undo_not_ready`, `undo_file_old` |
+| The owner did not say NOT SAME; no link of either side was undone or voided | `dismissed`, `undone`, `voided` |
+| Neither side is linked, here or in the member core (a claim of this same pair is fine); staff did not unlink the pair; the member core's ledger can be read | `customer_linked`, `member_linked`, `claim_linked`, `unlinked_by_staff`, `member_core_unreadable` |
+| No write for either side may still land | `open_write` |
+
+- **Any doubt is the path without this rule:** skipped, a missed-match case,
+  the owner's email. The doubt is counted in the run
+  (`older_member_doubt_<doubt>`), and the `link-pair` dry run shows it
+  (`older_member_doubt`; `switch_off` when the setting is off).
+- **A filler birthday is no month here.** The owner's decision on 1 January
+  2000 (INT-AUT268-029: it counts as January) is about the member import only.
+  For this rule it is our own safe reading, not the owner's decision, that
+  1 January 2000 and AutoCount's dates before 1901 say nothing about the
+  person: they never count as the same month or as a different one.
+- **Also in three other places:** a member keyed days after the sign-up (the
+  AutoCount side of the run); a member with another member number whose own
+  mobile is the sign-up's number (linked instead of being given a second
+  member; on a doubt, the shared-phone rule as before); and the sign-ups
+  skipped before the setting was on, each looked at once, 20 a run, never
+  creating anything. A look when the member core could not be read does not
+  count (`older_member_recheck_postponed`): the next run looks again.
+- **The older name rule asks the same questions.** A member that holds the
+  number in its mobile box and has two equal words of the name links as before
+  (`phone_and_name_match`, `shopify_phone_and_name_match`) only when it was
+  made within the match window. Outside it, or with no created time, the checks
+  above decide, on both sides of the run; a doubt is a case and the owner's
+  email, and no second member is made. With the setting off nothing changes.
+- A member already linked to another customer is now the alert
+  `member_linked_to_other_customer` (emailed). Without the rule its case
+  counted as closed by that other link and nobody was told.
+- `link-pair --undo` takes such a link back like any other. `link-pair` can
+  link the pair again when the member number is the phone number, or the
+  member's own mobile number is.
+- The end date and the `membership.start_date` field are never read as a check
+  or written.
+
+### Almost the same number (owner, 23 Dec 2026)
+
+Staff can key a new member with one digit wrong, or with two neighbouring
+digits swapped. With `near_number_check_enabled` on, a sign-up that would get
+a new member is first compared with the members keyed in AutoCount (from
+ChangeLog) up to 1 day before or after it. An active, unlinked one that is one
+slip away with partly the same name (one equal word is enough) becomes a
+missed-match case with the code `memberno_one_slip_away`. Two such members of
+one sign-up are two cases, each with its own `NOT SAME` code:
+
+- **Never linked,** not by the sync and not by `link-pair`.
+- **No second member is made** while a case is open: the sign-up waits as
+  `near_number_waiting`.
+- It ends when staff correct the number in AutoCount (the normal match links
+  it), when the owner says NOT SAME to each case of the sign-up
+  (`dismiss-missed-match`; the member is then made as usual), or when the near
+  member is gone, inactive or linked.
+- **When the right number does turn up but does not link** (keyed outside the
+  match window, or with a doubt), that is a new case with a code of its own,
+  emailed with `LINK` or NOT SAME, and the almost-the-same cases close. A late
+  NOT SAME to the first email is refused (`missed_match_replaced`) and never
+  closes the new case. After a NOT SAME to an almost-the-same number the right
+  number still becomes a case, but is never linked without the owner.
+- **After an undo** of the sign-up's or the member's link the almost-the-same
+  case stays closed: the sync holds both sides, so correcting the number would
+  link nothing.
+- With the setting on, a run reads AutoCount's new members before it decides
+  the sign-ups, so a first run after 06:00 does not make a second member.
+
+Not covered: a till member keyed after the sync already made the sign-up's
+member; one the sync already linked to, or created as, another Shopify
+customer; and one whose near number is only in the mobile box.
+
+### Live steps for both settings (not before 25 December 2026, 09:40; the Controller sends them)
+
+Nothing here runs on merge. The undo file and the case file are made by the
+steps below with the new codes in them, so **step P2 (`link-undo-readers-ready
+--apply`) must not run before the merged commit is installed**.
+
+| Step | What | Check | Rollback |
+|---|---|---|---|
+| O1 | Read only: whether `link_undos.sqlite3` and `missed_matches.sqlite3` already exist in the state root | Neither exists, or was made by this commit. An older undo file links nothing (`undo_file_old`) or cannot undo every kind of link (`link_pair_undo_file_old`): stop, tell the Controller. An older case file gets the new tables on first use | None (read only) |
+| O2 | Repin every member tool to the merged commit: the sync and its alert wrapper, the tags tool, the member core, the removals tool and XT till status, and the daily summary if it is on (step P1) | Each task's action points at the merged clone; the next run ends `completed` or `completed_with_alerts` with no new refusal | Repin back to the previous commit, only before O4: an older member tool still acts on an undone link |
+| O3 | n8n, server PC: import the updated `member_sync_error_alert.workflow.json` over the live workflow (dated backup first) | The live Code node lists `memberno_one_slip_away`; path and sub-workflow ID as before | Re-import the backup, only with O6 off and no open wrong-number case: check that `missed-matches` lists no `memberno_one_slip_away`. The older workflow refuses the whole missed-match email while one is open |
+| O4 | Step P2: `link-undo-readers-ready --config <live> --apply`, with `member_core_state_root` set | `readers_ready` true; `check-config` shows `member_core_state_root_set: true` | None needed for the mark |
+| O5 | Dated config backup, then `"older_member_link_enabled": true` | `check-config` prints it true; the next runs count `older_member_rechecked` until every earlier skip was looked at once; read each `older_member_phone_and_name` link back in both systems | Remove the line. Undo a wrong link with `link-pair --undo --apply` (`links` gives its two refs); the next tags run takes the customer's member tags, and so the discount, off (read it back), and check what the undo lists under `not_taken_back` |
+| O6 | Dated config backup, then `"near_number_check_enabled": true`. Done first: O3, and W1 and W2 (the match window is 1 day). `changelog_xml_column` is set | `check-config` prints it true and `memberno_link_window_minutes` 1440; the next runs end without a new refusal | Remove the line: waiting sign-ups go on as before at the next run. An open wrong-number case stays listed until the sign-up is linked or the owner says NOT SAME |
+| O7 | Read back the next day | No `missed_match_unrecorded` and no `missed_matches_failed`; each new link is one person | As O5 and O6 |
+
+Take both settings out before moving the clone back to an older commit: it
+refuses keys it does not know (`sync_config_keys_invalid`), which stops every
+run. Move the alert wrapper back only when no wrong-number case is open: the
+older one refuses the whole list (`missed_matches_failed`).
+
 ### Missed matches (owner, 22 Dec 2026)
 
 Owner decision INT-AUT268-008 (22 December 2026, member discount task): when
@@ -982,23 +1107,28 @@ every Monday until it is decided. No open case, no email.
 
 **What is a missed match.** A sign-up whose phone is exactly an AutoCount
 MemberNo (`65` + 8 digits, or the 8 digits) that the sync skipped with one
-of three codes, on either side:
+of the first three codes, on either side; the fourth is a number that is almost
+the same:
 
 | Code | Means | What the owner replies |
 | --- | --- | --- |
-| `memberno_exists_outside_window` | the member was keyed more than the match window (1 day) before or after the sign-up | LINK (same person) or NOT SAME |
+| `memberno_exists_outside_window` | the member was keyed more than the match window (1 day) before or after the sign-up (with `older_member_link_enabled` on, also a member that holds the number in its mobile box) | LINK (same person) or NOT SAME |
 | `created_time_missing` | the member has no CreatedTime (or the sign-up no start date) | LINK or NOT SAME |
 | `memberno_conflict` | both number forms are MemberNos in AutoCount | staff fix AutoCount first; or NOT SAME |
+| `memberno_one_slip_away` | a member keyed within a day of the sign-up has one digit wrong or two neighbouring digits swapped ("Almost the same number" above) | staff correct the number; or NOT SAME |
 
 An AutoCount-side `memberno_conflict` without a sign-up stays a run alert
 only (no case: there is no customer to pair with).
 
-**Where it is kept.** The sync keeps one case per sign-up in
+**Where it is kept.** The sync keeps one same-number case per sign-up, and one
+almost-the-same case per sign-up and member, in
 `missed_matches.sqlite3` beside its ledger (its own file: the ledger's
 version is unchanged, so readers on older commits are not affected). A case
 holds the customer, the MemberNo, the code, both times and whether the
-names partly match (the 2-word name rule, yes or no). Rows are never
-changed or deleted. A case is open until either side is linked (by
+names partly match (the 2-word name rule, yes or no; with
+`older_member_link_enabled` on, and always for an almost-the-same number, one
+equal word is enough). Rows are never
+changed or deleted; how an almost-the-same case ended is a row of its own. A case is open until either side is linked (by
 `link-pair` or any other link) or the owner dismisses it. A case the sync
 cannot keep is the run alert `missed_match_unrecorded` (an error email:
 the skip itself is still recorded).
@@ -1008,16 +1138,20 @@ the skip itself is still recorded).
 `xb.member_sync.missed_match.v1` to the same webhook as the error alerts
 (`Member Sync - Error Alert`, which must have the updated export first).
 New cases go out once, on the day each is found (subject `[XB alert]
-Member sync: same mobile number, not linked`); every Monday one reminder
+Member sync: same mobile number, not linked`, or `almost the same mobile
+number` when every pair is one slip apart); every Monday one reminder
 lists every open case (`[XB alert] Member sync: missed matches still open
-(Monday reminder)`). Severity WARN, status TO DO. One row per pair: the
+(Monday reminder)`). When an email got no answer, the retry carries the same
+cases only, because the shared sender does not mail a repeat within 60 minutes;
+a case found since goes in the next email. Severity WARN, status TO DO. One row per pair: the
 masked member number and sign-up number (last 3 digits), the sign-up and
 member days, whether the names partly match, and what to reply with the
 pair's codes (`LINK c-... m-...` or `NOT SAME c-...`). At most 10 pairs per
 email; the rest are counted and go in the next email. Never a name, phone,
 email, customer ID or full MemberNo. The state
 (`member_sync_missed_match_state.json` in the alert's `output_dir`) keeps
-the cases already sent and the last Monday sent; only n8n's 200 answer
+the cases already sent, the last Monday sent and the cases of an email that
+got no answer; only n8n's 200 answer
 counts as sent. The read and its POST run only when they still fit before
 the task's 10-minute limit; a long run leaves them for the next run. A list
 that cannot be read is the error alert `missed_matches_failed`.
@@ -1026,8 +1160,11 @@ that cannot be read is the error alert `missed_matches_failed`.
 
 - LINK: `link-pair --customer-ref c-... --member-ref m-...` (dry run, then
   `--apply`), below.
-- NOT SAME: `dismiss-missed-match --customer-ref c-...` (dry run, then
-  `--apply`): the case closes for good and `link-pair` refuses the pair.
+- NOT SAME: `dismiss-missed-match --customer-ref c-...` with the code of that
+  email (dry run, then `--apply`): that case closes for good, and for a
+  same-number case `link-pair` refuses the pair. `missed_match_replaced`: the
+  email was about an almost-the-same number and the right number has its own
+  case since; ask the owner about that one.
 - `memberno_conflict`: staff remove or renumber the wrong member in
   AutoCount first. `link-pair` takes only the two other codes, so a
   conflict pair is linked after that fix only with the Controller's OK for
@@ -1063,20 +1200,20 @@ Refusals, each with its own code (exit 2):
 | `link_pair_customer_unknown` | no sign-up in this ledger, its cases or the member's phone search has this ref |
 | `link_pair_customer_not_found` | Shopify has no such customer now |
 | `link_pair_phone_missing` | the customer has no usable mobile number |
-| `link_pair_phone_not_member_no` | no AutoCount MemberNo is exactly that mobile number |
+| `link_pair_phone_not_member_no` | no AutoCount MemberNo is exactly that mobile number (however typed after a `+`), and the named member does not hold it as its mobile number |
 | `link_pair_memberno_conflict` | both number forms are MemberNos in AutoCount |
 | `link_pair_member_mismatch` | the member with that MemberNo is not the named member |
 | `link_pair_not_skipped` | the pair was not skipped with one of the two codes (nor undone before) |
-| `link_pair_undone_pair_differs` | the customer or the member had a hand link that was undone, with another partner: it is linked again only to that partner |
-| `link_pair_dismissed` | the owner said NOT SAME for this case |
+| `link_pair_undone_pair_differs` | the customer or the member had a link that was undone, with another partner: it is linked again only to that partner |
+| `link_pair_dismissed` | the owner said NOT SAME for this sign-up's same-number case |
 | `link_pair_customer_linked`, `link_pair_member_linked` | either side is already linked in this ledger |
 | `link_pair_claim_linked` | either side has an active claim link in the member core |
 | `link_pair_unlinked_by_staff` | staff unlinked this pair in the member core before |
-| `link_pair_open_write` | a write for either side may still land |
+| `link_pair_open_write` | a write for either side may still land, or the sync made this member for a link that was not undone |
 | `link_pair_link_conflict` | the link cannot be added (for example a customer whose link was voided) |
 | `link_pair_read_back_failed` | the link was not read back as written |
 
-**Undo (owner decision INT-AUT268-008: a hand link can be undone).** A
+**Undo (owner decision INT-AUT268-008), for every kind of link.** A
 link row is never changed or deleted; an undo is its own record in
 `link_undos.sqlite3` beside the ledger, read by the one shared link reader,
 so every member tool (the digest, coverage, the missed-match list, the tags
@@ -1088,23 +1225,52 @@ python directlocal\xb_member_sync.py link-pair --config <config> --undo --custom
 python directlocal\xb_member_sync.py link-pair --config <config> --undo --customer-ref c-... --member-ref m-... --apply
 ```
 
-- Only `link-pair`'s own links (code `owner_link_after_skip`) are undone
-  this way. Dry run any time (`would_undo`); `--apply` only after the
+- Any link is undone this way, however it was made: by the match window, by a
+  name, by the first-link pass, by a create, by the older-member rule or by
+  hand. The output shows how (`link_code`, `link_origin`).
+- **Where the two refs are:** `links` lists every link in use, newest first,
+  with both refs, the last 3 characters of the member number and of the
+  Shopify customer ID, how the link was made and its day. Add `--last3 123` to
+  see only the links whose member number or customer ID ends in those 3
+  characters. It is read-only (no lock, no login), lists at most 200 and
+  always gives the full `count`. Match the day and both endings before an
+  undo, and keep the undo's output: it shows the refs that link the pair again.
+- Dry run any time (`would_undo`); `--apply` only after the
   readers-ready mark, under the writer lock, read back (`result` `undone`).
   Refusals: `link_pair_ref_invalid`, `link_pair_member_core_unset`,
   `link_pair_undo_readers_not_ready`, `link_pair_undo_link_unknown` (no
   link, or already undone), `link_pair_member_mismatch`,
-  `link_pair_undo_not_hand_link`, `link_pair_open_write`.
+  `link_pair_undo_file_old` (the undo file was made by an older commit that
+  undid only some links), `link_pair_open_write`.
 - After an undo the sync itself keeps both sides held: it never links
   either again, never creates a member for the customer and never decides
-  the pair again. If the pair had a missed-match case, it opens again (the
+  the pair again. If the pair had a same-number case, it opens again (the
   owner can then reply NOT SAME); a pair skipped before cases were kept has
-  none, so its undo opens no case and sends no email. Only another explicit `link-pair` links the pair again
-  (skip code `link_undone`), at most once more; that link can be undone too.
+  none, so its undo opens no case and sends no email. In the sync, only another
+  explicit `link-pair` links the pair again
+  (skip code `link_undone`), at most once more; that link can be undone too. It
+  needs the sign-up's mobile number: a link made by email alone, of a customer
+  with no mobile number, cannot be made again this way.
+- **The member core can still claim the pair by itself:** when the customer
+  later places an order of S$300 or more and the number and the name match. The
+  tags and the discount then come back. If staff know the pair is wrong, tell
+  the Controller at the undo.
+- **The tags and the discount come off by themselves:** the next `apply` run of
+  the tags tool takes both member tags off the customer, and the online
+  discounts follow the tags. The output says so (`tags_and_discount`:
+  `come_off_at_next_tags_run`), or `kept_by_member_core_claim` when the member
+  core still holds a claim for the customer: unlink that there first.
+- **Undo the birthday month first.** If the birthday fill tool wrote the month
+  on the Shopify customer, undo that month before the link
+  ([its runbook](member_birthday_fill_runbook.md), section 5). After the link is
+  undone that tool no longer touches the customer, and the month must be
+  cleared by hand in the Shopify admin.
 - **What an undo does not take back** (listed in its output as
   `not_taken_back`): anything a tool already did from the link in its own
-  system, namely Shopify customer tags the tags tool set, a member discount
-  or claim in the member core, and any AutoCount change (MemberType). The
+  system, namely a claim in the member core and any AutoCount change
+  (MemberType, or the sign-up's email: the member core takes that one back
+  itself on its next run when its email step is on, else with `email-undo`), and
+  the birthday month in Shopify (above). The
   output's `seen` shows what the sync can see of those: whether the member
   core holds a claim for either side, and the sync's own writes for either
   side since the link. Check and reverse those by hand.
@@ -1123,7 +1289,7 @@ December 2026 are named only in the private mailbox: `<CUSTOMER_REF_1>` with
 
 | Step | What | Check | Rollback |
 |---|---|---|---|
-| P1 | Repin every member tool the VM runs to the merged commit (the usual repin): the sync task and its alert wrapper (the probe and the digest run from the same clone), the daily summary if it is switched on again, and the tags tool and the member core where installed | Each task's action points at the merged commit's clone; the next sync run ends `completed` or `completed_with_alerts` with no new refusal code | Repin back to the previous commit (P2 not yet run) |
+| P1 | Repin every member tool the VM runs to the merged commit (the usual repin): the sync task and its alert wrapper (the probe and the digest run from the same clone), the daily summary if it is switched on again, and the tags tool, the member core, the removals tool and XT till status where installed | Each task's action points at the merged commit's clone; the next sync run ends `completed` or `completed_with_alerts` with no new refusal code | Repin back to the previous commit (P2 not yet run) |
 | P2 | `link-undo-readers-ready --config <live> --apply`. Before P3, `check-config` on the live config must show `member_core_state_root_set: true`; if not, set `member_core_state_root` to the member core's state root first (a dated config backup, that line only), or every `link-pair` refuses `link_pair_member_core_unset` | Without `--apply` it now shows `readers_ready` true; `link_undos.sqlite3` exists in the state root; `check-config` shows `member_core_state_root_set: true` | None needed for the mark: the file only enables `link-pair`; never repin a member tool below this commit afterwards. For a config change, put the backup back |
 | P3 | `link-pair` dry run for each pair, then `--apply` for each | The dry run shows `would_link`, the expected masked numbers and skip codes; the apply shows `result` `linked`; `missed-matches` no longer lists the pair; `digest --hours 1` shows `links` up by the number of pairs | `link-pair --undo ... --apply` for that pair: `result` `undone`, `digest` `link_undos.undos` up by 1; then hand-check the `not_taken_back` list. The two pairs of 22 December 2026 were skipped before missed-match cases were kept, so their undo opens no case and sends no email: record the undo in the mailbox by hand |
 | P4 | Read back the next day | The daily check sees no alert for either pair; the tags tool and the member core treat both members as linked | As P3 |
@@ -1397,7 +1563,7 @@ created, a link is permanent):
 | D4 | Nobody found, usable email | **create** | dry run `bf2_would_create`, apply `bf2_created`; plus the count `bf2_dob_placeholder` when the birth date is before 1901-01-01. An empty birth date gives no month either, but is not counted (member import) |
 | D5 | Shopify refused the create (nothing made) | hold, the call stops (exit 3); later calls hold it (A10) | `bf2_create_rejected` |
 | D6 | Outcome unknown | UNCERTAIN, never re-sent, the call stops (exit 3) | `bf2_create_uncertain` |
-| C1 (consent) | After a create is DONE (or an uncertain create is found by the settle at the start of a call), one read of the new customer's email and SMS marketing state shows anything but `NOT_SUBSCRIBED` (SMS: absent is fine when no phone was sent), or the read fails (member import) | the customer stays (linked, on the undo list); the call stops (exit 3). The next daily summary stops too (`shopify_write`, shown as `backfill_members_consent_unexpected`) only once the summary's own clone runs the import commit or later (see "Which clone the daily summary reads" below) | `bf2_created_consent_unexpected`, class `bf2_consent_email_unexpected`, `bf2_consent_sms_unexpected` or `bf2_consent_read_failed` |
+| C1 (consent) | After a create is DONE (or an uncertain create is found by the settle at the start of a call), one read of the new customer's email and SMS marketing state shows anything but `NOT_SUBSCRIBED` (SMS: absent is fine when no phone was sent), or the read fails (member import) | the customer stays (linked, on the undo list); the call stops (exit 3). The next daily summary stops too (`shopify_write`, shown as `backfill_members_consent_unexpected`) only once the summary's own clone runs the import commit or later (see "Who sees a consent stop" below) | `bf2_created_consent_unexpected`, class `bf2_consent_email_unexpected`, `bf2_consent_sms_unexpected` or `bf2_consent_read_failed` |
 
 A member with the decline marker found by B4 or C3 **is linked** (Controller
 Q1, 13 Nov 2026: the link writes nothing to Shopify; counted
@@ -1488,12 +1654,17 @@ phone for the probe (design 6.1).
    dates" Flow run ending "None", nothing in the test mailbox after 30
    minutes. Delete the probe customer by hand. Pass needed before step 5.
 5. **P1 pilot of 3:** the backfill copy with `backfill_members_enabled:
-   true` and `shopify_create_enabled: true`, `--apply --max 1`, three calls
-   (the first three would-creates in MemberNo order, not hand-picked). Each
+   true` and `shopify_create_enabled: true`, then
+   `import-sitting --config <copy> --apply --max 1 --total 3`: three calls
+   (the first three would-creates in MemberNo order, not hand-picked), with
+   the tasks held by the sitting ("An import sitting" below;
+   `backfill-members --apply` alone is refused on the live book). Each
    checked in the admin as P0 (timeline and Flow runs).
 6. Resume the three tasks (S6 is live). Watch the next run, then
    `digest --hours 1` after about an hour.
-7. **Batches:** tasks paused, stop file ready. Before the first sitting,
+7. **Batches:** on the live book `backfill-members --apply` is refused
+   (`import_sitting_required`): use `import-sitting` ("An import
+   sitting" below), which holds the tasks itself. Stop file ready. Before the first sitting,
    declare the window in the daily summary settings
    (`backfill_members_window`: the sitting dates and the caps below) and set
    the same caps in the backfill config copy
@@ -1572,7 +1743,7 @@ import's G0 design of 1 Dec 2026. This first slice adds to the BF2 command; noth
   whose held file is missing is counted in `held_files_missing`, never
   skipped silently. Read-only ledger, no lock, no Shopify or AutoCount call.
 - `import_refused_email_domains`: the shop's own email domains (lowercase,
-  at most 20; to be confirmed from the R0 counts). On the live book
+  at most 20; the confirmed list goes in at step V1). On the live book
   `backfill-members --apply` is refused (`import_refused_email_domains_unset`)
   until the key is stated; `[]` states "none".
 
@@ -1583,7 +1754,9 @@ import's G0 design of 1 Dec 2026. This first slice adds to the BF2 command; noth
   the new customer **no** birthday month, so nobody gets a birthday benefit in
   January by mistake. The customer is still created. Each one is counted as
   `bf2_dob_placeholder`, in a dry run too (a count only; no name or number).
-  2000-01-01 still gives January: the sync itself writes `2000-MM-01`. No
+  2000-01-01 still gives January: the sync itself writes `2000-MM-01`, and the
+  owner decided that members with that birthday are copied as January
+  (INT-AUT268-029). No
   other year is checked: only the month matters (owner, 22 Dec 2026), so a
   birth date typed with a year in the future still gives its month.
 - **Foreign mobile kept only in the member number.** When MobilePhone gives no
@@ -1597,7 +1770,10 @@ import's G0 design of 1 Dec 2026. This first slice adds to the BF2 command; noth
   | 9 digits alone | none: till generator numbers and Singapore numbers with one digit too many look the same |
   | Letters, spaces or `-` in or after the number | none |
   | Another member's number with a digit 2-9 added | held for a person (`bf2_phone_shared_in_ac2`) |
-  | Another member's Singapore 8 digits with more digits added | held for a person (`bf2_phone_shared_in_ac2`) |
+  | Another member's Singapore 8 digits with more digits added, however that member's own number is typed: with `65`, `+65` or `0065`, brackets, spaces, any dash, or words or digits after it | held for a person (`bf2_phone_shared_in_ac2`) |
+
+  Foreign mobiles are valid member numbers (owner): a member number that reads
+  as a full foreign number is never taken for a Singapore one, and is sent in full.
 
   A member with such a number and no email is now looked up by phone and is
   linked, held or counted (`bf2_phone_only_not_created`), no longer
@@ -1605,25 +1781,73 @@ import's G0 design of 1 Dec 2026. This first slice adds to the BF2 command; noth
   (`bf2_create_rejected`, exit 3) and that member is held until staff put the
   right number in MobilePhone; run the next call to go on. The same fix
   releases a member held because the number looks like another member's.
-- **Count these numbers before the first real batch.** The import trusts 10-15
-  digits alone. `member-number-count --config <import copy>` reads the
-  AutoCount member list and the two link ledgers, writes nothing and calls no
-  Shopify. It takes no lock, but it does sign in to AutoCount, so run it
-  between two runs of the live sync. It prints counts only:
+- **Count these numbers before the first real batch (step R0).** The import
+  trusts 10-15 digits alone. `member-number-count --config <import copy>`
+  reads the AutoCount member list and the two link ledgers, writes nothing
+  and calls no Shopify. It takes no lock, but it does sign in to AutoCount,
+  so run it between two runs of the live sync. It prints counts only:
 
   | Field | Meaning |
   |---|---|
+  | `scanned` | Every member read from AutoCount |
   | `classes` | Every member number that is 10-15 digits alone, once: `mobile_phone_used` (MobilePhone wins), `singapore_number`, `not_a_phone`, `read_as_phone` |
   | `read_as_phone`, `to_import` | The same counts for all `read_as_phone` members, and for those in scope and not linked yet |
   | `with_email` | Could be created. Without an email they are only looked up |
-  | `by_length` | Members per number of digits |
-  | `by_country_code` | Members per country code; `none` = no country has it, so the number is probably not a phone |
+  | `by_country_code_and_length` | Members per country code, then per number of digits, code included: `{"60": {"11": 8}}` is 8 members with 11 digits starting `60`. `none` = no country has that code |
   | `consecutive` | Numbers that follow each other: `runs`, the `numbers` in them and the `longest_run`. Long runs look like a number generator |
-  | `starts_with_singapore_number` | Another member's Singapore number with digits added |
+  | `starts_with_singapore_number` | Another member's Singapore number with digits added, however that member's number is typed |
   | `held` | Held by the A7 rule (the row above included) |
 
-  Stop and ask before the batch if `to_import` has `none` country codes or a
-  long run: those members would be sent a number that is not theirs.
+  **No batch (L1 or L2) until the count is clean.** Clean means all of these:
+
+  1. The command exits 0 with `status` `ok`. Exit 2 (`refused`) is not a
+     count: fix the cause of its `code` and run it again.
+  2. `autocount_book` is the live book and `member_core_ledger` is `read`.
+  3. `scanned` equals the number of rows in AutoCount's `Member` table, read
+     just before (a read-only count), give or take members added or removed
+     in between. An empty or short list also prints `ok`, with counts that
+     look clean.
+  4. `to_import` has no long run in `consecutive`.
+  5. Staff have checked every pair in `to_import` that the rule below
+     questions.
+
+  **Which country code and length pairs to question.** A foreign number typed
+  without its country code can start with another country's code. Only these
+  pairs have the length of a real mobile and no common mix-up:
+
+  | Country code | Digits, code included |
+  |---|---|
+  | `33` France, `61` Australia, `66` Thailand, `84` Vietnam | 11 |
+  | `60` Malaysia, `64` New Zealand, `95` Myanmar | 11 or 12 |
+  | `44` United Kingdom, `63` Philippines, `81` Japan, `82` South Korea, `91` India, `886` Taiwan | 12 |
+  | `49` Germany | 12 or 13 |
+  | `86` China | 13 |
+  | `62` Indonesia | 11 to 14 |
+
+  **Question every other pair**, above all:
+
+  - `none`, with any length.
+  - Any code with 10 digits: mostly a number typed without its country code
+    (for example `90`, `81`, `40` or `7` with 10 digits).
+  - `1` with 11 digits: a Chinese mobile without `86` looks the same as an
+    American number.
+  - `852` or `853` with 11 digits: an Indonesian mobile without `62` can look
+    the same as a Hong Kong or Macau number.
+
+  To check a pair, staff list those members in AutoCount: MobilePhone empty,
+  a member number that starts with the code and has that many digits. For
+  `none` there is no code to look for: list the members with that many digits,
+  digits only, and an empty MobilePhone, and leave out those whose code is in
+  another group of the count. A right
+  number stays as it is. For a wrong one, staff type the real mobile, with its
+  country code, in MobilePhone; then run the count again. If nobody can tell,
+  or there is no real mobile, stop and ask the Controller. The right length is
+  not proof, so staff also look at a few members of each pair in the table.
+
+  The lengths are those of mobile numbers in Google's
+  [libphonenumber](https://github.com/google/libphonenumber) 9.0.46, read on
+  23 Dec 2026. A few real but shorter ones are left out on purpose, because
+  they are easy to mix up: `64` and `95` with 10 digits, `82` with 11.
 - **The live 15-minute run** still reads no phone from a foreign member number.
   It can settle an import create whose outcome was unknown. A live clone from
   before this change leaves such a create with a foreign member number open
@@ -1640,23 +1864,182 @@ live config plus the import app's variable names
 in chat), `token_cache` `none` (the shared state root keeps the live sync's
 cached token; a second app's cache would replace it), `shopify_create_enabled`
 true, `backfill_members_enabled` false until a batch, types `["MEMBER"]`,
-the member core's root, the backfill caps and the domain list. The live
+the member core's and the tags tool's roots, 200 members read a call
+(`backfill_members_lookups_per_call`), the backfill caps and the domain list. The live
 task's config is never changed. Uninstalling the app at the end removes all
 write power.
 
-**Steps after merge (each with its own owner OK; design section 6):** R0
-read-only counts (with `member-number-count`, above); O1 the app; V1 a pinned
-clone and the config copy
-(`check-config`; the live config's sha256 unchanged); D1 a full dry run with
-`XB-MemberSync` and `XB-MemberBenefits` paused (resumed in `finally`), then
-`backfill-members-report --since/--until` for the hold list; W1 the summary's
-`backfill_members_window`; P0 the probe (as BF2 step 4, now also C1 passing);
-L1 `--apply --max 5`, one call, then the report and the owner's admin check;
-L2 the rest in sittings (only after R1 below, the readers' move and the
-readers-ready mark); L3 a last dry run, switches off, window removed, the app
-uninstalled, the hold list to staff.
+**An import sitting: the member tools are held by the import itself.**
+`import-sitting` runs the import's calls back to back. From before
+the first call until the end it holds the three tools that must not run in
+between: the member sync (`XB-MemberSync`), the member core
+(`XB-MemberBenefits`) and the member tags task (at :11 of the even hours; it
+could give a new customer the discount tag before anybody checked them). On
+the live book `backfill-members --apply` alone is refused
+(`import_sitting_required`).
 
-**Undo for a batch:** U0 the stop file `STOP-backfill-members`; U1
+```powershell
+python directlocal\xb_member_sync.py import-sitting --config <copy>
+python directlocal\xb_member_sync.py import-sitting --config <copy> --apply --max 5 --total 5
+python directlocal\xb_member_sync.py import-sitting-status --config <copy>
+python directlocal\xb_member_sync.py import-sitting-end --config <copy>
+```
+
+- **How it holds.** It takes the tools' own locks. A scheduled run that starts
+  meanwhile stops at once with `ledger_locked_by_another_owner` (exit 2):
+  nothing read, nothing written. The next run after the sitting catches up.
+  The clones the tasks run today already do this; none has to move.
+- **It is not a stop file.** It never makes, changes or removes a `STOP` file.
+  A tool a person stopped is still stopped after the sitting.
+- **Start.** It waits up to 25 minutes for a run under way to finish, then
+  prints `holding`. A tool still busy after that is a refusal
+  (`import_sitting_member_sync_busy`, `_member_core_busy` or
+  `_member_tags_busy`), and nothing stays held.
+- **Limits.** `--max` customers a call, `--total` customers in the sitting,
+  `--minutes` for the calls (120; 1-240), `--check-minutes` for the checks
+  (60; 1-120).
+
+| How it ends | The tools are let go |
+|---|---|
+| Dry run ended, or an applied sitting that created nobody and ended with exit 0 | at once |
+| Applied sitting whose calls created a customer, or ended with exit 2 or 3 | it prints `held_for_checks` and waits: at `import-sitting-end`, at a stop file, or by itself after `--check-minutes` |
+| `import-sitting-end`, or a stop file (`STOP-backfill-members` or `STOP`), during the calls or the checks | the call stops before its next member, then at once: check the customers it made straight away |
+| `--minutes` is over | the call stops before its next member, then as the first two rows |
+| A refusal at the start, an unexpected error or Ctrl+C | at once. **After an error or Ctrl+C, do the check below straight away** |
+| Crash, closed window, stopped process, restart or power cut | at once, by Windows: the locks belong to the process. `import-sitting-status` shows `left_behind` true; nothing is held and nothing needs cleaning. **Do the check below straight away** |
+| The sitting hangs | its own time limit ends the process (exit 4): the 25 minutes, `--minutes` and `--check-minutes` together, plus 10 minutes. **Do the check below straight away** |
+
+**After an error, Ctrl+C, a crash or a hang, straight away:** the tools run
+again, but nobody has checked the customers the sitting made. Run
+`import-sitting-status` (`created` is the number the ledger holds, also when
+the call was cut off; `null` means it could not be read), then
+`backfill-members-report --since <held_from> --until <now>`, and check every
+customer on it in the admin as in L1. A customer whose create was cut off
+half way is on neither yet: the next run of the sync finds it, or `status`
+shows it under `uncertain_writes`; the notes for `bf2_create_uncertain` below
+apply. No further
+call until the Controller says.
+
+- **How to see it.** `import-sitting-status` (read only) shows `running`,
+  `holding`, `left_behind`, since when and until when at the latest, and
+  whether a person's stop file is there.
+- **What else shows.** A held task's last result is 2, and the daily health
+  check warns about it until that task's next normal run (the tags task runs
+  every 2 hours). The error alert stays quiet for a member sync run held by a
+  live sitting, once the live sync's clone has this change. Until that clone is
+  moved, expect one `sync_refused` email (`ledger_locked_by_another_owner`) a
+  day on sitting days.
+
+**Steps, in this order (each with its own owner OK).** "The copy" is the
+import's config copy. Every command runs from the import's clone, in a
+PowerShell window opened after O1, as the Windows account that owns the state
+root. A window (or chat) opened before O1 does not see the two new variables:
+load them into the same command first. Nothing is printed:
+
+```powershell
+foreach ($Name in 'XB_SHOPIFY_IMPORT_CLIENT_ID', 'XB_SHOPIFY_IMPORT_CLIENT_SECRET') { [Environment]::SetEnvironmentVariable($Name, [Environment]::GetEnvironmentVariable($Name, 'User'), 'Process') }
+```
+
+No scheduled task is paused by hand in any step: `import-sitting` holds the
+three member tools itself (above). **Any exit code but 0: stop, no
+further call,** and read the exit notes below and in step 7 of the older backfill's
+procedure above.
+
+1. **O1, the owner makes the app.** In Shopify: the app "XB Member Import"
+   with exactly `read_customers` and `write_customers`, installed on the
+   store. On the VM: the user variables `XB_SHOPIFY_IMPORT_CLIENT_ID` and
+   `XB_SHOPIFY_IMPORT_CLIENT_SECRET`. In the test book: first create the
+   member type `PROBE` (the book has only Default, GUEST and MEMBER), then one
+   active fake member of that type, with an expiry in the future, a birth
+   date, and a test email and a test mobile that no Shopify customer has.
+   Without the mobile the probe does not test the SMS half of the consent
+   check. Undo: uninstall the app and remove the two variables.
+2. **V1, the clone and the copy.** A new pinned clone at the merged commit,
+   then the copy from `config/member_import.live.example.json`. The example's
+   values win. Take only these from the live config: the store and book, the
+   state root and file paths, the cutover time and the AutoCount field names.
+   The example differs from live on purpose in `ac2_create_enabled`,
+   `changelog_xml_column`, `ac2_create_member_type` and `max_writes_per_run`.
+   Then fill in the member core's and the tags tool's state roots, and
+   `import_refused_email_domains`: the example holds a placeholder for the
+   shop's own domain and the reserved test domains, and **the Controller
+   confirms the real list before V1**. `backfill_members_enabled` stays false.
+   `check-config --config <copy>` answers `ok`. The live config's sha256 is
+   the same before and after. Undo: delete the copy and the clone.
+3. **R0, the count.** `member-number-count --config <copy>`, judged as above.
+   Staff can check the questioned pairs while steps 4 to 6 go on; L1 waits.
+   Nothing to undo (read only).
+4. **R1, the readers and the readers-ready mark** (below). It comes before
+   the first create, so every undo step works from the start.
+5. **D1, a full dry run.** `import-sitting --config <copy> --minutes 240`: it
+   repeats the call until `complete` is true, then lets the tools go. A call
+   reads at most 200 members in Shopify (`backfill_members_lookups_per_call`,
+   phone-only members included) and then stops with
+   `backfill_lookup_budget_reached`: normal, exit 0, and the next call goes
+   on from there (one call for every 200 members). If the sitting ends with
+   `sitting_time_up`, run it again: it goes on too. The first call prints
+   `population`; its `scanned` must match the count's. (An empty `population`
+   on the first call means an older dry run was left part-way: finish it,
+   then start again.) Then `backfill-members-report --since/--until` for the
+   hold list, to staff. Nothing to undo (a dry run).
+6. **P0, the probe.** Set up the test book first. Make its private folder with
+   `python directlocal\xb_directlocal.py --state-root <new folder> prepare-state-root`:
+   the command makes the folder itself, and a folder made by hand is refused
+   (`state_root_acl_inherited`). Then a test-book config with that folder as
+   `state_root`, the import app's two variable names,
+   `token_cache` `none`, `shopify_create_enabled` true and
+   `shopify_create_member_types` set to the fake member's type only. Leave
+   `member_core_state_root` and `member_tags_state_root` out: they belong to
+   the live book, and the member core's is refused here
+   (`member_core_ledger_binding_mismatch`). Then
+   `check-config` and `init --config <test copy>`. Then step 4 of the older
+   backfill's procedure above: the dry run first, between two runs of the live
+   sync, and the applied call only when it shows the fake member alone. Set
+   `backfill_members_enabled` true for the one applied call, then false. The
+   call must also pass the consent read-back C1. It uses the test book's own
+   ledger, so it holds no tool. The owner checks the customer in the admin,
+   checks the test inbox after 30 minutes, and deletes the customer. Undo is
+   that delete. The test ledger still says the member is linked and has no
+   readers-ready mark (R1 marks the live ledger only), so a second probe needs
+   a new fake member with a new email and mobile.
+7. **L1, the batch of 5.** Only with a clean count from the
+   same day (run R0 again if needed), R1 done, D1 complete and P0 passed. In
+   the copy: `backfill_members_enabled` true, then `check-config`. Then
+   `import-sitting --config <copy> --apply --max 5 --total 5`. A call that
+   stops with `backfill_lookup_budget_reached` is normal: the sitting goes on
+   by itself. At `held_for_checks` the tools are still held. In a second
+   window: `backfill-members-report --since/--until` (or `--run <call id>` for
+   one call), and the owner checks each
+   customer in the admin. Then `import-sitting-end --config <copy>`, wait for
+   `released`, and set the switch back to false;
+   the next normal sync run must be clean.
+8. **L2, the rest, in sittings.** Only after the owner accepts
+   L1, with a clean count from the same day. The copy's caps may go up to 25
+   a call (`backfill_members_max_per_call`) and 60 an hour
+   (`backfill_members_max_per_hour`). Turn the switch on, then
+   `import-sitting --config <copy> --apply --max <call cap>`: it repeats the
+   call until the hour cap (`backfill_hour_cap_reached`) or the end of the
+   list. A call can stop with `backfill_lookup_budget_reached` before it has
+   made its customers: normal, the sitting goes on. Never kill a call: to end
+   early use `import-sitting-end`, or create
+   the stop file `STOP-backfill-members` in the state root, and remove it
+   before the next sitting. End each sitting as in L1: the report, a few
+   customers checked, `import-sitting-end`, the switch off, one clean sync run.
+   The last batch is the sitting whose last call returns `complete` true.
+9. **L3, close.** One last full dry run (as D1): `bf2_would_create` is
+   0. If it is not 0 (new or changed members since the last batch), go back to
+   L2 for one more pass, then repeat this step. Switch off in the copy, the
+   hold list to staff. Uninstall
+   the app last: only when the owner accepts the last batch (undo step U4
+   needs the app) and the birthday month fill is finished (it uses the same
+   app).
+
+The daily summary task is switched off (23 Dec 2026). If it is switched on
+again before L3, first move its clone (R1) and declare the sitting dates in
+its `backfill_members_window`.
+
+**Undo for a batch, in this order:** U0 the stop file `STOP-backfill-members`
+(it also ends a sitting that is still holding the tools); U1
 `backfill_members_enabled` false in the copy; U2 `backfill-members-report`
 for the call or sitting (the undo list); U3 the owner deletes those customers
 in the Shopify admin (only while they have no orders); U4 `void-import-link`
@@ -1671,22 +2054,19 @@ owner decides (set it back, or delete the customer: U3, then U4). Do not run
 another call until the Controller says.
 
 **Exit 3 `bf2_create_uncertain`:** the create may or may not have landed.
-When the tasks resume, the live run may find and link that customer
+When the sitting lets the tools go, the live run may find and link that customer
 without any consent read (the read-back runs only for creates DONE in an
 import call or found by an import call's own settle). Once the customer
 shows in the admin (or the next import call or live run counts
 `uncertain_write_resolved_linked`), check its email and SMS marketing
 state there; anything but "not subscribed" goes to the owner as above.
 
-**Which clone the daily summary reads.** The daily summary runs
-`xb_member_sync.py digest` from its own clone: today the live member-sync
-clone the `XB-MemberSync` task runs, not the import's clone. A digest from a
-commit before the import has no `consent_unexpected` count, so on a consent
-stop day the summary stays CLEAN and the exit 3 in the VM chat is the only
-signal. R1 below moves that clone to the link-void commit, after which the
-summary stops on a consent stop as the C1 (consent) row says. Do R1 before
-the probe (P0) and the batch of 5 (L1) where the dates allow; if P0 or L1
-runs before R1, its prompt must say that exit 3 is the only consent signal.
+**Who sees a consent stop.** While the daily summary task is off, exit 3 in
+the VM chat is the only signal. The summary runs `xb_member_sync.py digest`
+from its own clone, not from the import's clone. A digest from a commit
+before the import has no `consent_unexpected` count, so the summary would
+stay CLEAN on a consent stop day. Once its clone is moved (R1), it stops as
+the C1 (consent) row says.
 
 **What the second slice adds (link void)**
 
@@ -1760,16 +2140,16 @@ without the sidecar beside it (or the sidecar without its ledger). A
 ledger found without its sidecar reads as "no voids" with no refusal, so
 voided links would come back and relinks would disappear.
 
-**R1: readers' move and the readers-ready mark (after the slice merges;
-its own owner OK; before L2).** Readers before writers: every live tool that
+**R1: readers' move and the readers-ready mark (step 4 above; its own owner
+OK; before the probe).** Readers before writers: every live tool that
 reads the sync's links must run the link-void commit (a63bf74) or later. As
-of 23 Dec 2026 they all do: the live sync (509f121), the member core
-(509f121), the member removals (6b0d02c), the XT till status tool (06423e8)
+of 23 Dec 2026 they all do: the live sync (3b54edd), the member core
+(509f121), the member removals (6b0d02c), the XT till status tool (3b54edd)
 and the tags tool (e89ddeb). The daily summary task is switched off, and its
 clone (4b83e9d) is older: move it before it is switched on again. Check each
 clone's commit again on the day; move an older one after the usual full-diff
-check and two clean scheduled runs. Then run
-`link-void-readers-ready --config <live config> --apply`. Rollback before
+check and two clean scheduled runs. Then, between two runs of the live sync,
+run `link-void-readers-ready --config <live config> --apply`. Rollback before
 any void: move the clones back (the sidecar then sits unread). After a
 void, moving a reader back makes it see the deleted customer's old link
 again (the status quo before the slice: safe, but the member's later
@@ -2336,7 +2716,7 @@ wrapper:
 
 | Code | Means | First look |
 | --- | --- | --- |
-| `sync_refused` (with the refusal code) | exit 2: the sync refused to run (credential, config, ledger, lock ...). An AutoCount login or read failure is a refusal too, for example `bridge_read_failed:autocount_login_rejected` or `bridge_read_failed:autocount_sql_connection_failed` | the refusal code in this runbook; for `bridge_read_failed:*`, AutoCount and its bridge |
+| `sync_refused` (with the refusal code) | exit 2: the sync refused to run (credential, config, ledger, lock ...). An AutoCount login or read failure is a refusal too, for example `bridge_read_failed:autocount_login_rejected` or `bridge_read_failed:autocount_sql_connection_failed` | the refusal code in this runbook; for `bridge_read_failed:*`, AutoCount and its bridge. `ledger_locked_by_another_owner` while an import sitting holds the sync is not sent ("An import sitting") |
 | `sync_timed_out` | the run took over 520 seconds and was stopped | the next run's result; open uncertain writes |
 | `sync_crashed` (with the exit code) | an exit code other than 0, 2 or 3 | run `run` by hand on the VM |
 | `sync_no_answer` | exit 0 or 3 without the result line | as `sync_crashed` |
@@ -2997,6 +3377,7 @@ python directlocal\xb_member_sync.py coverage --config <config>
 python directlocal\xb_member_sync.py backfill-members --config <config> [--apply] [--max N]
 python directlocal\xb_member_sync.py member-number-count --config <config>
 python directlocal\xb_member_sync.py missed-matches --config <config>
+python directlocal\xb_member_sync.py links --config <config> [--last3 123]
 python directlocal\xb_member_sync.py dismiss-missed-match --config <config> --customer-ref c-... [--apply]
 python directlocal\xb_member_sync.py link-pair --config <config> --customer-ref c-... --member-ref m-... [--apply]
 python directlocal\xb_member_sync.py link-pair --config <config> --undo --customer-ref c-... --member-ref m-... [--apply]
@@ -3005,7 +3386,7 @@ python directlocal\xb_member_sync.py link-undo-readers-ready --config <config> [
 
 `missed-matches`, `dismiss-missed-match` and `link-pair` (owner, 22 Dec
 2026) are described in "Missed matches" and "Linking a skipped pair" above.
-`missed-matches` is read-only like `digest` (no lock, no login) and exits 0,
+`missed-matches` and `links` are read-only like `digest` (no lock, no login) and exit 0,
 or 2 when refused; the others exit 0, or 2 when refused. `link-pair --undo`
 and `link-undo-readers-ready` need no login.
 

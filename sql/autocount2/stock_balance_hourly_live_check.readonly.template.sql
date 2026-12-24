@@ -299,7 +299,8 @@ GROUP BY h.Cancelled;
 --     12c. Consignment units per month and DocType: items of the consignment group, or on a Purchase
 --     Consignment that is not cancelled. For one month, UnitsOut minus UnitsIn of OS, IV, DO and CN
 --     together is sold, and of SI is issued. Compare them with the month file's vendor rows plus its
---     to_fix rows. Use the VM's groups, doc_types and exclude_item_codes if they differ.
+--     to_fix rows (not the not_consignment ones) plus its own_stock rows of that month: this query knows
+--     only what is consignment now. Use the VM's groups, doc_types and exclude_item_codes if they differ.
 SELECT
     CONVERT(char(7), d.DocDate, 126) AS StockMonth,
     d.DocType,
@@ -333,5 +334,97 @@ WHERE d.DocType = N'SI'
     AND d.DocDate >= '2026-12-01' AND d.DocDate < CAST(GETDATE() AS date)
 GROUP BY CONVERT(char(7), d.DocDate, 126)
 ORDER BY IssueMonth;
+
+-- 13. #292 row 20 hourly purchase order file. Run before setting purchase_orders.enabled to true, and
+--     again beside the first run. Totals only: no order, item, vendor, document number or price comes back.
+--     13a. Columns the reads use: a NULL means the column is missing and the read would fail as
+--     po_read_failed (the hourly stock files still publish).
+SELECT
+    COL_LENGTH(N'dbo.PO', N'DocKey') AS PODocKeyLength,
+    COL_LENGTH(N'dbo.PO', N'DocNo') AS PODocNoLength,
+    COL_LENGTH(N'dbo.PO', N'DocDate') AS PODocDateLength,
+    COL_LENGTH(N'dbo.PO', N'CreditorCode') AS POCreditorCodeLength,
+    COL_LENGTH(N'dbo.PO', N'CreditorName') AS POCreditorNameLength,
+    COL_LENGTH(N'dbo.PO', N'Cancelled') AS POCancelledLength,
+    COL_LENGTH(N'dbo.PODTL', N'DocKey') AS PODTLDocKeyLength,
+    COL_LENGTH(N'dbo.PODTL', N'DtlKey') AS PODTLDtlKeyLength,
+    COL_LENGTH(N'dbo.PODTL', N'ItemCode') AS PODTLItemCodeLength,
+    COL_LENGTH(N'dbo.PODTL', N'Qty') AS PODTLQtyLength,
+    COL_LENGTH(N'dbo.PODTL', N'TransferedQty') AS PODTLTransferedQtyLength,
+    COL_LENGTH(N'dbo.GR', N'DocKey') AS GRDocKeyLength,
+    COL_LENGTH(N'dbo.GR', N'DocDate') AS GRDocDateLength,
+    COL_LENGTH(N'dbo.GR', N'CreditorCode') AS GRCreditorCodeLength,
+    COL_LENGTH(N'dbo.GR', N'CreditorName') AS GRCreditorNameLength,
+    COL_LENGTH(N'dbo.GR', N'Cancelled') AS GRCancelledLength,
+    COL_LENGTH(N'dbo.GRDTL', N'DocKey') AS GRDTLDocKeyLength,
+    COL_LENGTH(N'dbo.GRDTL', N'DtlKey') AS GRDTLDtlKeyLength,
+    COL_LENGTH(N'dbo.GRDTL', N'ItemCode') AS GRDTLItemCodeLength,
+    COL_LENGTH(N'dbo.GRDTL', N'Qty') AS GRDTLQtyLength,
+    COL_LENGTH(N'dbo.PI', N'DocKey') AS PIDocKeyLength,
+    COL_LENGTH(N'dbo.PI', N'DocDate') AS PIDocDateLength,
+    COL_LENGTH(N'dbo.PI', N'Cancelled') AS PICancelledLength,
+    COL_LENGTH(N'dbo.DocTransfer', N'FromDocType') AS DocTransferFromDocTypeLength,
+    COL_LENGTH(N'dbo.DocTransfer', N'FromDocKey') AS DocTransferFromDocKeyLength,
+    COL_LENGTH(N'dbo.DocTransfer', N'FromDocDtlKey') AS DocTransferFromDocDtlKeyLength,
+    COL_LENGTH(N'dbo.DocTransfer', N'ToDocType') AS DocTransferToDocTypeLength,
+    COL_LENGTH(N'dbo.DocTransfer', N'ToDocKey') AS DocTransferToDocKeyLength,
+    COL_LENGTH(N'dbo.DocTransfer', N'ToDocDtlKey') AS DocTransferToDocDtlKeyLength,
+    COL_LENGTH(N'dbo.DocTransfer', N'Qty') AS DocTransferQtyLength;
+
+--     13b. Cancelled values of purchase invoices (step 9 covers PO and GR): T is cancelled.
+SELECT N'PI' AS TableName, h.Cancelled, COUNT_BIG(*) AS Documents
+FROM dbo.PI AS h
+GROUP BY h.Cancelled;
+
+--     13c. AutoCount's received count against the linked receipts and invoices, over every live order line.
+--     DifferentLines must be 0: the file trusts TransferedQty and takes only dates from the links.
+SELECT
+    COUNT_BIG(*) AS OrderLines,
+    SUM(COALESCE(l.TransferedQty, 0)) AS ReceivedUnits,
+    SUM(COALESCE(x.Units, 0)) AS LinkedUnits,
+    SUM(CASE WHEN COALESCE(l.TransferedQty, 0) <> COALESCE(x.Units, 0) THEN 1 ELSE 0 END) AS DifferentLines
+FROM dbo.PODTL AS l
+JOIN dbo.PO AS h ON h.DocKey = l.DocKey
+LEFT JOIN (
+    SELECT t.FromDocDtlKey, SUM(t.Qty) AS Units
+    FROM dbo.DocTransfer AS t
+    WHERE t.FromDocType = N'PO' AND t.ToDocType IN (N'GR', N'PI')
+    GROUP BY t.FromDocDtlKey
+) AS x ON x.FromDocDtlKey = l.DtlKey
+WHERE l.ItemCode IS NOT NULL AND COALESCE(h.Cancelled, N'F') <> N'T';
+
+--     13d. Orders with units still to come: compare OpenOrders and OpenUnits with "open_orders" and
+--     "open_units" in purchase_orders_manifest.json. Same filters as the exporter (add any other
+--     analysis.exclude_item_codes to the NOT IN list). Units are summed per order and item, as in the file.
+SELECT
+    COUNT(DISTINCT s.DocKey) AS OpenOrders,
+    COUNT_BIG(*) AS OpenOrderItems,
+    SUM(s.Ordered - s.Received) AS OpenUnits
+FROM (
+    SELECT l.DocKey, SUM(COALESCE(l.Qty, 0)) AS Ordered, SUM(COALESCE(l.TransferedQty, 0)) AS Received
+    FROM dbo.PODTL AS l
+    JOIN dbo.PO AS h ON h.DocKey = l.DocKey
+    LEFT JOIN dbo.Item AS i ON i.ItemCode = l.ItemCode
+    WHERE l.ItemCode IS NOT NULL
+        AND COALESCE(h.Cancelled, N'F') <> N'T'
+        AND COALESCE(i.StockControl, N'T') <> N'F'
+        AND l.ItemCode NOT IN (N'Default Item')
+    GROUP BY l.DocKey, l.ItemCode
+) AS s
+WHERE s.Ordered > s.Received;
+
+--     13e. Receipt lines with no order link, over the whole book. The file keeps those dated on or after
+--     its oldest open order, so its "unlinked_units" is this number or lower.
+SELECT
+    COUNT_BIG(*) AS UnlinkedLines,
+    SUM(COALESCE(g.Qty, 0)) AS UnlinkedUnits
+FROM dbo.GRDTL AS g
+JOIN dbo.GR AS h ON h.DocKey = g.DocKey
+WHERE g.ItemCode IS NOT NULL
+    AND COALESCE(h.Cancelled, N'F') <> N'T'
+    AND NOT EXISTS (
+        SELECT 1 FROM dbo.DocTransfer AS t
+        WHERE t.FromDocType = N'PO' AND t.ToDocType = N'GR'
+            AND t.ToDocKey = g.DocKey AND t.ToDocDtlKey = g.DtlKey);
 
 SET NOEXEC OFF;

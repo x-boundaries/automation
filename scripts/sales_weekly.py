@@ -186,6 +186,22 @@ def _folder(value, code):
     return value
 
 
+def parse_send(send):
+    """The checked `send` block, the same in every task that posts to n8n on this PC."""
+    _require(isinstance(send, dict) and set(send) == SEND_KEYS, "settings_send_keys")
+    _require(isinstance(send["enabled"], bool), "settings_send_enabled")
+    _require(isinstance(send["webhook_url"], str) and WEBHOOK_RE.fullmatch(send["webhook_url"]) is not None
+             and PLACEHOLDER not in send["webhook_url"], "settings_send_url_invalid")
+    header = send["auth_header_name"]
+    _require(isinstance(header, str) and HEADER_RE.fullmatch(header) is not None
+             and header.lower() not in RESERVED_HEADERS, "settings_send_header_invalid")
+    target = send["secret_credential_target"]
+    _require(isinstance(target, str) and CREDENTIAL_TARGET_RE.fullmatch(target) is not None
+             and PLACEHOLDER not in target, "settings_send_target_invalid")
+    _require(_int_in(send["timeout_seconds"], 5, 30), "settings_send_timeout_invalid")
+    return dict(send)
+
+
 def parse_settings(raw):
     """Check every value; raise SettingsError with a closed code on the first problem."""
     _require(isinstance(raw, dict), "settings_not_object")
@@ -209,19 +225,7 @@ def parse_settings(raw):
     s["monthly_from_day"] = raw.get("monthly_from_day", MONTHLY_FROM_DAY)
     # Up to the 14th: the first Monday from then is always on or before MONTHLY_LAST_DAY.
     _require(_int_in(s["monthly_from_day"], 2, 14), "settings_monthly_from_day_invalid")
-    send = raw["send"]
-    _require(isinstance(send, dict) and set(send) == SEND_KEYS, "settings_send_keys")
-    _require(isinstance(send["enabled"], bool), "settings_send_enabled")
-    _require(isinstance(send["webhook_url"], str) and WEBHOOK_RE.fullmatch(send["webhook_url"]) is not None
-             and PLACEHOLDER not in send["webhook_url"], "settings_send_url_invalid")
-    header = send["auth_header_name"]
-    _require(isinstance(header, str) and HEADER_RE.fullmatch(header) is not None
-             and header.lower() not in RESERVED_HEADERS, "settings_send_header_invalid")
-    target = send["secret_credential_target"]
-    _require(isinstance(target, str) and CREDENTIAL_TARGET_RE.fullmatch(target) is not None
-             and PLACEHOLDER not in target, "settings_send_target_invalid")
-    _require(_int_in(send["timeout_seconds"], 5, 30), "settings_send_timeout_invalid")
-    s["send"] = dict(send)
+    s["send"] = parse_send(raw["send"])
     return s
 
 
@@ -725,7 +729,7 @@ def _brand_cents(data, months):
     if not set(channels) <= set(CHANNELS):
         raise ValueError
     brand_at = data["item_fields"].index("brand")
-    brands = [ascii_text(item[brand_at], ITEM_CHARS) or "(no brand)" for item in data["items"]]
+    brands = [ascii_text(item[brand_at], ITEM_CHARS) or "Brand missing in AutoCount" for item in data["items"]]
     start = date.fromisoformat(data["data_from"])
     month_of_day = {(first + timedelta(days=n) - start).days: month for month in months
                     for first, last in (month_bounds(month),) for n in range((last - first).days + 1)}
@@ -1595,11 +1599,11 @@ def report_problem(report):
     return ""
 
 
-def notice_problem(notice):
+def notice_problem(notice, kinds=KINDS + (KIND_MONTHLY,)):
     """'' when the notice fits the sender's input rules, else a closed code."""
     if set(notice) != {"kind", "ref", "short", "lines", "report"}:
         return "NOTICE_KEYS"
-    if notice["kind"] not in KINDS + (KIND_MONTHLY,):
+    if notice["kind"] not in kinds:
         return "NOTICE_KIND"
     if not isinstance(notice["ref"], str) or not REF_RE.fullmatch(notice["ref"]):
         return "NOTICE_REF"
@@ -1679,6 +1683,23 @@ def read_credential_secret(target):
     if not secret:
         raise CredentialUnavailable()
     return secret
+
+
+def post_result(send, event, user_agent, *, poster=post_event, cred_reader=read_credential_secret):
+    """POST one event with the `send` settings: 'posted' or a closed failure code. Never raises."""
+    try:
+        secret = cred_reader(send["secret_credential_target"])
+    except Exception:  # noqa: BLE001 - any credential failure is one closed code
+        return "secret_unavailable"
+    headers = {"Content-Type": "application/json", "User-Agent": user_agent, send["auth_header_name"]: secret}
+    body = json.dumps(event, separators=(",", ":"), sort_keys=True).encode("ascii")
+    try:
+        status = poster(send["webhook_url"], headers, body, send["timeout_seconds"])
+    except OSError:
+        return "no_answer"
+    except Exception:  # noqa: BLE001 - never fail the task over the POST
+        return "post_error"
+    return "posted" if isinstance(status, int) and 200 <= status < 300 else "http_status"
 
 
 # On Windows another process (a sync client, the virus scanner, the search indexer) can hold a file
@@ -1836,21 +1857,7 @@ class SalesWeeklyRun:
         return self.now >= cutoff
 
     def post(self, event):
-        """'posted' or a closed failure code. Never raises."""
-        send = self.settings["send"]
-        try:
-            secret = self.cred_reader(send["secret_credential_target"])
-        except Exception:  # noqa: BLE001 - any credential failure is one closed code
-            return "secret_unavailable"
-        headers = {"Content-Type": "application/json", "User-Agent": USER_AGENT, send["auth_header_name"]: secret}
-        body = json.dumps(event, separators=(",", ":"), sort_keys=True).encode("ascii")
-        try:
-            status = self.poster(send["webhook_url"], headers, body, send["timeout_seconds"])
-        except OSError:
-            return "no_answer"
-        except Exception:  # noqa: BLE001 - never fail the task over the POST
-            return "post_error"
-        return "posted" if isinstance(status, int) and 200 <= status < 300 else "http_status"
+        return post_result(self.settings["send"], event, USER_AGENT, poster=self.poster, cred_reader=self.cred_reader)
 
     # -- verdict ----------------------------------------------------------------------------
     def snapshot(self):

@@ -2,20 +2,20 @@
 
 For people, and for their Claude Code or other AI agents. Point your agent at this file (or install it as a skill, see [Use it as a Claude Code skill](#use-it-as-a-claude-code-skill)) before you ask it about stock, sales, sales margin, buying, purchasing, or what customers owe us and what we owe suppliers.
 
-A copy of this guide lives in the `Reports` folder of the company shared drive `Automation Source Data` as `README - for AI agents.md`. The repository version (`docs/autocount2-automation/AC2_DATA_GUIDE.md` in the automation repository) is the source; if the two differ, the repository wins. A PR that changes AC2 data (files, fields, schedules or switches) updates this guide in the same PR, and the Drive copy is updated in place after it merges (it is kept, never replaced: it may carry private detail this public file cannot).
+A copy of this guide lives in the `Reports` folder of the company shared drive as `README - for AI agents.md`. The repository version (`docs/autocount2-automation/AC2_DATA_GUIDE.md` in the automation repository) is the source; if the two differ, the repository wins. A PR that changes AC2 data (files, fields, schedules or switches) updates this guide in the same PR, and the Drive copy is updated in place after it merges (it is kept, never replaced: it may carry private detail this public file cannot).
 
-**Status (23 Dec 2026):** hourly stock balance, daily close, buying analysis, the purchasing file and AR/AP aging are all live. The purchasing file has been on since 22 Nov 2026 (see [section 4](#4-purchasing-file-292)). The nightly sales and margin files are live since 2 Dec 2026 (see [section 7](#7-sales-and-margin)). The [consignment and stock issue months](#consignment-and-stock-issue-months) are built but not switched on yet.
+**Status (24 Dec 2026):** all four data folders moved from the owner's My Drive into the company shared drive on 23 Dec 2026; their names stayed the same. Hourly stock balance, daily close, buying analysis, the purchasing file and AR/AP aging are all live. The purchasing file has been on since 22 Nov 2026 (see [section 4](#4-purchasing-file-292)). The nightly sales and margin files went live on 2 Dec 2026 (see [section 7](#7-sales-and-margin)). The [consignment and stock issue months](#consignment-and-stock-issue-months) are built but not switched on yet. The hourly [open purchase order file](#open-purchase-orders-hourly) is on since 24 Dec 2026, 12:00.
 
 Every example value in this guide is fake (`FAKE-0201`, `LOC-A`, `C-001`, `Example Vendor`). This repository is public: never add real figures, names, codes or folder IDs to it.
 
 ## Start here
 
 1. **The data is files in Google Drive**, written by scheduled jobs on the AutoCount 2 (AC2) server. Nothing here talks to AutoCount directly, and nothing here may write to AutoCount.
-2. **All of it is in the company shared drive `Automation Source Data`** (moved there from the owner's My Drive on 23 Dec 2026), in four folders under `Reports` and `Finance`:
-   - `AC2 Stock Balance (daily)`: stock, sales units, buying analysis, purchasing units, and the one-off AC1 sales history (units);
-   - `AC2 ARAP Aging (latest)`: what customers owe us (AR) and what we owe suppliers (AP);
-   - `AC2 Sales Margin - finance (cost)`: sales with cost and margin, the finance team's monthly margin workbooks, the margin feed, and the one-off AC1 money history;
-   - `AC2 Sales - stores and channels (no cost)`: sales lines, marketplace deductions and the weekly store sales file, without cost or margin.
+2. **All of it is in the company shared drive**, in four folders under `Reports` and `Finance`:
+   - `Reports/AC2 Stock Balance (daily)`: stock, sales units, buying analysis, purchasing units, and the one-off AC1 sales history (units);
+   - `Finance/AC2 ARAP Aging (latest)`: what customers owe us (AR) and what we owe suppliers (AP);
+   - `Finance/AC2 Sales Margin - finance (cost)`: sales with cost and margin, the finance team's monthly margin workbooks, the margin feed, and the one-off AC1 money history;
+   - `Reports/AC2 Sales - stores and channels (no cost)`: sales lines, marketplace deductions and the weekly store sales file, without cost or margin.
 3. **You can only read what has been shared with you.** The owner shares the folders with the staff who need them. If your agent cannot see a folder, ask the owner; do not ask anyone to make it public. See [Access](#access).
 4. **Check freshness first, every time,** from the published data's own as-of time in the folder's `latest_manifest.json` (for the sales files, the one in the finance folder; see [section 7](#7-sales-and-margin)). `last_run_status.json` only explains a failed or undelivered run. See [Rules for reading](#rules-for-reading).
 5. **It is confidential.** Stock, sales, cost, margin, vendor and AR/AP data is company business data. Keep it inside company tools. See [Privacy](#privacy).
@@ -28,14 +28,16 @@ Every example value in this guide is fake (`FAKE-0201`, `LOC-A`, `C-001`, `Examp
 | [Daily close](#2-daily-close-history-245) (#245) | same, `daily/<YYYY-MM>/` | Once a day, just after midnight | `stock_close_<YYYY-MM-DD>.csv` | Stock at the end of any day since 1 Aug 2026 |
 | [Buying analysis](#3-buying-analysis-files-292) (#292) | same, top level | Nightly, just after midnight | `analysis_*.json.gz`, `analysis_manifest.json` | Units sold by item, outlet, day and channel; stock-outs; placement gaps; size mix; slow sellers |
 | [Purchasing file](#4-purchasing-file-292) (#292) | same, top level | Nightly, with the buying files, **only if switched on** | `analysis_purchasing.json.gz` | Open PO units, goods received, vendor lead days |
+| [Open purchase orders](#open-purchase-orders-hourly) | same, top level | Every hour at :00 (since 24 Dec 2026) | `purchase_orders_open.json.gz`, `purchase_orders_manifest.json` | What is still to arrive, per order and item; when goods of an order arrived |
 | [Consignment and stock issue months](#consignment-and-stock-issue-months) | same, top level | Nightly, with the buying files; each closed month is written once. **Only if switched on** | `consignment_<YYYY-MM>.json.gz`, `consignment_mtd.json.gz`, `stock_issues_<YYYY-MM>.json.gz` | Units sold and issued per consignment vendor and item; items with no clear vendor; stock issues by reason |
+| [Restock list](../restock_list.md) | Its own folder, named at go-live | Every hour at :15, **built, not switched on yet** | `restock_list.json` | What is at or below the reorder level staff typed for it, by place; what to move and what to order |
 | [AC1 sales history](#5-ac1-sales-history-one-off-292) (#292) | same, top level | One-off; republished by hand | `ac1_sales_monthly.json.gz` | Units sold per item per month before AC2 go-live |
 | [AC1 money history](#ac1-money-history) (Performance Hub) | `AC2 Sales Margin - finance (cost)`, top level | One-off; copied in by hand with the owner's OK (first on 15 Dec 2026) | `ac1_sales_monthly_money.json.gz` | Sales, cost and margin per item per month, Feb 2023 to Jul 2026 |
 | [AR/AP aging](#6-arap-aging-321) (#321) | `AC2 ARAP Aging (latest)` | Every hour at :30 | `ar_*_latest.csv`, `ap_*_latest.csv`, `arap_dashboard_feed.json.gz` | Who owes what, how overdue, what is due to suppliers |
 | [Sales margin, finance](#7-sales-and-margin) | `AC2 Sales Margin - finance (cost)` | Nightly at 02:40 | `sales_margin_feed.json`, `<YYYY-MM>/Mkp Margin ...xlsx`, `<YYYY-MM>/Mkp Expenses ...xlsx` | Marketplace margin before and after fees by month, platform, item and brand; sales with cost |
 | [Sales, stores and channels](#7-sales-and-margin) | `AC2 Sales - stores and channels (no cost)` | Nightly at 02:40 | `sales_lines_<YYYY-MM>.csv`, `marketplace_deductions_<YYYY-MM>.csv`, `store_sales_week_ending_<YYYY-MM-DD>.xlsx` | Sales value by month, channel, store, item and brand after discounts; marketplace vouchers and fees; last week per store |
 
-**Money is in three places only.** The stock and buying files hold quantities only: no cost, price, sales value, margin or customer data. Money appears in the AR/AP files and the two sales folders; cost and margin only in the finance sales folder (which also holds the AC1 money history).
+**Money is in three places only.** The stock and buying files hold quantities only: no cost, price, sales value, margin or customer data. Money appears in the AR/AP files and the two sales folders; cost and margin only in the finance sales folder (which also holds the AC1 money history). Once the purchase documents file is switched on, the AR/AP folder holds purchase prices too.
 
 Full technical detail lives in the runbooks; this guide summarises them:
 
@@ -49,7 +51,7 @@ Full technical detail lives in the runbooks; this guide summarises them:
 ### Getting at the files
 
 - **Google Drive connector** (for example Claude's Google Drive connector): search for the folder by its name (`AC2 Stock Balance (daily)`, `AC2 ARAP Aging (latest)`, `AC2 Sales Margin - finance (cost)` or `AC2 Sales - stores and channels (no cost)`), then for the file by its exact name inside it. Find files by name on every read and never reuse a file ID from an earlier chat: the jobs replace the files every hour. If more than one copy turns up, take the newest by modified time and say so. Files named like `latest_manifest (187).json` or `stock_balance_latest (93).csv` loose in the owner's My Drive root are leftovers of an old write method (Dec 2026), not data: ignore them. Claude's connector returns a downloaded file's content as base64: decode it first (then gunzip a `.json.gz`).
-- **Google Drive for desktop** on your own PC: the same folders appear as local files. The local path depends on how the folder was shared with you (a shortcut in your My Drive, or under "Shared with me"); find it by folder name.
+- **Google Drive for desktop** on your own PC: the same folders appear as local files. The local path depends on how you got access (under `Shared drives`, a shortcut in your My Drive, or "Shared with me"); find it by folder name. An old copy in the owner's My Drive is no longer updated: check the as-of time.
 - **`.json.gz` files are gzip-compressed JSON.** Download them and decompress (for example Python `gzip.open(path, "rt", encoding="utf-8")` then `json.load`). If your tool can only read text and cannot decompress gzip, use the CSV files instead, or the local Drive for desktop copy.
 - **CSV files** are UTF-8 with a header row. The stock CSVs have no byte-order mark; the AR/AP CSVs have one (read them as `utf-8-sig`, or strip the mark from the first header name). Text cells that started with `=`, `+`, `-` or `@` were made safe with a leading quote (`'`). That includes codes: an item code or location that starts with one of those characters appears with a leading `'`, so allow for it in exact-match lookups. Numbers are plain numbers (negative quantities stay negative). The JSON files are not escaped.
 
@@ -79,7 +81,7 @@ Full technical detail lives in the runbooks; this guide summarises them:
 
 **Answers:** how many units of an item are at each outlet or store right now; where an item can be found; which items are negative or low.
 
-**Where:** `Reports/AC2 Stock Balance (daily)` in the shared drive, top level.
+**Where:** `Reports/AC2 Stock Balance (daily)` in the company shared drive, top level.
 
 **Updates:** every hour at :00, 24 hours a day. Each run reads AutoCount's own stored stock balance and proves it against the stock ledger before publishing. If they disagree, nothing new is published that hour.
 
@@ -161,6 +163,7 @@ So an unknown customer's sale counts as `wholesale`, not `other`.
 - **Excluded items** (`Default Item`) are left out of every analysis file and counted in the manifest.
 - **Stock-outs and manual adjustments.** `zero_intervals` includes every stock movement, so a stock take that writes off missing units looks like a sell-out, and a correction out and back looks like a gap. Where the file has `zero_intervals_ex_adjust`, use it for days in stock and how fast an item cleared, and say so. It leaves out the units that stock takes and corrections took **out** after go-live (31 Jul 2026), so it can only remove zero days, never add them; the opening stays, staff purchases stay because the goods really left, and stock a stock take *found* stays (the manifest's `adjustments.remove_direction` is `out_only`). The units it adds back stay in the closes from then on, so after a large write-off it can show stock on days the shelf was really empty: when `adjust_units` is large next to the units sold and received, give both figures and say why. The Performance Hub counts 10% or more of the units sold plus received (for that item and pool) as large: that row uses `zero_intervals` and is flagged "check adjustments". The manifest's `adjustments` block counts rows and units per kind (`stock_take`, `staff_purchase`, `correction`).
 - **Size data depends on the item master.** Items with an unrecognised size get class `other` and count as not sized. `analysis_manifest.json` counts them under `attributes`: `unrecognised_size_items`, and `unrecognised_size_values`, which lists each unrecognised size **value** with its item count (not the items). Kids categories are always gender `K`.
+- **Pools overlap: never add them all up.** One location can sit in several pools (a shop in its own pool, in the retail network and in the online pool), so adding `qty_now`, `opening_at_golive` or `received` over every pool counts it more than once. The file's `pools` list gives each pool's `locations`: add only pools that together hold each location once, with the fewest pools, because an item has no row in a pool where it never held stock.
 - **Pools and placement.** Locations outside every pool (for example transit or defective stock) never count in stock-state. Placement does not use pools: only the locations named in its configured pairs count.
 - **Highlights are a short list, not the full picture.** They count only the highlights pool and channels (by default the retail network, and `outlet`, `marketplace` and `shopify`). Each rule keeps the top 20 lines per brand and group section; `counts[<rule>].lines_before_cap` holds the full count. `sold_out_early` fires on a first zero within 28 days of first stock, or on a sell-through of 80% or more. For a complete placement list use `analysis_placement.json.gz`.
 
@@ -189,6 +192,28 @@ So an unknown customer's sale counts as `wholesale`, not `other`.
 - **No supplier ETA exists in AutoCount**, and no PO status: "open" is computed from line quantities; `stale` is the warning.
 - **Live figures move.** A goods receipt keyed today changes `transferred` and `open` for older PO months in tomorrow's file.
 - Lead days count only GR lines copied from a PO (`linked`); lines with 0 or fewer days are counted apart (`le0_lines`) and left out of the spread.
+- **A renumbered order's receipt reads as unlinked here.** This nightly file matches receipts to orders by order number, and AutoCount keeps the old number on the receipt. `transferred` and `open` are not affected; `linked` and the lead days are. For one order, use the [hourly file](#open-purchase-orders-hourly), which links by key.
+
+### Open purchase orders (hourly)
+
+**Answers:** what is still to arrive on each open purchase order, by item; what an order has received and when.
+
+**Where:** `purchase_orders_open.json.gz`, with `purchase_orders_manifest.json`. On since 24 Dec 2026, 12:00 (`purchase_orders.enabled`). Use it only if the manifest has `status: published` and lists the file, and quote the file's `as_of_local` (stale after 70 minutes).
+
+**Contents:** each list has its columns in `<list>_fields`.
+
+- `orders` (`key, no, vendor, day, state`): every order in the book. `vendor` is an index into `vendors`. `state` is `open`, `received` (in full, recently), `closed` (in full longer ago, or no lines) or `cancelled`;
+- `lines` (`order, item, ordered, received, lines`): `order` is the order's `key`. Only for `open` and `received` orders. Still to arrive = `ordered` minus `received`, never below 0;
+- `receipts` (`order, item, kind, day, units`): `GR` is a goods receipt, `PI` a purchase invoice made straight from the order, with the invoice's own date;
+- `unlinked` (`item, vendor, day, units`): goods receipts AutoCount did not link to any order;
+- `items`: description, brand, size, colour.
+
+**Traps:**
+
+- **Match orders by `key`, never by `no`.** Numbers have no fixed format and can be changed after goods arrived.
+- **`received` is AutoCount's count** and leaves out `unlinked` receipts. The [delivery tracker page](../delivery_tracker.md) gives those to the oldest open order of the same item and vendor, so it can show less still to arrive than this file.
+- **No expected date is in AutoCount**, and nothing there marks an order as closed short. Expected dates and "not coming" are entered on the delivery tracker page and kept in its own Google Sheet.
+- Units, order numbers and vendor names only: no price, amount, supplier code or receipt number.
 
 ### Consignment and stock issue months
 
@@ -196,23 +221,29 @@ So an unknown customer's sale counts as `wholesale`, not `other`.
 
 **Where:** `consignment_<YYYY-MM>.json.gz` and `stock_issues_<YYYY-MM>.json.gz` (one of each per closed month, from December 2026) and `consignment_mtd.json.gz` (the running month), in the same folder.
 
-**Status: built, not switched on yet.** Check `analysis_manifest.json`: use a file only if its `files` list names it and its `consignment` block says `status: published`. `closed_months` lists the months that are final. If the block says `failed`, the closed months it lists are still good; there is no fresh running month.
+**Status: built, not switched on yet.** Check `analysis_manifest.json`: use a file only if its `files` list names it and its `consignment` block says `status: published`. `closed_months` lists the months that are final. If the block says `failed`, the closed months it lists are still good; there is no fresh running month. The XB Performance Hub's Consignment page (published, "Not ready yet" until these files exist) shows these months and makes each vendor's Excel file. The [monthly stock issue email](../stock_issues_monthly.md) (built, not live yet) reads the stock issue file on the 1st.
 
 **Contents:** `vendors` (names), `items` (see `item_fields`), then rows with their own field lists:
 
 - `rows` (`vendor, item, sold, returned, issued, late_sold, late_issued, adjusted_out, qty`): `qty` = `sold + issued + late_sold + late_issued`;
-- `to_fix` (the same units, with `reason` and `pc_vendors` in place of the vendor): units with no clear vendor;
+- `to_fix` (the same units, with `reason` and `pc_vendors` in place of the vendor): units with no clear vendor. `reported_vendor` names the vendor the item's units were last reported to, or is empty when none was;
 - `late`: which earlier month each late unit is from, with a minus and a plus when a sale moved between two closed months; `vendor_changed`: items that moved to another vendor;
+- `own_stock` (`item, vendor, month, sold, issued`): units an item sold as our own stock before it became consignment. They are in no vendor's total and are listed once. `item_status_from` is the first day such changes could be seen;
 - stock issue file: `rows` (`item, location, reason, docs, units`) and `reason_docs` (documents per reason).
 
 **Traps:**
 
 - **Sold and issued are two different things.** Always show them apart. A vendor's own report shows one combined quantity and does not mention stock issues.
 - **Always say how many units are on the to-fix list.** They are in no vendor's total, so a vendor's figure can be too low until AutoCount is fixed.
-- **A closed month never changes.** Documents keyed, changed or removed later are in a later month as late units, however old their own month is. To see everything that belongs to one month, add the later files' `late` rows for it.
+- **A closed month never changes.** Documents keyed, changed or removed later are in a later month as late units, however old their own month is. To get one month's full figure, add `sold` and `issued` (never the late columns), in the order below. Between two closes, `consignment_mtd.json.gz` counts as a later file and as the **newest** one in every step (an item taken off by mistake and put back since the last close has its units only there), and the figure can still change until the running month closes:
+  - that month's `rows`;
+  - the `late` rows for that month in every later file **that name a vendor**;
+  - from the **newest** file only, what is still on `to_fix` for that month: its `late` rows with no vendor, or its `to_fix` rows if that month is the newest file. Units on the to-fix list are repeated as `late` rows in every later file, so adding those from each file counts them again each time. Leave out items with the reason `not_consignment` and no `reported_vendor`;
+  - for each item none of the three steps above has counted **and that is no longer a consignment item in AutoCount**: no vendor was ever told about it, so later files do not repeat it. (An item that still is one has no units left for that month: add nothing.) Take its units for that month from the newest file that lists it on `to_fix` with **another** reason (that month's own file or a later one), if any. Then add its units for that month from every **later** file that lists it as `not_consignment` (from every file, when none lists it with another reason): each lists only units no file had listed before. Units taken off AutoCount after a file listed them are not taken off this figure.
 - **`consignment_mtd.json.gz` is not for invoicing.** It stops at `through_day` and changes every night.
 - **`returned` is already taken off `sold`**, and `adjusted_out` is not in `qty`: never subtract or add them again.
 - An item with sales in a normal item group is not in this file, even when a vendor calls it consignment.
+- **The stock issue file has no late issues.** An issue keyed, changed or cancelled after its month closed is not corrected in any stock issue file. Say so when you report a month's stock issues.
 - Units and vendor names only: no price, cost, amount, document number or issue text.
 
 ## 5. AC1 sales history (one-off, #292)
@@ -261,7 +292,7 @@ So an unknown customer's sale counts as `wholesale`, not `other`.
 
 **Answers:** how much each customer owes us and how overdue; unapplied customer receipts and credit notes; how much we owe each supplier and when it falls due.
 
-**Where:** `Finance/AC2 ARAP Aging (latest)` in the shared drive.
+**Where:** `Finance/AC2 ARAP Aging (latest)` in the company shared drive.
 
 **Updates:** every hour at :30. **Latest picture only:** no history, no daily files. "What did this customer owe last month?" cannot be answered from these files. The tracker files (when switched on) compare with one earlier week only: "then" is the snapshot named in `compared_with_as_at` (normally last Monday's first run); blank in the first week.
 
@@ -276,6 +307,9 @@ So an unknown customer's sale counts as `wholesale`, not `other`.
 | `arap_dashboard_feed.json.gz` | the run | `as_at_local`, `reconciled_on`, `ap_payments_recorded`, `aging` (`bases`, `boundaries`, `bucket_labels`), `ar` and `ap` each with `totals`, `parties[]`, `docs[]`; `ap.schedule` (`overdue`, `this_week`, `next_week`, `later`, weeks Monday to Sunday); `health` |
 | `latest_manifest.json`, `last_run_status.json` | the run | Counts, checks and status only; no names or amounts |
 | `ar_tracker_latest.csv`, `ap_tracker_latest.csv` (only when the tracker is switched on) | customer / supplier with anything open now or in the compared week | `party_code, party_name, outstanding, overdue, unapplied, oldest_overdue_days, last_payment_date, last_payment_amount, compared_with_as_at, outstanding_then, overdue_then, outstanding_change, overdue_change`; AP also `due_overdue, due_this_week, due_next_week` |
+| `ac2_accounts_latest.csv` (only when the lists are switched on) | ordinary AutoCount account; no customer, supplier or header accounts | `code, name, type, active` (always `true`: AutoCount has no active mark) |
+| `ac2_tax_codes_latest.csv` (only when the lists are switched on) | active purchase tax code | `code, rate` (`9` means 9%), `description` |
+| `ac2_purchase_documents_latest.json.gz` (**built, off**; only when `purchase_documents` is switched on) | purchase order, goods received note and purchase invoice, each with its lines and purchase prices | `as_at_local`, `from_day`, `orders`, `receipts`, `invoices`. See the trap below and the [runbook](arap_aging_runbook.md#purchase-documents-for-the-bill-check) |
 
 **Document types:** AR `IV` invoice, `CN` credit note, `PM` payment (receipt); AP `PI` supplier invoice, `SC` credit note, `PV` payment. Debit notes and deposits are not exported today (see traps).
 
@@ -300,16 +334,17 @@ So an unknown customer's sale counts as `wholesale`, not `other`.
 - **Foreign currency.** SGD figures for foreign-currency documents use the rate stored on the document (`currency_rate`), not today's rate. For a foreign-currency supplier, quote `outstanding_doc` with its currency. On payment rows `currency_rate` is blank (that rate source is switched off as a guess source); their SGD figure comes from AutoCount's own SGD amount.
 - **Debit notes and deposits** are not exported until proven against AutoCount (they are switched off as "guess sources"). If any open ones exist, the manifest counts them under `guess_rows_skipped` and warns. None existed at the 18 Nov 2026 check.
 - `days_past_due` counts from the due date, or the document date when there is no due date.
+- **Purchase documents: match by receipt and line, never by order number alone.** A bill can cover several receipts and orders, or part of one line: each line's `sources` lists the lines it was made from, by `key`. Compare a supplier's bill with `amount`, not `amount_before_tax`. Units that arrived are `quantity` plus `free_quantity`: AutoCount keeps free units apart, also in `received_free`, `billed_free` and `sources`. Goods sent back to a supplier are not in the file; while there are any, no new file is published. A source of kind `PG` is a purchase consignment, which is not in the file. Its data time is its own `as_at_local`; it is not in `latest_manifest.json`. Amounts are text in the document's own currency, and an empty value is unknown, not 0. Purchase prices are confidential: never copy them anywhere shared more widely.
 - **Purchase Invoices with `RefNo2` starting `AUTO-`** are made by the AutoCount AP poster from an approved consignment supplier invoice (installed in dry run; nothing posts until the owner switches it on, and then only invoices dated from 1 Jan 2027). They are ordinary AP invoices for ageing. One that was undone is cancelled in AutoCount, not deleted, and is not in these files. See the [AP poster runbook](../../autocount-ap-poster/README.md).
 
 ## 7. Sales and margin
 
 **Answers:** sales value by month, channel, store, platform, item and brand, after discounts; marketplace vouchers and fees per order; marketplace margin before and after platform fees (finance folder only); last week's sales per store against the week before and the same week last year.
 
-**Where:** two folders in the shared drive, `Finance/AC2 Sales Margin - finance (cost)` and `Reports/AC2 Sales - stores and channels (no cost)`, written by the same nightly run:
+**Where:** two folders in the company shared drive, written by the same nightly run:
 
-- `AC2 Sales Margin - finance (cost)` (folder **F**): cost and margin. Confidential: who can open it is the owner's decision.
-- `AC2 Sales - stores and channels (no cost)` (folder **C**): the same sales without cost or margin.
+- `Finance/AC2 Sales Margin - finance (cost)` (folder **F**): cost and margin. Confidential: who can open it is the owner's decision.
+- `Reports/AC2 Sales - stores and channels (no cost)` (folder **C**): the same sales without cost or margin.
 
 **Updates:** nightly at 02:40 SGT. Each night re-reads the current month, the previous month and every month that is not yet Final for a marketplace platform, and rebuilds those months' files; Final months are kept as they are. Data starts in **Aug 2026**. A night publishes only when every step passed, so a failed night leaves the previous files. A file whose content did not change is not rewritten, so a file's Drive modified time is **not** its data time.
 
@@ -328,7 +363,7 @@ So an unknown customer's sale counts as `wholesale`, not `other`.
 | `sales_margin_feed.json.gz` | Delivered nightly since 14 Dec 2026 (the Hub data build). The same feed gzipped (about 0.6 MB against 6 MB); when `latest_manifest.json` lists it under `outputs.finance` (with its sha256), read it first and use the `.json` only as the fallback. That build adds to the feed: `customer_groups` (the `other` channel split into the customer groups set in the private settings, per month, with an `unmatched` count of customers not in the private list), `placeholder_items` (lines on the order sync's "default item"), `months[].changed_since_final` (documents changed in AutoCount after a Final month was read: the figures do **not** include them), `brand_source` on `items[]` and `brands[]`, and `credit_note` on no-fee orders. In `sales_item_days.json.gz` it adds `customer_group` to rows |
 | `<YYYY-MM>/Mkp Margin <Mon YY> - with totals.xlsx` | The finance team's margin workbook for the month: summary tab and the margin view (fee lines left out), in their own layout |
 | `<YYYY-MM>/Mkp Expenses <Mon YY> - with platform.xlsx` | The finance team's expense workbook: expense summary and every marketplace line with its platform and expense type |
-| `latest_manifest.json` | Per month: rows, documents, SubTotal and cost per document type, `no_item_code_rows`; `month_status` (each month's Final or Provisional reason per platform); file hashes; `warnings`. With the Hub data build also `changed_since_final` and `data_checks` (delivery-order units not yet invoiced per month and location, unmatched customers, placeholder lines; from the next sales repin also `channel_last_invoice`: when the newest Shopee, Lazada and Shopify invoice was created in AutoCount). Counts, sums and times only: no customer or document numbers |
+| `latest_manifest.json` | Per month: rows, documents, SubTotal and cost per document type, `no_item_code_rows`; `month_status` (each month's Final or Provisional reason per platform); file hashes; `warnings`. With the Hub data build also `changed_since_final` and `data_checks` (delivery-order units not yet invoiced per month and location, unmatched customers, placeholder lines; since 24 Dec 2026 also `channel_last_invoice`: when the newest Shopee, Lazada and Shopify invoice was created in AutoCount). Counts, sums and times only: no customer or document numbers |
 | `last_run_status.json` | The latest **attempt**, not the published data (see Freshness) |
 | `sales_item_days.json.gz` | Units, sales, cost and fees per day, channel and item, for the XB Performance Hub (Home, Top sellers and the buying questions) and the brand table of the monthly sales email (sales only); holds cost. Rebuilt each night with the other folder F files. `fees` are marketplace fees only: they sit on marketplace rows, never on another channel's items. Its `unallocated[]` rows carry `other_charges` (from the margin-by-channel build of 18 Dec 2026; read it by name, 0 when absent): fee-coded lines on other channels, today Shopify shipping, which are neither sales nor fees. Layout: [builder runbook](sales_margin_runbook.md#per-item-per-day-file-xbac2sales_item_days-v1) |
 | `ac1_sales_monthly_money.json.gz` (+ manifest) | One-off AC1 money history, Feb 2023 to Jul 2026: see [AC1 money history](#ac1-money-history) |
@@ -357,12 +392,19 @@ The CSVs are UTF-8 with a header row and no byte-order mark; text cells are made
 - **Final months are not read again.** Once a month is Final, a later change to it in AutoCount does not reach these files. With the Hub data build, `months[].changed_since_final.documents` in the feed counts those changes (invoices and credit notes only): when it is above 0, say the month's figures predate that many changes.
 - **Delivery orders are not sales until invoiced.** A customer that trades on delivery orders only shows 0 in these files until the delivery orders are invoiced; the manifest's `data_checks.delivered_not_invoiced` (Hub data build) shows the units waiting.
 - **Lazada orders not yet in AutoCount are missing.** They reach AutoCount only after Lazada's payment reconciliation, so a recent Lazada month is understated until they arrive. There is no file of these held orders today.
-- **Margins: use the feed, do not recompute.** Margin before fees = (net sale - cost) / net sale; margin after fees = profit after fees / net sale, with vouchers and fees shared over each order's products. Cost is AutoCount's stock cost for the line and never moves in the sharing.
+- **Margins: use the feed, do not recompute.** Margin before fees = (net sale - cost) / net sale; margin after fees = profit after fees / net sale, with vouchers and fees shared over each order's products. Cost never moves in the sharing. It is AutoCount's stock cost for the line, plus, for goods from overseas suppliers, the part of the supplier's price that AutoCount leaves out (built, live at the next sales repin: from then the feed has `cost_added[]` with the amounts per month, and `cost_note` says them in words; without `cost_added` the cost is AutoCount's own). So cost here is higher than in AutoCount's own reports by that amount.
 - **Item rows do not add up to platform totals exactly.** A voucher or fee on a document with no product, and no earlier invoice of the same order, counts in the platform totals but in no item (feed `unallocated`). Free gifts (zero SubTotal) keep their cost and are flagged.
 - **`NO-ITEM-CODE`** is an invoice line with no item (for example a trade discount): `kind` `discount`, shared over its document's products, never an item sale. The manifest counts these per month.
 - **Not the buying analysis.** These figures come from the sales documents; the buying analysis (section 3) counts units from the stock ledger with its own channel rules. Do not mix the two in one total.
 - **No cost in folder C, and never move cost there.** Do not copy folder F files, or figures from them, into folder C or anywhere shared more widely.
 - **History:** from Aug 2026 only. For earlier months use the [AC1 money history](#ac1-money-history) (Feb 2023 to Jul 2026, its own series) or the AC1 units file and the buying analysis.
+
+**Where the cost comes from in AutoCount** (for whoever changes the extract; read-only checks of 24 Dec 2026):
+
+- **Stock ledger** `StockDTL`: one row per movement; stock out is negative, and `Cost` is per stock unit. `DocType`: `IV` invoice, `CN` credit note, `OS` till sale or return, `DO` delivery order, `GR` goods received, `PI` supplier invoice that moved stock itself, `SA` adjustment, `SI` issue, `SR` receive, `ST` transfer (one row out, one row in). An adjustment can hold a value and no quantity.
+- **Supplier's price:** `GRDTL` and `PIDTL`, `LocalSubTotal` = the line amount as keyed, in S$. The document's `CurrencyCode` says if it is an overseas one.
+- **Sale on a delivery order:** the order moves the stock and the invoice does not. `DocTransfer` links them (`ToDocType` `IV`, `FromDocType` `DO`, `ToDocDtlKey`, `FromDocDtlKey`, `Qty`). It keeps its rows after an undo, so count only invoices that are not cancelled. The invoice line's own `FromDocDtlKey` is empty.
+- **How they are used:** [sales extract runbook, Goods from overseas suppliers](sales_extract_runbook.md#goods-from-overseas-suppliers).
 
 ## Example questions
 
@@ -381,6 +423,7 @@ Always check freshness first ([rule 1](#rules-for-reading)) and quote the data's
 | 9 | Which outlets are out of an item that another location holds? | `analysis_placement.json.gz` or highlights `open_placement` (S) | Rows with `open_now` true; `sold_at_zero_loc_90` shows demand. |
 | 10 | Is our size mix of men's pants in line with what sells? | `analysis_highlights.json.gz` (S) | `size_drift` lines with that `group` and `brand`; `category`, `gender`, `size` and `flags` sit inside each line's `inputs` (check `inputs.flags` for net returns). |
 | 11 | How many units are still open on POs to `Example Vendor`, and which are stale? | `analysis_purchasing.json.gz` (S), if published | `po_rows` for that vendor: sum `open`; `stale` true = open over 60 days. |
+| 11a | What is still to arrive on order `PO-FAKE-01`? | `purchase_orders_open.json.gz` (S), if published | Find the order's `key` by its `no` in `orders`; its `lines`: `ordered` minus `received`, never below 0. |
 | 12 | How long does `Example Vendor` usually take to deliver? | `analysis_purchasing.json.gz` (S), if published | `lead_rows` for that vendor: one row per group and brand. Per brand, quote that row's `median` (and `p25` / `p75`). For the vendor overall, add up the rows' `hist` counts, keep lead days above 0, and take the median of the combined lines; never average the rows' medians. |
 | 13 | What did `FAKE-0201` sell per month in 2025? | `ac1_sales_monthly.json.gz` (S) | `sold` per `month`; report `gaps` and `partial_months`; label "AC1 history (channel mix unconfirmed)". |
 | 14 | How much does customer `C-001` owe, and how much is overdue? | `ar_parties_latest.csv` (A) | `outstanding`, `overdue`, `unapplied`, `oldest_overdue_days`. |
@@ -392,7 +435,7 @@ Always check freshness first ([rule 1](#rules-for-reading)) and quote the data's
 | 20 | How much did marketplace fees take from order `MP-0001`? | `marketplace_deductions_<YYYY-MM>.csv` (C) | Rows with that `mp_order_id` and `kind` = `fee`: sum `amount`. Look in the next month's file too (late fees on a later document). |
 | 21 | How did each store do last week? | newest `store_sales_week_ending_<YYYY-MM-DD>.xlsx` (C) | Read each store's row: sales, documents, average basket, against last week and last year. |
 | 22 | What was the Shopee margin after fees in Oct 2026, and is it final? | `sales_margin_feed.json` (F) | `months[]` with `month` = `2026-10`: `platforms.Shopee.margin_after_fees` (and `sales`, `fees`); `status.Shopee.state` and `reason`. |
-| 23 | Which brands made the most margin last month? | `sales_margin_feed.json` (F) | That month's `brands[]`: sort by `net_profit` (or `profit_after_fees` for the marketplace); say if the month is provisional. |
+| 23 | Which brands made the most margin last month? | `sales_margin_feed.json` (F) | That month's `brands[]`: sort by `net_profit` (or `profit_after_fees` for the marketplace); say if the month is provisional. `Product not matched in AutoCount` is AutoCount's Default Item, with no cost, so its margin reads too high; `Brand missing in AutoCount` is every item with no Item Brand filled in. |
 | 24 | What were sales and margin for brand `EXAMPLEBRAND` in 2024? | `ac1_sales_monthly_money.json.gz` (F) | Rows whose item's `item_type` is that brand and whose `month` is in 2024: sum `subtotal` and `cost`; margin = (subtotal - cost) / subtotal. Report `gaps` (Dec 2024 is missing) and the label "AC1 history (channel mix unconfirmed)". |
 | 25 | How many units did `Example Vendor` sell on consignment in Dec 2026? | `consignment_2026-12.json.gz` (S), if published | `rows` for that vendor: `sold` and `issued` apart, late units named, then `qty`. Add how many units are on `to_fix`. |
 | 26 | What was issued from stock in Dec 2026, and why? | `stock_issues_2026-12.json.gz` (S), if published | `rows` by `reason` and `location`: sum `units`. Documents from `reason_docs`; never add up the rows' `docs`. |
@@ -408,6 +451,7 @@ Always check freshness first ([rule 1](#rules-for-reading)) and quote the data's
 - [ ] Days in stock from `zero_intervals_ex_adjust` when present (stock-take write-offs and corrections out left out), with a large `adjust_units` called out.
 - [ ] AC1 history (units and money) kept as its own series; gaps are not zero; AC1 money only from folder F.
 - [ ] Buying analysis used only if `analysis_status` is not `disabled` and `analysis_manifest.json` exists; purchasing only if that manifest lists it.
+- [ ] Open purchase orders used only if `purchase_orders_manifest.json` says `published`; orders matched by `key`; `unlinked` receipts mentioned.
 - [ ] Consignment: file listed in that manifest; closed month, not month to date, for anything sent out; sold and issued shown apart; to-fix units stated.
 - [ ] An unmatched customer's sales count as `wholesale` (the default channel), not `other`.
 - [ ] AP figures: `ap_payments_recorded` false = every supplier invoice reads unpaid. Purchase Invoices with `RefNo2` `AUTO-...` come from the AP poster, not a person.
@@ -419,7 +463,7 @@ Always check freshness first ([rule 1](#rules-for-reading)) and quote the data's
 
 ## Access
 
-- All four folders are in the company shared drive **Automation Source Data** (since 23 Dec 2026). The owner decides who can open which folder; a staff member's agent can read only what is shared with that staff member's own Google account (the folders appear under "Shared with me", or as a shortcut the staff member adds to their own My Drive).
+- All four folders are in the **company shared drive**, two under `Reports` and two under `Finance`. The owner decides who may open each one; a staff member's agent can read only what that staff member's own Google account can open (the folders appear under the shared drive, or under "Shared with me" when only a folder was shared).
 - If your agent cannot see a folder, ask the owner. Who gets access, and to which folder, is the **owner's decision**. The AR/AP folder holds customer and supplier names and amounts, and the finance sales folder holds cost and margin: both are more sensitive than the stock folder. Ask the owner; do not change sharing yourself, and never use "anyone with the link".
 
 ## Privacy
@@ -442,7 +486,7 @@ When this guide changes in the repository, copy the new version over the old one
 
 ## Out of scope
 
-- Member sync, member core (member benefits), member tags and member removals (#155, #268): they write to AutoCount and Shopify, not data extracts for reading. All four are installed on the AC2 server; the member core is paused (23 Dec 2026).
+- Member sync, member core (member benefits), member tags and member removals (#155, #268): they write to AutoCount and Shopify, not data extracts for reading. All four are installed on the AC2 server; the member core is paused, and member removals does the expiry only (24 Dec 2026). The member core's email step (built, off) can write `EmailAddress` on a linked `MEMBER` or `GUEST` that has none, with the online sign-up's email; it never changes an email that is there, and such an email carries no marketing consent.
 - The monthly in-store member discount check (#268, built, switched off): it reads till receipts (`dbo.Pos`, `dbo.PosDtl`, `dbo.PosTerminal`) and member types and record dates (created, last edited) read-only on the AC2 server and keeps its private monthly record there; nothing goes to Drive. Its email (system `MEMBER-POS`) carries counts and receipt numbers with member numbers masked. Facts it relies on: the member discount is keyed by hand on the receipt line as text (`PosDtl.Discount`, for example `15.00%`), member types carry no discount rule, and `Pos.Cancelled` `T` is a cancelled receipt. [Runbook](member_pos_exceptions_runbook.md).
 - XT till status (in-store uses of the XT trip codes, slice S1; live since 8 Dec 2026, every write switch on since 18 Dec 2026): hourly in shop hours it reads, read-only on the AC2 server, the member records (`dbo.Member`: MemberNo and MemberType only) of X-Trekkers travellers with a trip code, their till receipts (`dbo.Pos`, `dbo.PosDtl`: receipt key, ring time (`CreatedTime`: the day a receipt was rung; `DocDate` is the day the till's counter was opened and can lag it by days, so it is used only to find a receipt with no ring time), cancelled flag, the sign of the total and the line discount text; with the remark column set, only the `XT-INV` code in the receipt remark) and the till sync times (`dbo.SyncRegistration`). This part writes nothing in AutoCount; it lowers the Shopify code's use limit by the in-store uses and closes the code at 3. Its private ledger stays on the AC2 server; nothing goes to Drive. [Runbook](../xt_till_status.md).
 - XT till status slice S2 (live since 16 Dec 2026): adds a member type `TREKKERS` (created by the owner in AutoCount). While a traveller's XT code is live their `dbo.Member` record moves from `GUEST` or `Default` to `TREKKERS`, and back to `GUEST` when the trip ends; only `MemberType` changes, and a `MEMBER` is never changed. A traveller with no record gets one by the member sign-up sync's create rules. Staff should not set or clear `TREKKERS` by hand; the tool notes such a change and leaves the record. Reports that count members by type see `TREKKERS` as a non-member type. From the member tools' slice S3 (once the member core's `xt_status_config` is set), the member core upgrades a `TREKKERS` record to `MEMBER` after a qualifying S$300 online order, exactly as it does a `GUEST`. A record the tool created is linked by the member sign-up sync to that traveller's Shopify customer (sync link code `xt_created_record`, slice S4), and the member daily summary counts those creates apart from staff's.

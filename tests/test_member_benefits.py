@@ -355,11 +355,12 @@ class Base(unittest.TestCase):
         "status", "autocount_book", "api_version", "required_scopes", "orders_start_utc", "benefits_write_enabled", "max_upgrades_per_run",
         "max_member_reads_per_run", "qualify_threshold_cents", "amount_before_discounts", "amount_include_tax", "amount_exclude_shipping",
         "amount_exclude_gift_cards", "gift_card_gateways", "amount_count_sale_items", "same_day_signup_counts", "expiry_months", "target_type",
-        "type_move_lock", "ac2_credential", "ac2_login_mode", "rule_fingerprint", "upgrade_from"})
+        "type_move_lock", "ac2_credential", "ac2_login_mode", "rule_fingerprint", "upgrade_from",
+        "email_fill"})  # #268 row 57
     RUN_KEYS = frozenset({"status", "command", "run_id", "saves", "counts", "alerts", "refs", "stopped"})
     OUTPUT_KEYS = {
         "status": (frozenset({"status", "command", "receipts", "observed", "writes", "held_writes", "claim_links", "claim_links_voided",
-                              "reviews", "watermark_set", "stop_file_present", "rule_settings_match"}), frozenset()),
+                              "reviews", "watermark_set", "stop_file_present", "rule_settings_match", "email_fill", "stop_upgrades_file_present"}), frozenset()),
         "release_held": (frozenset({"status", "command", "run_id", "finding", "receipt_now", "held_writes_left", "counts", "refs", "alerts"}),
                          frozenset()),
         "release_held_dry_run": (frozenset({"status", "command", "run_id", "finding", "receipt_now", "held_writes_left", "counts", "refs", "alerts"}),
@@ -370,12 +371,21 @@ class Base(unittest.TestCase):
         "apply": (RUN_KEYS | {"orders_query_cost"}, frozenset()),
         "resolve": (frozenset({"status", "command", "writes", "resolved", "alerts"}), frozenset({"receipts_left"})),
         "index_dry_run": (RUN_KEYS, frozenset()),
+        # #268 row 57: the email step's commands (tests/test_member_email_fill.py).
+        "email_fill": (RUN_KEYS, frozenset()),
+        "email_fill_dry_run": (RUN_KEYS, frozenset()),
+        "email_undo": (RUN_KEYS, frozenset()),
+        "email_undo_dry_run": (RUN_KEYS, frozenset()),
+        "release_held_email": (frozenset({"status", "command", "run_id", "finding", "pair_now", "held_writes_left", "counts", "refs", "alerts"}),
+                               frozenset()),
         "index_apply": (RUN_KEYS, frozenset()),
         # Slice B2 (B2-11): the read-only claim links listing.
         "claim_links": (frozenset({"status", "command", "links", "active", "voided", "truncated"}), frozenset()),
     }
     DIGEST_KEYS = frozenset({"schema", "status", "autocount_book", "hours", "runs", "counts", "alerts", "alert_refs", "receipts", "shadow",
                              "gift_cards", "open", "rule_settings_match"})
+    DIGEST_OPTIONAL_KEYS = frozenset({"email_fill"})  # #268 row 57: only once the email step made its record
+    EMAIL_FILL_KEYS = frozenset({"mode", "pairs", "uncertain_writes", "held_writes", "shop_email_domains", "max_saves_per_run"})
     DIGEST_PART_KEYS = {"runs": frozenset({"completed", "unfinished"}), "shadow": frozenset({"would_upgrade", "would_extend"}),
                         "open": frozenset({"uncertain_writes", "held_writes", "waiting_member", "claim_links", "claim_links_voided"})}
     WRITE_STATES = ("INTENT", "DONE", "SKIPPED", "NOT_WRITTEN", "UNCERTAIN", "HELD")
@@ -383,6 +393,7 @@ class Base(unittest.TestCase):
     # written out here (never taken from the tool): fixed words for the text
     # keys, whole numbers for the counts, true or false for the match.
     NEW_KEY_TEXTS = {"finding": ("as_intended", "not_as_intended"), "receipt_now": ("applied", "held", "left_decided", "left_open"),
+                     "pair_now": ("filled", "taken_back", "closed"),
                      "reason": ("wrong_person", "customers_merged", "member_renumbered", "other"), "link_source": ("order", "index")}
     NEW_KEY_NUMBERS = ("held_writes_left", "held_writes", "claim_links", "claim_links_voided", "active", "voided")
     # Slice B2 (B2-11): the keys and values of one claim-links entry, written out here.
@@ -476,7 +487,7 @@ class Base(unittest.TestCase):
             self.assertEqual(keys, {"status", "code"}, kind)
             words.append(value["code"])
         elif value.get("schema") == self.DIGEST_SCHEMA:
-            self.assertEqual(keys, set(self.DIGEST_KEYS), kind)
+            self.assertEqual(keys - self.DIGEST_OPTIONAL_KEYS, set(self.DIGEST_KEYS), kind)
             for part, allowed in self.DIGEST_PART_KEYS.items():
                 self.assertIsInstance(value[part], dict, kind)
                 self.assertEqual(set(value[part]), set(allowed), kind)
@@ -530,6 +541,9 @@ class Base(unittest.TestCase):
         else:
             self.assertEqual(keys, set(self.CONFIG_KEYS), kind)
             self.assertEqual(value["status"], "ok", kind)
+        if "email_fill" in value:  # #268 row 57: a mode word, pair states and whole numbers
+            self.assertLessEqual(set(value["email_fill"]), self.EMAIL_FILL_KEYS, kind)
+            self.assertLessEqual(set(value["email_fill"].get("pairs") or {}), {"open", "filled", "taken_back", "closed"}, kind)
         if "counts" in value:
             self.assertIsInstance(value["counts"], dict, kind)
             self.assertTrue(all(whole(n) for n in value["counts"].values()), kind)
@@ -1890,16 +1904,16 @@ def make_voided_sync_ledger(root: Path, store: str, shop: str) -> Path:
     return root / sync.LINK_VOIDS_FILE
 
 
-def make_undone_sync_ledger(root: Path, store: str, shop: str) -> Path:
+def make_undone_sync_ledger(root: Path, store: str, shop: str, code: str = sync.LINK_PAIR_CODE) -> Path:
     """#268 row 22 undo: a sync ledger (made by the sync's own code) where
-    customer 1 was hand-linked to sg(1) by link-pair and the owner undid it;
-    customer 2 is an ordinary link."""
+    customer 1 was linked to sg(1) by link-pair (or, with ``code``, by the
+    older-member rule) and the owner undid it; customer 2 is an ordinary link."""
 
     ledger = sync.SyncLedger(root, check_custody=False)
     try:
         ledger.init_meta(autocount_book="AED_TESTINGAPI", store_gid=store, shop_domain=shop)
         with ledger.tx() as conn:
-            ledger.add_link(conn, customer_gid(1), sg(1), "matched", sync.LINK_PAIR_CODE)
+            ledger.add_link(conn, customer_gid(1), sg(1), "matched", code)
             ledger.add_link(conn, customer_gid(2), sg(2), "matched", "test")
         ledger.mark_undo_readers_ready()
         sync.undo_link_pair(ledger, claims=sync.ClaimLinks({}, {}), customer_ref=ledger.ref("c", customer_gid(1)),
@@ -1938,6 +1952,11 @@ class SyncLinkVoidTests(Base):
         self.assertEqual(links.by_gid, {customer_gid(2): sg(2)})
         self.assertNotIn(sync.member_no_key(sg(1)), links.by_key)
         self.assertEqual(hashlib.sha256(sidecar.read_bytes()).hexdigest(), before)
+
+    def test_an_undone_older_member_link_is_out(self):  # #268 row 53
+        make_undone_sync_ledger(self.sync_root, STORE_GID, SHOP, sync.OLDER_MEMBER_LINK_CODE)
+        self.assertEqual(bm.SyncLinks.load(self.sync_root, self.cfg()).by_gid, {customer_gid(2): sg(2)})
+
 
 class SyncLedgerReadOnlyTests(Base):
     def make_sync_ledger(self, *, book="AED_TESTINGAPI", store=STORE_GID, shop=SHOP) -> Path:
@@ -3313,7 +3332,8 @@ class OutputShapeRuleTests(Base):
         unlink = {"status": "ok", "command": "unlink", "run_id": "run-" + "0" * 32, "reason": "wrong_person", "link_source": "index",
                   "counts": {"claim_unlinked": 1}, "alerts": [], "refs": [{"ref": "c-" + "a" * 20, "code": "claim_unlinked", "member_no_masked": "*******001"}]}
         status = {"status": "ok", "command": "status", "receipts": {}, "observed": {}, "writes": {}, "held_writes": 1, "claim_links": 2,
-                  "claim_links_voided": 1, "rule_settings_match": False, "reviews": 0, "watermark_set": False, "stop_file_present": False}
+                  "claim_links_voided": 1, "rule_settings_match": False, "reviews": 0, "watermark_set": False, "stop_file_present": False,
+                  "stop_upgrades_file_present": False, "email_fill": {"mode": "off"}}
         digest = self.GOOD_DIGEST
         goods = [release, {**release, "command": "release_held_dry_run", "run_id": None, "finding": "not_as_intended", "receipt_now": "held"},
                  {**release, "receipt_now": "left_decided"}, unlink, {**unlink, "command": "unlink_dry_run", "run_id": None, "link_source": "order"},
@@ -3754,7 +3774,7 @@ class LedgerV2Tests(Base):
 
     # The unlink code (slice B1, 1.6) is the one place outside the schema
     # that reads claim_links itself (a voided pair is history, not active).
-    CLAIM_LINKS_READERS = frozenset({"pair_unlinked"})
+    CLAIM_LINKS_READERS = frozenset({"unlinked_pairs"})
 
 
 class ReleaseHeldTests(Base):

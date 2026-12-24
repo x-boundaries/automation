@@ -29,6 +29,8 @@ from _item_probe_support import ROOT, USER, Book, ap, ip  # noqa: E402
 BRIDGE = ROOT / "autocount-item-probe" / "ac2_item_probe_bridge.ps1"
 CODE = "XBPROBE-20270110100005"
 REAL_CODE = "ITEMA01-EX"
+ITEM_FILE = "AutoCount.Accounting.dll"  # the only stand-in file that holds the item types
+FILES = ("AutoCount.dll", "AutoCount.Stock.dll", "AutoCount.StockMaint.dll", ITEM_FILE)
 
 
 def powershell() -> str | None:
@@ -94,6 +96,7 @@ class ItemBridgeTests(unittest.TestCase):
         self.assertEqual((code, out["ok"], out["item_left"], book.codes()), (0, True, "none", []), out)
         facts = out["facts"]
         self.assertEqual({n: f["outcome"] for n, f in facts["fields"].items()}, {**{n: "proved" for n in ip.FIELDS}, "Rate": "default"})
+        self.assertEqual(facts["defaults"]["BaseUOM"], "as_sent")
         routes = {n: f["set"] for n, f in facts["fields"].items()}
         self.assertEqual({n: routes[n] for n in ("UDF_StockColour", "UDF_UOM_AutoSync", "UOM", "Price", "Cost", "BarCode")},
                          {"UDF_StockColour": "udf:StockColour", "UDF_UOM_AutoSync": "udf:AutoSync", "UOM": "property:Uom",
@@ -104,11 +107,28 @@ class ItemBridgeTests(unittest.TestCase):
         self.assertEqual((required["outcome"], required["accepted_with"]), ("accepted", ["ItemCode", "Description", "ItemGroup"]))
         self.assertEqual(required["tries"][0]["refusal"]["hints"], "required,item_group")
 
+    def test_a_book_that_reuses_the_last_values_is_told_apart_from_one_that_saves_what_was_sent(self):
+        for mode, outcome in (("reuses_last", "proved"), ("ignores_sent", "reads_back_different")):
+            with self.subTest(mode=mode):
+                (self.store / "last.txt").unlink(missing_ok=True)
+                code, out, book = self.probe("run", "--write", mode=mode)
+                facts = out["facts"]
+                self.assertEqual({n: facts["fields"][n]["outcome"] for n in ip.FILLED_IN}, {n: outcome for n in ip.FILLED_IN}, out)
+                self.assertEqual((code, facts["not_proved"]), (0, []) if outcome == "proved" else (2, list(ip.FILLED_IN)))
+                self.assertEqual((facts["required_fields"]["accepted_with"], book.codes()), (["ItemCode"], []))
+
+    def test_an_item_class_from_a_file_without_a_checked_hash_is_never_used(self):
+        code, out, book = self.probe("run", "--write", root="moved")  # all four hashes are right
+        self.assertEqual((code, out["facts"]["required_fields"].get("error"), out["item_left"]), (2, "sdk_surface_item_unpinned", "none"), out)
+        self.assertEqual((book.codes(), list(self.store.iterdir()), list((self.tmp / "state" / "claims").iterdir())), ([], [], []))
+        code, out, _book = self.probe("members", root="moved")
+        self.assertEqual((code, out["supported"]), (2, False))
+
     def test_when_delete_is_refused_the_item_ends_inactive(self):
         code, out, book = self.probe("run", "--write", mode="no_delete")
         self.assertEqual((code, out["ok"], out["item_left"], len(book.codes())), (2, False, "inactive", 1), out)
-        self.assertEqual(out["facts"]["cleanup"]["delete"]["refusal"], {"code": "ac2_refused_other", "exception_type": "AutoCount.AppException",
-                                                                        "call": "ItemDataAccess.Delete", "hints": "in_use"})
+        self.assertEqual(out["facts"]["cleanup_after_required"]["delete"]["refusal"], {"code": "ac2_refused_other", "exception_type": "AutoCount.AppException",
+                                                                                       "call": "ItemDataAccess.Delete", "hints": "in_use"})
 
     def test_a_build_without_the_members_says_so_field_by_field(self):
         code, out, book = self.probe("run", "--write", root="bare")
@@ -117,10 +137,12 @@ class ItemBridgeTests(unittest.TestCase):
         self.assertEqual({n: fields[n] for n in ("BarCode", "UDF_StockColour", "UDF_UOM_AutoSync")},
                          {n: {"outcome": "not_set", "set": "no_member"} for n in ("BarCode", "UDF_StockColour", "UDF_UOM_AutoSync")})
         self.assertEqual(fields["LeadTime"], {"outcome": "not_set", "set": "read_only"})
-        self.assertEqual(out["facts"]["duplicate"]["outcome"], "refused")
-        # no Delete call in that build: made inactive instead
-        self.assertEqual((out["facts"]["cleanup"]["delete"]["refusal"], out["item_left"]), ({"code": "sdk_no_delete_call"}, "inactive"))
-        self.assertEqual(len(book.codes()), 1)
+        self.assertEqual((out["facts"]["duplicate"]["outcome"], out["item_left"], book.codes()), ("refused", "none", []))
+
+    def test_a_build_without_the_delete_call_leaves_one_inactive_item(self):
+        code, out, book = self.probe("run", "--write", root="no-delete")
+        self.assertEqual((code, out["facts"]["cleanup_after_required"]["delete"]["refusal"], out["item_left"]), (2, {"code": "sdk_no_delete_call"}, "inactive"), out)
+        self.assertEqual((out["facts"]["create"], len(book.codes())), ({"saved": False, "reason": "item_not_deleted"}, 1))
 
     def test_a_field_autocount_refuses_does_not_hide_the_others(self):
         code, out, _book = self.probe("run", "--write", mode="udf_refused")
@@ -132,17 +154,30 @@ class ItemBridgeTests(unittest.TestCase):
         code, out, book = self.probe("run", "--write", mode="barcode_only")
         self.assertEqual((code, out["facts"]["duplicate"], book.codes()), (2, {"outcome": "saved_over_the_first"}, []), out)
 
+    def test_a_missing_value_the_database_refuses_still_names_the_needed_fields(self):
+        code, out, _book = self.probe("run", "--write", mode="null_refused")
+        required = out["facts"]["required_fields"]
+        self.assertEqual((code, required["outcome"], required["accepted_with"]), (0, "accepted", ["ItemCode", "Description", "ItemGroup"]), out)
+        self.assertEqual(required["tries"][0]["refusal"], {"code": "ac2_call_failed", "exception_type": "System.Data.NoNullAllowedException",
+                                                           "call": "ItemDataAccess.SaveData", "hints": "required,item_group"})
+
     def test_an_item_that_does_not_hold_the_fake_code_is_never_saved(self):
         code, out, _book = self.probe("run", "--write", mode="own_code")
-        self.assertEqual((code, out["facts"]["create"]["error"], out["item_left"], list(self.store.iterdir())), (2, "item_not_ours", "none", []), out)
+        self.assertEqual((code, out["facts"]["required_fields"]["error"], out["item_left"], list(self.store.iterdir())), (2, "item_not_ours", "none", []), out)
         code, out, _book = self.probe("run", "--write", mode="code_refused")
-        self.assertEqual((code, out["facts"]["create"]["refusal"]["call"], list(self.store.iterdir())), (2, "Item.ItemCode", []), out)
+        self.assertEqual((code, out["facts"]["required_fields"]["tries"][0]["refusal"]["call"], list(self.store.iterdir())), (2, "Item.ItemCode", []), out)
+        code, out = self.direct("create", self.create_payload(), env={"XB_ITEM_FAKE_MODE": "own_code"})
+        self.assertEqual((code, out["error"]), (1, "item_not_ours"))
+        self.fence = "fence-" + "c" * 32
+        code, out = self.direct("create", self.create_payload(), env={"XB_ITEM_FAKE_MODE": "code_refused"})
+        self.assertEqual((code, out["saved"], out["refusal"]["call"], list(self.store.iterdir())), (0, False, "Item.ItemCode", []))
 
     def test_a_refused_login_or_a_wrong_dll_writes_nothing(self):
         code, out, book = self.probe("run", "--write", password="example-wrong")
-        self.assertEqual((code, out["facts"]["create"]["error"], out["item_left"], book.codes()), (2, "ac2_login_refused", "none", []))
-        code, out, book = self.probe("run", "--write", pins={**self.pins(), "AutoCount.StockMaint.dll": "0" * 64})
-        self.assertEqual((code, out["facts"]["create"]["error"], out["facts"]["create"]["step"]), (2, "autocount_build_not_qualified", "Bridge.Pins"))
+        self.assertEqual((code, out["facts"]["required_fields"]["error"], out["item_left"], book.codes()), (2, "ac2_login_refused", "none", []))
+        code, out, book = self.probe("run", "--write", pins={**self.pins(), ITEM_FILE: "0" * 64})
+        required = out["facts"]["required_fields"]
+        self.assertEqual((code, required["error"], required["step"]), (2, "autocount_build_not_qualified", "Bridge.Pins"))
         self.assertEqual((book.codes(), list((self.tmp / "state" / "claims").iterdir())), ([], []))
 
     def test_members_lists_the_hashes_calls_and_field_members_without_a_login(self):
@@ -152,18 +187,38 @@ class ItemBridgeTests(unittest.TestCase):
         self.assertEqual(out["calls"]["Delete"], "ItemDataAccess.Delete(System.String itemCode)")
         self.assertIn("BarCode : System.String", out["members"][2]["properties"])
         _code, out, _book = self.probe("members", root="bare")
-        self.assertEqual((out["fields"]["BarCode"], out["calls"]["Delete"]), ("no_member", None))
+        self.assertEqual(out["fields"]["BarCode"], "no_member")
+        _code, out, _book = self.probe("members", root="no-delete")
+        self.assertIsNone(out["calls"]["Delete"])
+
+    def test_the_item_class_is_found_in_the_one_file_that_holds_it(self):
+        holds = [p.name for p in sorted(self.root().glob("*.dll")) if b"ItemDataAccess" in p.read_bytes()]
+        self.assertEqual(holds, [ITEM_FILE])
+        code, out, _book = self.probe("members")
+        self.assertEqual((code, out["supported"], sorted(out["assembly_sha256"])), (0, True, sorted(ip.ASSEMBLIES)), out)
+        self.assertIn(ITEM_FILE, out["assembly_sha256"])
+
+    def test_without_the_file_that_holds_the_item_class_nothing_runs(self):
+        folder = self.tmp / "no-item-file"
+        shutil.copytree(self.root(), folder)
+        (folder / ITEM_FILE).unlink()
+        code, out, _book = self.probe("members", root=folder, pins=self.pins())
+        self.assertEqual((code, out["error"]), (2, "autocount_assembly_missing"), out)
+        code, out, book = self.probe("run", "--write", root=folder, pins=self.pins())
+        required = out["facts"]["required_fields"]
+        self.assertEqual((code, required["error"], required["step"]), (2, "autocount_build_not_qualified", "Bridge.Pins"), out)
+        self.assertEqual((book.codes(), list((self.tmp / "state" / "claims").iterdir())), ([], []))
 
     # the bridge's own gates -----------------------------------------------
 
     def direct(self, operation: str, payload: dict | None = None, *, switch=True, book=ip.BOOK, user=USER, database=ip.BOOK, pins=None, tamper=False,
-               fence=None, minutes=5, env=None) -> tuple[int, dict]:
+               fence=None, minutes=5, env=None, root="full") -> tuple[int, dict]:
         payload = payload if payload is not None else {"book": ip.BOOK, "item_code": CODE}
         canonical = ap.canonical_bytes(payload).decode("utf-8")
-        request = {"fence_id": fence or self.fence, "payload_canonical": canonical, "digest_salt": "0" * 32, "assembly_pins": self.pins() if pins is None else pins,
+        request = {"fence_id": fence or self.fence, "payload_canonical": canonical, "digest_salt": "0" * 32, "assembly_pins": self.pins(root) if pins is None else pins,
                    "payload_digest": "sha256:" + ("f" * 64 if tamper else ap.sha256_hex(("0" * 32 + ":" + canonical).encode("utf-8")))}
         args = [powershell(), "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(BRIDGE), "-Operation", operation,
-                "-FenceId", self.fence, "-ClaimDirectory", str(self.claims), "-AcRoot", str(self.root()),
+                "-FenceId", self.fence, "-ClaimDirectory", str(self.claims), "-AcRoot", str(self.root(root)),
                 "-WriteDeadlineUtc", (datetime.now(timezone.utc) + timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")]
         args += (["-EnableProductionAdapter"] if switch else []) + (["-TargetBook", book] if book else [])
         full = self.env(XB_AC2_SERVER_NAME="example-server", XB_AC2_DATABASE_NAME=database, XB_AC2_USER_ID=user, XB_AC2_PASSWORD_ENV_VAR="XB_TEST_SECRET",
@@ -174,11 +229,11 @@ class ItemBridgeTests(unittest.TestCase):
         return proc.returncode, json.loads(lines[-1])
 
     def create_payload(self, **over) -> dict:
-        return {"book": ip.BOOK, "item_code": CODE, "fields": ip.ItemProbe.fake_fields(CODE, support.MASTERS), **over}
+        return {"book": ip.BOOK, "item_code": CODE, "fields": ip.ItemProbe.fake_fields(CODE, support.FIRST), **over}
 
     def test_every_gate_refuses_before_any_claim_or_item(self):
         self.keep(REAL_CODE)
-        fields = ip.ItemProbe.fake_fields(CODE, support.MASTERS)
+        fields = ip.ItemProbe.fake_fields(CODE, support.FIRST)
         cases = {
             "no switch": (("delete",), {"switch": False}, "autocount_adapter_disabled"),
             "no book": (("delete",), {"book": None}, "target_book_not_allowed"),
@@ -189,6 +244,10 @@ class ItemBridgeTests(unittest.TestCase):
             "sa": (("delete",), {"user": "sa"}, "ac2_user_refused"),
             "administrator": (("delete",), {"user": "ADMIN"}, "ac2_user_refused"),
             "no pins": (("delete",), {"pins": {}}, "autocount_build_not_qualified"),
+            **{"no hash for " + n: (("delete",), {"pins": {k: v for k, v in self.pins().items() if k != n}}, "autocount_build_not_qualified") for n in FILES},
+            **{"another hash for " + n: (("delete",), {"pins": {**self.pins(), n: "0" * 64}}, "autocount_build_not_qualified") for n in FILES},
+            **{"the item class in a file without a hash, " + o: ((o, *([self.create_payload()] if o in ("create", "duplicate") else [])), {"root": "moved"},
+                                                                 "sdk_surface_item_unpinned") for o in ("create", "duplicate", "delete", "inactivate")},
             "digest": (("delete",), {"tamper": True}, "payload_digest_mismatch"),
             "fence": (("delete",), {"fence": "fence-" + "b" * 32}, "fence_binding_mismatch"),
             "deadline": (("delete",), {"minutes": -5}, "writer_deadline_expired"),
@@ -238,8 +297,10 @@ class ItemBridgeTests(unittest.TestCase):
         return path.read_text(encoding="utf-8") if path.exists() else "gone"
 
 
-# Two stand-in AutoCount folders: "full" has every member the probe looks for, "bare" lacks the user fields, the
-# barcode and Delete and has a read-only LeadTime. Member names follow AutoCount's Stock Item v2 page; the user
+# The stand-in AutoCount folders: "full" has every member the probe looks for, "bare" lacks the user fields and the
+# barcode and has a read-only LeadTime, "no-delete" lacks Delete, and "moved" has the item types in a file that the
+# login loads and nobody hashes. As in the installed build (2.2.0.0), the item types are in
+# AutoCount.Accounting.dll and in no other file of the first three. Member names follow AutoCount's Stock Item v2 page; the user
 # fields, the barcode and the refusals are assumptions the test-book run is there to check.
 STAND_IN = r"""
 param([string]$Root)
@@ -353,7 +414,17 @@ namespace AutoCount.Stock.Item {
     internal static string Mode { get { return Environment.GetEnvironmentVariable("XB_ITEM_FAKE_MODE"); } }
     private static string PathOf(string code) { return Path.Combine(Environment.GetEnvironmentVariable("XB_ITEM_FAKE_STORE"), code + ".item"); }
     public static ItemDataAccess Create(AutoCount.Authentication.UserSession userSession, DBSetting dbSetting) { return new ItemDataAccess(); }
-    public ItemEntity NewItem() { return new ItemEntity { IsNew = true, StockControl = true, IsActive = true }; }
+    public ItemEntity NewItem() {
+      ItemEntity item = new ItemEntity { IsNew = true, StockControl = true, IsActive = true };
+      if (Mode == "reuses_last" || Mode == "ignores_sent") { FillLast(item); }
+      return item;
+    }
+    // A book that fills in the group, type and unit of the item saved before.
+    private static string LastPath { get { return Path.Combine(Environment.GetEnvironmentVariable("XB_ITEM_FAKE_STORE"), "last.txt"); } }
+    private static void FillLast(ItemEntity item) {
+      string[] last = File.Exists(LastPath) ? File.ReadAllLines(LastPath) : new[] { "GRP-EX", "TYPE-EX", "PAIR" };
+      item.ItemGroup = last[0]; item.ItemType = last[1]; item.BaseUomRecord.Uom = last[2];
+    }
     public ItemEntity LoadItem(string itemCode, ItemEntryAction action) {
       if (action != ItemEntryAction.Edit || !File.Exists(PathOf(itemCode))) { return null; }
       return new ItemEntity { ItemCode = Mode == "loads_other" ? "ITEMA01-EX" : itemCode, IsActive = true };
@@ -371,7 +442,10 @@ namespace AutoCount.Stock.Item {
       }
 #endif
       if (File.Exists(path)) { throw new AppException("vendor text: Item Code " + item.ItemCode + " already exists."); }
+      if (Mode == "null_refused" && string.IsNullOrEmpty(item.ItemGroup.ToString())) { throw new System.Data.NoNullAllowedException("vendor text: Column 'ItemGroup' does not allow nulls."); }
       if (string.IsNullOrEmpty(item.ItemGroup.ToString())) { throw new AppException("vendor text: Item Group cannot be empty."); }
+      if (Mode == "ignores_sent") { FillLast(item); }
+      if (Mode == "reuses_last") { File.WriteAllLines(LastPath, new[] { item.ItemGroup.ToString(), item.ItemType.ToString(), item.BaseUomRecord.Uom }); }
       List<string> lines = new List<string>();
       Action<string, string, object> put = (table, column, value) => {
         if (value != null && value.ToString() != null) { lines.Add(table + "\t" + column + "\t" + (value is bool ? ((bool)value ? "T" : "F") : Convert.ToString(value, CultureInfo.InvariantCulture))); }
@@ -391,7 +465,7 @@ namespace AutoCount.Stock.Item {
       File.WriteAllLines(path, lines.ToArray());
     }
     public void SaveData(ItemEntity item, ref bool recalculate) { throw new InvalidOperationException("vendor text: the wrong overload"); }
-#if FULL
+#if !NODELETE
     public void Delete(string itemCode) {
       if (Mode == "no_delete") { throw new AppException("vendor text: the item is used in a transaction."); }
       File.Delete(PathOf(itemCode));
@@ -400,15 +474,19 @@ namespace AutoCount.Stock.Item {
   }
 }
 '@
-foreach ($name in "full", "bare") {
-    $folder = Join-Path $Root $name
-    New-Item -ItemType Directory -Force $folder | Out-Null
-    $dll = Join-Path $folder "AutoCount.dll"
-    Build-XbStandIn -Out $dll -Source $core
-    foreach ($part in "Accounting", "Invoicing", "ImportExport", "Tools", "Stock") {
-        Build-XbStandIn -Out (Join-Path $folder "AutoCount.$part.dll") -Source "namespace AutoCount.$part { public class Placeholder {} }"
-    }
-    Build-XbStandIn -Out (Join-Path $folder "AutoCount.StockMaint.dll") -References $dll -Source $(if ($name -eq "full") { "#define FULL`n" + $stock } else { $stock })
+$full = Join-Path $Root "full"
+New-Item -ItemType Directory -Force $full | Out-Null
+$dll = Join-Path $full "AutoCount.dll"
+Build-XbStandIn -Out $dll -Source $core
+foreach ($part in "Invoicing", "ImportExport", "Tools", "Stock", "StockMaint", "Accounting") {
+    Build-XbStandIn -Out (Join-Path $full "AutoCount.$part.dll") -Source "namespace AutoCount.$part { public class Placeholder {} }"
+}
+foreach ($name in "bare", "no-delete", "moved") { Copy-Item -Recurse $full (Join-Path $Root $name) }
+$builds = @{ "full" = "#define FULL`n"; "bare" = ""; "no-delete" = "#define FULL`n#define NODELETE`n"; "moved" = "#define FULL`n" }
+foreach ($name in $builds.Keys) {
+    $file = Join-Path $Root $(if ($name -eq "moved") { "moved\AutoCount.Invoicing.dll" } else { "$name\AutoCount.Accounting.dll" })
+    Remove-Item $file
+    Build-XbStandIn -Out $file -References $dll -Source ($builds[$name] + $stock)
 }
 """
 

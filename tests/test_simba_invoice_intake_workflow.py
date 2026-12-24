@@ -14,12 +14,18 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from urllib.parse import quote
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from tests.n8n_code_runtime import RUNNER_JS  # noqa: E402
+
 WORKFLOW = REPO_ROOT / "n8n-workflows" / "simba_invoice_intake.workflow.json"
 ERROR_WORKFLOW = REPO_ROOT / "n8n-workflows" / "simba_invoice_intake_error_alert.workflow.json"
 OPS_ALERT_WORKFLOW = REPO_ROOT / "n8n-workflows" / "ops_alert_email.workflow.json"
@@ -33,24 +39,32 @@ ALLOWED_TYPES = {
     "n8n-nodes-base.scheduleTrigger", "n8n-nodes-base.executeWorkflow",
 }
 LOOP = "One Email At A Time"
+# The year folder steps, checked in tests/test_intake_year_folders.py.
+YEAR_HTTP = {"Open Parent Folder", "Look For Year Folder", "Make Waiting Label", "Read Labels For Waiting Bill",
+             "Put On Waiting Label", "List Labels For Daily Look", "Take Off Waiting Label"}
 
 INTAKE_ADDR = "intake@example.com"
 # Invented account numbers in an invented format; real ones live only in n8n.
 BROADBAND_ACCT = "BB0000000001"
 MOBILE_ACCT = "MB0000000002"
 SETTINGS = {
-    "invoice_folder_id": "FOLDER_INVOICES",
+    "bills_parent_folder_id": "FOLDER_PARENT",
+    "year_folder_path": "{YYYY}/Bills",
     "review_folder_name": "SIMBA Needs Review",
     "intake_recipients": INTAKE_ADDR,
     "source_label_name": "Automation/SIMBA",
     "review_label_name": "Automation/Needs review",
+    "waiting_label_name": "Automation/SIMBA/Waiting for year folder",
     "broadband_account_numbers": BROADBAND_ACCT,
     "mobile_account_numbers": "MB-000-000-0002, MB0000000099",
     "trial_copy": True,
 }
 # Settings with a shipped, non-private default (everything else ships as a REPLACE_WITH_ placeholder).
 DEFAULTS = {"review_folder_name": "SIMBA Needs Review", "source_label_name": "Automation/SIMBA",
-            "review_label_name": "Automation/Needs review", "trial_copy": True}
+            "review_label_name": "Automation/Needs review",
+            "waiting_label_name": "Automation/SIMBA/Waiting for year folder", "trial_copy": True}
+# What "Pick Year Folder" answers once the folder of the bill's year is found (tests/test_intake_year_folders.py).
+YEAR_FOLDER = {"json": {"folder_ready": True, "folder_id": "FOLDER_YEAR_2026", "year": "2026"}}
 INVOICE = "S0000012345"
 PDF_URL = "https://billing-invoice-pdf.amdocs-dbs.com/v1/invoices/SYNTHETICTOKEN123/pdf"
 TRACKER = ("https://abcd1234.r.ap-southeast-1.awstrack.me/L0/" + quote(PDF_URL, safe="")
@@ -62,7 +76,7 @@ GOOD_AUTH = ("mx.google.com;\r\n       dkim=pass header.i=@my.simba.sg header.s=
              "       dmarc=pass (p=NONE sp=NONE dis=NONE) header.from=my.simba.sg")
 PDF_BYTES = b"%PDF-1.7\n% synthetic invoice\n1 0 obj << >> endobj\ntrailer << >>\n%%EOF\n"
 
-HARNESS = r"""
+HARNESS = RUNNER_JS + r"""
 const fs = require('fs');
 const [workflowPath, casesPath] = process.argv.slice(2);
 const wf = JSON.parse(fs.readFileSync(workflowPath, 'utf8'));
@@ -90,9 +104,8 @@ const byName = Object.fromEntries(wf.nodes.map((node) => [node.name, node]));
       continue;
     }
     const context = { helpers: { getBinaryDataBuffer: async (index, key) => Buffer.from(input[index].binary[key].data, 'base64') } };
-    const fn = new (Object.getPrototypeOf(async function () {}).constructor)('$input', '$', node.parameters.jsCode);
     try {
-      const output = await fn.call(context, { all: () => input, first: () => input[0] }, lookup);
+      const output = await runCodeStep(node.parameters.jsCode, { $input: { all: () => input, first: () => input[0] }, $: lookup, ...context });
       results.push({ ok: true, output });
     } catch (error) {
       results.push({ ok: false, error: String(error && error.message || error) });
@@ -253,6 +266,7 @@ class StaticContractTests(unittest.TestCase):
         called = {node["name"]: node["parameters"]["workflowId"]["value"] for node in self.workflow["nodes"]
                   if node["type"] == "n8n-nodes-base.executeWorkflow"}
         self.assertEqual({"Send Review Alert": "REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID",
+                          "Send Waiting Alert": "REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID",
                           "Send Trial Copy": "REPLACE_WITH_ACCOUNTS_NOTICE_EMAIL_WORKFLOW_ID"}, called)
         self.assertNotIn("telegram", lowered)
         self.assertNotIn(BROADBAND_ACCT, self.raw)
@@ -278,14 +292,15 @@ class StaticContractTests(unittest.TestCase):
         http = {name: node for name, node in self.nodes.items() if node["type"] == "n8n-nodes-base.httpRequest"}
         self.assertEqual({"Fetch Full Email", "Look For Existing Copy In Drive", "Download Invoice PDF",
                           "Start Drive Upload", "Upload File Bytes", "Read Back Stored File", "Check Mailbox Access",
-                          "Find Review Folder", "Create Review Folder"}, set(http))
+                          "Find Review Folder", "Create Review Folder"} | YEAR_HTTP, set(http))
         for name, node in http.items():
             params = node["parameters"]
             self.assertIs(False, params["options"]["redirect"]["redirect"]["followRedirects"], name)
             self.assertGreater(params["options"]["timeout"], 0, name)
             self.assertNotIn("awstrack", json.dumps(params), name)
             self.assertNotIn("amdocs", json.dumps(params), name)
-        self.assertEqual({"Start Drive Upload": "POST", "Upload File Bytes": "PUT", "Create Review Folder": "POST"},
+        self.assertEqual({"Start Drive Upload": "POST", "Upload File Bytes": "PUT", "Create Review Folder": "POST",
+                          "Make Waiting Label": "POST", "Put On Waiting Label": "POST", "Take Off Waiting Label": "POST"},
                          {name: node["parameters"]["method"] for name, node in http.items()
                           if node["parameters"]["method"] != "GET"})
         download = http["Download Invoice PDF"]["parameters"]
@@ -309,7 +324,7 @@ class StaticContractTests(unittest.TestCase):
         self.assertEqual("Report Failures", connections[LOOP]["main"][0][0]["node"])
         self.assertEqual("Fetch Full Email", connections[LOOP]["main"][1][0]["node"])
         self.assertEqual(LOOP, connections["Is SIMBA Invoice Email"]["main"][1][0]["node"])
-        for name in ("Download Invoice PDF", "Fingerprint PDF"):
+        for name in ("Download Invoice PDF", "Fingerprint PDF", "Keep PDF With Fingerprint"):
             self.assertEqual("continueErrorOutput", self.nodes[name]["onError"], name)
             self.assertEqual("Prepare Drive File", connections[name]["main"][1][0]["node"], name)
         self.assertEqual("Prepare Drive File", connections["Has PDF Link"]["main"][1][0]["node"])
@@ -345,10 +360,10 @@ class StaticContractTests(unittest.TestCase):
         self.assertEqual([{"field": "days", "daysInterval": 1, "triggerAtHour": 8, "triggerAtMinute": 0}],
                          schedule["parameters"]["rule"]["interval"])
         check = self.nodes["Check Mailbox Access"]
-        self.assertEqual({"Daily Mailbox Check": ["Check Mailbox Access"]},
+        # Once the mailbox answers, the same run looks for emails that wait for their year folder.
+        self.assertEqual({"Daily Mailbox Check": ["Check Mailbox Access"], "Check Mailbox Access": ["Intake Settings"]},
                          {name: [link["node"] for links in self.workflow["connections"][name]["main"] for link in links]
-                          for name in ("Daily Mailbox Check",)})
-        self.assertNotIn("Check Mailbox Access", self.workflow["connections"])
+                          for name in ("Daily Mailbox Check", "Check Mailbox Access")})
         self.assertNotIn("onError", check)
         self.assertNotIn("continueOnFail", check)
         self.assertNotIn("alwaysOutputData", check)
@@ -367,8 +382,9 @@ class StaticContractTests(unittest.TestCase):
     def test_gmail_step_comes_after_drive_and_never_blocks_filing(self) -> None:
         connections = self.workflow["connections"]
         gmail = {n["name"]: n for n in self.workflow["nodes"] if n["type"] == "n8n-nodes-base.gmail"}
-        # The only Gmail writes: create a missing label, add labels, remove INBOX (archive). No send, reply,
-        # delete, trash, read-mark or other label removal.
+        # The only Gmail writes here: create a missing label, add labels, remove INBOX (archive). No send, reply,
+        # delete, trash or read-mark. The waiting label has its own steps (tests/test_intake_year_folders.py).
+        self.assertEqual("getAll", gmail.pop("List Waiting Emails")["parameters"]["operation"])
         self.assertEqual({"List Gmail Labels": ("label", "getAll"), "Create Gmail Label": ("label", "create"),
                           "Label SIMBA Email": ("message", "addLabels"), "Archive SIMBA Email": ("message", "removeLabels")},
                          {name: (n["parameters"]["resource"], n["parameters"]["operation"]) for name, n in gmail.items()})
@@ -551,20 +567,16 @@ class ClassifyTests(unittest.TestCase):
                 self.assertFalse(result["ok"])
                 self.assertIn("review_folder_name", result["error"])
         self.assertTrue(classify(direct(), dict(SETTINGS, review_folder_name="SIMBA - to check (Oct)"))["ok"])
-        for value in ("short", "abc' or '1'='1", "folder id with spaces"):
-            with self.subTest(invoice_folder_id=value):
-                result = classify(direct(), dict(SETTINGS, invoice_folder_id=value))
-                self.assertFalse(result["ok"])
-                self.assertIn("invoice_folder_id", result["error"])
-        for key in ("source_label_name", "review_label_name"):
+        for key in ("source_label_name", "review_label_name", "waiting_label_name"):
             for value in ("/Automation", "Automation/", "Automation//SIMBA", " padded", "x" * 101, "Caf\u00e9", "tab\there", ""):
                 with self.subTest(key=key, value=value):
                     result = classify(direct(), dict(SETTINGS, **{key: value}))
                     self.assertFalse(result["ok"])
                     self.assertIn(key, result["error"])
-        same = classify(direct(), dict(SETTINGS, review_label_name="automation/simba"))
-        self.assertFalse(same["ok"])
-        self.assertIn("two different Gmail labels", same["error"])
+        for key in ("review_label_name", "waiting_label_name"):
+            same = classify(direct(), dict(SETTINGS, **{key: "automation/simba"}))
+            self.assertFalse(same["ok"])
+            self.assertIn("must be different Gmail labels", same["error"])
         self.assertTrue(classify(direct(), dict(SETTINGS, source_label_name="Bills/SIMBA (auto)"))["ok"])
         for value in ("true", 1, None):
             with self.subTest(trial_copy=value):
@@ -629,6 +641,43 @@ class ClassifyTests(unittest.TestCase):
         decision = decision_for(msg)
         self.assertEqual(("IGNORE", "NOT_SIMBA", ""), (decision["route"], decision["kind"], decision["pdf_url"]))
 
+    def test_a_colleagues_reply_that_quotes_a_bill_is_ignored(self) -> None:
+        quoted = ("Thanks, paid.\n\n> From: Simba Mobile <bills@my.simba.sg>\n> Subject: Your SIMBA Invoice\n> "  # personal-data-guard: allow SIMBA's published billing sender address, not a person
+                  + body_text().replace("\n", "\n> "))
+        def reply(sender="Colleague <colleague@example.com>", subject="Re: Your SIMBA Invoice", files=(), extra=()):
+            msg = message([("From", sender), ("Subject", subject), *extra], plain=quoted)
+            for mime in files:
+                msg["payload"]["parts"].append({"mimeType": mime, "filename": "file", "body": {"attachmentId": "A1", "size": 10}})
+            return decision_for(msg)
+        for label, decision in (("reply", reply()), ("reply to a forward", reply(subject="RE: FW: Your SIMBA Invoice")),
+                                ("signature logo", reply(files=("image/png",)))):
+            with self.subTest(label):
+                self.assertEqual(("IGNORE", "OWN_REPLY", [], ""),
+                                 (decision["route"], decision["kind"], decision["review_reasons"], decision["pdf_url"]))
+        # Everything else that quotes SIMBA still goes to a person.
+        for label, decision in (("a forward", reply(subject="Fwd: Your SIMBA Invoice")),
+                                ("a reply from outside", reply(sender="Someone <someone@outside.example.org>")),
+                                ("a look-alike domain", reply(sender="Someone <someone@notexample.example>")),
+                                ("a reply with a file", reply(files=("application/pdf",))),
+                                ("a reply with a logo and a file", reply(files=("image/png", "application/pdf"))),
+                                ("two senders", reply(sender="A <a@example.com>, B <b@example.com>")),
+                                ("two subject lines", reply(extra=[("Subject", "Fwd: Your SIMBA Invoice")])),
+                                ("a fake SIMBA sender", reply(sender="Simba Mobile <bills@my.simba.sg>"))):  # personal-data-guard: allow SIMBA's published billing sender address, not a person
+            with self.subTest(label):
+                self.assertEqual("REVIEW", decision["route"])
+
+    def test_a_github_notice_that_quotes_a_bill_is_ignored(self) -> None:
+        # GitHub mails an issue's title and comments, which can name SIMBA and its sender; they are never a bill.
+        def notice(sender):
+            return decision_for(message([("From", sender), ("Subject", "Re: [example/repo] SIMBA Invoice")],
+                                        plain="From: Simba Mobile <bills@my.simba.sg>\n" + body_text()))  # personal-data-guard: allow SIMBA's published billing sender address, not a person
+        decision = notice("Someone <notifications@github.com>")  # personal-data-guard: allow GitHub's notification sender, not a person; pii-guard: allow (GitHub's notification sender)
+        self.assertEqual(("IGNORE", "GITHUB_NOTICE", [], ""),
+                         (decision["route"], decision["kind"], decision["review_reasons"], decision["pdf_url"]))
+        for sender in ("Someone <someone@github.com.example>", "Someone <someone@notgithub.example>"):
+            with self.subTest(sender):
+                self.assertEqual("REVIEW", notice(sender)["route"])
+
     def test_unclear_content_goes_to_review(self) -> None:
         cases = {
             "SEVERAL_INVOICE_NUMBERS": direct(invoice=INVOICE + " and S0000054321"),
@@ -661,6 +710,60 @@ class ClassifyTests(unittest.TestCase):
         direct_link = direct(link=PDF_URL + "?lang=en&amp;x=1")
         direct_link["payload"]["parts"] = direct_link["payload"]["parts"][:1]
         self.assertTrue(decision_for(direct_link)["pdf_url"].startswith(PDF_URL))
+
+    def link_in(self, *links: str) -> str:
+        """The PDF link the classifier takes from an email whose text holds exactly these links."""
+        msg = direct(link=links[0])
+        msg["payload"]["parts"] = msg["payload"]["parts"][1:]
+        html = "".join('<a href="%s">x</a>' % link.replace("&", "&amp;") for link in links)
+        msg["payload"]["parts"][0]["body"]["data"] = b64url("<p>Your SIMBA invoice " + INVOICE + "</p><p>Issued On: 15-Oct-2026</p>" + html)
+        decision = decision_for(msg)
+        self.assertEqual("FILE" if decision["pdf_url"] else "REVIEW", decision["route"])
+        return decision["pdf_url"]
+
+    def test_links_are_read_without_the_url_helper(self) -> None:
+        # n8n's Code steps have no URL (24 Dec 2026): the link is taken apart as text, by the same strict rules.
+        host = "https://billing-invoice-pdf.amdocs-dbs.com"
+        tracked = "https://abcd1234.r.ap-southeast-1.awstrack.me/L0/%s/1/0100018f-synthetic-0000/AbCdEfSynthetic=123"
+        for link, expected in {
+            PDF_URL: PDF_URL,
+            PDF_URL + "#page=1": PDF_URL,
+            PDF_URL + "?lang=en&x=1": PDF_URL + "?lang=en&x=1",
+            PDF_URL.replace(host, "HTTPS://Billing-Invoice-PDF.amdocs-dbs.com:443"): PDF_URL,
+            host + "/v1/A.b_c~d%2Be=/PDF": host + "/v1/A.b_c~d%2Be=/PDF",
+            tracked % quote(PDF_URL, safe=""): PDF_URL,
+            tracked % quote(PDF_URL, safe=":"): PDF_URL,
+        }.items():
+            with self.subTest(accepted=link):
+                self.assertEqual(expected, self.link_in(link))
+        for label, link in {
+            "a login name": PDF_URL.replace("https://", "https://user@"),
+            "a login name and password": PDF_URL.replace("https://", "https://user:pass@"),
+            "the host only as a login name": PDF_URL.replace("dbs.com/", "dbs.com@evil.example.com/"),
+            "another port": PDF_URL.replace("dbs.com/", "dbs.com:8443/"),
+            "a sub-domain": PDF_URL.replace("https://", "https://evil."),
+            "a trailing dot": PDF_URL.replace("dbs.com/", "dbs.com./"),
+            "a backslash": PDF_URL.replace("dbs.com/", "dbs.com\\evil.example.com/"),
+            "a space": PDF_URL.replace("/v1/", "/v1 /"),
+            "a line break": PDF_URL.replace("/v1/", "/v1\n/"),
+            "a broken percent code": PDF_URL.replace("/v1/", "/v1%zz/"),
+            "a step up": host + "/v1/../x/pdf",
+            "a hidden step up": host + "/v1/%2E%2e/x/pdf",
+            "pdf only in the query": host + "/v1/view?x=/pdf",
+            "pdf only after the hash": host + "/v1/view#/pdf",
+            "no path": host,
+            "another scheme": PDF_URL.replace("https://", "ftp://"),
+            "a tracker of a tracker": tracked % quote(tracked % quote(PDF_URL, safe=""), safe=""),
+            "a tracker link to a login": tracked % quote(PDF_URL.replace("https://", "https://user@"), safe=""),
+            "a tracker link that does not decode": tracked % "https%3A%2F%2F%FF",
+            "a tracker look-alike": (tracked % quote(PDF_URL, safe="")).replace("awstrack.me", "awstrack.me.example.com"),
+        }.items():
+            with self.subTest(refused=label):
+                self.assertEqual("", self.link_in(link))
+
+    def test_one_pdf_link_written_in_several_ways_is_one_link(self) -> None:
+        self.assertEqual(PDF_URL, self.link_in(PDF_URL, TRACKER, PDF_URL.replace("dbs.com/", "DBS.com:443/"), PDF_URL + "#a"))
+        self.assertEqual("", self.link_in(PDF_URL, PDF_URL.replace("TOKEN123", "TOKEN456")))
 
     def test_numbers_inside_links_are_not_invoice_numbers(self) -> None:
         link = TRACKER.replace("AbCdEfSynthetic", "S0000099999")
@@ -835,20 +938,20 @@ class PdfAndUploadTests(unittest.TestCase):
         upload = out["json"]["upload"]
         self.assertEqual("FILE", out["json"]["route"])
         self.assertEqual("Oct 2026 - SIMBA Broadband Invoice " + INVOICE + ".pdf", upload["name"])
-        self.assertEqual(("FOLDER_INVOICES", "application/pdf", len(PDF_BYTES)),
-                         (upload["folder_id"], upload["mime_type"], upload["size"]))
+        # The folder is only known once "Ready To Upload" has it from the year folder lookup.
+        self.assertNotIn("folder_id", upload)
+        self.assertEqual(("application/pdf", len(PDF_BYTES)), (upload["mime_type"], upload["size"]))
         self.assertEqual({"simbaIntakeKey": INVOICE, "simbaStatus": "FILED", "simbaGmailId": "18f0a1b2c3d4e5f6",
                           "simbaBillType": "BROADBAND", "simbaSha256": hashlib.sha256(PDF_BYTES).hexdigest()},
                          upload["properties"])
         self.assertIn("file", out["binary"])
         self.assertNotIn(BROADBAND_ACCT, json.dumps(out["json"]))
 
-    def test_two_bills_in_one_month_both_file_to_the_one_folder(self) -> None:
+    def test_two_bills_in_one_month_are_two_files(self) -> None:
         second_decision = decision_for(direct(invoice="S0000054321"))
         first = self.prepare(decision_for(direct()), self.pdf_item())["json"]["upload"]
         second = self.prepare(second_decision, self.pdf_item(pdf_text("S0000054321", MOBILE_ACCT), second_decision))
         second = second["json"]["upload"]
-        self.assertEqual(("FOLDER_INVOICES", "FOLDER_INVOICES"), (first["folder_id"], second["folder_id"]))
         self.assertEqual(("Oct 2026 - SIMBA Broadband Invoice " + INVOICE + ".pdf",
                           "Oct 2026 - SIMBA Mobile Invoice S0000054321.pdf"), (first["name"], second["name"]))
         self.assertNotEqual(first["properties"]["simbaIntakeKey"], second["properties"]["simbaIntakeKey"])
@@ -858,8 +961,8 @@ class PdfAndUploadTests(unittest.TestCase):
         upload = out["json"]["upload"]
         self.assertEqual(("REVIEW", ["PDF_ACCOUNT_NOT_OURS"]), (out["json"]["route"], out["json"]["review_reasons"]))
         self.assertEqual("Needs review - Oct 2026 - SIMBA Invoice " + INVOICE + ".pdf", upload["name"])
-        self.assertEqual((None, "application/pdf", "REVIEW"),
-                         (upload["folder_id"], upload["mime_type"], upload["properties"]["simbaStatus"]))
+        self.assertEqual(("application/pdf", "REVIEW"),
+                         (upload["mime_type"], upload["properties"]["simbaStatus"]))
         self.assertNotIn("simbaBillType", upload["properties"])
 
     def test_unsafe_pdf_becomes_a_note_never_an_upload(self) -> None:
@@ -876,8 +979,8 @@ class PdfAndUploadTests(unittest.TestCase):
         out = self.prepare(decision, self.pdf_item(decision=decision))
         upload = out["json"]["upload"]
         self.assertEqual("Needs review - Oct 2026 - SIMBA Broadband Invoice " + INVOICE + ".pdf", upload["name"])
-        self.assertEqual((None, "REVIEW", ["FORWARDED_COPY"]),
-                         (upload["folder_id"], upload["properties"]["simbaStatus"], out["json"]["review_reasons"]))
+        self.assertEqual(("REVIEW", ["FORWARDED_COPY"]),
+                         (upload["properties"]["simbaStatus"], out["json"]["review_reasons"]))
 
     def test_failed_download_turns_a_filing_into_a_review_note(self) -> None:
         decision = decision_for(direct())
@@ -887,8 +990,8 @@ class PdfAndUploadTests(unittest.TestCase):
                 upload = out["json"]["upload"]
                 self.assertEqual(("REVIEW", ["PDF_NOT_AVAILABLE"]), (out["json"]["route"], out["json"]["review_reasons"]))
                 self.assertEqual("Needs review - Oct 2026 - SIMBA Invoice " + INVOICE + ".txt", upload["name"])
-                self.assertEqual((None, "text/plain", "REVIEW"),
-                                 (upload["folder_id"], upload["mime_type"], upload["properties"]["simbaStatus"]))
+                self.assertEqual(("text/plain", "REVIEW"),
+                                 (upload["mime_type"], upload["properties"]["simbaStatus"]))
                 note = base64.b64decode(out["binary"]["file"]["data"]).decode("utf-8")
                 self.assertEqual(upload["size"], len(note.encode("utf-8")))
                 self.assertIn("could not be downloaded", note)
@@ -927,11 +1030,12 @@ class PdfAndUploadTests(unittest.TestCase):
                           {"Prepare Drive File": prepared})
         self.assertFalse(refused["ok"])
 
-        ready = run_one("Ready To Upload", [prepared], {"Intake Settings": {"json": SETTINGS}, "Prepare Drive File": prepared})
+        ready = run_one("Ready To Upload", [YEAR_FOLDER], {"Intake Settings": {"json": SETTINGS}, "Prepare Drive File": prepared,
+                                                            "Pick Year Folder": YEAR_FOLDER})
         self.assertTrue(ready["ok"], ready)
         ready = ready["output"][0]
         upload = ready["json"]["upload"]
-        self.assertEqual("FOLDER_INVOICES", upload["folder_id"])
+        self.assertEqual("FOLDER_YEAR_2026", upload["folder_id"])
         put = {"json": {"statusCode": 200, "body": {"id": "DRIVEFILE1"}}}
         stored = {"id": "DRIVEFILE1", "name": upload["name"], "parents": [upload["folder_id"]],
                   "size": str(upload["size"]), "sha256Checksum": upload["sha256"], "trashed": False,
@@ -951,7 +1055,7 @@ class PdfAndUploadTests(unittest.TestCase):
 
 
 class ReviewFolderTests(unittest.TestCase):
-    """The review folder sits inside the invoice folder and is found or created, so it can be deleted after review."""
+    """The review folder sits inside the parent folder and is found or created, so it can be deleted after review."""
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -972,10 +1076,11 @@ class ReviewFolderTests(unittest.TestCase):
 
     def ready(self, prepared: dict, input_json: dict) -> dict:
         return run_one("Ready To Upload", [{"json": input_json}],
-                       {"Intake Settings": {"json": SETTINGS}, "Prepare Drive File": prepared})
+                       {"Intake Settings": {"json": SETTINGS}, "Prepare Drive File": prepared,
+                        "Pick Year Folder": YEAR_FOLDER})
 
     @staticmethod
-    def folder(folder_id: str, created: str, parent: str = "FOLDER_INVOICES") -> dict:
+    def folder(folder_id: str, created: str, parent: str = "FOLDER_PARENT") -> dict:
         return {"id": folder_id, "name": "SIMBA Needs Review", "mimeType": "application/vnd.google-apps.folder",
                 "parents": [parent], "trashed": False, "createdTime": created}
 
@@ -984,7 +1089,7 @@ class ReviewFolderTests(unittest.TestCase):
         self.assertEqual("Is Review Upload", connections["Something To Store"]["main"][0][0]["node"])
         self.assertEqual("={{ $json.route === 'REVIEW' }}",
                          self.nodes["Is Review Upload"]["parameters"]["conditions"]["conditions"][0]["leftValue"])
-        self.assertEqual(["Find Review Folder", "Ready To Upload"],
+        self.assertEqual(["Find Review Folder", "Plan Year Folder"],
                          [links[0]["node"] for links in connections["Is Review Upload"]["main"]])
         # A filed invoice never searches for or creates the review folder.
         filed_path = downstream(self.workflow, "Is Review Upload", 1)
@@ -1002,7 +1107,7 @@ class ReviewFolderTests(unittest.TestCase):
         query = {item["name"]: item["value"] for item in find["queryParameters"]["parameters"]}
         self.assertIn("in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false "
                       "and appProperties has { key='simbaReviewFolder' and value='1' }", query["q"])
-        self.assertIn("$('Intake Settings').first().json.invoice_folder_id", query["q"])
+        self.assertIn("$('Intake Settings').first().json.bills_parent_folder_id", query["q"])
         self.assertEqual(("createdTime", "false", "false", "user"),
                          (query["orderBy"], query["supportsAllDrives"], query["includeItemsFromAllDrives"], query["corpora"]))
         create = self.nodes["Create Review Folder"]["parameters"]
@@ -1011,7 +1116,7 @@ class ReviewFolderTests(unittest.TestCase):
                            "refs": {"Intake Settings": {"json": SETTINGS}}}])[0]
         self.assertTrue(body["ok"], body)
         self.assertEqual({"name": "SIMBA Needs Review", "mimeType": "application/vnd.google-apps.folder",
-                          "parents": ["FOLDER_INVOICES"], "appProperties": {"simbaReviewFolder": "1"}},
+                          "parents": ["FOLDER_PARENT"], "appProperties": {"simbaReviewFolder": "1"}},
                          json.loads(body["output"]))
 
     def test_pick_uses_the_oldest_of_ours(self) -> None:
@@ -1043,7 +1148,7 @@ class ReviewFolderTests(unittest.TestCase):
         self.assertEqual("REVIEWFOLDER1", found["output"][0]["json"]["upload"]["folder_id"])
         self.assertIn("file", found["output"][0]["binary"])
         created_body = {"id": "REVIEWFOLDER2", "name": "SIMBA Needs Review", "mimeType": "application/vnd.google-apps.folder",
-                        "parents": ["FOLDER_INVOICES"], "appProperties": {"simbaReviewFolder": "1"}}
+                        "parents": ["FOLDER_PARENT"], "appProperties": {"simbaReviewFolder": "1"}}
         created = self.ready(prepared, {"statusCode": 200, "body": created_body})
         self.assertEqual("REVIEWFOLDER2", created["output"][0]["json"]["upload"]["folder_id"])
         for label, response in {
@@ -1057,12 +1162,12 @@ class ReviewFolderTests(unittest.TestCase):
                 self.assertFalse(failed["ok"])
                 self.assertIn("could not create the SIMBA review folder", failed["error"])
 
-    def test_filed_invoice_goes_to_the_invoice_folder(self) -> None:
+    def test_filed_invoice_goes_to_the_folder_of_its_year(self) -> None:
         helper = PdfAndUploadTests()
         prepared = helper.prepare(decision_for(direct()), helper.pdf_item())
-        result = self.ready(prepared, prepared["json"])
+        result = self.ready(prepared, YEAR_FOLDER["json"])
         self.assertTrue(result["ok"], result)
-        self.assertEqual(("FILE", "FOLDER_INVOICES"), (result["output"][0]["json"]["route"],
+        self.assertEqual(("FILE", "FOLDER_YEAR_2026"), (result["output"][0]["json"]["route"],
                                                        result["output"][0]["json"]["upload"]["folder_id"]))
 
 
@@ -1250,6 +1355,7 @@ class LabelAndAlertTests(unittest.TestCase):
                            if n["name"] == "Validate Notice Request")["parameters"]["jsCode"]
         settings = {"accounts_inbox": "accounts@example.com", "accounts_lead": "lead@example.com",
                     "director": "director@example.com", "live_kinds": "", "owner": "owner@example.com",
+                    "buying_lead": "buying@example.com",
                     "sales_lead": "sales@example.com", "test_mode": True, "test_recipient": "ops@example.com"}
         self.assertIn("INTAKE_TRIAL:", notice_code)
         for kind in ["INTAKE_TRIAL"]:

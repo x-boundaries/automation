@@ -2,8 +2,9 @@
 
 Downloads the courier's monthly statement (a PDF summary and an Excel
 breakdown) from the courier's business portal and files it in a local staging
-folder on the server PC. A later step copies the staged files to the accounts
-Drive folder. The daily run is a Windows scheduled task, installed disabled
+folder on the server PC. Each filed statement is then copied by itself into the
+shared drive's Finance folder, once `paths.drive_dir` names that folder (see
+"The copy to the shared drive"). The daily run is a Windows scheduled task, installed disabled
 (see the [runbook](../docs/courier_statement_runbook.md)); nothing here runs
 on its own.
 
@@ -110,12 +111,26 @@ Redirects:
   stops afterwards. That read (a GET) will already have reached its target.
 
 A refused page load or write stops the run with `LL_GUARD_BLOCKED` (it does
-not latch: a builder looks first). Writes the portal fires by itself (for
+not latch: a builder looks first). Each request that stopped the run is kept in
+the state file (table `refused_requests`, at most 20 different ones a run):
+category, reason, method, host, path shape, query key names, and how many
+times. Of the query values only the operation name (`_m`) is kept; the body is
+never read. What could hold a value is masked: digits in the host name (`{n}`),
+a path part that is not made of plain words (`{x}`), a query word without a value
+(`{k}`) and a method outside the usual ones (`{m}`). Two plain words joined by a
+colon show (`authTokens:generate`); the part after `projects` or `installations`
+is an id and never shows, also after a doubled slash, and neither does a part of
+more than 24 characters.
+`session-info` shows the newest such run as `last_guard_stop`, with the same
+masks on a stop that an older version stored.
+Writes the portal fires by itself (for
 example usage tracking) can be listed under `quiet_writes`: they stay refused,
 but no longer stop the run. A quiet entry may use `{n}` once for a run of 1-12
 digits: in one path segment (`/api/v{n}/collect`, `/api/{n}/envelope/`), or
-once in the first label of its host (`o{n}.ingest.example.net`). Nothing
-broader is accepted.
+once in the first label of its host (`o{n}.ingest.example.net`). A fixed part of
+its path may also hold one colon (`authTokens:generate`, the token renewal of the
+page's Google Firebase component, listed in the example config); no other kind of
+entry may. Nothing broader is accepted.
 
 When the session ends in several ways at once, the reason is chosen in this
 order: `human_check`, `login_page`, `session_refused`, `refresh_refused`,
@@ -145,6 +160,8 @@ order: `human_check`, `login_page`, `session_refused`, `refresh_refused`,
    then stages both.
 7. Staged files are never overwritten. A second copy of a month with different
    contents goes to `_review` and the run ends with `LL_DUPLICATE_CONFLICT`.
+8. `run` and `download` then copy every filed statement that the shared drive
+   folder does not have yet, whatever the portal step ended with.
 
 Every run prints one JSON line: the result code, a plain message, the action
 (`download`, `keep_alive`, `latched` or `none`), the reason for a stop, the
@@ -163,6 +180,35 @@ elements `matched` and how many were `visible`. Only config key names and
 numbers are printed: never the selector text, page text or a screenshot. An
 `account_source` drift also holds the count-only `account_source` note (see
 "How the sign-in works").
+
+## The copy to the shared drive
+
+`paths.drive_dir` names a folder that Google Drive for desktop keeps in step
+with the shared drive. While it is `null` or left out (the default), nothing is
+copied. Once it is set, each daily `run` and each `download` copies every filed
+statement that is not there yet, oldest month first, in whatever order the
+months were downloaded. It needs no portal visit, so a day with nothing due and
+a day that waits for the owner's sign-in copy too.
+
+- Only a staged file that still has the SHA-256 it was filed with is copied. It
+  is written straight under its own name (never by a rename, which leaves stray
+  copies in Drive) and read back by SHA-256. A bad copy is removed again.
+- A file that is already there is never overwritten: the same bytes count as
+  copied, other bytes are `different_file`. Only the unfinished part of a copy
+  this job itself began (a run that was killed) is completed.
+- The folder is never made. A missing folder usually means Google Drive is not
+  running on the PC.
+- One file that fails does not hold back the others, and is tried again by the
+  next run. Once a file is copied, people may move or delete it: it does not
+  come back. A new `paths.drive_dir` gets every filed month.
+
+The output line's `copy` block lists the months `copied` and `failed`, each
+failure with its reason: `folder_missing`, `staged_file` (missing or changed on
+this PC), `different_file`, `write_failed` or `readback_mismatch`. A failed copy
+turns a good run into `LL_COPY_FAILED`; a run that stopped for another reason
+keeps its own code. It also sends one event (`xb.courier.copy_alert.v1`: the
+date, up to 20 months with a reason each, how many more, the portal's display
+name), once per failed copy, and again only if that send failed.
 
 ## Commands
 
@@ -183,7 +229,10 @@ python -m courier_statement_downloader --config <config.json> download --month 2
   It prints plain lines, not JSON.
 - `session-info` opens no portal page. It prints the profile state, the access
   list check, the last sign-in and last visit days, the latch (with its alert
-  outcome), the next action, and `numbers`: the portal's cookies (how many,
+  outcome), the last run the guard stopped with the shapes of the refused
+  requests (`last_guard_stop`), the months copied and still waiting for the
+  shared drive folder, each with its reason (`shared_drive`; `null` while no
+  folder is set), the next action, and `numbers`: the portal's cookies (how many,
   how many end with the browser session, the earliest and latest expiry date,
   read from the cookie database's host and expiry columns only) and, from the
   page's own storage record, `client_expires_in` (seconds) and how many hours
@@ -195,7 +244,8 @@ python -m courier_statement_downloader --config <config.json> download --month 2
   writes a codes-only `last_run_status.json` into `paths.state_dir` for the
   server's daily health check (`status.py`: the result code and exit status,
   what the run chose, `keep_alive_only`, the newest fully filed month and a
-  count of missed months; no account, file name, path or page text). A failed
+  count of missed months; while `paths.drive_dir` is set also a count of filed
+  months not copied yet; no account, file name, path or page text). A failed
   write adds `"status_file": "write_failed"` to the output line and keeps the
   result code. `keep-alive`, `list` and `download` do one thing
   each, for supervised runs, and leave the status file as it was. `download` without `--month` takes last month in
@@ -207,9 +257,9 @@ Copy `config/courier.example.json` to a private folder outside the repository
 and fill every `REPLACE_WITH_` value. The reader refuses unknown keys, leftover
 placeholders, plain http (except a loopback test portal), and path patterns
 other than these: literal segments, `{id}` or `{month}` as a whole segment, an
-optional trailing slash, for quiet writes only `{n}` once and, for
-`guard.download_paths` only, exactly one leading `//` (a file store's pre-signed
-file URL whose key itself starts with `/`, such as
+optional trailing slash, for quiet writes only `{n}` once and one colon inside a
+fixed part and, for `guard.download_paths` only, exactly one leading `//` (a
+file store's pre-signed file URL whose key itself starts with `/`, such as
 `//statement/{id}/{id}/{id}/{id}`; such an entry matches only a path starting
 with exactly `//` whose rest is plain, never `///`). Page paths are
 literal. It also refuses page paths and allowed writes that name a money or
@@ -243,6 +293,10 @@ paths, and a config with a password login (schema v1).
   Windows Credential Manager entry that holds its secret (read at send time,
   never printed). `enabled: false` switches the email off (the latch still
   holds).
+- `paths`: `state_dir` and `staging_dir` on this PC, and `drive_dir`, the
+  shared drive folder (optional, default `null`: no copy). `drive_dir` may not
+  be inside or around the profile, state or staging folder or the repository
+  clone. `check-config` shows only whether it is set.
 - `selectors`: `logged_in`, `signed_out`, `captcha_marker`,
   the statement row and its parts. `year_picker` (optional) names the statement
   page's year control; for a picker that is not a `<select>`, `year_option`
@@ -264,6 +318,7 @@ of the host, for example
 | `LL_NOT_YET_AVAILABLE` | 10 | The month is not listed yet; `alert_due` turns true after the 12th | Nobody; the daily run tries again |
 | `LL_SIGN_IN_NEEDED` (with a `reason`) / `LL_WRONG_ACCOUNT` | 20 | The session ended or is for another account. Latched: one email, then no portal visit until a new sign-in | The owner double-clicks the shortcut and signs in |
 | `LL_LAYOUT_DRIFT`, `LL_FILE_INVALID`, `LL_GUARD_BLOCKED`, `LL_STATE_ERROR`, `LL_UNEXPECTED_ERROR` | 30 | Stopped without filing anything new. A drift prints its `drift` block | A builder looks before the next run |
+| `LL_COPY_FAILED` | 30 | The portal step was fine, but a filed statement is not in the shared drive folder. One email; the next run tries again | Whoever gets the email: Google Drive on the PC, or a different file with the same name |
 | `LL_DUPLICATE_CONFLICT` | 30 | A different copy is kept in `_review` | A builder compares the copies |
 | `LL_CONFIG_INVALID`, `LL_BROWSER_UNAVAILABLE` | 2 | Local set-up problem | A builder fixes the config or browser |
 | `LL_RUN_IN_PROGRESS` | 40 | Another run or the sign-in window holds the lock | Nobody |
@@ -330,7 +385,9 @@ scripted portal: every code and reason, the latch journey (one email, two
 silent days, a failed send resent until it goes out, a stop shown only on the
 console's screen emailed by the next run), the catch-up after a long stop (the
 months chosen, the cap, a month no longer listed, last month not out yet),
-`check_days` spacing and keep-alive-only mode. Chromium blocks some loopback traffic from a page the bot
+`check_days` spacing and keep-alive-only mode. The copy to the shared drive
+(`tests/test_drive_copy.py`) runs the same way against a real temporary folder.
+Chromium blocks some loopback traffic from a page the bot
 served itself, so redirects, websockets and answer reading are also tested by
 driving the portal's handlers directly with stand-in objects
 (`tests/test_portal_wiring.py`).

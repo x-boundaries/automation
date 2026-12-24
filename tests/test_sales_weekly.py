@@ -1283,6 +1283,18 @@ class MonthlyReportTests(Base):
         self.assertEqual(rows[-2]["cells"], ["Not on an item (discounts)", "-5", "0", "-"])
         self.assertEqual(rows[-1]["cells"], plain[-1]["cells"])
 
+    def test_items_with_no_brand_are_one_plainly_named_row(self):
+        before = section(self.real()[0]["report"], "By brand")["rows"]
+
+        def blank_every_brand(data):
+            at = data["item_fields"].index("brand")
+            for item in data["items"]:
+                item[at] = ""
+        self.f.edit_item_days(blank_every_brand)
+        rows = section(self.real()[0]["report"], "By brand")["rows"]
+        self.assertEqual([r["cells"][0] for r in rows], ["Brand missing in AutoCount", "Total"])
+        self.assertEqual(rows[-1]["cells"], before[-1]["cells"])
+
     def test_the_brand_table_is_kept_narrow_for_a_phone(self):
         # Whole dollars, and a long all-capitals word in title case; a name that may be initials stays as it is.
         names = {"FAKEWOODLANDS GEAR": "Fakewoodlands Gear", "O'FAKELANDER-X": "O'Fakelander-X", "FAKE CO": "FAKE CO",

@@ -119,7 +119,7 @@ class WorkbookTests(unittest.TestCase):
         self.assertEqual(self.fmt_of(c["A3"][2])[0], "d mmm yyyy")
         self.assertEqual(c["E2"][:2], ("inlineStr", "00123"))
         self.assertEqual(c["B3"][:2], ("inlineStr", "n/a"))
-        self.assertNotIn("C3", c)                                    # an empty cell is left out
+        self.assertEqual(c["C3"][:2], (None, None))                  # an empty cell has a look and no value
         self.assertEqual(c["D3"][1], "-3")
         sheet = self.xml("xl/worksheets/sheet1.xml")
         pane = sheet.find("m:sheetViews/m:sheetView/m:pane", NS)
@@ -184,6 +184,33 @@ class EscapingTests(unittest.TestCase):
         (got,) = run(("sheetNames", [["'' " + words, " ' " + words]]))
         self.assertEqual(got, [words[:31], words[:29] + " 2"])
         self.assertEqual(len(got[0]), 31)
+
+    def test_notes_stand_under_the_table_after_an_empty_row(self):
+        table = {"name": "A", "columns": [{"label": "x"}, {"label": "y"}], "rows": [[{"t": "s", "v": "1"}, None], [{"t": "s", "v": "2"}, None]]}
+        plain, noted = (zipfile.ZipFile(io.BytesIO(build({"sheets": [t]}))).read("xl/worksheets/sheet1.xml").decode("utf-8")
+                        for t in (table, {**table, "notes": ["=a <made-up> note", "another"]}))
+        sheet = ET.fromstring(noted)
+        cells = {c.get("r"): "".join(c.find("m:is", NS).itertext()) for c in sheet.iter("{%s}c" % NS["m"]) if c.find("m:is", NS) is not None}
+        self.assertEqual({k: v for k, v in cells.items() if int(k[1:]) > 3}, {"A5": "=a <made-up> note", "A6": "another"})
+        self.assertEqual(sheet.find("m:dimension", NS).get("ref"), "A1:B6")
+        self.assertEqual(sheet.find("m:cols", NS)[0].get("width"), ET.fromstring(plain).find("m:cols", NS)[0].get("width"))
+
+    def test_a_title_stands_over_the_table_and_the_column_titles_repeat_in_print(self):
+        table = {"name": "Top brands", "title": "Esales report: Oct 2026", "sub": ["S$ ex-GST", "Final: Shopee"], "columns": [{"label": "Brand"}, {"label": "Sales"}],
+                 "rows": [[{"t": "s", "v": "ZZ"}, {"t": "n", "v": 1234567.5, "fmt": "#,##0.00"}], [{"t": "s", "v": "Total"}, {"t": "n", "v": 1234567.5, "fmt": "#,##0.00"}]], "totals": [False, True]}
+        z = zipfile.ZipFile(io.BytesIO(build({"sheets": [table]})))
+        sheet = ET.fromstring(z.read("xl/worksheets/sheet1.xml"))
+        first = {r.get("r"): "".join(r.find("m:c", NS).itertext()) for r in sheet.iter("{%s}row" % NS["m"])}
+        self.assertEqual(first, {"1": "Esales report: Oct 2026", "2": "S$ ex-GST", "3": "Final: Shopee", "5": "Brand", "6": "ZZ", "7": "Total"})
+        self.assertEqual(sheet.find("m:sheetViews/m:sheetView/m:pane", NS).get("topLeftCell"), "A6")
+        self.assertEqual(ET.fromstring(z.read("xl/workbook.xml")).findtext("m:definedNames/m:definedName", None, NS), "'Top brands'!$5:$5")
+        self.assertGreaterEqual(float(sheet.findall("m:cols/m:col", NS)[1].get("width")), len("1,234,567.50"))
+        bold = ET.fromstring(z.read("xl/styles.xml"))
+        def is_bold(ref):
+            c = next(c for c in sheet.iter("{%s}c" % NS["m"]) if c.get("r") == ref)
+            font = bold.findall("m:cellXfs/m:xf", NS)[int(c.get("s"))].get("fontId")
+            return bold.findall("m:fonts/m:font", NS)[int(font)].find("m:b", NS) is not None
+        self.assertEqual([is_bold(r) for r in ("A5", "B6", "B7")], [True, False, True])
 
     def test_bad_input_is_refused(self):
         self.assertEqual(build({"sheets": []}), {"error": "xlsx_empty"})

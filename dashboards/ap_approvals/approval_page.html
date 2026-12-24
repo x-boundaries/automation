@@ -3,269 +3,81 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Abel&family=Open+Sans:wght@400;600&display=swap">
+<!-- EMBED dashboards/shared/xb_dash_top.css -->
+<!-- EMBED dashboards/shared/xb_ap_pages.css -->
 <style>
 /* AP approvals page (#117, runbook docs/ap_approvals.md). Finds the `AP approvals` Sheet by itself through the viewer's
    own Google Drive connector (exact title, spreadsheets only; zero or several matches stop with a plain message),
    reads its `Approvals`, `Suppliers` and `Lists` tabs through the viewer's own Google Sheets connector and writes
    only the approve or undo cell of one row, one AutoCount code cell of a waiting bill, or the cells of one
    supplier-table row (#197 v2). No Sheet id and no invoice data are kept in this file.
-   Layout follows the XB Performance Hub: a navy band card, controls on the right with Reload last, white cards on
-   sand. Waiting invoices first, each with one big Approve button; posted and held rows plainly labelled. */
-/* Colours and fonts from the private XB brand guide (Drive). Change them there first. */
-:root {
-  --xb-font-display: "Abel", "Arial Narrow", "Helvetica Neue", Arial, sans-serif;
-  --xb-font-body: "Open Sans", -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-  --xb-font-num: "Open Sans", -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
-  --xb-page: #f6f4ee;
-  --xb-surface: #ffffff;
-  --xb-surface-dim: #f2f2f2;
-  --xb-ink: #1c1d1d;
-  --xb-charcoal: #343230;
-  --xb-muted: #6b6661;
-  --xb-line: #e3dfd2;
-  --xb-line-strong: #8c867d;
-  --xb-navy: #0f1e3d;
-  --xb-on-navy: #ffffff;
-  --xb-on-navy-muted: #c9d2e3;
-  --xb-accent-text: #0f1e3d;
-  --xb-action: #393939;
-  --xb-on-action: #ffffff;
-  --xb-good: #1f513f;  --xb-good-soft: #e4efe9;
-  --xb-warn: #8a5300;  --xb-warn-soft: #fbf0dc;
-  --xb-crit: #b3261e;  --xb-crit-soft: #fbe4e2;
-  --xb-focus: #0f1e3d;
-  --xb-radius-control: 0;
-  --xb-radius-card: 10px;
-}
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) {
-    --xb-page: #141312;  --xb-surface: #1e1c1b;  --xb-surface-dim: #262422;
-    --xb-ink: #e8e8e1;  --xb-charcoal: #e8e8e1;  --xb-muted: #a8a29a;
-    --xb-line: #34312e;  --xb-line-strong: #6e6862;
-    --xb-accent-text: #9fb4dd;
-    --xb-action: #e8e8e1;  --xb-on-action: #141312;
-    --xb-good: #7fc4a3;  --xb-good-soft: #1b2f26;
-    --xb-warn: #e6b35c;  --xb-warn-soft: #33260f;
-    --xb-crit: #f28b82;  --xb-crit-soft: #3d1d1b;
-    --xb-focus: #9fb4dd;
-    color-scheme: dark;
-  }
-}
-:root[data-theme="dark"] {
-  --xb-page: #141312;  --xb-surface: #1e1c1b;  --xb-surface-dim: #262422;
-  --xb-ink: #e8e8e1;  --xb-charcoal: #e8e8e1;  --xb-muted: #a8a29a;
-  --xb-line: #34312e;  --xb-line-strong: #6e6862;
-  --xb-accent-text: #9fb4dd;
-  --xb-action: #e8e8e1;  --xb-on-action: #141312;
-  --xb-good: #7fc4a3;  --xb-good-soft: #1b2f26;
-  --xb-warn: #e6b35c;  --xb-warn-soft: #33260f;
-  --xb-crit: #f28b82;  --xb-crit-soft: #3d1d1b;
-  --xb-focus: #9fb4dd;
-  color-scheme: dark;
-}
-[hidden] { display: none !important; }
-* { box-sizing: border-box; }
-body { margin: 0; background: var(--xb-page); color: var(--xb-ink); font: 15px/1.55 var(--xb-font-body); }
-.shell, .work { display: flex; flex-direction: column; gap: 20px; min-width: 0; }
-.shell {
-  max-width: 1200px; margin: 0 auto;
-  padding: max(16px, env(safe-area-inset-top, 0px)) max(16px, env(safe-area-inset-right, 0px)) 48px max(16px, env(safe-area-inset-left, 0px));
-}
-a { color: var(--xb-accent-text); }
-h1, h2 { font-family: var(--xb-font-display); font-weight: 400; letter-spacing: 0.02em; margin: 0; text-wrap: balance; }
-h2 { font-size: 20px; line-height: 1.3; }
-p { margin: 0; }
-:focus-visible { outline: 2px solid var(--xb-focus); outline-offset: 2px; }
-
-/* Navy band card, as on the Hub. It stays navy in dark mode. */
-.band {
-  background: var(--xb-navy); color: var(--xb-on-navy); border-radius: var(--xb-radius-card); padding: 20px 24px;
-  display: flex; flex-wrap: wrap; gap: 12px 24px; align-items: flex-end; justify-content: space-between; min-width: 0;
-}
-.band .eyebrow { font: 600 12px/1.4 var(--xb-font-body); letter-spacing: 0.12em; text-transform: uppercase; color: var(--xb-on-navy-muted); margin-bottom: 4px; }
-.band h1 { font-size: 32px; line-height: 1.2; color: var(--xb-on-navy); }
-.band-meta { font-size: 13px; color: var(--xb-on-navy-muted); text-align: right; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-.band-meta a { color: var(--xb-on-navy); }
-.band :focus-visible { outline-color: var(--xb-on-navy); }
-
-/* Controls row: text on the left, controls on the right, Reload last. */
-.controls { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; justify-content: space-between; min-width: 0; }
-.controls .lead { color: var(--xb-muted); font-size: 13px; max-width: 72ch; }
-.controls .right { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; justify-content: flex-end; margin-left: auto; }
-
-button { font: inherit; font-weight: 600; cursor: pointer; border-radius: var(--xb-radius-control); min-height: 44px; padding: 10px 18px;
-  background: var(--xb-action); color: var(--xb-on-action); border: 1px solid var(--xb-action); }
-button.quiet { background: var(--xb-surface); color: var(--xb-ink); border-color: var(--xb-line-strong); }
-button.quiet:hover { border-color: var(--xb-accent-text); }
-button.danger { background: var(--xb-surface); color: var(--xb-crit); border-color: var(--xb-crit); }
-button.link { background: none; border: 0; padding: 0; min-height: 0; color: var(--xb-accent-text); font-weight: 400; text-decoration: underline; text-underline-offset: 2px; }
-button.big { min-height: 48px; min-width: 148px; font-size: 16px; }
-button:disabled { opacity: 0.5; cursor: not-allowed; }
-input[type="text"] { font: inherit; min-height: 44px; padding: 8px 12px; border: 1px solid var(--xb-line-strong); border-radius: var(--xb-radius-control);
-  background: var(--xb-surface); color: var(--xb-ink); width: 100%; min-width: 0; }
-label { font-size: 13px; color: var(--xb-muted); display: block; margin-bottom: 4px; }
-
-/* Page messages: the plain sentence first, then what to do next, then a code on a small muted line. */
-.msg { padding: 14px 16px; border-left: 4px solid var(--xb-line-strong); background: var(--xb-surface); border-radius: 0 var(--xb-radius-card) var(--xb-radius-card) 0;
-  display: flex; flex-direction: column; gap: 6px; }
-.msg.crit { border-color: var(--xb-crit); background: var(--xb-crit-soft); }
-.msg.warn { border-color: var(--xb-warn); background: var(--xb-warn-soft); }
-.msg.good { border-color: var(--xb-good); background: var(--xb-good-soft); }
-.msg strong { font-weight: 600; font-size: 16px; }
-.msg .code { font: 12px/1.4 ui-monospace, Consolas, monospace; color: var(--xb-muted); }
-.msg ul { margin: 4px 0 0; padding-left: 20px; display: flex; flex-direction: column; gap: 4px; }
-.msg .next { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; margin-top: 4px; }
-
-/* Count tiles */
-.strip { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; }
-.tile { background: var(--xb-surface); border: 1px solid var(--xb-line); border-radius: var(--xb-radius-card); padding: 14px 16px; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-.tile .n { font: 600 28px/1.2 var(--xb-font-num); font-variant-numeric: tabular-nums; }
-.tile .l { font-size: 13px; color: var(--xb-muted); }
-.tile.lead { border-color: var(--xb-line-strong); }
-
-/* Cards with invoice rows */
-.card { background: var(--xb-surface); border: 1px solid var(--xb-line); border-radius: var(--xb-radius-card); padding: 20px 24px; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
-.card-head { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; justify-content: space-between; }
-.card-head .title { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
-.count { font: 600 13px/1 var(--xb-font-num); font-variant-numeric: tabular-nums; color: var(--xb-muted); }
-.hint { color: var(--xb-muted); font-size: 13px; }
-.list { display: flex; flex-direction: column; margin-top: 6px; }
-.item { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 8px 28px; align-items: center; padding: 16px 0; border-top: 1px solid var(--xb-line); }
-.item:first-child { border-top: 0; }
-.item.two { grid-template-columns: minmax(0, 1fr) auto; }
-.who { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
-.who .sup { font-weight: 600; font-size: 16px; overflow-wrap: anywhere; }
-.who .ref { color: var(--xb-muted); font-size: 13px; overflow-wrap: anywhere; }
-.tags { display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center; font-size: 13px; }
-.note { font-size: 13px; overflow-wrap: anywhere; }
-.amt { text-align: right; white-space: nowrap; }
-.amt .v { font: 600 18px/1.3 var(--xb-font-num); font-variant-numeric: tabular-nums; }
-.amt .k { display: block; font-size: 12px; color: var(--xb-muted); }
-.act { justify-self: end; display: flex; flex-direction: column; align-items: flex-end; gap: 4px; text-align: right; max-width: 260px; }
-.act .sub { color: var(--xb-muted); font-size: 13px; }
-.empty { color: var(--xb-muted); padding: 10px 0 4px; }
-.chip { display: inline-block; padding: 2px 8px; font: 600 12px/1.6 var(--xb-font-body); letter-spacing: 0.04em; text-transform: uppercase; border: 1px solid currentColor; white-space: nowrap; }
-.chip.good { color: var(--xb-good); background: var(--xb-good-soft); }
-.chip.warn { color: var(--xb-warn); background: var(--xb-warn-soft); }
-.chip.crit { color: var(--xb-crit); background: var(--xb-crit-soft); }
-.chip.info { color: var(--xb-accent-text); background: var(--xb-surface-dim); }
-
-.foot { color: var(--xb-muted); font-size: 13px; display: flex; flex-wrap: wrap; gap: 6px 16px; justify-content: space-between; align-items: center; }
-
-/* Dialogs (the viewer has no window.confirm) */
-.overlay { position: fixed; inset: 0; background: rgba(15, 30, 61, 0.55); display: flex; align-items: center; justify-content: center; padding: 16px; z-index: 20; }
-.dialog { background: var(--xb-surface); color: var(--xb-ink); border-radius: var(--xb-radius-card); max-width: 560px; width: 100%; max-height: 85vh; overflow: auto;
-  padding: 24px; display: flex; flex-direction: column; gap: 14px; }
-.dialog ul { margin: 0; padding-left: 20px; display: flex; flex-direction: column; gap: 4px; }
-.dialog .btns { display: flex; flex-wrap: wrap; gap: 12px; justify-content: flex-end; }
-.field-err { color: var(--xb-crit); font-size: 13px; margin-top: 6px; }
-
-@media (max-width: 860px) { .strip { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-@media (max-width: 640px) {
-  .band { padding: 18px; }
-  .band-meta { text-align: left; }
-  .card { padding: 16px; }
-  .controls .right { width: 100%; }
-  .controls .right button { flex: 1 1 auto; }
-  .item { grid-template-columns: minmax(0, 1fr) auto; gap: 10px 16px; }
-  .act { grid-column: 1 / -1; justify-self: stretch; align-items: stretch; text-align: left; max-width: none; }
-  .act button { width: 100%; }
-  .act > .chip { align-self: flex-start; }
-  .card-head > button { width: 100%; }
-  .dialog .btns button { flex: 1 1 auto; }
-}
-@media (prefers-reduced-motion: no-preference) { button { transition: border-color 0.15s, opacity 0.15s; } }
-
-/* v2 (#197): bills, the supplier table and the AutoCount code drop-downs. */
-.tile.crit { border-color: var(--xb-crit); }
-select { font: inherit; min-height: 44px; padding: 8px 10px; border: 1px solid var(--xb-line-strong); border-radius: var(--xb-radius-control);
-  background: var(--xb-surface); color: var(--xb-ink); width: 100%; min-width: 0; max-width: 100%; }
-.codes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px 12px; margin-top: 6px; max-width: 640px; }
-.codes label { margin-bottom: 2px; }
-.flags { display: flex; flex-wrap: wrap; gap: 6px; }
-.sup-row .who .ref { font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
-.sup-row .chip, .flags .chip { white-space: normal; }
-.form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 16px; }
+   The look is the dashboards' shared one (#292): a navy band with tabs, one filter bar, then the tables. Before
+   publishing, fill the EMBED lines with scripts/dashboard_embed.py. */
+.links { display: flex; flex-wrap: wrap; gap: 2px 14px; font-size: .88rem; margin-top: 2px; }
+.code-line { display: block; font-size: .88rem; overflow-wrap: anywhere; }
+td .note { font-size: .9rem; overflow-wrap: anywhere; }
+td.act { white-space: normal; }
+td.act .under { max-width: 230px; }
+.tbar-r button.boxed { border: 1px solid var(--line-strong); padding: 6px 12px; min-height: 36px; background: var(--surface); }
+/* No sideways scrolling here: a list of codes opens over the table, and on a narrow screen each row becomes a card. */
+.cards { overflow: visible; }
+.cards td { vertical-align: top; }
+.cards .pill { white-space: normal; }
+@media (min-width: 861px) { .cards td.who { min-width: 250px; } .cards td[data-l="To check"] { min-width: 170px; } .cards td.act button { white-space: nowrap; } }
+.codes, .form { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px 16px; }
+.codes { margin-bottom: 8px; }
+.form { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .form .wide { grid-column: 1 / -1; }
-.form .help { font-size: 12px; color: var(--xb-muted); margin-top: 4px; }
+.form .fb-host, .codes .fb-host { position: static; }
+.form .fb-f, .codes .fb-f { flex: 1; border-right: 0; } .form .fb-row, .codes .fb-row { flex: 1; } .form .fb-end, .codes .fb-end { display: none !important; }
+.form .fb-b, .codes .fb-b { max-width: none; width: 100%; }
+.form label { font-size: .85rem; color: var(--muted); display: block; margin-bottom: 2px; }
+.form input[type="text"], #pickForm input { width: 100%; min-height: 44px; }
+.help { font-size: .8rem; color: var(--muted); margin-top: 4px; }
+.field-err { color: var(--crit); font-size: .88rem; }
+.overlay { position: fixed; inset: 0; background: rgb(15 30 61 / .55); display: flex; align-items: safe center; justify-content: center; padding: 16px; z-index: 200; overflow: auto; }
+.dialog { background: var(--surface); color: var(--ink); border-radius: var(--radius); max-width: 620px; width: 100%; padding: 24px; display: grid; gap: 14px; }
+.dialog > * { min-width: 0; }
+.dialog ul { margin: 8px 0 0; padding-left: 20px; display: grid; gap: 4px; }
+.dialog .btns { display: flex; flex-wrap: wrap; gap: 12px; justify-content: flex-end; }
+.btns button { min-height: 44px; }
+@media (max-width: 860px) {
+  .cards thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .cards table, .cards tbody, .cards tr, .cards td { display: block; min-width: 0; }
+  .cards tr { border-top: 1px solid var(--line-strong); padding: 12px 0; display: grid; gap: 6px; }
+  .cards tr.has-open { padding-bottom: 0; }
+  .cards tr.open-row { border-top: 0; padding: 8px 0 12px; }
+  .cards td { border: 0; padding: 0; text-align: left; white-space: normal; }
+  .cards tr:not(.open-row) > td[data-l]:not([data-l=""]) { display: grid; grid-template-columns: 7.5rem minmax(0, 1fr); gap: 0 12px; }
+  .cards td[data-l]:not([data-l=""])::before { content: attr(data-l); color: var(--muted); font-size: .85rem; grid-row: 1 / span 9; }
+  .cards td[data-l] > * { grid-column: 2; }
+  .cards td.total { font-weight: 600; text-align: left; }
+  .cards tr.open-row > td > * { position: static; width: auto; }
+  .cards td.act button { width: 100%; min-height: 48px; }
+  .cards td.act .under { max-width: none; margin-top: 4px; }
+}
 @media (max-width: 640px) {
   .codes, .form { grid-template-columns: minmax(0, 1fr); }
+  .dialog { padding: 18px; }
+  .dialog .btns button { flex: 1 1 auto; }
 }
 </style>
+<!-- EMBED dashboards/shared/xb_look.css -->
 
-<div class="shell">
-  <header class="band">
-    <div>
-      <p class="eyebrow">X-BOUNDARIES · ACCOUNTS</p>
-      <h1>AP approvals</h1>
-    </div>
-    <div class="band-meta">
-      <span id="sheetLine">Finding the Sheet…</span>
-      <span id="readAt">Not read yet</span>
-      <a id="sheetLink" href="#" target="_blank" rel="noopener" hidden>Open the Sheet ↗</a>
-    </div>
-  </header>
-
-  <div class="controls">
-    <p class="lead">Approve supplier bills and consignment invoices. Your tick goes into the AP approvals Sheet under your name; the automation posts it into AutoCount within about 15 minutes.</p>
-    <div class="right">
-      <button id="refreshBtn" type="button">Reload</button>
-    </div>
-  </div>
-
+<div class="wrap" id="app">
+  <div id="top"></div>
+  <div id="bar"></div>
+  <p class="facts"><span id="sheetLine">Finding the Sheet…</span><span id="readAt">Not read yet</span><span id="listsAt" hidden></span><a id="sheetLink" href="#" target="_blank" rel="noopener" hidden>Open the Sheet ↗</a></p>
   <div id="pageMsg" hidden></div>
-
-  <div id="work" class="work" hidden>
-    <div id="tablesMsg" hidden></div>
-    <div class="strip" aria-label="Counts by status">
-      <div class="tile lead"><span class="n" id="cWaiting">-</span><span class="l">Waiting for approval</span></div>
-      <div class="tile crit"><span class="n" id="cNoSup">-</span><span class="l">No matching supplier</span></div>
-      <div class="tile"><span class="n" id="cTicked">-</span><span class="l">Approved, not picked up yet</span></div>
-      <div class="tile"><span class="n" id="cPosted">-</span><span class="l">Posted into AutoCount</span></div>
-      <div class="tile"><span class="n" id="cAttention">-</span><span class="l">Held or dry run</span></div>
-    </div>
-
-    <section class="card" id="noSupSection" aria-labelledby="noSupTitle" hidden>
-      <div class="card-head"><div class="title"><h2 id="noSupTitle">No matching supplier</h2><span class="count" id="noSupCount"></span></div></div>
-      <p class="hint">These bills cannot be approved yet. Add a supplier-table row for each (or ask accounts to create the creditor in AutoCount); the bill moves to Waiting at the next sync, within about 15 minutes.</p>
-      <div id="noSupBody" class="list"></div>
-    </section>
-
-    <section class="card" aria-labelledby="waitTitle">
-      <div class="card-head">
-        <div class="title"><h2 id="waitTitle">Waiting for approval</h2><span class="count" id="waitCount"></span></div>
-        <button id="approveAllBtn" class="quiet" type="button" hidden>Approve all waiting</button>
-      </div>
-      <p class="hint">Open the bill before you approve. A bill posts with the creditor, account and tax code shown on it: change them here first if they are wrong. Red chips are what the reader found odd. Consignment invoices were checked as MATCH against our sales report.</p>
-      <div id="waitBody" class="list"></div>
-    </section>
-
-    <section class="card" aria-labelledby="postedTitle">
-      <div class="card-head"><div class="title"><h2 id="postedTitle">Posted into AutoCount</h2><span class="count" id="postedCount"></span></div></div>
-      <p class="hint">Undo cancels the Purchase Invoice in AutoCount. Use it only for an invoice posted by mistake.</p>
-      <div id="postedBody" class="list"></div>
-    </section>
-
-    <section class="card" aria-labelledby="otherTitle">
-      <div class="card-head"><div class="title"><h2 id="otherTitle">Held and other invoices</h2><span class="count" id="otherCount"></span></div></div>
-      <p class="hint">Approved, held, dry run, undo asked and cancelled rows. Each note says what to do next; act on them in the Sheet.</p>
-      <div id="otherBody" class="list"></div>
-    </section>
-
-    <section class="card" aria-labelledby="supTitle">
-      <div class="card-head">
-        <div class="title"><h2 id="supTitle">Supplier table</h2><span class="count" id="supCount"></span></div>
-        <button id="supAddBtn" class="quiet" type="button">Add a supplier row</button>
-      </div>
-      <p class="hint">Which AutoCount creditor, account and tax code each kind of bill posts to. A row with no match value takes every bill of its source; give the registration number or sender address when one source has several suppliers. The creditor must already exist in AutoCount (accounts create it there).</p>
-      <p class="hint" id="listsAt"></p>
-      <div id="supBody" class="list"></div>
-    </section>
-  </div>
-
-  <footer class="foot">
-    <span>Reads the Sheet with your own Google Drive and Google Sheets connections. Nothing is kept in this page.</span>
-    <button id="pickBtn" class="link" type="button">Use a different Sheet</button>
+  <div id="tablesMsg" hidden></div>
+  <main id="work" class="wrap" hidden></main>
+  <footer>
+    <div id="foot"></div>
+    <details><summary>About this page</summary><div>
+      <p>The page reads the AP approvals Sheet with your own Google Drive and Google Sheets connections and keeps no invoice itself.</p>
+      <p>An approval is a tick in that Sheet under your name. The automation reads the ticks about every 15 minutes and posts the invoice into AutoCount as a Purchase Invoice.</p>
+      <p><button id="pickBtn" class="lnk" type="button">Use a different Sheet</button></p>
+    </div></details>
   </footer>
 </div>
 
@@ -274,7 +86,7 @@ select { font: inherit; min-height: 44px; padding: 8px 10px; border: 1px solid v
     <h2 id="dlgTitle">Confirm</h2>
     <div id="dlgBody"></div>
     <div class="btns">
-      <button id="dlgCancel" class="quiet" type="button">Cancel</button>
+      <button id="dlgCancel" type="button">Cancel</button>
       <button id="dlgOk" type="button">Confirm</button>
     </div>
   </div>
@@ -283,20 +95,21 @@ select { font: inherit; min-height: 44px; padding: 8px 10px; border: 1px solid v
 <div id="supOverlay" class="overlay" hidden>
   <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="supFormTitle">
     <h2 id="supFormTitle">Supplier-table row</h2>
-    <p id="supFormIntro" class="hint"></p>
+    <p id="supFormIntro" class="muted"></p>
     <form id="supForm" class="form">
-      <div><label for="supSource">Source</label><select id="supSource"></select></div>
-      <div><label for="supMatch">Match value</label><input id="supMatch" type="text" autocomplete="off" spellcheck="false">
-        <p class="help">Registration number or sender address on the bill. Empty: every bill of this source (not allowed for the AP inbox).</p></div>
+      <input type="hidden" id="supSource"><input type="hidden" id="supCreditor"><input type="hidden" id="supAccount"><input type="hidden" id="supTax"><input type="hidden" id="supNontax">
       <div class="wide"><label for="supLabel">Supplier name shown in the Sheet</label><input id="supLabel" type="text" autocomplete="off"></div>
-      <div><label for="supCreditor">AutoCount creditor</label><select id="supCreditor"></select></div>
-      <div><label for="supAccount">Expense account</label><select id="supAccount"></select></div>
-      <div><label for="supTax">Tax code (lines with GST)</label><select id="supTax"></select></div>
-      <div><label for="supNontax">Tax code (lines without GST)</label><select id="supNontax"></select></div>
+      <div id="supSourceBar"></div>
+      <div><label for="supMatch">Match value</label><input id="supMatch" type="text" autocomplete="off" spellcheck="false">
+        <p class="help">Registration number or sender address on the bill. Empty: every bill of this kind (not allowed for the AP inbox).</p></div>
+      <div id="supCreditorBar"></div>
+      <div id="supAccountBar"></div>
+      <div id="supTaxBar"></div>
+      <div id="supNontaxBar"></div>
       <p id="supErr" class="field-err wide" role="alert" hidden></p>
       <div class="btns wide">
-        <button id="supCancel" class="quiet" type="button">Cancel</button>
-        <button id="supSave" type="submit">Save to the supplier table</button>
+        <button id="supCancel" type="button">Cancel</button>
+        <button id="supSave" class="primary" type="submit">Save to the supplier table</button>
       </div>
     </form>
   </div>
@@ -306,19 +119,22 @@ select { font: inherit; min-height: 44px; padding: 8px 10px; border: 1px solid v
   <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="pickTitle">
     <h2 id="pickTitle">Use a different Sheet</h2>
     <p>Only for when the page cannot find the AP approvals Sheet by itself, or finds more than one. Paste the link from the Sheet's address bar. The page reads its Approvals tab and checks the columns before it shows anything. The choice is kept in this browser only.</p>
-    <form id="pickForm">
+    <form id="pickForm" class="stack">
       <label for="pickInput">Sheet link</label>
       <input id="pickInput" type="text" autocomplete="off" spellcheck="false" placeholder="https://docs.google.com/spreadsheets/d/...">
       <p id="pickErr" class="field-err" role="alert" hidden></p>
-      <div class="btns" style="margin-top:16px">
-        <button id="pickAuto" class="quiet" type="button" hidden>Find it automatically again</button>
-        <button id="pickCancel" class="quiet" type="button">Cancel</button>
-        <button type="submit">Use this Sheet</button>
+      <div class="btns">
+        <button id="pickAuto" type="button" hidden>Find it automatically again</button>
+        <button id="pickCancel" type="button">Cancel</button>
+        <button type="submit" class="primary">Use this Sheet</button>
       </div>
     </form>
   </div>
 </div>
 
+<!-- EMBED dashboards/shared/xb_dash_top.js -->
+<!-- EMBED dashboards/shared/xb_filterbar.js -->
+<!-- EMBED dashboards/shared/xb_columns.js -->
 <script>
 (() => {
   'use strict';
@@ -438,12 +254,12 @@ select { font: inherit; min-height: 44px; padding: 8px 10px; border: 1px solid v
   // ---------- messages ----------
   // parts: { title, detail, code, list: [nodes or strings], next: [nodes] }
   function msgBox(kind, parts) {
-    return el('div', { class: 'msg ' + (kind || ''), role: kind === 'crit' ? 'alert' : 'status' }, [
+    return el('div', { class: 'notice ' + (kind || ''), role: kind === 'crit' ? 'alert' : 'status' }, [
       el('strong', { text: parts.title }),
       parts.detail ? el('span', { text: parts.detail }) : null,
       parts.list && parts.list.length ? el('ul', null, parts.list.map((x) => el('li', null, [x]))) : null,
       parts.next && parts.next.length ? el('div', { class: 'next' }, parts.next) : null,
-      parts.code ? el('span', { class: 'code', text: parts.code }) : null,
+      parts.code ? el('span', { class: 'ref', text: parts.code }) : null,
     ]);
   }
   function showMsg(kind, parts) {
@@ -453,7 +269,7 @@ select { font: inherit; min-height: 44px; padding: 8px 10px; border: 1px solid v
   }
   function clearMsg() { $('pageMsg').hidden = true; $('pageMsg').replaceChildren(); }
   function pickLink(text) {
-    const b = el('button', { type: 'button', class: 'link', text: text || 'Use a different Sheet' });
+    const b = el('button', { type: 'button', class: 'lnk', text: text || 'Use a different Sheet' });
     b.addEventListener('click', openPick);
     return b;
   }
@@ -638,33 +454,38 @@ select { font: inherit; min-height: 44px; padding: 8px 10px; border: 1px solid v
     if (!item.active) return CODE_NAMES[name] + ' ' + value + ' is not active in AutoCount';
     return '';
   }
+  // The sync refused this row's last tick and takes no new one until it has seen Approve cleared and changed the note.
+  // A "Not sent" note without these words (a stored file it could not read once) leaves the tick standing.
+  const NOTE_NOT_SENT = 'Not sent for posting: ', TICK_USED = 'This tick is not used again';
+  const TICK_USED_UP = 'The last tick was not sent. Approve opens after the next sync, within about 15 minutes.';
+  function tickUsedUp(r) {
+    const note = String(r.note || '');
+    return r.status === 'WAITING' && note.startsWith(NOTE_NOT_SENT) && note.includes(TICK_USED);
+  }
+  // Without the supplier table or the AutoCount lists no bill can be approved or have its codes changed (Sync refuses
+  // such a tick, and the tick is then used up). Consignment invoices need neither.
+  function billLocked(r) { return r.bill && !(state.sup && state.lists); }
+  function missingTables(t) { return [t.sup ? '' : 'the supplier table', t.lists ? '' : 'the AutoCount lists'].filter(Boolean).join(' and '); }
   function billProblems(r) { return r.bill ? CODES.map((n) => codeProblem(n, r[n])).filter(Boolean) : []; }
 
   // ---------- rendering ----------
   const STATUS = {
     WAITING: ['Waiting', 'info'], APPROVED: ['Approved', 'info'], UNDO_REQUESTED: ['Undo asked', 'warn'],
-    DRY_RUN: ['Dry run', 'warn'], HELD: ['Held', 'crit'], POSTED: ['Posted', 'good'], CANCELLED: ['Cancelled', 'info'],
+    DRY_RUN: ['Dry run', 'warn'], HELD: ['Held', 'crit'], POSTED: ['Posted', 'ok'], CANCELLED: ['Cancelled', 'info'],
     NO_SUPPLIER: ['No matching supplier', 'crit'],
   };
-  function chip(text, kind) { return el('span', { class: 'chip ' + kind, text }); }
-  function statusChip(r) { const s = STATUS[r.status]; return s ? chip(s[0], s[1]) : chip(r.status || 'No status', 'crit'); }
-  function who(r, extra) {
-    const ref = ['Invoice ' + (r.invoice_no || '-'), 'dated ' + (day(r.invoice_date) || '-')];
-    if (r.due_date) ref.push('due ' + day(r.due_date));
-    return el('div', { class: 'who' }, [
-      el('div', { class: 'sup', text: r.supplier || 'Unknown supplier' }),
-      el('div', { class: 'ref', text: ref.join(' · ') }),
-      el('div', { class: 'tags' }, (extra || []).concat([safeLink(r.pdf_link, r.bill ? 'Bill PDF' : 'Invoice PDF'), safeLink(r.check_note_link, 'Check note')])),
-      r.flags && r.flags.length ? el('div', { class: 'flags' }, r.flags.map((f) => chip(FLAG_WORDS[f] || f, 'crit'))) : null,
-    ]);
-  }
-  function amount(r) { return el('div', { class: 'amt' }, [el('span', { class: 'v', text: money(r.total).text || '-' }), el('span', { class: 'k', text: 'Total' })]); }
-  function checkChip(r) {
-    if (r.bill) return chip(SOURCE_NAMES[r.source] + ' bill', 'info');
-    const c = String(r.check_result || '').trim().toUpperCase();
-    return c === 'MATCH' ? chip('Checked: match', 'good') : chip('Check: ' + (c || 'none'), 'crit');
-  }
-  function item(children, cls) { return el('div', { class: 'item' + (cls ? ' ' + cls : '') }, children); }
+  const VIEWS = { approve: 'To approve', posted: 'Posted', other: 'Held and other', suppliers: 'Supplier table' };
+  const NO_FILTER = { due: '', source: '', supplier: '', check: '', status: '', supRow: '', fix: '' };
+  const ui = { view: 'approve', open: {}, filter: Object.assign({}, NO_FILTER), drawn: { ids: [], hidden: 0 } };
+  let top = null, foot = null, bar = null, cols = null;
+
+  function plural(n, one, many) { return n + ' ' + (n === 1 ? one : many || one + 's'); }
+  function pill(text, kind) { return el('span', { class: 'pill ' + kind, text }); }
+  // A document number, a code or a note as the Sheet writes it: kept out of the plain-date wording of xb_columns.js.
+  function raw(text, cls) { return el('span', { class: cls || '', 'data-raw': '', text }); }
+  function under(children, cls) { return el('span', { class: 'under' + (cls ? ' ' + cls : '') }, children); }
+  function td(label, children, cls) { return el('td', { 'data-l': label, class: cls || '' }, children); }
+  function statusPill(r) { const s = STATUS[r.status]; return s ? pill(s[0], s[1]) : pill(r.status || 'No status', 'crit'); }
   function usable(r) { return r.valid && !r.duplicate; }
   function groups() {
     const rows = state.rows;
@@ -673,132 +494,283 @@ select { font: inherit; min-height: 44px; padding: 8px 10px; border: 1px solid v
     const tickedRows = rows.filter((r) => usable(r) && r.status === 'WAITING' && (r.approve || r.undo));
     const posted = rows.filter((r) => usable(r) && r.status === 'POSTED');
     const other = rows.filter((r) => !noSup.includes(r) && !waiting.includes(r) && !tickedRows.includes(r) && !posted.includes(r));
-    // Approve all takes only rows that can be approved as they stand (bills with good codes).
-    const approvable = waiting.filter((r) => !billProblems(r).length && (!r.bill || state.lists));
+    // Approve all takes only rows that can be approved as they stand (bills with good codes, and both tables read).
+    const approvable = waiting.filter((r) => !tickUsedUp(r) && !billLocked(r) && !billProblems(r).length);
     return { noSup, waiting, tickedRows, posted, other, approvable };
   }
+
+  // ---------- filters: every choice comes from the rows that were read, so no list offers less than the Sheet has ----------
+  function sourceOf(r) { return r.bill ? r.source : 'consignment'; }
+  function checkMatch(r) { return String(r.check_result || '').trim().toUpperCase() === 'MATCH'; }
+  function thingsToCheck(r) {
+    const out = r.flags.slice();
+    if (billProblems(r).length) out.push('codes');
+    if (!r.bill && !checkMatch(r)) out.push('not_match');
+    if (tickUsedUp(r)) out.push('not_sent');
+    return out;
+  }
+  const CHECK_WORDS = Object.assign({ codes: 'A code to fix', not_match: 'Sales report check is not a match', not_sent: 'Last tick was not sent' }, FLAG_WORDS);
+  function today() { return new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10); }
+  function dueBand(r) {
+    const d = /^\d{4}-\d{2}-\d{2}/.exec(String(r.due_date || ''));
+    if (!d) return 'none';
+    const n = Math.round((Date.parse(d[0]) - Date.parse(today())) / 864e5);
+    return n < 0 ? 'late' : n <= 7 ? 'week' : 'later';
+  }
+  function shown(r) {
+    const f = ui.filter, t = thingsToCheck(r);
+    return (!f.due || dueBand(r) === f.due) && (!f.source || sourceOf(r) === f.source) && (!f.supplier || (r.supplier || 'Unknown supplier') === f.supplier)
+      && (!f.check || (f.check === 'any' ? t.length > 0 : f.check === 'none' ? !t.length : t.includes(f.check)))
+      && (ui.view !== 'other' || !f.status || (usable(r) ? r.status : 'BAD_ID') === f.status);
+  }
+  function supShown(s) {
+    const f = ui.filter;
+    return (!f.source || s.source === f.source) && (!f.supRow || (s.supplier_label || 'No name') === f.supRow) && (!f.fix || (f.fix === 'fix') === Boolean(supProblem(s)));
+  }
+  function supProblem(s) { return s.problem ? 'Fix: ' + s.problem : s.handling === 'post' ? codeProblem('creditor_code', s.creditor_code) : ''; }
+  function choices(values, words, all) {
+    const n = {};
+    values.forEach((v) => { n[v] = (n[v] || 0) + 1; });
+    const list = Object.keys(n).map((v) => ({ value: v, label: (words && words[v]) || v || 'Not given', note: String(n[v]) }));
+    return [{ value: '', label: all }].concat(list.sort((a, b) => a.label.localeCompare(b.label)));
+  }
+  function filterList() {
+    const f = ui.filter, rows = state.rows, set = (k) => (v) => { f[k] = v; render(); };
+    const sup = state.sup ? state.sup.rows : [];
+    if (ui.view === 'suppliers') {
+      return [
+        { id: 'source', label: 'Kind of bill', options: choices(sup.map((s) => s.source), SOURCE_NAMES, 'All kinds'), value: f.source, def: '', onChange: set('source') },
+        { id: 'supRow', label: 'Supplier', options: choices(sup.map((s) => s.supplier_label || 'No name'), null, 'All suppliers'), value: f.supRow, def: '', onChange: set('supRow') },
+        { id: 'fix', label: 'To fix', options: [{ value: '', label: 'All rows' }, { value: 'fix', label: 'Something to fix' }, { value: 'fine', label: 'Nothing to fix' }], value: f.fix, onChange: set('fix') },
+      ];
+    }
+    const checks = Object.assign.apply(null, [{}].concat(rows.map((r) => Object.fromEntries(thingsToCheck(r).map((c) => [c, 1])))));
+    const list = [
+      { id: 'due', label: 'Due', options: [{ value: '', label: 'Any date' }, { value: 'late', label: 'Past due' }, { value: 'week', label: 'Next 7 days' }, { value: 'later', label: 'Later' }, { value: 'none', label: 'No due date' }], value: f.due, onChange: set('due') },
+      { id: 'source', label: 'Kind of bill', options: choices(rows.map(sourceOf), SOURCE_NAMES, 'All kinds'), value: f.source, def: '', onChange: set('source') },
+      { id: 'supplier', label: 'Supplier', options: choices(rows.map((r) => r.supplier || 'Unknown supplier'), null, 'All suppliers'), value: f.supplier, def: '', onChange: set('supplier') },
+      { id: 'check', label: 'To check', options: [{ value: '', label: 'All invoices' }, { value: 'any', label: 'Something to check' }, { value: 'none', label: 'Nothing to check' }]
+        .concat(Object.keys(checks).map((c) => ({ value: c, label: CHECK_WORDS[c] || c })).sort((a, b) => a.label.localeCompare(b.label))), value: f.check, def: '', onChange: set('check') },
+    ];
+    if (ui.view === 'other') {
+      const words = Object.assign({ BAD_ID: 'Row to repair', '': 'No status' }, Object.fromEntries(Object.keys(STATUS).map((k) => [k, STATUS[k][0]])));
+      list.push({ id: 'status', label: 'Status', options: choices(groups().other.map((r) => (usable(r) ? r.status : 'BAD_ID')), words, 'All'), value: f.status, def: '', onChange: set('status') });
+    }
+    return list;
+  }
+  function renderBar() {
+    const ready = state.rows.length || state.sup;
+    bar = XBFilterBar.mount($('bar'), {
+      label: 'Filters', filters: ready && !state.stopped ? filterList() : [],
+      actions: [{ id: 'reload', label: 'Reload', title: 'Read the Sheet again', onClick: () => { if (!state.busy) load(false); } }],
+      onClearAll: () => { ui.filter = Object.assign({}, NO_FILTER); render(); },
+    });
+    bar.setDisabled('reload', state.busy);
+  }
+
+  // ---------- table parts ----------
+  function table(id, key, heads, rows) {
+    return el('div', { class: 'scroll cards' }, [el('table', { id, 'data-tkey': key }, [
+      el('thead', null, [el('tr', null, heads.map(([t, c]) => el('th', { class: c || '', text: t })))]), el('tbody', null, rows)])]);
+  }
+  function panel(id, title, say, right, body) {
+    return el('section', { class: 'panel', id, 'aria-labelledby': id + 'Title' }, [
+      el('div', { class: 'tbar' }, [el('div', null, [el('h2', { id: id + 'Title', text: title }), el('p', { class: 'say', text: say })]),
+        right && right.length ? el('div', { class: 'tbar-r' }, right) : null])].concat(body));
+  }
+  function how(lines) { return el('details', { class: 'how-t how-box' }, [el('summary', { text: 'How this is worked out' })].concat(lines.map((t) => el('p', { class: 'muted', text: t })))); }
+  function empty(text) { return el('p', { class: 'empty', text }); }
+  function countWords(n, all, one, many) { return n === all ? plural(all, one, many) + '.' : n + ' of ' + plural(all, one, many) + ' shown.'; }
+  function who(r) {
+    const links = [safeLink(r.pdf_link, r.bill ? 'Bill PDF' : 'Invoice PDF'), safeLink(r.check_note_link, 'Check note')].filter(Boolean);
+    return td('', [el('strong', { class: 'nm-t', text: r.supplier || 'Unknown supplier' }),
+      under(['Invoice ', raw(r.invoice_no || '-'), ' \u00b7 dated ' + (day(r.invoice_date) || '-')]),
+      under([r.bill ? SOURCE_NAMES[r.source] : 'Consignment']),
+      links.length ? el('span', { class: 'links' }, links) : null], 'who');
+  }
+  function amountCell(r) { return td('Total (S$)', [(money(r.total).text || '-').replace(/^S\$/, '')], 'n total'); }
+  function dueCell(r) {
+    const late = ['WAITING', 'NO_SUPPLIER'].includes(r.status) && dueBand(r) === 'late';
+    return td('Due', [day(r.due_date) || '\u2014', late ? under(['Past due'], 'c') : null], 'nowrap');
+  }
+  function flagPills(r) { return r.flags.map((f) => pill(FLAG_WORDS[f] || f, 'crit')); }
+  // why: a note that says what went wrong, shown under the marks.
+  function checkCell(r, why) {
+    const list = (r.bill ? [] : [checkMatch(r) ? pill('Matches our sales report', 'ok') : pill('Check: ' + (String(r.check_result || '').trim().toUpperCase() || 'none'), 'crit')])
+      .concat(flagPills(r));
+    return td('To check', [list.length ? el('div', { class: 'pills' }, list) : why ? null : el('span', { class: 'muted', text: 'Nothing found' }), why ? under([raw(why)], 'c') : null]);
+  }
+  function codeLine(name, value) {
+    const l = state.lists, item = l && (name === 'creditor_code' ? l.creditor[value] : name === 'account_code' ? l.account[value] : l.tax[value]);
+    return el('span', { class: 'code-line' }, [CODE_NAMES[name] + ' ', value ? raw(value) : 'empty', item && item.name ? ' \u00b7 ' + item.name : '']);
+  }
+  function btn(text, attrs, cls) { return el('button', Object.assign({ type: 'button', text, class: cls || '' }, attrs)); }
+
+  // ---------- code pickers: the shared filter list, one per code, with every active code of the AutoCount lists ----------
   function optionsFor(name) {
     const l = state.lists;
     const items = name === 'creditor_code' ? l.creditors : name === 'account_code' ? l.accounts : l.taxes;
-    return items.filter((x) => x.active).map((x) => [x.code, x.code + (x.name ? ' · ' + x.name : '')]);
+    return items.filter((x) => x.active).map((x) => ({ value: x.code, label: x.code + (x.name ? ' \u00b7 ' + x.name : '') }));
   }
-  function select(id, name, value, attrs, blank) {
+  function codePicker(host, label, name, value, blank, onChange) {
     const opts = optionsFor(name);
-    if (value !== '' && !opts.some((o) => o[0] === value)) opts.unshift([value, value + ' (not usable)']);
-    if (value === '' || blank) opts.unshift(['', blank || '(choose)']);
-    const s = el('select', Object.assign({ id }, attrs || {}), opts.map(([v, t]) => {
-      const o = el('option', { value: v, text: t });
-      if (v === value) o.selected = true;
-      return o;
-    }));
-    s.value = value;
-    return s;
+    if (value !== '' && !opts.some((o) => o.value === value)) opts.unshift({ value, label: value + ' (not usable)' });
+    if (value === '' || blank) opts.unshift({ value: '', label: blank || '(choose)' });
+    picker(host, label, name, opts, value, onChange);
   }
-  function codeBlock(r) {
-    if (!state.lists) return el('p', { class: 'note', text: 'Codes: ' + CODES.map((n) => r[n] || '-').join(' · ') });
-    return el('div', { class: 'codes' }, CODES.map((n) => {
-      const id = 'code-' + n + '-' + r.row_number;
-      return el('div', null, [el('label', { for: id, text: CODE_NAMES[n] }),
-        select(id, n, r[n], { 'data-code': n, 'data-row': r.row_id })]);
-    }));
+  function picker(host, label, id, options, value, onChange) {
+    XBFilterBar.mount(host, { label, filters: [{ id, label, options, value, def: value, onChange }] });
   }
-  function render() {
-    const { noSup, waiting, tickedRows, posted, other, approvable } = groups();
-    $('cWaiting').textContent = String(waiting.length);
-    $('cNoSup').textContent = String(noSup.length);
-    $('cTicked').textContent = String(tickedRows.filter((r) => r.approve && !r.undo).length);
-    $('cPosted').textContent = String(posted.length);
-    $('cAttention').textContent = String(state.rows.filter((r) => r.status === 'HELD' || r.status === 'DRY_RUN').length);
+  function codeRow(r, span) {
+    const hosts = CODES.map((n) => { const h = el('div', { class: 'pick', 'data-pick': n }); codePicker(h, CODE_NAMES[n], n, r[n], '', (v) => { if (!state.busy && v !== r[n]) setCode(r.row_id, n, v, r[n]); }); return h; });
+    return el('tr', { class: 'open-row' }, [el('td', { colspan: String(span) }, [
+      el('div', { class: 'codes' }, hosts),
+      el('p', { class: 'small muted', text: 'A change is written to the Sheet at once and applies to this bill only.' })])]);
+  }
 
+  function render() {
+    const g = groups(), main = $('work'), y = window.scrollY, was = document.activeElement, key = was && was.getAttribute ? was.getAttribute('data-fk') : null;
+    if (top) top.band.setCurrent(ui.view);
+    renderBar();
     const tm = $('tablesMsg');
     if (state.tablesErr) {
       tm.replaceChildren(msgBox('warn', { title: 'The supplier table or the AutoCount lists could not be read.',
         detail: state.tablesErr + ' Consignment invoices can still be approved; bills cannot be changed or approved here until this is fixed.' }));
       tm.hidden = false;
     } else { tm.hidden = true; tm.replaceChildren(); }
+    $('listsAt').hidden = !state.lists;
+    if (state.lists) $('listsAt').textContent = 'AutoCount lists as at ' + (state.lists.as_at ? stamp(state.lists.as_at) : 'unknown');
+    main.replaceChildren(...[summary(g)].concat(ui.view === 'posted' ? postedPanel(g) : ui.view === 'other' ? otherPanel(g) : ui.view === 'suppliers' ? supplierPanel() : [noSupPanel(g), waitPanel(g)]).filter(Boolean));
+    cols.dress(main);
+    main.querySelectorAll('[data-approve],[data-undo],[data-addsup],[data-editsup],[data-codes],#approveAllBtn,#supAddBtn')
+      .forEach((b) => { b.disabled = state.busy || b.getAttribute('data-blocked') === '1'; });
+    if (key) { const b = main.querySelector('[data-fk="' + key + '"]'); if (b) b.focus({ preventScroll: true }); }
+    window.scrollTo(0, y);
+  }
 
-    const noSupItems = noSup.map((r) => {
-      const f = noSupplierFacts(r);
-      const acts = [];
-      if (r.approve || r.undo) acts.push(chip('Box ticked', 'crit'), el('span', { class: 'sub', text: 'A tick here does nothing: clear it in the Sheet.' }));
-      if (state.sup && f.reason !== 'creditor_missing') {
-        acts.push(el('button', { type: 'button', class: 'big', 'data-addsup': r.row_id, text: 'Add to supplier table' }));
-      } else if (state.sup && f.reason === 'creditor_missing') {
+  function summary(g) {
+    const n = g.waiting.length, ticked = g.tickedRows.filter((r) => r.approve && !r.undo && !tickUsedUp(r)).length;
+    const fig = (id, label, v, view, crit) => el('button', { type: 'button', class: 'fig', 'data-view': view }, [el('span', { class: 'l', text: label }), el('span', { class: 'v' + (crit && v ? ' neg' : ''), id, text: String(v) })]);
+    return el('section', { class: 'panel', 'aria-labelledby': 'headLine' }, [
+      el('h1', { id: 'headLine', text: n ? plural(n, 'invoice is', 'invoices are') + ' waiting for approval.' : 'Nothing is waiting for approval.' }),
+      el('p', { class: 'say', text: 'Your tick goes into the AP approvals Sheet under your name; the automation posts it into AutoCount within about 15 minutes.' }),
+      el('div', { class: 'figs' }, [fig('cWaiting', 'Waiting for approval', n, 'approve'), fig('cNoSup', 'No matching supplier', g.noSup.length, 'approve', true),
+        fig('cTicked', 'Approved, not picked up yet', ticked, 'approve'), fig('cPosted', 'Posted into AutoCount', g.posted.length, 'posted'),
+        fig('cAttention', 'Held or dry run', state.rows.filter((r) => r.status === 'HELD' || r.status === 'DRY_RUN').length, 'other')]),
+    ]);
+  }
+
+  // The supplier-table form offers codes from the AutoCount lists: without them its buttons are off.
+  function needsLists() { return state.lists ? {} : { 'data-blocked': '1' }; }
+  function noSupPanel(g) {
+    if (!g.noSup.length) return null;
+    const rows = g.noSup.filter(shown).map((r) => {
+      const f = noSupplierFacts(r), acts = [];
+      if (r.approve || r.undo) acts.push(pill('Box ticked', 'crit'), under(['A tick here does nothing: clear it in the Sheet.']));
+      if (state.sup && f.reason !== 'creditor_missing') acts.push(btn('Add to supplier table', Object.assign({ 'data-addsup': r.row_id }, needsLists()), 'primary'));
+      else if (state.sup && f.reason === 'creditor_missing') {
         const hits = supplierHits(state.sup, r.source, [f.reg, f.sender]);
-        if (hits.length === 1) acts.push(el('button', { type: 'button', class: 'quiet big', 'data-editsup': String(hits[0].row_number), text: 'Change the creditor' }));
-        acts.push(el('span', { class: 'sub', text: 'Or ask accounts to create creditor ' + (f.creditor || '?') + ' in AutoCount.' }));
+        if (hits.length === 1) acts.push(btn('Change the creditor', Object.assign({ 'data-editsup': String(hits[0].row_number) }, needsLists())));
+        acts.push(under(['Or ask accounts to create creditor ' + (f.creditor || '?') + ' in AutoCount.']));
       }
-      return item([el('div', { class: 'who' }, [who(r, [checkChip(r), chip('No matching supplier', 'crit')]),
-        el('p', { class: 'note', text: r.note || '' })]), amount(r), el('div', { class: 'act' }, acts)]);
+      return el('tr', { 'data-row': r.row_id }, [who(r), dueCell(r), td('What is missing', [raw(r.note || '\u2014', 'note')], 'wide'), checkCell(r), amountCell(r), td('', acts, 'act')]);
     });
-    $('noSupBody').replaceChildren(...noSupItems);
-    $('noSupSection').hidden = !noSupItems.length;
-    $('noSupCount').textContent = noSupItems.length ? String(noSupItems.length) : '';
+    return panel('noSup', 'No matching supplier', 'These bills cannot be approved yet. Add a supplier-table row for each. ' + countWords(rows.length, g.noSup.length, 'bill'), null, [
+      rows.length ? table('noSupTable', 'nosup', [['Supplier and invoice'], ['Due'], ['What is missing'], ['To check'], ['Total (S$)', 'n'], ['Next step']], rows) : empty('No bill here matches the filters.'),
+      how(['A bill lands here when no supplier-table row matches it, or when the row names a creditor that AutoCount does not have. Add the row, or ask accounts to create the creditor in AutoCount.',
+        'The bill moves to Waiting for approval at the next sync, within about 15 minutes.'])]);
+  }
 
-    const waitItems = waiting.map((r) => {
-      const problems = billProblems(r);
-      const blocked = r.bill && (!state.lists || problems.length);
-      const act = el('div', { class: 'act' }, [
-        el('button', { type: 'button', class: 'big', 'data-approve': r.row_id, 'aria-label': 'Approve ' + labelOf(r), text: 'Approve' }),
-        blocked ? el('span', { class: 'sub', text: problems.length ? 'Fix first: ' + problems.join('; ') + '.' : 'The AutoCount lists could not be read.' }) : null]);
-      if (blocked) act.firstChild.setAttribute('data-blocked', '1');
-      return item([el('div', { class: 'who' }, [who(r, [checkChip(r)]), r.bill ? codeBlock(r) : null]), amount(r), act]);
-    }).concat(tickedRows.map((r) => {
-      const shown = r.approve && r.undo ? [chip('Both boxes ticked', 'crit'), 'Clear Undo in the Sheet.']
-        : r.approve ? [chip('Approved', 'good'), r.note && r.note.startsWith('Not sent for posting') ? r.note : 'Waiting for the next sync, within about 15 minutes.']
-          : [chip('Undo ticked', 'warn'), 'Undo does nothing on a waiting invoice: clear it in the Sheet.'];
-      return item([who(r, [checkChip(r)]), amount(r), el('div', { class: 'act' }, [shown[0], el('span', { class: 'sub', text: shown[1] })])]);
-    }));
-    $('waitBody').replaceChildren(...(waitItems.length ? waitItems : [el('p', { class: 'empty', text: 'Nothing is waiting for approval. New bills appear here after the reader files them; consignment invoices after the check marks them MATCH.' })]));
-    $('waitCount').textContent = waitItems.length ? String(waitItems.length) : '';
-    const all = $('approveAllBtn');
-    all.hidden = approvable.length < 2;
-    all.textContent = 'Approve all ' + approvable.length;
-
-    const postItems = posted.map((r) => {
-      const meta = el('span', { class: 'note', text: 'AutoCount PI ' + (r.ac2_doc_no || '-') + (r.status_at ? ' · posted ' + stamp(r.status_at) : '') });
-      const act = r.undo
-        ? el('div', { class: 'act' }, [chip('Undo asked', 'warn'), el('span', { class: 'sub', text: 'Waiting for the next sync.' })])
-        : el('div', { class: 'act' }, [el('button', { type: 'button', class: 'danger big', 'data-undo': r.row_id, 'aria-label': 'Undo ' + labelOf(r), text: 'Undo' })]);
-      return item([who(r, [chip('Posted', 'good'), meta]), amount(r), act]);
+  function hiddenWords(n) { return 'A filter hides ' + n + ' more ' + (n === 1 ? 'invoice' : 'invoices') + ' ready to approve. Approve all leaves ' + (n === 1 ? 'it' : 'them') + ' out.'; }
+  function waitPanel(g) {
+    const all = g.waiting.length + g.tickedRows.length, rows = [];
+    const span = 6, list = g.waiting.filter(shown), late = g.tickedRows.filter(shown);
+    list.forEach((r) => {
+      const problems = billProblems(r), used = tickUsedUp(r), locked = billLocked(r), blocked = used || locked || problems.length;
+      const why = [used ? TICK_USED_UP : '', problems.length ? 'Fix first: ' + problems.join('; ') + '.' : '',
+        locked ? 'Bills are on hold: ' + missingTables(state) + ' could not be read.' : ''].filter(Boolean).join(' ');
+      const open = r.bill && !locked && (r.row_id in ui.open ? ui.open[r.row_id] : problems.length > 0);
+      const approve = btn('Approve', { 'data-approve': r.row_id, 'aria-label': 'Approve ' + labelOf(r) }, 'primary');
+      if (blocked) approve.setAttribute('data-blocked', '1');
+      rows.push(el('tr', { 'data-row': r.row_id, class: open ? 'has-open' : '' }, [who(r), dueCell(r),
+        td('Posts to', r.bill ? CODES.map((n) => codeLine(n, r[n])).concat(!locked ? btn(open ? 'Close codes' : 'Change codes', { 'data-codes': r.row_id, 'data-fk': 'codes-' + r.row_id, 'aria-expanded': String(Boolean(open)) }, 'lnk') : null)
+          : [el('span', { class: 'muted', text: 'No codes to set here' })], 'wide'),
+        checkCell(r), amountCell(r), td('', [approve, blocked ? under([why], 'c') : null], 'act')]));
+      if (open) rows.push(codeRow(r, span));
     });
-    $('postedBody').replaceChildren(...(postItems.length ? postItems : [el('p', { class: 'empty', text: 'No posted invoice in the Sheet.' })]));
-    $('postedCount').textContent = posted.length ? String(posted.length) : '';
-
-    const otherItems = other.map((r) => {
+    late.forEach((r) => {
+      const s = r.approve && r.undo ? [pill('Both boxes ticked', 'crit'), 'Clear Undo in the Sheet.']
+        : r.approve && tickUsedUp(r) ? [pill('Not sent', 'crit'), raw(r.note)]
+          : r.approve ? [pill('Approved', 'ok'), r.note && r.note.startsWith(NOTE_NOT_SENT) ? raw(r.note) : 'Waiting for the next sync, within about 15 minutes.']
+            : [pill('Undo ticked', 'warn'), 'Undo does nothing on a waiting invoice: clear it in the Sheet.'];
+      rows.push(el('tr', { 'data-row': r.row_id }, [who(r), dueCell(r), td('Posts to', r.bill ? CODES.map((n) => codeLine(n, r[n])) : [el('span', { class: 'muted', text: 'No codes to set here' })], 'wide'), checkCell(r), amountCell(r), td('', [s[0], under([s[1]])], 'act')]));
+    });
+    const ok = g.approvable.filter(shown), hidden = g.approvable.length - ok.length;
+    ui.drawn = { ids: ok.map((r) => r.row_id), hidden };
+    return panel('wait', 'Waiting for approval', 'Open the bill before you approve. ' + countWords(list.length + late.length, all, 'invoice'),
+      ok.length > 1 ? [btn('Approve all ' + ok.length + (hidden ? ' on screen' : ''), { id: 'approveAllBtn' }, 'boxed')] : null, [
+        hidden && ok.length > 1 ? el('p', { class: 'small', id: 'hiddenNote', text: hiddenWords(hidden) }) : null,
+        rows.length ? table('waitTable', 'wait', [['Supplier and invoice'], ['Due'], ['Posts to'], ['To check'], ['Total (S$)', 'n'], ['Approve']], rows)
+          : all ? empty('No waiting invoice matches the filters.') : empty('Nothing is waiting for approval. New bills appear here after the reader files them; consignment invoices after the check marks them MATCH.'),
+        how(['A bill posts with the creditor, account and tax code shown on it. Change them here first if they are wrong.',
+          'A red mark under To check is something the reader found odd on the bill. Consignment invoices were compared with our own sales report.',
+          'Approve all takes only the invoices on screen that can be approved as they stand. It lists them before anything is ticked.'])]);
+  }
+  // The sync writes "Undo refused (why): what to do" as the row's note, and takes the note away once Undo is cleared.
+  function undoRefused(r) { return String(r.note || '').startsWith('Undo refused'); }
+  function undoCell(r) {
+    const refused = undoRefused(r);
+    if (r.undo) return td('', refused ? [pill('Undo refused', 'crit'), under(['Clear Undo in the Sheet.'])] : [pill('Undo asked', 'warn'), under(['Waiting for the next sync.'])], 'act');
+    return td('', [btn('Undo', { 'data-undo': r.row_id, 'aria-label': 'Undo ' + labelOf(r) }, 'danger'),
+      refused ? under(['Undo is cleared. Wait for the next sync, within about 15 minutes, before you ask again.']) : null], 'act');
+  }
+  function postedPanel(g) {
+    const rows = g.posted.filter(shown).map((r) => el('tr', { 'data-row': r.row_id }, [who(r), dueCell(r), td('AutoCount invoice', [raw(r.ac2_doc_no || '-')]), td('Posted on', [r.status_at ? stamp(r.status_at) : '\u2014']),
+      checkCell(r, undoRefused(r) ? r.note : ''), amountCell(r), undoCell(r)]));
+    return [panel('posted', 'Posted into AutoCount', 'Undo cancels the Purchase Invoice. Use it only for an invoice posted by mistake. ' + countWords(rows.length, g.posted.length, 'invoice'), null, [
+      rows.length ? table('postedTable', 'posted', [['Supplier and invoice'], ['Due'], ['AutoCount invoice'], ['Posted on'], ['To check'], ['Total (S$)', 'n'], ['Undo']], rows)
+        : g.posted.length ? empty('No posted invoice matches the filters.') : empty('No posted invoice in the Sheet.')])];
+  }
+  function otherPanel(g) {
+    const rows = g.other.filter(shown).map((r) => {
       const note = !r.valid ? 'This row id was edited by hand: restore it from the Sheet\'s version history.'
         : r.duplicate ? 'This row id appears twice: delete the extra row in the Sheet.' : (r.note || '');
-      const when = r.status_at ? el('span', { class: 'note', text: 'Since ' + stamp(r.status_at) }) : null;
-      return item([el('div', { class: 'who' }, [who(r, [statusChip(r), when]), note ? el('p', { class: 'note', text: note }) : null]), amount(r)], 'two');
+      return el('tr', { 'data-row': r.row_id }, [who(r), dueCell(r), td('Status', [el('div', { class: 'pills' }, [statusPill(r)].concat(flagPills(r)))]), td('Since', [r.status_at ? stamp(r.status_at) : '\u2014']), td('What to do', [raw(note || '\u2014', 'note')], 'wide'), amountCell(r)]);
     });
-    $('otherBody').replaceChildren(...(otherItems.length ? otherItems : [el('p', { class: 'empty', text: 'No other invoices.' })]));
-    $('otherCount').textContent = other.length ? String(other.length) : '';
-
-    const supRows = state.sup ? state.sup.rows : [];
-    const supItems = supRows.map((s) => {
-      const codes = 'Creditor ' + (s.creditor_code || '-') + ' · account ' + (s.account_code || '-') + ' · tax ' + (s.tax_code || '-')
-        + (s.nontax_code ? ' · no GST ' + s.nontax_code : '');
-      const tags = [chip(SOURCE_NAMES[s.source] || s.source || 'No source', 'info'),
-        el('span', { class: 'note', text: s.match_value ? 'Matches ' + s.match_value : 'Every bill of this source' })];
-      if (s.problem) tags.push(chip('Fix: ' + s.problem, 'crit'));
-      const cp = s.handling === 'post' ? codeProblem('creditor_code', s.creditor_code) : '';
-      if (cp) tags.push(chip(cp, 'warn'));
-      const act = s.handling === 'post'
-        ? el('div', { class: 'act' }, [el('button', { type: 'button', class: 'quiet', 'data-editsup': String(s.row_number), text: 'Edit' })])
-        : el('div', { class: 'act' }, [el('span', { class: 'sub', text: 'Edit in the Sheet' })]);
-      return item([el('div', { class: 'who' }, [el('div', { class: 'sup', text: s.supplier_label || 'No name' }),
-        el('div', { class: 'ref', text: codes }), el('div', { class: 'tags' }, tags)]), act], 'two sup-row');
-    });
-    $('supBody').replaceChildren(...(supItems.length ? supItems
-      : [el('p', { class: 'empty', text: state.sup ? 'The supplier table is empty.' : 'The supplier table could not be read.' })]));
-    $('supCount').textContent = supItems.length ? String(supItems.length) : '';
-    $('supAddBtn').hidden = !state.sup || !state.lists;
-    $('listsAt').textContent = state.lists ? 'AutoCount lists as at ' + (state.lists.as_at ? stamp(state.lists.as_at) : 'unknown') + '.' : '';
-
-    document.querySelectorAll('[data-approve],[data-undo],[data-addsup],[data-editsup],[data-code],#approveAllBtn,#supAddBtn')
-      .forEach((b) => { b.disabled = state.busy || b.getAttribute('data-blocked') === '1'; });
-    $('refreshBtn').disabled = state.busy;
+    return [panel('other', 'Held and other invoices', 'Each note says what to do next; act on it in the Sheet. ' + countWords(rows.length, g.other.length, 'invoice'), null, [
+      rows.length ? table('otherTable', 'other', [['Supplier and invoice'], ['Due'], ['Status'], ['Since'], ['What to do'], ['Total (S$)', 'n']], rows)
+        : g.other.length ? empty('No invoice here matches the filters.') : empty('No other invoices.')])];
   }
+  function supplierPanel() {
+    const all = state.sup ? state.sup.rows : [];
+    const rows = all.filter(supShown).map((s) => {
+      const bad = supProblem(s);
+      return el('tr', { 'data-suprow': String(s.row_number) }, [
+        td('', [el('strong', { class: 'nm-t', text: s.supplier_label || 'No name' }), under([SOURCE_NAMES[s.source] || s.source || 'No source'])], 'who'),
+        td('Matches', s.match_value ? [raw(s.match_value)] : ['Every bill of this kind']),
+        td('Posts to', CODES.map((n) => codeLine(n, s[n])).concat(s.nontax_code ? el('span', { class: 'code-line' }, ['No GST ', raw(s.nontax_code)]) : null), 'wide'),
+        td('State', [bad ? pill(bad, s.problem ? 'crit' : 'warn') : pill('Ready', 'ok')]),
+        td('', [s.handling === 'post' ? btn('Edit', Object.assign({ 'data-editsup': String(s.row_number), 'aria-label': 'Edit ' + (s.supplier_label || 'row ' + s.row_number) }, needsLists())) : under(['Edit in the Sheet'])], 'act')]);
+    });
+    return [panel('sup', 'Supplier table', 'Which AutoCount creditor, account and tax code each kind of bill posts to. ' + countWords(rows.length, all.length, 'row'),
+      state.sup && state.lists ? [btn('Add a supplier row', { id: 'supAddBtn' }, 'boxed')] : null, [
+        rows.length ? table('supTable', 'sup', [['Supplier'], ['Matches'], ['Posts to'], ['State'], ['Edit']], rows)
+          : all.length ? empty('No row matches the filters.') : empty(state.sup ? 'The supplier table is empty.' : 'The supplier table could not be read.'),
+        how(['A row with no match value takes every bill of its kind. Give the registration number or the sender address when one kind has several suppliers.',
+          'The creditor must already exist in AutoCount; accounts create it there.'])])];
+  }
+
+  // What each column means: the hint on the title and the list in "How this is worked out" are the same words.
+  const COLUMN_WORDS = {
+    common: { 'Due': 'The due date on the invoice.', 'Total (S$)': 'The total on the invoice, GST included.', 'To check': 'What the reader found odd on the bill, or how a consignment invoice compares with our sales report.' },
+    tables: {
+      nosup: { cols: { 'What is missing': 'Why no supplier-table row fits, as the automation wrote it in the Sheet.', 'Next step': 'What you can do here.' } },
+      wait: { cols: { 'Posts to': 'The AutoCount creditor, expense account and tax code the bill will post with.', 'Approve': 'Ticks Approve on this row of the Sheet, after a confirmation.' } },
+      posted: { cols: { 'AutoCount invoice': 'The number of the Purchase Invoice in AutoCount.', 'Posted on': 'When the automation posted it.', 'Undo': 'Asks the automation to cancel the Purchase Invoice, after a confirmation.' } },
+      other: { cols: { 'Status': 'Where the invoice stands in the Sheet.', 'Since': 'When it got this status.', 'What to do': 'The note the automation wrote in the Sheet.' } },
+      sup: { cols: { 'Matches': 'The registration number or sender address that a bill must carry.', 'Posts to': 'The AutoCount creditor, expense account and tax codes its bills start with.', 'State': 'Ready, or what to fix before its bills can post.', 'Edit': 'Opens the row, to change it in the Sheet.' } },
+    },
+  };
 
   function showSheetMeta() {
     const link = $('sheetLink');
@@ -809,8 +781,9 @@ select { font: inherit; min-height: 44px; padding: 8px 10px; border: 1px solid v
   }
   function stop(kind, parts) {
     state.rows = []; state.col = null; state.sup = null; state.lists = null; state.stopped = parts.title;
-    $('work').hidden = true;
+    $('work').hidden = true; $('tablesMsg').hidden = true; $('listsAt').hidden = true;
     $('readAt').textContent = 'Not read';
+    renderBar();
     showSheetMeta();
     showMsg(kind, parts);
     setPhase('stopped');
@@ -819,16 +792,16 @@ select { font: inherit; min-height: 44px; padding: 8px 10px; border: 1px solid v
   // The Suppliers and Lists tabs. A missing tab or a bad header leaves the approvals readable (consignment invoices
   // keep working) and says what is wrong; any other error stops the load like the Approvals tab.
   async function readTables() {
-    state.sup = null; state.lists = null; state.tablesErr = '';
-    const errs = [];
+    const out = { sup: null, lists: null, err: '' }, errs = [];
     for (const [tab, parser, key] of [[SUP_TAB, parseSuppliers, 'sup'], [LIST_TAB, parseLists, 'lists']]) {
-      try { state[key] = parser(await readTab(tab)); } catch (err) {
+      try { out[key] = parser(await readTab(tab)); } catch (err) {
         if (err && err.sheet) errs.push(err.sheet);
         else if (err && err.code === 'tool_error') errs.push('The ' + tab + ' tab is missing or cannot be read.');
         else throw err;
       }
     }
-    state.tablesErr = errs.join(' ');
+    out.err = errs.join(' ');
+    return out;
   }
 
   async function load(quiet) {
@@ -868,7 +841,8 @@ select { font: inherit; min-height: 44px; padding: 8px 10px; border: 1px solid v
       }
       if (!quiet) showMsg('', { title: 'Reading the Sheet…' });
       const parsed = parse(await readSheet());
-      await readTables();
+      const tables = await readTables();
+      state.sup = tables.sup; state.lists = tables.lists; state.tablesErr = tables.err;
       state.rows = parsed.rows; state.col = parsed.col;
       $('readAt').textContent = 'Read at ' + new Date().toLocaleTimeString('en-SG', { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'Asia/Singapore' }) + ' SGT';
       if (!quiet) clearMsg();
@@ -913,6 +887,8 @@ select { font: inherit; min-height: 44px; padding: 8px 10px; border: 1px solid v
     return guarded(async () => {
       const done = [], refused = [], unsure = [];
       const colName = kind === 'approve' ? 'approve' : 'undo';
+      // Read before the rows, so nothing comes between reading a row and ticking it.
+      const missing = kind === 'approve' && expected.some((w) => w.bill) ? missingTables(await readTables()) : '';
       const fresh = parse(await readSheet());
       const letter = colLetter(fresh.col[colName]);
       const plan = [];
@@ -922,6 +898,8 @@ select { font: inherit; min-height: 44px; padding: 8px 10px; border: 1px solid v
         if (hits.length !== 1 || !r.valid) { refused.push([want.label, 'the row is missing or doubled in the Sheet']); continue; }
         if (kind === 'approve' && (r.status !== 'WAITING' || r.approve || r.undo)) { refused.push([want.label, 'it is no longer waiting (now ' + (r.status || 'no status') + ')']); continue; }
         if (kind === 'undo' && (r.status !== 'POSTED' || r.undo)) { refused.push([want.label, 'it is no longer posted (now ' + (r.status || 'no status') + ')']); continue; }
+        if (kind === 'approve' && tickUsedUp(r)) { refused.push([want.label, 'its last tick was not sent, and the next sync (within about 15 minutes) has to see the cleared box first']); continue; }
+        if (r.bill && missing) { refused.push([want.label, missing + ' could not be read']); continue; }
         if (money(r.total).n !== want.total_n) { refused.push([want.label, 'its total changed since you looked']); continue; }
         if (kind === 'approve' && CODES.some((n) => r[n] !== want.codes[n])) { refused.push([want.label, 'its AutoCount codes changed since you looked']); continue; }
         plan.push({ want, row_number: r.row_number });
@@ -949,6 +927,7 @@ select { font: inherit; min-height: 44px; padding: 8px 10px; border: 1px solid v
   // One AutoCount code cell of a waiting bill.
   function setCode(rowId, name, value, seen) {
     return guarded(async () => {
+      const missing = missingTables(await readTables());
       const fresh = parse(await readSheet());
       const hits = fresh.rows.filter((r) => r.row_id === rowId);
       const r = hits[0];
@@ -958,6 +937,7 @@ select { font: inherit; min-height: 44px; padding: 8px 10px; border: 1px solid v
       if (r.status !== 'WAITING' || r.approve || r.undo) return refuse('it is no longer waiting with both boxes clear');
       if (r[name] !== seen) return refuse('its ' + CODE_NAMES[name].toLowerCase() + ' changed in the Sheet since you looked (now ' + (r[name] || 'empty') + ')');
       if (value !== '' && !CODE_RE.test(value)) return refuse('that code is not valid');
+      if (missing) return refuse(missing + ' could not be read');
       await writeCells(TAB, colLetter(fresh.col[name]) + r.row_number, [[value]]);
       const after = parse(await readSheet()).rows.find((x) => x.row_number === r.row_number);
       if (!after || after.row_id !== rowId || after[name] !== value) {
@@ -973,8 +953,19 @@ select { font: inherit; min-height: 44px; padding: 8px 10px; border: 1px solid v
     return rows.find((s) => s.row_number !== keep && s.source === v.source
       && (matchKey(s.match_value) === '' || matchKey(v.match_value) === '' || matchKey(s.match_value) === matchKey(v.match_value)));
   }
-  function saveSupplier(rowNumber, seen, v) {
-    return guarded(async () => {
+  // A bill carries both its sender and its registration number, so a row that matches by sender and a row that matches
+  // by registration number both match a bill that has both. The table cannot tell whether two such rows are one
+  // supplier: the same creditor is refused, another creditor needs a yes that names the rows.
+  function crossRows(rows, keep, v) {
+    const bySender = (value) => matchKey(value).includes('@');
+    return rows.filter((s) => s.row_number !== keep && s.source === v.source && s.match_value !== '' && v.match_value !== ''
+      && bySender(s.match_value) !== bySender(v.match_value));
+  }
+  const crossLine = (s) => 'Row ' + s.row_number + ' (' + (s.supplier_label || 'no name') + '): matches ' + s.match_value + ', creditor ' + (s.creditor_code || '-');
+  // agreed: the crossLine texts a person has said yes to.
+  async function saveSupplier(rowNumber, seen, v, agreed) {
+    let unsure = [];
+    await guarded(async () => {
       const fresh = parseSuppliers(await readTab(SUP_TAB));
       const refuse = (why) => ({ kind: 'crit', title: 'The supplier table was not changed.', detail: why });
       let target = fresh.next;
@@ -987,6 +978,11 @@ select { font: inherit; min-height: 44px; padding: 8px 10px; border: 1px solid v
       }
       const other = conflict(fresh.rows, rowNumber || 0, v);
       if (other) return refuse('Row ' + other.row_number + ' (' + (other.supplier_label || 'no name') + ') already matches these bills. Two matching rows stop the bills: change or clear that row instead.');
+      const cross = crossRows(fresh.rows, rowNumber || 0, v);
+      const twin = cross.find((s) => s.creditor_code === v.creditor_code);
+      if (twin) return refuse('Row ' + twin.row_number + ' (' + (twin.supplier_label || 'no name') + ') already sends bills of this supplier (creditor ' + twin.creditor_code + ') by ' + twin.match_value + '. A bill with that and ' + v.match_value + ' would match both rows, and two matching rows stop the bill: change that row instead.');
+      unsure = cross.map(crossLine).filter((line) => !(agreed || []).includes(line));
+      if (unsure.length) return { kind: 'warn', title: 'The supplier table was not changed yet.', detail: 'Check the other rows of this source first.' };
       const cells = Object.assign({}, v, { handling: 'post' });
       const idx = Object.keys(cells).map((n) => fresh.col[n]);
       const from = Math.min(...idx), to = Math.max(...idx);
@@ -1005,10 +1001,14 @@ select { font: inherit; min-height: 44px; padding: 8px 10px; border: 1px solid v
         detail: v.supplier_label + ': creditor ' + v.creditor_code + ', account ' + v.account_code + ', tax ' + v.tax_code
           + '. Matching bills move to Waiting at the next sync, within about 15 minutes.' };
     });
+    if (unsure.length) {
+      ask('Are these different suppliers?', 'This row matches by ' + v.match_value + '. A bill that also carries a match value below would match two rows, and two matching rows stop the bill. Only save if they are two different suppliers.',
+        unsure, 'Save', () => saveSupplier(rowNumber, seen, v, (agreed || []).concat(unsure)));
+    }
   }
 
   // ---------- dialogs ----------
-  let lastFocus = null;
+  let lastFocus = null, okTimer = 0;
   function openDialog(id, focusId) { lastFocus = document.activeElement; $(id).hidden = false; $(focusId).focus(); }
   function closeDialog(id) { $(id).hidden = true; if (lastFocus && lastFocus.focus && document.contains(lastFocus)) lastFocus.focus(); }
   function ask(title, intro, items, okText, onOk, danger) {
@@ -1016,8 +1016,12 @@ select { font: inherit; min-height: 44px; padding: 8px 10px; border: 1px solid v
     $('dlgBody').replaceChildren(el('p', { text: intro }), el('ul', null, items.map((t) => el('li', { text: t }))));
     const ok = $('dlgOk');
     ok.textContent = okText;
-    ok.className = danger ? 'danger' : '';
+    ok.className = danger ? 'danger' : 'primary';
     ok.onclick = () => { closeDialog('overlay'); onOk(); };
+    // The box opens under the finger on a phone: OK stays off long enough for the second tap of a double tap.
+    ok.disabled = true;
+    clearTimeout(okTimer);
+    okTimer = setTimeout(() => { ok.disabled = false; }, 500);
     openDialog('overlay', 'dlgCancel');
   }
   $('dlgCancel').addEventListener('click', () => closeDialog('overlay'));
@@ -1025,19 +1029,20 @@ select { font: inherit; min-height: 44px; padding: 8px 10px; border: 1px solid v
 
   // The supplier-table form. seen: the row's cells when it was opened (edit), or null (add).
   let supEdit = { rowNumber: 0, seen: null };
-  function fillSelect(id, name, value, blank) { $(id).replaceWith(select(id, name, value, null, blank)); }
+  function fillPicker(id, label, name, value, blank) { $(id).value = value; codePicker($(id + 'Bar'), label, name, value, blank, (v) => { $(id).value = v; }); }
   function openSupplier(pre, rowNumber, seen) {
     supEdit = { rowNumber: rowNumber || 0, seen: seen || null };
     $('supFormTitle').textContent = rowNumber ? 'Change supplier-table row ' + rowNumber : 'Add to the supplier table';
     $('supFormIntro').textContent = pre.intro || '';
-    $('supSource').replaceChildren(...BILL_SOURCES.map((s) => { const o = el('option', { value: s, text: SOURCE_NAMES[s] }); if (s === pre.source) o.selected = true; return o; }));
-    $('supSource').value = pre.source || BILL_SOURCES[0];
+    const source = pre.source || BILL_SOURCES[0];
+    $('supSource').value = source;
+    picker($('supSourceBar'), 'Kind of bill', 'supSourcePick', BILL_SOURCES.map((s) => ({ value: s, label: SOURCE_NAMES[s] })), source, (v) => { $('supSource').value = v; });
     $('supMatch').value = pre.match_value || '';
     $('supLabel').value = pre.supplier_label || '';
-    fillSelect('supCreditor', 'creditor_code', pre.creditor_code || '');
-    fillSelect('supAccount', 'account_code', pre.account_code || '');
-    fillSelect('supTax', 'tax_code', pre.tax_code || '');
-    fillSelect('supNontax', 'tax_code', pre.nontax_code || '', '(none: every line has GST)');
+    fillPicker('supCreditor', 'AutoCount creditor', 'creditor_code', pre.creditor_code || '');
+    fillPicker('supAccount', 'Expense account', 'account_code', pre.account_code || '');
+    fillPicker('supTax', 'Tax code, lines with GST', 'tax_code', pre.tax_code || '');
+    fillPicker('supNontax', 'Tax code, lines without GST', 'tax_code', pre.nontax_code || '', '(none: every line has GST)');
     $('supErr').hidden = true;
     openDialog('supOverlay', 'supLabel');
   }
@@ -1060,7 +1065,6 @@ select { font: inherit; min-height: 44px; padding: 8px 10px; border: 1px solid v
     closeDialog('supOverlay');
     saveSupplier(supEdit.rowNumber, supEdit.seen, v);
   });
-  $('supAddBtn').addEventListener('click', () => { if (!state.busy) openSupplier({ source: BILL_SOURCES[0] }); });
 
   function openPick() {
     $('pickInput').value = '';
@@ -1087,7 +1091,7 @@ select { font: inherit; min-height: 44px; padding: 8px 10px; border: 1px solid v
 
   function labelOf(r) { return (r.supplier || 'Unknown supplier') + ' invoice ' + (r.invoice_no || '-') + ', ' + money(r.total).text; }
   function expect(r) {
-    return { row_id: r.row_id, total_n: money(r.total).n, label: labelOf(r),
+    return { row_id: r.row_id, bill: r.bill, total_n: money(r.total).n, label: labelOf(r),
       codes: Object.fromEntries(CODES.map((n) => [n, r[n]])) };
   }
 
@@ -1097,9 +1101,14 @@ select { font: inherit; min-height: 44px; padding: 8px 10px; border: 1px solid v
     const add = e.target.closest('[data-addsup]');
     const edit = e.target.closest('[data-editsup]');
     if (state.busy) return;
+    const view = e.target.closest('[data-view]'), codes = e.target.closest('[data-codes]');
+    if (view) { setView(view.getAttribute('data-view')); return; }
+    if (codes) { ui.open[codes.getAttribute('data-codes')] = codes.getAttribute('aria-expanded') !== 'true'; render(); return; }
+    if (e.target.closest('#supAddBtn')) { openSupplier({ source: BILL_SOURCES[0] }); return; }
+    if (e.target.closest('#approveAllBtn')) { approveAll(); return; }
     if (a) {
       const r = state.rows.find((x) => x.row_id === a.getAttribute('data-approve'));
-      if (!r || r.status !== 'WAITING' || (r.bill && (!state.lists || billProblems(r).length))) return;
+      if (!r || r.status !== 'WAITING' || tickUsedUp(r) || billLocked(r) || billProblems(r).length) return;
       const items = [labelOf(r)].concat(r.bill ? ['Creditor ' + r.creditor_code + ', account ' + r.account_code + ', tax code ' + r.tax_code] : []);
       ask('Approve this invoice?', 'It will be posted into AutoCount as a Purchase Invoice on the poster\'s next run.', items, 'Approve', () => tick('approve', [expect(r)], a));
     } else if (u) {
@@ -1117,22 +1126,26 @@ select { font: inherit; min-height: 44px; padding: 8px 10px; border: 1px solid v
         Object.fromEntries(SUP_HEADERS.map((n) => [n, s[n]])));
     }
   });
-  document.addEventListener('change', (e) => {
-    const s = e.target.closest('[data-code]');
-    if (!s || state.busy) return;
-    const r = state.rows.find((x) => x.row_id === s.getAttribute('data-row'));
-    const name = s.getAttribute('data-code');
-    if (!r || !CODES.includes(name) || s.value === r[name]) return;
-    setCode(r.row_id, name, s.value, r[name]);
-  });
-  $('approveAllBtn').addEventListener('click', () => {
-    const list = groups().approvable;
+  // Exactly the rows that were drawn with the button. The filter is not worked out again here: a due date moves to
+  // another choice at midnight, while the page still shows yesterday's rows.
+  function approveAll() {
+    const { ids, hidden } = ui.drawn, list = groups().approvable.filter((r) => ids.includes(r.row_id));
     if (!list.length || state.busy) return;
-    ask('Approve ' + list.length + ' invoice' + (list.length === 1 ? '' : 's') + '?', 'Each one will be posted into AutoCount as a Purchase Invoice on the poster\'s next run.',
+    ask('Approve ' + list.length + ' invoice' + (list.length === 1 ? '' : 's') + '?', 'Each one will be posted into AutoCount as a Purchase Invoice on the poster\'s next run. These are the ' + list.length + ' on screen.' + (hidden ? ' ' + hiddenWords(hidden) : ''),
       list.map(labelOf), 'Approve all', () => tick('approve', list.map(expect), $('approveAllBtn')));
-  });
-  $('refreshBtn').addEventListener('click', () => { if (!state.busy) load(false); });
+  }
 
+  function setView(v) {
+    ui.view = v;
+    try { history.replaceState(null, '', '#' + v); } catch (e) { /* the address is a convenience */ }
+    if (!$('work').hidden) render(); else top.band.setCurrent(v);
+  }
+  if (VIEWS[location.hash.slice(1)]) ui.view = location.hash.slice(1);
+  top = XBDashTop.mountTop($('top'), { idPrefix: 'apap', band: { title: 'X-Boundaries \u00b7 AP Approvals',
+    tabs: Object.keys(VIEWS).map((id) => ({ id, label: VIEWS[id] })), current: ui.view, onTab: setView } });
+  foot = XBDashTop.mountFoot($('foot'), { onReload: () => { if (!state.busy) load(false); } });
+  cols = XBColumns.make(COLUMN_WORDS);
+  cols.listen($('work'));
   load(false);
 })();
 </script>

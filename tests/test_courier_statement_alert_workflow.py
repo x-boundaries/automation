@@ -18,6 +18,9 @@ import unittest
 from datetime import date
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from tests.email_subjects import alert_subject  # noqa: E402
 WORKFLOW = ROOT / "n8n-workflows" / "courier_statement_alert.workflow.json"
 TEMPLATE = ROOT / "n8n-workflows" / "xt_till_status_alert.workflow.json"
 SUB_WORKFLOW = ROOT / "n8n-workflows" / "ops_alert_email.workflow.json"
@@ -25,6 +28,7 @@ README = ROOT / "n8n-workflows" / "README.md"
 WEBHOOK_NODE = "Courier Alert Webhook"
 SYSTEM = "COURIER"
 KEYS = ["schema", "event", "code", "reason", "since", "account", "portal"]
+COPY_KEYS = ["schema", "event", "since", "failures", "more", "portal"]
 
 
 def downloader():
@@ -37,6 +41,14 @@ def downloader():
 def event(**overrides):
     body = {"schema": "xb.courier.sign_in_alert.v1", "event": "sign_in_needed", "code": "LL_SIGN_IN_NEEDED",
             "reason": "login_page", "since": "2026-12-06", "account": "***ltd", "portal": "Courier"}
+    body.update(overrides)
+    return body
+
+
+def copy_event(**overrides):
+    body = {"schema": "xb.courier.copy_alert.v1", "event": "copy_failed", "since": "2026-12-06",
+            "failures": [{"month": "2026-10", "reason": "different_file"}, {"month": "2026-11", "reason": "write_failed"}],
+            "more": 0, "portal": "Courier"}
     body.update(overrides)
     return body
 
@@ -137,6 +149,11 @@ class WorkflowShapeTests(unittest.TestCase):
         reasons = "LL_SIGN_IN_NEEDED: [%s]" % ", ".join("'%s'" % r for r in errors.SIGN_IN_REASONS)
         self.assertIn(reasons, code)
         self.assertIn("LL_WRONG_ACCOUNT: ['%s']" % alert.WRONG_ACCOUNT_REASON, code)
+        self.assertEqual(list(alert.COPY_PAYLOAD_KEYS), COPY_KEYS)
+        self.assertIn("const COPY_KEYS = [%s];" % ", ".join("'%s'" % key for key in COPY_KEYS), code)
+        self.assertIn("'%s'" % alert.COPY_ALERT_SCHEMA, code)
+        self.assertIn("'%s'" % alert.COPY_ALERT_EVENT, code)
+        self.assertIn("const MAX_FAILURES = %d;" % alert.MAX_COPY_FAILURES, code)
         for reader in (".headers", "['headers']", '["headers"]'):
             self.assertNotIn(reader, code)
 
@@ -145,11 +162,13 @@ class WorkflowShapeTests(unittest.TestCase):
                           if n["type"] == "n8n-nodes-base.stickyNote")
         for text in ("Required manual configuration", "REPLACE_WITH_COURIER_ALERT_WEBHOOK_PATH",
                      "REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID", "XB Ops Alert Email", SYSTEM, "Header Auth",
-                     "Changes nothing", "needs you to sign in again"):
+                     "Changes nothing", "needs you to sign in again", "xb.courier.copy_alert.v1",
+                     "statement not copied to the shared drive"):
             self.assertIn(text, notes)
         readme = README.read_text(encoding="utf-8")
         self.assertIn("### courier_statement_alert.workflow.json", readme)
         self.assertIn("`COURIER`", readme)
+        self.assertIn("xb.courier.copy_alert.v1", readme)
 
 
 @unittest.skipUnless(shutil.which("node"), "a Node runtime is required to execute the committed Code node")
@@ -180,6 +199,7 @@ class WorkflowCodeExecutionTests(unittest.TestCase):
             self.assertEqual(j["key"], "sign_in:%s:2026-12-06" % body["reason"])
             report = j["report"]
             self.assertEqual((report["title"], report["status"]), ("Courier needs you to sign in again", "TO DO"))
+            self.assertEqual(alert_subject(SYSTEM, report["title"]), "[ Courier Statements ] Courier Needs You to Sign in Again")
             (section,) = report["sections"]
             (row,) = section["rows"]
             self.assertEqual(row["cells"][:2], ["Courier sign-in", "TO DO"])
@@ -194,6 +214,53 @@ class WorkflowCodeExecutionTests(unittest.TestCase):
             self.assertIs(sub["json"]["valid"], True, sub)
             self.assertEqual(sub["json"]["system"], SYSTEM)
         self.assertEqual(len(whys), len(cases))  # every reason has its own plain line
+
+    def test_a_failed_copy_makes_one_accepted_email_that_names_every_month(self):
+        alert, _ = downloader()
+        from courier_statement_downloader.drive_copy import COPY_REASONS
+
+        months = ["%d-%02d" % (y, m) for y in (2024, 2025) for m in range(1, 13)]
+        few = list(zip(months, COPY_REASONS))
+        many = [(month, "folder_missing") for month in months]
+        cases = [alert.build_copy_payload(failures, date(2026, 12, 6), "Courier") for failures in (few, many)]
+        small, large = self.run_cases(cases)
+        for result, first in ((small, "2024-01"), (large, "2024-01")):
+            self.assertTrue(result["ok"], result)
+            j = result["out"][0]["json"]
+            self.assertEqual((j["valid"], j["severity"], j["key"]), (True, "WARN", "copy_failed:2026-12-06:" + first))
+            self.assertEqual((j["report"]["title"], j["report"]["status"]),
+                             ("Courier statement not copied to the shared drive", "TO DO"))
+            self.assertEqual(alert_subject(SYSTEM, j["report"]["title"]),
+                             "[ Courier Statements ] Not Copied to the Shared Drive")
+            self.assertIn("Google Drive", j["report"]["next"])
+            self.assertIs(result["sub"][0]["json"]["valid"], True, result["sub"])
+            self.assertEqual(j["lines"], ["- " + " | ".join(r["cells"]) for r in j["report"]["sections"][0]["rows"]])
+        rows = [r["cells"] for r in small["out"][0]["json"]["report"]["sections"][0]["rows"]]
+        self.assertEqual([r[0] for r in rows], ["Jan 2024", "Feb 2024", "Mar 2024", "Apr 2024", "May 2024"])
+        self.assertEqual(len({r[2] for r in rows}), len(COPY_REASONS))  # every reason has its own plain line
+        rows = [r["cells"] for r in large["out"][0]["json"]["report"]["sections"][0]["rows"]]
+        self.assertEqual((len(rows), rows[-1][0]), (21, "4 more months"))
+
+    def test_every_departure_from_the_copy_contract_is_rejected(self):
+        one = {"month": "2026-10", "reason": "write_failed"}
+        months = [{"month": "2024-%02d" % m, "reason": "write_failed"} for m in range(1, 13)]
+        bad = {
+            "COURIER_KEYS": [{k: v for k, v in copy_event().items() if k != "more"}, {**copy_event(), "folder": "x"},
+                             dict(reversed(list(copy_event().items())))],
+            "COURIER_EVENT": [copy_event(event="sign_in_needed")],
+            "COURIER_SINCE": [copy_event(since="2026-02-30")],
+            "COURIER_PORTAL": [copy_event(portal="Courier <b>")],
+            "COURIER_FAILURES": [copy_event(failures=f) for f in (
+                [], "2026-10", None, [None], ["2026-10"], [{**one, "file": "x"}], [{**one, "reason": "disk full"}],
+                [{**one, "month": "2026-13"}], [{**one, "month": 202610}], [one, one],
+                months + [{**m, "month": m["month"].replace("2024", "2025")} for m in months])],
+            "COURIER_MORE": [copy_event(more=m) for m in (-1, 1, 1.5, "0", None)],
+        }
+        cases = [case for group in bad.values() for case in group]
+        expected = [reason for reason, group in bad.items() for _ in group]
+        for case, reason, result in zip(cases, expected, self.run_cases(cases)):
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["out"], [{"json": {"valid": False, "reason": reason}}], case)
 
     def test_every_departure_from_the_contract_is_rejected(self):
         bad = {
