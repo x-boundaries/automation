@@ -49,7 +49,8 @@ class HubMarketplaceTest(made_up.SalesCase):
         super().setUp()
         self.read_on, self.month_end = "2027-01-31", "30"
         self.invoice("Shopee", "2701FAKENEWEST", "IV-J", "2027-01-05", [("SKU-Z", 1, 1090)])
-        self.came_back("2608FAKE000009", "SKU-Z", number="R9", day="2027-01-30")
+        for platform, order in (("Shopee", "2608FAKE000009"), ("Lazada", "800000000009")):  # the return list reaches that day
+            self.came_back(order, "SKU-Z", number="R9", platform=platform, day="2027-01-30")
         self.shopee_sold(self.CHANGED_ORDER, 10900)
         self.lazada_row(self.OPEN_ORDER, price=5450)
         self.payments["Lazada"][-1]["Sitegiant Order Status"] = "Shipped"

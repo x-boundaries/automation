@@ -385,7 +385,7 @@ def store_week_figures(lines, kinds, shares, week_start, week_end, top_n, brands
     for l in sel:
         if kinds[l.seq] != "product":
             continue
-        brand = brands[l.item_code][0] if brands else brand_label(l.item_brand, l.item_description)[0]
+        brand = brands[l.item_code][0] if brands else brand_label(l.item_brand)[0]
         for bucket, key in ((items, (l.item_code, l.item_description)), (by_brand, brand)):
             bucket[key][0] += l.subtotal + shares[l.seq]
             bucket[key][1] += l.qty

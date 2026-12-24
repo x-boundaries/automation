@@ -1376,10 +1376,13 @@ class JudgeTests(unittest.TestCase):
         event = checker_event(obs)
         (out,) = validate(event)
         self.assertIs(out["valid"], True, out)
-        (line,) = job_lines(judge_plan(event), "AR/AP export")
+        plan = judge_plan(event)
+        (line,) = job_lines(plan, "AR/AP export")
         self.assertIn("| WARN |", line)
-        self.assertIn("the account and tax code lists for AP approvals were not updated (the last good lists stay)",
-                      line.replace("The account", "the account"))
+        # #197 row 30: a list on the drive can be damaged after a failed copy, and the table cell says so in full.
+        text = "he AP approvals lists were not updated; if the drive copy failed, a list there can be damaged until the next good run"
+        self.assertIn(text, line)
+        self.assertIn("T" + text, [cell for row in table_rows(plan) for cell in row])
 
     def test_a_long_held_xt_till_ledger_is_one_warn_row(self):
         """#325 row 8: the checker's event for four busy XT till runs in a row passes the closed event check."""

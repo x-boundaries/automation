@@ -114,6 +114,10 @@ class FakeSession:
         self.source.check_calls.append((key,) + tuple(params[:3]))
         if key == "delivered_not_invoiced":
             return [dict(r) for r in self.source.delivered]
+        if key == "item_brands":
+            if self.source.item_brands_error:
+                raise self.source.item_brands_error
+            return [{"ItemCode": code, "ItemBrand": brand} for code, brand in self.source.item_brands]
         if key == "newest_invoice_created":
             (account,) = params
             times = [t for t in self.source.created.get(account, []) if t is not None]
@@ -153,6 +157,8 @@ class FakeSource:
         self.cancelled = []  # cancelled documents: not sales, but a change to their month
         self.delivered = []  # delivered_not_invoiced rows
         self.created = {}  # customer account -> created times of its invoices
+        self.item_brands = [("ZP404", "FAKE-BRAND")]  # (item code, brand) of the item list now
+        self.item_brands_error = None  # raised by every read of the item list
         self.test = unittest.TestCase()
         self.on_read = None
         self.opened = 0
@@ -1114,6 +1120,90 @@ class ChannelArrivalTests(unittest.TestCase):
         self.assertNotIn("LastModified", text)
         self.assertEqual(text.count("?"), ext.CHECK_QUERIES["newest_invoice_created"][1])
         self.assertIn("newest_invoice_created", ext.queries_sha256())
+
+
+class ItemBrandTests(unittest.TestCase):
+    """#292: a kept month's file keeps the brand each item had when the month was read. The job reads the item
+    list every night, so an item whose brand was filled later moves to that brand in every month."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        (self.tmp / "finance").mkdir()
+        self.settings = settings_for(self.tmp, finance_delivery_root=str(self.tmp / "finance"))
+
+    def brands(self, month):
+        feed = json.loads((self.tmp / "finance" / "sales_margin_feed.json").read_text(encoding="utf-8"))
+        entry = next(m for m in feed["months"] if m["month"] == month)
+        return {(i["item_code"], i["brand"], i["brand_source"]) for i in entry["items"] if i["item_code"] == "ZP003"}
+
+    def test_a_kept_month_takes_a_brand_that_was_filled_after_it_was_read(self):
+        source = FakeSource()
+        for r in source.rows:
+            if r["ItemCode"] == "ZP003":
+                r["ItemBrand"] = None
+        self.assertEqual(run(self.settings, source)["status"], "success")
+        self.assertEqual(self.brands("2026-10"), {("ZP003", "Brand missing in AutoCount", "none")})
+        # Weeks later this run makes October Final; the next night keeps it, and the brand is in AutoCount.
+        later = FakeSource(rows=source.rows, now=datetime(2027, 1, 20, 2, 40, tzinfo=SGT))
+        self.assertEqual(run(self.settings, later)["status"], "success")
+        archived = (self.tmp / "archive" / "lines" / "ac2_sales_lines_2026-10.csv.gz").read_bytes()
+        last = FakeSource(rows=source.rows, now=datetime(2027, 1, 21, 2, 40, tzinfo=SGT))
+        last.item_brands = [("zp003 ", "Yonder"), ("ZP404", "FAKE-BRAND"), (None, "FAKE-BRAND")]
+        result = run(self.settings, last)
+        self.assertEqual((result["status"], "2026-10" in result["months_kept"]), ("success", True), result)
+        self.assertEqual(self.brands("2026-10"), {("ZP003", "YONDER", "item_brand")})
+        # The month itself was not read again and its file is the same.
+        self.assertFalse([c for c in last.calls if c[1] < datetime(2026, 11, 1)])
+        self.assertEqual((self.tmp / "archive" / "lines" / "ac2_sales_lines_2026-10.csv.gz").read_bytes(), archived)
+
+    def test_a_night_without_the_item_list_still_delivers_and_says_so(self):
+        # The item list only names brands. The sales are already read, so its failure never costs them.
+        for day, (fault, why) in enumerate(((ext.SourceReadError("SQL read failed"), "could not be read"),
+                           (ext.SourceLockTimeout("Lock timeout while reading"), "could not be read"),  # on every attempt
+                           ([], "came back empty"), ([(None, "FAKE-BRAND")], "came back empty")), start=1):
+            with self.subTest(fault=repr(fault)):
+                source = FakeSource(now=datetime(2026, 12, day, 2, 40, tzinfo=SGT))
+                source.item_brands, source.item_brands_error = ([], fault) if isinstance(fault, Exception) else (fault, None)
+                calls = []
+                result = run(self.settings, source, builder_runner=lambda *a, **kw: calls.append(a) or ext.run_builder(*a, **kw))
+                self.assertEqual((result["status"], result["delivery"]["finance"]), ("success", ext.DELIVERY_HANDED), result)
+                self.assertEqual(source.opened, 1)  # no month is read again for a brand
+                self.assertIsNone(calls[0][-1])
+                finance = self.tmp / "finance"
+                feed = json.loads((finance / "sales_margin_feed.json").read_text(encoding="utf-8"))
+                self.assertEqual(feed["as_of_local"], "2026-12-0%dT02:40:00" % day)  # tonight's file, not the last one
+                self.assertIsNone(feed["inputs"]["item_brands"])
+                self.assertEqual(self.brands("2026-10"), {("ZP003", "FAKE-BRAND", "item_brand")})  # from its sales lines
+                manifest = json.loads((finance / "latest_manifest.json").read_text(encoding="utf-8"))
+                told = [w for w in manifest["warnings"] if w.startswith("item_brands: the item list %s" % why)]
+                self.assertEqual((len(told), result["warning_count"]), (1, len(manifest["warnings"])), manifest["warnings"])
+
+    def test_a_good_item_list_is_used_and_raises_no_warning(self):
+        self.assertEqual(run(self.settings, FakeSource())["status"], "success")
+        finance = self.tmp / "finance"
+        feed = json.loads((finance / "sales_margin_feed.json").read_text(encoding="utf-8"))
+        self.assertEqual((feed["inputs"]["item_brands"]["name"], feed["inputs"]["item_brands"]["rows"]), ("item_brands.json", 1))
+        manifest = json.loads((finance / "latest_manifest.json").read_text(encoding="utf-8"))
+        self.assertFalse([w for w in manifest["warnings"] if "item list" in w])
+
+    def test_a_failed_check_that_feeds_a_figure_still_stops_the_run(self):
+        class Broken(FakeSession):
+            def read_check(self, key, params):
+                if key == "delivered_not_invoiced":
+                    raise ext.SourceReadError("SQL read failed")
+                return super().read_check(key, params)
+        source = FakeSource()
+        source.open_session = lambda: Broken(source)
+        result = run(self.settings, source)
+        self.assertEqual((result["status"], result["failure_class"]), ("failed", ext.FAILURE_SOURCE))
+        self.assertEqual(list((self.tmp / "finance").glob("sales_margin_feed*")), [])
+
+    def test_the_query_reads_two_columns_of_the_item_list_only(self):
+        text, markers = ext.CHECK_QUERIES["item_brands"]
+        ext.assert_read_only(text)
+        self.assertEqual((markers, text.count("?")), (0, 0))
+        self.assertEqual(text, "SELECT i.ItemCode, i.ItemBrand FROM dbo.Item AS i WHERE i.ItemBrand <> N''")
 
 
 class AlertTests(unittest.TestCase):

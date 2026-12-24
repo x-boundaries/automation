@@ -107,6 +107,7 @@ LOCK_NAME = ".ac2_sales.lock"
 STAGING_DIR = "staging"
 LAST_FAILED_DIR = "last_failed_run"
 CHANGED_SINCE_FINAL_NAME = "changed_since_final.json"
+ITEM_BRANDS_NAME = "item_brands.json"
 # Where a kept month's "last read" time came from: recorded by an earlier run, or (first run after
 # this change only) the newest document change inside its archived file, which can only be earlier.
 READ_AT_RECORDED = "recorded"
@@ -330,6 +331,9 @@ POS_COST_NOW_QUERY = (
     "WHERE p.Cancelled = N'F' AND p.DocDate >= ? AND p.DocDate < ? "
     "AND EXISTS (SELECT 1 FROM dbo.PosDtl AS d WHERE d.DocKey = p.DocKey AND d.ItemCode = s.ItemCode) GROUP BY p.DocNo"
 )
+# The brand each item has in AutoCount now (#292). A kept month's file keeps the brand of the night it was
+# read, so a brand filled later would never reach it. The same two columns the invoice query reads. No marker.
+ITEM_BRANDS_QUERY = "SELECT i.ItemCode, i.ItemBrand FROM dbo.Item AS i WHERE i.ItemBrand <> N''"
 # Query name -> (text, marker count).
 CHECK_QUERIES = {
     "changed_since_read": (CHANGED_SINCE_READ_QUERY, 6),
@@ -337,6 +341,7 @@ CHECK_QUERIES = {
     "newest_invoice_created": (NEWEST_INVOICE_CREATED_QUERY, 1),
     "cost_now": (COST_NOW_QUERY, 4),
     "pos_cost_now": (POS_COST_NOW_QUERY, 2),
+    "item_brands": (ITEM_BRANDS_QUERY, 0),
 }
 
 # Contract: one SELECT each. No write or DDL keyword, no INTO, EXEC, separator or comment. Same
@@ -989,6 +994,11 @@ def arrival_summary(rows_by_channel):
             for channel, rows in rows_by_channel.items()}
 
 
+def item_brands(rows):
+    """{item code: brand} of the item list now, for the builder's --item-brands."""
+    return {_text(row.get("ItemCode")): _text(row.get("ItemBrand")) for row in rows if _text(row.get("ItemCode"))}
+
+
 def control_sums(rows):
     """Row count plus the sum of every numeric column (the double-read stability check)."""
     columns = {}
@@ -1060,13 +1070,15 @@ def combined_delivery(statuses):
 
 
 def run_builder(python, settings_path, line_paths, out_dir, as_of, data_from, previous_feed, timeout,
-                changed_since_final=None):
+                changed_since_final=None, item_brands=None):
     """Run the builder as a child process. Returns (exit code, parsed JSON summary or None).
     -I: isolated mode, so no module is picked up from the working folder or PYTHONPATH."""
     argv = [python, "-I", str(BUILDER_SCRIPT), "--settings", str(settings_path), "--out-dir", str(out_dir),
             "--as-of", as_of, "--data-from", data_from, "--previous-feed", str(previous_feed)]
     if changed_since_final is not None:
         argv += ["--changed-since-final", str(changed_since_final)]
+    if item_brands is not None:
+        argv += ["--item-brands", str(item_brands)]
     for path in line_paths:
         argv += ["--lines", str(path)]
     try:
@@ -1193,7 +1205,8 @@ class SalesExtractRun:
     @staticmethod
     def _read_checks(session, checks_for, accounts=None, include_pos=False):
         """Read once: per kept month its changed documents and the cost its documents have now, DO units not
-        invoiced and when each channel's newest invoice was created. The costs are only compared here."""
+        invoiced, when each channel's newest invoice was created and every item's brand now. The costs are only
+        compared here."""
         changed, costs = {}, {}
         for month, since in sorted((checks_for() if checks_for else {}).items()):
             start, end = month_window(month)
@@ -1205,7 +1218,16 @@ class SalesExtractRun:
         arrivals = {channel: [row for code in codes for row in session.read_check("newest_invoice_created", (code,))]
                     for channel, codes in (accounts or {}).items()}
         return {"changed": changed, "costs": costs, "delivered": session.read_check("delivered_not_invoiced", ()),
-                "arrivals": arrivals}
+                "arrivals": arrivals, "item_brands": SalesExtractRun._read_item_brands(session)}
+
+    @staticmethod
+    def _read_item_brands(session):
+        """The item list only names brands, so when this one query fails the night goes on without it (None).
+        Read last, and not again: a lock timeout here must not read every month again."""
+        try:
+            return session.read_check("item_brands", ())
+        except (SourceLockTimeout, SourceReadError):
+            return None
 
     @staticmethod
     def _read_month(session, start, end, include_pos):
@@ -1320,6 +1342,16 @@ class SalesExtractRun:
                 m: c["cost"]["documents"] for m, c in sorted(changed.items()) if c["cost"]["documents"]}
             changed_path = staging / CHANGED_SINCE_FINAL_NAME
             changed_path.write_bytes(stock.json_bytes(changed))
+            brand_rows = snapshot["checks"]["item_brands"]
+            brands, brands_path = item_brands(brand_rows or []), None
+            if brands:
+                brands_path = staging / ITEM_BRANDS_NAME
+                brands_path.write_bytes(stock.json_bytes(brands))
+            else:
+                self.warnings.append(
+                    "item_brands: the item list %s, so brands come from the sales lines this time. An item whose brand "
+                    "was filled in later can read \"Brand missing in AutoCount\". No figure is affected"
+                    % ("could not be read" if brand_rows is None else "came back empty"))
             line_paths = [month_files[m][0] if m in month_files else self.line_path(self.archive_root / LINES_DIR, m)
                           for m in sorted(plan["read"] + plan["kept"])]
 
@@ -1327,6 +1359,7 @@ class SalesExtractRun:
             code, summary = self.builder_runner(
                 self.python, builder_settings, line_paths, out_dir, as_of, first_month + "-01",
                 self.archive_root / FEED_NAME, self.settings["build"]["timeout_seconds"], changed_path,
+                brands_path,
             )
             if code != 0 or not isinstance(summary, dict) or summary.get("status") != "success":
                 cls = summary.get("failure_class") if isinstance(summary, dict) else None

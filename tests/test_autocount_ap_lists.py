@@ -161,6 +161,41 @@ class ContentTests(ListsTestCase):
         self.assertLessEqual(set(lists.QUERIES), set(arap.all_query_texts()))
         self.assertFalse(set(lists.QUERIES) & set(arap.BUSINESS_QUERY_KEYS))
 
+    def test_the_real_database_session_sends_both_list_reads(self):
+        """SqlServerSession itself, on a stand-in connection: ListSession above has its own read_rows."""
+        sent = []
+
+        class Connection:
+            def __init__(self, db):
+                self.db = db
+
+            def cursor(self):
+                db = self.db
+
+                class Cursor:
+                    def execute(self, sql):
+                        sent.append(sql)
+                        if not sql.startswith("SET "):  # the two session settings are SQL Server's own
+                            self.found = db.execute(sql)
+                            self.description = self.found.description
+
+                    def fetchall(self):
+                        return self.found.fetchall()
+
+                return Cursor()
+
+        session = arap.SqlServerSession(Connection(book()), self.on(), sqlite3.Error)
+        read = {key: session.read_rows(key) for key in lists.QUERIES}
+        self.assertEqual(sent[2:], list(lists.QUERIES.values()))
+        self.assertEqual([row["AccNo"] for row in read["ap_list_accounts"]], sorted(a[0] for a in ACCOUNTS))
+        self.assertEqual([row["TaxCode"] for row in read["ap_list_tax_codes"]], sorted(t[0] for t in TAX_CODES))
+
+    def test_a_rate_that_ends_in_zero_stays_a_plain_number(self):
+        # Decimal("10.000000").normalize() prints as 1E+1, which the Lists tab would show as the rate.
+        rates = ["10.000000", "100.000000", "0.000000", "8.500000"]
+        self.run_lists(ListSession([book(tax_codes=[("T%d" % n, rate, "Example", "T", "P") for n, rate in enumerate(rates)])]))
+        self.assertEqual([r["rate"] for r in self.rows(lists.TAX_CODES_NAME)], ["10", "100", "0", "8.5"])
+
 
 class SeparationTests(ListsTestCase):
     """A list that cannot be made keeps its last good files and never touches the AR/AP set, emails or exit code."""
@@ -239,6 +274,24 @@ class SeparationTests(ListsTestCase):
                 self.assert_arap_set_published(result)
                 self.assertEqual(result["ap_lists_status"], status)
                 self.assertFalse((self.tmp / "drive" / lists.ACCOUNTS_NAME).exists())
+
+    def test_the_two_files_are_prepared_together(self):
+        """A tax code file that cannot be prepared leaves the accounts file as it was, so the two never differ in age."""
+        real = arap.stock.copy_bytes_exclusive
+        for folder, status in (("archive", "write_failed"), ("drive", "delivery_failed")):
+            with self.subTest(folder):
+                self.run_lists()
+                before = {n: (self.tmp / folder / n).read_bytes() for n in LIST_NAMES}
+
+                def refuse(path, data, folder=folder):
+                    if Path(path).parent.name == folder and lists.TAX_CODES_NAME in Path(path).name:
+                        raise OSError("disk full")
+                    real(path, data)
+
+                changed = ListSession([book(accounts=ACCOUNTS[:7])])
+                with mock.patch.object(arap.stock, "copy_bytes_exclusive", refuse):
+                    self.assertEqual(self.run_lists(changed)["ap_lists_status"], status)
+                self.assertEqual({n: (self.tmp / folder / n).read_bytes() for n in LIST_NAMES}, before)
 
     def test_the_lists_come_after_every_email(self):
         order = []

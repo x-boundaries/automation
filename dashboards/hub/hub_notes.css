@@ -1,0 +1,20 @@
+/* The "How this is worked out" box (hub_notes.js): one per table. Name in bold, formula beside it, sums as a list. */
+.how-notes { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 10px; font-size: .85rem; line-height: 1.5; color: var(--ink); }
+.how-notes .note-row { min-width: 0; overflow-wrap: anywhere; }
+.how-notes .note-row + .note-row { border-top: 1px solid var(--line); padding-top: 10px; }
+details.how-t .how-notes p { margin: 0; font-weight: 400; max-width: 100ch; }
+details.how-t .how-notes p + p { margin-top: 2px; }
+.how-notes .note-label { margin: 0 0 2px; font: 600 .85rem/1.5 var(--font-body); }
+.how-notes b { font-weight: 700; }
+.how-notes .note-def b { display: inline-block; }
+.how-notes .note-def b::first-letter { text-transform: uppercase; }
+.how-notes .note-work { margin-top: 4px; font-variant-numeric: tabular-nums; }
+.how-notes .note-here { color: var(--muted); }
+details.how-t .how-notes .note-work + p { margin-top: 8px; }
+.how-notes .note-groups { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr)); gap: 6px 24px; border-left: 2px solid var(--line-strong); padding-left: 10px; }
+.how-notes .note-group:only-child { grid-column: 1 / -1; }
+.how-notes .note-group ul { list-style: none; margin: 0; padding: 0; }
+.how-notes .note-group li { display: grid; grid-template-columns: minmax(0, 9rem) minmax(0, 1fr); column-gap: 10px; }
+.how-notes .note-name { color: var(--muted); }
+.how-notes .note-sum:only-child { grid-column: 1 / -1; }
+@media (max-width: 640px) { .how-notes .note-group li { grid-template-columns: minmax(0, 6.5rem) minmax(0, 1fr); } }
