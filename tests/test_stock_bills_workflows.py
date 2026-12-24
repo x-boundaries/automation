@@ -718,6 +718,43 @@ class FindTests(Case):
                 self.hour(world)
                 self.assertEqual(["CANNOT READ", "CHECK"], sorted(r["status"] for r in world.rows()))
 
+    def test_a_corrected_invoice_always_gets_a_row(self) -> None:
+        # An Excel file with two currencies shows its number, a locked PDF beside it does not. Both are deleted, one after the
+        # other, before the corrected invoice comes. The locked file may lie in the inbox, where no supplier is known.
+        mixed = lambda: unread("several_currencies", invoice_no="70001", read_from="spreadsheet")
+        for place in (ALPHA_DIR, INBOX):
+            for corrected in (form(), mixed()):
+                with self.subTest(place=place, outcome=corrected["outcome"]):
+                    world = World(ac=books([PO], [GR]))
+                    first = world.file("INV 70001.xlsx", mixed())
+                    self.hour(world)
+                    locked = world.file("INV 70001.pdf", unread(), place)
+                    self.hour(world)
+                    for old in (first, locked):
+                        world.gone(old["id"])
+                        # Nobody has seen a good copy yet: the row still says which invoice it is, and asks for it.
+                        self.assertEqual([("CANNOT READ", "Alpha", "70001")], [(r["status"], r["supplier"], r["invoice_no"]) for r in self.hour(world)])
+                    world.file("INV 70001 corrected.xlsx", corrected)
+                    self.assertEqual([("CHECK" if corrected["outcome"] == "read" else "CANNOT READ", "70001")], [(r["status"], r["invoice_no"]) for r in self.hour(world)])
+
+    def test_a_locked_file_without_a_number_follows_the_supplier_table(self) -> None:
+        world = World(ac=books([PO], [GR]))
+        world.file("scan.pdf", unread())
+        self.assertEqual(["Alpha"], [r["supplier"] for r in self.hour(world)])
+        world.data["sheet"]["Stock suppliers"][1] = supplier("Alpha Sports")
+        self.assertEqual(["Alpha Sports"], [r["supplier"] for r in self.hour(world)])
+
+    def test_a_row_that_lost_its_number_is_found_by_its_id(self) -> None:
+        # Someone emptied the cells of a row nobody could read. The bill that has the same row_id still belongs there.
+        world = World(ac=books([PO], [GR]))
+        old = world.file("INV 70001.xlsx", unread("several_currencies", invoice_no="70001", read_from="spreadsheet"))
+        self.hour(world)
+        world.gone(old["id"])
+        self.hour(world)
+        world.fill(invoice_no="", status="FILE GONE")
+        world.file("INV 70001 corrected.pdf", form())
+        self.assertEqual([("CHECK", "70001")], [(r["status"], r["invoice_no"]) for r in self.hour(world)])
+
     def test_an_unreadable_file_replaced_by_another_unreadable_one(self) -> None:
         world = World(ac=books([PO], [GR]))
         locked = world.file("scan.pdf", unread())
@@ -743,6 +780,16 @@ class FindTests(Case):
         for _ in range(2):
             row = self.both(world)
             self.assertEqual(("50.00", ""), (row["goods"], row["differences"]))
+
+    def test_a_row_names_its_own_file_and_not_an_equal_one(self) -> None:
+        # The same locked file twice in the folder. The hint names the one the row was made from, wherever it stands in the list.
+        world = World(ac=books([PO], [GR]))
+        world.file("INV 70001.pdf", form())
+        world.file("INV 70001 locked.pdf", unread(), md5=md5("locked"))
+        self.both(world)
+        world.data["drive"].insert(0, drive_file("Copy of INV 70001 locked.pdf", ALPHA_DIR, md5=md5("locked")))
+        world.data["reader"]["file-" + md5("Copy of INV 70001 locked.pdf")[:14]] = [unread()]
+        self.assertEqual("- Trust: a copy of this bill cannot be read, look at it yourself: INV 70001 locked.pdf", self.both(world)["differences"])
 
     def test_a_renamed_file_shows_its_new_name(self) -> None:
         world = World(ac=books([PO], [GR]))
@@ -864,6 +911,46 @@ class FindTests(Case):
         world = World()
         world.file("INV 70001.pdf", form(), created="2026-12-20T04:00:00+08:00")
         self.alerted(world.run("drafts", save_breaks_off=True), "SB_FILE_NOT_READ")
+
+    def test_the_alerts_name_every_cause(self) -> None:
+        def told(world, code, **run) -> str:
+            alert = self.alerted(world.run("drafts", **run), code)
+            return next(line for line in alert["lines"] if line.startswith(code + ": "))
+        # A new file that stays unread: the reading failed, or its result could not be saved.
+        early = {"created": "2026-12-20T04:00:00+08:00"}
+        for forms, run, step in (("error", {}, "AP Bills - Read Invoice"), ([form()], {"save_fails": True}, "AP Approvals - Save Queue File")):
+            world = World()
+            world.file("INV 70001.pdf", forms, **early)
+            self.assertIn(step, told(world, "SB_FILE_NOT_READ", **run))
+        # A bill whose row_id another row has: someone changed that row, it is there twice, or nobody knows the supplier.
+        def start(*table, **more) -> World:
+            world = World([*table] or None, ac=books([PO], [GR]))
+            world.file("INV 70001.pdf", form(**more), INBOX if table else ALPHA_DIR)
+            self.hour(world)
+            return world
+        def again(world, **more) -> str:
+            world.file("INV 70001 b.pdf", form(invoice_date="2026-12-11", **more), INBOX)
+            return told(world, "SB_ROW_ID_TAKEN")
+        for cells in ({"invoice_no": "70009"}, {"supplier": "Beta"}, {"document": "credit note"}):
+            world = start()
+            world.fill(**cells)
+            self.assertIn("supplier, document or invoice number was changed by hand", again(world))
+        world = start()
+        world.data["sheet"]["Stock bills"].append(list(world.data["sheet"]["Stock bills"][1]))
+        self.assertIn("that is there twice", again(world))
+        self.assertIn("two bills with one number and no known supplier", again(start(supplier(printed="Other", folder=""), supplier_name=""), supplier_name=""))
+        # The supplier's row was wrong during the last check. It is right again, and the next hour puts the bill in its row.
+        world = start()
+        world.data["sheet"]["Stock suppliers"][1] = supplier(currency="dollar")
+        self.quiet(world.run("check"))
+        world.data["sheet"]["Stock suppliers"][1] = supplier()
+        self.assertIn("Stock suppliers was just corrected", again(world))
+        self.hour_after_alert(world)
+
+    def hour_after_alert(self, world) -> None:
+        self.quiet(world.run("check"))
+        self.quiet(world.run("drafts"))
+        self.assertEqual(1, len(world.rows()))
 
     def test_a_list_that_stops_early_is_refused(self) -> None:
         # 50 pages is the limit of one search: what comes after them must not go missing without a word.
@@ -1715,6 +1802,35 @@ class SharedReceiptTests(Case):
                 world.fill(approve=False)
                 world.run("check")
                 self.assertEqual({**world.row(), "note": "", "approve": ""}, {**row, "note": "", "approve": ""})
+
+    def test_a_tick_on_a_wrong_invoice_is_asked_again(self) -> None:
+        # The bill is keyed at a wrong price and ticked as it stands. It is not finished, so a later invoice asks again.
+        world = self.parts(6, 4)
+        wrong = ac_doc("3", "PI-000001", [ac_line("31", qty=6, price="5.50", sources=[("GR", "2", "21", 6)])], supplier_reference="70001")
+        world.books(books([PO], [self.SHARED], [wrong]))
+        self.quiet(world.run("check"))
+        self.assertIn("already keyed as PI-000001, but", world.row()["differences"])
+        world.approve()
+        self.quiet(world.run("check"))
+        self.assertEqual("APPROVED", world.row()["status"])
+        world.books(books([PO], [self.SHARED], [wrong, self.keyed(2, 4)]))
+        self.quiet(world.run("check"))
+        self.assertEqual(("CHECK", "The check changed after the tick. Look at it again and tick once more."), (world.row()["status"], world.row()["note"]))
+
+    def test_a_finished_part_bill_and_the_invoices_after_it(self) -> None:
+        # Up to ten later invoices are looked at. More of them, or keys that say nothing about the order, ask for a new tick.
+        big = {**self.SHARED, "lines": [ac_line("21", qty=20, sources=[("PO", "1", "11", 10)])]}
+        later = lambda count, key=lambda i: str(i + 10): [{**self.keyed(i + 2, 1), "key": key(i), "number": "PI-0001%02d" % i} for i in range(count)]
+        for name, invoices, status in (("ten", later(10), "IN AUTOCOUNT"), ("eleven", later(11), "CHECK"), ("no number", later(1, lambda i: "x-%d" % i), "CHECK")):
+            with self.subTest(name):
+                world = self.parts(6, ac=books([PO], [big]))
+                world.approve()
+                world.books(books([PO], [big], [self.keyed(1, 6)]))
+                self.quiet(world.run("check"))
+                self.assertEqual("IN AUTOCOUNT", world.row()["status"])
+                world.books(books([PO], [big], [self.keyed(1, 6), *invoices]))
+                self.quiet(world.run("check"))
+                self.assertEqual(status, world.row()["status"])
 
     def test_units_that_a_later_invoice_took_from_an_approved_bill(self) -> None:
         # Keyed at the right total, but only 6 of the 10 units come from the receipt. Another invoice then takes the 4.

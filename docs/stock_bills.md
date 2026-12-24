@@ -73,8 +73,9 @@ for a new tick. A tick in the Sheet without `approved_check` is not used. Until 
 the `check_id` into `approved_check` by hand.
 
 **A part bill that is finished asks for nothing more.** When it is ticked and in AutoCount, and the rest of its receipt is
-keyed for other bills afterwards, the row stays `IN AUTOCOUNT` and keeps showing the check that was approved. Anything else
-that changes still asks for a new tick.
+keyed for other bills afterwards, the row stays `IN AUTOCOUNT` and keeps showing the check that was approved. Any other
+change of the bill, its order, its receipt or its own invoice still asks for a new tick. When a later invoice bills more
+than the receipt has left, the finished bill stays as it is: the row of that later bill says it.
 
 To get rid of a row, tick `set_aside`. A deleted row comes back within the hour while its file is in Drive.
 
@@ -117,7 +118,8 @@ papers are skipped.
 - **A renamed file** shows its new name from the next hour, for 120 days. When the row names that file in its differences,
   the `check_id` changes with the name, so a tick has to be given again.
 - A copy that cannot be read is named in the row of its invoice. Delete it, or replace it by a readable one, and the hint
-  goes away. When its invoice is not known it has a `CANNOT READ` row of its own, which becomes `FILE GONE` then. That is
+  goes away. When a file of its row showed the invoice number, the row keeps that number and stays `CANNOT READ` until a
+  readable copy comes. When its invoice is not known it has a `CANNOT READ` row of its own, which becomes `FILE GONE` then. That is
   also so when only a credit note has the number that stands in its name.
 - A bill longer than about 190,000 characters is not kept: `CANNOT READ`.
 
@@ -238,10 +240,10 @@ goes on by itself; no bill is lost, because its file is still in Drive.
 | `SB_SHEET_COLUMNS` | a heading is missing, renamed or doubled. Restore it |
 | `SB_ROW_NOT_EMPTY` | something is typed under the last row. Move it to another tab |
 | `SB_ROW_ID_TWICE` | a row was copied. Delete the copy (keep the row with the tick). Neither is updated until then |
-| `SB_ROW_ID_TAKEN` | a new bill would get the id of another row: someone changed that row's supplier or invoice number. Restore it from version history |
+| `SB_ROW_ID_TAKEN` | a new bill would get the id of another row, so it has no row yet. Either someone changed that row's supplier, document or invoice number (restore it from version history), or the row is there twice (delete the copy), or two bills have one number and no known supplier (complete `Stock suppliers`). When `Stock suppliers` was just corrected, the next hour puts it right |
 | `SB_ROWS_MOVED` | someone sorted the Sheet in the second it was written. The next hour puts results right. Compare with version history if a row looks wrong |
 | `SB_DRIVE_LIST` | Google Drive gave no complete list. Look again after an hour |
-| `SB_FILE_NOT_READ` | a new file could not be read for 6 hours, or its reading could not be saved. See the runs of AP Bills - Read Invoice and AP Approvals - Save Queue File. Told once, then once a day at 09:00 |
+| `SB_FILE_NOT_READ` | for 6 hours a new file could not be read, or its reading could not be saved: the AI service or Google Drive is down, or one of the two workflows is not published. See the runs of AP Bills - Read Invoice and AP Approvals - Save Queue File. Told once, then once a day at 09:00 |
 | `SB_READING_MISSING` | a saved reading could not be opened. When it was deleted, the bill is read again within the hour, if its file is not older than 120 days. For an older one restore the reading from Drive's bin |
 | `SB_ROW_CHANGED` | someone changed the `invoice_no` of a row. Restore it from version history. The other rows are compared as usual |
 | `SB_AC_FILE_FIND` | a file of AutoCount is not in its folder, or is there twice |

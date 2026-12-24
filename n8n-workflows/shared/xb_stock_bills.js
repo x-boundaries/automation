@@ -467,10 +467,13 @@ function sbPlace(newReadings, sheetRows, suppliers, files, drive, startDate, now
     const sameContent = (f) => f.md5 === reading.md5;
     const sameFile = (f) => f.file_id === reading.file_id;
     const sameBill = (r) => sbKey(r.cells.invoice_no) === number;
+    const id = 'sb-' + apSha256Text(number ? sbName(head.supplier ? head.supplier.supplier : '? ' + form.supplier_name) + '|' + number + (credit ? '|credit note' : '') : 'file|' + reading.md5).slice(0, 12);
     let row;
     if (number) {
       row = own.find((r) => reads(r, sameContent) && (!r.cells.invoice_no || sameBill(r)))
         || own.find((r) => sameBill(r) && (readable ? fits(r, head) : samePlace(r, head)))
+        // A row nobody could read that was made for this very bill, whatever its cells say now.
+        || own.find((r) => !r.cells.document && r.cells.row_id === id)
         // A row nobody could read, whose file was replaced or holds this number in its name: the readable copy takes it over.
         || (readable && !credit && own.find((r) => r.cells.status === 'CANNOT READ' && !r.cells.invoice_no && samePlace(r, head)
           && reads(r, (f) => sameFile(f) || sbNameHas(fileNames.get(f.md5), form.invoice_no))));
@@ -484,7 +487,6 @@ function sbPlace(newReadings, sheetRows, suppliers, files, drive, startDate, now
       if (readable && !(row.cells.invoice_no && row.cells.document)) Object.assign(row.cells, start);
       continue;
     }
-    const id = 'sb-' + apSha256Text(number ? sbName(head.supplier ? head.supplier.supplier : '? ' + form.supplier_name) + '|' + number + (credit ? '|credit note' : '') : 'file|' + reading.md5).slice(0, 12);
     if (twice.includes(id) || rows.some((r) => r.cells.row_id === id)) { problems.push('SB_ROW_ID_TAKEN'); continue; }
     const blank = Object.fromEntries(SB_COLUMNS.filter((name) => !SB_PEOPLE.includes(name)).map((name) => [name, '']));
     const added = { before: null, isNew: true, cells: { ...blank, row_id: id, ...start } };
@@ -1073,7 +1075,9 @@ function sbCompareRow(cells, copies, gone, suppliers, ac, index, gstPercent) {
 // The cells of one row. `cells` is the row as it stands in the Sheet. Returns only cells that the workflow owns.
 // A tick counts only when it carries the check_id of this very result.
 function sbRowCells(cells, { head, r }, checkedAt) {
-  const out = { ...head.cells, orders: '', receipts: '', result: head.reason, differences: '', difference_count: 0, checked_at: checkedAt, check_id: '', status: head.state, ac2_invoice: '', note: '' };
+  // A file without a number says nothing about whose bill it is: the row keeps the supplier and the number it has.
+  const known = head.cells.invoice_no || !cells.invoice_no ? {} : { supplier: cells.supplier, invoice_no: cells.invoice_no };
+  const out = { ...head.cells, ...known, orders: '', receipts: '', result: head.reason, differences: '', difference_count: 0, checked_at: checkedAt, check_id: '', status: head.state, ac2_invoice: '', note: '' };
   if (!r) return { ...out, note: cells.approve === true ? 'The tick is not used: there is nothing to approve yet.' : '' };
 
   const agrees = Boolean(r.invoice) && !r.invoiceProblems.length;
