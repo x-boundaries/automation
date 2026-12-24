@@ -58,7 +58,9 @@ def raw_settings(tmp, **overrides):
                xt_till_status_folder=str(Path(tmp) / "drive" / "xt_till_status"),
                n8n_backup_folder=str(Path(tmp) / "n8n_backups"))
     raw["tasks"] = {"energygrid_daily_bills": "Example Bills Task", "energygrid_retention": "Example Retention Task",
-                    "drive_mirror": "XB Drive Mirror of main (weekly)", "checker": "XB-DailyHealth"}
+                    "drive_mirror": "XB Drive Mirror of main (weekly)", "checker": "XB-DailyHealth",
+                    "sales_weekly": "XB-SalesWeekly", "stock_issues_monthly": "XB-StockIssuesMonthly",
+                    "restock_list": "XB-RestockList"}
     raw["send"] = dict(raw["send"], webhook_url="http://127.0.0.1:5678/webhook/test-health-path-0001",
                        secret_credential_target="XB test health target")
     # The optional proof block (#268) only where a test passes one: the other tests keep the event as before.
@@ -79,7 +81,11 @@ def healthy_obs():
     return {
         "tasks": [task("Example Bills Task"), task("Example Retention Task", last_run="2026-11-18T19:30"),
                   task("XB Drive Mirror of main (weekly)", last_run="2026-11-15T03:00"),
-                  task("XB-DailyHealth", state="Running", last_run="2026-11-19T07:30", last_result=0x41301)],
+                  task("XB-DailyHealth", state="Running", last_run="2026-11-19T07:30", last_result=0x41301),
+                  # #292 row 52: Monday's last run, yesterday's last run and this morning's 07:15 run.
+                  task("XB-SalesWeekly", last_run="2026-11-16T12:00"),
+                  task("XB-StockIssuesMonthly", last_run="2026-11-18T12:00"),
+                  task("XB-RestockList", last_run="2026-11-19T07:15")],
         "stock_status": {"status": "success", "started_at": "2026-11-19T07:00:05+08:00",
                          "finished_at": "2026-11-19T07:03:10+08:00", "delivery_status": "handed_to_drive_sync_folder",
                          "daily_close_status": "not_due", "analysis_failure_class": None, "alert_status": "no_alert"},
@@ -250,11 +256,12 @@ class RuleTests(unittest.TestCase):
         # extract and its alert route (#246 L8-D), plus the member removals task (#268 R2), plus the courier
         # statement downloader (#342 S2), plus the AP poster (#117 AUTOPOST S3), plus the member sync, member core
         # and XT till status did-it-run checks and the n8n backup age (#325 rows 3 and 4), plus the SiteGiant
-        # orders into AutoCount (#520 row 11a): 23 jobs.
+        # orders into AutoCount (#520 row 11a), plus the three report jobs of this PC (#292 row 52): 26 jobs.
         self.assertEqual([e["job"] for e in event["jobs"]], [
             "member_sync", "member_core", "member_tags", "member_removals", "xt_till_status", "ac2_stock_export",
             "stock_alert_route", "arap_export", "arap_alert_route", "ac2_sales_export", "sales_alert_route",
-            "sitegiant_orders", "ap_poster", "energygrid_daily_bills", "energygrid_retention", "courier_statements", "drive_mirror", "n8n_backup",
+            "sitegiant_orders", "ap_poster", "sales_weekly", "stock_issues_monthly", "restock_list",
+            "energygrid_daily_bills", "energygrid_retention", "courier_statements", "drive_mirror", "n8n_backup",
             "n8n_workflows", "simba_intake", "server_tasks", "checker", "drive_folder"])
         self.assertEqual(event["schema"], "xb.daily_health.v1")
         self.assertEqual((event["date"], event["checked_at"]), ("2026-11-19", "2026-11-19T07:30+08:00"))
@@ -264,7 +271,7 @@ class RuleTests(unittest.TestCase):
             with self.subTest(job=e["job"]):
                 if e["job"] in ("member_sync", "member_core", "member_tags", "member_removals", "xt_till_status",
                                 "simba_intake", "sales_alert_route", "sitegiant_orders", "courier_statements", "ap_poster",
-                                "n8n_backup"):
+                                "n8n_backup", "sales_weekly", "stock_issues_monthly", "restock_list"):
                     self.assertEqual((e["state"], e["verdict"]), ("not_installed", "NA"))
                 elif e["job"] == "n8n_workflows":
                     self.assertEqual((e["state"], e["verdict"]), ("on", "N8N"))
@@ -461,7 +468,7 @@ class RuleTests(unittest.TestCase):
 
     def test_job_list_puts_the_arap_route_right_after_the_arap_export(self):
         jobs = list(health.JOBS)
-        self.assertEqual(len(jobs), 23)
+        self.assertEqual(len(jobs), 26)
         self.assertEqual(jobs.index("arap_alert_route"), jobs.index("arap_export") + 1)
         self.assertEqual(health.REASONS["arap_alert_route"], health.REASONS["stock_alert_route"])
 
@@ -1943,6 +1950,176 @@ class ApPosterTests(unittest.TestCase):
                                          "failed": (1, 2)})
 
 
+REPORT_TASKS = {"sales_weekly": "XB-SalesWeekly", "stock_issues_monthly": "XB-StockIssuesMonthly",
+                "restock_list": "XB-RestockList"}
+
+
+def report_judge(changes=None, now=NOW, expected=None, records=None, pauses=None, gone=()):
+    """The event with the three report jobs switched on; `changes` is {job: what its task shows}."""
+
+    obs = healthy_obs()
+    by_name = {REPORT_TASKS[job]: change for job, change in (changes or {}).items()}
+    obs["tasks"] = [dict(t, **by_name.get(t["name"], {})) for t in obs["tasks"]
+                    if t["name"] not in [REPORT_TASKS[job] for job in gone]]
+    on = dict(settings()["expected"], **dict.fromkeys(REPORT_TASKS, "on"))
+    parsed = settings(expected=dict(on, **(expected or {})))
+    # The pauses are placed against `now`, which a test may move.
+    parsed["pauses"] = [dict(p, until=datetime.fromisoformat(p["until"]).replace(tzinfo=SGT)) for p in pauses or []]
+    return health.judge(parsed, obs, records or {}, now)
+
+
+def not_on(day, state="not_installed", jobs=tuple(REPORT_TASKS)):
+    """The checker's own record of a morning on which these jobs were not switched on."""
+
+    kept = record(day, dict.fromkeys(jobs, "NA"))
+    for e in kept["event"]["jobs"]:
+        e["state"] = state
+    return {day: kept}
+
+
+class ReportJobTests(unittest.TestCase):
+    """#292 row 52: the weekly sales job, the monthly stock issue job and the restock job did not run."""
+
+    def shown(self, event, job):
+        e = entry(event, job)
+        return e["verdict"], e["reasons"], next((m["due"] for m in event["missed_runs"] if m["job"] == job), None)
+
+    def test_a_week_in_which_everything_ran_is_silent(self):
+        event = report_judge()
+        for job in REPORT_TASKS:
+            self.assertEqual(self.shown(event, job), ("OK", [], None), job)
+        self.assertEqual(event["missed_runs"], [])
+
+    def test_a_run_that_did_not_happen_is_named_with_the_time_it_was_due(self):
+        event = report_judge({"sales_weekly": {"last_run": "2026-11-09T12:00"},
+                              "stock_issues_monthly": {"last_run": "2026-11-17T12:00"},
+                              "restock_list": {"last_run": "2026-11-18T22:15"}})
+        for job, due in (("sales_weekly", "2026-11-16T09:00"), ("stock_issues_monthly", "2026-11-18T09:00"),
+                         ("restock_list", "2026-11-19T05:15")):
+            self.assertEqual(self.shown(event, job), ("FAIL", ["run_missed"], due), job)
+            self.assertEqual(entry(event, job)["since"], "2026-11-19")
+        self.assertEqual([m["job"] for m in event["missed_runs"]], list(REPORT_TASKS))
+
+    def test_a_job_that_never_ran_is_missed_too(self):
+        event = report_judge({"sales_weekly": {"last_run": "1999-11-30T00:00", "last_result": 0x41303}})
+        self.assertEqual(self.shown(event, "sales_weekly"), ("FAIL", ["run_missed"], "2026-11-16T09:00"))
+        self.assertIsNone(entry(event, "sales_weekly")["age_min"])
+
+    def test_each_time_a_run_is_due(self):
+        jobs = {job.job: job for job in health.REPORT_JOBS}
+        self.assertEqual(set(jobs), set(REPORT_TASKS))
+        cases = (
+            # Monday 07:30: this week's run is still to come, so last Monday's counts.
+            ("sales_weekly", "2026-11-23T07:30", "2026-11-16T09:00"),
+            ("sales_weekly", "2026-11-24T07:30", "2026-11-23T09:00"),
+            ("sales_weekly", "2026-11-23T09:59", "2026-11-16T09:00"),
+            ("sales_weekly", "2026-11-23T10:00", "2026-11-23T09:00"),
+            ("sales_weekly", "2027-01-05T07:30", "2027-01-04T09:00"),
+            ("stock_issues_monthly", "2027-01-01T07:30", "2026-12-31T09:00"),
+            ("stock_issues_monthly", "2027-01-02T07:30", "2027-01-01T09:00"),
+            # The hourly job may miss two runs in a row before it is reported.
+            ("restock_list", "2026-11-19T07:30", "2026-11-19T05:15"),
+            ("restock_list", "2026-11-19T07:14", "2026-11-19T04:15"),
+            ("restock_list", "2026-11-19T01:00", "2026-11-18T22:15"),
+        )
+        for job, now, due in cases:
+            found = jobs[job].due(datetime.fromisoformat(now).replace(tzinfo=SGT))
+            self.assertEqual(found.strftime("%Y-%m-%dT%H:%M"), due, (job, now))
+
+    def test_a_run_that_comes_late_clears_it(self):
+        # Off all Monday, started on Wednesday at 14:05.
+        event = report_judge({"sales_weekly": {"last_run": "2026-11-18T14:05"},
+                              "stock_issues_monthly": {"last_run": "2026-11-19T07:21"},
+                              "restock_list": {"last_run": "2026-11-19T07:21"}})
+        self.assertEqual([self.shown(event, job) for job in REPORT_TASKS], [("OK", [], None)] * 3)
+        # On time to the minute: Task Scheduler's time is cut to the minute.
+        event = report_judge({"sales_weekly": {"last_run": "2026-11-16T09:00"}})
+        self.assertEqual(self.shown(event, "sales_weekly"), ("OK", [], None))
+
+    def test_a_job_that_is_switched_off_or_gone(self):
+        event = report_judge({"sales_weekly": {"state": "Disabled"},
+                              "restock_list": {"state": "Disabled", "last_run": "2026-11-17T09:15"}},
+                             gone=["stock_issues_monthly"])
+        self.assertEqual(self.shown(event, "sales_weekly"), ("FAIL", ["task_disabled"], None))
+        self.assertEqual(self.shown(event, "restock_list"), ("FAIL", ["task_disabled", "run_missed"], "2026-11-19T05:15"))
+        self.assertEqual(self.shown(event, "stock_issues_monthly"), ("FAIL", ["task_missing"], None))
+
+    def test_a_run_that_crashed(self):
+        for result in (1, 2, 3, 4, 0x41306, 0xC000013A):
+            event = report_judge({"sales_weekly": {"last_result": result}})
+            self.assertEqual(self.shown(event, "sales_weekly"), ("WARN", ["task_result_nonzero"], None), result)
+            self.assertEqual(entry(event, "sales_weekly")["exit"], result)
+        # "Running" beside a task that is not running: the PC went off in the middle of the run.
+        event = report_judge({"sales_weekly": {"last_result": 0x41301}})
+        self.assertEqual(self.shown(event, "sales_weekly"), ("WARN", ["task_result_nonzero"], None))
+        event = report_judge({"restock_list": {"last_result": 0x41301, "state": "Running"}})
+        self.assertEqual(self.shown(event, "restock_list"), ("OK", [], None))
+
+    def test_a_restock_job_that_was_off_on_monday_and_runs_again(self):
+        """It runs every hour, so its last run is fresh; only its own result says that the Monday email was missed."""
+
+        event = report_judge({"restock_list": {"last_result": 4}})
+        self.assertEqual(self.shown(event, "restock_list"), ("FAIL", ["monday_missed"], None))
+        import restock_list
+        self.assertEqual(health.RESTOCK_MONDAY_MISSED, restock_list.EXIT_MONDAY_MISSED)
+
+    def test_a_job_that_is_not_switched_on_yet_is_not_missed(self):
+        never = {job: {"state": "Disabled", "last_run": "1999-11-30T00:00", "last_result": 0x41303} for job in REPORT_TASKS}
+        for state in ("not_installed", "off"):
+            event = report_judge(never, expected=dict.fromkeys(REPORT_TASKS, state))
+            self.assertEqual([self.shown(event, job) for job in REPORT_TASKS], [("NA", [], None)] * 3)
+            self.assertEqual(event["missed_runs"], [])
+
+    def test_only_runs_due_after_the_switch_on_day_count(self):
+        never = {"last_run": "1999-11-30T00:00", "last_result": 0x41303}
+        jobs = dict.fromkeys(REPORT_TASKS, never)
+        # Switched on yesterday, after the check: only the hourly job was due since.
+        event = report_judge(jobs, records=not_on("2026-11-18"))
+        self.assertEqual([self.shown(event, job)[1] for job in REPORT_TASKS], [[], [], ["run_missed"]])
+        # The same when the checker did not know the job yet, or had it `off`.
+        for records in ({"2026-11-18": record("2026-11-18", {"ac2_stock_export": "OK"})}, not_on("2026-11-18", "off")):
+            event = report_judge(jobs, records=records)
+            self.assertEqual([self.shown(event, job)[1] for job in REPORT_TASKS], [[], [], ["run_missed"]])
+        # Switched on last Sunday: Monday's run was due.
+        event = report_judge(jobs, records=not_on("2026-11-15"))
+        self.assertEqual(self.shown(event, "sales_weekly"), ("FAIL", ["run_missed"], "2026-11-16T09:00"))
+        # A morning with a broken record says nothing about the switch.
+        event = report_judge(jobs, records={"2026-11-18": dict(record("2026-11-18", {}), event=None)})
+        self.assertEqual(self.shown(event, "sales_weekly")[1], ["run_missed"])
+
+    def test_a_pause_hides_it_and_a_pause_that_ran_out_does_not(self):
+        off = {"sales_weekly": {"last_run": "2026-11-09T12:00"}}
+        pause = {"job": "sales_weekly", "until": "2026-11-20T18:00", "reason_code": "maintenance"}
+        event = report_judge(off, pauses=[pause])
+        self.assertEqual(self.shown(event, "sales_weekly"), ("NA", [], None))
+        event = report_judge(off, pauses=[dict(pause, until="2026-11-18T18:00")])
+        self.assertEqual(self.shown(event, "sales_weekly"), ("FAIL", ["pause_expired", "run_missed"], "2026-11-16T09:00"))
+
+    def test_task_scheduler_that_cannot_be_read_is_a_warning(self):
+        obs = dict(healthy_obs(), tasks=None)
+        event = judge(obs, expected=dict(settings()["expected"], **dict.fromkeys(REPORT_TASKS, "on")))
+        for job in REPORT_TASKS:
+            self.assertEqual(self.shown(event, job), ("WARN", ["task_query_failed"], None))
+
+    def test_the_due_times_are_the_installers_own(self):
+        """A job moved to another time in its installer must move here too."""
+
+        def installer(name):
+            return (ROOT / "scripts" / ("install_%s_task.ps1" % name)).read_text(encoding="utf-8")
+
+        nine = "$startAt = (Get-Date).Date.AddHours(9)"
+        weekly, monthly, restock = (installer(name) for name in REPORT_TASKS)
+        self.assertIn(nine, weekly)
+        self.assertIn("-Weekly -DaysOfWeek Monday -At $startAt", weekly)
+        self.assertIn(nine, monthly)
+        self.assertIn("-Daily -At $startAt", monthly)
+        self.assertIn("$startAt = (Get-Date).Date.AddMinutes(15)", restock)
+        self.assertIn("-RepetitionInterval (New-TimeSpan -Hours 1) -RepetitionDuration (New-TimeSpan -Hours 23", restock)
+        example = json.loads(EXAMPLE.read_text(encoding="utf-8"))["tasks"]
+        for job, text in zip(REPORT_TASKS, (weekly, monthly, restock)):
+            self.assertIn('[string]$TaskName = "%s"' % example[job], text)
+
+
 class PauseTests(unittest.TestCase):
     def broken_stock(self):
         obs = healthy_obs()
@@ -1995,7 +2172,7 @@ class PauseTests(unittest.TestCase):
 
 
 class PrivacyTests(unittest.TestCase):
-    EVENT_KEYS = {"schema", "date", "checked_at", "jobs", "notes", "quiet_channels"}
+    EVENT_KEYS = {"schema", "date", "checked_at", "jobs", "notes", "quiet_channels", "missed_runs"}
     ENTRY_KEYS = {"job", "state", "verdict", "reasons", "since", "until", "pause_reason", "age_min", "exit", "count",
                   "detail"}
 

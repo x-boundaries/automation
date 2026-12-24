@@ -3,7 +3,8 @@
 Read-only. Once a day (task ``\\XB\\XB-DailyHealth``, 07:30 SGT) it reads:
 
 - the server's own Task Scheduler folder ``\\XB\\`` (``Get-ScheduledTask`` / ``Get-ScheduledTaskInfo``
-  through Windows PowerShell; nothing is started, stopped or changed);
+  through Windows PowerShell; nothing is started, stopped or changed). The weekly sales job, the monthly stock issue
+  job and the restock job are judged from it alone (#292 row 52: did the run that was last due happen?);
 - the AC2 VM's status files that already reach this PC through Google Drive for desktop: the hourly
   stock export, the AR/AP aging export and the nightly sales extract (its finance folder), each a
   ``last_run_status.json`` + ``latest_manifest.json`` pair (from the sales manifest only its data time,
@@ -91,6 +92,9 @@ JOBS = (
     "sales_alert_route",
     "sitegiant_orders",
     "ap_poster",
+    "sales_weekly",
+    "stock_issues_monthly",
+    "restock_list",
     "energygrid_daily_bills",
     "energygrid_retention",
     "courier_statements",
@@ -162,6 +166,13 @@ REASONS: dict[str, dict[str, str]] = {
         "posted_after_bridge_error": FAIL, "more_than_one_pi_with_marker": FAIL, "undo_failed": FAIL,
         "last_run_old": WARN, "stopped": WARN, "poster_locked": WARN, "poster_problems": WARN,
     },
+    # #292 row 52: the report jobs on this PC (see ReportJob below). Each sends its own alert when it runs and finds bad
+    # data; these say that it did not run at all, or that its last run crashed or could not deliver.
+    **{job: {"pause_expired": FAIL, "task_missing": FAIL, "task_disabled": FAIL, "run_missed": FAIL,
+             # The restock job was off on Monday morning, so that week's email did not go out.
+             **({"monday_missed": FAIL} if job == "restock_list" else {}),
+             "task_query_failed": WARN, "task_result_nonzero": WARN}
+       for job in ("sales_weekly", "stock_issues_monthly", "restock_list")},
     "energygrid_daily_bills": {
         "pause_expired": FAIL, "task_missing": FAIL, "task_disabled": FAIL, "last_run_too_old": FAIL,
         "task_query_failed": WARN, "task_result_nonzero": WARN, "last_run_old": WARN,
@@ -299,7 +310,9 @@ TASK_INFO_RESULTS = (
     0x41302,  # disabled
     0x41303,  # has not run yet
 )
+TASK_RUNNING = 0x41301
 RETENTION_HELD, RETENTION_REFUSED = 20, 64
+RESTOCK_MONDAY_MISSED = 4  # scripts/restock_list.py EXIT_MONDAY_MISSED
 MIRROR_WARN_EXITS = {4: "mirror_fetch_failed", 7: "mirror_locked"}
 MIRROR_FAIL_EXITS = (1, 2, 3, 5, 6)
 # alert_status values that mean an alert did not reach n8n. The stock and the AR/AP exporters write the
@@ -344,7 +357,8 @@ FOLDER_KEYS = ("record_dir", "drive_root", "stock_folder", "arap_folder", "sales
                "member_tags_folder", "xt_till_status_folder", "n8n_backup_folder")
 # Optional settings blocks: without them the checker behaves exactly as before.
 OPTIONAL_SETTINGS_KEYS = {"proof"}
-TASK_KEYS = ("energygrid_daily_bills", "energygrid_retention", "drive_mirror", "checker")
+TASK_KEYS = ("energygrid_daily_bills", "energygrid_retention", "drive_mirror", "checker", "sales_weekly",
+             "stock_issues_monthly", "restock_list")
 SEND_KEYS = {"enabled", "webhook_url", "auth_header_name", "secret_credential_target", "timeout_seconds"}
 PAUSE_KEYS = {"job", "until", "reason_code"}
 TASK_PATH_RE = re.compile(r"^(\\[A-Za-z0-9_-][A-Za-z0-9 _-]*)+\\$")
@@ -1522,6 +1536,72 @@ def judge_task(job: str, name: str, tasks: list[dict[str, Any]] | None, now: dat
     return _judged(job, reasons, age=age, exit_code=exit_code)
 
 
+class ReportJob:
+    """A report job of this PC (#292 row 52), judged from its task: did the run that was last due happen? `weekday`
+    (0 is Monday) and `hour` None mean any day and every hour. A run counts from its start time, so a late one clears
+    the miss. A run is due only once `grace` minutes have passed: Windows starts a task that it missed up to some
+    minutes after the PC is back, and the hourly job may miss two runs in a row."""
+
+    def __init__(self, job: str, *, minute: int, hour: int | None = None, weekday: int | None = None, grace: int = 60) -> None:
+        self.job = job
+        self.minute = minute
+        self.hour = hour
+        self.weekday = weekday
+        self.grace = grace
+
+    def due(self, now: datetime) -> datetime:
+        """The start time of the newest run that should have happened by now."""
+
+        latest = now.astimezone(SGT) - timedelta(minutes=self.grace)
+        slot = latest.replace(minute=self.minute, second=0, microsecond=0)
+        if self.hour is None:
+            return slot if slot <= latest else slot - timedelta(hours=1)
+        slot = slot.replace(hour=self.hour)
+        if slot > latest:
+            slot -= timedelta(days=1)
+        return slot if self.weekday is None else slot - timedelta(days=(slot.weekday() - self.weekday) % 7)
+
+    def last_day_not_on(self, records: Mapping[str, Mapping[str, Any]]) -> str:
+        """The last morning on which this checker did not watch the job yet ("" when none is known). A run due up to
+        the end of that day is not missed: the job was switched on later that day, or not at all."""
+
+        days = []
+        for day, kept in records.items():
+            entries = [e for e in (kept.get("event") or {}).get("jobs") or [] if isinstance(e, dict)]
+            own = next((e for e in entries if e.get("job") == self.job), {"state": "off"})
+            if entries and own.get("state") in ("off", "not_installed"):
+                days.append(day)
+        return max(days, default="")
+
+    def judge(self, name: str, tasks: list[dict[str, Any]] | None, now: datetime,
+              records: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
+        if tasks is None:
+            return _judged(self.job, ["task_query_failed"])
+        task = _find_task(tasks, name)
+        if task is None:
+            return _judged(self.job, ["task_missing"])
+        reasons = ["task_disabled"] if task["state"] == "Disabled" else []
+        last, due = parse_time(task["last_run"]), self.due(now)
+        if due.date().isoformat() > self.last_day_not_on(records) and (last is None or last < due):
+            reasons.append("run_missed")
+        result, exit_code = task["last_result"], None
+        # "Running" beside a task that is not running is a run that was cut off (the PC lost power).
+        cut_off = result == TASK_RUNNING and task["state"] != "Running"
+        if result and (cut_off or result not in TASK_INFO_RESULTS):
+            exit_code = result & EXIT_MAX
+            monday = self.job == "restock_list" and result == RESTOCK_MONDAY_MISSED
+            reasons.append("monday_missed" if monday else "task_result_nonzero")
+        return _judged(self.job, reasons, age=age_minutes(last, now), exit_code=exit_code)
+
+
+# The start times are the installers' own (a test compares them).
+REPORT_JOBS = (
+    ReportJob("sales_weekly", weekday=0, hour=9, minute=0),
+    ReportJob("stock_issues_monthly", hour=9, minute=0),
+    ReportJob("restock_list", minute=15, grace=120),
+)
+
+
 def judge_server_tasks(tasks: list[dict[str, Any]] | None, settings: Mapping[str, Any]) -> dict[str, Any]:
     if tasks is None:
         return _judged("server_tasks", ["task_query_failed"])
@@ -1592,6 +1672,7 @@ def judge(settings: Mapping[str, Any], obs: Mapping[str, Any], records: Mapping[
                                            limits["energygrid_retention_fail_age"]),
         "drive_mirror": judge_task("drive_mirror", names["drive_mirror"], tasks, now, limits["mirror_warn_age"],
                                    limits["mirror_fail_age"], obs["mirror_status"]),
+        **{job.job: job.judge(names[job.job], tasks, now, records) for job in REPORT_JOBS},
         "server_tasks": judge_server_tasks(tasks, settings),
         "checker": judge_checker(records, today),
         "drive_folder": _judged("drive_folder", [] if obs["drive_root_ok"] else ["folder_missing"]),
@@ -1624,8 +1705,11 @@ def judge(settings: Mapping[str, Any], obs: Mapping[str, Any], records: Mapping[
             and arap["age_min"] is not None and min(stock["age_min"], arap["age_min"]) > limits["stock_fail_age"] \
             and abs(stock["age_min"] - arap["age_min"]) <= limits["vm_down_similar_age"]:
         notes.append("vm_or_drive_down")
+    # When each missed run was due, one item per `run_missed` reason in the order of the jobs.
+    missed_runs = [{"job": job.job, "due": job.due(now).strftime("%Y-%m-%dT%H:%M")} for job in REPORT_JOBS
+                   if "run_missed" in by_job[job.job]["reasons"]]
     event = {"schema": EVENT_SCHEMA, "date": today.isoformat(), "checked_at": now.strftime("%Y-%m-%dT%H:%M+08:00"),
-             "jobs": jobs, "notes": notes,
+             "jobs": jobs, "notes": notes, "missed_runs": missed_runs,
              "quiet_channels": quiet_channels if by_job["sitegiant_orders"]["state"] == "on" else None}
     if settings.get("proof"):
         # INFO only: the list never changes a job's verdict (a tool's own problems are its own job's row).
