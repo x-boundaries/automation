@@ -229,9 +229,14 @@ class CopyTests(DriveCopyCase):
         self.assertEqual(target.read_bytes(), fake_pdf())
 
     def test_an_unfinished_copy_is_overwritten_only_while_it_is_the_start_of_ours(self) -> None:
-        target = self.leave_half_a_copy()
-        for theirs in (b"a person's own file", fake_pdf()[:19] + b"?", fake_pdf() + b" with a note"):
+        # Each case has its own folder and unfinished copy: a refusal clears the unfinished mark,
+        # and without the mark any other content is refused before it is compared.
+        for index, theirs in enumerate((b"a person's own file", fake_pdf()[:19] + b"?", fake_pdf() + b" with a note")):
             with self.subTest(theirs=theirs[-12:]):
+                self.drive = self.root / "drive" / f"Finance {index}"
+                self.drive.mkdir()
+                self.config = config_for(self.root, drive_dir=self.drive)
+                target = self.leave_half_a_copy()
                 target.write_bytes(theirs)
                 self.assertEqual(self.failed(self.run_on()), [("2026-11", "summary", "different_file")])
                 self.assertEqual(target.read_bytes(), theirs)
