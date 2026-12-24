@@ -2,7 +2,7 @@
 
 Tool: `autocount-item-probe/xb_item_probe.py` and its AutoCount bridge `ac2_item_probe_bridge.ps1`. It builds on the [AP poster](../../autocount-ap-poster/README.md)'s settings, login, DLL pin and refusal code.
 
-**Status: built, never run against AutoCount.** Proven offline only, with fake data and stand-in DLLs. It works on the test book `AED_TESTINGAPI` and has no live switch. The item sync itself (product sheet to AutoCount) is not built; this probe answers the questions it depends on.
+**Status: built, no item made in AutoCount yet.** Proven offline only, with fake data and stand-in DLLs; on the AutoCount server only the look-only check of step 6 has run. It works on the test book `AED_TESTINGAPI` and has no live switch. The item sync itself (product sheet to AutoCount) is not built; this probe answers the questions it depends on.
 
 ## What it does
 
@@ -41,7 +41,7 @@ So there is never more than one fake item in the book. The master codes (group, 
 | AutoCount's `ADMIN` user | `ac2_user_refused` |
 | a user in the `ADMINS` group | `ac2_user_is_admins_member` |
 | no DLL hashes in the settings | `assembly_pins_required` |
-| a DLL that does not match its hash | `autocount_build_not_qualified` |
+| a DLL that is missing or does not match its hash | `autocount_build_not_qualified`; in `members`, a missing one: `autocount_assembly_missing` |
 | an item that does not hold the fake code just before a save | `item_not_ours` |
 | the fake code, or one of its two barcodes, is already in the book | `item_code_in_use` |
 | another run is going | `probe_already_running`, exit 4 |
@@ -55,7 +55,7 @@ So there is never more than one fake item in the book. The master codes (group, 
 Each step that changes something (marked **OK**) needs the owner's OK. Close AutoCount clients that are not needed: the login takes one licence seat for a few seconds per call. Start a few minutes away from the member sync times (:00, :15, :30, :45).
 
 1. **Clone (OK).** Make a pinned clone of the merged commit in `C:\XB\golive`, as in the [pinned clones runbook](vm_pinned_clones_runbook.md).
-2. **AutoCount user (OK).** On the test book only, use a user that is not in `ADMINS` and give it:
+2. **AutoCount user (OK).** This is saved by hand in AutoCount: [check the book](#check-the-book-before-every-save-by-hand) before each save. On the test book only, use a user that is not in `ADMINS` and give it:
    - `STK_ITEM_NEW` and `STK_ITEM_EDIT`, which the probe checks;
    - the stock item delete right, if the test should prove deletion. The probe does not check it; without it the item ends inactive, the needed-fields part is skipped and the run exits 2.
 
@@ -75,7 +75,8 @@ Each step that changes something (marked **OK**) needs the owner's OK. Close Aut
    python autocount-item-probe\xb_item_probe.py members --settings C:\example\item_probe.json
    ```
 
-   - `supported` must be `true`. Copy the three `assembly_sha256` lines into `ac2.assembly_pins`.
+   - `supported` must be `true`. `false` means that the item class is not in the files the probe loads, or that a call it needs is missing: stop and report it.
+   - Copy all four `assembly_sha256` lines (`AutoCount.dll`, `AutoCount.Stock.dll`, `AutoCount.StockMaint.dll`, `AutoCount.Accounting.dll`) into `ac2.assembly_pins`. With one missing, `run` answers `assembly_pins_required`. In the installed build (2.2.0.0) the item class is in `AutoCount.Accounting.dll`.
    - `fields` shows the member each field would use. `no_member` or `read_only` means that field needs another way: keep the `members` list for the report.
 7. **Dry run.** SQL reads only, no AutoCount login. It must say `"ok": true` with an empty `problems` list:
 
@@ -90,7 +91,39 @@ Each step that changes something (marked **OK**) needs the owner's OK. Close Aut
    ```
 
 9. **Look for an item under another code,** after every `run --write`, also when `item_left` is `none`: follow [Find an item saved under another code](#find-an-item-saved-under-another-code). It only reads.
-10. **Finish.** `item_left` must be `none` or `inactive`, and step 9 must have found nothing, or what it found must be cleaned up. If `item_left` is anything else, do the clean-up below first: it needs the credential and both rights. Then take away the rights given in step 2 and remove the credential entry. Send the result file as the report: it holds codes, field names and the fake item code only.
+10. **Finish,** in this order:
+    1. `item_left` must be `none` or `inactive`, and step 9 must have found nothing, or what it found must be cleaned up. If `item_left` is anything else, do the clean-up below first: it needs the credential and both rights.
+    2. While the credential and the rights are still there, end with a dry `cleanup`. It only reads, and it also lists what an **earlier** run left, which `run --write` does not count:
+
+       ```powershell
+       python autocount-item-probe\xb_item_probe.py cleanup --settings C:\example\item_probe.json
+       ```
+
+       Read `problems` first: it must be empty. Then `items` and `unit_rows` must be empty too (exit 0), or hold only what you report as left.
+    3. Take away the rights given in step 2, with the same [check of the book](#check-the-book-before-every-save-by-hand) before the save, and remove the credential entry.
+    4. Send both result files as the report: they hold codes, field names and fake item codes only.
+
+## Check the book before every save by hand
+
+The live book and the test book show the same company name in AutoCount, so that name does not say which book is open. The title bar can add `[TEST]`, but do not rely on it. Before **each** save or delete in an AutoCount window, look at that window's own SQL session:
+
+1. On the AutoCount server, find the window's process number:
+
+   ```powershell
+   Get-Process Accounting | Select-Object Id, MainWindowTitle
+   ```
+
+2. Ask SQL Server which book that process has open, with that number in place of `1234`. It only reads. Run it on the same computer, never as `sa`:
+
+   ```sql
+   SELECT session_id, DB_NAME(database_id) AS book, program_name, login_time
+   FROM sys.dm_exec_sessions
+   WHERE is_user_process = 1 AND host_name = HOST_NAME() AND host_process_id = 1234;
+   ```
+
+3. There must be at least one row, and every row must say `AED_TESTINGAPI`. With no row, or any other book, do not save. No row can also mean that the login may not see other sessions: use one that may.
+
+The probe does this for its own saves: after its login it asks for the name of the open book, and stops with `book_identity_mismatch` before anything is written.
 
 ## Find an item saved under another code
 
@@ -112,7 +145,7 @@ If AutoCount gives the fake item a code of its own while saving it, `cleanup` do
    - nobody else was making items as that user at that time.
 
    If one of them is not certain, change nothing and report it.
-4. **Clean it up (OK).** `cleanup` never touches an item with another code, so this is done by hand. Tell the owner the item code first. In AutoCount, signed in to `AED_TESTINGAPI` (check the book's name before every step) with a user that may delete stock items, never `sa`: open that one item in stock item maintenance, compare its code and description with the row above, and delete it. If AutoCount will not delete it, make it inactive. Never remove it by SQL.
+4. **Clean it up (OK).** `cleanup` never touches an item with another code, so this is done by hand. Tell the owner the item code first. In AutoCount, signed in to `AED_TESTINGAPI` ([check the book](#check-the-book-before-every-save-by-hand) before the delete or save) with a user that may delete stock items, never `sa`: open that one item in stock item maintenance, compare its code and description with the row above, and delete it. If AutoCount will not delete it, make it inactive. Never remove it by SQL.
 5. Run the query again: the item must be gone, or have `IsActive` `F`. Report that AutoCount changed the code, because the item sync must then read back the code of every item it saves.
 
 The rows can hold real item codes and descriptions from the test book: keep them out of GitHub and report only the probe's own item.
@@ -121,13 +154,13 @@ The rows can hold real item codes and descriptions from the test book: keep them
 
 | Exit | Meaning |
 | --- | --- |
-| 0 | `run --write`: every question has its answer, SQL agrees and nothing is left in the book. `cleanup`, with or without `--write`: nothing is left in the book, not even an inactive item. `ok` is `true` |
+| 0 | `run --write`: every question has its answer, SQL agrees and nothing is left of **this run's item**. It says nothing about an inactive item or a unit row of an earlier run: the dry `cleanup` of step 10 lists those. `cleanup`, with or without `--write`: nothing is left in the book, not even an inactive item. `ok` is `true` |
 | 1 | bad settings, or `--write` with a command that never writes |
-| 2 | needs a look: a refusal, a question without a clear answer, an item left behind (an inactive one too), or a delete that AutoCount refused or did not answer although the item is gone. A finished run with exit 2 is still a useful answer. A mistyped command line also exits 2, with usage text and no result |
+| 2 | needs a look: a refusal, a question without a clear answer, an item left behind (an inactive one too), a missing right or DLL hash (named under `problems`), or a delete that AutoCount refused or did not answer although the item is gone. A finished run with exit 2 is still a useful answer. A mistyped command line also exits 2, with usage text and no result |
 | 3 | stopped by the `STOP` file |
 | 4 | another run is going |
 
-**`item_left`** says what is in the book now: `none`, `inactive`, `active` (run `cleanup --write`), `unit_row` (the item is gone but its unit row is not) or `unknown`.
+**`item_left`** says what is left of this run's item: `none`, `inactive`, `active` (run `cleanup --write`), `unit_row` (the item is gone but its unit row is not) or `unknown`.
 
 - `unit_row`: `cleanup` lists the code under `unit_rows` and exits 2, but cannot remove it. Report it.
 - `unknown`: the run ended early, or AutoCount said it saved an item that SQL does not find under the fake code. Look with `cleanup`, then [look for an item under another code](#find-an-item-saved-under-another-code): it is not in the `cleanup` list.
@@ -173,8 +206,8 @@ A `refusal` holds a fixed code, the .NET exception name, the call, and `hints`: 
 
 ## Undo and stop
 
-- **Before any clean-up:** the credential entry must be there, for the dry run too. With `--write`, the user also needs both rights from step 2. If step 10 removed them, put them back first.
-- **See what is left** (writes nothing): `cleanup --settings <path>`. `items` lists each fake item as `active` or `inactive`. It exits 2 while one is there, 0 when none is.
+- **Before any clean-up:** the credential entry must be there, for the dry run too. The user also needs both rights from step 2: with `--write` nothing is cleaned without them, and a dry run without them never exits 0. If step 10 removed them, put them back first.
+- **See what is left** (writes nothing): `cleanup --settings <path>`. `items` lists each fake item as `active` or `inactive`, and `unit_rows` each unit row without its item. It exits 0 when both are empty and nothing is missing. **Read `problems` first:** when a right or a DLL hash is missing, it exits 2 on an empty book too, with the reason there (`ac2_right_missing:<right>`, `assembly_pins_required`).
 - **Remove it (OK):** `cleanup --write --settings <path>` deletes every item whose code is `XBPROBE-` and 14 digits, or makes it inactive. It touches no other item. `left` says how each one ended. An item made inactive stays in the test book and does not block the next run; the exit code is then 2, and running `cleanup --write` again only helps if AutoCount would now delete it.
 - **Stop:** create a file named `STOP` in the state folder. The run ends before its next AutoCount call, which can leave the fake item. The needed-fields part is one call with up to four tries, and `STOP` is not read between them. Afterwards delete `STOP`, run `cleanup` to see what is left, then `cleanup --write` (OK) to remove it.
 - **AutoCount refuses the login** (`ac2_login_refused`): no free licence seat, or a wrong password or inactive user. That call wrote nothing, but each call logs in again: check `item_left` for an item from an earlier call. Do not repeat it more than once; check the entry and the seats first.
