@@ -123,6 +123,9 @@ class ItemBridgeTests(unittest.TestCase):
         self.assertEqual((book.codes(), list(self.store.iterdir()), list((self.tmp / "state" / "claims").iterdir())), ([], [], []))
         code, out, _book = self.probe("members", root="moved")
         self.assertEqual((code, out["supported"]), (2, False))
+        # a checked file that only points to the class in the unchecked one: found without a login, and still refused
+        code, out, _book = self.probe("members", root="pointed")
+        self.assertEqual((code, out.get("error")), (2, "sdk_surface_item_unpinned"), out)
 
     def test_when_delete_is_refused_the_item_ends_inactive(self):
         code, out, book = self.probe("run", "--write", mode="no_delete")
@@ -298,8 +301,8 @@ class ItemBridgeTests(unittest.TestCase):
 
 
 # The stand-in AutoCount folders: "full" has every member the probe looks for, "bare" lacks the user fields and the
-# barcode and has a read-only LeadTime, "no-delete" lacks Delete, and "moved" has the item types in a file that the
-# login loads and nobody hashes. As in the installed build (2.2.0.0), the item types are in
+# barcode and has a read-only LeadTime, "no-delete" lacks Delete, "moved" has the item types in a file that the
+# login loads and nobody hashes, and "pointed" is the same with a type forward to that file in AutoCount.Accounting.dll. As in the installed build (2.2.0.0), the item types are in
 # AutoCount.Accounting.dll and in no other file of the first three. Member names follow AutoCount's Stock Item v2 page; the user
 # fields, the barcode and the refusals are assumptions the test-book run is there to check.
 STAND_IN = r"""
@@ -481,13 +484,17 @@ Build-XbStandIn -Out $dll -Source $core
 foreach ($part in "Invoicing", "ImportExport", "Tools", "Stock", "StockMaint", "Accounting") {
     Build-XbStandIn -Out (Join-Path $full "AutoCount.$part.dll") -Source "namespace AutoCount.$part { public class Placeholder {} }"
 }
-foreach ($name in "bare", "no-delete", "moved") { Copy-Item -Recurse $full (Join-Path $Root $name) }
-$builds = @{ "full" = "#define FULL`n"; "bare" = ""; "no-delete" = "#define FULL`n#define NODELETE`n"; "moved" = "#define FULL`n" }
+foreach ($name in "bare", "no-delete", "moved", "pointed") { Copy-Item -Recurse $full (Join-Path $Root $name) }
+$builds = @{ "full" = "#define FULL`n"; "bare" = ""; "no-delete" = "#define FULL`n#define NODELETE`n"; "moved" = "#define FULL`n"; "pointed" = "#define FULL`n" }
 foreach ($name in $builds.Keys) {
-    $file = Join-Path $Root $(if ($name -eq "moved") { "moved\AutoCount.Invoicing.dll" } else { "$name\AutoCount.Accounting.dll" })
+    $file = Join-Path $Root $(if ($name -in "moved", "pointed") { "$name\AutoCount.Invoicing.dll" } else { "$name\AutoCount.Accounting.dll" })
     Remove-Item $file
     Build-XbStandIn -Out $file -References $dll -Source ($builds[$name] + $stock)
 }
+$file = Join-Path $Root "pointed\AutoCount.Accounting.dll"
+Remove-Item $file
+Build-XbStandIn -Out $file -References $dll, (Join-Path $Root "pointed\AutoCount.Invoicing.dll") `
+    -Source "[assembly: System.Runtime.CompilerServices.TypeForwardedTo(typeof(AutoCount.Stock.Item.ItemDataAccess))]"
 """
 
 
