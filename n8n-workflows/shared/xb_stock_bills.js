@@ -383,11 +383,12 @@ function sbBillFiles(folders, files, suppliers, inboxId) {
     .sort((a, b) => (a.file_id < b.file_id ? -1 : 1));
 }
 // The saved readings by the md5 of the file: { reading_id, tag }, tag = latest invoice date YYYYMMDD, 'undated' or 'skip'.
+// Drive makes a file first and fills it afterwards: an empty one is a save that broke off, so its bill is read again.
 function sbReadings(files) {
   const found = new Map();
   for (const f of files) {
     const m = /^([0-9a-f]{32})-(\d{8}|undated|skip)\.json$/.exec(f.name || '');
-    if (m && (!found.has(m[1]) || f.createdTime > found.get(m[1]).created)) found.set(m[1], { reading_id: f.id, tag: m[2], created: f.createdTime });
+    if (m && String(f.size) !== '0' && (!found.has(m[1]) || f.createdTime > found.get(m[1]).created)) found.set(m[1], { reading_id: f.id, tag: m[2], created: f.createdTime });
   }
   return found;
 }

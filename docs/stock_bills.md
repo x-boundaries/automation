@@ -180,13 +180,15 @@ Nothing here is done yet. Each step needs the owner's OK. Real names, prices and
 
 1. **Before anything else:**
    - AP Bills - Read Invoice, AP Approvals - Save Queue File and XB Ops Alert Email are imported, connected and **published**.
+     n8n refuses to publish a workflow while one that it calls is not published.
    - Those three are the merged versions: download each from n8n and compare its steps, settings and links with the file in
      `n8n-workflows/` on `main`. Only ids, logins and the values of the settings steps may differ. Import the merged file when
      anything else does. **Keep each download** in the private store: it is the way back, and other workflows call these
      three too.
    - The two exports ran in a closed copy of our n8n version (no network, made-up data): each of the three calls once good
      and once failing, a call to a workflow that is not published, a packed file of real size and one that is cut off, and a
-     Drive list of two pages. The offline tests stand in for n8n there, so this must be seen once. **Not done yet.**
+     Drive list of two pages. The offline tests stand in for n8n there, so this must be seen once.
+     **Done on 24 Dec 2026 with n8n 3.6.4.** Do it again when a step that calls Google or another workflow changes.
    - `ac2_purchase_documents_latest.json.gz` arrives every hour ([AR/AP runbook](autocount2-automation/arap_aging_runbook.md), step PD1)
      and `stock_item_index.json.gz` too.
 2. **Private folder for readings.** Make an empty folder in Drive. It will hold purchase prices, so check who can open it.
@@ -239,12 +241,12 @@ goes on by itself; no bill is lost, because its file is still in Drive.
 | `SB_ROW_ID_TAKEN` | a new bill would get the id of another row: someone changed that row's supplier or invoice number. Restore it from version history |
 | `SB_ROWS_MOVED` | someone sorted the Sheet in the second it was written. The next hour puts results right. Compare with version history if a row looks wrong |
 | `SB_DRIVE_LIST` | Google Drive gave no complete list. Look again after an hour |
-| `SB_FILE_NOT_READ` | a new file could not be read for 6 hours. See the runs of AP Bills - Read Invoice. Told once, then once a day at 09:00 |
+| `SB_FILE_NOT_READ` | a new file could not be read for 6 hours, or its reading could not be saved. See the runs of AP Bills - Read Invoice and AP Approvals - Save Queue File. Told once, then once a day at 09:00 |
 | `SB_READING_MISSING` | a saved reading could not be opened. When it was deleted, the bill is read again within the hour, if its file is not older than 120 days. For an older one restore the reading from Drive's bin |
 | `SB_ROW_CHANGED` | someone changed the `invoice_no` of a row. Restore it from version history. The other rows are compared as usual |
 | `SB_AC_FILE_FIND` | a file of AutoCount is not in its folder, or is there twice |
-| `SB_AC_FILE_DOWNLOAD`, `SB_AC_FILE` | the file is damaged, empty or without a date, or dated in the future (check the clock of the AutoCount server). The next export writes a new one |
-| `unexpected_error` | a step failed without a code of its own. A packed AutoCount file that is cut off gives this one, from the step Unpack File: the next export puts it right. Else open the run named in the email |
+| `SB_AC_FILE_DOWNLOAD`, `SB_AC_FILE` | the file is damaged, cut off, empty or without a date, or dated in the future (check the clock of the AutoCount server). The next export writes a new one |
+| `unexpected_error` | a step failed without a code of its own. A packed AutoCount file that cannot be unpacked at all gives this one, from the step Unpack File: the next export puts it right. Else open the run named in the email |
 | `SB_AC_FILE_OLD` | the purchase file is older than 3 hours. See the AC2 ARAP Aging task and its `purchase_documents_problem`. Told once, then once a day at 09:00 |
 
 ## Offline checks

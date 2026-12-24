@@ -117,7 +117,7 @@ function google(method, url, query, body, step) {
   const size = Math.min(Number(q.pageSize), world.page_size || 1000);
   const from = Number(q.pageToken || 0);
   const wanted = /files\(([^)]*)\)/.exec(q.fields)[1].split(',');
-  const files = all.slice(from, from + size).map((f) => Object.fromEntries(wanted.filter((k) => k in f).map((k) => [k, f[k]])));
+  const files = all.slice(from, from + size).map((f) => ('content' in f ? { ...f, size: String(Buffer.from(f.content, 'base64').length) } : f)).map((f) => Object.fromEntries(wanted.filter((k) => k in f).map((k) => [k, f[k]])));
   return { statusCode: 200, body: { files, ...(from + size < all.length ? { nextPageToken: String(from + size) } : {}) } };
 }
 const shape = (answer, params) => {
@@ -168,6 +168,7 @@ function call(node, item) {
     log.saved.push(input.file_name);
     let f = world.drive.find((x) => x.name === input.file_name && x.parents.includes(input.folder_id));
     if (!f) { f = { id: 'reading-' + crypto.createHash('md5').update(input.file_name).digest('hex').slice(0, 12), name: input.file_name, parents: [input.folder_id], mimeType: 'application/json', createdTime: new RealDate(clock).toISOString(), modifiedTime: new RealDate(clock).toISOString() }; world.drive.push(f); }
+    if (world.save_breaks_off) { f.content = f.content || ''; return [{ json: { outcome: 'failed', reason: 'X', file_id: '' } }]; }
     f.content = Buffer.from(input.content).toString('base64');
     return [{ json: { outcome: 'saved', reason: '', file_id: f.id } }];
   }
@@ -847,6 +848,22 @@ class FindTests(Case):
         self.quiet(world.run("drafts", page_size=2))
         self.assertEqual(7, len(world.rows()))
         self.assertEqual([], self.quiet(world.run("drafts", page_size=2))["read"])
+
+    def test_a_reading_that_was_saved_empty_is_read_again(self) -> None:
+        # Drive makes the file first and fills it afterwards. When the second step fails, an empty file stays behind.
+        world = World()
+        f = world.file("INV 70001.pdf", form())
+        self.quiet(world.run("drafts", save_breaks_off=True))
+        empty = [x for x in world.data["drive"] if x["parents"] == [READINGS]]
+        self.assertEqual(([""], []), ([x["content"] for x in empty], world.rows()))
+        self.assertEqual([f["id"]], self.quiet(world.run("drafts"))["read"])
+        self.assertEqual(("CHECK", 1), (world.row()["status"], len([x for x in world.data["drive"] if x["parents"] == [READINGS]])))
+        self.assertEqual([], self.quiet(world.run("drafts"))["read"])
+
+    def test_a_reading_that_is_never_saved_is_told_after_six_hours(self) -> None:
+        world = World()
+        world.file("INV 70001.pdf", form(), created="2026-12-20T04:00:00+08:00")
+        self.alerted(world.run("drafts", save_breaks_off=True), "SB_FILE_NOT_READ")
 
     def test_a_list_that_stops_early_is_refused(self) -> None:
         # 50 pages is the limit of one search: what comes after them must not go missing without a word.
