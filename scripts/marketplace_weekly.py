@@ -17,7 +17,8 @@ What always holds:
 - A return that was on the list of the last good run is on the new one too, else nothing is used: without it the next
   run could Confirm the order at its full sale.
 - Each run goes on from the last good run, which carries the Confirmed marks. A run counts only once its folder has its
-  final name. A result that lacks a Confirmed figure of the last run, or of the Hub's file, is refused.
+  final name. A last run that is missing or damaged stops the job. A result that lacks a Confirmed figure of the last
+  run, or of the Hub's file, is refused.
 - The Hub's file changes only after that. It is written over in place and read back, and the file before it is kept.
   A copy that was cut short is put right by the next command.
 - The screen and the status file have codes, months and counts only. What the match said, which can hold the end of an
@@ -32,6 +33,7 @@ import contextlib
 import csv
 import hashlib
 import io
+import itertools
 import json
 import os
 import re
@@ -54,7 +56,7 @@ RUN_SCHEMA = "xb.marketplace_weekly.run.v1"
 STATUS_SCHEMA = "xb.marketplace_weekly.status.v1"
 HUB_COPY_SCHEMA = "xb.marketplace_weekly.hub_copy.v1"
 RECEIPT_FILE, RUN_FILE, SCREEN_FILE = "pulled_files.json", "run.json", "screen.txt"
-STATUS_FILE, STOP_FILE, HUB_COPY_FILE = "last_run_status.json", "last_stop.txt", "hub_copy.json"
+STATUS_FILE, STOP_FILE, HUB_COPY_FILE, NEWEST_FILE = "last_run_status.json", "last_stop.txt", "hub_copy.json", "newest_run.json"
 MANIFEST_FILE, MARGIN_FEED_FILE = "latest_manifest.json", "sales_margin_feed.json.gz"
 REPORTED_FILE, NET_SALES_FILE = marketplace_sales.REPORTED_FILE, marketplace_sales.NET_SALES_FILE
 
@@ -80,7 +82,7 @@ CODES = {
     "run_in_progress": (1, "Another run is busy. This one changed nothing."),
     "work_folder_error": (1, "A file in the work folder or the raw folder cannot be read or written."),
     "no_chain": (1, "There is no earlier run to go on from. A person gives the first one with start-from."),
-    "last_run_damaged": (1, "The last good run cannot be read. Put its folder back from the backup; do not start again without it."),
+    "last_run_damaged": (1, "The last good run is missing or cannot be read. Put its folder back from the backup; do not start again without it."),
     "confirmed_lost": (1, "The new result lacks a figure that was Confirmed before, so it is not used."),
     "not_a_result": (1, "That folder does not hold the result of a monthly run."),
     "wrong_returns": (1, "That is not a return list that the run by hand read."),
@@ -430,7 +432,7 @@ class PulledFiles:
     def check(self, month, today, max_age_days, last, fewer_ok=False):
         """Raise JobError unless the whole set can be used after the good run `last`.
 
-        Returns what the next run needs to know: {label: rows}, and the returns on the list.
+        Returns what the next run needs to know: {label: rows}, the returns on the list, and the time of the newest export.
         """
         self._check_complete(month)
         for f in self.files:
@@ -438,11 +440,14 @@ class PulledFiles:
         known = [f for f in self.files if f.checksum in last.reported.files]
         if known:
             raise JobError("already_used", "" if len(known) == len(self.files) else known[0].label)
-        if not 0 <= (today - self.pulled_on).days <= max_age_days or str(self.pulled_on) < (last.record["pulled_on"] or ""):
+        if not 0 <= (today - self.pulled_on).days <= max_age_days:
             raise JobError("old_export")
-        rows, returns = {}, set()
+        rows, returns, times = {}, set(), set()
         for f in self.files:
-            found = self._check_content(f)
+            found, exported = self._check_content(f)
+            if min(exported) <= last.exported:
+                raise JobError("old_export", f.label)
+            times |= exported
             rows[f.label] = len(found)
             if f.what == RETURNS:
                 returns = _returns(found)
@@ -452,7 +457,7 @@ class PulledFiles:
         if gone:
             raise JobError("returns_missing", f"{RETURNS}, {len(gone)} missing", "Not on the new return list:\n" + "\n".join(
                 f"order ..{order[-4:]}, return ..{number[-4:]}" for order, number in gone))
-        return rows, returns
+        return rows, returns, max(times)
 
     def _check_complete(self, month):
         wanted = [(RETURNS, None)]
@@ -476,31 +481,31 @@ class PulledFiles:
             raise JobError("file_incomplete", f.label)
 
     def _check_content(self, f):
-        """The rows of the file as the screen counts them."""
+        """The rows of the file as the screen counts them, and when it was exported."""
         try:
             rows, days, exported = _read_export(self._folder / f.name, f.what, f.label)
         except ms.StatementError as error:
             raise JobError("file_unreadable", f.label, str(error)) from None
         if not rows:
             raise JobError("empty_report", f.label)
-        if exported != {self.pulled_on}:
+        if {time.date() for time in exported} != {self.pulled_on}:
             raise JobError("old_export", f.label)
         if any(marketplace_sales.Month.of(day) != f.month for day in days):
             raise JobError("wrong_month", f.label)
         # Lazada's screen counts cancelled orders too, which its export leaves out. So there the last run is the measure.
         if len(rows) > f.on_screen or len(rows) < f.on_screen and f.what != LAZADA_PAYMENTS:
             raise JobError("rows_differ", f.label)
-        return rows
+        return rows, exported
 
 
 def _read_export(path, what, label):
-    """(rows as the screen counts them, the order dates, the days of the export) of one file.
+    """(rows as the screen counts them, the order dates, the times of the export) of one file.
 
     A return with several items has several rows, and is one on the screen: (return number, channel, order number).
     """
     rows, days, exported = set(), set(), set()
     for name, book, lines in ms.export_tables(path):
-        exported.add(ms.export_day(book, name))
+        exported.add(ms.export_time(book, name))
         header = None
         for n, cells in enumerate(lines, 1):
             if header is None:
@@ -562,7 +567,7 @@ class ShopeeOwnFiles:
         if ms.is_balance_report(path):
             ms.read_shopee_balance(path)
         else:
-            ms.read_shopee([path])
+            ms.read_shopee([path], [])  # an adjustment nobody knows yet is no reason to leave the file out: the match holds its order
 
     def used(self, check_done):
         """The files count as used once the check with them is done. Else the next run gets them again, beside newer ones."""
@@ -620,6 +625,7 @@ class GoodRun:
             self.net_sales = self._file(NET_SALES_FILE)
             self.reported = marketplace_sales.Reported.load(self._file(REPORTED_FILE).decode("utf-8"))
             self.returns = {(order, number) for order, number in self.record["returns"]}
+            self.exported = datetime.fromisoformat(self.record["exported"])  # the newest file of SiteGiant it is known to have read
             if self.record["schema"] != RUN_SCHEMA or self.record["run"] != self.id:
                 raise ValueError
         except (OSError, KeyError, TypeError, ValueError, ms.StatementError):
@@ -638,13 +644,19 @@ class RunHistory:
     _ID = re.compile(r"(\d{4,})-\d{8}")
 
     def __init__(self, work_folder, raw_folder):
-        self._runs, self._raw = work_folder / "runs", raw_folder
+        self._runs, self._raw, self._newest = work_folder / "runs", raw_folder, work_folder / NEWEST_FILE
 
     def last(self):
-        """The newest good run, or None when there is none. A damaged one is never passed over for an older one."""
-        if not self._runs.is_dir():
-            return None
-        runs = {int(match[1]): p for p in self._runs.iterdir() if (match := self._ID.fullmatch(p.name))}
+        """The newest good run, or None when there is none. A damaged or missing one is never passed over for an older one."""
+        there = self._runs.iterdir() if self._runs.is_dir() else ()
+        runs = {int(match[1]): p for p in there if (match := self._ID.fullmatch(p.name))}
+        with contextlib.suppress(FileNotFoundError):
+            newest = _json(self._newest.read_bytes()) or {}
+            match = self._ID.fullmatch(str(newest.get("run")))
+            if not match:
+                raise JobError("work_folder_error")
+            if int(match[1]) > max(runs, default=0):
+                raise JobError("last_run_damaged", newest["run"])
         return GoodRun(runs[max(runs)]) if runs else None
 
     def begin(self, last, day):
@@ -661,12 +673,13 @@ class RunHistory:
         return run, self._runs / (run + PARTIAL), self._raw / (run + PARTIAL)
 
     def commit(self, run, result, raw, record):
-        """Finish the run. The very last step gives its folder the final name."""
+        """Finish the run. It is good once its folder has the final name. The note of the newest run comes after that, never before."""
         files = {name: _sha((result / name).read_bytes()) for name in (REPORTED_FILE, NET_SALES_FILE)}
         _write_json(result / RUN_FILE, {"schema": RUN_SCHEMA, "run": run, "files": files, **record})
         if raw.exists():
             _patiently(lambda: os.rename(raw, self._raw / run))
         _patiently(lambda: os.rename(result, self._runs / run))
+        _write_json(self._newest, {"run": run})
         return GoodRun(self._runs / run)
 
 
@@ -675,6 +688,7 @@ class HubCopy:
 
     def __init__(self, hub_file, work_folder):
         self._hub, self._note, self._before = hub_file, work_folder / HUB_COPY_FILE, work_folder / "hub_before"
+        self._runs = work_folder / "runs"
 
     def pending(self, last):
         """Whether the last good run still has to reach the Hub. Not after somebody undid its copy."""
@@ -728,12 +742,25 @@ class HubCopy:
             state = "copied"
         else:
             state = "failed" if note["state"] == "copying" else "undone"
-            try:
-                NetSales(there)  # the file from before, or a whole one that somebody else put there since: both stay
-            except ValueError:
+            if _sha(there) != note["before"] and self._is_cut_short(there, note):  # a whole file of somebody else stays
                 self._put_back(note, self._kept(note), state)
         _write_json(self._note, {**note, "state": state})
         return {**note, "state": state}
+
+    def _is_cut_short(self, there, note):
+        """Whether the file is broken, or a mix of the new one and the one before it. Such a mix can still read as a whole file."""
+        try:
+            NetSales(there)
+        except ValueError:
+            return True
+        try:
+            new = (self._runs / note["run"] / NET_SALES_FILE).read_bytes()
+        except OSError:
+            new = b""
+        if _sha(new) != note["after"]:
+            raise JobError("last_run_damaged", note["run"])
+        pairs = list(itertools.zip_longest(self._kept(note), new))
+        return len(there) <= len(pairs) and all(byte in pair for byte, pair in zip(there, pairs))
 
     def _kept(self, note):
         try:
@@ -898,7 +925,7 @@ class WeeklyJob:
         run, result, raw = self._history.begin(last, self._now.date())
         try:
             pulled = pulled.copy_to(raw)
-            rows, returns = self._check(pulled, last, month, fewer_ok)
+            rows, returns, exported = self._check(pulled, last, month, fewer_ok)
             sales_files = autocount.copy_to(raw / "autocount", self._settings.first_day, NetSales(last.net_sales).read_on)
             feed = autocount.copy_margin_feed_to(raw / "autocount")
             receives, receive_rows = StockReceives(self._settings.stock_receives_folder).copy_newest_to(raw / "receives", last.record["rows"], fewer_ok)
@@ -916,7 +943,7 @@ class WeeklyJob:
             good = self._history.commit(run, result, raw, {
                 "previous": last.id, "made_at": self._now.isoformat(timespec="seconds"), "started_from_hand": False, "month": str(month),
                 "autocount_read_on": str(autocount.read_on), "pulled_on": str(pulled.pulled_on), "rows": {**last.record["rows"], **rows, **receive_rows},
-                "returns": sorted(returns),
+                "returns": sorted(returns), "exported": exported.isoformat(),
                 "orders_without_reason": facts.without_reason, "changed_after_confirmed": facts.changed_after_confirmed,
                 "run_again": facts.run_again, "shopee_used": sorted({*last.record["shopee_used"], *used}),
                 "shopee_checked_to": facts.shopee_checked[1] and str(facts.shopee_checked[1]), "shopee_note": shopee.note})
@@ -963,23 +990,24 @@ class WeeklyJob:
             raise JobError("not_a_result") from None
         if last and not _keeps(confirmed, _confirmed(last.reported.months)):
             raise JobError("confirmed_lost")
-        returns = self._returns_by_hand(return_list, files[REPORTED_FILE])
+        returns, exported = self._returns_by_hand(return_list, files[REPORTED_FILE])
         run, result, raw = self._history.begin(last, self._now.date())
         result.mkdir()
         for name, data in files.items():
             (result / name).write_bytes(data)
         self._history.commit(run, result, raw, {
-            "previous": last.id if last else None, "made_at": self._now.isoformat(timespec="seconds"), "started_from_hand": True, "month": None, "pulled_on": None,
+            "previous": last.id if last else None, "made_at": self._now.isoformat(timespec="seconds"), "started_from_hand": True, "month": None, "pulled_on": None, "exported": exported.isoformat(),
             "rows": last.record["rows"] if last else {}, "returns": sorted(returns), "shopee_used": last.record["shopee_used"] if last else []})
         return len(last.returns - returns) if last else 0
 
     @staticmethod
     def _returns_by_hand(path, reported):
-        """The returns on that list, when it is one that the run by hand read."""
+        """The returns on that list and when it was exported, when it is one that the run by hand read."""
         try:
             if _sha(Path(path).read_bytes()) not in marketplace_sales.Reported.load(reported.decode("utf-8")).files:
                 raise JobError("wrong_returns")
-            return _returns(_read_export(path, RETURNS, RETURNS)[0])
+            rows, _, exported = _read_export(path, RETURNS, RETURNS)
+            return _returns(rows), max(exported)
         except (JobError, OSError, ms.StatementError):
             raise JobError("wrong_returns") from None
 

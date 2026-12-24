@@ -68,8 +68,10 @@ SiteGiant is the source of the monthly figures, and no month needs Shopee's file
   - A refund can hold a few dollars more, for the parcel. They are left out when the rest is the price of some of the goods on the invoice in one way only. Otherwise they stay in, so the part can be a few dollars too large.
 - **The same return on SiteGiant's list counts once.** SiteGiant's figure stays, and the deduction only confirms it. When Shopee took back more than that return, the rest counts too.
 - **Money that Shopee gave back again** leaves the sale as it was.
-- **What the files do not say clearly is named and never guessed.** The order stays Provisional with `Shopee's own files do not show clearly what it took back after the payout`. That is only so for a kind of line nobody has seen yet, for two files that contradict each other, and when Shopee took back less than the return on SiteGiant's list or the coins for that return are not known.
-- **A closed return settles** by the deduction. Without one, the sale stands once the check has passed the return time of its order.
+- **A deduction means the same whichever file it comes from.** The income file alone gives an order the same net sale and the same mark as both files. The balance report alone does so too, except where the [Shopee coins](#shopee-coins) are needed: only the income file has them, so those orders stay Provisional. The control total needs both.
+- **What the files do not say clearly is named and never guessed.** The order stays Provisional with `Shopee's own files do not show clearly what it took back after the payout`. That is only so for a kind of line nobody has seen yet, for two files that contradict each other (also with the same total: one deduction with two dates, or in two lines), and when Shopee took back less than the return on SiteGiant's list or the coins for that return are not known.
+- **A deduction that was read always counts,** but its amount does not always tell how much of the sale it was. Then the order stays Provisional with `part of an order returned after the payout, valued by estimate`.
+- **A closed return settles** by its deduction. With several returns, only as many settle as there are deductions. The others wait until the check has passed the return time of the order: then the sale stands.
 - **Late charges get a name:** a late affiliate commission, for example, is no unknown adjustment any more.
 - **The coins** come from the income file. See [Shopee coins](#shopee-coins).
 
@@ -86,7 +88,7 @@ SiteGiant is the source of the monthly figures, and no month needs Shopee's file
 | `they end on <day>, before the month began` | Give newer files |
 | `<file> is the same file as <file>` | Give each file once |
 | `the income file and the balance report differ on <n> orders` | Ask finance to download both again. If they still differ, look at the named orders in Shopee. `shopee_own_files.csv` has both amounts |
-| `unknown line`, unknown sheets or columns | Shopee has something new. Find out what it means, then add it in `scripts/marketplace_statements.py` |
+| `unknown line`, `unknown adjustment`, unknown sheets or columns | Shopee has something new. Find out what it means, then add it in `scripts/marketplace_statements.py` |
 | `the balance after each line does not add up`, `the lines do not add up to the report's own totals` | The file was changed or is not complete. Ask finance to download it again |
 
 Vouchers that Shopee pays back to the shop and marketing packages belong to no order, so they are in no figure here.
@@ -111,7 +113,7 @@ Look them up by hand only without those files, or when the buyer paid more than 
 
 - **Later runs remember them** through `--previous`, so the next file needs only the new orders. A number that was typed wrong is corrected by giving that order again.
 - **An order that is not in the file** is not known. It is never taken as 0.
-- **Coins typed by hand win** over the ones from Shopee's income file.
+- **Shopee's income file wins** over coins typed by hand, also over those of an earlier run. The screen names each order where the two differ: `<n> orders have other Shopee coins typed in than Shopee's own file shows. The file counts: ..`. Nothing needs to be done about it.
 
 ### Margin per item
 
@@ -379,7 +381,8 @@ A set is refused, with the name of the report, when:
 - Shopee's report or the return list does not have exactly the rows of the screen. The return list counts returns, not items. Lazada's screen shows more than its file, because the file leaves cancelled orders out;
 - the return list lacks a return that the last good run had, also when it has as many as before. Without a closed return the next run would Confirm that order at its full sale. Its status and items may change;
 - Lazada's report has fewer rows than last time. When a person looked and it is right, give `--fewer-rows-ok`;
-- a file was not exported on the day of `pulled_on`, that day is more than `max_files_age_days` ago, or it is before the files of the last run;
+- a file was not exported on the day of `pulled_on`, or that day is more than `max_files_age_days` ago;
+- a file was not exported after the newest file of the last good run. SiteGiant writes the time into each file, so two sets of one day are told apart. After a run by hand it is the time of its return list. So export one whole set, and only then the next one;
 - an earlier run read one of the files.
 
 #### The list of goods received back
@@ -398,6 +401,7 @@ Put each new list into `stock_receives_folder` as `stock-receives-<anything>-<YY
 | `last_run_status.json` | How the last `run` ended: codes, months and counts only. `code` and `where` are of that run. The figures are of the last good run, named in `good_run` |
 | `last_stop.txt` | The words of the last stop. Private: they can hold the end of an order number |
 | `hub_before/`, `hub_copy.json` | The Hub's file from before each copy, and how far the last copy came |
+| `newest_run.json` | The name of the newest good run, so that a missing folder is noticed |
 | `trials/` | Results of `--no-hub`. Can be deleted |
 
 The raw folder has a copy of the files each run read, in a folder with the same name.
@@ -416,7 +420,7 @@ The screen has one plain sentence and a code. Exit code 0 is done, 1 not done, 2
 | `autocount_...` | Usually nothing: the next night brings new files. When it stays, look at the nightly sales extract |
 | `match_stopped` | Read `last_stop.txt`, then [When it stops](#when-it-stops) |
 | `no_chain` | Give the newest run by hand with `start-from` |
-| `last_run_damaged` | Put the folder of the newest run back from the backup. Do not go on from an older one: it does not know what was Confirmed since |
+| `last_run_damaged` | The folder of the named run is damaged or missing. Put it back from the backup. Do not go on from an older one: it does not know what was Confirmed since |
 | `confirmed_lost` | Do not work around it. A figure that was Confirmed would have changed without a word. Find out why first |
 | `hub_missing` | The shared drive is not there or the path is wrong. The job never makes a new file there |
 | `hub_has_more` | Somebody put a newer file on the Hub by hand. Give the folder of that run with `start-from`, then run with a new set |
