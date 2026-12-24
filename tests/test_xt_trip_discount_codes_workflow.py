@@ -4307,6 +4307,10 @@ class XtFollowUpRowsTests(XtBase):
                      "each only if it still reads as X11 wrote it", "put back only the column letters X11 changed, and only "
                      "if the column was deleted", "If another column is gone in place of `Trip status`, stop and report"):
             self.assertIn(text, x11)
+        # X16 is undone first, and why: its item 8 sentence still sends people to the column. Before anything is written.
+        first = x11.index("If X16 ran, undo X16 first (its rollback column), because its sentence in item 8 tells people to "
+                          "pick Cancelled in `Trip status`, which does nothing once X12 is rolled back")
+        self.assertLess(first, x11.index("By the sheet rollback rules below"))
         self.assertIn("a column by its header", self.sheet_rollbacks()[2]["2"])
         # Why a column left standing is safe: the workflow reads only the columns its layout names.
         self.assertIn("adding other columns is fine", RUNBOOK.read_text(encoding="utf-8"))
