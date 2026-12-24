@@ -64,7 +64,8 @@ FRAMES = [
     ("filterone", 1400), ("filterone", 375), ("filterlone", 1400), ("filterall", 1400), ("approveall", 1400),
     ("mix", 1400), ("mix", 375), ("midnight", 1400), ("nosup", 1400), ("suphead", 1400), ("nolists", 1400), ("listhead", 1400),
     ("lostsup", 1400), ("lostlists", 1400), ("lostcode", 1400), ("lostall", 1400), ("raceall", 1400), ("moved", 1400),
-    ("nocode", 1400), ("doubletap", 1400),
+    ("nocode", 1400), ("doubletap", 1400), ("midnightweek", 1400), ("doubled", 1400),
+    ("undoheld", 1400), ("undotwice", 1400), ("undonosup", 1400), ("undolostlists", 1400),
 ]
 READS = [{"spreadsheetId": ONE, "range": "'Approvals'"}, {"spreadsheetId": ONE, "range": "'Suppliers'"},
          {"spreadsheetId": ONE, "range": "'Lists'"}]
@@ -567,6 +568,14 @@ class PageInChrome(unittest.TestCase):
         self.assertEqual(self.ticked("midnight"), ["J2", "J3"])
         self.assertIn("Approved 2 invoices.", r["msg"])
 
+    def test_approve_all_after_midnight_keeps_a_drawn_row_whose_due_choice_changed(self):
+        # "Next 7 days" shows the row due on 24 Dec. An hour later it is past due, but it is still on screen, so it is taken.
+        r = self.r[("midnightweek", 1400)]
+        self.assertIn("These are the 2 on screen.", r["allDialog"])
+        self.assertIn("EX-3003", r["allDialog"])
+        self.assertEqual(self.ticked("midnightweek"), ["J4", "J5"])
+        self.assertIn("Approved 2 invoices.", r["msg"])
+
     def test_every_filter_shows_its_rows_and_approve_all_follows(self):
         # Today is 24 Dec 2026: the 23rd is past due, the 31st is the last of the next 7 days, 1 Jan is later.
         want = {"Past due": ("301 302", 2), "Next 7 days": ("303 304", 2), "Later": ("305", 1), "No due date": ("306", 1),
@@ -615,6 +624,24 @@ class PageInChrome(unittest.TestCase):
         self.assertIn("invoice EX-3003, S$30.00, because it is no longer waiting", r["msg"])
         self.assertIn("invoice TT-3005, S$50.00, because it is no longer waiting (now HELD).", r["msg"])
         self.assertIn("Approved 3 invoices.", r["msg"])
+
+    def test_a_row_that_is_in_the_sheet_twice_is_never_ticked(self):
+        r = self.r[("doubled", 1400)]
+        self.assertEqual(self.ticked("doubled"), ["J3", "J4", "J5", "J6", "J7"])
+        self.assertIn("invoice EX-3001, S$10.00, because the row is missing or doubled in the Sheet.", r["msg"])
+
+    def test_an_undo_is_refused_when_the_invoice_is_no_longer_posted(self):
+        for scn, now in (("undoheld", "HELD"), ("undotwice", "POSTED")):
+            with self.subTest(scn):
+                self.assertEqual(self.ticked(scn), [])
+                self.assertIn(f"invoice EC-3009, S$90.00, because it is no longer posted (now {now}).", self.r[(scn, 1400)]["msg"])
+
+    def test_an_undo_needs_neither_table(self):
+        # The sync cancels a posted bill without the supplier table or the lists.
+        for scn in ("undonosup", "undolostlists"):
+            with self.subTest(scn):
+                self.assertEqual(self.ticked(scn), ["K10"])
+                self.assertIn("Undo asked for 1 invoice.", self.r[(scn, 1400)]["msg"])
 
     def test_a_row_that_moved_while_writing_is_reported(self):
         r = self.r[("moved", 1400)]

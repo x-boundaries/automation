@@ -41,13 +41,13 @@ CLAUDE_LIMITS = ROOT / "tests" / "fixtures" / "fake_sample_limits.js"
 RULES_SLOT = '<script type="text/plain" id="askRules"></script>'
 FIGURES = ("in", "out", "instart", "outstart", "inhide")
 SCENARIOS = FIGURES + ("savedates", "cleardates", "savenotes", "savefails", "notes", "filters", "nodb", "ask",
-                       "gate", "nofolder", "nomcp", "testfeed", "fresh", "late", "old", "failed", "paid", "many", "sorts")
+                       "gate", "nofolder", "nomcp", "testfeed", "fresh", "late", "old", "failed", "paid", "many", "sorts", "credit")
 VIEWS = ("Money in", "Money out", "Notes", "customer", "supplier")
 STAMP = re.compile(r"^2026-11-17T06:4\d:\d\d\.\d{3}Z$")
 
 
-def feed_script():
-    """The made-up file as the page downloads it. The page refuses an all-zero run id, so the live one gets another."""
+def feeds():
+    """The made-up file and its variants. The page refuses an all-zero run id, so every file but the first gets another."""
     feed = json.loads(FEED.read_text(encoding="utf-8"))
     live = dict(copy.deepcopy(feed), run_id="a1b2c3d4" * 4)
     many = copy.deepcopy(live)
@@ -57,7 +57,16 @@ def feed_script():
         code = f"DEBT-M{n:02d}"
         many["ar"]["parties"].append(dict(party, code=code, name=f"Example Many {n:02d}"))
         many["ar"]["docs"].append(dict(doc, party=code, doc_no=f"IV-7{n:03d}"))
-    files = {"test": feed, "live": live, "paid": dict(live, ap_payments_recorded=True), "many": many}
+    credit = copy.deepcopy(live)  # the made-up file has no supplier credit: this one has
+    del credit["ap"]["totals"]
+    note = next(d for d in credit["ar"]["docs"] if d["type"] == "CN")
+    credit["ap"]["docs"].append(dict(note, side="ap", party="CRED-B03", doc_no="CN-0599", outstanding=-45.5, outstanding_doc=-45.5, original_doc=-45.5))
+    return {"test": feed, "live": live, "paid": dict(live, ap_payments_recorded=True), "many": many, "credit": credit}
+
+
+def feed_script():
+    """The files as the page downloads them."""
+    files = feeds()
     packed = {k: base64.b64encode(gzip.compress(json.dumps(v).encode("utf-8"), mtime=0)).decode("ascii") for k, v in files.items()}
     return "window.__ARAP_FEED = " + json.dumps(packed) + ";\n"
 
@@ -118,16 +127,17 @@ class PageInChrome(unittest.TestCase):
         assert page.count(good) == 1
         cls.faulty = run(page.replace(good, "a.month[k] += c + (k ? 1 : 0);"), [("in", 1400), ("out", 1400)])
 
-    def docs(self, side, keep=lambda d: True):
-        return [d for d in json.loads(FEED.read_text(encoding="utf-8"))[side]["docs"] if keep(d)]
+    def docs(self, side, keep=lambda d: True, feed="live"):
+        return [d for d in feeds()[feed][side]["docs"] if keep(d)]
 
     def test_the_headline_and_the_first_figure_say_the_right_amounts(self):
         # Worked out here from the made-up file, not read back from the page.
         cuts = {"in": ("ar", lambda d: True), "out": ("ap", lambda d: True), "instart": ("ar", lambda d: d["doc_date"] >= "2026-08-15"),
-                "outstart": ("ap", lambda d: d["doc_date"] >= "2026-05-01"), "inhide": ("ar", lambda d: d["party"] != "DEBT-WEB")}
+                "outstart": ("ap", lambda d: d["doc_date"] >= "2026-05-01"), "inhide": ("ar", lambda d: d["party"] != "DEBT-WEB"),
+                "credit": ("ap", lambda d: True)}
         for scn, (side, keep) in cuts.items():
             with self.subTest(scn):
-                docs, said = self.docs(side, keep), self.r[(scn, 1400)]["said"]
+                docs, said = self.docs(side, keep, "credit" if scn == "credit" else "live"), self.r[(scn, 1400)]["said"]
                 bills = [d for d in docs if d["outstanding"] > 0]
                 owed, late = sum(d["outstanding"] for d in docs), sum(d["outstanding"] for d in bills if d["days_past_due"] > 0)
                 self.assertNotIn(len({owed, late, sum(d["outstanding"] for d in bills)}), (0, 1))

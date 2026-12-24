@@ -178,6 +178,12 @@
     // without one of the two tables, what the page checks again before it writes, and a double tap.
     mix: { mix: true, steps: ["everyFilter"] },
     midnight: { mix: true, steps: ["filterPastDue", "midnight", "openAll", "confirm"] },
+    // The row due today is on screen under "Next 7 days", and past due by the time of the press.
+    midnightweek: { mix: true, steps: ["filterNextDays", "midnight", "openAll", "confirm"] },
+    // A row that is in the Sheet twice; an undo of an invoice that is no longer posted, or already asked; an undo without a table.
+    doubled: { mix: true, steps: ["openAll", "doubleRow", "confirm"] },
+    undoheld: { mix: true, steps: ["openUndo", "holdPosted", "confirm"] }, undotwice: { mix: true, steps: ["openUndo", "undoElsewhere", "confirm"] },
+    undonosup: { mix: true, broken: "Suppliers", steps: ["openUndo", "confirm"] }, undolostlists: { mix: true, steps: ["openUndo", "loseLists", "confirm"] },
     nosup: { mix: true, broken: "Suppliers", steps: ["openAll", "confirm"] }, suphead: { mix: true, broken: "Suppliers header", steps: ["openAll", "confirm"] },
     nolists: { mix: true, broken: "Lists", steps: ["openAll", "confirm"] }, listhead: { mix: true, broken: "Lists header", steps: ["openAll", "confirm"] },
     lostsup: { mix: true, steps: ["openCourier", "loseSuppliers", "confirm"] }, lostlists: { mix: true, steps: ["openCourier", "loseLists", "confirm"] },
@@ -363,8 +369,13 @@
       out.late = each("#work td[data-l=Due] .under", function (n) { return n.closest("tr").getAttribute("data-row").slice(-3) + " " + n.textContent; });
     },
     filterPastDue: async function () { choose(filter("due"), "Past due"); await sleep(5); },
+    filterNextDays: async function () { choose(filter("due"), "Next 7 days"); await sleep(5); },
     midnight: async function () { off += 3600000; },
     openCourier: async function () { q("[data-approve=courier-fake0000000304]").click(); await sleep(20); },
+    doubleRow: async function () { tabs[ONE].Approvals.push(tabs[ONE].Approvals[1].slice()); },
+    openUndo: async function () { await view("Posted"); q("[data-undo=courier-fake0000000309]").click(); await sleep(20); },
+    holdPosted: async function () { poke("Approvals", 10, HEAD, "status", "HELD"); },
+    undoElsewhere: async function () { poke("Approvals", 10, HEAD, "undo", true); },
     loseSuppliers: async function () { breakTab("Suppliers"); },
     loseLists: async function () { breakTab("Lists header"); },
     codesOpen: async function () { await openCodes("courier-fake0000000304"); },

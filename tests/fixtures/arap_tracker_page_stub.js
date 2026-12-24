@@ -9,7 +9,7 @@
   "use strict";
   var MARKER = "NOTE-MARKER-7Q9";
   var S = {
-    in: { side: "ar" }, out: { side: "ap" },
+    in: { side: "ar" }, out: { side: "ap" }, credit: { feed: "credit", side: "ap" },
     instart: { side: "ar", dates: { ar_start_date: "2026-08-15", ap_start_date: null } },
     outstart: { side: "ap", dates: { ar_start_date: null, ap_start_date: "2026-05-01" } },
     inhide: { side: "ar", hide: true },
