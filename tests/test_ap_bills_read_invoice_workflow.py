@@ -100,8 +100,14 @@ async function run(c) {
     },
     async crypto(node, items) {
       const p = node.parameters;
-      return [items.map((item) => ({ ...item, json: { ...item.json, [p.dataPropertyName]:
-        crypto.createHash(p.type).update(Buffer.from(item.binary[p.binaryPropertyName].data, 'base64')).digest(p.encoding) } }))];
+      if (c.hash === 'fails') throw new Error('hash failed');
+      if (p.action !== 'hash' || p.binaryData !== true) throw new Error('Crypto settings not known');
+      // Once it has hashed a file, n8n's Crypto step does not pass that file on (CryptoV1.node.ts, binaryProcessed).
+      return [items.map((item) => {
+        if (!item.binary || !item.binary[p.binaryPropertyName]) throw new Error('no binary');
+        return { json: { ...item.json, [p.dataPropertyName]:
+          crypto.createHash(p.type).update(Buffer.from(item.binary[p.binaryPropertyName].data, 'base64')).digest(p.encoding) } };
+      })];
     },
     async httpRequest(node, items) {
       const p = node.parameters;
@@ -149,16 +155,30 @@ async function run(c) {
       log.alerts.push({ to: node.parameters.workflowId.value, sent });
       return [[{ json: c.alert_answer || { ok: true, outcome: 'sent', code: '' } }]];
     },
+    // Combine by position (Merge v3): item 1 of each input becomes one item, with the fields and the files of both.
+    async merge(node, first, second) {
+      const p = node.parameters;
+      if (node.typeVersion !== 3 || p.mode !== 'combine' || p.combineBy !== 'combineByPosition' || Object.keys(p.options).length) throw new Error('Merge settings not known');
+      return [first.slice(0, second.length).map((item, i) => ({ json: { ...item.json, ...second[i].json }, binary: { ...item.binary, ...second[i].binary } }))];
+    },
     async noOp(node, items) { return [items]; },
   };
-  async function go(name, items) {
+  const waiting = {};
+  async function go(name, given, input = 0) {
     const node = nodes[name];
     const kind = node.type.split('.').pop();
     if (!steps[kind]) throw new Error('step kind not known: ' + node.type);
+    let inputs = [given];
+    if (kind === 'merge') {
+      waiting[name] = { ...waiting[name], [input]: given };
+      if (!(waiting[name][0] && waiting[name][1])) return;
+      inputs = [waiting[name][0], waiting[name][1]];
+      delete waiting[name];
+    }
     log.ran.push(name);
     let out;
     try {
-      out = await steps[kind](node, items);
+      out = await steps[kind](node, ...inputs);
     } catch (error) {
       if (!/^continue(Error|Regular)Output$/.test(node.onError)) throw new Error(name + ': ' + error.message);
       if (/not known|unexpected call|not executed|no such node|expects/.test(error.message)) throw error;
@@ -173,7 +193,7 @@ async function run(c) {
     for (let i = 0; i < out.length; i += 1) {
       if (!out[i].length) continue;
       if (node.onError === 'continueErrorOutput' && i === out.length - 1 && !(links[i] || []).length) throw new Error('error output not wired: ' + name);
-      for (const link of links[i] || []) await go(link.node, out[i]);
+      for (const link of links[i] || []) await go(link.node, out[i], link.index);
     }
   }
   const trigger = workflow.nodes.find((n) => n.type.endsWith('.executeWorkflowTrigger'));
@@ -181,6 +201,8 @@ async function run(c) {
   const start = c.input.map((given) => ({ json: Object.fromEntries(fields.map((f) => [f, f in given ? given[f] : null])) }));
   done[trigger.name] = start;
   for (const link of workflow.connections[trigger.name].main[0]) await go(link.node, start);
+  // n8n runs a half-filled Merge at the very end. Its empty output would then be the answer of the whole workflow.
+  if (Object.keys(waiting).length) throw new Error('left waiting: ' + Object.keys(waiting));
   return { forms: last.map((item) => item.json), ...log };
 }
 
@@ -249,6 +271,14 @@ BLANK = [""] * len(SHEET_HEAD)
 def total_row(quantity="", amount="") -> list:
     row = list(BLANK)
     row[7], row[11] = quantity, amount
+    return row
+
+
+def sheet_cells(**cells) -> list:
+    """An otherwise empty row: c4=... fills column 4."""
+    row = list(BLANK)
+    for name, value in cells.items():
+        row[int(name[1:])] = value
     return row
 
 
@@ -545,6 +575,83 @@ class ExcelTests(Case):
         form = self.one(read_sheet([SHEET_HEAD, sheet_row(0)], data=XLSX_BYTES + b" xl/worksheets/sheet2.xml"))
         self.assertEqual(([], {("more_sheets", "file", None)}), (form["problems"], codes(form)))
 
+    def test_an_old_excel_file_always_says_that_one_sheet_was_read(self) -> None:
+        old = bytes.fromhex("d0cf11e0a1b11ae1") + bytes(600)
+        form = self.one(read_sheet([SHEET_HEAD, sheet_row(0)], name="INV#70001.XLS", data=old))
+        self.assertEqual(("read", [], {("more_sheets", "file", None)}), (form["outcome"], form["problems"], codes(form)))
+        named = self.one(read_sheet([SHEET_HEAD, sheet_row(0)], name="INV#70001.XLS", data=old, layout={"sheet": "Sheet1"}))
+        self.assertEqual(set(), codes(named))
+
+    def test_every_total_row_is_checked(self) -> None:
+        two = [SHEET_HEAD, sheet_row(0), sheet_row(1)]  # 4 + 4 pieces, 6000 + 6000
+        pieces, off = sheet_cells(c4="Total pieces", c7=8), ("total_off", "total", None)
+        for name, rows, total, wanted in (
+                ("amount and pieces in two rows", [*two, sheet_cells(c4="TOTAL", c11=12000), pieces], "12000", set()),
+                ("a wrong amount above the pieces", [*two, sheet_cells(c4="TOTAL", c11=12500), pieces], "12500", {off}),
+                ("a wrong amount without words", [*two, sheet_cells(c11=800), pieces], "800", {off}),
+                ("the last total counts", [*two, sheet_cells(c4="Subtotal", c11=12000), sheet_cells(c4="FREIGHT", c11=800),
+                                           sheet_cells(c4="TOTAL", c7=8, c11=12800)], "12800", set()),
+                ("freight inside a higher total", [*two, sheet_cells(c4="FREIGHT", c11=800), sheet_cells(c4="Total", c11=12800),
+                                                   sheet_cells(c4="Grand Total", c7=8, c11=12800)], "12800", set()),
+                ("a total for each block", [SHEET_HEAD, sheet_row(0), sheet_cells(c4="Subtotal", c7=4, c11=6000), sheet_row(1),
+                                            sheet_cells(c4="Subtotal", c7=4, c11=6000), sheet_cells(c4="TOTAL", c7=8, c11=12000)], "12000", set()),
+                ("a wrong block above a right total", [SHEET_HEAD, sheet_row(0), sheet_cells(c4="Subtotal", c7=5, c11=6100), sheet_row(1),
+                                                       sheet_cells(c4="TOTAL", c7=8, c11=12000)], "12000",
+                 {("total_off", "sheet row 3", None), ("pieces_off", "sheet row 3", None)})):
+            with self.subTest(name):
+                form = self.one(read_sheet(rows))
+                self.assertEqual((total, "8", wanted), (form["total"], form["printed_pieces"], codes(form)))
+                self.assertEqual({code for code, _, _ in wanted}, set(form["problems"]))
+
+    def test_the_total_of_a_file_with_several_invoices_is_checked(self) -> None:
+        rows = [SHEET_HEAD, sheet_row(0, 70001), sheet_row(1, 70002)]
+        pieces = sheet_cells(c4="Total pieces", c7=8)
+        for name, more, wanted in (
+                ("right", [sheet_cells(c4="TOTAL", c11=12000), pieces], set()),
+                ("wrong", [sheet_cells(c4="TOTAL", c11=99999), pieces], {("total_off", "total", None)}),
+                ("a charge without an invoice number", [sheet_cells(c4="FREIGHT", c11=800), sheet_cells(c4="TOTAL", c11=12800)],
+                 {("total_off", "charges", None)})):
+            with self.subTest(name):
+                forms = self.forms(read_sheet(rows + more, "x.XLSX"))
+                self.assertEqual([wanted] * 2, [codes(form) for form in forms])
+                self.assertEqual([sorted({code for code, _, _ in wanted})] * 2, [form["problems"] for form in forms])
+
+    def test_a_cell_nobody_understands_is_named(self) -> None:
+        """An empty field means "not in the file", so a cell that is there but was not understood must be named."""
+        dated = [*SHEET_HEAD, "Invoice Date"]
+        due = [*SHEET_HEAD, "Due Date"]
+        plain = [SHEET_HEAD, sheet_row(0, currency="")]
+        for name, rows, field, wanted in (
+                ("US$ as currency", [SHEET_HEAD, sheet_row(0, currency="US$")], "currency", "currency"),
+                ("a sign beside the total", [*plain, sheet_cells(c9="US$", c11=6000)], "currency", "currency"),
+                ("two currencies beside the totals", [*plain, sheet_cells(c4="TOTAL", c9="JPY", c11=6000),
+                                                      sheet_cells(c4="TOTAL", c9="USD", c11=6000)], "currency", "currency"),
+                ("a typed date", [dated, [*sheet_row(0), "05/11/2026"]], "invoice_date", "invoice_date"),
+                ("a date that does not exist", [dated, [*sheet_row(0), "2026-13-45"]], "invoice_date", "invoice_date"),
+                ("two dates", [dated, [*sheet_row(0), "2026-11-05"], [*sheet_row(1), "2026-11-06"]], "invoice_date", "invoice_date"),
+                ("a typed due date", [due, [*sheet_row(0), "end of November 2026"]], "due_date", "due_date"),
+                ("a total with its currency", [SHEET_HEAD, sheet_row(0), sheet_cells(c4="TOTAL", c11="JPY 6,000")], "total", "total"),
+                ("an Excel error as total", [SHEET_HEAD, sheet_row(0), sheet_cells(c4="TOTAL", c11="#REF!")], "total", "total"),
+                ("a total too long to be exact", [SHEET_HEAD, sheet_row(0), sheet_cells(c4="TOTAL", c11=1e22)], "total", "total"),
+                ("pieces with their unit", [SHEET_HEAD, sheet_row(0), sheet_cells(c4="TOTAL", c7="4 PCS")], "printed_pieces", "printed_pieces")):
+            with self.subTest(name):
+                form = self.one(read_sheet(rows))
+                self.assertEqual(("read", "", {("not_read", wanted, None)}), (form["outcome"], form[field], codes(form)))
+        # What was understood, or is really not there, is not named.
+        beside = self.one(read_sheet([*plain, sheet_cells(c4="TOTAL", c9="JPY", c11=6000)]))
+        self.assertEqual(("JPY", set()), (beside["currency"], codes(beside)))
+        label = self.one(read_sheet([*plain, sheet_cells(c7="PCS", c9="TOTAL", c11=6000)]))
+        self.assertEqual(("", "6000.00", set()), (label["currency"], label["total"], codes(label)))
+
+    def test_a_line_without_an_invoice_number_is_refused(self) -> None:
+        form = self.one(read_sheet([SHEET_HEAD, sheet_row(0), sheet_row(1, invoice="")]))
+        self.assertEqual(("cannot_read", "invoice_number_missing", []), (form["outcome"], form["reason"], form["lines"]))
+        self.assertEqual({("invoice_number_missing", "invoice_no", 3)}, codes(form))
+
+    def test_a_minus_sum_is_a_credit_note(self) -> None:
+        form = self.one(read_sheet([SHEET_HEAD, sheet_row(0, quantity=-2), sheet_row(1, quantity=1)]))
+        self.assertEqual(("credit_note", "-1500", []), (form["document_type"], form["goods_total"], form["problems"]))
+
     def test_the_same_file_gives_the_same_form(self) -> None:
         rows = [SHEET_HEAD] + [sheet_row(i) for i in range(200)] + [total_row(800)]
         first, second = self.one(read_sheet(rows)), self.one(read_sheet(rows))
@@ -708,6 +815,66 @@ class PdfTests(Case):
         form = self.one(read_pdf(answer(slightly_off), answer(badly_off)))
         self.assertEqual(("claude-haiku-5-5", "879.50"), (form["model"], form["total"]))
 
+    def test_the_answer_with_all_its_lines_is_kept(self) -> None:
+        # Three wrong references are three notes, one lost line only two. The lost line still is the worse answer.
+        whole = draft(references=[{"label": "PO", "value": "PO:90007%d" % i} for i in range(3)])
+        half = draft(lines=DRAFT["lines"][:1], charges=[])
+        for first, second, model in ((whole, half, "claude-haiku-5-5"), (half, whole, "claude-sonnet-5-6")):
+            with self.subTest(model):
+                form = self.one(read_pdf(answer(first), answer(second)))
+                self.assertEqual((3, model), (len(form["lines"]), form["model"]))
+        # Neither adds up: the one with more lines, since a person can strike out a line but cannot see a missing one.
+        wrong = draft(references=whole["references"], total="1.00")
+        form = self.one(read_pdf(answer(wrong), answer(half)))
+        self.assertEqual((3, "claude-haiku-5-5"), (len(form["lines"]), form["model"]))
+
+    def test_the_stronger_model_wins_a_draw(self) -> None:
+        same = answer(draft(references=[{"label": "PO", "value": "PO:900010"}]))
+        self.assertEqual("claude-sonnet-5-6", self.one(read_pdf(same, same))["model"])
+
+    def test_a_number_that_lost_a_part_is_not_found(self) -> None:
+        for cut in ("70001", "XI70001", "0001", "EXI7000"):
+            with self.subTest(cut):
+                wrong = answer(draft(invoice_no=cut))
+                self.assertEqual({("not_in_pdf", "invoice_no", None), ("file_name_differs", "invoice_no", None)},
+                                 codes(self.one(read_pdf(wrong, wrong))))
+        # 1/15/2026 stands inside 11/15/2026.
+        wrong = answer(draft(due_date="2026-01-15", due_date_printed="1/15/2026"))
+        form = self.one(read_pdf(wrong, wrong))
+        self.assertEqual(("", {("not_in_pdf", "due_date", None)}), (form["due_date"], codes(form)))
+        # The text of a PDF has no gap between a label and its date.
+        page = PAGE.replace("9/16/2026Invoice Date", "Invoice Date9/16/2026")
+        self.assertEqual(set(), codes(self.one(read_pdf(answer(DRAFT), pages=[page]))))
+
+    def test_the_currency_must_be_printed(self) -> None:
+        no_code = PAGE.replace("Currency: USD", "Currency: $")
+        for name, currency, page, wanted, asked in (
+                ("another one is printed", "EUR", PAGE, ("EUR", {("not_in_pdf", "currency", None)}), 2),
+                ("left empty", "", PAGE, ("", {("currency_unsure", "currency", None)}), 1),
+                ("not a code", "US$", PAGE, ("", {("not_read", "currency", None)}), 1),
+                ("only a sign is printed", "USD", no_code, ("USD", {("currency_unsure", "currency", None)}), 1),
+                ("part of a word", "USD", no_code + " USDA", ("USD", {("currency_unsure", "currency", None)}), 1),
+                ("a scan", "USD", "", ("USD", {("scan", "pages", None)}), 1),
+                ("a scan, left empty", "", "", ("", {("scan", "pages", None), ("currency_unsure", "currency", None)}), 1)):
+            with self.subTest(name):
+                given = answer(draft(currency=currency))
+                result = read_pdf(given, given, pages=[page])
+                form = self.one(result)
+                self.assertEqual((wanted, asked), ((form["currency"], codes(form)), len(result["http"]) - 1))
+
+    def test_a_printed_value_that_was_not_understood_is_named(self) -> None:
+        for change, wanted in (({"invoice_date": ""}, "invoice_date"), ({"due_date": "", "due_date_printed": "end of month"}, "due_date")):
+            with self.subTest(wanted):
+                form = self.one(read_pdf(answer(draft(**change))))
+                self.assertEqual(("", {("not_read", wanted, None)}), (form[wanted], codes(form)))
+        self.assertEqual(set(), codes(self.one(read_pdf(answer(draft(due_date="", due_date_printed=""))))))
+
+    def test_a_discount_on_a_line_without_an_amount_is_named(self) -> None:
+        open_line = answer(draft(lines=[line("830001", "3.00", "119.50", "", "35%"), *DRAFT["lines"][1:]]))
+        form = self.one(read_pdf(open_line, open_line))
+        self.assertEqual("", form["lines"][0]["discount"])
+        self.assertIn(("not_read", "discount", 1), codes(form))
+
     def test_a_date_must_fit_what_is_printed(self) -> None:
         for change in ({"invoice_date": "2026-09-17"}, {"invoice_date": "2026-16-09"},
                        {"invoice_date": "2026-10-16", "invoice_date_printed": "10/16/2026"}):
@@ -720,7 +887,7 @@ class PdfTests(Case):
     def two_hundred(self) -> tuple[dict, str]:
         lines = [line(str(500000 + i), "2", "10.%02d" % (i % 100), "%.2f" % (2 * (10 + (i % 100) / 100))) for i in range(200)]
         total = "%.2f" % sum(Decimal(entry["amount"]) for entry in lines)
-        page = "EXI70001 9/16/2026 11/15/2026 SO-900001 PO:900009 0.00\n" + "\n".join(
+        page = "EXI70001 9/16/2026 11/15/2026 SO-900001 PO:900009 USD 0.00\n" + "\n".join(
             "%s EXAMPLE %s 2 ea %s %s" % (e["supplier_item"], e["supplier_item"], e["unit_price"], e["amount"]) for e in lines)
         return draft(lines=lines, charges=[], goods_total=total, discount_total="", total=total), page + "\nTotal " + total
 
@@ -738,8 +905,9 @@ class PdfTests(Case):
         self.assertEqual(("cannot_read", "cut_off", ["cut_off"], []),
                          (result["outcome"], result["reason"], result["problems"], result["lines"]))
         # Even a cut that happens to leave a whole form behind is not trusted.
-        whole = self.one(read_pdf(answer(form, "max_tokens"), answer(form, "max_tokens"), pages=[page]))
-        self.assertEqual("cannot_read", whole["outcome"])
+        for stop in ("max_tokens", "model_context_window_exceeded"):
+            whole = self.one(read_pdf(answer(form, stop), answer(form, stop), pages=[page]))
+            self.assertEqual(("cannot_read", "cut_off"), (whole["outcome"], whole["reason"]), stop)
         # The model stops early and calls it finished: the sums give it away.
         short = self.one(read_pdf(answer({**form, "lines": form["lines"][:150]}), answer({**form, "lines": form["lines"][:150]}), pages=[page]))
         self.assertEqual(["line_sum_off", "total_off"], short["problems"])
@@ -760,7 +928,7 @@ class PdfTests(Case):
         lines = [line("900X001", "12", "47.00", "366.60", "35%"), line("900X002", "14", "31.30", "284.83", "35.0"),
                  line("900X003", "10", "21.00", "113.40", "40+10%")]
         page = ("FATTURA N.DOCUMENTO 4417 DATA DOCUMENTO 05/10/2026\n900X001 12,00 47,00 35,0 366,60\n900X002 14,00 31,30 35,0 284,83\n"
-                "900X003 10,00 21,00 40+10 113,40\nNETTO MERCE IMPORTO SCONTI 764,83 447,37\nTOTALE 764,83 SCADENZE 31/01/2027")
+                "900X003 10,00 21,00 40+10 113,40\nNETTO MERCE IMPORTO SCONTI 764,83 447,37\nTOTALE EUR 764,83 SCADENZE 31/01/2027")
         form = self.one(read_pdf(answer(draft(
             invoice_no="4417", invoice_date="2026-10-05", invoice_date_printed="05/10/2026", due_date="2027-01-31",
             due_date_printed="31/01/2027", currency="EUR", references=[], lines=lines, charges=[], goods_total="764.83",
@@ -802,6 +970,12 @@ class PdfTests(Case):
             with self.subTest(name):
                 form = self.one(read_pdf(answer(DRAFT), answer(DRAFT), name=name))
                 self.assertEqual(["file_name_differs"] if differs else [], form["problems"])
+        # INV or Invoice may touch the number. Any other letters before it make it another number.
+        short = answer(draft(invoice_no="70001"))
+        page = PAGE.replace("EXI70001", "70001 ")
+        for name, differs in (("INV70001.pdf", False), ("Invoice 70001.pdf", False), ("InvoiceNo70001.pdf", False), ("EXI70001.pdf", True)):
+            with self.subTest(name):
+                self.assertEqual(["file_name_differs"] if differs else [], self.one(read_pdf(short, short, pages=[page], name=name))["problems"])
         slash = draft(invoice_no="EX/2026/0012")
         page = PAGE.replace("EXI70001", "EX/2026/0012")
         self.assertEqual([], self.one(read_pdf(answer(slash), pages=[page], name="EX-2026-0012.pdf"))["problems"])
@@ -869,6 +1043,12 @@ class FailureTests(Case):
         result = run_case(http={"Download File From Drive": [{"error": "503 secret words"}] * 3})
         self.assertEqual(("failed", "drive"), tuple(self.one(result)[k] for k in ("outcome", "reason")))
         self.check_alert(result, "drive")
+
+    def test_a_fingerprint_that_fails(self) -> None:
+        # The join must still get both of its inputs: a form and one alert, never an empty answer.
+        result = read_sheet([SHEET_HEAD, sheet_row(0)], hash="fails")
+        self.assertEqual(("failed", "reader"), tuple(self.one(result)[k] for k in ("outcome", "reason")))
+        self.check_alert(result, "reader")
 
     def test_the_caller_can_hold_the_alert_back(self) -> None:
         down = [{"error": "529"}] * 3
@@ -951,6 +1131,17 @@ class ExportTests(unittest.TestCase):
         timeouts = {n["name"]: n["parameters"]["options"]["timeout"] for n in self.workflow["nodes"] if n["type"].endswith(".httpRequest")}
         self.assertEqual({600000}, {v for k, v in timeouts.items() if k.startswith("Ask")})
 
+    def test_no_step_reads_a_file_that_an_earlier_step_dropped(self) -> None:
+        """n8n's hash step does not pass the file on, so the file goes around it into a join."""
+        kinds = {n["name"]: n["type"].split(".")[-1] for n in self.workflow["nodes"]}
+        links = self.workflow["connections"]
+        after = lambda name: {(link["node"], link["index"]) for link in links[name]["main"][0]}
+        hashes = [name for name, kind in kinds.items() if kind == "crypto"]
+        self.assertEqual(["Fingerprint File"], hashes)
+        self.assertEqual({("Fingerprint File", 0), ("Join File And Fingerprint", 0)}, after("Download File From Drive"))
+        self.assertEqual({("Join File And Fingerprint", 1)}, after("Fingerprint File"))
+        self.assertEqual({("Check File Kind", 0)}, after("Join File And Fingerprint"))
+
     def test_the_shared_code_is_current(self) -> None:
         done = subprocess.run([sys.executable, str(GENERATOR), "--check"], capture_output=True, text=True, check=False)
         self.assertEqual(0, done.returncode, done.stdout + done.stderr)
@@ -959,8 +1150,9 @@ class ExportTests(unittest.TestCase):
         text = RUNBOOK.read_text(encoding="utf-8")
         for name in ("line_sum_off", "total_off", "pieces_off", "not_in_pdf", "file_name_differs", "scan", "cut_off", "headings_unknown",
                      "file_locked_or_damaged", "not_excel_or_pdf", "file_too_big", "too_many_pages", "several_invoices",
-                     "several_currencies", "sheet_not_found", "order_ref_unclear", "rows_without_quantity", "order_confirmation", "invoice_number_missing", "no_lines", "ai_refused", "ai_unusable", "Ask AI",
-                     "Ask Stronger AI", "Send Ops Alert", "Download File From Drive", "Reader Settings"):
+                     "several_currencies", "sheet_not_found", "not_read", "currency_unsure", "barcode_not_read", "more_sheets",
+                     "order_ref_unclear", "rows_without_quantity", "order_confirmation", "invoice_number_missing", "no_lines", "ai_refused", "ai_unusable", "Ask AI",
+                     "Ask Stronger AI", "Send Ops Alert", "Download File From Drive", "Fingerprint File", "Join File And Fingerprint", "Reader Settings"):
             self.assertIn(name, text)
 
 

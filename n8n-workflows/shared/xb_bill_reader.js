@@ -59,7 +59,9 @@ const xbDec = (() => {
 // Returns { ok: true, header_row, columns, lines, totals, charges, without_quantity } or { ok: false, reason, missing }.
 // Every row with a quantity or an amount comes back as a line, a charge or a total. without_quantity counts the item rows
 // that have neither (a price list row nobody ordered). Only notes under the total row are skipped without a trace.
-// Every value is text. An empty text means "not in the file"; nothing is guessed.
+// Each total row says whether it fits the lines above it (amount_off, quantity_off) and what in it could not be read.
+// Every value is text. An empty text means "not in the file"; nothing is guessed. A cell that holds something else than
+// its column should is named in not_read.
 const XB_SHEET_HEADINGS = {
   invoice_no: ['invoice#', 'invoice no', 'invoice number', 'inv#', 'inv no'],
   invoice_date: ['invoice date', 'date'],
@@ -94,7 +96,7 @@ function xbSheetHeading(cell) {
 }
 
 function xbSheetText(cell) {
-  if (typeof cell === 'number') { const d = xbDec.fromCell(cell); return d ? xbDec.text(d) : ''; }
+  if (typeof cell === 'number') { const d = xbDec.fromCell(cell); return d ? xbDec.text(d) : String(cell); }
   return String(cell === null || cell === undefined ? '' : cell).replace(/\s+/g, ' ').trim();
 }
 
@@ -190,6 +192,10 @@ function xbReadSheet(rows, needs, headingsGiven = {}) {
   const charges = [];
   let withoutQuantity = 0;
   let goods = xbDec.zero;
+  // What a total row may add up to: everything above it, or only the rows since the total row before it.
+  const above = { amount: [xbDec.zero, xbDec.zero], charge: [xbDec.zero, xbDec.zero], quantity: [xbDec.zero, xbDec.zero] };
+  const count = (kind, text) => { const d = xbDec.parse(text); if (d) above[kind] = above[kind].map((sum) => xbDec.add(sum, d)); };
+  const fits = (text, sums) => { const d = xbDec.parse(text); return !d || sums.some((sum) => xbDec.cmp(sum, d) === 0); };
   for (const { row, cells } of body) {
     const line = { row };
     for (const field of Object.keys(XB_SHEET_HEADINGS)) line[field] = xbSheetText(cells[columns[field]]);
@@ -219,15 +225,25 @@ function xbReadSheet(rows, needs, headingsGiven = {}) {
     } else if (!code && (words.some((word) => /^(grand |sub ?-?)?total\b/i.test(word))
       // A total row without the word: no text at all, or the sum of the lines above it.
       || (!written('unit_price') && (!words.length || (!item && amount && lines.length && xbDec.cmp(amount, goods) === 0))))) {
-      totals.push({ row, quantity: line.quantity, amount: line.amount });
+      const withCharges = above.amount.map((sum, i) => xbDec.add(sum, above.charge[i]));
+      totals.push({
+        row, quantity: line.quantity, amount: line.amount, currency: line.currency,
+        amount_off: !fits(line.amount, [...above.amount, ...withCharges]), quantity_off: !fits(line.quantity, above.quantity),
+        // A cell with a digit or an Excel error in it holds a number nobody could read. Words alone are a label.
+        not_read: ['quantity', 'amount'].filter((field) => line[field] === '' && /\d|^#/.test(xbSheetText(cells[columns[field]]))),
+      });
+      for (const kind of Object.keys(above)) above[kind][1] = xbDec.zero;
     // Under a total row, a number that names no item, price or amount is a note (the order's value in two currencies).
     } else if (!totals.length || item || written('unit_price') || written('amount')) {
       const kind = XB_CHARGE_WORDS.find(([, re]) => words.some((word) => re.test(word)));
       if (!written('quantity') && words.length && (kind || !code)) {
         charges.push({ row, kind: kind ? kind[0] : 'other', description: line.description || words[0], amount: line.amount, invoice_no: line.invoice_no });
+        count('charge', line.amount);
       } else {
         lines.push(line);
         if (amount) goods = xbDec.add(goods, amount);
+        count('amount', line.amount);
+        count('quantity', line.quantity);
       }
     }
   }
@@ -278,13 +294,34 @@ function xbNumbersIn(text) {
   return found;
 }
 
-// True when `value` stands in the text by itself, not as part of a longer number. Line breaks inside it are allowed.
-function xbTextHas(text, value) {
+// True when `value` stands in the text by itself, not as part of a longer number or code: 70001 is not found in EXI70001.
+// The label printed before a date may touch it (`isDate`), and one printed after any value may too, because the text of a
+// PDF has no gap there. Line breaks inside the value are allowed.
+function xbTextHas(text, value, isDate = false) {
   const chars = [...value.replace(/\s+/g, '')].map((c) => c.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&'));
   if (!chars.length) return false;
-  const before = /^\d/.test(value.trim()) ? '(?<!\\d)' : '';
+  const before = isDate ? '(?<!\\d)' : '(?<![\\p{L}\\p{N}])';
   const after = /\d$/.test(value.trim()) ? '(?!\\d)' : '';
   return new RegExp(before + chars.join('\\s*') + after, 'iu').test(text);
+}
+
+// The file name holds the invoice number. A name cannot hold a slash, so INV/2026/0012 may be INV-2026-0012 there, and a
+// word like INV or Invoice may stand right before the number.
+function xbNameHas(name, number) {
+  const parts = number.split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+  return parts.length > 0
+    && new RegExp('(?<![\\p{L}\\p{N}])(?:inv(?:oice)?(?:no)?)?' + parts.join('[^\\p{L}\\p{N}]*') + '(?!\\d)', 'iu').test(name);
+}
+
+// Currency codes that supplier papers print. Used only to see that a PDF names another currency than the form.
+const XB_CURRENCIES = ['AUD', 'CAD', 'CHF', 'CNY', 'DKK', 'EUR', 'GBP', 'HKD', 'IDR', 'INR', 'JPY', 'KRW', 'MYR', 'NOK', 'NZD', 'PHP',
+  'SEK', 'SGD', 'THB', 'TWD', 'USD', 'VND'];
+
+// '' when the PDF prints this currency, 'other' when it prints only other ones, 'none' when it prints no code at all.
+function xbCurrencyInPdf(pdf, currency) {
+  const printed = (code) => new RegExp('(?<![A-Za-z])' + code + '(?![A-Za-z])').test(pdf);
+  if (currency && printed(currency)) return '';
+  return XB_CURRENCIES.some(printed) ? 'other' : 'none';
 }
 
 // 2026-10-05 fits "05/10/2026", "10/5/26", "5 Oct 2026" and "20261005". An impossible date fits nothing.
@@ -335,7 +372,7 @@ function xbCheckBill(draft, file) {
   const say = (code, field, line) => details.push(line ? { code, field, line } : { code, field });
   const pdf = file.pages ? file.pages.join('\n\n') : null;
   const numbers = pdf === null ? null : xbNumbersIn(pdf);
-  const inPdf = (value) => numbers === null || value === '' || xbTextHas(pdf, value);
+  const inPdf = (value, isDate) => numbers === null || value === '' || xbTextHas(pdf, value, isDate);
   const places = XB_NO_CENTS.includes(draft.currency) ? 0 : 2;
   const money = (d) => xbDec.text(d, places);
   // A number of the draft: kept only when it is a plain number. In a text PDF it must also be printed there.
@@ -349,15 +386,24 @@ function xbCheckBill(draft, file) {
   form.document_type = ['invoice', 'credit_note', 'order_confirmation'].includes(draft.document_type) ? draft.document_type : 'other';
   for (const field of ['supplier_name', 'registration_no', 'invoice_no']) form[field] = String(draft[field] || '').trim();
   form.currency = /^[A-Z]{3}$/.test(draft.currency) ? draft.currency : '';
+  // An empty field means "not in the file". Something that is there but was not understood is named here.
+  for (const field of draft.not_read || []) say('not_read', field);
+  // The currency decides what every amount is worth. Many papers print only a sign, so "no code printed" is a note.
+  if (String(draft.currency || '').trim() !== '' && !form.currency) say('not_read', 'currency');
+  else if (file.read_from !== 'spreadsheet') {
+    const seen = pdf === null ? 'none' : xbCurrencyInPdf(pdf, form.currency);
+    if (seen === 'other' && form.currency) say('not_in_pdf', 'currency');
+    else if (seen && !(pdf === null && form.currency)) say('currency_unsure', 'currency');
+  }
   // An order confirmation has no invoice number; its own number stands in the references.
   const mustHaveNumber = form.document_type !== 'order_confirmation';
   if ((form.invoice_no === '' && mustHaveNumber) || !inPdf(form.invoice_no)) say('not_in_pdf', 'invoice_no');
   if (!inPdf(form.registration_no)) say('not_in_pdf', 'registration_no');
   for (const field of ['invoice_date', 'due_date']) {
-    const printed = String(draft[field + '_printed'] || '');
-    if (!draft[field]) continue;
-    if (xbDateFits(draft[field], printed) && inPdf(printed)) form[field] = draft[field];
-    else say('not_in_pdf', field);
+    const printed = String(draft[field + '_printed'] || '').trim();
+    if (!draft[field]) { if (printed !== '') say('not_read', field); continue; }
+    if (xbDateFits(draft[field], printed) && inPdf(printed, true)) form[field] = draft[field];
+    else say(file.read_from === 'spreadsheet' ? 'not_read' : 'not_in_pdf', field);
   }
   for (const { label, value } of draft.references) {
     if (!inPdf(value)) say('not_in_pdf', 'references');
@@ -377,6 +423,8 @@ function xbCheckBill(draft, file) {
     const amount = draft.no_amounts ? null : read(line.amount, 'amount', no, 'line_sum_off');
     const discount = quantity && price && amount ? xbLineDiscount(quantity, price, String(line.discount || ''), amount, places) : null;
     if (quantity && price && amount && !discount) say('line_sum_off', 'amount', no);
+    // Without an amount nobody can tell what a printed discount takes off, so it stays empty.
+    else if (!discount && /[1-9]/.test(String(line.discount || ''))) say('not_read', 'discount', no);
     if (amount) goods = xbDec.add(goods, amount); else complete = false;
     if (discount) lineDiscounts = xbDec.add(lineDiscounts, discount);
     if (quantity) pieces = xbDec.add(pieces, quantity);
@@ -435,10 +483,7 @@ function xbCheckBill(draft, file) {
   // The file name: flagged only when it holds a number of its own (not a year or a date) and not this invoice number.
   const plainName = String(file.file_name || '').replace(/\.[A-Za-z]{3,4}$/, '');
   const ownNumbers = (plainName.match(/\d{3,}/g) || []).filter((n) => !/^20\d\d$/.test(n) && !/^20\d{6}$/.test(n));
-  // A file name cannot hold a slash, so INV/2026/0012 may be written INV-2026-0012 there.
-  const bare = (text) => text.replace(/[^\p{L}\p{N}]/gu, '').toLowerCase();
-  const named = xbTextHas(plainName, form.invoice_no) || (/[^\p{L}\p{N}]/u.test(form.invoice_no) && bare(plainName).includes(bare(form.invoice_no)));
-  if (form.invoice_no && ownNumbers.length && !named) say('file_name_differs', 'invoice_no');
+  if (form.invoice_no && ownNumbers.length && !xbNameHas(plainName, form.invoice_no)) say('file_name_differs', 'invoice_no');
   // A page without text in a PDF that otherwise has text is a picture nobody checked.
   if (file.read_from === 'picture') say('scan', 'pages');
   else if (file.pages) file.pages.forEach((page, i) => { if (page.replace(/\s/g, '').length < 20) say('scan', 'page ' + (i + 1)); });
@@ -461,7 +506,15 @@ function xbBillsFromSheet(rows, file, layout) {
   const numbers = order ? [''] : [...new Set(sheet.lines.map((line) => line.invoice_no))];
   if (!order && numbers.includes('')) return refuse('invoice_number_missing', sheet.lines.filter((l) => !l.invoice_no).map((l) => ({ code: 'invoice_number_missing', field: 'invoice_no', line: l.row })));
   const only = numbers.length === 1;
-  const last = sheet.totals.length ? sheet.totals[sheet.totals.length - 1] : { quantity: '', amount: '' };
+  // The total of the file is the last total row that has an amount, and its piece count the last that has a quantity: some
+  // files print them in two rows. Every total row above those must fit the lines too.
+  const lastWith = (field) => sheet.totals.filter((t) => t[field] !== '').pop() || { row: 0, [field]: '' };
+  const last = { quantity: lastWith('quantity').quantity, amount: lastWith('amount').amount };
+  const rowDetails = sheet.totals.flatMap((t) => [
+    ...(t.amount_off && t.row !== lastWith('amount').row ? [{ code: 'total_off', field: 'sheet row ' + t.row }] : []),
+    ...(t.quantity_off && t.row !== lastWith('quantity').row ? [{ code: 'pieces_off', field: 'sheet row ' + t.row }] : []),
+    ...t.not_read.map((field) => ({ code: 'not_read', field: { amount: 'total', quantity: 'printed_pieces' }[field] })),
+  ]);
   const one = (lines, field) => { const all = [...new Set(lines.map((l) => l[field]).filter(Boolean))]; return all.length === 1 ? all[0] : ''; };
   const forms = numbers.map((invoiceNo) => {
     const lines = sheet.lines.filter((line) => order || line.invoice_no === invoiceNo);
@@ -470,13 +523,20 @@ function xbBillsFromSheet(rows, file, layout) {
     }
     const date = (field) => {
       const printed = one(lines, field);
+      if (lines.some((l) => l[field]) && !printed) return { [field]: '', not_read: field };
       const m = /^(\d{4})-?(\d{2})-?(\d{2})(?:T.*)?$/.exec(printed);
-      return m ? { [field]: m[1] + '-' + m[2] + '-' + m[3], [field + '_printed']: m[1] + m[2] + m[3] } : { [field]: '' };
+      return m ? { [field]: m[1] + '-' + m[2] + '-' + m[3], [field + '_printed']: m[1] + m[2] + m[3] } : { [field]: '', [field + '_printed']: printed };
     };
+    const { not_read: twoDates, ...invoiceDate } = date('invoice_date');
+    const { not_read: twoDueDates, ...dueDate } = date('due_date');
+    // Some files name the currency only beside the total. A word there (TOTAL) is a label, not a currency.
+    const besideTotal = sheet.totals.filter((t) => XB_CURRENCIES.includes(t.currency.toUpperCase()) || /\p{Sc}/u.test(t.currency));
+    const currency = one(lines, 'currency') || one(besideTotal, 'currency');
     const amounts = lines.map((l) => xbDec.parse(l.amount)).filter(Boolean);
     return xbCheckBill({
       document_type: order ? layout.document_type : xbDec.cmp(amounts.reduce(xbDec.add, xbDec.zero), xbDec.zero) < 0 ? 'credit_note' : 'invoice',
-      invoice_no: invoiceNo, currency: one(lines, 'currency').toUpperCase(), ...date('invoice_date'), ...date('due_date'),
+      invoice_no: invoiceNo, currency: currency.toUpperCase(), ...invoiceDate, ...dueDate,
+      not_read: [twoDates, twoDueDates, !currency && besideTotal.length ? 'currency' : ''].filter(Boolean),
       references: lines.flatMap((l) => l.references), lines,
       charges: sheet.charges.filter((c) => c.invoice_no === invoiceNo || only), without_quantity: sheet.without_quantity,
       no_amounts: sheet.columns.amount === undefined,
@@ -484,17 +544,18 @@ function xbBillsFromSheet(rows, file, layout) {
       total: only ? last.amount : '', printed_pieces: only ? last.quantity : '',
     }, file);
   });
+  const wrong = [];
   if (!only) {
     const sum = (field) => sheet.lines.reduce((all, l) => xbDec.add(all, xbDec.parse(l[field]) || xbDec.zero), xbDec.zero);
     const charged = sheet.charges.reduce((all, c) => xbDec.add(all, xbDec.parse(c.amount) || xbDec.zero), xbDec.zero);
-    const wrong = [];
-    if (last.quantity && xbDec.cmp(sum('quantity'), xbDec.parse(last.quantity)) !== 0) wrong.push(['pieces_off', 'printed_pieces']);
-    if (last.amount && xbDec.cmp(xbDec.add(sum('amount'), charged), xbDec.parse(last.amount)) !== 0) wrong.push(['total_off', 'total']);
-    if (sheet.charges.some((c) => !numbers.includes(c.invoice_no))) wrong.push(['total_off', 'charges']);
-    for (const form of forms) {
-      form.problem_details.push(...wrong.map(([code, field]) => ({ code, field })));
-      form.problems = XB_BILL_PROBLEMS.filter((code) => form.problem_details.some((d) => d.code === code));
-    }
+    if (last.quantity && xbDec.cmp(sum('quantity'), xbDec.parse(last.quantity)) !== 0) wrong.push({ code: 'pieces_off', field: 'printed_pieces' });
+    if (last.amount && xbDec.cmp(xbDec.add(sum('amount'), charged), xbDec.parse(last.amount)) !== 0) wrong.push({ code: 'total_off', field: 'total' });
+    if (sheet.charges.some((c) => !numbers.includes(c.invoice_no))) wrong.push({ code: 'total_off', field: 'charges' });
+  }
+  // What is wrong with the file as a whole is said on each of its forms.
+  for (const form of forms.filter((f) => f.outcome === 'read')) {
+    form.problem_details.push(...wrong, ...rowDetails);
+    form.problems = XB_BILL_PROBLEMS.filter((code) => form.problem_details.some((d) => d.code === code));
   }
   return forms;
 }
@@ -604,9 +665,16 @@ function xbNeedsSecondLook(form) {
   return form.outcome !== 'read' || form.problems.some((code) => code !== 'scan');
 }
 
-// The better of two forms: a readable one, then the one with fewer things wrong. The stronger model wins a draw.
+// The better of two forms: a readable one, then one whose sums fit, then the one with fewer things wrong. When neither
+// adds up, the one with more lines: a person can strike out a wrong line but cannot see a missing one. The stronger model
+// wins a draw.
 function xbBetterBill(first, second) {
-  const rank = (form) => (form.outcome === 'read' ? 0 : 100000) + form.problem_details.length;
-  return rank(first) < rank(second) ? first : second;
+  const rank = (form) => {
+    const sums = form.problem_details.filter(({ code }) => ['line_sum_off', 'total_off', 'pieces_off'].includes(code)).length;
+    return [form.outcome === 'read' ? 0 : 1, sums ? 1 : 0, sums ? -form.lines.length : 0, form.problem_details.length, -form.lines.length];
+  };
+  const [a, b] = [rank(first), rank(second)];
+  const at = a.findIndex((value, i) => value !== b[i]);
+  return at >= 0 && a[at] < b[at] ? first : second;
 }
 // ==== END xb_bill_reader.js block "ask" ====
