@@ -21,7 +21,9 @@ with the same arguments (``run --config <live config> --direction both``). It:
    case (``member_sync_missed_match_state.json`` in the same output folder). No open case, no
    email. A missed match is a sign-up and an AutoCount member with the same phone MemberNo that
    the sync did not link: the owner replies LINK (``link-pair``) or NOT SAME
-   (``dismiss-missed-match``);
+   (``dismiss-missed-match``). The list also takes the questions of the matching rule (#268 row 82,
+   ``xb_member_match.py``): an online customer and a member that may be one person. Nothing writes
+   them yet;
    A run refused because a live import sitting holds the sync on purpose (#268 row 55,
    ``xb_member_import_sitting.py``) sends nothing;
 6. exits with the sync's own exit code (1 when the run had to be stopped), so the task's last
@@ -439,7 +441,12 @@ MISSED_KINDS = ("new", "monday")
 MISSED_CASE_KEYS = ("case_ref", "member_ref", "customer_masked", "member_no_masked", "code", "signed_up_day",
                     "member_created_day", "names_match", "found_day")
 NEAR_NUMBER_CODE = "memberno_one_slip_away"
-MISSED_CODES = ("memberno_exists_outside_window", "created_time_missing", "memberno_conflict", NEAR_NUMBER_CODE)
+# #268 row 82: the questions of the matching rule (xb_member_match.QUESTION_CODES; a test keeps the lists
+# equal). Accepted here and in the n8n workflow before anything writes one.
+MATCH_CODES = ("match_other_mobile", "match_near_mobile_other_name", "match_name_unsure", "match_same_mobile_other_name",
+               "match_same_mobile_other_email", "match_near_mobile", "match_other_birthday", "match_email_unclear",
+               "match_second_candidate", "match_record_not_active", "match_record_ours", "match_linked_record_gone")
+MISSED_CODES = ("memberno_exists_outside_window", "created_time_missing", "memberno_conflict", NEAR_NUMBER_CODE, *MATCH_CODES)
 MISSED_CASES_MAX = 10  # cases per email; the rest are counted (``more``) and go out at the next run
 MISSED_ANNOUNCED_MAX = 5000
 REF_RE = {"case_ref": re.compile(r"^c-[0-9a-f]{20}$"), "member_ref": re.compile(r"^m-[0-9a-f]{20}$")}

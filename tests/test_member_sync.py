@@ -19,7 +19,7 @@ import shutil
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import closing, redirect_stdout
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -29,6 +29,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "directlocal"))
 
 import xb_directlocal as dl  # noqa: E402
+import xb_member_match as member_match  # noqa: E402
 import xb_member_sync as sync  # noqa: E402
 import xb_shopify_direct as direct  # noqa: E402
 
@@ -11551,6 +11552,175 @@ class MissedMatchTests(SyncTestCase):
         self.assertEqual(sorted(result["alerts"]), ["memberno_exists_outside_window", "missed_match_unrecorded"])
         self.assertEqual(self.ledger.conn.execute("SELECT state, code FROM shopify_pending WHERE customer_gid = ?", (gid(14),)).fetchone()[:],
                          ("SKIPPED", "memberno_exists_outside_window"))
+
+
+class MatchQuestionTests(SyncTestCase):
+    """#268 row 82: the questions of the matching rule in the missed-match file, one line per customer and
+    member. Nothing in the sync writes them yet, so each test records its own."""
+
+    NEW_TABLES = {"match_questions", "match_answers"}
+
+    def ask(self, n: int, m: int, code: str = "match_other_mobile", **values) -> bool:
+        return self.ledger.record_missed_match(gid(n), sg(m), code, **{"signed_up": T0, "member_created": T0 - timedelta(days=900), "names_match": True, **values})
+
+    def ref(self, n: int, m: int) -> str:
+        return self.ledger.ref("c", f"match:{gid(n)}:{sync.member_no_key(sg(m))}")
+
+    def report(self) -> dict:
+        return sync.missed_matches_report(self.temp, make_config())
+
+    def open_refs(self) -> set[str]:
+        return {case["case_ref"] for case in self.report()["open"]}
+
+    def tables(self) -> set[str]:
+        with closing(sqlite3.connect(self.temp / sync.MISSED_MATCHES_FILE)) as conn:
+            return {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+
+    def code(self, call) -> str:
+        with self.assertRaises(dl.DirectLocalError) as caught:
+            call()
+        return caught.exception.code
+
+    def link(self, n: int, m: int) -> None:
+        with self.ledger.tx() as conn:
+            self.ledger.add_link(conn, gid(n), sg(m), "matched", "test_link")
+
+    def undo(self, n: int, m: int) -> None:
+        sync.undo_link_pair(self.ledger, claims=sync.ClaimLinks({}, {}), customer_ref=self.ledger.ref("c", gid(n)),
+                            member_ref=self.ledger.ref("m", sync.member_no_key(sg(m))), apply=True)
+
+    def test_every_code_is_kept_and_listed_masked(self):
+        for n, code in enumerate(member_match.QUESTION_CODES, start=1):
+            self.assertTrue(self.ask(n, n + 40, code, member_created=None, names_match=False))
+        report = self.report()
+        self.assertEqual((report["open_count"], {case["code"] for case in report["open"]}), (len(member_match.QUESTION_CODES), set(member_match.QUESTION_CODES)))
+        case = next(case for case in report["open"] if case["case_ref"] == self.ref(1, 41))
+        self.assertEqual(case, {"case_ref": self.ref(1, 41), "member_ref": self.ledger.ref("m", sync.member_no_key(sg(41))), "customer_masked": "***001",
+                                "member_no_masked": "*******" + sg(41)[-3:], "code": member_match.QUESTION_CODES[0], "signed_up_day": "2026-10-21",
+                                "member_created_day": None, "names_match": False, "found_day": "2026-10-22"})
+        self.assert_no_pii(report)
+        self.assertNotIn("gid://", json.dumps(report))
+        for unknown in ("match_something_else", "pair_already_answered", "side_already_linked"):
+            self.assertEqual(self.code(lambda: self.ask(50, 51, unknown)), "missed_match_code_invalid")
+
+    def test_one_line_per_customer_and_member_and_the_first_reason_stays(self):
+        self.assertEqual([self.ask(1, 2), self.ask(1, 3), self.ask(4, 2)], [True, True, True])
+        self.assertFalse(self.ask(1, 2, "match_second_candidate"))
+        self.assertEqual(self.open_refs(), {self.ref(1, 2), self.ref(1, 3), self.ref(4, 2)})
+        self.assertEqual({case["code"] for case in self.report()["open"]}, {"match_other_mobile"})
+
+    def test_not_same_closes_that_one_pair_for_good_and_nothing_else(self):
+        self.ask(1, 2)
+        self.ask(1, 3)
+        self.ledger.record_missed_match(gid(1), sg(1), "created_time_missing", signed_up=T0, member_created=None, names_match=True)
+        dry = self.ledger.dismiss_missed_match(self.ref(1, 2), apply=False)
+        self.assertEqual((dry["mode"], dry["case"]["case_ref"], self.report()["open_count"]), ("dry_run", self.ref(1, 2), 3))
+        self.assertEqual(self.ledger.dismiss_missed_match(self.ref(1, 2), apply=True)["dismissed"], True)
+        self.assertEqual((self.open_refs(), self.report()["dismissed"]), ({self.ref(1, 3), self.ledger.ref("c", gid(1))}, 1))
+        self.assertFalse(self.ledger.missed_match_dismissed(gid(1)))  # today's own-number case and near numbers know nothing of it
+        self.assertEqual(self.ledger.near_numbers_not_same(gid(1)), set())
+        self.assertEqual(self.code(lambda: self.ledger.dismiss_missed_match(self.ref(1, 2), apply=True)), "missed_match_already_dismissed")
+        self.assertEqual(self.code(lambda: self.ask(1, 2)), "missed_match_code_not_kept")  # never asked again
+        self.assertEqual(self.report()["open_count"], 2)
+
+    def test_a_link_of_either_side_closes_a_question(self):
+        self.ask(1, 2)
+        self.ask(3, 4)
+        self.ask(5, 6)
+        self.link(1, 90)
+        self.link(91, 4)
+        self.assertEqual((self.open_refs(), self.report()["closed_by_link"]), ({self.ref(5, 6)}, 2))
+        for n, m in ((1, 2), (3, 4)):
+            self.assertEqual(self.code(lambda: self.ledger.dismiss_missed_match(self.ref(n, m), apply=True)), "missed_match_already_linked")
+
+    def test_a_question_about_a_linked_side_stays_until_both_sides_are_linked(self):
+        for n, code in ((1, "match_record_ours"), (11, "match_linked_record_gone")):
+            with self.subTest(code=code):
+                self.link(n, n + 1)  # the record we made, or the one that is gone
+                self.ask(n, n + 2, code)
+                self.assertEqual(self.open_refs(), {self.ref(n, n + 2)})
+                self.assertEqual(self.ledger.dismiss_missed_match(self.ref(n, n + 2), apply=False)["mode"], "dry_run")
+                self.link(n + 3, n + 2)
+                self.assertEqual(self.open_refs(), set())
+                self.assertEqual(self.code(lambda: self.ledger.dismiss_missed_match(self.ref(n, n + 2), apply=True)), "missed_match_already_linked")
+
+    def test_an_undone_pair_is_not_asked_again_but_its_sides_may_be(self):
+        self.ledger.mark_undo_readers_ready()
+        self.ask(1, 2)
+        self.ask(1, 3)
+        self.ask(1, 4, "match_record_ours")
+        self.link(1, 2)
+        self.assertEqual(self.open_refs(), {self.ref(1, 4)})
+        self.undo(1, 2)
+        self.assertEqual(self.open_refs(), {self.ref(1, 3), self.ref(1, 4)})
+        self.assertEqual(self.code(lambda: self.ledger.dismiss_missed_match(self.ref(1, 2), apply=True)), "missed_match_already_linked")
+        self.assertEqual(self.ledger.dismiss_missed_match(self.ref(1, 3), apply=True)["dismissed"], True)
+
+    def test_lines_and_answers_are_never_changed_or_deleted(self):
+        self.ask(1, 2)
+        self.ledger.dismiss_missed_match(self.ref(1, 2), apply=True)
+        conn = self.ledger._missed_matches(create=False)
+        for statement in ("UPDATE match_questions SET code = 'match_near_mobile'", "DELETE FROM match_questions", "UPDATE match_answers SET closed_at = 'x'",
+                          "DELETE FROM match_answers", "INSERT INTO match_questions SELECT customer_gid, 'X', 'x', 'memberno_conflict', NULL, NULL, 1, found_at FROM match_questions",
+                          "INSERT INTO match_answers VALUES ('gid://shopify/Customer/1', 'x', 'not_same', 'x')"):
+            with self.subTest(statement=statement), self.assertRaises(sqlite3.DatabaseError):
+                conn.execute(statement)
+
+    def test_a_file_made_by_the_code_before_keeps_its_questions_and_takes_the_new_ones(self):
+        """Both older kinds of file: with the near-number tables, and from before them."""
+
+        for with_near in (True, False):
+            with self.subTest(with_near=with_near):
+                self.tearDown()
+                self.setUp()
+                schema = sync.MISSED_MATCHES_SCHEMA if with_near else sync.MISSED_MATCHES_SCHEMA.replace(sync.NEAR_NUMBERS_SCHEMA.lstrip(), "")
+                with mock.patch.object(sync, "MISSED_MATCHES_SCHEMA", schema):
+                    conn = self.ledger._missed_matches(create=True)
+                conn.execute("INSERT INTO cases VALUES (?, ?, ?, 'created_time_missing', NULL, NULL, 1, ?)", (gid(20), sg(20), sg(20), dl.ts(T0)))
+                conn.execute("INSERT INTO cases VALUES (?, ?, ?, 'memberno_conflict', NULL, NULL, 0, ?)", (gid(21), sg(21), sg(21), dl.ts(T0)))
+                old = {self.ledger.ref("c", gid(20)), self.ledger.ref("c", gid(21))}
+                if with_near:
+                    self.ledger.record_missed_match(gid(22), sg(23), "memberno_one_slip_away", signed_up=T0, member_created=T0, names_match=True)
+                    old.add(self.ledger.ref("c", f"near:{gid(22)}:{sg(23)}"))
+                self.assertEqual(self.open_refs(), old)
+                self.assertFalse(self.NEW_TABLES & self.tables())
+                self.ask(1, 2)
+                self.assertTrue(self.NEW_TABLES <= self.tables())
+                self.assertEqual(self.open_refs(), old | {self.ref(1, 2)})
+                for ref in old:
+                    self.assertEqual(self.ledger.dismiss_missed_match(ref, apply=True)["dismissed"], True)
+                self.assertEqual(self.open_refs(), {self.ref(1, 2)})
+
+    def test_a_full_day_of_the_sync_asks_no_match_question(self):
+        """Today's behaviour, with every link setting on: a skip is kept as before, and the new tables are not even made."""
+
+        self.shopify.add(replace(customer(1), created_at=T0))
+        self.ac2.add(sync.Ac2Member(sg(1), "BRAVO OTHER", None, created_at=T0 - timedelta(days=900), member_type="MEMBER", is_active="T", no_shopify=False), log=False)
+        self.shopify.add(replace(customer(2, email=em(2)), created_at=T0))  # the rule would link this one on the email and the name
+        self.ac2.add(sync.Ac2Member("M000123", "ALPHA TESTER", None, em(2), created_at=T0 - timedelta(days=900), member_type="MEMBER", is_active="T", no_shopify=False), log=False)
+        with tempfile.TemporaryDirectory() as core:
+            make_member_core_ledger(Path(core))
+            result = self.run_sync("both", older_member_link_enabled=True, near_number_check_enabled=True, member_core_state_root=core, shopify_create_enabled=False)
+        self.assertEqual(result["alerts"], ["memberno_exists_outside_window", "created_after_wait"])
+        self.assertEqual(self.open_refs(), {self.ledger.ref("c", gid(1))})
+        self.assertFalse(self.NEW_TABLES & self.tables())
+        self.assertEqual(self.links(), {gid(2): sg(2)})  # as today: a new record, linked to that one
+
+    def test_an_open_or_answered_question_changes_no_link_of_today(self):
+        """The same customer and member, once with a match question and once with it answered NOT SAME: the sync links them as before."""
+
+        for answered in (None, False, True):
+            with self.subTest(answered=answered):
+                self.tearDown()
+                self.setUp()
+                self.shopify.add(replace(customer(1), created_at=T0))
+                self.ac2.add(sync.Ac2Member(sg(1), "BRAVO OTHER", None, created_at=T0 + timedelta(hours=1)), log=False)
+                if answered is not None:
+                    self.ask(1, 1)
+                if answered:
+                    self.ledger.dismiss_missed_match(self.ref(1, 1), apply=True)
+                self.assertEqual((self.run_sync("both")["alerts"], self.links()), ([], {gid(1): sg(1)}))
+                self.assertEqual(self.ledger.link_for_gid(gid(1))["code"], "memberno_and_created_time_match")
 
 
 class LinkPairTests(SyncTestCase):

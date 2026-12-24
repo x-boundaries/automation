@@ -19,6 +19,7 @@ if str(ROOT / "directlocal") not in sys.path:
 
 import xb_directlocal  # noqa: E402
 import xb_member_import_sitting as sitting  # noqa: E402
+import xb_member_match as member_match  # noqa: E402
 import xb_member_sync as member_sync  # noqa: E402
 import xb_member_sync_alert as alert  # noqa: E402
 
@@ -657,6 +658,23 @@ class MissedMatchTests(WrapperTestCase):
         _c, status, _o, err, poster = self.go(FakeRunner(missed_answer=missed(near)), now=TUE)
         self.assertEqual((status["codes"], self.missed_status(err)["member_sync_missed_match"]), ([], "sent"))
         self.assertEqual([c["code"] for b in self.missed_posts(poster) for c in b["cases"]], ["memberno_one_slip_away"])
+
+    def test_the_questions_of_the_matching_rule_are_taken_and_masked(self):  # row 82
+        for code in member_match.QUESTION_CODES:
+            with self.subTest(code=code):
+                (self.out_dir / alert.MISSED_STATE_NAME).unlink(missing_ok=True)
+                question = case(1, code=code)
+                _c, status, _o, err, poster = self.go(FakeRunner(missed_answer=missed(question)), now=TUE)
+                self.assertEqual((status["codes"], self.missed_status(err)["member_sync_missed_match"]), ([], "sent"))
+                self.assertEqual([c for b in self.missed_posts(poster) for c in b["cases"]], [question])
+        full_number = "65" + "8000" + "0001"
+        for bad in (dict(case(1, code="match_other_mobile"), member_no_masked=full_number), dict(case(1, code="match_other_mobile"), customer_masked=full_number),
+                    case(1, code="match_something_else"), case(1, code="pair_already_answered"), case(1, code="side_already_linked")):
+            with self.subTest(bad=bad):
+                (self.out_dir / alert.STATE_NAME).unlink(missing_ok=True)
+                _c, status, _o, _e, poster = self.go(FakeRunner(missed_answer=missed(bad)), now=TUE)
+                self.assertEqual((status["codes"], self.missed_posts(poster)), (["missed_matches_failed"], []))
+                self.assertNotIn(full_number, json.dumps(poster.posts))
 
     def test_a_near_case_replaced_by_the_right_number_is_sent_again_once(self):
         near, right = case(2, code="memberno_one_slip_away"), case(1)  # a near number has a case ref of its own

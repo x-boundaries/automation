@@ -1111,6 +1111,10 @@ the same:
 An AutoCount-side `memberno_conflict` without a sign-up stays a run alert
 only (no case: there is no customer to pair with).
 
+The file, `missed-matches`, `dismiss-missed-match`, the alert wrapper and the
+email also take the questions of the matching rule ("The matching rule"
+below). No run writes one yet.
+
 **Where it is kept.** The sync keeps one same-number case per sign-up, and one
 almost-the-same case per sign-up and member, in
 `missed_matches.sqlite3` beside its ledger (its own file: the ledger's
@@ -1160,6 +1164,55 @@ that cannot be read is the error alert `missed_matches_failed`.
   AutoCount first. `link-pair` takes only the two other codes, so a
   conflict pair is linked after that fix only with the Controller's OK for
   a follow-up.
+
+### The matching rule (owner, INT-AUT268-042; built, not used by any run yet)
+
+`directlocal/xb_member_match.py` decides from the email, the mobile number,
+the name and the birthday month whether an online customer and an AutoCount
+member are the same person. It reads and writes nothing: `match_customer` and
+`match_member` in `xb_member_sync.py` turn the two records into what it
+compares, and `decide` answers for each pair:
+
+- **Link:** two facts agree and none disagrees, no other record on either side
+  fits, the shop record is active, and neither side is linked, made by the
+  sync or import, or part of an undone or NOT SAME pair.
+- **Ask:** something fits but not enough, or something disagrees. The owner
+  gets a question; the pair is never linked by itself.
+- **Separate:** nothing fits. `decide` leaves these pairs out.
+
+The sync still links exactly as the sections above say. Today's commands and
+email only learned to read the new questions:
+
+| Code | Means | What the owner replies |
+| --- | --- | --- |
+| `match_other_mobile` | same email, another mobile number | LINK or NOT SAME |
+| `match_near_mobile_other_name` | same email, the mobile is one digit off (or two digits swapped), and the name is not the same | LINK or NOT SAME |
+| `match_name_unsure` | same email, one side has no mobile, and the names do not settle it | LINK or NOT SAME |
+| `match_same_mobile_other_name` | same mobile, one side has no email, and the name is not the same | LINK or NOT SAME |
+| `match_same_mobile_other_email` | same mobile, another email | LINK or NOT SAME |
+| `match_near_mobile` | same name, the mobile is one digit off, and the email is not the same | LINK or NOT SAME |
+| `match_other_birthday` | same mobile and name, another birthday month | LINK or NOT SAME |
+| `match_email_unclear` | the shop record holds more than one email | LINK or NOT SAME |
+| `match_second_candidate` | the two fit, but so does another record | LINK or NOT SAME |
+| `match_record_not_active` | the shop record is inactive or of a type that is not linked | staff correct the record first; or NOT SAME |
+| `match_record_ours` | the sync or import made a record for one of them before | LINK or NOT SAME |
+| `match_linked_record_gone` | one side is linked to a shop record that is inactive or gone | the old link goes first; or NOT SAME |
+
+- **One line per customer and member**, in the tables `match_questions` and
+  `match_answers` of `missed_matches.sqlite3`, made with the first question.
+  Until then the file stays as it is. The first reason found stays.
+- **NOT SAME** (`dismiss-missed-match`) closes that one pair for good and
+  nothing else. The pair is never asked again.
+- **A link closes it:** a link of either side, or for `match_record_ours` and
+  `match_linked_record_gone` (one side is linked already) links of both. A pair
+  whose link was undone is not asked again.
+- **`link-pair` does not take these questions yet**, so nothing may write one
+  before it does.
+- **Order of the live steps:** import the updated `Member Sync - Error Alert`
+  export first, then move the server's clone. An older workflow refuses an
+  event with a code it does not know, and an older wrapper refuses the whole
+  list (`missed_matches_failed`). Older sync code opens the file but does not
+  list these questions, so do not move back while one is open.
 
 ### Linking a skipped pair (`link-pair`, owner, 22 Dec 2026)
 
