@@ -39,15 +39,20 @@ SHEET = {"S": "ItemCode", "T": "Description", "U": "Desc2", "V": "ItemGroup", "W
 
 
 class FakeBridge:
-    """AutoCount behind the bridge, over the SQLite book. `on` changes one answer at a time."""
+    """AutoCount behind the bridge, over the SQLite book. `on` changes one answer at a time. `last` is a book that
+    fills in the group, type and unit of the item saved before; `ignores` names fields whose setter does nothing."""
 
     def __init__(self, book: Book, **on):
         self.book, self.on, self.calls, self.most_items = book, on, [], 0
         self.before = on.pop("before", None)
+        self.last = on.pop("last", None)
 
     def _save(self, fields: dict, only=None) -> None:
-        lose = self.on.get("lose", ())
+        lose = (*self.on.get("lose", ()), *self.on.get("ignores", ()))
         item, unit = {**support.DEFAULTS}, {"UOM": "UNIT", "Rate": 1, **self.on.get("unit_defaults", {})}
+        if self.last:
+            item.update(ItemGroup=self.last["ItemGroup"], ItemType=self.last["ItemType"])
+            unit["UOM"] = self.last["UOM"]
         for name, spec in ip.FIELDS.items():
             if name in lose or (only is not None and name not in only):
                 continue
@@ -55,6 +60,9 @@ class FakeBridge:
             value = f"{Decimal(fields[name]):.8f}" if name in ip.NUMBER_FIELDS else fields[name]
             (item if spec.table == "Item" else unit)[spec.column] = value
         unit["ItemCode"] = item["ItemCode"]
+        item["BaseUOM"] = unit["UOM"]
+        if self.last:
+            self.last = {"ItemGroup": item["ItemGroup"], "ItemType": item["ItemType"], "UOM": unit["UOM"]}
         self.book.drop_item(item["ItemCode"])
         self.book.put(item, unit)
         self.most_items = max(self.most_items, len(self.book.codes()))
@@ -80,7 +88,7 @@ class FakeBridge:
         if operation == "required":
             tries = []
             for names in payload["tries"]:
-                done = "ItemGroup" in names
+                done = "ItemGroup" in names or bool(self.last)
                 tries.append({"fields": names, "saved": done, "refusal": None if done else MISSING})
                 if done:
                     self._save(fields, only=names)
@@ -155,13 +163,17 @@ class FieldMappingTests(ProbeCase):
         bridge = FakeBridge(book := Book())
         self.assertEqual(self.main("run", "--write", book=book, bridge=bridge)[0], 0)
         operation, payload = bridge.calls[0]
+        self.assertEqual((operation, payload["book"], payload["item_code"], payload["tries"][0]), ("required", "AED_TESTINGAPI", CODE, ["ItemCode"]))
+        self.assertEqual({k: payload["fields"][k] for k in support.FIRST}, support.FIRST)
+        operation, payload = bridge.calls[2]
         self.assertEqual((operation, payload["book"], payload["item_code"]), ("create", "AED_TESTINGAPI", CODE))
         fields = payload["fields"]
         self.assertEqual(list(fields), list(ip.FIELDS))
         self.assertTrue(all(isinstance(v, str) and v for v in fields.values()))
-        self.assertEqual({k: fields[k] for k in support.MASTERS}, support.MASTERS)
+        # the first item was given GRP-EX and got no type and UNIT, so this one gets another group and unit
+        self.assertEqual({k: fields[k] for k in support.FIRST}, {**support.FIRST, "ItemGroup": "GRP-EX2"})
         self.assertTrue(fields["Description"].startswith("XB PROBE FAKE ITEM"))
-        self.assertEqual((fields["ItemCode"], fields["StockControl"], fields["UOM"], fields["Rate"], fields["UDF_UOM_AutoSync"]), (CODE, "F", "PCS", "1", "T"))
+        self.assertEqual((fields["ItemCode"], fields["StockControl"], fields["Rate"], fields["UDF_UOM_AutoSync"]), (CODE, "F", "1", "T"))
         self.assertNotEqual(fields["BarCode"], CODE)  # its own value, so the read-back proves the barcode field itself
         self.assertNotEqual(fields["Price"], fields["Cost"])
 
@@ -216,6 +228,19 @@ class RefusalTests(ProbeCase):
         self.assertEqual((code, out["ok"]), (2, False))
         self.assertEqual(out["problems"], ["assembly_pins_required", "ac2_right_missing:STK_ITEM_NEW", "ac2_right_missing:STK_ITEM_EDIT", "master_code_missing:ItemType"])
         self.assert_refused("ac2_right_missing:STK_ITEM_EDIT", book=Book(rights=("STK_ITEM_NEW",)))
+
+    def test_a_book_with_one_group_type_or_unit_is_refused_before_any_write(self):
+        for name in support.OTHER:
+            with self.subTest(only_one=name):
+                others = {n: code for n, code in support.OTHER.items() if n != name}
+                self.assert_refused("second_code_missing:" + name, book=Book(others=others))
+                code, out = self.main("run", book=Book(others=others))
+                self.assertEqual((code, out["ok"], out["problems"]), (2, False, ["second_code_missing:" + name]))
+                # the same code in other letters is not a second one for AutoCount's database
+                self.assert_refused("second_code_missing:" + name, book=Book(others={**others, name: support.FIRST[name].lower()}))
+        book = Book()
+        book.conn.execute("DELETE FROM ItemUOM")
+        self.assertEqual(self.main("run", book=book)[1]["problems"], ["master_code_missing:UOM"])
 
     def test_a_book_without_the_expected_columns_is_refused(self):
         out = self.assert_refused("columns_missing", book=Book(drop=("ItemUOM.BarCode",)))
@@ -292,12 +317,44 @@ class RunTests(ProbeCase):
         self.assertEqual([n for n, f in facts["fields"].items() if f["outcome"] != "proved"], ["Rate"])
         self.assertEqual([t["saved"] for t in facts["required_fields"]["tries"]], [False, False, True])
         self.assertEqual(facts["defaults"]["CostingMethod"], "1")
-        # create, the same code again, delete; then the required-field tries on the same code, and delete again
-        self.assertEqual([c[0] for c in bridge.calls], ["create", "duplicate", "delete", "required", "delete"])
+        # the needed-field tries and delete; then the full item with the same code, that code again, and delete
+        self.assertEqual([c[0] for c in bridge.calls], ["required", "delete", "create", "duplicate", "delete"])
         self.assertEqual({c[1]["item_code"] for c in bridge.calls}, {CODE})
         self.assertEqual((bridge.most_items, book.codes()), (1, []))
         self.assertEqual(self.results(), [out])
-        self.assertNotIn("GRP-EX", self.text)
+        self.assertEqual((facts["defaults"]["BaseUOM"], facts["defaults"]["SalesUOM"]), ("as_sent", "UNIT"))
+        for code in support.FIRST.values():
+            self.assertNotIn(code, self.text)  # the book's own codes, and those that start with one
+
+    def test_a_book_that_reuses_the_last_group_type_and_unit_is_told_apart_from_one_that_saves_what_was_sent(self):
+        three = ["ItemGroup", "ItemType", "UOM"]
+        for start in (support.FIRST, {**support.FIRST, **support.OTHER}, {"ItemGroup": "GRP-OLD", "ItemType": None, "UOM": "pair"}):
+            for ignores in ((), three, ["ItemType"]):
+                with self.subTest(last=start, ignores=ignores):
+                    bridge = FakeBridge(book := Book(), last=dict(start), ignores=ignores)
+                    code, out = self.main("run", "--write", book=book, bridge=bridge)
+                    fields = out["facts"]["fields"]
+                    self.assertEqual({n: fields[n]["outcome"] for n in three}, {n: "reads_back_different" if n in ignores else "proved" for n in three})
+                    self.assertEqual((code, out["ok"], out["facts"]["not_proved"]), (2, False, ignores) if ignores else (0, True, []))
+                    self.assertEqual(out["facts"]["required_fields"]["accepted_with"], ["ItemCode"])
+                    self.assertEqual((bridge.most_items, book.codes()), (1, []))
+
+    def test_without_a_clear_first_item_the_full_item_is_not_made(self):
+        def silent(bridge, payload):
+            bridge._save(payload["fields"], only=("ItemCode",))
+            return {"error": "bridge_no_answer", "stage": "bridge_timeout"}
+
+        def none(_bridge, payload):
+            return {"tries": [{"fields": n, "saved": False, "refusal": MISSING} for n in payload["tries"]]}
+
+        for on, reason, left in (({"required": silent}, "own_values_unknown", "none"), ({"required": none}, "own_values_unknown", "none"),
+                                 ({"delete": IN_USE}, "item_not_deleted", "inactive")):
+            with self.subTest(on=list(on), reason=reason):
+                bridge = FakeBridge(book := Book(), **on)
+                code, out = self.main("run", "--write", book=book, bridge=bridge)
+                self.assertEqual((code, out["ok"], out["result"], out["facts"]["create"], out["item_left"]), (2, False, "done", {"saved": False, "reason": reason}, left))
+                self.assertEqual((out["facts"]["not_proved"], out["facts"]["duplicate"]), (list(ip.FIELDS), {"outcome": "not_tried"}))
+                self.assertNotIn("create", [c[0] for c in bridge.calls])
 
     def test_a_field_autocount_did_not_keep_is_named(self):
         bridge = FakeBridge(book := Book(), lose=("BarCode", "UDF_StockSize", "Rate", "StockControl"))
@@ -349,7 +406,7 @@ class RunTests(ProbeCase):
         bridge = FakeBridge(book := Book(), create=refusal)
         code, out = self.main("run", "--write", book=book, bridge=bridge)
         self.assertEqual((code, out["ok"], out["item_left"], out["facts"]["create"]), (2, False, "none", {"saved": False, "refusal": refusal}))
-        self.assertEqual([c[0] for c in bridge.calls], ["create"])
+        self.assertEqual([c[0] for c in bridge.calls], ["required", "delete", "create"])
 
     def test_a_second_save_that_goes_through_is_reported_not_hidden(self):
         def over(bridge, payload):
@@ -523,7 +580,7 @@ class RunTests(ProbeCase):
         self.assertEqual((code, out["facts"]["create"], out["item_left"]), (2, {"saved": False, "error": "answer_and_book_differ"}, "unknown"))
         book = Book()
         code, out = self.main("run", "--write", book=book, bridge=FakeBridge(book, delete=lambda _b, _p: {"done": True, "refusal": None}))
-        self.assertEqual((code, out["facts"]["cleanup"]["delete"], out["item_left"]), (2, {"done": False, "error": "answer_and_book_differ"}, "inactive"))
+        self.assertEqual((code, out["facts"]["cleanup_after_required"]["delete"], out["item_left"]), (2, {"done": False, "error": "answer_and_book_differ"}, "inactive"))
 
         def deletes_but_refuses(bridge, payload):
             bridge.book.drop_item(payload["item_code"])
@@ -533,26 +590,28 @@ class RunTests(ProbeCase):
         code, out = self.main("run", "--write", book=book, bridge=FakeBridge(book, delete=deletes_but_refuses))
         self.assertEqual((code, out["facts"]["cleanup"]["delete"]["error"], out["item_left"]), (2, "answer_and_book_differ", "none"))
 
-    def test_an_item_left_by_the_needed_fields_step_is_not_a_clean_run(self):
-        def once(bridge, payload):
-            if [c[0] for c in bridge.calls].count("delete") > 1:
+    def test_an_item_left_by_either_step_is_not_a_clean_run(self):
+        def refused(bridge, on_delete, payload):
+            if [c[0] for c in bridge.calls].count("delete") == on_delete:
                 return {"done": False, "refusal": IN_USE}
             bridge.book.drop_item(payload["item_code"])
             return {"done": True, "refusal": None}
 
-        book = Book()
-        code, out = self.main("run", "--write", book=book, bridge=FakeBridge(book, delete=once))
-        self.assertEqual((code, out["ok"], out["facts"]["required_fields"]["outcome"], out["item_left"]), (2, False, "accepted", "inactive"))
-
-        def unit_row_stays(bridge, payload):
+        def unit_row_stays(bridge, on_delete, payload):
             bridge.book.drop_item(payload["item_code"])
-            if [c[0] for c in bridge.calls].count("delete") > 1:
+            if [c[0] for c in bridge.calls].count("delete") == on_delete:
                 bridge.book.put(None, {"ItemCode": payload["item_code"]})
             return {"done": True, "refusal": None}
 
-        book = Book()
-        code, out = self.main("run", "--write", book=book, bridge=FakeBridge(book, delete=unit_row_stays))
-        self.assertEqual((code, out["ok"], out["facts"]["required_fields"]["outcome"], out["item_left"]), (2, False, "accepted", "unit_row"))
+        for on_delete, create in ((1, {"saved": False, "reason": "item_not_deleted"}), (2, {"saved": True})):
+            for delete, left in ((refused, "inactive"), (unit_row_stays, "unit_row")):
+                with self.subTest(delete=on_delete, left=left):
+                    book = Book()
+                    bridge = FakeBridge(book, delete=lambda b, p, d=delete, n=on_delete: d(b, n, p))
+                    code, out = self.main("run", "--write", book=book, bridge=bridge)
+                    self.assertEqual((code, out["ok"], out["facts"]["required_fields"]["outcome"], out["facts"]["create"], out["item_left"]),
+                                     (2, False, "accepted", create, left))
+                    self.assertEqual(bridge.most_items, 1)
 
     def test_every_delete_counts_even_when_the_item_is_gone(self):
         silent = {"error": "bridge_no_answer", "stage": "bridge_timeout"}
@@ -565,7 +624,7 @@ class RunTests(ProbeCase):
             return delete
 
         for answer, error in ((refused, "answer_and_book_differ"), (silent, "bridge_no_answer")):
-            for on_delete, bad, good in ((1, "cleanup", "cleanup_after_required"), (2, "cleanup_after_required", "cleanup")):
+            for on_delete, bad, good in ((1, "cleanup_after_required", "cleanup"), (2, "cleanup", "cleanup_after_required")):
                 with self.subTest(step=bad, error=error):
                     book = Book()
                     code, out = self.main("run", "--write", book=book, bridge=FakeBridge(book, delete=gone(answer, on_delete)))
@@ -616,11 +675,10 @@ class RunTests(ProbeCase):
     def test_when_delete_is_refused_the_item_is_made_inactive_and_no_second_one_is_made(self):
         bridge = FakeBridge(book := Book(), delete=IN_USE)
         code, out = self.main("run", "--write", book=book, bridge=bridge)
-        self.assertEqual([c[0] for c in bridge.calls], ["create", "duplicate", "delete", "inactivate"])
+        self.assertEqual([c[0] for c in bridge.calls], ["required", "delete", "inactivate"])
         self.assertEqual((code, out["ok"], out["item_left"], book.codes()), (2, False, "inactive", [CODE]))
-        self.assertEqual(out["facts"]["cleanup"], {"delete": {"done": False, "refusal": IN_USE}, "inactivate": {"done": True}})
-        self.assertEqual(out["facts"]["required_fields"], {"outcome": "not_tried", "reason": "item_not_deleted"})
-        self.assertEqual(out["facts"]["fields"]["Rate"]["outcome"], "default")
+        self.assertEqual(out["facts"]["cleanup_after_required"], {"delete": {"done": False, "refusal": IN_USE}, "inactivate": {"done": True}})
+        self.assertEqual((out["facts"]["create"], out["facts"]["required_fields"]["outcome"]), ({"saved": False, "reason": "item_not_deleted"}, "accepted"))
 
     def test_an_item_that_could_not_be_cleaned_is_named_for_cleanup(self):
         bridge = FakeBridge(book := Book(), delete=IN_USE, inactivate=IN_USE)
@@ -637,10 +695,10 @@ class RunTests(ProbeCase):
         bridge = FakeBridge(book := Book(), create=saved_then_silent)
         code, out = self.main("run", "--write", book=book, bridge=bridge)
         self.assertEqual((code, out["ok"], out["facts"]["create"], out["item_left"]), (2, False, {"saved": True, **silent}, "none"))
-        self.assertEqual([c[0] for c in bridge.calls], ["create", "delete"])
+        self.assertEqual([c[0] for c in bridge.calls], ["required", "delete", "create", "delete"])
         bridge = FakeBridge(book := Book(), create=lambda _b, _p: dict(silent))
         _code, out = self.main("run", "--write", book=book, bridge=bridge)
-        self.assertEqual((out["facts"]["create"], out["item_left"], [c[0] for c in bridge.calls]), ({"saved": False, **silent}, "none", ["create"]))
+        self.assertEqual((out["facts"]["create"], out["item_left"], [c[0] for c in bridge.calls]), ({"saved": False, **silent}, "none", ["required", "delete", "create"]))
 
     def test_a_stop_file_during_a_run_stops_before_the_next_autocount_call(self):
         def stop(operation):
@@ -649,14 +707,15 @@ class RunTests(ProbeCase):
 
         bridge = FakeBridge(book := Book(), before=stop)
         code, out = self.main("run", "--write", book=book, bridge=bridge)
-        self.assertEqual(([c[0] for c in bridge.calls], code, out["result"], out["item_left"]), (["create", "duplicate"], 3, "stopped", "active"))
+        self.assertEqual(([c[0] for c in bridge.calls], code, out["result"], out["item_left"]), (["required", "delete", "create", "duplicate"], 3, "stopped", "active"))
         self.assertEqual(self.results()[-1]["item_left"], "active")
 
     def test_the_result_file_exists_before_the_first_write(self):
         seen = []
         bridge = FakeBridge(book := Book(), before=lambda operation: seen.append((operation, [(r["result"], r["item_code"], r["item_left"]) for r in self.results()])))
         self.main("run", "--write", book=book, bridge=bridge)
-        self.assertEqual(seen[0], ("create", [("running", CODE, "unknown")]))
+        self.assertEqual(seen[0], ("required", [("running", CODE, "unknown")]))
+        self.assertEqual(seen[2], ("create", [("running", CODE, "unknown")]))
 
     def test_a_crash_mid_run_leaves_a_result_that_names_the_item(self):
         def crash(_bridge, _payload):

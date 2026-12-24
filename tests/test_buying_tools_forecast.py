@@ -492,5 +492,112 @@ class StockAndOrderTests(unittest.TestCase):
         self.assertEqual(lines[-1], "The decision stays with the buyer.")
 
 
+class PlacesCountedOnceTests(unittest.TestCase):
+    """#292 row 84: the stock file's pools overlap (a shop is in its own pool, in the retail network and in the
+    online pool), so adding pools up counted a place two or three times. The state here comes from the real
+    writer over overlapping pools, and every expected figure is summed per place in Python."""
+
+    POOLS = {"esales": ["ES1"], "outlets": ["OU1"], "retail_network": ["HQ1", "OU1", "ES1"], "shopify": ["OU1", "HQ1"], "wholesale": ["WH1"]}
+    MOVES = [["2026-07-03", "FKA100-RED-S", "HQ1", 40, "OPEN"], ["2026-07-03", "FKA100-RED-S", "OU1", 7, "OPEN"],
+             ["2026-08-03", "FKA100-RED-S", "HQ1", 20, "GR"], ["2026-08-05", "FKA100-RED-S", "HQ1", -25, "TR"],
+             ["2026-08-05", "FKA100-RED-S", "ES1", 25, "TR"],
+             ["2026-07-03", "FKA100-RED-M", "HQ1", 9, "OPEN"], ["2026-07-03", "FKA100-RED-M", "WH1", 6, "OPEN"],
+             # Never stocked at ES1, yet sold there: the file has no esales row for it, only its share of the network.
+             ["2026-07-03", "FKC300-GRN-L", "OU1", 12, "OPEN"]]
+    SALES = [("2026-08-10", "FKA100-RED-S", 11), ("2026-08-12", "FKC300-GRN-L", 2), ("2026-09-01", "FKA100-RED-M", 1)]
+    SHOPS = ["mg_pos", "jbm_pos"]
+    # Picked channels -> the places they sell from. No channel sells from WH1.
+    PICKS = [(None, "HQ1 OU1 ES1 WH1"), (SHOPS, "HQ1 OU1 ES1"), (["marketplace"], "ES1"), (["shopify"], "HQ1 OU1"),
+             (["marketplace", "shopify"], "HQ1 OU1 ES1"), (["shopify"] + SHOPS, "HQ1 OU1 ES1")]
+
+    @classmethod
+    def setUpClass(cls):
+        cls.raw = cls.overlapping(cls.POOLS)
+
+    @classmethod
+    def overlapping(cls, pools):
+        base = l3.load_fixture()
+        base["stock_ledger"]["pools"] = pools
+        return l3.small_raw(base, cls.SALES, cls.MOVES)
+
+    def one(self, fn, channels=None, raw=None, **opts):
+        opts = dict(opts, **({"channels": channels} if channels else {}))
+        return run_node(raw or self.raw, [{"fn": fn, "opts": opts}])[0]
+
+    def at(self, places, kinds=None):
+        """Units per item at the places: every move less the marketplace sales (at ES1), or only some move kinds."""
+        out = {}
+        for _day, code, place, qty, kind in self.MOVES:
+            if place in places.split() and (kinds is None or kind in kinds):
+                out[code] = out.get(code, 0) + qty
+        for _day, code, units in self.SALES:
+            if kinds is None and "ES1" in places.split():
+                out[code] = out.get(code, 0) - units
+        return out
+
+    def test_stock_now_counts_each_place_once_for_every_pick_of_channels(self):
+        for channels, places in self.PICKS:
+            want = self.at(places)
+            stock = self.one("stock", channels, by="item")
+            self.assertEqual({r["key"]: r["stock"] for r in stock["rows"] if r["stock"]}, {k: v for k, v in want.items() if v and self.has_row(k, places)}, channels)
+            self.assertEqual(stock["totals"]["stock"], sum(v for k, v in want.items() if self.has_row(k, places)), channels)
+            self.assertEqual(stock["places"], sorted(places.split()), channels)
+            # Clear speed: the same, but with all channels it leaves out WH1, which no channel sells from.
+            shown = places.replace(" WH1", "")
+            speed = self.one("speed", channels, level="item")
+            want = {k: v for k, v in self.at(shown).items() if self.has_row(k, shown)}
+            self.assertEqual({r["key"]: r["qtyNow"] for r in speed["rows"] if r["qtyNow"]}, {k: v for k, v in want.items() if v}, channels)
+            self.assertEqual(speed["totals"]["qtyNow"], sum(want.values()), channels)
+            self.assertEqual(speed["places"], sorted(shown.split()), channels)
+
+    def has_row(self, code, places):
+        """The writer leaves out an item that never held stock or received any in a group."""
+        return any(m[1] == code and m[2] in places.split() and m[3] > 0 for m in self.MOVES)
+
+    def test_sell_through_is_all_sales_over_each_place_once_whatever_is_picked(self):
+        base = self.at("HQ1 OU1 ES1 WH1", ("OPEN", "GR"))
+        sold = {code: units for _day, code, units in self.SALES}
+        self.assertEqual(base, {"FKA100-RED-S": 67, "FKA100-RED-M": 15, "FKC300-GRN-L": 12})
+        for channels, _places in self.PICKS:
+            out = self.one("speed", channels, level="item")
+            for r in out["rows"]:
+                k = r["key"]
+                self.assertEqual(r["sellThrough"], {"sold": sold[k], "base": base[k], "pct": sold[k] / base[k]}, (channels, k))
+
+    def test_the_suggested_order_takes_off_each_place_once(self):
+        for channels, places in (self.PICKS[0], self.PICKS[4]):   # picks that sold in the base season
+            stock = self.one("stock", channels)
+            out = self.one("order", channels, target="27FW", growthPct=900)
+            self.assertTrue(out["available"])
+            self.assertEqual(out["totals"]["stock"], sum(self.at(places).values()))
+            self.assertEqual({r["key"]: r["stock"] for r in out["rows"]}, dict({r["key"]: 0 for r in out["rows"]}, **{r["key"]: r["stock"] for r in stock["rows"]}))
+            self.assertGreater(out["totals"]["need"], 0)
+            for r in out["rows"]:
+                self.assertEqual(r["need"], max(0, round(r["demand"] - r["stock"] - r["open"])), r["key"])
+            value = {x["name"]: x["value"] for x in out["inputs"]}["Stock now"]
+            self.assertIn("(" + ", ".join(sorted(places.split())) + ", each counted once)", value)
+
+    def test_groups_that_cannot_cover_each_place_once_stop_the_figure(self):
+        # HQ1 is in every group that is not wholesale, and no group holds just OU1: any sum counts HQ1 twice.
+        raw = self.overlapping({"esales": ["ES1", "HQ1"], "shopify": ["HQ1", "OU1"], "outlets": ["HQ1", "OU1"], "retail_network": ["OU1", "HQ1"], "wholesale": ["WH1"]})
+        for fn in ("speed", "stock", "order"):
+            self.assertEqual(self.one(fn, raw=raw), {"error": "places_overlap"}, fn)
+        # One group alone needs no adding up, so its own stock still shows.
+        self.assertEqual(self.one("stock", ["shopify"], raw=raw)["totals"]["stock"], sum(self.at("HQ1 OU1").values()))
+        # A group that does not say its places cannot be checked, so the file is refused.
+        bad = json.loads(json.dumps(self.raw))
+        del bad["state"]["pools"][0]["locations"]
+        self.assertEqual(self.one("stock", raw=bad), {"error": "shape"})
+
+    def test_the_notes_name_the_places_and_what_sell_through_counts(self):
+        out = self.one("speed", self.SHOPS)
+        notes = " ".join(out["notes"])
+        self.assertNotIn("cancel out", notes)
+        self.assertIn("Stock now = the close on 2026-11-30 at ES1, HQ1, OU1, each place counted once. Not in it, because no picked channel sells from there: WH1.", out["notes"])
+        self.assertIn("Sell-through counts all channels and every place for the items listed; the channel you pick only decides which items are listed. It is units sold from 2026-08-01 to 2026-11-30 / (stock at go-live + goods received), each place counted once (ES1, HQ1, OU1, WH1).", out["notes"])
+        self.assertTrue(self.one("stock")["notes"][0].startswith("Stock now = the close on 2026-11-30 at every place in the stock file (ES1, HQ1, OU1, WH1), each counted once;"))
+        self.assertTrue(self.one("stock", ["shopify"])["notes"][0].startswith("Stock now = the close on 2026-11-30 at the places shopify sells from (HQ1, OU1), each counted once;"))
+
+
 if __name__ == "__main__":
     unittest.main()

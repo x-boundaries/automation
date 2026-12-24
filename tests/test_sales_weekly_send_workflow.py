@@ -81,7 +81,7 @@ TEST_INBOX = "ops-inbox@example.com"
 SENDER_TEST = {"test_mode": True, "live_kinds": "", "test_recipient": TEST_INBOX,
                "director": "director@example.com", "accounts_lead": "accounts-lead@example.com",
                "accounts_inbox": "accounts@example.com", "sales_lead": "sales-lead@example.com",
-               "owner": "owner@example.com"}
+               "owner": "owner@example.com", "buying_lead": "buying-lead@example.com"}
 SENDER_LIVE = dict(SENDER_TEST, test_mode=False, live_kinds=",".join(sw.KINDS))
 # Monday 7 Dec 2026, 09:30 SGT (the task's first attempt is 09:00): the week to Sun 6 Dec is 1 day old.
 NOW = datetime(2026, 12, 7, 1, 30, tzinfo=timezone.utc)

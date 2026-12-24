@@ -316,7 +316,7 @@ Channel ids are a closed set: `outlet`, `marketplace`, `shopify`, `wholesale`, `
 | `analysis.channel_by_location` | `{}` | `location -> {DocType -> channel}`. |
 | `analysis.channel_by_debtor` | `{}` | `debtor code -> channel`. Lives only in the VM's local settings file; used only as SQL parameters; never written to any output, log or message. |
 | `analysis.debtor_default_channel` | `"wholesale"` | Channel for a debtor row that matched no other rule; `null` sends it to `other`. |
-| `analysis.pools` | `{}` | `pool id -> locations`. Required when enabled. Locations in no pool (transit, defective) never count. |
+| `analysis.pools` | `{}` | `pool id -> locations`. Required when enabled. Locations in no pool (transit, defective) never count. Pools may overlap, but some of them must together hold every pooled location exactly once (for example the retail network and wholesale): the Performance Hub adds stock up over those, and stops when there are none. |
 | `analysis.placement.min_hold` | `2` | Holder units needed for a placement day. |
 | `analysis.placement.pairs` | `[]` | Up to 20 `{id, label, zero_locations, holder_locations}`. Each zero location is checked on its own; the holder locations are summed. A location may not be on both sides. |
 | `analysis.highlights.*` | `pool` `retail_network`, `channels` outlet + marketplace + shopify, `main_groups` `["XB"]`, `top_n` 20, `placement_min_sold` 1, `sold_out_days` 28, `sell_through_pct` 80, `drift_pts` 3, `drift_min_units` 100, `slow_days` 60 | Highlight rules (design 5.3). `pool` must be one of `analysis.pools`. `main_groups` are the `ItemGroup` codes in the `main` section; every other group gets its own section. `placement_min_sold: 0` lists every open placement row. |
