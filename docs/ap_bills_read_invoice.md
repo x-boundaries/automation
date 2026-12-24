@@ -86,8 +86,8 @@ Only in `problem_details` (a note for the person; it does not ask the stronger m
 
 | Code | Meaning |
 | --- | --- |
-| `not_read` | the field is empty, but something is printed there that was not understood: `US$` as currency, a date typed as `05/11/2026` in Excel (day or month first?), two different dates in one invoice, a total typed as `JPY 6,000`, a discount on a line without an amount |
-| `currency_unsure` | the PDF prints no currency code that fits (often only a sign like `$`), or the form has no currency: look at the paper |
+| `not_read` | the field is empty, but something is printed there that was not understood: `US$` as currency, a date typed as `05/11/2026` in Excel (day or month first?), two different dates in one invoice, a total typed as `JPY 6,000`, a discount on a line without an amount. For `total` also: an Excel row says total but has no number in the amount column (an Excel error, or the number stands in another column), and no other row gives a total |
+| `currency_unsure` | look at the paper. The PDF prints no currency code that fits (often only a sign like `$`), the form has no currency, or a second currency is named: anywhere in a PDF (often only beside a bank account), or beside the total or a charge in Excel |
 | `barcode_not_read` | a barcode was shortened or mistyped, so it is left empty |
 | `order_ref_unclear` | the line has two order numbers, so `order_ref` is empty; both are in `references` |
 | `more_sheets` | only the first sheet was read, and the layout names none. An old `.xls` always gets this note, because its number of sheets is not known |
@@ -101,6 +101,8 @@ What the checks cannot see, so a person still compares the form with the invoice
 - A free line (amount 0) that the AI left out: the sums stay right.
 - An invoice number that lost letters at its end (`70001` for `70001A`).
 - On a scan everything but the sums, the currency too.
+- Pieces without a number in Excel: n8n hands over a cell with an Excel error (`#REF!`) as an empty cell, so
+  `printed_pieces` is empty without a note. The same for the amount in a total row that does have its pieces.
 
 ### `cannot_read` (no alert, a person must look)
 
@@ -135,8 +137,8 @@ amount or file name. If the alert itself cannot be sent, the run fails, so it sh
 - The same heading twice (a second, empty currency block) is fine while the second one is empty, zero or equal.
 - Every row with an amount comes back: as a line, as a charge (it has a name but no quantity, like a bank fee), or as a
   total row that is checked against the lines. A line without a barcode keeps its item number and name.
-- A total row says "total", has no text, or holds the sum of the lines above it. Under it, a row with only a name and a
-  number (the order's value in two currencies) is a note and is skipped.
+- A total row says "total", "amount due" or "balance due", has no text, or holds the sum of the lines above it. Under
+  it, a row with only a name and a number (the order's value in two currencies) is a note and is skipped.
 - `total` is the last total row with an amount, `printed_pieces` the last one with a quantity: they may stand in two rows.
   Every total row above those is checked too, against all lines above it or those since the total row before it.
 
@@ -191,12 +193,16 @@ Nothing here is done yet. Each step needs the owner's OK.
 
 1. The owner creates an API key with a spend limit and enters it in n8n (credential type **Anthropic**). Supplier
    invoices with our purchase prices then go to the AI service: check its data terms first.
-2. Import the export. It stays off; a sub-workflow is published only when its caller goes live.
+2. Import the export. It arrives unpublished.
 3. Connect the Google Drive login to `Download File From Drive`, the Anthropic login to `Ask AI` and `Ask Stronger AI`,
    and set the id of XB Ops Alert Email in `Send Ops Alert`.
-4. Private trial, read only: read the PDFs named in the private plan with a small test caller. Pass means every line,
+4. **Publish it, before anything calls it.** n8n 3.6.4 refuses to run an unpublished workflow for another one
+   ("Workflow is not active and cannot be executed"); seen in the closed test copy, where the caller was started from
+   the command line. Publishing starts nothing: the reader has no trigger of its own and runs only when it is called.
+   XB Ops Alert Email must be published too. After a change to the reader, publish it again.
+5. Private trial, read only: read the PDFs named in the private plan with a small test caller. Pass means every line,
    charge and total is right on all of them. Compare a scan with the Excel copy of the same invoice.
-5. Check that a wrong file id gives one alert and the outcome `failed`.
+6. Check that a wrong file id gives one alert and the outcome `failed`.
 
 To undo: remove the caller, then unpublish and delete the workflow. Nothing else was changed.
 

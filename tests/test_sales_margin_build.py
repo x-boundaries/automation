@@ -906,8 +906,8 @@ class OverseasCostTest(TempDirCase):
             off = str(sales * Decimal(points) / 100)
             run = self.again("--cost-not-followed", self.loose({"2026-10": ("9.99", "0"), "2026-11": ("88.80", off)}),
                              lines=[self.lines()], settings=settings)
-            sentence = (" In November 2026, S$88.80 of cost could not be followed to a receipt, so its margin could read up to "
-                        "0.06 points too high.")
+            sentence = (" In November 2026, S$88.80 of cost could not be followed to a receipt, so its margin could be off by up to "
+                        "0.06 points.")
             self.assertEqual(run.feed["cost_note"].endswith(sentence), said, points)
             self.assertEqual("could not be followed" in run.feed["cost_note"], said, points)
             self.assertAlmostEqual(run.feed["cost_added"][1]["points_at_most"], float(points), places=6)
@@ -916,7 +916,8 @@ class OverseasCostTest(TempDirCase):
         loose = self.loose({m: ("70.00", str(self.sales(m) / 100)) for m in ("2026-10", "2026-11")})
         run = self.ok("--cost-not-followed", loose, lines=[self.lines()], settings=self.plain())
         self.assertTrue(run.feed["cost_note"].endswith(
-            "so margins could read too high: Oct 2026 S$70.00 (up to 1.00 points), Nov 2026 S$70.00 (up to 1.00 points)."))
+            " Some cost could not be followed to a receipt, so margins could be off by up to: Oct 2026 1.00 points (S$70.00), "
+            "Nov 2026 1.00 points (S$70.00)."))
         self.assertLessEqual(len(run.feed["cost_note"]), 400)
 
     def test_a_long_run_of_months_past_the_limit_keeps_to_the_newest_that_fit(self):
@@ -930,7 +931,7 @@ class OverseasCostTest(TempDirCase):
         lines = self.write_lines("long.csv", header + ["cost_added"], rows)
         note = self.ok("--cost-not-followed", loose, lines=[lines], settings=self.plain()).feed["cost_note"]
         self.assertLessEqual(len(note), 400)
-        self.assertIn("Nov 2026 S$1,234.56", note)
+        self.assertRegex(note, r"Nov 2026 \d+\.\d\d points \(S\$1,234\.56\)\.$")
         self.assertNotIn("Mar 2026", note.split("could not be followed")[1])
 
     def test_when_autocount_is_being_corrected_the_note_says_so(self):

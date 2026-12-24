@@ -82,6 +82,7 @@ NO_COINS = "the Shopee coins the buyer used are not known"
 WITH_REBATE = "the order has a platform rebate too, and no rule is proven for that"
 NO_FIT = "the buyer's refund does not fit what the buyer paid"
 OLD_REPORT = "the payment report with this order was exported before the return time was over"  # exporting it again helps
+NEWEST_LAZADA = "Lazada's reports do not reach the day its share is final: give its newest payment report too"  # exporting this one again does not
 MAX_COMMISSION = 20  # percent. Half or all of what the buyer paid is a refund, not an affiliate commission
 
 ENDED = ("cancelled", "lost or damaged")
@@ -204,8 +205,7 @@ class Comparer:
         returns = self._returns(order, booked)
         later, not_final, problem = returns.later, returns.not_final, returns.problem
         share_kept = rule.lazada_is_done(order)
-        only_share_left = share_kept and order.share_left and abs(order.net_sale - order.share_left) <= ROUNDING
-        if order.net_sale and (order.returned_whole and not only_share_left or order.return_started and not not_final and not problem):
+        if order.net_sale and (order.returned_whole and not (share_kept and _only_share_left(order)) or order.return_started and not not_final and not problem):
             result = self._half_shown(order, booked)
         else:
             net, refund = self._ex(order.net_sale - later), self._ex(order.refund + later)
@@ -592,6 +592,11 @@ def _has_amounts(order):
     return bool(order.net_sale or order.refund)
 
 
+def _only_share_left(order):
+    """Whether all that is left of a Lazada sale is what Lazada paid towards it."""
+    return bool(order.share_left) and abs(order.net_sale - order.share_left) <= ROUNDING
+
+
 def _buyer_paid(order):
     """What the buyer paid for the goods: Shopee's own voucher and coins are not in it. The most it can be when the coins are not known."""
     return order.net_sale - order.rebate - order.platform_voucher - (order.coins or 0)
@@ -683,7 +688,17 @@ class ConfirmRule:
             why.append(f"a return is still usual until {c.day + timedelta(days=self.return_days)}")
         elif c.order and not self.return_time_over(c.order):
             why.append(OLD_REPORT)
+        why += [report for report in self._reports_to_give(c) if report not in why]
         return _join(*why)
+
+    def _reports_to_give(self, c):
+        """The reports that a share of Lazada waits for, once its time is over by the calendar."""
+        order = c.order
+        waits = SHARE in c.not_final or LEFT_OUT in c.not_final and order.returned_whole and _only_share_left(order)
+        if not waits or order.last_entry is None or not self._passed(order.last_entry, self.read_on):
+            return []
+        return [report for report, seen_to in ((OLD_REPORT, order.exported), (NEWEST_LAZADA, self.newest_entry))
+                if not self._passed(order.last_entry, seen_to)]
 
     @staticmethod
     def _is_paid(order):
@@ -920,11 +935,17 @@ class MonthlySales:
         return {key: found[key] for key in sorted(found, key=str) if found[key]}
 
     def still_open(self, month, platform):
-        """{reason: orders}. An order can have several. A day of the return time is not a reason of its own."""
-        found = Counter()
-        for c in self.of(month, platform):
-            found.update({re.sub(r" until \d{4}-\d\d-\d\d$", "", why) for why in c.still_open.split("; ") if why})
-        return dict(found.most_common())
+        """{reason: orders}. An order can have several."""
+        return _reasons(c.still_open for c in self.of(month, platform))
+
+    def left_open(self):
+        """{(month, platform): (open orders, {reason: orders})} of the months before the ones this run reads.
+
+        No later run reads such a month by itself, so nothing would settle its orders.
+        """
+        return {(month, platform): (entry["open"], _reasons(o["why"] for o in entry["orders"].values()))
+                for month, platforms in sorted(self._reported.months.items(), key=lambda pair: str(pair[0])) if month.first < self.months[0].first
+                for platform, entry in platforms.items() if entry["open"]}
 
     def changed_after_confirmed(self, month, platform):
         """Orders whose net sale is no longer what it was Confirmed at."""
@@ -948,6 +969,14 @@ class MonthlySales:
     def all_months(self):
         """{month: {platform: entry}} of every month reported so far. One this run did not read stays as it was."""
         return {**self._reported.months, **{month: {p: self.entries[(month, p)] for p in self.platforms} for month in self.months}}
+
+
+def _reasons(open_points):
+    """{reason: orders} of what several orders wait for. A day of the return time is not a reason of its own."""
+    found = Counter()
+    for why in open_points:
+        found.update({re.sub(r" until \d{4}-\d\d-\d\d$", "", reason) for reason in why.split("; ") if reason})
+    return dict(found.most_common())
 
 
 def _what_changed(old, new):
