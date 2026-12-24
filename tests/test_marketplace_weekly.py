@@ -243,6 +243,21 @@ class ChainTest(WeeklyCase):
             self.command("run")
             self.assertEqual((self.on_hub(order), self.status()["confirmed_changed"]), ([20000, "Confirmed", now - 20000], 1))
 
+    def test_a_closed_month_that_changes_is_told_with_its_figures(self):
+        """By a return, and then by a late order alone, on a day that had none: no order and no day of before changed."""
+        self.started()
+        self.pull("2027-01-04")
+        self.command("run")
+        change = {"month": "2026-11", "channel": "Shopee", "month_confirmed": 20000, "new": True}
+        for day, returned, late, now in (("2027-01-11", [ORDER], None, 10000), ("2027-01-18", [], "2611FAKE000003", 20000)):
+            if late:
+                self.shopee_sold(late, 10900, day="2026-11-11")
+            self.pull(day, returned=returned)
+            self.command("run")
+            told = self.record()["changed_after_confirmed"]
+            self.assertEqual([{key: c[key] for key in change} for c in told], [change])
+            self.assertEqual((told[0]["month_now"], self.status()["confirmed_changed"]), (now, 1))
+
     def test_a_missed_week_leaves_no_gap(self):
         self.started()
         self.pull("2026-12-21")
@@ -271,6 +286,51 @@ class ChainTest(WeeklyCase):
             damage()
             self.stops("last_run_damaged")
             reported.write_bytes(good)
+
+    def test_a_missing_last_run_is_not_passed_over(self):
+        """Also when its result never reached the Hub, or when no run is left at all."""
+        self.started()
+        runs, away = self.dir / "work" / "runs", self.dir / "away"
+        away.mkdir()
+        self.pull("2026-12-14")
+        self.hub.rename(away / HUB_NAME)
+        self.command("run", expect=1)
+        self.assertIn("(hub_missing)", self.said)
+        (away / HUB_NAME).rename(self.hub)
+        self.pull("2026-12-21")
+        for gone in ("0002-20261214", "0001-20261207"):
+            (runs / gone).rename(away / gone)
+            for command in (("run",), ("run", "--no-hub"), ("check-files",), self.start_from()):
+                self.stops("last_run_damaged", *command, where="0002-20261214")
+        for back in ("0001-20261207", "0002-20261214"):
+            (away / back).rename(runs / back)
+        self.command("run")
+        self.assertEqual(self.record()["previous"], "0002-20261214")
+
+    def test_the_pc_stops_before_it_noted_the_newest_run(self):
+        self.started()
+        self.pull("2026-12-14")
+        real = weekly._write_json
+
+        def dies(path, raw):
+            if path.name == "newest_run.json":
+                raise KeyboardInterrupt
+            real(path, raw)
+        with mock.patch.object(weekly, "_write_json", dies), self.assertRaises(KeyboardInterrupt):
+            self.command("run")
+        self.pull("2026-12-21")
+        self.command("run")
+        self.assertEqual(self.record()["previous"], "0002-20261214")
+
+    def test_the_folder_of_another_run_under_the_last_name(self):
+        self.started()
+        self.pull("2026-12-14")
+        self.command("run")
+        runs = self.dir / "work" / "runs"
+        good = (runs / "0002-20261214" / "run.json").read_text(encoding="utf-8")
+        for change in ({"run": "0001-20261207"}, {"schema": "xb.other.v1"}):
+            (runs / "0002-20261214" / "run.json").write_text(json.dumps({**json.loads(good), **change}), encoding="utf-8")
+            self.stops("last_run_damaged")
 
     def test_the_pc_stops_before_a_run_is_finished(self):
         """The half result is thrown away, the last good run stays, and the same files can be used again."""
@@ -304,6 +364,35 @@ class ChainTest(WeeklyCase):
             return facts
         with mock.patch.object(mm, "run_sales", forgets):
             self.stops("confirmed_lost")
+        self.command("run")
+
+    def test_a_confirmed_figure_at_another_amount_is_refused(self):
+        """Of an order and a day, in the file for the next run and in the file for the Hub."""
+        def kept(raw):
+            return raw["months"]["2026-11"]["Shopee"]
+
+        def shown(raw, what, key):
+            month = next(m for m in raw["months"] if (m["month"], m["platform"]) == ("2026-11", "Shopee"))
+            return next(entry for entry in month[what] if entry[0] == key)
+        self.started()
+        self.pull("2026-12-21")
+        self.command("run")
+        self.pull("2026-12-28")
+        real = mm.run_sales
+        for name, change in (("reported.json", lambda raw: kept(raw)["orders"][ORDER].update(confirmed=9999)),
+                             ("reported.json", lambda raw: kept(raw)["days"]["2026-11-10"].__setitem__(1, 9999)),
+                             (HUB_NAME, lambda raw: shown(raw, "orders", ORDER).__setitem__(2, 9999)),
+                             (HUB_NAME, lambda raw: shown(raw, "days", "2026-11-10").__setitem__(1, 9999)),
+                             (HUB_NAME, lambda raw: shown(raw, "orders", ORDER).__setitem__(3, "Provisional"))):
+            def other(args, name=name, change=change):
+                facts = real(args)
+                path = Path(args.out) / name
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                change(raw)
+                path.write_text(json.dumps(raw), encoding="utf-8")
+                return facts
+            with mock.patch.object(mm, "run_sales", other):
+                self.stops("confirmed_lost")
         self.command("run")
 
     def test_another_run_at_the_same_time_changes_nothing(self):
@@ -369,6 +458,28 @@ class StartFromTest(WeeklyCase):
         self.pull("2026-12-14")
         self.stops("returns_missing", where="returns, 1 missing")
 
+    def test_a_set_older_than_the_run_by_hand(self):
+        """Lazada took money back in between. The older set would put it on the Hub as a sale again."""
+        order = "900000FAKE77"
+        self.lazada_row(order, price=10900)
+        self.invoice("Lazada", order, "IV-FAKE77", "2026-11-10", [("SKU-A", 1, 10900)])
+        self.pull("2026-12-13")
+        older = [(p.name, p.read_bytes()) for p in (self.dir / "incoming").iterdir()]
+        self.payments["Lazada"][-1].update({"Reversal Item Price": "-109.00"})
+        self.by_hand(read_on="2026-12-14")
+        self.command(*self.start_from())
+        for name, data in older:
+            (self.dir / "incoming" / name).write_bytes(data)
+        self.stops("old_export")
+
+    def test_a_return_list_that_a_person_saved_again(self):
+        """Excel and Python write the same time with a Z. Read as London time it would be the next day, and refuse good files."""
+        self.export_time = "T23:19:12Z"
+        self.started()
+        self.export_time = "T06:10:00+08:00"
+        self.pull("2026-12-08")
+        self.command("run")
+
     def test_a_run_by_hand_without_a_return_of_the_last_run_is_said(self):
         """The way out when a return is rightly gone. A person decided it, so it goes on, but never silently."""
         self.came_back(ORDER, "SKU-A", status="CLOSED", day="2026-11-28")
@@ -402,7 +513,8 @@ class FileCheckTest(WeeklyCase):
         self.incoming("pulled_files.json").write_text("{", encoding="utf-8")
         self.stops("receipt_invalid")
         for change in ({"schema": "x"}, {"files": []}, {"files": [{**self.entries[0], "name": "../x.zip"}]}, {"files": [{**self.entries[0], "on_screen": "9"}]},
-                       {"files": [*self.entries[1:], self.entries[1]]}, {"pulled_on": "today"}, {"more": 1}):
+                       {"files": [*self.entries[1:], self.entries[1]]}, {"files": [*self.entries, {**self.entries[0], "name": "again.zip"}]},
+                       {"files": [*self.entries[1:], {**self.entries[0], "name": self.entries[1]["name"]}]}, {"pulled_on": "today"}, {"more": 1}):
             self.receipt(**change)
             self.stops("receipt_invalid")
 
@@ -555,6 +667,53 @@ class FileCheckTest(WeeklyCase):
             self.incoming(name).write_bytes(data)
         self.stops("old_export")
 
+    def test_two_sets_of_one_day(self):
+        """Only the time inside SiteGiant's files tells which one is newer."""
+        older = [(p.name, p.read_bytes()) for p in (self.dir / "incoming").iterdir()]
+        self.export_time = "T10:05:00+08:00"
+        self.pull("2026-12-14")
+        self.command("run")
+        for name, data in older:
+            self.incoming(name).write_bytes(data)
+        self.stops("old_export", where="Shopee payments 2026-10")
+        self.pull("2026-12-14")  # other files of the very same second
+        self.stops("old_export")
+        self.export_time = "T10:05:01+08:00"
+        self.pull("2026-12-14")
+        self.command("run")
+
+    def test_the_newest_file_of_the_last_set_counts(self):
+        """The return list was exported first. A set from between the two is older than the reports of the last run."""
+        self.export_time = "T10:20:00+08:00"
+        self.pull("2026-12-14")
+        self.export_time = "T10:10:00+08:00"
+        path = self.export("returns", self.headers["returns"], self.returns, "incoming")
+        self.entry("returns").update(sha256=sha(path))
+        self.receipt()
+        self.command("run")
+        self.assertEqual(self.record()["exported"], "2026-12-14T10:20:00")
+        self.export_time = "T10:15:00+08:00"
+        self.pull("2026-12-14")
+        self.stops("old_export")
+
+    def test_one_older_file_in_a_newer_set(self):
+        self.export_time = "T10:05:00+08:00"
+        older = self.incoming("lazada-2026-11.zip").read_bytes()
+        self.pull("2026-12-14")
+        self.command("run")
+        self.export_time = "T10:10:00+08:00"
+        self.pull("2026-12-14")
+        self.incoming("lazada-2026-11.zip").write_bytes(older)
+        self.entry("Lazada payments", "2026-11").update(sha256=sha(self.incoming("lazada-2026-11.zip")))
+        self.receipt()
+        self.stops("old_export", where="Lazada payments 2026-11")
+
+    def test_a_file_that_does_not_say_its_time(self):
+        for time in ("", "Tsoon"):
+            self.export_time = time
+            self.pull("2026-12-14")
+            self.stops("file_unreadable", where="Shopee payments 2026-10")
+
     def test_a_file_of_another_day_than_the_receipt_says(self):
         self.receipt(pulled_on="2026-12-13")
         self.stops("old_export", where="Shopee payments 2026-10")
@@ -569,6 +728,15 @@ class FileCheckTest(WeeklyCase):
         self.entry("Shopee payments", "2026-10").update(sha256=used["sha256"])
         self.receipt()
         self.stops("already_used", where="Shopee payments 2026-10")
+
+    def test_a_used_return_list_beside_new_reports(self):
+        used = self.incoming("returns.xlsx").read_bytes()
+        self.command("run")
+        self.pull("2026-12-14")
+        self.incoming("returns.xlsx").write_bytes(used)
+        self.entry("returns").update(sha256=sha(self.incoming("returns.xlsx")))
+        self.receipt()
+        self.stops("already_used", where="returns")
 
     def test_the_files_given_are_left_alone(self):
         before = tree(self.dir / "incoming")
@@ -595,6 +763,7 @@ class AutoCountFilesTest(WeeklyCase):
 
     def test_older_than_those_of_the_last_run(self):
         self.command("run")
+        self.export_time = "T10:05:00+08:00"
         self.pull("2026-12-14")
         self.read_on = "2026-12-13"
         self.nightly()
@@ -603,6 +772,10 @@ class AutoCountFilesTest(WeeklyCase):
     def test_the_night_failed_or_left_no_manifest(self):
         self.nightly(status="failed")
         self.stops("autocount_failed")
+        for change in ({"as_of_local": "2026-12-14T02:40:11+08:00"}, {"outputs": {"sales": []}}):
+            self.nightly()
+            self.manifest.write_text(json.dumps({**json.loads(self.manifest.read_text(encoding="utf-8")), **change}), encoding="utf-8")
+            self.stops("autocount_missing")
         self.manifest.write_text("[]", encoding="utf-8")
         self.stops("autocount_missing")
         self.manifest.unlink()
@@ -792,6 +965,108 @@ class HubCopyTest(WeeklyCase):
         self.command("undo-hub-copy")
         self.assertEqual(self.hub.read_bytes(), self.first)
 
+    def cut_short(self, command, new):
+        """The power goes while the Hub's file is written: the new bytes up to a point, the old ones after it, and it still reads as a whole file."""
+        old = self.hub.read_bytes()
+
+        def dies(path, data):
+            for at in range(1, len(old)):
+                mix = data[:at] + old[at:]
+                with contextlib.suppress(ValueError):
+                    weekly.NetSales(mix)
+                    if mix not in (old, data):
+                        path.write_bytes(mix)
+                        raise KeyboardInterrupt
+            self.fail("no half-written file reads as a whole one")
+        with mock.patch.object(weekly, "_write_in_place", dies), self.assertRaises(KeyboardInterrupt):
+            self.command(command)
+        self.assertNotIn(self.hub.read_bytes(), (old, new()))
+
+    def test_a_half_written_file_that_reads_as_a_whole_one(self):
+        for then in ("run", "undo-hub-copy"):
+            with self.subTest(then=then):
+                self.cut_short("run", lambda: self.result(self.runs()[-1]))
+                self.command(then, expect=then == "undo-hub-copy")
+                if then == "run":
+                    self.assertIn("(hub_caught_up)", self.said)
+                    self.command("undo-hub-copy")
+                self.assertEqual(self.hub.read_bytes(), self.first)
+                self.pull("2026-12-21")
+
+    def test_an_undo_cut_short_that_reads_as_a_whole_file(self):
+        self.command("run")
+        self.cut_short("undo-hub-copy", lambda: self.first)
+        self.command("undo-hub-copy", expect=1)
+        self.assertIn("(nothing_to_undo)", self.said)
+        self.assertEqual(self.hub.read_bytes(), self.first)
+
+    def test_a_file_of_somebody_else_after_a_copy_that_was_cut_short(self):
+        with mock.patch.object(weekly, "_write_in_place", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.command("run")
+        theirs = json.dumps({**json.loads(self.first), "autocount_read_on": "2026-12-20"}).encode()
+        self.hub.write_bytes(theirs)
+        self.command("undo-hub-copy", expect=1)
+        self.assertEqual(self.hub.read_bytes(), theirs)
+
+    def test_half_a_file_whose_run_is_not_there(self):
+        """Without the new file nobody can tell whose file is on the Hub, so it stays until the run is back."""
+        self.cut_short("run", self.result)
+        there, run = self.hub.read_bytes(), self.dir / "work" / "runs" / "0002-20261214"
+        run.rename(self.dir / "away")
+        self.stops("last_run_damaged", "undo-hub-copy", where="0002-20261214")
+        self.assertEqual(self.hub.read_bytes(), there)
+        (self.dir / "away").rename(run)
+        self.command("undo-hub-copy", expect=1)
+        self.assertEqual(self.hub.read_bytes(), self.first)
+
+    def test_the_power_goes_during_the_undo(self):
+        self.command("run")
+        real = weekly._write_in_place
+        for at in (0, 100):  # before the file, and in the middle of it
+            def dies(path, data, at=at):
+                if at:
+                    real(path, data[:at])
+                raise KeyboardInterrupt
+            with self.subTest(at=at):
+                with mock.patch.object(weekly, "_write_in_place", dies), self.assertRaises(KeyboardInterrupt):
+                    self.command("undo-hub-copy")
+                self.command("undo-hub-copy", expect=0 if at == 0 else 1)
+                self.assertEqual(self.hub.read_bytes(), self.first)
+                self.stops("already_used")  # and the job does not copy it again by itself
+            if at == 0:
+                self.pull("2026-12-21")
+                self.command("run")
+
+    def test_undo_never_gives_back_a_file_that_was_changed(self):
+        self.command("run")
+        next((self.dir / "work" / "hub_before").iterdir()).write_text("{}", encoding="utf-8")
+        self.stops("work_folder_error", "undo-hub-copy")
+
+    def test_the_drive_goes_away_in_the_middle(self):
+        real = weekly._write_in_place
+
+        def gone(path, data):
+            if len(path.read_bytes()) != 100:
+                real(path, data[:100])
+            raise OSError
+        with mock.patch.object(weekly, "_write_in_place", gone):
+            self.failing("hub_restore_failed")
+        self.command("run")
+        self.assertIn("(hub_caught_up)", self.said)
+        self.command("undo-hub-copy")
+        self.assertEqual(self.hub.read_bytes(), self.first)
+
+    def test_a_copy_that_still_waits_does_not_stop_a_new_run(self):
+        self.hub.unlink()
+        for day in ("2026-12-14", "2026-12-21"):
+            self.pull(day)
+            self.command("run", expect=1)
+            self.assertIn("(hub_missing)", self.said)
+        self.assertEqual(self.runs()[-1], "0003-20261221")
+        self.hub.write_bytes(self.first)
+        self.command("run")
+        self.assertIn("(hub_caught_up)", self.said)
+
     def test_the_pc_stops_between_the_result_and_the_copy(self):
         with mock.patch.object(weekly.HubCopy, "copy", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
             self.command("run")
@@ -929,6 +1204,19 @@ class ShopeeFilesTest(WeeklyCase):
                 self.assertIn("file_not_readable", self.said)
                 self.assertEqual(tree(next((self.dir / "work" / "trials").iterdir())), figures)
 
+    def test_a_file_that_is_open_in_another_program_is_left_out(self):
+        self.finance()
+        self.pull("2026-12-21")
+        real = Path.read_bytes
+
+        def locked(path):
+            if path.name.startswith("Income"):
+                raise PermissionError
+            return real(path)
+        with mock.patch.object(Path, "read_bytes", locked):
+            self.command("run")
+        self.assertEqual(self.status()["shopee_note"], "file_not_readable")
+
     def test_a_broken_file_does_not_hold_up_a_good_pair(self):
         self.finance()
         (self.drive / "Income.released.sg.20260901_20260930.xlsx").write_text("x", encoding="utf-8")
@@ -953,6 +1241,7 @@ class SettingsTest(WeeklyCase):
     def test_every_wrong_value_is_named(self):
         good = dict(self.raw_settings)
         for key, value in (("schema", "x"), ("route", "script"), ("work_folder", "work"), ("raw_folder", str(REPO / "raw")), ("work_folder", str(REPO)),
+                           ("incoming_folder", str(REPO / "incoming")), ("autocount_sales_folder", str(self.dir / "finance" / ".." / "sales")),
                            ("hub_file", str(self.dir / "finance" / "other.json")), ("incoming_folder", "REPLACE_WITH_THE_FOLDER"), ("max_files_age_days", 0),
                            ("max_autocount_age_hours", True), ("raw_folder", str(self.dir / "work" / "raw")), ("shopee_folder", ""), ("unknown", 1)):
             with self.subTest(key=key, value=value):

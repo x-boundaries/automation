@@ -32,7 +32,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 from collections import Counter
 from dataclasses import dataclass, field
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
 
@@ -366,8 +366,8 @@ def _workbook_rows(path, pick, name=None):
         raise StatementError(f"{name}: not a readable workbook") from None
 
 
-def export_day(path, name):
-    """The day a SiteGiant workbook was exported. It is written inside the workbook, so a copy or a download keeps it."""
+def _exported(path, name):
+    """When a SiteGiant workbook was exported, as written inside it, so a copy or a download keeps it."""
     try:
         with zipfile.ZipFile(path) as archive:
             made = ET.fromstring(archive.read("docProps/core.xml")).findtext("{http://purl.org/dc/terms/}created")
@@ -377,7 +377,21 @@ def export_day(path, name):
         raise StatementError(f"{name}: not a readable workbook") from None
     if not made:
         raise StatementError(f"{name}: the workbook does not say when it was exported; export it from SiteGiant again")
-    return to_day(made, f"{name}, day of the export")
+    return made
+
+
+def export_day(path, name):
+    """The day a SiteGiant workbook was exported."""
+    return to_day(_exported(path, name), f"{name}, day of the export")
+
+
+def export_time(path, name):
+    """The same to the second, on SiteGiant's clock. A list that a person saved again has the same time with another zone behind it."""
+    made = _exported(path, name)
+    try:
+        return datetime.strptime(made.strip()[:19], "%Y-%m-%dT%H:%M:%S")
+    except ValueError:
+        raise StatementError(f"{name}, time of the export: {made!r} is not a time") from None
 
 
 def export_tables(path):

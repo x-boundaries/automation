@@ -327,7 +327,8 @@ A set is refused, with the name of the report, when:
 - Shopee's report or the return list does not have exactly the rows of the screen. The return list counts returns, not items. Lazada's screen shows more than its file, because the file leaves cancelled orders out;
 - the return list lacks a return that the last good run had, also when it has as many as before. Without a closed return the next run would Confirm that order at its full sale. Its status and items may change;
 - Lazada's report has fewer rows than last time. When a person looked and it is right, give `--fewer-rows-ok`;
-- a file was not exported on the day of `pulled_on`, that day is more than `max_files_age_days` ago, or it is before the files of the last run;
+- a file was not exported on the day of `pulled_on`, or that day is more than `max_files_age_days` ago;
+- a file was not exported after the newest file of the last good run. SiteGiant writes the time into each file, so two sets of one day are told apart. After a run by hand it is the time of its return list. So export one whole set, and only then the next one;
 - an earlier run read one of the files.
 
 #### What it keeps
@@ -338,6 +339,7 @@ A set is refused, with the name of the report, when:
 | `last_run_status.json` | How the last `run` ended: codes, months and counts only. `code` and `where` are of that run. The figures are of the last good run, named in `good_run` |
 | `last_stop.txt` | The words of the last stop. Private: they can hold the end of an order number |
 | `hub_before/`, `hub_copy.json` | The Hub's file from before each copy, and how far the last copy came |
+| `newest_run.json` | The name of the newest good run, so that a missing folder is noticed |
 | `trials/` | Results of `--no-hub`. Can be deleted |
 
 The raw folder has a copy of the files each run read, in a folder with the same name.
@@ -354,7 +356,7 @@ The screen has one plain sentence and a code. Exit code 0 is done, 1 not done, 2
 | `autocount_...` | Usually nothing: the next night brings new files. When it stays, look at the nightly sales extract |
 | `match_stopped` | Read `last_stop.txt`, then [When it stops](#when-it-stops) |
 | `no_chain` | Give the newest run by hand with `start-from` |
-| `last_run_damaged` | Put the folder of the newest run back from the backup. Do not go on from an older one: it does not know what was Confirmed since |
+| `last_run_damaged` | The folder of the named run is damaged or missing. Put it back from the backup. Do not go on from an older one: it does not know what was Confirmed since |
 | `confirmed_lost` | Do not work around it. A figure that was Confirmed would have changed without a word. Find out why first |
 | `hub_missing` | The shared drive is not there or the path is wrong. The job never makes a new file there |
 | `hub_has_more` | Somebody put a newer file on the Hub by hand. Give the folder of that run with `start-from`, then run with a new set |

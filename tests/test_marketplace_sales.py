@@ -72,6 +72,7 @@ class SalesCase(base.Case):
         self.headers = {"Shopee": list(SHOPEE_HEADER), "Lazada": LAZADA_TEXT + LAZADA_FEES, "returns": list(RETURN_HEADER)}
         self.months = ["2026-11"]
         self.extra = []
+        self.export_time = "T10:00:00+08:00"
         self.export_number = 2  # every export of one run. The next number is a new export: another file, also with the same rows
 
     # --- SiteGiant's files. Amounts in cents with GST, signed as in the export.
@@ -138,7 +139,7 @@ class SalesCase(base.Case):
     # --- running
     def export(self, name, header, rows, folder="exports", zipped=False, made=None):
         """`made` is the day of the export; without one it is the day AutoCount was read."""
-        made = f"{self.read_on}T10:00:00+08:00" if made is None else made and f"{made}T10:00:00+08:00"
+        made = f"{self.read_on}{self.export_time}" if made is None else made and f"{made}{self.export_time}"
         (self.dir / folder).mkdir(exist_ok=True)
         path = self.dir / folder / f"{name}.xlsx"
         base.write_xlsx(path, {"Worksheet": [header, *([row.get(c, "") for c in header] for row in rows)]}, shared=True, export=self.export_number, made=made)
