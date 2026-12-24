@@ -190,6 +190,8 @@ REASONS: dict[str, dict[str, str]] = {
     "courier_statements": {
         "pause_expired": FAIL, "status_missing": FAIL, "last_run_too_old": FAIL, "run_stopped": FAIL,
         "statement_missing": FAIL, "last_run_old": WARN, "sign_in_needed": WARN, "months_missed": WARN,
+        # #342 row 6: a filed statement is not in the shared drive folder yet; repeats until the copy is there.
+        "copy_failed": WARN,
     },
     # #325 row 3: the VM jobs' did-it-run files (see TaskRunRules below). Their own error emails cover a run that
     # starts and fails; these catch a task that stopped running (disabled, stuck, VM clock, wrapper broken).
@@ -917,19 +919,22 @@ class CourierStatementsRules:
     this PC, 09:30), written by ``courier_statement_downloader/status.py`` into its state folder after every
     daily run (schema ``xb.courier_statements.status.v1``; shared fake example
     ``tests/fixtures/courier_statements_status.fake.fixture``). Default-deny: a file that is not exactly that
-    shape, or whose exit status does not match its code, is ``status_missing``. Only codes, a month and a count
-    are read; the file holds no account, file name or portal text."""
+    shape, or whose exit status does not match its code, is ``status_missing``. While the downloader has a shared
+    drive folder to copy to, its file is schema v2: v1 plus ``copies_waiting``, the filed months not copied yet.
+    Only codes, a month and counts are read; the file holds no account, file name or portal text."""
 
     schema = "xb.courier_statements.status.v1"
     keys = ("schema", "finished_at", "action", "code", "exit", "keep_alive_only", "last_filed_month",
             "missed_months")
+    schema_copy = "xb.courier_statements.status.v2"
+    copy_code = "LL_COPY_FAILED"   # the portal step was fine, a copy failed: never without a waiting month
     actions = ("none", "download", "keep_alive", "latched")
     # Every result code of the downloader and its exit status (its errors.CODES; a test pins this copy).
     codes = {
         "LL_OK": 0, "LL_ALREADY_FILED": 0, "LL_NOTHING_DUE": 0, "LL_CONFIG_INVALID": 2, "LL_BROWSER_UNAVAILABLE": 2,
         "LL_SIGN_IN_NEEDED": 20, "LL_WRONG_ACCOUNT": 20, "LL_LAYOUT_DRIFT": 30, "LL_NOT_YET_AVAILABLE": 10,
         "LL_FILE_INVALID": 30, "LL_GUARD_BLOCKED": 30, "LL_DUPLICATE_CONFLICT": 30, "LL_RUN_IN_PROGRESS": 40,
-        "LL_STATE_ERROR": 30, "LL_UNEXPECTED_ERROR": 30,
+        "LL_STATE_ERROR": 30, "LL_UNEXPECTED_ERROR": 30, "LL_COPY_FAILED": 30,
     }
     # The bot stopped and opens the portal again only after the owner signs in (one courier email says so).
     sign_in = ("LL_SIGN_IN_NEEDED", "LL_WRONG_ACCOUNT")
@@ -945,7 +950,15 @@ class CourierStatementsRules:
     def valid(self, status: Any) -> bool:
         """Exactly the downloader's StatusFile contract, else False."""
 
-        if not (isinstance(status, dict) and set(status) == set(self.keys) and status["schema"] == self.schema):
+        if not isinstance(status, dict):
+            return False
+        copies = "copies_waiting" in status
+        if not (set(status) == set(self.keys) | ({"copies_waiting"} if copies else set())
+                and status["schema"] == (self.schema_copy if copies else self.schema)):
+            return False
+        if copies and not is_whole(status["copies_waiting"], 0, self.missed_max):
+            return False
+        if status["code"] == self.copy_code and not status.get("copies_waiting"):
             return False
         if not (isinstance(status["finished_at"], str) and self.finished_re.fullmatch(status["finished_at"])):
             return False
@@ -970,7 +983,7 @@ class CourierStatementsRules:
 
         reasons: list[str] = []
         detail = None
-        if status["exit"] in self.stopped_exits:
+        if status["exit"] in self.stopped_exits and status["code"] != self.copy_code:
             reasons.append("run_stopped")
             detail = status["code"].lower()
         today = now.astimezone(SGT).date()
@@ -985,6 +998,8 @@ class CourierStatementsRules:
         missed = status["missed_months"]
         if missed:
             reasons.append("months_missed")
+        if status.get("copies_waiting"):
+            reasons.append("copy_failed")
         return reasons, {"detail": detail, "count": missed or None}
 
 

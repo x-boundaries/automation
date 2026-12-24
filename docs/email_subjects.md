@@ -46,6 +46,7 @@ Some runbooks still quote the older style. Read them with this table.
 | `[XB alert] Kit tags: ...` | `[ Kit Tags ] ...` |
 | `[XB alert] ENERGYGRID ...`, `[XB alert] EnergyGrid: ...` | `[ EnergyGrid ] ...` |
 | `[XB alert] <portal> needs you to sign in again` | `[ Courier Statements ] <Portal> Needs You to Sign in Again` |
+| (new) a statement could not be copied to the shared drive | `[ Courier Statements ] <Portal> Statement Not Copied to the Shared Drive` |
 | `[XB alert] SIMBA-INV ...` | `[ SIMBA Bills ] ...` |
 | `[XB alert] TC-NOTICE ...` | `[ Town Council Notices ] ...` |
 | `[XB alert] CONSIGN-INV ...`, `[XB accounts] Invoice check ...` | `[ Consignment Check ] ...` |

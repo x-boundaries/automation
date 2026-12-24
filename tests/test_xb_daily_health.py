@@ -1244,6 +1244,12 @@ def courier_on():
     return dict(json.loads(EXAMPLE.read_text(encoding="utf-8"))["expected"], courier_statements="on")
 
 
+def courier_copy_status(waiting, **changes):
+    """The status file while a shared drive folder is set: `waiting` months are not in it yet."""
+
+    return {**courier_status(schema="xb.courier_statements.status.v2"), "copies_waiting": waiting, **changes}
+
+
 def courier_judge(status=None, now=NOW, expected=None, pauses=None, records=None, **thresholds):
     """The event with the courier job `on` (unless `expected` says otherwise) and its status file replaced by
     `status` (`None` keeps the healthy one; MISSING means no file)."""
@@ -1312,6 +1318,8 @@ class CourierStatementsTests(unittest.TestCase):
             ("sign_in_needed", courier_status(code="LL_SIGN_IN_NEEDED", action="latched", exit=20), "WARN", None,
              None),
             ("months_missed", courier_status(missed_months=2), "WARN", 2, None),
+            ("copy_failed", courier_copy_status(2, code="LL_COPY_FAILED", action="download", exit=30), "WARN", None,
+             None),
         )
         for reason, status, verdict, count, detail in cases:
             with self.subTest(reason=reason):
@@ -1322,6 +1330,21 @@ class CourierStatementsTests(unittest.TestCase):
                 self.assertEqual(problems(event), [("courier_statements", verdict, [reason])])
         # Every reason of the job is covered above (pause_expired has its own test).
         self.assertEqual({c[0] for c in cases} | {"pause_expired"}, set(health.REASONS["courier_statements"]))
+
+    def test_the_copy_to_the_shared_drive_is_judged_only_from_the_status_that_carries_it(self):
+        self.assertEqual(self.courier(courier_copy_status(0))["verdict"], "OK")
+        # The run stopped for its own reason and a copy waits too: both show, the stop's code kept.
+        e = self.courier(courier_copy_status(1, code="LL_LAYOUT_DRIFT", action="download", exit=30))
+        self.assertEqual((e["verdict"], e["reasons"], e["detail"]),
+                         ("FAIL", ["run_stopped", "copy_failed"], "ll_layout_drift"))
+        # A failed copy with no waiting month, or in a file without the count, is not the downloader's shape.
+        bad = [courier_copy_status(n) for n in (-1, 121, 1.5, True, None, "0")]
+        bad += [courier_copy_status(0, code="LL_COPY_FAILED", exit=30), courier_status(code="LL_COPY_FAILED", exit=30),
+                courier_copy_status(0, schema="xb.courier_statements.status.v1"),
+                courier_status(schema="xb.courier_statements.status.v2")]
+        for status in bad:
+            with self.subTest(status=sorted(status.items(), key=str)):
+                self.assertEqual(self.courier(status)["reasons"], ["status_missing"])
 
     def test_status_missing_covers_any_file_that_is_not_the_contract(self):
         def without(key):
@@ -1353,7 +1376,9 @@ class CourierStatementsTests(unittest.TestCase):
 
     def test_every_stopped_code_goes_out_as_the_detail(self):
         errors, _, _, _, _ = courier_package()
-        stopped = [code for code, (exit_code, _) in errors.CODES.items() if exit_code in (2, 30)]
+        # A failed copy has its own row (copy_failed): the statement is filed on this PC.
+        stopped = [code for code, (exit_code, _) in errors.CODES.items()
+                   if exit_code in (2, 30) and code != "LL_COPY_FAILED"]
         self.assertEqual(sorted(stopped), sorted([
             "LL_CONFIG_INVALID", "LL_BROWSER_UNAVAILABLE", "LL_LAYOUT_DRIFT", "LL_FILE_INVALID", "LL_GUARD_BLOCKED",
             "LL_DUPLICATE_CONFLICT", "LL_STATE_ERROR", "LL_UNEXPECTED_ERROR"]))
@@ -1471,6 +1496,8 @@ class CourierStatementsTests(unittest.TestCase):
         rules = health.CourierStatementsRules
         self.assertEqual(rules.schema, status.STATUS_SCHEMA)
         self.assertEqual(rules.keys, status.STATUS_KEYS)
+        self.assertEqual(rules.schema_copy, status.STATUS_SCHEMA_COPY)
+        self.assertEqual(rules.keys + ("copies_waiting",), status.STATUS_KEYS_COPY)
         self.assertEqual(rules.actions, status.ACTIONS)
         self.assertEqual(rules.codes, {code: exit_code for code, (exit_code, _) in errors.CODES.items()})
         self.assertEqual(rules.sign_in, errors.LATCH_CODES)
@@ -1540,6 +1567,9 @@ class CourierStatementsTests(unittest.TestCase):
              "FAIL", ["run_stopped"], "ll_layout_drift", None),
             (date(2026, 11, 3), ("2026-10", "2026-08"), None, datetime(2026, 11, 4, 7, 30, tzinfo=SGT), "WARN",
              ["months_missed"], None, 1),
+            # The shared drive folder is set but not there (Google Drive is not running on this PC).
+            (date(2026, 11, 3), ("2026-10",), "no shared drive", datetime(2026, 11, 4, 7, 30, tzinfo=SGT), "WARN",
+             ["copy_failed"], None, None),
         )
         for day, months, stop, check_at, verdict, reasons, detail, count in cases:
             with self.subTest(day=day, months=months, stop=stop), tempfile.TemporaryDirectory() as tmp:
@@ -1559,7 +1589,8 @@ class CourierStatementsTests(unittest.TestCase):
                     "selectors": {k: "#" + k for k in ("logged_in", "statement_row", "row_month",
                                                         "summary_download", "breakdown_download")},
                     "files": {"label": "Courier"},
-                    "paths": {"state_dir": str(state), "staging_dir": str(Path(tmp) / "courier" / "staging")},
+                    "paths": {"state_dir": str(state), "staging_dir": str(Path(tmp) / "courier" / "staging"),
+                              **({"drive_dir": str(Path(tmp) / "gone")} if stop == "no shared drive" else {})},
                 })
                 if count:  # August was filed long ago; September is no longer listed
                     store = run.StatementStore(cfg.state_dir, cfg.staging_dir)
@@ -1568,7 +1599,7 @@ class CourierStatementsTests(unittest.TestCase):
                         data, _ = portal.download("2026-08", kind)
                         store.stage("2026-08", kind, "2026-08 %s" % kind, data)
                 finished = check_at - timedelta(hours=22)
-                result = run.run_command(cfg, "run", today=day, portal_factory=Portal(months, stop).factory,
+                result = run.run_command(cfg, "run", today=day, portal_factory=Portal(months, stop if isinstance(stop, tuple) else None).factory,
                                          alert_sender=Silent(), profile=SignedIn(),
                                          status_file=status.StatusFile(state, clock=lambda f=finished: f))
                 self.assertNotIn("status_file", result)
