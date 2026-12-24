@@ -58,7 +58,8 @@ def accounts_settings(test_mode: bool = True) -> dict:
     return {"test_mode": test_mode, "live_kinds": "AR_OVERDUE_WEEKLY,AP_DUE,CONSIGN_MATCH,CONSIGN_REVIEW",
             "test_recipient": TEST_INBOX, "director": "director@example.com",
             "accounts_lead": "accounts-lead@example.com", "accounts_inbox": "accounts@example.com",
-            "sales_lead": "sales-lead@example.com", "owner": "owner@example.com"}
+            "sales_lead": "sales-lead@example.com", "owner": "owner@example.com",
+            "buying_lead": "buying-lead@example.com"}
 
 HARNESS = r"""
 const fs = require('fs');
