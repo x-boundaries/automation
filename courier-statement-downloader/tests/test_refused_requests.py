@@ -113,17 +113,41 @@ class RefusedRequestTests(unittest.TestCase):
                 ("installations/cEx4mple_Inst4ll4tion1/authTokens:revoke", "installations/{x}/authTokens:revoke"),
                 ("installations", "installations"),
                 ("namespaces/firebase:fetch", "namespaces/firebase:fetch"),
-                ("recommendations/list", "recommendations/list")):
+                ("recommendations/list", "recommendations/list"),
+                ("accounts:signUp", "accounts:signUp"),
+                ("accounts:signInWithIdp", "accounts:signInWithIdp"),
+                ("signUp", "signUp"),
+                ("widgets/getById", "widgets/getById")):
             with self.subTest(sent):
                 self.assertEqual(self.kept("POST", base + sent)["path"], "/v{n}/projects/{x}/" + kept)
 
     def test_the_part_after_projects_or_installations_is_always_masked(self) -> None:
         # Each of these would show anywhere else in a path.
         for name in ("projects", "Projects", "installations"):
-            for value in ("example", "examplecourier", "example:courier", "projects"):
-                with self.subTest(name=name, value=value):
-                    self.assertEqual(self.kept("POST", f"https://api.example.com/{name}/{value}/ping/")["path"],
-                                     f"/{name}/{{x}}/ping/")
+            for value in ("example", "examplecourier", "example:courier", "exampleSignUp"):
+                for slashes in ("/", "//", "///"):
+                    with self.subTest(name=name, value=value, slashes=slashes):
+                        self.assertEqual(
+                            self.kept("POST", f"https://api.example.com/{name}{slashes}{value}/ping/")["path"],
+                            f"/{name}{slashes}{{x}}/ping/")
+
+    def test_a_project_name_is_masked_when_the_part_before_it_is_masked_too(self) -> None:
+        for before, kept in (("PROJECTS/", "{x}/"), ("PROJECTS//", "{x}//"),
+                             ("projects/projects/", "projects/{x}/"), ("projects//projects/", "projects//{x}/")):
+            with self.subTest(before):
+                self.assertEqual(self.kept("POST", f"https://api.example.com/{before}examplecourier/ping")["path"],
+                                 f"/{kept}{{x}}/ping")
+
+    def test_a_two_letter_word_shows_only_when_it_is_a_usual_one_in_an_action_name(self) -> None:
+        # Made-up tokens, ids, names and an email: each was masked before "signUp" could show, and still is.
+        for part in ("abCdEfGh", "qzUpKvInXw", "upInToByIdOn", "exampleUpX", "exampleInJ", "eXampleUp",
+                     "exampleUp7", "ex4mpleIn", "EXAMPLEUp", "exampleUP", "exampleGo", "exampleLiMei",
+                     "ExampleInPerson", "Example-In-Person", "example-In-Person",
+                     "exampleUp@example.com", "exampleUp%40example",
+                     "exampleword:exampleQz", "signUp:signIn:signUp", "exampleOneInTwoByThree"):
+            with self.subTest(part):
+                self.assertEqual(self.kept("POST", f"https://api.example.com/v3/{part}/ping")["path"],
+                                 "/v{n}/{x}/ping")
 
     def test_only_plain_words_show_around_a_colon_or_at_length(self) -> None:
         for part in ("jtan-7:generate", "generate:kX9b", "a1:b2", "one:two:three", ":generate", "generate:",

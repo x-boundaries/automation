@@ -347,21 +347,29 @@ STOP_SHAPE_KEYS = ("category", "reason", "method", "host", "path", "query", "cou
 
 _KNOWN_METHODS = READ_METHODS | {"POST", "PUT", "PATCH", "DELETE"}
 _STOP_PATH_PARTS = frozenset({"", "{n}", "{x}", "v{n}"})   # v{n}: a version part, such as "/v3/"
-# As _PLAIN_WORD, but each word up to 16 letters, so "installations" shows.
-_PATH_WORD = re.compile(r"_?(?:[A-Za-z]|[A-Za-z][a-z]{1,15}(?:(?:[._-][A-Z]?|[A-Z])[a-z]{2,15}){0,3})\Z")
+# As _PLAIN_WORD, but each word up to 16 letters, so "installations" shows, and
+# a name that starts with a small letter may hold these two-letter words after a
+# capital, so "signUp" shows. Any other one stays masked: "abCdEf" may be a token.
+_LATER_WORD = r"(?:[._-][A-Z]?|[A-Z])[a-z]{2,15}"
+_SMALL_WORD = "At|By|Id|In|Of|On|To|Up"
+_PATH_WORD = re.compile(rf"_?(?:[A-Za-z]|[A-Za-z][a-z]{{1,15}}(?:{_LATER_WORD}){{0,3}}"
+                        rf"|[a-z]{{2,16}}(?:{_LATER_WORD}|{_SMALL_WORD}){{0,3}})\Z")
 _ID_FOLLOWS = frozenset({"projects", "installations"})   # the next part is an id, even when it reads as a word
 
 
 def _stop_path(shape: str) -> str:
     """A path shape with every part masked that is not a plain word, two plain
-    words joined by one colon (a web service's action), a number or a version."""
+    words joined by one colon (a web service's action), a number or a version.
+    The part after _ID_FOLLOWS is an id, also after a doubled slash."""
 
     kept: list[str] = []
+    is_id = False
     for part in shape.split("/"):
         words = part.split(":")
-        plain = (len(words) <= 2 and all(_PATH_WORD.match(word) for word in words)
-                 and not (kept and kept[-1].lower() in _ID_FOLLOWS))
+        plain = not is_id and len(words) <= 2 and all(_PATH_WORD.match(word) for word in words)
         kept.append(part if part in _STOP_PATH_PARTS or plain else "{x}")
+        if part:   # an empty part is a doubled slash: the id is still to come
+            is_id = part.lower() in _ID_FOLLOWS
     return "/".join(kept)
 
 
