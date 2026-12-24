@@ -372,6 +372,11 @@ class SeparationTests(DocumentsTestCase):
         for table in TABLES:
             with self.subTest(table):
                 self.assert_kept("read_failed", None, DocumentsSession(book(without=(table,))))
+        for table, column in (("PO", "Description"), ("GRDTL", "Tax"), ("PI", "SupplierInvoiceNo")):
+            with self.subTest(table=table, column=column):
+                db = book()
+                db.execute("ALTER TABLE dbo.%s DROP COLUMN %s" % (table, column))
+                self.assert_kept("read_failed", None, DocumentsSession(db))
 
     def test_empty_data_keeps_the_last_file_and_says_so(self):
         for tables in (("PO", "PODTL"), ("GRDTL",), ("PIDTL",), tuple(TABLES)):
