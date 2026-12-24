@@ -199,6 +199,7 @@ RETURN_STATUSES = {
     (SHOPEE, "CLOSED"): CLOSED,
     (LAZADA, "REFUND_SUCCESS"): GIVEN_BACK,
     (LAZADA, "REFUND_PENDING"): GIVEN_BACK,
+    (LAZADA, "REQUEST_INITIATE"): UNDECIDED,  # the buyer has only just asked
     (LAZADA, "BUYER_RETURN_ITEM"): UNDECIDED,  # the buyer is sending it back; the refund comes later
     (LAZADA, "SELLER_AGREE_RETURN"): UNDECIDED,
     (LAZADA, "REQUEST_CANCEL"): STANDS,

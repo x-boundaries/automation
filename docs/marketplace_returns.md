@@ -205,7 +205,7 @@ None of these rules makes a credit note or suggests one.
 | --- | --- | --- |
 | `ACCEPTED` | Shopee | Given back |
 | `REFUND_SUCCESS`, `REFUND_PENDING` | Lazada | Given back for the returned items, once the payment report shows it |
-| `BUYER_RETURN_ITEM`, `SELLER_AGREE_RETURN` | Lazada | Undecided. Given back once the payment report has taken back the price of those items |
+| `REQUEST_INITIATE`, `BUYER_RETURN_ITEM`, `SELLER_AGREE_RETURN` | Lazada | Undecided: the buyer has only just asked, or the return is on its way. The order stays Provisional. Given back once the payment report has taken back the price of those items |
 | `PROCESSING` | Shopee | Undecided, unless nothing is left of the sale |
 | `CANCELLED` | Shopee | The sale stands |
 | `CLOSED` | Shopee | **Proves nothing.** Shopee took money back for a return that the list calls closed, and SiteGiant does not show it. The sale stays in net sales and the order stays Provisional, with all that is left of it in `not_final.csv`, until [Shopee's own files](#shopees-own-files-an-extra-check) go past its return time |
@@ -281,7 +281,7 @@ It begins when SiteGiant's files are there. How they arrive is the setting `rout
 | `check-files --config FILE` | Checks the set of files and stops |
 | `run --config FILE` | Checks, matches, keeps the result and gives the Hub the new file |
 | `run --config FILE --no-hub` | A trial. The result goes to `trials` in the work folder. The Hub and the next run are not touched, and the files can be used again |
-| `start-from --config FILE --folder RESULT` | Goes on from the result folder of a run by hand. Needed once, before the first run |
+| `start-from --config FILE --folder RESULT --returns LIST` | Goes on from the result folder of a run by hand. `LIST` is the return list that run read. Needed once, before the first run |
 | `undo-hub-copy --config FILE` | Puts the Hub's file from before the last copy back, byte for byte |
 
 - `--files FOLDER` takes a set from another folder than `incoming_folder`.
@@ -310,9 +310,9 @@ The seven files as downloaded, with one more file, `pulled_files.json`, that say
   "schema": "xb.sitegiant.pulled_files.v1",
   "pulled_on": "2026-12-28",
   "files": [
-    {"what": "Shopee payments", "month": "2026-12", "name": "shopee_12.zip", "on_screen": 346, "sha256": "<64 characters>"},
-    {"what": "Lazada payments", "month": "2026-12", "name": "lazada_12.zip", "on_screen": 247, "sha256": "<64 characters>"},
-    {"what": "returns", "name": "returns_all.xlsx", "on_screen": 285, "sha256": "<64 characters>"}
+    {"what": "Shopee payments", "month": "2026-12", "name": "shopee_12.zip", "on_screen": 120, "sha256": "<64 characters>"},
+    {"what": "Lazada payments", "month": "2026-12", "name": "lazada_12.zip", "on_screen": 95, "sha256": "<64 characters>"},
+    {"what": "returns", "name": "returns_all.xlsx", "on_screen": 60, "sha256": "<64 characters>"}
   ]
 }
 ```
@@ -325,7 +325,8 @@ A set is refused, with the name of the report, when:
 
 - a file is missing, half there, unreadable or empty, or holds another report or month than the list says;
 - Shopee's report or the return list does not have exactly the rows of the screen. The return list counts returns, not items. Lazada's screen shows more than its file, because the file leaves cancelled orders out;
-- Lazada's report or the return list has fewer rows than last time. When a person looked and it is right, give `--fewer-rows-ok`;
+- the return list lacks a return that the last good run had, also when it has as many as before. Without a closed return the next run would Confirm that order at its full sale. Its status and items may change;
+- Lazada's report has fewer rows than last time. When a person looked and it is right, give `--fewer-rows-ok`;
 - a file was not exported on the day of `pulled_on`, that day is more than `max_files_age_days` ago, or it is before the files of the last run;
 - an earlier run read one of the files.
 
@@ -347,8 +348,10 @@ The screen has one plain sentence and a code. Exit code 0 is done, 1 not done, 2
 
 | Code | What to do |
 | --- | --- |
-| `no_files`, `receipt_invalid`, `set_incomplete`, `file_...`, `wrong_...`, `empty_report`, `rows_differ`, `fewer_rows`, `old_export`, `already_used` | Export again and put a new set there |
-| `autocount_...` | Usually nothing: the sales extract sends its own email, and the next night brings new files |
+| `no_files`, `receipt_invalid`, `set_incomplete`, `file_...`, `wrong_report`, `wrong_month`, `empty_report`, `rows_differ`, `fewer_rows`, `old_export`, `already_used` | Export again and put a new set there |
+| `returns_missing` | `last_stop.txt` has the ends of the order and return numbers. Export the whole list again, every page of it. When a return is really gone from SiteGiant, find out what became of that order, make a run by hand, and give it with `start-from`. It says how many returns of the last run are not on the list. No option skips this check |
+| `wrong_returns` | Give `start-from` the return list that the run by hand read, unchanged |
+| `autocount_...` | Usually nothing: the next night brings new files. When it stays, look at the nightly sales extract |
 | `match_stopped` | Read `last_stop.txt`, then [When it stops](#when-it-stops) |
 | `no_chain` | Give the newest run by hand with `start-from` |
 | `last_run_damaged` | Put the folder of the newest run back from the backup. Do not go on from an older one: it does not know what was Confirmed since |
@@ -368,7 +371,7 @@ The screen has one plain sentence and a code. Exit code 0 is done, 1 not done, 2
 | Step | Do | Undo |
 | --- | --- | --- |
 | A1 | Clone the merged commit into a folder of its own. Copy the example settings to a private folder and fill them in. `check-settings` says `settings_ok` | Delete both |
-| A2 | `start-from` the newest run by hand, the one whose file is on the Hub. Pull a new set of files: the ones that run read are used up. `check-files`, then `run --no-hub`. Run the match by hand on the same set and the same AutoCount files, with the same `--previous`. Each month's SiteGiant figure and mark must be the same in both | Delete the work folder and the raw folder |
+| A2 | `start-from` the newest run by hand, the one whose file is on the Hub, with its return list. Pull a new set of files: the ones that run read are used up. `check-files`, then `run --no-hub`. Run the match by hand on the same set and the same AutoCount files, with the same `--previous`. Each month's SiteGiant figure and mark must be the same in both | Delete the work folder and the raw folder |
 | A3 | `run` with the same set. Open the Hub, Sales & margin, Marketplace net sales: the AutoCount day and the figures are the new ones | `undo-hub-copy`, then open the Hub again |
 
 ### Adding another source later

@@ -730,13 +730,13 @@ class ReturnStatusTest(SalesCase):
 
     def test_an_undecided_return_leaves_the_sale_and_keeps_the_order_open(self):
         still_in = {self.UNDECIDED: ("still in", 1, "50.00")}
-        for platform, status in (("Shopee", "PROCESSING"), ("Lazada", "SELLER_AGREE_RETURN"), ("Lazada", "BUYER_RETURN_ITEM")):
+        for platform, status in (("Shopee", "PROCESSING"), ("Lazada", "REQUEST_INITIATE"), ("Lazada", "SELLER_AGREE_RETURN"), ("Lazada", "BUYER_RETURN_ITEM")):
             self.check(platform, status, ("equal", "100.00", "0.00"), still_in)
             self.assertIn("a return is not decided yet, still in net sales 50.00", self.sale(getattr(self, platform.upper()))["Note"])
             self.assertIn(f"1 order not final: {self.UNDECIDED}", self.stdout)
 
     def test_lazadas_report_settles_a_return_whatever_the_list_says(self):
-        for status in ("REFUND_PENDING", "REFUND_SUCCESS", "BUYER_RETURN_ITEM", "SELLER_AGREE_RETURN"):
+        for status in ("REFUND_PENDING", "REFUND_SUCCESS", "BUYER_RETURN_ITEM", "SELLER_AGREE_RETURN", "REQUEST_INITIATE"):
             self.check("Lazada", status, ("return not booked", "50.00", "-50.00"), {}, back=-5450)
 
     def test_lazadas_list_alone_takes_nothing_off(self):
@@ -2596,7 +2596,8 @@ class ReaderTest(SalesCase):
         self.shopee_sold("2611FAKE000001", 10900)
         row = self.came_back("2611FAKE000001", "SKU-A")
         for column, value, text in (("Return Order Status", "JUDGING", "unknown return status 'JUDGING' on Shopee"),
-                                    ("Return Order Status", "REFUND_SUCCESS", "unknown return status 'REFUND_SUCCESS' on Shopee"), ("Channel", "Elsewhere", "unknown channel"),
+                                    ("Return Order Status", "REFUND_SUCCESS", "unknown return status 'REFUND_SUCCESS' on Shopee"),
+                                    ("Return Order Status", "REQUEST_INITIATE", "unknown return status 'REQUEST_INITIATE' on Shopee"), ("Channel", "Elsewhere", "unknown channel"),
                                     ("Returned Quantity", "1.5", "not a number of units"), ("iSKU", "", "iSKU is empty")):
             with self.subTest(column=column):
                 kept, row[column] = row[column], value

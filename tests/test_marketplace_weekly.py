@@ -174,7 +174,10 @@ class WeeklyCase(own_tests.OwnFilesCase):
 
     def started(self):
         self.by_hand(read_on="2026-12-07")
-        self.command("start-from", "--folder", str(self.dir / "by_hand"))
+        self.command(*self.start_from())
+
+    def start_from(self, folder="by_hand", returns="incoming/returns.xlsx"):
+        return "start-from", "--folder", str(self.dir / folder), "--returns", str(self.dir / returns)
 
     def hub_data(self, path=None):
         return json.loads(Path(path or self.hub).read_text(encoding="utf-8"))
@@ -319,7 +322,8 @@ class StartFromTest(WeeklyCase):
         self.command("run")
         out, last = self.dir / "second", self.dir / "work" / "runs" / "0002-20261214"
         shutil.copytree(last, out)
-        self.command("start-from", "--folder", str(out))
+        self.command(*self.start_from("second"))
+        self.assertNotIn("CHECK", self.said)
         self.assertEqual((self.runs()[-1], self.record()["started_from_hand"]), ("0003-20261214", True))
 
     def test_its_two_files_must_belong_together(self):
@@ -328,7 +332,7 @@ class StartFromTest(WeeklyCase):
         self.command("run")
         last = self.dir / "work" / "runs" / self.runs()[-1]
         shutil.copyfile(last / "reported.json", self.dir / "by_hand" / "reported.json")
-        self.stops("not_a_result", "start-from", "--folder", str(self.dir / "by_hand"))
+        self.stops("not_a_result", *self.start_from())
 
     def test_the_job_does_not_copy_a_result_made_by_hand(self):
         self.started()
@@ -340,11 +344,41 @@ class StartFromTest(WeeklyCase):
         self.started()
         self.pull("2026-12-21")
         self.command("run")
-        self.stops("confirmed_lost", "start-from", "--folder", str(self.dir / "by_hand"))
+        self.stops("confirmed_lost", *self.start_from())
 
     def test_a_folder_without_a_result_is_refused(self):
         self.pull("2026-12-14")
-        self.stops("not_a_result", "start-from", "--folder", str(self.dir / "incoming"))
+        self.stops("not_a_result", *self.start_from("incoming"))
+
+    def test_the_return_list_must_be_one_that_the_run_read(self):
+        """Without it the first run could not see that a return is gone."""
+        self.by_hand()
+        shutil.copyfile(self.dir / "incoming" / "returns.xlsx", self.dir / "whole.xlsx")
+        shutil.copyfile(self.dir / "incoming" / self.entry("Lazada payments", "2026-11")["name"], self.dir / "payments.zip")
+        self.came_back(ORDER, "SKU-A", number="R7")
+        self.pull("2026-12-14")
+        self.stops("wrong_returns", *self.start_from())  # a newer list
+        self.stops("wrong_returns", *self.start_from(returns="none.xlsx"))
+        self.stops("wrong_returns", *self.start_from(returns="payments.zip"))  # read by that run, but another report
+        self.command(*self.start_from(returns="whole.xlsx"))
+
+    def test_the_first_run_knows_the_returns_of_the_run_by_hand(self):
+        self.came_back(ORDER, "SKU-A", status="CLOSED", day="2026-11-28")
+        self.started()
+        self.returns = [r for r in self.returns if r["COID"] != ORDER]
+        self.pull("2026-12-14")
+        self.stops("returns_missing", where="returns, 1 missing")
+
+    def test_a_run_by_hand_without_a_return_of_the_last_run_is_said(self):
+        """The way out when a return is rightly gone. A person decided it, so it goes on, but never silently."""
+        self.came_back(ORDER, "SKU-A", status="CLOSED", day="2026-11-28")
+        self.started()
+        self.returns = [r for r in self.returns if r["COID"] != ORDER]
+        self.by_hand(out="second", read_on="2026-12-08")
+        self.command(*self.start_from("second"))
+        self.assertIn("CHECK: returns of the last run that are not on this list: 1.", self.said)
+        self.pull("2026-12-14")
+        self.command("run")
 
 
 class FileCheckTest(WeeklyCase):
@@ -446,29 +480,58 @@ class FileCheckTest(WeeklyCase):
 
     def test_lazada_shows_more_than_it_exports_but_never_fewer(self):
         entry = self.entry("Lazada payments", "2026-11")
-        entry["on_screen"] += 28
+        entry["on_screen"] += 5
         self.receipt()
         self.command("check-files")
-        entry["on_screen"] -= 29
+        entry["on_screen"] -= 6
         self.receipt()
         self.stops("rows_differ", where="Lazada payments 2026-11")
 
-    def test_fewer_rows_than_last_time(self):
-        """A Lazada report or a return list that shrinks is not whole, and a return that is not seen lets an order close wrongly."""
+    def test_lazada_has_fewer_rows_than_last_time(self):
         self.command("run")
-        for what, month, drop in (("Lazada payments", "2026-11", self.payments["Lazada"]), ("returns", None, self.returns)):
-            with self.subTest(what=what):
-                kept = list(drop)
-                if month:
-                    drop.remove(next(r for r in drop if r["Order Date"][:10] == "2026-11-10"))
-                else:
-                    self.pull("2026-12-21", returned=[ORDER])
-                    self.command("run")
-                    self.returns[:] = [r for r in self.returns if r["COID"] != ORDER]
-                self.pull("2026-12-21" if month else "2026-12-28")
-                self.stops("fewer_rows", where=what)
-                self.assertIn("(files_ok)", self.command("check-files", "--fewer-rows-ok"))
-                drop[:] = kept
+        self.payments["Lazada"].remove(next(r for r in self.payments["Lazada"] if r["Order Date"][:10] == "2026-11-10"))
+        self.pull("2026-12-21")
+        self.stops("fewer_rows", where="Lazada payments 2026-11")
+        self.assertIn("(files_ok)", self.command("check-files", "--fewer-rows-ok"))
+
+    def test_a_return_of_the_last_run_is_gone(self):
+        """The order would be Confirmed at its full sale. The number of returns does not show it when another one is new."""
+        closed = self.came_back(ORDER, "SKU-A", number="R7", status="CLOSED", day="2026-11-28")
+        self.pull("2026-12-14")
+        self.command("run")
+        self.assertEqual(self.on_hub(), [10000, "Provisional", 0])
+        self.returns.remove(closed)
+        for more, now in ((None, "2026-12-21"), ("R8", "2026-12-21"), ("R9", "2026-12-28")):
+            with self.subTest(more=more):
+                if more:
+                    self.came_back("2611FAKE000077", "SKU-Z", number=more, day="2026-12-10")
+                self.pull(now)
+                for command in (("run",), ("run", "--no-hub"), ("run", "--fewer-rows-ok"), ("check-files",)):
+                    self.stops("returns_missing", *command, where="returns, 1 missing")
+        self.command("run", expect=1)
+        self.assertIn("order ..0001, return ..R7", self.stop_text())
+        self.assertNotIn("0001", self.said + json.dumps(self.status()))
+        self.returns.append(closed)
+        self.pull("2026-12-28")
+        self.command("run")
+        self.assertEqual(self.on_hub(), [10000, "Provisional", 0])
+
+    def test_a_return_may_change_its_status_and_items(self):
+        returned = self.came_back(ORDER, "SKU-A", number="R7", status="PROCESSING", day="2026-11-28")
+        self.pull("2026-12-14")
+        self.command("run")
+        returned.update({"Return Order Status": "ACCEPTED", "iSKU": "SKU-B"})
+        self.pull("2026-12-21")
+        self.command("check-files")
+
+    def test_the_returns_are_remembered_by_a_run_for_an_older_month(self):
+        self.command("run")
+        closed = self.came_back(ORDER, "SKU-A", number="R7", status="CLOSED", day="2026-11-28")
+        self.pull("2027-01-11", months=["2026-10", "2026-11", "2026-12"])
+        self.command("run", "--month", "2026-12")
+        self.returns.remove(closed)
+        self.pull("2027-01-18")
+        self.stops("returns_missing", where="returns, 1 missing")
 
     def test_the_rows_of_a_month_are_remembered_over_runs_that_did_not_read_it(self):
         self.command("run")
@@ -572,6 +635,19 @@ class MatchTest(WeeklyCase):
         self.assertIn("unknown return status 'BRAND_NEW'", self.stop_text())
         self.assertNotIn("BRAND_NEW", self.said + json.dumps(self.status()))
         self.assertEqual((self.status()["code"], self.status()["exit"]), ("match_stopped", 1))
+
+    def test_a_return_that_was_only_just_asked_for_does_not_stop_the_run(self):
+        """#520 row 95. Not decided: the order stays open for as long as the list says so."""
+        order = "900000FAKE77"
+        self.lazada_row(order, price=10900)
+        self.invoice("Lazada", order, "IV-FAKE77", "2026-11-10", [("SKU-A", 1, 10900)])
+        self.came_back(order, "SKU-A", platform="Lazada", status="REQUEST_INITIATE", day="2026-12-13")
+        self.pull("2026-12-14")
+        self.command("run")
+        self.assertEqual(self.on_hub(order), [10000, "Provisional", 0])
+        self.pull("2026-12-28")
+        self.command("run")
+        self.assertEqual(self.on_hub(order), [10000, "Provisional", 0])
 
     def test_an_order_without_a_reason_is_shown_all_the_same(self):
         """Row 19."""

@@ -3,17 +3,19 @@
 One command takes a complete set of files from SiteGiant, last night's AutoCount files and any new file that finance
 saved from Shopee, runs the match for the newest three months (marketplace_match.py) and puts the result where the
 Performance Hub reads it. How the files arrived is one setting, `route`. Only `folder` is built: somebody puts the set
-into a folder. There is no browser, no sign-in, no email and no schedule here.
+into a folder. There is no browser, no sign-in and no schedule here.
 
     python scripts/marketplace_weekly.py check-settings --config FILE
     python scripts/marketplace_weekly.py check-files    --config FILE [--files FOLDER] [--month YYYY-MM]
     python scripts/marketplace_weekly.py run            --config FILE [--files FOLDER] [--month YYYY-MM] [--no-hub]
-    python scripts/marketplace_weekly.py start-from     --config FILE --folder RESULT_OF_A_RUN_BY_HAND
+    python scripts/marketplace_weekly.py start-from     --config FILE --folder RESULT_OF_A_RUN_BY_HAND --returns ITS_RETURN_LIST
     python scripts/marketplace_weekly.py undo-hub-copy  --config FILE
 
 What always holds:
 
 - A set of files is used whole or not at all, and once.
+- A return that was on the list of the last good run is on the new one too, else nothing is used: without it the next
+  run could Confirm the order at its full sale.
 - Each run goes on from the last good run, which carries the Confirmed marks. A run counts only once its folder has its
   final name. A result that lacks a Confirmed figure of the last run, or of the Hub's file, is refused.
 - The Hub's file changes only after that. It is written over in place and read back, and the file before it is kept.
@@ -55,7 +57,7 @@ STATUS_FILE, STOP_FILE, HUB_COPY_FILE = "last_run_status.json", "last_stop.txt",
 MANIFEST_FILE = "latest_manifest.json"
 REPORTED_FILE, NET_SALES_FILE = marketplace_sales.REPORTED_FILE, marketplace_sales.NET_SALES_FILE
 
-ROUTES = ("folder",)  # `script` comes with the SiteGiant pull (#520 row 91)
+ROUTES = ("folder",)  # an API or a script that pulls the files can come later
 SHOPEE_PAYMENTS, LAZADA_PAYMENTS, RETURNS = "Shopee payments", "Lazada payments", "returns"
 PAYMENTS = {SHOPEE_PAYMENTS: "Shopee Order No", LAZADA_PAYMENTS: "Lazada Order No"}  # and the column only that report has
 RETURN_NUMBER = "Return SN"
@@ -80,6 +82,7 @@ CODES = {
     "last_run_damaged": (1, "The last good run cannot be read. Put its folder back from the backup; do not start again without it."),
     "confirmed_lost": (1, "The new result lacks a figure that was Confirmed before, so it is not used."),
     "not_a_result": (1, "That folder does not hold the result of a monthly run."),
+    "wrong_returns": (1, "That is not a return list that the run by hand read."),
     "no_files": (1, "There is no set of files in the folder."),
     "receipt_invalid": (1, "The list of the files is not right."),
     "set_incomplete": (1, "The set must have Shopee's and Lazada's report of the three months and the return list, each once."),
@@ -91,6 +94,7 @@ CODES = {
     "wrong_month": (1, "A report has orders of another month than the list says."),
     "rows_differ": (1, "A file does not have the number of rows that SiteGiant showed."),
     "fewer_rows": (1, "A file has fewer rows than last time, so it is not whole."),
+    "returns_missing": (1, "The return list lacks a return that the last run had. Its order could be Confirmed at the full sale, so nothing was used."),
     "old_export": (1, "A file was not exported on the day the list says, or too long ago, or before the files of the last run."),
     "already_used": (1, "A file was used by an earlier run. Export again, or later changes are missed."),
     "autocount_missing": (1, "A nightly file of AutoCount is not there."),
@@ -388,7 +392,10 @@ class PulledFiles:
         return [str(self._folder / f.name) for f in self.files if f.what in kinds]
 
     def check(self, month, today, max_age_days, last, fewer_ok=False):
-        """Raise JobError unless the whole set can be used after the good run `last`. Returns {label: rows} for the next run."""
+        """Raise JobError unless the whole set can be used after the good run `last`.
+
+        Returns what the next run needs to know: {label: rows}, and the returns on the list.
+        """
         self._check_complete(month)
         for f in self.files:
             self._check_checksum(f)
@@ -397,7 +404,19 @@ class PulledFiles:
             raise JobError("already_used", "" if len(known) == len(self.files) else known[0].label)
         if not 0 <= (today - self.pulled_on).days <= max_age_days or str(self.pulled_on) < (last.record["pulled_on"] or ""):
             raise JobError("old_export")
-        return {f.label: self._check_content(f, 0 if fewer_ok else last.record["rows"].get(f.label, 0)) for f in self.files}
+        rows, returns = {}, set()
+        for f in self.files:
+            found = self._check_content(f)
+            rows[f.label] = len(found)
+            if f.what == RETURNS:
+                returns = _returns(found)
+            elif f.what == LAZADA_PAYMENTS and not fewer_ok and len(found) < last.record["rows"].get(f.label, 0):
+                raise JobError("fewer_rows", f.label)
+        gone = sorted(last.returns - returns)
+        if gone:
+            raise JobError("returns_missing", f"{RETURNS}, {len(gone)} missing", "Not on the new return list:\n" + "\n".join(
+                f"order ..{order[-4:]}, return ..{number[-4:]}" for order, number in gone))
+        return rows, returns
 
     def _check_complete(self, month):
         wanted = [(RETURNS, None)]
@@ -420,9 +439,10 @@ class PulledFiles:
         if _sha(data) != f.checksum:
             raise JobError("file_incomplete", f.label)
 
-    def _check_content(self, f, at_least):
+    def _check_content(self, f):
+        """The rows of the file as the screen counts them."""
         try:
-            rows, days, exported = self._content(f)
+            rows, days, exported = _read_export(self._folder / f.name, f.what, f.label)
         except ms.StatementError as error:
             raise JobError("file_unreadable", f.label, str(error)) from None
         if not rows:
@@ -432,30 +452,37 @@ class PulledFiles:
         if any(marketplace_sales.Month.of(day) != f.month for day in days):
             raise JobError("wrong_month", f.label)
         # Lazada's screen counts cancelled orders too, which its export leaves out. So there the last run is the measure.
-        if rows > f.on_screen or rows < f.on_screen and f.what != LAZADA_PAYMENTS:
+        if len(rows) > f.on_screen or len(rows) < f.on_screen and f.what != LAZADA_PAYMENTS:
             raise JobError("rows_differ", f.label)
-        if f.what != SHOPEE_PAYMENTS and rows < at_least:
-            raise JobError("fewer_rows", f.label)
         return rows
 
-    def _content(self, f):
-        """(rows as the screen counts them, the order dates, the days of the export) of one file."""
-        rows, days, exported = [], set(), set()
-        for name, book, lines in ms.export_tables(self._folder / f.name):
-            exported.add(ms.export_day(book, name))
-            header = None
-            for n, cells in enumerate(lines, 1):
-                if header is None:
-                    header = {text.strip(): i for i, text in cells.items()}
-                    needed = [RETURN_NUMBER, "Channel", "COID"] if f.what == RETURNS else [PAYMENTS[f.what], "Order Date"]
-                    if any(column not in header for column in needed):
-                        raise JobError("wrong_report", f.label)
-                elif any(text.strip() for text in cells.values()):
-                    found = tuple(cells.get(header[column], "").strip() for column in needed)
-                    rows.append(found if f.what == RETURNS else n)
-                    if f.what != RETURNS:
-                        days.add(ms.to_day(found[1], f"{name} row {n}, Order Date"))
-        return len(set(rows)), days, exported  # a return with several items has several rows, and is one on the screen
+
+def _read_export(path, what, label):
+    """(rows as the screen counts them, the order dates, the days of the export) of one file.
+
+    A return with several items has several rows, and is one on the screen: (return number, channel, order number).
+    """
+    rows, days, exported = set(), set(), set()
+    for name, book, lines in ms.export_tables(path):
+        exported.add(ms.export_day(book, name))
+        header = None
+        for n, cells in enumerate(lines, 1):
+            if header is None:
+                header = {text.strip(): i for i, text in cells.items()}
+                needed = [RETURN_NUMBER, "Channel", "COID"] if what == RETURNS else [PAYMENTS[what], "Order Date"]
+                if any(column not in header for column in needed):
+                    raise JobError("wrong_report", label)
+            elif any(text.strip() for text in cells.values()):
+                found = tuple(cells.get(header[column], "").strip() for column in needed)
+                rows.add(found if what == RETURNS else (name, n))
+                if what != RETURNS:
+                    days.add(ms.to_day(found[1], f"{name} row {n}, Order Date"))
+    return rows, days, exported
+
+
+def _returns(rows):
+    """{(order number, return number)} of the rows of a return list. Its status and items may change."""
+    return {(order, number) for number, _, order in rows}
 
 
 class ShopeeOwnFiles:
@@ -556,6 +583,7 @@ class GoodRun:
             self.record = _json((folder / RUN_FILE).read_bytes())
             self.net_sales = self._file(NET_SALES_FILE)
             self.reported = marketplace_sales.Reported.load(self._file(REPORTED_FILE).decode("utf-8"))
+            self.returns = {(order, number) for order, number in self.record["returns"]}
             if self.record["schema"] != RUN_SCHEMA or self.record["run"] != self.id:
                 raise ValueError
         except (OSError, KeyError, TypeError, ValueError, ms.StatementError):
@@ -834,7 +862,7 @@ class WeeklyJob:
         run, result, raw = self._history.begin(last, self._now.date())
         try:
             pulled = pulled.copy_to(raw)
-            rows = self._check(pulled, last, month, fewer_ok)
+            rows, returns = self._check(pulled, last, month, fewer_ok)
             sales_files = autocount.copy_to(raw / "autocount", self._settings.first_day, NetSales(last.net_sales).read_on)
             shopee = ShopeeOwnFiles(self._settings.shopee_folder)
             shopee_files = shopee.copy_new_to(raw / "shopee", last.record["shopee_used"])
@@ -850,6 +878,7 @@ class WeeklyJob:
             good = self._history.commit(run, result, raw, {
                 "previous": last.id, "made_at": self._now.isoformat(timespec="seconds"), "started_from_hand": False, "month": str(month),
                 "autocount_read_on": str(autocount.read_on), "pulled_on": str(pulled.pulled_on), "rows": {**last.record["rows"], **rows},
+                "returns": sorted(returns),
                 "orders_without_reason": facts.without_reason, "changed_after_confirmed": facts.changed_after_confirmed,
                 "run_again": facts.run_again, "shopee_used": sorted({*last.record["shopee_used"], *used}),
                 "shopee_checked_to": facts.shopee_checked[1] and str(facts.shopee_checked[1]), "shopee_note": shopee.note})
@@ -880,8 +909,11 @@ class WeeklyJob:
         if not _keeps(_confirmed(new.months), before) or not _keeps(NetSales((result / NET_SALES_FILE).read_bytes()).confirmed, before):
             raise JobError("confirmed_lost")
 
-    def start_from(self, folder):
-        """Take the result of a run by hand as the last good run. The Hub's file is not touched."""
+    def start_from(self, folder, return_list):
+        """Take the result of a run by hand as the last good run. The Hub's file is not touched.
+
+        `return_list` is the one that run read. Returns how many returns of the last good run are not on it.
+        """
         last = self._history.last()
         try:
             files = {name: (Path(folder) / name).read_bytes() for name in (REPORTED_FILE, NET_SALES_FILE)}
@@ -892,13 +924,25 @@ class WeeklyJob:
             raise JobError("not_a_result") from None
         if last and not _keeps(confirmed, _confirmed(last.reported.months)):
             raise JobError("confirmed_lost")
+        returns = self._returns_by_hand(return_list, files[REPORTED_FILE])
         run, result, raw = self._history.begin(last, self._now.date())
         result.mkdir()
         for name, data in files.items():
             (result / name).write_bytes(data)
         self._history.commit(run, result, raw, {
             "previous": last.id if last else None, "made_at": self._now.isoformat(timespec="seconds"), "started_from_hand": True, "month": None, "pulled_on": None,
-            "rows": last.record["rows"] if last else {}, "shopee_used": last.record["shopee_used"] if last else []})
+            "rows": last.record["rows"] if last else {}, "returns": sorted(returns), "shopee_used": last.record["shopee_used"] if last else []})
+        return len(last.returns - returns) if last else 0
+
+    @staticmethod
+    def _returns_by_hand(path, reported):
+        """The returns on that list, when it is one that the run by hand read."""
+        try:
+            if _sha(Path(path).read_bytes()) not in marketplace_sales.Reported.load(reported.decode("utf-8")).files:
+                raise JobError("wrong_returns")
+            return _returns(_read_export(path, RETURNS, RETURNS)[0])
+        except (JobError, OSError, ms.StatementError):
+            raise JobError("wrong_returns") from None
 
     def undo_hub_copy(self):
         self._hub.undo()
@@ -947,11 +991,12 @@ def _arguments(argv):
         if name in ("check-files", "run"):
             command.add_argument("--files", help="folder with the set and its pulled_files.json; without it the incoming folder of the settings")
             command.add_argument("--month", type=_month, help="the newest month of the set, when it is not the newest one there is")
-            command.add_argument("--fewer-rows-ok", action="store_true", help="a person looked: Lazada's report or the return list really got shorter")
+            command.add_argument("--fewer-rows-ok", action="store_true", help="a person looked: Lazada's report really got shorter")
         if name == "run":
             command.add_argument("--no-hub", action="store_true", help="a trial: keep the result apart and change nothing else")
         if name == "start-from":
             command.add_argument("--folder", required=True, help="the --out folder of the run by hand")
+            command.add_argument("--returns", required=True, help="the return list that run read")
     return parser.parse_args(argv)
 
 
@@ -970,8 +1015,8 @@ def main(argv=None, now=None):
                 job.check_files(args.files, args.month, args.fewer_rows_ok)
                 return _said("files_ok")
             if args.command == "start-from":
-                job.start_from(args.folder)
-                return _said("started")
+                gone = job.start_from(args.folder, args.returns)
+                return _said("started", "", *([f"CHECK: returns of the last run that are not on this list: {gone}."] if gone else []))
             job.undo_hub_copy()
             return _said("undone")
     except JobError as error:
