@@ -55,6 +55,8 @@ REBATE_REVERSAL = "Reversal of Seller Virtual Credit-LazCoins Discount Rebate"
 SHOPEE_PRICE = "Product Price"
 SHOPEE_REFUND = "Refund Amount"
 SHOPEE_LATER_REFUND = "Refund after the payout"
+SHOPEE_PART_REFUND = "Refund for a part quantity after the payout"
+SHOPEE_LATER_REFUNDS = (SHOPEE_LATER_REFUND, SHOPEE_PART_REFUND)
 SHOPEE_REFUND_PAID_BACK = "Refund paid to us"
 SHOPEE_LATER_AFFILIATE = "BD Marketing"  # Shopee's balance report calls it an affiliate commission
 
@@ -92,7 +94,7 @@ ADJUSTMENT_COLUMNS = (
 ADJUSTMENT_WITH_REASON = "Return Refund Adjustment/Compensation"  # one type for several things; the reason tells which
 SHOPEE_ADJUSTMENTS = {
     ("Return Refund Adjustment After Order Completed", ""): (SHOPEE_LATER_REFUND, RETURN),
-    (ADJUSTMENT_WITH_REASON, "(MP) Deduction (Return Refund)"): (SHOPEE_LATER_REFUND, RETURN),
+    (ADJUSTMENT_WITH_REASON, "(MP) Deduction (Return Refund)"): (SHOPEE_PART_REFUND, RETURN),
     (ADJUSTMENT_WITH_REASON, "(MP) Returns Quality Check Handling Fee"): ("Returns Quality Check Handling Fee", HANDLING),
     (SHOPEE_LATER_AFFILIATE, ""): (SHOPEE_LATER_AFFILIATE, AFFILIATE),
 }
@@ -111,9 +113,9 @@ BALANCE_DONE = "Transaction Completed"
 BALANCE_PAYOUT = "Order Income"
 BALANCE_ADJUSTMENT = "Adjustment"
 BALANCE_OTHER_TYPES = ("Withdrawals", "Seller Balance Payment")  # money that belongs to no order
-SHOPEE_PART_REFUND = "Refund for a part quantity after the payout"
 UNKNOWN = "unknown"
 # The balance report has its own words for what the Adjustment sheet shows. A description starts with one of these.
+# The name must be the one that SHOPEE_ADJUSTMENTS gives: a deduction means the same whichever file it comes from.
 BALANCE_ADJUSTMENTS = {
     "Wallet adjustment for order # due to Return/Refund after escrow release": (SHOPEE_LATER_REFUND, RETURN),
     "(MP) Deduction (Return Refund) for order #": (SHOPEE_PART_REFUND, RETURN),
@@ -220,8 +222,8 @@ class Order:
         """Sum in cents, of the given kinds or of everything."""
         return sum(l.cents for l in self.lines if not kinds or l.kind in kinds)
 
-    def named(self, name):
-        return [l for l in self.lines if l.name == name]
+    def named(self, *names):
+        return [l for l in self.lines if l.name in names]
 
 
 @dataclass
@@ -412,8 +414,12 @@ def export_tables(path):
 # Shopee
 
 
-def read_shopee(paths):
-    """Read one or more Shopee income workbooks into a Statement."""
+def read_shopee(paths, unknown=None):
+    """Read one or more Shopee income workbooks into a Statement.
+
+    An adjustment that nobody has classified stops the reading. With a list as `unknown` it is described there instead,
+    and its order gets a line of the kind UNKNOWN, as from the balance report.
+    """
     payouts = {}  # (order, refund id, payout day) -> (created, amounts by name)
     adjustments, covered, buyer_paid = Counter(), [], {}
     for path in paths:
@@ -443,7 +449,7 @@ def read_shopee(paths):
                 buyer_paid.setdefault(order, set()).add(to_cents(get(SHOPEE_BUYER_PAID), f"{where}, {SHOPEE_BUYER_PAID}"))
         if header is None:
             raise StatementError(f"{name}: the Income sheet is empty")
-        found, period = _shopee_adjustments(path)
+        found, period = _shopee_adjustments(path, unknown)
         adjustments |= found
         covered.append(period)
     orders = {}
@@ -453,6 +459,8 @@ def read_shopee(paths):
         if not any(amounts.values()):
             order.lines.append(Amount(paid, SHOPEE_PRICE, SALE, 0))
     for (day, name, kind, cents, number), count in sorted(adjustments.items()):
+        if not number:  # unknown, and of no order
+            continue
         if number not in orders:
             orders[number] = Order("Shopee", number, _shopee_day(number))
         orders[number].lines.extend([Amount(day, name, kind, cents)] * count)
@@ -473,7 +481,7 @@ def _shopee_sheet(wanted):
     return pick
 
 
-def _shopee_adjustments(path):
+def _shopee_adjustments(path, unknown):
     """Read the Adjustment sheet: ({(day, name, kind, cents, order number): how often}, (From day, To day))."""
     name = Path(path).name
     header, total, found, period = None, None, Counter(), None
@@ -490,18 +498,29 @@ def _shopee_adjustments(path):
             total = to_cents(amount, where)
         elif any(text.strip() for text in cells.values()):
             what = SHOPEE_ADJUSTMENTS.get((kind, reason.split(" for order ")[0] if kind == ADJUSTMENT_WITH_REASON else ""))
+            cents = to_cents(amount, where)
+            problem = ""
             if what is None or not order:
                 shown = reason.replace(order, "..") if order else reason
-                raise StatementError(f"{where}: unknown adjustment {kind!r}, {shown!r}; classify it before the next run")
-            cents = to_cents(amount, where)
-            if what[1] == COMPENSATION and cents <= 0:
-                raise StatementError(f"{where}: {what[0]!r} is not a plus amount; it may be a refund, so find out what Shopee did")
+                problem = f"unknown adjustment {kind!r}, {shown!r}; classify it before the next run"
+            elif _is_no_payment(what, cents):
+                problem = f"{what[0]!r} is not a plus amount; it may be a refund, so find out what Shopee did"
+            if problem and unknown is None:
+                raise StatementError(f"{where}: {problem}")
+            if problem:
+                unknown.append(f"{name}: {problem}")
+                what = UNKNOWN, UNKNOWN
             found[(to_day(day, where), *what, cents, _identifier(order))] += 1
     if header is None or total != sum(key[3] * count for key, count in found.items()):
         raise StatementError(f"{name}: the Adjustment sheet does not add up to its own total")
     if period is None or period[0] > period[1]:
         raise StatementError(f"{name}: the Adjustment sheet does not state its From and To dates")
     return found, period
+
+
+def _is_no_payment(what, cents):
+    """Whether money that Shopee should pay us, by its (name, kind), was taken instead. Then nobody knows what it is."""
+    return what[1] == COMPENSATION and cents <= 0
 
 
 def is_balance_report(path):
@@ -546,12 +565,13 @@ def read_shopee_balance(path):
     for where, (day, kind, text, number, _, amount, status, _) in rows:
         number = "" if number == "-" else _identifier(number)
         plain = re.sub(rf"#?{re.escape(number)}", "#", text) if number else text
+        cents = to_cents(amount, where)
         what = _balance_kind(kind, plain, number) if status == BALANCE_DONE else None
-        if what is None:
+        if what is None or _is_no_payment(what, cents):
             unknown.append(f"unknown line {kind!r}, {plain.replace('#', '..')!r}" + (f" with status {status!r}" if status != BALANCE_DONE else ""))
             what = UNKNOWN, UNKNOWN
         if number:
-            lines.setdefault(number, []).append(Amount(to_day(day, where), *what, to_cents(amount, where)))
+            lines.setdefault(number, []).append(Amount(to_day(day, where), *what, cents))
     return Balance(period, lines, unknown)
 
 
