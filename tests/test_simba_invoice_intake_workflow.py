@@ -278,8 +278,6 @@ class StaticContractTests(unittest.TestCase):
         self.assertIn('subject:"SIMBA Invoice"', query)
         # Keep -in:sent: v1.4 only skips sent mail that is not also in INBOX; the mailbox's own replies are skipped.
         self.assertTrue(query.endswith(" -in:sent"), query)
-        # GitHub mails an issue's title and comments, which can say "SIMBA Invoice"; they are never a bill.
-        self.assertIn(" -from:github.com ", query)
 
     def test_http_nodes_are_bounded_and_never_call_the_tracker(self) -> None:
         http = {name: node for name, node in self.nodes.items() if node["type"] == "n8n-nodes-base.httpRequest"}
@@ -659,6 +657,17 @@ class ClassifyTests(unittest.TestCase):
                                 ("a fake SIMBA sender", reply(sender="Simba Mobile <bills@my.simba.sg>"))):  # personal-data-guard: allow SIMBA's published billing sender address, not a person
             with self.subTest(label):
                 self.assertEqual("REVIEW", decision["route"])
+
+    def test_a_github_notice_that_quotes_a_bill_is_ignored(self) -> None:
+        # GitHub mails an issue's title and comments, which can name SIMBA and its sender; they are never a bill.
+        def notice(sender):
+            return decision_for(message([("From", sender), ("Subject", "Re: [example/repo] SIMBA Invoice")], plain=body_text()))
+        decision = notice("Someone <notifications@github.com>")  # personal-data-guard: allow GitHub's notification sender, not a person; pii-guard: allow (GitHub's notification sender)
+        self.assertEqual(("IGNORE", "GITHUB_NOTICE", [], ""),
+                         (decision["route"], decision["kind"], decision["review_reasons"], decision["pdf_url"]))
+        for sender in ("Someone <someone@github.com.example>", "Someone <someone@notgithub.example>"):
+            with self.subTest(sender):
+                self.assertEqual("REVIEW", notice(sender)["route"])
 
     def test_unclear_content_goes_to_review(self) -> None:
         cases = {
