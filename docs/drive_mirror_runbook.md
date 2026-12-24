@@ -2,6 +2,9 @@
 
 Issue: #273 (parent #117).
 
+**Status (24 Dec 2026):** live every Sunday at 03:00. The copy is in the company shared drive since 23 Dec 2026, when two
+runs by hand passed; the first weekly run there is 27 Dec 2026.
+
 ## What it does
 
 Once a week (Sunday 03:00 Singapore time) the server PC copies the files of this repository's
