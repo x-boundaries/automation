@@ -135,10 +135,12 @@ class SalesCase(base.Case):
                 day += timedelta(days=3)
 
     # --- running
-    def export(self, name, header, rows, folder="exports", zipped=False):
+    def export(self, name, header, rows, folder="exports", zipped=False, made=None):
+        """`made` is the day of the export; without one it is the day AutoCount was read."""
+        made = f"{self.read_on}T10:00:00+08:00" if made is None else made and f"{made}T10:00:00+08:00"
         (self.dir / folder).mkdir(exist_ok=True)
         path = self.dir / folder / f"{name}.xlsx"
-        base.write_xlsx(path, {"Worksheet": [header, *([row.get(c, "") for c in header] for row in rows)]}, shared=True, export=self.export_number)
+        base.write_xlsx(path, {"Worksheet": [header, *([row.get(c, "") for c in header] for row in rows)]}, shared=True, export=self.export_number, made=made)
         if zipped:
             with zipfile.ZipFile(path.with_suffix(".zip"), "w") as archive:
                 archive.writestr(zipfile.ZipInfo(f"{name}_1.xlsx"), path.read_bytes())
@@ -1050,7 +1052,7 @@ class ShopeeOddAmountsTest(SalesCase):
         for n, (cents, extra) in enumerate(((-5897, None), (-5000, None), (-6987, "10.00"), (1090, "-10.00"))):  # 58.97 is 54.50 and the handling fee
             with self.subTest(adjustment=cents):
                 self.payments["Shopee"], self.sales, self.returns = [], [], []
-                self.shopee_sold(self.ORDER, 10900, items=[("SKU-A", 1, 5450), ("SKU-B", 1, 5450)], adjustment=cents)
+                self.shopee_sold(self.ORDER, 10900, items=[("SKU-A", 1, 5450), ("SKU-B", 1, 5450)], adjustment=cents, commission=1962)
                 self.came_back(self.ORDER, "SKU-B")
                 self.run_sales(f"o{n}")
                 self.assertEqual(self.result(self.ORDER), ("return not booked", "50.00", "-50.00"))
@@ -1922,7 +1924,9 @@ class NeverLoadedTest(ConfirmedCase):
 
         for name, sold, change, why in (
                 ("return time", {}, lambda: self.list_goes_to("2026-12-15"), f"not paid out yet; {self.WAITING}; {ConfirmedTest.WAIT}"),
-                ("not completed", {"status": "Shipped"}, None, None), ("another amount in the report", {"adjustment": -447}, None, None),
+                ("not completed", {"status": "Shipped"}, None, None), ("adjustment", {"adjustment": -447}, None, None),
+                ("seller voucher", {"voucher": 500}, None, None), ("fee", {"commission": 300}, None, None), ("affiliate commission", {"ams": 300}, None, None),
+                ("shipping", {"charge": -300}, None, None), ("rebate", {"rebate": 300}, None, None),
                 ("closed return", {}, listed("CLOSED"), None), ("cancelled return", {}, listed("CANCELLED"), None),
                 ("undecided return", {}, listed("PROCESSING"), None), ("accepted return", {}, listed("ACCEPTED"), None),
                 ("credit note", {}, credited, None), ("refund booked as a line", {}, refund_line, None),
@@ -1937,6 +1941,13 @@ class NeverLoadedTest(ConfirmedCase):
                 self.run_sales(name)
                 self.assertEqual(self.mark(), ("Provisional", why or f"not paid out yet; {self.WAITING}"))
                 self.assertEqual(self.sale(self.ORDER)["SiteGiant net sale ex GST"], "0.00")
+
+    def test_the_buyers_shipping_and_shopees_voucher_say_nothing_about_a_payout(self):
+        """SiteGiant shows them before Shopee pays anything."""
+        self.sold(paid_shipping=199, shopee_voucher=500)
+        self.payments["Shopee"][-1]["Shopee Payout Amount (SGD)"] = "0"
+        self.run_sales()
+        self.assertEqual((self.result(self.ORDER), self.mark()), ((self.USED, "100.00", "0.00"), ("Confirmed", "")))
 
     def test_amounts_that_come_after_all_are_a_change_after_confirmed(self):
         """SiteGiant's figure has a rebate of 5.00 that AutoCount does not book."""
@@ -2059,6 +2070,71 @@ class KeptShareTest(ConfirmedCase):
         self.stops("Transaction Date: 'soon' is not a date")
 
 
+class OldReportTest(ConfirmedCase):
+    """An old payment report beside newer files. Nothing it leaves out can be a reason to settle an order.
+
+    The return list and AutoCount go to the end of January, and so do the other payment reports.
+    """
+
+    OLD = "the payment report with this order was exported before the return time was over"
+    SHARE, LAST = HalfShownReturnTest.SHARE, KeptShareTest.LAST
+
+    def settle(self, platform, row, made, mark):
+        """Run with the order alone in a report exported on that day, and all others in one of 31 January."""
+        self.payments[platform].remove(row)
+        self.extra = [self.export("old", self.headers[platform], [row], made=made)]
+        self.run_sales(made)
+        self.payments[platform].append(row)
+        self.assertEqual(self.mark(row[f"{platform} Order No"].lstrip("#")), mark)
+
+    def test_lazadas_share_waits_for_its_own_report(self):
+        """Its last entry is of 13 December. Another report reaches 28 January, and this one may lack a take-back."""
+        KeptShareTest.sold(self)
+        row = self.payments["Lazada"][-1]
+        KeptShareTest.report_goes_to(self, "28 Jan 2027")
+        for made, mark in (("2026-12-15", ("Provisional", f"{self.SHARE}; {self.OLD}")), ("2027-01-17", ("Provisional", self.SHARE)),
+                           ("2027-01-18", ("Confirmed", ""))):
+            with self.subTest(made=made):
+                self.settle("Lazada", row, made, mark)
+
+    def test_every_rule_that_waits_goes_by_the_orders_own_report(self):
+        """The orders are of 10 November, so 35 days are over after 15 December."""
+        coins = CoinsCase.coins(self, f"{self.ORDER},28.00")
+        adjusted, waiting = LateCommissionTest.ADJUSTED, NeverLoadedTest.WAITING
+        cases = {
+            "paid out": (lambda: self.shopee_sold(self.ORDER, 10900), self.OLD),
+            "no amounts": (lambda: NeverLoadedTest.sold(self), f"not paid out yet; {waiting}; {self.OLD}"),
+            "part return": (lambda: PartReturnTest.sold(self), self.OLD),
+            "late commission": (lambda: self.shopee_sold(self.ORDER, 10900, adjustment=-706), f"{adjusted}; {self.OLD}"),  # 8% of 81.00, plus GST
+        }
+        for name, (sold, open_) in cases.items():
+            for made, mark in (("2026-12-15", ("Provisional", open_)), ("2026-12-16", ("Confirmed", ""))):
+                with self.subTest(name, made=made):
+                    PartReturnTest.again(self)
+                    sold()
+                    row = self.payments["Shopee"].pop()
+                    self.extra = [self.export("old", self.headers["Shopee"], [row], made=made)]
+                    self.run_sales(f"{name} {made}", more=coins)
+                    self.assertEqual(self.mark(), mark)
+
+    def test_an_order_in_two_reports_goes_by_the_newer_one(self):
+        self.shopee_sold(self.ORDER, 10900)
+        old = self.export("old", self.headers["Shopee"], [self.payments["Shopee"][-1]], made="2026-12-01")
+        for where in ("after", "before"):
+            with self.subTest(where):
+                self.extra = [old] if where == "after" else []
+                more = [] if where == "after" else ["--sitegiant-payments", str(old), str(self.dir / "exports" / "shopee.zip"), str(self.dir / "exports" / "lazada.xlsx")]
+                self.run_sales(where, more=more)
+                self.assertEqual(self.mark(), ("Confirmed", ""))
+
+    def test_a_report_that_does_not_say_when_it_was_exported_stops_the_run(self):
+        self.shopee_sold(self.ORDER, 10900)
+        self.extra = [self.export("undated", self.headers["Shopee"], [self.payments["Shopee"][-1]], made="")]
+        self.stops("undated.xlsx: the workbook does not say when it was exported")
+        self.extra = [self.export("strange", self.headers["Shopee"], [self.payments["Shopee"][-1]], made="soon")]
+        self.stops("strange.xlsx, day of the export: 'soonT10:00:00+08:00' is not a date")
+
+
 class CoinsCase(ConfirmedCase):
     COINS = "the Shopee coins the buyer used are not known"
 
@@ -2138,10 +2214,31 @@ class PartReturnTest(CoinsCase):
         self.run_sales()
         self.assertEqual((self.result(self.ORDER)[1], self.mark()), ("0.00", ("Confirmed", "")))
 
+    def test_an_adjustment_beside_a_whole_return_has_nothing_left_to_take(self):
+        self.sold(refund="SGD 150.00", adjustment=-500)
+        self.came_back(self.ORDER, "SKU-A")["Total Refund Amount"] = "SGD 150.00"
+        self.run_sales()
+        self.assertEqual((self.result(self.ORDER)[1], self.mark(), self.not_final("Shopee")), ("0.00", ("Confirmed", ""), {}))
+        self.assertIn("find out if it is a refund", self.sale(self.ORDER)["Note"])
+
     def test_an_adjustment_that_is_this_refund_does_not_hold_it(self):
-        self.sold(adjustment=-9000)
+        self.sold(adjustment=-9000, commission=5000)  # 85.53 and the handling fee: 109.00 less the fees of that half would be 84.00
         self.run_sales(more=self.coins(f"{self.ORDER},28.00"))
         self.assertEqual((self.result(self.ORDER)[1], self.mark()), ("100.00", ("Confirmed", "")))
+
+    def test_an_adjustment_that_is_not_this_refund_stays_unknown(self):
+        """Our refund is 109.00, and half of the fees are 5.00. Shopee takes back 104.00 or more for it, and 4.47 on top."""
+        unknown = LateCommissionTest.ADJUSTED
+        for adjustment, amount in ((-500, "4.59"), (-6000, "55.05"), (-10846, "99.50"), (-10847, None), (-11347, None), (-11456, "1.00"), (-30000, "100.00")):
+            with self.subTest(adjustment=adjustment):
+                self.again()
+                self.sold(adjustment=adjustment, commission=600, ams=400)
+                self.run_sales(str(adjustment), more=self.coins(f"{self.ORDER},28.00"))
+                self.assertEqual(self.result(self.ORDER)[1], "100.00")
+                self.assertEqual(self.not_final("Shopee"), {unknown: ("still in", 1, amount)} if amount else {})
+                self.assertEqual(self.mark(), ("Provisional", unknown) if amount else ("Confirmed", ""))
+                may_be = "it may be the refund of this return" if adjustment <= -10847 else "find out if it is a refund"
+                self.assertIn(f"is not the return handling fee; {may_be}", self.sale(self.ORDER)["Note"])
 
     def test_what_the_rule_was_not_proven_for_stays_provisional(self):
         for name, sold, coins, why in (
@@ -2155,6 +2252,18 @@ class PartReturnTest(CoinsCase):
                 self.run_sales(name, more=self.coins(f"{self.ORDER},{coins}"))
                 self.assertEqual(self.mark(), ("Provisional", f"{EstimateTest.WHAT}; {why}"))
                 self.assertEqual(self.not_final("Shopee")[EstimateTest.WHAT][:2], ("taken out", 1))
+
+    def test_coins_that_cannot_settle_it_are_not_asked_for(self):
+        for name, sold, why in (
+                ("rebate", {"rebate": 545}, "the order has a platform rebate too, and no rule is proven for that"),
+                ("more than was paid", {"refund": "SGD 178.01"}, "the buyer's refund does not fit what the buyer paid"),
+                ("nothing refunded", {"refund": "SGD 0.00"}, "the buyer's refund does not fit what the buyer paid"),
+                ("all that can be paid", {"refund": "SGD 178.00"}, self.COINS)):
+            with self.subTest(name):
+                self.again()
+                self.sold(**sold)
+                self.run_sales(name)
+                self.assertEqual(self.mark(), ("Provisional", f"{EstimateTest.WHAT}; {why}"))
 
     def test_the_next_run_knows_the_coins(self):
         """Otherwise a file with only the new orders would turn a Confirmed figure back into the estimate."""
@@ -2269,6 +2378,11 @@ class LateCommissionTest(CoinsCase):
         self.shopee_row(self.ORDER, 0, adjustment=self.FEE)
         self.run_sales("three")
         self.assertNotIn(self.COINS, self.stdout)
+        for adjustment, why in ((-2376, f"{self.ADJUSTED}; {self.COINS}"), (-2377, self.ADJUSTED)):  # 20% of 109.00, plus GST, is 23.76
+            with self.subTest(adjustment=adjustment):
+                self.sold(adjustment)
+                self.run_sales(str(adjustment))
+                self.assertEqual(self.mark(), ("Provisional", why))
 
 
 class ClosedReturnTest(ConfirmedCase):
@@ -2384,6 +2498,9 @@ class ReaderTest(SalesCase):
         junk.write_bytes(b"not a zip")
         self.extra = [junk]
         self.stops("junk.zip: not a readable workbook or zip file")
+        with zipfile.ZipFile(junk, "w") as archive:
+            archive.writestr("inside.xlsx", b"not a workbook")
+        self.stops("junk.zip, inside.xlsx: not a readable workbook")
         self.extra = [self.export("other", ["Something"], [])]
         self.stops("not a SiteGiant payment report")
 

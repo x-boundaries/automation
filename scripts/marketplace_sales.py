@@ -19,6 +19,8 @@ the source can change without touching them. marketplace_match.py runs them. See
 - An order that came back whole is not a sale. What Lazada's report still holds of it is taken out.
 - Old orders settle by a rule, never by their amount (INT-AUT520-012): a finished Shopee order without amounts
   takes AutoCount's net sale, a share Lazada left with us stays, and a late affiliate commission is a fee.
+- An amount in the report that nobody has explained keeps the order open, also beside a return.
+- A wait counts only as far as the order's own payment report reaches, not a newer report of other orders.
 - Amounts that can still move are listed per month (`Compared.not_final`), so that nobody takes them as exact.
 - Every order, day and month is Provisional or Confirmed (`ConfirmRule`). Confirmed is kept: a later change is a
   line of its own beside the confirmed figure, never a new figure in its place.
@@ -79,6 +81,7 @@ NOT_FINAL = {
 NO_COINS = "the Shopee coins the buyer used are not known"
 WITH_REBATE = "the order has a platform rebate too, and no rule is proven for that"
 NO_FIT = "the buyer's refund does not fit what the buyer paid"
+OLD_REPORT = "the payment report with this order was exported before the return time was over"  # exporting it again helps
 MAX_COMMISSION = 20  # percent. Half or all of what the buyer paid is a refund, not an affiliate commission
 
 ENDED = ("cancelled", "lost or damaged")
@@ -194,7 +197,7 @@ class Comparer:
 
     def compare(self, order, booked, rule):
         """`rule` is the ConfirmRule: it knows which times are over."""
-        if self._never_loaded(order, booked) and rule.return_time_over(order.platform, order.day):
+        if self._never_loaded(order, booked) and rule.return_time_over(order):
             return Compared(order.platform, order.number, Month.of(order.day), order, booked, Fraction(booked.sales()), Fraction(0), FROM_AUTOCOUNT)
         order, commission, lacks = self._late_commission(order, rule)
         order, fitted = self._fit_refund(order, booked)
@@ -225,7 +228,7 @@ class Comparer:
             elif order.undecided and not _has_amounts(order):
                 note = _join(note, "a return is not decided yet")
             if order.unknown_charge:
-                what = "it may be the refund of this return" if later and order.unknown_charge > 0 else "find out if it is a refund"
+                what = "it may be the refund of this return" if self._may_be_refund(order, later) else "find out if it is a refund"
                 note = _join(note, f"adjustment {cash(-order.unknown_charge)} with GST is not the return handling fee; {what}")
             if SECOND in not_final:
                 note = _join(note, f"{len(order.given_back)} returns beside one refund; find out in Shopee if {cash(not_final[SECOND])} was refunded too")
@@ -256,12 +259,12 @@ class Comparer:
         """
         charge = order.unknown_charge
         if (order.platform != SHOPEE or charge <= 0 or order.net_sale <= 0 or order.listed or order.affiliate
-                or not rule.return_time_over(order.platform, order.day)):
+                or not rule.return_time_over(order)):
             return order, "", ""
-        if order.coins is None:
-            return order, "", NO_COINS
-        paid = _buyer_paid(order)
-        percent = next((n for n in range(1, MAX_COMMISSION + 1) if whole(paid * n * (100 + self._gst_percent) / 10000) == charge), None)
+        fees = {n: whole(_buyer_paid(order) * n * (100 + self._gst_percent) / 10000) for n in range(1, MAX_COMMISSION + 1)}
+        if order.coins is None:  # they only make a commission smaller, so they cannot explain a larger charge
+            return order, "", NO_COINS if charge <= fees[MAX_COMMISSION] else ""
+        percent = next((n for n, fee in fees.items() if fee == charge), None)
         if percent is None:
             return order, "", ""
         note = f"adjustment {cash(-charge)} with GST is an affiliate commission booked late: {percent}% of what the buyer paid, plus GST"
@@ -270,9 +273,10 @@ class Comparer:
     def _still_to_come(self, order, booked, reason, returns):
         """What is not final about an order apart from its returns."""
         found, charge = {}, order.unknown_charge
-        if returns.later and charge > 0:  # it may be the refund of that return, with the handling fee. That is taken out already
-            left = order.net_sale - returns.later
-            charge = max(0, min(charge - returns.later + HANDLING_FEE, left))
+        if returns.later and charge > 0:
+            if self._may_be_refund(order, returns.later):  # with the handling fee. That is taken out already
+                charge = max(0, charge - returns.later + HANDLING_FEE)
+            charge = min(charge, order.net_sale - returns.later)
         if charge:
             found[ADJUSTED] = self._ex(charge)
         if not _has_amounts(order) and order.status.casefold() not in ENDED:
@@ -282,6 +286,18 @@ class Comparer:
             if rest > ROUNDING:
                 found[CREDIT_EARLY] = rest
         return found
+
+    @staticmethod
+    def _may_be_refund(order, later):
+        """Whether the unknown adjustment can be Shopee's refund of the return that is taken out: `later`, cents with GST.
+
+        Shopee takes back our refund less at most the fees on that part of the sale, and adds its handling fee. A smaller
+        amount is something else.
+        """
+        if later <= 0:
+            return False
+        least = (order.net_sale - order.fees - order.affiliate) * Fraction(later) / order.net_sale
+        return order.unknown_charge + HANDLING_FEE >= int(least)
 
     def _fit_refund(self, order, booked):
         """Take off Shopee's refund what never was a part of the sale, so that refund and net sale make up the sale again.
@@ -459,8 +475,8 @@ class Comparer:
 
     def _part_return(self, order, estimate):
         """Our refund for a part return after the payout: the part of what the buyer paid that went back, of the whole sale."""
-        paid = None if order.coins is None else _buyer_paid(order)
-        lacks = NO_COINS if paid is None else WITH_REBATE if order.rebate else "" if 0 < order.buyer_refund <= paid else NO_FIT
+        paid = _buyer_paid(order)  # the coins come last, so that nobody looks them up when they cannot settle it
+        lacks = WITH_REBATE if order.rebate else NO_FIT if not 0 < order.buyer_refund <= paid else NO_COINS if order.coins is None else ""
         if lacks:
             return Returns(estimate, {ESTIMATE: self._ex(estimate)}, lacks=lacks)
         return Returns(Fraction(order.buyer_refund * order.net_sale, paid))
@@ -577,8 +593,8 @@ def _has_amounts(order):
 
 
 def _buyer_paid(order):
-    """What the buyer paid for the goods: Shopee's own voucher and coins are not in it. Only when the coins are known."""
-    return order.net_sale - order.rebate - order.platform_voucher - order.coins
+    """What the buyer paid for the goods: Shopee's own voucher and coins are not in it. The most it can be when the coins are not known."""
+    return order.net_sale - order.rebate - order.platform_voucher - (order.coins or 0)
 
 
 def _one_unit(order):
@@ -640,13 +656,17 @@ class ConfirmRule:
     old_files: bool = False  # a payment report of an earlier run was given again, so it cannot show what changed since
     newest_entry: date = None  # how far Lazada's payment report goes
 
-    def return_time_over(self, platform, day):
-        """Whether a return of an order of that day would be on the list by now."""
-        return self._passed(day, self.newest_returns.get(platform))
+    def return_time_over(self, order):
+        """Whether a return of the order would be on the list by now, and what came of it in the order's own payment report."""
+        return self._on_the_list(order) and self._passed(order.day, order.exported)
 
     def lazada_is_done(self, order):
         """Whether Lazada has booked nothing for the order for longer than the return time: then it takes nothing back any more."""
-        return order.platform == LAZADA and order.last_entry is not None and self._passed(order.last_entry, self.newest_entry)
+        return (order.platform == LAZADA and order.last_entry is not None
+                and self._passed(order.last_entry, self.newest_entry) and self._passed(order.last_entry, order.exported))
+
+    def _on_the_list(self, order):
+        return self._passed(order.day, self.newest_returns.get(order.platform))
 
     def _passed(self, day, seen_to):
         """More than the return time, counted to the day the files reach on both sides."""
@@ -659,8 +679,10 @@ class ConfirmRule:
             why.append("not paid out yet")
         why += [what for what in NOT_FINAL if what in c.not_final]
         why += [c.lacks] if c.lacks else []
-        if not self.return_time_over(c.platform, c.day):
+        if not self._on_the_list(c):
             why.append(f"a return is still usual until {c.day + timedelta(days=self.return_days)}")
+        elif c.order and not self.return_time_over(c.order):
+            why.append(OLD_REPORT)
         return _join(*why)
 
     @staticmethod

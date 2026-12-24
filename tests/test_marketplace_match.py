@@ -92,11 +92,11 @@ def column(index):
     return letters
 
 
-def write_xlsx(path, sheets, shared=False, export=1):
+def write_xlsx(path, sheets, shared=False, export=1, made=None):
     """A small workbook. Text is inline (as Shopee writes it) or in the shared table (as Excel does).
 
     The same rows give the same bytes, whatever the clock says. A real export has the time in it, so another
-    number for `export` makes it another file.
+    number for `export` makes it another file. `made` is the day SiteGiant writes into its exports.
     """
     texts = []
     part = lambda name: zipfile.ZipInfo(name, (2000, 1, 1, 0, export, 0))  # noqa: E731
@@ -130,6 +130,11 @@ def write_xlsx(path, sheets, shared=False, export=1):
             z.writestr(part(f"xl/worksheets/sheet{i}.xml"), (
                 '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
                 f'<sheetData>{"".join(out)}</sheetData></worksheet>'))
+        if made:
+            z.writestr(part("docProps/core.xml"), (
+                '<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" '
+                'xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">'
+                f'<dcterms:created xsi:type="dcterms:W3CDTF">{made}</dcterms:created></cp:coreProperties>'))
         if shared:
             items = "".join(f"<si><t>{escape(t)}</t></si>" for t in texts)
             z.writestr(part("xl/sharedStrings.xml"), (

@@ -28,7 +28,7 @@ import csv
 import re
 from abc import ABC, abstractmethod
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date
 from fractions import Fraction
 from functools import partial
@@ -71,6 +71,7 @@ class SiteGiantOrder:
     platform_voucher: int = 0  # Shopee only: Shopee's own voucher. The buyer paid that much less, and we did not
     coins: int = None  # Shopee only: the same for Shopee coins; None when nobody has looked them up
     last_entry: date = None  # Lazada only: the day of its newest entry for this order
+    exported: date = field(default=None, compare=False)  # the day of the report it is from, which shows nothing later. None: not known
     # Lazada takes a return back in steps, so its report can hold a part of the sale for a while after the return.
     returned_whole: bool = False  # the whole order came back, even when some of the sale is still there
     return_started: bool = False  # small amounts are taken back, the item price is not
@@ -219,7 +220,8 @@ class SiteGiantFiles(SalesSource):
         orders, repeated = {}, set()
         for path in self._payment_paths:
             in_file = set()
-            for name, rows in ms.export_tables(path):
+            for name, workbook, rows in ms.export_tables(path):
+                exported = ms.export_day(workbook, name)
                 for order in self._read_payments(name, rows, returns):
                     key = (order.platform, order.number)
                     twice = key in in_file
@@ -230,6 +232,7 @@ class SiteGiantFiles(SalesSource):
                         if twice:
                             raise ms.StatementError(f"{name}: order ..{order.number[-4:]} is there twice with different amounts; find out which is right")
                         raise ms.StatementError(f"{name}: an order is in two files with different amounts; keep only the newest export")
+                    orders[key] = replace(order, exported=max(exported, orders[key].exported or exported))
         accepted = {key: len({number for number, *_ in lines}) for key, lines in returns[GIVEN_BACK].items()}
         entries = [order.last_entry for order in orders.values() if order.last_entry]
         return SalesData(orders, newest, frozenset(repeated), accepted, max(entries, default=None))
@@ -257,7 +260,7 @@ class SiteGiantFiles(SalesSource):
         refunds = {}  # (platform, order, return number) -> what the buyer got back for all of it, repeated on each of its rows
         lines = {}  # (platform, order, return number, item, how often seen in this file) -> (answer, units, day, refund)
         for path in self._return_paths:
-            for name, rows in ms.export_tables(path):
+            for name, _, rows in ms.export_tables(path):
                 header, seen = None, Counter()
                 for n, cells in enumerate(rows, 1):
                     if header is None:
