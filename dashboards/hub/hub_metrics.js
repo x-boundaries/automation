@@ -803,7 +803,7 @@
   }
 
   // ---- Marketplace report (its old name, Monthly report, stays in the ids and saved copies): laid out like the finance lead's monthly Esales email.
-  // The result is plain data, so H3 can keep it as the frozen sent copy and build the PDF and CSV from it.
+  // The result is plain data, so H3 can keep it as a version and build the email, PDF and Excel file from it.
   var UNMATCHED_ITEM = "Product not matched in AutoCount";
   var UNMATCHED_NOTE = UNMATCHED_ITEM + " = AutoCount's Default Item: the order's product code is not in AutoCount. Its cost is missing, so its margin reads too high.";
   function topBy(rows, key, n) {
@@ -1044,10 +1044,10 @@
     var cells = [], added = [], removed = [], tables = [];
     var byKey = function (v) { var m = {}; v.tables.forEach(function (t) { m[t.key] = t; }); return m; };
     var a = byKey(sent), b = byKey(now);
-    sent.tables.forEach(function (t) { if (!b[t.key]) tables.push({ table: t.key, title: t.title, change: "only in the sent copy" }); });
+    sent.tables.forEach(function (t) { if (!b[t.key]) tables.push({ table: t.key, title: t.title, change: "only in the earlier version" }); });
     now.tables.forEach(function (t) {
       var s = a[t.key];
-      if (!s) { tables.push({ table: t.key, title: t.title, change: "not in the sent copy" }); return; }
+      if (!s) { tables.push({ table: t.key, title: t.title, change: "not in the earlier version" }); return; }
       if (str(s.text) !== str(t.text)) tables.push({ table: t.key, title: t.title, change: "text changed" });
       var rowsA = {}, rowsB = {};
       s.rows.forEach(function (r) { rowsA[r.id] = r; });

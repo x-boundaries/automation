@@ -491,7 +491,7 @@ class DiffTests(ReportCase):
         d = self.call(fn="diff", sent=sent, now=now)
         self.assertEqual([(r["table"], r["label"]) for r in d["diff"]["addedRows"]], [("brands", "ZZ Delta")])
         self.assertEqual([(r["table"], r["label"]) for r in d["diff"]["removedRows"]], [("brands", "ZZ Gamma")])
-        self.assertEqual([(t["table"], t["change"]) for t in d["diff"]["tables"]], [("pace", "only in the sent copy")])
+        self.assertEqual([(t["table"], t["change"]) for t in d["diff"]["tables"]], [("pace", "only in the earlier version")])
         self.assertEqual(d["said"]["more"][:2], ["ZZ Delta came into the top brands.", "ZZ Gamma left the top brands."])
 
     def test_a_name_written_another_way_is_not_a_changed_figure(self):

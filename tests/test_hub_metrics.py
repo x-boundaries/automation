@@ -582,7 +582,7 @@ class ReportTests(HubCase):
         return f
 
     def test_the_report_carries_the_cost_note_and_a_moved_cost(self):
-        # #520 row 43. The screen, the email copy, the PDF and the sent copy all print these notes.
+        # #520 row 43. The screen, the email copy, the PDF and the kept versions all print these notes.
         before = self.main_call("report", month="2026-10")["notes"]
         said = "AutoCount now has another cost for 3 documents of Oct 2026: S$2.05 less in all, every channel together. Figures shown here stay as they were read."
         self.assertEqual(self.call(fn="report", itemDays=self.main["item_days"], feed=self.moved(), month="2026-10")["notes"], before + ["Made-up cost note.", said])
