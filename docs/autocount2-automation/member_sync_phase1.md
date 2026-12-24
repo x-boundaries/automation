@@ -1149,11 +1149,11 @@ the skip itself is still recorded).
 `xb_member_sync.py missed-matches` (read-only) and POSTs the closed event
 `xb.member_sync.missed_match.v1` to the same webhook as the error alerts
 (`Member Sync - Error Alert`, which must have the updated export first).
-New cases go out once, on the day each is found (subject `[XB alert]
-Member sync: same mobile number, not linked`, or `almost the same mobile
-number` when every pair is one slip apart); every Monday one reminder
-lists every open case (`[XB alert] Member sync: missed matches still open
-(Monday reminder)`). When an email got no answer, the retry carries the same
+New cases go out once, on the day each is found (subject
+`[ Member Sync ] Same Mobile Number, Not Linked`, or
+`[ Member Sync ] Almost the Same Mobile Number, Not Linked` when every pair is
+one slip apart); every Monday one reminder lists every open case
+(`[ Member Sync ] Missed Matches Still Open (Monday Reminder)`). When an email got no answer, the retry carries the same
 cases only, because the shared sender does not mail a repeat within 60 minutes;
 a case found since goes in the next email. Severity WARN, status TO DO. One row per pair: the
 masked member number and sign-up number (last 3 digits), the sign-up and
@@ -1234,7 +1234,7 @@ email, and compares every record it finds:
   person in the missed-match list: emailed on the day it is found, again after
   a failed post, and every Monday until it closes. It closes when that person
   is linked, or when the owner replies DONE. Subject when the email holds
-  nothing else: `[XB alert] Member sync: sign-up without a member`. Kept in the
+  nothing else: `[ Member Sync ] Sign-up Without a Member`. Kept in the
   tables `no_member_cases` and `no_member_closures` of
   `missed_matches.sqlite3`, made with the first line.
   - Staff take the number off the wrong member and key the person's own
