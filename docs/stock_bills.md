@@ -46,10 +46,10 @@ Row 1 holds these headings, in any order. Other columns may stand beside them.
 | `result`, `differences`, `difference_count` | workflow | the outcome in one line, and every difference |
 | `checked_at`, `check_id` | workflow | when it was last compared, and the fingerprint of what this result says |
 | `status`, `ac2_invoice`, `note` | workflow | see below; the AutoCount invoice with this number; a hint |
-| `read_files` | workflow | which saved readings belong to the row, and which file each came from. `gone` = that version is not in Drive any more. Never change it |
+| `read_files` | workflow | which saved readings belong to the row, and which file each came from, with its name. `gone` = that version is not in Drive any more. Never change it |
 | `approve` | **person** | tick box: "I checked this bill against the order and what we received" |
 | `approved_check` | **page** | the `check_id` the person saw when ticking |
-| `use_receipts` | **person** | receipt numbers, when the check cannot tell which ones belong to the bill (`GR-000001, GR-000002`) |
+| `use_receipts` | **person** | receipt numbers, when the check cannot tell which ones belong to the bill (`GR-000001, GR-000002`; `gr 000001` with a space is fine too) |
 | `set_aside` | **person** | tick box: leave this bill alone. Untick to bring it back |
 
 The workflows never write into the last four.
@@ -59,17 +59,23 @@ The workflows never write into the last four.
 | `CHECK` | compared (or new and not compared yet). Look at the differences, then approve | approver |
 | `WAITING FOR GOODS` | the order is known, nothing is received on it yet | nobody; it is compared again every hour |
 | `CANNOT MATCH` | two receipts could belong to it, or none does, or AutoCount has the number twice | type the receipts in `use_receipts`, or wait for the goods |
-| `CANNOT READ` | nobody could read the file; `result` says why | replace the file by a better copy, or compare by hand |
+| `CANNOT READ` | nobody could read the file; `result` says why. Such a file never hides in the row of a credit note | replace the file by a better copy, or compare by hand |
 | `NO SUPPLIER` | no usable row in `Stock suppliers` fits | add or correct that row |
 | `BY HAND` | a credit note. The invoice it belongs to keeps its own row and is compared as usual | key it by hand |
 | `APPROVED` | approved, not yet in AutoCount | key the invoice from the goods receipt |
 | `IN AUTOCOUNT` | AutoCount has the invoice and its total and currency agree | nobody |
 | `SET ASIDE` | a person took it out | nobody |
+| `FILE GONE` | nobody could read the file, and it was deleted or replaced in Drive. A readable copy has its own row, or stands in the row of its bill | nobody |
 
 **A tick counts only for the check the person saw.** `approved_check` must hold the `check_id` that stands in the row. When
 the bill, the order or the receipt changes later, the `check_id` changes, the row goes back to `CHECK` and the note asks
 for a new tick. A tick in the Sheet without `approved_check` is not used. Until the approval page shows stock bills, copy
 the `check_id` into `approved_check` by hand.
+
+**A part bill that is finished asks for nothing more.** When it is ticked and in AutoCount, and the rest of its receipt is
+keyed for other bills afterwards, the row stays `IN AUTOCOUNT` and keeps showing the check that was approved. Any other
+change of the bill, its order, its receipt or its own invoice still asks for a new tick. When a later invoice bills more
+than the receipt has left, the finished bill stays as it is: the row of that later bill says it.
 
 To get rid of a row, tick `set_aside`. A deleted row comes back within the hour while its file is in Drive.
 
@@ -84,7 +90,7 @@ A new supplier is a new row here, not a change of the workflow.
 | `currency` | the usual currency, like `USD` |
 | `file_name_contains` | only files with this text in their name. Several with a bar between them (`INV#|Invoice`). Empty = all |
 | `folder_id` | the supplier's folder in the shared drive, as id or web address. Folders inside it count too |
-| `printed_name` | a part of the name printed on the bill. Several with a bar between them |
+| `printed_name` | a part of the name printed on the bill. Several with a bar between them. Empty = the row says so when a bill prints another name than `supplier` |
 | `tax_expected` | `yes` for a supplier who charges GST, `no` for an overseas one |
 | `active` | `yes` to use the row |
 
@@ -103,11 +109,18 @@ papers are skipped.
 - Several copies of one invoice share one row. The lines come from the best one: Excel, then a PDF with text, then a scan.
   The total and the charges of an Excel invoice come from its PDF, when both have the same goods total. What the reader
   was not sure about there comes along, with the name of the file. Copies that do not say the same are named as a difference.
+  What does not add up in a copy that is not used (its total, its piece count) is told too; how well such a copy could be
+  read is not.
 - **The newest version counts.** When a file is replaced or deleted in Drive, its old version counts no longer from the next
   hour. When no readable copy is left, the old reading is still compared and the row says so. Two versions that lie side by
   side both count: delete the one that is not valid. Moving a file inside the shared drive changes nothing. A file that is
-  older than 120 days is not watched any more.
-- A copy that cannot be read is named in the row. Delete it, or replace it by a readable one, and the hint goes away.
+  older than 120 days is not watched any more, unless it is replaced by a new version: that one counts.
+- **A renamed file** shows its new name from the next hour, for 120 days. When the row names that file in its differences,
+  the `check_id` changes with the name, so a tick has to be given again.
+- A copy that cannot be read is named in the row of its invoice. Delete it, or replace it by a readable one, and the hint
+  goes away. When a file of its row showed the invoice number, the row keeps that number and stays `CANNOT READ` until a
+  readable copy comes. When its invoice is not known it has a `CANNOT READ` row of its own, which becomes `FILE GONE` then. That is
+  also so when only a credit note has the number that stands in its name.
 - A bill longer than about 190,000 characters is not kept: `CANNOT READ`.
 
 ## How a bill is compared
@@ -117,7 +130,8 @@ papers are skipped.
 1. An AutoCount purchase invoice with this supplier invoice number: the receipts it was made from.
 2. The numbers typed in `use_receipts`.
 3. Numbers printed on the bill (invoice, order, confirmation) that equal a receipt's or an order's number or reference.
-   Through an order: the one receipt of it that is not billed yet.
+   Through an order: the one receipt of it that is not billed yet. That is also how the bill of a second delivery is found
+   when its number was noted on the first receipt only, and that one is billed already.
 4. The only receipt of this supplier that is not fully billed and shares items with the bill, when it holds at least half
    of the bill's items.
 
@@ -135,9 +149,9 @@ AutoCount already has is taken off the receipt first, so it does not count twice
 | --- | --- |
 | Units | billed, received and ordered units of an item that are not the same. Free units count as received. Units that another invoice already bills are taken off. Open bills that together bill more than a receipt has left. An item on several lines is always named |
 | Price | the price after discount against the receipt and the order, when more than half a cent (half a yen) apart |
-| Items | not on the order; not found in AutoCount; ordered but neither billed nor received |
+| Items | not on the order; not found in AutoCount (and since when, when the item list is older than 48 hours: then look the item up in AutoCount); ordered but neither billed nor received |
 | Money | another currency; freight or a charge that is not on the receipt; a discount on the whole bill; GST taken out of an overseas receipt; wrong or missing GST on a local bill; another total ("rounding" up to 5 cents or 5 yen, still listed). GST on a local bill may be up to 5 cents off: that is not listed |
-| Trust | the order was made after the bill; no order; no number on the bill names the receipt, only the items fit; an order number that is unknown in AutoCount (any unknown number, when only the items fit); compared by style only; copies that differ or cannot be read; no copy left in Drive; the same invoice in two rows; another bill on the same receipt that could not be compared this time; a scan; what the reader was not sure about; keyed in AutoCount, but not the same |
+| Trust | the order was made after the bill; no order; no number on the bill names the receipt, only the items fit; an order number that is unknown in AutoCount (any unknown number, when only the items fit); compared by style only; copies that differ or cannot be read; no copy left in Drive; the same invoice in two rows; another company's name on the bill, when `printed_name` is empty; another bill on the same receipt that could not be compared this time; a scan; what the reader was not sure about; keyed in AutoCount, but not the same |
 
 **An item on two lines with the same units and two prices** (a jacket billed as shell and lining) counts its units once
 when what arrived or was ordered says so. The prices are then added up. The row always says what was done.
@@ -155,7 +169,7 @@ the item list (which holds stock items only) and it has one piece.
   data is and nothing is compared.
 - An Excel sheet with misleading headings: these workflows send no layout to the reader. Such a file is `CANNOT READ`, or
   shows wrong prices as differences.
-- An item that was made in AutoCount today and stands on no order or receipt: the item list is a daily file. Until that
+- An item that was just made in AutoCount and stands on no order or receipt: the item list comes once an hour. Until that
   file is new, one piece of such an item could also pass as the freight, when its price is exactly the freight.
 - A freight code that AutoCount keeps as a stock item: the freight then always shows as "not on" the receipt.
 
@@ -168,14 +182,17 @@ Nothing here is done yet. Each step needs the owner's OK. Real names, prices and
 
 1. **Before anything else:**
    - AP Bills - Read Invoice, AP Approvals - Save Queue File and XB Ops Alert Email are imported, connected and **published**.
+     n8n refuses to publish a workflow while one that it calls is not published.
    - Those three are the merged versions: download each from n8n and compare its steps, settings and links with the file in
      `n8n-workflows/` on `main`. Only ids, logins and the values of the settings steps may differ. Import the merged file when
-     anything else does.
+     anything else does. **Keep each download** in the private store: it is the way back, and other workflows call these
+     three too.
    - The two exports ran in a closed copy of our n8n version (no network, made-up data): each of the three calls once good
      and once failing, a call to a workflow that is not published, a packed file of real size and one that is cut off, and a
-     Drive list of two pages. The offline tests stand in for n8n there, so this must be seen once. **Not done yet.**
+     Drive list of two pages. The offline tests stand in for n8n there, so this must be seen once.
+     **Done on 24 Dec 2026 with n8n 3.6.4.** Do it again when a step that calls Google or another workflow changes.
    - `ac2_purchase_documents_latest.json.gz` arrives every hour ([AR/AP runbook](autocount2-automation/arap_aging_runbook.md), step PD1)
-     and `stock_item_index.json.gz` every day.
+     and `stock_item_index.json.gz` too.
 2. **Private folder for readings.** Make an empty folder in Drive. It will hold purchase prices, so check who can open it.
    digital@ needs edit rights there, and read rights on the shared drive.
 3. **Trial Sheet.** Make a new Google Sheet, not the real one, with the tabs `Stock bills` and `Stock suppliers` and their
@@ -196,6 +213,7 @@ Nothing here is done yet. Each step needs the owner's OK. Real names, prices and
    - [ ] a bill that is already keyed says so, with its number
    - [ ] a bill that is known to agree has no difference, or only "rounding"
    - [ ] two part bills of one delivery stay quiet when they fit, and name each other when they do not
+   - [ ] a locked PDF beside a credit note of the same number has its own `CANNOT READ` row
 8. **Approve:** in one `CHECK` row copy `check_id` into `approved_check`, tick `approve` and run the check:
    - [ ] `APPROVED`
    - [ ] change one character of `approved_check` and run again: `CHECK`, and the note asks for a new tick
@@ -206,7 +224,9 @@ Nothing here is done yet. Each step needs the owner's OK. Real names, prices and
     folder for readings, publish both workflows. Look at the first real row together with the approver.
 
 **Undo:** unpublish both workflows. Then hide or delete the two tabs, and delete the two workflows and the folder for
-readings if they are not wanted. AutoCount and the supplier files were never touched.
+readings if they are not wanted. When one of the three called workflows was imported anew in step 1, import the download
+that was kept there again, over the same workflow, publish it, and compare it once more: ids, logins and settings must be
+back as they were. AutoCount and the supplier files were never touched.
 
 ## When it stops
 
@@ -220,15 +240,15 @@ goes on by itself; no bill is lost, because its file is still in Drive.
 | `SB_SHEET_COLUMNS` | a heading is missing, renamed or doubled. Restore it |
 | `SB_ROW_NOT_EMPTY` | something is typed under the last row. Move it to another tab |
 | `SB_ROW_ID_TWICE` | a row was copied. Delete the copy (keep the row with the tick). Neither is updated until then |
-| `SB_ROW_ID_TAKEN` | a new bill would get the id of another row: someone changed that row's supplier or invoice number. Restore it from version history |
+| `SB_ROW_ID_TAKEN` | a new bill would get the id of another row, so it has no row yet. Either someone changed that row's supplier, document or invoice number (restore it from version history), or the row is there twice (delete the copy), or two bills have one number and no known supplier (complete `Stock suppliers`). When `Stock suppliers` was just corrected, the next hour puts it right |
 | `SB_ROWS_MOVED` | someone sorted the Sheet in the second it was written. The next hour puts results right. Compare with version history if a row looks wrong |
 | `SB_DRIVE_LIST` | Google Drive gave no complete list. Look again after an hour |
-| `SB_FILE_NOT_READ` | a new file could not be read for 6 hours. See the runs of AP Bills - Read Invoice. Told once, then once a day at 09:00 |
+| `SB_FILE_NOT_READ` | for 6 hours a new file could not be read, or its reading could not be saved: the AI service or Google Drive is down, or one of the two workflows is not published. See the runs of AP Bills - Read Invoice and AP Approvals - Save Queue File. Told once, then once a day at 09:00 |
 | `SB_READING_MISSING` | a saved reading could not be opened. When it was deleted, the bill is read again within the hour, if its file is not older than 120 days. For an older one restore the reading from Drive's bin |
 | `SB_ROW_CHANGED` | someone changed the `invoice_no` of a row. Restore it from version history. The other rows are compared as usual |
 | `SB_AC_FILE_FIND` | a file of AutoCount is not in its folder, or is there twice |
-| `SB_AC_FILE_DOWNLOAD`, `SB_AC_FILE` | the file is damaged, or dated in the future (check the clock of the AutoCount server). The next export writes a new one |
-| `unexpected_error` | a step failed without a code of its own. A packed AutoCount file that is cut off gives this one, from the step Unpack File: the next export puts it right. Else open the run named in the email |
+| `SB_AC_FILE_DOWNLOAD`, `SB_AC_FILE` | the file is damaged, cut off, empty or without a date, or dated in the future (check the clock of the AutoCount server). The next export writes a new one |
+| `unexpected_error` | a step failed without a code of its own. A packed AutoCount file that cannot be unpacked at all gives this one, from the step Unpack File: the next export puts it right. Else open the run named in the email |
 | `SB_AC_FILE_OLD` | the purchase file is older than 3 hours. See the AC2 ARAP Aging task and its `purchase_documents_problem`. Told once, then once a day at 09:00 |
 
 ## Offline checks
