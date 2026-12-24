@@ -25,7 +25,7 @@
 })(typeof self !== "undefined" ? self : this, function (HM) {
   "use strict";
   var ALL = "all", BOTH = "marketplace", ESALES = "esales";
-  var NO_BRAND = "Brand missing in AutoCount", PLACEHOLDER = "DEFAULT ITEM";
+  var NO_BRAND = "Brand missing in AutoCount", PLACEHOLDERS = ["DEFAULT ITEM", "NOT IN AUTOCOUNT YET"];     // AutoCount's own, and the weekly file's for a sale without an invoice yet
 
   function fail(code, detail) { var e = new Error(code + (detail ? ": " + detail : "")); e.code = code; return e; }
   function cents(v) { return typeof v === "number" && isFinite(v) ? Math.round(v * 100) : 0; }
@@ -131,8 +131,8 @@
   function feedBrands(m, p) {
     return (m && m.brands || []).filter(function (r) { return r.platform === p; }).map(function (r) { return rec({ brand: brandOf(r.brand), units: r.units, net: cents(r.net_sale), cost: cents(r.cost), fees: cents(r.fees) }); });
   }
-  // AutoCount's placeholder item is in no row; under() says what was sold on it.
-  function placeholder(r) { return r.key === PLACEHOLDER; }
+  // A placeholder is in no row, here and in Top sellers (EXCLUDE_CODES); under() says what was sold on it.
+  function placeholder(r) { return PLACEHOLDERS.indexOf(r.key) >= 0; }
   function dayItems(input, part, from, to) {
     var list = input.rows.list.filter(function (r) { return r.part === part.key && r.day >= from && r.day <= to && !(input.rows.shared && placeholder(r)); });
     return sumBy(list, function (r) { return r.key; }, function (r) { var it = input.catalogue[r.key] || {}; return rec({ code: r.code, description: it.description || "", brand: brandOf(it.brand) }); });
@@ -434,7 +434,7 @@
    * to the payout, as SiteGiant shows it; then without GST. An order that only AutoCount has starts without GST. */
   function orderCard(r, sh, n, ui) {
     var o = sh.orders[n], f = order(r, sh, n), many = f.lines.length > 1, site = o.source === "SiteGiant", cols = f.lines.concat(many ? [f.total] : []), says = [], out = [];
-    if (!site) says.push(o.day.slice(0, 7) < sh.first ? "SiteGiant's figures start in " + HM.monthLabel(sh.first) + ", so the vouchers and fees are AutoCount's." : "SiteGiant does not have this order yet, so the vouchers and fees are AutoCount's.");
+    if (!site) says.push(o.day.slice(0, 7) < sh.first ? "SiteGiant's figures start in " + HM.monthLabel(sh.first) + ", so the vouchers and fees are AutoCount's." : "SiteGiant has no amounts for this order yet, so the vouchers and fees are AutoCount's.");
     if (!o.lines.length) says.push(o.payout ? "Paid S$" + HM.formatCents(o.payout) + " with GST, without goods. It is in no item." : "Cancelled, without money.");
     if (o.note) says.push(o.note);
     if (o.docs.length) says.push("AutoCount: " + o.docs.map(function (d) { return d.number + (d.credit ? " (credit note)" : "") + ", " + dayText(d.day); }).join("; ") + ".");

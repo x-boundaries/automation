@@ -33,7 +33,7 @@
   var NO_BRAND = "(No brand)";
   var CSGN_GROUP = "CSGN";
   // AutoCount's placeholder item, left out of every view (owner, 8 Nov 2026; same list as the stock dashboard).
-  var EXCLUDE_CODES = ["DEFAULT ITEM"];
+  var EXCLUDE_CODES = ["DEFAULT ITEM", "NOT IN AUTOCOUNT YET"];
   // Stock now leaves out stock that is not available to sell: in-transit and defective locations.
   var NOT_SELLABLE_RE = /transit|defect/i;
   var MARKETPLACE = "marketplace";

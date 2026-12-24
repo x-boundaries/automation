@@ -592,6 +592,66 @@ class SharedRowsRefused(unittest.TestCase):
         self.assertTrue(self.fx.run({"fn": "state"})[0]["untouched"], "Home, Trend and Buying read the nightly file, which must not change under them")
 
 
+class WhatTheToolWrites(unittest.TestCase):
+    """Cases of the weekly file that its shape does not spell out, as the tool behind it writes them (#520 rows 1 and 96)."""
+
+    OCT = {"month": "2026-10", "channel": "marketplace"}
+    TOP = {"fn": "top", "from": "2026-10-01", "to": "2026-10-31", "channels": ["marketplace"]}
+
+    def setUp(self):
+        self.fx = MadeUp()
+
+    def views(self, *more):
+        """The two views and what is under their totals, of the fixture as it is now."""
+        self.fx.net = self.fx.file(self.fx.orders)
+        return self.fx.run(dict(self.OCT, fn="view"), self.TOP, dict(self.OCT, fn="html", sel={"tab": "items"}), dict(self.TOP, fn="topHtml", sel={}), {"fn": "state"}, *more)
+
+    def test_an_order_that_waits_for_its_amounts_uses_autocounts_and_says_so(self):
+        before = self.views()
+        self.fx.invoice("Shopee", "WAITS", "IV-WAITS", "2026-10-12", [["CAP-ONE", "Made-up Cap", 1, 60.0, 0, -6.0, -9.0, 0]])
+        after = self.views({"fn": "card", "number": "WAITS"})
+        self.assertEqual((after[1]["total"]["units"] - before[1]["total"]["units"], after[1]["total"]["sales"] - before[1]["total"]["sales"]), (1, 5400))
+        for page in after[2:4]:
+            self.assertIn("1 new order still uses AutoCount's fees.", page)
+        self.assertIn("SiteGiant has no amounts for this order yet, so the vouchers and fees are AutoCount's.", after[5])
+        self.assertIn("No cost", after[5], "0 in AutoCount is a cost that is not known, not a free item")
+
+    def test_a_cancelled_order_has_no_items_no_split_and_no_note(self):
+        listed = [o for m in self.fx.net["sitegiant"]["months"] for o in m["orders"] if o[0] == "CANCELLED"]
+        self.assertEqual(listed, [["CANCELLED", "2026-10-10", 0, 0, 0, "", "", []]])
+        self.assertEqual(self.views()[4]["why"], "")
+
+    def test_a_sale_without_an_invoice_yet_is_no_item_of_its_own(self):
+        before = self.views()
+        self.fx.orders.append(("Shopee", "NO-INVOICE", "2026-10-13", [["NOT IN AUTOCOUNT YET", 1, 0, 0, 10900, 0, 0, 1090, 0, 0, 0, 0, 0, None]]))
+        items, top, page, top_page, state, card, claude = self.views({"fn": "card", "number": "NO-INVOICE"}, dict(self.OCT, fn="snapshot"))
+        self.assertEqual(state["why"], "")
+        self.assertEqual([i["code"] for i in items["items"]], [i["code"] for i in before[0]["items"]])
+        self.assertEqual(top["total"], before[1]["total"], "both views leave it out, so they still agree")
+        for h in (page, top_page):
+            self.assertNotIn("NOT IN AUTOCOUNT YET", h)
+            self.assertIn("Sold without an item in AutoCount: S$150.00. It is in no row and not in the total.", h, "50.00 on the placeholder item and 100.00 without an invoice")
+        self.assertIn("NOT IN AUTOCOUNT YET", card)
+        self.assertIn("No cost", card)
+        self.assertNotIn("NOT IN AUTOCOUNT YET", json.dumps(claude["items"]))
+
+    def test_no_list_of_goods_received_back_is_fine(self):
+        self.views()
+        self.fx.net["sitegiant"]["stock_receives_read_on"] = None
+        self.assertEqual(self.fx.run({"fn": "state"}), [{"why": "", "on": True, "orders": self.fx.run({"fn": "state"})[0]["orders"], "same": False, "untouched": True}])
+
+    def test_a_discount_can_be_a_small_plus(self):
+        """A platform's rebate is part of the net sale but not of AutoCount's price."""
+        self.fx.orders.append(("Lazada", "REBATE", "2026-10-14", [["ONLY-REBATE", 1, 0, 0, 10728, 172, 0, 1090, 0, 0, 0, 0, 0, 3000]]))
+        items, top, _, _, state, card = self.views({"fn": "card", "number": "REBATE"})
+        self.assertEqual(state["why"], "")
+        got = next(i for i in items["items"] if i["code"] == "ONLY-REBATE")
+        self.assertEqual((got["price"], got["discounts"], got["net"], got["cost"]), (9842, 158, 10000, 3000))
+        self.assertEqual(round(got["margin"], 4), .7)
+        self.assertEqual(next(k["sales"] for g in top["groups"] for p in g["products"] for k in p["skus"] if k["code"] == "ONLY-REBATE"), 10000)
+        self.assertRegex(card, r"Bundles and vouchers</th><td[^>]*>1\.72</td>")
+
+
 class ItemMarginPages(unittest.TestCase):
     """What the two views, the panel and the order card show."""
     OCT = {"from": "2026-10-01", "to": "2026-10-31"}
@@ -722,7 +782,7 @@ class ItemMarginPages(unittest.TestCase):
         self.assertIn("Cancelled, without money.", cancelled)
         self.assertIn("Paid for a lost parcel", lost)
         self.assertIn("S$74.84", lost)
-        self.assertIn("SiteGiant does not have this order yet, so the vouchers and fees are AutoCount's.", new)
+        self.assertIn("SiteGiant has no amounts for this order yet, so the vouchers and fees are AutoCount's.", new)
 
     def test_an_order_is_found_by_its_number_or_document(self):
         got = self.fx.run(*[{"fn": "find", "sel": s} for s in ({"month": "2026-10", "platform": "all", "query": "part-ret"}, {"month": "2026-10", "platform": "Lazada", "query": "part-ret"},
