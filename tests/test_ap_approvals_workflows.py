@@ -1202,6 +1202,41 @@ class SyncTests(unittest.TestCase):
         self.assertIn("approved or posted row must stay", missing)
         self.assertIn("Delete nothing at first: after a passing Google error the next run", invalid)
 
+    def test_the_alert_for_a_poster_result_says_to_wait_for_the_next_run_first(self) -> None:
+        """#538 row 25: one passing Google error gives both codes, so the email says what the runbook says: wait for the
+        next run, and look at the poster only when the alert comes back."""
+        for code, then in (("AP_RESULT_FILE_INVALID", "check the poster on the AutoCount server"),
+                           ("AP_RESULT_KEY_MISMATCH", "check that PI in AutoCount and the poster version")):
+            with self.subTest(code):
+                (alert,) = out(SYNC, "Report Problems", [{"problems": [{"code": code, "row": "...%03d" % n} for n in range(11)]}])
+                accepted = run(OPS, "Validate Alert Request", [dict(alert["alert"], system="CONSIGN-INV")])
+                self.assertTrue(accepted["output"][0]["json"]["valid"], accepted)
+                text = " ".join(alert["alert"]["lines"])
+                wait = "Do nothing at first: after a passing Google error the next run (15 minutes)"
+                self.assertIn(wait, text)
+                self.assertIn("If the alert comes back, " + then, text)
+                self.assertEqual(1, text.count(then))
+                self.assertLess(text.index(wait), text.index(then))
+
+    def test_an_alert_with_every_problem_at_once_is_still_sent(self) -> None:
+        """XB Ops Alert Email refuses more than 4000 characters or 30 lines, and then no email goes out at all."""
+        (step,) = [n for n in export(SYNC)["nodes"] if n["name"] == "Report Problems"]
+        codes = re.findall(r"^  (AP_[A-Z_]+):", step["parameters"]["jsCode"], re.MULTILINE)
+        self.assertIn("AP_RESULT_KEY_MISMATCH", codes)
+
+        def alert(some: list[str]) -> dict:
+            problems = [{"code": code, "row": "...%03d" % n} for code in some for n in range(11)]
+            return out(SYNC, "Report Problems", [{"problems": problems}])[0]["alert"]
+
+        longest_first = sorted(codes, key=lambda code: -len("\n".join(alert([code])["lines"])))
+        for count in (1, 4, 8, 9, len(codes)):
+            with self.subTest(problems=count):
+                sent = alert(longest_first[:count])
+                accepted = run(OPS, "Validate Alert Request", [dict(sent, system="CONSIGN-INV")])
+                self.assertTrue(accepted["output"][0]["json"]["valid"], len("\n".join(sent["lines"])))
+                for code in longest_first[:count]:
+                    self.assertIn(code + " (rows ending ...000, ", " ".join(sent["lines"]))
+
     def test_only_automation_cells_are_written_wherever_the_columns_are(self) -> None:
         moved = ["approve", "undo", "note", "row_id", "supplier", "invoice_no", "invoice_date", "due_date", "total",
                  "check_result", "pdf_link", "check_note_link", "ac2_doc_no", "status", "status_at", *HEADERS[15:]]
@@ -2130,6 +2165,84 @@ class BillSyncTests(unittest.TestCase):
         self.assertTrue(sync.update(row_id)["note"].startswith("Not sent for posting: the supplier table or the AutoCount lists"))
         self.assertEqual(["AP_LISTS_COLUMNS"], sync.codes())
 
+    def answered(self, stored: dict, row: dict, now_ms: int, **answer) -> SyncRound:
+        """The next sync after the poster answered the approved file `stored`."""
+        files = [queue_file("approved", row["row_id"], NOW_MS), queue_file("results", row["row_id"], now_ms - 5 * MINUTE)]
+        contents = {files[0]["id"]: stored,
+                    files[1]["id"]: result_file(row["row_id"], at_ms=now_ms - 5 * MINUTE,
+                                                **{"approved_at": stored.get("approved_at"), **answer})}
+        return SyncRound([row], files, contents, suppliers=[POWER], lists=LIST_ROWS, now_ms=now_ms)
+
+    def approved_bill(self) -> tuple[dict, dict]:
+        """A bill a person ticked: the approved v2 file Sync itself wrote, and the row as Sync left it."""
+        row_id, pending = bill_pending()
+        ticked = bill_row(row_id, approve=True)
+        sync = self.round(ticked, pending)
+        stored = json.loads(sync.writes[0]["content"])
+        self.assertEqual("xb.ap_posting.approved.v2", stored["schema"])
+        return stored, dict(ticked, **sync.update(row_id))
+
+    def test_the_posters_answers_to_an_approved_bill_are_copied_into_its_row(self) -> None:
+        """#538 row 22: Sync knew only approved v1, so each answer to a bill gave AP_RESULT_KEY_MISMATCH and the row
+        stayed APPROVED."""
+        stored, row = self.approved_bill()
+        later = NOW_MS + 15 * MINUTE
+        cases = [
+            ({"status": "POSTED", "doc": "AP-00123"}, ("POSTED", "AP-00123", "Posted into AutoCount.")),
+            ({"status": "HELD", "reason": "creditor_not_found", "retry": "auto"}, ("HELD", "", "Held (creditor_not_found): the poster tries it again")),
+            ({"status": "HELD", "reason": "ac2_refused_other", "retry": "new_tick"}, ("HELD", "", "Not posted (ac2_refused_other): ")),
+            ({"status": "DRY_RUN", "would": "post"}, ("DRY_RUN", "", "Dry run: would post. Nothing was posted.")),
+            ({"status": "DRY_RUN", "would": "hold", "reason": "total_mismatch"},
+             ("DRY_RUN", "", "Dry run: would hold (total_mismatch). Nothing was posted.")),
+        ]
+        for answer, (status, doc, note) in cases:
+            with self.subTest(status=status, note=note):
+                sync = self.answered(stored, row, later, **answer)
+                self.assertEqual([], sync.codes())
+                self.assertEqual([], sync.writes)
+                update = sync.update(row["row_id"])
+                self.assertEqual((status, doc), (update["status"], update["ac2_doc_no"]))
+                self.assertTrue(update["note"].startswith(note), update["note"])
+
+    def test_a_posted_bill_can_be_undone_and_a_refused_one_approved_again(self) -> None:
+        """#538 row 22: what follows from the answer. Undo needs the row to be POSTED; a new tick needs the refusal."""
+        stored, row = self.approved_bill()
+        row_id, t1, t2 = row["row_id"], NOW_MS + 15 * MINUTE, NOW_MS + 30 * MINUTE
+        posted = dict(row, **self.answered(stored, row, t1, status="POSTED", doc="AP-00123").update(row_id))
+        undo = self.answered(stored, dict(posted, undo=True), t2, status="POSTED", doc="AP-00123")
+        self.assertEqual(["undo"], [w["kind"] for w in undo.writes])
+        self.assertEqual("UNDO_REQUESTED", undo.update(row_id)["status"])
+        asked = json.loads(undo.writes[0]["content"])
+        files = [queue_file("approved", row_id, NOW_MS), queue_file("undo", row_id, t2), queue_file("results", row_id, t2 + 10 * MINUTE)]
+        cancelled = SyncRound([dict(posted, undo=True, **undo.update(row_id))], files, {
+            files[0]["id"]: stored, files[1]["id"]: asked,
+            files[2]["id"]: result_file(row_id, "CANCELLED", t2 + 10 * MINUTE, doc="AP-00123", approved_at=stored["approved_at"],
+                                        requested_at=asked["requested_at"])}, now_ms=t2 + 15 * MINUTE)
+        self.assertEqual(([], "CANCELLED"), (cancelled.codes(), cancelled.update(row_id)["status"]))
+        cleared = self.answered(stored, dict(row, approve=False), t1, status="HELD", reason="ac2_refused_other", retry="new_tick")
+        self.assertEqual("WAITING", cleared.update(row_id)["status"])
+        self.assertTrue(cleared.update(row_id)["note"].startswith("Ready to approve again (last try not posted: ac2_refused_other)"))
+
+    def test_an_answer_that_is_not_to_this_bills_approval_is_still_never_copied(self) -> None:
+        """The key check stays as strict for bills. The poster without its bills part cannot read an approved bill:
+        it holds it with approval_shape_invalid and approved_at null."""
+        stored, row = self.approved_bill()
+        later = NOW_MS + 15 * MINUTE
+        cases = {
+            "an earlier approval": (stored, {"status": "POSTED", "doc": "AP-00123", "approved_at": sgt(NOW_MS - 60 * MINUTE)}),
+            "a poster that cannot read bills": (stored, {"status": "HELD", "reason": "approval_shape_invalid", "retry": "auto",
+                                                         "approved_at": None}),
+            "an approved file of an unknown version": (dict(stored, schema="xb.ap_posting.approved.v3"), {"status": "POSTED", "doc": "AP-00123"}),
+            "an approved file of another row": (dict(stored, row_id="energygrid-0123456789abcdef"), {"status": "POSTED", "doc": "AP-00123"}),
+            "a bill file that is not marked as a bill": (dict(stored, kind="consignment_pi"), {"status": "POSTED", "doc": "AP-00123"}),
+        }
+        for label, (file, answer) in cases.items():
+            with self.subTest(label):
+                sync = self.answered(file, row, later, **answer)
+                self.assertEqual(["AP_RESULT_KEY_MISMATCH"], sync.codes())
+                self.assertIsNone(sync.update(row["row_id"]))
+                self.assertEqual([], sync.writes)
+
     def test_a_consignment_tick_still_writes_approved_v1(self) -> None:
         row_id = "consign-0123456789ab0001"
         files = [queue_file("pending", row_id, NOW_MS - 90 * MINUTE)]
@@ -2266,6 +2379,29 @@ class RefreshListsTests(unittest.TestCase):
                 self.assertTrue(error(LISTS, "Build Lists Update", answers, refs).startswith("AP_LISTS_FILE_INVALID"))
         failed = [{"statusCode": 200, "body": CSV[p["name"]]} for p in refs["Pick AC2 Files"][:2]] + [{"statusCode": 404, "body": ""}]
         self.assertTrue(error(LISTS, "Build Lists Update", failed, refs).startswith("AP_DRIVE_DOWNLOAD_FAILED"))
+
+    def test_a_list_file_with_only_its_header_row_stops_the_run(self) -> None:
+        """#538 row 23: it would empty that list in the tab, and every bill would stop. The last good list stays."""
+        refs = self.refs()
+        for name in LIST_FILES:
+            header = CSV[name].splitlines()[0]
+            for label, text in {"one line": header, "a line break": header + "\r\n", "blank lines": header + "\n\n\n"}.items():
+                with self.subTest(name=name, after=label):
+                    csv = dict(CSV, **{name: text})
+                    answers = [{"statusCode": 200, "body": csv[p["name"]]} for p in refs["Pick AC2 Files"]]
+                    self.assertEqual("AP_LISTS_FILE_EMPTY: " + name, error(LISTS, "Build Lists Update", answers, refs))
+        # The whole branch, from the files in Drive: one alert that names the code, and the tab is never written.
+        folder = LISTS_SETTINGS["ac2_folder_id"]
+        drive = FakeDrive({folder: True})
+        for index, name in enumerate(LIST_FILES):
+            drive.add("FILE_LIST_%04d" % index, name, folder, CSV[name] if index else CSV[name].splitlines()[0] + "\r\n")
+        step, (item,) = run_branch(LISTS, "Find AC2 Files", [{}], {
+            "Approval Settings": [LISTS_SETTINGS], "Read Lists Tab": [{"statusCode": 200, "body": {}}]}, drive)
+        self.assertEqual(("Send Ops Alert", "ap_approvals:ap_lists_file_empty"), (step, item["alert"]["key"]))
+        self.assertIn("keeps its last lists", " ".join(item["alert"]["lines"]))
+        self.assertTrue(run(OPS, "Validate Alert Request", [dict(item["alert"], system="CONSIGN-INV")])["output"][0]["json"]["valid"])
+        # A list with one row is a list.
+        self.assertEqual(1, self.build(dict(CSV, **{LIST_FILES[0]: "code,name,active\n400-E001,Example Power,1\n"}))["counts"]["creditors"])
 
     def test_every_cell_must_read_back(self) -> None:
         built = self.build()
