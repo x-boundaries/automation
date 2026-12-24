@@ -210,7 +210,9 @@ class ShapeTests(unittest.TestCase):
                 self.assertEqual([[CHECK_TRIAL], [NOTE_TRIAL]], self.links(wf, SEND_TRIAL))
                 self.assertEqual([[after], [NOTE_TRIAL]], self.links(wf, CHECK_TRIAL))
                 self.assertEqual([[after]], self.links(wf, NOTE_TRIAL))
-                self.assertEqual([REPORT], self.links(wf, LOOP)[0])
+                # Town Council also takes the waiting label off (tests/test_intake_year_folders.py).
+                release = ["Find Emails No Longer Waiting"] if system == "TC-NOTICE" else []
+                self.assertEqual([REPORT] + release, self.links(wf, LOOP)[0])
                 nodes = {n["name"]: n for n in wf["nodes"]}
                 self.assertEqual("continueRegularOutput", nodes[CREATE]["onError"])
                 for name in (NOTE_LABEL, NOTE_TRIAL, REPORT):

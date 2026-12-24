@@ -35,7 +35,7 @@ ALLOWED_TYPES = {
     "n8n-nodes-base.gmailTrigger", "n8n-nodes-base.set", "n8n-nodes-base.splitInBatches", "n8n-nodes-base.noOp",
     "n8n-nodes-base.httpRequest", "n8n-nodes-base.code", "n8n-nodes-base.if", "n8n-nodes-base.crypto",
     "n8n-nodes-base.executeWorkflow", "n8n-nodes-base.stopAndError", "n8n-nodes-base.stickyNote",
-    "n8n-nodes-base.scheduleTrigger", "n8n-nodes-base.manualTrigger",
+    "n8n-nodes-base.scheduleTrigger", "n8n-nodes-base.manualTrigger", "n8n-nodes-base.gmail",
 }
 LOOP = "One Email At A Time"
 CLASSIFY = "Read And Classify Notice Email"
@@ -57,7 +57,13 @@ MONTH_SEARCH = "Look For This Month's Notice In Drive"
 MONTH_CHECK = "Check Monthly Notice Search"
 PLAN_LABELS = "Plan Gmail Labels"
 REPORT_AFTER = "Report Problems After Filing"
-CODE_NODES = (CLASSIFY, TURN, KEEP, CHECK, DECIDE, PREPARE, ATTACH, VERIFY, PLAN, MONTH_CHECK, PLAN_LABELS)
+CODE_NODES = (CLASSIFY, TURN, KEEP, CHECK, DECIDE, PREPARE, ATTACH, VERIFY, PLAN, MONTH_CHECK, PLAN_LABELS,
+              "Plan Year Folder", "Pick Year Folder", "Build Waiting Alert", "Check Waiting Alert Sent",
+              "Find Waiting Label", "Find Emails No Longer Waiting")
+# The year folder steps: tests/test_intake_year_folders.py.
+YEAR_DRIVE_HTTP = {"Open Parent Folder": "GET", "Look For Year Folder": "GET"}
+YEAR_GMAIL_HTTP = {"Make Waiting Label": "POST", "Read Labels For Waiting Bill": "GET", "Put On Waiting Label": "POST",
+                   "List Labels For Daily Look": "GET", "Take Off Waiting Label": "POST"}
 # Gmail labels and the trial copy after filing (#117 G1-T): tests/test_intake_after_filing_chain.py.
 AFTER_FILING_HTTP = {"List Mailbox Labels": "GET", "Create Gmail Label": "POST", "Label And Archive Email": "POST"}
 # 18 Dec 2026 09:00 SGT, when the monthly check runs.
@@ -70,18 +76,24 @@ FORWARDER = "frontdesk@example.com"
 SETTINGS = {
     "tc_sender": TC_SENDER,
     "forwarder_addresses": f"{FORWARDER};\nstaff@example.com",
-    "notice_folder_id": "FOLDER_NOTICES",
+    "bills_parent_folder_id": "FOLDER_PARENT",
+    "year_folder_path": "{YYYY}/Bills",
     "review_folder_id": "FOLDER_REVIEW",
     "gmail_label": "Automation/Town Council",
     "review_label": "Automation/Needs review",
+    "waiting_label": "Automation/Town Council/Waiting for year folder",
     "trial_copy": True,
 }
 # Committed go-live values: not private (#117 G1-T).
-COMMITTED = {"gmail_label": "Automation/Town Council", "review_label": "Automation/Needs review", "trial_copy": True}
+COMMITTED = {"gmail_label": "Automation/Town Council", "review_label": "Automation/Needs review",
+             "waiting_label": "Automation/Town Council/Waiting for year folder", "trial_copy": True}
+# What "Pick Year Folder" answers once the folder of the notice's year is found.
+YEAR_FOLDER = {"json": {"folder_ready": True, "folder_id": "FOLDER_YEAR_2026", "year": "2026"}}
 PLACEHOLDERS = {
     "tc_sender": "REPLACE_WITH_TC_SENDER",
     "forwarder_addresses": "REPLACE_WITH_FORWARDER_ADDRESSES",
-    "notice_folder_id": "REPLACE_WITH_TC_FOLDER_ID",
+    "bills_parent_folder_id": "REPLACE_WITH_BILLS_PARENT_FOLDER_ID",
+    "year_folder_path": "REPLACE_WITH_YEAR_FOLDER_PATH",
     "review_folder_id": "REPLACE_WITH_TC_REVIEW_FOLDER_ID",
 }
 SUBJECT = "Monthly E Notice from Tanjong Pagar Town Council"
@@ -294,7 +306,7 @@ def decide(ready: dict, search: dict) -> dict:
 
 def prepare(ready: dict, decided: dict) -> dict:
     return run_ok(PREPARE, [{"json": decided}], {"Intake Settings": {"json": SETTINGS}, READY: ready,
-                                                 DECIDE: {"json": decided}})
+                                                 DECIDE: {"json": decided}, "Pick Year Folder": YEAR_FOLDER})
 
 
 def pipeline(msg: dict, data: bytes = PDF_BYTES, files: list[dict] | None = None) -> dict:
@@ -389,26 +401,29 @@ class StaticContractTests(unittest.TestCase):
     def test_http_nodes_are_bounded_and_my_drive_only(self) -> None:
         http = {name: node for name, node in self.nodes.items() if node["type"] == "n8n-nodes-base.httpRequest"}
         self.assertEqual({"Fetch Full Email", "Fetch Notice Attachment", SEARCH, "Start Drive Upload",
-                          "Upload File Bytes", "Read Back Stored File", MONTH_SEARCH} | set(AFTER_FILING_HTTP), set(http))
+                          "Upload File Bytes", "Read Back Stored File", MONTH_SEARCH}
+                         | set(AFTER_FILING_HTTP) | set(YEAR_DRIVE_HTTP) | set(YEAR_GMAIL_HTTP), set(http))
         for name, node in http.items():
             params = node["parameters"]
             self.assertIs(False, params["options"]["redirect"]["redirect"]["followRedirects"], name)
             self.assertGreater(params["options"]["timeout"], 0, name)
             self.assertEqual("predefinedCredentialType", params["authentication"], name)
             # A transport failure must reach a checker node, never end the run silently. Create Gmail Label
-            # passes its failure on as an item: Collect Created Labels checks it.
-            self.assertEqual("continueRegularOutput" if name == "Create Gmail Label" else "continueErrorOutput",
+            # passes its failure on as an item: Collect Created Labels checks it. Make Waiting Label may fail (the
+            # label exists already): the next step reads the label either way.
+            self.assertEqual("continueRegularOutput" if name in ("Create Gmail Label", "Make Waiting Label") else "continueErrorOutput",
                              node["onError"], name)
             for item in params.get("queryParameters", {}).get("parameters", []):
                 if item["name"] in ("supportsAllDrives", "includeItemsFromAllDrives"):
                     self.assertEqual("false", item["value"], name)
         self.assertEqual({"Start Drive Upload": "POST", "Upload File Bytes": "PUT", "Create Gmail Label": "POST",
-                          "Label And Archive Email": "POST"},
+                          "Label And Archive Email": "POST", "Make Waiting Label": "POST",
+                          "Put On Waiting Label": "POST", "Take Off Waiting Label": "POST"},
                          {name: node["parameters"]["method"] for name, node in http.items()
                           if node["parameters"]["method"] != "GET"})
-        for name in ("Fetch Full Email", "Fetch Notice Attachment", *AFTER_FILING_HTTP):
+        for name in ("Fetch Full Email", "Fetch Notice Attachment", *AFTER_FILING_HTTP, *YEAR_GMAIL_HTTP):
             self.assertEqual("gmailOAuth2", http[name]["parameters"]["nodeCredentialType"], name)
-        for name in (SEARCH, "Start Drive Upload", "Upload File Bytes", "Read Back Stored File", MONTH_SEARCH):
+        for name in (SEARCH, "Start Drive Upload", "Upload File Bytes", "Read Back Stored File", MONTH_SEARCH, *YEAR_DRIVE_HTTP):
             self.assertEqual("googleDriveOAuth2Api", http[name]["parameters"]["nodeCredentialType"], name)
         for name in ("Start Drive Upload", "Upload File Bytes", "Create Gmail Label"):
             self.assertIs(False, http[name]["retryOnFail"], name)
@@ -437,8 +452,9 @@ class StaticContractTests(unittest.TestCase):
                          review_q)
 
     def test_main_path_wiring(self) -> None:
-        self.assertEqual(["One Email At A Time"], self.target("Intake Settings"))
-        self.assertEqual([REPORT_AFTER], self.target(LOOP, 0))
+        self.assertEqual(["New Email Or Daily Look"], self.target("Intake Settings"))
+        self.assertEqual([LOOP], self.target("New Email Or Daily Look", 0))
+        self.assertEqual([REPORT_AFTER, "Find Emails No Longer Waiting"], self.target(LOOP, 0))
         self.assertEqual(["Fetch Full Email"], self.target(LOOP, 1))
         self.assertEqual(["Is Town Council Notice"], self.target(CLASSIFY))
         self.assertEqual(["Needs PDF Download"], self.target("Is Town Council Notice", 0))
@@ -452,7 +468,10 @@ class StaticContractTests(unittest.TestCase):
         self.assertEqual([READY], self.target(CHECK))
         self.assertEqual([SEARCH], self.target(READY))
         self.assertEqual(["Needs Storing"], self.target(DECIDE))
-        self.assertEqual([PREPARE], self.target("Needs Storing", 0))
+        self.assertEqual(["Goes To A Year Folder"], self.target("Needs Storing", 0))
+        self.assertEqual(["Plan Year Folder"], self.target("Goes To A Year Folder", 0))
+        self.assertEqual([PREPARE], self.target("Goes To A Year Folder", 1))
+        self.assertEqual([PREPARE], self.target("Year Folder Ready", 0))
         self.assertEqual([LOOP], self.target("Needs Storing", 1))
         self.assertEqual(["Start Drive Upload"], self.target(PREPARE))
         self.assertEqual(["Upload File Bytes"], self.target(ATTACH))
@@ -479,7 +498,10 @@ class StaticContractTests(unittest.TestCase):
         # Both outputs of each HTTP node go to the node that checks its answer; that node throws a coded error.
         checkers = {"Fetch Full Email": CLASSIFY, "Fetch Notice Attachment": TURN, SEARCH: DECIDE,
                     "Start Drive Upload": ATTACH, "Upload File Bytes": VERIFY, "Read Back Stored File": VERIFY,
-                    MONTH_SEARCH: MONTH_CHECK}
+                    MONTH_SEARCH: MONTH_CHECK, "Open Parent Folder": "Look For Year Folder",
+                    "Look For Year Folder": "Pick Year Folder", "Read Labels For Waiting Bill": "Build Waiting Alert",
+                    "Put On Waiting Label": "Build Waiting Alert", "List Labels For Daily Look": "Find Waiting Label",
+                    "Take Off Waiting Label": FAILURE, "List Waiting Emails": FAILURE}
         for http, checker in checkers.items():
             with self.subTest(http):
                 self.assertEqual([checker], self.target(http, 1))
@@ -630,24 +652,22 @@ class ClassifyTests(unittest.TestCase):
                 self.assertEqual(("REVIEW", "UNVERIFIED", ["SENDER_NOT_VERIFIED"]),
                                  (decision["route"], decision["kind"], decision["review_reasons"]))
 
-    def test_month_missing_uses_the_email_date_and_says_so(self) -> None:
+    def test_month_missing_goes_to_review_never_to_the_email_dates_year(self) -> None:
         for label, month in (("no month", "soon"), ("not a month", "Smarch 2026"), ("bad year", "Nov 1899")):
             with self.subTest(label):
                 decision = decision_for(direct(month=month))
-                self.assertEqual(("FILE", "2026-11", "Nov 2026", True),
-                                 (decision["route"], decision["month"], decision["month_label"],
-                                  decision["month_from_email_date"]))
+                self.assertEqual(("REVIEW", ["MONTH_NOT_CLEAR"], True),
+                                 (decision["route"], decision["review_reasons"], decision["month_from_email_date"]))
         full_name = decision_for(direct(month="December 2026"))
         self.assertEqual(("2026-12", "Dec 2026", False),
                          (full_name["month"], full_name["month_label"], full_name["month_from_email_date"]))
 
-    def test_two_different_months_use_the_email_date_and_say_so(self) -> None:
+    def test_two_different_months_go_to_review(self) -> None:
         msg = direct(month="Oct 2026")
         msg["payload"]["parts"][0]["body"]["data"] = b64url(notice_text("Oct 2026") + notice_text("Sep 2026"))
         decision = decision_for(msg)
-        self.assertEqual(("FILE", "2026-11", "Nov 2026", True),
-                         (decision["route"], decision["month"], decision["month_label"],
-                          decision["month_from_email_date"]))
+        self.assertEqual(("REVIEW", ["MONTH_NOT_CLEAR"], True),
+                         (decision["route"], decision["review_reasons"], decision["month_from_email_date"]))
         same = direct(month="Oct 2026")
         same["payload"]["parts"][0]["body"]["data"] = b64url(notice_text("Oct 2026") + notice_text("Oct 2026"))
         decision = decision_for(same)
@@ -660,7 +680,7 @@ class ClassifyTests(unittest.TestCase):
         self.assertNotIn("/", decision["attachment_name"])
 
     def test_placeholders_stop_the_run(self) -> None:
-        for key in ("tc_sender", "notice_folder_id", "review_folder_id"):
+        for key in ("tc_sender", "bills_parent_folder_id", "year_folder_path", "review_folder_id"):
             with self.subTest(key):
                 result = classify(direct(), dict(SETTINGS, **{key: PLACEHOLDERS[key]}))
                 self.assertFalse(result["ok"])
@@ -677,7 +697,7 @@ class ClassifyTests(unittest.TestCase):
 
     def test_bad_settings_stop_the_run(self) -> None:
         bad = {
-            "review folder equals notice folder": dict(SETTINGS, review_folder_id=SETTINGS["notice_folder_id"]),
+            "review folder equals parent folder": dict(SETTINGS, review_folder_id=SETTINGS["bills_parent_folder_id"]),
             "sender not one address": dict(SETTINGS, tc_sender="a@example.com, b@example.com"),
             "forwarder list entry not an address": dict(SETTINGS, forwarder_addresses="frontdesk"),
             "label missing": {k: v for k, v in SETTINGS.items() if k != "gmail_label"},
@@ -685,6 +705,7 @@ class ClassifyTests(unittest.TestCase):
             "label ends in a slash": dict(SETTINGS, review_label="Automation/"),
             "label not a name": dict(SETTINGS, gmail_label="Label_123<script>"),
             "labels the same in another case": dict(SETTINGS, review_label="automation/town council"),
+            "waiting label same as the source label": dict(SETTINGS, waiting_label="automation/town council"),
             "trial_copy not a boolean": dict(SETTINGS, trial_copy="true"),
             "trial_copy missing": {k: v for k, v in SETTINGS.items() if k != "trial_copy"},
         }
@@ -791,7 +812,7 @@ class StoreTests(unittest.TestCase):
         sha = hashlib.sha256(PDF_BYTES).hexdigest()
         self.assertEqual("FILE", out["json"]["route"])
         self.assertEqual("Nov 2026 - Town Council - S&CC Tax Invoice - TPTS0000000000X.pdf", upload["name"])
-        self.assertEqual(("FOLDER_NOTICES", "application/pdf", len(PDF_BYTES), sha),
+        self.assertEqual(("FOLDER_YEAR_2026", "application/pdf", len(PDF_BYTES), sha),
                          (upload["folder_id"], upload["mime_type"], upload["size"], upload["sha256"]))
         self.assertEqual({"tcNoticeKey": "2026-11-" + sha[:16], "tcStatus": "FILED", "tcGmailId": GMAIL_ID,
                           "tcSha256": sha, "tcMonth": "2026-11"}, upload["properties"])
@@ -801,10 +822,23 @@ class StoreTests(unittest.TestCase):
     def test_internal_forward_makes_the_same_upload(self) -> None:
         self.assertEqual(pipeline(direct())["json"]["upload"], pipeline(forward())["json"]["upload"])
 
-    def test_month_from_email_date_is_marked_in_the_name(self) -> None:
+    def test_a_notice_without_a_clear_month_gets_a_note_that_guesses_no_month(self) -> None:
         out = pipeline(direct(month="soon"))
-        self.assertEqual("Nov 2026 - Town Council - S&CC Tax Invoice - TPTS0000000000X (month from email date).pdf",
-                         out["json"]["upload"]["name"])
+        self.assertEqual(("REVIEW", "FOLDER_REVIEW", "text/plain"),
+                         (out["json"]["route"], out["json"]["upload"]["folder_id"], out["json"]["upload"]["mime_type"]))
+        note = base64.b64decode(out["binary"]["file"]["data"]).decode("utf-8")
+        self.assertIn("does not say clearly which month", note)
+        self.assertIn('as "<month on the notice> - Town Council', note)
+        self.assertNotIn("Nov 2026", note)
+
+    def test_a_year_folder_that_is_the_review_folder_stops_the_run(self) -> None:
+        ready = checked(decision_for(direct()))
+        decided = decide(ready, drive_search([]))["output"][0]["json"]
+        clash = {"json": dict(YEAR_FOLDER["json"], folder_id=SETTINGS["review_folder_id"])}
+        result = run_one(PREPARE, [{"json": decided}], {"Intake Settings": {"json": SETTINGS}, READY: ready,
+                                                        DECIDE: {"json": decided}, "Pick Year Folder": clash})
+        self.assertFalse(result["ok"])
+        self.assertIn("TC_SETTINGS:", result["error"])
 
     def test_review_note_explains_without_copying_the_email(self) -> None:
         out = pipeline(direct(attachments=(attachment_part(), attachment_part(name="TPTS0000000000Y.pdf"))))
@@ -869,7 +903,7 @@ class StoreTests(unittest.TestCase):
     def test_every_review_reason_has_plain_text(self) -> None:
         code = next(n for n in json.loads(WORKFLOW.read_text(encoding="utf-8"))["nodes"] if n["name"] == PREPARE)
         reasons = ("SEVERAL_ATTACHMENTS", "NOT_A_PDF_ATTACHMENT", "PDF_SIZE_OUT_OF_RANGE", "PDF_CONTENT_NOT_VALID",
-                   "SENDER_NOT_VERIFIED", "FORWARDER_NOT_LISTED", "FORWARDER_NOT_VERIFIED")
+                   "SENDER_NOT_VERIFIED", "FORWARDER_NOT_LISTED", "FORWARDER_NOT_VERIFIED", "MONTH_NOT_CLEAR")
         for reason in reasons:
             self.assertIn(reason + ":", code["parameters"]["jsCode"], reason)
 
@@ -986,6 +1020,8 @@ class FailureAlertTests(unittest.TestCase):
         "TC_DRIVE_UPLOAD_FAILED": "drive_upload_failed",
         "TC_DRIVE_READBACK_MISMATCH": "drive_readback_mismatch",
         "TC_MONTHLY_CHECK_FAILED": "monthly_check_failed",
+        "TC_WAITING_NOT_NOTED": "waiting_not_noted",
+        "TC_WAITING_LOOK_FAILED": "waiting_look_failed",
         "TC_INTERNAL": "internal_fault",
     }
 
@@ -1040,7 +1076,8 @@ class FailureAlertTests(unittest.TestCase):
 class DocsAndCiTests(unittest.TestCase):
     def test_runbook_and_readmes_describe_it(self) -> None:
         runbook = RUNBOOK.read_text(encoding="utf-8")
-        for phrase in ("TC-NOTICE", "REPLACE_WITH_TC_FOLDER_ID", "REPLACE_WITH_TC_REVIEW_FOLDER_ID",
+        for phrase in ("TC-NOTICE", "REPLACE_WITH_BILLS_PARENT_FOLDER_ID", "REPLACE_WITH_YEAR_FOLDER_PATH",
+                       "REPLACE_WITH_TC_REVIEW_FOLDER_ID",
                        "REPLACE_WITH_TC_SENDER", "REPLACE_WITH_FORWARDER_ADDRESSES",
                        "REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID", "password", "Needs review"):
             self.assertIn(phrase, runbook)
@@ -1085,6 +1122,7 @@ class DocsAndCiTests(unittest.TestCase):
         for path in ("n8n-workflows/town_council_notice_intake.workflow.json",
                      "n8n-workflows/ops_alert_email.workflow.json",
                      "tests/test_town_council_notice_intake_workflow.py", "docs/town_council_notice_intake.md",
+                     "tests/test_intake_year_folders.py",
                      "n8n-workflows/accounts_notice_email.workflow.json", "tests/test_intake_after_filing_chain.py",
                      "n8n-workflows/xb_daily_health.workflow.json",
                      "n8n-workflows/scripts/validate-n8n-workflows.cjs", "n8n-workflow-policy.json",
@@ -1092,7 +1130,7 @@ class DocsAndCiTests(unittest.TestCase):
             self.assertEqual(1, listed.count(path), path)
         self.assertIn("run: node n8n-workflows/scripts/validate-n8n-workflows.cjs", text)
         self.assertIn("run: python -m unittest tests.test_town_council_notice_intake_workflow "
-                      "tests.test_intake_after_filing_chain -v", text)
+                      "tests.test_intake_after_filing_chain tests.test_intake_year_folders -v", text)
 
 
 if __name__ == "__main__":

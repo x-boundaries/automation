@@ -6,11 +6,11 @@ This repository copy is inactive and holds no login or private value. n8n has an
 
 ## What it does
 
-Once a month the Town Council emails a Service and Conservancy Charges (S&CC) tax invoice as an attached PDF. The PDF is password-protected by the Town Council; the password rule comes in a second email a minute later. The workflow files the attached PDF, exactly as received, in a Google Drive folder. Anything it cannot prove gets a short note in a review folder for a person.
+Once a month the Town Council emails a Service and Conservancy Charges (S&CC) tax invoice as an attached PDF. The PDF is password-protected by the Town Council; the password rule comes in a second email a minute later. The workflow files the attached PDF, exactly as received, in the Google Drive folder of the notice's own year. Anything it cannot prove gets a short note in a review folder for a person.
 
-- **When it runs:** the Gmail Trigger checks the intake mailbox every minute for the subject `Monthly E Notice from Tanjong Pagar Town Council` with an attached file. It only sees mail that arrives after activation; older notices are not back-filled. Mail in Spam or Trash is not seen.
+- **When it runs:** the Gmail Trigger checks the intake mailbox every minute for the subject `Monthly E Notice from Tanjong Pagar Town Council` with an attached file. It only sees mail that arrives after activation; older notices are not back-filled. Mail in Spam or Trash is not seen. Every morning at 08:30 SGT it also takes up notices that wait for their year folder (see [Year folders](#year-folders)).
 - **What it reads:** the whole email (headers to prove the sender, the text only to read the month) and the one attached PDF.
-- **What it changes:** it creates one file per notice in Google Drive. After filing it gives the email Gmail labels and archives it only when the PDF itself was filed (see "After filing"). It never marks email read, deletes or trashes it, or removes another label, and never edits or deletes Drive files. It sends no email except the owner's trial copy (while `trial_copy` is true) and an error alert, both to the operations inbox.
+- **What it changes:** it creates one file per notice in Google Drive. After filing it gives the email Gmail labels and archives it only when the PDF itself was filed (see "After filing"). It never marks email read, deletes or trashes it, or removes another label except its own waiting label, and never edits or deletes Drive files. It sends no email except the owner's trial copy (while `trial_copy` is true), a waiting alert and an error alert, all to the operations inbox.
 - **Password:** none. The PDF stays password-protected; no password, reference number or rule is stored or used. Accounts staff open it with the rule from the Town Council's second email.
 - **Monthly check:** on the 18th of each month at 09:00 SGT a separate Schedule Trigger looks in Drive for any notice or review note this workflow stored since the 1st (Singapore time). If there is none it sends one `TC-NOTICE` alert (see "Missing notice" below). It reads no email and stores nothing.
 - **No AI:** every decision is fixed code in the workflow.
@@ -19,8 +19,10 @@ Once a month the Town Council emails a Service and Conservancy Charges (S&CC) ta
 
 | Email | Result |
 | --- | --- |
-| From the Town Council address in settings, Gmail shows `dmarc=pass` for its domain, one attached PDF of 1 KB to 5 MB | Filed in the notice folder as `Nov 2026 - Town Council - S&CC Tax Invoice - <original file name>.pdf` |
+| From the Town Council address in settings, Gmail shows `dmarc=pass` for its domain, one attached PDF of 1 KB to 5 MB | Filed in the folder of the notice's year as `Nov 2026 - Town Council - S&CC Tax Invoice - <original file name>.pdf` |
 | Forwarded (or sent) by an address on the forwarder list, Gmail shows `dmarc=pass` for that address's own domain, one attached PDF | Filed the same way |
+| Either of the above, but the folder of the notice's year is not ready | Nothing stored; the email gets the label `Automation/Town Council/Waiting for year folder` and is tried again every morning |
+| Either of the above, but the email does not say one clear month | Review note |
 | Says it is from the Town Council but Gmail cannot prove it | Review note (it may be fake) |
 | From an address that is neither the Town Council address nor on the forwarder list, or a listed forwarder that Gmail cannot prove | Review note |
 | Two or more attached files, a file that is not a PDF (name or type), under 1 KB or over 5 MB, or bytes that do not start with `%PDF-` | Review note |
@@ -29,7 +31,7 @@ Once a month the Town Council emails a Service and Conservancy Charges (S&CC) ta
 
 An inline signature image (an `image/*` part with a `Content-ID` or an inline disposition, as Outlook adds to forwards) does not count as an attached file.
 
-The month comes from "Tax Invoice for the month of Nov 2026" in the email (the quoted text of a forward counts). If it is missing or appears with two different months, the month of the email date (Singapore time) is used and the name ends `... (month from email date).pdf`.
+The month comes from "Tax Invoice for the month of Nov 2026" in the email (the quoted text of a forward counts). It also gives the year folder. If it is missing or appears with two different months, the notice goes to review and a person reads the month from the PDF. The day the email arrived never decides, because a December notice can arrive in January.
 
 A review note is named `Needs review - <YYYY-MM-DD> - Town Council notice.txt` (the date the email arrived). It says why the email was not filed, its Gmail message id and how to find it in Gmail (`rfc822msgid:...`). It never copies the email text, the attachment or its name. The `Message-ID` header is written by the sender, so it is copied only when it has the strict shape `<left@right>` (printable characters, no spaces, at most 250 long); otherwise the note says `rfc822msgid:unknown`.
 
@@ -40,7 +42,7 @@ Each filed PDF gets the Drive description "Password-protected by the Town Counci
 Only Gmail's own top `Authentication-Results` header (from `mx.google.com`) counts; anything lower down could have been written by the sender. It must show exactly one DMARC result, and it must be a pass for the sender's own domain (a failing result is never outvoted).
 
 - **Direct or auto-forwarded mail:** the single `From` address is the `tc_sender` in settings and DMARC passes for its domain. An automatic forward that keeps the Town Council's DKIM signature passes; one that breaks it lands in review.
-- **A manual forward by staff:** the single `From` address is on `forwarder_addresses` and DMARC passes for that address's domain. A manual forward cannot prove the Town Council sent the PDF. That is accepted here because nothing is paid or keyed from it: the file only lands in one fixed folder under a fixed name.
+- **A manual forward by staff:** the single `From` address is on `forwarder_addresses` and DMARC passes for that address's domain. A manual forward cannot prove the Town Council sent the PDF. That is accepted here because nothing is paid or keyed from it: the file only lands in the folder of its year under a fixed name.
 
 ### Duplicates
 
@@ -78,6 +80,62 @@ Once a notice or a review note is stored and read back, the email in the intake 
 
 The alert lists the affected Gmail message ids by their last 3 characters only (at most 10, then "and N more"). What to do: nothing needs filing again. Label those emails by hand in the intake mailbox (archive only the ones filed without review), then check the intake mailbox Gmail credential (it needs the `gmail.modify` and `gmail.labels` scopes, which n8n's Gmail OAuth2 credential asks for at sign-in) and `XB Accounts Notice Email` (does it accept `INTAKE_TRIAL`?).
 
+## Year folders
+
+Each bill goes into the folder of its **own** year. The year comes from "Tax Invoice for the month of ..." in the email, never from the day the email arrives: a December bill that comes in January goes into December's year.
+
+### Settings and access
+
+| Setting (Intake Settings) | What to put |
+| --- | --- |
+| `bills_parent_folder_id` | The Drive id of the one folder that holds the folder of every year. |
+| `year_folder_path` | The way from that parent folder down to the folder of one year, with `{YYYY}` where the year goes. One name (`{YYYY}`), or up to four separated by `/`, for example `{YYYY}/Bills`. Letters, digits, spaces and `. _ ( ) & + , -` only. |
+
+- The names must match the folders in Drive exactly, capital letters included.
+- The Google account behind the n8n Drive credential needs **Editor** access to the parent folder itself, not only to one year inside it. Then a new year's folder is covered by itself.
+- The parent folder must be in a My Drive (a folder shared from another person's My Drive is fine), not in a shared drive.
+- The real folder names are private, so they are set in n8n only. This repository holds placeholders.
+
+### When the folder is not ready
+
+The workflow looks for the folder just before it stores the bill. If a folder on the way is missing, is there twice, cannot take new files, or the parent folder cannot be opened:
+
+1. nothing is stored;
+2. the email gets the label `Automation/Town Council/Waiting for year folder` and nothing else. It stays in the inbox, and no trial copy is sent;
+3. one `WARN` alert says what to do. Its key is `year_folder_<year>_<cause>`, so several bills waiting for one folder give one email.
+
+| Cause | What a person does |
+| --- | --- |
+| `folder_missing` | Create the folder named in the alert, inside the parent folder. |
+| `folder_twice` | Keep one folder and rename the other. |
+| `folder_read_only` | Give the workflow's Google account Editor access to the folder. |
+| `parent_not_open` | Share the parent folder with that account as Editor, or correct `bills_parent_folder_id`. |
+
+Every morning at 08:30 SGT the workflow takes the emails with that label (at most 100) through the same steps again. A filed bill gets its normal labels, is archived and loses the waiting label. While the folder is still not ready, one alert comes each morning. The monthly check on the 18th may also alert while a notice waits, because nothing is in Drive yet.
+
+- **Hand an email in again:** put the label `Automation/Town Council/Waiting for year folder` on it in Gmail. The next morning the workflow handles it like a new one; a bill already in Drive is not stored twice.
+- **A Google fault is not a missing folder.** If Drive does not answer or gives an incomplete list, the run stops with the failure alert, as for any other Drive step. The alert codes are `drive_search_failed`, `waiting_not_noted` and `waiting_look_failed`.
+- **Already filed** still works across years and folders: the duplicate check looks for the bill's own mark in the whole Drive, not in one folder. A bill filed before this change counts too.
+
+### Every January
+
+A person creates the new year's folder (and any folder inside it that `year_folder_path` names) in the parent folder. Nothing in n8n changes. If it is forgotten, the first bill of the new year waits and an alert says so.
+
+### Live update to this version
+
+Its own live step, with the owner's OK, while the workflow is switched off. Folder ids and names go in the private report only.
+
+1. **Look first:** in Drive, note the parent folder, the exact name of each level down to this year's folder, and that the n8n Drive account has Editor access to the parent. If it does not, the folder's owner shares it first.
+2. **Back up** the live `Town Council Notices - Email To Drive` (n8n's local API) and note its sha256.
+3. **Drift check:** compare the backup with the export it was last updated from. Only the settings, credentials, sub-workflow ids and error workflow may differ. Anything else: stop and report.
+4. **Update** from the merged export, still inactive. Carry over every setting that still exists, the credentials and the sub-workflow ids. New: `bills_parent_folder_id`, `year_folder_path` and the waiting label name (its default is fine). The old single folder setting is gone. Bind the new steps:
+   - Gmail credential: `Make Waiting Label`, `Read Labels For Waiting Bill`, `Put On Waiting Label`, `List Labels For Daily Look`, `List Waiting Emails`, `Take Off Waiting Label`.
+   - Drive credential: `Open Parent Folder`, `Look For Year Folder`.
+   - The `XB Ops Alert Email` id: `Send Waiting Alert`.
+5. **Read back:** the difference from the export is those settings, credentials and ids only, and the workflow is still inactive.
+6. **Trial** with [test copies](simba_invoice_intake.md#trial-with-test-copies): a test parent folder without a year folder first (the email waits, one alert), then with it (the bill is filed).
+7. **Put back:** restore the backup from step 2 and read it back. Files already stored stay where they are. Take the waiting label off any email that still has it, and file that bill by hand.
+
 ## Failures
 
 A Gmail or Drive step that fails after its retries, a setting still left as `REPLACE_WITH_...`, an incomplete duplicate check, an upload that is not confirmed or a read-back mismatch stops the run. The workflow then:
@@ -87,19 +145,21 @@ A Gmail or Drive step that fails after its retries, a setting still left as `REP
 
 | Code | Meaning |
 | --- | --- |
-| `settings` | Intake Settings is not filled in correctly: a `REPLACE_WITH_...` value is left, `review_folder_id` equals `notice_folder_id`, or an address is not valid. |
+| `settings` | Intake Settings is not filled in correctly: a `REPLACE_WITH_...` value is left, `review_folder_id` equals the parent folder or the folder of a year, `year_folder_path` has no `{YYYY}`, or an address is not valid. |
 | `gmail_read_failed` | Gmail did not return the email. |
 | `attachment_read_failed` | Gmail did not return the attached PDF. |
-| `drive_search_failed` | The Drive duplicate check failed or was incomplete. Nothing was filed for that email. |
+| `drive_search_failed` | A Drive search (the duplicate check, or the look for the year folder) failed or was incomplete. Nothing was filed for that email. |
 | `drive_upload_failed` | Drive did not open or confirm the upload, or the file could not be read back. |
 | `drive_readback_mismatch` | The stored file does not match what was sent. |
-| `internal_fault` | The PDF and its fingerprint did not arrive together (`Keep PDF With Fingerprint`, or the check after it). A fault in the workflow, not in the email: report it. Nothing was filed for that email. |
+| `internal_fault` | The PDF and its fingerprint did not arrive together (`Keep PDF With Fingerprint`, or the check after it), or a notice reached the folder step without a month. A fault in the workflow, not in the email: report it. Nothing was filed for that email. |
+| `waiting_not_noted` | A notice has no year folder ready, and it could not be labelled as waiting or its alert was not sent. Nothing was filed: check the folder, then run the email again. |
+| `waiting_look_failed` | The 08:30 look for waiting notices could not read the mailbox. The next morning looks again. |
 | `step_failed` | Any other step stopped on an unexpected error. |
 | `monthly_check_failed` | The monthly check on the 18th could not search Drive (`TC_MONTHLY_CHECK_FAILED`). |
 
 The monthly check has one more alert, with the key `no_notice_this_month` (code `TC_NO_NOTICE_THIS_MONTH`): by the 18th, no notice was filed and no review note was written this month. Its lines name the likely causes and point to "Missing notice" below.
 
-The alert goes to the operations inbox only. Review notes are business outcomes, not errors, so they send no email.
+The alert goes to the operations inbox only. Review notes are business outcomes, not errors, so they send no email. A notice that waits for its year folder sends a `WARN` alert (see [Year folders](#year-folders)).
 
 Some failures never reach a run's own alert:
 
@@ -114,7 +174,7 @@ The Gmail Trigger does not offer an email again after a failed run, and a failur
 2. Fix the cause (for example reconnect the Google credential, or fill in Intake Settings).
 3. In the failed execution, click its first node (`Watch Mailbox For Town Council Notices`) and copy the email's `id`. Open the workflow, put it in `Email To Run Again`, and click `Execute workflow` on `Run Again For One Email`. It runs the same steps for that one email, and a notice already in Drive is not stored twice. If the read-back had failed, first look in the folder for a half-stored copy and remove it. Repeat for any other email of the same minute.
 4. Put the placeholder back (`REPLACE_WITH_GMAIL_MESSAGE_ID`) and save.
-5. Only if running it again is not possible, file the notice by hand: save its PDF in the notice folder as `<Mon YYYY> - Town Council - S&CC Tax Invoice - <original file name>.pdf`.
+5. Only if running it again is not possible, file the notice by hand: save its PDF in the folder of the notice's year as `<Mon YYYY> - Town Council - S&CC Tax Invoice - <original file name>.pdf`.
 6. Delete the failed execution once the email is handled: it holds that email's content.
 
 Do not use n8n's "Retry" on the failed execution: every error goes through the alert, so a retry only repeats `End Run As Failed`.
@@ -135,17 +195,19 @@ The `no_notice_this_month` alert comes from the monthly check on the 18th.
 | --- | --- | --- |
 | `tc_sender` | Intake Settings | The Town Council's sending address, one address. Placeholder `REPLACE_WITH_TC_SENDER`. |
 | `forwarder_addresses` | Intake Settings | Internal addresses allowed to forward a notice, separated by `;`, commas or new lines. Placeholder `REPLACE_WITH_FORWARDER_ADDRESSES`; left as the placeholder, every forward goes to review. |
-| `notice_folder_id` | Intake Settings | Drive folder for filed notices. Placeholder `REPLACE_WITH_TC_FOLDER_ID`. |
-| `review_folder_id` | Intake Settings | A different Drive folder for review notes. Placeholder `REPLACE_WITH_TC_REVIEW_FOLDER_ID`. |
+| `bills_parent_folder_id` | Intake Settings | Drive folder that holds the folder of every year (see [Year folders](#year-folders)). Placeholder `REPLACE_WITH_BILLS_PARENT_FOLDER_ID`. |
+| `year_folder_path` | Intake Settings | The way from it to the folder of one year, for example `{YYYY}/Bills`. Placeholder `REPLACE_WITH_YEAR_FOLDER_PATH`. |
+| `review_folder_id` | Intake Settings | One fixed Drive folder for review notes: not the parent folder and not the folder of a year. Placeholder `REPLACE_WITH_TC_REVIEW_FOLDER_ID`. |
 | `gmail_label` | Intake Settings | Gmail label name for every Town Council email this workflow stored something for. Committed value `Automation/Town Council` (not private). |
 | `review_label` | Intake Settings | Gmail label name added to an email that got a review note. Committed value `Automation/Needs review`; must differ from `gmail_label`. |
+| `waiting_label` | Intake Settings | Gmail label name for a notice that waits for its year folder. Committed value `Automation/Town Council/Waiting for year folder`; must differ from the other two. |
 | `trial_copy` | Intake Settings | `true` (committed) sends the owner one `INTAKE_TRIAL` copy per email acted on; `false` stops the copies. |
-| Workflow | Send Failure Alert | The n8n id of `XB Ops Alert Email`. Placeholder `REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID`. |
+| Workflow | Send Failure Alert and Send Waiting Alert | The n8n id of `XB Ops Alert Email`. Placeholder `REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID`. |
 | Workflow | Send Trial Copy | The n8n id of `XB Accounts Notice Email`. Placeholder `REPLACE_WITH_ACCOUNTS_NOTICE_EMAIL_WORKFLOW_ID`. |
 
-The run refuses to start (alert code `settings`) while `tc_sender`, `notice_folder_id` or `review_folder_id` is a placeholder, or when the two folders are the same, a label name is not a plain Gmail label name (letters, digits, spaces, `&._()-` and `/` between parts), the two labels are the same, or `trial_copy` is not true or false. Every Drive call uses `supportsAllDrives=false`, so both folders must be in **My Drive** (a folder shared from another person's My Drive is fine), and the Google account behind the n8n Drive credential must be able to add files to them. Default folders: a `Town Council` subfolder of the utilities folder where the EnergyGrid bills are filed, and a `Needs review` subfolder inside it.
+The run refuses to start (alert code `settings`) while `tc_sender`, `bills_parent_folder_id`, `year_folder_path` or `review_folder_id` is a placeholder, or when the two folders are the same, `year_folder_path` is not a plain path with `{YYYY}` in it, a label name is not a plain Gmail label name (letters, digits, spaces, `&._()-` and `/` between parts), two labels are the same, or `trial_copy` is not true or false. Every Drive call uses `supportsAllDrives=false`, so both folders must be in **My Drive** (a folder shared from another person's My Drive is fine), and the Google account behind the n8n Drive credential must be able to add files to them. Default folders: a `Town Council` subfolder of each year's bills folder (the last name in `year_folder_path`), and one `Needs review` folder that stays the same every year.
 
-Credentials, bound in n8n only: Gmail OAuth2 (the intake mailbox) on `Watch Mailbox For Town Council Notices`, `Fetch Full Email`, `Fetch Notice Attachment`, `List Mailbox Labels`, `Create Gmail Label` and `Label And Archive Email`; Google Drive OAuth2 on `Look For Existing Copy In Drive`, `Start Drive Upload`, `Upload File Bytes`, `Read Back Stored File` and `Look For This Month's Notice In Drive` (the monthly check).
+Credentials, bound in n8n only: Gmail OAuth2 (the intake mailbox) on `Watch Mailbox For Town Council Notices`, `Fetch Full Email`, `Fetch Notice Attachment`, `List Mailbox Labels`, `Create Gmail Label`, `Label And Archive Email` and the six waiting-label steps listed in [Year folders](#live-update-to-this-version); Google Drive OAuth2 on `Look For Existing Copy In Drive`, `Open Parent Folder`, `Look For Year Folder`, `Start Drive Upload`, `Upload File Bytes`, `Read Back Stored File` and `Look For This Month's Notice In Drive` (the monthly check).
 
 ## Live steps
 
@@ -153,7 +215,7 @@ Each step is its own owner OK, in this order. The words in quotes are what the o
 
 1. **A-H0 (a person, no agent):** someone with access to the info@ mailbox sets an automatic forward of mail from the Town Council sender to the intake mailbox, keeping a copy in info@. The owner says "TC forward set".
 2. **A-L1 "OK import Town Council intake inactive":** import this export into n8n, inactive, MCP access off.
-3. **A-L2 "OK bind Town Council intake":** create the `Town Council` and `Needs review` folders if missing, bind the Gmail and Drive credentials (the Drive credential on five nodes, including the monthly check's `Look For This Month's Notice In Drive`), fill Intake Settings and the Send Failure Alert workflow id in the import copy only, and check that the Drive credential can add files to both folders. Still inactive.
+3. **A-L2 "OK bind Town Council intake":** create this year's folder and the `Needs review` folder if missing, bind the Gmail and Drive credentials (the Drive credential on seven nodes, including the monthly check's `Look For This Month's Notice In Drive`), fill Intake Settings and the `XB Ops Alert Email` id (Send Failure Alert, Send Waiting Alert) in the import copy only, and check that the Drive credential can add files to both folders and open the parent folder. Still inactive.
 4. **A-L3 "OK re-import XB Ops Alert Email with TC-NOTICE":** back up the live `XB Ops Alert Email`, re-import it from this repository so it accepts `TC-NOTICE`, keep its bindings and published state.
 5. **A-L4 "OK activate Town Council intake":** activate. The first real run is the next notice (around the 10th of the month). Pass: one file with the right name, folder, description and properties, and no alert.
 6. **A-L5 "OK bind Town Council intake in daily health":** after A-L4, back up the live `XB Daily Health`, update it from the merged export (keeping every private value) if it does not yet have the `Town Council notices` entry, and set `REPLACE_WITH_TC_NOTICE_WORKFLOW_ID` to this workflow's id. Publish and read back. From the next morning an inactive or missing intake is a FAIL and its failed runs are a WARN.
@@ -165,7 +227,7 @@ The intake mailbox is the operations inbox today; the accounts inbox may take ov
 - **S0:** the intake mailbox's Gmail credential exists (name and type), and the live `XB Accounts Notice Email` accepts `INTAKE_TRIAL` and `XB Ops Alert Email` accepts `TC-NOTICE`. Both did on 24 Dec 2026, so S0b and A-L3 are done; repeat them only if this check fails.
 - **S0b (done; only if S0 fails):** back up the live `XB Accounts Notice Email` and update it from the merged export so it accepts `INTAKE_TRIAL`, keeping every private value, `test_mode`, `live_kinds` and its published state. Read back: the diff is the kind list, its checks and the two notes only (see [accounts_notice_email.md](accounts_notice_email.md), "Live steps" step 6). Rollback: restore the backup.
 - **Trial:** the [trial with test copies](simba_invoice_intake.md#trial-with-test-copies), undone before the switch-on.
-- **S2 / S5:** update the inactive import from the merged export (51 nodes), keeping its settings and credentials. Intake Settings `trial_copy` = true, `gmail_label` = `Automation/Town Council`, `review_label` = `Automation/Needs review`; the intake mailbox's Gmail credential on every Gmail node, the label nodes included (`List Mailbox Labels`, `Create Gmail Label`, `Label And Archive Email`); `Send Trial Copy` gets the id of `XB Accounts Notice Email`.
+- **S2 / S5:** update the inactive import from the merged export (71 nodes), keeping its settings and credentials (what is new: [Year folders](#live-update-to-this-version)). Intake Settings `trial_copy` = true, `gmail_label` = `Automation/Town Council`, `review_label` = `Automation/Needs review`; the intake mailbox's Gmail credential on every Gmail node, the label nodes included (`List Mailbox Labels`, `Create Gmail Label`, `Label And Archive Email`); `Send Trial Copy` gets the id of `XB Accounts Notice Email`.
 - **S8:** the daily health entries for this workflow and for the consignment check get their ids. Set the id in place in the live copy's existing `WATCH` list (no re-import). A re-import of `XB Daily Health` from main needs the daily health step HS1 (watching the nightly AC2 sales extract) first; it looks done (24 Dec 2026), so confirm it before relying on that.
 - **Pass:** one `INTAKE_TRIAL` email in the operations inbox per email acted on; the email is labelled in the intake mailbox, and archived when filed.
 
@@ -179,6 +241,7 @@ These cannot be proven offline:
 - The intake mailbox's Gmail credential may list, create and apply labels: the first filed notice is labelled `Automation/Town Council` and archived, with no `run_failed:gmail_label_failed` alert.
 - The first monthly check on the 18th after activation finds that month's notice (or its review note) and ends quietly, with no alert. If activation comes after the 10th, the first check may alert `no_notice_this_month` simply because that month's notice arrived before activation: then confirm it was filed by hand.
 - Checked in a separate n8n 3.6.4 with made-up mail (24 Dec 2026): `$('Node').first()` gives the current email's data, and `Keep PDF With Fingerprint` puts the PDF back after the Crypto step, which leaves the file behind. A made-up notice was filed, labelled and archived; the same notice again, and `Run Again For One Email`, stored nothing new.
+- Checked in a separate n8n 3.6.4 with made-up mail and no network (24 Dec 2026): a notice whose folder was missing waited, with one alert. Nothing was stored while the folder was missing. Once it existed, the next look filed the bill in its own year and took the waiting label off; the same mail again stored nothing new. Still to see with real Drive: the parent folder opens for the n8n account, and Drive lists the folders below it.
 
 ## Not covered
 
