@@ -897,6 +897,30 @@ class MonthOfTheInvoiceTests(unittest.TestCase):
         sale = self.sale(self.DEC, units=4)  # 20.00 a unit wanted, 1.85 given
         self.assertAlmostEqual(self.off(sale), 80 - added(self.book.follow(), sale), 4)
 
+    def test_two_days_of_one_month_count_what_is_missing_once(self):
+        first, second = self.sale(datetime(2026, 12, 5), units=5), self.sale(datetime(2026, 12, 20), units=5)
+        self.assertGreater(self.off(first, second), 170)
+        self.assertLessEqual(self.off(first, second), 200)
+
+    def test_an_order_and_its_invoice_on_other_days_of_the_sales_month_count_once_too(self):
+        line = self.order(datetime(2026, 12, 3))
+        invoice = self.book.invoice(line, "X", 9, day=datetime(2026, 12, 31))
+        off = self.off(invoice, self.sale(datetime(2026, 12, 9)))
+        self.assertGreater(off, 170)
+        self.assertLessEqual(off, 200)
+
+    def test_the_same_month_a_year_later_counts_again(self):
+        self.sale(datetime(2026, 12, 5), units=5)
+        self.assertGreater(self.off(self.sale(datetime(2027, 12, 5), units=5)), 170)
+
+    def test_a_till_sale_and_a_return_count_too(self):
+        """A till sale counts 18.15 a unit, as an invoice does."""
+        till = self.at(self.book.sale("X", 5, kind="OS"), "44.40", self.DEC)
+        self.assertAlmostEqual(self.book.follow().sales[oc.sale_key("OS", till, "X", "HQ")].could_be_off, 5 * D("18.15"), 4)
+        self.setUp()
+        back = self.at(self.book.back("X", 1), "44.40", self.DEC)
+        self.assertGreater(self.book.follow().sales[oc.sale_key("CN", back, "X", "HQ")].could_be_off, 15)
+
     def test_what_is_cut_off_at_nil_counts_once_too(self):
         self.book = book = Book()
         book.overseas("X", 10, "50")

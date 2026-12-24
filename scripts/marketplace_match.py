@@ -631,8 +631,11 @@ class Matcher:
 
     @staticmethod
     def _refund_given_back(order):
-        """Not the compensation for a lost parcel: there the goods are gone, and the credit note is right."""
-        return Matcher._more_given_back(order) > 0 or bool(order.named(ms.SHOPEE_REFUND_PAID_BACK))
+        """Whether Shopee gave any refund back, also when it kept another one under the same name.
+
+        Not the compensation for a lost parcel: there the goods are gone, and the credit note is right.
+        """
+        return any(l.cents > 0 for l in order.named(ms.SHOPEE_LATER_REFUND)) or bool(order.named(ms.SHOPEE_REFUND_PAID_BACK))
 
     def _partly_credited(self, booked, missing):
         """The refund less every amount the credited items and discounts can add up to, earlier refund first. The total tells which."""

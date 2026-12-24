@@ -1793,6 +1793,58 @@ class MisplacedCreditNoteTest(Case):
                     self.assertEqual(self.listed(self.REAL)["Decision"], "Exact match")
                     self.assertNotIn("may belong to another order", self.order(self.OTHER)["Note"])
 
+    TWO_ITEMS = (("SKU-B", 1, 10900), ("SKU-C", 1, 5450))
+    PAID_TO_US = {"kind": COMPENSATION, "reason": "(MP) Refund (Return & Refund) for order {}"}
+
+    def credited_in_part(self, bought, credited=(("SKU-B", 1, 10900),), refund=0, later=(), paid_out=True):
+        """Another order needs SKU-B credited. This one has a credit note for all that was refunded. Returns its number."""
+        number = self.OTHER if paid_out else "260901FAKE0009"  # without a statement the day is in the number
+        ShopeeTest.full_refund(self)
+        next(r for r in self.sales if r[2] == "IV-1")[9] = "SKU-B"
+        if paid_out:
+            self.shopee_order(number, price=sum(cents for *_, cents in bought), refund=-refund, commission=-500)
+        self.invoice("Shopee", number, "IV-9", "2026-09-01", bought, [("ZF010", -500)])
+        self.invoice("Shopee", number, "CN-9", "2026-09-15", credited, doc_type="CN")
+        for cents in later:
+            self.adjust(number, -cents)
+        self.run_match()
+        self.assertEqual(self.listed(self.REAL)["Decision"], "Exact match")
+        return number
+
+    def test_one_of_two_refunds_given_back_holds(self):
+        """Shopee took 109.00 back twice and gave one of them back under the same name, so the sum is still a refund (#520 row 86)."""
+        for paid_out in (True, False):
+            with self.subTest(paid_out=paid_out):
+                self.setUp()
+                number = self.credited_in_part((("SKU-B", 2, 21800), ("SKU-C", 1, 5450)), (("SKU-B", 2, 21800),), later=(10900, 10900), paid_out=paid_out)
+                self.sales = [r for r in self.sales if r[2] != "CN-9"]  # AutoCount has one unit credited, as the sum says
+                self.invoice("Shopee", number, "CN-9", "2026-09-15", [("SKU-B", 1, 10900)], doc_type="CN")
+                self.adjust(number, 10900)
+                self.run_match()
+                self.held(self.REAL, "0009")
+                self.assertIn("Shopee gave the refund back, so a credit note here may belong to another order", self.order(number)["Note"])
+
+    def test_a_part_refund_that_is_credited_in_full_and_given_back_holds(self):
+        """The credit note does not cancel the invoice, and it may still be the other order's (#520 row 88)."""
+        for given_back in ({"cents": 10900}, {"cents": 10900, **self.PAID_TO_US}):
+            with self.subTest(given_back):
+                self.setUp()
+                number = self.credited_in_part(self.TWO_ITEMS, refund=10900)
+                self.adjust(number, **given_back)
+                self.run_match()
+                self.held(self.REAL, "0009")
+
+    def test_a_refund_given_back_before_the_payout_holds(self):
+        """The credit note covers the refund to the cent, on an order that is on no statement yet (#520 row 88)."""
+        for given_back in ({"cents": 10900}, {"cents": 10900, **self.PAID_TO_US}):
+            with self.subTest(given_back):
+                self.setUp()
+                number = self.credited_in_part(self.TWO_ITEMS, later=(10900,), paid_out=False)
+                self.adjust(number, **given_back)
+                self.run_match()
+                self.assertEqual(self.order(number)["Result"], "not on a statement yet")
+                self.held(self.REAL, "0009")
+
     def test_a_refund_given_back_without_a_credit_note_holds_no_other(self):
         self.fully_returned()
         self.sales = [r for r in self.sales if r[2] != "CN-9"]

@@ -103,6 +103,7 @@ class SalesData:
     repeated: frozenset = frozenset()  # keys of orders that are twice in one payment file; they count once
     accepted: dict = field(default_factory=dict)  # the same key -> how many of its returns were given back, for every order on the list
     newest_entry: date = None  # the day of the newest entry of any Lazada order: how far Lazada's report goes
+    closed: frozenset = frozenset()  # keys of orders with a closed return on the list and none that is undecided
 
 
 class SalesSource(ABC):
@@ -235,7 +236,8 @@ class SiteGiantFiles(SalesSource):
                     orders[key] = replace(order, exported=max(exported, orders[key].exported or exported))
         accepted = {key: len({number for number, *_ in lines}) for key, lines in returns[GIVEN_BACK].items()}
         entries = [order.last_entry for order in orders.values() if order.last_entry]
-        return SalesData(orders, newest, frozenset(repeated), accepted, max(entries, default=None))
+        return SalesData(orders, newest, frozenset(repeated), accepted, max(entries, default=None),
+                         frozenset(returns[CLOSED].keys() - returns[UNDECIDED].keys()))
 
     def _read_payments(self, name, rows, returns):
         header = None
