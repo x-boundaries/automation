@@ -225,7 +225,7 @@ So an unknown customer's sale counts as `wholesale`, not `other`.
 **Contents:** `vendors` (names), `items` (see `item_fields`), then rows with their own field lists:
 
 - `rows` (`vendor, item, sold, returned, issued, late_sold, late_issued, adjusted_out, qty`): `qty` = `sold + issued + late_sold + late_issued`;
-- `to_fix` (the same units, with `reason` and `pc_vendors` in place of the vendor): units with no clear vendor;
+- `to_fix` (the same units, with `reason` and `pc_vendors` in place of the vendor): units with no clear vendor. `reported_vendor` names the vendor the item's units were last reported to, or is empty when none was;
 - `late`: which earlier month each late unit is from, with a minus and a plus when a sale moved between two closed months; `vendor_changed`: items that moved to another vendor;
 - `own_stock` (`item, vendor, month, sold, issued`): units an item sold as our own stock before it became consignment. They are in no vendor's total and are listed once. `item_status_from` is the first day such changes could be seen;
 - stock issue file: `rows` (`item, location, reason, docs, units`) and `reason_docs` (documents per reason).
@@ -234,11 +234,11 @@ So an unknown customer's sale counts as `wholesale`, not `other`.
 
 - **Sold and issued are two different things.** Always show them apart. A vendor's own report shows one combined quantity and does not mention stock issues.
 - **Always say how many units are on the to-fix list.** They are in no vendor's total, so a vendor's figure can be too low until AutoCount is fixed.
-- **A closed month never changes.** Documents keyed, changed or removed later are in a later month as late units, however old their own month is. To get one month's full figure, add `sold` and `issued` (never the late columns) of four things:
+- **A closed month never changes.** Documents keyed, changed or removed later are in a later month as late units, however old their own month is. To get one month's full figure, add `sold` and `issued` (never the late columns), in this order:
   - that month's `rows`;
   - the `late` rows for that month in every later file **that name a vendor**;
-  - from the **newest** file only, what is still on `to_fix` for that month: its `late` rows with no vendor, or its `to_fix` rows if that month is the newest file. Units on the to-fix list are repeated as `late` rows in every later file, so adding those from each file counts them again each time;
-  - that month's own `to_fix` rows with the reason `not_consignment`, for items none of the three steps above has counted. Such an item left consignment that month and no vendor was ever told about it, so no later file repeats it.
+  - from the **newest** file only, what is still on `to_fix` for that month: its `late` rows with no vendor, or its `to_fix` rows if that month is the newest file. Units on the to-fix list are repeated as `late` rows in every later file, so adding those from each file counts them again each time. Leave out items with the reason `not_consignment` and no `reported_vendor`;
+  - for each item none of the three steps above has counted **and that is no longer a consignment item in AutoCount**: no vendor was ever told about it, so later files do not repeat it. (An item that still is one has no units left for that month: add nothing.) Take its units for that month from the newest file that lists it on `to_fix` with **another** reason (that month's own file or a later one), if any. Then add its units for that month from every **later** file that lists it as `not_consignment` (from every file, when none lists it with another reason): each lists only units no file had listed before. Units taken off AutoCount after a file listed them are not taken off this figure.
 - **`consignment_mtd.json.gz` is not for invoicing.** It stops at `through_day` and changes every night.
 - **`returned` is already taken off `sold`**, and `adjusted_out` is not in `qty`: never subtract or add them again.
 - An item with sales in a normal item group is not in this file, even when a vendor calls it consignment.

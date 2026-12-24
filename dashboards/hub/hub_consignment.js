@@ -64,6 +64,17 @@
     return { state: out.length ? "ready" : none, months: out, first: out.length ? (final || out[0]).key : null, failed: block.status !== "published", missing: missing };
   }
 
+  /* notReady(list): what the page and the chat say when `list` (from months) is "not_ready". After a night that did
+   * not finish it cannot tell a passing fault from a final month's file that is lost for good: then no night puts it
+   * right, so it says when to tell the owner. */
+  function notReady(list) {
+    if (!list.failed) return { page: "The nightly stock export does not write the consignment files yet, so there are no figures to show. This page fills in by itself after the first night it does.",
+      chat: "The consignment files are not written yet: no consignment figures." };
+    var then = " If it stays like this for two days, tell the owner: a final month's file may be lost and need restoring.";
+    return { page: "Last night's consignment files could not be made, so there is no month to show. This page fills in by itself after the next good night." + then,
+      chat: "No consignment figures: last night's consignment files could not be made." + then };
+  }
+
   // One table of the file as objects, fields found by name.
   function table(raw, name) {
     var fields = raw[name === "rows" ? "fields" : name === "items" ? "item_fields" : name + "_fields"], rows = raw[name];
@@ -132,10 +143,14 @@
     var toFix = table(raw, "to_fix").map(function (r) {
       var reason = REASONS[r.reason];
       if (!reason || !Array.isArray(r.pc_vendors)) throw bad("an item to fix has no known reason");
-      var l = line(r, screenUnits(r)), fix = reason.fix;
-      // Units of a month a vendor was told about stay on this list in every later month, settled or not.
-      if (r.reason === "not_consignment" && l.lateFrom.length) fix += " Units of " + l.lateFrom.map(function (m) { return m.month; }).join(", ") + " stay on this list every month: if they are already settled, leave them.";
-      return Object.assign(l, { reason: r.reason, why: reason.why, fix: fix, vendors: r.pc_vendors.map(function (v) { return at(raw.vendors, v, "vendor"); }) });
+      // The vendor last told about the item: a name, or null when none was. A file of the older export has no such field.
+      var told = r.reported_vendor, left = r.reason === "not_consignment";
+      if (told !== undefined && told !== null && (typeof told !== "string" || !told)) throw bad("the vendor last told is not a name");
+      var l = line(r, screenUnits(r)), fix = left && told ? reason.fix.split("with the vendor").join("with " + told + ", the last vendor told about it,") : reason.fix;
+      // Units of a month a vendor was told about stay on this list in every later month, settled or not. With no
+      // vendor told they are listed once.
+      if (left && told !== null && l.lateFrom.length) fix += " Units of " + l.lateFrom.map(function (m) { return m.month; }).join(", ") + " stay on this list every month: if they are already settled, leave them.";
+      return Object.assign(l, { reason: r.reason, why: reason.why, fix: fix, vendors: left && told ? [told] : r.pc_vendors.map(function (v) { return at(raw.vendors, v, "vendor"); }) });
     }).sort(function (a, b) { return Math.abs(b.total) - Math.abs(a.total) || natural(a.code, b.code); });
     var toFixUnits = addUp(toFix).total;
     if (toFix.length !== counts.to_fix_items || tidy(toFixUnits - counts.to_fix_units) !== 0) throw bad("items to fix are missing");
@@ -217,5 +232,5 @@
     }
   }
 
-  return { months: months, parse: parse, exportTitle: exportTitle, exportBook: exportBook, snapshot: snapshot };
+  return { months: months, notReady: notReady, parse: parse, exportTitle: exportTitle, exportBook: exportBook, snapshot: snapshot };
 });

@@ -23,8 +23,9 @@ button, input { font: inherit; } button { min-height: 34px; padding: 6px 12px; c
   "use strict";
   var out = {}, seen = [], $ = function (s) { return document.querySelector(s); }, $$ = function (s) { return Array.prototype.slice.call(document.querySelectorAll(s)); };
   var brands = [{ value: "", label: "All brands" }]; for (var i = 1; i <= 120; i++) brands.push({ value: "B" + i, label: "Brand " + i, note: "code " + i });
-  var state = { period: "m1", chan: [], brand: "", q: "" }, bar;
-  function said(id) { return function (v) { state[id] = v; seen.push([id, v]); }; }
+  var state = { period: "m1", chan: [], brand: "", q: "" }, bar, again = false;
+  // again: the page draws the bar again on every change, as a page does when its options follow what is picked.
+  function said(id) { return function (v) { state[id] = v; seen.push([id, v]); if (again) mount(); }; }
   function mount() {
     bar = XBFilterBar.mount($("#bar"), { label: "Filters", filters: [
       { id: "period", label: "Period", options: [{ value: "m1", label: "Nov 2026" }, { value: "m2", label: "Oct 2026" }], value: state.period, customLabel: "Own dates", onChange: said("period"),
@@ -33,7 +34,7 @@ button, input { font: inherit; } button { min-height: 34px; padding: 6px 12px; c
       { id: "brand", label: "Brand", options: brands, value: state.brand, onChange: said("brand") },
       { id: "size", label: "Size", options: [{ value: "", label: "All sizes" }], value: "", disabled: "Pick a brand first", disabledLabel: "All sizes", onChange: said("size") },
       { id: "q", label: "Find", kind: "search", placeholder: "Item", value: state.q, onChange: said("q") }
-    ], actions: [{ id: "save", label: "Save", onClick: function () { seen.push(["save"]); } }, { id: "reload", label: "Reload", onClick: function () { seen.push(["reload"]); } }] });
+    ], actions: [{ id: "save", label: "Save", onClick: function () { seen.push(["save"]); } }, { id: "reload", label: "Reload", onClick: function () { seen.push(["reload"]); if (again) mount(); } }] });
   }
   mount();
   var box = function (id) { return $('[data-xbt-filter="' + id + '"]'); }, word = function (id) { return box(id).querySelector(".fb-v").textContent; };
@@ -79,7 +80,42 @@ button, input { font: inherit; } button { min-height: 34px; padding: 6px 12px; c
     box: $$("#view > details.how-box:first-of-type dt").map(function (x) { return x.textContent; }), boxes: $$("details.how-box").length, notesIn: !!$("details.how-box ul.notes"), tip: $("#colTip").textContent, tipShown: !$("#colTip").hidden,
     raw: [$("#t1 td").textContent, $("#t1 td").getAttribute("data-v")], cell: [$("#t1 td:nth-child(4)").textContent, $("#t1 td:nth-child(4)").getAttribute("data-v")], pin: getComputedStyle($("#t1 td")).position, wide: document.documentElement.scrollWidth - document.documentElement.clientWidth };
   key(document, "Escape"); out.table.tipGone = $("#colTip").hidden;
-  window.__xbt_result = out; window.__xbt_done = true;
+
+  // A closed box's title is big enough for a finger on a phone.
+  out.howHeight = $("details.how-t summary").getBoundingClientRect().height;
+
+  // Drawing the bar again never takes the focus from elsewhere, and gives it back when it was in the bar.
+  function inSheet() { if (phone && !$(".fb-sheet-on")) $(".fb-open").click(); }
+  $("#view").insertAdjacentHTML("afterbegin", '<input id="other">');
+  mount(); inSheet(); box("period").querySelector(".fb-b").click(); $$(".fb-opt")[1].click();
+  $("#other").focus(); mount(); out.elsewhere = document.activeElement === $("#other");
+  again = true; inSheet();
+  var q = $(".fb-q"); q.focus(); q.value = "abc"; q.setSelectionRange(1, 1); q.dispatchEvent(new Event("input", { bubbles: true }));
+  out.typing = { redrawn: !q.isConnected, focus: document.activeElement === $(".fb-q"), value: $(".fb-q").value, caret: $(".fb-q").selectionStart };
+  inSheet(); box("period").querySelector(".fb-b").click(); $$(".fb-opt")[0].click(); out.picked = document.activeElement === box("period").querySelector(".fb-b");
+  inSheet(); $(".fb-reload").focus(); $(".fb-reload").click(); out.reloaded = phone || document.activeElement === $(".fb-reload");
+  again = false;
+
+  // Words from the data stay words: tags in them are never built.
+  var bad = '<img src="x" onerror="1">\'&"';
+  document.body.insertAdjacentHTML("beforeend", '<div id="bar2"></div><div id="view2"><div class="tbar"><h3>T</h3></div><div class="scroll"><table data-tkey="h"><thead><tr><th></th></tr></thead><tbody><tr><td>1</td></tr></tbody></table></div></div>');
+  $("#view2 th").textContent = bad;
+  var opts = [{ value: "", label: bad }, { value: bad, label: bad + "2", note: bad, group: bad }];
+  var b2 = XBFilterBar.mount($("#bar2"), { label: bad, filters: [{ id: "one", label: bad, options: opts, value: bad, onChange: function () {} }, { id: "q", label: bad, kind: "search", placeholder: bad, value: bad, onChange: function () {} },
+    { id: "off", label: bad, options: opts, value: "", disabled: bad, disabledLabel: bad, onChange: function () {} }], actions: [{ id: "a", label: bad, title: bad, onClick: function () {} }] });
+  $("#bar2 .fb-b").click();
+  var words = {}; words[bad] = bad + " means";
+  XBColumns.make({ common: words, tables: { h: { say: bad + " says" } } }).dress($("#view2"));
+  out.hostile = { made: $$("#bar2 img, #view2 img").length, options: $$("#bar2 .fb-opt").map(function (o) { return o.querySelector("span:last-child").textContent; }), picked: $("#bar2 .fb-v").textContent, bad: bad, value: b2.value("one") === bad,
+    say: $("#view2 .say").textContent, term: $("#view2 dt").textContent, means: $("#view2 dd").textContent };
+
+  // A tap on a title shows its words.
+  $("#t1").scrollIntoView();
+  $$("#t1 th")[2].dispatchEvent(new PointerEvent("pointerup", { pointerType: "touch", bubbles: true }));
+  setTimeout(function () {
+    out.tap = { shown: !$("#colTip").hidden, text: $("#colTip").textContent };
+    window.__xbt_result = out; window.__xbt_done = true;
+  }, 120);
 })();
 </script>
 </body>

@@ -106,6 +106,31 @@ class SharedLookInTheBrowser(unittest.TestCase):
         self.assertEqual(self.phone["table"]["pin"], "sticky")
         self.assertEqual(self.wide["table"]["pin"], "static")
 
+    def test_a_tap_on_a_title_shows_its_words(self):
+        for where, r in self.both():
+            with self.subTest(where):
+                self.assertEqual(r["tap"], {"shown": True, "text": "What the customers paid."})
+
+    def test_drawing_the_bar_again_keeps_the_focus_where_the_person_is(self):
+        for where, r in self.both():
+            with self.subTest(where):
+                self.assertTrue(r["elsewhere"], "an earlier pick never pulls the focus out of another box")
+                self.assertEqual(r["typing"], {"redrawn": True, "focus": True, "value": "abc", "caret": 1})
+                self.assertTrue(r["picked"])
+                self.assertTrue(r["reloaded"], "a pressed action keeps the focus")
+
+    def test_words_from_the_data_stay_words(self):
+        for where, r in self.both():
+            with self.subTest(where):
+                h, bad = r["hostile"], r["hostile"]["bad"]
+                self.assertEqual(h["made"], 0, "a tag in a name was built")
+                self.assertEqual(h["options"], [bad, bad + "2" + bad])
+                self.assertEqual((h["picked"], h["value"]), (bad + "2", True))
+                self.assertEqual((h["say"], h["term"], h["means"]), (bad + " says", bad, bad + " means"))
+
+    def test_the_closed_box_is_big_enough_for_a_finger(self):
+        self.assertGreaterEqual(self.phone["howHeight"], 44)
+
 
 class SharedLookSource(unittest.TestCase):
     def test_date_words(self):

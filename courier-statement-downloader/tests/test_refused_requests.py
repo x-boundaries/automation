@@ -106,6 +106,43 @@ class RefusedRequestTests(unittest.TestCase):
         self.assertEqual(self.kept("POST", "https://api.example.com/123/checkEligibility")["path"],
                          "/{n}/checkEligibility")
 
+    def test_the_action_of_a_refused_web_service_request_is_named(self) -> None:
+        base = "https://service.example.com/v1/projects/example-courier-app/"
+        for sent, kept in (
+                ("installations/cExampleInstallation/authTokens:generate", "installations/{x}/authTokens:generate"),
+                ("installations/cEx4mple_Inst4ll4tion1/authTokens:revoke", "installations/{x}/authTokens:revoke"),
+                ("installations", "installations"),
+                ("namespaces/firebase:fetch", "namespaces/firebase:fetch"),
+                ("recommendations/list", "recommendations/list")):
+            with self.subTest(sent):
+                self.assertEqual(self.kept("POST", base + sent)["path"], "/v{n}/projects/{x}/" + kept)
+
+    def test_the_part_after_projects_or_installations_is_always_masked(self) -> None:
+        # Each of these would show anywhere else in a path.
+        for name in ("projects", "Projects", "installations"):
+            for value in ("example", "examplecourier", "example:courier", "projects"):
+                with self.subTest(name=name, value=value):
+                    self.assertEqual(self.kept("POST", f"https://api.example.com/{name}/{value}/ping/")["path"],
+                                     f"/{name}/{{x}}/ping/")
+
+    def test_only_plain_words_show_around_a_colon_or_at_length(self) -> None:
+        for part in ("jtan-7:generate", "generate:kX9b", "a1:b2", "one:two:three", ":generate", "generate:",
+                     "generate%3Aexample", "abcdefghijklmnopq", "exampleword:exampleword2",
+                     "examplewords:examplewords"):   # the last is 25 characters: over 24 never shows
+            with self.subTest(part):
+                self.assertEqual(self.kept("POST", f"https://api.example.com/v3/{part}/ping")["path"],
+                                 "/v{n}/{x}/ping")
+
+    def test_a_stop_kept_by_an_older_version_is_shown_masked_too(self) -> None:
+        older = {"category": "write", "reason": "write_not_allowed", "method": "POST", "host": "eu2.example.com",
+                 "path": "/v{n}/projects/example-{n}/installations/cEx{n}mpleInst{n}ll/authTokens:generate",
+                 "query": "_m=check_trial&jane&city=x", "count": 3}
+        self.store.record_run(DAY, "run", "keep_alive", None, "LL_GUARD_BLOCKED", "write_not_allowed", False, [older])
+        info = session_info(self.config, today=DAY, profile=self.profile, meter=NoMeter())
+        self.assertEqual(info["last_guard_stop"]["requests"], [dict(
+            older, host="eu{n}.example.com", path="/v{n}/projects/{x}/installations/{x}/authTokens:generate",
+            query="_m=check_trial&{k}&city={v}")])
+
     def test_a_bare_query_word_is_masked(self) -> None:
         self.assertEqual(self.kept("POST", UNKNOWN_WRITE + "?johntan&city=x&_m=check_trial&jane=")["query"],
                          "{k}&city={v}&_m=check_trial&{k}")

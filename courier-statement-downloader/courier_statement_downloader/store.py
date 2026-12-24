@@ -39,7 +39,7 @@ import sqlite3
 from typing import Iterable, Mapping
 
 from .errors import CourierError
-from .guard import STOP_SHAPE_KEYS
+from .guard import STOP_SHAPE_KEYS, kept_shape
 
 LOCK_FILENAME = "courier.run.lock"
 STATE_FILENAME = "courier_state.sqlite3"
@@ -276,7 +276,8 @@ class StatementStore:
         return date.fromisoformat(row[0]) if row and row[0] else None
 
     def last_guard_stop(self) -> dict[str, object] | None:
-        """The newest run that kept a refused request: its day, code and the requests' shapes."""
+        """The newest run that kept a refused request: its day, code and the requests' shapes,
+        masked as today's version masks them (an older version stored more of a path)."""
         columns = ", ".join(STOP_SHAPE_KEYS)
         with self._connect() as db:
             run = db.execute("SELECT id, day, code FROM runs WHERE id = (SELECT MAX(run_id) FROM refused_requests)"
@@ -285,7 +286,7 @@ class StatementStore:
                 return None
             rows = db.execute(f"SELECT {columns} FROM refused_requests WHERE run_id = ? ORDER BY rowid",
                               (run[0],)).fetchall()
-        return {"day": run[1], "code": run[2], "requests": [dict(zip(STOP_SHAPE_KEYS, row)) for row in rows]}
+        return {"day": run[1], "code": run[2], "requests": [kept_shape(dict(zip(STOP_SHAPE_KEYS, row))) for row in rows]}
 
     # --- writes ----------------------------------------------------------
 

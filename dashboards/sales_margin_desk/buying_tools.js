@@ -1086,7 +1086,7 @@
       result.notes.push("The base is AC1 history: no stock-out correction is possible and the channel mix is unknown.");
       // Owner UAT 11 Dec 2026: AC1 is meant for size mix and seasonality and may not cover every channel or
       // location, so its units can sit well below what AC2 records; never claim it reads high.
-      result.notes.push("AC1 may not cover every channel or location, so an AC1 base may read low: compare it with the AC2 seasons on Seasons and sizes.");
+      result.notes.push("AC1 may not cover every channel or location, so an AC1 base may read low: compare it with the AC2 seasons on Sizes and colours.");
       if (!sp.all) result.notes.push("AC1 cannot be split by channel, so the base is AC1's whole total although " + channels.join(", ") + " is picked.");
       if (base.partialMonths.length) result.notes.push("AC1 marks " + base.partialMonths.join(", ") + " as a partial month, so the base may read low.");
     }
