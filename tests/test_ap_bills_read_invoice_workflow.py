@@ -696,6 +696,46 @@ class ExcelTests(Case):
                 form = self.one(read_sheet([*two, *rows]))
                 self.assertEqual(("JPY", wanted, []), (form["currency"], codes(form), form["problems"]))
 
+    def test_a_sign_of_the_same_currency_is_not_a_second_one(self) -> None:
+        euro = [SHEET_HEAD, sheet_row(0, currency="EUR"), sheet_cells(c4="TOTAL", c9="\u20ac", c11=6000)]
+        yen = [SHEET_HEAD, sheet_row(0), sheet_cells(c4="TOTAL", c9="\u00a5", c11=6000)]
+        for name, rows in (("euro", euro), ("yen", yen)):
+            with self.subTest(name):
+                self.assertEqual(set(), codes(self.one(read_sheet(rows))))
+        other = [SHEET_HEAD, sheet_row(0), sheet_cells(c4="TOTAL", c9="\u20ac", c11=6000)]
+        self.assertEqual({("currency_unsure", "currency", None)}, codes(self.one(read_sheet(other))))
+
+    def test_the_word_total_may_stand_under_pieces_unit_or_currency(self) -> None:
+        for cells in ({"c7": "TOTAL"}, {"c8": "TOTAL"}, {"c9": "TOTAL"}):
+            with self.subTest(cells):
+                form = self.one(read_sheet([SHEET_HEAD, sheet_row(0), sheet_row(1), sheet_cells(**cells, c11=EXCEL_ERROR)]))
+                self.assertEqual({("not_read", "total", None)}, codes(form))
+
+    def test_other_words_for_the_total_are_not_a_charge(self) -> None:
+        for word in ("Totals", "TOTALE", "Invoice total", "Net total", "Net amount due", "Order total", "Final total"):
+            with self.subTest(word):
+                form = self.one(read_sheet([SHEET_HEAD, sheet_row(0), sheet_row(1), sheet_cells(c4=word, c11=12000)]))
+                self.assertEqual(([], "12000", []), (form["charges"], form["total"], form["problems"]))
+
+    def test_a_total_of_something_else_is_no_missing_total(self) -> None:
+        two = [SHEET_HEAD, sheet_row(0), sheet_row(1)]
+        for cells in ({"c4": "Total cartons: 5"}, {"c4": "Total weight (kg)", "c17": 25}):
+            with self.subTest(cells):
+                self.assertEqual(set(), codes(self.one(read_sheet([*two, sheet_cells(**cells)]))))
+
+    def test_a_missing_total_is_named_once_and_only_for_money(self) -> None:
+        two = [SHEET_HEAD, sheet_row(0), sheet_row(1)]
+        # An order without an amount column has no money total to miss.
+        head, one = [h for h in SHEET_HEAD if h != "Amount"], sheet_row(0)
+        order = [head, [one[i] for i, h in enumerate(SHEET_HEAD) if h != "Amount"], ["", "", "", "", "TOTAL"] + [""] * (len(head) - 5)]
+        self.assertEqual(set(), codes(self.one(read_sheet(order, layout={"document_type": "order_confirmation"}))))
+        # A subtotal without a number beside a total nobody could read: one note, not two.
+        form = self.one(read_sheet([*two, sheet_cells(c4="Subtotal"), sheet_cells(c4="TOTAL", c11="JPY 12,000")]))
+        self.assertEqual(1, len(form["problem_details"]))
+        # A row with only the pieces does not stand in for the money total.
+        form = self.one(read_sheet([*two, sheet_cells(c4="TOTAL PIECES", c7=8), sheet_cells(c4="TOTAL", c11=EXCEL_ERROR)]))
+        self.assertEqual({("not_read", "total", None)}, codes(form))
+
     def test_a_line_without_an_invoice_number_is_refused(self) -> None:
         form = self.one(read_sheet([SHEET_HEAD, sheet_row(0), sheet_row(1, invoice="")]))
         self.assertEqual(("cannot_read", "invoice_number_missing", []), (form["outcome"], form["reason"], form["lines"]))
