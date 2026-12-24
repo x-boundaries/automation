@@ -939,11 +939,14 @@ class MonthlySales:
         return _reasons(c.still_open for c in self.of(month, platform))
 
     def left_open(self):
-        """{(month, platform): (open orders, {reason: orders})} of the months before the ones this run reads.
+        """{(month, platform): (open orders, {reason: orders}, whether a new run can settle any)} of the months before the
+        ones this run reads.
 
-        No later run reads such a month by itself, so nothing would settle its orders.
+        No later run reads such a month by itself, so nothing would settle its orders. A closed return stays open in a new
+        run too: no export shows what Shopee took back for it.
         """
-        return {(month, platform): (entry["open"], _reasons(o["why"] for o in entry["orders"].values()))
+        return {(month, platform): (entry["open"], _reasons(o["why"] for o in entry["orders"].values()),
+                                    any(o["why"] not in ("", CLOSED_RETURN) for o in entry["orders"].values()))
                 for month, platforms in sorted(self._reported.months.items(), key=lambda pair: str(pair[0])) if month.first < self.months[0].first
                 for platform, entry in platforms.items() if entry["open"]}
 

@@ -111,10 +111,10 @@ class Book:
         self.sale(item, qty, loc, kind="DO")
         return self.movements[-1].dtl_key
 
-    def invoice(self, order_line, item, units, loc="HQ"):
+    def invoice(self, order_line, item, units, loc="HQ", day=None):
         doc = self._doc()
-        self.invoiced[doc] = self.start
-        self.links.append(oc.OrderLink(doc, item, loc, order_line, D(units), "FAKE-IV-%s" % doc))
+        self.invoiced[doc] = day or self.start
+        self.links.append(oc.OrderLink(doc, item, loc, order_line, D(units), self.invoiced[doc], "FAKE-IV-%s" % doc))
         return doc
 
     def follow(self, receipts=None):
@@ -799,6 +799,116 @@ class CouldBeOffTests(unittest.TestCase):
         docs = self.sell(book, cost="0.12")
         result = book.follow()
         self.assertEqual((added(result, docs[0]), result.counts["estimates"]), (D("0.01"), 0))
+
+
+class MonthOfTheInvoiceTests(unittest.TestCase):
+    """The note reports a sale in the month of its invoice, so "once a month" goes by that month too (#520 rows 82 and 84).
+
+    100 units come 2.00 short each and 90 leave at the item list's cost without a part: 200.00 is on the 10 left."""
+
+    DEC, JAN = datetime(2026, 12, 5), datetime(2027, 1, 5)
+
+    def setUp(self):
+        self.book = Book(item_costs={"X": D("48.40")})
+        self.book.start = datetime(2026, 11, 2)
+        self.book.overseas("X", 100, "50")
+        for _ in range(90):
+            self.at(self.book.sale("X", 1), "48.40", self.book.movements[-1].day)
+
+    def at(self, made, cost, day):
+        self.book.movements[-1] = self.book.movements[-1]._replace(cost=D(cost), day=day)
+        return made
+
+    def sale(self, day, units=1):
+        return self.at(self.book.sale("X", units), "44.40", day)
+
+    def order(self, day, units=9):
+        return self.at(self.book.order("X", units), "44.40", day)
+
+    def off(self, *docs):
+        result = self.book.follow()
+        return sum(result.sales[oc.sale_key("IV", doc, "X", "HQ")].could_be_off for doc in docs)
+
+    def test_an_order_without_an_invoice_does_not_use_up_what_the_months_sales_count(self):
+        self.order(self.DEC)
+        self.assertGreater(self.off(self.sale(self.DEC)), 170)  # as after a transfer of 9 units: 181.50
+
+    def test_a_month_never_counts_more_than_is_missing_when_an_order_is_invoiced_in_it(self):
+        line = self.order(datetime(2026, 12, 30))
+        invoice = self.book.invoice(line, "X", 9, day=self.JAN)
+        off = self.off(invoice, self.sale(self.JAN))
+        self.assertGreater(off, 170)
+        self.assertLessEqual(off, 200)
+
+    def test_an_order_invoiced_in_another_month_leaves_the_months_own_sales_alone(self):
+        """December's sale counts all that can be missing in December, and January's invoice the same for January."""
+        line = self.order(self.DEC, units=5)
+        invoice, sale = self.book.invoice(line, "X", 5, day=self.JAN), self.sale(self.DEC, units=5)
+        for doc in (invoice, sale):
+            self.assertGreater(self.off(doc), 90)
+            self.assertLessEqual(self.off(doc), 200)
+        self.assertGreater(self.off(invoice, sale), 200)
+
+    def test_an_order_on_two_invoices_counts_in_each_ones_month(self):
+        """20.00 a unit is missing and 1.85 is given."""
+        line = self.order(self.DEC, units=9)
+        first, second = self.book.invoice(line, "X", 2, day=self.DEC), self.book.invoice(line, "X", 3, day=self.JAN)
+        self.assertAlmostEqual(self.off(first), 2 * D("18.15"), 4)
+        self.assertAlmostEqual(self.off(second), 3 * D("18.15"), 4)
+
+    def test_the_part_of_an_order_without_an_invoice_uses_up_nothing(self):
+        line = self.order(self.DEC)
+        invoice, sale = self.book.invoice(line, "X", 2, day=self.JAN), self.sale(self.JAN)
+        self.assertGreater(self.off(sale), 140)
+        self.assertLessEqual(self.off(invoice, sale), 200)
+
+    def wild_order(self, *units):
+        """An order of 2 where one unit is left, at an average of 0.40, so its share on a cost of 48.00 would be thousands
+        of dollars. The receipt lacked 20.00 in all, and the order takes 4.00 of it along. units: those of each invoice."""
+        self.book = book = Book(item_costs={"X": D("53.2889")})
+        book.overseas("X", 10, "50")
+        for _ in range(9):
+            self.at(book.sale("X", 1), "53.2889", book.movements[-1].day)
+        line = self.at(book.order("X", 2), "48", self.DEC)
+        return self.off(*[book.invoice(line, "X", n, day=self.JAN) for n in units])
+
+    def test_two_invoices_of_one_order_in_one_month_never_count_more_than_is_missing(self):
+        off = self.wild_order(1, 1)
+        self.assertGreater(off, 10)
+        self.assertLessEqual(off, 20)
+
+    def test_a_part_of_an_order_counts_no_more_than_what_the_whole_order_leaves_behind(self):
+        self.assertAlmostEqual(self.wild_order(1), 16, 4)
+
+    def test_what_came_after_the_missing_part_had_left_counts_in_full(self):
+        """December's first sale counts 145.20. Then local goods make the average sound, a transfer takes most of the
+        missing part along, and new goods come short. What is cut from the last sale is theirs."""
+        self.sale(self.DEC, units=8)
+        book = self.book
+        self.at(book.local("X", 100, "44.40"), "44.40", self.DEC)
+        book.transfer("X", 90, "SHOP")
+        book.movements[-2:] = [m._replace(cost=D("44.40"), day=self.DEC) for m in book.movements[-2:]]
+        self.at(book.overseas("X", 100, "50"), "48", self.DEC)
+        for _ in range(110):
+            self.at(book.sale("X", 1), "48.40", self.DEC)
+        self.assertGreater(self.off(self.at(book.sale("X", 1), "4.40", self.DEC)), 100)
+
+    def test_a_sale_of_several_units_counts_what_was_cut_once(self):
+        sale = self.sale(self.DEC, units=4)  # 20.00 a unit wanted, 1.85 given
+        self.assertAlmostEqual(self.off(sale), 80 - added(self.book.follow(), sale), 4)
+
+    def test_what_is_cut_off_at_nil_counts_once_too(self):
+        self.book = book = Book()
+        book.overseas("X", 10, "50")
+        for _ in range(9):
+            self.at(book.sale("X", 1), "90", book.movements[-1].day)  # 3.75 each: 13.75 more than came in
+        book.local("X", 10, "50")
+        cost = round(D(170) / 11, 4)
+        for _ in range(11):
+            self.at(book.sale("X", 1), cost, book.movements[-1].day)
+        follower = oc._Follower(book.movements, book.receipts, {}, [])
+        cut = sum(cut * abs(m.qty) for m, _, _, _, cut in follower.walk())
+        self.assertAlmostEqual(cut, D("13.75"), 4)
 
 
 class LimitRuleTests(unittest.TestCase):

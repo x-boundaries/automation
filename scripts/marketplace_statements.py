@@ -53,6 +53,7 @@ REBATE_REVERSAL = "Reversal of Seller Virtual Credit-LazCoins Discount Rebate"
 SHOPEE_PRICE = "Product Price"
 SHOPEE_REFUND = "Refund Amount"
 SHOPEE_LATER_REFUND = "Refund after the payout"
+SHOPEE_REFUND_PAID_BACK = "Refund paid to us"
 SHOPEE_LATER_AFFILIATE = "BD Marketing"  # Shopee's balance report calls it an affiliate commission
 
 SHOPEE_COLUMNS = {
@@ -96,7 +97,7 @@ SHOPEE_ADJUSTMENTS = {
 # type or as the reason is not known yet, so both are accepted.
 for _name in ("Compensation as Parcel was Lost", "Logistics Related Compensation"):
     SHOPEE_ADJUSTMENTS[(_name, "")] = SHOPEE_ADJUSTMENTS[(ADJUSTMENT_WITH_REASON, _name)] = (_name, COMPENSATION)
-SHOPEE_ADJUSTMENTS[(ADJUSTMENT_WITH_REASON, "(MP) Refund (Return & Refund)")] = ("Refund paid to us", COMPENSATION)
+SHOPEE_ADJUSTMENTS[(ADJUSTMENT_WITH_REASON, "(MP) Refund (Return & Refund)")] = (SHOPEE_REFUND_PAID_BACK, COMPENSATION)
 # Charges and payments that come after the payout, so the plugin cannot have had them on the invoice.
 SHOPEE_LATER_KINDS = {name: kind for name, kind in SHOPEE_ADJUSTMENTS.values() if kind != RETURN}
 
