@@ -192,6 +192,9 @@ def scenarios():
     plain["part-cancelled"] = {"files": [later, cancelled], "tabs": mixed, "steps": [
         order, ["file", 1], ["click", "#reloadBtn"], ["click", "[data-remove='d-one']"], ["click", "#askOk"], ["file", 0], ["click", "#reloadBtn"], ["shot", "back"],
         ["click", "[data-check='101|TEE-S']"], ["shot", "asked"], ["click", "#askOk"], ["shot", "checked"], ["click", "[data-tab=history]"]]}
+    # The same check, but a colleague changes the units while the question is open.
+    fewer = change("d-two", 2, 101, "2027-01-20", {"TEE-S": (1, 4)}, by="u-ben", based="c-two-1")
+    plain["asked-late"] = dict(plain["part-cancelled"], steps=[*plain["part-cancelled"]["steps"][:10], ["colleague", {"Deliveries": [fewer[0]], "Delivery items": fewer[1]}], ["click", "#askOk"], order])
     # The receipt of those 4 TEE-S is reversed, then keyed again. In between someone saves for the TEE-M, from a fresh screen or from one opened before.
     book = [(k, no, d, v, c, dict(lines, **({"TEE-S": (10, 0)} if k == 101 else {}))) for k, no, d, v, c, lines in BOOK]
     down, again = order_file(book, as_of="2026-12-22T15:25:06+08:00"), order_file(
@@ -201,7 +204,8 @@ def scenarios():
     back = [["file", 2], reload, ["shot", "again"]]
     for name, steps in (("fresh", [["file", 1], reload, ["click", "[data-change='d-one']"], ["set", "#fDate", "2027-01-12"], SAVE, ["shot", "saved"], *back]),
                         ("open", [["click", "[data-change='d-one']"], ["file", 1], ["set", "#fDate", "2027-01-12"], SAVE, ["shot", "saved"], *back]),
-                        ("checked", [["file", 1], reload, ["click", "[data-check='101|TEE-S']"], ["click", "#askOk"], ["shot", "saved"]])):
+                        ("checked", [["file", 1], reload, ["click", "[data-check='101|TEE-S']"], ["shot", "asked"], ["click", "#askOk"], ["shot", "saved"], *back]),
+                        ("units", [["file", 1], reload, ["click", "[data-change='d-one']"], ["click", "[data-pick='TEE-S']"], ["set", "[data-units='TEE-S']", "4"], SAVE, ["shot", "saved"], *back])):
         plain["reversed-" + name] = {"files": [later, down, again], "tabs": mixed, "steps": [order, *moved, *steps]}
     # All 4 TEE-S ordered arrive while the item is off the order and the delivery is changed. No entry holds it, and none can.
     few = {n: [(k, no, d, v, c, {"TEE-M": (20, 0), **({} if n == "off" else {"TEE-S": (4, 4 if n == "back" else 0)})} if k == 101 else lines) for k, no, d, v, c, lines in BOOK] for n in ("on", "off", "back")}
@@ -458,10 +462,25 @@ class PageInChrome(unittest.TestCase):
                 self.assertIn(self.REVERSED, r["shots"]["saved"]["view"])
                 self.assertNotIn(self.REVERSED, r["shots"]["again"]["view"])
                 self.assertEqual(r["shots"]["again"]["deliveries"], ["12 Jan 2027 Part arrived 5 units to come, 4 arrived", "20 Jan 2027 Upcoming 6 units to come"])
-        r = self.one("reversed-checked")
-        self.assertIn("Marked as checked.", r["shots"]["saved"]["notices"])
-        self.assertNotIn(self.REVERSED, r["view"])
-        self.assertEqual(r["deliveries"], ["11 Jan 2027 Part arrived 5 units to come, 4 arrived", "20 Jan 2027 Upcoming 6 units to come"], "no count changes")
+
+    def test_settling_a_reversed_receipt_leaves_the_receipt_keyed_again_right(self):
+        asked = self.one("reversed-checked")["shots"]["asked"]["ask"]
+        self.assertIn("If the receipt is keyed again, it counts where it did before.", asked)
+        for name, said, first in (("checked", "Marked as checked.", "5 units to come, 4 arrived"), ("units", "Saved.", "9 units to come")):
+            r = self.one("reversed-" + name)
+            with self.subTest(name):
+                self.assertIn(said, r["shots"]["saved"]["notices"])
+                self.assertNotIn(self.REVERSED, r["shots"]["saved"]["view"])
+                self.assertEqual([d.split(" ", 3)[3].replace("Part arrived ", "").replace("Upcoming ", "") for d in r["shots"]["saved"]["deliveries"]], [first, "6 units to come"])
+                self.assertEqual(r["deliveries"], ["11 Jan 2027 Part arrived 5 units to come, 4 arrived", "20 Jan 2027 Upcoming 6 units to come"])
+                self.assertNotIn(self.REVERSED, r["view"])
+
+    def test_counts_that_changed_after_the_question_cannot_be_confirmed(self):
+        r = self.one("asked-late")
+        self.assertIn("2 with a date, 4 with no date yet", r["shots"]["asked"]["ask"])
+        self.assertIn("Nothing was saved.", r["notices"])
+        self.assertIn("with a date was 2, now 1; with no date yet was 4, now 5", r["notices"])
+        self.assertIn("not clear for which entry", r["view"])
 
     def test_the_check_of_an_item_no_entry_holds_can_be_cleared(self):
         r = self.one("stuck")

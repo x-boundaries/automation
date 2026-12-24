@@ -904,9 +904,11 @@ summary { cursor: pointer; min-height: 44px; display: flex; align-items: center;
       if (!newer && errors[0].code !== 'page_fault') this.followCounts(errors.flatMap((e) => (e.code === 'changed' ? e.items : [])));
       this.people.fill();
     }
-    errorLines(errors) {
+    errorLines(errors, confirmed) {
+      const spread = (i) => [['dated', 'with a date'], ['undated', 'with no date yet'], ['notComing', 'not coming']].filter(([k]) => i.was[k] !== i.now[k])
+        .map(([k, label]) => '; ' + label + ' was ' + units(i.was[k]) + ', now ' + units(i.now[k])).join('');
       const say = (i) => i.item + (i.was ? ': received was ' + units(i.was.received) + ', now ' + units(i.now.received)
-        + (i.was.left === i.now.left ? '' : '; to come on this delivery was ' + units(i.was.left) + ', now ' + units(i.now.left))
+        + (i.was.left === i.now.left ? '' : '; to come on this delivery was ' + units(i.was.left) + ', now ' + units(i.now.left)) + (confirmed ? spread(i) : '')
         : i.max === undefined ? '' : ': ' + units(i.units) + ' entered, ' + units(i.max) + ' can still be dated');
       return errors.flatMap((e) => [e.message].concat((e.items || []).slice(0, 10).map(say), (e.items || []).length > 10 ? ['and ' + (e.items.length - 10) + ' more items'] : []));
     }
@@ -916,7 +918,9 @@ summary { cursor: pointer; min-height: 44px; display: flex; align-items: center;
     }
     askCheck(o, l) {
       this.ask('Mark as checked', '', CHECKS[l.check] + '. ' + l.item + ' on ' + o.no + ': ' + units(l.received) + ' of ' + units(l.ordered) + ' received, ' + units(l.dated) + ' with a date, ' + units(l.undated) + ' with no date yet, '
-        + units(l.notComing) + ' not coming. This says that these counts are right. The check goes, and History keeps your name.',
+        + units(l.notComing) + ' not coming. '
+        + (l.check === 'reversed' ? 'If the receipt is keyed again, it counts where it did before. If the goods will come later, select Cancel and put the units on a delivery instead. ' : '')
+        + 'This says that these counts are right. The check goes, and History keeps your name.',
         { id: null, basedOn: [], seen: D.shown(this.view, o.key, null), poKey: o.key, state: 'checked', note: l.check, items: { [l.item]: 0 } });
     }
     ask(what, look, text, draft) {
@@ -934,7 +938,7 @@ summary { cursor: pointer; min-height: 44px; display: flex; align-items: center;
     async direct(draft) {
       const errors = await this.save(draft);
       if (!errors) return;
-      this.notice = ['crit', { title: errors[0].title || 'Nothing was saved.', list: this.errorLines(errors) }];
+      this.notice = ['crit', { title: errors[0].title || 'Nothing was saved.', list: this.errorLines(errors, draft.state === 'checked') }];
       this.notices();
       this.top();
     }

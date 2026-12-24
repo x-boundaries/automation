@@ -9,10 +9,11 @@
  * leave and join orders, and now and then someone edits the Sheet by hand. The same game number always plays the same.
  *
  * After every step the page's own path is run (readOrderFile, parseSheet, position). Printed: {games, steps, saves,
- * did, judged, bad, kept}. bad lists what broke a rule: the page stopped, an order was left out, a count that does not
+ * did, judged, pressed, bad, kept}. bad lists what broke a rule: the page stopped, an order was left out, a count that does not
  * add up without a check, an undamaged save not found again, arrived units put back, a check that went though nobody marked
  * it as checked (or, for a reversed receipt, set that item's units), or a delivery whose units to come
- * or arrived differ from its own running count (Truth below; judged says how often one was compared). kept: end states
+ * or arrived differ from its own running count (Truth below; judged says how often one was compared), or a "Mark as checked"
+ * that changes how later units are counted (pressed says how often that was compared). kept: end states
  * for the page test.
  */
 "use strict";
@@ -145,7 +146,7 @@ class World {
   add(rows) { this.sheet.items.push(...rows.items); this.sheet.deliveries.push(rows.delivery); }
 }
 
-const out = { games: GAMES, steps: 0, saves: 0, judged: 0, did: {}, bad: [], kept: [] };
+const out = { games: GAMES, steps: 0, saves: 0, judged: 0, pressed: 0, did: {}, bad: [], kept: [] };
 let game, log;
 function count(what) { out.did[what] = (out.did[what] || 0) + 1; log.push(what); }
 function bad(rule, about) { if (out.bad.length < 5) out.bad.push({ rule, game, about: String(about).slice(0, 400), log: log.slice() }); }
@@ -202,6 +203,25 @@ function save(w, screens) {
   }
   for (const who of people) screens[who] = after;
 }
+/* Settling a check stops the question and nothing else. On a copy of the Sheet the check is marked as checked: it goes, and
+ * every count is the same as without it, now and when 1 or 4 more units of the item arrive. */
+function pressed(w, v, o, l) {
+  const draft = { id: null, basedOn: [], seen: D.shown(v, o.key, null), poKey: o.key, state: "checked", note: l.check, items: { [l.item]: 0 } };
+  if (v.gaps.length) return;
+  const errors = D.checkDraft(v, draft), say = JSON.stringify([o.key, l.item, l.check, l.received]);
+  if (errors.length) { bad("a check cannot be settled", say + JSON.stringify(errors)); return; }
+  const rows = D.draftRows(v, draft, { by: "u-ann", at: D.stamp(w.now()), change: "c-press", id: "d-press" });
+  const marked = D.parseSheet([...w.sheet.deliveries, rows.delivery], [...w.sheet.items, ...rows.items]), left = D.parseSheet(w.sheet.deliveries, w.sheet.items);
+  const counts = (x) => JSON.stringify([x.totals, x.deliveries.map((d) => [d.id, d.items]), x.orders.map((q) => q.lines.map((k) => [q.key, k.item, k.dated, k.undated, k.notComing]))]);
+  for (const more of [0, 1, 4]) {
+    const file = w.file(), line = file.lines.find((r) => r[0] === o.key && r[1] === l.item);
+    if (more) { line[3] += more; file.receipts.push([o.key, l.item, "GR", w.day(), more]); }
+    const [then, plain] = [marked, left].map((sheet) => D.position(D.readOrderFile(file), sheet, w.day()));
+    out.pressed += 1;
+    if (counts(then) !== counts(plain)) bad("settling a check changed how " + more + " more units are counted", say);
+    if (!more && then.orders.find((q) => q.key === o.key).lines.find((k) => k.item === l.item).check === l.check) bad("a settled check still shows", say);
+  }
+}
 function check(w, v) {
   if (v.faults && v.faults.length) bad("an order is left out", JSON.stringify(v.faults));
   for (const o of v.orders) for (const l of o.lines) {
@@ -222,6 +242,7 @@ function check(w, v) {
   w.set.clear();
   w.marked.clear();
   if (w.damaged) return;
+  for (const o of v.orders) for (const l of o.lines) if (D.SETTLED_BY_HAND.includes(l.check)) pressed(w, v, o, l);
   for (const [id, t] of w.truth.deliveries) {
     const o = v.orders.find((x) => x.key === t.poKey), d = v.byId[id];
     if (!o || !w.truth.judges(t.poKey)) continue;

@@ -53,14 +53,15 @@ Google Sheets connections in claude.ai. Nothing is ever written to AutoCount.
 
 Where the data cannot tell, the page does not guess in silence: the item shows a check, until someone settles it. A save
 for another item never clears it, and neither does a change of only a date or a note. First correct the entries that are wrong, then
-select **Mark as checked** beside the item (By order). It changes no count, settles only the check it stands beside, and
-is kept in History with the person's name.
+select **Mark as checked** beside the item (By order). It stops the question and nothing else: it changes no count, now or
+when more units arrive. It settles only the check it stands beside, and is kept in History with the person's name. If the
+item's counts changed while the question was open, nothing is saved and the page shows the new counts.
 
 | Check on the item | Why | What clears it |
 | --- | --- | --- |
-| Receipt reversed in AutoCount | AutoCount's received count went down. The page puts no units back by itself. | **Mark as checked**, setting this item's units on a delivery, or the receipt keyed again. |
+| Receipt reversed in AutoCount | AutoCount's received count went down. The page puts no units back by itself: the entry they came off still shows them as arrived. | The receipt keyed again: it counts where it did before. If it stays reversed, put the units on the delivery they will come with: they are then to come again. If neither fits, **Mark as checked**. It asks again only when more is reversed. |
 | Goods arrived, but it is not clear for which entry | The item or its whole order was missing from AutoCount's file when an entry holding it was changed or removed, and it is back with more received. Or two people saved in the same moment while the hourly file was replaced, and the later save did not know of the units that had just arrived. | **Mark as checked**, also when the item is received in full and no entry holds it. |
-| Goods with no order link used up units marked as not coming here, but may be for another order | The receipt stays on the oldest open order, which has more units marked as not coming than are still open, while another order of the same vendor still waits for the item. That order shows "may be for this one". | If it belongs here: **Mark as checked**, or correct the "not coming" entry. If it belongs to the other order: have the receipt corrected in AutoCount so that it comes from that order; the next hour counts it there. If that is not possible, mark those units as not coming on the other order with a note that says so, then **Mark as checked**. The check on the other order goes with this one. |
+| Goods with no order link used up units marked as not coming here, but may be for another order | The receipt stays on the oldest open order, which has more units marked as not coming than are still open, while another order of the same vendor still waits for units of the item that are not marked as not coming. That order shows "may be for this one". | If it belongs here: **Mark as checked**, or correct the "not coming" entry. If it belongs to the other order: have the receipt corrected in AutoCount so that it comes from that order; the next hour counts it there. If that is not possible, mark those units as not coming on the other order with a note that says so, then **Mark as checked** if the check still shows. The check on the other order goes with this one. |
 | Entries cover more than is still open | The entries never fitted together: two people saved in the same moment, or the order was cut. | Change or remove an entry. There is no button. |
 
 ### Two people at once

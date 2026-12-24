@@ -103,6 +103,8 @@
     file: async function (n) { file = S.files[n]; },
     // Someone edits the Sheet by hand: takes `cut` rows out at a row number and puts empty rows in.
     byhand: async function (tab, row, cut, put) { tabs[tab].splice.apply(tabs[tab], [row - 1, cut].concat(Array.from({ length: put || 0 }, function () { return []; }))); },
+    // A colleague's save lands: {tab: its rows}.
+    colleague: async function (rows) { Object.keys(rows).forEach(function (t) { tabs[t] = tabs[t].concat(rows[t]); }); },
     // Opens made-up Sheets and order files one after the other, looks at each view and opens every form.
     worlds: async function (list) {
       for (var i = 0; i < list.length; i++) {

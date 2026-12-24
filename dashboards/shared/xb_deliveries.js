@@ -15,8 +15,9 @@
  * holds only if a change carries the count of every item its delivery held, items that arrived in full included.
  *
  * Where the data cannot tell, the item shows a check instead of a silent guess. Someone settles it with "Mark as checked"
- * (a row of its own, state "checked", with the check it settles as its note); for a reversed receipt, setting that item's units does it too. A change that only
- * carries the item's count never clears a check.
+ * (a row of its own, state "checked", with the check it settles as its note). That stops the question and nothing else: it
+ * never changes how later receipts are counted. For a reversed receipt, putting its units back on an entry settles it too.
+ * A change that only carries the item's count never clears a check.
  */
 (function (root, factory) {
   "use strict";
@@ -171,7 +172,10 @@
   // ---------- replay
   function total(units) { return sum([...units.values()], (n) => n); }
 
-  /* One order item's received count as the saved changes knew it, and the deliveries of its order. By order item:
+  /* What the saved changes knew of each order item, and the deliveries of its order. By order item:
+   *   levels: {at, now, asOf, checked}. at: the units received that the entries have been counted against. now: the received
+   *     count of the newest save. When a receipt is reversed now goes below at; at stays, so the receipt keyed again takes
+   *     nothing off another entry. checked: the count at which someone marked the reversal as checked, or null.
    *   doubts: {from, asOf}: units received above `from` may have come off the wrong entry. Either a change took the item off
    *     a delivery while the hourly file had no count for it, or a change set its units on an older file than the one before it.
    *   clashes: the entries covered more than was open when they were saved. Units that came after all are no clash.
@@ -203,6 +207,20 @@
       }
     }
 
+    // Someone put units of a reversed receipt back on an entry, own: they are to come again, so they leave what had arrived:
+    // on that entry first, then where the last units came off.
+    putBack(poKey, item, own, units) {
+      if (units <= 0) return;
+      const level = this.level(poKey, item), all = this.ofOrder(poKey).filter((d) => d.arrived.has(item)).sort((a, b) => (b === own) - (a === own) || b.arrived.get(item).upTo - a.arrived.get(item).upTo);
+      level.at -= units;
+      for (const d of all) {
+        const came = d.arrived.get(item), take = Math.min(units, came.units, d === own ? units : Math.max(came.upTo - level.at, 0));
+        units -= take;
+        if (take === came.units) d.arrived.delete(item);
+        else d.arrived.set(item, { units: came.units - take, upTo: Math.min(came.upTo, level.at) });
+      }
+    }
+
     doubt(key, from, asOf) {
       const had = this.doubts.get(key) || { from, asOf };
       this.doubts.set(key, { from: Math.min(had.from, from), asOf: Math.max(had.asOf, asOf) });
@@ -216,14 +234,16 @@
       for (const [item, i] of e.items) {
         const key = e.poKey + "|" + item, level = this.level(e.poKey, item);
         if (settles === "no_link") this.linkChecked.set(key, i.at);
-        if (!level) { this.levels.set(key, { at: i.at, asOf: e.asOf }); continue; }
+        if (!level) { this.levels.set(key, { at: i.at, now: i.at, asOf: e.asOf, checked: null }); continue; }
         this.receive(e.poKey, item, i.at);
-        // stated: this save says what is right for the item now. Else it only carries the item's count along.
-        const stated = settles ? settles === "reversed" : e.state !== "removed" && !bases.some((c) => (was.versions.get(c).get(item) || 0) === i.units);
-        if (stated && i.at < level.at) {
-          if (e.asOf >= level.asOf) level.at = i.at;            // a receipt was reversed and this save restates the rest
-          else if (!settles) this.doubt(key, i.at, level.asOf);   // it did not know of the units that came since its file
-        }
+        // stated: this save sets the item's units. Else it only carries the item's count along.
+        const before = bases.map((c) => was.versions.get(c).get(item) || 0), stated = !settles && e.state !== "removed" && !before.includes(i.units);
+        if (e.asOf >= level.asOf) {
+          level.now = i.at;
+          if (settles === "reversed") level.checked = i.at;
+          else if (level.checked !== null) level.checked = Math.max(level.checked, i.at);   // less than this save knew is a new reversal
+          if (stated) this.putBack(e.poKey, item, was, Math.min(level.at - i.at, Math.max(i.units - Math.max(0, ...before), 0)));
+        } else if (stated && i.at < level.now) this.doubt(key, i.at, level.asOf);           // it did not know of the units that came since its file
         const doubt = this.doubts.get(key);
         // Setting units does not settle a doubt: a save made in the same moment may not have seen the entry it is about.
         if (doubt && e.asOf >= doubt.asOf && (settles === "unsure" || level.at <= doubt.from)) this.doubts.delete(key);   // or nothing had arrived
@@ -250,7 +270,7 @@
       this.deliveries.set(e.id, d);
       const all = this.ofOrder(e.poKey);
       for (const [item, left] of d.left) {
-        const key = e.poKey + "|" + item, over = sum(all, (x) => (x.now.state === "removed" ? 0 : x.left.get(item) || 0)) > Math.max(this.ordered(e.poKey, item) - this.level(e.poKey, item).at, 0);
+        const key = e.poKey + "|" + item, over = sum(all, (x) => (x.now.state === "removed" ? 0 : x.left.get(item) || 0)) > Math.max(this.ordered(e.poKey, item) - this.level(e.poKey, item).now, 0);
         if (!over) this.clashes.delete(key);
         else if (left > (held.get(item) || 0)) this.clashes.add(key);
       }
@@ -288,13 +308,14 @@
   function workOut(book, sheet, day) {
     const ledger = new Ledger((poKey, item) => { const o = book.orders.get(poKey), l = o && o.lines.get(item); return l ? l.ordered : 0; });
     sheet.events.forEach((e) => ledger.apply(e));
-    const saved = new Map([...ledger.levels].map(([k, l]) => [k, l.at]));
+    const saved = new Map([...ledger.levels].map(([k, l]) => [k, l.now]));
     const reversed = new Set(), unsure = new Set();
     for (const [key, level] of ledger.levels) {
       const cut = key.indexOf("|"), poKey = key.slice(0, cut), item = key.slice(cut + 1);
       const order = book.orders.get(poKey), line = order && order.lines.get(item);
       if (!line) continue;
-      if (line.received < level.at && Date.parse(book.asOf) >= level.asOf) reversed.add(key);
+      const known = level.checked === null ? level.at : Math.min(level.checked, level.at);
+      if (line.received < known && Date.parse(book.asOf) >= level.asOf) reversed.add(key);
       if (ledger.doubts.has(key) && line.received > ledger.doubts.get(key).from) unsure.add(key);
       ledger.receive(poKey, item, line.received);
     }
@@ -363,11 +384,11 @@
       orders.push(Object.assign({ key: o.key, no: o.no, vendor: o.vendor, day: o.day, state: o.state, lines: list }, totals(list)));
     }
     // A receipt with no order link stays on the oldest open order, whatever people enter, so it never moves between orders by
-    // itself. Where it used up units marked as not coming there, and a younger order waits for the item, both ask for a check.
+    // itself. Where it used up units marked as not coming there, and another order still waits for some, both ask for a check.
     for (const { order, line } of astray) {
       const last = line.receipts.filter((r) => r.kind === "unlinked").pop().day;
       const others = orders.filter((o) => o.key !== order.key && o.vendor === order.vendor && o.day <= last)
-        .flatMap((o) => o.lines.filter((l) => l.item === line.item && l.open > 0));
+        .flatMap((o) => o.lines.filter((l) => l.item === line.item && l.open > l.notComing));
       if (others.length) for (const [l, check] of [[line, "no_link"], ...others.map((x) => [x, "no_link_other"])]) l.check = l.check || check;
     }
     orders.sort((a, b) => compare(a.vendor, b.vendor) || compare(a.day, b.day) || compare(a.no, b.no));
@@ -407,25 +428,30 @@
 
   /* shown(view, poKey, id, change): what a screen shows that a save rests on, {item: {left, received}}. left: the units
    * to come on delivery id (null: a new one), or on its version `change` when someone picks one of two. received:
-   * AutoCount's count of that order item. A draft carries it as `seen`, taken when the person started. */
+   * AutoCount's count of that order item. dated, undated, notComing: its counts over all entries, which "Mark as checked"
+   * confirms. A draft carries it as `seen`, taken when the person started. */
   function shown(view, poKey, id, change) {
     const own = id ? view.byId[id] : null, order = view.orders.find((o) => o.key === poKey), out = {};
     const version = own && change ? own.choices.find((c) => c.change === change) : null;
-    for (const l of order ? order.lines : []) out[l.item] = { left: 0, received: l.received };
+    for (const l of order ? order.lines : []) out[l.item] = { left: 0, received: l.received, dated: l.dated, undated: l.undated, notComing: l.notComing };
     for (const [item, left] of version ? Object.entries(version.items) : own ? own.items.map((i) => [i.item, i.left]) : []) {
-      out[item] = { left, received: out[item] ? out[item].received : 0 };
+      out[item] = Object.assign({ received: 0 }, out[item], { left });
     }
     return out;
   }
 
   /* changed(view, draft): [] or one error that lists the items whose counts moved since `seen`: units came off (or
    * back to) this delivery, or AutoCount received some of an item whose units the person entered. Saving such a draft
-   * would put arrived units back. */
+   * would put arrived units back. For "Mark as checked": any count of the item, as the person confirms them all. */
   function changed(view, draft) {
     const now = shown(view, draft.poKey, draft.id, draft.pick), seen = draft.seen, items = draft.items || {}, none = { left: 0, received: 0 };
     const list = [...new Set([...Object.keys(seen), ...Object.keys(now), ...Object.keys(items)])].sort().map((item) => ({ item, was: seen[item] || none, now: now[item] || none }));
+    if (draft.state === "checked") {
+      const other = list.filter((m) => m.item in items && ["received", "dated", "undated", "notComing"].some((k) => m.was[k] !== m.now[k]));
+      return other.length ? [{ code: "changed", message: "The counts of this item changed after you opened this. Look at them again, then mark it.", items: other }] : [];
+    }
     const moved = list.filter((m) => m.was.left !== m.now.left
-      || ((draft.state === "checked" ? m.item in items : draft.state !== "removed" && (items[m.item] || 0) !== m.was.left) && m.was.received !== m.now.received));
+      || (draft.state !== "removed" && (items[m.item] || 0) !== m.was.left && m.was.received !== m.now.received));
     return moved.length ? [{ code: "changed", message: "The received count in AutoCount changed after you opened this. Check the units, then save again.", items: moved }] : [];
   }
 
