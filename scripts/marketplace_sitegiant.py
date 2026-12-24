@@ -11,11 +11,11 @@ Files it reads, as downloaded (a workbook, or the zip SiteGiant puts it in):
 - Marketplace Order Return Management: one row per returned item. It is needed because the Shopee report
   does not show a refund that was taken back after the payout.
 
-A person can add one small file (`read_coins`): the Shopee coins of the few orders that need them, because no
-export has them.
+A person can add one small file (`read_coins`): the Shopee coins of the few orders that need them. No export of
+SiteGiant has them; Shopee's own income file does (marketplace_shopee_files.py).
 
 A return has one of four answers: the sale is given back, the sale stands, it is undecided, or it is closed,
-which proves nothing on Shopee. The last two are passed on as such, so that nobody guesses.
+which proves nothing on Shopee by itself. The last two are passed on as such, so that nobody guesses.
 
 Net sale is product price less seller discounts and refunds, plus what the platform pays towards a discount.
 Fees, affiliate commission and shipping are not in it. All amounts here are cents with GST included.
@@ -69,7 +69,8 @@ class SiteGiantOrder:
     listed: bool = False  # the list has any return of this order, whatever its status
     buyer_refund: int = 0  # Shopee only: what the buyer got back for the returns that were given back
     platform_voucher: int = 0  # Shopee only: Shopee's own voucher. The buyer paid that much less, and we did not
-    coins: int = None  # Shopee only: the same for Shopee coins; None when nobody has looked them up
+    coins: int = None  # Shopee only: the same for Shopee coins; None when they are not known
+    after_payout: tuple = ()  # Shopee only, from its own files: (what, cents) of every line after the payout. SiteGiant lacks them
     last_entry: date = None  # Lazada only: the day of its newest entry for this order
     exported: date = field(default=None, compare=False)  # the day of the report it is from, which shows nothing later. None: not known
     # Lazada takes a return back in steps, so its report can hold a part of the sale for a while after the return.

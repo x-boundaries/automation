@@ -1,0 +1,256 @@
+"""Shopee's own two files as an extra check beside SiteGiant: what Shopee took back after the payout.
+
+SiteGiant is the source of the monthly figures. It does not show every deduction Shopee makes after the payout, so
+two files that anyone with the shop's login can download are read beside it: the income workbook ("Income
+released") and the balance report ("My balance"). marketplace_statements.py reads both; this module compares them,
+keeps what earlier runs read, and says how far the check goes. The rules that use it are in marketplace_sales.py.
+
+- The check is done when both files cover the same days without a hole and say the same for every order. Else it is
+  "not done", with the reason. Neither stops the month (owner, 24 Dec 2026): a deduction that was read counts anyway.
+- The last day of the files never counts: a file downloaded on that day lacks what came later.
+- A kind of deduction that nobody has classified is kept as `unknown`, which holds its order.
+
+It reads local files and nothing else (standard library, no network).
+"""
+
+import hashlib
+from collections import Counter
+from dataclasses import dataclass, field, replace
+from datetime import date, timedelta
+from pathlib import Path
+
+import marketplace_statements as ms
+from marketplace_sitegiant import SHOPEE
+
+REFUND, PART_REFUND, REFUND_GIVEN_BACK = "refund", "part refund", "refund given back"
+FEE, COMMISSION, COMPENSATION, UNKNOWN = "return handling fee", "affiliate commission", "compensation", "unknown"
+WHAT = (REFUND, PART_REFUND, REFUND_GIVEN_BACK, FEE, COMMISSION, COMPENSATION, UNKNOWN)
+OF_THE_SALE = (REFUND, PART_REFUND, REFUND_GIVEN_BACK, UNKNOWN)  # the others never change the net sale
+_NAMES = {
+    ms.SHOPEE_LATER_REFUND: REFUND, ms.SHOPEE_PART_REFUND: PART_REFUND, ms.SHOPEE_REFUND_PAID_BACK: REFUND_GIVEN_BACK}
+_KINDS = {ms.HANDLING: FEE, ms.AFFILIATE: COMMISSION, ms.COMPENSATION: COMPENSATION, ms.UNKNOWN: UNKNOWN}
+# The same line can be read twice in different words. The clearer one stays: only the balance report says `part refund`,
+# and a line that was unknown can be known in a later file or after its kind was added.
+_CLEARER = {REFUND: (PART_REFUND,), UNKNOWN: tuple(what for what in WHAT if what != UNKNOWN)}
+_DAY = timedelta(days=1)
+
+
+@dataclass
+class ShopeeFiles:
+    """What Shopee's own files showed, in this run and the ones before. Cents with GST, signed as Shopee books them."""
+
+    lines: dict = field(default_factory=dict)  # order number -> Counter of (day, one of WHAT, cents)
+    first: date = None  # the check is done from this day to `last`, both in full; None when it never was
+    last: date = None
+    reasons: tuple = ("none were given",)  # why this run's files are not the check; empty when they are
+    differences: dict = field(default_factory=dict)  # order number -> (cents in the income file, in the balance report)
+    buyer_paid: dict = field(default_factory=dict)  # order number -> what the buyer paid for the goods, without shipping
+    counted: dict = field(default_factory=dict)  # order number -> `taken_back` when its month was last read
+
+    def taken_back(self, number):
+        """What Shopee took back of the sale after the payout, less what it gave back."""
+        return -sum(cents * times for (_, what, cents), times in self.lines.get(number, {}).items() if what in OF_THE_SALE)
+
+    def with_orders(self, data):
+        """The orders with what Shopee's files know about each: its lines after the payout, and the coins the buyer used."""
+        orders = {}
+        for key, order in data.orders.items():
+            if order.platform == SHOPEE:
+                lines = tuple((what, cents) for (_, what, cents), times in sorted(self.lines.get(order.number, {}).items()) for _ in range(times))
+                order = replace(order, after_payout=lines, coins=self._coins(order) if order.coins is None else order.coins)
+            orders[key] = order
+        return replace(data, orders=orders)
+
+    def _coins(self, order):
+        """What Shopee paid in the buyer's place beside its voucher: coins, and discounts for a way of paying.
+
+        None when that is not known. A buyer can also pay a little more than the goods cost, and nothing says what for.
+        """
+        paid = self.buyer_paid.get(order.number)
+        if paid is None or order.refund or order.net_sale <= 0:
+            return None
+        coins = order.net_sale - order.rebate - order.platform_voucher - paid
+        return coins if coins >= 0 else None
+
+    def says(self, first):
+        """One sentence for finance about the month that starts on `first`."""
+        done = self.first is not None and self.first <= first <= self.last
+        problem = () if self.reasons == ShopeeFiles.reasons else self.reasons
+        why = "; ".join(self.reasons)
+        if done:
+            return f"checked against Shopee's own files up to {_text(self.last)}" + (
+                f". The new files are not used for the check: {why}" if problem else "")
+        if self.first is not None and not problem:
+            why = (f"they start on {_text(self.first)}, after the month began" if self.first > first
+                   else f"they end on {_text(self.last)}, before the month began")
+        return f"not checked against Shopee's own files: {why}"
+
+    # --- kept in reported.json
+    def dump(self):
+        """What the next run needs, or None when no file was ever read."""
+        if self.first is None and not self.lines:
+            return None
+        return {
+            "from": self.first and str(self.first), "to": self.last and str(self.last), "counted": self.counted,
+            "lines": {number: [[str(day), what, cents, times] for (day, what, cents), times in sorted(lines.items())] for number, lines in self.lines.items()}}
+
+    @classmethod
+    def load(cls, raw):
+        """Raise ValueError, TypeError, KeyError or AttributeError when `raw` is not what dump() wrote."""
+        if set(raw) != {"from", "to", "counted", "lines"} or (raw["from"] is None) != (raw["to"] is None):
+            raise ValueError
+        first, last = (raw[k] and date.fromisoformat(raw[k]) for k in ("from", "to"))
+        lines = {}
+        for number, kept in raw["lines"].items():
+            lines[number] = Counter({(date.fromisoformat(day), what, cents): times for day, what, cents, times in kept})
+            if any(what not in WHAT or type(cents) is not int or type(times) is not int for (_, what, cents), times in lines[number].items()):
+                raise ValueError
+        if not all(type(cents) is int for cents in raw["counted"].values()):
+            raise ValueError
+        return cls(lines, first, last, counted=raw["counted"])
+
+
+def read(paths, before):
+    """Read this run's files beside what the runs `before` kept. Whatever is wrong with a file ends up in `reasons`."""
+    if not paths:
+        return before
+    return _Reader(before).read(paths)
+
+
+class _Reader:
+    """Reads one run's files. Every problem is collected, so that one bad file does not hide the next."""
+
+    def __init__(self, before):
+        self._before, self._reasons = before, []
+
+    def read(self, paths):
+        incomes, balances = [], []
+        for path in self._once(paths):
+            try:
+                if ms.is_balance_report(path):
+                    balances.append(ms.read_shopee_balance(path))
+                else:
+                    ms.read_shopee([path])  # alone first, so that the others still count when this one cannot be read
+                    incomes.append(path)
+            except ms.StatementError as error:
+                self._reasons.append(str(error))
+        income = self._income(incomes)
+        self._reasons += sorted({text for balance in balances for text in balance.unknown})
+        in_balance = _all_lines(balance.lines for balance in balances)
+        in_income = _all_lines([{number: order.lines for number, order in income.orders.items()}] if income else [])
+        days, differences = self._check(income, balances, in_income, in_balance)
+        first, last = self._range_with_before(days) if not self._reasons else (self._before.first, self._before.last)
+        lines = dict(self._before.lines)
+        if not self._reasons:  # these files are right about their days, whatever was read of them before
+            lines = {number: Counter({line: times for line, times in kept.items() if not days[0] <= line[0] <= days[1]}) for number, kept in lines.items()}
+        for number in in_income.keys() | in_balance.keys():
+            found = (Counter({line: times for line, times in amounts.get(number, {}).items() if line[1]}) for amounts in (in_income, in_balance))
+            lines[number] = _joined(lines.get(number, Counter()), _both(*found, differ=number in differences))
+        lines = {number: kept for number, kept in lines.items() if kept}
+        paid = {number: order.buyer_paid - sum(line.cents for line in order.named("Shipping Fee Paid by Buyer"))
+                for number, order in (income.orders if income else {}).items() if order.buyer_paid is not None}
+        return ShopeeFiles(lines, first, last, tuple(self._reasons), differences, paid, self._before.counted)
+
+    def _once(self, paths):
+        seen = {}
+        for path in paths:
+            name = Path(path).name
+            try:
+                checksum = hashlib.sha256(Path(path).read_bytes()).hexdigest()
+            except OSError:
+                self._reasons.append(f"{name}: cannot be read")
+                continue
+            if checksum in seen:
+                self._reasons.append(f"{name} is the same file as {seen[checksum]}")
+            else:
+                seen[checksum] = name
+                yield path
+
+    def _income(self, paths):
+        try:
+            return ms.read_shopee(paths) if paths else None
+        except ms.StatementError as error:
+            self._reasons.append(str(error))
+            return None
+
+    def _check(self, income, balances, in_income, in_balance):
+        """((first day, last day) both files cover in full, {the orders they differ on: ...})."""
+        if not income or not balances:
+            missing = [text for text, there in (("the income file", income), ("the balance report", balances)) if not there]
+            if not self._reasons:
+                self._reasons.append(f"{missing[0]} is missing")
+            return None, {}
+        ranges = [self._range(periods, text) for periods, text in ((income.covered, "income file"), ([b.period for b in balances], "balance report"))]
+        first, last = max(start for start, _ in ranges), min(end for _, end in ranges) - _DAY
+        if first > last:
+            self._reasons.append("the two files have no full day in common")
+            return None, {}
+        differences = _differences(in_income, in_balance, first, last)
+        if differences:
+            names = ", ".join(f"..{number[-4:]}" for number in sorted(differences))
+            self._reasons.append(f"the income file and the balance report differ on {len(differences)} order{'' if len(differences) == 1 else 's'} ({names})")
+        before = self._before
+        if before.first is not None:
+            for end, start in ((before.last, first), (last, before.first)):
+                if start > end + _DAY:
+                    self._reasons.append(f"no files cover {_text(end + _DAY)} to {_text(start - _DAY)}")
+        return (first, last), differences
+
+    def _range_with_before(self, days):
+        """The checked days grow, and never have a hole."""
+        first, last = days
+        return (first, last) if self._before.first is None else (min(first, self._before.first), max(last, self._before.last))
+
+    def _range(self, periods, text):
+        first, last = min(start for start, _ in periods), max(end for _, end in periods)
+        for start, end in ms.Statement(SHOPEE, {}, last, covered=tuple(periods)).missing_days(first, last):
+            self._reasons.append(f"no {text} covers {_text(start)} to {_text(end)}")
+        return first, last
+
+
+def _all_lines(files):
+    """{order number: Counter of (day, one of WHAT or "" for the payout, cents)}. A line in two files counts once."""
+    found = {}
+    for lines in files:
+        for number, amounts in lines.items():
+            one = Counter()
+            for line in amounts:
+                one[(line.day, _NAMES.get(line.name) or _KINDS.get(line.kind, "") if line.name not in ms.SHOPEE_COLUMNS else "", line.cents)] += 1
+            found[number] = found.get(number, Counter()) | one
+    return found
+
+
+def _joined(one, other):
+    """Both, with a line that is in both counted once, in the clearer words."""
+    lines = one | other
+    for (day, what, cents), times in list(lines.items()):
+        lines[(day, what, cents)] = times - sum(lines[(day, clearer, cents)] for clearer in _CLEARER.get(what, ()))
+    return +lines
+
+
+def _both(income, balance, differ):
+    """What the two files show for one order.
+
+    When they differ, a line that only one of them has still counts. When each has a line that the other lacks, they can
+    be two versions of one deduction: nobody knows which is right, so it is unknown, and as large as the larger one.
+    """
+    lines = _joined(income, balance)
+    if not differ or lines.total() == max(income.total(), balance.total()):
+        return lines
+    larger = min(income, balance, key=lambda one: sum(cents * times for (_, _, cents), times in one.items()))
+    unknown = Counter()
+    for (day, what, cents), times in larger.items():
+        unknown[(day, UNKNOWN if what in OF_THE_SALE else what, cents)] += times
+    return unknown
+
+
+def _differences(in_income, in_balance, first, last):
+    """The orders whose money from `first` to `last` is not the same in both files."""
+    def total(lines, number):
+        return sum(cents * times for (day, _, cents), times in lines.get(number, {}).items() if first <= day <= last)
+    totals = {number: (total(in_income, number), total(in_balance, number)) for number in in_income.keys() | in_balance.keys()}
+    return {number: pair for number, pair in totals.items() if pair[0] != pair[1]}
+
+
+def _text(day):
+    return f"{day.day} {day:%B %Y}"

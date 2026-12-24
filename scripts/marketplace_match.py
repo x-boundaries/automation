@@ -25,7 +25,9 @@ in marketplace_sales.py, the reader in marketplace_sitegiant.py:
 
     python scripts/marketplace_match.py --settings S.json --out FOLDER --autocount-read-on 2026-12-22 \
         --month 2026-11 --sitegiant-payments shopee.zip lazada.zip [...] --sitegiant-returns returns.xlsx [...] \
-        --previous LAST_FOLDER --sales-lines sales_lines_2026-08.csv [...]
+        --previous LAST_FOLDER --sales-lines sales_lines_2026-08.csv [...] [--shopee-files income.xlsx balance.xlsx]
+
+`--shopee-files` adds Shopee's own two files as an extra check (marketplace_shopee_files.py). No month needs them.
 
 Exit codes: 0 every order has a reason, 1 at least one has none, 2 stopped and wrote nothing.
 See docs/marketplace_returns.md.
@@ -47,6 +49,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import marketplace_sales  # noqa: E402
+import marketplace_shopee_files  # noqa: E402
 import marketplace_statements as ms  # noqa: E402
 from marketplace_sitegiant import COINS_COLUMNS, SiteGiantFiles, read_coins  # noqa: E402
 
@@ -990,14 +993,15 @@ def run_sales(args):
             raise MatchError("--out is the folder of the last run; choose a new folder, so that what was reported stays")
         reported = marketplace_sales.Reported.load(_read_text(previous / marketplace_sales.REPORTED_FILE, "the last run"))
     coins = {**reported.coins, **(read_coins(args.shopee_coins) if args.shopee_coins else {})}
-    data = SiteGiantFiles(args.sitegiant_payments, args.sitegiant_returns, coins).read()
+    shopee_files = marketplace_shopee_files.read(args.shopee_files, reported.shopee_files)
+    data = shopee_files.with_orders(SiteGiantFiles(args.sitegiant_payments, args.sitegiant_returns, coins).read())
     checksums = {path: hashlib.sha256(Path(path).read_bytes()).hexdigest() for path in (*args.sitegiant_payments, *args.sitegiant_returns)}
     again = [Path(path).name for path, checksum in checksums.items() if checksum in reported.files]
     extract = read_sales_files(args.sales_lines, set(settings.platforms), settings.created_from, read_on)
     shopee = settings.platforms["Shopee"]
     comparer = marketplace_sales.Comparer(settings.gst_percent, shopee["refund_line_code"], shopee["bundle_code"])
     old_files = any(checksums[path] in reported.files for path in args.sitegiant_payments)
-    rule = marketplace_sales.ConfirmRule(settings.return_days, data.newest_returns, read_on, old_files, data.newest_entry)
+    rule = marketplace_sales.ConfirmRule(settings.return_days, data.newest_returns, read_on, old_files, data.newest_entry, shopee_files)
     sales = marketplace_sales.MonthlySales(data, extract.orders, Booked(), comparer, month, reported, tuple(PLATFORM_KEYS), rule)
     if sales.months[0].first < settings.created_from:
         raise MatchError(f"AutoCount holds full orders from {settings.created_from} only, so {sales.months[0]} cannot be compared")
@@ -1023,6 +1027,9 @@ def _print_sales(sales, newest_returns, read_on, again):
         print(f"Orders of other months in the payment reports, not used: {sales.not_used}")
     for month, platform in sales.figures:
         print(f"{month} {platform}: {sales.status(month, platform)}{'' if sales.is_over(month) else ', the month is not over'}")
+        checked = sales.shopee_check(month, platform)
+        if checked:
+            print(f"  {checked}")
         for reason, (orders, _) in sales.reasons(month, platform).items():
             print(f"  {orders:5d}  {reason}")
         for what, (orders, _) in sales.not_final(month, platform).items():
@@ -1030,6 +1037,14 @@ def _print_sales(sales, newest_returns, read_on, again):
         for why, orders in sales.still_open(month, platform).items():
             if why not in marketplace_sales.NOT_FINAL:
                 print(f"         {orders} order{'' if orders == 1 else 's'} still open: {why}")
+        waiting = [f"..{c.number[-4:]}" for c in sales.of(month, platform) if marketplace_sales.CLOSED_RETURN in c.not_final]
+        if waiting:
+            many = "s wait for Shopee's own files past their" if len(waiting) > 1 else " waits for Shopee's own files past its"
+            print(f"  {len(waiting)} order{many} return time: {', '.join(waiting)}; the amount is in not_final.csv")
+        not_taken = [f"..{c.number[-4:]}" for c in sales.of(month, platform) if c.own_files == marketplace_sales.NOT_TAKEN]
+        if not_taken:
+            print(f"  CHECK: {len(not_taken)} return{'' if len(not_taken) == 1 else 's'} on SiteGiant's list for which Shopee's own files "
+                  f"show no deduction: {', '.join(not_taken)}")
         changed = sales.changed_after_confirmed(month, platform)
         if changed:
             print(f"  CHECK: {changed} order{'' if changed == 1 else 's'} changed after Confirmed; see changed_after_confirmed.csv")
@@ -1051,6 +1066,9 @@ def _print_sales(sales, newest_returns, read_on, again):
     for (month, platform), orders in sales.late_returns().items():
         many = ("s", "have") if orders > 1 else ("", "has")
         print(f"  CHECK: {orders} {platform} order{many[0]} of {month} {many[1]} a new return on the list, but this run does not read that month. Run {month} again")
+    for month, orders in sales.late_deductions().items():
+        print(f"  CHECK: Shopee's own files show a deduction for {orders} order{'' if orders == 1 else 's'} of {month}, "
+              f"but this run does not read that month. Run {month} again")
     for (month, platform), (orders, reasons, can_settle) in sales.left_open().items():
         many = "s of {} are" if orders > 1 else " of {} is"
         then = f"Run {month} again" if can_settle else f"A new run cannot settle {'them' if orders > 1 else 'it'} yet"
@@ -1133,11 +1151,13 @@ def main(argv=None):
     sitegiant.add_argument("--sitegiant-returns", nargs="+", default=[], help="marketplace order return exports")
     sitegiant.add_argument("--shopee-coins", metavar="FILE",
                            help=f"CSV file with the columns {','.join(COINS_COLUMNS)}, for the orders the last try named; later runs remember them")
+    sitegiant.add_argument("--shopee-files", nargs="+", default=[], metavar="FILE",
+                           help="Shopee's own income workbooks and balance reports, an extra check; only the newest are needed, later runs remember the rest")
     sitegiant.add_argument("--month", metavar="YYYY-MM", help="the month to report, which stays Provisional until it is over; the two before it are checked for late changes")
     sitegiant.add_argument("--previous", metavar="FOLDER", help="the result folder of the last run")
     sitegiant.add_argument("--first-run", action="store_true", help="there is no last run, so late changes cannot be shown")
     args = parser.parse_args(argv)
-    from_sitegiant = args.sitegiant_payments or args.sitegiant_returns or args.shopee_coins or args.month or args.previous or args.first_run
+    from_sitegiant = args.sitegiant_payments or args.sitegiant_returns or args.shopee_coins or args.shopee_files or args.month or args.previous or args.first_run
     if from_sitegiant:
         if args.shopee or args.lazada or args.statements_to:
             parser.error("SiteGiant's exports and the platforms' statements are two different checks; run them one at a time")

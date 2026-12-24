@@ -30,7 +30,9 @@ It is offline and read only: it reads files you exported and writes into one new
    python scripts\marketplace_match.py --settings C:\private\marketplace_match.json --out C:\private\sales_2026-11 --previous C:\private\sales_2026-10 --month 2026-11 --autocount-read-on 2026-12-22 --sitegiant-payments C:\private\shopee_09.zip C:\private\shopee_10.zip C:\private\shopee_11.zip C:\private\lazada_09.zip C:\private\lazada_10.zip C:\private\lazada_11.zip --sitegiant-returns C:\private\returns_all.xlsx --sales-lines C:\private\sales_lines_2026-08.csv C:\private\sales_lines_2026-09.csv C:\private\sales_lines_2026-10.csv C:\private\sales_lines_2026-11.csv C:\private\sales_lines_2026-12.csv
    ```
 
-5. When the screen says `still open: the Shopee coins the buyer used are not known`, look those few orders up and run again. See [Shopee coins](#shopee-coins).
+   Add Shopee's own two files at the end when you have them: `--shopee-files C:\private\income.xlsx C:\private\balance.xlsx`. See [Shopee's own files](#shopees-own-files-an-extra-check).
+
+5. When the screen says `still open: the Shopee coins the buyer used are not known`, give Shopee's own files, or look those few orders up, and run again. See [Shopee coins](#shopee-coins).
 
 - **`--previous`** is the result folder of the last run. The very first time, give `--first-run` instead. Then the earlier months may be left out.
 - **`--out`** must be a new folder each time, so that what was reported stays.
@@ -38,9 +40,58 @@ It is offline and read only: it reads files you exported and writes into one new
 
 The zip files can be used as downloaded. They and the results hold real orders, and the return list can hold remarks from customers: keep them in a private folder. The results hold no names, addresses or phone numbers.
 
+### Shopee's own files, an extra check
+
+SiteGiant is the source of the monthly figures, and no month needs Shopee's files to become Confirmed (owner decision, 24 December 2026). They are an extra check, because SiteGiant does not show every amount that Shopee takes back after the payout.
+
+**Each week, download these two from Shopee**, both for the same days:
+
+| File | Name as downloaded |
+| --- | --- |
+| Income released, with all its sheets | `Income.released.sg.<from>_<to>.xlsx` |
+| My Balance transaction report | `my_balance_transaction_report.shopee.<from>_<to>.xlsx` |
+
+- **From:** the day after the one in `checked against Shopee's own files up to <day>`. The very first time: the first day of the oldest month you report. Files may overlap: the same line in two files counts once.
+- **To:** yesterday. The last day of the files never counts, because a file made on that day lacks what came later.
+- Give them with `--shopee-files`, in any order. Later runs remember what they showed through `--previous`, so only the newest files are needed.
+- Keep them as downloaded in the private folder. They hold real orders.
+
+**What the check does:**
+
+- **It adds up:** for every order, the income file (`Income` and `Adjustment`) must equal the balance report to the cent. The report's own running balance and totals must add up too, so a missing line is found.
+- **Money taken back that SiteGiant does not show** is taken off the net sales of its order.
+  - For a part of the goods, Shopee takes back the same part of what it had paid out. That part comes off when it fits some of the units on the invoice, to the cent.
+  - When it is all that was left of the payout, or a refund on an order with one unit, the whole sale comes off.
+- **The same return on SiteGiant's list counts once.** SiteGiant's figure stays, and the deduction only confirms it.
+- **Money that Shopee gave back again** leaves the sale as it was.
+- **Anything else is named and never guessed.** The sale stays in net sales, and the order stays Provisional with `Shopee took money back after the payout, and nothing proves for which goods`. Look at that order in Shopee.
+- **A closed return settles** once the check has passed the return time of its order: by the deduction, or as a sale that stands when there is none.
+- **Late charges get a name:** a late affiliate commission, for example, is no unknown adjustment any more.
+- **The coins** come from the income file. See [Shopee coins](#shopee-coins).
+
+**What it says.** Under each Shopee month on the screen, and in the last column of `monthly_sales.csv`, there is one sentence: `checked against Shopee's own files up to <day>`, or `not checked against Shopee's own files: <reason>`.
+
+- The month's mark does not depend on that sentence. A deduction that was read counts, also when the check is not done.
+- A deduction on an order that was Confirmed before is a `Changed after Confirmed` line.
+
+| Reason why the check is not done | What to do |
+| --- | --- |
+| `none were given`, `the income file is missing`, `the balance report is missing` | Give both files |
+| `no income file covers <days>`, `no balance report covers <days>`, `no files cover <days>` | Download those days too |
+| `they start on <day>, after the month began` | Give older files as well |
+| `they end on <day>, before the month began` | Give newer files |
+| `<file> is the same file as <file>` | Give each file once |
+| `the income file and the balance report differ on <n> orders` | Download both again. If they still differ, look at the named orders in Shopee. `shopee_own_files.csv` has both amounts |
+| `unknown line`, unknown sheets or columns | Shopee has something new. Find out what it means, then add it in `scripts/marketplace_statements.py` |
+| `the balance after each line does not add up`, `the lines do not add up to the report's own totals` | The file was changed or is not complete. Download it again |
+
+Vouchers that Shopee pays back to the shop and marketing packages belong to no order, so they are in no figure here.
+
 ### Shopee coins
 
-Some old orders can only settle when it is known how many Shopee coins the buyer used. SiteGiant shows them on the order page, but not in any export. Nothing is guessed: until the coins are given, the order stays Provisional.
+Some old orders can only settle when it is known how many Shopee coins the buyer used. SiteGiant shows them on the order page, but not in any export. **Shopee's income file has what the buyer paid, so with [Shopee's own files](#shopees-own-files-an-extra-check) nobody looks them up.** Nothing is guessed: until the coins are known, the order stays Provisional.
+
+Look them up by hand only without those files, or when the buyer paid more than the goods cost: then the file does not tell the coins either.
 
 1. Open `sitegiant_orders.csv` and filter `Still open` on `Shopee coins`. It is a few orders a month.
 2. Open each order in SiteGiant and read `Platform Coins`.
@@ -56,7 +107,7 @@ Some old orders can only settle when it is known how many Shopee coins the buyer
 
 - **Later runs remember them** through `--previous`, so the next file needs only the new orders. A number that was typed wrong is corrected by giving that order again.
 - **An order that is not in the file** is not known. It is never taken as 0.
-- **Another reader** (see [Adding another source later](#adding-another-source-later)) can bring the coins itself. Then this file is not needed.
+- **Coins typed by hand win** over the ones from Shopee's income file.
 
 ### What it writes
 
@@ -65,13 +116,14 @@ Some old orders can only settle when it is known how many Shopee coins the buyer
 | `net_sales.csv` | **The table for finance.** Net sales of every month reported so far, by channel, each Provisional or Confirmed. A change after Confirmed is a line of its own |
 | `net_sales_by_day.csv` | The same per day |
 | `changed_after_confirmed.csv` | Every order that changed after it was Confirmed: the Confirmed amount, the amount now and the change |
-| `monthly_sales.csv` | One row per month and channel: SiteGiant's net sales, AutoCount's, the difference, the change since the last run, and Provisional or Confirmed |
+| `monthly_sales.csv` | One row per month and channel: SiteGiant's net sales, AutoCount's, the difference, the change since the last run, Provisional or Confirmed, and how far Shopee was checked against its own files |
 | `why_different.csv` | The difference split by reason. The lines add up to it exactly |
 | `sitegiant_orders.csv` | Every order: net sale on both sides, reason, returns, fees, affiliate commission, shipping and payout, Provisional or Confirmed, and what is still open |
 | `not_final.csv` | What can still move, per month and channel: the number of orders, the amount, and whether it is `taken out` of the net sales figure, `still in` it or `not in it yet`. No line means that these exports show nothing open, as long as the screen shows no `CHECK` line and the exit code is 0. A buyer can still start a new return, so it does not mean that the month can never change |
+| `shopee_own_files.csv` | Every Shopee order for which Shopee's own files show money taken back, or differ from each other: the amount, what it is, and what came off net sales for it |
 | `late_changes.csv` | Every order whose net sale is not what the last run reported, and what changed |
 | `marketplace_net_sales.json` | The same figures and marks for the Performance Hub, page Sales & margin, view Marketplace net sales. Copy it into the finance folder that the Hub reads; the tool does not copy it. It has order numbers, so finance only |
-| `reported.json` | What this run reported, what is Confirmed, the Shopee coins given so far, and a checksum of each SiteGiant file that this run and the runs before it read, for the next run. Do not edit it |
+| `reported.json` | What this run reported, what is Confirmed, the Shopee coins known so far, what Shopee's own files showed, and a checksum of each SiteGiant file that this run and the runs before it read, for the next run. Do not edit it |
 
 The screen shows counts and dates only. Exit codes are the same as for the other check: 0 every order has a reason, 1 at least one has none, 2 stopped and nothing written.
 
@@ -100,7 +152,7 @@ A **day** becomes Confirmed when none of its orders is open. A **month** becomes
 
 **`return_days`** is the usual return time in days, one number in the settings. It was set from the returns on file: the days from the order to the start of its return, for every return where the money went back. The number covers all of them on Shopee and Lazada, plus a few days. Look at it again when many `Changed after Confirmed` lines appear. A larger number is safer and confirms later.
 
-**A month can wait for a few orders for a long time**, for example for a closed Shopee return, or for a part return whose Shopee coins nobody has looked up. `Orders still open` in `net_sales.csv` shows how many orders the month waits for, and `sitegiant_orders.csv` shows which ones and why. When that is 0 and the month is over but still Provisional, a payment report of an earlier run was given again: the screen has a `CHECK` line for it. The tool never confirms an order because of its age alone, or because its amount is small.
+**A month can wait for a few orders for a long time**, for example for a closed Shopee return without Shopee's own files, or for a part return whose Shopee coins are not known. `Orders still open` in `net_sales.csv` shows how many orders the month waits for, and `sitegiant_orders.csv` shows which ones and why. When that is 0 and the month is over but still Provisional, a payment report of an earlier run was given again: the screen has a `CHECK` line for it. The tool never confirms an order because of its age alone, or because its amount is small.
 
 **A month is read three times:** in its own run and in the two after it. When it still has open orders after that, every later run says so with a [`CHECK` line](#when-it-stops), until they are settled.
 
@@ -117,12 +169,13 @@ Nobody checks old orders by hand, and there is no cut-off by amount (owner decis
 
 **What these rules do not settle.** The order stays Provisional, and `Still open` says why:
 
-- **`return closed on the list`:** see [What a return status means](#what-a-return-status-means).
+- **`return closed on the list`:** give [Shopee's own files](#shopees-own-files-an-extra-check) past the return time of the order. The screen names these orders, and `not_final.csv` has the amount.
+- **`Shopee took money back after the payout`:** look at the order in Shopee. Its own files do not prove which goods it was for.
 - **`the order has a platform rebate too`:** no part return of such an order has been seen yet, so nobody knows how Shopee shares the rebate.
 - **`the buyer's refund does not fit what the buyer paid`:** the refund is 0 or more than the buyer paid. First check the coins, if you typed them.
 - **`the payment report with this order was exported before the return time was over`:** export that month again and run again. For Lazada's share of a refund, the return time starts at the order's last entry.
 - **`Lazada's reports do not reach the day its share is final: give its newest payment report too`:** exporting the order's own month again does not help, because its orders have no new entries. Export the Lazada report of the newest month again and give it as well. The file of the last run does not count, because the tool has read it before.
-- **An adjustment that nobody can explain**, also beside a part return: look at the order in Shopee.
+- **An adjustment that nobody can explain**, also beside a part return: give Shopee's own files, which name it, or look at the order in Shopee.
 
 The tool asks for the coins only when they can settle the order.
 
@@ -133,7 +186,7 @@ None of these rules makes a credit note or suggests one.
 - **Net sale:** product price less seller discounts and returns, plus what the platform pays towards a discount. Platform fees, affiliate commission and shipping are not in it. Without GST.
 - **Month:** the order date decides, on both sides. A return or credit note counts in the month of its order. The platforms' own statements go by payout date, so their month totals differ.
 - **Difference:** SiteGiant minus AutoCount. A minus means that AutoCount is too high.
-- **Refunds after the payout:** Shopee's payment report does not show them. They come from the return list. When everything that was sold came back, the whole sale is taken off. For a part, [the rule](#how-old-orders-settle) turns what the buyer got back into our refund. Shopee's own income file does not show our refund either: there the fees we get back are already taken off.
+- **Refunds after the payout:** Shopee's payment report does not show them. They come from the return list, and from [Shopee's own files](#shopees-own-files-an-extra-check) when they are given. When everything that was sold came back, the whole sale is taken off. For a part, [the rule](#how-old-orders-settle) turns what the buyer got back into our refund. Shopee's own income file does not show our refund either: there the fees we get back are already taken off.
 - **Estimates:** without the coins, a part return is an **estimate**: the item's price on the AutoCount invoice after the order's discounts. An item that was cancelled and credited before delivery is left out of that sum. The real refund can differ, because Shopee gives a discount only to the items that qualify. `not_final.csv` shows how many orders and how much.
 - **A credit note for a part return:** the rule was within a few cents on most orders it was tested on, but not on all. If AutoCount gets a credit note for another amount, the order ends as `no reason found` and a person must check it.
 - **Returns on Lazada:** Lazada's payment report decides whether money went back, and how much. What only the return list has stays in net sales and is shown in `not_final.csv`. The price of the refund tells which goods it was for. When goods with the same price fit, the ones on the return list count.
@@ -153,7 +206,7 @@ None of these rules makes a credit note or suggests one.
 | `BUYER_RETURN_ITEM`, `SELLER_AGREE_RETURN` | Lazada | Undecided. Given back once the payment report has taken back the price of those items |
 | `PROCESSING` | Shopee | Undecided, unless nothing is left of the sale |
 | `CANCELLED` | Shopee | The sale stands |
-| `CLOSED` | Shopee | **Proves nothing.** Shopee took money back for a return that the list calls closed, and SiteGiant does not show it. The sale stays in net sales and the order stays Provisional, with all that is left of it in `not_final.csv`, until the tool reads Shopee's own deductions (planned) |
+| `CLOSED` | Shopee | **Proves nothing.** Shopee took money back for a return that the list calls closed, and SiteGiant does not show it. The sale stays in net sales and the order stays Provisional, with all that is left of it in `not_final.csv`, until [Shopee's own files](#shopees-own-files-an-extra-check) go past its return time |
 | `REFUND_REJECT`, `REQUEST_CANCEL` | Lazada | The sale stands, for that return only |
 
 - **Shopee's payment report cannot decide alone.** It leaves out refunds after the payout, so a refund of 0 there proves nothing.
@@ -206,7 +259,9 @@ These `CHECK` lines on the screen do not stop the run:
 - **`CHECK: the month and <n> days changed after Confirmed`:** see the `Changed after Confirmed` lines in `net_sales.csv` and `net_sales_by_day.csv`, and tell finance too. It can appear without the line above. Example: an order came back before its month was Confirmed, and was sold after all.
 - **`CHECK: <n> orders of <month> have a new return on the list, but this run does not read that month`:** a run reads only its month and the two before it, so the figure of that older month does not show the return. Export the payment reports of that month again first, and those of the two months before it when they were reported: files that an earlier run read confirm nothing. The first result folders kept only the files of the last run, so the tool cannot always warn you about the September 2026 reports. Always export them again before you run September again. Then run the older month again with `--month <month>`: give those new exports, the newest return list, and the newest result folder as `--previous`. Use the new folder as `--previous` in the next run.
 - **`CHECK: <n> orders of <month> are still open, but this run does not read that month`:** no later run settles them by itself. The lines under it say what they wait for. When that can be over by now, run the older month again as in the line above, **and export the newest Lazada payment report again and give it too**: how long Lazada has booked nothing is counted to the newest entry in the reports given, and a report that an earlier run read confirms nothing. When a person must look first (an adjustment, the coins), do that first. A Provisional month stays so until then, and its figure is right for what is known.
-  - **`A new run cannot settle it yet`** instead of `Run <month> again`: only closed Shopee returns are left, they are still closed on the return list of this run, and none of these orders has a new return. Do not run the month again for them. They wait until the tool can read Shopee's own deductions. That is planned as a step of its own, and no export from SiteGiant shows them today.
+  - **`A new run cannot settle it yet`** instead of `Run <month> again`: only closed Shopee returns are left, they are still closed on the return list of this run, none of these orders has a new return, and Shopee's own files do not go past their return time yet. Do not run the month again for them. Give newer files with `--shopee-files`: the line changes to `Run <month> again` once they go far enough.
+- **`CHECK: Shopee's own files show a deduction for <n> orders of <month>, but this run does not read that month`:** run that month again in the same way.
+- **`CHECK: <n> returns on SiteGiant's list for which Shopee's own files show no deduction`:** the return is taken off net sales, because SiteGiant is the source, but Shopee took nothing back although the return time is over. Look at the order in Shopee: the sale may stand.
 - **`CHECK: that is old`:** the channel's newest return on the list is more than 3 days older than the AutoCount files, or it has none. Press Sync and export the whole list again. If nothing newer appears, the channel had no newer return, and its latest orders stay Provisional until it has one.
 - **`CHECK: ... the same file as in an earlier run`:** an old export was given again, so it cannot show a later change. Export that month again.
 - **`CHECK: <n> orders are twice in one payment file and count once`:** the two rows are the same. If they were two real payments, the order's sale is too low: compare it with the order in SiteGiant.

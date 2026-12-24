@@ -8,6 +8,7 @@ Files it reads:
 - Shopee "Income released" workbook. Sheet `Income`: one `Order` row per order and refund; the
   `Sku` rows repeat the same money per product and are skipped. Sheet `Adjustment`: what Shopee
   takes back or charges after the payout. It is not on `Income`, so both are read.
+- Shopee "My balance" transaction report: every line of the shop's Shopee wallet, with the balance after it.
 - Lazada income report, as downloaded (`;` or `,` CSV, or the Income Overview workbook), or the
   workbook finance joins them into. All have one row per fee.
 
@@ -25,6 +26,7 @@ Exit codes: 0 equal, 1 different, 2 stopped. It writes no file and shows no orde
 import argparse
 import csv
 import io
+import re
 import sys
 import xml.etree.ElementTree as ET
 import zipfile
@@ -80,6 +82,7 @@ SHOPEE_COLUMNS = {
 }
 SHOPEE_TOTAL = "Total Released Amount (S$)"
 SHOPEE_AFTER_AMOUNTS = "Username (Buyer)"
+SHOPEE_BUYER_PAID = "Amount Paid By Buyer"
 # Every sheet of the workbook. The first two only repeat or split money that is on `Income`.
 SHOPEE_SHEETS = ("Summary", "Service Fee Details", "Income", "Adjustment")
 ADJUSTMENT_COLUMNS = (
@@ -100,6 +103,26 @@ for _name in ("Compensation as Parcel was Lost", "Logistics Related Compensation
 SHOPEE_ADJUSTMENTS[(ADJUSTMENT_WITH_REASON, "(MP) Refund (Return & Refund)")] = (SHOPEE_REFUND_PAID_BACK, COMPENSATION)
 # Charges and payments that come after the payout, so the plugin cannot have had them on the invoice.
 SHOPEE_LATER_KINDS = {name: kind for name, kind in SHOPEE_ADJUSTMENTS.values() if kind != RETURN}
+
+BALANCE_SHEET = "Transaction Report"
+BALANCE_COLUMNS = (
+    "Date", "Transaction Type", "Description", "Order ID", "Money Direction", "Amount", "Status", "Balance After Transactions")
+BALANCE_DONE = "Transaction Completed"
+BALANCE_PAYOUT = "Order Income"
+BALANCE_ADJUSTMENT = "Adjustment"
+BALANCE_OTHER_TYPES = ("Withdrawals", "Seller Balance Payment")  # money that belongs to no order
+SHOPEE_PART_REFUND = "Refund for a part quantity after the payout"
+UNKNOWN = "unknown"
+# The balance report has its own words for what the Adjustment sheet shows. A description starts with one of these.
+BALANCE_ADJUSTMENTS = {
+    "Wallet adjustment for order # due to Return/Refund after escrow release": (SHOPEE_LATER_REFUND, RETURN),
+    "(MP) Deduction (Return Refund) for order #": (SHOPEE_PART_REFUND, RETURN),
+    "(MP) Refund (Return & Refund) for order #": (SHOPEE_REFUND_PAID_BACK, COMPENSATION),
+    "(MP) Returns Quality Check Handling Fee for order #": ("Returns Quality Check Handling Fee", HANDLING),
+    "Deduction of Affiliate Marketing Solution commission fee for Order #": (SHOPEE_LATER_AFFILIATE, AFFILIATE),
+    "Compensation as Parcel was Lost": ("Compensation as Parcel was Lost", COMPENSATION),
+    "Logistics Related Compensation": ("Logistics Related Compensation", COMPENSATION),
+}
 
 LAZADA_FEES = {
     ITEM_SOLD: SALE,
@@ -187,6 +210,7 @@ class Order:
     number: str
     created: date
     lines: list = field(default_factory=list)
+    buyer_paid: int = None  # Shopee only: cents, shipping included. None when the file does not say, or not clearly
 
     @property
     def last(self):
@@ -217,6 +241,15 @@ class Statement:
                 gaps.append((reached + day, min(start, last + day) - day))
             reached = max(reached, end)
         return gaps
+
+
+@dataclass
+class Balance:
+    """Shopee's balance report. `lines` has only what belongs to an order: its number -> a list of Amount."""
+
+    period: tuple  # (From day, To day)
+    lines: dict
+    unknown: list  # what each line is that this module does not know, without its order number
 
 
 def ex_gst(cents, gst_percent):
@@ -368,7 +401,7 @@ def export_tables(path):
 def read_shopee(paths):
     """Read one or more Shopee income workbooks into a Statement."""
     payouts = {}  # (order, refund id, payout day) -> (created, amounts by name)
-    adjustments, covered = Counter(), []
+    adjustments, covered, buyer_paid = Counter(), [], {}
     for path in paths:
         name = Path(path).name
         header = None
@@ -392,6 +425,8 @@ def read_shopee(paths):
             record = (to_day(get("Order Creation Date"), where), amounts)
             if payouts.setdefault(key, record) != record:
                 raise StatementError(f"{where}: this order has two different payouts for the same day")
+            if SHOPEE_BUYER_PAID in header and get(SHOPEE_BUYER_PAID):
+                buyer_paid.setdefault(order, set()).add(to_cents(get(SHOPEE_BUYER_PAID), f"{where}, {SHOPEE_BUYER_PAID}"))
         if header is None:
             raise StatementError(f"{name}: the Income sheet is empty")
         found, period = _shopee_adjustments(path)
@@ -407,6 +442,8 @@ def read_shopee(paths):
         if number not in orders:
             orders[number] = Order("Shopee", number, _shopee_day(number))
         orders[number].lines.extend([Amount(day, name, kind, cents)] * count)
+    for number, amounts in buyer_paid.items():
+        orders[number].buyer_paid = next(iter(amounts)) if len(amounts) == 1 else None
     return _statement("Shopee", orders, covered)
 
 
@@ -451,6 +488,78 @@ def _shopee_adjustments(path):
     if period is None or period[0] > period[1]:
         raise StatementError(f"{name}: the Adjustment sheet does not state its From and To dates")
     return found, period
+
+
+def is_balance_report(path):
+    """Whether a workbook is Shopee's balance report, told by its sheet."""
+    name = Path(path).name
+    try:
+        with zipfile.ZipFile(path) as archive:
+            return BALANCE_SHEET in _Workbook(archive).sheets
+    except (zipfile.BadZipFile, OSError, KeyError, ET.ParseError):
+        raise StatementError(f"{name}: not a readable workbook") from None
+
+
+def read_shopee_balance(path):
+    """Read one balance report. A line of a kind that is not known is passed on as UNKNOWN; a file with a hole stops."""
+    name = Path(path).name
+
+    def pick(book):
+        unknown = [sheet for sheet in book.sheets if sheet != BALANCE_SHEET]
+        if unknown:
+            raise StatementError(f"{name}: unknown sheets {unknown}; find out what they hold before the next run")
+        return BALANCE_SHEET
+
+    facts, rows, in_details = {}, [], False
+    for n, cells in enumerate(_workbook_rows(path, pick), 1):
+        row = [cells.get(i, "").strip() for i in range(max(cells, default=0) + 1)]
+        while row and not row[-1]:
+            row.pop()
+        if in_details:
+            if row:
+                rows.append((f"{name} row {n}", row + [""] * (len(BALANCE_COLUMNS) - len(row))))
+        elif row[:1] == [BALANCE_COLUMNS[0]]:
+            if tuple(row) != BALANCE_COLUMNS:
+                raise StatementError(f"{name}: these are not the columns of a balance report; find out what is new before the next run")
+            in_details = True
+        elif row and len(row) > 1:
+            facts[row[0]] = row[1:]
+    if not in_details or not all(text in facts for text in ("From", "To", "Total Money In", "Total Money Out")):
+        raise StatementError(f"{name}: this is not a complete balance report")
+    period = to_day(facts["From"][0], f"{name}, From"), to_day(facts["To"][0], f"{name}, To")
+    _check_balance(name, rows, sum(to_cents(facts[text][3], f"{name}, {text}") for text in ("Total Money In", "Total Money Out")))
+    lines, unknown = {}, []
+    for where, (day, kind, text, number, _, amount, status, _) in rows:
+        number = "" if number == "-" else _identifier(number)
+        plain = re.sub(rf"#?{re.escape(number)}", "#", text) if number else text
+        what = _balance_kind(kind, plain, number) if status == BALANCE_DONE else None
+        if what is None:
+            unknown.append(f"unknown line {kind!r}, {plain.replace('#', '..')!r}" + (f" with status {status!r}" if status != BALANCE_DONE else ""))
+            what = UNKNOWN, UNKNOWN
+        if number:
+            lines.setdefault(number, []).append(Amount(to_day(day, where), *what, to_cents(amount, where)))
+    return Balance(period, lines, unknown)
+
+
+def _check_balance(name, rows, total):
+    """Every line has the balance after it, newest first, so a line that is not there leaves a jump."""
+    amounts = [(to_cents(row[5], where), to_cents(row[7], where)) for where, row in rows]
+    for (cents, after), (_, before) in zip(amounts, amounts[1:]):
+        if before + cents != after:
+            raise StatementError(f"{name}: the balance after each line does not add up, so a line is missing or was changed; download it again")
+    if sum(cents for cents, _ in amounts) != total:
+        raise StatementError(f"{name}: the lines do not add up to the report's own totals; download it again")
+
+
+def _balance_kind(kind, text, number):
+    """(name, kind) of a line, or None when nobody has looked at it yet. `text` is the description with # for the order number."""
+    if kind == BALANCE_PAYOUT and number:
+        return BALANCE_PAYOUT, SALE
+    if kind in BALANCE_OTHER_TYPES and not number or kind == BALANCE_ADJUSTMENT and not number:
+        return kind, OTHER  # a marketing package, a reward: money of the shop, not of an order
+    if kind == BALANCE_ADJUSTMENT:
+        return next((what for start, what in BALANCE_ADJUSTMENTS.items() if text.startswith(start)), None)
+    return None
 
 
 def _shopee_day(number):
