@@ -1346,6 +1346,7 @@ class LabelAndAlertTests(unittest.TestCase):
                            if n["name"] == "Validate Notice Request")["parameters"]["jsCode"]
         settings = {"accounts_inbox": "accounts@example.com", "accounts_lead": "lead@example.com",
                     "director": "director@example.com", "live_kinds": "", "owner": "owner@example.com",
+                    "buying_lead": "buying@example.com",
                     "sales_lead": "sales@example.com", "test_mode": True, "test_recipient": "ops@example.com"}
         self.assertIn("INTAKE_TRIAL:", notice_code)
         for kind in ["INTAKE_TRIAL"]:

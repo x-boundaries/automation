@@ -1243,7 +1243,8 @@ NOTICE_SETTINGS = {"spreadsheet_id": SHEET_ID, "sheet_tab": "Approvals", "page_u
 def notice_accepted(request: dict) -> dict:
     config = {"test_mode": False, "live_kinds": "AP_APPROVE,AP_POSTED", "test_recipient": "ops-inbox@example.com",
               "director": "director@example.com", "accounts_lead": "accounts-lead@example.com",
-              "accounts_inbox": "accounts@example.com", "sales_lead": "sales-lead@example.com", "owner": "owner@example.com"}
+              "accounts_inbox": "accounts@example.com", "sales_lead": "sales-lead@example.com", "owner": "owner@example.com",
+              "buying_lead": "buying-lead@example.com"}
     return out(ACCOUNTS, "Validate Notice Request", [config],
                {"When Called By Another Workflow": [request], "Notice Settings": [config]})[0]
 
