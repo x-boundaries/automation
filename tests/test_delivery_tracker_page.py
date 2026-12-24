@@ -191,7 +191,36 @@ def scenarios():
     cancelled = order_file([(k, no, d, v, 1 if k == 101 else c, lines) for k, no, d, v, c, lines in BOOK], as_of="2026-12-22T15:20:06+08:00")
     plain["part-cancelled"] = {"files": [later, cancelled], "tabs": mixed, "steps": [
         order, ["file", 1], ["click", "#reloadBtn"], ["click", "[data-remove='d-one']"], ["click", "#askOk"], ["file", 0], ["click", "#reloadBtn"], ["shot", "back"],
-        ["click", "[data-change='d-two']"], ["set", "#fDate", "2027-01-21"], SAVE]}
+        ["click", "[data-check='101|TEE-S']"], ["shot", "asked"], ["click", "#askOk"], ["shot", "checked"], ["click", "[data-tab=history]"]]}
+    # The same check, but a colleague changes the units while the question is open.
+    fewer = change("d-two", 2, 101, "2027-01-20", {"TEE-S": (1, 4)}, by="u-ben", based="c-two-1")
+    plain["asked-late"] = dict(plain["part-cancelled"], steps=[*plain["part-cancelled"]["steps"][:10], ["colleague", {"Deliveries": [fewer[0]], "Delivery items": fewer[1]}], ["click", "#askOk"], order])
+    # The receipt of those 4 TEE-S is reversed, then keyed again. In between someone saves for the TEE-M, from a fresh screen or from one opened before.
+    book = [(k, no, d, v, c, dict(lines, **({"TEE-S": (10, 0)} if k == 101 else {}))) for k, no, d, v, c, lines in BOOK]
+    down, again = order_file(book, as_of="2026-12-22T15:25:06+08:00"), order_file(
+        [(k, no, d, v, c, dict(lines, **({"TEE-S": (10, 4)} if k == 101 else {}))) for k, no, d, v, c, lines in BOOK],
+        receipts=((103, "0012", "PI", date(2026, 12, 18), 6), (101, "TEE-S", "GR", date(2026, 12, 22), 4)), as_of="2026-12-22T15:28:06+08:00")
+    reload, moved = ["click", "#reloadBtn"], [["click", "[data-change='d-one']"], ["set", "#fDate", "2027-01-11"], SAVE]
+    back = [["file", 2], reload, ["shot", "again"]]
+    for name, steps in (("fresh", [["file", 1], reload, ["click", "[data-change='d-one']"], ["set", "#fDate", "2027-01-12"], SAVE, ["shot", "saved"], *back]),
+                        ("open", [["click", "[data-change='d-one']"], ["file", 1], ["set", "#fDate", "2027-01-12"], SAVE, ["shot", "saved"], *back]),
+                        ("checked", [["file", 1], reload, ["click", "[data-check='101|TEE-S']"], ["shot", "asked"], ["click", "#askOk"], ["shot", "saved"], *back]),
+                        ("units", [["file", 1], reload, ["click", "[data-change='d-one']"], ["click", "[data-pick='TEE-S']"], ["set", "[data-units='TEE-S']", "4"], SAVE, ["shot", "saved"], *back])):
+        plain["reversed-" + name] = {"files": [later, down, again], "tabs": mixed, "steps": [order, *moved, *steps]}
+    # All 4 TEE-S ordered arrive while the item is off the order and the delivery is changed. No entry holds it, and none can.
+    few = {n: [(k, no, d, v, c, {"TEE-M": (20, 0), **({} if n == "off" else {"TEE-S": (4, 4 if n == "back" else 0)})} if k == 101 else lines) for k, no, d, v, c, lines in BOOK] for n in ("on", "off", "back")}
+    plain["stuck"] = {"files": [order_file(few["on"]), order_file(few["off"], as_of="2026-12-22T15:20:06+08:00"), order_file(few["back"], as_of="2026-12-22T15:28:06+08:00")],
+                      "tabs": tabs(change("d-one", 1, 101, "2027-01-08", {"TEE-S": (4, 0), "TEE-M": (5, 0)})), "steps": [
+        ["file", 1], reload, order, ["click", "[data-change='d-one']"], ["click", "#pickNone"], ["set", "[data-units='TEE-M']", "5"], SAVE, ["file", 2], reload, ["shot", "back"],
+        ["click", "[data-check='101|TEE-S']"], ["click", "#askOk"]]}
+    # Order 101's 20 TEE-M are not coming. 20 then arrive with no order link, and order 102 waits for 12.
+    plain["nolink"] = {"files": [now, order_file(unlinked=[("TEE-M", "Example Outdoor Co", date(2026, 12, 22), 20)], as_of="2026-12-22T15:20:06+08:00")], "steps": [order, ["file", 1], reload,
+        ["shot", "came"], ["click", "[data-check='101|TEE-M']"], ["click", "#askOk"]],
+        "tabs": tabs(change("d-old", 1, 101, "", {"TEE-M": (20, 0)}, state="not_coming", note="Discontinued"), change("d-new", 1, 102, "2026-12-20", {"TEE-M": (12, 0)}))}
+    # 8 of 10 are not coming, in two entries. 4 arrive after all. Then one entry's note is changed.
+    plain["twodrops"] = {"files": [now, later], "tabs": tabs(change("d-one", 1, 101, "", {"TEE-S": (4, 0)}, state="not_coming", note="Discontinued"),
+                                                              change("d-two", 1, 101, "", {"TEE-S": (4, 0)}, state="not_coming", note="Discontinued", by="u-ben")),
+                         "steps": [order, ["file", 1], reload, ["shot", "came"], ["click", "[data-change='d-one']"], ["set", "#fNote", "Vendor confirmed"], SAVE]}
     # Faults of the page itself, at the first read, at the check before a save and right after it.
     entry = [order, ["click", "[data-add='101']"], ["set", "#fDate", "2027-01-15"], ["click", "#pickAll"], SAVE]
     for name, what, at, steps in (("load", "all", 1, []), ("check", "all", 2, entry), ("rows", "rows", 2, entry), ("after", "all", 3, entry), ("draw", "draw", 1, []), ("draw-after", "draw", 3, entry),
@@ -418,8 +447,63 @@ class PageInChrome(unittest.TestCase):
     def test_an_entry_removed_while_its_order_was_cancelled_asks_for_a_check_when_the_order_is_back(self):
         r = self.one("part-cancelled")
         self.assertIn("Goods arrived, but it is not clear for which entry: check", r["shots"]["back"]["view"])
-        self.assertIn("Saved.", r["notices"])
+        self.assertIn("TEE-S on PO-FAKE-01: 4 of 10 received, 2 with a date, 4 with no date yet, 0 not coming.", r["shots"]["asked"]["ask"])
+        self.assertIn("Marked as checked.", r["shots"]["checked"]["notices"])
+        self.assertNotIn("not clear for which entry", r["shots"]["checked"]["view"])
+        self.assertIn("Ann Example Marked as checked PO-FAKE-01 Example Outdoor Co TEE-S", r["rows"][0])
+
+    REVERSED = "TEE-S: Receipt reversed in AutoCount: check"
+
+    def test_a_save_for_another_item_keeps_the_reversed_check_and_the_receipt_keyed_again_right(self):
+        for name in ("fresh", "open"):
+            r = self.one("reversed-" + name)
+            with self.subTest(name):
+                self.assertIn("Saved.", r["shots"]["saved"]["notices"])
+                self.assertIn(self.REVERSED, r["shots"]["saved"]["view"])
+                self.assertNotIn(self.REVERSED, r["shots"]["again"]["view"])
+                self.assertEqual(r["shots"]["again"]["deliveries"], ["12 Jan 2027 Part arrived 5 units to come, 4 arrived", "20 Jan 2027 Upcoming 6 units to come"])
+
+    def test_settling_a_reversed_receipt_leaves_the_receipt_keyed_again_right(self):
+        asked = self.one("reversed-checked")["shots"]["asked"]["ask"]
+        self.assertIn("If the receipt is keyed again, it counts where it did before.", asked)
+        for name, said, first in (("checked", "Marked as checked.", "5 units to come, 4 arrived"), ("units", "Saved.", "9 units to come")):
+            r = self.one("reversed-" + name)
+            with self.subTest(name):
+                self.assertIn(said, r["shots"]["saved"]["notices"])
+                self.assertNotIn(self.REVERSED, r["shots"]["saved"]["view"])
+                self.assertEqual([d.split(" ", 3)[3].replace("Part arrived ", "").replace("Upcoming ", "") for d in r["shots"]["saved"]["deliveries"]], [first, "6 units to come"])
+                self.assertEqual(r["deliveries"], ["11 Jan 2027 Part arrived 5 units to come, 4 arrived", "20 Jan 2027 Upcoming 6 units to come"])
+                self.assertNotIn(self.REVERSED, r["view"])
+
+    def test_counts_that_changed_after_the_question_cannot_be_confirmed(self):
+        r = self.one("asked-late")
+        self.assertIn("2 with a date, 4 with no date yet", r["shots"]["asked"]["ask"])
+        self.assertIn("Nothing was saved.", r["notices"])
+        self.assertIn("with a date was 2, now 1; with no date yet was 4, now 5", r["notices"])
+        self.assertIn("not clear for which entry", r["view"])
+
+    def test_the_check_of_an_item_no_entry_holds_can_be_cleared(self):
+        r = self.one("stuck")
+        self.assertIn("TEE-S: Goods arrived, but it is not clear for which entry: check", r["shots"]["back"]["view"])
+        self.assertIn("Marked as checked.", r["notices"])
         self.assertNotIn("not clear for which entry", r["view"])
+
+    def test_a_receipt_with_no_link_on_units_not_coming_asks_for_a_check_on_both_orders(self):
+        r = self.one("nolink")
+        here, there = "TEE-M: Goods with no order link used up units marked as not coming here", "TEE-M: Goods with no order link were counted on another order"
+        self.assertIn(here, r["shots"]["came"]["view"])
+        self.assertIn(there, r["shots"]["came"]["view"])
+        self.assertIn("20 Dec 2026 Late 2 days 12 units to come", r["shots"]["came"]["deliveries"], "nothing moved to the later order")
+        self.assertIn("Marked as checked.", r["notices"])
+        for text in (here, there):
+            self.assertNotIn(text, r["view"])
+
+    def test_not_coming_units_that_came_after_all_blame_nobody(self):
+        r = self.one("twodrops")
+        self.assertEqual((r["shots"]["came"]["tiles"][4], r["tiles"][4]), ("6", "6"))
+        self.assertIn("Saved.", r["notices"])
+        for snap in (r["shots"]["came"], r):
+            self.assertNotIn("cover more than is still open", snap["view"] + snap["notices"])
 
     def test_every_view_and_form_opens_on_randomly_played_sheets(self):
         worlds = self.one("worlds")["worlds"]

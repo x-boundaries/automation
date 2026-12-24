@@ -3,14 +3,17 @@
  * node delivery_tracker_random_play.js <xb_deliveries.js> <games> [first game] [keep every nth end state]
  *
  * Each game is one made-up Sheet and order file. Three people date units, mark them as not coming, change, remove and
- * settle entries, from fresh and from old screens, alone and in the same moment. Between saves goods arrive (linked, by
+ * settle entries and mark checks as checked, from fresh and from old screens, alone and in the same moment, also when one of
+ * them read the hourly file before it was replaced. Between saves goods arrive (linked, by
  * invoice, with no order link) or are reversed, orders are cut, raised, renumbered, cancelled, closed or gone, items
  * leave and join orders, and now and then someone edits the Sheet by hand. The same game number always plays the same.
  *
  * After every step the page's own path is run (readOrderFile, parseSheet, position). Printed: {games, steps, saves,
- * did, judged, bad, kept}. bad lists what broke a rule: the page stopped, an order was left out, a count that does not
- * add up without a check, an undamaged save not found again, arrived units put back, or a delivery whose units to come
- * or arrived differ from its own running count (Truth below; judged says how often one was compared). kept: end states
+ * did, judged, pressed, bad, kept}. bad lists what broke a rule: the page stopped, an order was left out, a count that does not
+ * add up without a check, an undamaged save not found again, arrived units put back, a check that went though nobody marked
+ * it as checked (or, for a reversed receipt, set that item's units), or a delivery whose units to come
+ * or arrived differ from its own running count (Truth below; judged says how often one was compared), or a "Mark as checked"
+ * that changes how later units are counted (pressed says how often that was compared). kept: end states
  * for the page test.
  */
 "use strict";
@@ -56,6 +59,9 @@ class World {
     this.missed = false;          // an order or item was missing from the file for a while, so its count was not known
     this.sheet = { deliveries: [D.DELIVERY_HEADERS.slice()], items: [D.ITEM_HEADERS.slice()] };
     this.unlinked = [];
+    this.before = null;           // the hourly file before the last change
+    this.checks = new Map();      // "order|item" -> {check, received} as last shown
+    this.set = new Set(); this.marked = new Set();   // "order|item" whose units someone set, and those marked as checked, since then
     this.orders = [1, 2, 3].map((n) => ({ key: String(100 + n), no: "PO-FAKE-0" + n, vendor: n === 3 ? 1 : 0, day: "2026-11-0" + n, state: "", gone: false,
       lines: new Map(ITEMS.filter(() => rnd(4) > 0).map((i) => [i, { ordered: 4 + rnd(9), receipts: [] }])) }));
   }
@@ -76,11 +82,12 @@ class World {
       unlinked_fields: ["item", "vendor", "day", "units"], unlinked: this.unlinked, counts: {} };
   }
   look() { if (!this.damaged) this.truth.read(D.readOrderFile(this.file())); }
-  view() { return D.position(D.readOrderFile(this.file()), D.parseSheet(this.sheet.deliveries, this.sheet.items), this.day()); }
+  view(file) { return D.position(D.readOrderFile(file || this.file()), D.parseSheet(this.sheet.deliveries, this.sheet.items), this.day()); }
 
   // ---- AutoCount
   change() {
     const o = pick(this.orders), item = pick(ITEMS), line = o.lines.get(item), what = rnd(20);
+    this.before = this.file();
     this.hour += 1 + rnd(3);
     if (what < 9 && line) { line.receipts.push({ kind: rnd(4) ? "GR" : "PI", day: this.day(), units: 1 + rnd(5) }); return "arrive"; }
     if (what === 9) { this.unlinked.push([item, rnd(2), this.day(), 1 + rnd(4)]); return "arrive, no order link"; }
@@ -114,7 +121,11 @@ class World {
   draft(v) {
     const open = v.orders.filter((o) => o.state === "open"), mine = v.deliveries.filter((d) => d.state !== "removed"), kind = rnd(9);
     const base = (d, version) => ({ id: d.id, basedOn: d.heads, seen: D.shown(v, d.poKey, d.id, version), poKey: d.poKey });
-    const clash = v.deliveries.filter((d) => d.choices.length);
+    const clash = v.deliveries.filter((d) => d.choices.length), waits = v.orders.flatMap((o) => o.lines.filter((l) => D.SETTLED_BY_HAND.includes(l.check)).map((l) => [o, l]));
+    if (waits.length && rnd(3) === 0) {
+      const [o, l] = pick(waits);
+      return { did: "mark as checked", id: null, basedOn: [], seen: D.shown(v, o.key, null), poKey: o.key, state: "checked", note: l.check, items: { [l.item]: 0 } };
+    }
     if (clash.length && rnd(2)) {
       const d = pick(clash), c = pick(d.choices);
       return Object.assign(base(d, c.change), { did: "keep", pick: c.change, state: c.state, date: c.date, note: c.note, items: Object.fromEntries(Object.entries(c.items).filter(([, n]) => n > 0)) });
@@ -135,27 +146,41 @@ class World {
   add(rows) { this.sheet.items.push(...rows.items); this.sheet.deliveries.push(rows.delivery); }
 }
 
-const out = { games: GAMES, steps: 0, saves: 0, judged: 0, did: {}, bad: [], kept: [] };
+const out = { games: GAMES, steps: 0, saves: 0, judged: 0, pressed: 0, did: {}, bad: [], kept: [] };
 let game, log;
 function count(what) { out.did[what] = (out.did[what] || 0) + 1; log.push(what); }
 function bad(rule, about) { if (out.bad.length < 5) out.bad.push({ rule, game, about: String(about).slice(0, 400), log: log.slice() }); }
 
 function save(w, screens) {
-  const people = rnd(6) ? [pick(PEOPLE)] : PEOPLE.slice(0, 2), fresh = w.view(), sent = [];
+  const people = rnd(6) ? [pick(PEOPLE)] : PEOPLE.slice(0, 2), fresh = w.view(), sent = [], stale = [];
+  // Two in the same moment: the hourly file may be replaced between their reads. Either one's rows can land last.
+  const older = people.length > 1 && w.before && rnd(2) ? pick(people) : null, received = (book, r) => { const o = book.orders.get(r[0]), l = o && o.lines.get(r[1]); return l ? l.received : null; };
   for (const who of people) {
-    const screen = rnd(3) ? fresh : screens[who] || fresh, draft = w.draft(screen);
+    const read = who === older ? w.view(w.before) : fresh, screen = who === older || rnd(3) ? read : screens[who] || read, draft = w.draft(screen);
     screens[who] = screen;
     if (!draft) continue;
-    const errors = D.checkDraft(fresh, draft);
+    const errors = D.checkDraft(read, draft);
     if (errors.length) { count("refused: " + errors[0].code); continue; }
     // A save that only moves a date holds what is still to come now, whatever the screen showed.
     if (draft.did === "new date") {
-      const left = new Map(fresh.byId[draft.id].items.map((i) => [i.item, i.left]));
+      const left = new Map(read.byId[draft.id].items.map((i) => [i.item, i.left]));
       for (const [item, n] of Object.entries(draft.items)) if (n !== left.get(item)) bad("arrived units put back", item);
     }
-    const rows = D.draftRows(fresh, draft, { by: who, at: D.stamp(w.now()), change: w.id("c"), id: w.id("d") });
+    const rows = D.draftRows(read, draft, { by: who, at: D.stamp(w.now()), change: w.id("c"), id: w.id("d") });
     sent.push(rows);
-    w.truth.saved(rows.delivery[0], draft);
+    if (draft.state !== "checked") w.truth.saved(rows.delivery[0], draft);
+    for (const [item, n] of Object.entries(draft.seen)) if (!["checked", "removed"].includes(draft.state) && !draft.pick && (draft.items[item] || 0) !== n.left) w.set.add(draft.poKey + "|" + item);
+    if (draft.state === "checked") Object.keys(draft.items).forEach((item) => w.marked.add(draft.poKey + "|" + item + "|" + draft.note));
+    if (who === older) {
+      // My own count of what this save did not know. The page must say so where it matters; from then on the order is not judged.
+      const now = D.readOrderFile(w.file()), then = D.readOrderFile(w.before), order = now.orders.get(draft.poKey), was = then.orders.get(draft.poKey);
+      const items = new Set([...(order ? order.lines.keys() : []), ...(was ? was.lines.keys() : [])]);
+      if ([...items].some((item) => received(now, [draft.poKey, item]) !== received(then, [draft.poKey, item]))) {
+        w.missed = true; w.truth.stop(draft.poKey);
+        count("saved on an older file");
+        stale.push({ rows, left: Object.fromEntries((fresh.byId[rows.delivery[0]] || { items: [] }).items.map((i) => [i.item, i.left])) });
+      }
+    }
     out.saves += 1;
     count(draft.did + (people.length > 1 ? ", same moment" : ""));
   }
@@ -165,9 +190,37 @@ function save(w, screens) {
   for (const rows of sent) {
     const o = D.outcome(after, rows);
     // After a cell was changed by hand the page may say that the Sheet holds other values, but never that nothing is there.
-    if (!["saved", "over", "two_changes"].concat(w.damaged ? ["changed_by_sheet"] : []).includes(o.result)) bad("an undamaged save is not found again", JSON.stringify(o));
+    if (!["saved", "over", "two_changes"].concat(stale.length || people.length > 1 ? ["still"] : [], w.damaged ? ["changed_by_sheet"] : []).includes(o.result)) bad("an undamaged save is not found again", JSON.stringify(o));
+  }
+  // Units that arrived after an older file was read, and that a save above it has counted, may not go back onto its delivery unseen.
+  const counted = (key, item, n, rows) => w.sheet.items.slice(0, w.sheet.items.indexOf(rows.items[0])).some((r) => r[2] === item && r[4] === n && w.sheet.deliveries.some((x) => x[14] === r[0] && x[3] === key));
+  for (const { rows, left } of w.damaged ? [] : stale) for (const [, id, item, , at] of rows.items) {
+    const d = after.byId[id], o = after.orders.find((x) => x.key === rows.delivery[3]), l = o && o.lines.find((x) => x.item === item);
+    if (!l || l.received <= at || !counted(rows.delivery[3], item, l.received, rows)) continue;
+    const now = (d ? d.items.find((i) => i.item === item) : null) || { left: 0 };
+    // The other person's save of the same delivery, on the newer file, may have landed last. Both versions are then shown.
+    if (now.left > (left[item] || 0) && !l.check && !d.choices.length) bad("a save on an older file put arrived units back, and no check", JSON.stringify([id, item, now.left, l]));
   }
   for (const who of people) screens[who] = after;
+}
+/* Settling a check stops the question and nothing else. On a copy of the Sheet the check is marked as checked: it goes, and
+ * every count is the same as without it, now and when 1 or 4 more units of the item arrive. */
+function pressed(w, v, o, l) {
+  const draft = { id: null, basedOn: [], seen: D.shown(v, o.key, null), poKey: o.key, state: "checked", note: l.check, items: { [l.item]: 0 } };
+  if (v.gaps.length) return;
+  const errors = D.checkDraft(v, draft), say = JSON.stringify([o.key, l.item, l.check, l.received]);
+  if (errors.length) { bad("a check cannot be settled", say + JSON.stringify(errors)); return; }
+  const rows = D.draftRows(v, draft, { by: "u-ann", at: D.stamp(w.now()), change: "c-press", id: "d-press" });
+  const marked = D.parseSheet([...w.sheet.deliveries, rows.delivery], [...w.sheet.items, ...rows.items]), left = D.parseSheet(w.sheet.deliveries, w.sheet.items);
+  const counts = (x) => JSON.stringify([x.totals, x.deliveries.map((d) => [d.id, d.items]), x.orders.map((q) => q.lines.map((k) => [q.key, k.item, k.dated, k.undated, k.notComing]))]);
+  for (const more of [0, 1, 4]) {
+    const file = w.file(), line = file.lines.find((r) => r[0] === o.key && r[1] === l.item);
+    if (more) { line[3] += more; file.receipts.push([o.key, l.item, "GR", w.day(), more]); }
+    const [then, plain] = [marked, left].map((sheet) => D.position(D.readOrderFile(file), sheet, w.day()));
+    out.pressed += 1;
+    if (counts(then) !== counts(plain)) bad("settling a check changed how " + more + " more units are counted", say);
+    if (!more && then.orders.find((q) => q.key === o.key).lines.find((k) => k.item === l.item).check === l.check) bad("a settled check still shows", say);
+  }
 }
 function check(w, v) {
   if (v.faults && v.faults.length) bad("an order is left out", JSON.stringify(v.faults));
@@ -179,8 +232,17 @@ function check(w, v) {
     if (l.dated + l.notComing + l.undated !== l.open && !l.check) bad("a line does not add up and has no check", say);
     if (l.check === "unsure") { count("said it is not sure"); w.truth.stop(o.key); }
     if (l.check === "unsure" && !w.missed && !w.damaged) bad("not sure, though no count was ever missing", say);
+    if (l.check === "no_link") count("no order link, not coming");
+    const key = o.key + "|" + l.item, had = w.checks.get(key);
+    if (had && !w.damaged && ["reversed", "unsure"].includes(had.check) && !["reversed", "unsure"].includes(l.check) && !l.offOrder && l.received === had.received && !w.marked.has(key + "|" + had.check) && !(had.check === "reversed" && w.set.has(key))) {
+      bad("a check went though nobody settled it", say);
+    }
+    w.checks.set(key, { check: l.check, received: l.received });
   }
+  w.set.clear();
+  w.marked.clear();
   if (w.damaged) return;
+  for (const o of v.orders) for (const l of o.lines) if (D.SETTLED_BY_HAND.includes(l.check)) pressed(w, v, o, l);
   for (const [id, t] of w.truth.deliveries) {
     const o = v.orders.find((x) => x.key === t.poKey), d = v.byId[id];
     if (!o || !w.truth.judges(t.poKey)) continue;
