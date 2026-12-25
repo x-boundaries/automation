@@ -394,7 +394,7 @@ document.querySelector("[role=tab]").onclick = () => {
   add(row, "text", page.label, 100, 300);
   buttons(row, page.row);
   // The table's own pager: two unnamed icons that are never the preview's download.
-  buttons(document.body, [["other", "", 600, 700], ["other", "", 660, 700]]);
+  buttons(document.body, [["other", "", 600, page.pagerTop], ["other", "", 660, page.pagerTop]]);
 };
 </script>"""
 
@@ -410,13 +410,13 @@ class RenderPageTests(unittest.TestCase):
         self.clicked: list[str] = []
 
     def acquire(self, *, row_buttons, preview, requested_row="2", file_name="bill.pdf", pdf_label=LABEL_NEW,
-                asks_again=False) -> str:
+                asks_again=False, pager_top=700, clock_speed=15) -> str:
         self.clicked.clear()
         self.destination = self.root / f"tenant-{time.monotonic_ns()}.pdf"
         self.pdf = tounicode_pdf("TAX INVOICE", pdf_label)
         html = PORTAL_PAGE.replace("__PAGE__", json.dumps({
             "renderPath": RENDER_PATH, "requestedRow": requested_row, "label": LABEL_NEW, "row": row_buttons,
-            "preview": preview, "fileName": file_name, "asksAgain": asks_again,
+            "preview": preview, "fileName": file_name, "asksAgain": asks_again, "pagerTop": pager_top,
             "pdf": base64.b64encode(self.pdf).decode("ascii"),
         }))
         clicked = self.clicked
@@ -438,8 +438,8 @@ class RenderPageTests(unittest.TestCase):
                                 (list_document([row(LABEL_NEW, "2026-08", row_id="2")]), "application/json"))
         adapter = tenant.TenantBillAdapter(http, renderer)
         candidate = adapter.inventory(50).candidates[0]
-        # The renderer's own 30 second waits pass 15 times faster, so a refusal does not hold the suite.
-        quick = SimpleNamespace(monotonic=lambda: time.monotonic() * 15)
+        # The renderer's own 20 and 30 second waits pass 15 times faster, so a refusal does not hold the suite.
+        quick = SimpleNamespace(monotonic=lambda: time.monotonic() * clock_speed)
         with mock.patch.object(portal_module, "PlaywrightPortal", MadeUpPortal), mock.patch.object(tenant, "time", quick):
             return adapter.acquire(candidate, self.destination)
 
@@ -455,6 +455,13 @@ class RenderPageTests(unittest.TestCase):
                 self.assertEqual(f"{LABEL_NEW}.pdf", self.acquire(row_buttons=row_buttons, preview=preview))
                 self.assertEqual(self.pdf, self.destination.read_bytes())
                 self.assertEqual(["view", "download"], self.clicked)
+
+    def test_two_unnamed_icons_low_on_the_table_page_are_not_taken_for_the_preview(self) -> None:
+        # The preview opens a moment after the row button is pressed; until then only the table page is there.
+        # At real speed, so a slow machine cannot use up the wait for "Download" before the preview opens.
+        self.assertEqual(f"{LABEL_NEW}.pdf",
+                         self.acquire(row_buttons=NEW_ROW, preview=NEW_PREVIEW, pager_top=1300, clock_speed=1))
+        self.assertEqual(["view", "download"], self.clicked)
 
     def test_any_other_first_button_of_the_row_is_refused_and_not_clicked(self) -> None:
         for text in ("delete bill", "view", "view bills", "pay bill", "Download"):

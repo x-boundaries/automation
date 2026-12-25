@@ -528,6 +528,8 @@ TENANT_TAB_NAME = "Tenant Bill"
 # The row's preview button: an unnamed icon on the portal before December 2026, "view bill" since.
 PREVIEW_BUTTON_NAMES = ("", "view bill")
 DOWNLOAD_BUTTON_NAME = "Download"
+# How long the named button is waited for before the old icon pair is looked for, inside the one deadline.
+DOWNLOAD_HEAD_START_S = 20.0
 RENDER_VIEWPORT = {"width": 1280, "height": 1500}
 
 
@@ -622,10 +624,12 @@ def _download_action(page: Any, deadline_s: float) -> tuple[int, int]:
     """Where to click for the preview's download.
 
     The preview names its one button "Download". The older portal's preview has no names: there its action
-    bar is the lowest pair of icon buttons, and download is the right one.
+    bar is the lowest pair of icon buttons, and download is the right one. That pair is looked for only
+    after the head start: before the preview opens, two low icons of the table page would look the same.
     """
     named = page.get_by_role("button", name=DOWNLOAD_BUTTON_NAME, exact=True)
     found: list[tuple[int, int]] = []
+    old_preview_from = time.monotonic() + DOWNLOAD_HEAD_START_S
 
     def bar() -> bool:
         count = named.count()
@@ -636,6 +640,8 @@ def _download_action(page: Any, deadline_s: float) -> tuple[int, int]:
                 return False
             found[:] = [(int(box["x"] + box["width"] / 2), int(box["y"] + box["height"] / 2))]
             return True
+        if time.monotonic() < old_preview_from:
+            return False
         boxes = page.evaluate(
             """() => Array.from(document.querySelectorAll('flt-semantics[role=button]'))
                  .filter(e => !(e.innerText || '').trim() && !(e.getAttribute('aria-label') || '').trim())
