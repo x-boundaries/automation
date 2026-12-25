@@ -152,7 +152,7 @@ const XB_TOKENS = {
   font: {
     family: 'Arial,Helvetica,sans-serif',
     tiny: '11px', small: '12px', base: '13px', body: '14px', lead: '15px', band: '20px',
-    title: '22px', lineTitle: '1.25', lineHead: '1.3', lineTable: '1.35', lineList: '1.45', lineBody: '1.5',
+    title: '22px', lineTitle: '1.25', lineTable: '1.35', lineList: '1.45', lineBody: '1.5',
     trackLabel: '0.4px', track: '0.5px', trackBrand: '1.5px',
   },
   size: {
