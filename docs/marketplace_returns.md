@@ -170,7 +170,7 @@ An order that still waits for its amounts, or that only AutoCount has, is not in
 
 ### The payment reports line by line
 
-Every run adds one more key to `marketplace_net_sales.json`: `payment_reports`. It has every money line of SiteGiant's two payment reports, per month, channel and order, and the steps from SiteGiant's payout to our net sales. It needs no option. The rest of the file stays as it is. **Status:** the Performance Hub does not show it yet. A page for it is built from this section.
+Every run adds one more key to `marketplace_net_sales.json`: `payment_reports`. It has every money line of SiteGiant's two payment reports, per month, channel and order, and the steps from SiteGiant's payout to our net sales. It needs no option. The rest of the file stays as it is. **Status:** built for the Performance Hub, page Sales & margin, view [Marketplace net sales](autocount2-automation/sales_margin_runbook.md#from-payout-to-margin); live when the page is next published and the weekly file has the key.
 
 **SiteGiant's lines are never corrected.** The totals of the columns are the totals of SiteGiant's own report to the cent. What we count in another way is a step of its own, with its reason and its orders.
 

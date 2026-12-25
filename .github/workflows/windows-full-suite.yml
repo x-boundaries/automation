@@ -399,6 +399,8 @@ on:
       - "tests/test_hub_notes.py"
       - "dashboards/hub/hub_marketplace.js"
       - "tests/test_hub_marketplace.py"
+      - "dashboards/hub/hub_payments.js"
+      - "tests/test_hub_payments.py"
       - "scripts/marketplace_daily.py"
       - "scripts/install_marketplace_daily_task.ps1"
       - "n8n-workflows/marketplace_net_sales_alert.workflow.json"

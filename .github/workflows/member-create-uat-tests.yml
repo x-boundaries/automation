@@ -402,6 +402,9 @@ on:
       # Marketplace net sales on the Hub (#520 row 41): the Windows suite runs tests/test_hub_marketplace.py (Node).
       - "dashboards/hub/hub_marketplace.js"
       - "tests/test_hub_marketplace.py"
+      # SiteGiant's payment reports on the Hub (#520 row 96): the Windows suite runs tests/test_hub_payments.py (Node).
+      - "dashboards/hub/hub_payments.js"
+      - "tests/test_hub_payments.py"
       # The marketplace job by itself (#520 row 90): its installer runs under Windows PowerShell 5.1 with -DryRun only.
       - "scripts/marketplace_daily.py"
       - "scripts/install_marketplace_daily_task.ps1"
