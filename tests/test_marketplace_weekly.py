@@ -1328,7 +1328,7 @@ class SettingsTest(WeeklyCase):
 
     def test_the_example_has_every_key_and_no_real_value(self):
         example = json.loads((REPO / "config" / "marketplace_weekly.example.json").read_text(encoding="utf-8"))
-        self.assertEqual(set(example) - {"notes"}, set(self.raw_settings))
+        self.assertEqual(set(example) - {"notes", "email"}, set(self.raw_settings))
         self.raw_settings = example
         self.command("check-settings", expect=2)
 

@@ -70,6 +70,7 @@ PARTIAL = ".partial"
 
 CODES = {
     "done": (0, "The new result is kept, and the Hub's file is written over with it."),
+    "no_new_files": (0, "There is no new set of files, so nothing was done."),
     "hub_caught_up": (0, "These files were used already. The Hub still lacked their result and has it now."),
     "tried": (0, "A trial: the result is in the trials folder. The Hub's file and the next run are not touched."),
     "files_ok": (0, "The files are complete and can be used."),
@@ -243,7 +244,7 @@ class Settings:
         if raw is None:
             raise JobError("settings_invalid", "the file cannot be read")
         keys = {"schema", "route", *cls.PATHS, *cls.NUMBERS}
-        for key in sorted(keys ^ (set(raw) - {"notes"})):
+        for key in sorted(keys ^ (set(raw) - {"notes", "email"})):  # marketplace_daily.py reads and checks `email`
             raise JobError("settings_invalid", key)
         cls._require(raw["schema"] == SETTINGS_SCHEMA, "schema")
         cls._require(raw["route"] in ROUTES, "route")
@@ -627,14 +628,50 @@ class RunHistory:
         """(id, folder for the result, folder for the files read) of a new run. What an unfinished run left is cleared."""
         for place in (self._runs, self._raw):
             place.mkdir(parents=True, exist_ok=True)
-            for left in place.iterdir():
+        self.clear_stopped(last)
+        run = f"{self._number(last) + 1:04d}-{day:%Y%m%d}"
+        return run, self._runs / (run + PARTIAL), self._raw / (run + PARTIAL)
+
+    def _number(self, run):
+        return int(self._ID.fullmatch(run.id)[1]) if run else 0
+
+    def _folders(self, place):
+        """[(number, folder)] of the job's own folders there, oldest first."""
+        there = place.iterdir() if place.is_dir() else ()
+        found = [(int(match[1]), p) for p in there if (match := self._ID.fullmatch(p.name)) and p.is_dir()]
+        return sorted(found, key=lambda pair: (pair[0], pair[1].name))
+
+    def clear_stopped(self, last):
+        """Delete what a run left that never became good: its `.partial` folders, and its files when it stopped just before the end.
+
+        The next good run takes over its number. So its files have the number of a good run and another day, or a higher one.
+        """
+        for place in (self._runs, self._raw):
+            for left in place.iterdir() if place.is_dir() else ():
                 if left.name.endswith(PARTIAL) and self._ID.fullmatch(left.name[:-len(PARTIAL)]):
                     _patiently(lambda left=left: shutil.rmtree(left))
-        number = int(self._ID.fullmatch(last.id)[1]) + 1 if last else 1
-        run = f"{number:04d}-{day:%Y%m%d}"
-        if (self._raw / run).exists():  # the files of a run that stopped just before it was finished
-            shutil.rmtree(self._raw / run)
-        return run, self._runs / (run + PARTIAL), self._raw / (run + PARTIAL)
+        good = {number: folder.name for number, folder in self._folders(self._runs)}
+        for number, folder in self._folders(self._raw) if last else ():
+            if number > self._number(last) or good.get(number, folder.name) != folder.name:
+                _patiently(lambda folder=folder: shutil.rmtree(folder))
+
+    def delete_old_files(self, now, days):
+        """Delete the copies of files that good runs read more than `days` ago. The result of a run stays, and so do the files of the last two."""
+        good = {folder.name: folder for _, folder in self._folders(self._runs)}
+        for _, folder in self._folders(self._raw):
+            if folder.name in list(good)[-2:]:
+                continue
+            try:
+                record = _json((good[folder.name] / RUN_FILE).read_bytes())
+                old = record["run"] == folder.name and now - datetime.fromisoformat(record["made_at"]) > timedelta(days=days)
+            except (OSError, KeyError, TypeError, ValueError):
+                continue  # nobody knows whose files these are
+            if old:
+                _patiently(lambda folder=folder: shutil.rmtree(folder))  # refuses a link to another folder
+
+    def since(self, run_id):
+        """That good run and the ones after it, oldest first. All of them when it is None."""
+        return [GoodRun(folder) for _, folder in self._folders(self._runs) if run_id is None or folder.name >= run_id]
 
     def commit(self, run, result, raw, record):
         """Finish the run. It is good once its folder has the final name. The note of the newest run comes after that, never before."""
@@ -820,9 +857,24 @@ class WeeklyJob:
 
     def run(self, folder, month, fewer_ok, to_hub):
         """The whole run. Whatever happens after the lock is in the status file, except for a trial."""
+        return self._guarded(lambda outcome: self._run(outcome, folder, month, fewer_ok, to_hub), to_hub)
+
+    def without_files(self):
+        """A run while there is no new set: only the Hub gets the last good result, when it still lacks it."""
+        return self._guarded(self._only_hub, True)
+
+    def _only_hub(self, outcome):
+        outcome.good = last = self._last()
+        if self._hub.pending(last):
+            self._copy(outcome, last)
+            outcome.code = "hub_caught_up"
+        else:
+            outcome.code = "no_new_files"
+
+    def _guarded(self, work, to_hub):
         outcome = Outcome()
         try:
-            self._run(outcome, folder, month, fewer_ok, to_hub)
+            work(outcome)
         except JobError as error:
             outcome.fail(error)
         except OSError as error:

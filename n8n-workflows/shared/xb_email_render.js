@@ -211,6 +211,7 @@ const XB_NAMES = {
   'KIT-RETAG': 'Kit Tags',
   ENERGYGRID: 'EnergyGrid',
   COURIER: 'Courier Statements',
+  'NET-SALES': 'Marketplace Net Sales',
   'SIMBA-INV': 'SIMBA Bills',
   'TC-NOTICE': 'Town Council Notices',
   'CONSIGN-INV': 'Consignment Check',

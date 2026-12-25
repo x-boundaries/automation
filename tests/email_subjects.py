@@ -189,6 +189,14 @@ ALERT_TITLES = {
         "Ninja Van statement not copied to the shared drive":
             "[ Courier Statements ] Ninja Van Statement Not Copied to the Shared Drive",
     },
+    "NET-SALES": {
+        "Confirmed figure changed": "[ Marketplace Net Sales ] Confirmed Figure Changed",
+        "Many more orders without a reason": "[ Marketplace Net Sales ] Many More Orders Without a Reason",
+        "SiteGiant files not used": "[ Marketplace Net Sales ] SiteGiant Files Not Used",
+        "SiteGiant needs you to sign in again": "[ Marketplace Net Sales ] SiteGiant Needs You to Sign in Again",
+        "Job stopped": "[ Marketplace Net Sales ] Job Stopped",
+        "Test, nothing to do: Confirmed figure changed": "[ Marketplace Net Sales ] Test, Nothing to Do: Confirmed Figure Changed",
+    },
 }
 
 # (system, severity, key, short, subject) of an alert that carries a code and no report. The old subject was

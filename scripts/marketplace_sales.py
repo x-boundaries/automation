@@ -333,13 +333,13 @@ class Comparer:
     def _may_be_refund(order, later):
         """Whether the unknown adjustment can be Shopee's refund of the return that is taken out: `later`, cents with GST.
 
-        Shopee takes back our refund less at most the fees on that part of the sale, and adds its handling fee. A smaller
-        amount is something else.
+        Shopee takes back our refund less at most the fees on that part of the sale. It mostly adds its handling fee, but
+        not always. A smaller amount is something else.
         """
         if later <= 0:
             return False
         least = (order.net_sale - order.fees - order.affiliate) * Fraction(later) / order.net_sale
-        return order.unknown_charge + HANDLING_FEE >= int(least)
+        return order.unknown_charge >= int(least)
 
     def _fit_refund(self, order, booked):
         """Take off Shopee's refund what never was a part of the sale, so that refund and net sale make up the sale again.

@@ -26,7 +26,7 @@ sys.path.insert(0, str(ROOT / "tests"))
 
 import xb_daily_health as health  # noqa: E402
 from test_xb_daily_health import (MISSING, POSTER_REASON_STATUS, courier_copy_status, courier_judge,  # noqa: E402
-                                  courier_status, healthy_obs, poster_failed, poster_judge, poster_status,
+                                  courier_status, healthy_obs, marketplace_status, poster_failed, poster_judge, poster_status,
                                   proof_raw, proof_status, quiet_judge, record, removals_judge, removals_on,
                                   removals_status, report_judge, settings, unread)
 
@@ -924,17 +924,17 @@ class JudgeTests(unittest.TestCase):
         pauses = [{"job": "drive_mirror", "until": "2026-11-20T18:00", "reason_code": "sitting"}]
         (note,) = judge_plan(checker_event(pauses=pauses))["mail"]["report"]["notes"]
         # Ten jobs not live yet (#325 added four VM jobs and the n8n backup): the paused name stays, the others are counted.
-        self.assertEqual(note, "Paused: Drive mirror. Not watched: 14 jobs. " + RULE)
+        self.assertEqual(note, "Paused: Drive mirror. Not watched: 15 jobs. " + RULE)
         many = [{"job": job, "until": "2026-11-20T18:00", "reason_code": "maintenance"}
                 for job in ("drive_mirror", "arap_export", "energygrid_retention", "ac2_sales_export")]
         plan = judge_plan(checker_event(pauses=many))
         (note,) = plan["mail"]["report"]["notes"]
         self.assertEqual(note, "Paused: AR/AP export, AC2 nightly sales export, EnergyGrid retention, Drive mirror. "
-                               "Not watched: 14 jobs. " + RULE)
+                               "Not watched: 15 jobs. " + RULE)
         more = many + [{"job": job, "until": "2026-11-20T18:00", "reason_code": "maintenance"}
                        for job in ("ac2_stock_export", "stock_alert_route", "arap_alert_route")]
         (counted,) = judge_plan(checker_event(pauses=more))["mail"]["report"]["notes"]
-        self.assertEqual(counted, "Paused: 7 jobs. Not watched: 14 jobs. " + RULE)
+        self.assertEqual(counted, "Paused: 7 jobs. Not watched: 15 jobs. " + RULE)
         # The fallback lines keep the full detail, in watch order.
         self.assertIn("Paused: AR/AP export until 20 Nov 18:00 (maintenance); AC2 nightly sales export until 20 Nov "
                       "18:00 (maintenance); EnergyGrid retention until 20 Nov 18:00 (maintenance); Drive mirror until "
@@ -1971,7 +1971,7 @@ REMOVALS_FAIL_SENTENCE = ("The last run was refused (removal_uncertain_unresolve
 REMOVALS_OK_JOBS = ("Member removals, AC2 hourly stock export, Stock alert route, AR/AP export, AR/AP alert route, AC2 "
                     "nightly sales export, EnergyGrid daily bills, EnergyGrid retention, Drive mirror, n8n workflows, "
                     "Server task list, Health checker, Drive folder")
-REMOVALS_NOTE = "Not watched: 13 jobs. " + RULE
+REMOVALS_NOTE = "Not watched: 14 jobs. " + RULE
 
 
 def monday_obs():
@@ -2004,7 +2004,7 @@ class MemberRemovalsEmailTests(unittest.TestCase):
             finished_at="2026-11-18T01:00:00+08:00", result="refused", exit=2, refusal_code="removal_held_rows_present",
             open__held=1, alerts_24h__revoke_link_voided=1, alerts_24h__unknown=1, alerts_24h__removal_surge=1),
             pauses=[{"job": "member_removals", "until": "2026-11-18T18:00", "reason_code": "vm_work"}]))
-        self.assertEqual(len(events[0]["jobs"]), 26)
+        self.assertEqual(len(events[0]["jobs"]), 27)
         for event, out in zip(events, validate(*events)):
             self.assertIs(out["valid"], True, out)
             self.assertEqual(out["event"], event)
@@ -2166,10 +2166,56 @@ COURIER_FAIL_RECORDS = {d: record(d, {"courier_statements": "FAIL"}) for d in ("
 COURIER_FAIL_SENTENCE = ("The last run stopped without filing (ll_layout_drift); last month's statement is still not "
                          "filed after the 12th")
 COURIER_SIGN_IN_SENTENCE = "The courier portal needs the owner to sign in again (the bot stopped visiting)"
-COURIER_NOTE = "Not watched: 13 jobs. " + RULE
+COURIER_NOTE = "Not watched: 14 jobs. " + RULE
 
 
 @unittest.skipUnless(shutil.which("node"), "a Node runtime is required to execute the committed Code nodes")
+def marketplace_event(records=None, **changes):
+    """The real checker's event with the marketplace job `on` and its status file changed."""
+
+    obs = dict(healthy_obs(), marketplace_net_sales_status=marketplace_status(**changes))
+    return checker_event(obs, records=records, expected=dict(settings()["expected"], marketplace_net_sales="on"))
+
+
+class MarketplaceNetSalesEmailTests(unittest.TestCase):
+    """#520 row 90: the marketplace job from the real checker, through Validate, Judge and the sender."""
+
+    CASES = {
+        "The last run failed (rows_differ) and is tried again every morning": {"code": "rows_differ", "exit": 1, "failed_mornings": 1},
+        "SiteGiant needs the owner to sign in again": {"sign_in_needed": True},
+        "An email about it could not be sent yet (it is tried again every morning)": {"emails_waiting": 1},
+        "Copies of files with buyers' names that are too old could not be deleted": {"old_files_left": True},
+        "The last good set of SiteGiant files is 9 days old": {"good_set_of": "2026-11-10"},
+        "The last good set of SiteGiant files is 16 days old": {"good_set_of": "2026-11-03"},
+        "No new run for 25 h (last 18 Nov 06:15)": {"finished_at": "2026-11-18T06:15:00+08:00"},
+        "No new run for 2 days (last 17 Nov 06:15)": {"finished_at": "2026-11-17T06:15:00+08:00"},
+        "Its status file is missing or unreadable": {"schema": "x"},
+    }
+
+    def test_every_reason_reaches_the_email_in_plain_words(self):
+        events = [marketplace_event(**changes) for changes in self.CASES.values()]
+        for event, out in zip(events, validate(*events)):
+            self.assertEqual((out["valid"], out.get("event")), (True, event), out)
+        seen = {r for event in events for e in event["jobs"] if e["job"] == "marketplace_net_sales" for r in e["reasons"]}
+        self.assertEqual(seen | {"pause_expired"}, set(health.REASONS["marketplace_net_sales"]))
+        for words, event in zip(self.CASES, events):
+            plan = judge_plan(event)
+            verdict = next(e["verdict"] for e in event["jobs"] if e["job"] == "marketplace_net_sales")
+            self.assertEqual(problem_lines(plan), ["- Marketplace net sales | %s | 19 Nov | %s" % (verdict, words)])
+            checked, decided = through_sender(plan)
+            self.assertIs(checked["valid"], True, checked)
+            self.assertEqual(rendered(decided)[0], "")
+
+    def test_a_normal_morning_is_not_mentioned(self):
+        self.assertEqual(problem_lines(judge_plan(marketplace_event())), [])
+
+    def test_a_failed_run_must_say_its_code(self):
+        event = marketplace_event(code="rows_differ", exit=1)
+        for detail in (None, "Rows differ", "order 2611"):
+            next(e for e in event["jobs"] if e["job"] == "marketplace_net_sales")["detail"] = detail
+            self.assertEqual(validate(event), [{"valid": False, "reason": "HEALTH_DETAIL"}])
+
+
 class CourierStatementsEmailTests(unittest.TestCase):
     """#342 S2: the courier statements job from the real checker, through Validate, Judge and the sender."""
 
@@ -2185,7 +2231,7 @@ class CourierStatementsEmailTests(unittest.TestCase):
             finished_at="2026-11-16T09:31:07+08:00", code="LL_GUARD_BLOCKED", action="download", exit=30,
             last_filed_month=None, missed_months=120),
             pauses=[{"job": "courier_statements", "until": "2026-11-18T18:00", "reason_code": "maintenance"}]))
-        self.assertEqual(len(events[0]["jobs"]), 26)
+        self.assertEqual(len(events[0]["jobs"]), 27)
         for event, out in zip(events, validate(*events)):
             self.assertIs(out["valid"], True, out)
             self.assertEqual(out["event"], event)
@@ -2299,7 +2345,7 @@ class CourierStatementsEmailTests(unittest.TestCase):
 POSTER_FAIL_RECORDS = {d: record(d, {"ap_poster": "FAIL"}) for d in ("2026-11-17", "2026-11-18")}
 POSTER_NIGHT_SENTENCE = ("AutoCount refused the login at the night retry (2 night(s)): licence full, or AutoCount left "
                          "open overnight")
-POSTER_NOTE = "Not watched: 13 jobs. " + RULE
+POSTER_NOTE = "Not watched: 14 jobs. " + RULE
 # The fixed sentence of each AP poster reason (G0 plan 4.4; #117 AUTOPOST S3), as the owner reads it.
 POSTER_SENTENCES = {
     "status_missing": "Its status file is missing or unreadable",
@@ -2337,7 +2383,7 @@ class ApPosterEmailTests(unittest.TestCase):
             attention__undo_failed=1, attention__bridge_timeout=1,
             login_hold={"since": "2026-10-01", "night_failures": 10 ** 6}),
             pauses=[{"job": "ap_poster", "until": "2026-11-18T18:00", "reason_code": "maintenance"}]))
-        self.assertEqual(len(events[0]["jobs"]), 26)
+        self.assertEqual(len(events[0]["jobs"]), 27)
         for event, out in zip(events, validate(*events)):
             self.assertIs(out["valid"], True, out)
             self.assertEqual(out["event"], event)
@@ -2696,10 +2742,10 @@ class OwnerNextTests(unittest.TestCase):
 # fallback names them all, in watch order (with their "(not live yet)" detail the line would pass 300 characters).
 NOT_LIVE_LINE = ("Not watched: Member sync, Member core, Member tags, Member removals, XT till status, Sales alert "
                  "route, Marketplace orders (SiteGiant), AP poster, Weekly sales report, Monthly stock issue report, "
-                 "Restock list, Courier statements, n8n backup, SIMBA intake.")
+                 "Restock list, Marketplace net sales, Courier statements, n8n backup, SIMBA intake.")
 GOLDEN_OK_JOBS = ("Stock alert route, AR/AP export, AR/AP alert route, AC2 nightly sales export, EnergyGrid daily bills, "
                   "EnergyGrid retention, n8n workflows, Server task list, Health checker, Drive folder")
-GOLDEN_NOTE = "Not watched: 14 jobs. " + RULE
+GOLDEN_NOTE = "Not watched: 15 jobs. " + RULE
 GOLDEN_REPORT = {
     "title": "2 of 12 jobs need a look, Thu 19 Nov",
     "status": "FAIL",
