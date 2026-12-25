@@ -2435,7 +2435,7 @@ class BirthdayDecisionTests(BirthdayBase):
         self.assertEqual((row["tag"], row["reason"], row["basis"], row["member_no"]), (BDAY, "link_voided", "voided", None))
 
     def test_an_undone_link_takes_both_tags_off_and_so_the_discounts(self):  # #268 row 60
-        for code in (sync.LINK_PAIR_CODE, sync.OLDER_MEMBER_LINK_CODE, "memberno_and_created_time_match", "initial_link_member_no"):
+        for code in (sync.LINK_PAIR_CODE, sync.OLDER_MEMBER_LINK_CODE, sync.MATCH_RULE_LINK_CODE, "memberno_and_created_time_match", "initial_link_member_no"):
             with self.subTest(code=code):
                 self.tearDown()
                 self.setUp()

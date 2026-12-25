@@ -2,8 +2,8 @@
 
 One pure rule: no reads, no writes, no clock. ``decide`` compares the email, the mobile and the name of
 every customer and member it is given and answers ``link``, ``ask`` (a person decides) or, by leaving the
-pair out, separate. Nothing uses it yet: the sync still links by its own rules, and no question with
-the codes below is written.
+pair out, separate. The sync uses it for new sign-ups, new AutoCount members and ``link-pair`` when its
+setting ``match_rule_enabled`` is on.
 
 | Email | Mobile | Same or close name | Some word in common | Blank name | Different name |
 |---|---|---|---|---|---|
@@ -173,7 +173,7 @@ def compare_names(a: Side, b: Side) -> str:
     return OTHER
 
 
-def _compare(customer: Side, member: Side) -> tuple[str, str, str, str]:
+def compare(customer: Side, member: Side) -> tuple[str, str, str, str]:
     """``(table answer, email, mobile, name)`` of one pair, on its own data only."""
 
     email, mobile = compare_emails(customer, member), compare_mobiles(customer, member)
@@ -232,7 +232,7 @@ def decide(customers: Iterable[Side], members: Iterable[Side], *, answered: Coll
     pairs = {}
     for customer in customers:
         for member in members:
-            cell, email, mobile, name = _compare(customer, member)
+            cell, email, mobile, name = compare(customer, member)
             if cell != SEPARATE:
                 pairs[customer.key, member.key] = (cell, _doubt(customer, member, cell, email, mobile, answered), email, mobile, name, member.active)
     # An inactive record and a pair the owner answered are no candidates.

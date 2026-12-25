@@ -9,12 +9,12 @@
   "price_fall_percent": 50,
   "paste_tested_on": null,
   "paste_columns": [
-    { "heading": "Item Code", "field": "item_code" },
+    { "heading": "ItemCode", "field": "item_code" },
     { "heading": "Description", "field": "description" },
     { "heading": "UOM", "field": "unit" },
     { "heading": "Qty", "field": "quantity" },
-    { "heading": "Unit Price", "field": "price" },
-    { "heading": "Tax Code", "field": "tax_code" }
+    { "heading": "UnitPrice", "field": "price" },
+    { "heading": "TaxCode", "field": "tax_code" }
   ],
   "suppliers": [
     {

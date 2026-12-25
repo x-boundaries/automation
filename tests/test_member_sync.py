@@ -128,6 +128,8 @@ def changelog_xml(member_no: str, name: str, mobile: str | None = None, email: s
 class FakeShopify:
     CONSENT_DEFAULT = "default"  # what Shopify gives a customer created without consent keys
 
+    phone_search_gives_email = False  # the real one asks for none; only ``ImportTestCase`` still says True
+
     def __init__(self):
         self.customers: dict[str, sync.ShopifyCustomer] = {}
         self.created: list[dict] = []
@@ -163,16 +165,22 @@ class FakeShopify:
     def customer(self, customer_gid, birthday):
         return self.customers.get(customer_gid)
 
+    @staticmethod
+    def _as_found(item, **left_out):
+        # What the real searches ask for: id, names and phone, and the email in the email search only.
+        return replace(item, created_at=None, updated_at=None, tags=(), registration_at=None, registration_value=None, birthday_value=None, **left_out)
+
     def find_by_phone(self, phone_e164):
         digits = phone_e164[1:]
-        return [c for c in self.customers.values() if sync.phone_member_no(c.phone)[0] == digits and c.gid not in self.unindexed]
+        return [self._as_found(c, email=c.email if self.phone_search_gives_email else None) for c in self.customers.values()
+                if sync.phone_member_no(c.phone)[0] == digits and c.gid not in self.unindexed]
 
     def find_by_email(self, email):
         # #155 BF2a: customerByIdentifier (one customer per email in Shopify).
         self.email_reads.append(email)
         if self.email_read_error:
             raise direct.ShopifyDirectError("shopify_transport_failed")
-        found = [c for c in self.customers.values() if sync.email_key(c.email) == sync.email_key(email)]
+        found = [self._as_found(c) for c in self.customers.values() if sync.email_key(c.email) == sync.email_key(email)]
         return found[0] if found else None
 
     def create_customer(self, customer_input):
@@ -3002,17 +3010,8 @@ class StaffMemberBeforeSignUpLinkTests(SyncTestCase):
 
 
 
-class XtCreatedRecordLinkTests(SyncTestCase):
-    """XT till status slice S4. The XT till status tool creates an AutoCount
-    record for a traveller with a live trip code and no record (MemberNo =
-    the phone, the sync's create rules), days or weeks before the person may
-    sign up online. Under the round 7 time rule that sign-up would only alert
-    ``memberno_exists_outside_window``. With ``xt_state_root`` set, the sync
-    reads the XT tool's ledger (read only) and links instead, but only for
-    exactly that MemberNo and exactly the Shopify customer the XT tool
-    created it for, and only for a record it created (not one it moved or
-    adopted). The XT ledger here is the XT tool's own (its ledger class and
-    schema), never a hand-made table."""
+class XtLedgerTestCase(SyncTestCase):
+    """A world with the XT till status tool's own ledger (its class and schema), never a hand-made table."""
 
     def setUp(self):
         super().setUp()
@@ -3043,6 +3042,18 @@ class XtCreatedRecordLinkTests(SyncTestCase):
         self.xt_ledger.open_period(member_no=member_no or sg(n), xt_type="TRIPX", origin=origin, original_type="GUEST", customer_gid=gid(n),
                                    code_gid=f"gid://shopify/DiscountCodeNode/{800000 + n}",
                                    move_id=None if origin == "adopted" else "xm-" + f"{n:032x}")
+
+
+class XtCreatedRecordLinkTests(XtLedgerTestCase):
+    """XT till status slice S4. The XT till status tool creates an AutoCount
+    record for a traveller with a live trip code and no record (MemberNo =
+    the phone, the sync's create rules), days or weeks before the person may
+    sign up online. Under the round 7 time rule that sign-up would only alert
+    ``memberno_exists_outside_window``. With ``xt_state_root`` set, the sync
+    reads the XT tool's ledger (read only) and links instead, but only for
+    exactly that MemberNo and exactly the Shopify customer the XT tool
+    created it for, and only for a record it created (not one it moved or
+    adopted)."""
 
     def xt_made(self, n: int, *, days_before: int = 10) -> None:
         """The record the XT tool created for traveller n, days before the sign-up."""
@@ -4186,7 +4197,7 @@ IMMEDIATE = {"immediate_create_enabled": True}
 # change a run while the immediate path is off).
 NEW_KEYS_OFF = {"immediate_create_enabled": False, "immediate_create_window_local": "all_day", "max_creates_per_hour": 6,
                 "max_creates_per_day": 144, "probe_wake_enabled": False, "probe_max_wakes_per_day": 60}
-LINK_KEYS_OFF = {"older_member_link_enabled": False, "near_number_check_enabled": False}  # #268 rows 53 and 23
+LINK_KEYS_OFF = {"older_member_link_enabled": False, "near_number_check_enabled": False, "match_rule_enabled": False}  # #268 rows 53, 23 and 83
 NEW_KEYS_OFF_ODD = {"immediate_create_enabled": False, "immediate_create_window_local": "23:00-01:00", "max_creates_per_hour": 1,
                     "max_creates_per_day": 1, "probe_wake_enabled": True, "probe_max_wakes_per_day": 1}
 # The defaults-off golden trace: ``defaults_off_trace(sync)`` run on the
@@ -9678,6 +9689,12 @@ IMPORT_DOMAIN = "shop.example.com"  # a fake "own domain" for the refused-domain
 
 
 class ImportTestCase(Bf2TestCase):
+    def setUp(self):
+        super().setUp()
+        # Not as Shopify answers: the import's check H1 (both emails usable and different) reads the email of the phone
+        # search, which PHONE_LOOKUP_QUERY does not ask for. To be fixed with the import (#268 row 85); then this goes.
+        self.shopify.phone_search_gives_email = True
+
     def import_call(self, *, apply: bool = False, max_creates: int = 5, claims=None, **overrides) -> dict:
         return self.bf2(apply=apply, max_creates=max_creates, claims=claims, **overrides)
 
@@ -11556,7 +11573,7 @@ class MissedMatchTests(SyncTestCase):
 
 class MatchQuestionTests(SyncTestCase):
     """#268 row 82: the questions of the matching rule in the missed-match file, one line per customer and
-    member. Nothing in the sync writes them yet, so each test records its own."""
+    member. The sync writes them only with match_rule_enabled (test_member_match_rule), so each test records its own."""
 
     NEW_TABLES = {"match_questions", "match_answers"}
 
@@ -11581,9 +11598,9 @@ class MatchQuestionTests(SyncTestCase):
             call()
         return caught.exception.code
 
-    def link(self, n: int, m: int) -> None:
+    def link(self, n: int, m: int, origin: str = "matched") -> None:
         with self.ledger.tx() as conn:
-            self.ledger.add_link(conn, gid(n), sg(m), "matched", "test_link")
+            self.ledger.add_link(conn, gid(n), sg(m), origin, "test_link")
 
     def undo(self, n: int, m: int) -> None:
         sync.undo_link_pair(self.ledger, claims=sync.ClaimLinks({}, {}), customer_ref=self.ledger.ref("c", gid(n)),
@@ -11634,9 +11651,9 @@ class MatchQuestionTests(SyncTestCase):
             self.assertEqual(self.code(lambda: self.ledger.dismiss_missed_match(self.ref(n, m), apply=True)), "missed_match_already_linked")
 
     def test_a_question_about_a_linked_side_stays_until_both_sides_are_linked(self):
-        for n, code in ((1, "match_record_ours"), (11, "match_linked_record_gone")):
+        for n, code, origin in ((1, "match_record_ours", "created_in_ac2"), (11, "match_linked_record_gone", "matched")):
             with self.subTest(code=code):
-                self.link(n, n + 1)  # the record we made, or the one that is gone
+                self.link(n, n + 1, origin)  # the record we made, or the one that is gone
                 self.ask(n, n + 2, code)
                 self.assertEqual(self.open_refs(), {self.ref(n, n + 2)})
                 self.assertEqual(self.ledger.dismiss_missed_match(self.ref(n, n + 2), apply=False)["mode"], "dry_run")
@@ -11644,13 +11661,29 @@ class MatchQuestionTests(SyncTestCase):
                 self.assertEqual(self.open_refs(), set())
                 self.assertEqual(self.code(lambda: self.ledger.dismiss_missed_match(self.ref(n, n + 2), apply=True)), "missed_match_already_linked")
 
+    def test_a_question_about_a_record_we_made_closes_when_one_side_gets_its_own_partner(self):
+        """Row 99. ``created``: the side whose record we made for the other one."""
+
+        for n, created, own in ((1, (1, 3), (1, 90)), (11, (91, 12), (92, 12))):
+            with self.subTest(created=created):
+                self.ledger.mark_undo_readers_ready()
+                self.ask(n, n + 1, "match_record_ours")
+                self.link(*created, origin="created_in_ac2")
+                self.assertEqual(self.open_refs(), {self.ref(n, n + 1)})  # the link we made ourselves settles nothing
+                self.undo(*created)
+                self.assertEqual(self.open_refs(), {self.ref(n, n + 1)})
+                self.ledger.conn.execute("INSERT INTO lu.pair_relinks VALUES (?, ?, ?, 'matched', 'owner_link_after_skip', ?)",
+                                         (gid(own[0]), sg(own[1]), sg(own[1]), dl.ts(self.now)))
+                self.assertEqual(self.open_refs(), set())
+                self.assertEqual(self.code(lambda: self.ledger.dismiss_missed_match(self.ref(n, n + 1), apply=True)), "missed_match_already_linked")
+
     def test_an_undone_pair_is_not_asked_again_but_its_sides_may_be(self):
         self.ledger.mark_undo_readers_ready()
         self.ask(1, 2)
         self.ask(1, 3)
         self.ask(1, 4, "match_record_ours")
         self.link(1, 2)
-        self.assertEqual(self.open_refs(), {self.ref(1, 4)})
+        self.assertEqual(self.open_refs(), set())
         self.undo(1, 2)
         self.assertEqual(self.open_refs(), {self.ref(1, 3), self.ref(1, 4)})
         self.assertEqual(self.code(lambda: self.ledger.dismiss_missed_match(self.ref(1, 2), apply=True)), "missed_match_already_linked")
@@ -13153,6 +13186,33 @@ class LinkPairCliTests(GoLiveTestCase):
                 with self.subTest(code=code):
                     self.assertEqual(self.cli("link-pair", *args, config=self.config), (2, {"status": "refused", "code": code}))
 
+    def test_the_owner_word_and_match_look_reach_their_functions(self):
+        # #268 rows 83 and 86.
+        engine, seen = mock.MagicMock(), {}
+        engine.shopify.create_enabled = True
+
+        def fake_link_pair(ledger, config, *, owner_word, **_kwargs):
+            seen["owner_word"] = owner_word
+            return {"status": "ok"}
+
+        def fake_look(ledger, config, *, shopify, ac2, claims, last3):
+            seen.update(last3=last3, create_enabled=shopify.create_enabled, claims=claims)
+            return {"status": "ok", "members": []}
+
+        claims = sync.ClaimLinks({}, {})
+        with mock.patch.object(sync, "build_real_engine", return_value=engine), mock.patch.object(sync, "load_claim_links", return_value=claims), \
+                mock.patch.object(sync, "link_pair", side_effect=fake_link_pair), mock.patch.object(sync, "match_look", side_effect=fake_look):
+            self.assertEqual(self.cli("link-pair", "--customer-ref", self.ref, "--member-ref", self.mref, "--owner-word", "INT-AUT268-901", config=self.config)[0], 0)
+            self.assertEqual(self.cli("match-look", "--last3", "123", config=self.config), (0, {"status": "ok", "members": []}))
+        self.assertEqual(seen, {"owner_word": "INT-AUT268-901", "last3": "123", "create_enabled": False, "claims": claims})
+
+    def test_match_look_refuses_without_the_member_core_or_a_clean_ending(self):
+        with mock.patch.object(sync, "build_real_engine", side_effect=AssertionError("login")):
+            self.assertEqual(self.cli("match-look", "--last3", "123", config=self.config), (2, {"status": "refused", "code": "link_pair_member_core_unset"}))
+        with mock.patch.object(sync, "build_real_engine", return_value=mock.MagicMock()), \
+                mock.patch.object(sync, "load_claim_links", return_value=sync.ClaimLinks({}, {})):
+            self.assertEqual(self.cli("match-look", "--last3", "12", config=self.config), (2, {"status": "refused", "code": "links_last3_invalid"}))
+
     def test_link_undo_readers_ready_and_undo_through_main_need_no_login(self):
         with mock.patch.object(sync, "build_real_engine", side_effect=AssertionError("login")), \
                 mock.patch.object(sync, "load_claim_links", return_value=sync.ClaimLinks({}, {})):
@@ -13169,7 +13229,7 @@ class LinkPairCliTests(GoLiveTestCase):
         engine.shopify.create_enabled = True
         seen = {}
 
-        def fake_link_pair(ledger, config, *, shopify, ac2, claims, customer_ref, member_ref, apply):
+        def fake_link_pair(ledger, config, *, shopify, ac2, claims, customer_ref, member_ref, apply, owner_word):
             seen.update(create_enabled=shopify.create_enabled, claims=claims, refs=(customer_ref, member_ref), apply=apply)
             return {"status": "ok", "mode": "dry_run"}
 
