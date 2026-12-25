@@ -102,7 +102,7 @@
     return flat(out.map(function (d) { return rows(d.figure, { day: d.day, platform: d.platform }); }));
   }
   function orderRows(data, sel) {
-    var q = String(sel.query || "").trim().toLowerCase();
+    var q = String(sel.query || "").replace(/^[\s#]+/, "").trim().toLowerCase();      // SiteGiant writes a # before Lazada's order numbers
     var out = flat(pick(data, sel).map(function (m) { return m.orders.map(function (o) { return Object.assign({ platform: m.platform }, o); }); }))
       .filter(function (o) { return !q || o.number.toLowerCase().indexOf(q) >= 0; });
     var settled = function (o) { return !o.why && !o.figure.changed ? 1 : 0; };
