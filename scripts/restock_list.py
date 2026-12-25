@@ -24,7 +24,8 @@ Commands:
   run --email --config FILE                by hand: send this week's email now, on any day up to Sunday
 
 Exit codes: 0 the list is written and no email or alert is owed; 1 held, list not written, or an email or alert did
-not go out; 2 settings invalid; 3 internal error (no detail printed).
+not go out; 2 settings invalid; 3 internal error (no detail printed); 4 the list is written, but the job did not run
+when Monday's email was due, so it did not go out (the daily health check tells the owner).
 
 Units only: no price or cost is in the files or asked of the sheet. Python never sends email.
 Standard library only. Shares its settings, checks and posting with scripts/sales_weekly.py.
@@ -75,6 +76,7 @@ KIND = "RESTOCK_WEEKLY"
 HOLD_CODES = (sw.HOLD_FILES_MISSING, sw.HOLD_STALE, sw.HOLD_UNREADABLE, sw.HOLD_TIE_OUT, sw.HOLD_REPORT_INVALID)
 HELD_PARTS = ("stock", "orders", "levels", "state", "report")
 FIRST_TRY, LAST_TRY = time(8, 15), time(12, 15)
+EXIT_MONDAY_MISSED = 4  # beside the exit codes of sales_weekly; scripts/xb_daily_health.py reads it from the task
 
 SETTINGS_KEYS = {"schema", "stock_folder", "list_folder", "record_dir", "max_age_minutes", "way_days",
                  "consignment_groups", "total", "places", "levels", "send"}
@@ -610,14 +612,19 @@ def _put_back(path, data):
 
 def write_list(folder, payload):
     """True when the file reads back as written; otherwise the last good list is put back. It is written over in place:
-    Google Drive keeps a stray copy of a file that a rename replaces. A moment's lock by Drive is waited out."""
+    Google Drive keeps a stray copy of a file that a rename replaces. A moment's lock by Drive is waited out. A last
+    list that still cannot be read at the last try is lost anyway, so the new one is then written without a copy."""
     path = Path(folder) / LIST_FILE
     data = json.dumps(payload, separators=(",", ":")).encode("ascii")
     before, written = None, False
     for wait in (1, 3, 0):
         try:
             if before is None:
-                before = path.read_bytes() if path.exists() else b""
+                try:
+                    before = path.read_bytes() if path.exists() else b""
+                except OSError:
+                    if wait:
+                        raise
             with open(path, "wb") as stream:
                 stream.write(data)
                 stream.flush()
@@ -884,14 +891,15 @@ def notice_fault(notice, payload):
 
 class Record:
     """The state file. `weeks`: per Monday when the email went, when the last try was, and the alert that is owed or
-    went. `filled`: when each level column last had levels. `listed`: what last week's email called low."""
+    went. `filled`: when each level column last had levels. `listed`: what last week's email called low.
+    `sending_since`: the first run by itself with sending on, None while it is off."""
 
     WEEK_KEYS = {"sent", "last_try", "alert"}
     ALERT_KEYS = {"code", "part", "posted"}
 
     def __init__(self, folder):
         self.path = Path(folder) / STATE_FILE
-        self.weeks, self.filled, self.listed = {}, {}, None
+        self.weeks, self.filled, self.listed, self.sending_since = {}, {}, None, None
 
     @classmethod
     def load(cls, folder):
@@ -908,6 +916,11 @@ class Record:
         _need(isinstance(weeks, dict) and all(cls._week_ok(w) for w in weeks.values())
               and (listed is None or (isinstance(listed, dict) and set(listed) == {"week", "keys"})), sw.HOLD_UNREADABLE, "state")
         record.weeks, record.filled, record.listed = weeks, state["filled"], listed
+        try:
+            since = state.get("sending_since")
+            record.sending_since = since and datetime.fromisoformat(since)
+        except (TypeError, ValueError):
+            raise Hold(sw.HOLD_UNREADABLE, "state") from None
         return record
 
     @classmethod
@@ -918,6 +931,10 @@ class Record:
     def week(self, monday):
         return self.weeks.setdefault(monday.isoformat(), {"sent": None, "last_try": None, "alert": None})
 
+    def note_sending(self, now, enabled):
+        """Called by every run by itself, so that a Monday before the job was switched on is never a missed one."""
+        self.sending_since = (self.sending_since or now) if enabled else None
+
     def low_last_week(self, monday):
         """None when last week had no email: then nothing can be called new."""
         last = (monday - timedelta(days=7)).isoformat()
@@ -925,7 +942,9 @@ class Record:
 
     def save(self):
         weeks = {w: self.weeks[w] for w in sorted(self.weeks)[-STATE_WEEKS_KEPT:]}
-        sw._write_json_atomic(self.path, {"schema": STATE_SCHEMA, "weeks": weeks, "filled": self.filled, "listed": self.listed})
+        since = self.sending_since.isoformat() if self.sending_since else None
+        sw._write_json_atomic(self.path, {"schema": STATE_SCHEMA, "weeks": weeks, "filled": self.filled, "listed": self.listed,
+                                          "sending_since": since})
 
 
 # --------------------------------------------------------------------------------------------- #
@@ -938,6 +957,7 @@ class RestockRun:
     Monday 08:15 to 11:15   a check or a send that fails is tried again the next hour
     the 12:15 run           the last try. The check fails: one alert. The send fails: no alert, the runs end with an error
     after it                nothing more is sent by itself. An alert that did not go out is tried up to 23:15
+    Tuesday to Sunday       nothing is sent by itself. When no run made the last try, every run ends with its own code
     """
 
     # What an email phase can end with and still leave nothing owed.
@@ -1011,11 +1031,15 @@ class RestockRun:
             if payload:
                 week = self.monday.isoformat()
                 record.filled.update({key: week for size in payload["sizes"] for key in size["levels"]})
+            if not by_hand:
+                record.note_sending(self.now, self.settings["send"]["enabled"])
             email, hold = self.see_to_email(record, payload, hold, by_hand)
             record.save()
         outcome = "held" if payload is None else "listed" if written else "list_not_written"
-        done = outcome == "listed" and hold is None and email in self.SETTLED
-        return sw.EXIT_OK if done else sw.EXIT_POST_FAILED, self.summary(outcome, hold, payload, email=email)
+        code = sw.EXIT_POST_FAILED
+        if outcome == "listed" and hold is None:
+            code = sw.EXIT_OK if email in self.SETTLED else EXIT_MONDAY_MISSED if email == "monday_missed" else code
+        return code, self.summary(outcome, hold, payload, email=email)
 
     # -- the week's email -------------------------------------------------------------------
     def see_to_email(self, record, payload, hold, by_hand):
@@ -1029,7 +1053,11 @@ class RestockRun:
                 return self.owed_alert(week, on_monday), hold
             if week["last_try"]:
                 return "send_failed", hold
-            if not on_monday or self.now.time() < FIRST_TRY:
+            if not on_monday:
+                since = record.sending_since
+                due = since is not None and since < datetime.combine(self.monday, LAST_TRY)
+                return "monday_missed" if due else "not_due", hold
+            if self.now.time() < FIRST_TRY:
                 return "not_due", hold
         last = not by_hand and self.now.time() >= LAST_TRY
         if hold is None:

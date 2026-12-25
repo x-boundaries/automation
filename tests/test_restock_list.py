@@ -391,6 +391,29 @@ class RestockFolder(unittest.TestCase):
         return [r["cells"] for r in section["rows"]] if section else None
 
 
+class HalfWrite:
+    """`open` for the restock job: a write to the list file ends half-way with `fault`. The file is empty from the
+    moment it is opened."""
+
+    def __init__(self, target, fault):
+        self.target, self.fault = target, fault
+
+    def __call__(self, path, *mode, **more):
+        self.stream = open(path, *mode, **more)
+        return self if Path(path) == self.target else self.stream
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.stream.close()
+
+    def write(self, data):
+        self.stream.write(data[:len(data) // 2])
+        self.stream.flush()
+        raise self.fault
+
+
 class ListTests(RestockFolder):
     def test_the_list_of_the_example_week(self):
         self.example()
@@ -449,41 +472,105 @@ class ListTests(RestockFolder):
         self.example()
         target = self.list_dir / rl.LIST_FILE
         self.assertEqual(self.hour(MONDAY.replace(hour=5))[0], 0)
-        good, real = target.read_bytes(), open
-
-        class Broken:
-            """The list file, whose write ends half-way with `fault`. It is empty from the moment it is opened."""
-
-            def __init__(self, fault):
-                self.fault = fault
-
-            def __call__(self, path, *mode, **more):
-                self.stream = real(path, *mode, **more)
-                return self if Path(path) == target else self.stream
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *exc):
-                self.stream.close()
-
-            def write(self, data):
-                self.stream.write(data[:len(data) // 2])
-                self.stream.flush()
-                raise self.fault
-
+        good = target.read_bytes()
         with unittest.mock.patch.object(rl, "_sleep", lambda s: None):
-            with unittest.mock.patch.object(rl, "open", Broken(OSError(28, "No space left")), create=True):
+            with unittest.mock.patch.object(rl, "open", HalfWrite(target, OSError(28, "No space left")), create=True):
                 code, summary = self.hour(MONDAY.replace(hour=6))
             self.assertEqual((code, summary["outcome"]), (1, "list_not_written"))
             self.assertEqual(target.read_bytes(), good)
-            with unittest.mock.patch.object(rl, "open", Broken(KeyboardInterrupt()), create=True):
+            with unittest.mock.patch.object(rl, "open", HalfWrite(target, KeyboardInterrupt()), create=True):
                 with self.assertRaises(KeyboardInterrupt):
                     self.hour(MONDAY.replace(hour=6))
             self.assertEqual(target.read_bytes(), good)
             # The next good hour writes as always.
             self.assertEqual(self.hour(MONDAY.replace(hour=7))[0], 0)
         self.assertEqual(self.the_list()["built_at"], "2026-12-28T07:15:00+08:00")
+
+    def test_a_disk_that_also_refuses_the_putting_back_does_not_end_the_run(self):
+        self.example()
+        target = self.list_dir / rl.LIST_FILE
+        self.assertEqual(self.hour(MONDAY.replace(hour=7))[0], 0)
+        good, real, refused = target.read_bytes(), Path.write_bytes, []
+
+        def write_bytes(path, data):
+            if path == target:
+                refused.append(data)
+                raise OSError(28, "No space left")
+            return real(path, data)
+
+        with unittest.mock.patch.object(rl, "_sleep", lambda s: None), \
+                unittest.mock.patch.object(rl, "open", HalfWrite(target, OSError(28, "No space left")), create=True), \
+                unittest.mock.patch.object(Path, "write_bytes", write_bytes):
+            code, summary = self.hour(MONDAY)
+        self.assertEqual((code, summary["outcome"]), (1, "list_not_written"))
+        self.assertEqual(summary["email"], "posted", "the rest of the run goes on")
+        self.assertEqual(refused, [good] * 3)
+        # What is left then: half a list, which nobody can read as one.
+        with self.assertRaises(ValueError):
+            self.the_list()
+
+    def test_the_copy_of_the_last_good_list_is_taken_once(self):
+        """After a first try whose putting back is refused the file holds half a list: that is never the copy."""
+        self.example()
+        target = self.list_dir / rl.LIST_FILE
+        self.assertEqual(self.hour(MONDAY.replace(hour=5))[0], 0)
+        good, real, refusals = target.read_bytes(), Path.write_bytes, [OSError(28, "No space left")]
+
+        def write_bytes(path, data):
+            if path == target and refusals:
+                raise refusals.pop()
+            return real(path, data)
+
+        with unittest.mock.patch.object(rl, "_sleep", lambda s: None), \
+                unittest.mock.patch.object(rl, "open", HalfWrite(target, OSError(28, "No space left")), create=True), \
+                unittest.mock.patch.object(Path, "write_bytes", write_bytes):
+            code, summary = self.hour(MONDAY.replace(hour=6))
+        self.assertEqual((code, summary["outcome"], refusals), (1, "list_not_written", []))
+        self.assertEqual(target.read_bytes(), good)
+
+    def unreadable_list(self):
+        """The last list is there and cannot be read; the folder can be written. Returns (its path, its content, the
+        patch, what the file held at each wait)."""
+        target = self.list_dir / rl.LIST_FILE
+        old, real, seen = b"the last list, which no program can read", Path.read_bytes, []
+        target.write_bytes(old)
+
+        def read_bytes(path):
+            data = real(path)
+            if path == target and data == old:
+                raise OSError(5, "Input/output error")
+            return data
+
+        def sleep(seconds):
+            seen.append((seconds, real(target)))
+
+        patch = contextlib.ExitStack()
+        patch.enter_context(unittest.mock.patch.object(Path, "read_bytes", read_bytes))
+        patch.enter_context(unittest.mock.patch.object(rl, "_sleep", sleep))
+        return target, old, patch, seen
+
+    def test_a_last_list_that_cannot_be_read_is_written_over_at_the_last_try(self):
+        self.example()
+        target, old, patch, seen = self.unreadable_list()
+        with patch:
+            code, summary = self.hour(MONDAY.replace(hour=5))
+        self.assertEqual((code, summary["outcome"]), (0, "listed"))
+        self.assertEqual(self.the_list()["counts"]["sizes"], 9)
+        self.assertEqual(seen, [(1, old), (3, old)], "a moment's lock is waited out before the list is written without a copy")
+
+    def test_a_last_list_that_cannot_be_read_and_a_disk_that_refuses(self):
+        """The runbook: half a list can be left, and the run prints list_not_written."""
+        self.example()
+        target, old, patch, seen = self.unreadable_list()
+        with patch, unittest.mock.patch.object(rl, "open", HalfWrite(target, OSError(28, "No space left")), create=True):
+            code, summary = self.hour(MONDAY.replace(hour=5))
+        self.assertEqual((code, summary["outcome"]), (1, "list_not_written"))
+        self.assertEqual(seen[:2], [(1, old), (3, old)])
+        self.assertTrue(target.read_bytes().startswith(b'{"schema":"xb.restock_list.v1"'), "the first half of the new list")
+        with self.assertRaises(ValueError):
+            self.the_list()
+        runbook = (ROOT / "docs" / "restock_list.md").read_text(encoding="utf-8")
+        self.assertTrue("`list_not_written`" in runbook, "the runbook names what the run prints")
 
     def test_a_list_that_a_stopped_run_left_half_written_is_replaced(self):
         self.example()
@@ -589,6 +676,15 @@ class ListTests(RestockFolder):
         self.assertEqual([s["code"] for s in payload["sizes"]], ["FAKE-CLOSED", "FAKE-ELSEWHERE"])
         self.assertIn(["Row 2: AutoCount shows part of a unit for this item, in stock or on order"],
                       self.cells(rl.build_notice(payload, MONDAY.date()), "Please fix in the stock master sheet"))
+
+    def test_part_units_in_wholesale_take_the_size_off_the_list_too(self):
+        """Wholesale is not in the total and never gives, but the list shows its units."""
+        for code, wholesale in (("FAKE-HALF", 2.5), ("FAKE-WHOLE", 2)):
+            self.item(code, units=dict(main=1, wholesale=wholesale))
+            self.level(code, total=3)
+        problems, payload = self.problems()
+        self.assertEqual(problems, [(2, None, "part_units")])
+        self.assertEqual([s["code"] for s in payload["sizes"]], ["FAKE-WHOLE"])
 
     def test_the_place_settings_decide_not_their_names(self):
         """A place added later is one more line in the settings and one more column in the sheet."""
@@ -1163,6 +1259,48 @@ class MondayTests(RestockFolder):
         self.assertEqual((code, summary["email"], self.posted), (0, "not_due", []))
         self.assertEqual(self.the_list()["counts"]["sizes"], 9)
 
+    def test_a_monday_without_a_run_ends_with_its_own_code_until_the_email_is_sent_by_hand(self):
+        """#292 row 52: off all Monday and on again on Tuesday. The daily health check reads the exit code."""
+        self.at(8, day=-5)                                                  # it runs since Wednesday
+        for day, hour in ((1, 7), (1, 9), (6, 23)):
+            code, summary = self.at(hour, day)
+            self.assertEqual((code, summary["outcome"], summary["email"]), (rl.EXIT_MONDAY_MISSED, "listed", "monday_missed"))
+        self.assertEqual(self.posted, [], "too late to send by itself")
+        self.assertEqual(self.at(23, day=6, by_hand=True)[1]["email"], "posted")
+        self.assertEqual(self.at(23, day=6)[:1], (0,))
+        # The next Monday starts afresh.
+        self.assertEqual((self.at(7, day=7)[1]["email"], self.at(8, day=7)[1]["email"]), ("not_due", "posted"))
+
+    def test_a_monday_that_was_tried_and_then_cut_off_is_missed_too(self):
+        good, self.rows = self.rows, []
+        self.at(7)
+        self.assertEqual(self.at(8)[1]["email"], "waiting")
+        self.rows = good
+        self.assertEqual(self.at(7, day=1)[:1], (rl.EXIT_MONDAY_MISSED,))
+
+    def test_a_held_list_after_a_missed_monday_ends_with_the_error_first(self):
+        self.at(8, day=-5)
+        self.rows = []
+        code, summary = self.at(7, day=1)
+        self.assertEqual((code, summary["outcome"], summary["email"]), (1, "held", "monday_missed"))
+
+    def test_a_monday_before_the_job_was_switched_on_is_not_missed(self):
+        for day in (1, 2, 6):                                               # first run on Tuesday
+            self.assertEqual(self.at(9, day)[0], 0)
+        self.assertEqual(self.at(8, day=7)[1]["email"], "posted")
+
+    def test_a_monday_while_sending_was_off_is_not_missed(self):
+        off = dict(send={"enabled": False})
+        self.at(8, day=-5)
+        self.at(7, **off)
+        self.assertEqual(self.at(12, **off)[1]["email"], "send_disabled")
+        self.assertEqual(self.at(9, day=1, **off)[:1], (0,))
+        self.assertEqual(self.at(9, day=2)[1]["email"], "not_due", "switched on again on Wednesday")
+
+    def test_a_run_by_hand_does_not_switch_the_job_on(self):
+        self.at(20, day=-3, by_hand=True)
+        self.assertEqual(self.at(9, day=1)[1]["email"], "not_due")
+
     def test_a_run_by_hand_with_a_failed_check_tells_the_person_and_posts_no_alert(self):
         self.rows = []
         code, summary = self.at(9, day=2, by_hand=True)
@@ -1181,7 +1319,9 @@ class MondayTests(RestockFolder):
         self.record.mkdir()
         path = self.record / rl.STATE_FILE
         for text in ("half a file", '{"schema":"x"}', json.dumps({"schema": rl.STATE_SCHEMA, "weeks": {"2026-12-28": {}},
-                                                                 "filled": {}, "listed": None})):
+                                                                 "filled": {}, "listed": None}),
+                     json.dumps({"schema": rl.STATE_SCHEMA, "weeks": {}, "filled": {}, "listed": None,
+                                 "sending_since": "last week"})):
             path.write_text(text, encoding="utf-8")
             self.posted.clear()
             for hour in range(8, 15):

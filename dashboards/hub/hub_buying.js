@@ -100,7 +100,7 @@
 
   // ---- Long lists of sizes. All brands together hold far more sizes than one brand (#292 row 115: the page opens on
   // all of them), so a list of more than FIRST_ROWS sizes starts short; the page's Show all button shows the rest.
-  var FIRST_ROWS = 20, FIRST_BARS = 10;
+  var FIRST_ROWS = 20, FIRST_BARS = 10, FIRST_STYLES = 30;
   function isLong(rows) { return rows.length > FIRST_ROWS; }
   // The n rows of a list with the largest value, in the list's own order.
   function largest(rows, value, n) {
@@ -113,6 +113,14 @@
     if (all || !isLong(rows)) return { shown: rows, more: 0, units: 0 };
     var shown = largest(rows, value, FIRST_BARS), left = rows.filter(function (r) { return shown.indexOf(r) < 0; });
     return { shown: shown, more: left.length, units: left.reduce(function (n, r) { return n + value(r); }, 0) };
+  }
+  // What to order first: the most units to order, then what sold most in the base season.
+  function orderFirst(x) { return (x.need || 0) + x.base / 1e9; }
+  /* orderStyles(styles) -> { shown, more, units }: the styles of an order suggestion to list, what to order first on top;
+   * more and units say how many are not listed and what they add up to (units null when no order is worked out). */
+  function orderStyles(styles) {
+    var list = styles.slice().sort(function (a, b) { return orderFirst(b) - orderFirst(a); }), rest = list.slice(FIRST_STYLES);
+    return { shown: list.slice(0, FIRST_STYLES), more: rest.length, units: styles.some(function (s) { return s.need === null; }) ? null : rest.reduce(function (n, s) { return n + s.need; }, 0) };
   }
   // The class of row i of a table of sizes: a row after the first ones of a long list hides until Show all.
   function rowCls(rows, i) { return isLong(rows) && i >= FIRST_ROWS ? ' class="older"' : ""; }
@@ -137,11 +145,11 @@
     fields.forEach(function (f) { out[f] = all.every(function (r) { return r[f] == null; }) ? null : Math.round((sum(all, f) - sum(kept, f)) * 100) / 100; });
     return out;
   }
-  // An order suggestion for Claude: the sizes to order first, then those that sell most.
+  // An order suggestion for Claude: the sizes and styles to order first, then those that sell most.
   function askOrder(r, level) {
     return askFit(function (sizes, styles) {
-      var rows = largest(r.rows, function (x) { return (x.need || 0) + x.demand / 1e9; }, sizes), st = r.styles.slice(0, styles);
-      return Object.assign({}, r, { rows: rows, sizes_left_out: leftOut(r.rows, rows, "largest sizes", ["base", "demand", "stock", "open", "need"]), styles: st, styles_left_out: leftOut(r.styles, st, "largest styles", ["sold", "base"]) });
+      var rows = largest(r.rows, function (x) { return (x.need || 0) + x.demand / 1e9; }, sizes), st = largest(r.styles, orderFirst, styles);
+      return Object.assign({}, r, { rows: rows, sizes_left_out: leftOut(r.rows, rows, "largest sizes", ["base", "demand", "stock", "open", "need"]), styles: st, styles_left_out: leftOut(r.styles, st, "largest styles", ["sold", "base", "need"]) });
     }, level);
   }
   // Seasons and the size split for Claude: the same sizes in every season, those that sold most over all of them.
@@ -326,6 +334,6 @@
     }
     return { sizeRows: sizeRows, sizeFilter: sizeFilter, askView: askView, filterOf: filterOf, sizesHtml: sizesHtml, speedResult: speedResult, speedHtml: speedHtml };
   }
-  return { LEVELS: LEVELS, make: make, sizePeriods: sizePeriods, speedPeriods: speedPeriods, speedDays: speedDays, speedDates: speedDates, period: period, isLong: isLong, firstBars: firstBars, rowCls: rowCls, askOrder: askOrder,
+  return { LEVELS: LEVELS, make: make, sizePeriods: sizePeriods, speedPeriods: speedPeriods, speedDays: speedDays, speedDates: speedDates, period: period, isLong: isLong, firstBars: firstBars, orderStyles: orderStyles, rowCls: rowCls, askOrder: askOrder,
     attrWord: attrWord, attrReal: attrReal, genderWord: genderWord, nice: nice, dayWords: dayWords };
 });
