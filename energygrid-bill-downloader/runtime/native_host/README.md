@@ -1,5 +1,7 @@
 # Scheduled native host: least-privilege policy templates (P-5)
 
+**Live state (25 Dec 2026):** not in use. The [Claude-free daily run](../../docs/native_daily_claude_free.md) replaced the scheduled Claude host on 19 Oct 2026, so the qualification below is no longer needed for the live run.
+
 Status: **templates and an installation procedure only**. Nothing here is installed by this repository, and a template is not a qualified guard. Until the qualification in §3 passes on the real host and Web accepts it, production stays on HOLD for **M-5 (managed native guard unproven)**.
 
 ## 1. Files

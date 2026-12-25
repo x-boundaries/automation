@@ -1,5 +1,10 @@
 # Energy@Grid bill downloader runbook
 
+**Status (25 Dec 2026):** the [Claude-free daily run](native_daily_claude_free.md) is live every day at 11:30 SGT
+since 19 Oct 2026, for EB Bills and Tenant Bills. The dual-stream v3 and v2, browser and direct-HTTP sections
+below describe earlier daily paths that no scheduled task starts; the live run reuses their direct-HTTP and browser
+code to fetch the bills.
+
 This project is a deterministic, local Windows utility. Its legacy browser path
 inventories the settled EB Bill results table; its direct-HTTP path uses a
 bounded configured source. The repository-only dual-stream v2 successor adds
@@ -24,7 +29,7 @@ only; it is not a live configuration and contains no credential values.
 
 The full contract is [native_daily_claude_free.md](native_daily_claude_free.md). Operator summary:
 
-- Cadence: Windows Task Scheduler at 11:30 SGT (disabled template
+- Cadence: Windows Task Scheduler at 11:30 SGT (live since 19 Oct 2026; disabled template
   `task-scheduler/energygrid_daily_native.task.example.xml`, same interactive user) -> the installed,
   admin-write locked `runtime\egdaily.ps1` (no arguments) -> `native_cli daily` with its own
   `runtime\config\native.daily.json` -> one monitor report through the unchanged `egmonitor.cmd` when the
@@ -45,6 +50,7 @@ The full contract is [native_daily_claude_free.md](native_daily_claude_free.md).
   and file, and runs live n8n PROBE and Drive Verify executions. Never run it under a read-only grant.
 - Order: owner UAT on the unmerged candidate in an inactive slot, owner acceptance, fresh final V3 G2,
   then merge and promotion; no merge or 11:30 enable is needed for UAT (contract section 9.1).
+- That order was completed on 19 Oct 2026, and the first `daily` has run, so only the fix-forward below applies.
 - Rollback before the first `daily` on the production state: deactivate the two workflows and keep (or
   re-enable) the WORK-profile Claude task on the unchanged `af84e54` launcher. After it, the Claude task is
   **not** a rollback: recovery is fix-forward, running `daily` once by hand after the cause is fixed, and
