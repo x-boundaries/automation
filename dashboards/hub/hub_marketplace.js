@@ -158,6 +158,7 @@
     if (b.version !== 1) throw bad("sitegiant version " + b.version);
     if (!isDay(b.reports_read_on) || typeof b.gst_percent !== "number" || !(b.gst_percent >= 0 && b.gst_percent < 100)) throw bad("sitegiant date or GST missing");
     if (b.stock_receives_read_on && !isDay(b.stock_receives_read_on)) throw bad("sitegiant day of the goods received back");
+    if (b.stock_receives_warning && typeof b.stock_receives_warning !== "string") throw bad("sitegiant warning on the goods received back");
     var O = columns(b.order_columns, ORDER_COLUMNS, "order columns"), I = columns(b.item_columns, ITEM_COLUMNS, "item columns"), den = 100 + b.gst_percent, months = {}, numbers = {};
     var orders = flat(list(b.months, "sitegiant months").map(function (m) {
       var what = "sitegiant " + m.month + " " + m.platform, above = data.months.filter(function (x) { return x.month === m.month && x.platform === m.platform; })[0];
@@ -197,7 +198,7 @@
       });
       return mine;
     }));
-    return { readOn: b.reports_read_on, received: b.stock_receives_read_on, gst: b.gst_percent, first: Object.keys(months).sort()[0].slice(10, 17), has: function (ym, platform) { return months["sitegiant " + ym + " " + platform] === 1; }, orders: orders };
+    return { readOn: b.reports_read_on, received: b.stock_receives_read_on, warning: b.stock_receives_warning || "", gst: b.gst_percent, first: Object.keys(months).sort()[0].slice(10, 17), has: function (ym, platform) { return months["sitegiant " + ym + " " + platform] === 1; }, orders: orders };
   }
   /* items(raw, data): raw = the file, data = parse(raw) -> { block, why, detail }. why: "" read, "absent" (a file from
    * before it; the page says "missing" when there is no file at all), "refused" (it does not add up; detail says where, without an order number). */
@@ -207,12 +208,13 @@
     catch (e) { return { block: null, why: "refused", detail: e.code ? e.message : "not in the agreed shape" }; }
   }
 
-  /* shared(days, feed, read) -> { on, why, detail, days, orders, first, readOn, received, gst }: days = sales_item_days as read, feed = the margin
+  /* shared(days, feed, read) -> { on, why, detail, days, orders, first, readOn, received, warning, gst }: days = sales_item_days as read, feed = the margin
    * feed as read, read = items(), or nothing while that file is still on its way (why: "loading"). Without SiteGiant's part the nightly file comes back untouched (on: false), so the views
    * show AutoCount's figures and say why; that way can go once every file has the key. With it, its orders give the marketplace rows, on the day of the order. An order of the feed that is not in it counts
    * with AutoCount's sale, fees and cost on the day of its first document, so a credit note stays with its order; its gap says why SiteGiant's part
    * has no figures for it: "before" those start, a past "month" that is not in the file, or "new". received = the day of the list
-   * of goods received back, null without a list, undefined in a file that does not say. */
+   * of goods received back, null without a list, undefined in a file that does not say; warning = the tool's sentence when that list is
+   * too old, else "". */
   function shared(days, feed, read) {
     var off = function (why, detail) { return { on: false, why: why, detail: detail, days: days, orders: [], first: "" }; };
     if (!read) return off("loading", "");
@@ -289,7 +291,7 @@
       add(o);
       if (loose.discounts || loose.fees) off.push(days.unallocated_fields.map(function (f) { return f === "month" ? o.day.slice(0, 7) : f === "channel" ? market : f === "discounts" ? loose.discounts : f === "fees" ? loose.fees : f === "customer_group" ? null : 0; }).concat([o.platform]));
     });
-    return { on: true, why: "", detail: "", first: block.first, readOn: block.readOn, received: block.received, gst: block.gst, orders: orders, days: Object.assign({}, days, { items: codes, rows: rows, row_fields: days.row_fields.concat(EXTRA), unallocated: off, unallocated_fields: days.unallocated_fields.concat(["platform"]) }) };
+    return { on: true, why: "", detail: "", first: block.first, readOn: block.readOn, received: block.received, warning: block.warning, gst: block.gst, orders: orders, days: Object.assign({}, days, { items: codes, rows: rows, row_fields: days.row_fields.concat(EXTRA), unallocated: off, unallocated_fields: days.unallocated_fields.concat(["platform"]) }) };
   }
 
   /* rule(data): the rule in words, for "How this is worked out". */

@@ -248,7 +248,7 @@
   function facts(r, sh, sel) {
     var inside = function (x) { return x.day >= sel.from && x.day <= sel.to && sel.keep(x); }, mine = r.list.filter(inside), codes = {}, noItem = { net: 0, units: 0, fees: 0 }, noCost = 0, all = { net: 0, profit: 0 }, gone = {};
     var f = { market: !!sel.market || sel.keep({ channel: BOTH, part: BOTH }) || mine.some(function (x) { return x.channel === BOTH; }), shopify: sel.keep({ channel: "shopify", part: "shopify" }), lazada: sel.keep({ channel: BOTH, part: "Lazada" }), shared: sh.on, why: sh.why, ref: sh.ref || "",
-      siteOrders: 0, newOrders: 0, oldOrders: 0, monthOrders: 0, first: sh.first, readOn: sh.readOn, received: sh.received, lost: { orders: 0, cents: 0 } };
+      siteOrders: 0, newOrders: 0, oldOrders: 0, monthOrders: 0, first: sh.first, readOn: sh.readOn, received: sh.received, warning: sh.warning || "", lost: { orders: 0, cents: 0 } };
     mine.forEach(function (x) {
       all.net += x.net; all.profit += x.net - x.cost + (x.fees || 0);
       if (r.shared && placeholder(x)) { noItem.net += x.net; noItem.units += x.units; noItem.fees += x.fees || 0; }
@@ -265,24 +265,25 @@
     f.whole = f.market && mine.every(function (x) { return x.channel === BOTH; }) ? { net: all.net, profit: all.profit + f.lost.cents } : null;
     return Object.assign(f, { monthsGone: Object.keys(gone).sort(), noItem: noItem, noCost: { net: noCost, codes: Object.keys(codes).sort() } });
   }
-  var GAPS = { before: "oldOrders", month: "monthOrders", "new": "newOrders" }, OLD_LIST = 14;      // days the list of goods received back may be older than SiteGiant's figures
+  var GAPS = { before: "oldOrders", month: "monthOrders", "new": "newOrders" };
   function monthOf(o) { return o.platform + " of " + HM.monthLabel(o.day.slice(0, 7)); }
   // What the margin leaves out: the sentence in bold, then the rest.
   function ads(f) {
     return (f.lazada ? ["Before ads, campaign packages and Lazada's programme fee.", "Lazada bills that fee apart from its orders" + (f.shared ? "; Programme here is the fee on each order" : "") + ". Finance's net margin takes all of them off, so it is lower."]
       : ["Before ads and campaign packages.", "Finance's net margin takes those off too, so it is lower."]).concat(f.shopify ? ["Shopify's payment fees are not in it either."] : []);
   }
-  // How old SiteGiant's figures are, and the list of goods received back that goes with them.
+  // How old SiteGiant's figures are, and the list of goods received back that goes with them. When that list is too old, the weekly tool says so.
   function age(f) {
-    var days = f.received ? Math.round((Date.parse(f.readOn) - Date.parse(f.received)) / 864e5) : 0;
     return "SiteGiant's figures were read on " + dayText(f.readOn) + (f.received ? ", the list of goods received back on " + dayText(f.received) : "") + "." +
-      (days > OLD_LIST ? " That list is " + days + " days older: goods that came back since then still count as lost, so the margin reads too low." : "") +
       (f.received === null ? " There is no list of goods received back, so returned goods count as lost until AutoCount has their credit note." : "");
   }
   function lines(f) {
     var out = [], s = function (c) { return "S$" + HM.formatCents(c); }, many = function (n, one, more) { return n.toLocaleString("en-SG") + " " + (n === 1 ? one : more); };
     if (f.market) out.push(ads(f).join(" "));
-    if (f.siteOrders || f.newOrders || f.monthOrders) out.push(age(f));
+    if (f.siteOrders || f.newOrders || f.monthOrders) {
+      out.push(age(f));
+      if (f.warning) out.push(f.warning + (/[.!?]$/.test(f.warning) ? "" : "."));
+    }
     if (f.market && f.why === "missing") out.push("The weekly file with SiteGiant's figures was not found. Shopee and Lazada use AutoCount's vouchers and fees until it is there.");
     if (f.market && f.why === "absent") out.push("Shopee and Lazada use AutoCount's vouchers and fees: SiteGiant's figures per item are not in the weekly file yet.");
     if (f.market && f.why === "refused") out.push("SiteGiant's figures per item could not be used, because they do not add up. Shopee and Lazada use AutoCount's vouchers and fees until that is fixed." + (f.ref ? " Reference: " + f.ref + "." : ""));

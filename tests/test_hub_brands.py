@@ -394,7 +394,7 @@ class MadeUp:
             v1.append({"month": ym, "platform": platform, "figure": [ex_gst(whole), "Provisional", 0], "no_reason": 0, "orders_count": len(listed), "open": len(listed),
                        "days": [[ym + "-28", ex_gst(whole), "Provisional", 0]], "orders": [[o[0], o[1], ex_gst(o[3]), "Provisional", 0, "not paid out yet"] for o in listed]})
         return {"schema": "xb.marketplace.net_sales", "version": 1, "autocount_read_on": "2026-11-10", "returns_to": "2026-11-10", "return_days": 15, "months": v1,
-                "sitegiant": {"version": 1, "reports_read_on": "2026-11-09", "cost_read_on": "2026-11-09", "stock_receives_read_on": "2026-11-09", "gst_percent": 9,
+                "sitegiant": {"version": 1, "reports_read_on": "2026-11-09", "cost_read_on": "2026-11-09", "stock_receives_read_on": "2026-11-09", "stock_receives_warning": "", "gst_percent": 9,
                               "order_columns": ["number", "day", "payout", "net_sale", "not_in_payout", "note", "split", "items"],
                               "item_columns": ["code", "units", "back", "back_in_stock", "price", "discounts", "returns", *FEES, "cost"], "months": block}}
 
@@ -722,15 +722,25 @@ class WhatThePageSays(unittest.TestCase):
         for said in self.both(ym="2026-08") + (mg[0], mg[2]):
             self.assertNotIn("were read on", said, "nothing here comes from SiteGiant")
 
-    def test_an_old_list_of_goods_received_back_is_a_warning(self):
-        warning = "That list is %d days older: goods that came back since then still count as lost, so the margin reads too low."
-        for day, days in (("2026-10-26", 0), ("2026-10-25", 15), ("2026-09-30", 40)):
-            for said in self.both(net=self.key(stock_receives_read_on=day)):
-                self.assertEqual(warning % days in said, days > 0, day)
-        for said in self.both(net=self.key(stock_receives_read_on=None)):
-            self.assertIn("There is no list of goods received back, so returned goods count as lost until AutoCount has their credit note.", said)
-        state = self.fx.run({"fn": "state"}, net=self.key(stock_receives_read_on="last week"))[0]
-        self.assertEqual(state["why"], "refused", "a day that is no day")
+    def test_the_list_of_goods_received_back_in_its_four_cases(self):
+        """The weekly tool decides when the list is too old. The page shows its sentence and has no rule of its own."""
+        day, none, tool = ", the list of goods received back on 1 Nov 2026.", "There is no list of goods received back, so returned goods count as lost until AutoCount has their credit note.", \
+            "The list of goods received back is of 2026-11-01, more than 7 days before AutoCount's files. 2 returned pieces came back after that day, so their cost still counts. Read a new one from AutoCount"
+        cases = {"a list with a warning": ({"stock_receives_read_on": "2026-11-01", "stock_receives_warning": tool}, (1, 1, 0)), "a list without": ({"stock_receives_read_on": "2026-11-01", "stock_receives_warning": ""}, (1, 0, 0)),
+                 "no list": ({"stock_receives_read_on": None, "stock_receives_warning": ""}, (0, 0, 1)), "a file from before these fields": ({"stock_receives_read_on": "gone", "stock_receives_warning": "gone"}, (0, 0, 0)),
+                 "a very old list the tool says nothing about": ({"stock_receives_read_on": "2026-11-01", "stock_receives_warning": "", "reports_read_on": "2026-12-31"}, (1, 0, 0))}
+        for what, (fields, times) in cases.items():
+            with self.subTest(what):
+                for said in self.both(net=self.key(**fields)):
+                    self.assertEqual((said.count(day), said.count(tool + "."), said.count(none)), times)
+                    self.assertNotIn("days older", said)
+                    self.assertEqual("goods received back" in said, any(times))
+        self.assertNotIn(tool, self.both(ym="2026-08", net=self.key(**cases["a list with a warning"][0]))[0], "nothing here comes from SiteGiant")
+        page, _, claude = self.both(net=self.key(stock_receives_warning="Older than <b>7</b> days."))
+        self.assertIn("<p>Older than &lt;b&gt;7&lt;/b&gt; days.</p>", page, "text on a line of its own, with one full stop")
+        self.assertIn("Older than <b>7</b> days.", claude)
+        for bad in ({"stock_receives_read_on": "last week"}, {"stock_receives_warning": 7}):
+            self.assertEqual(self.fx.run({"fn": "state"}, net=self.key(**bad))[0]["why"], "refused", bad)
 
     def test_the_marketplace_total_ends_on_sitegiants(self):
         """What is in no row, added to the total on screen, gives the month above and the money SiteGiant paid."""
