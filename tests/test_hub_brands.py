@@ -268,7 +268,7 @@ const D = process.argv[1], HM = require(D + '/hub/hub_metrics.js'), HB = require
 const esc = (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => {
   const job = JSON.parse(s), before = JSON.stringify(job.days);
-  const read = job.net === 'loading' ? undefined : job.net ? M.items(job.net, M.parse(job.net)) : { block: null, why: '' }, sh = M.shared(job.days, job.feed, read);
+  const read = job.net === 'loading' ? undefined : job.net === 'missing' ? { block: null, why: 'missing' } : job.net ? M.items(job.net, M.parse(job.net)) : { block: null, why: '' }, sh = M.shared(job.days, job.feed, read);
   const model = HM.parseItemDays(sh.days), ts = TS.parseItemDays(sh.days), rows = HB.rows(sh.days, model), cat = HB.catalogue(ts.items, null), day = TS.dayNum, open = new Set(job.all || []);
   const ui = { esc, tbar: (t, r) => '<div class="tbar">' + (t ? '<h3>' + t + '</h3>' : '') + (r || '') + '</div>', moreBtn: (k) => '<button data-more="' + k + '">', moreCls: () => '', shortCls: () => ' rows-short', allBtn: (k, n) => '<button data-showall="' + k + '">Show all ' + n + '</button>', isAll: (k) => open.has(k),
     cls: (v) => (v < 0 ? ' neg' : ''), arrow: (c) => (c == null ? 'no %' : (c * 100).toFixed(1) + '%'), seg: () => '<seg>', guide: () => N.guide(W.GUIDES.itemMargin, 'itemGuide'), time: (t) => t };
@@ -630,7 +630,7 @@ class WhatTheToolWrites(unittest.TestCase):
         self.assertEqual(top["total"], before[1]["total"], "both views leave it out, so they still agree")
         for h in (page, top_page):
             self.assertNotIn("NOT IN AUTOCOUNT YET", h)
-            self.assertIn("Sold without an item in AutoCount: S$150.00. It is in no row and not in the total.", h, "50.00 on the placeholder item and 100.00 without an invoice")
+            self.assertIn("Not in the total: S$150.00 sold without an item in AutoCount and S$68.66 paid for 1 order without goods", h, "50.00 on the placeholder item and 100.00 without an invoice")
         self.assertIn("NOT IN AUTOCOUNT YET", card)
         self.assertIn("No cost", card)
         self.assertNotIn("NOT IN AUTOCOUNT YET", json.dumps(claude["items"]))
@@ -652,10 +652,154 @@ class WhatTheToolWrites(unittest.TestCase):
         self.assertRegex(card, r"Bundles and vouchers</th><td[^>]*>1\.72</td>")
 
 
+class WhatThePageSays(unittest.TestCase):
+    """What is left out, what is an estimate, how old the figures are, and what is only partly known."""
+
+    OCT, SEP = {"month": "2026-10", "channel": "marketplace"}, {"month": "2026-09", "channel": "marketplace"}
+    AGE = "SiteGiant's figures were read on 9 Nov 2026"
+
+    def setUp(self):
+        self.fx = MadeUp()
+
+    def both(self, ym="2026-10", channel="marketplace", net=None):
+        """Items and brands, Top sellers and the notes of the two Ask Claude answers, for one month."""
+        view, top = {"month": ym, "channel": channel}, {"from": ym + "-01", "to": SPAN[ym], "channels": [] if channel == "all" else ["marketplace"]}
+        items, sellers, claude = self.fx.run(dict(view, fn="html", sel={"tab": "items"}), dict(top, fn="topHtml", sel={}), dict(view, fn="snapshot"), net=net)
+        return items, sellers, " ".join(claude["notes"])
+
+    def key(self, **change):
+        net = json.loads(json.dumps(self.fx.net))
+        for k, v in change.items():
+            if v == "gone":
+                net["sitegiant"].pop(k)
+            else:
+                net["sitegiant"][k] = v
+        return net
+
+    def test_lazadas_programme_fee_is_named_as_left_out(self):
+        for said in self.both() + (self.fx.run({"fn": "guide"})[0].replace("&#39;", "'"),):
+            self.assertRegex(said, r"[Aa]ds, campaign packages and Lazada's programme fee")
+            self.assertIn("Programme here is the fee on each order", said)
+        items = self.both(channel="Shopee")[0]
+        self.assertIn("<strong>Before ads and campaign packages.</strong> Finance's net margin takes those off too, so it is lower.", items, "Lazada is not in this view")
+
+    def test_the_guide_says_what_is_exact_and_what_is_an_estimate(self):
+        guide = self.fx.run({"fn": "guide"})[0]
+        exact, estimate = re.search(r"Exact or estimate:</b>(.*?)Estimates:(.*?)</li>", guide, re.S).groups()
+        for word in ("one item", "commission", "payment", "programme"):
+            self.assertIn(word, exact)
+        for word in ("affiliate", "other fees", "shipping", "our split"):
+            self.assertIn(word, estimate)
+        self.assertLessEqual(guide.count("<li>"), 5)
+
+    def test_every_estimate_on_the_card_says_our_split(self):
+        two = lambda n: [["JACKET-M", 1, 0, 0, 10900, -1000, 0, 900, 200, 300, 115, 200, 500, 6000], ["CAP-ONE", 1, 0, 0, 5450, -500, 0, 450, 100, 150, 115, 100, 250, 1500]]  # noqa: E731
+        self.fx.orders += [("Shopee", "SPLIT-" + k, "2026-10-15", two(k)) for k in ("KNOWN", "OPEN", "UNKNOWN")]
+        net = self.fx.file(self.fx.orders)
+        for m in net["sitegiant"]["months"]:
+            for o in m["orders"]:
+                o[6] = {"SPLIT-OPEN": "open", "SPLIT-UNKNOWN": "item unknown"}.get(o[0], o[6])
+        self.fx.invoice("Shopee", "TWO-NEW", "IV-TWO", "2026-10-16", [["CAP-ONE", "Made-up Cap", 1, 60.0, 20.0, -6.0, -9.0, 0], ["SOCK-S", "Made-up Socks", 1, 12.0, 4.0, -1.0, -2.5, 0]])
+        cards = self.fx.run(*[{"fn": "card", "number": n} for n in ("SPLIT-KNOWN", "SPLIT-OPEN", "SPLIT-UNKNOWN", "TWO-NEW", "PART-RETURN")], net=net)
+        known, opened, unknown, new, one = [{k: how for k, how in re.findall(r'<th scope="row">([^<]+)</th>.*?<td class="how">([^<]*)</td>', c)} for c in cards]
+        ours = lambda how: {k for k, v in how.items() if "our split" in v}  # noqa: E731
+        self.assertEqual(ours(known), {"Shipping", "Affiliate", "Other"})
+        for how in (opened, unknown):
+            self.assertEqual(ours(how), {"Bundles and vouchers", "Commission", "Payment", "Programme", "Shipping", "Affiliate", "Other"})
+        self.assertEqual(ours(new), {"Fees"}, "AutoCount has one fee figure for the order")
+        self.assertEqual(ours(one), set(), "one item: nothing is split")
+
+    def test_the_day_of_the_figures_is_under_the_total(self):
+        for said in self.both() + self.both(channel="all"):
+            self.assertEqual(said.count(self.AGE + ", the list of goods received back on 9 Nov 2026."), 1)
+        old = self.key(reports_read_on="2026-10-20", stock_receives_read_on="gone")
+        for said in self.both(net=old):
+            self.assertEqual(said.count("SiteGiant's figures were read on 20 Oct 2026."), 1)
+            self.assertNotIn("goods received back", said, "a file without that day says nothing about it")
+        mg = self.both(channel="mg")
+        for said in self.both(ym="2026-08") + (mg[0], mg[2]):
+            self.assertNotIn("were read on", said, "nothing here comes from SiteGiant")
+
+    def test_an_old_list_of_goods_received_back_is_a_warning(self):
+        warning = "That list is %d days older: goods that came back since then still count as lost, so the margin reads too low."
+        for day, days in (("2026-10-26", 0), ("2026-10-25", 15), ("2026-09-30", 40)):
+            for said in self.both(net=self.key(stock_receives_read_on=day)):
+                self.assertEqual(warning % days in said, days > 0, day)
+        for said in self.both(net=self.key(stock_receives_read_on=None)):
+            self.assertIn("There is no list of goods received back, so returned goods count as lost until AutoCount has their credit note.", said)
+        state = self.fx.run({"fn": "state"}, net=self.key(stock_receives_read_on="last week"))[0]
+        self.assertEqual(state["why"], "refused", "a day that is no day")
+
+    def test_the_marketplace_total_ends_on_sitegiants(self):
+        """What is in no row, added to the total on screen, gives the month above and the money SiteGiant paid."""
+        whole = sum(m["figure"][0] for m in self.fx.net["months"] if m["month"] == "2026-10")
+        view, page, top = self.fx.run(dict(self.OCT, fn="view"), dict(self.OCT, fn="html", sel={"tab": "items"}), {"fn": "topHtml", "from": "2026-10-01", "to": "2026-10-31", "channels": ["marketplace"], "sel": {}})
+        paid = sum(o[2] - o[4] for m in self.fx.net["sitegiant"]["months"] if m["month"] == "2026-10" for o in m["orders"])
+        cost = sum(i["cost"] or 0 for i in view["items"])
+        said = [re.search(r"With them, SiteGiant's total is S\$([\d,.]+) net sale and S\$([\d,.]+) profit\.", h).groups() for h in (page, top)]
+        self.assertEqual(said[0], said[1])
+        net, profit = [round(float(x.replace(",", "")) * 100) for x in said[0]]
+        self.assertEqual(net, whole)
+        self.assertLessEqual(abs(profit - (paid / 1.09 - cost)), 3)
+        self.fx.invoice("Shopee", "WAITS", "IV-WAITS", "2026-10-12", [["CAP-ONE", "Made-up Cap", 1, 60.0, 20.0, -6.0, -9.0, 0]])
+        self.assertIn("With them, the total is S$", self.both()[0], "with an order that only AutoCount has it is not SiteGiant's")
+        for said in self.both(channel="all"):
+            self.assertNotIn("With them", said, "the total on screen has the other channels too")
+            self.assertIn("Sold without an item in AutoCount: S$50.00.", said)
+            self.assertIn("S$68.66 was paid for 1 order without goods", said)
+        for said in self.both(ym="2026-09"):
+            self.assertNotIn("Not in the total", said, "nothing is left out")
+
+    def test_an_item_with_a_cost_on_only_some_sales_is_marked_on_its_row(self):
+        self.fx.orders += [("Shopee", "HALF", "2026-10-15", [["CAP-ONE", 1, 0, 0, 1090, 0, 0, 100, 0, 0, 0, 0, 0, None], ["JACKET-M", 1, 0, 0, 10900, 0, 0, 100, 0, 0, 0, 0, 0, 4000]])]
+        net, mark = self.fx.file(self.fx.orders), "no cost for S$10.00 of its sales, so its margin reads too high"
+        items, top, card, claude, seller = self.fx.run(dict(self.OCT, fn="html", sel={"tab": "items"}), {"fn": "topHtml", "from": "2026-10-01", "to": "2026-10-31", "channels": ["marketplace"], "sel": {"open": {"g|CAPS": True}, "openP": {"g|CAPS|I|CAP-ONE": True}}},
+                                                       {"fn": "card", "number": "HALF"}, dict(self.OCT, fn="snapshot"), {"fn": "topSnap", "from": "2026-10-01", "to": "2026-10-31", "channels": ["marketplace"]}, net=net)
+        rows = re.findall(r'<tr class="item[^"]*" data-openi="([^"]+)".*?</tr>', items, re.S)
+        marked = [c for c in rows if mark in re.search(r'data-openi="%s".*?</tr>' % re.escape(c), items, re.S).group(0)]
+        self.assertEqual(marked, ["CAP-ONE"], "WARMER has no cost at all, so no margin")
+        self.assertEqual([(kind, "WARMER" in t) for kind, t in re.findall(r'<tr class="(prod|sku)"(.*?)</tr>', top, re.S) if mark in t], [("prod", False), ("sku", False)], "the product and its size")
+        self.assertIn("AutoCount has no cost for one or more of these items, so the order's margin reads too high.", card)
+        self.assertEqual([i.get("sales_without_cost_sgd") for i in claude["items"] if i["item_code"] in ("CAP-ONE", "WARMER", "JACKET-M")].count(10), 1)
+        self.assertIn('"sales_without_cost_sgd": 10', json.dumps(seller))
+
+    def test_a_past_month_missing_from_the_file_is_not_called_new(self):
+        net = self.key()
+        net["sitegiant"]["months"] = [m for m in net["sitegiant"]["months"] if (m["platform"], m["month"]) != ("Lazada", "2026-10")]
+        for said in self.both(net=net):
+            self.assertNotIn("new order", said)
+            self.assertRegex(said, r"2\d orders use AutoCount's vouchers and fees: SiteGiant's figures do not have Lazada of Oct 2026\.")
+        self.assertIn("SiteGiant's figures do not have Lazada of Oct 2026, so the vouchers and fees are AutoCount's.", self.fx.run({"fn": "card", "number": "NO-COST"}, net=net)[0])
+        self.assertIn("1 new order still uses AutoCount's fees.", self.both(ym="2026-11")[0])
+
+    def test_a_weekly_file_that_is_not_there_says_so(self):
+        items, _, claude = self.both(net="missing")
+        for said in (items, claude):
+            self.assertIn("The weekly file with SiteGiant's figures was not found. Shopee and Lazada use AutoCount's vouchers and fees until it is there.", said)
+            self.assertNotIn("not in the weekly file yet", said)
+
+    def test_gst_comes_from_the_file(self):
+        net = self.key(gst_percent=8)
+        for m in net["months"]:
+            month = next(b for b in net["sitegiant"]["months"] if (b["month"], b["platform"]) == (m["month"], m["platform"]))
+            m["figure"][0] = round(month["totals"]["net_sale"] / 1.08)
+            m["days"][0][1] = m["figure"][0]
+        state, card, page = self.fx.run({"fn": "state"}, {"fn": "card", "number": "PART-RETURN"}, dict(self.OCT, fn="html", sel={"tab": "items"}), net=net)
+        self.assertEqual(state["why"], "")
+        self.assertIn("Divided by 1.08", card)
+        self.assertIn("S$69.30 paid for 1 order without goods", page)
+
+    def test_the_card_names_its_items(self):
+        card = self.fx.run({"fn": "card", "number": "PART-RETURN"})[0]
+        head = re.search(r"<thead>.*?</thead>", card, re.S).group(0)
+        self.assertIn("JACKET-M", head)
+        self.assertIn("Made-up Jacket M", head)
+
+
 class ItemMarginPages(unittest.TestCase):
     """What the two views, the panel and the order card show."""
     OCT = {"from": "2026-10-01", "to": "2026-10-31"}
-    FINANCE = "Finance's net margin takes those off too, so it is lower."
+    ADS = "<strong>Before ads, campaign packages and Lazada's programme fee.</strong> Lazada bills that fee apart from its orders; Programme here is the fee on each order. Finance's net margin takes all of them off, so it is lower."
     ALL_COLUMNS = ["Item", "Units", "Price", "Returns", "Discounts", "Net sale", "Cost", "Margin before fees", "Commission", "Payment", "Programme", "Shipping", "Affiliate", "Other", "All fees", "Profit", "Margin after fees"]
 
     @classmethod
@@ -666,7 +810,7 @@ class ItemMarginPages(unittest.TestCase):
         calls = [dict(self.OCT, fn="topHtml", channels=c) for c in ([], ["marketplace"], ["mg_pos"])] + [{"fn": "html", "month": "2026-10", "channel": c, "sel": {"tab": t}} for t in ("items", "brands") for c in ("all", "marketplace", "mg")]
         for call, h in zip(calls, self.fx.run(*calls)):
             market = call.get("channel", call.get("channels")) not in ("mg", ["mg_pos"])
-            self.assertEqual(h.count("<strong>Before ads and campaign packages.</strong> " + self.FINANCE), int(market), call)
+            self.assertEqual(h.count(self.ADS), int(market), call)
             self.assertEqual("Shopify's payment fees are not in it either." in h, call.get("channel") == "all" or call.get("channels") == [], call)
             self.assertEqual((h.count("How this is worked out"), h.count("<details class=\"how-t")), (1, 1), call)
             for t in re.findall(r"<table[^>]*>", h):
@@ -736,7 +880,7 @@ class ItemMarginPages(unittest.TestCase):
             self.assertEqual(h.count("Sold without an item in AutoCount: S$50.00. It is in no row and not in the total."), 1)
             self.assertEqual(h.count("S$68.66 was paid for 1 order without goods, such as a lost parcel. It is not in the total."), 1)
             self.assertNotIn(">Default Item", h)
-        self.assertNotIn("Sold without an item", mg)
+        self.assertNotIn("without an item", mg)
         self.assertIn("1 new order still uses AutoCount's fees.", nov)
         self.assertIn("1 order from before Sep 2026 uses AutoCount's vouchers and fees: SiteGiant's figures start there.", aug)
 
@@ -794,7 +938,7 @@ class ItemMarginPages(unittest.TestCase):
         jacket = next(i for i in items["items"] if i["item_code"] == "JACKET-M")
         self.assertLess(jacket["commission_sgd"], 0)
         self.assertEqual(set(jacket["net_sale_by_channel_sgd"]), {"Shopee", "Lazada", "Wholesale"})
-        self.assertIn("Before ads and campaign packages.", " ".join(items["notes"]))
+        self.assertIn("Before ads, campaign packages and Lazada's programme fee.", " ".join(items["notes"]))
         text = json.dumps([items, top])
         for o in self.fx.orders:
             self.assertNotIn(o[1], text)

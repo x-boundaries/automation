@@ -29,12 +29,12 @@
     "Cost": "AutoCount's stock cost of the units sold.",
     "Commission": "The platform's commission. " + FEE,
     "Payment": "The platform's payment fee. " + FEE,
-    "Programme": "The fees of programmes we joined, such as free shipping and cashback. " + FEE,
+    "Programme": "The fees on each order of programmes we joined, such as free shipping and cashback. " + FEE,
     "Shipping": "Shipping the platform charged us for. We share it by piece. " + FEE,
     "Affiliate": "Commission for affiliates who brought the order. We share it by net sale. " + FEE,
-    "Other": "Fees that fit none of the others, and all fees of an order that still uses AutoCount's. " + FEE,
+    "Other": "Fees that fit none of the others, and all fees of an order that still uses AutoCount's. We share them by net sale. " + FEE,
     "All fees": "The Shopee or Lazada fees together. A minus is a cost, a plus is a rebate. Other channels have no fees in AutoCount.",
-    "Profit": "Net sale, less fees, less cost. Before ads and campaign packages.",
+    "Profit": "Net sale, less fees, less cost. Before ads, campaign packages and Lazada's programme fee.",
     "Margin before fees": "What is left after cost, before platform fees, as a % of net sales.",
     "Platform fees": "Shopee and Lazada fees. A minus is a cost, a plus is a rebate.",
     "Profit after fees": "Net sale less cost and platform fees.",
@@ -122,14 +122,14 @@
       answers: "What each item leaves us after discounts, returns, platform fees and its cost.",
       steps: [["Net sale", "the item's price, less its own discounts and returns."],
         ["Fees", "SiteGiant's fees for the order. Commission, payment and programme fees go to each item by its net sale, because that is what the platforms charge on."],
-        ["Our split", "affiliate goes by net sale too and shipping by piece. SiteGiant does not say which item they belong to. Orders with one item need no split."],
+        ["Exact or estimate", "exact: orders with one item, and commission, payment and programme fees. Estimates: affiliate and other fees (by net sale), shipping (by piece), and every line of an order whose discount or returned item SiteGiant does not tell. The order card marks them \"our split\"."],
         ["Profit", "net sale, less fees, less AutoCount's cost. A returned item's cost comes out once the goods are back in stock."],
         ["Margin after fees", "profit as a % of net sale. Affiliate commission counts as a fee here."]],
       example: { title: "An example: one order with a jacket and a cap", cols: ["Jacket", "Cap", "Order"], key: ["Net sale", "Payout from SiteGiant", "Profit", "Margin after fees"],
         rows: [["Price", "218.00", "54.50", "272.50"], ["Bundle 10%, then voucher", "-61.04", "-15.26", "-76.30"], ["Net sale", "156.96", "39.24", "196.20"], ["Commission, payment, programme", "-35.93", "-8.98", "-44.91"], ["Affiliate", "-8.72", "-2.18", "-10.90"],
           ["Shipping", "-1.15", "-1.15", "-2.30"], ["Payout from SiteGiant", "111.16", "26.93", "138.09"], ["Without GST", "101.98", "24.71", "126.69"], ["Cost", "-60.00", "-15.00", "-75.00"], ["Profit", "41.98", "9.71", "51.69"], ["Margin after fees", "29.2%", "27.0%", "28.7%"]],
         note: "The margin is a % of the net sale without GST: 144.00, 36.00 and 180.00." },
-      missing: "Not in it: ads and campaign packages, so finance's net margin is lower. Shopify's payment fees."
+      missing: "Not in it: ads, campaign packages and Lazada's programme fee, so finance's net margin is lower. Lazada bills that fee apart from its orders; Programme here is the fee on each order. Shopify's payment fees are not in it either."
     }
   };
   return { common: COMMON, tables: T, other: other, GUIDES: GUIDES };

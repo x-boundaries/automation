@@ -89,16 +89,16 @@
   }
 
   /* rows(days, model): days = the per-item sales file as read or as shared() gives it, model = HM.parseItemDays(days)
-   * -> { shared, list: [record + { day, channel, part, key, code, order }], off: [vouchers on no item] }. */
+   * -> { shared, list: [record + { day, channel, part, key, code, name, order }], off: [vouchers on no item] }. */
   var TILLS = { mg_pos: 1, jbm_pos: 1 };
   function rows(days, model) {
     var F = {}, U = {};
     days.row_fields.forEach(function (f, i) { F[f] = i; });
     days.unallocated_fields.forEach(function (f, i) { U[f] = i; });
-    var one = F.platform !== undefined;
+    var NAME = days.item_fields.indexOf("description"), one = F.platform !== undefined;
     return { shared: one, list: model.rows.map(function (m, i) {
       var r = days.rows[i], of = function (k) { return F[k] === undefined || r[F[k]] === null || r[F[k]] === undefined ? null : r[F[k]]; }, market = m.group === ESALES;
-      var t = rec({ day: m.day, channel: m.channel, part: market ? of("platform") || BOTH : m.group, key: keyOf(m.item), code: m.item, order: of("order"), units: m.units, net: m.sales, cost: m.cost, fees: market ? m.fees : null });
+      var t = rec({ day: m.day, channel: m.channel, part: market ? of("platform") || BOTH : m.group, key: keyOf(m.item), code: m.item, name: days.items[r[F.item]][NAME] || "", order: of("order"), units: m.units, net: m.sales, cost: m.cost, fees: market ? m.fees : null });
       if (market && one) {
         ["price", "returns", "discounts"].concat(FEES, ["back"]).forEach(function (k) { t[k] = of(k); });
         t.notBack = of("not_back"); t.noCost = of("no_cost") ? m.sales : 0;
@@ -246,36 +246,62 @@
   }
   /* facts(rows, shared, { from, to, keep(row), market: true when Shopee or Lazada is in the view }): what the total of these days and channels leaves out or still waits for. */
   function facts(r, sh, sel) {
-    var inside = function (x) { return x.day >= sel.from && x.day <= sel.to && sel.keep(x); }, mine = r.list.filter(inside), codes = {}, noItem = { net: 0, units: 0, fees: 0 }, noCost = 0;
-    var f = { market: !!sel.market || sel.keep({ channel: BOTH, part: BOTH }) || mine.some(function (x) { return x.channel === BOTH; }), shopify: sel.keep({ channel: "shopify", part: "shopify" }), shared: sh.on, why: sh.why, ref: sh.ref || "", newOrders: 0, oldOrders: 0, first: sh.first, lost: { orders: 0, cents: 0 } };
+    var inside = function (x) { return x.day >= sel.from && x.day <= sel.to && sel.keep(x); }, mine = r.list.filter(inside), codes = {}, noItem = { net: 0, units: 0, fees: 0 }, noCost = 0, all = { net: 0, profit: 0 }, gone = {};
+    var f = { market: !!sel.market || sel.keep({ channel: BOTH, part: BOTH }) || mine.some(function (x) { return x.channel === BOTH; }), shopify: sel.keep({ channel: "shopify", part: "shopify" }), lazada: sel.keep({ channel: BOTH, part: "Lazada" }), shared: sh.on, why: sh.why, ref: sh.ref || "",
+      siteOrders: 0, newOrders: 0, oldOrders: 0, monthOrders: 0, first: sh.first, readOn: sh.readOn, received: sh.received, lost: { orders: 0, cents: 0 } };
     mine.forEach(function (x) {
+      all.net += x.net; all.profit += x.net - x.cost + (x.fees || 0);
       if (r.shared && placeholder(x)) { noItem.net += x.net; noItem.units += x.units; noItem.fees += x.fees || 0; }
       else if (x.noCost) { codes[x.code] = 1; noCost += x.noCost; }
     });
     sh.orders.forEach(function (o) {
       var day = Math.round(Date.parse(o.day) / 864e5);
       if (!inside({ day: day, channel: BOTH, part: o.platform })) return;
-      if (o.source === "AutoCount") f[o.day.slice(0, 7) < sh.first ? "oldOrders" : "newOrders"]++;
-      else if (!o.lines.length && o.payout) { f.lost.orders++; f.lost.cents += Math.round(o.payout / 1.09); }
+      if (o.source === "AutoCount") { f[GAPS[o.gap]]++; if (o.gap === "month") gone[monthOf(o)] = 1; return; }
+      f.siteOrders++;
+      if (!o.lines.length && o.payout) { f.lost.orders++; f.lost.cents += Math.round(o.payout * 100 / (100 + sh.gst)); }
     });
-    return Object.assign(f, { noItem: noItem, noCost: { net: noCost, codes: Object.keys(codes).sort() } });
+    // Only Shopee and Lazada in the total: it and what is in no row add up to all of SiteGiant's money.
+    f.whole = f.market && mine.every(function (x) { return x.channel === BOTH; }) ? { net: all.net, profit: all.profit + f.lost.cents } : null;
+    return Object.assign(f, { monthsGone: Object.keys(gone).sort(), noItem: noItem, noCost: { net: noCost, codes: Object.keys(codes).sort() } });
   }
-  var ADS = ["Before ads and campaign packages.", "Finance's net margin takes those off too, so it is lower.", "Shopify's payment fees are not in it either."];
+  var GAPS = { before: "oldOrders", month: "monthOrders", "new": "newOrders" }, OLD_LIST = 14;      // days the list of goods received back may be older than SiteGiant's figures
+  function monthOf(o) { return o.platform + " of " + HM.monthLabel(o.day.slice(0, 7)); }
+  // What the margin leaves out: the sentence in bold, then the rest.
+  function ads(f) {
+    return (f.lazada ? ["Before ads, campaign packages and Lazada's programme fee.", "Lazada bills that fee apart from its orders; Programme here is the fee on each order. Finance's net margin takes all of them off, so it is lower."]
+      : ["Before ads and campaign packages.", "Finance's net margin takes those off too, so it is lower."]).concat(f.shopify ? ["Shopify's payment fees are not in it either."] : []);
+  }
+  // How old SiteGiant's figures are, and the list of goods received back that goes with them.
+  function age(f) {
+    var days = f.received ? Math.round((Date.parse(f.readOn) - Date.parse(f.received)) / 864e5) : 0;
+    return "SiteGiant's figures were read on " + dayText(f.readOn) + (f.received ? ", the list of goods received back on " + dayText(f.received) : "") + "." +
+      (days > OLD_LIST ? " That list is " + days + " days older: goods that came back since then still count as lost, so the margin reads too low." : "") +
+      (f.received === null ? " There is no list of goods received back, so returned goods count as lost until AutoCount has their credit note." : "");
+  }
   function lines(f) {
     var out = [], s = function (c) { return "S$" + HM.formatCents(c); }, many = function (n, one, more) { return n.toLocaleString("en-SG") + " " + (n === 1 ? one : more); };
-    if (f.market) out.push(ADS.slice(0, f.shopify ? 3 : 2).join(" "));
+    if (f.market) out.push(ads(f).join(" "));
+    if (f.siteOrders || f.newOrders || f.monthOrders) out.push(age(f));
+    if (f.market && f.why === "missing") out.push("The weekly file with SiteGiant's figures was not found. Shopee and Lazada use AutoCount's vouchers and fees until it is there.");
     if (f.market && f.why === "absent") out.push("Shopee and Lazada use AutoCount's vouchers and fees: SiteGiant's figures per item are not in the weekly file yet.");
     if (f.market && f.why === "refused") out.push("SiteGiant's figures per item could not be used, because they do not add up. Shopee and Lazada use AutoCount's vouchers and fees until that is fixed." + (f.ref ? " Reference: " + f.ref + "." : ""));
     if (f.newOrders) out.push(many(f.newOrders, "new order still uses", "new orders still use") + " AutoCount's fees.");
+    if (f.monthOrders) out.push(many(f.monthOrders, "order uses", "orders use") + " AutoCount's vouchers and fees: SiteGiant's figures do not have " + f.monthsGone.join(", ") + ".");
     if (f.oldOrders) out.push(many(f.oldOrders, "order", "orders") + " from before " + HM.monthLabel(f.first) + (f.oldOrders === 1 ? " uses" : " use") + " AutoCount's vouchers and fees: SiteGiant's figures start there.");
     if (f.noCost.codes.length) out.push("No cost in AutoCount for " + many(f.noCost.codes.length, "item", "items") + ", " + s(f.noCost.net) + " of sales: " + f.noCost.codes.slice(0, 5).join(", ") + (f.noCost.codes.length > 5 ? " and more" : "") + ". The margin of the total reads a little too high.");
+    var lost = f.lost.orders ? " paid for " + many(f.lost.orders, "order", "orders") + " without goods, such as a lost parcel" : "";
+    if (f.whole) {
+      if (f.noItem.net || lost) out.push("Not in the total: " + [f.noItem.net ? s(f.noItem.net) + " sold without an item in AutoCount" : "", lost ? s(f.lost.cents) + lost : ""].filter(Boolean).join(" and ") + ". With " + (f.noItem.net && lost ? "them" : "that") + ", " + (f.newOrders || f.oldOrders || f.monthOrders ? "the total" : "SiteGiant's total") + " is " + s(f.whole.net) + " net sale and " + s(f.whole.profit) + " profit.");
+      return out;
+    }
     if (f.noItem.net) out.push("Sold without an item in AutoCount: " + s(f.noItem.net) + ". It is in no row and not in the total.");
-    if (f.lost.orders) out.push(s(f.lost.cents) + " was paid for " + many(f.lost.orders, "order", "orders") + " without goods, such as a lost parcel. It is not in the total.");
+    if (f.lost.orders) out.push(s(f.lost.cents) + " was" + lost + ". It is not in the total.");
     return out;
   }
   // The lines under the total, the same in both views.
   function under(f, ui) {
-    return '<div class="under-total">' + lines(f).map(function (t, i) { return "<p>" + (i === 0 && f.market ? "<strong>" + ui.esc(ADS[0]) + "</strong>" + ui.esc(t.slice(ADS[0].length)) : ui.esc(t)) + "</p>"; }).join("") + "</div>";
+    return '<div class="under-total">' + lines(f).map(function (t, i) { return "<p>" + (i === 0 && f.market ? "<strong>" + ui.esc(ads(f)[0]) + "</strong>" + ui.esc(t.slice(ads(f)[0].length)) : ui.esc(t)) + "</p>"; }).join("") + "</div>";
   }
 
   /* snapshot(view, itemRows, cap) -> what Ask Claude gets: the rows on screen, in dollars. At most cap items, and fewer when
@@ -301,6 +327,7 @@
       var o = margins({ item_code: i.code, description: i.description, brand: i.brand, units: i.units, net_sale_sgd: sgd(i.net), cost_sgd: i.without ? NO : sgd(i.cost) }, i);
       MAYBE.forEach(function (k) { if (k !== "fees" && i[k]) o[k + "_sgd"] = sgd(i[k]); });
       if (i.notBack) o.returned_not_seen_back_in_stock = i.notBack;
+      if (partCost(i)) o.sales_without_cost_sgd = sgd(i.noCost);
       o.net_sale_by_channel_sgd = named(i.by);
       if (i.gift) o.free_gift = true;
       return o;
@@ -321,6 +348,8 @@
   // One cell of a step: a dash where the channel has no such figure, "No cost" where AutoCount has none, never 0 for either.
   function shown(t, k, kind) { return t.without && (k === "cost" || kind === "pct" || k === "profitAfterFees") ? NO_COST : t[k] === null || t[k] === undefined ? (kind === "pct" ? "n/a" : "-") : kind === "units" ? units(t[k]) : kind === "pct" ? pct(t[k]) : money(t[k]); }
   function back(t) { return t.back ? units(t.back) + " returned" + (t.notBack ? ", " + units(t.notBack) + " not seen back in stock" : "") : ""; }
+  // A cost on only some of its sales: the margin of that row is not the whole truth.
+  function partCost(t) { return t.noCost > 0 && !t.without ? "no cost for S$" + HM.formatCents(t.noCost) + " of its sales, so its margin reads too high" : ""; }
   function num(ui, v, text, extra) { return '<td class="n' + (extra || "") + ui.cls(v) + '">' + text + "</td>"; }
   // Discounts, fees and cost are always taken off, so only a loss stands in red.
   var RED = { net: 1, margin: 1, profitAfterFees: 1, marginAfterFees: 1 };
@@ -360,7 +389,7 @@
       return cols.map(function (c) { return c[2] === "item" ? first : step(ui, i, c[0], c[2], c[3] ? "" : " px"); }).join("");
     }
     function row(i, n) {
-      var on = sel.open === i.code, note = [i.gift ? "free gift" : "", back(i)].filter(Boolean).join(" \u00b7 ");
+      var on = sel.open === i.code, note = [i.gift ? "free gift" : "", back(i), partCost(i)].filter(Boolean).join(" \u00b7 ");
       return '<tr class="item' + (n >= LONG ? " older" : "") + '" data-openi="' + ui.esc(i.code) + '" tabindex="0" aria-expanded="' + on + '">' + cells(i, '<td data-raw><span class="tw" data-xskip>' + (on ? "\u25be" : "\u25b8") + "</span> " + ui.esc(i.code) + '<div class="muted small"><span data-xsub="Description">' + ui.esc(i.description) + '</span> \u00b7 <span data-xsub="Brand">' + ui.esc(i.brand) + "</span></div>" +
         (note ? '<div class="small">' + ui.esc(note) + "</div>" : "") + "</td>") + "</tr>" + (on ? wide(cols.length, itemPanel(v, i, sel, ui), n >= LONG ? " older" : "") : "");
     }
@@ -429,14 +458,15 @@
     var list = (r.byOrder[n] || []).map(function (x) { return finish(Object.assign({}, x), true); });
     return { lines: list, total: finish((r.byOrder[n] || []).reduce(add, rec()), true) };
   }
-  var BUNDLE = { one: "SiteGiant", exact: "Each item's own", open: "By price: the report does not split it", "item unknown": "By price: the returned item is not known" };
+  var BUNDLE = { one: "SiteGiant", exact: "Each item's own", open: "By price, our split: the report does not split it", "item unknown": "By price, our split: the returned item is not known" }, OURS = "By net sale, our split";
   /* orderCard(rows, shared, n, ui): the items side by side, SiteGiant's total, and how each line was shared. With GST down
    * to the payout, as SiteGiant shows it; then without GST. An order that only AutoCount has starts without GST. */
   function orderCard(r, sh, n, ui) {
     var o = sh.orders[n], f = order(r, sh, n), many = f.lines.length > 1, site = o.source === "SiteGiant", cols = f.lines.concat(many ? [f.total] : []), says = [], out = [];
-    if (!site) says.push(o.day.slice(0, 7) < sh.first ? "SiteGiant's figures start in " + HM.monthLabel(sh.first) + ", so the vouchers and fees are AutoCount's." : "SiteGiant has no amounts for this order yet, so the vouchers and fees are AutoCount's.");
+    if (!site) says.push((o.gap === "before" ? "SiteGiant's figures start in " + HM.monthLabel(sh.first) : o.gap === "month" ? "SiteGiant's figures do not have " + monthOf(o) : "SiteGiant has no amounts for this order yet") + ", so the vouchers and fees are AutoCount's.");
     if (!o.lines.length) says.push(o.payout ? "Paid S$" + HM.formatCents(o.payout) + " with GST, without goods. It is in no item." : "Cancelled, without money.");
     if (o.note) says.push(o.note);
+    if (partCost(f.total)) says.push("AutoCount has no cost for one or more of these items, so the order's margin reads too high.");
     if (o.docs.length) says.push("AutoCount: " + o.docs.map(function (d) { return d.number + (d.credit ? " (credit note)" : "") + ", " + dayText(d.day); }).join("; ") + ".");
     var head = '<div class="order"><h4 data-raw>Order ' + ui.esc(o.number) + ' <span class="muted small">' + ui.esc(o.platform) + " \u00b7 " + ui.esc(dayText(o.day)) + "</span></h4>" + says.map(function (t) { return '<p class="small muted" data-raw>' + ui.esc(t) + "</p>"; }).join("");
     if (!f.lines.length) return head + "</div>";
@@ -446,7 +476,7 @@
     }
     function book(text) { out.push('<tr class="book"><td colspan="' + (cols.length + 2) + '">' + text + "</td></tr>"); }
     if (site) {
-      var gst = o.lines.map(function (l) { return l.gst; }), all = gst.reduce(function (t, g) { Object.keys(g).forEach(function (k) { t[k] = (t[k] || 0) + g[k]; }); return t; }, {}), split = many ? "By net sale" : "SiteGiant";
+      var gst = o.lines.map(function (l) { return l.gst; }), all = gst.reduce(function (t, g) { Object.keys(g).forEach(function (k) { t[k] = (t[k] || 0) + g[k]; }); return t; }, {}), split = !many ? "SiteGiant" : o.split === "open" || o.split === "item unknown" ? OURS : "By net sale";
       var of = function (fn) { return (many ? gst.concat([all]) : gst).map(fn); }, net = function (g) { return g.price + g.discounts + g.returns; }, fees = function (g) { return FEES.reduce(function (t, k) { return t + g[k]; }, 0); }, fee = function (k) { return of(function (g) { return -g[k] || 0; }); };
       book("With GST, as SiteGiant shows it");
       line("Price", of(function (g) { return g.price; }), "AutoCount invoice", "plain");
@@ -454,17 +484,17 @@
       line("Returns", of(function (g) { return g.returns; }), !many ? "SiteGiant" : o.split === "item unknown" ? BUNDLE[o.split] : "The returned item");
       line("Net sale", of(net), "SiteGiant", "key");
       line("Commission", fee("commission"), split); line("Payment", fee("payment"), split); line("Programme", fee("programme"), split);
-      line("Shipping", fee("shipping"), many ? "Per piece, our split" : "SiteGiant"); line("Affiliate", fee("affiliate"), many ? "By net sale, our split" : "SiteGiant"); line("Other", fee("other"), split);
+      line("Shipping", fee("shipping"), many ? "Per piece, our split" : "SiteGiant"); line("Affiliate", fee("affiliate"), many ? OURS : "SiteGiant"); line("Other", fee("other"), many ? OURS : "SiteGiant");
       line("Payout", of(function (g) { return net(g) - fees(g); }), o.notInPayout ? "SiteGiant's payout is " + HM.formatCents(o.payout) : "SiteGiant's payout", "key");
     }
     book("Without GST");
-    line(site ? "Net sale without GST" : "Net sale", cols.map(function (t) { return t.net; }), site ? "Divided by 1.09" : "AutoCount", "plain");
-    line(site ? "Fees without GST" : "Fees", cols.map(function (t) { return t.fees; }), site ? "" : "AutoCount, by sale", "plain");
+    line(site ? "Net sale without GST" : "Net sale", cols.map(function (t) { return t.net; }), site ? "Divided by " + (100 + sh.gst) / 100 : "AutoCount", "plain");
+    line(site ? "Fees without GST" : "Fees", cols.map(function (t) { return t.fees; }), site ? "" : many ? "AutoCount, " + OURS.charAt(0).toLowerCase() + OURS.slice(1) : "AutoCount", "plain");
     line("Cost", cols.map(function (t) { return t.without ? NO_COST : -t.cost || 0; }), "AutoCount", "plain");
     line("Profit", cols.map(function (t) { return t.without ? NO_COST : t.profitAfterFees; }), "", "key");
     line("Margin before fees", cols.map(function (t) { return t.without ? NO_COST : t.margin; }), "", "plain", "pct");
     line("Margin after fees", cols.map(function (t) { return t.without ? NO_COST : t.marginAfterFees; }), "", "key", "pct");
-    return head + table("orderCard", "", "card") + "<thead><tr><th data-nosort></th>" + f.lines.map(function (t) { return '<th class="n" data-nosort data-raw>' + ui.esc(t.code) + '<div class="small muted">' + units(t.units) + (t.units === 1 ? " unit" : " units") + (back(t) ? ", " + ui.esc(back(t)) : "") + "</div></th>"; }).join("") + (many ? '<th class="n" data-nosort>Order</th>' : "") + "<th data-nosort>How</th></tr></thead><tbody>" + out.join("") + "</tbody></table></div></div>";
+    return head + table("orderCard", "", "card") + "<thead><tr><th data-nosort></th>" + f.lines.map(function (t) { return '<th class="n" data-nosort data-raw>' + ui.esc(t.code) + '<div class="small muted">' + (t.name && t.name !== t.code ? ui.esc(t.name) + "<br>" : "") + units(t.units) + (t.units === 1 ? " unit" : " units") + (back(t) ? ", " + ui.esc(back(t)) : "") + "</div></th>"; }).join("") + (many ? '<th class="n" data-nosort>Order</th>' : "") + "<th data-nosort>How</th></tr></thead><tbody>" + out.join("") + "</tbody></table></div></div>";
   }
   /* findOrders(shared, { month, platform, query }) -> places in shared.orders: by order number or AutoCount document, of an
    * order placed or billed in that month. */

@@ -387,6 +387,7 @@
   function pct1(v) { return v === null ? "n/a" : Math.round(v * 1000) / 10; }
   function measures(t, withPrev, afterFees) {
     var o = { qty: t.units, sales_sgd: cents(t.sales), cost_sgd: t.without ? "no cost in AutoCount" : cents(t.cost), margin_pct: pct1(t.marginPct) };
+    if (t.noCost > 0 && !t.without) o.sales_without_cost_sgd = cents(t.noCost);
     if (t.fees) o.marketplace_fees_sgd = cents(t.fees);
     if (afterFees) o.margin_after_marketplace_fees_pct = pct1(t.marginAfterFeesPct);
     if (t.stockNow !== null && t.stockNow !== undefined) o.stock_now = t.stockNow;
@@ -585,6 +586,8 @@
       runs.filter(function (r) { return r.length > 1; }).map(function (r) { return '<polyline fill="none" stroke="var(--accent)" stroke-width="1.5" points="' + r.join(" ") + '"/>'; }).join("") +
       '<circle cx="' + (last * step).toFixed(1) + '" cy="' + y(vals[last]) + '" r="2.5" fill="var(--accent)"/><title>' + ui.esc(s.map(function (x) { return x.month + ": " + (x.sales === null ? "no data" : money(x.sales) + (x.marginPct === null ? "" : ", " + pct(x.marginPct) + " before fees")); }).join("\n")) + "</title></svg>";
   }
+  // The same mark as in Items and brands (hub_brands.js partCost).
+  function partCost(t) { return t.noCost > 0 && !t.without ? '<div class="small">no cost for S$' + money(t.noCost) + " of its sales, so its margin reads too high</div>" : ""; }
   function cellsOf(t, cols, ui, level) {
     return cols.map(function (c) {
       var k = c[0], v = t[k], text, extra = "";
@@ -627,12 +630,12 @@
     }).join("") + '<th class="x">Last 6 months</th>';
     function opener(on) { return '<span class="tw" data-xskip>' + (on ? "\u25be" : "\u25b8") + "</span> "; }
     function sku(s) {
-      return '<tr class="sku"><td data-raw>' + esc(s.description || s.code) + '<div class="muted small">' + esc([s.colour, s.size, s.code].filter(Boolean).join(" \u00b7 ")) + (s.consignment ? " \u00b7 consignment" : "") + "</div></td>" + cellsOf(s, cols, ui, 1) + "</tr>";
+      return '<tr class="sku"><td data-raw>' + esc(s.description || s.code) + '<div class="muted small">' + esc([s.colour, s.size, s.code].filter(Boolean).join(" \u00b7 ")) + (s.consignment ? " \u00b7 consignment" : "") + "</div>" + partCost(s) + "</td>" + cellsOf(s, cols, ui, 1) + "</tr>";
     }
     function product(p, id) {
       var on = !!sel.openP[id], more = on ? ui.panel(p) : null;
       return '<tr class="prod" data-openp="' + esc(id) + '" tabindex="0" aria-expanded="' + on + '"><td data-raw>' + opener(on) + esc(p.name) + '<div class="muted small">' + esc(p.brand) + (p.styleCode ? " \u00b7 " + esc(p.styleCode) : "") + " \u00b7 " + p.skus.length + " SKU" + (p.skus.length === 1 ? "" : "s") +
-        (p.consignment ? ' \u00b7 <span class="pill warn">consignment</span>' : "") + (p.inIndex ? "" : " \u00b7 not in the item list") + "</div></td>" + cellsOf(p, cols, ui, 1) + "</tr>" +
+        (p.consignment ? ' \u00b7 <span class="pill warn">consignment</span>' : "") + (p.inIndex ? "" : " \u00b7 not in the item list") + "</div>" + partCost(p) + "</td>" + cellsOf(p, cols, ui, 1) + "</tr>" +
         (on ? more.wide(n, "<h4>From price to margin, S$ without GST</h4>" + more.steps) + p.skus.map(sku).join("") + (more.orders ? more.wide(n, more.orders) : "") : "");
     }
     var body = sorted(view.groups, sel).map(function (g) {
