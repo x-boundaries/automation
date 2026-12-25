@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tests.test_hub_brands import MadeUp
 from tests.test_xb_dash_top import run_chrome
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -81,6 +82,55 @@ class OnlyTheBoxesOwnTable(unittest.TestCase):
                     with self.subTest(where, table=t):
                         self.assertEqual((c["position"], c["maxWidth"], c["snap"]), ("static", "none", "none"))
                         self.assertEqual(c["back"], "rgba(0, 0, 0, 0)", "no white block on the opened row")
+
+
+# Items and brands with an item and one of its orders open, drawn by the page's own code (made-up orders).
+ITEMS = """<!doctype html><meta name="viewport" content="width=device-width"><style>%(css)s</style><style>:root { --surface: rgb(255, 255, 255); --bg: rgb(246, 245, 238); }</style>
+<div id="bar" style="height: 40px"></div><div id="view">%(html)s</div><script>%(js)s</script><script>
+XBHubFit.watch({ view: document.getElementById("view"), bar: document.getElementById("bar"), root: document.documentElement });
+var look = function (e) { var c = getComputedStyle(e); return { position: c.position, back: c.backgroundColor, width: e.getBoundingClientRect().width, pad: c.paddingRight, max: c.maxWidth }; };
+var all = function (s) { return Array.from(document.querySelectorAll(s)).filter(function (e) { return e.offsetWidth; }).map(look); };
+window.__xbt_result = { titles: all(".inrow table.in > thead > tr > th"), names: all(".inrow .scroll.wide > table.in > tbody > tr > :first-child:not([colspan])"),
+  first: all("#items > tbody > tr.item > td:first-child")[0], figure: all("#items > tbody > tr.item > td.n")[0], codes: all(".inrow table.card > thead > tr > th.n") };
+window.__xbt_done = true;
+</script>"""
+
+
+class ItemMarginTables(unittest.TestCase):
+    """Top sellers and Items and brands: the tables a row opens lie on the panel's own colour, and a phone has the margin in view."""
+
+    @classmethod
+    def setUpClass(cls):
+        read = lambda *p: (ROOT / "dashboards").joinpath(*p).read_text(encoding="utf-8")
+        fx = MadeUp()
+        three = ("Shopee", "THREE-ITEMS", "2026-10-31", [[code, 1, 0, 0, 10000, -1000, 0, 1000, 300, 450, 100, 0, 0, 3000] for code in ("JACKET-M", "JACKET-L", "CAP-ONE")])
+        net = fx.file(fx.orders + [three])
+        place = next(o["i"] for o in fx.run({"fn": "orders"}, net=net)[0] if o["number"] == "THREE-ITEMS")
+        html = fx.run({"fn": "html", "month": "2026-10", "channel": "marketplace", "sel": {"tab": "items", "open": "JACKET-M", "order": place}}, net=net)[0]
+        page = ITEMS % {"css": read("shared", "xb_look.css") + read("hub", "hub_look.css"), "js": read("hub", "hub_fit.js"), "html": html}
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            got = run_chrome(page, tmp, [("computer", 1280, 700), ("phone", 375, 700)], "items")
+        cls.computer, cls.phone = got[0]["result"], got[1]["result"]
+        assert cls.computer and cls.phone and cls.computer["titles"] and cls.phone["codes"], got
+
+    def test_no_white_block_inside_an_opened_row(self):
+        panel = "rgb(246, 245, 238)"
+        for where, r in (("computer", self.computer), ("phone", self.phone)):
+            for c in r["titles"] + r["names"]:
+                with self.subTest(where):
+                    self.assertIn(c["back"], ("rgba(0, 0, 0, 0)", panel))
+        for c in self.computer["titles"]:
+            self.assertEqual(c["position"], "static")
+        self.assertTrue(self.phone["names"], "the card is wider than a phone")
+        for c in self.phone["names"]:
+            self.assertEqual((c["position"], c["back"]), ("sticky", panel), "the figures pass under the name, so it is not see-through")
+
+    def test_a_phone_keeps_the_narrow_columns_of_the_item_list(self):
+        self.assertEqual((self.phone["first"]["max"], self.phone["figure"]["pad"]), ("110px", "2px"), "or the margin after fees falls off the screen")
+
+    def test_an_item_code_on_a_phone_has_room(self):
+        for c in self.phone["codes"][:3]:
+            self.assertGreaterEqual(round(c["width"]), 62)
 
 
 if __name__ == "__main__":
