@@ -56,7 +56,7 @@ function world(threads, triggers = [], properties = { HEARTBEAT_SENDER: SENDER }
     PropertiesService: {
       getScriptProperties: () => ({ getProperty: (name) => (name in properties ? properties[name] : null) }),
     },
-    MailApp: { sendEmail: (to, subject, body) => sent.push({ to, subject, body }) },
+    MailApp: { sendEmail: (to, subject, body, options) => sent.push({ to, subject, body, options }) },
     Session: { getEffectiveUser: () => ({ getEmail: () => 'owner@example.com' }) },
     Utilities: {
       // Enough of formatDate for the one pattern the script uses, in SGT (no daylight saving time).
@@ -229,6 +229,44 @@ test('without a usable sender setting the check emails NOT SET UP and no trigger
     assert.throws(() => w.sandbox.installDailyTrigger(), /HEARTBEAT_SENDER/);
     assert.deepEqual([w.deleted, w.created], [[], []]);
   }
+});
+
+test('both emails keep their plain text word for word and get the shared design as HTML', () => {
+  const foot = ['', '--', 'XB heartbeat watch (Apps Script in this account, checks daily at about 9:00 SGT).'];
+  const missing = world([[beat(26 + 5 / 60, '20 Dec 2026')], [{ ...beat(2), from: 'someone@example.org' }]]);
+  missing.sandbox.checkHeartbeat();
+  assert.equal(missing.sent[0].body, [
+    'No [ XB Heartbeat ] email came from the server PC in the last 25 hours.',
+    'The last heartbeat arrived Sun 20 Dec 2026, 07:00 SGT.',
+    '1 email with the heartbeat subject came from another sender and was not counted. If the sending address has changed, '
+      + 'update the script property HEARTBEAT_SENDER.',
+    '', 'The server PC may be off or asleep, n8n may have stopped, or the XB Ops Alert Email sender may be broken.',
+    'Next: forward this email to Claude.', ...foot].join('\n'));
+  const setup = world([[beat(2)]], [], {});
+  setup.sandbox.checkHeartbeat();
+  assert.equal(setup.sent[0].body, [
+    'The heartbeat was not checked: the script property HEARTBEAT_SENDER is missing or is not one email address.',
+    'Next: in the Apps Script project "XB heartbeat watch", open Project Settings, Script Properties, and set '
+      + 'HEARTBEAT_SENDER to the address the [ XB Heartbeat ] emails come from.', ...foot].join('\n'));
+  const pages = [[missing.sent[0], 'XB Heartbeat Watch: No Heartbeat from the Server PC', 'FAIL', 'Forward this email to Claude.'],
+    [setup.sent[0], 'XB Heartbeat Watch: Not Set Up: Heartbeat Sender Missing', 'WARN', 'In the Apps Script project']];
+  for (const [mail, title, status, next] of pages) {
+    const html = mail.options.htmlBody;
+    for (const part of ['max-width:960px', 'background:#0f1e3d', '>' + title + '</div>', '>' + status + '</span>',
+      'Mon 21 Dec 2026, 09:05 SGT', '<strong>Next:</strong> ' + next, 'HEARTBEAT_SENDER', foot[2] + '</div>']) {
+      assert.ok(html.includes(part), part);
+    }
+    assert.deepEqual(Object.keys(mail.options), ['htmlBody']);
+  }
+});
+
+test('when the HTML cannot be built the plain email still goes out', () => {
+  const w = world([]);
+  vm.runInContext('xbRenderAlert = function () { throw new Error("broken"); };', w.sandbox);
+  assert.equal(w.sandbox.checkHeartbeat(), 'missing');
+  assert.equal(w.sent.length, 1);
+  assert.match(w.sent[0].body, /Next: forward this email to Claude\./);
+  assert.equal(w.sent[0].options, undefined);
 });
 
 test('the script holds no address and no other system code', () => {

@@ -3,8 +3,9 @@
 The source file is loaded with the local Node runtime and called with fake data only (example.com
 addresses, made-up customers and amounts). No n8n instance, Gmail account or network is used.
 
-Covers: HTML escaping of every caller string (no element or attribute can come from input), the tier 1
-line shapes, the closed `report` check, the MIME message (always a text/plain part), and that every
+Covers: HTML escaping of every caller string (no element or attribute can come from input), the table-first
+design of an alert without a report, the width at computer and phone size (in headless Chrome), the closed
+`report` check, the MIME message (always a text/plain part), and that every
 Code node copy matches the source (the generator's drift check).
 """
 
@@ -12,6 +13,7 @@ import base64
 import copy
 import email
 import email.policy
+import html as html_lib
 import importlib.util
 import json
 import re
@@ -24,6 +26,12 @@ from html.parser import HTMLParser
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tests"))
+
+from email_alert_samples import SAMPLES  # noqa: E402
+import test_ap_approval_page as chrome  # noqa: E402
+import test_xb_email_subjects as senders  # noqa: E402
+
 SOURCE = ROOT / "n8n-workflows" / "shared" / "xb_email_render.js"
 GENERATOR = ROOT / "n8n-workflows" / "scripts" / "generate_email_render.py"
 
@@ -244,70 +252,9 @@ class EmailRenderTests(unittest.TestCase):
         self.assertEqual(len(parse(with_banner["html"]).tags) - len(parse(plain["html"]).tags), 2)  # one tr, one td
         self.assertIn("&quot;&gt;&lt;img src=x onerror=alert(1)&gt;", with_banner["html"])
 
-    def test_no_element_or_attribute_comes_from_lines(self):
-        lines = ["Headline " + HOSTILE[0], "", "CUSTOMERS (AR): " + HOSTILE[1], "- " + HOSTILE[2], "  - " + HOSTILE[3],
-                 "Hour: " + HOSTILE[4], "FAIL " + HOSTILE[5], "Next: " + HOSTILE[6], "Plain " + HOSTILE[7],
-                 "Ends with a colon " + HOSTILE[8] + ":", "", "--", "Footer " + HOSTILE[0]]
-        benign = ["Headline x", "", "CUSTOMERS (AR): x", "- x", "  - x", "Hour: x", "FAIL x", "Next: x", "Plain x",
-                  "Ends with a colon x:", "", "--", "Footer x"]
-        opts = {"title": "t", "badge": "TEST", "tone": "test", "meta": "META", "banner": ""}
-        base, hostile = self.call(("xbRenderLines", {**opts, "lines": benign}),
-                                  ("xbRenderLines", {**opts, "lines": lines, "title": HOSTILE[8],
-                                                     "meta": HOSTILE[1], "badge": HOSTILE[2]}))
-        self.assertEqual(parse(hostile["html"]).tags, parse(base["html"]).tags)
-        self.assertEqual(parse(hostile["html"]).comments, [])
-        seen = "".join(parse(hostile["html"]).text)
-        for text in HOSTILE:
-            self.assertIn(text, seen)
-
     def test_escape_covers_the_five_characters(self):
         (out,) = self.call(("xbEsc", "<a href=\"x\" title='y'>&</a>"))
         self.assertEqual(out, "&lt;a href=&quot;x&quot; title=&#39;y&#39;&gt;&amp;&lt;/a&gt;")
-
-    # ---- tier 1 line shapes ---- #
-    def test_line_shapes(self):
-        table = [
-            ("", {"shape": "blank"}),
-            ("   ", {"shape": "blank"}),
-            ("--", {"shape": "footer"}),
-            ("-- not a footer", {"shape": "para", "text": "-- not a footer"}),
-            ("a -- b", {"shape": "para", "text": "a -- b"}),
-            ("-", {"shape": "para", "text": "-"}),
-            ("- Dashboard feed not published", {"shape": "item", "text": "Dashboard feed not published"}),
-            ("  - 400-F03 Fake Gear: SGD 1.00", {"shape": "sub_item", "text": "400-F03 Fake Gear: SGD 1.00"}),
-            ("Next: forward this email to Claude.", {"shape": "next", "text": "forward this email to Claude."}),
-            ("Retry later. Next: tell Claude.", {"shape": "para", "text": "Retry later. Next: tell Claude."}),
-            ("FAIL  Member sync: late", {"shape": "status", "word": "FAIL", "text": "Member sync: late"}),
-            ("OK: all good", {"shape": "status", "word": "OK", "text": "all good"}),
-            ("OKAY then", {"shape": "para", "text": "OKAY then"}),
-            ("CUSTOMERS (AR): SGD 1.00 overdue.", {"shape": "heading", "text": "CUSTOMERS (AR)", "rest": "SGD 1.00 overdue."}),
-            ("WHAT HAPPENED:", {"shape": "heading", "text": "WHAT HAPPENED", "rest": ""}),
-            ("Overdue SGD 500.00 or more (1), largest first:",
-             {"shape": "heading", "text": "Overdue SGD 500.00 or more (1), largest first", "rest": ""}),
-            ("Hour: 2026-12-02 14:00 (UTC+08:00)", {"shape": "label", "label": "Hour", "text": "2026-12-02 14:00 (UTC+08:00)"}),
-            ("AB: two capitals is a label", {"shape": "label", "label": "AB", "text": "two capitals is a label"}),
-            ("lower: not a label", {"shape": "para", "text": "lower: not a label"}),
-            ("Due this week (2026-12-07 to 2026-12-13): SGD 1.00",
-             {"shape": "para", "text": "Due this week (2026-12-07 to 2026-12-13): SGD 1.00"}),
-        ]
-        outs = self.call(*[("xbLineShape", line) for line, _ in table])
-        for (line, expected), out in zip(table, outs):
-            self.assertEqual(out, expected, line)
-
-    def test_lines_render_headline_footer_and_blocks(self):
-        lines = ["Weekly AR/AP summary, week of 2026-11-30.", "", "CUSTOMERS (AR): SGD 1.00 overdue.",
-                 "- 300-T001 Example Customer: SGD 1.00", "Note: not checked.", "Next: forward this email to Claude.",
-                 "", "--", "Kind: AR_OVERDUE_WEEKLY | Ref: week:2026-11-30", "Replies go to the accounts inbox."]
-        (out,) = self.call(("xbRenderLines", {"title": "Subject", "badge": "NOTICE", "tone": "info",
-                                              "meta": "X-BOUNDARIES - ACCOUNTS", "banner": "TEST: would go to DIRECTOR",
-                                              "lines": lines}))
-        html = out["html"]
-        self.assertIn('padding-top:10px">Weekly AR/AP summary, week of 2026-11-30.</div>', html)
-        self.assertIn("<li style=\"padding-bottom:3px\">300-T001 Example Customer: SGD 1.00</li>", html)
-        self.assertIn("<strong>Next:</strong> forward this email to Claude.</div>", html)
-        self.assertIn("Kind: AR_OVERDUE_WEEKLY | Ref: week:2026-11-30<br>Replies go to the accounts inbox.</div>", html)
-        self.assertIn(">TEST: would go to DIRECTOR</td>", html)
-        self.assertEqual(html.count("Weekly AR/AP summary"), 1, "the headline is not repeated in the body")
 
     def tokens(self):
         done = subprocess.run([shutil.which("node"), "-e",
@@ -316,63 +263,112 @@ class EmailRenderTests(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         return json.loads(done.stdout)
 
-    def test_severity_tones_next_box_and_head_split(self):
-        tokens = self.tokens()
-        colour = tokens["colour"]
-        # Ops alert severity -> tone -> colours: ERROR red, WARN amber, INFO green.
-        self.assertEqual(tokens["severity"], {"ERROR": "error", "WARN": "warn", "INFO": "ok"})
-        self.assertEqual({s: tokens["tone"][t][0] for s, t in tokens["severity"].items()},
-                         {"ERROR": "red", "WARN": "amber", "INFO": "green"})
-        lines = ["XB daily health check, Thu 19 Nov 2026 07:30 SGT: 3 of 10 watched jobs need a look.", "",
-                 "FAIL  AC2 stock export: late", "", "--", "System: HEALTH | Daily health check"]
-        base = {"title": "s", "badge": "ERROR", "meta": "HEALTH", "banner": "", "lines": lines}
-        nxt = "forward this email to Claude."
-        box = "<strong>Next:</strong> forward this email to Claude.</div>"
-        error, warn, info, split, given, bad_split = self.call(
-            ("xbRenderLines", {**base, "tone": "error", "next": nxt}),
-            ("xbRenderLines", {**base, "tone": "warn", "next": nxt}),
-            ("xbRenderLines", {**base, "tone": "ok", "next": ""}),
-            ("xbRenderLines", {**base, "tone": "error", "headSplit": True}),
-            ("xbRenderLines", {**base, "tone": "error", "next": nxt, "lines": ["Head", "Next: call the shop.", "--", "f"]}),
-            ("xbRenderLines", {**base, "tone": "error", "headSplit": True, "lines": ["No colon here", "--", "f"]}),
-        )
-        for out, name in ((error, "red"), (warn, "amber"), (info, "green")):
-            self.assertIn('<td style="background:' + colour[name] + ';height:' + tokens["size"]["toneBar"] + ';', out["html"])
-        self.assertEqual(error["html"].count(box), 1)
-        self.assertEqual(warn["html"].count(box), 1)
-        self.assertNotIn("<strong>Next:</strong>", info["html"])
-        # The fixed box closes the body: after the last body line, before the footer.
-        html = error["html"]
-        self.assertLess(html.index("AC2 stock export: late"), html.index(box))
-        self.assertLess(html.index(box), html.index("System: HEALTH | Daily health check"))
-        # A body that already has its own "Next:" line keeps that one only.
-        self.assertEqual(given["html"].count("<strong>Next:</strong>"), 1)
-        self.assertIn("<strong>Next:</strong> call the shop.</div>", given["html"])
-        # headSplit: "A: B" shows B as the headline and A under it; off by default; no colon, no split.
-        self.assertIn('">3 of 10 watched jobs need a look.</div><div style="font-size:13px;color:' + colour["grey"]
-                      + ';padding-top:2px">XB daily health check, Thu 19 Nov 2026 07:30 SGT</div>', split["html"])
-        self.assertIn('">XB daily health check, Thu 19 Nov 2026 07:30 SGT: 3 of 10 watched jobs need a look.</div>',
-                      error["html"])
-        self.assertIn('">No colon here</div>', bad_split["html"])
-        self.assertNotIn("padding-top:2px", bad_split["html"])
+    # ---- an alert without a report, in the table-first design (#325 row 28) ---- #
+    def alert(self, lines, **opts):
+        value = {"subject": "[ SIMBA Bills ] A Bill Needs a Check", "status": "WARN", "period": "23 Dec 2026 08:01 SGT",
+                 "brand": "X-BOUNDARIES - OPS ALERT", "banner": "", "system": "SIMBA-INV", "next": "", "lines": lines,
+                 "footer": ["SIMBA-INV | WARN | key | rule"]}
+        value.update(opts)
+        return ("xbRenderAlert", value)
 
-    def test_status_rows_head_split_and_body_dashes_stay_text(self):
-        # G2 S1 Lows 2 and 3: the health sub-line and status-row text are escaped like every other line, and a
-        # body line that is exactly "--" (only the last "--" starts the footer) shows as "--", never "undefined".
-        benign = ["Check x: 3 jobs", "", "FAIL x", "WARN: x", "--", "after", "", "--", "Footer"]
-        hostile = ["Check " + HOSTILE[0] + ": 3 jobs", "", "FAIL " + HOSTILE[1], "WARN: " + HOSTILE[6], "--", "after",
-                   "", "--", "Footer"]
-        opts = {"title": "t", "badge": "ERROR", "tone": "error", "meta": "M", "banner": "", "headSplit": True}
-        base, bad = self.call(("xbRenderLines", {**opts, "lines": benign}), ("xbRenderLines", {**opts, "lines": hostile}))
-        self.assertEqual(parse(bad["html"]).tags, parse(base["html"]).tags)
-        seen = "".join(parse(bad["html"]).text)
-        for text in ("Check " + HOSTILE[0], HOSTILE[1], HOSTILE[6]):
-            self.assertIn(text, seen)
-        self.assertNotIn("undefined", base["html"])
-        self.assertIn('">--</div>', base["html"])
-        self.assertLess(base["html"].index('">--</div>'), base["html"].index(">after</div>"))
-        self.assertIn(">Footer</div>", base["html"])
-        self.assertNotIn(">Footer</div>", base["html"].split("border-top")[0])
+    def test_an_alert_shows_the_navy_band_badge_table_next_box_and_small_print(self):
+        (out,) = self.call(self.alert(SAMPLES["simba_review"]["request"]["lines"], next="Forward this email to Claude."))
+        html = out["html"]
+        colour = self.tokens()["colour"]
+        order = [html.index("background:" + colour["navy"] + ";padding:"), html.index(">X-BOUNDARIES - OPS ALERT</div>"),
+                 html.index(">SIMBA Bills: A Bill Needs a Check</div>"), html.index(">WARN</span>"),
+                 html.index("23 Dec 2026 08:01 SGT"), html.index("<strong>A SIMBA bill needs a person to check it.</strong>"),
+                 html.index(">What</td>"), html.index(">Detail</td>"), html.index(">Reason</td>"), html.index(">Invoice</td>"),
+                 html.index(">Drive</td>"), html.index(">Gmail</td>"),
+                 html.index("<strong>Next:</strong> Forward this email to Claude.</div>"),
+                 html.index("Codes: PDF_INVOICE_NUMBER_MISMATCH, SENDER_NOT_VERIFIED"),
+                 html.index("<br>SIMBA-INV | WARN | key | rule</div>")]
+        self.assertEqual(order, sorted(order))
+        self.assertEqual(html.count("A SIMBA bill needs a person"), 1, "the top line is not repeated in the table")
+
+    def test_codes_leave_the_text_for_the_small_print_and_the_reader_gets_words(self):
+        (out, prefixed) = self.call(
+            self.alert(["Two problems.", "Reason: NO_PDF_LINK, SENDER_NOT_VERIFIED",
+                        "AP_ROW_ID_INVALID (rows ending a1b): a row_id cell was changed by hand.",
+                        "The row was not added (AP_ROW_MISSING).", "Sync STOP: uncertain_writes",
+                        "Code: run_failed:step_failed | Part: shop | Run: 01234567",
+                        "More: docs/ap_approvals.md, When it stops.", "Execution: 20481"]),
+            self.alert(["Head.", "SB_ROWS_MOVED: rows were sorted."]))
+        body, small = out["html"].split("border-top:", 1)
+        for words in ("No PDF link, sender not verified", "AP row ID invalid (rows ending a1b)",
+                      "A row ID cell was changed by hand.", "The row was not added (AP row missing).", "Uncertain writes"):
+            self.assertIn(words, body)
+        self.assertNotRegex("".join(parse(body).text), r"[A-Za-z]_[A-Za-z]")
+        for code in ("NO_PDF_LINK", "SENDER_NOT_VERIFIED", "AP_ROW_ID_INVALID", "AP_ROW_MISSING", "uncertain_writes",
+                     "Code: run_failed:step_failed | Part: shop | Run: 01234567",
+                     "Runbook: docs/ap_approvals.md, When it stops", "Execution: 20481"):
+            self.assertIn(code, small)
+            self.assertNotIn(code, body)
+        self.assertIn(">Rows moved</td>", prefixed["html"], "a prefix nobody knows is not shown")
+
+    def test_only_codes_are_put_into_words(self):
+        # File names, links, labels, bill and invoice numbers and dates must stay exactly as they were sent.
+        kept = ["INV_2026_0123", "daily_summary_2026-12-23.json", "docs/ap_approvals.md", "Waiting_For_Folder",
+                "https://drive.google.com/file/d/1FAKE_fake_FAKE/view", "S1234567890", "INV-2026-0123", "MATCH"]
+        (out,) = self.call(self.alert(["Head.", *["See " + text + " first." for text in kept]]))
+        seen = "".join(parse(out["html"]).text)
+        for text in kept:
+            self.assertIn("See " + text + " first.", seen)
+        self.assertNotIn("Codes:", seen)
+
+    def test_wrapped_lines_join_and_problem_lines_keep_their_help(self):
+        def table(name):
+            (out,) = self.call(self.alert(SAMPLES[name]["request"]["lines"]))
+            rows = re.findall(r"<tr[^>]*>((?:(?!</tr>).)*vertical-align:top(?:(?!</tr>).)*)</tr>", out["html"])
+            return ["".join(parse(re.sub(r"<br>", "\n", cell)).text) for row in rows
+                    for cell in re.findall(r"<td[^>]*>(.*?)</td>", row)]
+        self.assertEqual(table("town_council"), [
+            "Details", "It stopped before it handled any email. Nothing was filed or changed.",
+            "What to do", "Open the failed execution in n8n (failed runs are kept) and fix the cause. If it was started by "
+                          "new emails, run each one again as described in docs/town_council_notice_intake.md (Recovery)."])
+        self.assertEqual(table("ap_approvals"), [
+            "AP result file invalid (rows ending a1b, c2d)",
+            "A result file from the AutoCount poster could not be used, so nothing was copied.\n"
+            "Do nothing at first: after a passing Google error the next run (15 minutes) reads it again.\n"
+            "If the alert comes back, check the poster on the AutoCount server.",
+            "AP supplier ambiguous (rows ending e3f)",
+            "Two supplier-table rows match one bill; change or delete one of them in the Suppliers tab.",
+            "Details", "Only approved files are ever posted."])
+        self.assertEqual(table("consign_notice")[:8], ["Supplier", "Example Brand", "Sales month", "Nov 2026",
+                                                       "Invoice number", "INV-2026-0123", "Invoice date", "5 Dec 2026"])
+        self.assertIn("One item has another quantity on the invoice.\nThe invoice total is not the report total.",
+                      table("consign_notice"))
+
+    def test_the_callers_own_next_step_wins_over_the_fixed_one(self):
+        fixed = "Forward this email to Claude."
+        for lines in (["Head.", "Next: call the shop."], ["Head.", "Next step: call the shop."],
+                      ["Head.", "The sync stopped. Next: call the shop."]):
+            (out,) = self.call(self.alert(lines, next=fixed))
+            self.assertEqual(out["html"].count("<strong>Next:</strong>"), 1)
+            self.assertIn("<strong>Next:</strong> Call the shop.</div>", out["html"])
+        (none,) = self.call(self.alert(["Head."]))
+        self.assertNotIn("<strong>Next:</strong>", none["html"])
+
+    def test_no_element_or_attribute_comes_from_alert_lines(self):
+        shape = ["Head %s", "", "WHY %s:", "- %s", "  - %s", "Hour: %s", "AP_ROW_MISSING: %s", "Next: %s", "Plain %s", "Code: %s"]
+        base, *outs = self.call(self.alert([line.replace("%s", "x") for line in shape]),
+                                *[self.alert([line.replace("%s", bad) for line in shape], subject=bad, brand=bad, footer=[bad], system=bad)
+                                  for bad in HOSTILE])
+        allowed = {"html", "head", "meta", "title", "body", "table", "tr", "td", "div", "span", "strong", "br"}
+        self.assertEqual({tag for tag, _ in parse(base["html"]).tags} - allowed, set())
+        for bad, out in zip(HOSTILE, outs):
+            page = parse(out["html"])
+            self.assertEqual({tag for tag, _ in page.tags} - allowed, set(), bad)
+            self.assertEqual({name for _, attrs in page.tags for name, _ in attrs},
+                             {name for _, attrs in parse(base["html"]).tags for name, _ in attrs}, bad)
+            self.assertEqual(page.comments, [])
+            self.assertIn("Head " + bad, "".join(page.text))
+
+    def test_odd_input_still_gives_an_email(self):
+        for lines in (["Only one line."], ["", "", "Late first line."], [""], ["--", "--"], ["x" * 300], ["a:"], ["- "], [": "]):
+            (out,) = self.call(self.alert(lines))
+            self.assertTrue(out["html"].startswith("<!doctype html>"), lines)
+            self.assertNotIn("undefined", out["html"])
 
     def test_sgt_stamp(self):
         outs = self.call(("xbSgtStamp", 1796541000000), ("xbSgtStamp", 1798761599000))
@@ -642,6 +638,21 @@ class EmailRenderTests(unittest.TestCase):
         for style in cells(old["html"], "Example Outdoor Club"):
             self.assertNotIn("white-space:nowrap", style)
 
+    def test_dates_amounts_and_invoice_numbers_never_break_over_two_lines(self):
+        figures = ["Fri 11 Dec 2026", "11 Dec 2026", "2026-12-11", "Nov 2026", "14:02 SGT", "S$ 1,234.50",
+                   "SGD 48,250.00", "INV-2026-0123", "300-T001", "PI-26/0123"]
+        value = brief_report(headline="Pay SGD 48,250.00 by 11 Dec 2026.", next="Pay INV-2026-0123.")
+        value["sections"][0]["rows"] = [{"cells": ["Bill " + f + " is late", "FAIL", "-", "See " + f + "."]} for f in figures]
+        (out,) = self.call(("xbRenderReport", value, BRIEF_CTX))
+        keep = '<span style="white-space:nowrap">%s</span>'
+        for f in figures:
+            self.assertIn("Bill " + keep % f + " is late", out["html"])
+            self.assertIn("See " + keep % f + ".", out["html"])
+        self.assertIn("Pay " + keep % "SGD 48,250.00" + " by " + keep % "11 Dec 2026" + ".", out["html"])
+        self.assertIn("Pay " + keep % "INV-2026-0123" + ".", out["html"])
+        # The small print and its ref stay one plain string: the inbox check reads the last line.
+        self.assertIn(BRIEF_CTX["footer"][0] + "</div>", out["html"])
+
     def test_table_first_text_part_comes_from_the_same_model(self):
         (out,) = self.call(("xbRenderReport", brief_report(), BRIEF_CTX),)
         self.assertEqual(out["text"].split("\n"), [
@@ -827,21 +838,21 @@ class EmailRenderTests(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         generator = load_generator()
         blocks = generator.source_blocks()
-        self.assertEqual(set(blocks), {"report-check", "render", "brief", "subject"})
+        self.assertEqual(set(blocks), {"report-check", "design", "render", "brief", "subject"})
         used = {name for nodes in generator.TARGETS.values() for names in nodes.values() for name in names}
         # "brief" (xbBrief) is the caller helper: the generator copies it into each caller listed in TARGETS
         # (the daily health check, email tables E2, and the three AC2 alerts, E3a). The senders use the others;
         # no block is shipped unused.
         self.assertEqual(used, set(blocks), "every block is used by some Code node")
-        self.assertEqual(used, {"report-check", "render", "brief", "subject"}, "every block is used by some workflow")
+        self.assertEqual(generator.SCRIPT_TARGETS, {"apps-script/xb_heartbeat_watch/Code.js": ["design"]})
         self.assertEqual(generator.TARGETS["xb_daily_health.workflow.json"], {"Judge And Build Email": ["brief"]})
         for name in ("ac2_stock_alert.workflow.json", "ac2_arap_alert.workflow.json", "ac2_sales_alert.workflow.json"):
             self.assertEqual(generator.TARGETS[name], {"Validate Alert Event": ["brief"]}, name)
         self.assertEqual(generator.TARGETS["ops_alert_email.workflow.json"],
                          {"Validate Alert Request": ["report-check"], "Decide Fold Or Send": ["subject"],
-                          "Render Email": ["render"]})
+                          "Render Email": ["design", "render"]})
         self.assertEqual(generator.TARGETS["accounts_notice_email.workflow.json"],
-                         {"Validate Notice Request": ["report-check", "subject"], "Render Email": ["render"]})
+                         {"Validate Notice Request": ["report-check", "subject"], "Render Email": ["design", "render"]})
         # "brief" (xbBrief) is the caller helper (#117 email tables E3b): only alert callers carry it, never a
         # sender, and every node that carries it calls it.
         for file_name, nodes in generator.TARGETS.items():
@@ -867,6 +878,108 @@ class EmailRenderTests(unittest.TestCase):
         self.assertEqual(generator.apply_blocks("a\n" + edited + "\nb", ["render"], blocks), "a\n" + blocks["render"] + "\nb")
         with self.assertRaises(ValueError):
             generator.apply_blocks("no markers here", ["render"], blocks)
+
+
+PHONES = (360, 375, 412)
+COMPUTER = 1280
+LAYOUT = r"""<!doctype html><meta charset="utf-8"><body><pre id="out">pending</pre><script>
+const cases = %s;
+const run = async () => {
+  const out = [];
+  for (const c of cases) {
+    const frame = document.createElement('iframe');
+    frame.style.cssText = 'border:0;height:1200px;width:' + c.width + 'px';
+    const ready = new Promise((resolve) => { frame.onload = resolve; });
+    frame.srcdoc = c.html;
+    document.body.appendChild(frame);
+    await ready;
+    const doc = frame.contentDocument;
+    const lines = (node) => new Set([...node.getClientRects()].map((r) => Math.round(r.top))).size;
+    // Every figure of the page, found again in the finished text, whatever markup it has.
+    const broken = [];
+    const walk = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT);
+    const figure = new RegExp(c.figure, 'g');
+    for (let node = walk.nextNode(); node; node = walk.nextNode()) {
+      for (const m of node.data.matchAll(figure)) {
+        const range = doc.createRange();
+        range.setStart(node, m.index);
+        range.setEnd(node, m.index + m[0].length);
+        if (lines(range) > 1) broken.push(m[0]);
+      }
+    }
+    out.push({ name: c.name, width: c.width, scroll: doc.documentElement.scrollWidth,
+      card: Math.round(doc.querySelector('table').getBoundingClientRect().width), broken });
+    frame.remove();
+  }
+  document.getElementById('out').textContent = JSON.stringify(out);
+};
+run().catch((error) => { document.getElementById('out').textContent = JSON.stringify({ error: String(error) }); });
+</script></body>"""
+FIGURE = (r"(?:SGD |S\$ ?)[\d,]+(?:\.\d+)?|\b\d{1,2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4}|"
+          r"\b\d{4}-\d\d-\d\d\b(?!\.json)|\bINV-[\d-]+\d")
+
+
+def html_of(raw):
+    return next(p for p in decode_raw(raw).iter_parts() if p.get_content_type() == "text/html").get_content()
+
+
+def health_report():
+    """The daily health email's own table (Job, Status, Since, What is wrong), with made-up jobs."""
+    return brief_report(title="Daily health: 2 of 24 jobs need a look", status="FAIL", headline="2 of 24 jobs need a look.",
+                        notes=["Paused: none."], sections=[{"heading": "", "kind": "table", "columns": [
+                            {"label": "Job", "align": "left"}, {"label": "Status", "align": "left", "badge": True},
+                            {"label": "Since", "align": "right"}, {"label": "What is wrong", "align": "left"}], "rows": [
+                            {"cells": ["AC2 hourly stock export", "FAIL", "22 Dec", "No new run for 8 h (last run 22 Dec 2026, 23:00)"]},
+                            {"cells": ["Member discount check", "WARN", "23 Dec", "The till sync is late, invoice INV-2026-0123 waits"]}]}])
+
+
+class EmailWidthTests(unittest.TestCase):
+    """#325 rows 24 and 28: every kind of email in a real browser, at computer and phone width."""
+
+    @classmethod
+    def setUpClass(cls):
+        alert = {"fn": "ops", "request": {"system": "HEALTH", "severity": "ERROR", "key": "daily_health",
+                                          "short": "FAIL 2 jobs 2026-12-23", "lines": ["x"], "report": health_report()}}
+        big = report(kpis=[{"label": "Net sales before returns", "value": "SGD 1,234,567.89", "tone": "pos",
+                            "delta": "+8.1% vs last week", "note": "Shopify, before fees"}] * 4)
+        weekly = senders.notice("AR_OVERDUE_WEEKLY", "2026-12-21", live=False)
+        weekly["request"]["report"] = big
+        cases = {**SAMPLES, "daily_health": alert, "weekly_report": weekly}
+        outs = senders.run(list(cases.values()))
+        cls.pages = {}
+        for name, out in zip(cases, outs):
+            if not out["ok"] or "raw" not in out["out"]:
+                raise AssertionError(name + ": " + json.dumps(out)[:400])
+            cls.pages[name] = html_of(out["out"]["raw"])
+        frames = [{"name": n, "width": w, "html": h, "figure": FIGURE} for n, h in cls.pages.items() for w in (*PHONES, COMPUTER)]
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            page = Path(tmp) / "layout.html"
+            page.write_text(LAYOUT % json.dumps(frames).replace("</", "<\\/"), encoding="utf-8")
+            done = subprocess.run(chrome.chrome_cmd(tmp, "layout", "--window-size=1500,1300", "--virtual-time-budget=60000",
+                                                    "--dump-dom", page.as_uri()),
+                                  capture_output=True, text=True, timeout=120, encoding="utf-8", errors="replace")
+        text = re.search(r'<pre id="out">(.*?)</pre>', done.stdout, re.DOTALL)
+        cls.seen = json.loads(html_lib.unescape(text.group(1))) if text and text.group(1) != "pending" else done.stderr[-2000:]
+
+    def test_every_email_is_about_960_wide_on_a_computer_and_fills_a_phone_without_side_scrolling(self):
+        self.assertEqual(len(self.seen), len(self.pages) * 4, self.seen)
+        for got in self.seen:
+            with self.subTest(email=got["name"], width=got["width"]):
+                self.assertLessEqual(got["scroll"], got["width"])
+                # 8px of page on each side of the card.
+                self.assertEqual(got["card"], 960 if got["width"] == COMPUTER else got["width"] - 16)
+
+    def test_no_date_amount_or_invoice_number_breaks_over_two_lines(self):
+        self.assertEqual({(g["name"], g["width"]): g["broken"] for g in self.seen if g["broken"]}, {})
+
+    def test_every_alert_without_a_report_has_the_daily_health_design(self):
+        for name in SAMPLES:
+            with self.subTest(email=name):
+                html = self.pages[name]
+                for part in ("background:#0f1e3d;padding:16px 20px 14px 20px", ">X-BOUNDARIES ", "border:1px solid", ">What</td>"):
+                    self.assertIn(part, html)
+                self.assertNotIn("height:6px", html, "the colour bar of the older look is gone")
+                self.assertEqual(html.count("<strong>Next:</strong>"), 0 if name in ("heartbeat", "trial_copy") else 1)
 
 
 def change_rows(value, index, **extra):
