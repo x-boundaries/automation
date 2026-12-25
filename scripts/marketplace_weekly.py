@@ -1,9 +1,9 @@
 """Weekly marketplace net sales, part 1: everything after SiteGiant's files are there (#520 row 89).
 
-One command takes a complete set of files from SiteGiant, last night's AutoCount files and any new file that finance
-saved from Shopee, runs the match for the newest three months (marketplace_match.py) and puts the result where the
-Performance Hub reads it. How the files arrived is one setting, `route`. Only `folder` is built: somebody puts the set
-into a folder. There is no browser, no sign-in and no schedule here.
+One command takes a complete set of files from SiteGiant, last night's AutoCount files, the newest list of goods received
+back and any new file that finance saved from Shopee, runs the match for the newest three months (marketplace_match.py)
+and puts the result where the Performance Hub reads it. How the files arrived is one setting, `route`. Only `folder` is
+built: somebody puts the set into a folder. There is no browser, no sign-in and no schedule here.
 
     python scripts/marketplace_weekly.py check-settings --config FILE
     python scripts/marketplace_weekly.py check-files    --config FILE [--files FOLDER] [--month YYYY-MM]
@@ -21,7 +21,7 @@ What always holds:
   run, or of the Hub's file, is refused.
 - The Hub's file changes only after that. It is written over in place and read back, and the file before it is kept.
   A copy that was cut short is put right by the next command.
-- The screen and the status file have codes, months and counts only. What the match said, which can hold the end of an
+- The screen and the status file have codes, days, counts and names of files only. What the match said, which can hold the end of an
   order number, stays in the private work folder.
 
 Exit codes: 0 done; 1 not done, the reason is on the screen; 2 the settings are not right; 3 a fault in this program.
@@ -30,6 +30,7 @@ Standard library only. Docs: docs/marketplace_returns.md, "The weekly job".
 
 import argparse
 import contextlib
+import csv
 import hashlib
 import io
 import itertools
@@ -43,6 +44,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
+import marketplace_items
 import marketplace_match
 import marketplace_sales
 import marketplace_statements as ms
@@ -56,11 +58,11 @@ STATUS_SCHEMA = "xb.marketplace_weekly.status.v1"
 HUB_COPY_SCHEMA = "xb.marketplace_weekly.hub_copy.v1"
 RECEIPT_FILE, RUN_FILE, SCREEN_FILE = "pulled_files.json", "run.json", "screen.txt"
 STATUS_FILE, STOP_FILE, HUB_COPY_FILE, NEWEST_FILE = "last_run_status.json", "last_stop.txt", "hub_copy.json", "newest_run.json"
-MANIFEST_FILE = "latest_manifest.json"
+MANIFEST_FILE, MARGIN_FEED_FILE = "latest_manifest.json", "sales_margin_feed.json.gz"
 REPORTED_FILE, NET_SALES_FILE = marketplace_sales.REPORTED_FILE, marketplace_sales.NET_SALES_FILE
 
 ROUTES = ("folder",)  # an API or a script that pulls the files can come later
-SHOPEE_PAYMENTS, LAZADA_PAYMENTS, RETURNS = "Shopee payments", "Lazada payments", "returns"
+SHOPEE_PAYMENTS, LAZADA_PAYMENTS, RETURNS, RECEIVES = "Shopee payments", "Lazada payments", "returns", "stock receives"
 PAYMENTS = {SHOPEE_PAYMENTS: "Shopee Order No", LAZADA_PAYMENTS: "Lazada Order No"}  # and the column only that report has
 RETURN_NUMBER = "Return SN"
 MONTHS = marketplace_sales.EARLIER_MONTHS + 1
@@ -103,6 +105,8 @@ CODES = {
     "autocount_failed": (1, "The last nightly run of AutoCount's files failed."),
     "autocount_old": (1, "AutoCount's files are too old, or older than those of the last run."),
     "autocount_incomplete": (1, "A nightly file of AutoCount is not the one in its manifest. It may still be synchronising."),
+    "receives_missing": (1, "There is no list of goods received back in its folder. Without it returned goods would count as lost."),
+    "receives_wrong_day": (1, "The newest list of goods received back has a day in its name that is no day, or still to come. Give it the day it was made."),
     "match_stopped": (1, "The match stopped. Its own words are in last_stop.txt in the work folder."),
     "hub_missing": (1, "The Hub's file is not there, so the drive or the path is not right."),
     "hub_unreadable": (1, "The file at the Hub's place cannot be read as marketplace net sales."),
@@ -115,7 +119,7 @@ CODES = {
 
 
 class JobError(Exception):
-    """The run ends here. `where` is safe to show: a report, a month or a settings key. `detail` is private."""
+    """The run ends here. `where` is safe to show: a report, a month, a settings key or the name of a list. `detail` is private."""
 
     def __init__(self, code, where="", detail=""):
         super().__init__(code)
@@ -222,6 +226,7 @@ class Settings:
     autocount_finance_folder: Path
     autocount_sales_folder: Path
     shopee_folder: Path  # or None: finance's files are an extra
+    stock_receives_folder: Path  # or None: then only goods with a credit note count as back
     hub_file: Path
     work_folder: Path  # results and state, in the backup
     raw_folder: Path  # copies of the files that were read, not in the backup
@@ -230,8 +235,9 @@ class Settings:
     first_day: date  # from when AutoCount holds full orders; from the settings of the match
 
     PATHS = ("incoming_folder", "match_settings", "autocount_finance_folder", "autocount_sales_folder", "shopee_folder",
-             "hub_file", "work_folder", "raw_folder")
+             "stock_receives_folder", "hub_file", "work_folder", "raw_folder")
     NUMBERS = {"max_autocount_age_hours": 72, "max_files_age_days": 14}  # and the most that makes sense
+    OPTIONAL = ("shopee_folder", "stock_receives_folder")
     PRIVATE = ("incoming_folder", "work_folder", "raw_folder")
 
     @classmethod
@@ -250,7 +256,7 @@ class Settings:
         values = {}
         for key in cls.PATHS:
             text = raw[key]
-            if key == "shopee_folder" and text is None:
+            if key in cls.OPTIONAL and text is None:
                 values[key] = None
                 continue
             cls._require(isinstance(text, str) and os.path.isabs(text) and "REPLACE" not in text and ".." not in Path(text).parts, key)
@@ -286,14 +292,14 @@ class AutoCountFiles:
     def __init__(self, settings, now):
         self._finance, self._sales = settings.autocount_finance_folder, settings.autocount_sales_folder
         self._now, self._max_age = now, timedelta(hours=settings.max_autocount_age_hours)
-        self._names, self.read_on = self._manifest()
+        self._names, self._finance_names, self.read_on = self._manifest()
 
     def _manifest(self):
         try:
             raw = _json((self._finance / MANIFEST_FILE).read_bytes())
             read_at = datetime.fromisoformat(raw["as_of_local"])
-            names = raw["outputs"]["sales"]
-            if read_at.tzinfo is not None or not isinstance(names, dict):
+            names, finance_names = raw["outputs"]["sales"], raw["outputs"]["finance"]
+            if read_at.tzinfo is not None or not isinstance(names, dict) or not isinstance(finance_names, dict):
                 raise ValueError
         except (OSError, KeyError, TypeError, ValueError):
             raise JobError("autocount_missing", "the manifest") from None
@@ -301,7 +307,7 @@ class AutoCountFiles:
             raise JobError("autocount_failed")
         if not -FUTURE <= self._now - read_at <= self._max_age:
             raise JobError("autocount_old")
-        return names, read_at.date()
+        return names, finance_names, read_at.date()
 
     @property
     def newest_month(self):
@@ -318,19 +324,60 @@ class AutoCountFiles:
         folder.mkdir(parents=True)
         month, paths = marketplace_sales.Month.of(self.read_on), []
         while month.last >= first_day:
-            name = f"sales_lines_{month}.csv"
-            if name not in self._names:
-                raise JobError("autocount_missing", str(month))
-            try:
-                data = (self._sales / name).read_bytes()
-            except OSError:
-                raise JobError("autocount_missing", str(month)) from None
-            if _sha(data) != self._names[name]:
-                raise JobError("autocount_incomplete", str(month))
-            (folder / name).write_bytes(data)
-            paths.append(folder / name)
+            paths.append(self._copy(self._sales, f"sales_lines_{month}.csv", self._names, folder, str(month)))
             month = month.before
         return paths
+
+    def copy_margin_feed_to(self, folder):
+        """The cost of every item sold, from the same night."""
+        return self._copy(self._finance, MARGIN_FEED_FILE, self._finance_names, folder, "margin feed")
+
+    @staticmethod
+    def _copy(source, name, names, folder, label):
+        if name not in names:
+            raise JobError("autocount_missing", label)
+        try:
+            data = (source / name).read_bytes()
+        except OSError:
+            raise JobError("autocount_missing", label) from None
+        if _sha(data) != names[name]:
+            raise JobError("autocount_incomplete", label)
+        (folder / name).write_bytes(data)
+        return folder / name
+
+
+class StockReceives:
+    """The list of goods received back at the shop, always the whole one from 1 August 2026. The newest day in a name counts.
+
+    A day after `today` is a typing mistake. That list would stay the newest until then, and hide every right one.
+    """
+
+    NAMES = re.compile(r"stock-receives-(?:.*-)?(\d{8})\.csv")
+
+    def __init__(self, folder, today):
+        self._folder, self._today = folder, today
+
+    def copy_newest_to(self, folder, last_rows, fewer_ok):
+        """(a copy of the newest list, {label: rows}), or (None, {}) when the settings want none. The folder itself is only read."""
+        if self._folder is None:
+            return None, {}
+        try:
+            newest = max((p for p in self._folder.iterdir() if self.NAMES.fullmatch(p.name)), key=lambda p: (self.NAMES.fullmatch(p.name)[1], p.name))
+            data = newest.read_bytes()
+        except (OSError, ValueError):
+            raise JobError("receives_missing") from None
+        try:
+            made = datetime.strptime(self.NAMES.fullmatch(newest.name)[1], "%Y%m%d").date()
+        except ValueError:
+            made = date.max
+        if made > self._today:
+            raise JobError("receives_wrong_day", newest.name)
+        folder.mkdir()
+        (folder / newest.name).write_bytes(data)
+        rows = sum(1 for row in csv.reader(io.StringIO(data.decode("utf-8-sig", "replace"))) if row)
+        if not fewer_ok and rows < last_rows.get(RECEIVES, 0):
+            raise JobError("fewer_rows", RECEIVES)
+        return folder / newest.name, {RECEIVES: rows}
 
 
 @dataclass(frozen=True)
@@ -762,7 +809,7 @@ class HubCopy:
 
 
 class RunStatus:
-    """The one small file that says how the last run ended: codes, months and counts, for the daily health check."""
+    """The one small file that says how the last run ended: codes, days and counts, for the daily health check."""
 
     def __init__(self, work_folder):
         self._path, self._stop = work_folder / STATUS_FILE, work_folder / STOP_FILE
@@ -776,7 +823,8 @@ class RunStatus:
             "good_run": last.id if last else None, "good_run_files_of": record.get("pulled_on"), "month": record.get("month"),
             "orders_without_reason": record.get("orders_without_reason"), "run_again": record.get("run_again", []),
             "confirmed_changed": sum(change["new"] for change in record.get("changed_after_confirmed", [])),
-            "shopee_checked_to": record.get("shopee_checked_to"), "shopee_note": record.get("shopee_note")})
+            "shopee_checked_to": record.get("shopee_checked_to"), "shopee_note": record.get("shopee_note"),
+            **{name: record.get(name) for name in marketplace_items.LIST_FACTS}})
 
     def keep_words(self, text):
         """The private words of a stop. A run that ends well takes the old ones away."""
@@ -891,9 +939,12 @@ class WeeklyJob:
             pulled = pulled.copy_to(raw)
             rows, returns, exported = self._check(pulled, last, month, fewer_ok)
             sales_files = autocount.copy_to(raw / "autocount", self._settings.first_day, NetSales(last.net_sales).read_on)
+            feed = autocount.copy_margin_feed_to(raw / "autocount")
+            receives, receive_rows = StockReceives(self._settings.stock_receives_folder, self._now.date()).copy_newest_to(
+                raw / "receives", last.record["rows"], fewer_ok)
             shopee = ShopeeOwnFiles(self._settings.shopee_folder)
             shopee_files = shopee.copy_new_to(raw / "shopee", last.record["shopee_used"])
-            facts = self._match(result, last, month, autocount.read_on, pulled, sales_files, shopee_files)
+            facts = self._match(result, last, month, autocount.read_on, pulled, sales_files, feed, receives, shopee_files)
             used = shopee.used(facts.shopee_check_done)
             self._check_chain(result, last)
             if not keep:
@@ -901,14 +952,14 @@ class WeeklyJob:
                 trials.mkdir(exist_ok=True)
                 name = f"{self._now:%Y%m%d-%H%M%S}"
                 _patiently(lambda: os.rename(result, trials / name))
-                return None, {"month": str(month), "orders_without_reason": facts.without_reason, "shopee_note": shopee.note}
+                return None, {"month": str(month), "orders_without_reason": facts.without_reason, "shopee_note": shopee.note, **facts.stock_receives}
             good = self._history.commit(run, result, raw, {
                 "previous": last.id, "made_at": self._now.isoformat(timespec="seconds"), "started_from_hand": False, "month": str(month),
-                "autocount_read_on": str(autocount.read_on), "pulled_on": str(pulled.pulled_on), "rows": {**last.record["rows"], **rows},
+                "autocount_read_on": str(autocount.read_on), "pulled_on": str(pulled.pulled_on), "rows": {**last.record["rows"], **rows, **receive_rows},
                 "returns": sorted(returns), "exported": exported.isoformat(),
                 "orders_without_reason": facts.without_reason, "changed_after_confirmed": facts.changed_after_confirmed,
                 "run_again": facts.run_again, "shopee_used": sorted({*last.record["shopee_used"], *used}),
-                "shopee_checked_to": facts.shopee_checked[1] and str(facts.shopee_checked[1]), "shopee_note": shopee.note})
+                "shopee_checked_to": facts.shopee_checked[1] and str(facts.shopee_checked[1]), "shopee_note": shopee.note, **facts.stock_receives})
             return good, None
         except (marketplace_match.MatchError, ms.StatementError) as error:
             raise JobError("match_stopped", detail=str(error)) from None
@@ -916,13 +967,14 @@ class WeeklyJob:
             for left in (result, raw):
                 shutil.rmtree(left, ignore_errors=True)  # after a good run neither is there any more
 
-    def _match(self, result, last, month, read_on, pulled, sales_files, shopee_files):
+    def _match(self, result, last, month, read_on, pulled, sales_files, feed, receives, shopee_files):
         """The same command a person gives, with its screen kept beside the result."""
         screen = io.StringIO()
         args = marketplace_match.read_arguments([
             "--settings", str(self._settings.match_settings), "--out", str(result), "--previous", str(last.folder), "--month", str(month),
             "--autocount-read-on", str(read_on), "--sales-lines", *map(str, sales_files), "--sitegiant-payments", *pulled.paths(*PAYMENTS),
-            "--sitegiant-returns", *pulled.paths(RETURNS), *(["--shopee-files", *map(str, shopee_files)] if shopee_files else [])])
+            "--sitegiant-returns", *pulled.paths(RETURNS), "--sales-feed", str(feed), *(["--stock-receives", str(receives)] if receives else []),
+            *(["--shopee-files", *map(str, shopee_files)] if shopee_files else [])])
         with contextlib.redirect_stdout(screen):
             facts = marketplace_match.run_sales(args)
         (result / SCREEN_FILE).write_text(screen.getvalue(), encoding="utf-8")
@@ -994,6 +1046,9 @@ def _run_said(outcome):
     more = []
     if facts:
         more.append(f"Newest month: {facts['month']}. Orders without a reason: {facts['orders_without_reason']}. Shopee's own files: {facts['shopee_note']}.")
+        day, warning = (facts.get(name) for name in marketplace_items.LIST_FACTS)
+        more.append(f"Goods received back: {f'list of {day}' if day else 'no list, only goods with a credit note count'}.")
+        more += [f"CHECK: {warning}."] if warning else []
         changed = [c for c in facts.get("changed_after_confirmed", []) if c["new"]]
         more += [f"CHECK: {c['channel']} {c['month']} changed after it was Confirmed." for c in changed]
         more += [f"CHECK: {month} can settle now. Export its reports and run it again." for month in facts.get("run_again", [])]
@@ -1021,7 +1076,7 @@ def _arguments(argv):
         if name in ("check-files", "run"):
             command.add_argument("--files", help="folder with the set and its pulled_files.json; without it the incoming folder of the settings")
             command.add_argument("--month", type=_month, help="the newest month of the set, when it is not the newest one there is")
-            command.add_argument("--fewer-rows-ok", action="store_true", help="a person looked: Lazada's report really got shorter")
+            command.add_argument("--fewer-rows-ok", action="store_true", help="a person looked: Lazada's report or the list of goods received back really got shorter")
         if name == "run":
             command.add_argument("--no-hub", action="store_true", help="a trial: keep the result apart and change nothing else")
         if name == "start-from":
