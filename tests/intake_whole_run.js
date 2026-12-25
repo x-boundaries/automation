@@ -131,6 +131,7 @@ function walker(workflow, world, settings) {
         // A made-up .xlsx file is a zip's first four bytes and then its rows as JSON; a made-up PDF is its own text.
         return [items.flatMap((item) => {
           const bytes = Buffer.from(item.binary[p.binaryPropertyName || 'data'].data, 'base64');
+          if (p.operation !== 'xlsx' && world.unreadable) return [{ json: { text: '' } }];
           return p.operation === 'xlsx' ? JSON.parse(bytes.subarray(4).toString('utf8')).map((json) => ({ json })) : [{ json: { text: bytes.toString('latin1') } }];
         })];
       }
@@ -321,6 +322,7 @@ async function play(story) {
     else if (what === 'refuse') world.refused = given;
     else if (what === 'fault') world.faults = given;
     else if (what === 'runner fails') [world.runner = null] = given;
+    else if (what === 'no PDF can be read') [world.unreadable] = given;
     else if (what === 'alerts down') [world.alertsDown] = given;
     else if (what === 'trial copies down') [world.trialsDown] = given;
     else if (what === 'notices down') [world.noticesDown] = given;

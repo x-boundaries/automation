@@ -1108,7 +1108,7 @@ class FilingTests(unittest.TestCase):
         """#197 row 39: also for a supplier without a price list."""
         other = [stored("INVOICE", self.key, "b" * 64, "MATCH", ref="x"), stored("CHECK", self.key, "b" * 64, "MATCH", ref="x")]
         mine = stored("INVOICE", self.key, self.sha, "CANNOT_CHECK", copy="2")
-        for name, files, ref in (("was CANNOT_CHECK, checked again", [mine, stored("CHECK", self.key, self.sha, "CANNOT_CHECK", copy="2")], "-r2"),
+        for name, files, ref in (("was CANNOT_CHECK, checked again", [mine, stored("CHECK", self.key, self.sha, "CANNOT_CHECK", copy="2")], "-c2-r1"),
                                  ("its run stopped before the note", [mine], "-c2")):
             with self.subTest(name):
                 (note,) = ok(decide(self.match, drive(*other, *files)))
@@ -1304,6 +1304,121 @@ class FilingTests(unittest.TestCase):
             (note,) = ok(decide(check, answer))
             summary = note["json"]["summary"]
             self.assertEqual((summary["result"], summary["notice"]["ref"]), ("MATCH", "consign:Example_Consignor-INV-0042" + suffix))
+
+    def in_drive(self, *files: dict) -> list[dict]:
+        """The answer of the Drive search, in both orders: Google promises none."""
+        return [drive(*files), drive(*files[::-1])]
+
+    def files_of(self, prepared: list[dict], prefix: str, sound: bool = True) -> list[dict]:
+        return [dict(file, **({} if sound else {"sha256Checksum": "0" * 64})) for file in as_filed(prepared, prefix)["json"]["body"]["files"]]
+
+    def test_an_old_match_never_counts_before_a_later_held_note(self) -> None:
+        """#197 row 119: the note of a MATCH was stored and its PDF was not; then another bill of the month was held."""
+        other = self.other_match(result="MISMATCH")
+        for check in (self.match, list_checked()):
+            old = self.files_of(ok(decide(check))[1:], "OLD")
+            for answer in self.in_drive(other, *old):
+                items = ok(decide(check, answer))
+                self.assertEqual([i["json"]["kind"] for i in items], ["INVOICE", "CHECK"])
+                summary = items[0]["json"]["summary"]
+                # A notice of its own: accounts may have the MATCH already.
+                self.assertEqual((summary["result"], summary["notice"]["kind"], summary["notice"]["ref"]),
+                                 ("MISMATCH", "CONSIGN_REVIEW", "consign:Example_Consignor-INV-0042-r1"))
+                for text in (note_text(items[1]), "\n".join(summary["notice"]["lines"])):
+                    self.assertNotIn("could not be checked then", text)
+                self.assertTrue(items[1]["json"]["upload"]["name"].endswith(" - MISMATCH-r1.txt"))
+                for later in self.in_drive(other, *old, *self.files_of(items, "NEW")):
+                    (again,) = ok(decide(check, later))
+                    self.assertEqual((again["json"]["store"], again["json"]["kind"], again["json"]["ref"], again["json"]["trial_result"]),
+                                     (False, "CONSIGN_REVIEW", summary["notice"]["ref"], "MISMATCH"))
+                    self.assertEqual(again["json"]["lines"][-2:], ["Check note: https://drive.google.com/file/d/NEW1/view",
+                                                                   "Invoice PDF: https://drive.google.com/file/d/NEW0/view"])
+                    # The run stopped before its email: this one is the first, and says the same.
+                    self.assertEqual(again["json"]["lines"][:-2], summary["notice"]["lines"])
+                # The held note does not count (half stored): the bill is checked again, and the MATCH does not come back.
+                pdf, note = self.files_of(items, "NEW")
+                for later in self.in_drive(other, *old, pdf, dict(note, sha256Checksum="0" * 64)):
+                    (redone,) = ok(decide(check, later))
+                    self.assertEqual((redone["json"]["store"], redone["json"]["summary"]["notice"]), (True, summary["notice"]))
+
+    def test_two_notes_without_an_order_never_give_the_match(self) -> None:
+        # Two runs at the same time: both notes are a first check, so nothing says which one is newer.
+        pdf, matched = stored("INVOICE", self.key, self.sha), stored("CHECK", self.key, self.sha)
+        for check in (self.match, list_checked()):
+            for result in ("MISMATCH", "CANNOT_CHECK"):
+                held = stored("CHECK", self.key, self.sha, result)
+                for answer in self.in_drive(pdf, matched, held):
+                    # The same call, with a bill that cannot be checked this time: nothing new can be said.
+                    unread = checked(answer=thread(report_message(attachments=(report_named("report.xlsx"),)), invoice_message()))
+                    (again,) = ok(decide(unread, answer))
+                    self.assertEqual(again["json"].get("kind"), "CONSIGN_REVIEW")
+                    for item in ok(decide(check, answer)):
+                        self.assertTrue(item["json"]["store"] or item["json"]["kind"] == "CONSIGN_REVIEW", (result, item["json"]))
+
+    def test_each_new_result_of_a_bill_is_told_and_says_what_was_before(self) -> None:
+        """#197 row 119: MATCH, CANNOT_CHECK and MISMATCH of one PDF follow each other, with notes that do not count between."""
+        unread = checked(answer=thread(report_message(attachments=(report_named("report.xlsx"),)), invoice_message()))
+        other = self.other_match(result="MISMATCH")
+        before = "This invoice was checked before with the result MATCH. That result no longer counts; this is the new check."
+        never = "This invoice was filed before but could not be checked then; this is the new check."
+        steps = ((unread, [], "CANNOT_CHECK", "", None), (self.match, [], "MATCH", "-r1", never),
+                 (self.match, [], "MATCH", "-r1", never),  # the note did not count, so it is stored again: the same notice
+                 (self.match, [other], "MISMATCH", "-r2", before), (unread, [other], "CANNOT_CHECK", "-r3", None))
+        files, notices = [], {}
+        for check, others, result, suffix, says in steps:
+            for answer in self.in_drive(*files, *others):
+                items = ok(decide(check, answer))
+                self.assertEqual("CHECK", items[-1]["json"]["kind"])
+                notice = items[-1]["json"]["summary"]["notice"]
+                self.assertEqual((items[-1]["json"]["summary"]["result"], notice["ref"]), (result, "consign:Example_Consignor-INV-0042" + suffix))
+                self.assertEqual(notices.setdefault(notice["ref"], notice["lines"]), notice["lines"])
+                for sentence in (before, never):
+                    for text in (note_text(items[-1]), "\n".join(notice["lines"])):
+                        if says is not None:
+                            self.assertEqual(sentence == says, sentence in text, (suffix, sentence))
+                self.assertFalse(suffix == "-r3" and never in note_text(items[-1]))
+                self.assert_notice_limits(notice)
+            files += [*self.files_of(items[:-1], "PDF"), *self.files_of(items[-1:], f"NOTE{len(files)}_", sound=len(files) == 0)]
+        self.assertEqual(4, len(notices))
+
+    def test_the_same_pdf_held_before_is_named(self) -> None:
+        """#197 row 120: the bill was held once and may have been keyed by hand; the same PDF comes back."""
+        ends = ", and held for a person. If it was keyed by hand then, do not key it again."
+        scan = checked(text="")
+
+        def copies(**kw) -> dict:
+            """The same PDF in another email."""
+            return json.loads(json.dumps(checked(**kw)).replace(INVOICE_ID, "18c0000000000b77"))
+
+        unread, dearer = "The same PDF was also filed with its number not read" + ends, [(*LINES[0][:3], LINES[0][3] + 1), *LINES[1:]]
+        cases = (("its number is read now", scan, copies(), "MATCH", unread), ("a scan sent twice", scan, copies(text=""), "CANNOT_CHECK", unread),
+                 ("another bill of the list", list_checked(text=""), list_checked(), "MATCH", unread),
+                 ("its number was read then", checked(text=invoice_text(dearer)), copies(text=""), "CANNOT_CHECK",
+                  "The same PDF was also filed as invoice INV-0042" + ends))
+        for name, first, second, result, says in cases:
+            with self.subTest(name):
+                filed = ok(decide(first))
+                self.assertNotIn("The same PDF", note_text(filed[-1]))
+                items = ok(decide(second, as_filed(filed, "FIRST")))
+                notice = items[-1]["json"]["summary"]["notice"]
+                self.assertEqual(result, items[-1]["json"]["summary"]["result"])
+                self.assertIn(" - " + says, note_text(items[-1]).splitlines())
+                self.assertIn(" - Note: " + says, notice["lines"])
+                self.assert_notice_limits(notice)
+                # The run stopped before its email: the next one says it too.
+                both = drive(*self.files_of(filed, "FIRST"), *self.files_of(items, "SECOND"))
+                (again,) = ok(decide(second, both))
+                self.assertEqual(again["json"]["lines"][:-2], notice["lines"])
+        # Also when this run cannot check the bill, so the filed note counts.
+        unable = checked(answer=thread(report_message(attachments=(report_named("report.xlsx"),)), invoice_message()))
+        files = [*self.files_of(ok(decide(scan)), "FIRST"), *self.files_of(ok(decide(self.match)), "SECOND")]
+        (again,) = ok(decide(unable, drive(*files)))
+        self.assertEqual("CONSIGN_MATCH", again["json"]["kind"])
+        self.assertIn(" - Note: " + unread, again["json"]["lines"])
+        # Another PDF, or the same one filed as MATCH (the month rule names that one), says nothing.
+        for first in (checked(text="", pdf=PDF_BYTES + b"another file"), self.match):
+            note = note_text(ok(decide(copies(text=""), as_filed(ok(decide(first)))))[-1])
+            self.assertNotIn("The same PDF", note)
 
     def test_a_refused_bill_checked_again_after_its_replacement_matched(self) -> None:
         # INV-0042 is refused and its replacement INV-0043 was a MATCH before held bills counted. Then the price list is

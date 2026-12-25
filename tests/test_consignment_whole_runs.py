@@ -271,6 +271,43 @@ class TwoBillsOfOneMonthTests(WholeRunCase):
         # By itself it is the MATCH it is.
         self.assertEqual((["CONSIGN_MATCH"], ["Example Third-INV-0305"]), ([one["kind"] for one in alone["notices"]], alone["approval_rows"]))
 
+    def test_an_old_match_note_never_wins_over_the_later_held_one(self) -> None:
+        """Row 119: the PDF of a MATCH was not stored, another bill of the month came, and the first bill is run twice more."""
+        for key, name, make in (("plain", "Example Consignor", consign.invoice_text), ("listed", LIST_NAME, consign.goods_invoice)):
+            with self.subTest(key):
+                box = Mailbox()
+                number = {"plain": "INV-0101", "listed": "INV-0202"}[key]
+                box.add("next", {"plain": 1, "listed": 2}[key], name, box.invoice("", "", make(number="INV-0109")), day=2, number=5)
+                stopped, other, held, again = shots = box.play(["fault", {"step": "Upload File Bytes", "nth": 1}], ["new emails", key], ["fault"],
+                                                               ["new emails", "next"], ["new emails", key], ["new emails", key])
+                self.assertEqual(["note"], ["PDF" if path.endswith(".pdf") else "note" for path in stopped["files"]])
+                for shot in (other, held, again):
+                    self.quiet(shot)
+                    self.assertEqual([], shot["approval_rows"])
+                ref = "consign:" + name.replace(" ", "_") + "-"
+                self.assertEqual([ref + "INV-0109", ref + number + "-r1"], self.told(shots))
+                (notice,) = held["notices"]
+                self.assertEqual("CONSIGN_REVIEW", notice["kind"])
+                self.assertNotIn("could not be checked then", "\n".join(notice["lines"]))
+                self.assertEqual(sorted(held["files"]), sorted(again["files"]))
+                self.assertIn("INBOX", again["labels"][key])
+
+    def test_the_same_pdf_held_before_is_named(self) -> None:
+        """Row 120: a PDF could not be read once and went to a person; the supplier sends the same file again."""
+        box = Mailbox()
+        box.add("again", 1, "Example Consignor", base64.b64decode(box.pdfs["ATT120"]), day=3, number=5)
+        unread, able = ["no PDF can be read", True], ["no PDF can be read", False]
+        said = " - Note: The same PDF was also filed with its number not read, and held for a person. If it was keyed by hand then, do not key it again."
+        for name, events, kind in (("readable now", [unread, ["new emails", "plain"], able, ["new emails", "again"]], "CONSIGN_MATCH"),
+                                   ("a scan sent twice", [unread, ["new emails", "plain"], ["new emails", "again"]], "CONSIGN_REVIEW")):
+            with self.subTest(name):
+                first, second = box.play(*events)
+                self.quiet(second)
+                self.assertNotIn("same PDF", "\n".join(first["notices"][0]["lines"]))
+                (notice,) = second["notices"]
+                self.assertEqual(kind, notice["kind"])
+                self.assertEqual(1, notice["lines"].count(said), notice["lines"])
+
     def test_a_forwarded_report_of_an_open_month_is_never_approved(self) -> None:
         """Row 51: the forward came after the month, the report in it was first sent before."""
         for day, kind in (("Wed, 28 Oct 2026 at 10:00", "CONSIGN_REVIEW"), ("Tue, 3 Nov 2026 at 10:00", "CONSIGN_MATCH")):
