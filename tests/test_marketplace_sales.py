@@ -72,6 +72,7 @@ class SalesCase(base.Case):
         self.headers = {"Shopee": list(SHOPEE_HEADER), "Lazada": LAZADA_TEXT + LAZADA_FEES, "returns": list(RETURN_HEADER)}
         self.months = ["2026-11"]
         self.extra = []
+        self.export_time = "T10:00:00+08:00"
         self.export_number = 2  # every export of one run. The next number is a new export: another file, also with the same rows
 
     # --- SiteGiant's files. Amounts in cents with GST, signed as in the export.
@@ -138,7 +139,7 @@ class SalesCase(base.Case):
     # --- running
     def export(self, name, header, rows, folder="exports", zipped=False, made=None):
         """`made` is the day of the export; without one it is the day AutoCount was read."""
-        made = f"{self.read_on}T10:00:00+08:00" if made is None else made and f"{made}T10:00:00+08:00"
+        made = f"{self.read_on}{self.export_time}" if made is None else made and f"{made}{self.export_time}"
         (self.dir / folder).mkdir(exist_ok=True)
         path = self.dir / folder / f"{name}.xlsx"
         base.write_xlsx(path, {"Worksheet": [header, *([row.get(c, "") for c in header] for row in rows)]}, shared=True, export=self.export_number, made=made)
@@ -730,13 +731,13 @@ class ReturnStatusTest(SalesCase):
 
     def test_an_undecided_return_leaves_the_sale_and_keeps_the_order_open(self):
         still_in = {self.UNDECIDED: ("still in", 1, "50.00")}
-        for platform, status in (("Shopee", "PROCESSING"), ("Lazada", "SELLER_AGREE_RETURN"), ("Lazada", "BUYER_RETURN_ITEM")):
+        for platform, status in (("Shopee", "PROCESSING"), ("Lazada", "REQUEST_INITIATE"), ("Lazada", "SELLER_AGREE_RETURN"), ("Lazada", "BUYER_RETURN_ITEM")):
             self.check(platform, status, ("equal", "100.00", "0.00"), still_in)
             self.assertIn("a return is not decided yet, still in net sales 50.00", self.sale(getattr(self, platform.upper()))["Note"])
             self.assertIn(f"1 order not final: {self.UNDECIDED}", self.stdout)
 
     def test_lazadas_report_settles_a_return_whatever_the_list_says(self):
-        for status in ("REFUND_PENDING", "REFUND_SUCCESS", "BUYER_RETURN_ITEM", "SELLER_AGREE_RETURN"):
+        for status in ("REFUND_PENDING", "REFUND_SUCCESS", "BUYER_RETURN_ITEM", "SELLER_AGREE_RETURN", "REQUEST_INITIATE"):
             self.check("Lazada", status, ("return not booked", "50.00", "-50.00"), {}, back=-5450)
 
     def test_lazadas_list_alone_takes_nothing_off(self):
@@ -1806,6 +1807,7 @@ class ConfirmedTest(ConfirmedCase):
         self.assertIn(["2026-11-10", 11000, "Confirmed", -10000], shopee["days"])
         self.assertIn([self.ORDER, "2026-11-10", 10000, "Confirmed", -10000, ""], shopee["orders"])
         self.assertEqual((shopee["orders_count"], shopee["open"], shopee["no_reason"]), (11, 0, 0))
+        self.assertEqual((data["shopee_checked_from"], data["shopee_checked_to"]), (None, None))  # no files of Shopee's own were given
 
     # --- a return of a month that is not read again
     def february(self, first=None, **returned):
@@ -2595,7 +2597,8 @@ class ReaderTest(SalesCase):
         self.shopee_sold("2611FAKE000001", 10900)
         row = self.came_back("2611FAKE000001", "SKU-A")
         for column, value, text in (("Return Order Status", "JUDGING", "unknown return status 'JUDGING' on Shopee"),
-                                    ("Return Order Status", "REFUND_SUCCESS", "unknown return status 'REFUND_SUCCESS' on Shopee"), ("Channel", "Elsewhere", "unknown channel"),
+                                    ("Return Order Status", "REFUND_SUCCESS", "unknown return status 'REFUND_SUCCESS' on Shopee"),
+                                    ("Return Order Status", "REQUEST_INITIATE", "unknown return status 'REQUEST_INITIATE' on Shopee"), ("Channel", "Elsewhere", "unknown channel"),
                                     ("Returned Quantity", "1.5", "not a number of units"), ("iSKU", "", "iSKU is empty")):
             with self.subTest(column=column):
                 kept, row[column] = row[column], value
@@ -2886,7 +2889,7 @@ class CompleteTest(SalesCase):
         self.assertIn("2026-09: not checked, no payment reports for it", self.stdout)
         self.assertEqual(sorted(p.name for p in self.out.iterdir()),
                          ["changed_after_confirmed.csv", "late_changes.csv", "marketplace_net_sales.json", "monthly_sales.csv", "net_sales.csv",
-                          "net_sales_by_day.csv", "not_final.csv", "reported.json", "sitegiant_orders.csv", "why_different.csv"])
+                          "net_sales_by_day.csv", "not_final.csv", "reported.json", "shopee_own_files.csv", "sitegiant_orders.csv", "why_different.csv"])
 
     def test_text_that_looks_like_a_formula_is_made_harmless(self):
         self.shopee_row("=1+1", 10900)
