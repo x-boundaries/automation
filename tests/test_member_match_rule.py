@@ -41,6 +41,9 @@ class MatchRuleTestCase(base.OlderMemberTestCase):
         self.now = T0 - timedelta(hours=1)
         super().run_sync("ac2_to_shopify", match_rule_enabled=False)  # the ChangeLog watermark
         self.now = T0 + timedelta(minutes=30)
+        with self.ledger.tx() as conn:  # the first look at everybody was made by hand (its own tests undo this)
+            self.ledger.set_watermark(conn, sync.LOOK_FIRST_MARK, dl.ts(T0 - timedelta(days=30)))
+            self.ledger.set_watermark(conn, sync.LOOK_DONE_MARK, dl.ts(T0 - timedelta(hours=4)))  # and this morning's by the run at 06:00
 
     def settings(self, **overrides) -> dict:
         return {"older_member_link_enabled": False, "match_rule_enabled": True, "member_core_state_root": str(self.core),
@@ -56,6 +59,11 @@ class MatchRuleTestCase(base.OlderMemberTestCase):
 
     def change(self, n: int, **fields) -> None:
         self.shopify.add(replace(self.shopify.customers[gid(n)], **fields))
+
+    def stranger(self) -> None:
+        """A shop member who fits nobody: AutoCount never answers with an empty list."""
+
+        self.member("M000900", "ZULU NOBODY")
 
     def later(self, wait=2 * 60 * MIN, direction="both", **settings) -> dict:
         self.now += wait
@@ -327,6 +335,7 @@ class SignUpByRuleTests(MatchRuleTestCase):
 
     def test_a_record_we_made_is_asked_as_such_also_after_its_link_was_undone_or_its_account_deleted(self):
         def undone():
+            self.stranger()
             self.sign_up(1)
             self.next_day()
             self.undo_pair(1, sg(1))
@@ -529,6 +538,7 @@ class NoMemberTests(MatchRuleTestCase):
         self.assertEqual((self.pending(1), len(self.no_member_cases())), (("SKIPPED", "sign_up_mobile_on_other_member"), 1))
 
     def test_a_number_whose_linked_member_is_gone_from_autocount_is_kept_too(self):
+        self.stranger()
         with self.ledger.tx() as conn:
             self.ledger.add_link(conn, gid(5), sg(1), "matched", "test_link")
         self.sign_up(1)
@@ -852,6 +862,7 @@ class LinkPairByRuleTests(MatchRuleTestCase):
         self.assertEqual(self.link_pair(1, "M000777", word=WORD, apply=True)["result"], "linked")
 
     def test_a_record_the_sync_made_is_undone_first_and_then_the_owners_pair_links(self):
+        self.stranger()
         self.sign_up(1)
         self.next_day()
         made = self.in_use()[gid(1)]
@@ -865,6 +876,7 @@ class LinkPairByRuleTests(MatchRuleTestCase):
         self.assertEqual(len(self.ac2.creates), 1)
 
     def test_yes_to_the_question_about_a_record_we_made_works_once_our_link_is_undone(self):
+        self.stranger()
         self.sign_up(1)
         self.next_day()
         made = self.in_use()[gid(1)]
