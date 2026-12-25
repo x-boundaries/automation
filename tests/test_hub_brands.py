@@ -491,6 +491,12 @@ class OneFigure(unittest.TestCase):
         v, state = self.fx.run({"fn": "view", "month": "2026-11", "channel": "Shopee"}, {"fn": "state"}, net=later)
         self.assertEqual((state["why"], v["items"][0]["net"]), ("", 1100))
 
+    def test_a_credit_note_after_the_sales_files_last_day_waits_for_that_file(self):
+        """The page leaves out the unfinished day of the nightly read, so a document of that day counts nowhere yet."""
+        before = self.fx.run({"fn": "view", "month": "2026-08", "channel": "Shopee"})[0]["items"]
+        self.fx.invoice("Shopee", "OLD-AUGUST", "CN-LATE", "2026-11-11", [["CAP-ONE", "Made-up Cap", -1, -30.0, -10.0, 3.0, 4.5, 0]], kind="CN")
+        self.assertEqual(self.fx.run({"fn": "view", "month": "2026-08", "channel": "Shopee"})[0]["items"], before)
+
     def test_an_august_credit_note_stays_in_august(self):
         aug, sep = self.fx.run({"fn": "view", "month": "2026-08", "channel": "Shopee"}, {"fn": "orders"})
         self.assertEqual([(i["code"], i["units"], i["net"], i["cost"], i["fees"]) for i in aug["items"]], [("CAP-ONE", 1, 2700, 1000, -450)])

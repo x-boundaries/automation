@@ -237,7 +237,7 @@
       if (at[k] === undefined) { at[k] = codes.length; codes.push(days.item_fields.map(function (f) { return f === "code" ? code : f === "description" ? description || "" : ""; })); }
       return at[k];
     }
-    // The nightly file ends on its last day. An order of a later day waits for that file.
+    // The nightly file ends on its last day. An order or a document of a later day waits for that file.
     function add(o) {
       var day = (Date.parse(o.day) - start) / DAY;
       if (day < 0) throw bad("an order before the item file starts");
@@ -275,6 +275,7 @@
       o.gap = ym < block.first ? "before" : ym < block.readOn.slice(0, 7) && !block.has(ym, o.platform) ? "month" : "new";
       o.feed.forEach(function (f) {
         f.documents.forEach(function (d) {
+          if (d.date > days.data_to) return;
           d.discounts.forEach(function (x) { loose.discounts += c(x[1]); });
           d.fees.forEach(function (x) { loose.fees += c(x[1]); });
           d.products.forEach(function (p) {     // [code, description, qty, gross, cost, voucher share, fees, late fees]
