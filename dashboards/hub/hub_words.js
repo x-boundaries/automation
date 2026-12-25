@@ -140,7 +140,7 @@
       steps: [["Payout", "what Shopee and Lazada pay us for the month's orders, by the day of the order."],
         ["Sale in SiteGiant's report", "the payout, with the fees and shipping that came off added back."],
         ["What we count in another way", "orders where SiteGiant's report is behind, such as a refund after the payout. Each line has its reason and its orders."],
-        ["Net sales", "the same without GST. Home, Trend and the Marketplace report have this figure, plus new orders that only AutoCount has yet."],
+        ["Net sales", "the same without GST. Home, Trend and the Marketplace report have this figure, plus AutoCount's sale of orders that SiteGiant has no payout for yet."],
         ["Margin after fees", "net sales, less the fees without GST, less AutoCount's cost, as a % of net sales. It is the margin of the other pages, to the cent."]],
       example: { title: "An example: one order", cols: ["Order"], key: ["Sale in SiteGiant's report", "Net sales", "Profit after fees", "Margin after fees"],
         rows: [["Payout in SiteGiant's report", "97.01"], ["Fees and shipping", "+11.99"], ["Sale in SiteGiant's report", "109.00"], ["GST", "-9.00"], ["Net sales", "100.00"], ["Fees and shipping, without GST", "-11.00"], ["Cost of the goods", "-50.00"], ["Profit after fees", "39.00"], ["Margin after fees", "39.0%"]],

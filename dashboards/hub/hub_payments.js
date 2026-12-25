@@ -38,20 +38,28 @@
     unpaid_shipping: ["Buyer's shipping that nobody paid out", "The report shows it on orders without a sale, or without their amounts yet. It is in the shipping above, so it goes back out here."],
     twice: ["Orders that the report has twice", "SiteGiant's totals count both rows. We count one."],
     sale: ["Sale in SiteGiant's report"], counted: ["What we count in another way"], net_sale: ["Net sales with GST"], gst: ["GST"], net_sales: ["Net sales"],
-    later: ["Orders of a day that is not over yet", "The Hub counts finished days only."], "new": ["New orders that only AutoCount has yet"],
+    later: ["Orders of a day that is not over yet", "The Hub counts finished days only."],
+    wait: ["Orders that SiteGiant has no payout for yet", "SiteGiant has the order, but not its payout and fees. Until then AutoCount's sale and fees count."],
+    "new": ["New orders that only AutoCount has yet", "SiteGiant's report does not have them yet. Until it does, AutoCount's sale and fees count."],
     hub_fees: ["Fees and shipping, without GST"], report_fees: ["Fees and shipping in SiteGiant's report", "The same amount as above, with GST."], fee_gst: ["GST on them"],
-    new_fees: ["Fees of the new orders", "From AutoCount, until SiteGiant has them."], cost: ["Cost of the goods"], profit: ["Profit after fees"], margin: ["Margin after fees"]
+    new_fees: ["Fees of orders without a payout", "From AutoCount, until SiteGiant has them."], cost: ["Cost of the goods"], profit: ["Profit after fees"], margin: ["Margin after fees"]
   };
-  // Why we count an order in another way: how the file's reason starts, our title, and what it means.
+  // Why we count an order in another way: how the file's reason starts, our title, what it means for the sale, and what for the fees.
+  var FEES_TOO = "The percentage fees on the refunded part come off too.";
   var REASONS = [
-    ["refund only on the return list", "Refunds after the payout", "The refund came after the payout. SiteGiant's report still has the whole sale."],
-    ["taken back by Shopee, not shown in SiteGiant", "Taken back by Shopee only", "Only Shopee's own files show it. SiteGiant's report does not."],
-    ["refund that SiteGiant has as an adjustment", "Refunds booked as an adjustment", "SiteGiant took the refund off the payout as an adjustment, so its sale is still too high."],
-    ["the order came back whole", "Orders that came back whole", "Lazada takes a return back in steps, and its report still holds a part of it."],
-    ["no amounts in SiteGiant's report", "Orders without amounts in SiteGiant", "SiteGiant never got their amounts, so AutoCount's net sale is used."]
+    ["refund only on the return list", "Refunds after the payout", "The refund came after the payout. SiteGiant's report still has the whole sale.", FEES_TOO],
+    ["taken back by Shopee, not shown in SiteGiant", "Taken back by Shopee only", "Only Shopee's own files show it. SiteGiant's report does not.", FEES_TOO],
+    ["refund that SiteGiant has as an adjustment", "Refunds booked as an adjustment", "SiteGiant took the refund off the payout as an adjustment, so its sale is still too high.", "The refund is not a fee, so its adjustment comes out here. " + FEES_TOO],
+    ["the order came back whole", "Orders that came back whole", "Lazada takes a return back in steps, and its report still holds a part of it.", FEES_TOO],
+    ["no amounts in SiteGiant's report", "Orders without amounts in SiteGiant", "SiteGiant never got their amounts, so AutoCount's net sale is used.", "SiteGiant never got their fees, so AutoCount's are used."]
   ];
   var NO_GOODS = ["Paid for orders without goods", "For example a lost parcel. The money belongs to no item, so it is not in the margin."], NO_REASON = ["No reason found", "Tell the owner of the Hub: these orders have other fees here than in SiteGiant's report."];
   var MARGIN_OFF = { off: "SiteGiant's figures per item are not in use", month: "SiteGiant's figures per item do not have this month", differs: "it does not agree with Home to the cent" };
+
+  // Shopee shows what it charges as a plus: such a column says that it comes off the payout.
+  var NO_MINUS = "Shopee shows what comes off the payout without a minus. Those columns say \"comes off\".";
+  function counts(c) { return KINDS[c.step] + (c.sign < 0 ? ", comes off" : ""); }
+  var NOTE_GST = "amounts without GST, unless it says so", NO_PAYOUT = "SiteGiant has no payout for it yet";
 
   function bad(msg) { var e = new Error(msg); e.code = "payments_unreadable"; return e; }
   function need(ok, msg) { if (!ok) throw bad(msg); }
@@ -65,6 +73,14 @@
   function dayText(iso) { return +iso.slice(8) + " " + monthLabel(iso.slice(0, 7)); }
   function isDay(s) { return typeof s === "string" && /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/.test(s); }
   function minus(n) { return -n || 0; }
+
+  // Lazada's report has no column for the payout: it is all its lines together. Shopee's is a column, which is not there while it is 0 for every order.
+  function payoutOf(platform, columns, amounts) { return sum(columns.map(function (c, i) { return platform === "Lazada" || c.step === "payout" ? amounts[i] : 0; }), function (n) { return n; }); }
+  // SiteGiant has an order before its payout. Until then there is nothing but vouchers for information and the buyer's shipping.
+  function waits(columns, o) {
+    return o.status !== "Cancelled" && !["payout", "fees", "affiliate", "other", "sale", "net_sale"].some(function (k) { return o[k]; }) &&
+      columns.every(function (c, i) { return !o.amounts[i] || c.step === "information" || c.step === "shipping"; });
+  }
 
   // ---- The file, checked.
   function readMonth(m, above) {
@@ -90,6 +106,8 @@
         });
         need(o.payout + sum(CHARGES, function (k) { return o[k]; }) === o.sale && o.sale + o.difference === o.net_sale, what + " steps of an order do not add up");
         need(!o.why === !o.difference, what + " difference without its reason");
+        need(o.payout === payoutOf(m.platform, columns, o.amounts), what + " payout is not the one in the columns");
+        o.waits = !second && waits(columns, o);
         return o;
       };
     }
@@ -112,7 +130,7 @@
     var one = function (k) { return steps.filter(function (s) { return s.step === k; })[0]; };
     ["payout", "sale", "net_sale", "gst", "net_sales"].forEach(function (k) { need(one(k), what + " without " + k); });
     need(steps[steps.length - 1].step === "net_sales" && at === above.figure.cents + above.figure.changed, what + " is not the month's net sales");
-    return { month: m.month, platform: m.platform, readOn: m.read_on, columns: columns, zero: list(m.without_amounts, what + " columns without amounts").map(function (c) { return text(c, what + " column"); }), steps: steps, orders: orders, twice: twice };
+    return { month: m.month, platform: m.platform, status: above.figure.status, changed: above.figure.changed, open: above.open, readOn: m.read_on, columns: columns, zero: list(m.without_amounts, what + " columns without amounts").map(function (c) { return text(c, what + " column"); }), steps: steps, orders: orders, twice: twice };
   }
   function readAll(b, net) {
     need(b.version === 1, "version " + b.version);
@@ -142,9 +160,9 @@
 
   // ---- A month, as the page shows it.
   function capital(s) { return s.charAt(0).toUpperCase() + s.slice(1); }
-  function reasonWords(says) {
+  function reasonWords(says, fees) {
     var r = REASONS.filter(function (x) { return says.indexOf(x[0]) === 0; })[0];
-    return r ? [r[1], r[2]] : [capital(says), ""];
+    return r ? [r[1], r[fees ? 3 : 2]] : [capital(says), ""];
   }
   function goneOf(missing, sel) { return missing.filter(function (m) { return !sel.platform || sel.platform === "all" || m.platform === sel.platform; }); }
   /* view(): the lines are built from each platform's own steps. A line that a platform does not have has null in its place. */
@@ -184,18 +202,20 @@
     total("net_sale", "net_sale");
     add(make("gst", WORDS.gst, { orders: parts.map(function () { return null; }), cells: parts.map(function (p) { return stepOf(p, "gst"); }) }));
     add(make("net_sales", WORDS.net_sales, { total: true, orders: parts.map(function () { return null; }), cells: parts.map(function (p) { return stepOf(p, "net_sales"); }) }));
-    toMargin(v, sel, { make: make, add: add, group: group, kept: kept, ofOrders: ofOrders, perReason: perReason });
+    toMargin(v, sel, data.months, { make: make, add: add, group: group, kept: kept, ofOrders: ofOrders, perReason: perReason });
     return v;
   }
 
   // ---- From net sales to the margin of the Hub's other pages, without GST.
-  function toMargin(v, sel, k) {
+  // reports = every month of the file: an invoice can be of the month after its order.
+  function toMargin(v, sel, reports, k) {
     var sg = sel.sg, parts = v.parts, month = sel.market && sel.market.months.filter(function (m) { return m.month === sel.month; })[0], start = v.lines.length;
     if (!sg || !sg.on || !month) return;
     if (!parts.every(function (p) { return sg.months.some(function (m) { return m.month === sel.month && m.platform === p.platform; }); })) { v.margin.why = "month"; return; }
     var c = function (n) { return Math.round((n || 0) * 100); }, feesOf = function (l) { return sum(["commission", "payment", "programme", "shipping", "affiliate", "other"], function (f) { return l[f]; }); };
     var figures = parts.map(function (p) {
-      var f = { net: 0, cost: 0, fees: 0, newNet: 0, newFees: 0, fresh: [], freshFees: [], gaps: [], late: 0, noCost: 0 }, known = {};
+      var f = { net: 0, cost: 0, fees: 0, newNet: 0, newFees: 0, wait: [], fresh: [], freshFees: [], gaps: [], late: 0, noCost: 0 }, known = {}, listed = {};
+      reports.forEach(function (r) { if (r.platform === p.platform) r.orders.forEach(function (o) { listed[o.number] = { month: r.month, order: o }; }); });
       sg.orders.forEach(function (o) {
         if (o.platform !== p.platform || o.day.slice(0, 7) !== sel.month) return;
         if (o.source === SITE) {
@@ -203,18 +223,19 @@
           o.lines.forEach(function (l) { f.net += l.net; f.cost += l.cost || 0; f.fees += feesOf(l); if (l.cost === null) f.noCost += l.net; });
           return;
         }
-        // Only AutoCount has it: its documents, up to the last finished day.
+        // SiteGiant has no amounts for it yet, or does not have it at all: AutoCount's documents, up to the last finished day.
         var net = 0, fees = 0;
         flat(o.feed.map(function (x) { return x.documents; })).forEach(function (d) {
           if (d.date > sg.days.data_to) return;
           net += sum(d.products, function (x) { return c(x[3]); }) + sum(d.discounts, function (x) { return c(x[1]); });
           fees += sum(d.fees, function (x) { return c(x[1]); });
           f.cost += sum(d.products, function (x) { return c(x[4]); });
-          f.noCost += sum(d.products, function (x) { return c(x[4]) === 0 && c(x[3]) > 0 ? c(x[3]) : 0; });
+          f.noCost += sum(d.products, function (x) { var one = c(x[3]) + c(x[5]); return c(x[4]) === 0 && one > 0 ? one : 0; });
         });
-        var short = { number: o.number, day: o.day, status: "Only in AutoCount", plain: true };
+        var there = has(listed, o.number) ? listed[o.number] : null, short = there && there.month === sel.month ? there.order :
+          { number: o.number, day: o.day, status: there ? there.order.status + ", in SiteGiant's report of " + monthLabel(there.month) : "Only in AutoCount", plain: true };
         f.newNet += net; f.newFees += fees;
-        if (net) f.fresh.push({ order: short, cents: net });
+        if (net) f[there ? "wait" : "fresh"].push({ order: short, cents: net });
         if (fees) f.freshFees.push({ order: short, cents: fees });
       });
       // Where our fees of an order are not the report's, the order says why.
@@ -229,9 +250,9 @@
     });
     var each = function (of) { return parts.map(function (p, i) { return of(figures[i], i); }); }, none = each(function () { return null; }), or = function (n) { return n || null; };
     var net = v.lines[start - 1].cells, later = each(function (f, i) { return or(f.net - net[i]); });
-    k.kept([k.make("later", WORDS.later, { cells: later, orders: none }), k.ofOrders("new", WORDS["new"], function (p) { return figures[parts.indexOf(p)].fresh; })]).forEach(k.add);
+    k.kept([k.make("later", WORDS.later, { cells: later, orders: none }), k.ofOrders("wait", WORDS.wait, function (p) { return figures[parts.indexOf(p)].wait; }), k.ofOrders("new", WORDS["new"], function (p) { return figures[parts.indexOf(p)].fresh; })]).forEach(k.add);
     k.add(k.group("hub_fees", k.kept([k.make("hub_fees|report", WORDS.report_fees, { cells: each(function (f) { return f.charges; }), orders: none })].concat(
-      k.perReason("hub_fees", each(function (f) { return f.gaps; }), function (s) { return s === "later" ? WORDS.later : s === "goods" ? NO_GOODS : s === "none" ? NO_REASON : reasonWords(s); }),
+      k.perReason("hub_fees", each(function (f) { return f.gaps; }), function (s) { return s === "later" ? WORDS.later : s === "goods" ? NO_GOODS : s === "none" ? NO_REASON : reasonWords(s, true); }),
       k.make("hub_fees|gst", WORDS.fee_gst, { cells: each(function (f) { return f.gst; }), orders: none }),
       k.ofOrders("hub_fees|new", WORDS.new_fees, function (p) { return figures[parts.indexOf(p)].freshFees; })))));
     k.add(k.make("cost", WORDS.cost, { cells: each(function (f) { return minus(f.cost); }), orders: none }));
@@ -267,11 +288,11 @@
   function card(p, o, ui) {
     var line_ = function (name, c, how, key) { return "<tr" + (key ? ' class="key"' : "") + '><th scope="row">' + ui.esc(name) + "</th>" + figure(money(c)) + '<td class="how">' + ui.esc(how || "") + "</td></tr>"; };
     var own = p.columns.map(function (c, i) { return { c: c, cents: o.amounts[i] }; }).filter(function (x) { return x.cents; });
-    return (own.length ? inner("payOrder", "Columns of the order", ui) + "<tbody>" + own.map(function (x) { return line_(x.c.name, x.cents, KINDS[x.c.step]); }).join("") + "</tbody></table></div>" : "<p>SiteGiant's report has no amount for this order" + (o.status === "Cancelled" ? "." : " yet.") + "</p>") +
-      (o.second ? "<p>The report has this order twice. This second row is not counted again.</p>" :
+    return (own.length ? inner("payOrder", "Columns of the order", ui) + "<tbody>" + own.map(function (x) { return line_(x.c.name, x.cents, counts(x.c)); }).join("") + "</tbody></table></div>" : o.waits ? "" : "<p>SiteGiant's report has no amount for this order.</p>") +
+      (o.waits ? "<p>" + ui.esc(WORDS.wait[1]) + "</p>" : o.second ? "<p>The report has this order twice. This second row is not counted again.</p>" :
         inner("paySteps", "From its payout to our net sale", ui) + "<tbody>" + line_(WORDS.payout[0], o.payout) + CHARGES.filter(function (k) { return o[k]; }).map(function (k) { return line_(WORDS[k][0], o[k]); }).join("") + line_(WORDS.sale[0], o.sale, "", true) +
           (o.difference ? line_(reasonWords(o.why)[0], o.difference) : "") + line_("Net sale with GST", o.net_sale, "", true) + "</tbody></table></div>") +
-      (o.note ? '<p class="muted small" data-raw>' + ui.esc(capital(o.note)) + "</p>" : "");
+      (o.note ? '<p class="muted small" data-raw>' + ui.esc(capital(o.note) + (/\d\.\d\d/.test(o.note) ? " (" + NOTE_GST + ")" : "")) + "</p>" : "");
   }
   // The orders behind a line, the largest first. at = the line's key.
   function orderList(p, rows, at, head, sel, ui) {
@@ -279,7 +300,7 @@
     return '<div><div class="under-head"><h4>' + ui.esc(p.platform + ": " + many(rows.length, "order")) + "</h4>" + (rows.length > LATEST ? ui.allBtn(id, rows.length, "orders") : "") + "</div>" + inner("payOrders", p.platform + " orders", ui) +
       '<thead><tr><th data-nosort>Order</th><th class="n" data-nosort>' + ui.esc(head) + "</th></tr></thead><tbody>" + sorted.slice(0, all ? sorted.length : LATEST).map(function (x) {
         var o = x.order, key = "o|" + at + "|" + p.platform + "|" + o.number + (o.second ? "|2" : ""), on = !o.plain && !!sel.open[key];
-        var cells = "<td data-raw>" + (o.plain ? "" : mark(on)) + ui.esc(o.number) + '<div class="muted small">' + ui.esc(dayText(o.day) + " \u00b7 " + o.status + (o.second ? " \u00b7 second row" : "")) + "</div></td>" + figure(money(x.cents));
+        var cells = "<td data-raw>" + (o.plain ? "" : mark(on)) + ui.esc(o.number) + '<div class="muted small">' + ui.esc(dayText(o.day) + " \u00b7 " + o.status + (o.second ? " \u00b7 second row" : o.waits ? " \u00b7 no payout yet" : "")) + "</div></td>" + figure(money(x.cents));
         return o.plain ? "<tr>" + cells + "</tr>" : row(key, on, "", cells, ui) + (on ? wide(2, card(p, o, ui)) : "");
       }).join("") + "</tbody></table></div></div>";
   }
@@ -310,18 +331,18 @@
     var out = p.columns.map(function (c, i) { return Object.assign({ at: i }, c); });
     return p.platform === "Lazada" ? out.sort(function (a, b) { return a.name < b.name ? -1 : a.name > b.name ? 1 : 0; }) : out;
   }
-  function allLines(p) { return p.columns.some(function (c) { return c.step === "payout"; }) ? null : sum(p.columns, function (c) { return c.total; }); }
+  function allLines(p) { return p.platform !== "Lazada" ? null : sum(p.columns, function (c) { return c.total; }); }
   var ALL_LINES = "Payout, all lines together";
   function columnsHtml(v, sel, ui) {
-    var q = String(sel.query || "").trim().toLowerCase();
+    var q = String(sel.query || "").replace(/^[\s#]+/, "").trim().toLowerCase();      // SiteGiant writes a # before Lazada's order numbers
     var tables = v.parts.map(function (p) {
       var all = allLines(p), every = p.orders.concat(p.twice);
       return "<div>" + ui.tbar(p.platform + ", " + v.label) + '<div class="scroll"><table id="pay' + ui.esc(p.platform) + '" class="pay" data-tkey="payColumns" data-box="payGuide"><thead><tr><th data-nosort>Column in the report</th><th class="n" data-nosort>Total</th></tr></thead><tbody>' + columnsOf(p).map(function (c) {
         var key = "column|" + p.platform + "|" + c.name, on = !!sel.open[key];
-        return row(key, on, "", "<td>" + mark(on) + ui.esc(c.name) + '<span class="under">' + ui.esc(KINDS[c.step]) + "</span></td>" + figure(money(c.total)), ui) +
+        return row(key, on, "", "<td>" + mark(on) + ui.esc(c.name) + '<span class="under">' + ui.esc(counts(c)) + "</span></td>" + figure(money(c.total)), ui) +
           (on ? wide(2, orderList(p, every.filter(function (o) { return o.amounts[c.at]; }).map(function (o) { return { order: o, cents: o.amounts[c.at] }; }), key, "S$", sel, ui)) : "");
       }).join("") + (all === null ? "" : '<tr class="sum"><td><span class="tw"></span> ' + ALL_LINES + "</td>" + figure(money(all)) + "</tr>") + "</tbody></table></div>" +
-        '<p class="note">' + ui.esc((p.platform === "Shopee" ? "Shopee shows its fees without a minus." : "A to Z, because the report puts them in another order every month.") + (p.zero.length ? " No amount this month: " + p.zero.join(", ") + "." : "")) + "</p></div>";
+        '<p class="note">' + ui.esc((p.platform === "Shopee" ? NO_MINUS : "A to Z, because the report puts them in another order every month.") + (p.zero.length ? " No amount this month: " + p.zero.join(", ") + "." : "")) + "</p></div>";
     }).join("");
     var found = v.parts.map(function (p) { return { part: p, rows: q ? p.orders.concat(p.twice).filter(function (o) { return o.number.toLowerCase().indexOf(q) >= 0; }).map(function (o) { return { order: o, cents: o.payout }; }) : [] }; }).filter(function (x) { return x.rows.length; });
     return '<div class="pay-two">' + tables + "</div>" + "<h3>One order</h3>" + ui.search(sel.query || "") +
@@ -335,18 +356,23 @@
     return months.length ? "Months without these lines yet: " + months.join(", ") + "." : "";
   }
   function noCost(v) { return v.noCost > 0 ? "No cost in AutoCount for S$" + money(v.noCost) + " of these sales, so the margin reads too high." : ""; }
+  function monthSays(v) {
+    return v.parts.map(function (p) {
+      return p.platform + " is " + p.status + (p.changed ? ", and S$" + money(p.changed) + " of net sales changed after that. It is in these figures." : p.open ? ": " + many(p.open, "order") + " can still change." : ".");
+    }).join(" ");
+  }
   function gone(v) { return "SiteGiant's lines of " + v.label + " are not here yet, for " + both(v.missing) + "."; }
   function notIn(v) { return ["The margin is before ads.", "SiteGiant does not have these costs, so they are in no line here: " + v.notIncluded.join(", ") + "."]; }
   function html(v, sel, ui) {
     var none = !v.parts.length, says = notIn(v);
     if (none && !v.missing.length) return '<p class="empty">No marketplace net sales for ' + ui.esc(v.label) + " in this file. Pick another month.</p>";
-    return (v.missing.length ? '<p class="facts"><strong>' + ui.esc(gone(v)) + "</strong></p>" : "") + (none ? "" : (sel.tab === "columns" ? columnsHtml : wayHtml)(v, sel, ui) + '<p class="facts"><strong>' + says[0] + "</strong> " + ui.esc(says[1]) + "</p>") + (elsewhere(v) ? '<p class="note">' + ui.esc(elsewhere(v)) + "</p>" : "") + (none ? "" : ui.guide());
+    return (v.missing.length ? '<p class="facts"><strong>' + ui.esc(gone(v)) + "</strong></p>" : "") + (none ? "" : '<p class="facts">' + ui.esc(monthSays(v)) + "</p>" + (sel.tab === "columns" ? columnsHtml : wayHtml)(v, sel, ui) + '<p class="facts"><strong>' + says[0] + "</strong> " + ui.esc(says[1]) + "</p>") + (elsewhere(v) ? '<p class="note">' + ui.esc(elsewhere(v)) + "</p>" : "") + (none ? "" : ui.guide());
   }
 
   // ---- The Excel file: every step open, every column, and every order with all its columns.
   function file(v) {
     var ps = v.parts, cell = function (l, c) { return c === null ? "" : l.unit === "pct" ? (c * 100).toFixed(1) + "%" : money(c); };
-    var notes = [notIn(v).join(" ")].concat(v.noCost ? [noCost(v)] : [], v.missing.length ? [gone(v)] : [], elsewhere(v) ? [elsewhere(v)] : [], ps.map(function (p) { return p.platform + ": SiteGiant's report as read on " + dayText(p.readOn) + "."; }));
+    var notes = [monthSays(v), notIn(v).join(" ")].concat(v.noCost ? [noCost(v)] : [], v.missing.length ? [gone(v)] : [], elsewhere(v) ? [elsewhere(v)] : [], ps.map(function (p) { return p.platform + ": SiteGiant's report as read on " + dayText(p.readOn) + "."; }));
     var way = { name: "Payout to margin", title: "From payout to margin, " + v.label, sub: ["S$. With GST down to Net sales with GST, without GST from Net sales on."], notes: notes,
       columns: [{ label: "Step" }].concat(ps.map(function (p) { return { label: p.platform, num: true }; }), ps.map(function (p) { return { label: p.platform + " orders", num: true }; }), [{ label: "What it is" }]),
       rows: flat(v.lines.map(function (l) { return [l].concat(l.lines || []); })).map(function (l) {
@@ -354,13 +380,13 @@
       }) };
     return ps.length ? [way].concat(ps.map(function (p) {
       var all = allLines(p);
-      return { name: p.platform + " columns", title: p.platform + ", " + v.label, sub: ["S$ with GST, as in SiteGiant's payment report."], notes: [], columns: [{ label: "Column in the report" }, { label: "Total", num: true }, { label: "Counts as" }],
-        rows: columnsOf(p).map(function (c) { return [c.name, money(c.total), KINDS[c.step]]; }).concat(all === null ? [] : [[ALL_LINES, money(all), KINDS.payout]], p.zero.map(function (c) { return [c, money(0), "No amount this month"]; })) };
+      return { name: p.platform + " columns", title: p.platform + ", " + v.label, sub: ["S$ with GST, as in SiteGiant's payment report."], notes: p.platform === "Shopee" ? [NO_MINUS] : [], columns: [{ label: "Column in the report" }, { label: "Total", num: true }, { label: "Counts as" }],
+        rows: columnsOf(p).map(function (c) { return [c.name, money(c.total), counts(c)]; }).concat(all === null ? [] : [[ALL_LINES, money(all), KINDS.payout]], p.zero.map(function (c) { return [c, money(0), "No amount this month"]; })) };
     }), ps.map(function (p) {
       var steps = ORDER.slice(3, 12), names = { payout: "Payout", sale: "Sale in SiteGiant's report", difference: "What we count in another way", net_sale: "Net sale with GST" };
       return { name: p.platform + " orders", title: p.platform + " orders, " + v.label, sub: ["S$ with GST. The report's own columns first, then the steps to our net sale."], notes: [],
-        columns: [{ label: "Order" }, { label: "Day" }, { label: "Status" }].concat(p.columns.map(function (c) { return { label: c.name, num: true }; }), steps.map(function (k) { return { label: "Step: " + (names[k] || WORDS[k][0]), num: true }; }), [{ label: "Why" }, { label: "Note" }]),
-        rows: p.orders.concat(p.twice).map(function (o) { return [o.number, o.day, o.status].concat(o.amounts.map(money), steps.map(function (k) { return o.second ? "" : money(o[k]); }), [o.second ? WORDS.twice[0] : o.why, o.note]); }) };
+        columns: [{ label: "Order" }, { label: "Day" }, { label: "Status" }].concat(p.columns.map(function (c) { return { label: c.name, num: true }; }), steps.map(function (k) { return { label: "Step: " + (names[k] || WORDS[k][0]), num: true }; }), [{ label: "Why" }, { label: "Note (" + NOTE_GST + ")" }]),
+        rows: p.orders.concat(p.twice).map(function (o) { return [o.number, o.day, o.status].concat(o.amounts.map(money), steps.map(function (k) { return o.second ? "" : money(o[k]); }), [o.second ? WORDS.twice[0] : o.waits ? NO_PAYOUT : o.why, o.note]); }) };
     })) : [];
   }
 
@@ -370,9 +396,9 @@
     return { month: v.label, what: "SiteGiant's payment reports, with GST down to Net sales with GST, then without GST to the margin of the other pages.", margin_is_before: "ads", not_in_it: v.notIncluded, months_missing: v.gone.map(function (m) { return monthLabel(m.month) + " " + m.platform; }),
       margin_note: !v.parts.length || v.margin.on ? noCost(v) : "The margin is not here: " + MARGIN_OFF[v.margin.why] + ".",
       platforms: v.parts.map(function (p, i) {
-        return { platform: p.platform, read_on: p.readOn, lines: v.lines.filter(function (l) { return l.cells[i] !== null; }).map(function (l) {
+        return { platform: p.platform, status: p.status, orders_still_open: p.open, read_on: p.readOn, lines: v.lines.filter(function (l) { return l.cells[i] !== null; }).map(function (l) {
           return Object.assign(clean(l, i), l.lines ? { of_which: l.lines.filter(function (x) { return x.cells[i] !== null; }).map(function (x) { return clean(x, i); }) } : {});
-        }), columns: p.columns.map(function (c) { return { column: c.name, total_sgd: c.total / 100, counts_as: KINDS[c.step] }; }), columns_without_amounts: p.zero };
+        }), columns: p.columns.map(function (c) { return { column: c.name, total_sgd: c.total / 100, counts_as: counts(c) }; }), columns_without_amounts: p.zero };
       }) };
   }
 

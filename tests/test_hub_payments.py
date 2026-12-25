@@ -29,9 +29,11 @@ let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => {
   const job = JSON.parse(s), net = HN.parse(job.net), read = HP.read(job.net, net);
   let f = null;
   if (job.days) {
-    const cut = FD.cut(job.feed, job.days);
+    const cut = job.uncut ? { days: job.days, feed: job.feed } : FD.cut(job.feed, job.days);
     f = HF.of({ days: cut.days, raw: cut.feed, model: HM.parseItemDays(cut.days), feed: null, read: HN.items(job.net, net), index: null });
-    if (job.other) f.raw.months.forEach((m) => { m.platforms.Shopee.cost += job.other; });
+    if (job.other) f.raw.months.forEach((m) => { m.platforms.Shopee[job.off || 'cost'] += job.other; });
+    if (job.short) f.sg.orders.filter((o) => o.source === 'SiteGiant' && o.platform === 'Shopee' && o.day.slice(0, 7) === '2026-10' && o.lines.length)[0].lines[0].net -= job.short;
+    if (job.short) f.raw.months.forEach((m) => { if (m.month === '2026-10') ['sales', 'profit_after_fees'].forEach((k) => { m.platforms.Shopee[k] -= job.short / 100; }); });
   }
   const all = new Set(job.all || []);
   const ui = { esc, isAll: (k) => all.has(k) || all.has('*'), allBtn: (k, n, what) => '<button data-showall="' + esc(k) + '">Show all ' + n + ' ' + what + '</button>', tbar: (t, r) => '<div class="tbar"><h3>' + esc(t) + '</h3>' + (r || '') + '</div>',
@@ -44,6 +46,7 @@ let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => {
     if (c.fn === 'view') return view(c);
     if (c.fn === 'html') return HP.html(view(c), Object.assign({ tab: 'way', open: {}, query: '' }, c.sel), ui);
     if (c.fn === 'snapshot') return HP.snapshot(view(c));
+    if (c.fn === 'orders') return HN.orderRows(net, { month: c.month, platform: c.platform || 'all', query: c.query });
     if (c.fn === 'file') return HP.file(view(c)).map((x) => HT.sheet(x));
     if (c.fn === 'xlsx') return HX.build({ sheets: HP.file(view(c)).map((x) => HT.sheet(x)) }).length;
     if (c.fn === 'means') return c.pairs.map((x) => C.meaning(x[0], x[1]));
@@ -54,8 +57,8 @@ let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => {
 """
 
 
-def run(net, *calls, fx=None, all_=(), other=0):
-    job = {"net": net, "calls": calls, "all": list(all_), "other": other}
+def run(net, *calls, fx=None, all_=(), other=0, off="", short=0, cut=True):
+    job = {"net": net, "calls": calls, "all": list(all_), "other": other, "off": off, "short": short, "uncut": not cut}
     if fx:
         job.update(days=fx.days, feed=fx.feed)
     p = subprocess.run(["node", "-e", DRIVER, str(ROOT / "dashboards").replace("\\", "/")], input=json.dumps(job), capture_output=True, text=True, encoding="utf-8", timeout=120)
@@ -84,12 +87,14 @@ CHARGES = ("fees", "affiliate", "shipping", "other", "unpaid_shipping")
 
 class Reports(Files):
     """September and October on both platforms. By hand: a refund that is only on the return list, an order that came back whole, a
-    lost parcel, a cancelled order that only the payment report has, with shipping of the buyer, and an order that is there twice."""
+    lost parcel, a cancelled order that only the payment report has, with shipping of the buyer, an order that came back before its payout,
+    and an order that is there twice."""
     # number: (sale, fee) more in SiteGiant's report than we count, and why
     MORE = {"SHOPEE-2026-10-03": (5450, 545, LATER), "SHOPEE-2026-10-07": (1090, 109, LATER), "LAZADA-2026-10-05": (545, 0, WHOLE)}
-    ONLY_REPORT, TWICE = "ONLY-REPORT", "LAZADA-2026-09-02"
+    ONLY_REPORT, TWICE, ALL_BACK = "ONLY-REPORT", "LAZADA-2026-09-02", "ALL-BACK"
 
     def __init__(self):
+        self.waiting = []  # (number, day, status, the buyer's shipping): Shopee orders that the report has without a payout
         super().__init__()
         self.net["payment_reports"] = self.reports()
 
@@ -123,6 +128,10 @@ class Reports(Files):
                 orders.append(self.order(platform, self.lost[1], self.lost[2], "Lost", [0] * 8 + [self.lost[3]]))
             if (platform, ym) == (SHOP, "2026-10"):
                 orders.append(self.order(platform, self.ONLY_REPORT, "2026-10-20", "Cancelled", [199] + [0] * 7, unpaid=199))
+            if (platform, ym) == (LAZ, "2026-10"):
+                orders.append(self.order(platform, self.ALL_BACK, "2026-10-21", "Returned", [1090, 0, 0, 0, 0, 0, -1090, 0, 0]))
+            if platform == SHOP:
+                orders += [self.order(SHOP, *w[:3], [w[3], 0, 0, 0, 1308, 0, 0, 0], unpaid=w[3]) for w in self.waiting if w[1][:7] == ym]
             months.append(self.block(ym, platform, columns, orders, twice, m["figure"][0] + m["figure"][2]))
         return {"version": 1, "gst_percent": 9, "not_included": ["Shopee and Lazada ads", "campaign and marketing packages", "Lazada's programme fee", "vouchers that are repaid to the platform"], "months_missing": [],
                 "order_columns": ["number", "day", "status", *STEPS, "why", "note", "amounts"], "months": months}
@@ -153,11 +162,33 @@ class Reports(Files):
         return {"month": ym, "platform": platform, "read_on": "2026-11-09", "columns": [columns[i] for i in used], "without_amounts": [c[0] for i, c in enumerate(columns) if i not in used] + ["Import Duty (SGD)"],
                 "totals": [sums[i] for i in used], "steps": steps, "orders": orders, "twice": twice}
 
+    def wait(self, number, day, status="Shipped", shipping=0, invoiced=None):
+        """An order in SiteGiant's report without a payout. AutoCount has its invoice: 11.00 net, 2.50 fees, cost 4.00."""
+        self.waiting.append((number, day, status, shipping))
+        self.invoice(SHOP, number, "IV-" + number, invoiced or day, [["SOCK-S", "Made-up Socks", 1, 12.0, 4.0, -1.0, -2.5, 0]])
+        self.net["payment_reports"] = self.reports()
+
     def month(self, ym, platform, net=None):
         return next(m for m in (net or self.net)["payment_reports"]["months"] if (m["month"], m["platform"]) == (ym, platform))
 
-    def ask(self, *calls, net=None, all_=(), other=0):
-        return run(self.net if net is None else net, *calls, fx=self, all_=all_, other=other)
+    @staticmethod
+    def shipping_back(m):
+        """3.00 for the way back on the first order with a sale: a charge of shipping that Shopee shows without a minus."""
+        m["columns"].append(["Reverse Shipping Fee (SGD)", "shipping", -1])
+        m["totals"].append(300)
+        for i, o in enumerate(m["orders"] + m["twice"]):
+            o[-1].append(300 if o[0] == "SHOPEE-2026-10-03" else 0)
+        order = next(o for o in m["orders"] if o[0] == "SHOPEE-2026-10-03")
+        pay = [c[1] for c in m["columns"]].index("payout")
+        had = order[6]
+        order[3], order[6], order[-1][pay], m["totals"][pay] = order[3] - 300, had + 300, order[-1][pay] - 300, m["totals"][pay] - 300
+        for s in m["steps"]:
+            s["cents"] += {"payout": -300, "shipping": 300}.get(s["step"], 0)
+            if s["step"] == "shipping" and not had:
+                s["orders"] += 1
+
+    def ask(self, *calls, net=None, **how):
+        return run(self.net if net is None else net, *calls, fx=self, **how)
 
 
 OCT = {"month": "2026-10"}
@@ -184,6 +215,12 @@ def rows_of(h, table="netWay"):
     body = re.search(r'<table[^>]*id="%s".*?<tbody>(.*?)</tbody></table>' % table, closed(h), re.S).group(1)
     rows = [r for r in re.findall(r"<tr.*?</tr>", body, re.S) if 'class="book"' not in r]
     return [(plain(re.sub(r'<span class="under">.*?</span>', "", re.search(r"<td.*?</td>", r, re.S).group(0))), [plain(c) for c in re.findall(r'<td class="n[^"]*">(.*?)</td>', r, re.S)]) for r in rows]
+
+
+def opened(page, key):
+    """The words of what stands under a pressed line or order."""
+    at = page.index('data-pay="%s"' % html.escape(key))
+    return plain(page[page.index('<tr class="opened"', at):].split('<tr class="ord', 2)[0])
 
 
 class TheToolsOwnFile(made_up.SalesCase):
@@ -278,6 +315,46 @@ class FromPayoutToMargin(unittest.TestCase):
         self.assertEqual((by["Paid for orders without goods"]["cells"], by["Paid for orders without goods"]["orders"]), ([None, -4360], [0, 1]))
         self.assertNotIn("No reason found", by)
 
+    def test_a_fee_that_is_lower_says_why_the_fee_is_lower(self):
+        """Under the fees a reason is about the fees. What happened to the sale is told above."""
+        fx = Reports()
+        fx.MORE = dict(fx.MORE, **{"SHOPEE-2026-10-09": (2180, 218, "refund that SiteGiant has as an adjustment: made up"), "SHOPEE-2026-10-11": (3270, 327, "no amounts in SiteGiant's report after the return time: made up"),
+                                   "SHOPEE-2026-10-13": (3270, 327, "taken back by Shopee, not shown in SiteGiant")})
+        fx.net["payment_reports"] = fx.reports()
+        lines = lines_of(fx.ask(dict(OCT, fn="view"))[0])
+        fees, sale = ({s["title"]: s["means"] for s in lines[k]["lines"]} for k in ("hub_fees", "counted"))
+        part = "The percentage fees on the refunded part come off too."
+        self.assertEqual({k: fees[k] for k in fees if k in sale}, {"Refunds after the payout": part, "Taken back by Shopee only": part, "Refunds booked as an adjustment": "The refund is not a fee, so its adjustment comes out here. " + part,
+                                                                  "Orders without amounts in SiteGiant": "SiteGiant never got their fees, so AutoCount's are used."})
+        self.assertIn(part, plain(fx.ask(dict(OCT, fn="html", sel={"open": {"hub_fees": True}}))[0]))
+
+    def test_every_tab_says_whether_the_month_can_still_change(self):
+        fx = Reports()
+        fx.confirm("2026-10", LAZ)
+        n = next(m for m in fx.net["months"] if (m["month"], m["platform"]) == ("2026-10", SHOP))["open"]
+        self.assertGreater(n, 1)
+        says = "Shopee is Provisional: %d orders can still change. Lazada is Confirmed." % n
+        way, columns, one, files, snap = fx.ask(dict(OCT, fn="html"), dict(OCT, fn="html", sel={"tab": "columns"}), dict(OCT, fn="html", platform=LAZ), dict(OCT, fn="file"), dict(OCT, fn="snapshot"))
+        for page in (way, columns):
+            self.assertIn(says, plain(page))
+        self.assertIn("Lazada is Confirmed.", plain(one))
+        self.assertNotIn("Provisional", plain(one[:one.index('id="payGuide"')]))
+        self.assertIn(says, files[0]["notes"])
+        self.assertEqual([(p["status"], p["orders_still_open"]) for p in snap["platforms"]], [("Provisional", n), ("Confirmed", 0)])
+
+    def test_a_month_that_changed_after_it_was_confirmed(self):
+        """Its net sales are the figure as it was Confirmed and the change together, as on Home."""
+        fx = Reports()
+        fx.confirm("2026-10", LAZ)
+        m = next(m for m in fx.net["months"] if (m["month"], m["platform"]) == ("2026-10", LAZ))
+        whole = m["figure"][0]
+        m["figure"] = [whole + 1234, "Confirmed", -1234]
+        m["days"][0][1:] = [m["days"][0][1] + 1234, "Confirmed", -1234]
+        read, v, page = fx.ask({"fn": "read"}, dict(OCT, fn="view"), dict(OCT, fn="html"))
+        self.assertEqual((read["why"], read["detail"]), ("", ""))
+        self.assertEqual((lines_of(v)["net_sales"]["cells"][1], v["margin"]["on"]), (whole, True))
+        self.assertIn("Lazada is Confirmed, and S$-12.34 of net sales changed after that. It is in these figures.", plain(page))
+
     def test_the_first_look_is_short_and_says_what_is_not_in_it(self):
         page = self.fx.ask(dict(OCT, fn="html"))[0]
         self.assertEqual([r[0].lstrip("▸ ") for r in rows_of(page)], ["Payout in SiteGiant's report", "Fees and shipping, taken off before the payout", "Sale in SiteGiant's report", "What we count in another way", "Net sales with GST",
@@ -317,6 +394,25 @@ class FromPayoutToMargin(unittest.TestCase):
         self.assertEqual((line["cells"], line["orders"]), ([None, -payout], [0, 1]))
         self.assertIn(self.fx.TWICE, page)
 
+    def test_the_second_row_of_an_order_is_there_and_not_counted(self):
+        key = "o|find|Lazada|%s|2" % self.fx.TWICE
+        v, page, files = self.fx.ask({"fn": "view", "month": "2026-09"}, {"fn": "html", "month": "2026-09", "sel": {"tab": "columns", "query": self.fx.TWICE, "open": {key: True}}}, {"fn": "file", "month": "2026-09"})
+        m = self.fx.month("2026-09", LAZ)
+        self.assertEqual((lines_of(v)["payout"]["orders"][1], sum(b["cents"] for b in lines_of(v)["payout"]["behind"][1])), (len(m["orders"]) + 1, sum(m["totals"])), "SiteGiant's payout has both rows")
+        self.assertIn("Lazada: 2 orders", plain(page))
+        self.assertIn("The report has this order twice. This second row is not counted again.", opened(page, key))
+        sheet = next(f for f in files if f["name"] == "Lazada orders")
+        labels, rows = [c["label"] for c in sheet["columns"]], [r for r in sheet["rows"] if r[0]["v"] == self.fx.TWICE]
+        self.assertEqual([bool(r[labels.index("Step: Net sale with GST")] and r[labels.index("Step: Net sale with GST")]["v"]) for r in rows], [True, False])
+
+    def test_the_day_is_the_oldest_export_and_the_file_has_each(self):
+        net = copy.deepcopy(self.fx.net)
+        self.fx.month("2026-10", LAZ, net)["read_on"] = "2026-11-02"
+        v, files = self.fx.ask(dict(OCT, fn="view"), dict(OCT, fn="file"), net=net)
+        self.assertEqual(v["readOn"], "2 Nov 2026")
+        for says in ("Shopee: SiteGiant's report as read on 9 Nov 2026.", "Lazada: SiteGiant's report as read on 2 Nov 2026."):
+            self.assertIn(says, files[0]["notes"])
+
     def test_one_platform_when_one_is_picked(self):
         page = self.fx.ask(dict(OCT, fn="html", platform=LAZ))[0]
         self.assertEqual({len(r[1]) for r in rows_of(page)}, {1})
@@ -325,14 +421,74 @@ class FromPayoutToMargin(unittest.TestCase):
     def test_without_the_figures_per_item_there_is_no_margin_and_one_line(self):
         net = copy.deepcopy(self.fx.net)
         del net["sitegiant"]
-        v, page = self.fx.ask(dict(OCT, fn="view"), dict(OCT, fn="html"), net=net)
+        v, page, snap = self.fx.ask(dict(OCT, fn="view"), dict(OCT, fn="html"), dict(OCT, fn="snapshot"), net=net)
         self.assertEqual(v["lines"][-1]["key"], "net_sales")
+        self.assertEqual(snap["margin_note"], "The margin is not here: SiteGiant's figures per item are not in use.")
         self.assertIn("The margin is not here: SiteGiant's figures per item are not in use.", plain(page))
 
     def test_a_margin_that_is_not_homes_is_not_shown(self):
         v, page = self.fx.ask(dict(OCT, fn="view"), dict(OCT, fn="html"), other=0.01)
         self.assertEqual(v["lines"][-1]["key"], "net_sales")
         self.assertIn("The margin is not here: it does not agree with Home to the cent.", plain(page))
+
+    def test_sales_fees_and_profit_are_held_against_home_too(self):
+        on = self.fx.ask(dict(OCT, fn="view"))[0]
+        self.assertTrue(on["margin"]["on"])
+        for figure in ("sales", "fees", "cost", "profit_after_fees"):
+            v = self.fx.ask(dict(OCT, fn="view"), other=.01, off=figure)[0]
+            self.assertEqual((v["margin"]["on"], v["margin"]["why"], v["lines"][-1]["key"]), (False, "differs", "net_sales"), figure)
+
+    def test_the_gst_on_the_fees_is_really_the_gst(self):
+        """It is what is left over, so a fee that is wrong in both files would hide in it."""
+        net = copy.deepcopy(self.fx.net)
+        net["payment_reports"]["gst_percent"] = 7
+        v = self.fx.ask(dict(OCT, fn="view"), net=net)[0]
+        self.assertEqual((v["margin"]["on"], v["margin"]["why"]), (False, "differs"))
+
+    def test_a_difference_without_an_order_of_an_unfinished_day_is_no_day_that_is_not_over(self):
+        v = self.fx.ask(dict(OCT, fn="view"), short=3)[0]
+        self.assertEqual((v["margin"]["on"], v["margin"]["why"]), (False, "differs"))
+
+    def test_autocounts_orders_count_up_to_the_last_finished_day_and_name_a_missing_cost(self):
+        fx = Reports()
+        fx.invoice(SHOP, "NEW-ONE", "IV-A", "2026-10-25", [["SOCK-S", "Made-up Socks", 1, 12.0, 0, -1.0, -2.5, 0]])
+        fx.invoice(SHOP, "NEW-ONE", "IV-B", "2026-11-10", [["SOCK-S", "Made-up Socks", 1, 12.0, 4.0, -1.0, -2.5, 0]])
+        before = fx.ask(dict(OCT, fn="view"))[0]
+        self.assertEqual((lines_of(before)["new"]["cells"], before["margin"]["on"]), ([2200, None], True))
+        nothing = self.fx.ask(dict(OCT, fn="view"))[0]["noCost"]
+        self.assertEqual(before["noCost"] - nothing, 1100)
+        fx.feed["months"][-1]["orders"][-1]["documents"][0]["date"] = "2026-11-12"
+        after = fx.ask(dict(OCT, fn="view"), cut=False)[0]
+        self.assertEqual((lines_of(after)["new"]["cells"], after["margin"]["on"]), ([1100, None], True))
+
+    def test_red_is_for_a_loss_a_plus_for_what_is_added_and_the_largest_order_is_first(self):
+        fx = Reports()
+        page = fx.ask(dict(OCT, fn="html", sel={"open": {"charges": True}}), all_=["*"])[0]
+        self.assertNotRegex(page, r'class="n neg"')
+        shown = {k.lstrip("▸▾ "): c for k, c in rows_of(page)}
+        self.assertTrue(all(c.startswith("+") for c in shown["Fees and shipping, taken off before the payout"]))
+        self.assertTrue(all(c.startswith("-") for c in shown["Cost of the goods"]))
+        for total in ("Payout in SiteGiant's report", "Sale in SiteGiant's report", "Net sales"):
+            self.assertTrue(all(c[0].isdigit() for c in shown[total]), total)
+        page = fx.ask(dict(OCT, fn="html", sel={"open": {"payout": True}}), all_=["*"])[0]
+        box = page[page.index('<tr class="opened"'):page.index('id="payGuide"')]
+        for part in re.split(r"<h4>", box)[1:]:
+            money_ = [abs(number(x)) for x in re.findall(r'<td class="n">(-?[\d,]+\.\d\d)</td></tr>', part.split("</tbody>")[0])]
+            self.assertGreater(len(money_), 20)
+            self.assertEqual(money_, sorted(money_, reverse=True))
+        for o in fx.orders:
+            for line in o[3]:
+                line[-1] = line[-1] and line[-1] * 9
+        fx.net = fx.file(fx.orders)
+        fx.net["payment_reports"] = fx.reports()
+        self.assertEqual(len(re.findall(r'class="n neg"', fx.ask(dict(OCT, fn="html"))[0])), 4, "profit and margin of both platforms, nothing else")
+
+    def test_a_month_that_the_figures_per_item_do_not_have(self):
+        fx = Reports()
+        fx.drop("2026-10", LAZ)
+        v, page = fx.ask(dict(OCT, fn="view"), dict(OCT, fn="html"))
+        self.assertEqual(v["margin"], {"on": False, "why": "month"})
+        self.assertIn("The margin is not here: SiteGiant's figures per item do not have this month.", plain(page))
 
     def test_orders_of_a_day_the_sales_files_do_not_have_yet(self):
         """The Hub's other pages end on the last finished day; SiteGiant's month can be ahead of it."""
@@ -347,6 +503,78 @@ class FromPayoutToMargin(unittest.TestCase):
         self.assertEqual((lines["net_sales"]["cells"], lines["later"]["cells"]), ([3000], [-2000]))
         self.assertEqual((lines["profit"]["cells"][0], v["margin"]["on"]), (cents(market[SHOP]["profit_after_fees"]), True))
         self.assertEqual(sum(s["cells"][0] or 0 for s in lines["hub_fees"]["lines"]), lines["hub_fees"]["cells"][0])
+
+
+class OrdersWithoutAPayout(unittest.TestCase):
+    """SiteGiant's report has an order before its payout. That is not the same as an order that only AutoCount has."""
+    SAYS = "SiteGiant has the order, but not its payout and fees. Until then AutoCount's sale and fees count."
+
+    def setUp(self):
+        self.fx = Reports()
+
+    def test_an_order_in_the_report_is_not_called_only_in_autocount(self):
+        self.fx.wait("WAITS-ONE", "2026-10-25", shipping=199)
+        self.fx.invoice(SHOP, "NOT-IN-REPORT", "IV-NOT", "2026-10-26", [["SOCK-S", "Made-up Socks", 1, 24.0, 8.0, -2.0, -5.0, 0]])
+        v, page, card, files = self.fx.ask(dict(OCT, fn="view"), dict(OCT, fn="html", sel={"open": {"wait": True, "new": True}}), dict(OCT, fn="html", sel={"open": {"wait": True, "o|wait|Shopee|WAITS-ONE": True}}), dict(OCT, fn="file"))
+        lines = lines_of(v)
+        self.assertEqual([(lines[k]["title"], lines[k]["cells"], lines[k]["orders"]) for k in ("wait", "new")],
+                         [("Orders that SiteGiant has no payout for yet", [1100, None], [1, 0]), ("New orders that only AutoCount has yet", [2200, None], [1, 0])])
+        self.assertTrue(v["margin"]["on"])
+        words = plain(page)
+        self.assertIn(self.SAYS, words)
+        self.assertRegex(words, r"WAITS-ONE 25 Oct 2026 · Shipped · no payout yet 11\.00")
+        self.assertRegex(words, r"NOT-IN-REPORT 26 Oct 2026 · Only in AutoCount 22\.00")
+        self.assertIn(self.SAYS, opened(card, "o|wait|Shopee|WAITS-ONE"))
+        self.assertNotIn("Net sale with GST", opened(card, "o|wait|Shopee|WAITS-ONE"))
+        way = json.dumps(files[0])
+        self.assertIn("Orders that SiteGiant has no payout for yet", way)
+        self.assertIn(self.SAYS, way)
+
+    def test_their_fees_are_one_line_that_is_true_for_both(self):
+        self.fx.wait("WAITS-ONE", "2026-10-25")
+        self.fx.invoice(SHOP, "NOT-IN-REPORT", "IV-NOT", "2026-10-26", [["SOCK-S", "Made-up Socks", 1, 24.0, 8.0, -2.0, -5.0, 0]])
+        fees = {s["key"]: s for s in lines_of(self.fx.ask(dict(OCT, fn="view"))[0])["hub_fees"]["lines"]}["hub_fees|new"]
+        self.assertEqual((fees["title"], fees["means"], fees["cells"], fees["orders"]), ("Fees of orders without a payout", "From AutoCount, until SiteGiant has them.", [-750, None], [2, 0]))
+
+    def test_the_other_tab_says_why_there_is_no_amount(self):
+        self.fx.wait("WAITS-ONE", "2026-10-25", "Completed")
+        waits, cancelled, files = self.fx.ask(dict(OCT, fn="html", sel={"tab": "columns", "query": "WAITS", "open": {"o|find|Shopee|WAITS-ONE": True}}),
+                                              dict(OCT, fn="html", sel={"tab": "columns", "query": "ONLY-REPORT", "open": {"o|find|Shopee|ONLY-REPORT": True}}), dict(OCT, fn="file"))
+        self.assertIn("Completed · no payout yet", plain(waits))
+        words = opened(waits, "o|find|Shopee|WAITS-ONE")
+        self.assertIn("Shopee Voucher (SGD) 13.08 For information, in no sum", words)
+        self.assertIn(self.SAYS, words)
+        self.assertNotIn("Net sale with GST", words)
+        self.assertNotIn("no payout yet", plain(cancelled))
+        self.assertNotIn(self.SAYS, plain(cancelled))
+        back = plain(self.fx.ask(dict(OCT, fn="html", sel={"tab": "columns", "query": self.fx.ALL_BACK, "open": {"o|find|Lazada|" + self.fx.ALL_BACK: True}}))[0])
+        self.assertIn("Reversal Item Price -10.90 Refund, comes off the sale", back)
+        self.assertNotIn("no payout yet", back, "it came back, so it does not wait for one")
+        sheet = next(f for f in files if f["name"] == "Shopee orders")
+        why = [c["label"] for c in sheet["columns"]].index("Why")
+        self.assertEqual({r[0]["v"]: r[why] and r[why]["v"] for r in sheet["rows"]}["WAITS-ONE"], "SiteGiant has no payout for it yet")
+
+    def test_an_order_of_last_month_with_an_invoice_of_this_one_is_in_the_report_too(self):
+        self.fx.wait("OVER-THE-MONTH", "2026-09-30", invoiced="2026-10-01")
+        v, page = self.fx.ask(dict(OCT, fn="view"), dict(OCT, fn="html", sel={"open": {"wait": True}}))
+        self.assertNotIn("new", lines_of(v))
+        self.assertIn("OVER-THE-MONTH 1 Oct 2026 · Shipped, in SiteGiant's report of Sep 2026 11.00", plain(page))
+
+    def test_a_shopee_month_that_only_waits_has_no_payout_of_its_vouchers(self):
+        self.fx.orders = [o for o in self.fx.orders if (o[0], o[2][:7]) != (SHOP, "2026-10")] + [(SHOP, "GONE", "2026-10-02", [])]
+        self.fx.net = self.fx.file(self.fx.orders)
+        self.fx.wait("WAITS-ONE", "2026-10-25")
+        for o in self.fx.month("2026-10", SHOP)["orders"]:
+            self.assertEqual(o[3], 0)
+        read, page = self.fx.ask({"fn": "read"}, dict(OCT, fn="html", platform=SHOP, sel={"tab": "columns"}))
+        self.assertEqual((read["why"], read["detail"]), ("", ""))
+        self.assertNotIn("Payout, all lines together", plain(page))
+
+    def test_the_guide_does_not_say_that_only_autocount_has_them(self):
+        guide = self.fx.ask(dict(OCT, fn="html"))[0]
+        guide = plain(guide[guide.index('id="payGuide"'):])
+        self.assertNotIn("only AutoCount has", guide)
+        self.assertIn("orders that SiteGiant has no payout for yet", guide)
 
 
 class SiteGiantsColumns(unittest.TestCase):
@@ -365,7 +593,30 @@ class SiteGiantsColumns(unittest.TestCase):
             for name in m["without_amounts"]:
                 self.assertIn(name, plain(page))
         self.assertIn("No amount this month:", plain(page))
-        self.assertIn("Shopee shows its fees without a minus.", plain(page))
+
+    def test_a_column_that_comes_off_says_so(self):
+        """Shopee shows what it charges as a plus, also the shipping of a return. Whoever adds the columns up needs to know."""
+        net = copy.deepcopy(self.fx.net)
+        m = self.fx.month("2026-10", SHOP, net)
+        self.fx.shipping_back(m)
+        page, files, snap = self.fx.ask(dict(OCT, fn="html", sel={"tab": "columns", "query": "SHOPEE-2026-10-03", "open": {"o|find|Shopee|SHOPEE-2026-10-03": True}}), dict(OCT, fn="file"), dict(OCT, fn="snapshot"), net=net)
+        told = {plain(n): plain(k) for n, k in re.findall(r"</span> ([^<]+)<span class=\"under\">(.*?)</span>", page[page.index('id="payShopee"'):page.index('id="payLazada"')])}
+        shown = {c["column"]: c["counts_as"] for c in snap["platforms"][0]["columns"]}
+        sheet = next(f for f in files if f["name"] == "Shopee columns")
+        saved = {r[0]["v"]: r[2]["v"] for r in sheet["rows"]}
+        steps = defaultdict(int)
+        for (name, step, sign), total in zip(m["columns"], m["totals"]):
+            self.assertEqual(told[name].endswith(", comes off"), sign < 0, name)
+            self.assertEqual((shown[name], saved[name]), (told[name], told[name]))
+            steps[step] -= -total if told[name].endswith(", comes off") else total
+        for step in ("fees", "affiliate", "shipping", "other"):
+            self.assertEqual(steps[step], next(s["cents"] for s in m["steps"] if s["step"] == step), step)
+        self.assertEqual(told["Reverse Shipping Fee (SGD)"], "Shipping, comes off")
+        self.assertIn("Reverse Shipping Fee (SGD) 3.00 Shipping, comes off", opened(page, "o|find|Shopee|SHOPEE-2026-10-03"))
+        says = "Shopee shows what comes off the payout without a minus. Those columns say \"comes off\"."
+        self.assertIn(says, plain(page))
+        self.assertIn(says, json.dumps(sheet, ensure_ascii=False).replace('\\"', '"'))
+        self.assertNotIn("comes off\"", json.dumps(next(f for f in files if f["name"] == "Lazada columns")).replace('\\"', '"'))
 
     def test_a_column_opens_its_orders_and_an_order_all_its_columns(self):
         key = "column|Shopee|Service Fee (SGD)"
@@ -389,6 +640,28 @@ class SiteGiantsColumns(unittest.TestCase):
         self.assertIn("Cancelled", words)
         self.assertIn("Shopee Shipping Charge (SGD) 1.99", words)
         self.assertIn("No order of Oct 2026 matches.", plain(none))
+
+    def test_a_number_copied_from_the_report_is_found(self):
+        """SiteGiant writes a # before Lazada's order numbers."""
+        for typed in ("#LAZADA-2026-10-05", "  #lazada-2026-10-05 ", " LAZADA-2026-10-05\t", "# LAZADA-2026-10-05"):
+            page, old = self.fx.ask(dict(OCT, fn="html", sel={"tab": "columns", "query": typed}), dict(OCT, fn="orders", query=typed))
+            self.assertIn("Lazada: 1 order", plain(page), typed)
+            self.assertEqual({o["number"] for o in old}, {"LAZADA-2026-10-05"}, typed)
+        for typed in ("#", " ", " # "):
+            page, old = self.fx.ask(dict(OCT, fn="html", sel={"tab": "columns", "query": typed}), dict(OCT, fn="orders", query=typed))
+            self.assertNotIn("No order of", plain(page))
+            self.assertGreater(len(old), 40)
+
+    def test_a_note_says_that_its_amounts_are_without_gst(self):
+        """The lines above it are with GST, so the same refund has two amounts there."""
+        net = copy.deepcopy(self.fx.net)
+        self.fx.month("2026-10", SHOP, net)["orders"][0][13] = "nothing to pay here"
+        sel = lambda n: {"tab": "columns", "query": n, "open": {"o|find|Shopee|" + n: True}}  # noqa: E731
+        page, bare, files = self.fx.ask(dict(OCT, fn="html", sel=sel("SHOPEE-2026-10-03")), dict(OCT, fn="html", sel=sel("SHOPEE-2026-10-00")), dict(OCT, fn="file"), net=net)
+        self.assertIn("Refund only on the return list -1.00 (amounts without GST, unless it says so)", plain(page))
+        self.assertIn("Nothing to pay here", plain(bare))
+        self.assertNotIn("without GST, unless", plain(bare))
+        self.assertIn("Note (amounts without GST, unless it says so)", [c["label"] for c in next(f for f in files if f["name"] == "Shopee orders")["columns"]])
 
     def test_an_order_shows_its_way_to_our_net_sale(self):
         words = plain(self.fx.ask(dict(OCT, fn="html", sel={"tab": "columns", "query": "SHOPEE-2026-10-03", "open": {"o|find|Shopee|SHOPEE-2026-10-03": True}}))[0])
@@ -424,6 +697,7 @@ class MissingOldAndDamaged(unittest.TestCase):
         self.assertEqual({len(r[1]) for r in rows_of(self.fx.ask({"fn": "html", "month": "2026-09"}, net=one)[0])}, {1})
         snap = self.fx.ask({"fn": "snapshot", "month": "2026-09"}, net=both)[0]
         self.assertEqual((snap["months_missing"], snap["platforms"]), (["Sep 2026 Shopee", "Sep 2026 Lazada"], []))
+        self.assertIn("SiteGiant's lines of Sep 2026 are not here yet, for Shopee.", self.fx.ask({"fn": "file", "month": "2026-09"}, net=one)[0][0]["notes"])
 
     def test_the_other_months_name_it_too(self):
         both, one = self.without(("2026-09", SHOP), ("2026-09", LAZ)), self.without(("2026-09", SHOP))
@@ -446,6 +720,7 @@ class MissingOldAndDamaged(unittest.TestCase):
         del net["payment_reports"]
         read, line = self.fx.ask({"fn": "read"}, {"fn": "line"}, net=net)
         self.assertEqual((read["data"], read["why"]), (None, "absent"))
+        self.assertEqual(self.fx.ask({"fn": "read"}, net=dict(net, payment_reports=None))[0]["why"], "absent")
         self.assertEqual(line, "SiteGiant's fee lines are not in the weekly file yet.")
         self.assertEqual(self.fx.ask({"fn": "line"})[0], "")
 
@@ -470,6 +745,50 @@ class MissingOldAndDamaged(unittest.TestCase):
                 self.assertEqual((read["data"], read["why"]), (None, "refused"))
                 self.assertEqual(line, "SiteGiant's fee lines could not be used, because they do not add up. The figures here are not affected. Reference: HUB-TEST.")
                 self.assertNotRegex(read["detail"], "SHOPEE-|LAZADA-|ONLY-", "no order number in the browser's log")
+
+
+    def test_each_rule_refuses_what_no_other_rule_sees(self):
+        """Money moved between two orders or two steps, so that every total stays right. The answer names the rule."""
+        def move(net, **by):
+            at = {"payout": 3, "fees": 4, "shipping": 6, "sale": 9, "net_sale": 11}
+            a, b = [o for o in self.fx.month("2026-10", SHOP, net)["orders"] if o[2] == "Completed" and not o[12] and all(o[at[k]] > 100 for k in by)][:2]
+            for k, n in by.items():
+                a[at[k]], b[at[k]] = a[at[k]] + n, b[at[k]] - n
+
+        def again(net):
+            m = self.fx.month("2026-10", SHOP, net)
+            order = next(o for o in m["orders"] if o[0] == "CANCELLED")
+            m["orders"].append(copy.deepcopy(order))
+            m["totals"] = [t + n for t, n in zip(m["totals"], order[-1])]
+
+        def payout_step(net):
+            m = self.fx.month("2026-10", SHOP, net)
+            order = next(o for o in m["orders"] if o[2] == "Completed" and not o[12])
+            for i in (3, 9, 11):
+                order[i] += 100
+            for s in m["steps"]:
+                s["cents"] += {"payout": 100, "sale": 100, "net_sale": 100, "gst": -100}.get(s["step"], 0)
+
+        def lazada(net):
+            m = self.fx.month("2026-10", LAZ, net)
+            a, b = [o for o in m["orders"] if o[2] == "Completed" and not o[12]][:2]
+            for i in (3, 9, 11):
+                a[i], b[i] = a[i] + 100, b[i] - 100
+
+        steps = lambda n: self.fx.month("2026-10", SHOP, n)["steps"]  # noqa: E731
+        damages = {
+            "steps of an order do not add up": lambda n: move(n, sale=1, net_sale=1), "columns do not add up to an order's fees": lambda n: move(n, fees=1, shipping=-1), "2026-10 Shopee steps do not add up": lambda n: steps(n).pop(next(i for i, s in enumerate(steps(n)) if s["step"] == "difference")),
+            "2026-10 Shopee order twice": again, "second row without its first": lambda n: self.fx.month("2026-09", LAZ, n)["twice"][0].__setitem__(0, "ANOTHER"), "difference without its reason": lambda n: self.fx.month("2026-10", SHOP, n)["orders"][0].__setitem__(12, "made up"),
+            "2026-10 Shopee payout is not the one in the columns": lambda n: move(n, payout=100, sale=100, net_sale=100), "2026-10 Shopee payout is not the one in the columns ": payout_step, "2026-10 Lazada payout is not the one in the columns": lazada,
+            "2026-10 Shopee without sale": lambda n: steps(n).pop(next(i for i, s in enumerate(steps(n)) if s["step"] == "sale")), "2026-10 Shopee unknown step": lambda n: steps(n).insert(1, dict(steps(n)[0], step="gifts", cents=0)),
+            "order columns": lambda n: n["payment_reports"]["order_columns"].reverse(), "2026-10 Shopee read on": lambda n: self.fx.month("2026-10", SHOP, n).update(read_on="soon")}
+        for says, damage in damages.items():
+            with self.subTest(says):
+                net = copy.deepcopy(self.fx.net)
+                damage(net)
+                read = run(net, {"fn": "read"})[0]
+                self.assertEqual((read["data"], read["why"]), (None, "refused"))
+                self.assertIn(says.strip(), read["detail"])
 
 
 class SalesWithoutACost(unittest.TestCase):
@@ -563,7 +882,7 @@ class ExcelAndAskClaude(unittest.TestCase):
                 self.assertNotIn(o[0], text)
         self.assertEqual([p["platform"] for p in snap["platforms"]], [SHOP, LAZ])
         self.assertEqual([x["sgd"] for x in snap["platforms"][0]["lines"] if x["line"] == "Payout in SiteGiant's report"], [lines_of(v)["payout"]["cells"][0] / 100])
-        self.assertIn({"column": "Service Fee (SGD)", "total_sgd": next(c["total"] for c in v["parts"][0]["columns"] if c["name"] == "Service Fee (SGD)") / 100, "counts_as": "Fees"}, snap["platforms"][0]["columns"])
+        self.assertIn({"column": "Service Fee (SGD)", "total_sgd": next(c["total"] for c in v["parts"][0]["columns"] if c["name"] == "Service Fee (SGD)") / 100, "counts_as": "Fees, comes off"}, snap["platforms"][0]["columns"])
         self.assertIn("Lazada's programme fee", snap["not_in_it"])
 
     def test_words_from_a_file_stay_words(self):
