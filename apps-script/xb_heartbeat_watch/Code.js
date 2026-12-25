@@ -229,7 +229,7 @@ const XB_LOOSE = XB_TOKENS.fit.steps[0];
 const XB_FIGURES = [
   '(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) )?\\b\\d{1,2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*(?: \\d{4})?\\b',
   '\\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]* \\d{4}\\b', '\\b\\d{1,2}:\\d{2}(?::\\d{2})? SGT\\b',
-  '(?:\\b(?:SGD|USD|JPY|EUR)|S\\$|\\$) ?-?\\d[\\d,]*(?:\\.\\d+)?',
+  '-?(?:\\b(?:SGD|USD|JPY|EUR)|S\\$|\\$) ?-?\\d[\\d,]*(?:\\.\\d+)?',
   '(?<![\\w./:-])(?=[A-Za-z/-]*\\d)[A-Za-z0-9]+(?:[-/][A-Za-z0-9]+)+(?![\\w/-]|\\.\\w)'];
 // False only while a report over the size limit is drawn again: the figures then have no markup of their own.
 let xbKeepFigures = true;

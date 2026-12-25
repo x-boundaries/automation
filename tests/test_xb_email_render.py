@@ -695,7 +695,7 @@ class EmailRenderTests(unittest.TestCase):
 
     def test_dates_amounts_and_invoice_numbers_never_break_over_two_lines(self):
         figures = ["Fri 11 Dec 2026", "11 Dec 2026", "2026-12-11", "Nov 2026", "14:02 SGT", "S$ 1,234.50",
-                   "SGD 48,250.00", "INV-2026-0123", "300-T001", "PI-26/0123"]
+                   "SGD 48,250.00", "-S$1,000.06", "INV-2026-0123", "300-T001", "PI-26/0123"]
         value = brief_report(headline="Pay SGD 48,250.00 by 11 Dec 2026.", next="Pay INV-2026-0123.")
         value["sections"][0]["rows"] = [{"cells": ["Bill " + f + " is late", "FAIL", "-", "See " + f + "."]} for f in figures]
         (out,) = self.call(("xbRenderReport", value, BRIEF_CTX))
@@ -992,16 +992,32 @@ const run = async () => {
     const lines = (node) => new Set([...node.getClientRects()].map((r) => Math.round(r.top))).size;
     // Every figure of the page, found again in the finished text, whatever markup it has.
     const broken = [];
-    const walk = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT);
     const figure = new RegExp(c.figure, 'g');
-    for (let node = walk.nextNode(); node; node = walk.nextNode()) {
-      for (const m of node.data.matchAll(figure)) {
+    // The text of one line of the source: pieces next to each other in the same cell, up to a <br>.
+    let pieces = [];
+    const check = () => {
+      const text = pieces.map((node) => node.data).join('');
+      const at = (index) => {
+        for (const node of pieces) {
+          if (index <= node.data.length) return [node, index];
+          index -= node.data.length;
+        }
+      };
+      for (const m of text.matchAll(figure)) {
         const range = doc.createRange();
-        range.setStart(node, m.index);
-        range.setEnd(node, m.index + m[0].length);
+        range.setStart(...at(m.index));
+        range.setEnd(...at(m.index + m[0].length));
         if (lines(range) > 1) broken.push(m[0]);
       }
+      pieces = [];
+    };
+    const block = (node) => node.parentElement.closest('td,div,li');
+    const walk = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+    for (let node = walk.nextNode(); node; node = walk.nextNode()) {
+      if (node.nodeName === 'BR' || (node.nodeType === 3 && pieces.length && block(node) !== block(pieces[0]))) check();
+      if (node.nodeType === 3) pieces.push(node);
     }
+    check();
     out.push({ name: c.name, width: c.width, scroll: doc.documentElement.scrollWidth,
       card: Math.round(doc.querySelector('table').getBoundingClientRect().width), broken });
     frame.remove();
@@ -1010,7 +1026,7 @@ const run = async () => {
 };
 run().catch((error) => { document.getElementById('out').textContent = JSON.stringify({ error: String(error) }); });
 </script></body>"""
-FIGURE = (r"(?:SGD |S\$ ?)[\d,]+(?:\.\d+)?|\b\d{1,2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4}|"
+FIGURE = (r"-?(?:SGD |S\$ ?)[\d,]+(?:\.\d+)?|\b\d{1,2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4}|"
           r"\b\d{4}-\d\d-\d\d\b(?!\.json)|\bINV-[\d-]+\d")
 
 
