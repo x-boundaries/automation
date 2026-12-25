@@ -154,7 +154,7 @@ Every part is a whole cent, and the parts always add up to the order in SiteGian
 | --- | --- |
 | SiteGiant's payout does not show a refund | The refund comes off, and its part of the percentage fees too. `not_in_payout` has the difference from SiteGiant's payout |
 | SiteGiant shows a Shopee refund as an adjustment | The refund counts once: it comes off the sale, and out of the other charges. What the adjustment has on top, such as the handling fee, stays a charge. There is a note only when the amounts differ |
-| More came back than SiteGiant's report shows | The item whose sale is still in SiteGiant keeps its sale and its cost, also when the goods are in stock again. Both go once SiteGiant takes the sale out |
+| More came back than SiteGiant's report shows | The item whose sale is still in SiteGiant keeps its sale and its cost, also when the goods are in stock again. Both go once SiteGiant takes the sale out. A Shopee refund counts for the goods that it pays for in full |
 | SiteGiant never got the amounts | AutoCount's sale and fees are used. The payout is 0, and `not_in_payout` has all of it |
 | An item was cancelled before delivery | It is left out, also its cost |
 | Money without goods, such as a claim for a lost parcel | Listed without an item, under `no_goods` |
@@ -312,7 +312,7 @@ An order with several causes is named after its return, and the note lists each 
 - **`the workbook does not say when it was exported`:** the file was made or saved by another program. Export it from SiteGiant again and give the file as downloaded.
 - **`Transaction Date ... is not a date`:** Lazada's report writes its days in another way than before, so nobody can tell how old its last entry is.
 - **`the margin feed was read on <day>`, or `the margin feed and its sales files do not have the same items`:** the feed and the `sales_lines` files are not of the same night. Copy both again.
-- **A message about the list of goods received back:** it names the file and the row. Read the list from AutoCount again.
+- **A message about the list of goods received back:** it names the file, and the row when one is wrong. Read the list from AutoCount again. **`the day in its name is still to come`:** give the file the day it was made in its name.
 - **`the items of ... do not add up`, or `the items of <month> are ... away from the month's net sales`:** a fault in the tool, not in the files. Nothing was written. Run without `--sales-feed` until it is found.
 
 These `CHECK` lines on the screen do not stop the run:
@@ -474,7 +474,7 @@ The screen has one plain sentence and a code. Exit code 0 is done, 1 not done, 2
 
 **A visit is due** on Mondays, on the 2nd, and on the 38th day after a month ended, when that month can become Confirmed. It stays due until a new set of files was used, so the next morning makes up for a failure or a PC that was off.
 
-**What it does then:** it runs [the weekly job](#the-weekly-job) on the set in `incoming_folder`. **It does not fetch the files.** Until #520 row 91 is built, somebody puts a set there. A morning without a new one is no failure: the code is `no_new_files`, nobody is emailed, and the visit stays due.
+**What it does then:** it runs [the weekly job](#the-weekly-job) on the set in `incoming_folder`. **It does not fetch the files.** Until #520 row 91 is built, somebody puts a set there, and a new [list of goods received back](#the-list-of-goods-received-back) with it. A morning without a new one is no failure: the code is `no_new_files`, nobody is emailed, and the visit stays due.
 
 | Command | What it does |
 | --- | --- |
@@ -491,6 +491,7 @@ It sends nothing when all is well. The subject begins with `[ Marketplace Net Sa
 | Confirmed Figure Changed | A good run changed a figure that was Confirmed. Once for each run | Tell finance |
 | Many More Orders Without a Reason | At least 5 more orders than in the run before differ from AutoCount for no known reason. A SiteGiant report made with a filter on looks like this, and still ends as done | Export the reports again with no filter on. When there was none, a person looks at the orders |
 | SiteGiant Files Not Used | The set was refused on two mornings | Put a new set there |
+| List of Goods Received Not Used | The list of goods received back was missing or refused on two mornings | Read the whole list from AutoCount again and put it into [its folder](#the-list-of-goods-received-back) |
 | Job Stopped | It failed on two mornings for another reason | See [When it does not finish](#when-it-does-not-finish) |
 | SiteGiant Needs You to Sign in Again | Not yet. It is for the route that signs in by itself (row 91) | Sign in |
 
@@ -527,7 +528,7 @@ Steps A1 to A3 come first. Each step needs the owner's OK.
 
 | Step | Do | Undo |
 | --- | --- | --- |
-| B1 | n8n: update `XB Ops Alert Email` with the export that knows `NET-SALES` (backup and drift check first). Import `marketplace_net_sales_alert.workflow.json`, set its two placeholders and its own Header Auth credential, and publish it. Put the same secret into the Windows Credential Manager of the task's user, and fill in the `email` block. `check-settings`, then `send-test`: n8n takes 4 of 4, and four test emails arrive | Unpublish the alert workflow. Put the sender's backup back |
+| B1 | n8n: update `XB Ops Alert Email` with the export that knows `NET-SALES` (backup and drift check first). Import `marketplace_net_sales_alert.workflow.json`, set its two placeholders and its own Header Auth credential, and publish it. Put the same secret into the Windows Credential Manager of the task's user, and fill in the `email` block. `check-settings`, then `send-test`: n8n takes 5 of 5, and five test emails arrive | Unpublish the alert workflow. Put the sender's backup back |
 | B2 | Dry run, then register the task from a pinned clone: `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install_marketplace_daily_task.ps1 -PythonExe <python.exe> -UserId <PC\user> -ConfigPath <settings file> -DryRun`, and again without `-DryRun`. It is registered switched off. Add `Marketplace Net Sales` to `known_tasks` of the daily health check in the same sitting | Remove the task |
 | B3 | Put a new set of files there and run it once by hand: `python scripts\marketplace_daily.py run --config <settings file>`. On a day without a visit due the first run counts as due all the same. Look at the Hub as in A3, and at `daily/last_run_status.json` | `undo-hub-copy` |
 | B4 | Switch the task on. The same day set the health check's row to `on` ([step HM2](daily_health_check.md#marketplace-net-sales)). The next morning: last result 0 | Switch the task off, and the row to `off` |

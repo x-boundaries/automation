@@ -193,6 +193,7 @@ ALERT_TITLES = {
         "Confirmed figure changed": "[ Marketplace Net Sales ] Confirmed Figure Changed",
         "Many more orders without a reason": "[ Marketplace Net Sales ] Many More Orders Without a Reason",
         "SiteGiant files not used": "[ Marketplace Net Sales ] SiteGiant Files Not Used",
+        "List of goods received not used": "[ Marketplace Net Sales ] List of Goods Received Not Used",
         "SiteGiant needs you to sign in again": "[ Marketplace Net Sales ] SiteGiant Needs You to Sign in Again",
         "Job stopped": "[ Marketplace Net Sales ] Job Stopped",
         "Test, nothing to do: Confirmed figure changed": "[ Marketplace Net Sales ] Test, Nothing to Do: Confirmed Figure Changed",

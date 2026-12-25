@@ -85,7 +85,7 @@ class WorkflowShapeTest(unittest.TestCase):
         self.assertNotRegex(code, r"\.headers|\[.headers.\]")
         notes = "\n".join(n["parameters"]["content"] for n in self.workflow["nodes"] if n["type"].endswith("stickyNote"))
         for text in ("Required manual configuration", "REPLACE_WITH_MARKETPLACE_ALERT_WEBHOOK_PATH", "REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID", "XB Ops Alert Email",
-                     SYSTEM, "Header Auth", "Changes nothing", daily.ALERT_SCHEMA, "files_not_used", "job_stopped", "result_changed", "sign_in_needed"):
+                     SYSTEM, "Header Auth", "Changes nothing", daily.ALERT_SCHEMA, "files_not_used", "goods_list_not_used", "job_stopped", "result_changed", "sign_in_needed"):
             self.assertIn(text, notes)
         self.assertNotIn("ourier", self.text)
         readme = README.read_text(encoding="utf-8")
@@ -108,11 +108,13 @@ class EmailTest(unittest.TestCase):
         found = self.emails(*events)
         self.assertEqual(len({r["out"][0]["json"]["key"] for r in found}), len(events))
         for event, email in zip(events, found):
-            files = event["kind"] == "files_not_used"
-            title = "SiteGiant files not used" if files else "Job stopped"
+            title, step = {
+                "files_not_used": ("SiteGiant files not used", "from SiteGiant again"),
+                "goods_list_not_used": ("List of goods received not used", "from AutoCount again"),
+                "job_stopped": ("Job stopped", "Forward this email to Claude.")}[event["kind"]]
             mail = email["mail"]
             self.assertEqual(mail["subject"], alert_subject(SYSTEM, title))
-            for text in (event["what"], "14 Dec 2026", "Shopee payments 2026-11", "from SiteGiant again" if files else "Forward this email to Claude."):
+            for text in (event["what"], "14 Dec 2026", "Shopee payments 2026-11", step):
                 self.assertIn(text, mail["text"])
 
     def test_a_changed_figure(self):
@@ -143,7 +145,7 @@ class EmailTest(unittest.TestCase):
         found = self.emails(*daily.Alerts.made_up(DAY))
         self.assertEqual(found[-1]["mail"]["subject"], alert_subject(SYSTEM, "Test, nothing to do: Confirmed figure changed"))
         titles = [r["out"][0]["json"]["report"]["title"].split(": ", 1) for r in found]
-        self.assertEqual([t[1] for t in titles], ["SiteGiant files not used", "Job stopped", "SiteGiant needs you to sign in again", "Confirmed figure changed"])
+        self.assertEqual([t[1] for t in titles], ["SiteGiant files not used", "List of goods received not used", "Job stopped", "SiteGiant needs you to sign in again", "Confirmed figure changed"])
         for email in found:
             self.assertIn("Test, Nothing to Do", email["mail"]["subject"])
             self.assertIn("a test with made-up values", email["mail"]["text"])

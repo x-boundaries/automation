@@ -161,7 +161,7 @@ class SalesCase(base.Case):
                 *(["--previous", str(self.dir / previous)] if previous else ["--first-run"]), *more]
         stdout, stderr = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
-            code = mm.main(argv)
+            code = mm.main(argv, date.fromisoformat(self.read_on))
         self.stdout, self.stderr = stdout.getvalue(), stderr.getvalue()
         self.assertEqual(code, expect, self.stdout + self.stderr)
         self.out = self.dir / out

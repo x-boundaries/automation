@@ -343,7 +343,7 @@ def _add_item(item, units, cents, cost):
     item[:] = item[0] + units, item[1] + cents, item[2] + cost if cost and item[2] is not None else None
 
 
-def read_stock_receives(path):
+def read_stock_receives(path, today):
     """The goods received at the shop for a return, from the list that was read from AutoCount. The day it was made is in its name."""
     name, made = Path(path).name, None
     match = re.search(r"-(\d{4})(\d\d)(\d\d)\.csv$", name)
@@ -352,6 +352,8 @@ def read_stock_receives(path):
             made = date(*map(int, match.groups()))
     if made is None:
         raise MatchError(f"{name}: the name must end with the day the list was made, as in -20270131.csv")
+    if made > today:
+        raise MatchError(f"{name}: the day in its name is still to come. Give it the day the list was made")
     received = []
     try:
         with open(path, encoding="utf-8-sig", newline="") as handle:
@@ -1069,8 +1071,8 @@ class SalesFacts:
         return 1 if self.without_reason else 0
 
 
-def run_sales(args):
-    """Monthly net sales from SiteGiant against AutoCount. Returns SalesFacts."""
+def run_sales(args, today):
+    """Monthly net sales from SiteGiant against AutoCount, run on the day `today`. Returns SalesFacts."""
     settings = load_settings(_read_json(args.settings))
     out = _private_folder(args.out)
     read_on = _parse(date.fromisoformat, args.autocount_read_on, "--autocount-read-on", "the day")
@@ -1097,7 +1099,7 @@ def run_sales(args):
     if sales.months[0].first < settings.created_from:
         raise MatchError(f"AutoCount holds full orders from {settings.created_from} only, so {sales.months[0]} cannot be compared")
     files = {name: _csv(rows[0], rows[1:]) for name, rows in marketplace_sales.tables(sales).items()}
-    margins = _item_margins(args, settings, sales, extract.orders, read_on, data) if args.sales_feed else None
+    margins = _item_margins(args, settings, sales, extract.orders, read_on, data, today) if args.sales_feed else None
     files[marketplace_sales.NET_SALES_FILE] = _net_sales_file(marketplace_sales.net_sales_json(sales), margins)
     files[marketplace_sales.REPORTED_FILE] = sales.to_report(checksums.values()).dump().encode("utf-8")
     _write(out, files)
@@ -1109,10 +1111,10 @@ def run_sales(args):
         {name: margins[name] for name in marketplace_items.LIST_FACTS} if margins else {})
 
 
-def _item_margins(args, settings, sales, booked, read_on, data):
+def _item_margins(args, settings, sales, booked, read_on, data, today):
     """The key `sitegiant` of the net sales file: every order of every month, item by item."""
     costs = read_sales_feed(args.sales_feed, read_on)
-    received = read_stock_receives(args.stock_receives) if args.stock_receives else None
+    received = read_stock_receives(args.stock_receives, today) if args.stock_receives else None
     bundle_code = settings.platforms["Shopee"]["bundle_code"]
 
     def goods_of(key):
@@ -1318,10 +1320,10 @@ def read_arguments(argv=None):
     return args
 
 
-def main(argv=None):
+def main(argv=None, today=None):
     args = read_arguments(argv)
     try:
-        return run_sales(args).exit_code if args.month else run(args)
+        return run_sales(args, today or date.today()).exit_code if args.month else run(args)
     except (MatchError, ms.StatementError) as error:
         print(f"Stopped, nothing written: {error}", file=sys.stderr)
         return 2

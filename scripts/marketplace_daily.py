@@ -49,6 +49,7 @@ NOT_EMAILED = ("autocount_missing", "autocount_failed", "autocount_old", "autoco
 # What a person can put right with a new set of files. Every other failure is for whoever looks after the job.
 ABOUT_THE_FILES = ("receipt_invalid", "set_incomplete", "file_missing", "file_incomplete", "file_unreadable", "wrong_report", "empty_report",
                    "wrong_month", "rows_differ", "fewer_rows", "returns_missing", "old_export", "already_used")
+ABOUT_THE_GOODS_LIST = ("receives_missing", "receives_wrong_day")  # it comes from AutoCount; `fewer_rows` can be about it too
 
 
 def newest_due_day(today):
@@ -102,7 +103,8 @@ class Alerts:
 
     @staticmethod
     def failure(code, where, since):
-        kind = "files_not_used" if code in ABOUT_THE_FILES else "job_stopped"
+        goods_list = code in ABOUT_THE_GOODS_LIST or (code, where) == ("fewer_rows", weekly.RECEIVES)
+        kind = "goods_list_not_used" if goods_list else "files_not_used" if code in ABOUT_THE_FILES else "job_stopped"
         where = where if re.fullmatch(r"[A-Za-z0-9 ,._-]{0,60}", where) else ""
         return {"schema": ALERT_SCHEMA, "kind": kind, "test": False, "code": code, "what": weekly.CODES[code][1], "where": where, "since": str(since)}
 
@@ -134,7 +136,8 @@ class Alerts:
         """One of each kind, with nothing real in it."""
         change = {"month": "2020-01", "channel": "Shopee", "of": "month", "orders": 2, "confirmed": 123456, "now": 120000}
         return [{**event, "test": True} for event in (
-            Alerts.failure("rows_differ", "Lazada payments 2020-01", today), Alerts.failure("last_run_damaged", "", today), Alerts.sign_in(today),
+            Alerts.failure("rows_differ", "Lazada payments 2020-01", today), Alerts.failure("receives_missing", "", today),
+            Alerts.failure("last_run_damaged", "", today), Alerts.sign_in(today),
             {"schema": ALERT_SCHEMA, "kind": "result_changed", "test": True, "run": f"0000-{today:%Y%m%d}", "changes": [change], "more_changes": 0,
              "without_reason": {"before": 0, "now": JUMP}})]
 

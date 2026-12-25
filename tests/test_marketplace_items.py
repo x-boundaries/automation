@@ -436,6 +436,52 @@ class ReturnTest(ItemsCase):
         self.assertEqual(order["split"], "exact")
         self.assertIn(self.STILL_IN, order["note"])
 
+    def more_back_than_refunded(self, refund, *goods, credited=()):
+        """A Shopee order of which all of `goods` came back, and were received at the shop or have a credit note."""
+        self.start_again()
+        self.sold(goods, refund=-refund)
+        for n, (item, units, _) in enumerate(goods):
+            self.came_back(self.ORDER, item, units, number=f"R{n}", day="2026-12-01")
+            self.receive(item, "2026-12-05", units)
+        if credited:
+            self.invoice("Shopee", self.ORDER, "CN-1", "2026-12-03", [line for line in goods if line[0] in credited], doc_type="CN")
+        self.run_items(f"out{refund}{len(goods)}{len(credited)}", expect=1)  # nobody knows if a second refund is missing, so it has no reason
+        self.check_adds_up()
+        self.assertIn(self.STILL_IN, self.got()["note"])
+        return self.got()["net_sale"], self.of("back"), self.of("cost")
+
+    def test_more_came_back_than_shopees_refund_covers(self):
+        """The goods that the refund pays for lose their cost. The others keep it, because their sale is still in."""
+        self.assertEqual(self.more_back_than_refunded(10900, *AB), (10900, {"SKU-A": 1, "SKU-B": 0}, {"SKU-A": 0, "SKU-B": 3000}))
+        self.assertEqual(self.more_back_than_refunded(5450, ("SKU-A", 1, 10900), ("SKU-B", 1, 5450)),
+                         (10900, {"SKU-A": 0, "SKU-B": 1}, {"SKU-A": 3000, "SKU-B": 0}))
+        self.assertEqual(self.more_back_than_refunded(10900, ("SKU-A", 3, 32700)), (21800, {"SKU-A": 1}, {"SKU-A": 6000}))
+        self.assertEqual(self.more_back_than_refunded(10900, *AB, ("GIFT", 1, 0))[2], {"SKU-A": 0, "SKU-B": 3000, "GIFT": 0})
+
+    def test_a_shopee_refund_that_pays_for_none_of_the_goods_keeps_every_cost(self):
+        self.assertEqual(self.more_back_than_refunded(5000, *AB)[1:], ({"SKU-A": 0, "SKU-B": 0}, {"SKU-A": 3000, "SKU-B": 3000}))
+        self.assertEqual(self.more_back_than_refunded(5000, *AB, credited=("SKU-A", "SKU-B"))[2], {"SKU-A": 3000, "SKU-B": 3000})
+
+    def test_a_third_return_that_is_not_decided_keeps_its_cost_too(self):
+        products = (*AB, ("SKU-C", 1, 10900))
+        self.sold(products, refund=-10900)
+        for item, status in (("SKU-A", None), ("SKU-B", None), ("SKU-C", "PROCESSING")):
+            self.came_back(self.ORDER, item, number=f"R-{item}", day="2026-12-01", status=status)
+        self.invoice("Shopee", self.ORDER, "CN-1", "2026-12-03", products, doc_type="CN")
+        self.run_items(expect=1)
+        self.check_adds_up()
+        self.assertEqual(self.of("cost"), {"SKU-A": 0, "SKU-B": 3000, "SKU-C": 3000})
+
+    def test_a_returned_item_without_a_price_does_not_hold_the_others(self):
+        """The list has an item code that the invoice does not have, so nobody can say what the refund covers."""
+        self.sold(refund=-10900)
+        for item in ("SKU-A", "SKU-Q"):
+            self.came_back(self.ORDER, item, number=f"R-{item}", day="2026-12-01")
+        self.receive("SKU-A", "2026-12-05")
+        self.run_items(expect=1)
+        self.check_adds_up()
+        self.assertEqual((self.of("cost"), self.got()["note"]), ({"SKU-A": 0, "SKU-B": 3000}, ""))
+
     def test_a_return_that_is_not_decided_keeps_its_cost_also_with_a_credit_note(self):
         self.sold_on_lazada((("SKU-A", 1, 10900), ("SKU-B", 1, 5450)), back=-10900)
         self.came_back(self.LAZADA, "SKU-A", platform="Lazada", number="R1", day="2026-12-01")
@@ -771,6 +817,13 @@ class InputTest(ItemsCase):
                 self.refused("row 2")
         self.received, self.receives_name = [], "stock-receives.csv"
         self.refused("day")
+
+    def test_a_list_whose_day_is_still_to_come(self):
+        """2029 typed for 2026: nothing would ever say that such a list is old."""
+        self.sold()
+        for name in ("stock-receives-FAKE-20291231.csv", "stock-receives-FAKE-20270201.csv"):
+            self.receives_name = name
+            self.refused(f"{name}: the day in its name is still to come")
 
     def test_the_new_files_belong_to_the_monthly_run(self):
         with self.assertRaises(SystemExit):

@@ -216,9 +216,21 @@ class FailureEmailTest(DailyCase):
     def test_every_code_can_be_told(self):
         for code, (number, sentence) in weekly.CODES.items():
             event = daily.Alerts.failure(code, "Order of Jane <jane@example.com>", date(2026, 12, 14))
-            self.assertEqual((event["where"], event["kind"] in ("files_not_used", "job_stopped")), ("", True))
+            self.assertEqual((event["where"], event["kind"] in ("files_not_used", "goods_list_not_used", "job_stopped")), ("", True))
             self.assertTrue(sentence.isascii() and len(sentence) <= 200, code)
-        self.assertLessEqual({*daily.NOT_EMAILED, *daily.ABOUT_THE_FILES}, set(weekly.CODES))
+        self.assertLessEqual({*daily.NOT_EMAILED, *daily.ABOUT_THE_FILES, *daily.ABOUT_THE_GOODS_LIST}, set(weekly.CODES))
+
+    def test_the_list_of_goods_received_has_its_own_email(self):
+        """It comes from AutoCount, so a new set from SiteGiant would not help."""
+        self.started()
+        for day in ("2026-12-14", "2026-12-15"):
+            self.pull(day)
+            self.receives("20291220")
+            told = self.morning(day, "receives_wrong_day")
+        self.assertEqual([(e["kind"], e["where"]) for e in told], [("goods_list_not_used", "stock-receives-FAKE-20291220.csv")])
+        for code, where, kind in (("receives_missing", "", "goods_list_not_used"), ("fewer_rows", weekly.RECEIVES, "goods_list_not_used"),
+                                  ("fewer_rows", "returns", "files_not_used")):
+            self.assertEqual(daily.Alerts.failure(code, where, date(2026, 12, 14))["kind"], kind, (code, where))
 
 
 class ResultEmailTest(DailyCase):
@@ -452,13 +464,13 @@ class StatusFileTest(DailyCase):
 class SettingsAndTestEmailTest(DailyCase):
     def test_the_secret_goes_in_the_header_to_this_pc_only(self):
         self.morning("2026-12-14", command="send-test")
-        self.assertEqual([(url, headers["X-XB-Marketplace-Auth"]) for url, headers, _ in self.requests], [(EMAIL["webhook_url"], SECRET)] * 4)
-        self.assertEqual([(e["kind"], e["test"]) for _, _, e in self.requests], [(kind, True) for kind in ("files_not_used", "job_stopped", "sign_in_needed", "result_changed")])
-        self.assertIn("n8n took 4 of 4 test emails.", self.said)
+        self.assertEqual([(url, headers["X-XB-Marketplace-Auth"]) for url, headers, _ in self.requests], [(EMAIL["webhook_url"], SECRET)] * 5)
+        self.assertEqual([(e["kind"], e["test"]) for _, _, e in self.requests], [(kind, True) for kind in ("files_not_used", "goods_list_not_used", "job_stopped", "sign_in_needed", "result_changed")])
+        self.assertIn("n8n took 5 of 5 test emails.", self.said)
         self.assertFalse((self.dir / "work" / "daily").exists())
         self.answer = 502
         self.morning("2026-12-14", command="send-test")
-        self.assertIn("n8n took 0 of 4", self.said)
+        self.assertIn("n8n took 0 of 5", self.said)
 
     def test_wrong_settings_stop_every_command(self):
         for change in ({"webhook_url": "https://example.com/webhook/fake-private-path"}, {"webhook_url": "http://127.0.0.1:5678/webhook/REPLACE-WITH-PRIVATE-PATH"},

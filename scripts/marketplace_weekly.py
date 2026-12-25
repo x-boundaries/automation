@@ -1028,7 +1028,7 @@ class WeeklyJob:
             "--sitegiant-returns", *pulled.paths(RETURNS), "--sales-feed", str(feed), *(["--stock-receives", str(receives)] if receives else []),
             *(["--shopee-files", *map(str, shopee_files)] if shopee_files else [])])
         with contextlib.redirect_stdout(screen):
-            facts = marketplace_match.run_sales(args)
+            facts = marketplace_match.run_sales(args, self._now.date())
         (result / SCREEN_FILE).write_text(screen.getvalue(), encoding="utf-8")
         return facts
 

@@ -287,7 +287,8 @@ class Comparer:
         if STARTED in not_final:
             return order.returned | credited
         returned, undecided = returns.not_refunded or (order.returned, order.undecided)
-        return (returned if MORE_ON_LIST in not_final else Counter()) + (undecided & credited if UNDECIDED in not_final else Counter())
+        too_small = bool(returns.problem and returns.not_refunded)  # Shopee's refund does not cover all that came back
+        return (returned if too_small or MORE_ON_LIST in not_final else Counter()) + (undecided & credited if too_small or UNDECIDED in not_final else Counter())
 
     def _never_loaded(self, order, booked):
         """A finished Shopee order whose amounts are all missing in the report, while nothing on either side hints at a return."""
@@ -543,7 +544,8 @@ class Comparer:
                 return Returns(problem=_no_price(order, choices))
             if self._not_refunded(order, max(shares, default=0)) <= ROUNDING:
                 return self._second_return(order, choices)
-            return Returns(problem="more items came back than the refund in the report covers, so a second refund may be missing")
+            return Returns(problem="more items came back than the refund in the report covers, so a second refund may be missing",
+                           not_refunded=(order.returned - self._covered(order, choices), order.undecided))
         if not shares:
             return Returns(problem=_no_price(order, choices))
         if (max(shares) - min(shares)) * order.net_sale > ROUNDING:
@@ -552,6 +554,16 @@ class Comparer:
         if order.platform == LAZADA:  # its report decides, and it has no refund yet
             return Returns(not_final={MORE_ON_LIST: self._ex(value)})
         return Returns(value) if shares[0] == 1 else self._part_return(order, value)
+
+    def _covered(self, order, choices):
+        """The units given back that Shopee's refund pays for in full: the ones that use up the most of it."""
+        lines = max((lines for lines in choices if _share(lines, order.returned) is not None), key=lambda lines: _share(lines, order.returned))
+        goods, total, sums = _goods(lines), _total(lines), {Fraction(0): Counter()}  # price -> units with that price
+        for item, back in order.returned.items():
+            units, value = goods[item]
+            sums = {more: chosen + Counter({item: n}) for price, chosen in sums.items() for n in range(back + 1)
+                    if self._not_refunded(order, (more := price + Fraction(value * n, units)) / total) <= ROUNDING}
+        return sums[max(sums)]
 
     def _own_files(self, order, booked, returns, released, settled):
         """Bring what Shopee took back after the payout into `returns`. `released` is what it had paid out, in cents with GST.

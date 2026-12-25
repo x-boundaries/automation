@@ -381,8 +381,8 @@ class ChainTest(WeeklyCase):
         self.pull("2026-12-28")
         real = mm.run_sales
 
-        def forgets(args):
-            facts = real(args)
+        def forgets(args, today):
+            facts = real(args, today)
             path = Path(args.out) / "reported.json"
             raw = json.loads(path.read_text(encoding="utf-8"))
             raw["months"]["2026-11"]["Shopee"]["orders"][ORDER].update(confirmed=None, why="x")
@@ -410,8 +410,8 @@ class ChainTest(WeeklyCase):
                              (HUB_NAME, lambda raw: shown(raw, "orders", ORDER).__setitem__(2, 9999)),
                              (HUB_NAME, lambda raw: shown(raw, "days", "2026-11-10").__setitem__(1, 9999)),
                              (HUB_NAME, lambda raw: shown(raw, "orders", ORDER).__setitem__(3, "Provisional"))):
-            def other(args, name=name, change=change):
-                facts = real(args)
+            def other(args, today, name=name, change=change):
+                facts = real(args, today)
                 path = Path(args.out) / name
                 raw = json.loads(path.read_text(encoding="utf-8"))
                 change(raw)
