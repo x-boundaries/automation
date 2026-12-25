@@ -30,7 +30,8 @@
             "units": { "label": "TOTAL", "column": "Qty" },
             "amount": { "label": "FOB JPY", "column": "Qty" }
           },
-          "not_lines": ["FOB SGD"]
+          "not_lines": ["FOB SGD"],
+          "not_order_sheets": ["Read me"]
         }
       ]
     },
