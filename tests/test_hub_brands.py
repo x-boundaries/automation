@@ -1238,7 +1238,7 @@ class OrdersOfEveryChannel(unittest.TestCase):
         self.assertEqual([x[1] for x in fx.run({"fn": "find", "query": "90001"})[0]], ["#90001", "#900011"])
 
     def test_a_number_that_only_autocount_uses_inside_does_not_come_first(self):
-        """#520 row 169: AutoCount's own order ID is on no page. Two newer or same-month marketplace orders have the Shopify number as theirs."""
+        """#520 row 169: AutoCount's own order ID can be a Shopify order's number. Here a newer and a same-month marketplace order have it."""
         fx = AllOrders()
         for m in fx.feed["months"]:
             for o in m["orders"]:

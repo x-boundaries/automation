@@ -631,7 +631,8 @@
     });
     hits.forEach(function (h) {
       var o = h.order, k = o.platform + "|" + o.mp_order_id;
-      put(site[k] ? k : "", site[k] || h, fit([o.order_id, o.mp_order_id].concat(o.documents.map(function (d) { return d.doc_no; }))));
+      // AutoCount's own order ID is often another channel's order number too, so it never counts as typed in full.
+      put(site[k] ? k : "", site[k] || h, Math.max(fit([o.mp_order_id].concat(o.documents.map(function (d) { return d.doc_no; }))), Math.min(1, fit([o.order_id]))));
     });
     return out.sort(function (a, b) { return b.fit - a.fit || (a.x.month < b.x.month ? 1 : a.x.month > b.x.month ? -1 : a.n - b.n); }).map(function (x) { return x.x; });
   }
