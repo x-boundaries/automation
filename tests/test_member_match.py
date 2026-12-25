@@ -177,9 +177,42 @@ class TrickyPairTests(unittest.TestCase):
         with self.subTest(what="a long dash in the mobile box"):
             self.assertEqual(one(online(), shop(number=NO_PHONE, box=four + "\u2013" + last)), (ASK, "match_other_mobile"))
 
+    #: #268 row 101: typed oddly, so the box is not empty. (what, how the 8 digits of a number are typed)
+    ODD_NUMBERS = (
+        ("65 with a digit missing", lambda eight: "65" + eight[:3] + eight[4:]),
+        ("full-width digits, 8 of them", lambda eight: "".join(chr(ord(ch) + 0xFEE0) for ch in eight)),
+        ("full-width digits with 65", lambda eight: "".join(chr(ord(ch) + 0xFEE0) for ch in "65" + eight)),
+        ("cut by a comma", lambda eight: eight[:4] + "," + eight[4:]),
+        ("cut by a slash", lambda eight: eight[:4] + "/" + eight[4:]),
+        ("cut by an underscore", lambda eight: "65" + eight[:4] + "_" + eight[4:]),
+        *((f"cut by {ascii(sign)}", lambda eight, sign=sign: eight[:4] + sign + eight[4:]) for sign in ";:*#'&\\|=~\u00b7\u200b\u2060\uff0f"),
+        ("cut twice", lambda eight: "65/" + eight[:4] + "/" + eight[4:]),
+        ("cut after a word", lambda eight: "HP " + eight[:4] + "/" + eight[4:]),
+        ("65 with a digit missing after a word", lambda eight: "HP 65" + eight[:3] + eight[4:]))
+
+    def test_an_odd_member_number_is_another_mobile_never_an_empty_box(self):
+        foreign = ms.FOREIGN_DIGITS
+        numbers = [(what, typed(ms.local(55))) for what, typed in self.ODD_NUMBERS]
+        numbers += [("9 digits cut by a comma", "123,456789"), ("a foreign number after a word", "WIFE " + foreign), ("the same with a plus and gaps", f"HP +{foreign[:2]} {foreign[2:5]}-{foreign[5:]}")]
+        for what, number in numbers:
+            with self.subTest(what=what):
+                (answer,) = match.decide([online()], [shop(number=number)])
+                self.assertEqual((answer.mobile, answer.result, answer.code), ("other", ASK, "match_other_mobile"))
+                self.assertEqual(one(online(phone=None, name=None, email=MAIL2), shop(number=number)), (SEPARATE, None))  # nothing in common
+
+    def test_the_same_number_typed_oddly_is_asked_never_linked_on_the_mobile_alone(self):
+        for what, typed in self.ODD_NUMBERS:
+            with self.subTest(what=what):
+                self.assertEqual(one(online(), shop(number=typed(ms.local(7)), email=None)), (ASK, "match_near_mobile"))
+        self.assertEqual(one(online(phone=ms.FOREIGN_DIGITS), shop(number="WIFE " + ms.FOREIGN_DIGITS, email=None)), (ASK, "match_near_mobile"))
+
+    def test_a_mobile_box_cut_by_a_slash_is_not_empty(self):
+        cut = ms.local(55)[:4] + "/" + ms.local(55)[4:]
+        self.assertEqual(one(online(), shop(number=NO_PHONE, box=cut)), (ASK, "match_other_mobile"))
+
     def test_a_member_number_that_is_no_phone_stays_an_empty_box(self):
         till = "2" + ms.local(55)  # 9 digits alone: the till's own numbers
-        for number in (till, " " + till + " ", "8" + ms.local(55), "12345678", NO_PHONE, "XB-2024-00123", "AB12-34567", ""):
+        for number in (till, " " + till + " ", "8" + ms.local(55), "12345678", NO_PHONE, "XB-2024-00123", "AB12-34567", "XB123456", "12/34567", "650123", ""):
             with self.subTest(number=number):
                 (answer,) = match.decide([online()], [shop(number=number)])
                 self.assertEqual((answer.mobile, answer.result, answer.code), ("empty", LINK, None))
