@@ -2,8 +2,8 @@
 
 One pure rule: no reads, no writes, no clock. ``decide`` compares the email, the mobile and the name of
 every customer and member it is given and answers ``link``, ``ask`` (a person decides) or, by leaving the
-pair out, separate. The sync uses it for new sign-ups, new AutoCount members and ``link-pair`` when its
-setting ``match_rule_enabled`` is on.
+pair out, separate. The sync uses it for new sign-ups, new AutoCount members, the daily look at everyone
+without a link and ``link-pair`` when its setting ``match_rule_enabled`` is on.
 
 | Email | Mobile | Same or close name | Some word in common | Blank name | Different name |
 |---|---|---|---|---|---|
@@ -94,6 +94,7 @@ class Side:
     linkable_type: bool = True
     link: str = NOT_LINKED
     ours: bool = False  # made by the sync or by the member import
+    was_undone: bool = False  # a link of this side was undone: its partner fitted too, so never a link by itself
 
     def __repr__(self) -> str:  # never render personal data
         return "Side()"
@@ -212,6 +213,31 @@ def _doubt(customer: Side, member: Side, cell: str, email: str, mobile: str, ans
     return None
 
 
+def _slips(digits: str) -> set[str]:
+    """What two numbers share when ``one_slip_or_same`` holds: the number, or it with one digit left out."""
+
+    return {digits, *(digits[:i] + digits[i + 1:] for i in range(len(digits)))}
+
+
+def _marks(side: Side) -> set[tuple[str, str]]:
+    emails = side.emails_in_box | ({side.email} if side.email else set())
+    return {("email", email) for email in emails} | {("mobile", part) for digits in side.digits | side.phones for part in _slips(digits)}
+
+
+def _may_fit(customers: Iterable[Side], members: Iterable[Side]) -> Iterable[tuple[Side, Side]]:
+    """The pairs that share an email or have (almost) the same number, in key order: every other pair is
+    separate by ``TABLE``. Without it a look at everyone compares millions of pairs."""
+
+    holders: dict[tuple[str, str], list[Side]] = {}
+    for member in members:
+        for mark in _marks(member):
+            holders.setdefault(mark, []).append(member)
+    for customer in customers:
+        found = {member.key: member for mark in _marks(customer) for member in holders.get(mark, ())}
+        for key in sorted(found):
+            yield customer, found[key]
+
+
 def _by_key(sides: Iterable[Side]) -> list[Side]:
     unique = set(sides)
     found = {side.key: side for side in unique}
@@ -220,21 +246,20 @@ def _by_key(sides: Iterable[Side]) -> list[Side]:
     return [found[key] for key in sorted(found)]
 
 
-def decide(customers: Iterable[Side], members: Iterable[Side], *, answered: Collection[tuple[str, str]] = frozenset()) -> tuple[Answer, ...]:
+def every_answer(customers: Iterable[Side], members: Iterable[Side], *, answered: Collection[tuple[str, str]] = frozenset()) -> tuple[Answer, ...]:
     """The rule. Give it every record that may fit: a second candidate it is not shown cannot stop a link.
     ``answered``: the (customer key, member key) pairs the owner called NOT SAME or whose link was undone.
 
-    One ``Answer`` per pair that is not separate, in key order, the same for any order of the input. A
-    doubtful pair beside a link is settled by that link and left out."""
+    One ``Answer`` per pair that is not separate, in key order, the same for any order of the input, also
+    for the pairs beside a link: ``unsettled`` leaves those out for the links that are made."""
 
     customers, members = _by_key(customers), _by_key(members)
     holders = Counter(email for m in members if m.active for email in m.emails_in_box | ({m.email} if m.email else set()))
     pairs = {}
-    for customer in customers:
-        for member in members:
-            cell, email, mobile, name = compare(customer, member)
-            if cell != SEPARATE:
-                pairs[customer.key, member.key] = (cell, _doubt(customer, member, cell, email, mobile, answered), email, mobile, name, member.active)
+    for customer, member in _may_fit(customers, members):
+        cell, email, mobile, name = compare(customer, member)
+        if cell != SEPARATE:
+            pairs[customer.key, member.key] = (cell, _doubt(customer, member, cell, email, mobile, answered), email, mobile, name, member.active)
     # An inactive record and a pair the owner answered are no candidates.
     rivals_of_customer, rivals_of_member = {}, {}
     for (c, m), (cell, doubt, *_facts, active) in pairs.items():
@@ -242,6 +267,7 @@ def decide(customers: Iterable[Side], members: Iterable[Side], *, answered: Coll
             rivals_of_customer.setdefault(c, []).append((m, cell))
             rivals_of_member.setdefault(m, []).append((c, cell))
     email_of = {customer.key: customer.email for customer in customers}
+    was_undone = {side.key for side in (*customers, *members) if side.was_undone}
     codes = {}
     for (c, m), (_cell, doubt, email, mobile, _name, _active) in pairs.items():
         if doubt is None:
@@ -250,10 +276,24 @@ def decide(customers: Iterable[Side], members: Iterable[Side], *, answered: Coll
                 others = [cell for cell in others if cell == LINK]  # both facts the same beat a doubt, never a second match
             elif email == SAME and holders[email_of[c]] > 1:
                 others.append(LINK)
-            doubt = SECOND_CANDIDATE if others else None
+            doubt = SECOND_CANDIDATE if others or was_undone & {c, m} else None
         codes[c, m] = doubt
-    linked = [pair for pair, code in codes.items() if code is None]
-    linked_customers, linked_members = {c for c, _ in linked}, {m for _, m in linked}
     return tuple(Answer(c, m, LINK if codes[c, m] is None else ASK, codes[c, m], email, mobile, name)
-                 for (c, m), (_cell, _doubt_code, email, mobile, name, _active) in pairs.items()
-                 if codes[c, m] is None or not (c in linked_customers or m in linked_members))
+                 for (c, m), (_cell, _doubt_code, email, mobile, name, _active) in pairs.items())
+
+
+def unsettled(answers: Iterable[Answer], links: Iterable[tuple[str, str]]) -> tuple[Answer, ...]:
+    """The answers without the doubts that ``links`` settle: the other pairs of a customer or a member that
+    is linked now. Give it only links that are made. A doubt beside a sure pair that nobody links yet must
+    still be asked (#268 row 102)."""
+
+    links = set(links)
+    linked = {key for pair in links for key in pair}
+    return tuple(a for a in answers if (a.customer, a.member) in links or not {a.customer, a.member} & linked)
+
+
+def decide(customers: Iterable[Side], members: Iterable[Side], *, answered: Collection[tuple[str, str]] = frozenset()) -> tuple[Answer, ...]:
+    """``every_answer`` when every link it names is made: a doubtful pair beside a link is settled by it."""
+
+    answers = every_answer(customers, members, answered=answered)
+    return unsettled(answers, [(a.customer, a.member) for a in answers if a.result == LINK])
