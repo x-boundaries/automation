@@ -93,13 +93,13 @@
             {
               "id": "00000000-0000-4117-8c03-000000000005",
               "name": "outcome",
-              "value": "rejected",
+              "value": "={{ $json.valid === false ? 'rejected' : 'failed' }}",
               "type": "string"
             },
             {
               "id": "00000000-0000-4117-8c03-000000000006",
               "name": "reason",
-              "value": "={{ $json.reason }}",
+              "value": "={{ $json.valid === false ? $json.reason : 'AP_STEP_NOT_RUN' }}",
               "type": "string"
             },
             {
@@ -289,12 +289,45 @@
       "onError": "continueErrorOutput"
     },
     {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "00000000-0000-4117-8c03-000000000024",
+              "leftValue": "={{ typeof $json.file_id === 'string' }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "00000000-0000-4117-8c03-000000000025",
+      "name": "File Is Ready",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1760,
+        0
+      ]
+    },
+    {
       "id": "00000000-0000-4117-8c03-000000000015",
       "name": "Write File Content",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [
-        1760,
+        1980,
         0
       ],
       "parameters": {
@@ -346,7 +379,7 @@
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [
-        1980,
+        2200,
         0
       ],
       "parameters": {
@@ -391,7 +424,7 @@
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        2200,
+        2420,
         0
       ],
       "parameters": {
@@ -400,12 +433,47 @@
       "onError": "continueErrorOutput"
     },
     {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "00000000-0000-4117-8c03-000000000026",
+              "name": "outcome",
+              "value": "={{ $json.outcome === 'saved' ? 'saved' : 'failed' }}",
+              "type": "string"
+            },
+            {
+              "id": "00000000-0000-4117-8c03-000000000027",
+              "name": "reason",
+              "value": "={{ $json.outcome === 'saved' ? '' : 'AP_STEP_NOT_RUN' }}",
+              "type": "string"
+            },
+            {
+              "id": "00000000-0000-4117-8c03-000000000028",
+              "name": "file_id",
+              "value": "={{ $json.outcome === 'saved' ? $json.file_id : '' }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "00000000-0000-4117-8c03-000000000029",
+      "name": "Return Saved",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        2640,
+        0
+      ]
+    },
+    {
       "id": "00000000-0000-4117-8c03-000000000021",
       "name": "Return Failed",
       "type": "n8n-nodes-base.set",
       "typeVersion": 3.4,
       "position": [
-        2200,
+        2420,
         440
       ],
       "parameters": {
@@ -420,7 +488,7 @@
             {
               "id": "00000000-0000-4117-8c03-000000000019",
               "name": "reason",
-              "value": "={{ (() => { const err = $json.error; const raw = String((err && typeof err === 'object' ? err.message : err) || $json.message || ''); const found = raw.match(/^AP_[A-Z0-9_]{3,40}/); return found ? found[0] : 'AP_UNEXPECTED'; })() }}",
+              "value": "={{ (() => { const err = $json.error; const raw = String((err && typeof err === 'object' ? err.message : err) || $json.message || 'AP_STEP_NOT_RUN'); const found = raw.match(/^AP_[A-Z0-9_]{3,40}/); return found ? found[0] : 'AP_UNEXPECTED'; })() }}",
               "type": "string"
             },
             {
@@ -444,7 +512,7 @@
         -460
       ],
       "parameters": {
-        "content": "## AP Approvals - Save Queue File\nSaves one small JSON file of the AP posting queue in its private Drive folder (pending/, approved/ or undo/).\n\n**Starts:** called by AP Approvals - Add Row and AP Approvals - Sync Ticks And Results. Never on its own.\n**Input:** `{ folder_id, file_name, content }` (closed). The name is `<row_id>.json`; the content is printable ASCII JSON.\n**Does:** finds the file by name in the folder; creates it, or replaces its content; reads it back (name, folder, size, SHA-256).\n**Answers:** `{ outcome: saved | rejected | failed, reason, file_id }`. Only `saved` means the file is stored as sent.\nThe folder may be in My Drive or a shared drive.\n**Stops:** two files with the same name (AP_QUEUE_FILE_DUPLICATE): move the older one out of the folder; an incomplete Google search (AP_DRIVE_SEARCH_INCOMPLETE): nothing is saved or changed.\nContract: docs/ap_approvals.md.",
+        "content": "## AP Approvals - Save Queue File\nSaves one small JSON file of the AP posting queue in its private Drive folder (pending/, approved/ or undo/).\n\n**Starts:** called by AP Approvals - Add Row and AP Approvals - Sync Ticks And Results. Never on its own.\n**Input:** `{ folder_id, file_name, content }` (closed). The name is `<row_id>.json`; the content is printable ASCII JSON.\n**Does:** finds the file by name in the folder; creates it, or replaces its content; reads it back (name, folder, size, SHA-256).\n**Answers:** `{ outcome: saved | rejected | failed, reason, file_id }`. Only `saved` means the file is stored as sent.\nThe folder may be in My Drive or a shared drive.\n**Stops:** two files with the same name (AP_QUEUE_FILE_DUPLICATE): move the older one out of the folder; an incomplete Google search (AP_DRIVE_SEARCH_INCOMPLETE): nothing is saved or changed.\n**When n8n could not run a step** (AP_STEP_NOT_RUN): the answer is `failed`, although an empty file or the whole file may be there by now. The caller must look before it tells anybody that nothing was sent: Sync sends an empty file again and counts a whole one as sent; Add Row writes no row.\nContract: docs/ap_approvals.md.",
         "height": 400,
         "width": 640
       }
@@ -553,7 +621,7 @@
       "main": [
         [
           {
-            "node": "Write File Content",
+            "node": "File Is Ready",
             "type": "main",
             "index": 0
           }
@@ -589,7 +657,7 @@
       "main": [
         [
           {
-            "node": "Write File Content",
+            "node": "File Is Ready",
             "type": "main",
             "index": 0
           }
@@ -641,7 +709,31 @@
     },
     "Check File Saved": {
       "main": [
-        [],
+        [
+          {
+            "node": "Return Saved",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Return Failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "File Is Ready": {
+      "main": [
+        [
+          {
+            "node": "Write File Content",
+            "type": "main",
+            "index": 0
+          }
+        ],
         [
           {
             "node": "Return Failed",
