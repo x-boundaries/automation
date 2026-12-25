@@ -335,7 +335,7 @@ The finance dashboard is the **XB Performance Hub**, a private claude.ai page. I
 - **The file loads before Home,** so no figure changes after the page has opened.
 
 <a id="from-payout-to-margin"></a>
-**From payout to margin** (`hub_payments.js`, #520 row 96; built 25 Dec 2026, live when the page is next published and the weekly file has the key `payment_reports`, see [The payment reports line by line](../marketplace_returns.md#the-payment-reports-line-by-line)). Marketplace net sales has three tabs, for the month and platform picked:
+**From payout to margin** (`hub_payments.js`; built 25 Dec 2026, live when the page is next published and the weekly file has the key `payment_reports`, see [The payment reports line by line](../marketplace_returns.md#the-payment-reports-line-by-line)). Marketplace net sales has three tabs, for the month and platform picked:
 
 - **From payout to margin** (opens first): SiteGiant's payout, the fees and shipping that came off, the sale in SiteGiant's report, what we count in another way, net sales, fees, cost, and margin after fees. Shopee and Lazada stand side by side. A press on a line shows its steps, each with its reason, and the orders behind it; a press on an order shows every amount SiteGiant has for it.
 - **SiteGiant's columns:** every money column of the two payment reports with its total and what it counts as, and one order by its number. Shopee's stand in the order of the report. Lazada's report changes its order every month, so those stand A to Z. A column without an amount is named under the table.
