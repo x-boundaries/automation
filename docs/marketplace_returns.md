@@ -32,6 +32,8 @@ It is offline and read only: it reads files you exported and writes into one new
 
    Add Shopee's own two files at the end when you have them: `--shopee-files C:\private\income.xlsx C:\private\balance.xlsx`. See [Shopee's own files](#shopees-own-files-an-extra-check).
 
+   For the steps from finance's own total, add the slim copy of the order export: `--sitegiant-orders C:\private\orders-slim.csv`. See [From finance's two exports to our net sales](#from-finances-two-exports-to-our-net-sales).
+
    For the margin per item, add `--sales-feed C:\private\sales_margin_feed.json.gz --stock-receives C:\private\stock-receives-XB05-20261222.csv`. See [Margin per item](#margin-per-item).
 
 5. When the screen says `still open: the Shopee coins the buyer used are not known`, give Shopee's own files, or look those few orders up, and run again. See [Shopee coins](#shopee-coins).
@@ -261,7 +263,7 @@ When an older month is missing too, begin with the month two after it.
 
 #### Going back to an older version of the tool
 
-It refuses a `reported.json` with this key, so it cannot go on from a run of this version. The chain goes on from the last run of the older version.
+It refuses a `reported.json` with this key or with `finance_exports`, so it cannot go on from a run of this version. The chain goes on from the last run of the older version.
 
 - **By hand:** give the result folder of that run as `--previous`.
 - **The weekly job:** `start-from` alone does not work, because the job looks at its newest run first and stops with `last_run_damaged`. Nothing is damaged, so put no folder back from the backup. Do this instead:
@@ -271,6 +273,94 @@ It refuses a `reported.json` with this key, so it cannot go on from a run of thi
   4. When it stops with `hub_has_more`, a run in between Confirmed something. Copy `marketplace_net_sales.json` from the folder of step 2 over the Hub's file, and `run` again.
 
 **It writes nothing when the money does not add up,** in an order or in a month. See [When it stops](#when-it-stops).
+
+### From finance's two exports to our net sales
+
+Finance looks at two exports of SiteGiant: the monthly order export and the marketplace return list. Neither total is our net sales. Every run adds the key `finance_exports` to `marketplace_net_sales.json`: per month and channel the total of the order export, then every step down to our net sales, each with its amount, its orders and a plain reason. The rest of the file stays as it is. **Status:** the Performance Hub does not show it yet. A page for it is built from this section.
+
+**The order export is optional.** Give its slim copy with `--sitegiant-orders`:
+
+- **Only the slim copy, `orders-slim.csv`, never SiteGiant's own file.** That one has buyers' names, phones and addresses. The slim copy has these 25 columns and no other, and the tool refuses a file with one more:
+  `order_id`, `order_status`, `payment_status`, `payment_date`, `currency`, `marketplace`, `marketplace_order_id`, `order_creation_date`, `product_sku`, `isku`, `product_price`, `product_quantity`, `product_total`, `product_status`, `shipping_fee`, `total`, `coupon_amount`, `bundle_amount`, `discount_amount`, `voucher_amount`, `shipping_voucher_amount`, `tax_total`, `product_include_tax`, `other_adjustment_total`, `affiliate_commission_amount`.
+  It uses `marketplace_order_id`, `marketplace`, `order_status`, `order_creation_date`, `total`, `product_status`, `product_total` and `currency`. The others may be left out.
+- **In SiteGiant:** the order export with products, Shopee and Lazada, **all statuses, also Cancelled and Unpaid**, for the whole month by the day the order was made. Make the slim copy at once and delete the full file. An export without any cancelled order of a channel may have been made without them, so its step `cancelled` is "not known", with that reason.
+- **An order number must look like one:** 14 characters for Shopee, starting with the year and month, and 15 digits or more for Lazada. Else the file is refused, because a wrong copy can have a buyer's phone number in that column.
+- **A shop belongs to the channel in its name,** wherever "Shopee" or "Lazada" stands in it. Other shops are left out, and a name with both is refused.
+- **Once per month is enough.** `reported.json` keeps what the tool used of it, so later runs have it without the file. It can also come later, for any month whose return list is kept. A newer export takes its place, but not one that lacks a part of the month.
+- **The weekly job takes no order export.** Give it in a run by hand that goes on from the job's newest result, and give the job that result with `start-from`. From then on the job keeps it.
+
+**Without it** the payment report gives the order totals. For Shopee they are the same. Lazada's payment report leaves out cancelled orders and cancelled items, so those two steps are not known then, and the total is without them.
+
+All amounts are cents with GST. This example has made-up orders:
+
+```json
+"finance_exports": {
+  "version": 1,
+  "gst_percent": 9,
+  "months_missing": [],
+  "order_columns": ["number", "day", "status", "total", "net_sale", "parts"],
+  "months": [{
+    "month": "2026-11",
+    "platform": "Lazada",
+    "starts_from": "order export",
+    "order_export": {"read": true, "why": "", "cents": 20450, "orders": 3, "first_day": "2026-11-01", "last_day": "2026-11-30"},
+    "return_list": {
+      "given_back": {"returns": 1, "rows": 2, "each_once": 4500, "column": 9000},
+      "in_part": {"returns": 0, "rows": 0, "each_once": 0, "column": 0},
+      "not_given_back": {"returns": 1, "rows": 1, "each_once": null, "column": null}
+    },
+    "steps": [
+      {"step": "orders", "says": "Total of SiteGiant's order export", "cents": 20450, "orders": 3, "total": true, "unknown": ""},
+      {"step": "returns", "says": "Given back on SiteGiant's return list, each return once", "cents": -4500, "orders": 1, "total": false, "unknown": ""},
+      {"step": "cancelled", "says": "Cancelled orders", "cents": -5000, "orders": 1, "total": false, "unknown": ""},
+      {"step": "co_fund", "says": "The part of a discount that Lazada pays us", "cents": 900, "orders": 1, "total": false, "unknown": ""},
+      {"step": "more_taken", "says": "More taken back from us than the buyer got: what the platform's voucher or coins had paid goes back too", "cents": -950, "orders": 1, "total": false, "unknown": ""},
+      {"step": "net_sale", "says": "Our net sales with GST", "cents": 10900, "orders": 2, "total": true, "unknown": ""},
+      {"step": "gst", "says": "GST", "cents": -900, "orders": null, "total": false, "unknown": ""},
+      {"step": "net_sales", "says": "Net sales, as the month has them now", "cents": 10000, "orders": null, "total": true, "unknown": ""}
+    ],
+    "orders": [
+      ["2611EXAMPLE001", "2026-11-01", "Completed", 10000, 5450, {"returns": -4500, "co_fund": 900, "more_taken": -950}],
+      ["2611EXAMPLE002", "2026-11-12", "Cancelled", 5000, 0, {"cancelled": -5000}],
+      ["2611EXAMPLE003", "2026-11-30", "Completed", 5450, 5450, {}]
+    ]
+  }]
+}
+```
+
+| Name | What it is |
+| --- | --- |
+| `months_missing` | The months and channels of the file that have no steps, each with `month`, `platform` and `why`. **The page shows the reason,** never 0 |
+| `starts_from` | `order export` or `payment report`: where the first step comes from |
+| `order_export` | Whether it was used (`read`), and `why` not. Then its amounts are `null` |
+| `return_list` | The returns of the month's orders: `given_back`, `in_part` (some items of the return were given back) and `not_given_back` (cancelled, refused, closed or undecided). `each_once` counts each return once. **`column` is what the list's refund column adds up to: too high,** because the list repeats the refund of the whole return on every item. `null`: a refund or a day on the list cannot be read |
+| `steps` | From the first total to our net sales, in this order. A step with `"total": true` is where the ones before it lead, the others are added up. A step that no order has is left out. **`says` can differ from month to month,** so the page shows it as it is |
+| `unknown` | Why there can be more than the step shows. When nothing of it is known, `cents` and `orders` are `null`. **The page then shows "not known" with this reason** |
+| `orders` | Every order behind the steps, by the names in `order_columns`. `total` plus its `parts` is its `net_sale`. `parts` has the name of a step and the order's amount in it, and is empty when nothing differs |
+
+| Step | What it is |
+| --- | --- |
+| `returns` | What buyers got back, by the return list |
+| `only_on_list` | The same of an order that no other file has, so it is taken out again |
+| `cancelled`, `lost` | Orders without a sale: cancelled, or a lost or damaged parcel |
+| `shipping` | What the buyer paid for shipping |
+| `cancelled_items` | Items cancelled inside an order that went on. The export's total still has them |
+| `platform_voucher` | Shopee's own voucher, where the order total is without it |
+| `rebate`, `co_fund` | What the platform pays towards a discount. It is our sale |
+| `more_taken` | The platform took back more than the buyer got. What its voucher or coins had paid goes back too. The files do not prove this for every single order, so it has a limit: together with the refund it is never more than the price of the returned goods on AutoCount's invoice, plus the order's rebate. What is above that is `not_explained` |
+| `less_taken` | The list has the return, and the platform has not taken back all of it yet. A refund that the payment report shows is never in it |
+| `in_part` | One return with items that were given back and items that were not. Every row has the refund of all of them, so the amount is from the payment report, with the same limit as `more_taken`. When nothing was taken back yet, `unknown` says of how many orders |
+| `report_refund` | The payment report has a refund, and the list has no return that was given back |
+| `shopee_took` | Only [Shopee's own files](#shopees-own-files-an-extra-check) show it |
+| `never_loaded` | SiteGiant never got the amounts, so AutoCount's net sale is used |
+| `no_amounts` | The amounts are still to come. The order counts as 0 until then |
+| `not_in_report`, `not_in_export` | Only one of the two files has the order |
+| `not_explained` | **No reason was found.** The page shows it as a line of its own, with its orders. Nothing is made to fit |
+
+- **A refund that the payment report does not have yet, or not all of,** is valued by [our own rules](#how-old-orders-settle). `more_taken`, `less_taken` and `in_part` then say in `says` for how many of their orders the amount is our own value. The order's `why` in `payment_reports` names each of them.
+- **The last three steps** are the ones of [the payment reports line by line](#the-payment-reports-line-by-line).
+- **A month that does not add up to the cent is left out as a whole,** and so is one with a return whose refund is not clear. It is in `months_missing` with its reason, and the rest of the file is written as always.
+- **Earlier months** stay as the run that read them last found them. A month that an older version read last is in `months_missing` until it is [read again](#bringing-the-earlier-months-in).
 
 ### What it writes
 
@@ -285,8 +375,8 @@ It refuses a `reported.json` with this key, so it cannot go on from a run of thi
 | `not_final.csv` | What can still move, per month and channel: the number of orders, the amount, and whether it is `taken out` of the net sales figure, `still in` it or `not in it yet`. No line means that these exports show nothing open, as long as the screen shows no `CHECK` line and the exit code is 0. A buyer can still start a new return, so it does not mean that the month can never change |
 | `shopee_own_files.csv` | Every Shopee order for which Shopee's own files show money taken back, or differ from each other: the amount, what it is, and what came off net sales for it |
 | `late_changes.csv` | Every order whose net sale is not what the last run reported, and what changed |
-| `marketplace_net_sales.json` | The same figures and marks for the Performance Hub, page Sales & margin, view Marketplace net sales. Copy it into the finance folder that the Hub reads; this tool does not copy it, [the weekly job](#the-weekly-job) does. It also says from and up to which day Shopee's own files were checked. It has [the payment reports line by line](#the-payment-reports-line-by-line), and with `--sales-feed` the [margin per item](#margin-per-item) too. It has order numbers and cost, so finance only |
-| `reported.json` | What this run reported, what is Confirmed, the Shopee coins known so far, what Shopee's own files showed, each order's money in SiteGiant, every line of its payment reports, and a checksum of each SiteGiant file that this run and the runs before it read, for the next run. Do not edit it |
+| `marketplace_net_sales.json` | The same figures and marks for the Performance Hub, page Sales & margin, view Marketplace net sales. Copy it into the finance folder that the Hub reads; this tool does not copy it, [the weekly job](#the-weekly-job) does. It also says from and up to which day Shopee's own files were checked. It has [the payment reports line by line](#the-payment-reports-line-by-line), the steps [from finance's two exports](#from-finances-two-exports-to-our-net-sales), and with `--sales-feed` the [margin per item](#margin-per-item) too. It has order numbers and cost, so finance only |
+| `reported.json` | What this run reported, what is Confirmed, the Shopee coins known so far, what Shopee's own files showed, each order's money in SiteGiant, every line of its payment reports, the days and refunds of the return list, what the tool used of the order export, and a checksum of each SiteGiant file that this run and the runs before it read, for the next run. Do not edit it |
 
 The screen shows counts and dates only. Exit codes are the same as for the other check: 0 every order has a reason, 1 at least one has none, 2 stopped and nothing written.
 
@@ -420,7 +510,16 @@ An order with several causes is named after its return, and the note lists each 
 - **`the items of ... do not add up`, or `the items of <month> are ... away from the month's net sales`:** a fault in the tool, not in the files. Nothing was written. Run without `--sales-feed` until it is found.
 - **`SiteGiant's lines of <channel> order ... do not add up in <month>`, or `the orders of <month> are not the month's net sales`:** the lines of [a payment report](#the-payment-reports-line-by-line) do not lead to our net sales. A fault in the tool, not in the files. Nothing was written, and no option leaves this part out.
 
+- **`<n> columns that are not on the list of the slim copy`:** the file given with `--sitegiant-orders` can hold customers' details. Nothing of it was used or shown. Take out every column that is not in [the list](#from-finances-two-exports-to-our-net-sales).
+- **`<file> row <n>: <column> is not ...`:** a cell of the slim copy does not hold what its column says, for example because the cells moved by one. The message does not show the cell. Make the slim copy again.
+- **`order ..<4 characters> is there with two different days, statuses or totals`:** two order exports of different days were given. Keep only the newest.
+
 These `CHECK` lines on the screen do not stop the run:
+
+- **`CHECK: <month> <channel>: <n> orders are not explained`:** their order total does not lead to our net sale by any known reason. The month's net sales do not depend on it. Look at the orders under `not_explained` in [the file](#from-finances-two-exports-to-our-net-sales).
+- **`CHECK: <month> <channel>: no steps from finance's two exports, because ...`:** only these steps are missing. The figures of the month are right.
+- **`CHECK: the order export of <month> <channel> has no order for <days>: the one of an earlier run counts`:** the new file is not the whole month. Export the whole month again.
+- **`CHECK: the order export has orders of <month> <channel>, and no run with this tool read that month`:** [bring that month in](#bringing-the-earlier-months-in), and give its order export then.
 
 - **`CHECK: the payment report lines of <months> are not in the file`:** an older version of the tool read those months last. The figures are right, only [the lines](#the-payment-reports-line-by-line) are missing. [Bring them in](#bringing-the-earlier-months-in).
 - **`CHECK: <n> orders changed after Confirmed`:** see `changed_after_confirmed.csv`. Tell finance, because the Confirmed figure was already in use.
@@ -746,7 +845,7 @@ A credit note typed on the wrong order leaves the real refund looking open, and 
 - A cancelled order whose invoice and credit note cancel out. It does count when Shopee shows a smaller refund before the payout, because then it was not cancelled.
 - A Shopee order that came back whole, when each credit note names items at the invoice's price and has no discount that the invoice lacks. The rest of that refund is still open, so the order needs that credit note itself. It does count with a refund line on the invoice, or when Shopee paid us for the order or gave money back: then the sale may stand after all.
 
-**When Shopee gave the refund back** (a plus amount under a refund type, also when another refund of the order stays taken, or a refund paid to us), the sale may stand even though the credit notes cover the whole refund. So they can belong to another order. Compensation for a lost parcel is different: the goods are gone, and a credit note for the whole refund is right.
+**When Shopee gave a refund back, or a part of one** (a plus amount under a refund type, also when another refund of the order stays taken, or a refund paid to us), the sale may stand even though the credit notes cover the whole refund. So they can belong to another order. Compensation for a lost parcel is different: the goods are gone, and a credit note for the whole refund is right.
 
 In all these cases every `Exact match` the credit note could belong to is `Held`:
 
