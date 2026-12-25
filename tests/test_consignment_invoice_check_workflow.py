@@ -1,6 +1,6 @@
 """Offline contracts for the inactive consignment invoice check export (#117 B2).
 
-Node executes the committed Code-node JavaScript, the error alert expression and the shared sender's own
+Node executes the committed Code-node JavaScript, the error expressions and the shared sender's own
 `Validate Alert Request` node against synthetic Gmail threads, invoice text in the layout of an invoice made
 in Xero, fake sales report rows and mocked Google Drive answers. Every supplier, address (example.com),
 invoice number, item and amount below is invented. Nothing imports, activates or executes an n8n workflow,
@@ -41,9 +41,12 @@ ALLOWED_TYPES = {
     "n8n-nodes-base.stickyNote", "n8n-nodes-base.manualTrigger",
 }
 LOOP = "One Email At A Time"
-ALERT = "Build Error Alert"
+STOPPED = "Note Stopped Email"  # an email that stops: its id and a fixed code, then the loop goes on
+REPORT = "Report Problems After Filing"  # the one alert, after the last email
+# Several files go through these at once: a file that fails stays in its place, and the next Code step stops the email.
+FILE_STEPS = {"Start Drive Upload", "Upload File Bytes", "Read Back Stored Files"}
 # Gmail labels and the trial copy after filing (#117 G1-T): tests/test_intake_after_filing_chain.py.
-# Their failures are noted on the email (Note ... Problem), never sent to the error alert mid-batch.
+# Their failures are noted on the email (Note ... Problem), never a stop.
 AFTER_FILING_GMAIL = {"List Mailbox Labels": "GET", "Create Gmail Label": "POST", "Label And Archive Email": "POST"}
 AFTER_FILING_SOFT = {"List Mailbox Labels", "Find Labels To Create", "One Item Per Missing Label",
                      "Collect Created Labels", "Label And Archive Email", "Check Labels Applied", "Send Trial Copy",
@@ -120,6 +123,8 @@ XLSX = ("Consignor sales Oct 2026.xlsx", "application/vnd.openxmlformats-officed
 PDF = ("INV-0042.pdf", "application/pdf", 2048)
 LOGO = ("logo.png", "image/png", 3000)
 DAY_MS = 24 * 60 * 60 * 1000
+# Our sales report email as a reply quotes it; %s is the day.
+QUOTED = f"On %s, Shop Reports <{REPORTER}> wrote:\n> Please send your invoice for October.\n"
 
 
 def report_named(name: str) -> tuple:
@@ -195,13 +200,14 @@ const cases = JSON.parse(fs.readFileSync(casesPath, 'utf8'));
       if (c.expression) {
         const value = node.parameters.assignments.assignments.find((a) => a.name === c.expression).value;
         if (!value.startsWith('={{') || !value.endsWith('}}')) throw new Error('not an expression');
-        output = new Function('$json', '$', '$execution', 'return (' + value.slice(3, -2) + ');')(input[0].json, $, { id: c.execution_id });
+        output = new Function('$json', '$', 'return (' + value.slice(3, -2) + ');')(input[0].json, $);
       } else if (c.field) {
         const value = c.field.split('.').reduce((v, key) => v[key], node.parameters);
         if (!value.startsWith('={{') || !value.endsWith('}}')) throw new Error('not an expression');
         output = new Function('$json', '$', 'return (' + value.slice(3, -2) + ');')(input[0].json, $);
       } else {
-        output = await runCodeStep(node.parameters.jsCode, { $input: { all: () => input, first: () => input[0] }, $ });
+        output = await runCodeStep(node.parameters.jsCode, { $input: { all: () => input, first: () => input[0] }, $,
+          $execution: { id: c.execution_id } });
       }
       results.push({ ok: true, output });
     } catch (error) {
@@ -349,17 +355,23 @@ def drive(*files) -> dict:
 
 
 def stored(kind: str, key: str, sha: str, result: str = "MATCH", copy: str = "1", month: str = "2026-10",
-           ref: str | None = None) -> dict:
+           ref: str | None = None, sound: bool = True) -> dict:
+    """A file as Drive lists it: with Google's own checksum, which is the fingerprint kept with a sound copy."""
+    kept = sha if kind == "INVOICE" else "d" * 64
     properties = {"consignKey": key, "consignKind": kind, "consignResult": result, "consignSha256": sha,
                   "consignMonth": month, "consignCopy": copy}
     if ref is not None:
         properties["consignRef"] = ref
-    return {"id": "FILE_" + kind + copy, "name": "x", "trashed": False, "properties": properties}
+    if kind == "CHECK":
+        properties["consignNoteSha256"] = kept
+    return {"id": "FILE_" + kind + copy, "name": "x", "trashed": False, "properties": properties,
+            "sha256Checksum": kept if sound else "0" * 64}
 
 
 def as_filed(prepared: list[dict], prefix: str = "FILE") -> dict:
     """The Drive search answer after an earlier run stored these files (ids FILE0, FILE1... as in upload_round)."""
     return drive(*[{"id": prefix + str(i), "name": p["json"]["upload"]["name"], "trashed": False,
+                    "sha256Checksum": p["json"]["upload"]["sha256"],
                     "properties": p["json"]["upload"]["properties"]} for i, p in enumerate(prepared)])
 
 
@@ -434,7 +446,8 @@ class ExportContractTests(unittest.TestCase):
             self.assertIs(options["redirect"]["redirect"]["followRedirects"], False, node["name"])
             self.assertIs(options["response"]["response"]["neverError"], True, node["name"])
             self.assertLessEqual(options["timeout"], 150000, node["name"])
-            self.assertEqual(node["onError"], "continueErrorOutput", node["name"])
+            self.assertEqual(node["onError"], "continueRegularOutput" if node["name"] in FILE_STEPS else "continueErrorOutput",
+                             node["name"])
             url = params["url"]
             if params["nodeCredentialType"] == "gmailOAuth2":
                 self.assertEqual(params["method"], "GET", node["name"])
@@ -455,11 +468,12 @@ class ExportContractTests(unittest.TestCase):
         search = {p["name"]: p["value"] for p in self.nodes["Look For Earlier Copies"]["parameters"]["queryParameters"]["parameters"]}
         self.assertEqual(search["supportsAllDrives"], "true")
         self.assertEqual(search["includeItemsFromAllDrives"], "true")
+        self.assertIn("sha256Checksum", search["fields"])
 
     def connections(self, name: str) -> list[list[str]]:
         return [[c["node"] for c in out] for out in self.workflow["connections"].get(name, {"main": []})["main"]]
 
-    def test_every_failure_reaches_one_error_alert_and_stops(self) -> None:
+    def test_every_failure_is_noted_on_the_email_and_reported_once(self) -> None:
         for node in self.workflow["nodes"]:
             if node.get("onError") == "continueErrorOutput":
                 outputs = self.connections(node["name"])
@@ -470,9 +484,16 @@ class ExportContractTests(unittest.TestCase):
                 if node["name"] in AFTER_FILING_APPROVAL:
                     self.assertEqual(outputs[1], ["Note Approval Row Problem"], node["name"])
                     continue
-                self.assertEqual(outputs[1], [ALERT], node["name"])
+                self.assertEqual(outputs[1], [STOPPED], node["name"])
                 self.assertTrue(outputs[0], node["name"])
-        self.assertEqual(self.connections(ALERT), [["Send Ops Alert"]])
+            elif node["type"] == "n8n-nodes-base.code":
+                self.assertTrue(node["name"] == REPORT or node["name"].endswith(" Problem"), node["name"])
+        self.assertEqual(self.connections(STOPPED), [[LOOP]])
+        # n8n runs a Set step itself, so it still works when its runner cannot run Code steps.
+        self.assertEqual((self.nodes[STOPPED]["type"], self.nodes[STOPPED]["executeOnce"]), ("n8n-nodes-base.set", True))
+        self.assertEqual([name for name in self.nodes if "Send Ops Alert" in sum(self.connections(name), [])], [REPORT])
+        for name in FILE_STEPS:
+            self.assertEqual(len(self.connections(name)), 1, name)
         self.assertEqual(self.connections("Send Ops Alert"), [["End Run As Failed"]])
         ops = self.nodes["Send Ops Alert"]["parameters"]
         self.assertEqual(ops["workflowInputs"]["value"]["system"], SYSTEM)
@@ -489,7 +510,9 @@ class ExportContractTests(unittest.TestCase):
         self.assertEqual(self.connections("Invoice PDF To Read"), [["Download Invoice Attachment"], ["Check Invoice"]])
         self.assertEqual(self.connections("Report Attached"), [["Download Report Attachment"], ["Check Invoice"]])
         # Nothing new to file still asks for the notice (held as NOTICE_DUPLICATE when it was sent before).
-        self.assertEqual(self.connections("Anything To File"), [["Start Drive Upload"], ["Send Result To Accounts"]])
+        self.assertEqual(self.connections("Anything To File"), [["Start Drive Upload"], ["Notice To Send"]])
+        self.assertEqual(self.connections("Verify Stored Files")[0], ["Notice To Send"])
+        self.assertEqual(self.connections("Notice To Send"), [["Send Result To Accounts"], [STOPPED]])
         # Accounts told: the email's Gmail labels and the trial copy come next, then the loop.
         self.assertEqual(self.connections("Check Notice Sent")[0], ["Plan Gmail Labels"])
 
@@ -526,17 +549,20 @@ class ExportContractTests(unittest.TestCase):
                      "Run Again For One Email", "Email To Run Again", "## After filing", "gmail_label",
                      "Automation/Needs review", "trial_copy", "INTAKE_TRIAL", "run_failed:gmail_label_failed",
                      "run_failed:trial_copy_failed", "Label And Archive Email", "## Prices from the price list",
-                     "price_source", "price_list_file_id", "consign_price_list_invalid", "consign_price_list_read_failed"):
+                     "price_source", "price_list_file_id", "consign_price_list_invalid", "consign_price_list_read_failed",
+                     "consign_no_result", "run_failed:several_causes", "REPORT_DATE_UNKNOWN", "MONTH_HAS_HELD_BILL"):
             self.assertIn(word, runbook)
         ci = CI.read_text(encoding="utf-8")
         for path in ("n8n-workflows/consignment_invoice_check.workflow.json",
                      "tests/test_consignment_invoice_check_workflow.py", "docs/consignment_invoice_check.md",
                      "n8n-workflows/ops_alert_email.workflow.json", "n8n-workflows/README.md",
                      "n8n-workflows/accounts_notice_email.workflow.json", "tests/test_intake_after_filing_chain.py",
+                     "tests/test_consignment_whole_runs.py", "tests/intake_whole_run.js",
                      "n8n-workflows/scripts/validate-n8n-workflows.cjs", "n8n-workflow-policy.json",
                      ".github/workflows/consignment-invoice-check-tests.yml"):
             self.assertIn(f'- "{path}"', ci)
-        self.assertIn("python -m unittest tests.test_consignment_invoice_check_workflow tests.test_intake_after_filing_chain", ci)
+        self.assertIn("python -m unittest tests.test_consignment_invoice_check_workflow tests.test_intake_after_filing_chain "
+                      "tests.test_consignment_whole_runs", ci)
 
 
 class PairingTests(unittest.TestCase):
@@ -617,7 +643,7 @@ class PairingTests(unittest.TestCase):
     def test_forward_by_a_listed_colleague_is_accepted_and_marked(self) -> None:
         body = ("FYI\n\n---------- Forwarded message ---------\n"
                 f"From: Consignor Accounts <{SUPPLIER_ADDR}>\nDate: Thu, 5 Nov 2026 at 11:00\n"
-                f"Subject: RE: {SUBJECT}\nTo: Shop Reports <{REPORTER}>\n")
+                f"Subject: RE: {SUBJECT}\nTo: Shop Reports <{REPORTER}>\n\n" + QUOTED % "Tue, 3 Nov 2026 at 10:00")
         forward = message(INVOICE_ID, INVOICE_MS, f"Buyer <{FORWARDER}>", "Fwd: RE: " + SUBJECT,
                           attachments=(PDF, XLSX), plain=body)
         (item,) = ok(pair(thread(forward)))
@@ -625,7 +651,7 @@ class PairingTests(unittest.TestCase):
         self.assertEqual(d["route"], "CHECK")
         self.assertIs(d["from_forward"], True)
         self.assertEqual(d["notes"], ["FROM_FORWARD", "REPORT_FROM_FORWARD"])
-        self.assertEqual(d["report"]["message_id"], INVOICE_ID)
+        self.assertEqual((d["report"]["message_id"], d["problems"]), (INVOICE_ID, []))
         # Not a listed forwarder, or the quoted sender is not the supplier: ignored.
         stranger = message(INVOICE_ID, INVOICE_MS, f"Clerk <clerk@{INTERNAL}>", "Fwd: RE: " + SUBJECT,
                            attachments=(PDF,), plain=body)
@@ -639,6 +665,56 @@ class PairingTests(unittest.TestCase):
                            attachments=(PDF, XLSX), plain=body, auth_header=auth(INTERNAL, "fail"))
         (item,) = ok(pair(thread(unproven)))
         self.assertEqual((item["json"]["route"], item["json"]["problems"]), ("NOTE_ONLY", ["FORWARD_NOT_PROVEN"]))
+
+    def forwarded(self, body: str, *earlier: dict, **kw) -> dict:
+        """What is read from a colleague's forward that holds the invoice and the sales report, sent on 5 Nov."""
+        head = (f"---------- Forwarded message ---------\nFrom: Consignor Accounts <{SUPPLIER_ADDR}>\n"
+                f"Date: Thu, 5 Nov 2026 at 09:00\nSubject: RE: {SUBJECT}\nTo: Shop Reports <{REPORTER}>\n\nHere it is.\n\n")
+        forward = message(INVOICE_ID, INVOICE_MS, f"Buyer <{FORWARDER}>", "Fwd: RE: " + SUBJECT, attachments=(PDF, XLSX),
+                          plain=head + body, **kw)
+        (item,) = ok(pair(thread(*earlier, forward)))
+        return item["json"]
+
+    def test_a_forwarded_report_counts_from_the_day_it_was_first_sent(self) -> None:
+        """#197 row 51: the forward's own day (5 Nov) says nothing about the month being over."""
+        outlook = "From: Shop Reports <%s>\nSent: %%s\nTo: Consignor Accounts\nSubject: %s\n\nPlease invoice.\n" % (REPORTER, SUBJECT)
+        early, fine, unknown = ["REPORT_MONTH_OPEN"], [], ["REPORT_DATE_UNKNOWN"]
+        for name, body, problems, day in (
+                ("Gmail, open month", QUOTED % "Wed, 28 Oct 2026 at 10:00", early, "2026-10-28"),
+                ("Gmail, month first", QUOTED % "Wed, Oct 28, 2026 at 10:00 AM", early, "2026-10-28"),
+                ("Gmail, line broken", "> " + (QUOTED % "Wed, 28 Oct 2026 at 10:00").replace("Shop Reports ", "Shop Reports\n> "),
+                 early, "2026-10-28"),
+                ("Outlook, open month", outlook % "Wednesday, 28 October 2026 10:00 AM", early, "2026-10-28"),
+                ("Outlook, month over", outlook % "Tuesday, November 3, 2026 10:00 AM", fine, "2026-11-03"),
+                ("sent twice", outlook % "3 November 2026 10:00" + "\n" + outlook % "28 October 2026 10:00", early, "2026-10-28"),
+                ("day in numbers only", outlook % "03/11/2026 10:00", unknown, ""),
+                ("one of two in numbers only", outlook % "3 November 2026" + "\n" + outlook % "10/12/2026", unknown, ""),
+                ("no trace of our email", "", unknown, ""),
+                ("only the supplier's own email", (QUOTED % "Tue, 3 Nov 2026 at 10:00").replace(REPORTER, SUPPLIER_ADDR), unknown, ""),
+                ("our email about another month", (outlook % "3 November 2026").replace("Oct 2026", "Sep 2026"), unknown, ""),
+                ("a day after the forward", outlook % "6 November 2026 10:00", unknown, "")):
+            with self.subTest(name):
+                d = self.forwarded(body)
+                self.assertEqual((d["problems"], d["report"]["date_sgt"], d["route"]), (problems, day, "CHECK"))
+        # Our own report email in the same thread says it too, and the earliest day counts.
+        for when, problems in ((REPORT_MS, []), (REPORT_MS - 10 * DAY_MS, early)):
+            self.assertEqual(self.forwarded("", report_message(when_ms=when))["problems"], problems)
+        self.assertEqual(self.forwarded(outlook % "3 November 2026", report_message(when_ms=REPORT_MS - 10 * DAY_MS))["problems"], early)
+
+    def test_a_forwarded_report_of_an_open_month_is_never_a_match(self) -> None:
+        for day, result, reasons in (("Wed, 28 Oct 2026 at 10:00", "CANNOT_CHECK", ["REPORT_MONTH_OPEN"]),
+                                     ("28/10/2026 10:00", "CANNOT_CHECK", ["REPORT_DATE_UNKNOWN"]),
+                                     ("Tue, 3 Nov 2026 at 10:00", "MATCH", [])):
+            check = check_through(self.forwarded(QUOTED % day), invoice_text(), report_rows())
+            self.assertEqual((check["json"]["result"], check["json"]["reasons"]), (result, reasons), day)
+            items = ok(decide(check))
+            FilingTests.assert_notice_limits(self, items[0]["json"]["summary"]["notice"])
+            if "REPORT_DATE_UNKNOWN" in reasons:
+                self.assertIn("does not show on which day our sales report was first emailed", note_text(items[-1]))
+                self.assertIn("emailed on a day the forward does not show", note_text(items[-1]))
+        # The invoice may not be older than that day either, as for a report in our own email.
+        check = check_through(self.forwarded(QUOTED % "Tue, 3 Nov 2026 at 10:00"), invoice_text(date="2 Nov 2026"), report_rows())
+        self.assertEqual((check["json"]["result"], check["json"]["reasons"]), ("MISMATCH", ["INVOICE_BEFORE_REPORT"]))
 
     def report_problems(self, name: str, config: dict | None = None, **report) -> list[str]:
         (item,) = ok(pair(thread(report_message(attachments=(report_named(name),), **report), invoice_message()), config))
@@ -796,10 +872,10 @@ class CheckTests(unittest.TestCase):
         self.assertEqual((c["invoice"]["subtotal_cents"], c["report_total_cents"]), (31850, 31850))
         self.assertEqual(c["invoice"]["line_count"], 3)
         self.assertEqual(c["consign_key"], SUPPLIER + "-INV-0042")
-        # This invoice's own files, and the files of every MATCH of the same month.
+        # This invoice's own files, and every check note of the same month.
         self.assertEqual(c["drive_query"], f"'{FOLDER}' in parents and (properties has {{ key='consignKey' and "
                                            f"value='{SUPPLIER}-INV-0042' }} or (properties has {{ key='consignMonth' and "
-                                           "value='2026-10' } and properties has { key='consignResult' and value='MATCH' }))"
+                                           "value='2026-10' } and properties has { key='consignKind' and value='CHECK' }))"
                                            " and trashed = false")
 
     def test_one_quantity_off_lists_the_line(self) -> None:
@@ -1118,8 +1194,11 @@ class FilingTests(unittest.TestCase):
         self.assertIn("(INV-0041) was already filed as MATCH", text)
 
     def test_other_files_do_not_block_the_months_first_match(self) -> None:
-        others = {"another month": self.other_match(month="2026-09"), "a refused invoice": self.other_match(result="MISMATCH"),
-                  "not checked": self.other_match(result="CANNOT_CHECK"), "another supplier": self.other_match(supplier="Example Other"),
+        others = {"another month": self.other_match(month="2026-09"), "held in another month": self.other_match(
+                      result="MISMATCH", month="2026-09"), "another supplier": self.other_match(supplier="Example Other"),
+                  "held, another supplier": self.other_match(supplier="Example Other", result="MISMATCH"),
+                  "this PDF, when its number could not be read": dict(self.other_match(result="CANNOT_CHECK"), properties=dict(
+                      self.other_match(result="CANNOT_CHECK")["properties"], consignKey=SUPPLIER + "-gmail-" + INVOICE_ID, consignSha256=self.sha)),
                   "in the bin": dict(self.other_match(), trashed=True), "a stopped run's PDF": dict(
                       self.other_match(), properties=dict(self.other_match()["properties"], consignKind="INVOICE")),
                   "no properties": {"id": "X", "name": "x", "trashed": False}}
@@ -1128,9 +1207,107 @@ class FilingTests(unittest.TestCase):
             self.assertEqual(items[0]["json"]["summary"]["result"], "MATCH", name)
             self.assertEqual(items[0]["json"]["upload"]["name"], f"Oct 2026 - {SUPPLIER} - Invoice INV-0042.pdf", name)
 
+    def test_a_held_bill_of_the_month_holds_the_next_one(self) -> None:
+        """#197 row 54: a person may have keyed the held bill by hand, so a second bill is never a MATCH unnoticed."""
+        held = {"MISMATCH": self.other_match(result="MISMATCH"), "CANNOT_CHECK": self.other_match(result="CANNOT_CHECK"),
+                "a note that does not count as filed": self.other_match(result="MISMATCH", sound=False)}
+        for name, file in held.items():
+            for check in (self.match, list_checked()):
+                with self.subTest(name):
+                    items = ok(decide(check, drive(file)))
+                    summary = items[0]["json"]["summary"]
+                    self.assertEqual((summary["result"], summary["notice"]["kind"]), ("MISMATCH", "CONSIGN_REVIEW"))
+                    for text in (note_text(items[-1]), "\n".join(summary["notice"]["lines"])):
+                        self.assertIn(" - Another invoice of this supplier (INV-0041) was filed for this sales month and held for "
+                                      "a person, who may have keyed it by hand.", text)
+                        self.assertIn("Next step: First find out whether that other invoice of this month was keyed by hand", text)
+                    self.assert_notice_limits(summary["notice"])
+        # It is held for good: the same email again gives the same notice.
+        stopped = ok(decide(self.match, drive(held["MISMATCH"])))
+        answer = as_filed(stopped)
+        answer["json"]["body"]["files"].append(held["MISMATCH"])
+        (again,) = ok(decide(self.match, answer))
+        said = stopped[0]["json"]["summary"]["notice"]
+        self.assertEqual((again["json"]["kind"], again["json"]["ref"]), (said["kind"], said["ref"]))
+        self.assertEqual(again["json"]["lines"][:len(said["lines"])], said["lines"])
+        # A month that also has a MATCH: that one is named, as before.
+        lines = ok(decide(self.match, drive(held["MISMATCH"], self.other_match(number="INV-0040"))))[0]["json"]["summary"]["notice"]["lines"]
+        self.assertIn("(INV-0040) was already filed as MATCH", "\n".join(lines))
+
+    def test_a_bill_that_cannot_be_checked_also_names_the_held_one(self) -> None:
+        unread = thread(report_message(attachments=(report_named("report.xlsx"),)), invoice_message())
+        items = ok(decide(checked(answer=unread), drive(*[self.other_match(number=f"INV-003{i}", result="MISMATCH") for i in range(5)],
+                                                        self.other_match(number="gmail-a1b2c3d4e5f60009", result="CANNOT_CHECK"))))
+        self.assertEqual(items[0]["json"]["summary"]["result"], "CANNOT_CHECK")
+        self.assertIn("(INV-0030, INV-0031, INV-0032 and 3 more) was filed for this sales month and held", note_text(items[-1]))
+        one = ok(decide(checked(answer=unread), drive(self.other_match(number="gmail-a1b2c3d4e5f60009", result="CANNOT_CHECK"))))
+        self.assertIn("(number not read)", note_text(one[-1]))
+
+    def test_the_late_email_names_the_used_number_and_the_month(self) -> None:
+        """#197 row 55: a used number, a matched month and a run that stopped before its email, all together."""
+        dearer = [(code, desc, qty, price + (0.02 if i == 0 else 0)) for i, (code, desc, qty, price) in enumerate(LINES)]
+        unread = thread(report_message(attachments=(report_named("report.xlsx"),)), invoice_message())
+        used = [stored("INVOICE", self.key, "b" * 64, "MATCH", month="2026-09"), stored("CHECK", self.key, "b" * 64, "MATCH", month="2026-09")]
+        number, month = "This invoice number was already filed for this supplier with a different PDF.", "(INV-0041) was already filed as MATCH"
+        for name, check in (("would be a MATCH", self.match), ("MISMATCH", checked(text=invoice_text(dearer))),
+                            ("CANNOT_CHECK", checked(answer=unread))):
+            for later in (check, checked(answer=unread)):
+                with self.subTest(name, differs=later is not check):
+                    others = [*used, self.other_match()]
+                    stopped = ok(decide(check, drive(*others)))
+                    answer = as_filed(stopped)
+                    answer["json"]["body"]["files"] += others
+                    (again,) = ok(decide(later, answer))
+                    self.assertEqual((again["json"]["store"], again["json"]["kind"]), (False, "CONSIGN_REVIEW"))
+                    text = "\n".join(again["json"]["lines"])
+                    self.assertIn(number, text)
+                    self.assertIn(month, text)
+                    self.assertEqual(text.count(number), 1)
+                    self.assert_notice_limits(again["json"])
+
+    def test_a_copy_counts_as_filed_only_with_the_checksum_kept_with_it(self) -> None:
+        """#197 row 109: a half-stored or changed file is stored again, under the same name."""
+        ref = "consign:Example_Consignor-INV-0042"
+        pdf, note = (lambda **kw: stored("INVOICE", self.key, self.sha, ref=ref, **kw)), (lambda **kw: stored("CHECK", self.key, self.sha, ref=ref, **kw))
+        without = {k: v for k, v in pdf().items() if k != "sha256Checksum"}
+        unkept = note()
+        del unkept["properties"]["consignNoteSha256"]
+        for name, files, kinds in (("both sound", [pdf(), note()], []), ("the PDF is not", [pdf(sound=False), note()], ["INVOICE", "CHECK"]),
+                                   ("no checksum yet", [without, note()], ["INVOICE", "CHECK"]),
+                                   ("the note is not", [pdf(), note(sound=False)], ["CHECK"]),
+                                   ("a note without its fingerprint", [pdf(), unkept], ["CHECK"]),
+                                   ("an unsound copy next to a sound one", [pdf(sound=False), pdf(), note()], [])):
+            with self.subTest(name):
+                items = ok(decide(self.match, drive(*files)))
+                self.assertEqual([i["json"]["kind"] for i in items if i["json"]["store"]], kinds)
+                if not kinds:
+                    self.assertEqual(items[0]["json"]["skip_reason"], "ALREADY_FILED")
+                    continue
+                self.assertNotIn("(2)", items[0]["json"]["upload"]["name"])
+                summary = items[0]["json"]["summary"]
+                # The same notice: held as a duplicate when accounts already have it.
+                self.assertEqual((summary["result"], summary["notice"]["ref"]), ("MATCH", ref))
+        # The new files are complete: the next run finds them.
+        again = ok(decide(self.match, drive(pdf(sound=False), note(sound=False), *as_filed(ok(decide(self.match)))["json"]["body"]["files"])))
+        self.assertIs(again[0]["json"]["store"], False)
+
+    def test_a_copy_that_does_not_count_still_holds_a_used_number(self) -> None:
+        items = ok(decide(self.match, drive(stored("INVOICE", self.key, "b" * 64, copy="3", sound=False))))
+        self.assertEqual(items[0]["json"]["summary"]["result"], "MISMATCH")
+        self.assertIn("Invoice INV-0042 (4).pdf", items[0]["json"]["upload"]["name"])
+        self.assertIn("already filed for this supplier with a different PDF", note_text(items[1]))
+
+    def test_a_new_result_never_hides_behind_a_note_that_does_not_count(self) -> None:
+        # Accounts got the CANNOT_CHECK notice; the note was changed in Drive since. The MATCH needs a ref of its own.
+        for check, suffix in ((self.match, "-r1"), (list_checked(), "-r1")):
+            answer = drive(stored("INVOICE", self.key, self.sha, "CANNOT_CHECK"), stored("CHECK", self.key, self.sha, "CANNOT_CHECK", sound=False))
+            (note,) = ok(decide(check, answer))
+            summary = note["json"]["summary"]
+            self.assertEqual((summary["result"], summary["notice"]["ref"]), ("MATCH", "consign:Example_Consignor-INV-0042" + suffix))
+
     def test_a_refused_bill_checked_again_after_its_replacement_matched(self) -> None:
-        # INV-0042 is refused, the supplier replaces it with INV-0043 (MATCH), then the price list is corrected and
-        # INV-0042 is run again: it must not become a second MATCH.
+        # INV-0042 is refused and its replacement INV-0043 was a MATCH before held bills counted. Then the price list is
+        # corrected and INV-0042 is run again: it must not become a second MATCH.
         wrong = price_sheet(price_rows(changed(GOODS, 0, price=11.40)))
         refused = ok(decide(list_checked(sheet=wrong)))
         replaced = ok(decide(list_checked(text=goods_invoice(number="INV-0043"), pdf=PDF_BYTES + b"replacement")))
@@ -1170,6 +1347,13 @@ class FilingTests(unittest.TestCase):
         self.assertEqual({k: again["json"][k] for k in ("kind", "ref", "short")},
                          {k: notice[k] for k in ("kind", "ref", "short")})
         self.assertEqual(again["json"]["lines"][-1], "Check note: https://drive.google.com/file/d/FILE0/view")
+        # A note that was changed or half stored does not count: it is stored again, for the same notice (#197 row 109).
+        damaged = as_filed(items)
+        damaged["json"]["body"]["files"][0]["sha256Checksum"] = "0" * 64
+        (stored_again,) = ok(decide(note_only, damaged))
+        self.assertIs(stored_again["json"]["store"], True)
+        self.assertEqual((stored_again["json"]["upload"]["name"], stored_again["json"]["summary"]["notice"]["ref"]),
+                         (items[0]["json"]["upload"]["name"], notice["ref"]))
 
     def test_mismatch_note_lists_the_items(self) -> None:
         changed = [LINES[0], (LINES[1][0], LINES[1][1], 4, LINES[1][3]), LINES[2]]
@@ -1683,40 +1867,104 @@ class PriceListFilingTests(unittest.TestCase):
 
 
 class ErrorAlertTests(unittest.TestCase):
+    """An email that stops: Note Stopped Email keeps a fixed code, Report Problems After Filing builds the one alert."""
     CODES = ["CONSIGN_SETTINGS_INVALID", "CONSIGN_GMAIL_READ_FAILED", "CONSIGN_GMAIL_ATTACHMENT_FAILED",
              "CONSIGN_DRIVE_SEARCH_FAILED", "CONSIGN_DRIVE_UPLOAD_FAILED", "CONSIGN_DRIVE_VERIFY_FAILED",
              "CONSIGN_TOO_MANY_COPIES", "CONSIGN_NOTICE_FAILED", "CONSIGN_PRICE_LIST_READ_FAILED",
-             "CONSIGN_PRICE_LIST_INVALID"]
+             "CONSIGN_PRICE_LIST_INVALID", "CONSIGN_INTERNAL_FAULT", "CONSIGN_NO_RESULT"]
+    ID, OTHER = "18f0a1b2c3d4e5f6", "18f0a1b2c3d4e7a7"
+    LEAKY = f": {SUPPLIER} INV-0042 318.50 accounts@consignor.example.com"
 
-    def alert(self, error, execution_id="1234"):
-        refs = {LOOP: [j({"id": "18f0a1b2c3d4e5f6"})]}
-        return ok(run(ALERT, [j({"error": error})], refs, expression="alert", execution_id=execution_id))
+    def code(self, given: dict) -> str:
+        return ok(run(STOPPED, [j(given)], expression="stopped_code"))
+
+    def report(self, returned: list[dict], ids: tuple = (ID,)) -> list[dict]:
+        refs = {"Supplier Settings": [j({"id": value}) for value in ids]}
+        return ok(run(REPORT, [j(item) for item in returned], refs, execution_id="1234"))
+
+    def alert(self, error) -> dict:
+        (item,) = self.report([{"gmail_message_id": self.ID, "stopped": True, "stopped_code": self.code({"error": error})}])
+        return item["json"]["alert"]
 
     def test_each_stop_has_a_fixed_plain_line_and_no_amounts(self) -> None:
-        leaky = f": {SUPPLIER} INV-0042 318.50 accounts@consignor.example.com"
-        alerts = [self.alert(code + leaky) for code in self.CODES]
+        alerts = [self.alert(code + self.LEAKY) for code in self.CODES]
         alerts.append(self.alert({"message": "CONSIGN_DRIVE_SEARCH_FAILED: HTTP 403"}))
         alerts.append(self.alert("TypeError: cannot read 318.50 of undefined"))
         for alert in alerts:
             self.assertEqual(alert["severity"], "ERROR")
             text = "\n".join(alert["lines"])
-            for secret in (SUPPLIER, "INV-0042", "318.50", "@"):
+            for secret in (SUPPLIER, "INV-0042", "318.50", "@", self.ID):
                 self.assertNotIn(secret, text)
             self.assertIn("...5f6", text)
+            self.assertIn("execution: 1234.", text)
+            self.assertNotIn("every invoice in this check was filed", text)
             self.assertNotIn("an unexpected error", text if alert["key"] != "unexpected_error" else "")
         self.assertEqual([a["key"] for a in alerts[:len(self.CODES)]], [c.lower() for c in self.CODES])
         self.assertEqual(alerts[-1]["key"], "unexpected_error")
+        # The input of a step that n8n could not run has no error in it.
+        self.assertEqual(self.code({"statusCode": 200, "body": {}}), "consign_no_result")
+
+    def test_one_alert_names_every_stopped_email_and_every_cause(self) -> None:
+        done = {"gmail_message_id": "18f0a1b2c3d4e000", "label_problem": True, "trial_problem": False, "approval_problem": False}
+        (item,) = self.report([{"gmail_message_id": self.ID, "stopped": True, "stopped_code": "consign_drive_search_failed"},
+                               {"gmail_message_id": self.OTHER, "stopped": True, "stopped_code": "consign_notice_failed"}, done],
+                              (self.ID, self.OTHER, done["gmail_message_id"]))
+        alert = item["json"]["alert"]
+        self.assertEqual(alert["key"], "run_failed:several_causes")
+        text = "\n".join(alert["lines"])
+        self.assertIn("Stopped: Gmail message(s) ending ...5f6. Cause: Google Drive could not be searched", text)
+        self.assertIn("Stopped: Gmail message(s) ending ...7a7. Cause: the files are in Drive", text)
+        self.assertIn("Gmail label or archive not done for Gmail message(s) ending ...000.", text)
+
+    def test_an_email_that_did_not_come_back_finished_is_named(self) -> None:
+        """#197 row 110: what comes back is a step's input when n8n could not run that step."""
+        finished = {"gmail_message_id": self.ID, "label_problem": False, "trial_problem": False, "approval_problem": False}
+        for name, item in (("nothing", None), ("the Gmail answer", {"statusCode": 200, "body": {}}),
+                           ("the notice answer", {"outcome": "sent", "reason": ""}),
+                           ("without the approval row's answer", {k: v for k, v in finished.items() if k != "approval_problem"}),
+                           ("without its id", dict(finished, gmail_message_id=None)), ("ignored, without its id", {"route": "IGNORE"})):
+            with self.subTest(name):
+                (out,) = self.report([] if item is None else [item])
+                self.assertEqual(out["json"]["alert"]["key"], "consign_no_result")
+                self.assertIn("...5f6", "\n".join(out["json"]["alert"]["lines"]))
+        self.assertEqual(self.report([finished]), [])
+        self.assertEqual(self.report([{"route": "IGNORE", "ignore_reason": "INTERNAL_EMAIL", "gmail_id": self.ID}]), [])
 
     def test_alerts_pass_the_shared_senders_own_check(self) -> None:
-        cases = []
-        for code in self.CODES + ["unexpected"]:
-            alert = self.alert(code + ": detail")
-            cases.append({"workflow": "sender", "node": "Validate Alert Request", "input": [j({
-                "system": SYSTEM, "severity": alert["severity"], "key": alert["key"], "short": alert["short"],
-                "lines": alert["lines"]})]})
+        alerts = [self.alert(code + ": detail") for code in self.CODES + ["unexpected"]]
+        many = [f"18f0a1b2c3d4e{i:03d}" for i in range(12)]
+        (item,) = self.report([{"gmail_message_id": value, "stopped": True, "stopped_code": code.lower()}
+                               for value, code in zip(many, self.CODES)]
+                              + [{"gmail_message_id": self.ID, "label_problem": True, "trial_problem": True, "approval_problem": True,
+                                  "approval_code": "AP_ROW_MISSING"}], (*many, self.ID))
+        alerts.append(item["json"]["alert"])
+        cases = [{"workflow": "sender", "node": "Validate Alert Request", "input": [j({
+            "system": SYSTEM, "severity": alert["severity"], "key": alert["key"], "short": alert["short"],
+            "lines": alert["lines"]})]} for alert in alerts]
         for result in run_cases(cases):
             (out,) = ok(result)
             self.assertIs(out["json"]["valid"], True, out)
+
+
+class MissingResultTests(unittest.TestCase):
+    """#197 row 110: no step takes its neighbour's input for a result. Whole runs: tests/test_consignment_whole_runs.py."""
+
+    def test_a_step_that_got_no_result_stops_the_email(self) -> None:
+        for given in ({}, {"statusCode": 200, "body": {}}, {"text": "x"}, {"Item Code": "XB-MUG-300", "Qty Sold": 1}):
+            self.assertTrue(run("Check Invoice", [j(given)])["error"].startswith("CONSIGN_NO_RESULT"), given)
+        for given in ({}, {"route": "CHECK"}, {"result": "OTHER"}):
+            self.assertTrue(run("Decide What To File", [drive()], {"Check Invoice": [j(given)]})["error"].startswith("CONSIGN_NO_RESULT"), given)
+        for given in ({}, {"outcome": "rejected", "reason": "x"}, {"notified": "true"}):
+            self.assertTrue(run("Plan Gmail Labels", [j(given)])["error"].startswith("CONSIGN_NO_RESULT"), given)
+
+    def test_the_branches_need_a_result(self) -> None:
+        for step, yes, no in (("Is Invoice Email", [{"route": "CHECK"}, {"route": "NOTE_ONLY"}], [{"route": "IGNORE"}, {}, {"statusCode": 200}]),
+                              ("Report Attached", [{"report": {"message_id": "x"}}], [{"report": None}, {}, {"text": "x"}]),
+                              ("Notice To Send", [{"kind": "CONSIGN_MATCH", "ref": "x", "trial_result": "MATCH"}],
+                               [{}, {"statusCode": 200, "body": {"files": []}}, {"kind": "CONSIGN_MATCH", "ref": "x"}]),
+                              ("Approval Row Wanted", [{"approval_request": {"source": "CONSIGN"}}], [{"approval_request": None}, {}])):
+            for given in yes + no:
+                self.assertIs(ok(run(step, [j(given)], field="conditions.conditions.0.leftValue")), given in yes, (step, given))
 
 
 if __name__ == "__main__":

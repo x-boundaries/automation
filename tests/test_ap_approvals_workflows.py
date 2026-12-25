@@ -1776,7 +1776,7 @@ class ConsignmentApprovalRowTests(unittest.TestCase):
         refs = {"Plan Approval Row": [planned]}
         message = error(CONSIGN, "Check Approval Row Added", [{"outcome": "failed", "reason": "AP_ROW_MISSING"}], refs)
         (noted,) = out(CONSIGN, "Note Approval Row Problem", [{"error": message}], refs)
-        (item,) = out(CONSIGN, "Report Problems After Filing", [noted])
+        (item,) = out(CONSIGN, "Report Problems After Filing", [noted], {"Supplier Settings": [{"id": "18f0a1b2c3d4e5f6"}]})
         text = " ".join(item["alert"]["lines"])
         self.assertIn("...5f6 (AP_ROW_MISSING).", text)
         self.assertIn("filed as MATCH but has no approval row", text)
@@ -1795,7 +1795,8 @@ class ConsignmentApprovalRowTests(unittest.TestCase):
     def test_an_approval_row_problem_fails_the_run_after_the_batch(self) -> None:
         handled = [{"gmail_message_id": "18f0a1b2c3d4e5f6", "approval_problem": True, "approval_code": "AP_ROW_TOTAL"},
                    {"gmail_message_id": "18f0a1b2c3d4e999", "approval_problem": False}]
-        (item,) = out(CONSIGN, "Report Problems After Filing", handled)
+        (item,) = out(CONSIGN, "Report Problems After Filing", handled,
+                      {"Supplier Settings": [{"id": item["gmail_message_id"]} for item in handled]})
         alert = item["alert"]
         self.assertEqual("run_failed:approval_row_failed", alert["key"])
         self.assertIn("AP approval row not added for Gmail message(s) ending ...5f6 (AP_ROW_TOTAL).", alert["lines"])

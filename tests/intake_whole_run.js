@@ -1,6 +1,6 @@
 // Walks a whole committed intake export offline, step by step, the way n8n 3.6.4 does (execution order v1: the higher
 // step first, a branch finished before the next one starts), against a made-up Gmail and Google Drive.
-// Used by tests/test_intake_whole_runs.py. No network, no n8n. Code steps run through runCodeStep of
+// Used by tests/test_intake_whole_runs.py and tests/test_consignment_whole_runs.py. No network, no n8n. Code steps run through runCodeStep of
 // tests/n8n_code_runtime.py; which output `$('Step').first()` reads is worked out as n8n does (nearest connection).
 //
 // "runner fails" is the fault a Code step cannot catch: n8n's task runner is busy, too slow or out of memory, so the code
@@ -50,6 +50,7 @@ function walker(workflow, world, settings) {
       return { first: (output) => items(output)[0], last: (output) => items(output).at(-1), all: (output) => items(output),
         get item() { return items()[0]; }, isExecuted: name in ran };
     };
+    const $execution = { id: '4321' };
     const work = (value, item, step) => {
       if (Array.isArray(value)) return value.map((one) => work(one, item, step));
       if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, one]) => [key, work(one, item, step)]));
@@ -57,7 +58,7 @@ function walker(workflow, world, settings) {
       const code = value.match(/^=\{\{([\s\S]*)\}\}$/);
       if (!code) throw new Error('expression form not handled: ' + value.slice(0, 60));
       // As n8n (expression.ts, setErrorHandler): a field of something missing gives no value, not an error.
-      try { return new Function('$json', '$', 'return (' + code[1] + ')')(item.json, refer(step)); } catch (error) {
+      try { return new Function('$json', '$', '$execution', 'return (' + code[1] + ')')(item.json, refer(step), $execution); } catch (error) {
         if (error instanceof TypeError) return null;
         throw error;
       }
@@ -94,7 +95,7 @@ function walker(workflow, world, settings) {
       if (kind === 'stopAndError') throw new Error(p.errorMessage);
       if (kind === 'set') {
         return [items.map((item) => ({ json: Object.assign({}, p.includeOtherFields ? item.json : {}, Object.fromEntries(
-          p.assignments.assignments.map((one) => [one.name, one.name in settings ? settings[one.name] : one.value]))) }))];
+          p.assignments.assignments.map((one) => [one.name, one.name in settings ? settings[one.name] : work(one.value, item, node.name)]))) }))];
       }
       if (kind === 'if') {
         const sides = [[], []];
@@ -120,21 +121,34 @@ function walker(workflow, world, settings) {
         const helpers = { getBinaryDataBuffer: async (index, key) => Buffer.from(items[index].binary[key].data, 'base64') };
         const $input = { all: () => items, first: () => items[0], last: () => items.at(-1), item: items[0] };
         return [copy(await runCodeStep(p.jsCode, { $input, $: refer(node.name), items, item: items[0],
-          $json: items[0] ? items[0].json : {}, $prevNode: { name: previous }, helpers }))];
+          $json: items[0] ? items[0].json : {}, $prevNode: { name: previous }, $execution, helpers }))];
       }
       if (kind === 'crypto') {
         return [items.map((item) => ({ json: { ...item.json, [p.dataPropertyName]: crypto.createHash('sha256')
           .update(Buffer.from(item.binary[p.binaryPropertyName].data, 'base64')).digest('hex') } }))];
       }
-      if (kind === 'extractFromFile') return [items.map((item) => ({ json: { text: Buffer.from(item.binary.data.data, 'base64').toString('latin1') } }))];
-      const answers = [];
-      for (const item of items) {
-        if (kind === 'executeWorkflow') answers.push({ json: await world.send(node.name, work(p.workflowInputs.value, item, node.name)) });
-        else if (kind === 'gmail') answers.push(...gmail(node, item).map((json) => ({ json })));
-        else if (kind === 'httpRequest') answers.push(await http(node, item));
-        else throw new Error('step type not handled: ' + node.type);
+      if (kind === 'extractFromFile') {
+        // A made-up .xlsx file is a zip's first four bytes and then its rows as JSON; a made-up PDF is its own text.
+        return [items.flatMap((item) => {
+          const bytes = Buffer.from(item.binary[p.binaryPropertyName || 'data'].data, 'base64');
+          return p.operation === 'xlsx' ? JSON.parse(bytes.subarray(4).toString('utf8')).map((json) => ({ json })) : [{ json: { text: bytes.toString('latin1') } }];
+        })];
       }
-      return [answers];
+      const answers = [];
+      const failed = [];
+      for (const item of items) {
+        try {
+          if (kind === 'executeWorkflow') answers.push({ json: await world.send(node.name, work(p.workflowInputs.value, item, node.name)) });
+          else if (kind === 'gmail') answers.push(...gmail(node, item).map((json) => ({ json })));
+          else if (kind === 'httpRequest') answers.push(await http(node, item));
+          else throw new Error('step type not handled: ' + node.type);
+        } catch (error) {
+          // As n8n: one item that fails goes to the error output or stays in its place; the other items go on.
+          if (items.length === 1 || !node.onError) throw error;
+          (node.onError === 'continueErrorOutput' ? failed : answers).push({ json: { error: String((error && error.message) || error) } });
+        }
+      }
+      return [answers, failed];
     }
 
     const stack = [{ name: start, items: firstItems, previous: null }];
@@ -145,7 +159,7 @@ function walker(workflow, world, settings) {
       steps.push(name);
       let result;
       try {
-        result = await execute(node, items, previous);
+        result = await execute(node, node.executeOnce ? items.slice(0, 1) : items, previous);
       } catch (error) {
         const failed = [{ json: { error: String((error && error.message) || error) } }];
         if (error instanceof RunnerFails && ['continueErrorOutput', 'continueRegularOutput'].includes(node.onError)) result = [items];
@@ -170,7 +184,8 @@ function walker(workflow, world, settings) {
 class World {
   constructor(pdfs) {
     Object.assign(this, { mail: {}, pdfs, labelList: [{ id: 'INBOX', name: 'INBOX', type: 'system' }], drive: {}, uploads: {},
-      made: 0, alerts: [], trials: [], faults: [], refused: [], calls: {}, codeRuns: {}, runner: null, alertsDown: false, trialsDown: false });
+      made: 0, alerts: [], trials: [], faults: [], refused: [], calls: {}, codeRuns: {}, runner: null, alertsDown: false, trialsDown: false,
+      notices: [], noticesDown: false, rows: {}, rowsDown: false, sheet: [] });
     this.folder('FOLDER_PARENT', 'Parent', 'ROOT');
     this.folder('FOLDER_REVIEW', 'Needs review', 'ROOT');
   }
@@ -205,6 +220,19 @@ class World {
       this.trials.push(request);
       return { outcome: 'sent', reason: '' };
     }
+    if (step === 'Send Result To Accounts') {
+      const complete = ['kind', 'ref', 'short'].every((name) => typeof request[name] === 'string' && request[name]) && Array.isArray(request.lines);
+      const outcome = !complete ? 'rejected' : this.noticesDown ? 'send_failed' : this.notices.some((one) => one.ref === request.ref) ? 'held' : 'sent';
+      if (outcome === 'sent' || outcome === 'rejected') this.notices.push({ outcome, ...copy(request) });
+      return { outcome, reason: outcome === 'held' ? 'NOTICE_DUPLICATE' : outcome === 'sent' ? '' : 'NOTICE_INVALID' };
+    }
+    if (step === 'Add Approval Row') {
+      if (this.rowsDown || !request.intake_key) return { outcome: 'failed', reason: 'AP_ROW_SHEET', row_id: '' };
+      if (this.rows[request.intake_key]) return { outcome: 'exists', reason: '', row_id: 'x' };
+      if (request.check_result === 'LOOK_ONLY') return { outcome: 'failed', reason: 'AP_ROW_MISSING', row_id: '' };
+      this.rows[request.intake_key] = copy(request);
+      return { outcome: 'added', reason: '', row_id: 'x' };
+    }
     const items = [{ json: request }];
     const [{ json: checked }] = await runCodeStep(plan.ops, { $input: { all: () => items, first: () => items[0] }, $: () => { throw new Error('none'); } });
     this.alerts.push({ step, ...copy(request), accepted: checked.valid === true });
@@ -229,6 +257,7 @@ class World {
     this.calls[step] = (this.calls[step] || 0) + 1;
     const fault = this.faults.find((one) => one.step === step && (!one.nth || one.nth === this.calls[step]));
     const answer = fault && !fault.after ? null : this.real(step, request);
+    if (fault && fault.lost) throw new Error('ECONNRESET'); // the connection broke: no answer at all
     return fault ? { statusCode: 500, body: { error: { code: 500 } } } : answer;
   }
   real(step, { method, url, query, body }) {
@@ -245,6 +274,11 @@ class World {
       return { statusCode: 200, body: { data: Buffer.from(this.pdfs[found[1]], 'base64').toString('base64url') } };
     }
     if ((found = pathname.match(/\/messages\/([^/]+)\/modify$/))) return this.mail[found[1]] ? { statusCode: 200, body: this.modify(step, found[1], body) } : { statusCode: 404, body: {} };
+    if ((found = pathname.match(/\/threads\/([^/]+)$/))) {
+      const messages = Object.values(this.mail).map((mail) => mail.full).filter((mail) => mail.threadId === found[1]);
+      return messages.length ? { statusCode: 200, body: { id: found[1], messages: copy(messages) } } : { statusCode: 404, body: {} };
+    }
+    if (host === 'sheets.googleapis.com') return { statusCode: 200, body: { values: copy(this.sheet) } };
     if ((found = pathname.match(/\/messages\/([^/]+)$/))) return { statusCode: 200, body: this.mail[found[1]].full };
     if (host !== 'www.googleapis.com') throw new Error('unknown call: ' + method + ' ' + url);
     if (pathname === '/drive/v3/files' && method === 'GET') {
@@ -280,7 +314,7 @@ async function play(story) {
   const run = walker(workflow, world, story.settings);
   const ids = Object.fromEntries(Object.entries(story.mails).map(([key, mail]) => [key, mail.id]));
   for (const mail of Object.values(story.mails)) world.mail[mail.id] = { full: mail, labels: new Set(['INBOX']) };
-  const files = () => Object.values(world.drive).filter((file) => file.mimeType !== FOLDER && !file.trashed);
+  const files = () => Object.values(world.drive).filter((file) => !file.mimeType.startsWith('application/vnd.google-apps.') && !file.trashed);
   const shots = [];
   for (const [what, ...given] of story.events) {
     if (what === 'year') { world.folder('Y' + given[0], String(given[0]), 'FOLDER_PARENT'); world.folder('B' + given[0], 'Bills', 'Y' + given[0]); }
@@ -289,14 +323,22 @@ async function play(story) {
     else if (what === 'runner fails') [world.runner = null] = given;
     else if (what === 'alerts down') [world.alertsDown] = given;
     else if (what === 'trial copies down') [world.trialsDown] = given;
-    else if (what === 'spoil the stored files') files().forEach((file) => Object.assign(file, given[0]));
+    else if (what === 'notices down') [world.noticesDown] = given;
+    else if (what === 'approval rows down') [world.rowsDown] = given;
+    else if (what === 'price list') {
+      const [id, modifiedTime, values] = given;
+      world.sheet = values;
+      world.drive[id] = { id, name: 'Prices', mimeType: 'application/vnd.google-apps.spreadsheet', parents: ['ROOT'], trashed: false, modifiedTime };
+    } else if (what === 'spoil the stored files') files().filter((file) => !given[1] || file.name.endsWith(given[1])).forEach((file) => Object.assign(file, given[0]));
     else if (what === 'new emails' || what === 'every morning' || what === 'start at') {
       world.calls = {};
       world.codeRuns = {};
-      const from = { alerts: world.alerts.length, trials: world.trials.length };
-      const items = what === 'new emails' ? given.map((key) => ({ json: { id: ids[key], internalDate: story.mails[key].internalDate } })) : [{ json: { timestamp: 'x' } }];
-      const result = await run(what === 'new emails' ? 'Intake Settings' : what === 'start at' ? given[0] : story.daily, items);
+      const from = { alerts: world.alerts.length, trials: world.trials.length, notices: world.notices.length };
+      const items = what === 'new emails' ? given.map((key) => ({ json: { id: ids[key], threadId: story.mails[key].threadId, internalDate: story.mails[key].internalDate } })) : [{ json: { timestamp: 'x' } }];
+      const result = await run(what === 'new emails' ? story.first || 'Intake Settings' : what === 'start at' ? given[0] : story.daily, items);
       shots.push({ ...result, alerts: world.alerts.slice(from.alerts), trials: world.trials.slice(from.trials),
+        notices: world.notices.slice(from.notices), approval_rows: Object.keys(world.rows),
+        sound: files().every((file) => file.sha256Checksum === ((file.properties || {}).consignNoteSha256 || (file.properties || {}).consignSha256)),
         files: files().map((file) => world.path(file.id)),
         from: files().map((file) => Object.keys(ids).find((key) => Object.values(file.properties || {}).includes(ids[key])) || ''),
         review_folders: Object.values(world.drive).filter((file) => (file.appProperties || {}).simbaReviewFolder).length,
