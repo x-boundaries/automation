@@ -79,8 +79,12 @@ const load = (path) => (workflows[path] = workflows[path] || JSON.parse(fs.readF
     const node = load(c.workflow).nodes.find((n) => n.name === c.node);
     const refs = c.refs || {};
     const $ = (name) => {
-      if (!(name in refs)) throw new Error('node not executed: ' + name);
-      return { first: () => ({ json: refs[name][0] }), all: () => refs[name].map((json) => ({ json })) };
+      // As in n8n: asking whether a step ran is always fine, reading one that did not run is an error.
+      const list = () => {
+        if (!(name in refs)) throw new Error('node not executed: ' + name);
+        return refs[name].map((json) => ({ json }));
+      };
+      return { first: () => list()[0], all: list, isExecuted: name in refs };
     };
     const input = (c.input || []).map((json) => ({ json }));
     const $input = { all: () => input, first: () => input[0] };
@@ -183,7 +187,7 @@ class ShapeTests(unittest.TestCase):
                     for node in (a, b):
                         node["parameters"]["conditions"]["conditions"][0].pop("id")
                 self.assertEqual(a, b)
-        # The report differs only in its system name, first line and runbook.
+        # Each report names its own system and runbook. Town Council's also names stopped emails (#244 row 12).
         tc_report = nodes(tc)[REPORT]["parameters"]["jsCode"]
         consign_report = nodes(consign)[REPORT]["parameters"]["jsCode"]
         self.assertIn("one TC-NOTICE alert", tc_report)
@@ -332,7 +336,8 @@ class ReportTests(unittest.TestCase):
             with self.subTest(system):
                 handled = [{"gmail_message_id": i, "label_problem": True} for i in ids]
                 handled += [{"gmail_message_id": ids[0], "trial_problem": True}, {"route": "IGNORE"}]
-                (item,) = out(path, REPORT, handled)
+                refs = {"Intake Settings": [{"id": GMAIL_ID}]}
+                (item,) = out(path, REPORT, handled, refs)
                 alert = item["alert"]
                 self.assertEqual(("ERROR", "run_failed:gmail_label_failed", "run_failed:gmail_label_failed"),
                                  (alert["severity"], alert["key"], alert["short"]))
@@ -345,7 +350,7 @@ class ReportTests(unittest.TestCase):
                     self.assertNotIn(full, text)
                 self.assertTrue(all(len(line) <= 300 and line.isascii() for line in alert["lines"]))
                 self.assertIs(True, ops_accepted(system, alert)["valid"], ops_accepted(system, alert))
-                (item,) = out(path, REPORT, [{"gmail_message_id": GMAIL_ID, "trial_problem": True}])
+                (item,) = out(path, REPORT, [{"gmail_message_id": GMAIL_ID, "trial_problem": True}], refs)
                 self.assertEqual("run_failed:trial_copy_failed", item["alert"]["key"])
                 self.assertIs(True, ops_accepted(system, item["alert"])["valid"])
 
@@ -378,6 +383,12 @@ class TownCouncilPlanTests(unittest.TestCase):
         self.assertEqual("TC REVIEW NOV 2026", item["trial"]["short"])
         self.assertEqual("Drive file: none", item["trial"]["lines"][4])
         self.assertIs(True, trial_accepted(item["trial"])["valid"])
+
+    def test_a_notice_that_is_in_drive_already_gets_its_labels_and_no_trial_copy(self) -> None:
+        for route, labels, archive in (("FILE", [SOURCE], True), ("REVIEW", [SOURCE, REVIEW], False)):
+            with self.subTest(route):
+                item = self.plan_for({"route": route, "store": False, "skip_reason": "ALREADY_FILED"})
+                self.assertEqual((labels, archive, False), (item["label_names"], item["archive"], item["trial_copy"]))
 
     def test_a_notice_without_a_clear_month_names_no_month_in_the_trial_copy(self) -> None:
         # The real classifier: no month in the email, or two different ones. The arrival month is never shown.

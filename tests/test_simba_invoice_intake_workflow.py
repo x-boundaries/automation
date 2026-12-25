@@ -88,9 +88,12 @@ const byName = Object.fromEntries(wf.nodes.map((node) => [node.name, node]));
     const node = byName[testCase.node];
     const refs = testCase.refs || {};
     const lookup = (name) => {
-      if (!(name in refs)) throw new Error('node not executed: ' + name);
-      const list = Array.isArray(refs[name]) ? refs[name] : [refs[name]];
-      return { first: () => list[0], all: () => list };
+      // As in n8n: asking whether a step ran is always fine, reading one that did not run is an error.
+      const list = () => {
+        if (!(name in refs)) throw new Error('node not executed: ' + name);
+        return Array.isArray(refs[name]) ? refs[name] : [refs[name]];
+      };
+      return { first: () => list()[0], all: () => list(), isExecuted: name in refs };
     };
     const input = testCase.input || [];
     if (testCase.param) {
@@ -204,8 +207,11 @@ def drive_search(files: list[dict], status: int = 200, incomplete: bool = False)
     return {"json": {"statusCode": status, "body": {"files": files, "incompleteSearch": incomplete}, "headers": {}}}
 
 
-def existing(status: str, key: str = INVOICE) -> dict:
-    return {"id": "FILE1", "name": "x", "trashed": False, "properties": {"simbaIntakeKey": key, "simbaStatus": status}}
+def existing(status: str, key: str = INVOICE, checksum: str | None = "a" * 64) -> dict:
+    """A PDF in Drive with its fingerprint; `checksum` is what Google says about the file as it is now."""
+    file = {"id": "FILE1", "name": "x", "trashed": False,
+            "properties": {"simbaIntakeKey": key, "simbaStatus": status, "simbaSha256": "a" * 64}}
+    return file if checksum is None else dict(file, sha256Checksum=checksum)
 
 
 def downstream(workflow: dict, start: str, output: int | None = None) -> set[str]:
@@ -408,7 +414,9 @@ class StaticContractTests(unittest.TestCase):
                          for index, links in enumerate(node["main"]) for link in links if link["node"] == "Choose Label")
         self.assertEqual([("Needs Storing", 1), ("Something To Store", 1), ("Verify Stored File", 0)], feeders)
         self.assertNotIn("Choose Label", downstream(self.workflow, "Is SIMBA Invoice Email", 1))
-        wiring = {name: [[link["node"] for link in links] for links in connections[name]["main"]] for name in (
+        # The steps that can stop hand their error to Note Stopped Email (tests/test_intake_year_folders.py), left out here.
+        wiring = {name: [[link["node"] for link in links] for links in connections[name]["main"]
+                         if [link["node"] for link in links] != ["Note Stopped Email"]] for name in (
             "Choose Label", "List Gmail Labels", "Match Label Names", "Label Missing", "Create Gmail Label",
             "Collect Label Ids", "Labels Found", "Label SIMBA Email", "Note Label Failure", "Archive Needed",
             "Archive SIMBA Email", "Note Archive Failure", "Mailbox Done", "Alert Needed", "Send Review Alert",
@@ -1100,7 +1108,8 @@ class ReviewFolderTests(unittest.TestCase):
         self.assertEqual("Ready To Upload", connections["Create Review Folder"]["main"][0][0]["node"])
         self.assertEqual("Start Drive Upload", connections["Ready To Upload"]["main"][0][0]["node"])
         for name in ("Find Review Folder", "Create Review Folder"):
-            self.assertNotIn("onError", self.nodes[name], name)
+            self.assertEqual(("continueErrorOutput", ["Note Stopped Email"]),
+                             (self.nodes[name]["onError"], [link["node"] for link in connections[name]["main"][1]]), name)
 
     def test_search_and_create_requests(self) -> None:
         find = self.nodes["Find Review Folder"]["parameters"]
@@ -1404,17 +1413,21 @@ class LabelAndAlertTests(unittest.TestCase):
     def test_gmail_alert_or_trial_failures_fail_the_run_at_the_end(self) -> None:
         handled = [{"json": {"gmail_message_id": "18f0a1b2c3d4e5f7", "label_failed": False, "archive_failed": False,
                              "alert_failed": False, "trial_failed": False}}, {"json": {"route": "IGNORE"}}]
-        clean = run_one("Report Failures", handled)
+        new_email = {"Intake Settings": {"json": dict(SETTINGS, id="18f0a1b2c3d4e5f7")}}
+        clean = run_one("Report Failures", handled, new_email)
         self.assertEqual({"emails_handled": 2, "label_failures": 0, "archive_failures": 0, "alert_failures": 0,
                           "trial_failures": 0}, clean["output"][0]["json"])
         bad = [{"json": {"gmail_message_id": "18f0a1b2c3d4e5f6", "label_failed": True}},
                {"json": {"gmail_message_id": "18f0a1b2c3d4eabc", "archive_failed": True, "trial_failed": True}},
                {"json": {"gmail_message_id": "18f0a1b2c3d4e999", "alert_failed": True}}]
-        failed = run_one("Report Failures", handled + bad)
+        failed = run_one("Report Failures", handled + bad, new_email)
         self.assertFalse(failed["ok"])
         self.assertTrue(failed["error"].startswith("SIMBA_AFTER_FILING_FAILED: label=1 archive=1 alert=1 trial=1 "
                                                    "gmail=...5f6,...abc,...999. The invoices are in Google Drive"), failed["error"])
         self.assertNotIn("18f0a1b2c3d4", failed["error"])
+        # In the daily look the next morning labels and archives them again.
+        daily = run_one("Report Failures", handled + bad, {"Intake Settings": {"json": SETTINGS}})
+        self.assertIn("...999. SIMBA_NEXT_MORNING_TRIES_AGAIN. The invoices are in Google Drive", daily["error"])
 
 
 class ErrorAlertWorkflowTests(unittest.TestCase):
@@ -1507,7 +1520,7 @@ class ErrorAlertWorkflowTests(unittest.TestCase):
     def test_a_failure_after_filing_names_counts_and_gmail_endings_only(self) -> None:
         handled = [{"json": {"gmail_message_id": "18f0a1b2c3d4e5f6", "label_failed": True}},
                    {"json": {"gmail_message_id": "18f0a1b2c3d4eabc", "trial_failed": True}}]
-        thrown = run_one("Report Failures", handled)["error"]
+        thrown = run_one("Report Failures", handled, {"Intake Settings": {"json": dict(SETTINGS, id="18f0a1b2c3d4e5f6")}})["error"]
         alert = self.build({"execution": {"id": "77", "lastNodeExecuted": "Report Failures", "error": {"message": thrown}},
                             "workflow": {"name": "SIMBA Invoices - Email To Drive"}})
         self.assertEqual(("after_filing_failed", "after_filing_failed"), (alert["key"], alert["short"]))
@@ -1517,6 +1530,57 @@ class ErrorAlertWorkflowTests(unittest.TestCase):
         # Anything that only looks like the code, or carries more than the pattern allows, is not quoted.
         for message in ("SIMBA_AFTER_FILING_FAILED: label=1 archive=0 alert=0 trial=0 gmail=someone@example.com. x",
                         "x SIMBA_AFTER_FILING_FAILED: label=1 archive=0 alert=0 trial=0 gmail=...abc. x"):
+            with self.subTest(message=message):
+                other = self.build({"execution": {"lastNodeExecuted": "Report Failures", "error": {"message": message}}})
+                self.assertEqual("run_stopped_report_failures", other["key"])
+                self.assertNotIn("example.com", json.dumps(other))
+
+    def report(self, handled: list[dict], new_email: bool, label_stayed: bool = False) -> dict:
+        """The alert for a run whose emails ended as given: Report Failures' own error, through the error workflow."""
+        refs = {"Intake Settings": {"json": dict(SETTINGS, **({"id": handled[0]["gmail_message_id"]} if new_email else {}))}}
+        if label_stayed:
+            refs["Waiting Label Stayed On"] = {"json": {"waiting_label_stayed_on": True}}
+        failed = run_one("Report Failures", [{"json": one} for one in handled], refs)
+        self.assertFalse(failed["ok"])
+        # n8n adds the line of the throw to the message.
+        alert = self.build({"execution": {"id": "77", "lastNodeExecuted": "Report Failures", "error": {"message": failed["error"] + " [line 32]"}},
+                            "workflow": {"name": "SIMBA Invoices - Email To Drive"}})
+        self.assert_accepted(alert)
+        self.assertNotIn("18f0a1b2c3d4", json.dumps(alert))
+        return alert
+
+    def test_stopped_emails_are_named_with_their_step(self) -> None:
+        def stop(tail: str, step: str) -> dict:
+            return {"gmail_message_id": "18f0a1b2c3d4e" + tail, "stopped": True, "stopped_at": step}
+        one = self.report([stop("5f6", "Upload File Bytes"), {"route": "IGNORE"}], new_email=True)
+        self.assertEqual(("run_stopped_upload_file_bytes", "run_stopped"), (one["key"], one["short"]))
+        self.assertIn("Stopped at: Upload File Bytes", one["lines"])
+        self.assertIn("Not handled: Gmail message ...5f6, stopped at Upload File Bytes.", one["lines"])
+        self.assertIn("hand these emails in again", one["lines"][-1])
+        daily = self.report([stop("5f6", "Upload File Bytes")], new_email=False)
+        self.assertIn("the next morning tries them again by itself", daily["lines"][-1])
+        two = self.report([stop("5f6", "Fetch Full Email"), stop("abc", "Start Drive Upload"),
+                           {"gmail_message_id": "18f0a1b2c3d4e777", "label_failed": True}], new_email=False, label_stayed=True)
+        self.assertEqual("run_stopped_several_steps", two["key"])
+        text = "\n".join(two["lines"])
+        for words in ("...5f6, stopped at Fetch Full Email.", "...abc, stopped at Start Drive Upload.",
+                      "Failed after filing: label=1 archive=0 alert=0 trial=0; Gmail messages ...777.",
+                      "keep the waiting label, and the next morning does it by itself", "A waiting label could not be taken off"):
+            self.assertIn(words, text)
+        # A full mailbox of stopped emails still makes an alert the shared sender takes.
+        many = self.report([stop("%03d" % number, "Look For Existing Copy In Drive") for number in range(100)], new_email=False)
+        self.assertIn("And 90 more: see the execution.", many["lines"])
+
+    def test_a_waiting_label_that_stayed_on_is_its_own_alert(self) -> None:
+        alert = self.report([{"gmail_message_id": "18f0a1b2c3d4e5f6"}], new_email=False, label_stayed=True)
+        self.assertEqual(("waiting_label_stayed", "waiting_label_stayed"), (alert["key"], alert["short"]))
+        self.assertIn("The next morning takes it off by itself", alert["lines"][-1])
+
+    def test_text_that_only_looks_like_a_report_is_never_quoted(self) -> None:
+        for message in ("SIMBA_EMAILS_STOPPED: 1: ...5f6 at someone@example.com. x",
+                        "x SIMBA_EMAILS_STOPPED: 1: ...5f6 at Fetch Full Email. x",
+                        "SIMBA_EMAILS_STOPPED: 1: 18f0a1b2c3d4e5f6 at Fetch Full Email. x",
+                        "SIMBA_EMAILS_STOPPED: 1: ...5f6 at Fetch Full Email; see https://example.com. x"):
             with self.subTest(message=message):
                 other = self.build({"execution": {"lastNodeExecuted": "Report Failures", "error": {"message": message}}})
                 self.assertEqual("run_stopped_report_failures", other["key"])

@@ -59,7 +59,11 @@ PLAN_LABELS = "Plan Gmail Labels"
 REPORT_AFTER = "Report Problems After Filing"
 CODE_NODES = (CLASSIFY, TURN, KEEP, CHECK, DECIDE, PREPARE, ATTACH, VERIFY, PLAN, MONTH_CHECK, PLAN_LABELS,
               "Plan Year Folder", "Pick Year Folder", "Build Waiting Alert", "Check Waiting Alert Sent",
-              "Find Waiting Label", "Find Emails No Longer Waiting")
+              "Find Waiting Label", "Find Emails No Longer Waiting", "Oldest Email First")
+# These serve the whole run, so their failure stops it at once. Every other step handles one email: its failure is
+# noted and the next email is handled.
+RUN_LEVEL = (PLAN, MONTH_CHECK, "Find Waiting Label", "Oldest Email First")
+STOPPED = "Note Stopped Email"
 # The year folder steps: tests/test_intake_year_folders.py.
 YEAR_DRIVE_HTTP = {"Open Parent Folder": "GET", "Look For Year Folder": "GET"}
 YEAR_GMAIL_HTTP = {"Make Waiting Label": "POST", "Read Labels For Waiting Bill": "GET", "Put On Waiting Label": "POST",
@@ -124,8 +128,12 @@ const load = (path) => (workflows[path] = workflows[path] || JSON.parse(fs.readF
     const node = wf.nodes.find((n) => n.name === testCase.node);
     const refs = testCase.refs || {};
     const lookup = (name) => {
-      if (!(name in refs)) throw new Error('node not executed: ' + name);
-      return { first: () => refs[name] };
+      // As in n8n: asking whether a step ran is always fine, reading one that did not run is an error.
+      const read = () => {
+        if (!(name in refs)) throw new Error('node not executed: ' + name);
+        return refs[name];
+      };
+      return { first: read, isExecuted: name in refs };
     };
     const input = testCase.input || [];
     const realNow = Date.now;
@@ -293,11 +301,14 @@ def drive_search(files: list[dict], status: int = 200, incomplete: bool = False,
     return {"json": {"statusCode": status, "body": body, "headers": {}}}
 
 
-def existing(key: str, status: str = "FILED", month: str | None = "2026-11") -> dict:
+def existing(key: str, status: str = "FILED", month: str | None = "2026-11", checksum: str = "a" * 64) -> dict:
+    """A file in Drive. A filed PDF has its fingerprint; `checksum` is what Google says about the file as it is now."""
     properties = {"tcNoticeKey": key, "tcStatus": status}
     if month:
         properties["tcMonth"] = month
-    return {"id": "FILE1", "name": "x", "trashed": False, "properties": properties}
+    if status == "FILED":
+        properties["tcSha256"] = "a" * 64
+    return {"id": "FILE1", "name": "x", "trashed": False, "properties": properties, "sha256Checksum": checksum}
 
 
 def decide(ready: dict, search: dict) -> dict:
@@ -453,7 +464,8 @@ class StaticContractTests(unittest.TestCase):
 
     def test_main_path_wiring(self) -> None:
         self.assertEqual(["New Email Or Daily Look"], self.target("Intake Settings"))
-        self.assertEqual([LOOP], self.target("New Email Or Daily Look", 0))
+        self.assertEqual(["Oldest Email First"], self.target("New Email Or Daily Look", 0))
+        self.assertEqual([LOOP], self.target("Oldest Email First", 0))
         self.assertEqual([REPORT_AFTER, "Find Emails No Longer Waiting"], self.target(LOOP, 0))
         self.assertEqual(["Fetch Full Email"], self.target(LOOP, 1))
         self.assertEqual(["Is Town Council Notice"], self.target(CLASSIFY))
@@ -472,7 +484,8 @@ class StaticContractTests(unittest.TestCase):
         self.assertEqual(["Plan Year Folder"], self.target("Goes To A Year Folder", 0))
         self.assertEqual([PREPARE], self.target("Goes To A Year Folder", 1))
         self.assertEqual([PREPARE], self.target("Year Folder Ready", 0))
-        self.assertEqual([LOOP], self.target("Needs Storing", 1))
+        # A notice that is in Drive already still gets its labels: an earlier run may not have got that far.
+        self.assertEqual([PLAN_LABELS], self.target("Needs Storing", 1))
         self.assertEqual(["Start Drive Upload"], self.target(PREPARE))
         self.assertEqual(["Upload File Bytes"], self.target(ATTACH))
         self.assertEqual(["Read Back Stored File"], self.target("Upload File Bytes", 0))
@@ -516,7 +529,11 @@ class StaticContractTests(unittest.TestCase):
         for name in CODE_NODES + ("Fingerprint PDF",):
             with self.subTest(name):
                 self.assertEqual("continueErrorOutput", self.nodes[name]["onError"])
-                self.assertEqual(["Waiting Label Stayed On" if name == "Find Emails No Longer Waiting" else FAILURE], self.target(name, 1))
+                self.assertEqual(["Waiting Label Stayed On" if name == "Find Emails No Longer Waiting"
+                                  else FAILURE if name in RUN_LEVEL else STOPPED], self.target(name, 1))
+        self.assertEqual([[LOOP]], [[link["node"] for link in links] for links in self.connections[STOPPED]["main"]])
+        self.assertNotIn("onError", self.nodes[STOPPED])
+        self.assertEqual({SEND, STOP}, downstream(self.workflow, REPORT_AFTER))
         self.assertEqual([SEND], self.target(FAILURE))
         self.assertEqual([STOP], self.target(SEND))
         self.assertNotIn(STOP, self.connections)
@@ -1013,19 +1030,36 @@ class MonthlyCheckTests(unittest.TestCase):
 
 
 class FailureAlertTests(unittest.TestCase):
-    CODES = {
+    # One email could not be handled (Note Stopped Email).
+    EMAIL_CODES = {
         "TC_SETTINGS": "settings",
         "TC_GMAIL_READ_FAILED": "gmail_read_failed",
         "TC_ATTACHMENT_READ_FAILED": "attachment_read_failed",
         "TC_DRIVE_SEARCH_FAILED": "drive_search_failed",
         "TC_DRIVE_UPLOAD_FAILED": "drive_upload_failed",
         "TC_DRIVE_READBACK_MISMATCH": "drive_readback_mismatch",
-        "TC_MONTHLY_CHECK_FAILED": "monthly_check_failed",
         "TC_WAITING_NOT_NOTED": "waiting_not_noted",
-        "TC_WAITING_LOOK_FAILED": "waiting_look_failed",
-        "TC_WAITING_LABEL_STAYED": "waiting_label_stayed",
         "TC_INTERNAL": "internal_fault",
     }
+    # The whole run stopped (Build Failure Alert).
+    RUN_CODES = {
+        "TC_MONTHLY_CHECK_FAILED": "monthly_check_failed",
+        "TC_WAITING_LOOK_FAILED": "waiting_look_failed",
+    }
+
+    def stopped(self, error, mail: str = GMAIL_ID) -> dict:
+        return run_ok(STOPPED, [{"json": {"error": error}}], {LOOP: {"json": {"id": mail}}})["json"]
+
+    def report(self, handled: list[dict], new_email: bool = True, label_stayed: bool = False) -> dict:
+        refs = {"Intake Settings": {"json": dict(SETTINGS, **({"id": GMAIL_ID} if new_email else {}))}}
+        if label_stayed:
+            refs["Waiting Label Stayed On"] = {"json": {"waiting_label_stayed_on": True}}
+        alert = run_ok(REPORT_AFTER, [{"json": one} for one in handled], refs)["json"]["alert"]
+        # The shared sender accepts it as a TC-NOTICE alert.
+        self.assertIs(True, self.ops_validate(alert)["valid"], alert)
+        self.assertEqual(alert["key"], alert["short"])
+        self.assertNotIn(GMAIL_ID, json.dumps(alert))
+        return alert
 
     def ops_validate(self, alert: dict) -> dict:
         request = {"system": "TC-NOTICE", **alert}
@@ -1034,10 +1068,10 @@ class FailureAlertTests(unittest.TestCase):
         return result["output"][0]["json"]
 
     def test_each_coded_error_gives_its_own_fixed_alert(self) -> None:
-        for token, code in self.CODES.items():
+        for token, code in {**self.EMAIL_CODES, **self.RUN_CODES}.items():
             for error in (token + ": " + CANARY + " [line 12]", {"message": "Error: " + token + ": " + CANARY}):
                 with self.subTest(token=token, error=error):
-                    alert = failure_alert(error)
+                    alert = failure_alert(error) if token in self.RUN_CODES else self.report([self.stopped(error)])
                     self.assertEqual(("ERROR", "run_failed:" + code, "run_failed:" + code),
                                      (alert["severity"], alert["key"], alert["short"]))
                     self.assertNotIn(CANARY, json.dumps(alert))
@@ -1058,25 +1092,59 @@ class FailureAlertTests(unittest.TestCase):
         self.assertIn("monthly", monthly)
         self.assertNotIn("same check was not processed", monthly)
 
+    def test_the_report_names_each_stopped_email_and_what_comes_next(self) -> None:
+        settings = self.stopped("TC_SETTINGS: " + CANARY, "18f0a1b2c3d4eabc")
+        drive = [self.stopped("TC_DRIVE_SEARCH_FAILED: x", "18f0a1b2c3d4e" + tail) for tail in ("001", "002")]
+        alert = self.report([settings, *drive, {"route": "IGNORE"}])
+        self.assertEqual("run_failed:several_causes", alert["key"])
+        text = "\n".join(alert["lines"])
+        for words in ("Stopped: Gmail message(s) ending ...abc.\nCause: the Intake Settings",
+                      "Stopped: Gmail message(s) ending ...001, ...002.\nCause: ", "run each stopped email again", "(Recovery)"):
+            self.assertIn(words, text)
+        daily = "\n".join(self.report(drive, new_email=False)["lines"])
+        self.assertIn("the next morning tries them again by itself", daily)
+        self.assertNotIn("(Recovery)", daily)
+        # Every cause at once, with more emails than fit, still makes an alert the shared sender takes.
+        everything = [self.stopped(token + ": x", "18f0a1b2c3d4e%03d" % (index * 20 + number))
+                      for index, token in enumerate([*self.EMAIL_CODES, "x"]) for number in range(12)]
+        self.report(everything + [{"gmail_message_id": GMAIL_ID, "label_problem": True, "trial_problem": True}],
+                    new_email=False, label_stayed=True)
+
+    def test_a_label_problem_of_the_daily_look_is_put_right_the_next_morning(self) -> None:
+        handled = [{"gmail_message_id": GMAIL_ID, "label_problem": True}]
+        daily = "\n".join(self.report(handled, new_email=False)["lines"])
+        self.assertIn("the next morning labels and archives them by itself", daily)
+        self.assertNotIn("by hand", daily)
+        self.assertIn("label those emails by hand", "\n".join(self.report(handled)["lines"]))
+        # Only the trial copy failed: there is no label to put on.
+        trial = "\n".join(self.report([{"gmail_message_id": GMAIL_ID, "trial_problem": True}])["lines"])
+        self.assertNotIn("label those emails", trial)
+
     def test_a_daily_look_step_that_fails_says_what_really_happened(self) -> None:
         # The alert as it is really built: from the failed step, through the step that names the failure.
         workflow = json.loads(WORKFLOW.read_text(encoding="utf-8"))
         nodes = {node["name"]: node for node in workflow["nodes"]}
         cases = {
             "List Waiting Emails": ("waiting_look_failed", "stay labelled as waiting"),
-            "Take Off Waiting Label": ("waiting_label_stayed", "Every email of this run was handled"),
-            "Find Emails No Longer Waiting": ("waiting_label_stayed", "Every email of this run was handled"),
+            "Take Off Waiting Label": ("waiting_label_stayed", "every email was handled"),
+            "Find Emails No Longer Waiting": ("waiting_label_stayed", "every email was handled"),
         }
         for step, (code, words) in cases.items():
             with self.subTest(step):
                 (link,) = workflow["connections"][step]["main"][1]
                 self.assertEqual("n8n-nodes-base.set", nodes[link["node"]]["type"])
                 self.assertNotIn("onError", nodes[link["node"]])
-                self.assertEqual([[FAILURE]], [[one["node"] for one in links]
-                                               for links in workflow["connections"][link["node"]]["main"]])
-                (field,) = nodes[link["node"]]["parameters"]["assignments"]["assignments"]
-                self.assertEqual("error", field["name"])
-                alert = failure_alert(field["value"])
+                if code == "waiting_look_failed":
+                    self.assertEqual([[FAILURE]], [[one["node"] for one in links]
+                                                   for links in workflow["connections"][link["node"]]["main"]])
+                    (field,) = nodes[link["node"]]["parameters"]["assignments"]["assignments"]
+                    self.assertEqual("error", field["name"])
+                    alert = failure_alert(field["value"])
+                else:
+                    # It ends no run by itself: the report after the last email sees that this step ran.
+                    self.assertEqual("Waiting Label Stayed On", link["node"])
+                    self.assertNotIn(link["node"], workflow["connections"])
+                    alert = self.report([{"gmail_message_id": GMAIL_ID}], new_email=False, label_stayed=True)
                 text = "\n".join(alert["lines"])
                 self.assertEqual("run_failed:" + code, alert["key"])
                 self.assertIn(words, text)
@@ -1089,12 +1157,12 @@ class FailureAlertTests(unittest.TestCase):
         for error in ("Cannot read properties of undefined", {"message": "socket hang up", "name": "NodeApiError"},
                       None, 42, "TC_UNKNOWN_THING: x"):
             with self.subTest(error=error):
-                alert = failure_alert(error)
-                self.assertEqual("run_failed:step_failed", alert["key"])
-                self.assertIs(True, self.ops_validate(alert)["valid"])
+                for alert in (failure_alert(error), self.report([self.stopped(error)])):
+                    self.assertEqual("run_failed:step_failed", alert["key"])
+                    self.assertIs(True, self.ops_validate(alert)["valid"])
 
     def test_alert_lines_point_to_the_runbook_and_hold_no_business_data(self) -> None:
-        lines = failure_alert("TC_DRIVE_READBACK_MISMATCH: name")["lines"]
+        lines = self.report([self.stopped("TC_DRIVE_READBACK_MISMATCH: name")])["lines"]
         text = "\n".join(lines)
         self.assertIn("docs/town_council_notice_intake.md", text)
         self.assertIn("failed execution", text)
@@ -1151,7 +1219,7 @@ class DocsAndCiTests(unittest.TestCase):
         for path in ("n8n-workflows/town_council_notice_intake.workflow.json",
                      "n8n-workflows/ops_alert_email.workflow.json",
                      "tests/test_town_council_notice_intake_workflow.py", "docs/town_council_notice_intake.md",
-                     "tests/test_intake_year_folders.py",
+                     "tests/test_intake_year_folders.py", "tests/test_intake_whole_runs.py", "tests/intake_whole_run.js",
                      "n8n-workflows/accounts_notice_email.workflow.json", "tests/test_intake_after_filing_chain.py",
                      "n8n-workflows/xb_daily_health.workflow.json",
                      "n8n-workflows/scripts/validate-n8n-workflows.cjs", "n8n-workflow-policy.json",
@@ -1159,7 +1227,7 @@ class DocsAndCiTests(unittest.TestCase):
             self.assertEqual(1, listed.count(path), path)
         self.assertIn("run: node n8n-workflows/scripts/validate-n8n-workflows.cjs", text)
         self.assertIn("run: python -m unittest tests.test_town_council_notice_intake_workflow "
-                      "tests.test_intake_after_filing_chain tests.test_intake_year_folders -v", text)
+                      "tests.test_intake_after_filing_chain tests.test_intake_year_folders tests.test_intake_whole_runs -v", text)
 
 
 if __name__ == "__main__":
