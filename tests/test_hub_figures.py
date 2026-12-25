@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tests"))
 from tests.test_hub_brands import FEES, MadeUp, ex_gst  # noqa: E402
 
-RETURNS = "A return is taken off on the day of its order, so more returns can still come, most of all for the newest month."
+RETURNS = "A Shopee or Lazada return is taken off on the day of its order, so more of them can still come, most of all for the newest month."
 DRIVER = r"""
 const D = process.argv[1], hub = (n) => require(D + '/hub/' + n + '.js'), TS = require(D + '/sales_margin_desk/top_sellers.js');
 const HM = hub('hub_metrics'), FD = hub('hub_finished'), HN = hub('hub_marketplace'), HB = hub('hub_brands'), HF = hub('hub_figures'), RV = hub('hub_report_view');
@@ -43,6 +43,7 @@ let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => {
         case 'ask': return TS.feedTabSnapshot(f.raw, 'overview', { month: c.month, platform: c.platform || 'all' });
         case 'report': return HM.reportTables(HM.monthlyReport(f.feed, c.month, { model: f.model, basis: HF.basis(f, { spans: [span(c.month)], channels: ['esales'] }) }));
         case 'page': return RV.make({ esc: String, howBox: (h) => '<how>' + [].concat(h).join('|') + '</how>', dayOf: String, timeOf: String, refCode: String }).html({ view: HM.reportTables(HM.monthlyReport(f.feed, c.month, { model: f.model })), old: null, list: [], asOf: 'NIGHT', readOn: f.sg.readOn, moved: {}, ready: true, canRead: true, trouble: '' });
+        case 'late': return HM.homeAlerts({ feed: f.feed, month: c.month, marketplaceSold: true, targetPace: null, speed: null, stock: null, files: HF.weeklyFile(f), now: c.now }).find((a) => a.kind === 'files');
         case 'basis': return HF.basis(f, { spans: c.months.map(span), channels: c.channels || [] });
         case 'line': return HF.lineHtml(HF.basis(f, { spans: c.months.map(span), channels: c.channels || [] }), (t) => t.replace(/'/g, '&#39;'));
         case 'alerts': return HM.homeAlerts({ feed: f.feed, month: c.month, marketplaceSold: true, targetPace: null, speed: null, stock: null, files: null, now: '2026-11-11T03:00:00+08:00' });
@@ -325,6 +326,23 @@ class FinishedDays(unittest.TestCase):
         first = {o["mp_order_id"] or o["order_id"]: min(d["date"] for d in o["documents"]) for o in orders}
         want = sum(1 for d in first.values() if d <= "2026-10-11") + sum(1 for o in early if o[0] == SHOP)
         self.assertEqual(raw["platforms"][SHOP]["orders"], want)
+
+
+class TheWeeklyFileIsLate(unittest.TestCase):
+    """#520 row 158: Home names an old weekly file with the nightly ones. It is read on Mondays, so eight days is late."""
+
+    def test_home_calls_it_late_after_eight_days(self):
+        fx = Files()
+        at = lambda day: {"fn": "late", "month": "2026-10", "now": day + "+08:00"}  # noqa: E731
+        monday, tuesday, late = fx.get(at("2026-11-16T09:00:00"), at("2026-11-17T00:00:00"), at("2026-11-17T00:01:00"))
+        self.assertEqual((monday["level"], tuesday["level"], late["level"]), ("ok", "ok", "warn"))
+        self.assertEqual((late["title"], late["detail"]), ("1 data file is older than its schedule", "SiteGiant's weekly figures (read on 9 Nov 2026)"))
+
+    def test_figures_that_are_not_in_use_are_not_called_late(self):
+        """The page already says that SiteGiant's figures are missing or refused."""
+        net = {k: v for k, v in Files().net.items() if k != "sitegiant"}
+        for x in (net, "missing"):
+            self.assertEqual(Files().get({"fn": "late", "month": "2026-10", "now": "2026-12-24T09:00:00+08:00"}, net=x)[0]["level"], "ok")
 
 
 class MonthStatus(unittest.TestCase):
