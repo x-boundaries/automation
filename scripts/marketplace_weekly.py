@@ -1004,6 +1004,8 @@ class WeeklyJob:
         if last and not _keeps(confirmed, _confirmed(last.reported.months)):
             raise JobError("confirmed_lost")
         returns, exported = self._returns_by_hand(return_list, files[REPORTED_FILE])
+        if last and exported < last.exported:  # the chain never goes back
+            raise JobError("old_export", RETURNS)
         run, result, raw = self._history.begin(last, self._now.date())
         result.mkdir()
         for name, data in files.items():

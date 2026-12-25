@@ -332,17 +332,18 @@ class _Workbook:
 
     def rows(self, sheet):
         """Yield {column index: text} per row, in order."""
+        for _, row in self._elements(sheet):
+            yield {column: text for column, cell in row if (text := self._text(cell)) is not None}
+
+    def _elements(self, sheet):
+        """Yield (row element, [(column index, cell element)]) per row, in order. Excel leaves empty rows out."""
         target = self.sheets[sheet]
         with self._zip.open(target.lstrip("/") if target.startswith("/") else "xl/" + target) as handle:
             for _, row in ET.iterparse(handle):
                 if row.tag != _M + "row":
                     continue
-                cells = {}
-                for position, cell in enumerate(row.findall(_M + "c")):
-                    text = self._text(cell)
-                    if text is not None:
-                        cells[_column_index(cell.get("r")) if cell.get("r") else position] = text
-                yield cells
+                yield row, [(_column_index(cell.get("r")) if cell.get("r") else position, cell)
+                            for position, cell in enumerate(row.findall(_M + "c"))]
                 row.clear()
 
     def _text(self, cell):
