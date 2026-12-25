@@ -9886,6 +9886,20 @@ class ImportMatchRuleTests(ImportTestCase):
         self.add("IMM02", "Bravo Other", phone=plus(sg(2)), email=em(1))
         self.assertEqual(self.codes_for(self.import_call(), "IMM02"), ["bf2_email_shared_in_ac2"])
 
+    def test_any_sign_beside_an_email_is_shown_to_staff_not_counted_as_no_email(self):
+        """Row 119: also a sign that makes the whole box unreadable as an email."""
+
+        mail = em(1)
+        for typed in (mail + " ;", mail + " ,", mail + "\t", mail + "\n", mail + "\r\n", mail + "\u200b", mail + "\ufeff", mail + "\u00a0", mail + "\uff1b",
+                      "\t" + mail, f"{mail}; {em(2)}", f"{mail} {em(2)}", f"{mail} (old)"):
+            with self.subTest(typed=ascii(typed)):
+                self.world(email=typed)
+                self.held("bf2_email_stray_sign")
+        for typed in (None, "", "  ", "-", "no mail"):  # nothing to correct
+            with self.subTest(typed=typed):
+                self.world(email=typed)
+                self.held("bf2_phone_only_not_created")
+
     def test_what_is_known_without_a_search_uses_up_no_search(self):
         self.world(email=None)
         self.add("IMM02", phone=plus(sg(22)), email=em(2))

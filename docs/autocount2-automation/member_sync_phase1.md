@@ -1415,7 +1415,7 @@ Nothing here runs on merge. O1 to O4 above come first.
 | M1 | n8n, server PC: import the updated `member_sync_error_alert.workflow.json` over the live workflow (dated backup first) | The live Code node lists every `match_...` code and `sign_up_without_member`; path and sub-workflow ID as before | Re-import the backup, only while no `match_...` question and no `sign_up_without_member` line is open |
 | M2 | Repin every member tool to the merged commit, as O2 | The next run ends `completed` or `completed_with_alerts` with no new refusal; `check-config` prints no `match_rule_enabled` | Repin back, only before M4 |
 | M3 | If `older_member_link_enabled` is on: wait until `missed-matches` and the runs show no more `older_member_rechecked`. The rule stops that one-off look | A run without that count | None needed |
-| M3a | Dry run of the first look, right after a run ended: `match-everybody` (reads only; works with the setting off) | `would_do` or `too_many_links`, `first_look` true, no alerts, `seconds` under 300. Read the private list: every pair under `links` is one person. The owner agrees to the number of links | Delete the private list |
+| M3a | Dry run of the first look, right after a run ended: `match-everybody` (reads only; works with the setting off) | `would_do` or `too_many_links`, `first_look` true, no alerts, `seconds` under 300: note the number, the import needs it. Read the private list: every pair under `links` is one person. The owner agrees to the number of links | Delete the private list |
 | M4 | Dated config backup, then `"match_rule_enabled": true`. At once, before the next run: `match-everybody --apply --max-links <the agreed number>` | `check-config` prints it true; the command says `done` with the agreed number of links; `missed-matches` gives the old questions as `backlog`; the next runs have no `match_rule_not_ready` and no `match_everybody_first_look_missing`; the first run after 05:00 counts `match_everybody_done`; read each `match_rule_same_person` link back in both systems | Remove the line, after the open `match_...` questions of waiting sign-ups are answered ("Undoing M4", below). Waiting sign-ups go on by the older rules at the next run. Undo a wrong link with `link-pair --undo --apply` |
 | M5 | The five approved pairs, below | As below | As below |
 | M6 | Read back the next day | No `missed_match_unrecorded` and no `missed_matches_failed`; each question in the email is one pair | As M4 |
@@ -1428,8 +1428,10 @@ second member. So first:
   email and under `open` in `missed-matches`; runs count these people as
   `match_question_waiting`.
 - **Look** at the sign-ups that runs still count as `match_everybody_waiting`
-  after the morning's look. They fit a record, but there is no question about
-  them. Link the pair with `match-everybody`, or let staff correct the record.
+  after the morning's look. Either the look did not take them as a sign-up yet:
+  then the next morning's look is enough. Or they fit a record, but there is no
+  question about them: link the pair with `match-everybody`, or let staff
+  correct the record.
 - **After a correction** run `match-everybody --apply`, or wait for the next
   morning's look, and answer what it asks.
 - **The setting goes off only when** a run counts nobody as
@@ -1869,14 +1871,14 @@ an account):
 | H6 | A placeholder name (any case, spaces collapsed): `cash`, `cash sales`, `walk in`, `walkin`, `customer`, `guest`, `member`, `test`, `staff`, `na`, `nil` (member import) | person | `bf2_name_placeholder` |
 | A10 | Shopify refused an earlier create for exactly this member's current name, email and phone (BF2b, G2 LATER 3) | person, never re-sent; the class is counted (`shopify_user_errors_email`, `_phone`, `_metafield`, `_other`) | `bf2_create_rejected_held` |
 | B1 | The rule is sure of one online customer ("Link" in "The matching rule" above) | count; the morning's look links them | `bf2_left_for_morning_look` |
-| B2 | A pair of this member was called NOT SAME or undone, in this sync or in the member core | person | `bf2_pair_answered` |
+| B2 | A pair of this member was called NOT SAME or undone, in this sync or in the member core. The member stays held on every pass, also when that online account is deleted later | person | `bf2_pair_answered` |
 | B3 | A question about this member is open, or the rule would ask one (same mobile and another email, same email and another mobile, almost the same number, and so on) | person | `bf2_match_question` |
 | B4 | The customer who fits is linked to another member (either ledger), or is the account this call just made for another member | person | `bf2_customer_linked_elsewhere` |
 | D1 | Nobody online may be this member, no usable email | count, never created (owner 12 Nov) | `bf2_phone_only_not_created` |
-| D7 | As D1, but the email has a stray sign around it (`name@example.com;`) | person; staff correct the email | `bf2_email_stray_sign` |
+| D7 | An email is typed, but not cleanly: any sign, space or line break beside it, also one nobody sees, or a second address in the box (`name@example.com ;`) | person; staff correct the email | `bf2_email_stray_sign` |
 | D2 | As D1, decline marker (or the row did not say) | never created | `bf2_declined_not_created` |
 | D3 | As D1, the member's uncertain create was settled in this call | wait for the next call | `bf2_member_linked_elsewhere` |
-| D8 | The search right before the create finds the mobile or the email with somebody (an account made after the list was read, or one the lists cannot show) | person; the next call asks the rule again | `bf2_contact_online` |
+| D8 | The search right before the create finds the mobile or the email with somebody (an account made after the list was read, or somebody online with the same email and another name) | person; asked again in the next pass, not the next call. In the second case the member stays held until staff enter another email | `bf2_contact_online` |
 | D4 | Nobody online may be this member, and the search finds nobody | **create** | dry run `bf2_would_create`, apply `bf2_created`; plus the count `bf2_dob_placeholder` when the birth date is before 1901-01-01. An empty birth date gives no month either, but is not counted (member import) |
 | D5 | Shopify refused the create (nothing made) | hold, the call stops (exit 3); later calls hold it (A10) | `bf2_create_rejected` |
 | D6 | Outcome unknown | UNCERTAIN, never re-sent, the call stops (exit 3) | `bf2_create_uncertain` |
@@ -2036,11 +2038,18 @@ The import links nobody: sure pairs are for the morning's look, so
 before the first batch. Without that the import still makes no second account;
 it only leaves more members out.
 
+**The 300 seconds.** Every account the import makes is one more to read, for
+the import and for each morning's look. Past 300 seconds both stop, and no
+sign-up gets a member. So note `seconds` at step M3a, and read it again before
+L1 and between the batches of L2: a dry run of `match-everybody`, with no
+sitting running. At 240 or more, make no further batch and tell the Controller.
+
 **What the first slice adds**
 
 - Clean-only rules H5, H6 and H7 (rows above). A held member is on the
   staff list with its code and is decided again on the next pass, so a staff
-  fix in AutoCount clears it.
+  fix in AutoCount clears it. Not so for `bf2_pair_answered`: after NOT SAME or
+  an undo the member stays held, also when the other account is deleted.
 - The consent read-back C1 (row above): `customer(id)` with
   `defaultEmailAddress.marketingState` and `defaultPhoneNumber.marketingState`
   (a read; the create still sends no consent key).
@@ -2348,6 +2357,7 @@ procedure above.
    the stop file `STOP-backfill-members` in the state root, and remove it
    before the next sitting. End each sitting as in L1: the report, a few
    customers checked, `import-sitting-end`, the switch off, one clean sync run.
+   Then read `seconds` before the next sitting ("The 300 seconds" above).
    The last batch is the sitting whose last call returns `complete` true.
 9. **L3, close.** One last full dry run (as D1): `bf2_would_create` is
    0. If it is not 0 (new or changed members since the last batch), go back to

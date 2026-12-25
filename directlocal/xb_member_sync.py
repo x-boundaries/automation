@@ -4013,7 +4013,7 @@ class SyncEngine:
                 if code is None and member_match.decide(made, [match_member(member, refused_domains=self.desk.domains)]):
                     code = "bf2_customer_linked_elsewhere"  # fits an account made for another member just now
                 if code not in BF2_PRE_SCOPE_CODES and isinstance(member.email_address, str) and member.email_address.strip() and usable_email(member.email_address) is None:
-                    self.summary.count("bf2_email_unusable")  # counted as no email (design 2.3.1)
+                    self.summary.count("bf2_email_unusable")  # never sent (design 2.3.1)
                 if code is not None:
                     self._bf2_count(code, member)
                     if code == "bf2_create_rejected_held":
@@ -4078,10 +4078,10 @@ class SyncEngine:
         code = self._bf2_precheck(member, index, claims) or by_rule.get(key)
         if code is not None:
             return code
+        if _typed_emails(member.email_address) != {email} - {None}:
+            return "bf2_email_stray_sign"  # rows 109, 119: staff correct it; never sent as it is, never "no email"
         if email is None:
             return "bf2_phone_only_not_created"  # D1 (owner, 12 Nov)
-        if email != _typed_email(member.email_address):
-            return "bf2_email_stray_sign"  # row 109: staff correct it; never sent as it is
         if member.no_shopify is not False:
             return "bf2_declined_not_created"  # D2 (unknown flag: never created)
         return "bf2_member_linked_elsewhere" if key in self._settled_keys else None  # D3: settled in this call
