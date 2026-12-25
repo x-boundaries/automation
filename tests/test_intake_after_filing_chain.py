@@ -344,7 +344,9 @@ class ReportTests(unittest.TestCase):
                 refs = {"Intake Settings": [{"id": GMAIL_ID}], "Oldest Email First": []}
                 (item,) = out(path, REPORT, handled, refs)
                 alert = item["alert"]
-                self.assertEqual(("ERROR", "run_failed:gmail_label_failed", "run_failed:gmail_label_failed"),
+                # The Town Council's new emails are in the key too, so the same cause in the next run is not held back (#244 row 21).
+                ends = {"TC-NOTICE": (":" + "_".join(i[-3:] for i in ids[:10]), ":" + GMAIL_ID[-3:])}.get(system, ("", ""))
+                self.assertEqual(("ERROR", "run_failed:gmail_label_failed" + ends[0], "run_failed:gmail_label_failed"),
                                  (alert["severity"], alert["key"], alert["short"]))
                 text = "\n".join(alert["lines"])
                 self.assertIn("..." + ids[0][-3:] + ", ..." + ids[1][-3:], text)
@@ -356,7 +358,7 @@ class ReportTests(unittest.TestCase):
                 self.assertTrue(all(len(line) <= 300 and line.isascii() for line in alert["lines"]))
                 self.assertIs(True, ops_accepted(system, alert)["valid"], ops_accepted(system, alert))
                 (item,) = out(path, REPORT, [{"gmail_message_id": GMAIL_ID, "trial_problem": True}], refs)
-                self.assertEqual("run_failed:trial_copy_failed", item["alert"]["key"])
+                self.assertEqual("run_failed:trial_copy_failed" + ends[1], item["alert"]["key"])
                 self.assertIs(True, ops_accepted(system, item["alert"])["valid"])
 
 

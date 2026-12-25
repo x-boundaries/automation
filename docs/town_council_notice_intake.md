@@ -2,7 +2,7 @@
 
 Export: [`n8n-workflows/town_council_notice_intake.workflow.json`](../n8n-workflows/town_council_notice_intake.workflow.json), live name `Town Council Notices - Email To Drive`.
 
-**Status (25 Dec 2026):** built, off. This repository copy is inactive and holds no login or private value. Since 24 Dec 2026 n8n holds the first version with year folders, switched off and never run; a trial with test copies passed that day, on the version before it. This repository copy is newer (oldest first, one stopped email does not stop the others, a stored copy is checked before it counts): the [live update](#live-update-to-this-version) brings n8n to it. n8n's copy has its logins and settings except the parent folder and year path, and refuses to run until those two are filled. Each live step below needs the owner's own OK.
+**Status (25 Dec 2026):** built, off. This repository copy is inactive and holds no login or private value. Since 25 Dec 2026 n8n holds the version of commit 40112ae (year folders, oldest first, one stopped email does not stop the others, a stored copy is checked before it counts), switched off; a trial with test copies of that version passed the same day. This repository copy is newer (a folder alert names the whole path, each new email that stops gets its own alert): the [live update](#live-update-to-this-version) brings n8n to it. n8n's copy has its logins and settings except the parent folder and year path, and refuses to run until those two are filled. Each live step below needs the owner's own OK.
 
 ## What it does
 
@@ -80,7 +80,7 @@ Once a notice or a review note is stored and read back, the email in the intake 
 | `run_failed:trial_copy_failed` | Every email was labelled, but at least one trial copy was not sent. |
 | `run_failed:waiting_label_stayed` | Every email was handled, but a waiting label could not be taken off. Nothing to do: the next morning takes it off by itself. |
 
-The same alert also names emails that could not be handled at all (see [Failures](#failures)); their cause then gives the key.
+The same alert also names emails that could not be handled at all (see [Failures](#failures)); their cause then gives the key. For new emails the key goes on with their id endings, for example `run_failed:gmail_label_failed:a02`.
 
 The alert lists the affected Gmail message ids by their last 3 characters only (at most 10, then "and N more"). What to do: nothing needs filing again. Emails of the morning look keep their waiting label, and the next morning labels and archives them by itself (the alert says so). Label new emails by hand in the intake mailbox (archive only the ones filed without review). Then check the intake mailbox Gmail credential (it needs the `gmail.modify` and `gmail.labels` scopes, which n8n's Gmail OAuth2 credential asks for at sign-in) and `XB Accounts Notice Email` (does it accept `INTAKE_TRIAL`?).
 
@@ -110,7 +110,7 @@ The workflow looks for the folder just before it stores the bill. If a folder on
 
 | Cause | What a person does |
 | --- | --- |
-| `folder_missing` | Create the folder named in the alert, inside the parent folder. |
+| `folder_missing` | The alert names the whole path, for example `2027/Bills`. Create every folder of it that is not there yet, inside the parent folder, in one go. |
 | `folder_twice` | Keep one folder and rename the other. |
 | `folder_read_only` | Give the workflow's Google account Editor access to the folder. |
 | `parent_not_open` | Share the parent folder with that account as Editor, or correct `bills_parent_folder_id`. |
@@ -135,7 +135,7 @@ Its own live step, with the owner's OK, while the workflow is switched off. Fold
 1. **Look first:** in Drive, note the parent folder, the exact name of each level down to this year's folder, and that the n8n Drive account has Editor access to the parent. If it does not, the folder's owner shares it first.
 2. **Back up** the live `Town Council Notices - Email To Drive` (n8n's local API) and note its sha256.
 3. **Drift check:** compare the backup with the export it was last updated from. Only the settings, credentials, sub-workflow ids and error workflow may differ. Anything else: stop and report.
-4. **Update** from the merged export, still inactive. Carry over every setting that still exists, the credentials and the sub-workflow ids, and fill `bills_parent_folder_id` and `year_folder_path`. The version n8n holds since 24 Dec 2026 already has the bindings below, and the newer steps need none. Only an older copy needs them bound now:
+4. **Update** from the merged export, still inactive. Carry over every setting that still exists, the credentials and the sub-workflow ids, and fill `bills_parent_folder_id` and `year_folder_path`. The version n8n holds already has the bindings below, and the newer rules need none. Only an older copy needs them bound now:
    - Gmail credential: `Make Waiting Label`, `Read Labels For Waiting Bill`, `Put On Waiting Label`, `List Labels For Daily Look`, `List Waiting Emails`, `Take Off Waiting Label`.
    - Drive credential: `Open Parent Folder`, `Look For Year Folder`.
    - The `XB Ops Alert Email` id: `Send Waiting Alert`.
@@ -151,7 +151,7 @@ A Gmail or Drive step that fails after its retries, a setting still left as `REP
 
 At the end the workflow:
 
-1. sends one alert through the shared `XB Ops Alert Email` sub-workflow: system `TC-NOTICE`, severity `ERROR`, subject `[XB alert] TC-NOTICE ERROR run_failed:<code>`, fixed lines only: the last 3 characters of each stopped email's Gmail id with the cause, and what to do (no amounts, no reference number, no email text). Emails stopped by different causes share one alert, with the key `run_failed:several_causes`;
+1. sends one alert through the shared `XB Ops Alert Email` sub-workflow: system `TC-NOTICE`, severity `ERROR`, subject `[XB alert] TC-NOTICE ERROR run_failed:<code>`, fixed lines only: the last 3 characters of each stopped email's Gmail id with the cause, and what to do (no amounts, no reference number, no email text). Emails stopped by different causes share one alert, with the key `run_failed:several_causes`. `XB Ops Alert Email` holds back a repeat of the same key for 60 minutes, so the key ends in the id endings of the new emails (`run_failed:drive_search_failed:a02`): two new notices that fail for the same cause within the hour give two alerts. Emails of the morning look share one key, because they are tried again by themselves;
 2. ends the run as failed. Failed executions are kept (`saveDataErrorExecution: all`); successful runs keep no email data.
 
 | Code | Meaning |
@@ -254,7 +254,8 @@ These cannot be proven offline:
 - The intake mailbox's Gmail credential may list, create and apply labels: the first filed notice is labelled `Automation/Town Council` and archived, with no `run_failed:gmail_label_failed` alert.
 - The first monthly check on the 18th after activation finds that month's notice (or its review note) and ends quietly, with no alert. If activation comes after the 10th, the first check may alert `no_notice_this_month` simply because that month's notice arrived before activation: then confirm it was filed by hand.
 - Checked in a separate n8n 3.6.4 with made-up mail (24 Dec 2026): `$('Node').first()` gives the current email's data, and `Keep PDF With Fingerprint` puts the PDF back after the Crypto step, which leaves the file behind. A made-up notice was filed, labelled and archived; the same notice again, and `Run Again For One Email`, stored nothing new.
-- Checked in a separate n8n 3.6.4 with made-up mail and no network (24 Dec 2026): a notice whose folder was missing waited, with one alert. Nothing was stored while the folder was missing. Once it existed, the next look filed the bill in its own year and took the waiting label off; the same mail again stored nothing new. That was the version n8n holds since 24 Dec 2026; the newer rules (oldest first, one stopped email, a copy that could not be checked) are proven offline only, on whole runs with made-up answers. Still to see with real Drive: the parent folder opens for the n8n account, and Drive lists the folders below it.
+- Checked in a separate n8n 3.6.4 with made-up mail and no network (24 Dec 2026): a notice whose folder was missing waited, with one alert. Nothing was stored while the folder was missing. Once it existed, the next look filed the bill in its own year and took the waiting label off; the same mail again stored nothing new. The rules added since then (oldest first, one stopped email, a copy that could not be checked) are proven offline only, on whole runs with made-up answers.
+- Checked in n8n itself with a test copy of the version of commit 40112ae and a test folder in real Drive (25 Dec 2026): without the year folder the notice waited, with one alert; once the folder was there, the daily look filed it, archived the email and took the waiting label off; the same email again stored nothing. Still to see: the real parent folder opens for the n8n account.
 
 ## Not covered
 

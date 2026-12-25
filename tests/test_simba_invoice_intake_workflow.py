@@ -184,13 +184,13 @@ def direct(to: str = INTAKE_ADDR, auth: str | list[str] = GOOD_AUTH,
     return message(headers, plain=body_text(**body), html=body_html(**html_body))
 
 
-def forwarded(quoted_to: str = "customer@example.com", prefix: str = "Fwd:") -> dict:
+def forwarded(quoted_to: str = "customer@example.com", prefix: str = "Fwd:", attachments: tuple[str, ...] = (), **body) -> dict:
     plain = ("This is another invoice from SIMBA.\n\nBegin forwarded message:\n\n"
              "> From: Simba Mobile <bills@my.simba.sg>\n> Subject: Your SIMBA Invoice\n"
-             f"> To: CUSTOMER NAME <{quoted_to}>\n>\n> " + body_text().replace("\n", "\n> "))
+             f"> To: CUSTOMER NAME <{quoted_to}>\n>\n> " + body_text(**body).replace("\n", "\n> "))
     auth = "mx.google.com;\r\n dkim=pass header.i=@example.com; spf=pass smtp.mailfrom=forwarder@example.com; dmarc=pass header.from=example.com"
     return message([("Authentication-Results", auth), ("From", "Forwarder <forwarder@example.com>"),
-                    ("To", INTAKE_ADDR), ("Subject", prefix + " Your SIMBA Invoice")], plain=plain)
+                    ("To", INTAKE_ADDR), ("Subject", prefix + " Your SIMBA Invoice")], plain=plain, attachments=attachments)
 
 
 def classify(msg: dict, settings: dict | None = None) -> dict:
@@ -790,6 +790,15 @@ class ClassifyTests(unittest.TestCase):
                                         "body": {"attachmentId": "A1", "size": 10}})
         self.assertIn("UNEXPECTED_ATTACHMENT", decision_for(msg)["review_reasons"])
 
+    def test_only_pictures_are_no_attached_file_to_compare(self) -> None:
+        for kind, name, other in (("image/png", "logo.png", False), ("application/pdf", "bill.pdf", True), ("image/png", "Bill.PDF", True),
+                                  ("application/octet-stream", "bill.pdf", True), ("application/zip", "bills.zip", True), ("", "bill", True)):
+            with self.subTest(kind=kind, name=name):
+                msg = forwarded()
+                msg["payload"]["parts"].append({"mimeType": kind, "filename": name, "body": {"attachmentId": "A1", "size": 10}})
+                self.assertIs(other, decision_for(msg)["other_file"])
+        self.assertIs(False, decision_for(forwarded())["other_file"])
+
     def test_crafted_entity_never_stops_the_batch(self) -> None:
         for entity in ("&#x110000;", "&#99999999999;", "&#1114112;"):
             with self.subTest(entity=entity):
@@ -823,6 +832,9 @@ class DecideTests(unittest.TestCase):
             (review_route, [], True, False),
             (review_route, [existing("REVIEW")], False, False),
             (review_route, [existing("FILED")], False, True),
+            # An email that cannot be filed by itself: its PDF is compared with the bill filed from another email.
+            (review_route, [existing("FILED", gmail_id="18f0a1b2c3d4e777")], True, True),
+            (review_route, [existing("FILED", gmail_id="18f0a1b2c3d4e777"), existing("REVIEW")], True, True),
         ]
         for decision, files, store, already_filed in cases:
             with self.subTest(route=decision["route"], files=files):
@@ -1557,7 +1569,7 @@ class ErrorAlertWorkflowTests(unittest.TestCase):
         thrown = run_one("Report Failures", handled, {"Intake Settings": {"json": dict(SETTINGS, id="18f0a1b2c3d4e5f6")}, "Oldest Email First": []})["error"]
         alert = self.build({"execution": {"id": "77", "lastNodeExecuted": "Report Failures", "error": {"message": thrown}},
                             "workflow": {"name": "SIMBA Invoices - Email To Drive"}})
-        self.assertEqual(("after_filing_failed", "after_filing_failed"), (alert["key"], alert["short"]))
+        self.assertEqual(("after_filing_failed_5f6_abc", "after_filing_failed"), (alert["key"], alert["short"]))
         self.assertEqual("SIMBA invoice intake: the invoices are in Google Drive, but a step after filing failed.", alert["lines"][0])
         self.assertIn("Failed after filing: label=1 archive=0 alert=0 trial=1; Gmail messages ...5f6,...abc.", alert["lines"])
         self.assert_accepted(alert)
@@ -1589,12 +1601,13 @@ class ErrorAlertWorkflowTests(unittest.TestCase):
         def stop(tail: str, step: str) -> dict:
             return {"gmail_message_id": "18f0a1b2c3d4e" + tail, "stopped": True, "stopped_at": step}
         one = self.report([stop("5f6", "Upload File Bytes"), {"route": "IGNORE"}], new_email=True)
-        self.assertEqual(("run_stopped_upload_file_bytes", "run_stopped"), (one["key"], one["short"]))
+        self.assertEqual(("run_stopped_upload_file_bytes_5f6", "run_stopped"), (one["key"], one["short"]))
         self.assertIn("Stopped at: Upload File Bytes", one["lines"])
         self.assertIn("Not handled: Gmail message ...5f6, stopped at Upload File Bytes.", one["lines"])
         self.assertIn("hand these emails in again", one["lines"][-1])
         daily = self.report([stop("5f6", "Upload File Bytes")], new_email=False)
         self.assertIn("the next morning tries them again by itself", daily["lines"][-1])
+        self.assertEqual("run_stopped_upload_file_bytes", daily["key"])
         two = self.report([stop("5f6", "Fetch Full Email"), stop("abc", "Start Drive Upload"),
                            {"gmail_message_id": "18f0a1b2c3d4e777", "label_failed": True}], new_email=False, label_stayed=True)
         self.assertEqual("run_stopped_several_steps", two["key"])
@@ -1606,6 +1619,9 @@ class ErrorAlertWorkflowTests(unittest.TestCase):
         # A full mailbox of stopped emails still makes an alert the shared sender takes.
         many = self.report([stop("%03d" % number, "Look For Existing Copy In Drive") for number in range(100)], new_email=False)
         self.assertIn("And 90 more: see the execution.", many["lines"])
+        # The longest key: ten new emails at the step with the longest name, labels missing too.
+        longest = max((node["name"] for node in json.loads(WORKFLOW.read_text(encoding="utf-8"))["nodes"]), key=len)
+        self.report([stop("%03d" % number, longest) for number in range(10)], new_email=True)
 
     def test_an_email_that_did_not_come_back_is_named(self) -> None:
         alert = self.report([{"gmail_message_id": "18F0A1B2C3D4E5F6"}, {"route": "FILE"}], new_email=False,
