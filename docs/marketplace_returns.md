@@ -474,7 +474,7 @@ The screen has one plain sentence and a code. Exit code 0 is done, 1 not done, 2
 
 **A visit is due** on Mondays, on the 2nd, and on the 38th day after a month ended, when that month can become Confirmed. It stays due until a new set of files was used, so the next morning makes up for a failure or a PC that was off.
 
-**What it does then:** it runs [the weekly job](#the-weekly-job) on the set in `incoming_folder`. **It does not fetch the files.** Until #520 row 91 is built, somebody puts a set there, and a new [list of goods received back](#the-list-of-goods-received-back) with it. A morning without a new one is no failure: the code is `no_new_files`, nobody is emailed, and the visit stays due.
+**What it does then:** it runs [the weekly job](#the-weekly-job) on the set in `incoming_folder`. **It does not fetch the files.** Until the step that fetches them is built, somebody puts a set there, and a new [list of goods received back](#the-list-of-goods-received-back) with it. A morning without a new one is no failure: the code is `no_new_files`, nobody is emailed, and the visit stays due.
 
 | Command | What it does |
 | --- | --- |
@@ -493,14 +493,14 @@ It sends nothing when all is well. The subject begins with `[ Marketplace Net Sa
 | SiteGiant Files Not Used | The set was refused on two mornings | Put a new set there |
 | List of Goods Received Not Used | The list of goods received back was missing or refused on two mornings | Read the whole list from AutoCount again and put it into [its folder](#the-list-of-goods-received-back) |
 | Job Stopped | It failed on two mornings for another reason | See [When it does not finish](#when-it-does-not-finish) |
-| SiteGiant Needs You to Sign in Again | Not yet. It is for the route that signs in by itself (row 91) | Sign in |
+| SiteGiant Needs You to Sign in Again | Not yet. It is for the step that will fetch the files by itself | Sign in |
 
 - **A failure is told once,** on its second morning, because most are over by then. After a good run the next failure is a new one.
 - **No email about AutoCount's files** (`autocount_...`): the nightly extract sends its own. The health check shows the failed run.
 - **An email that n8n did not take** is kept and sent the next morning. When the PC stops right after one was sent, it can come twice.
 - **A run started by hand counts too:** the next morning tells what it changed. What was there before the first morning is not told.
 - **The jump is not told** after a run by hand that was given with `start-from`, because that run has no such number to compare with.
-- **`<month> can settle now` gets no email.** It is on the screen and in `last_run_status.json`. Row 91 will fetch that month by itself.
+- **`<month> can settle now` gets no email.** It is on the screen and in `last_run_status.json`. The step that will fetch the files by itself will fetch that month too.
 
 #### What it deletes
 
