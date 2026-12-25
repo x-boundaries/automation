@@ -76,6 +76,13 @@ table.in { width: auto; min-width: min(100%, 420px); font-size: .86rem; } table.
 table.in tr > :first-child:not([colspan]) { position: static; min-width: 0; max-width: none; padding-left: 0; background: transparent; box-shadow: none; }
 table.in th[scope="row"] { border-bottom-color: var(--line); text-align: left; font-weight: 400; color: inherit; white-space: nowrap; } table.in tr.key > * { font-weight: 600; border-top: 1px solid var(--line-strong); } table.in td.how { color: var(--muted); font-weight: 400; white-space: nowrap; }
 table.card .name { display: block; max-width: 170px; margin-left: auto; white-space: normal; overflow-wrap: anywhere; }
+/* SiteGiant's payment reports: from payout to margin, and the report's columns */
+.scroll:has(> table.pay) { max-width: 860px; } table.pay { width: 100%; } table.pay td .under { padding-left: 1.3em; } table.pay tr.sum > td { font-weight: 600; border-top: 1px solid var(--line-strong); } table.pay tr.pstep > td:first-child { padding-left: 30px; } table.pay td:first-child { white-space: normal; }
+.pay-two { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 380px), 1fr)); gap: 24px 40px; align-items: start; } .pay-two > div { min-width: 0; display: grid; gap: 8px; align-content: start; }
+@media (max-width: 640px) {
+  table.pay { table-layout: fixed; font-size: .86rem; } table.pay > thead th.n { width: 84px; } table.pay > tbody > tr.ord > td:first-child { white-space: normal; } table.pay > * > tr:not(.opened) > * { padding-inline: 4px; } table.pay td:has(> .under) { min-width: 0; } table.pay tr.pstep > td:first-child { padding-left: 16px; } table.pay tr.pstep .under { padding-left: 0; }
+  table.pay table.in { width: 100%; min-width: 0; } table.pay table.in td.how, .pay-two table.in > tbody > tr.ord > td:first-child { white-space: normal; }
+  .seg button[data-nettab] { flex: 1 1 100%; text-align: left; } }
 /* The page's own rules for wide tables paint what stays in view white; inside an opened row it has the panel's colour, and titles do not stay. */
 #view .inrow .scroll > table > thead > tr > th { position: static; background: transparent; box-shadow: none; }
 #view .inrow .scroll.wide > table:not(.pin2) > * > tr > :first-child:not([colspan]) { background: var(--bg); }

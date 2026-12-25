@@ -125,7 +125,7 @@ class HubMarketplaceTest(made_up.SalesCase):
         self.assertEqual({r["number"] for r in orders}, set(self.table("sitegiant_orders.csv")))
 
     def test_orders_that_need_a_look_come_first_with_the_reason(self):
-        orders, found, one_day = run(("orderRows", self.raw, self.NOVEMBER), ("orderRows", self.raw, {**self.NOVEMBER, "query": " 2611fake "}),
+        orders, found, one_day = run(("orderRows", self.raw, self.NOVEMBER), ("orderRows", self.raw, {**self.NOVEMBER, "query": " #2611fake "}),
                                      ("dayRows", self.raw, {"month": "2026-11", "platform": "Lazada"}))
         self.assertEqual([(r["number"], r["line"], r["status"], r["why"]) for r in orders[:3]], [
             (self.CHANGED_ORDER, "Net sales", "Confirmed", ""), (self.CHANGED_ORDER, "Changed after Confirmed", "Confirmed", ""),
