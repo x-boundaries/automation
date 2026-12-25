@@ -104,7 +104,7 @@
         var moved = !r.old && s.state === "final" ? (r.moved && r.moved[s.platform]) || [] : [];
         return '<li><span class="pill ' + (s.state === "final" ? "ok" : "warn") + '">' + (s.state === "final" ? "Final" : "Provisional") + "</span> <span>" + esc(RO.statusLine(s)) +
           (moved.length ? ", corrected on " + esc(moved.map(env.dayOf).join(" and ")) : "") + "</span></li>";
-      }).join("") + "</ul>" + (all && !r.old ? '<p class="facts">Final means the platforms have finished sending the month. A later correction in AutoCount can still change it.</p>' : "");
+      }).join("") + "</ul>" + (all && !r.old ? '<p class="facts">Final means the month\'s figures are in. A later correction can still change them.</p>' : "");
     }
     // The day a version was kept, with the time where two were kept on one day.
     function nameOf(v, list) {
@@ -130,7 +130,7 @@
             changesHtml(v.after, i ? nameOf(r.list[i - 1], r.list) : "") + "</li>";
         }).join("") + "</ol>" + (shown.length < r.list.length ? '<button type="button" class="link" data-allvers>Show all ' + r.list.length + " versions</button>" : "") + "</details>";
     }
-    function heading(r) { return r.old ? "Version of " + nameOf(r.old, r.list) + ", not the latest" : "AutoCount sales as of " + env.timeOf(r.asOf); }
+    function heading(r) { return r.old ? "Version of " + nameOf(r.old, r.list) + ", not the latest" : r.readOn ? "SiteGiant's figures of " + env.dayOf(r.readOn) + ", AutoCount's of " + env.timeOf(r.asOf) : "AutoCount sales as of " + env.timeOf(r.asOf); }
     // Months whose latest figures could not be stored, whatever month or version is on screen.
     function notKeptHtml(failed) {
       var ms = Object.keys(failed || {}).sort();
@@ -138,7 +138,7 @@
       return '<div class="banner" role="status">The latest figures of ' + esc(ms.map(HM.monthLabel).join(" and ")) + " could not be kept as a version. The report itself is not affected. Press Reload to try again. Reference: " +
         esc(ms.map(function (m) { return env.refCode("keep_" + failed[m]); }).filter(function (c, i, a) { return a.indexOf(c) === i; }).join(", ")) + ".</div>";
     }
-    /* html({ view, old (the version on screen, or null), list (versions()), asOf, moved { platform: [ISO] }, ready, canRead,
+    /* html({ view, old (the version on screen, or null), list (versions()), asOf, readOn (the day of SiteGiant's figures, or none), moved { platform: [ISO] }, ready, canRead,
      * trouble (code), open, all, notKept (keeper's failed()), message, messageLevel }) */
     function html(r) {
       var v = RO.layout(r.view);

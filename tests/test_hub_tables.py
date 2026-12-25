@@ -273,6 +273,8 @@ class MarginNoteTests(unittest.TestCase):
                   sheet(["", "Shopee"], [{"text": "Margin after fees", "v": None}, "1.0%"], marginNote=note), sheet(["Item", "AC1 margin %"], marginNote=note), sheet(["Month", "After fees %"], marginNote=note),
                   sheet(["Item", "Units"], ["Marginal gloves", "2"], marginNote=note), sheet(["Item", "Margin %"], marginNote=""), sheet(["Item", "Margin %"]))
         self.assertEqual([g["notes"] for g in got], [[note]] * 5 + [[]] * 3)
+        both, own = run(sheet(["Item", "Margin %"], notes=["Under the total."], marginNote=note), sheet(["Item", "Units"], notes=["Under the total."], marginNote=note))
+        self.assertEqual((both["notes"], own["notes"]), (["Under the total.", note], ["Under the total."]), "a table's own lines go with it, margin or not (#520 row 130)")
 
 
 if __name__ == "__main__":

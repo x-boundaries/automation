@@ -91,7 +91,8 @@ XBHubFit.watch({ view: document.getElementById("view"), bar: document.getElement
 var look = function (e) { var c = getComputedStyle(e); return { position: c.position, back: c.backgroundColor, width: e.getBoundingClientRect().width, pad: c.paddingRight, max: c.maxWidth }; };
 var all = function (s) { return Array.from(document.querySelectorAll(s)).filter(function (e) { return e.offsetWidth; }).map(look); };
 window.__xbt_result = { titles: all(".inrow table.in > thead > tr > th"), names: all(".inrow .scroll.wide > table.in > tbody > tr > :first-child:not([colspan])"),
-  first: all("#items > tbody > tr.item > td:first-child")[0], figure: all("#items > tbody > tr.item > td.n")[0], codes: all(".inrow table.card > thead > tr > th.n") };
+  first: all("#items > tbody > tr.item > td:first-child")[0], figure: all("#items > tbody > tr.item > td.n")[0], codes: all(".inrow table.card > thead > tr > th.n"),
+  opened: all("#items > tbody > tr.opened > td").concat(all("#items tr.ord + tr.opened > td")) };
 window.__xbt_done = true;
 </script>"""
 
@@ -125,12 +126,68 @@ class ItemMarginTables(unittest.TestCase):
         for c in self.phone["names"]:
             self.assertEqual((c["position"], c["back"]), ("sticky", panel), "the figures pass under the name, so it is not see-through")
 
+    def test_the_row_an_item_opens_has_the_panels_colour(self):
+        """#520 row 143: on a phone it was white, as the name column that stays in view."""
+        for where, r in (("computer", self.computer), ("phone", self.phone)):
+            self.assertEqual([c["back"] for c in r["opened"]], ["rgb(246, 245, 238)"] * 2, where + ": the item's row and the order's inside it")
+
     def test_a_phone_keeps_the_narrow_columns_of_the_item_list(self):
         self.assertEqual((self.phone["first"]["max"], self.phone["figure"]["pad"]), ("110px", "2px"), "or the margin after fees falls off the screen")
 
     def test_an_item_code_on_a_phone_has_room(self):
         for c in self.phone["codes"][:3]:
             self.assertGreaterEqual(round(c["width"]), 62)
+
+
+# The page draws the whole view again on every press. Two drawings of the same view: before and after.
+FOCUS = """<!doctype html><meta name="viewport" content="width=device-width"><input id="outside"><div id="view"></div><script>%(js)s</script><script>
+var drawings = %(drawings)s, view = document.getElementById("view"), got = window.__xbt_result = [];
+var says = function (e) { return !e || e === document.body ? "" : e.id || e.tagName.toLowerCase() + " " + Array.from(e.attributes).filter(function (a) { return a.name.indexOf("data-") === 0; }).map(function (a) { return a.name + "=" + a.value; }).join(" ") + " #" + Array.from(view.querySelectorAll(e.tagName)).indexOf(e); };
+drawings.forEach(function (d) {
+  view.innerHTML = d.before;
+  var e = d.at === "#outside" ? document.getElementById("outside") : view.querySelectorAll(d.at)[d.nth || 0];
+  e.focus();
+  var was = says(document.activeElement);
+  XBHubFit.keepFocus(view, function () { view.innerHTML = d.after; });
+  got.push({ was: was, now: says(document.activeElement) });
+});
+window.__xbt_done = true;
+</script>"""
+
+
+class FocusStaysOnTheRow(unittest.TestCase):
+    """#520 row 129: whoever works with the keyboard stays where they were when the view is drawn again."""
+
+    @classmethod
+    def setUpClass(cls):
+        fx = MadeUp()
+        order = next(o for o in fx.run({"fn": "orders"})[0] if o["number"] == "PART-RETURN")
+        place, item = order["i"], order["figures"]["lines"][0]["code"]
+        items = lambda **sel: {"fn": "html", "month": "2026-10", "channel": "Shopee", "sel": dict(sel, tab="items")}  # noqa: E731
+        shut, opened, deeper = fx.run(items(), items(open=item), items(open=item, order=place), all_=["ord|" + item])     # every order of the item listed
+        two = "".join('<table><tbody><tr data-openp="p%d" tabindex="0"><td>x</td></tr><tr data-order="7" tabindex="0"><td>o</td></tr></tbody></table>' % n for n in (1, 2))
+        cls.jobs = {
+            "an item is opened": (shut, opened, '[data-openi="%s"]' % item, 0), "an item is closed": (opened, shut, '[data-openi="%s"]' % item, 0),
+            "an order inside it is opened": (opened, deeper, '[data-order="%d"]' % place, 0), "a column title sorts": (shut, shut, 'th[data-key="units"]', 0),
+            "the same order stands under two products": (two, two, '[data-order="7"]', 1), "the row is gone": (shut, "<p>Nothing</p>", '[data-openi="%s"]' % item, 0), "the focus is elsewhere": (shut, opened, "#outside", 0),
+        }
+        drawings = json.dumps([{"before": b, "after": a, "at": at, "nth": n} for b, a, at, n in cls.jobs.values()]).replace("</", "<\\/")
+        page = FOCUS % {"js": (ROOT / "dashboards" / "hub" / "hub_fit.js").read_text(encoding="utf-8"), "drawings": drawings}
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            got = run_chrome(page, tmp, [("computer", 1280, 700)], "focus")
+        assert got[0]["result"] and len(got[0]["result"]) == len(cls.jobs), got
+        cls.got = dict(zip(cls.jobs, got[0]["result"]))
+
+    def test_the_focus_stays(self):
+        for what, r in self.got.items():
+            with self.subTest(what):
+                self.assertNotEqual(r["was"], "")
+                if what == "the row is gone":
+                    self.assertEqual(r["now"], "", "nothing else gets it")
+                elif what == "an item is opened" or what == "an item is closed" or what.startswith("an order"):
+                    self.assertEqual(r["now"].split(" #")[0], r["was"].split(" #")[0])
+                else:
+                    self.assertEqual(r["now"], r["was"])
 
 
 if __name__ == "__main__":
