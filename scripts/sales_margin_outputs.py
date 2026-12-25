@@ -1,5 +1,5 @@
 """Sales margin outputs: Kar Han's two monthly workbooks, the weekly store sales workbook,
-the cost-free sales and deductions CSVs and the per-item, per-day finance file.
+the cost-free sales and deductions CSVs, the per-item, per-day finance file and the documents behind it.
 
 The two monthly workbooks rebuild AutoCount's "Advanced Multi Dimensional" (AMD) report layout
 from the line dataset, then add the Platform and Expense Type columns and the summary tabs in
@@ -13,6 +13,7 @@ the finance team's formula version:
 """
 
 import csv
+import re
 from collections import defaultdict
 from datetime import timedelta
 from decimal import ROUND_HALF_UP, Decimal
@@ -522,6 +523,30 @@ def _row_sums():
                               "returned_sales")}
 
 
+def line_cost_cents(lines, kinds, channel_of, allocation, group_of=None, group_names=()):
+    """{seq: cost in whole cents} of every product line, for the per-item file and the order lines alike.
+
+    Rounded with a running total per month, channel and platform, in the per-item file's row order: a line is
+    within a cent of its own cost, and any set of whole rows adds up to that file.
+    """
+    platform_of = {r.line.seq: r.doc.platform for r in allocation.products}
+    group_index = {name: i for i, name in enumerate(group_names)}
+    group_of = group_of or {}
+    totals = defaultdict(list)
+    for l in lines:
+        if kinds[l.seq] == "product":
+            totals[(l.month, channel_of[l.seq], platform_of.get(l.seq, ""))].append(l)
+    out = {}
+    for group in totals.values():
+        running, done = ZERO, 0
+        for l in sorted(group, key=lambda l: (l.doc_date, l.item_code, group_index.get(group_of.get(l.seq), -1), l.seq)):
+            running += l.cost
+            now = to_cents(running)
+            out[l.seq] = now - done
+            done = now
+    return out
+
+
 def item_day_rows(lines, kinds, channel_of, shares, allocation, market_channel, channels, data_from,
                   brands=None, group_of=None, group_names=()):
     """One row per day x channel x item (x customer group) of product lines, with every voucher
@@ -533,8 +558,7 @@ def item_day_rows(lines, kinds, channel_of, shares, allocation, market_channel, 
     - Other channels take their document's discount share (fees are never shared there).
     - Deductions on no product go to `unallocated` per month and channel. A fee line off the
       marketplace is never a marketplace fee: it goes to that channel's `other_charges` (#520 S3b).
-    - Cost is rounded to cents per month, channel and platform with a running total, so the rows
-      add up to the rounded month total.
+    - Cost is rounded to cents by `line_cost_cents`, so the rows add up to the rounded month total.
     - Returned units and sales come from lines with a negative quantity (credit notes, till
       returns), positive; `units` and `net_sale` stay net.
     - `group_of` is {seq: customer group name or None}; `group_names` the file's group list. A
@@ -554,7 +578,8 @@ def item_day_rows(lines, kinds, channel_of, shares, allocation, market_channel, 
         return key[:3] + (-1 if key[3] is None else key[3],)
     results = {r.line.seq: r for r in allocation.products}
     sums = defaultdict(_row_sums)
-    costs = defaultdict(list)  # (month, channel, platform) -> [(row key, seq, cost)]
+    cost_of = line_cost_cents(lines, kinds, channel_of, allocation, group_of, group_names)
+    cost_cents = defaultdict(int)
     unallocated = defaultdict(lambda: [ZERO, ZERO, ZERO])  # (month, channel, group) -> [discounts, fees, other]
     latest, latest_attr = {}, {}
     for l in lines:
@@ -575,10 +600,8 @@ def item_day_rows(lines, kinds, channel_of, shares, allocation, market_channel, 
             if value and order > latest_attr.get((l.item_code, attr), _NONE)[0]:
                 latest_attr[(l.item_code, attr)] = (order, value)
         key = ((l.doc_date - data_from).days, channel_index[channel], l.item_code, group_at(l))
-        platform = ""
         if channel == market_channel:
             result = results[l.seq]
-            platform = result.doc.platform
             discount, fees = result.discount_share, result.fee_share
             for late_doc, d_share, f_share in result.late_parts:
                 discount -= d_share
@@ -598,20 +621,11 @@ def item_day_rows(lines, kinds, channel_of, shares, allocation, market_channel, 
         if l.qty < 0:
             row["returned_units"] -= l.qty
             row["returned_sales"] -= l.subtotal + discount
-        costs[(l.month, channel, platform)].append((key, l.seq, l.cost))
+        cost_cents[key] += cost_of[l.seq]
     for u in allocation.unallocated:
         bucket = unallocated[(u["month"], market_channel, None)]
         bucket[0] += u["discounts"]
         bucket[1] += u["fees"]
-
-    cost_cents = defaultdict(int)
-    for group in costs.values():
-        running, done = ZERO, 0
-        for key, _, cost in sorted(group, key=lambda part: (sort_key(part[0]), part[1])):
-            running += cost
-            now = to_cents(running)
-            cost_cents[key] += now - done
-            done = now
 
     kept = []
     for key in sorted(sums, key=sort_key):
@@ -657,3 +671,74 @@ def item_days_month_totals(rows, unallocated, data_from):
         t["fees"] += u[at["fees"]]
         t["other_charges"] += u[at["other_charges"]]
     return out
+
+
+# ---------------------------------------------------------------------------------------------
+# The documents behind the per-item file, off the marketplace (cost: finance folder only)
+
+ORDER_LINES_SCHEMA = "xb.ac2.sales_order_lines"
+ORDER_LINES_VERSION = 1
+ORDER_LINES_NAME = "sales_order_lines.json.gz"
+SHOPIFY_CHANNEL = "shopify"  # the settings' view of this name, as the extract's newest-invoice check
+SHOPIFY_ORDER_RE = re.compile(r"#[0-9]{1,10}")
+DOCUMENT_FIELDS = ("day", "channel", "doc_type", "doc_no", "shopify_order", "customer_group", "lines")
+LINE_FIELDS = ("item", "units", "gross", "discount", "net_sale", "cost")
+ORDER_LINES_BASIS = (
+    "Every document off the marketplace, on its own day. Money as in sales_item_days: ex-GST, credit notes and till "
+    "returns negative, gross = before discounts, net sale = after the document's shared discounts, cost = AutoCount "
+    "stock cost with goods from overseas suppliers at the supplier's full price. Shipping and discounts on no item "
+    "are left out"
+)
+
+
+def order_documents(lines, kinds, channel_of, shares, allocation, market_channel, channels, data_from,
+                    group_of=None, group_names=()):
+    """One entry per document of every channel but the marketplace, with one line per item code.
+
+    Nothing a person can type about a customer is carried: no name, code or description, and the Shopify order
+    number only when it is one. Returns (item codes, documents, Shopify documents with something else in that field).
+    """
+    channel_index = {name: i for i, name in enumerate(channels)}
+    group_index = {name: i for i, name in enumerate(group_names)}
+    group_of = group_of or {}
+    cost_of = line_cost_cents(lines, kinds, channel_of, allocation, group_of, group_names)
+    heads, sums = {}, defaultdict(lambda: defaultdict(lambda: [ZERO, ZERO, ZERO, 0]))
+    for l in lines:
+        channel = channel_of[l.seq]
+        if channel == market_channel:
+            continue
+        key = ((l.doc_date - data_from).days, channel_index[channel], l.doc_type, l.doc_no)
+        heads.setdefault(key, l)
+        if kinds[l.seq] == "product":
+            item = sums[key][l.item_code]
+            for i, value in enumerate((l.qty, l.subtotal, shares[l.seq], cost_of[l.seq])):
+                item[i] += value
+    codes = sorted({code for items in sums.values() for code in items})
+    item_index = {code: i for i, code in enumerate(codes)}
+    documents, odd_numbers = [], 0
+    for key, head in sorted(heads.items()):
+        order = head.mp_order_id if channel_of[head.seq] == SHOPIFY_CHANNEL else ""
+        if order and not SHOPIFY_ORDER_RE.fullmatch(order):
+            order, odd_numbers = "", odd_numbers + 1
+        documents.append([*key, order, group_index.get(group_of.get(head.seq)), [
+            [item_index[code], _number(units), to_cents(gross), to_cents(discount), to_cents(gross + discount), cost]
+            for code, (units, gross, discount, cost) in sorted(sums[key].items())]])
+    return codes, documents, odd_numbers
+
+
+def order_lines_difference(codes, documents, items, rows, market_index):
+    """Where the documents and the per-item file's rows first differ, as (day, channel index, item code), else None.
+
+    Compared per day, channel, item and customer group: units, gross, discount, net sale and cost."""
+    at = {name: i for i, name in enumerate(ROW_FIELDS)}
+    figures = [at[name] for name in LINE_FIELDS[1:]]
+    left = defaultdict(lambda: [ZERO] * len(figures))
+    for r in rows:
+        if r[at["channel"]] != market_index:
+            key = (r[at["day"]], r[at["channel"]], items[r[at["item"]]][0], r[at["customer_group"]])
+            left[key] = [Decimal(str(r[i])) for i in figures]
+    for day, channel, _, _, _, group, lines in documents:
+        for item, *values in lines:
+            key = (day, channel, codes[item], group)
+            left[key] = [have - Decimal(str(value)) for have, value in zip(left[key], values)]
+    return min((key[:3] for key, rest in left.items() if any(rest)), default=None)

@@ -51,6 +51,7 @@ def raw_settings(tmp, **overrides):
                stock_folder=str(Path(tmp) / "drive" / "stock"), arap_folder=str(Path(tmp) / "drive" / "arap"),
                sales_folder=str(Path(tmp) / "drive" / "sales"), removals_folder=str(Path(tmp) / "drive" / "removals"),
                courier_folder=str(Path(tmp) / "courier" / "state"),
+               marketplace_folder=str(Path(tmp) / "marketplace" / "daily"),
                ap_poster_folder=str(Path(tmp) / "drive" / "ap_poster"), mirror_log_dir=str(Path(tmp) / "mirror"),
                member_sync_folder=str(Path(tmp) / "drive" / "member_sync"),
                member_core_folder=str(Path(tmp) / "drive" / "member_core"),
@@ -110,6 +111,8 @@ def healthy_obs():
         "member_removals_status": removals_status(),
         # The courier downloader's status file after yesterday's 09:30 daily run (the shared fixture).
         "courier_statements_status": courier_status(),
+        # The marketplace job's status file after this morning's 06:15 run.
+        "marketplace_net_sales_status": marketplace_status(),
         # The AP poster's status file after its 07:20 run (the shared fixture as a clean run, no hold).
         "ap_poster_status": poster_status(),
         # #325 row 3: the VM jobs' did-it-run files (the shared fixture): the member sync and member core after
@@ -127,6 +130,13 @@ def task_run_status(job, finished_at, **changes):
     """The shared did-it-run fixture (the VM task-run wrapper's exact contract) for one job."""
 
     return dict(json.loads(TASK_RUN_FIXTURE.read_text(encoding="utf-8")), job=job, finished_at=finished_at, **changes)
+
+
+def marketplace_status(**changes):
+    """What scripts/marketplace_daily.py writes on a morning without a visit; the last one was on Monday."""
+
+    return {"schema": "xb.marketplace_daily.status.v1", "finished_at": "2026-11-19T06:15:20+08:00", "code": "nothing_due", "exit": 0,
+            "failed_mornings": 0, "good_set_of": "2026-11-16", "sign_in_needed": False, "emails_waiting": 0, "old_files_left": False, **changes}
 
 
 def courier_status(**changes):
@@ -256,11 +266,12 @@ class RuleTests(unittest.TestCase):
         # extract and its alert route (#246 L8-D), plus the member removals task (#268 R2), plus the courier
         # statement downloader (#342 S2), plus the AP poster (#117 AUTOPOST S3), plus the member sync, member core
         # and XT till status did-it-run checks and the n8n backup age (#325 rows 3 and 4), plus the SiteGiant
-        # orders into AutoCount (#520 row 11a), plus the three report jobs of this PC (#292 row 52): 26 jobs.
+        # orders into AutoCount (#520 row 11a), plus the three report jobs of this PC (#292 row 52) and the
+        # marketplace job (#520 row 90): 27 jobs.
         self.assertEqual([e["job"] for e in event["jobs"]], [
             "member_sync", "member_core", "member_tags", "member_removals", "xt_till_status", "ac2_stock_export",
             "stock_alert_route", "arap_export", "arap_alert_route", "ac2_sales_export", "sales_alert_route",
-            "sitegiant_orders", "ap_poster", "sales_weekly", "stock_issues_monthly", "restock_list",
+            "sitegiant_orders", "ap_poster", "sales_weekly", "stock_issues_monthly", "restock_list", "marketplace_net_sales",
             "energygrid_daily_bills", "energygrid_retention", "courier_statements", "drive_mirror", "n8n_backup",
             "n8n_workflows", "simba_intake", "server_tasks", "checker", "drive_folder"])
         self.assertEqual(event["schema"], "xb.daily_health.v1")
@@ -270,7 +281,7 @@ class RuleTests(unittest.TestCase):
         for e in event["jobs"]:
             with self.subTest(job=e["job"]):
                 if e["job"] in ("member_sync", "member_core", "member_tags", "member_removals", "xt_till_status",
-                                "simba_intake", "sales_alert_route", "sitegiant_orders", "courier_statements", "ap_poster",
+                                "simba_intake", "sales_alert_route", "sitegiant_orders", "courier_statements", "ap_poster", "marketplace_net_sales",
                                 "n8n_backup", "sales_weekly", "stock_issues_monthly", "restock_list"):
                     self.assertEqual((e["state"], e["verdict"]), ("not_installed", "NA"))
                 elif e["job"] == "n8n_workflows":
@@ -468,7 +479,7 @@ class RuleTests(unittest.TestCase):
 
     def test_job_list_puts_the_arap_route_right_after_the_arap_export(self):
         jobs = list(health.JOBS)
-        self.assertEqual(len(jobs), 26)
+        self.assertEqual(len(jobs), 27)
         self.assertEqual(jobs.index("arap_alert_route"), jobs.index("arap_export") + 1)
         self.assertEqual(health.REASONS["arap_alert_route"], health.REASONS["stock_alert_route"])
 
@@ -1285,6 +1296,68 @@ def courier_package():
     import courier_statement_downloader.status as status  # noqa: E402
     import courier_statement_downloader.config as config  # noqa: E402
     return errors, files, run, status, config
+
+
+class MarketplaceNetSalesTests(unittest.TestCase):
+    """#520 row 90: the marketplace job's morning run, from its own status file."""
+
+    def shown(self, status, now=NOW):
+        obs = dict(healthy_obs(), marketplace_net_sales_status=status)
+        e = entry(judge(obs, now=now, expected=dict(settings()["expected"], marketplace_net_sales="on")), "marketplace_net_sales")
+        return e["verdict"], e["reasons"], e["detail"], e["count"]
+
+    def test_a_normal_morning_is_silent(self):
+        self.assertEqual(self.shown(marketplace_status()), ("OK", [], None, 3))
+        self.assertEqual(self.shown(marketplace_status(code="done", good_set_of="2026-11-19")), ("OK", [], None, 0))
+
+    def test_each_thing_that_is_wrong(self):
+        for changes, verdict, reason, detail, count in (
+                ({"code": "rows_differ", "exit": 1, "failed_mornings": 1}, "WARN", "run_failed", "rows_differ", 3),
+                ({"code": "internal_error", "exit": 3, "good_set_of": None}, "WARN", "run_failed", "internal_error", None),
+                ({"emails_waiting": 2}, "WARN", "alert_send_failed", None, 3),
+                ({"old_files_left": True}, "WARN", "old_files_left", None, 3),
+                ({"sign_in_needed": True}, "FAIL", "sign_in_needed", None, 3),
+                ({"finished_at": "2026-11-18T06:15:20+08:00"}, "WARN", "last_run_old", None, 3),  # this morning's run is missing
+                ({"finished_at": "2026-11-17T06:15:20+08:00"}, "FAIL", "last_run_too_old", None, 3)):
+            self.assertEqual(self.shown(marketplace_status(**changes)), (verdict, [reason], detail, count), changes)
+
+    def test_no_new_set_for_more_than_a_week(self):
+        """Monday's visit without a set shows on the Wednesday, and a second one is a FAIL."""
+
+        for good, verdict, reasons in (("2026-11-11", "OK", []), ("2026-11-10", "WARN", ["good_set_old"]), ("2026-11-04", "WARN", ["good_set_old"]),
+                                       ("2026-11-03", "FAIL", ["good_set_too_old"])):
+            self.assertEqual(self.shown(marketplace_status(code="no_new_files", good_set_of=good))[:2], (verdict, reasons), good)
+
+    def test_everything_at_once_keeps_the_code(self):
+        worst = marketplace_status(code="hub_missing", exit=1, good_set_of="2026-01-05", sign_in_needed=True, emails_waiting=1, old_files_left=True,
+                                   finished_at="2026-11-01T06:15:00+08:00")
+        verdict, reasons, detail, _ = self.shown(worst)
+        self.assertEqual((verdict, len(reasons), detail), ("FAIL", health.MAX_REASONS, "hub_missing"))
+
+    def test_a_file_that_is_not_the_contract_is_no_status(self):
+        for bad in (None, [], {}, {**marketplace_status(), "order": "x"}, *(marketplace_status(**change) for change in (
+                {"schema": "x"}, {"finished_at": "2026-11-19T06:15:20"}, {"code": "Rows differ"}, {"code": 1}, {"exit": 9}, {"exit": True}, {"good_set_of": "2026-02-30"},
+                {"good_set_of": "20261116"}, {"sign_in_needed": 0}, {"emails_waiting": -1}, {"emails_waiting": "1"}, {"old_files_left": None}, {"failed_mornings": None}))):
+            self.assertEqual(self.shown(bad)[:2], ("FAIL", ["status_missing"]), bad)
+
+    def test_the_job_writes_what_is_read_here(self):
+        """The real file of the real job, for a good morning and one that fails."""
+
+        sys.path.insert(0, str(ROOT / "tests"))
+        import test_marketplace_daily as own  # noqa: E402 - the job with its made-up data
+
+        case = own.DailyCase()
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        case.started()
+        case.pull("2026-12-14")
+        for day, code, verdict in (("2026-12-14", "done", "OK"), ("2026-12-21", "last_run_damaged", "WARN")):
+            case.morning(day, code)
+            status = case.daily_status()
+            now = datetime.fromisoformat(status["finished_at"]) + timedelta(minutes=75)
+            self.assertEqual(self.shown(status, now)[0], verdict)
+            if code == "done":
+                (case.dir / "work" / "runs" / case.runs()[-1] / "run.json").unlink()
 
 
 class CourierStatementsTests(unittest.TestCase):

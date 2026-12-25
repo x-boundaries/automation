@@ -7,7 +7,8 @@
     "shopee_folder: where finance saves Shopee's own files, or null. The job only reads it, and never needs a file there.",
     "stock_receives_folder: where the list of goods received back is put, as stock-receives-<anything>-<YYYYMMDD>.csv, or null. The newest day counts. With null, returned goods without a credit note keep their cost.",
     "hub_file: the full path of marketplace_net_sales.json in the finance folder that the Hub reads. The file must be there already.",
-    "work_folder: results and state, in the backup. raw_folder: copies of the files that were read, not in the backup and not inside work_folder."
+    "work_folder: results and state, in the backup. raw_folder: copies of the files that were read, not in the backup and not inside work_folder.",
+    "email: how scripts/marketplace_daily.py reaches the alert workflow of n8n on this PC. The secret itself is in the Windows Credential Manager under secret_credential_target. Leave the whole block out while nothing runs by itself."
   ],
   "schema": "xb.marketplace_weekly.settings.v1",
   "route": "folder",
@@ -21,5 +22,11 @@
   "work_folder": "REPLACE_WITH_A_PRIVATE_FOLDER_IN_THE_BACKUP",
   "raw_folder": "REPLACE_WITH_A_PRIVATE_FOLDER_OUTSIDE_THE_BACKUP",
   "max_autocount_age_hours": 30,
-  "max_files_age_days": 3
+  "max_files_age_days": 3,
+  "email": {
+    "webhook_url": "http://127.0.0.1:5678/webhook/REPLACE-WITH-PRIVATE-PATH",
+    "auth_header_name": "X-XB-Marketplace-Auth",
+    "secret_credential_target": "REPLACE-WITH-CREDENTIAL-TARGET",
+    "timeout_seconds": 10
+  }
 }

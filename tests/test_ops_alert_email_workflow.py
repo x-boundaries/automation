@@ -71,10 +71,10 @@ EXPECTED_EDGES = {
 }
 HEALTH_WORKFLOW = Path(__file__).resolve().parents[1] / "n8n-workflows" / "xb_daily_health.workflow.json"
 SYSTEMS = ("AC2-STOCK", "AC2-ARAP", "ENERGYGRID", "MEMBER-SYNC", "KIT-RETAG", "MEMBER-POS", "XT-CODES", "AC2-SALES", "XT-TILL",
-           "TC-NOTICE", "CONSIGN-INV", "SIMBA-INV", "COURIER")
+           "TC-NOTICE", "CONSIGN-INV", "SIMBA-INV", "COURIER", "NET-SALES")
 # The house style (docs/email_subjects.md): the system's plain name, then words; never a code, an underscore or a raw date.
 SUBJECT_RE = re.compile(r"^\[ (Stock Export|AR/AP Export|EnergyGrid|Member Sync|Kit Tags|Member Discounts|XT Trip Codes|"
-                        r"Sales Extract|XT Till Status|Town Council Notices|Consignment Check|SIMBA Bills|Courier Statements) \] "
+                        r"Sales Extract|XT Till Status|Town Council Notices|Consignment Check|SIMBA Bills|Courier Statements|Marketplace Net Sales) \] "
                         r"[A-Z][A-Za-z0-9 ,-]{1,118}$")
 FLOOD_WORDS = "Too Many Alerts, the Rest Are Held Back"
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
@@ -839,7 +839,7 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
         code = self.nodes_code()
         self.assertIn("const SYSTEMS = ['AC2-STOCK', 'AC2-ARAP', 'ENERGYGRID', 'MEMBER-SYNC', 'HEALTH', 'KIT-RETAG', "
                       "'MEMBER-POS', 'XT-CODES', 'AC2-SALES', 'XT-TILL', 'TC-NOTICE', "
-                      "'CONSIGN-INV', 'SIMBA-INV', 'COURIER'];", code)
+                      "'CONSIGN-INV', 'SIMBA-INV', 'COURIER', 'NET-SALES'];", code)
         for system in ("KIT-RETAG ", "kit-retag", "KIT_RETAG", "KIT-RETAGGER", "SHOPIFY"):
             (out,) = self.validate(request(system=system))
             self.assertEqual(out, {"valid": False, "reason": "OPS_ALERT_SYSTEM"}, system)

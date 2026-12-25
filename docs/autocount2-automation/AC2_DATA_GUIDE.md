@@ -366,6 +366,7 @@ So an unknown customer's sale counts as `wholesale`, not `other`.
 | `latest_manifest.json` | Per month: rows, documents, SubTotal and cost per document type, `no_item_code_rows`; `month_status` (each month's Final or Provisional reason per platform); file hashes; `warnings`. With the Hub data build also `changed_since_final` and `data_checks` (delivery-order units not yet invoiced per month and location, unmatched customers, placeholder lines; since 24 Dec 2026 also `channel_last_invoice`: when the newest Shopee, Lazada and Shopify invoice was created in AutoCount). Counts, sums and times only: no customer or document numbers |
 | `last_run_status.json` | The latest **attempt**, not the published data (see Freshness) |
 | `sales_item_days.json.gz` | Units, sales, cost and fees per day, channel and item, for the XB Performance Hub (Home, Top sellers and the buying questions) and the brand table of the monthly sales email (sales only); holds cost. Rebuilt each night with the other folder F files. `fees` are marketplace fees only: they sit on marketplace rows, never on another channel's items. Its `unallocated[]` rows carry `other_charges` (from the margin-by-channel build of 18 Dec 2026; read it by name, 0 when absent): fee-coded lines on other channels, today Shopify shipping, which are neither sales nor fees. Layout: [builder runbook](sales_margin_runbook.md#per-item-per-day-file-xbac2sales_item_days-v1) |
+| `sales_order_lines.json.gz` | The documents behind `sales_item_days.json.gz` for every channel but the marketplace: each Shopify, till and wholesale document with its items, sales and cost (built, live at the next sales repin; until then it is not in the folder). Holds cost. Layout and rules: [the orders behind an item](#the-orders-behind-an-item) |
 | `ac1_sales_monthly_money.json.gz` (+ manifest) | One-off AC1 money history, Feb 2023 to Jul 2026: see [AC1 money history](#ac1-money-history) |
 
 **Folder C (no cost):**
@@ -398,6 +399,62 @@ The CSVs are UTF-8 with a header row and no byte-order mark; text cells are made
 - **Not the buying analysis.** These figures come from the sales documents; the buying analysis (section 3) counts units from the stock ledger with its own channel rules. Do not mix the two in one total.
 - **No cost in folder C, and never move cost there.** Do not copy folder F files, or figures from them, into folder C or anywhere shared more widely.
 - **History:** from Aug 2026 only. For earlier months use the [AC1 money history](#ac1-money-history) (Feb 2023 to Jul 2026, its own series) or the AC1 units file and the buying analysis.
+
+### The orders behind an item
+
+`sales_order_lines.json.gz` (folder F) answers "which orders make up this item's sales?" for Shopify, the stores and wholesale. It is built with `sales_item_days.json.gz` in the same run and adds up to it. Shopee and Lazada are **not** in it: their orders are in the feed (`months[].orders[]`) and in the marketplace files. Built, live at the next sales repin.
+
+Gzip JSON, one object. Made-up example, with three channels only (`#<number>` stands for an order number, `#` and digits):
+
+```json
+{"schema": "xb.ac2.sales_order_lines", "version": 1,
+ "built_at": "2026-12-01T02:40:00", "as_of_local": "2026-12-01T02:40:00", "data_from": "2026-10-01", "data_to": "2026-12-01", "basis": "...",
+ "channels": [{"name": "marketplace", "label": "Marketplace"}, {"name": "shopify", "label": "Shopify"}, {"name": "other", "label": "Other"}],
+ "items": ["ZP001", "ZP002"],
+ "document_fields": ["day", "channel", "doc_type", "doc_no", "shopify_order", "customer_group", "lines"],
+ "line_fields": ["item", "units", "gross", "discount", "net_sale", "cost"],
+ "documents": [
+  [40, 2, "IV", "IV-2611-0401", "", 0, [[0, 1, 6000, -2400, 3600, 4000]]],
+  [56, 1, "IV", "IV-2611-0301", "#<number>", null, [[0, 1, 9500, -950, 8550, 4000], [1, 2, 2500, -250, 2250, 500]]],
+  [58, 1, "CN", "CN-2611-0301", "#<number>", null, [[1, -1, -1120, 0, -1120, -250]]]]}
+```
+
+**Read it only when all of this holds**, else say that the orders are not available and show the rest as usual:
+
+1. `latest_manifest.json` lists it under `outputs.finance`, and the file has that sha256. A server set back to an older version leaves the last file in the folder, but its manifest no longer lists it.
+2. `schema` is `xb.ac2.sales_order_lines` and `version` is 1.
+3. `as_of_local` and `data_from` are the same as in `sales_item_days.json.gz`.
+
+**Document fields** (find each one by its name in `document_fields`, never by its place):
+
+| Field | What it is |
+| --- | --- |
+| `day` | The document's own date, as days after `data_from` (0 = `data_from`). A credit note has its own day, not the day of its order |
+| `channel` | Number of the channel in `channels`, counted from 0. The list and its order are the same as in `sales_item_days.json.gz`, so the marketplace is in the list and has no document |
+| `doc_type` | `IV` invoice, `CN` credit note, `POS` till receipt or till return. `CS` (cash sale) and `DN` (debit note) can come too |
+| `doc_no` | AutoCount's document number. A document is `doc_type` and `doc_no` together |
+| `shopify_order` | The Shopify order number with its `#`, on Shopify invoices and credit notes. An invoice and its credit notes have the same number. Empty on every other channel, and when AutoCount has no proper number there; the run counts those in its warnings and never repeats what was typed |
+| `customer_group` | Number of the group in `customer_groups` of `sales_item_days.json.gz`, counted from 0 (wholesale, a key account, other customers). `null` on channels without groups. The names stay out of this file, because a group can be one customer |
+| `lines` | One entry per item code, sorted by code. Empty when the document has no item, for example a credit of a discount only |
+
+**Line fields** (by name, from `line_fields`), with the same meaning as in `sales_item_days.json.gz`:
+
+| Field | What it is |
+| --- | --- |
+| `item` | Number of the item code in this file's own `items`, counted from 0. Description, brand and category: look the code up in the item file |
+| `units` | Units sold; negative when they came back |
+| `gross` | The amount before discounts, for all the units together. Price per piece = `gross` / `units`, none when `units` is 0 |
+| `discount` | The item's share of the document's discounts, 0 or negative on a sale |
+| `net_sale` | `gross` + `discount` |
+| `cost` | AutoCount's stock cost, with goods from overseas suppliers at the supplier's full price. It can be one cent off the line's own cost, so that the days and months still add up |
+
+Money is in whole cents, ex-GST, S$, signed as in AutoCount: a credit note or a till return is negative. Profit = `net_sale` - `cost`; margin = profit / `net_sale`, and no margin when `net_sale` is 0. There are no platform fees on these channels.
+
+**It adds up:** the sum of the lines per `day`, `channel`, item code and `customer_group` is that row of `sales_item_days.json.gz`, exactly, in units, `gross`, `discount`, `net_sale` and `cost`. The nightly run checks this and publishes nothing when it is a cent off.
+
+**To show the orders behind an item:** take the documents of the chosen days, channels and groups that have a line with that item code, newest first. Leave out unfinished days as for every other figure (documents after the day before `as_of_local`). To find one order, look for `doc_no` or `shopify_order`.
+
+**Not in it:** marketplace orders; the shipping a Shopify customer paid and discounts on a document without an item (both are in `unallocated` of the item file); customers, descriptions, stock places and outlets.
 
 **Where the cost comes from in AutoCount** (for whoever changes the extract; read-only checks of 24 Dec 2026):
 
