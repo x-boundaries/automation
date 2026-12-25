@@ -50,7 +50,7 @@ Only the HTML part is drawn this way. The plain-text part, the subject, folding,
 `tests/test_xb_email_render.py` opens the emails in a browser at 360, 375, 412 and 1280px and checks the width, side scrolling and figures on one line. The examples are made up:
 
 - **Plain lines:** `tests/email_alert_samples.py`.
-- **Reports:** `tests/email_report_samples.json`, one for every alert title in `tests/email_subjects.py`, every notice kind that sends a report and the daily health email, as the workflow or script built it. A new title, notice kind or workflow that builds a report fails the test until it has one here.
+- **Reports:** `tests/fixtures/email_reports.fake.fixture`, one for every alert title in `tests/email_subjects.py`, every notice kind that sends a report and the daily health email, as the workflow or script built it. A new title, notice kind or workflow that builds a report fails the test until it has one here.
 - **Worst tables:** 40 tables at the limits of the report check, in shapes no email has yet.
 
 ## Live steps

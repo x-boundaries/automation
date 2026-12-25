@@ -5,7 +5,7 @@ addresses, made-up customers and amounts). No n8n instance, Gmail account or net
 
 Covers: HTML escaping of every caller string (no element or attribute can come from input), the table-first
 design of an alert without a report, the width at computer and phone size of one real report of every alert and
-notice (in headless Chrome; tests/email_report_samples.json), the closed
+notice (in headless Chrome; tests/fixtures/email_reports.fake.fixture), the closed
 `report` check, the MIME message (always a text/plain part), and that every
 Code node copy matches the source (the generator's drift check).
 """
@@ -1038,7 +1038,7 @@ FIGURE = (r"-?(?:SGD |S\$ ?)[\d,]+(?:\.\d+)?|\b\d{1,2} (?:Jan|Feb|Mar|Apr|May|Ju
 
 # One real report of every alert title, notice and daily health result, as its own workflow or script built it from the
 # made-up data of its tests: {system or notice kind: {title: report}}.
-REPORTS = json.loads((ROOT / "tests" / "email_report_samples.json").read_text(encoding="utf-8"))
+REPORTS = json.loads((ROOT / "tests" / "fixtures" / "email_reports.fake.fixture").read_text(encoding="utf-8"))
 # The notice kinds that send a report. These others only send lines.
 LINES_ONLY = {"INTAKE_TRIAL", "CONSIGN_MATCH", "CONSIGN_REVIEW"}
 # The sender builds the report of these two again from their facts, so the test does too.
@@ -1146,7 +1146,7 @@ class EmailWidthTests(unittest.TestCase):
     def test_one_real_report_of_every_alert_and_notice_is_in_this_test(self):
         # A new alert title, notice kind or place that builds a table must get a real report here (made-up data), so
         # its email is opened at phone size as well. None may be missing, and none may be left from an older one.
-        help_text = "add or remove a real report in tests/email_report_samples.json"
+        help_text = "add or remove a real report in tests/fixtures/email_reports.fake.fixture"
         titles = {(system, title) for system, known in want.ALERT_TITLES.items() for title in known}
         notices = set(NOTICE_SHORT)
         have = {(system, title) for system, reports in REPORTS.items() for title in reports}
