@@ -62,7 +62,9 @@ which bill the row is about, so they are not guessed:
 - An invoice that belongs to the typed number may have come into the row meanwhile. It is let go when the number is right
   again, and has its own row an hour later, also when its file holds other bills that have rows already.
 - **No bill of a file is forgotten.** Every hour each bill in the files of the tab is looked for in the rows. One without a row
-  gets it, or `SB_ROW_ID_TAKEN` says every hour that its place is taken.
+  gets it, or `SB_ROW_ID_TAKEN` says every hour that its place is taken. A row that was set aside while nobody could read it
+  never counts as the row of a readable bill, also when that bill's number was typed into it. The part that nobody could read
+  then gets a new `CANNOT READ` row, because no row shows its number any more.
 - After a supplier was renamed, a row no longer shows for which number it was made. When its number is then typed over, the bill
   gets a new row. Put back the old number, and the bill stands in two rows: keep one and tick `set_aside` in the other. Do the
   same when `SB_ROW_CHANGED` goes on although the right number is back: the bill has got its own row meanwhile.
@@ -180,6 +182,10 @@ AutoCount already has is taken off the receipt first, so it does not count twice
 | Items | not on the order; not found in AutoCount (and since when, when the item list is older than 48 hours: then look the item up in AutoCount); ordered but neither billed nor received |
 | Money | another currency; freight or a charge that is not on the receipt; a discount on the whole bill; GST taken out of an overseas receipt; wrong or missing GST on a local bill; another total ("rounding" up to 5 cents or 5 yen, still listed). GST on a local bill may be up to 5 cents off: that is not listed |
 | Trust | a number of the bill also stands on another receipt that is billed already (it may be the same bill again under a new number; what is billed after this bill was keyed does not count); the order was made after the bill; no order; no number on the bill names the receipt, only the items fit; an order number that is unknown in AutoCount (any unknown number, when only the items fit); compared by style only; copies that differ or cannot be read; no copy left in Drive; the same invoice in two rows; another company's name on the bill, when `printed_name` is empty; another bill on the same receipt that could not be compared this time; a scan; what the reader was not sure about; keyed in AutoCount, but not the same |
+
+**Before a bill can be compared** (`CANNOT MATCH`, `WAITING FOR GOODS`, `NO SUPPLIER`, `BY HAND`, or a new bill while AutoCount's
+data is too old) the differences name only what nobody can read beside it: a part of its file, which may hold another bill, or
+a copy of it.
 
 **An item on two lines with the same units and two prices** (a jacket billed as shell and lining) counts its units once
 when what arrived or was ordered says so. The prices are then added up. The row always says what was done.
