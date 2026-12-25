@@ -46,7 +46,7 @@
   var BLANK = "(blank)";
   var GROWTH_MAX = 1000;       // order suggestion: the most growth % a viewer may type
   var NO_SIZE = "(no size)";   // order suggestion: the one row when no size split can be worked out
-  var NO_BRAND = "(No brand)";
+  var NO_BRAND = "Brand missing in AutoCount";   // the Hub's words for a blank Item Brand (#292 row 59)
   // Defaults from the G0 plan (r2 sections 2 and 11); the page may pass other values.
   var DEFAULTS = {
     minDays: 3,          // fewer days in stock than this: shown, not ranked
@@ -103,7 +103,9 @@
     return Math.round(Date.UTC(+m[1], +m[2] - 1, +m[3]) / DAY_MS);
   }
   function dayIso(n) { return new Date(n * DAY_MS).toISOString().slice(0, 10); }
-  function monthOf(n) { return dayIso(n).slice(0, 7); }
+  // Asked for every sales line, so each day's month is worked out once (#292 row 144).
+  var monthOfDay = {};
+  function monthOf(n) { return monthOfDay[n] || (monthOfDay[n] = dayIso(n).slice(0, 7)); }
   function addMonths(ym, k) {
     var y = +ym.slice(0, 4), m = +ym.slice(5, 7) - 1 + k;
     y += Math.floor(m / 12); m = ((m % 12) + 12) % 12;
@@ -425,9 +427,21 @@
   // ---- Tool: sales clear speed
   // opts: {from, to (ISO days), channels, pools, level: style|colour|size|item, filter, sort: speed|units,
   //        minDays, fewSales, lostWithinDays}
+  // The answer is worked out once per load and set of options (#292 row 144): Home and Clear speed ask for the same one at
+  // every draw. It is kept with the stock state it came from, so a new load never meets an old answer.
+  var speedKept = typeof WeakMap === "function" ? new WeakMap() : null;
   function salesClearSpeed(model, index, state, purchasing, opts) {
     opts = opts || {};
     if (!state) throw fail("stock_state_missing");
+    var kept = speedKept && speedKept.get(state), key = JSON.stringify(opts);
+    if (!kept || kept.model !== model || kept.index !== index || kept.purchasing !== purchasing) {
+      kept = { model: model, index: index, purchasing: purchasing, by: {} };
+      if (speedKept) speedKept.set(state, kept);
+    }
+    // A copy for each caller: Ask Claude shortens the list it was given.
+    return Object.assign({}, kept.by[key] || (kept.by[key] = clearSpeed(model, index, state, purchasing, opts)));
+  }
+  function clearSpeed(model, index, state, purchasing, opts) {
     ruleReady(state);
     var level = opts.level || "style";
     if (["style", "colour", "size", "item"].indexOf(level) < 0) throw fail("level", level);
@@ -1151,6 +1165,9 @@
     // mix: only with an order worked out, over the items that sold in the base season, are in stock or are on order.
     result.mix = needOk && severalBrands(Object.keys(items).filter(function (k) { return picked(items[k].a) && (perItem[k] || items[k].stock || items[k].open); })
       .map(function (k) { return items[k].a; })) ? brandsLead(tot.need, noBrand) : null;
+    // baseNote: only for a base from AC1. One month of it is checked against the shops' stock movements, so the words say
+    // "look like", never that it is proven. The card shows it; the notes carry it to the copied draft and Ask Claude.
+    result.baseNote = base.source === "AC1" ? base.season + " sales look like the shops only, not online or wholesale, so this order may be too low." : null;
     result.ageMonths = ageMonths;
     result.leadMonths = leadMonths;
     result.styles = Object.keys(styles).map(function (k) {
@@ -1161,7 +1178,7 @@
     result.inputs = [
       { name: "Target season", value: target + " (" + tSpan.first + " to " + tSpan.last + ")" },
       { name: "Items", value: sel },
-      { name: "Channels", value: sp.all ? "all channels" : channels.join(", ") },
+      { name: "Channels", value: base.source === "AC1" ? "looks like shops only (old AutoCount)" : sp.all ? "all channels" : channels.join(", ") },
       { name: "Base season", value: baseWords },
       { name: "Sold in the base season (actual)", value: baseSold + " units" },
       { name: "Base for a full season", value: r1(baseTotal) + " units: " + methodWords },
@@ -1186,9 +1203,7 @@
     ];
     if (base.source === "AC1") {
       result.notes.push("The base is AC1 history: no stock-out correction is possible and the channel mix is unknown.");
-      // Owner UAT 11 Dec 2026: AC1 is meant for size mix and seasonality and may not cover every channel or
-      // location, so its units can sit well below what AC2 records; never claim it reads high.
-      result.notes.push("AC1 may not cover every channel or location, so an AC1 base may read low: compare it with the AC2 seasons on Sizes and colours.");
+      result.notes.push(result.baseNote);
       if (!sp.all) result.notes.push("AC1 cannot be split by channel, so the base is AC1's whole total although " + channels.join(", ") + " is picked.");
       if (base.partialMonths.length) result.notes.push("AC1 marks " + base.partialMonths.join(", ") + " as a partial month, so the base may read low.");
     }

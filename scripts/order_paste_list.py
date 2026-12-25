@@ -1,7 +1,7 @@
 """A supplier's confirmed order, checked and ready to paste into AutoCount's own purchase order screen (#546 row 11).
 
 Runs on the server PC as the scheduled task \\XB\\XB-OrderPasteList, every 10 minutes. Staff drop the confirmed order
-(.xlsx or .csv) into the supplier's folder. Each run looks for files without a result and, for each one,
+(.xlsx) into the supplier's folder. Each run looks for files without a result and, for each one,
 
   1. finds the order lines by the exact headings that the settings name for this supplier (its layouts). A file that
      fits no layout is refused: nothing is guessed. What the job does not read or use is named in the summary,
@@ -26,7 +26,6 @@ Standard library only. Reads the item list as scripts/restock_list.py does. Docs
 """
 
 import argparse
-import csv
 import hashlib
 import io
 import json
@@ -64,7 +63,7 @@ MAX_TEXT = 200
 SETTINGS_KEYS = {"schema", "orders_folder", "stock_folder", "prices_folder", "max_age_minutes", "price_rise_percent",
                  "price_fall_percent", "paste_tested_on", "paste_columns", "suppliers"}
 SUPPLIER_KEYS = {"folder", "currency", "overseas", "tax_code", "layouts"}
-LAYOUT_KEYS = {"name", "columns", "totals", "not_lines", "rows_without_quantity"}
+LAYOUT_KEYS = {"name", "columns", "totals", "not_lines", "not_order_sheets", "rows_without_quantity"}
 COLUMN_FIELDS = {"barcode", "item_code", "quantity", "price", "currency", "order_no", "description"}
 # AutoCount's own names for the columns that this job fills. Its paste goes by these names, not by the order of the columns.
 # "Unit Price" with a space is ignored without a warning, and AutoCount fills in a price of its own (paste test, 25 Dec 2026).
@@ -87,6 +86,7 @@ UNREADABLE = (zipfile.BadZipFile, zlib.error, struct.error, ET.ParseError, EOFEr
 A_DATE, NO_RESULT = "a date", "a formula without a result"  # the text of a cell that holds no usable value
 DATE_FORMATS = {str(n) for n in (*range(14, 23), *range(27, 37), *range(45, 48), *range(50, 59))}  # Excel's own ones
 LARGEST_NUMBER = 10 ** 9
+NO_CSV = " Never save a CSV file as Excel: ask the supplier for the Excel file."  # behind each message that says to save as Excel
 NUMBER_RE = re.compile(r"^-?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?(?:[eE][+-]?\d{1,2})?$", re.ASCII)
 
 
@@ -109,9 +109,9 @@ def _layout(raw):
     sw._require(isinstance(totals, dict) and set(totals) <= {"units", "amount"}
                 and all(isinstance(t, dict) and set(t) == {"label", "column"} and all(_words(v) for v in t.values())
                         for t in totals.values()), code)
-    empty, not_lines = raw.get("rows_without_quantity", "check"), raw.get("not_lines", [])
-    sw._require(empty in ("check", "not_ordered") and isinstance(not_lines, list) and all(map(_words, not_lines)), code)
-    return Layout(raw["name"], columns, totals, tuple(map(_same, not_lines)), empty == "not_ordered")
+    empty, not_lines, not_sheets = raw.get("rows_without_quantity", "check"), raw.get("not_lines", []), raw.get("not_order_sheets", [])
+    sw._require(empty in ("check", "not_ordered") and all(isinstance(v, list) and all(map(_words, v)) for v in (not_lines, not_sheets)), code)
+    return Layout(raw["name"], columns, totals, tuple(map(_same, not_lines)), frozenset(map(_same, not_sheets)), empty == "not_ordered")
 
 
 def _supplier(raw):
@@ -186,6 +186,7 @@ class Layout:
     columns: dict  # field -> heading
     totals: dict  # "units" or "amount" -> the label of the row and the heading of the column it stands in
     not_lines: tuple  # how the cell begins that marks a row as no order line
+    not_order_sheets: frozenset  # the names of sheets that are never the order
     empty_is_not_ordered: bool
 
 
@@ -248,7 +249,6 @@ class Row:
     cells: dict  # column -> text
     hidden: bool = False
     unclear: frozenset = frozenset()  # columns with a number that can mean two things: 1.250
-    width: int = 0  # the cells of a CSV row
 
     def plain_number(self, column):
         return None if column in self.unclear else number(self.cells.get(column))
@@ -278,6 +278,7 @@ class Order:
     sums: list = field(default_factory=list)
     known: list = field(default_factory=list)
     unread_sheets: list = field(default_factory=list)  # [(name, how many rows)]
+    known_sheets: list = field(default_factory=list)  # the same, for those that the layout names as never the order
     unused_columns: list = field(default_factory=list)
 
     @property
@@ -316,7 +317,7 @@ def _check_digit_ok(digits):
 
 def code_text(raw):
     """(the code as text, True when Excel shortened it). Excel stores a barcode typed as a number as 2.000000000015E12,
-    which still has every digit; 2E+12 in a text or CSV cell has lost them."""
+    which still has every digit; 2E+12 in a text cell has lost them."""
     text = raw.strip()
     if re.fullmatch(r"\d+\.0+", text, re.ASCII):
         return text.split(".")[0], False
@@ -325,6 +326,12 @@ def code_text(raw):
         digits = format(value, "f").split(".")[0]
         return (digits, False) if value == int(digits) and _check_digit_ok(digits) else (text, True)
     return (text if text.isdigit() else raw), False
+
+
+def _is_barcode(text):
+    """Whether the cell holds a whole barcode of 12 to 14 digits with a right check digit."""
+    digits = code_text(text)[0]
+    return re.fullmatch(r"\d{12,14}", digits, re.ASCII) is not None and _check_digit_ok(digits)
 
 
 class _OrderWorkbook(ms._Workbook):
@@ -363,7 +370,8 @@ class _OrderWorkbook(ms._Workbook):
 
     def _text(self, cell):
         kind, value = cell.get("t") or "n", cell.find(ms._M + "v")
-        if value is None and cell.find(ms._M + "f") is not None:
+        # Some programs save a formula with an empty result; only one marked as text ("str") is Excel's own empty text.
+        if (value is None or not value.text and kind != "str") and cell.find(ms._M + "f") is not None:
             return NO_RESULT
         if kind == "d" or kind == "n" and value is not None and value.text and (cell.get("s") or "0") in self._date_styles:
             return A_DATE
@@ -371,41 +379,23 @@ class _OrderWorkbook(ms._Workbook):
         return {"1": "TRUE", "0": "FALSE"}.get(text, text) if kind == "b" else text
 
 
-def _read_csv(data):
-    try:
-        text = data.decode("utf-8-sig")
-    except UnicodeDecodeError:
-        text = data.decode("cp1252", "replace")
-    mark = max(",;\t", key=text[:4096].count)
-    # Where the comma does not part the cells it may be the decimal mark, so 1.250 and 1,250 can both mean two things.
-    two_ways = re.compile(r"\s*-?\d{1,3}([.,]\d{3})+\s*", re.ASCII) if mark != "," else None
-    rows = []
-    for number_, row in enumerate(csv.reader(io.StringIO(text), delimiter=mark), 1):
-        cells = {column: cell for column, cell in enumerate(row) if cell.strip()}
-        unclear = frozenset(c for c, cell in cells.items() if two_ways and two_ways.fullmatch(cell))
-        if cells:
-            rows.append(Row(number_, cells, unclear=unclear, width=len(row)))
-    return {"CSV": Table(rows)}
-
-
 def read_sheets(name, data):
-    """{sheet name: Table} of an .xlsx or .csv file."""
+    """{sheet name: Table} of an .xlsx file."""
     kind = Path(name).suffix.lower()
-    if kind == ".csv":
-        try:
-            return _read_csv(data)
-        except csv.Error:
-            raise Refused("The file cannot be opened. Open it in Excel, save it as a new .xlsx file and drop that one.") from None
+    if kind in (".csv", ".tsv", ".txt"):
+        # Without quotes 1,250 is two cells, and a quote mark in a name can join two lines. Nothing in the file shows it for sure.
+        raise Refused("A CSV or text file is not taken: a comma inside a number, such as 1,250, can move its cells. Ask the supplier for "
+                      "the Excel file (.xlsx). Do not open this file in Excel and save it: the moved cells stay, and nobody notices them.")
     if kind not in (".xlsx", ".xlsm"):
-        raise Refused("This is not an Excel (.xlsx) or CSV file. Open it, choose Save As or Download, take Excel (.xlsx), and "
-                      "drop that file. A PDF or a scan has to be typed into Excel first.")
+        raise Refused("This is not an Excel (.xlsx) file. Open it, choose Save As or Download, take Excel (.xlsx), and drop that file. "
+                      "A PDF or a scan has to be typed into Excel first." + NO_CSV)
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
             book = _OrderWorkbook(archive)
             return {sheet: book.table(sheet) for sheet in book.sheets}
     except UNREADABLE:
         raise Refused("The file cannot be opened: it is damaged or has a password. Open it in Excel, save it as a new .xlsx "
-                      "file without a password and drop that one.") from None
+                      "file without a password and drop that one." + NO_CSV) from None
 
 
 def _find_table(sheets, supplier):
@@ -420,6 +410,12 @@ def _find_table(sheets, supplier):
             if len(heads) > 1:
                 raise Refused("The headings stand more than once on sheet %s, in rows %s. Put each table in a file of its own."
                               % (sheet, " and ".join(str(table.rows[at].number) for at in heads)))
+            near = [row.number for at, row in enumerate(table.rows)
+                    if at != heads[0] and len(wanted & set(map(_same, row.cells.values()))) * 2 > len(wanted)]
+            if near:
+                raise Refused("Row %d of sheet %s looks like a second heading row, spelled another way than row %d. Put each table in "
+                              "a file of its own, with the headings of row %d."
+                              % (near[0], sheet, table.rows[heads[0]].number, table.rows[heads[0]].number))
             headings = [_same(t) for t in table.rows[heads[0]].cells.values()]
             twice += [h for h in layout.columns.values() if headings.count(_same(h)) > 1]
             found.append((sheet, layout, heads[0]))
@@ -447,7 +443,10 @@ class _OrderReader:
         self._column = {f: self._column_of(heading) for f, heading in self._layout.columns.items()}
         self._labels = {_same(total["label"]) for total in self._layout.totals.values()}
         self.order = Order(self._layout, sheet)
-        self.order.unread_sheets = [(name, len(table.rows)) for name, table in sheets.items() if name != sheet and table.rows]
+        for name, table in sheets.items():
+            if name != sheet and table.rows:
+                known = _same(name) in self._layout.not_order_sheets
+                (self.order.known_sheets if known else self.order.unread_sheets).append((name, len(table.rows)))
         self.order.unused_columns = [t for c, t in sorted(self._head.cells.items()) if c not in self._column.values()]
 
     def _column_of(self, heading):
@@ -456,7 +455,12 @@ class _OrderReader:
     def read(self):
         order = self.order
         labelled = {key: self._own_total(key, total) for key, total in self._layout.totals.items()}
-        order.above = [row.number for row in self._rows[:self._at] if not self._has_label(row)]
+        for row in self._rows[:self._at]:
+            if not self._has_label(row):
+                # A barcode, or numbers where the quantity and the price stand: the line of a table with other headings.
+                is_line = any(map(_is_barcode, row.cells.values())) or all(
+                    row.plain_number(self._column[f]) is not None for f in ("quantity", "price"))
+                (order.not_read if is_line else order.above).append(row.number)
         unlabelled = None
         for row in self._rows[self._at + 1:]:
             where = self._place(row)
@@ -515,8 +519,6 @@ class _OrderReader:
         order_no = "" if _empty(cell.get("order_no")) else NOT_TEXT_RE.sub(" ", code_text(cell["order_no"])[0]).strip()
         line = Line(row.number, order_no, code, "" if _empty(cell.get("description")) else shown("description"),
                     row.plain_number(self._column["quantity"]), row.plain_number(self._column["price"]))
-        if row.width > self._head.width:
-            line.problems.append("The row has more cells than the heading row: a comma inside a number moves the cells after it")
         if line.quantity is None or line.quantity <= 0 or line.quantity != line.quantity.to_integral_value():
             line.problems.append("The quantity is not a whole number above zero: %s" % shown("quantity"))
             line.quantity = None
@@ -688,15 +690,15 @@ BOLD = Style(bold=True, number_format="@")
 MOVED, MOVED_TEXT = Style(fill="FFE699"), Style(fill="FFE699", number_format="@")
 
 
-def _ranges(numbers):
-    """[3, 4, 5, 9] as "3 to 5, 9"."""
+def _rows_said(numbers):
+    """[3, 4, 5, 9] as "rows 3 to 5, 9", and [3] as "row 3", so that it never reads like a count."""
     runs = []
     for n in numbers:
         if runs and n == runs[-1][1] + 1:
             runs[-1][1] = n
         else:
             runs.append([n, n])
-    return ", ".join(str(a) if a == b else "%d to %d" % (a, b) for a, b in runs)
+    return ("row " if len(numbers) == 1 else "rows ") + ", ".join(str(a) if a == b else "%d to %d" % (a, b) for a, b in runs)
 
 
 class _SheetWriter:
@@ -851,12 +853,14 @@ class ResultBook:
         for name, rows in order.unread_sheets:
             table.add("SHEET NOT READ", name, "%d rows" % rows, text=NOT_READ)
         if order.not_read:
-            table.add("ROWS NOT READ", _ranges(order.not_read), text=NOT_READ)
+            table.add("ROWS NOT READ", _rows_said(order.not_read), text=NOT_READ)
+        for name, rows in order.known_sheets:
+            table.add("Sheet that the settings name as never the order", name, "%d rows" % rows)
         for title, rows in (("Hidden rows that are lines too", order.hidden_lines), ("Rows above the headings", order.above),
                             ("Row that is only the sum of the lines above it", order.sums), ("Rows of words only", order.words),
                             ("Rows that the settings name as no order line", order.known)):
             if rows:
-                table.add(title, _ranges(rows))
+                table.add(title, _rows_said(rows))
         if order.not_ordered:
             table.add("Rows without a quantity, taken as not ordered", order.not_ordered)
         if order.unused_columns:

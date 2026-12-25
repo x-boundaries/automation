@@ -1,6 +1,7 @@
 """Offline tests for what the Hub's filters open on (dashboards/hub/hub_picks.js, #292 row 115).
 
-Owner, 24 Dec 2026: every filter that has an "All" choice opens on All, the Buying page's brand included. Node runs the
+Owner, 24 Dec 2026: every filter that has an "All" choice opens on All, the Buying page's brand included, but for the
+channel of Items and brands, which opens on Shopee and Lazada (INT-AUT520-030). Node runs the
 real modules over made-up items; no network. A missing Node fails the tests.
 """
 
@@ -20,6 +21,7 @@ let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => {
   out.rest = P.start('state', { page: 'home', bGrowth: 0 });
   out.lists = P.IDS.filter((id) => !Array.isArray(P.all(id))).map((id) => { const o = P.option(id); return [id, P.options(id, [{ value: 'x', label: 'X' }])[0], P.options(id, [{ value: o.value, label: 'Montbell first', a: 1 }, { value: 'x', label: 'X' }])]; });
   out.cleared = P.clear({ bBrand: 'A', bSize: 'M', bGrowth: 5 }, ['bBrand', 'bSize']);
+  out.fromHome = code(() => P.fromHome({ channels: ['mg'], platform: 'Lazada', month: '2026-10', bBrand: 'A' }));
   const a = P.start('state'); a.channels.push('mg'); out.fresh = P.start('state').channels;
   out.settled = job.picks.map((p) => P.settleBuying(Object.assign(P.start('state'), p), job.items, job.channels));
   out.itemChannels = HB.channels({ groups: [{ key: 'mg', label: 'MG store' }] }, ['Shopee', 'Lazada'])[0];
@@ -47,6 +49,8 @@ EXPECTED = {
     "bColour": ("state", "bColour", "", "All colours"), "bDates": ("state", "bDates", "all", "All days"),
 }
 
+OPENS_ON = {"iChan": "marketplace"}
+
 
 class HubPicks(unittest.TestCase):
     def run_(self, *picks, items=ITEMS, channels=("all", "mg")):
@@ -54,6 +58,10 @@ class HubPicks(unittest.TestCase):
                            capture_output=True, text=True, encoding="utf-8", timeout=60)
         self.assertEqual(p.returncode, 0, p.stderr[-2000:])
         return json.loads(p.stdout)
+
+    def test_homes_open_buttons_put_every_channel_and_both_platforms_back(self):
+        # Home counts the whole company, so the page it opens may not stay on a pick made earlier on another page.
+        self.assertEqual(self.run_()["fromHome"], {"channels": [], "platform": "all", "month": "2026-10", "bBrand": "A"})
 
     def buying(self, got):
         return {k: got[k] for k in BUYING}
@@ -64,7 +72,7 @@ class HubPicks(unittest.TestCase):
         for fid, (where, key, all_, label) in EXPECTED.items():
             self.assertEqual(out["filters"][fid]["where"], {"in": where, "key": key}, fid)
             self.assertEqual(out["filters"][fid]["option"], {"value": all_, "label": label}, fid)
-            self.assertEqual(out["start"][where][key], all_, "%s opens on something other than %s" % (fid, label))
+            self.assertEqual(out["start"][where][key], OPENS_ON.get(fid, all_), "%s opens on something else" % fid)
         self.assertEqual(sum(len(v) for v in out["start"].values()), len(EXPECTED))
         self.assertEqual(out["fresh"], [], "one page's pick must not change what the next start gives")
 

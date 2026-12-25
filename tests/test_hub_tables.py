@@ -125,10 +125,15 @@ class SortOrderTests(unittest.TestCase):
         self.assertEqual(self.order(texts, "num", 1, [False, True, False, False]), [3, 0, 2, 1])
         self.assertEqual(self.order(texts, "num", -1, [True, False, True, False]), [3, 1, 0, 2])
 
-    def test_next_direction_is_ascending_then_descending(self):
-        got = run(("nextDir", [None, "Net sales"]), ("nextDir", [{"col": "Net sales", "dir": 1}, "Net sales"]),
-                  ("nextDir", [{"col": "Net sales", "dir": -1}, "Net sales"]), ("nextDir", [{"col": "Month", "dir": -1}, "Net sales"]))
-        self.assertEqual(got, [1, -1, 1, 1])
+    def test_the_first_press_shows_the_biggest_figure_or_the_first_name(self):
+        """#292 row 130: a press on Net sales asks which is the biggest; a press on Brand asks for A to Z."""
+        self.assertEqual(run(("nextDir", [None, "Net sales", "num"]), ("nextDir", [None, "Brand", "text"]), ("nextDir", [None, "Month", "date"])), [-1, 1, 1])
+        self.assertEqual(run(("nextDir", [{"col": "Month", "dir": 1}, "Net sales", "num"]), ("nextDir", [{"col": "Net sales", "dir": -1}, "Month", "date"])), [-1, 1],
+                         "another title starts again")
+
+    def test_each_further_press_turns_it_round(self):
+        got = run(*[("nextDir", [{"col": "X", "dir": d}, "X", k]) for k in ("num", "text", "date") for d in (1, -1)])
+        self.assertEqual(got, [-1, 1] * 3)
 
 
 class PageSortValueTests(unittest.TestCase):

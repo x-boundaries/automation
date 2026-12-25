@@ -23,12 +23,14 @@ if str(ROOT) not in sys.path:
 
 from tests import test_simba_invoice_intake_workflow as simba  # noqa: E402
 from tests import test_town_council_notice_intake_workflow as tc  # noqa: E402
-from tests.n8n_code_runtime import run_code_steps  # noqa: E402
+from tests.n8n_code_runtime import nearest_output, run_code_steps  # noqa: E402
+from tests.test_n8n_code_step_runtime import EARLIER_STEP, texts_in  # noqa: E402
 
 EXPORTS = ROOT / "n8n-workflows"
 OPS = json.loads((EXPORTS / "ops_alert_email.workflow.json").read_text(encoding="utf-8"))
 FOLDER = "application/vnd.google-apps.folder"
 LOOP = "One Email At A Time"
+STOPPED = "Note Stopped Email"
 PARENT = "FOLDER_PARENT"
 MAIL = "18f0a1b2c3d4e5f6"
 
@@ -60,7 +62,8 @@ class Intake:
     def gmail_call(self, node: str, item: dict, refs: dict | None = None) -> tuple[str, dict]:
         """The address and the body one Gmail step really sends, worked out from its two expressions."""
         parameters = self.nodes[node]["parameters"]
-        address, body = (parameters[key].removeprefix("={{").removesuffix("}}") for key in ("url", "jsonBody"))
+        address, body = (parameters[key].removeprefix("={{").removesuffix("}}") if parameters[key].startswith("=")
+                         else json.dumps(parameters[key]) for key in ("url", "jsonBody"))
         code = f"return [{{ json: (($json) => ({{ url: {address}, body: JSON.parse({body}) }}))($input.first().json) }}];"
         result = run_code_steps([{"code": code, "input": [{"json": item}],
                                   "refs": {name: [{"json": value}] for name, value in (refs or {}).items()}}])[0]
@@ -279,6 +282,30 @@ class WaitingTests(unittest.TestCase):
                 self.assertEqual(("https://gmail.googleapis.com/gmail/v1/users/me/messages/bb2/modify",
                                   {"removeLabelIds": [self.LABEL_ID]}), (url, body))
 
+    def test_the_waiting_label_is_made_with_the_name_of_the_settings(self) -> None:
+        # Another name here, and the email is labelled with a label the daily look never searches for.
+        for intake in INTAKES:
+            for name in (intake.waiting_label, "Automation/Another waiting name"):
+                with self.subTest(intake.system, name=name):
+                    (plan,) = intake.out("Plan Year Folder", {}, {
+                        "Intake Settings": dict(intake.settings, **{intake.waiting_key: name}),
+                        "Decide Whether To Store": {"gmail_message_id": MAIL, intake.month_key: "2026-12-15"}})
+                    url, body = intake.gmail_call("Make Waiting Label", {}, {"Plan Year Folder": plan})
+                    self.assertEqual("https://gmail.googleapis.com/gmail/v1/users/me/labels", url)
+                    self.assertEqual(name, body["name"])
+
+    def test_gmails_own_label_of_the_same_name_never_counts_as_the_waiting_label(self) -> None:
+        for intake in INTAKES:
+            with self.subTest(intake.system):
+                labels = self.labels(intake)
+                labels["labels"].insert(0, {"id": "SYSTEM_1", "name": intake.waiting_label, "type": "system"})
+                refs = {"Plan Year Folder": intake.plan(), "Read Labels For Waiting Bill": labels,
+                        "Pick Year Folder": {"folder_ready": False, "problem": "FOLDER_MISSING", "place": "2026", "year": "2026"}}
+                self.assertTrue(intake.run("Build Waiting Alert", {"id": MAIL, "labelIds": ["INBOX", self.LABEL_ID]}, refs)["ok"])
+                wrong = intake.run("Build Waiting Alert", {"id": MAIL, "labelIds": ["INBOX", "SYSTEM_1"]}, refs)
+                self.assertFalse(wrong["ok"], wrong)
+                self.assertIn("could not be labelled as waiting", wrong["error"])
+
     def test_a_waiting_label_that_exists_already_is_no_fault(self) -> None:
         # Gmail answers 409 for a label that exists. The step passes any answer on, and the next one reads the list.
         for intake in INTAKES:
@@ -299,16 +326,32 @@ class WaitingTests(unittest.TestCase):
                     self.assertFalse(intake.run("Find Waiting Label", bad)["ok"])
 
     def test_only_emails_that_no_longer_wait_lose_the_label(self) -> None:
-        handled = [{"gmail_message_id": "AA1", "still_waiting": True}, {"gmail_message_id": "bb2"}, {"route": "FILE", "store": False}]
-        refs = {"Find Waiting Label": {"label_id": self.LABEL_ID}, "List Waiting Emails": [{"id": "aa1"}, {"id": "bb2"}, {"id": "cc3"}]}
+        unfinished = {"SIMBA-INV": ("label_failed", "archive_failed"), "TC-NOTICE": ("label_problem",)}
         for intake in INTAKES:
             with self.subTest(intake.system):
+                # Still waiting, stopped, or without its labels: the label stays, so the next morning looks again.
+                keep = ("still_waiting", "stopped") + unfinished[intake.system]
+                handled = [{"gmail_message_id": "AA1", "still_waiting": True}, {"gmail_message_id": "bb2", "trial_problem": True},
+                           {"route": "FILE", "store": False}]  # cc3's own result never came back.
+                handled += [{"gmail_message_id": "DD%d" % number, flag: True} for number, flag in enumerate(keep)]
+                refs = {"Find Waiting Label": {"label_id": self.LABEL_ID},
+                        "List Waiting Emails": [{"id": one} for one in ("aa1", "bb2", "cc3", "dd0", "dd1", "dd2", "dd3")[:3 + len(keep)]]}
                 # The daily look: no email id on Intake Settings.
-                self.assertEqual([{"id": "bb2", "label_id": self.LABEL_ID}, {"id": "cc3", "label_id": self.LABEL_ID}],
+                self.assertEqual([{"id": "bb2", "label_id": self.LABEL_ID}],
                                  intake.out("Find Emails No Longer Waiting", handled, refs))
                 # A new email: the daily look's steps did not run, and nothing is taken off.
                 self.assertEqual([], intake.out("Find Emails No Longer Waiting", handled,
                                                 {"Intake Settings": dict(intake.settings, id=MAIL)}))
+
+
+class NoPlanTests(unittest.TestCase):
+    def test_a_folder_lookup_without_a_plan_stops_the_email(self) -> None:
+        # "Plan Year Folder" could not run: the lookup must not say that the parent folder is closed.
+        for intake in INTAKES:
+            with self.subTest(intake.system):
+                result = intake.pick([], plan={"store": True})
+                self.assertFalse(result["ok"])
+                self.assertIn("not planned", result["error"])
 
 
 class DuplicateTests(unittest.TestCase):
@@ -323,8 +366,34 @@ class DuplicateTests(unittest.TestCase):
                 self.assertEqual("user", values["corpora"])
                 self.assertNotIn("parents", intake.nodes["Decide Whether To Store"]["parameters"]["jsCode"])
 
+    def test_a_stored_copy_counts_only_when_google_confirms_its_fingerprint(self) -> None:
+        # The copy of a run that stopped before its check: the next run decides by Google's own checksum.
+        for intake in INTAKES:
+            with self.subTest(intake.system):
+                fields = {item["name"]: item["value"] for item in
+                          intake.nodes["Look For Existing Copy In Drive"]["parameters"]["queryParameters"]["parameters"]}["fields"]
+                self.assertIn(",sha256Checksum)", fields)
+        bill = simba.decision_for(simba.direct())
+        notice = tc.direct(month="Dec 2026")
+        key = tc.pipeline(notice)["json"]["upload"]["properties"]["tcNoticeKey"]
+        for checksum, stored_again in (("A" * 64, False), ("b" * 64, True), ("", True)):
+            with self.subTest(checksum=checksum[:3]):
+                result = simba.run_one("Decide Whether To Store", [simba.drive_search([simba.existing("FILED", checksum=checksum)])],
+                                       {"Read And Classify Invoice Email": {"json": bill}})
+                self.assertIs(stored_again, result["output"][0]["json"]["store"])
+                again = tc.pipeline(notice, files=[tc.existing(key, month="2026-12", checksum=checksum)])
+                self.assertIs(stored_again, again.get("store", True))
+                if stored_again:
+                    self.assertNotIn("(2)", again["json"]["upload"]["name"])
+        # A review note is a text file without a fingerprint: it always counts.
+        note = simba.existing("REVIEW", checksum=None)
+        del note["properties"]["simbaSha256"]
+        review = simba.decision_for(simba.direct(to="other@example.com"))
+        result = simba.run_one("Decide Whether To Store", [simba.drive_search([note])], {"Read And Classify Invoice Email": {"json": review}})
+        self.assertIs(False, result["output"][0]["json"]["store"])
+
     def test_a_bill_already_in_the_old_folder_is_not_filed_again(self) -> None:
-        old = dict(simba.existing("FILED"), parents=["OLD_FOLDER"])
+        old = dict(simba.existing("FILED", gmail_id=MAIL), parents=["OLD_FOLDER"])
         decision = simba.decision_for(simba.direct(issued="31-Dec-2026"))
         result = simba.run_one("Decide Whether To Store", [simba.drive_search([old])],
                                {"Read And Classify Invoice Email": {"json": decision}})
@@ -359,8 +428,7 @@ class WiringTests(unittest.TestCase):
                 waiting = intake.module.downstream(intake.workflow, "Year Folder Ready", 1)
                 lane = {"Make Waiting Label", "Read Labels For Waiting Bill", "Put On Waiting Label", "Build Waiting Alert",
                         "Send Waiting Alert", "Check Waiting Alert Sent", LOOP}
-                failure = {"Build Failure Alert", "Send Failure Alert", "End Run As Failed"} if intake.system == "TC-NOTICE" else set()
-                self.assertEqual(lane | failure, waiting)
+                self.assertEqual(lane | {STOPPED}, waiting)
                 put = intake.nodes["Put On Waiting Label"]["parameters"]["jsonBody"]
                 self.assertIn("addLabelIds", put)
                 self.assertNotIn("removeLabelIds", put)
@@ -379,15 +447,60 @@ class WiringTests(unittest.TestCase):
                 self.assertIn("New Email Or Daily Look", reached)
                 gate = intake.nodes["New Email Or Daily Look"]["parameters"]["conditions"]["conditions"][0]
                 self.assertEqual("={{ typeof $json.id === 'string' }}", gate["leftValue"])
-                self.assertEqual([[LOOP], ["List Labels For Daily Look"]], intake.links("New Email Or Daily Look"))
-                for step, following in (("List Labels For Daily Look", "Find Waiting Label"),
-                                        ("Find Waiting Label", "List Waiting Emails"), ("List Waiting Emails", LOOP)):
+                self.assertEqual([["Oldest Email First"], ["List Labels For Daily Look"]], intake.links("New Email Or Daily Look"))
+                # Town Council's goes on after an error, so a label without an id never reaches the search: Gmail would
+                # leave the filter out and list the whole mailbox. In SIMBA's such an error stops the run.
+                found = ("Find Waiting Label", "List Waiting Emails")
+                if intake.system == "TC-NOTICE":
+                    self.assertEqual([["List Waiting Emails"], ["Waiting Emails Not Listed"]], intake.links("Waiting Label Found"))
+                    self.assertEqual("={{ typeof $json.label_id === 'string' }}",
+                                     intake.nodes["Waiting Label Found"]["parameters"]["conditions"]["conditions"][0]["leftValue"])
+                    found = ("Find Waiting Label", "Waiting Label Found")
+                else:
+                    self.assertNotIn("onError", intake.nodes["Find Waiting Label"])
+                for step, following in (("List Labels For Daily Look", "Find Waiting Label"), found,
+                                        ("List Waiting Emails", "Oldest Email First"), ("Oldest Email First", LOOP)):
                     self.assertEqual([following], intake.links(step)[0])
                 listing = intake.nodes["List Waiting Emails"]["parameters"]
                 self.assertEqual({"labelIds": "={{ [$json.label_id] }}"}, listing["filters"])
                 self.assertEqual((False, 100), (listing["returnAll"], listing["limit"]))
                 # The daily time is Singapore time.
                 self.assertEqual("Asia/Singapore", intake.workflow["settings"]["timezone"])
+
+    def test_every_step_that_handles_one_email_lets_the_next_one_go_on(self) -> None:
+        # No step between "take the next email" and "back to the loop" may end the run: an error goes to a step that
+        # deals with it, and Note Stopped Email is the one that only notes it.
+        for intake in INTAKES:
+            lane, queue = set(), list(intake.links(LOOP)[1])
+            while queue:
+                step = queue.pop()
+                if step in lane or step == LOOP:
+                    continue
+                lane.add(step)
+                queue += [target for links in intake.links(step) for target in links]
+            self.assertGreater(len(lane), 40)
+            self.assertFalse(lane & {"Build Failure Alert", "End Run As Failed", "Report Failures"}, intake.system)
+            for step in sorted(lane):
+                kind = intake.nodes[step]["type"].split(".")[-1]
+                if kind in ("if", "noOp", "set") or step.startswith("Note "):
+                    continue
+                with self.subTest(intake.system, step=step):
+                    self.assertIn(intake.nodes[step].get("onError"), ("continueErrorOutput", "continueRegularOutput"))
+                    if intake.nodes[step]["onError"] == "continueErrorOutput":
+                        self.assertEqual(2, len(intake.links(step)))
+                        self.assertTrue(intake.links(step)[1])
+            self.assertEqual([[LOOP]], intake.links(STOPPED))
+
+    def test_the_way_back_to_the_loop_never_makes_a_step_read_an_error_output(self) -> None:
+        # n8n reads the output of an earlier step that is wired nearest to the asking step. Errors now lead back to the
+        # loop too, so every such read must still land on the normal output.
+        for intake in INTAKES:
+            for node in intake.workflow["nodes"]:
+                if node["type"] == "n8n-nodes-base.stickyNote":
+                    continue
+                for text in texts_in(node["parameters"]):
+                    for match in EARLIER_STEP.finditer(text):
+                        self.assertEqual(0, nearest_output(intake.workflow, node["name"], match[2]), (intake.system, node["name"], match[2]))
 
     def test_the_waiting_label_comes_off_before_the_end_of_run_report(self) -> None:
         # n8n runs the higher step first; the report may fail the run, and the labels must be done by then.
@@ -398,6 +511,10 @@ class WiringTests(unittest.TestCase):
                 heights = {name: intake.nodes[name]["position"][1] for name in targets}
                 self.assertEqual("Find Emails No Longer Waiting", min(heights, key=heights.get))
                 self.assertEqual(["Take Off Waiting Label"], intake.links("Find Emails No Longer Waiting")[0])
+                # A label that stays on is only noted: the report reads that this step ran, and names it.
+                self.assertEqual("continueErrorOutput", intake.nodes["Take Off Waiting Label"]["onError"])
+                self.assertEqual([[], ["Waiting Label Stayed On"]], intake.links("Take Off Waiting Label"))
+                self.assertEqual([], intake.links("Waiting Label Stayed On"))
                 self.assertEqual("={{ JSON.stringify({ removeLabelIds: [$json.label_id] }) }}",
                                  intake.nodes["Take Off Waiting Label"]["parameters"]["jsonBody"])
 

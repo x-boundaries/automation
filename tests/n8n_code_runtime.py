@@ -84,8 +84,9 @@ const cases = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
       }
       return input;  // a rough run: every earlier step answers like the input
     };
+    // As in n8n: asking whether a step ran is always fine, reading one that did not run is an error.
     const $ = (name) => ({ first: () => pick(name)[0], last: () => pick(name).at(-1), all: () => pick(name),
-      item: pick(name)[0], isExecuted: true });
+      get item() { return pick(name)[0]; }, isExecuted: !c.refs || name in c.refs });
     const reads = [];
     // The step's own file, watched: a step that reads it needs it on its own input.
     const own = input.map((item) => { const copy = { json: item.json };
@@ -101,7 +102,8 @@ const cases = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
     const store = {};
     const scope = { $input: { all: () => own, first: () => own[0], last: () => own.at(-1), item: own[0] }, $, items: own,
       item: own[0], $json: own[0] ? own[0].json : {}, $itemIndex: 0, $runIndex: 0, helpers, $getWorkflowStaticData: () => store,
-      $execution: { id: '1', mode: 'trigger' }, $workflow: { id: 'w', name: 'w' } };
+      $execution: { id: '1', mode: 'trigger' }, $workflow: { id: 'w', name: 'w' },
+      $prevNode: { name: c.previous || 'Previous Step', outputIndex: 0, runIndex: 0 } };
     let result;
     try {
       const output = await runCodeStep(c.code, scope, c.watch ? { reached, timeout: 5000 } : {});
@@ -117,7 +119,7 @@ const cases = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
 
 
 def run_code_steps(cases: list[dict]) -> list[dict]:
-    """Runs Code steps as n8n does. Each case: code, input (items), refs (step name -> items), watch.
+    """Runs Code steps as n8n does. Each case: code, input (items), refs (step name -> items), previous (step name), watch.
 
     A result holds ok, output or error, reached (missing names touched, with watch) and reads_own_file.
     """

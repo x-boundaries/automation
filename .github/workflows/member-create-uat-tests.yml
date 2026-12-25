@@ -383,6 +383,15 @@ on:
       - "dashboards/hub/hub_tables.js"
       - "dashboards/hub/hub_xlsx.js"
       - "tests/test_hub_consignment.py"
+      # Finished days, order lookup, later files and phone tables (#292 rows 128 to 131 and 144): Node over made-up data.
+      - "dashboards/hub/hub_finished.js"
+      - "dashboards/hub/hub_fit.js"
+      - "dashboards/hub/hub_load.js"
+      - "dashboards/hub/hub_orders.js"
+      - "tests/test_hub_finished.py"
+      - "tests/test_hub_fit.py"
+      - "tests/test_hub_load.py"
+      - "tests/test_hub_orders.py"
       # The one "How this is worked out" box per table (#292): the Windows suite runs tests/test_hub_notes.py (Node).
       - "dashboards/hub/hub_notes.css"
       - "dashboards/hub/hub_notes.js"
