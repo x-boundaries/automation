@@ -271,6 +271,9 @@ let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => {
   const job = JSON.parse(s), before = JSON.stringify(job.days);
   const read = job.net === 'missing' ? { block: null, why: 'missing' } : job.net ? M.items(job.net, M.parse(job.net)) : { block: null, why: '' }, sh = M.shared(job.days, job.feed, read);
   const model = HM.parseItemDays(sh.days), ts = TS.parseItemDays(sh.days), rows = HB.rows(sh.days, model), cat = HB.catalogue(ts.items, null), day = TS.dayNum, open = new Set(job.all || []);
+  // The nightly file of the other channels' orders comes in after the page has opened. full = the item file before the unfinished day was cut off.
+  const full = job.full || job.days;
+  if (job.docs) HB.join(rows, job.docs.why ? job.docs : OS.read(job.docs, full, HM.parseItemDays(full)));
   const ui = { esc, tbar: (t, r) => '<div class="tbar">' + (t ? '<h3>' + t + '</h3>' : '') + (r || '') + '</div>', moreBtn: (k) => '<button data-more="' + k + '">', moreCls: () => '', shortCls: () => ' rows-short', allBtn: (k, n) => '<button data-showall="' + k + '">Show all ' + n + '</button>', isAll: (k) => open.has(k),
     cls: (v) => (v < 0 ? ' neg' : ''), arrow: (c) => (c == null ? 'no %' : (c * 100).toFixed(1) + '%'), seg: () => '<seg>', guide: () => N.guide(W.GUIDES.itemMargin, 'itemGuide'), time: (t) => t };
   const top = (c) => TS.buildView(ts, null, { from: day(c.from), to: day(c.to), channels: c.channels || [], groupBy: c.groupBy || 'category', query: c.query || '' });
@@ -279,8 +282,10 @@ let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => {
     if (c.fn === 'state') return { why: sh.why, on: sh.on, orders: sh.orders.length, same: sh.days === job.days, untouched: JSON.stringify(job.days) === before };
     if (c.fn === 'rows') return rows.list;
     if (c.fn === 'orders') return sh.orders.map((o, i) => Object.assign({ i }, o, { feed: null, figures: HB.order(rows, sh, i) }));
+    if (c.fn === 'others') return rows.docs.orders.map((o, i) => Object.assign({ id: 'd' + i }, o, { figures: HB.order(rows, sh, 'd' + i, c.from ? { from: day(c.from), to: day(c.to) } : null) }));
+    if (c.fn === 'other') return HB.orderCard(rows, sh, 'd' + rows.docs.orders.findIndex((o) => o.number === c.number), ui);
     if (c.fn === 'card') return HB.orderCard(rows, sh, sh.orders.findIndex((o) => o.number === c.number), ui);
-    if (c.fn === 'find') return HB.findOrders(sh, OS.find(job.feed, c.sel.query, c.sel.platform), c.sel).map((x) => x.at === undefined ? ['AutoCount', x.order.mp_order_id, x.month] : ['SiteGiant', sh.orders[x.at].number, x.month]);
+    if (c.fn === 'find') return HB.findOrders(rows, sh, OS.find(job.feed, c.query), c.query).map((x) => x.at === undefined ? ['AutoCount', x.order.mp_order_id, x.month] : typeof x.at === 'string' ? ['Other', rows.docs.orders[+x.at.slice(1)].number, x.month] : ['SiteGiant', sh.orders[x.at].number, x.month]);
     if (c.fn === 'top') return top(c);
     if (c.fn === 'topSnap') return TS.chatSnapshot(top(c), ts, {});
     if (c.fn === 'topHtml') { const v = top(c); return TS.html(v, Object.assign({ groupBy: 'category', sort: 'units', dir: -1, open: {}, openP: {}, channels: 'All' }, c.sel), Object.assign({}, ui, { under: () => HB.under(HB.facts(rows, sh, inTop(v)), ui), panel: (p) => HB.panel(rows, sh, Object.assign(inTop(v), { codes: p.skus.map((x) => x.code), id: 'top|' + p.key, order: c.order, channels: HB.channels(model, job.feed.platforms) }), ui) })); }
@@ -299,8 +304,8 @@ FEES = ("commission", "payment", "programme", "shipping", "other", "affiliate")
 STEPS = ("units", "net", "cost", "fees")
 
 
-def item_run(days, feed, net, calls, all_=()):
-    p = subprocess.run(["node", "-e", ITEM_DRIVER, str(ROOT / "dashboards")], input=json.dumps({"days": days, "feed": feed, "net": net, "calls": calls, "all": list(all_)}),
+def item_run(days, feed, net, calls, all_=(), docs=None, full=None):
+    p = subprocess.run(["node", "-e", ITEM_DRIVER, str(ROOT / "dashboards")], input=json.dumps({"days": days, "feed": feed, "net": net, "calls": calls, "all": list(all_), "docs": docs, "full": full}),
                        capture_output=True, text=True, encoding="utf-8", timeout=120)
     if p.returncode:
         raise AssertionError("node failed: " + p.stderr[-2500:])
@@ -539,7 +544,7 @@ class ExcelFile(unittest.TestCase):
         got, v = self.fx.run({"fn": "file", "month": "2026-10", "channel": "marketplace", "table": "items"}, {"fn": "view", "month": "2026-10", "channel": "marketplace"})
         o = got["orders"]
         self.assertEqual(o["name"], "Orders")
-        self.assertEqual([c["label"] for c in o["columns"]], ["Day", "Order", "Platform", "Item", "Description", "Units", "Price", "Discounts", "Returns", "Net sale", "Commission", "Payment", "Programme", "Shipping", "Affiliate", "Other", "All fees", "Cost", "Profit", "Margin after fees", "Figures from", "Note"])
+        self.assertEqual([c["label"] for c in o["columns"]], ["Day", "Order", "Channel", "Item", "Description", "Units", "Price", "Discounts", "Returns", "Net sale", "Commission", "Payment", "Programme", "Shipping", "Affiliate", "Other", "All fees", "Cost", "Profit", "Margin after fees", "Figures from", "AutoCount document", "Note"])
         want = [sum(p["total"][k] or 0 for p in v["parts"]) for k in ("net", "fees", "cost")]
         rows = self.cells(o, "Net sale", "All fees", "Cost")
         money = lambda s: 0 if s in ("No cost", "-") else round(float(s.replace(",", "")) * 100)  # noqa: E731
@@ -555,12 +560,12 @@ class ExcelFile(unittest.TestCase):
         one, shopee, nov = self.fx.run({"fn": "file", "month": "2026-10", "channel": "marketplace", "table": "items", "sel": {"query": "cap-one"}}, {"fn": "file", "month": "2026-10", "channel": "marketplace", "table": "brands-shopee"},
                                        {"fn": "file", "month": "2026-11", "channel": "Shopee", "table": "items"})
         self.assertEqual({r[0] for r in self.cells(one["orders"], "Item")[:-1]}, {"CAP-ONE"})
-        self.assertEqual({r[0] for r in self.cells(shopee["orders"], "Platform")[:-1]}, {"Shopee"})
+        self.assertEqual({r[0] for r in self.cells(shopee["orders"], "Channel")[:-1]}, {"Shopee"})
         self.assertEqual(self.cells(nov["orders"], "Order", "Figures from", "All fees", "Commission")[0], ["NEW-ORDER", "AutoCount", "-2.50", "-"])
 
     def test_where_there_are_no_orders_there_is_no_sheet(self):
         every, mg, absent = self.fx.run({"fn": "file", "month": "2026-10", "channel": "all", "table": "items"}, {"fn": "file", "month": "2026-10", "channel": "mg", "table": "items"}, {"fn": "state"})
-        self.assertEqual(every["orders"]["notes"], ["Shopee and Lazada only: the sales files have no order numbers of the other channels."])
+        self.assertEqual(every["orders"]["notes"], ["Shopify, store and wholesale orders are still loading."])
         self.assertIsNone(mg["orders"])
         net = dict(self.fx.net)
         net.pop("sitegiant")
@@ -1007,11 +1012,10 @@ class ItemMarginPages(unittest.TestCase):
 
     def test_an_order_is_found_in_every_month_by_its_number_or_document(self):
         """Order lookup (#292 row 131): an order SiteGiant's figures cover shows its card once, any other AutoCount's documents."""
-        def found(query, platform="all"):
-            return self.fx.run({"fn": "find", "sel": {"platform": platform, "query": query}})[0]
+        def found(query):
+            return self.fx.run({"fn": "find", "query": query})[0]
         card = [["SiteGiant", "PART-RETURN", "2026-10"]]
         self.assertEqual(found("part-ret"), card)
-        self.assertEqual(found("part-ret", "Lazada"), [])
         self.assertEqual(found("iv-part"), card)
         self.assertEqual(found("cancelled"), [["SiteGiant", "CANCELLED", "2026-10"]], "AutoCount never had it")
         self.assertEqual(found(" "), [])
@@ -1025,7 +1029,7 @@ class ItemMarginPages(unittest.TestCase):
 
     def test_the_number_typed_in_full_comes_first(self):
         self.fx.invoice("Shopee", "OLD-AUGUST-2", "IV-LONGER", "2026-11-12", [["CAP-ONE", "Made-up Cap", 1, 60.0, 20.0, -6.0, -9.0, 0]])
-        got = self.fx.run({"fn": "find", "sel": {"platform": "all", "query": "old-august"}})[0]
+        got = self.fx.run({"fn": "find", "query": "old-august"})[0]
         self.assertEqual((got[0][1], got[-1][1]), ("OLD-AUGUST", "OLD-AUGUST-2"), "older, but typed in full")
 
     def test_ask_claude_gets_the_steps_and_never_an_order_number(self):
@@ -1062,6 +1066,277 @@ class ItemMarginPages(unittest.TestCase):
             while re.search(r"<td[^>]*>(?:(?!<td|</td>|<table).)*<table", flat, re.S) and '<table class="in' in flat:       # a table inside a row is counted on its own
                 flat = re.sub(r'<table class="in(?:(?!<table).)*?</table>', "", flat, count=1, flags=re.S)
             for t in re.findall(r"<table.*?</table>", flat, re.S) + re.findall(r'<table class="in.*?</table>', h, re.S):
+                n = len(re.findall(r"<th[ >]", t.split("</thead>")[0]))
+                for row in re.findall(r"<tr[^>]*>(.*?)</tr>", t.split("<tbody>")[1], re.S):
+                    wide = sum(int(x) for x in re.findall(r'colspan="(\d+)"', row))
+                    self.assertEqual(len(re.findall(r"<t[dh][ >]", row)) - len(re.findall(r"colspan", row)) + wide, n, "%s %s" % (call, row[:200]))
+
+
+class AllOrders(MadeUp):
+    """The same made-up files with every channel's orders: the per-item rows are the sums of these documents, as the job writes them.
+
+    By hand in it: a Shopify order with a credit note of the same day that gives its discount back, and one of the next month;
+    one item on two receipts of a day; an exchange on one receipt; two customer groups; a credit without goods."""
+    #       day, channel, type, number, Shopify order, customer group, lines [item, units, gross, discount, cost]
+    DOCS = [("2026-10-12", 1, "IV", "IV-2610-0901", "#90001", None, [(2, 2, 10000, -1000, 3000), (0, 1, 30000, -3000, 9000)]),
+            ("2026-10-12", 1, "CN", "CN-2610-0902", "#90001", None, [(2, -1, -5000, 500, -1500)]),
+            ("2026-11-04", 1, "CN", "CN-2611-0903", "#90001", None, [(0, -1, -30000, 3000, -9000)]),
+            ("2026-10-13", 1, "IV", "IV-2610-0904", "", None, [(2, 1, 5000, 0, 1500)]),
+            ("2026-10-13", 2, "POS", "ZZ01-000011", "", None, [(2, 1, 5000, 0, 1501), (3, 2, 3000, 0, 900)]),
+            ("2026-10-13", 2, "POS", "ZZ01-000012", "", None, [(2, 1, 4500, -500, 1500)]),
+            ("2026-10-14", 3, "POS", "ZZ02-000021", "", None, [(3, -1, -1500, 0, -450), (2, 1, 5000, 0, 1500)]),
+            ("2026-10-15", 4, "IV", "IV-2610-0905", "", 0, [(0, 5, 60000, 0, 30000)]),
+            ("2026-10-15", 4, "IV", "IV-2610-0906", "", 1, [(0, 2, 24000, 0, 12000)]),
+            ("2026-10-16", 1, "CN", "CN-2610-0907", "", None, []),
+            ("2026-11-09", 2, "POS", "ZZ01-000099", "", None, [(2, 1, 5000, 0, 1500)])]
+
+    def __init__(self):
+        super().__init__()
+        self.days["rows"] = [r for r in self.days["rows"] if r[1] == 0]
+        self.documents(self.DOCS)
+        self.full = None
+
+    def documents(self, docs):
+        """The nightly file of these documents, and their sums in the per-item file."""
+        start, cells = date.fromisoformat(self.days["data_from"]), {}
+        file = {k: self.days[k] for k in ("as_of_local", "data_from", "data_to", "channels")}
+        file.update(schema="xb.ac2.sales_order_lines", version=1, items=[i[0] for i in self.ITEMS], document_fields=["day", "channel", "doc_type", "doc_no", "shopify_order", "customer_group", "lines"],
+                    line_fields=["item", "units", "gross", "discount", "net_sale", "cost"], documents=[])
+        for iso, channel, kind, number, shop, group, lines in docs:
+            day = (date.fromisoformat(iso) - start).days
+            file["documents"].append([day, channel, kind, number, shop, group, [[i, u, g, d, g + d, c] for i, u, g, d, c in lines]])
+            for i, u, g, d, c in lines:
+                t = cells.setdefault((day, channel, i, group), [0] * 7)
+                for n, v in enumerate((u, g, d, g + d, c, -u if u < 0 else 0, -(g + d) if u < 0 else 0)):
+                    t[n] += v
+        self.docs = file
+        self.days["rows"] += [[day, channel, i, *t[:5], 0, 0, *t[5:], group] for (day, channel, i, group), t in cells.items()]
+
+    def run(self, *calls, net=None, all_=(), docs=True):
+        return item_run(self.days, self.feed, self.net if net is None else net, list(calls), all_, self.docs if docs is True else docs, self.full)
+
+
+OTHERS = {"shopify": "Shopify", "mg": "MG store", "jbm": "JBM store", "wholesale": "Wholesale", "key_account": "Key account"}
+LOADING, MISSING, FAILED = {"on": False, "why": "loading"}, {"on": False, "why": "missing"}, {"on": False, "why": "failed", "ref": "HUB-TEST-1"}
+
+
+def words(h):
+    return html.unescape(re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", h))).strip()
+
+
+class OrdersOfEveryChannel(unittest.TestCase):
+    """#520 slice 2: the orders of Shopify, the stores, wholesale and Metro behind an item, and in Order lookup."""
+    MONTHS = {"2026-10": "2026-10-31", "2026-11": "2026-11-10"}
+    FIGURES = ("units", "price", "discounts", "returns", "net", "cost", "profitAfterFees")
+
+    @classmethod
+    def setUpClass(cls):
+        cls.fx = AllOrders()
+
+    def panel(self, h, key="itemOrders"):
+        return re.search(r'<table[^>]*data-tkey="%s".*?</table>' % key, h, re.S)
+
+    def test_the_orders_behind_an_item_are_its_figures_to_the_cent(self):
+        checked = 0
+        for ym, last in self.MONTHS.items():
+            orders, whole, *views = self.fx.run({"fn": "others", "from": ym + "-01", "to": last}, {"fn": "view", "month": ym, "channel": "all"}, *[{"fn": "view", "month": ym, "channel": p} for p in OTHERS])
+            for part, v in zip(OTHERS, views):
+                want = {i["code"]: [i[k] or 0 for k in self.FIGURES] for i in v["items"]}
+                got = {}
+                for o in orders:
+                    if o["part"] == part:
+                        for line in o["figures"]["lines"]:
+                            t = got.setdefault(line["code"], [0] * len(self.FIGURES))
+                            got[line["code"]] = [a + (line[k] or 0) for a, k in zip(t, self.FIGURES)]
+                self.assertEqual(got, want, (ym, part))
+                for i in whole["items"]:
+                    if part in i["by"]:
+                        self.assertEqual([i["by"][part][k] or 0 for k in self.FIGURES], want[i["code"]], (ym, part, i["code"]))
+                checked += len(want)
+        self.assertGreater(checked, 9)
+
+    def together(self, v):
+        """Price and discounts as one figure, wherever a view has them."""
+        if isinstance(v, dict) and "price" in v and "discounts" in v:
+            v["price"], v["discounts"] = None, (v["price"] or 0) + (v["discounts"] or 0)
+        for x in v.values() if isinstance(v, dict) else v if isinstance(v, list) else ():
+            self.together(x)
+
+    def test_the_file_changes_no_figure_but_a_returns_own_discount(self):
+        """The item file cannot tell a discount given back from one given; the documents can. Everything else stays to the cent."""
+        for ym in self.MONTHS:
+            for channel in ("all", "shopify", "mg", "jbm", "wholesale"):
+                call = {"fn": "view", "month": ym, "channel": channel}
+                before, after = self.fx.run(call, docs=None)[0], self.fx.run(call)[0]
+                if ym == "2026-10" and channel in ("all", "shopify"):
+                    b, a = (next(i for i in v["items"] if i["code"] == "CAP-ONE") for v in (before, after))
+                    self.assertEqual((a["price"] - b["price"], a["discounts"] - b["discounts"]), (500, -500))
+                for v in (before, after):
+                    self.together(v)
+                self.assertEqual(before, after, (ym, channel))
+
+    def test_the_panel_lists_every_channels_orders_the_latest_first(self):
+        a, b = self.fx.run({"fn": "html", "month": "2026-10", "channel": "all", "sel": {"tab": "items", "open": "CAP-ONE"}},
+                           {"fn": "topHtml", "from": "2026-10-01", "to": "2026-10-31", "sel": {"open": {"g|CAPS": True}, "openP": {"g|CAPS|I|CAP-ONE": True}}}, all_=["ord|CAP-ONE", "ord|top|I|CAP-ONE"])
+        self.assertEqual(self.panel(a).group(0), self.panel(b).group(0), "the same in both views")
+        rows = [words(r) for r in re.findall(r'<tr class="ord".*?</tr>', self.panel(a).group(0))]
+        self.assertIn("<h4>Orders</h4>", a)
+        for said in ("#90001 Shopify", "ZZ01-000011 MG store", "ZZ01-000012 MG store", "ZZ02-000021 JBM store", "SHOPEE-2026-10"):
+            self.assertEqual(len([r for r in rows if said in r]) >= 1, True, said)
+        self.assertRegex(next(r for r in rows if "#90001" in r), r"^12 Oct 2026 .*1 returned 1 45\.00 30\.00 66\.7%$")
+        days = [int(r.split()[0]) for r in rows]
+        self.assertEqual(days, sorted(days, reverse=True))
+
+    def test_a_shop_alone_calls_its_margin_as_the_table_does(self):
+        h = self.fx.run({"fn": "html", "month": "2026-10", "channel": "mg", "sel": {"tab": "items", "open": "CAP-ONE"}})[0]
+        self.assertEqual([words(x) for x in re.findall(r"<th[ >].*?</th>", self.panel(h).group(0))], ["Day", "Order", "Units", "Net sale", "Profit", "Margin before fees"])
+
+    def test_an_order_opens_with_what_the_days_on_screen_hold_of_it(self):
+        """The credit note of November is in November's figures, so October's card leaves it out and says so."""
+        orders = self.fx.run({"fn": "others"})[0]
+        at = next(o["id"] for o in orders if o["number"] == "#90001")
+        oct_, nov, whole = self.fx.run({"fn": "html", "month": "2026-10", "channel": "shopify", "sel": {"tab": "items", "open": "JACKET-M", "order": at}}, {"fn": "html", "month": "2026-11", "channel": "shopify", "sel": {"tab": "items", "open": "JACKET-M", "order": at}},
+                                       {"fn": "other", "number": "#90001"})
+        card = lambda h: {re.sub(r"<[^>]+>", "", n): [words(c) for c in re.findall(r"<td.*?</td>", cells)] for n, cells in re.findall(r"<tr[^>]*>(<th scope.*?</th>)(.*?)</tr>", self.panel(h, "orderCard").group(0))}  # noqa: E731
+        self.assertEqual(card(oct_)["Net sale"][:3], ["45.00", "270.00", "315.00"])
+        self.assertIn("Not in the days on screen: CN-2611-0903 (credit note), 4 Nov 2026.", words(oct_))
+        self.assertEqual(card(nov)["Net sale"][:1], ["-270.00"])
+        self.assertIn("Not in the days on screen: IV-2610-0901, 12 Oct 2026; CN-2610-0902 (credit note), 12 Oct 2026.", words(nov))
+        full = card(whole)
+        self.assertEqual({k: v[:3] for k, v in full.items()}, {"Price": ["100.00", "300.00", "400.00"], "Discounts": ["-10.00", "-30.00", "-40.00"], "Returns": ["-45.00", "-270.00", "-315.00"], "Net sale": ["45.00", "0.00", "45.00"],
+                                                               "Cost": ["-15.00", "0.00", "-15.00"], "Profit": ["30.00", "0.00", "30.00"], "Margin before fees": ["66.7%", "n/a", "66.7%"]})
+        self.assertIn("Order #90001 Shopify", words(whole))
+        self.assertIn("AutoCount: IV-2610-0901, 12 Oct 2026; CN-2610-0902 (credit note), 12 Oct 2026; CN-2611-0903 (credit note), 4 Nov 2026.", words(whole))
+        self.assertNotIn("Not in the days", whole)
+
+    def test_a_receipt_and_an_invoice_are_called_what_they_are(self):
+        till, metro, empty = self.fx.run(*[{"fn": "other", "number": n} for n in ("ZZ02-000021", "IV-2610-0906", "CN-2610-0907")])
+        self.assertIn("Receipt ZZ02-000021 JBM store \u00b7 14 Oct 2026", words(till))
+        self.assertIn("Invoice IV-2610-0906 Key account", words(metro))
+        self.assertIn("Credit note CN-2610-0907 Shopify", words(empty))
+        self.assertIn("No item on it, for example a credit of a discount only.", words(empty))
+        self.assertNotIn("Discounts", till, "a till has no discount lines")
+        for h in (till, metro, empty):
+            self.assertNotIn("AutoCount: ", h, "its number is in the title already")
+
+    def test_order_lookup_finds_every_channel(self):
+        def found(q):
+            return self.fx.run({"fn": "find", "query": q})[0]
+        shop = [["Other", "#90001", "2026-10"]]
+        for q in ("#90001", "90001", " 9000", "iv-2610-0901", "CN-2611-0903"):
+            self.assertEqual(found(q), shop, q)
+        self.assertEqual(found("zz01-00001"), [["Other", "ZZ01-000011", "2026-10"], ["Other", "ZZ01-000012", "2026-10"]])
+        self.assertEqual(found("IV-2610-0906"), [["Other", "IV-2610-0906", "2026-10"]])
+        self.assertEqual(found("part-ret"), [["SiteGiant", "PART-RETURN", "2026-10"]])
+        self.assertEqual({x[0] for x in found("old-august")}, {"AutoCount"})
+        self.assertEqual({x[0] for x in found("iv-")}, {"Other", "SiteGiant", "AutoCount"})
+
+    def test_the_whole_number_comes_before_a_longer_one(self):
+        fx = AllOrders()
+        fx.days["rows"] = [r for r in fx.days["rows"] if r[1] == 0]
+        fx.documents(fx.DOCS + [("2026-11-09", 1, "IV", "IV-2611-0999", "#900011", None, [(2, 1, 100, 0, 50)])])
+        self.assertEqual([x[1] for x in fx.run({"fn": "find", "query": "90001"})[0]], ["#90001", "#900011"])
+
+    def test_a_number_that_only_autocount_uses_inside_does_not_come_first(self):
+        """#520 row 169: AutoCount's own order ID can be a Shopify order's number. Here a newer and a same-month marketplace order have it."""
+        fx = AllOrders()
+        for m in fx.feed["months"]:
+            for o in m["orders"]:
+                if o["mp_order_id"] in ("NEW-ORDER", "PART-RETURN"):
+                    o["order_id"] = "90001"
+        plain, sign = fx.run({"fn": "find", "query": "90001"}, {"fn": "find", "query": "#90001"})
+        self.assertEqual(plain[0], ["Other", "#90001", "2026-10"])
+        self.assertEqual(plain[1:], [["AutoCount", "NEW-ORDER", "2026-11"], ["SiteGiant", "PART-RETURN", "2026-10"]], "still found, after it")
+        self.assertEqual(sign, [["Other", "#90001", "2026-10"]])
+
+    def test_the_id_on_an_order_card_brings_that_order_among_the_cards(self):
+        """#520 row 172: the card of an order that only AutoCount has is headed with AutoCount's own ID, and the page shows 20 cards."""
+        fx = AllOrders()
+        next(o for m in fx.feed["months"] for o in m["orders"] if o["mp_order_id"] == "OLD-AUGUST")["order_id"] = "90001"
+        longer = ["261190001%02d" % i for i in range(25)]
+        for i, number in enumerate(longer):
+            fx.invoice("Lazada", number, "IV-LONG-%02d" % i, "2026-11-12", [["CAP-ONE", "Made-up Cap", 1, 60.0, 20.0, -6.0, -9.0, 0]])
+        got = [x[1] for x in fx.run({"fn": "find", "query": "90001"})[0]]
+        self.assertEqual(got[:2], ["#90001", "OLD-AUGUST"], "after the order whose own number it is, before the longer numbers")
+        self.assertEqual(sorted(got[2:]), longer)
+
+    def test_without_the_file_the_page_is_as_before_and_says_so_in_one_line(self):
+        calls = [{"fn": "html", "month": "2026-10", "channel": c, "sel": {"tab": "items", "open": "CAP-ONE"}} for c in ("all", "shopify")] + [{"fn": "topHtml", "from": "2026-10-01", "to": "2026-10-31", "sel": {"open": {"g|CAPS": True}, "openP": {"g|CAPS|I|CAP-ONE": True}}}]
+        plain = self.fx.run(*calls, docs=None)
+        for docs, line in ((LOADING, "Shopify, store and wholesale orders are still loading."), (MISSING, "Shopify, store and wholesale orders are not here yet: their nightly file is not in the folder."),
+                           (FAILED, "Shopify, store and wholesale orders could not be read. No sales figure is affected. Press Reload; if this stays, tell the owner: HUB-TEST-1.")):
+            for call, was, h in zip(calls, plain, self.fx.run(*calls, docs=docs)):
+                self.assertEqual(words(h).count(line), 1, call)
+                self.assertEqual(h.replace(html.escape(line, quote=False), "").replace(html.escape(line), ""), was.replace("Shopify, store and wholesale orders are still loading.", ""), call)
+        shopee, none = self.fx.run({"fn": "html", "month": "2026-10", "channel": "marketplace", "sel": {"tab": "items", "open": "CAP-ONE"}}, {"fn": "html", "month": "2026-10", "channel": "Lazada", "sel": {"tab": "items", "open": "WARMER"}}, docs=MISSING)
+        for h in (shopee, none):
+            self.assertNotIn("Shopify, store", h, "only where such an order is missing")
+
+    def test_without_sitegiant_the_other_channels_orders_still_show(self):
+        fx = AllOrders()
+        next(r for r in fx.days["rows"] if r[:3] == [69, 0, 4])[2] = 2      # Shopee sold the cap too
+        net = {k: v for k, v in fx.net.items() if k != "sitegiant"}
+        h, mg = fx.run({"fn": "html", "month": "2026-10", "channel": "all", "sel": {"tab": "items", "open": "CAP-ONE"}}, {"fn": "html", "month": "2026-10", "channel": "mg", "sel": {"tab": "items", "open": "CAP-ONE"}}, net=net)
+        self.assertIn("ZZ01-000011", h)
+        self.assertIn("Shopee and Lazada orders are in Order lookup only.", h)
+        self.assertNotIn("Order lookup only", mg)
+
+    def test_an_order_of_the_unfinished_day_is_in_order_lookup_only(self):
+        fx = AllOrders()
+        fx.days.update(data_to="2026-11-11")
+        fx.days["rows"] = [r for r in fx.days["rows"] if r[1] == 0]
+        fx.documents(fx.DOCS + [("2026-11-11", 2, "POS", "ZZ01-000200", "", None, [(2, 3, 15000, 0, 4500)])])
+        fx.full = json.loads(json.dumps(fx.days))
+        last = (date(2026, 11, 11) - date(2026, 8, 1)).days
+        fx.days.update(data_to="2026-11-10", rows=[r for r in fx.days["rows"] if r[0] < last])
+        got, h, file = fx.run({"fn": "find", "query": "zz01-000200"}, {"fn": "html", "month": "2026-11", "channel": "mg", "sel": {"tab": "items", "open": "CAP-ONE"}}, {"fn": "file", "month": "2026-11", "channel": "mg", "table": "items"})
+        self.assertEqual(got, [["Other", "ZZ01-000200", "2026-11"]])
+        self.assertNotIn("ZZ01-000200", h)
+        self.assertNotIn("ZZ01-000200", json.dumps(file))
+        self.assertIn("ZZ01-000099", h)
+
+    def test_the_excel_file_has_every_order_and_the_same_total(self):
+        money = lambda s: 0 if s in ("No cost", "-") else round(float(s.replace(",", "")) * 100)  # noqa: E731
+        for channel in ("all", "shopify", "mg", "wholesale"):
+            f, v = self.fx.run({"fn": "file", "month": "2026-10", "channel": channel, "table": "items"}, {"fn": "view", "month": "2026-10", "channel": channel})
+            o = f["orders"]
+            at = {c["label"]: i for i, c in enumerate(o["columns"])}
+            for name, key in (("Price", "price"), ("Discounts", "discounts"), ("Returns", "returns"), ("Net sale", "net"), ("Cost", "cost"), ("Profit", "profitAfterFees")):
+                want = sum(i[key] or 0 for i in v["items"])
+                if (name, channel) == ("Profit", "all"):
+                    want = sum(i["net"] - (i["cost"] or 0) + (i["fees"] or 0) for i in v["items"])
+                self.assertEqual(money(o["rows"][-1][at[name]]), want, (channel, name))
+                self.assertEqual(sum(money(r[at[name]]) for r in o["rows"][:-1] if name != "Profit" or r[at[name]] != "No cost"), want if (name, channel) != ("Profit", "all") else sum(i["profitAfterFees"] or 0 for i in v["items"]), (channel, name))
+            self.assertEqual(o["notes"], [])
+        rows = [[r[at_] for at_ in (0, 1, 2, 3)] + r[-3:] for r in self.fx.run({"fn": "file", "month": "2026-10", "channel": "shopify", "table": "items"})[0]["orders"]["rows"]]
+        self.assertIn(["12 Oct 2026", "#90001", "Shopify", "CAP-ONE", "AutoCount", "IV-2610-0901", ""], rows)
+        self.assertIn(["12 Oct 2026", "#90001", "Shopify", "CAP-ONE", "AutoCount", "CN-2610-0902", "1 returned"], rows)
+        missing = self.fx.run({"fn": "file", "month": "2026-10", "channel": "all", "table": "items"}, docs=MISSING)[0]["orders"]
+        self.assertEqual(missing["notes"], ["Shopify, store and wholesale orders are not here yet: their nightly file is not in the folder."])
+
+    def test_ask_claude_never_gets_an_order_number(self):
+        text = json.dumps(self.fx.run({"fn": "snapshot", "month": "2026-10", "channel": "all"}, {"fn": "snapshot", "month": "2026-10", "channel": "shopify"}, {"fn": "topSnap", "from": "2026-10-01", "to": "2026-10-31"}))
+        for d in self.fx.DOCS:
+            self.assertNotIn(d[3], text)
+        for word in ("90001", "IV-", "CN-", "ZZ0"):
+            self.assertNotIn(word, text)
+
+    def test_what_the_file_says_stays_words(self):
+        bad = '<img src=x onerror=1>"&'
+        fx = AllOrders()
+        fx.docs["documents"][4][3] = bad
+        fx.days["customer_groups"][1]["label"] = bad
+        calls = [{"fn": "other", "number": bad}, {"fn": "html", "month": "2026-10", "channel": "all", "sel": {"tab": "items", "open": "SOCK-S"}}, {"fn": "other", "number": "IV-2610-0906"}]
+        for call, h in zip(calls, fx.run(*calls, all_=["ord|SOCK-S"])):
+            self.assertNotIn("<img", h, call)
+            self.assertIn("&lt;img src=x onerror=1&gt;", h, call)
+
+    def test_every_table_lines_up(self):
+        orders = self.fx.run({"fn": "others"})[0]
+        calls = [{"fn": "other", "number": o["number"]} for o in orders] + [{"fn": "html", "month": ym, "channel": c, "sel": {"tab": "items", "open": "CAP-ONE"}} for ym in self.MONTHS for c in ("all", *OTHERS)]
+        for call, h in zip(calls, self.fx.run(*calls)):
+            self.assertNotRegex(h, r"undefined|NaN|>null<|\[object", str(call))
+            for t in re.findall(r'<table class="in.*?</table>', h, re.S):
                 n = len(re.findall(r"<th[ >]", t.split("</thead>")[0]))
                 for row in re.findall(r"<tr[^>]*>(.*?)</tr>", t.split("<tbody>")[1], re.S):
                     wide = sum(int(x) for x in re.findall(r'colspan="(\d+)"', row))

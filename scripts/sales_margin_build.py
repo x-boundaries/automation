@@ -97,6 +97,8 @@ class SalesMarginBuild:
         self.changed_since_final = {}
         self.item_list, self.item_list_input = {}, None
         self.not_followed, self.estimates_jumped = {}, False
+        self.receipts = None  # {till receipt number: (AutoCount's day, day rung or None)}, once the ring times are read
+        self.delivered = None
 
     # -- inputs ---------------------------------------------------------------------------
     def read_lines(self, paths):
@@ -154,6 +156,22 @@ class SalesMarginBuild:
                                  for month, entry in data["months"].items()}
         except (OSError, ValueError, ArithmeticError, KeyError, TypeError, AttributeError) as exc:
             raise model.BuildError("arguments", f"cannot read --cost-not-followed: {exc.__class__.__name__}")
+
+    def read_till_times(self, path):
+        """{till receipt number: when it was rung} from the extract. Read after the lines."""
+        try:
+            times = {number: datetime.fromisoformat(at) for number, at in json.loads(Path(path).read_text(encoding="utf-8")).items()}
+        except (OSError, ValueError, TypeError, AttributeError) as exc:
+            raise model.BuildError("arguments", f"cannot read --till-times: {exc.__class__.__name__}")
+        self.lines, self.receipts = model.on_ring_day(self.lines, times)
+
+    def read_delivered(self, path):
+        """[{"month", "location", "debtor_code", "units"}] from the extract: delivered and not yet invoiced."""
+        try:
+            self.delivered = [(d["month"], d["location"], d["debtor_code"], Decimal(d["units"]))
+                              for d in json.loads(Path(path).read_text(encoding="utf-8"))]
+        except (OSError, ValueError, ArithmeticError, KeyError, TypeError) as exc:
+            raise model.BuildError("arguments", f"cannot read --delivered: {exc.__class__.__name__}")
 
     # -- run ------------------------------------------------------------------------------
     def run(self):
@@ -214,6 +232,8 @@ class SalesMarginBuild:
             "stores": stores,
             "location_views": self._location_views(),
             "customer_groups": self._customer_groups(),
+            "till_days": self._till_days(),
+            "delivered_not_invoiced": self._delivered(),
             "placeholder_items": self._placeholder_items(),
             "cost_added": [{"month": m, "all_channels": money(e["all"]), "platforms": {p: money(v) for p, v in e["platforms"].items()},
                             "not_followed": money(e["not_followed"]), "points_at_most": rate(float(e["points"]))}
@@ -840,6 +860,67 @@ class SalesMarginBuild:
                        for m in sorted(months)],
         }
 
+    def _till_days(self):
+        """What to check about the tills (#292 row 137): days without a receipt, and receipts rung in another month than
+        AutoCount's. None when no ring times were given. A day the shop was shut reads empty too."""
+        if self.receipts is None:
+            return None
+        channel_of = {l.doc_no: self.channel[l.seq] for l in self.lines if l.doc_type == "POS"}
+        rung_days, moved, without_time, other_month = defaultdict(set), 0, 0, []
+        for number, (booked, rung) in sorted(self.receipts.items()):
+            rung_days[channel_of[number]].add(rung or booked)
+            if rung is None:
+                without_time += 1
+            elif (rung.year, rung.month) != (booked.year, booked.month):
+                other_month.append({"doc_no": number, "channel": channel_of[number], "counted_on": booked.isoformat(),
+                                    "rung_on": rung.isoformat()})
+            elif rung != booked:
+                moved += 1
+        yesterday = self.as_of.date() - timedelta(days=1)
+        empty = []
+        for channel, days in sorted(rung_days.items()):
+            span = (min(days) + timedelta(days=n) for n in range((yesterday - min(days)).days + 1))
+            empty.append({"channel": channel, "days": [day.isoformat() for day in span if day not in days]})
+            recent = [day for day in empty[-1]["days"] if day >= (yesterday - timedelta(days=6)).isoformat()]
+            if recent:
+                self.warnings.append(f"till {channel}: no receipt rung on {', '.join(recent)}. Fine when the shop was shut; "
+                                     "else its receipts are not in AutoCount yet")
+        recent = [r for r in other_month if r["counted_on"] >= (yesterday - timedelta(days=31)).isoformat()]
+        if recent:
+            # Counts only: the feed names the receipts.
+            self.warnings.append(f"{len(recent)} till receipt(s) of the last month were rung in another month than "
+                                 "AutoCount's: they count in AutoCount's month")
+        if without_time:
+            self.warnings.append(f"{without_time} till receipt(s) have no ring time: they count on AutoCount's day")
+        return {
+            "rule": "A till receipt counts on the day it was rung, and in AutoCount's month. One rung in another month, or "
+                    "without a ring time, stays on AutoCount's day",
+            "receipts": len(self.receipts), "moved": moved, "without_time": without_time,
+            "days_without_receipts": empty, "rung_in_another_month": other_month,
+        }
+
+    def _delivered(self):
+        """Units on delivery orders that are not invoiced yet (#292 row 139), per delivery month, in the channel and
+        customer group their invoice will count in. None when not given."""
+        if self.delivered is None:
+            return None
+        s, view_of, units = self.settings, model.channel_view_finder(self.settings), defaultdict(lambda: model.ZERO)
+        for month, location, debtor, qty in self.delivered:
+            invoice = model.Line(
+                seq=-1, doc_type="IV", doc_no="", doc_date=model.month_bounds(month)[0], order_id="", mp_order_id="",
+                debtor_code=debtor, company_name="", item_code="", item_description="", item_group="", qty=qty,
+                subtotal=model.ZERO, book_cost=model.ZERO, location=location, outlet="", last_modified=None)
+            view = view_of(invoice)
+            if view is None:
+                raise model.BuildError("view_unmatched", "a delivery order matches no channel view")
+            units[(month, view.name, model.customer_group_of(invoice, view.name, s)[0])] += qty
+        return {
+            "rule": "Delivery order units not on an invoice yet: they left the stock and are in no sales figure",
+            "units": float(sum(units.values(), model.ZERO)),
+            "months": [{"month": month, "channel": channel, "customer_group": group, "units": float(qty)}
+                       for (month, channel, group), qty in sorted(units.items(), key=lambda kv: tuple(map(str, kv[0])))],
+        }
+
     def _placeholder_items(self):
         """Lines on a placeholder item (an order line the order sync could not match to a SKU,
         settings placeholder_item_codes): listed so Data checks can show them until mapped."""
@@ -921,6 +1002,8 @@ def parse_args(argv):
     ap.add_argument("--changed-since-final", help="JSON {month: {...}}: documents changed after a kept month was read")
     ap.add_argument("--cost-not-followed", help="JSON: per month, the cost that could not be followed to a receipt")
     ap.add_argument("--item-brands", help="JSON {item code: brand} of AutoCount's item list now (filled brands only)")
+    ap.add_argument("--till-times", help="JSON {till receipt number: when it was rung}: its day in every day and week figure")
+    ap.add_argument("--delivered", help="JSON list of delivery order units not invoiced yet, by month, location and customer")
     return ap.parse_args(argv)
 
 
@@ -941,6 +1024,10 @@ def main(argv=None):
             raise model.BuildError("arguments", "--as-of is local time without a zone")
         build = SalesMarginBuild(settings, args.out_dir, as_of, data_from)
         build.read_lines(args.lines)
+        if args.till_times:
+            build.read_till_times(args.till_times)
+        if args.delivered:
+            build.read_delivered(args.delivered)
         if args.pending_orders:
             build.read_pending(args.pending_orders)
         if args.changed_since_final:
