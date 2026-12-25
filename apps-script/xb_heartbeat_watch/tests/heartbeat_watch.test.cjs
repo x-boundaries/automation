@@ -256,6 +256,8 @@ test('both emails keep their plain text word for word and get the shared design 
       'Mon 21 Dec 2026, 09:05 SGT', '<strong>Next:</strong> ' + next, 'HEARTBEAT_SENDER', foot[2] + '</div>']) {
       assert.ok(html.includes(part), part);
     }
+    // The property is typed by hand, so its name stays exactly as it is and is no code for the small print.
+    assert.ok(!html.includes('heartbeat sender') && !html.includes('Codes:'));
     assert.deepEqual(Object.keys(mail.options), ['htmlBody']);
   }
 });

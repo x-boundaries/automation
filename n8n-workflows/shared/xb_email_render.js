@@ -367,12 +367,22 @@ const XB_TOKENS = {
     // report
     reportHeader: '18px 22px 16px 22px', reportTitle: '6px', reportPeriod: '4px', reportHeadline: '18px 22px 4px 22px',
     kpiRow: '12px 16px 4px 16px', tile: '12px 14px', tileLine: '4px', tileNote: '5px', pill: '2px 7px',
-    sectionHead: '20px 22px 6px 22px', sectionRule: '5px', sectionBody: '4px 22px 0 22px', headCell: '6px 8px',
-    cell: '8px', itemCell: '6px 8px', itemIndent: '20px', barGap: '5px', bulletItem: '4px',
+    sectionHead: '20px 22px 6px 22px', sectionRule: '5px', sectionBody: '4px 22px 0 22px', headCell: '6px',
+    cell: '8px', itemCell: '6px', itemIndent: '20px', barGap: '5px', bulletItem: '4px',
     notesRow: '18px 22px 0 22px', notesBox: '10px 12px',
     // table-first shape: a report with a `status`, or an alert
     bandHeader: '16px 20px 14px 20px', bandStatus: '8px', bandWhen: '8px', topLine: '16px 20px 4px 20px',
     briefHead: '14px 20px 0 20px', briefHeading: '0 0 6px 0', nextRow: '16px 20px 0 20px',
+  },
+  // How closely a table is set, loosest first: xbFit takes the first that fits the smallest phone (360px, `phone` px
+  // inside the card). `word`: a longer word may break. `side`: px left and right in a cell. `font`: the text size.
+  // `whole`: headings and cells of a number column stay on one line. The last one lets everything break.
+  fit: {
+    phone: 292,
+    steps: [{ word: 24, side: 8, font: 'base', whole: true }, { word: 16, side: 8, font: 'base', whole: true },
+      { word: 16, side: 4, font: 'base', whole: true }, { word: 16, side: 4, font: 'base' },
+      { word: 12, side: 4, font: 'base' }, { word: 12, side: 4, font: 'small' }, { word: 12, side: 4, font: 'tiny' },
+      { word: 8, side: 4, font: 'tiny' }, { any: true, side: 4, font: 'tiny' }],
   },
   // Tone -> colour names: [badge background, badge text and border].
   tone: {
@@ -392,18 +402,15 @@ const XB_FONT = 'font-family:' + XB_F.family + ';';
 const XB_TONE = Object.fromEntries(Object.entries(XB_TOKENS.tone).map(([tone, names]) => [tone, names.map((n) => XB_C[n])]));
 const XB_STATUS = XB_TOKENS.status;
 const XB_CELL_TONE = { none: '', pos: XB_C.green, neg: XB_C.red, muted: XB_C.muted, warn: XB_C.amber };
-// Row style -> [row background, cell style shared by every cell, first-cell extra style].
+// Row style -> [row background, space above and below a cell, cell style shared by every cell, first-cell extra style].
 const XB_ROW = {
-  none: ['', 'padding:' + XB_S.cell + ';border-bottom:' + XB_Z.hairline + ' solid ' + XB_C.rule + ';vertical-align:top;',
-    'font-weight:bold;'],
-  item: ['', 'padding:' + XB_S.itemCell + ';border-bottom:' + XB_Z.hairline + ' solid ' + XB_C.hair + ';vertical-align:top;',
-    'padding-left:' + XB_S.itemIndent + ';'],
-  muted: ['', 'padding:' + XB_S.cell + ';color:' + XB_C.grey + ';vertical-align:top;', 'font-size:' + XB_F.small + ';'],
-  total: [XB_C.tile, 'padding:' + XB_S.cell + ';border-top:' + XB_Z.accent + ' solid ' + XB_C.navy
-    + ';font-weight:bold;vertical-align:top;', ''],
-  band_red: [XB_C.redBg, 'padding:' + XB_S.cell + ';color:' + XB_C.red + ';font-weight:bold;vertical-align:top;', ''],
-  band_amber: [XB_C.amberBg, 'padding:' + XB_S.cell + ';color:' + XB_C.amber + ';font-weight:bold;vertical-align:top;', ''],
-  band_navy: [XB_C.tile, 'padding:' + XB_S.cell + ';color:' + XB_C.navy + ';font-weight:bold;vertical-align:top;', ''],
+  none: ['', XB_S.cell, 'border-bottom:' + XB_Z.hairline + ' solid ' + XB_C.rule + ';', 'font-weight:bold;'],
+  item: ['', XB_S.itemCell, 'border-bottom:' + XB_Z.hairline + ' solid ' + XB_C.hair + ';', 'padding-left:' + XB_S.itemIndent + ';'],
+  muted: ['', XB_S.cell, 'color:' + XB_C.grey + ';', 'font-size:' + XB_F.small + ';'],
+  total: [XB_C.tile, XB_S.cell, 'border-top:' + XB_Z.accent + ' solid ' + XB_C.navy + ';font-weight:bold;', ''],
+  band_red: [XB_C.redBg, XB_S.cell, 'color:' + XB_C.red + ';font-weight:bold;', ''],
+  band_amber: [XB_C.amberBg, XB_S.cell, 'color:' + XB_C.amber + ';font-weight:bold;', ''],
+  band_navy: [XB_C.tile, XB_S.cell, 'color:' + XB_C.navy + ';font-weight:bold;', ''],
 };
 
 function xbEsc(value) {
@@ -417,22 +424,76 @@ function xbPick(table, key, fallback) {
 
 // Text that a line break must not split (a date, a time, an amount, a bill number), or that must be allowed to split
 // because it is longer than a phone column (a link, a file path). Everything else wraps at its spaces.
-const XB_LONG = 24;
 const XB_SPLIT = 'overflow-wrap:anywhere;word-break:break-word';
-const XB_RUN_RE = new RegExp(['(\\S{' + (XB_LONG + 1) + ',})',
+const XB_WHOLE = 'overflow-wrap:normal;word-break:normal';
+const XB_LOOSE = XB_TOKENS.fit.steps[0];
+const XB_FIGURES = [
   '(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) )?\\b\\d{1,2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*(?: \\d{4})?\\b',
   '\\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]* \\d{4}\\b', '\\b\\d{1,2}:\\d{2}(?::\\d{2})? SGT\\b',
   '(?:\\b(?:SGD|USD|JPY|EUR)|S\\$|\\$) ?-?\\d[\\d,]*(?:\\.\\d+)?',
-  '(?<![\\w./:-])(?=[A-Za-z/-]*\\d)[A-Za-z0-9]+(?:[-/][A-Za-z0-9]+)+(?![\\w/-]|\\.\\w)'].join('|'), 'g');
-function xbText(value) {
+  '(?<![\\w./:-])(?=[A-Za-z/-]*\\d)[A-Za-z0-9]+(?:[-/][A-Za-z0-9]+)+(?![\\w/-]|\\.\\w)'];
+// False only while a report over the size limit is drawn again: the figures then have no markup of their own.
+let xbKeepFigures = true;
+// The runs of a text that need markup. Group 1 or 2: a word that may break. No group: a figure that may not. A bill
+// number of up to 16 characters is a figure at every step; a longer code breaks like any long word.
+const XB_RUNS = {};
+function xbRuns(step) {
+  const key = step.word + (xbKeepFigures ? ' figures' : '');
+  if (!XB_RUNS[key]) {
+    XB_RUNS[key] = new RegExp(['(\\S{' + (Math.max(step.word, 16) + 1) + ',})', ...(xbKeepFigures ? XB_FIGURES : []),
+      '([A-Za-z_]{' + (step.word + 1) + ',})'].join('|'), 'g');
+  }
+  return XB_RUNS[key];
+}
+function xbText(value, step = XB_LOOSE) {
+  if (step.any) return xbEsc(value);
   const text = String(value);
   let html = '';
   let from = 0;
-  for (const m of text.matchAll(XB_RUN_RE)) {
-    html += xbEsc(text.slice(from, m.index)) + '<span style="' + (m[1] ? XB_SPLIT : 'white-space:nowrap') + '">' + xbEsc(m[0]) + '</span>';
+  for (const m of text.matchAll(xbRuns(step))) {
+    html += xbEsc(text.slice(from, m.index)) + '<span style="' + (m[1] || m[2] ? XB_SPLIT : 'white-space:nowrap') + '">' + xbEsc(m[0]) + '</span>';
     from = m.index + m[0].length;
   }
   return html + xbEsc(text.slice(from));
+}
+
+// How wide a text is for a font size of 1, in the font of the emails: a class of characters counts as its widest member, or nearly.
+const XB_WIDTHS = [[/[ijl]/, 0.23], [/[ \u00a0.,:;!/\\[\]|tfI]/, 0.28], [/[-()r'"`{}*]/, 0.36], [/[ckszxyvJ]/, 0.5],
+  [/[mMWw%@]/, 0.9], [/[CDGHNOQRU]/, 0.76], [/[A-Z&]/, 0.67]];
+function xbWidth(text) {
+  return [...String(text)].reduce((sum, c) => sum + (XB_WIDTHS.find(([re]) => re.test(c)) || [0, 0.57])[1], 0);
+}
+
+// The widest part of a text that stays on one line at this step.
+function xbWidest(text, step) {
+  const parts = String(text).replace(xbRuns(step), (run, ...groups) => (groups[0] || groups[1] ? ' ' : run.replace(/ /g, '\u00a0')));
+  return Math.max(0, ...parts.split(' ').map(xbWidth));
+}
+
+// The step a table is set at: the loosest one whose columns fit a phone beside each other.
+function xbFit(section) {
+  const { phone, steps } = XB_TOKENS.fit;
+  const px = (size) => parseFloat(XB_F[size]);
+  const bold = 1.08;
+  const width = (step) => section.columns.reduce((sum, c, i) => {
+    const number = i > 0 && c.align === 'right' && step.whole;
+    const oneLine = step.whole && (c.badge || c.align === 'right');
+    let need = (oneLine ? xbWidth(c.label) : xbWidest(c.label, step)) * px(step.font === 'base' ? 'small' : step.font) * bold;
+    for (const row of section.rows) {
+      const strong = i === 0 || ['total', 'band_red', 'band_amber', 'band_navy'].includes(row.style) ? bold : 1;
+      const indent = i === 0 && row.style === 'item' ? parseFloat(XB_S.itemIndent) - step.side : 0;
+      for (const cell of [].concat(row.cells[i])) {
+        // A badge has padding, a border and spaced letters of its own.
+        need = Math.max(need, indent + (c.badge ? xbWidth(cell) * px('tiny') * bold + String(cell).length * px('track') + 14
+          : (number ? xbWidth(cell) : xbWidest(cell, step)) * px(step.font) * strong));
+      }
+      if (i === 0) {
+        need = Math.max(need, indent + xbWidest(row.tag || '', step) * px('tiny'), indent + xbWidest(row.sub || '', step) * px('small'));
+      }
+    }
+    return sum + need + 2 * step.side;
+  }, 0);
+  return steps.find((step) => step.any || width(step) <= phone);
 }
 
 // The outer frame: a light page, one card that grows to XB_Z.card and fills a smaller screen, rows of content.
@@ -441,7 +502,7 @@ function xbFrame(title, rows) {
     + '<meta name="viewport" content="width=device-width,initial-scale=1"><title>' + xbEsc(title) + '</title></head>'
     + '<body style="margin:0;padding:' + XB_S.page + ';background:' + XB_C.page + ';' + XB_FONT + 'color:' + XB_C.body + '">'
     + '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:' + XB_Z.card + ';'
-    + 'margin:0 auto;background:' + XB_C.card + ';border:' + XB_Z.hairline + ' solid ' + XB_C.frame + ';border-collapse:collapse">'
+    + 'margin:0 auto;background:' + XB_C.card + ';border:' + XB_Z.hairline + ' solid ' + XB_C.frame + ';border-collapse:collapse;' + XB_SPLIT + '">'
     + rows.join('') + '</table></body></html>';
 }
 
@@ -458,7 +519,7 @@ function xbBanner(text) {
 function xbFooter(lines) {
   return xbRow('padding:' + XB_S.footer, '<div style="border-top:' + XB_Z.hairline + ' solid ' + XB_C.rule + ';padding-top:'
     + XB_S.footerRule + ';font-size:' + XB_F.tiny + ';line-height:' + XB_F.lineBody + ';color:' + XB_C.faint
-    + ';' + XB_SPLIT + '">' + lines.map(xbEsc).join('<br>') + '</div>');
+    + '">' + lines.map(xbEsc).join('<br>') + '</div>');
 }
 
 // A square status badge: the header band and the badge columns.
@@ -507,16 +568,18 @@ function xbKpiRow(kpis) {
   return xbRow('padding:' + XB_S.kpiRow, '<div style="display:flex;flex-wrap:wrap">' + kpis.map(xbKpiTile).join('') + '</div>');
 }
 
-// Wrap rule: only number columns (right-aligned) and badge columns stay on one line; text columns wrap, so a
-// table fits a phone screen.
+// Wrap rule: number columns (right-aligned) and badge columns stay on one line and text columns wrap. A table that is
+// too wide for a phone that way is set closer (xbFit), on every screen: an email cannot ask how wide the screen is.
 function xbTableSection(section) {
   const columns = section.columns;
-  const oneLine = (c) => !!c && (c.align === 'right' || c.badge === true);
+  const step = xbFit(section);
+  const pad = (space) => 'padding:' + space + ' ' + step.side + 'px;';
+  const oneLine = (c) => !!c && (c.badge === true || (c.align === 'right' && step.whole === true));
   const head = '<tr>' + columns.map((c) => '<td' + (c.align === 'right' ? ' align="right"' : '') + ' style="background:'
-    + XB_C.head + ';color:' + XB_C.soft + ';padding:' + XB_S.headCell + ';font-size:' + XB_F.small + ';font-weight:bold;'
-    + 'border-bottom:' + XB_Z.hairline + ' solid ' + XB_C.strong + (oneLine(c) ? ';white-space:nowrap' : '')
+    + XB_C.head + ';color:' + XB_C.soft + ';' + pad(XB_S.headCell) + 'font-size:' + XB_F[step.font === 'base' ? 'small' : step.font] + ';font-weight:bold;'
+    + 'border-bottom:' + XB_Z.hairline + ' solid ' + XB_C.strong + (oneLine(c) && step.whole ? ';white-space:nowrap' : '')
     + (c.wide ? ';width:' + XB_Z.detailColumn : '') + '">'
-    + xbEsc(c.label) + '</td>').join('') + '</tr>';
+    + (oneLine(c) && step.whole ? xbEsc(c.label) : xbText(c.label, step)) + '</td>').join('') + '</tr>';
   let plain = 0;
   const body = section.rows.map((row) => {
     const styleName = typeof row.style === 'string' ? row.style : 'none';
@@ -534,13 +597,13 @@ function xbTableSection(section) {
       const fixed = i > 0 && oneLine(columns[i]);
       // An alert's detail cell is a list: one line of the email each.
       let inner = badge && cell !== '' ? xbBadge(cell, xbPick(XB_STATUS, cell, 'INFO'))
-        : [].concat(cell).map(fixed ? xbEsc : xbText).join('<br>');
+        : [].concat(cell).map((line) => (fixed ? xbEsc(line) : xbText(line, step))).join('<br>');
       if (i === 0) {
         if (typeof row.tag === 'string' && row.tag !== '') {
-          inner += ' <span style="color:' + XB_C.tag + ';font-size:' + XB_F.tiny + ';font-weight:normal">' + xbText(row.tag) + '</span>';
+          inner += ' <span style="color:' + XB_C.tag + ';font-size:' + XB_F.tiny + ';font-weight:normal">' + xbText(row.tag, step) + '</span>';
         }
         if (typeof row.sub === 'string' && row.sub !== '') {
-          inner += '<br><span style="font-size:' + XB_F.small + ';color:' + XB_C.muted + ';font-weight:normal">' + xbText(row.sub)
+          inner += '<br><span style="font-size:' + XB_F.small + ';color:' + XB_C.muted + ';font-weight:normal">' + xbText(row.sub, step)
             + '</span>';
         }
         if (Number.isInteger(row.bar) && row.bar >= 0 && row.bar <= 100) {
@@ -548,14 +611,14 @@ function xbTableSection(section) {
             + ';width:100%"><div style="background:' + XB_C.navy + ';height:' + XB_Z.shareBar + ';width:' + row.bar + '%"></div></div>';
         }
       }
-      return '<td' + (right ? ' align="right"' : '') + ' style="' + style[1] + (i === 0 ? style[2] : '')
+      return '<td' + (right ? ' align="right"' : '') + ' style="' + pad(style[1]) + style[2] + (i === 0 ? style[3] : '')
         + (fixed ? 'white-space:nowrap;' : '') + (colour ? 'color:' + colour + ';' : '') + '">' + inner
         + '</td>';
     }).join('');
-    return '<tr' + (background ? ' style="background:' + background + '"' : '') + '>' + cells + '</tr>';
+    return '<tr valign="top"' + (background ? ' style="background:' + background + '"' : '') + '>' + cells + '</tr>';
   }).join('');
   return '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;'
-    + 'font-size:' + XB_F.base + ';line-height:' + XB_F.lineTable + '">' + head + body + '</table>';
+    + (step.any ? XB_SPLIT : XB_WHOLE) + ';font-size:' + XB_F[step.font] + ';line-height:' + XB_F.lineTable + '">' + head + body + '</table>';
 }
 
 function xbBulletSection(section) {
@@ -818,8 +881,21 @@ function xbReportText(report, ctx) {
 
 // ctx: { brand, banner, footer: [lines] }. Returns { html, text }. A report with a `status` takes the
 // table-first layout (xbRenderBrief); one without keeps the numbered report layout below.
+// Over the size limit it is drawn once more without the marks that keep a figure on one line: a full email with a few
+// figures broken over two lines is better than no tables at all.
 function xbRenderReport(report, ctx) {
-  if (typeof report.status === 'string') return xbRenderBrief(report, ctx);
+  const draw = typeof report.status === 'string' ? xbRenderBrief : xbRenderNumbered;
+  const out = draw(report, ctx);
+  if (out.html.length <= XB_MAX_HTML) return out;
+  xbKeepFigures = false;
+  try {
+    return draw(report, ctx);
+  } finally {
+    xbKeepFigures = true;
+  }
+}
+
+function xbRenderNumbered(report, ctx) {
   const rows = [];
   if (ctx.banner) rows.push(xbBanner(ctx.banner));
   rows.push(xbRow('background:' + XB_C.navy + ';padding:' + XB_S.reportHeader,

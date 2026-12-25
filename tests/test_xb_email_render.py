@@ -4,7 +4,8 @@ The source file is loaded with the local Node runtime and called with fake data 
 addresses, made-up customers and amounts). No n8n instance, Gmail account or network is used.
 
 Covers: HTML escaping of every caller string (no element or attribute can come from input), the table-first
-design of an alert without a report, the width at computer and phone size (in headless Chrome), the closed
+design of an alert without a report, the width at computer and phone size of one real report of every alert and
+notice (in headless Chrome; tests/email_report_samples.json), the closed
 `report` check, the MIME message (always a text/plain part), and that every
 Code node copy matches the source (the generator's drift check).
 """
@@ -16,6 +17,7 @@ import email.policy
 import html as html_lib
 import importlib.util
 import json
+import random
 import re
 import shutil
 import subprocess
@@ -29,6 +31,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tests"))
 
 from email_alert_samples import SAMPLES, joined  # noqa: E402
+import email_subjects as want  # noqa: E402
 import test_ap_approval_page as chrome  # noqa: E402
 import test_xb_email_subjects as senders  # noqa: E402
 
@@ -205,9 +208,24 @@ KEEP_SPANS = [("span", (("style", "white-space:nowrap"),)),
               ("span", (("style", "overflow-wrap:anywhere;word-break:break-word"),))]
 
 
+# How closely a table is set follows the length of its text too: cell sides, text size, and what stays on one line.
+CLOSER = [(re.compile(old), new) for old, new in (
+    (r"\bpadding:(8px|6px) 4px;", r"padding:\1 8px;"), (r"overflow-wrap:anywhere;word-break:break-word", "overflow-wrap:normal;word-break:normal"),
+    (r"(?<=word-break:normal;)font-size:1[123]px", "font-size:13px"),
+    (r"(?<=padding:6px 8px;)font-size:1[12]px", "font-size:12px"), (r"white-space:nowrap", ""), (r";+", ";"), (r";$", ""))]
+
+
 def layout(page):
-    """The start tags of a page without the spans around figures and long words: those follow the text."""
-    return [tag for tag in page.tags if tag not in KEEP_SPANS]
+    """The start tags of a page without the spans around figures and long words, and with every table set at the
+    loosest step: both follow the text."""
+    def loosest(attrs):
+        out = []
+        for name, value in attrs:
+            for old, new in CLOSER if name == "style" else ():
+                value = old.sub(new, value)
+            out.append((name, value))
+        return tuple(out)
+    return [(tag, loosest(attrs)) for tag, attrs in page.tags if (tag, attrs) not in KEEP_SPANS]
 
 
 def decode_raw(raw):
@@ -326,10 +344,37 @@ class EmailRenderTests(unittest.TestCase):
             self.assertIn("See " + text + " first.", seen)
         self.assertNotIn("Codes:", seen)
 
+    def test_the_small_rules_for_plain_lines(self):
+        def rows(*lines, **opts):
+            (out,) = self.call(self.alert(["Head.", *lines], **opts))
+            page = joined(out["html"])
+            return page, re.findall(r'<tr valign="top"[^>]*><td[^>]*>(.*?)</td><td[^>]*>(.*?)</td></tr>', page)
+        page, seen = rows("Look at some_code=3 and set MY_PROPERTY here.", keep=["MY_PROPERTY"])
+        self.assertEqual(seen, [("Details", "Look at some code=3 and set MY_PROPERTY here.")])
+        self.assertNotIn("Codes:", page, "a value and a word to type exactly are no codes")
+        self.assertIn(";width:74%\">Detail</td>", page)
+        for name in ("n8n stopped", "icebreaker sent a bill"):
+            self.assertEqual(rows(name + ".")[1], [("Details", name + ".")], "a name keeps its small first letter")
+        self.assertEqual(rows("A short line", "  and its rest.")[1], [("Details", "A short line and its rest.")])
+        self.assertEqual(rows("One.", "", "Two.")[1], [("Details", "One."), ("Details", "Two.")])
+        page, seen = rows("One.", headline="Given.")
+        self.assertIn("<strong>Given.</strong>", page)
+        self.assertEqual(seen, [("Details", "Head.<br>One.")])
+        codes = ["CODE_" + letter * 2 for letter in "ABCDEFGHIJ"]
+        self.assertIn("Codes: " + ", ".join(codes[:8]) + " and 2 more in the plain text of this email", rows("Reason: " + ", ".join(codes))[0])
+
+    def test_the_first_column_wraps_even_when_it_is_a_number_column(self):
+        value = brief_report(sections=[{"heading": "", "kind": "table", "columns": [{"label": "No", "align": "right"}, {"label": "Two", "align": "right"}],
+                                        "rows": [{"cells": ["first cell text", "second cell text"]}]}])
+        (out,) = self.call(("xbRenderReport", value, BRIEF_CTX))
+        first, second = (re.search(r'<td align="right" style="([^"]*)">' + text, out["html"]).group(1) for text in ("first", "second"))
+        self.assertNotIn("nowrap", first)
+        self.assertIn("white-space:nowrap", second)
+
     def test_wrapped_lines_join_and_problem_lines_keep_their_help(self):
         def table(name):
             (out,) = self.call(self.alert(SAMPLES[name]["request"]["lines"]))
-            rows = re.findall(r"<tr[^>]*>((?:(?!</tr>).)*vertical-align:top(?:(?!</tr>).)*)</tr>", out["html"])
+            rows = re.findall(r"<tr valign=[^>]*>((?:(?!</tr>).)*)</tr>", out["html"])
             return ["".join(parse(re.sub(r"<br>", "\n", cell)).text) for row in rows
                     for cell in re.findall(r"<td[^>]*>(.*?)</td>", row)]
         self.assertEqual(table("town_council"), [
@@ -663,6 +708,46 @@ class EmailRenderTests(unittest.TestCase):
         # The small print and its ref stay one plain string: the inbox check reads the last line.
         self.assertIn(BRIEF_CTX["footer"][0] + "</div>", out["html"])
 
+    def test_a_table_is_set_closer_only_as_far_as_a_phone_needs(self):
+        def table(*cells, right=()):
+            value = brief_report()
+            value["sections"] = [{"heading": "", "kind": "table", "rows": [{"cells": list(cells)}], "columns": [
+                {"label": "Col", "align": "right" if i in right else "left"} for i in range(len(cells))]}]
+            return value
+        code, reply = "sign_up_without_member", "c-00000000000000000001"
+        roomy, codes, close, small, never = (out["html"] for out in self.call(*(("xbRenderReport", v, BRIEF_CTX) for v in (
+            table("Export", code), table(code, reply, code, "11 Dec 2026"), table("Shopee, 11 Dec 2026", *["S$1,234.56"] * 2, right=(1, 2)),
+            table("Nov 2026, Lazada", *["S$10,000.00"] * 3, right=(1, 2, 3)), table(*["S$1,000,000,000.00"] * 4, right=(1, 2, 3))))))
+        split = '<span style="overflow-wrap:anywhere;word-break:break-word">%s</span>'
+        # A code of 22 characters stays whole where there is room and may break where there is none. A date never does.
+        self.assertIn(">" + code + "</td>", roomy)
+        for word in (code, reply):
+            self.assertIn(split % word, codes)
+        self.assertIn('<span style="white-space:nowrap">11 Dec 2026</span>', codes)
+        self.assertNotIn("padding:8px 4px", roomy)
+        self.assertNotIn("padding:8px 4px", close)
+        self.assertIn("padding:8px 4px", small)
+        self.assertIn('<span style="white-space:nowrap">S$10,000.00</span>', small)
+        # Amounts that no phone has room for: they break before the email gets wider than the screen.
+        self.assertIn("S$1,000,000,000.00", joined(never))
+
+    def test_a_report_over_the_size_limit_is_drawn_again_without_the_marks_around_figures(self):
+        # The restock email at its limits, with sizes that look like bill numbers: 80,000 characters is the cap.
+        size = "28/30 0 of 3; 30/30 1 of 4; 30/32 2 of 5; " * 5
+        table = lambda heading, numbers, rows: {"heading": heading, "kind": "table", "intro": "i" * 200, "columns": [
+            {"label": label, "align": "right" if i else "left"} for i, label in enumerate(["Item", "Stock", "Level", "More"][:numbers + 1])],
+            "rows": [{"cells": ["Example Trek Pants Regular, Dark Navy"] + ["12,345,678"] * numbers, "tag": "New", "sub": size[:200]}] * rows}
+        value = brief_report(sections=[table("Order, nothing on order yet", 2, 20), table("Order, already on order", 3, 20),
+                                       table("Move stock", 3, 20), table("By place", 3, 7)])
+        one, big, after = self.call(("xbReportProblem", value), ("xbRenderReport", value, BRIEF_CTX), ("xbRenderReport", brief_report(), BRIEF_CTX))
+        self.assertIn(one["out"] if isinstance(one, dict) else one, ("", None))
+        self.assertLessEqual(len(big["html"]), 80000)
+        self.assertEqual(big["html"].count("Example Trek Pants Regular, Dark Navy"), 67)
+        self.assertNotIn('<span style="white-space:nowrap">28/30</span>', big["html"])
+        self.assertIn(size[:200], big["text"])
+        # The next report has its marks again.
+        self.assertIn('<span style="white-space:nowrap">', after["html"])
+
     def test_table_first_text_part_comes_from_the_same_model(self):
         (out,) = self.call(("xbRenderReport", brief_report(), BRIEF_CTX),)
         self.assertEqual(out["text"].split("\n"), [
@@ -833,7 +918,7 @@ class EmailRenderTests(unittest.TestCase):
         self.assertEqual(re.findall(style_number, outside), [])
         self.assertIn("const XB_FONT = 'font-family:' + XB_F.family + ';';", outside)
         tokens = self.tokens()
-        self.assertEqual(set(tokens), {"colour", "font", "size", "space", "tone", "severity", "status"})
+        self.assertEqual(set(tokens), {"colour", "font", "size", "space", "fit", "tone", "severity", "status"})
         for name, value in tokens["colour"].items():
             self.assertRegex(value, r"^#[0-9a-f]{6}$", name)
         for names in tokens["tone"].values():
@@ -929,6 +1014,44 @@ FIGURE = (r"(?:SGD |S\$ ?)[\d,]+(?:\.\d+)?|\b\d{1,2} (?:Jan|Feb|Mar|Apr|May|Jun|
           r"\b\d{4}-\d\d-\d\d\b(?!\.json)|\bINV-[\d-]+\d")
 
 
+# One real report of every alert title, notice and daily health result, as its own workflow or script built it from the
+# made-up data of its tests: {system or notice kind: {title: report}}.
+REPORTS = json.loads((ROOT / "tests" / "email_report_samples.json").read_text(encoding="utf-8"))
+# The notice kinds that send a report. These others only send lines.
+LINES_ONLY = {"INTAKE_TRIAL", "CONSIGN_MATCH", "CONSIGN_REVIEW"}
+# The sender builds the report of these two again from their facts, so the test does too.
+FROM_FACTS = {"AP_APPROVE", "AP_POSTED"}
+NOTICE_SHORT = {kind: short for kind, short, _ in want.NOTICES if kind not in LINES_ONLY | FROM_FACTS}
+# The workflows that build a report themselves, and the systems they send it for.
+REPORT_BUILDERS = {
+    "ac2_arap_alert": ["AC2-ARAP"], "ac2_sales_alert": ["AC2-SALES"], "ac2_stock_alert": ["AC2-STOCK"],
+    "courier_statement_alert": ["COURIER"], "energygrid_local_failure_monitor": ["ENERGYGRID"],
+    "marketplace_net_sales_alert": ["NET-SALES"], "member_pos_exceptions_alert": ["MEMBER-POS"],
+    "member_sync_error_alert": ["MEMBER-SYNC"], "xb_daily_health": ["HEALTH"], "xb_kit_retagger": ["KIT-RETAG"],
+    "xt_till_status_alert": ["XT-TILL"], "xt_trip_discount_codes": ["XT-CODES"]}
+REPORT_SYSTEMS = {system for systems in REPORT_BUILDERS.values() for system in systems}
+
+
+def worst_tables():
+    """Tables at the edge of the report check, in shapes no email has yet: whatever a report holds, it must fit a phone."""
+    words = ["sign_up_without_member", "c-00000000000000000001", "W" * 120, "S$1,000,000.00", "11 Dec 2026", "INV-2026-0123",
+             "daily_summary_2026-12-23.json", "Example Outdoor Club Pte Ltd", "*" * 20, "-S$10,000.00", "MMMMMMMMMMMM", "12,345,678"]
+    rnd = random.Random(325)
+    out = {}
+    for number in range(40):
+        count = rnd.choice((2, 3, 4, 4, 4))
+        kinds = ["left"] + [rnd.choice(("left", "right", "badge")) for _ in range(count - 1)]
+        if kinds.count("badge") > 1:
+            kinds = ["right" if kind == "badge" else kind for kind in kinds]
+        rows = [{"cells": ["FAIL" if kind == "badge" else rnd.choice(words) for kind in kinds], "tag": rnd.choice(words)[:40],
+                 "sub": rnd.choice(words) + " and " + rnd.choice(words)[:60], "style": rnd.choice(("none", "item", "total", "band_red"))}
+                for _ in range(3)]
+        columns = [{"label": rnd.choice(("Confirmed", "Case and code", "W" * 20, "S$")), "align": "right" if kind == "right" else "left",
+                    **({"badge": True} if kind == "badge" else {})} for kind in kinds]
+        out["%02d" % number] = brief_report(sections=[{"heading": "", "kind": "table", "columns": columns, "rows": rows}])
+    return out
+
+
 def html_of(raw):
     return next(p for p in decode_raw(raw).iter_parts() if p.get_content_type() == "text/html").get_content()
 
@@ -955,11 +1078,38 @@ class EmailWidthTests(unittest.TestCase):
         weekly = senders.notice("AR_OVERDUE_WEEKLY", "2026-12-21", live=False)
         weekly["request"]["report"] = big
         cases = {**SAMPLES, "daily_health": alert, "weekly_report": weekly}
+        for system, reports in REPORTS.items():
+            for title, value in reports.items():
+                if system in NOTICE_SHORT:
+                    case = {"fn": "accounts", "settings": {**senders.SETTINGS, "test_mode": False, "live_kinds": system},
+                            "request": {"kind": system, "ref": "test:1", "short": NOTICE_SHORT[system], "lines": ["One line."],
+                                        "report": value}}
+                else:
+                    severity = {"FAIL": "ERROR", "OK": "INFO"}.get(value.get("status"), "WARN")
+                    status = value.get("status", "WARN")
+                    severity = {"FAIL": "ERROR", "OK": "INFO"}.get(status, "WARN")
+                    health = system == "HEALTH"
+                    case = {"fn": "ops", "request": {
+                        "system": system, "severity": severity, "key": "daily_health" if health else "sample",
+                        "short": status + " 2 jobs 2026-12-23" if health else "sample", "lines": ["x"], "report": value}}
+                cases[system + ": " + title] = case
+        for kind in FROM_FACTS:
+            for short in (short for known, short, _ in want.NOTICES if known == kind):
+                case = senders.notice(kind, short, live=True)
+                for entry in case["facts"]["entries"]:
+                    entry.update(supplier="Example Outdoor Equipment Trading")
+                cases[kind + ": " + short] = case
+        # The small print holds the key, one word of up to 120 characters.
+        cases["long key"] = {"fn": "ops", "request": {"system": "AC2-STOCK", "severity": "WARN", "key": "k" * 120, "short": "sample", "lines": ["x"]}}
+        for name, value in worst_tables().items():
+            cases["worst " + name] = {**weekly, "request": {**weekly["request"], "report": value}}
         outs = senders.run(list(cases.values()))
         cls.pages = {}
         for name, out in zip(cases, outs):
             if not out["ok"] or "raw" not in out["out"]:
                 raise AssertionError(name + ": " + json.dumps(out)[:400])
+            if out["out"].get("render_code"):
+                raise AssertionError(name + ": sent without its tables")
             cls.pages[name] = html_of(out["out"]["raw"])
         frames = [{"name": n, "width": w, "html": h, "figure": FIGURE} for n, h in cls.pages.items() for w in (*PHONES, COMPUTER)]
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
@@ -971,6 +1121,29 @@ class EmailWidthTests(unittest.TestCase):
         text = re.search(r'<pre id="out">(.*?)</pre>', done.stdout, re.DOTALL)
         cls.seen = json.loads(html_lib.unescape(text.group(1))) if text and text.group(1) != "pending" else done.stderr[-2000:]
 
+    def test_one_real_report_of_every_alert_and_notice_is_in_this_test(self):
+        # A new alert title, notice kind or place that builds a table must get a real report here (made-up data), so
+        # its email is opened at phone size as well. None may be missing, and none may be left from an older one.
+        help_text = "add or remove a real report in tests/email_report_samples.json"
+        titles = {(system, title) for system, known in want.ALERT_TITLES.items() for title in known}
+        notices = set(NOTICE_SHORT)
+        have = {(system, title) for system, reports in REPORTS.items() for title in reports}
+        self.assertEqual({pair for pair in have if pair[0] in want.ALERT_TITLES}, titles, help_text)
+        self.assertEqual({system for system, _ in have} - set(want.ALERT_TITLES), notices | {"HEALTH"}, help_text)
+        (names,) = senders.run([{"fn": "names"}])
+        self.assertEqual(notices | LINES_ONLY | FROM_FACTS, set(names["out"]["kinds"]),
+                         "a new notice kind: put it in email_subjects.NOTICES with a real report, or in LINES_ONLY")
+        self.assertEqual(set(want.ALERT_TITLES) | {"HEALTH"}, REPORT_SYSTEMS)
+        # Every Code node that builds a report, by the word only a report builder uses.
+        builders = set()
+        for path in (ROOT / "n8n-workflows").glob("*.workflow.json"):
+            for node in json.loads(path.read_text(encoding="utf-8"))["nodes"]:
+                code = re.sub(r"// ==== BEGIN .*?// ==== END [^\n]*", "", node["parameters"].get("jsCode", ""), flags=re.DOTALL)
+                if re.search(r"\bxbBrief\(|kind: ?'table'", code):
+                    builders.add(path.name[:-len(".workflow.json")])
+        self.assertEqual(builders, set(REPORT_BUILDERS), "a workflow that builds a report is new or gone: " + help_text)
+        self.assertEqual({s for systems in REPORT_BUILDERS.values() for s in systems}, REPORT_SYSTEMS)
+
     def test_every_email_is_about_960_wide_on_a_computer_and_fills_a_phone_without_side_scrolling(self):
         self.assertEqual(len(self.seen), len(self.pages) * 4, self.seen)
         for got in self.seen:
@@ -980,7 +1153,9 @@ class EmailWidthTests(unittest.TestCase):
                 self.assertEqual(got["card"], 960 if got["width"] == COMPUTER else got["width"] - 16)
 
     def test_no_date_amount_or_invoice_number_breaks_over_two_lines(self):
-        self.assertEqual({(g["name"], g["width"]): g["broken"] for g in self.seen if g["broken"]}, {})
+        # In a made-up worst table a figure may break, when no phone has room for it.
+        self.assertEqual({(g["name"], g["width"]): g["broken"] for g in self.seen
+                          if g["broken"] and not g["name"].startswith("worst ")}, {})
 
     def test_every_alert_without_a_report_has_the_daily_health_design(self):
         for name in SAMPLES:

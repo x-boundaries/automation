@@ -575,6 +575,8 @@ class AccountsNoticeEmailCodeTests(unittest.TestCase):
         self.assertTrue(text_of(text).endswith(
             "\n--\nAR_OVERDUE_WEEKLY | week:2026-12-07 | Test mode: sent to the operations inbox only."), text_of(text))
         self.assertNotIn("Automatic notice", page)
+        for part in (">INFO</span>", ">Overdue customers</span>", ">Accounts Test: Overdue Customers, Week of "):
+            self.assertIn(part, page)
 
     def test_a_report_notice_in_real_mode_goes_only_to_the_fixed_roles(self):
         body = {**request(), "report": small_report(notes=["Ask spy@example.com <x@example.com> first."])}
@@ -947,6 +949,8 @@ class AccountsNoticeEmailCodeTests(unittest.TestCase):
         self.assertEqual(code, "")
         self.assertEqual(message["To"], TEST_INBOX)
         self.assertIsNone(message["Cc"])
+        page = next(part for part in message.iter_parts() if part.get_content_type() == "text/html")
+        self.assertIn("<strong>A copy of what the intake did with one email.</strong>", text_of(page))
 
     def test_intake_trial_may_not_be_listed_in_live_kinds(self):
         for live in ("INTAKE_TRIAL", "AP_DUE,INTAKE_TRIAL"):
