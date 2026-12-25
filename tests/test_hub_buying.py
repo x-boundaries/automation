@@ -108,6 +108,17 @@ class BuyingViews(unittest.TestCase):
         self.assertEqual(min(p["a"] for p in held["speed"]), "2026-08-20")
         self.assertEqual(min(p["a"] for p in held["sizes"] if "a" in p), "2026-08-10", "Sizes and colours needs no stock")
 
+    def test_a_size_bar_is_as_tall_as_its_share_of_the_biggest(self):
+        """#292 row 130: a bar carries its share, not a height in pixels, so the shorter chart on a phone cannot cut it."""
+        h = self.run_(dict(fn="sizes", s={}))[0]
+        bars = re.findall(r'<em>([-\d,]+)</em><i style="([^"]*)">', h)
+        self.assertGreater(len(bars), 1)
+        units = [max(0, int(u.replace(",", ""))) for u, _ in bars]
+        self.assertGreater(len(set(units)), 1)
+        self.assertEqual([s for _, s in bars], ["--h:%.4f" % (u / max(units)) for u in units])
+        css = (ROOT / "dashboards" / "hub" / "hub_look.css").read_text(encoding="utf-8")
+        self.assertRegex(css, r"\.sz-c \.plot i \{[^}]*flex: none; height: calc\(\(100% - [\d.]+rem\) \* var\(--h\)\)")
+
     def test_wrong_dates_are_refused(self):
         bad = [("2026-10-31", "2026-10-01"), ("2026-02-31", ""), ("", "2026-13-01"), ("last week", ""), ("2026-10-1", "2026-10-31"), ("2026-10-01T00:00:00", "")]
         got = self.run_(*[dict(fn="dates", **{"from": a, "to": b}) for a, b in bad])

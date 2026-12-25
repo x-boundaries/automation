@@ -439,7 +439,7 @@
     months.forEach(function (m, i) { if (i && m.month <= months[i - 1].month) throw fail("feed_inconsistent", "feed months are not in order at " + m.month); });
     // What a reader of a margin must know about the cost behind it (private wording from the builder's settings).
     if (raw.cost_note !== undefined && typeof raw.cost_note !== "string") throw fail("shape", "feed cost note");
-    return { costNote: str(raw.cost_note), asOf: str(raw.as_of_local), dataFrom: raw.data_from ? dayNum(raw.data_from) : null, platforms: platforms, months: months };
+    return { costNote: str(raw.cost_note), asOf: str(raw.as_of_local), dataFrom: raw.data_from ? dayNum(raw.data_from) : null, dataTo: raw.data_to ? dayNum(raw.data_to) : null, platforms: platforms, months: months };
   }
   /* dataChecks(feedMonth, platform): the one rule for the Hub's marketplace data checks (#292), so the Sales &
    * margin summary's "To check" and the Data issues view agree. feedMonth is one month of parseMarginFeed;
@@ -615,6 +615,25 @@
     };
   }
 
+  /* storeCompare(model, views, month) -> the Stores page's month against the same days of the month before (#292 row 128),
+   * or null when the file has no earlier days. The figures are channelGroupTable's, so Stores, Home and Summary agree.
+   * views = [{ name: a channel of the item days file, label }]; a view that is not one channel by itself has nulls.
+   * -> { label, before, sameDays, rows: [{ name, label, sales, then, change, units, thenUnits }] }. */
+  function storeCompare(model, views, ym) {
+    var p = monthPeriod(model, ym), cp = comparePeriod(model, p);
+    if (!cp) return null;
+    var table = channelGroupTable(model, ym), byName = {};
+    model.groups.forEach(function (g, i) { if (g.channels.length === 1 && g.channels[0] !== REST_CHANNEL) byName[g.channels[0]] = table.rows[i]; });
+    return {
+      label: p.partial ? dayLabel(p.from) + " to " + dayLabel(p.to) : monthLabel(p.month),
+      before: cp.sameDays ? dayLabel(cp.from) + " to " + dayLabel(cp.to) : monthLabel(cp.month), sameDays: cp.sameDays,
+      rows: views.map(function (v) {
+        var r = byName[v.name];
+        return { name: v.name, label: v.label, sales: r ? r.now : null, then: r ? r.then : null, change: r ? r.change : null, units: r ? r.totals.units : null, thenUnits: r ? r.thenUnits : null };
+      })
+    };
+  }
+
   /* channelGroupTable(model, month) -> one row per channel group for the month, plus the all-channels row,
    * which is the sum of the rows above it. */
   function channelGroupTable(model, ym) {
@@ -624,10 +643,11 @@
     var rows = model.groups.map(function (g) {
       var t = totals(model, p.from, p.to, [g.key]);
       ["sales", "cost", "fees", "units", "lineSales", "lineFees", "unallocatedDiscounts", "unallocatedFees"].forEach(function (k) { all[k] += t[k]; });
-      var row = { key: g.key, label: g.label, totals: t, change: null, now: null, then: null };
+      var row = { key: g.key, label: g.label, totals: t, change: null, now: null, then: null, thenUnits: null };
       if (cp) {
         row.now = linesOnly ? totals(model, p.from, p.to, [g.key], { itemLinesOnly: true }).sales : t.sales;
-        row.then = totals(model, cp.from, cp.to, [g.key], { itemLinesOnly: linesOnly }).sales;
+        var before = totals(model, cp.from, cp.to, [g.key], { itemLinesOnly: linesOnly });
+        row.then = before.sales; row.thenUnits = before.units;
         nowAll += row.now; thenAll += row.then;
         row.change = change(row.now, row.then);
       }
@@ -784,7 +804,8 @@
     var label = suppliedLabel(t, "target");
     var pl = planOf(Object.assign({ year: t.year }, t.platforms[platform]), "target " + platform);
     var ymAsOf = checkMonth(sel.asOfMonth), last = feed.months.length ? feed.months[feed.months.length - 1].month : null;
-    var asOf = ymAsOf === last && feed.asOf ? dayNum(feed.asOf) : monthEnd(ymAsOf);
+    // The last finished day the figures count (hub_finished.js writes it), else the day the feed was read.
+    var asOf = ymAsOf === last && (feed.dataTo !== null || feed.asOf) ? (feed.dataTo !== null ? feed.dataTo : dayNum(feed.asOf)) : monthEnd(ymAsOf);
     if (monthOf(asOf) !== ymAsOf) asOf = monthEnd(ymAsOf);
     var actual = {};
     feed.months.forEach(function (m) { actual[m.month] = m.platforms[platform].sales; });
@@ -1213,9 +1234,23 @@
   function periodWords(label) { return / to /.test(label) ? "from " + label : "in " + label; }
   function sentence(s) { s = str(s).trim(); return s && !/[.!?]$/.test(s) ? s + "." : s; }
 
+  // The channel groups that rose most and fell most against the compared days, in S$. null when none moved.
+  function movers(table, names) {
+    var rows = table.rows.filter(function (r) { return r.now !== null && r.then !== null && r.now !== r.then; })
+      .map(function (r) { return { name: names[r.key] || r.label, by: r.now - r.then }; }).sort(function (a, b) { return b.by - a.by; });
+    if (!rows.length) return null;
+    var up = rows[0].by > 0 ? rows[0] : null, down = rows[rows.length - 1].by < 0 ? rows[rows.length - 1] : null;
+    return {
+      words: up && down ? up.name + " rose most and " + down.name + " fell most" : up ? up.name + " rose most and no channel fell" : down.name + " fell most and no channel rose",
+      amounts: [up && up.name + " is up " + moneyText(up.by), down && down.name + (up ? "" : " is") + " down " + moneyText(-down.by)].filter(Boolean).join(", ") + "."
+    };
+  }
+
   /* homeSummary(model, feed, sel, opts) -> { headline, line, tone } for Home, from homeTiles(model, feed, sel).
    * sel: as homeTiles ({ month, channels }; the page decides the default scope). opts: { targetPace } (optional:
    * the same targetPace result the page gives homeAlerts; its ahead or behind state adds one sentence).
+   * opts.names (optional, Home only: { group key: words }): with every channel picked, the headline goes on to name the
+   * channel that rose most and the one that fell most in S$, and the line says by how much (#292 row 129).
    * tone: "ahead", "behind" or "level" against the compared period; "none" with nothing to compare;
    * "no_sales" when nothing has sold (net sales, cost and units all zero) in the period. */
   function homeSummary(model, feed, sel, opts) {
@@ -1250,6 +1285,8 @@
     var headline = level
       ? cur + (running ? " is level with " : " was level with ") + prev + soFar + "."
       : cur + (running ? " is " : " was ") + formatPct(Math.abs(r), 1) + (r > 0 ? " ahead of " : " behind ") + prev + soFar + ".";
+    var moved = opts.names && view.channels.all ? movers(channelGroupTable(model, view.month), opts.names) : null;
+    if (moved) { headline = headline.replace(/\.$/, ": ") + moved.words + "."; tail.push(moved.amounts); }
     var line = moneyText(ns.prior.nowCents) + " net sales " + periodWords(view.label) + ", against " + moneyText(ns.prior.thenCents) + " " + periodWords(ns.prior.label) + ".";
     // A running month compares item lines on both sides (vouchers on no item are dated by month, not by day).
     if (ns.prior.nowCents !== ns.cents) line += " Both leave out vouchers not tied to an item; with them, net sales are " + moneyText(ns.cents) + ".";
@@ -1629,7 +1666,7 @@
     dayNum: dayNum, dayIso: dayIso, monthLabel: monthLabel, comparePeriod: comparePeriod,
     filterOptions: filterOptions, selection: selection, selectionLabel: selectionLabel,
     parseItemDays: parseItemDays, parseMarginFeed: parseMarginFeed, reconcile: reconcile,
-    groupOptions: groupOptions, groupLabel: groupLabel, monthPeriod: monthPeriod, totals: totals, seasonOf: seasonOf, seasonList: seasonList, dataChecks: dataChecks, costMovedText: costMovedText,
+    groupOptions: groupOptions, groupLabel: groupLabel, monthPeriod: monthPeriod, totals: totals, storeCompare: storeCompare, seasonOf: seasonOf, seasonList: seasonList, dataChecks: dataChecks, costMovedText: costMovedText,
     homeTiles: homeTiles, channelGroupTable: channelGroupTable,
     budgetPace: budgetPace, targetPace: targetPace, monthlyReport: monthlyReport,
     topSellerStock: topSellerStock, rowName: rowName, homeAlerts: homeAlerts, homeSummary: homeSummary, homeAttention: homeAttention, orderPlan: orderPlan,

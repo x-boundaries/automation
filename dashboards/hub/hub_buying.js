@@ -208,7 +208,7 @@
       var mS = Math.max.apply(null, sR.map(function (r) { return r.units; }).concat([1])), mC = Math.max.apply(null, cR.map(function (r) { return r.units; }).concat([1]));
       var run = sR.map(function (r) {
         var w = attrWord("size", r.key);
-        return '<button type="button" class="sz-c" data-size="' + esc(r.key) + '" aria-pressed="' + same(s0.size, r.key) + '"' + (attrReal(r.key) ? "" : " disabled") + ' aria-label="Size ' + esc(w) + ", " + nf(r.units) + " units, " + pc1(r.units, S.total) + '"><span class="plot"><em>' + nf(r.units) + '</em><i style="height:' + (Math.max(0, r.units) / mS * 118).toFixed(0) + 'px"></i></span><b>' + esc(w) + "</b><small>" + pc1(r.units, S.total) + "</small></button>";
+        return '<button type="button" class="sz-c" data-size="' + esc(r.key) + '" aria-pressed="' + same(s0.size, r.key) + '"' + (attrReal(r.key) ? "" : " disabled") + ' aria-label="Size ' + esc(w) + ", " + nf(r.units) + " units, " + pc1(r.units, S.total) + '"><span class="plot"><em>' + nf(r.units) + '</em><i style="--h:' + (Math.max(0, r.units) / mS).toFixed(4) + '"></i></span><b>' + esc(w) + "</b><small>" + pc1(r.units, S.total) + "</small></button>";
       }).join("");
       var cols = cR.map(function (r) {
         var w = attrWord("colour", r.key);
