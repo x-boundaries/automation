@@ -192,7 +192,7 @@ class ShapeTests(unittest.TestCase):
         self.assertEqual(notes[0]["type"], notes[1]["type"])
         for note in notes:
             self.assertIn("label_problem: true", note["parameters"]["jsCode"])
-        # Each report names its own system and runbook. Town Council's also names stopped emails (#244 row 12).
+        # Each report names its own system and runbook, and its own stopped emails (#244 row 12, #197 row 109).
         tc_report = nodes(tc)[REPORT]["parameters"]["jsCode"]
         consign_report = nodes(consign)[REPORT]["parameters"]["jsCode"]
         self.assertIn("one TC-NOTICE alert", tc_report)
@@ -332,8 +332,8 @@ class LabelStepTests(unittest.TestCase):
 class ReportTests(unittest.TestCase):
     def test_nothing_to_report_ends_the_run_quietly(self) -> None:
         for path in WORKFLOWS.values():
-            handled = [{"gmail_message_id": GMAIL_ID, "label_problem": False, "trial_problem": False}, {}]
-            self.assertEqual([], run(path, REPORT, handled, {"Oldest Email First": [{"id": GMAIL_ID}]})["output"])
+            handled = [{"gmail_message_id": GMAIL_ID, "label_problem": False, "trial_problem": False, "approval_problem": False}, {}]
+            self.assertEqual([], run(path, REPORT, handled, {"Oldest Email First": [{"id": GMAIL_ID}], "Supplier Settings": [{"id": GMAIL_ID}]})["output"])
 
     def test_one_alert_names_the_emails_by_last_3_only(self) -> None:
         ids = ["%016x" % (0x18f0a1b2c3d4e000 + n) for n in range(12)]
@@ -341,7 +341,7 @@ class ReportTests(unittest.TestCase):
             with self.subTest(system):
                 handled = [{"gmail_message_id": i, "label_problem": True} for i in ids]
                 handled += [{"gmail_message_id": ids[0], "trial_problem": True}, {"route": "IGNORE"}]
-                refs = {"Intake Settings": [{"id": GMAIL_ID}], "Oldest Email First": []}
+                refs = {"Intake Settings": [{"id": GMAIL_ID}], "Oldest Email First": [], "Supplier Settings": []}
                 (item,) = out(path, REPORT, handled, refs)
                 alert = item["alert"]
                 self.assertEqual(("ERROR", "run_failed:gmail_label_failed", "run_failed:gmail_label_failed"),
