@@ -61,15 +61,15 @@ SiteGiant is the source of the monthly figures, and no month needs Shopee's file
 
 - **Order by order:** each order counts in the month it was placed. Never compare a month's total of Shopee's files with a month here: Shopee's files go by the day the money moved.
 - **It adds up:** for every order, the income file (`Income` and `Adjustment`) must equal the balance report to the cent. The report's own running balance and totals must add up too, so a missing line is found.
-- **Money taken back that SiteGiant does not show:** Shopee's file is right (owner decision INT-AUT520-024). It counts as money given back in the month the order was placed, and it does not hold the order. The note of the order says `taken back by Shopee, not shown in SiteGiant`. Nobody has to ask Shopee.
+- **Money taken back that SiteGiant does not show:** Shopee's file is right (owner decision INT-AUT520-024). It counts as money given back in the month the order was placed. It does not hold the order, unless its amount is only an estimate (see below). The note of the order says `taken back by Shopee, not shown in SiteGiant`. Nobody has to ask Shopee.
   - **How much net sales come off:** Shopee takes back what it had paid out, which is the sale less its fees. So the same part of the sale comes off: half of the payout is half of the sale.
   - A refund can hold a few dollars more, for the parcel. They are left out when the rest is the price of some of the goods on the invoice in one way only. Otherwise they stay in, so the part can be a few dollars too large.
 - **The same return on SiteGiant's list counts once.** SiteGiant's figure stays, and the deduction only confirms it. When Shopee took back more than that return, the rest counts too.
 - **Money that Shopee gave back again** leaves the sale as it was.
-- **A deduction means the same whichever file it comes from.** The income file alone gives an order the same net sale and the same mark as both files. The balance report alone does so too, except where the [Shopee coins](#shopee-coins) are needed: only the income file has them, so those orders stay Provisional. The control total needs both.
+- **A deduction means the same whichever file it comes from.** The income file alone gives an order the same net sale as both files. The balance report alone does so too, except where the [Shopee coins](#shopee-coins) are needed: only the income file has them, so those orders stay Provisional. The mark is the same too, with one exception: a closed return without a deduction needs both files to settle, because only the control total shows that no deduction is missing.
 - **What the files do not say clearly is named and never guessed.** The order stays Provisional with `Shopee's own files do not show clearly what it took back after the payout`. That is only so for a kind of line nobody has seen yet, for two files that contradict each other (also with the same total: one deduction with two dates, or in two lines), and when Shopee took back less than the return on SiteGiant's list or the coins for that return are not known.
 - **A deduction that was read always counts,** but its amount does not always tell how much of the sale it was. Then the order stays Provisional with `part of an order returned after the payout, valued by estimate`.
-- **A closed return settles** by its deduction. With several returns, only as many settle as there are deductions. The others wait until the check has passed the return time of the order: then the sale stands.
+- **A closed return settles** by its deduction. With several returns, only as many settle as there are deductions. The others wait until the check, with both files, has passed the return time of the order: then the sale stands.
 - **Late charges get a name:** a late affiliate commission, for example, is no unknown adjustment any more.
 - **The coins** come from the income file. See [Shopee coins](#shopee-coins).
 
@@ -330,7 +330,7 @@ A set is refused, with the name of the report, when:
 - the return list lacks a return that the last good run had, also when it has as many as before. Without a closed return the next run would Confirm that order at its full sale. Its status and items may change;
 - Lazada's report has fewer rows than last time. When a person looked and it is right, give `--fewer-rows-ok`;
 - a file was not exported on the day of `pulled_on`, or that day is more than `max_files_age_days` ago;
-- a file was not exported after the newest file of the last good run. SiteGiant writes the time into each file, so two sets of one day are told apart. After a run by hand it is the time of its return list. So export one whole set, and only then the next one;
+- a file was not exported after the newest file of the last good run. SiteGiant writes the time into each file, so two sets of one day are told apart. After a run by hand it is the time of its return list. So export one whole set, and only then the next one, with the return list last;
 - an earlier run read one of the files.
 
 #### What it keeps
@@ -346,6 +346,18 @@ A set is refused, with the name of the report, when:
 
 The raw folder has a copy of the files each run read, in a folder with the same name.
 
+#### What it says about Shopee's own files
+
+One of these words is on the screen after a run or a trial (`Shopee's own files: <word>`), and after a run in `last_run_status.json` as `shopee_note`. None of them stops a run.
+
+| Word | What it means | What to do |
+| --- | --- | --- |
+| `used` | New files were there, and the check with them is done. `shopee_checked_to` is the day it goes up to | Nothing |
+| `no_new_file` | The folder has no file that no run has used yet, or the new ones do not have [the names as downloaded](#shopees-own-files-an-extra-check) | Nothing. When finance did save new ones, look at their names |
+| `no_folder` | The setting `shopee_folder` is `null`, or that folder cannot be opened | Nothing when no folder is set. Else look at the path and the drive |
+| `file_not_readable` | At least one new file was left out: open elsewhere, still synchronising, damaged, or with a sheet or column nobody has seen. The others were read | Usually nothing: the next run tries it again. When it stays, open the files, and ask finance to download the bad one again |
+| `check_not_done` | The new files were read, but the check could not be finished. What Shopee took back in them counts all the same, or holds its order | Read the reason: it is under each Shopee month in `screen.txt` in the folder of the run, and [this table](#shopees-own-files-an-extra-check) says what to do about it. The next run reads these files again, beside newer ones |
+
 #### When it does not finish
 
 The screen has one plain sentence and a code. Exit code 0 is done, 1 not done, 2 the settings, 3 a fault in the program. With exit code 1 the Hub's file is as it was, with two exceptions: the screen says `The result of the run before reached the Hub`, or the code is `hub_restore_failed`.
@@ -355,6 +367,7 @@ The screen has one plain sentence and a code. Exit code 0 is done, 1 not done, 2
 | `no_files`, `receipt_invalid`, `set_incomplete`, `file_...`, `wrong_report`, `wrong_month`, `empty_report`, `rows_differ`, `fewer_rows`, `old_export`, `already_used` | Export again and put a new set there |
 | `returns_missing` | `last_stop.txt` has the ends of the order and return numbers. Export the whole list again, every page of it. When a return is really gone from SiteGiant, find out what became of that order, make a run by hand, and give it with `start-from`. It says how many returns of the last run are not on the list. No option skips this check |
 | `wrong_returns` | Give `start-from` the return list that the run by hand read, unchanged |
+| `old_export: returns` after `start-from` | That run by hand is older than the last good run: its return list was exported before the newest file of that run. Nothing was changed. Give a newer run by hand, or none. A run by hand on the same files as the last good run is taken when their return list was exported last |
 | `autocount_...` | Usually nothing: the next night brings new files. When it stays, look at the nightly sales extract |
 | `match_stopped` | Read `last_stop.txt`, then [When it stops](#when-it-stops) |
 | `no_chain` | Give the newest run by hand with `start-from` |

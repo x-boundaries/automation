@@ -7,6 +7,7 @@ exports, and every test runs the real monthly command over them unless it says o
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parents[1]
 for folder in (REPO / "scripts", REPO / "tests"):
@@ -356,6 +357,11 @@ class NotDoneTest(OwnFilesCase):
         self.assertEqual(self.mark(), ("Provisional", NOT_CLEAR))
         self.assertEqual((self.sale(self.ORDER)["SiteGiant net sale ex GST"], self.not_final("Shopee")), ("300.00", {NOT_CLEAR: ("still in", 1, "12.11")}))  # with the fees on it
 
+    def test_an_unknown_adjustment_of_the_income_file_is_named(self):
+        self.adjust(self.ORDER, -9000, "Brand new kind", "", day="2026-12-05")
+        self.run_own()
+        self.assertIn("unknown adjustment 'Brand new kind'", self.sentence())
+
     def test_a_deduction_that_was_read_counts_all_the_same(self):
         self.adjusted(self.ORDER, -18000, PART)
         parts = [self.income_file(f"{n}.xlsx", period=period) for n, period in enumerate((("2026-11-01", "2026-12-14"), ("2026-12-20", "2027-01-30")))]
@@ -600,6 +606,13 @@ class SameReturnTest(OwnFilesCase):
                 self.adjusted(self.ORDER, more, day="2026-12-07")
                 self.run_own()
                 self.assertEqual((self.result(self.ORDER)[1], self.mark(), self.own()[0][1]), (net, mark, DeductionTest.PART_TAKEN))
+
+    def test_every_deduction_must_be_certain_not_only_the_last(self):
+        self.three_items()
+        self.adjusted(self.ORDER, -5000)
+        self.adjusted(self.ORDER, -9285, day="2026-12-07")
+        self.run_own()
+        self.assertEqual(self.mark(), ("Provisional", ROUGH))
 
     def test_one_return_taken_back_in_two_parts_counts_once(self):
         self.one_of_three(taken=-4000)
@@ -1045,6 +1058,22 @@ class LaterRunTest(OwnFilesCase):
                 self.assertIn(old, text)
                 kept.write_text(text.replace(old, new, 1), encoding="utf-8")
                 self.stops("cannot be read", out=new.strip('"'), previous="first", fill=False)
+
+
+class OlderCheckTest(unittest.TestCase):
+    def test_a_part_refund_is_like_any_refund_after_the_payout(self):
+        """Every test of the check against the statements once more, with each such refund written as one for a part quantity."""
+        plain = base.Case.adjust
+
+        def adjust(case, order, cents, kind=base.REFUND_AFTER, reason="", day="2026-09-19"):
+            kind, reason = ON_INCOME[PART] if kind == base.REFUND_AFTER else (kind, reason)
+            return plain(case, order, cents, kind, reason, day)
+
+        result = unittest.TestResult()
+        with mock.patch.object(base.Case, "adjust", adjust):
+            unittest.defaultTestLoader.loadTestsFromModule(base).run(result)
+        self.assertEqual([str(test) for test, _ in result.failures + result.errors], [])
+        self.assertGreater(result.testsRun, 0)
 
 
 class CommandTest(OwnFilesCase):

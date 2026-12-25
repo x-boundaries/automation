@@ -322,6 +322,15 @@ class ChainTest(WeeklyCase):
         self.command("run")
         self.assertEqual(self.record()["previous"], "0002-20261214")
 
+    def test_a_note_of_the_newest_run_that_cannot_be_read(self):
+        """Taken for no note, a missing last run would be passed over."""
+        self.started()
+        self.pull("2026-12-14")
+        for text in ("", "{", "[]", '{"run": 3}', '{"run": "../x"}', "\0" * 30):
+            with self.subTest(text):
+                (self.dir / "work" / "newest_run.json").write_text(text, encoding="utf-8")
+                self.stops("work_folder_error")
+
     def test_the_folder_of_another_run_under_the_last_name(self):
         self.started()
         self.pull("2026-12-14")
@@ -471,6 +480,21 @@ class StartFromTest(WeeklyCase):
         for name, data in older:
             (self.dir / "incoming" / name).write_bytes(data)
         self.stops("old_export")
+
+    def test_a_run_by_hand_older_than_the_last_run(self):
+        """All of one day: by hand 09:00, Lazada takes money back, the good run 10:00. The run of 09:00 would bring the sale back."""
+        order = "900000FAKE77"
+        self.started()
+        self.lazada_row(order, price=10900)
+        self.invoice("Lazada", order, "IV-FAKE77", "2026-11-10", [("SKU-A", 1, 10900)])
+        self.export_time = "T09:00:00+08:00"
+        self.by_hand("second", read_on="2026-12-14")
+        shutil.copyfile(self.dir / "incoming" / "returns.xlsx", self.dir / "second.xlsx")
+        self.payments["Lazada"][-1].update({"Reversal Item Price": "-109.00"})
+        self.export_time = "T10:00:00+08:00"
+        self.pull("2026-12-14")
+        self.command("run")
+        self.stops("old_export", *self.start_from("second", "second.xlsx"), where="returns")
 
     def test_a_return_list_that_a_person_saved_again(self):
         """Excel and Python write the same time with a Z. Read as London time it would be the next day, and refuse good files."""
