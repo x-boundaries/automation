@@ -799,6 +799,26 @@ class ClassifyTests(unittest.TestCase):
                 self.assertIs(other, decision_for(msg)["other_file"])
         self.assertIs(False, decision_for(forwarded())["other_file"])
 
+    def test_a_file_without_a_name_is_an_attached_file(self) -> None:
+        # Gmail need not give a name or an id. Only text, a container and a picture are no file.
+        for kind, other in (("application/pdf", True), ("message/rfc822", True), ("application/octet-stream", True), ("", True),
+                            ("image/png", False), ("text/calendar", False), ("multipart/mixed", False)):
+            with self.subTest(kind=kind):
+                msg = direct()
+                msg["payload"]["parts"].append({"mimeType": kind, "filename": "", "body": {"size": 9}})
+                decision = decision_for(msg)
+                self.assertEqual((other, other), (decision["other_file"], "UNEXPECTED_ATTACHMENT" in decision["review_reasons"]))
+
+    def test_a_part_too_deep_to_read_is_an_attached_file(self) -> None:
+        # Even as a picture or text: nobody read what is in it.
+        for levels, kind, other in ((11, "text/plain", False), (12, "text/plain", True), (11, "image/png", False), (12, "image/png", True)):
+            with self.subTest(levels=levels, kind=kind):
+                msg, part = direct(), {"mimeType": kind, "filename": "", "body": {"size": 2, "data": b64url("hi")}}
+                for _ in range(levels):
+                    part = {"mimeType": "multipart/mixed", "filename": "", "body": {"size": 0}, "parts": [part]}
+                msg["payload"]["parts"].append(part)
+                self.assertIs(other, decision_for(msg)["other_file"])
+
     def test_crafted_entity_never_stops_the_batch(self) -> None:
         for entity in ("&#x110000;", "&#99999999999;", "&#1114112;"):
             with self.subTest(entity=entity):
@@ -976,6 +996,19 @@ class PdfAndUploadTests(unittest.TestCase):
                          upload["properties"])
         self.assertIn("file", out["binary"])
         self.assertNotIn(BROADBAND_ACCT, json.dumps(out["json"]))
+
+    def test_the_note_about_a_filed_bill_says_to_compare_first(self) -> None:
+        # Row 33: the note says what the runbook says, so nobody files the same bill twice.
+        runbook = (REPO_ROOT / "docs" / "simba_invoice_intake.md").read_text(encoding="utf-8")
+        self.assertIn("compare it with the filed bill first, and file it only when it is a corrected one", runbook)
+        for filed, compare in ((["b" * 64], True), ([], False)):
+            with self.subTest(filed=bool(filed)):
+                out = self.prepare(dict(decision_for(forwarded()), filed_sha256=filed, review_sha256=[]), {"json": {"error": "403"}})
+                note = " ".join(base64.b64decode(out["binary"]["file"]["data"]).decode("ascii").split())
+                self.assertIn("What to do: open the email", note)
+                self.assertEqual(compare, "compare it with the filed bill first. File it only when it is a corrected one" in note, note)
+                self.assertEqual(not compare, "for us, save the invoice PDF in the folder of the bill's own year, then delete this note." in note)
+                self.assertTrue(note.endswith("delete this note."), note)
 
     def test_two_bills_in_one_month_are_two_files(self) -> None:
         second_decision = decision_for(direct(invoice="S0000054321"))
@@ -1543,7 +1576,7 @@ class ErrorAlertWorkflowTests(unittest.TestCase):
                                  "error": {"name": "NodeApiError", "message": "Invoice " + INVOICE + " for someone@example.com"}},
                    "workflow": {"id": "abc", "name": "SIMBA Invoices - Email To Drive <b>"}}
         alert = self.build(payload)
-        self.assertEqual(("ERROR", "run_stopped_look_for_existing_copy_in_drive", "run_stopped"),
+        self.assertEqual(("ERROR", "run_stopped_look_for_existing_copy_in_drive_1234", "run_stopped"),
                          (alert["severity"], alert["key"], alert["short"]))
         self.assertEqual(["SIMBA invoice intake failed.", "Workflow: SIMBA Invoices - Email To Drive b",
                           "Stopped at: Look For Existing Copy In Drive", "Execution: 1234",
@@ -1559,6 +1592,10 @@ class ErrorAlertWorkflowTests(unittest.TestCase):
         self.assertFalse(any(line.startswith("Open:") for line in bare["lines"]))
         self.assertEqual("run_stopped_unknown", bare["key"])
         self.assert_accepted(bare)
+        # The longest names n8n could give still make a key the shared sender takes.
+        long = self.build({"execution": {"id": "9-" * 40, "lastNodeExecuted": "Step " * 40}})
+        self.assertTrue(long["key"].endswith("_" + "9" * 20), long["key"])
+        self.assert_accepted(long)
         daily = self.build({"execution": {"id": "9", "lastNodeExecuted": "Check Mailbox Access"}})
         self.assertIn("The daily mailbox check could not read the intake mailbox: check its Gmail credential.", daily["lines"])
         self.assert_accepted(daily)

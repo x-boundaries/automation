@@ -85,7 +85,7 @@ class Intake:
             assert alert["accepted"], alert
             return alert
         result = simba.run_one("Build Error Alert", [{"json": {
-            "execution": {"id": "77", "lastNodeExecuted": shot["stopped_at"], "error": {"message": shot["message"]}},
+            "execution": {"id": shot["execution"], "lastNodeExecuted": shot["stopped_at"], "error": {"message": shot["message"]}},
             "workflow": {"name": "SIMBA Invoices - Email To Drive"}}}], workflow=simba.ERROR_WORKFLOW)
         assert result["ok"], result
         alert = result["output"][0]["json"]
@@ -335,6 +335,21 @@ class SameNumberTests(WholeRunCase):
         self.done(self.bills, shot, "first", "corrected")
 
 
+UNNAMED_PDF = {"mimeType": "application/pdf", "filename": "", "body": {"size": 9, "data": "JVBERi0"}}
+
+
+def with_part(mail: dict, part: dict) -> dict:
+    mail["payload"]["parts"].append(part)
+    return mail
+
+
+def boxed(part: dict, levels: int) -> dict:
+    """The part inside that many containers."""
+    for _ in range(levels):
+        part = {"mimeType": "multipart/mixed", "filename": "", "body": {"size": 0}, "parts": [part]}
+    return part
+
+
 def second_emails() -> Intake:
     """SIMBA: one bill, and other emails with its invoice number that cannot be filed by themselves."""
     first = INTAKES[0]
@@ -352,6 +367,17 @@ def second_emails() -> Intake:
         "SIMBA's own, no date": simba.direct(link=corrected, **dict(bill, issued="soon")),
         "not proven, corrected": simba.direct(auth="mx.google.com; dmarc=fail header.from=example.com", link=corrected, **bill),
         "not proven, same PDF": simba.direct(auth="mx.google.com; dmarc=fail header.from=example.com", link=same, **bill),
+        "forward, unnamed PDF": with_part(simba.forwarded(link=same, **bill), UNNAMED_PDF),
+        "forward, unnamed email": with_part(simba.forwarded(link=same, **bill), {
+            "mimeType": "message/rfc822", "filename": "", "body": {"size": 9}}),
+        "forward, file without a type": with_part(simba.forwarded(link=same, **bill), {"filename": "", "body": {"size": 9}}),
+        "forward, PDF too deep to read": with_part(simba.forwarded(link=same, **bill), boxed(
+            {"mimeType": "application/pdf", "filename": "bill.pdf", "body": {"attachmentId": "A9", "size": 9}}, 12)),
+        "SIMBA's own, unnamed PDF": with_part(simba.direct(link=same, **bill), UNNAMED_PDF),
+        "forward, unnamed picture": with_part(simba.forwarded(link=same, **bill), boxed(
+            {"mimeType": "image/png", "filename": "", "body": {"size": 9, "data": "iVBORw0"}}, 11)),
+        "forward, calendar text": with_part(simba.forwarded(link=same, **bill), {
+            "mimeType": "text/calendar", "filename": "", "body": {"size": 9, "data": "QkVHSU4"}}),
     }.items():
         emails.add(key, mail, "/v1/invoices/TOKEN1/pdf", pdf)
     emails.pdfs["/v1/invoices/TOKEN9/pdf"] = base64.b64encode(pdf + b"corrected").decode("ascii")
@@ -385,10 +411,13 @@ class NotFiledByItselfTests(WholeRunCase):
             self.assertIn("Drive: nothing new stored", alert["lines"])
 
     def test_the_same_pdf_is_archived_without_a_second_copy(self) -> None:
-        (shot,) = self.after_the_bill("forward, same PDF")
-        self.quiet(shot)
-        self.assertEqual((["bill"], []), (shot["from"], shot["alerts"]))
-        self.done(self.emails, shot, "forward, same PDF")
+        # A picture or more text is no other bill.
+        for key in ("forward, same PDF", "forward, unnamed picture", "forward, calendar text"):
+            with self.subTest(key):
+                (shot,) = self.after_the_bill(key)
+                self.quiet(shot)
+                self.assertEqual((["bill"], []), (shot["from"], shot["alerts"]))
+                self.done(self.emails, shot, key)
 
     def test_another_pdf_or_one_that_cannot_be_compared_goes_to_review(self) -> None:
         for key, reason, stored in (("forward, corrected", "PDF_DIFFERS_FROM_FILED", ".pdf"),
@@ -397,6 +426,12 @@ class NotFiledByItselfTests(WholeRunCase):
                                     ("forward, link is dead", "PDF_NOT_COMPARED", ".txt"),
                                     ("forward, PDF attached", "PDF_NOT_COMPARED", ".txt"),
                                     ("forward, same PDF and one attached", "PDF_NOT_COMPARED", ".txt"),
+                                    # Row 34: a file without a name or an id, or too deep to read, is another file too.
+                                    ("forward, unnamed PDF", "PDF_NOT_COMPARED", ".txt"),
+                                    ("forward, unnamed email", "PDF_NOT_COMPARED", ".txt"),
+                                    ("forward, file without a type", "PDF_NOT_COMPARED", ".txt"),
+                                    ("forward, PDF too deep to read", "PDF_NOT_COMPARED", ".txt"),
+                                    ("SIMBA's own, unnamed PDF", "PDF_NOT_COMPARED", ".txt"),
                                     # Never archived: Gmail could not prove that it comes from SIMBA.
                                     ("not proven, same PDF", "SENDER_NOT_VERIFIED", None)):
             with self.subTest(key):
@@ -481,6 +516,25 @@ class SameCauseTests(WholeRunCase):
                     self.assertIn(intake.tail("second"), "\n".join(two["lines"]))
                     self.assertFalse(self.held_back(intake, one, two), (one["key"], two["key"]))
                     self.assertTrue(self.held_back(intake, one, one), "the same alert again is still held back")
+
+    def test_two_runs_that_stop_before_any_email_is_named_give_two_alerts(self) -> None:
+        # Row 32: a step that serves the whole run stops it, so no email is named. The execution number is in the key.
+        bills, notices = INTAKES
+        code = json.loads((EXPORTS / bills.export).read_text(encoding="utf-8"))["nodes"]
+        stops = {node["name"] for node in code if node["type"] == "n8n-nodes-base.code" and "onError" not in node}
+        refused = {"Note Label Failure": ["refuse", bills.label_step], "Note Archive Failure": ["refuse", "Archive SIMBA Email"],
+                   "Note Stopped Email": ["fault", {"step": "Start Drive Upload"}]}
+        stories = [(bills, step, {"step": step}, refused.get(step, ["refuse"])) for step in sorted(stops - {"Find Waiting Label"})]
+        self.assertLessEqual({"Oldest Email First", "Report Failures", *refused}, stops)
+        stories.append((notices, "Oldest Email First", {"step": "Oldest Email First", "error": True}, ["refuse"]))
+        for intake, step, fault, before in stories:
+            with self.subTest(intake.system, step=step):
+                shots = intake.play(["year", 2027], before, ["runner fails", fault], ["new emails", "first"], ["new emails", "second"])
+                one, two = (intake.alert(shot) for shot in shots)
+                self.assertFalse(self.held_back(intake, one, two), (one["key"], two["key"]))
+                self.assertTrue(self.held_back(intake, one, one), "the same alert again is still held back")
+                self.assertTrue(two["key"].endswith(shots[1]["execution"]), two["key"])
+                self.assertNotIn(shots[1]["execution"], two["short"])
 
     def test_the_morning_look_keeps_one_key_for_one_cause(self) -> None:
         # These emails keep their waiting label and are tried again by themselves, so a repeat may be held back.

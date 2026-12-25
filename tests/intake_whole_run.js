@@ -5,7 +5,8 @@
 //
 // "runner fails" is the fault a Code step cannot catch: n8n's task runner is busy, too slow or out of memory, so the code
 // never ran. n8n then ignores the step's error output. A step that goes on after an error hands its INPUT to its normal
-// output (workflow-execute.ts, handleNodeExecutionError); any other step stops the run.
+// output (workflow-execute.ts, handleNodeExecutionError); any other step stops the run. With `error` the step stops on an
+// error of its own instead, which does reach its error output.
 'use strict';
 const crypto = require('crypto');
 const fs = require('fs');
@@ -37,7 +38,7 @@ function walker(workflow, world, settings) {
     }
     return 0;
   }
-  return async function run(start, firstItems) {
+  return async function run(start, firstItems, executionId) {
     const ran = {};
     const steps = [];
     const loops = {};
@@ -50,7 +51,7 @@ function walker(workflow, world, settings) {
       return { first: (output) => items(output)[0], last: (output) => items(output).at(-1), all: (output) => items(output),
         get item() { return items()[0]; }, isExecuted: name in ran };
     };
-    const $execution = { id: '4321' };
+    const $execution = { id: executionId };
     const work = (value, item, step) => {
       if (Array.isArray(value)) return value.map((one) => work(one, item, step));
       if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, one]) => [key, work(one, item, step)]));
@@ -116,7 +117,7 @@ function walker(workflow, world, settings) {
       if (kind === 'code') {
         world.codeRuns[node.name] = (world.codeRuns[node.name] || 0) + 1;
         if (world.runner && world.runner.step === node.name && world.codeRuns[node.name] === (world.runner.nth || 1)) {
-          throw new RunnerFails('Task request timed out after 60 seconds');
+          throw world.runner.error ? new Error('unexpected') : new RunnerFails('Task request timed out after 60 seconds');
         }
         const helpers = { getBinaryDataBuffer: async (index, key) => Buffer.from(items[index].binary[key].data, 'base64') };
         const $input = { all: () => items, first: () => items[0], last: () => items.at(-1), item: items[0] };
@@ -337,8 +338,9 @@ async function play(story) {
       world.codeRuns = {};
       const from = { alerts: world.alerts.length, trials: world.trials.length, notices: world.notices.length };
       const items = what === 'new emails' ? given.map((key) => ({ json: { id: ids[key], threadId: story.mails[key].threadId, internalDate: story.mails[key].internalDate } })) : [{ json: { timestamp: 'x' } }];
-      const result = await run(what === 'new emails' ? story.first || 'Intake Settings' : what === 'start at' ? given[0] : story.daily, items);
-      shots.push({ ...result, alerts: world.alerts.slice(from.alerts), trials: world.trials.slice(from.trials),
+      const execution = String(4321 + shots.length);
+      const result = await run(what === 'new emails' ? story.first || 'Intake Settings' : what === 'start at' ? given[0] : story.daily, items, execution);
+      shots.push({ ...result, execution, alerts: world.alerts.slice(from.alerts), trials: world.trials.slice(from.trials),
         notices: world.notices.slice(from.notices), approval_rows: Object.keys(world.rows),
         sound: files().every((file) => file.sha256Checksum === ((file.properties || {}).consignNoteSha256 || (file.properties || {}).consignSha256)),
         files: files().map((file) => world.path(file.id)),

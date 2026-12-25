@@ -147,7 +147,7 @@ const load = (path) => (workflows[path] = workflows[path] || JSON.parse(fs.readF
         output = new Function('$json', 'return (' + body + ');')(input[0].json);
       } else {
         const context = { helpers: { getBinaryDataBuffer: async (index, key) => Buffer.from(input[index].binary[key].data, 'base64') } };
-        output = await runCodeStep(node.parameters.jsCode, { $input: { all: () => input, first: () => input[0] }, $: lookup, ...context },
+        output = await runCodeStep(node.parameters.jsCode, { $input: { all: () => input, first: () => input[0] }, $: lookup, $execution: { id: '1' }, ...context },
           { now: testCase.now_ms });
       }
       results.push({ ok: true, output });
@@ -1185,6 +1185,8 @@ class FailureAlertTests(unittest.TestCase):
                 for alert in (failure_alert(error), self.report([self.stopped(error)])):
                     self.assertEqual("run_failed:step_failed", alert["short"])
                     self.assertIs(True, self.ops_validate(alert)["valid"])
+                # The whole run stopped and no email is named: the execution number tells two such runs apart.
+                self.assertEqual("run_failed:step_failed:1", failure_alert(error)["key"])
 
     def test_alert_lines_point_to_the_runbook_and_hold_no_business_data(self) -> None:
         lines = self.report([self.stopped("TC_DRIVE_READBACK_MISMATCH: name")])["lines"]

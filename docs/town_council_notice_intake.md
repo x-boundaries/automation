@@ -145,7 +145,7 @@ Its own live step, with the owner's OK, while the workflow is switched off. Fold
 
 ## Failures
 
-A Gmail or Drive step that fails after its retries, a setting still left as `REPLACE_WITH_...`, an incomplete duplicate check, an upload that is not confirmed or a read-back mismatch stops that email: it is noted (`Note Stopped Email`) and the next email is handled. Only the steps that serve the whole run (the look for waiting notices, the monthly check) stop it at once.
+A Gmail or Drive step that fails after its retries, a setting still left as `REPLACE_WITH_...`, an incomplete duplicate check, an upload that is not confirmed or a read-back mismatch stops that email: it is noted (`Note Stopped Email`) and the next email is handled. A step that serves the whole run (the look for waiting notices, `Oldest Email First`, the monthly check) stops it at once. When that is an unexpected error (`step_failed`), the alert names no email, so its key ends in the execution number (`run_failed:step_failed:<number>`): two such runs within the hour give two alerts. Open each execution to see its emails.
 
 **A step n8n could not run** (its task runner is busy, too slow or out of memory) does not show as an error: n8n hands that step's input on to the next one. So each step acts only on a result it was really given, and an email without one is named in the alert (`no_result`). If the runner stays down, the steps that build the alert cannot run either: then only the failed execution shows it.
 
