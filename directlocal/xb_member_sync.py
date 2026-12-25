@@ -96,6 +96,7 @@ import re
 import secrets
 import sqlite3
 import sys
+import time
 import unicodedata
 import uuid
 import xml.etree.ElementTree as ET
@@ -2245,6 +2246,14 @@ def read_undone_pairs(conn: sqlite3.Connection, root: str | Path) -> list[tuple[
 # ref of its own, so a NOT SAME closes that one pair only. Both tables are
 # made with the first such question; until then the file is as before. The
 # code is not listed in the table: a list there cannot take a later code.
+#
+# The daily look (row 84) adds two tables, made with their first row.
+# ``match_question_reasons``: a pair that was asked, closed by a link, and is a
+# question again because that link's record is gone or one we made. The line
+# then shows this reason; else it would stay closed and nobody would be told.
+# ``match_backlog``: the questions of the first look at everybody. They are on
+# its private list, never in the owner's email, until a run meets the pair
+# again as a new sign-up or a new member (``match_backlog_asked``).
 MISSED_MATCHES_FILE = "missed_matches.sqlite3"
 MISSED_MATCHES_VERSION = 1
 # #268 row 23, near numbers: the one code whose MemberNo is not the phone.
@@ -2278,6 +2287,26 @@ CREATE TRIGGER IF NOT EXISTS match_questions_immutable BEFORE UPDATE ON match_qu
 CREATE TRIGGER IF NOT EXISTS match_questions_no_delete BEFORE DELETE ON match_questions BEGIN SELECT RAISE(ABORT, 'missed_match_immutable'); END;
 CREATE TRIGGER IF NOT EXISTS match_answers_immutable BEFORE UPDATE ON match_answers BEGIN SELECT RAISE(ABORT, 'missed_match_immutable'); END;
 CREATE TRIGGER IF NOT EXISTS match_answers_no_delete BEFORE DELETE ON match_answers BEGIN SELECT RAISE(ABORT, 'missed_match_immutable'); END;
+"""
+MATCH_REASONS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS match_question_reasons(
+  customer_gid TEXT NOT NULL, member_no_key TEXT NOT NULL, code TEXT NOT NULL CHECK (code GLOB 'match_*'), found_at TEXT NOT NULL,
+  PRIMARY KEY (customer_gid, member_no_key, code),
+  FOREIGN KEY (customer_gid, member_no_key) REFERENCES match_questions(customer_gid, member_no_key));
+CREATE TRIGGER IF NOT EXISTS match_reasons_immutable BEFORE UPDATE ON match_question_reasons BEGIN SELECT RAISE(ABORT, 'missed_match_immutable'); END;
+CREATE TRIGGER IF NOT EXISTS match_reasons_no_delete BEFORE DELETE ON match_question_reasons BEGIN SELECT RAISE(ABORT, 'missed_match_immutable'); END;
+"""
+MATCH_BACKLOG_SCHEMA = """
+CREATE TABLE IF NOT EXISTS match_backlog(
+  customer_gid TEXT NOT NULL, member_no_key TEXT NOT NULL, marked_at TEXT NOT NULL, PRIMARY KEY (customer_gid, member_no_key),
+  FOREIGN KEY (customer_gid, member_no_key) REFERENCES match_questions(customer_gid, member_no_key));
+CREATE TABLE IF NOT EXISTS match_backlog_asked(
+  customer_gid TEXT NOT NULL, member_no_key TEXT NOT NULL, asked_at TEXT NOT NULL, PRIMARY KEY (customer_gid, member_no_key),
+  FOREIGN KEY (customer_gid, member_no_key) REFERENCES match_backlog(customer_gid, member_no_key));
+CREATE TRIGGER IF NOT EXISTS match_backlog_immutable BEFORE UPDATE ON match_backlog BEGIN SELECT RAISE(ABORT, 'missed_match_immutable'); END;
+CREATE TRIGGER IF NOT EXISTS match_backlog_no_delete BEFORE DELETE ON match_backlog BEGIN SELECT RAISE(ABORT, 'missed_match_immutable'); END;
+CREATE TRIGGER IF NOT EXISTS match_backlog_asked_immutable BEFORE UPDATE ON match_backlog_asked BEGIN SELECT RAISE(ABORT, 'missed_match_immutable'); END;
+CREATE TRIGGER IF NOT EXISTS match_backlog_asked_no_delete BEFORE DELETE ON match_backlog_asked BEGIN SELECT RAISE(ABORT, 'missed_match_immutable'); END;
 """
 # One line per customer, made with the first one; ``member_no``: the member that has the mobile.
 NO_MEMBER_SCHEMA = """
@@ -2320,12 +2349,18 @@ CASES_SQL = ("SELECT c.customer_gid, c.member_no, c.member_no_key, c.code, c.sig
 NEAR_CASES_SQL = (f"SELECT n.customer_gid, n.member_no, n.member_no_key, '{NEAR_NUMBER_CODE}' AS code, n.signed_up_at, n.member_created_at, n.names_match, "
                   "n.found_at, x.reason AS closed, x.closed_at FROM near_numbers n "
                   "LEFT JOIN near_closures x ON x.customer_gid = n.customer_gid AND x.member_no_key = n.member_no_key")
-MATCH_QUESTIONS_SQL = ("SELECT q.customer_gid, q.member_no, q.member_no_key, q.code, q.signed_up_at, q.member_created_at, q.names_match, q.found_at, "
-                       "a.reason AS closed, a.closed_at FROM match_questions q "
-                       "LEFT JOIN match_answers a ON a.customer_gid = q.customer_gid AND a.member_no_key = q.member_no_key")
+_QUESTIONS_SQL = ("SELECT q.customer_gid, q.member_no, q.member_no_key, {code} AS code, q.signed_up_at, q.member_created_at, q.names_match, q.found_at, "
+                  "a.reason AS closed, a.closed_at FROM match_questions q "
+                  "LEFT JOIN match_answers a ON a.customer_gid = q.customer_gid AND a.member_no_key = q.member_no_key")
+MATCH_QUESTIONS_SQL = _QUESTIONS_SQL.format(code="q.code")
+MATCH_REASONS_SQL = _QUESTIONS_SQL.format(
+    code="COALESCE((SELECT r.code FROM match_question_reasons r WHERE r.customer_gid = q.customer_gid AND r.member_no_key = q.member_no_key "
+         "ORDER BY r.found_at DESC, r.rowid DESC LIMIT 1), q.code)")
 NO_MEMBER_SQL = (f"SELECT n.customer_gid, n.member_no, n.member_no_key, '{NO_MEMBER_CODE}' AS code, n.signed_up_at, n.member_created_at, n.names_match, "
                  "n.found_at, CASE WHEN x.customer_gid IS NULL THEN NULL ELSE 'done' END AS closed, x.closed_at FROM no_member_cases n "
                  "LEFT JOIN no_member_closures x ON x.customer_gid = n.customer_gid")
+KEYED_AGAIN_MARK = "member_keyed_again:"  # + the member's ref
+SAME_NUMBER_KEYED_AGAIN = "member_with_this_number_keyed_after_not_same"
 MISSED_MATCH_MAX_LISTED = 200  # cases on screen; the count is always complete
 
 
@@ -2363,13 +2398,27 @@ def _sgt_day(text: str | None) -> str | None:
     return when.astimezone(SGT).strftime("%Y-%m-%d") if when is not None else None
 
 
+def _table_names(conn: sqlite3.Connection) -> set[str]:
+    return {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+
+
+def match_backlog(conn: sqlite3.Connection) -> set[tuple[str, str]]:
+    """The pairs whose question is on the first look's private list only."""
+
+    if "match_backlog" not in _table_names(conn):
+        return set()
+    return {tuple(row) for row in conn.execute("SELECT customer_gid, member_no_key FROM match_backlog EXCEPT "
+                                               "SELECT customer_gid, member_no_key FROM match_backlog_asked")}
+
+
 def missed_match_rows(conn: sqlite3.Connection) -> list[sqlite3.Row]:
     """Every case, near-number line, match question and sign-up without a
     member, oldest first, with ``closed``: None, ``not_same`` (the owner's
     answer about the pair), ``done`` (the last kind) or ``replaced``."""
 
-    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-    parts = [CASES_SQL] + [sql for table, sql in (("near_numbers", NEAR_CASES_SQL), ("match_questions", MATCH_QUESTIONS_SQL),
+    tables = _table_names(conn)
+    questions = MATCH_REASONS_SQL if "match_question_reasons" in tables else MATCH_QUESTIONS_SQL
+    parts = [CASES_SQL] + [sql for table, sql in (("near_numbers", NEAR_CASES_SQL), ("match_questions", questions),
                                                        ("no_member_cases", NO_MEMBER_SQL)) if table in tables]
     return conn.execute(f"SELECT * FROM ({' UNION ALL '.join(parts)}) ORDER BY found_at, customer_gid, member_no_key").fetchall()
 
@@ -2476,7 +2525,9 @@ def missed_matches_report(root: Path, config: SyncConfig) -> dict[str, Any]:
     made later by any route closes the case). A near number also stays closed
     after the link was undone (row 73): the sync holds both sides then, so
     correcting the number would link nothing. Match questions:
-    ``missed_match_settled``."""
+    ``missed_match_settled``. The open questions of the first look at
+    everybody are only counted (``backlog``): the alert wrapper emails what
+    is in ``open``, and those are on that look's private list."""
 
     meta, links, undone = _read_links(root, config)
     result: dict[str, Any] = {"status": "ok", "open_count": 0, "open": [], "dismissed": 0, "closed_by_link": 0}
@@ -2487,7 +2538,7 @@ def missed_matches_report(root: Path, config: SyncConfig) -> dict[str, Any]:
     try:
         _check_missed_matches(mm, meta["ledger_id"])
         try:
-            rows = missed_match_rows(mm)
+            rows, backlog = missed_match_rows(mm), match_backlog(mm)
         except sqlite3.Error:
             raise dl.DirectLocalError("missed_matches_unreadable") from None
     finally:
@@ -2504,6 +2555,8 @@ def missed_matches_report(root: Path, config: SyncConfig) -> dict[str, Any]:
         elif missed_match_settled(row["code"], gid_link=gids.get(gid), key_link=keys.get(key), side_undone=gid in undone_gids or key in undone_keys,
                                   pair_undone=(gid, key) in undone_pairs):
             result["closed_by_link"] += 1
+        elif is_match_question(row["code"]) and (gid, key) in backlog:
+            result["backlog"] = result.get("backlog", 0) + 1
         else:
             open_rows.append(row)
     result["open_count"] = len(open_rows)
@@ -2839,6 +2892,12 @@ class SyncLedger:
             return []
         return self.conn.execute("SELECT * FROM lu.link_undos WHERE customer_gid = ? OR member_no_key = ?", (gid, key)).fetchall()
 
+    def was_undone(self, *, gid: str | None = None, key: str | None = None) -> bool:
+        """A link of this side was undone."""
+
+        column, value = ("customer_gid", gid) if gid is not None else ("member_no_key", key)
+        return self.undos_attached and self.conn.execute(f"SELECT 1 FROM lu.link_undos WHERE {column} = ? LIMIT 1", (value,)).fetchone() is not None
+
     def reader_links_with_source(self) -> list[sqlite3.Row]:
         """The reader view with each link's table (``links``, ``relinks`` or
         ``pair_relinks``). Before the undo sidecar a link sits in exactly one
@@ -2944,11 +3003,13 @@ class SyncLedger:
         return conn
 
     def record_missed_match(self, gid: str, member_no: str, code: str, *, signed_up: datetime | None,
-                            member_created: datetime | None, names_match: bool) -> bool:
+                            member_created: datetime | None, names_match: bool, backlog: bool = False) -> bool:
         """One same-number case per customer (the first one found stays; it
         closes the customer's near lines), and one line per near number and
-        per match question (the first reason found stays); one line per
-        sign-up without a member. True when new. A case that is not kept
+        per match question (the first reason found stays, unless a later one
+        is about the side's own link, which that line would hide); one line per
+        sign-up without a member. ``backlog``: a question of the first look at
+        everybody, kept out of the email. True when new. A case that is not kept
         raises: never silently."""
 
         if code not in MISSED_MATCH_CODES:
@@ -2964,9 +3025,19 @@ class SyncLedger:
                     conn.execute(statement)  # made with the first question
                 added = conn.execute("INSERT OR IGNORE INTO match_questions(customer_gid, member_no, member_no_key, signed_up_at, member_created_at, "
                                      "names_match, found_at, code) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (*values, code)).rowcount == 1
-                if conn.execute(f"SELECT 1 FROM ({MATCH_QUESTIONS_SQL}) WHERE customer_gid = ? AND member_no_key = ? AND closed IS NULL",
-                                (gid, key)).fetchone() is None:
+                kept = conn.execute(f"SELECT code FROM ({MATCH_QUESTIONS_SQL}) WHERE customer_gid = ? AND member_no_key = ? AND closed IS NULL",
+                                    (gid, key)).fetchone()
+                if kept is None:
                     raise dl.DirectLocalError("missed_match_code_not_kept")  # answered already: never asked again
+                if code in member_match.LINKED_SIDE_CODES and kept["code"] != code:
+                    for statement in dl._split_sql(MATCH_REASONS_SCHEMA):
+                        conn.execute(statement)
+                    conn.execute("INSERT OR IGNORE INTO match_question_reasons(customer_gid, member_no_key, code, found_at) VALUES (?, ?, ?, ?)",
+                                 (gid, key, code, now))
+                if backlog and added:
+                    for statement in dl._split_sql(MATCH_BACKLOG_SCHEMA):
+                        conn.execute(statement)
+                    conn.execute("INSERT INTO match_backlog(customer_gid, member_no_key, marked_at) VALUES (?, ?, ?)", (gid, key, now))
                 conn.execute("COMMIT")
                 return added
             if code == NO_MEMBER_CODE:
@@ -3003,6 +3074,19 @@ class SyncLedger:
             if conn.in_transaction:
                 conn.execute("ROLLBACK")
 
+    def leave_backlog(self, gid: str, key: str | None = None) -> None:
+        """#268 row 84: this customer is a new sign-up, or this member is new:
+        their questions of the first look wait for the owner now, so they go
+        in the email like any other."""
+
+        conn = self._missed_matches(create=False)
+        try:
+            for pair in sorted(match_backlog(conn)) if conn is not None else ():
+                if pair[0] == gid and key in (None, pair[1]):
+                    conn.execute("INSERT INTO match_backlog_asked(customer_gid, member_no_key, asked_at) VALUES (?, ?, ?)", (*pair, dl.ts(self.now())))
+        except sqlite3.Error:
+            raise dl.DirectLocalError("missed_matches_unreadable") from None
+
     def missed_match_case(self, case_ref: str) -> sqlite3.Row | None:
         """The case, near-number line or match question with this ref (None
         when there is none), with ``closed``."""
@@ -3037,6 +3121,12 @@ class SyncLedger:
                                     pair_undone=any((link["customer_gid"], link["member_no_key"]) == (gid, key) for link in undone))
 
     # #268 row 83: what the matching rule and ``link-pair`` ask of the answers kept here.
+    def asked_pairs(self) -> set[tuple[str, str]]:
+        """Every pair with a line that still waits for the owner's answer."""
+
+        return {(row["customer_gid"], row["member_no_key"]) for row in self._case_rows()
+                if row["closed"] is None and row["code"] != NO_MEMBER_CODE and not self._settled(row)}
+
     def answered_pairs(self) -> dict[tuple[str, str], tuple[str, str]]:
         """Every pair the owner called NOT SAME (a same-number case, a near
         number or a match question: always that one pair) or whose link was
@@ -3091,8 +3181,10 @@ class SyncLedger:
         closes for good (a same-number pair is never offered again and
         ``link-pair`` refuses it; a match question closes for its one pair,
         and nothing else changes). For a sign-up without a member it is the
-        owner's "done": no answer about any pair. Dry run by default; ``apply`` adds the
-        answer and reads it back."""
+        owner's "done": no answer about any pair; ``warning`` then says that
+        a member with a number the owner called NOT SAME was keyed after that
+        answer (row 106), which may be this person's own. Dry run by default;
+        ``apply`` adds the answer and reads it back."""
 
         if not isinstance(case_ref, str) or not re.fullmatch(r"c-[0-9a-f]{%d}" % dl.MEMBER_REF_HEX, case_ref):
             raise dl.DirectLocalError("missed_match_ref_invalid")
@@ -3107,8 +3199,9 @@ class SyncLedger:
         if self._settled(row):
             raise dl.DirectLocalError("missed_match_already_linked")
         case = _missed_match_view(row, self.meta()["ref_key"])
+        warning = {"warning": SAME_NUMBER_KEYED_AGAIN} if row["code"] == NO_MEMBER_CODE and self._keyed_after_not_same(gid) else {}
         if not apply:
-            return {"status": "ok", "mode": "dry_run", "case": case}
+            return {"status": "ok", "mode": "dry_run", "case": case, **warning}
         conn = self._missed_matches(create=False)
         table = "near_closures" if row["code"] == NEAR_NUMBER_CODE else "match_answers" if is_match_question(row["code"]) else None
         try:
@@ -3120,7 +3213,19 @@ class SyncLedger:
                 conn.execute("INSERT INTO dismissals(customer_gid, dismissed_at) VALUES (?, ?)", (gid, dl.ts(self.now())))
         except sqlite3.Error:
             raise dl.DirectLocalError("missed_matches_unreadable") from None
-        return {"status": "ok", "mode": "applied", "case": case, "dismissed": self.missed_match_case(case_ref)["closed"] in ("not_same", "done")}
+        return {"status": "ok", "mode": "applied", "case": case, "dismissed": self.missed_match_case(case_ref)["closed"] in ("not_same", "done"), **warning}
+
+    def _keyed_after_not_same(self, gid: str) -> bool:
+        """#268 row 106: NOT SAME stays with the member number, so no run links
+        a member keyed later under that very number, also when it is this
+        person's own."""
+
+        for (customer, key), (why, when) in self.answered_pairs().items():
+            if customer == gid and why == "not_same":
+                row = self.conn.execute("SELECT first_seen_at FROM member_snapshots WHERE member_no_key = ?", (key,)).fetchone()
+                if any(keyed is not None and keyed > when for keyed in (row and row["first_seen_at"], self.watermark(KEYED_AGAIN_MARK + self.ref("m", key)))):
+                    return True
+        return False
 
     def watermark(self, name: str) -> str | None:
         row = self.conn.execute("SELECT value FROM watermarks WHERE name = ?", (name,)).fetchone()
@@ -3217,6 +3322,7 @@ class SyncEngine:
         self._xt_made: frozenset[tuple[str, str]] | None = None
         self._changelog_read: bool | None = None  # row 68: what an early read in this run answered
         self.desk = MatchDesk(ledger, config, shopify=shopify, ac2=ac2)  # row 83: used only with match_rule_enabled
+        self.everybody = EverybodyLook(self)  # row 84: likewise
 
     def _older_member_links(self, customer: ShopifyCustomer, digits: str, member: Ac2Member | None, candidates: Iterable[Ac2Member],
                             ref: str | None) -> bool:
@@ -4343,6 +4449,8 @@ class SyncEngine:
             # runs; round 8, G2 L4).
             self.summary.alert("initial_link_not_complete")
             return
+        if self.config.match_rule_enabled:
+            self.everybody.run_when_due()  # row 84: before the sign-ups, so before the 06:00 creates
         # Round 8 (G2 M1): pending sign-ups are re-checked under their own
         # bound, oldest first (each re-check moves it to the back), so the
         # budget below is only for new sign-ups and they are always read.
@@ -4611,6 +4719,12 @@ class SyncEngine:
                 self._shopify_pending(gid, "PENDING", "waiting_for_staff")
                 self.summary.count("waiting_for_staff", ref)
                 return
+        if self.config.match_rule_enabled and not self.everybody.covers(gid, instant):
+            # #268 row 84: no member is made for a person that a look at
+            # everybody has not seen since the sign-up and this morning.
+            self._shopify_pending(gid, "PENDING", LOOK_WAITING_CODE)
+            self.summary.count(LOOK_WAITING_CODE, ref)
+            return
         if decision.member_no is None and not self.config.ac2_create_without_phone:
             # Go-live R8 (Owner Q2 = A): past the cutoff and no usable phone.
             # Never GetNextMemberNo here: staff key this member by hand.
@@ -4712,6 +4826,7 @@ class SyncEngine:
             try:
                 if any(row["code"] in LINK_PAIR_SKIP_CODES for row in self.ledger.open_cases(gid=answer.customer, key=answer.member)):
                     continue
+                self.ledger.leave_backlog(answer.customer, answer.member)
                 self.ledger.record_missed_match(
                     answer.customer, member.member_no, answer.question, signed_up=customer.registration_at or customer.created_at,
                     member_created=member.created_at, names_match=answer.name in (member_match.CLOSE, member_match.PART))
@@ -4764,6 +4879,7 @@ class SyncEngine:
         self._ask(look, ref)
         # An almost-the-same number holds the sign-up by its own check, below.
         if look.questions or any(row["code"] != NEAR_NUMBER_CODE for row in self.ledger.open_cases(gid=gid)):
+            self.ledger.leave_backlog(gid)  # this person waits for the answer, so the owner has to see the question
             self._shopify_pending(gid, "PENDING", MATCH_WAITING_CODE)
             self.summary.count(MATCH_WAITING_CODE, ref)
             return
@@ -5063,6 +5179,9 @@ class SyncEngine:
                         (key, member.member_no, row_id, dl.ts(self.ledger.now())),
                     ).rowcount
                     self.summary.count("ac2_insert_queued" if inserted else "ac2_insert_already_seen")
+                    if not inserted and self.config.match_rule_enabled:
+                        # Row 106: another member under a number that was keyed before.
+                        self.ledger.set_watermark(conn, KEYED_AGAIN_MARK + self.ledger.ref("m", key), dl.ts(self.ledger.now()))
                 if row_id <= current:
                     self.summary.count("changelog_late_row_processed")
                 conn.execute("INSERT INTO changelog_seen(id, seen_at) VALUES (?, ?)", (row_id, dl.ts(self.ledger.now())))
@@ -5633,15 +5752,32 @@ def _import_phone(member: Ac2Member) -> str | None:
 _EMAIL_BOX_SPLIT_RE = re.compile(r"[\s;,/|<>()]+")
 MIN_PHONE_DIGITS = 7
 _NUMBER_CUT_RE = re.compile(r"[\W_]")  # any sign, also one nobody sees; never a letter
+# Row 103: a number with the letter O or l (or a capital I) typed for a 0 or a 1. It starts with a digit.
+_LETTERS_FOR_DIGITS_RE = re.compile(r"[0-9][0-9OolI]{%d,}" % (MIN_PHONE_DIGITS - 1))
+_LETTERS_AS_DIGITS = str.maketrans("OolI", "0011")
 
 
 def _digit_groups(text: str) -> list[str]:
     """The groups of digits in a typed number, without separators and leading
     zeros (0065), and those that appear once the signs inside the number (a
-    comma, a slash, a zero-width space) are taken out (#268 rows 101, 103)."""
+    comma, a slash, a zero-width space) are taken out or a letter typed for a
+    digit is read as that digit (#268 rows 101, 103). The digits of any script
+    count. What is found here is a doubt, never "the same number"."""
 
-    plain = _PHONE_SEPARATORS_RE.sub("", _plain_dashes(text))
-    return [group.lstrip("0") for part in dict.fromkeys((plain, _NUMBER_CUT_RE.sub("", plain))) for group in re.split(r"[^0-9]+", part)]
+    western = "".join(str(unicodedata.decimal(ch)) if ch.isdecimal() else ch for ch in _plain_dashes(text))
+    plain = _PHONE_SEPARATORS_RE.sub("", western)
+    parts = [plain, _NUMBER_CUT_RE.sub("", plain)]
+    parts += [found.translate(_LETTERS_AS_DIGITS) for part in parts for found in _LETTERS_FOR_DIGITS_RE.findall(part)]
+    return [group.lstrip("0") for part in dict.fromkeys(parts) for group in re.split(r"[^0-9]+", part)]
+
+
+def _numbers_with_a_gap(phone_digits: str) -> list[str]:
+    """Row 103: the 8 digits of a Singapore number as staff type them in two
+    halves (four digits, a space, four digits). AutoCount's search by phone finds such a member
+    number only with the 65 in front, so ``MatchDesk`` asks for these too."""
+
+    digits = sg_local(phone_digits)
+    return [] if digits is None else [digits[:4] + gap + digits[4:] for gap in (" ", "-", ".", ",", "/", "  ")]
 
 
 def _singapore_shaped(digits: str) -> bool:
@@ -5784,7 +5920,7 @@ class MatchDesk:
     # -- the records that may fit ---------------------------------------------
     def members_for(self, customer: ShopifyCustomer) -> list[Ac2Member]:
         side = self._customer_side(customer)
-        found = [m for digits in sorted(side.phones) for m in self.ac2.lookup(digits, [])]
+        found = [m for digits in sorted(side.phones) for m in self.ac2.lookup(digits, _numbers_with_a_gap(digits))]
         return found + (self.ac2.lookup(None, [], email=usable_email(customer.email)) if side.email else [])
 
     def customers_for(self, member: Ac2Member) -> list[ShopifyCustomer]:
@@ -5815,17 +5951,33 @@ class MatchDesk:
             if by_key[member_no_key(number)].member_no != number:
                 raise MemberNumberTwice(number)
         claimed = {(c, k) for c, k in self.claims.by_gid.items() if c in customers and k in by_key}
-        answers = member_match.decide(
-            [self._customer_side(c, claimed) for c in customers.values()], [self._member_side(m, claimed) for m in by_key.values()], answered=self.answered)
-        return MatchLook(customers, by_key, tuple(self._after_an_undo(a) for a in answers if gid in (None, a.customer) and key in (None, a.member)))
+        answers = member_match.every_answer(
+            [self._customer_side(c, claimed) for c in customers.values()], [self._member_side(m, claimed) for m in by_key.values()],
+            answered=self.answered)
+        own = [a for a in answers if gid in (None, a.customer) and key in (None, a.member)]
+        return MatchLook(customers, by_key, member_match.unsettled(own, [(a.customer, a.member) for a in own if a.result == member_match.LINK]))
 
-    def _after_an_undo(self, answer: member_match.Answer) -> member_match.Answer:
-        """A link of either side was undone, with another partner: that one
-        fitted too, so the sync asks and never links the side by itself."""
+    def look_everybody(self, customers: Mapping[str, ShopifyCustomer], members: Iterable[Ac2Member]) -> tuple[MatchLook, tuple[Ac2Member, ...]]:
+        """#268 row 84: the rule on both whole lists (every answer; the caller
+        settles them with the links it makes), and the members whose number is
+        on two records. Those two cannot be told apart, so neither
+        links and each still counts as a second candidate. With the whole
+        lists at hand a link to a record that is inactive or no longer there
+        shows too."""
 
-        if answer.result == member_match.LINK and self.ledger.undone_links(answer.customer, answer.member):
-            return replace(answer, result=member_match.ASK, code=member_match.SECOND_CANDIDATE)
-        return answer
+        by_key: dict[str, Ac2Member] = {}
+        twice: dict[str, list[Ac2Member]] = {}
+        for member in members:
+            key = member_no_key(member.member_no)
+            if by_key.setdefault(key, member).member_no != member.member_no:
+                twice.setdefault(key, [by_key[key]]).append(member)
+        for key in twice:
+            del by_key[key]
+        active = {key for key, member in by_key.items() if (member.is_active or "").strip() == "T"} | set(twice)
+        sides = [self._member_side(m, customers=customers.keys()) for m in by_key.values()]
+        sides += [replace(self._member_side(m), key=f"{key}\n{m.member_no}", link=member_match.LINKED) for key, found in twice.items() for m in found]
+        answers = member_match.every_answer([self._customer_side(c, members=active) for c in customers.values()], sides, answered=self.answered)
+        return MatchLook(customers, by_key, tuple(a for a in answers if a.member in by_key)), tuple(m for found in twice.values() for m in found)
 
     def compare(self, customer: ShopifyCustomer, member: Ac2Member) -> member_match.Answer | None:
         """The rule on this one pair's own data: nothing else read, no answer
@@ -5834,25 +5986,249 @@ class MatchDesk:
         plain = [match_customer(customer, refused_domains=self.domains)], [match_member(member, refused_domains=self.domains)]
         return next(iter(member_match.decide(*plain)), None)
 
-    def _customer_side(self, customer: ShopifyCustomer, claimed: Collection[tuple[str, str]] = ()) -> member_match.Side:
-        gid = customer.gid
-        partner = self.claims.by_gid.get(gid)
-        link = self._link_state(self.ledger.reader_link_for(gid=gid), "created_in_ac2", partner is not None and (gid, partner) not in claimed)
-        return match_customer(customer, refused_domains=self.domains, link=link, ours=self.ledger.made_by_us(gid=gid))
+    def _customer_side(self, customer: ShopifyCustomer, claimed: Collection[tuple[str, str]] = (), *,
+                       members: Collection[str] | None = None) -> member_match.Side:
+        """``members``: the keys of every active member, when they are known."""
 
-    def _member_side(self, member: Ac2Member, claimed: Collection[tuple[str, str]] = ()) -> member_match.Side:
+        gid = customer.gid
+        partner, row = self.claims.by_gid.get(gid), self.ledger.reader_link_for(gid=gid)
+        link = self._link_state(row, "created_in_ac2", partner is not None and (gid, partner) not in claimed,
+                                gone=row is not None and members is not None and row["member_no_key"] not in members)
+        return replace(match_customer(customer, refused_domains=self.domains, link=link, ours=self.ledger.made_by_us(gid=gid)),
+                       was_undone=self.ledger.was_undone(gid=gid))
+
+    def _member_side(self, member: Ac2Member, claimed: Collection[tuple[str, str]] = (), *,
+                     customers: Collection[str] | None = None) -> member_match.Side:
+        """``customers``: every online customer, when they are known."""
+
         key = member_no_key(member.member_no)
-        partner = self.claims.by_key.get(key)
-        link = self._link_state(self.ledger.reader_link_for(key=key), "created_in_shopify", partner is not None and (partner, key) not in claimed)
-        return match_member(member, refused_domains=self.domains, link=link, ours=self.ledger.made_by_us(key=key))
+        partner, row = self.claims.by_key.get(key), self.ledger.reader_link_for(key=key)
+        link = self._link_state(row, "created_in_shopify", partner is not None and (partner, key) not in claimed,
+                                gone=row is not None and customers is not None and row["customer_gid"] not in customers)
+        return replace(match_member(member, refused_domains=self.domains, link=link, ours=self.ledger.made_by_us(key=key)),
+                       was_undone=self.ledger.was_undone(key=key))
 
     @staticmethod
-    def _link_state(row: sqlite3.Row | None, partner_made: str, claimed_elsewhere: bool) -> str:
+    def _link_state(row: sqlite3.Row | None, partner_made: str, claimed_elsewhere: bool, *, gone: bool) -> str:
         """``partner_made``: the origin of a link whose other side we made."""
 
         if row is None:
             return member_match.LINKED if claimed_elsewhere else member_match.NOT_LINKED
-        return member_match.LINKED_TO_OURS if row["origin"] == partner_made else member_match.LINKED
+        if row["origin"] == partner_made:
+            return member_match.LINKED_TO_OURS
+        return member_match.LINKED_TO_GONE if gone else member_match.LINKED
+
+
+# #268 row 84: the daily look at everybody without a link.
+LOOK_FROM_HOUR = 5  # Singapore time: the first run from here on, so before the 06:00 creates
+LOOK_MAX_LINKS = 20  # more sure pairs than this on one day: none is linked, and an alert
+LOOK_SECONDS = 300  # both lists read, or the look is not complete; a run has 520 seconds in all
+LOOK_REST = timedelta(hours=1)  # after a look that never came back (the run was stopped), so other runs get their turn
+LOOK_FIRST_MARK, LOOK_DONE_MARK = "match_everybody_first_at", "match_everybody_done_at"
+LOOK_STARTED_MARK, LOOK_TOLD_MARK = "match_everybody_started_at", "match_everybody_told_day"
+LOOK_HELD_MARK = "match_everybody_held"  # the refs of the waiting sign-ups whose sure pair was not linked
+LOOK_WAITING_CODE = "match_everybody_waiting"
+LOOK_LIST_SCHEMA = "xb.member_sync.match_everybody_list.v1"
+
+
+class LookNotComplete(dl.DirectLocalError):
+    """One of the two lists was not read to its end, or not in time."""
+
+
+class EverybodyLook:
+    """#268 row 84: once a day the matching rule on every member and every
+    online customer, for the pairs no sign-up and no new member leads to: two
+    old records, or a record corrected later. It links the sure pairs and
+    keeps the questions; it writes nothing in AutoCount or Shopify and never
+    changes a link. Part of a list decides nothing: every link or none."""
+
+    def __init__(self, engine: "SyncEngine"):
+        self.engine, self.ledger, self.desk = engine, engine.ledger, engine.desk
+        self.timer: Callable[[], float] = time.monotonic
+
+    # -- when --------------------------------------------------------------------
+    def _this_morning(self) -> datetime:
+        """The last time the look fell due."""
+
+        due = self.ledger.now().astimezone(SGT).replace(hour=LOOK_FROM_HOUR, minute=0, second=0, microsecond=0)
+        return due if due <= self.ledger.now() else due - timedelta(days=1)
+
+    def _mark(self, name: str) -> datetime | None:
+        value = self.ledger.watermark(name)
+        return None if value is None else dl.parse_ts(value)
+
+    def _set_mark(self, name: str, value: str) -> None:
+        with self.ledger.tx() as conn:
+            self.ledger.set_watermark(conn, name, value)
+
+    def covers(self, gid: str, signed_up: datetime) -> bool:
+        """A complete look has started since this sign-up and since the last
+        05:00, and it left no sure pair of this person without a link."""
+
+        done, held = self._mark(LOOK_DONE_MARK), (self.ledger.watermark(LOOK_HELD_MARK) or "").split("|")
+        return done is not None and done >= max(signed_up, self._this_morning()) and self.ledger.ref("c", gid) not in held
+
+    def run_when_due(self) -> None:
+        """The run's look: at the first run from 05:00, and again at each
+        next run until one is complete. Never the first look of all: that one
+        is made by hand, because its questions are many and old."""
+
+        now, done, started = self.ledger.now(), self._mark(LOOK_DONE_MARK), self._mark(LOOK_STARTED_MARK)
+        summary = self.engine.summary
+        if self._mark(LOOK_FIRST_MARK) is None:
+            self._tell_once_a_day("match_everybody_first_look_missing")
+            return
+        if done is not None and done >= self._this_morning():
+            return
+        if started is not None and now - started < LOOK_REST:
+            summary.count("match_everybody_rests")
+            return
+        if not self.engine._rule_ready():
+            return
+        self._set_mark(LOOK_STARTED_MARK, dl.ts(now))
+        try:
+            look, _seconds = self.read()
+            links = self.links(look)
+            if len(links) > LOOK_MAX_LINKS:
+                self._tell_once_a_day("match_everybody_too_many_links")
+                links = []
+            self.keep(look, links, self.questions(look, links), started=now)
+        except (dl.DirectLocalError, OSError, sqlite3.Error) as exc:
+            code = exc.code if isinstance(exc, dl.DirectLocalError) else "storage_failed"
+            summary.count("match_everybody_stopped_by_" + re.sub(r"[^a-z0-9_]", "_", code)[:36])
+            self._tell_once_a_day("match_everybody_not_complete")
+        with self.ledger.tx() as conn:  # it came back (else ``LOOK_REST``): the next run may try again at once
+            conn.execute("DELETE FROM watermarks WHERE name = ?", (LOOK_STARTED_MARK,))
+
+    def _tell_once_a_day(self, code: str) -> None:
+        day, told = self.engine._today_sgt(), self.ledger.watermark(LOOK_TOLD_MARK) or ""
+        codes = told.split("|")[1:] if told.startswith(day) else []
+        if code in codes:
+            self.engine.summary.count(code)
+            return
+        self.engine.summary.alert(code)
+        self._set_mark(LOOK_TOLD_MARK, "|".join([day, *codes, code]))
+
+    # -- the look ----------------------------------------------------------------
+    def read(self) -> tuple[MatchLook, int]:
+        """Both whole lists and what the rule says, with the seconds it took."""
+
+        begun = self.timer()
+
+        def left() -> float:
+            seconds = LOOK_SECONDS - (self.timer() - begun)
+            if seconds <= 0:
+                raise LookNotComplete("match_everybody_time_limit")
+            return seconds
+
+        class InTime:
+            @staticmethod
+            def member_scan(after: str) -> list[Ac2Member]:
+                left()
+                return self.engine.ac2.member_scan(after)
+
+        members = scan_all_members(InTime)
+        customers = {c.gid: c for c in self.engine.shopify.all_customers(self.engine.config.birthday_month_metafield, seconds=left())}
+        left()
+        if not members or not customers:
+            raise LookNotComplete("match_everybody_list_empty")
+        look, twice = self.desk.look_everybody(customers, members)
+        for member in twice:
+            self.engine.summary.alert(MATCH_UNREADABLE_CODE, self.ledger.ref("m", member_no_key(member.member_no)), member_no=member.member_no)
+        self.engine.summary.counts.update({"match_everybody_members_read": len(members), "match_everybody_customers_read": len(customers)})
+        return look, round(self.timer() - begun)
+
+    def links(self, look: MatchLook) -> list[tuple[str, Ac2Member]]:
+        """The sure pairs that nothing in the ledgers holds back."""
+
+        found = [(a.customer, look.members[a.member]) for a in look.answers if a.result == member_match.LINK]
+        return [(gid, member) for gid, member in found if link_blocker(self.ledger, self.desk.claims, gid, member.member_no) is None]
+
+    def _waiting(self) -> set[str]:
+        """The sign-ups that have no member yet and are still looked at."""
+
+        return {row["customer_gid"] for row in self.ledger.conn.execute("SELECT customer_gid FROM shopify_pending WHERE state = 'PENDING'")}
+
+    def questions(self, look: MatchLook, links: Collection[tuple[str, Ac2Member]]) -> list[member_match.Answer]:
+        """What to ask beside these links, without the pairs that wait for an
+        answer already. An inactive record, or one of a type that never links,
+        is asked about only for a waiting sign-up, or it would get a second
+        record; for others it is looked at again every day."""
+
+        asked, waiting = self.ledger.asked_pairs(), self._waiting()
+        return [a for a in member_match.unsettled(look.questions, [(gid, member_no_key(m.member_no)) for gid, m in links])
+                if (a.customer, a.member) not in asked and (a.code != member_match.RECORD_NOT_ACTIVE or a.customer in waiting)]
+
+    def keep(self, look: MatchLook, links: Collection[tuple[str, Ac2Member]], questions: Iterable[member_match.Answer], *, started: datetime) -> None:
+        """The questions first: a question that cannot be kept stops the look
+        before any link. Then every link and the mark that this look is
+        complete, together or not at all. The first look of all is made by
+        hand: its questions are the backlog, but for a person who waits."""
+
+        first, waiting, summary = self._mark(LOOK_FIRST_MARK) is None, self._waiting(), self.engine.summary
+        for answer in questions:
+            customer, member = look.customers[answer.customer], look.members[answer.member]
+            self.ledger.record_missed_match(
+                answer.customer, member.member_no, answer.question, signed_up=customer.registration_at or customer.created_at,
+                member_created=member.created_at, names_match=answer.name in (member_match.CLOSE, member_match.PART),
+                backlog=first and answer.customer not in waiting)
+            if not first:
+                self.ledger.leave_backlog(answer.customer, answer.member)  # an old question, open again for a new reason
+            summary.count(answer.question, self.ledger.ref("c", answer.customer))
+        linked = {gid for gid, _member in links}
+        held = {self.ledger.ref("c", a.customer) for a in look.answers if a.result == member_match.LINK and a.customer in waiting - linked}
+        with self.ledger.tx() as conn:
+            for gid, member in links:
+                self.ledger.add_link(conn, gid, member.member_no, "matched", MATCH_RULE_LINK_CODE)
+                conn.execute("UPDATE shopify_pending SET state = 'DONE', code = ?, updated_at = ? WHERE customer_gid = ?",
+                             (MATCH_RULE_LINK_CODE, dl.ts(self.ledger.now()), gid))
+            self.ledger.set_watermark(conn, LOOK_DONE_MARK, dl.ts(started))
+            self.ledger.set_watermark(conn, LOOK_HELD_MARK, "|".join(sorted(held)))
+            if first:
+                self.ledger.set_watermark(conn, LOOK_FIRST_MARK, dl.ts(started))
+        for _gid, member in links:
+            summary.count(MATCH_RULE_LINK_CODE, self.ledger.ref("m", member_no_key(member.member_no)), "link")
+        summary.count("match_everybody_done")
+
+    # -- by hand -------------------------------------------------------------------
+    def by_hand(self, *, apply: bool, max_links: int, report: "ImportReport") -> dict[str, Any]:
+        """``match-everybody``: counts, the time it took and one private list
+        on this PC. Dry run by default. ``apply`` writes only when there are
+        at most ``max_links`` sure pairs, the number a person agreed to."""
+
+        started = self.ledger.now()
+        why = self.desk.not_ready()
+        if why is not None:
+            raise dl.DirectLocalError(f"{MATCH_NOT_READY_CODE}_{why}")
+        if self.ledger.watermark(INITIAL_LINK_DONE_MARK) is None:
+            raise dl.DirectLocalError("initial_link_not_complete")
+        look, seconds = self.read()
+        links = self.links(look)
+        questions = self.questions(look, links)
+        name = f"match-everybody-{started.astimezone(SGT).strftime('%Y%m%d-%H%M%S')}-{'apply' if apply else 'dry'}.json"
+        report.write_report(report.report_path(None, name), {
+            "schema": LOOK_LIST_SCHEMA, "mode": "apply" if apply else "dry_run", "started_at": dl.ts(started),
+            "links": [self._line(look, a) for a in look.answers if (a.customer, a.member) in {(gid, member_no_key(m.member_no)) for gid, m in links}],
+            "questions": [self._line(look, a) for a in questions]})
+        too_many = len(links) > max_links
+        codes = [a.question for a in questions]
+        result = {"status": "ok", "mode": "apply" if apply else "dry_run", "result": "too_many_links" if too_many else "done" if apply else "would_do",
+                  "members_read": self.engine.summary.counts["match_everybody_members_read"],
+                  "customers_read": self.engine.summary.counts["match_everybody_customers_read"], "links": len(links), "max_links": max_links,
+                  "questions": len(questions), "questions_by_code": {code: codes.count(code) for code in sorted(set(codes))},
+                  "first_look": self._mark(LOOK_FIRST_MARK) is None, "seconds": seconds, "alerts": list(self.engine.summary.alerts), "list_file": name}
+        if apply and not too_many:
+            self.keep(look, links, questions, started=started)
+        return result
+
+    def _line(self, look: MatchLook, answer: member_match.Answer) -> dict[str, Any]:
+        """One pair on the private list: the two numbers to open the records
+        with, the refs of ``link-pair``, and how the two compare."""
+
+        member = look.members[answer.member]
+        return {"customer_id": answer.customer.rsplit("/", 1)[-1], "member_no": member.member_no, "customer_ref": self.ledger.ref("c", answer.customer),
+                "member_ref": self.ledger.ref("m", answer.member), "case_ref": self.ledger.ref("c", f"match:{answer.customer}:{answer.member}"),
+                "code": answer.code, "email": answer.email, "mobile": answer.mobile, "name": answer.name}
 
 
 class ShopifyCreateRejected(dl.DirectLocalError):
@@ -5894,6 +6270,17 @@ REGISTRATIONS_QUERY = """query XbMemberSyncRegistrations($first: Int!, $after: S
     nodes { """ + _CUSTOMER_FIELDS + """ }
   }
 }"""
+# #268 row 84: every customer, for the daily look at everybody. In ID order, so a
+# customer changed during the read keeps its place and none is skipped. Cost
+# (shopify.dev: an object 1, a connection sized by ``first``, a query at most
+# 1,000): 5 for each customer, so 100 a page.
+CUSTOMERS_QUERY = """query XbMemberSyncCustomers($first: Int!, $after: String, $birthdayNamespace: String!, $birthdayKey: String!) {
+  customers(first: $first, after: $after, sortKey: ID) {
+    pageInfo { hasNextPage endCursor }
+    nodes { """ + _CUSTOMER_FIELDS + """ }
+  }
+}"""
+CUSTOMERS_PAGE_SIZE = 100
 CUSTOMER_QUERY = """query XbMemberSyncCustomer($id: ID!, $birthdayNamespace: String!, $birthdayKey: String!) {
   customer(id: $id) { """ + _CUSTOMER_FIELDS + """ }
 }"""
@@ -5929,7 +6316,7 @@ CONSENT_QUERY = """query XbMemberSyncMarketingStates($id: ID!) {
 }"""
 FORMS_CURSOR_MAX = 1024
 FORMS_SEARCH_RE = re.compile(r"^tag:'xb-form-signup' AND updated_at:>='[0-9]{4}-[0-9]{2}-[0-9]{2}'$")
-SYNC_READ_QUERIES = frozenset({direct.SESSION_QUERY, REGISTRATIONS_QUERY, CUSTOMER_QUERY, PHONE_LOOKUP_QUERY, EMAIL_LOOKUP_QUERY, FORMS_QUERY,
+SYNC_READ_QUERIES = frozenset({direct.SESSION_QUERY, REGISTRATIONS_QUERY, CUSTOMERS_QUERY, CUSTOMER_QUERY, PHONE_LOOKUP_QUERY, EMAIL_LOOKUP_QUERY, FORMS_QUERY,
                                CONSENT_QUERY})
 
 
@@ -6034,6 +6421,32 @@ class SyncShopifyClient(direct.ShopifyDirectClient):
             if not isinstance(after, str) or not after:
                 raise direct.ShopifyDirectError("shopify_response_shape_invalid")
         return customers, False
+
+    def all_customers(self, birthday: Mapping[str, str], *, seconds: float) -> list[ShopifyCustomer]:
+        """#268 row 84: every customer, or an error; never part of the list.
+        A list this long has to wait for Shopify's rate limit many times, so
+        each page has its own wait budget and ``seconds`` bounds the whole."""
+
+        customers: list[ShopifyCustomer] = []
+        after, waited, deadline = None, self.stats.wait_seconds, self._deadline
+        self._deadline = self._monotonic() + seconds
+        try:
+            while True:
+                self.stats.wait_seconds = 0
+                data = self.execute(CUSTOMERS_QUERY, {"first": CUSTOMERS_PAGE_SIZE, "after": after, "birthdayNamespace": birthday["namespace"],
+                                                      "birthdayKey": birthday["key"]})
+                page = data.get("customers")
+                if not isinstance(page, dict) or not isinstance(page.get("nodes"), list) or not isinstance(page.get("pageInfo"), dict):
+                    raise direct.ShopifyDirectError("shopify_response_shape_invalid")
+                customers.extend(_customer_from_node(node) for node in page["nodes"])
+                more, cursor = page["pageInfo"].get("hasNextPage"), page["pageInfo"].get("endCursor")
+                if more is False:
+                    return customers
+                if more is not True or not isinstance(cursor, str) or not cursor or cursor == after:
+                    raise direct.ShopifyDirectError("shopify_response_shape_invalid")
+                after = cursor
+        finally:
+            self.stats.wait_seconds, self._deadline = waited, deadline
 
     def forms_page(self, search: str, after: str | None) -> tuple[list[tuple[FormsCustomer, str]], bool]:
         """#155 FH1b: one page of the forms read after ``after`` (None: from
@@ -7867,7 +8280,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("command", choices=("check-config", "init", "run", "status", "check-credential", "initial-link", "digest", "probe",
                                             "backfill-registrations", "coverage", "backfill-members", "backfill-members-report",
                                             "link-void-readers-ready", "void-import-link", "missed-matches", "dismiss-missed-match",
-                                            "links", "link-pair", "match-look", "link-undo-readers-ready", "member-number-count",
+                                            "links", "link-pair", "match-look", "match-everybody", "link-undo-readers-ready", "member-number-count",
                                             "import-sitting", "import-sitting-status", "import-sitting-end"))
     parser.add_argument("--config", required=True)
     parser.add_argument("--apply", action="store_true", help="initial-link (needs initial_link_enabled), backfill-registrations (needs "
@@ -7893,6 +8306,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--owner-word", help="link-pair (with match_rule_enabled): the decision record that names this pair, INT-AUT...-...")
     parser.add_argument("--last3", help="links: only links whose member number or Shopify customer ID ends in these 3 characters; "
                         "match-look: the members to look at, by the last 3 characters of their number")
+    parser.add_argument("--max-links", type=int, default=LOOK_MAX_LINKS, help="match-everybody: with more sure pairs than this nothing is written "
+                        f"(1 to 1000; default {LOOK_MAX_LINKS}, as every morning)")
     parser.add_argument("--undo", action="store_true", help="link-pair: undo the link of this pair instead, however it was made (dry run unless --apply)")
     parser.add_argument("--out", help="backfill-members-report: the report's file name inside the state root's import_reports folder (never a path or stdout)")
     # #268 PR-B (I3).
@@ -7971,6 +8386,11 @@ def main(argv: list[str] | None = None) -> int:
             if not isinstance(args.customer_ref, str) or not _REF_RE["c"].fullmatch(args.customer_ref) \
                     or not isinstance(args.member_ref, str) or not _REF_RE["m"].fullmatch(args.member_ref):
                 raise dl.DirectLocalError("link_pair_ref_invalid")
+        if args.command == "match-everybody":
+            if args.apply and not config.match_rule_enabled:
+                raise dl.DirectLocalError("match_rule_disabled")
+            if not 1 <= args.max_links <= 1000:
+                raise dl.DirectLocalError("match_everybody_max_invalid")
         if args.command in ("link-pair", "match-look"):
             link_pair_claims = load_claim_links(config)
             if link_pair_claims is None:
@@ -8056,6 +8476,15 @@ def main(argv: list[str] | None = None) -> int:
                 engine = build_real_engine(config, ledger, environ=os.environ)
                 engine.shopify.create_enabled = False
                 _emit(match_look(ledger, config, shopify=engine.shopify, ac2=engine.ac2, claims=link_pair_claims, last3=args.last3))
+            elif args.command == "match-everybody":
+                # #268 row 84: Shopify and AutoCount reads only; links and questions in this PC's own ledger.
+                check_binding(ledger.meta(), config)
+                engine = build_real_engine(config, ledger, environ=os.environ)
+                engine.shopify.create_enabled = False
+                result = engine.everybody.by_hand(apply=args.apply, max_links=args.max_links, report=ImportReport(root))
+                _emit(result)
+                if result["result"] == "too_many_links" or result["alerts"]:
+                    return 3
             elif args.command == "initial-link":
                 result = build_real_engine(config, ledger, environ=os.environ).initial_link(apply=args.apply)
                 _emit(result)
