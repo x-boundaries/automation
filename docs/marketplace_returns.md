@@ -168,6 +168,86 @@ An order that still waits for its amounts, or that only AutoCount has, is not in
 
 **It writes nothing when the money does not add up:** an order, or a month more than 5 cents away from its net sales figure. See [When it stops](#when-it-stops).
 
+### The payment reports line by line
+
+Every run adds one more key to `marketplace_net_sales.json`: `payment_reports`. It has every money line of SiteGiant's two payment reports, per month, channel and order, and the steps from SiteGiant's payout to our net sales. It needs no option. The rest of the file stays as it is. **Status:** the Performance Hub does not show it yet. A page for it is built from this section.
+
+**SiteGiant's lines are never corrected.** The totals of the columns are the totals of SiteGiant's own report to the cent. What we count in another way is a step of its own, with its reason and its orders.
+
+All amounts are cents with GST. This example has made-up orders:
+
+```json
+"payment_reports": {
+  "version": 1,
+  "gst_percent": 9,
+  "not_included": ["Shopee and Lazada ads", "campaign and marketing packages", "Lazada's programme fee", "vouchers that are repaid to the platform"],
+  "order_columns": ["number", "day", "status", "payout", "fees", "affiliate", "shipping", "other", "unpaid_shipping", "sale", "difference", "net_sale", "why", "note", "amounts"],
+  "months": [{
+    "month": "2026-11",
+    "platform": "Shopee",
+    "read_on": "2027-01-31",
+    "columns": [["Transaction Fee (SGD)", "fees", -1], ["Commission Fee (SGD)", "fees", -1], ["Shopee Payout Amount (SGD)", "payout", 0]],
+    "without_amounts": ["AMS Commission Fee (SGD)"],
+    "totals": [327, 1472, 14551],
+    "steps": [
+      {"step": "payout", "says": "Payout in SiteGiant's payment report", "cents": 14551, "orders": 2, "total": false},
+      {"step": "fees", "says": "Commission, payment, service and programme fees", "cents": 1799, "orders": 2, "total": false},
+      {"step": "affiliate", "says": "Affiliate commission", "cents": 0, "orders": 0, "total": false},
+      {"step": "shipping", "says": "Shipping, less what the buyer and the platform paid", "cents": 0, "orders": 0, "total": false},
+      {"step": "other", "says": "Adjustments, corrections and claims", "cents": 0, "orders": 0, "total": false},
+      {"step": "sale", "says": "Sale in SiteGiant's payment report, after the refunds it shows", "cents": 16350, "orders": 2, "total": true},
+      {"step": "difference", "says": "refund only on the return list", "cents": -5450, "orders": 1, "total": false},
+      {"step": "net_sale", "says": "Our net sales with GST", "cents": 10900, "orders": 1, "total": true},
+      {"step": "gst", "says": "GST", "cents": -900, "orders": null, "total": false},
+      {"step": "net_sales", "says": "Net sales, as the month has them now", "cents": 10000, "orders": null, "total": true}
+    ],
+    "orders": [
+      ["2611EXAMPLE001", "2026-11-10", "Completed", 9701, 1199, 0, 0, 0, 0, 10900, 0, 10900, "", "", [218, 981, 9701]],
+      ["2611EXAMPLE002", "2026-11-12", "Completed", 4850, 600, 0, 0, 0, 0, 5450, -5450, 0, "refund only on the return list", "refund only on the return list -50.00", [109, 491, 4850]]
+    ],
+    "twice": []
+  }]
+}
+```
+
+| Name | What it is |
+| --- | --- |
+| `not_included` | Costs that SiteGiant does not have, so they are in no line. Whoever shows these figures must say so |
+| `read_on` | No order of the month is from an older export than this day |
+| `columns` | Each money column that has an amount: its name in SiteGiant, the step it belongs to, and what its amount does to the payout: 1 adds, -1 comes off (Shopee shows a charge as a plus), 0 nothing |
+| `without_amounts` | The money columns of the report that are 0 for every order |
+| `totals` | The total of each of `columns`, in the same order |
+| `steps` | From the payout to our net sales, in this order. A step with `"total": true` is where the ones before it lead, the others are added up. `orders` is the number of orders behind a step |
+| `orders` | Every order of the month in the report, also a cancelled one, by the names in `order_columns`. `amounts` has its amounts in the order of `columns`, as SiteGiant shows them |
+| `twice` | The second row of an order that one report has twice, in the same way |
+
+- **A column belongs to a step** or is one of these: `sale`, `refund` and `rebate` are parts of Lazada's sale (Shopee's report has only the refund and the rebate). `payout` is Shopee's payout; Lazada's report has no such column, and its payout is the total of all its lines. `information` is in no step, for example a voucher that Shopee paid for.
+- **The orders behind a step** are the ones whose amount under the name of the step is not 0. For a `difference` the order's `why` is also the `says` of the step.
+- **`twice`** as a step is there only when the report has an order twice. SiteGiant's totals count both rows, our net sales one.
+- **`unpaid_shipping`** as a step is there only when a cancelled Shopee order still shows the buyer's shipping. It is in the shipping column, but in no payout.
+- **`gst`** also has the rounding: an order is a whole cent, the month is rounded once. The last step is the month's figure in the same file, with what changed after it was Confirmed.
+- **`note`** is there for an order with a difference or an adjustment. Its amounts are without GST unless it says so.
+
+**Why an order's net sale is not the sale in SiteGiant's report** (`why`):
+
+| Reason | What it means |
+| --- | --- |
+| `refund only on the return list` | The refund came after the payout. The payment report still has the whole sale |
+| `taken back by Shopee, not shown in SiteGiant` | Only [Shopee's own files](#shopees-own-files-an-extra-check) show it |
+| `refund that SiteGiant has as an adjustment: ...` | It is out of the payout already, as an adjustment, so it is under `other` too. This is no money that SiteGiant does not know |
+| `the order came back whole, and Lazada's report still holds a part of it` | Lazada takes a return back in steps |
+| `no amounts in SiteGiant's report after the return time: ...` | SiteGiant never got the amounts, so AutoCount's net sale is used |
+
+An order that waits for its amounts has a difference of 0 and counts as 0. An order that only AutoCount has is in no payment report, so it is not here.
+
+**Affiliate commission that Shopee took later** is an adjustment in SiteGiant's report, so here it is under `other`. The [margin per item](#margin-per-item) counts it as affiliate commission. The total of the charges is the same.
+
+**Earlier months** stay as the run that read them last found them. `reported.json` keeps them. A month that was last read before the tool had this key comes in when it is read again.
+
+**Going back to an older version of the tool:** it refuses a `reported.json` with this key. Go on from the result folder of the last run before the change.
+
+**It writes nothing when the money does not add up,** in an order or in a month. See [When it stops](#when-it-stops).
+
 ### What it writes
 
 | File | What it holds |
@@ -181,8 +261,8 @@ An order that still waits for its amounts, or that only AutoCount has, is not in
 | `not_final.csv` | What can still move, per month and channel: the number of orders, the amount, and whether it is `taken out` of the net sales figure, `still in` it or `not in it yet`. No line means that these exports show nothing open, as long as the screen shows no `CHECK` line and the exit code is 0. A buyer can still start a new return, so it does not mean that the month can never change |
 | `shopee_own_files.csv` | Every Shopee order for which Shopee's own files show money taken back, or differ from each other: the amount, what it is, and what came off net sales for it |
 | `late_changes.csv` | Every order whose net sale is not what the last run reported, and what changed |
-| `marketplace_net_sales.json` | The same figures and marks for the Performance Hub, page Sales & margin, view Marketplace net sales. Copy it into the finance folder that the Hub reads; this tool does not copy it, [the weekly job](#the-weekly-job) does. It also says from and up to which day Shopee's own files were checked. With `--sales-feed` it has the [margin per item](#margin-per-item) too. It has order numbers and cost, so finance only |
-| `reported.json` | What this run reported, what is Confirmed, the Shopee coins known so far, what Shopee's own files showed, each order's money in SiteGiant, and a checksum of each SiteGiant file that this run and the runs before it read, for the next run. Do not edit it |
+| `marketplace_net_sales.json` | The same figures and marks for the Performance Hub, page Sales & margin, view Marketplace net sales. Copy it into the finance folder that the Hub reads; this tool does not copy it, [the weekly job](#the-weekly-job) does. It also says from and up to which day Shopee's own files were checked. It has [the payment reports line by line](#the-payment-reports-line-by-line), and with `--sales-feed` the [margin per item](#margin-per-item) too. It has order numbers and cost, so finance only |
+| `reported.json` | What this run reported, what is Confirmed, the Shopee coins known so far, what Shopee's own files showed, each order's money in SiteGiant, every line of its payment reports, and a checksum of each SiteGiant file that this run and the runs before it read, for the next run. Do not edit it |
 
 The screen shows counts and dates only. Exit codes are the same as for the other check: 0 every order has a reason, 1 at least one has none, 2 stopped and nothing written.
 
@@ -314,6 +394,7 @@ An order with several causes is named after its return, and the note lists each 
 - **`the margin feed was read on <day>`, or `the margin feed and its sales files do not have the same items`:** the feed and the `sales_lines` files are not of the same night. Copy both again.
 - **A message about the list of goods received back:** it names the file, and the row when one is wrong. Read the list from AutoCount again. **`the day in its name is still to come`:** give the file the day it was made in its name.
 - **`the items of ... do not add up`, or `the items of <month> are ... away from the month's net sales`:** a fault in the tool, not in the files. Nothing was written. Run without `--sales-feed` until it is found.
+- **`SiteGiant's lines of <channel> order ... do not add up in <month>`, or `the orders of <month> are not the month's net sales`:** the lines of [a payment report](#the-payment-reports-line-by-line) do not lead to our net sales. A fault in the tool, not in the files. Nothing was written, and no option leaves this part out.
 
 These `CHECK` lines on the screen do not stop the run:
 
@@ -380,6 +461,7 @@ The seven files as downloaded, with one more file, `pulled_files.json`, that say
 - The two payment reports are there for each of the three months, and the return list once. The example shows only one month.
 - **`on_screen`** is the number of orders above the payment report, and the number on the tab of the return list.
 - **`sha256`** in PowerShell: `(Get-FileHash shopee_12.zip).Hash.ToLower()`.
+- **Empty the folder first,** `pulled_files.json` too. When the list of an earlier set is still there beside a new or changed file, the job stops with `list_missing`: the new files have no list yet.
 
 **The order of the exports** is a rule for whoever pulls the files, a person or a script:
 
@@ -438,7 +520,7 @@ The screen has one plain sentence and a code. Exit code 0 is done, 1 not done, 2
 | Code | What to do |
 | --- | --- |
 | `no_files`, `receipt_invalid`, `set_incomplete`, `file_...`, `wrong_report`, `wrong_month`, `empty_report`, `rows_differ`, `fewer_rows`, `old_export`, `already_used` | Export again and put a new set there |
-| `list_missing` | The files are there without `pulled_files.json`. Put it there under exactly that name. Windows can hide a second ending, as in `pulled_files.json.txt` |
+| `list_missing` | The files are there without `pulled_files.json`. Put it there under exactly that name. Windows can hide a second ending, as in `pulled_files.json.txt`. Or the list is still the one of an earlier set, and another or a changed file is beside it: empty the folder, then put the whole new set there with its own list |
 | `incoming_missing` | The path of `incoming_folder` is wrong, or the folder or its drive is gone |
 | `fewer_rows: stock receives` | Read the whole list of goods received from AutoCount again, from 1 August 2026 |
 | `receives_missing` | Put the list of goods received back into its folder, with its day in the name |
@@ -476,7 +558,7 @@ The screen has one plain sentence and a code. Exit code 0 is done, 1 not done, 2
 
 **A visit is due** on Mondays, on the 2nd, and on the 38th day after a month ended, when that month can become Confirmed. It stays due until a new set of files was used, so the next morning makes up for a failure or a PC that was off.
 
-**What it does then:** it runs [the weekly job](#the-weekly-job) on the set in `incoming_folder`. **It does not fetch the files.** Until the step that fetches them is built, somebody puts a set there, and a new [list of goods received back](#the-list-of-goods-received-back) with it. A morning with an empty folder, or only a set that was used before, is no failure: the code is `no_new_files`, nobody is emailed, and the visit stays due.
+**What it does then:** it runs [the weekly job](#the-weekly-job) on the set in `incoming_folder`. **It does not fetch the files.** Until the step that fetches them is built, somebody puts a set there, and a new [list of goods received back](#the-list-of-goods-received-back) with it. A morning with an empty folder, or with nothing but a set that was used before, is no failure: the code is `no_new_files`, nobody is emailed, and the visit stays due. A new or changed file beside the list of a used set is a failure, `list_missing`: [empty the folder first](#the-set-of-files).
 
 **When to export:** on the day of the visit, or at most three days before it (`max_files_age_days`). A set that waits longer for the next visit is refused as `old_export`.
 

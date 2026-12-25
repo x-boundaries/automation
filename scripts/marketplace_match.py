@@ -1100,11 +1100,15 @@ def run_sales(args, today):
         raise MatchError(f"AutoCount holds full orders from {settings.created_from} only, so {sales.months[0]} cannot be compared")
     files = {name: _csv(rows[0], rows[1:]) for name, rows in marketplace_sales.tables(sales).items()}
     margins = _item_margins(args, settings, sales, extract.orders, read_on, data, today) if args.sales_feed else None
-    files[marketplace_sales.NET_SALES_FILE] = _net_sales_file(marketplace_sales.net_sales_json(sales), margins)
+    reports = marketplace_sales.payment_reports_json(sales, _plain(settings.gst_percent))
+    # The figures are the same whatever else is given: that follows.
+    net_sales = marketplace_sales.with_long_parts(json.dumps(marketplace_sales.net_sales_json(sales), indent=1), sitegiant=margins, payment_reports=reports)
+    files[marketplace_sales.NET_SALES_FILE] = net_sales.encode("utf-8")
     files[marketplace_sales.REPORTED_FILE] = sales.to_report(checksums.values()).dump().encode("utf-8")
     _write(out, files)
     _print_sales(sales, data.newest_returns, read_on, again)
     _print_margins(margins)
+    _print_payment_reports(reports, set(map(str, sales.months)))
     return SalesFacts(
         len(sales.failing), sales.confirmed_changes(), [str(month) for month in sales.months_to_run_again()], again,
         bool(args.shopee_files) and not shopee_files.reasons, (shopee_files.first, shopee_files.last),
@@ -1123,16 +1127,12 @@ def _item_margins(args, settings, sales, booked, read_on, data, today):
     split = marketplace_items.item_margins(sales.order_money(), goods_of, received, marketplace_items.ItemRule(settings.gst_percent))
     figures = {(month, platform): entry["net_sales"] for month, platforms in sales.all_months().items() for platform, entry in platforms.items()}
     exported = max((order.exported for order in data.orders.values() if order.exported), default=read_on)
-    gst = settings.gst_percent
-    return marketplace_items.block(split, figures, int(gst) if gst == int(gst) else float(gst), exported, read_on, received)
+    return marketplace_items.block(split, figures, _plain(settings.gst_percent), exported, read_on, received)
 
 
-def _net_sales_file(net_sales, margins):
-    """The file for the Hub. The figures are the same with and without the margins, which follow in one line because they are long."""
-    text = json.dumps(net_sales, indent=1)
-    if margins:
-        text = f'{text[:-2]},\n "sitegiant": {json.dumps(margins, separators=(",", ":"))}\n}}'
-    return (text + "\n").encode("utf-8")
+def _plain(percent):
+    """As JSON can hold it."""
+    return int(percent) if percent == int(percent) else float(percent)
 
 
 def _print_margins(margins):
@@ -1150,6 +1150,16 @@ def _print_margins(margins):
         noted = sum(bool(o["note"]) for o in orders)
         if noted:
             print(f"  {m['month']} {m['platform']}: {noted} order{'' if noted == 1 else 's'} with a note in the file, {differ} of them not equal to SiteGiant's payout")
+
+
+def _print_payment_reports(reports, months):
+    """Only the `months` that this run read. The earlier ones are in the file as they were."""
+    read = [m for m in reports["months"] if m["month"] in months]
+    print(f"SiteGiant's payment reports line by line: {', '.join(f'{m['month']} {m['platform']}' for m in read)}")
+    for m in read:
+        differ = [f"{s['says']} ({s['orders']} order{'' if s['orders'] == 1 else 's'})" for s in m["steps"] if s["step"] in ("twice", "difference")]
+        if differ:
+            print(f"  {m['month']} {m['platform']}, not as in SiteGiant's payment report: {'; '.join(differ)}")
 
 
 def _print_sales(sales, newest_returns, read_on, again):

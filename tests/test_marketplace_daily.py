@@ -217,6 +217,40 @@ class FailureEmailTest(DailyCase):
             path.unlink()
         self.morning("2026-12-17", "no_new_files")
 
+    def test_new_files_beside_a_used_list_are_a_failure(self):
+        """Everything on the list was used, but somebody put another file there, or a new one under an old name (#520 row 151)."""
+        self.started()
+        incoming, told = self.dir / "incoming", []
+        self.pull("2026-12-14")
+        self.morning("2026-12-14", "done")
+        used = (incoming / "returns.xlsx").read_bytes()
+        for self.read_on, name, data in (("2026-12-21", "shopee_new.zip", b"new"), ("2026-12-22", "returns.xlsx", used + b"new"), ("2026-12-23", "returns.xlsx", used)):
+            self.nightly()
+            (incoming / name).write_bytes(data)
+            told.append([(e["kind"], e["code"], e["since"]) for e in self.morning(self.read_on, "list_missing")])
+        self.assertEqual(told, [[], [("files_not_used", "list_missing", "2026-12-21")], []])
+        (incoming / "shopee_new.zip").unlink()
+        self.assertEqual(self.morning("2026-12-23", "no_new_files"), [])
+        self.assertEqual(self.daily_status()["failed_mornings"], 0)
+
+    def test_what_windows_puts_there_is_no_new_file(self):
+        self.started()
+        for name in ("Thumbs.db", "Desktop.ini"):
+            (self.dir / "incoming" / name).write_bytes(b"x")
+        self.morning("2026-12-08", "no_new_files")
+        for path in (self.dir / "incoming").iterdir():
+            path.unlink()
+        (self.dir / "incoming" / "THUMBS.DB").write_bytes(b"x")
+        self.morning("2026-12-08", "no_new_files")
+
+    def test_two_starts_on_one_morning_are_one_failure_of_the_second_kind_too(self):
+        self.failing("2026-12-14", "2026-12-15")
+        self.pull("2026-12-16")
+        with mock.patch.object(weekly.marketplace_match, "run_sales", side_effect=weekly.marketplace_match.MatchError("x")):
+            for _ in range(2):
+                self.assertEqual(self.morning("2026-12-16", "match_stopped"), [])
+        self.assertEqual(self.state()["failed_on"]["match_stopped"], ["2026-12-16"])
+
     def test_a_folder_that_is_not_there_is_a_failure(self):
         """The path or the drive is wrong, so no new export would help."""
         self.started()
@@ -516,6 +550,16 @@ class StatusFileTest(DailyCase):
                 self.assertEqual(self.morning("2026-12-14", "work_folder_error"), [])
                 self.assertEqual(self.daily_status()["exit"], 1)
                 self.assertEqual(len(self.runs()), 1)
+
+    def test_told_codes_that_are_no_list_are_a_broken_state(self):
+        """Read as a text, `file` would count as told once `file_missing` was."""
+        self.started()
+        self.morning("2026-12-08")
+        good = self.state()
+        for told in ("file_missing", {"file_missing": 1}, None):
+            with self.subTest(told):
+                (self.dir / "work" / "daily" / "state.json").write_text(json.dumps({**good, "failures_told": told}), encoding="utf-8")
+                self.assertEqual(self.morning("2026-12-09", "work_folder_error"), [])
 
     def test_no_private_word_leaves_the_job(self):
         """Row 28: no order number, name or path on the screen, in the status or in an email."""

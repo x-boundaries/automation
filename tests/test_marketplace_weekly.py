@@ -304,6 +304,18 @@ class ChainTest(WeeklyCase):
             self.stops("last_run_damaged")
             reported.write_bytes(good)
 
+    def test_a_last_run_without_its_day_is_damaged(self):
+        """Nobody would know which visit it was."""
+        self.started()
+        self.pull("2026-12-14")
+        path = self.dir / "work" / "runs" / "0001-20261207" / "run.json"
+        good = json.loads(path.read_text(encoding="utf-8"))
+        for made_at in (None, "", "soon"):
+            path.write_text(json.dumps({**good, "made_at": made_at}), encoding="utf-8")
+            self.stops("last_run_damaged")
+        path.write_text(json.dumps({key: value for key, value in good.items() if key != "made_at"}), encoding="utf-8")
+        self.stops("last_run_damaged")
+
     def test_a_missing_last_run_is_not_passed_over(self):
         """Also when its result never reached the Hub, or when no run is left at all."""
         self.started()
@@ -775,6 +787,45 @@ class FileCheckTest(WeeklyCase):
         self.entry("Shopee payments", "2026-10").update(sha256=used["sha256"])
         self.receipt()
         self.stops("already_used", where="Shopee payments 2026-10")
+
+    def test_a_used_list_beside_another_or_a_changed_file(self):
+        """Somebody put new files there and left the old list. The folder must be emptied first (#520 row 151)."""
+        self.command("run")
+        self.incoming("Thumbs.db").write_bytes(b"x")
+        self.incoming("DESKTOP.INI").write_bytes(b"x")
+        if sys.platform == "win32":  # there it is one name, whatever its capitals
+            self.incoming("returns.xlsx").rename(self.incoming("RETURNS.XLSX"))
+        self.stops("already_used")
+        for name in ("shopee-2027-01.zip", "pulled_files.json.txt"):
+            self.incoming(name).write_bytes(b"new")
+            self.stops("list_missing")
+            self.stops("list_missing", "check-files")
+            self.incoming(name).unlink()
+        path = self.incoming("shopee-2026-11.zip")
+        used = path.read_bytes()
+        path.write_bytes(used + b"x")
+        self.stops("list_missing")
+        path.write_bytes(used)
+        self.incoming("lazada-2026-11.zip").unlink()  # taken away is not changed
+        self.stops("already_used")
+
+    def test_a_used_file_that_cannot_be_opened_is_named(self):
+        self.command("run")
+        read = Path.read_bytes
+
+        def locked(path):
+            if path == self.incoming("returns.xlsx"):
+                raise PermissionError("in use")
+            return read(path)
+        with mock.patch.object(Path, "read_bytes", locked):
+            self.stops("file_unreadable", where="returns")
+
+    def test_what_windows_puts_in_a_folder_is_no_file(self):
+        for n, name in enumerate(("Thumbs.db", "THUMBS.DB", "Desktop.ini", "desktop.ini")):
+            folder = self.dir / f"folder {n}"
+            folder.mkdir()
+            (folder / name).write_bytes(b"x")
+            self.stops("no_files", "check-files", "--files", str(folder))
 
     def test_a_used_return_list_beside_new_reports(self):
         used = self.incoming("returns.xlsx").read_bytes()
@@ -1322,6 +1373,39 @@ class ShopeeFilesTest(WeeklyCase):
         self.pull("2026-12-21")
         self.command("run")
         self.assertEqual((tree(self.drive), self.status()["shopee_note"]), (before, "used"))
+
+
+class PaymentReportTest(WeeklyCase):
+    """Every money line of SiteGiant's payment reports reaches the Hub's file, and stays there for the months before (#520 row 96)."""
+
+    def reports(self):
+        return {(m["month"], m["platform"]): m for m in self.hub_data()["payment_reports"]["months"]}
+
+    def test_the_hub_gets_them_and_an_earlier_month_stays(self):
+        self.started()
+        self.pull("2026-12-21")
+        self.command("run")
+        october = self.reports()[("2026-10", "Shopee")]
+        self.assertEqual((october["read_on"], october["steps"][-1]["cents"]), ("2026-12-21", next(
+            m["figure"][0] for m in self.hub_data()["months"] if (m["month"], m["platform"]) == ("2026-10", "Shopee"))))
+        self.pull("2027-01-11")  # reads November to January
+        self.command("run")
+        self.assertEqual(self.reports()[("2026-10", "Shopee")], october)
+        self.assertEqual(self.reports()[("2026-11", "Shopee")]["read_on"], "2027-01-11")
+        self.assertEqual(sorted({month for month, _ in self.reports()}), ["2026-10", "2026-11", "2026-12", "2027-01"])
+
+    def test_the_job_goes_on_from_a_run_of_the_tool_before_it(self):
+        self.by_hand()
+        for name in ("reported.json", HUB_NAME):
+            path = self.dir / "by_hand" / name
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            raw.pop("payment_reports")
+            path.write_text(json.dumps(raw), encoding="utf-8")
+        shutil.copyfile(self.dir / "by_hand" / HUB_NAME, self.hub)
+        self.command(*self.start_from())
+        self.pull("2026-12-14")
+        self.command("run")
+        self.assertIn(("2026-11", "Shopee"), self.reports())
 
 
 class MarginTest(WeeklyCase):

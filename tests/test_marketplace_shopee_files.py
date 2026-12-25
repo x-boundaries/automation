@@ -429,6 +429,8 @@ class DeductionTest(OwnFilesCase):
         self.assertEqual((self.result(self.ORDER), self.mark()), (("return not booked", "100.00", "-200.00"), ("Confirmed", "")))
         self.assertEqual(self.own(), [("180.00", self.PART_TAKEN, "200.00")])
         self.assertIn("taken back by Shopee, not shown in SiteGiant -200.00", self.sale(self.ORDER)["Note"])
+        step = next(s for s in self.report()["steps"] if s["step"] == "difference")
+        self.assertEqual((step["says"], step["cents"], step["orders"]), ("taken back by Shopee, not shown in SiteGiant", -21800, 1))
         self.assertEqual(self.sentence(), self.CHECKED)
 
     def test_a_share_that_fits_no_goods_counts_as_the_same_part_of_the_sale(self):

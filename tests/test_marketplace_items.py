@@ -759,10 +759,9 @@ class InputTest(ItemsCase):
         self.run_sales("without", fill=False)
         for path in sorted((self.dir / "without").iterdir()):
             other = (self.dir / "with" / path.name).read_bytes()
-            if path.name == NET_SALES:
-                raw = json.loads(other)
-                del raw["sitegiant"]
-                other = (json.dumps(raw, indent=1) + "\n").encode("utf-8")
+            if path.name == NET_SALES:  # the key is one line, with the comma of the line before it
+                before, _, line = other.partition(b',\n "sitegiant": ')
+                other = before + line[line.index(b',\n "payment_reports": '):]
             self.assertEqual(path.read_bytes(), other, path.name)
         self.assertNotIn("sitegiant", json.loads((self.dir / "without" / NET_SALES).read_text(encoding="utf-8")))
 

@@ -65,6 +65,7 @@ ROUTES = ("folder",)  # an API or a script that pulls the files can come later
 SHOPEE_PAYMENTS, LAZADA_PAYMENTS, RETURNS, RECEIVES = "Shopee payments", "Lazada payments", "returns", "stock receives"
 PAYMENTS = {SHOPEE_PAYMENTS: "Shopee Order No", LAZADA_PAYMENTS: "Lazada Order No"}  # and the column only that report has
 RETURN_NUMBER = "Return SN"
+MADE_BY_WINDOWS = ("desktop.ini", "thumbs.db")  # it puts these into a folder by itself
 MONTHS = marketplace_sales.EARLIER_MONTHS + 1
 MONTH_STARTS_AFTER = timedelta(days=5)  # in the first days of a month its own report is almost empty
 FUTURE = timedelta(minutes=10)
@@ -89,7 +90,7 @@ CODES = {
     "not_a_result": (1, "That folder does not hold the result of a monthly run."),
     "wrong_returns": (1, "That is not a return list that the run by hand read."),
     "no_files": (1, "There is no set of files in the folder."),
-    "list_missing": (1, "There are files in the folder, but their list pulled_files.json is not there or cannot be opened."),
+    "list_missing": (1, "There are files in the folder, but their list pulled_files.json is not there, cannot be opened, or is still the one of an earlier set."),
     "incoming_missing": (1, "The folder for the files from SiteGiant is not there or cannot be opened."),
     "receipt_invalid": (1, "The list of the files is not right."),
     "set_incomplete": (1, "The set must have Shopee's and Lazada's report of the three months and the return list, each once."),
@@ -417,10 +418,33 @@ class PulledFiles:
 
     def _why_no_list(self):
         try:
-            there = any(p.name.lower() not in ("desktop.ini", "thumbs.db") for p in self._folder.iterdir())  # Windows makes these two
+            return "list_missing" if self._names() else "no_files"
         except OSError:
             return "incoming_missing"
-        return "list_missing" if there else "no_files"
+
+    def _names(self):
+        """What is in the folder, in small letters: Windows sees no difference."""
+        return {p.name.lower() for p in self._folder.iterdir()}.difference(MADE_BY_WINDOWS)
+
+    def is_used(self, last):
+        """Whether the good run `last` knows every file on the list.
+
+        Then the list is an old one. Anything beside it in the folder, or a file that is not the one on it any more,
+        is new and has no list yet.
+        """
+        if any(f.checksum not in last.reported.files for f in self.files):
+            return False
+        if self._names() - {RECEIPT_FILE, *(f.name.lower() for f in self.files)} or any(map(self._is_changed, self.files)):
+            raise JobError("list_missing")
+        return True
+
+    def _is_changed(self, f):
+        try:
+            return _sha((self._folder / f.name).read_bytes()) != f.checksum
+        except FileNotFoundError:  # taken away, so nothing new
+            return False
+        except OSError:
+            raise JobError("file_unreadable", f.label) from None
 
     def _read(self, raw):
         if set(raw) != {"schema", "pulled_on", "files"} or raw["schema"] != RECEIPT_SCHEMA or not raw["files"]:
@@ -458,9 +482,9 @@ class PulledFiles:
         self._check_complete(month)
         for f in self.files:
             self._check_checksum(f)
-        known = [f for f in self.files if f.checksum in last.reported.files]
-        if known:
-            raise JobError("already_used", "" if len(known) == len(self.files) else known[0].label)
+        for f in self.files:
+            if f.checksum in last.reported.files:
+                raise JobError("already_used", f.label)
         if not 0 <= (today - self.pulled_on).days <= max_age_days:
             raise JobError("old_export")
         rows, returns, times = {}, set(), set()
@@ -911,6 +935,7 @@ class WeeklyJob:
 
     def check_files(self, folder, month, fewer_ok):
         last, (_, month, pulled) = self._last(), self._sources(folder, month)
+        self._refuse_used(pulled, last)
         self._check(pulled, last, month, fewer_ok)
 
     def run(self, folder, month, fewer_ok, to_hub):
@@ -990,12 +1015,19 @@ class WeeklyJob:
         autocount = AutoCountFiles(self._settings, self._now)
         return autocount, month or autocount.newest_month, PulledFiles(folder or self._settings.incoming_folder)
 
+    @staticmethod
+    def _refuse_used(pulled, last):
+        """Before anything is copied: the copy has only what is on the list."""
+        if pulled.is_used(last):
+            raise JobError("already_used")
+
     def _check(self, pulled, last, month, fewer_ok):
         return pulled.check(month, self._now.date(), self._settings.max_files_age_days, last, fewer_ok)
 
     def _new_result(self, last, folder, month, fewer_ok, keep):
         """(the good run, None), or for a trial (None, its facts)."""
         autocount, month, pulled = self._sources(folder, month)
+        self._refuse_used(pulled, last)
         run, result, raw = self._history.begin(last, self._now.date())
         try:
             pulled = pulled.copy_to(raw)
