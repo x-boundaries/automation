@@ -6,6 +6,7 @@ and writes, under --out-dir:
   finance/sales_margin_feed.json                       the dashboard feed (cost and margin: finance only)
   finance/sales_margin_feed.json.gz                    the same feed bytes, gzipped (readers try it first)
   finance/sales_item_days.json.gz                      per day x channel x item sales, cost and fees (finance only)
+  finance/sales_order_lines.json.gz                    the documents behind it off the marketplace, with cost (finance only)
   finance/<YYYY-MM>/Mkp Margin <Mon YY> - with totals.xlsx       Kar Han's margin workbook
   finance/<YYYY-MM>/Mkp Expenses <Mon YY> - with platform.xlsx   Kar Han's expenses workbook
   sales/sales_lines_<YYYY-MM>.csv                      all sales lines, no cost
@@ -233,13 +234,14 @@ class SalesMarginBuild:
         # The same bytes gzipped (5-6 MB -> well under 1 MB): readers try the .gz first and fall
         # back to the .json, which stays (readers before writers).
         (finance / FEED_GZ_NAME).write_bytes(gzip.compress(feed_body, compresslevel=9, mtime=0))
-        item_days = self._item_days(finance, month_entries)
+        item_days, order_lines = self._item_days(finance, month_entries)
         return {
             "status": "success",
             "as_of_local": self.as_of.isoformat(),
             "months": months,
             "feed": str(feed_path),
             "item_days": item_days,
+            "order_lines": order_lines,
             "workbooks": [e["workbooks"] for e in month_entries],
             "sales_files": written,
             "status_by_month": {e["month"]: {p: e["status"][p]["reason"] for p in e["status"]} for e in month_entries},
@@ -598,9 +600,9 @@ class SalesMarginBuild:
                 out["late_deductions"].append(entry)
         return out
 
-    # -- per-item, per-day finance file --------------------------------------------------
+    # -- per-item, per-day finance file and the documents behind it -----------------------
     def _item_days(self, finance, month_entries):
-        """Write finance/sales_item_days.json.gz and check it ties to the lines to the cent."""
+        """Write finance/sales_item_days.json.gz, checked against the lines to the cent, and the documents behind it."""
         channels = [v for v in self.settings.views if v.group == "channel"]
         names = [v.name for v in channels]
         group_names = [g["name"] for g in self.settings.customer_groups.get("groups", [])]
@@ -610,19 +612,11 @@ class SalesMarginBuild:
         self._check_item_days(rows, unallocated, names)
         statuses = {e["month"]: {p: {"state": st["state"], "reason": st["reason"]} for p, st in e["status"].items()}
                     for e in month_entries}
-        last = max(l.doc_date for l in self.lines)
+        channel_list = [{"name": v.name, "label": v.label} for v in channels]
         data = {
-            "schema": outputs.ITEM_DAYS_SCHEMA,
-            "version": outputs.ITEM_DAYS_VERSION,
-            # The run's as-of time, not the wall clock: the same input gives the same bytes, so the
-            # extract skips an unchanged file.
-            "built_at": self.as_of.isoformat(),
-            "as_of_local": self.as_of.isoformat(),
-            "data_from": self.data_from.isoformat(),
-            "data_to": max(last, self.as_of.date()).isoformat(),
-            "basis": outputs.ITEM_DAYS_BASIS,
+            **self._day_file_head(outputs.ITEM_DAYS_SCHEMA, outputs.ITEM_DAYS_VERSION, outputs.ITEM_DAYS_BASIS),
             "months": [{"month": m, "status": statuses.get(m, {})} for m in sorted({l.month for l in self.lines})],
-            "channels": [{"name": v.name, "label": v.label} for v in channels],
+            "channels": channel_list,
             # Appended (#246 L8-B): the groups a row's customer_group points at, and the channels
             # they split. Empty when the settings hold no customer groups.
             "customer_groups": list(self.settings.customer_groups.get("groups", [])),
@@ -634,9 +628,50 @@ class SalesMarginBuild:
             "unallocated_fields": list(outputs.UNALLOCATED_FIELDS),
             "unallocated": unallocated,
         }
+        self._write_gz(finance / outputs.ITEM_DAYS_NAME, data)
+        self._order_lines(finance, names, group_names, channel_list, items, rows)
+        return outputs.ITEM_DAYS_NAME, outputs.ORDER_LINES_NAME
+
+    def _order_lines(self, finance, names, group_names, channel_list, items, rows):
+        """Write finance/sales_order_lines.json.gz, once its documents add up to the per-item rows."""
+        codes, documents, odd_numbers = outputs.order_documents(
+            self.lines, self.kinds, self.channel, self.shares, self.allocation, self.market_channel, names,
+            self.data_from, group_of=self.groups, group_names=group_names)
+        off = outputs.order_lines_difference(codes, documents, items, rows, names.index(self.market_channel))
+        if off:
+            day, channel, code = off
+            raise model.BuildError("order_lines_mismatch", f"{self.data_from + timedelta(days=day)} {names[channel]} {code}: "
+                                                           "the documents do not add up to the item days")
+        if odd_numbers:
+            # Counts only: whatever was typed there is never repeated.
+            self.warnings.append(f"{odd_numbers} Shopify document(s) have no Shopify order number (# and digits) in that "
+                                 "field: left empty in the order lines file")
+        self._write_gz(finance / outputs.ORDER_LINES_NAME, {
+            **self._day_file_head(outputs.ORDER_LINES_SCHEMA, outputs.ORDER_LINES_VERSION, outputs.ORDER_LINES_BASIS),
+            "channels": channel_list,
+            "items": codes,
+            "document_fields": list(outputs.DOCUMENT_FIELDS),
+            "line_fields": list(outputs.LINE_FIELDS),
+            "documents": documents,
+        })
+
+    def _day_file_head(self, schema, version, basis):
+        return {
+            "schema": schema,
+            "version": version,
+            # The run's as-of time, not the wall clock: the same input gives the same bytes, so the
+            # extract skips an unchanged file.
+            "built_at": self.as_of.isoformat(),
+            "as_of_local": self.as_of.isoformat(),
+            "data_from": self.data_from.isoformat(),
+            "data_to": max(max(l.doc_date for l in self.lines), self.as_of.date()).isoformat(),
+            "basis": basis,
+        }
+
+    @staticmethod
+    def _write_gz(path, data):
         body = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        (finance / outputs.ITEM_DAYS_NAME).write_bytes(gzip.compress(body, compresslevel=9, mtime=0))
-        return outputs.ITEM_DAYS_NAME
+        path.write_bytes(gzip.compress(body, compresslevel=9, mtime=0))
 
     def _check_item_days(self, rows, unallocated, names):
         """Rows + unallocated must equal every month and channel's lines: sales, discounts, fees and
