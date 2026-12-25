@@ -159,6 +159,10 @@ class SameAsTheFinishedDaysAlone(unittest.TestCase):
         self.assertEqual((got["to"], got["from"], got["until"], got["readAt"]), ("2026-11-19", "2026-11-20", "2026-11-20", "02:40"))
         self.assertEqual(got["text"], "Sales count finished days only, to 19 Nov 2026. 20 Nov 2026 is left out, because AutoCount was read at 02:40 on 20 Nov 2026, before the day was over.")
 
+    def test_order_lookup_can_say_it_also_holds_the_unfinished_day_and_up_to_when(self):
+        got = self.got[self.MORNINGS.index("2026-11-20")]["cut"]["left"]
+        self.assertEqual(got.get("lookup"), "Order lookup also holds 20 Nov 2026, up to 02:40, when AutoCount was read. That day was not over, so an order of that day may not be complete.")
+
 
 class FirstOfTheMonth(unittest.TestCase):
     """Read on the 1st, the new month has no finished day: the Hub still shows the month that just ended, whole."""

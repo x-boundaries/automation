@@ -83,24 +83,25 @@ table.top td, table.top th { padding-inline: 7px; }
 /* Tables that stay readable (#292 row 130). The page marks a table wider than its panel with .wide (XBHubFit).
  * Computer: the headings stay in view. A table that fits holds them under the filter bar (--bar-h, its height); a wider
  * one scrolls in its own box, no taller than the window, and holds them at the top of that box.
- * Phone: the name of the row stays in view while a wide table scrolls sideways. */
+ * Phone: the name of the row stays in view while a wide table scrolls sideways.
+ * Each rule names the box's own table step by step, so a small table inside an opened row keeps its own look. */
 @media (min-width: 1081px) {
   #view .scroll:not(.wide) { overflow: visible; }
   #view .scroll.wide { overflow: auto; max-height: calc(100dvh - var(--bar-h, 0px) - 24px); }
-  #view .scroll thead th { position: sticky; top: var(--bar-h, 0px); background: var(--surface); z-index: 2; box-shadow: 0 1px 0 var(--line-strong); }
-  #view .scroll.wide thead th { top: 0; }
+  #view .scroll > table > thead > tr > th { position: sticky; top: var(--bar-h, 0px); background: var(--surface); z-index: 2; box-shadow: 0 1px 0 var(--line-strong); }
+  #view .scroll.wide > table > thead > tr > th { top: 0; }
 }
 @media (max-width: 1080px) {
-  #view .scroll.wide table:not(.pin2) :is(th, td):first-child:not([colspan]) { position: sticky; left: 0; background: var(--surface); z-index: 1; box-shadow: 1px 0 0 var(--line); }
+  #view .scroll.wide > table:not(.pin2) > * > tr > :first-child:not([colspan]) { position: sticky; left: 0; background: var(--surface); z-index: 1; box-shadow: 1px 0 0 var(--line); }
 }
 @media (max-width: 640px) {
   /* The name column takes the room the last whole column leaves over (--name, set by XBHubFit), so no figure is cut at the edge. */
-  #view .scroll.wide table:not(.pin2) :is(th, td):first-child:not([colspan]) { width: var(--name, 104px); min-width: var(--name, 104px); max-width: var(--name, 104px); white-space: normal; overflow-wrap: anywhere; }
-  #view .scroll.wide table.pin2 :is(th, td):nth-child(2) { width: var(--name, auto); min-width: var(--name, 0); max-width: var(--name, none); }
+  #view .scroll.wide > table:not(.pin2) > * > tr > :first-child:not([colspan]) { width: var(--name, 104px); min-width: var(--name, 104px); max-width: var(--name, 104px); white-space: normal; overflow-wrap: anywhere; }
+  #view .scroll.wide > table.pin2 > * > tr > :nth-child(2) { width: var(--name, auto); min-width: var(--name, 0); max-width: var(--name, none); }
   #view .scroll.wide { scroll-snap-type: x proximity; scroll-padding-left: var(--name, 104px); }
-  #view .scroll.wide thead th { scroll-snap-align: start; }
+  #view .scroll.wide > table > thead > tr > th { scroll-snap-align: start; }
   #view .scroll.wide::before { content: "Swipe sideways for more columns"; display: block; position: sticky; left: 0; width: max-content; font-size: .78rem; color: var(--muted); padding-bottom: 4px; }
-  #items :is(th, td) { padding-inline: 5px; } #items td:first-child { max-width: 150px; overflow-wrap: anywhere; }
+  #items > * > tr > * { padding-inline: 5px; } #items > tbody > tr > td:first-child { max-width: 150px; overflow-wrap: anywhere; }
 }
 
 /* Where the round button has no room beside the page's column (a phone, a tablet, a small laptop), Ask Claude is a narrow tab

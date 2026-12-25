@@ -12,7 +12,8 @@
  *     store figures leave out the documents dated after that day, from the feed's own order documents. Its data_to is
  *     that day. The orders lists are not cut, so an order of last night can still be looked up.
  *   - A month with no finished day yet (files read on the 1st) is left out of both.
- *   - left = null when every day is finished, else { to, from, until, readAt, text }.
+ *   - left = null when every day is finished, else { to, from, until, readAt, text, lookup }: text says what the figures
+ *     leave out, lookup that Order lookup still holds it.
  * The page checks the two files against each other (HM.reconcile) before and after the cut. Anything that cannot be
  * worked out to the cent throws: no figure is shown rather than a wrong one.
  *
@@ -59,7 +60,8 @@
     var time = /T(\d\d:\d\d)/.exec(at);
     return { to: to, from: from, until: until, readAt: time ? time[1] : "",
       text: "Sales count finished days only, to " + label(to) + ". " + (from === until ? label(from) + " is" : label(from) + " to " + label(until) + " are") +
-        " left out, because AutoCount was read " + (time ? "at " + time[1] + " " : "") + "on " + label(at.slice(0, 10)) + ", before the day was over." };
+        " left out, because AutoCount was read " + (time ? "at " + time[1] + " " : "") + "on " + label(at.slice(0, 10)) + ", before the day was over.",
+      lookup: "Order lookup also holds " + label(from) + (from === until ? "" : " to " + label(until)) + (time ? ", up to " + time[1] : "") + ", when AutoCount was read. That day was not over, so an order of that day may not be complete." };
   }
 
   function cut(feed, days) {

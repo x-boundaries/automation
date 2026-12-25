@@ -46,6 +46,7 @@ let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => {
         return tool.execute({ view: c.view }).then((r) => ({ bytes: new TextEncoder().encode(JSON.stringify(r)).length, max: A.RESULT_MAX_BYTES, r }), (e) => ({ error: e.code || String(e) }));
       }
       if (c.fn === 'order_list') { const r = V.askOrder(c.r, c.level); return { r, bytes: new TextEncoder().encode(JSON.stringify(r)).length }; }
+      if (c.fn === 'order_words') return V.orderWords(B.orderSuggestion(model, d.ac1, d.btIndex, state, c.noPo ? null : d.purchasing, c.opts));
       if (c.fn === 'order_styles') return V.orderStyles(c.styles);
       if (c.fn === 'rows') return view.sizeRows(d, pick, c.by, {}, V.period(V.sizePeriods(d), pick.period));
       return { error: 'unknown call' };
@@ -263,6 +264,23 @@ class BuyingViews(unittest.TestCase):
             self.assertAlmostEqual(sum(x["units"] for x in s["rows"]) + (s["sizes_left_out"] or {"units": 0})["units"], s["total"], delta=0.02)
         self.assertTrue(any(s["sizes_left_out"] for s in seasons["season_history"]["seasons"]))
         self.assertTrue(seasons["size_split"]["sizes_left_out"])
+
+    def test_the_excel_files_of_an_order_say_shops_only_whenever_the_card_does(self):
+        # The page puts these words on the card, and over the rows of its two Excel files (by size, by style).
+        line = "26SS sales look like the shops only, not online or wholesale, so this order may be too low."
+        one = {"brand": "FAKEBRAND"}
+        every, brand, no_po, newer = self.run_(dict(fn="order_words", opts={"target": "27SS"}), dict(fn="order_words", opts={"target": "27SS", "filter": one}),
+                                               dict(fn="order_words", noPo=True, opts={"target": "27SS", "filter": one}), dict(fn="order_words", opts={"target": "27FW", "filter": one}), raw=self.full_size())
+        for got in (every, brand, no_po, newer):
+            self.assertNotIn("error", got)
+        self.assertTrue(every["lead"].startswith("All brands together: "), every)
+        self.assertEqual((len(every["notes"]), every["notes"][0]), (2, line), "the sum of the brands is still explained, after it")
+        self.assertRegex(brand["lead"], r"^Order [\d,]+ units for 27SS$")
+        self.assertRegex(no_po["lead"], r"^Target demand [\d,]+ units for 27SS$")
+        for got in (every, brand, no_po):
+            self.assertEqual(got["sizesFile"], {"title": got["lead"], "lines": got["notes"]}, "the file by size says what the card says")
+            self.assertEqual(got["stylesFile"], {"title": "Order for 27SS, by style", "lines": [line]})
+        self.assertEqual((newer["notes"], newer["sizesFile"], newer["stylesFile"]), ([], None, None), "a base from the new AutoCount needs no such line")
 
     def test_a_long_order_for_ask_claude_lists_what_to_order_first_and_shrinks_until_it_fits(self):
         # 100 sizes and 100 styles: the ones to order are those that sell least, so only the order can bring them first.
