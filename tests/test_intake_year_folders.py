@@ -229,7 +229,9 @@ class WaitingTests(unittest.TestCase):
             "Pick Year Folder": {"folder_ready": False, "problem": problem, "place": place, "year": "2026"}})
 
     def test_the_alert_says_what_to_do_and_the_shared_sender_accepts_it(self) -> None:
-        cases = {("FOLDER_MISSING", "2026/Bills"): "create this folder inside the parent folder, with exactly this name: 2026/Bills",
+        # Whichever level is missing first, the alert names the whole path, so every missing folder is made in one go.
+        whole = "make every folder of this path that is not there yet, inside the parent folder, with exactly these names: 2026/Bills"
+        cases = {("FOLDER_MISSING", "2026"): whole, ("FOLDER_MISSING", "2026/Bills"): whole,
                  ("FOLDER_TWICE", "2026"): "keep one folder and rename the other",
                  ("FOLDER_READ_ONLY", "2026/Bills"): "Editor access to this folder in the parent folder: 2026/Bills",
                  ("PARENT_NOT_OPEN", ""): "share the parent folder"}

@@ -146,5 +146,14 @@
   // The line on a page: what the margin leaves out in bold, as under the totals of Items and brands.
   function lineHtml(b, esc) { return b.line ? '<p class="facts" data-basis><strong>' + esc(b.lead) + "</strong>" + esc(b.line.slice(b.lead.length)) + "</p>" : ""; }
 
-  return { of: of, basis: basis, lineHtml: lineHtml, NEW_FEES: NEW_FEES };
+  /* weeklyFile(figures) -> the weekly file as HM.homeAlerts takes the data files, so Home names it when it is late. It is read on
+   * Mondays: late from the ninth day after that, the same day as in the daily health check (more than eight whole days).
+   * Without SiteGiant's figures in use it is no file to wait for, and the pages say that in their own line. */
+  function weeklyFile(f) {
+    if (!f.sg.on) return [];
+    var day = f.sg.readOn;
+    return [{ name: "SiteGiant's weekly figures (read on " + +day.slice(8) + " " + HM.monthLabel(day.slice(0, 7)) + ")", asOf: day + "T00:00:00+08:00", staleAfterMinutes: 9 * 24 * 60 }];
+  }
+
+  return { of: of, basis: basis, lineHtml: lineHtml, weeklyFile: weeklyFile, NEW_FEES: NEW_FEES };
 });

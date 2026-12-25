@@ -2564,6 +2564,18 @@ class LedgerCheckTests(Round6TestCase):
         source.ledger.append(led("FAKE-B", "LOC-C", 3, day=date(2026, 8, 1)))
         self.assert_fail_closed(run(self.settings(), source, clock=clock_at(at(2026, 8, 4))))
 
+    def test_an_empty_ledger_fails_and_rewrites_no_close(self):
+        # No balances and no ledger rows agree with each other, but a real book always has rows.
+        settings = self.settings()
+        self.assert_fail_closed(self.run_at(settings, at(2026, 8, 9), ledger=[]))
+        self.run_at(settings, at(2026, 8, 10))
+        before = tree_bytes(self.archive / "daily")
+        manifest = self.run_at(settings, at(2026, 8, 11), ledger=[])
+        self.assertEqual((manifest["status"], manifest["failure_class"]), ("failed", "ledger_mismatch"))
+        self.assertEqual((manifest["ledger_check"]["result"], manifest["ledger_check"]["keys_compared"]), ("fail", 0))
+        self.assertIn("no rows", manifest["message"])
+        self.assertEqual(tree_bytes(self.archive / "daily"), before)
+
     def test_zero_only_keys_on_either_side_pass(self):
         source = ledger_source(aug_ledger(), AUG_ITEMS, sql_now=at(2026, 8, 4, second=6))
         source.balances.append(bal("FAKE-B", "LOC-C", "0"))
@@ -2608,11 +2620,11 @@ class RestateWindowTests(Round6TestCase):
         for day in ("2026-08-10", "2026-08-11", "2026-08-12"):
             self.assertEqual(self.daily_meta(day)["write_reason"], "new")
 
-    def test_restate_inside_window_and_flag_outside(self):
+    def test_a_change_older_than_the_window_is_written_and_reported(self):
         settings = self.settings(output={"delivery_root": str(self.delivery)})
         self.run_at(settings, at(2026, 8, 10))
-        old_aug2 = self.daily("2026-08-02").read_bytes()
-        old_aug3_drive = self.daily("2026-08-03", self.delivery).read_bytes()
+        old_aug1 = self.daily("2026-08-01").read_bytes()
+        self.assertEqual(self.qty("2026-08-02", "FAKE-A", "LOC-A"), "7")
         # Keyed late: one document backdated into the window, one older than the window.
         ledger = aug_ledger() + [
             led("FAKE-B", "LOC-B", -1, day=date(2026, 8, 5)),
@@ -2628,10 +2640,15 @@ class RestateWindowTests(Round6TestCase):
         self.assertEqual(close["revised_days"][1], {"day": "2026-08-05", "rows_changed": 2, "net_qty_change": "3"})
         self.assertEqual(close["late_change_day_count"], 2)
         self.assertEqual(close["late_changes_beyond_window"][0], {"day": "2026-08-02", "rows_changed": 1, "net_qty_change": "4"})
-        self.assertTrue(any(w.startswith("Late change: 2 day(s)") for w in manifest["warnings"]))
-        # Older days are left exactly as published, locally and in Drive.
-        self.assertEqual(self.daily("2026-08-02").read_bytes(), old_aug2)
-        self.assertEqual(self.daily("2026-08-03", self.delivery).read_bytes(), old_aug3_drive)
+        self.assert_late_warning(manifest, 2)
+        # Older days are written again too, locally and in Drive (#292 row 150); a day before the change is not.
+        for day in ("2026-08-02", "2026-08-03"):
+            self.assertEqual(self.qty(day, "FAKE-A", "LOC-A"), "11")
+            self.assert_day_pair_agrees(day, self.delivery, 2)
+            self.assertEqual(self.daily(day).read_bytes(), self.daily(day, self.delivery).read_bytes())
+        self.assertEqual(self.daily_meta("2026-08-02")["write_reason"], "revised")
+        self.assertEqual((self.daily("2026-08-01").read_bytes(), self.daily_meta("2026-08-01")["revision"]), (old_aug1, 1))
+        self.assertEqual(close["days_written"], 9)
         # Days inside the window are replaced with the rebuilt truth, in both places.
         self.assertEqual(self.qty("2026-08-05", "FAKE-B", "LOC-B"), "4")
         self.assertEqual(self.qty("2026-08-05", "FAKE-A", "LOC-A"), "11")
@@ -2645,9 +2662,66 @@ class RestateWindowTests(Round6TestCase):
         self.assertEqual(feed["anomalies"]["late_change_day_count"], 2)
         status = json.loads((self.delivery / hourly.LAST_RUN_STATUS_NAME).read_text(encoding="utf-8"))
         self.assertEqual((status["revised_day_count"], status["late_change_day_count"]), (6, 2))
-        # The flag is raised once: the next night compares against what was read this time.
+        # It is reported once: the next night compares against what was read this time.
         nxt = self.run_at(settings, at(2026, 8, 12), ledger=ledger)
         self.assertEqual((nxt["daily_close"]["late_change_day_count"], nxt["daily_close"]["revised_day_count"]), (0, 0))
+
+    def assert_late_warning(self, manifest, days):
+        """The warning names both ways an older close can change."""
+        late = [w for w in manifest["warnings"] if w.startswith("Late change")]
+        self.assertEqual(len(late), 1, manifest["warnings"])
+        self.assertTrue(late[0].startswith("Late change: %d day(s)" % days), late[0])
+        self.assertIn("a stock document dated back that far, or by an item's stock control", late[0])
+
+    def test_an_item_taken_off_stock_control_changes_the_older_closes_too(self):
+        settings = self.settings()
+        self.run_at(settings, at(2026, 8, 10))
+        items = [master("FAKE-B", stock="F") if i["ItemCode"] == "FAKE-B" else i for i in AUG_ITEMS]
+        manifest = self.run_at(settings, at(2026, 8, 11), items=items)
+        self.assertEqual(manifest["daily_close"]["status"], "published")
+        self.assert_late_warning(manifest, 3)
+        self.assertIsNone(self.qty("2026-08-01", "FAKE-B", "LOC-B"))
+
+    def test_an_older_file_that_cannot_be_written_does_not_hold_back_the_new_days(self):
+        settings = self.settings(output={"delivery_root": str(self.delivery)})
+        self.run_at(settings, at(2026, 8, 10))
+        ledger = aug_ledger() + [led("FAKE-A", "LOC-A", 4, day=date(2026, 8, 2))]
+        real = hourly.copy_bytes_exclusive
+
+        def failing(path, data):
+            if "stock_close_2026-08-02" in Path(path).name:
+                raise OSError("held open")
+            return real(path, data)
+
+        with mock.patch.object(hourly, "copy_bytes_exclusive", side_effect=failing):
+            manifest = self.run_at(settings, at(2026, 8, 12), ledger=ledger)
+        close = manifest["daily_close"]
+        self.assertEqual((close["status"], close["failure_class"]), ("failed", "daily_close_write_failed"))
+        for day in ("2026-08-10", "2026-08-11"):  # a missed midnight, then the day that just ended
+            for root in (self.archive, self.delivery):
+                self.assertTrue(self.daily(day, root).exists(), (day, root.name))
+            self.assertEqual(self.qty(day, "FAKE-A", "LOC-A"), "11")
+        self.assertEqual(self.qty("2026-08-02", "FAKE-A", "LOC-A"), "7")
+        retry = self.run_at(settings, at(2026, 8, 12, 1), ledger=ledger)
+        self.assertEqual((retry["daily_close"]["status"], retry["daily_close"]["days_written"]), ("published", 10))
+        self.assertEqual(self.qty("2026-08-02", "FAKE-A", "LOC-A"), "11")
+
+    def test_a_day_an_earlier_version_left_as_published_is_caught_up_once(self):
+        settings = self.settings()
+        self.run_at(settings, at(2026, 8, 10))
+        state, _status = hourly.load_close_state(self.archive)
+        state["published"]["2026-08-02"]["late_change_flagged"] = True
+        hourly.close_state_path(self.archive).write_bytes(hourly.close_state_bytes(state))
+        stale = self.daily("2026-08-02").read_bytes()
+        manifest = self.run_at(settings, at(2026, 8, 11))
+        self.assertEqual((manifest["daily_close"]["days_written"], manifest["daily_close"]["late_change_day_count"]), (2, 0))
+        self.assertEqual(self.daily_meta("2026-08-02")["revision"], 2)
+        self.assertEqual(self.daily("2026-08-02").read_bytes(), stale, "the same ledger gives the same day")
+        self.assertIn("Caught up: 1 older day(s) that an earlier run had left as published are written again",
+                      manifest["warnings"])
+        again = self.run_at(settings, at(2026, 8, 12))
+        self.assertEqual(again["daily_close"]["days_written"], 1)
+        self.assertFalse([w for w in again["warnings"] if w.startswith("Caught up")])
 
     def test_backfill_command_rewrites_every_day(self):
         settings = self.settings()
@@ -4151,9 +4225,9 @@ class AnalysisTestCase(Round6TestCase):
                           "Ordered": Decimal(5), "Transferred": Decimal(2), "OpenQty": Decimal(3),
                           "OpenLines": 1, "OverLines": 0, "PoLines": 1}],
             "gr_lines": [{"ItemCode": "FAKE-A", "VendorName": "Vendor A", "GrDay": date(2026, 8, 1), "Linked": 1,
-                          "LeadDays": 12, "Received": Decimal(2), "GrLines": 1},
+                          "LeadDays": 12, "FromOrder": 1, "Received": Decimal(2), "GrLines": 1},
                          {"ItemCode": "FAKE-B", "VendorName": "Vendor B", "GrDay": date(2026, 8, 2), "Linked": 0,
-                          "LeadDays": None, "Received": Decimal(1), "GrLines": 1}],
+                          "LeadDays": None, "FromOrder": 0, "Received": Decimal(1), "GrLines": 1}],
         }
 
     def on(self, **overrides):

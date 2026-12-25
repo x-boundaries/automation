@@ -84,7 +84,7 @@ table.card .name { display: block; max-width: 170px; margin-left: auto; white-sp
   .phone { display: contents; } .cx:not(.more-on) .px { display: none; }
   .cx:not(.more-on) > table.full > thead th.n { max-width: 46px; } .cx:not(.more-on) > table.full { font-size: .76rem; } .cx:not(.more-on) > table.full > * > tr:not(.opened) > * { padding-inline: 2px; } .cx:not(.more-on) > table.full tr.total > td { font-size: .7rem; } .cx:not(.more-on) > table.full > tbody > tr:not(.opened) > td:first-child { min-width: 110px; max-width: 110px; overflow-wrap: anywhere; }
   table.top { font-size: .84rem; } table.top td, table.top th { padding-inline: 4px; } table.top th { max-width: 58px; } table.top td:first-child, table.top th:first-child { min-width: 108px; max-width: none; }
-  table.in { font-size: .8rem; } table.card > thead th.n:not(:last-child) { min-width: 62px; max-width: 62px; overflow-wrap: anywhere; } table.card .name { display: none; }
+  table.in { font-size: .8rem; } table.card > thead th.n:not(:last-child) { min-width: 70px; max-width: 70px; overflow-wrap: anywhere; } table.card .name { display: none; }
   .inrow { padding: 10px 8px 14px; } .inrow .inrow { padding-left: 0; } table.in > thead th, table.in > tbody > tr > * { padding-right: 4px; } table.in > thead th:not(:first-child), table.in > tbody > tr > *:not(:first-child) { padding-left: 5px; }
   table.in > thead th, table.in th[scope="row"] { white-space: normal; } tr.ord > td:not(.n) { white-space: nowrap; } tr.ord > td { height: 44px; } }
 

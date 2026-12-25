@@ -352,7 +352,14 @@ class RepointedActionTests(PowerShellTestCase):
 
 
 class InstallerDryRunTests(PowerShellTestCase):
-    """The hourly installer's dry run reports the check, from this checkout and from a pinned clone."""
+    """The hourly installer's dry run reports the check, from a shared checkout and from a pinned clone.
+
+    Both are made here, so the result is the same wherever the tests run, a pinned clone included."""
+
+    def clone_of_scripts(self, **options):
+        files = {str(p.relative_to(ROOT)).replace("\\", "/"): p.read_text(encoding="utf-8")
+                 for p in (ROOT / "scripts").glob("*.py")}
+        return self.make_clone(purpose="hourly", files=files, **options)
 
     def run_hourly(self, *extra):
         stub = self.tmp / "stub"
@@ -374,19 +381,26 @@ class InstallerDryRunTests(PowerShellTestCase):
                               capture_output=True, text=True, timeout=180, env=env, cwd=self.tmp)
         return done.returncode, done.stdout + done.stderr
 
-    def test_dry_run_from_this_checkout_says_registering_would_be_refused(self):
+    def test_dry_run_from_a_shared_checkout_says_registering_would_be_refused(self):
+        checkout = self.clone_of_scripts(detach=False, name="automation")
+        code, out = self.run_hourly("-RepoRoot", str(checkout))
+        self.assertEqual(code, 0, out)
+        self.assertIn(f"Pinned clone: NO, so registering would be refused: the code folder {checkout}", out)
+        self.assertIn("Nothing was registered.", out)
+
+    def test_dry_run_without_a_folder_checks_the_clone_it_is_in(self):
         code, out = self.run_hourly()
         self.assertEqual(code, 0, out)
-        self.assertIn("Pinned clone: NO, so registering would be refused: the code folder", out)
+        self.assertIn(f"Repo root: {ROOT}", out)
+        problem = self.problem(ROOT, golive_root="C:\\XB\\golive")
+        self.assertIn(f"Pinned clone: NO, so registering would be refused: {problem}" if problem else "Pinned clone: yes.", out)
         self.assertIn("Nothing was registered.", out)
 
     def test_dry_run_from_a_pinned_clone_passes_every_check_but_the_place(self):
         # The installer uses the default root C:\XB\golive. A temporary clone that passes the name,
         # HEAD, detached and clean checks is refused only for its place (checked last), so this
         # proves the installer reaches the end of the check from a real pinned clone.
-        files = {str(p.relative_to(ROOT)).replace("\\", "/"): p.read_text(encoding="utf-8")
-                 for p in (ROOT / "scripts").glob("*.py")}
-        clone = self.make_clone(purpose="hourly", files=files)
+        clone = self.clone_of_scripts()
         code, out = self.run_hourly("-RepoRoot", str(clone))
         self.assertEqual(code, 0, out)
         self.assertIn("Repo root: " + str(clone), out)
