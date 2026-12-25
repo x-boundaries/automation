@@ -192,7 +192,7 @@ class Workbook:
 
     def _workbook_xml(self):
         sheets = "".join(
-            f'<sheet name="{escape(sheet.name)}" sheetId="{i}" r:id="rId{i}"/>'
+            f'<sheet name="{escape(sheet.name, {chr(34): "&quot;"})}" sheetId="{i}" r:id="rId{i}"/>'
             for i, sheet in enumerate(self.sheets, 1)
         )
         return (

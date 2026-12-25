@@ -1,0 +1,80 @@
+{
+  "_comment": "Example only: suppliers, headings and codes are made up. Copy it to a private folder outside every clone. See docs/order_paste_list.md.",
+  "schema": "xb.order_paste_list.settings.v1",
+  "orders_folder": "REPLACE_WITH_ORDER_FOLDER",
+  "stock_folder": "REPLACE_WITH_STOCK_BALANCE_FOLDER",
+  "prices_folder": null,
+  "max_age_minutes": 180,
+  "price_rise_percent": 5,
+  "price_fall_percent": 50,
+  "paste_tested_on": null,
+  "paste_columns": [
+    { "heading": "Item Code", "field": "item_code" },
+    { "heading": "Description", "field": "description" },
+    { "heading": "UOM", "field": "unit" },
+    { "heading": "Qty", "field": "quantity" },
+    { "heading": "Unit Price", "field": "price" },
+    { "heading": "Tax Code", "field": "tax_code" }
+  ],
+  "suppliers": [
+    {
+      "folder": "Example Outdoor",
+      "currency": "JPY",
+      "overseas": true,
+      "tax_code": "",
+      "layouts": [
+        {
+          "name": "order sheet",
+          "columns": { "barcode": "ITEMCODE", "quantity": "Qty", "price": "Unit", "description": "Name" },
+          "totals": {
+            "units": { "label": "TOTAL", "column": "Qty" },
+            "amount": { "label": "FOB JPY", "column": "Qty" }
+          },
+          "not_lines": ["FOB SGD"]
+        }
+      ]
+    },
+    {
+      "folder": "Example Wool",
+      "currency": "USD",
+      "overseas": true,
+      "tax_code": "",
+      "layouts": [
+        {
+          "name": "confirmation",
+          "columns": {
+            "barcode": "GTIN",
+            "quantity": "Confirmed Quantity",
+            "price": "Unit price",
+            "currency": "Currency",
+            "order_no": "PO Number",
+            "description": "Article description"
+          }
+        }
+      ]
+    },
+    {
+      "folder": "Example Tools",
+      "currency": "USD",
+      "overseas": true,
+      "tax_code": "",
+      "layouts": [
+        {
+          "name": "price list with an order column",
+          "columns": { "barcode": "UPC", "item_code": "ITEM NO", "quantity": "ORDER", "price": "PRICE", "description": "DESCRIPTION" },
+          "totals": { "amount": { "label": "ORDER IN USD", "column": "TOTAL" } },
+          "rows_without_quantity": "not_ordered"
+        }
+      ]
+    },
+    {
+      "folder": "Example Local",
+      "currency": "SGD",
+      "overseas": false,
+      "tax_code": "TX-EXAMPLE",
+      "layouts": [
+        { "name": "list", "columns": { "item_code": "Code", "quantity": "Qty", "price": "Price" } }
+      ]
+    }
+  ]
+}

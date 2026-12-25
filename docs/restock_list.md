@@ -65,7 +65,9 @@ The sheet has its own rule for these cells, but a pasted value or a new row can 
 
 ## The checks (all or nothing)
 
-The list is written only when all of these hold. Otherwise the last good list stays, with its time on it. When the write itself fails, the run puts the last good list back and ends with an error.
+The list is written only when all of these hold. Otherwise the last good list stays, with its time on it. When the write itself fails, the run tries three times, puts the last good list back, prints `list_not_written` and ends with an error (exit code 1).
+
+**What a failed write can leave behind.** When the disk also refuses the putting back, `restock_list.json` can be empty or half-written. When the last good list could not be read (damaged, or held by another program), there is nothing to put back: the third try writes the new list over it without a copy, so one bad file cannot stop the list for good. If the disk refuses that try too, the file can also be left empty or half-written. The run prints `list_not_written` each time, and the next good hour writes the list again.
 
 **A run that is cut off while it writes** (the PC loses power, or the task is ended) can leave an empty or half-written `restock_list.json`. It cannot be read as a list, so nobody sees wrong figures; the page should then say that the list is being written. The next good hour replaces it.
 
@@ -98,9 +100,9 @@ Before the job posts the email, it reads its own text back and counts again. An 
 | Monday 13:15 to 23:15 | Sends no email. Only an alert that did not go out is tried again |
 | Tuesday to Sunday | Writes the list only. The email can be sent by hand: `run --email` |
 
-If the PC was off at 12:15 on Monday, the first run after it is the last try. **One exception:** when the task cannot read its own note (`unreadable`, `state`), only the 12:15 run sends the alert. With the PC off at that time, no alert goes at all that Monday, and no email either.
+If the PC was off at 12:15 on Monday, the first run after it on that Monday is the last try. **If it was off until Tuesday or later,** the email does not go by itself: the list is written, and every run ends with exit code 4 until the email is sent by hand (`run --email`) or the next Monday comes. A Monday before `send.enabled` was set to true does not count. **One exception:** when the task cannot read its own note (`unreadable`, `state`), only the 12:15 run sends the alert. With the PC off at that time, no alert goes at all that Monday, and no email either.
 
-**Nobody is told by itself when the task did not run, or when n8n gave no answer.** Daily health counts a send that n8n could not hand on, but it does not watch this task's own result yet. That is a condition of step 6 below.
+**When the task did not run, daily health says so the next morning** ([report jobs that did not run](daily_health_check.md#report-jobs-that-did-not-run)): the task is off or has not run for hours, the Monday email was missed (exit code 4), or the last run ended with an error, such as a send that n8n never answered. It looks only once `restock_list` is `on` in its settings (step 5 below).
 
 ## A held week
 
@@ -149,7 +151,7 @@ Each prints one line of codes and counts, never an item or a place.
 | `restock_list.py run --config <file>` | What the task does |
 | `restock_list.py run --email --config <file>` | Writes the list and sends this week's email, if it has not gone. It never posts an alert |
 
-Exit codes: 0 the list is written and nothing is owed, 1 held, or the list, the email or an alert did not go out, 2 settings refused, 3 internal error.
+Exit codes: 0 the list is written and nothing is owed, 1 held, or the list, the email or an alert did not go out, 2 settings refused, 3 internal error, 4 the list is written, but nothing ran on Monday morning and that week's email is still owed.
 
 ## Live steps
 
@@ -159,10 +161,10 @@ Nothing here has been run by the build, except step 1. Each step is run through 
 | --- | --- | --- | --- |
 | 1 | **The level columns** in the sheet. Done on 24 Dec 2026 | - | - |
 | 2 | **The workflows:** run step 12 of [accounts_notice_email.md](accounts_notice_email.md#live-steps-each-needs-its-own-owner-ok-through-the-controller) (the senders, each with a saved copy first). Then fill the three placeholders of `Reorder Levels - Read` in a private import copy, import it inactive, bind the Header Auth and the Google credential, publish | Inactive on import, no saved executions, not available in MCP. A POST without the header is refused. The first `check` in step 3 reads the sheet | Senders: restore the saved copies. Reader: unpublish it |
-| 3 | **The task, off:** make a pinned clone of the merge commit, the list folder, the record folder, the private settings file (`send.enabled` false) and the two Credential Manager entries. Run `install_restock_list_task.ps1 -DryRun`, then without it. Save a copy of the daily health settings, then add `XB-RestockList` to `known_tasks` | The task is there and Disabled. `check` prints `checked` with no `reason` | `Unregister-ScheduledTask -TaskPath '\XB\' -TaskName 'XB-RestockList'`, then restore the daily health settings |
+| 3 | **The task, off:** make a pinned clone of the merge commit, the list folder, the record folder, the private settings file (`send.enabled` false) and the two Credential Manager entries. Run `install_restock_list_task.ps1 -DryRun`, then without it. First do step HJ1 of the [daily health check](daily_health_check.md#report-jobs-that-did-not-run), which adds this task to its settings as `not_installed` | The task is there and Disabled. `check` prints `checked` with no `reason` | `Unregister-ScheduledTask -TaskPath '\XB\' -TaskName 'XB-RestockList'` |
 | 4 | **One run by hand:** set `send.enabled` to true and `run --email` once | `restock_list.json` is in the list folder. Five sizes match AutoCount and the sheet. One `[ Weekly Restock Test ]` email in the operations inbox. A second run prints `already_sent` | Set `send.enabled` to false and delete the list file |
-| 5 | **Switch on:** enable the task. The email stays in test | The list's time moves every hour. On the next Monday the test email arrives after 08:15 | `Disable-ScheduledTask -TaskPath '\XB\' -TaskName 'XB-RestockList'` |
-| 6 | **Email live, with the owner's OK and its recipient named.** First: the restock page is published, because a long email points to it, and daily health watches this task. Then fill `buying_lead` and `owner` in the sender's settings and add `RESTOCK_WEEKLY` to its `live_kinds` | The next subject has no `Test` | Take the kind out of `live_kinds` |
+| 5 | **Switch on:** enable the task, and set `restock_list` to `on` in the daily health settings the same day (step HJ3 there). The email stays in test | The list's time moves every hour. On the next Monday the test email arrives after 08:15 | `Disable-ScheduledTask -TaskPath '\XB\' -TaskName 'XB-RestockList'`, and set `restock_list` back to `not_installed` |
+| 6 | **Email live, with the owner's OK and its recipient named.** First: the restock page is published, because a long email points to it, and daily health watches this task (step HJ3 done, the job `OK` in the morning record). Then fill `buying_lead` and `owner` in the sender's settings and add `RESTOCK_WEEKLY` to its `live_kinds` | The next subject has no `Test` | Take the kind out of `live_kinds` |
 
 **Owner test, after step 5:** pick one size. Type a level above its stock for one selling place and 0 for the other. An hour later only the first place is on the list. Clear both. If a column held no other level, the list and the next Monday email then say that the column had levels last week and has none now: that is right here, and it stops by itself.
 

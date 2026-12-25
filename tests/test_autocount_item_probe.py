@@ -352,6 +352,22 @@ class RunTests(ProbeCase):
                     wanted = (2, "reads_back_different") if ignores else (0, "proved")
                     self.assertEqual((code, out["facts"]["fields"][name]["outcome"]), wanted, out["facts"]["fields"][name])
 
+    def test_a_blank_that_the_book_drops_is_ignored_at_the_end_only(self):
+        class Dropping(FakeBridge):
+            """AutoCount cuts the blanks off the codes it is sent."""
+
+            def _save(self, fields, **kw):
+                return super()._save({n: v.strip() if isinstance(v, str) else v for n, v in fields.items()}, **kw)
+
+        for name, sent, outcome in (("ItemGroup", "GRP-EX2 ", "proved"), ("ItemGroup", " GRP-EX2", "reads_back_different"),
+                                    ("UOM", "UNIT ", "proved"), ("UOM", " UNIT", "reads_back_different")):
+            with self.subTest(name=name, sent=sent):
+                bridge = Dropping(book := Book(others={**support.OTHER, name: sent}), last=dict(support.FIRST))
+                code, out = self.main("run", "--write", book=book, bridge=bridge)
+                self.assertEqual((code, out["facts"]["fields"][name]["outcome"]), (0 if outcome == "proved" else 2, outcome))
+                if name == "UOM":  # the unit AutoCount kept is shown when it is not the one that was sent
+                    self.assertEqual(out["facts"]["defaults"]["BaseUOM"], "as_sent" if outcome == "proved" else "UNIT")
+
     def test_after_a_refusal_that_was_not_clear_the_full_item_is_still_made(self):
         no_right = {**MISSING, "code": "ac2_refused_no_access_right", "hints": "access_right"}
 
