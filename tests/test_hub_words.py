@@ -25,10 +25,13 @@ let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => process
 
 
 def titles(h):
-    """[(table key, column title)] of every table; columns named after a size or a colour are left out (data-nosort)."""
+    """[(table key, column title)] of every table; columns named after a size or a colour are left out (data-nosort), and so
+    is a table inside a row or the guide (data-dressed), which names its lines and not its columns."""
     out = []
     for t in re.findall(r"<table.*?</thead>", h, re.S):
-        key = (re.search(r'data-tkey="([^"]+)"', t) or re.search(r'id="([^"]+)"', t)).group(1)
+        if "data-dressed" in t:
+            continue
+        key = (re.search(r'data-tkey="([^"]+)"', t) or re.search(r'id="([^"]+)"', t) or re.search(r'class="(top)"', t)).group(1)
         out += [(key, re.sub(r"<[^>]+>| [↑↓]$", "", x).strip()) for a, x in re.findall(r"<th([ >].*?)</th>".replace("([ >].*?)", r"((?: [^>]*)?)>(.*?)"), t, re.S) if "data-nosort" not in a]
     return out
 
@@ -43,6 +46,9 @@ class Words(unittest.TestCase):
         calls = [{"fn": "html", "month": ym, "channel": c, "sel": {"tab": t}} for ym in ("2026-10", "2026-11") for c in channels for t in ("brands", "items")]
         for h in brands.run(fx.fx["item_days"], fx.fx["feed"], calls):
             cls.seen.update(titles(h))
+        month = {"fn": "topHtml", "from": "2026-10-01", "to": "2026-10-31"}
+        for h in brands.MadeUp().run(month, dict(month, groupBy="brand"), *[{"fn": "html", "month": "2026-10", "channel": c, "sel": {"tab": t}} for c in ("all", "marketplace") for t in ("brands", "items")]):
+            cls.seen.update(titles(h))
         buying.BuyingViews.setUpClass()
         for h in buying.BuyingViews.run_(dict(fn="speed"), dict(fn="sizes")):
             cls.seen.update(titles(h))
@@ -55,6 +61,7 @@ class Words(unittest.TestCase):
     def test_every_drawn_column_has_words(self):
         pairs = sorted(self.seen)
         self.assertGreater(len(pairs), 40)
+        self.assertTrue({"Last 6 months", "Margin before fees vs prev", "Category"} <= {t for k, t in pairs if k == "top"})
         # The row's own name needs no words: it says what it is.
         missing = [p for p, m in zip(pairs, self.meanings(pairs)) if not m and p[1] not in ("Style", "Size")]
         self.assertEqual(missing, [])
@@ -77,6 +84,16 @@ class Words(unittest.TestCase):
         self.assertTrue(got[1].startswith("Sales in Oct 2026."))
         self.assertTrue(got[2].startswith("Net sale in MG store."))
         self.assertEqual(got[3], "")
+
+    def test_a_guide_has_five_steps_at_most_and_no_other_marks(self):
+        out = subprocess.run(["node", "-e", "process.stdout.write(JSON.stringify(require(process.argv[1]).GUIDES))", str(ROOT / "dashboards/hub/hub_words.js")], capture_output=True, text=True, encoding="utf-8", timeout=60, check=True)
+        guides = json.loads(out.stdout)
+        self.assertIn("itemMargin", guides)
+        for name, g in guides.items():
+            self.assertTrue(1 <= len(g["steps"]) <= 5, name)
+            self.assertEqual({len(r) for r in g["example"]["rows"]}, {len(g["example"]["cols"]) + 1}, name)
+            self.assertTrue(set(g["example"]["key"]) <= {r[0] for r in g["example"]["rows"]}, name)
+            self.assertTrue(json.dumps(g).isascii() and "!" not in json.dumps(g), name)
 
 
 class PhoneSizes(unittest.TestCase):

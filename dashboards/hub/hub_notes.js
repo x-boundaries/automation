@@ -9,6 +9,7 @@
  * Contract:
  *   box(notes, opts) -> HTML of one closed box, or "" when there is nothing to say. A note is a text or
  *     { label, text }. opts.extras: more lines at the end (for example the workbook names); opts.cls: extra classes.
+ *   guide(entry, id) -> HTML of the closed box that explains a whole view (hub_words.js GUIDES).
  *   parse(text) -> [{ type: "def", name, text } | { type: "text", text } | { type: "work", groups: [{ label, sums:
  *     [{ name, sum }] }] }]. The words of the blocks, in order, are the words of the text; a row's name that is
  *     repeated before each of its sums is there once, as the group's label.
@@ -143,5 +144,16 @@
       (rows ? '<ul class="how-notes">' + rows + "</ul> " : "") + extras + "</details>";
   }
 
-  return { TITLE: TITLE, parse: parse, box: box };
+  /* guide(entry, id): one closed box that explains a whole view, from GUIDES in hub_words.js:
+   *   { answers, steps: [[name, text]] (five at most), example: { title, cols, rows: [[name, figure, ...]], key: [names in bold], note }, missing }.
+   * A table whose data-box is the id puts what its columns mean at the end of it (xb_columns.js). */
+  function guide(entry, id) {
+    var x = entry.example;
+    return '<details class="how-t how-box guide" id="' + esc(id) + '"><summary>' + TITLE + '</summary> <p class="guide-answers"><strong>' + esc(entry.answers) + "</strong></p> <ol>" + entry.steps.map(function (s) { return "<li><b>" + esc(s[0]) + ":</b> " + esc(s[1]) + "</li>"; }).join(" ") + "</ol> <h4>" + esc(x.title) + "</h4> " +
+      '<div class="scroll"><table class="in" data-dressed data-noexport><thead><tr><th data-nosort></th>' + x.cols.map(function (c) { return '<th class="n" data-nosort>' + esc(c) + "</th>"; }).join("") + "</tr></thead><tbody>" + x.rows.map(function (r) {
+        return "<tr" + (x.key.indexOf(r[0]) >= 0 ? ' class="key"' : "") + '><th scope="row">' + esc(r[0]) + "</th>" + r.slice(1).map(function (v) { return '<td class="n">' + esc(v) + "</td>"; }).join("") + "</tr>";
+      }).join("") + "</tbody></table></div> <p>" + esc(x.note) + "</p> <p>" + esc(entry.missing) + '</p> <details class="more"><summary>What each column means</summary><dl class="colmeans"></dl></details></details>';
+  }
+
+  return { TITLE: TITLE, parse: parse, box: box, guide: guide };
 });

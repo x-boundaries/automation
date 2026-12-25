@@ -94,6 +94,11 @@ class SharedLookInTheBrowser(unittest.TestCase):
                 self.assertEqual(t["boxes"], 2)
                 self.assertTrue(t["notesIn"])
 
+    def test_tables_that_name_a_guide_share_its_list(self):
+        for where, r in self.both():
+            with self.subTest(where):
+                self.assertEqual(r["guide"], {"boxes": 1, "words": ["Units", "Net sales"], "hints": 3})
+
     def test_tables_read_plainly_and_never_widen_the_page(self):
         for where, r in self.both():
             with self.subTest(where):
