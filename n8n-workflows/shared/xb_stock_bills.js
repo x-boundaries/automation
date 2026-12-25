@@ -313,6 +313,12 @@ function sbHead(bill, suppliers) {
   }
   return { supplier: found.supplier, cells, state, reason };
 }
+// Whose bill is this row, when its cell cannot say it? The files that show its number are asked first: another one only joined it.
+function sbRowSupplier(copies, number, suppliers) {
+  const shows = ({ form }) => Boolean(number) && sbKey(form.invoice_no) === number;
+  const found = [...copies.filter(shows), ...copies.filter((copy) => !shows(copy))].map((copy) => sbFindSupplier(copy, copy.form.supplier_name, suppliers)).find((r) => r.supplier);
+  return found ? found.supplier.supplier : '';
+}
 // `read_files` holds one line per copy that was read: <md5 of the file>=<Drive id of its saved reading>@<day>@<Drive id of
 // the file>@<its name>@<its bills>. The day is when the file came to Drive or was changed last; 'gone' = this version of it is
 // not in Drive any more. The name is written without blanks (as in a web address) and follows the file when it is renamed.
@@ -454,24 +460,51 @@ function sbToPlace(readings, rows, startDate, limit) {
   return [...readings].filter(([md5, r]) => r.tag !== 'skip' && (r.tag === 'undated' || r.tag >= start) && !known.has(md5 + '=' + r.reading_id))
     .map(([md5, r]) => ({ md5, reading_id: r.reading_id })).slice(0, limit);
 }
+// Rows whose supplier is not in the table (any more): it may have been renamed since the last check, which writes the new name.
+// Their saved readings are looked at before a new bill is placed. Finished rows are left out, they keep their old name for good.
+const sbNameLost = (cells, names) => !names.has(cells.supplier) && cells.status !== 'NO SUPPLIER';
+function sbToLookUp(rows, suppliers, toPlace, nowMs) {
+  if (!toPlace.length) return [];
+  const names = new Set(suppliers.map((s) => s.supplier));
+  const asked = new Map(rows.filter(({ cells }) => sbText(cells.row_id) && !sbIsFinished(cells, nowMs) && sbNameLost(cells, names))
+    .flatMap(({ cells }) => sbReadFiles(cells.read_files)).map((f) => [f.md5, { md5: f.md5, reading_id: f.reading_id, look_up: true }]));
+  for (const { md5 } of toPlace) asked.delete(md5);
+  return [...asked.values()];
+}
 // Puts each invoice of the new readings into its row: one row per supplier and invoice number, however many copies.
 // `files` are the supplier files, `drive` is the whole list of the shared drive: what is in neither, but should be, is gone.
+// `older` are the readings that sbToLookUp asked for.
 // Returns { added: [cells], changed: [{ row_id, cells }], problems: [code] }. Rows of the Sheet are not changed here.
-function sbPlace(newReadings, sheetRows, suppliers, files, drive, startDate, nowMs) {
+function sbPlace(newReadings, older, sheetRows, suppliers, files, drive, startDate, nowMs) {
   const { byId, twice } = sbRowsById(sheetRows);
   const names = new Set(suppliers.map((s) => s.supplier));
   const fileNames = new Map(files.map((f) => [f.md5, f.file_name]));
   const rows = [...byId.values()].map(({ cells }) => ({ before: cells, cells: { ...cells }, isNew: false }));
   const problems = twice.length ? ['SB_ROW_ID_TWICE'] : [];
+  // The supplier of a row under the name it has in the table now. null = the table does not know the name in the row, and no
+  // reading of the row was there to ask: then no bill of a supplier of the table joins it.
+  const known = new Map([...older, ...newReadings].map((reading) => [reading.md5, reading]));
+  const asked = new Map();
+  const supplierOf = ({ isNew, before, cells }) => {
+    if (isNew || !sbNameLost(cells, names)) return cells.supplier;
+    if (!asked.has(cells.row_id)) {
+      const readings = sbReadFiles(before.read_files).map((f) => known.get(f.md5)).filter(Boolean);
+      const copies = readings.flatMap((reading) => reading.forms.map((form) => ({ ...reading, form })));
+      asked.set(cells.row_id, copies.length ? sbRowSupplier(copies, sbKey(before.invoice_no), suppliers) || cells.supplier : sbText(cells.supplier) ? null : '');
+    }
+    return asked.get(cells.row_id);
+  };
   // Is this the bill of the row? The numbers are the same already. Two known suppliers must be one, and two printed names that
   // nobody knows too. Otherwise another date or currency says no and the same date says yes. Without a date, a copy nobody could
   // read is taken for a copy of the bill, and an invoice of a known supplier for the one that an unreadable row waits for.
   // Two suppliers that nobody knows are never taken for one without such a sign.
   const fits = (row, head, readable) => {
     const supplier = head.supplier ? head.supplier.supplier : '';
-    const inTable = names.has(row.cells.supplier);
+    const own = supplierOf(row);
+    if (supplier && own === null) return false;
+    const inTable = names.has(own);
     const known = inTable && row.cells.status !== 'NO SUPPLIER';
-    if (supplier && (known || (inTable && !readable))) return row.cells.supplier === supplier;
+    if (supplier && (known || (inTable && !readable))) return own === supplier;
     if (!known && !supplier && sbName(row.cells.supplier) && sbName(row.cells.supplier) === sbName(head.cells.supplier)) return true;
     if (['invoice_date', 'currency'].some((name) => row.cells[name] && head.cells[name] && row.cells[name] !== head.cells[name])) return false;
     if (row.cells.invoice_date && head.cells.invoice_date) return true;
@@ -484,7 +517,14 @@ function sbPlace(newReadings, sheetRows, suppliers, files, drive, startDate, now
   const samePlace = (row, { supplier }, printedName) => {
     const [own, printed] = [sbName(row.cells.supplier), sbName(printedName)];
     if (row.cells.status === 'NO SUPPLIER' || (row.cells.set_aside === true && !names.has(row.cells.supplier))) return !own || !printed || printed.includes(own);
-    return !names.has(row.cells.supplier) || (supplier ? row.cells.supplier === supplier.supplier : !printed);
+    const now = supplierOf(row);
+    if (supplier && now === null) return false;
+    return !names.has(now) || (supplier ? now === supplier.supplier : !printed);
+  };
+  // Do date, currency and amounts say that this is the very bill of the row? What one of the two does not know says nothing.
+  const sameHead = ({ cells }, head) => {
+    const both = ['invoice_date', 'currency', 'goods', 'total'].filter((name) => sbText(cells[name]) && head.cells[name]);
+    return both.some((name) => name !== 'currency') && both.every((name) => sbText(cells[name]) === head.cells[name]);
   };
   const dayOf = (ms) => (ms ? new Date(ms).toISOString().slice(0, 10) : '');
   const attach = (row, reading) => {
@@ -530,7 +570,10 @@ function sbPlace(newReadings, sheetRows, suppliers, files, drive, startDate, now
     if (number) {
       row = own.find((r) => sameBill(r) && reads(r, (f) => sameContent(f) && (wasThis(f) || belongs(r))))
         || own.find((r) => noNumber(r) && reads(r, sameContent))
-        || pool.find((r) => sameBill(r) && belongs(r))
+        // Nobody looks at a finished row, so only the very same bill goes there. An open row tells when its copies differ; it
+        // comes first when it shows the same bill, or waits for one that can be read.
+        || pool.find((r) => sameBill(r) && belongs(r) && (!readable || sameHead(r, head) || (!finished(r) && !r.cells.document)))
+        || open.find((r) => sameBill(r) && belongs(r))
         // The row that was made for this very bill, when it was never read or lost its number.
         || pool.find((r) => r.cells.row_id === id && !(r.cells.document && sbKey(r.cells.invoice_no)))
         // A row nobody could read, whose file was replaced or holds this number in its name: the readable copy takes it over.
@@ -581,7 +624,11 @@ function sbPlace(newReadings, sheetRows, suppliers, files, drive, startDate, now
     row.cells.read_files = sbReadFilesText(after);
     // The linked file may stand there twice: as it is, and as an older version that is gone.
     const linked = after.filter((r, i) => before[i].file_id && before[i].file_id === sbLinkId(row.cells.file_link));
-    const now = linked.length ? linked.find((r) => r.day !== 'gone') || live[0] : null;
+    // It was deleted: the next file that shows this bill. When none is left, the check still compares the old reading, so the link
+    // stays as it is and the files nobody can read are named as copies. The row of a bill nobody could read takes what is left.
+    const number = sbKey(row.cells.invoice_no);
+    const shows = (r) => Boolean(number) && r.bills.includes(number);
+    const now = linked.length ? linked.find((r) => r.day !== 'gone') || live.find(shows) || (linked.some(shows) ? null : live[0]) : null;
     if (now && now.file_id) row.cells.file_link = sbLink(now.file_id);
     // Every other file with the same content, or read for the same row, is named as a copy.
     const own = new Set(live.map((r) => r.md5));
@@ -1154,11 +1201,9 @@ function sbCompareRow(cells, { copies, all, gone }, suppliers, ac, index, gstPer
   if (gone) bill.notes.unshift('no readable file of this bill is in Google Drive any more, so an old reading was compared');
   const head = sbHead(bill, suppliers);
   if (!head.cells.invoice_no && cells.invoice_no) {
-    // A file without a number says nothing about whose bill it is: the row keeps the supplier and the number it has. Only a
-    // name that is not in the table (any more) is looked up again, by every file the row ever had.
-    const inTable = suppliers.some((s) => s.supplier === cells.supplier);
-    const found = inTable ? null : all.map((copy) => sbFindSupplier(copy, copy.form.supplier_name, suppliers)).find((f) => f.supplier);
-    Object.assign(head.cells, { supplier: found ? found.supplier.supplier : cells.supplier, invoice_no: cells.invoice_no });
+    // A file without a number says nothing about whose bill it is: the row keeps the number it has. The supplier is looked up
+    // by every file the row ever had, because it may have been renamed or typed over. It stays when no file says it.
+    Object.assign(head.cells, { supplier: sbRowSupplier(all, sbKey(cells.invoice_no), suppliers) || cells.supplier, invoice_no: cells.invoice_no });
   }
   if (head.state) return { head, r: null, unread: bill.unread };
   const otherName = sbNameNote(bill.form.supplier_name, head.supplier);
