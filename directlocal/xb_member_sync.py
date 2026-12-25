@@ -4879,7 +4879,12 @@ class SyncEngine:
         self._ask(look, ref)
         # An almost-the-same number holds the sign-up by its own check, below.
         if look.questions or any(row["code"] != NEAR_NUMBER_CODE for row in self.ledger.open_cases(gid=gid)):
-            self.ledger.leave_backlog(gid)  # this person waits for the answer, so the owner has to see the question
+            try:
+                self.ledger.leave_backlog(gid)  # this person waits for the answer, so the owner has to see the question
+            except (dl.DirectLocalError, OSError):
+                self._shopify_pending(gid, "PENDING", "missed_match_unrecorded")  # tried again at the next run
+                self.summary.alert("missed_match_unrecorded", ref)
+                return
             self._shopify_pending(gid, "PENDING", MATCH_WAITING_CODE)
             self.summary.count(MATCH_WAITING_CODE, ref)
             return
@@ -5868,11 +5873,13 @@ class MemberNumberTwice(dl.DirectLocalError):
 @dataclass(frozen=True)
 class MatchLook:
     """What the rule says about one customer or one member: every record that
-    was read for it, and the answers about the one looked for."""
+    was read for it, and the answers about the one looked for.
+    ``fits_twice``: the customers that fit a number that is on two records."""
 
     customers: Mapping[str, ShopifyCustomer]
     members: Mapping[str, Ac2Member]
     answers: tuple[member_match.Answer, ...]
+    fits_twice: frozenset[str] = frozenset()
 
     @property
     def link(self) -> member_match.Answer | None:
@@ -5961,9 +5968,9 @@ class MatchDesk:
         """#268 row 84: the rule on both whole lists (every answer; the caller
         settles them with the links it makes), and the members whose number is
         on two records. Those two cannot be told apart, so neither
-        links and each still counts as a second candidate. With the whole
-        lists at hand a link to a record that is inactive or no longer there
-        shows too."""
+        links and each still counts as a second candidate; who fits one of
+        them is in ``fits_twice``. With the whole lists at hand a link to a
+        record that is inactive or no longer there shows too."""
 
         by_key: dict[str, Ac2Member] = {}
         twice: dict[str, list[Ac2Member]] = {}
@@ -5977,7 +5984,8 @@ class MatchDesk:
         sides = [self._member_side(m, customers=customers.keys()) for m in by_key.values()]
         sides += [replace(self._member_side(m), key=f"{key}\n{m.member_no}", link=member_match.LINKED) for key, found in twice.items() for m in found]
         answers = member_match.every_answer([self._customer_side(c, members=active) for c in customers.values()], sides, answered=self.answered)
-        return MatchLook(customers, by_key, tuple(a for a in answers if a.member in by_key)), tuple(m for found in twice.values() for m in found)
+        look = MatchLook(customers, by_key, tuple(a for a in answers if a.member in by_key), frozenset(a.customer for a in answers if a.member not in by_key))
+        return look, tuple(m for found in twice.values() for m in found)
 
     def compare(self, customer: ShopifyCustomer, member: Ac2Member) -> member_match.Answer | None:
         """The rule on this one pair's own data: nothing else read, no answer
@@ -6025,8 +6033,8 @@ LOOK_MAX_LINKS = 20  # more sure pairs than this on one day: none is linked, and
 LOOK_SECONDS = 300  # both lists read, or the look is not complete; a run has 520 seconds in all
 LOOK_REST = timedelta(hours=1)  # after a look that never came back (the run was stopped), so other runs get their turn
 LOOK_FIRST_MARK, LOOK_DONE_MARK = "match_everybody_first_at", "match_everybody_done_at"
-LOOK_STARTED_MARK, LOOK_TOLD_MARK = "match_everybody_started_at", "match_everybody_told_day"
-LOOK_HELD_MARK = "match_everybody_held"  # the refs of the waiting sign-ups whose sure pair was not linked
+LOOK_STARTED_MARK, LOOK_ALERTS_MARK = "match_everybody_started_at", "match_everybody_alerts"
+LOOK_HELD_MARK = "match_everybody_held"  # the refs of the waiting sign-ups that fit somebody: linked, or no member until the next look
 LOOK_WAITING_CODE = "match_everybody_waiting"
 LOOK_LIST_SCHEMA = "xb.member_sync.match_everybody_list.v1"
 
@@ -6045,6 +6053,7 @@ class EverybodyLook:
     def __init__(self, engine: "SyncEngine"):
         self.engine, self.ledger, self.desk = engine, engine.ledger, engine.desk
         self.timer: Callable[[], float] = time.monotonic
+        self.alerts: list[str] = []  # of the last look read
 
     # -- when --------------------------------------------------------------------
     def _this_morning(self) -> datetime:
@@ -6063,7 +6072,7 @@ class EverybodyLook:
 
     def covers(self, gid: str, signed_up: datetime) -> bool:
         """A complete look has started since this sign-up and since the last
-        05:00, and it left no sure pair of this person without a link."""
+        05:00, and it found nobody for this person that is not settled yet."""
 
         done, held = self._mark(LOOK_DONE_MARK), (self.ledger.watermark(LOOK_HELD_MARK) or "").split("|")
         return done is not None and done >= max(signed_up, self._this_morning()) and self.ledger.ref("c", gid) not in held
@@ -6076,9 +6085,12 @@ class EverybodyLook:
         now, done, started = self.ledger.now(), self._mark(LOOK_DONE_MARK), self._mark(LOOK_STARTED_MARK)
         summary = self.engine.summary
         if self._mark(LOOK_FIRST_MARK) is None:
-            self._tell_once_a_day("match_everybody_first_look_missing")
+            summary.alert("match_everybody_first_look_missing")
             return
         if done is not None and done >= self._this_morning():
+            if done.astimezone(SGT).date() == now.astimezone(SGT).date():
+                for code in filter(None, (self.ledger.watermark(LOOK_ALERTS_MARK) or "").split("|")):
+                    summary.alert(code)  # the wrapper emails it once a day; said by each run, as a post can fail
             return
         if started is not None and now - started < LOOK_REST:
             summary.count("match_everybody_rests")
@@ -6090,30 +6102,28 @@ class EverybodyLook:
             look, _seconds = self.read()
             links = self.links(look)
             if len(links) > LOOK_MAX_LINKS:
-                self._tell_once_a_day("match_everybody_too_many_links")
+                self._alert("match_everybody_too_many_links")
                 links = []
             self.keep(look, links, self.questions(look, links), started=now)
         except (dl.DirectLocalError, OSError, sqlite3.Error) as exc:
             code = exc.code if isinstance(exc, dl.DirectLocalError) else "storage_failed"
             summary.count("match_everybody_stopped_by_" + re.sub(r"[^a-z0-9_]", "_", code)[:36])
-            self._tell_once_a_day("match_everybody_not_complete")
+            summary.alert("match_everybody_not_complete")
         with self.ledger.tx() as conn:  # it came back (else ``LOOK_REST``): the next run may try again at once
             conn.execute("DELETE FROM watermarks WHERE name = ?", (LOOK_STARTED_MARK,))
 
-    def _tell_once_a_day(self, code: str) -> None:
-        day, told = self.engine._today_sgt(), self.ledger.watermark(LOOK_TOLD_MARK) or ""
-        codes = told.split("|")[1:] if told.startswith(day) else []
-        if code in codes:
-            self.engine.summary.count(code)
-            return
-        self.engine.summary.alert(code)
-        self._set_mark(LOOK_TOLD_MARK, "|".join([day, *codes, code]))
+    def _alert(self, code: str, ref: str | None = None, member_no: str | None = None) -> None:
+        """An alert about what this look found: ``keep`` leaves it for the later runs of the day."""
+
+        self.engine.summary.alert(code, ref, member_no=member_no)
+        if code not in self.alerts:
+            self.alerts.append(code)
 
     # -- the look ----------------------------------------------------------------
     def read(self) -> tuple[MatchLook, int]:
         """Both whole lists and what the rule says, with the seconds it took."""
 
-        begun = self.timer()
+        begun, self.alerts = self.timer(), []
 
         def left() -> float:
             seconds = LOOK_SECONDS - (self.timer() - begun)
@@ -6134,7 +6144,7 @@ class EverybodyLook:
             raise LookNotComplete("match_everybody_list_empty")
         look, twice = self.desk.look_everybody(customers, members)
         for member in twice:
-            self.engine.summary.alert(MATCH_UNREADABLE_CODE, self.ledger.ref("m", member_no_key(member.member_no)), member_no=member.member_no)
+            self._alert(MATCH_UNREADABLE_CODE, self.ledger.ref("m", member_no_key(member.member_no)), member_no=member.member_no)
         self.engine.summary.counts.update({"match_everybody_members_read": len(members), "match_everybody_customers_read": len(customers)})
         return look, round(self.timer() - begun)
 
@@ -6144,10 +6154,18 @@ class EverybodyLook:
         found = [(a.customer, look.members[a.member]) for a in look.answers if a.result == member_match.LINK]
         return [(gid, member) for gid, member in found if link_blocker(self.ledger, self.desk.claims, gid, member.member_no) is None]
 
-    def _waiting(self) -> set[str]:
-        """The sign-ups that have no member yet and are still looked at."""
+    def _waiting(self, look: MatchLook) -> set[str]:
+        """The sign-ups that have no member yet and are still looked at, with
+        the ones no run has seen: this very run may read them next."""
 
-        return {row["customer_gid"] for row in self.ledger.conn.execute("SELECT customer_gid FROM shopify_pending WHERE state = 'PENDING'")}
+        seen = {row["customer_gid"]: row["state"] for row in self.ledger.conn.execute("SELECT customer_gid, state FROM shopify_pending")}
+        waiting = {gid for gid, state in seen.items() if state == "PENDING"}
+        for gid, customer in look.customers.items():
+            # As ``_register`` takes the time. The sign-up time alone will do: the tag may come a moment later.
+            signed_up = customer.registration_at or (customer.created_at if REGISTRATION_TAG in customer.tags else None)
+            if gid not in seen and signed_up is not None and signed_up >= self.engine.config.shopify_cutover_utc:
+                waiting.add(gid)
+        return waiting
 
     def questions(self, look: MatchLook, links: Collection[tuple[str, Ac2Member]]) -> list[member_match.Answer]:
         """What to ask beside these links, without the pairs that wait for an
@@ -6155,7 +6173,7 @@ class EverybodyLook:
         is asked about only for a waiting sign-up, or it would get a second
         record; for others it is looked at again every day."""
 
-        asked, waiting = self.ledger.asked_pairs(), self._waiting()
+        asked, waiting = self.ledger.asked_pairs(), self._waiting(look)
         return [a for a in member_match.unsettled(look.questions, [(gid, member_no_key(m.member_no)) for gid, m in links])
                 if (a.customer, a.member) not in asked and (a.code != member_match.RECORD_NOT_ACTIVE or a.customer in waiting)]
 
@@ -6165,7 +6183,7 @@ class EverybodyLook:
         complete, together or not at all. The first look of all is made by
         hand: its questions are the backlog, but for a person who waits."""
 
-        first, waiting, summary = self._mark(LOOK_FIRST_MARK) is None, self._waiting(), self.engine.summary
+        first, waiting, summary = self._mark(LOOK_FIRST_MARK) is None, self._waiting(look), self.engine.summary
         for answer in questions:
             customer, member = look.customers[answer.customer], look.members[answer.member]
             self.ledger.record_missed_match(
@@ -6175,8 +6193,8 @@ class EverybodyLook:
             if not first:
                 self.ledger.leave_backlog(answer.customer, answer.member)  # an old question, open again for a new reason
             summary.count(answer.question, self.ledger.ref("c", answer.customer))
-        linked = {gid for gid, _member in links}
-        held = {self.ledger.ref("c", a.customer) for a in look.answers if a.result == member_match.LINK and a.customer in waiting - linked}
+        found = {a.customer for a in look.answers if a.result == member_match.LINK} | look.fits_twice
+        held = {self.ledger.ref("c", gid) for gid in found & waiting}
         with self.ledger.tx() as conn:
             for gid, member in links:
                 self.ledger.add_link(conn, gid, member.member_no, "matched", MATCH_RULE_LINK_CODE)
@@ -6184,6 +6202,7 @@ class EverybodyLook:
                              (MATCH_RULE_LINK_CODE, dl.ts(self.ledger.now()), gid))
             self.ledger.set_watermark(conn, LOOK_DONE_MARK, dl.ts(started))
             self.ledger.set_watermark(conn, LOOK_HELD_MARK, "|".join(sorted(held)))
+            self.ledger.set_watermark(conn, LOOK_ALERTS_MARK, "|".join(self.alerts))
             if first:
                 self.ledger.set_watermark(conn, LOOK_FIRST_MARK, dl.ts(started))
         for _gid, member in links:

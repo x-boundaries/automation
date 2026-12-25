@@ -35,7 +35,9 @@ RULE, WAITING, MIN = rule.RULE, rule.WAITING, rule.MIN
 OTHER_NAME = {"first_name": "Bravo", "last_name": "Other"}
 NO_PHONE = "M000777"  # a member number that is no phone
 LOOK_WAITS = ("PENDING", "match_everybody_waiting")
-NOT_COMPLETE = "match_everybody_not_complete"
+NOT_COMPLETE, TOO_MANY, NO_FIRST = "match_everybody_not_complete", "match_everybody_too_many_links", "match_everybody_first_look_missing"
+TWO_RECORDS = "match_member_number_on_two_records"
+ODD = f"{local(1)[:4]}*{local(1)[4:]}"  # sign-up 1's number as only the look reads it: AutoCount's search does not find it
 
 
 class EverybodyTestCase(rule.MatchRuleTestCase):
@@ -67,6 +69,21 @@ class EverybodyTestCase(rule.MatchRuleTestCase):
 
     def report(self) -> dict:
         return sync.missed_matches_report(self.temp, base.make_config(**self.settings()))
+
+    def signed_up_now(self, n: int, **fields) -> None:
+        self.sign_up(n)
+        self.change(n, registration_at=self.now, created_at=self.now, registration_value=dl.ts(self.now), **fields)
+
+    @contextlib.contextmanager
+    def file_is_read_only(self):
+        """The question file can be read, not written."""
+
+        conn = self.ledger._missed_matches(create=False)
+        conn.execute("PRAGMA query_only = 1")
+        try:
+            yield
+        finally:
+            conn.execute("PRAGMA query_only = 0")
 
     def no_first_look(self) -> None:
         with self.ledger.tx() as conn:
@@ -185,6 +202,16 @@ class EveryMorningTests(EverybodyTestCase):
         self.member(sg(2), member_type="TREKKERS")
         self.account(1)
         self.account(2)
+        self.member(sg(13), is_active="F")
+        self.account(13, tags=("member-mg",), registration_at=base.CUTOVER - MIN)  # on the member form before the sync began
+        self.member(sg(24), is_active="F")
+        self.account(24, created_at=self.now)  # a new account that never was on the member form
+        self.sign_up(3)
+        self.change(3, phone=None)
+        for hour, days in ((5, 1), (6, 0)):
+            self.at(hour, days=days, ac2_create_without_phone=False)
+        self.assertEqual(self.pending(3), ("SKIPPED", "no_phone_sign_up_needs_staff"))  # closed: staff key this one by hand
+        self.member("M000555", email_address=em(3), is_active="F")
         self.at(5)
         self.assertEqual((self.in_use(), self.open()), ({}, set()))
 
@@ -218,12 +245,53 @@ class EveryMorningTests(EverybodyTestCase):
         self.assertEqual(self.open(), set())
         self.assert_no_pii(result)
 
+    def test_a_number_on_two_records_still_counts_as_a_second_candidate(self):
+        for number in ("m000777", "M000777", "M000778"):
+            self.member(number, phone=plus(sg(1)))
+        self.account(1, email=None)
+        self.at(5)
+        self.assertEqual((self.in_use(), self.open()), ({}, {(gid(1), "M000778", "match_second_candidate")}))
+
+    def test_a_member_list_of_more_than_one_page_is_read_to_its_end(self):
+        for n in (1, 22, 33, 44):  # no two of these numbers are one digit apart
+            self.member(sg(n), email_address=em(n))
+        self.member("ZZ000001", phone=plus(sg(1)))  # on the last page: a second record that fits person 1
+        for n in (1, 33):
+            self.account(n, email=None)
+        with base.mock.patch.object(sync, "BF2_SCAN_PAGE", 2):
+            result = self.at(5)
+        self.assertEqual((result["counts"]["match_everybody_members_read"], len(self.ac2.scans)), (6, 4))
+        self.assertEqual((self.in_use(), self.open()), ({gid(33): sg(33)}, {(gid(1), number, "match_second_candidate") for number in (sg(1), "ZZ000001")}))
+
+    def test_nothing_is_looked_at_while_the_rule_is_not_ready(self):
+        self.member(sg(1), email_address=em(1))
+        self.account(1)
+        ledger = self.core / sync.MEMBER_CORE_LEDGER_FILE  # says which pairs staff unlinked and whose member is whose
+        good = ledger.read_bytes()
+        ledger.write_bytes(b"broken" + good[:50])
+        result = self.at(5)
+        self.assertEqual((self.in_use(), self.shopify.full_reads, result["alerts"]), ({}, [], ["match_rule_not_ready"]))
+        ledger.write_bytes(good)
+        self.at(5, 15, days=0)
+        self.assertEqual(self.in_use(), {gid(1): sg(1)})
+
+    def test_a_person_on_the_no_member_list_is_still_asked_about_that_member(self):
+        self.member(sg(1), phone=plus(sg(2)), email_address=em(1))
+        self.account(1)
+        self.at(5)
+        self.sign_up(2)  # the mobile of a member that is somebody else's
+        self.later(15 * MIN)
+        self.assertEqual(len(self.no_member_cases()), 1)
+        self.undo_pair(1, sg(1))
+        self.at(5)
+        self.assertEqual({row[:2] for row in self.open()}, {(gid(2), sg(1))})
+
 
 class NoSecondMemberTests(EverybodyTestCase):
     """The 06:00 create waits for the look, and for the answer to its question."""
 
     def test_a_member_only_the_look_can_find_stops_the_create_while_the_question_is_open(self):
-        odd = f"{local(1)[:4]}*{local(1)[4:]}"  # AutoCount's search by phone does not find it
+        odd = ODD
         for label, fields in (("active", {}), ("inactive", {"is_active": "F"})):
             with self.subTest(label):
                 self.tearDown()
@@ -282,7 +350,7 @@ class NoSecondMemberTests(EverybodyTestCase):
                     result = self.at(hour, days=days)
                     alerts += result["alerts"]
                     self.assertEqual(result["counts"]["match_everybody_stopped_by_" + why[:36]], 1)
-                self.assertEqual((self.in_use(), self.open(), self.pending(3), alerts), ({}, set(), LOOK_WAITS, [NOT_COMPLETE]))
+                self.assertEqual((self.in_use(), self.open(), self.pending(3), alerts), ({}, set(), LOOK_WAITS, [NOT_COMPLETE] * 3))
                 self.assert_nothing_made()
                 self.engine = real
                 self.ac2.scan_error, self.shopify.full_read_error = False, None
@@ -300,8 +368,86 @@ class NoSecondMemberTests(EverybodyTestCase):
         self.at(5, **settings)
         self.assertEqual(self.in_use(), {gid(1): sg(1)})
 
+    def test_a_sign_up_made_while_the_lists_are_read_waits_for_the_next_look(self):
+        settings, real = {"immediate_create_enabled": True}, self.shopify.all_customers
+
+        def slow(*args, **kwargs):
+            customers = real(*args, **kwargs)
+            self.now += MIN
+            self.member(ODD)
+            self.signed_up_now(1)
+            self.now += MIN
+            return customers
+
+        self.account(88)
+        with base.mock.patch.object(self.shopify, "all_customers", slow):
+            self.at(5, **settings)
+        self.assertEqual(self.pending(1), LOOK_WAITS)
+        self.at(12, days=0, **settings)
+        self.assertEqual(self.pending(1), LOOK_WAITS)
+        self.at(5, **settings)
+        self.assertEqual((self.pending(1), {row[:2] for row in self.open()}), (WAITING, {(gid(1), ODD)}))
+        self.assert_nothing_made()
+
+    def test_a_sign_up_that_the_looks_own_run_is_the_first_to_see_waits_like_the_others(self):
+        def inactive(world):
+            world.member(ODD, is_active="F")
+
+        def too_many(world):
+            world.member(NO_PHONE, phone=ODD.replace("*", chr(0xA0)))
+            for n in range(100, 120):
+                world.member(f"65810{n:05d}", email_address=em(n))
+                world.account(n, phone=f"+65810{n:05d}")
+
+        def open_write(world):
+            world.member(NO_PHONE, phone=ODD.replace("*", chr(0xA0)))
+            world.open_write(member_no=NO_PHONE)
+
+        asked = (WAITING, {(gid(1), ODD)})
+        for label, records, wanted in (("an inactive record", inactive, asked), ("more links than a day takes", too_many, (LOOK_WAITS, set())),
+                                       ("an unfinished write", open_write, (LOOK_WAITS, set()))):
+            for when, tag_late in (("the sync was off for days", False), ("signed up at 04:50", False), ("the tag came after the list was read", True), ("the sync was off, no sign-up time", False)):
+                with self.subTest(label, when=when):
+                    self.tearDown()
+                    self.setUp()
+                    records(self)
+                    real = self.shopify.all_customers
+                    if when.startswith("the sync"):
+                        self.sign_up(1)
+                        if when.endswith("no sign-up time"):
+                            self.change(1, registration_at=None, registration_value=None)  # its account's own time counts, after an hour
+                        self.now += timedelta(days=2)
+                    else:
+                        self.now = self.now.astimezone(sync.SGT).replace(hour=4, minute=50) + timedelta(days=1)
+                        self.signed_up_now(1)
+                    if tag_late:
+                        self.shopify.all_customers = lambda *a, **k: [replace(c, tags=()) for c in real(*a, **k)]
+                    for hour, minute in ((5, 0), (5, 15), (6, 30)):
+                        self.at(hour, minute, days=int(when.startswith("the sync") and (hour, minute) == (5, 0)), immediate_create_enabled=True)
+                    self.assertEqual((self.pending(1), {row[:2] for row in self.open()}), wanted)
+                    self.assert_nothing_made()
+
+    def test_a_number_on_two_records_that_only_the_look_finds_holds_the_sign_up(self):
+        for label, seen_before in (("seen by an earlier run", True), ("first seen by this run", False)):
+            with self.subTest(label):
+                self.tearDown()
+                self.setUp()
+                for number in ("m000777", "M000777"):
+                    self.member(number, phone=ODD)
+                self.sign_up(1)
+                self.sign_up(33)  # nobody fits
+                if seen_before:
+                    self.run_sync("shopify_to_ac2")
+                result = self.at(5, days=2)
+                self.at(6, days=0)
+                self.assertEqual((self.pending(1), self.in_use(), result["alerts"].count(TWO_RECORDS)), (LOOK_WAITS, {gid(33): sg(33)}, 1))
+                self.shop("m000777", member_no="M000778", mobile_phone=None)  # staff corrected the two
+                self.shop("M000777", mobile_phone=None)
+                self.at(6)
+                self.assertEqual(self.in_use(), {gid(1): sg(1), gid(33): sg(33)})
+
     def test_the_look_of_an_earlier_morning_is_not_enough(self):
-        odd = f"{local(1)[:4]}*{local(1)[4:]}"
+        odd = ODD
         self.member(odd)
         self.sign_up(1)
         self.run_sync("shopify_to_ac2")
@@ -354,6 +500,63 @@ class NoSecondMemberTests(EverybodyTestCase):
         self.assertEqual((result["counts"]["match_everybody_rests"], self.shopify.full_reads, self.in_use()), (1, [], {}))
         self.at(6, 0, days=0)
         self.assertEqual(self.in_use(), {gid(1): sg(1)})
+
+
+class AlertTests(EverybodyTestCase):
+    """The alert wrapper sends each code once a day and tries again after a failed post: every run of that day has to say it."""
+
+    def setUp(self):
+        super().setUp()
+        self.sent: list[str] = []
+
+    def emailed(self, result: dict, *, posted: bool = True) -> list[str]:
+        """What the wrapper sends for this run; a failed post marks nothing sent."""
+
+        new = sync_alert.not_yet_sent(sync_alert.judge_run(3 if result["alerts"] else 0, result), self.sent)
+        if posted:
+            self.sent += [key for code, detail in new.items() for key in sync_alert.dedupe_keys(code, detail)]
+        return new.get("alert_unexpected", [])
+
+    def crowd(self) -> None:
+        for n in range(100, 121):
+            self.member(f"65810{n:05d}", email_address=em(n))
+            self.account(n, phone=f"+65810{n:05d}")
+
+    def two_records(self) -> None:
+        self.member("m000777")
+        self.member("M000777")
+
+    def list_fails(self) -> None:
+        self.shopify.full_read_error = direct.ShopifyDirectError("shopify_transport_failed")
+
+    def test_an_alert_whose_email_failed_goes_out_with_a_later_run_of_that_day(self):
+        for code, spoil in ((TOO_MANY, self.crowd), (TWO_RECORDS, self.two_records), (NO_FIRST, self.no_first_look), (NOT_COMPLETE, self.list_fails)):
+            with self.subTest(code):
+                self.tearDown()
+                self.setUp()
+                self.account(9)
+                spoil()
+                self.assertEqual(self.emailed(self.at(5), posted=False), [code])
+                self.assertEqual(self.emailed(self.at(5, 15, days=0)), [code])
+                self.assertEqual(self.emailed(self.at(5, 30, days=0)), [])
+                self.sent = []  # a new day; an alert of yesterday's look is not told again before today's
+                self.assertEqual(self.emailed(self.at(0, 15)), [] if code in (TOO_MANY, TWO_RECORDS) else [code])
+
+    def test_two_alerts_of_the_look_on_one_day_are_both_told(self):
+        self.crowd()
+        self.two_records()
+        self.list_fails()
+        self.assertEqual(self.emailed(self.at(5)), [NOT_COMPLETE])
+        self.shopify.full_read_error = None
+        self.assertEqual(self.emailed(self.at(5, 15, days=0), posted=False), sorted([TOO_MANY, TWO_RECORDS]))
+        self.assertEqual(self.emailed(self.at(5, 30, days=0)), sorted([TOO_MANY, TWO_RECORDS]))
+
+    def test_an_alert_ends_with_the_look_by_hand_that_solved_it(self):
+        self.crowd()
+        self.assertEqual(self.at(5)["alerts"], [TOO_MANY])
+        self.now += MIN
+        self.assertEqual(self.by_hand(apply=True, max_links=21)["result"], "done")
+        self.assertEqual(self.at(5, 30, days=0)["alerts"], [])
 
 
 class LimitTests(EverybodyTestCase):
@@ -449,6 +652,21 @@ class LinkedRecordTests(EverybodyTestCase):
         self.at(5)
         self.assertEqual((self.in_use(), self.open()), ({gid(9): sg(1)}, {(gid(1), sg(1), "match_linked_record_gone")}))
 
+    def test_a_linked_record_whose_number_is_on_two_records_is_not_gone(self):
+        self.member("M000777", email_address=em(1))
+        self.account(1)
+        self.linked(1, "M000777")
+        self.member("m000777", "BRAVO OTHER")
+        self.member(sg(1))
+        self.at(5)
+        self.assertEqual((self.in_use(), self.open()), ({gid(1): "M000777"}, set()))
+
+    def test_the_last_reason_about_the_link_is_the_one_shown(self):
+        for code in ("match_second_candidate", "match_linked_record_gone", "match_record_ours"):
+            self.now += MIN
+            self.ledger.record_missed_match(gid(1), sg(1), code, signed_up=None, member_created=None, names_match=True)
+        self.assertEqual({row[2] for row in self.open()}, {"match_record_ours"})
+
     def test_a_record_we_made_and_the_persons_own(self):
         self.sign_up(1)
         self.run_sync("shopify_to_ac2")
@@ -486,12 +704,12 @@ class FirstLookTests(EverybodyTestCase):
         self.member(sg(88), email_address=em(88))
         self.account(88)
 
-    def test_until_then_no_run_looks_and_nobody_is_made_and_that_is_told_once_a_day(self):
+    def test_until_then_no_run_looks_and_nobody_is_made_and_every_run_says_so(self):
         self.world()
         self.sign_up(99)
         self.run_sync("shopify_to_ac2")
         told = [self.at(hour, days=days)["alerts"] for hour, days in ((5, 1), (6, 0), (7, 0), (6, 1))]
-        self.assertEqual(told, [["match_everybody_first_look_missing"], [], [], ["match_everybody_first_look_missing"]])
+        self.assertEqual(told, [[NO_FIRST]] * 4)
         self.assertEqual((self.shopify.full_reads, self.in_use(), self.open(), self.pending(99)), ([], {}, set(), LOOK_WAITS))
         self.assert_nothing_made()
 
@@ -531,7 +749,7 @@ class FirstLookTests(EverybodyTestCase):
         self.not_same(22, sg(22))
         self.assertEqual(self.report().get("backlog", 0), 3)
 
-    def test_an_old_question_goes_in_the_email_once_the_person_signs_up_or_the_member_is_keyed_again(self):
+    def test_an_old_question_goes_in_the_email_once_the_person_signs_up(self):
         self.world()
         odd = f"{local(66)[:4]}*{local(66)[4:]}"
         self.member(odd)
@@ -544,6 +762,47 @@ class FirstLookTests(EverybodyTestCase):
         self.later(15 * MIN)
         self.assertEqual({row["customer_masked"] for row in self.report()["open"]}, {sync.customer_masked(gid(n)) for n in (11, 66)})
         self.assertEqual((self.pending(11), self.pending(66), self.report().get("backlog", 0)), (WAITING, WAITING, 4))
+
+    def test_an_old_question_goes_in_the_email_once_its_member_is_keyed_again(self):
+        self.world()
+        self.member("M000555", "BRAVO OTHER", phone=plus(sg(11)))  # a second question about person 11
+        self.by_hand(apply=True)
+        self.assertEqual((self.report().get("backlog", 0), self.report()["open_count"]), (6, 0))
+        self.ac2.members.remove(self.look_member(sg(11)))
+        self.now += MIN
+        self.till(sg(11), "BRAVO OTHER")
+        self.later(15 * MIN)
+        report = self.report()
+        self.assertEqual([(case["customer_masked"], case["member_no_masked"]) for case in report["open"]],
+                         [(sync.customer_masked(gid(11)), sync.member_no_masked(sg(11)))])
+        self.assertEqual(report["backlog"], 5)  # the other member was not keyed again
+
+    def test_an_old_question_that_cannot_be_moved_does_not_stop_the_run(self):
+        for label, person in (("a member the sign-up itself leads to", 11), ("one that only the look finds", 66)):
+            with self.subTest(label):
+                self.tearDown()
+                self.setUp()
+                self.world()
+                self.member(f"{local(66)[:4]}*{local(66)[4:]}")
+                self.account(66)
+                self.by_hand(apply=True)
+                self.later(15 * MIN)
+                self.sign_up(person)
+                self.sign_up(99)  # nobody fits; read after the other one
+                with self.file_is_read_only():
+                    result = self.later(15 * MIN)
+                self.assertEqual((result["alerts"], self.pending(person)[0], self.pending(99)), (["missed_match_unrecorded"], "PENDING", ("PENDING", "waiting_for_staff")))
+                self.assertEqual(self.report()["open_count"], 0)
+                self.later(15 * MIN)  # tried again at the next run
+                self.assertEqual((self.pending(person), self.report()["open_count"]), (WAITING, 1))
+                self.assert_nothing_made()
+
+    def test_a_person_who_signed_up_after_the_last_run_is_no_old_question(self):
+        self.world()
+        self.member(ODD)
+        self.sign_up(1)
+        self.by_hand(apply=True)
+        self.assertEqual([case["customer_masked"] for case in self.report()["open"]], [sync.customer_masked(gid(1))])
 
     def test_a_later_look_by_hand_asks_as_usual(self):
         self.world()
@@ -575,6 +834,11 @@ class FirstLookTests(EverybodyTestCase):
     def test_refused_when_the_rule_is_not_ready(self):
         (self.core / sync.MEMBER_CORE_LEDGER_FILE).unlink()
         self.assertEqual(self.code(self.by_hand), "match_rule_not_ready_member_core_unreadable")
+
+    def test_refused_before_the_existing_customers_were_linked(self):
+        with self.ledger.tx() as conn:
+            conn.execute("DELETE FROM watermarks WHERE name = ?", (sync.INITIAL_LINK_DONE_MARK,))
+        self.assertEqual(self.code(self.by_hand), "initial_link_not_complete")
 
 
 class SureBesideDoubtTests(EverybodyTestCase):
@@ -805,7 +1069,7 @@ class SwitchAndCommandTests(EverybodyTestCase):
         self.assertEqual(self.ledger.conn.execute("SELECT COUNT(*) FROM watermarks WHERE name LIKE 'match_%' OR name LIKE 'member_keyed%'").fetchone()[0], 0)
 
     def test_every_alert_of_the_look_is_emailed(self):
-        for code in (NOT_COMPLETE, "match_everybody_too_many_links", "match_everybody_first_look_missing"):
+        for code in (NOT_COMPLETE, TOO_MANY, NO_FIRST, TWO_RECORDS):
             self.assertFalse(sync_alert.is_staff_or_own(code), code)
             self.assertRegex(code, sync._DIGEST_CODE_RE)
 
@@ -837,6 +1101,18 @@ class SwitchAndCommandTests(EverybodyTestCase):
         code, result = self.command("--apply", "--max-links", "1")
         self.assertEqual((code, result["result"], self.in_use(), self.shopify.create_enabled), (0, "done", {gid(1): sg(1)}, False))
         self.assert_no_pii(result)
+
+    def test_the_command_ends_with_three_when_there_is_something_to_look_at(self):
+        for n in (1, 22):
+            self.member(sg(n), email_address=em(n))
+            self.account(n)
+        code, result = self.command("--max-links", "1")
+        self.assertEqual((code, result["result"], result["alerts"]), (3, "too_many_links", []))
+        self.member("m000777")
+        self.member("M000777")
+        self.now += MIN
+        code, result = self.command("--max-links", "2")
+        self.assertEqual((code, result["result"], result["alerts"]), (3, "would_do", [TWO_RECORDS]))
 
 
 if __name__ == "__main__":

@@ -539,7 +539,7 @@ Unknown keys, at the top level or nested, are refused.
 | `ac2_create_member_type` | `"REGISTERED"` | Round 6: the AutoCount member type of a member the sync creates (1-20 of `A-Z a-z 0-9 _ -`, starting with a letter or digit). The test book type is `REGISTERED`. Production: `GUEST` since S5 went live (5 November 2026). The live book has three member types, `Default`, `GUEST` and `MEMBER`, all Level 1: website sign-ups the sync creates get `GUEST`; staff-keyed counter members are `MEMBER` (existing members stay on `Default` until #268). Owner Q1 and VM fact V2 first named `Default`, then the only type there. Go-live R7: the bridge checks the type exists in the book before every create (`member_type_unknown`, not written) |
 | `memberno_link_window_minutes` | `1440` | 1-1440 (owner decision INT-AUT268-007, 22 Dec 2026: 1 day; it was 1-60, default 60 from round 10 and 10 before). The largest gap, either way, between AC2 `CreatedTime` (when the New Member form was opened) and the sign-up time (round 7c: `registration_at`) for a MemberNo link. Why 1 day is safe: "Sign-up match window of 1 day" below. A version before this change refuses a value above 60 (`sync_config_memberno_link_window_minutes_invalid`), so repin the VM clone before raising it |
 | `initial_link_enabled` | `false` | Round 7c: the Owner's gate for `initial-link --apply`; a dry run needs no gate |
-| `immediate_create_enabled` | `false` | #155 P1, "Immediate create (after S5)": an unmatched sign-up is created before the 06:00 cutoff, inside the window and under the caps. Needs `ac2_create_enabled` too. Off: today's rule, unchanged |
+| `immediate_create_enabled` | `false` | #155 P1, "Immediate create (after S5)": an unmatched sign-up is created before the 06:00 cutoff, inside the window and under the caps. Needs `ac2_create_enabled` too. With `match_rule_enabled` on, a new member still waits for the next morning's look at everybody. Off: today's rule, unchanged |
 | `immediate_create_window_local` | `"all_day"` | `"all_day"` (owner D1, also in the live example) or `"HH:MM-HH:MM"` in Asia/Singapore: start included, end excluded, a start after the end runs over midnight; start = end refused. Anything else, `All_Day` or `00:00-24:00` included, is `sync_config_immediate_create_window_local_invalid` |
 | `max_creates_per_hour` | `6` | Owner D5: 1-30. Writes in both directions together in the last 60 minutes, from the ledger's `writes` rows. Gates only the immediate path |
 | `max_creates_per_day` | `144` | Owner D5: 1-720, at least `max_creates_per_hour`. The same count over the last 24 hours |
@@ -1296,15 +1296,21 @@ records of one person, or a record that was corrected later.
   complete look that started after the sign-up and after 05:00 that day, so
   also when creates do not wait for the morning. Until then it waits as
   `match_everybody_waiting`. A sign-up whose sure pair could not be linked
-  that day (too many, or an unfinished write) waits too.
+  that day (too many, or an unfinished write) waits too, and so does one that
+  fits a number on two records (`match_member_number_on_two_records`) until
+  staff correct one of the two. All this also holds for a sign-up that no run
+  has seen before the look.
 - **Both lists in full, or nothing.** A page that fails, an empty list, or more
-  than 300 seconds: no link, no question and no new member, and one alert that
-  day (`match_everybody_not_complete`; the count
+  than 300 seconds: no link, no question and no new member, and an alert
+  (`match_everybody_not_complete`; the count
   `match_everybody_stopped_by_<why>` says which). Every next run tries again.
   A look that was stopped from outside rests for an hour first.
-- **Time:** about 110 seconds for some 5,000 customers, nearly all of it
-  Shopify's rate limit (an estimate from Shopify's published query costs, not
-  measured live). Step M4 measures it.
+- **Alerts** of the look are said again by every run until midnight, so an
+  email that could not be sent goes out with a later run. Each code is emailed
+  once a day.
+- **Time:** about 110 to 240 seconds for some 5,000 customers, nearly all of
+  it Shopify's rate limit (an estimate from Shopify's published query costs,
+  not measured live). Step M3a measures it.
 
 **By hand:** `match-everybody` does the same look and prints counts and the
 seconds it took. Dry run by default: it writes one private list,
@@ -1316,7 +1322,7 @@ sure pairs than `--max-links` (default 20) it writes nothing
 run ends, because a run that starts meanwhile is refused.
 
 **The first look is always by hand** (step M4). Until it is applied no run
-looks, no member is made for a sign-up, and one alert a day says
+looks, no member is made for a sign-up, and one email a day says
 `match_everybody_first_look_missing`. Its questions are old ones and may be
 many, so they are not emailed: `missed-matches` only counts them (`backlog`),
 and they are on the private list. One goes in the email like any other when
@@ -1406,13 +1412,26 @@ Nothing here runs on merge. O1 to O4 above come first.
 | M2 | Repin every member tool to the merged commit, as O2 | The next run ends `completed` or `completed_with_alerts` with no new refusal; `check-config` prints no `match_rule_enabled` | Repin back, only before M4 |
 | M3 | If `older_member_link_enabled` is on: wait until `missed-matches` and the runs show no more `older_member_rechecked`. The rule stops that one-off look | A run without that count | None needed |
 | M3a | Dry run of the first look, right after a run ended: `match-everybody` (reads only; works with the setting off) | `would_do` or `too_many_links`, `first_look` true, no alerts, `seconds` under 300. Read the private list: every pair under `links` is one person. The owner agrees to the number of links | Delete the private list |
-| M4 | Dated config backup, then `"match_rule_enabled": true`. At once, before the next run: `match-everybody --apply --max-links <the agreed number>` | `check-config` prints it true; the command says `done` with the agreed number of links; `missed-matches` gives the old questions as `backlog`; the next runs have no `match_rule_not_ready` and no `match_everybody_first_look_missing`; the first run after 05:00 counts `match_everybody_done`; read each `match_rule_same_person` link back in both systems | Remove the line, after every open `match_...` question is answered: with the setting off `link-pair` does not take them. Waiting sign-ups go on by the older rules at the next run. Undo a wrong link with `link-pair --undo --apply` |
+| M4 | Dated config backup, then `"match_rule_enabled": true`. At once, before the next run: `match-everybody --apply --max-links <the agreed number>` | `check-config` prints it true; the command says `done` with the agreed number of links; `missed-matches` gives the old questions as `backlog`; the next runs have no `match_rule_not_ready` and no `match_everybody_first_look_missing`; the first run after 05:00 counts `match_everybody_done`; read each `match_rule_same_person` link back in both systems | Remove the line, after the open `match_...` questions of waiting sign-ups are answered ("Undoing M4", below). Waiting sign-ups go on by the older rules at the next run. Undo a wrong link with `link-pair --undo --apply` |
 | M5 | The five approved pairs, below | As below | As below |
 | M6 | Read back the next day | No `missed_match_unrecorded` and no `missed_matches_failed`; each question in the email is one pair | As M4 |
 
-Take the setting out, with every `match_...` question answered, before moving
-the clone back: older code refuses the key (`sync_config_keys_invalid`) and
-does not list the questions or the sign-ups without a member.
+**Undoing M4.** With the setting off `link-pair` takes no `match_...` question,
+and a waiting sign-up goes on by the older rules, which may give that person a
+second member. So first:
+
+- **Answer** the open questions of the sign-ups that wait. They are all in the
+  email and under `open` in `missed-matches`; runs count these people as
+  `match_question_waiting`.
+- **Leave** the old questions of the first look (`backlog` in
+  `missed-matches`; there can be hundreds). Nobody waits for them. They stay
+  on the private list and can be answered once the setting is on again.
+
+**Moving the clone back** comes after that, with the setting out: older code
+refuses the key (`sync_config_keys_invalid`). Code from before the look at
+everybody does not know the private list: it counts all old questions as open
+and emails them. Code from before the matching rule does not list the
+questions or the sign-ups without a member.
 
 **M5, the five approved pairs** (same email, no mobile number in the shop
 record). The decision record is INT-AUT268-050. Their endings are named only in
@@ -3503,7 +3522,10 @@ and with the new keys absent or false every run decides exactly as before
 32e9b31 source).
 
 **What changes with the switches on** (`immediate_create_enabled` and
-`ac2_create_enabled`):
+`ac2_create_enabled`), while `match_rule_enabled` is off. With it on, no new
+member is made at once: an unmatched sign-up waits for the next complete look
+at everybody, from 05:00 ("Every morning: the look at everybody"), and is
+created right after it instead of at 06:00.
 
 - A sign-up that would be created at 06:00 the next day (the sync found no
   member staff keyed) is created at once, at any hour (`all_day`; a window
