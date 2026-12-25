@@ -25,8 +25,8 @@ from pathlib import Path
 
 import marketplace_statements as ms
 from marketplace_sitegiant import (
-    BUYER_SHIPPING, FROM_AUTOCOUNT, IN_SHOPEES_FILES, LAZADA, LAZADA_CO_FUND, LAZADA_REBATE, REBATES, REFUNDED, SALE, SHOPEE, SHOPEE_ORDER_TOTAL,
-    SHOPEE_VOUCHER, ReportError, counts_as)
+    BUYER_SHIPPING, FROM_AUTOCOUNT, HALF_SHOWN, IN_SHOPEES_FILES, LAZADA, LAZADA_CO_FUND, LAZADA_REBATE, ON_LIST, REBATES, REFUNDED, SALE, SHOPEE,
+    SHOPEE_ORDER_TOTAL, SHOPEE_VOUCHER, ReportError, counts_as)
 
 # What the slim copy may have. The tool uses the first group only; the others are allowed because they hold no person.
 _NUMBER, _SHOP, _STATUS, _DAY, _TOTAL, _ITEM_STATUS, _ITEM_TOTAL, _CURRENCY = USED_COLUMNS = (
@@ -35,6 +35,9 @@ SLIM_COLUMNS = frozenset((
     *USED_COLUMNS, "order_id", "payment_status", "payment_date", "product_sku", "isku", "product_price", "product_quantity", "shipping_fee",
     "coupon_amount", "bundle_amount", "discount_amount", "voucher_amount", "shipping_voucher_amount", "tax_total", "product_include_tax",
     "other_adjustment_total", "affiliate_commission_amount"))
+# The shape of a real order number, so that a buyer's phone number is none: with its country and "00" it can have 14 digits.
+# Shopee's has 14 characters and starts with the year and month, Lazada's has 15 digits.
+ORDER_NUMBERS = {SHOPEE: r"[2-9]\d(0[1-9]|1[0-2])[0-9A-Z]{10}", LAZADA: r"[1-9]\d{14,}"}
 # A status goes into the file for the Hub, so only words that are known to be one.
 KNOWN_STATUSES = {text.casefold(): text for text in ("Completed", "Cancelled", "Shipped", "Returned", "Pending Process", "Lost or Damaged", "Unpaid")}
 OTHER_STATUS = "another status"
@@ -69,8 +72,14 @@ _STARTS_FROM = {True: ("order export", "Total of SiteGiant's order export"), Fal
 _ONLY_EXPORT_KNOWS = {
     CANCELLED: "Lazada's payment report leaves cancelled orders out; only the order export has them",
     CANCELLED_ITEMS: "Lazada's payment report leaves cancelled items out; only the order export has them"}
+_NONE_CANCELLED = "The order export has no cancelled order of this channel, so it may have been exported without them"
+_NOT_TAKEN_YET = "Of {} a return was given back in part and not taken back from us yet. The return list does not say how much that is"
+# Our own rules value a refund that the payment report does not have, or not all of. These steps say so.
+_OUR_VALUE = "For {} of these orders the payment report does not have all of the refund yet, and the amount is our own value until it does"
+_CAN_BE_OUR_VALUE = MORE_TAKEN, LESS_TAKEN, TAKEN_IN_PART
 GIVEN_BACK, IN_PART, NOT_GIVEN_BACK = RETURN_KINDS = ("given_back", "in_part", "not_given_back")  # of the return list
 _ENDED = {"cancelled": CANCELLED, "lost or damaged": LOST}
+ROUNDING = 3  # cents: AutoCount rounds each line without GST
 ORDER_COLUMNS = ("number", "day", "status", "total", "net_sale", "parts")
 OLDER_TOOL = "an older version of the tool read this month last; read it again to have them"
 
@@ -148,7 +157,7 @@ def _read_slim(path):
         platform = row.platform()
         if platform is None:
             continue
-        key, facts = (platform, row.number()), ExportedOrder(row.day(), row.status(), row.cents(_TOTAL), 0)
+        key, facts = (platform, row.number(platform)), ExportedOrder(row.day(), row.status(), row.cents(_TOTAL), 0)
         if orders.setdefault(key, facts) != facts:  # the export repeats them on each item of the order
             raise _two_different(name, key[1])
         if row.item_is_cancelled():
@@ -168,16 +177,18 @@ class _SlimRow:
         return ms.StatementError(f"{self._where}: {column} is not {what}")
 
     def platform(self):
-        """Shopee, Lazada, or None for another shop."""
+        """The channel in the shop's name, wherever it stands there. None for another shop."""
         if not self._cells[_SHOP]:
             raise self._wrong(_SHOP, "filled in")
-        last = self._cells[_SHOP].split()[-1]
-        return last if last in (SHOPEE, LAZADA) else None
+        named = [platform for platform in (SHOPEE, LAZADA) if platform.casefold() in self._cells[_SHOP].casefold()]
+        if len(named) > 1:
+            raise self._wrong(_SHOP, "a shop of one channel")
+        return named[0] if named else None
 
-    def number(self):
+    def number(self, platform):
         text = self._cells[_NUMBER].lstrip("'#")
-        if not re.fullmatch(r"(?=.*\d)[0-9A-Z]{6,25}", text):
-            raise self._wrong(_NUMBER, "an order number")
+        if not re.fullmatch(ORDER_NUMBERS[platform], text, re.ASCII):
+            raise self._wrong(_NUMBER, f"an order number of {platform}")
         return text
 
     def day(self):
@@ -210,6 +221,7 @@ class FinanceFiles:
     """Finance's two files for one month and channel. Kept in reported.json, for the runs that do not get them again."""
 
     returns: dict  # order number -> its returns on the list, as a tuple of ListedReturn
+    goods_back: dict  # order number -> what the goods given back were sold for, by AutoCount's invoice. Cents with GST
     orders: dict = None  # order number -> ExportedOrder. None when nobody gave the order export
 
     def gap(self, first, last, quiet_days):
@@ -220,12 +232,13 @@ class FinanceFiles:
 
     def dump(self):
         return {"returns": {number: [[r.day, r.rows_back, list(r.amounts)] for r in returns] for number, returns in self.returns.items()},
+                "goods_back": self.goods_back,
                 "orders": None if self.orders is None else {number: list(astuple(order)) for number, order in self.orders.items()}}
 
     @classmethod
     def load(cls, raw):
         """Raise an error of the usual kinds when `raw` is not what dump() wrote."""
-        if set(raw) != {"returns", "orders"}:
+        if set(raw) != {"returns", "goods_back", "orders"} or any(type(cents) is not int for cents in raw["goods_back"].values()):
             raise ValueError
 
         def listed(cells):
@@ -239,7 +252,7 @@ class FinanceFiles:
                 raise ValueError
             date.fromisoformat(cells[0])
             return ExportedOrder(*cells)
-        return cls({number: tuple(map(listed, returns)) for number, returns in raw["returns"].items()},
+        return cls({number: tuple(map(listed, returns)) for number, returns in raw["returns"].items()}, raw["goods_back"],
                    None if raw["orders"] is None else {number: order(cells) for number, cells in raw["orders"].items()})
 
 
@@ -253,7 +266,7 @@ class FinanceMonth:
     def __init__(self, platform, files, report, no_export):
         """`report`: the PaymentReport of the month. `no_export`: why the order export cannot be used, empty when it can."""
         self._platform, self._no_export = platform, no_export
-        self._listed = files.returns
+        self._listed, self._goods_back = files.returns, files.goods_back
         self._exported = {} if no_export else files.orders
         self._report = {row.number: row for row in report.orders}
 
@@ -268,7 +281,10 @@ class FinanceMonth:
         steps = [self._step(ORDERS, says, [o["total"] for o in orders if o["number"] in counted], is_total=True)]
         for name, text in SAYS.items():
             cents = [o["parts"][name] for o in orders if name in o["parts"]]
-            unknown = _ONLY_EXPORT_KNOWS.get(name, "") if self._no_export and self._platform == LAZADA else ""
+            our_value = sum(name in o["parts"] and self._is_our_value(o["number"]) for o in orders) if name in _CAN_BE_OUR_VALUE else 0
+            if our_value:
+                text = f"{text}. {_OUR_VALUE.format(our_value)}"
+            unknown = self._unknown(name, orders)
             if cents or unknown:
                 steps.append(self._step(name, text, cents, unknown))
         lists = {kind: self._list_total(kind) for kind in RETURN_KINDS}
@@ -280,6 +296,18 @@ class FinanceMonth:
                              "orders": None if self._no_export else len(days), "first_day": days[0] if days else None, "last_day": days[-1] if days else None},
             "return_list": lists, "steps": [*steps, *({**step, "unknown": ""} for step in last_steps)],
             "orders": [[o[name] for name in ORDER_COLUMNS] for o in orders]}
+
+    def _is_our_value(self, number):
+        return self._report[number].why in (ON_LIST, HALF_SHOWN)
+
+    def _unknown(self, name, orders):
+        """Why a step can have more than the files show, empty when it cannot."""
+        if name == TAKEN_IN_PART:
+            waits = sum(o["part_to_come"] for o in orders)
+            return _NOT_TAKEN_YET.format(f"{waits} order{'' if waits == 1 else 's'}") if waits else ""
+        if self._no_export:
+            return _ONLY_EXPORT_KNOWS.get(name, "") if self._platform == LAZADA else ""
+        return _NONE_CANCELLED if name == CANCELLED and not any(_ENDED.get(o.status.casefold()) == CANCELLED for o in self._exported.values()) else ""
 
     @staticmethod
     def _step(name, says, cents, unknown="", is_total=False):
@@ -335,7 +363,8 @@ class FinanceMonth:
         else:
             self._from_the_report(row, exported, back, parts)
         parts.add(NOT_EXPLAINED, net - parts.left)
-        return {"number": number, "day": day, "status": row.status if row else exported.status if exported else "", "total": total, "net_sale": net, "parts": parts.found}
+        return {"number": number, "day": day, "status": row.status if row else exported.status if exported else "", "total": total, "net_sale": net, "parts": parts.found,
+                "part_to_come": parts.part_to_come}
 
     def _from_the_report(self, row, exported, back, parts):
         """The reasons of an order that the payment report has. `goods` is what the order came to without shipping, before any return."""
@@ -351,19 +380,21 @@ class FinanceMonth:
         elif not row.sale and not sums[REFUNDED]:
             parts.add(NO_AMOUNTS, row.net_sale - parts.left)
         else:
-            later = row.sale - row.net_sale  # what we take off that the report does not show
-            self._returned(row, back, (self._shopee(row, goods, sums, parts) if self._platform == SHOPEE else self._lazada(row, sums, parts)) + later, later, parts)
+            self._returned(row, back, self._shopee(row, back, goods, sums, parts) if self._platform == SHOPEE else self._lazada(row, sums, parts), -sums[REFUNDED], parts)
 
     @staticmethod
-    def _shopee(row, goods, sums, parts):
-        """What the report took back. It can show a refund before the seller's voucher, so its amount alone does not say it."""
+    def _shopee(row, back, goods, sums, parts):
+        """What the report took back. It can show a refund before the seller's voucher, so its amount alone does not say it.
+
+        A voucher that the order total leaves out hides a part of it. That shows when less than the buyer got would be left.
+        """
         parts.add(REBATE, sums[REBATES])
-        if sums[REFUNDED]:
-            return goods - (row.sale - sums[REBATES])
-        left_out = row.sale - sums[REBATES] - goods
-        if 0 < left_out <= row.amounts.get(SHOPEE_VOUCHER, 0):
+        refund = -sums[REFUNDED]
+        left_out = row.sale - sums[REBATES] + refund - goods
+        if 0 < left_out <= row.amounts.get(SHOPEE_VOUCHER, 0) and (not refund or refund - left_out < back):
             parts.add(PLATFORM_VOUCHER, left_out)
-        return 0
+            return refund
+        return refund and refund - left_out
 
     @staticmethod
     def _lazada(row, sums, parts):
@@ -372,16 +403,25 @@ class FinanceMonth:
         parts.add(CO_FUND, co_fund)
         return -sums[REFUNDED] - (sums[REBATES] - rebate)
 
-    def _returned(self, row, back, taken, later, parts):
-        """`back`: what the buyer got. `taken`: what was taken from us for it, `later` of it outside the payment report."""
-        if back and taken < back:
-            parts.add(LESS_TAKEN, min(back, back - taken))
+    def _returned(self, row, back, taken, shown, parts):
+        """`back`: what the buyer got. `taken`: what the payment report took from us for it, and `shown` the refund as it has it."""
+        later = row.sale - row.net_sale  # what we take off that the report does not show
+        taken += later
+        in_part = any(r.kind == IN_PART for r in self._listed.get(row.number, ()))
+        parts.part_to_come = in_part and taken <= back
+        if taken < back:
+            parts.add(LESS_TAKEN, max(0, back - max(taken, shown + later)))  # a refund that the report shows is not still to come
             return
         more = max(0, taken - back)
         by_shopee = min(more, later) if row.why == IN_SHOPEES_FILES else 0
         parts.add(SHOPEE_TOOK, -by_shopee)
-        in_part = any(r.kind == IN_PART for r in self._listed.get(row.number, ()))
-        parts.add(TAKEN_IN_PART if in_part else MORE_TAKEN if back else REPORT_REFUND, by_shopee - more)
+        if not back and not in_part:
+            parts.add(REPORT_REFUND, by_shopee - more)
+            return
+        # The platform's voucher or coins can make up the price of what came back, never more. The rest stays not explained.
+        # A rebate goes back too, and AutoCount's invoice can be without it.
+        rest, most = more - by_shopee, max(0, self._goods_back.get(row.number, 0) + max(0, parts.found.get(REBATE, 0)) - back)
+        parts.add(TAKEN_IN_PART if in_part else MORE_TAKEN, -(rest if rest <= most + ROUNDING else most))
 
     def _shipping(self, row):
         return row.amounts.get(BUYER_SHIPPING if self._platform == SHOPEE else ms.CUSTOMER_SHIPPING, 0)
@@ -404,6 +444,7 @@ class _Parts:
 
     def __init__(self, total):
         self.left, self.found = total, {}
+        self.part_to_come = False  # a return was given back in part, and nothing was taken back for it yet
 
     def add(self, name, cents):
         if cents:

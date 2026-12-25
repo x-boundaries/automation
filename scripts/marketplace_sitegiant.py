@@ -551,6 +551,8 @@ def _lazada_order(row, returns):
 # Why an order's net sale is not the one in the report. marketplace_sales.py gives the reason, and marketplace_finance_exports.py knows it again.
 FROM_AUTOCOUNT = "no amounts in SiteGiant's report after the return time: AutoCount's net sale is used"
 IN_SHOPEES_FILES = "taken back by Shopee, not shown in SiteGiant"
+ON_LIST = "refund only on the return list"
+HALF_SHOWN = "the order came back whole, and Lazada's report still holds a part of it"
 SHOWN_AS_ADJUSTMENT = "refund that SiteGiant has as an adjustment: its payout is without it, its sale is not"
 NOT_IN_SITEGIANT = (
     "Shopee and Lazada ads", "campaign and marketing packages", "Lazada's programme fee", "vouchers that are repaid to the platform")

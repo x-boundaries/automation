@@ -8,6 +8,7 @@ import csv
 import json
 import sys
 import unittest
+from datetime import date
 from pathlib import Path
 from unittest import mock
 
@@ -34,6 +35,13 @@ SECOND, THIRD = "2611FAKE000002", "2611FAKE000003"
 
 class FinanceMixin:
     """For a case of test_marketplace_sales.py: the order export, and what every result must be like."""
+
+    LAZADA = "900000000000001"
+
+    @staticmethod
+    def everyday_order(platform, day):
+        """With the shape of a real number: the order export is read by it."""
+        return f"{day:%y%m}FAKEDAY0{day:%d}" if platform == "Shopee" else f"9000000{day:%Y%m%d}"
 
     def setUp(self):
         super().setUp()
@@ -68,7 +76,7 @@ class FinanceMixin:
     def fillers(self, platforms=("Shopee", "Lazada"), days=range(1, 31, 3), month="2026-11"):
         for platform in platforms:
             for day in days:
-                self.exported(f"FAKE{platform[0]}{month[5:]}{day:02d}", 1090, platform, day=f"{month}-{day:02d}")
+                self.exported(self.everyday_order(platform, date.fromisoformat(f"{month}-{day:02d}")), 1090, platform, day=f"{month}-{day:02d}")
 
     def slim(self, name="orders-slim.csv", header=SLIM, rows=None):
         path = self.dir / name
@@ -100,6 +108,9 @@ class FinanceMixin:
         """The steps up to our net sales with GST: {step: (cents, orders)}."""
         steps = {s["step"]: (s["cents"], s["orders"]) for s in self.finance(channel, month)["steps"]}
         return {name: value for name, value in steps.items() if name not in ("gst", "net_sales")}
+
+    def step(self, name, channel="Lazada"):
+        return next(s for s in self.finance(channel)["steps"] if s["step"] == name)
 
     def parts(self, order, channel="Lazada"):
         return self.finance(channel)["orders"][order]["parts"]
@@ -160,14 +171,16 @@ class ShopeeTest(FinanceCase):
 
     def test_the_order_export_gives_the_same(self):
         self.bought(self.ORDER, 10900, paid_shipping=199)
+        self.bought(SECOND, 0, total=5649, invoice=False, status="Cancelled")
         self.fillers()
         self.exported(self.ORDER, 11099, "Shopee")
+        self.exported(SECOND, 5649, "Shopee", status="Cancelled")
         self.run_sales("without")
         without = self.bridge("Shopee")
         self.run_with_orders()
         self.assertEqual(self.bridge("Shopee"), without)
         self.assertEqual(self.finance("Shopee")["starts_from"], "order export")
-        self.assertEqual(self.finance("Shopee")["order_export"], {"read": True, "why": "", "cents": 21999, "orders": 11, "first_day": "2026-11-01", "last_day": "2026-11-28"})
+        self.assertEqual(self.finance("Shopee")["order_export"], {"read": True, "why": "", "cents": 27648, "orders": 12, "first_day": "2026-11-01", "last_day": "2026-11-28"})
 
     def test_a_voucher_that_shopee_paid_and_the_total_leaves_out(self):
         self.bought(self.ORDER, 10900, total=10000, shopee_voucher=1500)
@@ -184,19 +197,84 @@ class ShopeeTest(FinanceCase):
         self.assertIn("CHECK: 2026-11 Shopee: 2 orders are not explained", self.stdout)
 
     def test_a_refund_in_the_report(self):
-        """The report shows the refund before the seller's voucher (21.80 here), so its amount is not used."""
-        self.bought(self.ORDER, 13080, refund=-13080, total=10900)
+        """The report shows the refund before the seller's voucher (21.80 here), so its amount is not used.
+
+        Shopee's voucher is large enough for those 21.80 too. It is not the reason, because what is left covers what the buyer got.
+        """
+        self.bought(self.ORDER, 13080, refund=-13080, total=10900, shopee_voucher=2500)
         self.sale_row("Shopee", self.ORDER, "IV-0001", "2026-11-10", "discount", "ZD001", 1, "-20.00")
         self.came_back(self.ORDER, "SKU-A")["Total Refund Amount"] = "SGD 100.00"
         self.run_sales()
         self.assertEqual(self.parts(self.ORDER, "Shopee"), {"returns": -10000, "more_taken": -900})
 
-    def test_no_more_than_the_refund_can_be_still_to_take(self):
-        """5.00 came back, and 9.00 of the sale is not in the order total. The files do not say which is which, so the rest has no reason."""
-        self.bought(self.ORDER, 10900, total=10000, shopee_voucher=1500, refund=-500)
-        self.came_back(self.ORDER, "SKU-A")["Total Refund Amount"] = "SGD 5.00"
+    def refund_and_voucher(self, voucher, listed="SGD 5.00"):
+        """The report shows a refund of 5.00, and 9.00 of the sale is not in the order total."""
+        self.bought(self.ORDER, 10900, total=10000, shopee_voucher=voucher, refund=-500)
+        self.came_back(self.ORDER, "SKU-A")["Total Refund Amount"] = listed
         self.run_sales(expect=1)
-        self.assertEqual(self.parts(self.ORDER, "Shopee"), {"returns": -500, "less_taken": 500, "not_explained": 400})
+        return self.parts(self.ORDER, "Shopee")
+
+    def test_a_refund_in_the_report_beside_a_voucher_that_the_total_leaves_out(self):
+        """Together they give the exact amount, so the voucher is the voucher and the refund was taken back."""
+        self.assertEqual(self.refund_and_voucher(1500), {"returns": -500, "platform_voucher": 900})
+
+    def test_of_a_larger_refund_on_the_list_only_the_rest_is_still_to_take(self):
+        self.assertEqual(self.refund_and_voucher(1500, "SGD 8.00"), {"returns": -800, "platform_voucher": 900, "less_taken": 300})
+
+    def test_a_refund_that_the_report_shows_is_never_still_to_take(self):
+        """The voucher is smaller than what the total leaves out, so nobody knows what the 9.00 are."""
+        self.assertEqual(self.refund_and_voucher(899), {"returns": -500, "not_explained": 900})
+
+    def test_more_taken_back_than_the_listed_goods_cost_is_not_explained(self):
+        """One of two items came back, and the whole order was taken back. A voucher can make up the price of that item, never of the other one."""
+        for name, status, refund, parts in (
+                ("the list gave back 5.00", None, "SGD 5.00", {"returns": -500, "more_taken": -4950, "not_explained": -5450}),
+                ("the other return is not decided", "PROCESSING", "SGD 54.50", {"returns": -5450, "not_explained": -5450})):
+            with self.subTest(name):
+                self.setUp()
+                self.bought(self.ORDER, 10900, refund=-10900, items=[("SKU-A", 1, 5450), ("SKU-B", 1, 5450)])
+                self.came_back(self.ORDER, "SKU-A")["Total Refund Amount"] = refund
+                if status:
+                    self.came_back(self.ORDER, "SKU-B", number="R2", status=status)["Total Refund Amount"] = refund
+                self.run_sales()
+                self.assertEqual(self.parts(self.ORDER, "Shopee"), parts)
+                self.assertIn("CHECK: 2026-11 Shopee: 1 order is not explained", self.stdout)
+
+    def test_a_listed_item_that_the_invoice_does_not_have_counts_as_its_dearest_one(self):
+        self.bought(self.ORDER, 10900, refund=-9000, items=[("SKU-A", 1, 2900), ("SKU-B", 1, 8000)])
+        self.came_back(self.ORDER, "SKU-X")["Total Refund Amount"] = "SGD 70.00"
+        self.run_sales()
+        self.assertEqual(self.parts(self.ORDER, "Shopee"), {"returns": -7000, "more_taken": -1000, "not_explained": -1000})
+
+    def test_without_an_invoice_nothing_shows_what_the_goods_cost(self):
+        self.bought(self.ORDER, 10900, refund=-10900, invoice=False)
+        self.came_back(self.ORDER, "SKU-A")["Total Refund Amount"] = "SGD 100.00"
+        self.run_sales()
+        self.assertEqual(self.parts(self.ORDER, "Shopee"), {"returns": -10000, "not_explained": -900})
+
+    def test_a_cent_of_rounding_is_no_line_of_its_own(self):
+        """AutoCount has the price without GST in whole cents, so with GST it can be a few cents off."""
+        for taken, parts in ((-5453, {"returns": -5000, "more_taken": -453}), (-5454, {"returns": -5000, "more_taken": -450, "not_explained": -4})):
+            with self.subTest(taken):
+                self.setUp()
+                self.bought(self.ORDER, 10900, refund=taken, items=[("SKU-A", 1, 5450), ("SKU-B", 1, 5450)])
+                self.came_back(self.ORDER, "SKU-A")["Total Refund Amount"] = "SGD 50.00"
+                self.run_sales()
+                self.assertEqual(self.parts(self.ORDER, "Shopee"), parts)
+
+    def test_a_refund_that_only_the_list_has_is_said_to_be_our_own_value(self):
+        """Shopee's report does not show it yet, so our rule values it: a part of the step is no amount of Shopee's."""
+        for order in (self.ORDER, THIRD):
+            self.bought(order, 10900, **({"refund": -10900} if order == THIRD else {}))
+            self.came_back(order, "SKU-A")["Total Refund Amount"] = "SGD 100.00"
+        self.run_sales()
+        step = self.step("more_taken", "Shopee")
+        self.assertEqual((step["cents"], step["orders"]), (-1800, 2))
+        self.assertIn("For 1 of these orders the payment report does not have all of the refund yet, and the amount is our own value until it does", step["says"])
+        self.payments["Shopee"] = [row for row in self.payments["Shopee"] if row["Order ID"] != f"#{self.ORDER}" and row["Order ID"] != self.ORDER]
+        self.returns = [row for row in self.returns if row["COID"] != self.ORDER]
+        self.run_sales("shown")
+        self.assertNotIn("our own value", self.step("more_taken", "Shopee")["says"])
 
     def test_a_refund_of_an_undecided_return(self):
         self.bought(self.ORDER, 10900, refund=-10900)
@@ -243,7 +321,7 @@ class OwnFilesTest(FinanceMixin, own_tests.OwnFilesCase):
 
 
 class LazadaTest(FinanceCase):
-    LOST, ITEM_GONE, GONE = "900000000002", "900000000003", "900000000004"
+    LOST, ITEM_GONE, GONE = "900000000000002", "900000000000003", "900000000000004"
 
     def sold(self, order=None, cents=10900, **amounts):
         order = order or self.LAZADA
@@ -304,6 +382,36 @@ class LazadaTest(FinanceCase):
                 self.run_with_orders()
                 self.assertEqual(self.parts(self.LAZADA), {"not_explained": -3000})
 
+    def test_a_total_in_the_export_that_is_lower_than_the_reports_is_not_explained(self):
+        """A cancelled item makes the export's total higher, never lower."""
+        self.sold()
+        self.fillers()
+        self.exported(self.LAZADA, 8000, items=((8000, ""), (5000, "Cancelled")))
+        self.run_with_orders()
+        self.assertEqual(self.parts(self.LAZADA), {"not_explained": 2900})
+
+    def test_an_export_without_a_cancelled_order_says_so(self):
+        """Someone can have exported Completed only. The export looks whole then, and its total is too low."""
+        self.sold()
+        self.fillers()
+        self.exported(self.LAZADA, 10900)
+        self.run_with_orders()
+        for channel in ("Lazada", "Shopee"):
+            step = self.step("cancelled", channel)
+            self.assertEqual((step["cents"], step["orders"]), (None, None))
+            self.assertIn("exported without them", step["unknown"])
+        self.exported(self.GONE, 4000, status="Cancelled")
+        self.run_with_orders(out="with one")
+        self.assertEqual((self.step("cancelled")["cents"], self.step("cancelled")["unknown"]), (-4000, ""))
+        self.assertIn("exported without them", self.step("cancelled", "Shopee")["unknown"])  # each channel on its own
+
+    def test_more_taken_back_than_the_listed_goods_cost_is_not_explained(self):
+        self.lazada_row(self.LAZADA, price=21800, back=-21800)
+        self.invoice("Lazada", self.LAZADA, "IV-0001", "2026-11-10", [("SKU-A", 1, 10900), ("SKU-B", 1, 10900)])
+        self.came_back(self.LAZADA, "SKU-A", platform="Lazada")["Total Refund Amount"] = "SGD 100.00"
+        self.run_sales()
+        self.assertEqual(self.parts(self.LAZADA), {"returns": -10000, "more_taken": -900, "not_explained": -10900})
+
     def test_an_order_that_only_one_file_has(self):
         self.sold()
         self.fillers()
@@ -317,6 +425,14 @@ class LazadaTest(FinanceCase):
         self.came_back(self.LAZADA, "SKU-A", platform="Lazada")["Total Refund Amount"] = "SGD 109.00"
         self.run_sales()
         self.assertEqual(self.parts(self.LAZADA), {"returns": -10900, "less_taken": 10900})
+
+    def test_an_order_that_came_back_whole_and_is_still_in_the_report_in_part(self):
+        """Lazada still has to take back its own share. We take it out already, so that is our own value."""
+        self.sold(voucher=-1000, cofund=1000, back=-10900, voucher_back=1000)
+        self.came_back(self.LAZADA, "SKU-A", platform="Lazada")["Total Refund Amount"] = "SGD 99.00"
+        self.run_sales()
+        self.assertEqual(self.parts(self.LAZADA), {"returns": -9900, "co_fund": 1000, "more_taken": -1000})
+        self.assertIn("For 1 of these orders the payment report does not have all of the refund yet", self.step("more_taken")["says"])
 
     def test_a_refund_that_is_not_on_the_list(self):
         self.sold(back=-10900)
@@ -376,12 +492,56 @@ class ReturnListTest(FinanceCase):
         self.assertEqual(self.finance()["return_list"], {
             "given_back": nothing, "in_part": {"returns": 1, "rows": 2, "each_once": 16350, "column": 32700}, "not_given_back": nothing})
 
+    def part_return(self, back, given_back="SKU-A"):
+        self.lazada_row(self.LAZADA, price=16350, back=back)
+        self.invoice("Lazada", self.LAZADA, "IV-0001", "2026-11-10", [("SKU-A", 1, 5450), ("SKU-B", 1, 10900)])
+        for item in ("SKU-A", "SKU-B"):
+            self.came_back(self.LAZADA, item, platform="Lazada", status="REFUND_SUCCESS" if item == given_back else "REQUEST_CANCEL")["Total Refund Amount"] = "SGD 163.50"
+        self.run_sales()
+
+    def test_a_part_of_a_return_that_was_not_taken_back_yet_is_not_known(self):
+        """No file says how much it will be. Without its step nobody would know that something is still to come."""
+        self.part_return(0)
+        step = self.step("in_part")
+        self.assertEqual((self.parts(self.LAZADA), step["cents"], step["orders"]), ({}, None, None))
+        self.assertIn("1 order", step["unknown"])
+        self.assertIn("not taken back from us yet", step["unknown"])
+
+    def test_of_a_part_of_a_return_no_more_than_its_goods_is_explained(self):
+        self.part_return(-16350)
+        self.assertEqual(self.parts(self.LAZADA), {"in_part": -5450, "not_explained": -10900})
+        self.assertEqual(self.step("in_part")["unknown"], "")
+
+    def test_the_month_of_a_return_is_the_one_of_its_order_in_the_payment_report(self):
+        """The list has the order a day before, in October. Else the return would be missing in November."""
+        self.lazada_row(self.LAZADA, day="2026-11-01", price=10900, back=-10900)
+        self.invoice("Lazada", self.LAZADA, "IV-0001", "2026-11-01", [("SKU-A", 1, 10900)])
+        self.came_back(self.LAZADA, "SKU-A", platform="Lazada").update({"Total Refund Amount": "SGD 100.00", "Order Date": "2026-10-31 23:59:00"})
+        self.run_sales()
+        self.assertEqual(self.finance()["return_list"]["given_back"], {"returns": 1, "rows": 1, "each_once": 10000, "column": 10000})
+        self.assertEqual(self.parts(self.LAZADA), {"returns": -10000, "more_taken": -900})
+
+    def test_two_lists_with_another_refund_for_one_return_refuse_the_month(self):
+        """Nobody knows which is right, so neither counts. The order of the files decides nothing."""
+        self.lazada_row(self.LAZADA, price=10900, back=-10900)
+        self.invoice("Lazada", self.LAZADA, "IV-0001", "2026-11-10", [("SKU-A", 1, 10900)])
+        row = self.came_back(self.LAZADA, "SKU-A", platform="Lazada")
+        row["Total Refund Amount"] = "SGD 90.00"
+        older = str(self.export("older", self.headers["returns"], self.returns))
+        row["Total Refund Amount"] = "SGD 100.00"
+        newer = str(self.export("newer", self.headers["returns"], self.returns))
+        for lists in ((older, newer), (newer, older)):
+            self.run_sales(more=["--sitegiant-returns", *lists])
+            (missing,) = self.key()["months_missing"]
+            self.assertEqual((missing["month"], missing["platform"]), ("2026-11", "Lazada"))
+            self.assertIn("different refunds", missing["why"])
+
     def test_a_return_without_the_day_of_its_order(self):
         """Nobody knows its month. When no other file has the order, every month that it could be of says so."""
-        self.came_back("900000000005", "SKU-A", platform="Lazada", status="REQUEST_CANCEL").update({"Total Refund Amount": "SGD 10.00", "Order Date": ""})
+        self.came_back("900000000000005", "SKU-A", platform="Lazada", status="REQUEST_CANCEL").update({"Total Refund Amount": "SGD 10.00", "Order Date": ""})
         self.run_sales()
         self.assertEqual(self.finance()["return_list"]["not_given_back"], {"returns": 1, "rows": 1, "each_once": None, "column": None})
-        self.came_back("900000000006", "SKU-A", platform="Lazada", number="R2").update({"Total Refund Amount": "SGD 10.00", "Order Date": ""})
+        self.came_back("900000000000006", "SKU-A", platform="Lazada", number="R2").update({"Total Refund Amount": "SGD 10.00", "Order Date": ""})
         self.run_sales("given back")
         self.assertEqual([(m["month"], m["platform"]) for m in self.key()["months_missing"]], [("2026-11", "Lazada")])
         self.assertIn("return list", self.key()["months_missing"][0]["why"])
@@ -451,11 +611,27 @@ class PrivacyTest(FinanceCase):
                 self.stops(f"orders-slim.csv row {len(self.export_rows) + 1}: {column}", more=["--sitegiant-orders", str(self.slim(rows=[*self.export_rows[:-1], row]))])
                 self.nothing_leaks()
 
+    def test_a_phone_number_under_the_name_of_the_order_number_is_refused(self):
+        """A wrong copy can have the buyer's phone in that column. It must reach neither file that is kept."""
+        local = "9" + "0" * 6 + "1"
+        phones = {"local": local, "with the country": "65" + local, "dialled": "00" + "65" + local, "11 digits abroad": "86" + "138" + local,
+                  "14 digits": "00" + "62" + "81" + local, "14 digits, too": "00" + "81" + "90" + local}
+        for platform in ("Shopee", "Lazada"):
+            for name, number in {**phones, "the other channel's": self.LAZADA if platform == "Shopee" else self.ORDER}.items():
+                with self.subTest(name, platform=platform):
+                    row = {**self.export_rows[-1], "marketplace": f"X-Boundaries {platform}", "marketplace_order_id": f"'{number}"}
+                    self.stops(f"row {len(self.export_rows) + 1}: marketplace_order_id is not an order number of {platform}",
+                               more=["--sitegiant-orders", str(self.slim(rows=[*self.export_rows[:-1], row]))])
+                    self.assertNotIn(number, self.stdout + self.stderr)
+                    for kept in (sales.REPORTED_FILE, sales.NET_SALES_FILE):
+                        path = self.dir / "out" / kept
+                        self.assertFalse(path.exists() and number in path.read_text(encoding="utf-8"), kept)
+
     def test_an_unknown_status_is_not_passed_on(self):
-        self.exported("900000000005", 1000, status=NAME)
+        self.exported("900000000000005", 1000, status=NAME)
         self.run_with_orders()
-        self.assertEqual(self.finance()["orders"]["900000000005"]["status"], "another status")
-        self.assertEqual(self.parts("900000000005"), {"not_in_report": -1000})
+        self.assertEqual(self.finance()["orders"]["900000000000005"]["status"], "another status")
+        self.assertEqual(self.parts("900000000000005"), {"not_in_report": -1000})
         self.nothing_leaks()
 
     def test_a_copy_that_is_not_whole_is_refused(self):
@@ -472,6 +648,17 @@ class PrivacyTest(FinanceCase):
         self.exported("1234", 99900, "xboundariessg", marketplace="xboundariessg")
         self.run_with_orders()
         self.assertNotIn("1234", self.finance("Shopee")["orders"])
+
+    def test_a_shop_is_read_by_the_channel_in_its_name(self):
+        """A shop can be renamed in SiteGiant. Its orders must not be left out without a word."""
+        for name in ("X-Boundaries Shopee SG", "SHOPEE X-Boundaries", "XBShopeeSG"):
+            with self.subTest(name):
+                self.run_with_orders(self.slim(rows=[{**row, "marketplace": name} if row["marketplace"].endswith("Shopee") else row for row in self.export_rows]))
+                self.assertEqual((self.finance("Shopee")["starts_from"], self.bridge("Shopee")["orders"]), ("order export", (21800, 11)))
+
+    def test_a_shop_with_both_channels_in_its_name_is_refused(self):
+        self.exported("900000000000005", 1000, marketplace="Shopee and Lazada")
+        self.stops("marketplace is not a shop of one channel", more=["--sitegiant-orders", str(self.slim())])
 
     def test_one_order_with_two_totals_is_refused(self):
         self.exported(self.ORDER, 10800, "Shopee")
@@ -516,12 +703,12 @@ class LaterRunTest(FinanceCase):
     def setUp(self):
         super().setUp()
         self.months, self.read_on = ["2026-09", "2026-10", "2026-11"], "2027-01-30"
-        self.lazada_row("900000000009", day="2026-09-10", price=10900, back=-10900)
-        self.invoice("Lazada", "900000000009", "IV-9", "2026-09-10", [("SKU-A", 1, 10900)])
-        self.came_back("900000000009", "SKU-A", platform="Lazada", day="2026-10-01").update({"Total Refund Amount": "SGD 109.00", "Order Date": "2026-09-10 10:00:00"})
+        self.lazada_row("900000000000009", day="2026-09-10", price=10900, back=-10900)
+        self.invoice("Lazada", "900000000000009", "IV-9", "2026-09-10", [("SKU-A", 1, 10900)])
+        self.came_back("900000000000009", "SKU-A", platform="Lazada", day="2026-10-01").update({"Total Refund Amount": "SGD 109.00", "Order Date": "2026-09-10 10:00:00"})
         self.fillers(month="2026-09")
-        self.exported("900000000009", 10900, day="2026-09-10")
-        self.exported("900000000008", 5000, day="2026-09-11", status="Cancelled")
+        self.exported("900000000000009", 10900, day="2026-09-10")
+        self.exported("900000000000008", 5000, day="2026-09-11", status="Cancelled")
 
     def later_run(self, **options):
         self.months, self.export_number = ["2026-10", "2026-11", "2026-12"], 3
@@ -570,7 +757,7 @@ class LaterRunTest(FinanceCase):
 
     def test_an_export_of_a_month_that_no_run_read_is_named(self):
         """It is not kept, so nobody may think that it was."""
-        self.exported("900000000007", 5000, day="2026-07-11")
+        self.exported("900000000000007", 5000, day="2026-07-11")
         self.run_with_orders()
         self.assertIn("CHECK: the order export has orders of 2026-07 Lazada, and no run with this tool read that month: they are not kept", self.stdout)
 
@@ -583,6 +770,7 @@ class LaterRunTest(FinanceCase):
         for name, change in (("a total as text", lambda raw: first(raw, "orders").__setitem__(2, "1")), ("a day", lambda raw: first(raw, "orders").__setitem__(0, "soon")),
                              ("too short", lambda raw: first(raw, "orders").pop()), ("a refund as text", lambda raw: first(raw, "returns")[0][2].__setitem__(0, "1")),
                              ("more rows given back than there are", lambda raw: first(raw, "returns")[0].__setitem__(1, 2)),
+                             ("a price as text", lambda raw: month(raw)["goods_back"].update({"900000000000009": "1"})),
                              ("no returns", lambda raw: month(raw).pop("returns")), ("a list", lambda raw: raw.update(finance_exports=[])),
                              ("no such month", lambda raw: raw["finance_exports"].update({"2026-08": raw["finance_exports"]["2026-09"]}))):
             with self.subTest(name):
@@ -623,7 +811,7 @@ class RestOfTheFileTest(FinanceCase):
         self.lazada_row(self.LAZADA, price=10900)
         self.invoice("Lazada", self.LAZADA, "IV-0001", "2026-11-10", [("SKU-A", 1, 10900)])
         self.fillers()
-        self.exported("900000000004", 4000, status="Cancelled")
+        self.exported("900000000000004", 4000, status="Cancelled")
         self.run_sales("without")
         self.run_with_orders()
         texts = [(self.dir / out / sales.NET_SALES_FILE).read_bytes().decode("utf-8").partition(',\n "finance_exports": ') for out in ("without", "out")]

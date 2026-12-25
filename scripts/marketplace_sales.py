@@ -47,7 +47,8 @@ import marketplace_statements as ms
 from csv_safety import coerce_csv_cell
 from marketplace_items import OrderMoney, dump_months, load_months
 from marketplace_sitegiant import (
-    FROM_AUTOCOUNT, HANDLING_FEE, IN_SHOPEES_FILES, LAZADA, NOT_IN_SITEGIANT, OTHER, REPORT_COLUMNS, SHOPEE, SHOWN_AS_ADJUSTMENT, PaymentReport, ReportError, ReportRow, counts_as)
+    FROM_AUTOCOUNT, HALF_SHOWN, HANDLING_FEE, IN_SHOPEES_FILES, LAZADA, NOT_IN_SITEGIANT, ON_LIST, OTHER, REPORT_COLUMNS, SHOPEE, SHOWN_AS_ADJUSTMENT,
+    PaymentReport, ReportError, ReportRow, counts_as)
 
 ROUNDING = 3  # cents without GST
 QUIET_DAYS = 3  # each channel has orders almost every day; a longer silence means a part of the month is missing
@@ -99,8 +100,6 @@ NOT_CLEAR = "not clear from Shopee's own files: still in net sales"
 GAVE_BACK = "taken back and given back by Shopee: the sale stands"
 NOT_TAKEN = "on SiteGiant's list, but Shopee took nothing back: taken off net sales"
 KEPT_AT_MOST = 1000  # cents. Shopee takes back the sale less its fees, plus something for the parcel: less than half of this on every return looked at
-ON_LIST = "refund only on the return list"
-HALF_SHOWN = "the order came back whole, and Lazada's report still holds a part of it"
 
 ENDED = ("cancelled", "lost or damaged")
 COMPLETED = "completed"
@@ -429,6 +428,22 @@ class Comparer:
     def _price_sold(self, order, booked):
         """The price of what Shopee's report counts as sold, cents with GST. An item cancelled before delivery is not in it. 0 when nobody can tell."""
         return whole(max(map(_total, self._sold_lines(order, booked)), default=0) * (100 + self._gst_percent) / 100)
+
+    def price_back(self, c):
+        """What the goods that the list calls given back were sold for, cents with GST: no refund of them is larger.
+
+        Units that the invoice does not have count as the dearest ones left on it.
+        """
+        price, missing, left = Fraction(0), 0, []
+        goods = _goods(c.booked.of("IV"))
+        for item in {**goods, **c.order.returned}:
+            units, value = goods.get(item, (0, 0))
+            back = min(units, c.order.returned[item])
+            each = Fraction(value, units) if units else 0
+            price, missing = price + back * each, missing + c.order.returned[item] - back
+            left += [each] * (units - back)
+        price += sum(sorted(left, reverse=True)[:missing])
+        return whole(price * (100 + self._gst_percent) / 100)
 
     @staticmethod
     def only_in_autocount(key, booked):
@@ -1022,6 +1037,7 @@ class MonthlySales:
         self.compared = self._compare(data, booked_orders, nothing_booked, comparer)
         self.not_listed = self._refunds_not_listed()
         self._money = {(m, p): [money for c in self.of(m, p) if (money := comparer.money(c))] for m in self.months for p in platforms}
+        self._goods_back = {(m, p): {c.number: comparer.price_back(c) for c in self.of(m, p) if c.order and c.order.returned} for m in self.months for p in platforms}
         self._report_rows = {(m, p): [comparer.report_row(c) for c in self.of(m, p) if c.order] for m in self.months for p in platforms}
         self._repeated = data.repeated
         self.figures = {(m, p): self._figure(m, p) for m in self.months for p in platforms}
@@ -1325,7 +1341,7 @@ class MonthlySales:
             for month in self.months:
                 if not day or str(month) == day[:7]:  # nobody can say in which month a return without a day belongs
                     found.setdefault((month, platform), {})[number] = tuple(fe.ListedReturn(day or r[0], *r[1:]) for r in returns)
-        files = {} if data.listed is None else {(m, p): fe.FinanceFiles(found.get((m, p), {})) for m in self.months for p in self.platforms}
+        files = {} if data.listed is None else {(m, p): fe.FinanceFiles(found.get((m, p), {}), self._goods_back[(m, p)]) for m in self.months for p in self.platforms}
         exported = defaultdict(dict)
         for (platform, number), order in order_export.items():
             exported[(Month.parse(order.day[:7]), platform)][number] = order

@@ -121,13 +121,17 @@ class SalesCase(base.Case):
         if amounts.get("refund"):  # the return list has every Shopee refund
             self.came_back(order, "SKU-A")
 
+    @staticmethod
+    def everyday_order(platform, day):
+        return f"FAKE{platform[0]}{day:%m%d}"
+
     def every_day(self):
         """A shop sells almost every day; one equal order every third day and channel, 10.90 with GST each."""
         for month in self.months:
             day = date.fromisoformat(f"{month}-01")
             while day.isoformat()[:7] == month:
                 text = day.isoformat()
-                for platform, order in (("Shopee", f"FAKES{day:%m%d}"), ("Lazada", f"FAKEL{day:%m%d}")):
+                for platform, order in ((name, self.everyday_order(name, day)) for name in ("Shopee", "Lazada")):
                     if any(order in row.values() or f"#{order}" in row.values() for row in self.payments[platform]):
                         continue
                     if platform == "Shopee":

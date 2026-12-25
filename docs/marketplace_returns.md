@@ -283,7 +283,9 @@ Finance looks at two exports of SiteGiant: the monthly order export and the mark
 - **Only the slim copy, `orders-slim.csv`, never SiteGiant's own file.** That one has buyers' names, phones and addresses. The slim copy has these 25 columns and no other, and the tool refuses a file with one more:
   `order_id`, `order_status`, `payment_status`, `payment_date`, `currency`, `marketplace`, `marketplace_order_id`, `order_creation_date`, `product_sku`, `isku`, `product_price`, `product_quantity`, `product_total`, `product_status`, `shipping_fee`, `total`, `coupon_amount`, `bundle_amount`, `discount_amount`, `voucher_amount`, `shipping_voucher_amount`, `tax_total`, `product_include_tax`, `other_adjustment_total`, `affiliate_commission_amount`.
   It uses `marketplace_order_id`, `marketplace`, `order_status`, `order_creation_date`, `total`, `product_status`, `product_total` and `currency`. The others may be left out.
-- **In SiteGiant:** the order export with products, Shopee and Lazada, **all statuses, also Cancelled and Unpaid**, for the whole month by the day the order was made. Make the slim copy at once and delete the full file.
+- **In SiteGiant:** the order export with products, Shopee and Lazada, **all statuses, also Cancelled and Unpaid**, for the whole month by the day the order was made. Make the slim copy at once and delete the full file. An export without any cancelled order of a channel may have been made without them, so its step `cancelled` is "not known", with that reason.
+- **An order number must look like one:** 14 characters for Shopee, starting with the year and month, and 15 digits or more for Lazada. Else the file is refused, because a wrong copy can have a buyer's phone number in that column.
+- **A shop belongs to the channel in its name,** wherever "Shopee" or "Lazada" stands in it. Other shops are left out, and a name with both is refused.
 - **Once per month is enough.** `reported.json` keeps what the tool used of it, so later runs have it without the file. It can also come later, for any month whose return list is kept. A newer export takes its place, but not one that lacks a part of the month.
 - **The weekly job takes no order export.** Give it in a run by hand that goes on from the job's newest result, and give the job that result with `start-from`. From then on the job keeps it.
 
@@ -332,7 +334,7 @@ All amounts are cents with GST. This example has made-up orders:
 | `starts_from` | `order export` or `payment report`: where the first step comes from |
 | `order_export` | Whether it was used (`read`), and `why` not. Then its amounts are `null` |
 | `return_list` | The returns of the month's orders: `given_back`, `in_part` (some items of the return were given back) and `not_given_back` (cancelled, refused, closed or undecided). `each_once` counts each return once. **`column` is what the list's refund column adds up to: too high,** because the list repeats the refund of the whole return on every item. `null`: a refund or a day on the list cannot be read |
-| `steps` | From the first total to our net sales, in this order. A step with `"total": true` is where the ones before it lead, the others are added up. A step that no order has is left out |
+| `steps` | From the first total to our net sales, in this order. A step with `"total": true` is where the ones before it lead, the others are added up. A step that no order has is left out. **`says` can differ from month to month,** so the page shows it as it is |
 | `unknown` | Why there can be more than the step shows. When nothing of it is known, `cents` and `orders` are `null`. **The page then shows "not known" with this reason** |
 | `orders` | Every order behind the steps, by the names in `order_columns`. `total` plus its `parts` is its `net_sale`. `parts` has the name of a step and the order's amount in it, and is empty when nothing differs |
 
@@ -345,9 +347,9 @@ All amounts are cents with GST. This example has made-up orders:
 | `cancelled_items` | Items cancelled inside an order that went on. The export's total still has them |
 | `platform_voucher` | Shopee's own voucher, where the order total is without it |
 | `rebate`, `co_fund` | What the platform pays towards a discount. It is our sale |
-| `more_taken` | The platform took back more than the buyer got. What its voucher or coins had paid goes back too. The files do not prove this for every single order |
-| `less_taken` | The list has the return, and the platform has not taken back all of it yet |
-| `in_part` | One return with items that were given back and items that were not. Every row has the refund of all of them, so the amount is from the payment report |
+| `more_taken` | The platform took back more than the buyer got. What its voucher or coins had paid goes back too. The files do not prove this for every single order, so it has a limit: together with the refund it is never more than the price of the returned goods on AutoCount's invoice, plus the order's rebate. What is above that is `not_explained` |
+| `less_taken` | The list has the return, and the platform has not taken back all of it yet. A refund that the payment report shows is never in it |
+| `in_part` | One return with items that were given back and items that were not. Every row has the refund of all of them, so the amount is from the payment report, with the same limit as `more_taken`. When nothing was taken back yet, `unknown` says of how many orders |
 | `report_refund` | The payment report has a refund, and the list has no return that was given back |
 | `shopee_took` | Only [Shopee's own files](#shopees-own-files-an-extra-check) show it |
 | `never_loaded` | SiteGiant never got the amounts, so AutoCount's net sale is used |
@@ -355,6 +357,7 @@ All amounts are cents with GST. This example has made-up orders:
 | `not_in_report`, `not_in_export` | Only one of the two files has the order |
 | `not_explained` | **No reason was found.** The page shows it as a line of its own, with its orders. Nothing is made to fit |
 
+- **A refund that the payment report does not have yet, or not all of,** is valued by [our own rules](#how-old-orders-settle). `more_taken`, `less_taken` and `in_part` then say in `says` for how many of their orders the amount is our own value. The order's `why` in `payment_reports` names each of them.
 - **The last three steps** are the ones of [the payment reports line by line](#the-payment-reports-line-by-line).
 - **A month that does not add up to the cent is left out as a whole,** and so is one with a return whose refund is not clear. It is in `months_missing` with its reason, and the rest of the file is written as always.
 - **Earlier months** stay as the run that read them last found them. A month that an older version read last is in `months_missing` until it is [read again](#bringing-the-earlier-months-in).
