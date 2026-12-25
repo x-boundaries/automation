@@ -502,20 +502,33 @@
     line("Margin after fees", cols.map(function (t) { return t.without ? NO_COST : t.marginAfterFees; }), "", "key", "pct");
     return head + table("orderCard", "", "card") + "<thead><tr><th data-nosort></th>" + f.lines.map(function (t) { return '<th class="n" data-nosort data-raw>' + ui.esc(t.code) + '<div class="small muted">' + (named(t) ? '<span class="name">' + ui.esc(t.name) + "</span>" : "") + units(t.units) + (t.units === 1 ? " unit" : " units") + (back(t) ? ", " + ui.esc(back(t)) : "") + "</div></th>"; }).join("") + (many ? '<th class="n" data-nosort>Order</th>' : "") + "<th data-nosort>How</th></tr></thead><tbody>" + out.join("") + "</tbody></table></div></div>";
   }
-  /* findOrders(shared, { month, platform, query }) -> places in shared.orders: by order number or AutoCount document, of an
-   * order placed or billed in that month. */
-  function findOrders(sh, sel) {
-    var q = String(sel.query || "").trim().toLowerCase(), has = function (s) { return String(s).toLowerCase().indexOf(q) >= 0; }, out = [];
-    if (q) sh.orders.forEach(function (o, i) {
-      if ((sel.platform === "all" || o.platform === sel.platform) && (o.day.slice(0, 7) === sel.month || o.docs.some(function (d) { return d.day.slice(0, 7) === sel.month; })) && (has(o.number) || o.docs.some(function (d) { return has(d.number); }))) out.push(i);
+  /* findOrders(shared, hits, { platform, query }) -> what Order lookup shows, the number typed in full first, each newest month
+   * first: { month, at: a place in shared.orders } for an order of SiteGiant's figures, once, else the hit itself.
+   * hits = what hub_orders.js finds in the margin feed, which knows AutoCount's own order ID too. */
+  function findOrders(sh, hits, sel) {
+    var q = String(sel.query || "").trim().toLowerCase(), out = [], site = {}, seen = {};
+    if (!q) return out;
+    // 2 = typed in full, 1 = holds what is typed, 0 = neither.
+    function fit(numbers) {
+      return numbers.reduce(function (n, x) { x = String(x === null || x === undefined ? "" : x).toLowerCase(); return Math.max(n, x === q ? 2 : x.indexOf(q) >= 0 ? 1 : 0); }, 0);
+    }
+    function put(k, x, n) {
+      if (k && seen[k]) { seen[k].fit = Math.max(seen[k].fit, n); return; }
+      var one = { x: x, fit: n, n: out.length };
+      if (k) seen[k] = one;
+      out.push(one);
+    }
+    sh.orders.forEach(function (o, i) {
+      if (o.source !== "SiteGiant") return;
+      var k = o.platform + "|" + o.number, n = fit([o.number].concat(o.docs.map(function (d) { return d.number; })));
+      site[k] = { month: o.day.slice(0, 7), at: i };
+      if (n && (sel.platform === "all" || o.platform === sel.platform)) put(k, site[k], n);
     });
-    return out;
-  }
-
-  /* waiting(shared, ui) -> what a view with these figures shows while the weekly file is still on its way, else "". Without it
-   * the view would show AutoCount's figures first and other ones a moment later. */
-  function waiting(sh, ui) {
-    return sh.why === "loading" ? '<p class="empty" role="status">' + ui.esc("Loading the Shopee and Lazada figures. This page opens when they are in.") + "</p>" : "";
+    hits.forEach(function (h) {
+      var o = h.order, k = o.platform + "|" + o.mp_order_id;
+      put(site[k] ? k : "", site[k] || h, fit([o.order_id, o.mp_order_id].concat(o.documents.map(function (d) { return d.doc_no; }))));
+    });
+    return out.sort(function (a, b) { return b.fit - a.fit || (a.x.month < b.x.month ? 1 : a.x.month > b.x.month ? -1 : a.n - b.n); }).map(function (x) { return x.x; });
   }
 
   /* html(view, { tab: "items" or "brands", query, brand, sort, dir, open: an item code, order: a place in shared.orders },
@@ -532,6 +545,6 @@
       notes(v, tab).map(function (t) { return '<p class="facts">' + ui.esc(t) + "</p>"; }).join("") + '<div data-ipanel="' + tab + '">' + body + under(picked ? Object.assign({}, v.facts, { whole: null }) : v.facts, ui) + "</div>";
   }
 
-  return { ALL: ALL, BOTH: BOTH, NO_BRAND: NO_BRAND, channels: channels, view: view, rows: rows, catalogue: catalogue, itemRows: itemRows, brandNames: brandNames, notes: notes, facts: facts, lines: lines, waiting: waiting, under: under, snapshot: snapshot, html: html,
+  return { ALL: ALL, BOTH: BOTH, NO_BRAND: NO_BRAND, channels: channels, view: view, rows: rows, catalogue: catalogue, itemRows: itemRows, brandNames: brandNames, notes: notes, facts: facts, lines: lines, under: under, snapshot: snapshot, html: html,
     panel: panel, ordersOf: ordersOf, order: order, orderCard: orderCard, findOrders: findOrders };
 });

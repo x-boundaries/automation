@@ -264,7 +264,7 @@ class RealBuilder(unittest.TestCase):
 
 # ---- SiteGiant's figures per order and item (#520 rows 1 and 96): one set of rows behind every view.
 ITEM_DRIVER = r"""
-const D = process.argv[1], HM = require(D + '/hub/hub_metrics.js'), HB = require(D + '/hub/hub_brands.js'), M = require(D + '/hub/hub_marketplace.js'), N = require(D + '/hub/hub_notes.js'), W = require(D + '/hub/hub_words.js'), TS = require(D + '/sales_margin_desk/top_sellers.js');
+const D = process.argv[1], HM = require(D + '/hub/hub_metrics.js'), HB = require(D + '/hub/hub_brands.js'), M = require(D + '/hub/hub_marketplace.js'), OS = require(D + '/hub/hub_orders.js'), N = require(D + '/hub/hub_notes.js'), W = require(D + '/hub/hub_words.js'), TS = require(D + '/sales_margin_desk/top_sellers.js');
 const esc = (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => {
   const job = JSON.parse(s), before = JSON.stringify(job.days);
@@ -277,10 +277,9 @@ let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => {
   const out = job.calls.map((c) => {
     if (c.fn === 'state') return { why: sh.why, on: sh.on, orders: sh.orders.length, same: sh.days === job.days, untouched: JSON.stringify(job.days) === before };
     if (c.fn === 'rows') return rows.list;
-    if (c.fn === 'waiting') return HB.waiting(sh, ui);
     if (c.fn === 'orders') return sh.orders.map((o, i) => Object.assign({ i }, o, { feed: null, figures: HB.order(rows, sh, i) }));
     if (c.fn === 'card') return HB.orderCard(rows, sh, sh.orders.findIndex((o) => o.number === c.number), ui);
-    if (c.fn === 'find') return HB.findOrders(sh, c.sel).map((i) => sh.orders[i].number);
+    if (c.fn === 'find') return HB.findOrders(sh, OS.find(job.feed, c.sel.query, c.sel.platform), c.sel).map((x) => x.at === undefined ? ['AutoCount', x.order.mp_order_id, x.month] : ['SiteGiant', sh.orders[x.at].number, x.month]);
     if (c.fn === 'top') return top(c);
     if (c.fn === 'topSnap') return TS.chatSnapshot(top(c), ts, {});
     if (c.fn === 'topHtml') { const v = top(c); return TS.html(v, Object.assign({ groupBy: 'category', sort: 'units', dir: -1, open: {}, openP: {}, channels: 'All' }, c.sel), Object.assign({}, ui, { under: () => HB.under(HB.facts(rows, sh, inTop(v)), ui), panel: (p) => HB.panel(rows, sh, Object.assign(inTop(v), { codes: p.skus.map((x) => x.code), id: 'top|' + p.key, order: c.order, channels: HB.channels(model, job.feed.platforms) }), ui) })); }
@@ -562,15 +561,10 @@ class SharedRowsRefused(unittest.TestCase):
         more = self.fx.run(*calls)
         self.assertEqual((more[0]["total"]["units"] - before[0]["total"]["units"], more[0]["total"]["sales"] - before[0]["total"]["sales"]), (2, 5400), "60.00 less its voucher of 6.00")
 
-    def test_while_the_weekly_file_is_not_in_yet_the_page_says_so(self):
-        """Not "no figures", not "they do not add up", and not AutoCount's figures that change once the file is in."""
-        state, words = self.fx.run({"fn": "state"}, {"fn": "waiting"}, net="loading")
+    def test_while_the_weekly_file_is_not_in_yet(self):
+        """Not "no figures" and not "they do not add up": the page waits for the file (NEEDS in its own script)."""
+        state = self.fx.run({"fn": "state"}, net="loading")[0]
         self.assertEqual((state["why"], state["on"], state["untouched"]), ("loading", False, True))
-        self.assertIn('role="status"', words)
-        self.assertIn("Loading", words)
-        self.assertNotRegex(words, r"\d|<table")
-        for net in (None, {k: v for k, v in self.fx.net.items() if k != "sitegiant"}):
-            self.assertEqual(self.fx.run({"fn": "waiting"}, net=net)[0], "", "a file that is in, with or without the key, is shown")
 
     def test_a_month_that_is_not_the_version_1_figure(self):
         for by, why in ((5, ""), (6, "refused")):
@@ -953,10 +947,28 @@ class ItemMarginPages(unittest.TestCase):
         self.assertIn("S$43.60", lost)
         self.assertIn("SiteGiant has no amounts for this order yet, so the vouchers and fees are AutoCount's.", new)
 
-    def test_an_order_is_found_by_its_number_or_document(self):
-        got = self.fx.run(*[{"fn": "find", "sel": s} for s in ({"month": "2026-10", "platform": "all", "query": "part-ret"}, {"month": "2026-10", "platform": "Lazada", "query": "part-ret"},
-                                                             {"month": "2026-10", "platform": "all", "query": "iv-part"}, {"month": "2026-09", "platform": "all", "query": "cn-old"}, {"month": "2026-08", "platform": "all", "query": "OLD-AUGUST"}, {"month": "2026-10", "platform": "all", "query": "cancelled"})])
-        self.assertEqual(got, [["PART-RETURN"], [], ["PART-RETURN"], ["OLD-AUGUST"], ["OLD-AUGUST"], ["CANCELLED"]])
+    def test_an_order_is_found_in_every_month_by_its_number_or_document(self):
+        """Order lookup (#292 row 131): an order SiteGiant's figures cover shows its card once, any other AutoCount's documents."""
+        def found(query, platform="all"):
+            return self.fx.run({"fn": "find", "sel": {"platform": platform, "query": query}})[0]
+        card = [["SiteGiant", "PART-RETURN", "2026-10"]]
+        self.assertEqual(found("part-ret"), card)
+        self.assertEqual(found("part-ret", "Lazada"), [])
+        self.assertEqual(found("iv-part"), card)
+        self.assertEqual(found("cancelled"), [["SiteGiant", "CANCELLED", "2026-10"]], "AutoCount never had it")
+        self.assertEqual(found(" "), [])
+        self.assertEqual({x[0] for x in found("OLD-AUGUST")}, {"AutoCount"})
+        self.assertEqual(found("cn-old")[0][:2], ["AutoCount", "OLD-AUGUST"])
+        own = next(o["order_id"] for m in self.fx.feed["months"] for o in m["orders"] if o["mp_order_id"] == "PART-RETURN")
+        self.assertIn(card[0], found(own), "AutoCount's own order ID finds the card too")
+        got = found("a")
+        self.assertGreater(len(got), 5)
+        self.assertEqual([x[2] for x in got], sorted([x[2] for x in got], reverse=True), "newest month first")
+
+    def test_the_number_typed_in_full_comes_first(self):
+        self.fx.invoice("Shopee", "OLD-AUGUST-2", "IV-LONGER", "2026-11-12", [["CAP-ONE", "Made-up Cap", 1, 60.0, 20.0, -6.0, -9.0, 0]])
+        got = self.fx.run({"fn": "find", "sel": {"platform": "all", "query": "old-august"}})[0]
+        self.assertEqual((got[0][1], got[-1][1]), ("OLD-AUGUST", "OLD-AUGUST-2"), "older, but typed in full")
 
     def test_ask_claude_gets_the_steps_and_never_an_order_number(self):
         items, top = self.fx.run({"fn": "snapshot", "month": "2026-10", "channel": "all"}, dict(self.OCT, fn="topSnap"))
