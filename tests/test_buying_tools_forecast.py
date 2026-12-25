@@ -28,7 +28,7 @@ from scripts import autocount_stock_analysis as writer  # noqa: E402
 import test_sales_margin_desk_buying_tools as l3  # noqa: E402
 
 MODULE = l3.MODULE
-AC1_MAY_READ_LOW = "AC1 may not cover every channel or location, so an AC1 base may read low: compare it with the AC2 seasons on Sizes and colours."
+SHOPS_ONLY = "%s sales look like the shops only, not online or wholesale, so this order may be too low."
 
 # Node driver: {raw, calls}; each call parses the files, applies the L8 rule unless told not to, and runs one tool.
 DRIVER = r"""
@@ -346,18 +346,39 @@ class StockAndOrderTests(unittest.TestCase):
                         {"fn": "order", "opts": {"target": "27SS", "growthPct": -101}, "expectError": True})
         self.assertEqual([o["error"] for o in out], ["target_past", "season", "growth", "growth"])
 
-    def test_ac1_base_says_it_may_read_low_at_every_channel_pick(self):
-        # Owner UAT 11 Dec 2026 (#246): AC1 may not cover every channel or location, so an AC1 base may read
-        # low. The note shows at every channel pick; the old "the need may read high" claim is gone.
+    def test_ac1_base_says_it_looks_like_the_shops_only_at_every_channel_pick(self):
+        # #292 row 136: the old AutoCount looks like the shops only (one month of it is checked), so the words claim no more.
+        # The line shows at every channel pick; the old "the need may read high" claim is gone.
         for channels in (None, ["marketplace"], ["mg_pos", "jbm_pos"], ["other"]):
             out = self.order({"target": "27SS", "channels": channels})
             self.assertEqual(out["base"]["source"], "AC1", channels)
-            self.assertIn(AC1_MAY_READ_LOW, out["notes"], channels)
+            line = SHOPS_ONLY % out["base"]["season"]
+            self.assertEqual(out.get("baseNote"), line, channels)
+            self.assertEqual(out["notes"].count(line), 1, channels)
+            self.assertEqual({i["name"]: i["value"] for i in out["inputs"]}["Channels"], "looks like shops only (old AutoCount)", channels)
+            self.assertFalse(any("may not cover every channel" in n for n in out["notes"]), channels)
             self.assertFalse(any("may read high" in n for n in out["notes"]), channels)
         # An AC2 base carries no AC1 note.
         ac2 = self.order({"target": "27FW"})
         self.assertEqual(ac2["base"]["source"], "AC2")
-        self.assertNotIn(AC1_MAY_READ_LOW, ac2["notes"])
+        self.assertIsNone(ac2.get("baseNote", "missing"))
+        self.assertNotIn("shops only", json.dumps(ac2))
+        self.assertEqual({i["name"]: i["value"] for i in ac2["inputs"]}["Channels"], "all channels")
+
+    def test_the_shops_only_line_names_the_season_the_order_starts_from(self):
+        ac1 = json.loads(json.dumps(self.raw["ac1"]))
+        ac1["months"] = ["%d%s" % (int(m[:4]) - 1, m[4:]) for m in ac1["months"]]
+        for k in ("gaps", "partial_months"):
+            ac1[k] = ["%d%s" % (int(m[:4]) - 1, m[4:]) for m in ac1.get(k, [])]
+        out = self.order({"target": "27SS"}, raw=dict(self.raw, ac1=ac1))
+        self.assertEqual((out["base"]["season"], out["base"]["source"]), ("25SS", "AC1"))
+        self.assertEqual(out["baseNote"], SHOPS_ONLY % "25SS")
+
+    def test_the_copied_draft_says_shops_only_too(self):
+        text = self.call({"fn": "draft", "opts": {"target": "27SS"}, "title": "x"})[0]["text"]
+        self.assertIn("- " + SHOPS_ONLY % "26SS", text.split("\n"))
+        self.assertIn("- Channels: looks like shops only (old AutoCount)", text.split("\n"))
+        self.assertNotIn("all channels", text)
 
     def test_ac1_base_with_one_channel_says_it_cannot_be_split(self):
         out = self.order({"target": "27SS", "channels": ["marketplace"]})
@@ -703,7 +724,7 @@ class OrderAddsUpTests(unittest.TestCase):
         self.assertEqual(text[1], everything["mix"]["lead"] + ". " + everything["mix"]["note"], "the copied draft says it before its first figure")
         for pick in ({"brand": "TEST BRAND 0"}, {"style": "S000"}, {"brand": "TEST BRAND 0", "category": "TEST CATEGORY 0"}):
             self.assertIsNone(self.order(filter=pick)["mix"], "one brand is one order, whatever its categories")
-        self.assertNotIn("too low", json.dumps(everything) + "\n".join(text))
+        self.assertNotIn("too low to order", json.dumps(everything) + "\n".join(text))
         self.assertIsNone(run_node(self.raw, [{"fn": "order", "noPo": True, "opts": {"target": "27SS"}}])[0]["mix"], "no order worked out, so there is no sum to name")
 
     def test_a_brand_that_only_sold_or_is_only_held_or_only_on_order_counts_as_another_brand(self):

@@ -52,6 +52,7 @@ process.stdin.on('end', () => {
         case 'reconcile': return H.reconcile(model, feed);
         case 'tiles': return H.homeTiles(model, feed, c.sel);
         case 'groups': return H.channelGroupTable(model, c.month);
+        case 'stores': return H.storeCompare(model, c.views, c.month);
         case 'budget': return H.budgetPace(model, c.supplied, c.sel);
         case 'target': return H.targetPace(feed, c.supplied, c.sel);
         case 'report': return H.monthlyReport(feed, c.month, Object.assign({}, c.opts || {}, { model: model }));
@@ -703,6 +704,11 @@ class PaceTests(HubCase):
         self.assertEqual(t["neededPerMonth"], 95640)
         self.assertEqual(results(t["how"]), ["2,220.00", "1,800.00", "-420.00", "956.40"])
         self.assertIn("expected to date 10,950.00 x 74 / 365 = 2,220.00", t["how"])
+        # The day of the nightly read is not a sales day (#292 row 128): the pace stops at the last finished day.
+        cut = dict(self.pace["feed"], data_to="2027-03-14")
+        on = lambda f: self.call(fn="target", itemDays=self.pace["item_days"], feed=f, supplied=self.fx["supplied_2027"], sel={"platform": "Shopee", "asOfMonth": "2027-03"})["expectedToDate"]  # noqa: E731
+        self.assertEqual(on(dict(cut, as_of_local="2027-03-15T02:40:00+08:00")), on(dict(cut, as_of_local="2027-03-14T23:59:00+08:00")))
+        self.assertLess(on(dict(cut, data_to="2027-03-13")), on(cut))
         feb = self.pace_call("target", supplied=self.fx["supplied_2027"], sel={"platform": "Shopee", "asOfMonth": "2027-02"})
         self.assertEqual((feb["asOf"], feb["expectedToDate"], feb["actualToDate"]), ("2027-02-28", 177000, 150000))
         none = self.pace_call("target", supplied=self.fx["supplied_2027"], sel={"platform": "Lazada", "asOfMonth": "2027-03"})
@@ -1056,6 +1062,49 @@ class HomeSummaryTests(HubCase):
         self.assertEqual(s["line"], "S$1,050.00 net sales from 1 Nov 2026 to 10 Nov 2026, against S$1,900.00 from 1 Oct 2026 to 10 Oct 2026."
                                     " Both leave out vouchers not tied to an item; with them, net sales are S$1,047.00."
                                     " Margin before fees is 35.5% of net sales.")
+
+    def test_stores_compare_the_same_days_as_every_other_page(self):
+        """#292 row 128: ten days of November against ten days of October, never against the whole of October."""
+        views = [{"name": "mg_pos", "label": "MG store (till)"}, {"name": "shopify", "label": "Shopify"}, {"name": "marketplace", "label": "Marketplace"}, {"name": "not_a_channel", "label": "Else"}]
+        d = self.main["item_days"]
+        got = self.call(fn="stores", itemDays=d, views=views, month="2026-11")
+        self.assertEqual((got["label"], got["before"], got["sameDays"]), ("1 Nov 2026 to 10 Nov 2026", "1 Oct 2026 to 10 Oct 2026", True))
+        names = [c["name"] for c in d["channels"]]
+        for r in got["rows"][:3]:
+            ch = names.index(r["name"])
+            days = lambda a, b, at: sum(x[at] for x in d["rows"] if x[1] == ch and a <= x[0] <= b)  # noqa: B023, E731
+            self.assertEqual((r["sales"], r["then"], r["units"], r["thenUnits"]), (days(31, 40, 6), days(0, 9, 6), days(31, 40, 3), days(0, 9, 3)), r["name"])
+        self.assertEqual([got["rows"][3][k] for k in ("sales", "then", "change", "units", "thenUnits")], [None] * 5)
+        table = {r["key"]: r for r in self.call(fn="groups", itemDays=d, month="2026-11")["rows"]}
+        self.assertEqual([(r["sales"], r["then"], r["change"]) for r in got["rows"][:3]], [(table[k]["now"], table[k]["then"], table[k]["change"]) for k in ("mg", "shopify", "esales")])
+        self.assertIsNone(self.call(fn="stores", itemDays=d, views=views, month="2026-10"))
+        whole = self.call(fn="stores", itemDays=days_with(d, data_to="2026-11-30"), views=views, month="2026-11")
+        self.assertEqual((whole["label"], whole["before"], whole["sameDays"]), ("Nov 2026", "Oct 2026", False))
+
+    NAMES = {"esales": "Esales", "shopify": "Shopify", "mg": "MG store", "jbm": "JBM store"}
+
+    def test_home_names_the_channel_that_rose_most_and_the_one_that_fell_most(self):
+        """#292 row 129. Esales 600.00 against 1,100.00: down 500.00. JBM store 90.00 against nothing: up 90.00, with
+        Shopify and the MG store together up 30.00."""
+        d = days_with(self.main["item_days"], [(36, self.JBM, 0, 1, 9000, 3000), (36, self.SHOPIFY, 3, 1, 8000, 100)])
+        s = self.summary(d, {"month": "2026-11", "channels": ["All"]}, self.main["feed"], {"names": self.NAMES}, ties=False)
+        self.assertRegex(s["headline"], r"^November is \d+\.\d% behind October so far: JBM store rose most and Esales fell most\.$")
+        self.assertTrue(s["line"].endswith(" JBM store is up S$90.00, Esales down S$500.00."), s["line"])
+
+    def test_home_says_when_no_channel_rose_or_fell(self):
+        s = self.summary(self.main["item_days"], {"month": "2026-11", "channels": ["All"]}, self.main["feed"], {"names": self.NAMES}, ties=False)
+        self.assertEqual(s["headline"], "November is 44.7% behind October so far: Esales fell most and no channel rose.")
+        self.assertTrue(s["line"].endswith(" Esales is down S$500.00."), s["line"])
+        # Only October 1 to 10 is emptied, so every channel with sales in November rose.
+        d = copy.deepcopy(self.main["item_days"])
+        d["rows"] = [r for r in d["rows"] if r[0] > 9] + [[2, self.SHOPIFY, 0, 1, 1000, 0, 1000, 500, 0, 0, 0, 0, None]]
+        s = self.summary(d, {"month": "2026-11", "channels": ["All"]}, self.main["feed"], {"names": self.NAMES}, ties=False)
+        self.assertTrue(s["headline"].endswith(" ahead of October so far: Esales rose most and no channel fell."), s["headline"])
+
+    def test_a_picked_channel_or_a_first_month_names_no_channel(self):
+        for sel in ({"month": "2026-11", "channels": ["esales"]}, {"month": "2026-10", "channels": ["All"]}):
+            with_names = self.summary(self.main["item_days"], sel, self.main["feed"], {"names": self.NAMES})
+            self.assertEqual(with_names, self.summary(self.main["item_days"], sel, self.main["feed"]))
 
     def test_no_earlier_period_to_compare_with(self):
         s = self.summary(self.main["item_days"], {"month": "2026-10", "channels": ["All"]}, self.main["feed"])
