@@ -11,8 +11,8 @@ from a pinned clone at `3b54edd` (since 23 Dec 2026).
 - **On since 23 Dec 2026:** the 1-day link window (steps W1 and W2; the W3 watch is still open), the
   missed-match email and `link-pair`.
 - **Built, not on the server yet:** older members that link by themselves, the almost-the-same number
-  check, member numbers typed with a `+` or spaces, undoing any link, and the matching rule (no run
-  uses it yet).
+  check, member numbers typed with a `+` or spaces, undoing any link, and the matching rule (off
+  until `match_rule_enabled`).
 - **History:** built from October 2026 and proven on the test book (owner UAT, 23-24 October 2026). In
   the code every write switch is off by default, and so are ChangeLog reads (`changelog_xml_column`
   null); turning one on, any AutoCount login and any scheduling each need their own owner approval.
@@ -168,6 +168,11 @@ use the name (round 7). Therefore:
   accepted choice.
 
 ### Matching rules (no review queue)
+
+With `match_rule_enabled` on, "The matching rule" below decides instead of
+every row here that links, or skips, by the created time or the name. The
+create rows for a free number, the staff wait and the waits before a create
+stay the same.
 
 Before the cutoff (above) every CREATE row below is `waiting_for_staff`
 instead; after it, every create also raises `created_after_wait`.
@@ -550,6 +555,7 @@ Unknown keys, at the top level or nested, are refused.
 | `xt_state_root` | `null` | XT till status slice S4: the XT till status tool's state root. When set, every sync run reads that tool's ledger once at its start, read-only (version 2, bound to the same book, store and domain), for the records it created, and links a traveller's sign-up to one (matching rules, `xt_created_record`). A ledger that cannot be read is counted (`xt_ledger_unreadable`) and the sync decides as before (the alert, an operator links by hand). Must differ from `state_root` and `member_core_state_root`. `check-config` adds `xt_state_root_set: true` only when set |
 | `older_member_link_enabled` | `false` | A sign-up links by itself to the one older member with its mobile number when the email and name agree ("Older members link by themselves" below). Needs `member_core_state_root` (else `sync_config_older_member_link_member_core_required`), and links nothing before the undo mark (`link-undo-readers-ready`). `check-config` prints it only when true. An older commit refuses the key |
 | `near_number_check_enabled` | `false` | A till member whose number is one slip away from a sign-up's becomes a missed-match case and no second member is made ("Almost the same number" below). Needs `changelog_xml_column` (else `sync_config_near_number_check_changelog_required`). Import the updated `Member Sync - Error Alert` export first: the older one refuses the new code. `check-config` prints it only when true. An older commit refuses the key |
+| `match_rule_enabled` | `false` | The one matching rule decides new sign-ups, new AutoCount members and `link-pair` ("The matching rule" below), in place of the match window, the name rules and `older_member_link_enabled`. Needs `member_core_state_root` (else `sync_config_match_rule_member_core_required`) and the undo mark (`link-undo-readers-ready`). Import the updated `Member Sync - Error Alert` export first. `check-config` prints it only when true. An older commit refuses the key |
 | `member_tags_state_root` | `null` | The member tags tool's state root. Used only by `import-sitting`, which takes that tool's lock there and writes nothing else. Only in the import's own config copy, never in the 15-minute task's live config. Must differ from the three roots above. `check-config` adds `member_tags_state_root_set: true` only when set |
 | `forms_watch_enabled` | `false` | #155 slice FH1: the forms watch (section "Forms watch" below): each run, after both directions, reads the copy records of customers tagged `xb-form-signup` and counts them. Reads only: no Shopify, AutoCount or n8n write, no new scope |
 | `forms_watch_since` | `null` | #155 FH1: a Singapore date `YYYY-MM-DD`, required when the watch is on (`sync_config_forms_watch_since_required`); records of customers updated before it are never read |
@@ -1121,9 +1127,10 @@ the same:
 An AutoCount-side `memberno_conflict` without a sign-up stays a run alert
 only (no case: there is no customer to pair with).
 
-The file, `missed-matches`, `dismiss-missed-match`, the alert wrapper and the
-email also take the questions of the matching rule ("The matching rule"
-below). No run writes one yet.
+The file, `missed-matches`, `dismiss-missed-match`, `link-pair`, the alert
+wrapper and the email also take the questions of the matching rule and its
+sign-ups without a member ("The matching rule" below). A run writes these only
+with `match_rule_enabled` on.
 
 **Where it is kept.** The sync keeps one same-number case per sign-up, and one
 almost-the-same case per sign-up and member, in
@@ -1142,11 +1149,11 @@ the skip itself is still recorded).
 `xb_member_sync.py missed-matches` (read-only) and POSTs the closed event
 `xb.member_sync.missed_match.v1` to the same webhook as the error alerts
 (`Member Sync - Error Alert`, which must have the updated export first).
-New cases go out once, on the day each is found (subject `[XB alert]
-Member sync: same mobile number, not linked`, or `almost the same mobile
-number` when every pair is one slip apart); every Monday one reminder
-lists every open case (`[XB alert] Member sync: missed matches still open
-(Monday reminder)`). When an email got no answer, the retry carries the same
+New cases go out once, on the day each is found (subject
+`[ Member Sync ] Same Mobile Number, Not Linked`, or
+`[ Member Sync ] Almost the Same Mobile Number, Not Linked` when every pair is
+one slip apart); every Monday one reminder lists every open case
+(`[ Member Sync ] Missed Matches Still Open (Monday Reminder)`). When an email got no answer, the retry carries the same
 cases only, because the shared sender does not mail a repeat within 60 minutes;
 a case found since goes in the next email. Severity WARN, status TO DO. One row per pair: the
 masked member number and sign-up number (last 3 digits), the sign-up and
@@ -1171,12 +1178,19 @@ does not fit is left out with the same alert, and the others are still sent.
   same-number case `link-pair` refuses the pair. `missed_match_replaced`: the
   email was about an almost-the-same number and the right number has its own
   case since; ask the owner about that one.
+- A `match_...` question, LINK: the same `link-pair` command, with
+  `match_rule_enabled` on. For `match_record_ours` the link to the record we
+  made goes first (`link-pair --undo`), then `link-pair`.
+- `sign_up_without_member`, DONE (this person needs no member):
+  `dismiss-missed-match --customer-ref c-...` with the code of that email (dry
+  run, then `--apply`). That line closes for good; it is no answer about any
+  pair.
 - `memberno_conflict`: staff remove or renumber the wrong member in
   AutoCount first. `link-pair` takes only the two other codes, so a
   conflict pair is linked after that fix only with the Controller's OK for
   a follow-up.
 
-### The matching rule (owner, INT-AUT268-042; built, not used by any run yet)
+### The matching rule (owner, INT-AUT268-042; off until `match_rule_enabled`)
 
 `directlocal/xb_member_match.py` decides from the email, the mobile number,
 the name and the birthday month whether an online customer and an AutoCount
@@ -1197,8 +1211,63 @@ compares, and `decide` answers for each pair:
   gets a question; the pair is never linked by itself.
 - **Separate:** nothing fits. `decide` leaves these pairs out.
 
-The sync still links exactly as the sections above say. Today's commands and
-email only learned to read the new questions:
+**With `match_rule_enabled` on, a run uses it for each new sign-up and each
+new AutoCount member.** It looks for the other side by mobile number and by
+email, and compares every record it finds:
+
+- **Link:** linked at once, however long ago the member was keyed (code
+  `match_rule_same_person`). The match window no longer links by itself: the
+  same mobile with another name is a question.
+- **Ask:** the question is kept and emailed, and nothing is linked or made
+  while it is open. The sign-up waits (`match_question_waiting`) and is read
+  again in full once an hour, and at the next run after an answer.
+- **Nobody fits:** as before: the staff wait, then the member is made.
+- **After NOT SAME** the sign-up gets its own member only when its mobile
+  number is free. If the other member holds it, nothing is made
+  (`sign_up_mobile_on_other_member`) and the person is kept as a sign-up
+  without a member, below.
+- **A side that has a link** keeps it. A sign-up whose mobile is on such a
+  member is a sign-up without a member too (`member_linked_to_other_customer`).
+  A new member whose mobile or email belongs to a linked customer raises the
+  alert `shopify_customer_linked_to_other_member`.
+- **A sign-up without a member** (`sign_up_without_member`) is one line per
+  person in the missed-match list: emailed on the day it is found, again after
+  a failed post, and every Monday until it closes. It closes when that person
+  is linked, or when the owner replies DONE. Subject when the email holds
+  nothing else: `[ Member Sync ] Sign-up Without a Member`. Kept in the
+  tables `no_member_cases` and `no_member_closures` of
+  `missed_matches.sqlite3`, made with the first line.
+  - Staff take the number off the wrong member and key the person's own
+    member; the sync then links that new member. It does not look at a
+    corrected number by itself.
+  - NOT SAME stays with the member number. If the own member gets the very
+    number the owner said NOT SAME about, no run links it: the line stays open
+    until `link-pair` with a new decision record.
+- **After an undo** neither side is linked again by a run.
+  - A record that comes in later and fits one of them is a question, also one
+    the XT till tool made for that customer. A record that was there already is
+    not asked about: name it with `link-pair` and a decision record.
+  - A customer that was linked by hand after an undo, and whose hand link was
+    undone too, takes no other link (`link_pair_link_conflict`). Tell the
+    Controller.
+- **A question or a line that cannot be kept** (`missed_match_unrecorded`,
+  emailed): the sign-up or the member stays pending and is tried again at the
+  next run.
+- **Not ready** (`match_rule_not_ready`, emailed): the undo mark is not set,
+  the undo file is an older one, or the member core cannot be read. Nothing
+  is decided and everything waits; the count
+  `match_rule_not_ready_<why>` says which.
+- **Two member numbers that differ only in capitals or spaces**
+  (`match_member_number_on_two_records`, emailed): staff correct one. Until
+  then the sign-up and the new member wait.
+- **More AutoCount reads:** each new sign-up or member takes about two to
+  four short reads, one or two today.
+
+Not covered by this setting: an older member and an older online account that
+nobody touched, a record corrected later, the import, and the one-off
+backfills. Those keep their own rules.
+
+The questions:
 
 | Code | Means | What the owner replies |
 | --- | --- | --- |
@@ -1215,32 +1284,113 @@ email only learned to read the new questions:
 | `match_record_ours` | the sync or import made a record for one of them before | LINK or NOT SAME |
 | `match_linked_record_gone` | one side is linked to a shop record that is inactive or gone | the old link goes first; or NOT SAME |
 
-- **A member number that holds a phone** counts as a mobile, however staff
-  typed it. With something around the number, or with a wrong length, it is
-  never "the same": it is one digit off, or another number. Up to 9 digits
+- **A member number that holds a phone** counts as a mobile. Spaces, dashes,
+  dots and brackets inside it change nothing. With anything else around or
+  inside the number (also a character nobody sees), or with a wrong length, it
+  is never "the same": it is one digit off, or another number. Up to 9 digits
   alone (the till's own numbers) are no mobile, and a code that starts with a
-  letter is one only when a Singapore number stands by itself in it.
+  letter is one only when a Singapore number stands by itself in it. A letter
+  typed for a digit (O for 0) is not read as one.
 - **One line per customer and member**, in the tables `match_questions` and
   `match_answers` of `missed_matches.sqlite3`, made with the first question.
   Until then the file stays as it is. The first reason found stays.
 - **NOT SAME** (`dismiss-missed-match`) closes that one pair for good and
   nothing else. The pair is never asked again.
-- **A link closes it:** a link of either side, or for `match_record_ours` and
-  `match_linked_record_gone` (one side is linked already) links of both. A pair
-  whose link was undone is not asked again.
-- **`link-pair` does not take these questions yet**, so nothing may write one
-  before it does.
-- **Order of the live steps:** import the updated `Member Sync - Error Alert`
-  export first, then move the server's clone. An older workflow refuses an
-  event with a code it does not know, and an older wrapper refuses the whole
-  list (`missed_matches_failed`). Older sync code opens the file but does not
-  list these questions, so do not move back while one is open.
+- **A link closes it:** a link of either side. For `match_record_ours` only a
+  link to the person's own record counts, not the one we made; for
+  `match_linked_record_gone` both sides must be linked. A pair whose link was
+  undone is not asked again.
+
+#### `link-pair` with the matching rule on
+
+Same command, refs and output style as "Linking a skipped pair" below, but
+the owner's yes must be on record for this very pair:
+
+- **An open question** about the pair (the refs of the email work as they
+  are), or an open case of the older kind; or
+- **`--owner-word INT-AUT268-...`**, the decision record that names the pair.
+  It is kept with the link. It also takes a pair found by email, one with no
+  mobile number, and the right partner of a side whose wrong link was undone.
+- **A pair that was undone or called NOT SAME** needs a word, and a new one
+  each time.
+- A pair that has this link already is no change (`already_linked`).
+
+`match-look --last3 123` gives the refs of a pair no run has seen: every
+AutoCount member without a link whose number ends in those 3 characters, and
+what the rule says about each online customer it may be. It reads only.
+
+Refusals besides those of the next section that are about the refs, a side
+that is linked, the member core and an open write:
+
+| Code | Means |
+| --- | --- |
+| `link_pair_no_question_or_word` | neither an open question nor a word for this pair |
+| `link_pair_needs_new_owner_word` | the pair was undone or called NOT SAME: name the new decision |
+| `link_pair_owner_word_used` | this word is from before the undo or the NOT SAME |
+| `link_pair_owner_word_invalid` | not the number of a decision record |
+| `link_pair_owner_word_needs_match_rule` | `--owner-word` with the setting off |
+| `link_pair_not_the_same_person` | on their data now the rule keeps the two apart |
+| `link_pair_record_not_active` | the shop record is inactive or of a type that is not linked: staff correct it first |
+| `link_pair_member_unknown` | AutoCount has no member with this ref |
+
+#### Live steps for `match_rule_enabled` (the Controller sends them)
+
+Nothing here runs on merge. O1 to O4 above come first.
+
+| Step | What | Check | Rollback |
+|---|---|---|---|
+| M1 | n8n, server PC: import the updated `member_sync_error_alert.workflow.json` over the live workflow (dated backup first) | The live Code node lists every `match_...` code and `sign_up_without_member`; path and sub-workflow ID as before | Re-import the backup, only while no `match_...` question and no `sign_up_without_member` line is open |
+| M2 | Repin every member tool to the merged commit, as O2 | The next run ends `completed` or `completed_with_alerts` with no new refusal; `check-config` prints no `match_rule_enabled` | Repin back, only before M4 |
+| M3 | If `older_member_link_enabled` is on: wait until `missed-matches` and the runs show no more `older_member_rechecked`. The rule stops that one-off look | A run without that count | None needed |
+| M4 | Dated config backup, then `"match_rule_enabled": true` | `check-config` prints it true; the next runs have no `match_rule_not_ready`; read each `match_rule_same_person` link back in both systems | Remove the line, after every open `match_...` question is answered: with the setting off `link-pair` does not take them. Waiting sign-ups go on by the older rules at the next run. Undo a wrong link with `link-pair --undo --apply` |
+| M5 | The five approved pairs, below | As below | As below |
+| M6 | Read back the next day | No `missed_match_unrecorded` and no `missed_matches_failed`; each question in the email is one pair | As M4 |
+
+Take the setting out, with every `match_...` question answered, before moving
+the clone back: older code refuses the key (`sync_config_keys_invalid`) and
+does not list the questions or the sign-ups without a member.
+
+**M5, the five approved pairs** (same email, no mobile number in the shop
+record). The decision record is INT-AUT268-050. Their endings are named only in
+the private store: `<LAST3>`. The sixth pair is not in this step. One pair
+at a time, on the AutoCount server:
+
+1. Find the refs. Go on only when exactly one member with the expected ending
+   shows exactly one online customer, with `email` `same`, `mobile` `empty` and
+   `code` `match_name_unsure`. Else stop and tell the Controller.
+
+   ```powershell
+   python directlocal\xb_member_sync.py match-look --config <config> --last3 <LAST3>
+   ```
+
+2. Dry run. It must say `would_link`, with the same two masked numbers.
+
+   ```powershell
+   python directlocal\xb_member_sync.py link-pair --config <config> --customer-ref <CUSTOMER_REF> --member-ref <MEMBER_REF> --owner-word INT-AUT268-050
+   ```
+
+3. Apply. It must say `linked`.
+
+   ```powershell
+   python directlocal\xb_member_sync.py link-pair --config <config> --customer-ref <CUSTOMER_REF> --member-ref <MEMBER_REF> --owner-word INT-AUT268-050 --apply
+   ```
+
+4. Read back: the pair is in the list with today's day and the code
+   `owner_link_after_skip`. Running step 3 again says `already_linked`.
+
+   ```powershell
+   python directlocal\xb_member_sync.py links --config <config> --last3 <LAST3>
+   ```
+
+5. To take one back: `link-pair --undo` with the same two refs (dry run, then
+   `--apply`), next section. Linking it again takes a new decision record.
 
 ### Linking a skipped pair (`link-pair`, owner, 22 Dec 2026)
 
 `link-pair` links one named AutoCount member and one named Shopify customer
 that the sync skipped with `memberno_exists_outside_window` or
-`created_time_missing`, on the owner's word. It does exactly what a normal
+`created_time_missing`, on the owner's word (with `match_rule_enabled` on,
+which pairs it takes is in the section above). It does exactly what a normal
 match does and nothing more: one link (origin `matched`, code
 `owner_link_after_skip`) under the ledger lock, and the skipped rows marked
 done. It reads Shopify and AutoCount only: no AutoCount write, no MemberType
@@ -1308,6 +1458,9 @@ python directlocal\xb_member_sync.py link-pair --config <config> --undo --custom
   link, or already undone), `link_pair_member_mismatch`,
   `link_pair_undo_file_old` (the undo file was made by an older commit that
   undid only some links), `link_pair_open_write`.
+- With `match_rule_enabled` on, "`link-pair` with the matching rule on" above
+  says who may be linked after an undo, also another partner and a pair
+  without a mobile number. The next point is about the setting off.
 - After an undo the sync itself keeps both sides held: it never links
   either again, never creates a member for the customer and never decides
   the pair again. If the pair had a same-number case, it opens again (the
@@ -3446,7 +3599,9 @@ python directlocal\xb_member_sync.py missed-matches --config <config>
 python directlocal\xb_member_sync.py links --config <config> [--last3 123]
 python directlocal\xb_member_sync.py dismiss-missed-match --config <config> --customer-ref c-... [--apply]
 python directlocal\xb_member_sync.py link-pair --config <config> --customer-ref c-... --member-ref m-... [--apply]
+python directlocal\xb_member_sync.py link-pair --config <config> --customer-ref c-... --member-ref m-... --owner-word INT-AUT268-... [--apply]
 python directlocal\xb_member_sync.py link-pair --config <config> --undo --customer-ref c-... --member-ref m-... [--apply]
+python directlocal\xb_member_sync.py match-look --config <config> --last3 123
 python directlocal\xb_member_sync.py link-undo-readers-ready --config <config> [--apply]
 ```
 
