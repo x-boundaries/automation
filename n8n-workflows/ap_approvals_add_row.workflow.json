@@ -184,13 +184,13 @@
             {
               "id": "00000000-0000-4117-8c01-000000000009",
               "name": "outcome",
-              "value": "rejected",
+              "value": "={{ $json.valid === false ? 'rejected' : 'failed' }}",
               "type": "string"
             },
             {
               "id": "00000000-0000-4117-8c01-000000000010",
               "name": "reason",
-              "value": "={{ $json.reason }}",
+              "value": "={{ $json.valid === false ? $json.reason : 'AP_STEP_NOT_RUN' }}",
               "type": "string"
             },
             {
@@ -252,12 +252,45 @@
       "onError": "continueErrorOutput"
     },
     {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "00000000-0000-4117-8c01-000000000032",
+              "leftValue": "={{ typeof $json.row_exists === 'boolean' }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "00000000-0000-4117-8c01-000000000033",
+      "name": "Sheet Was Checked",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1320,
+        0
+      ]
+    },
+    {
       "id": "00000000-0000-4117-8c01-000000000016",
       "name": "Row Already There",
       "type": "n8n-nodes-base.if",
       "typeVersion": 2.2,
       "position": [
-        1320,
+        1540,
         0
       ],
       "parameters": {
@@ -290,7 +323,7 @@
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [
-        1540,
+        1760,
         -220
       ],
       "parameters": {
@@ -355,7 +388,7 @@
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        1760,
+        1980,
         -220
       ],
       "parameters": {
@@ -369,7 +402,7 @@
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [
-        1980,
+        2420,
         -220
       ],
       "parameters": {
@@ -415,11 +448,11 @@
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        2200,
+        2640,
         -220
       ],
       "parameters": {
-        "jsCode": "// The same invoice or bill came again (the email or file was run again). Its row stays as it is:\n// - the stored payload is the same: `exists` (done, nothing written);\n// - it differs (for example the sales report was corrected): `held` AP_ROW_PAYLOAD_CHANGED. The row and the\n//   stored payload are never changed under an approver; a person decides (docs/ap_approvals.md).\n// ==== BEGIN xb_ap_approvals.js block \"hash\" (generated: edit n8n-workflows/shared/xb_ap_approvals.js, then run n8n-workflows/scripts/generate_ap_approvals_code.py) ====\n// SHA-256 in plain JavaScript (n8n Code nodes have no crypto module), and the canonical JSON of the AP poster's\n// file contract: keys sorted at every level, no whitespace, UTF-8. Every string the approval files carry is\n// printable ASCII, so this equals Python's json.dumps(sort_keys=True, separators=(',', ':'), ensure_ascii=False).\nfunction apSha256Hex(bytes) {\n  const K = [0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,\n    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,\n    0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,\n    0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb,\n    0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,\n    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f,\n    0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2];\n  const h = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];\n  const length = bytes.length;\n  const padded = new Uint8Array(Math.ceil((length + 9) / 64) * 64);\n  padded.set(bytes);\n  padded[length] = 0x80;\n  const view = new DataView(padded.buffer);\n  view.setUint32(padded.length - 8, Math.floor(length / 0x20000000));\n  view.setUint32(padded.length - 4, (length * 8) >>> 0);\n  const w = new Uint32Array(64);\n  const rotr = (x, n) => (x >>> n) | (x << (32 - n));\n  for (let offset = 0; offset < padded.length; offset += 64) {\n    for (let i = 0; i < 16; i += 1) w[i] = view.getUint32(offset + i * 4);\n    for (let i = 16; i < 64; i += 1) {\n      const s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3);\n      const s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10);\n      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;\n    }\n    let [a, b, c, d, e, f, g, hh] = h;\n    for (let i = 0; i < 64; i += 1) {\n      const t1 = (hh + (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) + ((e & f) ^ (~e & g)) + K[i] + w[i]) >>> 0;\n      const t2 = ((rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) + ((a & b) ^ (a & c) ^ (b & c))) >>> 0;\n      hh = g; g = f; f = e; e = (d + t1) >>> 0; d = c; c = b; b = a; a = (t1 + t2) >>> 0;\n    }\n    [a, b, c, d, e, f, g, hh].forEach((value, i) => { h[i] = (h[i] + value) >>> 0; });\n  }\n  return h.map((value) => value.toString(16).padStart(8, '0')).join('');\n}\nconst apSha256Text = (text) => apSha256Hex(Buffer.from(String(text), 'utf8'));\nfunction apCanonical(value) {\n  if (value === null || typeof value === 'boolean') return JSON.stringify(value);\n  if (typeof value === 'string') return JSON.stringify(value);\n  if (Array.isArray(value)) return '[' + value.map(apCanonical).join(',') + ']';\n  if (typeof value === 'object') {\n    return '{' + Object.keys(value).sort().map((key) => JSON.stringify(key) + ':' + apCanonical(value[key])).join(',') + '}';\n  }\n  throw new Error('AP_CANONICAL_TYPE: ' + typeof value);\n}\n// Now in Singapore time, whole seconds, as ISO 8601 with +08:00 (the file contract wants a time zone).\nconst apNowSgt = (ms) => new Date((ms === undefined ? Date.now() : ms) + 8 * 3600 * 1000).toISOString().slice(0, 19) + '+08:00';\n// ==== END xb_ap_approvals.js block \"hash\" ====\nconst req = $('Find Existing Row').first().json;\nconst answer = $input.first().json;\nif (!answer || answer.statusCode !== 200 || answer.body === undefined || answer.body === null) {\n  throw new Error('AP_PENDING_READ_FAILED: HTTP ' + (answer && answer.statusCode));\n}\nlet pending = answer.body;\nif (typeof pending === 'string') {\n  try { pending = JSON.parse(pending); } catch (error) { throw new Error('AP_PENDING_INVALID'); }\n}\nlet valid = false;\ntry {\n  // The stored file must have the schema this request would write (v1 consignment, v2 bill).\n  valid = Boolean(pending && pending.schema === req.pending_schema && pending.row_id === req.row_id\n    && typeof pending.payload_sha256 === 'string' && apSha256Text(apCanonical(pending.payload)) === pending.payload_sha256);\n} catch (error) {\n  valid = false;\n}\nif (!valid) throw new Error('AP_PENDING_INVALID');\nif (req.look_only === true || pending.payload_sha256 === req.payload_sha256) return [{ json: { outcome: 'exists', reason: '', row_id: req.row_id } }];\nreturn [{ json: { outcome: 'held', reason: 'AP_ROW_PAYLOAD_CHANGED', row_id: req.row_id } }];"
+        "jsCode": "// The same invoice or bill came again (the email or file was run again). Its row stays as it is:\n// - the stored payload is the same: `exists` (done, nothing written);\n// - it differs (for example the sales report was corrected): `held` AP_ROW_PAYLOAD_CHANGED. The row and the\n//   stored payload are never changed under an approver; a person decides (docs/ap_approvals.md).\n// ==== BEGIN xb_ap_approvals.js block \"hash\" (generated: edit n8n-workflows/shared/xb_ap_approvals.js, then run n8n-workflows/scripts/generate_ap_approvals_code.py) ====\n// SHA-256 in plain JavaScript (n8n Code nodes have no crypto module), and the canonical JSON of the AP poster's\n// file contract: keys sorted at every level, no whitespace, UTF-8. Every string the approval files carry is\n// printable ASCII, so this equals Python's json.dumps(sort_keys=True, separators=(',', ':'), ensure_ascii=False).\nfunction apSha256Hex(bytes) {\n  const K = [0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,\n    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,\n    0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,\n    0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb,\n    0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,\n    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f,\n    0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2];\n  const h = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];\n  const length = bytes.length;\n  const padded = new Uint8Array(Math.ceil((length + 9) / 64) * 64);\n  padded.set(bytes);\n  padded[length] = 0x80;\n  const view = new DataView(padded.buffer);\n  view.setUint32(padded.length - 8, Math.floor(length / 0x20000000));\n  view.setUint32(padded.length - 4, (length * 8) >>> 0);\n  const w = new Uint32Array(64);\n  const rotr = (x, n) => (x >>> n) | (x << (32 - n));\n  for (let offset = 0; offset < padded.length; offset += 64) {\n    for (let i = 0; i < 16; i += 1) w[i] = view.getUint32(offset + i * 4);\n    for (let i = 16; i < 64; i += 1) {\n      const s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3);\n      const s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10);\n      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;\n    }\n    let [a, b, c, d, e, f, g, hh] = h;\n    for (let i = 0; i < 64; i += 1) {\n      const t1 = (hh + (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) + ((e & f) ^ (~e & g)) + K[i] + w[i]) >>> 0;\n      const t2 = ((rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) + ((a & b) ^ (a & c) ^ (b & c))) >>> 0;\n      hh = g; g = f; f = e; e = (d + t1) >>> 0; d = c; c = b; b = a; a = (t1 + t2) >>> 0;\n    }\n    [a, b, c, d, e, f, g, hh].forEach((value, i) => { h[i] = (h[i] + value) >>> 0; });\n  }\n  return h.map((value) => value.toString(16).padStart(8, '0')).join('');\n}\nconst apSha256Text = (text) => apSha256Hex(Buffer.from(String(text), 'utf8'));\nfunction apCanonical(value) {\n  if (value === null || typeof value === 'boolean') return JSON.stringify(value);\n  if (typeof value === 'string') return JSON.stringify(value);\n  if (Array.isArray(value)) return '[' + value.map(apCanonical).join(',') + ']';\n  if (typeof value === 'object') {\n    return '{' + Object.keys(value).sort().map((key) => JSON.stringify(key) + ':' + apCanonical(value[key])).join(',') + '}';\n  }\n  throw new Error('AP_CANONICAL_TYPE: ' + typeof value);\n}\n// Now in Singapore time, whole seconds, as ISO 8601 with +08:00 (the file contract wants a time zone).\nconst apNowSgt = (ms) => new Date((ms === undefined ? Date.now() : ms) + 8 * 3600 * 1000).toISOString().slice(0, 19) + '+08:00';\n// ==== END xb_ap_approvals.js block \"hash\" ====\nconst req = $('Find Existing Row').first().json;\nconst answer = $input.first().json;\nif (typeof $('Pick Pending File').first().json.file_id !== 'string') throw new Error('AP_STEP_NOT_RUN');\nif (!answer || answer.statusCode !== 200 || answer.body === undefined || answer.body === null) {\n  throw new Error('AP_PENDING_READ_FAILED: HTTP ' + (answer && answer.statusCode));\n}\nlet pending = answer.body;\nif (typeof pending === 'string') {\n  try { pending = JSON.parse(pending); } catch (error) { throw new Error('AP_PENDING_INVALID'); }\n}\nlet valid = false;\ntry {\n  // The stored file must have the schema this request would write (v1 consignment, v2 bill).\n  valid = Boolean(pending && pending.schema === req.pending_schema && pending.row_id === req.row_id\n    && typeof pending.payload_sha256 === 'string' && apSha256Text(apCanonical(pending.payload)) === pending.payload_sha256);\n} catch (error) {\n  valid = false;\n}\nif (!valid) throw new Error('AP_PENDING_INVALID');\nif (req.look_only === true || pending.payload_sha256 === req.payload_sha256) return [{ json: { outcome: 'exists', reason: '', row_id: req.row_id } }];\nreturn [{ json: { outcome: 'held', reason: 'AP_ROW_PAYLOAD_CHANGED', row_id: req.row_id } }];"
       },
       "onError": "continueErrorOutput"
     },
@@ -429,7 +462,7 @@
       "type": "n8n-nodes-base.executeWorkflow",
       "typeVersion": 1.2,
       "position": [
-        1540,
+        1760,
         0
       ],
       "parameters": {
@@ -495,7 +528,7 @@
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        1760,
+        1980,
         0
       ],
       "parameters": {
@@ -504,12 +537,45 @@
       "onError": "continueErrorOutput"
     },
     {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "00000000-0000-4117-8c01-000000000034",
+              "leftValue": "={{ Array.isArray($json.row_values) }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "00000000-0000-4117-8c01-000000000035",
+      "name": "Payload Is Stored",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2200,
+        0
+      ]
+    },
+    {
       "id": "00000000-0000-4117-8c01-000000000023",
       "name": "Write Approval Row",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [
-        1980,
+        2420,
         0
       ],
       "parameters": {
@@ -554,7 +620,7 @@
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [
-        2200,
+        2640,
         0
       ],
       "parameters": {
@@ -603,7 +669,7 @@
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        2420,
+        2860,
         0
       ],
       "parameters": {
@@ -612,12 +678,53 @@
       "onError": "continueErrorOutput"
     },
     {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "00000000-0000-4117-8c01-000000000036",
+              "name": "outcome",
+              "value": "={{ ['added', 'exists', 'held'].includes($json.outcome) ? $json.outcome : 'failed' }}",
+              "type": "string"
+            },
+            {
+              "id": "00000000-0000-4117-8c01-000000000037",
+              "name": "reason",
+              "value": "={{ ['added', 'exists', 'held'].includes($json.outcome) ? $json.reason : 'AP_STEP_NOT_RUN' }}",
+              "type": "string"
+            },
+            {
+              "id": "00000000-0000-4117-8c01-000000000038",
+              "name": "row_id",
+              "value": "={{ ['added', 'exists', 'held'].includes($json.outcome) ? $json.row_id : '' }}",
+              "type": "string"
+            },
+            {
+              "id": "00000000-0000-4117-8c01-000000000039",
+              "name": "status",
+              "value": "={{ ['added', 'exists', 'held'].includes($json.outcome) ? $json.status || '' : '' }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "00000000-0000-4117-8c01-000000000040",
+      "name": "Return Answer",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        3080,
+        0
+      ]
+    },
+    {
       "id": "00000000-0000-4117-8c01-000000000029",
       "name": "Return Failed",
       "type": "n8n-nodes-base.set",
       "typeVersion": 3.4,
       "position": [
-        2420,
+        2860,
         440
       ],
       "parameters": {
@@ -632,7 +739,7 @@
             {
               "id": "00000000-0000-4117-8c01-000000000027",
               "name": "reason",
-              "value": "={{ (() => { const err = $json.error; const raw = String((err && typeof err === 'object' ? err.message : err) || $json.message || ''); const found = raw.match(/^AP_[A-Z0-9_]{3,40}/); return found ? found[0] : 'AP_UNEXPECTED'; })() }}",
+              "value": "={{ (() => { const err = $json.error; const raw = String((err && typeof err === 'object' ? err.message : err) || $json.message || 'AP_STEP_NOT_RUN'); const found = raw.match(/^AP_[A-Z0-9_]{3,40}/); return found ? found[0] : 'AP_UNEXPECTED'; })() }}",
               "type": "string"
             },
             {
@@ -656,8 +763,8 @@
         -560
       ],
       "parameters": {
-        "content": "## AP Approvals - Add Row\nAdds one checked invoice to the `AP approvals` Sheet, so a person can approve it for posting into AutoCount.\n\n**Starts:** called by the consignment invoice check for each invoice it filed as MATCH (when its approval_rows setting is on).\n**Input:** closed: supplier, invoice number and dates, amounts and our item lines as exact decimal strings, PDF SHA-256, Drive file ids.\n**Does:** checks the request against the AutoCount poster's own rules; saves the posting payload as pending/<row_id>.json\n(read back), then writes the row (status WAITING, boxes clear) under the last row and reads it back.\nA consignment request with check_result LOOK_ONLY only asks whether the row is there: nothing is written, `failed` AP_ROW_MISSING when it is not.\nThe same invoice again: no second row (`exists`); changed data: `held` AP_ROW_PAYLOAD_CHANGED, nothing changed.\n**Answers:** `{ outcome: added | exists | held | rejected | failed, reason, row_id }`. Never posts anything.\nThe pending folder may be in My Drive or a shared drive. An incomplete Google search stops with AP_DRIVE_SEARCH_INCOMPLETE.\nSheet layout, failures and recovery: docs/ap_approvals.md.",
-        "height": 420,
+        "content": "## AP Approvals - Add Row\nAdds one checked invoice to the `AP approvals` Sheet, so a person can approve it for posting into AutoCount.\n\n**Starts:** called by the consignment invoice check for each invoice it filed as MATCH (when its approval_rows setting is on).\n**Input:** closed: supplier, invoice number and dates, amounts and our item lines as exact decimal strings, PDF SHA-256, Drive file ids.\n**Does:** checks the request against the AutoCount poster's own rules; saves the posting payload as pending/<row_id>.json\n(read back), then writes the row (status WAITING, boxes clear) under the last row and reads it back.\nA consignment request with check_result LOOK_ONLY only asks whether the row is there: nothing is written, `failed` AP_ROW_MISSING when it is not.\nThe same invoice again: no second row (`exists`); changed data: `held` AP_ROW_PAYLOAD_CHANGED, nothing changed.\n**Answers:** `{ outcome: added | exists | held | rejected | failed, reason, row_id, status }` (status: only for a new bill). Never posts anything.\n**When n8n could not run a step:** `failed` AP_STEP_NOT_RUN. The row may be there already: call again, it is added once.\nThe pending folder may be in My Drive or a shared drive. An incomplete Google search stops with AP_DRIVE_SEARCH_INCOMPLETE.\nSheet layout, failures and recovery: docs/ap_approvals.md.",
+        "height": 460,
         "width": 700
       }
     },
@@ -758,7 +865,7 @@
       "main": [
         [
           {
-            "node": "Row Already There",
+            "node": "Sheet Was Checked",
             "type": "main",
             "index": 0
           }
@@ -866,7 +973,7 @@
       "main": [
         [
           {
-            "node": "Write Approval Row",
+            "node": "Payload Is Stored",
             "type": "main",
             "index": 0
           }
@@ -918,7 +1025,13 @@
     },
     "Compare Pending File": {
       "main": [
-        [],
+        [
+          {
+            "node": "Return Answer",
+            "type": "main",
+            "index": 0
+          }
+        ],
         [
           {
             "node": "Return Failed",
@@ -930,7 +1043,49 @@
     },
     "Check Row Added": {
       "main": [
-        [],
+        [
+          {
+            "node": "Return Answer",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Return Failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sheet Was Checked": {
+      "main": [
+        [
+          {
+            "node": "Row Already There",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Return Failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Payload Is Stored": {
+      "main": [
+        [
+          {
+            "node": "Write Approval Row",
+            "type": "main",
+            "index": 0
+          }
+        ],
         [
           {
             "node": "Return Failed",

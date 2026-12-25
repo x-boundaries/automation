@@ -89,7 +89,11 @@ Number > Plain text), so a code such as `0100-000` keeps its leading zero.
 
 A `POSTED` row whose undo was refused keeps `POSTED` with the note `Undo refused (<reason>)`: clear **Undo**, wait
 until the note is back to `Posted into AutoCount.` (the next sync), then tick it again to retry. A box cleared and
-ticked again between two syncs counts as never cleared. Ticking both boxes, or **Undo** on a row that is not posted, only sets a note.
+ticked again between two syncs counts as never cleared. Ticking both boxes, or **Undo** on a `WAITING` row, only sets a note.
+**Undo** ticked on a row at `APPROVED`, `HELD` or `DRY_RUN` waits, without a note: Sync sends it at the first run after the row
+turned `POSTED`. It can also be sent while the Sheet still shows one of these: when the bill was already posted but a save or
+a Sheet write failed. Sync follows that undo like any other: the row turns `UNDO_REQUESTED`, then `CANCELLED`, or it goes back to
+`POSTED` with its number when the poster refused the undo.
 
 ## The Suppliers and Lists tabs
 
@@ -168,7 +172,8 @@ contract". The poster reads `approved/` and `undo/` and writes `results/`; n8n w
 - `undo/<row_id>.json` (Sync, on Undo of a `POSTED` row): `{ schema: "xb.ap_posting.undo.v1", row_id, requested_at }`.
 - A save that was told as failed (alert `AP_QUEUE_FILE_NOT_SAVED`) leaves the row as it was, but the file may be there.
   The next Sync therefore looks at every approved or undo file that is newer than its row's status. An **empty** file was
-  not sent: Sync writes it again if the box is still ticked. A **whole** file counts as sent, because the poster acts on it:
+  not sent: Sync writes it again if the box is still ticked. A file counts as empty only when Google lists it with size `0` and
+  its download is empty too. A **whole** file counts as sent, because the poster acts on it:
   the row turns `APPROVED` or `UNDO_REQUESTED` with the file's own time, and then takes the poster's answer as usual. If the
   codes of the row or its box were changed since, the poster still acts on what was sent: the note says which codes were sent
   (also once the row is `POSTED`) and there is one alert, `AP_CHANGED_AFTER_SEND`. A file that cannot be read leaves its row
@@ -269,13 +274,21 @@ v2 adds, for bills:
   that they are different suppliers. It
   writes only that row's supplier-table cells (other cells untouched), under the last row for an add, then reads
   them back. Text starting with `=`, `+` or `@` is refused.
+- A bill that was sent with other codes than its row shows now says **Sent with other codes** and names them, in the Posted
+  view and in Held and other. It reads them from the row's note, so a code put back since is left out.
 - If the `Suppliers` or `Lists` tab cannot be read, the page says so, bills cannot be changed or approved there, and
   consignment invoices still can.
 
 ## When it stops
 
 Every failure sends one `XB Ops Alert Email` (system `CONSIGN-INV`, key `ap_approvals:<code>`, row ids by their
-last 3 characters only; never a supplier, invoice number or amount) and the run ends as failed. Ticks are not lost:
+last 3 characters only; never a supplier, invoice number or amount) and the run ends as failed.
+`XB Ops Alert Email` sends the same key once in 60 minutes. Daily Notices and Refresh Lists therefore have their own name in
+the key (`ap_approvals:daily_notices:<code>`, `ap_approvals:refresh_lists:<code>`): an alert of Sync for the same cause does
+not hold theirs back. A problem that is told only once (`AP_CHANGED_AFTER_SEND`,
+`AP_SHEET_ROW_MOVED`, `AP_SHEET_WRITE_NOT_READ_BACK`) therefore has its rows in the key (`ap_approvals:<code>:<last 3>`), and so
+does a run of Sync that stopped after it found problems. After 10 emails in an hour for `CONSIGN-INV` there is one "too many
+alerts" email and no more: then look in n8n at every failed run of that hour. Ticks are not lost:
 the next run that works acts on them. Only a tick that Sync refused with the note `Not sent for posting: ...` needs a
 new one (see [the queue files](#the-queue-files-the-contract-with-the-autocount-ap-poster)).
 
@@ -298,9 +311,11 @@ new one (see [the queue files](#the-queue-files-the-contract-with-the-autocount-
 | `AP_DOWNLOAD_COUNT` (Sync) | Sync got back fewer or more answers than the queue files it asked Google Drive for: a call got no answer (for example a time-out), or an answer was lost. It is not about access to the folders: when Google refuses a file, that is an answer, and other codes report it (`AP_PENDING_INVALID`, `AP_RESULT_FILE_INVALID`, `AP_RESULT_KEY_MISMATCH`). It saved no file and changed no row | leave the ticks as they are: the next run tries again. If it comes back, tell the automation owner |
 | `AP_LISTS_DOWNLOAD_COUNT` (v2, Refresh Lists) | Refresh Lists did not get back exactly three answers for the three AutoCount list files: a call got no answer (for example a time-out), or an answer was lost. It is not about access to the folder: a file Google refuses gives `AP_DRIVE_DOWNLOAD_FAILED`. It wrote nothing: the `Lists` tab keeps its last good copy | nothing at first: the next hour tries again. If it comes back, tell the automation owner |
 | `AP_STEP_NOT_RUN` (from Save Queue File) | n8n could not run one of its Code steps: none was free within a minute, it took too long or the memory was full. The answer is `failed`, but there may be an empty file with that name by now, or the right file that nobody checked. **The poster acts on the right file**, so do not take this for "not sent" | leave the row and its codes as they are until the next Sync (15 minutes). It looks at the file: an empty one is sent again, a whole one counts as sent. To stop an approval, do not only clear the box: wait for `POSTED`, then tick **Undo**. When it goes on, look at the memory of the n8n server and restart n8n. It has no alert of its own: Sync tells it as `AP_QUEUE_FILE_NOT_SAVED`, Add Row as `AP_PENDING_NOT_SAVED` for a new invoice |
+| `AP_STEP_NOT_RUN` (from Add Row) | the same, in Add Row. The answer is `failed`; the stored file, or the row too, may be there already | run that email again: it adds the row, or finds it (`exists`). Nothing is added twice |
+| `AP_STEP_NOT_RUN` (Sync, Daily Notices, Refresh Lists) | the same, in one of these. The run stopped there and wrote nothing it was not sure of. Sync names the problems it had found by then in the same alert | nothing at first: the next run goes on, and ticks stay. Daily Notices sends an alert of its own, which says whether a notice may have gone out: look in the accounts inbox. When none went out, that day's list and answers do not come later: look at the approval page. If it comes back, look at the memory of the n8n server and restart n8n |
 | `AP_DRIVE_*` (any other), `AP_QUEUE_FILE_NOT_SAVED` | a Drive call or read-back failed (for a folder just moved: a wrong folder id, or digital@ has no access to it) | check Drive and the folder ids; the next run looks at the file: an empty or missing one is sent again, a whole one counts as sent. If Approve or Undo was cleared after an empty file was left, nothing is sent; the empty file stays in `approved/` or `undo/` and can be deleted |
 | `AP_CHANGED_AFTER_SEND` | the save of a tick was told as failed although its file was in Drive, and the codes of the row or its box were changed before the next Sync. The poster acts on what was sent | read the note of the row: it says what was sent. If that is right, nothing (put the codes of the row back if you want them to match). If it is wrong: for a post, wait for `POSTED`, then tick **Undo**, or ask accounts to correct it in AutoCount. An undo that was sent cannot be called back: a cancelled invoice is keyed in again by hand |
-| `AP_SENT_FILE_INVALID` | an approved or undo file is newer than its row, but Sync could not read it: Google did not give it this once (a passing error), or it is damaged. The row was left as it is and nothing was written | nothing at first: the next run (15 minutes) reads it again. If it comes back, open the file. If it is damaged, check that the invoice is not in AutoCount, then delete that file: the next run sends the tick again |
+| `AP_SENT_FILE_INVALID` | an approved or undo file is newer than its row, but Sync could not read it: Google did not give it this once (a passing error, also for a file it lists with size `0`), or it is damaged. The row was left as it is and nothing was written | nothing at first: the next run (15 minutes) reads it again. If it comes back, open the file. If it is damaged, check that the invoice is not in AutoCount, then delete that file: the next run sends the tick again |
 | `AP_PENDING_MISSING` | the stored invoice file of a ticked row, or of a `NO_SUPPLIER` bill, is not in `pending/`. In Sync it can also be there twice: `AP_QUEUE_FILE_DUPLICATE` then comes with it | delete nothing at first. Check the row's status: a row that is approved or posted (`APPROVED`, `UNDO_REQUESTED`, `HELD`, `DRY_RUN`, `POSTED` or `CANCELLED` now or before) must stay, so tell the automation owner. Then check `pending_folder_id` and that digital@ can open that folder: with a wrong folder every file looks missing. If the file is there twice, move the older one out and leave the row. Only if the file is really gone and the row was never approved, delete that row, then run its email again (a consignment invoice: in the consignment check): the row and its pending file are added again. Running it again while the row is there changes nothing |
 | `AP_PENDING_INVALID` | Sync could not use the stored invoice file of a ticked row, or of a `NO_SUPPLIER` bill. Either Google did not give the file this once (a passing error), or the file is damaged. Nothing was sent for posting. (From Add Row the file was read, so it is damaged) | from Sync, delete nothing at first: leave the tick and look at the row again after the next run (15 minutes). After a passing Google error, that run approves the ticked row by itself. If the row still says `Not sent for posting: the stored invoice data is missing or damaged` (or the bill's alert keeps coming), check that digital@ can open its file in `pending/`. If it opens, it is damaged: delete that row and that file, then run its email again (a consignment invoice: in the consignment check): both are added again |
 | `AP_RESULT_FILE_INVALID` | a result file from the poster could not be used: Google did not give it this once (a passing error), or the file is damaged. Nothing was copied | nothing at first: the next run (15 minutes) reads it again. If the alert comes back, check the poster on the AutoCount server |
@@ -315,7 +330,7 @@ new one (see [the queue files](#the-queue-files-the-contract-with-the-autocount-
 | `AP_LISTS_FILE_EMPTY` (v2, Refresh Lists) | a list file holds only its header row. Written, it would empty that list, and every bill would stop | nothing was written: the `Lists` tab keeps its last good copy, and the next hour tries again. If it comes back, check the AR/AP export ([Lists for AP approvals](autocount2-automation/arap_aging_runbook.md#lists-for-ap-approvals)) |
 | `AP_LISTS_STALE` (v2, Refresh Lists) | the oldest of the three AutoCount list files was last written more than 3 hours ago, so an export on the AutoCount server has stopped (it writes all three every hour). The lists were still written to the `Lists` tab, but a new creditor, account or tax code may be missing from them. It comes every hour until the file is fresh | check the AR/AP export: its last run, and `ap_lists_status` ([Lists for AP approvals](autocount2-automation/arap_aging_runbook.md#lists-for-ap-approvals)). Bills can still be approved with the codes that are there |
 | `AP_LISTS_NOT_READ_BACK` (v2, Refresh Lists) | the `Lists` tab did not read back as written | check the tab's protection (only digital@ edits it); the next hour writes it again |
-| `ap_approvals:unexpected_error` (the alert's key; no `AP_...` code) | the run stopped on an error without a code of its own, for example Google or n8n did not answer at all. The alert gives the n8n execution number | nothing at first: the next run tries again, and ticks stay. If it comes back, tell the automation owner, who opens that execution in n8n |
+| `unexpected_error` at the end of the alert's key (no `AP_...` code) | the run stopped on an error without a code of its own, for example Google or n8n did not answer at all. The alert gives the n8n execution number | nothing at first: the next run tries again, and ticks stay. If it comes back, tell the automation owner, who opens that execution in n8n |
 
 ### Approval row problems (from the consignment check)
 
@@ -329,6 +344,7 @@ The consignment check never stops a batch for an approval row. After the batch i
 | `AP_ROW_PAYLOAD_CHANGED` | the same invoice came again with different data | compare the pending file with the new check note; a person decides (delete the row and its pending file to add it again) |
 | `AP_ROW_MISSING` | the invoice was filed as `MATCH`, but it has no approval row, and a new check of it is no longer a `MATCH` (for example a price was changed), so the row cannot be added by itself | open the filed check note and the invoice PDF. If the `MATCH` was right, post this invoice by hand; if not, ask the supplier |
 | `AP_ROW_NOT_MATCH` | AP Approvals - Add Row in n8n is older than the consignment check: it does not know `MATCH (totals only)` or `LOOK_ONLY`. It added no row | update Add Row (v2, step 4), then run that email again. Until then, post a totals-only invoice by hand |
+| `AP_STEP_NOT_RUN` | n8n could not run a step of Add Row, so nobody checked whether the row is there | run that email again: it adds the row, or finds it |
 | `AP_ROW_TOTAL`, `AP_ROW_LINES_NOT_SUBTOTAL` and other `AP_ROW_*` | the invoice data breaks a poster rule | post this invoice by hand |
 | `AP_SHEET_*`, `AP_DRIVE_*`, `AP_PENDING_*` | as in the table above (for a new invoice, most Drive problems show as `AP_PENDING_NOT_SAVED`) | fix the cause, then run that email again from Run Again For One Email |
 
@@ -566,20 +582,69 @@ connections, so this time the connections are replaced too.
 
 **Undo:** `PUT` the backup, activate, and read back as in step 4. The older copy saves files as before.
 
-**Then Sync**, before it is switched on: the older copy takes any newer file for sent, also an empty one. Only `parameters`
-change, in five steps: `List Queue Files`, `Plan Sync`, `Decide Changes`, `Report Problems` and the note `Start Here`.
+**Then Sync**, before it is switched on: the older copy takes any newer file for sent, also an empty one. It leaves a row at
+`APPROVED` for good when an undo was sent before the row said `POSTED`, and it can end well although a step did not run. This
+time steps and connections change:
 
-1. **Check first (read only).** Sync is off, and it equals the export from before this change in everything but ids,
-   credentials and the workflow's own settings. Anything else that differs: stop and report.
+| What | Steps |
+| --- | --- |
+| New | `Alert Is Ready` (between `Report Problems` and `Send Ops Alert`; it also goes to `Build Error Alert`) |
+| New `parameters` | `List Queue Files`, `Plan Sync`, `One Item Per Download`, `Anything To Download`, `Decide Changes`, `One Item Per File Write`, `Anything To Write`, `Build Sheet Update`, `Anything To Update`, `Report Problems`, `Build Error Alert` and the note `Start Here` |
+| New setting | `Build Error Alert`: Execute Once |
+
+1. **Check first (read only).** Sync is off, and it equals the export it was last updated from in everything but ids,
+   credentials, the values in `Approval Settings` and the workflow's own settings. Anything else that differs: stop and report.
 2. **Back up.** Export it with the date in the file name, outside this repository, and read the copy back.
-3. **Update.** Put the merged `parameters` of those five steps into the backup's copy. Keep every id, credential,
-   connection, setting and the values in `Approval Settings`. `PUT` it. Do not activate it.
-4. **Read back.** It is still off, the five steps equal the merged export, and nothing else differs from the backup.
+3. **Update.** Build the new version from the backup: the steps, connections and places of the merged export, with the ids,
+   credentials, called workflow ids and `Approval Settings` values of the live copy. `PUT` it. Do not activate it.
+4. **Read back.** It is still off, every step and connection equals the merged export, and nothing else differs from the backup.
 5. **At the trial of Sync, one empty file.** On a made-up row, put an empty `<row_id>.json` into `approved/` after the row was
    added, tick Approve and run Sync by hand: the file is filled and the row turns `APPROVED`. This also shows whether Google
    names the size `0`; Sync works either way.
 
 **Undo:** `PUT` the backup and read back. Leave Sync off until the merged copy is in.
+
+### A step n8n cannot run: update the live Add Row
+
+`Add Row` is published, so this is a live step of its own. Do it after Save Queue File. When n8n cannot run a step, the older
+copy can answer `rejected` without a reason, or hand Google's own answer to the caller. The merged copy answers `failed` with
+`AP_STEP_NOT_RUN` and writes no row from a step that gave nothing. Its good answers stay as they were, with one more field:
+`status` is there for every caller, and empty for a consignment invoice.
+
+| What | Steps |
+| --- | --- |
+| New | `Sheet Was Checked`, `Payload Is Stored`, `Return Answer` |
+| New `parameters` | `Return Rejected`, `Compare Pending File`, `Return Failed` and the note `Start Here` |
+| New connections | `Find Existing Row`, `Check Pending Saved`, `Compare Pending File` and `Check Row Added` |
+
+1. **Check first (read only).** It is published, and it equals the export it was last updated from in everything but ids,
+   credentials, the values in `Approval Settings` and the workflow's own settings. It is the v2 copy, and the Sheet has its
+   `Suppliers` and `Lists` tabs. No run of it is going on. Anything else: stop and report.
+2. **Back up, update and read back** as in steps 2 to 4 of Save Queue File above: `PUT`, then `POST /workflows/<id>/activate`.
+3. **One made-up row,** as in step 5 of [Shared drives](#shared-drives-update-the-live-copies), runs 1 and 2 only: `added`, then
+   `exists`, with one row and one file. Then the same with a total of three decimals: `rejected` with `AP_ROW_AMOUNT`, no row.
+4. **Clean up** as in step 6 there.
+
+**Undo:** `PUT` the backup, activate it, and read back. The older copy adds rows as before.
+
+### A step n8n cannot run: update Daily Notices and Refresh Lists
+
+Both are switched off and stay off. Do this before they are switched on. The older copies end well when their last check did
+not run, and Daily Notices then says nothing about a notice nobody confirmed.
+
+| Workflow | New steps | New `parameters` |
+| --- | --- | --- |
+| Daily Notices | `Notice Is Ready`, `Notices Were Checked` | `Build Error Alert` (also Execute Once), the note `Start Here` |
+| Refresh Lists | `Lists Are Ready`, `Lists Were Checked` | `Build Lists Update`, `Build Error Alert` (also Execute Once), the note `Start Here` |
+
+Check, back up, update and read back each one as in steps 1 to 4 of Sync above. **Undo:** `PUT` its backup and read back.
+
+### Publish the approval page with the codes that were sent
+
+The page in this repository shows **Sent with other codes** on a posted, approved or held bill whose note says so. The
+published page does not yet. This is one live step: take a copy of the published version, publish the built page to the same
+link ([the two pages](arap_pages.md)), and look at the Posted view. It needs no change of the Sheet or of a workflow.
+**Undo:** publish the copy of the older version again.
 
 ### When the queue folders move into a shared drive
 
