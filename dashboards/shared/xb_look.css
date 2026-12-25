@@ -150,8 +150,8 @@ details.how-t[open] summary::before { content: "\2212  "; }
 details.how-t ul.notes { margin-top: 8px; font-size: .84rem; }
 @media (max-width: 640px) {
   dl.colmeans > div { grid-template-columns: 1fr; gap: 0; }
-  /* The name of the row stays in view while a wide table scrolls sideways. */
-  table.pin1 th:first-child, table.pin1 td:first-child, table.pin2 th:nth-child(2), table.pin2 td:nth-child(2) { position: sticky; left: 0; background: var(--surface); z-index: 1; box-shadow: 1px 0 0 var(--line); }
+  /* The name of the row stays in view while a wide table scrolls sideways (the table's own rows, not a table inside one). */
+  table.pin1 > * > tr > :first-child, table.pin2 > * > tr > :nth-child(2) { position: sticky; left: 0; background: var(--surface); z-index: 1; box-shadow: 1px 0 0 var(--line); }
 }
 
 /* Status words: colour with a word, in sentence case, quiet */

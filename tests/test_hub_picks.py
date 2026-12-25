@@ -20,6 +20,7 @@ let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => {
   out.rest = P.start('state', { page: 'home', bGrowth: 0 });
   out.lists = P.IDS.filter((id) => !Array.isArray(P.all(id))).map((id) => { const o = P.option(id); return [id, P.options(id, [{ value: 'x', label: 'X' }])[0], P.options(id, [{ value: o.value, label: 'Montbell first', a: 1 }, { value: 'x', label: 'X' }])]; });
   out.cleared = P.clear({ bBrand: 'A', bSize: 'M', bGrowth: 5 }, ['bBrand', 'bSize']);
+  out.fromHome = code(() => P.fromHome({ channels: ['mg'], platform: 'Lazada', month: '2026-10', bBrand: 'A' }));
   const a = P.start('state'); a.channels.push('mg'); out.fresh = P.start('state').channels;
   out.settled = job.picks.map((p) => P.settleBuying(Object.assign(P.start('state'), p), job.items, job.channels));
   out.itemChannels = HB.channels({ groups: [{ key: 'mg', label: 'MG store' }] }, ['Shopee', 'Lazada'])[0];
@@ -54,6 +55,10 @@ class HubPicks(unittest.TestCase):
                            capture_output=True, text=True, encoding="utf-8", timeout=60)
         self.assertEqual(p.returncode, 0, p.stderr[-2000:])
         return json.loads(p.stdout)
+
+    def test_homes_open_buttons_put_every_channel_and_both_platforms_back(self):
+        # Home counts the whole company, so the page it opens may not stay on a pick made earlier on another page.
+        self.assertEqual(self.run_()["fromHome"], {"channels": [], "platform": "all", "month": "2026-10", "bBrand": "A"})
 
     def buying(self, got):
         return {k: got[k] for k in BUYING}
