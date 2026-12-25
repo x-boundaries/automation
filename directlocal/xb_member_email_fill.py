@@ -75,11 +75,11 @@ EMAIL_WIDTH = dl.AUTOCOUNT_FIELD_WIDTHS["email_address"]
 # kind of link is never filled before someone decided it.
 COVERED_LINK_CODES = frozenset({
     sync.OLDER_MEMBER_LINK_CODE, sync.MATCH_RULE_LINK_CODE, sync.LINK_PAIR_CODE, "memberno_and_created_time_match", "phone_and_name_match",
-    "backfill_member_no", "backfill_phone_and_name", "initial_link_member_no", "bf2_phone_and_name", "shopify_phone_and_name_match",
+    "backfill_member_no", "backfill_phone_and_name", "initial_link_member_no", "shopify_phone_and_name_match",
 })
 # Matched by email, or made with whatever email there was: a blank there now
 # means there was none, or staff cleared it.
-NOT_COVERED_LINK_CODES = frozenset({sync.XT_CREATED_LINK_CODE, "bf2_email_and_name", "linked_existing_shopify_customer_by_email"})
+NOT_COVERED_LINK_CODES = frozenset({sync.XT_CREATED_LINK_CODE, "linked_existing_shopify_customer_by_email"})
 CREATED_ORIGINS = frozenset({"created_in_ac2", "created_in_shopify"})
 CLAIM_LINK_CODE = "member_core_claim"  # the member core's own link
 

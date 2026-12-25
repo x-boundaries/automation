@@ -195,7 +195,7 @@ class OneEmailStopsTests(WholeRunCase):
                         self.assertNotIn(BOX.tail(key), text)
                     self.assertNotIn(BOX.mails[key]["id"], text)
                 self.assertNotIn("every invoice in this check was filed", text)
-                self.assertEqual(len(stops) > 1, shot["alerts"][0]["key"] == "run_failed:several_causes")
+                self.assertEqual(len(stops) > 1, shot["alerts"][0]["key"].startswith("run_failed:several_causes:"))
                 self.quiet(healed)
                 note_only = name in ("Upload File Bytes answers with an error", "Upload File Bytes loses the connection")
                 for key in FILED:
@@ -206,16 +206,27 @@ class OneEmailStopsTests(WholeRunCase):
     def test_an_email_that_accounts_were_not_told_about_is_named(self) -> None:
         shot, healed = shots = BOX.play(["notices down", True], NEW, ["notices down", False], NEW)
         text = self.alert(shot)
-        self.assertEqual("consign_notice_failed", shot["alerts"][0]["key"])
+        self.assertEqual("consign_notice_failed", shot["alerts"][0]["short"])
         for key in FILED:
             self.assertIn(BOX.tail(key), text)
         self.quiet(healed)
         self.assertEqual(REFS, sorted(self.told(shots)))
 
+    def test_two_emails_that_fail_alike_within_an_hour_are_both_named(self) -> None:
+        """Row 121: XB Ops Alert Email holds back an alert whose key it sent in the last 60 minutes."""
+        fault = ["fault", {"step": "Fetch Email Thread", "nth": 1}]
+        shots = BOX.play(fault, ["new emails", "plain"], fault, ["new emails", "wrong"], fault, ["new emails", "wrong"])
+        first, second, again = ((alert["key"], alert["short"]) for alert in (shot["alerts"][0] for shot in shots))
+        self.assertNotEqual(first[0], second[0])
+        self.assertEqual(second, again, "the same email again is one email in an hour")
+        self.assertEqual({"consign_gmail_read_failed"}, {first[1], second[1]})
+        for shot, key in zip(shots, ("plain", "wrong", "wrong")):
+            self.assertIn(BOX.tail(key), self.alert(shot))
+
     def test_settings_that_are_not_filled_in_name_every_email(self) -> None:
         (shot,) = BOX.play(NEW, suppliers="REPLACE_WITH_SUPPLIER_TABLE_PLACEHOLDER")
         text = self.alert(shot)
-        self.assertEqual(("consign_settings_invalid", []), (shot["alerts"][0]["key"], shot["files"]))
+        self.assertEqual(("consign_settings_invalid", []), (shot["alerts"][0]["short"], shot["files"]))
         for key in ALL:
             self.assertIn(BOX.tail(key), text)
 
@@ -289,6 +300,27 @@ class TwoBillsOfOneMonthTests(WholeRunCase):
                 (notice,) = held["notices"]
                 self.assertEqual("CONSIGN_REVIEW", notice["kind"])
                 self.assertNotIn("could not be checked then", "\n".join(notice["lines"]))
+                self.assertEqual(sorted(held["files"]), sorted(again["files"]))
+                self.assertIn("INBOX", again["labels"][key])
+
+    def test_an_old_match_note_never_counts_when_the_later_note_was_not_stored(self) -> None:
+        """Row 127: as above, and the note of the held check is not stored either: only its PDF says that there was one."""
+        for key, name, make in (("plain", "Example Consignor", consign.invoice_text), ("listed", LIST_NAME, consign.goods_invoice)):
+            with self.subTest(key):
+                box = Mailbox()
+                number = {"plain": "INV-0101", "listed": "INV-0202"}[key]
+                box.add("next", {"plain": 1, "listed": 2}[key], name, box.invoice("", "", make(number="INV-0109")), day=2, number=5)
+                _, other, half, held, again = shots = box.play(
+                    ["fault", {"step": "Upload File Bytes", "nth": 1}], ["new emails", key], ["fault"], ["new emails", "next"],
+                    ["fault", {"step": "Upload File Bytes", "nth": 2}], ["new emails", key], ["fault"], ["new emails", key], ["new emails", key])
+                self.assertIn(box.tail(key), self.alert(half))
+                for shot in (other, held, again):
+                    self.quiet(shot)
+                for shot in shots:
+                    self.assertEqual([], shot["approval_rows"])
+                ref = "consign:" + name.replace(" ", "_") + "-"
+                self.assertEqual([ref + "INV-0109", ref + number + "-r1"], self.told(shots))
+                self.assertEqual("CONSIGN_REVIEW", held["notices"][0]["kind"])
                 self.assertEqual(sorted(held["files"]), sorted(again["files"]))
                 self.assertIn("INBOX", again["labels"][key])
 

@@ -594,15 +594,25 @@ td.act .under { max-width: 230px; }
     return td('Due', [day(r.due_date) || '\u2014', late ? under(['Past due'], 'c') : null], 'nowrap');
   }
   function flagPills(r) { return r.flags.map((f) => pill(FLAG_WORDS[f] || f, 'crit')); }
-  // why: a note that says what went wrong, shown under the marks.
-  function checkCell(r, why) {
+  // why: a note that says what went wrong, shown under the marks. sent: see sentCodes.
+  function checkCell(r, why, sent) {
     const list = (r.bill ? [] : [checkMatch(r) ? pill('Matches our sales report', 'ok') : pill('Check: ' + (String(r.check_result || '').trim().toUpperCase() || 'none'), 'crit')])
       .concat(flagPills(r));
-    return td('To check', [list.length ? el('div', { class: 'pills' }, list) : why ? null : el('span', { class: 'muted', text: 'Nothing found' }), why ? under([raw(why)], 'c') : null]);
+    return td('To check', [list.length ? el('div', { class: 'pills' }, list) : why || sent ? null : el('span', { class: 'muted', text: 'Nothing found' }), why ? under([raw(why)], 'c') : null, sent]);
   }
   function codeLine(name, value) {
     const l = state.lists, item = l && (name === 'creditor_code' ? l.creditor[value] : name === 'account_code' ? l.account[value] : l.tax[value]);
     return el('span', { class: 'code-line' }, [CODE_NAMES[name] + ' ', value ? raw(value) : 'empty', item && item.name ? ' \u00b7 ' + item.name : '']);
+  }
+  // The sync's note names the codes a row was sent with when they were not the row's ("account_code 6200-000 and tax_code
+  // TX 9": a code may hold a space). Those that still differ are shown.
+  const NEXT_SENT_CODE = new RegExp(' and (?=(?:' + Object.keys(CODE_NAMES).join('|') + ') )');
+  function sentCodes(r) {
+    const said = / It was sent with (.+), not with what this row shows now\.$/.exec(r.note || '');
+    const other = !said ? [] : said[1].split(NEXT_SENT_CODE).map((part) => [part.split(' ', 1)[0], part.slice(part.indexOf(' ') + 1)])
+      .filter(([name, value]) => CODE_NAMES[name] && value !== r[name]);
+    return !other.length ? null : under([pill('Sent with other codes', 'warn')].concat(other.map(([name, value]) =>
+      el('span', { class: 'code-line' }, [codeLine(name, value), 'The row now shows ', r[name] ? raw(r[name]) : 'no code']))));
   }
   function btn(text, attrs, cls) { return el('button', Object.assign({ type: 'button', text, class: cls || '' }, attrs)); }
 
@@ -726,7 +736,7 @@ td.act .under { max-width: 230px; }
   }
   function postedPanel(g) {
     const rows = g.posted.filter(shown).map((r) => el('tr', { 'data-row': r.row_id }, [who(r), dueCell(r), td('AutoCount invoice', [raw(r.ac2_doc_no || '-')]), td('Posted on', [r.status_at ? stamp(r.status_at) : '\u2014']),
-      checkCell(r, undoRefused(r) ? r.note : ''), amountCell(r), undoCell(r)]));
+      checkCell(r, undoRefused(r) ? r.note : '', sentCodes(r)), amountCell(r), undoCell(r)]));
     return [panel('posted', 'Posted into AutoCount', 'Undo cancels the Purchase Invoice. Use it only for an invoice posted by mistake. ' + countWords(rows.length, g.posted.length, 'invoice'), null, [
       rows.length ? table('postedTable', 'posted', [['Supplier and invoice'], ['Due'], ['AutoCount invoice'], ['Posted on'], ['To check'], ['Total (S$)', 'n'], ['Undo']], rows)
         : g.posted.length ? empty('No posted invoice matches the filters.') : empty('No posted invoice in the Sheet.')])];
@@ -735,7 +745,7 @@ td.act .under { max-width: 230px; }
     const rows = g.other.filter(shown).map((r) => {
       const note = !r.valid ? 'This row id was edited by hand: restore it from the Sheet\'s version history.'
         : r.duplicate ? 'This row id appears twice: delete the extra row in the Sheet.' : (r.note || '');
-      return el('tr', { 'data-row': r.row_id }, [who(r), dueCell(r), td('Status', [el('div', { class: 'pills' }, [statusPill(r)].concat(flagPills(r)))]), td('Since', [r.status_at ? stamp(r.status_at) : '\u2014']), td('What to do', [raw(note || '\u2014', 'note')], 'wide'), amountCell(r)]);
+      return el('tr', { 'data-row': r.row_id }, [who(r), dueCell(r), td('Status', [el('div', { class: 'pills' }, [statusPill(r)].concat(flagPills(r)))]), td('Since', [r.status_at ? stamp(r.status_at) : '\u2014']), td('What to do', [raw(note || '\u2014', 'note'), sentCodes(r)], 'wide'), amountCell(r)]);
     });
     return [panel('other', 'Held and other invoices', 'Each note says what to do next; act on it in the Sheet. ' + countWords(rows.length, g.other.length, 'invoice'), null, [
       rows.length ? table('otherTable', 'other', [['Supplier and invoice'], ['Due'], ['Status'], ['Since'], ['What to do'], ['Total (S$)', 'n']], rows)

@@ -547,8 +547,8 @@ Unknown keys, at the top level or nested, are refused.
 | `probe_max_wakes_per_day` | `60` | 1-240 task starts per Singapore day by the probe |
 | `backfill_registrations_enabled` | `false` | #155 slice BF1: the gate for `backfill-registrations --apply` (refused with `backfill_registrations_disabled` before any login, read or lock while off); a dry run needs no gate. Gates nothing else: `run`, `initial-link`, `status`, `digest`, `probe` and `check-config` behave exactly as before. Only in the backfill's own config copy, never in the 15-minute task's live config (see the backfill section) |
 | `backfill_members_enabled` | `false` | #155 slice BF2a: with `shopify_create_enabled`, the gate for `backfill-members --apply` (refused with `backfill_members_disabled` or `shopify_create_disabled` before any login, read or lock); a dry run needs neither. Gates nothing else. Only in the backfill's own config copy |
-| `shopify_create_member_types` | `["MEMBER", "GUEST"]` | #155 BF2a: the AutoCount member types linked to or created in Shopify (S6 and the backfill); 1-10 distinct type codes. Any other type, or a row with no type, is out of scope |
-| `backfill_members_lookups_per_call` | `50` | #155 BF2a: 1-200 members read in Shopify per `backfill-members` call (at most 2 reads each) |
+| `shopify_create_member_types` | `["MEMBER", "GUEST"]` | #155 BF2a: the AutoCount member types that may get an online account (S6 and the backfill); 1-10 distinct type codes. Any other type, or a row with no type, is out of scope |
+| `backfill_members_lookups_per_call` | `50` | #155 BF2a: 1-200 members about to get an account that a `backfill-members` call searches for in Shopify (one search for each mobile and email). Every call also reads both whole lists |
 | `backfill_members_max_per_call` | `null` | #155 BF2b (design 2.7): 1-25 customers a `backfill-members` call may create (`--max` 1 to this). `null`: `max_writes_per_run`, the BF2a cap. Used only by the backfill (S6 keeps `max_writes_per_run`). Not more than `backfill_members_max_per_hour` |
 | `backfill_members_max_per_hour` | `null` | #155 BF2b: 1-60 writes (all kinds, from the ledger) in any 60 minutes that a backfill call may reach before it stops (`backfill_hour_cap_reached`). `null`: 4 x `max_writes_per_run` (20), the BF2a cap. Set both in the backfill's own config copy for a sitting, with the daily summary's `backfill_members_window` declaring the same caps and dates (a backfill create outside a declared window, or over its caps, stops the next summary) |
 | `member_core_state_root` | `null` | #155 slice BF1: the member core's (#268) state root. When set, the backfill and `coverage` read its active claim links read-only (its ledger version must be 2, the one this module knows, else `member_core_ledger_version_unknown` before any decision; its meta must be the member core's, bound to the same book and store); a member is then linked if either ledger says so. A pair staff unlinked there is never linked by the backfill. `null`: not read, and the output says `"member_core_ledger": "not_configured"`. Must not be this sync's own `state_root` |
@@ -1231,7 +1231,8 @@ email, and compares every record it finds:
   (`sign_up_mobile_on_other_member`) and the person is kept as a sign-up
   without a member, below.
 - **A side that has a link** keeps it. A sign-up whose mobile is on such a
-  member is a sign-up without a member too (`member_linked_to_other_customer`).
+  member is a sign-up without a member too (`member_linked_to_other_customer`),
+  also when only the morning's look can read the number (`8000/0001`).
   A new member whose mobile or email belongs to a linked customer raises the
   alert `shopify_customer_linked_to_other_member`.
 - **A sign-up without a member** (`sign_up_without_member`) is one line per
@@ -1270,8 +1271,10 @@ email, and compares every record it finds:
 - **More AutoCount reads:** each new sign-up or member takes about two to
   four short reads, one or two today.
 
-Not covered by this setting: the import and the one-off backfills. Those keep
-their own rules.
+The AutoCount member import uses the same rule, whatever this setting says: it
+makes an online account only for a member nobody online may be, and leaves the
+links to the look below ([AutoCount member import](#autocount-member-import-clean-matches-only)).
+Not covered: the one-off backfill of older sign-ups, which keeps its own rules.
 
 #### Every morning: the look at everybody
 
@@ -1293,8 +1296,9 @@ records of one person, or a record that was corrected later.
   (`match_linked_record_gone`) when another record fits. A pair whose question
   was closed by that link is asked again, with this reason.
 - **No member is made before it.** A sign-up gets its new member only after a
-  complete look that started after the sign-up and after 05:00 that day, so
-  also when creates do not wait for the morning. Until then it waits as
+  complete look that started after the sign-up and after 05:00 that day, took
+  it as a waiting sign-up and found nobody who fits, so also when creates do
+  not wait for the morning. Until then it waits as
   `match_everybody_waiting`. A sign-up whose sure pair could not be linked
   that day (too many, or an unfinished write) waits too, and so does one that
   fits a number on two records (`match_member_number_on_two_records`) until
@@ -1411,7 +1415,7 @@ Nothing here runs on merge. O1 to O4 above come first.
 | M1 | n8n, server PC: import the updated `member_sync_error_alert.workflow.json` over the live workflow (dated backup first) | The live Code node lists every `match_...` code and `sign_up_without_member`; path and sub-workflow ID as before | Re-import the backup, only while no `match_...` question and no `sign_up_without_member` line is open |
 | M2 | Repin every member tool to the merged commit, as O2 | The next run ends `completed` or `completed_with_alerts` with no new refusal; `check-config` prints no `match_rule_enabled` | Repin back, only before M4 |
 | M3 | If `older_member_link_enabled` is on: wait until `missed-matches` and the runs show no more `older_member_rechecked`. The rule stops that one-off look | A run without that count | None needed |
-| M3a | Dry run of the first look, right after a run ended: `match-everybody` (reads only; works with the setting off) | `would_do` or `too_many_links`, `first_look` true, no alerts, `seconds` under 300. Read the private list: every pair under `links` is one person. The owner agrees to the number of links | Delete the private list |
+| M3a | Dry run of the first look, right after a run ended: `match-everybody` (reads only; works with the setting off) | `would_do` or `too_many_links`, `first_look` true, no alerts, `seconds` under 300: note the number, the import needs it. Read the private list: every pair under `links` is one person. The owner agrees to the number of links | Delete the private list |
 | M4 | Dated config backup, then `"match_rule_enabled": true`. At once, before the next run: `match-everybody --apply --max-links <the agreed number>` | `check-config` prints it true; the command says `done` with the agreed number of links; `missed-matches` gives the old questions as `backlog`; the next runs have no `match_rule_not_ready` and no `match_everybody_first_look_missing`; the first run after 05:00 counts `match_everybody_done`; read each `match_rule_same_person` link back in both systems | Remove the line, after the open `match_...` questions of waiting sign-ups are answered ("Undoing M4", below). Waiting sign-ups go on by the older rules at the next run. Undo a wrong link with `link-pair --undo --apply` |
 | M5 | The five approved pairs, below | As below | As below |
 | M6 | Read back the next day | No `missed_match_unrecorded` and no `missed_matches_failed`; each question in the email is one pair | As M4 |
@@ -1424,9 +1428,16 @@ second member. So first:
   email and under `open` in `missed-matches`; runs count these people as
   `match_question_waiting`.
 - **Look** at the sign-ups that runs still count as `match_everybody_waiting`
-  after the morning's look. They fit a record, but there is no question about
-  them. Link the pair with `match-everybody`, or let staff correct the record,
-  before the setting goes off.
+  after the morning's look. Either the look did not take them as a sign-up yet:
+  then the next morning's look is enough. Or they fit a record, but there is no
+  question about them: link the pair with `match-everybody`, or let staff
+  correct the record.
+- **After a correction** run `match-everybody --apply`, or wait for the next
+  morning's look, and answer what it asks.
+- **The setting goes off only when** a run counts nobody as
+  `match_everybody_waiting` or `match_question_waiting`, and no longer says
+  `match_everybody_too_many_links` or `match_member_number_on_two_records`:
+  somebody who signed up today still counts as `waiting_for_staff`.
 - **Leave** the old questions of the first look (`backlog` in
   `missed-matches`; there can be hundreds). Nobody waits for them. They stay
   on the private list and can be answered once the setting is on again.
@@ -1822,10 +1833,11 @@ matches only (member journey): see [AutoCount member import](#autocount-member-i
 below, which tightens the rules in this table and replaces the procedure at
 the end of this section. S6 (creates from the live 15-minute run) stays off.
 
-`backfill-members` brings every in-scope AutoCount member to Shopify: linked
-to the customer they already are, created (only with an email), or held for
-a person. It is attended and one-off; S6 (the live 15-minute run) uses the
-same create rules for new till members. BF2b gives the daily summary
+`backfill-members` makes an online account (only with an email) for every
+in-scope AutoCount member nobody online may be, by the matching rule
+(INT-AUT268-042). It makes no link: a sure pair is left for the morning's
+look at everybody, and any doubt is held for a person. It is attended and
+one-off. S6 (the live 15-minute run) sends the same create. BF2b gives the daily summary
 "creates are on" (`shopify_creates_expected`), the declared backfill window,
 and the backfill its own larger caps (below).
 
@@ -1835,45 +1847,42 @@ placeholder) or today (Singapore date) or later. `Default`, any other type,
 inactive, expired, or a row without a type: counted only (the next pass
 picks a `Default` member up after the type move).
 
-**Rules, in order** (counts and masked refs; nothing doubtful is linked or
-created, a link is permanent):
+**Both lists first.** Every call reads every online customer and every member,
+with the same 300 seconds as the morning's look, and puts the matching rule on
+all who have no link. A list that is empty or not complete stops the call
+(`bf2_read_incomplete`, exit 3): nothing is decided on part of a list.
+
+**Rules, in order** (counts and masked refs; nobody anyone online may be gets
+an account):
 
 | # | Case | Result | Code |
 |---|---|---|---|
-| A1 | Linked in this ledger | count | `bf2_already_linked` |
+| A1 | Linked in this ledger (a link that was undone: B2) | count | `bf2_already_linked` |
 | A2 | Active member core claim | count | `bf2_claim_linked` |
 | A3 | Open write (INTENT, UNCERTAIN, DONE) | hold, never re-sent | `bf2_member_held_by_open_write` |
 | A4 | Out of scope | count | `bf2_out_of_scope_type`, `_inactive`, `_expired` |
 | A5 | No usable phone and no usable email | person | `bf2_no_contact` |
-| A6 | Email shared with another member (trim + casefold) | person | `bf2_email_shared_in_ac2` |
+| A6 | Email shared with another member (capitals, spaces and stray signs around it do not matter) | person | `bf2_email_shared_in_ac2` |
 | A8 | Both forms of the number are MemberNos (or two MemberNos with the same key) | person | `bf2_memberno_conflict` |
 | A7 | Phone shared with another member (the sync's phone rule, or that member's `+` member number even when their MobilePhone is another number), or a foreign member number made from another member's number: a digit 2-9 added, or a Singapore number with digits added (member import) | person | `bf2_phone_shared_in_ac2` |
 | A9 | Name blank, over 255 characters or with a control character | person | `bf2_no_name` |
 | H7 | A `MEMBER` whose expiry is blank, not a date, or before 2020-01-01 (member import; checked right after the type and active checks, before the expiry rule) | person | `bf2_member_expiry_unreadable` |
-| H5 | A placeholder email: local part (any case) `na`, `nil`, `none`, `no`, `noemail`, `nomail`, `null`, `test`, `xxx`, `abc`, `-` or `.`, or a domain listed in `import_refused_email_domains` (member import) | person; never linked or created on it | `bf2_email_placeholder` |
+| H5 | A placeholder email: local part (any case) `na`, `nil`, `none`, `no`, `noemail`, `nomail`, `null`, `test`, `xxx`, `abc`, `-` or `.`, or a domain listed in `import_refused_email_domains` (member import) | person; no account on it | `bf2_email_placeholder` |
 | H6 | A placeholder name (any case, spaces collapsed): `cash`, `cash sales`, `walk in`, `walkin`, `customer`, `guest`, `member`, `test`, `staff`, `na`, `nil` (member import) | person | `bf2_name_placeholder` |
 | A10 | Shopify refused an earlier create for exactly this member's current name, email and phone (BF2b, G2 LATER 3) | person, never re-sent; the class is counted (`shopify_user_errors_email`, `_phone`, `_metafield`, `_other`) | `bf2_create_rejected_held` |
-| B1 | Phone on more than one customer | person | `bf2_phone_on_multiple_customers` |
-| B2/C1 | The customer found is linked to someone else (either ledger, or used earlier in this call) | person | `bf2_customer_linked_elsewhere` |
-| B3/C1 | Staff unlinked exactly this pair in the member core | person | `bf2_claim_pair_unlinked` |
-| B4/C3 | The customer to link has an open Shopify -> AC2 write (INTENT or UNCERTAIN), as `initial-link` and BF1 | hold, never linked meanwhile | `bf2_customer_held_by_open_write` |
-| B4 | One customer by phone, the two-word name rule matches, and the emails agree or one side has none | **link** | `bf2_linked` + `bf2_phone_and_name` |
-| H1 | As B4, but both have a usable email and they differ (member import; was a link with the note `bf2_link_email_differs`) | person | `bf2_phone_link_email_differs` |
-| B5 | One customer by phone, another name | person; the email is not tried | `bf2_phone_other_name` |
-| C2 | Nobody by phone; the email customer has another phone | person | `bf2_email_customer_other_phone` |
-| C3 | Nobody by phone; one customer by email, the name rule matches | **link** | `bf2_linked` + `bf2_email_and_name` |
-| C4 | ... another name | person | `bf2_email_other_name` |
-| D1 | Nobody found, no usable email | count, never created (owner 12 Nov) | `bf2_phone_only_not_created` |
-| D2 | Nobody found, decline marker (or the row did not say) | never created | `bf2_declined_not_created` |
-| D3 | Nobody found, the member's uncertain create was settled in this call | wait for the next call | `bf2_member_linked_elsewhere` |
-| D4 | Nobody found, usable email | **create** | dry run `bf2_would_create`, apply `bf2_created`; plus the count `bf2_dob_placeholder` when the birth date is before 1901-01-01. An empty birth date gives no month either, but is not counted (member import) |
+| B1 | The rule is sure of one online customer ("Link" in "The matching rule" above) | count; the morning's look links them | `bf2_left_for_morning_look` |
+| B2 | A pair of this member was called NOT SAME or undone, in this sync or in the member core. The member stays held on every pass, also when that online account is deleted later | person | `bf2_pair_answered` |
+| B3 | A question about this member is open, or the rule would ask one (same mobile and another email, same email and another mobile, almost the same number, and so on) | person | `bf2_match_question` |
+| B4 | The customer who fits is linked to another member (either ledger), or is the account this call just made for another member | person | `bf2_customer_linked_elsewhere` |
+| D1 | Nobody online may be this member, no usable email | count, never created (owner 12 Nov) | `bf2_phone_only_not_created` |
+| D7 | An email is typed, but not cleanly: any sign or line break beside it, also one nobody sees, or a second address in the box (`name@example.com ;`). Plain spaces at the ends alone do not matter | person; staff correct the email | `bf2_email_stray_sign` |
+| D2 | As D1, decline marker (or the row did not say) | never created | `bf2_declined_not_created` |
+| D3 | As D1, the member's uncertain create was settled in this call | wait for the next call | `bf2_member_linked_elsewhere` |
+| D8 | The search right before the create finds the mobile or the email with somebody (an account made after the list was read, or somebody online with the same email and another name) | person; asked again in the next pass, not the next call. In the second case the member stays held until staff enter another email | `bf2_contact_online` |
+| D4 | Nobody online may be this member, and the search finds nobody | **create** | dry run `bf2_would_create`, apply `bf2_created`; plus the count `bf2_dob_placeholder` when the birth date is before 1901-01-01. An empty birth date gives no month either, but is not counted (member import) |
 | D5 | Shopify refused the create (nothing made) | hold, the call stops (exit 3); later calls hold it (A10) | `bf2_create_rejected` |
 | D6 | Outcome unknown | UNCERTAIN, never re-sent, the call stops (exit 3) | `bf2_create_uncertain` |
 | C1 (consent) | After a create is DONE (or an uncertain create is found by the settle at the start of a call), one read of the new customer's email and SMS marketing state shows anything but `NOT_SUBSCRIBED` (SMS: absent is fine when no phone was sent), or the read fails (member import) | the customer stays (linked, on the undo list); the call stops (exit 3). The next daily summary stops too (`shopify_write`, shown as `backfill_members_consent_unexpected`) only once the summary's own clone runs the import commit or later (see "Who sees a consent stop" below) | `bf2_created_consent_unexpected`, class `bf2_consent_email_unexpected`, `bf2_consent_sms_unexpected` or `bf2_consent_read_failed` |
-
-A member with the decline marker found by B4 or C3 **is linked** (Controller
-Q1, 13 Nov 2026: the link writes nothing to Shopify; counted
-`bf2_declined_linked`). One rule in the code, `DECLINED_MEMBER_LINK_ALLOWED`.
 
 **Uncertain creates (design 2.8).** Before the send an INTENT row holds a
 salted digest of the name, email and phone. At the start of every applied
@@ -1895,7 +1904,8 @@ resolves it in the admin).
 
 **Caps and stops.** `--max` 1 to `max_writes_per_run` creates a call; never
 more than 20 writes (all kinds) in any 60 minutes; at most
-`backfill_members_lookups_per_call` members read in Shopify a call. BF2b:
+`backfill_members_lookups_per_call` members searched in Shopify a call (only
+those about to get an account). BF2b:
 the backfill's own caps `backfill_members_max_per_call` (up to 25, `--max`
 1 to it) and `backfill_members_max_per_hour` (up to 60) replace those two
 when set in the backfill's config copy; S6 keeps `max_writes_per_run`. A file
@@ -1920,7 +1930,7 @@ Never clear or edit the existing Note text. Any case is read. The tools read
 only a 0/1 flag computed inside AutoCount's own SQL; the Note text never
 leaves AutoCount. A marked member is never created in Shopify (backfill or
 S6); one who already made their own Shopify account may still be linked to
-it. Marked after a create: the owner deletes the customer by hand in the
+it by the matching rule. Marked after a create: the owner deletes the customer by hand in the
 Shopify admin (possible while it has no orders); the link row stays.
 Unverified (VM read-only check, design 6.1): that Note is editable where
 staff work and that a till-typed Note reaches HQ.
@@ -1936,7 +1946,7 @@ phone for the probe (design 6.1).
    `member_core_state_root`; `backfill_members_enabled` false), both tasks
    paused, BF1's batches finished first (its links change these answers).
    `backfill-members --config <copy>` until `complete` is true. Check that
-   `population` adds up to the member count; read the would-link,
+   `population` adds up to the member count; read the left-for-the-look,
    would-create and hold counts; masked refs on the VM screen only.
 2. **Move the live task** to the merged BF2b commit (its own VM step; all
    switches as now): backup config, `check-config`, one run by hand, two
@@ -2021,11 +2031,25 @@ members never created, and every live step its own owner OK. Design: the
 import's G0 design of 1 Dec 2026. This first slice adds to the BF2 command; nothing in the live
 15-minute run changes.
 
+**Who gets an account (owner, INT-AUT268-042).** Only a member with no possible
+match online, by the matching rule on both whole lists (rows B1 to B4 above).
+The import links nobody: sure pairs are for the morning's look, so
+`match_rule_enabled` goes on first (step M4) and its questions are answered
+before the first batch. Without that the import still makes no second account;
+it only leaves more members out.
+
+**The 300 seconds.** Every account the import makes is one more to read, for
+the import and for each morning's look. Past 300 seconds both stop, and no
+sign-up gets a member. So note `seconds` at step M3a, and read it again before
+L1 and between the batches of L2: a dry run of `match-everybody`, with no
+sitting running. At 240 or more, make no further batch and tell the Controller.
+
 **What the first slice adds**
 
-- Clean-only rules H1, H5, H6 and H7 (rows above). A held member is on the
+- Clean-only rules H5, H6 and H7 (rows above). A held member is on the
   staff list with its code and is decided again on the next pass, so a staff
-  fix in AutoCount clears it.
+  fix in AutoCount clears it. Not so for `bf2_pair_answered`: after NOT SAME or
+  an undo the member stays held, also when the other account is deleted.
 - The consent read-back C1 (row above): `customer(id)` with
   `defaultEmailAddress.marketingState` and `defaultPhoneNumber.marketingState`
   (a read; the create still sends no consent key).
@@ -2081,8 +2105,8 @@ import's G0 design of 1 Dec 2026. This first slice adds to the BF2 command; noth
   Foreign mobiles are valid member numbers (owner): a member number that reads
   as a full foreign number is never taken for a Singapore one, and is sent in full.
 
-  A member with such a number and no email is now looked up by phone and is
-  linked, held or counted (`bf2_phone_only_not_created`), no longer
+  A member with such a number and no email is compared by phone too: left for
+  the morning's look, held, or counted (`bf2_phone_only_not_created`), not
   `bf2_no_contact`. If Shopify refuses a number, the call stops
   (`bf2_create_rejected`, exit 3) and that member is held until staff put the
   right number in MobilePhone; run the next call to go on. The same fix
@@ -2098,7 +2122,7 @@ import's G0 design of 1 Dec 2026. This first slice adds to the BF2 command; noth
   | `scanned` | Every member read from AutoCount |
   | `classes` | Every member number that is 10-15 digits alone, once: `mobile_phone_used` (MobilePhone wins), `singapore_number`, `not_a_phone`, `read_as_phone` |
   | `read_as_phone`, `to_import` | The same counts for all `read_as_phone` members, and for those in scope and not linked yet |
-  | `with_email` | Could be created. Without an email they are only looked up |
+  | `with_email` | Could be created. Without an email they are only compared |
   | `by_country_code_and_length` | Members per country code, then per number of digits, code included: `{"60": {"11": 8}}` is 8 members with 11 digits starting `60`. `none` = no country has that code |
   | `consecutive` | Numbers that follow each other: `runs`, the `numbers` in them and the `longest_run`. Long runs look like a number generator |
   | `starts_with_singapore_number` | Another member's Singapore number with digits added, however that member's number is typed |
@@ -2170,7 +2194,7 @@ live config plus the import app's variable names
 in chat), `token_cache` `none` (the shared state root keeps the live sync's
 cached token; a second app's cache would replace it), `shopify_create_enabled`
 true, `backfill_members_enabled` false until a batch, types `["MEMBER"]`,
-the member core's and the tags tool's roots, 200 members read a call
+the member core's and the tags tool's roots, 200 members searched a call
 (`backfill_members_lookups_per_call`), the backfill caps and the domain list. The live
 task's config is never changed. Uninstalling the app at the end removes all
 write power.
@@ -2276,13 +2300,15 @@ procedure above.
    Staff can check the questioned pairs while steps 4 to 6 go on; L1 waits.
    Nothing to undo (read only).
 4. **R1, the readers and the readers-ready mark** (below). It comes before
-   the first create, so every undo step works from the start.
+   the first create, so every undo step works from the start. Step M4 of "The
+   matching rule" is done too, and its look has linked the sure pairs.
 5. **D1, a full dry run.** `import-sitting --config <copy> --minutes 240`: it
-   repeats the call until `complete` is true, then lets the tools go. A call
-   reads at most 200 members in Shopify (`backfill_members_lookups_per_call`,
-   phone-only members included) and then stops with
+   repeats the call until `complete` is true, then lets the tools go. Each call
+   first reads both whole lists (an estimated 2 to 4 minutes), then searches
+   Shopify for at most 200 members about to get an account
+   (`backfill_members_lookups_per_call`) and stops with
    `backfill_lookup_budget_reached`: normal, exit 0, and the next call goes
-   on from there (one call for every 200 members). If the sitting ends with
+   on from there (one call for every 200 such members). If the sitting ends with
    `sitting_time_up`, run it again: it goes on too. The first call prints
    `population`; its `scanned` must match the count's. (An empty `population`
    on the first call means an older dry run was left part-way: finish it,
@@ -2331,6 +2357,7 @@ procedure above.
    the stop file `STOP-backfill-members` in the state root, and remove it
    before the next sitting. End each sitting as in L1: the report, a few
    customers checked, `import-sitting-end`, the switch off, one clean sync run.
+   Then read `seconds` before the next sitting ("The 300 seconds" above).
    The last batch is the sitting whose last call returns `complete` true.
 9. **L3, close.** One last full dry run (as D1): `bf2_would_create` is
    0. If it is not 0 (new or changed members since the last batch), go back to
@@ -2398,9 +2425,9 @@ no longer exists.
   (`link_voids_unreadable`, `link_voids_version_unknown`,
   `link_voids_binding_mismatch`), never "no voids". A reader on an older
   commit never opens it and keeps seeing the old link (the status quo).
-- A voided member is UNSEEN again: the next import pass may link or create
-  (its old DONE create no longer holds it), and a later online sign-up with
-  the same mobile and name links. That new link goes to `relinks` in the
+- A voided member is UNSEEN again: the next import pass may create
+  (its old DONE create no longer holds it), and a later online sign-up that
+  fits links. That new link goes to `relinks` in the
   same transaction as the rest of the step; still one live link per member
   and per customer, and a voided customer is never linked again.
 - `link-void-readers-ready --config <config>` (dry run: shows whether the
