@@ -21,6 +21,7 @@ import test_marketplace_sales as sales_tests  # noqa: E402
 CLOSED = sales_tests.ClosedReturnTest.CLOSED
 NOT_CLEAR = "Shopee's own files do not show clearly what it took back after the payout: still in net sales"
 ROUGH = sales_tests.sales.ESTIMATE
+NO_GOODS = "the return is an estimate: what Shopee took back fits no goods, so it counts as the same part of the sale"
 WALLET = "Wallet adjustment for order {} due to Return/Refund after escrow release"
 PART = "(MP) Deduction (Return Refund) for order {} ; Partial Quantity Return Refund Change of mind"
 HANDLING = "(MP) Returns Quality Check Handling Fee for order {}"
@@ -251,6 +252,30 @@ class ControlTotalTest(OwnFilesCase):
                 self.run_own()
                 self.assertIn("differ on 1 order", self.sentence())
 
+    def test_a_handling_fee_with_two_dates_does_not_hold_a_refund_that_both_files_agree_on(self):
+        self.three_items()
+        self.adjusted(self.ORDER, -9285)
+        self.adjusted(self.ORDER, -447, HANDLING, files=("income",))
+        self.adjusted(self.ORDER, -447, HANDLING, day="2026-12-06", files=("balance",))
+        self.run_own()
+        self.assertEqual((self.result(self.ORDER)[1], self.mark()), ("200.00", ("Confirmed", "")))
+        self.assertIn("differ on 1 order (..0001)", self.sentence())
+
+    def test_a_refund_with_two_dates_beside_a_fee_that_both_files_agree_on_is_held(self):
+        self.three_items()
+        self.adjusted(self.ORDER, -447, HANDLING)
+        self.adjusted(self.ORDER, -9285, files=("income",))
+        self.adjusted(self.ORDER, -9285, day="2026-12-06", files=("balance",))
+        self.run_own()
+        self.assertEqual((self.result(self.ORDER)[1], self.mark()), ("300.00", ("Provisional", NOT_CLEAR)))
+
+    def test_a_fee_that_only_one_file_can_name_is_no_second_line(self):
+        self.three_items()
+        self.adjusted(self.ORDER, -447, HANDLING, files=("balance",))
+        self.adjust(self.ORDER, -447, "Brand new kind", "", day="2026-12-05")
+        self.run_own()
+        self.assertNotIn(NOT_CLEAR, self.mark())
+
     def test_the_last_day_of_the_files_does_not_count(self):
         """A file downloaded during its last day lacks what came later that day."""
         self.three_items()
@@ -381,9 +406,14 @@ class DeductionTest(OwnFilesCase):
         self.is_rough_at("0.00")
 
     def is_rough_at(self, net):
-        """It counts, but the amount does not tell for certain how much of the sale it was. So the order is held."""
-        self.run_own()
+        """It counts, but the amount does not tell for certain how much of the sale it was. Newer files can still say more, so the
+        order is held until they go past its return time. Then it settles, and still says why (INT-AUT520-024, #520 row 116)."""
+        self.period = ("2026-11-01", "2026-12-10")
+        self.run_own(out="early")
         self.assertEqual((self.result(self.ORDER)[1], self.mark(), self.own()[0][1]), (net, ("Provisional", ROUGH), self.PART_TAKEN))
+        self.period = ("2026-11-01", "2027-01-30")
+        self.settles_at(net)
+        self.assertIn(NO_GOODS, self.sale(self.ORDER)["Note"])
 
     def settles_at(self, net):
         """Where SiteGiant does not show it, Shopee's file is right: it counts, and it does not hold the order (INT-AUT520-024)."""
@@ -599,18 +629,20 @@ class SameReturnTest(OwnFilesCase):
         self.assertEqual((self.result(self.ORDER)[1], self.mark(), self.own()), ("200.00", ("Confirmed", ""), [("90.00", self.LISTED, "100.00")]))
 
     def test_what_shopee_took_on_top_of_the_listed_return_counts_too(self):
-        for more, net, mark in ((-9285, "100.00", ("Confirmed", "")), (-1350, "185.00", ("Provisional", ROUGH))):
+        for more, net, says_why in ((-9285, "100.00", False), (-1350, "185.00", True)):
             with self.subTest(more):
                 self.setUp()
                 self.one_of_three()
                 self.adjusted(self.ORDER, more, day="2026-12-07")
                 self.run_own()
-                self.assertEqual((self.result(self.ORDER)[1], self.mark(), self.own()[0][1]), (net, mark, DeductionTest.PART_TAKEN))
+                self.assertEqual((self.result(self.ORDER)[1], self.mark(), self.own()[0][1]), (net, ("Confirmed", ""), DeductionTest.PART_TAKEN))
+                self.assertEqual(NO_GOODS in self.sale(self.ORDER)["Note"], says_why)
 
     def test_every_deduction_must_be_certain_not_only_the_last(self):
         self.three_items()
         self.adjusted(self.ORDER, -5000)
         self.adjusted(self.ORDER, -9285, day="2026-12-07")
+        self.period = ("2026-11-01", "2026-12-10")
         self.run_own()
         self.assertEqual(self.mark(), ("Provisional", ROUGH))
 
@@ -625,7 +657,8 @@ class SameReturnTest(OwnFilesCase):
         self.one_of_three()
         self.adjusted(self.ORDER, -540, day="2026-12-07")
         self.run_own()
-        self.assertEqual((self.result(self.ORDER)[1], self.mark()), ("194.00", ("Provisional", ROUGH)))
+        self.assertEqual((self.result(self.ORDER)[1], self.mark()), ("194.00", ("Confirmed", "")))
+        self.assertIn(NO_GOODS, self.sale(self.ORDER)["Note"])
 
     def test_an_unknown_line_that_makes_up_for_a_deduction_is_not_guessed(self):
         self.one_of_three()
@@ -750,6 +783,53 @@ class SettledTest(OwnFilesCase):
         self.period = ("2026-11-01", "2026-12-10")
         self.run_own()
         self.assertEqual((self.result(self.ORDER)[1], self.mark()), ("200.00", ("Provisional", CLOSED)))
+
+    def test_a_deduction_for_other_goods_settles_no_listed_return(self):
+        """Shopee took back B, which is not on the list. The money for A, which is, can still be taken: the files stop too early."""
+        for status, why in (("ACCEPTED", NOT_CLEAR), ("CLOSED", CLOSED)):
+            for last, mark in (("2026-12-10", ("Provisional", why)), ("2027-01-30", ("Confirmed", ""))):
+                with self.subTest(status=status, last=last):
+                    self.setUp()
+                    self.shopee_sold(self.ORDER, 32700, items=(("SKU-A", 1, 10900), ("SKU-B", 1, 21800)), commission=5700)
+                    self.released(self.ORDER, 27000, paid=32700, price=32700, commission=-5700)
+                    self.came_back(self.ORDER, "SKU-A", status=status)["Total Refund Amount"] = "SGD 109.00"
+                    self.adjusted(self.ORDER, -18000, PART)
+                    self.period = ("2026-11-01", last)
+                    self.run_own()
+                    self.assertEqual((self.result(self.ORDER)[1], self.mark()), ("100.00", mark))
+
+    def test_a_listed_return_settles_with_its_own_deduction_beside_one_for_other_goods(self):
+        for status in ("ACCEPTED", "CLOSED"):
+            with self.subTest(status):
+                self.setUp()
+                self.three_items(status)
+                self.returns[-1]["Total Refund Amount"] = "SGD 109.00"
+                self.adjusted(self.ORDER, -9285)
+                self.adjusted(self.ORDER, -9285, day="2026-12-07")
+                self.period = ("2026-11-01", "2026-12-10")
+                self.run_own()
+                self.assertEqual((self.result(self.ORDER)[1], self.mark()), ("100.00", ("Confirmed", "")))
+
+    def test_one_return_taken_back_in_two_parts_does_not_settle_the_closed_one_beside_it(self):
+        self.three_items("ACCEPTED")
+        self.returns[-1]["Total Refund Amount"] = "SGD 109.00"
+        self.came_back(self.ORDER, "SKU-B", status="CLOSED", number="R2")
+        self.adjusted(self.ORDER, -4000)
+        self.adjusted(self.ORDER, -5000, day="2026-12-07")
+        self.period = ("2026-11-01", "2026-12-10")
+        self.run_own()
+        self.assertEqual((self.result(self.ORDER)[1], self.mark()), ("200.00", ("Provisional", CLOSED)))
+
+    def test_a_refund_in_the_report_settles_no_closed_return(self):
+        """The one deduction fits the accepted return. The report's refund is for a return that was given back, never for the closed one."""
+        self.shopee_sold(self.ORDER, 32700, items=self.THREE, refund=-10900, commission=3800)
+        self.came_back(self.ORDER, "SKU-C", number="R3")
+        self.came_back(self.ORDER, "SKU-B", status="CLOSED", number="R2")
+        self.released(self.ORDER, 18000, price=32700, refund=-10900, commission=-3800)
+        self.adjusted(self.ORDER, -9000, PART)
+        self.period = ("2026-11-01", "2026-12-10")
+        self.run_own()
+        self.assertEqual((self.result(self.ORDER)[1], self.mark()), ("100.00", ("Provisional", CLOSED)))
 
     def test_the_deduction_beside_a_refund_in_the_report_settles_the_closed_return(self):
         """The accepted return is the refund in the report, so the deduction is for the closed one."""
@@ -1020,6 +1100,87 @@ class LaterRunTest(OwnFilesCase):
             self.list_goes_to("2027-03-30")
         self.export_number += 1
         self.run_sales(out, previous=previous, more=more)
+
+    def test_no_run_is_asked_for_a_month_whose_deduction_fits_no_goods(self):
+        """The order settled with a deduction of a part of an item. Nothing a person can give would say more (#520 row 116)."""
+        self.three_items()
+        self.adjusted(self.ORDER, -5000)
+        self.run_own(out="november")
+        self.assertEqual(self.mark(), ("Confirmed", ""))
+        self.february("february", "november")
+        self.assertNotIn("2026-11", self.stdout)
+
+    def test_a_deduction_that_fits_no_goods_asks_for_its_month_once_the_files_go_far_enough(self):
+        self.three_items()
+        self.adjusted(self.ORDER, -5000)
+        files = self.income_file(period=("2026-11-01", "2026-12-10")), self.balance_file(period=("2026-11-01", "2026-12-10"))
+        self.run_own(*files, out="november")
+        self.assertEqual(self.mark(), ("Provisional", ROUGH))
+        self.february("without", "november")
+        self.assertIn("A new run cannot settle it yet", self.stdout)
+        self.assertNotIn("Run 2026-11 again", self.stdout)
+        self.february("with", "november", more=("--shopee-files", str(self.income_file()), str(self.balance_file())))
+        self.assertIn("Run 2026-11 again", self.stdout)
+
+    def two_dates(self, first="2026-12-05", second="2026-12-06"):
+        self.three_items()
+        self.adjusted(self.ORDER, -9285, day=first, files=("income",))
+        self.adjusted(self.ORDER, -9285, day=second, files=("balance",))
+
+    def counted_once(self):
+        self.assertEqual((self.result(self.ORDER)[1], self.mark(), self.own()[0][0]), ("200.00", ("Provisional", NOT_CLEAR), "92.85"))
+        self.assertIn("Shopee's files have a deduction of 92.85 with GST on two days, and no file has both: counted once", self.sale(self.ORDER)["Note"])
+
+    def test_one_deduction_with_two_dates_in_files_of_two_runs_counts_once(self):
+        """Also far apart, when the newer file covers the first day and does not have it there (#520 row 117)."""
+        for second in ("2026-12-06", "2027-01-15"):
+            with self.subTest(second):
+                self.setUp()
+                self.two_dates(second=second)
+                self.run_own(self.income_file(), out="one")
+                self.assertEqual((self.result(self.ORDER)[1], self.mark()), ("200.00", ("Confirmed", "")))
+                for out, previous in (("two", "one"), ("three", "two")):  # the second time the same file is read again
+                    self.export_number += 1
+                    self.run_own(self.balance_file(f"{out}.xlsx"), out=out, previous=previous, fill=False)
+                    self.assertEqual((self.result(self.ORDER)[1], self.own()[0][0]), ("200.00", "92.85"))
+                    self.assertIn(NOT_CLEAR, self.table("not_final.csv", None)[0]["What"])
+                    self.assertIn("and no file has both: counted once", self.sale(self.ORDER)["Note"])
+
+    def test_one_deduction_with_two_dates_in_files_that_only_touch_counts_once(self):
+        self.two_dates()
+        self.run_own(self.income_file(period=("2026-11-01", "2026-12-05")), self.balance_file(period=("2026-12-06", "2027-01-30")))
+        self.counted_once()
+
+    def test_one_deduction_with_a_second_date_that_the_other_file_covers_counts_once(self):
+        """The income file covers both days and has one. The balance report starts later, so it cannot have the first."""
+        self.two_dates(second="2027-01-15")
+        self.run_own(self.income_file(), self.balance_file(period=("2027-01-01", "2027-01-30")))
+        self.counted_once()
+
+    def test_two_deductions_of_one_amount_count_twice_once_one_file_has_both(self):
+        self.two_dates()
+        self.run_own(self.income_file(period=("2026-11-01", "2026-12-05")), self.balance_file(period=("2026-12-06", "2027-01-30")), out="one")
+        self.counted_once()
+        self.adjusted(self.ORDER, -9285, day="2026-12-06", files=("income",))
+        self.export_number += 1
+        self.run_own(self.income_file("whole.xlsx"), out="two", previous="one", fill=False)
+        self.assertEqual((self.result(self.ORDER)[1], self.mark()), ("100.00", ("Confirmed", "")))
+
+    def test_newer_files_that_both_cover_the_two_days_say_which_it_is(self):
+        self.two_dates()
+        self.run_own(self.income_file(), out="one")
+        self.adjustments, self.lines_out = [], self.lines_out[:1]
+        self.adjusted(self.ORDER, -9285, day="2026-12-06")
+        self.export_number += 1
+        self.run_own(out="two", previous="one", fill=False)
+        self.assertEqual((self.result(self.ORDER)[1], self.mark(), self.sentence()), ("200.00", ("Confirmed", ""), self.CHECKED))
+
+    def test_a_second_date_in_a_month_that_is_not_read_asks_for_that_month(self):
+        """It can be a second deduction, so it is not passed over."""
+        self.two_dates()
+        self.run_own(self.income_file(), out="november")
+        self.february("february", "november", more=("--shopee-files", str(self.balance_file())))
+        self.assertIn("Shopee's own files show a deduction for 1 order of 2026-11, but this run does not read that month", self.stdout)
 
     def test_a_deduction_in_a_month_that_is_not_read_asks_for_that_month(self):
         told = "CHECK: Shopee's own files show a deduction for 1 order of 2026-11, but this run does not read that month. Run 2026-11 again"
