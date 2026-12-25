@@ -272,8 +272,8 @@ let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => {
   const model = HM.parseItemDays(sh.days), ts = TS.parseItemDays(sh.days), rows = HB.rows(sh.days, model), cat = HB.catalogue(ts.items, null), day = TS.dayNum, open = new Set(job.all || []);
   const ui = { esc, tbar: (t, r) => '<div class="tbar">' + (t ? '<h3>' + t + '</h3>' : '') + (r || '') + '</div>', moreBtn: (k) => '<button data-more="' + k + '">', moreCls: () => '', shortCls: () => ' rows-short', allBtn: (k, n) => '<button data-showall="' + k + '">Show all ' + n + '</button>', isAll: (k) => open.has(k),
     cls: (v) => (v < 0 ? ' neg' : ''), arrow: (c) => (c == null ? 'no %' : (c * 100).toFixed(1) + '%'), seg: () => '<seg>', guide: () => N.guide(W.GUIDES.itemMargin, 'itemGuide'), time: (t) => t };
-  const top = (c) => TS.buildView(ts, null, { from: day(c.from), to: day(c.to), channels: c.channels || [], groupBy: c.groupBy || 'category', query: '' });
-  const inTop = (v) => ({ from: v.from, to: v.to, keep: (r) => v.channels.indexOf(r.channel) >= 0 });
+  const top = (c) => TS.buildView(ts, null, { from: day(c.from), to: day(c.to), channels: c.channels || [], groupBy: c.groupBy || 'category', query: c.query || '' });
+  const inTop = (v) => ({ from: v.from, to: v.to, picked: !!v.query, keep: (r) => v.channels.indexOf(r.channel) >= 0 });
   const out = job.calls.map((c) => {
     if (c.fn === 'state') return { why: sh.why, on: sh.on, orders: sh.orders.length, same: sh.days === job.days, untouched: JSON.stringify(job.days) === before };
     if (c.fn === 'rows') return rows.list;
@@ -338,7 +338,7 @@ class MadeUp:
             ("Lazada", "NO-COST", "2026-10-09", [["WARMER", 1, 0, 0, 1090, 0, 0, 100, 0, 0, 0, 0, 0, None]]),
             ("Lazada", "NO-ITEM", "2026-10-09", [["Default Item", 2, 0, 0, 5450, 0, 0, 500, 100, 0, 0, 0, 0, None]]),
             ("Shopee", "CANCELLED", "2026-10-10", [])]
-        self.lost = ("Lazada", "LOST-PARCEL", "2026-10-11", 7484)
+        self.lost = ("Lazada", "LOST-PARCEL", "2026-10-11", 4360)
         start = date(2026, 8, 1)
         at = lambda d: (date.fromisoformat(d) - start).days  # noqa: E731
         # Other channels, as the nightly file has them; the marketplace rows hold AutoCount's own figures, which must go.
@@ -539,10 +539,10 @@ class SharedRowsRefused(unittest.TestCase):
     def test_money_without_goods_is_in_the_payout_and_no_goods_makes_up_the_rest(self):
         month = next(m for m in self.fx.net["sitegiant"]["months"] if (m["platform"], m["month"]) == ("Lazada", "2026-10"))
         items = sum(self.fx.sums(line)[0] - self.fx.sums(line)[1] for o in month["orders"] for line in o[7])
-        self.assertEqual((month["totals"]["no_goods"], items + month["totals"]["no_goods"]), (7484, month["totals"]["payout"]))
+        self.assertEqual((month["totals"]["no_goods"], items + month["totals"]["no_goods"]), (4360, month["totals"]["payout"]))
         self.assertEqual(self.fx.run({"fn": "state"})[0]["why"], "")
         i = self.fx.net["sitegiant"]["months"].index(month)
-        for what, name, by in (("a payout without the lost parcel", "payout", -7484), ("no goods one cent off", "no_goods", 1)):
+        for what, name, by in (("a payout without the lost parcel", "payout", -4360), ("no goods one cent off", "no_goods", 1)):
             with self.subTest(what):
                 state = self.broken(lambda b: b["months"][i]["totals"].__setitem__(name, month["totals"][name] + by))[0]
                 self.assertEqual((state["why"], state["on"]), ("refused", False))
@@ -630,7 +630,7 @@ class WhatTheToolWrites(unittest.TestCase):
         self.assertEqual(top["total"], before[1]["total"], "both views leave it out, so they still agree")
         for h in (page, top_page):
             self.assertNotIn("NOT IN AUTOCOUNT YET", h)
-            self.assertIn("Not in the total: S$150.00 sold without an item in AutoCount and S$68.66 paid for 1 order without goods", h, "50.00 on the placeholder item and 100.00 without an invoice")
+            self.assertIn("Not in the total: S$150.00 sold without an item in AutoCount and S$40.00 paid for 1 order without goods", h, "50.00 on the placeholder item and 100.00 without an invoice")
         self.assertIn("NOT IN AUTOCOUNT YET", card)
         self.assertIn("No cost", card)
         self.assertNotIn("NOT IN AUTOCOUNT YET", json.dumps(claude["items"]))
@@ -748,7 +748,7 @@ class WhatThePageSays(unittest.TestCase):
         view, page, top = self.fx.run(dict(self.OCT, fn="view"), dict(self.OCT, fn="html", sel={"tab": "items"}), {"fn": "topHtml", "from": "2026-10-01", "to": "2026-10-31", "channels": ["marketplace"], "sel": {}})
         paid = sum(o[2] - o[4] for m in self.fx.net["sitegiant"]["months"] if m["month"] == "2026-10" for o in m["orders"])
         cost = sum(i["cost"] or 0 for i in view["items"])
-        said = [re.search(r"With them, SiteGiant's total is S\$([\d,.]+) net sale and S\$([\d,.]+) profit\.", h).groups() for h in (page, top)]
+        said = [re.search(r"With them, SiteGiant's total is S\$([\d,.]+) net sale and S\$([\d,.]+) profit\. The money paid without goods counts in the profit only\.", h).groups() for h in (page, top)]
         self.assertEqual(said[0], said[1])
         net, profit = [round(float(x.replace(",", "")) * 100) for x in said[0]]
         self.assertEqual(net, whole)
@@ -758,9 +758,20 @@ class WhatThePageSays(unittest.TestCase):
         for said in self.both(channel="all"):
             self.assertNotIn("With them", said, "the total on screen has the other channels too")
             self.assertIn("Sold without an item in AutoCount: S$50.00.", said)
-            self.assertIn("S$68.66 was paid for 1 order without goods", said)
+            self.assertIn("S$40.00 was paid for 1 order without goods", said)
         for said in self.both(ym="2026-09"):
             self.assertNotIn("Not in the total", said, "nothing is left out")
+
+    def test_with_a_brand_or_a_search_no_line_ends_on_the_months_total(self):
+        """The total on screen is then of the items picked alone."""
+        month = {"from": "2026-10-01", "to": "2026-10-31", "channels": ["marketplace"]}
+        picks = [dict(self.OCT, fn="html", sel=dict(sel, tab="items")) for sel in ({"brand": "ZZ BETA"}, {"query": "jacket"})] + [dict(month, fn="topHtml", query="jacket")]
+        for said in self.fx.run(*picks):
+            self.assertNotRegex(said, "With th(em|at), |Not in the total: ")
+            self.assertIn("Sold without an item in AutoCount: S$50.00. It is in no row and not in the total.", said)
+            self.assertIn("S$40.00 was paid for 1 order without goods, such as a lost parcel. It is not in the total.", said)
+        for said in self.fx.run(dict(self.OCT, fn="html", sel={"tab": "brands", "brand": "ZZ BETA", "query": "jacket"}), dict(self.OCT, fn="html", sel={"tab": "items", "query": " "}), dict(month, fn="topHtml", query=" ")):
+            self.assertIn("With them, SiteGiant's total is", said, "all brands, or an empty search: all of the month is in the total")
 
     def test_an_item_with_a_cost_on_only_some_sales_is_marked_on_its_row(self):
         self.fx.orders += [("Shopee", "HALF", "2026-10-15", [["CAP-ONE", 1, 0, 0, 1090, 0, 0, 100, 0, 0, 0, 0, 0, None], ["JACKET-M", 1, 0, 0, 10900, 0, 0, 100, 0, 0, 0, 0, 0, 4000]])]
@@ -800,7 +811,7 @@ class WhatThePageSays(unittest.TestCase):
         state, card, page = self.fx.run({"fn": "state"}, {"fn": "card", "number": "PART-RETURN"}, dict(self.OCT, fn="html", sel={"tab": "items"}), net=net)
         self.assertEqual(state["why"], "")
         self.assertIn("Divided by 1.08", card)
-        self.assertIn("S$69.30 paid for 1 order without goods", page)
+        self.assertIn("S$40.37 paid for 1 order without goods", page)
 
     def test_the_card_names_its_items(self):
         card = self.fx.run({"fn": "card", "number": "PART-RETURN"})[0]
@@ -892,7 +903,7 @@ class ItemMarginPages(unittest.TestCase):
         top, items, mg, nov, aug = self.fx.run(*calls)
         for h in (top, items):
             self.assertEqual(h.count("Sold without an item in AutoCount: S$50.00. It is in no row and not in the total."), 1)
-            self.assertEqual(h.count("S$68.66 was paid for 1 order without goods, such as a lost parcel. It is not in the total."), 1)
+            self.assertEqual(h.count("S$40.00 was paid for 1 order without goods, such as a lost parcel. It is not in the total."), 1)
             self.assertNotIn(">Default Item", h)
         self.assertNotIn("without an item", mg)
         self.assertIn("1 new order still uses AutoCount's fees.", nov)
@@ -939,7 +950,7 @@ class ItemMarginPages(unittest.TestCase):
         self.assertNotIn("our split", one)
         self.assertIn("Cancelled, without money.", cancelled)
         self.assertIn("Paid for a lost parcel", lost)
-        self.assertIn("S$74.84", lost)
+        self.assertIn("S$43.60", lost)
         self.assertIn("SiteGiant has no amounts for this order yet, so the vouchers and fees are AutoCount's.", new)
 
     def test_an_order_is_found_by_its_number_or_document(self):

@@ -244,7 +244,8 @@
     if (!market) top.push("AutoCount has no fees for " + v.channelLabel + ", so there is no Margin after fees here.");
     return top;
   }
-  /* facts(rows, shared, { from, to, keep(row), market: true when Shopee or Lazada is in the view }): what the total of these days and channels leaves out or still waits for. */
+  /* facts(rows, shared, { from, to, keep(row), market: true when Shopee or Lazada is in the view, picked: true when a search leaves
+   * rows out of the total }): what the total of these days and channels leaves out or still waits for. */
   function facts(r, sh, sel) {
     var inside = function (x) { return x.day >= sel.from && x.day <= sel.to && sel.keep(x); }, mine = r.list.filter(inside), codes = {}, noItem = { net: 0, units: 0, fees: 0 }, noCost = 0, all = { net: 0, profit: 0 }, gone = {};
     var f = { market: !!sel.market || sel.keep({ channel: BOTH, part: BOTH }) || mine.some(function (x) { return x.channel === BOTH; }), shopify: sel.keep({ channel: "shopify", part: "shopify" }), lazada: sel.keep({ channel: BOTH, part: "Lazada" }), shared: sh.on, why: sh.why, ref: sh.ref || "",
@@ -261,8 +262,8 @@
       f.siteOrders++;
       if (!o.lines.length && o.payout) { f.lost.orders++; f.lost.cents += Math.round(o.payout * 100 / (100 + sh.gst)); }
     });
-    // Only Shopee and Lazada in the total: it and what is in no row add up to all of SiteGiant's money.
-    f.whole = f.market && mine.every(function (x) { return x.channel === BOTH; }) ? { net: all.net, profit: all.profit + f.lost.cents } : null;
+    // Only Shopee and Lazada in the total, and all of their rows: it and what is in no row add up to all of SiteGiant's money.
+    f.whole = f.market && !sel.picked && mine.every(function (x) { return x.channel === BOTH; }) ? { net: all.net, profit: all.profit + f.lost.cents } : null;
     return Object.assign(f, { monthsGone: Object.keys(gone).sort(), noItem: noItem, noCost: { net: noCost, codes: Object.keys(codes).sort() } });
   }
   var GAPS = { before: "oldOrders", month: "monthOrders", "new": "newOrders" };
@@ -293,7 +294,8 @@
     if (f.noCost.codes.length) out.push("No cost in AutoCount for " + many(f.noCost.codes.length, "item", "items") + ", " + s(f.noCost.net) + " of sales: " + f.noCost.codes.slice(0, 5).join(", ") + (f.noCost.codes.length > 5 ? " and more" : "") + ". The margin of the total reads a little too high.");
     var lost = f.lost.orders ? " paid for " + many(f.lost.orders, "order", "orders") + " without goods, such as a lost parcel" : "";
     if (f.whole) {
-      if (f.noItem.net || lost) out.push("Not in the total: " + [f.noItem.net ? s(f.noItem.net) + " sold without an item in AutoCount" : "", lost ? s(f.lost.cents) + lost : ""].filter(Boolean).join(" and ") + ". With " + (f.noItem.net && lost ? "them" : "that") + ", " + (f.newOrders || f.oldOrders || f.monthOrders ? "the total" : "SiteGiant's total") + " is " + s(f.whole.net) + " net sale and " + s(f.whole.profit) + " profit.");
+      if (f.noItem.net || lost) out.push("Not in the total: " + [f.noItem.net ? s(f.noItem.net) + " sold without an item in AutoCount" : "", lost ? s(f.lost.cents) + lost : ""].filter(Boolean).join(" and ") + ". With " + (f.noItem.net && lost ? "them" : "that") + ", " + (f.newOrders || f.oldOrders || f.monthOrders ? "the total" : "SiteGiant's total") + " is " + s(f.whole.net) + " net sale and " + s(f.whole.profit) + " profit." +
+        (lost ? " The money paid without goods counts in the profit only." : ""));
       return out;
     }
     if (f.noItem.net) out.push("Sold without an item in AutoCount: " + s(f.noItem.net) + ". It is in no row and not in the total.");
@@ -519,7 +521,7 @@
   /* html(view, { tab: "items" or "brands", query, brand, sort, dir, open: an item code, order: a place in shared.orders },
    * ui) -> the whole view. The guide stands closed at the top. */
   function html(v, sel, ui) {
-    var tab = sel.tab === "brands" ? "brands" : "items", body;
+    var tab = sel.tab === "brands" ? "brands" : "items", picked = tab === "items" && (sel.brand || String(sel.query || "").trim()), body;
     if (tab === "items") body = itemTable(v, sel, ui);
     else if (v.together) body = brandTable(v, v.together.brands, v.together.total, { id: "brandsAll", title: "All channels together", sheet: "Brands, " + v.label, where: "any channel", fees: v.hasFeed, feesLater: true }, ui) + byChannelTable(v, ui);
     else {
@@ -527,7 +529,7 @@
       body = body.length > 1 ? '<div class="pair">' + body.join("") + "</div>" : body[0];
     }
     return '<div class="panel-head"><div><h2>Items and brands, ' + ui.esc(v.label) + " \u00b7 " + ui.esc(v.channelLabel) + "</h2></div>" + ui.seg("data-itab", [["items", "Items"], ["brands", "Brands"]], tab, "Show") + "</div>" + ui.guide() +
-      notes(v, tab).map(function (t) { return '<p class="facts">' + ui.esc(t) + "</p>"; }).join("") + '<div data-ipanel="' + tab + '">' + body + under(v.facts, ui) + "</div>";
+      notes(v, tab).map(function (t) { return '<p class="facts">' + ui.esc(t) + "</p>"; }).join("") + '<div data-ipanel="' + tab + '">' + body + under(picked ? Object.assign({}, v.facts, { whole: null }) : v.facts, ui) + "</div>";
   }
 
   return { ALL: ALL, BOTH: BOTH, NO_BRAND: NO_BRAND, channels: channels, view: view, rows: rows, catalogue: catalogue, itemRows: itemRows, brandNames: brandNames, notes: notes, facts: facts, lines: lines, waiting: waiting, under: under, snapshot: snapshot, html: html,
