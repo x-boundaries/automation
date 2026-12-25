@@ -1,5 +1,9 @@
 # EnergyGrid v4: native Claude connector bridge and controlled UAT
 
+**Live state (25 Dec 2026):** the Claude session described here is retired. The
+[Claude-free daily run](native_daily_claude_free.md) replaced it on 19 Oct 2026 and uses the same Core. This page
+stays as the Core's contract and the record of that route.
+
 Status: #226 V3 G1 Core-to-UAT build (Web #226:6165246771), updated for the owner decisions in Web
 #226:6167661750 (user-facing archive name), #226:6168033136 (email is optional, Drive is Core success)
 and #226:6168238127 (success and failure notifications; flat Drive folder). This document adds a

@@ -2,8 +2,10 @@
 
 Hardening for the shipped Claude-free daily run (#226, closed). This keeps clean daily run evidence for 90
 complete days, then removes it safely. Every incident or doubtful run is kept and archived privately.
-**Source and offline tests only.** Nothing here is installed, scheduled or run on the owner PC until a
-separate, owner-approved administrator install (section 6).
+
+**Status (25 Dec 2026):** live on the owner PC since 20 Oct 2026. Task `\XB\EnergyGrid Run Evidence Retention`
+runs every day at 19:30 SGT with `-Apply`. Up to 24 Dec 2026 it had no errors and removed or archived nothing: the
+first clean run passes 90 complete days in January 2027.
 
 | File | Role |
 |---|---|
@@ -203,7 +205,10 @@ evidence is the summary line only.
 | Archive staging | Staging is removed and the archive is redone and verified before any prune. |
 | Log compaction | The temp file is removed. The old segment was whole the whole time, and it is compacted again. |
 
-## 6. Proposed protected installation (NOT authorised by the source PR)
+## 6. Protected installation (done 20 Oct 2026)
+
+The steps stay as the record, and for a reinstall. Two things differ on the owner PC: the task runs at 19:30 SGT,
+not 19:00, and the separate dry-run period of step 7 was skipped with the owner's approval.
 
 Each step needs its own owner grant naming the target and the effect.
 

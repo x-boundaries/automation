@@ -1,13 +1,13 @@
 # EnergyGrid local n8n run monitor
 
-**Status (20 November 2026, #288 T1):** the source export now sends alerts by **email** through the shared `XB Ops Alert Email` workflow (system `ENERGYGRID`), by the owner's 19 Nov 2026 choice "stick purely to email notifications". The live copy on the owner's same-PC n8n (installed 16 October 2026, #226) still sends by Telegram until the separately approved live step E1 updates it from this export, and E2 sends one synthetic test email. The source export stays import-safe (no credentials or addresses, `ENABLE_OWNER_ALERTS = false`, the sender workflow ID as `REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID`). It creates **no** Drive upload/download logic, no billing database migration, no external watchdog and no model usage, and it does not change the EnergyGrid Core.
+**Status (20 November 2026, #288 T1):** the source export now sends alerts by **email** through the shared `XB Ops Alert Email` workflow (system `ENERGYGRID`), by the owner's 19 Nov 2026 choice "stick purely to email notifications". **Live state (25 Dec 2026):** the live copy on the owner's same-PC n8n (installed 16 October 2026, #226) is on. It sends by email since 20 Nov 2026 (steps E1 and E2 done), records failed runs in the error log since 21 Nov 2026, sends table-first emails since 14 Dec 2026, and has the subjects below since 24 Dec 2026. Telegram is no longer used. The source export stays import-safe (no credentials or addresses, `ENABLE_OWNER_ALERTS = false`, the sender workflow ID as `REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID`). It creates **no** Drive upload/download logic, no billing database migration, no external watchdog and no model usage, and it does not change the EnergyGrid Core.
 
 ## Owner design: one sender per message
 
 - **EnergyGrid Core (daily native task, 11:30 SGT)** keeps sending every bill email it sends today: success emails and failure emails, deduplicated inside the Core, through `EnergyGrid - Owner Email`. This path is unchanged.
 - **n8n** emails the owner through `XB Ops Alert Email` only for what the Core cannot report about itself:
-  - no completed run report by **14:00 SGT** while n8n was already running before the **11:30** task (task missed, crashed, stopped early, report withheld or refused): `[XB alert] EnergyGrid daily run report missing` (ERROR, key `run_report_missing`);
-  - a bill still **PENDING** after a finished run: `[XB alert] EnergyGrid EB Bill still pending` or `[XB alert] EnergyGrid Tenant Bill still pending` (WARN, key `bill_pending:EB_BILL` or `bill_pending:TENANT_BILL`).
+  - no completed run report by **14:00 SGT** while n8n was already running before the **11:30** task (task missed, crashed, stopped early, report withheld or refused): `[ EnergyGrid ] Daily Run Report Missing` (ERROR, key `run_report_missing`);
+  - a bill still **PENDING** after a finished run: `[ EnergyGrid ] EB Bill Still Pending` or `[ EnergyGrid ] Tenant Bill Still Pending` (WARN, key `bill_pending:EB_BILL` or `bill_pending:TENANT_BILL`).
 - **Email shape (table-first, December 2026):** each alert is a `report` the sender renders. The subject is the outcome and is the same for every alert of one problem (no run, date or reference in it, so a mail filter or thread keeps working). Under it: the status badge, one top line (the date for a missed run), one table row (What / Status / Action), the sender's fixed `Next: Forward this email to Claude.`, and one small-print note (run and reference, or the false-alarm hint and runbook). `lines` carries one line per table row, the text-only fallback the sender uses if the HTML cannot be built (`render_failed`).
 - A stream reported as **FAILURE** is recorded in n8n's incident state but never alerted, because the Core already emails it. There is therefore no second sender for any message and no old-sender cutover.
 - PC shut down or n8n stopped across the check: no alert, by owner choice.
@@ -71,7 +71,7 @@ No message text, description, stack, context, node parameter, header or report b
 
 **Rows are kept** until removed by hand. A normal day writes none; a broken schedule path writes up to 288 a day, which the health check shows the next morning. After the cause is fixed, the owner may delete that day's rows in the Data Table view.
 
-### Live steps (later, each with its own owner OK)
+### Live steps (done 21 Nov 2026)
 
 Server PC n8n only, local API `http://127.0.0.1:5678/api/v1`. Nothing here was done by the PR that added it. Each step needs the owner's OK words for that step, given in the chat that runs it.
 
@@ -88,6 +88,8 @@ Server PC n8n only, local API `http://127.0.0.1:5678/api/v1`. Nothing here was d
 | M5 | Update `XB Daily Health` from its merged export (new `Read Monitor Error Log` node and the `WATCH` entries for the monitor and the error log), keeping its private values; read back. See [daily_health_check.md](../../docs/daily_health_check.md). | Re-apply its backup. |
 
 ## Table-first email: live step
+
+**Status:** done on 14 Dec 2026, the error log first, both read back. The steps stay as the record.
 
 Server PC n8n only, local API `http://127.0.0.1:5678/api/v1`. Run only **after** `XB Ops Alert Email` is live with the `report` input (live step L3 of the shared-sender change, read back `activeVersionId` = `versionId` there): an older sender refuses the sixth field (`OPS_ALERT_KEYS`), so every alert would fail the run with `EG_MONITOR_ALERT_NOT_SENT` and no email would go out. Needs the owner's OK for this exact step (both workflows). Run it outside 11:10-14:30 SGT so the daily report and the missed-run check are not in flight. Never print a secret or a workflow ID: compare by sha256.
 
