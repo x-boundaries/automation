@@ -728,6 +728,12 @@ class EmailRenderTests(unittest.TestCase):
         self.assertNotIn("padding:8px 4px", close)
         self.assertIn("padding:8px 4px", small)
         self.assertIn('<span style="white-space:nowrap">S$10,000.00</span>', small)
+        # The indent of an item row counts: the same words fit without it.
+        flat = table("M" * 14, "1" * 11, right=(1,))
+        flat, item = (out["html"] for out in self.call(("xbRenderReport", flat, BRIEF_CTX),
+                                                       ("xbRenderReport", change_rows(flat, 0, style="item"), BRIEF_CTX)))
+        self.assertIn("padding:8px 8px", flat)
+        self.assertIn("padding:6px 4px;border", item)
         # Amounts that no phone has room for: they break before the email gets wider than the screen.
         self.assertIn("S$1,000,000,000.00", joined(never))
 
