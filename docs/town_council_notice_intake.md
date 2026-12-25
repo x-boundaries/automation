@@ -2,7 +2,7 @@
 
 Export: [`n8n-workflows/town_council_notice_intake.workflow.json`](../n8n-workflows/town_council_notice_intake.workflow.json), live name `Town Council Notices - Email To Drive`.
 
-**Status (24 Dec 2026):** built, off. This repository copy is inactive and holds no login or private value. The n8n copy was updated to this version on 24 Dec 2026 and is switched off. It has its logins and most settings, but not the parent folder and year path, and it refuses to run until they are filled. A trial with test copies passed the same day, before the year folders were added. Each live step below needs the owner's own OK.
+**Status (25 Dec 2026):** built, off. This repository copy is inactive and holds no login or private value. Since 24 Dec 2026 n8n holds the first version with year folders, switched off and never run; a trial with test copies passed that day, on the version before it. This repository copy is newer (oldest first, one stopped email does not stop the others, a stored copy is checked before it counts): the [live update](#live-update-to-this-version) brings n8n to it. n8n's copy has its logins and settings except the parent folder and year path, and refuses to run until those two are filled. Each live step below needs the owner's own OK.
 
 ## What it does
 
@@ -49,7 +49,8 @@ Only Gmail's own top `Authentication-Results` header (from `mx.google.com`) coun
 Every stored file carries Drive properties: `tcNoticeKey`, `tcStatus` (`FILED` or `REVIEW`), `tcGmailId`, and for filed PDFs `tcSha256` and `tcMonth`. The key of a filed PDF is `<YYYY-MM>-<first 16 characters of its SHA-256>`; a review note's key is `review-<Gmail message id>`. Before storing, the workflow searches Drive:
 
 - the same PDF is filed once, however many times it is forwarded;
-- a different PDF for a month that already has a filed notice (a corrected notice) is filed again with ` (2)`, ` (3)` ... in the name, and no email is sent about it;
+- a stored PDF counts only when Google's checksum of the file equals the fingerprint kept with it. So a copy that Google stored but the workflow could not check (the run stopped after the upload) is checked by the next run: a sound copy counts, and next to any other one the notice is stored again, under the same name. A person then puts the bad copy in the bin (see [Recovery](#recovery));
+- a different PDF for a month that already has a filed notice (a corrected notice) is filed again with ` (2)`, ` (3)` ... in the name, and no email is sent about it. Emails are handled oldest first, so the first notice keeps the plain name, also when both waited for their year folder (only a correction that arrives after the folder was made, but before the morning look, is filed ahead of the first one);
 - a review note is written once per email.
 
 Emails are handled one at a time, so normally two copies in the same minute are filed once. Drive search is not guaranteed to show a file created seconds earlier, so on a rare occasion a second copy can still be filed (possibly under the same name). It is harmless: delete the extra copy.
@@ -70,15 +71,18 @@ Once a notice or a review note is stored and read back, the email in the intake 
 - **Labels by name:** settings hold label names, never ids. Each email's run lists the mailbox's labels (`List Mailbox Labels`), matches each name (exactly, else the same name in another case), creates a missing one once (`Create Gmail Label`), then makes one modify call (`Label And Archive Email`) and checks Gmail's answer (`Check Labels Applied`).
 - **Never:** marks the email read, deletes or trashes it, removes any label other than `INBOX` (and only when archiving), or labels any other email.
 - **Trial copy:** one `INTAKE_TRIAL` email through `XB Accounts Notice Email` (`Send Trial Copy`). It always goes to that sub-workflow's test recipient (the operations inbox), whatever its `test_mode` or `live_kinds` say. Six fixed lines: source `TC`, result `FILED` or `REVIEW`, month, `Invoice number: none`, the Drive link of the stored file, and the Gmail message id (last 3 characters). No amounts. The month is in capitals there (`NOV 2026`): the sub-workflow accepts only that form. The ref is `trial:tc-<Gmail message id>`, so the same email run again is held as `NOTICE_DUPLICATE` and counts as done. Contract: [accounts_notice_email.md](accounts_notice_email.md) (Intake trial copy).
-- **Duplicates:** an email whose PDF or review note is already in Drive (`ALREADY_FILED` or `ALREADY_IN_DRIVE`) stores nothing, so it gets no labels, no archive and no trial copy. Label it by hand if wanted.
+- **Duplicates:** an email whose PDF or review note is already in Drive (`ALREADY_FILED` or `ALREADY_IN_DRIVE`) stores nothing and gets no trial copy, but does get its labels and archive step: an earlier run may have stopped before them.
 - **A problem here never stops the batch.** A failed label list, label create, modify call or unconfirmed answer is noted as a label problem; a trial copy that is not `sent` (or held as `NOTICE_DUPLICATE`) is noted as a trial copy problem. The other emails of the check carry on. After the batch, `Report Problems After Filing` sends one `TC-NOTICE` alert and the run ends as failed:
 
 | Key | Meaning |
 | --- | --- |
 | `run_failed:gmail_label_failed` | At least one email was filed but not labelled or archived (a trial copy problem may be listed too). |
 | `run_failed:trial_copy_failed` | Every email was labelled, but at least one trial copy was not sent. |
+| `run_failed:waiting_label_stayed` | Every email was handled, but a waiting label could not be taken off. Nothing to do: the next morning takes it off by itself. |
 
-The alert lists the affected Gmail message ids by their last 3 characters only (at most 10, then "and N more"). What to do: nothing needs filing again. Label those emails by hand in the intake mailbox (archive only the ones filed without review), then check the intake mailbox Gmail credential (it needs the `gmail.modify` and `gmail.labels` scopes, which n8n's Gmail OAuth2 credential asks for at sign-in) and `XB Accounts Notice Email` (does it accept `INTAKE_TRIAL`?).
+The same alert also names emails that could not be handled at all (see [Failures](#failures)); their cause then gives the key.
+
+The alert lists the affected Gmail message ids by their last 3 characters only (at most 10, then "and N more"). What to do: nothing needs filing again. Emails of the morning look keep their waiting label, and the next morning labels and archives them by itself (the alert says so). Label new emails by hand in the intake mailbox (archive only the ones filed without review). Then check the intake mailbox Gmail credential (it needs the `gmail.modify` and `gmail.labels` scopes, which n8n's Gmail OAuth2 credential asks for at sign-in) and `XB Accounts Notice Email` (does it accept `INTAKE_TRIAL`?).
 
 ## Year folders
 
@@ -113,9 +117,11 @@ The workflow looks for the folder just before it stores the bill. If a folder on
 
 Every morning at 08:30 SGT the workflow takes the emails with that label (at most 100) through the same steps again. A filed bill gets its normal labels, is archived and loses the waiting label. While the folder is still not ready, one alert comes each morning. The monthly check on the 18th may also alert while a notice waits, because nothing is in Drive yet.
 
+- **Oldest first:** the emails of one look, waiting or new, are handled in the order they arrived.
+- **One that cannot be handled does not stop the others.** It keeps the waiting label and is tried again the next morning. So does an email that was filed but did not get its labels or its archive step: the next morning puts that right and stores nothing twice.
 - **Hand an email in again:** put the label `Automation/Town Council/Waiting for year folder` on it in Gmail. The next morning the workflow handles it like a new one; a bill already in Drive is not stored twice.
 - **Filed a waiting bill by hand?** Take the label `Automation/Town Council/Waiting for year folder` off its email. The workflow does not know a file that a person saved, so with the label on it files a second copy once the folder is ready.
-- **A Google fault is not a missing folder.** If Drive does not answer or gives an incomplete list, the run stops with the failure alert, as for any other Drive step. The alert codes are `drive_search_failed`, `waiting_not_noted`, `waiting_look_failed` and `waiting_label_stayed`.
+- **A Google fault is not a missing folder.** If Drive does not answer or gives an incomplete list, that email stops and the run ends in the failure alert, as for any other Drive step. The alert codes are `drive_search_failed`, `waiting_not_noted`, `waiting_look_failed` and `waiting_label_stayed`.
 - **Already filed** still works across years and folders: the duplicate check looks for the bill's own mark in the whole Drive, not in one folder. A bill filed before this change counts too.
 
 ### Every January
@@ -129,7 +135,7 @@ Its own live step, with the owner's OK, while the workflow is switched off. Fold
 1. **Look first:** in Drive, note the parent folder, the exact name of each level down to this year's folder, and that the n8n Drive account has Editor access to the parent. If it does not, the folder's owner shares it first.
 2. **Back up** the live `Town Council Notices - Email To Drive` (n8n's local API) and note its sha256.
 3. **Drift check:** compare the backup with the export it was last updated from. Only the settings, credentials, sub-workflow ids and error workflow may differ. Anything else: stop and report.
-4. **Update** from the merged export, still inactive. Carry over every setting that still exists, the credentials and the sub-workflow ids. New: `bills_parent_folder_id`, `year_folder_path` and the waiting label name (its default is fine). The old single folder setting is gone. Bind the new steps:
+4. **Update** from the merged export, still inactive. Carry over every setting that still exists, the credentials and the sub-workflow ids, and fill `bills_parent_folder_id` and `year_folder_path`. The version n8n holds since 24 Dec 2026 already has the bindings below, and the newer steps need none. Only an older copy needs them bound now:
    - Gmail credential: `Make Waiting Label`, `Read Labels For Waiting Bill`, `Put On Waiting Label`, `List Labels For Daily Look`, `List Waiting Emails`, `Take Off Waiting Label`.
    - Drive credential: `Open Parent Folder`, `Look For Year Folder`.
    - The `XB Ops Alert Email` id: `Send Waiting Alert`.
@@ -139,9 +145,13 @@ Its own live step, with the owner's OK, while the workflow is switched off. Fold
 
 ## Failures
 
-A Gmail or Drive step that fails after its retries, a setting still left as `REPLACE_WITH_...`, an incomplete duplicate check, an upload that is not confirmed or a read-back mismatch stops the run. The workflow then:
+A Gmail or Drive step that fails after its retries, a setting still left as `REPLACE_WITH_...`, an incomplete duplicate check, an upload that is not confirmed or a read-back mismatch stops that email: it is noted (`Note Stopped Email`) and the next email is handled. Only the steps that serve the whole run (the look for waiting notices, the monthly check) stop it at once.
 
-1. sends one alert through the shared `XB Ops Alert Email` sub-workflow: system `TC-NOTICE`, severity `ERROR`, subject `[XB alert] TC-NOTICE ERROR run_failed:<code>`, fixed lines only (no amounts, no reference number, no email text);
+**A step n8n could not run** (its task runner is busy, too slow or out of memory) does not show as an error: n8n hands that step's input on to the next one. So each step acts only on a result it was really given, and an email without one is named in the alert (`no_result`). If the runner stays down, the steps that build the alert cannot run either: then only the failed execution shows it.
+
+At the end the workflow:
+
+1. sends one alert through the shared `XB Ops Alert Email` sub-workflow: system `TC-NOTICE`, severity `ERROR`, subject `[XB alert] TC-NOTICE ERROR run_failed:<code>`, fixed lines only: the last 3 characters of each stopped email's Gmail id with the cause, and what to do (no amounts, no reference number, no email text). Emails stopped by different causes share one alert, with the key `run_failed:several_causes`;
 2. ends the run as failed. Failed executions are kept (`saveDataErrorExecution: all`); successful runs keep no email data.
 
 | Code | Meaning |
@@ -153,11 +163,12 @@ A Gmail or Drive step that fails after its retries, a setting still left as `REP
 | `drive_upload_failed` | Drive did not open or confirm the upload, or the file could not be read back. |
 | `drive_readback_mismatch` | The stored file does not match what was sent. |
 | `internal_fault` | The PDF and its fingerprint did not arrive together (`Keep PDF With Fingerprint`, or the check after it), or a notice reached the folder step without a month. A fault in the workflow, not in the email: report it. Nothing was filed for that email. |
-| `waiting_not_noted` | A notice has no year folder ready, and it could not be labelled as waiting or its alert was not sent. Nothing was filed: check the folder, then run the email again. |
+| `no_result` | n8n could not run a step (its task runner was busy, too slow or out of memory), so there was no result to act on. The notice may be in Drive already; running the email again stores nothing twice. |
+| `waiting_not_noted` | A notice has no year folder ready, and it could not be labelled as waiting or its alert was not sent. Nothing was filed: check the folder. An email that already had the waiting label is tried again the next morning; run a new one again. |
 | `waiting_look_failed` | The 08:30 look for waiting notices could not read the mailbox. The next morning looks again. |
 | `waiting_label_stayed` | The waiting label could not be taken off an email that no longer waits. Every email of that run was handled, so nothing needs filing or running again. The next morning takes the label off by itself. |
 | `step_failed` | Any other step stopped on an unexpected error. |
-| `monthly_check_failed` | The monthly check on the 18th could not search Drive (`TC_MONTHLY_CHECK_FAILED`). |
+| `monthly_check_failed` | The monthly check on the 18th could not search Drive, or gave no result (`TC_MONTHLY_CHECK_FAILED`). |
 
 The monthly check has one more alert, with the key `no_notice_this_month` (code `TC_NO_NOTICE_THIS_MONTH`): by the 18th, no notice was filed and no review note was written this month. Its lines name the likely causes and point to "Missing notice" below.
 
@@ -170,11 +181,11 @@ Some failures never reach a run's own alert:
 
 ### Recovery
 
-The Gmail Trigger does not offer an email again after a failed run, and a failure on one email also stops the rest of that minute's emails.
+The alert names each email that was not handled by the last 3 characters of its Gmail id; the others of that run were handled. An email of the morning look keeps its waiting label and is tried again the next morning, so for that one fix the cause (steps 1 and 2) and stop there. The Gmail Trigger does not offer a new email again.
 
-1. Open the failed execution in n8n and read the error on the red node. Each message starts with its code (for example `TC_DRIVE_SEARCH_FAILED:`) and says what to check.
+1. Open the failed execution in n8n, click `Note Stopped Email` and read the error on its input. Each message starts with its code (for example `TC_DRIVE_SEARCH_FAILED:`) and says what to check.
 2. Fix the cause (for example reconnect the Google credential, or fill in Intake Settings).
-3. In the failed execution, click its first node (`Watch Mailbox For Town Council Notices`) and copy the email's `id`. Open the workflow, put it in `Email To Run Again`, and click `Execute workflow` on `Run Again For One Email`. It runs the same steps for that one email, and a notice already in Drive is not stored twice. If the read-back had failed, first look in the folder for a half-stored copy and remove it. Repeat for any other email of the same minute.
+3. In the failed execution, click its first node (`Watch Mailbox For Town Council Notices`) and copy the `id` of the email that ends in the 3 characters of the alert. Open the workflow, put it in `Email To Run Again`, and click `Execute workflow` on `Run Again For One Email`. It runs the same steps for that one email, and a notice already in Drive is not stored twice. If it stopped after the upload, a copy may be in the folder already. The next run checks it: a sound copy counts as filed, and next to a bad one it stores the notice again. **To remove a half-stored copy, put it in the bin with the Google account of the workflow.** Taking it out of the folder with another account is not enough: Drive then still holds the file, and a sound copy still counts as filed. Repeat for any other email the alert names.
 4. Put the placeholder back (`REPLACE_WITH_GMAIL_MESSAGE_ID`) and save.
 5. Only if running it again is not possible, file the notice by hand: save its PDF in the folder of the notice's year as `<Mon YYYY> - Town Council - S&CC Tax Invoice - <original file name>.pdf`, and take the waiting label off its email if it is there.
 6. Delete the failed execution once the email is handled: it holds that email's content.
@@ -229,7 +240,7 @@ The intake mailbox is the operations inbox today; the accounts inbox may take ov
 - **S0:** the intake mailbox's Gmail credential exists (name and type), and the live `XB Accounts Notice Email` accepts `INTAKE_TRIAL` and `XB Ops Alert Email` accepts `TC-NOTICE`. Both did on 24 Dec 2026, so S0b and A-L3 are done; repeat them only if this check fails.
 - **S0b (done; only if S0 fails):** back up the live `XB Accounts Notice Email` and update it from the merged export so it accepts `INTAKE_TRIAL`, keeping every private value, `test_mode`, `live_kinds` and its published state. Read back: the diff is the kind list, its checks and the two notes only (see [accounts_notice_email.md](accounts_notice_email.md), "Live steps" step 6). Rollback: restore the backup.
 - **Trial:** the [trial with test copies](simba_invoice_intake.md#trial-with-test-copies), undone before the switch-on.
-- **S2 / S5:** update the inactive import from the merged export (73 nodes), keeping its settings and credentials (what is new: [Year folders](#live-update-to-this-version)). Intake Settings `trial_copy` = true, `gmail_label` = `Automation/Town Council`, `review_label` = `Automation/Needs review`; the intake mailbox's Gmail credential on every Gmail node, the label nodes included (`List Mailbox Labels`, `Create Gmail Label`, `Label And Archive Email`); `Send Trial Copy` gets the id of `XB Accounts Notice Email`.
+- **S2 / S5:** update the inactive import from the merged export (78 nodes), keeping its settings and credentials (what is new: [Year folders](#live-update-to-this-version)). Intake Settings `trial_copy` = true, `gmail_label` = `Automation/Town Council`, `review_label` = `Automation/Needs review`; the intake mailbox's Gmail credential on every Gmail node, the label nodes included (`List Mailbox Labels`, `Create Gmail Label`, `Label And Archive Email`); `Send Trial Copy` gets the id of `XB Accounts Notice Email`.
 - **S8:** the daily health entries for this workflow and for the consignment check get their ids. Set the id in place in the live copy's existing `WATCH` list (no re-import). A re-import of `XB Daily Health` from main needs the daily health step HS1 (watching the nightly AC2 sales extract) first; it looks done (24 Dec 2026), so confirm it before relying on that.
 - **Pass:** one `INTAKE_TRIAL` email in the operations inbox per email acted on; the email is labelled in the intake mailbox, and archived when filed.
 
@@ -243,7 +254,7 @@ These cannot be proven offline:
 - The intake mailbox's Gmail credential may list, create and apply labels: the first filed notice is labelled `Automation/Town Council` and archived, with no `run_failed:gmail_label_failed` alert.
 - The first monthly check on the 18th after activation finds that month's notice (or its review note) and ends quietly, with no alert. If activation comes after the 10th, the first check may alert `no_notice_this_month` simply because that month's notice arrived before activation: then confirm it was filed by hand.
 - Checked in a separate n8n 3.6.4 with made-up mail (24 Dec 2026): `$('Node').first()` gives the current email's data, and `Keep PDF With Fingerprint` puts the PDF back after the Crypto step, which leaves the file behind. A made-up notice was filed, labelled and archived; the same notice again, and `Run Again For One Email`, stored nothing new.
-- Checked in a separate n8n 3.6.4 with made-up mail and no network (24 Dec 2026): a notice whose folder was missing waited, with one alert. Nothing was stored while the folder was missing. Once it existed, the next look filed the bill in its own year and took the waiting label off; the same mail again stored nothing new. Still to see with real Drive: the parent folder opens for the n8n account, and Drive lists the folders below it.
+- Checked in a separate n8n 3.6.4 with made-up mail and no network (24 Dec 2026): a notice whose folder was missing waited, with one alert. Nothing was stored while the folder was missing. Once it existed, the next look filed the bill in its own year and took the waiting label off; the same mail again stored nothing new. That was the version n8n holds since 24 Dec 2026; the newer rules (oldest first, one stopped email, a copy that could not be checked) are proven offline only, on whole runs with made-up answers. Still to see with real Drive: the parent folder opens for the n8n account, and Drive lists the folders below it.
 
 ## Not covered
 

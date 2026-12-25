@@ -112,8 +112,9 @@
     return rows.concat(pins).map(function (r) { return r.i; });
   }
 
-  /* nextDir(current, col): a click on a column title sorts it ascending, a second click descending, then back. */
-  function nextDir(current, col) { return current && current.col === col && current.dir === 1 ? -1 : 1; }
+  /* nextDir(current, col, kind): the first press on a figure column shows the biggest first, on a name or a date column
+   * A or the earliest first (#292 row 130); each further press on the same title turns it round. */
+  function nextDir(current, col, kind) { return current && current.col === col ? -current.dir : kind === "num" ? -1 : 1; }
 
   /* needsAll([{hidden, total}]): true when a table with a Total starts short. The Total covers the rows that do not
    * show too, so the file holds every row, whatever is showing; without a Total the file is what shows. */

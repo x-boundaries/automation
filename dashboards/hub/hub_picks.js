@@ -5,15 +5,17 @@
  *
  * Owner, 24 Dec 2026: every filter that has an "All" choice opens on All. Each of them is one line of FILTERS, and the
  * page takes its first choice (option, options), its start (start) and its way back to All (all, clear) from that line,
- * so they cannot differ. A picker without an All (a month, a season, a period of Sizes and colours) is not here: the
+ * so they cannot differ. The one exception is the channel of Items and brands: it opens on Shopee and Lazada, because
+ * the steps of the margin are theirs (owner, INT-AUT520-030); All is still its first choice. A picker without an All (a month, a season, a period of Sizes and colours) is not here: the
  * page sets its start itself, in rest.
  *
- *   start("state" | "top", rest) -> what the page opens with: rest and the All of each filter kept there. A rest that
+ *   start("state" | "top", rest) -> what the page opens with: rest and the start of each filter kept there. A rest that
  *                             sets a listed filter itself is refused (pick_owned), so the page cannot open on it.
  *   option(id)             -> { value, label } of the All choice
  *   options(id, list)      -> the filter's list with that choice first, once (a filter of several picks, whose All is
  *                             an empty list, shows option(id).label instead)
  *   clear(picks, ids)      -> picks, with those filters back on All
+ *   fromHome(picks)        -> picks, as a page opened from Home starts: every channel and both platforms
  *   settleBuying(picks, items, channels) -> picks, with each Buying pick that the items no longer hold back on All
  */
 (function (root, factory) {
@@ -23,11 +25,11 @@
   else root.XBHubPicks = api;
 })(typeof self !== "undefined" ? self : this, function () {
   "use strict";
-  // Filter id: [the page's object that holds the pick, its name there, the value of All, the words of All].
+  // Filter id: [the page's object that holds the pick, its name there, the value of All, the words of All, what it opens on when that is not All].
   var FILTERS = {
     channels: ["state", "channels", [], "All channels"],
     platform: ["state", "platform", "all", "Shopee and Lazada"],
-    iChan: ["state", "iChan", "all", "All channels"],
+    iChan: ["state", "iChan", "all", "All channels", "marketplace"],
     iBrand: ["state", "itemBrand", "", "All brands"],
     tChans: ["top", "chans", [], "All channels"],
     hYear: ["state", "hYear", "", "All years"],
@@ -50,7 +52,7 @@
     IDS.forEach(function (id) {
       if (FILTERS[id][0] !== holder) return;
       if (Object.prototype.hasOwnProperty.call(out, FILTERS[id][1])) { var e = new Error("the start of " + id + " comes from hub_picks.js"); e.code = "pick_owned"; throw e; }
-      out[FILTERS[id][1]] = all(id);
+      out[FILTERS[id][1]] = FILTERS[id][4] || all(id);
     });
     return out;
   }
@@ -59,6 +61,9 @@
     return [Object.assign({}, own, o)].concat(list.filter(function (x) { return x.value !== o.value; }));
   }
   function clear(picks, ids) { ids.forEach(function (id) { picks[FILTERS[id][1]] = all(id); }); return picks; }
+
+  // Home speaks of the whole company, so what its Open buttons open does too, whatever was picked on another page.
+  function fromHome(picks) { return clear(picks, ["channels", "platform"]); }
 
   function same(a, b) { return String(a || "").toUpperCase() === String(b || "").toUpperCase(); }
   // Brand, gender, category and style narrow each other in this order. A brand that is gone takes the picks under it along.
@@ -74,5 +79,5 @@
     if (channels.indexOf(picks.bChan) < 0) picks.bChan = all("bChan");
     return picks;
   }
-  return { IDS: IDS, all: all, where: where, option: option, options: options, start: start, clear: clear, settleBuying: settleBuying };
+  return { IDS: IDS, all: all, where: where, option: option, options: options, start: start, clear: clear, fromHome: fromHome, settleBuying: settleBuying };
 });
