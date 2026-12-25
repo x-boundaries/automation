@@ -480,7 +480,7 @@ class MissedMatchEmailTests(unittest.TestCase):
             "match_second_candidate": "They fit, but so does another record",
             "match_record_not_active": "Shop record inactive or of another type",
             "match_record_ours": "The sync made a record for one of them before",
-            "match_linked_record_gone": "The linked shop record is inactive or gone",
+            "match_linked_record_gone": "The record one is linked to is inactive or gone",
         }
         self.assertEqual(tuple(why), member_match.QUESTION_CODES)
         first = {"match_record_not_active": "Same person: staff correct the shop record first. If not: ",
@@ -556,7 +556,7 @@ class MissedMatchEmailTests(unittest.TestCase):
                 row = next(row for row in report["sections"][0]["rows"] if row["cells"][3].endswith(ref))
                 self.assertEqual((row["cells"], row["tag"]), ([
                     "Sign-up ***001, number on member *******001", "TO DO", "Signed up 3 Dec 2026. No member was made: the mobile is on another member",
-                    "Staff: free the number, then key this person's own member. Not needed: DONE " + ref], "sign_up_without_member"))
+                    "Staff: free the number, key their own member (same number: forward to Claude). Not needed: DONE " + ref], "sign_up_without_member"))
                 self.assertIs(result["sub"]["checked"]["valid"], True, result["sub"])
                 self.assertEqual((result["sub"]["subject"], result["sub"]["render_code"]), (alert_subject("MEMBER-SYNC", title), ""))
                 self.assertIn("DONE " + ref, mail_parts(result["sub"]["raw"])[1])

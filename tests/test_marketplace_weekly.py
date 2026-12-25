@@ -381,8 +381,8 @@ class ChainTest(WeeklyCase):
         self.pull("2026-12-28")
         real = mm.run_sales
 
-        def forgets(args):
-            facts = real(args)
+        def forgets(args, today):
+            facts = real(args, today)
             path = Path(args.out) / "reported.json"
             raw = json.loads(path.read_text(encoding="utf-8"))
             raw["months"]["2026-11"]["Shopee"]["orders"][ORDER].update(confirmed=None, why="x")
@@ -410,8 +410,8 @@ class ChainTest(WeeklyCase):
                              (HUB_NAME, lambda raw: shown(raw, "orders", ORDER).__setitem__(2, 9999)),
                              (HUB_NAME, lambda raw: shown(raw, "days", "2026-11-10").__setitem__(1, 9999)),
                              (HUB_NAME, lambda raw: shown(raw, "orders", ORDER).__setitem__(3, "Provisional"))):
-            def other(args, name=name, change=change):
-                facts = real(args)
+            def other(args, today, name=name, change=change):
+                facts = real(args, today)
                 path = Path(args.out) / name
                 raw = json.loads(path.read_text(encoding="utf-8"))
                 change(raw)
@@ -550,7 +550,13 @@ class FileCheckTest(WeeklyCase):
 
     def test_no_receipt_or_a_broken_one(self):
         self.incoming("pulled_files.json").unlink()
-        self.stops("no_files")
+        self.stops("list_missing")
+        self.command("check-files", "--files", str(self.dir / "nowhere"), expect=1)
+        self.assertIn("(incoming_missing)", self.said)
+        (self.dir / "empty").mkdir()
+        (self.dir / "empty" / "desktop.ini").write_text("", encoding="utf-8")  # Windows puts it there by itself
+        self.command("check-files", "--files", str(self.dir / "empty"), expect=1)
+        self.assertIn("(no_files)", self.said)
         self.incoming("pulled_files.json").write_text("{", encoding="utf-8")
         self.stops("receipt_invalid")
         for change in ({"schema": "x"}, {"files": []}, {"files": [{**self.entries[0], "name": "../x.zip"}]}, {"files": [{**self.entries[0], "on_screen": "9"}]},
@@ -1461,7 +1467,7 @@ class SettingsTest(WeeklyCase):
 
     def test_the_example_has_every_key_and_no_real_value(self):
         example = json.loads((REPO / "config" / "marketplace_weekly.example.json").read_text(encoding="utf-8"))
-        self.assertEqual(set(example) - {"notes"}, set(self.raw_settings))
+        self.assertEqual(set(example) - {"notes", "email"}, set(self.raw_settings))
         self.raw_settings = example
         self.command("check-settings", expect=2)
 

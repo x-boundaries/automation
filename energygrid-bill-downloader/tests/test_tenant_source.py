@@ -1,22 +1,33 @@
 """Tenant Bill source (#226 V3 G1, #227 binding): HTTP sign-in and list, render binding, PDF check.
 
-Synthetic data only. No network, no browser and no real credential: the HTTP transport, the
-credential reader and the renderer are replaced by local fakes.
+Synthetic data only. No network and no real credential: the HTTP transport, the credential reader and
+the renderer are replaced by local fakes. Only `RenderPageTests` starts a browser, on a made-up portal
+page that is answered inside the test.
 """
 
 from __future__ import annotations
 
+import base64
 import copy
 import json
 import tempfile
+import time
 import unittest
 import zlib
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
+from energygrid_bill_downloader import portal as portal_module
 from energygrid_bill_downloader import tenant_source as tenant
 from energygrid_bill_downloader.errors import ConfigError, SourceContractError
 from energygrid_bill_downloader.invoice import Stream
 from energygrid_bill_downloader.naming import display_filename
+
+try:
+    import playwright.sync_api as playwright_api  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover - CI installs it, so these tests always run there
+    playwright_api = None
 
 TENANT_ID = "SYNTHETIC-TENANT-77"
 LABEL_NEW = "TN_SYN-2026-08-00002"
@@ -333,6 +344,175 @@ class ForeignHandleTests(AdapterTests):
             adapter.acquire(foreign, self.root / "tenant.pdf")
         self.assertEqual(tenant.REF_HANDLE_INVALID, caught.exception.support_ref)
         self.assertEqual([], renderer.rendered)
+
+
+RENDER_PATH = "/synthetic/bill-view"
+PORTAL_URL = "https://portal.invalid/"
+# One button of the made-up page: (what it does, its text, left, top).
+OLD_ROW = [("view", "", 900, 300), ("other", "", 960, 300)]
+NEW_ROW = [("view", "view bill", 900, 300), ("other", "", 1000, 300)]
+OLD_PREVIEW = [("print", "", 500, 1420), ("download", "", 700, 1420)]
+NEW_PREVIEW = [("print", "Print", 800, 60), ("download", "Download", 900, 60), ("other", "Dismiss", 20, 20),
+               ("other", "", 1200, 60)]
+
+PORTAL_PAGE = """<!doctype html><title>made-up portal</title>
+<style>flt-semantics { position: absolute; display: block; min-width: 40px; height: 40px; }</style>
+<flt-semantics role="tab" style="left:20px;top:100px">Tenant Bill</flt-semantics>
+<script>
+const page = __PAGE__;
+const post = (path, body) => fetch(path, {method: "POST", body: JSON.stringify(body)});
+const add = (parent, role, text, left, top) => {
+  const node = document.createElement("flt-semantics");
+  node.setAttribute("role", role);
+  node.textContent = text;
+  node.style.left = left + "px";
+  node.style.top = top + "px";
+  parent.appendChild(node);
+  return node;
+};
+const act = {
+  view: async () => {
+    await post(page.renderPath, {request: {billing_rec_index: page.requestedRow}});
+    setTimeout(() => buttons(document.body, page.preview), 700);
+  },
+  download: async () => {
+    if (page.asksAgain) await post(page.renderPath, {request: {billing_rec_index: page.requestedRow}});
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(new Blob([Uint8Array.from(atob(page.pdf), c => c.charCodeAt(0))]));
+    link.download = page.fileName;
+    link.click();
+  },
+  print: () => {},
+  other: () => {},
+};
+const buttons = (parent, list) => list.forEach(([action, text, left, top]) => {
+  add(parent, "button", text, left, top).onclick = () => { post("/clicked/" + action, {}); act[action](); };
+});
+document.querySelector("[role=tab]").onclick = () => {
+  const table = add(document.body, "group", "", 0, 0);
+  const row = add(table, "group", "", 0, 0);
+  add(row, "text", page.label, 100, 300);
+  buttons(row, page.row);
+  // The table's own pager: two unnamed icons that are never the preview's download.
+  buttons(document.body, [["other", "", 600, page.pagerTop], ["other", "", 660, page.pagerTop]]);
+};
+</script>"""
+
+
+@unittest.skipUnless(playwright_api is not None, "Playwright Python package is not installed")
+class RenderPageTests(unittest.TestCase):
+    """The real renderer in a real browser, on a made-up page with the old or the new portal's buttons."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.clicked: list[str] = []
+
+    def acquire(self, *, row_buttons, preview, requested_row="2", file_name="bill.pdf", pdf_label=LABEL_NEW,
+                asks_again=False, pager_top=700, clock_speed=15) -> str:
+        self.clicked.clear()
+        self.destination = self.root / f"tenant-{time.monotonic_ns()}.pdf"
+        self.pdf = tounicode_pdf("TAX INVOICE", pdf_label)
+        html = PORTAL_PAGE.replace("__PAGE__", json.dumps({
+            "renderPath": RENDER_PATH, "requestedRow": requested_row, "label": LABEL_NEW, "row": row_buttons,
+            "preview": preview, "fileName": file_name, "asksAgain": asks_again, "pagerTop": pager_top,
+            "pdf": base64.b64encode(self.pdf).decode("ascii"),
+        }))
+        clicked = self.clicked
+
+        def answer(route) -> None:
+            path = route.request.url.removeprefix(PORTAL_URL.rstrip("/"))
+            if path.startswith("/clicked/"):
+                clicked.append(path.removeprefix("/clicked/"))
+            route.fulfill(status=200, content_type="text/html", body=html if path == "/" else "{}")
+
+        class MadeUpPortal(portal_module.PlaywrightPortal):
+            def login(self) -> None:
+                self.page.route("**/*", answer)
+                self.page.goto(PORTAL_URL)
+
+        config = SimpleNamespace(timeout_seconds=5, browser_cache_path=None)
+        renderer = tenant.PlaywrightTenantRenderer(config, lambda: ("synthetic.user", "SYNTHETIC-PASSWORD"), RENDER_PATH)
+        http, _service = source(self.root, (login_document(), "application/json"),
+                                (list_document([row(LABEL_NEW, "2026-08", row_id="2")]), "application/json"))
+        adapter = tenant.TenantBillAdapter(http, renderer)
+        candidate = adapter.inventory(50).candidates[0]
+        # The renderer's own 20 and 30 second waits pass 15 times faster, so a refusal does not hold the suite.
+        quick = SimpleNamespace(monotonic=lambda: time.monotonic() * clock_speed)
+        with mock.patch.object(portal_module, "PlaywrightPortal", MadeUpPortal), mock.patch.object(tenant, "time", quick):
+            return adapter.acquire(candidate, self.destination)
+
+    def refused(self, ref: str, **page) -> None:
+        with self.assertRaises(SourceContractError) as caught:
+            self.acquire(**page)
+        self.assertEqual(ref, caught.exception.support_ref)
+
+    def test_the_bill_comes_from_the_old_and_the_new_portal_page(self) -> None:
+        for row_buttons, preview in ((OLD_ROW, OLD_PREVIEW), (NEW_ROW, NEW_PREVIEW), (OLD_ROW, NEW_PREVIEW),
+                                     (NEW_ROW, OLD_PREVIEW)):
+            with self.subTest(row=row_buttons[0][1], preview=preview[1][1]):
+                self.assertEqual(f"{LABEL_NEW}.pdf", self.acquire(row_buttons=row_buttons, preview=preview))
+                self.assertEqual(self.pdf, self.destination.read_bytes())
+                self.assertEqual(["view", "download"], self.clicked)
+
+    def test_two_unnamed_icons_low_on_the_table_page_are_not_taken_for_the_preview(self) -> None:
+        # The preview opens a moment after the row button is pressed; until then only the table page is there.
+        # At real speed, so a slow machine cannot use up the wait for "Download" before the preview opens.
+        self.assertEqual(f"{LABEL_NEW}.pdf",
+                         self.acquire(row_buttons=NEW_ROW, preview=NEW_PREVIEW, pager_top=1300, clock_speed=1))
+        self.assertEqual(["view", "download"], self.clicked)
+
+    def test_any_other_first_button_of_the_row_is_refused_and_not_clicked(self) -> None:
+        for text in ("delete bill", "view", "view bills", "pay bill", "Download"):
+            with self.subTest(text=text):
+                self.refused(tenant.REF_RENDER_ROW_NOT_VISIBLE,
+                             row_buttons=[("other", text, 900, 300), *NEW_ROW], preview=NEW_PREVIEW)
+                self.assertEqual([], self.clicked)
+
+    def test_any_other_preview_button_is_refused_and_not_clicked(self) -> None:
+        previews = {
+            "no download": [button for button in NEW_PREVIEW if button[0] != "download"],
+            "another name": [("other", "Download all", 900, 60), ("print", "Print", 800, 60)],
+            "two downloads": [*NEW_PREVIEW, ("other", "Download", 900, 200)],
+            "two downloads over the old pair": [*NEW_PREVIEW, ("other", "Download", 900, 200), *OLD_PREVIEW],
+        }
+        for name, preview in previews.items():
+            with self.subTest(name=name):
+                self.refused(tenant.REF_RENDER_DOWNLOAD_UNEXPECTED, row_buttons=NEW_ROW, preview=preview)
+                self.assertEqual(["view"], self.clicked)
+
+    def test_the_later_checks_still_hold_on_the_new_page(self) -> None:
+        cases = (
+            (tenant.REF_RENDER_ROW_MISMATCH, {"requested_row": "1"}),
+            (tenant.REF_RENDER_DOWNLOAD_UNEXPECTED, {"asks_again": True}),
+            (tenant.REF_RENDER_DOWNLOAD_UNEXPECTED, {"file_name": "report.pdf"}),
+            (tenant.REF_PDF_INVOICE_MISMATCH, {"pdf_label": LABEL_OLD}),
+        )
+        for ref, change in cases:
+            with self.subTest(change=change):
+                self.refused(ref, row_buttons=NEW_ROW, preview=NEW_PREVIEW, **change)
+
+
+class DownloadWaitTests(unittest.TestCase):
+    def test_a_preview_without_a_download_is_given_up_after_one_deadline(self) -> None:
+        clock = SimpleNamespace(now=0.0)
+
+        class EmptyPage:
+            def get_by_role(self, *_args, **_kwargs):
+                return SimpleNamespace(count=lambda: 0)
+
+            def evaluate(self, _script):
+                return []
+
+            def wait_for_timeout(self, milliseconds) -> None:
+                clock.now += milliseconds / 1000
+
+        with mock.patch.object(tenant, "time", SimpleNamespace(monotonic=lambda: clock.now)):
+            with self.assertRaises(SourceContractError) as caught:
+                tenant._download_action(EmptyPage(), 30.0)
+        self.assertEqual(tenant.REF_RENDER_DOWNLOAD_UNEXPECTED, caught.exception.support_ref)
+        self.assertEqual(30.0, clock.now)
 
 
 class PdfTextTests(unittest.TestCase):

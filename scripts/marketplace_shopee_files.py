@@ -9,6 +9,8 @@ keeps what earlier runs read, and says how far the check goes. The rules that us
   "not done", with the reason. Neither stops the month (owner, 24 Dec 2026): a deduction that was read counts anyway.
 - The last day of the files never counts: a file downloaded on that day lacks what came later.
 - A kind of deduction that nobody has classified is kept as `unknown`, which holds its order.
+- One deduction can have another day in another file. The same amount on two days that no single file shows counts once,
+  and holds its order until one file shows both days.
 
 It reads local files and nothing else (standard library, no network).
 """
@@ -24,13 +26,16 @@ from marketplace_sitegiant import SHOPEE
 
 REFUND, PART_REFUND, REFUND_GIVEN_BACK = "refund", "part refund", "refund given back"
 FEE, COMMISSION, COMPENSATION, UNKNOWN = "return handling fee", "affiliate commission", "compensation", "unknown"
-WHAT = (REFUND, PART_REFUND, REFUND_GIVEN_BACK, FEE, COMMISSION, COMPENSATION, UNKNOWN)
-OF_THE_SALE = (REFUND, PART_REFUND, REFUND_GIVEN_BACK, UNKNOWN)  # the others never change the net sale
+OTHER_DAY = "maybe a deduction with another day"  # it is counted already, unless Shopee took the same amount twice
+WHAT = (REFUND, PART_REFUND, REFUND_GIVEN_BACK, FEE, COMMISSION, COMPENSATION, UNKNOWN, OTHER_DAY)
+OF_THE_SALE = (REFUND, PART_REFUND, REFUND_GIVEN_BACK, UNKNOWN)
+FEES = (FEE, COMMISSION, COMPENSATION)  # these never change the net sale
 _NAMES = {
     ms.SHOPEE_LATER_REFUND: REFUND, ms.SHOPEE_PART_REFUND: PART_REFUND, ms.SHOPEE_REFUND_PAID_BACK: REFUND_GIVEN_BACK}
 _KINDS = {ms.HANDLING: FEE, ms.AFFILIATE: COMMISSION, ms.COMPENSATION: COMPENSATION, ms.UNKNOWN: UNKNOWN}
-_KNOWN = tuple(what for what in WHAT if what != UNKNOWN)
+_KNOWN = tuple(what for what in WHAT if what not in (UNKNOWN, OTHER_DAY))
 _DAY = timedelta(days=1)
+_NEAR = timedelta(days=14)  # between two versions of one deduction. Two real ones of the same amount are held too when they are nearer
 
 
 @dataclass
@@ -43,11 +48,18 @@ class ShopeeFiles:
     reasons: tuple = ("none were given",)  # why this run's files are not the check; empty when they are
     differences: dict = field(default_factory=dict)  # order number -> (cents in the income file, in the balance report)
     buyer_paid: dict = field(default_factory=dict)  # order number -> what the buyer paid for the goods, without shipping; kept for later runs
-    counted: dict = field(default_factory=dict)  # order number -> `taken_back` when its month was last read
+    counted: dict = field(default_factory=dict)  # order number -> `can_have_taken_back` when its month was last read
 
     def taken_back(self, number):
         """What Shopee took back of the sale after the payout, less what it gave back."""
-        return -sum(cents * times for (_, what, cents), times in self.lines.get(number, {}).items() if what in OF_THE_SALE)
+        return self._sum(number, OF_THE_SALE)
+
+    def can_have_taken_back(self, number):
+        """The same, when every deduction with two days is really two. It moves with each new line, so an older month is asked for."""
+        return self._sum(number, (*OF_THE_SALE, OTHER_DAY))
+
+    def _sum(self, number, kinds):
+        return -sum(cents * times for (_, what, cents), times in self.lines.get(number, {}).items() if what in kinds)
 
     def with_orders(self, data):
         """The orders with what Shopee's files know about each: its lines after the payout, and the coins the buyer used."""
@@ -56,7 +68,8 @@ class ShopeeFiles:
             if order.platform == SHOPEE:
                 lines = tuple((what, cents) for (_, what, cents), times in sorted(self.lines.get(order.number, {}).items()) for _ in range(times))
                 in_file = self._coins(order)
-                order = replace(order, after_payout=lines, coins=order.coins if in_file is None else in_file)
+                order = replace(order, after_payout=tuple(line for line in lines if line[0] != OTHER_DAY), coins=order.coins if in_file is None else in_file,
+                                maybe_twice=sum(abs(cents) for what, cents in lines if what == OTHER_DAY))
             orders[key] = order
         return replace(data, orders=orders)
 
@@ -144,8 +157,10 @@ class _Reader:
         lines = dict(self._before.lines)
         if not self._reasons:  # these files are right about their days, whatever was read of them before
             lines = {number: Counter({line: times for line, times in kept.items() if not days[0] <= line[0] <= days[1]}) for number, kept in lines.items()}
+        checked = [(self._before.first, self._before.last)] if self._before.first else []
         for number, (found, _) in both.items():
-            lines[number] = _joined(lines.get(number, Counter()), found)
+            kept = lines.get(number, Counter())
+            lines[number] = _joined(kept, _once_a_deduction(kept, found, checked, [*periods[0], *periods[1]]))
         lines = {number: kept for number, kept in lines.items() if kept}
         paid = {number: order.buyer_paid - sum(line.cents for line in order.named("Shipping Fee Paid by Buyer"))
                 for number, order in (income.orders if income else {}).items() if order.buyer_paid is not None}
@@ -227,9 +242,38 @@ def _joined(one, other):
     """Both, with a line that is in both counted once. One that was unknown can be known in a later file, or after its kind was added."""
     lines = one | other
     for (day, what, cents), times in list(lines.items()):
-        if what == UNKNOWN:
+        if what not in _KNOWN:
             lines[(day, what, cents)] = times - sum(lines[(day, known, cents)] for known in _KNOWN)
     return +lines
+
+
+def _once_a_deduction(one, other, one_covers, other_covers):
+    """`other`, with each line that can be a line of `one` under another day marked as that.
+
+    The amount is the same, and neither side has the line of the other. That is one deduction with two days when a file
+    covers the day it lacks. It can be when the days are near each other: then nobody knows, because no file covers both.
+    """
+    def covers(periods, day):
+        return any(start <= day <= end for start, end in periods)
+    alone = Counter({line: times for line, times in one.items() if line[1] in OF_THE_SALE and not _has(other, line)})
+    marked = Counter()
+    for line, times in sorted(other.items()):
+        day, what, cents = line
+        if what not in OF_THE_SALE or _has(one, line):
+            continue
+        for version in sorted(alone):
+            if version[2] == cents and (abs(version[0] - day) <= _NEAR or covers(other_covers, version[0]) or covers(one_covers, day)):
+                same = min(times - marked[line], alone[version])
+                marked[line] += same
+                alone[version] -= same
+    found = Counter({line: times - marked[line] for line, times in other.items()})
+    found.update({(day, OTHER_DAY, cents): times for (day, _, cents), times in marked.items()})
+    return +found
+
+
+def _has(lines, line):
+    day, _, cents = line
+    return any(lines[(day, what, cents)] for what in OF_THE_SALE)
 
 
 def _both(income, balance, income_periods, balance_periods):
@@ -237,16 +281,22 @@ def _both(income, balance, income_periods, balance_periods):
 
     A line that only one of them has still counts. When each lacks a line of the other, of a day that it covers, they
     can be two versions of one deduction: nobody knows which is right, so it is unknown, and as large as the larger one.
+    Fees are compared on their own: one with two days says nothing about a refund that both files agree on.
     """
     income, balance = (Counter({line: times for line, times in one.items() if line[1]}) for one in (income, balance))
-    lines = _joined(income, balance)
-    if not (_lacks(income, lines, income_periods) and _lacks(balance, lines, balance_periods)):
-        return lines, True
-    larger = min(income, balance, key=lambda one: sum(cents * times for (_, _, cents), times in one.items()))
-    unknown = Counter()
-    for (day, what, cents), times in larger.items():
-        unknown[(day, UNKNOWN if what in OF_THE_SALE else what, cents)] += times
-    return unknown, False
+    lines, both, clear = _joined(income, balance), Counter(), True
+    counted_once = _joined(income, _once_a_deduction(income, balance, income_periods, balance_periods))
+    for of_the_sale in (True, False):
+        def part(side, of_the_sale=of_the_sale):
+            return Counter({line: times for line, times in side.items() if (line[1] not in FEES) == of_the_sale})
+        if not (_lacks(income, part(lines), income_periods) and _lacks(balance, part(lines), balance_periods)):
+            both += part(counted_once)
+            continue
+        clear = False
+        larger = min(part(income), part(balance), key=lambda side: sum(cents * times for (_, _, cents), times in side.items()))
+        for (day, what, cents), times in larger.items():
+            both[(day, UNKNOWN if of_the_sale else what, cents)] += times
+    return both, clear
 
 
 def _lacks(one, lines, periods):

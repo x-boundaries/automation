@@ -15,6 +15,7 @@ The builder replaces that monthly work:
 3. It decides whether each platform's month is **Final or Provisional**, with the reason in plain words.
 4. It writes a **dashboard feed**, a **weekly store sales workbook** and **sales and deductions files without cost** for the sales team.
 5. It writes a **per-item, per-day file** (`sales_item_days.json.gz`) for the XB Performance Hub (Home, Top sellers, buying questions): units, sales, cost and fees per day, channel and item.
+6. It writes the **documents behind that file** (`sales_order_lines.json.gz`) for every channel but the marketplace: each Shopify, till and wholesale document with its items, sales and cost, so an item's orders can be opened (built, live at the next sales repin).
 
 ## How it runs
 
@@ -154,6 +155,7 @@ Under `--out-dir`:
 | `finance/<YYYY-MM>/Mkp Margin <Mon YY> - with totals.xlsx` | finance only | Summary tab + the margin view (no fee lines) |
 | `finance/<YYYY-MM>/Mkp Expenses <Mon YY> - with platform.xlsx` | finance only | Expense Summary tab + every line with Platform and Expense Type |
 | `finance/sales_item_days.json.gz` | finance only | Units, sales, cost and fees per day, channel and item, for the XB Performance Hub (schema below). Holds cost |
+| `finance/sales_order_lines.json.gz` | finance only | The documents behind the per-item file, off the marketplace, with their items, sales and cost ([below](#order-lines-file-xbac2sales_order_lines-v1)) |
 | `sales/sales_lines_<YYYY-MM>.csv` | sales | Every line of every view: date, document, order, channel, platform, location, outlet, item, kind, qty, SubTotal, `allocated_discount` (a product's share of its document's discounts; a discount line gives its own amount away) and `net_subtotal` (SubTotal + allocated). Fee lines leave both blank. **No cost** |
 | `sales/marketplace_deductions_<YYYY-MM>.csv` | sales | Marketplace vouchers (`discount`) and fees (`fee`) per document and item, with `channel`. **No cost** |
 | `sales/marketplace_held_orders.csv` | sales | Orders Unicart+ has not posted (only with `--pending-orders`) |
@@ -207,6 +209,16 @@ Money is rounded to cents and ratios to 6 places; amounts are signed as in AutoC
 **Tie-out (checked on every run, `item_days_mismatch` if not):** per month and channel, rows + `unallocated` equal the lines' sales, discounts, marketplace fees and other charges to the cent, and the cost rounded per platform as the feed rounds it. So, per month, the marketplace channel equals the sum of the feed's platforms, and each store view's `net_sale` + `unallocated` equals `stores.months[].sales`.
 
 **Size (measured on fake data, 2 Dec 2026):** 12 months of about 11,000 lines each (132,000 lines, 6,000 items, random items and days) gave about 95,000 rows: 4.4 MB of JSON, **0.9 MB gzip**, under the 2 MB budget, and the step took about 2 seconds of a 32-second build. Real sales repeat best sellers more, so they should compress better. Past the budget the file would be split per year.
+
+### Order lines file `xb.ac2.sales_order_lines` v1
+
+`finance/sales_order_lines.json.gz`: one entry per document of every channel but the marketplace, one line per item code. The layout, an example and how to read it are in the [AC2 data guide](AC2_DATA_GUIDE.md#the-orders-behind-an-item). How it is made:
+
+- **Same rules as the per-item file:** the same discount shares, and the same cents of cost per line (`line_cost_cents`: rounded with a running total per month and channel, so a line can be one cent off its own cost and every sum still ties).
+- **Privacy:** no customer name or code, no description, stock place or outlet. The customer group is a number only. The Shopify order number is taken from the document's marketplace order field on the channel named `shopify`, and only when it is `#` and digits. Anything else there is left empty and counted in a warning, never repeated.
+- **Check on every run, `order_lines_mismatch` if not:** per day, channel, item and customer group, units, gross, discount, net sale and cost equal the per-item file. The night then publishes nothing and the last good files stay.
+- **Size:** about 100 KB packed for five months.
+- **Going back to an older version** leaves the last `sales_order_lines.json.gz` in the finance folder, because the job never deletes there. The manifest no longer lists it, so readers leave it alone.
 
 ## XB Performance Hub (finance dashboard)
 
@@ -394,12 +406,13 @@ The run stops (exit 2) and publishes nothing. S2 sends these through the existin
 | `view_unmatched` | A line fits no channel view and there is no rest view | Fix `views` |
 | `double_count` | A cash sale or invoice repeats a guarded till receipt | Check the documents; the store view must use one source |
 | `allocation_mismatch`, `workbook_mismatch`, `item_days_mismatch` | An internal total check failed. `item_days_mismatch` also stops a discount line that carries a cost (cost must sit on a product) | Keep the inputs and report it; for a discount line with cost, check the item in AutoCount |
+| `order_lines_mismatch` | The documents of the order lines file do not add up to the per-item file. The builder's message names the day, channel and item | Keep the inputs and report it. The alert email and `last_run_status.json` say `crashed` for this one and for `item_days_mismatch`: run the builder by hand on the lines in `staging\last_failed_run` to see the message |
 | `pending_columns` | The Unicart+ status file is missing a named column | Fix `pending_orders.columns` |
 | `previous_feed` | The previous feed is unreadable, not a feed object or another schema | Check the file; drop `--previous-feed` once to start over (Final months will be decided again) |
 
 ## Privacy
 
-- The feed, the two workbooks and `sales_item_days.json.gz` hold cost and margin: finance folder only, shared only with the people the owner names.
+- The feed, the two workbooks, `sales_item_days.json.gz` and `sales_order_lines.json.gz` hold cost and margin: finance folder only, shared only with the people the owner names.
 - The sales folder files hold no cost or margin.
 - The summary printed by the builder holds counts, file names and status text only. Error messages name a document number at most.
 
@@ -415,7 +428,7 @@ The run stops (exit 2) and publishes nothing. S2 sends these through the existin
 
 `tests/test_sales_margin_data_checks.py` covers the Hub data checks: customer groups adding up to the split channel (an unmatched customer counted, never dropped), files unchanged in shape without the setting, bad group settings refused, the brand rule, the gzipped feed equal to the `.json`, the workbooks unchanged, `changed_since_final` shown without changing a figure, placeholder items and the no-fee credit-note flag.
 
-`tests/test_sales_margin_item_days.py` covers the per-item, per-day file: finance only, row values in cents, the tie-out to the feed per month (marketplace) and per store view, a late fee in the same and the next month, part-cent costs, fee and discount lines never rows, credit notes and till returns, one row per day x channel x item, older files without category and brand, no document or customer field, byte-identical output, and other charges (a Shopify shipping line in `other_charges`, never in `fees`, checked by the tie-out).
+`tests/test_sales_margin_item_days.py` covers the per-item, per-day file: finance only, row values in cents, the tie-out to the feed per month (marketplace) and per store view, a late fee in the same and the next month, part-cent costs, fee and discount lines never rows, credit notes and till returns, one row per day x channel x item, older files without category and brand, no document or customer field, byte-identical output, and other charges (a Shopify shipping line in `other_charges`, never in `fees`, checked by the tie-out). It also covers the order lines file: every document off the marketplace, a voucher, a part credit, till receipts, an item from two stock places, customer groups, part-cent costs, no customer or typed text, and the failed run when a unit or a cent is off.
 
 `tests/test_hub_figures.py` runs the one set of figures on the same made-up files: Home, Trend, the report and the top lists equal Items and brands to the cent, a month SiteGiant does not have keeps AutoCount's figures, finished days, Final and Provisional, each line of words, and the fall back to AutoCount's figures.
 

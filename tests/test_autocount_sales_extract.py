@@ -468,6 +468,10 @@ class EndToEndTests(unittest.TestCase):
         # The per-item, per-day file holds cost: finance folder only (#246 S3b-1).
         self.assertIn("sales_item_days.json.gz", finance)
         self.assertNotIn("sales_item_days.json.gz", sales)
+        # The documents behind it hold cost too (#520); the manifest lists them for the readers.
+        self.assertIn("sales_order_lines.json.gz", finance)
+        self.assertNotIn("sales_order_lines.json.gz", sales)
+        self.assertIn("sales_order_lines.json.gz", json.loads(finance["latest_manifest.json"])["outputs"]["finance"])
         self.assertIn("sales_lines_2026-10.csv", sales)
         self.assertFalse(any("cost" in name for name in sales))
         self.assertNotIn(b",cost", sales["sales_lines_2026-10.csv"].split(b"\n")[0])
