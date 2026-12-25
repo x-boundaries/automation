@@ -1,4 +1,4 @@
-"""Whole runs of the SIMBA and Town Council intakes, offline (#244 rows 10 to 13).
+"""Whole runs of the SIMBA and Town Council intakes, offline (#244 rows 10 to 13, and Code steps that n8n cannot run).
 
 tests/intake_whole_run.js walks each committed export from its first step to its last, as n8n 3.6.4 does, against a
 made-up mailbox and Google Drive. Each story is a list of things that happen (a year folder is made, Google fails once,
@@ -58,25 +58,29 @@ class Intake:
 
     def play(self, *events: list) -> list[dict]:
         """The story's events in order; one snapshot for each run of the workflow."""
+        (shots,) = self.play_all([list(events)])
+        return shots
+
+    def play_all(self, stories: list[list]) -> list[list[dict]]:
+        """Several stories, each with a mailbox and a Drive of its own."""
         plan = {"runner": RUNNER_JS, "ops": code_of("ops_alert_email.workflow.json", "Validate Alert Request"),
                 "stories": [{"workflow": str(EXPORTS / self.export), "settings": self.settings, "daily": self.daily,
-                             "mails": self.mails, "pdfs": self.pdfs, "events": list(events)}]}
+                             "mails": self.mails, "pdfs": self.pdfs, "events": events} for events in stories]}
         node = shutil.which("node")
         if node is None:
             raise AssertionError("Node is required: these tests run the committed exports and may not be skipped")
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "plan.json"
             path.write_text(json.dumps(plan), encoding="utf-8")
-            done = subprocess.run([node, str(WALK), str(path)], capture_output=True, encoding="utf-8", timeout=120, check=False)
+            done = subprocess.run([node, str(WALK), str(path)], capture_output=True, encoding="utf-8", timeout=300, check=False)
         if done.returncode != 0:
             raise AssertionError(done.stderr[-2000:])
-        (shots,) = json.loads(done.stdout)
-        return shots
+        return json.loads(done.stdout)
 
     def alert(self, shot: dict) -> dict:
         """The one ERROR alert of a failed run, as the shared sender gets it."""
         if self.system == "TC-NOTICE":
-            (alert,) = [one for one in shot["alerts"] if one["severity"] == "ERROR"]
+            (alert,) = [one for one in shot["alerts"] if one.get("severity") == "ERROR"]
             assert alert["accepted"], alert
             return alert
         result = simba.run_one("Build Error Alert", [{"json": {
@@ -103,6 +107,18 @@ def intakes() -> tuple[Intake, Intake]:
         pdf = tc.PDF_BYTES + key.encode()
         notices.add(key, tc.direct(month="Jan 2027", attachments=(
             tc.attachment_part(name=f"notice {key}.pdf", size=len(pdf), attachment_id=f"ATT{number}"),)), f"ATT{number}", pdf)
+        if number == 1:
+            corrected = b"%PDF-1.7\n" + simba.pdf_text(invoice).encode() + b"corrected %%EOF\n"
+    # A bill SIMBA sends again, corrected, with the invoice number of the first one; and two emails that need a person.
+    bills.add("corrected", simba.direct(invoice="S0000000101", issued="01-Jan-2027",
+                                        link=simba.TRACKER.replace("SYNTHETICTOKEN123", "TOKEN9")), "/v1/invoices/TOKEN9/pdf", corrected)
+    for number, key in enumerate(("doubt", "doubt too"), 5):
+        unsure = "mx.google.com; dmarc=fail header.from=example.com"
+        invoice = f"S000000010{number}"
+        bills.add(key, simba.direct(auth=unsure, invoice=invoice, issued="01-Jan-2027",
+                                    link=simba.TRACKER.replace("SYNTHETICTOKEN123", f"TOKEN{number}")),
+                  f"/v1/invoices/TOKEN{number}/pdf", b"%PDF-1.7\n" + simba.pdf_text(invoice).encode() + b"%%EOF\n")
+        notices.add(key, tc.direct(auth=unsure, month="Jan 2027"), f"ATT{number}", tc.PDF_BYTES)
     return bills, notices
 
 
@@ -118,7 +134,7 @@ class WholeRunCase(unittest.TestCase):
             self.assertEqual([intake.source], shot["labels"][key], (intake.system, key))
 
     def quiet(self, shot: dict) -> None:
-        self.assertEqual((None, []), (shot["stopped_at"], [one for one in shot["alerts"] if one["severity"] == "ERROR"]),
+        self.assertEqual((None, []), (shot["stopped_at"], [one for one in shot["alerts"] if one.get("severity") == "ERROR"]),
                          shot["message"])
 
 
@@ -218,7 +234,7 @@ class OneEmailStopsTests(WholeRunCase):
             with self.subTest(intake.system):
                 (shot,) = intake.play(["alerts down", True], NEW)
                 self.assertIsNotNone(shot["stopped_at"])
-                self.assertEqual({key: sorted(["INBOX", intake.waiting]) for key in ALL}, shot["labels"])
+                self.assertEqual({key: sorted(["INBOX", intake.waiting]) for key in ALL}, {key: shot["labels"][key] for key in ALL})
 
     def test_the_alert_names_every_stopped_email(self) -> None:
         for intake in INTAKES:
@@ -275,6 +291,136 @@ class LabelsRefusedTests(WholeRunCase):
                 self.quiet(again)
                 self.assertEqual(shot["files"], again["files"])
                 self.done(intake, again, "first")
+
+
+class SameNumberTests(WholeRunCase):
+    """A SIMBA bill that comes again, corrected, with the same invoice number is filed next to the first one."""
+    bills = INTAKES[0]
+
+    def test_a_corrected_bill_with_the_same_number_is_filed_too(self) -> None:
+        both = ["new emails", "first", "corrected"]
+        for label, events in {"both wait": [both, ["year", 2027], MORNING], "both new": [["year", 2027], both]}.items():
+            with self.subTest(label):
+                shot = self.bills.play(*events)[-1]
+                self.quiet(shot)
+                self.assertEqual(["first", "corrected"], shot["from"])
+                self.assertEqual([".pdf", " (2).pdf"], [path.split("S0000000101")[1] for path in shot["files"]])
+                self.done(self.bills, shot, "first", "corrected")
+
+    def test_the_same_bills_again_store_nothing_new(self) -> None:
+        both = ["new emails", "first", "corrected"]
+        shot, again = self.bills.play(["year", 2027], both, both)
+        self.quiet(again)
+        self.assertEqual(2, len(again["files"]))
+        self.assertEqual(shot["files"], again["files"])
+
+    def test_a_corrected_bill_that_cannot_be_downloaded_is_reported(self) -> None:
+        pdfs = dict(self.bills.pdfs)
+        self.addCleanup(setattr, self.bills, "pdfs", pdfs)
+        self.bills.pdfs = {path: pdf for path, pdf in pdfs.items() if path != "/v1/invoices/TOKEN9/pdf"}
+        (shot,) = self.bills.play(["year", 2027], ["new emails", "first", "corrected"])
+        self.assertEqual(["first"], shot["from"])
+        self.assertIn("INBOX", shot["labels"]["corrected"])
+        self.assertIn(self.bills.review, shot["labels"]["corrected"])
+        self.assertEqual(["needs_review_" + self.bills.tail("corrected")[-3:]], [alert["key"] for alert in shot["alerts"]])
+
+    def test_the_same_pdf_in_another_email_is_not_filed_twice(self) -> None:
+        pdfs = dict(self.bills.pdfs)
+        self.addCleanup(setattr, self.bills, "pdfs", pdfs)
+        self.bills.pdfs = {**pdfs, "/v1/invoices/TOKEN9/pdf": pdfs["/v1/invoices/TOKEN1/pdf"]}
+        (shot,) = self.bills.play(["year", 2027], ["new emails", "first", "corrected"])
+        self.quiet(shot)
+        self.assertEqual(["first"], shot["from"])
+        self.done(self.bills, shot, "first", "corrected")
+
+
+class RunnerFailsTests(WholeRunCase):
+    """n8n cannot run a Code step at all (runner busy, too slow, out of memory) and hands the step's input to its normal
+    output. No step may take that for a result: each email is filed, still waiting, or named by a failed run."""
+
+    def stories(self, intake: Intake) -> dict[str, tuple[list, list, tuple[str, ...], list]]:
+        """name: (what happened before, the run in which the runner fails once, its emails, what happens afterwards)."""
+        some = ("doubt", "first", "second")
+        new, later = ["new emails", *some], ["new emails", "doubt too", "first", "second"]
+        made = ["year", 2027]
+        stories = {
+            "new, folder there": ([made, ["new emails", "doubt"]], later, tuple(later[1:]), []),
+            "new, folder missing": ([], new, some, [made]),
+            "waiting, folder made": ([new, made], MORNING, some, []),
+            "waiting, folder still missing": ([new], MORNING, some, [made]),
+            "waiting, labels refused": ([new, made, ["refuse", intake.label_step]], MORNING, some, [["refuse"]]),
+            "new, one upload refused": ([made, ["fault", {"step": "Start Drive Upload", "nth": 2}]], new, some, [["fault"]]),
+            "new, trial copies down": ([made, ["trial copies down", True]], new, some, [["trial copies down", False]]),
+        }
+        if intake.system == "SIMBA-INV":
+            stories["new, archive refused"] = ([made, ["refuse", "Archive SIMBA Email"]], new, some, [["refuse"]])
+        return stories
+
+    def code_steps(self, intake: Intake) -> dict[str, bool]:
+        """Every Code step of the export; True when it goes on after an error."""
+        nodes = json.loads((EXPORTS / intake.export).read_text(encoding="utf-8"))["nodes"]
+        return {node["name"]: "onError" in node for node in nodes if node["type"] == "n8n-nodes-base.code"}
+
+    def check(self, intake: Intake, shot: dict, step: str, goes_on: bool, keys: tuple[str, ...]) -> None:
+        self.assertNotIn("", shot["from"], "a file in Drive that no email accounts for")
+        failed = shot["stopped_at"] is not None
+        named = ""
+        if failed and shot["stopped_at"] != step:
+            named = "\n".join(intake.alert(shot)["lines"])
+        elif failed:
+            self.assertFalse(goes_on)
+        for key in keys:
+            labels = shot["labels"][key]
+            stored = key in shot["from"]
+            told = intake.tail(key) in named or shot["stopped_at"] == step
+            self.assertTrue(stored or intake.waiting in labels or told, f"{key} is lost without a word: {labels}")
+            if "INBOX" not in labels or intake.review in labels:
+                self.assertTrue(stored, f"{key} is labelled as handled, but nothing is in Drive: {labels}")
+            if not failed:
+                self.assertTrue(stored or intake.waiting in labels, key)
+        asked = [alert["key"][-3:] for alert in shot["alerts"]
+                 if alert["accepted"] and alert["key"].startswith("needs_review_")]
+        self.assertTrue({intake.tail(key)[-3:] for key in keys if key in shot["from"]}.issuperset(asked),
+                        "a review alert about a bill that is not in Drive")
+
+    def test_a_code_step_that_cannot_run_loses_no_email(self) -> None:
+        for intake in INTAKES:
+            steps = self.code_steps(intake)
+            seen: set[str] = set()
+            for story, (before, run, keys, after) in self.stories(intake).items():
+                at = sum(event[0] in ("new emails", "every morning") for event in before)
+                (shots,) = intake.play_all([[*before, run]])
+                for step in sorted(set(shots[at]["steps"]) & set(steps)):
+                    seen.add(step)
+                again = [*after, MORNING, ["new emails", *keys], ["new emails", *keys]]
+                faults = [(step, nth) for step in sorted(set(shots[at]["steps"]) & set(steps))
+                          for nth in range(1, min(2, shots[at]["steps"].count(step)) + 1)]
+                played = intake.play_all([[*before, ["runner fails", {"step": step, "nth": nth}], run, ["runner fails"], *again]
+                                          for step, nth in faults])
+                for (step, nth), shots in zip(faults, played):
+                    with self.subTest(intake.system, story=story, step=step, time=nth):
+                        self.check(intake, shots[at], step, steps[step], keys)
+                        healed = shots[-1]
+                        self.quiet(healed)
+                        self.assertEqual(sorted(set(healed["from"])), sorted(healed["from"]), "one file for each email")
+                        self.assertTrue(set(keys) <= set(healed["from"]), healed["from"])
+                        self.assertLessEqual(healed["review_folders"], 1)
+                        self.done(intake, healed, "first", "second")
+            self.assertEqual(set(steps) - {"Plan Monthly Notice Check", "Check Monthly Notice Search", "Build Failure Alert"},
+                             seen - {"Build Failure Alert"}, "a Code step that no story reaches")
+
+    def test_the_monthly_check_that_cannot_run_is_reported(self) -> None:
+        notices = INTAKES[1]
+        for step in ("Plan Monthly Notice Check", "Check Monthly Notice Search"):
+            with self.subTest(step):
+                (shot,) = notices.play(["runner fails", {"step": step}], ["start at", "Plan Monthly Notice Check"])
+                self.assertEqual("run_failed:monthly_check_failed", notices.alert(shot)["key"])
+
+    def test_a_daily_look_that_cannot_read_the_label_touches_no_other_email(self) -> None:
+        notices = INTAKES[1]
+        _, shot = notices.play(["new emails", "first"], ["year", 2027], ["runner fails", {"step": "Find Waiting Label"}], MORNING)
+        self.assertEqual("run_failed:waiting_look_failed", notices.alert(shot)["key"])
+        self.assertNotIn("One Email At A Time", shot["steps"])
 
 
 if __name__ == "__main__":

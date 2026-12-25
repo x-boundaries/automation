@@ -332,12 +332,12 @@ class WaitingTests(unittest.TestCase):
                 # Still waiting, stopped, or without its labels: the label stays, so the next morning looks again.
                 keep = ("still_waiting", "stopped") + unfinished[intake.system]
                 handled = [{"gmail_message_id": "AA1", "still_waiting": True}, {"gmail_message_id": "bb2", "trial_problem": True},
-                           {"route": "FILE", "store": False}]
+                           {"route": "FILE", "store": False}]  # cc3's own result never came back.
                 handled += [{"gmail_message_id": "DD%d" % number, flag: True} for number, flag in enumerate(keep)]
                 refs = {"Find Waiting Label": {"label_id": self.LABEL_ID},
                         "List Waiting Emails": [{"id": one} for one in ("aa1", "bb2", "cc3", "dd0", "dd1", "dd2", "dd3")[:3 + len(keep)]]}
                 # The daily look: no email id on Intake Settings.
-                self.assertEqual([{"id": "bb2", "label_id": self.LABEL_ID}, {"id": "cc3", "label_id": self.LABEL_ID}],
+                self.assertEqual([{"id": "bb2", "label_id": self.LABEL_ID}],
                                  intake.out("Find Emails No Longer Waiting", handled, refs))
                 # A new email: the daily look's steps did not run, and nothing is taken off.
                 self.assertEqual([], intake.out("Find Emails No Longer Waiting", handled,
@@ -383,7 +383,7 @@ class DuplicateTests(unittest.TestCase):
         self.assertIs(False, result["output"][0]["json"]["store"])
 
     def test_a_bill_already_in_the_old_folder_is_not_filed_again(self) -> None:
-        old = dict(simba.existing("FILED"), parents=["OLD_FOLDER"])
+        old = dict(simba.existing("FILED", gmail_id=MAIL), parents=["OLD_FOLDER"])
         decision = simba.decision_for(simba.direct(issued="31-Dec-2026"))
         result = simba.run_one("Decide Whether To Store", [simba.drive_search([old])],
                                {"Read And Classify Invoice Email": {"json": decision}})
@@ -438,8 +438,17 @@ class WiringTests(unittest.TestCase):
                 gate = intake.nodes["New Email Or Daily Look"]["parameters"]["conditions"]["conditions"][0]
                 self.assertEqual("={{ typeof $json.id === 'string' }}", gate["leftValue"])
                 self.assertEqual([["Oldest Email First"], ["List Labels For Daily Look"]], intake.links("New Email Or Daily Look"))
-                for step, following in (("List Labels For Daily Look", "Find Waiting Label"),
-                                        ("Find Waiting Label", "List Waiting Emails"),
+                # Town Council's goes on after an error, so a label without an id never reaches the search: Gmail would
+                # leave the filter out and list the whole mailbox. In SIMBA's such an error stops the run.
+                found = ("Find Waiting Label", "List Waiting Emails")
+                if intake.system == "TC-NOTICE":
+                    self.assertEqual([["List Waiting Emails"], ["Waiting Emails Not Listed"]], intake.links("Waiting Label Found"))
+                    self.assertEqual("={{ typeof $json.label_id === 'string' }}",
+                                     intake.nodes["Waiting Label Found"]["parameters"]["conditions"]["conditions"][0]["leftValue"])
+                    found = ("Find Waiting Label", "Waiting Label Found")
+                else:
+                    self.assertNotIn("onError", intake.nodes["Find Waiting Label"])
+                for step, following in (("List Labels For Daily Look", "Find Waiting Label"), found,
                                         ("List Waiting Emails", "Oldest Email First"), ("Oldest Email First", LOOP)):
                     self.assertEqual([following], intake.links(step)[0])
                 listing = intake.nodes["List Waiting Emails"]["parameters"]

@@ -145,7 +145,11 @@ Its own live step, with the owner's OK, while the workflow is switched off. Fold
 
 ## Failures
 
-A Gmail or Drive step that fails after its retries, a setting still left as `REPLACE_WITH_...`, an incomplete duplicate check, an upload that is not confirmed or a read-back mismatch stops that email: it is noted (`Note Stopped Email`) and the next email is handled. Only the steps that serve the whole run (the look for waiting notices, the monthly check) stop it at once. At the end the workflow:
+A Gmail or Drive step that fails after its retries, a setting still left as `REPLACE_WITH_...`, an incomplete duplicate check, an upload that is not confirmed or a read-back mismatch stops that email: it is noted (`Note Stopped Email`) and the next email is handled. Only the steps that serve the whole run (the look for waiting notices, the monthly check) stop it at once.
+
+**A step n8n could not run** (its task runner is busy, too slow or out of memory) does not show as an error: n8n hands that step's input on to the next one. So each step acts only on a result it was really given, and an email without one is named in the alert (`no_result`). If the runner stays down, the steps that build the alert cannot run either: then only the failed execution shows it.
+
+At the end the workflow:
 
 1. sends one alert through the shared `XB Ops Alert Email` sub-workflow: system `TC-NOTICE`, severity `ERROR`, subject `[XB alert] TC-NOTICE ERROR run_failed:<code>`, fixed lines only: the last 3 characters of each stopped email's Gmail id with the cause, and what to do (no amounts, no reference number, no email text). Emails stopped by different causes share one alert, with the key `run_failed:several_causes`;
 2. ends the run as failed. Failed executions are kept (`saveDataErrorExecution: all`); successful runs keep no email data.
@@ -159,11 +163,12 @@ A Gmail or Drive step that fails after its retries, a setting still left as `REP
 | `drive_upload_failed` | Drive did not open or confirm the upload, or the file could not be read back. |
 | `drive_readback_mismatch` | The stored file does not match what was sent. |
 | `internal_fault` | The PDF and its fingerprint did not arrive together (`Keep PDF With Fingerprint`, or the check after it), or a notice reached the folder step without a month. A fault in the workflow, not in the email: report it. Nothing was filed for that email. |
+| `no_result` | n8n could not run a step (its task runner was busy, too slow or out of memory), so there was no result to act on. The notice may be in Drive already; running the email again stores nothing twice. |
 | `waiting_not_noted` | A notice has no year folder ready, and it could not be labelled as waiting or its alert was not sent. Nothing was filed: check the folder. An email that already had the waiting label is tried again the next morning; run a new one again. |
 | `waiting_look_failed` | The 08:30 look for waiting notices could not read the mailbox. The next morning looks again. |
 | `waiting_label_stayed` | The waiting label could not be taken off an email that no longer waits. Every email of that run was handled, so nothing needs filing or running again. The next morning takes the label off by itself. |
 | `step_failed` | Any other step stopped on an unexpected error. |
-| `monthly_check_failed` | The monthly check on the 18th could not search Drive (`TC_MONTHLY_CHECK_FAILED`). |
+| `monthly_check_failed` | The monthly check on the 18th could not search Drive, or gave no result (`TC_MONTHLY_CHECK_FAILED`). |
 
 The monthly check has one more alert, with the key `no_notice_this_month` (code `TC_NO_NOTICE_THIS_MONTH`): by the 18th, no notice was filed and no review note was written this month. Its lines name the likely causes and point to "Missing notice" below.
 
@@ -235,7 +240,7 @@ The intake mailbox is the operations inbox today; the accounts inbox may take ov
 - **S0:** the intake mailbox's Gmail credential exists (name and type), and the live `XB Accounts Notice Email` accepts `INTAKE_TRIAL` and `XB Ops Alert Email` accepts `TC-NOTICE`. Both did on 24 Dec 2026, so S0b and A-L3 are done; repeat them only if this check fails.
 - **S0b (done; only if S0 fails):** back up the live `XB Accounts Notice Email` and update it from the merged export so it accepts `INTAKE_TRIAL`, keeping every private value, `test_mode`, `live_kinds` and its published state. Read back: the diff is the kind list, its checks and the two notes only (see [accounts_notice_email.md](accounts_notice_email.md), "Live steps" step 6). Rollback: restore the backup.
 - **Trial:** the [trial with test copies](simba_invoice_intake.md#trial-with-test-copies), undone before the switch-on.
-- **S2 / S5:** update the inactive import from the merged export (75 nodes), keeping its settings and credentials (what is new: [Year folders](#live-update-to-this-version)). Intake Settings `trial_copy` = true, `gmail_label` = `Automation/Town Council`, `review_label` = `Automation/Needs review`; the intake mailbox's Gmail credential on every Gmail node, the label nodes included (`List Mailbox Labels`, `Create Gmail Label`, `Label And Archive Email`); `Send Trial Copy` gets the id of `XB Accounts Notice Email`.
+- **S2 / S5:** update the inactive import from the merged export (78 nodes), keeping its settings and credentials (what is new: [Year folders](#live-update-to-this-version)). Intake Settings `trial_copy` = true, `gmail_label` = `Automation/Town Council`, `review_label` = `Automation/Needs review`; the intake mailbox's Gmail credential on every Gmail node, the label nodes included (`List Mailbox Labels`, `Create Gmail Label`, `Label And Archive Email`); `Send Trial Copy` gets the id of `XB Accounts Notice Email`.
 - **S8:** the daily health entries for this workflow and for the consignment check get their ids. Set the id in place in the live copy's existing `WATCH` list (no re-import). A re-import of `XB Daily Health` from main needs the daily health step HS1 (watching the nightly AC2 sales extract) first; it looks done (24 Dec 2026), so confirm it before relying on that.
 - **Pass:** one `INTAKE_TRIAL` email in the operations inbox per email acted on; the email is labelled in the intake mailbox, and archived when filed.
 

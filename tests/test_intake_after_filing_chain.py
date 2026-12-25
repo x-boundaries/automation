@@ -178,7 +178,7 @@ class ShapeTests(unittest.TestCase):
     def test_shared_steps_are_the_same_code_in_both_intakes(self) -> None:
         tc, consign = load(TC), load(CONSIGN)
         nodes = lambda wf: {n["name"]: n for n in wf["nodes"]}
-        for name in SHARED_CODE + (MODIFY, CREATE, "List Mailbox Labels", WANTED, "Any Label Missing"):
+        for name in tuple(set(SHARED_CODE) - {NOTE_LABEL}) + (MODIFY, CREATE, "List Mailbox Labels", WANTED, "Any Label Missing"):
             with self.subTest(name):
                 a, b = dict(nodes(tc)[name]), dict(nodes(consign)[name])
                 for key in ("id", "position"):
@@ -187,6 +187,11 @@ class ShapeTests(unittest.TestCase):
                     for node in (a, b):
                         node["parameters"]["conditions"]["conditions"][0].pop("id")
                 self.assertEqual(a, b)
+        # Town Council takes the email's id from its loop: its plan may have given no result (n8n could not run it).
+        notes = [nodes(wf)[NOTE_LABEL] for wf in (tc, consign)]
+        self.assertEqual(notes[0]["type"], notes[1]["type"])
+        for note in notes:
+            self.assertIn("label_problem: true", note["parameters"]["jsCode"])
         # Each report names its own system and runbook. Town Council's also names stopped emails (#244 row 12).
         tc_report = nodes(tc)[REPORT]["parameters"]["jsCode"]
         consign_report = nodes(consign)[REPORT]["parameters"]["jsCode"]
@@ -307,7 +312,7 @@ class LabelStepTests(unittest.TestCase):
             self.assertFalse(result["ok"], answer)
             self.assertTrue(result["error"].startswith("GMAIL_LABEL_UNCONFIRMED"), result)
         self.assertEqual([{"gmail_message_id": GMAIL_ID, "label_problem": True}],
-                         out(TC, NOTE_LABEL, [{"error": "x"}], {PLAN: [plan()]}))
+                         out(TC, NOTE_LABEL, [{"error": "x"}], {"One Email At A Time": [{"id": GMAIL_ID}]}))
 
     def test_trial_copy_counts_as_done_only_when_sent_or_already_sent(self) -> None:
         wanted = {"gmail_message_id": GMAIL_ID, "label_problem": False}
@@ -328,7 +333,7 @@ class ReportTests(unittest.TestCase):
     def test_nothing_to_report_ends_the_run_quietly(self) -> None:
         for path in WORKFLOWS.values():
             handled = [{"gmail_message_id": GMAIL_ID, "label_problem": False, "trial_problem": False}, {}]
-            self.assertEqual([], run(path, REPORT, handled)["output"])
+            self.assertEqual([], run(path, REPORT, handled, {"Oldest Email First": [{"id": GMAIL_ID}]})["output"])
 
     def test_one_alert_names_the_emails_by_last_3_only(self) -> None:
         ids = ["%016x" % (0x18f0a1b2c3d4e000 + n) for n in range(12)]
@@ -336,7 +341,7 @@ class ReportTests(unittest.TestCase):
             with self.subTest(system):
                 handled = [{"gmail_message_id": i, "label_problem": True} for i in ids]
                 handled += [{"gmail_message_id": ids[0], "trial_problem": True}, {"route": "IGNORE"}]
-                refs = {"Intake Settings": [{"id": GMAIL_ID}]}
+                refs = {"Intake Settings": [{"id": GMAIL_ID}], "Oldest Email First": []}
                 (item,) = out(path, REPORT, handled, refs)
                 alert = item["alert"]
                 self.assertEqual(("ERROR", "run_failed:gmail_label_failed", "run_failed:gmail_label_failed"),

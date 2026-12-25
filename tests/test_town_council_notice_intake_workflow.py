@@ -133,7 +133,7 @@ const load = (path) => (workflows[path] = workflows[path] || JSON.parse(fs.readF
         if (!(name in refs)) throw new Error('node not executed: ' + name);
         return refs[name];
       };
-      return { first: read, isExecuted: name in refs };
+      return { first: () => [read()].flat()[0], all: () => [read()].flat(), isExecuted: name in refs };
     };
     const input = testCase.input || [];
     const realNow = Date.now;
@@ -569,9 +569,16 @@ class StaticContractTests(unittest.TestCase):
         self.assertEqual([PLAN], self.target(MONTHLY))
         self.assertEqual([MONTH_SEARCH], self.target(PLAN))
         self.assertEqual([MONTH_CHECK], self.target(MONTH_SEARCH, 1))
-        # A notice found ends the run quietly; nothing on the monthly path files, reads mail or uploads.
-        self.assertEqual(set(), downstream(self.workflow, MONTH_CHECK, 0))
-        self.assertEqual({PLAN, MONTH_SEARCH, MONTH_CHECK, FAILURE, SEND, STOP}, downstream(self.workflow, MONTHLY))
+        # A notice found ends the run quietly; no answer from the check is an alert, never a quiet end. Nothing on the
+        # monthly path files, reads mail or uploads.
+        finished, unfinished = "Monthly Check Finished", "Monthly Check Not Finished"
+        self.assertEqual([finished], self.target(MONTH_CHECK, 0))
+        self.assertEqual("={{ typeof $json.found === 'number' }}",
+                         self.nodes[finished]["parameters"]["conditions"]["conditions"][0]["leftValue"])
+        self.assertEqual(([], [unfinished], [FAILURE]),
+                         (self.target(finished, 0), self.target(finished, 1), self.target(unfinished)))
+        self.assertEqual({PLAN, MONTH_SEARCH, MONTH_CHECK, finished, unfinished, FAILURE, SEND, STOP},
+                         downstream(self.workflow, MONTHLY))
         search = self.nodes[MONTH_SEARCH]
         params = {item["name"]: item["value"] for item in search["parameters"]["queryParameters"]["parameters"]}
         self.assertEqual({"q": "={{ $json.query }}", "corpora": "user", "spaces": "drive", "supportsAllDrives": "false",
@@ -1039,6 +1046,7 @@ class FailureAlertTests(unittest.TestCase):
         "TC_DRIVE_UPLOAD_FAILED": "drive_upload_failed",
         "TC_DRIVE_READBACK_MISMATCH": "drive_readback_mismatch",
         "TC_WAITING_NOT_NOTED": "waiting_not_noted",
+        "TC_NO_RESULT": "no_result",
         "TC_INTERNAL": "internal_fault",
     }
     # The whole run stopped (Build Failure Alert).
@@ -1050,8 +1058,11 @@ class FailureAlertTests(unittest.TestCase):
     def stopped(self, error, mail: str = GMAIL_ID) -> dict:
         return run_ok(STOPPED, [{"json": {"error": error}}], {LOOP: {"json": {"id": mail}}})["json"]
 
-    def report(self, handled: list[dict], new_email: bool = True, label_stayed: bool = False) -> dict:
-        refs = {"Intake Settings": {"json": dict(SETTINGS, **({"id": GMAIL_ID} if new_email else {}))}}
+    def report(self, handled: list[dict], new_email: bool = True, label_stayed: bool = False,
+               missing: tuple[str, ...] = ()) -> dict:
+        refs = {"Intake Settings": {"json": dict(SETTINGS, **({"id": GMAIL_ID} if new_email else {}))},
+                "Oldest Email First": [{"json": {"id": one}} for one in
+                                       (*(one["gmail_message_id"] for one in handled if "gmail_message_id" in one), *missing)]}
         if label_stayed:
             refs["Waiting Label Stayed On"] = {"json": {"waiting_label_stayed_on": True}}
         alert = run_ok(REPORT_AFTER, [{"json": one} for one in handled], refs)["json"]["alert"]
@@ -1109,6 +1120,15 @@ class FailureAlertTests(unittest.TestCase):
                       for index, token in enumerate([*self.EMAIL_CODES, "x"]) for number in range(12)]
         self.report(everything + [{"gmail_message_id": GMAIL_ID, "label_problem": True, "trial_problem": True}],
                     new_email=False, label_stayed=True)
+
+    def test_an_email_that_did_not_come_back_is_named(self) -> None:
+        # n8n could not run a step and handed its input on, so the email's own result never reached the report.
+        alert = self.report([{"gmail_message_id": GMAIL_ID.upper(), "label_problem": False}, {"route": "FILE"}],
+                            missing=("18f0a1b2c3d4eabc",))
+        self.assertEqual("run_failed:no_result", alert["key"])
+        text = "\n".join(alert["lines"])
+        self.assertIn("Stopped: Gmail message(s) ending ...abc.\nCause: a step gave no result.", text)
+        self.assertNotIn("..." + GMAIL_ID[-3:], text)
 
     def test_a_label_problem_of_the_daily_look_is_put_right_the_next_morning(self) -> None:
         handled = [{"gmail_message_id": GMAIL_ID, "label_problem": True}]

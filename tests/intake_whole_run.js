@@ -2,6 +2,10 @@
 // step first, a branch finished before the next one starts), against a made-up Gmail and Google Drive.
 // Used by tests/test_intake_whole_runs.py. No network, no n8n. Code steps run through runCodeStep of
 // tests/n8n_code_runtime.py; which output `$('Step').first()` reads is worked out as n8n does (nearest connection).
+//
+// "runner fails" is the fault a Code step cannot catch: n8n's task runner is busy, too slow or out of memory, so the code
+// never ran. n8n then ignores the step's error output. A step that goes on after an error hands its INPUT to its normal
+// output (workflow-execute.ts, handleNodeExecutionError); any other step stops the run.
 'use strict';
 const crypto = require('crypto');
 const fs = require('fs');
@@ -10,6 +14,7 @@ const plan = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
 const runCodeStep = new Function('require', plan.runner + '; return runCodeStep;')(require);
 const copy = (value) => JSON.parse(JSON.stringify(value));
 const FOLDER = 'application/vnd.google-apps.folder';
+class RunnerFails extends Error {}
 
 function walker(workflow, world, settings) {
   const nodes = Object.fromEntries(workflow.nodes.map((node) => [node.name, node]));
@@ -51,7 +56,11 @@ function walker(workflow, world, settings) {
       if (typeof value !== 'string' || !value.startsWith('=')) return value;
       const code = value.match(/^=\{\{([\s\S]*)\}\}$/);
       if (!code) throw new Error('expression form not handled: ' + value.slice(0, 60));
-      return new Function('$json', '$', 'return (' + code[1] + ')')(item.json, refer(step));
+      // As n8n (expression.ts, setErrorHandler): a field of something missing gives no value, not an error.
+      try { return new Function('$json', '$', 'return (' + code[1] + ')')(item.json, refer(step)); } catch (error) {
+        if (error instanceof TypeError) return null;
+        throw error;
+      }
     };
     const pairs = (group, item, step) => Object.fromEntries(((group || {}).parameters || []).map((one) => [one.name, work(one.value, item, step)]));
 
@@ -104,6 +113,10 @@ function walker(workflow, world, settings) {
         return [done, []];
       }
       if (kind === 'code') {
+        world.codeRuns[node.name] = (world.codeRuns[node.name] || 0) + 1;
+        if (world.runner && world.runner.step === node.name && world.codeRuns[node.name] === (world.runner.nth || 1)) {
+          throw new RunnerFails('Task request timed out after 60 seconds');
+        }
         const helpers = { getBinaryDataBuffer: async (index, key) => Buffer.from(items[index].binary[key].data, 'base64') };
         const $input = { all: () => items, first: () => items[0], last: () => items.at(-1), item: items[0] };
         return [copy(await runCodeStep(p.jsCode, { $input, $: refer(node.name), items, item: items[0],
@@ -135,7 +148,8 @@ function walker(workflow, world, settings) {
         result = await execute(node, items, previous);
       } catch (error) {
         const failed = [{ json: { error: String((error && error.message) || error) } }];
-        if (node.onError === 'continueErrorOutput') result = [[], failed];
+        if (error instanceof RunnerFails && ['continueErrorOutput', 'continueRegularOutput'].includes(node.onError)) result = [items];
+        else if (node.onError === 'continueErrorOutput') result = [[], failed];
         else if (node.onError === 'continueRegularOutput') result = [failed];
         else return { steps, stopped_at: name, message: failed[0].json.error };
       }
@@ -156,7 +170,7 @@ function walker(workflow, world, settings) {
 class World {
   constructor(pdfs) {
     Object.assign(this, { mail: {}, pdfs, labelList: [{ id: 'INBOX', name: 'INBOX', type: 'system' }], drive: {}, uploads: {},
-      made: 0, alerts: [], trials: [], faults: [], refused: [], calls: {}, alertsDown: false });
+      made: 0, alerts: [], trials: [], faults: [], refused: [], calls: {}, codeRuns: {}, runner: null, alertsDown: false, trialsDown: false });
     this.folder('FOLDER_PARENT', 'Parent', 'ROOT');
     this.folder('FOLDER_REVIEW', 'Needs review', 'ROOT');
   }
@@ -170,14 +184,16 @@ class World {
     this.labelList.push(label);
     return { ...label };
   }
-  // Gmail lists the newest email first; n8n's simple output keeps internalDate.
-  listed(ids, limit) {
+  // Gmail lists the newest email first; n8n's simple output keeps internalDate. A label without an id is no filter at all.
+  listed(wanted, limit) {
+    const ids = wanted.filter((id) => id !== undefined && id !== null);
     return Object.values(this.mail).filter((mail) => ids.every((id) => mail.labels.has(id)))
       .sort((a, b) => Number(b.full.internalDate) - Number(a.full.internalDate)).slice(0, limit)
       .map((mail) => ({ id: mail.full.id, threadId: mail.full.threadId, internalDate: mail.full.internalDate, snippet: '' }));
   }
   modify(step, id, change) {
     if (this.refused.includes(step)) throw new Error('ECONNRESET');
+    if (!this.mail[id]) throw new Error('Requested entity was not found');
     const { labels } = this.mail[id];
     (change.addLabelIds || []).forEach((label) => labels.add(label));
     (change.removeLabelIds || []).forEach((label) => labels.delete(label));
@@ -185,6 +201,7 @@ class World {
   }
   async send(step, request) {
     if (step === 'Send Trial Copy') {
+      if (this.trialsDown || !request.kind) return { outcome: 'rejected', reason: 'NOTICE_INVALID' };
       this.trials.push(request);
       return { outcome: 'sent', reason: '' };
     }
@@ -194,6 +211,7 @@ class World {
     return this.alertsDown || checked.valid !== true ? { ok: false, outcome: 'refused', code: 'x' } : { ok: true, outcome: 'sent', code: '' };
   }
   find(query) {
+    if (query === undefined) return Object.values(this.drive);
     const js = query.replace(/'([^']*)' in parents/g, (m, id) => 'f.parents.includes(' + JSON.stringify(id) + ')')
       .replace(/(properties|appProperties) has \{ key='([^']*)' and value='([^']*)' \}/g,
         (m, kind, key, value) => '((f.' + kind + ' || {})[' + JSON.stringify(key) + '] === ' + JSON.stringify(value) + ')')
@@ -223,9 +241,10 @@ class World {
       try { return { statusCode: 200, body: this.makeLabel(body.name) }; } catch (error) { return { statusCode: 409, body: {} }; }
     }
     if ((found = pathname.match(/\/attachments\/([^/]+)$/))) {
+      if (!this.pdfs[found[1]]) return { statusCode: 404, body: {} };
       return { statusCode: 200, body: { data: Buffer.from(this.pdfs[found[1]], 'base64').toString('base64url') } };
     }
-    if ((found = pathname.match(/\/messages\/([^/]+)\/modify$/))) return { statusCode: 200, body: this.modify(step, found[1], body) };
+    if ((found = pathname.match(/\/messages\/([^/]+)\/modify$/))) return this.mail[found[1]] ? { statusCode: 200, body: this.modify(step, found[1], body) } : { statusCode: 404, body: {} };
     if ((found = pathname.match(/\/messages\/([^/]+)$/))) return { statusCode: 200, body: this.mail[found[1]].full };
     if (host !== 'www.googleapis.com') throw new Error('unknown call: ' + method + ' ' + url);
     if (pathname === '/drive/v3/files' && method === 'GET') {
@@ -267,15 +286,20 @@ async function play(story) {
     if (what === 'year') { world.folder('Y' + given[0], String(given[0]), 'FOLDER_PARENT'); world.folder('B' + given[0], 'Bills', 'Y' + given[0]); }
     else if (what === 'refuse') world.refused = given;
     else if (what === 'fault') world.faults = given;
+    else if (what === 'runner fails') [world.runner = null] = given;
     else if (what === 'alerts down') [world.alertsDown] = given;
+    else if (what === 'trial copies down') [world.trialsDown] = given;
     else if (what === 'spoil the stored files') files().forEach((file) => Object.assign(file, given[0]));
-    else if (what === 'new emails' || what === 'every morning') {
+    else if (what === 'new emails' || what === 'every morning' || what === 'start at') {
       world.calls = {};
+      world.codeRuns = {};
       const from = { alerts: world.alerts.length, trials: world.trials.length };
       const items = what === 'new emails' ? given.map((key) => ({ json: { id: ids[key], internalDate: story.mails[key].internalDate } })) : [{ json: { timestamp: 'x' } }];
-      const result = await run(what === 'new emails' ? 'Intake Settings' : story.daily, items);
+      const result = await run(what === 'new emails' ? 'Intake Settings' : what === 'start at' ? given[0] : story.daily, items);
       shots.push({ ...result, alerts: world.alerts.slice(from.alerts), trials: world.trials.slice(from.trials),
         files: files().map((file) => world.path(file.id)),
+        from: files().map((file) => Object.keys(ids).find((key) => Object.values(file.properties || {}).includes(ids[key])) || ''),
+        review_folders: Object.values(world.drive).filter((file) => (file.appProperties || {}).simbaReviewFolder).length,
         labels: Object.fromEntries(Object.entries(ids).map(([key, id]) => [key, [...world.mail[id].labels]
           .map((label) => world.labelList.find((one) => one.id === label).name).sort()])) });
     } else throw new Error('unknown event: ' + what);

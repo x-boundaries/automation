@@ -207,10 +207,11 @@ def drive_search(files: list[dict], status: int = 200, incomplete: bool = False)
     return {"json": {"statusCode": status, "body": {"files": files, "incompleteSearch": incomplete}, "headers": {}}}
 
 
-def existing(status: str, key: str = INVOICE, checksum: str | None = "a" * 64) -> dict:
-    """A PDF in Drive with its fingerprint; `checksum` is what Google says about the file as it is now."""
+def existing(status: str, key: str = INVOICE, checksum: str | None = "a" * 64, gmail_id: str = "18f0a1b2c3d4e5f6") -> dict:
+    """A PDF in Drive with its fingerprint and the email it came from; `checksum` is what Google says about the file now."""
     file = {"id": "FILE1", "name": "x", "trashed": False,
-            "properties": {"simbaIntakeKey": key, "simbaStatus": status, "simbaSha256": "a" * 64}}
+            "properties": {"simbaIntakeKey": key, "simbaStatus": status, "simbaSha256": "a" * 64,
+                           "simbaGmailId": gmail_id}}
     return file if checksum is None else dict(file, sha256Checksum=checksum)
 
 
@@ -816,6 +817,8 @@ class DecideTests(unittest.TestCase):
             (file_route, [], True, False),
             (file_route, [existing("REVIEW")], True, False),
             (file_route, [existing("FILED")], False, True),
+            # Filed from another email with the same number: downloaded, so its PDF decides (a corrected bill, or the same one).
+            (file_route, [existing("FILED", gmail_id="18f0a1b2c3d4e777")], True, True),
             (file_route, [existing("FILED", key="S0000000001")], True, False),
             (review_route, [], True, False),
             (review_route, [existing("REVIEW")], False, False),
@@ -827,6 +830,12 @@ class DecideTests(unittest.TestCase):
                 self.assertTrue(result["ok"], result)
                 self.assertEqual((store, already_filed), (result["output"][0]["json"]["store"],
                                                           result["output"][0]["json"]["already_filed"]))
+
+    def test_an_email_that_was_not_classified_stops(self) -> None:
+        # "Read And Classify Invoice Email" could not run: n8n handed its input (the raw email) on as if it were the answer.
+        result = self.decide({"id": "18f0a1b2c3d4e5f6", "payload": {}}, drive_search([]))
+        self.assertFalse(result["ok"])
+        self.assertIn("not classified", result["error"])
 
     def test_drive_problems_stop_the_run(self) -> None:
         decision = decision_for(direct())
@@ -851,7 +860,8 @@ class PdfAndUploadTests(unittest.TestCase):
         self.assertEqual(("OK", len(PDF_BYTES)), (good["json"]["pdf_check"], good["json"]["pdf_size"]))
         self.assertIn("data", good["binary"])
         self.assertEqual("NOT_A_PDF", self.check(b"<html>Please log in</html>")["output"][0]["json"]["pdf_problem"])
-        self.assertEqual("NO_FILE_RETURNED", self.check(None)["output"][0]["json"]["pdf_problem"])
+        # No file here means the step before did not run, which says nothing about the bill: the email stops.
+        self.assertFalse(self.check(None)["ok"])
         big = b"%PDF-1.7\n" + b"0" * (10 * 1024 * 1024)
         self.assertEqual("TOO_LARGE", self.check(big)["output"][0]["json"]["pdf_problem"])
 
@@ -1031,11 +1041,11 @@ class PdfAndUploadTests(unittest.TestCase):
         prepared = self.prepare(decision_for(direct()), self.pdf_item())
         location = "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=SYNTH"
         attach = run_one("Attach File For Upload", [{"json": {"statusCode": 200, "headers": {"location": location}}}],
-                         {"Prepare Drive File": prepared})
+                         {"Ready To Upload": prepared})
         self.assertEqual(location, attach["output"][0]["json"]["upload_url"])
         self.assertIn("file", attach["output"][0]["binary"])
         refused = run_one("Attach File For Upload", [{"json": {"statusCode": 403, "headers": {}}}],
-                          {"Prepare Drive File": prepared})
+                          {"Ready To Upload": prepared})
         self.assertFalse(refused["ok"])
 
         ready = run_one("Ready To Upload", [YEAR_FOLDER], {"Intake Settings": {"json": SETTINGS}, "Prepare Drive File": prepared,
@@ -1103,8 +1113,11 @@ class ReviewFolderTests(unittest.TestCase):
         filed_path = downstream(self.workflow, "Is Review Upload", 1)
         self.assertNotIn("Find Review Folder", filed_path)
         self.assertNotIn("Create Review Folder", filed_path)
-        self.assertEqual(["Ready To Upload", "Create Review Folder"],
-                         [links[0]["node"] for links in connections["Review Folder Exists"]["main"]])
+        # Only the search's own "there is none" makes a folder; a search that did not run never does.
+        self.assertEqual("={{ $json.review_folder_found === false }}",
+                         self.nodes["Review Folder Missing"]["parameters"]["conditions"]["conditions"][0]["leftValue"])
+        self.assertEqual(["Create Review Folder", "Ready To Upload"],
+                         [links[0]["node"] for links in connections["Review Folder Missing"]["main"]])
         self.assertEqual("Ready To Upload", connections["Create Review Folder"]["main"][0][0]["node"])
         self.assertEqual("Start Drive Upload", connections["Ready To Upload"]["main"][0][0]["node"])
         for name in ("Find Review Folder", "Create Review Folder"):
@@ -1198,14 +1211,14 @@ class LabelAndAlertTests(unittest.TestCase):
                                    "DIRECT_VERIFIED", filed),
             "review copy stored": ({"stored": True, "route": "REVIEW", "review_reasons": ["PDF_ACCOUNT_NOT_OURS"],
                                     "drive_file_id": "DRIVEFILE2"}, "DIRECT_VERIFIED", review),
-            "already filed by an earlier run": ({"route": "FILE", "store": False, "already_filed": True, "review_reasons": []},
+            "already filed by an earlier run": ({"route": "FILE", "store": False, "skip_reason": "ALREADY_FILED", "review_reasons": []},
                                                 "DIRECT_VERIFIED", filed),
-            "forward of an invoice already filed": ({"route": "REVIEW", "store": False, "already_filed": True,
+            "forward of an invoice already filed": ({"route": "REVIEW", "store": False, "already_filed": True, "skip_reason": "ALREADY_IN_DRIVE",
                                                      "review_reasons": ["FORWARDED_COPY"]}, "FORWARDED_COPY", filed),
             # A spoof quoting a filed invoice number must not get the reassuring label or be archived.
-            "unverified email quoting a filed invoice": ({"route": "REVIEW", "store": False, "already_filed": True,
+            "unverified email quoting a filed invoice": ({"route": "REVIEW", "store": False, "already_filed": True, "skip_reason": "ALREADY_IN_DRIVE",
                                                           "review_reasons": ["SENDER_NOT_VERIFIED"]}, "DIRECT_UNVERIFIED", review),
-            "review copy already stored": ({"route": "REVIEW", "store": False, "already_filed": False,
+            "review copy already stored": ({"route": "REVIEW", "store": False, "already_filed": False, "skip_reason": "ALREADY_IN_DRIVE",
                                             "review_reasons": ["FORWARDED_COPY"]}, "FORWARDED_COPY", review),
             "filing fell back, review copy exists": ({"store": False, "skip_reason": "REVIEW_COPY_EXISTS", "route": "REVIEW",
                                                       "review_reasons": ["PDF_NOT_AVAILABLE"]}, "DIRECT_VERIFIED", review),
@@ -1226,6 +1239,15 @@ class LabelAndAlertTests(unittest.TestCase):
         self.assertEqual([["Label_1", "Label_2"], "18f0a1b2c3d4e5f6", ["INBOX"], "18f0a1b2c3d4e5f6"],
                          [result["output"] for result in evaluated])
 
+    def test_an_email_without_a_result_gets_no_label(self) -> None:
+        # What a step hands on when n8n could not run it: its input, never a result of its own.
+        decision = decision_for(direct())
+        for item in (decision, dict(decision, store=True), {"route": "FILE", "store": False}, {"statusCode": 200, "body": {}}):
+            result = run_one("Choose Label", [{"json": item}],
+                             {"Intake Settings": {"json": SETTINGS}, "Read And Classify Invoice Email": {"json": decision}})
+            self.assertFalse(result["ok"], item)
+            self.assertIn("not labelled", result["error"])
+
     def test_review_alert_is_bounded_and_accepted_by_xb_ops_alert_email(self) -> None:
         chosen = self.choose({"stored": True, "route": "REVIEW", "review_reasons": ["NOT_SENT_TO_INTAKE", "PDF_NOT_AVAILABLE"],
                               "drive_file_id": "DRIVEFILE2"})
@@ -1237,7 +1259,8 @@ class LabelAndAlertTests(unittest.TestCase):
             "Gmail: message ...5f6, labelled Automation/SIMBA and Automation/Needs review, left in the inbox.",
             'What to do: docs/simba_invoice_intake.md, "Needs review".',
         ]}, chosen["alert"])
-        unknown = self.choose({"route": "REVIEW", "store": False, "review_reasons": ["<b>x</b>"]}, "DIRECT_UNVERIFIED", None)
+        unknown = self.choose({"route": "REVIEW", "store": False, "skip_reason": "ALREADY_IN_DRIVE", "review_reasons": ["<b>x</b>"]},
+                              "DIRECT_UNVERIFIED", None)
         self.assertIn("Reason: ALREADY_IN_DRIVE", unknown["alert"]["lines"])
         self.assertIn("Invoice: not found, month 2026-10", unknown["alert"]["lines"])
         self.assertIn("Drive: nothing new stored", unknown["alert"]["lines"])
@@ -1341,7 +1364,8 @@ class LabelAndAlertTests(unittest.TestCase):
                           "lines": ["Source: SIMBA", "Result: FILED", "Month: OCT 2026", "Invoice number: ...345",
                                     "Drive file: https://drive.google.com/file/d/DRIVEFILE1/view",
                                     "Gmail message: ...5f6"]}, request)
-        review = self.choose({"route": "REVIEW", "store": False, "review_reasons": ["FORWARDED_COPY"]}, "FORWARDED_COPY")
+        review = self.choose({"route": "REVIEW", "store": False, "skip_reason": "ALREADY_IN_DRIVE",
+                              "review_reasons": ["FORWARDED_COPY"]}, "FORWARDED_COPY")
         failed = self.trial(review, {"label_failed": True, "archive_failed": False, "archived": False, "mailbox_code": "x"})
         self.assertEqual("SIMBA REVIEW OCT 2026", failed["short"])
         self.assertEqual("Drive file: none", failed["lines"][4])
@@ -1412,8 +1436,10 @@ class LabelAndAlertTests(unittest.TestCase):
 
     def test_gmail_alert_or_trial_failures_fail_the_run_at_the_end(self) -> None:
         handled = [{"json": {"gmail_message_id": "18f0a1b2c3d4e5f7", "label_failed": False, "archive_failed": False,
-                             "alert_failed": False, "trial_failed": False}}, {"json": {"route": "IGNORE"}}]
-        new_email = {"Intake Settings": {"json": dict(SETTINGS, id="18f0a1b2c3d4e5f7")}}
+                             "alert_failed": False, "trial_failed": False}},
+                   {"json": {"gmail_message_id": "18f0a1b2c3d4e000", "route": "IGNORE"}}]
+        emails = {"Oldest Email First": [{"json": {"id": "18f0a1b2c3d4" + tail}} for tail in ("e5f7", "e000")]}
+        new_email = {"Intake Settings": {"json": dict(SETTINGS, id="18f0a1b2c3d4e5f7")}, **emails}
         clean = run_one("Report Failures", handled, new_email)
         self.assertEqual({"emails_handled": 2, "label_failures": 0, "archive_failures": 0, "alert_failures": 0,
                           "trial_failures": 0}, clean["output"][0]["json"])
@@ -1426,7 +1452,7 @@ class LabelAndAlertTests(unittest.TestCase):
                                                    "gmail=...5f6,...abc,...999. The invoices are in Google Drive"), failed["error"])
         self.assertNotIn("18f0a1b2c3d4", failed["error"])
         # In the daily look the next morning labels and archives them again.
-        daily = run_one("Report Failures", handled + bad, {"Intake Settings": {"json": SETTINGS}})
+        daily = run_one("Report Failures", handled + bad, {"Intake Settings": {"json": SETTINGS}, **emails})
         self.assertIn("...999. SIMBA_NEXT_MORNING_TRIES_AGAIN. The invoices are in Google Drive", daily["error"])
 
 
@@ -1520,7 +1546,7 @@ class ErrorAlertWorkflowTests(unittest.TestCase):
     def test_a_failure_after_filing_names_counts_and_gmail_endings_only(self) -> None:
         handled = [{"json": {"gmail_message_id": "18f0a1b2c3d4e5f6", "label_failed": True}},
                    {"json": {"gmail_message_id": "18f0a1b2c3d4eabc", "trial_failed": True}}]
-        thrown = run_one("Report Failures", handled, {"Intake Settings": {"json": dict(SETTINGS, id="18f0a1b2c3d4e5f6")}})["error"]
+        thrown = run_one("Report Failures", handled, {"Intake Settings": {"json": dict(SETTINGS, id="18f0a1b2c3d4e5f6")}, "Oldest Email First": []})["error"]
         alert = self.build({"execution": {"id": "77", "lastNodeExecuted": "Report Failures", "error": {"message": thrown}},
                             "workflow": {"name": "SIMBA Invoices - Email To Drive"}})
         self.assertEqual(("after_filing_failed", "after_filing_failed"), (alert["key"], alert["short"]))
@@ -1535,9 +1561,11 @@ class ErrorAlertWorkflowTests(unittest.TestCase):
                 self.assertEqual("run_stopped_report_failures", other["key"])
                 self.assertNotIn("example.com", json.dumps(other))
 
-    def report(self, handled: list[dict], new_email: bool, label_stayed: bool = False) -> dict:
+    def report(self, handled: list[dict], new_email: bool, label_stayed: bool = False, missing: tuple[str, ...] = ()) -> dict:
         """The alert for a run whose emails ended as given: Report Failures' own error, through the error workflow."""
-        refs = {"Intake Settings": {"json": dict(SETTINGS, **({"id": handled[0]["gmail_message_id"]} if new_email else {}))}}
+        refs = {"Intake Settings": {"json": dict(SETTINGS, **({"id": handled[0]["gmail_message_id"]} if new_email else {}))},
+                "Oldest Email First": [{"json": {"id": one}} for one in
+                                       (*(one["gmail_message_id"] for one in handled if "gmail_message_id" in one), *missing)]}
         if label_stayed:
             refs["Waiting Label Stayed On"] = {"json": {"waiting_label_stayed_on": True}}
         failed = run_one("Report Failures", [{"json": one} for one in handled], refs)
@@ -1570,6 +1598,13 @@ class ErrorAlertWorkflowTests(unittest.TestCase):
         # A full mailbox of stopped emails still makes an alert the shared sender takes.
         many = self.report([stop("%03d" % number, "Look For Existing Copy In Drive") for number in range(100)], new_email=False)
         self.assertIn("And 90 more: see the execution.", many["lines"])
+
+    def test_an_email_that_did_not_come_back_is_named(self) -> None:
+        alert = self.report([{"gmail_message_id": "18F0A1B2C3D4E5F6"}, {"route": "FILE"}], new_email=False,
+                            missing=("18f0a1b2c3d4eabc",))
+        self.assertEqual("run_stopped_an_unknown_step", alert["key"])
+        self.assertEqual(["Not handled: Gmail message ...abc, stopped at an unknown step."],
+                         [line for line in alert["lines"] if line.startswith("Not handled")])
 
     def test_a_waiting_label_that_stayed_on_is_its_own_alert(self) -> None:
         alert = self.report([{"gmail_message_id": "18f0a1b2c3d4e5f6"}], new_email=False, label_stayed=True)
