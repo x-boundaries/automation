@@ -2013,9 +2013,10 @@ class ErrorAlertTests(unittest.TestCase):
             self.assertIn("...5f6", text)
             self.assertIn("execution: 1234.", text)
             self.assertNotIn("every invoice in this check was filed", text)
-            self.assertNotIn("an unexpected error", text if alert["key"] != "unexpected_error" else "")
-        self.assertEqual([a["key"] for a in alerts[:len(self.CODES)]], [c.lower() for c in self.CODES])
-        self.assertEqual(alerts[-1]["key"], "unexpected_error")
+            self.assertNotIn("an unexpected error", text if alert["short"] != "unexpected_error" else "")
+        self.assertEqual([a["short"] for a in alerts[:len(self.CODES)]], [c.lower() for c in self.CODES])
+        self.assertEqual(alerts[-1]["short"], "unexpected_error")
+        self.assertEqual({a["key"] for a in alerts}, {a["short"] + ":5f6" for a in alerts})  # row 121: the key names the emails
         # The input of a step that n8n could not run has no error in it.
         self.assertEqual(self.code({"statusCode": 200, "body": {}}), "consign_no_result")
 
@@ -2025,7 +2026,7 @@ class ErrorAlertTests(unittest.TestCase):
                                {"gmail_message_id": self.OTHER, "stopped": True, "stopped_code": "consign_notice_failed"}, done],
                               (self.ID, self.OTHER, done["gmail_message_id"]))
         alert = item["json"]["alert"]
-        self.assertEqual(alert["key"], "run_failed:several_causes")
+        self.assertEqual((alert["key"], alert["short"]), ("run_failed:several_causes:5f6.7a7.000", "run_failed:several_causes"))
         text = "\n".join(alert["lines"])
         self.assertIn("Stopped: Gmail message(s) ending ...5f6. Cause: Google Drive could not be searched", text)
         self.assertIn("Stopped: Gmail message(s) ending ...7a7. Cause: the files are in Drive", text)
@@ -2040,7 +2041,7 @@ class ErrorAlertTests(unittest.TestCase):
                            ("without its id", dict(finished, gmail_message_id=None)), ("ignored, without its id", {"route": "IGNORE"})):
             with self.subTest(name):
                 (out,) = self.report([] if item is None else [item])
-                self.assertEqual(out["json"]["alert"]["key"], "consign_no_result")
+                self.assertEqual(out["json"]["alert"]["key"], "consign_no_result:5f6")
                 self.assertIn("...5f6", "\n".join(out["json"]["alert"]["lines"]))
         self.assertEqual(self.report([finished]), [])
         self.assertEqual(self.report([{"route": "IGNORE", "ignore_reason": "INTERNAL_EMAIL", "gmail_id": self.ID}]), [])

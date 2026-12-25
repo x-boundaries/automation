@@ -54,9 +54,9 @@ The Drive file properties of the stored files are the record (no extra table):
 
 - The same invoice PDF again (same supplier, invoice number and SHA-256): nothing is stored. The accounts notice is asked for again with the ref stored on the filed check note; `XB Accounts Notice Email` holds it as `NOTICE_DUPLICATE` when it was sent in the last 30 days, so accounts get one email. If the earlier run stopped before the notice went out, this sends it. If a new check of the same PDF gives another result than the filed note (for example after a settings change), the notice keeps the filed result and asks to read the filed note.
 - The invoice PDF stored but no check note (a run stopped between the two uploads): the check note only, with the same ref. The other way round (the note stored, its PDF not), both are stored again, so the same note can be there twice. If the result changed in between, the new note gets its own number.
-- **A stored copy counts only when its checksum matches:** each file carries the fingerprint (SHA-256) of what was sent (`consignSha256` for the PDF, `consignNoteSha256` for the note), and Google's own checksum of the stored file must be the same. A half-stored or changed copy does not count as filed: the file is stored again under the same name, next to it. So do not edit a check note in Drive; write a remark somewhere else. The damaged copy may be removed by hand.
+- **A stored copy counts only when its checksum matches:** each file carries the fingerprint (SHA-256) of what was sent (`consignSha256` for the PDF, `consignNoteSha256` for the note), and Google's own checksum of the stored file must be the same. A half-stored or changed copy does not count as filed: the file is stored again under the same name, next to it. So do not edit a check note in Drive; write a remark somewhere else. Before you remove a damaged note by hand, run that bill again (Run Again For One Email), so that a good note is stored next to it. Without a newer note, an older `MATCH` could count again. After that the damaged copy may go.
 - Filed before with `CANNOT_CHECK`, and readable now: a new check note only.
-- **The newest note of a bill counts.** A new check that gives another result than the newest note is numbered: `-r1`, then `-r2`, and so on, at the end of the note's file name and of the email's ref. So accounts get an email for each new result, also when a `MATCH` becomes a `MISMATCH` because another bill of the month was held in between. An older `MATCH` never counts again. The note and the email say what was before: "could not be checked then", or the earlier result, which no longer counts.
+- **The newest note of a bill counts.** A new check that gives another result than the newest note is numbered: `-r1`, then `-r2`, and so on, at the end of the note's file name and of the email's ref. So accounts get an email for each new result, also when a `MATCH` becomes a `MISMATCH` because another bill of the month was held in between. An older `MATCH` never counts again, also when the newer note was not stored: the stored PDF keeps the number of that check, and the bill is checked again. The note and the email say what was before: "could not be checked then", or the earlier result, which no longer counts.
 - **The same PDF held before under another name:** when the number could not be read once and could be read the other time, the PDF is filed twice. The note and the email then say "The same PDF was also filed with its number not read, and held for a person" (or "as invoice <number>"). Before keying it, look in AutoCount whether it was keyed by hand. The result does not change: a `MATCH` stays a `MATCH`, with its approval row, so look before you approve too.
 - A different PDF with an invoice number already filed for the supplier (any month): filed as `(2)`, `(3)`... and the result is `MISMATCH` with "This invoice number was already filed for this supplier with a different PDF".
   This holds for every supplier, also when the second PDF was first `CANNOT_CHECK` and is checked again, or when its first run stopped halfway.
@@ -237,6 +237,29 @@ Built, not live yet. Nothing here switches the check itself on: it stays inactiv
 | P4 | Agent | Read back and compare: the workflow is inactive, and only the merged change and these settings differ. | - |
 | P5 | Agent | At step B-L4, the manual run is on a thread whose report is the Hub's vendor export. | - |
 
+### Update the live check: alerts that name each email, and notes that were not stored
+
+Do this before approval rows are switched on. The older copy tells only the first of two emails that fail for the same cause
+within 60 minutes, and when a newer check note was not stored, an older `MATCH` can count in its place. Two steps change, and
+no connection, setting or credential:
+
+| What | Steps |
+| --- | --- |
+| New `parameters` | `Decide What To File` and `Report Problems After Filing` |
+
+1. **Check first (read only).** Read the live workflow and note whether it is active. It equals the export it was last updated
+   from in everything but ids, credentials, called workflow ids, the workflow's own settings and the values in `Supplier Settings`
+   and `Email To Run Again`. Anything else that differs: stop and report. No run of it is going on.
+2. **Back up.** Export it with the date in the file name, outside this repository, and read the copy back.
+3. **Update.** Build the new version from the backup: replace the whole `parameters` of the two steps with those of the merged
+   export, and nothing else. `PUT` it. Only if it was active: then `POST /workflows/<id>/activate`, because after a `PUT` alone the
+   old version keeps running. If it was inactive, leave it inactive.
+4. **Read back.** Both steps equal the merged export, nothing else differs from the backup, and it is active or inactive as
+   before. If it is active, `activeVersionId` equals the new `versionId`.
+
+**Undo:** `PUT` the backup, activate it only if it was active, and read back. Files stored meanwhile stay as they are: the older
+copy ignores the extra number on a PDF. Keep `approval_rows` at `false` until the new copy is in again.
+
 ### Go-live with the other invoice intakes
 
 The intake mailbox is the operations inbox today; the accounts inbox may take over later. The go-live executor adds these to its steps (owner phrase "OK invoice intakes on"):
@@ -250,9 +273,11 @@ The intake mailbox is the operations inbox today; the accounts inbox may take ov
 
 ## When it stops
 
-One email that fails stops alone. `Note Stopped Email` keeps its id and a fixed code, and the other emails of the run are handled as usual. After the last one, `Report Problems After Filing` sends one email to the operations inbox through `XB Ops Alert Email` (subject `[XB alert] CONSIGN-INV ERROR <key>`) that lists every stopped email with its cause, and the run ends as failed. The keys:
+One email that fails stops alone. `Note Stopped Email` keeps its id and a fixed code, and the other emails of the run are handled as usual. After the last one, `Report Problems After Filing` sends one email to the operations inbox through `XB Ops Alert Email` (subject `[XB alert] CONSIGN-INV ERROR <key>`) that lists every stopped email with its cause, and the run ends as failed.
 
-| Key | Meaning | What to do |
+`XB Ops Alert Email` sends the same key once in 60 minutes. So the key is the cause and then the last 3 characters of each email's Gmail message id (at most 15), for example `consign_gmail_read_failed:0a1.0b2`: other emails that fail for the same cause within the hour are told in an email of their own, and the same emails again are not. After 10 emails in an hour for `CONSIGN-INV` (this check and AP approvals together) there is one "too many alerts" email and no more: then look in n8n at every failed run of that hour. The causes:
+
+| Cause | Meaning | What to do |
 | --- | --- | --- |
 | `consign_settings_invalid` | The settings are missing, still placeholders, or not valid. | Fix `Supplier Settings` (the n8n execution shows which field). |
 | `consign_gmail_read_failed` | The thread could not be read from Gmail (or the ids in `Email To Run Again` are wrong). | Check the Gmail credential, then run the email again. |
@@ -261,7 +286,7 @@ One email that fails stops alone. `Note Stopped Email` keeps its id and a fixed 
 | `consign_price_list_read_failed` | The price list could not be read (wrong id, no access, in the bin, or not a Google Sheet with a `Prices` tab). | Check `price_list_file_id` and that the Drive credential's account can open the Sheet, then run the email again. |
 | `consign_price_list_invalid` | The price list has a damaged header or row. | Open the failed execution: the error names the row and the column. Correct the Sheet, then run the email again. |
 | `consign_drive_upload_failed` | A file could not be uploaded. | Check the folder access, then run the email again. A file stored before the stop is reused, not stored twice. |
-| `consign_drive_verify_failed` | A stored file did not match what was sent. | Look at the folder; remove a damaged copy by hand, then run the email again. |
+| `consign_drive_verify_failed` | A stored file did not match what was sent. | Run the email again first: good copies are stored next to the damaged ones. Then remove a damaged copy by hand. |
 | `consign_too_many_copies` | More than 9 PDFs for one invoice number. | Clean up the folder by hand. |
 | `consign_notice_failed` | Files are in Drive, but the accounts email was not sent (or was held by the flood cap, or refused). | Fix `XB Accounts Notice Email` (or wait a day after a flood hold), then run the email again: nothing is filed twice and the notice is sent. |
 | `consign_internal_fault` | The invoice PDF and its fingerprint did not arrive together (`Keep Invoice With Fingerprint`). A fault in the workflow, not in the email; nothing was filed. | Report it; run the email again once it is corrected. |
