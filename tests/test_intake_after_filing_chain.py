@@ -344,7 +344,9 @@ class ReportTests(unittest.TestCase):
                 refs = {"Intake Settings": [{"id": GMAIL_ID}], "Oldest Email First": [], "Supplier Settings": []}
                 (item,) = out(path, REPORT, handled, refs)
                 alert = item["alert"]
-                self.assertEqual(("ERROR", "run_failed:gmail_label_failed", "run_failed:gmail_label_failed"),
+                # The consignment check's key also names the emails, so other emails within an hour are told (#197 row 121).
+                named = ":" + ".".join(i[-3:] for i in ids) if system == "CONSIGN-INV" else ""
+                self.assertEqual(("ERROR", "run_failed:gmail_label_failed" + named, "run_failed:gmail_label_failed"),
                                  (alert["severity"], alert["key"], alert["short"]))
                 text = "\n".join(alert["lines"])
                 self.assertIn("..." + ids[0][-3:] + ", ..." + ids[1][-3:], text)
@@ -356,7 +358,7 @@ class ReportTests(unittest.TestCase):
                 self.assertTrue(all(len(line) <= 300 and line.isascii() for line in alert["lines"]))
                 self.assertIs(True, ops_accepted(system, alert)["valid"], ops_accepted(system, alert))
                 (item,) = out(path, REPORT, [{"gmail_message_id": GMAIL_ID, "trial_problem": True}], refs)
-                self.assertEqual("run_failed:trial_copy_failed", item["alert"]["key"])
+                self.assertEqual("run_failed:trial_copy_failed", item["alert"]["short"])
                 self.assertIs(True, ops_accepted(system, item["alert"])["valid"])
 
 

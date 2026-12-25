@@ -132,12 +132,45 @@
       "onError": "continueErrorOutput"
     },
     {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "00000000-0000-4117-8c04-000000000017",
+              "leftValue": "={{ typeof $json.kind === 'string' }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "00000000-0000-4117-8c04-000000000018",
+      "name": "Notice Is Ready",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        880,
+        0
+      ]
+    },
+    {
       "id": "00000000-0000-4117-8c04-000000000009",
       "name": "Send Accounts Notice",
       "type": "n8n-nodes-base.executeWorkflow",
       "typeVersion": 1.2,
       "position": [
-        880,
+        1100,
         0
       ],
       "parameters": {
@@ -225,7 +258,7 @@
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        1100,
+        1320,
         0
       ],
       "parameters": {
@@ -234,12 +267,45 @@
       "onError": "continueErrorOutput"
     },
     {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "00000000-0000-4117-8c04-000000000019",
+              "leftValue": "={{ typeof $json.sent === 'number' }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "00000000-0000-4117-8c04-000000000020",
+      "name": "Notices Were Checked",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1540,
+        0
+      ]
+    },
+    {
       "id": "00000000-0000-4117-8c04-000000000012",
       "name": "Build Error Alert",
       "type": "n8n-nodes-base.set",
       "typeVersion": 3.4,
       "position": [
-        1100,
+        1320,
         440
       ],
       "parameters": {
@@ -248,13 +314,14 @@
             {
               "id": "00000000-0000-4117-8c04-000000000011",
               "name": "alert",
-              "value": "={{ (() => {\n  // The failed step's error starts with a fixed code such as AP_SHEET_READ_FAILED. Only that code and the\n  // execution id reach the email: never an amount, a supplier, an invoice number or a row of the Sheet.\n  const err = $json.error;\n  const raw = String((err && typeof err === 'object' ? err.message : err) || $json.message || '');\n  const found = raw.match(/^AP_[A-Z0-9_]{3,40}/);\n  const key = 'ap_approvals:' + (found ? found[0].toLowerCase() : 'unexpected_error');\n  return { severity: 'ERROR', key, short: key, lines: [\n    'AP approvals daily notices stopped: ' + (found ? found[0] : 'an unexpected error') + '.',\n    'n8n execution ' + String($execution.id).replace(/[^0-9A-Za-z]/g, '') + '.',\n    'No notice went out today. What to do: docs/ap_approvals.md, When it stops.',\n  ] };\n})() }}",
+              "value": "={{ (() => {\n  // The failed step's error starts with a fixed code such as AP_SHEET_READ_FAILED. Only that code and the\n  // execution id reach the email: never an amount, a supplier, an invoice number or a row of the Sheet.\n  const err = $json.error;\n  const raw = String((err && typeof err === 'object' ? err.message : err) || $json.message || 'AP_STEP_NOT_RUN');\n  const found = raw.match(/^AP_[A-Z0-9_]{3,40}/);\n  const key = 'ap_approvals:' + (found ? found[0].toLowerCase() : 'unexpected_error');\n  return { severity: 'ERROR', key, short: key, lines: [\n    'AP approvals daily notices stopped: ' + (found ? found[0] : 'an unexpected error') + '.',\n    'n8n execution ' + String($execution.id).replace(/[^0-9A-Za-z]/g, '') + '.',\n    ($('Send Accounts Notice').isExecuted ? 'A notice may have gone out: look for it in the accounts inbox.' : 'No notice went out today.') + ' What to do: docs/ap_approvals.md, When it stops.',\n  ] };\n})() }}",
               "type": "object"
             }
           ]
         },
         "options": {}
-      }
+      },
+      "executeOnce": true
     },
     {
       "id": "00000000-0000-4117-8c04-000000000013",
@@ -262,7 +329,7 @@
       "type": "n8n-nodes-base.executeWorkflow",
       "typeVersion": 1.2,
       "position": [
-        1320,
+        1540,
         440
       ],
       "parameters": {
@@ -350,7 +417,7 @@
       "type": "n8n-nodes-base.stopAndError",
       "typeVersion": 1,
       "position": [
-        1540,
+        1760,
         440
       ],
       "parameters": {
@@ -368,8 +435,8 @@
         -520
       ],
       "parameters": {
-        "content": "## AP Approvals - Daily Notices\nTells accounts once a day what waits in the `AP approvals` Sheet and what the AutoCount poster did.\n\n**Starts:** every day at 09:00 Singapore time, or Run Once By Hand.\n**Sends (through XB Accounts Notice Email), each as one table Supplier / Invoice / Dated / Status:**\n- AP_APPROVE when invoices wait for approval: how many, up to 20 listed (supplier, invoice number last 3, date).\n- AP_POSTED when the poster answered in the last 24 hours: posted, held (tried again by itself), not posted (needs Approve cleared and ticked again), cancelled, dry run.\nThe Next line names the approval page and the Sheet. No amounts: they are on the page and in the Sheet. One of each per day (the ref carries the date).\n**Stops:** a failed read or send -> one CONSIGN-INV alert, run ends as failed.",
-        "height": 380,
+        "content": "## AP Approvals - Daily Notices\nTells accounts once a day what waits in the `AP approvals` Sheet and what the AutoCount poster did.\n\n**Starts:** every day at 09:00 Singapore time, or Run Once By Hand.\n**Sends (through XB Accounts Notice Email), each as one table Supplier / Invoice / Dated / Status:**\n- AP_APPROVE when invoices wait for approval: how many, up to 20 listed (supplier, invoice number last 3, date).\n- AP_POSTED when the poster answered in the last 24 hours: posted, held (tried again by itself), not posted (needs Approve cleared and ticked again), cancelled, dry run.\nThe Next line names the approval page and the Sheet. No amounts: they are on the page and in the Sheet. One of each per day (the ref carries the date).\n**Stops:** a failed read or send, or a step n8n could not run (AP_STEP_NOT_RUN) -> one CONSIGN-INV alert, run ends as failed.",
+        "height": 420,
         "width": 700
       }
     },
@@ -456,7 +523,7 @@
       "main": [
         [
           {
-            "node": "Send Accounts Notice",
+            "node": "Notice Is Ready",
             "type": "main",
             "index": 0
           }
@@ -500,6 +567,42 @@
       ]
     },
     "Check Notices Sent": {
+      "main": [
+        [
+          {
+            "node": "Notices Were Checked",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Error Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Notice Is Ready": {
+      "main": [
+        [
+          {
+            "node": "Send Accounts Notice",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Error Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Notices Were Checked": {
       "main": [
         [],
         [

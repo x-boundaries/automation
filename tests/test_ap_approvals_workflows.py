@@ -30,6 +30,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.parse
 
 from tests import test_autocount_ap_poster as poster_tests
 from tests import test_consignment_invoice_check_workflow as consign
@@ -347,8 +348,6 @@ class GeneratedCodeTests(unittest.TestCase):
 
 
 class ExportShapeTests(unittest.TestCase):
-    LAST_STEPS = {"Compare Pending File", "Check Row Added", "Check Notices Sent", "Check Lists Written"}
-
     def setUp(self) -> None:
         self.workflows = {path: json.loads(path.read_text(encoding="utf-8")) for path in NEW_EXPORTS}
 
@@ -409,8 +408,8 @@ class ExportShapeTests(unittest.TestCase):
                     if node.get("onError") == "continueErrorOutput":
                         outputs = workflow["connections"][node["name"]]["main"]
                         self.assertEqual(2, len(outputs), node["name"])
-                        # The last step of a branch answers the caller (or ends the run): no next node.
-                        self.assertEqual(node["name"] not in self.LAST_STEPS, bool(outputs[0]), node["name"])
+                        # No Code or HTTP step is the last one: a step that could not run would end the run well (row 114).
+                        self.assertTrue(outputs[0], node["name"])
                         self.assertEqual([{"node": target, "type": "main", "index": 0}], outputs[1], node["name"])
                     elif node["type"] in ("n8n-nodes-base.code", "n8n-nodes-base.httpRequest"):
                         self.fail(node["name"] + " has no error output")
@@ -598,7 +597,7 @@ class AddRowTests(unittest.TestCase):
         changed = json.loads(json.dumps(same))
         changed["payload"]["total"] = "999.00"
         changed["payload_sha256"] = canonical_sha(changed["payload"])
-        refs = {"Find Existing Row": [found]}
+        refs = {"Find Existing Row": [found], "Pick Pending File": [{"file_id": "FILE_PENDING_01"}]}
         self.assertEqual([{"outcome": "exists", "reason": "", "row_id": req["row_id"]}],
                          out(ADD, "Compare Pending File", [{"statusCode": 200, "body": json.dumps(same)}], refs))
         self.assertEqual([{"outcome": "held", "reason": "AP_ROW_PAYLOAD_CHANGED", "row_id": req["row_id"]}],
@@ -1187,6 +1186,34 @@ class SyncTests(unittest.TestCase):
         self.assertTrue(accepted["output"][0]["json"].get("valid", True), accepted)
         self.assertEqual([], out(SYNC, "Report Problems", [{"problems": []}]))
 
+    def test_two_rows_told_once_within_an_hour_are_both_named_to_a_person(self) -> None:
+        """#197 row 124: these problems are told once per row, and XB Ops Alert Email holds back the same key for 60 minutes."""
+        def alert(*problems: tuple[str, str]) -> dict:
+            return out(SYNC, "Report Problems", [{"problems": [{"code": c, "row": r} for c, r in problems]}])[0]["alert"]
+
+        def emailed(sent: dict, now: dict) -> bool:
+            """Is `now` emailed 15 minutes after `sent` was?"""
+            (valid,) = out(OPS, "Validate Alert Request", [dict(now, system="CONSIGN-INV")])
+            self.assertTrue(valid["valid"], valid)
+            log = {"id": 1, "system": "CONSIGN-INV", "key": sent["key"], "severity": "ERROR", "outcome": "sent", "code": "",
+                   "folded_count": 0, "sent_at": iso_z(NOW_MS - 15 * MINUTE)}
+            (plan,) = out(OPS, "Decide Fold Or Send", [log], {"Validate Alert Request": [valid]})
+            self.assertEqual("AP Approvals", re.search(r"\[ (.+?) \]", plan["mail"]["subject"]).group(1) if plan["mail"] else "AP Approvals")
+            return plan["mail"] is not None
+
+        for code in ("AP_CHANGED_AFTER_SEND", "AP_SHEET_ROW_MOVED", "AP_SHEET_WRITE_NOT_READ_BACK"):
+            with self.subTest(code):
+                first, second = alert((code, "...0a1")), alert((code, "...0b2"))
+                self.assertTrue(emailed(first, second))
+                self.assertIn("0b2", " ".join(second["lines"]))
+                self.assertFalse(emailed(first, alert((code, "...0a1"))), "the same row again is a repeat")
+                # Also beside a problem that comes back on every run.
+                lasting = ("AP_PENDING_MISSING", "...0c3")
+                self.assertTrue(emailed(alert(lasting), alert(lasting, (code, "...0a1"))))
+        self.assertFalse(emailed(alert(("AP_PENDING_MISSING", "...0a1")), alert(("AP_PENDING_MISSING", "...0b2"))))
+        many = alert(*(("AP_CHANGED_AFTER_SEND", "...%03d" % n) for n in range(60)))
+        self.assertTrue(emailed(alert(("AP_CHANGED_AFTER_SEND", "...000")), many))
+
     def test_the_alert_for_a_missing_or_damaged_stored_file_gives_advice_that_works(self) -> None:
         """#538 row 21: Add Row changes nothing while the row is there, so running the email again is never the first
         step, and a row that is approved or posted must stay."""
@@ -1768,7 +1795,7 @@ class ConsignmentApprovalRowTests(unittest.TestCase):
                 there = found["output"][0]["json"]
                 self.assertIs(there["row_exists"], True)
                 (answer,) = out(ADD, "Compare Pending File", [{"statusCode": 200, "body": json.loads(stored["pending_content"])}],
-                                {"Find Existing Row": [there]})
+                                {"Find Existing Row": [there], "Pick Pending File": [{"file_id": "FILE_PENDING_01"}]})
                 self.assertEqual({"outcome": "exists", "reason": "", "row_id": valid["row_id"]}, answer)
                 bad = validate_row(dict(request, intake_key=""))
                 self.assertEqual("AP_ROW_INTAKE_KEY", bad["output"][0]["json"]["reason"])
@@ -1800,7 +1827,7 @@ class ConsignmentApprovalRowTests(unittest.TestCase):
         (item,) = out(CONSIGN, "Report Problems After Filing", handled,
                       {"Supplier Settings": [{"id": item["gmail_message_id"]} for item in handled]})
         alert = item["alert"]
-        self.assertEqual("run_failed:approval_row_failed", alert["key"])
+        self.assertEqual("run_failed:approval_row_failed", alert["short"])
         self.assertIn("AP approval row not added for Gmail message(s) ending ...5f6 (AP_ROW_TOTAL).", alert["lines"])
         accepted = run(OPS, "Validate Alert Request", [dict(alert, system="CONSIGN-INV")])
         self.assertTrue(accepted["ok"], accepted)
@@ -2458,8 +2485,8 @@ EXPRESSIONS = r"""
 const [path] = process.argv.slice(2);
 const c = JSON.parse(require('fs').readFileSync(path, 'utf8'));
 const $ = (name) => {
-  if (!(name in c.refs)) throw new Error('node not executed: ' + name);
-  return { first: () => c.refs[name][0], all: () => c.refs[name] };
+  if (!(name in c.refs)) return { isExecuted: false };
+  return { isExecuted: true, first: () => c.refs[name][0], all: () => c.refs[name] };
 };
 const run = (text) => new Function('$json', '$', '$execution', 'return (' + text + ');')(c.item, $, { id: '101' });
 process.stdout.write(JSON.stringify(c.values.map((value) => {
@@ -2614,23 +2641,75 @@ class FakeDrive:
         return {"statusCode": 200, "body": body}
 
 
-def run_branch(path: Path, start: str, items: list[dict], refs: dict, drive: FakeDrive, not_run: str = "",
-               now_ms: int = NOW_MS, seen: dict | None = None) -> tuple[str, list[dict]]:
+class FakeSheets:
+    """The `AP approvals` Sheet as these workflows see it (Sheets API v4). A range that names no tab is refused (400)."""
+
+    BASE = "https://sheets.googleapis.com/v4/spreadsheets/" + SHEET_ID + "/values"
+
+    def __init__(self, **tabs: list[list]) -> None:
+        self.tabs = {tab: [list(row) for row in values] for tab, values in tabs.items()}
+        self.writes: list[str] = []
+
+    def rows(self) -> list[dict]:
+        head, *rows = self.tabs["Approvals"]
+        return [dict(zip(head, row)) for row in rows]
+
+    def put(self, name: str, values: list[list]) -> bool:
+        found = re.fullmatch(r"'(\w+)'!([A-Z])(\d+)(?::[A-Z]\d+)?", name)
+        if not found or found.group(1) not in self.tabs:
+            return False
+        self.writes.append(name)
+        cells, left, top = self.tabs[found.group(1)], ord(found.group(2)) - 65, int(found.group(3)) - 1
+        for y, row in enumerate(values, top):
+            cells.extend([] for _ in range(y + 1 - len(cells)))
+            cells[y].extend("" for _ in range(left + len(row) - len(cells[y])))
+            cells[y][left:left + len(row)] = row
+        return True
+
+    def get(self, name: str) -> dict | None:
+        found = re.fullmatch(r"'(\w+)'!A(\d+):[A-Z](\d*)", name)
+        if not found or found.group(1) not in self.tabs:
+            return None
+        top, last = int(found.group(2)) - 1, int(found.group(3) or 0) or None
+        return value_range(found.group(1), self.tabs[found.group(1)][top:last])
+
+    def request(self, method: str, url: str, query: dict, body: bytes | None) -> dict:
+        refused = {"statusCode": 400, "body": {"error": {"code": 400}}}
+        if not url.startswith(self.BASE):
+            return {"statusCode": 404, "body": {"error": {"code": 404}}}
+        asked = urllib.parse.unquote(url[len(self.BASE):])
+        if asked.startswith(":batchGet?"):
+            found = [self.get(value) for value in re.findall(r"ranges=([^&]+)", asked)]
+            return {"statusCode": 200, "body": {"spreadsheetId": SHEET_ID, "valueRanges": found}} if all(found) else refused
+        if method == "GET":
+            found = self.get(asked[1:])
+            return {"statusCode": 200, "body": found} if found else refused
+        sent = json.loads(body or b"null") or {}
+        changes = sent.get("data", []) if asked == ":batchUpdate" else [{"range": asked[1:], "values": sent.get("values", [[]])}]
+        done = bool(changes) and all([self.put(change["range"], change["values"]) for change in changes])
+        return {"statusCode": 200, "body": {"updatedRows": len(changes[0]["values"])}} if done else refused
+
+
+def run_branch(path: Path, start: str, items: list[dict], refs: dict, drive: FakeDrive, not_run: str | set[str] = "",
+               now_ms: int = NOW_MS, seen: dict | None = None, sheets: FakeSheets | None = None,
+               calls: dict | None = None) -> tuple[str, list[dict]]:
     """Runs the committed workflow from one node along its own connections: Code nodes, IF and Set nodes and their
     expressions for real, Drive calls against the fake Drive. Stops at the end of a branch, or before a node that
     would leave Drive (a Sheets call or another workflow). Items keep their files (binary) as in n8n: a Code node
     returns its own, an IF passes them on, a Set or HTTP step drops them. Returns that node's name and its items.
-    not_run: a Code node that n8n cannot run (no free runner, too slow, out of memory). n8n then hands on what the node was
+    not_run: a Code node (or several) that n8n cannot run (no free runner, too slow, out of memory). n8n then hands on what the node was
     given by its normal output, and nothing by its error output (workflow-execute.ts at n8n@3.6.4).
-    seen: filled with what each node gave."""
+    seen: filled with what each node gave.
+    sheets: also makes the Sheets calls, against this Sheet. calls: Execute Workflow node -> what that workflow answers."""
     workflow = export(path)
     nodes = {node["name"]: node for node in workflow["nodes"]}
+    not_run = {not_run} if isinstance(not_run, str) else not_run
     refs, name = {k: received([step_item(path, k, i) for i in v]) for k, v in refs.items()}, start
     items = [j(i) for i in items]
     while True:
         node = nodes[name]
         params, kind, branch = node["parameters"], node["type"].rsplit(".", 1)[1], 0
-        if kind == "code" and name == not_run:
+        if kind == "code" and name in not_run:
             assert node["onError"] == "continueErrorOutput", name
         elif kind == "code":
             result = run_items(path, name, items, refs, now_ms)
@@ -2639,13 +2718,16 @@ def run_branch(path: Path, start: str, items: list[dict], refs: dict, drive: Fak
             branch = 0 if result["ok"] else 1
         elif kind == "if":
             (condition,) = params["conditions"]["conditions"]
-            branch = 0 if evaluate([condition["leftValue"]], items[0]["json"], refs) == [True] else 1
+            ways = {evaluate([condition["leftValue"]], item["json"], refs) == [True] for item in items}
+            assert len(ways) == 1, name + " sends its items two ways"
+            branch = 0 if ways == {True} else 1
         elif kind == "set":
             fields = params["assignments"]["assignments"]
-            values = evaluate([f["value"] for f in fields], items[0]["json"], refs)
-            items = [j(dict(zip([f["name"] for f in fields], values)))]
-        elif kind == "httpRequest" and "/drive/v3/files" in params["url"]:
-            sent = params["queryParameters"]["parameters"]
+            items = [j(dict(zip([f["name"] for f in fields], evaluate([f["value"] for f in fields], item["json"], refs))))
+                     for item in (items[:1] if node.get("executeOnce") else items)]
+        elif kind == "httpRequest" and (sheets or "/drive/v3/files" in params["url"]):
+            service = drive if "/drive/v3/files" in params["url"] else sheets
+            sent = params.get("queryParameters", {}).get("parameters", [])
             answers = []
             for item in items:
                 if params.get("contentType") == "binaryData" and params["inputDataFieldName"] not in item.get("binary", {}):
@@ -2653,17 +2735,20 @@ def run_branch(path: Path, start: str, items: list[dict], refs: dict, drive: Fak
                     answers, branch = [j({"error": "This operation expects the input data to contain a binary file"})], 1
                     break
                 url, *values = evaluate([params["url"], *(q["value"] for q in sent)], item["json"], refs)
-                answers.append(step_item(path, name, drive.request(
+                answers.append(step_item(path, name, service.request(
                     params["method"], url, dict(zip([q["name"] for q in sent], values)), sent_body(params, item, refs))))
             items = received(answers)
+        elif kind == "executeWorkflow" and calls:
+            inputs = params["workflowInputs"]["value"]
+            items = [j(calls[name](dict(zip(inputs, evaluate(list(inputs.values()), item["json"], refs))))) for item in items]
         else:
             return name, [i["json"] for i in items]
-        refs[name] = items
+        refs[name] = [] if branch and kind != "if" else items  # its normal output, which .first(0) reads, is empty after an error
         if seen is not None:
             seen[name] = [i["json"] for i in items if "json" in i]
         outputs = workflow["connections"].get(name, {"main": []})["main"]
         following = outputs[branch] if branch < len(outputs) else []
-        if not following:
+        if not following or not items:  # n8n does not start a step that is given no items
             return name, [i["json"] for i in items]
         (link,) = following
         name = link["node"]
@@ -2745,7 +2830,7 @@ class SharedDriveTests(unittest.TestCase):
         for shared in (True, False):
             with self.subTest(shared_drive=shared):
                 step, (answer,) = self.add_again(self.drive(shared))
-                self.assertEqual(("Compare Pending File", "exists", ""), (step, answer["outcome"], answer["reason"]))
+                self.assertEqual(("Return Answer", "exists", ""), (step, answer["outcome"], answer["reason"]))
 
     def test_refresh_lists_reads_the_export_folder(self) -> None:
         for shared in (True, False):
@@ -2888,6 +2973,200 @@ class SaveStepNotRunTests(unittest.TestCase):
             drive = FakeDrive({folder: False for folder in FOLDERS.values()})
             answer = self.save(drive, step, file_name="../evil.json")
             self.assertEqual((expected, []), ((answer["outcome"], answer["reason"]), drive.calls))
+
+
+class ApprovalStepNotRunTests(unittest.TestCase):
+    """n8n cannot run a Code step of the other four approval workflows and hands on what the step was given (#197 row 114).
+    Each workflow is walked whole, against a made-up Sheet and Drive: nothing wrong is written or sent, somebody is told,
+    and the next run puts it right."""
+
+    ROW = "consign-0123456789ab0001"
+    PAID = "consign-0123456789ab0002"
+
+    def setUp(self) -> None:
+        self.drive = FakeDrive({folder: False for folder in (*FOLDERS.values(), LISTS_SETTINGS["ac2_folder_id"])})
+        self.alerts: list[dict] = []
+        self.sent: list[dict] = []
+
+    @staticmethod
+    def steps(workflow: Path) -> set[str]:
+        return {n["name"] for n in export(workflow)["nodes"] if n["type"].endswith(".code")}
+
+    def save_file(self, request: dict) -> dict:
+        self.assertTrue(all(isinstance(value, str) for value in request.values()), request)
+        return run_branch(SAVE, "Validate Save Request", [request], {"When Called By Another Workflow": [request]}, self.drive)[1][0]
+
+    def ops_alert(self, request: dict) -> dict:
+        (valid,) = out(OPS, "Validate Alert Request", [request])
+        self.assertTrue(valid["valid"], (valid, request))
+        self.alerts.append(request)
+        return {"outcome": "sent"}
+
+    def told(self) -> str:
+        return " ".join(line for alert in self.alerts for line in alert["lines"])
+
+    # ---- Add Row
+    def add(self, sheets: FakeSheets, not_run: str = "", request: dict | None = None) -> dict:
+        end, (answer,) = run_branch(ADD, "Validate Row Request", [ADD_SETTINGS], {
+            "Approval Settings": [ADD_SETTINGS], "When Called By Another Workflow": [request or row_request()]}, self.drive,
+            not_run, sheets=sheets, calls={"Save Pending File": self.save_file})
+        self.assertLessEqual({"outcome", "reason", "row_id"}, set(answer))
+        self.assertLessEqual(set(answer), {"outcome", "reason", "row_id", "status"}, end)
+        return answer
+
+    def test_add_row_says_failed_and_adds_the_row_at_the_next_try(self) -> None:
+        failed = {"outcome": "failed", "reason": "AP_STEP_NOT_RUN", "row_id": ""}
+        # The step that cannot run -> are the pending file and the row there by then?
+        new = {"Validate Row Request": (0, 0), "Find Existing Row": (0, 0), "Check Pending Saved": (1, 0), "Check Row Added": (1, 1)}
+        again = {"Pick Pending File", "Compare Pending File"}
+        self.assertEqual(self.steps(ADD), set(new) | again)
+        for step, there in new.items():
+            with self.subTest(step):
+                self.setUp()
+                sheets = FakeSheets(Approvals=[HEADERS], Suppliers=[SUPPLIER_HEADERS], Lists=[LISTS_HEADERS])
+                answer = self.add(sheets, step)
+                self.assertEqual((failed, there), ({k: answer[k] for k in failed}, (len(self.drive.files), len(sheets.rows()))))
+                self.assertEqual("exists" if there[1] else "added", self.add(sheets)["outcome"])
+                self.assertEqual((1, 1), (len(self.drive.files), len(sheets.rows())))
+        for step in again:
+            with self.subTest(step):
+                before = [dict(row) for row in sheets.rows()]
+                answer = self.add(sheets, step)
+                self.assertEqual((failed, before), ({k: answer[k] for k in failed}, sheets.rows()))
+        with self.subTest("a bad request is not called refused when nobody looked"):
+            bad = row_request(total="1.234")
+            self.assertEqual(("rejected", "AP_ROW_AMOUNT"), tuple(self.add(sheets, "", bad)[k] for k in ("outcome", "reason")))
+            self.assertEqual(("failed", "AP_STEP_NOT_RUN"), tuple(self.add(sheets, "Validate Row Request", bad)[k] for k in ("outcome", "reason")))
+
+    def test_add_row_still_tells_the_status_of_a_bill(self) -> None:
+        sheets = FakeSheets(Approvals=[HEADERS], Suppliers=[SUPPLIER_HEADERS], Lists=[LISTS_HEADERS])
+        answer = self.add(sheets, request=bill_request())
+        self.assertEqual(("added", "", "NO_SUPPLIER"), tuple(answer[k] for k in ("outcome", "reason", "status")))
+        self.assertTrue(answer["row_id"])
+
+    # ---- Sync
+    def sync(self, sheets: FakeSheets, not_run: str | set[str] = "", now_ms: int = NOW_MS) -> str:
+        self.drive.now_ms = now_ms
+        ask = type(self.drive).request
+
+        def request(method: str, url: str, *rest: object) -> dict:
+            self.assertNotIn("undefined", url)
+            return ask(self.drive, method, url, *rest)
+
+        self.drive.request = request
+        return run_branch(SYNC, "Read Approval Sheet", [SYNC_SETTINGS], {"Approval Settings": [SYNC_SETTINGS]}, self.drive, not_run,
+                          now_ms, sheets=sheets, calls={"Save Queue File": self.save_file, "Send Ops Alert": self.ops_alert})[0]
+
+    def approvals(self, changed: bool = False) -> FakeSheets:
+        """A ticked invoice, and a posted one whose answer is not in the Sheet yet. changed: a bill whose file was sent
+        without the row knowing it, and whose account was changed since (told once)."""
+        self.setUp()
+        rows = [sheet_row(self.ROW, approve=True),
+                sheet_row(self.PAID, status="APPROVED", status_at=sgt(NOW_MS - 30 * MINUTE), approve=True)]
+        for kind, row, content, minutes in (
+                ("pending", self.ROW, pending_for(self.ROW), 90), ("pending", self.PAID, pending_for(self.PAID), 90),
+                ("approved", self.PAID, approved_file(self.PAID, NOW_MS - 30 * MINUTE), 30),
+                ("results", self.PAID, result_file(self.PAID, "POSTED", NOW_MS - 10 * MINUTE, doc="PI-EX102",
+                                                   approved_at=sgt(NOW_MS - 30 * MINUTE)), 10)):
+            self.drive.add("F_%s_%s" % (kind, row[-4:]), row + ".json", FOLDERS[kind], json.dumps(content), NOW_MS - minutes * MINUTE)
+        if changed:
+            bill, pending = bill_pending()
+            rows.append(bill_row(bill, codes=("400-E001", "6200-000", "TX-9"), approve=True, status_at=sgt(NOW_MS - 60 * MINUTE)))
+            self.drive.add("F_pending_bill", bill + ".json", FOLDERS["pending"], json.dumps(pending), NOW_MS - 90 * MINUTE)
+            self.drive.add("F_approved_bill", bill + ".json", FOLDERS["approved"], json.dumps({
+                "schema": "xb.ap_posting.approved.v2", "row_id": bill, "approved_at": sgt(NOW_MS - 15 * MINUTE), "kind": "expense_ap",
+                "codes": {"creditor_code": "400-E001", "account_code": "6100-000", "tax_code": "TX-9"},
+                "payload": pending["payload"], "payload_sha256": pending["payload_sha256"]}), NOW_MS - 15 * MINUTE)
+        return FakeSheets(Approvals=table(HEADERS, rows), Suppliers=table(SUPPLIER_HEADERS, [POWER]), Lists=table(LISTS_HEADERS, list(LIST_ROWS)))
+
+    def test_sync_tells_somebody_and_the_next_run_puts_it_right(self) -> None:
+        for step in sorted(self.steps(SYNC)):
+            with self.subTest(step):
+                sheets = self.approvals()
+                typed = [(row["approve"], row["undo"]) for row in sheets.rows()]
+                self.assertEqual("End Run As Failed", self.sync(sheets, step))
+                self.assertIn("AP_STEP_NOT_RUN", self.told())
+                for row in sheets.rows():  # as it was, or right: never a note or a status made from nothing
+                    self.assertIn((row["status"], row["note"]), (
+                        ("WAITING", ""), ("APPROVED", ""), ("APPROVED", "Approved: the poster picks it up on its next run."),
+                        ("POSTED", "Posted into AutoCount.")))
+                self.alerts.clear()
+                self.sync(sheets, now_ms=NOW_MS + 15 * MINUTE)
+                self.assertEqual([], self.alerts)
+                self.assertEqual([("APPROVED", ""), ("POSTED", "PI-EX102")], [(row["status"], row["ac2_doc_no"]) for row in sheets.rows()])
+                self.assertEqual(typed, [(row["approve"], row["undo"]) for row in sheets.rows()])
+                self.assertEqual(1, len([f for f in self.drive.named(self.ROW + ".json") if f["parents"] == [FOLDERS["approved"]]]))
+
+    def test_a_row_that_is_told_once_is_named_whichever_step_cannot_run(self) -> None:
+        for step in sorted(self.steps(SYNC)):
+            with self.subTest(step):
+                sheets = self.approvals(changed=True)
+                tail = sheets.rows()[2]["row_id"][-3:]
+                self.sync(sheets, step)
+                self.sync(sheets, now_ms=NOW_MS + 15 * MINUTE)
+                self.assertEqual("APPROVED", sheets.rows()[2]["status"])
+                self.assertRegex(self.told(), r"AP_CHANGED_AFTER_SEND \((rows ending )?\.\.\." + tail)
+
+    def test_no_workflow_acts_when_no_code_step_runs_any_more(self) -> None:
+        """The runner can also be gone from one step on: nothing after it writes, sends or ends well."""
+        for step in [n["name"] for n in export(SYNC)["nodes"] if n["type"].endswith(".code")]:
+            with self.subTest(step):
+                sheets = self.approvals()
+                order = [n["name"] for n in export(SYNC)["nodes"] if n["type"].endswith(".code")]
+                gone = set(order[order.index(step):])
+                written = len(self.drive.files) if "One Item Per File Write" in gone else len(self.drive.files) + 1
+                self.assertEqual("End Run As Failed", self.sync(sheets, gone))
+                self.assertIn("AP_STEP_NOT_RUN", self.told())
+                self.assertEqual((written, "Build Sheet Update" not in gone), (len(self.drive.files), bool(sheets.writes)))
+        for workflow, start, settings, sheets in (
+                (ADD, "Validate Row Request", ADD_SETTINGS, FakeSheets(Approvals=[HEADERS], Suppliers=[SUPPLIER_HEADERS], Lists=[LISTS_HEADERS])),
+                (NOTICES, "Read Approval Sheet", NOTICE_SETTINGS, FakeSheets(Approvals=table(HEADERS, [sheet_row(self.ROW)]))),
+                (LISTS, "Read Lists Tab", LISTS_SETTINGS, FakeSheets(Lists=[LISTS_HEADERS]))):
+            with self.subTest(workflow.name):
+                self.setUp()
+                end, items = run_branch(workflow, start, [settings], {
+                    "Approval Settings": [settings], "When Called By Another Workflow": [row_request()]}, self.drive, self.steps(workflow),
+                    sheets=sheets, calls={"Save Pending File": self.save_file, "Send Accounts Notice": self.sent.append, "Send Ops Alert": self.ops_alert})
+                self.assertEqual(([], [], {}), (sheets.writes, self.sent, self.drive.files))
+                self.assertIn("AP_STEP_NOT_RUN", items[0]["reason"] if workflow == ADD else self.told())
+
+    # ---- Daily Notices
+    def test_daily_notices_never_ends_well_when_a_step_could_not_run(self) -> None:
+        def send(request: dict) -> dict:
+            self.assertTrue(notice_accepted(request).get("valid"), request)
+            self.sent.append(request)
+            return answer
+
+        rows = [sheet_row(self.ROW), sheet_row(self.PAID, status="POSTED", status_at=sgt(NOW_MS - 60 * MINUTE), ac2_doc_no="PI-EX102")]
+        self.assertEqual({"Build Daily Notices", "Check Notices Sent"}, self.steps(NOTICES))
+        for step, answer, sent in (("Build Daily Notices", {"outcome": "sent", "reason": ""}, 0), ("Check Notices Sent", {"outcome": "sent", "reason": ""}, 2),
+                                   ("Check Notices Sent", {"outcome": "send_failed", "reason": "GMAIL"}, 2), ("", {"outcome": "sent", "reason": ""}, 2)):
+            with self.subTest(step, answer=answer["outcome"]):
+                self.setUp()
+                end, _ = run_branch(NOTICES, "Read Approval Sheet", [NOTICE_SETTINGS], {"Approval Settings": [NOTICE_SETTINGS]}, self.drive,
+                                    step, sheets=FakeSheets(Approvals=table(HEADERS, rows)),
+                                    calls={"Send Accounts Notice": send, "Send Ops Alert": self.ops_alert})
+                self.assertEqual((sent, 1 if step else 0), (len(self.sent), len(self.alerts)))
+                self.assertEqual(bool(step), end == "End Run As Failed")
+                if step:
+                    self.assertIn("AP_STEP_NOT_RUN", self.told())
+                    self.assertEqual(bool(sent), "may have gone out" in self.told())
+
+    # ---- Refresh Lists
+    def test_refresh_lists_never_ends_well_when_a_step_could_not_run(self) -> None:
+        self.assertEqual({"Pick AC2 Files", "Build Lists Update", "Check Lists Written"}, self.steps(LISTS))
+        for step, written in (("Pick AC2 Files", False), ("Build Lists Update", False), ("Check Lists Written", True), ("", True)):
+            with self.subTest(step):
+                self.setUp()
+                for name in LIST_FILES:
+                    self.drive.add("F_" + name, name, LISTS_SETTINGS["ac2_folder_id"], CSV[name], NOW_MS - 15 * MINUTE)
+                sheets = FakeSheets(Lists=[LISTS_HEADERS])
+                end, _ = run_branch(LISTS, "Read Lists Tab", [LISTS_SETTINGS], {"Approval Settings": [LISTS_SETTINGS]}, self.drive, step,
+                                    sheets=sheets, calls={"Send Ops Alert": self.ops_alert})
+                self.assertEqual((written, 1 if step else 0), (bool(sheets.writes), len(self.alerts)))
+                self.assertEqual(bool(step), end == "End Run As Failed")
+                if step:
+                    self.assertIn("AP_STEP_NOT_RUN", self.told())
 
 
 class SentFileTests(poster_tests.PosterCase):
@@ -3033,6 +3312,58 @@ class SentFileTests(poster_tests.PosterCase):
                 self.assertEqual("CANCELLED", self.row["status"])
                 self.assertEqual(self.result()["ac2_doc_no"], self.row["ac2_doc_no"])
 
+    def undo_sent_early(self, status: str) -> None:
+        """An approved row whose status is still `status` while the poster has just posted it, with Undo ticked."""
+        self.setUp()
+        self.assertEqual([], self.sync())
+        if status != "APPROVED":
+            more = {"HELD": {"reason": "creditor_not_found", "retry": "auto"}, "DRY_RUN": {"would": "post"}}[status]
+            self.answered(status, **more)
+            self.assertEqual([], self.sync())
+        self.poster()
+        self.assertEqual((status, ""), (self.row["status"], self.row["ac2_doc_no"]))
+        self.row["undo"] = True
+
+    def test_an_undo_sent_before_the_row_knew_it_was_posted_is_followed(self) -> None:
+        """#197 row 122: the same Sync learned that the bill is posted and sent the undo, and then could not tell the row."""
+        for status in ("APPROVED", "HELD", "DRY_RUN"):
+            with self.subTest(status):
+                self.undo_sent_early(status)
+                self.failed_save(self.UNCHECKED)
+                self.poster()
+                self.assertEqual([[], []], self.rounds(2))
+                self.assertEqual(("CANCELLED", self.result()["ac2_doc_no"]), (self.row["status"], self.row["ac2_doc_no"]))
+                self.assertTrue(self.row["ac2_doc_no"])
+                self.assertEqual((1, 1), (self.events().count("posted"), self.events().count("cancelled")))
+        with self.subTest("the poster has not cancelled it yet"):
+            self.undo_sent_early("APPROVED")
+            self.failed_save(self.UNCHECKED)
+            sent = sgt(self.ms)
+            self.ms += 15 * MINUTE
+            self.assertEqual([], self.sync())
+            self.assertEqual(([], "UNDO_REQUESTED", sent, self.result()["ac2_doc_no"]),
+                             (self.writes, *(self.row[k] for k in ("status", "status_at", "ac2_doc_no"))))
+        with self.subTest("the undo was saved, but the Sheet was not written"):
+            self.undo_sent_early("APPROVED")
+            before = dict(self.row)
+            self.assertEqual([], self.sync())
+            self.row.update(before)
+            self.poster()
+            self.assertEqual([[]], self.rounds())
+            self.assertEqual("CANCELLED", self.row["status"])
+
+    def test_a_refused_undo_sent_early_leaves_the_row_posted_with_its_number(self) -> None:
+        self.undo_sent_early("APPROVED")
+        self.failed_save(self.UNCHECKED)
+        (undo,) = [json.loads(f["content"]) for f in self.drive.files.values() if f["parents"] == [FOLDERS["undo"]]]
+        self.ms += 5 * MINUTE
+        self.drive.add("F_RESULT_0001", self.ROW + ".json", FOLDERS["results"], json.dumps(result_file(
+            self.ROW, "POSTED", self.ms, reason="undo_paid", doc="PI-EX101", requested_at=undo["requested_at"])), self.ms)
+        self.ms += 10 * MINUTE
+        self.assertEqual([], self.sync())
+        self.assertEqual(("POSTED", "PI-EX101"), (self.row["status"], self.row["ac2_doc_no"]))
+        self.assertTrue(self.row["note"].startswith("Undo refused (undo_paid)"), self.row["note"])
+
     def test_a_tick_that_was_cleared_after_its_file_was_sent_is_told(self) -> None:
         self.failed_save(self.UNCHECKED)
         self.row["approve"] = False
@@ -3153,6 +3484,57 @@ class SentFileTests(poster_tests.PosterCase):
                 self.assertEqual([], self.sync())
                 self.assertEqual(("UNDO_REQUESTED", "AP-00123", "Undo asked: the poster cancels the PI on its next run." + said),
                                  tuple(self.row[k] for k in ("status", "ac2_doc_no", "note")))
+
+    def test_a_code_with_a_full_stop_stays_in_the_note_after_posted(self) -> None:
+        """#197 row 123: a code may hold any printable character."""
+        self.bill()
+        self.tables["lists"].append({"tax_code": "TX-9.0", "tax_rate": "9", "tax_description": "Example tax"})
+        self.row["tax_code"] = "TX-9.0"
+        self.failed_save(self.UNCHECKED)
+        self.row.update(tax_code="TX-9", account_code="6200-000")
+        self.ms += 15 * MINUTE
+        self.assertEqual(["AP_CHANGED_AFTER_SEND"], self.sync())
+        self.answered("POSTED", doc="AP-00123")
+        self.assertEqual([], self.sync())
+        self.assertEqual("Posted into AutoCount. It was sent with account_code 6100-000 and tax_code TX-9.0,"
+                         " not with what this row shows now.", self.row["note"])
+
+    def test_a_whole_file_the_list_still_calls_empty_counts_as_sent(self) -> None:
+        """#197 row 125: Google's list can still say size 0 while the download gives the whole file."""
+        class OldList(FakeDrive):
+            kind = ""
+
+            def shown(self, file: dict, fields: str) -> dict:  # a search asks for modifiedTime, a read-back does not
+                answer = FakeDrive.shown(file, fields)
+                stale = "modifiedTime" in answer and file["parents"] == [FOLDERS.get(self.kind)]
+                return {**answer, "size": "0"} if stale else answer
+
+        for kind, end in (("approved", "POSTED"), ("undo", "CANCELLED")):
+            with self.subTest(kind):
+                self.setUp()
+                drive = OldList(self.drive.folders)
+                drive.files, self.drive = self.drive.files, drive
+                if kind == "undo":
+                    self.posted_row()
+                    self.row["undo"] = True
+                self.failed_save(self.UNCHECKED)
+                drive.kind = kind
+                self.poster()
+                self.assertEqual([[]], self.rounds())
+                self.assertEqual(([], end), (self.writes, self.row["status"]))
+                self.assertEqual(1, self.events().count("posted"))
+
+    def test_a_file_listed_as_empty_that_cannot_be_downloaded_is_left_alone(self) -> None:
+        self.failed_save(self.EMPTY[1])
+        (file,) = [f for f in self.drive.files.values() if f["parents"] == [FOLDERS["approved"]]]
+        before = dict(self.row)
+        self.ms += 15 * MINUTE
+        self.drive.replies[file["id"]] = {"statusCode": 503, "body": ""}
+        self.assertEqual((["AP_SENT_FILE_INVALID"], [], before), (self.sync(), self.writes, self.row))
+        self.drive.replies.clear()
+        self.ms += 15 * MINUTE
+        self.assertEqual(([], "APPROVED"), (self.sync(), self.row["status"]))
+        self.assertEqual(1, len(self.writes))
 
     def test_codes_changed_after_an_empty_file_are_the_ones_that_are_sent(self) -> None:
         self.bill()
