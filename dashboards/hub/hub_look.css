@@ -58,6 +58,36 @@ table.top th { white-space: normal; max-width: 104px; } table.top td:first-child
 table.top td, table.top th { padding-inline: 7px; }
 @media (max-width: 640px) { td:has(> .under), .pin1 td:first-child, .pin2 td:nth-child(2) { min-width: 116px; } #szSeasons .book td { position: static; } .sz-run { grid-template-columns: repeat(5, minmax(0, 1fr)); } table.top td:first-child, table.top th:first-child { min-width: 130px; } }
 
+/* Margin per item: Top sellers, Items and brands, and what a row opens. A row that is open holds one cell over the whole
+ * table; what is in it stays in view when the table scrolls sideways (the container is the table's own .scroll). */
+.phone { display: none; }
+.under-total { display: grid; gap: 2px; margin-top: 8px; max-width: 100ch; font-size: .88rem; color: var(--muted); } .under-total p { margin: 0; } .under-total strong { color: var(--ink); }
+details.guide.how-t details.more:not([open]) > summary::before { content: "+ "; }
+.guide > p, .guide > ol, .guide > h4 { max-width: 76ch; margin: 8px 0; } .guide > ol { padding-left: 20px; } .guide > ol li { margin: 4px 0; }
+table.full { font-size: .8rem; } table.full th, table.full td { padding-inline: 3px; } table.full > thead th { font-size: .76rem; white-space: normal; vertical-align: bottom; } table.full > thead th.n { max-width: 74px; }
+@media (min-width: 641px) { table.full td:first-child { max-width: 158px; } }
+table.full td .small { font-size: .74rem; } table.full tr.total > td { font-size: .74rem; }
+tr.item, tr.ord { cursor: pointer; } tr.item:hover > td, tr.ord:hover > td { background: var(--accent-soft); }
+.scroll:has(> table > tbody > tr.opened) { container-type: inline-size; }
+table tbody tr.opened > td, table tbody tr.opened:hover > td { position: static; padding: 0; color: inherit; background: var(--bg); box-shadow: none; max-width: none; white-space: normal; text-align: left; }
+.inrow { position: sticky; left: 0; width: 100cqw; box-sizing: border-box; padding: 12px 16px 18px 26px; display: grid; gap: 10px; } .inrow > * { min-width: 0; } .inrow h4, .guide h4 { margin: 0; font-size: .92rem; } .inrow p { margin: 0; }
+.inrow .inrow { padding-left: 12px; } .order { display: grid; gap: 8px; } .order h4, .order p { margin: 0; } #subview > .order { margin-top: 18px; }
+table.in { width: auto; min-width: min(100%, 420px); font-size: .86rem; } table.in > thead th, table.in > tbody > tr > * { padding: 4px 12px 4px 0; } table.in > tbody > tr > *:not(:first-child), table.in > thead th:not(:first-child) { padding-left: 12px; }
+table.in tr > :first-child:not([colspan]) { position: static; min-width: 0; max-width: none; padding-left: 0; background: transparent; box-shadow: none; }
+table.in th[scope="row"] { border-bottom-color: var(--line); text-align: left; font-weight: 400; color: inherit; white-space: nowrap; } table.in tr.key > * { font-weight: 600; border-top: 1px solid var(--line-strong); } table.in td.how { color: var(--muted); font-weight: 400; white-space: nowrap; }
+table.card .name { display: block; max-width: 170px; margin-left: auto; white-space: normal; overflow-wrap: anywhere; }
+/* The page's own rules for wide tables paint what stays in view white; inside an opened row it has the panel's colour, and titles do not stay. */
+#view .inrow .scroll > table > thead > tr > th { position: static; background: transparent; box-shadow: none; }
+#view .inrow .scroll.wide > table:not(.pin2) > * > tr > :first-child:not([colspan]) { background: var(--bg); }
+.under-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px; margin-top: 6px; }
+@media (max-width: 640px) {
+  .phone { display: contents; } .cx:not(.more-on) .px { display: none; }
+  .cx:not(.more-on) > table.full > thead th.n { max-width: 46px; } .cx:not(.more-on) > table.full { font-size: .76rem; } .cx:not(.more-on) > table.full > * > tr:not(.opened) > * { padding-inline: 2px; } .cx:not(.more-on) > table.full tr.total > td { font-size: .7rem; } .cx:not(.more-on) > table.full > tbody > tr:not(.opened) > td:first-child { min-width: 110px; max-width: 110px; overflow-wrap: anywhere; }
+  table.top { font-size: .84rem; } table.top td, table.top th { padding-inline: 4px; } table.top th { max-width: 58px; } table.top td:first-child, table.top th:first-child { min-width: 108px; max-width: none; }
+  table.in { font-size: .8rem; } table.card > thead th.n:not(:last-child) { min-width: 62px; max-width: 62px; overflow-wrap: anywhere; } table.card .name { display: none; }
+  .inrow { padding: 10px 8px 14px; } .inrow .inrow { padding-left: 0; } table.in > thead th, table.in > tbody > tr > * { padding-right: 4px; } table.in > thead th:not(:first-child), table.in > tbody > tr > *:not(:first-child) { padding-left: 5px; }
+  table.in > thead th, table.in th[scope="row"] { white-space: normal; } tr.ord > td:not(.n) { white-space: nowrap; } tr.ord > td { height: 44px; } }
+
 /* Marketplace report: status, earlier versions, tables */
 .rstate { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 6px 20px; font-size: .88rem; }
 .report-state { gap: 6px; }
@@ -101,7 +131,6 @@ table.top td, table.top th { padding-inline: 7px; }
   #view .scroll.wide { scroll-snap-type: x proximity; scroll-padding-left: var(--name, 104px); }
   #view .scroll.wide > table > thead > tr > th { scroll-snap-align: start; }
   #view .scroll.wide::before { content: "Swipe sideways for more columns"; display: block; position: sticky; left: 0; width: max-content; font-size: .78rem; color: var(--muted); padding-bottom: 4px; }
-  #items > * > tr > * { padding-inline: 5px; } #items > tbody > tr > td:first-child { max-width: 150px; overflow-wrap: anywhere; }
 }
 
 /* Where the round button has no room beside the page's column (a phone, a tablet, a small laptop), Ask Claude is a narrow tab

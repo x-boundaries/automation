@@ -98,6 +98,9 @@ button, input { font: inherit; } button { min-height: 34px; padding: 6px 12px; c
 
   // Words from the data stay words: tags in them are never built.
   var bad = '<img src="x" onerror="1">\'&"';
+  document.body.insertAdjacentHTML("beforeend", '<div id="view3"><details class="how-t how-box" id="g1"><summary>How this is worked out</summary><dl class="colmeans"></dl></details><div class="scroll"><table data-box="g1"><thead><tr><th>Units</th></tr></thead></table></div><div class="scroll"><table data-box="g1"><thead><tr><th>Units</th><th>Net sales</th></tr></thead></table></div></div>');
+  cols.dress($("#view3"));
+  out.guide = { boxes: $$("#view3 details").length, words: $$("#g1 dt").map(function (x) { return x.textContent; }), hints: $$("#view3 th[data-mean]").length };
   document.body.insertAdjacentHTML("beforeend", '<div id="bar2"></div><div id="view2"><div class="tbar"><h3>T</h3></div><div class="scroll"><table data-tkey="h"><thead><tr><th></th></tr></thead><tbody><tr><td>1</td></tr></tbody></table></div></div>');
   $("#view2 th").textContent = bad;
   var opts = [{ value: "", label: bad }, { value: bad, label: bad + "2", note: bad, group: bad }];
