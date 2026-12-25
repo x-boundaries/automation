@@ -344,6 +344,16 @@ class WaitingTests(unittest.TestCase):
                                                 {"Intake Settings": dict(intake.settings, id=MAIL)}))
 
 
+class NoPlanTests(unittest.TestCase):
+    def test_a_folder_lookup_without_a_plan_stops_the_email(self) -> None:
+        # "Plan Year Folder" could not run: the lookup must not say that the parent folder is closed.
+        for intake in INTAKES:
+            with self.subTest(intake.system):
+                result = intake.pick([], plan={"store": True})
+                self.assertFalse(result["ok"])
+                self.assertIn("not planned", result["error"])
+
+
 class DuplicateTests(unittest.TestCase):
     def test_the_duplicate_check_never_looks_at_folders(self) -> None:
         # So a bill filed before this change (in the old folder), or filed in another year's folder, still counts.

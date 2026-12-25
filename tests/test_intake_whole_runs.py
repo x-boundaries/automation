@@ -378,6 +378,10 @@ class RunnerFailsTests(WholeRunCase):
                 self.assertTrue(stored, f"{key} is labelled as handled, but nothing is in Drive: {labels}")
             if not failed:
                 self.assertTrue(stored or intake.waiting in labels, key)
+            elif told and not stored and shot["stopped_at"] != step:
+                # Named as stopped, never under "nothing needs filing again".
+                self.assertTrue(any(intake.tail(key) in line for line in named.splitlines()
+                                    if line.startswith(("Stopped: ", "Not handled: "))), named)
         asked = [alert["key"][-3:] for alert in shot["alerts"]
                  if alert["accepted"] and alert["key"].startswith("needs_review_")]
         self.assertTrue({intake.tail(key)[-3:] for key in keys if key in shot["from"]}.issuperset(asked),

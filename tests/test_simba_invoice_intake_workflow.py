@@ -1434,6 +1434,14 @@ class LabelAndAlertTests(unittest.TestCase):
         self.assertEqual((True, "label_list_failed"),
                          tuple(self.email_done(filed, {"outcome": "sent"}, mailbox=mailbox)[k] for k in ("label_failed", "mailbox_code")))
 
+    def test_email_done_needs_the_label_result(self) -> None:
+        # "Mailbox Done" could not run and handed Gmail's answer on: whether the labels are right is not known.
+        result = run_one("Email Done", [{"json": {"outcome": "sent"}}], {
+            "Intake Settings": {"json": SETTINGS}, "Mailbox Done": {"json": {"id": "18f0a1b2c3d4e5f6", "labelIds": ["INBOX"]}},
+            "Choose Label": {"json": {"result": "FILED", "alert": None, "gmail_message_id": "18f0a1b2c3d4e5f6"}}})
+        self.assertFalse(result["ok"])
+        self.assertIn("not confirmed", result["error"])
+
     def test_gmail_alert_or_trial_failures_fail_the_run_at_the_end(self) -> None:
         handled = [{"json": {"gmail_message_id": "18f0a1b2c3d4e5f7", "label_failed": False, "archive_failed": False,
                              "alert_failed": False, "trial_failed": False}},
