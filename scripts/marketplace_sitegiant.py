@@ -265,10 +265,11 @@ class SiteGiantFiles(SalesSource):
                             raise ms.StatementError(f"{name}: order ..{order.number[-4:]} is there twice with different amounts; find out which is right")
                         raise ms.StatementError(f"{name}: an order is in two files with different amounts; keep only the newest export")
                     before = orders[key].exported
-                    last = orders[key] if before and before > exported else order
+                    last = orders[key] if twice or before and before > exported else order
                     orders[key] = replace(last, exported=max(exported, before or exported), closed_units=_closed_units(returns, key))
             for key, rows_of in in_file.items():
-                if len(rows_of) > 1 + len(repeated.get(key, ())):
+                # Two exports can both have it twice: the second row is then of the same one as the order.
+                if len(rows_of) > 1 and (key not in repeated or orders[key].lines == rows_of[0].lines):
                     repeated[key] = tuple(rows_of[1:])
         accepted = {key: len({number for number, *_ in lines}) for key, lines in returns[GIVEN_BACK].items()}
         entries = [order.last_entry for order in orders.values() if order.last_entry]
@@ -608,15 +609,16 @@ class PaymentReport:
         for name, says in _CHARGE_SAYS.items():
             of_orders(name, says)
         if any(o["unpaid_shipping"] for o in orders):
-            of_orders("unpaid_shipping", "Shipping in the report that the buyer never paid, because the order was cancelled")
+            of_orders("unpaid_shipping", "Buyer's shipping that the report shows and no payout has: no sale is left, or the amounts are not there yet")
         of_orders(SALE, "Sale in SiteGiant's payment report, after the refunds it shows", is_total=True)
         for why in sorted({o["why"] for o in orders if o["difference"]}):
             of_orders("difference", why, [o for o in orders if o["why"] == why])
         of_orders("net_sale", "Our net sales with GST", is_total=True)
         step("gst", "GST", net_sales - total("net_sale"))
         step("net_sales", "Net sales, as the month has them now", net_sales, is_total=True)
-        # Orders are whole cents with GST, and the figure is rounded once from the exact amounts.
-        if abs(Fraction(total("net_sale") * 100) / (100 + Fraction(gst_percent)) - net_sales) > Fraction(len(orders) + 1, 2):
+        # The figure is rounded from the exact amounts. An order is a whole cent with GST: SiteGiant's own net sale always was, another one is rounded.
+        rounded = sum(bool(o["difference"]) for o in orders)
+        if abs(Fraction(total("net_sale") * 100) / (100 + Fraction(gst_percent)) - net_sales) > 1 + Fraction(rounded, 2):
             raise ReportError(f"the orders of {where} are not the month's net sales")
         return {
             "month": str(month), "platform": self._platform, "read_on": self._read_on,

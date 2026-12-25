@@ -1046,13 +1046,13 @@ class WeeklyJob:
                 trials.mkdir(exist_ok=True)
                 name = f"{self._now:%Y%m%d-%H%M%S}"
                 _patiently(lambda: os.rename(result, trials / name))
-                return None, {"month": str(month), "orders_without_reason": facts.without_reason, "shopee_note": shopee.note, **facts.stock_receives}
+                return None, {"month": str(month), "orders_without_reason": facts.without_reason, "shopee_note": shopee.note, "lines_missing": facts.lines_missing, **facts.stock_receives}
             good = self._history.commit(run, result, raw, {
                 "previous": last.id, "made_at": self._now.isoformat(timespec="seconds"), "started_from_hand": False, "month": str(month),
                 "autocount_read_on": str(autocount.read_on), "pulled_on": str(pulled.pulled_on), "rows": {**last.record["rows"], **rows, **receive_rows},
                 "returns": sorted(returns), "exported": exported.isoformat(),
                 "orders_without_reason": facts.without_reason, "changed_after_confirmed": facts.changed_after_confirmed,
-                "run_again": facts.run_again, "shopee_used": sorted({*last.record["shopee_used"], *used}),
+                "run_again": facts.run_again, "lines_missing": facts.lines_missing, "shopee_used": sorted({*last.record["shopee_used"], *used}),
                 "shopee_checked_to": facts.shopee_checked[1] and str(facts.shopee_checked[1]), "shopee_note": shopee.note, **facts.stock_receives})
             return good, None
         except (marketplace_match.MatchError, ms.StatementError) as error:
@@ -1145,6 +1145,8 @@ def _run_said(outcome):
         more += [f"CHECK: {warning}."] if warning else []
         changed = [c for c in facts.get("changed_after_confirmed", []) if c["new"]]
         more += [f"CHECK: {c['channel']} {c['month']} changed after it was Confirmed." for c in changed]
+        lacks = facts.get("lines_missing")
+        more += [f"CHECK: the payment report lines of {', '.join(lacks)} are not in the file. The runbook says how to bring them in."] if lacks else []
         more += [f"CHECK: {month} can settle now. Export its reports and run it again." for month in facts.get("run_again", [])]
     elif outcome.hub == "copied":
         more.append("The result of the run before reached the Hub.")

@@ -1407,6 +1407,44 @@ class PaymentReportTest(WeeklyCase):
         self.command("run")
         self.assertIn(("2026-11", "Shopee"), self.reports())
 
+    def test_a_month_without_its_lines_is_said(self):
+        """The tool before did not keep them, and this job does not read that month again by itself (#520 row 165)."""
+        self.by_hand(read_on="2026-12-07")
+        for name in ("reported.json", HUB_NAME):
+            path = self.dir / "by_hand" / name
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            raw.pop("payment_reports")
+            path.write_text(json.dumps(raw), encoding="utf-8")
+        shutil.copyfile(self.dir / "by_hand" / HUB_NAME, self.hub)
+        self.command(*self.start_from())
+        self.pull("2027-01-11")
+        self.command("run")
+        missing = sorted({m["month"] for m in self.hub_data()["payment_reports"]["months_missing"]})
+        self.assertTrue(missing)
+        self.assertIn(f"CHECK: the payment report lines of {', '.join(missing)} are not in the file", self.said)
+
+    def test_the_way_back_to_the_tool_before(self):
+        """As the runbook says it: both folders away, the last run of that tool as the first one, and the same set again (row 164)."""
+        self.started()
+        self.pull("2026-12-14")
+        self.command("run")
+        kept = self.dir / "kept"
+        kept.mkdir()
+        for name in ("work", "raw"):
+            (self.dir / name).rename(kept / name)
+        returns = next((kept / "raw" / "0002-20261214").rglob("returns.xlsx"))
+        self.command("start-from", "--folder", str(kept / "work" / "runs" / "0002-20261214"), "--returns", str(returns))
+        self.pull("2026-12-21")
+        hub = self.hub.read_bytes()
+        self.command("run")
+        good = self.hub_data()
+        for name in ("work", "raw"):
+            shutil.rmtree(self.dir / name)
+        self.assertNotEqual(self.hub.read_bytes(), hub)
+        self.command("start-from", "--folder", str(kept / "work" / "runs" / "0002-20261214"), "--returns", str(returns))
+        self.command("run")
+        self.assertEqual(self.hub_data(), good)
+
 
 class MarginTest(WeeklyCase):
     """What the margin per item needs: AutoCount's margin feed of the night, and the newest list of goods received back."""

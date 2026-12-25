@@ -1065,6 +1065,7 @@ class SalesFacts:
     shopee_check_done: bool  # Shopee's own files of this run were usable for the check
     shopee_checked: tuple  # (first day, last day) checked so far, over all runs; None and None when it never was
     stock_receives: dict  # the day of the list of goods received back and the warning about it, by their names in the net sales file
+    lines_missing: list  # months, as text, whose payment report lines are not in the net sales file
 
     @property
     def exit_code(self):
@@ -1112,7 +1113,8 @@ def run_sales(args, today):
     return SalesFacts(
         len(sales.failing), sales.confirmed_changes(), [str(month) for month in sales.months_to_run_again()], again,
         bool(args.shopee_files) and not shopee_files.reasons, (shopee_files.first, shopee_files.last),
-        {name: margins[name] for name in marketplace_items.LIST_FACTS} if margins else {})
+        {name: margins[name] for name in marketplace_items.LIST_FACTS} if margins else {},
+        sorted({m["month"] for m in reports["months_missing"]}))
 
 
 def _item_margins(args, settings, sales, booked, read_on, data, today):
@@ -1152,10 +1154,17 @@ def _print_margins(margins):
             print(f"  {m['month']} {m['platform']}: {noted} order{'' if noted == 1 else 's'} with a note in the file, {differ} of them not equal to SiteGiant's payout")
 
 
+def _named(months):
+    return ", ".join(f"{m['month']} {m['platform']}" for m in months)
+
+
 def _print_payment_reports(reports, months):
     """Only the `months` that this run read. The earlier ones are in the file as they were."""
     read = [m for m in reports["months"] if m["month"] in months]
-    print(f"SiteGiant's payment reports line by line: {', '.join(f'{m['month']} {m['platform']}' for m in read)}")
+    print(f"SiteGiant's payment reports line by line: {_named(read)}")
+    if reports["months_missing"]:
+        print(f"  CHECK: the payment report lines of {_named(reports['months_missing'])} are not in the file, because an older tool read them last. "
+              "The runbook says how to bring them in")
     for m in read:
         differ = [f"{s['says']} ({s['orders']} order{'' if s['orders'] == 1 else 's'})" for s in m["steps"] if s["step"] in ("twice", "difference")]
         if differ:

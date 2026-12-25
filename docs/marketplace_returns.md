@@ -181,6 +181,7 @@ All amounts are cents with GST. This example has made-up orders:
   "version": 1,
   "gst_percent": 9,
   "not_included": ["Shopee and Lazada ads", "campaign and marketing packages", "Lazada's programme fee", "vouchers that are repaid to the platform"],
+  "months_missing": [],
   "order_columns": ["number", "day", "status", "payout", "fees", "affiliate", "shipping", "other", "unpaid_shipping", "sale", "difference", "net_sale", "why", "note", "amounts"],
   "months": [{
     "month": "2026-11",
@@ -213,6 +214,7 @@ All amounts are cents with GST. This example has made-up orders:
 | Name | What it is |
 | --- | --- |
 | `not_included` | Costs that SiteGiant does not have, so they are in no line. Whoever shows these figures must say so |
+| `months_missing` | The months and channels that are in `months` of the file but have no lines here, each as `{"month": "2026-09", "platform": "Shopee"}`. **The page must say so for such a month,** for example "SiteGiant's lines of September 2026 are not here yet", and never show it as 0. How to bring them in: [below](#bringing-the-earlier-months-in) |
 | `read_on` | No order of the month is from an older export than this day |
 | `columns` | Each money column that has an amount: its name in SiteGiant, the step it belongs to, and what its amount does to the payout: 1 adds, -1 comes off (Shopee shows a charge as a plus), 0 nothing |
 | `without_amounts` | The money columns of the report that are 0 for every order |
@@ -224,9 +226,10 @@ All amounts are cents with GST. This example has made-up orders:
 - **A column belongs to a step** or is one of these: `sale`, `refund` and `rebate` are parts of Lazada's sale (Shopee's report has only the refund and the rebate). `payout` is Shopee's payout; Lazada's report has no such column, and its payout is the total of all its lines. `information` is in no step, for example a voucher that Shopee paid for.
 - **The orders behind a step** are the ones whose amount under the name of the step is not 0. For a `difference` the order's `why` is also the `says` of the step.
 - **`twice`** as a step is there only when the report has an order twice. SiteGiant's totals count both rows, our net sales one.
-- **`unpaid_shipping`** as a step is there only when a cancelled Shopee order still shows the buyer's shipping. It is in the shipping column, but in no payout.
-- **`gst`** also has the rounding: an order is a whole cent, the month is rounded once. The last step is the month's figure in the same file, with what changed after it was Confirmed.
-- **`note`** is there for an order with a difference or an adjustment. Its amounts are without GST unless it says so.
+- **`unpaid_shipping`** as a step is there only when a Shopee order shows the buyer's shipping and no payout has it. Either no sale is left, because the order was cancelled or refunded in full, or the amounts are not there yet: it is shipped, waits to be packed, or is completed and SiteGiant has not loaded them. It is in the shipping column.
+- **`gst`** also has the rounding, a few cents at most: an order is a whole cent, the month is rounded from the exact amounts. The last step is the month's figure in the same file, with what changed after it was Confirmed.
+- **`note`** says more about a difference, and what a Shopee adjustment is, as far as the tool knows. Its amounts are without GST unless it says so. An adjustment of Lazada has its own column, so its name says what it is.
+- **The first row of an order that is there twice** is in `orders`, the second in `twice`.
 
 **Why an order's net sale is not the sale in SiteGiant's report** (`why`):
 
@@ -242,9 +245,30 @@ An order that waits for its amounts has a difference of 0 and counts as 0. An or
 
 **Affiliate commission that Shopee took later** is an adjustment in SiteGiant's report, so here it is under `other`. The [margin per item](#margin-per-item) counts it as affiliate commission. The total of the charges is the same.
 
-**Earlier months** stay as the run that read them last found them. `reported.json` keeps them. A month that was last read before the tool had this key comes in when it is read again.
+**Earlier months** stay as the run that read them last found them. `reported.json` keeps them. A month that was last read before the tool had this key is in `months_missing` until it is read again, and a `CHECK` line says it after every run.
 
-**Going back to an older version of the tool:** it refuses a `reported.json` with this key. Go on from the result folder of the last run before the change.
+#### Bringing the earlier months in
+
+**Needed once,** after the first run with this key, and before a page is built on it. A run reads only its month and the two before it, and the weekly job never reads an older one by itself. Example: the running month is December and September is missing.
+
+1. Export the payment reports of September to December again, and **the return list last**.
+2. Run by hand with `--month 2026-11`, the reports of September to November and the return list. `--previous` is the newest result: of the weekly job, the newest folder in `runs`.
+3. Run by hand with `--month 2026-12`, the reports of October to December and the same return list. `--previous` is the result of step 2.
+4. `months_missing` in the file of step 3 is empty, and there is no `CHECK` line about payment report lines. The figures and marks of the months are as they were, apart from what is really new.
+5. When the weekly job is in use, give it that result with `start-from` and the same return list. With an older list it stops with `old_export`. Its next `run` needs a new set, and only that one brings the lines to the Hub.
+
+When an older month is missing too, begin with the month two after it.
+
+#### Going back to an older version of the tool
+
+It refuses a `reported.json` with this key, so it cannot go on from a run of this version. The chain goes on from the last run of the older version.
+
+- **By hand:** give the result folder of that run as `--previous`.
+- **The weekly job:** `start-from` alone does not work, because the job looks at its newest run first and stops with `last_run_damaged`. Nothing is damaged, so put no folder back from the backup. Do this instead:
+  1. Switch the morning task off, when it is on, and move the work folder and the raw folder away. Do not delete them.
+  2. `start-from` the last run of the older version: its folder in `runs` of the moved work folder, with the return list that run read. That list is in the moved raw folder, in the folder with the same name. When the run came in with `start-from` itself, it is the list that was given then.
+  3. `run` with the newest set again. That version has not read it, so it is not used up. A set that is too old by now stops with `old_export`: pull a new one.
+  4. When it stops with `hub_has_more`, a run in between Confirmed something. Copy `marketplace_net_sales.json` from the folder of step 2 over the Hub's file, and `run` again.
 
 **It writes nothing when the money does not add up,** in an order or in a month. See [When it stops](#when-it-stops).
 
@@ -398,6 +422,7 @@ An order with several causes is named after its return, and the note lists each 
 
 These `CHECK` lines on the screen do not stop the run:
 
+- **`CHECK: the payment report lines of <months> are not in the file`:** an older version of the tool read those months last. The figures are right, only [the lines](#the-payment-reports-line-by-line) are missing. [Bring them in](#bringing-the-earlier-months-in).
 - **`CHECK: <n> orders changed after Confirmed`:** see `changed_after_confirmed.csv`. Tell finance, because the Confirmed figure was already in use.
 - **`CHECK: the month and <n> days changed after Confirmed`:** see the `Changed after Confirmed` lines in `net_sales.csv` and `net_sales_by_day.csv`, and tell finance too. It can appear without the line above. Example: an order came back before its month was Confirmed, and was sold after all.
 - **`CHECK: <n> orders of <month> have a new return on the list, but this run does not read that month`:** a run reads only its month and the two before it, so the figure of that older month does not show the return. Export the payment reports of that month again first, and those of the two months before it when they were reported: files that an earlier run read confirm nothing. The first result folders kept only the files of the last run, so the tool cannot always warn you about the September 2026 reports. Always export them again before you run September again. Then run the older month again with `--month <month>`: give those new exports, the newest return list, and the newest result folder as `--previous`. Use the new folder as `--previous` in the next run.
@@ -532,14 +557,14 @@ The screen has one plain sentence and a code. Exit code 0 is done, 1 not done, 2
 | `no_new_files` | Nothing is wrong. Only the job by itself says it: no new set is in the folder |
 | `match_stopped` | Read `last_stop.txt`, then [When it stops](#when-it-stops) |
 | `no_chain` | Give the newest run by hand with `start-from` |
-| `last_run_damaged` | The folder of the named run is damaged or missing. Put it back from the backup. Do not go on from an older one: it does not know what was Confirmed since |
+| `last_run_damaged` | After going back to an older version of the tool: [see there](#going-back-to-an-older-version-of-the-tool). Else the folder of the named run is damaged or missing. Put it back from the backup. Do not go on from an older one: it does not know what was Confirmed since |
 | `confirmed_lost` | Do not work around it. A figure that was Confirmed would have changed without a word. Find out why first |
 | `hub_missing` | The shared drive is not there or the path is wrong. The job never makes a new file there |
 | `hub_has_more` | Somebody put a newer file on the Hub by hand. Give the folder of that run with `start-from`, then run with a new set |
 | `hub_unreadable`, `hub_copy_failed`, `hub_restore_failed` | Run again with the same files. When it stays, look at the file at that place. After `hub_restore_failed` it can be half written: the Hub refuses such a file, and the good one from before is in `hub_before` |
 | `hub_changed_since` | Nothing was undone. The copies in `hub_before` can be put there by hand |
 
-`CHECK` lines after a good run: a figure `changed after it was Confirmed` is said once, in the first run that shows it, and again only when it changes again. `<month> can settle now` means: export the reports of that month and the two before it, and `run --month` for it.
+`CHECK` lines after a good run: a figure `changed after it was Confirmed` is said once, in the first run that shows it, and again only when it changes again. `the payment report lines of <months> are not in the file` is said after every run until [they are brought in](#bringing-the-earlier-months-in). `<month> can settle now` means: export the reports of that month and the two before it, and `run --month` for it.
 
 - **The files of one visit serve one run.** An older month needs its own exports, also of the months both runs read, and of the return list.
 - **Coins typed by hand** are not an input of this job. Give them to a run by hand and `start-from` its result. Shopee's own files make them unnecessary.

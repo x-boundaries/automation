@@ -193,7 +193,8 @@ class SalesCase(base.Case):
         now = {(m["month"], m["platform"]): m["figure"][0] + m["figure"][2] for m in data["months"]}
         listed = [(m["month"], m["platform"]) for m in data["payment_reports"]["months"]]
         self.assertEqual(len(listed), len(set(listed)))
-        self.assertLessEqual(set(listed), set(now))
+        self.assertEqual({*listed, *((m["month"], m["platform"]) for m in data["payment_reports"]["months_missing"])}, set(now))
+        self.assertEqual(len(listed) + len(data["payment_reports"]["months_missing"]), len(now))
         for month, channel in listed:
             report = self.report(channel, month)
             rows = [*report["orders"].values(), *report["twice"]]
@@ -207,6 +208,7 @@ class SalesCase(base.Case):
                 self.assertEqual(sum(row[step] for step in ("payout", "fees", "affiliate", "shipping", "other", "unpaid_shipping")), row["sale"])
                 self.assertEqual(row["sale"] + row["difference"], row["net_sale"])
                 self.assertEqual(bool(row["why"]), bool(row["difference"]))
+                self.assertTrue(row["note"] or channel != "Shopee" or not row["other"], row)
             so_far = 0
             for step in report["steps"]:
                 if step["total"]:
@@ -2547,6 +2549,8 @@ class LateCommissionTest(CoinsCase):
         self.assertEqual((self.result(self.ORDER), self.mark(), self.not_final("Shopee")), (("equal", "100.00", "0.00"), ("Confirmed", ""), {}))
         self.assertEqual([row[c] for c in ("Affiliate commission incl GST", "Other charges incl GST", "Payout incl GST")], ["8.72", "0.00", "100.28"])
         self.assertIn("adjustment -8.72 with GST is an affiliate commission booked late: 8% of what the buyer paid, plus GST", row["Note"])
+        lines = self.report()["orders"][self.ORDER]  # SiteGiant's line stays an adjustment there, with the same words
+        self.assertEqual((lines["other"], lines["affiliate"], lines["note"]), (872, 0, row["Note"]))
 
     def test_the_shopee_voucher_is_not_paid_by_the_buyer(self):
         self.sold(shopee_voucher=900)
@@ -2744,7 +2748,8 @@ class PaymentReportTest(ConfirmedCase):
             "Customer Paid Shipping (SGD)": 199, "Shopee Shipping Charge (SGD)": -429, "Service Fee (SGD)": 327, "Transaction Fee (SGD)": 218,
             "Commission Fee (SGD)": 1962, "Seller Return Refund (SGD)": -2725, "Reverse Shipping Fee (SGD)": 299, "AMS Commission Fee (SGD)": 218,
             "Order Adjustment Amount (SGD)": -447, "Shopee Payout Amount (SGD)": 31724})
-        self.assertEqual(self.order(self.ORDER), {"payout": 8180, "fees": 1526, "affiliate": 218, "shipping": 529, "other": 447, "sale": 10900, "net_sale": 10900})
+        self.assertEqual(self.order(self.ORDER), {"payout": 8180, "fees": 1526, "affiliate": 218, "shipping": 529, "other": 447, "sale": 10900, "net_sale": 10900,
+                                                  "note": "adjustment -4.47 with GST is the return handling fee"})
         self.assertEqual(self.order("2611FAKE000003"), {
             "payout": 9919, "fees": 981, "sale": 10900, "difference": -10900, "why": "refund only on the return list", "note": "refund only on the return list -100.00"})
         self.assertEqual((report["orders"][self.ORDER]["day"], report["orders"][self.ORDER]["status"], report["read_on"]), ("2026-11-10", "Completed", "2027-01-31"))
@@ -2793,12 +2798,38 @@ class PaymentReportTest(ConfirmedCase):
             group, sign = sg.counts_as(sg.LAZADA, fee)
             self.assertEqual((counts_as.get(group, -order.net_sale), sign), (700, 1), fee)
 
-    def test_shipping_that_the_buyer_never_paid(self):
-        """SiteGiant shows it on a cancelled order. It is in the shipping column and in no payout."""
-        self.shopee_row(self.ORDER, 0, status="Cancelled", paid_shipping=199)
-        self.payments["Shopee"][0]["Shopee Payout Amount (SGD)"] = "0"
+    def shipping_in_no_payout(self, status, payout=0, sale=0, **amounts):
+        """The reason must be true for every order behind the step, so it names no status."""
+        self.shopee_row(self.ORDER, sale, status=status, paid_shipping=199, **amounts)["Shopee Payout Amount (SGD)"] = base.money(payout)
         self.run_sales()
-        self.assertEqual(self.steps()[3:7], [("shipping", -199, 1), ("other", 0, 0), ("unpaid_shipping", 199, 1), ("sale", 10900, 10)])
+        self.assertEqual([(name, cents, n) for name, cents, n in self.steps() if name in ("unpaid_shipping", "sale")], [("unpaid_shipping", 199, 1), ("sale", 10900, 10)])
+        says = next(s["says"] for s in self.report()["steps"] if s["step"] == "unpaid_shipping")
+        self.assertEqual(says, "Buyer's shipping that the report shows and no payout has: no sale is left, or the amounts are not there yet")
+
+    def test_shipping_of_a_cancelled_order(self):
+        self.shipping_in_no_payout("Cancelled")
+        self.assertEqual(self.steps()[3], ("shipping", -199, 1))
+
+    def test_shipping_of_an_order_that_is_shipped(self):
+        self.shipping_in_no_payout("Shipped")
+
+    def test_shipping_of_an_order_that_waits_to_be_packed(self):
+        self.shipping_in_no_payout("Pending Process")
+
+    def test_shipping_of_a_completed_order_without_its_amounts(self):
+        self.shipping_in_no_payout("Completed")
+
+    def test_shipping_of_an_order_that_was_refunded_in_full(self):
+        self.invoice("Shopee", self.ORDER, "IV-0001", "2026-11-10", [("SKU-A", 1, 10900)])
+        self.came_back(self.ORDER, "SKU-A")
+        self.shipping_in_no_payout("Completed", payout=-520, sale=10900, charge=-520, refund=-11099)
+
+    def test_shopees_refund_and_rebate_have_their_own_names(self):
+        """They are parts of the sale, in no step, and the page names them by this."""
+        self.shopee_sold(self.ORDER, 10900, refund=-10900, rebate=500)
+        self.run_sales()
+        kinds = {name: (counts_as, sign) for name, counts_as, sign in self.report()["columns"]}
+        self.assertEqual((kinds["Seller Return Refund (SGD)"], kinds["Vouchers & Rebates (SGD)"]), (("refund", 1), ("rebate", 1)))
 
     def test_amounts_that_sitegiant_never_got(self):
         self.shopee_row(self.ORDER, 0)
@@ -2823,6 +2854,33 @@ class PaymentReportTest(ConfirmedCase):
         report = self.report()
         self.assertEqual((report["totals"]["Commission Fee (SGD)"], [row["number"] for row in report["twice"]]), (1962, [self.ORDER]))
 
+    def test_two_rows_that_differ_where_no_figure_looks(self):
+        """The first is the order and the second is the other one. Each is in SiteGiant's total once."""
+        self.shopee_sold(self.ORDER, 10900)
+        self.payments["Shopee"].append(dict(self.payments["Shopee"][0]))
+        for row, amount in zip(self.payments["Shopee"], ("118.99", "50.00")):
+            row["Total Order Amount (SGD)"] = amount
+        old = self.export("again", SHOPEE_HEADER, [{**row, "Total Order Amount (SGD)": "1.00"} for row in self.payments["Shopee"]], made="2027-01-20")
+        name = "Total Order Amount (SGD)"
+        for out, more in (("one", []), ("two", [old])):  # also beside an older export that has it twice
+            with self.subTest(out):
+                self.extra = more
+                self.run_sales(out)
+                report = self.report()
+                self.assertEqual((report["orders"][self.ORDER]["amounts"][name], [row["amounts"][name] for row in report["twice"]], report["totals"][name]), (11899, [5000], 16899))
+        self.extra = [self.export("again", SHOPEE_HEADER, [{**row, "Total Order Amount (SGD)": "1.00"} for row in self.payments["Shopee"][:2]], made="2027-02-01")]
+        self.run_sales("three")
+        self.assertEqual(self.report()["totals"][name], 200)
+
+    def test_an_adjustment_has_its_note(self):
+        """Also when the net sale is SiteGiant's own: one that nobody knows, and the handling fee that the tool knows."""
+        self.shopee_sold(self.ORDER, 10900, adjustment=-1000)
+        self.shopee_sold("2611FAKE000002", 10900, refund=-10900, adjustment=-447)
+        self.run_sales()
+        self.assertEqual((self.order(self.ORDER)["other"], self.order(self.ORDER).get("why")), (1000, None))
+        self.assertIn("adjustment -10.00 with GST is not the return handling fee", self.order(self.ORDER)["note"])
+        self.assertEqual(self.order("2611FAKE000002")["note"], "refund -100.00; adjustment -4.47 with GST is the return handling fee")
+
     def test_an_order_in_two_files_counts_once_and_the_newest_export_counts(self):
         """Two reports with the same order are no second row of SiteGiant. A column that no figure needs may have changed since."""
         self.shopee_sold(self.ORDER, 10900)
@@ -2835,6 +2893,18 @@ class PaymentReportTest(ConfirmedCase):
                 self.run_sales(f"{made}-{where}", more=["--sitegiant-payments", *([str(old), *now] if where == "before" else [*now, str(old)])])
                 self.assertEqual(self.report()["orders"][self.ORDER]["amounts"]["Total Order Amount (SGD)"], 300 if made == "2027-01-20" else 200)
                 self.assertEqual((self.report()["twice"], self.report()["read_on"]), ([], "2027-01-31"))
+
+    def test_orders_that_are_rounded_may_add_up_to_some_cents(self):
+        """One of three pieces came back from each of nine orders: 72.67 with GST is a third of a cent too much each time."""
+        for n in range(1, 10):
+            number = f"2611FAKE00000{n}"
+            self.shopee_sold(number, 10900, items=[("SKU-A", 3, 10900)])
+            self.came_back(number, "SKU-A", number=f"R{n}")
+        self.run_sales()
+        figure = {name: cents for name, cents, _ in self.steps()}
+        self.assertEqual(figure["net_sale"], 9 * 7267 + 10900)
+        self.assertEqual(figure["net_sales"], 9 * 10000 * 2 // 3 + 10000)
+        self.assertGreater(figure["net_sale"] / 1.09 - figure["net_sales"], 1)
 
     def test_what_sitegiant_does_not_have_is_named(self):
         self.run_sales()
@@ -2889,6 +2959,7 @@ class EarlierPaymentReportTest(ConfirmedCase):
     def test_september_stays_after_a_december_run(self):
         before = self.report(month="2026-09")
         self.assertEqual((len(before["twice"]), before["orders"]["2609FAKE000001"]["difference"]), (1, -10900))
+        self.assertEqual([self.report(month=m)["twice"] for m in ("2026-10", "2026-11")], [[], []])  # a second row counts in its own month only
         self.read_on = "2027-01-31"
         self.later_run()
         self.assertEqual(self.report(month="2026-09"), before)
@@ -2898,7 +2969,26 @@ class EarlierPaymentReportTest(ConfirmedCase):
     def test_a_month_that_an_older_tool_read_is_not_there(self):
         self.kept(lambda raw: raw.pop("payment_reports"))
         self.later_run()
-        self.assertEqual({m["month"] for m in self.net_sales_file()["payment_reports"]["months"]}, {"2026-10", "2026-11", "2026-12"})
+        reports = self.net_sales_file()["payment_reports"]
+        self.assertEqual({m["month"] for m in reports["months"]}, {"2026-10", "2026-11", "2026-12"})
+        self.assertEqual(reports["months_missing"], [{"month": "2026-09", "platform": "Shopee"}, {"month": "2026-09", "platform": "Lazada"}])
+        self.assertIn("CHECK: the payment report lines of 2026-09 Shopee, 2026-09 Lazada are not in the file", self.stdout)
+
+    def test_nothing_is_said_when_no_month_is_missing(self):
+        self.later_run()
+        self.assertEqual(self.net_sales_file()["payment_reports"]["months_missing"], [])
+        self.assertNotIn("payment report lines of", self.stdout)
+
+    def test_a_figure_that_is_some_cents_off_is_no_rounding(self):
+        """Eleven orders have SiteGiant's own net sale, so nothing is rounded for them. It would stand under GST."""
+        path = self.dir / "out" / "reported.json"
+        good = path.read_bytes()
+        for channel, cents in (("Lazada", 2), ("Lazada", -2), ("Shopee", 3)):  # one Shopee order has another net sale
+            with self.subTest(channel=channel, cents=cents):
+                path.write_bytes(good)
+                self.kept(lambda raw: raw["months"]["2026-09"][channel].update(net_sales=raw["months"]["2026-09"][channel]["net_sales"] + cents))
+                self.later_run(expect=2)
+                self.assertIn(f"the orders of 2026-09 {channel} are not the month's net sales", self.stderr)
 
     def test_what_was_kept_is_checked(self):
         path = self.dir / "out" / "reported.json"

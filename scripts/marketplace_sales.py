@@ -45,7 +45,7 @@ import marketplace_shopee_files as sf
 import marketplace_statements as ms
 from csv_safety import coerce_csv_cell
 from marketplace_items import OrderMoney, dump_months, load_months
-from marketplace_sitegiant import HANDLING_FEE, LAZADA, NOT_IN_SITEGIANT, REPORT_COLUMNS, SHOPEE, SHOWN_AS_ADJUSTMENT, PaymentReport, ReportRow
+from marketplace_sitegiant import HANDLING_FEE, LAZADA, NOT_IN_SITEGIANT, OTHER, REPORT_COLUMNS, SHOPEE, SHOWN_AS_ADJUSTMENT, PaymentReport, ReportRow, counts_as
 
 ROUNDING = 3  # cents without GST
 QUIET_DAYS = 3  # each channel has orders almost every day; a longer silence means a part of the month is missing
@@ -420,7 +420,10 @@ class Comparer:
         order, net, why = c.order, self._with_gst(c), ""
         if net != order.net_sale:
             why = c.reason if c.reason == FROM_AUTOCOUNT else SHOWN_AS_ADJUSTMENT if _refund_in_other(order, order.net_sale - net) else c.where
-        return ReportRow(order.number, str(order.day), order.status, order.net_sale, net, why, c.note if why or order.other else "", dict(order.lines))
+        # `order.other` is without what the tool has named, but the line of the adjustment is still there.
+        adjusted = sum(cents for column, cents in order.lines if counts_as(order.platform, column)[0] == OTHER)
+        fee = f"adjustment {cash(HANDLING_FEE)} with GST is the return handling fee" if order.platform == SHOPEE and adjusted == HANDLING_FEE else ""
+        return ReportRow(order.number, str(order.day), order.status, order.net_sale, net, why, _join(c.note, fee) if why or adjusted else "", dict(order.lines))
 
     def _price_sold(self, order, booked):
         """The price of what Shopee's report counts as sold, cents with GST. An item cancelled before delivery is not in it. 0 when nobody can tell."""
@@ -1562,7 +1565,10 @@ def payment_reports_json(sales, gst_percent):
     """The key `payment_reports` of the same file: every money line of SiteGiant's payment reports, and the steps from its payout to our net sales."""
     reports = sales.payment_reports()
     return {
-        "version": 1, "gst_percent": gst_percent, "not_included": list(NOT_IN_SITEGIANT), "order_columns": list(REPORT_COLUMNS),
+        "version": 1, "gst_percent": gst_percent, "not_included": list(NOT_IN_SITEGIANT),
+        # in this file, but last read by a tool that did not keep the lines yet
+        "months_missing": [{"month": str(month), "platform": platform} for month, platform, _ in _entries(sales) if (month, platform) not in reports],
+        "order_columns": list(REPORT_COLUMNS),
         "months": [reports[(month, platform)].block(month, entry["net_sales"], gst_percent)
                    for month, platform, entry in _entries(sales) if (month, platform) in reports]}
 
