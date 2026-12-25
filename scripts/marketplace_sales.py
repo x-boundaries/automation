@@ -1116,6 +1116,11 @@ class MonthlySales:
                 for month, platforms in sorted(self._reported.months.items(), key=lambda pair: str(pair[0])) if month.first < self.months[0].first
                 for platform, entry in platforms.items() if entry["open"]}
 
+    def months_to_run_again(self):
+        """The months before the ones this run reads that a new run can settle, oldest first: what the CHECK lines name."""
+        months = {month for month, _ in self.late_returns()} | set(self.late_deductions())
+        return sorted(months | {month for (month, _), (_, _, can_settle) in self.left_open().items() if can_settle}, key=str)
+
     def _new_run_helps(self, platform, number, reported):
         """Whether a new run can settle an order of an earlier run. A closed return stays open in it until Shopee's own files
         go past its return time. But not when the list has changed since: no longer closed, or a new return beside it.
@@ -1137,6 +1142,26 @@ class MonthlySales:
         entry = self.entries[(month, platform)]
         return bool(Marked(entry["net_sales"], entry["confirmed"]).changed), sum(bool(Marked(*day).changed) for day in entry["days"].values())
 
+    def confirmed_changes(self):
+        """What changed after it was Confirmed, one entry per month and channel, over every month reported so far.
+
+        `new` says whether the last run did not show it yet, or showed another amount. So one change is told once.
+        Cents without GST. The figure of the month is None while the month is Provisional.
+        """
+        found = []
+        for month, platforms in sorted(self.all_months().items(), key=lambda pair: str(pair[0])):
+            for platform, entry in platforms.items():
+                now, before = _changed(entry), _changed(self._reported.entry(month, platform))
+                if now:
+                    orders = [entry["orders"][key] for what, key in now if what == "order"]
+                    is_confirmed = entry["confirmed"] is not None
+                    found.append({
+                        "month": str(month), "channel": platform, "orders": len(orders),
+                        "orders_confirmed": sum(o["confirmed"] for o in orders), "orders_now": sum(o["net"] or 0 for o in orders),
+                        "month_confirmed": entry["confirmed"], "month_now": entry["net_sales"] if is_confirmed else None,
+                        "new": any(before.get(key) != amount for key, amount in now.items())})
+        return found
+
     def reported_before(self, month, platform):
         return self._reported.figure(month, platform)
 
@@ -1155,6 +1180,16 @@ def _reasons(open_points):
     for why in open_points:
         found.update({re.sub(r" until \d{4}-\d\d-\d\d$", "", reason) for reason in why.split("; ") if reason})
     return dict(found.most_common())
+
+
+def _changed(entry):
+    """{(order, day or month, its name): cents now} of everything in one channel's month that is not what it was Confirmed at."""
+    if entry is None:
+        return {}
+    figures = {("order", number): (o["net"] or 0, o["confirmed"]) for number, o in entry["orders"].items()}
+    figures.update({("day", day): tuple(pair) for day, pair in entry["days"].items()})
+    figures[("month", "")] = (entry["net_sales"], entry["confirmed"])
+    return {key: now for key, (now, confirmed) in figures.items() if confirmed is not None and now != confirmed}
 
 
 def _what_changed(old, new):
@@ -1347,9 +1382,11 @@ def net_sales_json(sales):
         return [marked.shown, marked.status, marked.changed]
     rule = sales.rule
     returns_to = min(rule.newest_returns.get(platform, date.min) for platform in sales.platforms)  # for every channel
+    checked = [day and str(day) for day in (rule.shopee_files.first, rule.shopee_files.last)]
     return {
         "schema": NET_SALES_SCHEMA, "version": 1, "autocount_read_on": str(rule.read_on),
         "returns_to": None if returns_to == date.min else str(returns_to), "return_days": rule.return_days,
+        "shopee_checked_from": checked[0], "shopee_checked_to": checked[1],  # against Shopee's own files; None when never
         "months": [{
             "month": str(month), "platform": platform, "figure": figure(entry["net_sales"], entry["confirmed"]),
             "orders_count": entry["count"], "open": entry["open"], "no_reason": entry["no_reason"],

@@ -36,7 +36,8 @@ It is offline and read only: it reads files you exported and writes into one new
 
 - **`--previous`** is the result folder of the last run. The very first time, give `--first-run` instead. Then the earlier months may be left out.
 - **`--out`** must be a new folder each time, so that what was reported stays.
-- **Running the same month again:** give `--previous` the folder of the month before, not of the first try. Compared with the first try, a late change it already showed would read 0.00.
+- **Always the last run that counts,** also when it was for the same month, as in the weekly job. Only that folder knows everything that was Confirmed, the coins, and which files were used. `Changed since the last run` then means since that run, and `Changed after Confirmed` still counts from the day a figure was Confirmed.
+- **A try you throw away does not count.** Run it again with the `--previous` of that try, for example after you looked up coins.
 
 The zip files can be used as downloaded. They and the results hold real orders, and the return list can hold remarks from customers: keep them in a private folder. The results hold no names, addresses or phone numbers.
 
@@ -60,15 +61,15 @@ SiteGiant is the source of the monthly figures, and no month needs Shopee's file
 
 - **Order by order:** each order counts in the month it was placed. Never compare a month's total of Shopee's files with a month here: Shopee's files go by the day the money moved.
 - **It adds up:** for every order, the income file (`Income` and `Adjustment`) must equal the balance report to the cent. The report's own running balance and totals must add up too, so a missing line is found.
-- **Money taken back that SiteGiant does not show:** Shopee's file is right (owner decision INT-AUT520-024). It counts as money given back in the month the order was placed, and it does not hold the order. The note of the order says `taken back by Shopee, not shown in SiteGiant`. Nobody has to ask Shopee.
+- **Money taken back that SiteGiant does not show:** Shopee's file is right (owner decision INT-AUT520-024). It counts as money given back in the month the order was placed. It does not hold the order, unless its amount is only an estimate (see below). The note of the order says `taken back by Shopee, not shown in SiteGiant`. Nobody has to ask Shopee.
   - **How much net sales come off:** Shopee takes back what it had paid out, which is the sale less its fees. So the same part of the sale comes off: half of the payout is half of the sale.
   - A refund can hold a few dollars more, for the parcel. They are left out when the rest is the price of some of the goods on the invoice in one way only. Otherwise they stay in, so the part can be a few dollars too large.
 - **The same return on SiteGiant's list counts once.** SiteGiant's figure stays, and the deduction only confirms it. When Shopee took back more than that return, the rest counts too.
 - **Money that Shopee gave back again** leaves the sale as it was.
-- **A deduction means the same whichever file it comes from.** The income file alone gives an order the same net sale and the same mark as both files. The balance report alone does so too, except where the [Shopee coins](#shopee-coins) are needed: only the income file has them, so those orders stay Provisional. The control total needs both.
+- **A deduction means the same whichever file it comes from.** The income file alone gives an order the same net sale as both files. The balance report alone does so too, except where the [Shopee coins](#shopee-coins) are needed: only the income file has them, so those orders stay Provisional. The mark is the same too, with one exception: a closed return without a deduction needs both files to settle, because only the control total shows that no deduction is missing.
 - **What the files do not say clearly is named and never guessed.** The order stays Provisional with `Shopee's own files do not show clearly what it took back after the payout`. That is only so for a kind of line nobody has seen yet, for two files that contradict each other (also with the same total: one deduction with two dates, or in two lines), and when Shopee took back less than the return on SiteGiant's list or the coins for that return are not known.
 - **A deduction that was read always counts,** but its amount does not always tell how much of the sale it was. Then the order stays Provisional with `part of an order returned after the payout, valued by estimate`.
-- **A closed return settles** by its deduction. With several returns, only as many settle as there are deductions. The others wait until the check has passed the return time of the order: then the sale stands.
+- **A closed return settles** by its deduction. With several returns, only as many settle as there are deductions. The others wait until the check, with both files, has passed the return time of the order: then the sale stands.
 - **Late charges get a name:** a late affiliate commission, for example, is no unknown adjustment any more.
 - **The coins** come from the income file. See [Shopee coins](#shopee-coins).
 
@@ -125,7 +126,7 @@ Look them up by hand only without those files, or when the buyer paid more than 
 | `not_final.csv` | What can still move, per month and channel: the number of orders, the amount, and whether it is `taken out` of the net sales figure, `still in` it or `not in it yet`. No line means that these exports show nothing open, as long as the screen shows no `CHECK` line and the exit code is 0. A buyer can still start a new return, so it does not mean that the month can never change |
 | `shopee_own_files.csv` | Every Shopee order for which Shopee's own files show money taken back, or differ from each other: the amount, what it is, and what came off net sales for it |
 | `late_changes.csv` | Every order whose net sale is not what the last run reported, and what changed |
-| `marketplace_net_sales.json` | The same figures and marks for the Performance Hub, page Sales & margin, view Marketplace net sales. Copy it into the finance folder that the Hub reads; the tool does not copy it. It has order numbers, so finance only |
+| `marketplace_net_sales.json` | The same figures and marks for the Performance Hub, page Sales & margin, view Marketplace net sales. Copy it into the finance folder that the Hub reads; this tool does not copy it, [the weekly job](#the-weekly-job) does. It also says from and up to which day Shopee's own files were checked. It has order numbers, so finance only |
 | `reported.json` | What this run reported, what is Confirmed, the Shopee coins known so far, what Shopee's own files showed, and a checksum of each SiteGiant file that this run and the runs before it read, for the next run. Do not edit it |
 
 The screen shows counts and dates only. Exit codes are the same as for the other check: 0 every order has a reason, 1 at least one has none, 2 stopped and nothing written.
@@ -206,7 +207,7 @@ None of these rules makes a credit note or suggests one.
 | --- | --- | --- |
 | `ACCEPTED` | Shopee | Given back |
 | `REFUND_SUCCESS`, `REFUND_PENDING` | Lazada | Given back for the returned items, once the payment report shows it |
-| `BUYER_RETURN_ITEM`, `SELLER_AGREE_RETURN` | Lazada | Undecided. Given back once the payment report has taken back the price of those items |
+| `REQUEST_INITIATE`, `BUYER_RETURN_ITEM`, `SELLER_AGREE_RETURN` | Lazada | Undecided: the buyer has only just asked, or the return is on its way. The order stays Provisional. Given back once the payment report has taken back the price of those items |
 | `PROCESSING` | Shopee | Undecided, unless nothing is left of the sale |
 | `CANCELLED` | Shopee | The sale stands |
 | `CLOSED` | Shopee | **Proves nothing.** Shopee took money back for a return that the list calls closed, and SiteGiant does not show it. The sale stays in net sales and the order stays Provisional, with all that is left of it in `not_final.csv`, until [Shopee's own files](#shopees-own-files-an-extra-check) go past its return time |
@@ -269,6 +270,126 @@ These `CHECK` lines on the screen do not stop the run:
 - **`CHECK: ... the same file as in an earlier run`:** an old export was given again, so it cannot show a later change. Export that month again.
 - **`CHECK: <n> orders are twice in one payment file and count once`:** the two rows are the same. If they were two real payments, the order's sale is too low: compare it with the order in SiteGiant.
 - **`CHECK: <n> Lazada refunds in the payment report are not on the return list`:** the refunds are in the figure, because Lazada's report shows them. SiteGiant's list is known to miss some, but many of them mean that the export lacks its Lazada rows: press Sync and export the whole list again. An order is also named when it has returns on the list and the refund fits none of them. The screen names the orders by their last 4 characters, and their note says it too.
+
+### The weekly job
+
+`scripts/marketplace_weekly.py` does steps 3 and 4 above, and puts the result where the Performance Hub reads it, with one command. **Status:** built, not live, and nothing starts it by itself yet.
+
+It begins when SiteGiant's files are there. How they arrive is the setting `route`. Only `folder` is built: somebody puts the set into a folder. It opens no page, signs in nowhere and sends nothing.
+
+| Command | What it does |
+| --- | --- |
+| `check-settings --config FILE` | Reads the settings and stops |
+| `check-files --config FILE` | Checks the set of files and stops |
+| `run --config FILE` | Checks, matches, keeps the result and gives the Hub the new file |
+| `run --config FILE --no-hub` | A trial. The result goes to `trials` in the work folder. The Hub and the next run are not touched, and the files can be used again |
+| `start-from --config FILE --folder RESULT --returns LIST` | Goes on from the result folder of a run by hand. `LIST` is the return list that run read. Needed once, before the first run |
+| `undo-hub-copy --config FILE` | Puts the Hub's file from before the last copy back, byte for byte |
+
+- `--files FOLDER` takes a set from another folder than `incoming_folder`.
+- `--month YYYY-MM` runs an older month: the set then has that month and the two before it. Without it, the newest month is the month of five days before the AutoCount files.
+- The settings are a private copy of `config/marketplace_weekly.example.json`, which says what each one is.
+
+**What a run does, in this order:**
+
+1. Reads the last good run, and finishes a copy to the Hub that an earlier command could not.
+2. Checks SiteGiant's set. It is used whole or not at all, and only once.
+3. Copies last night's AutoCount files and checks each against the manifest of that night.
+4. Takes new files that finance saved from Shopee, when there are any. Without them, or with one that cannot be read, the run goes on.
+5. Runs the match with `--previous` on the last good run.
+6. Makes sure that every Confirmed figure of the last run is still there at its amount.
+7. Keeps the result. Only now it is the last good run.
+8. Writes the Hub's file over in place, reads it back, and keeps the one before it.
+
+A run that stops before step 7 leaves nothing behind, so the same files can be given again. When only step 8 fails, the next `run` copies the result, also when it is given the same files.
+
+#### The set of files
+
+The seven files as downloaded, with one more file, `pulled_files.json`, that says what each is. Put it there last: the set counts as complete once it is there. It is written by whoever pulled the files, from what the screen showed.
+
+```json
+{
+  "schema": "xb.sitegiant.pulled_files.v1",
+  "pulled_on": "2026-12-28",
+  "files": [
+    {"what": "Shopee payments", "month": "2026-12", "name": "shopee_12.zip", "on_screen": 120, "sha256": "<64 characters>"},
+    {"what": "Lazada payments", "month": "2026-12", "name": "lazada_12.zip", "on_screen": 95, "sha256": "<64 characters>"},
+    {"what": "returns", "name": "returns_all.xlsx", "on_screen": 60, "sha256": "<64 characters>"}
+  ]
+}
+```
+
+- The two payment reports are there for each of the three months, and the return list once. The example shows only one month.
+- **`on_screen`** is the number of orders above the payment report, and the number on the tab of the return list.
+- **`sha256`** in PowerShell: `(Get-FileHash shopee_12.zip).Hash.ToLower()`.
+
+A set is refused, with the name of the report, when:
+
+- a file is missing, half there, unreadable or empty, or holds another report or month than the list says;
+- Shopee's report or the return list does not have exactly the rows of the screen. The return list counts returns, not items. Lazada's screen shows more than its file, because the file leaves cancelled orders out;
+- the return list lacks a return that the last good run had, also when it has as many as before. Without a closed return the next run would Confirm that order at its full sale. Its status and items may change;
+- Lazada's report has fewer rows than last time. When a person looked and it is right, give `--fewer-rows-ok`;
+- a file was not exported on the day of `pulled_on`, or that day is more than `max_files_age_days` ago;
+- a file was not exported after the newest file of the last good run. SiteGiant writes the time into each file, so two sets of one day are told apart. After a run by hand it is the time of its return list. So export one whole set, and only then the next one, with the return list last;
+- an earlier run read one of the files.
+
+#### What it keeps
+
+| In the work folder (private, in the backup) | What it is |
+| --- | --- |
+| `runs/<number>-<day>/` | One folder for each good run: the files of [What it writes](#what-it-writes), the screen of the match (`screen.txt`) and the facts of the run (`run.json`). Do not change, move or delete one: the next run needs the newest |
+| `last_run_status.json` | How the last `run` ended: codes, months and counts only. `code` and `where` are of that run. The figures are of the last good run, named in `good_run` |
+| `last_stop.txt` | The words of the last stop. Private: they can hold the end of an order number |
+| `hub_before/`, `hub_copy.json` | The Hub's file from before each copy, and how far the last copy came |
+| `newest_run.json` | The name of the newest good run, so that a missing folder is noticed |
+| `trials/` | Results of `--no-hub`. Can be deleted |
+
+The raw folder has a copy of the files each run read, in a folder with the same name.
+
+#### What it says about Shopee's own files
+
+One of these words is on the screen after a run or a trial (`Shopee's own files: <word>`), and after a run in `last_run_status.json` as `shopee_note`. None of them stops a run.
+
+| Word | What it means | What to do |
+| --- | --- | --- |
+| `used` | New files were there, and the check with them is done. `shopee_checked_to` is the day it goes up to | Nothing |
+| `no_new_file` | The folder has no file that no run has used yet, or the new ones do not have [the names as downloaded](#shopees-own-files-an-extra-check) | Nothing. When finance did save new ones, look at their names |
+| `no_folder` | The setting `shopee_folder` is `null`, or that folder cannot be opened | Nothing when no folder is set. Else look at the path and the drive |
+| `file_not_readable` | At least one new file was left out: open elsewhere, still synchronising, damaged, or with a sheet or column nobody has seen. The others were read | Usually nothing: the next run tries it again. When it stays, open the files, and ask finance to download the bad one again |
+| `check_not_done` | The new files were read, but the check could not be finished. What Shopee took back in them counts all the same, or holds its order | Read the reason: it is under each Shopee month in `screen.txt` in the folder of the run, and [this table](#shopees-own-files-an-extra-check) says what to do about it. The next run reads these files again, beside newer ones |
+
+#### When it does not finish
+
+The screen has one plain sentence and a code. Exit code 0 is done, 1 not done, 2 the settings, 3 a fault in the program. With exit code 1 the Hub's file is as it was, with two exceptions: the screen says `The result of the run before reached the Hub`, or the code is `hub_restore_failed`.
+
+| Code | What to do |
+| --- | --- |
+| `no_files`, `receipt_invalid`, `set_incomplete`, `file_...`, `wrong_report`, `wrong_month`, `empty_report`, `rows_differ`, `fewer_rows`, `old_export`, `already_used` | Export again and put a new set there |
+| `returns_missing` | `last_stop.txt` has the ends of the order and return numbers. Export the whole list again, every page of it. When a return is really gone from SiteGiant, find out what became of that order, make a run by hand, and give it with `start-from`. It says how many returns of the last run are not on the list. No option skips this check |
+| `wrong_returns` | Give `start-from` the return list that the run by hand read, unchanged |
+| `old_export: returns` after `start-from` | That run by hand is older than the last good run: its return list was exported before the newest file of that run. Nothing was changed. Give a newer run by hand, or none. A run by hand on the same files as the last good run is taken when their return list was exported last |
+| `autocount_...` | Usually nothing: the next night brings new files. When it stays, look at the nightly sales extract |
+| `match_stopped` | Read `last_stop.txt`, then [When it stops](#when-it-stops) |
+| `no_chain` | Give the newest run by hand with `start-from` |
+| `last_run_damaged` | The folder of the named run is damaged or missing. Put it back from the backup. Do not go on from an older one: it does not know what was Confirmed since |
+| `confirmed_lost` | Do not work around it. A figure that was Confirmed would have changed without a word. Find out why first |
+| `hub_missing` | The shared drive is not there or the path is wrong. The job never makes a new file there |
+| `hub_has_more` | Somebody put a newer file on the Hub by hand. Give the folder of that run with `start-from`, then run with a new set |
+| `hub_unreadable`, `hub_copy_failed`, `hub_restore_failed` | Run again with the same files. When it stays, look at the file at that place. After `hub_restore_failed` it can be half written: the Hub refuses such a file, and the good one from before is in `hub_before` |
+| `hub_changed_since` | Nothing was undone. The copies in `hub_before` can be put there by hand |
+
+`CHECK` lines after a good run: a figure `changed after it was Confirmed` is said once, in the first run that shows it, and again only when it changes again. `<month> can settle now` means: export the reports of that month and the two before it, and `run --month` for it.
+
+- **The files of one visit serve one run.** An older month needs its own exports, also of the months both runs read, and of the return list.
+- **Coins typed by hand** are not an input of this job. Give them to a run by hand and `start-from` its result. Shopee's own files make them unnecessary.
+
+#### Switching it on (live steps)
+
+| Step | Do | Undo |
+| --- | --- | --- |
+| A1 | Clone the merged commit into a folder of its own. Copy the example settings to a private folder and fill them in. `check-settings` says `settings_ok` | Delete both |
+| A2 | `start-from` the newest run by hand, the one whose file is on the Hub, with its return list. Pull a new set of files: the ones that run read are used up. `check-files`, then `run --no-hub`. Run the match by hand on the same set and the same AutoCount files, with the same `--previous`. Each month's SiteGiant figure and mark must be the same in both | Delete the work folder and the raw folder |
+| A3 | `run` with the same set. Open the Hub, Sales & margin, Marketplace net sales: the AutoCount day and the figures are the new ones | `undo-hub-copy`, then open the Hub again |
 
 ### Adding another source later
 
