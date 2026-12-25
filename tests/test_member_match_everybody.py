@@ -427,13 +427,73 @@ class NoSecondMemberTests(EverybodyTestCase):
                     self.assertEqual((self.pending(1), {row[:2] for row in self.open()}), wanted)
                     self.assert_nothing_made()
 
+    def test_a_sign_up_the_look_did_not_take_as_one_waits_for_the_next_look(self):
+        """Row 114: the tag came after the list was read, and the sign-up time never came."""
+
+        now = {"immediate_create_enabled": True}
+        self.account(88)
+        real = self.shopify.all_customers
+        self.now = self.now.astimezone(sync.SGT).replace(hour=4, minute=50) + timedelta(days=1)
+        self.signed_up_now(1)
+        self.change(1, registration_at=None, registration_value=None)
+        self.signed_up_now(2)  # an ordinary one: covered by this look
+        self.shopify.all_customers = lambda *a, **k: [replace(c, tags=()) if c.gid == gid(1) else c for c in real(*a, **k)]
+        for hour, minute in ((5, 0), (6, 30)):
+            self.at(hour, minute, days=0, **now)
+        self.assertEqual((self.pending(1), self.in_use()), (LOOK_WAITS, {gid(2): sg(2)}))
+        self.shopify.all_customers = real
+        self.at(5, **now)
+        self.at(6, 30, days=0, **now)
+        self.assertEqual(self.in_use(), {gid(1): sg(1), gid(2): sg(2)})
+
+    def test_a_mobile_on_a_linked_member_that_only_the_look_can_read_gets_no_second_member(self):
+        """Row 110: as for a mobile every run can read, whatever the name."""
+
+        half, rest = local(1)[:4], local(1)[4:]
+        for typed in (f"{half}/{rest}", f"{half}\u2014{rest}", f"{half}*{rest}"):
+            for box in (True, False):
+                for name in ("ALPHA TESTER", "BRAVO OTHER"):
+                    with self.subTest(typed=ascii(typed), box=box, name=name):
+                        self.tearDown()
+                        self.setUp()
+                        number = NO_PHONE if box else typed
+                        self.member(number, name, typed if box else None, email_address=em(33))
+                        self.account(33)
+                        with self.ledger.tx() as conn:
+                            self.ledger.add_link(conn, gid(33), number, "matched", RULE)
+                        self.sign_up(1)
+                        for _ in range(2):
+                            self.at(5)
+                            self.at(6, days=0)
+                        self.assert_nothing_made()
+                        self.assertEqual((self.pending(1), self.no_member_cases()),
+                                         (("SKIPPED", "member_linked_to_other_customer"), [self.no_member(1, number)]))
+
+    def test_a_member_this_very_look_links_counts_too(self):
+        self.member(NO_PHONE, "BRAVO OTHER", ODD, email_address=em(33))
+        self.account(33, phone=None, **OTHER_NAME)
+        self.sign_up(1)
+        self.at(5)
+        self.at(6, days=0)
+        self.assertEqual((self.in_use(), self.pending(1)), ({gid(33): NO_PHONE}, ("SKIPPED", "member_linked_to_other_customer")))
+        self.assert_nothing_made()
+
+    def test_a_linked_member_with_almost_the_same_number_takes_nothing_from_a_sign_up(self):
+        self.member(NO_PHONE, "BRAVO OTHER", local(1)[:-1] + "9", email_address=em(33))
+        self.account(33, phone=None, **OTHER_NAME)
+        self.sign_up(1)
+        self.at(5)
+        self.at(6, days=0)
+        self.assertEqual(self.in_use(), {gid(33): NO_PHONE, gid(1): sg(1)})
+
     def test_a_number_on_two_records_that_only_the_look_finds_holds_the_sign_up(self):
-        for label, seen_before in (("seen by an earlier run", True), ("first seen by this run", False)):
+        for label, seen_before, name in (("seen by an earlier run", True, "ALPHA TESTER"), ("first seen by this run", False, "ALPHA TESTER"),
+                                         ("another name", True, "BRAVO OTHER")):
             with self.subTest(label):
                 self.tearDown()
                 self.setUp()
                 for number in ("m000777", "M000777"):
-                    self.member(number, phone=ODD)
+                    self.member(number, name, phone=ODD)
                 self.sign_up(1)
                 self.sign_up(33)  # nobody fits
                 if seen_before:
