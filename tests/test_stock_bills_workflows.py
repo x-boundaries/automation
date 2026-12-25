@@ -2952,6 +2952,15 @@ class ReaderWarningTests(Case):
                     self.assertEqual(("CHECK", texts[kind]), (row["status"], row["differences"]))
                     self.assertTrue(row["check_id"])
 
+    def test_the_row_of_a_credit_note_names_the_unreadable_part_of_its_file(self) -> None:
+        world = World(ac=books([PO], [GR]))
+        world.file("December.xlsx", [excel(document_type="credit_note"), unread("invoice_number_missing", read_from="spreadsheet")])
+        world.run("drafts")
+        world.run("check")
+        (row,) = [r for r in world.rows() if r["status"] == "BY HAND"]
+        self.assertIn("a part of December.xlsx cannot be read", row["differences"])
+        self.assertEqual(["BY HAND", "CANNOT READ"], sorted(r["status"] for r in world.rows()))
+
     def test_old_data_from_autocount_keeps_what_was_compared(self) -> None:
         world = World(ac=books([], [GR]))
         world.file("December.xlsx", [excel(), unread("invoice_number_missing", read_from="spreadsheet")])
