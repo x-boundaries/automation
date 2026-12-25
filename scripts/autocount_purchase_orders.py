@@ -110,10 +110,7 @@ UNLINKED_QUERY = (
     "    JOIN dbo.GR AS h ON h.DocKey = g.DocKey\n"
     + _VENDORS +
     "    WHERE g.ItemCode IS NOT NULL AND " + _LIVE + "\n"
-    "        AND NOT EXISTS (\n"
-    "            SELECT 1 FROM dbo.DocTransfer AS t\n"
-    "            WHERE t.FromDocType = N'PO' AND t.ToDocType = N'GR'\n"
-    "                AND t.ToDocKey = g.DocKey AND t.ToDocDtlKey = g.DtlKey)\n"
+    "        AND NOT " + analysis.GR_FROM_ORDER + "\n"
     ") AS s\n"
     "GROUP BY s.ItemCode, s.VendorName, s.GrDay"
 )

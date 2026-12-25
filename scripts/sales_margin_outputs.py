@@ -500,6 +500,7 @@ ROW_FIELDS = ("day", "channel", "item", "units", "gross", "discount", "net_sale"
 UNALLOCATED_FIELDS = ("month", "channel", "discounts", "fees", "customer_group", "other_charges")
 ITEM_DAYS_BASIS = (
     "Ex-GST. Sales after shared vouchers and discounts. Credit notes and till returns negative. "
+    "A till receipt counts on the day it was rung, or on AutoCount's day when it was rung in another month. "
     "Cost = AutoCount stock cost, with goods from overseas suppliers at the supplier's full price. "
     "Fees = marketplace fees, shared over marketplace items only (other channels' own fees are not in "
     "AutoCount). Other charges = fee-coded lines on other channels, such as Shopify shipping: not sales and not fees"
@@ -684,7 +685,7 @@ SHOPIFY_ORDER_RE = re.compile(r"#[0-9]{1,10}")
 DOCUMENT_FIELDS = ("day", "channel", "doc_type", "doc_no", "shopify_order", "customer_group", "lines")
 LINE_FIELDS = ("item", "units", "gross", "discount", "net_sale", "cost")
 ORDER_LINES_BASIS = (
-    "Every document off the marketplace, on its own day. Money as in sales_item_days: ex-GST, credit notes and till "
+    "Every document off the marketplace, on its own day; a till receipt on the day it was rung. Money as in sales_item_days: ex-GST, credit notes and till "
     "returns negative, gross = before discounts, net sale = after the document's shared discounts, cost = AutoCount "
     "stock cost with goods from overseas suppliers at the supplier's full price. Shipping and discounts on no item "
     "are left out"

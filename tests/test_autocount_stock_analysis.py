@@ -888,9 +888,70 @@ def po_row(item, vendor, day, ordered, transferred, lines=1, open_qty=None, open
     }
 
 
-def gr_row(item, vendor, day, received, linked=True, lead=None, lines=1):
+def gr_row(item, vendor, day, received, linked=True, lead=None, lines=1, from_order=None):
+    """from_order: carried over from an order by key; as linked (by number) unless given."""
     return {"ItemCode": item, "VendorName": vendor, "GrDay": day, "Linked": 1 if linked else 0,
+            "FromOrder": 1 if (linked if from_order is None else from_order) else 0,
             "LeadDays": lead if linked else None, "Received": Decimal(str(received)), "GrLines": lines}
+
+
+def buying_item(code, item_type="FAKE-TYPE", brand="", size="M"):
+    """An item master row whose Item Brand and Item Type differ, as in AutoCount."""
+    return dict(item(code, brand=brand, size=size), ItemType=item_type)
+
+
+class BrandInBuyingFilesTests(unittest.TestCase):
+    """#292 row 60: a brand is the Item Brand; a blank one says so, never the item type."""
+
+    def test_same_words_as_the_sales_files(self):
+        text = (ROOT / "scripts" / "sales_margin_model.py").read_text(encoding="utf-8")
+        self.assertIn('\nBRAND_MISSING = "%s"\n' % an.BRAND_MISSING, text)
+
+    def test_highlights_size_gaps_and_size_coverage(self):
+        items = {"FAKE-S": buying_item("FAKE-S", size="S"), "FAKE-M": buying_item("FAKE-M", size="M"),
+                 "FAKE-L": buying_item("FAKE-L", size="L"),
+                 "FAKE-B": buying_item("FAKE-B", brand="FAKE-BRAND", size="M")}
+        moves = mv([("FAKE-S", "LOC-A", GOLIVE, 12), ("FAKE-M", "LOC-A", GOLIVE, 12), ("FAKE-L", "LOC-A", GOLIVE, 12),
+                    ("FAKE-M", "LOC-A", date(2026, 10, 20), -12), ("FAKE-B", "LOC-A", GOLIVE, 6)])
+        rows = [arow("FAKE-M", "LOC-A", date(2026, 10, 20), "OS", -12)]
+        header = {"job": "fake_job", "run_id": "0" * 32, "built_from_close_day": LAST_DAY.isoformat()}
+        payloads, parts = an.build_analysis(cfg(), rows, moves, items, never_non_stock, GOLIVE, LAST_DAY, header)
+        self.assertEqual(set(parts["size_coverage"]), {"Brand missing in AutoCount", "FAKE-BRAND"})
+        lines = {(l["rule"], l["brand"]) for l in payloads[an.HIGHLIGHTS_NAME]["lines"]}
+        self.assertEqual(lines, {("sold_out_early", "Brand missing in AutoCount"),
+                                 ("slow_seller", "Brand missing in AutoCount"), ("slow_seller", "FAKE-BRAND"),
+                                 ("size_drift", "Brand missing in AutoCount")})
+        self.assertNotIn("FAKE-TYPE", json.dumps([payloads, parts], default=str))
+
+
+class BelowZeroByPlaceTests(unittest.TestCase):
+    """#292 row 138: a pool adds its places up, so units below zero at one place can hide behind another."""
+
+    def build(self, entries, **settings):
+        items = {c: item(c) for c in ("FAKE-1", "FAKE-2", "FAKE-3", "Default Item")}
+        header = {"job": "fake_job", "run_id": "0" * 32, "built_from_close_day": LAST_DAY.isoformat()}
+        payloads, _parts = an.build_analysis(cfg(**settings), [], mv(entries), items, never_non_stock, GOLIVE, LAST_DAY,
+                                             header)
+        return payloads[an.STATE_NAME]
+
+    def test_each_place_counts_by_itself(self):
+        state = self.build([
+            ("FAKE-1", "LOC-A", GOLIVE, 5), ("FAKE-1", "LOC-E", date(2026, 9, 1), -2),   # the pool is at 3
+            ("FAKE-2", "LOC-W", date(2026, 9, 1), -4),                                    # never held: no row
+            ("FAKE-3", "LOC-A", GOLIVE, 1), ("FAKE-3", "LOC-A", date(2026, 11, 2), -9),   # after the close
+            ("FAKE-1", "LOC-GIT", date(2026, 9, 1), -7),                                  # a place in no pool
+            ("Default Item", "LOC-A", date(2026, 9, 1), -8),
+        ])
+        below = state["below_zero"]
+        self.assertEqual(below["fields"], ["item", "location", "units"])
+        self.assertEqual(below["rows"], [["FAKE-1", "LOC-E", 2], ["FAKE-2", "LOC-W", 4]])
+        self.assertEqual(below["by_location"], {"LOC-E": {"items": 1, "units": 2}, "LOC-W": {"items": 1, "units": 4}})
+
+    def test_the_rest_of_the_file_keeps_its_shape(self):
+        state = self.build([("FAKE-1", "LOC-A", GOLIVE, 5)])
+        self.assertEqual(state["fields"], ["item", "pool", "first_stock_day", "zero_intervals", "qty_now",
+                                           "opening_at_golive", "received", "group"])
+        self.assertEqual((state["schema_version"], state["below_zero"]["rows"]), (1, []))
 
 
 class PurchasingQueryContractTests(unittest.TestCase):
@@ -933,7 +994,8 @@ class PurchasingQueryContractTests(unittest.TestCase):
     def test_only_purchase_tables_are_read(self):
         for name, q in self.queries().items():
             tables = set(re.findall(r"dbo\.(\w+)", q))
-            self.assertLessEqual(tables, {"PO", "PODTL", "GR", "GRDTL"}, name)
+            self.assertLessEqual(tables, {"PO", "PODTL", "GR", "GRDTL"} | ({"DocTransfer"} if name == "gr_lines" else set()),
+                                 name)
             self.assertIn("COALESCE(h.Cancelled, N'F') <> N'T'", q, "cancelled documents are left out")
         self.assertIn("g.FromDocType = N'PO' AND po.DocNo = g.FromDocNo", an.GR_LINES_QUERY)
 
@@ -998,7 +1060,7 @@ FAKE_GR = [  # DocKey, DocNo, DocDate, CreditorCode, CreditorName, Cancelled
     (6, "FAKE-GR-006", "2026-10-26", "ZZ-CR-A", None, "F"),            # no name on a named creditor's GR
     (7, "FAKE-GR-007", "2026-10-27", "ZZ-CR-E", None, "F"),            # GR-only creditor with no name at all
 ]
-FAKE_GRDTL = [  # DocKey, ItemCode, Qty, FromDocType, FromDocNo
+FAKE_GRDTL = [  # DocKey, ItemCode, Qty, FromDocType, FromDocNo; DtlKey is the row's place in this list, from 1
     (1, "FAKE-X1", 4, "PO", "FAKE-PO-001"),   # duplicate PO number: one link, earliest PO date
     (2, "FAKE-C1", 2, "PO", "FAKE-PO-003"),
     (3, "FAKE-C1", 3, None, None),            # not copied from a PO
@@ -1008,6 +1070,13 @@ FAKE_GRDTL = [  # DocKey, ItemCode, Qty, FromDocType, FromDocNo
     (5, "FAKE-X1", 2, None, None),            # GR-only creditor: its name
     (6, "FAKE-X2", 1, "PO", "FAKE-PO-001"),   # nameless GR of a named creditor: the creditor's name
     (7, "FAKE-O1", 4, None, None),            # creditor with no name anywhere: NULL
+    (6, "FAKE-X1", 1, "PO", "FAKE-PO-OLD"),   # the order was renumbered later: linked by key only
+]
+FAKE_DOCTRANSFER = [  # FromDocType, ToDocType, ToDocKey, ToDocDtlKey
+    ("PO", "GR", 1, 1), ("PO", "GR", 2, 2), ("PO", "GR", 3, 4), ("PO", "GR", 4, 6), ("PO", "GR", 6, 8),
+    ("PO", "GR", 6, 10),
+    ("SO", "GR", 3, 5),                       # another document type
+    ("PO", "PI", 3, 3),                       # the same keys on another kind of document
 ]
 
 
@@ -1033,11 +1102,14 @@ def run_purchasing_sql(queries=None):
         con.execute("CREATE TABLE dbo.PO (DocKey, DocNo, DocDate, CreditorCode, CreditorName, Cancelled)")
         con.execute("CREATE TABLE dbo.PODTL (DocKey, ItemCode, Qty, TransferedQty)")
         con.execute("CREATE TABLE dbo.GR (DocKey, DocNo, DocDate, CreditorCode, CreditorName, Cancelled)")
-        con.execute("CREATE TABLE dbo.GRDTL (DocKey, ItemCode, Qty, FromDocType, FromDocNo)")
+        con.execute("CREATE TABLE dbo.GRDTL (DtlKey, DocKey, ItemCode, Qty, FromDocType, FromDocNo)")
+        con.execute("CREATE TABLE dbo.DocTransfer (FromDocType, ToDocType, ToDocKey, ToDocDtlKey)")
         con.executemany("INSERT INTO dbo.PO VALUES (?, ?, ?, ?, ?, ?)", FAKE_PO)
         con.executemany("INSERT INTO dbo.PODTL VALUES (?, ?, ?, ?)", FAKE_PODTL)
         con.executemany("INSERT INTO dbo.GR VALUES (?, ?, ?, ?, ?, ?)", FAKE_GR)
-        con.executemany("INSERT INTO dbo.GRDTL VALUES (?, ?, ?, ?, ?)", FAKE_GRDTL)
+        con.executemany("INSERT INTO dbo.GRDTL VALUES (?, ?, ?, ?, ?, ?)",
+                        [(n,) + r for n, r in enumerate(FAKE_GRDTL, start=1)])
+        con.executemany("INSERT INTO dbo.DocTransfer VALUES (?, ?, ?, ?)", FAKE_DOCTRANSFER)
         params = [p.isoformat() for p in an.purchasing_params(LAST_DAY)]
         out = {}
         for name, sql in (queries or an.purchasing_queries()).items():
@@ -1093,7 +1165,8 @@ class PurchasingSqlFixtureTests(unittest.TestCase):
 class PurchasingSqlExecutionTests(unittest.TestCase):
     PO_COLS = ("ItemCode", "VendorName", "PoDay", "Ordered", "Transferred", "OpenQty", "OpenLines", "OverLines",
                "PoLines")
-    GR_COLS = ("ItemCode", "VendorName", "GrDay", "Linked", "LeadDays", "Received", "GrLines")
+    GR_COLS = ("ItemCode", "VendorName", "GrDay", "Linked", "LeadDays", "FromOrder", "Received",
+               "GrLines")
 
     @classmethod
     def setUpClass(cls):
@@ -1126,13 +1199,15 @@ class PurchasingSqlExecutionTests(unittest.TestCase):
     def test_gr_lines_link_and_lead_days(self):
         got = sorted((tuple(r[c] for c in self.GR_COLS) for r in self.rows["gr_lines"]), key=repr)
         self.assertEqual(got, sorted([
-            ("FAKE-X1", "Vendor A", "2026-10-01", 1, 30, 4, 1),       # duplicate PO number: once, earliest date
-            ("FAKE-C1", "Vendor B Ltd", "2026-10-05", 1, 35, 2, 1),
-            ("FAKE-C1", "Vendor B Ltd", "2026-10-20", 0, None, 3, 1),  # not copied from a PO
-            ("FAKE-X3", "Vendor B Ltd", "2026-10-20", 0, None, 3, 2),  # copy of a cancelled PO + an SO copy
-            ("FAKE-X1", "Vendor D", "2026-10-25", 0, None, 2, 1),      # GR-only creditor: its name
-            ("FAKE-X2", "Vendor A", "2026-10-26", 1, 55, 1, 1),        # nameless GR header: the creditor's name
-            ("FAKE-O1", None, "2026-10-27", 0, None, 4, 1),            # no name anywhere: NULL, never the code
+            ("FAKE-X1", "Vendor A", "2026-10-01", 1, 30, 1, 4, 1),       # duplicate PO number: once, earliest date
+            ("FAKE-C1", "Vendor B Ltd", "2026-10-05", 1, 35, 1, 2, 1),
+            ("FAKE-C1", "Vendor B Ltd", "2026-10-20", 0, None, 0, 3, 1),  # not copied from a PO
+            ("FAKE-X3", "Vendor B Ltd", "2026-10-20", 0, None, 1, 2, 1),  # copy of a cancelled PO
+            ("FAKE-X3", "Vendor B Ltd", "2026-10-20", 0, None, 0, 1, 1),  # an SO copy
+            ("FAKE-X1", "Vendor D", "2026-10-25", 0, None, 0, 2, 1),      # GR-only creditor: its name
+            ("FAKE-X2", "Vendor A", "2026-10-26", 1, 55, 1, 1, 1),        # nameless GR header: the creditor's name
+            ("FAKE-X1", "Vendor A", "2026-10-26", 0, None, 1, 1, 1),      # renumbered order: by key, not by number
+            ("FAKE-O1", None, "2026-10-27", 0, None, 0, 4, 1),            # no name anywhere: NULL, never the code
         ], key=repr), "the cancelled GR is out")
 
     def test_builder_on_the_executed_rows_writes_names_and_units_only(self):
@@ -1145,10 +1220,11 @@ class PurchasingSqlExecutionTests(unittest.TestCase):
                                            header)
         self.assertEqual(payload["vendors"], [an.NO_VENDOR_NAME, "Vendor A", "Vendor B Ltd", "Vendor D"])
         self.assertEqual((cov["ordered_units"], cov["transferred_units"], cov["open_units"], cov["over_received_lines"]),
-                         (39, 19, 22, 1))
+                         (39, 19, 19, 1), "AutoCount's 22 less the 3 C1 units that arrived without an order link")
+        self.assertEqual(cov["arrived_unlinked_units"], 3)
         self.assertEqual((cov["gr_lines"], cov["received_units"], cov["gr_linked_lines"], cov["gr_linked_units"]),
-                         (8, 19, 3, 7))
-        self.assertEqual((cov["stale_lines"], cov["stale_units"]), (1, 6), "only the 61-day C1 line is stale")
+                         (9, 20, 3, 7))
+        self.assertEqual((cov["stale_lines"], cov["stale_units"]), (1, 3), "only the 61-day C1 line is stale")
         text = json.dumps([payload, cov], default=str)
         for secret in (FAKE_CODE_PREFIX, "FAKE-PO-", "FAKE-GR-"):
             self.assertNotIn(secret, text, secret)
@@ -1226,17 +1302,62 @@ class PurchasingBuildTests(unittest.TestCase):
         self.assertEqual((stale["lines"], stale["open_lines"]), (2, 1))
         sixty = by_day[("FAKE-P3", "2026-09-01")]
         self.assertEqual((sixty["age_days"], sixty["stale"]), (60, False), "stale means more than stale_days")
+        self.assertEqual((sixty["open"], sixty["arrived_unlinked"]), (0, 3), "5 arrived without an order link")
         over = by_day[("FAKE-P2", "2026-10-20")]
         self.assertEqual((over["open"], over["over_lines"], over["stale"]), (0, 1, False), "open is never below 0")
         self.assertEqual(payload["groups"][sixty["group"]], "CSGN")
         self.assertEqual(payload["groups"][stale["group"]], "XB")
         self.assertIn(an.NO_VENDOR_NAME, payload["vendors"])
         self.assertEqual((cov["stale_lines"], cov["stale_units"], cov["over_received_lines"]), (1, 6, 1))
-        self.assertEqual((cov["ordered_units"], cov["transferred_units"], cov["open_units"]), (26, 17, 11))
+        self.assertEqual((cov["ordered_units"], cov["transferred_units"], cov["open_units"]), (26, 17, 8))
         self.assertEqual((cov["non_stock_lines_excluded"], cov["excluded_item_lines"]), (7, 2))
         # Shorter stale_days flags the 60-day line too.
         _p, cov = self.build(cfg(purchasing={"enabled": True, "stale_days": 30}))
+        self.assertEqual(cov["stale_lines"], 1, "its units have all arrived")
+        self.gr = [r for r in self.gr if r["FromOrder"]]
+        _p, cov = self.build(cfg(purchasing={"enabled": True, "stale_days": 30}))
         self.assertEqual(cov["stale_lines"], 2)
+
+    def open_after(self, po, gr):
+        self.po, self.gr = po, gr
+        payload, cov = self.build()
+        rows = {(payload["vendors"][r["vendor"]], r["po_day"]): (r["open"], r["arrived_unlinked"])
+                for r in self.rows(payload, "po")}
+        return rows, payload, cov
+
+    def test_unlinked_receipts_come_off_the_oldest_open_order(self):
+        # #292 row 138, the delivery tracker's rule. 7 units arrive in two receipts without an order link.
+        rows, payload, cov = self.open_after([
+            po_row("FAKE-P1", "Vendor A", date(2026, 9, 1), 5, 2),    # 3 open: taken first
+            po_row("FAKE-P1", "Vendor A", date(2026, 9, 10), 6, 0),   # the next 2, then 2 more
+            po_row("FAKE-P1", "Vendor A", date(2026, 10, 20), 9, 0),  # ordered after both receipts
+            po_row("FAKE-P1", "Vendor B", date(2026, 9, 1), 4, 0),    # another vendor
+        ], [
+            gr_row("FAKE-P1", "Vendor A", date(2026, 10, 2), 2, linked=False),
+            gr_row("FAKE-P1", "Vendor A", date(2026, 9, 20), 5, linked=False),
+        ])
+        self.assertEqual(rows, {("Vendor A", "2026-09-01"): (0, 3), ("Vendor A", "2026-09-10"): (2, 4),
+                                ("Vendor A", "2026-10-20"): (9, 0), ("Vendor B", "2026-09-01"): (4, 0)})
+        self.assertEqual((cov["open_units"], cov["arrived_unlinked_units"]), (15, 7))
+        self.assertEqual(payload["reconcile_po"], [["2026-09", 3, 15, 2, 13, 3], ["2026-10", 1, 9, 0, 9, 1]],
+                         "AutoCount's own open units, to check against its books")
+
+    def test_what_never_comes_off_an_order(self):
+        order = [po_row("FAKE-P1", "Vendor A", date(2026, 9, 1), 5, 2), po_row("FAKE-P1", "", date(2026, 9, 1), 5, 0)]
+        for name, receipt in (
+            ("carried over by key though the number does not match (a renumbered order)",
+             gr_row("FAKE-P1", "Vendor A", date(2026, 9, 20), 2, linked=False, from_order=True)),
+            ("before the order", gr_row("FAKE-P1", "Vendor A", date(2026, 8, 31), 2, linked=False)),
+            ("another item", gr_row("FAKE-P2", "Vendor A", date(2026, 9, 20), 2, linked=False)),
+            ("no vendor name", gr_row("FAKE-P1", None, date(2026, 9, 20), 2, linked=False)),
+            ("a return", gr_row("FAKE-P1", "Vendor A", date(2026, 9, 20), -2, linked=False)),
+        ):
+            with self.subTest(name):
+                rows, _payload, _cov = self.open_after(order, [receipt])
+                self.assertEqual(rows, {("Vendor A", "2026-09-01"): (3, 0), (an.NO_VENDOR_NAME, "2026-09-01"): (5, 0)})
+
+    def test_new_column_is_last_so_older_readers_keep_theirs(self):
+        self.assertEqual(an.PO_FIELDS[-2:], ("group", "arrived_unlinked"))
 
     def test_gr_months_link_rate_and_unlinked(self):
         payload, cov = self.build()
@@ -1327,11 +1448,11 @@ class PurchasingBuildTests(unittest.TestCase):
 
     def test_brand_is_item_brand_only(self):
         # G2 V10-L1, owner rule brand = ItemBrand: an item with a blank ItemBrand has a blank purchasing
-        # brand (the Buying page's brand too), never its ItemType. The buying files keep brand_of.
+        # brand (the Buying page's brand too), never its ItemType. The other buying files say that it is missing.
         blank = item("FAKE-P1", brand="", size="S")
         blank["ItemType"] = "FAKE-TYPE"
         self.items["FAKE-P1"] = blank
-        self.assertEqual((an.purchasing_brand_of(blank), an.brand_of(blank)), ("", "FAKE-TYPE"))
+        self.assertEqual((an.purchasing_brand_of(blank), an.brand_of(blank)), ("", an.BRAND_MISSING))
         payload, _cov = self.build()
         self.assertNotIn("FAKE-TYPE", json.dumps(payload))
         self.assertEqual(payload["brands"][payload["item_brand"][payload["items"].index("FAKE-P1")]], "")

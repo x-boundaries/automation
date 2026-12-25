@@ -17,7 +17,7 @@ import calendar
 import hashlib
 import json
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
@@ -502,6 +502,26 @@ def merge_files(files):
     return [line for index, lines in enumerate(files) for line in lines if owner[line.month] == index]
 
 
+def on_ring_day(lines, times):
+    """Put every till receipt on the day it was rung (#292 row 137). Pure.
+
+    AutoCount dates a receipt by the day the counter was opened, so a day can read empty and the day before too full.
+    Only the day moves, never the month: a receipt rung in another month than AutoCount's stays on AutoCount's day, so
+    every month still ties to the books. So does one without a ring time.
+
+    times {receipt number: when it was rung}. Returns (lines, {receipt number: (AutoCount's day, day rung or None)}).
+    """
+    out, receipts = [], {}
+    for line in lines:
+        if line.doc_type == "POS":
+            rung = times[line.doc_no].date() if line.doc_no in times else None
+            receipts[line.doc_no] = (line.doc_date, rung)
+            if rung and (rung.year, rung.month) == (line.doc_date.year, line.doc_date.month):
+                line = replace(line, doc_date=rung)
+        out.append(line)
+    return out, receipts
+
+
 # ---------------------------------------------------------------------------------------------
 # Classification and views
 
@@ -548,6 +568,14 @@ def classify_lines(lines, settings):
     return kinds, warnings
 
 
+def channel_view_finder(settings):
+    """A function that gives a line's channel view, or None when no channel takes it."""
+    # A "none" view (its source is not known yet) takes no lines.
+    channel_views = [v for v in settings.views if v.group == "channel" and v.match == "filter"]
+    rest = next((v for v in settings.views if v.match == "rest"), None)
+    return lambda line: next((v for v in channel_views if v.matches(line)), rest)
+
+
 def assign_views(lines, settings):
     """Return {seq: channel view name} and {view name: [lines]} (overlay views included).
 
@@ -555,13 +583,11 @@ def assign_views(lines, settings):
     exactly one channel (the marketplace view comes first). The rest view takes what is left; a
     line no channel takes is a hard error.
     """
-    # A "none" view (its source is not known yet) takes no lines.
-    channel_views = [v for v in settings.views if v.group == "channel" and v.match == "filter"]
-    rest = next((v for v in settings.views if v.match == "rest"), None)
+    view_of = channel_view_finder(settings)
     channel = {}
     members = defaultdict(list)
     for line in lines:
-        hit = next((v for v in channel_views if v.matches(line)), rest)
+        hit = view_of(line)
         if hit is None:
             raise BuildError("view_unmatched", f"{line.doc_no} {line.item_code} matches no channel view")
         channel[line.seq] = hit.name

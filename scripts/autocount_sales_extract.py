@@ -31,6 +31,8 @@ Goods from overseas suppliers (#520 row 66): AutoCount takes some of their recei
 supplier's price. The job reads the stock movements once a night, works out what each of these receipts lacks
 and adds it to the sales it reaches, in the line files' column cost_added (scripts/overseas_cost.py). The
 column cost stays AutoCount's own. Nothing is written to AutoCount.
+It reads when each till receipt was rung (AutoCount dates a receipt by the day the counter was opened), so the
+builder can put it on that day in every day and week figure; the line files and the months keep AutoCount's date.
 It also notes when the newest Shopee, Lazada and Shopify invoice was created (a time per channel,
 nothing else), so the daily health check can say when SiteGiant stops posting one (#520 row 11a).
 
@@ -116,6 +118,8 @@ LAST_FAILED_DIR = "last_failed_run"
 CHANGED_SINCE_FINAL_NAME = "changed_since_final.json"
 ITEM_BRANDS_NAME = "item_brands.json"
 COST_NOT_FOLLOWED_NAME = "cost_not_followed.json"
+TILL_TIMES_NAME = "till_times.json"
+DELIVERED_NAME = "delivered_not_invoiced.json"
 # Names the documents behind the overseas cost warnings. It stays in the archive folder on this computer: the
 # status and the manifest go to Drive and carry no document number.
 OVERSEAS_CHECK_NAME = "overseas_cost_check.json"
@@ -313,14 +317,21 @@ CHANGED_SINCE_READ_QUERY = (
     "WHERE x.DocDate >= ? AND x.DocDate < ? AND x.LastModified > ?"
 )
 # Delivery-order units not yet invoiced (DODTL.TransferedQty counts what was copied to an invoice;
-# VM check C1, 8 Dec 2026), per DO month and stock location. No marker.
+# VM check C1, 8 Dec 2026), per DO month, stock location and customer account. No marker. The account only picks the
+# channel and customer group in the feed; the manifest adds it up away.
 DELIVERED_NOT_INVOICED_QUERY = (
-    "SELECT YEAR(h.DocDate) AS DocYear, MONTH(h.DocDate) AS DocMonth, l.Location, "
+    "SELECT YEAR(h.DocDate) AS DocYear, MONTH(h.DocDate) AS DocMonth, l.Location, h.DebtorCode, "
     "COUNT_BIG(DISTINCT h.DocKey) AS Documents, COUNT_BIG(*) AS LineCount, "
     "SUM(l.Qty - ISNULL(l.TransferedQty, 0)) AS Units "
     "FROM dbo.DO AS h INNER JOIN dbo.DODTL AS l ON l.DocKey = h.DocKey "
     "WHERE h.Cancelled = N'F' AND l.Qty - ISNULL(l.TransferedQty, 0) > 0 "
-    "GROUP BY YEAR(h.DocDate), MONTH(h.DocDate), l.Location"
+    "GROUP BY YEAR(h.DocDate), MONTH(h.DocDate), l.Location, h.DebtorCode"
+)
+# When each till receipt was rung (#292 row 137). Pos.DocDate is the day the counter was opened, so receipts of a counter
+# left open for days all carry its first day. CreatedTime proven by the read-only VM check of 15 Dec 2026 (Singapore
+# time, filled on every receipt). Markers: the first month's start and the current month's end, by DocDate.
+TILL_TIMES_QUERY = (
+    "SELECT p.DocNo, p.CreatedTime FROM dbo.Pos AS p WHERE p.Cancelled = N'F' AND p.DocDate >= ? AND p.DocDate < ?"
 )
 # When the newest invoice of one customer account was created (#520 row 11a: SiteGiant posts the Shopee,
 # Lazada and Shopify orders). The created time, not LastModified: most of these invoices are changed again
@@ -385,6 +396,7 @@ CHECK_QUERIES = {
     "newest_invoice_created": (NEWEST_INVOICE_CREATED_QUERY, 1),
     "cost_now": (COST_NOW_QUERY, 4),
     "pos_cost_now": (POS_COST_NOW_QUERY, 2),
+    "till_times": (TILL_TIMES_QUERY, 2),
     "item_brands": (ITEM_BRANDS_QUERY, 0),
     "stock_movements": (STOCK_MOVEMENTS_QUERY, 0),
     "overseas_receipts": (OVERSEAS_RECEIPTS_QUERY, 0),
@@ -1150,14 +1162,37 @@ def cost_moved(archived_body, rows, documents=None):
 
 
 def delivered_summary(rows):
-    """Delivery-order units not yet invoiced, per DO month and location, sorted. Counts only."""
-    out = []
+    """Delivery-order units not yet invoiced, per DO month and location, sorted. Counts only, never a customer."""
+    sums = {}
     for row in rows:
-        month = "%04d-%02d" % (int(_number(row.get("DocYear"))), int(_number(row.get("DocMonth"))))
-        out.append({"month": month, "location": _text(row.get("Location")),
-                    "documents": int(_number(row.get("Documents"))), "lines": int(_number(row.get("LineCount"))),
-                    "units": _plain(_number(row.get("Units")))})
-    return sorted(out, key=lambda r: (r["month"], r["location"]))
+        entry = sums.setdefault((_do_month(row), _text(row.get("Location"))), [0, 0, Decimal(0)])
+        for n, column in enumerate(("Documents", "LineCount", "Units")):  # an order has one customer: no document twice
+            entry[n] += _number(row.get(column))
+    return [{"month": month, "location": location, "documents": int(documents), "lines": int(lines), "units": _plain(units)}
+            for (month, location), (documents, lines, units) in sorted(sums.items())]
+
+
+def delivered_for_builder(rows):
+    """The same units with the customer account, for the builder's --delivered. Never in the manifest."""
+    return [{"month": _do_month(row), "location": _text(row.get("Location")), "debtor_code": _text(row.get("DebtorCode")),
+             "units": _plain(_number(row.get("Units")))} for row in rows]
+
+
+def _do_month(row):
+    return "%04d-%02d" % (int(_number(row.get("DocYear"))), int(_number(row.get("DocMonth"))))
+
+
+def till_times(rows):
+    """{receipt number: when it was rung} for the builder's --till-times. A receipt without a time, or a number that two
+    receipts share, is left out: it stays on AutoCount's day and is counted."""
+    times, twice = {}, set()
+    for row in rows:
+        number, rung = _text(row.get("DocNo")), _local_time(row.get("CreatedTime"))
+        if number in times:
+            twice.add(number)
+        if number and rung:
+            times[number] = rung
+    return {number: rung for number, rung in times.items() if number not in twice}
 
 
 def channel_accounts(builder_settings):
@@ -1254,7 +1289,7 @@ def combined_delivery(statuses):
 
 
 def run_builder(python, settings_path, line_paths, out_dir, as_of, data_from, previous_feed, timeout,
-                changed_since_final=None, item_brands=None, cost_not_followed=None):
+                changed_since_final=None, item_brands=None, cost_not_followed=None, till_times=None, delivered=None):
     """Run the builder as a child process. Returns (exit code, parsed JSON summary or None).
     -I: isolated mode, so no module is picked up from the working folder or PYTHONPATH."""
     argv = [python, "-I", str(BUILDER_SCRIPT), "--settings", str(settings_path), "--out-dir", str(out_dir),
@@ -1265,6 +1300,10 @@ def run_builder(python, settings_path, line_paths, out_dir, as_of, data_from, pr
         argv += ["--item-brands", str(item_brands)]
     if cost_not_followed is not None:
         argv += ["--cost-not-followed", str(cost_not_followed)]
+    if till_times is not None:
+        argv += ["--till-times", str(till_times)]
+    if delivered is not None:
+        argv += ["--delivered", str(delivered)]
     for path in line_paths:
         argv += ["--lines", str(path)]
     try:
@@ -1386,7 +1425,11 @@ class SalesExtractRun:
                             stable = False
                             break
                         data[month] = first
-                    checks = self._read_checks(session, checks_for, accounts, include_pos) if stable else None
+                    till_window = None
+                    if include_pos:
+                        till_window = (month_window(self.settings["extract"]["first_month"])[0],
+                                       month_window(month_of(local_now))[1])
+                    checks = self._read_checks(session, checks_for, accounts, till_window) if stable else None
             except SourceLockTimeout:
                 last_failure = (FAILURE_LOCK_TIMEOUT, "Lock timeout on every attempt")
                 continue
@@ -1401,21 +1444,23 @@ class SalesExtractRun:
         raise failure
 
     @staticmethod
-    def _read_checks(session, checks_for, accounts=None, include_pos=False):
+    def _read_checks(session, checks_for, accounts=None, till_window=None):
         """Read once: per kept month its changed documents and the cost its documents have now, DO units not
-        invoiced, when each channel's newest invoice was created, the stock movements behind the cost of overseas
-        goods and every item's brand now. The month's costs are only compared here."""
+        invoiced, when each till receipt in till_window was rung (None = tills are off), when each channel's newest
+        invoice was created, the stock movements behind the cost of overseas goods and every item's brand now. The month's costs are
+        only compared here."""
         changed, costs = {}, {}
         for month, since in sorted((checks_for() if checks_for else {}).items()):
             start, end = month_window(month)
             if since is not None:
                 changed[month] = session.read_check("changed_since_read", (start, end, since) * 2)
             costs[month] = session.read_check("cost_now", (start, end) * 2)
-            if include_pos:
+            if till_window:
                 costs[month] = costs[month] + session.read_check("pos_cost_now", (start, end))
         arrivals = {channel: [row for code in codes for row in session.read_check("newest_invoice_created", (code,))]
                     for channel, codes in (accounts or {}).items()}
         return {"changed": changed, "costs": costs, "delivered": session.read_check("delivered_not_invoiced", ()),
+                "till_times": session.read_check("till_times", till_window) if till_window else None,
                 "arrivals": arrivals, "overseas": {name: session.read_check(name, ()) for name in OVERSEAS_QUERIES},
                 "item_brands": SalesExtractRun._read_item_brands(session)}
 
@@ -1559,8 +1604,14 @@ class SalesExtractRun:
             else:
                 self.warnings.append(
                     "item_brands: the item list %s, so brands come from the sales lines this time. An item whose brand "
-                    "was filled in later can read \"Brand missing in AutoCount\". No figure is affected"
+                    "was filled in later can read \"Brand missing in AutoCount\". No total is affected"
                     % ("could not be read" if brand_rows is None else "came back empty"))
+            till_rows, till_path = snapshot["checks"]["till_times"], None
+            if till_rows is not None:
+                till_path = staging / TILL_TIMES_NAME
+                till_path.write_bytes(stock.json_bytes(till_times(till_rows)))
+            delivered_path = staging / DELIVERED_NAME
+            delivered_path.write_bytes(stock.json_bytes(delivered_for_builder(snapshot["checks"]["delivered"])))
             line_paths = [month_files[m][0] if m in month_files else self.line_path(self.archive_root / LINES_DIR, m)
                           for m in sorted(plan["read"] + plan["kept"])]
 
@@ -1568,7 +1619,7 @@ class SalesExtractRun:
             code, summary = self.builder_runner(
                 self.python, builder_settings, line_paths, out_dir, as_of, first_month + "-01",
                 self.archive_root / FEED_NAME, self.settings["build"]["timeout_seconds"], changed_path,
-                brands_path, not_followed_path,
+                brands_path, not_followed_path, till_path, delivered_path,
             )
             if code != 0 or not isinstance(summary, dict) or summary.get("status") != "success":
                 cls = summary.get("failure_class") if isinstance(summary, dict) else None
