@@ -1,5 +1,8 @@
 # EnergyGrid dual-stream v4 offline core: contract
 
+**Live state (25 Dec 2026):** this core is live inside the [Claude-free daily run](native_daily_claude_free.md)
+since 19 Oct 2026. The holds below are those of the first offline build.
+
 Status: offline construction slice for #226 G3 (run `2026-10-13-xb-226-dualstream-offline-core-g3-001`),
 corrected by the Web-directed v4 continuation (run `2026-10-14-xb-226-dualstream-offline-v4-web-directed-g3-001`)
 against the accepted targeted G2 contract (#226:6158953231).

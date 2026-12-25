@@ -1,5 +1,8 @@
 # EnergyGrid v3: Claude orchestrator, n8n Google Drive, deterministic core
 
+**Live state (25 Dec 2026):** not in use. No scheduled task runs this chain; the
+[Claude-free daily run](native_daily_claude_free.md) is the live one since 19 Oct 2026.
+
 Authority: #226 G2 contract as amended by Web (#226 comment 6016300178).
 Run: `2026-10-06-xb-226-energygrid-v3-claude-n8n-drive-g3-001`. This document is
 the repository contract for the v3 successor on PR #229. It authorises no live
