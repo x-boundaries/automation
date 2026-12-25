@@ -9,7 +9,8 @@
  * One dictionary for the hint on a column title and for the list in the table's own "How this is worked out" box,
  * so the words never differ. A table is found by data-tkey, else its id, else "top" for class top; a key that ends
  * in * covers every table whose key starts so. dress also writes ISO dates in plain words and keeps each table's
- * notes inside its box. Put data-raw on whatever holds a document number, a code or a name: its text is never reworded,
+ * notes inside its box. A table with data-box="<id>" gets no box of its own: its column list goes into the dl.colmeans
+ * of that box, once for each title, so one guide can serve the tables of a view. Put data-raw on whatever holds a document number, a code or a name: its text is never reworded,
  * because a number such as 2026-11 is not a date. XBColumns.dates(text) is the date part on its own.
  * Only the words it is given and the page it is handed: no data, no network, no storage.
  */
@@ -78,6 +79,7 @@
       });
     }
     function esc(v) { return String(v).replace(/[&<>"]/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]; }); }
+    function meanings(list) { return list.map(function (x) { return "<div><dt>" + esc(x[0]) + "</dt><dd>" + esc(x[1]) + "</dd></div>"; }).join(""); }
     // The title's own words, without the sort arrow.
     function plainHead(th) { return th.textContent.replace(/\s+/g, " ").replace(/ ?[\u2191\u2193]$/, "").trim(); }
     function dress(view, headText) {
@@ -100,13 +102,19 @@
           named.insertAdjacentHTML("afterend", '<p class="say">' + esc(say) + "</p>");
         }
         else if (say) (bar && bar.classList.contains("tbar") ? bar : wrap).insertAdjacentHTML("beforebegin", '<p class="say">' + esc(say) + "</p>");
+        var guide = t.getAttribute("data-box") && document.getElementById(t.getAttribute("data-box")), into = guide && guide.querySelector("dl.colmeans");
+        if (into) {
+          var have = Array.prototype.map.call(into.querySelectorAll("dt"), function (d) { return d.textContent; });
+          into.insertAdjacentHTML("beforeend", meanings(list.filter(function (x) { return have.indexOf(x[0]) < 0; })));
+          return;
+        }
         // The box under the table: the same words, then how it is worked out, then the notes that used to stand open.
         // Tables that stand together (Shopee and Lazada) share the one box under the last of them.
         var set = t.closest(".pair"), box = (set || wrap).nextElementSibling;
         while (box && !(box.classList.contains("how-box"))) { if (/^(TABLE|H2|H3|SECTION)$/.test(box.tagName) || box.classList.contains("scroll") || box.classList.contains("tbar")) { box = null; break; } box = box.nextElementSibling; }
         if (box && box.querySelector("dl.colmeans")) return;
         if (list.length && !box) { wrap.insertAdjacentHTML("afterend", '<details class="how-t how-box"><summary>How this is worked out</summary></details>'); box = wrap.nextElementSibling; }
-        if (list.length) box.querySelector("summary").insertAdjacentHTML("afterend", '<dl class="colmeans">' + list.map(function (x) { return "<div><dt>" + esc(x[0]) + "</dt><dd>" + esc(x[1]) + "</dd></div>"; }).join("") + "</dl>");
+        if (list.length) box.querySelector("summary").insertAdjacentHTML("afterend", '<dl class="colmeans">' + meanings(list) + "</dl>");
         if (box) while (box.nextElementSibling && box.nextElementSibling.matches("ul.notes")) box.appendChild(box.nextElementSibling);
       });
       plainDates(view);

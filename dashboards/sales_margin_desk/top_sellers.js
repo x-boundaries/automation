@@ -1,6 +1,6 @@
 /* XB Performance Hub, Sales & margin page: "Top sellers" view logic and the Ask Claude views (#246).
  *
- * Pure functions only: no DOM, no network, no clock, no module state. The private dashboard page
+ * Pure functions only (html() gives text): no DOM, no network, no clock, no module state. The private dashboard page
  * (claude.ai artifact, source kept in the private mailbox) embeds this file unchanged between its
  * BEGIN/END markers, and tests/test_sales_margin_desk_top_sellers.py runs it with Node over fake
  * data. Edit it here, then copy it into the page; the page's build report records the sha256.
@@ -33,7 +33,7 @@
   var NO_BRAND = "(No brand)";
   var CSGN_GROUP = "CSGN";
   // AutoCount's placeholder item, left out of every view (owner, 8 Nov 2026; same list as the stock dashboard).
-  var EXCLUDE_CODES = ["DEFAULT ITEM"];
+  var EXCLUDE_CODES = ["DEFAULT ITEM", "NOT IN AUTOCOUNT YET"];
   // Stock now leaves out stock that is not available to sell: in-transit and defective locations.
   var NOT_SELLABLE_RE = /transit|defect/i;
   var MARKETPLACE = "marketplace";
@@ -95,7 +95,8 @@
       return {
         day: start + r[RF.day], channel: ch.name, item: it.code,
         units: num(r, "units"), sales: num(r, "net_sale"), cost: num(r, "cost"), fees: num(r, "fees"),
-        returnedUnits: num(r, "returned_units"), returnedSales: num(r, "returned_sales")
+        returnedUnits: num(r, "returned_units"), returnedSales: num(r, "returned_sales"),
+        noCost: num(r, "no_cost") ? num(r, "net_sale") : 0      // only rows with SiteGiant's figures say so (hub_marketplace.js)
       };
     });
     // other_charges (#520 S3b): fee-coded lines off the marketplace, such as Shopify shipping; not sales, not fees.
@@ -179,8 +180,8 @@
   }
 
   // ---- Measures
-  function zero() { return { units: 0, sales: 0, cost: 0, fees: 0, returnedUnits: 0, returnedSales: 0 }; }
-  function add(t, r) { t.units += r.units; t.sales += r.sales; t.cost += r.cost; t.fees += r.fees; t.returnedUnits += r.returnedUnits; t.returnedSales += r.returnedSales; }
+  function zero() { return { units: 0, sales: 0, cost: 0, fees: 0, returnedUnits: 0, returnedSales: 0, noCost: 0 }; }
+  function add(t, r) { t.units += r.units; t.sales += r.sales; t.cost += r.cost; t.fees += r.fees; t.returnedUnits += r.returnedUnits; t.returnedSales += r.returnedSales; t.noCost += r.noCost; }
   // Margin % before fees = (sales - cost) / sales; null ("n/a") when sales <= 0.
   function marginPct(t) { return t.sales > 0 ? (t.sales - t.cost) / t.sales : null; }
   // After fees: fees are negative (a cost) in the file, so they are added.
@@ -193,9 +194,11 @@
     if (!(units > 0)) return { state: "no_sales", weeks: null };
     return { state: "ok", weeks: stockNow / (units / (days / 7)) };
   }
+  // Sales without a cost in AutoCount have no margin: 100% would be wrong.
   function finish(t, days, stockNow) {
-    t.marginPct = marginPct(t);
-    t.marginAfterFeesPct = marginAfterFeesPct(t);
+    t.without = t.noCost > 0 && t.noCost >= t.sales;
+    t.marginPct = t.without ? null : marginPct(t);
+    t.marginAfterFeesPct = t.without ? null : marginAfterFeesPct(t);
     t.stockNow = stockNow === undefined ? null : stockNow;
     t.cover = weeksOfCover(t.stockNow, t.units, days);
     return t;
@@ -383,7 +386,8 @@
   function cents(v) { return Math.round(v) / 100; }
   function pct1(v) { return v === null ? "n/a" : Math.round(v * 1000) / 10; }
   function measures(t, withPrev, afterFees) {
-    var o = { qty: t.units, sales_sgd: cents(t.sales), cost_sgd: cents(t.cost), margin_pct: pct1(t.marginPct) };
+    var o = { qty: t.units, sales_sgd: cents(t.sales), cost_sgd: t.without ? "no cost in AutoCount" : cents(t.cost), margin_pct: pct1(t.marginPct) };
+    if (t.noCost > 0 && !t.without) o.sales_without_cost_sgd = cents(t.noCost);
     if (t.fees) o.marketplace_fees_sgd = cents(t.fees);
     if (afterFees) o.margin_after_marketplace_fees_pct = pct1(t.marginAfterFeesPct);
     if (t.stockNow !== null && t.stockNow !== undefined) o.stock_now = t.stockNow;
@@ -558,7 +562,100 @@
     return snap;
   }
 
+  /* ---- The view as HTML. sel: { groupBy, sort, dir, open, openP, channels: the channels in words, note, reloadFailed }.
+   * ui = the page's own small helpers: { esc, tbar, moreBtn, moreCls, cls, seg, time }, guide() and under(), the words this
+   * view shares with Items and brands, and panel(product) -> { steps, orders, wide } (hub_brands.js), the same as there. */
+  var HEADS = [["units", "Qty"], ["sales", "Sales"], ["marginAfterFeesPct", "Margin after fees"], ["marginPct", "Margin before fees"], ["stockNow", "Stock now"],
+    ["cover", "Weeks of cover", 1], ["dUnits", "Qty vs prev", 1], ["dSales", "Sales vs prev", 1], ["dMargin", "Margin before fees vs prev", 1]];
+  function money(c) { return cents(c).toLocaleString("en-SG", { minimumFractionDigits: 2, maximumFractionDigits: 2 }); }
+  function pct(v) { return v === null ? "n/a" : (v * 100).toFixed(1) + "%"; }
+  function signed(v, text) { return (v > 0 ? "+" : "") + text; }
+  function coverText(cv) { return !cv || cv.state === "no_stock_data" ? "n/a" : cv.state === "no_sales" ? "no sales" : cv.state === "no_stock" ? "0" : cv.weeks >= 100 ? "99+" : cv.weeks.toFixed(1); }
+  function change(t, k) {
+    var p = t.prev;
+    if (!p) return null;
+    return k === "dUnits" ? t.units - p.units : k === "dSales" ? t.sales - p.sales : t.marginPct === null || p.marginPct === null ? null : (t.marginPct - p.marginPct) * 100;
+  }
+  function sparkSvg(s, ui) {
+    var vals = (s || []).map(function (x) { return x.sales; }), real = vals.filter(function (v) { return v !== null; });
+    if (!real.length) return "";
+    var W = 96, H = 26, max = Math.max.apply(null, real.concat([0])), min = Math.min.apply(null, real.concat([0])), span = max - min || 1, step = W / (vals.length - 1 || 1), last = 0, runs = [[]];
+    var y = function (v) { return (2 + (H - 4) * (1 - (v - min) / span)).toFixed(1); };
+    vals.forEach(function (v, i) { if (v === null) runs.push([]); else { runs[runs.length - 1].push((i * step).toFixed(1) + "," + y(v)); last = i; } });
+    return '<svg class="spark" viewBox="0 0 ' + W + " " + H + '" role="img" aria-label="Sales by month, last 6 months">' + (min < 0 ? '<line x1="0" x2="' + W + '" y1="' + y(0) + '" y2="' + y(0) + '" stroke="var(--line)" stroke-width="1"/>' : "") +
+      runs.filter(function (r) { return r.length > 1; }).map(function (r) { return '<polyline fill="none" stroke="var(--accent)" stroke-width="1.5" points="' + r.join(" ") + '"/>'; }).join("") +
+      '<circle cx="' + (last * step).toFixed(1) + '" cy="' + y(vals[last]) + '" r="2.5" fill="var(--accent)"/><title>' + ui.esc(s.map(function (x) { return x.month + ": " + (x.sales === null ? "no data" : money(x.sales) + (x.marginPct === null ? "" : ", " + pct(x.marginPct) + " before fees")); }).join("\n")) + "</title></svg>";
+  }
+  // The same mark as in Items and brands (hub_brands.js partCost).
+  function partCost(t) { return t.noCost > 0 && !t.without ? '<div class="small">no cost for S$' + money(t.noCost) + " of its sales, so its margin reads too high</div>" : ""; }
+  function cellsOf(t, cols, ui, level) {
+    return cols.map(function (c) {
+      var k = c[0], v = t[k], text, extra = "";
+      if (c[2] && k !== "cover") {
+        if (level) return '<td class="n x"></td>';       // products and sizes have no period before
+        v = change(t, k);
+        text = v === null ? '<span class="muted">n/a</span>' : signed(v, k === "dSales" ? money(v) : k === "dMargin" ? v.toFixed(1) + " pts" : String(v));
+      } else if (k === "cover") {
+        text = coverText(v); v = null;
+        if (t.stockNow === null || t.stockNow > 0) extra = t.cover && t.cover.state === "ok" && t.cover.weeks < 4 ? ' <span class="pill warn">under 4 wks</span>' : "";
+      } else if (k === "stockNow") { text = v === null ? '<span class="muted">n/a</span>' : String(v); if (v !== null && v <= 0) extra = ' <span class="pill crit">0 stock</span>'; v = null; }
+      else text = k === "units" ? String(v) : k === "sales" ? money(v) : t.without ? '<span class="muted">No cost</span>' : pct(v);
+      return '<td class="n' + (c[2] ? " x" : "") + ui.cls(v) + '">' + text + extra + "</td>";
+    }).join("") + '<td class="x">' + (level ? "" : sparkSvg(t.spark, ui)) + "</td>";
+  }
+  function sorted(list, sel) {
+    var k = sel.sort, val = function (r) {
+      if (k === "label") return r.label || r.name;
+      if (k === "cover") return r.cover && r.cover.state === "ok" ? r.cover.weeks : r.cover && r.cover.state === "no_stock" ? 0 : null;
+      return k === "dUnits" || k === "dSales" || k === "dMargin" ? change(r, k) : r[k];
+    };
+    return list.slice().sort(function (a, b) {
+      var x = val(a), y = val(b);
+      if (typeof x === "string" || typeof y === "string") return sel.dir * String(x).localeCompare(String(y));
+      return x === y ? 0 : x === null || x === undefined ? 1 : y === null || y === undefined ? -1 : sel.dir * (x - y);
+    });
+  }
+  function html(view, sel, ui) {
+    var esc = ui.esc, name = view.groupBy === "brand" ? "Brand" : "Category", cols = HEADS.filter(function (c) { return view.showAfterFees || c[0] !== "marginAfterFeesPct"; }), n = cols.length + 2, chips = [], says = [], un = view.unallocated, iss = view.issues;
+    var prev = "Change against " + (view.prevPeriod ? view.prevPeriod.fromIso + " to " + view.prevPeriod.toIso : "the previous period, which starts before the data");
+    if (sel.reloadFailed) chips.push('<span class="pill crit">Last reload failed: showing the earlier files</span>');
+    if (view.provisional.length) chips.push('<span class="pill warn" title="' + esc(view.provisional.map(function (m) { return m.month + ": " + m.provisional.map(function (p) { return p.reason; }).join("; "); }).join("\n")) + '">Marketplace provisional: ' + esc(view.provisional.map(function (m) { return m.month; }).join(", ")) + "</span>");
+    if (view.clamped) chips.push('<span class="pill">Period trimmed to the days in the data</span>');
+    if (sel.note) says.push(sel.note);
+    if (un.discounts || un.fees) says.push("Vouchers and fees on no item, " + un.months.join(", ") + ": S$" + money(un.discounts) + " and S$" + money(un.fees) + ". They are in the month's sales and fees but in no row here.");
+    if (un.otherCharges) says.push("Other charges, such as Shopify shipping: S$" + money(un.otherCharges) + ". Not sales and not fees.");
+    var head = [["label", name]].concat(cols).map(function (c) {
+      var on = sel.sort === c[0];
+      return '<th class="sort' + (c[0] === "label" ? "" : " n") + (c[2] ? " x" : "") + '" data-key="' + c[0] + '" tabindex="0" aria-sort="' + (on ? (sel.dir < 0 ? "descending" : "ascending") : "none") + '"' + (c[0].charAt(0) === "d" ? ' title="' + esc(prev) + '"' : "") + ">" + c[1] + (on ? (sel.dir < 0 ? " \u2193" : " \u2191") : "") + "</th>";
+    }).join("") + '<th class="x">Last 6 months</th>';
+    function opener(on) { return '<span class="tw" data-xskip>' + (on ? "\u25be" : "\u25b8") + "</span> "; }
+    function sku(s) {
+      return '<tr class="sku"><td data-raw>' + esc(s.description || s.code) + '<div class="muted small">' + esc([s.colour, s.size, s.code].filter(Boolean).join(" \u00b7 ")) + (s.consignment ? " \u00b7 consignment" : "") + "</div>" + partCost(s) + "</td>" + cellsOf(s, cols, ui, 1) + "</tr>";
+    }
+    function product(p, id) {
+      var on = !!sel.openP[id], more = on ? ui.panel(p) : null;
+      return '<tr class="prod" data-openp="' + esc(id) + '" tabindex="0" aria-expanded="' + on + '"><td data-raw>' + opener(on) + esc(p.name) + '<div class="muted small">' + esc(p.brand) + (p.styleCode ? " \u00b7 " + esc(p.styleCode) : "") + " \u00b7 " + p.skus.length + " SKU" + (p.skus.length === 1 ? "" : "s") +
+        (p.consignment ? ' \u00b7 <span class="pill warn">consignment</span>' : "") + (p.inIndex ? "" : " \u00b7 not in the item list") + "</div>" + partCost(p) + "</td>" + cellsOf(p, cols, ui, 1) + "</tr>" +
+        (on ? more.wide(n, "<h4>From price to margin, S$ without GST</h4>" + more.steps) + p.skus.map(sku).join("") + (more.orders ? more.wide(n, more.orders) : "") : "");
+    }
+    var body = sorted(view.groups, sel).map(function (g) {
+      var id = "g|" + g.key, on = !!sel.open[id];
+      return '<tr class="grp" data-open="' + esc(id) + '" tabindex="0" aria-expanded="' + on + '"><td>' + opener(on) + esc(g.label) + '<span class="muted small" data-xskip> \u00b7 ' + g.products.length + " product" + (g.products.length === 1 ? "" : "s") + "</span></td>" + cellsOf(g, cols, ui) + "</tr>" +
+        (on ? sorted(g.products, sel).map(function (p) { return product(p, id + "|" + p.key); }).join("") : "");
+    }).join("");
+    var issues = iss.splitStyles.length + iss.notInIndex.length;
+    return '<div><h2>Top sellers</h2><p class="note">' + esc(view.fromIso) + " to " + esc(view.toIso) + " \u00b7 " + esc(sel.channels) + "</p></div>" + ui.guide() + (chips.length ? '<div class="chips">' + chips.join("") + "</div>" : "") + says.map(function (t) { return '<p class="facts">' + esc(t) + "</p>"; }).join("") +
+      ui.tbar("", ui.seg("data-tgroup", [["category", "Category"], ["brand", "Brand"]], view.groupBy, "Group by") + ui.moreBtn("top")) +
+      '<div class="scroll cx' + ui.moreCls("top") + '"><table class="top" data-box="itemGuide"><thead><tr>' + head + "</tr></thead><tbody>" + (body || '<tr><td colspan="' + n + '" class="empty">No sales in this period for these channels' + (view.query ? " and this search" : "") + ".</td></tr>") +
+      '<tr class="total"><td>Total</td>' + cellsOf(Object.assign({ prev: view.prevTotal }, view.total), cols, ui) + "</tr></tbody></table></div>" + ui.under() +
+      '<p class="facts">' + esc([view.coverage.matchedUnits.toLocaleString("en-SG") + " of " + view.coverage.units.toLocaleString("en-SG") + " units matched to the item list", view.stockAvailable ? "Stock as of " + ui.time(view.stockAsOf) : "Stock now: not available"].join(" \u00b7 ")) + "</p>" +
+      (issues ? '<details class="issues"><summary>Data issues in this view (' + issues + ")</summary>" +
+        (iss.splitStyles.length ? '<p class="note">Styles whose SKUs sit in more than one ' + name.toLowerCase() + " (shown under each):</p><ul>" + iss.splitStyles.map(function (s) { return "<li>" + esc(s.product) + ": " + esc(s.groups.join(", ")) + "</li>"; }).join("") + "</ul>" : "") +
+        (iss.notInIndex.length ? '<p class="note" data-raw>Items sold but not in the item list, so each is its own product with no stock figure (' + iss.notInIndex.length + "): " + esc(iss.notInIndex.slice(0, 40).join(", ")) + (iss.notInIndex.length > 40 ? " \u2026" : "") + "</p>" : "") + "</details>" : "");
+  }
+
   return {
+    html: html,
     ITEM_DAYS_SCHEMA: ITEM_DAYS_SCHEMA, INDEX_SCHEMA: INDEX_SCHEMA, NO_CATEGORY: NO_CATEGORY, CSGN_GROUP: CSGN_GROUP,
     dayNum: dayNum, dayIso: dayIso, parseItemDays: parseItemDays, parseStockIndex: parseStockIndex,
     presets: presets, previousPeriod: previousPeriod, marginPct: marginPct, marginAfterFeesPct: marginAfterFeesPct,
