@@ -30,6 +30,9 @@ in marketplace_sales.py, the reader in marketplace_sitegiant.py:
 `--sales-feed` adds the margin per item (marketplace_items.py): AutoCount's nightly margin feed has the cost of each item,
 and `--stock-receives` the goods that came back to the shop.
 
+`--sitegiant-orders` adds the slim copy of SiteGiant's order export (marketplace_finance_exports.py): the steps from finance's total to
+our net sales then begin at that export.
+
 `--shopee-files` adds Shopee's own two files as an extra check (marketplace_shopee_files.py). No month needs them.
 
 Exit codes: 0 every order has a reason, 1 at least one has none, 2 stopped and wrote nothing.
@@ -59,6 +62,7 @@ import marketplace_items  # noqa: E402
 import marketplace_sales  # noqa: E402
 import marketplace_shopee_files  # noqa: E402
 import marketplace_statements as ms  # noqa: E402
+from marketplace_finance_exports import NOT_EXPLAINED, read_order_exports  # noqa: E402
 from marketplace_sitegiant import COINS_COLUMNS, SiteGiantFiles, read_coins  # noqa: E402
 
 MATCHES = "matches"
@@ -447,7 +451,7 @@ class Matcher:
                 if own.of("CN") and self._refund_given_back(order):  # the sale may stand, also when nothing is open here
                     result.stray_credit = True
                     result.note = "; ".join(filter(None, (
-                        result.note, "Shopee gave the refund back, so a credit note here may belong to another order")))
+                        result.note, "Shopee gave a refund back, or a part of one, so a credit note here may belong to another order")))
             if misfits:
                 self._name_misfits(result, booked, misfits)
             results.append(result)
@@ -1089,6 +1093,7 @@ def run_sales(args, today):
     coins = {**reported.coins, **(read_coins(args.shopee_coins) if args.shopee_coins else {})}
     shopee_files = marketplace_shopee_files.read(args.shopee_files, reported.shopee_files)
     data = shopee_files.with_orders(SiteGiantFiles(args.sitegiant_payments, args.sitegiant_returns, coins).read())
+    order_export = read_order_exports(args.sitegiant_orders)
     checksums = {path: hashlib.sha256(Path(path).read_bytes()).hexdigest() for path in (*args.sitegiant_payments, *args.sitegiant_returns)}
     again = [Path(path).name for path, checksum in checksums.items() if checksum in reported.files]
     extract = read_sales_files(args.sales_lines, set(settings.platforms), settings.created_from, read_on)
@@ -1096,20 +1101,22 @@ def run_sales(args, today):
     comparer = marketplace_sales.Comparer(settings.gst_percent, shopee["refund_line_code"], shopee["bundle_code"])
     old_files = any(checksums[path] in reported.files for path in args.sitegiant_payments)
     rule = marketplace_sales.ConfirmRule(settings.return_days, data.newest_returns, read_on, old_files, data.newest_entry, shopee_files)
-    sales = marketplace_sales.MonthlySales(data, extract.orders, Booked(), comparer, month, reported, tuple(PLATFORM_KEYS), rule)
+    sales = marketplace_sales.MonthlySales(data, extract.orders, Booked(), comparer, month, reported, tuple(PLATFORM_KEYS), rule, order_export)
     if sales.months[0].first < settings.created_from:
         raise MatchError(f"AutoCount holds full orders from {settings.created_from} only, so {sales.months[0]} cannot be compared")
     files = {name: _csv(rows[0], rows[1:]) for name, rows in marketplace_sales.tables(sales).items()}
     margins = _item_margins(args, settings, sales, extract.orders, read_on, data, today) if args.sales_feed else None
     reports = marketplace_sales.payment_reports_json(sales, _plain(settings.gst_percent))
+    finance = marketplace_sales.finance_exports_json(sales, _plain(settings.gst_percent), reports)
     # The figures are the same whatever else is given: that follows.
-    net_sales = marketplace_sales.with_long_parts(json.dumps(marketplace_sales.net_sales_json(sales), indent=1), sitegiant=margins, payment_reports=reports)
+    net_sales = marketplace_sales.with_long_parts(json.dumps(marketplace_sales.net_sales_json(sales), indent=1), sitegiant=margins, payment_reports=reports, finance_exports=finance)
     files[marketplace_sales.NET_SALES_FILE] = net_sales.encode("utf-8")
     files[marketplace_sales.REPORTED_FILE] = sales.to_report(checksums.values()).dump().encode("utf-8")
     _write(out, files)
     _print_sales(sales, data.newest_returns, read_on, again)
     _print_margins(margins)
     _print_payment_reports(reports, set(map(str, sales.months)))
+    _print_finance_exports(finance, sales)
     return SalesFacts(
         len(sales.failing), sales.confirmed_changes(), [str(month) for month in sales.months_to_run_again()], again,
         bool(args.shopee_files) and not shopee_files.reasons, (shopee_files.first, shopee_files.last),
@@ -1169,6 +1176,24 @@ def _print_payment_reports(reports, months):
         differ = [f"{s['says']} ({s['orders']} order{'' if s['orders'] == 1 else 's'})" for s in m["steps"] if s["step"] in ("twice", "difference")]
         if differ:
             print(f"  {m['month']} {m['platform']}, not as in SiteGiant's payment report: {'; '.join(differ)}")
+
+
+def _print_finance_exports(finance, sales):
+    """Counts only, of the months that this run read or got an order export for."""
+    read = {(str(month), platform) for month, platform in sales.finance_months_read}
+    months, missing = ([m for m in finance[name] if (m["month"], m["platform"]) in read] for name in ("months", "months_missing"))
+    named = [f"{m['month']} {m['platform']}{'' if m['order_export']['read'] else ' (without its order export)'}" for m in months]
+    print(f"From finance's two exports to our net sales: {', '.join(named) or 'no month'}")
+    for month, platform, gap in sales.exports_not_used:
+        print(f"  CHECK: the order export of {month} {platform} has no order for {gap}: the one of an earlier run counts")
+    for month, platform in sales.exports_not_kept:
+        print(f"  CHECK: the order export has orders of {month} {platform}, and no run with this tool read that month: they are not kept")
+    for m in missing:
+        print(f"  CHECK: {m['month']} {m['platform']}: no steps from finance's two exports, because {m['why']}")
+    for m in months:
+        for step in m["steps"]:
+            if step["step"] == NOT_EXPLAINED:
+                print(f"  CHECK: {m['month']} {m['platform']}: {step['orders']} order{' is' if step['orders'] == 1 else 's are'} not explained; the file names them")
 
 
 def _print_sales(sales, newest_returns, read_on, again):
@@ -1312,6 +1337,8 @@ def read_arguments(argv=None):
     sitegiant = parser.add_argument_group("monthly net sales from SiteGiant (instead of --shopee, --lazada and --statements-to)")
     sitegiant.add_argument("--sitegiant-payments", nargs="+", default=[], help="Shopee and Lazada payment reconciliation exports")
     sitegiant.add_argument("--sitegiant-returns", nargs="+", default=[], help="marketplace order return exports")
+    sitegiant.add_argument("--sitegiant-orders", nargs="+", default=[], metavar="FILE",
+                           help="slim copies of the order export, for finance's own total; later runs remember them. Never SiteGiant's own file")
     sitegiant.add_argument("--shopee-coins", metavar="FILE",
                            help=f"CSV file with the columns {','.join(COINS_COLUMNS)}, for the orders the last try named; later runs remember them")
     sitegiant.add_argument("--shopee-files", nargs="+", default=[], metavar="FILE",
@@ -1324,7 +1351,7 @@ def read_arguments(argv=None):
     sitegiant.add_argument("--previous", metavar="FOLDER", help="the result folder of the last run")
     sitegiant.add_argument("--first-run", action="store_true", help="there is no last run, so late changes cannot be shown")
     args = parser.parse_args(argv)
-    from_sitegiant = args.sitegiant_payments or args.sitegiant_returns or args.shopee_coins or args.shopee_files or args.sales_feed or args.stock_receives or args.month or args.previous or args.first_run
+    from_sitegiant = args.sitegiant_payments or args.sitegiant_returns or args.sitegiant_orders or args.shopee_coins or args.shopee_files or args.sales_feed or args.stock_receives or args.month or args.previous or args.first_run
     if from_sitegiant:
         if args.shopee or args.lazada or args.statements_to:
             parser.error("SiteGiant's exports and the platforms' statements are two different checks; run them one at a time")

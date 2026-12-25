@@ -1779,7 +1779,7 @@ class MisplacedCreditNoteTest(Case):
                 self.run_match()
                 self.held(self.REAL, "0009")
                 self.assertIsNone(self.listed(self.OTHER))
-                self.assertIn("Shopee gave the refund back, so a credit note here may belong to another order", self.order(self.OTHER)["Note"])
+                self.assertIn("Shopee gave a refund back, or a part of one, so a credit note here may belong to another order", self.order(self.OTHER)["Note"])
 
     def test_a_whole_credit_of_a_lost_parcel_that_shopee_paid_for_holds_no_other(self):
         """The goods are gone and the buyer has the money, so the sale does not stand and the credit note is right."""
@@ -1822,7 +1822,16 @@ class MisplacedCreditNoteTest(Case):
                 self.adjust(number, 10900)
                 self.run_match()
                 self.held(self.REAL, "0009")
-                self.assertIn("Shopee gave the refund back, so a credit note here may belong to another order", self.order(number)["Note"])
+                self.assertIn("Shopee gave a refund back, or a part of one, so a credit note here may belong to another order", self.order(number)["Note"])
+
+    def test_a_refund_given_back_before_a_later_one_holds(self):
+        """Shopee took 109.00 back, gave it back, and took it again some days later. The credit note can be of either (#520 row 92)."""
+        number = self.credited_in_part((("SKU-B", 2, 21800), ("SKU-C", 1, 5450)), later=(10900,))
+        self.adjust(number, 10900, day="2026-09-20")
+        self.adjust(number, -10900, day="2026-09-25")
+        self.run_match()
+        self.held(self.REAL, "0009")
+        self.assertIn("Shopee gave a refund back, or a part of one, so a credit note here may belong to another order", self.order(number)["Note"])
 
     def test_a_part_refund_that_is_credited_in_full_and_given_back_holds(self):
         """The credit note does not cancel the invoice, and it may still be the other order's (#520 row 88)."""

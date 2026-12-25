@@ -84,6 +84,7 @@ class SalesCase(base.Case):
         cells.update({
             "Order ID": "1", "Shopee Order No": order, "Order Date": f"{day} 10:00:00", "SiteGiant Order Status": status,
             "Shopee Order Status": status, "Total Order Weight (KG)": "1.00", "Seller Voucher Code": "FAKECODE",
+            "Total Order Amount (SGD)": base.money(sale - amounts.get("rebate", 0) + amounts.get("paid_shipping", 0)),
             "Shopee Payout Amount (SGD)": base.money(payout), **{SHOPEE_NAMES[k]: base.money(v) for k, v in amounts.items()}})
         self.payments["Shopee"].append(cells)
         return cells
@@ -2126,6 +2127,29 @@ class KeptShareTest(ConfirmedCase):
         self.assertIn(f"CHECK: 1 Shopee order of 2026-11 is {left} A new run cannot settle it yet\n         1 order waits {waits}\n", self.stdout)
         self.assertNotIn("Run 2026-11 again", self.stdout)
 
+    def test_a_refused_return_beside_the_closed_one_asks_for_no_new_run(self):
+        """A return that never was given back changes nothing for the closed one (#520 row 92)."""
+        self.closed(self.ORDER)
+        self.came_back(self.ORDER, "SKU-A", status="CANCELLED", number="R2")
+        self.run_sales("january")
+        self.assertEqual(self.mark(), ("Provisional", ClosedReturnTest.CLOSED))
+        self.february("february", "january")
+        self.assertIn("A new run cannot settle it yet\n", self.stdout)
+        self.assertNotIn("Run 2026-11 again", self.stdout)
+
+    def test_a_new_run_is_asked_for_when_the_order_waits_for_something_else_too(self):
+        """Its coins are not known, and a new run with them settles that part. The list has not changed (#520 row 92)."""
+        self.shopee_sold(self.ORDER, 21800, items=[("SKU-A", 2, 21800)])
+        self.came_back(self.ORDER, "SKU-A", status="CLOSED")
+        self.came_back(self.ORDER, "SKU-A", number="R2")["Total Refund Amount"] = "SGD 109.00"
+        self.run_sales("january")
+        waits = self.mark()[1]
+        self.assertIn(ClosedReturnTest.CLOSED, waits)
+        self.assertIn(CoinsCase.COINS, waits)
+        self.february("february", "january")
+        self.assertIn("1 Shopee order of 2026-11 is still open, but this run does not read that month. Run 2026-11 again\n", self.stdout)
+        self.assertNotIn("cannot settle", self.stdout)
+
     def test_two_closed_returns_ask_for_no_new_run_either(self):
         self.closed(self.ORDER)
         self.closed("2611FAKE000002")
@@ -2745,7 +2769,7 @@ class PaymentReportTest(ConfirmedCase):
         report = self.report()
         self.assertEqual([s["says"] for s in report["steps"] if s["step"] == "difference"], ["refund only on the return list"])
         self.assertEqual({name: cents for name, cents in report["totals"].items() if cents}, {
-            "Customer Paid Shipping (SGD)": 199, "Shopee Shipping Charge (SGD)": -429, "Service Fee (SGD)": 327, "Transaction Fee (SGD)": 218,
+            "Total Order Amount (SGD)": 11099 + 5450 + 10900 + 10900, "Customer Paid Shipping (SGD)": 199, "Shopee Shipping Charge (SGD)": -429, "Service Fee (SGD)": 327, "Transaction Fee (SGD)": 218,
             "Commission Fee (SGD)": 1962, "Seller Return Refund (SGD)": -2725, "Reverse Shipping Fee (SGD)": 299, "AMS Commission Fee (SGD)": 218,
             "Order Adjustment Amount (SGD)": -447, "Shopee Payout Amount (SGD)": 31724})
         self.assertEqual(self.order(self.ORDER), {"payout": 8180, "fees": 1526, "affiliate": 218, "shipping": 529, "other": 447, "sale": 10900, "net_sale": 10900,
@@ -2867,10 +2891,10 @@ class PaymentReportTest(ConfirmedCase):
                 self.extra = more
                 self.run_sales(out)
                 report = self.report()
-                self.assertEqual((report["orders"][self.ORDER]["amounts"][name], [row["amounts"][name] for row in report["twice"]], report["totals"][name]), (11899, [5000], 16899))
+                self.assertEqual((report["orders"][self.ORDER]["amounts"][name], [row["amounts"][name] for row in report["twice"]], report["totals"][name]), (11899, [5000], 16899 + 10 * 1090))  # and the ten equal orders
         self.extra = [self.export("again", SHOPEE_HEADER, [{**row, "Total Order Amount (SGD)": "1.00"} for row in self.payments["Shopee"][:2]], made="2027-02-01")]
         self.run_sales("three")
-        self.assertEqual(self.report()["totals"][name], 200)
+        self.assertEqual(self.report()["totals"][name], 200 + 10 * 1090)
 
     def test_an_adjustment_has_its_note(self):
         """Also when the net sale is SiteGiant's own: one that nobody knows, and the handling fee that the tool knows."""
@@ -2913,14 +2937,15 @@ class PaymentReportTest(ConfirmedCase):
             self.assertIn(cost, said)
 
     def test_the_rest_of_the_file_is_what_it_was(self):
-        """Byte for byte: one line is more, the last one."""
+        """Byte for byte: this key and the one of finance's two exports are a line each, the last ones."""
         self.shopee_sold(self.ORDER, 10900, refund=-10900)
         self.run_sales()
         text = (self.out / sales.NET_SALES_FILE).read_bytes().decode("utf-8")
         before, _, line = text.partition(',\n "payment_reports": ')
-        self.assertEqual(line.count("\n"), 2)
+        self.assertEqual(line.count("\n"), 3)
         raw = json.loads(text)
-        del raw["payment_reports"]
+        self.assertEqual(list(raw)[-2:], ["payment_reports", "finance_exports"])
+        del raw["payment_reports"], raw["finance_exports"]
         self.assertEqual(before + "\n}\n", json.dumps(raw, indent=1) + "\n")
 
     def test_the_screen_has_counts_only(self):
@@ -3011,7 +3036,7 @@ class EarlierPaymentReportTest(ConfirmedCase):
         path = self.dir / "out" / "reported.json"
         good = path.read_bytes()
         month = lambda raw: raw["payment_reports"]["2026-09"]["Shopee"]  # noqa: E731
-        for name, change in (("net sales", lambda raw: raw["months"]["2026-09"]["Shopee"].__setitem__("net_sales", 9)), ("a line", lambda raw: month(raw)["orders"][-1][-1].__setitem__(0, 9)),
+        for name, change in (("net sales", lambda raw: raw["months"]["2026-09"]["Shopee"].__setitem__("net_sales", 9)), ("a line", lambda raw: month(raw)["orders"][-1][-1].__setitem__(-1, 9)),
                              ("a difference without a reason", lambda raw: next(o for o in month(raw)["orders"] if o[5]).__setitem__(5, ""))):
             with self.subTest(name):
                 path.write_bytes(good)
