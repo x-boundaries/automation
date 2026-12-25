@@ -144,19 +144,23 @@ SiteGiant has one line per order, and AutoCount has the items and their cost. Wi
 
 Every part is a whole cent, and the parts always add up to the order in SiteGiant.
 
-**When a returned item's cost comes out:** AutoCount has a credit note for it, or the same item was received for a return 7 days before to 60 days after the return. Each received piece counts for one order only, the oldest return first. Until then the cost stays, so the margin is never too high for goods that are lost.
+**When a returned item's cost comes out:** AutoCount has a credit note for it, or the same item was received for a return 7 days before to 60 days after the return. Each received piece counts for one order only, the oldest return first. Until then the cost stays, so the margin is never too high for goods that are lost. It stays too while SiteGiant still has the sale of what came back.
 
 **Orders that are different.** Each has a note in the file:
 
 | Order | What happens |
 | --- | --- |
 | SiteGiant's payout does not show a refund | The refund comes off, and its part of the percentage fees too. `not_in_payout` has the difference from SiteGiant's payout |
+| SiteGiant shows a Shopee refund as an adjustment | The refund counts once: it comes off the sale, and out of the other charges. What the adjustment has on top, such as the handling fee, stays a charge. There is a note only when the amounts differ |
+| More came back than SiteGiant's report shows | The item whose sale is still in SiteGiant keeps its sale and its cost, also when the goods are in stock again. Both go once SiteGiant takes the sale out |
 | SiteGiant never got the amounts | AutoCount's sale and fees are used. The payout is 0, and `not_in_payout` has all of it |
-| An item was cancelled before delivery (Lazada) | It is left out, also its cost |
+| An item was cancelled before delivery | It is left out, also its cost |
 | Money without goods, such as a claim for a lost parcel | Listed without an item, under `no_goods` |
 | A sale without an invoice in AutoCount yet | One line with the item `NOT IN AUTOCOUNT YET` and no cost |
 
 An order that still waits for its amounts, or that only AutoCount has, is not in the key. The Hub takes it from AutoCount until it is. A cancelled order is listed without items. **An item without a cost in AutoCount** has no cost here either, never 0.
+
+**How old the list of goods received back is:** the key has its day as `stock_receives_read_on` (`null` without a list). `stock_receives_warning` has one sentence when the list is more than 7 days older than AutoCount's files, or when goods came back after its day and still wait. Else it is empty. The screen says it too. The figures are still written: the profit is then too low, never too high.
 
 **Earlier months** stay in the key. `reported.json` keeps what SiteGiant showed for each order, and the cost and the goods received are read again each time. A month that was last read before the tool had this key comes in when it is read again.
 
@@ -390,7 +394,9 @@ A set is refused, with the name of the report, when:
 Put each new list into `stock_receives_folder` as `stock-receives-<anything>-<YYYYMMDD>.csv`. The newest day in a name counts, and the job only reads there. What the list is: [Margin per item](#margin-per-item).
 
 - **Always the whole list from 1 August 2026.** A list with fewer lines than last time is refused as `fewer_rows`. When a person looked and it is right, give `--fewer-rows-ok`.
-- Without a new list the last one is used again. The Hub shows its day.
+- Without a new list the last one is used again. The run says its day, and so do the status file and the Hub's file. When it is too old there is a `CHECK` line: see [Margin per item](#margin-per-item).
+- **Make a new list for every weekly run,** on the day SiteGiant's files are exported. Then nothing came back after it.
+- A list whose day is still to come is refused as `receives_wrong_day`. It would count as the newest until that day.
 - With `null` in the settings, only goods with a credit note count as back.
 
 #### What it keeps
@@ -398,7 +404,7 @@ Put each new list into `stock_receives_folder` as `stock-receives-<anything>-<YY
 | In the work folder (private, in the backup) | What it is |
 | --- | --- |
 | `runs/<number>-<day>/` | One folder for each good run: the files of [What it writes](#what-it-writes), the screen of the match (`screen.txt`) and the facts of the run (`run.json`). Do not change, move or delete one: the next run needs the newest |
-| `last_run_status.json` | How the last `run` ended: codes, months and counts only. `code` and `where` are of that run. The figures are of the last good run, named in `good_run` |
+| `last_run_status.json` | How the last `run` ended: codes, days, counts and names of files only. `code` and `where` are of that run. The figures and the day of the list of goods received back are of the last good run, named in `good_run` |
 | `last_stop.txt` | The words of the last stop. Private: they can hold the end of an order number |
 | `hub_before/`, `hub_copy.json` | The Hub's file from before each copy, and how far the last copy came |
 | `newest_run.json` | The name of the newest good run, so that a missing folder is noticed |
@@ -415,6 +421,7 @@ The screen has one plain sentence and a code. Exit code 0 is done, 1 not done, 2
 | `no_files`, `receipt_invalid`, `set_incomplete`, `file_...`, `wrong_report`, `wrong_month`, `empty_report`, `rows_differ`, `fewer_rows`, `old_export`, `already_used` | Export again and put a new set there |
 | `fewer_rows: stock receives` | Read the whole list of goods received from AutoCount again, from 1 August 2026 |
 | `receives_missing` | Put the list of goods received back into its folder, with its day in the name |
+| `receives_wrong_day` | Give the named list the day it was made in its name, as in `-20261228.csv` |
 | `returns_missing` | `last_stop.txt` has the ends of the order and return numbers. Export the whole list again, every page of it. When a return is really gone from SiteGiant, find out what became of that order, make a run by hand, and give it with `start-from`. It says how many returns of the last run are not on the list. No option skips this check |
 | `wrong_returns` | Give `start-from` the return list that the run by hand read, unchanged |
 | `autocount_...` | Usually nothing: the next night brings new files. When it stays, look at the nightly sales extract |

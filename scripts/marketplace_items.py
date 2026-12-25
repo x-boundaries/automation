@@ -9,9 +9,11 @@ nothing about months being Confirmed (marketplace_sales.py does). See "Margin pe
 - A refund goes to the item on the return list. When nobody knows the item it goes by price, marked `item unknown`.
 - Commission, payment and programme fees go by the item's net sale, because that is what the platforms charge on.
   Affiliate commission and the rest do too, shipping goes by piece: that is our own split.
-- A refund that SiteGiant's payout does not show takes its part of the percentage fees with it.
+- A refund that SiteGiant's payout does not show takes its part of the percentage fees with it. When SiteGiant has it as an
+  adjustment, it comes out of the other charges, so that it counts once.
 - A returned item's cost comes out only once the goods are seen back in stock: AutoCount has a credit note for it, or a
-  Stock Receive of the same item came in at the right time. Each received unit is used once.
+  Stock Receive of the same item came in at the right time. Each received unit is used once. While SiteGiant still has the
+  sale, the cost stays too.
 
 Money is whole cents with GST, as in SiteGiant; a fee is a plus amount. Cost is cents without GST, as in AutoCount.
 """
@@ -28,6 +30,7 @@ from marketplace_statements import StatementError
 PERCENT_FEES = ("commission", "payment", "programme")
 FEES = (*PERCENT_FEES, "shipping", "other", "affiliate")
 ORDER_COLUMNS = ("number", "day", "payout", "net_sale", "not_in_payout", "note", "split", "items")
+LIST_FACTS = ("stock_receives_read_on", "stock_receives_warning")  # of the key; the weekly job tells them too
 ITEM_COLUMNS = ("code", "units", "back", "back_in_stock", "price", "discounts", "returns", *FEES, "cost")
 ONE, EXACT, OPEN, ITEM_UNKNOWN = "one", "exact", "open", "item unknown"
 NOT_INVOICED = "NOT IN AUTOCOUNT YET"  # stands in for the items of a sale that has no invoice, so that the month still adds up
@@ -38,9 +41,12 @@ NOTHING = 3  # cents: AutoCount rounds every line, so this little is no refund a
 SAME_PRICE = 5  # cents, over all lines of an order
 MONTH_CENTS = 5  # how far a month may be from its net sales figure; orders are rounded one by one, the figure once
 RECEIVED_BEFORE, RECEIVED_AFTER = timedelta(days=7), timedelta(days=60)  # of the day of the return
+LIST_IS_OLD = timedelta(days=7)  # a list of goods received back from longer before AutoCount's files
 
 SAID_CANCELLED = "An item was cancelled before delivery and is left out"
 SAID_NOT_SHOWN = "SiteGiant's payout does not show this refund"
+SAID_OTHER_AMOUNT = "SiteGiant has this refund as an adjustment, at another amount"
+SAID_STILL_SOLD = "A return is not all in SiteGiant's report yet: the rest is still in the sale, so its cost stays"
 SAID_OTHER_SALE = "The net sale is not the one in SiteGiant's payout"
 SAID_NOT_LOADED = "SiteGiant never got the amounts of this order: AutoCount's sale and fees are used"
 SAID_UNKNOWN = "The returned item is not known: the refund is shared by price and the cost stays"
@@ -99,8 +105,10 @@ class OrderMoney:
     shipping: int
     return_shipping: int  # goes to the returned item
     other: int
-    list_price: int  # Lazada only: the price of what was sold, before any discount
+    refund_in_other: bool  # `other` has a refund that `reported` does not have
+    list_price: int  # the price of what was sold, before any discount; 0 on Shopee when it is not known
     returned: tuple  # (item, units, day of the return) of everything given back
+    still_sold: tuple  # the same for what came back while SiteGiant still has its sale; not in `returned`
     back_on: str  # the day of a return that is not on the list
     why: str  # where a refund was found that the payout does not show
 
@@ -132,7 +140,7 @@ class OrderMoney:
         if len(row) != len(known) or any(type(value) is not (list if f.type is tuple else f.type) for f, value in zip(known, row)):
             raise ValueError
         money = cls(platform, *(tuple(map(tuple, value)) if isinstance(value, list) else value for value in row))
-        for item, units, day in money.returned:
+        for item, units, day in (*money.returned, *money.still_sold):
             if type(item) is not str or type(units) is not int:
                 raise ValueError
             date.fromisoformat(day)
@@ -239,13 +247,14 @@ class Line:
     code: str
     units: int
     back: int  # units that came back
-    credited: int  # of those, units with a credit note: they are in stock again
+    credited: int  # units with a credit note, of `back` first and then of `still_sold`: they are in stock again
     back_on: date
     price: int
     discounts: int
     returns: int
     fees: dict
     full_cost: object  # of all units; None when AutoCount has none
+    still_sold: int = 0  # units that came back too, but SiteGiant still has their sale: they are not in `back`
     received: int = 0  # units that a Stock Receive shows to be back
 
     @property
@@ -254,7 +263,7 @@ class Line:
 
     @property
     def in_stock(self):
-        return self.credited + self.received
+        return min(self.back, self.credited) + self.received
 
     @property
     def cost(self):
@@ -306,31 +315,47 @@ class ItemRule:
             prices = _by(sale, units)
         bundle, clear = self._bundle(prices, _with_gst(goods.bundle, self._gst)) if money.platform == SHOPEE else ([0] * len(sold), True)
         sales = _by(sale, [max(0, price - off) for price, off in zip(prices, bundle)], prices, units)
-        back, known = self._came_back(money, goods, sold)
+        back, still_sold, known = self._came_back(money, goods, sold)
         returns = self._refunds(sale - money.net, money.net, sales, back, units)
         nets = [one - refund for one, refund in zip(sales, returns)]
-        fees = self._fees(money, goods, nets, sales, units, back, order)
+        fees = self._fees(money, goods, nets, sales, units, back)
         days = self._days(money)
         order.lines = [
-            Line(item.code, item.units, back[i], min(back[i], goods.credited[_key(item.code)]), days.get(_key(item.code), date.fromisoformat(money.back_on)),
-                 prices[i], sales[i] - prices[i], -returns[i], {name: fees[name][i] for name in FEES}, item.cost)
+            Line(item.code, item.units, back[i], min(back[i] + still_sold[i], goods.credited[_key(item.code)]), days.get(_key(item.code), date.fromisoformat(money.back_on)),
+                 prices[i], sales[i] - prices[i], -returns[i], {name: fees[name][i] for name in FEES}, item.cost, still_sold[i])
             for i, item in enumerate(sold)]
         order.not_in_payout = money.net - sum(map(sum, fees.values())) - money.payout
+        self._name_later(money, order)
         order.how = ONE if len(sold) == 1 else ITEM_UNKNOWN if not known else EXACT if clear else OPEN
         if order.how == ITEM_UNKNOWN:
             order.notes.append(SAID_UNKNOWN)
+        if money.still_sold:
+            order.notes.append(SAID_STILL_SOLD)
         return order
+
+    @staticmethod
+    def _name_later(money, order):
+        """Say why the items are not SiteGiant's payout. A refund that it has as an adjustment is no difference."""
+        later = money.reported - money.net
+        if not money.loaded:
+            order.notes.append(SAID_NOT_LOADED)
+        elif later > NOTHING and not money.refund_in_other:
+            order.notes.append(f"{SAID_NOT_SHOWN}: {money.why}" if money.why else SAID_NOT_SHOWN)
+        elif later > NOTHING:
+            order.notes += [SAID_OTHER_AMOUNT] if order.not_in_payout else []
+        elif later:
+            order.notes.append(SAID_OTHER_SALE)
 
     def _delivered(self, money, goods, order):
         """The items without what was cancelled before delivery.
 
-        AutoCount invoiced and credited that, it is on no return list, and Lazada's price does not have it.
+        AutoCount invoiced and credited that, it is on no return list, and the price in SiteGiant does not have it.
         """
         sold = list(goods.sold.values())
-        if money.platform != LAZADA or not money.sale or not money.loaded or _key(NOT_INVOICED) in goods.sold:
+        if money.platform == SHOPEE and not money.list_price or not money.sale or not money.loaded or _key(NOT_INVOICED) in goods.sold:
             return sold
         more = goods.price(self._gst) - money.list_price
-        listed = self._listed(money)
+        listed = self._listed(money.returned) + self._listed(money.still_sold)
         maybe = {code: units for code, item in goods.sold.items() if (units := min(item.units, goods.credited[code] - listed[code])) > 0}
         gone = {}
         if more > SAME_PRICE:
@@ -365,9 +390,9 @@ class ItemRule:
         return shares(off, [price * next(mix) if price else 0 for price in prices]), True
 
     @staticmethod
-    def _listed(money):
+    def _listed(lines):
         listed = Counter()
-        for item, units, _ in money.returned:
+        for item, units, _ in lines:
             listed[_key(item)] += units
         return listed
 
@@ -375,22 +400,27 @@ class ItemRule:
     def _days(money):
         """{item: the first day it came back}"""
         days = {}
-        for item, _, day in sorted(money.returned, key=lambda line: line[2], reverse=True):
+        for item, _, day in sorted((*money.returned, *money.still_sold), key=lambda line: line[2], reverse=True):
             days[_key(item)] = date.fromisoformat(day)
         return days
 
     def _came_back(self, money, goods, sold):
-        """(units of each item that came back, whether that is known). Nothing did when no money went back."""
+        """(units of each item that came back, units that did while their sale is still in, whether the first is known).
+
+        None of the first when no money went back.
+        """
         units = [item.units for item in sold]
         if money.net <= NOTHING:
-            return units, True
-        if money.sale - money.net <= NOTHING:
-            return [0] * len(sold), True
-        listed = self._listed(money)
+            return units, [0] * len(sold), True
+        listed, still_sold, credited = self._listed(money.returned), self._listed(money.still_sold), goods.credited
         if len(sold) == 1:  # it can only be this item, whatever the list calls it
-            return [min(units[0], max(listed.total(), goods.credited[_key(sold[0].code)]))], True
-        back = [min(item.units, max(listed[_key(item.code)], goods.credited[_key(item.code)])) for item in sold]
-        return back, any(back)
+            listed, still_sold = (Counter({_key(sold[0].code): units.total()}) for units in (listed, still_sold))
+        keys = [_key(item.code) for item in sold]
+        back = [min(n, max(listed[key], credited[key] - still_sold[key])) for n, key in zip(units, keys)]
+        if money.sale - money.net <= NOTHING:
+            back = [0] * len(sold)
+        still = [min(n - one, still_sold[key]) for n, one, key in zip(units, back, keys)]
+        return back, still, len(sold) == 1 or money.sale - money.net <= NOTHING or any(back)
 
     @staticmethod
     def _refunds(refund, net, sales, back, units):
@@ -402,19 +432,18 @@ class ItemRule:
         rest = _by(refund - sum(first), [sale - one for sale, one in zip(sales, first)], units)
         return [one + more for one, more in zip(first, rest)]
 
-    def _fees(self, money, goods, nets, sales, units, back, order):
+    def _fees(self, money, goods, nets, sales, units, back):
         """{fee: cents of each item}"""
         totals = {name: getattr(money, name) for name in FEES}
         later = money.reported - money.net
         if not money.loaded:
             totals["other"] = _with_gst(goods.fees, self._gst)
-            order.notes.append(SAID_NOT_LOADED)
         elif later > NOTHING:
-            order.notes.append(f"{SAID_NOT_SHOWN}: {money.why}" if money.why else SAID_NOT_SHOWN)
             for name in (*PERCENT_FEES, *(["other"] if money.platform == LAZADA else [])):
                 totals[name] -= max(0, _nearest(Fraction(totals[name] * later, money.reported)))
-        elif later:
-            order.notes.append(SAID_OTHER_SALE)
+            if money.refund_in_other:  # the platform took back the refund less those fees
+                fees_back = sum(getattr(money, name) - totals[name] for name in PERCENT_FEES)
+                totals["other"] -= min(totals["other"], later - fees_back)
         fees = {name: _by(cents, units) if name == "shipping" else _by(cents, nets, sales, units) for name, cents in totals.items()}
         fees["shipping"] = [ours + theirs for ours, theirs in zip(fees["shipping"], _by(money.return_shipping, back, units))]
         return fees
@@ -426,6 +455,18 @@ class ReceivedGoods:
     def __init__(self, read_on, received):
         """`received`: (item, day, units) of every line. `read_on`: the day the list was made."""
         self.read_on, self._received = read_on, received
+
+    def warning(self, cost_read_on, orders):
+        """One sentence when the list is too old to know everything that is back, else nothing."""
+        old = cost_read_on - self.read_on > LIST_IS_OLD
+        newer = sum(line.back - line.in_stock for order in orders for line in order.lines if line.back_on > self.read_on)
+        if not old and not newer:
+            return ""
+        said = f"The list of goods received back is of {self.read_on}" + (f", more than {LIST_IS_OLD.days} days before AutoCount's files. " if old else ". ")
+        if newer:
+            pieces, its = ("pieces", "their") if newer > 1 else ("piece", "its")
+            said += f"{newer} returned {pieces} came back after that day, so {its} cost still counts. "
+        return said + "Read a new one from AutoCount"
 
     def match(self, wanted):
         """{(order, item): units seen back} of `wanted`: (order, item, units, day of the return). The oldest return comes first."""
@@ -455,9 +496,10 @@ def item_margins(months, goods_of, received, rule):
     split = {key: [rule.split(money, goods_of((money.platform, money.number))) for money in orders] for key, orders in months.items()}
     if received:
         lines = {((order.money.platform, order.money.number), line.code): line for orders in split.values() for order in orders for line in order.lines}
-        seen = received.match([(*key, line.back - line.credited, line.back_on) for key, line in lines.items() if line.back > line.credited])
-        for key, units in seen.items():
-            lines[key].received = units
+        # What is still in the sale uses up its unit too, or another order would take it.
+        waits = {key: line.back + line.still_sold - line.credited for key, line in lines.items()}
+        for key, units in received.match([(*key, units, lines[key].back_on) for key, units in waits.items() if units > 0]).items():
+            lines[key].received = min(units, lines[key].back - lines[key].in_stock)
     return split
 
 
@@ -479,7 +521,8 @@ def block(split, net_sales, gst_percent, reports_read_on, cost_read_on, received
         months.append({"month": str(month), "platform": platform, "totals": totals, "orders": [order.row() for order in orders]})
     return {
         "version": 1, "reports_read_on": str(reports_read_on), "cost_read_on": str(cost_read_on),
-        "stock_receives_read_on": received and str(received.read_on), "gst_percent": gst_percent,
+        "stock_receives_read_on": received and str(received.read_on),
+        "stock_receives_warning": received.warning(cost_read_on, itertools.chain(*split.values())) if received else "", "gst_percent": gst_percent,
         "order_columns": list(ORDER_COLUMNS), "item_columns": list(ITEM_COLUMNS), "months": months}
 
 

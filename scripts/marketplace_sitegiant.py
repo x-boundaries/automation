@@ -59,6 +59,7 @@ class SiteGiantOrder:
     programme: int = 0
     return_shipping: int = 0  # part of the shipping
     unknown_charge: int = 0  # the part of `other` that nobody has explained yet: it may be a refund
+    refund_in_other: bool = False  # Shopee only: its own files say that a refund is in `other`
     items_back: int = 0  # Lazada only: the price of the refunded items before discounts, so it tells which items
     voucher: int = None  # the seller voucher the report still counts; None when the report does not say
     unpaid_shipping: int = 0  # asked from the buyer and never paid out, because no sale is left

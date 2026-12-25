@@ -1062,6 +1062,7 @@ class SalesFacts:
     same_files: list  # names of files that an earlier run read too
     shopee_check_done: bool  # Shopee's own files of this run were usable for the check
     shopee_checked: tuple  # (first day, last day) checked so far, over all runs; None and None when it never was
+    stock_receives: dict  # the day of the list of goods received back and the warning about it, by their names in the net sales file
 
     @property
     def exit_code(self):
@@ -1104,7 +1105,8 @@ def run_sales(args):
     _print_margins(margins)
     return SalesFacts(
         len(sales.failing), sales.confirmed_changes(), [str(month) for month in sales.months_to_run_again()], again,
-        bool(args.shopee_files) and not shopee_files.reasons, (shopee_files.first, shopee_files.last))
+        bool(args.shopee_files) and not shopee_files.reasons, (shopee_files.first, shopee_files.last),
+        {name: margins[name] for name in marketplace_items.LIST_FACTS} if margins else {})
 
 
 def _item_margins(args, settings, sales, booked, read_on, data):
@@ -1138,6 +1140,8 @@ def _print_margins(margins):
     print(f"Margin per item: {', '.join(f'{m['month']} {m['platform']}' for m in months)}")
     received = margins["stock_receives_read_on"]
     print(f"  goods received back known up to {received}" if received else "  no list of goods received back was given: only goods with a credit note count as back in stock")
+    if margins["stock_receives_warning"]:
+        print(f"CHECK: {margins['stock_receives_warning']}")
     for m in months:
         orders = [dict(zip(margins["order_columns"], order)) for order in m["orders"]]
         differ = sum(bool(o["not_in_payout"]) for o in orders)

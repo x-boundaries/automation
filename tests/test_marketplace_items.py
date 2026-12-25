@@ -188,7 +188,8 @@ class SplitTest(ItemsCase):
             ["JACKET-M", 1, 0, 0, 21800, -6104, 0, 2224, 514, 855, 115, 0, 872, 6000],
             ["CAP-ONE", 1, 0, 0, 5450, -1526, 0, 556, 128, 214, 115, 0, 218, 1500]]])
         self.assertEqual({k: v for k, v in block.items() if not k.endswith("columns") and k != "months"}, {
-            "version": 1, "reports_read_on": "2027-01-31", "cost_read_on": "2027-01-31", "stock_receives_read_on": "2027-01-31", "gst_percent": 9})
+            "version": 1, "reports_read_on": "2027-01-31", "cost_read_on": "2027-01-31", "stock_receives_read_on": "2027-01-31",
+            "stock_receives_warning": "", "gst_percent": 9})
 
     def test_one_item_gets_everything(self):
         self.costs = {"SKU-A": 2500}
@@ -395,6 +396,103 @@ class ReturnTest(ItemsCase):
         self.run_items()
         self.assertEqual((self.of("back", platform="Lazada")["SKU-A"], self.of("cost", platform="Lazada")["SKU-A"]), (0, 3000))
 
+    def came_back_on_lazada(self, items, refund, credited=(), received=()):
+        """Items of 109.00 with a return on the list each. Lazada's report has taken `refund` off."""
+        self.sold_on_lazada(back=-refund)
+        for n, item in enumerate(items):
+            self.came_back(self.LAZADA, item, platform="Lazada", number=f"R{n}", day="2026-12-01")
+        if credited:
+            self.invoice("Lazada", self.LAZADA, "CN-1", "2026-12-03", [(item, 1, 10900) for item in credited], doc_type="CN")
+        for item in received:
+            self.receive(item, "2026-12-05")
+
+    STILL_IN = "the rest is still in the sale, so its cost stays"
+
+    def test_the_cost_stays_while_the_sale_is_still_in(self):
+        """Everything came back, one item with a credit note and one received. Lazada took off 5.00 of 218.00 so far."""
+        self.came_back_on_lazada(("SKU-A", "SKU-B"), 500, credited=("SKU-A",), received=("SKU-B",))
+        self.run_items(expect=1)  # half of the credit is no reason that the match knows
+        self.check_adds_up()
+        order = self.got(platform="Lazada")
+        self.assertEqual((order["net_sale"], order["split"], self.of("back", platform="Lazada")), (21300, "item unknown", {"SKU-A": 0, "SKU-B": 0}))
+        self.assertEqual(self.of("cost", platform="Lazada"), {"SKU-A": 3000, "SKU-B": 3000})
+        self.assertIn(self.STILL_IN, order["note"])
+
+    def test_the_cost_goes_once_the_sale_is_out(self):
+        self.came_back_on_lazada(("SKU-A", "SKU-B"), 21800, credited=("SKU-A", "SKU-B"))
+        self.run_items()
+        self.assertEqual((self.of("cost", platform="Lazada"), self.got(platform="Lazada")["note"]), ({"SKU-A": 0, "SKU-B": 0}, ""))
+
+    def test_only_the_item_whose_sale_is_out_loses_its_cost(self):
+        """Both came back, and Lazada took back one of them so far."""
+        self.sold_on_lazada((("SKU-A", 1, 10900), ("SKU-B", 1, 5450)), back=-10900)
+        for n, item in enumerate(("SKU-A", "SKU-B")):
+            self.came_back(self.LAZADA, item, platform="Lazada", number=f"R{n}", day="2026-12-01")
+            self.receive(item, "2026-12-05")
+        self.run_items()
+        order = self.got(platform="Lazada")
+        self.assertEqual((self.of("returns", platform="Lazada"), self.of("cost", platform="Lazada")),
+                         ({"SKU-A": -10900, "SKU-B": 0}, {"SKU-A": 0, "SKU-B": 3000}))
+        self.assertEqual(order["split"], "exact")
+        self.assertIn(self.STILL_IN, order["note"])
+
+    def test_a_return_that_is_not_decided_keeps_its_cost_also_with_a_credit_note(self):
+        self.sold_on_lazada((("SKU-A", 1, 10900), ("SKU-B", 1, 5450)), back=-10900)
+        self.came_back(self.LAZADA, "SKU-A", platform="Lazada", number="R1", day="2026-12-01")
+        self.came_back(self.LAZADA, "SKU-B", platform="Lazada", number="R2", day="2026-12-01", status="REQUEST_INITIATE")
+        self.invoice("Lazada", self.LAZADA, "CN-1", "2026-12-03", [("SKU-A", 1, 10900), ("SKU-B", 1, 5450)], doc_type="CN")
+        self.run_items(expect=1)
+        self.check_adds_up()
+        self.assertEqual(self.of("cost", platform="Lazada"), {"SKU-A": 0, "SKU-B": 3000})
+
+    def test_a_return_that_lazada_has_only_started_keeps_its_cost(self):
+        """Lazada took back its own 5.00 so far and not the price. AutoCount credited the item already."""
+        self.sold_on_lazada(rebate=500, rebate_back=-500)
+        self.invoice("Lazada", self.LAZADA, "CN-1", "2026-12-03", [("SKU-A", 1, 10900)], doc_type="CN")
+        self.run_items(expect=1)
+        self.check_adds_up()
+        self.assertEqual((self.got(platform="Lazada")["net_sale"], self.of("cost", platform="Lazada")), (21800, {"SKU-A": 3000, "SKU-B": 3000}))
+        self.assertIn(self.STILL_IN, self.got(platform="Lazada")["note"])
+
+    def test_goods_whose_sale_is_still_in_use_up_their_receive(self):
+        """The one unit received is the older return's. The newer return of the same item must not take it."""
+        self.came_back_on_lazada(("SKU-A", "SKU-B"), 500, received=("SKU-A",))
+        self.sold(refund=-10900)
+        self.came_back(self.ORDER, "SKU-A", day="2026-12-04")
+        self.run_items()
+        self.assertEqual((self.of("cost")["SKU-A"], self.of("cost", platform="Lazada")["SKU-A"]), (3000, 3000))
+
+    def test_goods_with_a_credit_note_whose_sale_is_still_in_leave_their_receive_to_others(self):
+        self.came_back_on_lazada(("SKU-A", "SKU-B"), 500, credited=("SKU-A",), received=("SKU-A",))
+        self.sold(refund=-10900)
+        self.came_back(self.ORDER, "SKU-A", day="2026-12-04")
+        self.run_items(expect=1)
+        self.check_adds_up()
+        self.assertEqual((self.of("cost")["SKU-A"], self.of("cost", platform="Lazada")["SKU-A"]), (0, 3000))
+
+    def test_an_item_cancelled_inside_a_shopee_order_is_left_out(self):
+        """AutoCount invoiced and credited it, and SiteGiant's sale never had it. It is on no return list."""
+        self.shopee_row(self.ORDER, 10900, commission=1000)
+        self.invoice("Shopee", self.ORDER, "IV-0001", "2026-11-10", AB)
+        self.invoice("Shopee", self.ORDER, "CN-1", "2026-11-12", [("SKU-B", 1, 10900)], doc_type="CN")
+        self.run_items()
+        order = self.got()
+        self.assertEqual((list(order["items"]), order["split"], order["items"]["SKU-A"]["price"], order["items"]["SKU-A"]["cost"]), (["SKU-A"], "one", 10900, 3000))
+        self.assertIn("cancelled", order["note"])
+
+    def test_a_credited_item_of_a_shopee_order_is_only_left_out_when_the_sale_lacks_it(self):
+        """Shopee's rebate is as much as the item, so the sale fits the invoice with and without it. Then nothing was cancelled."""
+        self.sold(rebate=10900)
+        self.invoice("Shopee", self.ORDER, "CN-1", "2026-11-12", [("SKU-B", 1, 10900)], doc_type="CN")
+        self.run_items()
+        self.assertEqual(list(self.got()["items"]), ["SKU-A", "SKU-B"])
+
+    def test_a_returned_item_of_a_shopee_order_is_not_taken_for_a_cancelled_one(self):
+        self.part()
+        self.credit()
+        self.run_items()
+        self.assertEqual((list(self.got()["items"]), self.got()["note"]), (["SKU-A", "SKU-B"], ""))
+
     def test_a_refund_larger_than_the_item(self):
         """Shopee can take back more than the item's part of the sale. The rest falls on what stayed."""
         self.sold(off=2180, refund=-10900)
@@ -411,6 +509,41 @@ class ReturnTest(ItemsCase):
         self.assertEqual((self.of("commission"), self.of("programme"), self.of("affiliate")),
                          ({"SKU-A": 0, "SKU-B": 1000}, {"SKU-A": 0, "SKU-B": 500}, {"SKU-A": 0, "SKU-B": 300}))
         self.assertIn("SiteGiant's payout does not show this refund", order["note"])
+
+    def after_payout(self, adjustment, items=("SKU-A",), **amounts):
+        """Two items of 109.00 with 20.00 of commission. Those `items` came back after the payout, and SiteGiant has this adjustment."""
+        self.sold(commission=2000, adjustment=adjustment, **amounts)
+        for item in items:
+            self.came_back(self.ORDER, item, day="2026-12-01")
+
+    def test_a_part_refund_that_sitegiant_shows_as_an_adjustment_comes_off_once(self):
+        """Shopee takes back 109.00 less 10.00 of fees. The adjustment can have the handling fee too, and something for the parcel."""
+        for name, adjustment, other in (("with the handling fee", -10347, 447), ("without it", -9900, 0), ("with 2.85 for the parcel", -10185, 285)):
+            with self.subTest(name):
+                self.start_again()
+                self.after_payout(adjustment)
+                self.run_items(out=name)
+                order = self.got()
+                self.assertEqual((order["net_sale"], order["payout"], order["not_in_payout"], order["note"]), (10900, 19800 + adjustment, 0, ""))
+                self.assertEqual((self.of("commission"), self.of("other")), ({"SKU-A": 0, "SKU-B": 1000}, {"SKU-A": 0, "SKU-B": other}))
+
+    def test_a_whole_refund_that_sitegiant_shows_as_an_adjustment_comes_off_once(self):
+        self.after_payout(-20247, ("SKU-A", "SKU-B"))
+        self.run_items()
+        order = self.got()
+        self.assertEqual((order["net_sale"], order["payout"], order["not_in_payout"], order["note"]), (0, -447, 0, ""))
+        self.assertEqual((self.of("commission"), sum(self.of("other").values())), ({"SKU-A": 0, "SKU-B": 0}, 447))
+
+    def test_an_adjustment_that_is_not_the_refund_stays_a_charge(self):
+        """The handling fee alone, or an amount that is too small to be the refund: then the refund is still to come."""
+        for adjustment in (-447, -9899):
+            with self.subTest(adjustment):
+                self.start_again()
+                self.after_payout(adjustment)
+                self.run_items(out=str(adjustment))
+                order = self.got()
+                self.assertEqual((order["not_in_payout"], sum(self.of("other").values())), (-9900, -adjustment))
+                self.assertIn("SiteGiant's payout does not show this refund", order["note"])
 
     def test_an_item_cancelled_before_delivery_is_left_out(self):
         """Lazada's price never had it, AutoCount invoiced and credited it, and it is not on the return list."""
@@ -429,6 +562,47 @@ class ReturnTest(ItemsCase):
         self.run_items()
         self.assertEqual((self.of("units", platform="Lazada"), self.of("cost", platform="Lazada"), self.of("back", platform="Lazada")),
                          ({"SKU-A": 1, "SKU-B": 1}, {"SKU-A": 3000, "SKU-B": 3000}, {"SKU-A": 0, "SKU-B": 0}))
+
+
+class OldListTest(ItemsCase):
+    """A list of goods received back that is too old says so, in the file and on the screen. AutoCount was read on 31 January."""
+
+    def warning(self, list_day, returned="2026-12-01", **options):
+        self.start_again()
+        self.receives_name = f"stock-receives-FAKE-{list_day}.csv"
+        self.sold(refund=-10900)
+        self.came_back(self.ORDER, "SKU-A", day=returned)
+        self.run_items(list_day + returned, **options)
+        said = self.block()["stock_receives_warning"]
+        self.assertEqual(f"CHECK: {said}\n" in self.stdout, bool(said))
+        return said
+
+    def test_a_list_of_more_than_a_week_before(self):
+        self.assertEqual(self.warning("20270124"), "")
+        self.assertEqual(self.warning("20270123"), "The list of goods received back is of 2027-01-23, more than 7 days before AutoCount's files. "
+                                                   "Read a new one from AutoCount")
+
+    def test_goods_that_came_back_after_the_list(self):
+        self.assertEqual(self.warning("20270130", returned="2027-01-30"), "")
+        self.assertEqual(self.warning("20270129", returned="2027-01-30"), "The list of goods received back is of 2027-01-29. 1 returned "
+                                                                          "piece came back after that day, so its cost still counts. Read a new one from AutoCount")
+
+    def test_both(self):
+        said = self.warning("20270101", returned="2027-01-02")
+        self.assertIn("more than 7 days", said)
+        self.assertIn("1 returned piece", said)
+
+    def test_goods_with_a_credit_note_wait_for_no_list(self):
+        self.start_again()
+        self.receives_name = "stock-receives-FAKE-20270129.csv"
+        self.sold(refund=-10900)
+        self.came_back(self.ORDER, "SKU-A", day="2027-01-30")
+        self.invoice("Shopee", self.ORDER, "CN-1", "2027-01-30", [("SKU-A", 1, 10900)], doc_type="CN")
+        self.run_items()
+        self.assertEqual(self.block()["stock_receives_warning"], "")
+
+    def test_no_list_is_no_old_list(self):
+        self.assertEqual(self.warning("20261201", receives=False), "")
 
 
 class OddOrderTest(ItemsCase):
@@ -504,6 +678,28 @@ class OwnFilesTest(ItemsMixin, own_tests.OwnFilesCase):
         order = self.got()
         self.assertEqual((order["net_sale"], order["payout"], order["not_in_payout"], order["split"]), (21800, 27000, -9000, "item unknown"))
         self.assertIn("taken back by Shopee", order["note"])
+
+    def test_a_deduction_that_sitegiant_shows_as_an_adjustment_comes_off_once(self):
+        """The same 90.00, now in SiteGiant too, with the handling fee. Shopee's own files say what the adjustment is."""
+        self.shopee_sold(self.ORDER, 32700, items=self.THREE, commission=5700, adjustment=-9447)
+        self.released(self.ORDER, 27000, paid=32700, price=32700, commission=-5700)
+        self.adjusted(self.ORDER, -9000, own_tests.PART)
+        self.adjusted(self.ORDER, -447, own_tests.HANDLING)
+        self.run_items(more=("--shopee-files", str(self.income_file()), str(self.balance_file())))
+        order = self.got()
+        self.assertEqual((order["net_sale"], order["payout"], order["not_in_payout"]), (21800, 17553, 0))
+        self.assertEqual(sum(self.of("other").values()), 447)
+        self.assertNotIn("does not show", order["note"])
+
+    def test_a_handling_fee_beside_a_deduction_is_no_refund(self):
+        """SiteGiant has the fee only. The 90.00 is still to come, so it is a difference."""
+        self.shopee_sold(self.ORDER, 32700, items=self.THREE, commission=5700, adjustment=-447)
+        self.released(self.ORDER, 27000, paid=32700, price=32700, commission=-5700)
+        self.adjusted(self.ORDER, -9000, own_tests.PART)
+        self.adjusted(self.ORDER, -447, own_tests.HANDLING)
+        self.run_items(more=("--shopee-files", str(self.income_file()), str(self.balance_file())))
+        self.assertEqual((self.got()["not_in_payout"], sum(self.of("other").values())), (-9000, 447))
+        self.assertIn("does not show", self.got()["note"])
 
 
 class InputTest(ItemsCase):
@@ -689,14 +885,14 @@ class RuleTest(unittest.TestCase):
             net = luck.choice((0, 2, 5000, 19999))
             fees = [luck.choice((0, 0, 1, 777, 1499)) for _ in range(7)]
             money = items.OrderMoney(
-                platform, "2611FAKE000001", "2026-11-10", True, net + luck.choice((0, 0, 3000)), luck.choice((0, 0, 1, 4500)), net, *fees, luck.choice((0, 21800)),
-                tuple((f"SKU-{luck.randint(0, 5)}", 1, "2026-12-01") for _ in range(luck.randint(0, 2))), "2026-12-01", "")
+                platform, "2611FAKE000001", "2026-11-10", True, net + luck.choice((0, 0, 3000)), luck.choice((0, 0, 1, 4500)), net, *fees, luck.random() < 0.3, luck.choice((0, 21800)),
+                *(tuple((f"SKU-{luck.randint(0, 5)}", 1, "2026-12-01") for _ in range(luck.randint(0, 2))) for _ in range(2)), "2026-12-01", "")
             split = rule.split(money, goods)
             with self.subTest(money=money, goods=goods.sold):
                 self.assertEqual(sum(line.net for line in split.lines), money.net)
                 self.assertEqual(money.net - sum(line.fee(name) for line in split.lines for name in FEES), money.payout + split.not_in_payout)
-                self.assertTrue(all(line.discounts <= 0 and line.returns <= 0 and line.net >= 0 for line in split.lines) or money.sale > goods.price(9))
-                self.assertTrue(all(0 <= line.back <= line.units for line in split.lines))
+                self.assertTrue(all(line.discounts <= 0 and line.returns <= 0 and line.net >= 0 for line in split.lines) or money.sale > sum(line.price for line in split.lines) - goods.bundle * 1.09)  # else no price explains the sale
+                self.assertTrue(all(0 <= line.in_stock <= line.back <= line.back + line.still_sold <= line.units for line in split.lines))
                 self.assertTrue(split.notes or not split.not_in_payout)
 
     def test_one_line_without_a_cost_leaves_the_item_without_one(self):
@@ -707,7 +903,7 @@ class RuleTest(unittest.TestCase):
             self.assertIsNone(goods.sold["SKU-A"].cost)
 
     @staticmethod
-    def split(platform="Lazada", refund=0, net=21800, other=0, list_price=21800, returned=(), credited=()):
+    def split(platform="Lazada", refund=0, net=21800, other=0, list_price=21800, returned=(), credited=(), still_sold=()):
         """Two items of 109.00 each, by the rule alone."""
         goods = items.Goods()
         for code in ("SKU-A", "SKU-B"):
@@ -716,7 +912,7 @@ class RuleTest(unittest.TestCase):
             goods.credit(code, 1)
         fees = (1000, 0, 0, 0, 0, 0, other)
         return items.ItemRule(9).split(items.OrderMoney(
-            platform, "2611FAKE000001", "2026-11-10", True, 21800 - refund, refund, net, *fees, list_price, returned, "2026-12-01", "said"), goods)
+            platform, "2611FAKE000001", "2026-11-10", True, 21800 - refund, refund, net, *fees, False, list_price, returned, still_sold, "2026-12-01", "said"), goods)
 
     def test_a_refund_not_shown_takes_the_other_charges_along_on_lazada_only(self):
         """There they are corrections of the fees. Shopee's are for one parcel, such as the fee for checking it."""
@@ -726,9 +922,20 @@ class RuleTest(unittest.TestCase):
 
     def test_a_returned_item_is_never_taken_for_a_cancelled_one(self):
         """AutoCount's price is higher by just that item. It is on the return list, so it was delivered."""
-        split = self.split(refund=10900, net=10900, list_price=10900, returned=(("SKU-A", 1, "2026-12-01"),), credited=("SKU-A",))
-        self.assertEqual([(line.code, line.back) for line in split.lines], [("SKU-A", 1), ("SKU-B", 0)])
-        self.assertEqual(split.notes, [items.SAID_OTHER_PRICE])
+        listed = (("SKU-A", 1, "2026-12-01"),)
+        for name, refund, back, more in (("returned", 10900, 1, []), ("still_sold", 0, 0, [items.SAID_STILL_SOLD])):
+            split = self.split(refund=refund, net=21800 - refund, list_price=10900, credited=("SKU-A",), **{name: listed})
+            self.assertEqual([(line.code, line.back) for line in split.lines], [("SKU-A", back), ("SKU-B", 0)], name)
+            self.assertEqual(split.notes, [items.SAID_OTHER_PRICE, *more], name)
+
+    def test_a_difference_from_the_payout_without_a_note_is_never_written(self):
+        split = self.split(net=10900, returned=(("SKU-A", 1, "2026-12-01"),))
+        self.assertTrue(split.not_in_payout and split.notes)
+        months, figures = {("2026-11", "Lazada"): [split]}, {("2026-11", "Lazada"): 10000}
+        items.block(months, figures, 9, date(2027, 1, 31), date(2027, 1, 31), None)
+        split.notes.clear()
+        with self.assertRaisesRegex(items.ItemsError, "Lazada order ..0001 do not add up"):
+            items.block(months, figures, 9, date(2027, 1, 31), date(2027, 1, 31), None)
 
     def test_received_goods_are_never_used_twice(self):
         received = items.ReceivedGoods(date(2027, 1, 31), [("SKU-A", date(2026, 12, 10), 1), ("sku-a", date(2026, 12, 30), 1)])

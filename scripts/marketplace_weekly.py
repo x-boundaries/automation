@@ -21,7 +21,7 @@ What always holds:
   run, or of the Hub's file, is refused.
 - The Hub's file changes only after that. It is written over in place and read back, and the file before it is kept.
   A copy that was cut short is put right by the next command.
-- The screen and the status file have codes, months and counts only. What the match said, which can hold the end of an
+- The screen and the status file have codes, days, counts and names of files only. What the match said, which can hold the end of an
   order number, stays in the private work folder.
 
 Exit codes: 0 done; 1 not done, the reason is on the screen; 2 the settings are not right; 3 a fault in this program.
@@ -44,6 +44,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
+import marketplace_items
 import marketplace_match
 import marketplace_sales
 import marketplace_statements as ms
@@ -105,6 +106,7 @@ CODES = {
     "autocount_old": (1, "AutoCount's files are too old, or older than those of the last run."),
     "autocount_incomplete": (1, "A nightly file of AutoCount is not the one in its manifest. It may still be synchronising."),
     "receives_missing": (1, "There is no list of goods received back in its folder. Without it returned goods would count as lost."),
+    "receives_wrong_day": (1, "The newest list of goods received back has a day in its name that is no day, or still to come. Give it the day it was made."),
     "match_stopped": (1, "The match stopped. Its own words are in last_stop.txt in the work folder."),
     "hub_missing": (1, "The Hub's file is not there, so the drive or the path is not right."),
     "hub_unreadable": (1, "The file at the Hub's place cannot be read as marketplace net sales."),
@@ -117,7 +119,7 @@ CODES = {
 
 
 class JobError(Exception):
-    """The run ends here. `where` is safe to show: a report, a month or a settings key. `detail` is private."""
+    """The run ends here. `where` is safe to show: a report, a month, a settings key or the name of a list. `detail` is private."""
 
     def __init__(self, code, where="", detail=""):
         super().__init__(code)
@@ -345,12 +347,15 @@ class AutoCountFiles:
 
 
 class StockReceives:
-    """The list of goods received back at the shop, always the whole one from 1 August 2026. The newest day in a name counts."""
+    """The list of goods received back at the shop, always the whole one from 1 August 2026. The newest day in a name counts.
+
+    A day after `today` is a typing mistake. That list would stay the newest until then, and hide every right one.
+    """
 
     NAMES = re.compile(r"stock-receives-(?:.*-)?(\d{8})\.csv")
 
-    def __init__(self, folder):
-        self._folder = folder
+    def __init__(self, folder, today):
+        self._folder, self._today = folder, today
 
     def copy_newest_to(self, folder, last_rows, fewer_ok):
         """(a copy of the newest list, {label: rows}), or (None, {}) when the settings want none. The folder itself is only read."""
@@ -361,6 +366,12 @@ class StockReceives:
             data = newest.read_bytes()
         except (OSError, ValueError):
             raise JobError("receives_missing") from None
+        try:
+            made = datetime.strptime(self.NAMES.fullmatch(newest.name)[1], "%Y%m%d").date()
+        except ValueError:
+            made = date.max
+        if made > self._today:
+            raise JobError("receives_wrong_day", newest.name)
         folder.mkdir()
         (folder / newest.name).write_bytes(data)
         rows = sum(1 for row in csv.reader(io.StringIO(data.decode("utf-8-sig", "replace"))) if row)
@@ -798,7 +809,7 @@ class HubCopy:
 
 
 class RunStatus:
-    """The one small file that says how the last run ended: codes, months and counts, for the daily health check."""
+    """The one small file that says how the last run ended: codes, days and counts, for the daily health check."""
 
     def __init__(self, work_folder):
         self._path, self._stop = work_folder / STATUS_FILE, work_folder / STOP_FILE
@@ -812,7 +823,8 @@ class RunStatus:
             "good_run": last.id if last else None, "good_run_files_of": record.get("pulled_on"), "month": record.get("month"),
             "orders_without_reason": record.get("orders_without_reason"), "run_again": record.get("run_again", []),
             "confirmed_changed": sum(change["new"] for change in record.get("changed_after_confirmed", [])),
-            "shopee_checked_to": record.get("shopee_checked_to"), "shopee_note": record.get("shopee_note")})
+            "shopee_checked_to": record.get("shopee_checked_to"), "shopee_note": record.get("shopee_note"),
+            **{name: record.get(name) for name in marketplace_items.LIST_FACTS}})
 
     def keep_words(self, text):
         """The private words of a stop. A run that ends well takes the old ones away."""
@@ -928,7 +940,8 @@ class WeeklyJob:
             rows, returns, exported = self._check(pulled, last, month, fewer_ok)
             sales_files = autocount.copy_to(raw / "autocount", self._settings.first_day, NetSales(last.net_sales).read_on)
             feed = autocount.copy_margin_feed_to(raw / "autocount")
-            receives, receive_rows = StockReceives(self._settings.stock_receives_folder).copy_newest_to(raw / "receives", last.record["rows"], fewer_ok)
+            receives, receive_rows = StockReceives(self._settings.stock_receives_folder, self._now.date()).copy_newest_to(
+                raw / "receives", last.record["rows"], fewer_ok)
             shopee = ShopeeOwnFiles(self._settings.shopee_folder)
             shopee_files = shopee.copy_new_to(raw / "shopee", last.record["shopee_used"])
             facts = self._match(result, last, month, autocount.read_on, pulled, sales_files, feed, receives, shopee_files)
@@ -939,14 +952,14 @@ class WeeklyJob:
                 trials.mkdir(exist_ok=True)
                 name = f"{self._now:%Y%m%d-%H%M%S}"
                 _patiently(lambda: os.rename(result, trials / name))
-                return None, {"month": str(month), "orders_without_reason": facts.without_reason, "shopee_note": shopee.note}
+                return None, {"month": str(month), "orders_without_reason": facts.without_reason, "shopee_note": shopee.note, **facts.stock_receives}
             good = self._history.commit(run, result, raw, {
                 "previous": last.id, "made_at": self._now.isoformat(timespec="seconds"), "started_from_hand": False, "month": str(month),
                 "autocount_read_on": str(autocount.read_on), "pulled_on": str(pulled.pulled_on), "rows": {**last.record["rows"], **rows, **receive_rows},
                 "returns": sorted(returns), "exported": exported.isoformat(),
                 "orders_without_reason": facts.without_reason, "changed_after_confirmed": facts.changed_after_confirmed,
                 "run_again": facts.run_again, "shopee_used": sorted({*last.record["shopee_used"], *used}),
-                "shopee_checked_to": facts.shopee_checked[1] and str(facts.shopee_checked[1]), "shopee_note": shopee.note})
+                "shopee_checked_to": facts.shopee_checked[1] and str(facts.shopee_checked[1]), "shopee_note": shopee.note, **facts.stock_receives})
             return good, None
         except (marketplace_match.MatchError, ms.StatementError) as error:
             raise JobError("match_stopped", detail=str(error)) from None
@@ -1031,6 +1044,9 @@ def _run_said(outcome):
     more = []
     if facts:
         more.append(f"Newest month: {facts['month']}. Orders without a reason: {facts['orders_without_reason']}. Shopee's own files: {facts['shopee_note']}.")
+        day, warning = (facts.get(name) for name in marketplace_items.LIST_FACTS)
+        more.append(f"Goods received back: {f'list of {day}' if day else 'no list, only goods with a credit note count'}.")
+        more += [f"CHECK: {warning}."] if warning else []
         changed = [c for c in facts.get("changed_after_confirmed", []) if c["new"]]
         more += [f"CHECK: {c['channel']} {c['month']} changed after it was Confirmed." for c in changed]
         more += [f"CHECK: {month} can settle now. Export its reports and run it again." for month in facts.get("run_again", [])]

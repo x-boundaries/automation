@@ -1366,6 +1366,44 @@ class MarginTest(WeeklyCase):
         self.command("run")
         self.assertEqual((self.margins()["stock_receives_read_on"], self.margins()["cost_read_on"]), ("2026-12-01", "2026-12-28"))
 
+    def test_the_day_of_the_list_is_said_and_kept(self):
+        self.receives("20261221", self.ROW)
+        self.command("run")
+        self.assertIn("Goods received back: list of 2026-12-21.", self.said)
+        self.assertNotIn("CHECK", self.said)
+        for kept in (self.status(), self.record(), self.margins()):
+            self.assertEqual((kept["stock_receives_read_on"], kept["stock_receives_warning"]), ("2026-12-21", ""))
+
+    def test_an_old_list_is_used_and_told(self):
+        """The list of setUp is of 1 December, and the goods came back on the 19th."""
+        self.command("run")
+        said = self.margins()["stock_receives_warning"]
+        self.assertIn("is of 2026-12-01, more than 7 days before", said)
+        self.assertIn("1 returned piece came back after that day", said)
+        self.assertIn(f"CHECK: {said}.", self.said)
+        for kept in (self.status(), self.record()):
+            self.assertEqual((kept["stock_receives_read_on"], kept["stock_receives_warning"]), ("2026-12-01", said))
+        self.pull("2026-12-28")
+        self.command("run", "--no-hub")
+        self.assertIn("CHECK: The list of goods received back is of 2026-12-01", self.said)
+
+    def test_without_a_list_the_run_says_so(self):
+        self.raw_settings["stock_receives_folder"] = None
+        self.command("run")
+        self.assertIn("Goods received back: no list, only goods with a credit note count.", self.said)
+        self.assertEqual((self.status()["stock_receives_read_on"], self.status()["stock_receives_warning"]), (None, ""))
+
+    def test_a_list_of_a_day_that_is_still_to_come(self):
+        """2029 typed for 2026 would stay the newest for three years, and every right list after it would not be read."""
+        self.receives("20261221", self.ROW)
+        for day in ("20291220", "20261222", "20261320"):
+            wrong = self.receives(day, self.ROW)
+            self.stops("receives_wrong_day", where=wrong.name)
+            self.assertEqual(self.status()["where"], wrong.name)
+            wrong.unlink()
+        self.command("run")
+        self.assertEqual(self.margins()["stock_receives_read_on"], "2026-12-21")
+
     def test_a_list_that_cannot_be_read_stops_the_run(self):
         self.receives("20261220", ["SR-1", "yesterday", "SKU-A", "1", "yes"])
         self.stops("match_stopped")

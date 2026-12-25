@@ -162,6 +162,7 @@ class Compared:
     refund_not_listed: bool = False  # the report has a refund that no return on the list explains
     own_files: str = ""  # what Shopee's own files showed after the payout: one of SAME_RETURN to NOT_TAKEN
     where: str = ""  # where a return was found that the report does not show
+    still_sold: Counter = field(default_factory=Counter)  # units that came back while the report still has their sale
     from_own_files: Fraction = Fraction(0)  # what the return they show took off, in cents without GST
     confirmed: int = None  # cents this order was Confirmed at, in this run or an earlier one; None while it is Provisional
     still_open: str = ""  # what can still change it, also after it was Confirmed; never empty while it is Provisional
@@ -196,6 +197,7 @@ class Returns:
     own_files: str = ""  # see Compared
     closed_settled: bool = False  # Shopee took money back for the closed ones too
     where: str = ON_LIST  # where `later` was found
+    not_refunded: tuple = None  # (given back, not decided): the units that the refund in the report is not for. None: all on the list
 
 
 @dataclass(frozen=True)
@@ -269,10 +271,20 @@ class Comparer:
             result = Compared(order.platform, order.number, Month.of(order.day), order, booked, net, refund, reason, note, not_final, _join(returns.lacks, lacks))
         result.refund_not_listed, result.own_files = returns.refund_not_listed, returns.own_files
         result.where = HALF_SHOWN if LEFT_OUT in result.not_final else returns.where
+        result.still_sold = self._still_sold(order, booked, returns, result.not_final)
         if returns.own_files:
             result.from_own_files = self._ex(returns.later)
         result.note = _join(result.note, fitted, "this refund has no return on the return list" if result.refund_not_listed else "")
         return result
+
+    @staticmethod
+    def _still_sold(order, booked, returns, not_final):
+        """The units that came back while their sale is still in the report. Of a return that is not decided, only what AutoCount credited."""
+        credited = booked.units("CN")
+        if STARTED in not_final:
+            return order.returned | credited
+        returned, undecided = returns.not_refunded or (order.returned, order.undecided)
+        return (returned if MORE_ON_LIST in not_final else Counter()) + (undecided & credited if UNDECIDED in not_final else Counter())
 
     def _never_loaded(self, order, booked):
         """A finished Shopee order whose amounts are all missing in the report, while nothing on either side hints at a return."""
@@ -292,7 +304,8 @@ class Comparer:
             return order, ""
         commission = -sum(cents for what, cents in lines if what == sf.COMMISSION)
         note = f"Shopee's own files name the adjustment of {cash(-order.unknown_charge)} with GST: {', '.join(sorted({what for what, _ in lines}))}"
-        return replace(order, affiliate=order.affiliate + commission, other=order.other - commission, unknown_charge=0), note
+        return replace(order, affiliate=order.affiliate + commission, other=order.other - commission, unknown_charge=0,
+                       refund_in_other=_taken_back(order) > 0), note
 
     def _late_commission(self, order, rule):
         """(the order, its note, what is missing) with an adjustment that is a late affiliate commission counted as one.
@@ -339,8 +352,7 @@ class Comparer:
         """
         if later <= 0:
             return False
-        least = (order.net_sale - order.fees - order.affiliate) * Fraction(later) / order.net_sale
-        return order.unknown_charge + HANDLING_FEE >= int(least)
+        return order.unknown_charge + HANDLING_FEE >= _least_refund(order, later)
 
     def _fit_refund(self, order, booked):
         """Take off Shopee's refund what never was a part of the sale, so that refund and net sale make up the sale again.
@@ -387,11 +399,20 @@ class Comparer:
         if order is None or loaded and not _has_amounts(order) and order.status.casefold() not in ENDED:
             return None
         day = min((day for *_, day in order.back_lines), default=order.return_day or order.last_entry or order.day)
+        net = whole(c.net * (100 + self._gst_percent) / 100)
+        later = order.net_sale - net
+        # Not every refund has the handling fee with it, so here it does not have to be there.
+        in_other = later > 0 and (order.refund_in_other or 0 < order.unknown_charge >= _least_refund(order, later))
+        returned, still_sold = _split_returned(order, c.still_sold, day)
         return OrderMoney(
-            order.platform, order.number, str(order.day), loaded, order.net_sale, order.refund, whole(c.net * (100 + self._gst_percent) / 100),
+            order.platform, order.number, str(order.day), loaded, order.net_sale, order.refund, net,
             order.commission, order.payment, order.programme, order.affiliate, order.shipping - order.return_shipping, order.return_shipping,
-            order.other + order.fees - order.commission - order.payment - order.programme, order.list_price,
-            tuple((item, units, str(back)) for item, units, back in order.back_lines), str(day), c.where)
+            order.other + order.fees - order.commission - order.payment - order.programme, in_other,
+            self._price_sold(order, c.booked) if order.platform == SHOPEE else order.list_price, returned, still_sold, str(day), c.where)
+
+    def _price_sold(self, order, booked):
+        """The price of what Shopee's report counts as sold, cents with GST. An item cancelled before delivery is not in it. 0 when nobody can tell."""
+        return whole(max(map(_total, self._sold_lines(order, booked)), default=0) * (100 + self._gst_percent) / 100)
 
     @staticmethod
     def only_in_autocount(key, booked):
@@ -457,6 +478,7 @@ class Comparer:
                     found.problem = why
             return found
         found.refund_not_listed = bool(known) and refund.more
+        found.not_refunded = refund.returned, refund.undecided
         returned = worth(refund.returned)
         undecided = worth(refund.undecided) if known else left - returned
         found.not_final.update({what: cents for what, cents in ((MORE_ON_LIST, returned), (UNDECIDED, undecided)) if cents > ROUNDING})
@@ -722,6 +744,24 @@ def _has_amounts(order):
 def _taken_back(order):
     """What Shopee's own files show that it took back of the sale after the payout, less what it gave back. Cents with GST."""
     return -sum(cents for what, cents in order.after_payout if what in sf.OF_THE_SALE)
+
+
+def _least_refund(order, later):
+    """The least that Shopee takes back for a return of `later`, in cents with GST: it keeps no more than the fees on that part of the sale."""
+    return int((order.net_sale - order.fees - order.affiliate) * Fraction(later) / order.net_sale)
+
+
+def _split_returned(order, still_sold, day):
+    """The returns that were given back as (item, units, day), first the ones whose sale is out, then the ones in `still_sold`, newest first."""
+    left, out, still = Counter(still_sold), [], []
+    for item, units, back in reversed(order.back_lines):
+        kept = min(units, left[item])
+        left[item] -= kept
+        if kept:
+            still.append((item, kept, str(back)))
+        if units > kept:
+            out.insert(0, (item, units - kept, str(back)))
+    return tuple(out), (*still, *((item, units, str(day)) for item, units in left.items() if units))
 
 
 def _only_share_left(order):
