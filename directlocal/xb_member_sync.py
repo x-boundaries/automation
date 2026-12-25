@@ -1391,7 +1391,7 @@ CHANGELOG_UNPARSED_SKIPS = "changelog_unparsed_skipped_at"
 # only). Fixed lists, compared after casefold (names: spaces collapsed too).
 # H5: an email whose local part is one of these, or whose domain is in the
 # config's ``import_refused_email_domains``, is a staff or shop placeholder:
-# the member is held (never linked or created on it).
+# the member is held (no account on it).
 IMPORT_PLACEHOLDER_EMAIL_LOCAL_PARTS = frozenset({"na", "nil", "none", "no", "noemail", "nomail", "null", "test", "xxx", "abc", "-", "."})
 # H6: a whole name that is one of these is a till placeholder: held.
 IMPORT_PLACEHOLDER_NAMES = frozenset({"cash", "cash sales", "walk in", "walkin", "customer", "guest", "member", "test", "staff", "na", "nil"})
@@ -3889,10 +3889,10 @@ class SyncEngine:
 
     # -- #155 slice BF2a: AutoCount members -> Shopify (one-off) ------------------
     def backfill_members(self, *, apply: bool, max_creates: int, claims: "ClaimLinks | None" = None) -> dict[str, Any]:
-        """Every AutoCount member (``sync-member-scan``) with no link: linked
-        to its Shopify customer (phone, then email, the name rule), created
-        in Shopify (only with a usable email, no customer holding the phone
-        or email, no decline marker), or held for a person (design 2.3). A
+        """Every AutoCount member (``sync-member-scan``) with no link: created
+        in Shopify when nobody online may be that person (the matching rule on
+        both whole lists) and it has a usable email and no decline marker, else
+        left for the morning's look or held for a person (design 2.3). A
         dry run (the default) writes nothing but its own cursor. ``apply``
         needs ``backfill_members_enabled`` AND ``shopify_create_enabled``;
         it settles earlier uncertain creates first, creates at most
@@ -3903,8 +3903,8 @@ class SyncEngine:
         refused for the same details, stops before the next member when a stop
         file exists, and stops for an operator after a create that is
         rejected or uncertain, or a read that fails. At most
-        ``backfill_members_lookups_per_call`` members are read in Shopify a
-        call. Resumable by a MemberNo cursor per mode. No alert (counts
+        ``backfill_members_lookups_per_call`` members are searched in
+        Shopify a call. Resumable by a MemberNo cursor per mode. No alert (counts
         only); an applied call is stored as run kind ``backfill_members``.
         BF2c (F2): an applied call that an uncaught error or an interrupt
         (Ctrl+C) ends still stores its end and its counts so far, with
@@ -4117,7 +4117,7 @@ class SyncEngine:
         if shopify_name_issue(member.name):
             return "bf2_no_name"  # A9
         if email_placeholder(member.email_address, self.config.import_refused_email_domains):
-            return "bf2_email_placeholder"  # #268 PR-A H5: never linked or created on it
+            return "bf2_email_placeholder"  # #268 PR-A H5: no account on it
         if name_placeholder(member.name):
             return "bf2_name_placeholder"  # #268 PR-A H6
         if self._rejected_create_class(member) is not None:
