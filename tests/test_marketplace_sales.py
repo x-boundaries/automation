@@ -161,7 +161,7 @@ class SalesCase(base.Case):
                 *(["--previous", str(self.dir / previous)] if previous else ["--first-run"]), *more]
         stdout, stderr = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
-            code = mm.main(argv)
+            code = mm.main(argv, date.fromisoformat(self.read_on))
         self.stdout, self.stderr = stdout.getvalue(), stderr.getvalue()
         self.assertEqual(code, expect, self.stdout + self.stderr)
         self.out = self.dir / out
@@ -2377,10 +2377,15 @@ class PartReturnTest(CoinsCase):
         self.run_sales(more=self.coins(f"{self.ORDER},28.00"))
         self.assertEqual((self.result(self.ORDER)[1], self.mark()), ("100.00", ("Confirmed", "")))
 
+    def test_a_refund_without_the_handling_fee_does_not_hold_it_either(self):
+        self.sold(adjustment=-8400, commission=5000)  # 109.00 less the fees of that half
+        self.run_sales(more=self.coins(f"{self.ORDER},28.00"))
+        self.assertEqual((self.result(self.ORDER)[1], self.mark(), self.not_final("Shopee")), ("100.00", ("Confirmed", ""), {}))
+
     def test_an_adjustment_that_is_not_this_refund_stays_unknown(self):
-        """Our refund is 109.00, and half of the fees are 5.00. Shopee takes back 104.00 or more for it, and 4.47 on top."""
+        """Our refund is 109.00, and half of the fees are 5.00. Shopee takes back 104.00 or more for it, and mostly 4.47 on top."""
         unknown = LateCommissionTest.ADJUSTED
-        for adjustment, amount in ((-500, "4.59"), (-6000, "55.05"), (-10846, "99.50"), (-10847, None), (-11347, None), (-11456, "1.00"), (-30000, "100.00")):
+        for adjustment, amount in ((-500, "4.59"), (-6000, "55.05"), (-10399, "95.40"), (-10400, None), (-10847, None), (-11347, None), (-11456, "1.00"), (-30000, "100.00")):
             with self.subTest(adjustment=adjustment):
                 self.again()
                 self.sold(adjustment=adjustment, commission=600, ams=400)
@@ -2388,7 +2393,7 @@ class PartReturnTest(CoinsCase):
                 self.assertEqual(self.result(self.ORDER)[1], "100.00")
                 self.assertEqual(self.not_final("Shopee"), {unknown: ("still in", 1, amount)} if amount else {})
                 self.assertEqual(self.mark(), ("Provisional", unknown) if amount else ("Confirmed", ""))
-                may_be = "it may be the refund of this return" if adjustment <= -10847 else "find out if it is a refund"
+                may_be = "it may be the refund of this return" if adjustment <= -10400 else "find out if it is a refund"
                 self.assertIn(f"is not the return handling fee; {may_be}", self.sale(self.ORDER)["Note"])
 
     def test_what_the_rule_was_not_proven_for_stays_provisional(self):

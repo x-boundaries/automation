@@ -1,4 +1,5 @@
-"""Offline tests for the per-item, per-day finance file `finance/sales_item_days.json.gz` (#246 S3b-1).
+"""Offline tests for the per-item, per-day finance file `finance/sales_item_days.json.gz` (#246 S3b-1) and
+for the documents behind it, `finance/sales_order_lines.json.gz` (#520).
 
 Fake data only: tests/fixtures/sales_margin_lines.fake.fixture and config/sales_margin.example.json.
 Expected figures were worked out by hand from the fixture (money in integer cents). The tie-out
@@ -423,6 +424,296 @@ class OtherChargesTest(TempDirCase):
             code, result = self.run_tampered(tamper)
             self.assertEqual((code, result["failure_class"]), (2, "item_days_mismatch"), tamper.__name__)
             self.assertIn("2026-11 shopify", result["message"])
+
+
+ORDERS = "sales_order_lines.json.gz"
+TYPED = "Zzcustomer Typed Name"  # what somebody could type into a free field of a document
+
+
+def order_file(run):
+    raw = (run.out / "finance" / ORDERS).read_bytes()
+    return raw, json.loads(gzip.decompress(raw).decode("utf-8"))
+
+
+def documents_by_number(data):
+    """{document number: its fields by name, `lines` as {item code: fields by name}}."""
+    start, out = date.fromisoformat(data["data_from"]), {}
+    for raw in data["documents"]:
+        doc = dict(zip(data["document_fields"], raw))
+        doc["date"] = (start + timedelta(days=doc["day"])).isoformat()
+        doc["channel_name"] = data["channels"][doc["channel"]]["name"]
+        lines = [dict(zip(data["line_fields"], line)) for line in doc["lines"]]
+        doc["lines"] = {data["items"][line["item"]]: line for line in lines}
+        if len(doc["lines"]) != len(lines) or doc["doc_no"] in out:
+            raise AssertionError(f"{doc['doc_no']}: an item or a document is there twice")
+        out[doc["doc_no"]] = doc
+    return out
+
+
+class OrderLinesTest(TempDirCase):
+    """#520 slice 2: finance/sales_order_lines.json.gz, the documents behind the per-item file for every channel
+    but the marketplace (its orders are in the feed and in SiteGiant's files)."""
+
+    MONEY = ("units", "gross", "discount", "net_sale", "cost")
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.mkdtemp(prefix="sales_order_lines_")
+        with open(LINES, newline="", encoding="utf-8") as fh:
+            reader = csv.DictReader(fh)
+            cls.header, cls.base = reader.fieldnames, list(reader)
+        cls.lines = cls.write_rows(Path(cls._tmp) / "lines.csv", cls.extended(cls.base))
+        cls.run_ = BuildRun(cls._tmp, lines=(cls.lines,))
+        cls.raw, cls.data = order_file(cls.run_)
+        cls.docs = documents_by_number(cls.data)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls._tmp, ignore_errors=True)
+
+    @classmethod
+    def write_rows(cls, path, rows):
+        with path.open("w", newline="", encoding="utf-8") as fh:
+            writer = csv.DictWriter(fh, fieldnames=cls.header)
+            writer.writeheader()
+            writer.writerows(rows)
+        return path
+
+    @staticmethod
+    def extended(base):
+        rows = [dict(r) for r in base]
+        by_no = {r["doc_no"]: r for r in rows}
+        shop, whole, till = by_no["IV-2611-0301"], by_no["IV-2611-0401"], by_no["POS-0004"]
+        no_item = dict(item_code="NO-ITEM-CODE", item_description=TYPED, item_group="", qty="0", cost="0",
+                       item_category="", item_brand="")
+        shop.update(order_id="7001", mp_order_id="#1001")
+        # Words typed into the order fields of a wholesale invoice, and over an item's own description.
+        whole.update(order_id=TYPED, mp_order_id=TYPED, item_description=TYPED)
+        socks = dict(item_code="ZP002", item_description="ZZ_000002_Test Socks", item_category="SOCKS")
+        rows += [
+            dict(shop, qty="2", subtotal="25.00", cost="5.00", **socks),
+            dict(shop, item_code="ZV001", item_description="Voucher", item_group="FAKE-VOUCHER-GROUP", qty="1",
+                 subtotal="-12.00", cost="0", item_category="", item_brand=""),
+            dict(shop, item_code="ZF004", item_description="Shipping", item_group="FAKE-FEE-GROUP", qty="1",
+                 subtotal="9.17", cost="0", item_category="", item_brand=""),
+            # One of the two pairs of socks comes back, two days later.
+            dict(shop, doc_type="CN", doc_no="CN-2611-0301", doc_date="2026-11-28", qty="-1", subtotal="-11.20",
+                 cost="-2.50", **socks),
+            # Words where the Shopify order number belongs.
+            dict(shop, doc_no="IV-2611-0302", doc_date="2026-11-27", order_id="7002", mp_order_id=TYPED),
+            # The same item on another invoice of the same day, from two stock places.
+            dict(shop, doc_no="IV-2611-0303", order_id="7003", mp_order_id="#1003", subtotal="90.00", cost="41.00"),
+            dict(shop, doc_no="IV-2611-0303", order_id="7003", mp_order_id="#1003", subtotal="85.00", cost="42.00",
+                 location="FAKE-LOC-HQ"),
+            dict(whole, **dict(no_item, subtotal="-24.00")),
+            dict(whole, **dict(no_item, doc_no="IV-2611-0402", subtotal="-5.00")),
+            dict(whole, doc_no="IV-2611-0403", debtor_code="FAKE-DEBTOR-KEY", company_name="Example Key Customer",
+                 subtotal="55.00"),
+            dict(till, doc_no="POS-0006", subtotal="80.00"),
+        ]
+        return rows
+
+    def build_with(self, change):
+        rows = self.extended(self.base)
+        change(rows)
+        run = BuildRun(self.tmp, lines=(self.write_rows(Path(self.tmp) / "changed.csv", rows),))
+        self.assertEqual(run.proc.returncode, 0, run.proc.stdout + run.proc.stderr)
+        return run
+
+    def figures(self, doc_no, code):
+        return pick(self.docs[doc_no]["lines"][code], *self.MONEY)
+
+    def assert_adds_up(self, run):
+        """The file against sales_item_days, both ways, per day, channel, item and customer group."""
+        got, want = defaultdict(lambda: [0] * 5), {}
+        for doc in documents_by_number(order_file(run)[1]).values():
+            for code, line in doc["lines"].items():
+                total = got[(doc["date"], doc["channel_name"], code, doc["customer_group"])]
+                for i, field in enumerate(self.MONEY):
+                    total[i] += line[field]
+        for r in rows_as_dicts(load(run)[1]):
+            if r["channel_name"] != "marketplace":
+                want[(r["date"], r["channel_name"], r["code"], r["customer_group"])] = list(pick(r, *self.MONEY))
+        self.assertTrue(want)
+        self.assertEqual(dict(got), want)
+
+    def test_it_is_a_finance_file_with_every_document_off_the_marketplace(self):
+        self.assertFalse(any(p.name == ORDERS for p in (self.run_.out / "sales").rglob("*")))
+        self.assertEqual(self.run_.result["order_lines"], ORDERS)
+        items, d = load(self.run_)[1], self.data
+        self.assertEqual((d["schema"], d["version"]), ("xb.ac2.sales_order_lines", 1))
+        # Read together with the per-item file: the same night, the same day 0, the same channel numbers.
+        for key in ("built_at", "as_of_local", "data_from", "data_to", "channels"):
+            self.assertEqual(d[key], items[key], key)
+        self.assertEqual(d["document_fields"], ["day", "channel", "doc_type", "doc_no", "shopify_order",
+                                                "customer_group", "lines"])
+        self.assertEqual(d["line_fields"], ["item", "units", "gross", "discount", "net_sale", "cost"])
+        self.assertEqual(d["items"], ["ZP001", "ZP002", "ZP003"])
+        self.assertEqual({n: (x["date"], x["channel_name"], x["doc_type"]) for n, x in self.docs.items()}, {
+            "IV-2611-0401": ("2026-11-10", "other", "IV"), "IV-2611-0402": ("2026-11-10", "other", "IV"),
+            "IV-2611-0403": ("2026-11-10", "other", "IV"), "POS-0004": ("2026-11-18", "mg_pos", "POS"),
+            "POS-0006": ("2026-11-18", "mg_pos", "POS"), "POS-0001": ("2026-11-23", "mg_pos", "POS"),
+            "IV-2611-0201": ("2026-11-24", "other", "IV"), "POS-0003": ("2026-11-25", "mg_pos", "POS"),
+            "IV-2611-0301": ("2026-11-26", "shopify", "IV"), "IV-2611-0303": ("2026-11-26", "shopify", "IV"),
+            "IV-2611-0302": ("2026-11-27", "shopify", "IV"), "CN-2611-0301": ("2026-11-28", "shopify", "CN"),
+            "POS-0002": ("2026-11-29", "mg_pos", "POS")})
+        keys = [raw[:4] for raw in d["documents"]]
+        self.assertEqual(keys, sorted(keys))
+
+    def test_an_order_with_a_voucher_and_shipping(self):
+        # IV-2611-0301: 95.00 and 25.00, a voucher of 12.00 shared 9.50 / 2.50; shipping is no sale.
+        doc = self.docs["IV-2611-0301"]
+        self.assertEqual((doc["shopify_order"], doc["customer_group"], set(doc["lines"])),
+                         ("#1001", None, {"ZP001", "ZP002"}))
+        self.assertEqual(self.figures("IV-2611-0301", "ZP001"), (1, 9500, -950, 8550, 4000))
+        self.assertEqual(self.figures("IV-2611-0301", "ZP002"), (2, 2500, -250, 2250, 500))
+
+    def test_a_part_credit_keeps_its_own_day_and_names_the_order(self):
+        doc = self.docs["CN-2611-0301"]
+        self.assertEqual((doc["date"], doc["shopify_order"]), ("2026-11-28", "#1001"))
+        self.assertEqual(self.figures("CN-2611-0301", "ZP002"), (-1, -1120, 0, -1120, -250))
+
+    def test_till_receipts_of_one_day_stay_apart(self):
+        self.assertEqual((self.figures("POS-0004", "ZP001"), self.figures("POS-0006", "ZP001")),
+                         ((1, 9000, 0, 9000, 4000), (1, 8000, 0, 8000, 4000)))
+        self.assertEqual(self.figures("POS-0003", "ZP002"), (-1, -900, 0, -900, -250))
+        self.assertEqual((self.docs["POS-0004"]["shopify_order"], self.docs["POS-0004"]["customer_group"]), ("", None))
+
+    def test_an_item_from_two_stock_places_is_one_line(self):
+        self.assertEqual(self.figures("IV-2611-0303", "ZP001"), (2, 17500, 0, 17500, 8300))
+
+    def test_wholesale_has_its_customer_group_and_a_document_without_an_item_is_there(self):
+        names = [g["name"] for g in load(self.run_)[1]["customer_groups"]]
+        self.assertEqual({n: names[self.docs[n]["customer_group"]] for n in ("IV-2611-0401", "IV-2611-0403", "IV-2611-0201")},
+                         {"IV-2611-0401": "wholesale", "IV-2611-0403": "key_account", "IV-2611-0201": "other"})
+        self.assertEqual(self.figures("IV-2611-0401", "ZP001"), (1, 6000, -2400, 3600, 4000))
+        self.assertEqual(self.docs["IV-2611-0402"]["lines"], {})
+
+    def test_it_adds_up_to_the_item_file(self):
+        self.assert_adds_up(self.run_)
+
+    def test_part_cents_of_cost_add_up_too(self):
+        # Three jackets of one day at 40.005: together 120.015, so 120.02. Each one rounded gives 120.03.
+        def part_cents(rows):
+            rows.append(dict(next(r for r in rows if r["doc_no"] == "POS-0004"), doc_no="POS-0007"))
+            for r in rows:
+                if r["doc_date"] == "2026-11-18":
+                    r["cost"] = "40.005"
+        run = self.build_with(part_cents)
+        self.assert_adds_up(run)
+        docs = documents_by_number(order_file(run)[1])
+        cost = [docs[n]["lines"]["ZP001"]["cost"] for n in ("POS-0004", "POS-0006", "POS-0007")]
+        self.assertEqual(sum(cost), 12002)
+        self.assertTrue(all(c in (4000, 4001) for c in cost), cost)
+
+    def test_no_customer_no_typed_text_and_no_marketplace_order(self):
+        self.assertNotIn(TYPED, gzip.decompress(self.raw).decode("utf-8"))
+        # Everything but the two texts that are written by the builder or come from the settings.
+        text = json.dumps({k: v for k, v in self.data.items() if k not in ("basis", "channels")})
+        market = ("FAKE-DEBTOR-SHOPEE", "FAKE-DEBTOR-LAZADA")
+        with self.lines.open(newline="", encoding="utf-8") as fh:
+            for row in csv.DictReader(fh):
+                for col in ("debtor_code", "company_name", "item_description", "location", "outlet"):
+                    if row[col]:
+                        self.assertNotIn(row[col], text, col)
+                if row["order_id"]:
+                    self.assertNotIn(f'"{row["order_id"]}"', text)
+                if row["debtor_code"] in market:
+                    self.assertNotIn(row["doc_no"], text)
+                    self.assertNotIn(row["mp_order_id"], text)
+        # A customer group can be one customer: this file has its number, never its name.
+        self.assertNotIn("customer_groups", self.data)
+        self.assertNotIn("Key account", text)
+
+    def test_words_in_the_order_number_field_are_left_out_and_counted(self):
+        self.assertEqual(self.docs["IV-2611-0302"]["shopify_order"], "")
+        said = [w for w in self.run_.result["warnings"] if "Shopify" in w]
+        self.assertEqual(len(said), 1, self.run_.result["warnings"])
+        self.assertTrue(said[0].startswith("1 Shopify document"), said)
+        self.assertNotIn(TYPED, self.run_.proc.stdout)
+
+        def blank(rows):  # nothing keyed is no mistake: no number and no warning
+            for r in rows:
+                if r["doc_no"] == "IV-2611-0302":
+                    r["mp_order_id"] = ""
+        run = self.build_with(blank)
+        self.assertEqual([w for w in run.result["warnings"] if "Shopify" in w], [])
+        self.assertEqual(documents_by_number(order_file(run)[1])["IV-2611-0302"]["shopify_order"], "")
+
+    def test_the_same_lines_give_the_same_bytes(self):
+        run = self.build_with(lambda rows: None)
+        self.assertEqual(order_file(run)[0], self.raw)
+        self.assertEqual(self.raw[4:8], b"\x00\x00\x00\x00", "gzip header time is fixed")
+
+    def test_the_example_in_the_data_guide_is_this_file(self):
+        # The page that opens these orders is built from the guide's text.
+        guide = (ROOT / "docs" / "autocount2-automation" / "AC2_DATA_GUIDE.md").read_text(encoding="utf-8")
+        example = json.loads(guide.split("### The orders behind an item", 1)[1].split("```json", 1)[1].split("```", 1)[0]
+                             .replace("#<number>", "#1001"))
+        self.assertEqual(list(example), list(self.data))
+        for key in ("schema", "version", "data_from", "data_to", "document_fields", "line_fields"):
+            self.assertEqual(example[key], self.data[key], key)
+        docs = documents_by_number(example)
+        self.assertEqual(set(docs), {"IV-2611-0401", "IV-2611-0301", "CN-2611-0301"})
+        for number, doc in docs.items():
+            for field in ("date", "channel_name", "doc_type", "shopify_order", "customer_group", "lines"):
+                self.assertEqual(doc[field], self.docs[number][field], (number, field))
+
+    def run_tampered(self, tamper):
+        """The builder in-process, with the documents changed before their check: (exit code, summary)."""
+        import contextlib
+        import io
+        import sales_margin_build as builder
+        real = builder.outputs.order_documents
+
+        def changed(*args, **kw):
+            items, documents, odd = real(*args, **kw)
+            tamper(documents)
+            return items, documents, odd
+        builder.outputs.order_documents = changed
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                code = builder.main(["--settings", str(ROOT / "config" / "sales_margin.example.json"),
+                                     "--lines", str(self.lines), "--out-dir", str(Path(self.tmp) / "out"),
+                                     "--as-of", "2026-12-01T09:00:00"])
+        finally:
+            builder.outputs.order_documents = real
+        return code, json.loads(out.getvalue())
+
+    def test_one_cent_or_one_unit_off_fails_the_run(self):
+        at = {name: i for i, name in enumerate(self.data["line_fields"])}
+        field_at = {name: i for i, name in enumerate(self.data["document_fields"])}
+
+        def first(documents):
+            return next(d for d in documents if d[field_at["lines"]])
+
+        def one_more(field):
+            def tamper(documents):
+                first(documents)[field_at["lines"]][0][at[field]] += 1
+            return tamper
+
+        def moved(field, value):
+            def tamper(documents):
+                first(documents)[field_at[field]] = value
+            return tamper
+
+        def gone(documents):
+            documents.remove(first(documents))
+
+        def twice(documents):
+            documents.append(first(documents))
+        self.assertEqual(self.run_tampered(lambda documents: None)[0], 0)
+        shutil.rmtree(Path(self.tmp) / "out")
+        cases = [(f, one_more(f)) for f in self.MONEY] + [
+            ("day", moved("day", 41)), ("channel", moved("channel", 1)), ("group", moved("customer_group", 1)),
+            ("gone", gone), ("twice", twice)]
+        for name, tamper in cases:
+            code, result = self.run_tampered(tamper)
+            self.assertEqual((code, result.get("failure_class")), (2, "order_lines_mismatch"), name)
+            self.assertIn("2026-11-1", result["message"], name)
+            self.assertFalse((Path(self.tmp) / "out" / "finance" / ORDERS).exists(), name)
+            shutil.rmtree(Path(self.tmp) / "out")
 
 
 if __name__ == "__main__":

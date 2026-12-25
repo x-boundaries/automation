@@ -69,9 +69,11 @@ SiteGiant is the source of the monthly figures, and no month needs Shopee's file
 - **The same return on SiteGiant's list counts once.** SiteGiant's figure stays, and the deduction only confirms it. When Shopee took back more than that return, the rest counts too.
 - **Money that Shopee gave back again** leaves the sale as it was.
 - **A deduction means the same whichever file it comes from.** The income file alone gives an order the same net sale as both files. The balance report alone does so too, except where the [Shopee coins](#shopee-coins) are needed: only the income file has them, so those orders stay Provisional. The mark is the same too, with one exception: a closed return without a deduction needs both files to settle, because only the control total shows that no deduction is missing.
-- **What the files do not say clearly is named and never guessed.** The order stays Provisional with `Shopee's own files do not show clearly what it took back after the payout`. That is only so for a kind of line nobody has seen yet, for two files that contradict each other (also with the same total: one deduction with two dates, or in two lines), and when Shopee took back less than the return on SiteGiant's list or the coins for that return are not known.
-- **A deduction that was read always counts,** but its amount does not always tell how much of the sale it was. Then the order stays Provisional with `part of an order returned after the payout, valued by estimate`.
+- **What the files do not say clearly is named and never guessed.** The order stays Provisional with `Shopee's own files do not show clearly what it took back after the payout`. That is only so for a kind of line nobody has seen yet, for two files of the same days that contradict each other about the sale (also with the same total: one deduction with two dates, or in two lines), and when Shopee took back less than the return on SiteGiant's list or the coins for that return are not known.
+- **A deduction that was read always counts,** but its amount does not always tell how much of the sale it was. Then the order stays Provisional with `part of an order returned after the payout, valued by estimate`, until the check, with both files, has passed its return time. Then the amount itself is the answer: the same part of the sale comes off, and the note says that it is an estimate. Until then no run asks to read its month again for it.
 - **A closed return settles** by its deduction. With several returns, only as many settle as there are deductions. The others wait until the check, with both files, has passed the return time of the order: then the sale stands.
+- **The amount must fit the return.** Before the return time is over, a deduction settles a return on SiteGiant's list only when it is about what those goods cost. A smaller or larger one can be for something else, and the real one can still come, so the order stays open.
+- **One deduction with two days counts once.** A newer file can have the day of a deduction that an earlier file had on another day. When no single file shows both, they count as one, and the order stays Provisional until one file covers both days. Shopee's handling fee with two dates holds nothing.
 - **Late charges get a name:** a late affiliate commission, for example, is no unknown adjustment any more.
 - **The coins** come from the income file. See [Shopee coins](#shopee-coins).
 
@@ -152,7 +154,7 @@ Every part is a whole cent, and the parts always add up to the order in SiteGian
 | --- | --- |
 | SiteGiant's payout does not show a refund | The refund comes off, and its part of the percentage fees too. `not_in_payout` has the difference from SiteGiant's payout |
 | SiteGiant shows a Shopee refund as an adjustment | The refund counts once: it comes off the sale, and out of the other charges. What the adjustment has on top, such as the handling fee, stays a charge. There is a note only when the amounts differ |
-| More came back than SiteGiant's report shows | The item whose sale is still in SiteGiant keeps its sale and its cost, also when the goods are in stock again. Both go once SiteGiant takes the sale out |
+| More came back than SiteGiant's report shows | The item whose sale is still in SiteGiant keeps its sale and its cost, also when the goods are in stock again. Both go once SiteGiant takes the sale out. A Shopee refund counts for the goods that it pays for in full |
 | SiteGiant never got the amounts | AutoCount's sale and fees are used. The payout is 0, and `not_in_payout` has all of it |
 | An item was cancelled before delivery | It is left out, also its cost |
 | Money without goods, such as a claim for a lost parcel | Listed without an item, under `no_goods` |
@@ -221,7 +223,7 @@ Nobody checks old orders by hand, and there is no cut-off by amount (owner decis
 | --- | --- | --- |
 | **Completed, no amounts** (Shopee) | The return time is over, the order has no return of any status on the list, the report has nothing else for it than the shipping the buyer paid and Shopee's own voucher (SiteGiant shows those before any payout), and AutoCount has the invoice without a credit note or a refund line | AutoCount's net sale counts, with a reason of its own. If SiteGiant shows the amounts later, the difference is a change after Confirmed. It can only miss Shopee's rebate |
 | **Lazada's share of a refund** | Lazada has booked nothing for the order (`Transaction Date`) for longer than the return time, counted to the newest entry of any order in its reports, and no further than the day this order's report was exported | The share stays in net sales, because Lazada paid it and left it with us. If Lazada takes it back after all, that is a change after Confirmed. When the whole order came back and only that share is left, the share counts from then on |
-| **Part return after the payout** (Shopee) | `our refund = buyer's refund x order total / (order total - Shopee's voucher - coins)`. The order total is after the seller's voucher and bundle discount, without shipping | The refund is no estimate any more. It needs the [Shopee coins](#shopee-coins). An adjustment beside it is taken as this refund only when it can be: at least our refund less the fees on that part of the sale, plus the handling fee of 4.47. What it has on top of our refund and that fee keeps the order open, and so does any smaller one |
+| **Part return after the payout** (Shopee) | `our refund = buyer's refund x order total / (order total - Shopee's voucher - coins)`. The order total is after the seller's voucher and bundle discount, without shipping | The refund is no estimate any more. It needs the [Shopee coins](#shopee-coins). An adjustment beside it is taken as this refund only when it can be: at least our refund less the fees on that part of the sale. Mostly the handling fee of 4.47 is in it too, but not always. What it has on top of our refund and that fee keeps the order open, and so does any smaller one |
 | **Unknown adjustment** (Shopee) | The return time is over, the order has no return on the list and no affiliate commission yet, and the amount is a whole percent, 1 to 20, plus GST of what the buyer paid (order total less Shopee's voucher and coins) | It is an affiliate commission that Shopee booked late: a fee, and the sale stands. It needs the coins too |
 
 **What these rules do not settle.** The order stays Provisional, and `Still open` says why:
@@ -310,7 +312,7 @@ An order with several causes is named after its return, and the note lists each 
 - **`the workbook does not say when it was exported`:** the file was made or saved by another program. Export it from SiteGiant again and give the file as downloaded.
 - **`Transaction Date ... is not a date`:** Lazada's report writes its days in another way than before, so nobody can tell how old its last entry is.
 - **`the margin feed was read on <day>`, or `the margin feed and its sales files do not have the same items`:** the feed and the `sales_lines` files are not of the same night. Copy both again.
-- **A message about the list of goods received back:** it names the file and the row. Read the list from AutoCount again.
+- **A message about the list of goods received back:** it names the file, and the row when one is wrong. Read the list from AutoCount again. **`the day in its name is still to come`:** give the file the day it was made in its name.
 - **`the items of ... do not add up`, or `the items of <month> are ... away from the month's net sales`:** a fault in the tool, not in the files. Nothing was written. Run without `--sales-feed` until it is found.
 
 These `CHECK` lines on the screen do not stop the run:
@@ -319,7 +321,7 @@ These `CHECK` lines on the screen do not stop the run:
 - **`CHECK: the month and <n> days changed after Confirmed`:** see the `Changed after Confirmed` lines in `net_sales.csv` and `net_sales_by_day.csv`, and tell finance too. It can appear without the line above. Example: an order came back before its month was Confirmed, and was sold after all.
 - **`CHECK: <n> orders of <month> have a new return on the list, but this run does not read that month`:** a run reads only its month and the two before it, so the figure of that older month does not show the return. Export the payment reports of that month again first, and those of the two months before it when they were reported: files that an earlier run read confirm nothing. The first result folders kept only the files of the last run, so the tool cannot always warn you about the September 2026 reports. Always export them again before you run September again. Then run the older month again with `--month <month>`: give those new exports, the newest return list, and the newest result folder as `--previous`. Use the new folder as `--previous` in the next run.
 - **`CHECK: <n> orders of <month> are still open, but this run does not read that month`:** no later run settles them by itself. The lines under it say what they wait for. When that can be over by now, run the older month again as in the line above, **and export the newest Lazada payment report again and give it too**: how long Lazada has booked nothing is counted to the newest entry in the reports given, and a report that an earlier run read confirms nothing. When a person must look first (an adjustment, the coins), do that first. A Provisional month stays so until then, and its figure is right for what is known.
-  - **`A new run cannot settle it yet`** instead of `Run <month> again`: only closed Shopee returns are left, they are still closed on the return list of this run, none of these orders has a new return, and Shopee's own files do not go past their return time yet. Do not run the month again for them. Give newer files with `--shopee-files`: the line changes to `Run <month> again` once they go far enough.
+  - **`A new run cannot settle it yet`** instead of `Run <month> again`: only closed Shopee returns and deductions that fit no goods are left, nothing about them has changed on the return list of this run, and Shopee's own files do not go past their return time yet. Do not run the month again for them. Give newer files with `--shopee-files`: the line changes to `Run <month> again` once they go far enough.
 - **`CHECK: Shopee's own files show a deduction for <n> orders of <month>, but this run does not read that month`:** run that month again in the same way.
 - **`CHECK: <n> returns on SiteGiant's list for which Shopee's own files show no deduction`:** the return is taken off net sales, because SiteGiant is the source, but Shopee took nothing back although the return time is over. Look at the order in Shopee: the sale may stand.
 - **`CHECK: that is old`:** the channel's newest return on the list is more than 3 days older than the AutoCount files, or it has none. Press Sync and export the whole list again. If nothing newer appears, the channel had no newer return, and its latest orders stay Provisional until it has one.
@@ -329,7 +331,7 @@ These `CHECK` lines on the screen do not stop the run:
 
 ### The weekly job
 
-`scripts/marketplace_weekly.py` does steps 3 and 4 above, and puts the result where the Performance Hub reads it, with one command. **Status:** built, not live, and nothing starts it by itself yet.
+`scripts/marketplace_weekly.py` does steps 3 and 4 above, and puts the result where the Performance Hub reads it, with one command. **Status:** built, not live. [The job by itself](#the-job-by-itself) starts it every morning, once that is switched on.
 
 It begins when SiteGiant's files are there. How they arrive is the setting `route`. Only `folder` is built: somebody puts the set into a folder. It opens no page, signs in nowhere and sends nothing.
 
@@ -379,6 +381,11 @@ The seven files as downloaded, with one more file, `pulled_files.json`, that say
 - **`on_screen`** is the number of orders above the payment report, and the number on the tab of the return list.
 - **`sha256`** in PowerShell: `(Get-FileHash shopee_12.zip).Hash.ToLower()`.
 
+**The order of the exports** is a rule for whoever pulls the files, a person or a script:
+
+1. One whole set, and only then the next one. Two sets that are pulled at the same time are refused, the second as `old_export`.
+2. In each set the six payment reports first, and **the return list last**. Then a run by hand on the same files can be given with `start-from`.
+
 A set is refused, with the name of the report, when:
 
 - a file is missing, half there, unreadable or empty, or holds another report or month than the list says;
@@ -410,7 +417,7 @@ Put each new list into `stock_receives_folder` as `stock-receives-<anything>-<YY
 | `newest_run.json` | The name of the newest good run, so that a missing folder is noticed |
 | `trials/` | Results of `--no-hub`. Can be deleted |
 
-The raw folder has a copy of the files each run read, in a folder with the same name.
+The raw folder has a copy of the files each run read, in a folder with the same name. **It has personal data:** Shopee's income file has buyers' user names, and the return list can have remarks from customers. So keep it private and out of the backup. [The job by itself](#what-it-deletes) deletes these copies after 90 days. No later run needs them.
 
 #### What it says about Shopee's own files
 
@@ -421,7 +428,7 @@ One of these words is on the screen after a run or a trial (`Shopee's own files:
 | `used` | New files were there, and the check with them is done. `shopee_checked_to` is the day it goes up to | Nothing |
 | `no_new_file` | The folder has no file that no run has used yet, or the new ones do not have [the names as downloaded](#shopees-own-files-an-extra-check) | Nothing. When finance did save new ones, look at their names |
 | `no_folder` | The setting `shopee_folder` is `null`, or that folder cannot be opened | Nothing when no folder is set. Else look at the path and the drive |
-| `file_not_readable` | At least one new file was left out: open elsewhere, still synchronising, damaged, or with a sheet or column nobody has seen. The others were read | Usually nothing: the next run tries it again. When it stays, open the files, and ask finance to download the bad one again |
+| `file_not_readable` | At least one new file was left out: open elsewhere, still synchronising, damaged, or with a sheet or column nobody has seen. The others were read | Usually nothing: the next run tries it again. When it stays, open the files. One that is damaged: ask finance to download it again. One that opens and has **a sheet or an amount column that was not there before**: a new download does not help. A builder must add it to `scripts/marketplace_statements.py`, once it is known what it means |
 | `check_not_done` | The new files were read, but the check could not be finished. What Shopee took back in them counts all the same, or holds its order | Read the reason: it is under each Shopee month in `screen.txt` in the folder of the run, and [this table](#shopees-own-files-an-extra-check) says what to do about it. The next run reads these files again, beside newer ones |
 
 #### When it does not finish
@@ -431,13 +438,16 @@ The screen has one plain sentence and a code. Exit code 0 is done, 1 not done, 2
 | Code | What to do |
 | --- | --- |
 | `no_files`, `receipt_invalid`, `set_incomplete`, `file_...`, `wrong_report`, `wrong_month`, `empty_report`, `rows_differ`, `fewer_rows`, `old_export`, `already_used` | Export again and put a new set there |
+| `list_missing` | The files are there without `pulled_files.json`. Put it there under exactly that name. Windows can hide a second ending, as in `pulled_files.json.txt` |
+| `incoming_missing` | The path of `incoming_folder` is wrong, or the folder or its drive is gone |
 | `fewer_rows: stock receives` | Read the whole list of goods received from AutoCount again, from 1 August 2026 |
 | `receives_missing` | Put the list of goods received back into its folder, with its day in the name |
-| `receives_wrong_day` | Give the named list the day it was made in its name, as in `-20261228.csv` |
+| `receives_wrong_day` | Give that list the day it was made in its name, as in `-20261228.csv`. The screen has its whole name, the email only the end of it |
 | `returns_missing` | `last_stop.txt` has the ends of the order and return numbers. Export the whole list again, every page of it. When a return is really gone from SiteGiant, find out what became of that order, make a run by hand, and give it with `start-from`. It says how many returns of the last run are not on the list. No option skips this check |
 | `wrong_returns` | Give `start-from` the return list that the run by hand read, unchanged |
 | `old_export: returns` after `start-from` | That run by hand is older than the last good run: its return list was exported before the newest file of that run. Nothing was changed. Give a newer run by hand, or none. A run by hand on the same files as the last good run is taken when their return list was exported last |
 | `autocount_...` | Usually nothing: the next night brings new files. When it stays, look at the nightly sales extract |
+| `no_new_files` | Nothing is wrong. Only the job by itself says it: no new set is in the folder |
 | `match_stopped` | Read `last_stop.txt`, then [When it stops](#when-it-stops) |
 | `no_chain` | Give the newest run by hand with `start-from` |
 | `last_run_damaged` | The folder of the named run is damaged or missing. Put it back from the backup. Do not go on from an older one: it does not know what was Confirmed since |
@@ -459,6 +469,76 @@ The screen has one plain sentence and a code. Exit code 0 is done, 1 not done, 2
 | A1 | Clone the merged commit into a folder of its own. Copy the example settings to a private folder and fill them in. `check-settings` says `settings_ok` | Delete both |
 | A2 | `start-from` the newest run by hand, the one whose file is on the Hub, with its return list. Pull a new set of files: the ones that run read are used up. `check-files`, then `run --no-hub`. Run the match by hand on the same set and the same AutoCount files, with the same `--previous`. Each month's SiteGiant figure and mark must be the same in both | Delete the work folder and the raw folder |
 | A3 | `run` with the same set. Open the Hub, Sales & margin, Marketplace net sales: the AutoCount day and the figures are the new ones | `undo-hub-copy`, then open the Hub again |
+
+### The job by itself
+
+`scripts/marketplace_daily.py` starts every morning at 06:15 on the server PC, as the task `\XB\Marketplace Net Sales`. On most mornings no visit is due and it ends at once. **Status:** built, not live. It uses the same settings file, with its `email` block.
+
+**A visit is due** on Mondays, on the 2nd, and on the 38th day after a month ended, when that month can become Confirmed. It stays due until a new set of files was used, so the next morning makes up for a failure or a PC that was off.
+
+**What it does then:** it runs [the weekly job](#the-weekly-job) on the set in `incoming_folder`. **It does not fetch the files.** Until the step that fetches them is built, somebody puts a set there, and a new [list of goods received back](#the-list-of-goods-received-back) with it. A morning with an empty folder, or only a set that was used before, is no failure: the code is `no_new_files`, nobody is emailed, and the visit stays due.
+
+**When to export:** on the day of the visit, or at most three days before it (`max_files_age_days`). A set that waits longer for the next visit is refused as `old_export`.
+
+**When only the Hub was behind** (`hub_caught_up`), the day of the run that made the result counts as the visit, not the morning that copied it. A visit that was due after that run stays due.
+
+| Command | What it does |
+| --- | --- |
+| `check-settings --config FILE` | Reads the settings, the `email` block too, and stops |
+| `run --config FILE` | One morning. By hand it does the same as the task |
+| `send-test --config FILE` | Sends one made-up email of each kind, with `Test, Nothing to Do` in the subject |
+
+#### Its emails
+
+It sends nothing when all is well. The subject begins with `[ Marketplace Net Sales ]`.
+
+| Subject | When | What to do |
+| --- | --- | --- |
+| Confirmed Figure Changed | A good run changed a figure that was Confirmed. Once for each run | Tell finance |
+| Many More Orders Without a Reason | At least 5 more orders than in the run before differ from AutoCount for no known reason. A SiteGiant report made with a filter on looks like this, and still ends as done | Export the reports again with no filter on. When there was none, a person looks at the orders |
+| SiteGiant Files Not Used | The set was refused on two mornings | Put a new set there |
+| List of Goods Received Not Used | The list of goods received back was missing or refused on two mornings | Read the whole list from AutoCount again and put it into [its folder](#the-list-of-goods-received-back) |
+| Job Stopped | It failed on two mornings for another reason | See [When it does not finish](#when-it-does-not-finish) |
+| SiteGiant Needs You to Sign in Again | Not yet. It is for the step that will fetch the files by itself | Sign in |
+
+- **A failure is told once,** on its second morning, because most are over by then. When the job then fails with another code, that one gets its own email, once, on its own second morning. After a good run the next failure is a new one.
+- **No email about AutoCount's files** (`autocount_...`): the nightly extract sends its own. The health check shows the failed run.
+- **An email that n8n did not take** is kept and sent the next morning. One that n8n refuses does not hold back the others. When the PC stops right after one was sent, it can come twice.
+- **When n8n answers later than `timeout_seconds`,** the job takes the email as not sent, although it was. The same email then comes every morning, and the health check shows `alert_send_failed`. Set `timeout_seconds` higher, at most 60.
+- **A run started by hand counts too:** the next morning tells what it changed. What was there before the first morning is not told.
+- **The jump is not told** after a run by hand that was given with `start-from`, because that run has no such number to compare with.
+- **`<month> can settle now` gets no email.** It is on the screen and in `last_run_status.json`. The step that will fetch the files by itself will fetch that month too.
+
+#### What it deletes
+
+- **Copies of files that are more than 90 days old**, in the raw folder only. Never those of the last two good runs. The results in `runs` stay.
+- **What a stopped run left**, at once.
+- A folder with another name, and one whose run cannot be read, is left alone. What could not be deleted is tried again every morning, and the health check says so.
+
+#### In the daily health check
+
+The job writes `daily/last_run_status.json` in its work folder every morning: codes, days and counts only. The row "Marketplace net sales" of the [daily health check](daily_health_check.md#marketplace-net-sales) reads it.
+
+| Code | What to do |
+| --- | --- |
+| `run_failed` | It shows the job's code: see [When it does not finish](#when-it-does-not-finish) |
+| `good_set_old`, `good_set_too_old` | No new set for more than 8 or 15 days. Export one and put it into the folder |
+| `alert_send_failed` | n8n did not take an email. Look at the workflow `Marketplace Net Sales - Alert Email`, and that its address and secret are the ones in the settings |
+| `old_files_left` | Look for a program that holds a file in the raw folder |
+| `last_run_old`, `last_run_too_old`, `status_missing` | Look at the task: switched on, last result, and that its user is signed in |
+
+The other files in `daily` are the job's own notes (`state.json`). Do not change or delete them. Without them it no longer knows what it has told.
+
+#### Switching the job on (live steps)
+
+Steps A1 to A3 come first. Each step needs the owner's OK.
+
+| Step | Do | Undo |
+| --- | --- | --- |
+| B1 | n8n: update `XB Ops Alert Email` with the export that knows `NET-SALES` (backup and drift check first). Import `marketplace_net_sales_alert.workflow.json`, set its two placeholders and its own Header Auth credential, and publish it. Put the same secret into the Windows Credential Manager of the task's user, and fill in the `email` block. `check-settings`, then `send-test`: n8n takes 5 of 5, and five test emails arrive. Note in the record of this step how many seconds n8n took for the five: a fifth of that is one email, and `timeout_seconds` must be well above it | Unpublish the alert workflow. Put the sender's backup back |
+| B2 | Dry run, then register the task from a pinned clone: `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install_marketplace_daily_task.ps1 -PythonExe <python.exe> -UserId <PC\user> -ConfigPath <settings file> -DryRun`, and again without `-DryRun`. It is registered switched off. Add `Marketplace Net Sales` to `known_tasks` of the daily health check in the same sitting | Remove the task |
+| B3 | Put a new set of files there and run it once by hand: `python scripts\marketplace_daily.py run --config <settings file>`. On a day without a visit due the first run counts as due all the same. Look at the Hub as in A3, and at `daily/last_run_status.json` | `undo-hub-copy` |
+| B4 | Switch the task on. The same day set the health check's row to `on` ([step HM2](daily_health_check.md#marketplace-net-sales)). The next morning: last result 0 | Switch the task off, and the row to `off` |
 
 ### Adding another source later
 

@@ -58,6 +58,7 @@ Some runbooks still quote the older style. Read them with this table.
 | `[XB accounts TEST] Intake trial copy ...` | `[ SIMBA Bills Test ] ...`, `[ Town Council Notices Test ] ...` or `[ Consignment Check Test ] ...` |
 | `[XB sales] Weekly sales ...`, `Monthly sales ...` | `[ Weekly Sales ] ...`, `[ Monthly Sales ] ...` |
 | (new) the monthly stock issue email, and its alert | `[ Monthly Stock Issues ] ...`, `[ Monthly Stock Issues ] Email Not Sent` |
+| (new) the marketplace job: a changed figure, files it could not use, or a stop | `[ Marketplace Net Sales ] ...` |
 | (new) the weekly restock email, and its alert | `[ Weekly Restock ] ...`, `[ Weekly Restock ] Email Not Sent` |
 
 Not changed: the member welcome email, and the EnergyGrid downloader's own bill emails (planned for its next release).
