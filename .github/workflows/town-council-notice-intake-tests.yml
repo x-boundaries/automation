@@ -12,6 +12,8 @@ on:
       - "n8n-workflows/xb_daily_health.workflow.json"
       - "tests/test_town_council_notice_intake_workflow.py"
       - "tests/test_intake_year_folders.py"
+      - "tests/test_intake_whole_runs.py"
+      - "tests/intake_whole_run.js"
       - "tests/n8n_code_runtime.py"
       - "docs/town_council_notice_intake.md"
       - "n8n-workflows/scripts/validate-n8n-workflows.cjs"
@@ -55,7 +57,7 @@ jobs:
         run: node n8n-workflows/scripts/validate-n8n-workflows.cjs
       - name: Run Town Council intake offline contracts (Node executes the committed Code nodes)
         shell: bash
-        run: python -m unittest tests.test_town_council_notice_intake_workflow tests.test_intake_after_filing_chain tests.test_intake_year_folders -v
+        run: python -m unittest tests.test_town_council_notice_intake_workflow tests.test_intake_after_filing_chain tests.test_intake_year_folders tests.test_intake_whole_runs -v
       - name: Whitespace check
         shell: bash
         run: git diff --check "$(git merge-base HEAD origin/main)" HEAD

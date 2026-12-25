@@ -133,7 +133,7 @@
       ],
       "parameters": {
         "mode": "runOnceForAllItems",
-        "jsCode": "// Runs once after every email in this poll has been handled. Filing never waits on Gmail labels, archiving,\n// the review alert or the trial copy, but none of them may fail silently: any such failure fails this run\n// with the fixed code SIMBA_AFTER_FILING_FAILED, the counts and the last 3 characters of each Gmail message id,\n// so the error workflow sends one SIMBA-INV alert email. The invoices are already in Google Drive.\nconst handled = $input.all().map((item) => item.json || {});\nconst CHECKS = [['label', 'label_failed'], ['archive', 'archive_failed'], ['alert', 'alert_failed'], ['trial', 'trial_failed']];\nconst failed = handled.filter((json) => CHECKS.some(([, flag]) => json[flag] === true));\nif (failed.length > 0) {\n  const counts = CHECKS.map(([name, flag]) => name + '=' + handled.filter((json) => json[flag] === true).length).join(' ');\n  const tails = failed.slice(0, 10)\n    .map((json) => '...' + (String(json.gmail_message_id || '').replace(/[^A-Za-z0-9]/g, '').slice(-3) || 'x')).join(',');\n  throw new Error('SIMBA_AFTER_FILING_FAILED: ' + counts + ' gmail=' + tails\n    + '. The invoices are in Google Drive; see docs/simba_invoice_intake.md, \"After filing failed\".');\n}\nreturn [{ json: { emails_handled: handled.length, label_failures: 0, archive_failures: 0, alert_failures: 0,\n  trial_failures: 0 } }];\n"
+        "jsCode": "// Runs once after every email in this poll has been handled. One email that stops, a missing label, archive, review alert or\n// trial copy, or a waiting label that stays on never holds up the other emails, but none of them may pass silently: any of\n// them fails this run, so the error workflow sends one SIMBA-INV alert email. That workflow reads only the fixed parts built\n// here: codes, counts, step names and the last 3 characters of each Gmail message id.\nconst returned = $input.all().map((item) => item.json || {});\n// An email that went into the loop and did not come back with its id counts as stopped: n8n could not run a step (busy or\n// out of memory), handed that step's input on, and the next steps had no result to act on.\nconst back = new Set(returned.map((json) => String(json.gmail_message_id || '').toLowerCase()));\nconst handled = returned.concat($('Oldest Email First').all(0).map((item) => String(item.json.id))\n  .filter((id) => !back.has(id.toLowerCase())).map((id) => ({ gmail_message_id: id, stopped: true, stopped_at: 'an unknown step' })));\nconst CHECKS = [['label', 'label_failed'], ['archive', 'archive_failed'], ['alert', 'alert_failed'], ['trial', 'trial_failed']];\nconst tail = (json) => '...' + (String(json.gmail_message_id || '').replace(/[^A-Za-z0-9]/g, '').slice(-3) || 'x');\nconst stopped = handled.filter((json) => json.stopped === true);\nconst failed = handled.filter((json) => CHECKS.some(([, flag]) => json[flag] === true));\nconst parts = [];\nif (stopped.length > 0) {\n  const step = (json) => String(json.stopped_at || 'unknown').replace(/[^A-Za-z0-9 ]/g, ' ').slice(0, 60);\n  parts.push('SIMBA_EMAILS_STOPPED: ' + stopped.length + ': '\n    + stopped.slice(0, 10).map((json) => tail(json) + ' at ' + step(json)).join('; ') + '.');\n}\nif (failed.length > 0) {\n  parts.push('SIMBA_AFTER_FILING_FAILED: '\n    + CHECKS.map(([name, flag]) => name + '=' + handled.filter((json) => json[flag] === true).length).join(' ')\n    + ' gmail=' + failed.slice(0, 10).map(tail).join(',') + '.');\n}\nif ($('Waiting Label Stayed On').isExecuted === true) parts.push('SIMBA_WAITING_LABEL_STAYED.');\nif (parts.length > 0) {\n  // In the daily look, an email that stopped or missed its label keeps the waiting label, so the next morning tries it again.\n  if (typeof $('Intake Settings').first().json.id !== 'string') parts.push('SIMBA_NEXT_MORNING_TRIES_AGAIN.');\n  throw new Error(parts.join(' ') + (stopped.length === 0 && failed.length > 0\n    ? ' The invoices are in Google Drive; see docs/simba_invoice_intake.md, \"After filing failed\".'\n    : ' See docs/simba_invoice_intake.md, \"When an email could not be handled\".'));\n}\nreturn [{ json: { emails_handled: handled.length, label_failures: 0, archive_failures: 0, alert_failures: 0,\n  trial_failures: 0 } }];\n"
       }
     },
     {
@@ -170,7 +170,8 @@
       },
       "retryOnFail": true,
       "maxTries": 3,
-      "waitBetweenTries": 5000
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput"
     },
     {
       "id": "00000000-0000-4244-8000-000000000010",
@@ -184,7 +185,8 @@
       "parameters": {
         "mode": "runOnceForAllItems",
         "jsCode": "\n// Reads one full Gmail message and decides what happens to it. Pure logic: no network calls.\n// FILE   = genuine SIMBA invoice email addressed to the intake mailbox, PDF link found -> folder of the bill's year.\n// REVIEW = looks like a SIMBA invoice but something is unproven -> review folder for a person.\n// IGNORE = not a SIMBA invoice email, or a GitHub notice or a colleague's reply (Re:) that only quotes one. To hand over a bill, forward it.\n// The amount on the invoice is never read or used.\nconst SIMBA_SENDER = 'bills@my.simba.sg'; // personal-data-guard: allow SIMBA's published billing sender address, not a person\nconst SIMBA_DOMAIN = 'my.simba.sg';\nconst SES_DOMAIN = 'amazonses.com';\nconst GMAIL_AUTH_SERVER = 'mx.google.com';\nconst PDF_HOST = 'billing-invoice-pdf.amdocs-dbs.com';\nconst TRACKER_HOST_SUFFIX = '.awstrack.me';\nconst MONTHS = { jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12 };\n\nconst settings = $('Intake Settings').first().json;\nconst message = $input.first().json;\n\nfunction configured(value) {\n  return typeof value === 'string' && value.trim() !== '' && !value.startsWith('REPLACE_WITH_');\n}\nfor (const key of ['bills_parent_folder_id', 'year_folder_path', 'review_folder_name', 'intake_recipients', 'source_label_name',\n  'review_label_name', 'waiting_label_name', 'broadband_account_numbers', 'mobile_account_numbers']) {\n  if (!configured(settings[key])) {\n    throw new Error('SIMBA intake settings are incomplete: set ' + key + ' in the Intake Settings node before activating.');\n  }\n}\n// bills_parent_folder_id goes into Drive searches, so it must look like a Drive ID. year_folder_path is the way from\n// that parent to the folder of one year: 1 to 4 folder names separated by \"/\", with {YYYY} where the year goes.\nif (!/^[A-Za-z0-9_-]{10,200}$/.test(settings.bills_parent_folder_id.trim())) {\n  throw new Error('SIMBA intake settings: bills_parent_folder_id is not a Google Drive folder ID.');\n}\nconst levels = settings.year_folder_path.split('/');\nif (settings.year_folder_path.length > 120 || levels.length > 4 || !settings.year_folder_path.includes('{YYYY}')\n  || !levels.every((name) => name.trim() === name && /^[A-Za-z0-9 ._()&+,-]+$/.test(name.split('{YYYY}').join('2027')))) {\n  throw new Error('SIMBA intake settings: year_folder_path must be 1 to 4 plain folder names separated by \"/\", with {YYYY} where the year goes, for example {YYYY}/Bills.');\n}\n// review_folder_name: the folder created inside the parent folder for review items when none exists.\nif (!/^[^\\\\/\"'<>\\u0000-\\u001f]{1,100}$/.test(settings.review_folder_name) || settings.review_folder_name.trim() !== settings.review_folder_name) {\n  throw new Error('SIMBA intake settings: review_folder_name must be 1 to 100 characters, with no slashes, quotes, angle brackets or leading or trailing spaces.');\n}\n// source_label_name / review_label_name / waiting_label_name: Gmail label NAMES (never ids). The label step finds each one or creates\n// it. A nested label uses a slash (Automation/SIMBA). Printable ASCII, no leading or trailing space or slash.\nconst LABEL_KEYS = ['source_label_name', 'review_label_name', 'waiting_label_name'];\nfor (const key of LABEL_KEYS) {\n  const name = settings[key];\n  if (!/^[\\x20-\\x7E]{1,100}$/.test(name) || name.trim() !== name || /^\\/|\\/$|\\/\\//.test(name)) {\n    throw new Error('SIMBA intake settings: ' + key + ' must be a Gmail label name of 1 to 100 plain characters, '\n      + 'with no leading or trailing space or slash and no empty level (//).');\n  }\n}\nif (new Set(LABEL_KEYS.map((key) => settings[key].toLowerCase())).size !== LABEL_KEYS.length) {\n  throw new Error('SIMBA intake settings: source_label_name, review_label_name and waiting_label_name must be different Gmail labels.');\n}\n// trial_copy: true sends one INTAKE_TRIAL notice to the operations inbox for every email acted on.\nif (typeof settings.trial_copy !== 'boolean') {\n  throw new Error('SIMBA intake settings: trial_copy must be true or false.');\n}\n// intake_recipients: the address(es) SIMBA sends our bills to, separated by new lines, commas or semicolons.\n// A genuine SIMBA bill addressed to anyone else is someone else's bill and is never filed.\nconst INTAKE = new Set();\nfor (const entry of settings.intake_recipients.split(/[\\n,;]+/).map((s) => s.trim()).filter(Boolean)) {\n  if (!/^[A-Z0-9._%+-]+@[A-Z0-9.-]+\\.[A-Z]{2,}$/i.test(entry)) {\n    throw new Error('SIMBA intake settings: intake_recipients entry \"' + entry.slice(0, 80) + '\" is not an email address.');\n  }\n  INTAKE.add(entry.toLowerCase());\n}\nif (INTAKE.size === 0) {\n  throw new Error('SIMBA intake settings: intake_recipients lists no email address.');\n}\n// broadband_account_numbers / mobile_account_numbers: our SIMBA account numbers, as printed on the bill\n// PDF, separated by new lines, commas or semicolons. Spaces and dashes are ignored. Checked in \"Check Invoice PDF\".\nconst ACCOUNTS = {};\nfor (const key of ['broadband_account_numbers', 'mobile_account_numbers']) {\n  ACCOUNTS[key] = settings[key].split(/[\\n,;]+/).map((s) => s.toUpperCase().replace(/[\\s-]+/g, '')).filter(Boolean);\n  if (ACCOUNTS[key].length === 0 || ACCOUNTS[key].some((a) => !/^[A-Z0-9]{5,30}$/.test(a))) {\n    throw new Error('SIMBA intake settings: ' + key + ' must list account numbers of 5 to 30 letters or digits.');\n  }\n}\nif (ACCOUNTS.broadband_account_numbers.some((a) => ACCOUNTS.mobile_account_numbers.includes(a))) {\n  throw new Error('SIMBA intake settings: an account number is listed as both broadband and mobile.');\n}\n\nif (!message || typeof message.id !== 'string' || !/^[0-9a-f]{6,32}$/i.test(message.id) || !message.payload) {\n  throw new Error('Gmail did not return a readable message; the SIMBA intake stopped so the email is not lost silently.');\n}\n\nconst headers = Array.isArray(message.payload.headers) ? message.payload.headers : [];\nfunction headerValues(name) {\n  const lower = name.toLowerCase();\n  return headers.filter((h) => h && typeof h.name === 'string' && h.name.toLowerCase() === lower).map((h) => String(h.value || ''));\n}\nfunction addressesIn(text) {\n  return (String(text || '').match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\\.[A-Z]{2,}/gi) || []).map((a) => a.toLowerCase());\n}\n// The mailbox addresses in an address header, never a display name: in \"a@example.com\" <b@example.com>\n// only b@example.com counts. Quoted names and comments are dropped first, then each comma-separated\n// mailbox gives its <...> address or, without brackets, the bare address.\nfunction mailboxAddresses(text) {\n  const cleaned = String(text || '').replace(/\"(?:[^\"\\\\]|\\\\.)*\"/g, ' ').replace(/\\([^()]*\\)/g, ' ');\n  const found = [];\n  for (const mailbox of cleaned.split(',')) {\n    const bracket = mailbox.match(/<([^<>]*)>/);\n    const candidate = (bracket ? bracket[1] : mailbox).trim();\n    if (/^[A-Z0-9._%+-]+@[A-Z0-9.-]+\\.[A-Z]{2,}$/i.test(candidate)) found.push(candidate.toLowerCase());\n  }\n  return found;\n}\nfunction decodeBase64Url(data) {\n  if (typeof data !== 'string' || data === '') return '';\n  return Buffer.from(data.replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8');\n}\n\n// Collect the plain-text and HTML bodies, and note any attached files.\nconst plainParts = [];\nconst htmlParts = [];\nconst attachments = [];\n(function walk(part, depth) {\n  if (!part || depth > 12) return;\n  const type = String(part.mimeType || '').toLowerCase();\n  const filename = typeof part.filename === 'string' ? part.filename : '';\n  if (filename !== '' || (part.body && part.body.attachmentId)) {\n    attachments.push(type || 'unknown');\n  } else if (type === 'text/plain') {\n    plainParts.push(decodeBase64Url(part.body && part.body.data));\n  } else if (type === 'text/html') {\n    htmlParts.push(decodeBase64Url(part.body && part.body.data));\n  }\n  if (Array.isArray(part.parts)) part.parts.forEach((child) => walk(child, depth + 1));\n})(message.payload, 0);\n\n// A numeric entity outside Unicode (for example &#x110000;) becomes a replacement character instead of\n// throwing, so one crafted email can never stop the rest of the batch.\nfunction codePoint(n) {\n  return Number.isInteger(n) && n >= 0 && n <= 0x10FFFF ? String.fromCodePoint(n) : '\\uFFFD';\n}\nfunction decodeEntities(text) {\n  return text\n    .replace(/&nbsp;/gi, ' ').replace(/&lt;/gi, '<').replace(/&gt;/gi, '>').replace(/&quot;/gi, '\"')\n    .replace(/&#39;|&apos;/gi, \"'\")\n    .replace(/&#(\\d+);/g, (_, n) => codePoint(Number(n)))\n    .replace(/&#x([0-9a-f]+);/gi, (_, n) => codePoint(parseInt(n, 16)))\n    .replace(/&amp;/gi, '&');\n}\nfunction htmlToText(html) {\n  return decodeEntities(html\n    .replace(/<(script|style)[\\s\\S]*?<\\/\\1>/gi, ' ')\n    .replace(/<br\\s*\\/?>|<\\/(p|div|tr|li|h\\d)>/gi, '\\n')\n    .replace(/<[^>]+>/g, ' '));\n}\nfunction normaliseSpaces(text) {\n  return text.replace(/[\u00a0\u202f\u2007]/g, ' ').replace(/\\r\\n?/g, '\\n');\n}\n\nconst htmlText = htmlParts.map(htmlToText).join('\\n');\nconst bodyText = normaliseSpaces([plainParts.join('\\n'), htmlText].join('\\n'));\nconst textWithoutLinks = bodyText.replace(/https?:\\/\\/[^\\s<>\"']+/gi, ' ');\n\n// Links: from HTML href attributes and from the plain text.\nconst rawLinks = new Set();\nfor (const html of htmlParts) {\n  for (const m of html.matchAll(/href\\s*=\\s*(\"([^\"]*)\"|'([^']*)')/gi)) rawLinks.add(decodeEntities(m[2] !== undefined ? m[2] : m[3]).trim());\n}\nfor (const m of bodyText.matchAll(/https?:\\/\\/[^\\s<>\"'\\])]+/gi)) rawLinks.add(m[0]);\n\n// n8n's Code steps have no web address reader, so a link is taken apart with plain text matching: https, then\n// the host (no login name, no port but 443), then the path, then an optional ?query; a #part is dropped.\n// Anything unusual (spaces, backslashes, a broken % code, a \".\" or \"..\" step) is not a link this intake follows.\nconst WEB_ADDRESS = /^https:\\/\\/([a-z0-9.-]+)(?::443)?(\\/[a-z0-9\\-._~!$&'()*+,;=:@%\\/\\[\\]|]*)(\\?[a-z0-9\\-._~!$&'()*+,;=:@%\\/?\\[\\]|]*)?(?:#[^\\s\\\\]*)?$/i;\nfunction readWebAddress(raw) {\n  const parts = WEB_ADDRESS.exec(raw);\n  if (!parts || /%(?![0-9a-f]{2})/i.test(raw)) return null;\n  if (/\\/(?:\\.|%2e){1,2}(?:\\/|$)/i.test(parts[2])) return null;\n  return { host: parts[1].toLowerCase(), path: parts[2], query: parts[3] || '' };\n}\nfunction directPdfLink(raw) {\n  const link = readWebAddress(raw);\n  if (!link || link.host !== PDF_HOST || !/\\/pdf$/i.test(link.path)) return null;\n  return 'https://' + link.host + link.path + link.query;\n}\n// SIMBA links go through Amazon SES click tracking. The real PDF address sits percent-encoded in the\n// tracking path (/L0/<encoded address>/...). It is read from there; the tracker is never called.\nfunction pdfLinkFrom(raw) {\n  const link = readWebAddress(raw);\n  if (!link || !link.host.endsWith(TRACKER_HOST_SUFFIX)) return directPdfLink(raw);\n  const match = link.path.match(/^\\/L\\d+\\/([^/]+)\\//);\n  if (!match) return null;\n  try { return directPdfLink(decodeURIComponent(match[1])); } catch (error) { return null; }\n}\nconst pdfLinks = [...new Set([...rawLinks].map(pdfLinkFrom).filter(Boolean))];\n\nconst invoiceNumbers = [...new Set([...textWithoutLinks.matchAll(/(?:^|[^A-Za-z0-9])(S\\d{10})(?![0-9])/g)].map((m) => m[1]))];\n\nfunction isoDate(day, monthName, year) {\n  const month = MONTHS[String(monthName).toLowerCase()];\n  const d = Number(day);\n  const y = Number(year);\n  if (!month || y < 2000 || y > 2100) return null;\n  const check = new Date(Date.UTC(y, month - 1, d));\n  if (check.getUTCFullYear() !== y || check.getUTCMonth() !== month - 1 || check.getUTCDate() !== d) return null;\n  return String(y) + '-' + String(month).padStart(2, '0') + '-' + String(d).padStart(2, '0');\n}\nconst issueDateMatches = [...textWithoutLinks.matchAll(/Issued\\s+On\\s*:\\s*(\\d{1,2})-([A-Za-z]{3})-(\\d{4})/gi)];\nconst issueDates = [...new Set(issueDateMatches.map((m) => isoDate(m[1], m[2], m[3]) || 'INVALID'))];\n\n// Sender trust: only Gmail's own top Authentication-Results header counts. Anything lower down could\n// have been written by the sender. It must show SIMBA's domain passing (DMARC, or DKIM signed by\n// SIMBA's domain) and delivery through Amazon SES.\nfunction parseAuthResults(value) {\n  const cleaned = String(value || '').replace(/\\([^()]*\\)/g, ' ');\n  const parts = cleaned.split(';').map((s) => s.trim()).filter(Boolean);\n  const server = (parts.shift() || '').split(/\\s+/)[0].toLowerCase();\n  const results = [];\n  for (const part of parts) {\n    const head = part.match(/^([a-z0-9_-]+)\\s*=\\s*([a-z]+)/i);\n    if (!head) continue;\n    const props = {};\n    for (const p of part.matchAll(/([a-z]+\\.[a-z0-9_-]+)\\s*=\\s*\"?([^\\s\";]+)\"?/gi)) props[p[1].toLowerCase()] = p[2].toLowerCase();\n    results.push({ method: head[1].toLowerCase(), result: head[2].toLowerCase(), props });\n  }\n  return { server, results };\n}\nfunction domainOf(value) {\n  const text = String(value || '').toLowerCase();\n  return text.includes('@') ? text.slice(text.lastIndexOf('@') + 1) : text;\n}\nfunction sameOrSubdomain(domain, base) {\n  return domain === base || domain.endsWith('.' + base);\n}\n\nconst fromHeaders = headerValues('From');\nconst fromAddresses = fromHeaders.length === 1 ? addressesIn(fromHeaders[0]) : [];\nconst fromIsSimba = fromAddresses.length === 1 && fromAddresses[0] === SIMBA_SENDER;\nconst claimsSimba = fromHeaders.some((value) => addressesIn(value).includes(SIMBA_SENDER));\nconst topAuth = parseAuthResults(headerValues('Authentication-Results')[0]);\nconst passed = (method) => topAuth.results.filter((r) => r.method === method && r.result === 'pass');\n// Exactly one DMARC result, and it must pass for SIMBA's domain; a failing result is never outvoted.\nconst dmarcResults = topAuth.results.filter((r) => r.method === 'dmarc');\nconst simbaDomainPassed = topAuth.server === GMAIL_AUTH_SERVER && dmarcResults.length === 1\n  && dmarcResults[0].result === 'pass' && dmarcResults[0].props['header.from'] === SIMBA_DOMAIN;\nconst sentThroughSes = topAuth.server === GMAIL_AUTH_SERVER && (\n  passed('dkim').some((r) => sameOrSubdomain(domainOf(r.props['header.d'] || r.props['header.i']), SES_DOMAIN)) ||\n  passed('spf').some((r) => sameOrSubdomain(domainOf(r.props['smtp.mailfrom']), SES_DOMAIN)));\n\n// A colleague's reply in a SIMBA thread quotes the bill but hands nothing over: from our own domain (that of\n// an intake address), subject \"Re:\", and no attached file except pictures such as a signature logo.\nconst ownDomains = new Set([...INTAKE].map(domainOf));\nconst subjectLines = headerValues('Subject');\nconst isOwnReply = fromAddresses.length === 1 && ownDomains.has(domainOf(fromAddresses[0]))\n  && subjectLines.length === 1 && /^\\s*re\\s*:/i.test(subjectLines[0])\n  && attachments.every((type) => type.startsWith('image/'));\n// GitHub mails an issue's title and comments, which can quote a bill; such a notice never hands one over.\nconst isGitHubNotice = fromAddresses.length === 1 && domainOf(fromAddresses[0]) === 'github.com';\n\nlet kind;\nif (fromIsSimba && simbaDomainPassed && sentThroughSes) kind = 'DIRECT_VERIFIED';\nelse if (claimsSimba) kind = 'DIRECT_UNVERIFIED';\nelse if (bodyText.toLowerCase().includes(SIMBA_SENDER)) kind = isGitHubNotice ? 'GITHUB_NOTICE' : isOwnReply ? 'OWN_REPLY' : 'FORWARDED_COPY';\nelse kind = 'NOT_SIMBA';\n\nconst reasons = [];\nif (kind === 'DIRECT_VERIFIED') {\n  // The bill is ours only when SIMBA addressed it to the intake mailbox. Only the To header counts, which\n  // SIMBA's DKIM signature normally covers. Delivered-To, X-Original-To and Cc are not used: anyone who\n  // receives a genuine SIMBA bill could resend it to us with those headers added.\n  const toHeaders = headerValues('To');\n  if (toHeaders.length !== 1 || headerValues('Cc').length > 1) {\n    reasons.push('RECIPIENT_HEADERS_UNCLEAR');\n  } else if (!mailboxAddresses(toHeaders[0]).some((address) => INTAKE.has(address))) {\n    reasons.push('NOT_SENT_TO_INTAKE');\n  }\n  const subjects = headerValues('Subject');\n  if (subjects.length !== 1 || !/SIMBA Invoice/i.test(subjects[0])) reasons.push('NOT_AN_INVOICE_SUBJECT');\n} else if (kind === 'DIRECT_UNVERIFIED') {\n  reasons.push('SENDER_NOT_VERIFIED');\n} else if (kind === 'FORWARDED_COPY') {\n  reasons.push('FORWARDED_COPY');\n}\n\nconst ignored = ['NOT_SIMBA', 'GITHUB_NOTICE', 'OWN_REPLY'].includes(kind);\nif (!ignored) {\n  if (invoiceNumbers.length === 0) reasons.push('NO_INVOICE_NUMBER');\n  if (invoiceNumbers.length > 1) reasons.push('SEVERAL_INVOICE_NUMBERS');\n  if (issueDates.length === 0) reasons.push('NO_ISSUE_DATE');\n  if (issueDates.length > 1 || issueDates.includes('INVALID')) reasons.push('ISSUE_DATE_UNCLEAR');\n  if (pdfLinks.length === 0) reasons.push('NO_PDF_LINK');\n  if (pdfLinks.length > 1) reasons.push('SEVERAL_PDF_LINKS');\n  if (attachments.length > 0) reasons.push('UNEXPECTED_ATTACHMENT');\n}\n\nconst invoiceNumber = invoiceNumbers.length === 1 ? invoiceNumbers[0] : null;\nconst issueDate = issueDates.length === 1 && issueDates[0] !== 'INVALID' ? issueDates[0] : null;\nconst route = ignored ? 'IGNORE' : (kind === 'DIRECT_VERIFIED' && reasons.length === 0 ? 'FILE' : 'REVIEW');\nconst receivedAt = /^\\d{1,15}$/.test(String(message.internalDate || ''))\n  ? new Date(Number(message.internalDate)).toISOString() : null;\n\nreturn [{\n  json: {\n    schema: 'simba.invoice_intake.decision.v2',\n    route,\n    kind,\n    review_reasons: reasons,\n    invoice_number: invoiceNumber,\n    issue_date: issueDate,\n    pdf_url: pdfLinks.length === 1 && route !== 'IGNORE' ? pdfLinks[0] : '',\n    intake_key: invoiceNumber || ('gmail-' + message.id.toLowerCase()),\n    gmail_message_id: message.id,\n    internet_message_id: (headerValues('Message-ID')[0] || '').trim().slice(0, 300),\n    received_at: receivedAt,\n  },\n}];\n"
-      }
+      },
+      "onError": "continueErrorOutput"
     },
     {
       "id": "00000000-0000-4244-8000-000000000011",
@@ -262,7 +264,7 @@
             },
             {
               "name": "fields",
-              "value": "nextPageToken,incompleteSearch,files(id,name,parents,properties,trashed)"
+              "value": "nextPageToken,incompleteSearch,files(id,name,parents,properties,trashed,sha256Checksum)"
             }
           ]
         },
@@ -284,7 +286,8 @@
       },
       "retryOnFail": true,
       "maxTries": 3,
-      "waitBetweenTries": 5000
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput"
     },
     {
       "id": "00000000-0000-4244-8000-000000000014",
@@ -297,8 +300,9 @@
       ],
       "parameters": {
         "mode": "runOnceForAllItems",
-        "jsCode": "\n// Drive is the duplicate ledger: every stored file carries the invoice number (or the Gmail id when\n// there is no number) in its Drive properties. A filed invoice is never stored twice. A review copy is\n// never stored twice either, but a later genuine SIMBA email for the same invoice is still filed.\nconst decision = $('Read And Classify Invoice Email').first().json;\nconst search = $input.first().json;\nif (!search || search.statusCode !== 200 || !search.body || !Array.isArray(search.body.files)) {\n  throw new Error('Google Drive duplicate check failed (HTTP ' + (search && search.statusCode) + '). Nothing was stored; check the Google Drive credential and the n8n execution.');\n}\nif (search.body.incompleteSearch === true || search.body.nextPageToken) {\n  throw new Error('Google Drive duplicate check was incomplete. Nothing was stored, to avoid a duplicate; check the n8n execution.');\n}\nconst existing = search.body.files.filter((file) => file && file.trashed !== true && file.properties\n  && file.properties.simbaIntakeKey === decision.intake_key);\nconst alreadyFiled = existing.some((file) => file.properties.simbaStatus === 'FILED');\nlet store = true;\nlet skipReason = null;\nif (decision.route === 'FILE' && alreadyFiled) {\n  store = false;\n  skipReason = 'ALREADY_FILED';\n} else if (decision.route === 'REVIEW' && existing.length > 0) {\n  store = false;\n  skipReason = 'ALREADY_IN_DRIVE';\n}\nreturn [{ json: Object.assign({}, decision, { store, skip_reason: skipReason, existing_copies: existing.length, already_filed: alreadyFiled }) }];\n"
-      }
+        "jsCode": "\n// Drive is the duplicate ledger: every stored file carries the invoice number (or the Gmail id when\n// there is no number) in its Drive properties. A filed invoice is never stored twice. A review copy is\n// never stored twice either, but a later genuine SIMBA email for the same invoice is still filed.\n// SIMBA can send a corrected bill with the same number. So when the filed copy came from another email, this one is still\n// downloaded: \"Prepare Drive File\" files it as (2), (3)... unless its PDF is the same.\nconst decision = $('Read And Classify Invoice Email').first().json;\nconst search = $input.first().json;\nif (!['FILE', 'REVIEW'].includes(decision.route)) throw new Error('SIMBA intake: the email was not classified. Nothing was stored.');\nif (!search || search.statusCode !== 200 || !search.body || !Array.isArray(search.body.files)) {\n  throw new Error('Google Drive duplicate check failed (HTTP ' + (search && search.statusCode) + '). Nothing was stored; check the Google Drive credential and the n8n execution.');\n}\nif (search.body.incompleteSearch === true || search.body.nextPageToken) {\n  throw new Error('Google Drive duplicate check was incomplete. Nothing was stored, to avoid a duplicate; check the n8n execution.');\n}\n// A stored PDF counts only when Google's own checksum equals the fingerprint kept with it. So a copy that Google stored but\n// this workflow could not check at the time is checked here: a sound one counts, any other one does not, and the bill is\n// stored again. A review note has no fingerprint and always counts.\nconst sound = (file) => !file.properties.simbaSha256\n  || String(file.sha256Checksum || '').toLowerCase() === String(file.properties.simbaSha256).toLowerCase();\nconst existing = search.body.files.filter((file) => file && file.trashed !== true && file.properties\n  && file.properties.simbaIntakeKey === decision.intake_key && sound(file));\nconst filed = existing.filter((file) => file.properties.simbaStatus === 'FILED');\nconst alreadyFiled = filed.length > 0;\nconst fromThisEmail = filed.some((file) => String(file.properties.simbaGmailId || '').toLowerCase() === decision.gmail_message_id.toLowerCase());\nlet store = true;\nlet skipReason = null;\nif (decision.route === 'FILE' && fromThisEmail) {\n  store = false;\n  skipReason = 'ALREADY_FILED';\n} else if (decision.route === 'REVIEW' && existing.length > 0) {\n  store = false;\n  skipReason = 'ALREADY_IN_DRIVE';\n}\nreturn [{ json: Object.assign({}, decision, { store, skip_reason: skipReason, existing_copies: existing.length, already_filed: alreadyFiled,\n  filed_sha256: filed.map((file) => String(file.properties.simbaSha256 || '').toLowerCase()) }) }];\n"
+      },
+      "onError": "continueErrorOutput"
     },
     {
       "id": "00000000-0000-4244-8000-000000000015",
@@ -443,8 +447,9 @@
       ],
       "parameters": {
         "mode": "runOnceForAllItems",
-        "jsCode": "\n// The download must really be a PDF: it starts with %PDF-, is not empty and is not oversized.\n// A login page or error page from the PDF host fails here and the invoice goes to review instead.\n// A PDF carrying active content (scripts, launch or remote actions, embedded files or media, forms that\n// submit or import data, automatic actions) is refused: it is never read, stored or opened, and the\n// invoice goes to review as a note. Only the PDF's object structure is searched: stream data\n// (stream ... endstream, for example page content or images) is skipped, because its bytes can look like\n// a key by chance.\nconst MAX_BYTES = 10 * 1024 * 1024;\n// PDF names may hide letters as #xx escapes (/J#61vaScript), so those are decoded before matching.\n// /OpenAction followed by \"[\" only sets the opening page view and is allowed.\nconst ACTIVE_CONTENT = /\\/(?:JavaScript|JS|Launch|EmbeddedFiles?|AA|XFA|RichMedia|GoToR|GoToE|SubmitForm|ImportData|OpenAction(?!\\s*\\[))(?![A-Za-z0-9])/;\nconst STREAM_DATA = /(?<![A-Za-z])stream\\r?\\n[\\s\\S]*?endstream/g;\nconst item = $input.first();\nconst file = item.binary && item.binary.data;\nlet problem = null;\nlet size = 0;\nif (!file) {\n  problem = 'NO_FILE_RETURNED';\n} else {\n  const bytes = await this.helpers.getBinaryDataBuffer(0, 'data');\n  size = bytes.length;\n  if (size < 5 || bytes.subarray(0, 5).toString('latin1') !== '%PDF-') problem = 'NOT_A_PDF';\n  else if (size > MAX_BYTES) problem = 'TOO_LARGE';\n  else if (ACTIVE_CONTENT.test(bytes.toString('latin1').replace(STREAM_DATA, ' ')\n    .replace(/#([0-9A-Fa-f]{2})/g, (_, h) => String.fromCharCode(parseInt(h, 16))))) {\n    problem = 'ACTIVE_CONTENT';\n  }\n}\nconst sha256 = String(item.json.pdf_sha256 || '').toLowerCase();\nif (!problem && !/^[0-9a-f]{64}$/.test(sha256)) problem = 'NO_CHECKSUM';\nif (problem) return [{ json: { pdf_check: 'FAILED', pdf_problem: problem } }];\nreturn [{ json: { pdf_check: 'OK', pdf_sha256: sha256, pdf_size: size }, binary: { data: file } }];\n"
-      }
+        "jsCode": "\n// The download must really be a PDF: it starts with %PDF-, is not empty and is not oversized.\n// A login page or error page from the PDF host fails here and the invoice goes to review instead.\n// A PDF carrying active content (scripts, launch or remote actions, embedded files or media, forms that\n// submit or import data, automatic actions) is refused: it is never read, stored or opened, and the\n// invoice goes to review as a note. Only the PDF's object structure is searched: stream data\n// (stream ... endstream, for example page content or images) is skipped, because its bytes can look like\n// a key by chance.\nconst MAX_BYTES = 10 * 1024 * 1024;\n// PDF names may hide letters as #xx escapes (/J#61vaScript), so those are decoded before matching.\n// /OpenAction followed by \"[\" only sets the opening page view and is allowed.\nconst ACTIVE_CONTENT = /\\/(?:JavaScript|JS|Launch|EmbeddedFiles?|AA|XFA|RichMedia|GoToR|GoToE|SubmitForm|ImportData|OpenAction(?!\\s*\\[))(?![A-Za-z0-9])/;\nconst STREAM_DATA = /(?<![A-Za-z])stream\\r?\\n[\\s\\S]*?endstream/g;\nconst item = $input.first();\nconst file = item.binary && item.binary.data;\nif (!file) throw new Error('SIMBA intake: the downloaded PDF did not arrive at its check. Nothing was stored.');\nlet problem = null;\nlet size = 0;\nconst bytes = await this.helpers.getBinaryDataBuffer(0, 'data');\nsize = bytes.length;\nif (size < 5 || bytes.subarray(0, 5).toString('latin1') !== '%PDF-') problem = 'NOT_A_PDF';\nelse if (size > MAX_BYTES) problem = 'TOO_LARGE';\nelse if (ACTIVE_CONTENT.test(bytes.toString('latin1').replace(STREAM_DATA, ' ')\n  .replace(/#([0-9A-Fa-f]{2})/g, (_, h) => String.fromCharCode(parseInt(h, 16))))) {\n  problem = 'ACTIVE_CONTENT';\n}\nconst sha256 = String(item.json.pdf_sha256 || '').toLowerCase();\nif (!problem && !/^[0-9a-f]{64}$/.test(sha256)) problem = 'NO_CHECKSUM';\nif (problem) return [{ json: { pdf_check: 'FAILED', pdf_problem: problem } }];\nreturn [{ json: { pdf_check: 'OK', pdf_sha256: sha256, pdf_size: size }, binary: { data: file } }];\n"
+      },
+      "onError": "continueErrorOutput"
     },
     {
       "id": "00000000-0000-4244-8000-000000000040",
@@ -511,7 +516,8 @@
       "parameters": {
         "mode": "runOnceForAllItems",
         "jsCode": "// Checks the text n8n extracted from the PDF: plain text matching only, no AI and nothing in the PDF is run.\n// The bill must show the email's invoice number and exactly one of our account numbers, which also says\n// whether it is a broadband or a mobile bill. Spaces and dashes are ignored on both sides. Anything else\n// (unreadable text, another customer's account, both or neither type) goes to review.\nconst settings = $('Intake Settings').first().json;\nconst decision = $('Decide Whether To Store').first().json;\nconst checked = $('Check Downloaded PDF').first();\nconst extracted = $input.first().json || {};\nconst compact = (value) => String(value || '').toUpperCase().replace(/[\\s\\u00a0-]+/g, '');\nconst accounts = (value) => String(value || '').split(/[\\n,;]+/).map(compact).filter(Boolean);\nconst text = compact(extracted.text);\nconst shows = (account) => new RegExp('(?<![0-9])' + account + '(?![0-9])').test(text);\n\nlet problem = null;\nlet service = null;\nif (extracted.error || typeof extracted.text !== 'string' || text.length < 20) {\n  problem = 'PDF_TEXT_UNREADABLE';\n} else if (!decision.invoice_number || !text.includes(decision.invoice_number)) {\n  problem = 'PDF_INVOICE_NUMBER_MISMATCH';\n} else {\n  const broadband = accounts(settings.broadband_account_numbers).some(shows);\n  const mobile = accounts(settings.mobile_account_numbers).some(shows);\n  if (broadband && !mobile) service = 'BROADBAND';\n  else if (mobile && !broadband) service = 'MOBILE';\n  else problem = broadband ? 'PDF_ACCOUNT_UNCLEAR' : 'PDF_ACCOUNT_NOT_OURS';\n}\nreturn [{\n  json: { pdf_check: 'OK', pdf_sha256: checked.json.pdf_sha256, pdf_size: checked.json.pdf_size,\n    invoice_check: problem ? 'FAILED' : 'OK', pdf_problem: problem, service },\n  binary: { data: checked.binary.data },\n}];\n"
-      }
+      },
+      "onError": "continueErrorOutput"
     },
     {
       "id": "00000000-0000-4244-8000-000000000022",
@@ -524,8 +530,9 @@
       ],
       "parameters": {
         "mode": "runOnceForAllItems",
-        "jsCode": "\n// Builds the one file to store. A filed invoice keeps its PDF. Anything needing review goes to the\n// review folder: its PDF when one was downloaded, otherwise a short text note saying what to check.\n// The note never copies the PDF link, the amount or the email body. The folder is added later, by \"Ready To Upload\".\nconst decision = $('Decide Whether To Store').first().json;\nconst input = $input.first();\nconst REASON_TEXT = {\n  NOT_SENT_TO_INTAKE: 'The email was not addressed to the intake mailbox (intake_recipients in Intake Settings), so it may be someone else\\'s SIMBA bill.',\n  RECIPIENT_HEADERS_UNCLEAR: 'The email has no single To line, or more than one Cc line, so where SIMBA sent it is unclear.',\n  NOT_AN_INVOICE_SUBJECT: 'The subject does not say \"SIMBA Invoice\", so this may not be a bill.',\n  SENDER_NOT_VERIFIED: 'The email says it is from SIMBA, but Gmail could not confirm it really came from SIMBA. It may be fake.',\n  FORWARDED_COPY: 'This is a forwarded copy, not the original SIMBA email, so the sender cannot be checked.',\n  NO_INVOICE_NUMBER: 'No SIMBA invoice number (S followed by 10 digits) was found.',\n  SEVERAL_INVOICE_NUMBERS: 'More than one invoice number was found.',\n  NO_ISSUE_DATE: 'No \"Issued On\" date was found.',\n  ISSUE_DATE_UNCLEAR: 'The \"Issued On\" date is repeated with different values or is not a real date.',\n  NO_PDF_LINK: 'No link to the invoice PDF was found.',\n  SEVERAL_PDF_LINKS: 'More than one invoice PDF link was found.',\n  UNEXPECTED_ATTACHMENT: 'The email has an attached file. SIMBA invoices normally have only a link.',\n  PDF_NOT_AVAILABLE: 'The invoice PDF could not be downloaded, or the download was not a valid PDF. The link may need a SIMBA login or may have expired.',\n  PDF_ACTIVE_CONTENT: 'The downloaded PDF contains active content (a script, launch action, embedded file or automatic action). It was not stored or opened; get the bill from SIMBA directly.',\n  PDF_TEXT_UNREADABLE: 'The text of the invoice PDF could not be read, so it could not be checked.',\n  PDF_INVOICE_NUMBER_MISMATCH: 'The invoice PDF does not show the invoice number from the email.',\n  PDF_ACCOUNT_NOT_OURS: 'The invoice PDF does not show any of our SIMBA account numbers (Intake Settings). It may be someone else\\'s bill.',\n  PDF_ACCOUNT_UNCLEAR: 'The invoice PDF shows both a broadband and a mobile account number, so the bill type is unclear.',\n};\nconst MONTH = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];\n\nconst reasons = decision.review_reasons.slice();\nlet route = decision.route;\n// pdf: safe PDF bytes (a real PDF without active content). It is filed only when its content check passed.\nconst pdf = input.json.pdf_check === 'OK' && input.binary && input.binary.data ? input.binary.data : null;\nconst contentOk = pdf !== null && input.json.invoice_check === 'OK';\nif (decision.pdf_url && !contentOk) {\n  const problem = String(input.json.pdf_problem || '');\n  reasons.push(problem.startsWith('PDF_') ? problem : (problem === 'ACTIVE_CONTENT' ? 'PDF_ACTIVE_CONTENT' : 'PDF_NOT_AVAILABLE'));\n  route = 'REVIEW';\n}\n// A filing that fell back to review must not add a second review copy of the same invoice.\nif (route === 'REVIEW' && decision.route === 'FILE' && decision.existing_copies > 0) {\n  return [{ json: { store: false, skip_reason: 'REVIEW_COPY_EXISTS', route, review_reasons: [...new Set(reasons)] } }];\n}\nconst period = decision.issue_date\n  ? MONTH[Number(decision.issue_date.slice(5, 7)) - 1] + ' ' + decision.issue_date.slice(0, 4) : null;\n\n// The bill type comes from the account number on the PDF (\"Check Invoice PDF\"), never from the email.\nconst service = contentOk ? input.json.service : null;\nconst BILL_TYPE = { BROADBAND: 'Broadband ', MOBILE: 'Mobile ' }[service] || '';\nconst title = 'SIMBA ' + BILL_TYPE + 'Invoice ';\nlet name;\nif (route === 'FILE') {\n  name = period + ' - ' + title + decision.invoice_number + '.pdf';\n} else {\n  name = 'Needs review - ' + (period ? period + ' - ' : '') + title\n    + (decision.invoice_number || 'without number') + (pdf ? '.pdf' : '.txt');\n}\n\nconst properties = {\n  simbaIntakeKey: decision.intake_key,\n  simbaStatus: route === 'FILE' ? 'FILED' : 'REVIEW',\n  simbaGmailId: decision.gmail_message_id,\n};\nif (BILL_TYPE) properties.simbaBillType = service;\nif (pdf) properties.simbaSha256 = input.json.pdf_sha256;\n\nif (pdf) {\n  return [{\n    json: { store: true, route, review_reasons: [...new Set(reasons)], upload: { name, mime_type: 'application/pdf', size: input.json.pdf_size, sha256: input.json.pdf_sha256, properties } },\n    binary: { file: pdf },\n  }];\n}\n\nconst lines = [\n  'A SIMBA invoice email needs a person to check it.',\n  '',\n  'Why it was not filed automatically:',\n  ...[...new Set(reasons)].map((code) => '- ' + (REASON_TEXT[code] || code)),\n  '',\n  'What was found:',\n  '- Invoice number: ' + (decision.invoice_number || 'not found'),\n  '- Issued on: ' + (decision.issue_date || 'not found'),\n  '- Invoice PDF link in the email: ' + (decision.pdf_url ? 'yes (not copied here)' : 'no'),\n  '- Email received: ' + (decision.received_at || 'unknown'),\n  '- Gmail message id: ' + decision.gmail_message_id,\n  '- To find it in Gmail, search for: rfc822msgid:' + (decision.internet_message_id || 'unknown').replace(/^<|>$/g, ''),\n  '',\n  'What to do: open the email (it has the Needs review label in Gmail), check it is a genuine SIMBA bill',\n  'for us, save the invoice PDF in the folder of the bill\\'s own year, then delete this note.',\n  '',\n];\nconst text = lines.join('\\n');\nreturn [{\n  json: { store: true, route: 'REVIEW', review_reasons: [...new Set(reasons)], upload: { name, mime_type: 'text/plain', size: Buffer.byteLength(text, 'utf8'), sha256: null, properties } },\n  binary: { file: { data: Buffer.from(text, 'utf8').toString('base64'), mimeType: 'text/plain', fileName: name, fileExtension: 'txt' } },\n}];\n"
-      }
+        "jsCode": "\n// Builds the one file to store. A filed invoice keeps its PDF. Anything needing review goes to the\n// review folder: its PDF when one was downloaded, otherwise a short text note saying what to check.\n// The note never copies the PDF link, the amount or the email body. The folder is added later, by \"Ready To Upload\".\nconst decision = $('Decide Whether To Store').first().json;\nconst input = $input.first();\nconst REASON_TEXT = {\n  NOT_SENT_TO_INTAKE: 'The email was not addressed to the intake mailbox (intake_recipients in Intake Settings), so it may be someone else\\'s SIMBA bill.',\n  RECIPIENT_HEADERS_UNCLEAR: 'The email has no single To line, or more than one Cc line, so where SIMBA sent it is unclear.',\n  NOT_AN_INVOICE_SUBJECT: 'The subject does not say \"SIMBA Invoice\", so this may not be a bill.',\n  SENDER_NOT_VERIFIED: 'The email says it is from SIMBA, but Gmail could not confirm it really came from SIMBA. It may be fake.',\n  FORWARDED_COPY: 'This is a forwarded copy, not the original SIMBA email, so the sender cannot be checked.',\n  NO_INVOICE_NUMBER: 'No SIMBA invoice number (S followed by 10 digits) was found.',\n  SEVERAL_INVOICE_NUMBERS: 'More than one invoice number was found.',\n  NO_ISSUE_DATE: 'No \"Issued On\" date was found.',\n  ISSUE_DATE_UNCLEAR: 'The \"Issued On\" date is repeated with different values or is not a real date.',\n  NO_PDF_LINK: 'No link to the invoice PDF was found.',\n  SEVERAL_PDF_LINKS: 'More than one invoice PDF link was found.',\n  UNEXPECTED_ATTACHMENT: 'The email has an attached file. SIMBA invoices normally have only a link.',\n  PDF_NOT_AVAILABLE: 'The invoice PDF could not be downloaded, or the download was not a valid PDF. The link may need a SIMBA login or may have expired.',\n  PDF_ACTIVE_CONTENT: 'The downloaded PDF contains active content (a script, launch action, embedded file or automatic action). It was not stored or opened; get the bill from SIMBA directly.',\n  PDF_TEXT_UNREADABLE: 'The text of the invoice PDF could not be read, so it could not be checked.',\n  PDF_INVOICE_NUMBER_MISMATCH: 'The invoice PDF does not show the invoice number from the email.',\n  PDF_ACCOUNT_NOT_OURS: 'The invoice PDF does not show any of our SIMBA account numbers (Intake Settings). It may be someone else\\'s bill.',\n  PDF_ACCOUNT_UNCLEAR: 'The invoice PDF shows both a broadband and a mobile account number, so the bill type is unclear.',\n};\nconst MONTH = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];\n\n// With a PDF link there must be an answer about the PDF: checked, refused, or a failed download (error). An item without\n// one means a step before did not run, which says nothing about the bill: the email stops and is tried again.\nif (decision.pdf_url && !(input.json.error !== undefined || input.json.pdf_check === 'FAILED'\n  || (input.json.pdf_check === 'OK' && ['OK', 'FAILED'].includes(input.json.invoice_check)))) {\n  throw new Error('SIMBA intake: the PDF was not checked. Nothing was stored.');\n}\nconst reasons = decision.review_reasons.slice();\nlet route = decision.route;\n// pdf: safe PDF bytes (a real PDF without active content). It is filed only when its content check passed.\nconst pdf = input.json.pdf_check === 'OK' && input.binary && input.binary.data ? input.binary.data : null;\nconst contentOk = pdf !== null && input.json.invoice_check === 'OK';\nif (decision.pdf_url && !contentOk) {\n  const problem = String(input.json.pdf_problem || '');\n  reasons.push(problem.startsWith('PDF_') ? problem : (problem === 'ACTIVE_CONTENT' ? 'PDF_ACTIVE_CONTENT' : 'PDF_NOT_AVAILABLE'));\n  route = 'REVIEW';\n}\n// A filing that fell back to review must not add a second review copy of the same invoice.\nif (route === 'REVIEW' && decision.route === 'FILE' && decision.existing_copies > 0) {\n  return [{ json: { store: false, skip_reason: 'REVIEW_COPY_EXISTS', route, review_reasons: [...new Set(reasons)] } }];\n}\n// Filed before from another email with this invoice number: the same PDF is not filed again, another one is the next copy.\nconst filedBefore = decision.filed_sha256 || [];\nif (route === 'FILE' && filedBefore.includes(input.json.pdf_sha256)) {\n  return [{ json: { store: false, skip_reason: 'ALREADY_FILED', route, review_reasons: [] } }];\n}\nconst copy = filedBefore.length > 0 ? ' (' + (filedBefore.length + 1) + ')' : '';\nconst period = decision.issue_date\n  ? MONTH[Number(decision.issue_date.slice(5, 7)) - 1] + ' ' + decision.issue_date.slice(0, 4) : null;\n\n// The bill type comes from the account number on the PDF (\"Check Invoice PDF\"), never from the email.\nconst service = contentOk ? input.json.service : null;\nconst BILL_TYPE = { BROADBAND: 'Broadband ', MOBILE: 'Mobile ' }[service] || '';\nconst title = 'SIMBA ' + BILL_TYPE + 'Invoice ';\nlet name;\nif (route === 'FILE') {\n  name = period + ' - ' + title + decision.invoice_number + copy + '.pdf';\n} else {\n  name = 'Needs review - ' + (period ? period + ' - ' : '') + title\n    + (decision.invoice_number || 'without number') + (pdf ? '.pdf' : '.txt');\n}\n\nconst properties = {\n  simbaIntakeKey: decision.intake_key,\n  simbaStatus: route === 'FILE' ? 'FILED' : 'REVIEW',\n  simbaGmailId: decision.gmail_message_id,\n};\nif (BILL_TYPE) properties.simbaBillType = service;\nif (pdf) properties.simbaSha256 = input.json.pdf_sha256;\n\nif (pdf) {\n  return [{\n    json: { store: true, route, review_reasons: [...new Set(reasons)], upload: { name, mime_type: 'application/pdf', size: input.json.pdf_size, sha256: input.json.pdf_sha256, properties } },\n    binary: { file: pdf },\n  }];\n}\n\nconst lines = [\n  'A SIMBA invoice email needs a person to check it.',\n  '',\n  'Why it was not filed automatically:',\n  ...[...new Set(reasons)].map((code) => '- ' + (REASON_TEXT[code] || code)),\n  '',\n  'What was found:',\n  '- Invoice number: ' + (decision.invoice_number || 'not found'),\n  '- Issued on: ' + (decision.issue_date || 'not found'),\n  '- Invoice PDF link in the email: ' + (decision.pdf_url ? 'yes (not copied here)' : 'no'),\n  '- Email received: ' + (decision.received_at || 'unknown'),\n  '- Gmail message id: ' + decision.gmail_message_id,\n  '- To find it in Gmail, search for: rfc822msgid:' + (decision.internet_message_id || 'unknown').replace(/^<|>$/g, ''),\n  '',\n  'What to do: open the email (it has the Needs review label in Gmail), check it is a genuine SIMBA bill',\n  'for us, save the invoice PDF in the folder of the bill\\'s own year, then delete this note.',\n  '',\n];\nconst text = lines.join('\\n');\nreturn [{\n  json: { store: true, route: 'REVIEW', review_reasons: [...new Set(reasons)], upload: { name, mime_type: 'text/plain', size: Buffer.byteLength(text, 'utf8'), sha256: null, properties } },\n  binary: { file: { data: Buffer.from(text, 'utf8').toString('base64'), mimeType: 'text/plain', fileName: name, fileExtension: 'txt' } },\n}];\n"
+      },
+      "onError": "continueErrorOutput"
     },
     {
       "id": "00000000-0000-4244-8000-000000000023",
@@ -662,7 +669,8 @@
       },
       "retryOnFail": true,
       "maxTries": 3,
-      "waitBetweenTries": 5000
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput"
     },
     {
       "id": "00000000-0000-4244-8000-000000000056",
@@ -675,12 +683,13 @@
       ],
       "parameters": {
         "mode": "runOnceForAllItems",
-        "jsCode": "// Uses the review folder this workflow made earlier inside the parent folder (marked with the private\n// Drive app property simbaReviewFolder=1, so a same-named folder someone else made is never used).\n// Several matches: the oldest. None: \"Create Review Folder\" makes one. A failed search stops the run.\nconst settings = $('Intake Settings').first().json;\nconst search = $input.first().json;\nif (!search || search.statusCode !== 200 || !search.body || !Array.isArray(search.body.files) || search.body.incompleteSearch === true) {\n  throw new Error('Google Drive could not search for the SIMBA review folder (HTTP ' + (search && search.statusCode) + '). Nothing was stored; check the Google Drive credential and the parent folder.');\n}\nconst folders = search.body.files.filter((file) => file && typeof file.id === 'string' && file.trashed !== true\n  && file.mimeType === 'application/vnd.google-apps.folder' && Array.isArray(file.parents)\n  && file.parents.includes(settings.bills_parent_folder_id));\nfolders.sort((a, b) => String(a.createdTime || '').localeCompare(String(b.createdTime || '')));\n// Oldest first: a match on this page is the oldest. With no match but more pages, the answer is unknown,\n// so the run stops rather than creating a second folder.\nif (folders.length === 0 && search.body.nextPageToken) {\n  throw new Error('Google Drive returned more than one page of folders when looking for the SIMBA review folder. Nothing was stored; check the parent folder for extra folders.');\n}\nreturn [{ json: { review_folder_found: folders.length > 0, review_folder_id: folders.length > 0 ? folders[0].id : null } }];\n"
-      }
+        "jsCode": "// Uses the review folder this workflow made earlier inside the parent folder (marked with the private\n// Drive app property simbaReviewFolder=1, so a same-named folder someone else made is never used).\n// Several matches: the oldest. None: \"Create Review Folder\" makes one. A failed search stops this email.\n// Only a clear \"there is none\" (review_folder_found false) leads to a new folder.\nconst settings = $('Intake Settings').first().json;\nconst search = $input.first().json;\nif (!search || search.statusCode !== 200 || !search.body || !Array.isArray(search.body.files) || search.body.incompleteSearch === true) {\n  throw new Error('Google Drive could not search for the SIMBA review folder (HTTP ' + (search && search.statusCode) + '). Nothing was stored; check the Google Drive credential and the parent folder.');\n}\nconst folders = search.body.files.filter((file) => file && typeof file.id === 'string' && file.trashed !== true\n  && file.mimeType === 'application/vnd.google-apps.folder' && Array.isArray(file.parents)\n  && file.parents.includes(settings.bills_parent_folder_id));\nfolders.sort((a, b) => String(a.createdTime || '').localeCompare(String(b.createdTime || '')));\n// Oldest first: a match on this page is the oldest. With no match but more pages, the answer is unknown,\n// so this email stops rather than creating a second folder.\nif (folders.length === 0 && search.body.nextPageToken) {\n  throw new Error('Google Drive returned more than one page of folders when looking for the SIMBA review folder. Nothing was stored; check the parent folder for extra folders.');\n}\nreturn [{ json: { review_folder_found: folders.length > 0, review_folder_id: folders.length > 0 ? folders[0].id : null } }];\n"
+      },
+      "onError": "continueErrorOutput"
     },
     {
       "id": "00000000-0000-4244-8000-000000000057",
-      "name": "Review Folder Exists",
+      "name": "Review Folder Missing",
       "type": "n8n-nodes-base.if",
       "typeVersion": 2.2,
       "position": [
@@ -698,7 +707,7 @@
           "conditions": [
             {
               "id": "00000000-0000-4244-8000-000000000058",
-              "leftValue": "={{ $json.review_folder_found === true }}",
+              "leftValue": "={{ $json.review_folder_found === false }}",
               "rightValue": true,
               "operator": {
                 "type": "boolean",
@@ -758,7 +767,8 @@
           "timeout": 60000
         }
       },
-      "retryOnFail": false
+      "retryOnFail": false,
+      "onError": "continueErrorOutput"
     },
     {
       "id": "00000000-0000-4244-8000-000000000060",
@@ -771,8 +781,9 @@
       ],
       "parameters": {
         "mode": "runOnceForAllItems",
-        "jsCode": "// The one file to upload, with its final folder: the folder of the bill's year (\"Pick Year Folder\") for a filed invoice, or the review\n// folder that \"Pick Review Folder\" found or \"Create Review Folder\" just made. Anything else stops the run.\nconst settings = $('Intake Settings').first().json;\nconst prepared = $('Prepare Drive File').first();\nconst upload = Object.assign({}, prepared.json.upload);\nif (prepared.json.route === 'REVIEW') {\n  const input = $input.first().json || {};\n  let folderId = null;\n  if (input.review_folder_found === true && typeof input.review_folder_id === 'string') {\n    folderId = input.review_folder_id;\n  } else if (input.statusCode === 200 && input.body && typeof input.body.id === 'string'\n    && input.body.mimeType === 'application/vnd.google-apps.folder'\n    && Array.isArray(input.body.parents) && input.body.parents.includes(settings.bills_parent_folder_id)\n    && input.body.appProperties && input.body.appProperties.simbaReviewFolder === '1') {\n    folderId = input.body.id;\n  }\n  if (!folderId) {\n    throw new Error('Google Drive could not create the SIMBA review folder (HTTP ' + input.statusCode + '). Nothing was stored; check that the Google Drive credential can add folders to the parent folder.');\n  }\n  upload.folder_id = folderId;\n} else {\n  upload.folder_id = $('Pick Year Folder').first(0).json.folder_id;\n}\nreturn [{ json: Object.assign({}, prepared.json, { upload }), binary: prepared.binary }];\n"
-      }
+        "jsCode": "// The one file to upload, with its final folder: the folder of the bill's year (\"Pick Year Folder\") for a filed invoice, or the review\n// folder that \"Pick Review Folder\" found or \"Create Review Folder\" just made. Anything else stops this email.\nconst settings = $('Intake Settings').first().json;\nconst prepared = $('Prepare Drive File').first();\nconst upload = Object.assign({}, prepared.json.upload);\nif (prepared.json.route === 'REVIEW') {\n  const input = $input.first().json || {};\n  let folderId = null;\n  if (input.review_folder_found === true && typeof input.review_folder_id === 'string') {\n    folderId = input.review_folder_id;\n  } else if (input.statusCode === 200 && input.body && typeof input.body.id === 'string'\n    && input.body.mimeType === 'application/vnd.google-apps.folder'\n    && Array.isArray(input.body.parents) && input.body.parents.includes(settings.bills_parent_folder_id)\n    && input.body.appProperties && input.body.appProperties.simbaReviewFolder === '1') {\n    folderId = input.body.id;\n  }\n  if (!folderId) {\n    throw new Error('Google Drive could not create the SIMBA review folder (HTTP ' + input.statusCode + '). Nothing was stored; check that the Google Drive credential can add folders to the parent folder.');\n  }\n  upload.folder_id = folderId;\n} else {\n  upload.folder_id = $('Pick Year Folder').first(0).json.folder_id;\n}\nreturn [{ json: Object.assign({}, prepared.json, { upload }), binary: prepared.binary }];\n"
+      },
+      "onError": "continueErrorOutput"
     },
     {
       "id": "00000000-0000-4244-8000-000000000025",
@@ -839,7 +850,8 @@
           "timeout": 60000
         }
       },
-      "retryOnFail": false
+      "retryOnFail": false,
+      "onError": "continueErrorOutput"
     },
     {
       "id": "00000000-0000-4244-8000-000000000026",
@@ -852,8 +864,9 @@
       ],
       "parameters": {
         "mode": "runOnceForAllItems",
-        "jsCode": "\n// Google Drive answered the upload request with a one-time upload address. Pair it with the file.\nconst prepared = $('Prepare Drive File').first();\nconst start = $input.first().json;\nconst headers = (start && start.headers) || {};\nconst location = headers.location || headers.Location;\nif (!start || start.statusCode !== 200 || typeof location !== 'string' || !location.startsWith('https://www.googleapis.com/upload/drive/v3/files?')) {\n  throw new Error('Google Drive did not open an upload (HTTP ' + (start && start.statusCode) + '). Nothing was stored; check the Google Drive credential and the folder settings.');\n}\nreturn [{ json: { upload_url: location, mime_type: prepared.json.upload.mime_type }, binary: { file: prepared.binary.file } }];\n"
-      }
+        "jsCode": "\n// Google Drive answered the upload request with a one-time upload address. Pair it with the file, taken from the step that\n// asked for the upload: when \"Ready To Upload\" gave no file, no nameless copy is stored.\nconst prepared = $('Ready To Upload').first();\nconst start = $input.first().json;\nconst headers = (start && start.headers) || {};\nconst location = headers.location || headers.Location;\nif (!start || start.statusCode !== 200 || typeof location !== 'string' || !location.startsWith('https://www.googleapis.com/upload/drive/v3/files?')) {\n  throw new Error('Google Drive did not open an upload (HTTP ' + (start && start.statusCode) + '). Nothing was stored; check the Google Drive credential and the folder settings.');\n}\nreturn [{ json: { upload_url: location, mime_type: prepared.json.upload.mime_type }, binary: { file: prepared.binary.file } }];\n"
+      },
+      "onError": "continueErrorOutput"
     },
     {
       "id": "00000000-0000-4244-8000-000000000027",
@@ -897,7 +910,8 @@
           "timeout": 150000
         }
       },
-      "retryOnFail": false
+      "retryOnFail": false,
+      "onError": "continueErrorOutput"
     },
     {
       "id": "00000000-0000-4244-8000-000000000028",
@@ -944,7 +958,8 @@
       },
       "retryOnFail": true,
       "maxTries": 3,
-      "waitBetweenTries": 5000
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput"
     },
     {
       "id": "00000000-0000-4244-8000-000000000029",
@@ -957,8 +972,9 @@
       ],
       "parameters": {
         "mode": "runOnceForAllItems",
-        "jsCode": "\n// Reads the stored file back from Drive and checks it is exactly what was meant to be stored.\n// Any difference stops the run so it shows as failed in n8n instead of passing silently.\nconst prepared = $('Ready To Upload').first().json;\nconst upload = prepared.upload;\nconst put = $('Upload File Bytes').first().json;\nconst stored = $input.first().json;\nif (!put || (put.statusCode !== 200 && put.statusCode !== 201) || !put.body || typeof put.body.id !== 'string') {\n  throw new Error('Google Drive did not confirm the upload (HTTP ' + (put && put.statusCode) + '). Check the SIMBA folders in Drive before re-running.');\n}\nconst file = stored && stored.statusCode === 200 ? stored.body : null;\nconst problems = [];\nif (!file) {\n  problems.push('read-back failed');\n} else {\n  if (file.id !== put.body.id) problems.push('different file id');\n  if (file.name !== upload.name) problems.push('name');\n  if (!Array.isArray(file.parents) || !file.parents.includes(upload.folder_id)) problems.push('folder');\n  if (String(file.size) !== String(upload.size)) problems.push('size');\n  if (file.trashed === true) problems.push('trashed');\n  if (upload.sha256 && String(file.sha256Checksum || '').toLowerCase() !== upload.sha256) problems.push('checksum');\n  const props = file.properties || {};\n  for (const [key, value] of Object.entries(upload.properties)) {\n    if (props[key] !== value) problems.push('property ' + key);\n  }\n}\nif (problems.length > 0) {\n  throw new Error('The file stored in Google Drive does not match (' + problems.join(', ') + '). Check the SIMBA folders in Drive.');\n}\nreturn [{ json: { stored: true, route: prepared.route, review_reasons: prepared.review_reasons, drive_file_id: file.id, name: file.name } }];\n"
-      }
+        "jsCode": "\n// Reads the stored file back from Drive and checks it is exactly what was meant to be stored.\n// Any difference stops this email: the run goes on with the next one and ends as failed, with an alert.\nconst prepared = $('Ready To Upload').first().json;\nconst upload = prepared.upload;\nconst put = $('Upload File Bytes').first().json;\nconst stored = $input.first().json;\nif (!put || (put.statusCode !== 200 && put.statusCode !== 201) || !put.body || typeof put.body.id !== 'string') {\n  throw new Error('Google Drive did not confirm the upload (HTTP ' + (put && put.statusCode) + '). Check the SIMBA folders in Drive before re-running.');\n}\nconst file = stored && stored.statusCode === 200 ? stored.body : null;\nconst problems = [];\nif (!file) {\n  problems.push('read-back failed');\n} else {\n  if (file.id !== put.body.id) problems.push('different file id');\n  if (file.name !== upload.name) problems.push('name');\n  if (!Array.isArray(file.parents) || !file.parents.includes(upload.folder_id)) problems.push('folder');\n  if (String(file.size) !== String(upload.size)) problems.push('size');\n  if (file.trashed === true) problems.push('trashed');\n  if (upload.sha256 && String(file.sha256Checksum || '').toLowerCase() !== upload.sha256) problems.push('checksum');\n  const props = file.properties || {};\n  for (const [key, value] of Object.entries(upload.properties)) {\n    if (props[key] !== value) problems.push('property ' + key);\n  }\n}\nif (problems.length > 0) {\n  throw new Error('The file stored in Google Drive does not match (' + problems.join(', ') + '). Check the SIMBA folders in Drive.');\n}\nreturn [{ json: { stored: true, route: prepared.route, review_reasons: prepared.review_reasons, drive_file_id: file.id, name: file.name } }];\n"
+      },
+      "onError": "continueErrorOutput"
     },
     {
       "id": "00000000-0000-4244-8000-000000000044",
@@ -971,8 +987,9 @@
       ],
       "parameters": {
         "mode": "runOnceForAllItems",
-        "jsCode": "// Decides what happens to this email in Gmail, the review alert and the trial copy facts.\n// FILED: stored now, or already filed and this is SIMBA's verified email or a forward of it.\n// REVIEW: everything else; a person must check it.\n// Labels are given by NAME in Intake Settings; the next steps find them in Gmail or create them.\n// FILED gets the source label and is archived (only the INBOX label is removed). REVIEW gets the source label\n// and the review label and stays in the inbox. Nothing is ever marked read, deleted, trashed or unlabelled.\n// The review alert (XB Ops Alert Email, system SIMBA-INV) carries reason codes and the last 3 characters of the\n// invoice number and of the Gmail message id only: never an address, link, amount or email text.\nconst settings = $('Intake Settings').first().json;\nconst decision = $('Read And Classify Invoice Email').first().json;\nconst item = $input.first().json;\nconst filed = item.route === 'FILE'\n  || (item.already_filed === true && ['DIRECT_VERIFIED', 'FORWARDED_COPY'].includes(decision.kind));\nconst tail = (value) => {\n  const text = String(value || '').replace(/[^A-Za-z0-9]/g, '');\n  return text ? '...' + text.slice(-3) : 'not found';\n};\nconst gmailTail = tail(decision.gmail_message_id);\nconst invoiceTail = tail(decision.invoice_number);\nconst month = /^\\d{4}-\\d{2}-\\d{2}$/.test(String(decision.issue_date || '')) ? decision.issue_date.slice(0, 7) : 'unknown';\nconst storedNow = item.stored === true && typeof item.drive_file_id === 'string' && item.drive_file_id !== '';\nconst labelNames = filed ? [settings.source_label_name] : [settings.source_label_name, settings.review_label_name];\nlet alert = null;\nif (!filed) {\n  const given = Array.isArray(item.review_reasons) ? item.review_reasons.filter((r) => /^[A-Z_]{1,40}$/.test(r)) : [];\n  const reasons = given.length > 0 ? given : ['ALREADY_IN_DRIVE'];\n  alert = {\n    severity: 'WARN',\n    key: 'needs_review_' + gmailTail.replace(/[^A-Za-z0-9]/g, ''),\n    short: 'needs_review',\n    lines: [\n      'A SIMBA bill needs a person to check it.',\n      'Reason: ' + reasons.join(', '),\n      'Invoice: ' + invoiceTail + ', month ' + month,\n      'Drive: ' + (storedNow ? 'review copy stored in the review folder' : 'nothing new stored'),\n      'Gmail: message ' + gmailTail + ', labelled ' + labelNames.join(' and ') + ', left in the inbox.',\n      'What to do: docs/simba_invoice_intake.md, \"Needs review\".',\n    ],\n  };\n}\nreturn [{ json: {\n  result: filed ? 'FILED' : 'REVIEW',\n  label_names: labelNames,\n  archive: filed,\n  alert,\n  gmail_message_id: decision.gmail_message_id,\n  gmail_tail: gmailTail,\n  invoice_tail: invoiceTail,\n  month,\n  drive_file_id: storedNow ? item.drive_file_id : null,\n} }];\n"
-      }
+        "jsCode": "// Decides what happens to this email in Gmail, the review alert and the trial copy facts.\n// FILED: stored now, or already filed and this is SIMBA's verified email or a forward of it.\n// REVIEW: everything else; a person must check it.\n// Labels are given by NAME in Intake Settings; the next steps find them in Gmail or create them.\n// FILED gets the source label and is archived (only the INBOX label is removed). REVIEW gets the source label\n// and the review label and stays in the inbox. Nothing is ever marked read, deleted, trashed or unlabelled.\n// The review alert (XB Ops Alert Email, system SIMBA-INV) carries reason codes and the last 3 characters of the\n// invoice number and of the Gmail message id only: never an address, link, amount or email text.\nconst settings = $('Intake Settings').first().json;\nconst decision = $('Read And Classify Invoice Email').first().json;\nconst item = $input.first().json;\n// Only a real outcome leads to labels: stored and read back, or a named reason for storing nothing. An item without one\n// means a step before did not run: the email stops, keeps its place and is reported.\nconst known = item.stored === true || (item.store === false\n  && ['ALREADY_FILED', 'ALREADY_IN_DRIVE', 'REVIEW_COPY_EXISTS'].includes(item.skip_reason));\nif (!known) throw new Error('SIMBA intake: no result came from storing the bill. The email was not labelled.');\nconst filed = item.route === 'FILE'\n  || (item.already_filed === true && ['DIRECT_VERIFIED', 'FORWARDED_COPY'].includes(decision.kind));\nconst tail = (value) => {\n  const text = String(value || '').replace(/[^A-Za-z0-9]/g, '');\n  return text ? '...' + text.slice(-3) : 'not found';\n};\nconst gmailTail = tail(decision.gmail_message_id);\nconst invoiceTail = tail(decision.invoice_number);\nconst month = /^\\d{4}-\\d{2}-\\d{2}$/.test(String(decision.issue_date || '')) ? decision.issue_date.slice(0, 7) : 'unknown';\nconst storedNow = item.stored === true && typeof item.drive_file_id === 'string' && item.drive_file_id !== '';\nconst labelNames = filed ? [settings.source_label_name] : [settings.source_label_name, settings.review_label_name];\nlet alert = null;\nif (!filed) {\n  const given = Array.isArray(item.review_reasons) ? item.review_reasons.filter((r) => /^[A-Z_]{1,40}$/.test(r)) : [];\n  const reasons = given.length > 0 ? given : ['ALREADY_IN_DRIVE'];\n  alert = {\n    severity: 'WARN',\n    key: 'needs_review_' + gmailTail.replace(/[^A-Za-z0-9]/g, ''),\n    short: 'needs_review',\n    lines: [\n      'A SIMBA bill needs a person to check it.',\n      'Reason: ' + reasons.join(', '),\n      'Invoice: ' + invoiceTail + ', month ' + month,\n      'Drive: ' + (storedNow ? 'review copy stored in the review folder' : 'nothing new stored'),\n      'Gmail: message ' + gmailTail + ', labelled ' + labelNames.join(' and ') + ', left in the inbox.',\n      'What to do: docs/simba_invoice_intake.md, \"Needs review\".',\n    ],\n  };\n}\nreturn [{ json: {\n  result: filed ? 'FILED' : 'REVIEW',\n  label_names: labelNames,\n  archive: filed,\n  alert,\n  gmail_message_id: decision.gmail_message_id,\n  gmail_tail: gmailTail,\n  invoice_tail: invoiceTail,\n  month,\n  drive_file_id: storedNow ? item.drive_file_id : null,\n} }];\n"
+      },
+      "onError": "continueErrorOutput"
     },
     {
       "id": "00000000-0000-4244-8000-000000000034",
@@ -1027,7 +1044,8 @@
       ],
       "parameters": {
         "jsCode": "// Finds the Gmail labels this email needs, by name (exact, ignoring case, as Gmail does). Each missing one\n// is created next, one item per name. A failed or unclear label list stops labelling for this email only:\n// filing is already done, and \"Report Failures\" fails the run at the end so it is seen.\nconst choose = $('Choose Label').first().json;\nconst listed = $input.all().map((item) => item.json || {});\nconst stop = (code) => [{ json: { create: false, labels_ok: false, label_error: code } }];\nif (listed.length === 0 || listed.some((label) => label.error !== undefined\n  || typeof label.id !== 'string' || typeof label.name !== 'string')) return stop('label_list_failed');\nconst found = {};\nfor (const name of choose.label_names) {\n  const matches = listed.filter((label) => label.name.toLowerCase() === name.toLowerCase());\n  if (matches.length > 1) return stop('label_name_unclear');\n  if (matches.length === 1) {\n    if (matches[0].type === 'system') return stop('label_name_is_system');\n    found[name] = matches[0].id;\n  }\n}\nconst missing = choose.label_names.filter((name) => !found[name]);\nif (missing.length === 0) {\n  return [{ json: { create: false, labels_ok: true, label_ids: choose.label_names.map((name) => found[name]) } }];\n}\nreturn missing.map((name) => ({ json: { create: true, name, found } }));\n"
-      }
+      },
+      "onError": "continueErrorOutput"
     },
     {
       "id": "00000000-0000-4244-8117-000000000003",
@@ -1091,7 +1109,8 @@
       ],
       "parameters": {
         "jsCode": "// Puts the label ids together: the ones found, plus Gmail's answer for each label just created. A create\n// that failed (or answered with another name) stops labelling for this email only; nothing is undone.\nconst choose = $('Choose Label').first().json;\nconst rows = $input.all().map((item) => item.json || {});\nif (rows.length === 1 && rows[0].create === false) return [{ json: rows[0] }];\nconst asked = $('Match Label Names').all().map((item) => item.json);\nconst fail = [{ json: { labels_ok: false, label_error: 'label_create_failed' } }];\nif (rows.length !== asked.length || asked.length === 0) return fail;\nconst found = Object.assign({}, asked[0].found);\nfor (let i = 0; i < rows.length; i += 1) {\n  const made = rows[i];\n  if (made.error !== undefined || typeof made.id !== 'string' || made.id === ''\n    || String(made.name || '').toLowerCase() !== asked[i].name.toLowerCase()) return fail;\n  found[asked[i].name] = made.id;\n}\nif (!choose.label_names.every((name) => typeof found[name] === 'string')) return fail;\nreturn [{ json: { labels_ok: true, label_ids: choose.label_names.map((name) => found[name]) } }];\n"
-      }
+      },
+      "onError": "continueErrorOutput"
     },
     {
       "id": "00000000-0000-4244-8117-000000000006",
@@ -1216,7 +1235,8 @@
       ],
       "parameters": {
         "jsCode": "// Closes the Gmail step for this email. A failure noted before is kept. A success is checked against\n// Gmail's own answer: every label is on the message and, for a filed email, INBOX is gone (archived).\nconst choose = $('Choose Label').first().json;\nconst input = $input.first().json || {};\nif (input.label_failed === true || input.archive_failed === true) {\n  return [{ json: { label_failed: input.label_failed === true, archive_failed: input.archive_failed === true,\n    archived: false, mailbox_code: String(input.mailbox_code || '') } }];\n}\nconst ids = $('Collect Label Ids').first().json.label_ids;\nconst now = Array.isArray(input.labelIds) ? input.labelIds : null;\nif (!now || !ids.every((id) => now.includes(id))) {\n  return [{ json: { label_failed: true, archive_failed: false, archived: false, mailbox_code: 'label_not_confirmed' } }];\n}\nif (choose.archive === true && now.includes('INBOX')) {\n  return [{ json: { label_failed: false, archive_failed: true, archived: false, mailbox_code: 'archive_not_confirmed' } }];\n}\nreturn [{ json: { label_failed: false, archive_failed: false, archived: choose.archive === true, mailbox_code: '' } }];\n"
-      }
+      },
+      "onError": "continueErrorOutput"
     },
     {
       "id": "00000000-0000-4244-8000-000000000045",
@@ -1383,7 +1403,8 @@
       ],
       "parameters": {
         "jsCode": "// Trial copy (owner, 8 Dec 2026): while the intake is on trial, every SIMBA invoice email it acts on sends one\n// INTAKE_TRIAL notice through XB Accounts Notice Email, which always sends that kind to its test recipient (the\n// operations inbox), never to staff. The shape is fixed by that workflow (anything else is rejected, no email):\n// ref trial:simba-<full Gmail message id>, short \"SIMBA <FILED|REVIEW> <MON YYYY|month unknown>\", and exactly\n// six lines: source, result, month, the last 3 characters of the invoice number, the Drive link of a new file\n// (or none), the last 3 characters of the Gmail message id. Never an amount, address or email text.\n// The ref names this one email, so the notice's duplicate check sends one copy per email.\n// Stop the copies with trial_copy = false in Intake Settings.\nconst choose = $('Choose Label').first().json;\nconst MONTHS = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];\nconst ym = /^(\\d{4})-(\\d{2})$/.exec(String(choose.month || ''));\nconst monthNo = ym ? Number(ym[2]) : 0;\nconst month = monthNo >= 1 && monthNo <= 12 ? MONTHS[monthNo - 1] + ' ' + ym[1] : 'unknown';\nconst gmailId = String(choose.gmail_message_id || '').toLowerCase();\nconst invoice = String(choose.invoice_tail || '').replace(/^\\.\\.\\./, '').replace(/[^A-Za-z0-9]/g, '').slice(-3);\nconst driveId = String(choose.drive_file_id || '');\nconst drive = /^[A-Za-z0-9_-]{10,100}$/.test(driveId) ? 'https://drive.google.com/file/d/' + driveId + '/view' : 'none';\nreturn [{ json: {\n  kind: 'INTAKE_TRIAL',\n  ref: 'trial:simba-' + gmailId,\n  short: 'SIMBA ' + choose.result + ' ' + (month === 'unknown' ? 'month unknown' : month),\n  lines: [\n    'Source: SIMBA',\n    'Result: ' + choose.result,\n    'Month: ' + month,\n    'Invoice number: ' + (invoice && choose.invoice_tail !== 'not found' ? '...' + invoice : 'none'),\n    'Drive file: ' + drive,\n    'Gmail message: ...' + gmailId.slice(-3),\n  ],\n} }];\n"
-      }
+      },
+      "onError": "continueErrorOutput"
     },
     {
       "id": "00000000-0000-4244-8117-000000000018",
@@ -1472,8 +1493,9 @@
         400
       ],
       "parameters": {
-        "jsCode": "// Closes one handled email for \"Report Failures\": what the Gmail step, the review alert and the trial copy\n// did. Each answer is read only from a step that ran for this email (the same rules that chose the steps).\n// XB Ops Alert Email answers { ok, outcome, code }; XB Accounts Notice Email answers { outcome, reason }.\nconst settings = $('Intake Settings').first().json;\nconst choose = $('Choose Label').first().json;\nconst mailbox = $('Mailbox Done').first().json;\nconst word = (value) => (typeof value === 'string' && /^[A-Za-z0-9_]{1,40}$/.test(value) ? value : 'none');\nlet alertFailed = false;\nlet alertCode = '';\nif (choose.alert !== null) {\n  const answer = $('Send Review Alert').first().json || {};\n  alertFailed = answer.ok !== true;\n  alertCode = alertFailed ? word(answer.outcome) + ':' + word(answer.code) : '';\n}\nlet trialFailed = false;\nlet trialCode = '';\nif (settings.trial_copy === true) {\n  const answer = $input.first().json || {};\n  const sent = answer.outcome === 'sent' || (answer.outcome === 'held' && answer.reason === 'NOTICE_DUPLICATE');\n  trialFailed = !sent;\n  trialCode = trialFailed ? word(answer.outcome) + ':' + word(answer.reason) : '';\n}\nreturn [{ json: {\n  gmail_message_id: choose.gmail_message_id,\n  result: choose.result,\n  archived: mailbox.archived === true,\n  label_failed: mailbox.label_failed === true,\n  archive_failed: mailbox.archive_failed === true,\n  mailbox_code: mailbox.mailbox_code,\n  alert_failed: alertFailed,\n  alert_code: alertCode,\n  trial_failed: trialFailed,\n  trial_code: trialCode,\n} }];\n"
-      }
+        "jsCode": "// Closes one handled email for \"Report Failures\": what the Gmail step, the review alert and the trial copy\n// did. Each answer is read only from a step that ran for this email (the same rules that chose the steps).\n// XB Ops Alert Email answers { ok, outcome, code }; XB Accounts Notice Email answers { outcome, reason }.\nconst settings = $('Intake Settings').first().json;\nconst choose = $('Choose Label').first().json;\nconst mailbox = $('Mailbox Done').first().json;\nif (typeof mailbox.archived !== 'boolean') throw new Error('SIMBA intake: the labels of this email were not confirmed.');\nconst word = (value) => (typeof value === 'string' && /^[A-Za-z0-9_]{1,40}$/.test(value) ? value : 'none');\nlet alertFailed = false;\nlet alertCode = '';\nif (choose.alert !== null) {\n  const answer = $('Send Review Alert').first().json || {};\n  alertFailed = answer.ok !== true;\n  alertCode = alertFailed ? word(answer.outcome) + ':' + word(answer.code) : '';\n}\nlet trialFailed = false;\nlet trialCode = '';\nif (settings.trial_copy === true) {\n  const answer = $input.first().json || {};\n  const sent = answer.outcome === 'sent' || (answer.outcome === 'held' && answer.reason === 'NOTICE_DUPLICATE');\n  trialFailed = !sent;\n  trialCode = trialFailed ? word(answer.outcome) + ':' + word(answer.reason) : '';\n}\nreturn [{ json: {\n  gmail_message_id: choose.gmail_message_id,\n  result: choose.result,\n  archived: mailbox.archived === true,\n  label_failed: mailbox.label_failed === true,\n  archive_failed: mailbox.archive_failed === true,\n  mailbox_code: mailbox.mailbox_code,\n  alert_failed: alertFailed,\n  alert_code: alertCode,\n  trial_failed: trialFailed,\n  trial_code: trialCode,\n} }];\n"
+      },
+      "onError": "continueErrorOutput"
     },
     {
       "id": "00000000-0000-4244-8000-000000000030",
@@ -1482,11 +1504,11 @@
       "typeVersion": 1,
       "position": [
         -40,
-        -600
+        -640
       ],
       "parameters": {
-        "content": "# SIMBA invoices: email to Google Drive\n\n- Checks the intake mailbox every minute for SIMBA invoice emails and forwarded copies, one email at a time. GitHub notifications and a colleague's reply (Re:) that only quotes a bill are left alone; to hand over a bill, forward it.\n- Files the invoice PDF in the folder of the bill's own year only when Gmail confirms the email really came from SIMBA (its domain and Amazon SES), the subject says \"SIMBA Invoice\", it was addressed to the intake mailbox, and the PDF shows the invoice number and one of our account numbers. The account number says Broadband or Mobile, which goes in the file name.\n- Everything uncertain goes to the review folder (inside the parent folder, created when missing): forwarded copies, mail addressed to someone else, missing details, another customer's account, an unreadable or unsafe PDF, or a PDF that cannot be downloaded. Each one sends a review alert email (XB Ops Alert Email, system SIMBA-INV).\n- After the file is stored, the email gets Gmail labels by name: Automation/SIMBA always, plus Automation/Needs review when a person must check it. Missing labels are created. A filed email is archived (only INBOX is removed); a review email stays in the inbox. Nothing is marked read, deleted or unlabelled.\n- Trial copy: while `trial_copy` is true, every email acted on sends one INTAKE_TRIAL notice (XB Accounts Notice Email) to the operations inbox: result, month, invoice and Gmail id endings, Drive link. No amounts.\n- No folder ready for the bill's year: nothing is stored, one alert says what to create, and the email waits under its own label until the next morning's look.\n- A label, archive, alert or trial copy failure never undoes filing; it fails the run at the end so it is seen.\n- No AI reads the email or PDF. The PDF is only downloaded from SIMBA's PDF host, checked for active content, and its text is read; it is never opened or run.\n- Drive file properties are the duplicate record, so the same invoice is never filed twice.\n- Any other failure in a run stops it; the error workflow sends one SIMBA-INV alert email. It must be published (active) for that.\n- A failed Gmail Trigger poll (for example an expired Gmail credential) creates no run and no alert; n8n only logs it. The daily mailbox check below catches it within a day.\n- Optional in Intake Settings: `review_folder_name` (default SIMBA Needs Review), `source_label_name` (default Automation/SIMBA), `review_label_name` (default Automation/Needs review), `waiting_label_name` (default Automation/SIMBA/Waiting for year folder), `trial_copy` (true or false).\n\n## Required manual configuration:\n\n- **Intake Settings**\n  - `bills_parent_folder_id`: Drive folder that holds the folder of every year.\n  - `year_folder_path`: the way from it to one year's folder, for example `{YYYY}/Bills`.\n  - `intake_recipients`: the address SIMBA sends our bills to (more than one allowed, comma separated).\n  - `broadband_account_numbers`: our SIMBA broadband account number(s), as printed on the bill.\n  - `mobile_account_numbers`: our SIMBA mobile account number(s), as printed on the bill.\n- **Send Review Alert** and **Send Waiting Alert**\n  - `Workflow`: the id of XB Ops Alert Email.\n- **Send Trial Copy**\n  - `Workflow`: the id of XB Accounts Notice Email.\n- **Workflow settings**\n  - `Error workflow`: SIMBA Invoices - Error Alert.\n",
-        "height": 980,
+        "content": "# SIMBA invoices: email to Google Drive\n\n- Checks the intake mailbox every minute for SIMBA invoice emails and forwarded copies, one email at a time, oldest first. GitHub notifications and a colleague's reply (Re:) that only quotes a bill are left alone; to hand over a bill, forward it.\n- Files the invoice PDF in the folder of the bill's own year only when Gmail confirms the email really came from SIMBA (its domain and Amazon SES), the subject says \"SIMBA Invoice\", it was addressed to the intake mailbox, and the PDF shows the invoice number and one of our account numbers. The account number says Broadband or Mobile, which goes in the file name.\n- Everything uncertain goes to the review folder (inside the parent folder, created when missing): forwarded copies, mail addressed to someone else, missing details, another customer's account, an unreadable or unsafe PDF, or a PDF that cannot be downloaded. Each one sends a review alert email (XB Ops Alert Email, system SIMBA-INV).\n- After the file is stored, the email gets Gmail labels by name: Automation/SIMBA always, plus Automation/Needs review when a person must check it. Missing labels are created. A filed email is archived (only INBOX is removed); a review email stays in the inbox. Nothing is marked read, deleted or unlabelled.\n- Trial copy: while `trial_copy` is true, every email acted on sends one INTAKE_TRIAL notice (XB Accounts Notice Email) to the operations inbox: result, month, invoice and Gmail id endings, Drive link. No amounts.\n- No folder ready for the bill's year: nothing is stored, one alert says what to create, and the email waits under its own label until the next morning's look.\n- A label, archive, alert or trial copy failure never undoes filing; it fails the run at the end so it is seen.\n- No AI reads the email or PDF. The PDF is only downloaded from SIMBA's PDF host, checked for active content, and its text is read; it is never opened or run.\n- Drive file properties are the duplicate record, so the same bill is never filed twice. A second SIMBA email with the same invoice number is filed as ` (2)` when its PDF is different (a corrected bill). A stored PDF counts only when Google's checksum matches the fingerprint kept with it.\n- An email that cannot be handled never stops the others: it is noted, and after the last email the run fails and the error workflow sends one SIMBA-INV alert email that names them. The error workflow must be published (active) for that.\n- A failed Gmail Trigger poll (for example an expired Gmail credential) creates no run and no alert; n8n only logs it. The daily mailbox check below catches it within a day.\n- Optional in Intake Settings: `review_folder_name` (default SIMBA Needs Review), `source_label_name` (default Automation/SIMBA), `review_label_name` (default Automation/Needs review), `waiting_label_name` (default Automation/SIMBA/Waiting for year folder), `trial_copy` (true or false).\n\n## Required manual configuration:\n\n- **Intake Settings**\n  - `bills_parent_folder_id`: Drive folder that holds the folder of every year.\n  - `year_folder_path`: the way from it to one year's folder, for example `{YYYY}/Bills`.\n  - `intake_recipients`: the address SIMBA sends our bills to (more than one allowed, comma separated).\n  - `broadband_account_numbers`: our SIMBA broadband account number(s), as printed on the bill.\n  - `mobile_account_numbers`: our SIMBA mobile account number(s), as printed on the bill.\n- **Send Review Alert** and **Send Waiting Alert**\n  - `Workflow`: the id of XB Ops Alert Email.\n- **Send Trial Copy**\n  - `Workflow`: the id of XB Accounts Notice Email.\n- **Workflow settings**\n  - `Error workflow`: SIMBA Invoices - Error Alert.\n",
+        "height": 1020,
         "width": 980
       }
     },
@@ -1592,7 +1614,7 @@
       "parameters": {
         "width": 560,
         "height": 300,
-        "content": "# Daily mailbox check and daily look\n\n- Every day at 08:00 SGT, reads the intake mailbox once with the same Gmail credential as the trigger. It reads only the message count; no email is opened.\n- The Gmail Trigger does not fail a run when its own poll fails (n8n only writes the server log), so an expired or revoked Gmail credential would otherwise stop filing silently.\n- Then looks for emails that wait for their year folder and handles them again.\n- If a read fails, the run fails and the error workflow sends one SIMBA-INV alert email.\n"
+        "content": "# Daily mailbox check and daily look\n\n- Every day at 08:00 SGT, reads the intake mailbox once with the same Gmail credential as the trigger. It reads only the message count; no email is opened.\n- The Gmail Trigger does not fail a run when its own poll fails (n8n only writes the server log), so an expired or revoked Gmail credential would otherwise stop filing silently.\n- Then looks for emails that wait for their year folder and handles them again, oldest first. One that stops, or does not get its labels, keeps the waiting label for the next morning.\n- If a read fails, the run fails and the error workflow sends one SIMBA-INV alert email.\n"
       }
     },
     {
@@ -1607,7 +1629,8 @@
       "parameters": {
         "mode": "runOnceForAllItems",
         "jsCode": "\n// Which folder does this bill belong in? The folder of the bill's OWN year (the \"Issued On\" date in the email),\n// never the year of the day the email arrives: a December bill that comes in January goes into December's year.\n// year_folder_path in Intake Settings is the way from the parent folder down to it; {YYYY} becomes the year.\nconst settings = $('Intake Settings').first().json;\nconst bill = $('Decide Whether To Store').first(0).json;\nconst month = String(bill.issue_date || '').slice(0, 7);\nif (!/^20\\d{2}-(?:0[1-9]|1[0-2])$/.test(month)) {\n  throw new Error('SIMBA intake: the bill has no clear month, so its year folder is unknown. Nothing was stored; check the n8n execution.');\n}\nconst year = month.slice(0, 4);\nconst parent = settings.bills_parent_folder_id.trim();\nconst names = settings.year_folder_path.split('/').map((name) => name.split('{YYYY}').join(year));\n// One search finds every folder on the way; \"Pick Year Folder\" then walks down from the parent.\nconst query = \"mimeType = 'application/vnd.google-apps.folder' and trashed = false and (('\" + parent + \"' in parents and name = '\"\n  + names[0] + \"')\" + names.slice(1).map((name) => \" or name = '\" + name + \"'\").join('') + ')';\nreturn [{ json: { gmail_message_id: bill.gmail_message_id, month, year, parent_id: parent, names, query,\n  waiting_label: settings.waiting_label_name.trim() } }];\n"
-      }
+      },
+      "onError": "continueErrorOutput"
     },
     {
       "id": "00000000-0000-4244-8244-000000000004",
@@ -1654,7 +1677,8 @@
       },
       "retryOnFail": true,
       "maxTries": 3,
-      "waitBetweenTries": 5000
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput"
     },
     {
       "id": "00000000-0000-4244-8244-000000000005",
@@ -1721,7 +1745,8 @@
       },
       "retryOnFail": true,
       "maxTries": 3,
-      "waitBetweenTries": 5000
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput"
     },
     {
       "id": "00000000-0000-4244-8244-000000000006",
@@ -1734,8 +1759,9 @@
       ],
       "parameters": {
         "mode": "runOnceForAllItems",
-        "jsCode": "\n// Walks from the parent folder down to the folder of the bill's year. Exactly one folder must match at every\n// level, and this Google account must be able to add files to the last one. Anything else is a waiting bill, not\n// a guess: nothing is stored, one alert says what to do, and the email is looked at again every morning.\n// Only a Google Drive fault (no answer, or an incomplete search) stops the run.\nconst FOLDER = 'application/vnd.google-apps.folder';\nconst plan = $('Plan Year Folder').first(0).json;\nlet opened = null;\ntry {\n  opened = $('Open Parent Folder').first(0).json; // 0 = the normal output\n} catch (error) {\n  opened = null;\n}\nconst search = $input.first().json;\nconst fault = (text) => new Error('SIMBA intake: ' + text + ' Nothing was stored; check the Google Drive credential and the n8n execution.');\nconst wait = (problem, place) => [{ json: { folder_ready: false, problem, place, year: plan.year } }];\n// Google also answers 403 when it is asked too often; that is a fault to retry, not a missing right.\nif (!opened || ![200, 403, 404].includes(opened.statusCode) || /rateLimit/i.test(JSON.stringify((opened.body || {}).error || ''))) {\n  throw fault('Google Drive did not answer for the parent folder (HTTP ' + (opened && opened.statusCode) + ').');\n}\nconst parent = opened.body;\nif (opened.statusCode !== 200 || !parent || parent.id !== plan.parent_id || parent.mimeType !== FOLDER || parent.trashed === true) {\n  return wait('PARENT_NOT_OPEN', '');\n}\nif (!search || search.statusCode !== 200 || !search.body || !Array.isArray(search.body.files)\n  || search.body.incompleteSearch === true || search.body.nextPageToken) {\n  throw fault('Google Drive search for the year folder failed or was incomplete (HTTP ' + (search && search.statusCode) + ').');\n}\nlet here = parent.id;\nlet folder = null;\nconst place = [];\nfor (const name of plan.names) {\n  place.push(name);\n  const found = search.body.files.filter((file) => file && typeof file.id === 'string' && file.name === name\n    && file.mimeType === FOLDER && file.trashed !== true && Array.isArray(file.parents) && file.parents.includes(here));\n  if (found.length === 0) return wait('FOLDER_MISSING', place.join('/'));\n  if (found.length > 1) return wait('FOLDER_TWICE', place.join('/'));\n  folder = found[0];\n  here = folder.id;\n}\nif (!folder.capabilities || folder.capabilities.canAddChildren !== true) return wait('FOLDER_READ_ONLY', place.join('/'));\nreturn [{ json: { folder_ready: true, folder_id: here, year: plan.year } }];\n"
-      }
+        "jsCode": "\n// Walks from the parent folder down to the folder of the bill's year. Exactly one folder must match at every\n// level, and this Google account must be able to add files to the last one. Anything else is a waiting bill, not\n// a guess: nothing is stored, one alert says what to do, and the email is looked at again every morning.\n// Only a Google Drive fault (no answer, or an incomplete search) stops this email.\nconst FOLDER = 'application/vnd.google-apps.folder';\nconst plan = $('Plan Year Folder').first(0).json;\nlet opened = null;\ntry {\n  opened = $('Open Parent Folder').first(0).json; // 0 = the normal output\n} catch (error) {\n  opened = null;\n}\nconst search = $input.first().json;\nif (!Array.isArray(plan.names)) throw new Error('SIMBA intake: the year folder was not planned. Nothing was stored.');\nconst fault = (text) => new Error('SIMBA intake: ' + text + ' Nothing was stored; check the Google Drive credential and the n8n execution.');\nconst wait = (problem, place) => [{ json: { folder_ready: false, problem, place, year: plan.year } }];\n// Google also answers 403 when it is asked too often; that is a fault to retry, not a missing right.\nif (!opened || ![200, 403, 404].includes(opened.statusCode) || /rateLimit/i.test(JSON.stringify((opened.body || {}).error || ''))) {\n  throw fault('Google Drive did not answer for the parent folder (HTTP ' + (opened && opened.statusCode) + ').');\n}\nconst parent = opened.body;\nif (opened.statusCode !== 200 || !parent || parent.id !== plan.parent_id || parent.mimeType !== FOLDER || parent.trashed === true) {\n  return wait('PARENT_NOT_OPEN', '');\n}\nif (!search || search.statusCode !== 200 || !search.body || !Array.isArray(search.body.files)\n  || search.body.incompleteSearch === true || search.body.nextPageToken) {\n  throw fault('Google Drive search for the year folder failed or was incomplete (HTTP ' + (search && search.statusCode) + ').');\n}\nlet here = parent.id;\nlet folder = null;\nconst place = [];\nfor (const name of plan.names) {\n  place.push(name);\n  const found = search.body.files.filter((file) => file && typeof file.id === 'string' && file.name === name\n    && file.mimeType === FOLDER && file.trashed !== true && Array.isArray(file.parents) && file.parents.includes(here));\n  if (found.length === 0) return wait('FOLDER_MISSING', place.join('/'));\n  if (found.length > 1) return wait('FOLDER_TWICE', place.join('/'));\n  folder = found[0];\n  here = folder.id;\n}\nif (!folder.capabilities || folder.capabilities.canAddChildren !== true) return wait('FOLDER_READ_ONLY', place.join('/'));\nreturn [{ json: { folder_ready: true, folder_id: here, year: plan.year } }];\n"
+      },
+      "onError": "continueErrorOutput"
     },
     {
       "id": "00000000-0000-4244-8244-000000000008",
@@ -1834,7 +1860,8 @@
       },
       "retryOnFail": true,
       "maxTries": 3,
-      "waitBetweenTries": 5000
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput"
     },
     {
       "id": "00000000-0000-4244-8244-000000000011",
@@ -1865,7 +1892,8 @@
       },
       "retryOnFail": true,
       "maxTries": 3,
-      "waitBetweenTries": 5000
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput"
     },
     {
       "id": "00000000-0000-4244-8244-000000000012",
@@ -1879,7 +1907,8 @@
       "parameters": {
         "mode": "runOnceForAllItems",
         "jsCode": "\n// The bill waits: check that Gmail put the waiting label on the email, then build the one alert that says what to do.\n// Several bills waiting for the same folder share the alert's key, so XB Ops Alert Email sends one email.\nconst plan = $('Plan Year Folder').first(0).json;\nconst pick = $('Pick Year Folder').first(0).json;\nconst answer = $input.first().json;\nlet label = null;\ntry {\n  label = $('Read Labels For Waiting Bill').first(0).json.labels\n    .find((item) => item.type === 'user' && item.name.toLowerCase() === plan.waiting_label.toLowerCase());\n} catch (error) {\n  label = null;\n}\nif (!label || !answer || answer.id !== plan.gmail_message_id || !Array.isArray(answer.labelIds) || !answer.labelIds.includes(label.id)) {\n  throw new Error('SIMBA intake: the year folder is not ready and the email could not be labelled as waiting. Nothing was stored; put that label on the email by hand so the next morning tries again, or file the bill by hand.');\n}\nconst TODO = {\n  PARENT_NOT_OPEN: 'share the parent folder (bills_parent_folder_id in Intake Settings) as Editor with the Google account of this workflow, or correct that setting. It could not be opened.',\n  FOLDER_MISSING: 'create this folder inside the parent folder, with exactly this name: ' + pick.place,\n  FOLDER_TWICE: 'keep one folder and rename the other. There is more than one with this name in the parent folder: ' + pick.place,\n  FOLDER_READ_ONLY: 'give the Google account of this workflow Editor access to this folder in the parent folder: ' + pick.place,\n};\nconst key = 'year_folder_' + plan.year + '_' + pick.problem.toLowerCase();\nreturn [{ json: { alert: { severity: 'WARN', key, short: key, lines: [\n  'A SIMBA bill is not filed yet: the folder for ' + plan.year + ' is not ready. Nothing was stored.',\n  'What to do: ' + TODO[pick.problem],\n  'Bill month ' + plan.month + '. Gmail message ...' + String(plan.gmail_message_id).slice(-3) + ', labelled ' + plan.waiting_label + ', left in the inbox.',\n  'Nothing else is needed. Waiting emails are looked at again every morning (08:00) and filed once the folder is ready.',\n  'More: docs/simba_invoice_intake.md, \"Year folders\".',\n] } } }];\n"
-      }
+      },
+      "onError": "continueErrorOutput"
     },
     {
       "id": "00000000-0000-4244-8244-000000000013",
@@ -1981,7 +2010,8 @@
       "parameters": {
         "mode": "runOnceForAllItems",
         "jsCode": "\n// XB Ops Alert Email answers { ok, outcome, code }; ok also covers a repeat it folded. The email stays labelled as waiting.\nconst answer = $input.first() ? $input.first().json || {} : {};\nif (answer.ok !== true) {\n  throw new Error('SIMBA intake: a bill waits for its year folder, but the alert about it was not sent. Check XB Ops Alert Email and its id on Send Waiting Alert.');\n}\nreturn [{ json: { gmail_message_id: $('Plan Year Folder').first(0).json.gmail_message_id, still_waiting: true } }];\n"
-      }
+      },
+      "onError": "continueErrorOutput"
     },
     {
       "id": "00000000-0000-4244-8244-000000000016",
@@ -2091,7 +2121,7 @@
       ],
       "parameters": {
         "mode": "runOnceForAllItems",
-        "jsCode": "\n// Daily look, last step, after every waiting email was handled: the ones that no longer wait (filed, or handed to a\n// person for review) lose the waiting label. If the run stopped before this, they keep it and are looked at again\n// tomorrow; the duplicate check then stores nothing twice.\nif (typeof $('Intake Settings').first().json.id === 'string') return []; // a new email, not the daily look\nconst still = new Set($input.all().filter((item) => item.json.still_waiting === true)\n  .map((item) => String(item.json.gmail_message_id).toLowerCase()));\nconst labelId = $('Find Waiting Label').first(0).json.label_id;\nreturn $('List Waiting Emails').all(0).map((item) => item.json.id)\n  .filter((id) => !still.has(String(id).toLowerCase())).map((id) => ({ json: { id, label_id: labelId } }));\n"
+        "jsCode": "\n// Daily look, last step, after every waiting email was handled: only those that came back finished (filed, or\n// handed to a person for review) lose the waiting label. One that still waits, stopped, did not get its labels, or did\n// not come back at all keeps it and is looked at again tomorrow; the duplicate check then stores nothing twice.\nif (typeof $('Intake Settings').first().json.id === 'string') return []; // a new email, not the daily look\nconst KEEP = ['still_waiting', 'stopped', 'label_failed', 'archive_failed'];\nconst finished = new Set($input.all().map((item) => item.json || {}).filter((json) => typeof json.gmail_message_id === 'string'\n  && !KEEP.some((flag) => json[flag] === true)).map((json) => json.gmail_message_id.toLowerCase()));\nconst labelId = $('Find Waiting Label').first(0).json.label_id;\nreturn $('List Waiting Emails').all(0).map((item) => item.json.id)\n  .filter((id) => finished.has(String(id).toLowerCase())).map((id) => ({ json: { id, label_id: labelId } }));\n"
       }
     },
     {
@@ -2123,7 +2153,8 @@
       },
       "retryOnFail": true,
       "maxTries": 3,
-      "waitBetweenTries": 5000
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput"
     },
     {
       "id": "00000000-0000-4244-8244-000000000022",
@@ -2135,10 +2166,63 @@
         -260
       ],
       "parameters": {
-        "content": "# The folder of the bill's own year\n\n- The year comes from the bill (its \"Issued On\" date), never from the day the email arrives.\n- `year_folder_path` is the way from the parent folder to it, with `{YYYY}` where the year goes. Exactly one folder must match at every level, and this Google account must be able to add files to it.\n- Not ready (missing, two with the same name, or no access): nothing is stored. The email gets the waiting label and stays in the inbox, and one WARN alert says what to do.\n- Every morning (08:00 SGT) the waiting emails go through the same steps again. Once handled, they lose the waiting label.\n- Each January a person creates the folder of the new year. Nothing in this workflow changes.\n",
+        "content": "# The folder of the bill's own year\n\n- The year comes from the bill (its \"Issued On\" date), never from the day the email arrives.\n- `year_folder_path` is the way from the parent folder to it, with `{YYYY}` where the year goes. Exactly one folder must match at every level, and this Google account must be able to add files to it.\n- Not ready (missing, two with the same name, or no access): nothing is stored. The email gets the waiting label and stays in the inbox, and one WARN alert says what to do.\n- Every morning (08:00 SGT) the waiting emails go through the same steps again. Once filed and labelled, they lose the waiting label.\n- Each January a person creates the folder of the new year. Nothing in this workflow changes.\n",
         "height": 420,
         "width": 1060
       }
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "\n// Gmail lists the newest email first. Handle the oldest first, so that when a bill and its corrected version come\n// together (or both waited for their year folder), the first one keeps the plain name.\nreturn $input.all().slice().sort((a, b) => Number(a.json.internalDate) - Number(b.json.internalDate));\n"
+      },
+      "id": "00000000-0000-4244-8244-000000000023",
+      "name": "Oldest Email First",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        600
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "\n// One email could not be handled. Note which one and at which step, and go on with the next: Report Failures fails the run\n// after the last email, so the error workflow sends one alert. A waiting email keeps its waiting label and is tried again\n// tomorrow. The error text, which can quote data, goes no further. The email's id comes from the loop: the step that\n// failed may not have reached it.\nreturn [{ json: { gmail_message_id: $('One Email At A Time').first(1).json.id, stopped: true, stopped_at: $prevNode.name } }];\n"
+      },
+      "id": "00000000-0000-4244-8244-000000000024",
+      "name": "Note Stopped Email",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1760,
+        960
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "00000000-0000-4244-8244-000000000025",
+              "name": "waiting_label_stayed_on",
+              "value": true,
+              "type": "boolean"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "00000000-0000-4244-8244-000000000026",
+      "name": "Waiting Label Stayed On",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        1440,
+        -140
+      ],
+      "notesInFlow": true,
+      "notes": "Report Failures sees that this step ran and says so in the alert."
     }
   ],
   "connections": {
@@ -2195,6 +2279,13 @@
             "type": "main",
             "index": 0
           }
+        ],
+        [
+          {
+            "node": "Note Stopped Email",
+            "type": "main",
+            "index": 0
+          }
         ]
       ]
     },
@@ -2203,6 +2294,13 @@
         [
           {
             "node": "Is SIMBA Invoice Email",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Note Stopped Email",
             "type": "main",
             "index": 0
           }
@@ -2235,6 +2333,13 @@
             "type": "main",
             "index": 0
           }
+        ],
+        [
+          {
+            "node": "Note Stopped Email",
+            "type": "main",
+            "index": 0
+          }
         ]
       ]
     },
@@ -2243,6 +2348,13 @@
         [
           {
             "node": "Needs Storing",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Note Stopped Email",
             "type": "main",
             "index": 0
           }
@@ -2329,6 +2441,13 @@
             "type": "main",
             "index": 0
           }
+        ],
+        [
+          {
+            "node": "Note Stopped Email",
+            "type": "main",
+            "index": 0
+          }
         ]
       ]
     },
@@ -2337,6 +2456,13 @@
         [
           {
             "node": "Something To Store",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Note Stopped Email",
             "type": "main",
             "index": 0
           }
@@ -2369,6 +2495,13 @@
             "type": "main",
             "index": 0
           }
+        ],
+        [
+          {
+            "node": "Note Stopped Email",
+            "type": "main",
+            "index": 0
+          }
         ]
       ]
     },
@@ -2377,6 +2510,13 @@
         [
           {
             "node": "Upload File Bytes",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Note Stopped Email",
             "type": "main",
             "index": 0
           }
@@ -2391,6 +2531,13 @@
             "type": "main",
             "index": 0
           }
+        ],
+        [
+          {
+            "node": "Note Stopped Email",
+            "type": "main",
+            "index": 0
+          }
         ]
       ]
     },
@@ -2402,6 +2549,13 @@
             "type": "main",
             "index": 0
           }
+        ],
+        [
+          {
+            "node": "Note Stopped Email",
+            "type": "main",
+            "index": 0
+          }
         ]
       ]
     },
@@ -2410,6 +2564,13 @@
         [
           {
             "node": "Choose Label",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Note Stopped Email",
             "type": "main",
             "index": 0
           }
@@ -2460,6 +2621,13 @@
             "type": "main",
             "index": 0
           }
+        ],
+        [
+          {
+            "node": "Note Stopped Email",
+            "type": "main",
+            "index": 0
+          }
         ]
       ]
     },
@@ -2468,6 +2636,13 @@
         [
           {
             "node": "List Gmail Labels",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Note Stopped Email",
             "type": "main",
             "index": 0
           }
@@ -2511,6 +2686,13 @@
             "type": "main",
             "index": 0
           }
+        ],
+        [
+          {
+            "node": "Note Stopped Email",
+            "type": "main",
+            "index": 0
+          }
         ]
       ]
     },
@@ -2518,25 +2700,32 @@
       "main": [
         [
           {
-            "node": "Review Folder Exists",
-            "type": "main",
-            "index": 0
-          }
-        ]
-      ]
-    },
-    "Review Folder Exists": {
-      "main": [
-        [
-          {
-            "node": "Ready To Upload",
+            "node": "Review Folder Missing",
             "type": "main",
             "index": 0
           }
         ],
         [
           {
+            "node": "Note Stopped Email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Review Folder Missing": {
+      "main": [
+        [
+          {
             "node": "Create Review Folder",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Ready To Upload",
             "type": "main",
             "index": 0
           }
@@ -2551,6 +2740,13 @@
             "type": "main",
             "index": 0
           }
+        ],
+        [
+          {
+            "node": "Note Stopped Email",
+            "type": "main",
+            "index": 0
+          }
         ]
       ]
     },
@@ -2559,6 +2755,13 @@
         [
           {
             "node": "Start Drive Upload",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Note Stopped Email",
             "type": "main",
             "index": 0
           }
@@ -2581,6 +2784,13 @@
         [
           {
             "node": "Label Missing",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Note Stopped Email",
             "type": "main",
             "index": 0
           }
@@ -2621,6 +2831,13 @@
         [
           {
             "node": "Labels Found",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Note Stopped Email",
             "type": "main",
             "index": 0
           }
@@ -2729,6 +2946,13 @@
             "type": "main",
             "index": 0
           }
+        ],
+        [
+          {
+            "node": "Note Stopped Email",
+            "type": "main",
+            "index": 0
+          }
         ]
       ]
     },
@@ -2787,6 +3011,13 @@
             "type": "main",
             "index": 0
           }
+        ],
+        [
+          {
+            "node": "Note Stopped Email",
+            "type": "main",
+            "index": 0
+          }
         ]
       ]
     },
@@ -2806,6 +3037,13 @@
         [
           {
             "node": "One Email At A Time",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Note Stopped Email",
             "type": "main",
             "index": 0
           }
@@ -2838,6 +3076,13 @@
             "type": "main",
             "index": 0
           }
+        ],
+        [
+          {
+            "node": "Note Stopped Email",
+            "type": "main",
+            "index": 0
+          }
         ]
       ]
     },
@@ -2846,6 +3091,13 @@
         [
           {
             "node": "Look For Year Folder",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Note Stopped Email",
             "type": "main",
             "index": 0
           }
@@ -2860,6 +3112,13 @@
             "type": "main",
             "index": 0
           }
+        ],
+        [
+          {
+            "node": "Note Stopped Email",
+            "type": "main",
+            "index": 0
+          }
         ]
       ]
     },
@@ -2868,6 +3127,13 @@
         [
           {
             "node": "Year Folder Ready",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Note Stopped Email",
             "type": "main",
             "index": 0
           }
@@ -2911,6 +3177,13 @@
             "type": "main",
             "index": 0
           }
+        ],
+        [
+          {
+            "node": "Note Stopped Email",
+            "type": "main",
+            "index": 0
+          }
         ]
       ]
     },
@@ -2922,6 +3195,13 @@
             "type": "main",
             "index": 0
           }
+        ],
+        [
+          {
+            "node": "Note Stopped Email",
+            "type": "main",
+            "index": 0
+          }
         ]
       ]
     },
@@ -2930,6 +3210,13 @@
         [
           {
             "node": "Send Waiting Alert",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Note Stopped Email",
             "type": "main",
             "index": 0
           }
@@ -2955,6 +3242,13 @@
             "type": "main",
             "index": 0
           }
+        ],
+        [
+          {
+            "node": "Note Stopped Email",
+            "type": "main",
+            "index": 0
+          }
         ]
       ]
     },
@@ -2962,7 +3256,7 @@
       "main": [
         [
           {
-            "node": "One Email At A Time",
+            "node": "Oldest Email First",
             "type": "main",
             "index": 0
           }
@@ -3002,7 +3296,7 @@
       "main": [
         [
           {
-            "node": "One Email At A Time",
+            "node": "Oldest Email First",
             "type": "main",
             "index": 0
           }
@@ -3025,6 +3319,40 @@
         [
           {
             "node": "Intake Settings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Oldest Email First": {
+      "main": [
+        [
+          {
+            "node": "One Email At A Time",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Note Stopped Email": {
+      "main": [
+        [
+          {
+            "node": "One Email At A Time",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Take Off Waiting Label": {
+      "main": [
+        [],
+        [
+          {
+            "node": "Waiting Label Stayed On",
             "type": "main",
             "index": 0
           }
