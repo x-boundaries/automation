@@ -66,12 +66,14 @@ class SiteGiantOrder:
     returns: int = 0  # how many returns those two are
     refused: bool = False  # the list also has a return that was closed, cancelled or rejected
     closed: int = 0  # Shopee only: how many of those were closed. Shopee may have taken money back for them all the same
+    closed_units: tuple = field(default=(), compare=False)  # units by item of each closed return, one Counter for each
     listed: bool = False  # the list has any return of this order, whatever its status
     buyer_refund: int = 0  # Shopee only: what the buyer got back for the returns that were given back
     platform_voucher: int = 0  # Shopee only: Shopee's own voucher. The buyer paid that much less, and we did not
     coins: int = None  # Shopee only: the same for Shopee coins; None when they are not known
     typed_coins: int = None  # what a person typed for them. Shopee's own file wins over it
     after_payout: tuple = ()  # Shopee only, from its own files: (what, cents) of every line after the payout. SiteGiant lacks them
+    maybe_twice: int = 0  # Shopee only: cents of the deductions in there that another file has on another day. Not in after_payout again
     last_entry: date = None  # Lazada only: the day of its newest entry for this order
     exported: date = field(default=None, compare=False)  # the day of the report it is from, which shows nothing later. None: not known
     # Lazada takes a return back in steps, so its report can hold a part of the sale for a while after the return.
@@ -236,7 +238,7 @@ class SiteGiantFiles(SalesSource):
                         if twice:
                             raise ms.StatementError(f"{name}: order ..{order.number[-4:]} is there twice with different amounts; find out which is right")
                         raise ms.StatementError(f"{name}: an order is in two files with different amounts; keep only the newest export")
-                    orders[key] = replace(order, exported=max(exported, orders[key].exported or exported))
+                    orders[key] = replace(order, exported=max(exported, orders[key].exported or exported), closed_units=_closed_units(returns, key))
         accepted = {key: len({number for number, *_ in lines}) for key, lines in returns[GIVEN_BACK].items()}
         entries = [order.last_entry for order in orders.values() if order.last_entry]
         return SalesData(orders, newest, frozenset(repeated), accepted, max(entries, default=None),
@@ -407,6 +409,13 @@ def _units(returns, key):
     return {"given_back": tuple(given_back.values()), "undecided": undecided, "returns": len(numbers | set(given_back)),
             "refused": key in returns[STANDS] or key in returns[CLOSED], "closed": len({number for number, *_ in returns[CLOSED].get(key, ())}),
             "listed": any(key in lines for lines in returns.values()), "buyer_refund": sum(refunds.values())}
+
+
+def _closed_units(returns, key):
+    closed = {}
+    for number, item, n, *_ in returns[CLOSED].get(key, ()):
+        closed.setdefault(number, Counter())[item] += n
+    return tuple(closed.values())
 
 
 def _shopee_order(row, returns, coins):
