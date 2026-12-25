@@ -542,6 +542,14 @@ class AlertTests(EverybodyTestCase):
                 self.sent = []  # a new day; an alert of yesterday's look is not told again before today's
                 self.assertEqual(self.emailed(self.at(0, 15)), [] if code in (TOO_MANY, TWO_RECORDS) else [code])
 
+    def test_the_morning_alert_is_said_until_midnight_in_singapore(self):
+        self.two_records()
+        self.account(9)
+        self.assertEqual(self.at(5)["alerts"], [TWO_RECORDS])
+        for hour, minute in ((7, 45), (8, 0), (8, 15), (23, 45)):  # at 08:00 a new day begins in UTC, not here
+            with self.subTest(f"{hour:02d}:{minute:02d}"):
+                self.assertEqual(self.at(hour, minute, days=0)["alerts"], [TWO_RECORDS])
+
     def test_two_alerts_of_the_look_on_one_day_are_both_told(self):
         self.crowd()
         self.two_records()
@@ -796,6 +804,22 @@ class FirstLookTests(EverybodyTestCase):
                 self.later(15 * MIN)  # tried again at the next run
                 self.assertEqual((self.pending(person), self.report()["open_count"]), (WAITING, 1))
                 self.assert_nothing_made()
+
+    def test_a_sign_up_whose_old_question_cannot_be_written_gets_no_member_at_six(self):
+        self.world()
+        self.member(f"{local(66)[:4]}*{local(66)[4:]}")  # only the look finds this one
+        self.account(66)
+        self.by_hand(apply=True)
+        self.later(15 * MIN)
+        self.sign_up(66)
+        self.sign_up(99)  # nobody fits: a member at 06:00
+        with self.file_is_read_only():
+            self.at(5)
+            result = self.at(6, days=0)
+        self.assertEqual((result["counts"].get("match_everybody_stopped_by_missed_matches_unreadable"), self.pending(66)), (None, ("PENDING", "missed_match_unrecorded")))
+        self.assertEqual(self.in_use(), {gid(88): sg(88), gid(99): sg(99)})
+        self.at(6, 15, days=0)  # the file can be written again
+        self.assertEqual((self.pending(66), self.report()["open_count"], gid(66) in self.in_use()), (WAITING, 1, False))
 
     def test_a_person_who_signed_up_after_the_last_run_is_no_old_question(self):
         self.world()

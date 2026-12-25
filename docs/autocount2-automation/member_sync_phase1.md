@@ -1423,6 +1423,10 @@ second member. So first:
 - **Answer** the open questions of the sign-ups that wait. They are all in the
   email and under `open` in `missed-matches`; runs count these people as
   `match_question_waiting`.
+- **Look** at the sign-ups that runs still count as `match_everybody_waiting`
+  after the morning's look. They fit a record, but there is no question about
+  them. Link the pair with `match-everybody`, or let staff correct the record,
+  before the setting goes off.
 - **Leave** the old questions of the first look (`backlog` in
   `missed-matches`; there can be hundreds). Nobody waits for them. They stay
   on the private list and can be answered once the setting is on again.
