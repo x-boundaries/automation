@@ -384,6 +384,13 @@ class World:
                 for name, value in cells.items():
                     row[COLUMNS.index(name)] = value
 
+    def cells(self, at, **cells) -> None:
+        """A person fills cells of the row at this place, for rows that share a number or have none."""
+        row = self.data["sheet"]["Stock bills"][1 + at]
+        row.extend([""] * (len(COLUMNS) - len(row)))
+        for name, value in cells.items():
+            row[COLUMNS.index(name)] = value
+
     def approve(self, number="70001") -> str:
         seen = self.row(number)["check_id"]
         self.fill(number, approve=True, approved_check=seen)
@@ -1835,6 +1842,140 @@ class ClosedRowTests(Case):
                         self.assertEqual("IN AUTOCOUNT" if what == "another date" and not how.startswith("2027-03-10") else "CHECK", own["status"])
                         self.assertIn("PI-000001", own["result"] + own["differences"])
 
+    ASIDE = "Another row with this number was set aside (%s). Look at it before this one is approved or keyed."
+
+    def set_aside(self, *suppliers, first=None, **cells) -> World:
+        """A bill that is not in AutoCount was set aside, and the check has seen it."""
+        world = World(list(suppliers) or None, ac=books([PO], [GR]))
+        world.file("INV 70001.pdf", first or form())
+        self.hour(world)
+        world.cells(0, set_aside=True, **cells)
+        self.hour(world)
+        return world
+
+    def test_a_bill_that_was_set_aside_never_comes_back_without_a_word(self) -> None:
+        later, renamed = {"invoice_date": "2026-12-12"}, supplier("Alpha Sports")
+        mixed = unread("several_currencies", invoice_no="70001", read_from="spreadsheet")
+        cases = {
+            "corrected": (self.set_aside, later, None, "2026-12-10, USD 50.00"),
+            "the same bill after a rename": (self.set_aside, {"due_date": "2027-01-31"}, renamed, "Alpha, 2026-12-10, USD 50.00"),
+            "corrected after a rename": (self.set_aside, later, renamed, "Alpha, 2026-12-10, USD 50.00"),
+            "its number was emptied": (lambda: self.set_aside(invoice_no=""), later, None, "2026-12-10, USD 50.00"),
+            "its number was typed over": (lambda: self.set_aside(invoice_no="70009"), {"due_date": "2027-01-31"}, None, "2026-12-10, USD 50.00"),
+            "its supplier was typed over": (lambda: self.set_aside(*CorrectedInvoiceTests.TWO, supplier="Beta"), {"due_date": "2027-01-31"}, None, "Beta, 2026-12-10, USD 50.00"),
+            "its number was emptied, then a rename": (lambda: self.set_aside(invoice_no=""), later, renamed, "Alpha, 2026-12-10, USD 50.00"),
+            "nobody could read it, the file shows the number": (lambda: self.set_aside(first=mixed), {}, None, "nobody could read it"),
+            "nobody could read it, the file name has the number": (lambda: self.set_aside(first=unread()), {}, None, "nobody could read it"),
+        }
+        for what, (start, more, table, shown) in cases.items():
+            with self.subTest(what):
+                world = start()
+                if table:
+                    world.data["sheet"]["Stock suppliers"][1] = table
+                world.file("INV 70001 b.pdf", form(**more))
+                for _ in range(2):
+                    old, own = self.hour(world)
+                    self.assertEqual(("SET ASIDE", "CHECK", "The bill agrees with GR-000001"), (old["status"], own["status"], own["result"]))
+                    self.assertEqual(self.ASIDE % shown, own["note"])
+                # The tick counts, and the row goes on saying it.
+                world.cells(1, approve=True, approved_check=own["check_id"])
+                own = self.hour(world)[1]
+                self.assertEqual(("APPROVED", self.ASIDE % shown), (own["status"], own["note"]))
+
+    def test_a_third_bill_names_both_rows_that_were_set_aside(self) -> None:
+        # The second row was made for its file, because the first one has the place of this number. Its number is emptied then.
+        world = self.set_aside()
+        world.file("INV 70001 b.pdf", form(invoice_date="2026-12-12", lines=[bill_line(qty=7)]))
+        self.hour(world)
+        world.cells(1, set_aside=True, invoice_no="")
+        self.hour(world)
+        world.file("INV 70001 c.pdf", form(invoice_date="2026-12-15"))
+        for _ in range(2):
+            note = self.hour(world)[2]["note"]
+            for shown in ("(2026-12-10, USD 50.00)", "(2026-12-12, USD 35.00)"):
+                self.assertEqual(1, note.count("Another row with this number was set aside %s." % shown), note)
+            self.assertEqual(1, note.count("Look at it"))
+
+    def test_the_word_about_a_row_that_was_set_aside_stands_beside_every_other_note(self) -> None:
+        world = self.set_aside()
+        world.file("INV 70001 b.pdf", form(invoice_date="2026-12-12"))
+        own = self.hour(world)[1]
+        said = self.ASIDE % "2026-12-10, USD 50.00"
+        world.cells(1, approve=True, approved_check="c-0")
+        self.assertEqual("The check changed after the tick. Look at it again and tick once more. " + said, self.hour(world)[1]["note"])
+        world.cells(1, approve=False, approved_check="")
+        # AutoCount's file is old, then a saved reading is lost: nothing is compared, and the old result still stands there.
+        world.now = "2026-12-20T13:40:00+08:00"
+        self.alerted(world.run("check"), "SB_AC_FILE_OLD")
+        note = world.rows()[1]["note"]
+        self.assertIn("not compared since " + said, note)
+        world.now = NOW
+        world.gone(own["read_files"].split("=")[1].split("@")[0])
+        self.alerted(world.run("check"), "SB_READING_MISSING")
+        self.assertEqual("A saved reading of this bill is missing, so it was not compared. " + said, world.rows()[1]["note"])
+        # The old row is put back: both are looked at again, and each names the other one.
+        self.hour(world)
+        world.cells(0, set_aside=False)
+        for row in self.hour(world):
+            self.assertEqual(("CHECK", ""), (row["status"], row["note"]))
+            self.assertIn("this invoice stands in 2 rows of this tab", row["differences"])
+
+    def test_only_a_row_that_may_be_the_same_bill_is_named(self) -> None:
+        two = CorrectedInvoiceTests.TWO
+        credit = form(document_type="credit_note", lines=[bill_line(qty=-2)])
+        for what, first, second, place in (("another supplier", form(), form(supplier_name="Beta GmbH"), BETA_DIR), ("a credit note", credit, form(), ALPHA_DIR),
+                                           ("another number", form(), form("70002"), ALPHA_DIR), ("a file of two bills", [form(), form("70002")], form("70002", due_date="2027-01-31"), ALPHA_DIR)):
+            with self.subTest(what):
+                world = self.set_aside(*two, first=first)
+                world.file("second.pdf", second, place)
+                self.assertEqual(["SET ASIDE", ""], [self.hour(world)[0]["status"], world.rows()[1]["note"]])
+        # A row in AutoCount is no other row to itself, also in the hour after it was marked so.
+        world = World(ac=books([PO], [GR], [PI]))
+        world.file("INV 70001.pdf", form())
+        for _ in range(2):
+            self.assertEqual(("IN AUTOCOUNT", ""), tuple(self.both(world)[k] for k in ("status", "note")))
+        # A credit note that comes again says it too.
+        world = self.set_aside(first=credit)
+        world.file("second.pdf", {**credit, "invoice_date": "2026-12-12"})
+        self.assertEqual(("BY HAND", self.ASIDE % "2026-12-10, USD -10.00"), (self.hour(world)[1]["status"], world.rows()[1]["note"]))
+
+    def test_a_second_row_beside_a_bill_that_is_in_autocount_says_why(self) -> None:
+        now = "2027-03-20T10:40:00+08:00"
+        for what, more, table, invoices, shown in (("corrected", self.OTHER["another date and amount"], None, [PI], "2026-12-10, USD 50.00"),
+                                                   ("only another date", self.OTHER["another date"], None, [PI], "2026-12-10, USD 50.00"),
+                                                   ("renamed", {"due_date": "2027-01-31"}, supplier("Alpha Sports"), [PI], "Alpha, 2026-12-10, USD 50.00"),
+                                                   ("AutoCount's file has it no more", self.OTHER["another date"], None, [], "2026-12-10, USD 50.00")):
+            with self.subTest(what):
+                world = self.closed(now)
+                if table:
+                    world.data["sheet"]["Stock suppliers"][1] = table
+                world.books(books([PO], [GR], invoices, as_at=now.replace(":40:", ":36:")))
+                world.file("INV 70001 March.pdf", form(**more), created=now.replace(":40:", ":30:"))
+                for _ in range(2):
+                    own = self.hour(world)[1]
+                    said = "Another row with this number is in AutoCount as PI-000001 (%s)." % shown
+                    self.assertEqual(said + ("" if own["status"] == "IN AUTOCOUNT" else " Look at it before this one is approved or keyed."), own["note"])
+
+    def test_a_finished_row_without_its_number_takes_only_its_own_bill(self) -> None:
+        # Row 105 again, for a row whose number was emptied by hand: its row_id still says which bill it is.
+        for how in ("aside", "ticked", "2027-03-20T10:40:00+08:00"):
+            for what, more in {**self.OTHER, "the same bill": {"due_date": "2027-01-31"}}.items():
+                with self.subTest(how=how, what=what):
+                    world = self.closed(how)
+                    before = world.row()["read_files"]
+                    world.cells(0, invoice_no="")
+                    new = world.file("March.pdf", form(**more), created=world.now.replace(":40:", ":30:"))
+                    for _ in range(2):
+                        old, *own = self.hour(world)
+                        self.assertEqual("2026-12-10", old["invoice_date"])
+                        if what == "the same bill":
+                            self.assertEqual(("70001", []), (old["invoice_no"], own))
+                            self.assertIn(new["md5Checksum"], old["read_files"])
+                        else:
+                            self.assertEqual((before, "", "50.00"), (old["read_files"], old["invoice_no"], old["goods"]))
+                            self.assertEqual(["70001"], [r["invoice_no"] for r in own])
+                            self.assertIn("Another row with this number", own[0]["note"])
+
     def test_the_file_of_a_closed_bill_is_overwritten_with_another_one(self) -> None:
         for how in ("aside", "2027-03-20T10:40:00+08:00"):
             with self.subTest(how):
@@ -2075,6 +2216,39 @@ class CorrectedInvoiceTests(Case):
                 self.quiet(world.run("drafts"))
                 self.assertEqual([("Beta", "70001"), ("Alpha", number)], [r[:2] for r in self.shown(world)])
                 self.alerted(world.run("check"), "SB_READING_MISSING")
+
+    def test_two_renamed_rows_with_a_scan_each_and_one_reading_that_cannot_be_opened(self) -> None:
+        # The scan opens, but it names nobody: the old name in the cell says no more than when nothing opens.
+        for broken in (False, True):
+            with self.subTest(broken=broken):
+                world = World(self.TWO, ac=books([PO], [GR]))
+                for number in ("70001", "70002"):
+                    world.file("Beta %s.pdf" % number, form(number, supplier_name="Beta GmbH"), BETA_DIR)
+                self.hour(world)
+                for number in ("70001", "70002"):
+                    world.file("INV %s scan.pdf" % number, unread(), INBOX)
+                rows = self.hour(world)
+                self.assertEqual([2, 2], [len(r["read_files"].split("\n")) for r in rows])
+                reading = next(f for f in world.data["drive"] if f["id"] == self.reading_of(world.row("70001")))
+                whole = reading["content"]
+                if broken:
+                    reading["content"] = base64.b64encode(b"damaged").decode()
+                world.data["sheet"]["Stock suppliers"][2] = supplier("Beta Sports", "400-B001", folder=BETA_DIR, printed="Beta GmbH")
+                new = {(name, number): world.file("%s %s b.pdf" % (name, number), form(number, supplier_name=printed, due_date="2027-01-31"), place)["md5Checksum"]
+                       for number in ("70001", "70002") for name, printed, place in (("Alpha", "Alpha Outdoor", ALPHA_DIR), ("Beta", "Beta GmbH", BETA_DIR))}
+                self.quiet(world.run("drafts"))
+                if broken:
+                    self.alerted(world.run("check"), "SB_READING_MISSING")
+                    next(f for f in world.data["drive"] if f["id"] == reading["id"])["content"] = whole
+                for _ in range(2):
+                    self.hour(world)
+                    for row in world.rows():
+                        for (name, number), content in new.items():
+                            mine = row["supplier"].split()[0] == name and row["invoice_no"] == number
+                            if content in row["read_files"]:
+                                self.assertTrue(mine, (name, number, self.shown(world)))
+                    # Beta's own copy found its row, except where nobody could say whose row it was: then the bill stands in two.
+                    self.assertEqual(5 if broken else 4, len(world.rows()))
 
     @staticmethod
     def reading_of(row) -> str:
@@ -2478,6 +2652,40 @@ class CompareTests(Case):
         self.quiet(world.run("drafts"))
         self.quiet(world.run("check"))
         self.assertIn("different totals", world.row()["differences"])
+
+    def test_copies_with_different_dates(self) -> None:
+        # A number that comes again within weeks, with the same amounts: only the date says that it may be another bill.
+        for keyed in (False, True):
+            with self.subTest(keyed=keyed):
+                world = World(ac=books([PO], [GR], [PI] if keyed else []))
+                old = world.file("INV 70001.pdf", form())
+                self.assertEqual("", self.both(world)["differences"])
+                world.file("INV 70001.xlsx", excel(invoice_date=""))
+                self.assertEqual("", self.both(world)["differences"], "a copy without a date says nothing")
+                world.file("INV 70001 b.pdf", form(invoice_date="2026-12-15"))
+                for _ in range(2):
+                    row = self.both(world)
+                    self.assertEqual(("CHECK", 1), (row["status"], row["difference_count"]))
+                    found = re.search(r"the copies of this bill have different dates: (.+) 2026-12-1(\d), (.+) 2026-12-1(\d)$", row["differences"])
+                    self.assertEqual({("INV 70001.pdf", "0"), ("INV 70001 b.pdf", "5")}, {found.group(1, 2), found.group(3, 4)})
+                world.approve()
+                self.assertEqual("IN AUTOCOUNT" if keyed else "APPROVED", self.both(world)["status"])
+                # The first file was the wrong one and is deleted.
+                world.gone(old["id"])
+                self.assertEqual("", self.both(world)["differences"])
+
+    def test_copies_that_differ_are_told_when_the_bill_is_not_compared(self) -> None:
+        # A credit note is keyed by hand, and a bill without a supplier waits for one. Nothing else in the row would say it.
+        for what, more, status in (("credit note", {"document_type": "credit_note"}, "BY HAND"), ("no supplier", {"supplier_name": "Foo Ltd"}, "NO SUPPLIER"), ("no receipt", {}, "CANNOT MATCH")):
+            for words, second in (("different dates", {"invoice_date": "2026-12-15"}), ("not the same", {"lines": [bill_line(qty=7)]}), ("different totals", {"total": "55"})):
+                with self.subTest(what, words=words):
+                    world = World(ac=books())
+                    world.file("first.pdf", form(**more), INBOX)
+                    self.assertEqual((status, ""), tuple(self.both(world)[k] for k in ("status", "differences")))
+                    world.file("second.pdf", form(**{**more, **second}), INBOX)
+                    row = self.both(world)
+                    self.assertEqual((status, 1), (row["status"], row["difference_count"]))
+                    self.assertIn(words, row["differences"])
 
     def test_a_bill_of_two_hundred_lines(self) -> None:
         items = [["N-%03d" % i, "XX_Q%04d_THING" % i, "", "A"] for i in range(200)]
