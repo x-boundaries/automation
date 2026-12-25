@@ -712,7 +712,7 @@ SYNC_SETTINGS = {"spreadsheet_id": SHEET_ID, "sheet_tab": "Approvals", "supplier
 
 def queue_file(kind: str, row_id: str, modified_ms: int, file_id: str | None = None) -> dict:
     return {"id": file_id or ("F_" + kind + "_" + row_id[-6:]), "name": row_id + ".json", "parents": [FOLDERS[kind]],
-            "modifiedTime": iso_z(modified_ms)}
+            "modifiedTime": iso_z(modified_ms), "size": "947"}
 
 
 def pending_for(row_id: str) -> dict:
@@ -816,10 +816,12 @@ class SyncTests(unittest.TestCase):
 
     def test_an_approved_file_already_written_is_reused_not_rewritten(self) -> None:
         files = [queue_file("pending", self.ROW, NOW_MS - 90 * MINUTE), queue_file("approved", self.ROW, NOW_MS - 20 * MINUTE)]
-        sync = SyncRound([sheet_row(self.ROW, approve=True, status_at=sgt(NOW_MS - 30 * MINUTE))], files, {})
-        self.assertEqual([], sync.plan["downloads"])
+        sync = SyncRound([sheet_row(self.ROW, approve=True, status_at=sgt(NOW_MS - 30 * MINUTE))], files, {
+            files[0]["id"]: pending_for(self.ROW), files[1]["id"]: approved_file(self.ROW, NOW_MS - 20 * MINUTE)})
+        self.assertEqual(["approved", "pending"], sorted(d["purpose"] for d in sync.plan["downloads"]))
         self.assertEqual([], sync.writes)
-        self.assertEqual("APPROVED", sync.update(self.ROW)["status"])
+        self.assertEqual({"status": "APPROVED", "status_at": sgt(NOW_MS - 20 * MINUTE), "ac2_doc_no": "",
+                          "note": "Approved: the poster picks it up on its next run."}, sync.update(self.ROW))
 
     def test_a_status_is_not_written_when_its_file_was_not_saved(self) -> None:
         files = [queue_file("pending", self.ROW, NOW_MS - 90 * MINUTE)]
@@ -2118,7 +2120,9 @@ class BillSyncTests(unittest.TestCase):
         self.assertIsNone(still.update(row_id))
         # An approved file newer than the row's status is in the poster's queue: the row must say APPROVED.
         files = [queue_file("pending", row_id, NOW_MS - 90 * MINUTE), queue_file("approved", row_id, NOW_MS + 10 * MINUTE)]
-        sync = SyncRound([row], files, {files[0]["id"]: pending}, suppliers=[POWER], lists=LIST_ROWS, now_ms=NOW_MS + 15 * MINUTE)
+        sent = dict(self.approved_bill()[0], approved_at=sgt(NOW_MS + 10 * MINUTE))
+        sync = SyncRound([row], files, {files[0]["id"]: pending, files[1]["id"]: sent}, suppliers=[POWER], lists=LIST_ROWS,
+                         now_ms=NOW_MS + 15 * MINUTE)
         self.assertEqual([], sync.writes)
         self.assertEqual("APPROVED", sync.update(row_id)["status"])
 
@@ -2542,6 +2546,10 @@ class FakeDrive:
         self.incomplete = incomplete
         self.files: dict[str, dict] = {}
         self.calls: list[tuple[str, str]] = []
+        self.now_ms = NOW_MS
+        self.upload_status = 200  # anything else: Google refuses the upload
+        self.replies: dict[str, dict] = {}  # file id -> what a download of it gives instead of the file
+        self.names_size = True
 
     def add(self, file_id: str, name: str, folder: str, content: str = "", modified_ms: int = NOW_MS) -> None:
         self.files[file_id] = {"id": file_id, "name": name, "parents": [folder], "content": content.encode("utf-8"),
@@ -2564,17 +2572,19 @@ class FakeDrive:
             if self.folders[wanted["parents"][0]] and not all_drives:
                 return missing
             file_id = "FILE_NEW_%05d" % (len(self.files) + 1)
-            self.add(file_id, wanted["name"], wanted["parents"][0])
+            self.add(file_id, wanted["name"], wanted["parents"][0], modified_ms=self.now_ms)
             return {"statusCode": 200, "body": self.shown(self.files[file_id], query["fields"])}
         file = self.files.get(url.rsplit("/", 1)[1])
         if file is None or (self.folders[file["parents"][0]] and not all_drives):
             return missing
         if method == "PATCH" and url.startswith(self.UPLOAD):
-            file["content"] = body
+            if self.upload_status != 200:
+                return {"statusCode": self.upload_status, "body": {"error": {"code": self.upload_status}}}
+            file.update(content=body, modifiedTime=iso_z(self.now_ms))
             return {"statusCode": 200, "body": self.shown(file, query["fields"])}
         assert method == "GET", method
         if query.get("alt") == "media":
-            return {"statusCode": 200, "body": file["content"].decode("utf-8")}
+            return self.replies.get(file["id"]) or {"statusCode": 200, "body": file["content"].decode("utf-8")}
         return {"statusCode": 200, "body": self.shown(file, query["fields"])}
 
     @staticmethod
@@ -2595,19 +2605,23 @@ class FakeDrive:
         found = [self.shown(f, fields) for f in self.files.values()
                  if f["parents"][0] in folders and (not names or f["name"] in names)
                  and (every_drive or not self.folders[f["parents"][0]])]
+        if not self.names_size:
+            found = [{k: v for k, v in f.items() if k != "size"} for f in found]
         body = {"files": found}
         if "incompleteSearch" in query["fields"]:
             body["incompleteSearch"] = self.incomplete
         return {"statusCode": 200, "body": body}
 
 
-def run_branch(path: Path, start: str, items: list[dict], refs: dict, drive: FakeDrive, not_run: str = "") -> tuple[str, list[dict]]:
+def run_branch(path: Path, start: str, items: list[dict], refs: dict, drive: FakeDrive, not_run: str = "",
+               now_ms: int = NOW_MS, seen: dict | None = None) -> tuple[str, list[dict]]:
     """Runs the committed workflow from one node along its own connections: Code nodes, IF and Set nodes and their
     expressions for real, Drive calls against the fake Drive. Stops at the end of a branch, or before a node that
     would leave Drive (a Sheets call or another workflow). Items keep their files (binary) as in n8n: a Code node
     returns its own, an IF passes them on, a Set or HTTP step drops them. Returns that node's name and its items.
     not_run: a Code node that n8n cannot run (no free runner, too slow, out of memory). n8n then hands on what the node was
-    given by its normal output, and nothing by its error output (workflow-execute.ts at n8n@3.6.4)."""
+    given by its normal output, and nothing by its error output (workflow-execute.ts at n8n@3.6.4).
+    seen: filled with what each node gave."""
     workflow = export(path)
     nodes = {node["name"]: node for node in workflow["nodes"]}
     refs, name = {k: received([step_item(path, k, i) for i in v]) for k, v in refs.items()}, start
@@ -2618,7 +2632,7 @@ def run_branch(path: Path, start: str, items: list[dict], refs: dict, drive: Fak
         if kind == "code" and name == not_run:
             assert node["onError"] == "continueErrorOutput", name
         elif kind == "code":
-            result = run_items(path, name, items, refs)
+            result = run_items(path, name, items, refs, now_ms)
             # An error leaves through the node's error output as { error: <message> }.
             items = result["output"] if result["ok"] else [j({"error": result["error"]})]
             branch = 0 if result["ok"] else 1
@@ -2644,6 +2658,8 @@ def run_branch(path: Path, start: str, items: list[dict], refs: dict, drive: Fak
         else:
             return name, [i["json"] for i in items]
         refs[name] = items
+        if seen is not None:
+            seen[name] = [i["json"] for i in items if "json" in i]
         outputs = workflow["connections"].get(name, {"main": []})["main"]
         following = outputs[branch] if branch < len(outputs) else []
         if not following:
@@ -2871,6 +2887,280 @@ class SaveStepNotRunTests(unittest.TestCase):
             drive = FakeDrive({folder: False for folder in FOLDERS.values()})
             answer = self.save(drive, step, file_name="../evil.json")
             self.assertEqual((expected, []), ((answer["outcome"], answer["reason"]), drive.calls))
+
+
+class SentFileTests(poster_tests.PosterCase):
+    """The file of a tick reached Google Drive, or only its empty shell did, but Sync was told that it was not saved
+    (#197 rows 115 to 117). The real Sync along its own connections, the real Save Queue File and the real AutoCount
+    poster (fake book and bridge) share one fake Drive; every round is a Sync and, five minutes later, the poster."""
+
+    ROW = "consign-ex000001"
+    START = int(dt.datetime(2027, 1, 10, 10, 30, tzinfo=SGT).timestamp() * 1000)
+    # What a save leaves when it is told as failed: nothing but an empty file, or the right file that nobody checked.
+    EMPTY = ({"not_run": "Keep New File Id"}, {"upload": 503})
+    UNCHECKED = {"not_run": "Check File Saved"}
+    APPROVED = "Approved: the poster picks it up on its next run."
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.ms, self.tables = self.START, {}
+        self.drive = FakeDrive({folder: False for folder in FOLDERS.values()})
+        body = poster_tests.payload()
+        self.drive.add("F_PENDING_0001", self.ROW + ".json", FOLDERS["pending"], json.dumps({
+            "schema": "xb.ap_posting.pending.v1", "row_id": self.ROW, "created_at": sgt(self.ms - 540 * MINUTE),
+            "payload": body, "payload_sha256": canonical_sha(body)}), self.ms - 540 * MINUTE)
+        self.row = sheet_row(self.ROW, approve=True, status_at=sgt(self.ms - 480 * MINUTE))
+
+    def sync(self, not_run: str = "", upload: int = 200) -> list[str]:
+        """One Sync; not_run and upload break Save Queue File. Fills in the Sheet row and gives the alert's codes."""
+        self.drive.now_ms, seen = self.ms, {}
+        step, items = run_branch(SYNC, "List Queue Files", [{}], {
+            "Approval Settings": [SYNC_SETTINGS], "Read Approval Sheet": [batch([self.row], **self.tables)]},
+            self.drive, now_ms=self.ms, seen=seen)
+        self.writes = items if step == "Save Queue File" else []
+        if self.writes:
+            self.drive.upload_status = upload
+            saves = [run_branch(SAVE, "Validate Save Request", [w], {"When Called By Another Workflow": [w]}, self.drive, not_run)[1][0]
+                     for w in ({k: w[k] for k in ("folder_id", "file_name", "content")} for w in self.writes)]
+            self.drive.upload_status = 200
+            (built,) = out(SYNC, "Build Sheet Update", saves, {k: seen[k] for k in ("Decide Changes", "One Item Per File Write")}, self.ms)
+        else:
+            (built,) = seen["Build Sheet Update"]
+        for update in built["check"]:
+            self.row.update(update["set"])
+        self.assertEqual(1, max([len([f for f in self.drive.files.values() if f["parents"] == [folder]]) for folder in FOLDERS.values()]))
+        return sorted(p["code"] for p in built["problems"])
+
+    def poster(self) -> None:
+        self.ms += 5 * MINUTE
+        for kind in ("approved", "undo"):
+            for file in self.drive.files.values():
+                if file["parents"] == [FOLDERS[kind]]:
+                    (self.tmp / "queue" / kind / file["name"]).write_bytes(file["content"])
+        self.now = dt.datetime.fromtimestamp(self.ms / 1000, SGT)
+        self.run_poster(self.posting())
+        self.answer((self.tmp / "queue" / "results" / (self.ROW + ".json")))
+        self.ms += 10 * MINUTE
+
+    def answer(self, result: Path) -> None:
+        old = self.drive.files.get("F_RESULT_0001", {}).get("content")
+        if result.exists() and result.read_bytes() != old:
+            self.drive.add("F_RESULT_0001", self.ROW + ".json", FOLDERS["results"], result.read_text(encoding="utf-8"), self.ms)
+
+    def rounds(self, count: int = 1) -> list[list[str]]:
+        told = []
+        for _ in range(count):
+            told.append(self.sync())
+            self.poster()
+        return told
+
+    def events(self) -> list[str]:
+        return [e["event"] for e in self.audit() if e["event"] in ("posted", "cancelled", "post_intent", "cancel_intent")]
+
+    def posted_row(self) -> str:
+        """Approved and posted without any fault. Gives the number of its invoice in AutoCount."""
+        self.assertEqual([[], []], self.rounds(2))
+        self.assertEqual("POSTED", self.row["status"])
+        return self.row["ac2_doc_no"]
+
+    def failed_save(self, fault: dict) -> None:
+        before = dict(self.row)
+        self.assertEqual(["AP_QUEUE_FILE_NOT_SAVED"], self.sync(**fault))
+        self.assertEqual(before, self.row)
+
+    def test_an_approval_that_left_an_empty_file_is_sent_again_and_posted(self) -> None:
+        for size in (True, False):  # does Google name the size of the empty file?
+            for fault in self.EMPTY:
+                with self.subTest(size=size, **fault):
+                    self.setUp()
+                    self.drive.names_size = size
+                    self.failed_save(fault)
+                    self.poster()
+                    self.assertEqual([[], []], self.rounds(2))
+                    self.assertEqual(("POSTED", self.result()["ac2_doc_no"], "Posted into AutoCount."),
+                                     tuple(self.row[k] for k in ("status", "ac2_doc_no", "note")))
+                    self.assertTrue(self.row["ac2_doc_no"])
+                    self.assertEqual(1, self.events().count("posted"))
+
+    def test_an_undo_that_left_an_empty_file_is_sent_again_and_cancelled(self) -> None:
+        for fault in self.EMPTY:
+            with self.subTest(**fault):
+                self.setUp()
+                number = self.posted_row()
+                self.row["undo"] = True
+                self.failed_save(fault)
+                self.poster()
+                self.assertEqual([[], []], self.rounds(2))
+                self.assertEqual(("CANCELLED", number), (self.row["status"], self.row["ac2_doc_no"]))
+                self.assertEqual("CANCELLED", self.result()["status"])
+
+    def test_a_bill_posted_from_a_file_nobody_checked_gets_its_number_and_can_be_undone(self) -> None:
+        self.failed_save(self.UNCHECKED)
+        self.poster()
+        self.assertEqual([[]], self.rounds())
+        self.assertEqual([], self.writes)
+        self.assertEqual(("POSTED", self.result()["ac2_doc_no"], "Posted into AutoCount."),
+                         tuple(self.row[k] for k in ("status", "ac2_doc_no", "note")))
+        self.assertEqual(1, self.events().count("posted"))
+        number, self.row["undo"] = self.row["ac2_doc_no"], True
+        self.assertEqual([[], []], self.rounds(2))
+        self.assertEqual(("CANCELLED", number), (self.row["status"], self.row["ac2_doc_no"]))
+
+    def test_an_unchecked_file_the_poster_has_not_seen_yet_counts_from_its_own_time(self) -> None:
+        self.failed_save(self.UNCHECKED)
+        sent = sgt(self.ms)
+        self.ms += 15 * MINUTE
+        self.assertEqual([], self.sync())
+        self.assertEqual(("APPROVED", sent, "", self.APPROVED), tuple(self.row[k] for k in ("status", "status_at", "ac2_doc_no", "note")))
+        self.poster()
+        self.assertEqual([[]], self.rounds())
+        self.assertEqual("POSTED", self.row["status"])
+
+    def test_an_undo_nobody_checked_is_followed_to_its_end(self) -> None:
+        for posted_first in (True, False):
+            with self.subTest(posted_first=posted_first):
+                self.setUp()
+                if posted_first:
+                    self.posted_row()
+                else:  # the approval was not checked either, and Undo was ticked before the row knew that it was posted
+                    self.failed_save(self.UNCHECKED)
+                    self.poster()
+                self.row["undo"] = True
+                self.failed_save(self.UNCHECKED)
+                self.poster()
+                self.assertEqual([[]], self.rounds())
+                self.assertEqual("CANCELLED", self.row["status"])
+                self.assertEqual(self.result()["ac2_doc_no"], self.row["ac2_doc_no"])
+
+    def test_a_tick_that_was_cleared_after_its_file_was_sent_is_told(self) -> None:
+        self.failed_save(self.UNCHECKED)
+        self.row["approve"] = False
+        self.ms += 15 * MINUTE
+        self.assertEqual(["AP_CHANGED_AFTER_SEND"], self.sync())
+        self.assertEqual("APPROVED", self.row["status"])
+        self.assertIn("sent for posting before Approve was cleared", self.row["note"])
+        self.poster()
+        self.assertEqual([[], []], self.rounds(2))
+        self.assertEqual("POSTED", self.row["status"])
+        self.row["undo"] = True
+        self.failed_save(self.UNCHECKED)
+        self.row["undo"] = False
+        self.ms += 15 * MINUTE
+        self.assertEqual(["AP_CHANGED_AFTER_SEND"], self.sync())
+        self.assertEqual("UNDO_REQUESTED", self.row["status"])
+        self.assertIn("sent before Undo was cleared", self.row["note"])
+        self.poster()
+        self.assertEqual([[]], self.rounds())
+        self.assertEqual("CANCELLED", self.row["status"])
+
+    def test_a_sent_file_that_cannot_be_read_is_left_alone_until_it_can(self) -> None:
+        for reply in ({"statusCode": 503, "body": ""}, {"statusCode": 200, "body": ""}, {"statusCode": 200, "body": "{"}):
+            with self.subTest(**reply):
+                self.setUp()
+                self.failed_save(self.UNCHECKED)
+                (file,) = [f for f in self.drive.files.values() if f["parents"] == [FOLDERS["approved"]]]
+                before, content = dict(self.row), file["content"]
+                self.poster()
+                self.drive.replies[file["id"]] = reply
+                self.assertEqual(["AP_SENT_FILE_INVALID"], self.sync())
+                self.assertEqual(([], before, content), (self.writes, self.row, file["content"]))
+                self.drive.replies.clear()
+                self.ms += 15 * MINUTE
+                self.assertEqual([], self.sync())
+                self.assertEqual("POSTED", self.row["status"])
+
+    def test_an_older_approval_whose_file_was_touched_since_is_not_a_sent_one(self) -> None:
+        old = poster_tests.approved(approved_at=sgt(self.START - 600 * MINUTE))
+        self.drive.add("F_APPROVED_001", self.ROW + ".json", FOLDERS["approved"], json.dumps(old), self.START - 5 * MINUTE)
+        self.row["approve"] = False
+        self.assertEqual(([], "WAITING"), (self.sync(), self.row["status"]))
+        self.row["approve"] = True
+        self.assertEqual(([], "APPROVED"), (self.sync(), self.row["status"]))
+        self.assertEqual(sgt(self.ms), json.loads(self.writes[0]["content"])["approved_at"])
+
+    def bill(self, taxed: bool = True) -> dict:
+        """A supplier bill instead of a consignment invoice. The poster of this repository cannot read bills yet, so
+        its answers are written by hand."""
+        self.ROW, pending = bill_pending()
+        self.drive.files.clear()
+        self.drive.add("F_PENDING_0001", self.ROW + ".json", FOLDERS["pending"], json.dumps(pending), self.ms - 540 * MINUTE)
+        self.tables = {"suppliers": [POWER], "lists": list(LIST_ROWS)}
+        self.row = bill_row(self.ROW, codes=("400-E001", "6100-000", "TX-9"), approve=True, status_at=sgt(self.ms - 480 * MINUTE))
+        return pending
+
+    def answered(self, status: str, **more) -> None:
+        self.ms += 5 * MINUTE
+        (file,) = [f for f in self.drive.files.values() if f["parents"] == [FOLDERS["approved"]]]
+        self.drive.add("F_RESULT_0001", self.ROW + ".json", FOLDERS["results"], json.dumps(result_file(
+            self.ROW, status, self.ms, approved_at=json.loads(file["content"])["approved_at"], **more)), self.ms)
+        self.ms += 10 * MINUTE
+
+    def test_codes_changed_after_a_failed_save_are_named_as_sent_and_alerted(self) -> None:
+        said = " It was sent with account_code 6100-000, not with what this row shows now."
+        for answered_first in (False, True):
+            with self.subTest(answered_first=answered_first):
+                self.setUp()
+                self.bill()
+                self.failed_save(self.UNCHECKED)
+                self.row["account_code"] = "6200-000"
+                if answered_first:
+                    self.answered("POSTED", doc="AP-00123")
+                else:
+                    self.ms += 15 * MINUTE
+                self.assertEqual(["AP_CHANGED_AFTER_SEND"], self.sync())
+                self.assertEqual([], self.writes)
+                if not answered_first:
+                    self.assertEqual(("APPROVED", self.APPROVED + said), (self.row["status"], self.row["note"]))
+                    self.answered("POSTED", doc="AP-00123")
+                    self.assertEqual([], self.sync())
+                self.assertEqual(("POSTED", "AP-00123", "Posted into AutoCount." + said, "6200-000"),
+                                 tuple(self.row[k] for k in ("status", "ac2_doc_no", "note", "account_code")))
+                self.ms += 15 * MINUTE
+                self.assertEqual([], self.sync())
+                # Still said after an undo that was refused and cleared.
+                self.row.update(note="Undo refused (undo_paid): the PI is still in AutoCount. Clear Undo, then tick it again to retry." + said)
+                self.assertEqual([], self.sync())
+                self.assertEqual("Posted into AutoCount." + said, self.row["note"])
+
+    def test_the_codes_it_was_sent_with_stay_in_the_note_while_the_approval_counts(self) -> None:
+        said = " It was sent with account_code 6100-000, not with what this row shows now."
+
+        def sent() -> None:
+            self.setUp()
+            self.bill()
+            self.failed_save(self.UNCHECKED)
+            self.row["account_code"] = "6200-000"
+            self.ms += 15 * MINUTE
+            self.assertEqual(["AP_CHANGED_AFTER_SEND"], self.sync())
+
+        for answer, stays in (({"status": "DRY_RUN", "would": "post"}, True), ({"status": "HELD", "reason": "creditor_not_found", "retry": "auto"}, True),
+                              ({"status": "HELD", "reason": "ac2_refused_other", "retry": "new_tick"}, False)):  # only a new tick, with the new codes, posts it
+            with self.subTest(**answer):
+                sent()
+                self.answered(**answer)
+                self.assertEqual(([], answer["status"], stays), (self.sync(), self.row["status"], self.row["note"].endswith(said)))
+        for unchecked in (False, True):
+            with self.subTest(undo_unchecked=unchecked):
+                sent()
+                self.answered("POSTED", doc="AP-00123")
+                self.assertEqual([], self.sync())
+                self.row["undo"] = True
+                self.ms += 15 * MINUTE
+                if unchecked:
+                    self.failed_save(self.UNCHECKED)
+                    self.ms += 15 * MINUTE
+                self.assertEqual([], self.sync())
+                self.assertEqual(("UNDO_REQUESTED", "AP-00123", "Undo asked: the poster cancels the PI on its next run." + said),
+                                 tuple(self.row[k] for k in ("status", "ac2_doc_no", "note")))
+
+    def test_codes_changed_after_an_empty_file_are_the_ones_that_are_sent(self) -> None:
+        self.bill()
+        self.failed_save(self.EMPTY[0])
+        self.row["account_code"] = "6200-000"
+        self.ms += 15 * MINUTE
+        self.assertEqual([], self.sync())
+        self.assertEqual("6200-000", json.loads(self.writes[0]["content"])["codes"]["account_code"])
+        self.assertEqual(("APPROVED", self.APPROVED), (self.row["status"], self.row["note"]))
 
 
 class CountCheckTests(unittest.TestCase):

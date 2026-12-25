@@ -1456,6 +1456,14 @@ class HandChangedRowTests(Case):
                     self.assertEqual([("70001", "", "SET ASIDE"), ("70001", "invoice", "CHECK"), ("70003", "", "CANNOT READ")], self.bills(world))
                 self.assertNotIn("Download Reading", self.quiet(world.run("drafts"))["steps"], "every bill is known to have its row")
 
+    def test_a_good_bill_that_was_set_aside_is_not_placed_again_every_hour(self) -> None:
+        # Row 118: from 40 such files on, a new bill would get no row, because one run places no more than 40.
+        world = self.december(excel("70001"))
+        self.cell(world, "70001", set_aside=True)
+        self.hour(world)
+        self.assertEqual([("70001", "invoice", "SET ASIDE")], self.bills(world))
+        self.assertNotIn("Download Reading", self.quiet(world.run("drafts"))["steps"], "the bill has its row")
+
     def test_a_file_line_without_its_bills_is_read_again(self) -> None:
         # Row 112: such a line (cut by hand, or from an older version) does not say which bills the file holds.
         world = self.december(excel("70001"), excel("70002"))
