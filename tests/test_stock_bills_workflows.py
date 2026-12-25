@@ -189,6 +189,9 @@ async function run(node, items) {
   }
   if (type === 'stopAndError') { log.failed = node.parameters.errorMessage; return [[]]; }
   if (type === 'code') {
+    // As n8n does it when it cannot run a Code step (no free runner, too slow, out of memory): what came in goes out by the
+    // normal output, and nothing by the error output.
+    if ((world.not_run || []).includes(node.name)) return [copy(items)];
     const $input = { all: () => items, first: () => items[0], last: () => items[items.length - 1], item: items[0] };
     const helpers = { getBinaryDataBuffer: async (i, key) => Buffer.from(items[i].binary[key].data, 'base64') };
     const out = await runCodeStep(node.parameters.jsCode, { $input, $: refer(node.name), $json: items[0] && items[0].json, helpers, $execution: { id: '77' } }, { now: clock });
@@ -205,8 +208,9 @@ async function run(node, items) {
     log.steps.push(name);
     let result;
     try { result = await run(node, items); } catch (error) {
-      if (node.onError !== 'continueErrorOutput') throw error;
-      result = [[], [{ json: { error: String(error.message) } }]];
+      if (!node.onError) throw error;
+      const failed = [{ json: { error: String(error.message) } }];
+      result = node.onError === 'continueErrorOutput' ? [[], failed] : [failed];
       log.error = name + ': ' + error.message;
     }
     outputs[name] = result;
@@ -1073,6 +1077,62 @@ class FindTests(Case):
         self.alerted(world.run("drafts", {"inbox_folder_id": "REPLACE_WITH_AP_INBOX_FOLDER_ID"}), "SB_SETTINGS")
         world.data["sheet"]["Stock bills"][0][3] = "date"
         self.alerted(world.run("drafts"), "SB_SHEET_COLUMNS")
+
+
+class StepNotRunTests(Case):
+    """n8n cannot run a Code step and hands on what the step was given, as if it were the result."""
+
+    STEPS = {which: [n["name"] for n in w["nodes"] if n["type"].endswith(".code")] for which, w in WORKFLOWS.items()}
+
+    ACTS = {"drafts": {"Plan Reading": "Read Invoice", "Keep What Was Read": "Save Reading", "Plan Rows": "Download Reading", "Place Bills In Rows": "Write Rows"},
+            "check": {"Plan Check": "Download Reading", "Build Sheet Update": "Write Rows"}}
+
+    @staticmethod
+    def new_bills() -> World:
+        world = World(ac=books([PO], [GR]))
+        world.file("INV 70001.pdf", form())
+        world.file("December.xlsx", [excel("70002"), unread("several_currencies", invoice_no="70003", read_from="spreadsheet")])
+        return world
+
+    @classmethod
+    def with_a_problem(cls) -> World:
+        # Nothing new, but there is something to tell: a number was typed over, and a new bill finds its place taken.
+        world = cls.new_bills()
+        world.run("drafts")
+        world.run("check")
+        world.fill("70002", invoice_no="70009", supplier="Beta")
+        world.file("INV 70002.pdf", form("70002"))
+        world.file("INV 70005.pdf", form("70005"))
+        return world
+
+    def sheet(self, world: World) -> list:
+        return copy.deepcopy(world.data["sheet"]["Stock bills"])
+
+    def one_run(self, start: World, which: str, steps: list) -> None:
+        good, world = copy.deepcopy(start), copy.deepcopy(start)
+        good.run(which)
+        before, after = self.sheet(world), self.sheet(good)
+        log = world.run(which, not_run=steps)
+        self.assertIn(self.sheet(world), (before, after), "no wrong and no empty row")
+        self.assertFalse({self.ACTS[which].get(s) for s in steps} & set(log["steps"]), "nothing is done with what is no result")
+        self.assertTrue(set(steps) & set(log["steps"]))
+        self.assertTrue(log["failed"], "a green run would say that all is well")
+        # The step that unpacks is n8n's own. It stops on a file without its ending, but cannot say why.
+        self.alerted(log, "unexpected_error" if steps == ["Name As Packed File"] else "SB_STEP_NOT_RUN")
+        # The next hour does what this one left.
+        world.run(which)
+        good.run(which)
+        self.assertEqual(self.sheet(good), self.sheet(world))
+
+    def test_every_step_alone_and_all_together(self) -> None:
+        self.assertEqual({"drafts": 6, "check": 7}, {which: len(steps) for which, steps in self.STEPS.items()})
+        for name, start in (("new bills", self.new_bills()), ("a problem to tell", self.with_a_problem())):
+            for which, steps in self.STEPS.items():
+                if which == "check":
+                    start.run("drafts")
+                for not_run in [[s] for s in steps] + [steps]:
+                    with self.subTest(world=name, run=which, not_run=not_run):
+                        self.one_run(start, which, not_run)
 
 
 class HandChangedRowTests(Case):

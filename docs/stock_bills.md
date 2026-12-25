@@ -278,7 +278,8 @@ goes on by itself; no bill is lost, because its file is still in Drive.
 | `SB_ROW_CHANGED` | someone changed or emptied the `invoice_no` of a row, or changed its `document`. Its note says so. Restore the value from version history: the row then goes on by itself. When it does not, the bill has another row by now: tick `set_aside` in this one. The other rows are compared as usual |
 | `SB_AC_FILE_FIND` | a file of AutoCount is not in its folder, or is there twice |
 | `SB_AC_FILE_DOWNLOAD`, `SB_AC_FILE` | the file is damaged, cut off, empty or without a date, or dated in the future (check the clock of the AutoCount server). The next export writes a new one |
-| `unexpected_error` | a step failed without a code of its own. A packed AutoCount file that cannot be unpacked at all gives this one, from the step Unpack File: the next export puts it right. Else open the run named in the email |
+| `SB_STEP_NOT_RUN` | n8n could not run one of its Code steps: none was free within a minute, it took too long or the memory was full. The run stopped there and nothing wrong was written. The next hour does it again. When it goes on, look at the memory of the n8n server and restart n8n |
+| `unexpected_error` | a step failed without a code of its own. A packed AutoCount file that cannot be unpacked at all gives this one, from the step Unpack File: the next export puts it right. The same when n8n could not run the step before it, Name As Packed File: the next hour does it again. Else open the run named in the email |
 | `SB_AC_FILE_OLD` | the purchase file is older than 3 hours. See the AC2 ARAP Aging task and its `purchase_documents_problem`. Told once, then once a day at 09:00 |
 
 ## Offline checks

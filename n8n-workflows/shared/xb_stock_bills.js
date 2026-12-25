@@ -347,6 +347,13 @@ function sbParseReading(text, md5) {
 function sbTellNow(hours, limit, nowMs) {
   return hours >= limit && (hours < limit + 1 || new Date(nowMs + 8 * 3600000).getUTCHours() === 9);
 }
+// When n8n cannot run a Code step (no free runner, too slow, out of memory), it hands on what the step was given, as if that
+// were its result. So a step acts only on a result that looks like the one it waits for.
+function sbGiven(items, isResult) {
+  const list = items.map((item) => item.json);
+  if (!list.length || !list.every(isResult)) throw new Error('SB_STEP_NOT_RUN: a step before this one gave no result');
+  return list;
+}
 function sbSettings(settings, ids) {
   for (const name of ids) if (!SB_ID_RE.test(sbText(settings[name])) || /^REPLACE_/.test(settings[name])) throw new Error('SB_SETTINGS: ' + name);
   if (!sbText(settings.bills_tab) || !sbText(settings.suppliers_tab)) throw new Error('SB_SETTINGS: tab name');
