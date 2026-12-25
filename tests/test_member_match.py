@@ -272,6 +272,20 @@ class TrickyPairTests(unittest.TestCase):
                                refused_domains=("example.org",)), SEPARATE),
         ])
 
+    def test_a_sign_typed_after_or_around_an_email_is_no_other_email(self):
+        """Row 109: the keyboard's slip must not keep one person apart."""
+
+        for typed in (MAIL + ";", MAIL + ",", MAIL + ".", MAIL + " ;", MAIL + "\t", MAIL + "\n", MAIL + "\u200b", MAIL + "\uff1b", f"<{MAIL}>", f"({MAIL})", f'"{MAIL}"', ";" + MAIL):
+            with self.subTest(typed=ascii(typed)):
+                self.assertEqual(one(online(phone=None), shop(email=typed)), (LINK, None))
+                self.assertEqual(one(online(phone=None), shop(number=typed, email=None)), (ASK, "match_email_unclear"))  # in the wrong box: asked, as before
+                self.assertEqual(one(online("Bravo Other", email=MAIL2), shop(email=typed)), (ASK, "match_same_mobile_other_email"))
+        self.assertEqual(one(online(phone=None), shop(email=MAIL + ";home")), (ASK, "match_email_unclear"))  # more than a sign
+        self.assertEqual(one(online(phone=None, email="noemail@example.com"), shop(email="noemail@example.com;")), (SEPARATE, None))  # still a placeholder
+        for other in ("_" + MAIL, "+" + MAIL, MAIL.replace("@", "+shop@"), MAIL + "sg"):  # these are other addresses
+            with self.subTest(other=other):
+                self.assertEqual(one(online(phone=None), shop(email=other)), (SEPARATE, None))
+
     def test_two_addresses_in_the_shops_box_are_never_guessed(self):
         both = f"{MAIL}; {MAIL2}"
         self.assertEqual(one(online(phone=None), shop(email=both)), (ASK, "match_email_unclear"))
