@@ -54,14 +54,22 @@ class SiteGiantOrder:
     affiliate: int = 0
     shipping: int = 0
     other: int = 0  # claims, corrections and adjustments
+    commission: int = 0  # part of the fees, and so are the next two; what is left of them has no name of its own
+    payment: int = 0
+    programme: int = 0
+    return_shipping: int = 0  # part of the shipping
     unknown_charge: int = 0  # the part of `other` that nobody has explained yet: it may be a refund
+    refund_in_other: bool = False  # Shopee only: its own files say that a refund is in `other`
     items_back: int = 0  # Lazada only: the price of the refunded items before discounts, so it tells which items
     voucher: int = None  # the seller voucher the report still counts; None when the report does not say
     unpaid_shipping: int = 0  # asked from the buyer and never paid out, because no sale is left
+    list_price: int = 0  # Lazada only: what was sold, before any discount
     discounts: int = 0  # Lazada only: what all discounts took off the sale before any refund, less Lazada's own part
     share_left: Fraction = Fraction(0)  # Lazada only: what it paid towards the refunded items and has not taken back yet
     rebate_left: Fraction = Fraction(0)  # the part of share_left that is LazCoins rebate, which AutoCount does not book
     given_back: tuple = ()  # units by item of each return that was given back, one Counter for each
+    back_lines: tuple = ()  # (item, units, day) of every line of those returns
+    return_day: date = None  # the first day of any return on the list, whatever its status
     undecided: Counter = field(default_factory=Counter)  # units of returns that can still go either way
     returns: int = 0  # how many returns those two are
     refused: bool = False  # the list also has a return that was closed, cancelled or rejected
@@ -132,6 +140,7 @@ _SHOPEE_ORDER, _LAZADA_ORDER, _DAY, _SHOPEE_STATUS, _LAZADA_STATUS = (
 _BUYER_SHIPPING = "Customer Paid Shipping (SGD)"
 _ENTRY_DAYS = "Transaction Date"  # every day on which Lazada booked something for the order: "12 Nov 2026, 13 Dec 2026"
 HANDLING_FEE = -447  # Shopee's fee for checking a returned parcel: the only adjustment anyone has explained
+SHOPEE_FEES = {"commission": "Commission Fee (SGD)", "payment": "Transaction Fee (SGD)", "programme": "Service Fee (SGD)"}
 SHOPEE_COLUMNS = {
     "Order ID": _INFO, _SHOPEE_ORDER: _INFO, _DAY: _INFO, _SHOPEE_STATUS: _INFO, "Shopee Order Status": _INFO,
     "Courier Company": _INFO, "Tracking No": _INFO, "Total Order Weight (KG)": _INFO, "Total Order Amount (SGD)": _INFO,
@@ -173,6 +182,12 @@ LAZADA_SALE_BACK = (
     "Reversal of LazCoins Discount", "Reversal Price Cut Discount", "Reverse - Seller Virtual Credit - Co-fund Voucher",
     "Reverse - Seller Virtual Credit - Co-fund Price Cut",
 )
+# The fees with a name of their own: what was charged and what came back. The others, such as the LazCoins promotion, have none.
+LAZADA_NAMED_FEES = {
+    "commission": ("Commission", "Reversal Commission"),
+    "payment": ("Payment Fee", "Payment Fee Credit"),
+    "programme": ("SPA program Fee", "Reversal of SPA Program Fee"),
+}
 # What Lazada pays towards a sale, and what takes it back. It takes this back later than the item price.
 LAZADA_SHARE = {
     "Seller Virtual Credit - Co-fund Voucher": "Reverse - Seller Virtual Credit - Co-fund Voucher",
@@ -287,7 +302,7 @@ class SiteGiantFiles(SalesSource):
         returns = {GIVEN_BACK: {}, STANDS: {}, UNDECIDED: {}, CLOSED: {}}  # one rejected return says nothing about the next one
         newest = {}
         for (platform, number, return_number, item, _), (answer, units, day, refund) in lines.items():
-            returns[answer].setdefault((platform, number), []).append((return_number, item, units, refund))
+            returns[answer].setdefault((platform, number), []).append((return_number, item, units, refund, day))
             newest[platform] = max(day, newest.get(platform, day))
         return returns, newest
 
@@ -398,15 +413,17 @@ def _check_columns(header, needed, allowed, name):
 def _units(returns, key):
     """The returned units of one order, by return where the money went back, and in how many returns."""
     given_back, undecided, numbers, refunds = {}, Counter(), set(), {}
-    for number, item, n, refund in returns[GIVEN_BACK].get(key, ()):
+    for number, item, n, refund, _ in returns[GIVEN_BACK].get(key, ()):
         given_back.setdefault(number, Counter())[item] += n
         refunds[number] = refund
-    for number, item, n, _ in returns[UNDECIDED].get(key, ()):
+    for number, item, n, *_ in returns[UNDECIDED].get(key, ()):
         undecided[item] += n
         numbers.add(number)
-    return {"given_back": tuple(given_back.values()), "undecided": undecided, "returns": len(numbers | set(given_back)),
+    listed = [line for lines in returns.values() for line in lines.get(key, ())]
+    return {"given_back": tuple(given_back.values()), "back_lines": tuple((item, n, day) for _, item, n, _, day in returns[GIVEN_BACK].get(key, ())),
+            "return_day": min((day for *_, day in listed), default=None), "undecided": undecided, "returns": len(numbers | set(given_back)),
             "refused": key in returns[STANDS] or key in returns[CLOSED], "closed": len({number for number, *_ in returns[CLOSED].get(key, ())}),
-            "listed": any(key in lines for lines in returns.values()), "buyer_refund": sum(refunds.values())}
+            "listed": bool(listed), "buyer_refund": sum(refunds.values())}
 
 
 def _shopee_order(row, returns, coins):
@@ -430,6 +447,7 @@ def _shopee_order(row, returns, coins):
     return SiteGiantOrder(
         SHOPEE, number, row.day(_DAY), row.needed(_SHOPEE_STATUS), net, -sums[_REFUND], sums[_REBATE], fees, affiliate, shipping, other,
         unknown_charge=0 if sums[_ADJUSTMENT] == HANDLING_FEE else other, voucher=sums[_VOUCHER], unpaid_shipping=unpaid,
+        **{name: row.cents(column) for name, column in SHOPEE_FEES.items()}, return_shipping=sums[_RETURN_SHIPPING],
         platform_voucher=sums[_PLATFORM_VOUCHER], coins=coins.get(number), typed_coins=coins.get(number), **_units(returns, (SHOPEE, number)))
 
 
@@ -450,6 +468,8 @@ def _lazada_order(row, returns):
     return SiteGiantOrder(
         LAZADA, number, row.day(_DAY), status, net, -back, rebate,
         net - affiliate - shipping - other - sum(amounts.values()), affiliate, shipping, other,
+        **{name: -total(lambda fee, both=both: fee in both) for name, both in LAZADA_NAMED_FEES.items()},
+        return_shipping=-total(lambda fee: ms.LAZADA_FEES[fee] == ms.RETURN_SHIPPING), list_price=sold,
         items_back=-sold_back, discounts=sold - total(lambda fee: fee in LAZADA_SALE), share_left=sum(left.values()), rebate_left=left[ms.REBATE_REVERSAL], **_units(returns, (LAZADA, number)),
         last_entry=row.newest_day(_ENTRY_DAYS), returned_whole=status.casefold() == "returned" or bool(sold) and sold == -sold_back,
         return_started=not sold_back and any(cents for fee, cents in amounts.items() if fee.startswith(("Reversal", "Reverse -"))))

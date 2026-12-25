@@ -1,5 +1,8 @@
 # Energy@Grid Runtime Source-Durability Design
 
+**Live state (25 Dec 2026):** a design record. The scheduled task named below is not in use; the
+[Claude-free daily run](native_daily_claude_free.md) is the live one since 19 Oct 2026.
+
 Status: original design record. G3 implements the dual-stream repository path and adds
 the shared RunId check and process variable described below; the earlier runtime-source
 durability contract remains in force where this G3 amendment does not explicitly extend it.

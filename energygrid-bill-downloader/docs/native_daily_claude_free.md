@@ -2,9 +2,13 @@
 
 Status: source design and offline build for Web #226:6233858196 (owner-adopted Toolkit V3 three-role
 governance). It carries the historic G1 discovery (#226:6233468958) and the C1-C9 design challenge
-(#226:6233675384, Web adjudication #226:6233801525) into code. **It authorises no live effect.** The
-installed `af84e547` UAT host, its Claude WORK-profile task and the n8n run monitor stay unchanged until a
-separately authorised, verified single-writer cutover (section 9).
+(#226:6233675384, Web adjudication #226:6233801525) into code. **It authorises no live effect.**
+
+**Live state (25 Dec 2026):** live. Task `\XB\EnergyGrid Daily Bills Native` runs every day at 11:30 SGT since
+19 Oct 2026 (section 10.2), from the installed copy `298fed8`. Every daily run up to 24 Dec 2026 ended cleanly, and
+new bills were filed in Drive, checked by Google's SHA-256 and emailed once each. On 25 Dec 2026 the run could not
+fetch the Tenant Bill (`EG_TENANT_RENDER_ROW_NOT_VISIBLE`) and emailed that failure; the EB Bill check was fine. The Claude
+task it replaced is deleted. Sections 9 and 10 stay as the record of the switch-over.
 
 ## 1. Outcome
 
@@ -252,8 +256,9 @@ sources. Deliberate choices:
 The reporter is byte-unchanged and the monitor's rules are unchanged: the monitor alerts on a missing run
 report by 14:00 SGT and on a bill still PENDING, and stays silent on FAILURE streams because the Core emails
 them. Since #288 T1 (20 Nov 2026) the monitor sends its alerts by email through the shared `XB Ops Alert
-Email` workflow (system `ENERGYGRID`), not Telegram: `[XB alert] EnergyGrid daily run report missing` and
-`[XB alert] EnergyGrid EB Bill still pending` (or `Tenant Bill`), short table-first emails since December 2026.
+Email` workflow (system `ENERGYGRID`), not Telegram: `[ EnergyGrid ] Daily Run Report Missing` and
+`[ EnergyGrid ] EB Bill Still Pending` (or `Tenant Bill`), short table-first emails since 14 Dec 2026, with these
+subjects since 24 Dec 2026.
 The daily runner keeps that contract true:
 
 - It **submits** the run report (the PowerShell script runs `egmonitor.cmd` once) only when every FAILURE

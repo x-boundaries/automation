@@ -1,5 +1,8 @@
 # Energy@Grid Runtime Source-Durability Implementation Plan
 
+**Live state (25 Dec 2026):** a design record. The scheduled task named below is not in use; the
+[Claude-free daily run](native_daily_claude_free.md) is the live one since 19 Oct 2026.
+
 Status: original implementation plan with the G3 RunId amendment implemented in the
 launcher source and its synthetic contract tests. Remaining original plan material is
 historical design context unless the G3 amendment below explicitly updates it.

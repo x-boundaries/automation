@@ -1,5 +1,11 @@
 # Energy@Grid daily bill downloader
 
+**Status (25 Dec 2026):** the [Claude-free daily run](docs/native_daily_claude_free.md) is live every day at
+11:30 SGT on the owner PC, for EB Bills and Tenant Bills, since 19 Oct 2026. The daily
+[clean-up of old run records](docs/run_log_retention.md) is live at 19:30 SGT since 20 Oct 2026. The other daily
+paths below (browser, direct HTTP, native connector, dual-stream v3) are earlier designs, and no scheduled task starts
+them; the live run reuses their direct-HTTP and browser code to fetch the bills.
+
 Deterministic Windows downloader for the Energy@Grid tenant portal. The normal
 runtime is Python 3.14.x plus pinned Playwright and a freshly created browser
 context. It inventories the complete available bill list, validates PDFs, and
@@ -33,7 +39,8 @@ The browser source below remains the legacy default when `source` is absent.
 
 `python -m energygrid_bill_downloader.native_cli` drives the v4 Core through a stepwise protocol in
 which a Claude session performs the native Google Drive and Gmail connector calls and the Core seals,
-verifies and records each one. UAT only; see `docs/native_connector_bridge.md`.
+verifies and records each one. It was used until 19 Oct 2026, and the Claude-free daily run replaced it; see
+`docs/native_connector_bridge.md`.
 
 ## Claude-free daily run (EnergyGrid #226 V3 G1)
 
@@ -41,13 +48,12 @@ verifies and records each one. UAT only; see `docs/native_connector_bridge.md`.
 the same v4 Core with no model: acquire, the Core-written Google Drive for desktop copy verified by
 Google's own SHA-256 through an authenticated loopback n8n Drive Verify workflow, at most one owner email
 per notification through n8n, then status. A Windows task runs it through the locked, no-argument
-`runtime/scheduler/egdaily.ps1.template`. Source and offline tests only; the installed UAT host is
-unchanged until a separately authorised cutover. See `docs/native_daily_claude_free.md`.
+`runtime/scheduler/egdaily.ps1.template`. Live since 19 Oct 2026. See `docs/native_daily_claude_free.md`.
 
 Run-evidence retention (#257): `runtime/maintenance/energygrid_retention.py` keeps clean daily run folders
 for 90 complete SGT days, then prunes only independently proven clean runs. It archives every incident
 privately with SHA-256 readback and rotates `egdaily.log` without truncating it. Dry run by default; the
-task template ships disabled. Source and offline tests only. See `docs/run_log_retention.md`.
+task template ships disabled. Live on the owner PC since 20 Oct 2026, with `-Apply`. See `docs/run_log_retention.md`.
 
 ## Dual-stream v3 path (EnergyGrid #226 G3)
 
