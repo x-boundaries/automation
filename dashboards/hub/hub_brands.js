@@ -631,8 +631,9 @@
     });
     hits.forEach(function (h) {
       var o = h.order, k = o.platform + "|" + o.mp_order_id;
-      // AutoCount's own order ID is often another channel's order number too, so it never counts as typed in full.
-      put(site[k] ? k : "", site[k] || h, Math.max(fit([o.mp_order_id].concat(o.documents.map(function (d) { return d.doc_no; }))), Math.min(1, fit([o.order_id]))));
+      // AutoCount's own order ID heads the card of an order that only AutoCount has, but it can be another order's number too:
+      // typed in full it comes after the order whose own number it is, and before longer numbers that hold it.
+      put(site[k] ? k : "", site[k] || h, Math.max(fit([o.mp_order_id].concat(o.documents.map(function (d) { return d.doc_no; }))), fit([o.order_id]) * 0.75));
     });
     return out.sort(function (a, b) { return b.fit - a.fit || (a.x.month < b.x.month ? 1 : a.x.month > b.x.month ? -1 : a.n - b.n); }).map(function (x) { return x.x; });
   }
