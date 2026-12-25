@@ -779,6 +779,7 @@ class WhatThePageSays(unittest.TestCase):
         for said in (items, claude):
             self.assertIn("The weekly file with SiteGiant's figures was not found. Shopee and Lazada use AutoCount's vouchers and fees until it is there.", said)
             self.assertNotIn("not in the weekly file yet", said)
+        self.assertIn("Lazada bills that fee apart from its orders. Finance's", items, "there is no Programme figure without SiteGiant's")
 
     def test_gst_comes_from_the_file(self):
         net = self.key(gst_percent=8)
