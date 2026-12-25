@@ -138,6 +138,8 @@ class FakeShopify:
         self.next_gid = 900
         self.page_limit = None  # round 7c: initial-link pages
         self.unindexed: set[str] = set()  # round 8: not yet in the phone search
+        self.full_reads: list[float] = []  # #268 row 84: the time each read of everybody was given
+        self.full_read_error: Exception | None = None
         self.email_reads: list[str] = []  # #155 BF2a
         self.email_read_error = False
         self.consent_reads: list[str] = []  # #268 PR-A (C1): the read after each create
@@ -164,6 +166,13 @@ class FakeShopify:
 
     def customer(self, customer_gid, birthday):
         return self.customers.get(customer_gid)
+
+    def all_customers(self, birthday, *, seconds):
+        # #268 row 84: the whole list, or an error.
+        self.full_reads.append(seconds)
+        if self.full_read_error is not None:
+            raise self.full_read_error
+        return list(self.customers.values())
 
     @staticmethod
     def _as_found(item, **left_out):
@@ -251,8 +260,8 @@ class FakeAc2:
         found = []
         for m in self.members:
             key = sync.member_no_key(m.member_no)
-            mobile = "".join(ch for ch in (m.mobile_phone or "") if ch.isdigit())
-            typed = "".join(ch for ch in m.member_no.replace("(0)", "") if ch not in " -+()./[]\t\u00a0\u2013\u2014")  # the bridge's REPLACE list
+            mobile = "".join(ch for ch in (m.mobile_phone or "") if ch not in " -+().")  # the bridge's REPLACE lists, no more
+            typed = "".join(ch for ch in m.member_no.replace("(0)", "") if ch not in " -+()./[]\t\u00a0\u2013\u2014")
             if (phone_digits and (key in {phone_digits, local_digits} or mobile in {phone_digits, local_digits} or typed == phone_digits)) or (
                     local_digits and local_digits in m.member_no) or key in keys:
                 found.append(m)
