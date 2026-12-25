@@ -453,7 +453,7 @@ Money is in whole cents, ex-GST, S$, signed as in AutoCount: a credit note or a 
 
 **It adds up:** the sum of the lines per `day`, `channel`, item code and `customer_group` is that row of `sales_item_days.json.gz`, exactly, in units, `gross`, `discount`, `net_sale` and `cost`. The nightly run checks this and publishes nothing when it is a cent off.
 
-**To show the orders behind an item:** take the documents of the chosen days, channels and groups that have a line with that item code, newest first. Leave out unfinished days as for every other figure (documents after the day before `as_of_local`). To find one order, look for `doc_no` or `shopify_order`.
+**To show the orders behind an item:** take the documents of the chosen days, channels and groups that have a line with that item code, newest first. Leave out unfinished days as for every other figure (documents after the day before `as_of_local`). To find one order, look for `doc_no` or `shopify_order`. The Performance Hub reads the file this way (`read()` in `dashboards/hub/hub_orders.js`; live when the page is next published).
 
 **Not in it:** marketplace orders; the shipping a Shopify customer paid and discounts on a document without an item (both are in `unallocated` of the item file); customers, descriptions, stock places and outlets.
 

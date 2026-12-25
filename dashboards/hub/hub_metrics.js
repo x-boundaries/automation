@@ -76,7 +76,7 @@
   var NOTE_FEES = "Fees are marketplace fees only: other channels' fees are not in AutoCount.";
   var NOTE_SALES = "Sales are ex-GST, after vouchers and discounts; returns are taken off.";
   // With SiteGiant's figures on the page: every month counts a return this way, also a month whose figures are AutoCount's.
-  var NOTE_RETURNS = "A return is taken off on the day of its order, so more returns can still come, most of all for the newest month.";
+  var NOTE_RETURNS = "A Shopee or Lazada return is taken off on the day of its order, so more of them can still come, most of all for the newest month.";
   var NOTE_MARKETING = "Marketing spend outside AutoCount is not included.";
 
   function fail(code, detail) {
