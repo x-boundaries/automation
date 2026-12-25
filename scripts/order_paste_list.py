@@ -8,11 +8,11 @@ Runs on the server PC as the scheduled task \\XB\\XB-OrderPasteList, every 10 mi
   2. finds each line's item in the hourly AutoCount item list by barcode or exact item code, never by its name,
   3. compares each price with the last one in AutoCount's purchase documents,
   4. writes "<file> - checked.xlsx" into the folder Checked beside the file: a summary, what to check first, and the
-     lines in the column order of the purchase order screen.
+     lines under AutoCount's own column names, ready for its Paste Item Detail Only.
 
 A person pastes and saves the order. This job never opens AutoCount and never changes the dropped file.
 
-A checked file is left alone until the file changes or its result is deleted. While the item list or the price file is
+A checked file is left alone until the file or the paste columns change, or its result is deleted. While the item list or the price file is
 too old, the result says "not checked yet" and the file is tried again every run.
 
 Commands:
@@ -20,7 +20,7 @@ Commands:
   run --config FILE              the scheduled run
 
 Exit codes: 0 done; 1 a file waits for fresh AutoCount files or could not be read or written; 2 settings invalid;
-3 internal error (no detail printed). The printed line holds counts and codes only.
+3 internal error (no detail printed). The printed line holds counts and codes, and for wrong paste columns what to correct.
 
 Standard library only. Reads the item list as scripts/restock_list.py does. Docs: docs/order_paste_list.md
 """
@@ -29,6 +29,7 @@ import argparse
 import csv
 import hashlib
 import io
+import json
 import re
 import struct
 import sys
@@ -55,7 +56,7 @@ PRICES_FILE, PRICES_SCHEMA = "ac2_purchase_documents_latest.json.gz", "xb.ac2.pu
 
 RESULT_FOLDER, RESULT_ENDING = "Checked", " - checked.xlsx"
 SUMMARY, CHECK_FIRST, READY = "Summary", "Check first", "Ready to paste"
-FINGERPRINT = "File fingerprint"
+FINGERPRINT = "Fingerprint of the file and the paste columns"
 MAX_FILE_BYTES = 32 * 1024 * 1024
 HEADING_ROWS = 40  # how far down the headings may start
 MAX_TEXT = 200
@@ -65,7 +66,18 @@ SETTINGS_KEYS = {"schema", "orders_folder", "stock_folder", "prices_folder", "ma
 SUPPLIER_KEYS = {"folder", "currency", "overseas", "tax_code", "layouts"}
 LAYOUT_KEYS = {"name", "columns", "totals", "not_lines", "rows_without_quantity"}
 COLUMN_FIELDS = {"barcode", "item_code", "quantity", "price", "currency", "order_no", "description"}
-PASTE_FIELDS = ("item_code", "description", "unit", "quantity", "price", "tax_code")
+# AutoCount's own names for the columns that this job fills. Its paste goes by these names, not by the order of the columns.
+# "Unit Price" with a space is ignored without a warning, and AutoCount fills in a price of its own (paste test, 25 Dec 2026).
+PASTE_HEADINGS = {"item_code": "ItemCode", "description": "Description", "unit": "UOM", "quantity": "Qty", "price": "UnitPrice",
+                  "tax_code": "TaxCode"}
+PASTE_FIELDS = tuple(PASTE_HEADINGS)
+# Every column of the purchase order lines, as AutoCount's Copy As Spreadsheet names them.
+AUTOCOUNT_COLUMNS = (
+    "ItemCode", "PackageCode", "PackageDetailItemCode", "Description", "Desc2", "UOM", "UserUOM", "BatchNo", "ProjNo", "DeptNo",
+    "Qty", "FOCQty", "UnitPrice", "Discount", "SubTotal", "TaxCode", "TaxRate", "SalesExemptionNo", "DeliveryDate",
+    "EstimatedDeliveryDate", "Transferable", "AddToSubTotal", "PrintOut", "Location", "Numbering", "FurtherDescription", "UDF_ISku",
+    "UDF_PostISku", "UDF_Id")
+PRICE_DECIMALS = 2  # AutoCount rounds a pasted price to this many
 PASTE_NEEDS = ("item_code", "quantity", "price")
 FOLDER_RE = re.compile(r"^[^\x00-\x1f<>:\"/\\|?*]{1,80}$")
 NOT_TEXT_RE = re.compile("[\x00-\x1f\x7f\ud800-\udfff\ufffe\uffff]+")
@@ -113,6 +125,30 @@ def _supplier(raw):
     return Supplier(raw["folder"], raw["currency"], raw["overseas"], raw["tax_code"], tuple(map(_layout, raw["layouts"])))
 
 
+class PasteHeadingsWrong(sw.SettingsError):
+    """Paste columns that AutoCount would refuse, or worse, ignore. `why` says what to correct, without a value of the settings."""
+
+    def __init__(self, why):
+        super().__init__("settings_paste_headings_invalid")
+        self.why = why
+
+
+def _check_paste_headings(columns):
+    if columns[0].get("field") != "item_code":
+        raise PasteHeadingsWrong("The first paste column must be ItemCode. AutoCount refuses the paste otherwise.")
+    free = set(AUTOCOUNT_COLUMNS) - set(PASTE_HEADINGS.values())  # what a fixed text may use, each once
+    for place, column in enumerate(columns, 1):
+        if "field" in column:
+            if column["heading"] != PASTE_HEADINGS[column["field"]]:
+                raise PasteHeadingsWrong("Paste column %d must have the heading %s, spelled exactly like that. With another one "
+                                         "AutoCount refuses the paste, or ignores the column without a warning." % (place, PASTE_HEADINGS[column["field"]]))
+        elif column["heading"] not in free:
+            raise PasteHeadingsWrong("Paste column %d has a fixed text: its heading must be another column name of AutoCount, and "
+                                     "stand once. The runbook lists them." % place)
+        else:
+            free.remove(column["heading"])
+
+
 def parse_settings(raw):
     """Check every value; raise SettingsError with a closed code on the first problem."""
     sw._require(isinstance(raw, dict), "settings_not_object")
@@ -130,11 +166,12 @@ def parse_settings(raw):
         raise sw.SettingsError("settings_paste_tested_on_invalid") from None
     columns = raw["paste_columns"]
     sw._require(isinstance(columns, list) and all(
-        isinstance(c, dict) and set(c) in ({"heading", "field"}, {"heading", "text"}) and _words(c["heading"])
+        isinstance(c, dict) and set(c) in ({"heading", "field"}, {"heading", "text"}) and isinstance(c["heading"], str)
         and (c.get("field") in PASTE_FIELDS if "field" in c else isinstance(c["text"], str)) for c in columns),
         "settings_paste_columns_invalid")
     fields = [c["field"] for c in columns if "field" in c]
     sw._require(len(set(fields)) == len(fields) and set(PASTE_NEEDS) <= set(fields), "settings_paste_columns_invalid")
+    _check_paste_headings(columns)
     sw._require(isinstance(raw["suppliers"], list) and bool(raw["suppliers"]), "settings_suppliers_invalid")
     suppliers = {s.folder.casefold(): s for s in map(_supplier, raw["suppliers"])}
     sw._require(len(suppliers) == len(raw["suppliers"]), "settings_suppliers_invalid")
@@ -190,6 +227,17 @@ class Line:
     @property
     def ready(self):
         return not self.problems
+
+    @property
+    def is_rounded(self):
+        """Whether AutoCount changes this price when it is pasted."""
+        return self.price is not None and self.price != round(self.price, PRICE_DECIMALS)
+
+    @property
+    def price_notes(self):
+        """What to look at in a price that is used as it is."""
+        rounded = "The price %s has more than %d decimals: AutoCount rounds it to %d" % (self.price, PRICE_DECIMALS, PRICE_DECIMALS)
+        return ([self.price_change] if self.price_change else []) + ([rounded] if self.is_rounded else [])
 
 
 @dataclass(frozen=True)
@@ -734,7 +782,7 @@ class ResultBook:
         if self.prices is None:
             table.add("PRICES WERE NOT COMPARED with earlier orders: check them yourself.", text=ALARM)
         if self.settings["paste_tested_on"] is None:
-            table.add("The column order has not been tried in AutoCount yet: compare every column before you save.", text=ALARM)
+            table.add("The paste has not been tried in AutoCount yet: compare every column before you save.", text=ALARM)
         table.add()
         table.add("Supplier", self.supplier.folder)
         table.add("File", self.name)
@@ -762,6 +810,11 @@ class ResultBook:
             table.add("Price rises above %d%%" % self.settings["price_rise_percent"], sum(changed))
             table.add("Price falls above %d%%" % self.settings["price_fall_percent"], len(changed) - sum(changed))
             table.add("No earlier price in %s" % self.supplier.currency, self.unknown_prices)
+        rounded = sum(line.is_rounded for line in lines)
+        table.add("Prices with more than %d decimals" % PRICE_DECIMALS, rounded)
+        if rounded:
+            table.add("AutoCount rounds these prices to %d decimals, so its total can differ from the one here. They are marked in '%s'."
+                      % (PRICE_DECIMALS, CHECK_FIRST), text=BOLD)
         self._what_was_read(table)
         table.add()
         units = sorted({line.item["uom"] or "no unit" for line in lines if line.item})
@@ -770,8 +823,12 @@ class ResultBook:
                       "correct both." % ", ".join(units))
         if "currency" not in self.order.layout.columns:
             table.add("The file does not name a currency: its prices are taken as %s." % self.supplier.currency)
+        table.add("Copy the sheet '%s' with its heading row, and paste it once: a second paste adds the lines again." % READY)
+        if self.supplier.overseas or all(c.get("field") != "tax_code" for c in self.settings["paste_columns"]):
+            table.add("The tax cells are empty. AutoCount then fills in the supplier's default tax code, or its own: an empty cell does "
+                      "not mean \"no tax\".", text=BOLD)
         if self.supplier.overseas:
-            table.add("Overseas order: no GST code. In AutoCount the tax must be 0 before you save.", text=BOLD)
+            table.add("Overseas order: in AutoCount the tax must be 0 before you save.", text=BOLD)
         if len(self.sheet_of) > 1:
             table.add()
             table.add("Order number", "Ready", "Units", "Total " + self.supplier.currency, "Sheet", text=HEAD)
@@ -809,14 +866,13 @@ class ResultBook:
         table = _SheetWriter(book, CHECK_FIRST, [10, 18, 18, 60, 14, 40, 10, 14, 40])
         table.add("Row in the file", "Order number", "Code in the file", "Reason", "In the paste list", "Name in the file",
                   "Quantity", "Price", "Item in AutoCount", text=HEAD)
-        rank = {True: 0, False: 2}
-        shown = [line for line in self.order.lines if line.problems or line.price_change]
-        for line in sorted(shown, key=lambda line: 1 if line.price_change else rank[line.is_new]):
-            reason = "; ".join(([line.price_change] if line.price_change else []) + line.problems)
+        shown = [line for line in self.order.lines if line.problems or line.price_notes]
+        for line in sorted(shown, key=lambda line: 0 if line.is_new else 1 if line.price_notes else 2):
+            reason = "; ".join(line.price_notes + line.problems)
             item = "%s %s" % (line.item["code"], line.item["description"] or "") if line.item else ""
             table.add(line.row, line.order_no, line.code, reason, "Yes" if line.ready else "No", line.description,
-                      line.quantity, line.price, item, text=MOVED_TEXT if line.price_change else TEXT,
-                      figure=MOVED if line.price_change else NUMBER)
+                      line.quantity, line.price, item, text=MOVED_TEXT if line.price_notes else TEXT,
+                      figure=MOVED if line.price_notes else NUMBER)
 
     def _ready(self, book, sheet, lines):
         columns = self.settings["paste_columns"]
@@ -826,7 +882,7 @@ class ResultBook:
             values = {"item_code": line.item["code"], "description": line.item["description"] or "", "unit": line.item["uom"] or "",
                       "quantity": line.quantity, "price": line.price, "tax_code": self.supplier.tax_code}
             table.add(*(values[c["field"]] if "field" in c else c["text"] for c in columns),
-                      text=MOVED_TEXT if line.price_change else TEXT, figure=MOVED if line.price_change else NUMBER)
+                      text=MOVED_TEXT if line.price_notes else TEXT, figure=MOVED if line.price_notes else NUMBER)
 
 
 # --------------------------------------------------------------------------------------------- #
@@ -841,6 +897,7 @@ class PasteListRun:
         self.root = Path(settings["orders_folder"])
         self.counts = dict.fromkeys(("files", "checked", "kept", "refused", "waiting", "failed"), 0)
         self._autocount = None
+        self._columns = json.dumps(settings["paste_columns"], sort_keys=True).encode()
 
     def run(self):
         """(exit code, what to print)."""
@@ -884,7 +941,8 @@ class PasteListRun:
 
     def _result_of(self, source, target):
         data = b"" if source.stat().st_size > MAX_FILE_BYTES or source.suffix.lower().startswith(".g") else source.read_bytes()
-        fingerprint = hashlib.sha256(data).hexdigest()
+        # With the paste columns in it, so that no result with older headings stays for someone to paste.
+        fingerprint = hashlib.sha256(hashlib.sha256(data).digest() + self._columns).hexdigest()
         if self._is_done(target, fingerprint):
             return "kept"
         try:
@@ -916,7 +974,7 @@ class PasteListRun:
 
     @staticmethod
     def _is_done(target, fingerprint):
-        """Whether the result is of this very file. Its Summary says so, also when a person added notes to it."""
+        """Whether the result is of this very file and these paste columns. Its Summary says so, also when a person added notes to it."""
         try:
             data = target.read_bytes()
         except FileNotFoundError:
@@ -955,6 +1013,8 @@ def main(argv=None, *, now=None):
             code, said = PasteListRun(settings, now or sw.local_now()).run()
     except sw.SettingsError as exc:
         code, said = sw.EXIT_SETTINGS, {"ok": False, "code": exc.code}
+        if isinstance(exc, PasteHeadingsWrong):
+            said["why"] = exc.why
     except Exception:  # noqa: BLE001 - one closed code, no traceback or path in the task log
         code, said = sw.EXIT_INTERNAL, {"ok": False, "code": "internal_error"}
     sw._print(said)

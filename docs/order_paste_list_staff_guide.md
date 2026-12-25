@@ -8,11 +8,18 @@ You drop the supplier's confirmed order in a folder. About 10 minutes later ther
 2. **Drop it in the supplier's own folder**, inside the order folder.
 3. **Wait about 10 minutes**, then open the folder **Checked** beside it. Your result is `<your file> - checked.xlsx`.
 4. **Read the sheet Summary.** The lines at the top say whether everything is in the list. Compare lines, units and total with the supplier's own order, and look at **What was read** for sheets and rows that were left out.
-5. **Go through the sheet Check first.** New items stand at the top, then big price changes, then the rest. Each line says why it is there.
-6. **In AutoCount**, make a new purchase order and choose the supplier. Paste the lines of the sheet **Ready to paste** into the order lines. When the file holds several order numbers, there is one sheet for each: make one order per sheet.
-7. **Before you save**, compare lines, units and total with the Summary. For an overseas order the tax must be 0.
+5. **Go through the sheet Check first.** New items stand at the top, then prices to look at, then the rest. Each line says why it is there.
+6. **In AutoCount**, make a new purchase order and **choose the supplier first**.
+7. **Copy** the whole sheet **Ready to paste** with its heading row: click in it, press Ctrl+A, then Ctrl+C. Never change the headings: AutoCount ignores a heading it does not know, without a warning, and then the prices can be wrong.
+8. **Paste:** on the **Edit** tab of the order, choose **Paste Item Detail Only**. Paste once: a second paste adds the lines again. About 900 lines take 12 seconds, and the window does not answer meanwhile.
+9. **Before you save**, compare the number of lines and the total with the Summary. For an overseas order the tax must be 0.
+10. **Something is wrong?** Cancel the order. AutoCount asks whether to save the changes: answer **No** (Yes is already selected).
 
-As long as one of the red lines at the top of the Summary says that the column order has not been tried in AutoCount, compare every column after you paste. Until that test is done it is also not known whether the heading row must be copied too: try the lines without it first, and check that the first line arrived.
+When the file holds several order numbers, there is one sheet for each: make one order per sheet.
+
+**Tax:** an empty tax cell does not mean "no tax". AutoCount then fills in the supplier's default tax code, or its own. If an overseas order shows tax, do not save it: ask finance.
+
+As long as a red line at the top of the Summary says that the paste has not been tried in AutoCount, compare every column after you paste.
 
 ## What the Summary can say
 
@@ -26,6 +33,7 @@ As long as one of the red lines at the top of the Summary says that the column o
 | NOT CHECKED | Do what the line below it says, for example put a heading back. The file is tried again by itself |
 | NOT CHECKED YET | AutoCount's own list is too old right now, or the file is open somewhere. Close it and wait: it is tried again by itself. Still there tomorrow? Tell the automation team |
 | Hidden rows that are lines too | These rows are hidden in the file but they are in the list. Check that they belong to the order |
+| Prices with more than 2 decimals | AutoCount rounds these prices to 2 decimals, so its total can differ a little from the Summary |
 | Taken per unit of AutoCount | Does the supplier count in boxes or sets? Then correct quantity and price first |
 
 ## What Check first can say
@@ -34,6 +42,7 @@ As long as one of the red lines at the top of the Summary says that the column o
 | --- | --- |
 | New item | Make the item in AutoCount first. If it is there but switched off, ask before you switch it on |
 | Price up, or price down | The line **is** in the paste list, in yellow. Check the price against the order, and ask the supplier if you did not expect it |
+| The price has more than 2 decimals | The line **is** in the paste list, in yellow. AutoCount rounds the price to 2 decimals: check it and the total after you paste |
 | Not the same as AutoCount's code | A blank, a zero or a capital differs. Correct the code in the file if it is that item |
 | The barcode was shortened by Excel | Type the whole barcode in a cell with the format Text |
 | The same item is on two rows | Make it one line, or type both in by hand |
