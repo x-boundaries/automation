@@ -198,10 +198,7 @@ class PasteFolder(unittest.TestCase):
         folder = self.orders / supplier
         folder.mkdir(exist_ok=True)
         path = folder / name
-        if name.endswith(".csv"):
-            path.write_text("\n".join(",".join("" if c is None else str(c) for c in row) for row in rows), encoding="utf-8")
-        else:
-            write_xlsx(path, sheets or {"Sheet1": rows})
+        write_xlsx(path, sheets or {"Sheet1": rows})
         return path
 
     def run_job(self, now=NOW):
@@ -317,10 +314,9 @@ class ReadyTests(PasteFolder):
         self.assertIn(said, summary)
         self.assertNotIn("the tax must be 0", summary)
 
-    def test_a_csv_file(self):
-        _, first, ready = self.check([HEAD, [SOCKS, "x", 3, '"1,250.50"'], ["2E+12", "x", 1, 5]], name="FAKE.csv")
-        self.assertEqual([(r[0], r[5]) for r in ready], [(SOCKS, "1250.5")])
-        self.assertIn("shortened", first[0]["Reason"])
+    def test_a_price_typed_as_text_with_a_comma_for_thousands(self):
+        _, first, ready = self.check([HEAD, [SOCKS, "x", 3, "1,250.50"]])
+        self.assertEqual(([(r[0], r[5]) for r in ready], first), ([(SOCKS, "1250.5")], []))
 
     def test_an_untested_paste_order_is_said_on_every_result(self):
         rows = [HEAD, [JACKET_S, "x", 1, 5]]
@@ -678,11 +674,23 @@ class NothingLeftOutTests(PasteFolder):
             source.unlink()
 
     def test_a_table_above_with_wholly_other_headings_is_named_at_the_top(self):
-        summary, _, _ = self.check([["Barcode", "Article", "Pieces", "Cost"], [JACKET_M, "x", 9, 100], [None, "Rate", None, 120], HEAD, self.LINE])
+        summary, _, _ = self.check([["Code", "Article", "Pieces", "Cost"], ["EX-5", "x", 9, 100], [None, "Rate", None, 120], HEAD, self.LINE])
         self.assertNotIn("All 1 lines", summary)
         self.assertIn("PARTS OF THE FILE WERE NOT READ", summary)
         self.assertIn("ROWS NOT READ | row 2", summary)
         self.assertIn("Rows above the headings | rows 1, 3", summary)
+
+    def test_a_barcode_above_the_headings_is_named_at_the_top_wherever_its_figures_stand(self):
+        other = [None, "Barcode", "Article", "Colour", "Pieces", "Cost"]
+        for n, code in enumerate((JACKET_M, int(JACKET_L), SOCKS)):  # as text, as a number, with 12 digits
+            summary, _, _ = self.check([other, [None, code, "x", "red", 9, 100], HEAD, self.LINE], name="A%d.xlsx" % n)
+            self.assertNotIn("All 1 lines", summary)
+            self.assertIn("ROWS NOT READ | row 2", summary)
+            self.assertIn("Rows above the headings | row 1", summary)
+        # An order number, an account number and a long number without a right check digit are no barcodes.
+        summary, _, _ = self.check([["Order", "4500012345"], ["Account", "1000000001"], ["Ref", "2000000000016"], HEAD, self.LINE], name="B.xlsx")
+        self.assertIn("All 1 lines are in the paste list.", summary)
+        self.assertIn("Rows above the headings | rows 1 to 3", summary)
 
     def test_a_row_with_only_a_date_or_an_unsaved_formula_is_named(self):
         for n, cell in enumerate(((date(2026, 1, 2), "yyyy-mm-dd"), xlsx.Formula("A1"))):
@@ -774,54 +782,10 @@ class PlainNumberTests(PasteFolder):
         self.held("The order number is a date", [SeveralOrdersTests.HEAD, [day, JACKET_S, 1, 5, "USD"]], supplier="Example Wool")
 
     def test_points_and_commas_that_can_mean_two_things(self):
-        for n, (quantity, price) in enumerate((("1.000", "11"), ("1", "11.049"), ("1", "1,250"))):
-            self.held("thousands or decimals?", [["ITEMCODE;Name;Qty;Unit"], ["%s;x;%s;%s" % (JACKET_S, quantity, price)]], name="S%d.csv" % n)
-        self.held("thousands or decimals?", [HEAD, [JACKET_S, "x", 1, "11.049"]])  # typed as text in Excel
-        for n, price in enumerate(("11.05", "11.0495")):
-            _, _, ready = self.check([["ITEMCODE;Name;Qty;Unit"], ["%s;x;1;%s" % (JACKET_S, price)]], name="G%d.csv" % n)
-            self.assertEqual(ready[0][5], price)
-        self.assertEqual(self.check([HEAD, [JACKET_S, "x", 1, Decimal("11.049")]], name="N.xlsx")[2][0][5], "11.049")
-
-    def test_a_csv_row_with_a_cell_too_many(self):
-        self.held("more cells than the heading row", [HEAD, [JACKET_S, "x", "1,250", 11049]], name="A.csv")
-
-
-class CommaInANumberTests(PasteFolder):
-    """A CSV file whose last column is not used, and rows that leave it out: 1,250 without quotes then fits into the row."""
-
-    HEAD = [*HEAD, "Remark"]
-    REASON = "a comma inside a number may have moved the cells"
-
-    def held_rows(self, *rows, name, head=None):
-        _, first, ready = self.check([head or self.HEAD, *rows], name=name)
-        for f in first:
-            self.assertIn(self.REASON, f["Reason"])
-        return [f["Row in the file"] for f in first], len(ready)
-
-    def test_a_number_behind_the_used_columns_holds_the_line(self):
-        moved = [JACKET_S, "x", "1,250", 11049]
-        for n, others in enumerate(([], [[JACKET_M, "x", 2, 100]], [[JACKET_M, "x", 2, 100, None], [JACKET_L, "x", 2, 100, "by sea"]])):
-            self.assertEqual(self.held_rows(moved, *others, name="A%d.csv" % n), (["2"], len(others)))
-        self.assertEqual(self.held_rows(moved, [JACKET_M, "x", 2, 100], name="B.csv", head=[*HEAD, None]), (["2"], 1))  # no heading at all
-
-    def test_prices_that_all_moved_the_same_way_are_held(self):
-        self.assertEqual(self.held_rows([JACKET_S, "x", 4, "11,049"], [JACKET_M, "x", 2, "9,500"], name="A.csv"), (["2", "3"], 0))
-        # A comma as the decimal mark, on every line and on the only line.
-        self.assertEqual(self.held_rows([JACKET_S, "x", 4, "12,50"], [JACKET_M, "x", 2, "1200,95"], name="B.csv"), (["2", "3"], 0))
-        self.assertEqual(self.held_rows([JACKET_S, "x", 4, "1200,5"], name="C.csv"), (["2"], 0))
-
-    def test_a_column_that_plainly_holds_numbers_or_words_is_fine(self):
-        for n, rows in enumerate((
-                [[JACKET_S, "x", 4, 100, 400]],  # quantity x price
-                [[JACKET_S, "x", 4, 100, 400], [JACKET_M, "x", 2, 100, None]],
-                [[JACKET_S, "x", 4, 11049, 15900], [JACKET_M, "x", 2, 9500, 12900]],
-                [[JACKET_S, "x", 4, "12.50", "39.90"], [JACKET_M, "x", 2, "9.95", "29.90"]],
-                [[JACKET_S, "x", 4, 100, "by sea"], [JACKET_M, "x", 2, '"1,250"', None]])):
-            self.assertEqual(self.held_rows(*rows, name="A%d.csv" % n), ([], len(rows)))
-        # An unused number in front of the used columns, a file parted by semicolons, and an Excel file: nothing can have moved.
-        self.assertEqual(self.held_rows([7, JACKET_S, "x", 4, 100], [None, JACKET_M, "x", 4, 100], name="B.csv", head=["No", *HEAD]), ([], 2))
-        self.assertEqual(self.held_rows(["%s;x;1;250;11049" % JACKET_S], name="C.csv", head=[";".join(self.HEAD)]), ([], 1))
-        self.assertEqual(self.held_rows([JACKET_S, "x", 1, 250, 11049], name="D.xlsx"), ([], 1))
+        for n, (quantity, price) in enumerate((("1.000", "11"), ("1", "11.049"))):  # typed as text
+            self.held("thousands or decimals?", [HEAD, [JACKET_S, "x", quantity, price]], name="S%d.xlsx" % n)
+        for n, price in enumerate(("11.05", "11.0495", Decimal("11.049"))):
+            self.assertEqual(self.check([HEAD, [JACKET_S, "x", 1, price]], name="G%d.xlsx" % n)[2][0][5], str(price))
 
 
 class SeveralOrdersTests(PasteFolder):
@@ -889,7 +853,23 @@ class RefusedTests(PasteFolder):
         write_xlsx(path, {"Sheet1": [HEAD]})
         self.refused(path, "supplier's folder")
 
-    def test_files_that_are_not_excel_or_csv(self):
+    def test_a_csv_file_is_refused_and_never_to_be_saved_as_excel(self):
+        for name in ("order.csv", "ORDER.CSV", "order.txt", "order.tsv"):
+            path = self.orders / "Example Outdoor" / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_text("ITEMCODE,Name,Qty,Unit\n%s,x,4,100\n" % JACKET_S)  # nothing wrong with this one
+            self.refused(path, "A CSV or text file is not taken", "Ask the supplier for the Excel file (.xlsx)", "Do not open this file in Excel and save it")
+            self.assertNotIn("Save As", self.parts(path)[0])
+            shutil.rmtree(path.parent)
+
+    def test_no_message_leads_to_a_csv_file_saved_as_excel(self):
+        renamed = self.drop([HEAD])  # a CSV file that someone gave another ending
+        renamed.write_text("ITEMCODE,Name,Qty,Unit\n%s,x,1,250,11049\n" % JACKET_S)
+        self.refused(renamed, "Never save a CSV file as Excel: ask the supplier for the Excel file")
+        renamed.rename(renamed.with_suffix(".dat"))
+        self.refused(renamed.with_suffix(".dat"), "Never save a CSV file as Excel: ask the supplier for the Excel file")
+
+    def test_files_that_are_not_excel(self):
         for name in ("order.pdf", "order.xls", "order.gsheet", "order"):
             path = self.orders / "Example Outdoor" / name
             path.parent.mkdir(exist_ok=True)
@@ -1012,9 +992,9 @@ class RunTests(PasteFolder):
         self.assertTrue(self.result_path(good).exists())
 
     def test_characters_that_a_workbook_cannot_hold(self):
-        source = self.drop([["ITEMCODE,Name,Qty,Unit"], ["%s\x01,a\x0bb\x02,1,5" % JACKET_S]], name="A.csv")
-        self.assertEqual(self.run_job()[0], 0)
-        self.assertEqual(len(self.parts(source)[1]), 1)  # readable, and the odd code is not taken for the item
+        self.item(JACKET_S, "Example\x0bJacket\x02")  # a name out of AutoCount
+        _, _, ready = self.check(self.ROWS)
+        self.assertEqual(ready[0][1], "Example Jacket ")
 
     def test_the_dropped_file_and_what_else_lies_there_are_never_touched(self):
         source = self.drop(self.ROWS)
@@ -1273,7 +1253,7 @@ class DocumentTests(unittest.TestCase):
     def test_the_staff_guide_says_what_to_compare_and_what_to_do_when_the_paste_is_refused(self):
         text = STAFF_GUIDE.read_text(encoding="utf-8")
         for words in ("**before tax**", "the row **Ready to paste**", "Not a valid Tab Delimited Text Format", "nothing was added",
-                      "Google Drive", "Excel files are safer than CSV"):
+                      "Google Drive", "ask the supplier for the Excel file", "Never open a CSV file in Excel and save it"):
             self.assertIn(words, text)
         self.assertNotIn("drive.google.com", text)
 

@@ -1,7 +1,7 @@
 """A supplier's confirmed order, checked and ready to paste into AutoCount's own purchase order screen (#546 row 11).
 
 Runs on the server PC as the scheduled task \\XB\\XB-OrderPasteList, every 10 minutes. Staff drop the confirmed order
-(.xlsx or .csv) into the supplier's folder. Each run looks for files without a result and, for each one,
+(.xlsx) into the supplier's folder. Each run looks for files without a result and, for each one,
 
   1. finds the order lines by the exact headings that the settings name for this supplier (its layouts). A file that
      fits no layout is refused: nothing is guessed. What the job does not read or use is named in the summary,
@@ -26,7 +26,6 @@ Standard library only. Reads the item list as scripts/restock_list.py does. Docs
 """
 
 import argparse
-import csv
 import hashlib
 import io
 import json
@@ -87,6 +86,7 @@ UNREADABLE = (zipfile.BadZipFile, zlib.error, struct.error, ET.ParseError, EOFEr
 A_DATE, NO_RESULT = "a date", "a formula without a result"  # the text of a cell that holds no usable value
 DATE_FORMATS = {str(n) for n in (*range(14, 23), *range(27, 37), *range(45, 48), *range(50, 59))}  # Excel's own ones
 LARGEST_NUMBER = 10 ** 9
+NO_CSV = " Never save a CSV file as Excel: ask the supplier for the Excel file."  # behind each message that says to save as Excel
 NUMBER_RE = re.compile(r"^-?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?(?:[eE][+-]?\d{1,2})?$", re.ASCII)
 
 
@@ -249,7 +249,6 @@ class Row:
     cells: dict  # column -> text
     hidden: bool = False
     unclear: frozenset = frozenset()  # columns with a number that can mean two things: 1.250
-    width: int = 0  # the cells of a CSV row
 
     def plain_number(self, column):
         return None if column in self.unclear else number(self.cells.get(column))
@@ -261,7 +260,6 @@ class Table:
 
     rows: list
     hidden: bool = False
-    is_comma_file: bool = False  # a CSV file in which a comma parts the cells
 
 
 @dataclass
@@ -319,7 +317,7 @@ def _check_digit_ok(digits):
 
 def code_text(raw):
     """(the code as text, True when Excel shortened it). Excel stores a barcode typed as a number as 2.000000000015E12,
-    which still has every digit; 2E+12 in a text or CSV cell has lost them."""
+    which still has every digit; 2E+12 in a text cell has lost them."""
     text = raw.strip()
     if re.fullmatch(r"\d+\.0+", text, re.ASCII):
         return text.split(".")[0], False
@@ -328,6 +326,12 @@ def code_text(raw):
         digits = format(value, "f").split(".")[0]
         return (digits, False) if value == int(digits) and _check_digit_ok(digits) else (text, True)
     return (text if text.isdigit() else raw), False
+
+
+def _is_barcode(text):
+    """Whether the cell holds a whole barcode of 12 to 14 digits with a right check digit."""
+    digits = code_text(text)[0]
+    return re.fullmatch(r"\d{12,14}", digits, re.ASCII) is not None and _check_digit_ok(digits)
 
 
 class _OrderWorkbook(ms._Workbook):
@@ -375,41 +379,23 @@ class _OrderWorkbook(ms._Workbook):
         return {"1": "TRUE", "0": "FALSE"}.get(text, text) if kind == "b" else text
 
 
-def _read_csv(data):
-    try:
-        text = data.decode("utf-8-sig")
-    except UnicodeDecodeError:
-        text = data.decode("cp1252", "replace")
-    mark = max(",;\t", key=text[:4096].count)
-    # Where the comma does not part the cells it may be the decimal mark, so 1.250 and 1,250 can both mean two things.
-    two_ways = re.compile(r"\s*-?\d{1,3}([.,]\d{3})+\s*", re.ASCII) if mark != "," else None
-    rows = []
-    for number_, row in enumerate(csv.reader(io.StringIO(text), delimiter=mark), 1):
-        cells = {column: cell for column, cell in enumerate(row) if cell.strip()}
-        unclear = frozenset(c for c, cell in cells.items() if two_ways and two_ways.fullmatch(cell))
-        if cells:
-            rows.append(Row(number_, cells, unclear=unclear, width=len(row)))
-    return {"CSV": Table(rows, is_comma_file=mark == ",")}
-
-
 def read_sheets(name, data):
-    """{sheet name: Table} of an .xlsx or .csv file."""
+    """{sheet name: Table} of an .xlsx file."""
     kind = Path(name).suffix.lower()
-    if kind == ".csv":
-        try:
-            return _read_csv(data)
-        except csv.Error:
-            raise Refused("The file cannot be opened. Open it in Excel, save it as a new .xlsx file and drop that one.") from None
+    if kind in (".csv", ".tsv", ".txt"):
+        # Without quotes 1,250 is two cells, and a quote mark in a name can join two lines. Nothing in the file shows it for sure.
+        raise Refused("A CSV or text file is not taken: a comma inside a number, such as 1,250, can move its cells. Ask the supplier for "
+                      "the Excel file (.xlsx). Do not open this file in Excel and save it: the moved cells stay, and nobody notices them.")
     if kind not in (".xlsx", ".xlsm"):
-        raise Refused("This is not an Excel (.xlsx) or CSV file. Open it, choose Save As or Download, take Excel (.xlsx), and "
-                      "drop that file. A PDF or a scan has to be typed into Excel first.")
+        raise Refused("This is not an Excel (.xlsx) file. Open it, choose Save As or Download, take Excel (.xlsx), and drop that file. "
+                      "A PDF or a scan has to be typed into Excel first." + NO_CSV)
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
             book = _OrderWorkbook(archive)
             return {sheet: book.table(sheet) for sheet in book.sheets}
     except UNREADABLE:
         raise Refused("The file cannot be opened: it is damaged or has a password. Open it in Excel, save it as a new .xlsx "
-                      "file without a password and drop that one.") from None
+                      "file without a password and drop that one." + NO_CSV) from None
 
 
 def _find_table(sheets, supplier):
@@ -454,7 +440,6 @@ class _OrderReader:
     def __init__(self, sheets, supplier):
         sheet, self._layout, at = _find_table(sheets, supplier)
         self._supplier, self._rows, self._at, self._head = supplier, sheets[sheet].rows, at, sheets[sheet].rows[at]
-        self._is_comma_file = sheets[sheet].is_comma_file
         self._column = {f: self._column_of(heading) for f, heading in self._layout.columns.items()}
         self._labels = {_same(total["label"]) for total in self._layout.totals.values()}
         self.order = Order(self._layout, sheet)
@@ -472,8 +457,9 @@ class _OrderReader:
         labelled = {key: self._own_total(key, total) for key, total in self._layout.totals.items()}
         for row in self._rows[:self._at]:
             if not self._has_label(row):
-                # A number where the quantity stands and one where the price does: the line of a table with other headings.
-                is_line = all(row.plain_number(self._column[f]) is not None for f in ("quantity", "price"))
+                # A barcode, or numbers where the quantity and the price stand: the line of a table with other headings.
+                is_line = any(map(_is_barcode, row.cells.values())) or all(
+                    row.plain_number(self._column[f]) is not None for f in ("quantity", "price"))
                 (order.not_read if is_line else order.above).append(row.number)
         unlabelled = None
         for row in self._rows[self._at + 1:]:
@@ -490,32 +476,9 @@ class _OrderReader:
                     unlabelled = row.plain_number(self._column["quantity"])
         if not order.lines:
             raise Refused("There are no lines under the headings.")
-        if self._is_comma_file:
-            self._hold_moved_cells()
         if unlabelled is not None and not labelled.get("units"):
             order.totals["units"] = unlabelled
         return order
-
-    def _hold_moved_cells(self):
-        """1,250 without quotes is two cells. When its row leaves out the last cells it is no longer than the heading row, and only
-        a number behind the used columns shows it. Such a number is trusted when it is quantity x price, or when every line has one
-        there and at least one of them cannot come from a comma."""
-        last, by_number = max(self._column.values()), {row.number: row for row in self._rows}
-        lines = [(line, by_number[line.row].cells) for line in self.order.lines]
-        for column in sorted({c for _, cells in lines for c in cells if c > last}):
-            found = [(line, cells) for line, cells in lines if number(cells.get(column)) is not None]
-            if len(found) == len(lines) > 1 and not all(self._may_be_split(cells, column) for _, cells in found):
-                continue
-            for line, cells in found:
-                if None in (line.quantity, line.price) or line.quantity * line.price != number(cells[column]):
-                    line.problems.append("The number %s stands behind the columns that are used: a comma inside a number may have moved "
-                                         "the cells" % cells[column].strip()[:MAX_TEXT])
-
-    def _may_be_split(self, cells, column):
-        """Whether two cells side by side, from the quantity and price up to this column, read as one number: 1 and 250, or 12 and 50."""
-        first = min(self._column["quantity"], self._column["price"])
-        return any(re.fullmatch(r"\s*(\d{1,3},\d{3}(\.\d+)?|\d+,\d\d)\s*", "%s,%s" % (cells.get(c), cells.get(c + 1)), re.ASCII)
-                   for c in range(first, column))
 
     def _has_label(self, row):
         return any(_same(t) in self._labels for t in row.cells.values())
@@ -556,8 +519,6 @@ class _OrderReader:
         order_no = "" if _empty(cell.get("order_no")) else NOT_TEXT_RE.sub(" ", code_text(cell["order_no"])[0]).strip()
         line = Line(row.number, order_no, code, "" if _empty(cell.get("description")) else shown("description"),
                     row.plain_number(self._column["quantity"]), row.plain_number(self._column["price"]))
-        if row.width > self._head.width:
-            line.problems.append("The row has more cells than the heading row: a comma inside a number moves the cells after it")
         if line.quantity is None or line.quantity <= 0 or line.quantity != line.quantity.to_integral_value():
             line.problems.append("The quantity is not a whole number above zero: %s" % shown("quantity"))
             line.quantity = None

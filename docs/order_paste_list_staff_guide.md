@@ -4,7 +4,7 @@ You drop the supplier's confirmed order in a folder. About 10 minutes later ther
 
 ## Steps
 
-1. **Save the confirmed order** as Excel (.xlsx). CSV works too, but Excel files are safer than CSV: in a CSV file a comma inside a number, such as 1,250, can move the cells. Do not change the headings.
+1. **Take the supplier's own Excel file** (.xlsx) of the confirmed order. Do not change the headings. Is it a CSV file? It is not taken: ask the supplier for the Excel file. **Never open a CSV file in Excel and save it**: a comma inside a number, such as 1,250, can move the cells, and nobody notices it afterwards.
 2. **Drop it in the supplier's own folder.** In Google Drive, open **Shared with me**, then the folder **Supplier orders to check**: each supplier has a folder in it. You cannot see it? Ask the automation team to share it with you.
 3. **Wait about 10 minutes**, then open the folder **Checked** beside it. Your result is `<your file> - checked.xlsx`.
 4. **Read the sheet Summary.** The lines at the top say whether everything is in the list. Compare lines, units and total with the supplier's own order, and look at **What was read** for sheets and rows that were left out.
@@ -47,7 +47,6 @@ As long as a red line at the top of the Summary says that the paste has not been
 | The barcode was shortened by Excel | Type the whole barcode in a cell with the format Text |
 | The same item is on two rows | Make it one line, or type both in by hand |
 | The quantity or the price is not a number above zero | Correct it with the supplier's order beside you. "a date" means that Excel changed what was typed: set the cell to the format Number and type it again. "thousands or decimals?" means that 1.250 can be read in two ways: type 1250 or 1.25 |
-| The row has more cells than the heading row, or a number stands behind the columns that are used | Only in a CSV file. A comma inside a number may have moved the cells: 1,250 became 1 and 250. Drop an Excel file instead |
 | The currency is another one | Ask the supplier, or drop the file in the right folder |
 | Two items in AutoCount fit, or the item is switched off | Ask who looks after the items in AutoCount |
 
@@ -56,5 +55,5 @@ As long as a red line at the top of the Summary says that the paste has not been
 - **Something changed?** Correct your file and save it in the same place. A new result replaces the old one within about 10 minutes, and so it does when the sheet Summary is gone from it. Keep your own notes somewhere else.
 - **A new item was just made in AutoCount?** Wait for the next full hour, then delete the result file. A new one is made.
 - **Items are found by barcode or item code only**, never by name.
-- **A PDF or a scan cannot be read.** Ask the supplier for the Excel file.
+- **A PDF, a scan or a CSV file is not taken.** Ask the supplier for the Excel file.
 - **The files hold purchase prices.** Do not share the folder.
