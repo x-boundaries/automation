@@ -57,13 +57,13 @@ PAGE = """<!doctype html><meta name="viewport" content="width=device-width"><sty
 window.requestAnimationFrame = function (f) { return setTimeout(function () { f(performance.now()); }, 16); };</script>
 <script>%(js)s</script><script>
 var $ = function (s) { return document.getElementById(s); }, root = document.documentElement, S, tabsDrawn = 0;
-var FRESH = { page: "buying", sub: "seasons", top: 1, bottom: 1, by: "size", open: false, gone: false, tiny: false, sort: 0 };
+var FRESH = { page: "buying", sub: "seasons", top: 1, bottom: 1, by: "size", open: false, gone: false, tiny: false, sort: 0, figure: 0 };
 var rows = function (n) { return Array.from({ length: n }, function (_, i) { return '<tr data-row="' + i + '" tabindex="0"><td>Row ' + i + '</td><td class="n">1</td></tr>'; }).join(""); };
 var titles = "<thead><tr><th>Colour</th><th>Units</th></tr></thead><tbody>";
 function drawView() {
   if (S.tiny) { $("view").innerHTML = "<p>Nothing matches.</p>"; return; }
   $("view").innerHTML = '<div class="scroll"><table id="list" style="width: 100%%">' + titles + rows(S.open ? 40 : 12) + '</tbody></table></div><button data-all="c">Show all</button><div style="height: ' + 300 * S.top + 'px">Above</div>' +
-    '<h2 id="seasons" tabindex="-1">Season by season</h2><button data-by="size">Sizes</button><button data-by="colour">Colours</button>' + (S.gone ? "" : '<button data-style="A">Style A</button>') + '<a href="#x" data-jump>Go there</a>' +
+    '<h2 id="seasons" tabindex="-1">Season by season</h2><button data-by="size">Sizes</button><button data-by="colour">Colours</button>' + (S.gone ? "" : '<button data-style="A">Style A</button>') + '<a href="#x" data-jump>Go there</a><input id="box" value="0"><span id="figure">Figure ' + S.figure + '</span>' +
     '<div class="scroll" style="width: 300px"><table data-tkey="wide"><thead><tr><th data-sort tabindex="0">Units</th></tr></thead><tbody><tr><td><div style="width: 900px">' + S.sort + "</div></td></tr></tbody></table></div>" +
     '<details><summary>How this is worked out</summary><div style="height: 700px">Words</div></details><div style="height: ' + 300 * S.bottom + 'px">Below</div><button data-last>Last</button>';
 }
@@ -80,6 +80,7 @@ $("view").addEventListener("click", function (e) {
   if (e.target.closest("[data-jump]")) { e.preventDefault(); place.show($("seasons")); return; }
   if (e.target.closest("button, th, tr[tabindex]") && change) { change(); place.hold(draw); }
 });
+$("view").addEventListener("change", function (e) { S.figure = e.target.value; place.after(drawView); });
 var lastY = 0, frame = function () { return new Promise(function (r) { requestAnimationFrame(function () { if (scrollY !== lastY) { lastY = scrollY; window.dispatchEvent(new Event("scroll")); } setTimeout(r, 0); }); }); };
 var at = function (e) { return Math.round((typeof e === "string" ? document.querySelector(e) : e).getBoundingClientRect().top); };
 var who = function () { var e = document.activeElement; return e === document.body ? "" : e.id || e.textContent.trim().slice(0, 24); };
@@ -108,6 +109,34 @@ job("measured again", async function () {
   $("view").innerHTML = '<div class="scroll" style="width: 300px"><table><thead>' + line("th") + "</thead><tbody>" + line("td") + "</tbody></table></div>"; FIT();
   var b = document.querySelector(".scroll"); b.scrollLeft = 9999; var was = b.scrollLeft, wide = b.scrollWidth; FIT(); return { was: was, now: b.scrollLeft, wide: wide };
 });
+// A box is left by pressing something further down: the browser says "change" while the button of the mouse is still down.
+job("a box is left by a press", async function () {
+  await to(400); $("box").focus({ preventScroll: true }); $("box").value = "5"; await to(500); var s = document.querySelector("summary"), was = at(s), tell = function (e, n) { e.dispatchEvent(new MouseEvent(n, { bubbles: true, cancelable: true })); };
+  tell(s, "mousedown"); $("box").dispatchEvent(new Event("change", { bubbles: true })); s.focus({ preventScroll: true }); await frame();
+  var there = s.isConnected; tell(s, "mouseup"); if (there) s.click(); await frame(); await frame(); s = document.querySelector("summary");
+  return { there: there, was: was, now: at(s), open: s.parentNode.open, focus: who(), figure: $("figure").textContent };
+});
+job("a box is left by the keyboard", async function () { await to(400); $("box").value = "7"; $("box").dispatchEvent(new Event("change", { bubbles: true })); return $("figure").textContent; });
+job("a press that gives no focus", async function () { change = function () { S.top = 4; }; var e = $("view").querySelector("[data-by=colour]"); await to(scrollY + at(e) - innerHeight * 0.6); var was = at(e); e.click(); await frame(); return { was: was, now: at("[data-by=colour]"), focus: who() }; });
+job("the keyboard goes behind the menu", async function () {
+  S.bottom = 6; draw(); await frame(); var h = function () { return parseFloat(root.style.getPropertyValue("--bar-h")); }, e = $("view").querySelector("[data-by=size]"); await to(scrollY + at(e) - h() + 30); var r = { was: at(e) - h() }; e.focus({ preventScroll: true }); r.seen = e.matches(":focus-visible"); await frame(); r.now = at(e) - h();
+  S.open = true; draw(); await frame(); var row = $("view").querySelector('[data-row="20"]'), head = $("list").tHead; await to(scrollY + at(row) - h() - 4); r.rowWas = at(row) - h(); row.focus({ preventScroll: true }); await frame(); r.rowNow = at(row) - h(); r.titles = getComputedStyle(head.rows[0].cells[0]).position === "sticky" ? head.offsetHeight : 0; return r;
+});
+job("a sub-tab far to the right", async function () {
+  place.setTabs('<nav class="subtabs">' + Array.from({ length: 20 }, function (_, i) { return "<button" + (i === 18 ? ' aria-current="page"' : "") + ">Sub-tab number " + i + "</button>"; }).join("") + "</nav>");
+  var n = $("tabs").firstChild, a = n.getBoundingClientRect(), b = n.querySelector("[aria-current]").getBoundingClientRect(); return { wide: n.scrollWidth > n.clientWidth, seen: b.left >= a.left - 1 && b.right <= a.right + 1, y: scrollY };
+});
+job("shown only when hidden", async function () { await to(scrollY + at("#seasons") - 300); var y = scrollY; place.show($("seasons"), true); var r = { was: y, now: scrollY }; await to(0); $("view").insertAdjacentHTML("beforeend", '<div style="height: 1500px"></div><p id="far">Far</p><div style="height: 1500px"></div>'); place.show($("far"), true); r.far = at("#far"); r.barH = parseFloat(root.style.getPropertyValue("--bar-h")); return r; });
+job("an answer to a press", async function () {
+  $("view").innerHTML = '<section class="panel"><div id="long" style="height: 3000px">List</div><div class="hub-said" role="status"></div></section><p id="under">Under</p>'; await to(700);
+  var r = { was: at("#long"), under: at("#under"), high: innerHeight }; document.querySelector(".hub-said").innerHTML = '<p class="banner ok">Saved</p>'; var q = document.querySelector(".hub-said p").getBoundingClientRect(); r.now = at("#long"); r.top = q.top; r.bottom = q.bottom; return r;
+});
+// The rules for paper, put on the screen: what they give is read from the browser.
+job("paper", async function () {
+  S.open = true; draw(); await to(600); $("app").style.paddingBottom = "500px"; var text = ""; Array.from(document.styleSheets).forEach(function (t) { Array.from(t.cssRules).forEach(function (m) { if (m.media && m.media.mediaText === "print") Array.from(m.cssRules).forEach(function (x) { text += x.cssText; }); }); });
+  var st = document.createElement("style"); st.textContent = text; document.head.appendChild(st); var css = function (q, n) { return getComputedStyle(document.querySelector(q))[n]; };
+  try { return { room: css("#app", "paddingBottom"), rows: ["#top", "#tabs", "#ctrls", "#list th"].map(function (q) { return css(q, "position"); }), button: css(".hub-menu", "display") }; } finally { st.remove(); $("app").style.paddingBottom = ""; }
+});
 job("a part closes", async function () { document.querySelector("details").open = true; S.bottom = 0; await frame(); var s = document.querySelector("summary"); await to(scrollY + at(s) - 200); var was = at(s); s.click(); await frame(); await frame(); return { was: was, now: at(s) }; });
 job("a late file", async function () { await to(650); var y = scrollY; $("seasons").focus({ preventScroll: true }); var was = at("#seasons"); S.top = 2; place.hold(draw); await frame(); return { was: was, now: at("#seasons"), focus: who() }; });
 job("another page", async function () { await to(900); var was = scrollY; S.sub = "speed"; place.open(draw); await frame(); return { was: was, now: scrollY, room: $("app").style.paddingBottom }; });
@@ -122,8 +151,8 @@ job("table titles", async function () { S.open = true; draw(); await frame(); aw
 job("a jump link", async function () { S.bottom = 4; draw(); await frame(); document.querySelector("[data-jump]").click(); await frame(); return { top: at("#seasons"), barH: parseFloat(root.style.getPropertyValue("--bar-h")) }; });
 job("the list of pages", async function () {
   await to(400); var y = scrollY; document.querySelector(".hub-menu-b").click(); var l = document.querySelector(".hub-menu-list"), r = { open: l.open, names: Array.from(l.querySelectorAll("nav button")).map(function (b) { return b.textContent; }), focus: who(), kept: scrollY === y };
-  l.querySelector("[data-menu-close]").click(); r.shut = !l.open; document.querySelector(".hub-menu-b").click();
-  l.querySelector('[data-menu-sub="speed"]').click(); await frame(); r.now = S.page + " " + S.sub; r.y = scrollY; r.shutAgain = !l.open; return r;
+  l.querySelector("[data-menu-close]").click(); r.shut = !l.open; document.querySelector(".hub-menu-b").click(); l.click(); r.beside = !l.open; document.querySelector(".hub-menu-b").click();
+  l.querySelector('[data-menu-sub="speed"]').click(); await frame(); r.now = S.page + " " + S.sub; r.y = scrollY; r.shutAgain = !l.open; r.then = who(); return r;
 });
 (async function () {
   for (var i = 0; i < jobs.length; i++) {
@@ -166,6 +195,49 @@ class OnTheScreen(unittest.TestCase):
     def test_a_part_that_closes_near_the_end_of_the_page_stays(self):
         for _, r in self.each("a part closes"):
             self.assertAlmostEqual(r["now"], r["was"], delta=1)
+
+    def test_a_box_that_is_left_by_a_press_loses_neither_the_press_nor_the_place(self):
+        for _, r in self.each("a box is left by a press"):
+            self.assertTrue(r["there"], "what is pressed is still there when the press ends")
+            self.assertAlmostEqual(r["now"], r["was"], delta=1)
+            self.assertEqual((r["open"], r["focus"], r["figure"]), (True, "How this is worked out", "Figure 5"), "the press works, and the new figures are there")
+        for _, r in self.each("a box is left by the keyboard"):
+            self.assertEqual(r, "Figure 7", "nothing to wait for")
+
+    def test_a_press_that_gives_no_focus_stays_too(self):
+        """A pressed button gets no focus on an iPhone."""
+        for _, r in self.each("a press that gives no focus"):
+            self.assertAlmostEqual(r["now"], r["was"], delta=1)
+            self.assertEqual(r["focus"], "")
+
+    def test_the_keyboard_never_goes_behind_the_menu_or_the_table_titles(self):
+        for where, r in self.each("the keyboard goes behind the menu"):
+            self.assertTrue(r["seen"])
+            self.assertLess(r["was"], 0)
+            self.assertGreaterEqual(r["now"], 0)
+            self.assertLess(r["rowWas"], 10)
+            self.assertGreaterEqual(r["rowNow"], r["titles"])
+            if where == "laptop":
+                self.assertGreater(r["titles"], 0)
+
+    def test_the_open_sub_tab_is_in_view_sideways(self):
+        for _, r in self.each("a sub-tab far to the right"):
+            self.assertEqual(r, {"wide": True, "seen": True, "y": 0})
+
+    def test_a_part_already_on_the_screen_is_not_moved_to(self):
+        for _, r in self.each("shown only when hidden"):
+            self.assertEqual(r["now"], r["was"])
+            self.assertTrue(r["barH"] <= r["far"] <= r["barH"] + 24, r)
+
+    def test_the_answer_to_a_press_shows_at_the_windows_end_and_moves_nothing_above_it(self):
+        for _, r in self.each("an answer to a press"):
+            self.assertEqual(r["now"], r["was"])
+            self.assertGreater(r["under"], r["high"], "the end of the list is out of sight")
+            self.assertTrue(r["high"] / 2 < r["top"] < r["bottom"] <= r["high"] + 1, r)
+
+    def test_on_paper_nothing_follows_and_no_room_is_printed(self):
+        for _, r in self.each("paper"):
+            self.assertEqual(r, {"room": "0px", "rows": ["static"] * 4, "button": "none"})
 
     def test_what_is_gone_passes_the_focus_to_nothing_else_and_the_page_stays(self):
         for _, r in self.each("pressed thing gone"):
@@ -237,6 +309,7 @@ class OnTheScreen(unittest.TestCase):
         for _, r in self.each("the list of pages"):
             self.assertEqual((r["open"], r["names"], r["focus"], r["kept"], r["shut"]), (True, ["Home", "Sizes", "Speed"], "Sizes", True, True))
             self.assertEqual((r["now"], r["y"], r["shutAgain"]), ("buying speed", 0, True))
+            self.assertEqual((r["beside"], r["then"]), (True, "view"), "a press beside the list closes it, and a picked page has the focus")
 
 
 # The page draws the whole view again on every press. Two drawings of the same view: before and after.

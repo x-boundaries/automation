@@ -1,7 +1,7 @@
 /* XB Performance Hub: the reader's place on the page, and the menu that follows the scroll (#292 rows 163 and 164).
  * Pairs with hub_place.css. The page draws its view again on every press; everything about where the reader is lives here.
  *
- * make({ view, band, tabs, bar, root, settle, pages, now, onPick }) -> { hold, open, show, setTabs, look }
+ * make({ view, band, tabs, bar, root, settle, pages, now, onPick }) -> { hold, after, open, show, setTabs, look }
  *   view: the page's main part. band, tabs, bar: the navy band with the page tabs, the row of sub-tabs, the filter bar.
  *   settle(): run after a drawing, before anything is measured (the tables' widths, XBHubFit).
  *   pages(): [{ id, label, subs: [{ id, label }] }]; now(): { page, sub }; onPick(page, sub): for the Menu button.
@@ -10,8 +10,10 @@
  *   what is above or below it changes height. A table scrolled in its own box keeps that place too. When the page gets too
  *   short for it, room is added at its end, and taken away again as the reader scrolls up. After a press in the menu, or
  *   when the pressed thing is no longer there, the page stays and the focus goes to nothing else.
+ * after(draw): hold for a box that draws when it is left. Pressing something else is what leaves it, so the drawing waits
+ *   until that press has done its work: a thing that is replaced under the pointer never hears its own click.
  * open(draw): another page or sub-tab: it starts at its top.
- * show(e): brings a part of the view right under the menu (a jump link).
+ * show(e, hidden): brings a part of the view right under the menu (a jump link); with hidden, only when it is not on the screen.
  * setTabs(html): the sub-tabs, written only when they change, with the current one in view sideways. Never up or down:
  *   scrollIntoView did that on every press, and it is what threw the reader to the top.
  *
@@ -36,14 +38,14 @@
 
   function make(o) {
     var doc = o.view.ownerDocument, win = doc.defaultView, page = o.view.parentElement;
-    var pressed = null, holding = false, opened = false, room = 0, kind = "", lastTabs = null, stuckAt = 0, barH = 0, queued = false;
+    var pressed = null, down = false, waiting = null, holding = false, opened = false, room = 0, kind = "", lastTabs = null, stuckAt = 0, barH = 0, queued = false;
     var each = function (l, f) { return Array.prototype.map.call(l, f); };
     var shown = function (e) { return e.getClientRects().length > 0; };
     var topOf = function (e) { return e.getBoundingClientRect().top; };
 
     // ---- The reader's place
     // Known by its tag and its data- attributes (data-openi="..."), and by its place when several have the same.
-    function mark(x) { return x.tagName + Array.prototype.filter.call(x.attributes, function (a) { return a.name === "id" || /^data-(?!kit$|ti$|tsort$)/.test(a.name); }).map(function (a) { return a.name + "=" + a.value; }).sort().join("|"); }
+    function mark(x) { return x.tagName + (x.tagName === "SUMMARY" ? "|" + x.textContent : "") + Array.prototype.filter.call(x.attributes, function (a) { return a.name === "id" || /^data-(?!kit$|ti$|tsort$)/.test(a.name); }).map(function (a) { return a.name + "=" + a.value; }).sort().join("|"); }
     function finder(e) {
       if (!e || e === o.view || !o.view.contains(e)) return null;
       var key = mark(e), tag = e.tagName;
@@ -83,14 +85,20 @@
         var to = findFocus && findFocus();
         if (to && to !== doc.activeElement) to.focus({ preventScroll: true });
         var again = was && find();
+        if (again && again !== e && e.tagName === "SUMMARY") again.parentNode.open = e.parentNode.open;   // the part in use stays open, or shut
         if (again && shown(again)) putBack(again, was); else place(y, true);
       } finally { holding = false; }
     }
+    function after(draw) { if (down) waiting = draw; else hold(draw); }
     function open(draw) {
       holding = opened = true;
       try { draw(); look(); if (o.settle) o.settle(); setRoom(0); scrollTo(0); } finally { holding = false; }
     }
-    function show(e) { opened = true; scrollTo(win.scrollY + topOf(e) - barH - GAP); }
+    function show(e, hidden) {
+      var r = e.getBoundingClientRect();
+      if (hidden && r.top >= barH && r.bottom <= win.innerHeight) return;
+      opened = true; scrollTo(win.scrollY + r.top - barH - GAP);
+    }
 
     // What was pressed, for as long as its own press lasts. A drawing that comes later goes by the focus.
     function press(ev) {
@@ -107,6 +115,13 @@
       }
     }
     ["click", "input", "change"].forEach(function (n) { doc.addEventListener(n, press, true); });
+    // The mouse button, or the finger that a phone reports as one. The click comes in the same step as the release: what waits
+    // is drawn right after it, while the pressed thing is still known. A drag, a right press or a key ends the press as well.
+    doc.addEventListener("mousedown", function () { down = true; }, true);
+    ["mouseup", "dragend", "contextmenu", "keydown"].forEach(function (n) { doc.addEventListener(n, function () {
+      down = false;
+      if (waiting) setTimeout(function () { var draw = waiting; waiting = null; if (draw) hold(draw); }, 0);
+    }, true); });
     // With the keyboard: what gets the focus never stays behind the menu, or behind a table's titles that stand under it.
     o.view.addEventListener("focusin", function (ev) {
       var e = ev.target;
@@ -158,7 +173,7 @@
       nav.scrollLeft += Math.min(0, r.left - n.left) || Math.max(0, r.right - n.right);
     }
     look();
-    return { hold: hold, open: open, show: show, setTabs: setTabs, look: look };
+    return { hold: hold, after: after, open: open, show: show, setTabs: setTabs, look: look };
   }
 
   // The Menu button and the list it opens: every page, and the views of each, two presses away.

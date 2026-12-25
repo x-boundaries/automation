@@ -41,8 +41,19 @@
 .hub-menu-group > div { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
 @media (max-width: 640px) { .hub-menu-list { width: 100%; margin: auto 0 0; border-width: 1px 0 0; padding-bottom: env(safe-area-inset-bottom, 0px); } }
 
-/* On paper nothing follows, and a table's titles stand where they belong. */
+/* A button at work: it does nothing, and unlike a disabled one it keeps the focus. */
+#view button[aria-disabled="true"] { opacity: .55; cursor: default; }
+
+/* The answer to a press ("Saved: ..."): the last thing in its panel, so it moves nothing the reader looks at. For its first
+ * seconds it also shows at the end of the window, wherever the panel ends. It needs no focus: an iPhone gives a button none. */
+.hub-said { display: contents; }
+.hub-said > .banner { position: sticky; bottom: auto; z-index: 5; margin: 0; animation: hub-said 12s; }
+@keyframes hub-said { from, to { bottom: 0; } }
+@media (prefers-reduced-motion: reduce) { .hub-said > .banner { bottom: 0; } }
+
+/* On paper nothing follows, a table's titles stand where they belong, and the room at the page's end is not printed. */
 @media print {
+  #app { padding-bottom: 0 !important; }
   #top, #tabs, #ctrls { position: static !important; } .hub-menu { display: none !important; }
   #view .scroll > table > thead > tr > th { position: static !important; }
 }
