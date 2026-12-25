@@ -257,6 +257,7 @@ class BuyingViews(unittest.TestCase):
         self.assertAlmostEqual(sum(x["need"] for x in styles["styles"]) + styles["styles_left_out"]["need"], styles["totals"]["need"], delta=0.02, msg="the styles add up to the order")
         self.assertEqual(styles["mix"]["of"], "brands", "Claude reads that the figure is every brand added up")
         self.assertNotIn("too low to order", json.dumps(styles))
+        self.assertEqual((styles["base"]["source"], styles["baseNote"]), ("AC1", "26SS sales look like the shops only, not online or wholesale, so this order may be too low."), "Claude reads the card's words")
         seasons = got["seasons"]["r"]
         for s in seasons["season_history"]["seasons"]:
             self.assertAlmostEqual(sum(x["units"] for x in s["rows"]) + (s["sizes_left_out"] or {"units": 0})["units"], s["total"], delta=0.02)

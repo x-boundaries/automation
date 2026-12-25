@@ -1165,6 +1165,9 @@
     // mix: only with an order worked out, over the items that sold in the base season, are in stock or are on order.
     result.mix = needOk && severalBrands(Object.keys(items).filter(function (k) { return picked(items[k].a) && (perItem[k] || items[k].stock || items[k].open); })
       .map(function (k) { return items[k].a; })) ? brandsLead(tot.need, noBrand) : null;
+    // baseNote: only for a base from AC1. One month of it is checked against the shops' stock movements, so the words say
+    // "look like", never that it is proven. The card shows it; the notes carry it to the copied draft and Ask Claude.
+    result.baseNote = base.source === "AC1" ? base.season + " sales look like the shops only, not online or wholesale, so this order may be too low." : null;
     result.ageMonths = ageMonths;
     result.leadMonths = leadMonths;
     result.styles = Object.keys(styles).map(function (k) {
@@ -1175,7 +1178,7 @@
     result.inputs = [
       { name: "Target season", value: target + " (" + tSpan.first + " to " + tSpan.last + ")" },
       { name: "Items", value: sel },
-      { name: "Channels", value: sp.all ? "all channels" : channels.join(", ") },
+      { name: "Channels", value: base.source === "AC1" ? "looks like shops only (old AutoCount)" : sp.all ? "all channels" : channels.join(", ") },
       { name: "Base season", value: baseWords },
       { name: "Sold in the base season (actual)", value: baseSold + " units" },
       { name: "Base for a full season", value: r1(baseTotal) + " units: " + methodWords },
@@ -1200,9 +1203,7 @@
     ];
     if (base.source === "AC1") {
       result.notes.push("The base is AC1 history: no stock-out correction is possible and the channel mix is unknown.");
-      // Owner UAT 11 Dec 2026: AC1 is meant for size mix and seasonality and may not cover every channel or
-      // location, so its units can sit well below what AC2 records; never claim it reads high.
-      result.notes.push("AC1 may not cover every channel or location, so an AC1 base may read low: compare it with the AC2 seasons on Sizes and colours.");
+      result.notes.push(result.baseNote);
       if (!sp.all) result.notes.push("AC1 cannot be split by channel, so the base is AC1's whole total although " + channels.join(", ") + " is picked.");
       if (base.partialMonths.length) result.notes.push("AC1 marks " + base.partialMonths.join(", ") + " as a partial month, so the base may read low.");
     }
