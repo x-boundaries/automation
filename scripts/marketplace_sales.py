@@ -45,7 +45,7 @@ import marketplace_shopee_files as sf
 import marketplace_statements as ms
 from csv_safety import coerce_csv_cell
 from marketplace_items import OrderMoney, dump_months, load_months
-from marketplace_sitegiant import HANDLING_FEE, LAZADA, SHOPEE
+from marketplace_sitegiant import HANDLING_FEE, LAZADA, NOT_IN_SITEGIANT, OTHER, REPORT_COLUMNS, SHOPEE, SHOWN_AS_ADJUSTMENT, PaymentReport, ReportRow, counts_as
 
 ROUNDING = 3  # cents without GST
 QUIET_DAYS = 3  # each channel has orders almost every day; a longer silence means a part of the month is missing
@@ -403,16 +403,27 @@ class Comparer:
         if order is None or loaded and not _has_amounts(order) and order.status.casefold() not in ENDED:
             return None
         day = min((day for *_, day in order.back_lines), default=order.return_day or order.last_entry or order.day)
-        net = whole(c.net * (100 + self._gst_percent) / 100)
-        later = order.net_sale - net
-        # Not every refund has the handling fee with it, so here it does not have to be there.
-        in_other = later > 0 and (order.refund_in_other or 0 < order.unknown_charge >= _least_refund(order, later))
+        net = self._with_gst(c)
+        in_other = _refund_in_other(order, order.net_sale - net)
         returned, still_sold = _split_returned(order, c.still_sold, day)
         return OrderMoney(
             order.platform, order.number, str(order.day), loaded, order.net_sale, order.refund, net,
             order.commission, order.payment, order.programme, order.affiliate, order.shipping - order.return_shipping, order.return_shipping,
             order.other + order.fees - order.commission - order.payment - order.programme, in_other,
             self._price_sold(order, c.booked) if order.platform == SHOPEE else order.list_price, returned, still_sold, str(day), c.where)
+
+    def _with_gst(self, c):
+        return whole(c.net * (100 + self._gst_percent) / 100)
+
+    def report_row(self, c):
+        """The order as SiteGiant's payment report has it, beside its net sale and why that is another one."""
+        order, net, why = c.order, self._with_gst(c), ""
+        if net != order.net_sale:
+            why = c.reason if c.reason == FROM_AUTOCOUNT else SHOWN_AS_ADJUSTMENT if _refund_in_other(order, order.net_sale - net) else c.where
+        # `order.other` is without what the tool has named, but the line of the adjustment is still there.
+        adjusted = sum(cents for column, cents in order.lines if counts_as(order.platform, column)[0] == OTHER)
+        fee = f"adjustment {cash(HANDLING_FEE)} with GST is the return handling fee" if order.platform == SHOPEE and adjusted == HANDLING_FEE else ""
+        return ReportRow(order.number, str(order.day), order.status, order.net_sale, net, why, _join(c.note, fee) if why or adjusted else "", dict(order.lines))
 
     def _price_sold(self, order, booked):
         """The price of what Shopee's report counts as sold, cents with GST. An item cancelled before delivery is not in it. 0 when nobody can tell."""
@@ -805,6 +816,11 @@ def _least_refund(order, later):
     return int((order.net_sale - order.fees - order.affiliate) * Fraction(later) / order.net_sale)
 
 
+def _refund_in_other(order, later):
+    """Whether SiteGiant has the refund of `later`, cents with GST, as an adjustment. Not every one has the handling fee with it, so it does not have to be there."""
+    return later > 0 and (order.refund_in_other or 0 < order.unknown_charge >= _least_refund(order, later))
+
+
 def _split_returned(order, still_sold, day):
     """The returns that were given back as (item, units, day), first the ones whose sale is out, then the ones in `still_sold`, newest first."""
     left, out, still = Counter(still_sold), [], []
@@ -1004,6 +1020,8 @@ class MonthlySales:
         self.compared = self._compare(data, booked_orders, nothing_booked, comparer)
         self.not_listed = self._refunds_not_listed()
         self._money = {(m, p): [money for c in self.of(m, p) if (money := comparer.money(c))] for m in self.months for p in platforms}
+        self._report_rows = {(m, p): [comparer.report_row(c) for c in self.of(m, p) if c.order] for m in self.months for p in platforms}
+        self._repeated = data.repeated
         self.figures = {(m, p): self._figure(m, p) for m in self.months for p in platforms}
         self._accepted, self._closed = data.accepted, data.closed
         self._coins = {order.number: order.typed_coins for order in data.orders.values() if order.typed_coins is not None}
@@ -1278,11 +1296,23 @@ class MonthlySales:
 
     def to_report(self, files):
         """What the next run needs. Months this run did not read again are carried over, and so are the checksums (`files`)."""
-        return Reported(self.all_months(), {*self._reported.files, *files}, {**self._reported.coins, **self._coins}, self._files_to_keep(), self.order_money())
+        return Reported(self.all_months(), {*self._reported.files, *files}, {**self._reported.coins, **self._coins}, self._files_to_keep(), self.order_money(),
+                        self.payment_reports())
 
     def order_money(self):
         """{(month, platform): [OrderMoney]} of every month that a run with this tool ever read."""
         return {**self._reported.order_money, **self._money}
+
+    def payment_reports(self):
+        """{(month, platform): PaymentReport} of every month that a run with this tool ever read."""
+        return {**self._reported.payment_reports, **{(month, platform): self._payment_report(month, platform) for month, platform in self._report_rows}}
+
+    def _payment_report(self, month, platform):
+        orders = [c.order for c in self.of(month, platform) if c.order]
+        twice = [ReportRow(o.number, str(o.day), o.status, o.net_sale, o.net_sale, "", "", dict(o.lines))
+                 for key, again in sorted(self._repeated.items()) if key[0] == platform for o in again if Month.of(o.day) == month]
+        return PaymentReport(platform, str(min((o.exported for o in orders if o.exported), default=self._rule.read_on)),
+                             {column for o in orders for column, _ in o.lines}, self._report_rows[(month, platform)], twice)
 
     def all_months(self):
         """{month: {platform: entry}} of every month reported so far. One this run did not read stays as it was."""
@@ -1326,21 +1356,23 @@ class Reported:
     `coins` has the Shopee coins of every order that a person typed for any run, in cents with GST: without them a part return
     that is Confirmed would turn into an estimate again. `shopee_files` is what Shopee's own files showed so far, so that
     each run needs only the newest ones. `sitegiant` is each order's money in SiteGiant, for the margin per item of the
-    months that a later run does not read (marketplace_items.py). A file from before it has none.
+    months that a later run does not read (marketplace_items.py). `payment_reports` is every line of its payment reports for
+    the same months (marketplace_sitegiant.py). A file from before one of them has none.
     """
 
     _ENTRY = {"net_sales", "autocount", "confirmed", "count", "open", "no_reason", "days", "orders"}
     _ORDER = {"day", "net", "refund", "confirmed", "why", "returns"}
 
-    def __init__(self, months=None, files=(), coins=None, shopee_files=None, order_money=None):
+    def __init__(self, months=None, files=(), coins=None, shopee_files=None, order_money=None, payment_reports=None):
         self.months, self.files = months or {}, frozenset(files)  # files: the SHA-256 of each SiteGiant file any run read
         self.coins, self.shopee_files, self.order_money = coins or {}, shopee_files or sf.ShopeeFiles(), order_money or {}
+        self.payment_reports = payment_reports or {}  # {(month, platform): PaymentReport}
 
     @classmethod
     def load(cls, text):
         try:
             raw = json.loads(text)
-            if set(raw) - {"coins", "shopee_files", "sitegiant"} != {"format", "months", "files"} or raw["format"] != REPORTED_FORMAT:  # none given, not there
+            if set(raw) - {"coins", "shopee_files", "sitegiant", "payment_reports"} != {"format", "months", "files"} or raw["format"] != REPORTED_FORMAT:  # none given, not there
                 raise ValueError
             coins = raw.get("coins", {})
             if not all(type(cents) is int and cents >= 0 for cents in coins.values()):
@@ -1353,9 +1385,11 @@ class Reported:
                     cls._check(entry)
                 months[Month.parse(name)] = platforms
             order_money = load_months(raw["sitegiant"], Month.parse) if "sitegiant" in raw else {}
-            if not all(platform in months.get(month, ()) for month, platform in order_money):
+            reports = {(Month.parse(month), platform): PaymentReport.load(platform, report)
+                       for month, platforms in raw.get("payment_reports", {}).items() for platform, report in platforms.items()}
+            if not all(platform in months.get(month, ()) for month, platform in (*order_money, *reports)):
                 raise ValueError
-            return cls(months, raw["files"], coins, sf.ShopeeFiles.load(raw["shopee_files"]) if "shopee_files" in raw else None, order_money)
+            return cls(months, raw["files"], coins, sf.ShopeeFiles.load(raw["shopee_files"]) if "shopee_files" in raw else None, order_money, reports)
         except (AttributeError, KeyError, TypeError, ValueError, ms.StatementError):
             raise ms.StatementError(f"{REPORTED_FILE} of the last run cannot be read") from None
 
@@ -1374,9 +1408,13 @@ class Reported:
 
     def dump(self):
         months = {str(month): platforms for month, platforms in self.months.items()}
+        reports = defaultdict(dict)
+        for (month, platform), report in self.payment_reports.items():
+            reports[str(month)][platform] = report.dump()
         given = {name: kept for name, kept in (
             ("coins", self.coins), ("shopee_files", self.shopee_files.dump()), ("sitegiant", self.order_money and dump_months(self.order_money))) if kept}
-        return json.dumps({"format": REPORTED_FORMAT, "months": months, "files": sorted(self.files), **given}, indent=1, sort_keys=True) + "\n"
+        text = json.dumps({"format": REPORTED_FORMAT, "months": months, "files": sorted(self.files), **given}, indent=1, sort_keys=True)
+        return with_long_parts(text, payment_reports=reports)
 
     def entry(self, month, platform):
         return self.months.get(month, {}).get(platform)
@@ -1413,6 +1451,14 @@ def whole(cents):
 def cash(cents):
     """Cents as an amount with two decimals; empty when there is none."""
     return "" if cents is None else Decimal(whole(cents)).scaleb(-2)
+
+
+def with_long_parts(text, **parts):
+    """A JSON file: `text`, an object with an indent of 1, and each of `parts` that is not empty as one more key in one line, because it is long."""
+    for key, part in parts.items():
+        if part:
+            text = f'{text[:-2]},\n "{key}": {json.dumps(part, separators=(",", ":"))}\n}}'
+    return text + "\n"
 
 
 MONTH_COLUMNS = (
@@ -1513,6 +1559,18 @@ def net_sales_json(sales):
             "days": [[day, *figure(*pair)] for day, pair in sorted(entry["days"].items())],
             "orders": [[number, o["day"], *figure(o["net"] or 0, o["confirmed"]), o["why"]] for number, o in sorted(entry["orders"].items())],
         } for month, platform, entry in _entries(sales)]}
+
+
+def payment_reports_json(sales, gst_percent):
+    """The key `payment_reports` of the same file: every money line of SiteGiant's payment reports, and the steps from its payout to our net sales."""
+    reports = sales.payment_reports()
+    return {
+        "version": 1, "gst_percent": gst_percent, "not_included": list(NOT_IN_SITEGIANT),
+        # in this file, but last read by a tool that did not keep the lines yet
+        "months_missing": [{"month": str(month), "platform": platform} for month, platform, _ in _entries(sales) if (month, platform) not in reports],
+        "order_columns": list(REPORT_COLUMNS),
+        "months": [reports[(month, platform)].block(month, entry["net_sales"], gst_percent)
+                   for month, platform, entry in _entries(sales) if (month, platform) in reports]}
 
 
 def _month_rows(sales):
