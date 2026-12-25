@@ -1875,7 +1875,7 @@ an account):
 | B3 | A question about this member is open, or the rule would ask one (same mobile and another email, same email and another mobile, almost the same number, and so on) | person | `bf2_match_question` |
 | B4 | The customer who fits is linked to another member (either ledger), or is the account this call just made for another member | person | `bf2_customer_linked_elsewhere` |
 | D1 | Nobody online may be this member, no usable email | count, never created (owner 12 Nov) | `bf2_phone_only_not_created` |
-| D7 | An email is typed, but not cleanly: any sign, space or line break beside it, also one nobody sees, or a second address in the box (`name@example.com ;`) | person; staff correct the email | `bf2_email_stray_sign` |
+| D7 | An email is typed, but not cleanly: any sign or line break beside it, also one nobody sees, or a second address in the box (`name@example.com ;`). Plain spaces at the ends alone do not matter | person; staff correct the email | `bf2_email_stray_sign` |
 | D2 | As D1, decline marker (or the row did not say) | never created | `bf2_declined_not_created` |
 | D3 | As D1, the member's uncertain create was settled in this call | wait for the next call | `bf2_member_linked_elsewhere` |
 | D8 | The search right before the create finds the mobile or the email with somebody (an account made after the list was read, or somebody online with the same email and another name) | person; asked again in the next pass, not the next call. In the second case the member stays held until staff enter another email | `bf2_contact_online` |
