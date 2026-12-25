@@ -58,7 +58,7 @@ RETURN_HEADER = [
 ]
 SHOPEE_NAMES = {
     "refund": "Seller Return Refund (SGD)", "rebate": "Vouchers & Rebates (SGD)", "commission": "Commission Fee (SGD)",
-    "service": "Service Fee (SGD)", "ams": "AMS Commission Fee (SGD)", "charge": "Shopee Shipping Charge (SGD)",
+    "service": "Service Fee (SGD)", "transaction": "Transaction Fee (SGD)", "ams": "AMS Commission Fee (SGD)", "charge": "Shopee Shipping Charge (SGD)",
     "paid_shipping": "Customer Paid Shipping (SGD)", "voucher": "Voucher From Seller (SGD)", "reverse": "Reverse Shipping Fee (SGD)", "adjustment": "Order Adjustment Amount (SGD)",
     "shopee_voucher": "Shopee Voucher (SGD)",
 }
@@ -79,7 +79,7 @@ class SalesCase(base.Case):
     def shopee_row(self, order, sale, day="2026-11-10", status="Completed", **amounts):
         """`sale` is the net sale before any refund. The payout is worked out from the parts, as Shopee does."""
         payout = (sale + amounts.get("refund", 0) + amounts.get("charge", 0) + amounts.get("paid_shipping", 0) + amounts.get("adjustment", 0)
-                  - sum(amounts.get(k, 0) for k in ("commission", "service", "ams", "reverse")))
+                  - sum(amounts.get(k, 0) for k in ("commission", "service", "transaction", "ams", "reverse")))
         cells = {name: "0" for name in SHOPEE_HEADER[8:]}
         cells.update({
             "Order ID": "1", "Shopee Order No": order, "Order Date": f"{day} 10:00:00", "SiteGiant Order Status": status,

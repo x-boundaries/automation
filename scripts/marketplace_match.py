@@ -27,6 +27,9 @@ in marketplace_sales.py, the reader in marketplace_sitegiant.py:
         --month 2026-11 --sitegiant-payments shopee.zip lazada.zip [...] --sitegiant-returns returns.xlsx [...] \
         --previous LAST_FOLDER --sales-lines sales_lines_2026-08.csv [...] [--shopee-files income.xlsx balance.xlsx]
 
+`--sales-feed` adds the margin per item (marketplace_items.py): AutoCount's nightly margin feed has the cost of each item,
+and `--stock-receives` the goods that came back to the shop.
+
 `--shopee-files` adds Shopee's own two files as an extra check (marketplace_shopee_files.py). No month needs them.
 
 Exit codes: 0 every order has a reason, 1 at least one has none, 2 stopped and wrote nothing.
@@ -34,20 +37,25 @@ See docs/marketplace_returns.md.
 """
 
 import argparse
+import contextlib
 import csv
+import gzip
 import hashlib
 import io
 import json
+import re
 import sys
+import zlib
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from itertools import combinations
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import marketplace_items  # noqa: E402
 import marketplace_sales  # noqa: E402
 import marketplace_shopee_files  # noqa: E402
 import marketplace_statements as ms  # noqa: E402
@@ -94,6 +102,9 @@ SALES_COLUMNS = (
     "doc_date", "doc_type", "doc_no", "mp_order_id", "channel", "platform", "item_code", "kind", "qty", "subtotal",
 )
 KINDS = ("product", "discount", "fee")
+FEED_SCHEMA = "xb.ac2.sales_margin_feed"
+RECEIVE_COLUMNS = ("document_number", "date", "item_code", "quantity", "return")
+RECEIVE_KINDS = ("yes", "exchange", "no")  # whether the goods came in for a return. Only the first counts
 PLATFORM_KEYS = {
     "Shopee": {"refund_line_code", "affiliate_code", "bundle_code"},
     "Lazada": {"affiliate_code", "customer_shipping_code", "lump_fee_code", "lump_fee_until"},
@@ -296,6 +307,69 @@ def _add_line(orders, row, day, platforms, where):
         raise MatchError(f"{where}: a part unit or part of a cent cannot be matched")
     orders[(platform, number)].lines.append(BookedLine(
         row["doc_type"], row["doc_no"].strip(), day, row["kind"], row["item_code"].strip(), int(qty), int(cents)))
+
+
+def read_sales_feed(path, read_on):
+    """{(platform, order number): {(document, item): [units, cents, cost in cents or None]}} of AutoCount's nightly margin feed."""
+    name = Path(path).name
+    try:
+        data = Path(path).read_bytes()
+        raw = json.loads(gzip.decompress(data) if name.endswith(".gz") else data)
+        if (raw["schema"], raw["version"]) != (FEED_SCHEMA, 1):
+            raise ValueError
+        made = datetime.fromisoformat(raw["as_of_local"]).date()
+        costs = {}
+        for order in (order for month in raw["months"] for order in month["orders"] if order["channel"] == "marketplace"):
+            items = costs.setdefault((order["platform"], str(order["mp_order_id"]).strip()), {})
+            for document in order["documents"]:
+                for code, _, units, price, cost, *_ in document["products"]:
+                    if units != int(units):
+                        raise ValueError
+                    cents = [_whole_cents(price), None if cost is None else _whole_cents(cost)]
+                    _add_item(items.setdefault((document["doc_no"].strip(), code.strip()), [0, 0, 0]), int(units), *cents)
+    except (OSError, EOFError, zlib.error, AttributeError, InvalidOperation, KeyError, TypeError, ValueError):
+        raise MatchError(f"{name}: AutoCount's margin feed cannot be read") from None
+    if made != read_on:
+        raise MatchError(f"{name}: the margin feed was read on {made}, and the sales files on {read_on}; take both from the same night")
+    return costs
+
+
+def _whole_cents(amount):
+    return int((Decimal(str(amount)) * 100).to_integral_value(ROUND_HALF_UP))
+
+
+def _add_item(item, units, cents, cost):
+    """A line without a cost leaves the whole item without one: nought would make it look free."""
+    item[:] = item[0] + units, item[1] + cents, item[2] + cost if cost and item[2] is not None else None
+
+
+def read_stock_receives(path):
+    """The goods received at the shop for a return, from the list that was read from AutoCount. The day it was made is in its name."""
+    name, made = Path(path).name, None
+    match = re.search(r"-(\d{4})(\d\d)(\d\d)\.csv$", name)
+    if match:
+        with contextlib.suppress(ValueError):
+            made = date(*map(int, match.groups()))
+    if made is None:
+        raise MatchError(f"{name}: the name must end with the day the list was made, as in -20270131.csv")
+    received = []
+    try:
+        with open(path, encoding="utf-8-sig", newline="") as handle:
+            rows = list(csv.reader(handle))
+    except (OSError, UnicodeDecodeError, csv.Error):
+        raise MatchError(f"{name}: not a readable CSV file") from None
+    if not rows or rows[0] != list(RECEIVE_COLUMNS):
+        raise MatchError(f"{name}: the first line must be {','.join(RECEIVE_COLUMNS)}")
+    for n, row in enumerate(rows[1:], 2):
+        cells = [cell.strip() for cell in row]
+        if len(cells) != len(RECEIVE_COLUMNS) or not cells[2] or not re.fullmatch(r"[1-9]\d*", cells[3]) or cells[4] not in RECEIVE_KINDS:
+            raise MatchError(f"{name} row {n}: not a document, a day, an item, a number of units and one of {', '.join(RECEIVE_KINDS)}")
+        day = _parse(date.fromisoformat, cells[1], f"{name} row {n}", "the day")
+        if day > made:
+            raise MatchError(f"{name} row {n}: a day after the list was made")
+        if cells[4] == RECEIVE_KINDS[0]:
+            received.append((cells[2], day, int(cells[3])))
+    return marketplace_items.ReceivedGoods(made, received)
 
 
 def _parse(kind, text, where, column):
@@ -988,6 +1062,7 @@ class SalesFacts:
     same_files: list  # names of files that an earlier run read too
     shopee_check_done: bool  # Shopee's own files of this run were usable for the check
     shopee_checked: tuple  # (first day, last day) checked so far, over all runs; None and None when it never was
+    stock_receives: dict  # the day of the list of goods received back and the warning about it, by their names in the net sales file
 
     @property
     def exit_code(self):
@@ -1022,13 +1097,57 @@ def run_sales(args):
     if sales.months[0].first < settings.created_from:
         raise MatchError(f"AutoCount holds full orders from {settings.created_from} only, so {sales.months[0]} cannot be compared")
     files = {name: _csv(rows[0], rows[1:]) for name, rows in marketplace_sales.tables(sales).items()}
-    files[marketplace_sales.NET_SALES_FILE] = (json.dumps(marketplace_sales.net_sales_json(sales), indent=1) + "\n").encode("utf-8")
+    margins = _item_margins(args, settings, sales, extract.orders, read_on, data) if args.sales_feed else None
+    files[marketplace_sales.NET_SALES_FILE] = _net_sales_file(marketplace_sales.net_sales_json(sales), margins)
     files[marketplace_sales.REPORTED_FILE] = sales.to_report(checksums.values()).dump().encode("utf-8")
     _write(out, files)
     _print_sales(sales, data.newest_returns, read_on, again)
+    _print_margins(margins)
     return SalesFacts(
         len(sales.failing), sales.confirmed_changes(), [str(month) for month in sales.months_to_run_again()], again,
-        bool(args.shopee_files) and not shopee_files.reasons, (shopee_files.first, shopee_files.last))
+        bool(args.shopee_files) and not shopee_files.reasons, (shopee_files.first, shopee_files.last),
+        {name: margins[name] for name in marketplace_items.LIST_FACTS} if margins else {})
+
+
+def _item_margins(args, settings, sales, booked, read_on, data):
+    """The key `sitegiant` of the net sales file: every order of every month, item by item."""
+    costs = read_sales_feed(args.sales_feed, read_on)
+    received = read_stock_receives(args.stock_receives) if args.stock_receives else None
+    bundle_code = settings.platforms["Shopee"]["bundle_code"]
+
+    def goods_of(key):
+        return marketplace_items.Goods.of(key, booked.get(key, Booked()), costs.get(key, {}), bundle_code)
+
+    split = marketplace_items.item_margins(sales.order_money(), goods_of, received, marketplace_items.ItemRule(settings.gst_percent))
+    figures = {(month, platform): entry["net_sales"] for month, platforms in sales.all_months().items() for platform, entry in platforms.items()}
+    exported = max((order.exported for order in data.orders.values() if order.exported), default=read_on)
+    gst = settings.gst_percent
+    return marketplace_items.block(split, figures, int(gst) if gst == int(gst) else float(gst), exported, read_on, received)
+
+
+def _net_sales_file(net_sales, margins):
+    """The file for the Hub. The figures are the same with and without the margins, which follow in one line because they are long."""
+    text = json.dumps(net_sales, indent=1)
+    if margins:
+        text = f'{text[:-2]},\n "sitegiant": {json.dumps(margins, separators=(",", ":"))}\n}}'
+    return (text + "\n").encode("utf-8")
+
+
+def _print_margins(margins):
+    if margins is None:
+        return
+    months = margins["months"]
+    print(f"Margin per item: {', '.join(f'{m['month']} {m['platform']}' for m in months)}")
+    received = margins["stock_receives_read_on"]
+    print(f"  goods received back known up to {received}" if received else "  no list of goods received back was given: only goods with a credit note count as back in stock")
+    if margins["stock_receives_warning"]:
+        print(f"CHECK: {margins['stock_receives_warning']}")
+    for m in months:
+        orders = [dict(zip(margins["order_columns"], order)) for order in m["orders"]]
+        differ = sum(bool(o["not_in_payout"]) for o in orders)
+        noted = sum(bool(o["note"]) for o in orders)
+        if noted:
+            print(f"  {m['month']} {m['platform']}: {noted} order{'' if noted == 1 else 's'} with a note in the file, {differ} of them not equal to SiteGiant's payout")
 
 
 def _print_sales(sales, newest_returns, read_on, again):
@@ -1176,16 +1295,22 @@ def read_arguments(argv=None):
                            help=f"CSV file with the columns {','.join(COINS_COLUMNS)}, for the orders the last try named; later runs remember them")
     sitegiant.add_argument("--shopee-files", nargs="+", default=[], metavar="FILE",
                            help="Shopee's own income workbooks and balance reports, an extra check; only the newest are needed, later runs remember the rest")
+    sitegiant.add_argument("--sales-feed", metavar="FILE",
+                           help="AutoCount's margin feed of the same night as the sales files (sales_margin_feed.json.gz): adds the margin per item")
+    sitegiant.add_argument("--stock-receives", metavar="FILE",
+                           help=f"with --sales-feed: goods received back, a CSV file with the columns {','.join(RECEIVE_COLUMNS)} and its day at the end of the name")
     sitegiant.add_argument("--month", metavar="YYYY-MM", help="the month to report, which stays Provisional until it is over; the two before it are checked for late changes")
     sitegiant.add_argument("--previous", metavar="FOLDER", help="the result folder of the last run")
     sitegiant.add_argument("--first-run", action="store_true", help="there is no last run, so late changes cannot be shown")
     args = parser.parse_args(argv)
-    from_sitegiant = args.sitegiant_payments or args.sitegiant_returns or args.shopee_coins or args.shopee_files or args.month or args.previous or args.first_run
+    from_sitegiant = args.sitegiant_payments or args.sitegiant_returns or args.shopee_coins or args.shopee_files or args.sales_feed or args.stock_receives or args.month or args.previous or args.first_run
     if from_sitegiant:
         if args.shopee or args.lazada or args.statements_to:
             parser.error("SiteGiant's exports and the platforms' statements are two different checks; run them one at a time")
         if not (args.sitegiant_payments and args.sitegiant_returns and args.month):
             parser.error("give --sitegiant-payments, --sitegiant-returns and --month together")
+        if args.stock_receives and not args.sales_feed:
+            parser.error("--stock-receives needs --sales-feed")
         if bool(args.previous) == args.first_run:
             parser.error("give the last run's folder with --previous, or --first-run when there is none")
     elif not args.statements_to:
