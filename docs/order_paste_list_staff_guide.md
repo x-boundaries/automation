@@ -4,18 +4,18 @@ You drop the supplier's confirmed order in a folder. About 10 minutes later ther
 
 ## Steps
 
-1. **Save the confirmed order** as Excel (.xlsx) or CSV. Do not change the headings.
-2. **Drop it in the supplier's own folder**, inside the order folder.
+1. **Save the confirmed order** as Excel (.xlsx). CSV works too, but Excel files are safer than CSV: in a CSV file a comma inside a number, such as 1,250, can move the cells. Do not change the headings.
+2. **Drop it in the supplier's own folder.** In Google Drive, open **Shared with me**, then the folder **Supplier orders to check**: each supplier has a folder in it. You cannot see it? Ask the automation team to share it with you.
 3. **Wait about 10 minutes**, then open the folder **Checked** beside it. Your result is `<your file> - checked.xlsx`.
 4. **Read the sheet Summary.** The lines at the top say whether everything is in the list. Compare lines, units and total with the supplier's own order, and look at **What was read** for sheets and rows that were left out.
 5. **Go through the sheet Check first.** New items stand at the top, then prices to look at, then the rest. Each line says why it is there.
 6. **In AutoCount**, make a new purchase order and **choose the supplier first**.
 7. **Copy** the whole sheet **Ready to paste** with its heading row: click in it, press Ctrl+A, then Ctrl+C. Never change the headings: AutoCount ignores a heading it does not know, without a warning, and then the prices can be wrong.
-8. **Paste:** on the **Edit** tab of the order, choose **Paste Item Detail Only**. Paste once: a second paste adds the lines again. About 900 lines take 12 seconds, and the window does not answer meanwhile.
-9. **Before you save**, compare the number of lines and the total with the Summary. For an overseas order the tax must be 0.
+8. **Paste:** on the **Edit** tab of the order, choose **Paste Item Detail Only**. Paste once: a second paste adds the lines again. About 900 lines take 12 seconds, and the window does not answer meanwhile. **AutoCount refuses the paste** ("Not a valid Tab Delimited Text Format")? Then nothing was added: copy the whole sheet again, with the heading row, and paste again. Refused a second time? Cancel the order as in step 10 and tell the automation team.
+9. **Before you save**, compare the number of lines and the total **before tax** with the row **Ready to paste** in the Summary. On a local order AutoCount adds the tax on top, so its final total is higher: that is right. For an overseas order the tax must be 0.
 10. **Something is wrong?** Cancel the order. AutoCount asks whether to save the changes: answer **No** (Yes is already selected).
 
-When the file holds several order numbers, there is one sheet for each: make one order per sheet.
+When the file holds several order numbers, there is one sheet for each: make one order per sheet, and compare it with the line of its order number at the end of the Summary.
 
 **Tax:** an empty tax cell does not mean "no tax". AutoCount then fills in the supplier's default tax code, or its own. If an overseas order shows tax, do not save it: ask finance.
 
@@ -47,7 +47,7 @@ As long as a red line at the top of the Summary says that the paste has not been
 | The barcode was shortened by Excel | Type the whole barcode in a cell with the format Text |
 | The same item is on two rows | Make it one line, or type both in by hand |
 | The quantity or the price is not a number above zero | Correct it with the supplier's order beside you. "a date" means that Excel changed what was typed: set the cell to the format Number and type it again. "thousands or decimals?" means that 1.250 can be read in two ways: type 1250 or 1.25 |
-| The row has more cells than the heading row | A comma inside a number moved the cells. Correct the row, or drop an Excel file instead |
+| The row has more cells than the heading row, or a number stands behind the columns that are used | Only in a CSV file. A comma inside a number may have moved the cells: 1,250 became 1 and 250. Drop an Excel file instead |
 | The currency is another one | Ask the supplier, or drop the file in the right folder |
 | Two items in AutoCount fit, or the item is switched off | Ask who looks after the items in AutoCount |
 

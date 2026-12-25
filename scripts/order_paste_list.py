@@ -64,7 +64,7 @@ MAX_TEXT = 200
 SETTINGS_KEYS = {"schema", "orders_folder", "stock_folder", "prices_folder", "max_age_minutes", "price_rise_percent",
                  "price_fall_percent", "paste_tested_on", "paste_columns", "suppliers"}
 SUPPLIER_KEYS = {"folder", "currency", "overseas", "tax_code", "layouts"}
-LAYOUT_KEYS = {"name", "columns", "totals", "not_lines", "rows_without_quantity"}
+LAYOUT_KEYS = {"name", "columns", "totals", "not_lines", "not_order_sheets", "rows_without_quantity"}
 COLUMN_FIELDS = {"barcode", "item_code", "quantity", "price", "currency", "order_no", "description"}
 # AutoCount's own names for the columns that this job fills. Its paste goes by these names, not by the order of the columns.
 # "Unit Price" with a space is ignored without a warning, and AutoCount fills in a price of its own (paste test, 25 Dec 2026).
@@ -109,9 +109,9 @@ def _layout(raw):
     sw._require(isinstance(totals, dict) and set(totals) <= {"units", "amount"}
                 and all(isinstance(t, dict) and set(t) == {"label", "column"} and all(_words(v) for v in t.values())
                         for t in totals.values()), code)
-    empty, not_lines = raw.get("rows_without_quantity", "check"), raw.get("not_lines", [])
-    sw._require(empty in ("check", "not_ordered") and isinstance(not_lines, list) and all(map(_words, not_lines)), code)
-    return Layout(raw["name"], columns, totals, tuple(map(_same, not_lines)), empty == "not_ordered")
+    empty, not_lines, not_sheets = raw.get("rows_without_quantity", "check"), raw.get("not_lines", []), raw.get("not_order_sheets", [])
+    sw._require(empty in ("check", "not_ordered") and all(isinstance(v, list) and all(map(_words, v)) for v in (not_lines, not_sheets)), code)
+    return Layout(raw["name"], columns, totals, tuple(map(_same, not_lines)), frozenset(map(_same, not_sheets)), empty == "not_ordered")
 
 
 def _supplier(raw):
@@ -186,6 +186,7 @@ class Layout:
     columns: dict  # field -> heading
     totals: dict  # "units" or "amount" -> the label of the row and the heading of the column it stands in
     not_lines: tuple  # how the cell begins that marks a row as no order line
+    not_order_sheets: frozenset  # the names of sheets that are never the order
     empty_is_not_ordered: bool
 
 
@@ -260,6 +261,7 @@ class Table:
 
     rows: list
     hidden: bool = False
+    is_comma_file: bool = False  # a CSV file in which a comma parts the cells
 
 
 @dataclass
@@ -278,6 +280,7 @@ class Order:
     sums: list = field(default_factory=list)
     known: list = field(default_factory=list)
     unread_sheets: list = field(default_factory=list)  # [(name, how many rows)]
+    known_sheets: list = field(default_factory=list)  # the same, for those that the layout names as never the order
     unused_columns: list = field(default_factory=list)
 
     @property
@@ -363,7 +366,8 @@ class _OrderWorkbook(ms._Workbook):
 
     def _text(self, cell):
         kind, value = cell.get("t") or "n", cell.find(ms._M + "v")
-        if value is None and cell.find(ms._M + "f") is not None:
+        # Some programs save a formula with an empty result; only one marked as text ("str") is Excel's own empty text.
+        if (value is None or not value.text and kind != "str") and cell.find(ms._M + "f") is not None:
             return NO_RESULT
         if kind == "d" or kind == "n" and value is not None and value.text and (cell.get("s") or "0") in self._date_styles:
             return A_DATE
@@ -385,7 +389,7 @@ def _read_csv(data):
         unclear = frozenset(c for c, cell in cells.items() if two_ways and two_ways.fullmatch(cell))
         if cells:
             rows.append(Row(number_, cells, unclear=unclear, width=len(row)))
-    return {"CSV": Table(rows)}
+    return {"CSV": Table(rows, is_comma_file=mark == ",")}
 
 
 def read_sheets(name, data):
@@ -420,6 +424,12 @@ def _find_table(sheets, supplier):
             if len(heads) > 1:
                 raise Refused("The headings stand more than once on sheet %s, in rows %s. Put each table in a file of its own."
                               % (sheet, " and ".join(str(table.rows[at].number) for at in heads)))
+            near = [row.number for at, row in enumerate(table.rows)
+                    if at != heads[0] and len(wanted & set(map(_same, row.cells.values()))) * 2 > len(wanted)]
+            if near:
+                raise Refused("Row %d of sheet %s looks like a second heading row, spelled another way than row %d. Put each table in "
+                              "a file of its own, with the headings of row %d."
+                              % (near[0], sheet, table.rows[heads[0]].number, table.rows[heads[0]].number))
             headings = [_same(t) for t in table.rows[heads[0]].cells.values()]
             twice += [h for h in layout.columns.values() if headings.count(_same(h)) > 1]
             found.append((sheet, layout, heads[0]))
@@ -444,10 +454,14 @@ class _OrderReader:
     def __init__(self, sheets, supplier):
         sheet, self._layout, at = _find_table(sheets, supplier)
         self._supplier, self._rows, self._at, self._head = supplier, sheets[sheet].rows, at, sheets[sheet].rows[at]
+        self._is_comma_file = sheets[sheet].is_comma_file
         self._column = {f: self._column_of(heading) for f, heading in self._layout.columns.items()}
         self._labels = {_same(total["label"]) for total in self._layout.totals.values()}
         self.order = Order(self._layout, sheet)
-        self.order.unread_sheets = [(name, len(table.rows)) for name, table in sheets.items() if name != sheet and table.rows]
+        for name, table in sheets.items():
+            if name != sheet and table.rows:
+                known = _same(name) in self._layout.not_order_sheets
+                (self.order.known_sheets if known else self.order.unread_sheets).append((name, len(table.rows)))
         self.order.unused_columns = [t for c, t in sorted(self._head.cells.items()) if c not in self._column.values()]
 
     def _column_of(self, heading):
@@ -456,7 +470,11 @@ class _OrderReader:
     def read(self):
         order = self.order
         labelled = {key: self._own_total(key, total) for key, total in self._layout.totals.items()}
-        order.above = [row.number for row in self._rows[:self._at] if not self._has_label(row)]
+        for row in self._rows[:self._at]:
+            if not self._has_label(row):
+                # A number where the quantity stands and one where the price does: the line of a table with other headings.
+                is_line = all(row.plain_number(self._column[f]) is not None for f in ("quantity", "price"))
+                (order.not_read if is_line else order.above).append(row.number)
         unlabelled = None
         for row in self._rows[self._at + 1:]:
             where = self._place(row)
@@ -472,9 +490,32 @@ class _OrderReader:
                     unlabelled = row.plain_number(self._column["quantity"])
         if not order.lines:
             raise Refused("There are no lines under the headings.")
+        if self._is_comma_file:
+            self._hold_moved_cells()
         if unlabelled is not None and not labelled.get("units"):
             order.totals["units"] = unlabelled
         return order
+
+    def _hold_moved_cells(self):
+        """1,250 without quotes is two cells. When its row leaves out the last cells it is no longer than the heading row, and only
+        a number behind the used columns shows it. Such a number is trusted when it is quantity x price, or when every line has one
+        there and at least one of them cannot come from a comma."""
+        last, by_number = max(self._column.values()), {row.number: row for row in self._rows}
+        lines = [(line, by_number[line.row].cells) for line in self.order.lines]
+        for column in sorted({c for _, cells in lines for c in cells if c > last}):
+            found = [(line, cells) for line, cells in lines if number(cells.get(column)) is not None]
+            if len(found) == len(lines) > 1 and not all(self._may_be_split(cells, column) for _, cells in found):
+                continue
+            for line, cells in found:
+                if None in (line.quantity, line.price) or line.quantity * line.price != number(cells[column]):
+                    line.problems.append("The number %s stands behind the columns that are used: a comma inside a number may have moved "
+                                         "the cells" % cells[column].strip()[:MAX_TEXT])
+
+    def _may_be_split(self, cells, column):
+        """Whether two cells side by side, from the quantity and price up to this column, read as one number: 1 and 250, or 12 and 50."""
+        first = min(self._column["quantity"], self._column["price"])
+        return any(re.fullmatch(r"\s*(\d{1,3},\d{3}(\.\d+)?|\d+,\d\d)\s*", "%s,%s" % (cells.get(c), cells.get(c + 1)), re.ASCII)
+                   for c in range(first, column))
 
     def _has_label(self, row):
         return any(_same(t) in self._labels for t in row.cells.values())
@@ -688,15 +729,15 @@ BOLD = Style(bold=True, number_format="@")
 MOVED, MOVED_TEXT = Style(fill="FFE699"), Style(fill="FFE699", number_format="@")
 
 
-def _ranges(numbers):
-    """[3, 4, 5, 9] as "3 to 5, 9"."""
+def _rows_said(numbers):
+    """[3, 4, 5, 9] as "rows 3 to 5, 9", and [3] as "row 3", so that it never reads like a count."""
     runs = []
     for n in numbers:
         if runs and n == runs[-1][1] + 1:
             runs[-1][1] = n
         else:
             runs.append([n, n])
-    return ", ".join(str(a) if a == b else "%d to %d" % (a, b) for a, b in runs)
+    return ("row " if len(numbers) == 1 else "rows ") + ", ".join(str(a) if a == b else "%d to %d" % (a, b) for a, b in runs)
 
 
 class _SheetWriter:
@@ -851,12 +892,14 @@ class ResultBook:
         for name, rows in order.unread_sheets:
             table.add("SHEET NOT READ", name, "%d rows" % rows, text=NOT_READ)
         if order.not_read:
-            table.add("ROWS NOT READ", _ranges(order.not_read), text=NOT_READ)
+            table.add("ROWS NOT READ", _rows_said(order.not_read), text=NOT_READ)
+        for name, rows in order.known_sheets:
+            table.add("Sheet that the settings name as never the order", name, "%d rows" % rows)
         for title, rows in (("Hidden rows that are lines too", order.hidden_lines), ("Rows above the headings", order.above),
                             ("Row that is only the sum of the lines above it", order.sums), ("Rows of words only", order.words),
                             ("Rows that the settings name as no order line", order.known)):
             if rows:
-                table.add(title, _ranges(rows))
+                table.add(title, _rows_said(rows))
         if order.not_ordered:
             table.add("Rows without a quantity, taken as not ordered", order.not_ordered)
         if order.unused_columns:
