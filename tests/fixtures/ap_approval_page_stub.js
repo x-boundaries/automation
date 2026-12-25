@@ -105,13 +105,14 @@
       row("consign-fake-310", "Example Gear Co", "EX-3010", "11.00", "POSTED", { due_date: "2026-12-29", ac2_doc_no: "PI-FAKE-0310", undo: true, note: REFUSED }),
       row("consign-fake-311", "Example Gear Co", "EX-3011", "12.00", "POSTED", { due_date: "2026-12-29", ac2_doc_no: "PI-FAKE-0311", note: REFUSED }),
       bill("courier-fake0000000312", "Example Courier", "EC-3012", "13.00", "HELD", with_({ due_date: "2026-12-18", check_flags: "scanned", note: "Held: made-up reason." })),
-      // Sent with codes that are not the row's: the tax code was put back since (#197 row 126).
+      // Sent with codes that are not the row's: the tax code was put back since (#197 row 126). A code may hold a space (row 130).
       bill("courier-fake0000000313", "Example Courier", "EC-3013", "33.00", "POSTED", with_({ ac2_doc_no: "PI-FAKE-0313", note: "Posted into AutoCount. " + SENT })),
-      bill("courier-fake0000000314", "Example Courier", "EC-3014", "34.00", "APPROVED", with_({ note: "Approved: the poster picks it up on its next run. " + SENT }))];
+      bill("courier-fake0000000314", "Example Courier", "EC-3014", "34.00", "APPROVED", with_({ tax_code: "TX 9", note: "Approved: the poster picks it up on its next run. " + SENT_SPACES }))];
   }
   // As the sync writes it (n8n-workflows/ap_approvals_sync.workflow.json, Decide Changes).
   var REFUSED = "Undo refused (undo_fake_reason): the PI is still in AutoCount. Clear Undo, then tick it again to retry.";
   var SENT = "It was sent with account_code 6200-000 and tax_code TX-9, not with what this row shows now.";
+  var SENT_SPACES = "It was sent with creditor_code 400 E and 9 and account_code 6200-000 and tax_code TX 9, not with what this row shows now.";
   // One Example Power row that matches by sender (#197 row 7).
   function crossSupRows() {
     return supRows().concat([["energygrid", "billing@example.com", "Example Power", "post", "400-E001", "6100-000", "TX-9", "", ""]]);

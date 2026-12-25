@@ -237,6 +237,8 @@ ALERT_CODES = [
      "[ AP Approvals ] Needs a Check"),
     ("CONSIGN-INV", "ERROR", "ap_approvals:ap_sheet_read_failed", "ap_approvals:ap_sheet_read_failed",
      "[ AP Approvals ] Needs a Check"),
+    ("CONSIGN-INV", "ERROR", "ap_approvals:daily_notices:ap_step_not_run", "ap_approvals:ap_step_not_run",
+     "[ AP Approvals ] Needs a Check"),
 ]
 
 # (key, severity, short, report title or None, subject) of the HEALTH and daily summary emails.

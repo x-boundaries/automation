@@ -22,6 +22,7 @@ import email
 import email.policy
 import functools
 import hashlib
+import itertools
 import json
 from pathlib import Path
 import re
@@ -1191,16 +1192,6 @@ class SyncTests(unittest.TestCase):
         def alert(*problems: tuple[str, str]) -> dict:
             return out(SYNC, "Report Problems", [{"problems": [{"code": c, "row": r} for c, r in problems]}])[0]["alert"]
 
-        def emailed(sent: dict, now: dict) -> bool:
-            """Is `now` emailed 15 minutes after `sent` was?"""
-            (valid,) = out(OPS, "Validate Alert Request", [dict(now, system="CONSIGN-INV")])
-            self.assertTrue(valid["valid"], valid)
-            log = {"id": 1, "system": "CONSIGN-INV", "key": sent["key"], "severity": "ERROR", "outcome": "sent", "code": "",
-                   "folded_count": 0, "sent_at": iso_z(NOW_MS - 15 * MINUTE)}
-            (plan,) = out(OPS, "Decide Fold Or Send", [log], {"Validate Alert Request": [valid]})
-            self.assertEqual("AP Approvals", re.search(r"\[ (.+?) \]", plan["mail"]["subject"]).group(1) if plan["mail"] else "AP Approvals")
-            return plan["mail"] is not None
-
         for code in ("AP_CHANGED_AFTER_SEND", "AP_SHEET_ROW_MOVED", "AP_SHEET_WRITE_NOT_READ_BACK"):
             with self.subTest(code):
                 first, second = alert((code, "...0a1")), alert((code, "...0b2"))
@@ -1302,6 +1293,17 @@ class SyncTests(unittest.TestCase):
 
 # ------------------------------------------------------------------------------------------------ Daily notices
 NOTICE_SETTINGS = {"spreadsheet_id": SHEET_ID, "sheet_tab": "Approvals", "page_url": "https://claude.ai/artifact/example-page"}
+
+
+def emailed(sent: dict, now: dict) -> bool:
+    """Does XB Ops Alert Email send the alert `now` when it sent the alert `sent` 15 minutes before?"""
+    (valid,) = out(OPS, "Validate Alert Request", [dict(now, system="CONSIGN-INV")])
+    assert valid["valid"], valid
+    log = {"id": 1, "system": "CONSIGN-INV", "key": sent["key"], "severity": "ERROR", "outcome": "sent", "code": "",
+           "folded_count": 0, "sent_at": iso_z(NOW_MS - 15 * MINUTE)}
+    (plan,) = out(OPS, "Decide Fold Or Send", [log], {"Validate Alert Request": [valid]})
+    assert plan["mail"] is None or plan["mail"]["subject"].startswith("[ AP Approvals ] "), plan
+    return plan["mail"] is not None
 
 
 def notice_accepted(request: dict) -> dict:
@@ -2429,7 +2431,7 @@ class RefreshListsTests(unittest.TestCase):
             drive.add("FILE_LIST_%04d" % index, name, folder, CSV[name] if index else CSV[name].splitlines()[0] + "\r\n")
         step, (item,) = run_branch(LISTS, "Find AC2 Files", [{}], {
             "Approval Settings": [LISTS_SETTINGS], "Read Lists Tab": [{"statusCode": 200, "body": {}}]}, drive)
-        self.assertEqual(("Send Ops Alert", "ap_approvals:ap_lists_file_empty"), (step, item["alert"]["key"]))
+        self.assertEqual(("Send Ops Alert", "ap_approvals:refresh_lists:ap_lists_file_empty"), (step, item["alert"]["key"]))
         self.assertIn("keeps its last lists", " ".join(item["alert"]["lines"]))
         self.assertTrue(run(OPS, "Validate Alert Request", [dict(item["alert"], system="CONSIGN-INV")])["output"][0]["json"]["valid"])
         # A list with one row is a list.
@@ -2474,7 +2476,7 @@ class RefreshListsTests(unittest.TestCase):
         self.assertTrue(accepted["output"][0]["json"]["valid"], accepted)
         self.assertIn("keeps its last lists", " ".join(other["lines"]))
         text = " ".join(alert["lines"])
-        self.assertEqual("ap_approvals:ap_lists_stale", alert["key"])
+        self.assertEqual("ap_approvals:refresh_lists:ap_lists_stale", alert["key"])
         self.assertIn("more than 3 hours old", text)
         self.assertIn("were written", text)
         self.assertNotIn("keeps its last lists", text)
@@ -2856,10 +2858,10 @@ class SharedDriveTests(unittest.TestCase):
                     step, (answer,) = call(drive)
                     self.assertEqual(("Return Failed", "failed", code), (step, answer["outcome"], answer["reason"]), label)
                     self.assertEqual([("GET", FakeDrive.FILES)], drive.calls, label)
-                for label, call in (("refresh lists", self.refresh), ("sync", self.sync)):
+                for label, call, key in (("refresh lists", self.refresh, "ap_approvals:refresh_lists:"), ("sync", self.sync, "ap_approvals:")):
                     drive = self.drive(shared, incomplete=True)
                     step, (item,) = call(drive)
-                    self.assertEqual(("Send Ops Alert", "ap_approvals:" + code.lower()), (step, item["alert"]["key"]), label)
+                    self.assertEqual(("Send Ops Alert", key + code.lower()), (step, item["alert"]["key"]), label)
                     self.assertEqual([("GET", FakeDrive.FILES)], drive.calls, label)
 
     def test_an_incomplete_search_stops_even_when_a_file_was_found(self) -> None:
@@ -3167,6 +3169,40 @@ class ApprovalStepNotRunTests(unittest.TestCase):
                 self.assertEqual(bool(step), end == "End Run As Failed")
                 if step:
                     self.assertIn("AP_STEP_NOT_RUN", self.told())
+
+    # ---- The alerts of all three in one hour
+    def test_an_alert_of_sync_never_holds_back_the_alert_of_another_workflow(self) -> None:
+        """#197 row 129: they start at the same minute and stop for the same cause, and the same key is emailed once in 60
+        minutes. Only the alert of Daily Notices says that the day's notice did not go out."""
+        def stopped(workflow: Path, first: str, settings: dict, sheets: FakeSheets, not_run: str) -> dict:
+            self.alerts.clear()
+            run_branch(workflow, first, [settings], {"Approval Settings": [settings]}, self.drive, not_run, sheets=sheets,
+                       calls={"Send Accounts Notice": self.sent.append, "Send Ops Alert": self.ops_alert})
+            (alert,) = self.alerts
+            return alert
+
+        def not_run() -> tuple[dict, dict, dict]:
+            sheets = self.approvals()
+            return (stopped(SYNC, "Read Approval Sheet", SYNC_SETTINGS, sheets, "Plan Sync"),
+                    stopped(NOTICES, "Read Approval Sheet", NOTICE_SETTINGS, sheets, "Build Daily Notices"),
+                    stopped(LISTS, "Read Lists Tab", LISTS_SETTINGS, FakeSheets(Lists=[LISTS_HEADERS]), "Pick AC2 Files"))
+
+        def no_header() -> tuple[dict, dict, dict]:  # the same broken Sheet
+            sheets = FakeSheets(Approvals=[HEADERS[1:]], Suppliers=[SUPPLIER_HEADERS], Lists=[LISTS_HEADERS])
+            return (stopped(SYNC, "Read Approval Sheet", SYNC_SETTINGS, sheets, ""),
+                    stopped(NOTICES, "Read Approval Sheet", NOTICE_SETTINGS, sheets, ""), not_run()[2])
+
+        for cause, code in ((not_run, "AP_STEP_NOT_RUN"), (no_header, "AP_SHEET_COLUMNS")):
+            with self.subTest(code):
+                sync, notices, lists = cause()
+                self.assertEqual([], self.sent)
+                self.assertIn(code, " ".join(sync["lines"]))
+                self.assertIn(code, " ".join(notices["lines"]))
+                self.assertIn("No notice went out today.", " ".join(notices["lines"]))
+                for one, other in itertools.permutations((sync, notices, lists), 2):
+                    self.assertTrue(emailed(one, other), (one["key"], other["key"]))
+                for alert in (sync, notices, lists):
+                    self.assertFalse(emailed(alert, alert), "the same alert again is a repeat")
 
 
 class SentFileTests(poster_tests.PosterCase):

@@ -237,6 +237,29 @@ Built, not live yet. Nothing here switches the check itself on: it stays inactiv
 | P4 | Agent | Read back and compare: the workflow is inactive, and only the merged change and these settings differ. | - |
 | P5 | Agent | At step B-L4, the manual run is on a thread whose report is the Hub's vendor export. | - |
 
+### Update the live check: alerts that name each email, and notes that were not stored
+
+Do this before approval rows are switched on. The older copy tells only the first of two emails that fail for the same cause
+within 60 minutes, and when a newer check note was not stored, an older `MATCH` can count in its place. Two steps change, and
+no connection, setting or credential:
+
+| What | Steps |
+| --- | --- |
+| New `parameters` | `Decide What To File` and `Report Problems After Filing` |
+
+1. **Check first (read only).** Read the live workflow and note whether it is active. It equals the export it was last updated
+   from in everything but ids, credentials, called workflow ids, the workflow's own settings and the values in `Supplier Settings`
+   and `Email To Run Again`. Anything else that differs: stop and report. No run of it is going on.
+2. **Back up.** Export it with the date in the file name, outside this repository, and read the copy back.
+3. **Update.** Build the new version from the backup: replace the whole `parameters` of the two steps with those of the merged
+   export, and nothing else. `PUT` it. Only if it was active: then `POST /workflows/<id>/activate`, because after a `PUT` alone the
+   old version keeps running. If it was inactive, leave it inactive.
+4. **Read back.** Both steps equal the merged export, nothing else differs from the backup, and it is active or inactive as
+   before. If it is active, `activeVersionId` equals the new `versionId`.
+
+**Undo:** `PUT` the backup, activate it only if it was active, and read back. Files stored meanwhile stay as they are: the older
+copy ignores the extra number on a PDF. Keep `approval_rows` at `false` until the new copy is in again.
+
 ### Go-live with the other invoice intakes
 
 The intake mailbox is the operations inbox today; the accounts inbox may take over later. The go-live executor adds these to its steps (owner phrase "OK invoice intakes on"):

@@ -684,13 +684,17 @@ class PageInChrome(unittest.TestCase):
 
     def test_codes_sent_that_are_not_the_rows_are_shown(self):
         # #197 row 126: the note names the codes that were sent; the page shows those that differ from the row's now.
-        said = "Sent with other codes Account 6200-000 \u00b7 Freight The row now shows 6100-000"
+        account = "Account 6200-000 \u00b7 Freight The row now shows 6100-000"
+        # A code may hold a space, and even the word "and" (row 130): it is shown whole, and TX 9 is what the row still has.
+        said = {"posted": "Sent with other codes " + account,
+                "other": "Sent with other codes Creditor 400 E and 9 The row now shows 400-E003 " + account}
         for width in (1400, 375):
             r = self.r[("mix", width)]
             with self.subTest(width=width):
-                self.assertEqual((1, 1), (r["posted"].count(said), r["other"].count(said)), (r["posted"], r["other"]))
+                self.assertEqual((1, 1), tuple(r[view].count(said[view]) for view in ("posted", "other")), (r["posted"], r["other"]))
                 self.assertEqual((1, 1), (r["posted"].count("Sent with"), r["other"].count("Sent with")))
                 self.assertNotIn("Tax code TX-9 \u00b7", r["posted"])  # put back since: no difference to show
+                self.assertNotIn("Tax code TX", r["other"])
         # The words are the sync's own.
         sync = (ROOT / "n8n-workflows" / "ap_approvals_sync.workflow.json").read_text(encoding="utf-8")
         for words in ("It was sent with ", ", not with what this row shows now."):

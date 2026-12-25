@@ -604,10 +604,13 @@ td.act .under { max-width: 230px; }
     const l = state.lists, item = l && (name === 'creditor_code' ? l.creditor[value] : name === 'account_code' ? l.account[value] : l.tax[value]);
     return el('span', { class: 'code-line' }, [CODE_NAMES[name] + ' ', value ? raw(value) : 'empty', item && item.name ? ' \u00b7 ' + item.name : '']);
   }
-  // The sync's note names the codes a row was sent with when they were not the row's. Those that still differ are shown.
+  // The sync's note names the codes a row was sent with when they were not the row's ("account_code 6200-000 and tax_code
+  // TX 9": a code may hold a space). Those that still differ are shown.
+  const NEXT_SENT_CODE = new RegExp(' and (?=(?:' + Object.keys(CODE_NAMES).join('|') + ') )');
   function sentCodes(r) {
     const said = / It was sent with (.+), not with what this row shows now\.$/.exec(r.note || '');
-    const other = !said ? [] : said[1].split(' and ').map((part) => part.split(' ')).filter(([name, value]) => CODE_NAMES[name] && value !== r[name]);
+    const other = !said ? [] : said[1].split(NEXT_SENT_CODE).map((part) => [part.split(' ', 1)[0], part.slice(part.indexOf(' ') + 1)])
+      .filter(([name, value]) => CODE_NAMES[name] && value !== r[name]);
     return !other.length ? null : under([pill('Sent with other codes', 'warn')].concat(other.map(([name, value]) =>
       el('span', { class: 'code-line' }, [codeLine(name, value), 'The row now shows ', r[name] ? raw(r[name]) : 'no code']))));
   }
