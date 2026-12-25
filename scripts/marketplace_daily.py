@@ -257,11 +257,10 @@ class DailyJob:
     def _new_files(self):
         """Whether the incoming folder has a set that no good run read whole. One that cannot be read is new: the run says what is wrong."""
         try:
-            files = weekly.PulledFiles(self._settings.incoming_folder).files
-            last = self._history.last()
+            pulled, last = weekly.PulledFiles(self._settings.incoming_folder), self._history.last()
+            return last is None or not pulled.is_used(last)
         except weekly.JobError as error:
             return error.code != "no_files"
-        return last is None or any(f.checksum not in last.reported.files for f in files)
 
     def _tell_results(self, state):
         """Queue an email for each good run that nobody was told of. It is kept together with the note of the run, so neither goes alone."""

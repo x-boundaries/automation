@@ -22,6 +22,10 @@ Fees, affiliate commission and shipping are not in it. All amounts here are cent
 
 A column, return status or channel this module does not know stops the read, and so does an amount with an
 unexpected sign or in a column that never held money: a person must find out what it is first.
+
+`PaymentReport` is one month of a payment report line by line, with the steps from SiteGiant's payout to our net
+sales, for the key `payment_reports` of marketplace_net_sales.json. Nothing in it is corrected: what we count in
+another way is a step of its own. See "The payment reports line by line" in docs/marketplace_returns.md.
 """
 
 import csv
@@ -87,6 +91,7 @@ class SiteGiantOrder:
     # Lazada takes a return back in steps, so its report can hold a part of the sale for a while after the return.
     returned_whole: bool = False  # the whole order came back, even when some of the sale is still there
     return_started: bool = False  # small amounts are taken back, the item price is not
+    lines: tuple = field(default=(), compare=False)  # (column, cents) of every money column, with the name and the sign it has in the report
 
     @property
     def returned(self):
@@ -112,7 +117,7 @@ class SiteGiantOrder:
 class SalesData:
     orders: dict  # (platform, order number) -> SiteGiantOrder
     newest_returns: dict = field(default_factory=dict)  # platform -> the day of its newest return on the list, whatever its status
-    repeated: frozenset = frozenset()  # keys of orders that are twice in one payment file; they count once
+    repeated: dict = field(default_factory=dict)  # key -> the rows after the first, of an order that is twice in one payment file. It counts once
     accepted: dict = field(default_factory=dict)  # the same key -> how many of its returns were given back, for every order on the list
     newest_entry: date = None  # the day of the newest entry of any Lazada order: how far Lazada's report goes
     closed: frozenset = frozenset()  # keys of orders with a closed return on the list and none that is undecided
@@ -129,6 +134,9 @@ class SalesSource(ABC):
 # ---------------------------------------------------------------------------------------------
 # What each column is
 
+# The step of PaymentReport that a column belongs to. The last two are in no step.
+SALE, REFUNDED, REBATES, FEES, AFFILIATE, SHIPPING, OTHER, PAYOUT = "sale", "refund", "rebate", "fees", "affiliate", "shipping", "other", "payout"
+INFORMATION = "information"
 _INFO = "not money we use"
 _NEVER = "never held money yet"  # an amount here changes the payout in a way nobody has seen
 _FEE, _AFFILIATE, _SHIPPING_IN, _SHIPPING_OUT, _RETURN_SHIPPING = "fee", "affiliate", "shipping in", "shipping out", "return shipping"
@@ -167,6 +175,11 @@ SHOPEE_COLUMNS = {
     "Product Goods & Services Tax (SGD)": _NEVER, "Value Added Tax (SGD)": _NEVER, "Import Duty (SGD)": _NEVER,
     "Order Adjustment Amount (SGD)": _ADJUSTMENT,
     "Shopee Payout Amount (SGD)": _PAYOUT,
+}
+SHOPEE_MONEY = tuple(column for column in SHOPEE_COLUMNS if column.endswith("(SGD)"))
+_COUNTS_AS = {  # the step, and what the amount does to the payout. Shopee shows a charge as a plus
+    _FEE: (FEES, -1), _AFFILIATE: (AFFILIATE, -1), _SHIPPING_IN: (SHIPPING, 1), _SHIPPING_OUT: (SHIPPING, 1), _RETURN_SHIPPING: (SHIPPING, -1),
+    _ADJUSTMENT: (OTHER, 1), _REFUND: (REFUNDED, 1), _REBATE: (REBATES, 1), _PAYOUT: (PAYOUT, 0),
 }
 
 LAZADA_TEXT_COLUMNS = (
@@ -238,25 +251,29 @@ class SiteGiantFiles(SalesSource):
 
     def read(self):
         returns, newest = self._read_returns()
-        orders, repeated = {}, set()
+        orders, repeated = {}, {}
         for path in self._payment_paths:
-            in_file = set()
+            in_file = {}
             for name, workbook, rows in ms.export_tables(path):
                 exported = ms.export_day(workbook, name)
                 for order in self._read_payments(name, rows, returns):
                     key = (order.platform, order.number)
                     twice = key in in_file
-                    if twice:
-                        repeated.add(key)
-                    in_file.add(key)
+                    in_file.setdefault(key, []).append(order)
                     if orders.setdefault(key, order) != order:
                         if twice:
                             raise ms.StatementError(f"{name}: order ..{order.number[-4:]} is there twice with different amounts; find out which is right")
                         raise ms.StatementError(f"{name}: an order is in two files with different amounts; keep only the newest export")
-                    orders[key] = replace(order, exported=max(exported, orders[key].exported or exported), closed_units=_closed_units(returns, key))
+                    before = orders[key].exported
+                    last = orders[key] if twice or before and before > exported else order
+                    orders[key] = replace(last, exported=max(exported, before or exported), closed_units=_closed_units(returns, key))
+            for key, rows_of in in_file.items():
+                # Two exports can both have it twice: the second row is then of the same one as the order.
+                if len(rows_of) > 1 and (key not in repeated or orders[key].lines == rows_of[0].lines):
+                    repeated[key] = tuple(rows_of[1:])
         accepted = {key: len({number for number, *_ in lines}) for key, lines in returns[GIVEN_BACK].items()}
         entries = [order.last_entry for order in orders.values() if order.last_entry]
-        return SalesData(orders, newest, frozenset(repeated), accepted, max(entries, default=None),
+        return SalesData(orders, newest, repeated, accepted, max(entries, default=None),
                          frozenset(returns[CLOSED].keys() - returns[UNDECIDED].keys()))
 
     def _read_payments(self, name, rows, returns):
@@ -457,28 +474,171 @@ def _shopee_order(row, returns, coins):
         SHOPEE, number, row.day(_DAY), row.needed(_SHOPEE_STATUS), net, -sums[_REFUND], sums[_REBATE], fees, affiliate, shipping, other,
         unknown_charge=0 if sums[_ADJUSTMENT] == HANDLING_FEE else other, voucher=sums[_VOUCHER], unpaid_shipping=unpaid,
         **{name: row.cents(column) for name, column in SHOPEE_FEES.items()}, return_shipping=sums[_RETURN_SHIPPING],
-        platform_voucher=sums[_PLATFORM_VOUCHER], coins=coins.get(number), typed_coins=coins.get(number), **_units(returns, (SHOPEE, number)))
+        platform_voucher=sums[_PLATFORM_VOUCHER], coins=coins.get(number), typed_coins=coins.get(number), **_units(returns, (SHOPEE, number)),
+        lines=tuple((column, row.cents(column)) for column in SHOPEE_MONEY))
+
+
+def _lazada_step(fee):
+    kind = ms.LAZADA_FEES[fee]
+    if fee in LAZADA_SALE:
+        return SALE
+    if fee in LAZADA_SALE_BACK:
+        return REFUNDED
+    if "Shipping" in fee or kind == ms.RETURN_SHIPPING:
+        return SHIPPING
+    return {ms.REBATE: REBATES, ms.AFFILIATE: AFFILIATE, ms.CORRECTION: OTHER, ms.OTHER: OTHER, ms.BOOST: OTHER}.get(kind, FEES)
+
+
+def counts_as(platform, column):
+    """(the step that a money column belongs to, what its amount does to the payout: 1, -1 or 0 for nothing). KeyError when it is not known."""
+    if platform == LAZADA:
+        return _lazada_step(column), 1
+    return _COUNTS_AS.get(SHOPEE_COLUMNS[column], (INFORMATION, 0))
 
 
 def _lazada_order(row, returns):
     """Lazada's report has one signed column per fee name, the same names as on its statement."""
     amounts = {fee: row.cents(fee) for fee in ms.LAZADA_FEES if row.has(fee)}
     total = lambda pick: sum(cents for fee, cents in amounts.items() if pick(fee))  # noqa: E731
-    back = total(lambda fee: fee in LAZADA_SALE_BACK)
-    rebate = total(lambda fee: ms.LAZADA_FEES[fee] == ms.REBATE)
-    net = total(lambda fee: fee in LAZADA_SALE) + back + rebate
-    affiliate = -total(lambda fee: ms.LAZADA_FEES[fee] == ms.AFFILIATE)
-    shipping = -total(lambda fee: "Shipping" in fee or ms.LAZADA_FEES[fee] == ms.RETURN_SHIPPING)
-    other = -total(lambda fee: ms.LAZADA_FEES[fee] in (ms.CORRECTION, ms.OTHER, ms.BOOST))
+    steps = Counter()
+    for fee, cents in amounts.items():
+        steps[_lazada_step(fee)] += cents
+    back, rebate = steps[REFUNDED], steps[REBATES]
+    net = steps[SALE] + back + rebate
     number, status = row.number(_LAZADA_ORDER), row.needed(_LAZADA_STATUS)
     sold, sold_back = amounts.get(ms.ITEM_SOLD, 0), amounts.get(ms.ITEM_RETURNED, 0)
     part = Fraction(-sold_back, sold) if sold else Fraction(0)  # of the goods that was refunded
     left = {taken: max(Fraction(0), part * amounts.get(paid, 0) + amounts.get(taken, 0)) for paid, taken in LAZADA_SHARE.items()}
     return SiteGiantOrder(
         LAZADA, number, row.day(_DAY), status, net, -back, rebate,
-        net - affiliate - shipping - other - sum(amounts.values()), affiliate, shipping, other,
+        -steps[FEES], -steps[AFFILIATE], -steps[SHIPPING], -steps[OTHER],
         **{name: -total(lambda fee, both=both: fee in both) for name, both in LAZADA_NAMED_FEES.items()},
         return_shipping=-total(lambda fee: ms.LAZADA_FEES[fee] == ms.RETURN_SHIPPING), list_price=sold,
-        items_back=-sold_back, discounts=sold - total(lambda fee: fee in LAZADA_SALE), share_left=sum(left.values()), rebate_left=left[ms.REBATE_REVERSAL], **_units(returns, (LAZADA, number)),
+        items_back=-sold_back, discounts=sold - steps[SALE], share_left=sum(left.values()), rebate_left=left[ms.REBATE_REVERSAL], **_units(returns, (LAZADA, number)),
         last_entry=row.newest_day(_ENTRY_DAYS), returned_whole=status.casefold() == "returned" or bool(sold) and sold == -sold_back,
-        return_started=not sold_back and any(cents for fee, cents in amounts.items() if fee.startswith(("Reversal", "Reverse -"))))
+        return_started=not sold_back and any(cents for fee, cents in amounts.items() if fee.startswith(("Reversal", "Reverse -"))),
+        lines=tuple(amounts.items()))
+
+
+# ---------------------------------------------------------------------------------------------
+# A payment report line by line
+
+SHOWN_AS_ADJUSTMENT = "refund that SiteGiant has as an adjustment: its payout is without it, its sale is not"
+NOT_IN_SITEGIANT = (
+    "Shopee and Lazada ads", "campaign and marketing packages", "Lazada's programme fee", "vouchers that are repaid to the platform")
+REPORT_COLUMNS = ("number", "day", "status", PAYOUT, FEES, AFFILIATE, SHIPPING, OTHER, "unpaid_shipping", SALE, "difference", "net_sale", "why", "note", "amounts")
+_CHARGE_SAYS = {
+    FEES: "Commission, payment, service and programme fees", AFFILIATE: "Affiliate commission",
+    SHIPPING: "Shipping, less what the buyer and the platform paid", OTHER: "Adjustments, corrections and claims",
+}
+
+
+class ReportError(ms.StatementError):
+    """A month does not add up, so nothing may be written."""
+
+
+@dataclass(frozen=True)
+class ReportRow:
+    """One order in a payment report, beside the net sale that we count. Cents with GST."""
+
+    number: str
+    day: str
+    status: str
+    sale: int  # what the report leaves of the sale, after the refund it shows
+    net_sale: int  # what counts
+    why: str  # why the two are not the same
+    note: str
+    amounts: dict  # column -> cents, as the report shows them
+
+
+class PaymentReport:
+    """One month of Shopee's or Lazada's payment report. Kept in reported.json, for the runs that do not read the month again."""
+
+    _PARTS = {"read_on", "columns", "without_amounts", "orders", "twice"}
+    _ROW = (str, str, str, int, int, str, str, list)
+
+    def __init__(self, platform, read_on, columns, orders, twice):
+        """`read_on`: no order is from an older export. `columns`: every money column. `twice`: the rows that SiteGiant has a second time."""
+        self._platform, self._read_on, self._orders, self._twice = platform, read_on, orders, twice
+        known = SHOPEE_MONEY if platform == SHOPEE else tuple(ms.LAZADA_FEES)
+        used = {column for row in (*orders, *twice) for column, cents in row.amounts.items() if cents}
+        self._columns = [column for column in known if column in used]
+        self._without_amounts = [column for column in known if column in columns and column not in used]
+
+    def dump(self):
+        def rows(orders):
+            return [[o.number, o.day, o.status, o.sale, o.net_sale, o.why, o.note, self._cents(o)] for o in orders]
+        return {"read_on": self._read_on, "columns": self._columns, "without_amounts": self._without_amounts,
+                "orders": rows(self._orders), "twice": rows(self._twice)}
+
+    @classmethod
+    def load(cls, platform, raw):
+        """Raise an error of the usual kinds when `raw` is not what dump() wrote."""
+        if set(raw) != cls._PARTS:
+            raise ValueError
+        columns = raw["columns"]
+        for column in (*columns, *raw["without_amounts"]):
+            counts_as(platform, column)
+        date.fromisoformat(raw["read_on"])
+
+        def row(cells):
+            if tuple(map(type, cells)) != cls._ROW or len(cells[-1]) != len(columns) or any(type(cents) is not int for cents in cells[-1]):
+                raise ValueError
+            date.fromisoformat(cells[1])
+            return ReportRow(*cells[:-1], dict(zip(columns, cells[-1])))
+        return cls(platform, raw["read_on"], {*columns, *raw["without_amounts"]}, list(map(row, raw["orders"])), list(map(row, raw["twice"])))
+
+    def block(self, month, net_sales, gst_percent):
+        """The month as the Hub reads it. `net_sales`: the figure without GST that the same file shows above, as it is now.
+
+        The totals are SiteGiant's own. The steps go from its payout to that figure, and each has its orders.
+        """
+        where = f"{month} {self._platform}"
+        orders, twice = [self._by_step(o, where) for o in self._orders], [self._by_step(o, where) for o in self._twice]
+        steps, total = [], lambda name: sum(o[name] for o in orders)
+
+        def step(name, says, cents, count=None, is_total=False):
+            steps.append({"step": name, "says": says, "cents": cents, "orders": count, "total": is_total})
+
+        def of_orders(name, says, among=orders, is_total=False):
+            step(name, says, sum(o[name] for o in among), sum(bool(o[name]) for o in among), is_total)
+
+        of_orders(PAYOUT, "Payout in SiteGiant's payment report", [*orders, *twice])
+        if twice:
+            step("twice", "Orders that the report has twice: they count once", -sum(o[PAYOUT] for o in twice), len(twice))
+        for name, says in _CHARGE_SAYS.items():
+            of_orders(name, says)
+        if any(o["unpaid_shipping"] for o in orders):
+            of_orders("unpaid_shipping", "Buyer's shipping that the report shows and no payout has: no sale is left, or the amounts are not there yet")
+        of_orders(SALE, "Sale in SiteGiant's payment report, after the refunds it shows", is_total=True)
+        for why in sorted({o["why"] for o in orders if o["difference"]}):
+            of_orders("difference", why, [o for o in orders if o["why"] == why])
+        of_orders("net_sale", "Our net sales with GST", is_total=True)
+        step("gst", "GST", net_sales - total("net_sale"))
+        step("net_sales", "Net sales, as the month has them now", net_sales, is_total=True)
+        # The figure is rounded from the exact amounts. An order is a whole cent with GST: SiteGiant's own net sale always was, another one is rounded.
+        rounded = sum(bool(o["difference"]) for o in orders)
+        if abs(Fraction(total("net_sale") * 100) / (100 + Fraction(gst_percent)) - net_sales) > 1 + Fraction(rounded, 2):
+            raise ReportError(f"the orders of {where} are not the month's net sales")
+        return {
+            "month": str(month), "platform": self._platform, "read_on": self._read_on,
+            "columns": [[column, *counts_as(self._platform, column)] for column in self._columns], "without_amounts": self._without_amounts,
+            "totals": [sum(o.amounts[column] for o in (*self._orders, *self._twice)) for column in self._columns], "steps": steps,
+            "orders": [[o[name] for name in REPORT_COLUMNS] for o in orders], "twice": [[o[name] for name in REPORT_COLUMNS] for o in twice]}
+
+    def _cents(self, order):
+        return [order.amounts.get(column, 0) for column in self._columns]
+
+    def _by_step(self, o, where):
+        """One order by the names of REPORT_COLUMNS."""
+        sums = Counter()
+        for column, cents in o.amounts.items():
+            name, sign = counts_as(self._platform, column)
+            sums[name] += cents if name == PAYOUT else sign * cents
+        payout = sums[PAYOUT] if self._platform == SHOPEE else sum(o.amounts.values())
+        charges = {name: -sums[name] for name in _CHARGE_SAYS}
+        unpaid, difference = o.sale - payout - sum(charges.values()), o.net_sale - o.sale
+        # Only Shopee shows shipping that never came in, and then no sale is left.
+        if unpaid and (o.sale or unpaid != o.amounts.get(_BUYER_SHIPPING)) or bool(difference) != bool(o.why):
+            raise ReportError(f"SiteGiant's lines of {self._platform} order ..{o.number[-4:]} do not add up in {where}")
+        return {**vars(o), PAYOUT: payout, **charges, "unpaid_shipping": unpaid, "difference": difference, "amounts": self._cents(o)}
