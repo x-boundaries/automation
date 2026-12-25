@@ -663,6 +663,21 @@ class MissedMatchTests(WrapperTestCase):
         self.assertEqual((status["codes"], self.missed_status(err)["member_sync_missed_match"]), ([], "sent"))
         self.assertEqual([c["code"] for b in self.missed_posts(poster) for c in b["cases"]], ["memberno_one_slip_away"])
 
+    def test_each_sign_up_without_a_member_is_emailed_also_a_second_one_that_day_after_a_failed_post_and_on_monday(self):  # row 83
+        first, second = (case(n, code="sign_up_without_member") for n in (1, 2))
+        runner = FakeRunner(missed_answer=missed(first))
+        self.go(runner, poster=FakePoster(500), now=TUE)
+        sent = []
+        for cases in ((first,), (first, second), (first, second)):
+            runner.missed_answer = missed(*cases)
+            _c, status, _o, _e, poster = self.go(runner, now=TUE)
+            self.assertEqual(status["codes"], [])
+            sent += [[c["case_ref"] for c in body["cases"]] for body in self.missed_posts(poster)]
+        self.assertEqual(sent, [[first["case_ref"]], [second["case_ref"]]])
+        _c, _s, _o, _e, poster = self.go(runner, now=MON_LATER)
+        (body,) = self.missed_posts(poster)
+        self.assertEqual((body["kind"], len(body["cases"])), ("monday", 2))
+
     def test_the_questions_of_the_matching_rule_are_taken_and_masked(self):  # row 82
         for code in member_match.QUESTION_CODES:
             with self.subTest(code=code):

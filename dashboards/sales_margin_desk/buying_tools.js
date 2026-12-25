@@ -889,26 +889,90 @@
   //          an AC1 season = units as sold (no stock data before go-live: no correction; all channels).
   //          A running AC2 season is a base only when held for baseMinShare of its days.
   //   Growth: a % the viewer types (no inputs sheet; default 0).
-  //   Target demand = base x (1 + growth). Size split = sizeSplit (weights 3:2:1, last complete seasons),
-  //          else the base season's own size shares.
-  //   Need per size = target demand x split - stock now - open PO units, rounded to whole units, never
-  //          below 0. Without the purchasing file no need is worked out (never a guess at the POs).
-  // Every item the filter leaves is added up per size first, so with several brands (or several categories of one
-  //          brand) the stock of one covers the demand of another and the sum comes out low: mix says so.
+  //   Target demand = base x (1 + growth), shared over the sizes of each style: sizeSplit of that style (weights 3:2:1,
+  //          its last complete seasons with sales), else the base season's own size shares.
+  //   Need: worked out for each colour of each style by itself, size by size (orderUnits), then added up. So stock of
+  //          one brand, category, style, colour or size never covers the demand of another, and the figure of any pick
+  //          is the sum of the figures inside it. Without the purchasing file no need is worked out (never a guess at the POs).
   // opts: {target ("27SS"), filter, channels, growthPct, baseMinDays, baseMinShare, seasons, weights}
-  /* mixOf(items' attributes) -> "brands" when they are of more than one brand, else "categories" when of more than one
-   * category, else null. An item with no brand, or missing from the item list, counts as a brand of its own. */
-  function mixOf(list) {
-    var of = function (a, k) { return a ? codeKey(a[k]) : ""; }, several = function (k) { return list.some(function (a) { return of(a, k) !== of(list[0], k); }); };
-    return several("brand") ? "brands" : several("category") ? "categories" : null;
+  // Are these items of more than one brand? An item with no brand, or missing from the item list, counts as one of its own.
+  function severalBrands(list) {
+    var of = function (a) { return a ? codeKey(a.brand) : ""; };
+    return list.some(function (a) { return of(a) !== of(list[0]); });
   }
-  // The words of a mixed suggestion: its lead in place of "Order N units", and why nobody can order from it.
-  function mixWords(of, need) {
-    var one = of === "brands" ? "brand" : "category";
-    return { of: of, lead: "All " + of + " together: " + need.toLocaleString("en-SG") + " unit" + (need === 1 ? "" : "s"),
-      note: "This " + (of === "brands" ? "is" : "can be") + " too low to order from: the stock and open POs of one " + one + " are taken off the demand of another in the same size. " +
-        (of === "brands" ? "Pick a brand, then a category or a style." : "Pick a category or a style.") };
+  // Several brands: the figure is a true sum, but no order goes out for all of them at once. noBrand: how many of the
+  // units no pick of a brand shows, so the brands and these always add up to the figure.
+  function brandsLead(need, noBrand) {
+    return { of: "brands", lead: "All brands together: " + need.toLocaleString("en-SG") + " unit" + (need === 1 ? "" : "s"),
+      note: "This is the order of every brand added up. Pick a brand to see its own order." +
+        (noBrand ? " " + noBrand.toLocaleString("en-SG") + (noBrand === 1 ? " unit is" : " units are") + " for items with no brand in the item list, so no brand shows them." : "") };
   }
+  /* What one order line is worked out for: one colour of one style. Brand, gender and category are part of the key, so
+   * every pick on the page takes whole units. An item with no style code is a unit of its own. The items of a colour that
+   * have no size are a unit apart from those that have one: no one can tell which size their stock would cover. */
+  function unitKeys(code, a) {
+    var style = [a ? a.brand : "", a ? a.gender : "", a ? a.category : "", a && a.styleCode ? a.styleCode : "item " + code].map(codeKey).join("\u0001");
+    return { style: style, unit: style + "\u0001" + codeKey(a ? a.colour : "") + (a && a.size ? "" : "\u0001" + NO_SIZE) };
+  }
+  // The size row of an order: an item with no size, or not in the item list, goes on the one "(no size)" row.
+  function orderSize(a) { return a && a.size ? { key: a.size, label: { size: a.size, sizeOrder: a.sizeOrder } } : { key: NO_SIZE, label: { size: NO_SIZE } }; }
+  function sumOf(o) { return Object.keys(o).reduce(function (n, k) { return n + o[k]; }, 0); }
+  // Whole units that add up: the total rounds once, and the sizes with the largest part left over get the odd units.
+  // 1e-9: a half made of parts (0.333 + 0.167) can be stored a hair under a half, and still rounds up.
+  function wholeUnits(raw) {
+    var out = {}, given = 0, keys = Object.keys(raw);
+    keys.forEach(function (k) { out[k] = Math.floor(raw[k]); given += out[k]; });
+    keys.sort(function (a, b) { return (raw[b] - Math.floor(raw[b])) - (raw[a] - Math.floor(raw[a])) || (a < b ? -1 : 1); })
+      .slice(0, Math.round(sumOf(raw) + 1e-9) - given).forEach(function (k) { out[k]++; });
+    return out;
+  }
+  /* orderUnits(items, shareOf) -> the units of an order, one per colour of a style (two where some of its items have no size).
+   * items: [{ code, a, base, stock, open }]; shareOf(style key, item codes) -> { size: weight } from the past seasons of the style.
+   * Each unit: { style, item (one of its items), share { size: part of its demand }, base, stock { size }, open { size } }. Its demand is shared
+   * over the sizes this colour is made in as its style sold them, else as it sold in the base season; items with no size
+   * are one "(no size)" row. from: which of the three. */
+  function orderUnits(index, items, shareOf) {
+    var units = {}, sells = {}, made = {};
+    function unitOf(code, a) {
+      var k = unitKeys(code, a);
+      return units[k.unit] = units[k.unit] || { style: k.style, base: 0, own: {}, stock: {}, open: {}, share: {}, from: null, item: { code: code, a: a } };
+    }
+    items.forEach(function (x) {
+      var u = unitOf(x.code, x.a), z = orderSize(x.a).key;
+      u.base += x.base;
+      if (z !== NO_SIZE && x.base > 0) u.own[z] = (u.own[z] || 0) + x.base;
+      u.stock[z] = (u.stock[z] || 0) + x.stock; u.open[z] = (u.open[z] || 0) + x.open;
+    });
+    Object.keys(units).forEach(function (k) { if (units[k].base > 0) sells[units[k].style] = []; });
+    // Every item of those styles, whatever is picked, so a style is shared over its sizes the same way in every pick.
+    Object.keys(index ? index.byCode : {}).forEach(function (c) {
+      var a = index.byCode[c], k = unitKeys(a.code, a);
+      if (!sells[k.style]) return;
+      sells[k.style].push(c);
+      if (a.size) (made[k.unit] = made[k.unit] || {})[a.size] = 1;
+    });
+    return Object.keys(units).map(function (k) {
+      var u = units[k], past = {}, w = {};
+      if (!(u.base > 0)) return u;
+      past = shareOf(u.style, sells[u.style]);
+      Object.keys(past).forEach(function (z) { if (made[k] && made[k][z]) w[z] = past[z]; });
+      u.from = "seasons";
+      if (!sumOf(w)) { w = u.own; u.from = "base"; }
+      if (!sumOf(w)) { w = {}; w[NO_SIZE] = 1; u.from = "none"; }
+      var all = sumOf(w);
+      Object.keys(w).forEach(function (z) { u.share[z] = w[z] / all; });
+      return u;
+    });
+  }
+  /* unitLeft(unit, factor) -> { size: units still needed }: demand less stock now and open PO units of the same size,
+   * never below 0. unitNeed: the same as whole units to order. A size cannot hold fewer than no units, so a balance below
+   * zero (a sale booked before its goods) comes off the open PO units and never adds to the order. */
+  function unitLeft(u, factor) {
+    var raw = {};
+    Object.keys(u.share).forEach(function (z) { raw[z] = Math.max(0, u.base * factor * u.share[z] - Math.max(0, (u.stock[z] || 0) + (u.open[z] || 0))); });
+    return raw;
+  }
+  function unitNeed(u, factor) { return wholeUnits(unitLeft(u, factor)); }
   function orderSuggestion(model, ac1, index, state, purchasing, opts) {
     opts = opts || {};
     if (!model) throw fail("item_days_missing");
@@ -955,7 +1019,11 @@
       return result;
     }
 
-    // Base demand per item, then by size and style.
+    // Base demand per item.
+    // A picked size is a row of the order of each style, not an order by itself: whole styles are worked out, that row is kept.
+    var size = (opts.filter || {}).size, whole = Object.assign({}, opts.filter, { size: "" });
+    function picked(a) { return passes(opts.filter, a); }
+    function shown(z) { return !size || codeKey(z) === codeKey(size); }
     var perItem = {}, corrected = 0, scaled = 0;
     function itemEntry(code) {
       var k = codeKey(code);
@@ -964,7 +1032,7 @@
     if (base.source === "AC2") {
       model.rows.forEach(function (r) {
         if (r.day < base.from || r.day > base.to || channels.indexOf(r.channel) < 0) return;
-        if (!passes(opts.filter, attrsOf(index, r.item))) return;
+        if (!passes(whole, attrsOf(index, r.item))) return;
         itemEntry(r.item).sold += r.demand;
       });
       Object.keys(perItem).forEach(function (k) {
@@ -972,76 +1040,90 @@
         if (u <= 0) return;
         var sd = itemDays(state, e.code, sp.pools), inD = 0;
         if (sd.days) for (var d = base.from; d <= base.to; d++) if (inStock(sd.days[d - state.day0])) inD++;
-        if (sd.days && inD >= minDays) { e.base = u / inD * base.span; e.corrected = true; corrected++; }
-        else { e.base = u / base.held * base.span; scaled++; }
+        if (sd.days && inD >= minDays) { e.base = u / inD * base.span; e.corrected = true; if (picked(e.a)) corrected++; }
+        else { e.base = u / base.held * base.span; if (picked(e.a)) scaled++; }
       });
     } else {
       var bm = seasonMonths(base.season);
       ac1.rows.forEach(function (r) {
-        if (bm.indexOf(r.month) < 0 || !passes(opts.filter, attrsOf(index, r.item))) return;
+        if (bm.indexOf(r.month) < 0 || !passes(whole, attrsOf(index, r.item))) return;
         itemEntry(r.item).sold += r.sold;
       });
       Object.keys(perItem).forEach(function (k) { perItem[k].base = Math.max(perItem[k].sold, 0); });
     }
-    var baseSold = 0, baseTotal = 0, baseBySize = {}, sizeLabels = {}, styles = {};
+
+    // Stock now and open POs per item. Without stock now (no pool for the picked channels) or without the purchasing
+    // file, no need is worked out (n/a, never 0).
+    var stock = stockBySize(model, index, state, purchasing, { by: "item", filter: whole, channels: opts.channels });
+    var counted = stock.stockCounted, needOk = !!purchasing && counted;
+    var baseSold = 0, styles = {}, sizes = {};
+    function sizeRow(z) { return sizes[z.key] = sizes[z.key] || { key: z.key, label: z.label, share: 0, base: 0, stock: 0, open: 0, need: 0 }; }
+    function styleRow(st) { return styles[st.key] = styles[st.key] || { key: st.key, label: st.label, sold: 0, base: 0, items: 0, corrected: 0, need: needOk ? 0 : null }; }
     Object.keys(perItem).forEach(function (k) {
-      var e = perItem[k], g = attrGroup("size", e.code, e.a), st = groupOf("style", e.code, e.a);
-      baseSold += e.sold; baseTotal += e.base;
-      baseBySize[g.key] = (baseBySize[g.key] || 0) + e.base; sizeLabels[g.key] = g.label;
-      var S = styles[st.key] = styles[st.key] || { key: st.key, label: st.label, sold: 0, base: 0, items: 0, corrected: 0 };
+      var e = perItem[k], S;
+      if (!picked(e.a)) return;
+      baseSold += e.sold; sizeRow(orderSize(e.a)).base += e.base;
+      S = styleRow(groupOf("style", e.code, e.a));
       S.sold += e.sold; S.base += e.base; S.items++; if (e.corrected) S.corrected++;
     });
-    var demand = baseTotal * (1 + growth / 100);
 
-    // Size split: the weighted seasons, else the base season's own shares.
-    var split = sizeSplit(model, ac1, index, state, { by: "size", filter: opts.filter, channels: opts.channels, seasons: opts.seasons, weights: opts.weights });
-    var pct = {}, splitMethod = split.method, splitFrom = "seasons";
-    split.rows.forEach(function (r) { pct[r.key] = r.pct; sizeLabels[r.key] = sizeLabels[r.key] || r.label; });
-    if (!split.rows.length) {
-      var own = {};
-      Object.keys(baseBySize).forEach(function (k) { if (k !== BLANK && k !== NOT_IN_INDEX && baseBySize[k] > 0) own[k] = baseBySize[k]; });
-      var ownSum = Object.keys(own).reduce(function (n, k) { return n + own[k]; }, 0);
-      if (ownSum > 0) {
-        var tt = pctTenths(own, ownSum);
-        Object.keys(tt).forEach(function (k) { pct[k] = tt[k] / 10; });
-        splitFrom = "base";
-        splitMethod = "Suggestion. No complete season to weight, so the size split is the base season's own size shares (" + base.season + " " + base.source + "). Rounded to 0.1%.";
-      } else splitFrom = "none";
-    }
+    var items = {};
+    function item(k, code, a) { return items[k] = items[k] || { code: code, a: a, base: 0, stock: 0, open: 0 }; }
+    Object.keys(perItem).forEach(function (k) { item(k, perItem[k].code, perItem[k].a).base = perItem[k].base; });
+    stock.rows.forEach(function (r) { var x = item(r.key, r.label.item, attrsOf(index, r.key)); x.stock = r.stock || 0; x.open = r.open || 0; });
 
-    // Stock now and open POs by size; need per size. Without stock now (no pool for the picked channels)
-    // or without the purchasing file, no need is worked out (n/a, never 0).
-    var stock = stockBySize(model, index, state, purchasing, { by: "size", filter: opts.filter, channels: opts.channels });
-    var counted = stock.stockCounted, needOk = !!purchasing && counted;
-    var tot = { pct: 0, baseSold: baseSold, base: baseTotal, demand: 0, stock: counted ? 0 : null, open: purchasing ? 0 : null, need: needOk ? 0 : null };
-    var rows;
-    if (splitFrom === "none") {
-      // No size split (for example one-size items): the whole target demand is one row at 100%, against
-      // all their stock and open PO units.
-      var one = { key: NO_SIZE, label: { size: NO_SIZE }, pct: 100, base: baseTotal, demand: demand, stock: stock.totals.stock,
-        open: purchasing ? stock.totals.open : null, need: null };
-      if (needOk) one.need = Math.max(0, Math.round(demand - one.stock - one.open));
-      rows = [one];
-      tot.pct = 100; tot.demand = demand; tot.stock = one.stock; tot.open = one.open; tot.need = one.need;
-      splitMethod = "No size split: these items have no sales with a size in any season, so the whole target demand is one " + NO_SIZE + " row at 100%.";
-    } else {
-      var stockBy = {};
-      stock.rows.forEach(function (r) { stockBy[r.key] = r; sizeLabels[r.key] = sizeLabels[r.key] || r.label; });
-      var keys = {};
-      Object.keys(pct).concat(Object.keys(stockBy), Object.keys(baseBySize)).forEach(function (k) { keys[k] = 1; });
-      rows = Object.keys(keys).map(function (k) {
-        var p = pct[k] || 0, st = stockBy[k] || { stock: counted ? 0 : null, open: purchasing ? 0 : null };
-        var dem = demand * p / 100, row = { key: k, label: sizeLabels[k] || { size: k }, pct: p, base: baseBySize[k] || 0, demand: dem, stock: st.stock, open: purchasing ? st.open : null, need: null };
-        if (needOk) row.need = Math.max(0, Math.round(dem - st.stock - st.open));
-        tot.pct += p; tot.demand += dem;
-        if (counted) tot.stock += st.stock;
-        if (purchasing) tot.open += row.open;
-        if (needOk) tot.need += row.need;
-        return row;
+    // The past seasons of one style, all its colours together: its own rows only, put aside once for all styles.
+    var past = { ac1: {}, ac2: {} };
+    function byItem(into, rows) { rows.forEach(function (r) { var k = codeKey(r.item); (into[k] = into[k] || []).push(r); }); }
+    if (ac1) byItem(past.ac1, ac1.rows);
+    byItem(past.ac2, model.rows);
+    function rowsOf(from, codes) { return codes.reduce(function (l, c) { return from[c] ? l.concat(from[c]) : l; }, []); }
+    var units = orderUnits(index, Object.keys(items).map(function (k) { return items[k]; }), function (style, codes) {
+      var split = sizeSplit(Object.assign({}, model, { rows: rowsOf(past.ac2, codes) }), ac1 ? Object.assign({}, ac1, { rows: rowsOf(past.ac1, codes) }) : null, index, state,
+        { by: "size", channels: opts.channels, seasons: opts.seasons, weights: opts.weights }), out = {};
+      split.rows.forEach(function (r) { out[r.key] = r.pct; });
+      return out;
+    });
+    function order(g) {
+      return units.map(function (u) {
+        var all = unitNeed(u, 1 + g / 100), out = {};
+        Object.keys(all).filter(shown).forEach(function (z) { out[z] = all[z]; });
+        return out;
       });
-      rows.sort(bySizeThenKey);
-      tot.pct = Math.round(tot.pct * 10) / 10;
     }
+
+    // The rows: every unit added up by size. pct is the size's part of the target demand.
+    var needs = order(growth), from = { seasons: 0, base: 0, none: 0 }, spare = 0, noBrand = 0, labels = {};
+    Object.keys(items).forEach(function (k) { var z = orderSize(items[k].a); labels[z.key] = z.label; });
+    Object.keys(index ? index.byCode : {}).forEach(function (c) { var z = orderSize(index.byCode[c]); labels[z.key] = labels[z.key] || z.label; });
+    units.forEach(function (u, i) {
+      if (u.from) from[u.from]++;
+      [["share", u.share], ["stock", u.stock], ["open", u.open], ["need", needs[i]]].forEach(function (p) {
+        Object.keys(p[1]).filter(shown).forEach(function (z) {
+          sizeRow({ key: z, label: labels[z] || { size: z } })[p[0]] += p[0] === "share" ? u.base * p[1][z] : p[1][z];
+        });
+      });
+      Object.keys(needs[i]).forEach(function (z) {
+        if (!needOk || !needs[i][z]) return;
+        styleRow(groupOf("style", u.item.code, u.item.a)).need += needs[i][z];
+        if (!u.item.a || !u.item.a.brand) noBrand += needs[i][z];
+      });
+      Object.keys(u.stock).filter(shown).forEach(function (z) {
+        spare += Math.max(0, (u.stock[z] || 0) + (u.open[z] || 0) - u.base * (1 + growth / 100) * (u.share[z] || 0));
+      });
+    });
+    var rows = Object.keys(sizes).map(function (k) { return sizes[k]; }).sort(bySizeThenKey);
+    var baseTotal = rows.reduce(function (n, r) { return n + r.share; }, 0), demand = baseTotal * (1 + growth / 100), shares = {};
+    rows.forEach(function (r) { if (r.share > 0) shares[r.key] = r.share; });
+    var pct = baseTotal > 0 ? pctTenths(shares, baseTotal) : {};
+    var tot = { pct: baseTotal > 0 ? 100 : 0, baseSold: baseSold, base: baseTotal, demand: demand, stock: counted ? 0 : null, open: purchasing ? 0 : null, need: needOk ? 0 : null };
+    rows = rows.map(function (r) {
+      if (counted) tot.stock += r.stock;
+      if (purchasing) tot.open += r.open;
+      if (needOk) tot.need += r.need;
+      return { key: r.key, label: r.label, pct: (pct[r.key] || 0) / 10, base: r.base, demand: r.share * (1 + growth / 100),
+        stock: counted ? r.stock : null, open: purchasing ? r.open : null, need: needOk ? r.need : null };
+    });
     var why = [];
     if (!counted) why.push("Stock now is not counted: " + noPoolWords(sp));
     if (!purchasing) why.push("Open PO units are not available (no purchasing file)");
@@ -1060,21 +1142,20 @@
     result.base = { season: base.season, source: base.source, from: dayIso(base.from), to: dayIso(base.to), seasonDays: base.span, heldDays: base.held, running: !!base.running,
       partialMonths: base.partialMonths || [], soldUnits: baseSold, units: baseTotal, corrected: corrected, scaled: scaled };
     result.demand = demand;
-    result.split = { from: splitFrom, method: splitMethod, notes: split.notes, inputs: split.inputs };
+    result.split = { from: from, method: splitWords(from, base) };
+    result.spare = needOk ? Math.round(spare) : null;
     result.stockCounted = counted;
     result.needReason = needReason;
     result.rows = rows;
     result.totals = tot;
     // mix: only with an order worked out, over the items that sold in the base season, are in stock or are on order.
-    var mixed = needOk ? mixOf(Object.keys(perItem).map(function (k) { return perItem[k].a; }).concat(
-      Object.keys(state.byItem).filter(function (k) { return passes(opts.filter, attrsOf(index, k)) && rowsIn(state, k, sp.once.pools).some(function (r) { return r.qtyNow; }); }).map(function (k) { return attrsOf(index, k); }),
-      purchasing.lines.filter(function (l) { return l.open && passes(opts.filter, attrsOf(index, l.item)); }).map(function (l) { return attrsOf(index, l.item); }))) : null;
-    result.mix = mixed ? mixWords(mixed, tot.need) : null;
+    result.mix = needOk && severalBrands(Object.keys(items).filter(function (k) { return picked(items[k].a) && (perItem[k] || items[k].stock || items[k].open); })
+      .map(function (k) { return items[k].a; })) ? brandsLead(tot.need, noBrand) : null;
     result.ageMonths = ageMonths;
     result.leadMonths = leadMonths;
     result.styles = Object.keys(styles).map(function (k) {
       var S = styles[k];
-      return { key: S.key, label: S.label, sold: S.sold, base: S.base, items: S.items, corrected: S.corrected };
+      return { key: S.key, label: S.label, sold: S.sold, base: S.base, items: S.items, corrected: S.corrected, need: S.need };
     }).sort(function (a, b) { return b.base - a.base || (a.key < b.key ? -1 : 1); });
     var r1 = Math.round;
     result.inputs = [
@@ -1086,18 +1167,19 @@
       { name: "Base for a full season", value: r1(baseTotal) + " units: " + methodWords },
       { name: "Growth", value: (growth > 0 ? "+" : "") + growth + "% (typed on this page; there is no inputs sheet)" },
       { name: "Target demand", value: r1(demand) + " units = base x " + (1 + growth / 100).toFixed(2) },
-      { name: "Size split", value: splitMethod },
+      { name: "Size split", value: result.split.method },
       { name: "Stock now", value: counted
-        ? stock.totals.stock + " units at the close on " + dayIso(state.closeDay) + " (" + sp.once.places.join(", ") + ", each counted once)" + (sp.noPool.length ? "; " + noPoolWords(sp) : "")
+        ? tot.stock + " units at the close on " + dayIso(state.closeDay) + " (" + sp.once.places.join(", ") + ", each counted once)" + (sp.noPool.length ? "; " + noPoolWords(sp) : "")
         : "not counted (n/a): " + noPoolWords(sp) + ", so no need is worked out" },
-      { name: "Open PO units", value: purchasing ? stock.totals.open + " units (company-wide)" : "not available, so no need is worked out" },
-      { name: "Suggested order", value: needOk ? tot.need + " units = per size, target demand x split - stock now - open PO units, rounded, never below 0" : "not worked out: " + needReason },
+      { name: "Open PO units", value: purchasing ? tot.open + " units (company-wide)" : "not available, so no need is worked out" },
+      { name: "Suggested order", value: needOk ? tot.need + " units = for each colour of each style, size by size: target demand - stock now - open PO units, never below 0; then all added up" : "not worked out: " + needReason },
       { name: "Base data age", value: ageMonths + " months between the end of " + base.season + " and the start of " + target },
       { name: "Data as of", value: "sales to " + dayIso(model.dataTo) + "; stock close " + dayIso(state.closeDay) }
     ];
     result.assumptions = [
       "Demand is AC2 sales lines only (units net of returns, giveaways left out), or AC1 units before go-live; never stock movements.",
       "The target season sells like the base season, times the growth you type.",
+      "A colour that sold in the base season is counted as needed again, even if it is no longer made.",
       "Stock now and open PO units are all still on hand for the target season; nothing sells or arrives before it starts.",
       "Case packs and minimum order quantities are not in the data, so units are not rounded to packs.",
       "Orders go to suppliers about 18 months ahead; the target starts " + leadMonths + " month" + (leadMonths === 1 ? "" : "s") + " after the last sales day."
@@ -1112,43 +1194,43 @@
     }
     if (base.running) result.notes.push(base.season + " is still running: its days so far are scaled up to the whole season.");
     if (leadMonths < 18) result.notes.push("The target starts in " + leadMonths + " months, inside the usual 18-month order lead time: an in-season or late order.");
-    var noSize = (baseBySize[BLANK] || 0) + (baseBySize[NOT_IN_INDEX] || 0);
-    if (noSize > 0 && splitFrom !== "none") result.notes.push(Math.round(noSize) + " base units have no size (or are not in today's item list): they count in the target demand and are spread by the split.");
-    if (splitFrom === "none") result.notes.push("No size split could be worked out: no season has sales with a size for these items, so the suggestion is one " + NO_SIZE + " row for all of them.");
+    if (needOk && spare >= 0.5) result.notes.push(Math.round(spare).toLocaleString("en-SG") + " units in stock or on open POs are more than their own style, colour and size is expected to sell, so they are taken off nothing else.");
+    if (from.none) result.notes.push("Items that sold without a size are one " + NO_SIZE + " row: their whole target demand, less all their stock and open PO units.");
     if (!counted) result.notes.push("Stock now is not counted (n/a): " + noPoolWords(sp) + ", so the need is not worked out. Pick All channels to count every place.");
     if (!purchasing) result.notes.push("Open PO units are not available, so the need per size is not worked out.");
     if (purchasing && !sp.all) result.notes.push("Open PO units are company-wide (a PO has no channel), so with " + channels.join(", ") + " picked they may cover other channels too and the need may read low.");
-    if (counted && stock.totals.negative < 0) result.notes.push("Stock now includes negative balances (" + stock.totals.negative + " units): check stock before ordering.");
+    var negative = stock.rows.reduce(function (n, r) { return picked(attrsOf(index, r.key)) ? n + r.negative : n; }, 0);
+    if (counted && negative < 0) result.notes.push("Stock now includes negative balances (" + negative + " units). They never add to the order: check stock before ordering.");
     if (state.heavyRows) result.notes.push(adjustNote(state));
     if (baseTotal <= 0) result.notes.push("Nothing sold in the base season for these items, so the suggestion is 0.");
-    if (needOk && tot.need === 0 && demand > 0) result.notes.push(whyZeroNote(rows, baseTotal, stock.totals, demand, mixed));
+    if (needOk && tot.need === 0 && demand > 0) {
+      var left = units.reduce(function (n, u) { var l = unitLeft(u, 1 + growth / 100); return n + Object.keys(l).filter(shown).reduce(function (m, z) { return m + l[z]; }, 0); }, 0);
+      result.notes.push(whyZeroNote(order, tot, left));
+    }
     return result;
   }
 
-  // Owner UAT 11 Dec 2026: a 0 order says why (stock now and open POs cover every size) and, when the page's
-  // growth range can reach one, the smallest whole growth % at which a size orders. Each size orders once
-  // round(base x (1 + g/100) x split/100 - stock - open) >= 1; the estimate is checked with that same sum.
-  // Mixed brands or categories: the sum is 0, which does not say that each of them has enough.
-  function whyZeroNote(rows, baseTotal, totals, demand, mixed) {
-    function orders(g) {
-      var d = baseTotal * (1 + g / 100);
-      return rows.some(function (r) { return r.pct > 0 && Math.round(d * r.pct / 100 - r.stock - r.open) > 0; });
-    }
-    var est = null;
-    rows.forEach(function (r) {
-      if (r.pct <= 0) return;
-      var g = ((r.stock + r.open + 0.5) / (baseTotal * r.pct / 100) - 1) * 100;
-      if (est === null || g < est) est = g;
-    });
-    var first = null;
-    if (est !== null && est <= GROWTH_MAX) {
-      for (var g = Math.max(Math.floor(est) - 1, -100); g <= GROWTH_MAX; g++) if (orders(g)) { first = g; break; }
-    }
-    if (mixed) return "Stock now (" + totals.stock + " units) and open PO units (" + totals.open + "), all " + mixed + " added together, leave nothing to order against the target demand (" + Math.round(demand) +
-      " units), so the suggestion is 0. One " + (mixed === "brands" ? "brand" : "category") + " by itself can still need an order." +
-      (first === null ? "" : " Growth raises the target demand; for all " + mixed + " together an order first appears at a growth of " + first + "% or more.");
-    return "Stock now (" + totals.stock + " units) and open PO units (" + totals.open + ") already cover the target demand (" + Math.round(demand) + " units) in every size, so the suggestion is 0." +
-      (first === null ? "" : " Growth raises the target demand; an order first appears at a growth of " + first + "% or more.");
+  // How the demand of each style was shared over its sizes, in words. from: how many colours of a style by each way.
+  function splitWords(from, base) {
+    var season = base.season + " " + base.source;
+    return "Suggestion. Each style is shared over its sizes as it sold in its own last complete seasons (the newest counts most: see Suggested size split), " +
+      "over the sizes the colour is made in. " + from.seasons + " colour" + (from.seasons === 1 ? "" : "s") + " of a style that way; " + from.base + " by the sizes sold in " + season + "; " + from.none + " with items that have no size.";
+  }
+
+  // Owner UAT 11 Dec 2026: a 0 order says why and, when the page's growth range can reach one, the smallest whole growth %
+  // at which anything is ordered. order(growth) is the sum of the page itself. left: the part units still needed after
+  // stock and open POs. With none left they cover everything; else what is left rounds to 0, and that is the reason.
+  function whyZeroNote(order, tot, left) {
+    function orders(g) { return order(g).some(function (need) { return sumOf(need) > 0; }); }
+    var lo = -100, hi = GROWTH_MAX;
+    if (orders(hi)) while (hi - lo > 1) { var mid = Math.floor((lo + hi) / 2); if (orders(mid)) hi = mid; else lo = mid; }
+    else hi = null;
+    var held = "Stock now (" + tot.stock + " units) and open PO units (" + tot.open + ")", demand = "the target demand (" + Math.round(tot.demand) + " units)";
+    var part = "only part of a unit in each style and colour, which rounds to 0, so the suggestion is 0.";
+    var why = left < 1e-6 ? held + " already cover " + demand + " in every size of every style and colour, so the suggestion is 0."
+      : tot.demand - left < 1e-6 ? "The target demand is " + part : held + " cover part of " + demand + ". The rest is " + part;
+    return why +
+      (hi === null ? "" : " Growth raises the target demand; an order first appears at a growth of " + hi + "% or more.");
   }
 
   // Plain-text order draft from an orderSuggestion result (the page's "Copy as order draft").
