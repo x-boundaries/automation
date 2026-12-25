@@ -329,12 +329,13 @@ class FinishedDays(unittest.TestCase):
 
 
 class TheWeeklyFileIsLate(unittest.TestCase):
-    """#520 row 158: Home names an old weekly file with the nightly ones. It is read on Mondays, so eight days is late."""
+    """#520 row 158: Home names an old weekly file with the nightly ones. It is read on Mondays.
+    Row 170: late from the ninth day after that, the same day as the daily health check (more than eight whole days)."""
 
-    def test_home_calls_it_late_after_eight_days(self):
+    def test_home_calls_it_late_from_the_day_the_health_check_does(self):
         fx = Files()
         at = lambda day: {"fn": "late", "month": "2026-10", "now": day + "+08:00"}  # noqa: E731
-        monday, tuesday, late = fx.get(at("2026-11-16T09:00:00"), at("2026-11-17T00:00:00"), at("2026-11-17T00:01:00"))
+        monday, tuesday, late = fx.get(at("2026-11-16T09:00:00"), at("2026-11-17T23:59:00"), at("2026-11-18T00:01:00"))
         self.assertEqual((monday["level"], tuesday["level"], late["level"]), ("ok", "ok", "warn"))
         self.assertEqual((late["title"], late["detail"]), ("1 data file is older than its schedule", "SiteGiant's weekly figures (read on 9 Nov 2026)"))
 
