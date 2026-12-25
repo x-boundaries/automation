@@ -3,7 +3,12 @@
 The lines are the wording today's callers build, with made-up ids, bills and dates. tests/test_xb_email_render.py runs
 each one through the senders' committed nodes and checks the finished email.
 """
+import re
 
+
+def joined(html):
+    """The html without those spans, so a sentence with a date in it can be looked up as one string."""
+    return re.sub(r'<span style="(?:white-space:nowrap|overflow-wrap:anywhere;word-break:break-word)">(.*?)</span>', r"\1", html)
 
 def ops(system, severity, key, short, lines):
     return {"fn": "ops", "request": {"system": system, "severity": severity, "key": key, "short": short,

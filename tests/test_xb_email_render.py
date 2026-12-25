@@ -28,7 +28,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tests"))
 
-from email_alert_samples import SAMPLES  # noqa: E402
+from email_alert_samples import SAMPLES, joined  # noqa: E402
 import test_ap_approval_page as chrome  # noqa: E402
 import test_xb_email_subjects as senders  # noqa: E402
 
@@ -200,6 +200,16 @@ def parse(html):
     return page
 
 
+# The two fixed spans the renderer itself puts around a figure or a long word.
+KEEP_SPANS = [("span", (("style", "white-space:nowrap"),)),
+              ("span", (("style", "overflow-wrap:anywhere;word-break:break-word"),))]
+
+
+def layout(page):
+    """The start tags of a page without the spans around figures and long words: those follow the text."""
+    return [tag for tag in page.tags if tag not in KEEP_SPANS]
+
+
 def decode_raw(raw):
     return email.message_from_bytes(base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)), policy=email.policy.default)
 
@@ -234,7 +244,7 @@ class EmailRenderTests(unittest.TestCase):
         for r, out in zip(hostile, outs):
             page = parse(out["html"])
             # The same elements and attributes as the benign report, in the same order: nothing came from input.
-            self.assertEqual(page.tags, base_page.tags)
+            self.assertEqual(layout(page), layout(base_page))
             self.assertEqual({tag for tag, _ in page.tags} - allowed_tags, set())
             self.assertEqual(page.comments, [])
             # Every hostile string reads back as plain text (KPI labels are shown in capitals).
@@ -273,7 +283,7 @@ class EmailRenderTests(unittest.TestCase):
 
     def test_an_alert_shows_the_navy_band_badge_table_next_box_and_small_print(self):
         (out,) = self.call(self.alert(SAMPLES["simba_review"]["request"]["lines"], next="Forward this email to Claude."))
-        html = out["html"]
+        html = joined(out["html"])
         colour = self.tokens()["colour"]
         order = [html.index("background:" + colour["navy"] + ";padding:"), html.index(">X-BOUNDARIES - OPS ALERT</div>"),
                  html.index(">SIMBA Bills: A Bill Needs a Check</div>"), html.index(">WARN</span>"),
@@ -394,7 +404,7 @@ class EmailRenderTests(unittest.TestCase):
                      "- These figures are not yet checked against the AutoCount aging menus."):
             self.assertIn(line, text)
         self.assertEqual(text[-3:], ["--"] + CTX["footer"])
-        html = out["html"]
+        html = joined(out["html"])
         for fragment in ("Weekly AR/AP summary</div>", ">1. Customers overdue SGD 2,000 or more</div>",
                          "width:31%", ">CUSTOMERS OVERDUE</div>", "-3,120 vs last week</span>", "&bull; These figures"):
             self.assertIn(fragment, html)
@@ -580,7 +590,7 @@ class EmailRenderTests(unittest.TestCase):
         outs = self.call(*[("xbRenderReport", r, ctx) for r in reports])
         for r, out in zip(reports, outs):
             page = parse(out["html"])
-            self.assertEqual(page.tags, parse(with_heading["html"]).tags)
+            self.assertEqual(layout(page), layout(parse(with_heading["html"])))
             self.assertEqual(page.comments, [])
             seen = "".join(page.text)
             for text in {s for s in _strings(r) if s in {h[:60] for h in HOSTILE}} | {HOSTILE[1], HOSTILE[2]}:
@@ -590,11 +600,11 @@ class EmailRenderTests(unittest.TestCase):
             # The text part carries the same strings as plain text.
             for text in (r["title"].upper(), r["headline"], r["next"], r["notes"][0]):
                 self.assertIn(text, out["text"])
-        self.assertEqual(len(parse(with_heading["html"]).tags) - len(base_page.tags), 1, "a blank heading adds nothing")
+        self.assertEqual(len(layout(parse(with_heading["html"]))) - len(layout(base_page)), 1, "a blank heading adds nothing")
 
     def test_table_first_html_layout(self):
         (out,) = self.call(("xbRenderReport", brief_report(), BRIEF_CTX))
-        html = out["html"]
+        html = joined(out["html"])
         tokens = self.tokens()
         colour = tokens["colour"]
         # Navy band: wordmark line, title, a square status badge and the period.
@@ -691,7 +701,7 @@ class EmailRenderTests(unittest.TestCase):
         # and their text part; `next` alone adds the Next box and line.
         plain, with_next = self.call(("xbRenderReport", report(), CTX),
                                      ("xbRenderReport", report(next="Chase the two oldest customers."), CTX))
-        self.assertIn(">1. Customers overdue SGD 2,000 or more</div>", plain["html"])
+        self.assertIn(">1. Customers overdue SGD 2,000 or more</div>", joined(plain["html"]))
         self.assertIn(">Notes</strong>", plain["html"])
         self.assertNotIn("<strong>Next:</strong>", plain["html"])
         self.assertNotIn("Next:", plain["text"])

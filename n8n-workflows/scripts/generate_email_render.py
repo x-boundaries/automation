@@ -1,14 +1,14 @@
-"""Copy the shared email renderer into the n8n Code nodes that use it.
+"""Copy the shared email renderer into the n8n Code nodes and the script that use it.
 
 Source of truth: n8n-workflows/shared/xb_email_render.js. It holds named blocks between
 `// ==== BEGIN xb_email_render.js block "<name>" ...` and `// ==== END xb_email_render.js block "<name>" ====`
 lines. Each target Code node below carries the same marker lines; this script replaces what sits between
 them with the source block, so every sender runs exactly the reviewed code. The "brief" block (xbBrief, the
 caller helper for a table-first alert) goes into each caller Code node that builds its report with it: add
-the caller's node here when it adopts it.
+the caller's node here when it adopts it. SCRIPT_TARGETS lists the files outside n8n that hold a block the same way.
 
 Usage (from the repository root):
-    python n8n-workflows/scripts/generate_email_render.py           rewrite the workflow files
+    python n8n-workflows/scripts/generate_email_render.py           rewrite the copies
     python n8n-workflows/scripts/generate_email_render.py --check   exit 1 if any copy differs (CI drift check)
 
 Offline only: it reads and writes files in this repository and nothing else.
@@ -25,12 +25,12 @@ SOURCE = ROOT / "n8n-workflows" / "shared" / "xb_email_render.js"
 TARGETS = {
     "accounts_notice_email.workflow.json": {
         "Validate Notice Request": ["report-check", "subject"],
-        "Render Email": ["render"],
+        "Render Email": ["design", "render"],
     },
     "ops_alert_email.workflow.json": {
         "Validate Alert Request": ["report-check"],
         "Decide Fold Or Send": ["subject"],
-        "Render Email": ["render"],
+        "Render Email": ["design", "render"],
     },
     "ac2_arap_weekly_summary.workflow.json": {
         "Validate Summary Event": ["report-check"],
@@ -70,6 +70,10 @@ TARGETS = {
     "xt_trip_discount_codes.workflow.json": {
         "Build Error Alert": ["brief"],
     },
+}
+# script outside n8n -> [block names]: the off-PC heartbeat check sends its own two emails in the same design.
+SCRIPT_TARGETS = {
+    "apps-script/xb_heartbeat_watch/Code.js": ["design"],
 }
 BLOCK_RE = re.compile(
     r'^// ==== BEGIN xb_email_render\.js block "(?P<name>[a-z-]+)".*?^// ==== END xb_email_render\.js block "(?P=name)" ====$',
@@ -117,9 +121,14 @@ def main(argv):
         return 2
     blocks = source_blocks()
     drifted = []
-    for file_name, nodes in TARGETS.items():
-        path = ROOT / "n8n-workflows" / file_name
-        current, generated = render_workflow(path, nodes, blocks)
+    copies = [(name, ROOT / "n8n-workflows" / name, nodes) for name, nodes in TARGETS.items()]
+    copies += [(name, ROOT / name, names) for name, names in SCRIPT_TARGETS.items()]
+    for file_name, path, blocks_of in copies:
+        if file_name in TARGETS:
+            current, generated = render_workflow(path, blocks_of, blocks)
+        else:
+            current = path.read_text(encoding="utf-8")
+            generated = apply_blocks(current, blocks_of, blocks)
         if current != generated:
             drifted.append(file_name)
             if not check:
@@ -127,7 +136,7 @@ def main(argv):
     if check and drifted:
         print("Out of date (run python n8n-workflows/scripts/generate_email_render.py): " + ", ".join(drifted))
         return 1
-    print(("Up to date: " if check else "Written: ") + ", ".join(drifted or list(TARGETS)))
+    print(("Up to date: " if check else "Written: ") + ", ".join(drifted or [name for name, _, _ in copies]))
     return 0
 
 

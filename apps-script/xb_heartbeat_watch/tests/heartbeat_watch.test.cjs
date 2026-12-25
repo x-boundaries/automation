@@ -251,7 +251,7 @@ test('both emails keep their plain text word for word and get the shared design 
   const pages = [[missing.sent[0], 'XB Heartbeat Watch: No Heartbeat from the Server PC', 'FAIL', 'Forward this email to Claude.'],
     [setup.sent[0], 'XB Heartbeat Watch: Not Set Up: Heartbeat Sender Missing', 'WARN', 'In the Apps Script project']];
   for (const [mail, title, status, next] of pages) {
-    const html = mail.options.htmlBody;
+    const html = mail.options.htmlBody.replace(/<span style="white-space:nowrap">(.*?)<\/span>/g, '$1');
     for (const part of ['max-width:960px', 'background:#0f1e3d', '>' + title + '</div>', '>' + status + '</span>',
       'Mon 21 Dec 2026, 09:05 SGT', '<strong>Next:</strong> ' + next, 'HEARTBEAT_SENDER', foot[2] + '</div>']) {
       assert.ok(html.includes(part), part);

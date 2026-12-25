@@ -32,6 +32,7 @@ import xb_member_sync_alert as alert  # noqa: E402
 
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+from tests.email_alert_samples import joined  # noqa: E402
 from tests.email_subjects import alert_subject  # noqa: E402
 
 WORKFLOW = ROOT / "n8n-workflows" / "member_sync_error_alert.workflow.json"
@@ -99,7 +100,7 @@ def event(*codes, **details):
 def mail_parts(raw):
     """(html, text) of the base64url MIME message the sender's Render Email node builds."""
     message = email.message_from_bytes(base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)), policy=email.policy.default)
-    return message.get_body(("html",)).get_content(), message.get_body(("plain",)).get_content()
+    return joined(message.get_body(("html",)).get_content()), message.get_body(("plain",)).get_content()
 
 
 def nodes_of(workflow):

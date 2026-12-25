@@ -12,12 +12,17 @@ import json
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tests"))
+
+from email_alert_samples import joined  # noqa: E402
+
 WORKFLOW = ROOT / "n8n-workflows" / "accounts_notice_email.workflow.json"
 README = ROOT / "n8n-workflows" / "README.md"
 ROOT_README = ROOT / "README.md"
@@ -248,7 +253,7 @@ def decode_raw(raw):
 
 
 def text_of(part):
-    return part.get_content().replace("\r\n", "\n")
+    return joined(part.get_content().replace("\r\n", "\n"))
 
 
 DAY = 24 * 60

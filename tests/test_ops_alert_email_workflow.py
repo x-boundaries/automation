@@ -13,12 +13,17 @@ import json
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tests"))
+
+from email_alert_samples import joined  # noqa: E402
+
 WORKFLOW = ROOT / "n8n-workflows" / "ops_alert_email.workflow.json"
 CALLER = ROOT / "n8n-workflows" / "ac2_stock_alert.workflow.json"
 README = ROOT / "n8n-workflows" / "README.md"
@@ -282,7 +287,7 @@ class OpsAlertEmailShapeTests(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("generate_email_render", GENERATOR)
         generator = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(generator)
-        self.assertEqual(generator.TARGETS["ops_alert_email.workflow.json"], {VALIDATE: ["report-check"], "Decide Fold Or Send": ["subject"], RENDER: ["render"]})
+        self.assertEqual(generator.TARGETS["ops_alert_email.workflow.json"], {VALIDATE: ["report-check"], "Decide Fold Or Send": ["subject"], RENDER: ["design", "render"]})
 
     def test_render_failed_reaches_the_log_row_and_never_the_answer(self):
         code = self.nodes["Log Email Sent"]["parameters"]["columns"]["value"]["code"]
@@ -1060,7 +1065,7 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
         text, html = message.iter_parts()
         self.assertEqual((text.get_content_type(), text.get_content_charset()), ("text/plain", "utf-8"))
         self.assertEqual((html.get_content_type(), html.get_content_charset()), ("text/html", "utf-8"))
-        return message, text.get_payload(decode=True).decode("utf-8"), html.get_payload(decode=True).decode("utf-8")
+        return message, text.get_payload(decode=True).decode("utf-8"), joined(html.get_payload(decode=True).decode("utf-8"))
 
     def test_every_email_keeps_its_text_exactly_and_gains_an_html_part(self):
         fixtures = self.fixtures()
@@ -1395,7 +1400,7 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
                          "<strong>Next:</strong> Forward this email to Claude.</div>", ">Forward to Claude</td>",
                          ">AC2-STOCK | ERROR | run_failed:ledger_mismatch | " + FOLD_RULE + "</div>"):
             self.assertIn(fragment, html)
-        self.assertNotIn(NEXT_BOX, html, "the lines email's box is not added to a report")
+        self.assertEqual(html.count(NEXT_BOX), 1, "one Next box")
         # The caller's own period and Next are kept; an INFO report gets no Next; WARN gets the fixed one.
         own = self.render(self.decide([], validated(report=brief(period="Hour 14:00", next="Call the shop."))))
         _, own_text, own_html = self.parts(own)
