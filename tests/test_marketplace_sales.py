@@ -5,6 +5,7 @@ exports, and every test runs the real command over them unless it says otherwise
 """
 
 import contextlib
+import copy
 import csv
 import io
 import json
@@ -2071,6 +2072,52 @@ class KeptShareTest(ConfirmedCase):
         self.february("february", "january")
         self.assertIn("CHECK: 2 Shopee orders of 2026-11 are still open, but this run does not read that month. A new run cannot settle them yet\n"
                       f"         2 orders wait for: {ClosedReturnTest.CLOSED}\n", self.stdout)
+
+    def status_is_now(self, status):
+        next(r for r in self.returns if r["COID"] == self.ORDER)["Return Order Status"] = status
+
+    def test_a_new_run_is_asked_for_when_the_list_no_longer_calls_the_return_closed(self):
+        """The new run settles it: the return was accepted after all, refused, or is not on the list any more (#520 row 87)."""
+        def gone():
+            self.returns = [r for r in self.returns if r["COID"] != self.ORDER]
+        for name, change, net in (("accepted", lambda: self.status_is_now("ACCEPTED"), "0.00"),
+                                  ("refused", lambda: self.status_is_now("CANCELLED"), "100.00"), ("gone", gone, "100.00")):
+            with self.subTest(name):
+                self.setUp()
+                self.closed(self.ORDER)
+                self.run_sales("january")
+                november = copy.deepcopy(self.payments)
+                change()
+                self.february("february", "january")
+                self.assertIn("CHECK: 1 Shopee order of 2026-11 is still open, but this run does not read that month. Run 2026-11 again\n", self.stdout)
+                self.assertNotIn("cannot settle", self.stdout)
+                self.payments = november
+                self.export_number += 1
+                self.run_sales("november", previous="february", month="2026-11", fill=False)
+                self.assertEqual((self.result(self.ORDER)[1], self.mark()), (net, ("Confirmed", "")))
+
+    def test_a_new_run_is_asked_for_when_the_order_has_a_new_return_beside_the_closed_one(self):
+        """The first return is still closed, and the new one can change the order (#520 row 87)."""
+        for status in ("ACCEPTED", "PROCESSING"):
+            with self.subTest(status):
+                self.setUp()
+                self.closed(self.ORDER)
+                self.run_sales("january")
+                self.came_back(self.ORDER, "SKU-A", status=status, number="R2", day="2027-02-10")
+                self.february("february", "january")
+                self.assertIn("1 Shopee order of 2026-11 is still open, but this run does not read that month. Run 2026-11 again\n", self.stdout)
+                self.assertNotIn("cannot settle", self.stdout)
+
+    def test_a_return_that_the_month_already_had_is_not_a_new_one(self):
+        """One of two units came back before the month was last read. Only the closed return is left."""
+        self.shopee_sold(self.ORDER, 21800, items=[("SKU-A", 2, 21800)])
+        self.came_back(self.ORDER, "SKU-A", status="CLOSED")
+        self.came_back(self.ORDER, "SKU-A", number="R2")["Total Refund Amount"] = "SGD 109.00"
+        self.run_sales("january", more=CoinsCase.coins(self, f"{self.ORDER},0"))
+        self.assertEqual(self.mark(), ("Provisional", ClosedReturnTest.CLOSED))
+        self.february("february", "january")
+        self.assertIn("A new run cannot settle it yet\n", self.stdout)
+        self.assertNotIn("Run 2026-11 again", self.stdout)
 
     def test_a_new_run_is_asked_for_when_it_can_settle_one_of_the_orders_or_a_part_of_it(self):
         """Another order that waits, and a closed return whose order waits for something else too."""

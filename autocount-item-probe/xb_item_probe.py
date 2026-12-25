@@ -206,8 +206,8 @@ def _flag(value: Any) -> str:
 
 
 def _key(value: Any) -> str:
-    """A code as AutoCount's database compares it: capitals make no difference."""
-    return _flag(value).casefold()
+    """A code as AutoCount's database compares it: capitals and a blank at the end make no difference."""
+    return str(value if value is not None else "").rstrip(" ").casefold()
 
 
 # --------------------------------------------------------------------------
@@ -257,7 +257,8 @@ def _matches(name: str, found: Any, wanted: str) -> bool:
             return Decimal(str(found)) == Decimal(wanted)
         except InvalidOperation:
             return False
-    return str(found).strip() == wanted.strip()  # a code of the book can start or end with a blank
+    # As AutoCount's database compares: a blank at the end makes no difference, one at the start is another code.
+    return str(found).rstrip(" ") == wanted.rstrip(" ")
 
 
 def _cell(name: str, item: Mapping[str, Any], unit: Mapping[str, Any]) -> Any:

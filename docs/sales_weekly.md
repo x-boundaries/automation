@@ -14,6 +14,7 @@ Four more weekly emails, **Shopify**, **MG POS**, **JBM POS** and **Marketplace*
 - **What runs:** the task `\XB\XB-SalesWeekly` (since 7 Dec 2026), the n8n workflow **Sales Reports - Send** (still called `Sales Weekly - Send Report` in n8n until its next update) and the shared accounts notice sender.
 - **Real emails:** since 19 Dec 2026 all five weekly kinds are in the sender's `live_kinds`; the owner's mailbox stands in for every recipient until the owner names them.
 - **Still five emails a week:** the task runs from a clone made before the single All channels email. That email, the monthly email and the renamed workflow are **built, not live yet**: they start when the task moves to a newer clone and the n8n workflows are updated ([install steps](#install-each-step-needs-its-own-owner-ok), [monthly email steps](#monthly-email-live-steps)).
+- **When it did not run:** from step HJ1 of the [daily health check](daily_health_check.md#report-jobs-that-did-not-run) on (built, not live yet), the next 07:30 health email says so.
 
 ## What it does
 
@@ -244,6 +245,7 @@ Rollback: disable the task (`Disable-ScheduledTask -TaskPath '\XB\' -TaskName 'X
 | An `[XB alert] AC2-SALES` email with key `sales_weekly_held:<code>` | No weekly email went out: see [A held week](#a-held-week) | Fix the cause, then run the task by hand once |
 | An `[XB alert] AC2-SALES` email with key `sales_monthly_held:<code>` | No monthly email went out: see [A held month](#a-held-month) | Fix the cause, then run that month by hand once |
 | Some emails arrived, others not (only with `channel_emails` on) | A POST failed for those kinds | The next hourly run retries them; or run by hand |
+| The daily health email says that "Weekly sales report" did not run, is disabled or ended with an error | The PC or the task was off on Monday, or a run crashed or could not send | See why, then start the late run through the task: `Start-ScheduledTask -TaskPath '\XB\' -TaskName 'XB-SalesWeekly'`. Not from a console: the task would not count that run, and the row would stay |
 | `held` `unreadable` / `state` | The state file is damaged | Look at `sales_weekly_state.json` in the record folder; fix or move it aside (the sender's duplicate rule still stops a resend) |
 | `tie_out` with a channel | The CSV and the feed disagree for that channel | Usually a Drive sync caught mid-way: wait for the next S2 run; if it repeats, check the S2 run status |
 | The daily health email counts a failed alert email and the log has a `SALES-WEEKLY` row | n8n could not hand a report to a sender (code `call_failed`: a sender unpublished; `rejected`: a contract bug) | Publish the sender again, or report the code to the automation programme; the task retries hourly until 12:00, then run it by hand |

@@ -90,9 +90,12 @@
       "Stock now": "Units on hand at last night's close.", "Of which negative": "Units AutoCount shows below zero. Usually a sale booked before the goods.",
       "PO ordered": "Units on all purchase orders for the size.", "PO received": "Units of those orders that have arrived.", "PO open": "Units still to arrive.", "Items": "How many item codes are in the row." } },
     bForecast: { say: "The suggested order, size by size. The buyer decides.", cols: {
-      "Suggestion: split": "Each size's part of past sales.", "Base season, full": "Units of the season the suggestion starts from, made up for days without stock where that is known.",
-      "Suggestion: target demand": "Units we expect to sell in the new season.", "Stock now": "Units on hand, taken off the order.", "Open PO": "Units already ordered, taken off the order.", "Suggestion: order": "Target demand less stock and open orders. Never below 0." } },
-    bStyles: { say: "The styles behind the suggestion.", cols: { "Sold in base (actual)": "Units really sold in the season it starts from.", "Base, full season": "The same, made up for days without stock.", "Items": "How many item codes are in the style.", "Stock-out corrected": "How many of those items were made up for days without stock." } },
+      "Suggestion: split": "Each size's part of the target demand. Every style is shared over its sizes by its own past sales.", "Base season, full": "Units of the season the suggestion starts from, made up for days without stock where that is known.",
+      "Suggestion: target demand": "Units we expect to sell in the new season.", "Stock now": "Units on hand. Each is taken off the order of its own style, colour and size only.",
+      "Open PO": "Units already ordered. Each is taken off the order of its own style, colour and size only.",
+      "Suggestion: order": "What each colour of each style still needs after its own stock and open orders, added up. It can be more than target demand less stock, because extra stock of one never covers another." } },
+    bStyles: { say: "The styles behind the suggestion.", cols: { "Sold in base (actual)": "Units really sold in the season it starts from.", "Base, full season": "The same, made up for days without stock.", "Items": "How many item codes are in the style.", "Stock-out corrected": "How many of those items were made up for days without stock.",
+      "Suggestion: order": "What the colours of this style still need after their own stock and open orders, added up." } },
     consVendors: CONS, consItemTable: { say: "This vendor's items.", cols: CONS.cols },
     top: { say: "What sold best, and whether there is stock left. Open a row to see its products.", cols: { "Stock now": "Units on hand at the last hourly count. Goods in transit and defective goods are left out.",
       "Margin %": "Sales less cost, as a % of sales, before platform fees. n/a when sales are 0 or less. Consignment items may use another cost." } }
