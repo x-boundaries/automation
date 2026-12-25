@@ -79,10 +79,19 @@ class ReadTheNightlyFile(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        from test_sales_margin_build import BuildRun
+        import csv
+        from test_sales_margin_build import LINES, BuildRun
+        from test_sales_margin_item_days import OrderLinesTest as Builder
         tmp = tempfile.mkdtemp(prefix="hub_orders_")
         cls.addClassCleanup(shutil.rmtree, tmp, ignore_errors=True)
-        b = BuildRun(tmp)
+        with open(LINES, newline="", encoding="utf-8") as fh:
+            reader = csv.DictReader(fh)
+            header, rows = reader.fieldnames, list(reader)
+        with open(Path(tmp) / "lines.csv", "w", newline="", encoding="utf-8") as fh:
+            out = csv.DictWriter(fh, fieldnames=header)
+            out.writeheader()
+            out.writerows(Builder.extended(rows))
+        b = BuildRun(tmp, lines=(Path(tmp) / "lines.csv",))
         if b.proc.returncode:
             raise AssertionError(b.proc.stdout + b.proc.stderr)
         cls.days, cls.file = (json.loads(gzip.decompress((b.out / "finance" / n).read_bytes())) for n in ("sales_item_days.json.gz", "sales_order_lines.json.gz"))

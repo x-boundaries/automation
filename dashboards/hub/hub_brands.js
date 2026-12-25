@@ -11,6 +11,9 @@
  * Shopee and Lazada come from the margin feed, every other channel from the per-item sales file. HM.reconcile has
  * already proved that the marketplace is the same in both. This way can go once every file has the key.
  *
+ * The orders of the other channels come from a file of their own (XBHubOrders.read), which join() puts behind the rows once it
+ * is in. It adds up to those rows to the cent, so no total waits for it or changes with it; without it only those orders are missing.
+ *
  * A running month is compared with the same days of the month before (HM.comparePeriod, the rule of the Home tiles).
  * The feed has no day in its brand list, so Shopee and Lazada take those days from its dated orders.
  *
@@ -96,7 +99,7 @@
     days.row_fields.forEach(function (f, i) { F[f] = i; });
     days.unallocated_fields.forEach(function (f, i) { U[f] = i; });
     var NAME = days.item_fields.indexOf("description"), one = F.platform !== undefined;
-    return { shared: one, list: model.rows.map(function (m, i) {
+    return { shared: one, docs: { on: false, why: "loading" }, list: model.rows.map(function (m, i) {
       var r = days.rows[i], of = function (k) { return F[k] === undefined || r[F[k]] === null || r[F[k]] === undefined ? null : r[F[k]]; }, market = m.group === ESALES;
       var t = rec({ day: m.day, channel: m.channel, part: market ? of("platform") || BOTH : m.group, key: keyOf(m.item), code: m.item, name: days.items[r[F.item]][NAME] || "", order: of("order"), units: m.units, net: m.sales, cost: m.cost, fees: market ? m.fees : null });
       if (market && one) {
@@ -111,6 +114,37 @@
       }
       return t;
     }), off: model.unallocated.map(function (u, i) { return { month: u.month, part: u.group === ESALES ? (one && days.unallocated[i][U.platform]) || BOTH : u.group, cents: u.discounts, fees: u.fees }; }) };
+  }
+  /* join(rows, docs): puts the orders of the other channels behind their rows. docs = XBHubOrders.read(), or { on: false, why: "loading",
+   * "missing" or "failed", ref }. An order of theirs is known by "d" and its place in docs.orders, one of Shopee or Lazada by its
+   * place in shared.orders. The item file has one discount for a day's sales and returns together; the documents tell them
+   * apart, so the rows take price, discount and returns from there. Nothing else in the rows changes. */
+  function join(r, docs) {
+    r.docs = docs; r.byOrder = null;
+    if (!docs.on) return r;
+    var cells = {}, at = function (x) { return x.day + "|" + x.part + "|" + x.code; };
+    docs.list = docs.lines.map(function (l) {
+      var gone = l.units < 0, off = gone ? 0 : l.discount;
+      var t = rec({ day: l.day, channel: l.channel, part: l.part, key: keyOf(l.code), code: l.code, name: l.name, order: "d" + l.order, units: l.units, back: gone ? -l.units : 0, net: l.net, cost: l.cost,
+        price: gone ? 0 : l.gross, returns: gone ? l.net : 0, discounts: TILLS[l.channel] && !off ? null : off, doc: l.doc });
+      add(cells[at(t)] = cells[at(t)] || rec(), t);
+      return t;
+    });
+    r.list.forEach(function (x) { var c = x.channel === BOTH ? null : cells[at(x)]; if (c) { x.price = c.price; x.returns = c.returns; x.discounts = c.discounts; } });
+    return r;
+  }
+  // Every row that has its order, of all channels.
+  function behind(r) { return r.list.filter(function (x) { return x.order !== null; }).concat(r.docs.on ? r.docs.list : []); }
+  function other(r, id) { return typeof id === "string" && id.charAt(0) === "d" ? r.docs.orders[+id.slice(1)] : null; }
+  // Why orders of the other channels are not here: one short line.
+  function noDocs(docs) {
+    return "Shopify, store and wholesale orders " + (docs.why === "loading" ? "are still loading." : docs.why === "missing" ? "are not here yet: their nightly file is not in the folder."
+      : "could not be read. No sales figure is affected. Press Reload; if this stays, tell the owner" + (docs.ref ? ": " + docs.ref : "") + ".");
+  }
+  // Which orders of these rows are not in the list, a short line each. o = the days and channels as ordersOf() takes them, wanted(row) = one of the items.
+  function gaps(r, o, wanted) {
+    var bare = r.list.filter(function (x) { return x.order === null && x.day >= o.from && x.day <= o.to && wanted(x) && (o.keep(x) || (o.market && x.channel === BOTH)); });
+    return (!r.docs.on && bare.some(function (x) { return x.channel !== BOTH; }) ? [noDocs(r.docs)] : []).concat(bare.some(function (x) { return x.channel === BOTH; }) ? ["Shopee and Lazada orders are in Order lookup only."] : []);
   }
   /* catalogue(items, index): the per-item file's items and, first, the stock item list (either as Top sellers reads it)
    * -> { CODE: { description, brand } }, so an item has one brand in both views. */
@@ -439,21 +473,22 @@
     return cols.length > 1 ? cols.concat([{ label: "Total", sum: sum }]) : cols;
   }
   function dayText(iso) { return +iso.slice(8) + " " + HM.monthLabel(iso.slice(0, 7)); }
-  /* ordersOf(rows, shared, { codes, from, to, keep, id, order }, ui): the Shopee and Lazada orders of these items, the latest
-   * first, each opening its card. The other channels have no orders on the page yet. */
+  /* ordersOf(rows, shared, { codes, from, to, keep, id, order }, ui): the orders of these items on every channel, the latest
+   * first, each opening its card, and a line on orders that are not here. A row and its card hold what these days have of the order. */
   function ordersOf(r, sh, o, ui) {
-    if (!sh.on) return "";
-    var want = {}, id = "ord|" + o.id, all = ui.isAll(id);
+    var want = {}, id = "ord|" + o.id, all = ui.isAll(id), wanted = function (x) { return want[x.key] === 1; };
     o.codes.forEach(function (c) { want[keyOf(c)] = 1; });
-    var list = sumBy(r.list.filter(function (x) { return x.order !== null && want[x.key] && x.day >= o.from && x.day <= o.to && o.keep(x); }), function (x) { return x.order; }, function (x) { return rec({ order: x.order, day: x.day }); });
-    if (!list.length) return "";
-    list.sort(function (a, b) { return b.day - a.day || a.order - b.order; });
-    return '<div class="under-head"><h4>Shopee and Lazada orders</h4>' + (list.length > LATEST ? ui.allBtn(id, list.length, "orders") : "") + "</div>" + table("itemOrders", "Orders") + '<thead><tr><th class="px" data-nosort>Day</th><th data-nosort>Order</th><th class="n px" data-nosort>Units</th><th class="n" data-nosort>Net sale</th><th class="n" data-nosort>Profit</th><th class="n" data-nosort>Margin after fees</th></tr></thead><tbody>' +
+    var list = sumBy(behind(r).filter(function (x) { return wanted(x) && x.day >= o.from && x.day <= o.to && o.keep(x); }), function (x) { return x.order; }, function (x) { return rec({ order: x.order, day: x.day }); });
+    var says = gaps(r, o, wanted).map(function (t) { return '<p class="small muted">' + ui.esc(t) + "</p>"; }).join("");
+    if (!list.length) return says;
+    list.sort(function (a, b) { return b.day - a.day; });       // of one day: in the order they came in
+    var fees = list.some(function (t) { return !other(r, t.order); });
+    return '<div class="under-head"><h4>Orders</h4>' + (list.length > LATEST ? ui.allBtn(id, list.length, "orders") : "") + "</div>" + says + table("itemOrders", "Orders") + '<thead><tr><th class="px" data-nosort>Day</th><th data-nosort>Order</th><th class="n px" data-nosort>Units</th><th class="n" data-nosort>Net sale</th><th class="n" data-nosort>Profit</th><th class="n" data-nosort>Margin ' + (fees ? "after" : "before") + ' fees</th></tr></thead><tbody>' +
       list.slice(0, all ? list.length : LATEST).map(function (t) {
-        var x = sh.orders[t.order], on = o.order === t.order;
+        var x = other(r, t.order) || sh.orders[t.order], day = dayText(HM.dayIso(t.day)), on = String(o.order) === String(t.order);
         finish(t, true);
-        return '<tr class="ord" data-order="' + t.order + '" tabindex="0" aria-expanded="' + on + '"><td class="px">' + ui.esc(dayText(x.day)) + '</td><td data-raw><span class="tw">' + (on ? "\u25be" : "\u25b8") + "</span> " + ui.esc(x.number) + '<div class="muted small">' + ui.esc(x.platform) + '<span class="phone"> \u00b7 ' + ui.esc(dayText(x.day)) + "</span>" + (back(t) ? " \u00b7 " + ui.esc(back(t)) : "") + "</div></td>" +
-          num(ui, t.units, shown(t, "units", "units"), " px") + num(ui, t.net, shown(t, "net")) + num(ui, t.profitAfterFees, shown(t, "profitAfterFees")) + num(ui, t.marginAfterFees, shown(t, "marginAfterFees", "pct")) + "</tr>" + (on ? wide(6, orderCard(r, sh, t.order, ui)) : "");
+        return '<tr class="ord" data-order="' + t.order + '" tabindex="0" aria-expanded="' + on + '"><td class="px">' + ui.esc(day) + '</td><td data-raw><span class="tw">' + (on ? "\u25be" : "\u25b8") + "</span> " + ui.esc(x.number) + '<div class="muted small">' + ui.esc(x.platform || x.label) + '<span class="phone"> \u00b7 ' + ui.esc(day) + "</span>" + (back(t) ? " \u00b7 " + ui.esc(back(t)) : "") + "</div></td>" +
+          num(ui, t.units, shown(t, "units", "units"), " px") + num(ui, t.net, shown(t, "net")) + num(ui, t.profitAfterFees, shown(t, "profitAfterFees")) + num(ui, t.marginAfterFees, shown(t, "marginAfterFees", "pct")) + "</tr>" + (on ? wide(6, orderCard(r, sh, t.order, ui, o)) : "");
       }).join("") + "</tbody></table></div>";
   }
   /* panel(rows, shared, { codes, from, to, keep, id, order, channels }, ui) -> { steps, orders, wide(columns, html): the row they
@@ -469,23 +504,23 @@
     return { steps: steps(withTotal(cols, r.shared), ui), orders: ordersOf(r, sh, o, ui), wide: wide };
   }
   /* fileParts(rows, shared, { codes: the items in the table, or null for all, from, to, keep, picked }) -> what goes into the
-   * Excel file with a table of Top sellers or Items and brands: { notes: the lines under its total, orders: the Shopee and
-   * Lazada orders behind its items, one row for an item of an order, as a table for XBHubTables.sheet, or null }. */
+   * Excel file with a table of Top sellers or Items and brands: { notes: the lines under its total, orders: the orders behind
+   * its items, one row for an item of an order (of a document, off Shopee and Lazada), as a table for XBHubTables.sheet, or null }. */
   var ORDER_COLUMNS = [["units", "Units", "units"], ["price", "Price"], ["discounts", "Discounts"], ["returns", "Returns"], ["net", "Net sale"], ["commission", "Commission"], ["payment", "Payment"], ["programme", "Programme"], ["shipping", "Shipping"], ["affiliate", "Affiliate"], ["other", "Other"],
     ["fees", "All fees"], ["cost", "Cost"], ["profitAfterFees", "Profit"], ["marginAfterFees", "Margin after fees", "pct"]];
   function fileParts(r, sh, o) {
     var want = null, notes = lines(facts(r, sh, o));
     if (o.codes) { want = {}; o.codes.forEach(function (c) { want[keyOf(c)] = 1; }); }
-    var mine = !sh.on ? [] : r.list.filter(function (x) { return x.day >= o.from && x.day <= o.to && o.keep(x) && (want ? want[x.key] : !placeholder(x)); }), list = mine.filter(function (x) { return x.order !== null; });
+    var wanted = function (x) { return want ? want[x.key] === 1 : !(r.shared && placeholder(x)); }, list = behind(r).filter(function (x) { return x.day >= o.from && x.day <= o.to && o.keep(x) && wanted(x); });
     if (!list.length) return { notes: notes, orders: null };
     var figures = function (t) { return ORDER_COLUMNS.map(function (c) { var h = shown(t, c[0], c[2]); return h === NO_COST ? "No cost" : h; }); }, sum = finish(list.reduce(add, rec()), true);
-    list = list.map(function (x) { return finish(Object.assign({}, x), true); }).sort(function (a, b) { return b.day - a.day || a.order - b.order; });
-    return { notes: notes, orders: { name: "Orders", notes: mine.length > list.length ? ["Shopee and Lazada only: the sales files have no order numbers of the other channels."] : [],
-      columns: ["Day", "Order", "Platform", "Item", "Description"].map(function (l) { return { label: l }; }).concat(ORDER_COLUMNS.map(function (c) { return { label: c[1], num: true }; }), [{ label: "Figures from" }, { label: "Note" }]),
+    list = list.map(function (x) { return finish(Object.assign({}, x), true); }).sort(function (a, b) { return b.day - a.day; });
+    return { notes: notes, orders: { name: "Orders", notes: gaps(r, o, wanted),
+      columns: ["Day", "Order", "Channel", "Item", "Description"].map(function (l) { return { label: l }; }).concat(ORDER_COLUMNS.map(function (c) { return { label: c[1], num: true }; }), [{ label: "Figures from" }, { label: "AutoCount document" }, { label: "Note" }]),
       rows: list.map(function (x) {
-        var d = sh.orders[x.order];
-        return [dayText(d.day), d.number, d.platform, x.code, x.name].concat(figures(x), [d.source, [back(x), partCost(x)].filter(Boolean).join("; ")]);
-      }).concat([["Total", "", "", "", ""].concat(figures(sum), ["", ""])]) } };
+        var d = other(r, x.order), m = d ? null : sh.orders[x.order];
+        return [dayText(HM.dayIso(x.day)), (d || m).number, d ? d.label : m.platform, x.code, x.name].concat(figures(x), [d ? "AutoCount" : m.source, d ? x.doc : m.docs.map(function (y) { return y.number; }).join("; "), [back(x), partCost(x)].filter(Boolean).join("; ")]);
+      }).concat([["Total", "", "", "", ""].concat(figures(sum), ["", "", ""])]) } };
   }
   // The same for one table of Items and brands, by the table's id.
   function viewFile(v, r, sh, keys, id, sel) {
@@ -497,32 +532,56 @@
     return "<h4>From price to margin, S$ without GST</h4>" + steps(withTotal(v.parts.map(function (p) { return { label: p.label, sum: i.by[p.key] || null }; }), v.facts.shared), ui) + v.orders(i, sel.order, ui);
   }
 
-  /* order(rows, shared, n) -> { lines, total }: the order's own rows, without GST. */
-  function order(r, sh, n) {
-    if (!r.byOrder) { r.byOrder = {}; r.list.forEach(function (x) { if (x.order !== null) (r.byOrder[x.order] = r.byOrder[x.order] || []).push(x); }); }
-    var list = (r.byOrder[n] || []).map(function (x) { return finish(Object.assign({}, x), true); });
-    return { lines: list, total: finish((r.byOrder[n] || []).reduce(add, rec()), true) };
+  /* order(rows, shared, n, span) -> { lines, total }: the order's own rows, without GST. span = { from, to }: only what those days have
+   * of it, or null for all. An invoice and its credit note have one line for an item. */
+  function order(r, sh, n, span) {
+    if (!r.byOrder) { r.byOrder = {}; behind(r).forEach(function (x) { (r.byOrder[x.order] = r.byOrder[x.order] || []).push(x); }); }
+    var list = (r.byOrder[n] || []).filter(function (x) { return !span || (x.day >= span.from && x.day <= span.to); });
+    if (other(r, n)) list = sumBy(list, function (x) { return x.key; }, function (x) { return rec({ code: x.code, name: x.name }); });
+    return { lines: list.map(function (x) { return finish(Object.assign({}, x), true); }), total: finish(list.reduce(add, rec()), true) };
   }
   var BUNDLE = { one: "SiteGiant", exact: "Each item's own", open: "By price, our split: the report does not split it", "item unknown": "By price, our split: the returned item is not known" }, OURS = "By net sale, our split";
-  /* orderCard(rows, shared, n, ui): the items side by side, SiteGiant's total, and how each line was shared. With GST down
-   * to the payout, as SiteGiant shows it; then without GST. An order that only AutoCount has starts without GST. */
-  function orderCard(r, sh, n, ui) {
-    var o = sh.orders[n], f = order(r, sh, n), many = f.lines.length > 1, site = o.source === "SiteGiant", cols = f.lines.concat(many ? [f.total] : []), says = [], out = [];
+  /* A card: the items side by side, the steps from top to bottom. title and about = its heading, says = the lines under it, f = order(),
+   * steps(line, book) puts in the steps: line(name, a figure a column, how, class, kind), book(a heading). */
+  function card(title, about, says, f, ui, steps) {
+    var many = f.lines.length > 1, cols = f.lines.length + (many ? 1 : 0), out = [];
+    var head = '<div class="order"><h4 data-raw>' + ui.esc(title) + ' <span class="muted small">' + ui.esc(about) + "</span></h4>" + says.map(function (t) { return '<p class="small muted" data-raw>' + ui.esc(t) + "</p>"; }).join("");
+    if (!f.lines.length) return head + "</div>";
+    // A phone has no room for names over its narrow columns, nor for How beside them.
+    function named(t) { return t.name && t.name !== t.code; }
+    head += '<div class="phone">' + f.lines.filter(named).map(function (t) { return '<p class="small muted" data-raw>' + ui.esc(t.code) + ": " + ui.esc(t.name) + "</p>"; }).join("") + "</div>";
+    steps(function (name, values, how, cls, kind) {
+      if (values.every(function (v) { return !v; }) && !cls) return;
+      out.push("<tr" + (cls ? ' class="' + cls + '"' : "") + '><th scope="row">' + name + (/our split/.test(how) ? ' <span class="phone"><span class="muted small">(our split)</span></span>' : "") + "</th>" + values.map(function (v) { return num(ui, typeof v === "number" && cls === "key" ? v : 0, typeof v === "string" ? v : v === null ? "n/a" : kind === "pct" ? pct(v) : money(v)); }).join("") + '<td class="how">' + ui.esc(how || "") + "</td></tr>");
+    }, function (text) { out.push('<tr class="book"><td colspan="' + (cols + 2) + '">' + text + "</td></tr>"); });
+    return head + table("orderCard", "", "card") + "<thead><tr><th data-nosort></th>" + f.lines.map(function (t) { return '<th class="n" data-nosort data-raw>' + ui.esc(t.code) + '<div class="small muted">' + (named(t) ? '<span class="name">' + ui.esc(t.name) + "</span>" : "") + units(t.units) + (t.units === 1 ? " unit" : " units") + (back(t) ? ", " + ui.esc(back(t)) : "") + "</div></th>"; }).join("") + (many ? '<th class="n" data-nosort>Order</th>' : "") + "<th data-nosort>How</th></tr></thead><tbody>" + out.join("") + "</tbody></table></div></div>";
+  }
+  function docsText(docs) { return docs.map(function (d) { return d.no + (d.credit ? " (credit note)" : "") + ", " + dayText(HM.dayIso(d.day)); }).join("; ") + "."; }
+  // An order of Shopify, a store, wholesale or Metro: AutoCount's documents, without GST and without fees.
+  function docCard(r, sh, n, ui, span) {
+    var o = other(r, n), f = order(r, sh, n, span), inside = function (d) { return !span || (d.day >= span.from && d.day <= span.to); }, here = o.docs.filter(inside), rest = o.docs.filter(function (d) { return !inside(d); }), says = [];
+    if (here.length && o.number !== here[0].no) says.push("AutoCount: " + docsText(here));
+    if (rest.length) says.push("Not in the days on screen: " + docsText(rest));
+    if (!f.lines.length) says.push("No item on it, for example a credit of a discount only.");
+    return card(o.title, o.label + " \u00b7 " + dayText(HM.dayIso((here[0] || o.docs[0]).day)), says, f, ui, function (line, book) {
+      var of = function (k) { return f.lines.concat(f.lines.length > 1 ? [f.total] : []).map(function (t) { return t[k]; }); };
+      book("Without GST");
+      line("Price", of("price"), "AutoCount", "plain"); line("Discounts", of("discounts")); line("Returns", of("returns")); line("Net sale", of("net"), "", "key");
+      line("Cost", of("cost").map(function (c) { return -c || 0; }), "AutoCount", "plain"); line("Profit", of("profitAfterFees"), "", "key"); line("Margin before fees", of("margin"), "", "key", "pct");
+    });
+  }
+  /* orderCard(rows, shared, n, ui, span): SiteGiant's order with its total, and how each line was shared. With GST down to the
+   * payout, as SiteGiant shows it; then without GST. An order that only AutoCount has starts without GST. span = the days on
+   * screen, for an order of another channel, whose credit note counts on its own day. */
+  function orderCard(r, sh, n, ui, span) {
+    if (other(r, n)) return docCard(r, sh, n, ui, span);
+    var o = sh.orders[n], f = order(r, sh, n), many = f.lines.length > 1, site = o.source === "SiteGiant", cols = f.lines.concat(many ? [f.total] : []), says = [];
     if (!site) says.push((o.gap === "before" ? "SiteGiant's figures start in " + HM.monthLabel(sh.first) : o.gap === "month" ? "SiteGiant's figures do not have " + monthOf(o) : "SiteGiant has no amounts for this order yet") + ", so the vouchers and fees are AutoCount's.");
     if (!o.lines.length) says.push(o.payout ? "Paid S$" + HM.formatCents(o.payout) + " with GST, without goods. It is in no item." : "Cancelled, without money.");
     if (o.note) says.push(o.note);
     if (partCost(f.total)) says.push("AutoCount has no cost for one or more of these items, so the order's margin reads too high.");
     if (o.docs.length) says.push("AutoCount: " + o.docs.map(function (d) { return d.number + (d.credit ? " (credit note)" : "") + ", " + dayText(d.day); }).join("; ") + ".");
-    var head = '<div class="order"><h4 data-raw>Order ' + ui.esc(o.number) + ' <span class="muted small">' + ui.esc(o.platform) + " \u00b7 " + ui.esc(dayText(o.day)) + "</span></h4>" + says.map(function (t) { return '<p class="small muted" data-raw>' + ui.esc(t) + "</p>"; }).join("");
-    if (!f.lines.length) return head + "</div>";
-    // A phone has no room for names over its narrow columns, nor for How beside them.
-    function named(t) { return t.name && t.name !== t.code; }
-    head += '<div class="phone">' + f.lines.filter(named).map(function (t) { return '<p class="small muted" data-raw>' + ui.esc(t.code) + ": " + ui.esc(t.name) + "</p>"; }).join("") + "</div>";
-    function line(name, values, how, cls, kind) {
-      if (values.every(function (v) { return !v; }) && !cls) return;
-      out.push("<tr" + (cls ? ' class="' + cls + '"' : "") + '><th scope="row">' + name + (/our split/.test(how) ? ' <span class="phone"><span class="muted small">(our split)</span></span>' : "") + "</th>" + values.map(function (v) { return num(ui, typeof v === "number" && cls === "key" ? v : 0, typeof v === "string" ? v : v === null ? "n/a" : kind === "pct" ? pct(v) : money(v)); }).join("") + '<td class="how">' + ui.esc(how || "") + "</td></tr>");
-    }
-    function book(text) { out.push('<tr class="book"><td colspan="' + (cols.length + 2) + '">' + text + "</td></tr>"); }
+    return card("Order " + o.number, o.platform + " \u00b7 " + dayText(o.day), says, f, ui, function (line, book) {
     if (site) {
       var gst = o.lines.map(function (l) { return l.gst; }), all = gst.reduce(function (t, g) { Object.keys(g).forEach(function (k) { t[k] = (t[k] || 0) + g[k]; }); return t; }, {}), split = !many ? "SiteGiant" : o.split === "open" || o.split === "item unknown" ? OURS : "By net sale";
       var of = function (fn) { return (many ? gst.concat([all]) : gst).map(fn); }, net = function (g) { return g.price + g.discounts + g.returns; }, fees = function (g) { return FEES.reduce(function (t, k) { return t + g[k]; }, 0); }, fee = function (k) { return of(function (g) { return -g[k] || 0; }); };
@@ -542,13 +601,13 @@
     line("Profit", cols.map(function (t) { return t.without ? NO_COST : t.profitAfterFees; }), "", "key");
     line("Margin before fees", cols.map(function (t) { return t.without ? NO_COST : t.margin; }), "", "plain", "pct");
     line("Margin after fees", cols.map(function (t) { return t.without ? NO_COST : t.marginAfterFees; }), "", "key", "pct");
-    return head + table("orderCard", "", "card") + "<thead><tr><th data-nosort></th>" + f.lines.map(function (t) { return '<th class="n" data-nosort data-raw>' + ui.esc(t.code) + '<div class="small muted">' + (named(t) ? '<span class="name">' + ui.esc(t.name) + "</span>" : "") + units(t.units) + (t.units === 1 ? " unit" : " units") + (back(t) ? ", " + ui.esc(back(t)) : "") + "</div></th>"; }).join("") + (many ? '<th class="n" data-nosort>Order</th>' : "") + "<th data-nosort>How</th></tr></thead><tbody>" + out.join("") + "</tbody></table></div></div>";
+    });
   }
-  /* findOrders(shared, hits, { platform, query }) -> what Order lookup shows, the number typed in full first, each newest month
-   * first: { month, at: a place in shared.orders } for an order of SiteGiant's figures, once, else the hit itself.
+  /* findOrders(rows, shared, hits, query) -> what Order lookup shows, the number typed in full first, each newest month first:
+   * { month, at: what orderCard() takes } for an order of SiteGiant's figures or of another channel, once, else the hit itself.
    * hits = what hub_orders.js finds in the margin feed, which knows AutoCount's own order ID too. */
-  function findOrders(sh, hits, sel) {
-    var q = String(sel.query || "").trim().toLowerCase(), out = [], site = {}, seen = {};
+  function findOrders(r, sh, hits, query) {
+    var q = String(query || "").trim().toLowerCase(), out = [], site = {}, seen = {};
     if (!q) return out;
     // 2 = typed in full, 1 = holds what is typed, 0 = neither.
     function fit(numbers) {
@@ -564,7 +623,11 @@
       if (o.source !== "SiteGiant") return;
       var k = o.platform + "|" + o.number, n = fit([o.number].concat(o.docs.map(function (d) { return d.number; })));
       site[k] = { month: o.day.slice(0, 7), at: i };
-      if (n && (sel.platform === "all" || o.platform === sel.platform)) put(k, site[k], n);
+      if (n) put(k, site[k], n);
+    });
+    if (r.docs.on) r.docs.orders.forEach(function (o, i) {
+      var n = fit([o.number, o.number.replace(/^#/, "")].concat(o.docs.map(function (d) { return d.no; })));
+      if (n) put("", { month: HM.dayIso(o.docs[0].day).slice(0, 7), at: "d" + i }, n);
     });
     hits.forEach(function (h) {
       var o = h.order, k = o.platform + "|" + o.mp_order_id;
@@ -573,7 +636,7 @@
     return out.sort(function (a, b) { return b.fit - a.fit || (a.x.month < b.x.month ? 1 : a.x.month > b.x.month ? -1 : a.n - b.n); }).map(function (x) { return x.x; });
   }
 
-  /* html(view, { tab: "items" or "brands", query, brand, sort, dir, open: an item code, order: a place in shared.orders },
+  /* html(view, { tab: "items" or "brands", query, brand, sort, dir, open: an item code, order: the order that is open },
    * ui) -> the whole view. The guide stands closed at the top. */
   function html(v, sel, ui) {
     var tab = sel.tab === "brands" ? "brands" : "items", picked = tab === "items" && (sel.brand || String(sel.query || "").trim()), body;
@@ -588,5 +651,5 @@
   }
 
   return { ALL: ALL, BOTH: BOTH, NO_BRAND: NO_BRAND, channels: channels, view: view, rows: rows, catalogue: catalogue, itemRows: itemRows, brandNames: brandNames, notes: notes, facts: facts, lines: lines, basis: basis, under: under, snapshot: snapshot, html: html,
-    panel: panel, fileParts: fileParts, ordersOf: ordersOf, order: order, orderCard: orderCard, findOrders: findOrders };
+    join: join, noDocs: noDocs, panel: panel, fileParts: fileParts, ordersOf: ordersOf, order: order, orderCard: orderCard, findOrders: findOrders };
 });

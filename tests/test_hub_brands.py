@@ -1155,6 +1155,13 @@ class OrdersOfEveryChannel(unittest.TestCase):
                 checked += len(want)
         self.assertGreater(checked, 9)
 
+    def together(self, v):
+        """Price and discounts as one figure, wherever a view has them."""
+        if isinstance(v, dict) and "price" in v and "discounts" in v:
+            v["price"], v["discounts"] = None, (v["price"] or 0) + (v["discounts"] or 0)
+        for x in v.values() if isinstance(v, dict) else v if isinstance(v, list) else ():
+            self.together(x)
+
     def test_the_file_changes_no_figure_but_a_returns_own_discount(self):
         """The item file cannot tell a discount given back from one given; the documents can. Everything else stays to the cent."""
         for ym in self.MONTHS:
@@ -1165,13 +1172,12 @@ class OrdersOfEveryChannel(unittest.TestCase):
                     b, a = (next(i for i in v["items"] if i["code"] == "CAP-ONE") for v in (before, after))
                     self.assertEqual((a["price"] - b["price"], a["discounts"] - b["discounts"]), (500, -500))
                 for v in (before, after):
-                    for r in [i for i in v["items"]] + [x for i in v["items"] for x in i["by"].values()]:
-                        r["price"], r["discounts"] = None, (r["price"] or 0) + (r["discounts"] or 0)
+                    self.together(v)
                 self.assertEqual(before, after, (ym, channel))
 
     def test_the_panel_lists_every_channels_orders_the_latest_first(self):
         a, b = self.fx.run({"fn": "html", "month": "2026-10", "channel": "all", "sel": {"tab": "items", "open": "CAP-ONE"}},
-                           {"fn": "topHtml", "from": "2026-10-01", "to": "2026-10-31", "sel": {"open": {"g|CAPS": True}, "openP": {"g|CAPS|I|CAP-ONE": True}}}, all_=["ord|CAP-ONE", "ord|top|g|CAPS|I|CAP-ONE"])
+                           {"fn": "topHtml", "from": "2026-10-01", "to": "2026-10-31", "sel": {"open": {"g|CAPS": True}, "openP": {"g|CAPS|I|CAP-ONE": True}}}, all_=["ord|CAP-ONE", "ord|top|I|CAP-ONE"])
         self.assertEqual(self.panel(a).group(0), self.panel(b).group(0), "the same in both views")
         rows = [words(r) for r in re.findall(r'<tr class="ord".*?</tr>', self.panel(a).group(0))]
         self.assertIn("<h4>Orders</h4>", a)
@@ -1244,8 +1250,10 @@ class OrdersOfEveryChannel(unittest.TestCase):
             self.assertNotIn("Shopify, store", h, "only where such an order is missing")
 
     def test_without_sitegiant_the_other_channels_orders_still_show(self):
-        net = {k: v for k, v in self.fx.net.items() if k != "sitegiant"}
-        h, mg = self.fx.run({"fn": "html", "month": "2026-10", "channel": "all", "sel": {"tab": "items", "open": "CAP-ONE"}}, {"fn": "html", "month": "2026-10", "channel": "mg", "sel": {"tab": "items", "open": "CAP-ONE"}}, net=net)
+        fx = AllOrders()
+        next(r for r in fx.days["rows"] if r[:3] == [69, 0, 4])[2] = 2      # Shopee sold the cap too
+        net = {k: v for k, v in fx.net.items() if k != "sitegiant"}
+        h, mg = fx.run({"fn": "html", "month": "2026-10", "channel": "all", "sel": {"tab": "items", "open": "CAP-ONE"}}, {"fn": "html", "month": "2026-10", "channel": "mg", "sel": {"tab": "items", "open": "CAP-ONE"}}, net=net)
         self.assertIn("ZZ01-000011", h)
         self.assertIn("Shopee and Lazada orders are in Order lookup only.", h)
         self.assertNotIn("Order lookup only", mg)

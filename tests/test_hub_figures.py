@@ -405,7 +405,7 @@ class TheReport(unittest.TestCase):
     def test_its_notes_are_true_for_the_month(self):
         self.fx.feed["months"][2]["changed_since_final"] = {"cost": {"documents": 2, "then": 100, "now": 110, "change": 10}}
         aug, octo = (" ".join(r["notes"]) for r in self.fx.get({"fn": "report", "month": "2026-08"}, {"fn": "report", "month": "2026-10"}))
-        self.assertIn("A return is taken off on the day of its order", octo)
+        self.assertIn("A Shopee or Lazada return is taken off on the day of its order", octo)
         self.assertNotIn("credit notes dated in the month", octo)
         self.assertNotIn("stay as they were read", octo)
         self.assertNotIn("SiteGiant's figures were read", aug, "nothing of SiteGiant's is in August")
