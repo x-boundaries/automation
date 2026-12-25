@@ -1566,7 +1566,8 @@ def plan_daily_close(state, movements, today, settings, force):
     close from the ledger and compares it with what was published:
       * a day never published is written ("new");
       * a changed day inside the restate window (D-1 .. D-restate_days) is replaced ("revised");
-      * a changed older day is left as published and flagged ("late").
+      * a changed older day is replaced too, and reported ("late"): a document was dated back that far.
+    A day an earlier version flagged but left as it was (late_change_flagged) is replaced once ("caught_up").
     force (--backfill) or a missing state writes every day from backfill_start ("rebuild").
     """
     close_cfg = settings["daily_close"]
@@ -1581,6 +1582,7 @@ def plan_daily_close(state, movements, today, settings, force):
         "write": {},
         "revised": {},
         "late": {},
+        "caught_up": [],
     }
     if last_day < start:
         return plan
@@ -1599,11 +1601,11 @@ def plan_daily_close(state, movements, today, settings, force):
         if day.isoformat() not in published:
             plan["write"][day] = "new"
         elif day in changed:
-            if day >= window_start:
-                plan["write"][day] = "revised"
-                plan["revised"][day] = changed[day]
-            else:
-                plan["late"][day] = changed[day]
+            plan["write"][day] = "revised"
+            plan["revised" if day >= window_start else "late"][day] = changed[day]
+        elif published[day.isoformat()].get("late_change_flagged"):
+            plan["write"][day] = "revised"
+            plan["caught_up"].append(day)
     return plan
 
 
@@ -1987,7 +1989,8 @@ def write_daily_day(roots, day, close, ctx, reason, previous):
         "run_id": ctx["run_id"],
         "written_at": ctx["written_at"],
         "ledger_read_as_of_local": ctx["as_of_local"],
-        # Replaced only while the day is inside the restate window; from this date it is final.
+        # From this date the day changes only when a stock document is dated back past the restate window. The run
+        # that finds one replaces the file and reports it.
         "final_from": (day + timedelta(days=ctx["restate_days"] + 1)).isoformat(),
         "row_count": len(rows),
         "csv": {"name": csv_rel.name, "sha256": hashlib.sha256(data).hexdigest(), "byte_size": len(data)},
@@ -2049,10 +2052,13 @@ def run_daily_close(settings, archive_root, delivery_root, ledger, snapshot, tod
         warnings.append("Close state was missing: every day from backfill_start is written again")
     if plan["late"]:
         warnings.append(
-            "Late change: %d day(s) older than the %d-day restate window changed in the ledger; their daily "
-            "files were left as published (daily_close.late_changes_beyond_window)"
+            "Late change: %d day(s) older than the %d-day restate window changed in the ledger, so a stock document "
+            "was dated back that far; their daily files are written again (daily_close.late_changes_beyond_window)"
             % (len(plan["late"]), close_cfg["restate_days"])
         )
+    if plan["caught_up"]:
+        warnings.append("Caught up: %d older day(s) that an earlier run had left as published are written again"
+                        % len(plan["caught_up"]))
 
     roots = [archive_root] + ([delivery_root] if delivery_root else [])
     published = dict(state["published"]) if state else {}
@@ -2084,8 +2090,6 @@ def run_daily_close(settings, archive_root, delivery_root, ledger, snapshot, tod
         result["status"] = CLOSE_FAILED
         result["failure_class"] = FAILURE_CLOSE_WRITE
         return result, history
-    for day in plan["late"]:
-        published[day.isoformat()] = dict(published[day.isoformat()], late_change_flagged=True)
     new_state = {
         "last_close_day": plan["close_day"],
         "published": published,

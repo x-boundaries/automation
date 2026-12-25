@@ -5,6 +5,7 @@ Every expected figure below was worked out by hand from the fixture, not copied 
 """
 
 import csv
+import gzip
 import io
 import json
 import shutil
@@ -13,7 +14,7 @@ import sys
 import tempfile
 import unittest
 import zipfile
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from xml.etree import ElementTree
@@ -1345,6 +1346,109 @@ class BoundaryDayTest(unittest.TestCase):
         shares = {l.seq: model.ZERO for l in lines}
         week = store_week_figures(lines, kinds, shares, date(2026, 11, 23), date(2026, 11, 29), 10)
         self.assertEqual(week["sales"], Decimal("50.00"), "Sunday 29 Nov and Monday 23 Nov in; 30 Nov and 22 Nov out")
+
+
+class TillDayTest(TempDirCase):
+    """#292 row 137: day and week figures use the day a till receipt was rung; months stay on AutoCount's date."""
+
+    TIMES = {"POS-0001": "2026-11-27T13:05:00",  # AutoCount says 23 Nov
+             "POS-0002": "2026-12-01T08:30:00",  # rung in December: stays on 29 Nov
+             "POS-0004": "2026-11-24T19:00:00"}  # AutoCount says 18 Nov: moves into the last week. 0003 has no time
+
+    def runs(self, times=None):
+        before = BuildRun(Path(self.tmp) / "before")
+        after = BuildRun(Path(self.tmp) / "after", "--till-times",
+                         self.write("till.json", json.dumps(self.TIMES if times is None else times)))
+        for run in (before, after):
+            self.assertEqual(run.proc.returncode, 0, run.proc.stdout + run.proc.stderr)
+        return before, after
+
+    @staticmethod
+    def day_file(run, name):
+        return json.loads(gzip.decompress((run.out / "finance" / name).read_bytes()))
+
+    def till_rows(self, run):
+        data = self.day_file(run, "sales_item_days.json.gz")
+        channel = next(n for n, c in enumerate(data["channels"]) if c["name"] == "mg_pos")
+        f = {name: n for n, name in enumerate(data["row_fields"])}
+        return sorted((str(date.fromisoformat(data["data_from"]) + timedelta(days=r[f["day"]])),
+                       data["items"][r[f["item"]]][0], r[f["net_sale"]]) for r in data["rows"] if r[f["channel"]] == channel)
+
+    def test_day_and_week_figures_move_together_and_every_month_stays(self):
+        before, after = self.runs()
+        self.assertEqual(self.till_rows(before), [("2026-11-18", "ZP001", 9000), ("2026-11-23", "ZP001", 9000),
+                                                  ("2026-11-23", "ZP002", 1800), ("2026-11-25", "ZP002", -900),
+                                                  ("2026-11-29", "ZP003", 7000)])
+        self.assertEqual(self.till_rows(after), [("2026-11-24", "ZP001", 9000), ("2026-11-25", "ZP002", -900),
+                                                 ("2026-11-27", "ZP001", 9000), ("2026-11-27", "ZP002", 1800),
+                                                 ("2026-11-29", "ZP003", 7000)])
+        week = lambda run: run.feed["stores"]["weeks"][0]["views"]["mg_pos"]["sales"]  # noqa: E731
+        self.assertEqual((week(before), week(after)), (169.0, 259.0))
+        self.assertEqual(after.feed["stores"]["months"], before.feed["stores"]["months"])
+        for key in ("months", "customer_groups", "location_views", "cost_added"):
+            self.assertEqual(after.feed[key], before.feed[key], key)
+        # The files behind the weekly email and the Hub's document lists say the same day.
+        with open(after.out / "sales" / "sales_lines_2026-11.csv", newline="", encoding="utf-8") as fh:
+            days = {r["doc_no"]: r["doc_date"] for r in csv.DictReader(fh) if r["doc_type"] == "POS"}
+        self.assertEqual(days, {"POS-0001": "2026-11-27", "POS-0002": "2026-11-29", "POS-0003": "2026-11-25",
+                                "POS-0004": "2026-11-24"})
+        docs = self.day_file(after, "sales_order_lines.json.gz")
+        day, number = docs["document_fields"].index("day"), docs["document_fields"].index("doc_no")
+        self.assertEqual({d[number]: str(date.fromisoformat(docs["data_from"]) + timedelta(days=d[day]))
+                          for d in docs["documents"] if d[number] in days}, days)
+
+    def test_the_check_names_empty_days_and_receipts_rung_in_another_month(self):
+        _before, after = self.runs()
+        till = after.feed["till_days"]
+        self.assertEqual((till["receipts"], till["moved"], till["without_time"]), (4, 2, 1))
+        self.assertEqual(till["days_without_receipts"], [
+            {"channel": "mg_pos", "days": ["2026-11-26", "2026-11-28", "2026-11-29", "2026-11-30"]}])
+        self.assertEqual(till["rung_in_another_month"], [
+            {"doc_no": "POS-0002", "channel": "mg_pos", "counted_on": "2026-11-29", "rung_on": "2026-12-01"}])
+        warnings = "\n".join(after.result["warnings"])
+        self.assertIn("till mg_pos: no receipt rung on 2026-11-26, 2026-11-28, 2026-11-29, 2026-11-30.", warnings)
+        self.assertIn("1 till receipt(s) of the last month were rung in another month", warnings)
+        self.assertIn("1 till receipt(s) have no ring time", warnings)
+        self.assertNotIn("POS-", warnings)
+
+    def test_without_ring_times_nothing_changes(self):
+        run = self.ok()
+        self.assertIsNone(run.feed["till_days"])
+        self.assertFalse([w for w in run.result["warnings"] if "till" in w])
+
+    def test_a_broken_file_stops_the_run(self):
+        for text in ("[1]", '{"POS-0001": "yesterday"}', '{"POS-0001": 5}', "{"):
+            with self.subTest(text):
+                run = self.build("--till-times", self.write("till.json", text))
+                self.assertEqual((run.proc.returncode, run.result["failure_class"]), (2, "arguments"))
+
+
+class DeliveredNotInvoicedTest(TempDirCase):
+    """#292 row 139: units delivered and not invoiced, in the channel and customer group their invoice will count in."""
+
+    def feed_with(self, *rows):
+        body = [dict(zip(("month", "location", "debtor_code", "units"), r)) for r in rows]
+        return self.ok("--delivered", self.write("delivered.json", json.dumps(body))).feed["delivered_not_invoiced"]
+
+    def test_units_by_month_channel_and_customer_group(self):
+        got = self.feed_with(("2026-11", "FAKE-LOC-WH", "FAKE-DEBTOR-WHOLESALE", "100"),
+                             ("2026-11", "FAKE-LOC-WH", "FAKE-DEBTOR-NEW", "8"),  # not in the list: the default group
+                             ("2026-11", "FAKE-LOC-WH", "FAKE-DEBTOR-SHOPIFY", "3"),
+                             ("2026-08", "FAKE-LOC-WH", "FAKE-DEBTOR-KEY", "226.5"))
+        self.assertEqual(got["units"], 337.5)
+        self.assertEqual(got["months"], [
+            {"month": "2026-08", "channel": "other", "customer_group": "key_account", "units": 226.5},
+            {"month": "2026-11", "channel": "other", "customer_group": "wholesale", "units": 108.0},
+            {"month": "2026-11", "channel": "shopify", "customer_group": None, "units": 3.0}])
+        self.assertNotIn("FAKE-DEBTOR", json.dumps(got))
+
+    def test_none_when_not_given_and_zero_when_all_is_invoiced(self):
+        self.assertIsNone(self.ok().feed["delivered_not_invoiced"])
+        self.assertEqual((lambda d: (d["units"], d["months"]))(self.feed_with()), (0.0, []))
+
+    def test_a_broken_file_stops_the_run(self):
+        run = self.build("--delivered", self.write("delivered.json", '[{"month": "2026-11"}]'))
+        self.assertEqual((run.proc.returncode, run.result["failure_class"]), (2, "arguments"))
 
 
 class StoreWeekAsOfTest(TempDirCase):

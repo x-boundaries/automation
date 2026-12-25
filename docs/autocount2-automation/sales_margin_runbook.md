@@ -22,7 +22,8 @@ The builder replaces that monthly work:
 ```
 python scripts/sales_margin_build.py --settings <settings.json> --lines <lines file> [--lines <newer file> ...] \
     --out-dir <folder> [--as-of 2026-12-01T09:00:00] [--pending-orders <Unicart+ status file>] \
-    [--previous-feed <last published sales_margin_feed.json>] [--changed-since-final <file>] [--item-brands <file>]
+    [--previous-feed <last published sales_margin_feed.json>] [--changed-since-final <file>] [--item-brands <file>] \
+    [--cost-not-followed <file>] [--till-times <file>] [--delivered <file>]
 ```
 
 - Standard library only (the AutoCount VM runs its jobs without extra packages). It reads the given files and writes under `--out-dir`. It never contacts AutoCount, Drive, n8n or the network.
@@ -31,7 +32,16 @@ python scripts/sales_margin_build.py --settings <settings.json> --lines <lines f
 - `--previous-feed` keeps Final months Final (see [Final or Provisional](#final-or-provisional)). On the first run the file does not exist yet; the summary says `previous_feed: "missing (first run)"`.
 - `--changed-since-final` is a JSON object `{month: {...}}` the extract writes each night: for each kept month, how many documents changed in AutoCount after it was last read ([extract runbook, Changed since Final](sales_extract_runbook.md#changed-since-final)). The builder copies each month's entry into the feed as `months[].changed_since_final` for Data checks; it changes no figure. A file that is not an object of objects stops the run (`arguments`).
 - `--item-brands` is a JSON object `{item code: brand}` the extract writes each night from AutoCount's item list (filled brands only). It decides the brand of every item in every month ([Brand](#brand)); it changes no figure. `inputs.item_brands` in the feed records its name, sha256 and count, or `null` without it. A file that is not an object of texts stops the run (`arguments`).
+- `--till-times` is a JSON object `{till receipt number: when it was rung}` ([till days](#till-receipts-on-the-day-they-were-rung)). `--delivered` is a JSON list of `month`, `location`, `debtor_code`, `units`: delivery order units not invoiced yet. Without them the feed's `till_days` and `delivered_not_invoiced` are `null`. A file of another shape stops the run (`arguments`).
 - Exit 0 prints a JSON summary (`status: success`, months, files, each month's status). Exit 2 prints `status: failed` with a `failure_class` (see [Hard errors](#hard-errors)); its outputs must not be published.
+
+## Till receipts on the day they were rung
+
+AutoCount dates a till receipt by the day the counter was opened. A counter left open for days puts all their receipts on its first day, so some trading days read empty and the day before too full (#292 row 137).
+
+- **Days and weeks** use the day the receipt was rung: the per-day file, the orders file, `stores.weeks`, the weekly workbook and `doc_date` in the sales line files. All of them move together, so the weekly sales email still ties to the feed.
+- **Months stay on AutoCount's date**, so they tie to the books. A receipt rung in another month than AutoCount's stays on AutoCount's day. So does one without a ring time, or whose number two receipts share.
+- **The check** is `till_days` in the feed: `receipts`, `moved`, `without_time`, `days_without_receipts` (per till, from its first receipt to yesterday) and `rung_in_another_month` (`doc_no`, `channel`, `counted_on`, `rung_on`). The nightly warnings name the empty days of the last 7 days and count the rest, with no receipt number. An empty day is fine when the shop was shut; else its receipts have not reached AutoCount.
 
 ## Input: the line dataset
 
@@ -182,6 +192,8 @@ Under `--out-dir`:
 - `customer_groups`: `groups`, `channels`, `default_group` and `months[]`, each with `by_group.<name>` and `unmatched`: `sales` (SubTotal, discounts included), `discounts`, `cost`, `units`, `documents`, `customers` (counts). Per month the groups add up to the split channels' lines. Empty lists without the setting.
 - `cost_added[]`, one per month (built, live at the next sales repin): what was added to AutoCount's cost for goods from overseas suppliers, `all_channels` and per `platforms`; `not_followed` (cost that could not be followed to a receipt) and `points_at_most` (by how many points the month's margin could be off for it, too high or too low, at most). A replaced impossible cost is not counted in it.
 - `cost_note`: the line shown beside every margin; absent when there is nothing to say. The settings' `cost_note`, then the note on goods from overseas suppliers. Each month's workbooks carry that month's own amounts per platform instead.
+- `till_days`: see [Till receipts on the day they were rung](#till-receipts-on-the-day-they-were-rung).
+- `delivered_not_invoiced`: `rule`, `units` and `months[]` (`month` of the delivery, `channel`, `customer_group` or `null`, `units`): delivery order units on no invoice yet, in the channel and group their invoice will count in (#292 row 139). Never a customer.
 - `placeholder_items[]`: `month`, `channel`, `doc_type`, `doc_no`, `date`, `item_code`, `qty`, `sales`, `cost` of every line on a placeholder item.
 
 Money is rounded to cents and ratios to 6 places; amounts are signed as in AutoCount.

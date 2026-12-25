@@ -120,6 +120,11 @@ class FakeSession:
         self.source.check_calls.append((key,) + tuple(params[:3]))
         if key == "delivered_not_invoiced":
             return [dict(r) for r in self.source.delivered]
+        if key == "till_times":
+            start, end = params
+            return [{"DocNo": number, "CreatedTime": self.source.rung.get(number, day + timedelta(hours=12))}
+                    for number, day in sorted({(r["DocNo"], r["DocDate"]) for r in self.source.rows if r["DocType"] == "POS"
+                                               and start <= r["DocDate"] < end})]
         if key == "item_brands":
             if self.source.item_brands_error:
                 raise self.source.item_brands_error
@@ -165,6 +170,7 @@ class FakeSource:
         self.check_calls = []
         self.cancelled = []  # cancelled documents: not sales, but a change to their month
         self.delivered = []  # delivered_not_invoiced rows
+        self.rung = {}  # till receipt number -> when it was rung (noon of its own day when not named)
         self.created = {}  # customer account -> created times of its invoices
         self.item_brands = [("ZP404", "FAKE-BRAND")]  # (item code, brand) of the item list now
         self.item_brands_error = None  # raised by every read of the item list
@@ -779,10 +785,12 @@ class ChangedSinceFinalTests(unittest.TestCase):
         source.cancelled.append(dict(template, DocType="CN", DocKey=990000, DocNo="CN-2610-9999",
                                      LastModified=datetime(2027, 1, 10, 9, 30)))
         source.delivered = [
-            {"DocYear": 2026, "DocMonth": 11, "Location": "FAKE-LOC-WH", "Documents": 2, "LineCount": 40,
-             "Units": Decimal("188.00000000")},
-            {"DocYear": 2026, "DocMonth": 8, "Location": "FAKE-LOC-WH", "Documents": 1, "LineCount": 54,
-             "Units": Decimal("226")},
+            {"DocYear": 2026, "DocMonth": 11, "Location": "FAKE-LOC-WH", "DebtorCode": "FAKE-DEBTOR-WHOLESALE",
+             "Documents": 1, "LineCount": 30, "Units": Decimal("100.00000000")},
+            {"DocYear": 2026, "DocMonth": 11, "Location": "FAKE-LOC-WH", "DebtorCode": "FAKE-DEBTOR-KEY",
+             "Documents": 1, "LineCount": 10, "Units": Decimal("88.00000000")},
+            {"DocYear": 2026, "DocMonth": 8, "Location": "FAKE-LOC-WH", "DebtorCode": "FAKE-DEBTOR-KEY",
+             "Documents": 1, "LineCount": 54, "Units": Decimal("226")},
         ]
         return source
 
@@ -818,7 +826,15 @@ class ChangedSinceFinalTests(unittest.TestCase):
             {"month": "2026-08", "location": "FAKE-LOC-WH", "documents": 1, "lines": 54, "units": "226"},
             {"month": "2026-11", "location": "FAKE-LOC-WH", "documents": 2, "lines": 40, "units": "188.00"},
         ])
+        self.assertNotIn("FAKE-DEBTOR", json.dumps(manifest), "the customer stays out of the manifest")
         self.assertEqual(manifest["data_checks"]["customer_group_unmatched"], 0)
+        # The feed has them by channel and customer group (#292 row 139), and names no customer either.
+        delivered = self.feed()["delivered_not_invoiced"]
+        self.assertEqual((delivered["units"], delivered["months"]), (414.0, [
+            {"month": "2026-08", "channel": "other", "customer_group": "key_account", "units": 226.0},
+            {"month": "2026-11", "channel": "other", "customer_group": "key_account", "units": 88.0},
+            {"month": "2026-11", "channel": "other", "customer_group": "wholesale", "units": 100.0}]))
+        self.assertNotIn("FAKE-DEBTOR", json.dumps(delivered))
         # The next night: still kept, still counted from the same recorded read time.
         third = run(self.settings, self.edited_source(datetime(2027, 1, 12, 2, 40, tzinfo=SGT)))
         self.assertEqual(third["changed_since_final"], {"2026-10": 68})
@@ -1615,7 +1631,7 @@ class ItemBrandTests(unittest.TestCase):
                 result = run(self.settings, source, builder_runner=lambda *a, **kw: calls.append(a) or ext.run_builder(*a, **kw))
                 self.assertEqual((result["status"], result["delivery"]["finance"]), ("success", ext.DELIVERY_HANDED), result)
                 self.assertEqual(source.opened, 1)  # no month is read again for a brand
-                self.assertIsNone(calls[0][-2])  # the item brands file
+                self.assertIsNone(calls[0][9])  # the item brands file
                 finance = self.tmp / "finance"
                 feed = json.loads((finance / "sales_margin_feed.json").read_text(encoding="utf-8"))
                 self.assertEqual(feed["as_of_local"], "2026-12-0%dT02:40:00" % day)  # tonight's file, not the last one
@@ -1623,6 +1639,7 @@ class ItemBrandTests(unittest.TestCase):
                 self.assertEqual(self.brands("2026-10"), {("ZP003", "FAKE-BRAND", "item_brand")})  # from its sales lines
                 manifest = json.loads((finance / "latest_manifest.json").read_text(encoding="utf-8"))
                 told = [w for w in manifest["warnings"] if w.startswith("item_brands: the item list %s" % why)]
+                self.assertTrue(told[0].endswith("No total is affected"), told[0])  # a brand's own figure can move
                 self.assertEqual((len(told), result["warning_count"]), (1, len(manifest["warnings"])), manifest["warnings"])
 
     def test_a_good_item_list_is_used_and_raises_no_warning(self):
@@ -1650,6 +1667,89 @@ class ItemBrandTests(unittest.TestCase):
         ext.assert_read_only(text)
         self.assertEqual((markers, text.count("?")), (0, 0))
         self.assertEqual(text, "SELECT i.ItemCode, i.ItemBrand FROM dbo.Item AS i WHERE i.ItemBrand <> N''")
+
+
+class TillTimesTests(unittest.TestCase):
+    """#292 row 137: AutoCount dates a till receipt by the day the counter was opened. The job reads when each one was
+    rung, for the builder; the line files and the months keep AutoCount's date."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        (self.tmp / "finance").mkdir()
+        self.settings = settings_for(self.tmp, finance_delivery_root=str(self.tmp / "finance"))
+        self.settings["extract"]["include_pos"] = True
+
+    def finance(self, name):
+        body = (self.tmp / "finance" / name).read_bytes()
+        return json.loads(gzip.decompress(body) if name.endswith(".gz") else body)
+
+    def till_days(self):
+        data = self.finance("sales_order_lines.json.gz")
+        day, number = data["document_fields"].index("day"), data["document_fields"].index("doc_no")
+        return {d[number]: (datetime.fromisoformat(data["data_from"]) + timedelta(days=d[day])).day
+                for d in data["documents"] if d[number].startswith("POS-")}
+
+    def test_a_receipt_counts_on_the_day_it_was_rung_and_the_line_file_keeps_autocounts_date(self):
+        source = FakeSource()
+        source.rung = {"POS-0001": datetime(2026, 11, 27, 13, 5, 9, 120000), "POS-0002": datetime(2026, 12, 1, 9, 0),
+                       "POS-0004": None}
+        result = run(self.settings, source)
+        self.assertEqual(result["status"], "success", result)
+        # 0002 was rung in December: it stays on AutoCount's 29 November. 0004 has no time: 18 November.
+        self.assertEqual(self.till_days(), {"POS-0001": 27, "POS-0002": 29, "POS-0003": 25, "POS-0004": 18})
+        lines = read_gz_csv(self.tmp / "archive" / "lines" / "ac2_sales_lines_2026-11.csv.gz")
+        self.assertEqual({r["doc_date"] for r in lines if r["doc_no"] == "POS-0001"}, {"2026-11-23"})
+        self.assertEqual([c for c in source.check_calls if c[0] == "till_times"],
+                         [("till_times", datetime(2026, 10, 1), datetime(2027, 1, 1))], "one read, every reported month")
+        till = self.finance("sales_margin_feed.json")["till_days"]
+        self.assertEqual((till["receipts"], till["moved"], till["without_time"], len(till["rung_in_another_month"])), (4, 1, 1, 1))
+        manifest = json.dumps(self.finance("latest_manifest.json"))
+        self.assertIn("rung in another month", manifest)
+        self.assertNotIn("POS-0", manifest, "no document number in the manifest")
+
+    def test_a_kept_month_gets_the_ring_days_too_and_is_not_read_again(self):
+        source = FakeSource()
+        self.assertEqual(run(self.settings, source)["status"], "success")
+        for now in (datetime(2027, 1, 20, 2, 40, tzinfo=SGT), datetime(2027, 2, 20, 2, 40, tzinfo=SGT),
+                    datetime(2027, 2, 21, 2, 40, tzinfo=SGT)):
+            source = FakeSource(rows=source.rows, now=now)
+            source.rung = {"POS-0001": datetime(2026, 11, 27, 13, 5)}
+            result = run(self.settings, source)
+        self.assertIn("2026-11", result["months_kept"], result)
+        self.assertNotIn(datetime(2026, 11, 1), {c[1] for c in source.calls})
+        self.assertEqual(self.till_days()["POS-0001"], 27)
+
+    def test_a_number_two_receipts_share_and_a_missing_time_are_left_out(self):
+        at = datetime(2026, 11, 27, 13, 5)
+        rows = [{"DocNo": "POS-1", "CreatedTime": at}, {"DocNo": "POS-2", "CreatedTime": at}, {"DocNo": "POS-2", "CreatedTime": None},
+                {"DocNo": "POS-3", "CreatedTime": None}]
+        self.assertEqual(ext.till_times(rows), {"POS-1": "2026-11-27T13:05:00"})
+
+    def test_tills_off_read_no_times(self):
+        self.settings["extract"]["include_pos"] = False
+        source = FakeSource()
+        self.assertEqual(run(self.settings, source)["status"], "success")
+        self.assertFalse([c for c in source.check_calls if c[0] == "till_times"])
+        self.assertIsNone(self.finance("sales_margin_feed.json")["till_days"])
+
+    def test_a_failed_read_stops_the_run(self):
+        class Broken(FakeSession):
+            def read_check(self, key, params):
+                if key == "till_times":
+                    raise ext.SourceReadError("SQL read failed")
+                return super().read_check(key, params)
+        source = FakeSource()
+        source.open_session = lambda: Broken(source)
+        result = run(self.settings, source)
+        self.assertEqual((result["status"], result["failure_class"]), ("failed", ext.FAILURE_SOURCE))
+        self.assertEqual(list((self.tmp / "finance").glob("sales_*")), [])
+
+    def test_the_query_reads_the_number_and_ring_time_of_standing_receipts(self):
+        text, markers = ext.CHECK_QUERIES["till_times"]
+        ext.assert_read_only(text)
+        self.assertEqual((markers, re.findall(r"(>=|<) \?", text)), (2, [">=", "<"]))
+        self.assertTrue(text.startswith("SELECT p.DocNo, p.CreatedTime FROM dbo.Pos AS p WHERE p.Cancelled = N'F' AND p.DocDate"))
 
 
 class AlertTests(unittest.TestCase):
