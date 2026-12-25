@@ -1249,6 +1249,17 @@ class OrdersOfEveryChannel(unittest.TestCase):
         self.assertEqual(plain[1:], [["AutoCount", "NEW-ORDER", "2026-11"], ["SiteGiant", "PART-RETURN", "2026-10"]], "still found, after it")
         self.assertEqual(sign, [["Other", "#90001", "2026-10"]])
 
+    def test_the_id_on_an_order_card_brings_that_order_among_the_cards(self):
+        """#520 row 172: the card of an order that only AutoCount has is headed with AutoCount's own ID, and the page shows 20 cards."""
+        fx = AllOrders()
+        next(o for m in fx.feed["months"] for o in m["orders"] if o["mp_order_id"] == "OLD-AUGUST")["order_id"] = "90001"
+        longer = ["261190001%02d" % i for i in range(25)]
+        for i, number in enumerate(longer):
+            fx.invoice("Lazada", number, "IV-LONG-%02d" % i, "2026-11-12", [["CAP-ONE", "Made-up Cap", 1, 60.0, 20.0, -6.0, -9.0, 0]])
+        got = [x[1] for x in fx.run({"fn": "find", "query": "90001"})[0]]
+        self.assertEqual(got[:2], ["#90001", "OLD-AUGUST"], "after the order whose own number it is, before the longer numbers")
+        self.assertEqual(sorted(got[2:]), longer)
+
     def test_without_the_file_the_page_is_as_before_and_says_so_in_one_line(self):
         calls = [{"fn": "html", "month": "2026-10", "channel": c, "sel": {"tab": "items", "open": "CAP-ONE"}} for c in ("all", "shopify")] + [{"fn": "topHtml", "from": "2026-10-01", "to": "2026-10-31", "sel": {"open": {"g|CAPS": True}, "openP": {"g|CAPS|I|CAP-ONE": True}}}]
         plain = self.fx.run(*calls, docs=None)
