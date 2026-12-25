@@ -2,7 +2,7 @@
 
 Tool: `autocount-item-probe/xb_item_probe.py` and its AutoCount bridge `ac2_item_probe_bridge.ps1`. It builds on the [AP poster](../../autocount-ap-poster/README.md)'s settings, login, DLL pin and refusal code.
 
-**Status: run once on the test book (24 Dec 2026).** That run proved 15 fields, the refusal of a duplicate code and the delete. Item group, item type and unit came back as `default`: AutoCount had filled in the same values by itself. The order below, which tells the two apart, has only run offline, with fake data and stand-in DLLs. The probe works on the test book `AED_TESTINGAPI` and has no live switch. The item sync itself (product sheet to AutoCount) is not built; this probe answers the questions it depends on.
+**Status: passed on the test book (24 Dec 2026, second run, with the order below).** Every field is proved, group, type and unit included; for `Rate`, AutoCount's own value is enough. AutoCount refuses a duplicate code, and the delete works. The first run that day could not tell a group, type or unit that was sent from one that AutoCount filled in by itself; the order below can. No code in these runs had a blank at its start or end. The probe works on the test book `AED_TESTINGAPI` and has no live switch. The item sync itself (product sheet to AutoCount) is not built; this probe answers the questions it depends on.
 
 ## What it does
 
@@ -178,7 +178,7 @@ The rows can hold real item codes and descriptions from the test book: keep them
 
 | `outcome` | Meaning for the item sync |
 | --- | --- |
-| `proved` | set through the API and read back the same, and AutoCount did not fill in that value by itself in the first item. `set` names the member (`property:...` or `udf:...`) |
+| `proved` | set through the API and read back the same, and AutoCount did not fill in that value by itself in the first item. A blank at the end of a code is ignored, as in AutoCount's database; a blank at the start that is lost reads as `reads_back_different`. `set` names the member (`property:...` or `udf:...`) |
 | `default` | AutoCount fills in the same value by itself, so the setter is not proved. Enough for `Rate` only |
 | `reads_back_different` | the API took the value and stored something else. For group, type or unit, AutoCount may have kept its own value |
 | `not_set` | nothing took it. `set` says why: `no_member`, `read_only` or `refused` (with the refusal) |

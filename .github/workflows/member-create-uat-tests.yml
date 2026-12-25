@@ -352,6 +352,14 @@ on:
       - "n8n-workflows/reorder_levels_read.workflow.json"
       - "tests/test_restock_list.py"
       - "tests/test_reorder_levels_read_workflow.py"
+      # The checked order list to paste into AutoCount (#546): its script, installer, example settings, runbook, staff
+      # guide and offline tests (made-up orders, items and prices, temp folders). Exact entries.
+      - "scripts/order_paste_list.py"
+      - "scripts/install_order_paste_list_task.ps1"
+      - "config/order_paste_list.example.json"
+      - "docs/order_paste_list.md"
+      - "docs/order_paste_list_staff_guide.md"
+      - "tests/test_order_paste_list.py"
       # Shared Ask Claude engine for the dashboards (#246 Hub L2). The Windows suite runs
       # tests/test_xb_ask.py (Node over fake pages, fake tools and a scripted fake Claude). Exact entries.
       - "dashboards/shared/xb_ask.js"
