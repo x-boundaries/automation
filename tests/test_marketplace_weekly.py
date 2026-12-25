@@ -550,7 +550,13 @@ class FileCheckTest(WeeklyCase):
 
     def test_no_receipt_or_a_broken_one(self):
         self.incoming("pulled_files.json").unlink()
-        self.stops("no_files")
+        self.stops("list_missing")
+        self.command("check-files", "--files", str(self.dir / "nowhere"), expect=1)
+        self.assertIn("(incoming_missing)", self.said)
+        (self.dir / "empty").mkdir()
+        (self.dir / "empty" / "desktop.ini").write_text("", encoding="utf-8")  # Windows puts it there by itself
+        self.command("check-files", "--files", str(self.dir / "empty"), expect=1)
+        self.assertIn("(no_files)", self.said)
         self.incoming("pulled_files.json").write_text("{", encoding="utf-8")
         self.stops("receipt_invalid")
         for change in ({"schema": "x"}, {"files": []}, {"files": [{**self.entries[0], "name": "../x.zip"}]}, {"files": [{**self.entries[0], "on_screen": "9"}]},

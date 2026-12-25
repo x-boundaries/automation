@@ -117,6 +117,15 @@ class EmailTest(unittest.TestCase):
             for text in (event["what"], "14 Dec 2026", "Shopee payments 2026-11", step):
                 self.assertIn(text, mail["text"])
 
+    def test_a_file_named_after_another_system_is_no_reason_to_refuse_the_email(self):
+        events = [daily.Alerts.failure("receives_wrong_day", f"stock-receives-{name}-20991231.csv", DAY) for name in ("COURIER", "AC2-STOCK", "XB05")]
+        for found in self.emails(*events):
+            self.assertIn("20991231.csv", found["mail"]["text"])
+
+    def test_two_results_are_never_folded_into_one_email(self):
+        runs = [{**result(), "run": run} for run in ("0003-20261228", "0004-20261228")]
+        self.assertEqual([r["out"][0]["json"]["key"] for r in self.emails(*runs)], ["result:0003-20261228", "result:0004-20261228"])
+
     def test_a_changed_figure(self):
         month = {**CHANGE, "channel": "Lazada", "month": "2026-10", "orders": 1, "month_confirmed": 1000000, "month_now": 1234567}
         (found,) = self.emails(result([CHANGE, month]))

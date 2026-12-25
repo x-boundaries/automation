@@ -47,8 +47,8 @@ EMAIL_KEYS = {"webhook_url", "auth_header_name", "secret_credential_target", "ti
 NOTHING_DUE = "nothing_due"
 NOT_EMAILED = ("autocount_missing", "autocount_failed", "autocount_old", "autocount_incomplete")  # the nightly extract sends its own
 # What a person can put right with a new set of files. Every other failure is for whoever looks after the job.
-ABOUT_THE_FILES = ("receipt_invalid", "set_incomplete", "file_missing", "file_incomplete", "file_unreadable", "wrong_report", "empty_report",
-                   "wrong_month", "rows_differ", "fewer_rows", "returns_missing", "old_export", "already_used")
+ABOUT_THE_FILES = ("list_missing", "receipt_invalid", "set_incomplete", "file_missing", "file_incomplete", "file_unreadable", "wrong_report",
+                   "empty_report", "wrong_month", "rows_differ", "fewer_rows", "returns_missing", "old_export", "already_used")
 ABOUT_THE_GOODS_LIST = ("receives_missing", "receives_wrong_day")  # it comes from AutoCount; `fewer_rows` can be about it too
 
 
@@ -67,8 +67,8 @@ def newest_due_day(today):
 @dataclass
 class State:
     visited_on: date = None  # the last day on which a set was used
-    failed_on: list = field(default_factory=list)  # the mornings that failed since then
-    failure_told: bool = False
+    failed_on: dict = field(default_factory=dict)  # {code: the mornings that ended with it since then}
+    failures_told: list = field(default_factory=list)  # the codes among them that had their email
     told_run: str = None  # everything the good runs up to this one changed is told, or waits below
     emails: list = field(default_factory=list)  # alerts that n8n has not taken yet, oldest first
 
@@ -81,17 +81,33 @@ class State:
             return cls()
         try:
             raw = weekly._json(data)
-            if raw.pop("schema") != STATE_SCHEMA or not isinstance(raw["emails"], list) or type(raw["failure_told"]) is not bool:
+            if raw.pop("schema") != STATE_SCHEMA or not all(isinstance(raw[key], list) for key in ("emails", "failures_told")):
                 raise ValueError
             raw["visited_on"] = raw["visited_on"] and date.fromisoformat(raw["visited_on"])
-            raw["failed_on"] = [date.fromisoformat(day) for day in raw["failed_on"]]
+            raw["failed_on"] = {code: [date.fromisoformat(day) for day in days] for code, days in raw["failed_on"].items()}
             return cls(**raw)
         except (AttributeError, KeyError, TypeError, ValueError):
             raise weekly.JobError("work_folder_error", "state.json") from None
 
     def save(self, path):
-        weekly._write_json(path, {"schema": STATE_SCHEMA, "visited_on": self.visited_on and str(self.visited_on), "failed_on": list(map(str, self.failed_on)),
-                                  "failure_told": self.failure_told, "told_run": self.told_run, "emails": self.emails})
+        weekly._write_json(path, {"schema": STATE_SCHEMA, "visited_on": self.visited_on and str(self.visited_on),
+                                  "failed_on": {code: list(map(str, days)) for code, days in self.failed_on.items()},
+                                  "failures_told": self.failures_told, "told_run": self.told_run, "emails": self.emails})
+
+    def failed_mornings(self):
+        return sorted({day for days in self.failed_on.values() for day in days})
+
+    def fail(self, code, day):
+        """Since when, if this failure needs its email now, else None: on the second morning that fails, and again for each other code on its own second."""
+        self.failed_on[code] = sorted({*self.failed_on.get(code, []), day})
+        mornings = self.failed_on[code] if self.failures_told else self.failed_mornings()
+        if len(mornings) < 2 or code in self.failures_told or code in NOT_EMAILED:
+            return None
+        self.failures_told.append(code)
+        return mornings[0]
+
+    def nothing_failed(self):
+        self.failed_on, self.failures_told = {}, []
 
 
 # ---------------------------------------------------------------------------------------------
@@ -105,6 +121,9 @@ class Alerts:
     def failure(code, where, since):
         goods_list = code in ABOUT_THE_GOODS_LIST or (code, where) == ("fewer_rows", weekly.RECEIVES)
         kind = "goods_list_not_used" if goods_list else "files_not_used" if code in ABOUT_THE_FILES else "job_stopped"
+        a_list = weekly.StockReceives.NAMES.fullmatch(where)
+        if a_list:  # the rest of its name can be anything, and n8n refuses an email that names another system
+            where = f"{a_list[1]}.csv"
         where = where if re.fullmatch(r"[A-Za-z0-9 ,._-]{0,60}", where) else ""
         return {"schema": ALERT_SCHEMA, "kind": kind, "test": False, "code": code, "what": weekly.CODES[code][1], "where": where, "since": str(since)}
 
@@ -199,24 +218,25 @@ class DailyJob:
         state.save(path)
         code, where = NOTHING_DUE, ""
         if state.visited_on is None or state.visited_on < newest_due_day(today):
-            code, where = self._visit()
+            code, where, visited_on = self._visit()
         try:
             self._tell_results(state)
         except weekly.JobError as error:
             code, where = error.code, error.where
         if code in ("done", "hub_caught_up"):
-            state.visited_on, state.failed_on, state.failure_told = today, [], False
+            state.visited_on = visited_on
+            state.nothing_failed()
         elif code == "no_new_files":  # somebody took the bad set away, so nothing is wrong any more
-            state.failed_on, state.failure_told = [], False
+            state.nothing_failed()
         elif code != NOTHING_DUE:
-            state.failed_on = sorted({*state.failed_on, today})
-            if len(state.failed_on) > 1 and not state.failure_told and code not in NOT_EMAILED:
-                state.emails.append(Alerts.failure(code, where, state.failed_on[0]))
-                state.failure_told = True
+            since = state.fail(code, today)
+            if since:
+                state.emails.append(Alerts.failure(code, where, since))
         state.save(path)
-        while state.emails and self._email.was_sent(state.emails[0]):
-            state.emails.pop(0)
-            state.save(path)
+        for event in list(state.emails):  # one that n8n always refuses does not hold back the next
+            if self._email.was_sent(event):
+                state.emails.remove(event)
+                state.save(path)
         return code, where
 
     def _last_id(self):
@@ -226,10 +246,13 @@ class DailyJob:
             return None  # the visit says what is wrong with it
 
     def _visit(self):
-        """How the weekly job ended on the files that are there."""
+        """(code, where, the day of its good run): how the weekly job ended on the files that are there.
+
+        When only the Hub got an earlier result, that day is not today, and today's visit still waits for its set.
+        """
         job = weekly.WeeklyJob(self._settings, self._now)
         outcome = job.run(None, None, False, True) if self._new_files() else job.without_files()
-        return outcome.code, outcome.where
+        return outcome.code, outcome.where, outcome.good and outcome.good.made_on
 
     def _new_files(self):
         """Whether the incoming folder has a set that no good run read whole. One that cannot be read is new: the run says what is wrong."""
@@ -262,7 +285,7 @@ class DailyJob:
         record = last.record if last else {}
         weekly._write_json(self._folder / STATUS_FILE, {
             "schema": STATUS_SCHEMA, "finished_at": self._now.strftime("%Y-%m-%dT%H:%M:%S+08:00"), "code": code, "exit": _exit(code),
-            "failed_mornings": len(state.failed_on),
+            "failed_mornings": len(state.failed_mornings()),
             "good_set_of": record.get("pulled_on") or (last and str(last.exported.date())),
             "sign_in_needed": False,  # for the route that signs in by itself (#520 row 91)
             "emails_waiting": len(state.emails), "old_files_left": not cleaned})

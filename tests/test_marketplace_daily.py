@@ -139,6 +139,25 @@ class MorningTest(DailyCase):
         self.assertEqual(self.hub.read_bytes(), (self.dir / "work" / "runs" / "0002-20261214" / self.hub.name).read_bytes())
         self.morning("2026-12-17", "nothing_due")
 
+    def test_a_morning_that_only_gave_the_hub_an_earlier_result_is_not_the_visit(self):
+        """A person's run on Friday did not reach the Hub. Monday's visit still waits for its own set."""
+        self.started()
+        self.pull("2026-12-14")
+        self.morning("2026-12-14", "done")
+        self.pull("2026-12-18")
+        self.hub.rename(self.dir / "away.json")
+        self.command("run", expect=1)
+        (self.dir / "away.json").rename(self.hub)
+        self.read_on = "2026-12-21"
+        self.nightly()
+        self.morning("2026-12-21", "hub_caught_up")
+        self.assertEqual(self.state()["visited_on"], "2026-12-18")
+        self.pull("2026-12-21")  # put there after the job looked
+        self.read_on = "2026-12-22"
+        self.nightly()
+        self.morning("2026-12-22", "done")
+        self.assertEqual(self.runs()[-1], "0004-20261222")
+
     def test_a_second_run_at_the_same_time_changes_nothing(self):
         self.started()
         self.pull("2026-12-14")
@@ -185,6 +204,43 @@ class FailureEmailTest(DailyCase):
         self.assertEqual(self.morning("2026-12-15", "no_new_files"), [])
         self.assertEqual(self.daily_status()["failed_mornings"], 0)
 
+    def test_files_without_their_list_are_a_failure(self):
+        """The list was forgotten, or saved as a text file by an editor that hides the ending."""
+        self.started()
+        told, receipt = [], self.dir / "incoming" / "pulled_files.json"
+        for day in ("2026-12-14", "2026-12-15", "2026-12-16"):
+            self.pull(day)
+            receipt.replace(receipt.with_name("pulled_files.json.txt") if day == "2026-12-15" else self.dir / "away")
+            told.append([(e["kind"], e["code"], e["since"]) for e in self.morning(day, "list_missing")])
+        self.assertEqual(told, [[], [("files_not_used", "list_missing", "2026-12-14")], []])
+        for path in receipt.parent.iterdir():
+            path.unlink()
+        self.morning("2026-12-17", "no_new_files")
+
+    def test_a_folder_that_is_not_there_is_a_failure(self):
+        """The path or the drive is wrong, so no new export would help."""
+        self.started()
+        (self.dir / "incoming").rename(self.dir / "away")
+        told = []
+        for self.read_on in ("2026-12-14", "2026-12-15"):
+            self.nightly()
+            told.append([(e["kind"], e["code"]) for e in self.morning(self.read_on, "incoming_missing")])
+        self.assertEqual(told, [[], [("job_stopped", "incoming_missing")]])
+
+    def test_another_failure_has_its_own_email_on_its_second_morning(self):
+        self.failing("2026-12-14", "2026-12-15")
+        told = []
+        with mock.patch.object(weekly.marketplace_match, "run_sales", side_effect=weekly.marketplace_match.MatchError("x")):
+            for day in ("2026-12-16", "2026-12-17", "2026-12-18"):
+                self.pull(day)
+                told.append([(e["kind"], e["code"], e["since"]) for e in self.morning(day, "match_stopped")])
+        self.assertEqual(told, [[], [("job_stopped", "match_stopped", "2026-12-16")], []])
+        self.assertEqual(self.daily_status()["failed_mornings"], 5)
+        for day in ("2026-12-19", "2026-12-20"):  # the first one comes back: it was told
+            self.pull(day)
+            self.broken_set()
+            self.assertEqual(self.morning(day, "file_incomplete"), [])
+
     def test_a_set_that_cannot_be_read_is_not_the_same_as_no_set(self):
         self.started()
         self.pull("2026-12-14")
@@ -227,7 +283,7 @@ class FailureEmailTest(DailyCase):
             self.pull(day)
             self.receives("20291220")
             told = self.morning(day, "receives_wrong_day")
-        self.assertEqual([(e["kind"], e["where"]) for e in told], [("goods_list_not_used", "stock-receives-FAKE-20291220.csv")])
+        self.assertEqual([(e["kind"], e["where"]) for e in told], [("goods_list_not_used", "20291220.csv")])
         for code, where, kind in (("receives_missing", "", "goods_list_not_used"), ("fewer_rows", weekly.RECEIVES, "goods_list_not_used"),
                                   ("fewer_rows", "returns", "files_not_used")):
             self.assertEqual(daily.Alerts.failure(code, where, date(2026, 12, 14))["kind"], kind, (code, where))
@@ -277,6 +333,16 @@ class ResultEmailTest(DailyCase):
         self.assertEqual([event["run"] for event in self.morning("2026-12-29", "nothing_due")], ["0003-20261228"])
         self.assertEqual(self.daily_status()["emails_waiting"], 0)
         self.assertEqual(self.morning("2026-12-30", "nothing_due"), [])
+
+    def test_an_alert_that_n8n_always_refuses_does_not_hold_back_the_next(self):
+        take = self.post
+        self.post = lambda url, headers, body, timeout: take(url, headers, body, timeout) and (400 if json.loads(body)["kind"] == "result_changed" else 200)
+        self.assertEqual(len(self.change()), 1)
+        for day, told in (("2027-01-04", ["result_changed"]), ("2027-01-05", ["result_changed", "files_not_used"]), ("2027-01-06", ["result_changed"])):
+            self.pull(day)
+            self.broken_set()
+            self.assertEqual([e["kind"] for e in self.morning(day, "file_incomplete")], told)
+            self.assertEqual([e["kind"] for e in self.state()["emails"]], ["result_changed"])
 
     def test_a_missing_secret_loses_nothing(self):
         self.confirmed()
@@ -370,6 +436,13 @@ class CleanUpTest(DailyCase):
         self.morning("2028-01-10")
         self.assertEqual(self.raw(), ["0003-20261221", "0004-20261228"])
         self.assertEqual(self.kept(), results)
+
+    def test_copies_whose_run_has_the_record_of_another_run_are_left_alone(self):
+        self.three_runs()
+        path = self.dir / "work" / "runs" / "0002-20261214" / "run.json"
+        path.write_text(path.read_text(encoding="utf-8").replace("0002-20261214", "0001-20261207"), encoding="utf-8")
+        self.morning("2027-03-15", "no_new_files")
+        self.assertEqual(self.raw(), ["0002-20261214", "0003-20261221", "0004-20261228"])
 
     def test_what_the_job_did_not_make_is_left_alone(self):
         self.three_runs()

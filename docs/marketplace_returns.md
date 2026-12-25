@@ -438,9 +438,11 @@ The screen has one plain sentence and a code. Exit code 0 is done, 1 not done, 2
 | Code | What to do |
 | --- | --- |
 | `no_files`, `receipt_invalid`, `set_incomplete`, `file_...`, `wrong_report`, `wrong_month`, `empty_report`, `rows_differ`, `fewer_rows`, `old_export`, `already_used` | Export again and put a new set there |
+| `list_missing` | The files are there without `pulled_files.json`. Put it there under exactly that name. Windows can hide a second ending, as in `pulled_files.json.txt` |
+| `incoming_missing` | The path of `incoming_folder` is wrong, or the folder or its drive is gone |
 | `fewer_rows: stock receives` | Read the whole list of goods received from AutoCount again, from 1 August 2026 |
 | `receives_missing` | Put the list of goods received back into its folder, with its day in the name |
-| `receives_wrong_day` | Give the named list the day it was made in its name, as in `-20261228.csv` |
+| `receives_wrong_day` | Give that list the day it was made in its name, as in `-20261228.csv`. The screen has its whole name, the email only the end of it |
 | `returns_missing` | `last_stop.txt` has the ends of the order and return numbers. Export the whole list again, every page of it. When a return is really gone from SiteGiant, find out what became of that order, make a run by hand, and give it with `start-from`. It says how many returns of the last run are not on the list. No option skips this check |
 | `wrong_returns` | Give `start-from` the return list that the run by hand read, unchanged |
 | `old_export: returns` after `start-from` | That run by hand is older than the last good run: its return list was exported before the newest file of that run. Nothing was changed. Give a newer run by hand, or none. A run by hand on the same files as the last good run is taken when their return list was exported last |
@@ -474,7 +476,11 @@ The screen has one plain sentence and a code. Exit code 0 is done, 1 not done, 2
 
 **A visit is due** on Mondays, on the 2nd, and on the 38th day after a month ended, when that month can become Confirmed. It stays due until a new set of files was used, so the next morning makes up for a failure or a PC that was off.
 
-**What it does then:** it runs [the weekly job](#the-weekly-job) on the set in `incoming_folder`. **It does not fetch the files.** Until the step that fetches them is built, somebody puts a set there, and a new [list of goods received back](#the-list-of-goods-received-back) with it. A morning without a new one is no failure: the code is `no_new_files`, nobody is emailed, and the visit stays due.
+**What it does then:** it runs [the weekly job](#the-weekly-job) on the set in `incoming_folder`. **It does not fetch the files.** Until the step that fetches them is built, somebody puts a set there, and a new [list of goods received back](#the-list-of-goods-received-back) with it. A morning with an empty folder, or only a set that was used before, is no failure: the code is `no_new_files`, nobody is emailed, and the visit stays due.
+
+**When to export:** on the day of the visit, or at most three days before it (`max_files_age_days`). A set that waits longer for the next visit is refused as `old_export`.
+
+**When only the Hub was behind** (`hub_caught_up`), the day of the run that made the result counts as the visit, not the morning that copied it. A visit that was due after that run stays due.
 
 | Command | What it does |
 | --- | --- |
@@ -495,9 +501,10 @@ It sends nothing when all is well. The subject begins with `[ Marketplace Net Sa
 | Job Stopped | It failed on two mornings for another reason | See [When it does not finish](#when-it-does-not-finish) |
 | SiteGiant Needs You to Sign in Again | Not yet. It is for the step that will fetch the files by itself | Sign in |
 
-- **A failure is told once,** on its second morning, because most are over by then. After a good run the next failure is a new one.
+- **A failure is told once,** on its second morning, because most are over by then. When the job then fails with another code, that one gets its own email, once, on its own second morning. After a good run the next failure is a new one.
 - **No email about AutoCount's files** (`autocount_...`): the nightly extract sends its own. The health check shows the failed run.
-- **An email that n8n did not take** is kept and sent the next morning. When the PC stops right after one was sent, it can come twice.
+- **An email that n8n did not take** is kept and sent the next morning. One that n8n refuses does not hold back the others. When the PC stops right after one was sent, it can come twice.
+- **When n8n answers later than `timeout_seconds`,** the job takes the email as not sent, although it was. The same email then comes every morning, and the health check shows `alert_send_failed`. Set `timeout_seconds` higher, at most 60.
 - **A run started by hand counts too:** the next morning tells what it changed. What was there before the first morning is not told.
 - **The jump is not told** after a run by hand that was given with `start-from`, because that run has no such number to compare with.
 - **`<month> can settle now` gets no email.** It is on the screen and in `last_run_status.json`. The step that will fetch the files by itself will fetch that month too.
@@ -528,7 +535,7 @@ Steps A1 to A3 come first. Each step needs the owner's OK.
 
 | Step | Do | Undo |
 | --- | --- | --- |
-| B1 | n8n: update `XB Ops Alert Email` with the export that knows `NET-SALES` (backup and drift check first). Import `marketplace_net_sales_alert.workflow.json`, set its two placeholders and its own Header Auth credential, and publish it. Put the same secret into the Windows Credential Manager of the task's user, and fill in the `email` block. `check-settings`, then `send-test`: n8n takes 5 of 5, and five test emails arrive | Unpublish the alert workflow. Put the sender's backup back |
+| B1 | n8n: update `XB Ops Alert Email` with the export that knows `NET-SALES` (backup and drift check first). Import `marketplace_net_sales_alert.workflow.json`, set its two placeholders and its own Header Auth credential, and publish it. Put the same secret into the Windows Credential Manager of the task's user, and fill in the `email` block. `check-settings`, then `send-test`: n8n takes 5 of 5, and five test emails arrive. Note in the record of this step how many seconds n8n took for the five: a fifth of that is one email, and `timeout_seconds` must be well above it | Unpublish the alert workflow. Put the sender's backup back |
 | B2 | Dry run, then register the task from a pinned clone: `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install_marketplace_daily_task.ps1 -PythonExe <python.exe> -UserId <PC\user> -ConfigPath <settings file> -DryRun`, and again without `-DryRun`. It is registered switched off. Add `Marketplace Net Sales` to `known_tasks` of the daily health check in the same sitting | Remove the task |
 | B3 | Put a new set of files there and run it once by hand: `python scripts\marketplace_daily.py run --config <settings file>`. On a day without a visit due the first run counts as due all the same. Look at the Hub as in A3, and at `daily/last_run_status.json` | `undo-hub-copy` |
 | B4 | Switch the task on. The same day set the health check's row to `on` ([step HM2](daily_health_check.md#marketplace-net-sales)). The next morning: last result 0 | Switch the task off, and the row to `off` |

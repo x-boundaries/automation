@@ -89,6 +89,8 @@ CODES = {
     "not_a_result": (1, "That folder does not hold the result of a monthly run."),
     "wrong_returns": (1, "That is not a return list that the run by hand read."),
     "no_files": (1, "There is no set of files in the folder."),
+    "list_missing": (1, "There are files in the folder, but their list pulled_files.json is not there or cannot be opened."),
+    "incoming_missing": (1, "The folder for the files from SiteGiant is not there or cannot be opened."),
     "receipt_invalid": (1, "The list of the files is not right."),
     "set_incomplete": (1, "The set must have Shopee's and Lazada's report of the three months and the return list, each once."),
     "file_missing": (1, "A file on the list is not in the folder."),
@@ -407,11 +409,18 @@ class PulledFiles:
         try:
             data = (self._folder / RECEIPT_FILE).read_bytes()
         except OSError:
-            raise JobError("no_files") from None
+            raise JobError(self._why_no_list()) from None
         try:
             self.pulled_on, self.files = self._read(_json(data))
         except (AttributeError, KeyError, TypeError, ValueError, ms.StatementError):
             raise JobError("receipt_invalid") from None
+
+    def _why_no_list(self):
+        try:
+            there = any(p.name.lower() not in ("desktop.ini", "thumbs.db") for p in self._folder.iterdir())  # Windows makes these two
+        except OSError:
+            return "incoming_missing"
+        return "list_missing" if there else "no_files"
 
     def _read(self, raw):
         if set(raw) != {"schema", "pulled_on", "files"} or raw["schema"] != RECEIPT_SCHEMA or not raw["files"]:
@@ -638,6 +647,7 @@ class GoodRun:
             self.reported = marketplace_sales.Reported.load(self._file(REPORTED_FILE).decode("utf-8"))
             self.returns = {(order, number) for order, number in self.record["returns"]}
             self.exported = datetime.fromisoformat(self.record["exported"])  # the newest file of SiteGiant it is known to have read
+            self.made_on = datetime.fromisoformat(self.record["made_at"]).date()
             if self.record["schema"] != RUN_SCHEMA or self.record["run"] != self.id:
                 raise ValueError
         except (OSError, KeyError, TypeError, ValueError, ms.StatementError):

@@ -2169,7 +2169,6 @@ COURIER_SIGN_IN_SENTENCE = "The courier portal needs the owner to sign in again 
 COURIER_NOTE = "Not watched: 14 jobs. " + RULE
 
 
-@unittest.skipUnless(shutil.which("node"), "a Node runtime is required to execute the committed Code nodes")
 def marketplace_event(records=None, **changes):
     """The real checker's event with the marketplace job `on` and its status file changed."""
 
@@ -2177,6 +2176,7 @@ def marketplace_event(records=None, **changes):
     return checker_event(obs, records=records, expected=dict(settings()["expected"], marketplace_net_sales="on"))
 
 
+@unittest.skipUnless(shutil.which("node"), "a Node runtime is required to execute the committed Code nodes")
 class MarketplaceNetSalesEmailTests(unittest.TestCase):
     """#520 row 90: the marketplace job from the real checker, through Validate, Judge and the sender."""
 
@@ -2215,7 +2215,16 @@ class MarketplaceNetSalesEmailTests(unittest.TestCase):
             next(e for e in event["jobs"] if e["job"] == "marketplace_net_sales")["detail"] = detail
             self.assertEqual(validate(event), [{"valid": False, "reason": "HEALTH_DETAIL"}])
 
+    def test_dead_man_retry_names_the_marketplace_job(self):
+        row = {"date": "2026-11-20", "kind": "check", "verdict": "WARN", "watched": 14, "problems": 1,
+               "fail_jobs": "", "warn_jobs": "marketplace_net_sales", "email": "send_failed", "code": ""}
+        (result,) = run_cases([{"workflow": str(WORKFLOW), "node": DEADMAN, "items": [row], "now_ms": DeadManTests.AT}])
+        self.assertTrue(result["ok"], result)
+        self.assertIn("WARN  Marketplace net sales. Next: forward this email to Claude.",
+                      result["out"][0]["json"]["mail"]["lines"])
 
+
+@unittest.skipUnless(shutil.which("node"), "a Node runtime is required to execute the committed Code nodes")
 class CourierStatementsEmailTests(unittest.TestCase):
     """#342 S2: the courier statements job from the real checker, through Validate, Judge and the sender."""
 
