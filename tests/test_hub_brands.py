@@ -6,6 +6,7 @@ checked against the per-item sales file, a second way to the same figure. No net
 """
 
 import gzip
+import html
 import json
 import random
 import re
@@ -268,7 +269,7 @@ const D = process.argv[1], HM = require(D + '/hub/hub_metrics.js'), HB = require
 const esc = (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => {
   const job = JSON.parse(s), before = JSON.stringify(job.days);
-  const read = job.net === 'loading' ? undefined : job.net === 'missing' ? { block: null, why: 'missing' } : job.net ? M.items(job.net, M.parse(job.net)) : { block: null, why: '' }, sh = M.shared(job.days, job.feed, read);
+  const read = job.net === 'missing' ? { block: null, why: 'missing' } : job.net ? M.items(job.net, M.parse(job.net)) : { block: null, why: '' }, sh = M.shared(job.days, job.feed, read);
   const model = HM.parseItemDays(sh.days), ts = TS.parseItemDays(sh.days), rows = HB.rows(sh.days, model), cat = HB.catalogue(ts.items, null), day = TS.dayNum, open = new Set(job.all || []);
   const ui = { esc, tbar: (t, r) => '<div class="tbar">' + (t ? '<h3>' + t + '</h3>' : '') + (r || '') + '</div>', moreBtn: (k) => '<button data-more="' + k + '">', moreCls: () => '', shortCls: () => ' rows-short', allBtn: (k, n) => '<button data-showall="' + k + '">Show all ' + n + '</button>', isAll: (k) => open.has(k),
     cls: (v) => (v < 0 ? ' neg' : ''), arrow: (c) => (c == null ? 'no %' : (c * 100).toFixed(1) + '%'), seg: () => '<seg>', guide: () => N.guide(W.GUIDES.itemMargin, 'itemGuide'), time: (t) => t };
@@ -283,9 +284,11 @@ let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => {
     if (c.fn === 'top') return top(c);
     if (c.fn === 'topSnap') return TS.chatSnapshot(top(c), ts, {});
     if (c.fn === 'topHtml') { const v = top(c); return TS.html(v, Object.assign({ groupBy: 'category', sort: 'units', dir: -1, open: {}, openP: {}, channels: 'All' }, c.sel), Object.assign({}, ui, { under: () => HB.under(HB.facts(rows, sh, inTop(v)), ui), panel: (p) => HB.panel(rows, sh, Object.assign(inTop(v), { codes: p.skus.map((x) => x.code), id: 'top|' + p.key, order: c.order, channels: HB.channels(model, job.feed.platforms) }), ui) })); }
+    if (c.fn === 'topFile') { const v = top(c); return HB.fileParts(rows, sh, Object.assign(inTop(v), { codes: v.groups.flatMap((g) => g.products.flatMap((p) => p.skus.map((x) => x.code))) })); }
     if (c.fn === 'guide') return N.guide(W.GUIDES.itemMargin, 'itemGuide');
     const v = HB.view({ model, rows, shared: sh, catalogue: cat, raw: job.feed, month: c.month, channel: c.channel, compare: true });
     if (c.fn === 'html') return HB.html(v, c.sel || {}, ui);
+    if (c.fn === 'file') return v.file(c.table, c.sel || {});
     if (c.fn === 'snapshot') return HB.snapshot(v, HB.itemRows(v, {}).flatMap((r) => Array(c.times || 1).fill(r)), 60);
     return v;
   });
@@ -512,6 +515,60 @@ class OneFigure(unittest.TestCase):
             self.assertIn("2 returned, 1 not seen back in stock", h)
 
 
+class ExcelFile(unittest.TestCase):
+    """#520 row 130: an Excel file of Top sellers or of Items and brands stands on its own."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.fx = MadeUp()
+
+    def cells(self, orders, *names):
+        at = [next(i for i, c in enumerate(orders["columns"]) if c["label"] == n) for n in names]
+        return [[r[i] for i in at] for r in orders["rows"]]
+
+    def test_the_lines_under_the_total_go_with_the_table(self):
+        for call, page in (({"fn": "file", "month": "2026-10", "channel": "marketplace", "table": "items"}, {"fn": "html", "month": "2026-10", "channel": "marketplace", "sel": {"tab": "items"}}),
+                           ({"fn": "file", "month": "2026-10", "channel": "all", "table": "brandsAll"}, {"fn": "html", "month": "2026-10", "channel": "all", "sel": {"tab": "brands"}}),
+                           ({"fn": "topFile", "from": "2026-10-01", "to": "2026-10-31"}, {"fn": "topHtml", "from": "2026-10-01", "to": "2026-10-31"})):
+            got, h = self.fx.run(call, page)
+            under = [html.unescape(re.sub(r"<[^>]*>", "", p)) for p in re.findall(r"<p>(.*?)</p>", h.split('<div class="under-total">')[1].split("</div>")[0])]
+            self.assertEqual(got["notes"], under, call["fn"])
+            self.assertTrue(any("SiteGiant's figures were read on 9 Nov 2026" in n for n in got["notes"]))
+
+    def test_the_orders_behind_the_items_add_up_to_the_total(self):
+        got, v = self.fx.run({"fn": "file", "month": "2026-10", "channel": "marketplace", "table": "items"}, {"fn": "view", "month": "2026-10", "channel": "marketplace"})
+        o = got["orders"]
+        self.assertEqual(o["name"], "Orders")
+        self.assertEqual([c["label"] for c in o["columns"]], ["Day", "Order", "Platform", "Item", "Description", "Units", "Price", "Discounts", "Returns", "Net sale", "Commission", "Payment", "Programme", "Shipping", "Affiliate", "Other", "All fees", "Cost", "Profit", "Margin after fees", "Figures from", "Note"])
+        want = [sum(p["total"][k] or 0 for p in v["parts"]) for k in ("net", "fees", "cost")]
+        rows = self.cells(o, "Net sale", "All fees", "Cost")
+        money = lambda s: 0 if s in ("No cost", "-") else round(float(s.replace(",", "")) * 100)  # noqa: E731
+        self.assertEqual([sum(money(r[i]) for r in rows[:-1]) for i in range(3)], want)
+        self.assertEqual([money(c) for c in rows[-1]], want, "the last row is the total")
+        self.assertEqual(o["rows"][-1][0], "Total")
+        self.assertIn(["PART-RETURN", "2 returned, 1 not seen back in stock"], self.cells(o, "Order", "Note"))
+        self.assertIn(["WARMER", "No cost"], [r[:2] for r in self.cells(o, "Item", "Cost")])
+        days = [r[0] for r in self.cells(o, "Day")][:-1]
+        self.assertEqual((days[0][-8:], len(o["rows"]) > 50), ("Oct 2026", True))
+
+    def test_only_the_orders_of_what_the_table_shows(self):
+        one, shopee, nov = self.fx.run({"fn": "file", "month": "2026-10", "channel": "marketplace", "table": "items", "sel": {"query": "cap-one"}}, {"fn": "file", "month": "2026-10", "channel": "marketplace", "table": "brands-shopee"},
+                                       {"fn": "file", "month": "2026-11", "channel": "Shopee", "table": "items"})
+        self.assertEqual({r[0] for r in self.cells(one["orders"], "Item")[:-1]}, {"CAP-ONE"})
+        self.assertEqual({r[0] for r in self.cells(shopee["orders"], "Platform")[:-1]}, {"Shopee"})
+        self.assertEqual(self.cells(nov["orders"], "Order", "Figures from", "All fees", "Commission")[0], ["NEW-ORDER", "AutoCount", "-2.50", "-"])
+
+    def test_where_there_are_no_orders_there_is_no_sheet(self):
+        every, mg, absent = self.fx.run({"fn": "file", "month": "2026-10", "channel": "all", "table": "items"}, {"fn": "file", "month": "2026-10", "channel": "mg", "table": "items"}, {"fn": "state"})
+        self.assertEqual(every["orders"]["notes"], ["Shopee and Lazada only: the sales files have no order numbers of the other channels."])
+        self.assertIsNone(mg["orders"])
+        net = dict(self.fx.net)
+        net.pop("sitegiant")
+        got = self.fx.run({"fn": "file", "month": "2026-10", "channel": "marketplace", "table": "items"}, net=net)[0]
+        self.assertIsNone(got["orders"])
+        self.assertIn("SiteGiant's figures per item are not in the weekly file yet.", " ".join(got["notes"]))
+
+
 class SharedRowsRefused(unittest.TestCase):
     """SiteGiant's part is refused as a whole, and only that part."""
 
@@ -566,11 +623,6 @@ class SharedRowsRefused(unittest.TestCase):
         self.fx.invoice("Shopee", "NOT-LISTED", "IV-NOT-LISTED", "2026-10-10", sold)
         more = self.fx.run(*calls)
         self.assertEqual((more[0]["total"]["units"] - before[0]["total"]["units"], more[0]["total"]["sales"] - before[0]["total"]["sales"]), (2, 5400), "60.00 less its voucher of 6.00")
-
-    def test_while_the_weekly_file_is_not_in_yet(self):
-        """Not "no figures" and not "they do not add up": the page waits for the file (NEEDS in its own script)."""
-        state = self.fx.run({"fn": "state"}, net="loading")[0]
-        self.assertEqual((state["why"], state["on"], state["untouched"]), ("loading", False, True))
 
     def test_a_month_that_is_not_the_version_1_figure(self):
         for by, why in ((5, ""), (6, "refused")):

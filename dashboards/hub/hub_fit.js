@@ -5,6 +5,8 @@
  * room that is left beside the last column that fits whole (--name on the box), so no figure is cut at the edge.
  * hub_look.css does the rest: headings that stay in view on a computer, row names on a phone. It looks again after every
  * draw, and when the view or the bar changes size.
+ *
+ * keepFocus(view, draw): the keyboard's place in the view, kept over a new drawing.
  */
 (function (root) {
   "use strict";
@@ -44,7 +46,20 @@
     o.view.addEventListener("toggle", ask, true);   // a closed part that opens shows its tables for the first time
     look();
   }
-  var api = { watch: watch, nameWidth: nameWidth };
+  /* keepFocus(view, draw): draws the view again and puts the focus back on the row, title or button that had it (#520 row
+   * 129). It is known by its tag and its data- attributes (data-openi="...", data-order="..."), and by its place when several
+   * have the same. What is no longer there passes the focus to nothing else. draw() ends with the rows in their final place:
+   * a row that moves after it loses the focus again. */
+  function keepFocus(view, draw) {
+    var e = document.activeElement, at = null;
+    var mark = function (x) { return x.tagName + Array.prototype.filter.call(x.attributes, function (a) { return /^data-(?!kit$|ti$|tsort$)/.test(a.name); }).map(function (a) { return a.name + "=" + a.value; }).sort().join("|"); };
+    var alike = function () { return Array.prototype.filter.call(view.querySelectorAll(e.tagName), function (x) { return mark(x) === mark(e); }); };
+    if (e && e !== view && view.contains(e) && mark(e) !== e.tagName) at = alike().indexOf(e);
+    draw();
+    var to = at === null ? null : alike()[at];
+    if (to) to.focus({ preventScroll: true });
+  }
+  var api = { watch: watch, nameWidth: nameWidth, keepFocus: keepFocus };
   if (typeof module === "object" && module.exports) module.exports = api;
   else root.XBHubFit = api;
 })(typeof self !== "undefined" ? self : this);
