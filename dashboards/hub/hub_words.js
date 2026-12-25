@@ -74,6 +74,10 @@
     groupTable: { say: "How much each channel sold, and how that compares." },
     items: { say: "What each item leaves us, step by step. Press a title to sort." },
     brandsByChannel: { say: "The same net sales, one column for each channel.", cols: { "Total": "All channels together, the same figure as Net sale above." } },
+    netWay: { say: "How the platforms' payout becomes our net sales, and what is left of them. Press a line for its steps and orders.", cols: {
+      "Step": "What is added or taken off. The bold lines are where the lines above them lead.", "Shopee": "Shopee's orders, by the day of the order.", "Lazada": "Lazada's orders, by the day of the order." } },
+    payColumns: { say: "Every column of SiteGiant's payment report, with its total. Press one for its orders.", cols: {
+      "Column in the report": "The name in SiteGiant, and what we count it as.", "Total": "The total of the column in SiteGiant's report, S$ with GST." } },
     netMonths: { say: "Shopee and Lazada sales of the month, from the platforms' own reports." },
     netDays: { say: "The same sales by the day of the order." },
     netOrders: { say: "The same sales, one line per order." },
@@ -130,6 +134,18 @@
           ["Shipping", "-1.15", "-1.15", "-2.30"], ["Payout from SiteGiant", "111.16", "26.93", "138.09"], ["Without GST", "101.98", "24.71", "126.69"], ["Cost", "-60.00", "-15.00", "-75.00"], ["Profit", "41.98", "9.71", "51.69"], ["Margin after fees", "29.2%", "27.0%", "28.7%"]],
         note: "The margin is a % of the net sale without GST: 144.00, 36.00 and 180.00." },
       missing: "Not in it: ads, campaign packages and Lazada's programme fee, so finance's net margin is lower. Lazada bills that fee apart from its orders; Programme here is the fee on each order. Shopify's payment fees are not in it either."
+    },
+    payments: {
+      answers: "How the payout in SiteGiant's report becomes our net sales, and what is left after fees and cost.",
+      steps: [["Payout", "what Shopee and Lazada pay us for the month's orders, by the day of the order."],
+        ["Sale in SiteGiant's report", "the payout, with the fees and shipping that came off added back."],
+        ["What we count in another way", "orders where SiteGiant's report is behind, such as a refund after the payout. Each line has its reason and its orders."],
+        ["Net sales", "the same without GST. Home, Trend and the Marketplace report have this figure, plus new orders that only AutoCount has yet."],
+        ["Margin after fees", "net sales, less the fees without GST, less AutoCount's cost, as a % of net sales. It is the margin of the other pages, to the cent."]],
+      example: { title: "An example: one order", cols: ["Order"], key: ["Sale in SiteGiant's report", "Net sales", "Profit after fees", "Margin after fees"],
+        rows: [["Payout in SiteGiant's report", "97.01"], ["Fees and shipping", "+11.99"], ["Sale in SiteGiant's report", "109.00"], ["GST", "-9.00"], ["Net sales", "100.00"], ["Fees and shipping, without GST", "-11.00"], ["Cost of the goods", "-50.00"], ["Profit after fees", "39.00"], ["Margin after fees", "39.0%"]],
+        note: "The payout is already without the fees. They are added back to find the sale, and come off again for the margin." },
+      missing: "Not in it: ads, campaign and marketing packages, Lazada's programme fee and vouchers that we repay, so finance's net margin is lower."
     }
   };
   return { common: COMMON, tables: T, other: other, GUIDES: GUIDES };

@@ -334,6 +334,18 @@ The finance dashboard is the **XB Performance Hub**, a private claude.ai page. I
   - **Still AutoCount's own:** the Marketplace column of Stores, Data issues and the finance team's two workbooks. Stores and the workbooks say so. Buying uses units only.
 - **The file loads before Home,** so no figure changes after the page has opened.
 
+<a id="from-payout-to-margin"></a>
+**From payout to margin** (`hub_payments.js`, #520 row 96; built 25 Dec 2026, live when the page is next published and the weekly file has the key `payment_reports`, see [The payment reports line by line](../marketplace_returns.md#the-payment-reports-line-by-line)). Marketplace net sales has three tabs, for the month and platform picked:
+
+- **From payout to margin** (opens first): SiteGiant's payout, the fees and shipping that came off, the sale in SiteGiant's report, what we count in another way, net sales, fees, cost, and margin after fees. Shopee and Lazada stand side by side. A press on a line shows its steps, each with its reason, and the orders behind it; a press on an order shows every amount SiteGiant has for it.
+- **SiteGiant's columns:** every money column of the two payment reports with its total and what it counts as, and one order by its number. Shopee's stand in the order of the report. Lazada's report changes its order every month, so those stand A to Z. A column without an amount is named under the table.
+- **By month, day and order:** the view as it was.
+- **GST:** down to Net sales with GST the amounts have GST, as in SiteGiant's report; from Net sales on they do not, as on Home.
+- **The margin is Home's:** it shows only when sales, cost, fees and profit are those of the other pages to the cent. If not, the page gives the reason in its place.
+- **What it says by itself:** the months without lines yet (`months_missing`), never as 0; that the margin is before ads, with the costs SiteGiant does not have; and the sales without a cost in AutoCount.
+- **An old weekly file, or lines that do not add up:** the view stays as it was, with one line. Lines that do not add up are refused as a whole with a `HUB-PAYMENTS-` reference, and the browser console has that reference with the check that failed. No other figure is affected.
+- **Excel** holds more than the screen: the steps, every column, and every order with all its amounts. **Ask Claude** gets the month's steps and columns, without order numbers.
+
 **Sales & margin views.** The Sales Margin Desk's views, with the same figures (checked figure for figure on fake data; the Trend table follows the Channel picked, which now opens on All channels rather than Esales):
 
 - **Trend and fees:** a "Sales and margin by month" table for the picked channel groups (with the month before), then, with Esales picked, the marketplace chart (with a one-line text summary), the Shopee, Lazada and whole-marketplace month cards, and the fee and voucher tables for the platform picked.
