@@ -7,8 +7,12 @@ governance). It carries the historic G1 discovery (#226:6233468958) and the C1-C
 **Live state (25 Dec 2026):** live. Task `\XB\EnergyGrid Daily Bills Native` runs every day at 11:30 SGT since
 19 Oct 2026 (section 10.2), from the installed copy `298fed8`. Every daily run up to 24 Dec 2026 ended cleanly, and
 new bills were filed in Drive, checked by Google's SHA-256 and emailed once each. On 25 Dec 2026 the run could not
-fetch the Tenant Bill (`EG_TENANT_RENDER_ROW_NOT_VISIBLE`) and emailed that failure; the EB Bill check was fine. The Claude
-task it replaced is deleted. Sections 9 and 10 stay as the record of the switch-over.
+fetch the Tenant Bill (`EG_TENANT_RENDER_ROW_NOT_VISIBLE`) and emailed that failure; the EB Bill check was fine. The
+cause: the portal had changed its buttons ([section 4b](native_connector_bridge.md#4b-tenant-bill-source-tenant_sourcepy)
+of the bridge page). This source reads the old and the new page; the installed copy `298fed8` reads only the old one, so
+it stops the same way every day, without a second email, until this source is installed. The first run after that
+fetches, files and emails the waiting bill by itself. The Claude task the daily run replaced is deleted.
+Sections 9 and 10 stay as the record of the switch-over.
 
 ## 1. Outcome
 
