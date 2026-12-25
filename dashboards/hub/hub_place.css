@@ -1,0 +1,59 @@
+/* XB Performance Hub: the menu that follows the scroll (#292 row 164). Pairs with hub_place.js, which measures the rows and
+ * sets --band-up, --tabs-at, --bar-at, --bar-h and --menu-w on the root element. It stands after hub_look.css on the page.
+ * No colour, font or radius values here: the page's own CSS variables (brand guide section 6). */
+#app { position: relative; }
+#top, #tabs { background: var(--bg); z-index: 21; }
+/* The three rows stop under each other. The band goes up by its title line, so only its tabs stay. */
+.hub-rows #top { position: sticky; top: var(--band-up, 0px); }
+.hub-rows #tabs { position: sticky; top: var(--tabs-at, 0px); }
+#ctrls.fb-host { top: var(--bar-at, 0px); }
+/* Low rows for a mouse; a finger keeps its 44 px. */
+@media (min-width: 641px) and (pointer: fine) {
+  #top .xbt-tab { min-height: 36px; padding-block: 5px 6px; }
+  #tabs .subtabs button { min-height: 36px; padding-block: 5px 4px; }
+}
+/* A filter's list ends above the window's end, also with the menu over it. */
+@media (min-width: 641px) { #ctrls .fb-list { max-height: min(380px, 56vh, calc(100dvh - var(--bar-h, 0px) - 150px)); } }
+
+/* The Menu button: a layer over the whole page, so it takes no room and moves nothing when it shows. */
+.hub-menu { position: absolute; inset: 0; pointer-events: none; }
+.hub-menu-at { position: sticky; top: 0; z-index: 22; visibility: hidden; }
+.hub-menu-at.on { visibility: visible; }
+.hub-menu-b { pointer-events: auto; display: flex; align-items: center; gap: 8px; width: 100%; min-height: 44px; padding: 0 12px; border: 0; background: var(--navy); color: var(--on-navy); text-align: left; }
+.hub-menu-b svg { width: 16px; height: 16px; flex: none; }
+.hub-menu-b:focus-visible { outline: 2px solid var(--on-navy); outline-offset: -4px; }
+.hub-menu-now { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 400; color: var(--on-navy-muted); }
+/* On a phone it stands in front of the filters, in their row and as high as they are. */
+.hub-beside .hub-menu-b { width: auto; min-height: 50px; } .hub-beside .hub-menu-now { display: none; }
+.hub-beside.hub-up #ctrls.fb-host { padding-left: var(--menu-w, 0px); }
+
+.hub-menu-list { pointer-events: auto; color: var(--ink); background: var(--surface); border: 1px solid var(--line-strong); padding: 0; width: min(100% - 32px, 560px); max-width: none; max-height: 86dvh; overscroll-behavior: contain; scroll-padding-top: 64px; }
+.hub-menu-list::backdrop { background: var(--navy); opacity: .45; }
+.hub-menu-head { position: sticky; top: 0; z-index: 1; display: flex; justify-content: space-between; align-items: center; padding: 8px 16px; background: var(--surface); border-bottom: 1px solid var(--line-strong); }
+.hub-menu-head button { background: var(--action); color: var(--on-action); border-color: var(--action); min-height: 44px; }
+.hub-menu-list nav { display: grid; padding: 4px 0 12px; }
+.hub-menu-list nav button { border: 0; background: transparent; text-align: left; min-height: 44px; padding: 6px 16px; }
+.hub-menu-list nav button:hover { background: var(--sunk); }
+.hub-menu-list nav button:focus-visible { outline-offset: -3px; }
+.hub-menu-list nav button[aria-current="page"] { background: var(--accent-soft); color: var(--accent); box-shadow: inset 3px 0 0 var(--accent); }
+.hub-menu-group { border-block: 1px solid var(--line); padding: 8px 0; margin: 4px 0; }
+.hub-menu-group h2 { font: 600 .82rem/1.5 var(--font-body); letter-spacing: 0; color: var(--muted); padding: 0 16px; }
+.hub-menu-group > div { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+@media (max-width: 640px) { .hub-menu-list { width: 100%; margin: auto 0 0; border-width: 1px 0 0; padding-bottom: env(safe-area-inset-bottom, 0px); } }
+
+/* A button at work: it does nothing, and unlike a disabled one it keeps the focus. */
+#view button[aria-disabled="true"] { opacity: .55; cursor: default; }
+
+/* The answer to a press ("Saved: ..."): the last thing in its panel, so it moves nothing the reader looks at. For its first
+ * seconds it also shows at the end of the window, wherever the panel ends. It needs no focus: an iPhone gives a button none. */
+.hub-said { display: contents; }
+.hub-said > .banner { position: sticky; bottom: auto; z-index: 5; margin: 0; animation: hub-said 12s; }
+@keyframes hub-said { from, to { bottom: 0; } }
+@media (prefers-reduced-motion: reduce) { .hub-said > .banner { bottom: 0; } }
+
+/* On paper nothing follows, a table's titles stand where they belong, and the room at the page's end is not printed. */
+@media print {
+  #app { padding-bottom: 0 !important; }
+  #top, #tabs, #ctrls { position: static !important; } .hub-menu { display: none !important; }
+  #view .scroll > table > thead > tr > th { position: static !important; }
+}
