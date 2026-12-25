@@ -74,7 +74,9 @@
   var SOURCE_LABELS = { manual: "Manual figure", ai_analysis: "AI analysis" };
   var DEFAULTS = { top: 5, topSellers: 20, lowCoverWeeks: 2 };
   var NOTE_FEES = "Fees are marketplace fees only: other channels' fees are not in AutoCount.";
-  var NOTE_SALES = "Sales are ex-GST, after vouchers and discounts; credit notes and till returns are negative.";
+  var NOTE_SALES = "Sales are ex-GST, after vouchers and discounts; returns are taken off.";
+  // With SiteGiant's figures on the page: every month counts a return this way, also a month whose figures are AutoCount's.
+  var NOTE_RETURNS = "A return is taken off on the day of its order, so more returns can still come, most of all for the newest month.";
   var NOTE_MARKETING = "Marketing spend outside AutoCount is not included.";
 
   function fail(code, detail) {
@@ -349,8 +351,10 @@
   }
   function costMovedText(m) {
     var c = m.costMoved;
+    var weekly = (m.site || []).length > 0;
     return "AutoCount now has another cost for " + plural(c.documents, "document", "documents") + " of " + m.label + ": " +
-      (c.change ? moneyText(Math.abs(c.change)) + (c.change > 0 ? " more" : " less") : "the same") + " in all, every channel together. Figures shown here stay as they were read.";
+      (c.change ? moneyText(Math.abs(c.change)) + (c.change > 0 ? " more" : " less") : "the same") + " in all, every channel together. " +
+      (weekly ? "Shopee and Lazada take the new cost with the next weekly file; the other channels stay as they were read." : "Figures shown here stay as they were read.");
   }
 
   function parseMarginFeed(raw) {
@@ -427,7 +431,7 @@
       };
       var issues = m.issues || {}, count = function (k) { return Array.isArray(issues[k]) ? issues[k] : []; };
       return {
-        month: ym, label: str(m.label) || monthLabel(ym), status: status, platforms: fig, whole: whole,
+        month: ym, label: str(m.label) || monthLabel(ym), site: (m.sitegiant || []).map(str), status: status, platforms: fig, whole: whole,
         feeLines: lines(m.fee_items, "fees", "fee"), discountLines: lines(m.discount_items, "discounts", "voucher"),
         brands: rowsOf(m.brands, "brand"), items: rowsOf(m.items, "item_code"),
         issues: { noFee: count("no_fee_orders"), unallocated: count("unallocated") },
@@ -497,6 +501,7 @@
   // ---- Home: this month's tiles, and the channel group table.
   // When a platform's month turns Final, in plain words (the sales builder's rules; see the sales margin runbook).
   var FINAL_RULE = "Shopee is final from the 10th of the next month; Lazada after its re-save window (the 5th of the month after next).";
+  var SITE_RULE = "A month of Shopee or Lazada is final once it is over and no order of it can change any more: each one is paid out, its return time is over, and AutoCount agrees or the difference has a reason.";
   function statusText(st) {
     if (st.state === "final") return "Final" + (st.finalSince ? " since " + dayLabel(dayNum(st.finalSince)) : "");
     return "Provisional" + (st.reasons.length ? ": " + st.reasons.join("; ") : "");
@@ -595,9 +600,9 @@
             pts === null ? "" : "change " + formatPct(prev.now.marginAfterFees) + " - " + formatPct(prev.then.marginAfterFees) + " = " + pts.toFixed(2) + " points"]) },
       { key: "orders", label: "Orders", count: orders, units: cur.units, averageCents: avg, prior: priorOrders,
         how: orders === null
-          ? how("Orders are counted for Esales only (from the marketplace documents); units = item units sold, net of returns.", ["units " + tu(cur.units)])
-          : !fm ? how("Orders = Esales orders with at least one item line, from the marketplace documents. There are none in this month yet.")
-          : how("Orders = Esales orders with at least one item line, from the marketplace documents; average order = net sales / orders; units = item units sold, net of returns.",
+          ? how("Orders are counted for Esales only; units = item units sold, net of returns.", ["units " + tu(cur.units)])
+          : !fm ? how("Orders = Esales orders with at least one item line. There are none in this month yet.")
+          : how("Orders = Esales orders with at least one item line; average order = net sales / orders; units = item units sold, net of returns.",
             [avg === null ? "no orders, so no average" : "average order " + tc(cur.sales) + " / " + orders + " = " + formatCents(avg)]) }
     ];
     var notes = [NOTE_SALES, NOTE_FEES];
@@ -814,10 +819,10 @@
     };
     var out = paceCore(pl.year, pl.months, pl.annual, actual, covered, asOf,
       "Expected to date = the target for the months so far" + (pl.months ? ", the current month pro rata by day." : ", spread evenly by day.") +
-      " Actual = " + platform + " sales in AutoCount 2, ex-GST after vouchers (the platform's own \"net sales\" may be defined differently). The target is a " + label + ".");
+      " Actual = " + platform + " sales, ex-GST after vouchers and returns (the platform's own \"net sales\" may be defined differently). The target is a " + label + ".");
     out.label = label;
     out.platform = platform;
-    out.assumptions.unshift("Actual = " + platform + " sales in AutoCount 2, ex-GST after vouchers. The platform's own \"net sales\" may be defined differently.");
+    out.assumptions.unshift("Actual = " + platform + " sales, ex-GST after vouchers and returns. The platform's own \"net sales\" may be defined differently.");
     if (out.state === "behind") out.text = platform + " behind target pace by S$" + formatCents(-out.gap) + ".";
     else if (out.state === "ahead") out.text = platform + " on or ahead of target pace by S$" + formatCents(out.gap) + ".";
     return out;
@@ -847,7 +852,8 @@
       .slice(0, n);
   }
   /* monthlyReport(feed, ym, opts) -> the report's tables for one month. opts: { supplied, model,
-   * budgetChannels, targetPlatform, top }. The Total / Whole month columns are the sums of the platform
+   * budgetChannels, targetPlatform, top, basis }. basis = XBHubFigures.basis() of the month: its line goes beside the margins, the
+   * rest into the notes. The Total / Whole month columns are the sums of the platform
    * columns, so every table adds up. */
   function monthlyReport(feed, ym, opts) {
     opts = opts || {};
@@ -872,7 +878,7 @@
     var each = function (fn) { return names.map(function (n, i) { return fn(n, i); }); };
     var summary = [
       { key: "sales", label: "Sales", cents: sales,
-        how: how("Sales = the month's invoice and credit note lines ex-GST, vouchers included, before platform fees. Whole month = the platforms added together.", [lastSum("whole month", sales)]) },
+        how: how("Sales = the month's sales ex-GST, after vouchers and returns, before platform fees. Whole month = the platforms added together.", [lastSum("whole month", sales)]) },
       { key: "profit_before_fees", label: "Profit before fees", cents: before,
         how: how("Profit before fees = sales - AutoCount stock cost.", each(function (n, i) { return n + " " + tc(sales[i]) + " - " + tc(cost[i]) + " = " + formatCents(before[i]); })) },
       { key: "margin_before_fees", label: "Margin before fees", ratio: mb,
@@ -919,9 +925,9 @@
       expenses: { columns: ps.concat(["Total"]), note: "Negatives are costs, positives are rebates. S$ ex-GST.", rows: expenseRows, total: expenseTotal },
       summary: { columns: ps.concat(["Whole month"]), rows: summary, check: check },
       marketing: marketing, pace: pace,
-      topBrands: topBy(m.brands, "key", top), topItems: topBy(m.items, "key", top),
-      notes: [NOTE_SALES, "Margin = profit / sales (sales before fees).", "Figures include credit notes dated in the month, so reversed fees on returns appear as positive amounts."]
-        .concat(feed.costNote ? [feed.costNote] : [], m.costMoved ? [costMovedText(m)] : [])
+      topBrands: topBy(m.brands, "key", top), topItems: topBy(m.items, "key", top), basis: opts.basis ? opts.basis.line : "",
+      notes: [NOTE_SALES, "Margin = profit / sales (sales before fees).", feed.months.some(function (x) { return x.site.length > 0; }) ? NOTE_RETURNS : "Figures include credit notes dated in the month, so reversed fees on returns appear as positive amounts."]
+        .concat(opts.basis ? opts.basis.more.filter(function (n) { return n !== NOTE_RETURNS; }) : [], feed.costNote ? [feed.costNote] : [], m.costMoved && !m.site.length ? [costMovedText(m)] : [])
     };
   }
 
@@ -956,7 +962,7 @@
       rows: r.expenses.rows.map(function (x) { return { id: x.name, label: x.name, cells: x.values.concat([x.total]).map(fc), total: false }; })
         .concat([{ id: "total", label: r.expenses.total.name, cells: r.expenses.total.values.concat([r.expenses.total.total]).map(fc), total: true }]),
       how: [joinHow("Each fee line's Total = the platforms added together.", r.expenses.rows.map(function (x) { return { label: x.name, how: x.how }; })), r.expenses.total.how] });
-    tables.push({ key: "summary", title: "2. Sales, profit and margin", note: "S$ ex-GST. Margins and expenses are % of sales.", columns: [""].concat(r.summary.columns),
+    tables.push({ key: "summary", title: "2. Sales, profit and margin", note: "S$ ex-GST. Margins and expenses are % of sales." + (r.basis ? " " + r.basis : ""), columns: [""].concat(r.summary.columns),
       rows: r.summary.rows.map(function (x) {
         return { id: x.key, label: x.label, cells: x.cents ? x.cents.map(fc) : x.ratio.map(fp), total: x.key === "profit_after_fees" || x.key === "margin_after_fees" };
       }),
@@ -1158,7 +1164,7 @@
       out.push(notLoaded("data_checks", "Sales data checks", "checks"));
     } else {
       var prov = input.feed.platforms.filter(function (p) { return m.status[p].state !== "final"; });
-      var provHow = FINAL_RULE + " From the sales feed's month status.";
+      var provHow = m.site.length ? SITE_RULE : FINAL_RULE + " From the sales feed's month status.";
       out.push(prov.length
         ? { kind: "provisional", level: "warn", word: "Provisional", title: m.label + " figures are still provisional",
             detail: prov.map(function (p) { return p + ": " + statusText(m.status[p]); }).join(" "), page: "report", how: provHow,
@@ -1168,7 +1174,7 @@
       var dcHow = "Counted from the sales feed for " + m.label + ": marketplace invoices with items but no fee line, vouchers or fees not shared to any item, and orders held for payment reconciliation.";
       out.push(nf || un || held
         ? { kind: "data_checks", level: "warn", word: "Data", title: nf + " marketplace orders with no fee lines, " + un + " unallocated vouchers or fees, " + held + " held orders",
-            detail: "Margin after fees is overstated for orders whose fees have not arrived.", page: "checks", counts: { noFee: nf, unallocated: un, held: held }, how: dcHow }
+            detail: "Margin after fees is overstated for orders whose fees have not arrived.", site: m.site.length > 0, page: "checks", counts: { noFee: nf, unallocated: un, held: held }, how: dcHow }
         : { kind: "data_checks", level: "ok", word: "Data", title: "No open sales data checks for " + m.label, detail: "", page: "checks", counts: { noFee: 0, unallocated: 0, held: 0 }, how: dcHow });
     }
     // A Final month whose cost has moved since (#520 row 43): any month, since nobody opens an old one to look.
@@ -1333,7 +1339,7 @@
           if (c.unallocated) parts.push(plural(c.unallocated, "voucher or fee is", "vouchers or fees are") + " not shared to any item");
           if (c.held) parts.push(plural(c.held, "order is", "orders are") + " held until its payment is matched");
           item.title = parts.join(", ");
-          item.detail = c.noFee ? "Margin after fees reads high until those fees arrive." : "";
+          item.detail = !c.noFee ? "" : a.site ? "The margins here use SiteGiant's fees, except for new orders it does not have yet." : "Margin after fees reads high until those fees arrive.";
         }
         items.push(item);
       } else if (a.word === "Not loaded") {
@@ -1662,7 +1668,7 @@
   }
 
   return {
-    ALL: ALL, NO_BUDGET: NO_BUDGET, NO_TARGET: NO_TARGET, UNMATCHED_ITEM: UNMATCHED_ITEM, UNMATCHED_NOTE: UNMATCHED_NOTE, DEFAULTS: DEFAULTS, SOURCE_LABELS: SOURCE_LABELS, FIXED_GROUPS: FIXED_GROUPS,
+    ALL: ALL, NO_BUDGET: NO_BUDGET, NO_TARGET: NO_TARGET, UNMATCHED_ITEM: UNMATCHED_ITEM, UNMATCHED_NOTE: UNMATCHED_NOTE, NOTE_RETURNS: NOTE_RETURNS, DEFAULTS: DEFAULTS, SOURCE_LABELS: SOURCE_LABELS, FIXED_GROUPS: FIXED_GROUPS,
     dayNum: dayNum, dayIso: dayIso, monthLabel: monthLabel, comparePeriod: comparePeriod,
     filterOptions: filterOptions, selection: selection, selectionLabel: selectionLabel,
     parseItemDays: parseItemDays, parseMarginFeed: parseMarginFeed, reconcile: reconcile,

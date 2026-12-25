@@ -1,0 +1,150 @@
+/* XB Performance Hub: the one set of figures behind every money page (#520 slice 3).
+ *
+ * Embedded in the private Hub page by scripts/dashboard_embed.py, after hub_brands.js and top_sellers.js.
+ * tests/test_hub_figures.py runs it with Node on made-up data. Pure: no network, no DOM, no clock.
+ *
+ * Home, Trend, the Marketplace report, Ask Claude, Top sellers and Items and brands all read what of() returns, so the
+ * same month has the same sale, cost, fees and margin on each of them. Shopee and Lazada come from SiteGiant's figures
+ * (XBHubMarketplace.shared) for the months those hold, on the day of the order. A month they do not hold, and an order
+ * SiteGiant does not have yet, keeps AutoCount's figures, and basis() says so in one line. Without the weekly file, or
+ * when it does not add up, every page falls back to AutoCount's figures together.
+ *
+ * The files come in cut to finished days (hub_finished.js), so SiteGiant's orders and the running month end on one day.
+ */
+(function (root, factory) {
+  "use strict";
+  var node = typeof module === "object" && module.exports;
+  var api = node ? factory(require("./hub_metrics.js"), require("./hub_marketplace.js"), require("./hub_brands.js"), require("../sales_margin_desk/top_sellers.js"))
+    : factory(root.XBHubMetrics, root.XBHubMarketplace, root.XBHubBrands, root.XBTopSellers);
+  if (node) module.exports = api;
+  else root.XBHubFigures = api;
+})(typeof self !== "undefined" ? self : this, function (HM, HN, HB, TS) {
+  "use strict";
+  var SITE = "SiteGiant", MARKET = "marketplace";
+  var KINDS = { commission: "Commission", payment: "Payment", programme: "Programme", shipping: "Shipping", affiliate: "Affiliate", other: "Other" };
+  var NEW_FEES = "New orders, fees not split yet", NEW_OFF = "New orders", OFF = "Vouchers and discounts";
+
+  function cents(v) { return Math.round((v || 0) * 100); }
+  function sgd(c) { return c / 100 + 0; }
+  function ratio(a, b) { return b > 0 ? a / b : null; }
+  function put(lines, name, platform, c) { var l = lines[name] = lines[name] || {}; l[platform] = (l[platform] || 0) + c; }
+  function plural(n, one, many) { return n + " " + (n === 1 ? one : many); }
+
+  // What one platform sold in a month, from its cents.
+  function figures(t) {
+    var before = t.sales - t.cost, after = before + t.fees;
+    return { orders: t.orders, sales: sgd(t.sales), discounts: sgd(t.discounts), cost: sgd(t.cost), profit_before_fees: sgd(before), margin_before_fees: ratio(before, t.sales),
+      fees: sgd(t.fees), fees_pct_of_sales: ratio(-t.fees, t.sales), profit_after_fees: sgd(after), margin_after_fees: ratio(after, t.sales) };
+  }
+  // The largest cost first, as in the sales feed; a line of nothing is left out.
+  function linesOf(lines, platforms) {
+    return Object.keys(lines).map(function (name) {
+      var r = { name: name, by_platform: {}, total: 0 }, all = 0;
+      platforms.forEach(function (p) { var c = lines[name][p] || 0; r.by_platform[p] = sgd(c); all += c; });
+      r.total = sgd(all);
+      return r;
+    }).filter(function (r) { return platforms.some(function (p) { return r.by_platform[p]; }); }).sort(function (a, b) { return a.total - b.total || (a.name < b.name ? -1 : 1); });
+  }
+
+  /* The margin feed in its own shape, with every month's sale, cost, fees, brands and items added up from the shared rows.
+   * What only AutoCount knows stays: its data checks, held orders, costs that moved, stores and workbooks. Each month has
+   * `sitegiant`: the platforms whose figures are SiteGiant's. */
+  function months(sh, model, rows, cat, raw) {
+    var ps = raw.platforms, by = {}, old = {};
+    raw.months.forEach(function (m) { old[m.month] = m; });
+    function at(ym, p) {
+      if (ps.indexOf(p) < 0) throw new Error("an order of a platform the sales feed does not name");
+      var m = by[ym] = by[ym] || { fees: {}, off: {}, of: {} };
+      return m.of[p] = m.of[p] || { orders: 0, sales: 0, discounts: 0, cost: 0, fees: 0, site: 0, fresh: 0 };
+    }
+    sh.orders.forEach(function (o) {
+      var t = at(o.day.slice(0, 7), o.platform);
+      if (o.lines.length) t.orders++;
+      if (o.source === SITE) t.site++; else t.fresh++;
+    });
+    rows.list.forEach(function (r) {
+      if (r.channel !== MARKET) return;
+      var ym = HM.dayIso(r.day).slice(0, 7), t = at(ym, r.part), site = sh.orders[r.order].source === SITE;
+      t.sales += r.net; t.cost += r.cost; t.fees += r.fees;
+      if (!site) return;
+      t.discounts += r.discounts; put(by[ym].off, OFF, r.part, r.discounts);
+      Object.keys(KINDS).forEach(function (k) { put(by[ym].fees, KINDS[k], r.part, r[k]); });
+    });
+    rows.off.forEach(function (u) { if (ps.indexOf(u.part) >= 0) { var t = at(u.month, u.part); t.sales += u.cents; t.fees += u.fees; } });
+    // AutoCount's own names for the fees and vouchers of the orders only it has. In a month of SiteGiant's they are one line.
+    sh.orders.forEach(function (o) {
+      if (o.source === SITE) return;
+      var ym = o.day.slice(0, 7), t = at(ym, o.platform), m = by[ym];
+      o.feed.forEach(function (f) {
+        f.documents.forEach(function (d) {
+          if (d.date > sh.days.data_to) return;
+          d.fees.forEach(function (x) { put(m.fees, t.site ? NEW_FEES : String(x[0]), o.platform, cents(x[1])); });
+          d.discounts.forEach(function (x) { t.discounts += cents(x[1]); put(m.off, t.site ? NEW_OFF : String(x[0]), o.platform, cents(x[1])); });
+        });
+      });
+    });
+    var all = Object.keys(old).concat(Object.keys(by)).filter(function (ym, i, a) { return a.indexOf(ym) === i; }).sort();
+    return Object.assign({}, raw, { months: all.map(function (ym) {
+      var had = old[ym], whole = { orders: 0, sales: 0, discounts: 0, cost: 0, fees: 0 }, out = { platforms: {}, status: {}, items: [], brands: [] };
+      ps.forEach(function (p) {
+        var t = at(ym, p);
+        Object.keys(whole).forEach(function (k) { whole[k] += t[k]; });
+        out.platforms[p] = figures(t);
+        out.status[p] = t.site || !had ? status(sh, ym, p, t) : had.status[p];
+        // The rows of Items and brands. What has no cost has no profit there, so there is nothing to rank it by.
+        var v = HB.view({ model: model, rows: rows, shared: sh, catalogue: cat, raw: raw, month: ym, channel: p });
+        var line = function (x, more) { return Object.assign(more, { brand: x.brand, platform: p, units: x.units, net_sale: sgd(x.net), profit_after_fees: sgd(x.profitAfterFees) }); };
+        v.items.forEach(function (x) { if (!x.without) out.items.push(line(x, { item_code: x.code, description: x.description })); });
+        v.parts[0].brands.forEach(function (x) { if (!x.without) out.brands.push(line(x, {})); });
+      });
+      return Object.assign({ month: ym, label: HM.monthLabel(ym), issues: {}, held_orders: {}, orders: [], workbooks: null, changed_since_final: null }, had, out, {
+        whole: figures(whole), fee_items: linesOf(by[ym].fees, ps), discount_items: linesOf(by[ym].off, ps), sitegiant: ps.filter(function (p) { return at(ym, p).site > 0; }) });
+    }) });
+  }
+  // Final here is Confirmed in Marketplace net sales, with no order left that only AutoCount has.
+  function status(sh, ym, p, t) {
+    var net = sh.months.filter(function (m) { return m.month === ym && m.platform === p; })[0], why = [];
+    // Every order of the month, as in Marketplace net sales; the pages count the orders with goods.
+    if (net && net.open) why.push(net.open + " of " + plural(net.orders, "order", "orders") + " can still change, cancelled ones included");
+    if (t.site && t.fresh) why.push(plural(t.fresh, "new order still uses", "new orders still use") + " AutoCount's fees");
+    if (!t.site) why.push("no sales yet");
+    if (!why.length && !net.confirmed) why.push("the month is not over yet");
+    return { state: why.length ? "provisional" : "final", final_since: "", reason: why[0] || "no order of it can change any more", reasons: why, restated: [] };
+  }
+
+  /* of({ days, raw, model, feed, read, index }) -> the figures every page reads.
+   * days, raw = the nightly item file and the margin feed on finished days; model, feed = the same two as HM.parseItemDays and
+   * HM.parseMarginFeed read them; read = XBHubMarketplace.items() of the weekly file; index = the stock item list, or null.
+   * -> { sg: the answer of XBHubMarketplace.shared(), model, raw, feed: the three with Shopee and Lazada from SiteGiant (the ones
+   *      that came in when that cannot be used), ts, rows, cat: the rows of Top sellers and of Items and brands,
+   *      keep: may a version of the report be kept from these figures }
+   * The parts are proved equal to each other to the cent, or SiteGiant's part is refused as a whole. */
+  function of(input) {
+    function use(sh) {
+      var model = sh.on ? HM.parseItemDays(sh.days) : input.model, ts = TS.parseItemDays(sh.days), rows = HB.rows(sh.days, model), cat = HB.catalogue(ts.items, sh.on ? input.index : null);
+      var raw = sh.on ? months(sh, model, rows, cat, input.raw) : input.raw, feed = sh.on ? HM.parseMarginFeed(raw) : input.feed;
+      if (sh.on) HM.reconcile(model, feed);
+      return { sg: sh, model: model, raw: raw, feed: feed, ts: ts, rows: rows, cat: cat, keep: sh.on || sh.why === "absent" };
+    }
+    try { return use(HN.shared(input.days, input.raw, input.read)); }
+    catch (e) { return use(HN.shared(input.days, input.raw, { block: null, why: "refused", detail: String((e && (e.message || e.code)) || "rows") })); }
+  }
+
+  /* basis(figures, { spans: [{ from, to }], channels }) -> { line, lead, more }: what these figures are, in words. spans = the days
+   * shown first, then the days they are compared with (day numbers); channels = channel group keys, [] for all.
+   * line: the one line for the page: what the margin leaves out, and which figures are AutoCount's; "" without Shopee and Lazada.
+   * more: [the rest], for "How this is worked out". */
+  function basis(f, sel) {
+    var picked = HM.selection(sel.channels || [], HM.groupOptions(f.model)).values;
+    var within = function (spans) {
+      return HB.facts(f.rows, f.sg, { from: Math.min.apply(null, spans.map(function (s) { return s.from; })), to: Math.max.apply(null, spans.map(function (s) { return s.to; })),
+        keep: function (r) { return picked.indexOf(r.channel === MARKET ? "esales" : r.part) >= 0 && (r.day === undefined || spans.some(function (s) { return r.day >= s.from && r.day <= s.to; })); } });
+    };
+    return HB.basis(within(sel.spans.slice(0, 1)), within(sel.spans));
+  }
+
+  // The line on a page: what the margin leaves out in bold, as under the totals of Items and brands.
+  function lineHtml(b, esc) { return b.line ? '<p class="facts" data-basis><strong>' + esc(b.lead) + "</strong>" + esc(b.line.slice(b.lead.length)) + "</p>" : ""; }
+
+  return { of: of, basis: basis, lineHtml: lineHtml, NEW_FEES: NEW_FEES };
+});

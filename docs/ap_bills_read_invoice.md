@@ -122,10 +122,17 @@ What the checks cannot see, so a person still compares the form with the invoice
 | --- | --- |
 | `drive`: the file could not be downloaded | `ap_approvals:bill_reader_drive` |
 | `ai`: the AI service gave no answer, or both answers broke off | `ap_approvals:bill_reader_ai` |
-| `reader`: the request was wrong or a step broke | `ap_approvals:bill_reader_reader` |
+| `reader`: the request was wrong, a step broke, or n8n could not run one of its Code steps | `ap_approvals:bill_reader_reader` |
 
 The alert goes through `XB Ops Alert Email` (system `CONSIGN-INV`). It carries fixed words only: no supplier, number,
 amount or file name. If the alert itself cannot be sent, the run fails, so it shows in red in n8n.
+
+**A Code step n8n cannot run** (none was free within a minute, it took too long or the memory was full) does not show as an
+error in n8n: the step hands on what it was given. So a step acts only on a result that the step before it really gave.
+`Request Was Checked` lets no file be downloaded for a request nobody checked, and `Form Was Given` lets nothing back to the
+caller but a form. Anything else ends as `failed`, reason `reader`: a good file is never called unreadable. If n8n cannot
+run `Describe Failure`, `Return Failure` or `Return Bill` either, the run itself fails, the caller gets an error instead of a
+form, and no alert comes from here.
 
 ## How an Excel file is read
 
@@ -215,7 +222,7 @@ To undo: remove the caller, then unpublish and delete the workflow. Nothing else
 2. In n8n, open the failed run of **the caller**, then this workflow's run. n8n keeps only failed runs here, so a form
    that came back as `failed` leaves no run behind; the alert is then the only trace.
 3. `ai`: check the service's status page, the key and the spend limit. `drive`: check that the file still exists and the
-   Drive login works.
+   Drive login works. `reader`: look at the memory of the n8n server; restart n8n when it goes on.
 4. Read the file again. Reading twice changes nothing.
 
 ## Offline checks

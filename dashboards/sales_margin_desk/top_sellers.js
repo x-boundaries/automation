@@ -470,10 +470,10 @@
       var o = { card: p };
       if (st) {
         o.status = st.state === "final" ? "final" : "provisional";
-        o.status_reasons = st.state === "final" ? ["Final since " + str(st.final_since)] : (st.reasons && st.reasons.length ? st.reasons : [st.reason]).map(str);
+        o.status_reasons = st.state === "final" ? [st.final_since ? "Final since " + str(st.final_since) : str(st.reason)] : (st.reasons && st.reasons.length ? st.reasons : [st.reason]).map(str);
         if (st.restated && st.restated.length) o.restated_after_final = st.restated.length;
       }
-      if (held) o.held_orders_note = str(held.text);
+      if (held && (m.sitegiant || []).indexOf(p) < 0) o.held_orders_note = str(held.text);
       return Object.assign(o, kpi(m.platforms[p]));
     });
     if (platform === "all") out.push(Object.assign({ card: "Whole month" }, kpi(m.whole)));

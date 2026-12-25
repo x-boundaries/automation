@@ -1438,6 +1438,45 @@ class HandChangedRowTests(Case):
                     self.hour(world)
                     self.assertEqual(before, self.bills(world))
 
+    def test_a_row_set_aside_unread_never_counts_as_the_row_of_a_good_bill(self) -> None:
+        # Row 112: 70001 is typed over the number of an unreadable part whose row was set aside, and its own row is deleted.
+        for seen in (False, True):
+            with self.subTest(seen=seen):
+                world = self.december(excel("70001"), unread("several_currencies", invoice_no="70003", read_from="spreadsheet"))
+                self.cell(world, "70003", set_aside=True)
+                self.assertNotIn("Download Reading", self.quiet(world.run("drafts"))["steps"], "the unreadable part has its row")
+                if seen:
+                    self.hour(world)
+                sheet = world.data["sheet"]["Stock bills"]
+                sheet.remove(next(r for r in sheet if r[COLUMNS.index("invoice_no")] == "70001"))
+                self.cell(world, "70003", invoice_no="70001")
+                for _ in range(2):
+                    self.hour(world)
+                    # No row says 70003 any more, so the unreadable part is shown again too, once.
+                    self.assertEqual([("70001", "", "SET ASIDE"), ("70001", "invoice", "CHECK"), ("70003", "", "CANNOT READ")], self.bills(world))
+                self.assertNotIn("Download Reading", self.quiet(world.run("drafts"))["steps"], "every bill is known to have its row")
+
+    def test_a_good_bill_that_was_set_aside_is_not_placed_again_every_hour(self) -> None:
+        # Row 118: from 40 such files on, a new bill would get no row, because one run places no more than 40.
+        world = self.december(excel("70001"))
+        self.cell(world, "70001", set_aside=True)
+        self.hour(world)
+        self.assertEqual([("70001", "invoice", "SET ASIDE")], self.bills(world))
+        self.assertNotIn("Download Reading", self.quiet(world.run("drafts"))["steps"], "the bill has its row")
+
+    def test_a_file_line_without_its_bills_is_read_again(self) -> None:
+        # Row 112: such a line (cut by hand, or from an older version) does not say which bills the file holds.
+        world = self.december(excel("70001"), excel("70002"))
+        for number in ("70001", "70002"):
+            whole = world.row(number)["read_files"]
+            self.cell(world, number, read_files=whole.rsplit("@", 1)[0])
+            self.assertNotEqual(whole, world.row(number)["read_files"])
+        sheet = world.data["sheet"]["Stock bills"]
+        sheet.remove(next(r for r in sheet if r[COLUMNS.index("invoice_no")] == "70002"))
+        self.hour(world)
+        self.assertEqual([("70001", "invoice", "CHECK"), ("70002", "invoice", "CHECK")], self.bills(world))
+        self.assertEqual([whole, whole], [r["read_files"] for r in world.rows()])
+
     def test_a_bill_whose_place_is_taken_is_told_until_it_has_a_row(self) -> None:
         # The row of 70001 was typed over, and a file with 70001 and 70002 comes: 70001 cannot be placed beside it.
         world = self.start(False)
@@ -2889,6 +2928,70 @@ class ReaderWarningTests(Case):
     def test_a_part_of_a_file_without_a_number(self) -> None:
         row = self.rows(("December.xlsx", [excel(), unread("invoice_number_missing", read_from="spreadsheet")]))["70001"]
         self.assertEqual("- Trust: a part of December.xlsx cannot be read (no invoice number could be read), so another bill may stand there", row["differences"])
+
+    def test_what_cannot_be_read_is_named_before_the_bill_is_compared(self) -> None:
+        # Row 113: also while there is no receipt, no goods, no supplier or no fresh data from AutoCount.
+        part = ("December.xlsx", [excel(supplier_name="Alpha Outdoor Inc."), unread("invoice_number_missing", read_from="spreadsheet")])
+        copy_of = [("INV 70001.pdf", form()), ("INV 70001 revised.pdf", unread())]
+        texts = {"part": "- Trust: a part of December.xlsx cannot be read (no invoice number could be read), so another bill may stand there",
+                 "copy": "- Trust: a copy of this bill cannot be read, look at it yourself: INV 70001 revised.pdf"}
+        ordered = ac_doc("1", "PO-000001", [ac_line("11")], day="2026-11-01", reference="70001")
+        old = "2026-12-20T07:00:00+08:00"
+        cases = {"CANNOT MATCH": {"ac": books()}, "WAITING FOR GOODS": {"ac": books([ordered])},
+                 "NO SUPPLIER": {"ac": books([PO], [GR]), "suppliers": [supplier("Beta", folder=BETA_DIR, printed="Beta")], "parent": INBOX},
+                 "CHECK": {"ac": books([PO], [GR], as_at=old)}}
+        for status, given in cases.items():
+            for kind, files in (("part", [part]), ("copy", copy_of)):
+                with self.subTest(status=status, kind=kind):
+                    world = World(**{k: v for k, v in given.items() if k != "parent"})
+                    for name, forms in files:
+                        world.file(name, forms, parent=given.get("parent", ALPHA_DIR))
+                    world.run("drafts")
+                    world.run("check")
+                    row = world.row()
+                    self.assertEqual((status, texts[kind], 1, ""), tuple(row[k] for k in ("status", "differences", "difference_count", "check_id")))
+                    if status == "CHECK":
+                        self.assertIn("not compared since", row["note"])
+                    # Compared at last, it is said once, among the other differences.
+                    world.books(books([PO], [GR]))
+                    world.data["sheet"]["Stock suppliers"][1:] = [supplier()]
+                    self.hour(world)
+                    row = world.row()
+                    self.assertEqual(("CHECK", texts[kind]), (row["status"], row["differences"]))
+                    self.assertTrue(row["check_id"])
+
+    def test_the_row_of_a_credit_note_names_the_unreadable_part_of_its_file(self) -> None:
+        world = World(ac=books([PO], [GR]))
+        world.file("December.xlsx", [excel(document_type="credit_note"), unread("invoice_number_missing", read_from="spreadsheet")])
+        world.run("drafts")
+        world.run("check")
+        (row,) = [r for r in world.rows() if r["status"] == "BY HAND"]
+        self.assertIn("a part of December.xlsx cannot be read", row["differences"])
+        self.assertEqual(["BY HAND", "CANNOT READ"], sorted(r["status"] for r in world.rows()))
+
+    def test_old_data_from_autocount_keeps_what_was_compared(self) -> None:
+        world = World(ac=books([], [GR]))
+        world.file("December.xlsx", [excel(), unread("invoice_number_missing", read_from="spreadsheet")])
+        self.hour(world)
+        before = world.row()
+        self.assertIn("a part of December.xlsx cannot be read", before["differences"])
+        self.assertIn("has no purchase order", before["differences"])
+        world.books(books([], [GR], as_at="2026-12-20T07:00:00+08:00"))
+        world.run("drafts")
+        world.run("check")
+        row = world.row()
+        self.assertIn("not compared since", row["note"])
+        for name in ("differences", "difference_count", "check_id"):
+            self.assertEqual(before[name], row[name])
+
+    def test_nothing_is_named_when_all_of_the_file_can_be_read(self) -> None:
+        for given in ({"ac": books()}, {"ac": books([PO], [GR], as_at="2026-12-20T07:00:00+08:00")}):
+            world = World(**given)
+            world.file("December.xlsx", [excel()])
+            world.run("drafts")
+            world.run("check")
+            self.assertEqual("", world.row()["differences"])
+            self.assertIn(world.row()["difference_count"], (0, ""))
 
     def test_a_pdf_with_one_scanned_page_gives_the_total(self) -> None:
         row = self.rows(("INV 70001.xlsx", excel()), ("INV 70001.pdf", form(**self.warn("scan", "page 2"))))["70001"]

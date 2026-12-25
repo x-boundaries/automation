@@ -9,6 +9,9 @@ on:
       - "n8n-workflows/consignment_invoice_check.workflow.json"
       - "tests/test_consignment_invoice_check_workflow.py"
       - "tests/n8n_code_runtime.py"
+      # Whole runs of the export, and the walker they share with the SIMBA and Town Council intakes.
+      - "tests/test_consignment_whole_runs.py"
+      - "tests/intake_whole_run.js"
       - "docs/consignment_invoice_check.md"
       - "n8n-workflows/ops_alert_email.workflow.json"
       - "n8n-workflows/README.md"
@@ -53,7 +56,7 @@ jobs:
         run: node n8n-workflows/scripts/validate-n8n-workflows.cjs
       - name: Run consignment invoice check offline contracts (Node executes the committed Code nodes)
         shell: bash
-        run: python -m unittest tests.test_consignment_invoice_check_workflow tests.test_intake_after_filing_chain -v
+        run: python -m unittest tests.test_consignment_invoice_check_workflow tests.test_intake_after_filing_chain tests.test_consignment_whole_runs -v
       - name: Whitespace check
         shell: bash
         run: git diff --check "$(git merge-base HEAD origin/main)" HEAD

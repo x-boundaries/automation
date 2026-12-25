@@ -46,7 +46,7 @@
     "Share": "This row as a % of the total.",
     "Month before": "The same figure one month earlier. For a month still running, the same days.",
     "Change": "Up or down against the earlier figure, in %.",
-    "Status": "Final: the platforms have finished sending the month. Confirmed: every order in it is paid out and checked. Provisional: still open. A later correction can still come.",
+    "Status": "Final: the month's figures are in. Confirmed: every order in it is paid out and checked. Provisional: still open. A later correction can still come.",
     "Stock now": "Units on hand at the last count in the file.",
     "Weeks of cover": "How many weeks the stock lasts at the speed it sold in this period.",
     "Qty vs prev": "Units against the same number of days just before.",

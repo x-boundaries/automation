@@ -89,7 +89,7 @@
   }
 
   /* rows(days, model): days = the per-item sales file as read or as shared() gives it, model = HM.parseItemDays(days)
-   * -> { shared, list: [record + { day, channel, part, key, code, name, order }], off: [vouchers on no item] }. */
+   * -> { shared, list: [record + { day, channel, part, key, code, name, order }], off: [{ month, part, cents, fees }: vouchers and fees on no item] }. */
   var TILLS = { mg_pos: 1, jbm_pos: 1 };
   function rows(days, model) {
     var F = {}, U = {};
@@ -110,7 +110,7 @@
         t.price = m.sales - t.returns - (t.discounts || 0);
       }
       return t;
-    }), off: model.unallocated.map(function (u, i) { return { month: u.month, part: u.group === ESALES ? (one && days.unallocated[i][U.platform]) || BOTH : u.group, cents: u.discounts }; }) };
+    }), off: model.unallocated.map(function (u, i) { return { month: u.month, part: u.group === ESALES ? (one && days.unallocated[i][U.platform]) || BOTH : u.group, cents: u.discounts, fees: u.fees }; }) };
   }
   /* catalogue(items, index): the per-item file's items and, first, the stock item list (either as Top sellers reads it)
    * -> { CODE: { description, brand } }, so an item has one brand in both views. */
@@ -181,7 +181,7 @@
    * channels() value.
    * -> { month, label, channel, channelLabel, partial, parts: [{ key, label, marketplace, brands, total, offItem }],
    *      together: { brands, total } or null (one channel only), items: [one for each item, with by: { part key: record }],
-   *      facts, orders(item, open order, ui): its orders as HTML, compare: { label, sameDays } or null }
+   *      facts, orders(item, open order, ui): its orders as HTML, file(table id, html()'s sel): fileParts() of that table, compare: { label, sameDays } or null }
    * offItem = vouchers on no item: in the month's net sales, in no brand. */
   function view(input) {
     var model = input.model, raw = input.raw, ym = input.month, one = input.rows.shared, p = HM.monthPeriod(model, ym), cp = input.compare ? HM.comparePeriod(model, p) : null;
@@ -212,12 +212,14 @@
     }
     parts.forEach(function (part) { part.brands.forEach(function (b) { finish(b, one); }); });
     var inside = { from: p.from, to: p.to, market: parts.some(function (part) { return part.marketplace; }), keep: function (r) { return keys[r.part] === 1; } };
-    return { month: ym, label: HM.monthLabel(ym), channel: input.channel, partial: p.partial ? +HM.dayIso(p.to).slice(8) + " " + HM.monthLabel(ym) : "", hasFeed: !!m, from: p.from, to: p.to,
+    var out = { month: ym, label: HM.monthLabel(ym), channel: input.channel, partial: p.partial ? +HM.dayIso(p.to).slice(8) + " " + HM.monthLabel(ym) : "", hasFeed: !!m, from: p.from, to: p.to,
       channelLabel: channels(model, raw.platforms).filter(function (c) { return c.value === input.channel; })[0].label,
       parts: parts, together: together, items: Object.keys(by).map(function (k) { return finish(by[k], one); }), offItem: parts.reduce(function (n, x) { return n + x.offItem; }, 0),
       facts: facts(input.rows, input.shared, inside),
       orders: function (item, open, ui) { return ordersOf(input.rows, input.shared, Object.assign({ codes: [item.code], id: item.code, order: open }, inside), ui); },
+      file: function (id, sel) { return viewFile(out, input.rows, input.shared, keys, id, sel); },
       compare: cp ? { label: range(cp), sameDays: cp.sameDays } : null };
+    return out;
   }
 
   /* itemRows(view, { query, brand, sort, dir }) -> the items on screen, in order. */
@@ -278,20 +280,35 @@
     return "SiteGiant's figures were read on " + dayText(f.readOn) + (f.received ? ", the list of goods received back on " + dayText(f.received) : "") + "." +
       (f.received === null ? " There is no list of goods received back, so returned goods count as lost until AutoCount has their credit note." : "");
   }
-  function lines(f) {
-    var out = [], s = function (c) { return "S$" + HM.formatCents(c); }, many = function (n, one, more) { return n.toLocaleString("en-SG") + " " + (n === 1 ? one : more); };
-    if (f.market) out.push(ads(f).join(" "));
-    if (f.siteOrders || f.newOrders || f.monthOrders) {
-      out.push(age(f));
-      if (f.warning) out.push(f.warning + (/[.!?]$/.test(f.warning) ? "" : "."));
-    }
+  function s(c) { return "S$" + HM.formatCents(c); }
+  function many(n, one, more) { return n.toLocaleString("en-SG") + " " + (n === 1 ? one : more); }
+  function reading(f) {
+    return !f.siteOrders && !f.newOrders && !f.monthOrders ? [] : [age(f)].concat(f.warning ? [f.warning + (/[.!?]$/.test(f.warning) ? "" : ".")] : []);
+  }
+  // The figures that are AutoCount's, and why.
+  function autocounts(f) {
+    var out = [];
     if (f.market && f.why === "missing") out.push("The weekly file with SiteGiant's figures was not found. Shopee and Lazada use AutoCount's vouchers and fees until it is there.");
     if (f.market && f.why === "absent") out.push("Shopee and Lazada use AutoCount's vouchers and fees: SiteGiant's figures per item are not in the weekly file yet.");
     if (f.market && f.why === "refused") out.push("SiteGiant's figures per item could not be used, because they do not add up. Shopee and Lazada use AutoCount's vouchers and fees until that is fixed." + (f.ref ? " Reference: " + f.ref + "." : ""));
     if (f.newOrders) out.push(many(f.newOrders, "new order still uses", "new orders still use") + " AutoCount's fees.");
     if (f.monthOrders) out.push(many(f.monthOrders, "order uses", "orders use") + " AutoCount's vouchers and fees: SiteGiant's figures do not have " + f.monthsGone.join(", ") + ".");
     if (f.oldOrders) out.push(many(f.oldOrders, "order", "orders") + " from before " + HM.monthLabel(f.first) + (f.oldOrders === 1 ? " uses" : " use") + " AutoCount's vouchers and fees: SiteGiant's figures start there.");
-    if (f.noCost.codes.length) out.push("No cost in AutoCount for " + many(f.noCost.codes.length, "item", "items") + ", " + s(f.noCost.net) + " of sales: " + f.noCost.codes.slice(0, 5).join(", ") + (f.noCost.codes.length > 5 ? " and more" : "") + ". The margin of the total reads a little too high.");
+    return out;
+  }
+  function withoutCost(f) {
+    return !f.noCost.codes.length ? [] : ["No cost in AutoCount for " + many(f.noCost.codes.length, "item", "items") + ", " + s(f.noCost.net) + " of sales: " + f.noCost.codes.slice(0, 5).join(", ") + (f.noCost.codes.length > 5 ? " and more" : "") + ". The margin of the total reads a little too high."];
+  }
+  /* basis(f, compared) -> { line, lead: its first sentence, more } for a page whose total holds every sale (Home, Trend, the Marketplace report). f = the facts of
+   * the days shown, compared = of those days and the ones they are compared with. line = its one line, more = the rest. */
+  function basis(f, compared) {
+    if (!f.market) return { line: "", lead: "", more: [] };
+    return { lead: ads(f)[0], line: ads(f).slice(0, 1).concat(autocounts(compared)).join(" "), more: [ads(f).slice(1).join(" ")].concat(compared.siteOrders ? [HM.NOTE_RETURNS] : [], reading(f), withoutCost(f),
+      f.noItem.net ? [s(f.noItem.net) + " was sold without an item in AutoCount. It is in these figures, and in no row of Items and brands."] : [],
+      f.lost.orders ? [s(f.lost.cents) + " was paid for " + many(f.lost.orders, "order", "orders") + " without goods, such as a lost parcel. It is not in these figures."] : []) };
+  }
+  function lines(f) {
+    var out = (f.market ? [ads(f).join(" ")] : []).concat(reading(f), autocounts(f), withoutCost(f));
     var lost = f.lost.orders ? " paid for " + many(f.lost.orders, "order", "orders") + " without goods, such as a lost parcel" : "";
     if (f.whole) {
       if (f.noItem.net || lost) out.push("Not in the total: " + [f.noItem.net ? s(f.noItem.net) + " sold without an item in AutoCount" : "", lost ? s(f.lost.cents) + lost : ""].filter(Boolean).join(" and ") + ". With " + (f.noItem.net && lost ? "them" : "that") + ", " + (f.newOrders || f.oldOrders || f.monthOrders ? "the total" : "SiteGiant's total") + " is " + s(f.whole.net) + " net sale and " + s(f.whole.profit) + " profit." +
@@ -451,6 +468,31 @@
     });
     return { steps: steps(withTotal(cols, r.shared), ui), orders: ordersOf(r, sh, o, ui), wide: wide };
   }
+  /* fileParts(rows, shared, { codes: the items in the table, or null for all, from, to, keep, picked }) -> what goes into the
+   * Excel file with a table of Top sellers or Items and brands: { notes: the lines under its total, orders: the Shopee and
+   * Lazada orders behind its items, one row for an item of an order, as a table for XBHubTables.sheet, or null }. */
+  var ORDER_COLUMNS = [["units", "Units", "units"], ["price", "Price"], ["discounts", "Discounts"], ["returns", "Returns"], ["net", "Net sale"], ["commission", "Commission"], ["payment", "Payment"], ["programme", "Programme"], ["shipping", "Shipping"], ["affiliate", "Affiliate"], ["other", "Other"],
+    ["fees", "All fees"], ["cost", "Cost"], ["profitAfterFees", "Profit"], ["marginAfterFees", "Margin after fees", "pct"]];
+  function fileParts(r, sh, o) {
+    var want = null, notes = lines(facts(r, sh, o));
+    if (o.codes) { want = {}; o.codes.forEach(function (c) { want[keyOf(c)] = 1; }); }
+    var mine = !sh.on ? [] : r.list.filter(function (x) { return x.day >= o.from && x.day <= o.to && o.keep(x) && (want ? want[x.key] : !placeholder(x)); }), list = mine.filter(function (x) { return x.order !== null; });
+    if (!list.length) return { notes: notes, orders: null };
+    var figures = function (t) { return ORDER_COLUMNS.map(function (c) { var h = shown(t, c[0], c[2]); return h === NO_COST ? "No cost" : h; }); }, sum = finish(list.reduce(add, rec()), true);
+    list = list.map(function (x) { return finish(Object.assign({}, x), true); }).sort(function (a, b) { return b.day - a.day || a.order - b.order; });
+    return { notes: notes, orders: { name: "Orders", notes: mine.length > list.length ? ["Shopee and Lazada only: the sales files have no order numbers of the other channels."] : [],
+      columns: ["Day", "Order", "Platform", "Item", "Description"].map(function (l) { return { label: l }; }).concat(ORDER_COLUMNS.map(function (c) { return { label: c[1], num: true }; }), [{ label: "Figures from" }, { label: "Note" }]),
+      rows: list.map(function (x) {
+        var d = sh.orders[x.order];
+        return [dayText(d.day), d.number, d.platform, x.code, x.name].concat(figures(x), [d.source, [back(x), partCost(x)].filter(Boolean).join("; ")]);
+      }).concat([["Total", "", "", "", ""].concat(figures(sum), ["", ""])]) } };
+  }
+  // The same for one table of Items and brands, by the table's id.
+  function viewFile(v, r, sh, keys, id, sel) {
+    var one = v.parts.filter(function (p) { return id === "brands-" + p.key.toLowerCase(); })[0], items = id === "items";
+    return fileParts(r, sh, { from: v.from, to: v.to, codes: items ? itemRows(v, sel).map(function (i) { return i.code; }) : null, picked: items && !!(sel.brand || String(sel.query || "").trim()),
+      market: one ? one.marketplace : v.facts.market, keep: function (x) { return one ? x.part === one.key : keys[x.part] === 1; } });
+  }
   function itemPanel(v, i, sel, ui) {
     return "<h4>From price to margin, S$ without GST</h4>" + steps(withTotal(v.parts.map(function (p) { return { label: p.label, sum: i.by[p.key] || null }; }), v.facts.shared), ui) + v.orders(i, sel.order, ui);
   }
@@ -545,6 +587,6 @@
       notes(v, tab).map(function (t) { return '<p class="facts">' + ui.esc(t) + "</p>"; }).join("") + '<div data-ipanel="' + tab + '">' + body + under(picked ? Object.assign({}, v.facts, { whole: null }) : v.facts, ui) + "</div>";
   }
 
-  return { ALL: ALL, BOTH: BOTH, NO_BRAND: NO_BRAND, channels: channels, view: view, rows: rows, catalogue: catalogue, itemRows: itemRows, brandNames: brandNames, notes: notes, facts: facts, lines: lines, under: under, snapshot: snapshot, html: html,
-    panel: panel, ordersOf: ordersOf, order: order, orderCard: orderCard, findOrders: findOrders };
+  return { ALL: ALL, BOTH: BOTH, NO_BRAND: NO_BRAND, channels: channels, view: view, rows: rows, catalogue: catalogue, itemRows: itemRows, brandNames: brandNames, notes: notes, facts: facts, lines: lines, basis: basis, under: under, snapshot: snapshot, html: html,
+    panel: panel, fileParts: fileParts, ordersOf: ordersOf, order: order, orderCard: orderCard, findOrders: findOrders };
 });

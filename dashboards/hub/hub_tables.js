@@ -127,7 +127,7 @@
    * sortAs). A number column writes numbers with their format; a date column writes days; text stays text. A blank
    * keeps its words (n/a, Gap) as text; an empty cell is left empty.
    * marginNote (optional): what a reader of a margin must know. It goes under the table when the table shows a
-   * margin or a profit (a column title or a row's first cell says so), and nowhere else.
+   * margin or a profit (a column title or a row's first cell says so), and nowhere else. notes (optional): lines that always go under it.
    * title and sub (optional): a line and smaller lines over the table, for a figure that must not travel without them. */
   function showsMargin(cols, rows) {
     return cols.map(function (c) { return c.label; }).concat(rows.map(function (r) { return r[0] && typeof r[0] === "object" ? r[0].text : r[0]; }))
@@ -142,7 +142,7 @@
     var kinds = cols.map(function (c, j) { return columnKind(!!c.num, parsed.map(function (r) { return r[j]; })); });
     return Object.assign(spec.title ? { title: String(spec.title), sub: (spec.sub || []).map(String) } : {}, {
       name: String(spec.name || ""),
-      notes: spec.marginNote && showsMargin(cols, rows) ? [String(spec.marginNote)] : [],
+      notes: (spec.notes || []).map(String).concat(spec.marginNote && showsMargin(cols, rows) ? [String(spec.marginNote)] : []),
       columns: cols.map(function (c) { return { label: String(c.label == null ? "" : c.label) }; }),
       rows: parsed.map(function (r) {
         return r.map(function (c, j) {

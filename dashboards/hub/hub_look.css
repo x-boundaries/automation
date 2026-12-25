@@ -69,7 +69,7 @@ table.full { font-size: .8rem; } table.full th, table.full td { padding-inline: 
 table.full td .small { font-size: .74rem; } table.full tr.total > td { font-size: .74rem; }
 tr.item, tr.ord { cursor: pointer; } tr.item:hover > td, tr.ord:hover > td { background: var(--accent-soft); }
 .scroll:has(> table > tbody > tr.opened) { container-type: inline-size; }
-table tbody tr.opened > td, table tbody tr.opened:hover > td { position: static; padding: 0; color: inherit; background: var(--bg); box-shadow: none; max-width: none; white-space: normal; text-align: left; }
+table tbody tr.opened > td, table tbody tr.opened:hover > td, table.pin1 > tbody > tr.opened > td { position: static; padding: 0; color: inherit; background: var(--bg); box-shadow: none; max-width: none; white-space: normal; text-align: left; }
 .inrow { position: sticky; left: 0; width: 100cqw; box-sizing: border-box; padding: 12px 16px 18px 26px; display: grid; gap: 10px; } .inrow > * { min-width: 0; } .inrow h4, .guide h4 { margin: 0; font-size: .92rem; } .inrow p { margin: 0; }
 .inrow .inrow { padding-left: 12px; } .order { display: grid; gap: 8px; } .order h4, .order p { margin: 0; } #subview > .order { margin-top: 18px; }
 table.in { width: auto; min-width: min(100%, 420px); font-size: .86rem; } table.in > thead th, table.in > tbody > tr > * { padding: 4px 12px 4px 0; } table.in > tbody > tr > *:not(:first-child), table.in > thead th:not(:first-child) { padding-left: 12px; }
