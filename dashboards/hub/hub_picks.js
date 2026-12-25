@@ -15,6 +15,7 @@
  *   options(id, list)      -> the filter's list with that choice first, once (a filter of several picks, whose All is
  *                             an empty list, shows option(id).label instead)
  *   clear(picks, ids)      -> picks, with those filters back on All
+ *   fromHome(picks)        -> picks, as a page opened from Home starts: every channel and both platforms
  *   settleBuying(picks, items, channels) -> picks, with each Buying pick that the items no longer hold back on All
  */
 (function (root, factory) {
@@ -61,6 +62,9 @@
   }
   function clear(picks, ids) { ids.forEach(function (id) { picks[FILTERS[id][1]] = all(id); }); return picks; }
 
+  // Home speaks of the whole company, so what its Open buttons open does too, whatever was picked on another page.
+  function fromHome(picks) { return clear(picks, ["channels", "platform"]); }
+
   function same(a, b) { return String(a || "").toUpperCase() === String(b || "").toUpperCase(); }
   // Brand, gender, category and style narrow each other in this order. A brand that is gone takes the picks under it along.
   var STEPS = [["bBrand", "brand"], ["bGender", "gender"], ["bCategory", "category"], ["bStyle", "styleCode"]];
@@ -75,5 +79,5 @@
     if (channels.indexOf(picks.bChan) < 0) picks.bChan = all("bChan");
     return picks;
   }
-  return { IDS: IDS, all: all, where: where, option: option, options: options, start: start, clear: clear, settleBuying: settleBuying };
+  return { IDS: IDS, all: all, where: where, option: option, options: options, start: start, clear: clear, fromHome: fromHome, settleBuying: settleBuying };
 });

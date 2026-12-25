@@ -122,6 +122,15 @@
     var list = styles.slice().sort(function (a, b) { return orderFirst(b) - orderFirst(a); }), rest = list.slice(FIRST_STYLES);
     return { shown: list.slice(0, FIRST_STYLES), more: rest.length, units: styles.some(function (s) { return s.need === null; }) ? null : rest.reduce(function (n, s) { return n + s.need; }, 0) };
   }
+  /* orderWords(r) -> what an order suggestion says first: lead (the big figure) and notes (the lines right under it), and
+   * the same words for its Excel files, over their rows: sizesFile and stylesFile, { title, lines } or null for none. */
+  function orderWords(r) {
+    var n = function (v) { return Math.round(v).toLocaleString("en-SG"); }, need = r.totals.need;
+    var lead = r.mix ? r.mix.lead : (need !== null ? "Order " + n(need) : "Target demand " + n(r.demand)) + " units for " + r.target;
+    var notes = [r.baseNote, r.mix && r.mix.note].filter(Boolean);
+    return { lead: lead, notes: notes, sizesFile: notes.length ? { title: lead, lines: notes } : null,
+      stylesFile: r.baseNote ? { title: "Order for " + r.target + ", by style", lines: [r.baseNote] } : null };
+  }
   // The class of row i of a table of sizes: a row after the first ones of a long list hides until Show all.
   function rowCls(rows, i) { return isLong(rows) && i >= FIRST_ROWS ? ' class="older"' : ""; }
 
@@ -208,7 +217,7 @@
       var mS = Math.max.apply(null, sR.map(function (r) { return r.units; }).concat([1])), mC = Math.max.apply(null, cR.map(function (r) { return r.units; }).concat([1]));
       var run = sR.map(function (r) {
         var w = attrWord("size", r.key);
-        return '<button type="button" class="sz-c" data-size="' + esc(r.key) + '" aria-pressed="' + same(s0.size, r.key) + '"' + (attrReal(r.key) ? "" : " disabled") + ' aria-label="Size ' + esc(w) + ", " + nf(r.units) + " units, " + pc1(r.units, S.total) + '"><span class="plot"><em>' + nf(r.units) + '</em><i style="height:' + (Math.max(0, r.units) / mS * 118).toFixed(0) + 'px"></i></span><b>' + esc(w) + "</b><small>" + pc1(r.units, S.total) + "</small></button>";
+        return '<button type="button" class="sz-c" data-size="' + esc(r.key) + '" aria-pressed="' + same(s0.size, r.key) + '"' + (attrReal(r.key) ? "" : " disabled") + ' aria-label="Size ' + esc(w) + ", " + nf(r.units) + " units, " + pc1(r.units, S.total) + '"><span class="plot"><em>' + nf(r.units) + '</em><i style="--h:' + (Math.max(0, r.units) / mS).toFixed(4) + '"></i></span><b>' + esc(w) + "</b><small>" + pc1(r.units, S.total) + "</small></button>";
       }).join("");
       var cols = cR.map(function (r) {
         var w = attrWord("colour", r.key);
@@ -334,6 +343,6 @@
     }
     return { sizeRows: sizeRows, sizeFilter: sizeFilter, askView: askView, filterOf: filterOf, sizesHtml: sizesHtml, speedResult: speedResult, speedHtml: speedHtml };
   }
-  return { LEVELS: LEVELS, make: make, sizePeriods: sizePeriods, speedPeriods: speedPeriods, speedDays: speedDays, speedDates: speedDates, period: period, isLong: isLong, firstBars: firstBars, orderStyles: orderStyles, rowCls: rowCls, askOrder: askOrder,
+  return { LEVELS: LEVELS, make: make, sizePeriods: sizePeriods, speedPeriods: speedPeriods, speedDays: speedDays, speedDates: speedDates, period: period, isLong: isLong, firstBars: firstBars, orderStyles: orderStyles, orderWords: orderWords, rowCls: rowCls, askOrder: askOrder,
     attrWord: attrWord, attrReal: attrReal, genderWord: genderWord, nice: nice, dayWords: dayWords };
 });

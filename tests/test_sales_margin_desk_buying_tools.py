@@ -41,6 +41,14 @@ process.stdin.on('data', (c) => { input += c; });
 process.stdin.on('end', () => {
   const job = JSON.parse(input);
   const out = job.calls.map((c) => {
+    if (c.fn === 'kept') {   // clear speed asked for again and again over one load, then over the next one
+      const load = (raw) => { const m = B.parseItemDays(raw.item_days); let s = B.parseStockState(raw.state); if (s.adjustFields) s = B.applyAdjustRule(s, m); return [m, B.parseItemIndex(raw.index), s, B.parsePurchasing(raw.purchasing)]; };
+      const ask = (l, o) => B.salesClearSpeed(l[0], l[1], l[2], l[3], o), a = load(job.raw), b = load(c.raw), one = ask(a, { level: 'item' }), n = one.rows.length;
+      const again = ask(a, { level: 'item' }), same = again.rows === one.rows;
+      again.rows = [];           // a caller that shortens its own list
+      return { same: same, untouched: ask(a, { level: 'item' }).rows.length === n, otherAsk: ask(a, { level: 'size' }).rows !== one.rows, noPo: B.salesClearSpeed(a[0], a[1], a[2], null, { level: 'item' }).totals.onOrder,
+        next: ask(b, { level: 'item' }).totals.units, newModel: B.salesClearSpeed(b[0], a[1], a[2], a[3], { level: 'item' }).totals.units, first: one.totals.units };
+    }
     try {
       const raw = Object.assign({}, job.raw, c.raw || {});
       const model = raw.item_days ? B.parseItemDays(raw.item_days) : null;
@@ -189,10 +197,30 @@ def open_po(raw):
 
 def style_of(code, attrs):
     a = attrs.get(code.upper())
-    return (a["brand"] or "(No brand)") + " | " + a["style_code"] if a and a["style_code"] else "item " + code
+    return (a["brand"] or "Brand missing in AutoCount") + " | " + a["style_code"] if a and a["style_code"] else "item " + code
 
 
 class BuyingToolsTests(unittest.TestCase):
+    def test_an_item_without_a_brand_says_so_in_the_hubs_words(self):
+        """#292 row 59: the Hub says "Brand missing in AutoCount" on every page."""
+        raw = json.loads(json.dumps(self.raw))
+        at = raw["index"]["item_fields"].index("brand")
+        for r in raw["index"]["items"]:
+            r[at] = ""
+        rows = run_node(raw, [{"fn": "byAttr", "opts": {"by": "brand"}}])[0]["rows"]
+        self.assertIn("Brand missing in AutoCount", [r["key"] for r in rows])
+        self.assertNotIn("(No brand)", json.dumps(rows))
+
+    def test_clear_speed_is_worked_out_once_a_load(self):
+        """#292 row 144: Home and Clear speed ask for the same answer at every draw. A new load never meets an old one."""
+        raw = json.loads(json.dumps(self.raw))
+        f = {k: i for i, k in enumerate(raw["item_days"]["row_fields"])}
+        raw["item_days"]["rows"] = [r for r in raw["item_days"]["rows"] if r[f["units"]] < 3]
+        got = run_node(self.raw, [{"fn": "kept", "raw": raw}])[0]
+        self.assertEqual((got["same"], got["untouched"], got["otherAsk"], got["noPo"]), (True, True, True, None), got)
+        self.assertNotEqual(got["next"], got["first"])
+        self.assertEqual(got["newModel"], got["next"])
+
     @classmethod
     def setUpClass(cls):
         cls.raw = load_fixture()

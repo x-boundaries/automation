@@ -75,9 +75,10 @@ LOCAL = {
     "folder": "Example Local", "currency": "SGD", "overseas": False, "tax_code": "TX-EXAMPLE",
     "layouts": [{"name": "list", "columns": {"item_code": "Code", "quantity": "Qty", "price": "Price"}}],
 }
-PASTE = [{"heading": "Item Code", "field": "item_code"}, {"heading": "Description", "field": "description"},
+# AutoCount's own column names, plus one more of them with a fixed text.
+PASTE = [{"heading": "ItemCode", "field": "item_code"}, {"heading": "Description", "field": "description"},
          {"heading": "Location", "text": "MAIN"}, {"heading": "UOM", "field": "unit"}, {"heading": "Qty", "field": "quantity"},
-         {"heading": "Unit Price", "field": "price"}, {"heading": "Tax Code", "field": "tax_code"}]
+         {"heading": "UnitPrice", "field": "price"}, {"heading": "TaxCode", "field": "tax_code"}]
 HEAD = ["ITEMCODE", "Name", "Qty", "Unit"]
 
 
@@ -242,9 +243,10 @@ class ReadyTests(PasteFolder):
         self.assertEqual(book[opl.READY][0], [c["heading"] for c in PASTE])
 
     def test_the_columns_follow_the_settings(self):
-        self.raw["paste_columns"] = [PASTE[5], PASTE[4], PASTE[0]]
-        _, _, ready = self.check([HEAD, [JACKET_S, "x", 4, 11049]])
-        self.assertEqual(ready, [["11049", "4", JACKET_S]])
+        self.raw["paste_columns"] = [PASTE[0], PASTE[5], PASTE[4]]
+        summary, _, ready = self.check([HEAD, [JACKET_S, "x", 4, 11049]], supplier="Example Outdoor")
+        self.assertEqual(ready, [[JACKET_S, "11049", "4"]])
+        self.assertIn("tax cells are empty", summary)
 
     def test_codes_keep_blanks_and_zeros_and_text_never_runs(self):
         for code in ("EX 12  B", "007", "=1+1", "+65", "-5 PACK", "@SUM"):
@@ -290,8 +292,19 @@ class ReadyTests(PasteFolder):
         summary, _, ready = self.check([HEAD, [JACKET_S, "x", 1, 5]])
         self.assertIsNone(ready[0][6])
         self.assertIn("the tax must be 0", summary)
-        summary, _, ready = self.check([["Code", "Qty", "Price"], [JACKET_S, 1, 5]], supplier="Example Local")
+        rows = [["Code", "Qty", "Price"], [JACKET_S, 1, 5]]
+        summary, _, ready = self.check(rows, supplier="Example Local")
         self.assertEqual(ready[0][6], "TX-EXAMPLE")
+        self.assertNotIn("the tax must be 0", summary)
+        self.assertNotIn("tax cells", summary)
+
+    def test_an_empty_tax_cell_is_called_the_default_and_never_no_tax(self):
+        said = "AutoCount then fills in the supplier's default tax code, or its own: an empty cell does not mean \"no tax\"."
+        self.assertIn(said, self.check([HEAD, [JACKET_S, "x", 1, 5]])[0])
+        self.raw["paste_columns"] = PASTE[:-1]  # without a tax column AutoCount does the same, also for a local order
+        rows = [["Code", "Qty", "Price"], [JACKET_S, 1, 5]]
+        summary = self.check(rows, supplier="Example Local")[0]
+        self.assertIn(said, summary)
         self.assertNotIn("the tax must be 0", summary)
 
     def test_a_csv_file(self):
@@ -303,7 +316,11 @@ class ReadyTests(PasteFolder):
         rows = [HEAD, [JACKET_S, "x", 1, 5]]
         self.assertNotIn("not been tried in AutoCount", self.check(rows)[0])
         self.raw["paste_tested_on"] = None
-        self.assertIn("not been tried in AutoCount", self.check(rows, name="B.xlsx")[0])
+        self.assertIn("The paste has not been tried in AutoCount", self.check(rows, name="B.xlsx")[0])
+
+    def test_every_result_says_how_to_paste(self):
+        summary = self.check([HEAD, [JACKET_S, "x", 1, 5]])[0]
+        self.assertIn("with its heading row, and paste it once: a second paste adds the lines again", summary)
 
 
 class CheckFirstTests(PasteFolder):
@@ -441,6 +458,29 @@ class PriceTests(PasteFolder):
         self.assertIn("50 on 2026-10-01", self.rise("100", name="B.xlsx")[1])
         self.item(JACKET_S, uom="SET")
         self.assertIsNone(self.rise("100", name="C.xlsx")[1])
+
+    def test_a_price_with_more_than_two_decimals_is_shown_and_stays_in_the_list(self):
+        self.raw["prices_folder"] = None  # it does not depend on earlier prices
+        rows = [HEAD, [JACKET_S, "x", 1, Decimal("101.125")], [JACKET_M, "x", 1, Decimal("101.12")], [SOCKS, "x", 1, "5.50"],
+                [NEW_ONE, "x", 1, Decimal("0.001")]]
+        summary, first, ready = self.check(rows)
+        self.assertEqual([(f["Row in the file"], f["In the paste list"]) for f in first], [("5", "No"), ("2", "Yes")])
+        self.assertEqual(first[1]["Reason"], "The price 101.125 has more than 2 decimals: AutoCount rounds it to 2")
+        self.assertTrue(first[0]["Reason"].startswith("The price 0.001 has more than 2 decimals"), first[0])
+        self.assertIn("New item", first[0]["Reason"])
+        self.assertEqual([(r[0], r[5]) for r in ready], [(JACKET_S, "101.125"), (JACKET_M, "101.12"), (SOCKS, "5.5")])
+        self.assertIn("Prices with more than 2 decimals | 2", summary)
+        self.assertIn("so its total can differ from the one here", summary)
+
+    def test_a_price_with_two_faults_names_both_and_whole_cents_say_nothing(self):
+        self.bought(JACKET_S, "100")
+        summary, reason = self.rise("120.005", name="A.xlsx")
+        self.assertEqual(reason, "Price up 20%: 100 on 2026-11-01, now 120.005; "
+                                 "The price 120.005 has more than 2 decimals: AutoCount rounds it to 2")
+        summary, reason = self.rise("100.25", name="B.xlsx")
+        self.assertIsNone(reason)
+        self.assertIn("Prices with more than 2 decimals | 0", summary)
+        self.assertNotIn("so its total can differ", summary)
 
     def test_the_unit_of_the_figures_is_said(self):
         self.assertIn("per unit of AutoCount (PCS)", self.rise("100")[0])
@@ -807,12 +847,23 @@ class RunTests(PasteFolder):
         self.assertEqual(self.run_job()[1]["checked"], 1)
         self.assertEqual(self.parts(source)[2][0][4], "9")
 
+    def test_a_result_is_made_again_when_the_paste_columns_change(self):
+        source = self.drop(self.ROWS)
+        self.run_job()
+        self.raw["price_rise_percent"] = 7  # another setting leaves the result alone
+        self.assertEqual(self.run_job()[1]["kept"], 1)
+        for columns in (PASTE[:-1], [PASTE[0], *PASTE[:0:-1]], [*PASTE[:2], {"heading": "Location", "text": "SHOP"}, *PASTE[3:]]):
+            self.raw["paste_columns"] = columns
+            self.assertEqual(self.run_job()[1]["checked"], 1, columns)
+            self.assertEqual(self.result(source)[opl.READY][0], [c["heading"] for c in columns])
+            self.assertEqual(self.run_job()[1]["kept"], 1)
+
     def test_a_result_without_its_summary_or_that_is_damaged_is_made_again(self):
         source = self.drop([HEAD, *[[JACKET_S, "x%d" % n, n, 5] for n in range(1, 300)]])
         good = self.drop(self.ROWS, name="Z.xlsx")
         self.run_job()
         path = self.result_path(source)
-        for spoil in (lambda: write_xlsx(path, {opl.READY: [["Item Code"], [JACKET_S]]}), lambda: path.write_bytes(path.read_bytes()[:50]),
+        for spoil in (lambda: write_xlsx(path, {opl.READY: [["ItemCode"], [JACKET_S]]}), lambda: path.write_bytes(path.read_bytes()[:50]),
                       lambda: damage(path)):
             spoil()
             code, said = self.run_job()
@@ -929,12 +980,66 @@ class SettingsTests(PasteFolder):
                 with self.subTest(code=code, raw=raw):
                     self.assertEqual(self.code_of(raw), code)
 
+    def refused_columns(self, columns):
+        """(what check-settings prints, what a run prints) for these paste columns; both must end with exit code 2."""
+        self.raw["paste_columns"] = columns
+        config = self.root / "s.json"
+        config.write_text(json.dumps(self.raw))
+        said = []
+        for command in ("check-settings", "run"):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(opl.main([command, "--config", str(config)], now=NOW), 2, columns)
+            said.append(json.loads(out.getvalue()))
+        return said
+
+    def test_only_the_own_column_names_of_autocount_are_taken(self):
+        source = self.drop([HEAD, [JACKET_S, "x", 1, 5]])
+        fields = [c for c in PASTE if "field" in c]
+        right = {"item_code": "ItemCode", "description": "Description", "unit": "UOM", "quantity": "Qty", "price": "UnitPrice",
+                 "tax_code": "TaxCode"}
+        self.assertEqual({c["field"]: c["heading"] for c in fields}, right)
+        spaced = {"item_code": "Item Code", "description": "Item Description", "unit": "Unit", "quantity": "Quantity",
+                  "price": "Unit Price", "tax_code": "Tax Code"}
+        for n, column in enumerate(fields):
+            for wrong in (spaced[column["field"]], column["heading"].lower(), column["heading"].upper() + "S", "SubTotal"):
+                with self.subTest(wrong=wrong):
+                    columns = [*fields[:n], {**column, "heading": wrong}, *fields[n + 1:]]
+                    for said in self.refused_columns(columns):
+                        self.assertEqual(said, {
+                            "ok": False, "code": "settings_paste_headings_invalid",
+                            "why": "Paste column %d must have the heading %s, spelled exactly like that. With another one "
+                                   "AutoCount refuses the paste, or ignores the column without a warning." % (n + 1, right[column["field"]])})
+        self.assertFalse(self.result_path(source).exists())
+
+    def test_the_item_code_must_be_the_first_column(self):
+        for columns in ([PASTE[1], PASTE[0], *PASTE[2:]], [PASTE[2], PASTE[0], PASTE[4], PASTE[5]], [PASTE[4], PASTE[5], PASTE[0]]):
+            for said in self.refused_columns(columns):
+                self.assertEqual((said["code"], said["why"]), (
+                    "settings_paste_headings_invalid", "The first paste column must be ItemCode. AutoCount refuses the paste otherwise."))
+
+    def test_a_fixed_column_needs_another_column_name_of_autocount(self):
+        own = {"ItemCode", "Description", "UOM", "Qty", "UnitPrice", "TaxCode"}
+        self.assertEqual((len(opl.AUTOCOUNT_COLUMNS), own - set(opl.AUTOCOUNT_COLUMNS)), (29, set()))
+        needed = [PASTE[0], PASTE[4], PASTE[5]]
+        for name in opl.AUTOCOUNT_COLUMNS:
+            self.raw["paste_columns"] = [*needed, {"heading": name, "text": "x"}]
+            # A fixed tax code would give an overseas order a GST code, so the six filled columns take no fixed text.
+            self.assertEqual(self.code_of(self.raw), "settings_paste_headings_invalid" if name in own else None, name)
+        for name in ("Warehouse", "location", "Delivery Date"):
+            said = self.refused_columns([*needed, {"heading": name, "text": "x"}])[0]
+            self.assertEqual((said["code"], said["why"]), (
+                "settings_paste_headings_invalid", "Paste column 4 has a fixed text: its heading must be another column name of "
+                                                   "AutoCount, and stand once. The runbook lists them."))
+        self.refused_columns([*needed, PASTE[2], PASTE[2]])
+
     def test_the_example_is_made_up_and_refused_until_filled_in(self):
         raw = json.loads(EXAMPLE.read_text(encoding="utf-8"))
         self.assertEqual(self.code_of(raw), "settings_orders_folder_invalid")
         # Not tried in AutoCount yet, and no price file yet: both are said on every result.
         self.assertEqual((raw["paste_tested_on"], raw["prices_folder"]), (None, None))
         self.assertEqual((raw["max_age_minutes"], raw["price_rise_percent"], raw["price_fall_percent"]), (180, 5, 50))
+        self.assertEqual([c["heading"] for c in raw["paste_columns"]], ["ItemCode", "Description", "UOM", "Qty", "UnitPrice", "TaxCode"])
         folder = json.dumps(str(self.root))[1:-1]
         self.assertIsNone(self.code_of(json.loads(re.sub(r"REPLACE_WITH_[A-Z_]+", lambda _: folder, json.dumps(raw)))))
 
@@ -974,9 +1079,13 @@ class InstallerPowerShell51Tests(PasteFolder):
         if sys.platform != "win32":
             self.skipTest("Windows PowerShell 5.1 runs only on Windows")
         super().setUp()
+        # A copy, so that the code folder is never a pinned clone, also when the tests run inside one.
+        self.scripts = self.root / "code" / "scripts"
+        shutil.copytree(SCRIPTS, self.scripts, ignore=shutil.ignore_patterns("__pycache__"))
 
     def run_installer(self, config):
-        args = [shutil.which("powershell"), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(INSTALLER),
+        args = [shutil.which("powershell"), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
+                str(self.scripts / INSTALLER.name),
                 "-PythonExe", sys.executable, "-UserId", "EXAMPLE-PC\\example-user", "-TaskName", self.TASK_NAME,
                 "-ConfigPath", str(config), "-DryRun"]
         done = subprocess.run(args, capture_output=True, text=True, timeout=180, cwd=str(self.root))
@@ -1000,10 +1109,24 @@ class DocumentTests(unittest.TestCase):
     def test_the_pages_name_what_the_job_uses(self):
         for path, words in ((STAFF_GUIDE, (opl.SUMMARY, opl.CHECK_FIRST, opl.READY, opl.RESULT_FOLDER, "NOT COMPLETE", "NOT CHECKED YET")),
                             (RUNBOOK, ("XB-OrderPasteList", opl.SETTINGS_SCHEMA, "paste_tested_on", "price_rise_percent",
-                                       "max_age_minutes", documents.FILE_NAME, "stock_item_index.json.gz", *opl.PASTE_FIELDS))):
+                                       "max_age_minutes", documents.FILE_NAME, "stock_item_index.json.gz", *opl.PASTE_FIELDS,
+                                       *opl.AUTOCOUNT_COLUMNS))):
             text = path.read_text(encoding="utf-8")
             for word in words:
                 self.assertIn(word, text, path.name)
+
+    def test_the_guides_never_call_an_empty_tax_cell_no_tax(self):
+        for path in (RUNBOOK, STAFF_GUIDE):
+            text = path.read_text(encoding="utf-8")
+            self.assertIn('does not mean "no tax"', text, path.name)
+            self.assertNotIn("column order", text, path.name)  # AutoCount goes by the names
+
+    def test_the_staff_guide_has_the_steps_of_the_paste_test(self):
+        text = STAFF_GUIDE.read_text(encoding="utf-8")
+        at = [text.index(words) for words in ("choose the supplier first", "with its heading row", "**Edit** tab",
+                                              "Paste Item Detail Only", "Paste once", "number of lines and the total", "answer **No**")]
+        self.assertEqual(at, sorted(at))
+        self.assertIn("2 decimals", text)
 
     def test_no_private_word_in_the_new_files(self):
         for path in (RUNBOOK, STAFF_GUIDE, EXAMPLE, INSTALLER, SCRIPTS / "order_paste_list.py"):
