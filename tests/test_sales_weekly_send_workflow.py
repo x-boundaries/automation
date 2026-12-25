@@ -26,6 +26,7 @@ TESTS = ROOT / "tests"
 if str(TESTS) not in sys.path:
     sys.path.insert(0, str(TESTS))
 
+from email_alert_samples import joined  # noqa: E402
 import test_sales_weekly as tsw  # noqa: E402  (fake S2 files and the real sales_weekly module)
 
 sw = tsw.sw
@@ -383,7 +384,7 @@ class SalesWeeklySendCodeTests(tsw.Base):
         text, html = (part.get_content().replace("\r\n", "\n") for part in msg.iter_parts())
         self.assertIn("\nINFO | Nov 2026 - S$ ex-GST - AutoCount - compared with Oct 2026\n", text)
         for heading in ("By channel", "Against target", "Month by month since Oct 2026", "By brand"):
-            self.assertIn(heading, html)
+            self.assertIn(heading, joined(html))
 
     def test_every_held_month_becomes_one_ops_alert_and_no_staff_email(self):
         cases = list(zip(sw.HOLD_CODES, reversed(sw.HELD_CHANNELS)))

@@ -54,7 +54,7 @@ Every notice is one message with a plain-text part and an HTML part, sent throug
 
 - **With a table-first `report`** (it has a `status`): a navy band with the brand line, the title, the status badge and the period; the headline; figure tiles if any; the tables (a blank heading shows none); the Next box; then the notes and the footer as small print. The text part is built from the same report: `TITLE`, `STATUS | period`, headline, figures, the column labels and one `- a | b | c` line per row, `Next: ...`, `--`, the notes, the footer line. The subject and the recipients still come only from the kind, never from the report.
 - **With any other `report`:** the HTML is the staff report layout (navy header band, headline, figure tiles, numbered tables with share bars and totals, notes, footer). The text part is rendered from the same report: headline, figures, numbered sections, notes and the fixed footer.
-- **Without one:** the HTML lays the `lines` out with a headline, headings, lists and a footer; the text part is the head (in test mode), the lines and the one-line small print. Since the table-first change (email tables E1) that small print is one line instead of two, and the HTML uses the brand guide colours; nothing else changed for a lines-only caller.
+- **Without one:** the HTML draws the `lines` in the one email design ([email_design.md](email_design.md)): navy band, first line in bold, a What / Detail table, the Next box and small print; the text part is the head (in test mode), the lines and the one-line small print. Since the table-first change (email tables E1) that small print is one line instead of two.
 - **Test mode** puts the `TEST: would go to ...` line in a yellow banner at the top of both layouts, so the operations inbox previews the real look.
 - **Fallback:** if the HTML cannot be built, or is over 80,000 characters (Gmail clips messages over about 102 KB), the notice is still sent, text-only, with the lines text. The log row and the answer then carry `render_failed`.
 - Every caller string is HTML-escaped and only ever shown as text. The renderer has one source, [`n8n-workflows/shared/xb_email_render.js`](../n8n-workflows/shared/xb_email_render.js); `python n8n-workflows/scripts/generate_email_render.py` copies it into the **Validate Notice Request** and **Render Email** Code nodes, and a test fails if a copy differs. Edit the source, never the node.
@@ -342,6 +342,7 @@ The four Data Table nodes carry `REPLACE_WITH_ALERT_LOG_TABLE_ID`: the ID of the
     - Read back: `active` true, `activeVersionId` equal to the new `versionId`, only those differences from the backups, and `RESTOCK_WEEKLY` not in `live_kinds`.
     - The first email is the restock job's own first run, by hand, in test mode (step 4 of [restock_list.md](restock_list.md#live-steps)). It goes live with its own owner OK (step 6 there): fill `buying_lead` and `owner`, and add `RESTOCK_WEEKLY` to `live_kinds`.
     - Rollback: re-apply the backups, `Stock Issues Monthly - Send` first.
+13. **Wider emails in one design:** step D2 of [email_design.md](email_design.md#live-steps). Only the **Render Email** code changes.
 
 ## Rollback
 

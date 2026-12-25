@@ -69,7 +69,7 @@ Readers first, then senders. Everything that looks for a subject must accept bot
 
 For each n8n step (L3 to L5): read the live workflow, compare it with the last known export, save a backup under `C:\XB\backups\n8n\`, change it through the local API with every live setting and address kept as it is, publish, read it back and compare. Avoid 07:00 to 09:30 and the quarter hours.
 
-- [x] **L1, owner:** done 24 Dec 2026. update the heartbeat script and its copy ([steps](../apps-script/xb_heartbeat_watch/README.md#updating-the-script-about-3-minutes)). In Gmail, open **Settings**, **Filters and Blocked Addresses**, and look for a filter that mentions `[XB`. If there is one, tell Claude.
+- [x] **L1, owner:** done 24 Dec 2026. update the heartbeat script and its copy ([steps](../apps-script/xb_heartbeat_watch/README.md#updating-the-script-about-5-minutes)). In Gmail, open **Settings**, **Filters and Blocked Addresses**, and look for a filter that mentions `[XB`. If there is one, tell Claude.
 - [ ] **L2, controller:** the daily inbox check reads both styles. An email is a problem if its last line has `| ERROR |` or `| WARN |`, or if its subject has one of these: `Needs a Look`, `Need a Look`, `Needs a Check`, `Needs Attention`, `Not Sent`, `Missing`, `Stopped`, `No Heartbeat`, `Not Set Up`. The last line alone is not enough: the health, summary and heartbeat script emails have no severity there.
 - [x] **L3, after L1 and L2:** done 24 Dec 2026, 11:42. update `XB Ops Alert Email`.
 - [x] **L4, same sitting as L3:** done 24 Dec 2026. update `XB Daily Health` (the Monday rule's wording). If another update of that workflow is waiting, do that one first or both together.

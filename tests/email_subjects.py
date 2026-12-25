@@ -38,6 +38,7 @@ ALERT_TITLES = {
         "Member sync: missed matches still open (Monday reminder)":
             "[ Member Sync ] Missed Matches Still Open (Monday Reminder)",
         "Member sync: same mobile number, not linked": "[ Member Sync ] Same Mobile Number, Not Linked",
+        "Member sync: almost the same mobile number, not linked": "[ Member Sync ] Almost the Same Mobile Number, Not Linked",
         "Member sync: maybe the same person, not linked": "[ Member Sync ] Maybe the Same Person, Not Linked",
         "Member sync: sign-up without a member": "[ Member Sync ] Sign-up Without a Member",
         "Member sync refused to run": "[ Member Sync ] Refused to Run",
@@ -183,11 +184,11 @@ ALERT_TITLES = {
     },
     "COURIER": {
         "Courier needs you to sign in again": "[ Courier Statements ] Courier Needs You to Sign in Again",
-        "Ninja Van needs you to sign in again": "[ Courier Statements ] Ninja Van Needs You to Sign in Again",
+        "NinjaVan needs you to sign in again": "[ Courier Statements ] NinjaVan Needs You to Sign in Again",
         # The sender drops words the bracket already says.
         "Courier statement not copied to the shared drive": "[ Courier Statements ] Not Copied to the Shared Drive",
-        "Ninja Van statement not copied to the shared drive":
-            "[ Courier Statements ] Ninja Van Statement Not Copied to the Shared Drive",
+        "NinjaVan statement not copied to the shared drive":
+            "[ Courier Statements ] NinjaVan Statement Not Copied to the Shared Drive",
     },
     "NET-SALES": {
         "Confirmed figure changed": "[ Marketplace Net Sales ] Confirmed Figure Changed",
@@ -280,6 +281,12 @@ NOTICES = [
     ("SALES_WEEKLY_ALL", "All channels week to 20 Dec: S$12,341 net sales, +8.1%",
      "[ Weekly Sales ] All Channels Week to 20 Dec: S$12,341 Net Sales, +8.1%"),
     ("SALES_WEEKLY_JBM", "JBM store week to 20 Dec: no sales", "[ Weekly Sales ] JBM Store Week to 20 Dec: No Sales"),
+    ("SALES_WEEKLY_MG", "MG store week to 20 Dec: S$7,700 net sales, +34.6%",
+     "[ Weekly Sales ] MG Store Week to 20 Dec: S$7,700 Net Sales, +34.6%"),
+    ("SALES_WEEKLY_SHOPIFY", "Shopify week to 20 Dec: S$850 net sales, +26.2%",
+     "[ Weekly Sales ] Shopify Week to 20 Dec: S$850 Net Sales, +26.2%"),
+    ("SALES_WEEKLY_MARKETPLACE", "Shopee and Lazada week to 20 Dec: S$1,218 net sales, -21.8%",
+     "[ Weekly Sales ] Shopee and Lazada Week to 20 Dec: S$1,218 Net Sales, -21.8%"),
     ("SALES_MONTHLY_ALL", "All channels Dec 2026: S$12,341 net sales, +8.1%",
      "[ Monthly Sales ] All Channels Dec 2026: S$12,341 Net Sales, +8.1%"),
     ("STOCK_ISSUES_MONTHLY", "Dec 2026: 123 units in 45 documents",
