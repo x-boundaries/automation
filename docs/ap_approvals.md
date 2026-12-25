@@ -289,6 +289,7 @@ new one (see [the queue files](#the-queue-files-the-contract-with-the-autocount-
 | `AP_SAVE_COUNT` (Sync) | Sync got back fewer or more answers than the queue files it saved, so it cannot tell which file is stored. It changed no row in the Sheet; some files may be stored already | leave the ticks as they are: the next run tries again and uses a file that is already stored. If it comes back, tell the automation owner |
 | `AP_DOWNLOAD_COUNT` (Sync) | Sync got back fewer or more answers than the queue files it asked Google Drive for: a call got no answer (for example a time-out), or an answer was lost. It is not about access to the folders: when Google refuses a file, that is an answer, and other codes report it (`AP_PENDING_INVALID`, `AP_RESULT_FILE_INVALID`, `AP_RESULT_KEY_MISMATCH`). It saved no file and changed no row | leave the ticks as they are: the next run tries again. If it comes back, tell the automation owner |
 | `AP_LISTS_DOWNLOAD_COUNT` (v2, Refresh Lists) | Refresh Lists did not get back exactly three answers for the three AutoCount list files: a call got no answer (for example a time-out), or an answer was lost. It is not about access to the folder: a file Google refuses gives `AP_DRIVE_DOWNLOAD_FAILED`. It wrote nothing: the `Lists` tab keeps its last good copy | nothing at first: the next hour tries again. If it comes back, tell the automation owner |
+| `AP_STEP_NOT_RUN` (from Save Queue File) | n8n could not run one of its Code steps: none was free within a minute, it took too long or the memory was full. The file does not count as saved. Nothing wrong was written: at most an empty file with that name, or the right file that nobody checked | nothing at first: the next save fills or replaces that same file. When it goes on, look at the memory of the n8n server and restart n8n. It has no alert of its own: Sync tells it as `AP_QUEUE_FILE_NOT_SAVED`, Add Row as `AP_PENDING_NOT_SAVED` for a new invoice |
 | `AP_DRIVE_*` (any other), `AP_QUEUE_FILE_NOT_SAVED` | a Drive call or read-back failed (for a folder just moved: a wrong folder id, or digital@ has no access to it) | check Drive and the folder ids; the next run tries again |
 | `AP_PENDING_MISSING` | the stored invoice file of a ticked row, or of a `NO_SUPPLIER` bill, is not in `pending/`. In Sync it can also be there twice: `AP_QUEUE_FILE_DUPLICATE` then comes with it | delete nothing at first. Check the row's status: a row that is approved or posted (`APPROVED`, `UNDO_REQUESTED`, `HELD`, `DRY_RUN`, `POSTED` or `CANCELLED` now or before) must stay, so tell the automation owner. Then check `pending_folder_id` and that digital@ can open that folder: with a wrong folder every file looks missing. If the file is there twice, move the older one out and leave the row. Only if the file is really gone and the row was never approved, delete that row, then run its email again (a consignment invoice: in the consignment check): the row and its pending file are added again. Running it again while the row is there changes nothing |
 | `AP_PENDING_INVALID` | Sync could not use the stored invoice file of a ticked row, or of a `NO_SUPPLIER` bill. Either Google did not give the file this once (a passing error), or the file is damaged. Nothing was sent for posting. (From Add Row the file was read, so it is damaged) | from Sync, delete nothing at first: leave the tick and look at the row again after the next run (15 minutes). After a passing Google error, that run approves the ticked row by itself. If the row still says `Not sent for posting: the stored invoice data is missing or damaged` (or the bill's alert keeps coming), check that digital@ can open its file in `pending/`. If it opens, it is damaged: delete that row and that file, then run its email again (a consignment invoice: in the consignment check): both are added again |
@@ -524,6 +525,36 @@ and Daily Notices makes no Drive call.
 
 **Undo:** `PUT` both backups and activate each again, Add Row first, then read back as in step 4. The older Save Queue
 File cannot save a file, so after this undo keep `approval_rows` `false` and Sync off.
+
+### A step n8n cannot run: update the live Save Queue File
+
+When n8n cannot run a Code step, that step hands on what it was given, without an error. The older copy then answers
+`rejected` without a reason, or hands Google's own answer to the caller. The merged copy answers `failed` with
+`AP_STEP_NOT_RUN`. Do this step after [Shared drives](#shared-drives-update-the-live-copies). It adds two steps and changes
+connections, so this time the connections are replaced too.
+
+| What | Steps |
+| --- | --- |
+| New | `File Is Ready`, `Return Saved` |
+| New `parameters` | `Return Rejected`, `Return Failed`, and the note `Start Here` |
+| New connections | `File Already There`, `Keep New File Id` and `Check File Saved` |
+| New place on the canvas only | the steps to the right of `File Is Ready` |
+
+1. **Check first (read only).** Read the live workflow: it is published, and it equals the export from before this change in
+   everything but ids, credentials and the workflow's own settings. Anything else that differs: stop and report. No run of it
+   is going on, and none of its callers is due in the next minutes (Sync runs every 15 minutes once it is on).
+2. **Back up.** Export the live workflow with the date in the file name, outside this repository, and read the copy back.
+3. **Update.** Build the new version from the backup: the steps, connections and places of the merged export, with the ids and
+   Google Drive credentials the live steps have. Keep the workflow id, name and settings. `PUT` it, then
+   `POST /workflows/<id>/activate`: after a `PUT` alone, callers keep running the old version.
+4. **Read back.** `active` is true and `activeVersionId` equals the new `versionId`. Every step and connection equals the
+   merged export, every Google Drive step has its credential, and nothing else differs from the backup.
+5. **One made-up file.** Make a throwaway workflow with a manual trigger and one Execute Workflow step that calls Save Queue
+   File with a made-up file name and text, in a throwaway folder and never in a queue folder. Run it twice: both answers are
+   `saved` with the **same** file id, and the folder holds one file with the text of the second run.
+6. **Clean up.** Move that file and folder to the bin (by their ids) and archive the throwaway workflow.
+
+**Undo:** `PUT` the backup, activate, and read back as in step 4. The older copy saves files as before.
 
 ### When the queue folders move into a shared drive
 

@@ -347,7 +347,7 @@ class GeneratedCodeTests(unittest.TestCase):
 
 
 class ExportShapeTests(unittest.TestCase):
-    LAST_STEPS = {"Compare Pending File", "Check Row Added", "Check File Saved", "Check Notices Sent", "Check Lists Written"}
+    LAST_STEPS = {"Compare Pending File", "Check Row Added", "Check Notices Sent", "Check Lists Written"}
 
     def setUp(self) -> None:
         self.workflows = {path: json.loads(path.read_text(encoding="utf-8")) for path in NEW_EXPORTS}
@@ -2601,11 +2601,13 @@ class FakeDrive:
         return {"statusCode": 200, "body": body}
 
 
-def run_branch(path: Path, start: str, items: list[dict], refs: dict, drive: FakeDrive) -> tuple[str, list[dict]]:
+def run_branch(path: Path, start: str, items: list[dict], refs: dict, drive: FakeDrive, not_run: str = "") -> tuple[str, list[dict]]:
     """Runs the committed workflow from one node along its own connections: Code nodes, IF and Set nodes and their
     expressions for real, Drive calls against the fake Drive. Stops at the end of a branch, or before a node that
     would leave Drive (a Sheets call or another workflow). Items keep their files (binary) as in n8n: a Code node
-    returns its own, an IF passes them on, a Set or HTTP step drops them. Returns that node's name and its items."""
+    returns its own, an IF passes them on, a Set or HTTP step drops them. Returns that node's name and its items.
+    not_run: a Code node that n8n cannot run (no free runner, too slow, out of memory). n8n then hands on what the node was
+    given by its normal output, and nothing by its error output (workflow-execute.ts at n8n@3.6.4)."""
     workflow = export(path)
     nodes = {node["name"]: node for node in workflow["nodes"]}
     refs, name = {k: received([step_item(path, k, i) for i in v]) for k, v in refs.items()}, start
@@ -2613,7 +2615,9 @@ def run_branch(path: Path, start: str, items: list[dict], refs: dict, drive: Fak
     while True:
         node = nodes[name]
         params, kind, branch = node["parameters"], node["type"].rsplit(".", 1)[1], 0
-        if kind == "code":
+        if kind == "code" and name == not_run:
+            assert node["onError"] == "continueErrorOutput", name
+        elif kind == "code":
             result = run_items(path, name, items, refs)
             # An error leaves through the node's error output as { error: <message> }.
             items = result["output"] if result["ok"] else [j({"error": result["error"]})]
@@ -2629,6 +2633,10 @@ def run_branch(path: Path, start: str, items: list[dict], refs: dict, drive: Fak
             sent = params["queryParameters"]["parameters"]
             answers = []
             for item in items:
+                if params.get("contentType") == "binaryData" and params["inputDataFieldName"] not in item.get("binary", {}):
+                    # n8n stops here (assertBinaryData): nothing is sent, and the step's error output takes over.
+                    answers, branch = [j({"error": "This operation expects the input data to contain a binary file"})], 1
+                    break
                 url, *values = evaluate([params["url"], *(q["value"] for q in sent)], item["json"], refs)
                 answers.append(step_item(path, name, drive.request(
                     params["method"], url, dict(zip([q["name"] for q in sent], values)), sent_body(params, item, refs))))
@@ -2709,7 +2717,7 @@ class SharedDriveTests(unittest.TestCase):
                 drive = self.drive(shared)
                 first = self.save(drive, '{"a":1}\n')
                 (made,) = drive.named(self.ROW + ".json")
-                saved = ("Check File Saved", [{"outcome": "saved", "reason": "", "file_id": made["id"]}])
+                saved = ("Return Saved", [{"outcome": "saved", "reason": "", "file_id": made["id"]}])
                 self.assertEqual(saved, first)
                 self.assertEqual(saved, self.save(drive, '{"a":2}\n'))
                 (file,) = drive.named(self.ROW + ".json")  # still one file, with the new content
@@ -2782,7 +2790,7 @@ class StoredBytesTests(unittest.TestCase):
         end, answer = self.save(caller, step, item, drive)
         (file,) = drive.named(name)
         self.assertEqual(content.encode("utf-8"), file["content"])
-        self.assertEqual(("Check File Saved", {"outcome": "saved", "reason": "", "file_id": file["id"]}), (end, answer))
+        self.assertEqual(("Return Saved", {"outcome": "saved", "reason": "", "file_id": file["id"]}), (end, answer))
         return file["content"]
 
     def test_add_row_goes_on_to_the_sheet_after_its_pending_file_is_stored(self) -> None:
@@ -2823,6 +2831,46 @@ class StoredBytesTests(unittest.TestCase):
             "pending_folder_id": FOLDERS["pending"], "pending_name": "consign-0123456789abcdef.json",
             "pending_content": '{"a":1}\n'}, LosesLastByte({FOLDERS["pending"]: False}))
         self.assertEqual(("Return Failed", "failed", "AP_DRIVE_VERIFY_FAILED"), (end, answer["outcome"], answer["reason"]))
+
+
+class SaveStepNotRunTests(unittest.TestCase):
+    """n8n cannot run a Code step of Save Queue File and hands on what the step was given (#197 row 111)."""
+
+    NAME = "consign-0123456789abcdef.json"
+    STEPS = [n["name"] for n in export(SAVE)["nodes"] if n["type"].endswith(".code")]
+    # What is written before the step that cannot run. An empty file is filled by the next save of the same name.
+    WRITTEN = {"Validate Save Request": [], "Decide Create Or Update": [], "Keep New File Id": ["POST"], "Check File Saved": ["POST", "PATCH"]}
+
+    def save(self, drive: FakeDrive, not_run: str = "", **changed) -> dict:
+        request = {"folder_id": FOLDERS["approved"], "file_name": self.NAME, "content": '{"a":1}\n', **changed}
+        _, (answer,) = run_branch(SAVE, "Validate Save Request", [request], {"When Called By Another Workflow": [request]}, drive, not_run)
+        return answer
+
+    def test_the_answer_is_failed_and_the_next_save_puts_it_right(self) -> None:
+        self.assertEqual(set(self.WRITTEN), set(self.STEPS))
+        for there in (False, True):
+            for step in self.STEPS:
+                if there and step == "Keep New File Id":
+                    continue  # that step only runs for a new file
+                with self.subTest(file_already_there=there, not_run=step):
+                    drive = FakeDrive({folder: False for folder in FOLDERS.values()})
+                    if there:
+                        drive.add("FILE_EXISTING_01", self.NAME, FOLDERS["approved"], '{"a":0}\n')
+                    answer = self.save(drive, step)
+                    self.assertEqual({"outcome": "failed", "reason": "AP_STEP_NOT_RUN", "file_id": ""}, answer)
+                    self.assertEqual([m for m in self.WRITTEN[step] if not (there and m == "POST")], [m for m, _ in drive.writes()])
+                    # The caller takes it for not saved: Add Row writes no row and answers failed, and its caller alerts.
+                    end, (told,) = run_branch(ADD, "Check Pending Saved", [answer], {"Find Existing Row": [{}]}, drive)
+                    self.assertEqual(("Return Failed", "failed", "AP_PENDING_NOT_SAVED"), (end, told["outcome"], told["reason"]))
+                    self.assertEqual("saved", self.save(drive)["outcome"])
+                    (file,) = drive.named(self.NAME)
+                    self.assertEqual(b'{"a":1}\n', file["content"])
+
+    def test_a_bad_request_is_not_called_refused_when_nobody_looked(self) -> None:
+        for step, expected in (("", ("rejected", "AP_SAVE_NAME")), ("Validate Save Request", ("failed", "AP_STEP_NOT_RUN"))):
+            drive = FakeDrive({folder: False for folder in FOLDERS.values()})
+            answer = self.save(drive, step, file_name="../evil.json")
+            self.assertEqual((expected, []), ((answer["outcome"], answer["reason"]), drive.calls))
 
 
 class CountCheckTests(unittest.TestCase):
