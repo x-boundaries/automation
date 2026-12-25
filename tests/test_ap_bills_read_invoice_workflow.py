@@ -75,6 +75,12 @@ async function run(c) {
   };
   const steps = {
     async code(node, items) {
+      // n8n cannot run the step (no free runner, too slow, out of memory). With an error output it hands on what came in by
+      // the normal output, and nothing by the error output (workflow-execute.ts at n8n@3.6.4); without one the run stops.
+      if ((c.not_run || []).includes(node.name)) {
+        if (!node.onError) throw new Error('n8n could not run the step');
+        return [items];
+      }
       const helpers = { getBinaryDataBuffer: async (i, key) => {
         if (!items[i].binary || !items[i].binary[key]) throw new Error('no binary: ' + key);
         return Buffer.from(items[i].binary[key].data, 'base64');
@@ -95,7 +101,8 @@ async function run(c) {
       if (combinator !== 'and' || conditions.some((k) => k.operator.type !== 'boolean' || k.operator.operation !== 'equals')) throw new Error('IF not known');
       const yes = (item) => conditions.every((k) => {
         const left = value(k.leftValue, item);
-        if (typeof left !== 'boolean') throw new Error('IF needs true or false');
+        // A field that is not there is not true (filter-parameter.ts); only a step that could not run may leave one out.
+        if (typeof left !== 'boolean' && !(c.not_run && left === undefined)) throw new Error('IF needs true or false');
         return left === k.rightValue;
       });
       return [items.filter(yes), items.filter((item) => !yes(item))];
@@ -393,6 +400,21 @@ class Case(unittest.TestCase):
         forms = self.forms(result)
         self.assertEqual(1, len(forms))
         return forms[0]
+
+    def check_alert(self, result: dict, step: str) -> None:
+        """One alert with fixed words, which the real XB Ops Alert Email accepts."""
+        self.assertEqual(1, len(result["alerts"]))
+        alert = result["alerts"][0]
+        self.assertEqual("REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID", alert["to"])
+        self.assertEqual("ap_approvals:bill_reader_" + step, alert["sent"]["key"])
+        text = json.dumps(alert["sent"])
+        for private in ("EXI70001", "Example Tools", "879.50", "secret words", FILE_ID):
+            self.assertNotIn(private, text)
+        code = next(n for n in json.loads(OPS.read_text(encoding="utf-8"))["nodes"] if n["name"] == "Validate Alert Request")
+        script = ("const f = new Function('$input', %s); const item = { json: %s };"
+                  "process.stdout.write(JSON.stringify(f({ all: () => [item], first: () => item })));"
+                  % (json.dumps(code["parameters"]["jsCode"]), json.dumps({**alert["sent"], "report": None})))
+        self.assertIs(True, json.loads(node_run(script))[0]["json"]["valid"], alert["sent"])
 
 
 class ExcelTests(Case):
@@ -1112,21 +1134,6 @@ class PdfTests(Case):
 
 
 class FailureTests(Case):
-    def check_alert(self, result: dict, step: str) -> None:
-        """One alert with fixed words, which the real XB Ops Alert Email accepts."""
-        self.assertEqual(1, len(result["alerts"]))
-        alert = result["alerts"][0]
-        self.assertEqual("REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID", alert["to"])
-        self.assertEqual("ap_approvals:bill_reader_" + step, alert["sent"]["key"])
-        text = json.dumps(alert["sent"])
-        for private in ("EXI70001", "Example Tools", "879.50", "secret words", FILE_ID):
-            self.assertNotIn(private, text)
-        code = next(n for n in json.loads(OPS.read_text(encoding="utf-8"))["nodes"] if n["name"] == "Validate Alert Request")
-        script = ("const f = new Function('$input', %s); const item = { json: %s };"
-                  "process.stdout.write(JSON.stringify(f({ all: () => [item], first: () => item })));"
-                  % (json.dumps(code["parameters"]["jsCode"]), json.dumps({**alert["sent"], "report": None})))
-        self.assertIs(True, json.loads(node_run(script))[0]["json"]["valid"], alert["sent"])
-
     def test_a_short_outage_is_retried(self) -> None:
         busy = {"error": "429 rate limit"}
         result = read_pdf([busy, busy, answer(DRAFT)])
@@ -1183,6 +1190,53 @@ class FailureTests(Case):
                 self.assertEqual(["failed"], [form["outcome"] for form in result["forms"]], result)
                 self.assertEqual([], result["http"])
                 self.check_alert(result, "reader")
+
+
+class StepNotRunTests(Case):
+    """n8n cannot run a Code step and hands on what the step was given, as if that were its result (#197 row 111)."""
+
+    STEPS = {n["name"]: n.get("onError") for n in json.loads(READER.read_text(encoding="utf-8"))["nodes"] if n["type"].endswith(".code")}
+    FILES = {
+        "two Excel bills": lambda **case: read_sheet([SHEET_HEAD, sheet_row(0), sheet_row(1, invoice=70002)], **case),
+        "a locked Excel file": lambda **case: read_sheet("locked", **case),
+        "a PDF": lambda **case: read_pdf(answer(DRAFT), **case),
+        "a PDF that needs a second look": lambda **case: read_pdf(answer(draft(total="880.50")), answer(DRAFT), **case),
+        "a locked PDF": lambda **case: read_pdf([], pages="locked", **case),
+        "a PDF with too many pages": lambda **case: read_pdf([], pages=[PAGE] * 101, **case),
+        "a picture file": lambda **case: read_pdf([], data=b"GIF89a", **case),
+    }
+
+    def test_the_file_is_never_judged_and_one_alert_goes_out(self) -> None:
+        tried = set()
+        for file, read in self.FILES.items():
+            good = read()
+            for step in [name for name in good["ran"] if self.STEPS.get(name)]:
+                with self.subTest(file=file, not_run=step):
+                    tried.add(step)
+                    result = read(not_run=[step])
+                    form = self.one(result)
+                    self.assertEqual(("failed", "reader", FILE_ID, []), tuple(form[k] for k in ("outcome", "reason", "file_id", "lines")))
+                    self.check_alert(result, "reader")
+                    # Nothing is asked of Google Drive or the AI service on the word of a step that gave no result.
+                    before = good["ran"][:good["ran"].index(step)]
+                    self.assertLessEqual({call["node"] for call in result["http"]}, set(before))
+        self.assertEqual({name for name, on_error in self.STEPS.items() if on_error}, tried)
+        self.assertEqual(7, len(tried))
+
+    def test_the_caller_that_holds_the_alert_back_still_hears_of_it(self) -> None:
+        for step in ("Check File Kind", "Write AI Question", "Check AI Answer"):
+            with self.subTest(step):
+                result = read_pdf(answer(DRAFT), input={"alert_on_failure": False}, not_run=[step])
+                self.assertEqual(("failed", []), (self.one(result)["outcome"], result["alerts"]))
+
+    def test_the_last_three_steps_stop_the_run(self) -> None:
+        # They have no error output, so n8n ends the run as failed and the caller gets an error, never a form.
+        last = [name for name, on_error in self.STEPS.items() if not on_error]
+        self.assertEqual({"Describe Failure", "Return Failure", "Return Bill"}, set(last))
+        for step in last:
+            with self.subTest(step):
+                self.assertEqual({"crashed": step + ": n8n could not run the step"}, read_pdf([{"error": "529"}] * 3, not_run=[step]))
+        self.assertIn("crashed", read_pdf(answer(DRAFT), not_run=list(self.STEPS)))
 
 
 class SharedSheetTests(unittest.TestCase):

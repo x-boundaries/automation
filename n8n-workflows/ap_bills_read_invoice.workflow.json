@@ -98,8 +98,41 @@
       "onError": "continueErrorOutput",
       "parameters": {
         "mode": "runOnceForAllItems",
-        "jsCode": "// One file per call. The file id goes into a web address, so it must look like a Drive id.\nconst items = $input.all();\nconst { file_id: fileId, file_name: fileName } = items[0].json;\nif (items.length !== 1 || !/^[A-Za-z0-9_-]{10,200}$/.test(String(fileId || ''))) throw new Error('BILL_READER_REQUEST_INVALID');\nreturn [{ json: { file_id: fileId, file_name: String(fileName || '') } }];"
+        "jsCode": "// One file per call. The file id goes into a web address, so it must look like a Drive id.\nconst items = $input.all();\nconst { file_id: fileId, file_name: fileName } = items[0].json;\nif (items.length !== 1 || !/^[A-Za-z0-9_-]{10,200}$/.test(String(fileId || ''))) throw new Error('BILL_READER_REQUEST_INVALID');\nreturn [{ json: { file_id: fileId, file_name: String(fileName || ''), checked: true } }];"
       }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "00000000-0000-4117-8b25-000000000045",
+              "leftValue": "={{ $json.checked === true }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "00000000-0000-4117-8b25-000000000046",
+      "name": "Request Was Checked",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        660,
+        0
+      ]
     },
     {
       "id": "00000000-0000-4117-8b25-000000000009",
@@ -107,7 +140,7 @@
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [
-        660,
+        880,
         0
       ],
       "retryOnFail": true,
@@ -154,7 +187,7 @@
       "type": "n8n-nodes-base.crypto",
       "typeVersion": 1,
       "position": [
-        880,
+        1100,
         160
       ],
       "onError": "continueRegularOutput",
@@ -179,7 +212,7 @@
       "type": "n8n-nodes-base.merge",
       "typeVersion": 3,
       "position": [
-        1100,
+        1320,
         0
       ]
     },
@@ -189,7 +222,7 @@
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        1320,
+        1540,
         0
       ],
       "onError": "continueErrorOutput",
@@ -204,7 +237,7 @@
       "type": "n8n-nodes-base.if",
       "typeVersion": 2.2,
       "position": [
-        1540,
+        1760,
         0
       ],
       "parameters": {
@@ -237,7 +270,7 @@
       "type": "n8n-nodes-base.extractFromFile",
       "typeVersion": 1.2,
       "position": [
-        1760,
+        1980,
         -300
       ],
       "onError": "continueRegularOutput",
@@ -261,7 +294,7 @@
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        1980,
+        2200,
         -300
       ],
       "onError": "continueErrorOutput",
@@ -276,7 +309,7 @@
       "type": "n8n-nodes-base.if",
       "typeVersion": 2.2,
       "position": [
-        1760,
+        1980,
         120
       ],
       "parameters": {
@@ -309,7 +342,7 @@
       "type": "n8n-nodes-base.extractFromFile",
       "typeVersion": 1.2,
       "position": [
-        1980,
+        2200,
         0
       ],
       "onError": "continueErrorOutput",
@@ -328,7 +361,7 @@
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        2200,
+        2420,
         0
       ],
       "onError": "continueErrorOutput",
@@ -343,7 +376,7 @@
       "type": "n8n-nodes-base.if",
       "typeVersion": 2.2,
       "position": [
-        2420,
+        2640,
         0
       ],
       "parameters": {
@@ -376,7 +409,7 @@
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [
-        2640,
+        2860,
         0
       ],
       "retryOnFail": true,
@@ -423,7 +456,7 @@
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        2860,
+        3080,
         0
       ],
       "onError": "continueErrorOutput",
@@ -438,7 +471,7 @@
       "type": "n8n-nodes-base.if",
       "typeVersion": 2.2,
       "position": [
-        3080,
+        3300,
         0
       ],
       "parameters": {
@@ -471,7 +504,7 @@
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [
-        3300,
+        3520,
         -160
       ],
       "retryOnFail": true,
@@ -518,7 +551,7 @@
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        3520,
+        3740,
         -160
       ],
       "onError": "continueErrorOutput",
@@ -533,13 +566,13 @@
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        2200,
+        2420,
         280
       ],
       "onError": "continueErrorOutput",
       "parameters": {
         "mode": "runOnceForAllItems",
-        "jsCode": "// A file no run will ever read: not Excel or PDF, locked, damaged, too big or too long. No alert: the caller shows it.\n// ==== BEGIN xb_bill_reader.js block \"bill\" (generated: edit n8n-workflows/shared/xb_bill_reader.js, then run n8n-workflows/scripts/generate_bill_reader_code.py) ====\n// Turns one draft into the checked form xb.bill_read.v1. The draft holds only what the file says; every sum below is\n// done here, never by the AI. `file` is { file_id, file_name, sha256, read_from, pages } and pages is the PDF's own\n// text (null for an Excel file or a scan). A wrong or missing value is never repaired: it is named in `problems`.\nconst XB_BILL_SCHEMA = 'xb.bill_read.v1';\nconst XB_BILL_PROBLEMS = ['line_sum_off', 'total_off', 'pieces_off', 'not_in_pdf', 'file_name_differs', 'scan', 'cut_off', 'headings_unknown'];\nconst XB_NO_CENTS = ['JPY', 'KRW', 'VND'];\n\n// A form that could not be read: same keys, all values empty.\nfunction xbEmptyBill(file, outcome, reason, problems = [], details = []) {\n  return {\n    schema: XB_BILL_SCHEMA, outcome, reason,\n    file_id: file.file_id || '', sha256: file.sha256 || '', read_from: file.read_from || '', document_type: 'other',\n    supplier_name: '', registration_no: '', invoice_no: '', invoice_date: '', due_date: '', currency: '',\n    references: [], lines: [], charges: [], rows_without_quantity: 0,\n    goods_total: '', discount_total: '', tax_amount: '', total: '', printed_pieces: '',\n    problems: XB_BILL_PROBLEMS.filter((code) => problems.includes(code)), problem_details: details,\n    printed: { goods_total: '', discount_total: '' }, model: '',\n  };\n}\n\n// Every number in the PDF's text, whichever way it is written: 1,234.56 / 1.234,56 / 1 234,56 / 1234.56.\nfunction xbNumbersIn(text) {\n  const found = new Set();\n  const add = (digits, decimals) => {\n    const d = xbDec.parse(digits.replace(/^0+(?=\\d)/, '') + (decimals ? '.' + decimals : ''));\n    if (d) found.add(xbDec.text(d));\n  };\n  const tokens = (text.match(/\\d+(?:[.,']\\d+)*/g) || [])\n    .concat(text.match(/(?<![\\d.,])\\d{1,3}(?:[ \\u00a0\\u202f]\\d{3})+(?:[.,]\\d{1,6})?(?![\\d])/g) || []);\n  for (const token of tokens) {\n    const parts = token.split(/[.,' \\u00a0\\u202f]/);\n    const last = parts.length - 1;\n    const grouped = last > 0 && parts[0].length <= 3 && parts.slice(1).every((p) => p.length === 3);\n    if (last === 0 || grouped) add(parts.join(''), '');\n    if (last === 1 || (last > 1 && parts.slice(1, last).every((p) => p.length === 3))) add(parts.slice(0, last).join(''), parts[last]);\n  }\n  return found;\n}\n\n// True when `value` stands in the text by itself, not as part of a longer number or code: 70001 is not found in EXI70001.\n// The label printed before a date may touch it (`isDate`), and one printed after any value may too, because the text of a\n// PDF has no gap there. Line breaks inside the value are allowed.\nfunction xbTextHas(text, value, isDate = false) {\n  const chars = [...value.replace(/\\s+/g, '')].map((c) => c.replace(/[.*+?^${}()|[\\]\\\\/]/g, '\\\\$&'));\n  if (!chars.length) return false;\n  const before = isDate ? '(?<!\\\\d)' : '(?<![\\\\p{L}\\\\p{N}])';\n  const after = /\\d$/.test(value.trim()) ? '(?!\\\\d)' : '';\n  return new RegExp(before + chars.join('\\\\s*') + after, 'iu').test(text);\n}\n\n// The file name holds the invoice number. A name cannot hold a slash, so INV/2026/0012 may be INV-2026-0012 there, and a\n// word like INV or Invoice may stand right before the number.\nfunction xbNameHas(name, number) {\n  const parts = number.split(/[^\\p{L}\\p{N}]+/u).filter(Boolean);\n  return parts.length > 0\n    && new RegExp('(?<![\\\\p{L}\\\\p{N}])(?:inv(?:oice)?(?:no)?)?' + parts.join('[^\\\\p{L}\\\\p{N}]*') + '(?!\\\\d)', 'iu').test(name);\n}\n\n// Currency codes that supplier papers print. Used only to see that a PDF names another currency than the form.\nconst XB_CURRENCIES = ['AUD', 'CAD', 'CHF', 'CNY', 'DKK', 'EUR', 'GBP', 'HKD', 'IDR', 'INR', 'JPY', 'KRW', 'MYR', 'NOK', 'NZD', 'PHP',\n  'SEK', 'SGD', 'THB', 'TWD', 'USD', 'VND'];\n\n// '' when the PDF prints only this currency, 'several' when it prints another one too, 'other' when it prints only other\n// ones, 'none' when it prints no code at all.\nfunction xbCurrencyInPdf(pdf, currency) {\n  const printed = (code) => new RegExp('(?<![A-Za-z])' + code + '(?![A-Za-z])').test(pdf);\n  const others = XB_CURRENCIES.some((code) => code !== currency && printed(code));\n  if (currency && printed(currency)) return others ? 'several' : '';\n  return others ? 'other' : 'none';\n}\n\n// 2026-10-05 fits \"05/10/2026\", \"10/5/26\", \"5 Oct 2026\" and \"20261005\". An impossible date fits nothing.\nfunction xbDateFits(iso, printed) {\n  const m = /^(\\d{4})-(\\d{2})-(\\d{2})$/.exec(iso);\n  if (!m || Number.isNaN(Date.parse(iso)) || new Date(iso).toISOString().slice(0, 10) !== iso) return false;\n  const [year, month, day] = m.slice(1).map(Number);\n  if (/^\\d{8}$/.test(printed.trim())) return printed.trim() === m[1] + m[2] + m[3];\n  const numbers = (printed.match(/\\d+/g) || []).map(Number);\n  const yearAt = numbers.findIndex((n) => n === year || n === year % 100);\n  const withoutYear = (at) => numbers.filter((_, i) => i !== at).sort((a, b) => a - b).join();\n  if (/\\p{L}{3,}/u.test(printed)) {\n    const names = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];\n    const named = names.findIndex((name) => printed.toLowerCase().includes(name));\n    return numbers.includes(day) && yearAt >= 0 && (named < 0 || named === month - 1);\n  }\n  const wanted = [month, day].sort((a, b) => a - b).join();\n  return numbers.length === 3 && numbers.some((n, i) => (n === year || n === year % 100) && withoutYear(i) === wanted);\n}\n\n// The money taken off one line, or null when the line does not add up. A discount can be printed as money (12.40), as\n// a percentage (35%), as several in a row (40+10%) or as a share (0.35). The reading that gives the printed amount wins.\nfunction xbLineDiscount(quantity, price, discount, amount, places) {\n  const gross = xbDec.mul(quantity, price);\n  const unit = xbDec.make(1n, Math.max(places, amount.s));\n  // Rounded once: half a unit of the last place. A percentage can be rounded twice, so a whole unit there.\n  const near = (value, twice) => {\n    const off = xbDec.abs(xbDec.sub(value, amount));\n    return xbDec.cmp(twice ? off : xbDec.add(off, off), unit) <= 0;\n  };\n  const off = () => xbDec.sub(gross, amount);\n  const text = discount.replace(/\\s+/g, '').replace(/^-/, '');\n  const plain = xbDec.parse(text);\n  if (text === '' || (plain && xbDec.isZero(plain))) return near(gross, false) ? xbDec.zero : null;\n  if (plain && near(xbDec.sub(gross, plain), false)) return plain;\n  const chain = text.replace(/%/g, '').split('+').map(xbDec.parse);\n  const hundred = xbDec.make(100n, 0);\n  const share = (rates) => rates.reduce((left, rate) => xbDec.mul(left, xbDec.sub(xbDec.make(1n, 0), rate)), gross);\n  if (chain.every((rate) => rate && rate.u >= 0n && xbDec.cmp(rate, hundred) <= 0)\n    && near(share(chain.map((rate) => xbDec.make(rate.u, rate.s + 2))), true)) return off();\n  if (plain && !text.includes('%') && plain.u > 0n && xbDec.cmp(plain, xbDec.make(1n, 0)) <= 0 && near(share([plain]), true)) return off();\n  return null;\n}\n\nfunction xbCheckBill(draft, file) {\n  const form = xbEmptyBill(file, 'read', '');\n  const details = [];\n  const say = (code, field, line) => details.push(line ? { code, field, line } : { code, field });\n  const pdf = file.pages ? file.pages.join('\\n\\n') : null;\n  const numbers = pdf === null ? null : xbNumbersIn(pdf);\n  const inPdf = (value, isDate) => numbers === null || value === '' || xbTextHas(pdf, value, isDate);\n  const places = XB_NO_CENTS.includes(draft.currency) ? 0 : 2;\n  const money = (d) => xbDec.text(d, places);\n  // A number of the draft: kept only when it is a plain number. In a text PDF it must also be printed there.\n  const read = (text, field, line, code) => {\n    const d = xbDec.parse(text);\n    if (!d) { if (String(text || '').trim() !== '' || line) say(code, field, line); return null; }\n    if (numbers !== null && !xbDec.isZero(d) && !numbers.has(xbDec.text(xbDec.abs(d)))) say('not_in_pdf', field, line);\n    return d;\n  };\n\n  form.document_type = ['invoice', 'credit_note', 'order_confirmation'].includes(draft.document_type) ? draft.document_type : 'other';\n  for (const field of ['supplier_name', 'registration_no', 'invoice_no']) form[field] = String(draft[field] || '').trim();\n  form.currency = /^[A-Z]{3}$/.test(draft.currency) ? draft.currency : '';\n  // An empty field means \"not in the file\". Something that is there but was not understood is named here.\n  for (const field of draft.not_read || []) say('not_read', field);\n  // The currency decides what every amount is worth. Many papers print only a sign, or a second currency beside the bank\n  // account, so \"no code printed\" and \"another one too\" are notes.\n  if (String(draft.currency || '').trim() !== '' && !form.currency) say('not_read', 'currency');\n  else if (file.read_from !== 'spreadsheet') {\n    const seen = pdf === null ? 'none' : xbCurrencyInPdf(pdf, form.currency);\n    if (seen === 'other' && form.currency) say('not_in_pdf', 'currency');\n    else if (seen && !(pdf === null && form.currency)) say('currency_unsure', 'currency');\n  } else if (draft.second_currency) say('currency_unsure', 'currency');\n  // An order confirmation has no invoice number; its own number stands in the references.\n  const mustHaveNumber = form.document_type !== 'order_confirmation';\n  if ((form.invoice_no === '' && mustHaveNumber) || !inPdf(form.invoice_no)) say('not_in_pdf', 'invoice_no');\n  if (!inPdf(form.registration_no)) say('not_in_pdf', 'registration_no');\n  for (const field of ['invoice_date', 'due_date']) {\n    const printed = String(draft[field + '_printed'] || '').trim();\n    if (!draft[field]) { if (printed !== '') say('not_read', field); continue; }\n    if (xbDateFits(draft[field], printed) && inPdf(printed, true)) form[field] = draft[field];\n    else say(file.read_from === 'spreadsheet' ? 'not_read' : 'not_in_pdf', field);\n  }\n  for (const { label, value } of draft.references) {\n    if (!inPdf(value)) say('not_in_pdf', 'references');\n    if (value && !form.references.some((r) => r.label === label && r.value === value)) form.references.push({ label, value });\n  }\n\n  // Lines: quantity x price - discount = amount.\n  let goods = xbDec.zero;\n  let lineDiscounts = xbDec.zero;\n  let pieces = xbDec.zero;\n  let complete = draft.lines.length > 0;\n  draft.lines.forEach((line, i) => {\n    const no = i + 1;\n    const quantity = read(line.quantity, 'quantity', no, 'line_sum_off');\n    const price = read(line.unit_price, 'unit_price', no, 'line_sum_off');\n    // An order sheet without an amount column has no amounts to check. They stay empty.\n    const amount = draft.no_amounts ? null : read(line.amount, 'amount', no, 'line_sum_off');\n    const discount = quantity && price && amount ? xbLineDiscount(quantity, price, String(line.discount || ''), amount, places) : null;\n    if (quantity && price && amount && !discount) say('line_sum_off', 'amount', no);\n    // Without an amount nobody can tell what a printed discount takes off, so it stays empty.\n    else if (!discount && /[1-9]/.test(String(line.discount || ''))) say('not_read', 'discount', no);\n    if (amount) goods = xbDec.add(goods, amount); else complete = false;\n    if (discount) lineDiscounts = xbDec.add(lineDiscounts, discount);\n    if (quantity) pieces = xbDec.add(pieces, quantity);\n    if (![line.barcode, line.supplier_item, line.description].some(Boolean)) say('line_sum_off', 'item', no);\n    if (line.barcode_not_read) say('barcode_not_read', 'barcode', no);\n    if (line.order_ref_unclear) say('order_ref_unclear', 'order_ref', no);\n    for (const field of ['barcode', 'supplier_item', 'order_ref']) if (!inPdf(line[field] || '')) say('not_in_pdf', field, no);\n    form.lines.push({\n      no, supplier_item: line.supplier_item || '', barcode: line.barcode || '', description: line.description || '',\n      colour: line.colour || '', size: line.size || '', quantity: quantity ? xbDec.text(quantity) : '', unit: line.unit || '',\n      unit_price: price ? money(price) : '', discount: discount ? money(discount) : '', amount: amount ? money(amount) : '',\n      order_ref: line.order_ref || '',\n    });\n  });\n  if (!draft.lines.length) say('line_sum_off', 'lines');\n  form.rows_without_quantity = draft.without_quantity || 0;\n\n  let charges = xbDec.zero;\n  for (const charge of draft.charges) {\n    const amount = read(charge.amount, 'charges', 0, 'total_off');\n    if (!amount && String(charge.amount || '').trim() === '') say('total_off', 'charges');\n    if (amount) charges = xbDec.add(charges, amount);\n    form.charges.push({\n      kind: ['freight', 'insurance', 'handling'].includes(charge.kind) ? charge.kind : 'other',\n      description: charge.description || '', amount: amount ? money(amount) : '',\n    });\n  }\n  const tax = read(draft.tax_amount, 'tax_amount', 0, 'total_off');\n  const total = read(draft.total, 'total', 0, 'total_off');\n  const printedGoods = read(draft.goods_total, 'goods_total', 0, 'line_sum_off');\n  const printedDiscount = read(draft.discount_total, 'discount_total', 0, 'total_off');\n  const printedPieces = read(draft.printed_pieces, 'printed_pieces', 0, 'pieces_off');\n\n  // goods_total is always the sum of the line amounts, after line discounts. Some suppliers print the discount of the\n  // whole invoice, others repeat the line discounts there: a printed discount equal to the line discounts is a repeat\n  // when the total agrees with it, and is not taken off twice.\n  const same = (a, b) => xbDec.cmp(a, b) === 0;\n  const plus = (...all) => all.reduce(xbDec.add, xbDec.zero);\n  let discount = printedDiscount ? xbDec.abs(printedDiscount) : xbDec.zero;\n  const added = () => plus(goods, xbDec.neg(discount), charges, tax || xbDec.zero);\n  if (same(discount, lineDiscounts) && !(total && same(added(), total))) discount = xbDec.zero;\n  if (complete) form.goods_total = money(goods);\n  if (complete && total && !same(added(), total)) say('total_off', 'total');\n  if (!total && file.read_from !== 'spreadsheet') say('total_off', 'total');\n  // The printed goods total may be before or after discounts, and may already hold the charges.\n  if (complete && printedGoods && ![goods, plus(goods, lineDiscounts), plus(goods, xbDec.neg(discount))]\n    .some((sum) => same(sum, printedGoods) || same(plus(sum, charges), printedGoods))) say('line_sum_off', 'goods_total');\n  if (printedPieces && !same(pieces, printedPieces)) say('pieces_off', 'printed_pieces');\n\n  form.discount_total = printedDiscount ? money(discount) : '';\n  form.tax_amount = tax ? money(tax) : '';\n  form.total = total ? money(total) : '';\n  form.printed_pieces = printedPieces ? xbDec.text(printedPieces) : '';\n  form.printed = { goods_total: printedGoods ? money(printedGoods) : '', discount_total: printedDiscount ? money(printedDiscount) : '' };\n\n  // The file name: flagged only when it holds a number of its own (not a year or a date) and not this invoice number.\n  const plainName = String(file.file_name || '').replace(/\\.[A-Za-z]{3,4}$/, '');\n  const ownNumbers = (plainName.match(/\\d{3,}/g) || []).filter((n) => !/^20\\d\\d$/.test(n) && !/^20\\d{6}$/.test(n));\n  if (form.invoice_no && ownNumbers.length && !xbNameHas(plainName, form.invoice_no)) say('file_name_differs', 'invoice_no');\n  // A page without text in a PDF that otherwise has text is a picture nobody checked.\n  if (file.read_from === 'picture') say('scan', 'pages');\n  else if (file.pages) file.pages.forEach((page, i) => { if (page.replace(/\\s/g, '').length < 20) say('scan', 'page ' + (i + 1)); });\n\n  form.problem_details = details;\n  form.problems = XB_BILL_PROBLEMS.filter((code) => details.some((d) => d.code === code));\n  return form;\n}\n\n// A currency sign beside a total is the bill's own currency when it can stand for it.\nconst XB_SIGNS = {\n  '\\u20ac': ['EUR'], '\\u00a3': ['GBP'], '\\u00a5': ['JPY', 'CNY'], '\\uffe5': ['JPY', 'CNY'], '\\u20a9': ['KRW'], '\\u0e3f': ['THB'],\n  '\\u20ab': ['VND'], '\\u20b9': ['INR'], '\\u20b1': ['PHP'],\n};\nfunction xbSameCurrency(printed, code) {\n  return printed.toUpperCase() === code.toUpperCase() || (XB_SIGNS[printed] || []).includes(code.toUpperCase());\n}\n\n// One form per invoice number in the Excel file, in the order of the file (a supplier may put several in one file).\n// An order confirmation is always one form: its lines carry their own order_ref.\nfunction xbBillsFromSheet(rows, file, layout) {\n  const order = layout.document_type === 'order_confirmation';\n  const refuse = (reason, details) => [xbEmptyBill(file, 'cannot_read', reason, reason === 'headings_unknown' ? [reason] : [], details)];\n  const sheet = xbReadSheet(rows, order ? ['quantity', 'unit_price', ['barcode', 'supplier_item']]\n    : ['invoice_no', 'quantity', 'unit_price', 'amount', ['barcode', 'supplier_item']], layout.headings);\n  // Two columns with one heading are as unknown as a heading nobody listed.\n  if (!sheet.ok) return refuse('headings_unknown', sheet.missing.map((field) => ({ code: sheet.reason, field })));\n  if (!sheet.lines.length) return refuse('no_lines', []);\n  const numbers = order ? [''] : [...new Set(sheet.lines.map((line) => line.invoice_no))];\n  if (!order && numbers.includes('')) return refuse('invoice_number_missing', sheet.lines.filter((l) => !l.invoice_no).map((l) => ({ code: 'invoice_number_missing', field: 'invoice_no', line: l.row })));\n  const only = numbers.length === 1;\n  // The total of the file is the last total row that has an amount, and its piece count the last that has a quantity: some\n  // files print them in two rows. Every total row above those must fit the lines too.\n  const lastWith = (field) => sheet.totals.filter((t) => t[field] !== '').pop() || { row: 0, [field]: '' };\n  const last = { quantity: lastWith('quantity').quantity, amount: lastWith('amount').amount };\n  const rowDetails = sheet.totals.flatMap((t) => [\n    ...(t.amount_off && t.row !== lastWith('amount').row ? [{ code: 'total_off', field: 'sheet row ' + t.row }] : []),\n    ...(t.quantity_off && t.row !== lastWith('quantity').row ? [{ code: 'pieces_off', field: 'sheet row ' + t.row }] : []),\n    ...t.not_read.map((field) => ({ code: 'not_read', field: { amount: 'total', quantity: 'printed_pieces' }[field] })),\n  ]);\n  // An Excel file often has no money total at all. One that says total and gives no number anywhere is named.\n  if (sheet.total_without_number && sheet.columns.amount !== undefined && !sheet.totals.some((t) => t.amount || t.not_read.includes('amount'))) {\n    rowDetails.push({ code: 'not_read', field: 'total' });\n  }\n  const one = (lines, field) => { const all = [...new Set(lines.map((l) => l[field]).filter(Boolean))]; return all.length === 1 ? all[0] : ''; };\n  const forms = numbers.map((invoiceNo) => {\n    const lines = sheet.lines.filter((line) => order || line.invoice_no === invoiceNo);\n    if (new Set(lines.map((l) => l.currency).filter(Boolean)).size > 1) {\n      return { ...refuse('several_currencies', [])[0], invoice_no: invoiceNo };\n    }\n    const date = (field) => {\n      const printed = one(lines, field);\n      if (lines.some((l) => l[field]) && !printed) return { [field]: '', not_read: field };\n      const m = /^(\\d{4})-?(\\d{2})-?(\\d{2})(?:T.*)?$/.exec(printed);\n      return m ? { [field]: m[1] + '-' + m[2] + '-' + m[3], [field + '_printed']: m[1] + m[2] + m[3] } : { [field]: '', [field + '_printed']: printed };\n    };\n    const { not_read: twoDates, ...invoiceDate } = date('invoice_date');\n    const { not_read: twoDueDates, ...dueDate } = date('due_date');\n    // Some files name the currency only beside the total. A word there (TOTAL) is a label, not a currency.\n    const named = (rowsOf) => rowsOf.filter((r) => XB_CURRENCIES.includes(r.currency.toUpperCase()) || /\\p{Sc}/u.test(r.currency));\n    const besideTotal = named(sheet.totals);\n    const charges = sheet.charges.filter((c) => c.invoice_no === invoiceNo || only);\n    const currency = one(lines, 'currency') || one(besideTotal, 'currency');\n    const amounts = lines.map((l) => xbDec.parse(l.amount)).filter(Boolean);\n    return xbCheckBill({\n      document_type: order ? layout.document_type : xbDec.cmp(amounts.reduce(xbDec.add, xbDec.zero), xbDec.zero) < 0 ? 'credit_note' : 'invoice',\n      invoice_no: invoiceNo, currency: currency.toUpperCase(), ...invoiceDate, ...dueDate,\n      not_read: [twoDates, twoDueDates, !currency && besideTotal.length ? 'currency' : ''].filter(Boolean),\n      second_currency: currency !== '' && [...besideTotal, ...named(charges)].some((r) => !xbSameCurrency(r.currency, currency)),\n      references: lines.flatMap((l) => l.references), lines,\n      charges, without_quantity: sheet.without_quantity,\n      no_amounts: sheet.columns.amount === undefined,\n      // Excel files usually print no money total; a total row of several invoices belongs to the file, not to one of them.\n      total: only ? last.amount : '', printed_pieces: only ? last.quantity : '',\n    }, file);\n  });\n  const wrong = [];\n  if (!only) {\n    const sum = (field) => sheet.lines.reduce((all, l) => xbDec.add(all, xbDec.parse(l[field]) || xbDec.zero), xbDec.zero);\n    const charged = sheet.charges.reduce((all, c) => xbDec.add(all, xbDec.parse(c.amount) || xbDec.zero), xbDec.zero);\n    if (last.quantity && xbDec.cmp(sum('quantity'), xbDec.parse(last.quantity)) !== 0) wrong.push({ code: 'pieces_off', field: 'printed_pieces' });\n    if (last.amount && xbDec.cmp(xbDec.add(sum('amount'), charged), xbDec.parse(last.amount)) !== 0) wrong.push({ code: 'total_off', field: 'total' });\n    if (sheet.charges.some((c) => !numbers.includes(c.invoice_no))) wrong.push({ code: 'total_off', field: 'charges' });\n  }\n  // What is wrong with the file as a whole is said on each of its forms.\n  for (const form of forms.filter((f) => f.outcome === 'read')) {\n    form.problem_details.push(...wrong, ...rowDetails);\n    form.problems = XB_BILL_PROBLEMS.filter((code) => form.problem_details.some((d) => d.code === code));\n  }\n  return forms;\n}\n// ==== END xb_bill_reader.js block \"bill\" ====\n\nconst { file, refused } = $('Check File Kind').first().json;\nconst reason = refused || ($input.first().json.too_long ? 'too_many_pages' : 'file_locked_or_damaged');\nreturn [{ json: { form: xbEmptyBill(file, 'cannot_read', reason) } }];"
+        "jsCode": "// A file no run will ever read: not Excel or PDF, locked, damaged, too big or too long. No alert: the caller shows it.\n// ==== BEGIN xb_bill_reader.js block \"bill\" (generated: edit n8n-workflows/shared/xb_bill_reader.js, then run n8n-workflows/scripts/generate_bill_reader_code.py) ====\n// Turns one draft into the checked form xb.bill_read.v1. The draft holds only what the file says; every sum below is\n// done here, never by the AI. `file` is { file_id, file_name, sha256, read_from, pages } and pages is the PDF's own\n// text (null for an Excel file or a scan). A wrong or missing value is never repaired: it is named in `problems`.\nconst XB_BILL_SCHEMA = 'xb.bill_read.v1';\nconst XB_BILL_PROBLEMS = ['line_sum_off', 'total_off', 'pieces_off', 'not_in_pdf', 'file_name_differs', 'scan', 'cut_off', 'headings_unknown'];\nconst XB_NO_CENTS = ['JPY', 'KRW', 'VND'];\n\n// A form that could not be read: same keys, all values empty.\nfunction xbEmptyBill(file, outcome, reason, problems = [], details = []) {\n  return {\n    schema: XB_BILL_SCHEMA, outcome, reason,\n    file_id: file.file_id || '', sha256: file.sha256 || '', read_from: file.read_from || '', document_type: 'other',\n    supplier_name: '', registration_no: '', invoice_no: '', invoice_date: '', due_date: '', currency: '',\n    references: [], lines: [], charges: [], rows_without_quantity: 0,\n    goods_total: '', discount_total: '', tax_amount: '', total: '', printed_pieces: '',\n    problems: XB_BILL_PROBLEMS.filter((code) => problems.includes(code)), problem_details: details,\n    printed: { goods_total: '', discount_total: '' }, model: '',\n  };\n}\n\n// Every number in the PDF's text, whichever way it is written: 1,234.56 / 1.234,56 / 1 234,56 / 1234.56.\nfunction xbNumbersIn(text) {\n  const found = new Set();\n  const add = (digits, decimals) => {\n    const d = xbDec.parse(digits.replace(/^0+(?=\\d)/, '') + (decimals ? '.' + decimals : ''));\n    if (d) found.add(xbDec.text(d));\n  };\n  const tokens = (text.match(/\\d+(?:[.,']\\d+)*/g) || [])\n    .concat(text.match(/(?<![\\d.,])\\d{1,3}(?:[ \\u00a0\\u202f]\\d{3})+(?:[.,]\\d{1,6})?(?![\\d])/g) || []);\n  for (const token of tokens) {\n    const parts = token.split(/[.,' \\u00a0\\u202f]/);\n    const last = parts.length - 1;\n    const grouped = last > 0 && parts[0].length <= 3 && parts.slice(1).every((p) => p.length === 3);\n    if (last === 0 || grouped) add(parts.join(''), '');\n    if (last === 1 || (last > 1 && parts.slice(1, last).every((p) => p.length === 3))) add(parts.slice(0, last).join(''), parts[last]);\n  }\n  return found;\n}\n\n// True when `value` stands in the text by itself, not as part of a longer number or code: 70001 is not found in EXI70001.\n// The label printed before a date may touch it (`isDate`), and one printed after any value may too, because the text of a\n// PDF has no gap there. Line breaks inside the value are allowed.\nfunction xbTextHas(text, value, isDate = false) {\n  const chars = [...value.replace(/\\s+/g, '')].map((c) => c.replace(/[.*+?^${}()|[\\]\\\\/]/g, '\\\\$&'));\n  if (!chars.length) return false;\n  const before = isDate ? '(?<!\\\\d)' : '(?<![\\\\p{L}\\\\p{N}])';\n  const after = /\\d$/.test(value.trim()) ? '(?!\\\\d)' : '';\n  return new RegExp(before + chars.join('\\\\s*') + after, 'iu').test(text);\n}\n\n// The file name holds the invoice number. A name cannot hold a slash, so INV/2026/0012 may be INV-2026-0012 there, and a\n// word like INV or Invoice may stand right before the number.\nfunction xbNameHas(name, number) {\n  const parts = number.split(/[^\\p{L}\\p{N}]+/u).filter(Boolean);\n  return parts.length > 0\n    && new RegExp('(?<![\\\\p{L}\\\\p{N}])(?:inv(?:oice)?(?:no)?)?' + parts.join('[^\\\\p{L}\\\\p{N}]*') + '(?!\\\\d)', 'iu').test(name);\n}\n\n// Currency codes that supplier papers print. Used only to see that a PDF names another currency than the form.\nconst XB_CURRENCIES = ['AUD', 'CAD', 'CHF', 'CNY', 'DKK', 'EUR', 'GBP', 'HKD', 'IDR', 'INR', 'JPY', 'KRW', 'MYR', 'NOK', 'NZD', 'PHP',\n  'SEK', 'SGD', 'THB', 'TWD', 'USD', 'VND'];\n\n// '' when the PDF prints only this currency, 'several' when it prints another one too, 'other' when it prints only other\n// ones, 'none' when it prints no code at all.\nfunction xbCurrencyInPdf(pdf, currency) {\n  const printed = (code) => new RegExp('(?<![A-Za-z])' + code + '(?![A-Za-z])').test(pdf);\n  const others = XB_CURRENCIES.some((code) => code !== currency && printed(code));\n  if (currency && printed(currency)) return others ? 'several' : '';\n  return others ? 'other' : 'none';\n}\n\n// 2026-10-05 fits \"05/10/2026\", \"10/5/26\", \"5 Oct 2026\" and \"20261005\". An impossible date fits nothing.\nfunction xbDateFits(iso, printed) {\n  const m = /^(\\d{4})-(\\d{2})-(\\d{2})$/.exec(iso);\n  if (!m || Number.isNaN(Date.parse(iso)) || new Date(iso).toISOString().slice(0, 10) !== iso) return false;\n  const [year, month, day] = m.slice(1).map(Number);\n  if (/^\\d{8}$/.test(printed.trim())) return printed.trim() === m[1] + m[2] + m[3];\n  const numbers = (printed.match(/\\d+/g) || []).map(Number);\n  const yearAt = numbers.findIndex((n) => n === year || n === year % 100);\n  const withoutYear = (at) => numbers.filter((_, i) => i !== at).sort((a, b) => a - b).join();\n  if (/\\p{L}{3,}/u.test(printed)) {\n    const names = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];\n    const named = names.findIndex((name) => printed.toLowerCase().includes(name));\n    return numbers.includes(day) && yearAt >= 0 && (named < 0 || named === month - 1);\n  }\n  const wanted = [month, day].sort((a, b) => a - b).join();\n  return numbers.length === 3 && numbers.some((n, i) => (n === year || n === year % 100) && withoutYear(i) === wanted);\n}\n\n// The money taken off one line, or null when the line does not add up. A discount can be printed as money (12.40), as\n// a percentage (35%), as several in a row (40+10%) or as a share (0.35). The reading that gives the printed amount wins.\nfunction xbLineDiscount(quantity, price, discount, amount, places) {\n  const gross = xbDec.mul(quantity, price);\n  const unit = xbDec.make(1n, Math.max(places, amount.s));\n  // Rounded once: half a unit of the last place. A percentage can be rounded twice, so a whole unit there.\n  const near = (value, twice) => {\n    const off = xbDec.abs(xbDec.sub(value, amount));\n    return xbDec.cmp(twice ? off : xbDec.add(off, off), unit) <= 0;\n  };\n  const off = () => xbDec.sub(gross, amount);\n  const text = discount.replace(/\\s+/g, '').replace(/^-/, '');\n  const plain = xbDec.parse(text);\n  if (text === '' || (plain && xbDec.isZero(plain))) return near(gross, false) ? xbDec.zero : null;\n  if (plain && near(xbDec.sub(gross, plain), false)) return plain;\n  const chain = text.replace(/%/g, '').split('+').map(xbDec.parse);\n  const hundred = xbDec.make(100n, 0);\n  const share = (rates) => rates.reduce((left, rate) => xbDec.mul(left, xbDec.sub(xbDec.make(1n, 0), rate)), gross);\n  if (chain.every((rate) => rate && rate.u >= 0n && xbDec.cmp(rate, hundred) <= 0)\n    && near(share(chain.map((rate) => xbDec.make(rate.u, rate.s + 2))), true)) return off();\n  if (plain && !text.includes('%') && plain.u > 0n && xbDec.cmp(plain, xbDec.make(1n, 0)) <= 0 && near(share([plain]), true)) return off();\n  return null;\n}\n\nfunction xbCheckBill(draft, file) {\n  const form = xbEmptyBill(file, 'read', '');\n  const details = [];\n  const say = (code, field, line) => details.push(line ? { code, field, line } : { code, field });\n  const pdf = file.pages ? file.pages.join('\\n\\n') : null;\n  const numbers = pdf === null ? null : xbNumbersIn(pdf);\n  const inPdf = (value, isDate) => numbers === null || value === '' || xbTextHas(pdf, value, isDate);\n  const places = XB_NO_CENTS.includes(draft.currency) ? 0 : 2;\n  const money = (d) => xbDec.text(d, places);\n  // A number of the draft: kept only when it is a plain number. In a text PDF it must also be printed there.\n  const read = (text, field, line, code) => {\n    const d = xbDec.parse(text);\n    if (!d) { if (String(text || '').trim() !== '' || line) say(code, field, line); return null; }\n    if (numbers !== null && !xbDec.isZero(d) && !numbers.has(xbDec.text(xbDec.abs(d)))) say('not_in_pdf', field, line);\n    return d;\n  };\n\n  form.document_type = ['invoice', 'credit_note', 'order_confirmation'].includes(draft.document_type) ? draft.document_type : 'other';\n  for (const field of ['supplier_name', 'registration_no', 'invoice_no']) form[field] = String(draft[field] || '').trim();\n  form.currency = /^[A-Z]{3}$/.test(draft.currency) ? draft.currency : '';\n  // An empty field means \"not in the file\". Something that is there but was not understood is named here.\n  for (const field of draft.not_read || []) say('not_read', field);\n  // The currency decides what every amount is worth. Many papers print only a sign, or a second currency beside the bank\n  // account, so \"no code printed\" and \"another one too\" are notes.\n  if (String(draft.currency || '').trim() !== '' && !form.currency) say('not_read', 'currency');\n  else if (file.read_from !== 'spreadsheet') {\n    const seen = pdf === null ? 'none' : xbCurrencyInPdf(pdf, form.currency);\n    if (seen === 'other' && form.currency) say('not_in_pdf', 'currency');\n    else if (seen && !(pdf === null && form.currency)) say('currency_unsure', 'currency');\n  } else if (draft.second_currency) say('currency_unsure', 'currency');\n  // An order confirmation has no invoice number; its own number stands in the references.\n  const mustHaveNumber = form.document_type !== 'order_confirmation';\n  if ((form.invoice_no === '' && mustHaveNumber) || !inPdf(form.invoice_no)) say('not_in_pdf', 'invoice_no');\n  if (!inPdf(form.registration_no)) say('not_in_pdf', 'registration_no');\n  for (const field of ['invoice_date', 'due_date']) {\n    const printed = String(draft[field + '_printed'] || '').trim();\n    if (!draft[field]) { if (printed !== '') say('not_read', field); continue; }\n    if (xbDateFits(draft[field], printed) && inPdf(printed, true)) form[field] = draft[field];\n    else say(file.read_from === 'spreadsheet' ? 'not_read' : 'not_in_pdf', field);\n  }\n  for (const { label, value } of draft.references) {\n    if (!inPdf(value)) say('not_in_pdf', 'references');\n    if (value && !form.references.some((r) => r.label === label && r.value === value)) form.references.push({ label, value });\n  }\n\n  // Lines: quantity x price - discount = amount.\n  let goods = xbDec.zero;\n  let lineDiscounts = xbDec.zero;\n  let pieces = xbDec.zero;\n  let complete = draft.lines.length > 0;\n  draft.lines.forEach((line, i) => {\n    const no = i + 1;\n    const quantity = read(line.quantity, 'quantity', no, 'line_sum_off');\n    const price = read(line.unit_price, 'unit_price', no, 'line_sum_off');\n    // An order sheet without an amount column has no amounts to check. They stay empty.\n    const amount = draft.no_amounts ? null : read(line.amount, 'amount', no, 'line_sum_off');\n    const discount = quantity && price && amount ? xbLineDiscount(quantity, price, String(line.discount || ''), amount, places) : null;\n    if (quantity && price && amount && !discount) say('line_sum_off', 'amount', no);\n    // Without an amount nobody can tell what a printed discount takes off, so it stays empty.\n    else if (!discount && /[1-9]/.test(String(line.discount || ''))) say('not_read', 'discount', no);\n    if (amount) goods = xbDec.add(goods, amount); else complete = false;\n    if (discount) lineDiscounts = xbDec.add(lineDiscounts, discount);\n    if (quantity) pieces = xbDec.add(pieces, quantity);\n    if (![line.barcode, line.supplier_item, line.description].some(Boolean)) say('line_sum_off', 'item', no);\n    if (line.barcode_not_read) say('barcode_not_read', 'barcode', no);\n    if (line.order_ref_unclear) say('order_ref_unclear', 'order_ref', no);\n    for (const field of ['barcode', 'supplier_item', 'order_ref']) if (!inPdf(line[field] || '')) say('not_in_pdf', field, no);\n    form.lines.push({\n      no, supplier_item: line.supplier_item || '', barcode: line.barcode || '', description: line.description || '',\n      colour: line.colour || '', size: line.size || '', quantity: quantity ? xbDec.text(quantity) : '', unit: line.unit || '',\n      unit_price: price ? money(price) : '', discount: discount ? money(discount) : '', amount: amount ? money(amount) : '',\n      order_ref: line.order_ref || '',\n    });\n  });\n  if (!draft.lines.length) say('line_sum_off', 'lines');\n  form.rows_without_quantity = draft.without_quantity || 0;\n\n  let charges = xbDec.zero;\n  for (const charge of draft.charges) {\n    const amount = read(charge.amount, 'charges', 0, 'total_off');\n    if (!amount && String(charge.amount || '').trim() === '') say('total_off', 'charges');\n    if (amount) charges = xbDec.add(charges, amount);\n    form.charges.push({\n      kind: ['freight', 'insurance', 'handling'].includes(charge.kind) ? charge.kind : 'other',\n      description: charge.description || '', amount: amount ? money(amount) : '',\n    });\n  }\n  const tax = read(draft.tax_amount, 'tax_amount', 0, 'total_off');\n  const total = read(draft.total, 'total', 0, 'total_off');\n  const printedGoods = read(draft.goods_total, 'goods_total', 0, 'line_sum_off');\n  const printedDiscount = read(draft.discount_total, 'discount_total', 0, 'total_off');\n  const printedPieces = read(draft.printed_pieces, 'printed_pieces', 0, 'pieces_off');\n\n  // goods_total is always the sum of the line amounts, after line discounts. Some suppliers print the discount of the\n  // whole invoice, others repeat the line discounts there: a printed discount equal to the line discounts is a repeat\n  // when the total agrees with it, and is not taken off twice.\n  const same = (a, b) => xbDec.cmp(a, b) === 0;\n  const plus = (...all) => all.reduce(xbDec.add, xbDec.zero);\n  let discount = printedDiscount ? xbDec.abs(printedDiscount) : xbDec.zero;\n  const added = () => plus(goods, xbDec.neg(discount), charges, tax || xbDec.zero);\n  if (same(discount, lineDiscounts) && !(total && same(added(), total))) discount = xbDec.zero;\n  if (complete) form.goods_total = money(goods);\n  if (complete && total && !same(added(), total)) say('total_off', 'total');\n  if (!total && file.read_from !== 'spreadsheet') say('total_off', 'total');\n  // The printed goods total may be before or after discounts, and may already hold the charges.\n  if (complete && printedGoods && ![goods, plus(goods, lineDiscounts), plus(goods, xbDec.neg(discount))]\n    .some((sum) => same(sum, printedGoods) || same(plus(sum, charges), printedGoods))) say('line_sum_off', 'goods_total');\n  if (printedPieces && !same(pieces, printedPieces)) say('pieces_off', 'printed_pieces');\n\n  form.discount_total = printedDiscount ? money(discount) : '';\n  form.tax_amount = tax ? money(tax) : '';\n  form.total = total ? money(total) : '';\n  form.printed_pieces = printedPieces ? xbDec.text(printedPieces) : '';\n  form.printed = { goods_total: printedGoods ? money(printedGoods) : '', discount_total: printedDiscount ? money(printedDiscount) : '' };\n\n  // The file name: flagged only when it holds a number of its own (not a year or a date) and not this invoice number.\n  const plainName = String(file.file_name || '').replace(/\\.[A-Za-z]{3,4}$/, '');\n  const ownNumbers = (plainName.match(/\\d{3,}/g) || []).filter((n) => !/^20\\d\\d$/.test(n) && !/^20\\d{6}$/.test(n));\n  if (form.invoice_no && ownNumbers.length && !xbNameHas(plainName, form.invoice_no)) say('file_name_differs', 'invoice_no');\n  // A page without text in a PDF that otherwise has text is a picture nobody checked.\n  if (file.read_from === 'picture') say('scan', 'pages');\n  else if (file.pages) file.pages.forEach((page, i) => { if (page.replace(/\\s/g, '').length < 20) say('scan', 'page ' + (i + 1)); });\n\n  form.problem_details = details;\n  form.problems = XB_BILL_PROBLEMS.filter((code) => details.some((d) => d.code === code));\n  return form;\n}\n\n// A currency sign beside a total is the bill's own currency when it can stand for it.\nconst XB_SIGNS = {\n  '\\u20ac': ['EUR'], '\\u00a3': ['GBP'], '\\u00a5': ['JPY', 'CNY'], '\\uffe5': ['JPY', 'CNY'], '\\u20a9': ['KRW'], '\\u0e3f': ['THB'],\n  '\\u20ab': ['VND'], '\\u20b9': ['INR'], '\\u20b1': ['PHP'],\n};\nfunction xbSameCurrency(printed, code) {\n  return printed.toUpperCase() === code.toUpperCase() || (XB_SIGNS[printed] || []).includes(code.toUpperCase());\n}\n\n// One form per invoice number in the Excel file, in the order of the file (a supplier may put several in one file).\n// An order confirmation is always one form: its lines carry their own order_ref.\nfunction xbBillsFromSheet(rows, file, layout) {\n  const order = layout.document_type === 'order_confirmation';\n  const refuse = (reason, details) => [xbEmptyBill(file, 'cannot_read', reason, reason === 'headings_unknown' ? [reason] : [], details)];\n  const sheet = xbReadSheet(rows, order ? ['quantity', 'unit_price', ['barcode', 'supplier_item']]\n    : ['invoice_no', 'quantity', 'unit_price', 'amount', ['barcode', 'supplier_item']], layout.headings);\n  // Two columns with one heading are as unknown as a heading nobody listed.\n  if (!sheet.ok) return refuse('headings_unknown', sheet.missing.map((field) => ({ code: sheet.reason, field })));\n  if (!sheet.lines.length) return refuse('no_lines', []);\n  const numbers = order ? [''] : [...new Set(sheet.lines.map((line) => line.invoice_no))];\n  if (!order && numbers.includes('')) return refuse('invoice_number_missing', sheet.lines.filter((l) => !l.invoice_no).map((l) => ({ code: 'invoice_number_missing', field: 'invoice_no', line: l.row })));\n  const only = numbers.length === 1;\n  // The total of the file is the last total row that has an amount, and its piece count the last that has a quantity: some\n  // files print them in two rows. Every total row above those must fit the lines too.\n  const lastWith = (field) => sheet.totals.filter((t) => t[field] !== '').pop() || { row: 0, [field]: '' };\n  const last = { quantity: lastWith('quantity').quantity, amount: lastWith('amount').amount };\n  const rowDetails = sheet.totals.flatMap((t) => [\n    ...(t.amount_off && t.row !== lastWith('amount').row ? [{ code: 'total_off', field: 'sheet row ' + t.row }] : []),\n    ...(t.quantity_off && t.row !== lastWith('quantity').row ? [{ code: 'pieces_off', field: 'sheet row ' + t.row }] : []),\n    ...t.not_read.map((field) => ({ code: 'not_read', field: { amount: 'total', quantity: 'printed_pieces' }[field] })),\n  ]);\n  // An Excel file often has no money total at all. One that says total and gives no number anywhere is named.\n  if (sheet.total_without_number && sheet.columns.amount !== undefined && !sheet.totals.some((t) => t.amount || t.not_read.includes('amount'))) {\n    rowDetails.push({ code: 'not_read', field: 'total' });\n  }\n  const one = (lines, field) => { const all = [...new Set(lines.map((l) => l[field]).filter(Boolean))]; return all.length === 1 ? all[0] : ''; };\n  const forms = numbers.map((invoiceNo) => {\n    const lines = sheet.lines.filter((line) => order || line.invoice_no === invoiceNo);\n    if (new Set(lines.map((l) => l.currency).filter(Boolean)).size > 1) {\n      return { ...refuse('several_currencies', [])[0], invoice_no: invoiceNo };\n    }\n    const date = (field) => {\n      const printed = one(lines, field);\n      if (lines.some((l) => l[field]) && !printed) return { [field]: '', not_read: field };\n      const m = /^(\\d{4})-?(\\d{2})-?(\\d{2})(?:T.*)?$/.exec(printed);\n      return m ? { [field]: m[1] + '-' + m[2] + '-' + m[3], [field + '_printed']: m[1] + m[2] + m[3] } : { [field]: '', [field + '_printed']: printed };\n    };\n    const { not_read: twoDates, ...invoiceDate } = date('invoice_date');\n    const { not_read: twoDueDates, ...dueDate } = date('due_date');\n    // Some files name the currency only beside the total. A word there (TOTAL) is a label, not a currency.\n    const named = (rowsOf) => rowsOf.filter((r) => XB_CURRENCIES.includes(r.currency.toUpperCase()) || /\\p{Sc}/u.test(r.currency));\n    const besideTotal = named(sheet.totals);\n    const charges = sheet.charges.filter((c) => c.invoice_no === invoiceNo || only);\n    const currency = one(lines, 'currency') || one(besideTotal, 'currency');\n    const amounts = lines.map((l) => xbDec.parse(l.amount)).filter(Boolean);\n    return xbCheckBill({\n      document_type: order ? layout.document_type : xbDec.cmp(amounts.reduce(xbDec.add, xbDec.zero), xbDec.zero) < 0 ? 'credit_note' : 'invoice',\n      invoice_no: invoiceNo, currency: currency.toUpperCase(), ...invoiceDate, ...dueDate,\n      not_read: [twoDates, twoDueDates, !currency && besideTotal.length ? 'currency' : ''].filter(Boolean),\n      second_currency: currency !== '' && [...besideTotal, ...named(charges)].some((r) => !xbSameCurrency(r.currency, currency)),\n      references: lines.flatMap((l) => l.references), lines,\n      charges, without_quantity: sheet.without_quantity,\n      no_amounts: sheet.columns.amount === undefined,\n      // Excel files usually print no money total; a total row of several invoices belongs to the file, not to one of them.\n      total: only ? last.amount : '', printed_pieces: only ? last.quantity : '',\n    }, file);\n  });\n  const wrong = [];\n  if (!only) {\n    const sum = (field) => sheet.lines.reduce((all, l) => xbDec.add(all, xbDec.parse(l[field]) || xbDec.zero), xbDec.zero);\n    const charged = sheet.charges.reduce((all, c) => xbDec.add(all, xbDec.parse(c.amount) || xbDec.zero), xbDec.zero);\n    if (last.quantity && xbDec.cmp(sum('quantity'), xbDec.parse(last.quantity)) !== 0) wrong.push({ code: 'pieces_off', field: 'printed_pieces' });\n    if (last.amount && xbDec.cmp(xbDec.add(sum('amount'), charged), xbDec.parse(last.amount)) !== 0) wrong.push({ code: 'total_off', field: 'total' });\n    if (sheet.charges.some((c) => !numbers.includes(c.invoice_no))) wrong.push({ code: 'total_off', field: 'charges' });\n  }\n  // What is wrong with the file as a whole is said on each of its forms.\n  for (const form of forms.filter((f) => f.outcome === 'read')) {\n    form.problem_details.push(...wrong, ...rowDetails);\n    form.problems = XB_BILL_PROBLEMS.filter((code) => form.problem_details.some((d) => d.code === code));\n  }\n  return forms;\n}\n// ==== END xb_bill_reader.js block \"bill\" ====\n\nconst { file, refused } = $('Check File Kind').first().json;\nconst { too_long: tooLong, error } = $input.first().json;\n// None of the three: n8n could not run a step before this one and handed on what that step was given. That says nothing about\n// the file, so it is a failure to try again.\nif (!refused && !tooLong && !error) throw new Error('BILL_READER_STEP_NOT_RUN');\nconst reason = refused || (tooLong ? 'too_many_pages' : 'file_locked_or_damaged');\nreturn [{ json: { form: xbEmptyBill(file, 'cannot_read', reason) } }];"
       }
     },
     {
@@ -548,7 +581,7 @@
       "type": "n8n-nodes-base.set",
       "typeVersion": 3.4,
       "position": [
-        2860,
+        3080,
         520
       ],
       "parameters": {
@@ -571,7 +604,7 @@
       "type": "n8n-nodes-base.set",
       "typeVersion": 3.4,
       "position": [
-        2860,
+        3080,
         680
       ],
       "parameters": {
@@ -594,7 +627,7 @@
       "type": "n8n-nodes-base.set",
       "typeVersion": 3.4,
       "position": [
-        2860,
+        3080,
         840
       ],
       "parameters": {
@@ -617,7 +650,7 @@
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        3080,
+        3300,
         680
       ],
       "parameters": {
@@ -631,7 +664,7 @@
       "type": "n8n-nodes-base.if",
       "typeVersion": 2.2,
       "position": [
-        3300,
+        3520,
         680
       ],
       "parameters": {
@@ -664,7 +697,7 @@
       "type": "n8n-nodes-base.executeWorkflow",
       "typeVersion": 1.2,
       "position": [
-        3520,
+        3740,
         560
       ],
       "parameters": {
@@ -751,7 +784,7 @@
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        3740,
+        3960,
         680
       ],
       "parameters": {
@@ -760,12 +793,45 @@
       }
     },
     {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "00000000-0000-4117-8b25-000000000047",
+              "leftValue": "={{ Boolean($json.form) }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "00000000-0000-4117-8b25-000000000048",
+      "name": "Form Was Given",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        4180,
+        0
+      ]
+    },
+    {
       "id": "00000000-0000-4117-8b25-000000000040",
       "name": "Return Bill",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        3960,
+        4400,
         0
       ],
       "parameters": {
@@ -783,7 +849,7 @@
         -800
       ],
       "parameters": {
-        "content": "# AP Bills - Read Invoice (shared sub-workflow)\n\n- **Starts:** another workflow calls it with one Google Drive file. It has no trigger of its own and never moves, renames or changes the file.\n- **Input:** `file_id`, `file_name`, and `alert_on_failure` (send `false` only when the caller tries again and alerts by itself).\n- **Optional input:** `layout`, for an Excel sheet with misleading headings or an order confirmation (see the runbook).\n- **Does:** an Excel file is read by its column headings, without AI. A PDF or a scan goes to the AI service, which fills in a fixed form. Code then checks every sum and looks every number up in the PDF.\n- **Returns:** one form (`xb.bill_read.v1`) per invoice, with everything that does not add up named in `problems`. An Excel file with three invoices gives three forms.\n- **Fails:** each call is tried 3 times, then one XB Ops Alert Email goes out and the form says `failed`.\n- **Never:** writes to AutoCount, Drive or a Sheet. Runbook: `docs/ap_bills_read_invoice.md`.",
+        "content": "# AP Bills - Read Invoice (shared sub-workflow)\n\n- **Starts:** another workflow calls it with one Google Drive file. It has no trigger of its own and never moves, renames or changes the file.\n- **Input:** `file_id`, `file_name`, and `alert_on_failure` (send `false` only when the caller tries again and alerts by itself).\n- **Optional input:** `layout`, for an Excel sheet with misleading headings or an order confirmation (see the runbook).\n- **Does:** an Excel file is read by its column headings, without AI. A PDF or a scan goes to the AI service, which fills in a fixed form. Code then checks every sum and looks every number up in the PDF.\n- **Returns:** one form (`xb.bill_read.v1`) per invoice, with everything that does not add up named in `problems`. An Excel file with three invoices gives three forms.\n- **Fails:** each call is tried 3 times, then one XB Ops Alert Email goes out and the form says `failed`. The same when n8n could not run a step: `Request Was Checked`, `Form Was Given` and `Cannot Read This File` notice that a result is missing.\n- **Never:** writes to AutoCount, Drive or a Sheet. Runbook: `docs/ap_bills_read_invoice.md`.",
         "height": 440,
         "width": 1040,
         "color": 7
@@ -849,7 +915,7 @@
       "main": [
         [
           {
-            "node": "Download File From Drive",
+            "node": "Request Was Checked",
             "type": "main",
             "index": 0
           }
@@ -948,7 +1014,7 @@
       "main": [
         [
           {
-            "node": "Return Bill",
+            "node": "Form Was Given",
             "type": "main",
             "index": 0
           }
@@ -1081,7 +1147,7 @@
         ],
         [
           {
-            "node": "Return Bill",
+            "node": "Form Was Given",
             "type": "main",
             "index": 0
           }
@@ -1110,7 +1176,7 @@
       "main": [
         [
           {
-            "node": "Return Bill",
+            "node": "Form Was Given",
             "type": "main",
             "index": 0
           }
@@ -1128,7 +1194,7 @@
       "main": [
         [
           {
-            "node": "Return Bill",
+            "node": "Form Was Given",
             "type": "main",
             "index": 0
           }
@@ -1231,6 +1297,42 @@
         [
           {
             "node": "Check File Kind",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Request Was Checked": {
+      "main": [
+        [
+          {
+            "node": "Download File From Drive",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Note Reader Fault",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Form Was Given": {
+      "main": [
+        [
+          {
+            "node": "Return Bill",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Note Reader Fault",
             "type": "main",
             "index": 0
           }
