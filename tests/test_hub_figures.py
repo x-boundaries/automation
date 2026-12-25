@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tests"))
 from tests.test_hub_brands import FEES, MadeUp, ex_gst  # noqa: E402
 
+RETURNS = "A return is taken off on the day of its order, so more returns can still come, most of all for the newest month."
 DRIVER = r"""
 const D = process.argv[1], hub = (n) => require(D + '/hub/' + n + '.js'), TS = require(D + '/sales_margin_desk/top_sellers.js');
 const HM = hub('hub_metrics'), FD = hub('hub_finished'), HN = hub('hub_marketplace'), HB = hub('hub_brands'), HF = hub('hub_figures'), RV = hub('hub_report_view');
@@ -226,6 +227,17 @@ class MonthsWithoutSiteGiant(unittest.TestCase):
             self.assertIn(part, more)
         self.assertNotIn("Not in the total", more)
 
+    def test_the_details_say_that_more_returns_can_still_come(self):
+        """#520 row 156: the newest month reads a little too well while its returns are still to come."""
+        shown, against, before, other = (" ".join(b["more"]) for b in self.fx.get({"fn": "basis", "months": ["2026-10"]}, {"fn": "basis", "months": ["2026-08", "2026-10"]}, {"fn": "basis", "months": ["2026-08"]}, {"fn": "basis", "months": ["2026-10"], "channels": ["mg"]}))
+        self.assertEqual(shown.count(RETURNS), 1)
+        self.assertEqual(against.count(RETURNS), 1, "SiteGiant's month is only compared with")
+        self.assertNotIn(RETURNS, before, "nothing of SiteGiant's in August")
+        self.assertNotIn(RETURNS, other, "no Shopee or Lazada in the figures")
+        old = {k: v for k, v in self.fx.net.items() if k != "sitegiant"}
+        for net in (old, "missing"):
+            self.assertNotIn(RETURNS, " ".join(self.fx.get({"fn": "basis", "months": ["2026-10"]}, net=net)[0]["more"]), "AutoCount's figures altogether")
+
     def test_a_month_only_sitegiant_has_is_there(self):
         """On the first days of a month the sales feed may not have the month yet."""
         self.fx.feed["months"] = self.fx.feed["months"][:3]
@@ -258,6 +270,13 @@ class WhenTheWeeklyFileCannotBeUsed(unittest.TestCase):
                 self.assertEqual((state["on"], state["why"], state["own"], state["untouched"]), (False, why, True, True))
                 self.assertIn(words, basis["line"])
                 self.assertEqual(state["keep"], keep, "no version of the report is kept from figures that stand in for a week")
+
+    def test_the_report_then_counts_returns_by_the_day_of_the_credit_note(self):
+        """#520 row 157, the other case."""
+        absent = {k: v for k, v in self.net.items() if k != "sitegiant"}
+        for net in ("missing", absent):
+            notes = " ".join(run(self.days, self.feed, net, {"fn": "report", "month": "2026-10"}, real=True)[0]["notes"])
+            self.assertEqual((notes.count(RETURNS), notes.count("Figures include credit notes dated in the month")), (0, 1))
 
     def test_figures_that_would_not_agree_with_each_other_are_refused(self):
         fx = Files()
@@ -372,6 +391,12 @@ class TheReport(unittest.TestCase):
         self.assertNotIn("credit notes dated in the month", octo)
         self.assertNotIn("stay as they were read", octo)
         self.assertNotIn("SiteGiant's figures were read", aug, "nothing of SiteGiant's is in August")
+
+    def test_how_returns_count_is_said_right_for_the_whole_page(self):
+        """#520 row 157: once SiteGiant's figures are in, every month counts a return on the day of its order, AutoCount's months too."""
+        for r in self.fx.get({"fn": "report", "month": "2026-08"}, {"fn": "report", "month": "2026-10"}):
+            notes = " ".join(r["notes"])
+            self.assertEqual((notes.count(RETURNS), notes.count("credit notes dated in the month")), (1, 0), r["month"])
 
     def test_its_brands_and_items_are_those_of_items_and_brands(self):
         r, shopee, lazada = self.fx.get({"fn": "report", "month": "2026-10"}, *[{"fn": "view", "month": "2026-10", "channel": p} for p in (SHOP, LAZ)])

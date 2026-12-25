@@ -303,7 +303,7 @@
    * the days shown, compared = of those days and the ones they are compared with. line = its one line, more = the rest. */
   function basis(f, compared) {
     if (!f.market) return { line: "", lead: "", more: [] };
-    return { lead: ads(f)[0], line: ads(f).slice(0, 1).concat(autocounts(compared)).join(" "), more: [ads(f).slice(1).join(" ")].concat(reading(f), withoutCost(f),
+    return { lead: ads(f)[0], line: ads(f).slice(0, 1).concat(autocounts(compared)).join(" "), more: [ads(f).slice(1).join(" ")].concat(compared.siteOrders ? [HM.NOTE_RETURNS] : [], reading(f), withoutCost(f),
       f.noItem.net ? [s(f.noItem.net) + " was sold without an item in AutoCount. It is in these figures, and in no row of Items and brands."] : [],
       f.lost.orders ? [s(f.lost.cents) + " was paid for " + many(f.lost.orders, "order", "orders") + " without goods, such as a lost parcel. It is not in these figures."] : []) };
   }

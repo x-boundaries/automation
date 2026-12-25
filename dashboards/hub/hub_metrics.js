@@ -75,6 +75,8 @@
   var DEFAULTS = { top: 5, topSellers: 20, lowCoverWeeks: 2 };
   var NOTE_FEES = "Fees are marketplace fees only: other channels' fees are not in AutoCount.";
   var NOTE_SALES = "Sales are ex-GST, after vouchers and discounts; returns are taken off.";
+  // With SiteGiant's figures on the page: every month counts a return this way, also a month whose figures are AutoCount's.
+  var NOTE_RETURNS = "A return is taken off on the day of its order, so more returns can still come, most of all for the newest month.";
   var NOTE_MARKETING = "Marketing spend outside AutoCount is not included.";
 
   function fail(code, detail) {
@@ -924,8 +926,8 @@
       summary: { columns: ps.concat(["Whole month"]), rows: summary, check: check },
       marketing: marketing, pace: pace,
       topBrands: topBy(m.brands, "key", top), topItems: topBy(m.items, "key", top), basis: opts.basis ? opts.basis.line : "",
-      notes: [NOTE_SALES, "Margin = profit / sales (sales before fees).", m.site.length ? "A return is taken off on the day of its order, so an earlier month can still change." : "Figures include credit notes dated in the month, so reversed fees on returns appear as positive amounts."]
-        .concat(opts.basis ? opts.basis.more : [], feed.costNote ? [feed.costNote] : [], m.costMoved && !m.site.length ? [costMovedText(m)] : [])
+      notes: [NOTE_SALES, "Margin = profit / sales (sales before fees).", feed.months.some(function (x) { return x.site.length > 0; }) ? NOTE_RETURNS : "Figures include credit notes dated in the month, so reversed fees on returns appear as positive amounts."]
+        .concat(opts.basis ? opts.basis.more.filter(function (n) { return n !== NOTE_RETURNS; }) : [], feed.costNote ? [feed.costNote] : [], m.costMoved && !m.site.length ? [costMovedText(m)] : [])
     };
   }
 
@@ -1666,7 +1668,7 @@
   }
 
   return {
-    ALL: ALL, NO_BUDGET: NO_BUDGET, NO_TARGET: NO_TARGET, UNMATCHED_ITEM: UNMATCHED_ITEM, UNMATCHED_NOTE: UNMATCHED_NOTE, DEFAULTS: DEFAULTS, SOURCE_LABELS: SOURCE_LABELS, FIXED_GROUPS: FIXED_GROUPS,
+    ALL: ALL, NO_BUDGET: NO_BUDGET, NO_TARGET: NO_TARGET, UNMATCHED_ITEM: UNMATCHED_ITEM, UNMATCHED_NOTE: UNMATCHED_NOTE, NOTE_RETURNS: NOTE_RETURNS, DEFAULTS: DEFAULTS, SOURCE_LABELS: SOURCE_LABELS, FIXED_GROUPS: FIXED_GROUPS,
     dayNum: dayNum, dayIso: dayIso, monthLabel: monthLabel, comparePeriod: comparePeriod,
     filterOptions: filterOptions, selection: selection, selectionLabel: selectionLabel,
     parseItemDays: parseItemDays, parseMarginFeed: parseMarginFeed, reconcile: reconcile,
