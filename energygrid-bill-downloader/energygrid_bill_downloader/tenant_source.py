@@ -525,6 +525,9 @@ class TenantBillAdapter:
 
 # Fixed portal surface names for the render.
 TENANT_TAB_NAME = "Tenant Bill"
+# The row's preview button: an unnamed icon on the portal before December 2026, "view bill" since.
+PREVIEW_BUTTON_NAMES = ("", "view bill")
+DOWNLOAD_BUTTON_NAME = "Download"
 RENDER_VIEWPORT = {"width": 1280, "height": 1500}
 
 
@@ -564,11 +567,11 @@ class PlaywrightTenantRenderer:
                 groups = page.locator("flt-semantics[role=group]").filter(has_text=row.invoice_no)
                 if not _wait(page, lambda: groups.count() > 0, deadline_s):
                     raise SourceContractError(REF_RENDER_ROW_NOT_VISIBLE, stage=STAGE_RENDER)
-                # The innermost matching group is the table row; its first button is the preview icon.
-                icon = groups.last.locator("flt-semantics[role=button]").first
-                if (icon.inner_text() or "").strip():
+                # The innermost matching group is the table row; its first button opens the preview.
+                view = groups.last.locator("flt-semantics[role=button]").first
+                if (view.inner_text() or "").strip().casefold() not in PREVIEW_BUTTON_NAMES:
                     raise SourceContractError(REF_RENDER_ROW_NOT_VISIBLE, stage=STAGE_RENDER)
-                icon.click()
+                view.click()
                 if not _wait(page, lambda: len(requested) > 0, deadline_s):
                     raise SourceContractError(REF_RENDER_ROW_MISMATCH, stage=STAGE_RENDER)
                 if requested != [row.row_id]:
@@ -616,10 +619,23 @@ def _wait(page: Any, condition: Callable[[], bool], deadline_s: float) -> bool:
 
 
 def _download_action(page: Any, deadline_s: float) -> tuple[int, int]:
-    """The preview's action bar is the lowest pair of icon buttons; download is the right one."""
+    """Where to click for the preview's download.
+
+    The preview names its one button "Download". The older portal's preview has no names: there its action
+    bar is the lowest pair of icon buttons, and download is the right one.
+    """
+    named = page.get_by_role("button", name=DOWNLOAD_BUTTON_NAME, exact=True)
     found: list[tuple[int, int]] = []
 
     def bar() -> bool:
+        count = named.count()
+        if count:
+            # Two of them are never guessed between; the short timeout keeps the one deadline below.
+            box = named.bounding_box(timeout=500) if count == 1 else None
+            if not box or box["width"] <= 0 or box["height"] <= 0:
+                return False
+            found[:] = [(int(box["x"] + box["width"] / 2), int(box["y"] + box["height"] / 2))]
+            return True
         boxes = page.evaluate(
             """() => Array.from(document.querySelectorAll('flt-semantics[role=button]'))
                  .filter(e => !(e.innerText || '').trim() && !(e.getAttribute('aria-label') || '').trim())
