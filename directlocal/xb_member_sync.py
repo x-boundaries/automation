@@ -1339,11 +1339,11 @@ def sync_p1_payload(customer: ShopifyCustomer, name: str, digits: str | None, me
 # #155 slice BF2a: AutoCount members -> Shopify (pure rules)
 # --------------------------------------------------------------------------
 
-# Owner 11 and 12 Nov 2026 and the Controller's BF2a brief: link by phone,
-# then by email (the two-word name rule, never a merge); create only with a
-# usable email and only when no Shopify customer holds that phone or email;
-# the decline marker in AutoCount's Note stops a create; anything doubtful is
-# held for a person. A link in this ledger is permanent.
+# #268 row 85 (owner INT-AUT268-042): an online account is made only for a
+# member nobody online may be, by the matching rule on both whole lists
+# (``MatchDesk.look_everybody``). A sure pair is left for the morning's look at
+# everybody, which makes the link; any doubt is held for a person. Create only
+# with a usable email; the decline marker in AutoCount's Note stops a create.
 BF2_RUN_KIND = "backfill_members"
 BF2_RUN_PREFIX = "bf2-"  # not "backfill-": coverage reads that prefix as BF1
 BF2_DRY_CALL_PREFIX = "bf2dry-"  # #268 PR-A: a dry-run call's id (it stores no run)
@@ -1361,22 +1361,17 @@ EXPIRY_PLACEHOLDER_BEFORE = "2001-01-01"
 # design 2.8: an uncertain create not found by email after this long is
 # settled as not made; its member is eligible again from the next call or run.
 UNCERTAIN_SETTLE_AFTER = timedelta(minutes=60)
-# Controller Q1 (13 Nov 2026) = YES: a member with the decline marker is
-# never created, but MAY be linked to a Shopify customer they made
-# themselves (ledger only, no Shopify write). One rule; a test pins it.
-DECLINED_MEMBER_LINK_ALLOWED = True
 # Codes counted without a ref (not a person's case). Every other bf2_ hold
 # carries a keyed ref and the masked MemberNo (the person list).
 BF2_COUNT_ONLY = frozenset({
     "bf2_already_linked", "bf2_claim_linked", "bf2_out_of_scope_type", "bf2_out_of_scope_inactive",
-    "bf2_out_of_scope_expired", "bf2_phone_only_not_created",
+    "bf2_out_of_scope_expired", "bf2_phone_only_not_created", "bf2_left_for_morning_look",
 })
 # Calls stopped for an operator (exit 3).
 BF2_OPERATOR_STOPS = ("bf2_create_uncertain", "bf2_create_rejected", "bf2_read_incomplete", "bf2_created_consent_unexpected")
 # A Shopify create can carry the AutoCount Name only within these bounds.
 SHOPIFY_NAME_MAX = 255
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
-NOT_READ = object()  # decide_ac2_to_shopify: the email read has not happened
 # #155 BF2b (Controller ruling on BF2a Q4): an S6 row SKIPPED as out of scope
 # is read again once this long has passed, at most this many a run (and only
 # while the run's lookup batch has room), so a till member whose type moves
@@ -1396,7 +1391,7 @@ CHANGELOG_UNPARSED_SKIPS = "changelog_unparsed_skipped_at"
 # only). Fixed lists, compared after casefold (names: spaces collapsed too).
 # H5: an email whose local part is one of these, or whose domain is in the
 # config's ``import_refused_email_domains``, is a staff or shop placeholder:
-# the member is held (never linked or created on it).
+# the member is held (no account on it).
 IMPORT_PLACEHOLDER_EMAIL_LOCAL_PARTS = frozenset({"na", "nil", "none", "no", "noemail", "nomail", "null", "test", "xxx", "abc", "-", "."})
 # H6: a whole name that is one of these is a till placeholder: held.
 IMPORT_PLACEHOLDER_NAMES = frozenset({"cash", "cash sales", "walk in", "walkin", "customer", "guest", "member", "test", "staff", "na", "nil"})
@@ -1549,32 +1544,6 @@ def build_customer_input(*, name: str, email: str, phone_digits: str | None, mem
     return customer_input
 
 
-@dataclass(frozen=True)
-class Bf2Context:
-    """What ``decide_ac2_to_shopify`` needs beyond the member and the reads:
-    ``customer_linked(gid)`` (sync ledger or active member core claim, or
-    already used in this call), the member core's voided pairs, and the
-    members settled as "not created" earlier in this call."""
-
-    customer_linked: Callable[[str], bool]
-    voided: frozenset[tuple[str, str]] = frozenset()
-    settled_keys: frozenset[str] = frozenset()
-
-    def __repr__(self) -> str:
-        return "Bf2Context()"
-
-
-@dataclass(frozen=True)
-class Bf2Decision:
-    """One member's BF2a decision: ``gid`` is the customer a LINK is made
-    to (None for every other action)."""
-
-    action: str  # LINK | CREATE | HOLD | COUNT | READ_EMAIL
-    code: str
-    gid: str | None = None
-    notes: tuple[str, ...] = ()
-
-
 # Classes decided before the contact checks: no "unusable email" note.
 BF2_PRE_SCOPE_CODES = frozenset({"bf2_already_linked", "bf2_claim_linked", "bf2_member_held_by_open_write",
                                  "bf2_out_of_scope_type", "bf2_out_of_scope_inactive", "bf2_out_of_scope_expired",
@@ -1585,8 +1554,8 @@ _SG_WINDOW_RE = re.compile(r"(?=([3689][0-9]{7}))")
 class Bf2Index:
     """The scanned member list, ordered by MemberNo key (trim + casefold,
     the cursor's order), with the AutoCount-side sharing checks: members per
-    MemberNo key, per email (trim + casefold), and per phone the sync's own
-    rule (``_phone_hit``) would see."""
+    MemberNo key, per email in the box (``_typed_emails``), and per phone the
+    sync's own rule (``_phone_hit``) would see."""
 
     def __init__(self, members: Iterable[Ac2Member]):
         self.ordered = sorted(members, key=lambda m: (member_no_key(m.member_no), m.member_no))
@@ -1596,8 +1565,7 @@ class Bf2Index:
         for position, member in enumerate(self.ordered):
             key = member_no_key(member.member_no)
             self.by_key.setdefault(key, []).append(member)
-            mail = email_key(member.email_address)
-            if mail is not None:
+            for mail in _typed_emails(member.email_address):
                 self.by_email.setdefault(mail, set()).add(key)
             for digits in self._phone_candidates(member):
                 self._by_phone.setdefault(digits, set()).add(position)
@@ -1680,71 +1648,6 @@ def scan_all_members(ac2: Any) -> list[Ac2Member]:
             break
         after = page[-1].member_no
     raise dl.DirectLocalError("bf2_scan_incomplete")
-
-
-def _bf2_customer_rules(member: Ac2Member, found: ShopifyCustomer, ctx: Bf2Context) -> Bf2Decision | None:
-    """B2/B3: the found customer belongs to someone else, or staff unlinked
-    exactly this pair in the member core."""
-
-    if ctx.customer_linked(found.gid):
-        return Bf2Decision("HOLD", "bf2_customer_linked_elsewhere")
-    if (found.gid, member_no_key(member.member_no)) in ctx.voided:
-        return Bf2Decision("HOLD", "bf2_claim_pair_unlinked")
-    return None
-
-
-def _bf2_link(member: Ac2Member, found: ShopifyCustomer, code: str, notes: tuple[str, ...] = ()) -> Bf2Decision:
-    if member.no_shopify is not False:
-        if not DECLINED_MEMBER_LINK_ALLOWED:
-            return Bf2Decision("HOLD", "bf2_declined_not_linked")
-        notes = notes + ("bf2_declined_linked",)
-    return Bf2Decision("LINK", code, found.gid, notes)
-
-
-def decide_ac2_to_shopify(member: Ac2Member, phone_customers: list[ShopifyCustomer], email_customer: Any, ctx: Bf2Context) -> Bf2Decision:
-    """Design 2.3.2 for one member that passed the 2.3.1 checks. Actions:
-    LINK, CREATE, HOLD (a person decides), COUNT (counted only), or
-    READ_EMAIL (call again with ``email_customer`` read; ``NOT_READ`` until
-    then). ``phone_customers``: the customers whose own phone is the
-    member's (empty without a usable phone). ``email_customer``: the one
-    customer holding the member's email, or None."""
-
-    digits = _import_phone(member)
-    email = usable_email(member.email_address)
-    if len(phone_customers) > 1:
-        return Bf2Decision("HOLD", "bf2_phone_on_multiple_customers")  # B1
-    if len(phone_customers) == 1:
-        found = phone_customers[0]
-        held = _bf2_customer_rules(member, found, ctx)  # B2, B3
-        if held is not None:
-            return held
-        if full_name_matches(shopify_full_name(found.first_name, found.last_name), member.name):  # B4
-            if email and email_key(found.email) and email_key(found.email) != email.casefold():
-                # #268 PR-A H1 (was the note bf2_link_email_differs on a link):
-                # the second key contradicts the first, so a person decides.
-                return Bf2Decision("HOLD", "bf2_phone_link_email_differs")
-            return _bf2_link(member, found, "bf2_phone_and_name")
-        return Bf2Decision("HOLD", "bf2_phone_other_name")  # B5: the email is not tried
-    if email is not None and email_customer is NOT_READ:
-        return Bf2Decision("READ_EMAIL", "bf2_read_email")
-    if email is not None and email_customer is not None:  # C1
-        found = email_customer
-        held = _bf2_customer_rules(member, found, ctx)
-        if held is not None:
-            return held
-        theirs = phone_member_no(found.phone)[0]
-        if digits is not None and theirs is not None and theirs != digits:  # C2
-            return Bf2Decision("HOLD", "bf2_email_customer_other_phone")
-        if full_name_matches(shopify_full_name(found.first_name, found.last_name), member.name):  # C3
-            return _bf2_link(member, found, "bf2_email_and_name")
-        return Bf2Decision("HOLD", "bf2_email_other_name")  # C4
-    if email is None:
-        return Bf2Decision("COUNT", "bf2_phone_only_not_created")  # D1 (owner, 12 Nov)
-    if member.no_shopify is not False:
-        return Bf2Decision("HOLD", "bf2_declined_not_created")  # D2 (unknown flag: never created)
-    if member_no_key(member.member_no) in ctx.settled_keys:
-        return Bf2Decision("HOLD", "bf2_member_linked_elsewhere")  # D3: settled in this call
-    return Bf2Decision("CREATE", "bf2_created")  # D4
 
 
 # --------------------------------------------------------------------------
@@ -3986,10 +3889,10 @@ class SyncEngine:
 
     # -- #155 slice BF2a: AutoCount members -> Shopify (one-off) ------------------
     def backfill_members(self, *, apply: bool, max_creates: int, claims: "ClaimLinks | None" = None) -> dict[str, Any]:
-        """Every AutoCount member (``sync-member-scan``) with no link: linked
-        to its Shopify customer (phone, then email, the name rule), created
-        in Shopify (only with a usable email, no customer holding the phone
-        or email, no decline marker), or held for a person (design 2.3). A
+        """Every AutoCount member (``sync-member-scan``) with no link: created
+        in Shopify when nobody online may be that person (the matching rule on
+        both whole lists) and it has a usable email and no decline marker, else
+        left for the morning's look or held for a person (design 2.3). A
         dry run (the default) writes nothing but its own cursor. ``apply``
         needs ``backfill_members_enabled`` AND ``shopify_create_enabled``;
         it settles earlier uncertain creates first, creates at most
@@ -4000,8 +3903,8 @@ class SyncEngine:
         refused for the same details, stops before the next member when a stop
         file exists, and stops for an operator after a create that is
         rejected or uncertain, or a read that fails. At most
-        ``backfill_members_lookups_per_call`` members are read in Shopify a
-        call. Resumable by a MemberNo cursor per mode. No alert (counts
+        ``backfill_members_lookups_per_call`` members are searched in
+        Shopify a call. Resumable by a MemberNo cursor per mode. No alert (counts
         only); an applied call is stored as run kind ``backfill_members``.
         BF2c (F2): an applied call that an uncaught error or an interrupt
         (Ctrl+C) ends still stores its end and its counts so far, with
@@ -4083,18 +3986,20 @@ class SyncEngine:
         last: str | None = None
         population: dict[str, int] = {}
         population_by_type: dict[str, dict[str, int]] = {}
-        members = None
+        index = None
         if stopped is None:
             try:
-                members = self._bf2_scan()
-            except dl.DirectLocalError:
+                self.desk.know(claims)
+                customers, members = self.everybody.lists()
+                by_rule = self._bf2_by_rule(self.desk.look_everybody(customers, members)[0])
+                index = Bf2Index(members)
+            except (dl.DirectLocalError, OSError, sqlite3.Error):
                 stopped = "bf2_read_incomplete"  # nothing decided on a partial list
-        if members is not None:
-            index = Bf2Index(members)
+        if index is not None:
             if floor is None:
-                population, population_by_type = self._bf2_population(index, claims)
+                population, population_by_type = self._bf2_population(index, claims, by_rule)
             lookups = creates = 0
-            claimed_gids: set[str] = set()
+            made: list[member_match.Side] = []  # the accounts of this call: not in the list that was read
             finished = True
             for member in index.ordered:
                 key = member_no_key(member.member_no)
@@ -4104,9 +4009,11 @@ class SyncEngine:
                 if stop is not None:
                     stopped, finished = stop, False
                     break
-                code = self._bf2_precheck(member, index, claims)
+                code = self._bf2_known(member, index, claims, by_rule)
+                if code is None and member_match.decide(made, [match_member(member, refused_domains=self.desk.domains)]):
+                    code = "bf2_customer_linked_elsewhere"  # fits an account made for another member just now
                 if code not in BF2_PRE_SCOPE_CODES and isinstance(member.email_address, str) and member.email_address.strip() and usable_email(member.email_address) is None:
-                    self.summary.count("bf2_email_unusable")  # counted as no email (design 2.3.1)
+                    self.summary.count("bf2_email_unusable")  # never sent (design 2.3.1)
                 if code is not None:
                     self._bf2_count(code, member)
                     if code == "bf2_create_rejected_held":
@@ -4117,7 +4024,7 @@ class SyncEngine:
                     stopped, finished = "backfill_lookup_budget_reached", False
                     break
                 lookups += 1
-                outcome = self._bf2_one(member, claims, claimed_gids, apply=apply, creates=creates, max_creates=max_creates)
+                outcome = self._bf2_one(member, made, apply=apply, creates=creates, max_creates=max_creates)
                 if outcome == "created":
                     creates += 1
                 elif outcome != "done":
@@ -4152,15 +4059,39 @@ class SyncEngine:
             return "stop_file_present"
         return self.bf2_sitting_stop() if self.bf2_sitting_stop is not None else None
 
-    def _bf2_scan(self) -> list[Ac2Member]:
-        return scan_all_members(self.ac2)
+    def _bf2_by_rule(self, look: "MatchLook") -> dict[str, str]:
+        """#268 row 85: the members somebody online may be, each with the code
+        that says why it gets no account here. The last word counts: a pair the
+        owner answered or undid stays held, an open question too, whatever the
+        records say now; a sure pair is linked by the morning's look."""
+
+        codes = {a.member: "bf2_customer_linked_elsewhere" for a in look.answers if a.code == member_match.ALREADY_LINKED}
+        codes |= {key: "bf2_pair_answered" for _gid, key in self.desk.answered}
+        codes |= {key: "bf2_match_question" for _gid, key in (*self.ledger.asked_pairs(), *((a.customer, a.member) for a in look.questions))}
+        return codes | {a.member: "bf2_left_for_morning_look" for a in look.answers if a.result == member_match.LINK}
+
+    def _bf2_known(self, member: Ac2Member, index: "Bf2Index", claims: "ClaimLinks | None", by_rule: Mapping[str, str]) -> str | None:
+        """What stops this member's account, or None: everything the lists and
+        the ledgers say, before any search."""
+
+        key, email = member_no_key(member.member_no), email_key(member.email_address)
+        code = self._bf2_precheck(member, index, claims) or by_rule.get(key)
+        if code is not None:
+            return code
+        if _typed_emails(member.email_address) != {email} - {None}:
+            return "bf2_email_stray_sign"  # rows 109, 119: staff correct it; never sent as it is, never "no email"
+        if email is None:
+            return "bf2_phone_only_not_created"  # D1 (owner, 12 Nov)
+        if member.no_shopify is not False:
+            return "bf2_declined_not_created"  # D2 (unknown flag: never created)
+        return "bf2_member_linked_elsewhere" if key in self._settled_keys else None  # D3: settled in this call
 
     def _bf2_precheck(self, member: Ac2Member, index: "Bf2Index", claims: "ClaimLinks | None") -> str | None:
-        """Design 2.3.1, before any Shopify read. None: the member is read."""
+        """Design 2.3.1: what the member's own record and the shop's list say."""
 
         key = member_no_key(member.member_no)
-        if self.ledger.link_for_member(member.member_no) is not None:
-            return "bf2_already_linked"  # A1
+        if self.ledger.reader_link_for(key=key) is not None:
+            return "bf2_already_linked"  # A1; a link that was undone is an answered pair
         if claims is not None and key in claims.by_key:
             return "bf2_claim_linked"  # A2
         if self.ledger.open_write_for_member(member.member_no) is not None:
@@ -4177,7 +4108,7 @@ class SyncEngine:
         email = email_key(member.email_address)
         if digits is None and email is None:
             return "bf2_no_contact"  # A5
-        if email is not None and len(index.by_email.get(email, ())) > 1:
+        if any(len(index.by_email[mail]) > 1 for mail in _typed_emails(member.email_address)):
             return "bf2_email_shared_in_ac2"  # A6
         if len(index.by_key.get(key, ())) > 1 or (digits is not None and len({k for k in member_no_forms(digits) if k in index.by_key}) > 1):
             return "bf2_memberno_conflict"  # A8 (checked before A7, which it is a case of)
@@ -4186,7 +4117,7 @@ class SyncEngine:
         if shopify_name_issue(member.name):
             return "bf2_no_name"  # A9
         if email_placeholder(member.email_address, self.config.import_refused_email_domains):
-            return "bf2_email_placeholder"  # #268 PR-A H5: never linked or created on it
+            return "bf2_email_placeholder"  # #268 PR-A H5: no account on it
         if name_placeholder(member.name):
             return "bf2_name_placeholder"  # #268 PR-A H6
         if self._rejected_create_class(member) is not None:
@@ -4209,15 +4140,15 @@ class SyncEngine:
             "ORDER BY created_at DESC LIMIT 1", (member_no_key(member.member_no), digest)).fetchone()
         return None if row is None else (row["code"] or "shopify_user_errors_other")
 
-    def _bf2_population(self, index: "Bf2Index", claims: "ClaimLinks | None") -> tuple[dict[str, int], dict[str, dict[str, int]]]:
-        """Every member scanned, by its class before any read (the first
+    def _bf2_population(self, index: "Bf2Index", claims: "ClaimLinks | None", by_rule: Mapping[str, str]) -> tuple[dict[str, int], dict[str, dict[str, int]]]:
+        """Every member scanned, by its class before any search (the first
         call of a pass); the classes add up to ``scanned``. #268 PR-A: and
         the same per member type."""
 
         population: dict[str, int] = {"scanned": len(index.ordered)}
         by_type: dict[str, dict[str, int]] = {}
         for member in index.ordered:
-            code = self._bf2_precheck(member, index, claims) or "bf2_needs_lookup"
+            code = self._bf2_known(member, index, claims, by_rule) or "bf2_needs_lookup"
             population[code] = population.get(code, 0) + 1
             part = by_type.setdefault(self._bf2_type_label(member), {})
             for key in ("scanned", code):
@@ -4243,43 +4174,26 @@ class SyncEngine:
             # #268 PR-A (I2): a held member for the private held file only.
             self._bf2_held[member_no_key(member.member_no)] = (member.member_no, code)
 
-    def _bf2_one(self, member: Ac2Member, claims: "ClaimLinks | None", claimed_gids: set[str], *, apply: bool, creates: int, max_creates: int) -> str:
-        """``done``, ``created``, or the code that stops the call (the cursor
-        then stays before this member)."""
+    def _bf2_one(self, member: Ac2Member, made: list[member_match.Side], *, apply: bool, creates: int, max_creates: int) -> str:
+        """One member nobody in the list may be: searched once more, for an
+        account made since, then created. ``done``, ``created``, or the code
+        that stops the call (the cursor then stays before this member)."""
 
         key = member_no_key(member.member_no)
         digits = _import_phone(member)
         email = usable_email(member.email_address)
-
-        def linked(gid: str) -> bool:
-            return gid in claimed_gids or self.ledger.link_for_gid(gid) is not None or (claims is not None and gid in claims.by_gid)
-
-        ctx = Bf2Context(customer_linked=linked, voided=claims.voided if claims is not None else frozenset(), settled_keys=frozenset(self._settled_keys))
         try:
-            phone_customers = self.shopify.find_by_phone(e164(digits)) if digits is not None else []
-            decision = decide_ac2_to_shopify(member, phone_customers, NOT_READ, ctx)
-            if decision.action == "READ_EMAIL":
-                decision = decide_ac2_to_shopify(member, phone_customers, self.shopify.find_by_email(email), ctx)
+            online = self.desk.found_online(member)
         except dl.DirectLocalError:
             return "bf2_read_incomplete"
-        if decision.action == "LINK" and self.ledger.open_write_for_customer(decision.gid) is not None:
-            # Fix round 1 (G2 LATER 2): as initial-link and BF1, never linked
-            # while a write for that customer may still land.
-            decision = Bf2Decision("HOLD", "bf2_customer_held_by_open_write")
-        if decision.action in ("COUNT", "HOLD"):
-            self._bf2_count(decision.code, member)
+        if online:
+            # Its mobile or its email is somebody's: Shopify takes neither twice.
+            self._bf2_count("bf2_contact_online", member)
             return "done"
+        account = ShopifyCustomer(f"made:{key}", member.name, None, None if digits is None else e164(digits), email, None, None, (), None, None, None)
         ref = self.ledger.ref("m", key)
-        if decision.action == "LINK":
-            claimed_gids.add(decision.gid)
-            if apply:
-                with self.ledger.tx() as conn:
-                    self.ledger.add_link(conn, decision.gid, member.member_no, "matched", decision.code)
-            self._bf2_count("bf2_linked" if apply else "bf2_would_link", member, "link" if apply else "would_link")
-            for code in (decision.code, *decision.notes):
-                self.summary.count(code)
-            return "done"
         if not apply:
+            made.append(match_customer(account))
             self._bf2_count("bf2_would_create", member, "would_create")
             self._bf2_count_placeholder_dob(member)
             return "done"
@@ -4292,6 +4206,7 @@ class SyncEngine:
             return "backfill_hour_cap_reached"
         outcome = self._create_in_shopify(member, digits, email, key, ref, backfill=True)
         if outcome == "created":
+            made.append(match_customer(account))
             self._bf2_count("bf2_created", member, "create")
             self._bf2_count_placeholder_dob(member)
             issue = self._bf2_consent_issue(self.ledger.link_for_member(member.member_no)["customer_gid"], phone_sent=digits is not None)
@@ -4724,6 +4639,10 @@ class SyncEngine:
             # everybody has not seen since the sign-up and this morning.
             self._shopify_pending(gid, "PENDING", LOOK_WAITING_CODE)
             self.summary.count(LOOK_WAITING_CODE, ref)
+            return
+        holder = self.everybody.number_holder(gid) if self.config.match_rule_enabled else None
+        if holder is not None:
+            self._no_member(customer, None, holder, "member_linked_to_other_customer", instant, ref)
             return
         if decision.member_no is None and not self.config.ac2_create_without_phone:
             # Go-live R8 (Owner Q2 = A): past the cutoff and no usable phone.
@@ -5755,11 +5674,34 @@ def _import_phone(member: Ac2Member) -> str | None:
 # #268 row 82: the two readers for the one matching rule (xb_member_match.py,
 # pure).
 _EMAIL_BOX_SPLIT_RE = re.compile(r"[\s;,/|<>()]+")
+_MORE_THAN_AN_EMAIL_RE = re.compile(r"[;,<>()]|@.*[/|]")
 MIN_PHONE_DIGITS = 7
 _NUMBER_CUT_RE = re.compile(r"[\W_]")  # any sign, also one nobody sees; never a letter
 # Row 103: a number with the letter O or l (or a capital I) typed for a 0 or a 1. It starts with a digit.
 _LETTERS_FOR_DIGITS_RE = re.compile(r"[0-9][0-9OolI]{%d,}" % (MIN_PHONE_DIGITS - 1))
 _LETTERS_AS_DIGITS = str.maketrans("OolI", "0011")
+
+
+def _typed_email(text: Any) -> str | None:
+    """#268 row 109: the one email typed here, as ``email_key``, without the
+    signs somebody left around it (``name@example.com;``). An address ends in
+    a letter or a digit; it may start with ``_``, ``+`` or ``-``. None when
+    more than an address is typed."""
+
+    if not isinstance(text, str):
+        return None
+    signs = {ch for ch in text if not ch.isalnum()}
+    found = email_key(text.rstrip("".join(signs)).lstrip("".join(signs - set("_+-"))))
+    return None if found is None or _MORE_THAN_AN_EMAIL_RE.search(found) else found
+
+
+def _typed_emails(text: Any) -> set[str]:
+    """Every email in the box: the one, or each of several."""
+
+    one = _typed_email(text)
+    if one is not None or not isinstance(text, str):
+        return {one} - {None}
+    return {_typed_email(part) for part in _EMAIL_BOX_SPLIT_RE.split(text)} - {None}
 
 
 def _digit_groups(text: str) -> list[str]:
@@ -5808,14 +5750,15 @@ def _holds_typed_phone(member_no: str, groups: Iterable[str]) -> bool:
 
 def _match_side(key: str, name: Any, email: Any, mobile: Any, birthday: Any, *, member_no: str | None = None,
                 refused_domains: Iterable[str] = (), **known: Any) -> member_match.Side:
-    own_email, box = email_key(email), email if isinstance(email, str) else ""
-    in_box = {email_key(part) for part in _EMAIL_BOX_SPLIT_RE.split(box)} - {None} if own_email is None else set()
-    email_unread = own_email is None and "@" in box
-    if email_placeholder(email, refused_domains):
+    own_email = _typed_email(email)
+    in_box = _typed_emails(email) - {own_email}
+    email_unread = own_email is None and isinstance(email, str) and "@" in email
+    if email_placeholder(own_email, refused_domains):
         own_email = None
-    if own_email is None and email_key(member_no) and not email_placeholder(member_no, refused_domains):
+    in_number = _typed_email(member_no)
+    if own_email is None and in_number and not email_placeholder(in_number, refused_domains):
         # Staff typed the email as the member number: a doubt, never the one usable email.
-        in_box, email_unread = in_box | {email_key(member_no)}, True
+        in_box, email_unread = in_box | {in_number}, True
     phones, typed = {phone_member_no(mobile)[0]}, [mobile if isinstance(mobile, str) else ""]
     if member_no is not None:
         # A member number is a phone when it is one in full: with a "+", 10 to 15
@@ -5874,12 +5817,17 @@ class MemberNumberTwice(dl.DirectLocalError):
 class MatchLook:
     """What the rule says about one customer or one member: every record that
     was read for it, and the answers about the one looked for.
-    ``fits_twice``: the customers that fit a number that is on two records."""
+    ``fits_twice``: the customers that fit a number that is on two records.
+    ``same_number`` (#268 row 110): the members a customer's whole mobile is
+    typed on in any way, also one no search finds. ``linked``: the members
+    that have a link."""
 
     customers: Mapping[str, ShopifyCustomer]
     members: Mapping[str, Ac2Member]
     answers: tuple[member_match.Answer, ...]
     fits_twice: frozenset[str] = frozenset()
+    same_number: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    linked: frozenset[str] = frozenset()
 
     @property
     def link(self) -> member_match.Answer | None:
@@ -5930,12 +5878,15 @@ class MatchDesk:
         found = [m for digits in sorted(side.phones) for m in self.ac2.lookup(digits, _numbers_with_a_gap(digits))]
         return found + (self.ac2.lookup(None, [], email=usable_email(customer.email)) if side.email else [])
 
-    def customers_for(self, member: Ac2Member) -> list[ShopifyCustomer]:
+    def found_online(self, member: Ac2Member) -> list[ShopifyCustomer]:
         side = self._member_side(member)
         found = [c for digits in sorted(side.phones) for c in self.shopify.find_by_phone(e164(digits))]
         found += [self.shopify.find_by_email(email) for email in sorted({side.email} - {None} or side.emails_in_box)]
+        return [c for c in found if c is not None]
+
+    def customers_for(self, member: Ac2Member) -> list[ShopifyCustomer]:
         # The two searches return no birthday and no sign-up time.
-        full = {c.gid: self.shopify.customer(c.gid, self.config.birthday_month_metafield) or c for c in found if c is not None}
+        full = {c.gid: self.shopify.customer(c.gid, self.config.birthday_month_metafield) or c for c in self.found_online(member)}
         return list(full.values())
 
     # -- the decision ----------------------------------------------------------
@@ -5983,8 +5934,17 @@ class MatchDesk:
         active = {key for key, member in by_key.items() if (member.is_active or "").strip() == "T"} | set(twice)
         sides = [self._member_side(m, customers=customers.keys()) for m in by_key.values()]
         sides += [replace(self._member_side(m), key=f"{key}\n{m.member_no}", link=member_match.LINKED) for key, found in twice.items() for m in found]
-        answers = member_match.every_answer([self._customer_side(c, members=active) for c in customers.values()], sides, answered=self.answered)
-        look = MatchLook(customers, by_key, tuple(a for a in answers if a.member in by_key), frozenset(a.customer for a in answers if a.member not in by_key))
+        online = [self._customer_side(c, members=active) for c in customers.values()]
+        answers = member_match.every_answer(online, sides, answered=self.answered)
+        holders: dict[str, list[str]] = {}
+        for side in sides:
+            for digits in side.digits:
+                holders.setdefault(digits, []).append(side.key)
+        same = {side.key: tuple(dict.fromkeys(key for phone in side.phones for digits in sorted(member_no_forms(phone)) for key in holders.get(digits, ())))
+                for side in online}
+        twice_too = {a.customer for a in answers if a.member not in by_key} | {gid for gid, keys in same.items() if not by_key.keys() >= set(keys)}
+        look = MatchLook(customers, by_key, tuple(a for a in answers if a.member in by_key), frozenset(twice_too), same,
+                         frozenset(side.key for side in sides if side.link))
         return look, tuple(m for found in twice.values() for m in found)
 
     def compare(self, customer: ShopifyCustomer, member: Ac2Member) -> member_match.Answer | None:
@@ -6034,7 +5994,9 @@ LOOK_SECONDS = 300  # both lists read, or the look is not complete; a run has 52
 LOOK_REST = timedelta(hours=1)  # after a look that never came back (the run was stopped), so other runs get their turn
 LOOK_FIRST_MARK, LOOK_DONE_MARK = "match_everybody_first_at", "match_everybody_done_at"
 LOOK_STARTED_MARK, LOOK_ALERTS_MARK = "match_everybody_started_at", "match_everybody_alerts"
-LOOK_HELD_MARK = "match_everybody_held"  # the refs of the waiting sign-ups that fit somebody: linked, or no member until the next look
+# The waiting sign-ups this look found nobody for, by ref: null, or the linked
+# member whose number is theirs. Any other sign-up gets no member before the next look.
+LOOK_CLEARED_MARK = "match_everybody_cleared"
 LOOK_WAITING_CODE = "match_everybody_waiting"
 LOOK_LIST_SCHEMA = "xb.member_sync.match_everybody_list.v1"
 
@@ -6072,10 +6034,19 @@ class EverybodyLook:
 
     def covers(self, gid: str, signed_up: datetime) -> bool:
         """A complete look has started since this sign-up and since the last
-        05:00, and it found nobody for this person that is not settled yet."""
+        05:00, it took this person as a sign-up that waits, and it found
+        nobody for them that is not settled yet."""
 
-        done, held = self._mark(LOOK_DONE_MARK), (self.ledger.watermark(LOOK_HELD_MARK) or "").split("|")
-        return done is not None and done >= max(signed_up, self._this_morning()) and self.ledger.ref("c", gid) not in held
+        done = self._mark(LOOK_DONE_MARK)
+        return done is not None and done >= max(signed_up, self._this_morning()) and self.ledger.ref("c", gid) in self._cleared()
+
+    def _cleared(self) -> dict[str, str | None]:
+        return json.loads(self.ledger.watermark(LOOK_CLEARED_MARK) or "{}")
+
+    def number_holder(self, gid: str) -> str | None:
+        """#268 row 110: the linked member whose number is this sign-up's mobile."""
+
+        return self._cleared().get(self.ledger.ref("c", gid))
 
     def run_when_due(self) -> None:
         """The run's look: at the first run from 05:00, and again at each
@@ -6120,10 +6091,10 @@ class EverybodyLook:
             self.alerts.append(code)
 
     # -- the look ----------------------------------------------------------------
-    def read(self) -> tuple[MatchLook, int]:
-        """Both whole lists and what the rule says, with the seconds it took."""
+    def lists(self) -> tuple[dict[str, ShopifyCustomer], list[Ac2Member]]:
+        """Every online customer and every member, or an error: part of a list decides nothing."""
 
-        begun, self.alerts = self.timer(), []
+        begun = self.timer()
 
         def left() -> float:
             seconds = LOOK_SECONDS - (self.timer() - begun)
@@ -6142,6 +6113,13 @@ class EverybodyLook:
         left()
         if not members or not customers:
             raise LookNotComplete("match_everybody_list_empty")
+        return customers, members
+
+    def read(self) -> tuple[MatchLook, int]:
+        """Both whole lists and what the rule says, with the seconds it took."""
+
+        begun, self.alerts = self.timer(), []
+        customers, members = self.lists()
         look, twice = self.desk.look_everybody(customers, members)
         for member in twice:
             self._alert(MATCH_UNREADABLE_CODE, self.ledger.ref("m", member_no_key(member.member_no)), member_no=member.member_no)
@@ -6194,14 +6172,16 @@ class EverybodyLook:
                 self.ledger.leave_backlog(answer.customer, answer.member)  # an old question, open again for a new reason
             summary.count(answer.question, self.ledger.ref("c", answer.customer))
         found = {a.customer for a in look.answers if a.result == member_match.LINK} | look.fits_twice
-        held = {self.ledger.ref("c", gid) for gid in found & waiting}
+        linked = look.linked | {member_no_key(member.member_no) for _gid, member in links}
+        cleared = {self.ledger.ref("c", gid): next((look.members[key].member_no for key in look.same_number[gid] if key in linked), None)
+                   for gid in (waiting & look.customers.keys()) - found}
         with self.ledger.tx() as conn:
             for gid, member in links:
                 self.ledger.add_link(conn, gid, member.member_no, "matched", MATCH_RULE_LINK_CODE)
                 conn.execute("UPDATE shopify_pending SET state = 'DONE', code = ?, updated_at = ? WHERE customer_gid = ?",
                              (MATCH_RULE_LINK_CODE, dl.ts(self.ledger.now()), gid))
             self.ledger.set_watermark(conn, LOOK_DONE_MARK, dl.ts(started))
-            self.ledger.set_watermark(conn, LOOK_HELD_MARK, "|".join(sorted(held)))
+            self.ledger.set_watermark(conn, LOOK_CLEARED_MARK, json.dumps(cleared, sort_keys=True))
             self.ledger.set_watermark(conn, LOOK_ALERTS_MARK, "|".join(self.alerts))
             if first:
                 self.ledger.set_watermark(conn, LOOK_FIRST_MARK, dl.ts(started))
@@ -6304,7 +6284,7 @@ CUSTOMER_QUERY = """query XbMemberSyncCustomer($id: ID!, $birthdayNamespace: Str
   customer(id: $id) { """ + _CUSTOMER_FIELDS + """ }
 }"""
 PHONE_LOOKUP_QUERY = """query XbMemberSyncPhoneLookup($search: String!) {
-  customers(first: 5, query: $search) { nodes { id firstName lastName defaultPhoneNumber { phoneNumber } } }
+  customers(first: 5, query: $search) { nodes { id firstName lastName defaultEmailAddress { emailAddress } defaultPhoneNumber { phoneNumber } } }
 }"""
 # #155 BF2a (design 2.1): a direct lookup by email (read_customers). The
 # answer is kept only when its own email equals ours after trim + casefold.

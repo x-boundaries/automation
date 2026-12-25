@@ -51,6 +51,8 @@ class SittingTestCase(ms.GoLiveTestCase):
         ledger.init_meta(with_book)
         ledger.close()
         self.ac2 = ms.Bf2Ac2()
+        self.ac2.add(ms.ac2m("ZZ0001", "Zulu Nobody"))  # neither list is ever empty; no contact, so no account
+        self.shopify.add(ms.NOBODY)
         self.elapsed = 0.0
         self.on_sleep = lambda: None
         self.watchdogs: list[float] = []
@@ -64,7 +66,7 @@ class SittingTestCase(ms.GoLiveTestCase):
 
     def members(self, count: int) -> None:
         for n in range(1, count + 1):
-            self.ac2.add(ms.ac2m(f"IMPS{n:02d}", phone=ms.plus(ms.sg(n)), email=ms.em(n)))
+            self.ac2.add(ms.ac2m(f"IMPS{n:02d}", phone=ms.plus(ms.sg(11 * n)), email=ms.em(n)))
 
     def tool_answers(self) -> tuple:
         """What the next scheduled run of each tool would get: a refusal code, or None (it runs)."""
