@@ -60,6 +60,9 @@ DATA_FILES = (
     (HIGHLIGHTS_NAME, HIGHLIGHTS_SCHEMA),
 )
 
+# A blank ItemBrand in the buying files: the words of the sales files and the Hub (sales_margin_model.BRAND_MISSING).
+BRAND_MISSING = "Brand missing in AutoCount"
+
 # Same wording as the feed and the item index.
 QUANTITY_RULE = "Units only; non-stock-controlled items excluded"
 
@@ -880,13 +883,15 @@ def item_attributes(item, attrs):
 
 
 def brand_of(item):
-    return clean(item.get("ItemBrand")) or clean(item.get("ItemType"))
+    """The item's Item Brand, for the highlights, size gaps and size coverage. A blank one says so. Never the item
+    type: that is often the supplier (#292 row 60)."""
+    return clean(item.get("ItemBrand")) or BRAND_MISSING
 
 
 def purchasing_brand_of(item):
     """#292 S4 (G2 V10-L1): the purchasing file's brand is ItemBrand only (owner rule), blank when the
     item master has none. The page's Buying brand is ItemBrand too, so an item's ordered, received
-    and sold units sit under one brand. The buying files keep brand_of as they are."""
+    and sold units sit under one brand."""
     return clean(item.get("ItemBrand"))
 
 
@@ -1212,6 +1217,33 @@ def stock_state_payload(state, received_by_pool, pools, header, day0, last_day, 
         counts["zero_now_ex_adjust"] = sum(1 for r in rows if r[width] and r[width][-1][1] == (last_day - day0).days)
         counts["rows_with_adjust"] = sum(1 for r in rows if r[width + 1])
     return payload
+
+
+def below_zero_by_place(movements, pools, last_day):
+    """Units below zero per item and place at the close of last_day, over the places of the pools. Pure.
+
+    A pool adds its places up, so stock at one place hides units below zero at another, and an item that no pool ever
+    held has no row at all. Here every item and place below zero counts by itself (#292 row 138)."""
+    places = {loc for locs in pools.values() for loc in locs}
+    totals = {}
+    for day, moves in movements.items():
+        if day > last_day:
+            continue
+        for (item, _uom, loc), qty in moves.items():
+            if loc in places:
+                totals[(item, loc)] = totals.get((item, loc), Decimal(0)) + qty
+    rows = [[item, loc, num(-qty)] for (item, loc), qty in sorted(totals.items()) if qty < 0]
+    by_place = {}
+    for item, loc, units in rows:
+        entry = by_place.setdefault(loc, {"items": 0, "units": Decimal(0)})
+        entry["items"] += 1
+        entry["units"] += to_dec(units)
+    return {
+        "rule": "Units below zero at the close, per item and place, each place by itself; a pool's qty_now adds its places up first",
+        "fields": ["item", "location", "units"],
+        "rows": rows,
+        "by_location": {loc: dict(e, units=num(e["units"])) for loc, e in sorted(by_place.items())},
+    }
 
 
 def received_by_pool(received, pools):
@@ -1711,6 +1743,7 @@ def build_analysis(cfg, rows, movements, items, is_non_stock, first_ledger_day, 
     lines, hl_counts = build_highlights(cfg, attrs_by_item, items, state, rec_pool, sales, placement_rows, last_day)
     group_by_item = {code: group_of(row) for code, row in items.items()}
     common = dict(header, quantity_rule=QUANTITY_RULE)
+    below_zero = below_zero_by_place(kept_moves, pools, last_day)
     ex = adjust_counts = None
     if adjust_on:
         removed, moved, adjust_counts = build_adjustments(adjust_rows, cfg, is_non_stock, is_excluded_item, last_day)
@@ -1720,7 +1753,8 @@ def build_analysis(cfg, rows, movements, items, is_non_stock, first_ledger_day, 
               "remove_direction": adjust_counts["remove_direction"]}
     payloads = {
         SALES_NAME: sales_payload(sales, reconcile, sales_counts, common, day0, group_by_item),
-        STATE_NAME: stock_state_payload(state, rec_pool, pools, common, day0, last_day, group_by_item, ex),
+        STATE_NAME: dict(stock_state_payload(state, rec_pool, pools, common, day0, last_day, group_by_item, ex),
+                         below_zero=below_zero),
         PLACEMENT_NAME: placement_payload(placement_rows, cfg, common, placement_from, group_by_item),
         HIGHLIGHTS_NAME: highlights_payload(lines, hl_counts, cfg, common),
     }
@@ -1804,6 +1838,14 @@ _VENDOR_NAMES_SQL = (
     "    ) AS vn ON vn.CreditorCode = h.CreditorCode\n"
 )
 _NOT_CANCELLED = "COALESCE(h.Cancelled, N'F') <> N'T'"
+# A goods receipt line g that AutoCount carried over from an order line, matched by key. GRDTL.FromDocNo keeps an
+# order's old number, so a renumbered order's receipt looks unlinked by number and would come off a second order too.
+GR_FROM_ORDER = (
+    "EXISTS (\n"
+    "            SELECT 1 FROM dbo.DocTransfer AS t\n"
+    "            WHERE t.FromDocType = N'PO' AND t.ToDocType = N'GR'\n"
+    "                AND t.ToDocKey = g.DocKey AND t.ToDocDtlKey = g.DtlKey)"
+)
 
 PO_LINES_QUERY = (
     "SELECT s.ItemCode, s.VendorName, s.PoDay,\n"
@@ -1825,13 +1867,14 @@ PO_LINES_QUERY = (
 )
 
 GR_LINES_QUERY = (
-    "SELECT s.ItemCode, s.VendorName, s.GrDay, s.Linked, s.LeadDays,\n"
+    "SELECT s.ItemCode, s.VendorName, s.GrDay, s.Linked, s.LeadDays, s.FromOrder,\n"
     "    SUM(s.Qty) AS Received,\n"
     "    COUNT_BIG(*) AS GrLines\n"
     "FROM (\n"
     "    SELECT g.ItemCode, vn.VendorName, CAST(h.DocDate AS date) AS GrDay,\n"
     "        CASE WHEN po.PoDay IS NULL THEN 0 ELSE 1 END AS Linked,\n"
     "        DATEDIFF(day, po.PoDay, CAST(h.DocDate AS date)) AS LeadDays,\n"
+    "        CASE WHEN " + GR_FROM_ORDER + " THEN 1 ELSE 0 END AS FromOrder,\n"
     "        COALESCE(g.Qty, 0) AS Qty\n"
     "    FROM dbo.GRDTL AS g\n"
     "    JOIN dbo.GR AS h ON h.DocKey = g.DocKey\n"
@@ -1844,12 +1887,12 @@ GR_LINES_QUERY = (
     "    ) AS po ON g.FromDocType = N'PO' AND po.DocNo = g.FromDocNo\n"
     "    WHERE g.ItemCode IS NOT NULL AND " + _NOT_CANCELLED + " AND h.DocDate < ?\n"
     ") AS s\n"
-    "GROUP BY s.ItemCode, s.VendorName, s.GrDay, s.Linked, s.LeadDays"
+    "GROUP BY s.ItemCode, s.VendorName, s.GrDay, s.Linked, s.LeadDays, s.FromOrder"
 )
 
 PO_FIELDS = (
     "item", "vendor", "po_day", "ordered", "transferred", "open", "lines", "open_lines", "over_lines", "age_days",
-    "stale", "group",
+    "stale", "group", "arrived_unlinked",
 )
 GR_FIELDS = ("item", "vendor", "month", "received", "linked", "lines", "group")
 LEAD_FIELDS = ("group", "vendor", "brand", "lines", "positive_lines", "le0_lines", "p25", "median", "p75", "max", "hist")
@@ -1908,12 +1951,32 @@ def _pct1(part, whole):
     return round(float(part) * 100.0 / float(whole), 1) if whole else None
 
 
+def take_off_arrived(po, arrived):
+    """Take goods that arrived without an order link off the open units, so they never count as stock and as on order
+    too (#292 row 138). The delivery tracker's rule: receipts oldest first, each to the oldest order of the same item
+    and vendor, dated on or before the receipt, that is still open. What no order can take changes nothing.
+
+    po {(item, vendor, order day): figures}: open goes down and arrived goes up by the same units.
+    arrived [(receipt day, item, vendor, units)]."""
+    orders = {}
+    for (code, vendor, day), e in sorted(po.items(), key=lambda kv: kv[0][2]):
+        orders.setdefault((code, vendor), []).append((day, e))
+    for receipt_day, code, vendor, left in sorted(arrived):
+        for order_day, e in orders.get((code, vendor), ()):
+            take = min(left, e["open"])
+            if order_day > receipt_day or take <= 0:
+                continue
+            e["open"] -= take
+            e["arrived"] += take
+            left -= take
+
+
 def build_purchasing(cfg, po_rows, gr_rows, items, is_non_stock, last_day, header):
     """The purchasing payload and its manifest part from the two purchasing reads. Pure.
 
     po_rows: ItemCode, VendorName, PoDay, Ordered, Transferred, OpenQty, OpenLines, OverLines,
     PoLines (grouped per item, vendor and PO day). gr_rows: ItemCode, VendorName, GrDay, Linked,
-    LeadDays, Received, GrLines (grouped per item, vendor, GR day, link flag and lead days).
+    LeadDays, FromOrder, Received, GrLines (grouped per item, vendor, GR day, the two link flags and lead days).
     Non-stock items and exclude_item_codes items are left out and counted, as in the other files.
     """
     stale_days = cfg["purchasing"]["stale_days"]
@@ -1941,7 +2004,7 @@ def build_purchasing(cfg, po_rows, gr_rows, items, is_non_stock, last_day, heade
             continue
         key = (code, clean(r.get("VendorName")) or NO_VENDOR_NAME, day)
         e = po.setdefault(key, {"ordered": Decimal(0), "transferred": Decimal(0), "open": Decimal(0),
-                                "lines": 0, "open_lines": 0, "over_lines": 0})
+                                "arrived": Decimal(0), "lines": 0, "open_lines": 0, "over_lines": 0})
         e["ordered"] += to_dec(r.get("Ordered"))
         e["transferred"] += to_dec(r.get("Transferred"))
         e["open"] += to_dec(r.get("OpenQty"))
@@ -1950,6 +2013,7 @@ def build_purchasing(cfg, po_rows, gr_rows, items, is_non_stock, last_day, heade
         e["over_lines"] += int(r.get("OverLines") or 0)
 
     gr = {}
+    arrived = []
     lead_hist = {}
     for r in gr_rows:
         code = clean(r.get("ItemCode"))
@@ -1966,12 +2030,16 @@ def build_purchasing(cfg, po_rows, gr_rows, items, is_non_stock, last_day, heade
         e = gr.setdefault(key, {"received": Decimal(0), "lines": 0})
         e["received"] += to_dec(r.get("Received"))
         e["lines"] += lines
+        if not r["FromOrder"] and vendor != NO_VENDOR_NAME:
+            arrived.append((day, code, vendor, to_dec(r.get("Received"))))
         if linked and r.get("LeadDays") is not None:
             item_row = items.get(code, {})
             hkey = (group_of(item_row), vendor, purchasing_brand_of(item_row))
             hist = lead_hist.setdefault(hkey, {})
             lead = int(r.get("LeadDays"))
             hist[lead] = hist.get(lead, 0) + lines
+
+    take_off_arrived(po, arrived)
 
     codes = sorted({k[0] for k in po} | {k[0] for k in gr})
     item_pos = {c: n for n, c in enumerate(codes)}
@@ -1984,8 +2052,8 @@ def build_purchasing(cfg, po_rows, gr_rows, items, is_non_stock, last_day, heade
     brand_pos = {b: n for n, b in enumerate(brands)}
 
     po_out = []
-    tot = {"ordered": Decimal(0), "transferred": Decimal(0), "open": Decimal(0), "lines": 0, "open_lines": 0,
-           "over_lines": 0, "stale_lines": 0, "stale_units": Decimal(0), "stale_rows": 0}
+    tot = {"ordered": Decimal(0), "transferred": Decimal(0), "open": Decimal(0), "arrived": Decimal(0), "lines": 0,
+           "open_lines": 0, "over_lines": 0, "stale_lines": 0, "stale_units": Decimal(0), "stale_rows": 0}
     rec_po = {}
     for (code, vendor, day), e in sorted(po.items(), key=lambda kv: (kv[0][2], kv[0][1], kv[0][0])):
         age = (last_day - day).days
@@ -1993,8 +2061,9 @@ def build_purchasing(cfg, po_rows, gr_rows, items, is_non_stock, last_day, heade
         po_out.append([
             item_pos[code], vendor_pos[vendor], day.isoformat(), num(e["ordered"]), num(e["transferred"]),
             num(e["open"]), e["lines"], e["open_lines"], e["over_lines"], age, stale, group_pos[group_by_item[code]],
+            num(e["arrived"]),
         ])
-        for k in ("ordered", "transferred", "open", "lines", "open_lines", "over_lines"):
+        for k in ("ordered", "transferred", "open", "arrived", "lines", "open_lines", "over_lines"):
             tot[k] += e[k]
         if stale:
             tot["stale_lines"] += e["open_lines"]
@@ -2004,7 +2073,7 @@ def build_purchasing(cfg, po_rows, gr_rows, items, is_non_stock, last_day, heade
         m[0] += e["lines"]
         m[1] += e["ordered"]
         m[2] += e["transferred"]
-        m[3] += e["open"]
+        m[3] += e["open"] + e["arrived"]  # AutoCount's own open units, for the check against its books
         m[4] += e["open_lines"]
 
     gr_out = []
@@ -2096,7 +2165,8 @@ def build_purchasing(cfg, po_rows, gr_rows, items, is_non_stock, last_day, heade
         "quantity_rule": QUANTITY_RULE,
         "stale_days": stale_days,
         "rules": {
-            "open": "open = ordered - transferred (received) on each PO line, never below 0; AutoCount keeps no PO status and no supplier ETA",
+            "open": "open = ordered - transferred (received) on each PO line, never below 0, less arrived_unlinked; AutoCount keeps no PO status and no supplier ETA",
+            "arrived_unlinked": "units that arrived on a goods receipt with no order link, taken off the oldest order of the same item and vendor that was open by then; open_lines and reconcile_po stay as AutoCount has them",
             "stale": "a PO line with open units whose PO date is more than %d days before the close day" % stale_days,
             "received": "goods received (GR lines) by GR month; consignment purchases are not stock documents and are not included",
             "linked": "a GR line copied from a PO (matched by document inside SQL; no document number is written)",
@@ -2135,6 +2205,7 @@ def build_purchasing(cfg, po_rows, gr_rows, items, is_non_stock, last_day, heade
         "ordered_units": num(tot["ordered"]),
         "transferred_units": num(tot["transferred"]),
         "open_units": num(tot["open"]),
+        "arrived_unlinked_units": num(tot["arrived"]),
         "open_lines": tot["open_lines"],
         "stale_lines": tot["stale_lines"],
         "stale_units": num(tot["stale_units"]),

@@ -184,13 +184,13 @@ def direct(to: str = INTAKE_ADDR, auth: str | list[str] = GOOD_AUTH,
     return message(headers, plain=body_text(**body), html=body_html(**html_body))
 
 
-def forwarded(quoted_to: str = "customer@example.com", prefix: str = "Fwd:") -> dict:
+def forwarded(quoted_to: str = "customer@example.com", prefix: str = "Fwd:", attachments: tuple[str, ...] = (), **body) -> dict:
     plain = ("This is another invoice from SIMBA.\n\nBegin forwarded message:\n\n"
              "> From: Simba Mobile <bills@my.simba.sg>\n> Subject: Your SIMBA Invoice\n"
-             f"> To: CUSTOMER NAME <{quoted_to}>\n>\n> " + body_text().replace("\n", "\n> "))
+             f"> To: CUSTOMER NAME <{quoted_to}>\n>\n> " + body_text(**body).replace("\n", "\n> "))
     auth = "mx.google.com;\r\n dkim=pass header.i=@example.com; spf=pass smtp.mailfrom=forwarder@example.com; dmarc=pass header.from=example.com"
     return message([("Authentication-Results", auth), ("From", "Forwarder <forwarder@example.com>"),
-                    ("To", INTAKE_ADDR), ("Subject", prefix + " Your SIMBA Invoice")], plain=plain)
+                    ("To", INTAKE_ADDR), ("Subject", prefix + " Your SIMBA Invoice")], plain=plain, attachments=attachments)
 
 
 def classify(msg: dict, settings: dict | None = None) -> dict:
@@ -790,6 +790,35 @@ class ClassifyTests(unittest.TestCase):
                                         "body": {"attachmentId": "A1", "size": 10}})
         self.assertIn("UNEXPECTED_ATTACHMENT", decision_for(msg)["review_reasons"])
 
+    def test_only_pictures_are_no_attached_file_to_compare(self) -> None:
+        for kind, name, other in (("image/png", "logo.png", False), ("application/pdf", "bill.pdf", True), ("image/png", "Bill.PDF", True),
+                                  ("application/octet-stream", "bill.pdf", True), ("application/zip", "bills.zip", True), ("", "bill", True)):
+            with self.subTest(kind=kind, name=name):
+                msg = forwarded()
+                msg["payload"]["parts"].append({"mimeType": kind, "filename": name, "body": {"attachmentId": "A1", "size": 10}})
+                self.assertIs(other, decision_for(msg)["other_file"])
+        self.assertIs(False, decision_for(forwarded())["other_file"])
+
+    def test_a_file_without_a_name_is_an_attached_file(self) -> None:
+        # Gmail need not give a name or an id. Only text, a container and a picture are no file.
+        for kind, other in (("application/pdf", True), ("message/rfc822", True), ("application/octet-stream", True), ("", True),
+                            ("image/png", False), ("text/calendar", False), ("multipart/mixed", False)):
+            with self.subTest(kind=kind):
+                msg = direct()
+                msg["payload"]["parts"].append({"mimeType": kind, "filename": "", "body": {"size": 9}})
+                decision = decision_for(msg)
+                self.assertEqual((other, other), (decision["other_file"], "UNEXPECTED_ATTACHMENT" in decision["review_reasons"]))
+
+    def test_a_part_too_deep_to_read_is_an_attached_file(self) -> None:
+        # Even as a picture or text: nobody read what is in it.
+        for levels, kind, other in ((11, "text/plain", False), (12, "text/plain", True), (11, "image/png", False), (12, "image/png", True)):
+            with self.subTest(levels=levels, kind=kind):
+                msg, part = direct(), {"mimeType": kind, "filename": "", "body": {"size": 2, "data": b64url("hi")}}
+                for _ in range(levels):
+                    part = {"mimeType": "multipart/mixed", "filename": "", "body": {"size": 0}, "parts": [part]}
+                msg["payload"]["parts"].append(part)
+                self.assertIs(other, decision_for(msg)["other_file"])
+
     def test_crafted_entity_never_stops_the_batch(self) -> None:
         for entity in ("&#x110000;", "&#99999999999;", "&#1114112;"):
             with self.subTest(entity=entity):
@@ -823,6 +852,9 @@ class DecideTests(unittest.TestCase):
             (review_route, [], True, False),
             (review_route, [existing("REVIEW")], False, False),
             (review_route, [existing("FILED")], False, True),
+            # An email that cannot be filed by itself: its PDF is compared with the bill filed from another email.
+            (review_route, [existing("FILED", gmail_id="18f0a1b2c3d4e777")], True, True),
+            (review_route, [existing("FILED", gmail_id="18f0a1b2c3d4e777"), existing("REVIEW")], True, True),
         ]
         for decision, files, store, already_filed in cases:
             with self.subTest(route=decision["route"], files=files):
@@ -964,6 +996,19 @@ class PdfAndUploadTests(unittest.TestCase):
                          upload["properties"])
         self.assertIn("file", out["binary"])
         self.assertNotIn(BROADBAND_ACCT, json.dumps(out["json"]))
+
+    def test_the_note_about_a_filed_bill_says_to_compare_first(self) -> None:
+        # Row 33: the note says what the runbook says, so nobody files the same bill twice.
+        runbook = (REPO_ROOT / "docs" / "simba_invoice_intake.md").read_text(encoding="utf-8")
+        self.assertIn("compare it with the filed bill first, and file it only when it is a corrected one", runbook)
+        for filed, compare in ((["b" * 64], True), ([], False)):
+            with self.subTest(filed=bool(filed)):
+                out = self.prepare(dict(decision_for(forwarded()), filed_sha256=filed, review_sha256=[]), {"json": {"error": "403"}})
+                note = " ".join(base64.b64decode(out["binary"]["file"]["data"]).decode("ascii").split())
+                self.assertIn("What to do: open the email", note)
+                self.assertEqual(compare, "compare it with the filed bill first. File it only when it is a corrected one" in note, note)
+                self.assertEqual(not compare, "for us, save the invoice PDF in the folder of the bill's own year, then delete this note." in note)
+                self.assertTrue(note.endswith("delete this note."), note)
 
     def test_two_bills_in_one_month_are_two_files(self) -> None:
         second_decision = decision_for(direct(invoice="S0000054321"))
@@ -1531,7 +1576,7 @@ class ErrorAlertWorkflowTests(unittest.TestCase):
                                  "error": {"name": "NodeApiError", "message": "Invoice " + INVOICE + " for someone@example.com"}},
                    "workflow": {"id": "abc", "name": "SIMBA Invoices - Email To Drive <b>"}}
         alert = self.build(payload)
-        self.assertEqual(("ERROR", "run_stopped_look_for_existing_copy_in_drive", "run_stopped"),
+        self.assertEqual(("ERROR", "run_stopped_look_for_existing_copy_in_drive_1234", "run_stopped"),
                          (alert["severity"], alert["key"], alert["short"]))
         self.assertEqual(["SIMBA invoice intake failed.", "Workflow: SIMBA Invoices - Email To Drive b",
                           "Stopped at: Look For Existing Copy In Drive", "Execution: 1234",
@@ -1547,6 +1592,10 @@ class ErrorAlertWorkflowTests(unittest.TestCase):
         self.assertFalse(any(line.startswith("Open:") for line in bare["lines"]))
         self.assertEqual("run_stopped_unknown", bare["key"])
         self.assert_accepted(bare)
+        # The longest names n8n could give still make a key the shared sender takes.
+        long = self.build({"execution": {"id": "9-" * 40, "lastNodeExecuted": "Step " * 40}})
+        self.assertTrue(long["key"].endswith("_" + "9" * 20), long["key"])
+        self.assert_accepted(long)
         daily = self.build({"execution": {"id": "9", "lastNodeExecuted": "Check Mailbox Access"}})
         self.assertIn("The daily mailbox check could not read the intake mailbox: check its Gmail credential.", daily["lines"])
         self.assert_accepted(daily)
@@ -1557,7 +1606,7 @@ class ErrorAlertWorkflowTests(unittest.TestCase):
         thrown = run_one("Report Failures", handled, {"Intake Settings": {"json": dict(SETTINGS, id="18f0a1b2c3d4e5f6")}, "Oldest Email First": []})["error"]
         alert = self.build({"execution": {"id": "77", "lastNodeExecuted": "Report Failures", "error": {"message": thrown}},
                             "workflow": {"name": "SIMBA Invoices - Email To Drive"}})
-        self.assertEqual(("after_filing_failed", "after_filing_failed"), (alert["key"], alert["short"]))
+        self.assertEqual(("after_filing_failed_5f6_abc", "after_filing_failed"), (alert["key"], alert["short"]))
         self.assertEqual("SIMBA invoice intake: the invoices are in Google Drive, but a step after filing failed.", alert["lines"][0])
         self.assertIn("Failed after filing: label=1 archive=0 alert=0 trial=1; Gmail messages ...5f6,...abc.", alert["lines"])
         self.assert_accepted(alert)
@@ -1589,12 +1638,13 @@ class ErrorAlertWorkflowTests(unittest.TestCase):
         def stop(tail: str, step: str) -> dict:
             return {"gmail_message_id": "18f0a1b2c3d4e" + tail, "stopped": True, "stopped_at": step}
         one = self.report([stop("5f6", "Upload File Bytes"), {"route": "IGNORE"}], new_email=True)
-        self.assertEqual(("run_stopped_upload_file_bytes", "run_stopped"), (one["key"], one["short"]))
+        self.assertEqual(("run_stopped_upload_file_bytes_5f6", "run_stopped"), (one["key"], one["short"]))
         self.assertIn("Stopped at: Upload File Bytes", one["lines"])
         self.assertIn("Not handled: Gmail message ...5f6, stopped at Upload File Bytes.", one["lines"])
         self.assertIn("hand these emails in again", one["lines"][-1])
         daily = self.report([stop("5f6", "Upload File Bytes")], new_email=False)
         self.assertIn("the next morning tries them again by itself", daily["lines"][-1])
+        self.assertEqual("run_stopped_upload_file_bytes", daily["key"])
         two = self.report([stop("5f6", "Fetch Full Email"), stop("abc", "Start Drive Upload"),
                            {"gmail_message_id": "18f0a1b2c3d4e777", "label_failed": True}], new_email=False, label_stayed=True)
         self.assertEqual("run_stopped_several_steps", two["key"])
@@ -1606,6 +1656,9 @@ class ErrorAlertWorkflowTests(unittest.TestCase):
         # A full mailbox of stopped emails still makes an alert the shared sender takes.
         many = self.report([stop("%03d" % number, "Look For Existing Copy In Drive") for number in range(100)], new_email=False)
         self.assertIn("And 90 more: see the execution.", many["lines"])
+        # The longest key: ten new emails at the step with the longest name, labels missing too.
+        longest = max((node["name"] for node in json.loads(WORKFLOW.read_text(encoding="utf-8"))["nodes"]), key=len)
+        self.report([stop("%03d" % number, longest) for number in range(10)], new_email=True)
 
     def test_an_email_that_did_not_come_back_is_named(self) -> None:
         alert = self.report([{"gmail_message_id": "18F0A1B2C3D4E5F6"}, {"route": "FILE"}], new_email=False,

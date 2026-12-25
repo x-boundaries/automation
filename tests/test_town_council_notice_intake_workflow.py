@@ -147,7 +147,7 @@ const load = (path) => (workflows[path] = workflows[path] || JSON.parse(fs.readF
         output = new Function('$json', 'return (' + body + ');')(input[0].json);
       } else {
         const context = { helpers: { getBinaryDataBuffer: async (index, key) => Buffer.from(input[index].binary[key].data, 'base64') } };
-        output = await runCodeStep(node.parameters.jsCode, { $input: { all: () => input, first: () => input[0] }, $: lookup, ...context },
+        output = await runCodeStep(node.parameters.jsCode, { $input: { all: () => input, first: () => input[0] }, $: lookup, $execution: { id: '1' }, ...context },
           { now: testCase.now_ms });
       }
       results.push({ ok: true, output });
@@ -1068,7 +1068,10 @@ class FailureAlertTests(unittest.TestCase):
         alert = run_ok(REPORT_AFTER, [{"json": one} for one in handled], refs)["json"]["alert"]
         # The shared sender accepts it as a TC-NOTICE alert.
         self.assertIs(True, self.ops_validate(alert)["valid"], alert)
-        self.assertEqual(alert["key"], alert["short"])
+        # New emails are in the key, so the same cause in two runs gives two alerts; `short` stays the plain code.
+        ends = re.fullmatch(re.escape(alert["short"]) + r"((?:[:_][0-9a-f]{3})*)", alert["key"])
+        self.assertIsNotNone(ends, alert)
+        self.assertEqual(new_email, bool(ends[1]), alert)
         self.assertNotIn(GMAIL_ID, json.dumps(alert))
         return alert
 
@@ -1083,7 +1086,8 @@ class FailureAlertTests(unittest.TestCase):
             for error in (token + ": " + CANARY + " [line 12]", {"message": "Error: " + token + ": " + CANARY}):
                 with self.subTest(token=token, error=error):
                     alert = failure_alert(error) if token in self.RUN_CODES else self.report([self.stopped(error)])
-                    self.assertEqual(("ERROR", "run_failed:" + code, "run_failed:" + code),
+                    mail = "" if token in self.RUN_CODES else ":" + GMAIL_ID[-3:]
+                    self.assertEqual(("ERROR", "run_failed:" + code + mail, "run_failed:" + code),
                                      (alert["severity"], alert["key"], alert["short"]))
                     self.assertNotIn(CANARY, json.dumps(alert))
                     # The shared sender accepts it as a TC-NOTICE alert.
@@ -1107,7 +1111,7 @@ class FailureAlertTests(unittest.TestCase):
         settings = self.stopped("TC_SETTINGS: " + CANARY, "18f0a1b2c3d4eabc")
         drive = [self.stopped("TC_DRIVE_SEARCH_FAILED: x", "18f0a1b2c3d4e" + tail) for tail in ("001", "002")]
         alert = self.report([settings, *drive, {"route": "IGNORE"}])
-        self.assertEqual("run_failed:several_causes", alert["key"])
+        self.assertEqual("run_failed:several_causes:abc_001_002", alert["key"])
         text = "\n".join(alert["lines"])
         for words in ("Stopped: Gmail message(s) ending ...abc.\nCause: the Intake Settings",
                       "Stopped: Gmail message(s) ending ...001, ...002.\nCause: ", "run each stopped email again", "(Recovery)"):
@@ -1120,12 +1124,13 @@ class FailureAlertTests(unittest.TestCase):
                       for index, token in enumerate([*self.EMAIL_CODES, "x"]) for number in range(12)]
         self.report(everything + [{"gmail_message_id": GMAIL_ID, "label_problem": True, "trial_problem": True}],
                     new_email=False, label_stayed=True)
+        self.report(everything, new_email=True)
 
     def test_an_email_that_did_not_come_back_is_named(self) -> None:
         # n8n could not run a step and handed its input on, so the email's own result never reached the report.
         alert = self.report([{"gmail_message_id": GMAIL_ID.upper(), "label_problem": False}, {"route": "FILE"}],
                             missing=("18f0a1b2c3d4eabc",))
-        self.assertEqual("run_failed:no_result", alert["key"])
+        self.assertEqual("run_failed:no_result:abc", alert["key"])
         text = "\n".join(alert["lines"])
         self.assertIn("Stopped: Gmail message(s) ending ...abc.\nCause: a step gave no result.", text)
         self.assertNotIn("..." + GMAIL_ID[-3:], text)
@@ -1178,8 +1183,10 @@ class FailureAlertTests(unittest.TestCase):
                       None, 42, "TC_UNKNOWN_THING: x"):
             with self.subTest(error=error):
                 for alert in (failure_alert(error), self.report([self.stopped(error)])):
-                    self.assertEqual("run_failed:step_failed", alert["key"])
+                    self.assertEqual("run_failed:step_failed", alert["short"])
                     self.assertIs(True, self.ops_validate(alert)["valid"])
+                # The whole run stopped and no email is named: the execution number tells two such runs apart.
+                self.assertEqual("run_failed:step_failed:1", failure_alert(error)["key"])
 
     def test_alert_lines_point_to_the_runbook_and_hold_no_business_data(self) -> None:
         lines = self.report([self.stopped("TC_DRIVE_READBACK_MISMATCH: name")])["lines"]
