@@ -2886,7 +2886,7 @@ class CompleteTest(SalesCase):
         self.assertIn("2026-09: not checked, no payment reports for it", self.stdout)
         self.assertEqual(sorted(p.name for p in self.out.iterdir()),
                          ["changed_after_confirmed.csv", "late_changes.csv", "marketplace_net_sales.json", "monthly_sales.csv", "net_sales.csv",
-                          "net_sales_by_day.csv", "not_final.csv", "reported.json", "sitegiant_orders.csv", "why_different.csv"])
+                          "net_sales_by_day.csv", "not_final.csv", "reported.json", "shopee_own_files.csv", "sitegiant_orders.csv", "why_different.csv"])
 
     def test_text_that_looks_like_a_formula_is_made_harmless(self):
         self.shopee_row("=1+1", 10900)
