@@ -470,9 +470,12 @@
     if (o.docs.length) says.push("AutoCount: " + o.docs.map(function (d) { return d.number + (d.credit ? " (credit note)" : "") + ", " + dayText(d.day); }).join("; ") + ".");
     var head = '<div class="order"><h4 data-raw>Order ' + ui.esc(o.number) + ' <span class="muted small">' + ui.esc(o.platform) + " \u00b7 " + ui.esc(dayText(o.day)) + "</span></h4>" + says.map(function (t) { return '<p class="small muted" data-raw>' + ui.esc(t) + "</p>"; }).join("");
     if (!f.lines.length) return head + "</div>";
+    // A phone has no room for names over its narrow columns, nor for How beside them.
+    function named(t) { return t.name && t.name !== t.code; }
+    head += '<div class="phone">' + f.lines.filter(named).map(function (t) { return '<p class="small muted" data-raw>' + ui.esc(t.code) + ": " + ui.esc(t.name) + "</p>"; }).join("") + "</div>";
     function line(name, values, how, cls, kind) {
       if (values.every(function (v) { return !v; }) && !cls) return;
-      out.push("<tr" + (cls ? ' class="' + cls + '"' : "") + '><th scope="row">' + name + "</th>" + values.map(function (v) { return num(ui, typeof v === "number" && cls === "key" ? v : 0, typeof v === "string" ? v : v === null ? "n/a" : kind === "pct" ? pct(v) : money(v)); }).join("") + '<td class="how">' + ui.esc(how || "") + "</td></tr>");
+      out.push("<tr" + (cls ? ' class="' + cls + '"' : "") + '><th scope="row">' + name + (/our split/.test(how) ? ' <span class="phone"><span class="muted small">(our split)</span></span>' : "") + "</th>" + values.map(function (v) { return num(ui, typeof v === "number" && cls === "key" ? v : 0, typeof v === "string" ? v : v === null ? "n/a" : kind === "pct" ? pct(v) : money(v)); }).join("") + '<td class="how">' + ui.esc(how || "") + "</td></tr>");
     }
     function book(text) { out.push('<tr class="book"><td colspan="' + (cols.length + 2) + '">' + text + "</td></tr>"); }
     if (site) {
@@ -494,7 +497,7 @@
     line("Profit", cols.map(function (t) { return t.without ? NO_COST : t.profitAfterFees; }), "", "key");
     line("Margin before fees", cols.map(function (t) { return t.without ? NO_COST : t.margin; }), "", "plain", "pct");
     line("Margin after fees", cols.map(function (t) { return t.without ? NO_COST : t.marginAfterFees; }), "", "key", "pct");
-    return head + table("orderCard", "", "card") + "<thead><tr><th data-nosort></th>" + f.lines.map(function (t) { return '<th class="n" data-nosort data-raw>' + ui.esc(t.code) + '<div class="small muted">' + (t.name && t.name !== t.code ? ui.esc(t.name) + "<br>" : "") + units(t.units) + (t.units === 1 ? " unit" : " units") + (back(t) ? ", " + ui.esc(back(t)) : "") + "</div></th>"; }).join("") + (many ? '<th class="n" data-nosort>Order</th>' : "") + "<th data-nosort>How</th></tr></thead><tbody>" + out.join("") + "</tbody></table></div></div>";
+    return head + table("orderCard", "", "card") + "<thead><tr><th data-nosort></th>" + f.lines.map(function (t) { return '<th class="n" data-nosort data-raw>' + ui.esc(t.code) + '<div class="small muted">' + (named(t) ? '<span class="name">' + ui.esc(t.name) + "</span>" : "") + units(t.units) + (t.units === 1 ? " unit" : " units") + (back(t) ? ", " + ui.esc(back(t)) : "") + "</div></th>"; }).join("") + (many ? '<th class="n" data-nosort>Order</th>' : "") + "<th data-nosort>How</th></tr></thead><tbody>" + out.join("") + "</tbody></table></div></div>";
   }
   /* findOrders(shared, { month, platform, query }) -> places in shared.orders: by order number or AutoCount document, of an
    * order placed or billed in that month. */

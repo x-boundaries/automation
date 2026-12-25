@@ -73,12 +73,13 @@ table tbody tr.opened > td, table tbody tr.opened:hover > td { position: static;
 table.in { width: auto; min-width: min(100%, 420px); font-size: .86rem; } table.in > thead th, table.in > tbody > tr > * { padding: 4px 12px 4px 0; } table.in > tbody > tr > *:not(:first-child), table.in > thead th:not(:first-child) { padding-left: 12px; }
 table.in tr > :first-child:not([colspan]) { position: static; min-width: 0; max-width: none; padding-left: 0; background: transparent; box-shadow: none; }
 table.in th[scope="row"] { border-bottom-color: var(--line); text-align: left; font-weight: 400; color: inherit; white-space: nowrap; } table.in tr.key > * { font-weight: 600; border-top: 1px solid var(--line-strong); } table.in td.how { color: var(--muted); font-weight: 400; white-space: nowrap; }
+table.card .name { display: block; max-width: 170px; margin-left: auto; white-space: normal; overflow-wrap: anywhere; }
 .under-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px; margin-top: 6px; }
 @media (max-width: 640px) {
   .phone { display: contents; } .cx:not(.more-on) .px { display: none; }
   .cx:not(.more-on) > table.full > thead th.n { max-width: 46px; } .cx:not(.more-on) > table.full { font-size: .76rem; } .cx:not(.more-on) > table.full > * > tr:not(.opened) > * { padding-inline: 2px; } .cx:not(.more-on) > table.full tr.total > td { font-size: .7rem; } .cx:not(.more-on) > table.full > tbody > tr:not(.opened) > td:first-child { min-width: 110px; max-width: 110px; overflow-wrap: anywhere; }
   table.top { font-size: .84rem; } table.top td, table.top th { padding-inline: 4px; } table.top th { max-width: 58px; } table.top td:first-child, table.top th:first-child { min-width: 108px; max-width: none; }
-  table.in { font-size: .8rem; } table.card > thead th.n:not(:last-child) { max-width: 62px; overflow-wrap: anywhere; }
+  table.in { font-size: .8rem; } table.card > thead th.n:not(:last-child) { max-width: 62px; overflow-wrap: anywhere; } table.card .name { display: none; }
   .inrow { padding: 10px 8px 14px; } .inrow .inrow { padding-left: 0; } table.in > thead th, table.in > tbody > tr > * { padding-right: 4px; } table.in > thead th:not(:first-child), table.in > tbody > tr > *:not(:first-child) { padding-left: 5px; }
   table.in > thead th, table.in th[scope="row"] { white-space: normal; } tr.ord > td:not(.n) { white-space: nowrap; } tr.ord > td { height: 44px; } }
 

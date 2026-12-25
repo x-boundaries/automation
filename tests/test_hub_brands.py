@@ -701,8 +701,10 @@ class WhatThePageSays(unittest.TestCase):
                 o[6] = {"SPLIT-OPEN": "open", "SPLIT-UNKNOWN": "item unknown"}.get(o[0], o[6])
         self.fx.invoice("Shopee", "TWO-NEW", "IV-TWO", "2026-10-16", [["CAP-ONE", "Made-up Cap", 1, 60.0, 20.0, -6.0, -9.0, 0], ["SOCK-S", "Made-up Socks", 1, 12.0, 4.0, -1.0, -2.5, 0]])
         cards = self.fx.run(*[{"fn": "card", "number": n} for n in ("SPLIT-KNOWN", "SPLIT-OPEN", "SPLIT-UNKNOWN", "TWO-NEW", "PART-RETURN")], net=net)
-        known, opened, unknown, new, one = [{k: how for k, how in re.findall(r'<th scope="row">([^<]+)</th>.*?<td class="how">([^<]*)</td>', c)} for c in cards]
+        known, opened, unknown, new, one = [{k: how for k, how in re.findall(r'<th scope="row">([^<]*[^< ]) ?(?:<span.*?</span></span>)?</th>.*?<td class="how">([^<]*)</td>', c)} for c in cards]
         ours = lambda how: {k for k, v in how.items() if "our split" in v}  # noqa: E731
+        phone = [{k.strip() for k, more in re.findall(r'<th scope="row">([^<]+)(.*?)</th>', c) if '<span class="phone">' in more and "(our split)" in more} for c in cards]
+        self.assertEqual(phone, [ours(how) for how in (known, opened, unknown, new, one)], "the How column starts off a phone's screen, so the name says it too")
         self.assertEqual(ours(known), {"Shipping", "Affiliate", "Other"})
         for how in (opened, unknown):
             self.assertEqual(ours(how), {"Bundles and vouchers", "Commission", "Payment", "Programme", "Shipping", "Affiliate", "Other"})
@@ -793,7 +795,8 @@ class WhatThePageSays(unittest.TestCase):
         card = self.fx.run({"fn": "card", "number": "PART-RETURN"})[0]
         head = re.search(r"<thead>.*?</thead>", card, re.S).group(0)
         self.assertIn("JACKET-M", head)
-        self.assertIn("Made-up Jacket M", head)
+        self.assertIn('<span class="name">Made-up Jacket M</span>', head)
+        self.assertIn('<div class="phone"><p class="small muted" data-raw>JACKET-M: Made-up Jacket M</p></div>', card, "a phone has no room for names over narrow columns")
 
 
 class ItemMarginPages(unittest.TestCase):
@@ -915,7 +918,7 @@ class ItemMarginPages(unittest.TestCase):
         orders = self.fx.run({"fn": "orders"})[0]
         pick = next(o for o in orders if o["source"] == "SiteGiant" and len(o["lines"]) == 3 and o["figures"]["total"]["affiliate"])
         h, one, cancelled, lost, new = self.fx.run(*[{"fn": "card", "number": n} for n in (pick["number"], "PART-RETURN", "CANCELLED", "LOST-PARCEL", "NEW-ORDER")])
-        rows = {re.sub(r"<[^>]+>", "", n): [re.sub(r"<[^>]+>", "", c) for c in re.findall(r"<td.*?</td>", cells)] for n, cells in re.findall(r"<tr[^>]*>(<th scope.*?</th>)(.*?)</tr>", h)}
+        rows = {re.sub(r"<span.*|<[^>]+>", "", n).strip(): [re.sub(r"<[^>]+>", "", c) for c in re.findall(r"<td.*?</td>", cells)] for n, cells in re.findall(r"<tr[^>]*>(<th scope.*?</th>)(.*?)</tr>", h)}
         num = lambda s: round(float(s.replace(",", "")) * 100)  # noqa: E731
         for name in ("Price", "Net sale", "Payout", "Net sale without GST", "Fees without GST", "Cost", "Profit"):
             self.assertEqual(sum(num(c) for c in rows[name][:3]), num(rows[name][3]), name)
