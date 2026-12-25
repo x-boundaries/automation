@@ -121,7 +121,7 @@ Full technical detail lives in the runbooks; this guide summarises them:
 
 - **Close = end of day** (everything dated before the next midnight), summed from the very first ledger row.
 - **Recent days can still change.** A close is provisional for 7 days. If someone back-dates a stock document, the next close run rewrites **every** day from that document's date to yesterday, not only the document's own day (`write_reason: revised`, `revision` + 1 in each day's manifest). From `final_from` on, a day changes only for a document dated back more than 7 days. `write_reason` is `new` for a day's first file and `rebuild` when the whole history was rebuilt (a backfill or lost state).
-- **Late changes.** Since #292 row 150 (from the next stock export repin) a document dated back more than 7 days rewrites the older days too, so a daily file always agrees with the feed and item index. The run that finds one reports it (`late_change_day_count` in its status file and feed). Until that repin the older days stay as first published and can differ by a few units; the first close after it writes those days again.
+- **Late changes.** From the next stock export repin, a document dated back more than 7 days rewrites the older days too, so a daily file always agrees with the feed and item index. The run that finds one reports it (`late_change_day_count` in its status file and feed). Until that repin the older days stay as first published and can differ by a few units; the first close after it writes those days again.
 - Descriptions are the item master's **current** text, not the text on that day.
 
 ## 3. Buying analysis files (#292)

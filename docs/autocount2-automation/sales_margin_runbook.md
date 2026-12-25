@@ -37,7 +37,7 @@ python scripts/sales_margin_build.py --settings <settings.json> --lines <lines f
 
 ## Till receipts on the day they were rung
 
-AutoCount dates a till receipt by the day the counter was opened. A counter left open for days puts all their receipts on its first day, so some trading days read empty and the day before too full (#292 row 137).
+AutoCount dates a till receipt by the day the counter was opened. A counter left open for days puts all their receipts on its first day, so some trading days read empty and the day before too full.
 
 - **Days and weeks** use the day the receipt was rung: the per-day file, the orders file, `stores.weeks`, the weekly workbook and `doc_date` in the sales line files. All of them move together, so the weekly sales email still ties to the feed.
 - **Months stay on AutoCount's date**, so they tie to the books. A receipt rung in another month than AutoCount's stays on AutoCount's day. So does one without a ring time, or whose number two receipts share.
@@ -193,7 +193,7 @@ Under `--out-dir`:
 - `cost_added[]`, one per month (built, live at the next sales repin): what was added to AutoCount's cost for goods from overseas suppliers, `all_channels` and per `platforms`; `not_followed` (cost that could not be followed to a receipt) and `points_at_most` (by how many points the month's margin could be off for it, too high or too low, at most). A replaced impossible cost is not counted in it.
 - `cost_note`: the line shown beside every margin; absent when there is nothing to say. The settings' `cost_note`, then the note on goods from overseas suppliers. Each month's workbooks carry that month's own amounts per platform instead.
 - `till_days`: see [Till receipts on the day they were rung](#till-receipts-on-the-day-they-were-rung).
-- `delivered_not_invoiced`: `rule`, `units` and `months[]` (`month` of the delivery, `channel`, `customer_group` or `null`, `units`): delivery order units on no invoice yet, in the channel and group their invoice will count in (#292 row 139). Never a customer.
+- `delivered_not_invoiced`: `rule`, `units` and `months[]` (`month` of the delivery, `channel`, `customer_group` or `null`, `units`): delivery order units on no invoice yet, in the channel and group their invoice will count in. Never a customer.
 - `placeholder_items[]`: `month`, `channel`, `doc_type`, `doc_no`, `date`, `item_code`, `qty`, `sales`, `cost` of every line on a placeholder item.
 
 Money is rounded to cents and ratios to 6 places; amounts are signed as in AutoCount.
