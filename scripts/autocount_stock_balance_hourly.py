@@ -24,10 +24,10 @@ Safety contract (see docs/autocount2-automation/stock_balance_hourly_runbook.md)
   renamed over: Drive for desktop keeps a renamed-over file as a stray copy in the My Drive root.
 * Every outcome writes a manifest. A failed run writes no CSV and never touches the latest pair.
 * Every run checks that the ledger summed over all dates equals the stored balance per key, read
-  inside the same ChangeCount window. A mismatch fails the run (ledger_mismatch): no latest pair,
-  no daily close, no feed.
-* Daily files may be replaced only inside the restate window (default 7 days); a change to an
-  older day is counted and flagged, never written. Pruning (off by default) deletes only the
+  inside the same ChangeCount window. A mismatch, or a ledger without a row, fails the run
+  (ledger_mismatch): no latest pair, no daily close, no feed.
+* A daily file is replaced when the ledger changed for its day; one older than the restate window
+  (default 7 days) is also reported as a late change. Pruning (off by default) deletes only the
   exporter's own file names inside its own archive folders.
 * Passwords only come from Windows Credential Manager at runtime. Connection strings, logins,
   host names and row data are never logged or written to a manifest, except that a successful
@@ -1462,7 +1462,8 @@ def check_ledger_identity(balances, totals):
     """The ledger summed over all dates must equal the stored balance for every key. Pure.
 
     Keys on both sides must match exactly; a balance-only key must be 0 and a ledger-only key
-    must net 0 (R1 found both kinds, all zero). Counts only, never keys or quantities.
+    must net 0 (R1 found both kinds, all zero). A ledger without a row fails too: two empty reads
+    agree with each other. Counts only, never keys or quantities.
     """
     stored = {}
     for b in balances:
@@ -1490,7 +1491,7 @@ def check_ledger_identity(balances, totals):
             if totals[key] != 0:
                 result["ledger_only_non_zero"] += 1
     bad = result["mismatched"] + result["balance_only_non_zero"] + result["ledger_only_non_zero"]
-    result["result"] = "pass" if bad == 0 else "fail"
+    result["result"] = "pass" if totals and bad == 0 else "fail"
     return result
 
 
@@ -1566,7 +1567,8 @@ def plan_daily_close(state, movements, today, settings, force):
     close from the ledger and compares it with what was published:
       * a day never published is written ("new");
       * a changed day inside the restate window (D-1 .. D-restate_days) is replaced ("revised");
-      * a changed older day is replaced too, and reported ("late"): a document was dated back that far.
+      * a changed older day is replaced too, and reported ("late"). Its ledger changed by a stock document
+        dated back that far, or by an item's stock control (an item that is not stock-controlled is left out).
     A day an earlier version flagged but left as it was (late_change_flagged) is replaced once ("caught_up").
     force (--backfill) or a missing state writes every day from backfill_start ("rebuild").
     """
@@ -1989,8 +1991,8 @@ def write_daily_day(roots, day, close, ctx, reason, previous):
         "run_id": ctx["run_id"],
         "written_at": ctx["written_at"],
         "ledger_read_as_of_local": ctx["as_of_local"],
-        # From this date the day changes only when a stock document is dated back past the restate window. The run
-        # that finds one replaces the file and reports it.
+        # From this date the day changes only when a stock document is dated back past the restate window, or an
+        # item's stock control is changed. The run that finds it replaces the file and reports it.
         "final_from": (day + timedelta(days=ctx["restate_days"] + 1)).isoformat(),
         "row_count": len(rows),
         "csv": {"name": csv_rel.name, "sha256": hashlib.sha256(data).hexdigest(), "byte_size": len(data)},
@@ -2020,6 +2022,7 @@ def run_daily_close(settings, archive_root, delivery_root, ledger, snapshot, tod
     """Rebuild every close from the ledger, write the due daily files, and return
     (close_result, history). History (for the feed) is built on every run, due or not.
 
+    The day that just ended and other days without a file are written first, then the older ones.
     A write failure stops further writes and leaves the close state as it was, so the next run
     retries the same days. The feed still gets the full rebuilt history.
     """
@@ -2052,8 +2055,9 @@ def run_daily_close(settings, archive_root, delivery_root, ledger, snapshot, tod
         warnings.append("Close state was missing: every day from backfill_start is written again")
     if plan["late"]:
         warnings.append(
-            "Late change: %d day(s) older than the %d-day restate window changed in the ledger, so a stock document "
-            "was dated back that far; their daily files are written again (daily_close.late_changes_beyond_window)"
+            "Late change: %d day(s) older than the %d-day restate window changed in the ledger, by a stock document "
+            "dated back that far, or by an item's stock control; their daily files are written again "
+            "(daily_close.late_changes_beyond_window)"
             % (len(plan["late"]), close_cfg["restate_days"])
         )
     if plan["caught_up"]:
@@ -2062,11 +2066,13 @@ def run_daily_close(settings, archive_root, delivery_root, ledger, snapshot, tod
 
     roots = [archive_root] + ([delivery_root] if delivery_root else [])
     published = dict(state["published"]) if state else {}
+    last_day = today - timedelta(days=1)
+    pending = dict(plan["write"])
     unmapped = set()
     failed = []
 
     def on_close(day, close):
-        reason = plan["write"].get(day)
+        reason = pending.pop(day, None)
         if reason is None or failed:
             return
         try:
@@ -2082,7 +2088,13 @@ def run_daily_close(settings, archive_root, delivery_root, ledger, snapshot, tod
         elif reason == "rebuild":
             result["rebuilt_days"] += 1
 
-    history = rebuild_history(ledger["movements"], settings, today - timedelta(days=1), on_close if plan["write"] else None)
+    # An older file that cannot be written must not hold these back.
+    first = {day for day, reason in plan["write"].items() if reason == "new" or day == last_day}
+    if first:
+        for day, close in iter_closes(ledger["movements"], last_day, first_day=min(first)):
+            if day in first:
+                on_close(day, close)
+    history = rebuild_history(ledger["movements"], settings, last_day, on_close if pending else None)
     result["unmapped_location_codes"] = sorted(unmapped)
     if not plan["due"]:
         return result, history
@@ -3265,6 +3277,8 @@ def run_hourly(settings, source=None, environ=None, clock=None, sleep=time.sleep
         ledger_check = check_ledger_identity(snapshot["balances"], ledger["totals"])
         manifest["ledger_check"] = ledger_check
         if ledger_check["result"] != "pass":
+            if not ledger["totals"]:
+                raise RunFailure(FAILURE_LEDGER_MISMATCH, "The stock ledger came back with no rows; nothing published")
             bad = ledger_check["mismatched"] + ledger_check["balance_only_non_zero"] + ledger_check["ledger_only_non_zero"]
             raise RunFailure(
                 FAILURE_LEDGER_MISMATCH,

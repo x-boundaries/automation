@@ -786,11 +786,11 @@ class ChangedSinceFinalTests(unittest.TestCase):
                                      LastModified=datetime(2027, 1, 10, 9, 30)))
         source.delivered = [
             {"DocYear": 2026, "DocMonth": 11, "Location": "FAKE-LOC-WH", "DebtorCode": "FAKE-DEBTOR-WHOLESALE",
-             "Documents": 1, "LineCount": 30, "Units": Decimal("100.00000000")},
+             "Documents": 1, "LineCount": 20, "Units": Decimal("100.00000000")},
             {"DocYear": 2026, "DocMonth": 11, "Location": "FAKE-LOC-WH", "DebtorCode": "FAKE-DEBTOR-KEY",
-             "Documents": 1, "LineCount": 10, "Units": Decimal("88.00000000")},
+             "Documents": 1, "LineCount": 10, "Units": Decimal("50.00000000")},
             {"DocYear": 2026, "DocMonth": 8, "Location": "FAKE-LOC-WH", "DebtorCode": "FAKE-DEBTOR-KEY",
-             "Documents": 1, "LineCount": 54, "Units": Decimal("226")},
+             "Documents": 1, "LineCount": 20, "Units": Decimal("200")},
         ]
         return source
 
@@ -823,16 +823,16 @@ class ChangedSinceFinalTests(unittest.TestCase):
         self.assertEqual(oct_feed["status"]["Shopee"]["state"], "final")
         # DO units not yet invoiced, counts only, sorted.
         self.assertEqual(manifest["data_checks"]["delivered_not_invoiced"], [
-            {"month": "2026-08", "location": "FAKE-LOC-WH", "documents": 1, "lines": 54, "units": "226"},
-            {"month": "2026-11", "location": "FAKE-LOC-WH", "documents": 2, "lines": 40, "units": "188.00"},
+            {"month": "2026-08", "location": "FAKE-LOC-WH", "documents": 1, "lines": 20, "units": "200"},
+            {"month": "2026-11", "location": "FAKE-LOC-WH", "documents": 2, "lines": 30, "units": "150.00"},
         ])
         self.assertNotIn("FAKE-DEBTOR", json.dumps(manifest), "the customer stays out of the manifest")
         self.assertEqual(manifest["data_checks"]["customer_group_unmatched"], 0)
         # The feed has them by channel and customer group (#292 row 139), and names no customer either.
         delivered = self.feed()["delivered_not_invoiced"]
-        self.assertEqual((delivered["units"], delivered["months"]), (414.0, [
-            {"month": "2026-08", "channel": "other", "customer_group": "key_account", "units": 226.0},
-            {"month": "2026-11", "channel": "other", "customer_group": "key_account", "units": 88.0},
+        self.assertEqual((delivered["units"], delivered["months"]), (350.0, [
+            {"month": "2026-08", "channel": "other", "customer_group": "key_account", "units": 200.0},
+            {"month": "2026-11", "channel": "other", "customer_group": "key_account", "units": 50.0},
             {"month": "2026-11", "channel": "other", "customer_group": "wholesale", "units": 100.0}]))
         self.assertNotIn("FAKE-DEBTOR", json.dumps(delivered))
         # The next night: still kept, still counted from the same recorded read time.

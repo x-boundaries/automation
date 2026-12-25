@@ -1432,14 +1432,14 @@ class DeliveredNotInvoicedTest(TempDirCase):
 
     def test_units_by_month_channel_and_customer_group(self):
         got = self.feed_with(("2026-11", "FAKE-LOC-WH", "FAKE-DEBTOR-WHOLESALE", "100"),
-                             ("2026-11", "FAKE-LOC-WH", "FAKE-DEBTOR-NEW", "8"),  # not in the list: the default group
-                             ("2026-11", "FAKE-LOC-WH", "FAKE-DEBTOR-SHOPIFY", "3"),
-                             ("2026-08", "FAKE-LOC-WH", "FAKE-DEBTOR-KEY", "226.5"))
-        self.assertEqual(got["units"], 337.5)
+                             ("2026-11", "FAKE-LOC-WH", "FAKE-DEBTOR-NEW", "10"),  # not in the list: the default group
+                             ("2026-11", "FAKE-LOC-WH", "FAKE-DEBTOR-SHOPIFY", "5"),
+                             ("2026-08", "FAKE-LOC-WH", "FAKE-DEBTOR-KEY", "200.5"))
+        self.assertEqual(got["units"], 315.5)
         self.assertEqual(got["months"], [
-            {"month": "2026-08", "channel": "other", "customer_group": "key_account", "units": 226.5},
-            {"month": "2026-11", "channel": "other", "customer_group": "wholesale", "units": 108.0},
-            {"month": "2026-11", "channel": "shopify", "customer_group": None, "units": 3.0}])
+            {"month": "2026-08", "channel": "other", "customer_group": "key_account", "units": 200.5},
+            {"month": "2026-11", "channel": "other", "customer_group": "wholesale", "units": 110.0},
+            {"month": "2026-11", "channel": "shopify", "customer_group": None, "units": 5.0}])
         self.assertNotIn("FAKE-DEBTOR", json.dumps(got))
 
     def test_none_when_not_given_and_zero_when_all_is_invoiced(self):
