@@ -69,7 +69,7 @@ class Words(unittest.TestCase):
     def test_the_order_columns_give_the_rule_the_page_follows(self):
         # The private page draws these two tables, so their titles are named here (PR 678 review, M1).
         size = ["Suggestion: split", "Base season, full", "Suggestion: target demand", "Stock now", "Open PO", "Suggestion: order"]
-        style = ["Sold in base (actual)", "Base, full season", "Items", "Stock-out corrected", "Suggestion: order"]
+        style = ["Sold in base (actual)", "Base, full season", "Items", "In stock 30 days or less", "Suggestion: order"]
         got = dict(zip([("bForecast", c) for c in size] + [("bStyles", c) for c in style], self.meanings([["bForecast", c] for c in size] + [["bStyles", c] for c in style])))
         self.assertEqual([k for k, m in got.items() if not m], [])
         for c in ("Stock now", "Open PO"):

@@ -55,7 +55,8 @@
     splitSeasons: 3,
     splitWeights: [3, 2, 1],
     adjustShare: 0.1,    // L8 rule: adjustments moving this share of sold + received: use the real closes
-    baseMinDays: 7,      // order suggestion: fewer days in stock than this in the base season: not corrected
+    baseMixDays: 60,     // order suggestion: days at the usual speed of its brand and category, mixed into an item's own speed
+    baseFewDays: 30,     // order suggestion: in stock for this many days or less in the base season: named under the figure
     baseMinShare: 0.5,   // order suggestion: a running season held for less than this share of its days is no base
     seasonsAhead: 4      // order suggestion: target seasons offered after the current one (orders go ~18 months ahead)
   };
@@ -905,8 +906,8 @@
   // ---- Tool: suggested order for a target season (labelled "Suggestion", owner ruling R1, 8 Dec 2026;
   // G0 r2 section 11). The decision stays with the buyer; every input and assumption is returned.
   //   Base:  the same half-season one year before the target (or the latest older one with data):
-  //          an AC2 season = per item, units per day in stock x season days (stock-out corrected; an item
-  //          with fewer than baseMinDays in stock, or no stock history, is scaled by the days held only);
+  //          an AC2 season = per item, units as sold plus the days without stock at a mixed speed (wholeSeason; an item
+  //          with no day in stock on record is scaled by the days held only);
   //          an AC1 season = units as sold (no stock data before go-live: no correction), and only when the picked
   //          channels are the ones it holds, the two shops together. For any other pick the search passes over it.
   //          With no base left there is no figure, and result.reason says why.
@@ -917,7 +918,7 @@
   //   Need: worked out for each colour of each style by itself, size by size (orderUnits), then added up. So stock of
   //          one brand, category, style, colour or size never covers the demand of another, and the figure of any pick
   //          is the sum of the figures inside it. Without the purchasing file no need is worked out (never a guess at the POs).
-  // opts: {target ("27SS"), filter, channels, growthPct, baseMinDays, baseMinShare, seasons, weights}
+  // opts: {target ("27SS"), filter, channels, growthPct, baseMixDays, baseMinShare, seasons, weights}
   // Are these items of more than one brand? An item with no brand, or missing from the item list, counts as one of its own.
   function severalBrands(list) {
     var of = function (a) { return a ? codeKey(a.brand) : ""; };
@@ -1013,12 +1014,43 @@
       (readyOn === null ? "" : " From about " + dayWords(readyOn) + " this page gives " + target + " for every channel by itself.");
   }
   /* The line right under the figure, about the sales it starts from. The card shows it; it is also in the copied draft,
-   * both Excel files and what Ask Claude reads. The one for the new book goes when its base is no longer stretched too
-   * far for items that were in stock for a few days (#292 row 175). */
-  function baseLine(base) {
-    return base.source === "AC1"
-      ? "This is the shops' order only, from their sales in " + base.season + ". The online shops sell from the same stock and open orders, so all channels together may need more."
-      : "This figure can be too high: an item that was in stock for only a few days counts as if it sold like that all season. Do not order from it yet.";
+   * both Excel files and what Ask Claude reads. The new book: how much of the base comes from items with few days in stock,
+   * the one group the test against later weeks still found too high (#292 row 175); null when there are none.
+   * few: { items, units } of them; units: the whole base. */
+  function baseLine(base, few, units) {
+    if (base.source === "AC1") return "This is the shops' order only, from their sales in " + base.season + ". The online shops sell from the same stock and open orders, so all channels together may need more.";
+    if (!few.items) return null;
+    var one = few.items === 1, n = function (v) { return Math.round(v).toLocaleString("en-SG"); };
+    return n(few.items) + (one ? " item here was" : " items here were") + " in stock for " + DEFAULTS.baseFewDays + " days or less in " + base.season + ". " + (one ? "It is " : "They are ") + n(few.units) + " of the " + n(units) +
+      " units this order starts from, and that part can still be too high. Check " + (one ? "it" : "them") + " in Base by style before you order.";
+  }
+  /* What an item would sell in a season of `span` days with stock on every day. What it sold stays as sold. The days without
+   * stock, or still to come, are added at its own speed mixed with mixDays days at the usual speed of its brand and category:
+   * a few days in stock say little about a whole season. Of the rules tried on later weeks, this one kept both the
+   * items with few days in stock and the good sellers near what they really sold (#292 row 175). */
+  function wholeSeason(sold, days, span, usual, mixDays) {
+    return sold + (span - days) * (sold + mixDays * usual) / (days + mixDays);
+  }
+  function speedGroup(a) { return [a ? a.brand : "", a ? a.category : ""].map(codeKey).join("\u0001"); }
+  /* seasonSpeeds(model, index, state, base, channels, pools) -> { days: { item: days in stock }, usual: { speedGroup: units
+   * per day in stock } }, over every item in the stock file whatever is picked, so that a brand, a category and a style start from
+   * the same base in every pick. An item that was in stock and did not sell counts with its days. */
+  function seasonSpeeds(model, index, state, base, channels, pools) {
+    var sold = {}, days = {}, sums = {}, usual = {};
+    model.rows.forEach(function (r) {
+      if (r.day < base.from || r.day > base.to || channels.indexOf(r.channel) < 0) return;
+      var k = codeKey(r.item);
+      sold[k] = (sold[k] || 0) + r.demand;
+    });
+    Object.keys(state.byItem).forEach(function (k) {
+      var held = itemDays(state, k, pools).days, n = 0;
+      if (held) for (var d = base.from; d <= base.to; d++) if (inStock(held[d - state.day0])) n++;
+      if (!n) return;
+      var g = speedGroup(attrsOf(index, k)), s = sums[g] = sums[g] || { sold: 0, days: 0 };
+      days[k] = n; s.sold += Math.max(sold[k] || 0, 0); s.days += n;
+    });
+    Object.keys(sums).forEach(function (g) { usual[g] = sums[g].sold / sums[g].days; });
+    return { days: days, usual: usual };
   }
   function orderSuggestion(model, ac1, index, state, purchasing, opts) {
     opts = opts || {};
@@ -1030,7 +1062,7 @@
     if (ti < seasonIdx(cur.current)) throw fail("target_past", target);
     var growth = opts.growthPct === undefined || opts.growthPct === null || opts.growthPct === "" ? 0 : Number(opts.growthPct);
     if (!isFinite(growth) || growth < -100 || growth > GROWTH_MAX) throw fail("growth", str(opts.growthPct));
-    var minDays = opts.baseMinDays === undefined ? DEFAULTS.baseMinDays : opts.baseMinDays;
+    var mixDays = opts.baseMixDays === undefined ? DEFAULTS.baseMixDays : opts.baseMixDays;
     var minShare = opts.baseMinShare === undefined ? DEFAULTS.baseMinShare : opts.baseMinShare;
     var sp = stockPools(model, state, opts.channels), channels = sp.channels;
     var tSpan = seasonSpan(target);
@@ -1082,10 +1114,10 @@
     var size = (opts.filter || {}).size, whole = Object.assign({}, opts.filter, { size: "" });
     function picked(a) { return passes(opts.filter, a); }
     function shown(z) { return !size || codeKey(z) === codeKey(size); }
-    var perItem = {}, corrected = 0, scaled = 0;
+    var perItem = {}, corrected = 0, scaled = 0, few = { items: 0, units: 0 };
     function itemEntry(code) {
       var k = codeKey(code);
-      return perItem[k] = perItem[k] || { code: code, a: attrsOf(index, code), sold: 0, base: 0, corrected: false };
+      return perItem[k] = perItem[k] || { code: code, a: attrsOf(index, code), sold: 0, base: 0, fewDays: false };
     }
     if (base.source === "AC2") {
       model.rows.forEach(function (r) {
@@ -1093,13 +1125,15 @@
         if (!passes(whole, attrsOf(index, r.item))) return;
         itemEntry(r.item).sold += r.demand;
       });
+      var speeds = seasonSpeeds(model, index, state, base, channels, sp.pools);
       Object.keys(perItem).forEach(function (k) {
-        var e = perItem[k], u = Math.max(e.sold, 0);
-        if (u <= 0) return;
-        var sd = itemDays(state, e.code, sp.pools), inD = 0;
-        if (sd.days) for (var d = base.from; d <= base.to; d++) if (inStock(sd.days[d - state.day0])) inD++;
-        if (sd.days && inD >= minDays) { e.base = u / inD * base.span; e.corrected = true; if (picked(e.a)) corrected++; }
-        else { e.base = u / base.held * base.span; if (picked(e.a)) scaled++; }
+        var e = perItem[k], days = speeds.days[k];
+        if (e.sold <= 0) return;
+        e.base = days ? wholeSeason(e.sold, days, base.span, speeds.usual[speedGroup(e.a)], mixDays) : e.sold / base.held * base.span;
+        e.fewDays = days <= DEFAULTS.baseFewDays;
+        if (!picked(e.a)) return;
+        if (days) corrected++; else scaled++;
+        if (e.fewDays) { few.items++; few.units += e.base; }
       });
     } else {
       var bm = seasonMonths(base.season);
@@ -1116,13 +1150,13 @@
     var counted = stock.stockCounted, needOk = !!purchasing && counted;
     var baseSold = 0, styles = {}, sizes = {};
     function sizeRow(z) { return sizes[z.key] = sizes[z.key] || { key: z.key, label: z.label, share: 0, base: 0, stock: 0, open: 0, need: 0 }; }
-    function styleRow(st) { return styles[st.key] = styles[st.key] || { key: st.key, label: st.label, sold: 0, base: 0, items: 0, corrected: 0, need: needOk ? 0 : null }; }
+    function styleRow(st) { return styles[st.key] = styles[st.key] || { key: st.key, label: st.label, sold: 0, base: 0, items: 0, fewDays: 0, need: needOk ? 0 : null }; }
     Object.keys(perItem).forEach(function (k) {
       var e = perItem[k], S;
       if (!picked(e.a)) return;
       baseSold += e.sold; sizeRow(orderSize(e.a)).base += e.base;
       S = styleRow(groupOf("style", e.code, e.a));
-      S.sold += e.sold; S.base += e.base; S.items++; if (e.corrected) S.corrected++;
+      S.sold += e.sold; S.base += e.base; S.items++; if (e.fewDays) S.fewDays++;
     });
 
     var items = {};
@@ -1198,7 +1232,8 @@
       ? (base.running ? "AC2 sales lines, " + base.season + " so far (" + dayIso(base.from) + " to " + dayIso(base.to) + ", " + base.held + " of " + base.span + " days)" : "AC2 sales lines, " + base.season + " (" + dayIso(base.from) + " to " + dayIso(base.to) + ")")
       : "AC1 history, " + base.season + " (" + seasonMonths(base.season)[0] + " to " + seasonMonths(base.season)[5] + ")";
     var methodWords = base.source === "AC2"
-      ? "per item, units sold / days in stock x " + base.span + " season days (" + corrected + " item" + (corrected === 1 ? "" : "s") + " stock-out corrected; " + scaled + " with fewer than " + minDays + " days in stock or no stock history scaled by days held only)"
+      ? "units as sold; for the days of the season without stock, sales are added at the item's own speed, mixed with " + mixDays + " days at the usual speed of its brand and category (" + corrected + " item" + (corrected === 1 ? "" : "s") + "; " +
+        scaled + " with no day in stock on record " + (scaled === 1 ? "is" : "are") + " scaled by the days held only)"
       : "units as sold; no stock-out correction is possible before go-live";
     result.available = true;
     result.base = { season: base.season, source: base.source, from: dayIso(base.from), to: dayIso(base.to), seasonDays: base.span, heldDays: base.held, running: !!base.running,
@@ -1213,12 +1248,12 @@
     // mix: only with an order worked out, over the items that sold in the base season, are in stock or are on order.
     result.mix = needOk && severalBrands(Object.keys(items).filter(function (k) { return picked(items[k].a) && (perItem[k] || items[k].stock || items[k].open); })
       .map(function (k) { return items[k].a; })) ? brandsLead(tot.need, noBrand) : null;
-    result.baseNote = baseTotal > 0 ? baseLine(base) : null;
+    result.baseNote = baseTotal > 0 ? baseLine(base, few, baseTotal) : null;
     result.ageMonths = ageMonths;
     result.leadMonths = leadMonths;
     result.styles = Object.keys(styles).map(function (k) {
       var S = styles[k];
-      return { key: S.key, label: S.label, sold: S.sold, base: S.base, items: S.items, corrected: S.corrected, need: S.need };
+      return { key: S.key, label: S.label, sold: S.sold, base: S.base, items: S.items, fewDays: S.fewDays, need: S.need };
     }).sort(function (a, b) { return b.base - a.base || (a.key < b.key ? -1 : 1); });
     var r1 = Math.round;
     result.inputs = [

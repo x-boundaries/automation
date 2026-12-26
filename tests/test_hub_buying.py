@@ -64,7 +64,7 @@ def words(h):
 # The page's channel pick "Both stores": the only one the old AutoCount, and so an order for 27SS, can be worked out for (#292 row 136).
 SHOPS = ["mg_pos", "jbm_pos"]
 SHOPS_LINE = "This is the shops' order only, from their sales in 26SS. The online shops sell from the same stock and open orders, so all channels together may need more."
-TOO_HIGH = "This figure can be too high: an item that was in stock for only a few days counts as if it sold like that all season. Do not order from it yet."
+FEW_DAYS = r"^\d+ items? here (was|were) in stock for 30 days or less in 26FW\. (It is|They are) [\d,]+ of the [\d,]+ units this order starts from, and that part can still be too high\. Check (it|them) in Base by style before you order\.$"
 
 
 class BuyingViews(unittest.TestCase):
@@ -288,27 +288,30 @@ class BuyingViews(unittest.TestCase):
         css = (ROOT / "dashboards" / "hub" / "hub_look.css").read_text(encoding="utf-8")
         self.assertRegex(css, r"\[data-bcopy\]:disabled \{ opacity: \.55; cursor: not-allowed; \}")
 
-    def test_ask_claude_reads_that_an_order_from_the_new_book_can_be_too_high(self):
+    def test_ask_claude_reads_how_much_of_an_order_comes_from_items_with_few_days_in_stock(self):
         o = self.run_(dict(fn="ask", view="forecast", order={"target": "27FW", "growthPct": 0}), raw=self.full_size())[0]["r"]["order_suggestion"]
-        self.assertEqual((o["base"]["source"], o["baseNote"]), ("AC2", TOO_HIGH))
-        self.assertIn(TOO_HIGH, o["notes"])
+        self.assertEqual(o["base"]["source"], "AC2")
+        self.assertRegex(o["baseNote"], FEW_DAYS)
+        self.assertIn(o["baseNote"], o["notes"])
+        self.assertTrue(all("fewDays" in s for s in o["styles"]), "so Claude can name the styles")
 
     def test_the_excel_files_of_an_order_say_what_the_card_says(self):
         # The page puts these words on the card, and over the rows of its two Excel files (by size, by style).
         one, old = {"brand": "FAKEBRAND"}, {"target": "27SS", "channels": SHOPS}
         every, brand, no_po, newer = self.run_(dict(fn="order_words", opts=old), dict(fn="order_words", opts=dict(old, filter=one)),
-                                               dict(fn="order_words", noPo=True, opts=dict(old, filter=one)), dict(fn="order_words", opts={"target": "27FW", "filter": one}), raw=self.full_size())
+                                               dict(fn="order_words", noPo=True, opts=dict(old, filter=one)), dict(fn="order_words", opts={"target": "27FW", "filter": {"brand": "MADE-UP BRAND 01"}}), raw=self.full_size())
         for got in (every, brand, no_po, newer):
             self.assertNotIn("error", got)
         self.assertTrue(every["lead"].startswith("All brands together: "), every)
         self.assertEqual((len(every["notes"]), every["notes"][0]), (2, SHOPS_LINE), "the sum of the brands is still explained, after it")
         self.assertRegex(brand["lead"], r"^Order [\d,]+ units for 27SS$")
         self.assertRegex(no_po["lead"], r"^Target demand [\d,]+ units for 27SS$")
-        for got, target, line in ((every, "27SS", SHOPS_LINE), (brand, "27SS", SHOPS_LINE), (no_po, "27SS", SHOPS_LINE), (newer, "27FW", TOO_HIGH)):
+        for got, target, line in ((every, "27SS", SHOPS_LINE), (brand, "27SS", SHOPS_LINE), (no_po, "27SS", SHOPS_LINE), (newer, "27FW", newer["notes"][0])):
             self.assertEqual(got["notes"][0], line)
             self.assertEqual(got["sizesFile"], {"title": got["lead"], "lines": got["notes"]}, "the file by size says what the card says")
             self.assertEqual((got["stylesFile"]["title"], got["stylesFile"]["lines"][0]), ("Order for %s, by style" % target, line))
-        self.assertEqual([len(got["stylesFile"]["lines"]) for got in (every, brand, no_po, newer)], [2, 1, 1, 1], "a few styles are all in the file")
+        self.assertRegex(newer["notes"][0], FEW_DAYS)
+        self.assertEqual([len(got["stylesFile"]["lines"]) for got in (every, brand, no_po, newer)], [2, 1, 1, 2], "a few styles are all in the file")
 
     def test_the_excel_file_by_style_says_what_is_not_in_it(self):
         # Row 145: it holds the 30 styles on the screen, so its order column does not add up to the order by itself.
@@ -327,7 +330,7 @@ class BuyingViews(unittest.TestCase):
         # 100 sizes and 100 styles: the ones to order are those that sell least, so only the order can bring them first.
         def order(name):
             return {"rows": [{"key": "Z%02d" % i, "label": {"size": "Z%02d" % i}, "pct": 1, "base": i, "demand": i, "stock": 0, "open": 0, "need": 5 if i < 12 else 0} for i in range(100)],
-                    "styles": [{"key": "S%02d" % i, "label": {"styleName": name}, "sold": i, "base": i, "items": 1, "corrected": 0, "need": 6 if i < 10 else 0} for i in range(100)]}
+                    "styles": [{"key": "S%02d" % i, "label": {"styleName": name}, "sold": i, "base": i, "items": 1, "fewDays": 0, "need": 6 if i < 10 else 0} for i in range(100)]}
         got = self.run_(*[dict(fn="order_list", r=order("short"), level=n) for n in range(4)], dict(fn="order_list", r=order("a long name " * 60), level=0))
         self.assertEqual([(len(g["r"]["rows"]), len(g["r"]["styles"])) for g in got[:4]], [(60, 60), (60, 30), (40, 15), (15, 5)], "a lower level of detail lists fewer rows")
         fat = got[4]
