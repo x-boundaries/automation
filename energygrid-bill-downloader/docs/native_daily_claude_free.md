@@ -5,14 +5,15 @@ governance). It carries the historic G1 discovery (#226:6233468958) and the C1-C
 (#226:6233675384, Web adjudication #226:6233801525) into code. **It authorises no live effect.**
 
 **Live state (25 Dec 2026):** live. Task `\XB\EnergyGrid Daily Bills Native` runs every day at 11:30 SGT since
-19 Oct 2026 (section 10.2), from the installed copy `298fed8`. Every daily run up to 24 Dec 2026 ended cleanly, and
-new bills were filed in Drive, checked by Google's SHA-256 and emailed once each. On 25 Dec 2026 the run could not
-fetch the Tenant Bill (`EG_TENANT_RENDER_ROW_NOT_VISIBLE`) and emailed that failure; the EB Bill check was fine. The
-cause: the portal had changed its buttons ([section 4b](native_connector_bridge.md#4b-tenant-bill-source-tenant_sourcepy)
-of the bridge page). This source reads the old and the new page; the installed copy `298fed8` reads only the old one, so
-it stops the same way every day, without a second email, until this source is installed. The first run after that
-fetches, files and emails the waiting bill by itself. The Claude task the daily run replaced is deleted.
+19 Oct 2026 (section 10.2), since 25 Dec 2026 from the installed copy `83a0762`. That copy reads the old and the new
+portal page ([section 4b](native_connector_bridge.md#4b-tenant-bill-source-tenant_sourcepy) of the bridge page). It was
+installed because the portal had changed its buttons, and the older copy `298fed8` could not fetch the Tenant Bill on
+25 Dec 2026. A run by hand the same evening fetched, filed and emailed that bill once. New bills are filed in Drive,
+checked by Google's SHA-256 and emailed once each. The Claude task the daily run replaced is deleted.
 Sections 9 and 10 stay as the record of the switch-over.
+
+**Waiting to go live** (section 11): the owner email in the shared design, which changes only the n8n workflow; and two
+stricter checks of the portal's buttons, which come with the next install of this source.
 
 ## 1. Outcome
 
@@ -186,7 +187,7 @@ Why this is genuinely at most once: concurrent or replayed Core runs cannot both
 serialises commands and the seal is a compare-and-set inside `BEGIN IMMEDIATE`). The POST happens only
 after this process's own seal committed. A restored notification store is caught by the outbox marker. A
 restore of both the store and the outbox is caught, sequentially, by the workflow's Data Table claim
-(lookup, then insert, before the Gmail node). That claim is **secondary evidence only**: n8n Get and Insert
+(lookup, then insert, before the send). That claim is **secondary evidence only**: n8n Get and Insert
 are not one atomic unique operation, so the workflow does not by itself guarantee uniqueness under
 concurrent POSTs. Concurrent POSTs for one notification cannot come from the Core. Restoring Core state
 from a backup is prohibited (`runbook.md`); `daily-preflight` re-checks the invariant before cutover.
@@ -214,9 +215,24 @@ SEND request (exact keys; `null` where a field does not apply):
 - The workflow renders subject and body from these fields with the same three templates as
   `native_notify.message_for` and its fixed `SUBJECT_PREFIX`. `render_sha256` is the SHA-256 (hex) of the
   UTF-8 bytes `subject + "\n" + body`. A different digest is refused (422) before any send: the Core and the
-  workflow must agree on every byte the owner receives.
-- Recipient and sender are fixed in the workflow (the Gmail node uses its own credential's account and a
-  fixed `sendTo`), never taken from the request. The Gmail node has no retry and no attribution.
+  workflow must agree on every byte of that text.
+- **What the owner sees** (#325 row 29): after that check and the claim lookup, `Draw Email` puts the same facts into the
+  shared email design ([the look of the emails](../../docs/email_design.md)). The agreed text goes along unchanged as
+  the email's plain-text part. The subject and the laid-out part are made in the workflow, so a new look needs no
+  change and no install of the Core:
+
+  | Notification | Subject | Badge |
+  |---|---|---|
+  | Bill filed | `[ EnergyGrid ] EB Bill Filed, Aug 2026` | `OK` |
+  | Needs attention | `[ EnergyGrid ] Tenant Bill Needs Attention` | `WARN` |
+  | Hold released | `[ EnergyGrid ] EB Bill Hold Released, Aug 2026` | `INFO` |
+
+  The month comes from the file name; a name in another form is shown without a month. Codes are in the small print. If
+  the design cannot be drawn, the agreed subject and text go alone, so a plain email with the older subject means that
+  `Draw Email` needs a look. If no message can be built at all, the answer is 500 with no claim and no send.
+- Recipient and sender are fixed in the workflow (`RECIPIENT`, and the account of the send's own credential), never
+  taken from the request. The send is one call to the Gmail API with no retry. It is given up after 50 seconds, before
+  the Core stops waiting (60 seconds), and then counts as uncertain.
 
 Responses carry `schema: energygrid.owner_email.response.v1`, `mode`, the echoed `notification_id` and
 `dispatch_id`, `outcome` and, for SENT, `message_id`.
@@ -240,8 +256,14 @@ sources. Deliberate choices:
 - The claim lookup (`Find Existing Claim`) continues on its one regular output with Always Output Data,
   so n8n 2.x and 3.0 route it the same way (#332 slice A). The Code node `Classify Claim Lookup`
   decides `new`, `duplicate` or `failed`; the IF `Claim Lookup Failed` answers 422 for `failed`, and only
-  `new` reaches `Insert Claim` and the Gmail node. Before this, a lookup error could run both the 422
+  `new` reaches `Draw Email`, `Insert Claim` and the send. Before this, a lookup error could run both the 422
   answer and the send path on n8n 2.x.
+- `Draw Email` is a Code node with generated blocks of `n8n-workflows/shared/xb_email_render.js`, as in the two shared
+  senders. EnergyGrid files ship in their own pull request, so the shared generator does not list this node: after a
+  change of the design, run `python tests/test_energygrid_owner_email_workflow.py --write-design` in an EnergyGrid pull
+  request. The test in this workflow's own CI fails while the copy is behind.
+- The send is an HTTP Request node, as in the shared senders, because the Gmail node cannot send a plain-text and a
+  laid-out part together.
 - Not yet done (needs the instance): `validate_workflow` and `get_workflow_details` through the n8n MCP,
   and the import-time checks of the official lifecycle checklist. These run at the inactive import step.
 
@@ -520,3 +542,36 @@ workflows were activated; C7 (54 of 54 public variants refused) and C1 were re-p
 Task `\XB\EnergyGrid Daily Bills Native` was registered disabled, one attended `daily` ran (IDLE, latch
 `GOOGLE_SHA256_REQUIRED` written, real monitor report accepted), then the task was enabled at 11:30 SGT.
 From here on, recovery is native-only fix-forward (section 9.2); the old route is never resumed.
+
+## 11. Waiting to go live
+
+Neither step has run. They do not depend on each other: the installed and the new Core send the same request, and the
+older and the newer workflow accept it. Do not work on either between 11:00 and 12:30 SGT.
+
+### 11.1 The owner email in the shared design (n8n only)
+
+Use the local n8n API only. Avoid 07:00 to 09:30 and the quarter hours. Keep the backup under `C:\XB\backups\n8n\`,
+outside every repository.
+
+1. **Already tried** on a separate n8n 3.6.4 with no network and made-up data: one send per notification, also when
+   Gmail fails or never answers. If the live n8n has another version by then, try it there again first.
+2. **Back up:** full GET of `EnergyGrid - Owner Email`, its SHA-256, `active`, `versionId` and `activeVersionId`.
+3. **Drift check:** compare it node by node with the last installed export. Only `SUBJECT_PREFIX`, `RECIPIENT`, the table
+   ids, the credentials and the webhook id may differ. Anything else stops the step.
+4. **Change,** in the backup copy: add `Draw Email`; give `Send Owner Email` its new type, version and parameters, with
+   the Gmail credential it has today; set the outputs of `Claim Is New` and `Draw Email` as in the export; take the
+   note and the positions. `Validate Email Request` and every other node stay as they are live. `PUT` it only if
+   `versionId` is still the same, then `POST .../activate`.
+5. **Read back:** `active` is true, `activeVersionId` equals the new `versionId`, and every node equals the export
+   except the values of point 3. A POST to the webhook on `127.0.0.1` without the auth header is refused with 403; a
+   404 means that the webhook is not registered.
+6. **Proof:** the next real notification: one email in the new design, one `SENT` row in the claim table, `sent: 1` in
+   `daily.json`. Never send a bill email again by hand to see it.
+
+**Undo:** `PUT` the backup, `POST .../activate`, read it back. A notification that waits goes out in either look, once.
+
+### 11.2 The stricter button checks (next install of this source)
+
+They change nothing the owner sees and need no install of their own. They go live with the next copy of this source,
+installed beside `83a0762` as before (section 10, step 6), with the runner pointed at it. **Undo:** point the runner at
+`83a0762` again.

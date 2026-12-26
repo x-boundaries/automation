@@ -3,14 +3,26 @@
 Node executes the committed Code-node JavaScript and the Respond nodes' body expressions. The Python
 Core builds each SEND request (native_notify.email_request); the workflow's own render of that request
 must hash to the Core's render_sha256 byte for byte, for all three templates. Graph checks prove PROBE,
-refusals, render mismatches and duplicate claims can never reach the single Gmail node. Nothing imports,
+refusals, render mismatches and duplicate claims can never reach the single send. Nothing imports,
 activates or executes an n8n workflow, and nothing contacts Google or Gmail.
+
+#325 row 29: the owner gets that proven text in the shared email design (docs/email_design.md). Draw Email runs
+after the proof and the claim lookup, so the design can change without touching either, or the Core. It carries
+generated blocks of n8n-workflows/shared/xb_email_render.js. This file, not the shared generator's own list, keeps
+them in step, because EnergyGrid files ship in their own pull request. After a change of the design, run
+    python tests/test_energygrid_owner_email_workflow.py --write-design
 """
 
 from __future__ import annotations
 
+import base64
+import email
+import email.policy
 import hashlib
+import html as html_lib
+import importlib.util
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -23,13 +35,16 @@ import unittest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = REPO_ROOT / "n8n-workflows" / "energygrid_owner_email.workflow.json"
-sys.path.insert(0, str(REPO_ROOT / "energygrid-bill-downloader"))
+GENERATOR = REPO_ROOT / "n8n-workflows" / "scripts" / "generate_email_render.py"
+sys.path[:0] = [str(REPO_ROOT / "energygrid-bill-downloader"), str(REPO_ROOT), str(REPO_ROOT / "tests")]
 
+from energygrid_bill_downloader import n8n_loopback as loopback  # noqa: E402
 from energygrid_bill_downloader import native_notify as notify  # noqa: E402
+from tests import n8n_code_runtime as runtime  # noqa: E402
 
 ALLOWED_TYPES = {
     "n8n-nodes-base.webhook", "n8n-nodes-base.code", "n8n-nodes-base.if", "n8n-nodes-base.crypto",
-    "n8n-nodes-base.httpRequest", "n8n-nodes-base.dataTable", "n8n-nodes-base.gmail",
+    "n8n-nodes-base.httpRequest", "n8n-nodes-base.dataTable",
     "n8n-nodes-base.respondToWebhook", "n8n-nodes-base.stickyNote",
 }
 PREFIX = "EnergyGrid Test"
@@ -38,6 +53,10 @@ NID = "egn-" + "1" * 32
 DID = "egd-" + "2" * 32
 NONCE = "0123456789abcdef0123456789abcdef"
 GMAIL = "Send Owner Email"
+GMAIL_SEND_URL = "https://gmail.googleapis.com/gmail/v1/users/me/messages/send"
+DRAW = "Draw Email"
+CI_WORKFLOW = "energygrid-bill-downloader-tests"  # .github/workflows, `name:`
+DESIGN = {DRAW: ["design", "render"]}
 SCHEMA = "energygrid.owner_email.response.v1"
 
 HARNESS = r"""
@@ -173,24 +192,32 @@ class StaticContractTests(unittest.TestCase):
                           "responseMode": "responseNode", "options": {}}, hooks[0]["parameters"])
 
     def test_exactly_one_gmail_send_with_no_retry_attribution_or_extra_recipients(self) -> None:
-        gmail = [node for node in self.workflow["nodes"] if node["type"] == "n8n-nodes-base.gmail"]
+        gmail = [node for node in self.workflow["nodes"] if "gmail.googleapis.com" in json.dumps(node["parameters"])
+                 or node["type"] == "n8n-nodes-base.gmail"]
         self.assertEqual([GMAIL], [node["name"] for node in gmail])
         node = gmail[0]
         self.assertIs(False, node["retryOnFail"], "at most one send attempt: never retried")
         self.assertEqual("continueErrorOutput", node["onError"])
-        self.assertEqual({"resource": "message", "operation": "send",
-                          "sendTo": "={{ $('Validate Email Request').first().json.recipient }}",
-                          "subject": "={{ $('Validate Email Request').first().json.subject }}", "emailType": "text",
-                          "message": "={{ $('Validate Email Request').first().json.text }}",
-                          "options": {"appendAttribution": False}}, node["parameters"])
-        self.assertNotIn(GMAIL, downstream(self.workflow, GMAIL), "no loop back to the Gmail node")
+        # The message is the one Draw Email built; an answer that is not a plain success goes to the error output.
+        self.assertEqual({"method": "POST", "url": GMAIL_SEND_URL, "authentication": "predefinedCredentialType",
+                          "nodeCredentialType": "gmailOAuth2", "sendBody": True, "contentType": "json",
+                          "specifyBody": "json",
+                          "jsonBody": "={{ JSON.stringify({ raw: $('Draw Email').first().json.raw }) }}",
+                          "options": {"redirect": {"redirect": {"followRedirects": False}}, "timeout": 50000}},
+                         node["parameters"])
+        self.assertLess(node["parameters"]["options"]["timeout"], loopback.EMAIL_TIMEOUT_SECONDS * 1000,
+                        "the Core still waits when Gmail is given up")
+        self.assertNotIn(GMAIL, downstream(self.workflow, GMAIL), "no loop back to the send")
         for name, other in self.nodes.items():
             if other["type"] in ("n8n-nodes-base.dataTable", "n8n-nodes-base.crypto"):
                 self.assertIsNot(True, other.get("retryOnFail"), name)
 
     def test_only_a_new_claim_after_a_matching_render_reaches_gmail(self) -> None:
         self.assertEqual({("Insert Claim", 0)}, parents(self.workflow, GMAIL))
-        self.assertEqual({("Claim Is New", 0)}, parents(self.workflow, "Insert Claim"))
+        # Drawn before the claim: an email that cannot be drawn leaves no claim behind.
+        self.assertEqual({(DRAW, 0)}, parents(self.workflow, "Insert Claim"))
+        self.assertEqual({("Claim Is New", 0)}, parents(self.workflow, DRAW))
+        self.assertEqual({"Respond Bounded Failure"}, downstream(self.workflow, DRAW, 1))
         self.assertEqual({("Claim Lookup Failed", 1)}, parents(self.workflow, "Claim Is New"))
         self.assertEqual({("Classify Claim Lookup", 0)}, parents(self.workflow, "Claim Lookup Failed"))
         self.assertEqual({("Find Existing Claim", 0)}, parents(self.workflow, "Classify Claim Lookup"))
@@ -198,7 +225,7 @@ class StaticContractTests(unittest.TestCase):
         self.assertEqual({("Hash Render", 0)}, parents(self.workflow, "Render Matches"))
         for source, output in (("Is Probe", 0), ("Render Matches", 1), ("Claim Is New", 1), ("Claim Lookup Failed", 0),
                                ("Insert Claim", 1), ("Request Is Refused", 0), ("Request Is Proxied", 0),
-                               ("Validate Email Request", 1), ("Hash Render", 1)):
+                               ("Validate Email Request", 1), ("Hash Render", 1), (DRAW, 1)):
             with self.subTest(branch=(source, output)):
                 self.assertNotIn(GMAIL, downstream(self.workflow, source, output))
 
@@ -305,6 +332,16 @@ class CodeNodeTests(unittest.TestCase):
                 self.assertEqual((subject, body, RECIPIENT), (out["subject"], out["text"], out["recipient"]))
                 self.assertNotIn("\n", out["subject"])
 
+    def test_a_notification_queued_by_the_installed_version_is_still_accepted(self) -> None:
+        # The requests as the version on the server PC since 25 Dec 2026 (83a0762) writes them, digest included.
+        digests = ("b9ec6a15267d9d65aaf9ed94293b55c91dae228a0ea1e6a13bd9f3ba4496b7e9", "3edd243d7a3a0f8096ae96b916ee855c7a742bf37cb7a60327ba1f9721314381", "3e8de50c687ceef4d4edf586b8522e24a036bee6b2ae890ca4128f0c155130c8")
+        for source, digest, out in zip((SUCCESS, FAILURE, RELEASED), digests, self.validate(
+                [{**notify.email_request(CFG, source), "render_sha256": digest}
+                 for source, digest in zip((SUCCESS, FAILURE, RELEASED), digests)])):
+            with self.subTest(status=source["status_text"]):
+                self.assertEqual(("SEND", digest),
+                                 (out["route"], hashlib.sha256(out["canonical"].encode("utf-8")).hexdigest()))
+
     def test_a_different_subject_prefix_changes_the_digest(self) -> None:
         request = notify.email_request(SimpleNamespace(gmail=SimpleNamespace(subject_prefix="Other")), SUCCESS)
         out = self.validate([request])[0]
@@ -407,5 +444,194 @@ class CodeNodeTests(unittest.TestCase):
         self.assertEqual({"schema": SCHEMA, "outcome": "FAILED"}, failed)
 
 
+def load_generator():
+    spec = importlib.util.spec_from_file_location("generate_email_render", GENERATOR)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def draw(sources: list[dict], *, change=None) -> list[dict]:
+    """The message of each notification: the committed Validate and Draw steps, run as n8n's Code steps run."""
+    code = {node["name"]: node["parameters"].get("jsCode") for node in
+            json.loads(WORKFLOW.read_text(encoding="utf-8"))["nodes"]}
+    validate = code["Validate Email Request"]
+    for placeholder, value in CodeNodeTests.replace.items():
+        validate = validate.replace(placeholder, value)
+    drawing = change(code[DRAW]) if change else code[DRAW]
+    checked = runtime.run_code_steps([{"code": validate, "input": [webhook_item(notify.email_request(CFG, source))]}
+                                      for source in sources])
+    outs = runtime.run_code_steps([{"code": drawing, "input": [{"json": {"claim_lookup": "new"}}],
+                                    "refs": {"Validate Email Request": out["output"]}} for out in checked])
+    mails = []
+    for before, out in zip(checked, outs):
+        if not out["ok"]:
+            mails.append({"error": out["error"]})
+            continue
+        (item,) = out["output"]
+        raw = item["json"]["raw"]
+        message = email.message_from_bytes(base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)),
+                                           policy=email.policy.default)
+        parts = {part.get_content_type(): part.get_content().replace("\r\n", "\n") for part in message.walk()
+                 if not part.is_multipart()}
+        mails.append({"to": message["To"], "subject": message["Subject"], "parts": list(parts), "headers": message.keys(),
+                      "text": parts["text/plain"], "html": parts.get("text/html", ""), "request": before["output"][0]["json"]})
+    return mails
+
+
+def words_of(page: str) -> str:
+    page = re.sub(r"<head>.*?</head>", "", page, flags=re.DOTALL)
+    return html_lib.unescape(re.sub(r"<[^>]*>", "", re.sub(r"<br>|</td>|</div>", "\n", page)))
+
+
+HELD = row("FAILURE", status_text="DRIVE_UPLOAD_HOLD", support_ref="EG_DRIVE_READBACK_MISMATCH")
+UNCERTAIN = row("FAILURE", status_text="DRIVE_UPLOAD_UNKNOWN", support_ref="EG_V4_INTENT_HELD")
+CEILING = row("FAILURE", stream="TENANT_BILL", status_text="DRIVE_CEILING_REACHED",
+              support_ref="EG_NATIVE_EFFECT_CEILING_REACHED")
+NEW_STATUS = row("FAILURE", status_text="SOMETHING_NEW", support_ref="EG_SOMETHING_NEW")
+TENANT = row("SUCCESS", stream="TENANT_BILL", drive_file_id="CLOUDFILE0000000002",
+             display_filename="NOV 2026 - EnergyGrid - Tenant Bill - INV-EXAMPLE-0001.pdf")
+KINDS = {"filed": SUCCESS, "tenant filed": TENANT, "attention": FAILURE, "held": HELD, "uncertain": UNCERTAIN,
+         "ceiling": CEILING, "new status": NEW_STATUS, "released": RELEASED}
+
+
+class DesignTests(unittest.TestCase):
+    """#325 row 29: the proven text in the shared design."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.mails = dict(zip(KINDS, draw(list(KINDS.values()))))
+
+    def test_subjects_name_the_bill_and_what_happened(self) -> None:
+        self.assertEqual({
+            "filed": "[ EnergyGrid ] EB Bill Filed, Sep 2026",
+            "tenant filed": "[ EnergyGrid ] Tenant Bill Filed, Nov 2026",
+            "attention": "[ EnergyGrid ] Tenant Bill Needs Attention",
+            "held": "[ EnergyGrid ] EB Bill Needs Attention",
+            "uncertain": "[ EnergyGrid ] EB Bill Needs Attention",
+            "ceiling": "[ EnergyGrid ] Tenant Bill Needs Attention",
+            "new status": "[ EnergyGrid ] EB Bill Needs Attention",
+            "released": "[ EnergyGrid ] EB Bill Hold Released, Sep 2026",
+        }, {name: mail["subject"] for name, mail in self.mails.items()})
+
+    def test_the_text_part_is_the_proven_text_byte_for_byte(self) -> None:
+        for name, source in KINDS.items():
+            with self.subTest(email=name):
+                mail = self.mails[name]
+                self.assertEqual(notify.message_for(CFG, source)[1], mail["text"])
+                self.assertEqual((RECIPIENT, ["text/plain", "text/html"]), (mail["to"], mail["parts"]))
+                self.assertFalse({"Cc", "Bcc", "Reply-To"} & set(mail["headers"]))
+
+    def test_the_page_is_the_shared_design_and_shows_every_fact(self) -> None:
+        badges = {"filed": "OK", "tenant filed": "OK", "released": "INFO"}
+        for name, source in KINDS.items():
+            with self.subTest(email=name):
+                page = self.mails[name]["html"]
+                shown = words_of(page)
+                self.assertIn("max-width:960px", page)
+                self.assertRegex(shown, r"\d [A-Z][a-z]{2} \d{4} \d\d:\d\d SGT\n")
+                self.assertIn(">" + badges.get(name, "WARN") + "</span>", page)
+                self.assertIn(self.mails[name]["subject"].replace("[ EnergyGrid ] ", "EnergyGrid: "), shown)
+                if source["display_filename"]:
+                    self.assertIn(source["display_filename"], shown)
+                if source["drive_file_id"]:
+                    self.assertIn(notify.drive_link(source["drive_file_id"]), shown)
+                self.assertEqual(0 if name in badges else 1, page.count("<strong>Next:</strong>"))
+
+    def test_codes_are_only_in_the_small_print(self) -> None:
+        # The last line has the shape the daily inbox check reads: "| WARN |" is a problem.
+        for name, source in KINDS.items():
+            with self.subTest(email=name):
+                *body, last = words_of(self.mails[name]["html"]).strip().split("\n")
+                severity = "INFO" if name in ("filed", "tenant filed", "released") else "WARN"
+                codes = [source["stream"], source["status_text"], source["support_ref"]]
+                self.assertEqual(" | ".join(["ENERGYGRID", severity, *filter(None, codes)]), last)
+                self.assertIsNone(re.search(r"\b[A-Z0-9]+_[A-Z0-9_]+\b", "\n".join(body).replace(
+                    source["display_filename"] or "-", "")))
+
+    def test_what_happens_next_is_said_for_every_reason(self) -> None:
+        for name, words in {
+            "attention": ("could not get the newest Tenant Bill", "The next daily run tries again."),
+            "held": ("The upload of the EB Bill to Google Drive is on hold", "never sent again by itself"),
+            "uncertain": ("It is not certain that the EB Bill reached Google Drive", "never sent again by itself"),
+            "ceiling": ("The Tenant Bill waits", "upload limit"),
+            "new status": ("could not finish the EB Bill", "never sent again by itself"),
+            "released": ("The next daily run tries it again.", "never uploaded twice"),
+        }.items():
+            for text in words:
+                with self.subTest(email=name, text=text):
+                    self.assertIn(text, words_of(self.mails[name]["html"]))
+
+    def test_any_file_name_is_shown_as_it_is_and_never_as_markup(self) -> None:
+        names = ["<img src=x onerror=alert(1)>&\"'.pdf", "OCT 2026 - EnergyGrid - EB Bill - MY_OWN_CODE (A_B) x.pdf",
+                 "Caf\u00e9 \u20ac 12.pdf", "ABC 2026 - EnergyGrid - EB Bill - no such month.pdf", "x" * 251 + ".pdf"]
+        subjects = ["[ EnergyGrid ] EB Bill Filed", "[ EnergyGrid ] EB Bill Filed, Oct 2026", "[ EnergyGrid ] EB Bill Filed",
+                    "[ EnergyGrid ] EB Bill Filed", "[ EnergyGrid ] EB Bill Filed"]
+        for name, subject, mail in zip(names, subjects, draw([{**SUCCESS, "display_filename": name} for name in names])):
+            with self.subTest(name=name):
+                self.assertEqual(subject, mail["subject"])
+                self.assertIn(name, words_of(mail["html"]))
+                self.assertNotIn("<img", mail["html"])
+
+    def test_a_design_that_fails_sends_the_proven_message_alone(self) -> None:
+        breaks = {
+            "it throws": lambda code: code.replace("function xbRenderAlert(opts) {", "function xbRenderAlert(opts) {\n  throw 1;"),
+            "it is empty": lambda code: code.replace("function xbRenderAlert(opts) {",
+                                                     "function xbRenderAlert(opts) {\n  return { html: '' };"),
+            "it is too long": lambda code: code.replace("const XB_MAX_HTML = 80000;", "const XB_MAX_HTML = 80;"),
+        }
+        for name, change in breaks.items():
+            for source, mail in zip(KINDS.values(), draw(list(KINDS.values()), change=change)):
+                with self.subTest(fault=name, status=source["status_text"]):
+                    self.assertEqual((*notify.message_for(CFG, source), ["text/plain"]),
+                                     (mail["subject"], mail["text"], mail["parts"]))
+
+    def test_the_name_in_the_bracket_is_the_shared_one(self) -> None:
+        source = (REPO_ROOT / "n8n-workflows" / "shared" / "xb_email_render.js").read_text(encoding="utf-8")
+        self.assertIn("ENERGYGRID: 'EnergyGrid',", source)
+
+    def test_the_copy_of_the_design_is_the_shared_one(self) -> None:
+        generator = load_generator()
+        current, generated = generator.render_workflow(WORKFLOW, DESIGN, generator.source_blocks())
+        if current != generated and os.environ.get("GITHUB_WORKFLOW", CI_WORKFLOW) != CI_WORKFLOW:
+            # A pull request that changes the design may not touch EnergyGrid files (the scope check in CI).
+            self.skipTest("the shared design changed: EnergyGrid takes it over in its own pull request")
+        self.assertEqual(generated, current, "run python tests/test_energygrid_owner_email_workflow.py --write-design")
+
+    def test_it_fills_a_phone_and_is_960_wide_on_a_computer(self) -> None:
+        import test_xb_email_render as shared
+
+        pages = {**{name: mail["html"] for name, mail in self.mails.items()},
+                 "longest name": draw([{**SUCCESS, "display_filename": "x" * 251 + ".pdf"}])[0]["html"]}
+        frames = [{"name": name, "width": width, "html": page, "figure": shared.FIGURE} for name, page in pages.items()
+                  for width in (*shared.PHONES, shared.COMPUTER)]
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp:
+            layout = Path(temp) / "layout.html"
+            layout.write_text(shared.LAYOUT % json.dumps(frames).replace("</", "<\\/"), encoding="utf-8")
+            done = subprocess.run(shared.chrome.chrome_cmd(temp, "layout", "--window-size=1500,1300",
+                                                           "--virtual-time-budget=60000", "--dump-dom", layout.as_uri()),
+                                  capture_output=True, timeout=120, encoding="utf-8", errors="replace", check=False)
+        found = re.search(r'<pre id="out">(.*?)</pre>', done.stdout, re.DOTALL)
+        self.assertIsNotNone(found, done.stderr[-2000:])
+        seen = json.loads(html_lib.unescape(found.group(1)))
+        self.assertEqual(len(frames), len(seen), seen)
+        for got in seen:
+            with self.subTest(email=got["name"], width=got["width"]):
+                self.assertLessEqual(got["scroll"], got["width"])
+                self.assertEqual(960 if got["width"] == shared.COMPUTER else got["width"] - 16, got["card"])
+                self.assertEqual([], got["broken"])
+
+
+def write_design() -> None:
+    generator = load_generator()
+    current, generated = generator.render_workflow(WORKFLOW, DESIGN, generator.source_blocks())
+    if current != generated:
+        WORKFLOW.write_text(generated, encoding="utf-8")
+    print("Written" if current != generated else "Up to date")
+
+
 if __name__ == "__main__":
-    unittest.main()
+    if sys.argv[1:] == ["--write-design"]:
+        write_design()
+    else:
+        unittest.main()
