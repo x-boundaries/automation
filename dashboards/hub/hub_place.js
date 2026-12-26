@@ -302,7 +302,6 @@
       if (e.hubHtml !== html) { e.innerHTML = html; e.hubHtml = html; }
       return e;
     }
-    function colour(e) { for (; e; e = e.parentElement) { var c = getComputedStyle(e).backgroundColor; if (!/^(transparent|rgba\(.*, 0\))$/.test(c)) return c; } return ""; }
     function read() {
       var old = parts, x0 = rect(page).left;
       parts = find();
@@ -314,7 +313,7 @@
         p.own = !!th && of.position === "sticky" && of.top !== "auto" && !p.scroll.classList.contains("wide");      // the browser holds them
         p.left = b.left + parseFloat(css.borderLeftWidth) + parseFloat(css.paddingLeft); p.right = b.right - parseFloat(css.borderRightWidth) - parseFloat(css.paddingRight);
         p.head = put(was.head, "hub-head", headHtml(p));
-        p.head.style.left = p.left - x0 + "px"; p.head.style.width = p.right - p.left + "px"; p.head.style.backgroundColor = colour(p.box);
+        p.head.style.left = p.left - x0 + "px"; p.head.style.width = p.right - p.left + "px";
         p.cols = th && !p.own ? put(was.cols, "hub-cols " + p.scroll.className.replace(/\bscroll\b/, ""), colsHtml(p)) : null;
         if (!p.cols && was.cols) was.cols.remove();
         if (p.cols) { p.cols.style.left = rect(p.scroll).left - x0 + "px"; p.cols.style.width = p.scroll.clientWidth + "px"; }
