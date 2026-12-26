@@ -221,11 +221,11 @@ config (`config/energygrid.tenant.example.json`); without it Tenant Bill stays U
   The render needs Playwright, so the host runs the CLI with the runtime venv Python. A bill must be on
   the portal's first table page to be rendered (`EG_TENANT_RENDER_ROW_NOT_VISIBLE`).
 - **Portal buttons.** The portal changed its page in December 2026, and both pages are read. The row's first
-  button is an unnamed icon (old) or "view bill" (new); any other text is refused with
-  `EG_TENANT_RENDER_ROW_NOT_VISIBLE`. The preview's download is its one button named "Download" (new) or the
-  right one of the lowest pair of unnamed icons (old). "Download" is waited for up to 20 seconds before the
-  old pair is looked for, inside the one deadline, because until the preview opens two icons of the table
-  page could be taken for that pair. A preview with neither is refused with
+  button is an unnamed icon (old) or "view bill" (new); any other text, or a name that is only in the button's
+  label, is refused with `EG_TENANT_RENDER_ROW_NOT_VISIBLE`. The preview's download is its one button named
+  "Download". Only when the row's button was the old unnamed icon may it also be the right one of the lowest
+  pair of unnamed icons, and only after 20 seconds without a "Download", inside the one deadline: until the
+  preview opens, two icons of the table page could be taken for that pair. A preview with neither is refused with
   `EG_TENANT_RENDER_DOWNLOAD_UNEXPECTED`. If either reference comes back for a bill that is on the portal's
   first table page, look at the names of these two buttons first: the portal has probably changed them again.
 - **Credential.** The existing DPAPI-protected credential file is read in memory by a child PowerShell
