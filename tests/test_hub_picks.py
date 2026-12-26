@@ -7,10 +7,15 @@ real modules over made-up items; no network. A missing Node fails the tests.
 
 import json
 import subprocess
+import sys
 import unittest
 from pathlib import Path
 
-HUB = Path(__file__).resolve().parents[1] / "dashboards" / "hub"
+ROOT = Path(__file__).resolve().parents[1]
+HUB = ROOT / "dashboards" / "hub"
+sys.path.insert(0, str(ROOT / "tests"))
+import test_sales_margin_desk_buying_tools as l3  # noqa: E402
+
 DRIVER = r"""
 const P = require(process.argv[1] + '/hub_picks.js'), HB = require(process.argv[1] + '/hub_brands.js'), BV = require(process.argv[1] + '/hub_buying.js');
 let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => {
@@ -21,7 +26,6 @@ let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => {
   out.rest = P.start('state', { page: 'home', bGrowth: 0 });
   out.lists = P.IDS.filter((id) => !Array.isArray(P.all(id))).map((id) => { const o = P.option(id); return [id, P.options(id, [{ value: 'x', label: 'X' }])[0], P.options(id, [{ value: o.value, label: 'Montbell first', a: 1 }, { value: 'x', label: 'X' }])]; });
   out.cleared = P.clear({ bBrand: 'A', bSize: 'M', bGrowth: 5 }, ['bBrand', 'bSize']);
-  out.fromHome = code(() => P.fromHome({ channels: ['mg'], platform: 'Lazada', month: '2026-10', bBrand: 'A' }));
   const a = P.start('state'); a.channels.push('mg'); out.fresh = P.start('state').channels;
   out.settled = job.picks.map((p) => P.settleBuying(Object.assign(P.start('state'), p), job.items, job.channels));
   out.itemChannels = HB.channels({ groups: [{ key: 'mg', label: 'MG store' }] }, ['Shopee', 'Lazada'])[0];
@@ -58,10 +62,6 @@ class HubPicks(unittest.TestCase):
                            capture_output=True, text=True, encoding="utf-8", timeout=60)
         self.assertEqual(p.returncode, 0, p.stderr[-2000:])
         return json.loads(p.stdout)
-
-    def test_homes_open_buttons_put_every_channel_and_both_platforms_back(self):
-        # Home counts the whole company, so the page it opens may not stay on a pick made earlier on another page.
-        self.assertEqual(self.run_()["fromHome"], {"channels": [], "platform": "all", "month": "2026-10", "bBrand": "A"})
 
     def buying(self, got):
         return {k: got[k] for k in BUYING}
@@ -113,6 +113,89 @@ class HubPicks(unittest.TestCase):
         for own in ({"bBrand": "MONTBELL", "bGender": "WOMEN", "bCategory": "SOCKS", "bStyle": "MB2", "bSize": "M", "bColour": "RED", "bChan": "mg", "bDates": "d|2026-10-01|2026-10-31"},
                     {"bBrand": "montbell"}, {"bStyle": "TA1"}):
             self.assertEqual(self.buying(self.run_(own)["settled"][0]), dict(BUYING, **own))
+
+
+# Home's list and what each button opens, with the page's own modules over the made-up files of the buying tools. Before each press
+# every filter stands on something else, as a reader may have left it.
+HOME = r"""
+const [,, root, tools] = process.argv.map((a) => a.replace(/\\/g, '/'));
+const hub = root + '/dashboards/hub/', P = require(hub + 'hub_picks.js'), H = require(hub + 'hub_metrics.js'), BV = require(hub + 'hub_buying.js'), T = require(root + '/dashboards/sales_margin_desk/top_sellers.js'), B = require(tools);
+let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => {
+  const job = JSON.parse(s), raw = job.raw, model = H.parseItemDays(raw.item_days), bt = B.parseItemDays(raw.item_days), feed = H.parseMarginFeed(job.feed);
+  let stock = B.parseStockState(raw.state); if (stock.adjustFields) stock = B.applyAdjustRule(stock, bt);
+  const d = { btModel: bt, btIndex: B.parseItemIndex(raw.index), stockState: stock, purchasing: B.parsePurchasing(raw.purchasing), purchasingNote: '', ac1: null };
+  const ts = T.parseItemDays(raw.item_days), index = T.parseStockIndex(raw.index, null), iso = H.dayIso, p = H.monthPeriod(model, job.month), last = T.presets(ts).last_month;
+  const view = BV.make({ esc: String, head: () => '', adjustText: () => '' });
+  const alerts = H.homeAlerts({ feed, month: job.month, marketplaceSold: true, targetPace: null, speed: B.salesClearSpeed(bt, d.btIndex, stock, d.purchasing, { channels: null, level: 'style' }),
+    stock: H.topSellerStock(model, index, { from: iso(p.from), to: iso(p.to), channels: [] }), files: [{ name: 'Item list', asOf: '2026-01-01T00:00:00+08:00', staleAfterMinutes: 1 }], now: '2026-11-30T19:30:00+08:00' });
+  const picked = () => ({ state: Object.assign(P.start('state'), { month: '2026-08', channels: ['mg'], platform: 'Lazada', iChan: 'mg', itemBrand: 'A', itemQuery: 'zz', bChan: 'mg', bBrand: 'OTHERBRAND', bGender: 'MEN', bCategory: 'NONE', bStyle: 'X1', bSize: 'M', bColour: 'RED', bDates: 'd|2026-11-29|2026-11-30', bLevel: 'item', hYear: '2020' }),
+    top: Object.assign(P.start('top'), { chans: ['mg_pos'], query: 'nothing like this', from: last.from, to: last.to }) });
+  const speed = (st) => view.speedResult(d, { period: st.bDates, brand: st.bBrand, gender: st.bGender, category: st.bCategory, style: st.bStyle, channels: st.bChan === 'all' ? null : ['mg_pos'], level: st.bLevel, sort: 'speed' }).counts.lostDemand;
+  const top = (t) => { const v = T.buildView(ts, index, { from: t.from, to: t.to, channels: t.chans, groupBy: 'category', query: t.query }); return { from: v.fromIso, to: v.toIso, units: v.total.units }; };
+  const issues = (st) => { const m = feed.months.find((x) => x.month === st.month); return m && st.platform === 'all' ? { noFee: m.issues.noFee.length, unallocated: m.issues.unallocated.length, held: m.held.reduce((n, h) => n + h.orders, 0) } : null; };
+  const units = model.rows.reduce((n, r) => n + (r.day >= p.from && r.day <= p.to ? r.units : 0), 0);
+  const press = (to) => { const k = picked(); P.fromHome(k.state, k.top, Object.assign({ month: job.month }, to)); return k; };
+  const out = { buttons: {}, before: { speed: speed(picked().state), top: top(picked().top) }, units, days: [iso(p.from), iso(p.to)], picked: picked(), pages: {} };
+  H.homeAttention(alerts).items.forEach((a) => {
+    const to = P.OPENS[a.page], k = press(Object.assign({}, to, a.month ? { month: a.month } : {}, a.from ? { from: T.dayNum(a.from), to: T.dayNum(a.to) } : {}));
+    out.buttons[a.kind] = { open: a.open, title: a.title, costMoved: feed.months.some((x) => x.month === k.state.month && !!x.costMoved), to, count: a.count, counts: a.counts, state: k.state, speed: speed(k.state), top: top(k.top), issues: issues(k.state) };
+  });
+  [['buying', 'seasons'], ['sales', 'items'], ['sales', 'top'], ['sales', 'stores']].forEach(([page, sub]) => { out.pages[sub] = press({ page, sub }); });
+  process.stdout.write(JSON.stringify(out));
+});
+"""
+
+
+class HomeButtons(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        raw = l3.load_fixture()
+        raw["state"] = l3.build_state(raw["item_days"], raw["stock_ledger"])
+        feed = json.loads((ROOT / "tests" / "fixtures" / "hub_metrics.fake.fixture").read_text(encoding="utf-8"))["main"]["feed"]
+        feed["months"][0]["changed_since_final"] = {"checked": True, "documents": 0, "cost": {"documents": 3, "then": 100.10, "now": 98.05, "change": -2.05}}
+        p = subprocess.run(["node", "-e", HOME, "-", str(ROOT), str(l3.MODULE)], input=json.dumps({"raw": raw, "feed": feed, "month": "2026-11"}),
+                           capture_output=True, text=True, encoding="utf-8", timeout=60)
+        if p.returncode:
+            raise AssertionError("node failed: " + p.stderr[-2000:])
+        cls.got = json.loads(p.stdout)
+        cls.buttons = cls.got["buttons"]
+
+    def test_every_button_is_here(self):
+        self.assertEqual({k: (b["open"], b["to"]) for k, b in self.buttons.items()}, {
+            "lost_demand": ("Open Buying", {"page": "buying", "sub": "speed"}), "stock": ("Open Top sellers", {"page": "sales", "sub": "top"}),
+            "cost_moved": ("Open Data issues", {"page": "sales", "sub": "issues"}),
+            "data_checks": ("Open Data issues", {"page": "sales", "sub": "issues"}), "files": ("Open Data issues", {"page": "sales", "sub": "issues"})})
+
+    def test_open_buying_shows_the_count_that_home_names(self):
+        b = self.buttons["lost_demand"]
+        self.assertGreater(b["count"], 0)
+        self.assertNotEqual(self.got["before"]["speed"], b["count"], "the picks before the press hide it")
+        self.assertEqual(b["speed"], b["count"])
+
+    def test_open_top_sellers_shows_the_days_channels_and_brands_that_home_counted(self):
+        self.assertNotEqual(self.got["before"]["top"]["from"], self.got["days"][0])
+        self.assertGreater(self.got["units"], 0)
+        self.assertEqual(self.buttons["stock"]["top"], {"from": self.got["days"][0], "to": self.got["days"][1], "units": self.got["units"]})
+
+    def test_open_data_issues_shows_the_count_that_home_names(self):
+        self.assertEqual(self.buttons["data_checks"]["issues"], self.buttons["data_checks"]["counts"])
+        self.assertEqual(self.buttons["files"]["issues"], self.buttons["data_checks"]["counts"])
+
+    def test_open_data_issues_of_a_moved_cost_opens_the_month_that_home_names(self):
+        b = self.buttons["cost_moved"]
+        self.assertIn("Oct 2026", b["title"])
+        self.assertEqual((b["state"]["month"], b["state"]["platform"], b["costMoved"]), ("2026-10", "all", True))
+        self.assertEqual(self.buttons["data_checks"]["state"]["month"], "2026-11", "the other lines are of the running month")
+
+    def test_only_the_page_that_opens_starts_again(self):
+        was = self.got["picked"]
+        sales = {"channels": [], "platform": "all", "month": "2026-11"}
+        buying = {"bBrand": "", "bGender": "", "bCategory": "", "bStyle": "", "bSize": "", "bColour": "", "bChan": "all", "bDates": "all", "bLevel": "style"}
+        pages = self.got["pages"]
+        self.assertEqual(pages["seasons"], {"state": dict(was["state"], **sales, **buying), "top": was["top"]})
+        self.assertEqual(pages["items"], {"state": dict(was["state"], **sales, itemBrand="", itemQuery="", iChan="marketplace"), "top": was["top"]}, "on Shopee and Lazada, as this page opens")
+        self.assertEqual(pages["top"], {"state": dict(was["state"], **sales), "top": dict(was["top"], chans=[], query="")}, "a button without days of its own keeps the period")
+        self.assertEqual(pages["stores"], {"state": dict(was["state"], **sales), "top": was["top"]})
 
 
 if __name__ == "__main__":
