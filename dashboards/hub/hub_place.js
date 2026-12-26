@@ -30,6 +30,10 @@
  * titles would take more than HEAD of it. When that is not enough, title and buttons share one row; and over HALF only the column
  * titles follow. --head-h on a .scroll box is the height of the heading over it.
  *
+ * A line that a button writes into its toolbar ("Saved: ..."; a [role=status] put into a .tbar) would move every row below it, and
+ * stand where a reader who pressed the button in a heading that follows cannot see it. So it is taken out before it is painted, and
+ * shows at the end of the window. data-level="ok": it goes after SAID seconds. Any other went wrong: it stays until the next press.
+ *
  * answers(clock) -> { say(text, level), html(esc) }: the page's answer to a press ("Saved"), for .hub-said. It stands at the
  *   window's end for SAID seconds in all, however often the page is drawn again. After that a good answer is gone with the next
  *   drawing. What went wrong stays in its panel, to be read. clock(): now, in ms.
@@ -55,6 +59,7 @@
     return { y: want, room: want && Math.max(0, Math.ceil(want - max)) };
   }
 
+  function esc(t) { return String(t).replace(/[&<>"]/g, function (c) { return "&#" + c.charCodeAt(0) + ";"; }); }
   function answers(clock) {
     var text = "", level = "", at = 0;
     return { say: function (t, l) { text = t; level = l || ""; at = clock(); }, html: function (esc) {
@@ -128,16 +133,31 @@
       opened = true; scrollTo(win.scrollY + r.top - top - GAP);
     }
     // A press in a heading that follows: the real button or column title gets the focus and the press. again(): where its section
-    // starts, when what is left of it no longer reaches down to the reader.
+    // starts, when what is left of it no longer reaches down to the reader. -> the real one, as the page now has it.
     function pressReal(e, again) {
       var find = finder(e), was = holding;
       holding = true;                                            // the focus moves nothing
       try { e.focus({ preventScroll: true }); } finally { holding = was; }
       e = find && find();                                        // a box that was in use has drawn the page again
-      if (!e) return;
+      if (!e) return null;
       e.click();
       var start = again(); if (start) show(start);
+      return find();
     }
+
+    // ---- A line that a button writes into its toolbar shows at the window's end.
+    var line = doc.createElement("div"), said = answers(function () { return Date.now(); }), saidTimer = 0;
+    line.className = "hub-line"; line.setAttribute("role", "status"); page.appendChild(line);
+    function drawLine() { saidTimer = 0; line.innerHTML = said.html(esc); }
+    function sayLine(text, level) {
+      clearTimeout(saidTimer); said.say(text, level); drawLine();
+      if (text && level === "ok") saidTimer = setTimeout(drawLine, SAID * 1000 + 50);
+    }
+    new MutationObserver(function (changes) { changes.forEach(function (c) { each(c.addedNodes, function (e) {
+      if (e.nodeType !== 1 || !e.isConnected || !e.matches(".tbar > [role=status]")) return;
+      var text = e.textContent, level = e.getAttribute("data-level") || "";
+      e.remove(); sayLine(text, level);
+    }); }); }).observe(o.view, { childList: true, subtree: true });
 
     // What was pressed, for as long as its own press lasts. A drawing that comes later goes by the focus.
     function press(ev) {
@@ -145,6 +165,7 @@
       if (!t.closest) return;
       pressed = t.closest("button, a[href], summary, th, input, select, textarea, tr[tabindex], [role=option]") || t;
       opened = false; picking = o.bar.contains(t);
+      if (ev.type === "click" && !saidTimer && !line.contains(t)) sayLine("", "");   // a press on the line itself: its reference is being copied
       var mine = pressed;
       setTimeout(function () { if (pressed === mine) pressed = null; }, 0);
       // A part that opens or closes by itself draws nothing, but a page that gets shorter would move it.
@@ -234,7 +255,6 @@
     layer.className = "hub-heads"; layer.setAttribute("aria-hidden", "true"); at.className = "hub-heads-at"; layer.appendChild(at);
     page.insertBefore(layer, page.firstChild);
     var list = function (l) { return Array.prototype.slice.call(l); };
-    var esc = function (t) { return String(t).replace(/[&<>"]/g, function (c) { return "&#" + c.charCodeAt(0) + ";"; }); };
     var words = function (e) { return e.textContent.replace(/\s+/g, " ").trim(); };
     var rect = function (e) { return e.getBoundingClientRect(); };
     // Not what a closed part holds, and not what an opened row holds: that belongs to the row's own table.
@@ -304,8 +324,10 @@
       if (e.hubHtml !== html) { e.innerHTML = html; e.hubHtml = html; }
       return e;
     }
+    function strip(p) { return p.head.querySelector(".hub-head-b"); }
     function read() {
       var old = parts, x0 = rect(page).left;
+      old.forEach(function (p) { var s = strip(p); p.swiped = s ? s.scrollLeft : 0; p.name = name(p); });
       parts = find();
       parts.forEach(function (p, i) {
         var was = old[i] || {}, css = getComputedStyle(p.box), b = rect(p.box), head = p.table && p.table.tHead, th = head && head.rows.length ? head.rows[0].cells[0] : null;
@@ -330,6 +352,7 @@
         kinds.forEach(function (x) { if (x) p.head.classList.toggle(x, x === kind); });
         p.high = kind === "none" ? 0 : mine[kinds.indexOf(kind)];
         if (p.scroll) p.scroll.style.setProperty("--head-h", p.high + "px");
+        if (old[i] && old[i].swiped && old[i].name === name(p) && strip(p)) strip(p).scrollLeft = old[i].swiped;     // a swiped row of buttons stays there
       });
       follow();
     }
@@ -370,10 +393,17 @@
       var b = e.target.closest("[data-n]"), i = b ? parts.findIndex(function (p) { return p.head.contains(b) || (p.cols && p.cols.contains(b)); }) : -1;
       if (i < 0) return;
       var p = parts[i], n = b.getAttribute("data-n").split(" "), was = name(p);
-      press(b.tagName === "BUTTON" ? p.buttons[n[0]] : p.table.tHead.rows[n[0]].cells[n[1]], function () {
+      var real = press(b.tagName === "BUTTON" ? p.buttons[n[0]] : p.table.tHead.rows[n[0]].cells[n[1]], function () {
         read();
         var now = parts[i] && name(parts[i]) === was ? i : parts.findIndex(function (x) { return name(x) === was; });
         return now >= 0 && endOf(now) < menu() + parts[now].high + 2 * parts[now].titles + PAD ? parts[now].from : null;
+      });
+      // The pressed button in sight, also when its words or the title are others now.
+      parts.forEach(function (x) {
+        var at = x.buttons.indexOf(real), s = at >= 0 && strip(x);
+        if (!s) return;
+        var to = rect(s.querySelectorAll("button")[at]), k = rect(s);
+        s.scrollLeft += Math.max(0, to.right - k.right) || Math.min(0, to.left - k.left);
       });
     });
     view.addEventListener("scroll", follow, { capture: true, passive: true });      // a table's own box
@@ -382,7 +412,7 @@
 
   // The Menu button and the list it opens: every page, and the views of each, two presses away.
   function menuButton(doc, o) {
-    var host = doc.createElement("div"), esc = function (s) { return String(s).replace(/[&<>"]/g, function (c) { return "&#" + c.charCodeAt(0) + ";"; }); };
+    var host = doc.createElement("div");
     host.className = "hub-menu";
     host.innerHTML = '<div class="hub-menu-at"><button type="button" class="hub-menu-b" aria-haspopup="dialog"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 4h12M2 8h12M2 12h12" fill="none" stroke="currentColor" stroke-width="1.6"/></svg><span>Menu</span><span class="hub-menu-now"></span></button><button type="button" class="hub-menu-b hub-menu-f" aria-controls="ctrls" hidden></button></div>' +
       '<dialog class="hub-menu-list" aria-label="Pages"><div class="hub-menu-head"><strong>Pages</strong><button type="button" data-menu-close>Close</button></div><nav aria-label="All pages"></nav></dialog>';

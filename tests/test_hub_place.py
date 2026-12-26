@@ -382,14 +382,14 @@ HEADS = """<!doctype html><meta name="viewport" content="width=device-width"><st
 <script>window.requestAnimationFrame = function (f) { return setTimeout(function () { f(performance.now()); }, 16); };</script>
 <script>%(js)s</script><script>
 var $ = function (s) { return document.getElementById(s); }, root = document.documentElement, S, pressed = [];
-var FRESH = { all: true, by: "size", open: "", typed: "", more: false, before: false };
+var FRESH = { all: true, by: "size", open: "", typed: "", more: false, before: false, many: "", wide: false };
 var rows = function (name, n, cells) { return Array.from({ length: n }, function (_, i) { return '<tr data-row="' + name + i + '" tabindex="0"><td>' + name + " " + i + "</td>" + '<td class="n">1</td>'.repeat(cells || 2) + "</tr>" + (S.open === name + i ? '<tr class="opened"><td colspan="3"><div class="inrow"><h3>Inside</h3><div class="scroll"><table class="in"><thead><tr><th>Order</th></tr></thead><tbody>' + "<tr><td>o</td></tr>".repeat(30) + "</tbody></table></div></div></td></tr>" : ""); }).join(""); };
 var table = function (id, name, n, cells, cls) { return '<div class="scroll"><table id="' + id + '" class="' + (cls || "") + '"><thead><tr><th data-key="a" data-mean="What it is" tabindex="0">' + name + "</th>" + Array.from({ length: cells || 2 }, function (_, i) { return '<th class="n" data-key="k' + i + '" tabindex="0">Column ' + i + "</th>"; }).join("") + "</tr></thead><tbody>" + rows(name, n, cells) + "</tbody></table></div>"; };
 var bar = function (title, line, buttons) { return '<div class="tbar">' + (title ? "<div><h3>" + title + "</h3>" + (line ? '<p class="say">' + line + "</p>" : "") + "</div>" : "<span></span>") + '<div class="tbar-r">' + buttons + "</div></div>"; };
 var button = function (what, words, on) { return '<button type="button" class="linkbtn" data-do="' + what + '"' + (on === undefined ? "" : ' aria-pressed="' + on + '"') + ">" + words + "</button>"; };
 function drawView() {
   $("view").innerHTML = '<section class="panel"><div class="panel-head"><div><h2 id="first">Sizes</h2><span class="small muted">What sold</span></div></div><p>Words</p><a href="#x" data-jump>Go to the styles</a><input id="box" value="' + S.typed + '"><div style="height: 500px">Bars</div>' + (S.before ? '<div class="split"><h3>One more</h3><p>Words</p></div>' : "") +
-    '<div class="split">' + bar("Styles that sold", "The styles behind these units, most sold first, with every word of a line that is longer than a phone.", button("all", S.all ? "Show top 20" : "Show all 100 styles") + button("xl", "Export to Excel")) + table("styles", "Style", S.all ? 100 : 20, 2, "pin1") + '<p>Under the table</p><div class="seg"><button>Under it</button></div></div>' +
+    '<div class="split">' + bar("Styles that sold", "The styles behind these units, most sold first, with every word of a line that is longer than a phone.", button("all", S.all ? "Show top 20" : "Show all 100 styles") + (S.many ? ["Most units first", "Most sales first", "Newest styles first", "By category"].map(function (w, i) { return button("sort" + i, w, S.many === "sort" + i); }).join("") + button("more", S.wide ? "Fewer columns in the table" : "More columns") : "") + button("xl", "Export to Excel")) + table("styles", "Style", S.all ? 100 : 20, 2, "pin1") + '<p>Under the table</p><div class="seg"><button>Under it</button></div></div>' +
     '<div class="split">' + bar("Season by season", "One season per line.", '<div class="seg">' + button("size", "Sizes", S.by === "size") + button("colour", "Colours", S.by === "colour") + "</div>" + button("xl2", "Export to Excel") + "<button hidden>Not now</button>") + table("seasons", "Season", 40, 12, "sr-wide") + "</div>" +
     '<div class="split"><h3>Short</h3><p>One line</p></div>' +
     '<div class="split"><h3>Two tables</h3>' + bar("", "", button("one", "Export one")) + table("one", "One", 30) + bar("", "", button("two", "Export two")) + table("two", "Two", 30) + "</div>" +
@@ -398,10 +398,15 @@ function drawView() {
 }
 var FIT = XBHubFit.watch({ view: $("view") });
 var place = XBHubPlace.make({ view: $("view"), band: $("top"), tabs: $("tabs"), bar: $("ctrls"), root: root, settle: FIT, pages: function () { return []; }, now: function () { return {}; }, onPick: function () {} });
-var ACTS = { all: function () { S.all = !S.all; }, size: function () { S.by = "size"; }, colour: function () { S.by = "colour"; } };
+// Export to Excel, as the page does it: the answer comes later, and is written as a line into the button's own toolbar.
+var ANSWER = ["", ""], write = function (b) { Promise.resolve().then(function () { var bar = b.closest(".tbar"), m = bar.querySelector("[data-xmsg]"); if (!m) { m = document.createElement("span"); m.className = "small muted"; m.style.flexBasis = "100%%"; m.setAttribute("role", "status"); m.setAttribute("data-xmsg", ""); if (ANSWER[1]) m.setAttribute("data-level", ANSWER[1]); bar.appendChild(m); } m.textContent = ANSWER[0]; }); };
+// The clock of the page: what waits for seconds comes when the test says so.
+var late = [], ahead = 0, soon = window.setTimeout, now = Date.now; window.setTimeout = function (f, ms) { return ms > 5000 ? late.push(f) : soon(f, ms); }; Date.now = function () { return now() + ahead; };
+var ACTS = { more: function () { S.wide = !S.wide; }, sort0: function () { S.many = "sort0"; }, sort1: function () { S.many = "sort1"; }, sort2: function () { S.many = "sort2"; }, sort3: function () { S.many = "sort3"; }, all: function () { S.all = !S.all; }, size: function () { S.by = "size"; }, colour: function () { S.by = "colour"; } };
 $("view").addEventListener("click", function (e) {
   if (e.target.closest("[data-jump]")) { e.preventDefault(); place.show(document.querySelector(".tbar h3")); return; }
   var b = e.target.closest("[data-do]"), t = e.target.closest("th[data-key]"); if (!b && !t) return;
+  if (b && b.getAttribute("data-do") === "xl") { pressed.push("xl"); write(b); return; }
   pressed.push(b ? b.getAttribute("data-do") : t.closest("table").id + " " + t.getAttribute("data-key")); if (b && ACTS[pressed[pressed.length - 1]]) ACTS[pressed[pressed.length - 1]](); place.hold(drawView);
 });
 $("view").addEventListener("change", function (e) { S.typed = e.target.value; place.after(drawView); });
@@ -450,6 +455,31 @@ job("side by side in a part", async function () { S.more = true; drawView(); awa
 job("the keyboard", async function () {
   await into("[data-row=Style20]", -3); var row = el("[data-row=Style20]"); row.focus({ preventScroll: true }); for (var i = 0; i < 4; i++) await frame(); var r = { seen: row.matches(":focus-visible"), row: top_(row) - titlesOf("styles").bottom };
   await into(".tbar .linkbtn", 10); var b = el(".tbar .linkbtn"); b.focus({ preventScroll: true }); for (i = 0; i < 4; i++) await frame(); r.button = top_(b) - Math.max.apply(null, [menuH()].concat(heads().map(function (h) { return h.bottom; }))); return r;
+});
+// Where the reader can read these words now: "" nowhere, else how far they end above the window's end.
+var readable = function (words) { var e = Array.from(document.querySelectorAll("#app *")).filter(function (x) { return x.textContent === words && !x.closest("[aria-hidden=true]"); }).pop(), q = e && box(e), at = q && document.elementFromPoint(q.left + 20, q.top + q.height / 2); return at && e.contains(at) && q.top >= menuH() && q.bottom <= innerHeight ? Math.round(innerHeight - q.bottom) : ""; };
+job("an answer in the toolbar", async function () {
+  var r = [], GOOD = ["Saved: Styles that sold.xlsx", "ok"], BAD = ["This app cannot save files. Open the page in a browser or on a computer to export. Reference: TEST-0000.", ""];
+  for (var answer of [GOOD, BAD]) for (var follows of [true, false]) {
+    S = Object.assign({}, FRESH); place.open(drawView); await frame(); ANSWER = answer;
+    await (follows ? into("[data-row=Style20]", 0) : into(".tbar h3", -30));
+    var row = follows ? "[data-row=Style24]" : "[data-row=Style1]", y = top_(row), one = { good: answer === GOOD, follows: follows, moved: [] }, step = function () { one.moved.push(top_(row) - y); };
+    await tap(follows ? inHead("Export to Excel") : el("[data-do=xl]")); step(); one.first = readable(answer[0]); one.left = $("view").textContent.indexOf(answer[0]) >= 0;
+    place.hold(drawView); await frame(); step(); one.drawn = readable(answer[0]);
+    ahead += 13000; late.splice(0).forEach(function (f) { f(); }); await frame(); step(); one.later = readable(answer[0]);
+    var other = el(row); y = top_(row); await tap(other); step(); one.pressed = readable(answer[0]);
+    ANSWER = ["", ""]; await tap(follows ? inHead("Export to Excel") : el("[data-do=xl]")); step(); one.none = document.querySelectorAll("#app > .hub-line .banner").length; r.push(one);
+  }
+  return r;
+});
+job("a swiped row of buttons", async function () {
+  S.many = "sort0"; drawView(); await frame(); await into("[data-row=Style20]", 0); var r = [], strip = function () { return seen(".hub-head-b")[0]; };
+  var sight = function (b) { var q = box(b), k = box(strip()); return q.left >= k.left - 1 && q.right <= k.right + 1; };
+  for (var words of ["By category", "Newest styles first", "More columns", "Fewer columns in the table"]) {
+    var b = inHead(words), k = strip(), fits = k.scrollWidth <= k.clientWidth + 1; k.scrollLeft += Math.max(0, box(b).right - box(k).right); await frame(); var left = k.scrollLeft, n = b.getAttribute("data-n");
+    await tap(b); var to = strip().querySelector('[data-n="' + n + '"]'); r.push({ fits: fits, sight: sight(to), by: words.indexOf("column") < 0 ? Math.abs(strip().scrollLeft - left) : 0 }); place.look(); await frame(); r.push({ fits: fits, sight: sight(strip().querySelector('[data-n="' + n + '"]')), by: 0 });
+  }
+  return r;
 });
 job("a jump link", async function () { el("[data-jump]").click(); await frame(); await frame(); return { under: top_(".tbar h3") - menuH(), heads: heads().map(function (h) { return h.title; }) }; });
 job("the page itself", async function () { var was = $("view").innerHTML.replace(/ style="[^"]*"/g, ""); await into("[data-row=Style20]", 0); return $("view").innerHTML.replace(/ style="[^"]*"/g, "") === was; });
@@ -567,6 +597,23 @@ class HeadingsFollow(unittest.TestCase):
             for title in ("Fee lines", "Fees", "Vouchers"):
                 self.assertNotIn(title, r["shut"])
             self.assertEqual(r["open"], "Fee lines")
+
+    def test_the_answer_to_a_press_moves_nothing_and_can_be_read(self):
+        for _, r in self.each("an answer in the toolbar"):
+            self.assertEqual([(x["good"], x["follows"]) for x in r], [(True, True), (True, False), (False, True), (False, False)])
+            for x in r:
+                self.assertEqual(x["moved"], [0] * 5, "the rows stay: %s" % x)
+                self.assertFalse(x["left"], "no line in the section")
+                self.assertEqual((x["first"], x["drawn"]), (0, 0), "at the window's end, also when the page is drawn again")
+                self.assertEqual(x["later"], "" if x["good"] else 0, "a good answer goes, what went wrong stays to be read")
+                self.assertEqual((x["pressed"], x["none"]), ("", 0), "until the next press")
+
+    def test_a_swiped_row_of_buttons_stays_where_it_was(self):
+        for where, r in self.each("a swiped row of buttons"):
+            self.assertEqual(r[0]["fits"], where not in ("phone", "half a screen"), "the row to swipe")
+            for x in r:
+                self.assertTrue(x["sight"], "the pressed button is in sight")
+                self.assertLessEqual(x["by"], 1)
 
     def test_a_part_that_opens_or_closes_moves_nothing(self):
         for _, r in self.each("a part is opened"):
