@@ -187,9 +187,12 @@ job("filters that stand in rows", async function () {
 });
 job("a pick gives the filters a second row", async function () {
   var fb = document.querySelector(".fb"), pick = $("pick"), grow = function () { place.hold(function () { fb.style.height = ""; draw(); }); }, seen = function () { return $("ctrls").getBoundingClientRect().bottom > 0; }, r = {};
-  fb.style.height = "50px"; place.look(); await to(400); r.one = seen(); pick.addEventListener("click", grow); pick.click(); await frame(); r.in_use = seen();
+  fb.style.height = "50px"; r.menu = [root.classList.contains("hub-rows") ? "rows" : "button"]; place.look(); r.menu.push(root.classList.contains("hub-rows") ? "rows" : "button"); await to(400); r.one = seen(); pick.addEventListener("click", grow); pick.click(); await frame(); r.in_use = seen();
   pick.removeEventListener("click", grow); fb.style.height = "50px"; place.look(); $("view").querySelector("tr[data-row]").click(); grow(); await frame(); r.not_in_use = seen();
-  await to(0); $("pick").click(); place.hold(draw); await frame(); r.at_the_top = [seen(), document.querySelector(".hub-menu-f").getAttribute("aria-expanded")]; await to(400); r.after_it = seen(); return r;
+  await to(0); $("pick").click(); place.hold(draw); await frame(); r.at_the_top = [seen(), document.querySelector(".hub-menu-f").getAttribute("aria-expanded")]; await to(400); r.after_it = seen();
+  // By the keyboard only: the arrow key opened the list, so no press was heard. The list closes and gives the focus back before the page is drawn.
+  $("view").querySelector("tr[data-row]").click(); fb.style.height = "50px"; place.look(); await to(450); fb.insertAdjacentHTML("beforeend", '<div class="fb-panel" tabindex="0"></div>'); var list = fb.lastChild; list.focus({ preventScroll: true });
+  list.addEventListener("keydown", function () { list.remove(); pick.focus({ preventScroll: true }); grow(); }); list.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); await frame(); r.by_key = [at("#ctrls") >= 0 && seen(), who()]; return r;
 });
 // Picked in the filters, then scrolled away: the page is drawn again, or the window gets another size.
 job("a pick, then away", async function () {
@@ -227,7 +230,7 @@ class OnTheScreen(unittest.TestCase):
     def setUpClass(cls):
         css = "".join(read(*p) for p in (("shared", "xb_dash_top.css"), ("shared", "xb_look.css"), ("hub", "hub_look.css"), ("hub", "hub_place.css")))
         page = PAGE % {"css": css, "js": read("hub", "hub_fit.js") + read("hub", "hub_place.js")}
-        sizes = (("laptop", 1280, 650), ("phone", 375, 812), ("short window", 1024, 360), ("half a screen", 700, 480))
+        sizes = (("laptop", 1280, 650), ("phone", 375, 812), ("short window", 1024, 360), ("half a screen", 700, 480), ("higher", 700, 560))      # higher: one row of filters stands under the tabs, three bring the Menu button
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             # One at a time: the focus is in one frame of a window only.
             got = [run_chrome(page, tmp, [size], size[0].split()[0])[0] for size in sizes]
@@ -317,18 +320,20 @@ class OnTheScreen(unittest.TestCase):
         self.assertEqual((r["again"], r["other"]), (False, False), "at the top they are in their own place, and another page starts without them")
 
     def test_the_filters_do_not_leave_the_reader_who_is_picking(self):
-        r = self.got["half a screen"]["a pick gives the filters a second row"]
-        self.assertEqual(r, {"one": True, "in_use": True, "not_in_use": False, "at_the_top": [True, "false"], "after_it": False})
+        for where in ("half a screen", "higher"):
+            r = self.got[where]["a pick gives the filters a second row"]
+            self.assertEqual(r, {"one": True, "in_use": True, "not_in_use": False, "at_the_top": [True, "false"], "after_it": False, "by_key": [True, "pick"], "menu": ["button", "button" if where == "half a screen" else "rows"]}, where)
 
     def test_after_a_pick_the_filters_stay_away_until_they_are_asked_for(self):
-        r = self.got["half a screen"]["a pick, then away"]
-        gone = [False] * 4      # scrolled away, looked at again, drawn again, another size of the window
-        self.assertEqual(r["top"], gone, "nobody pressed Filters")
-        self.assertEqual(r["under_the_menu"], [True, True] + gone, "picked where the filters still stood in their own place")
-        self.assertEqual((r["offered"], r["pressed"], r["stays"]), (True, [True, "pick"], True), "a press on Filters brings them, for more than one pick")
-        self.assertEqual(r["after_filters"], gone, "back at the top they are in their own place again")
-        self.assertEqual((r["one_row"], r["narrower"]), (True, False), "one row follows; when the window gets too narrow for that it leaves")
-        self.assertEqual(r["typing"], [True, True], "but never from under who is typing in it")
+        for where in ("half a screen", "higher"):
+            r = self.got[where]["a pick, then away"]
+            gone = [False] * 4      # scrolled away, looked at again, drawn again, another size of the window
+            self.assertEqual(r["top"], gone, "nobody pressed Filters")
+            self.assertEqual(r["under_the_menu"], [True, True] + gone, "picked where the filters still stood in their own place")
+            self.assertEqual((r["offered"], r["pressed"], r["stays"]), (True, [True, "pick"], True), "a press on Filters brings them, for more than one pick")
+            self.assertEqual(r["after_filters"], gone, "back at the top they are in their own place again")
+            self.assertEqual((r["one_row"], r["narrower"]), (True, False), "one row follows; when the window gets too narrow for that it leaves")
+            self.assertEqual(r["typing"], [True, True], "but never from under who is typing in it")
 
     def test_filters_in_one_row_follow_as_before(self):
         for where in ("laptop", "phone", "short window"):

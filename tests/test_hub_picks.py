@@ -137,8 +137,8 @@ let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => {
   const press = (to) => { const k = picked(); P.fromHome(k.state, k.top, Object.assign({ month: job.month }, to)); return k; };
   const out = { buttons: {}, before: { speed: speed(picked().state), top: top(picked().top) }, units, days: [iso(p.from), iso(p.to)], picked: picked(), pages: {} };
   H.homeAttention(alerts).items.forEach((a) => {
-    const to = P.OPENS[a.page], k = press(Object.assign({}, to, a.from ? { from: T.dayNum(a.from), to: T.dayNum(a.to) } : {}));
-    out.buttons[a.kind] = { open: a.open, to, count: a.count, counts: a.counts, state: k.state, speed: speed(k.state), top: top(k.top), issues: issues(k.state) };
+    const to = P.OPENS[a.page], k = press(Object.assign({}, to, a.month ? { month: a.month } : {}, a.from ? { from: T.dayNum(a.from), to: T.dayNum(a.to) } : {}));
+    out.buttons[a.kind] = { open: a.open, title: a.title, costMoved: feed.months.some((x) => x.month === k.state.month && !!x.costMoved), to, count: a.count, counts: a.counts, state: k.state, speed: speed(k.state), top: top(k.top), issues: issues(k.state) };
   });
   [['buying', 'seasons'], ['sales', 'items'], ['sales', 'top'], ['sales', 'stores']].forEach(([page, sub]) => { out.pages[sub] = press({ page, sub }); });
   process.stdout.write(JSON.stringify(out));
@@ -152,6 +152,7 @@ class HomeButtons(unittest.TestCase):
         raw = l3.load_fixture()
         raw["state"] = l3.build_state(raw["item_days"], raw["stock_ledger"])
         feed = json.loads((ROOT / "tests" / "fixtures" / "hub_metrics.fake.fixture").read_text(encoding="utf-8"))["main"]["feed"]
+        feed["months"][0]["changed_since_final"] = {"checked": True, "documents": 0, "cost": {"documents": 3, "then": 100.10, "now": 98.05, "change": -2.05}}
         p = subprocess.run(["node", "-e", HOME, "-", str(ROOT), str(l3.MODULE)], input=json.dumps({"raw": raw, "feed": feed, "month": "2026-11"}),
                            capture_output=True, text=True, encoding="utf-8", timeout=60)
         if p.returncode:
@@ -162,6 +163,7 @@ class HomeButtons(unittest.TestCase):
     def test_every_button_is_here(self):
         self.assertEqual({k: (b["open"], b["to"]) for k, b in self.buttons.items()}, {
             "lost_demand": ("Open Buying", {"page": "buying", "sub": "speed"}), "stock": ("Open Top sellers", {"page": "sales", "sub": "top"}),
+            "cost_moved": ("Open Data issues", {"page": "sales", "sub": "issues"}),
             "data_checks": ("Open Data issues", {"page": "sales", "sub": "issues"}), "files": ("Open Data issues", {"page": "sales", "sub": "issues"})})
 
     def test_open_buying_shows_the_count_that_home_names(self):
@@ -178,6 +180,12 @@ class HomeButtons(unittest.TestCase):
     def test_open_data_issues_shows_the_count_that_home_names(self):
         self.assertEqual(self.buttons["data_checks"]["issues"], self.buttons["data_checks"]["counts"])
         self.assertEqual(self.buttons["files"]["issues"], self.buttons["data_checks"]["counts"])
+
+    def test_open_data_issues_of_a_moved_cost_opens_the_month_that_home_names(self):
+        b = self.buttons["cost_moved"]
+        self.assertIn("Oct 2026", b["title"])
+        self.assertEqual((b["state"]["month"], b["state"]["platform"], b["costMoved"]), ("2026-10", "all", True))
+        self.assertEqual(self.buttons["data_checks"]["state"]["month"], "2026-11", "the other lines are of the running month")
 
     def test_only_the_page_that_opens_starts_again(self):
         was = self.got["picked"]
