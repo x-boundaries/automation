@@ -47,6 +47,7 @@ let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => {
       }
       if (c.fn === 'order_list') { const r = V.askOrder(c.r, c.level); return { r, bytes: new TextEncoder().encode(JSON.stringify(r)).length }; }
       if (c.fn === 'order_words') return V.orderWords(B.orderSuggestion(model, d.ac1, d.btIndex, state, c.noPo ? null : d.purchasing, c.opts));
+      if (c.fn === 'order') return B.orderSuggestion(model, d.ac1, d.btIndex, state, d.purchasing, c.opts);
       if (c.fn === 'order_styles') return V.orderStyles(c.styles);
       if (c.fn === 'rows') return view.sizeRows(d, pick, c.by, {}, V.period(V.sizePeriods(d), pick.period));
       return { error: 'unknown call' };
@@ -58,6 +59,12 @@ let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => {
 
 def words(h):
     return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", h))).strip()
+
+
+# The page's channel pick "Both stores": the only one the old AutoCount, and so an order for 27SS, can be worked out for (#292 row 136).
+SHOPS = ["mg_pos", "jbm_pos"]
+SHOPS_LINE = "This is the shops' order only, from their sales in 26SS. The online shops sell from the same stock and open orders, so all channels together may need more."
+TOO_HIGH = "This figure can be too high: an item that was in stock for only a few days counts as if it sold like that all season. Do not order from it yet."
 
 
 class BuyingViews(unittest.TestCase):
@@ -202,7 +209,10 @@ class BuyingViews(unittest.TestCase):
     def test_an_old_season_says_it_has_no_channel(self):
         old = [p for p in self.run_(dict(fn="periods"))[0]["sizes"] if "season" in p][0]
         h = words(self.run_(dict(fn="sizes", s={"period": old["value"], "channels": ["mg_pos"], "channelLabel": "MG store"}))[0])
-        self.assertIn("all channels (the old AutoCount did not record the channel)", h)
+        self.assertIn("the shops only (the old AutoCount holds no online or wholesale sales)", h)
+        self.assertIn("Old AutoCount before that, the shops only.", h)
+        self.assertIn("This season comes from the old AutoCount (AC1), as sold, for the shops only.", h)
+        self.assertNotIn("all channels", h)
         self.assertIn("MG store", h, "the new book's seasons still follow the channel")
 
     def test_a_long_list_of_sizes_starts_short_and_says_what_is_left_out(self):
@@ -241,7 +251,7 @@ class BuyingViews(unittest.TestCase):
     def test_ask_claude_can_read_all_four_views_as_they_open(self):
         raw, order = self.full_size(), {"target": "27SS", "growthPct": 0}
         views = ("seasons", "speed", "stock", "forecast")
-        got = dict(zip(views, self.run_(*[dict(fn="ask", view=v, order=order) for v in views], raw=raw)))
+        got = dict(zip(views, self.run_(*[dict(fn="ask", view=v, order=order, s={"channels": SHOPS} if v == "forecast" else {}) for v in views], raw=raw)))
         for v, g in got.items():
             self.assertNotIn("error", g, v)
             self.assertLessEqual(g["bytes"], g["max"], v)
@@ -258,29 +268,57 @@ class BuyingViews(unittest.TestCase):
         self.assertAlmostEqual(sum(x["need"] for x in styles["styles"]) + styles["styles_left_out"]["need"], styles["totals"]["need"], delta=0.02, msg="the styles add up to the order")
         self.assertEqual(styles["mix"]["of"], "brands", "Claude reads that the figure is every brand added up")
         self.assertNotIn("too low to order", json.dumps(styles))
-        self.assertEqual((styles["base"]["source"], styles["baseNote"]), ("AC1", "26SS sales look like the shops only, not online or wholesale, so this order may be too low."), "Claude reads the card's words")
+        self.assertEqual((styles["base"]["source"], styles["baseNote"]), ("AC1", SHOPS_LINE), "Claude reads the card's words")
         seasons = got["seasons"]["r"]
         for s in seasons["season_history"]["seasons"]:
             self.assertAlmostEqual(sum(x["units"] for x in s["rows"]) + (s["sizes_left_out"] or {"units": 0})["units"], s["total"], delta=0.02)
         self.assertTrue(any(s["sizes_left_out"] for s in seasons["season_history"]["seasons"]))
         self.assertTrue(seasons["size_split"]["sizes_left_out"])
 
-    def test_the_excel_files_of_an_order_say_shops_only_whenever_the_card_does(self):
+    def test_ask_claude_reads_why_there_is_no_order_figure(self):
+        # The page opens on 27SS and all channels. The reading then holds the reason and no number of units to order.
+        got = self.run_(dict(fn="ask", view="forecast", order={"target": "27SS", "growthPct": 0}), raw=self.full_size())[0]
+        o = got["r"]["order_suggestion"]
+        self.assertFalse(o["available"])
+        self.assertTrue(o["reason"].startswith("No order figure for 27SS with this channel pick. "), o["reason"])
+        self.assertEqual((o["rows"], o["styles"], o["sizes_left_out"], o["styles_left_out"]), ([], [], None, None))
+        for k in ("totals", "demand", "mix", "spare", "base"):
+            self.assertNotIn(k, o)
+
+    def test_ask_claude_reads_that_an_order_from_the_new_book_can_be_too_high(self):
+        o = self.run_(dict(fn="ask", view="forecast", order={"target": "27FW", "growthPct": 0}), raw=self.full_size())[0]["r"]["order_suggestion"]
+        self.assertEqual((o["base"]["source"], o["baseNote"]), ("AC2", TOO_HIGH))
+        self.assertIn(TOO_HIGH, o["notes"])
+
+    def test_the_excel_files_of_an_order_say_what_the_card_says(self):
         # The page puts these words on the card, and over the rows of its two Excel files (by size, by style).
-        line = "26SS sales look like the shops only, not online or wholesale, so this order may be too low."
-        one = {"brand": "FAKEBRAND"}
-        every, brand, no_po, newer = self.run_(dict(fn="order_words", opts={"target": "27SS"}), dict(fn="order_words", opts={"target": "27SS", "filter": one}),
-                                               dict(fn="order_words", noPo=True, opts={"target": "27SS", "filter": one}), dict(fn="order_words", opts={"target": "27FW", "filter": one}), raw=self.full_size())
+        one, old = {"brand": "FAKEBRAND"}, {"target": "27SS", "channels": SHOPS}
+        every, brand, no_po, newer = self.run_(dict(fn="order_words", opts=old), dict(fn="order_words", opts=dict(old, filter=one)),
+                                               dict(fn="order_words", noPo=True, opts=dict(old, filter=one)), dict(fn="order_words", opts={"target": "27FW", "filter": one}), raw=self.full_size())
         for got in (every, brand, no_po, newer):
             self.assertNotIn("error", got)
         self.assertTrue(every["lead"].startswith("All brands together: "), every)
-        self.assertEqual((len(every["notes"]), every["notes"][0]), (2, line), "the sum of the brands is still explained, after it")
+        self.assertEqual((len(every["notes"]), every["notes"][0]), (2, SHOPS_LINE), "the sum of the brands is still explained, after it")
         self.assertRegex(brand["lead"], r"^Order [\d,]+ units for 27SS$")
         self.assertRegex(no_po["lead"], r"^Target demand [\d,]+ units for 27SS$")
-        for got in (every, brand, no_po):
+        for got, target, line in ((every, "27SS", SHOPS_LINE), (brand, "27SS", SHOPS_LINE), (no_po, "27SS", SHOPS_LINE), (newer, "27FW", TOO_HIGH)):
+            self.assertEqual(got["notes"][0], line)
             self.assertEqual(got["sizesFile"], {"title": got["lead"], "lines": got["notes"]}, "the file by size says what the card says")
-            self.assertEqual(got["stylesFile"], {"title": "Order for 27SS, by style", "lines": [line]})
-        self.assertEqual((newer["notes"], newer["sizesFile"], newer["stylesFile"]), ([], None, None), "a base from the new AutoCount needs no such line")
+            self.assertEqual((got["stylesFile"]["title"], got["stylesFile"]["lines"][0]), ("Order for %s, by style" % target, line))
+        self.assertEqual([len(got["stylesFile"]["lines"]) for got in (every, brand, no_po, newer)], [2, 1, 1, 1], "a few styles are all in the file")
+
+    def test_the_excel_file_by_style_says_what_is_not_in_it(self):
+        # Row 145: it holds the 30 styles on the screen, so its order column does not add up to the order by itself.
+        opts = {"target": "27SS", "channels": SHOPS}
+        said, r, no_po = self.run_(dict(fn="order_words", opts=opts), dict(fn="order", opts=opts), dict(fn="order_words", noPo=True, opts=opts), raw=self.full_size())
+        line = said["stylesFile"]["lines"][1]
+        m = re.fullmatch(r"This file holds the 30 styles with the most to order\. The other ([\d,]+) styles come to ([\d,]+) units to order\.", line)
+        self.assertTrue(m, line)
+        more, units = (int(x.replace(",", "")) for x in m.groups())
+        listed = self.run_(dict(fn="order_styles", styles=r["styles"]))[0]["shown"]
+        self.assertEqual((len(listed), len(listed) + more, sum(x["need"] for x in listed) + units), (30, len(r["styles"]), r["totals"]["need"]))
+        self.assertGreater(units, 0)
+        self.assertEqual(no_po["stylesFile"]["lines"][1], "This file holds the 30 largest of %s styles." % format(len(r["styles"]), ","), "no order worked out, so no units to name")
 
     def test_a_long_order_for_ask_claude_lists_what_to_order_first_and_shrinks_until_it_fits(self):
         # 100 sizes and 100 styles: the ones to order are those that sell least, so only the order can bring them first.
@@ -312,7 +350,7 @@ class BuyingViews(unittest.TestCase):
 
     def test_ask_claude_reads_a_short_list_whole(self):
         order = {"target": "27SS", "growthPct": 0}
-        stock, forecast, seasons, low = self.run_(*[dict(fn="ask", view=v, order=order, s={"brand": "FAKEBRAND"}, **k) for v, k in (("stock", {}), ("forecast", {}), ("seasons", {}), ("forecast", {"level": 3}))])
+        stock, forecast, seasons, low = self.run_(*[dict(fn="ask", view=v, order=order, s={"brand": "FAKEBRAND", "channels": SHOPS}, **k) for v, k in (("stock", {}), ("forecast", {}), ("seasons", {}), ("forecast", {"level": 3}))])
         self.assertIsNone(stock["r"]["stock_and_pos"]["sizes_left_out"])
         o = forecast["r"]["order_suggestion"]
         self.assertEqual((o["sizes_left_out"], o["styles_left_out"]), (None, None))

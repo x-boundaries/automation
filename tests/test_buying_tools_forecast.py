@@ -28,7 +28,17 @@ from scripts import autocount_stock_analysis as writer  # noqa: E402
 import test_sales_margin_desk_buying_tools as l3  # noqa: E402
 
 MODULE = l3.MODULE
-SHOPS_ONLY = "%s sales look like the shops only, not online or wholesale, so this order may be too low."
+# The old AutoCount holds the two shops together and nothing else, so an order that starts from it (27SS) is worked out for
+# this pick only (#292 row 136). An order that starts from the new book (27FW) is worked out for every pick.
+SHOPS = ["mg_pos", "jbm_pos"]
+SHOP_POOLS = ["retail_network", "outlets"]
+SHOPS_ONLY = "This is the shops' order only, from their sales in %s. The online shops sell from the same stock and open orders, so all channels together may need more."
+TOO_HIGH = "This figure can be too high: an item that was in stock for only a few days counts as if it sold like that all season. Do not order from it yet."
+
+
+def picked_shops(opts):
+    """The opts of an order, with both shops picked when it starts from the old AutoCount and names no channels."""
+    return dict({"channels": SHOPS} if opts.get("target") == "27SS" else {}, **opts)
 
 # Node driver: {raw, calls}; each call parses the files, applies the L8 rule unless told not to, and runs one tool.
 DRIVER = r"""
@@ -233,6 +243,17 @@ class StockAndOrderTests(unittest.TestCase):
     def setUpClass(cls):
         cls.raw = l3.load_fixture()
         cls.raw["state"] = l3.build_state(cls.raw["item_days"], cls.raw["stock_ledger"])
+        cls.shops = cls.in_the_shops(cls.raw)
+
+    @staticmethod
+    def in_the_shops(raw, more=()):
+        """The same files with the stock of the online place at a shop, so an order for the shops has stock to take off."""
+        raw = copy.deepcopy(raw)
+        ledger = raw["stock_ledger"]
+        ledger["moves"] = [[d, c, "RN1" if loc == "ES1" else loc, q, k] for d, c, loc, q, k in ledger["moves"] + list(more)]
+        ledger["sale_locations"]["marketplace"] = "RN1"
+        raw["state"] = l3.build_state(raw["item_days"], ledger)
+        return raw
 
     def call(self, *calls, raw=None):
         out = run_node(raw or self.raw, list(calls))
@@ -242,14 +263,15 @@ class StockAndOrderTests(unittest.TestCase):
         return out
 
     def order(self, opts=None, raw=None, **kw):
-        return self.call(dict({"fn": "order", "opts": dict({"filter": {"brand": "FAKEBRAND"}}, **(opts or {}))}, **kw), raw=raw)[0]
+        return self.call(dict({"fn": "order", "opts": picked_shops(dict({"filter": {"brand": "FAKEBRAND"}}, **(opts or {})))}, **kw), raw=raw or self.shops)[0]
 
-    def sizes_now(self, pools=None):
+    def sizes_now(self, pools=None, raw=None):
         """Stock now and open PO units by size, summed in Python from the fake files."""
-        attrs = l3.index_attrs(self.raw)
-        all_pools = [p["id"] for p in self.raw["state"]["pools"]]
+        raw = raw or self.raw
+        attrs = l3.index_attrs(raw)
+        all_pools = [p["id"] for p in raw["state"]["pools"]]
         stock, po = {}, {}
-        for code, rows in l3.state_rows(self.raw, pools or all_pools).items():
+        for code, rows in l3.state_rows(raw, pools or all_pools).items():
             a = attrs.get(code)
             if not a or a["brand"] != "FAKEBRAND":
                 continue
@@ -291,7 +313,8 @@ class StockAndOrderTests(unittest.TestCase):
         rows = by_key(out["rows"])
         self.assertEqual(round(sum(r["pct"] for r in out["rows"]), 1), 100.0)
         self.assertEqual(out["totals"]["pct"], 100.0)
-        stock, po = self.sizes_now()
+        stock, po = self.sizes_now(SHOP_POOLS, self.shops)
+        self.assertGreater(sum(stock.values()), 0)
         for k, r in rows.items():
             self.assertAlmostEqual(r["demand"], demand.get(k, 0), places=9)
             self.assertAlmostEqual(r["pct"], demand.get(k, 0) / 60 * 100, delta=0.1)
@@ -334,7 +357,7 @@ class StockAndOrderTests(unittest.TestCase):
         self.assertIn("Open PO units are not available, so the need per size is not worked out.", out["notes"])
 
     def test_no_base_season_says_so(self):
-        out = self.order({"target": "27SS"}, raw=dict(self.raw, ac1=None))
+        out = self.order({"target": "27SS"}, raw=dict(self.shops, ac1=None))
         self.assertFalse(out["available"])
         self.assertIn("No base season with data for 27SS", out["reason"])
         self.assertEqual(out["rows"], [])
@@ -346,52 +369,124 @@ class StockAndOrderTests(unittest.TestCase):
                         {"fn": "order", "opts": {"target": "27SS", "growthPct": -101}, "expectError": True})
         self.assertEqual([o["error"] for o in out], ["target_past", "season", "growth", "growth"])
 
-    def test_ac1_base_says_it_looks_like_the_shops_only_at_every_channel_pick(self):
-        # #292 row 136: the old AutoCount looks like the shops only (one month of it is checked), so the words claim no more.
-        # The line shows at every channel pick; the old "the need may read high" claim is gone.
-        for channels in (None, ["marketplace"], ["mg_pos", "jbm_pos"], ["other"]):
+    # What each pick says when the season it would start from is held for the shops only.
+    NO_CHANNEL = "No order figure for %s with this channel pick. It would start from the sales of 26SS (Feb to Jul 2026), and for those months we hold the shops only. " \
+                 "Shopee, Lazada, Shopify and wholesale are held from August 2026. Pick Both stores to see what the shops need."
+    ONE_SHOP = "No order figure for one shop. The sales of 26SS (Feb to Jul 2026) are held for the two shops together. Pick Both stores."
+    # The page's seven channel picks, and two that only Ask Claude can make.
+    PICKS = [(None, "channel"), (["marketplace"], "channel"), (["shopify"], "channel"), (SHOPS, None), (["mg_pos"], "shop"), (["jbm_pos"], "shop"), (["other"], "channel"),
+             (["marketplace"] + SHOPS, "channel"), (SHOPS[::-1], None)]
+
+    def test_an_order_from_the_old_book_is_for_both_stores_only(self):
+        # #292 row 136: the old AutoCount holds the two shops together. Any other pick got the shops' figure as its own.
+        for channels, why in self.PICKS:
             out = self.order({"target": "27SS", "channels": channels})
-            self.assertEqual(out["base"]["source"], "AC1", channels)
-            line = SHOPS_ONLY % out["base"]["season"]
-            self.assertEqual(out.get("baseNote"), line, channels)
-            self.assertEqual(out["notes"].count(line), 1, channels)
-            self.assertEqual({i["name"]: i["value"] for i in out["inputs"]}["Channels"], "looks like shops only (old AutoCount)", channels)
-            self.assertFalse(any("may not cover every channel" in n for n in out["notes"]), channels)
-            self.assertFalse(any("may read high" in n for n in out["notes"]), channels)
-        # An AC2 base carries no AC1 note.
-        ac2 = self.order({"target": "27FW"})
-        self.assertEqual(ac2["base"]["source"], "AC2")
-        self.assertIsNone(ac2.get("baseNote", "missing"))
-        self.assertNotIn("shops only", json.dumps(ac2))
-        self.assertEqual({i["name"]: i["value"] for i in ac2["inputs"]}["Channels"], "all channels")
+            self.assertEqual(out["available"], why is None, channels)
+            if why:
+                self.assertEqual(out["reason"], self.ONE_SHOP if why == "shop" else self.NO_CHANNEL % "27SS", channels)
+                self.assertEqual((out["rows"], out["styles"], out["inputs"], out["notes"], "totals" in out, "demand" in out), ([], [], [], [], False, False), channels)
+            else:
+                self.assertEqual((out["base"]["season"], out["base"]["source"], out["baseNote"]), ("26SS", "AC1", SHOPS_ONLY % "26SS"), channels)
+                self.assertEqual(out["notes"].count(SHOPS_ONLY % "26SS"), 1, channels)
+                self.assertEqual({i["name"]: i["value"] for i in out["inputs"]}["Channels"], "both stores together (the old AutoCount holds the shops only)", channels)
+        # A season of autumn runs over the new year; the current season is worked out the same way.
+        now = self.order({"target": "26FW", "channels": None}, raw=self.whole_autumn())
+        self.assertIn("It would start from the sales of 25FW (Aug 2025 to Jan 2026), and", now["reason"])
+
+    def whole_autumn(self):
+        """The old book without its gap in 25FW."""
+        ac1 = copy.deepcopy(self.shops["ac1"])
+        ac1["months"], ac1["gaps"] = ac1["months"] + ac1["gaps"], []
+        return dict(self.shops, ac1=ac1)
+
+    def held_to(self, close):
+        """The files as they are on a later day: one item sold online every month, and the stock file up to that day."""
+        months = ["2026-%02d-05" % m for m in (8, 9, 10, 11, 12)] + ["2027-%02d-05" % m for m in (1, 2, 3, 4, 5)]
+        return l3.small_raw(self.raw, [(d, "FKA100-RED-S", 4) for d in months if d <= close], [["2026-07-03", "FKA100-RED-S", "ES1", 500, "OPEN"]], close)
+
+    def test_the_new_book_takes_over_on_the_day_the_page_names(self):
+        # 27SS has 181 days, so the new book holds half of them on 2 May 2027. Nothing has to be switched.
+        ready = " From about 2 May 2027 this page gives 28SS for every channel by itself."
+        today = self.order({"target": "28SS", "channels": None})
+        self.assertEqual(today.get("reason"), self.NO_CHANNEL % "28SS" + ready)
+        self.assertEqual(self.order({"target": "28SS", "channels": ["jbm_pos"]})["reason"], self.ONE_SHOP + ready)
+        before, after = self.held_to("2027-05-01"), self.held_to("2027-05-02")
+        for channels in (None, ["marketplace"]):
+            self.assertEqual(self.order({"target": "28SS", "channels": channels}, raw=before)["reason"], self.NO_CHANNEL % "28SS" + ready, channels)
+            out = self.order({"target": "28SS", "channels": channels}, raw=after)
+            self.assertTrue(out["available"], out.get("reason"))
+            self.assertEqual((out["base"]["season"], out["base"]["source"], out["base"]["running"], out["base"]["heldDays"]), ("27SS", "AC2", True, 91), channels)
+        stores = [self.order({"target": "28SS", "channels": SHOPS}, raw=raw)["base"] for raw in (before, after)]
+        self.assertEqual([(b["season"], b["source"]) for b in stores], [("26SS", "AC1"), ("27SS", "AC2")])
+        # The season that 27SS starts from is over, so it never gets a figure for every channel and no day is named.
+        for raw in (None, self.held_to("2026-09-30")):
+            self.assertNotIn("From about", self.order({"target": "27SS", "channels": None}, raw=raw)["reason"])
+
+    def test_july_in_the_new_book_does_not_move_an_order_that_starts_from_the_old_one(self):
+        # Both books hold July 2026. A season comes from one book, so those rows are never counted on top.
+        raw = copy.deepcopy(self.shops)
+        d = raw["item_days"]
+        day = d["row_fields"].index("day")
+        d["data_from"] = "2026-07-03"
+        d["rows"] = [[v + 29 if i == day else v for i, v in enumerate(r)] for r in d["rows"]]
+        plain = self.order({"target": "27SS"}, raw=raw)
+        mg = [c["name"] for c in d["channels"]].index("mg_pos")
+        d["rows"] = [[10, mg] + r[2:] for r in d["rows"][:5]] + d["rows"]
+        out = self.order({"target": "27SS"}, raw=raw)
+        self.assertEqual((out["base"], out["totals"], out["rows"]), (plain["base"], plain["totals"], plain["rows"]))
+        self.assertEqual(out["base"]["source"], "AC1")
+
+    def test_an_order_from_the_new_book_says_it_can_be_too_high(self):
+        # #292 row 175 is a build of its own; until then the page says that this is not a figure to order from.
+        opts = {"target": "27FW", "filter": {"brand": "FAKEBRAND"}}
+        for channels in (None, ["marketplace"]):
+            out, draft = self.call({"fn": "order", "opts": dict(opts, channels=channels)}, {"fn": "draft", "opts": dict(opts, channels=channels), "title": "x"})
+            self.assertEqual((out["base"]["source"], out["baseNote"], out["notes"].count(TOO_HIGH)), ("AC2", TOO_HIGH, 1), channels)
+            self.assertNotIn("shops' order only", json.dumps(out))
+            self.assertEqual((draft["text"].split("\n")[1], draft["text"].count(TOO_HIGH)), (TOO_HIGH, 1), "the copied draft says it before its first figure, once")
+        self.assertEqual({i["name"]: i["value"] for i in self.order({"target": "27FW"})["inputs"]}["Channels"], "all channels")
+        # An order from the old book is not stretched, so it does not say so.
+        self.assertNotIn("too high", json.dumps(self.order({"target": "27SS"})))
+
+    def test_nothing_says_that_the_old_book_is_not_understood(self):
+        # It is proven now, so the words claim it: no "looks like", no "unknown", no "cannot be split by channel".
+        said = json.dumps([self.order({"target": "27SS"})] + self.call({"fn": "split"}, {"fn": "draft", "opts": {"target": "27SS", "channels": SHOPS}, "title": "x"}, raw=self.shops))
+        self.assertNotRegex(said, "(?i)looks? like|channel mix|cannot be split")
+        self.assertIn("no stock data before go-live; the shops only", said)
 
     def test_the_shops_only_line_names_the_season_the_order_starts_from(self):
-        ac1 = json.loads(json.dumps(self.raw["ac1"]))
+        ac1 = json.loads(json.dumps(self.shops["ac1"]))
         ac1["months"] = ["%d%s" % (int(m[:4]) - 1, m[4:]) for m in ac1["months"]]
         for k in ("gaps", "partial_months"):
             ac1[k] = ["%d%s" % (int(m[:4]) - 1, m[4:]) for m in ac1.get(k, [])]
-        out = self.order({"target": "27SS"}, raw=dict(self.raw, ac1=ac1))
+        out = self.order({"target": "27SS"}, raw=dict(self.shops, ac1=ac1))
         self.assertEqual((out["base"]["season"], out["base"]["source"]), ("25SS", "AC1"))
         self.assertEqual(out["baseNote"], SHOPS_ONLY % "25SS")
 
     def test_the_copied_draft_says_shops_only_too(self):
-        text = self.call({"fn": "draft", "opts": {"target": "27SS"}, "title": "x"})[0]["text"]
-        self.assertIn("- " + SHOPS_ONLY % "26SS", text.split("\n"))
-        self.assertIn("- Channels: looks like shops only (old AutoCount)", text.split("\n"))
-        self.assertNotIn("all channels", text)
+        text = self.call({"fn": "draft", "opts": {"target": "27SS", "channels": SHOPS, "filter": {"brand": "FAKEBRAND"}}, "title": "x"}, raw=self.shops)[0]["text"]
+        self.assertEqual((text.split("\n")[1], text.count(SHOPS_ONLY % "26SS")), (SHOPS_ONLY % "26SS", 1), "before its first figure, once")
+        self.assertIn("- Channels: both stores together (the old AutoCount holds the shops only)", text.split("\n"))
+        self.assertNotIn("- Channels: all channels", text)
+        self.assertEqual(self.call({"fn": "draft", "opts": {"target": "27SS"}, "title": "x"})[0]["text"], "", "no figure, so no draft")
 
-    def test_ac1_base_with_one_channel_says_it_cannot_be_split(self):
-        out = self.order({"target": "27SS", "channels": ["marketplace"]})
-        self.assertIn("AC1 cannot be split by channel, so the base is AC1's whole total although marketplace is picked.", out["notes"])
-        self.assertFalse(any("AC1 cannot be split by channel" in n for n in self.order({"target": "27SS"})["notes"]))
+    def test_a_channel_pick_says_that_open_orders_are_for_the_whole_company(self):
         # G2 r1 L3: company-wide open POs against one channel's demand may read low; said so.
-        self.assertIn("Open PO units are company-wide (a PO has no channel), so with marketplace picked they may cover other channels too and the need may read low.", out["notes"])
-        self.assertFalse(any("may cover other channels" in n for n in self.order({"target": "27SS"})["notes"]))
+        self.assertIn("Open PO units are company-wide (a PO has no channel), so with marketplace picked they may cover other channels too and the need may read low.",
+                      self.order({"target": "27FW", "channels": ["marketplace"]})["notes"])
+        self.assertTrue(any("may cover other channels" in n for n in self.order({"target": "27SS"})["notes"]))
+        self.assertFalse(any("may cover other channels" in n for n in self.order({"target": "27FW"})["notes"]))
 
     def test_a_channel_with_no_stock_pool_shows_stock_and_need_as_n_a(self):
         # G2 r1 M1: "other" (wholesale and the rest) sells from no pool. Stock now must not read 0 by omission
         # and the suggestion must not ignore the units on hand: both are n/a, with the reason.
-        everything = self.order({"target": "27SS"})
+        # The old book holds no sales of such a channel, so this is an order that starts from the new one, where it sold 8 of an item.
+        raw = copy.deepcopy(self.raw)
+        d = raw["item_days"]
+        codes, f = [r[d["item_fields"].index("code")] for r in d["items"]], d["row_fields"]
+        sale = dict({k: 0 for k in f}, day=40, channel=[c["name"] for c in d["channels"]].index("other"), item=codes.index("FKA100-RED-S"), units=8)
+        d["rows"].append([sale[k] for k in f])
+        everything = self.order({"target": "27FW"}, raw=raw)
         self.assertGreater(everything["totals"]["stock"], 0)
         st = self.call({"fn": "stock", "opts": {"filter": {"brand": "FAKEBRAND"}, "channels": ["other"]}})[0]
         self.assertEqual((st["stockCounted"], st["pools"], st["noPoolChannels"]), (False, [], ["other"]))
@@ -399,8 +494,9 @@ class StockAndOrderTests(unittest.TestCase):
         self.assertTrue(st["rows"] and all(r["stock"] is None for r in st["rows"]))
         self.assertEqual(st["totals"]["open"], everything["totals"]["open"])     # open POs stay company-wide
         self.assertTrue(st["notes"][0].startswith("Stock now is not counted (n/a): other sells from no stock pool"))
-        out = self.order({"target": "27SS", "channels": ["other"]})
+        out = self.order({"target": "27FW", "channels": ["other"]}, raw=raw)
         self.assertTrue(out["available"])
+        self.assertGreater(round(out["demand"]), 0)
         self.assertFalse(out["stockCounted"])
         self.assertIsNone(out["totals"]["stock"])
         self.assertIsNone(out["totals"]["need"])
@@ -415,13 +511,13 @@ class StockAndOrderTests(unittest.TestCase):
         self.assertEqual(mix["totals"]["stock"], sum(self.sizes_now(["esales"])[0].values()))
         self.assertIn("other sells from no stock pool in the stock file, so stock now counts only the pools of the other picked channels.", mix["notes"])
         # The draft text carries n/a, never a blank or 0.
-        text = self.call({"fn": "draft", "opts": {"target": "27SS", "filter": {"brand": "FAKEBRAND"}, "channels": ["other"]}, "title": "x"})[0]["text"]
-        self.assertTrue(any(line.startswith("Total\t100.0\t60\tn/a\t") and line.endswith("\tn/a") for line in text.split("\n")), text)
+        text = self.call({"fn": "draft", "opts": {"target": "27FW", "filter": {"brand": "FAKEBRAND"}, "channels": ["other"]}, "title": "x"}, raw=raw)[0]["text"]
+        self.assertTrue(any(line.startswith("Total\t100.0\t%d\tn/a\t" % round(out["demand"])) and line.endswith("\tn/a") for line in text.split("\n")), text)
 
     def test_one_size_items_get_one_row_with_the_whole_demand(self):
         # G2 r1 M2: no size anywhere, so no size split. The whole target demand is one "(no size)" row at
         # 100%, against all the stock and open PO units; never a 0 order with a 0.0% split.
-        raw = copy.deepcopy(self.raw)
+        raw = copy.deepcopy(self.shops)
         f = raw["index"]["item_fields"]
         for it in raw["index"]["items"]:
             if it[f.index("brand")] == "FAKEBRAND":
@@ -447,7 +543,7 @@ class StockAndOrderTests(unittest.TestCase):
 
     def test_a_zero_order_says_why_and_the_growth_that_makes_an_order(self):
         # Owner UAT 11 Dec 2026 (#246): growth 10 left the order at 0 with no reason given.
-        stock, po = self.sizes_now()
+        stock, po = self.sizes_now(SHOP_POOLS, self.shops)
         totals = {}
         for growth in (0, 10):
             out = self.order({"target": "27SS", "growthPct": growth})
@@ -466,18 +562,17 @@ class StockAndOrderTests(unittest.TestCase):
         at = self.order({"target": "27SS", "growthPct": x})
         self.assertGreater(at["totals"]["need"], 0)
         self.assertEqual(self.why_zero(at), [])
-        # One channel: the same note with that channel's stock.
-        es = self.order({"target": "27SS", "channels": ["marketplace"]})
+        # One channel: the same note with that channel's stock. Only the new book holds the sales of one channel.
+        online = l3.small_raw(self.raw, [("2026-08-05", "FKA100-RED-S", 4)], [["2026-07-03", "FKA100-RED-S", "ES1", 500, "OPEN"]])
+        es = self.order({"target": "27FW", "channels": ["marketplace"]}, raw=online)
         self.assertEqual(es["totals"]["need"], 0)
-        self.assertTrue(self.why_zero(es)[0].startswith("Stock now (%d units) and open PO units (%d)" % (sum(self.sizes_now(["esales"])[0].values()), sum(po.values()))))
+        self.assertTrue(self.why_zero(es)[0].startswith("Stock now (%d units) and open PO units (%d)" % (sum(self.sizes_now(["esales"], online)[0].values()), sum(po.values()))))
 
     def test_a_zero_order_omits_the_growth_when_no_typed_growth_reaches_one(self):
         # Every size holds far more than 11 x its demand (the most growth the page takes is +1000%).
-        raw = copy.deepcopy(self.raw)
-        f = raw["index"]["item_fields"]
-        codes = [it[f.index("code")] for it in raw["index"]["items"] if it[f.index("brand")] == "FAKEBRAND"]
-        raw["stock_ledger"] = dict(raw["stock_ledger"], moves=raw["stock_ledger"]["moves"] + [["2026-11-01", c, "ES1", 100000, "GR"] for c in codes])
-        raw["state"] = l3.build_state(raw["item_days"], raw["stock_ledger"])
+        f = self.raw["index"]["item_fields"]
+        codes = [it[f.index("code")] for it in self.raw["index"]["items"] if it[f.index("brand")] == "FAKEBRAND"]
+        raw = self.in_the_shops(self.raw, [["2026-11-01", c, "ES1", 100000, "GR"] for c in codes])
         out = self.order({"target": "27SS"}, raw=raw)
         self.assertEqual(out["totals"]["need"], 0)
         why = self.why_zero(out)
@@ -487,13 +582,13 @@ class StockAndOrderTests(unittest.TestCase):
     def test_no_why_zero_note_without_demand_or_without_a_worked_out_need(self):
         self.assertEqual(self.why_zero(self.order({"target": "27SS", "growthPct": -100})), [])   # demand 0
         self.assertEqual(self.why_zero(self.order({"target": "27SS"}, noPo=True)), [])           # need n/a
-        self.assertEqual(self.why_zero(self.order({"target": "27SS", "channels": ["other"]})), [])  # stock n/a
+        self.assertEqual(self.why_zero(self.order({"target": "27FW", "channels": ["other"]})), [])  # stock n/a
         grown = self.order({"target": "27SS", "growthPct": 200})
         self.assertGreater(grown["totals"]["need"], 0)
         self.assertEqual(self.why_zero(grown), [])
 
     def test_order_draft_text_carries_the_label_table_and_inputs(self):
-        text = self.call({"fn": "draft", "opts": {"target": "27SS", "filter": {"brand": "FAKEBRAND"}}, "title": "FAKEBRAND"})[0]["text"]
+        text = self.call({"fn": "draft", "opts": {"target": "27SS", "channels": SHOPS, "filter": {"brand": "FAKEBRAND"}}, "title": "FAKEBRAND"}, raw=self.shops)[0]["text"]
         lines = text.split("\n")
         self.assertEqual(lines[0], "SUGGESTION (not an order): FAKEBRAND, target 27SS")
         self.assertIn("Size\tSplit %\tTarget demand\tStock now\tOpen PO\tSuggested units", lines)
@@ -505,10 +600,10 @@ class StockAndOrderTests(unittest.TestCase):
 
 def made_up(items):
     """The fake files with only these items. items: {code: dict(brand, category, gender, style, colour, size, sold (in 26SS), sold_fw (in 26FW), stock, open)}.
-    Target 27SS then starts from 26SS, sold in one month of the old AutoCount book; 27FW from 26FW, still running in the new book."""
+    The stock is in a shop. Target 27SS then starts from 26SS, sold in one month of the old AutoCount book; 27FW from 26FW, still running in the new book."""
     base = l3.load_fixture()
-    raw = l3.small_raw(base, [("2026-10-01", c, x["sold_fw"]) for c, x in items.items() if x.get("sold_fw")], [["2026-07-03", c, "ES1", x["stock"], "OPEN"] for c, x in items.items() if x.get("stock", 0) > 0] +
-                       [m for c, x in items.items() if x.get("stock", 0) < 0 for m in (["2026-07-03", c, "ES1", 1, "OPEN"], ["2026-08-01", c, "ES1", x["stock"] - 1, "TR"])])
+    raw = l3.small_raw(base, [("2026-10-01", c, x["sold_fw"]) for c, x in items.items() if x.get("sold_fw")], [["2026-07-03", c, "RN1", x["stock"], "OPEN"] for c, x in items.items() if x.get("stock", 0) > 0] +
+                       [m for c, x in items.items() if x.get("stock", 0) < 0 for m in (["2026-07-03", c, "RN1", 1, "OPEN"], ["2026-08-01", c, "RN1", x["stock"] - 1, "TR"])])
     f, blank = raw["index"]["item_fields"], dict(zip(raw["index"]["item_fields"], raw["index"]["items"][-1]))
     raw["index"]["items"] = [[dict(blank, code=c, description=c, brand=x.get("brand", ""), category=x.get("category", ""), gender=x.get("gender", ""), style_code=x.get("style", ""), style_name=x.get("style", ""),
                                    colour=x.get("colour", ""), size=x.get("size", ""), size_raw=x.get("size", ""), size_order=x.get("order"))[k] for k in f] for c, x in items.items() if not x.get("unlisted")]
@@ -541,7 +636,7 @@ class OrderAddsUpTests(unittest.TestCase):
         cls.raw = made_up(cls.items)
 
     def order(self, raw=None, **opts):
-        out = run_node(raw or self.raw, [{"fn": "order", "opts": dict({"target": "27SS"}, **opts)}])[0]
+        out = run_node(raw or self.raw, [{"fn": "order", "opts": picked_shops(dict({"target": "27SS"}, **opts))}])[0]
         self.assertNotIn("error", out, out)
         return out
 
@@ -560,7 +655,7 @@ class OrderAddsUpTests(unittest.TestCase):
 
     def test_every_pick_is_the_sum_of_what_each_colour_and_size_needs(self):
         picks, growths = self.picks(), (0, 100)
-        outs = iter(run_node(self.raw, [{"fn": "order", "opts": {"target": "27SS", "filter": p, "growthPct": g}} for p in picks for g in growths]))
+        outs = iter(run_node(self.raw, [{"fn": "order", "opts": {"target": "27SS", "channels": SHOPS, "filter": p, "growthPct": g}} for p in picks for g in growths]))
         got = {}
         for p in picks:
             for g in growths:
@@ -588,7 +683,7 @@ class OrderAddsUpTests(unittest.TestCase):
 
     def test_the_copied_draft_carries_the_same_figures(self):
         pick = {"brand": "TEST BRAND 1"}
-        out, text = run_node(self.raw, [{"fn": f, "opts": {"target": "27SS", "filter": pick}, "title": "TEST BRAND 1"} for f in ("order", "draft")])
+        out, text = run_node(self.raw, [{"fn": f, "opts": {"target": "27SS", "channels": SHOPS, "filter": pick}, "title": "TEST BRAND 1"} for f in ("order", "draft")])
         lines = text["text"].split("\n")
         total = [l for l in lines if l.startswith("Total\t")][0]
         self.assertEqual(int(total.split("\t")[-1]), sum(self.by_hand(**pick).values()))
@@ -701,7 +796,7 @@ class OrderAddsUpTests(unittest.TestCase):
         # Red sold 30 and is gone; blue replaces it, 36 on order. The order is still 30 red, so the reader is told why.
         a = dict(brand="A", category="TEES", style="S1", size="M")
         raw, says = made_up({"RED": dict(a, colour="RED", sold=30), "BLUE": dict(a, colour="BLUE", open=36)}), "A colour that sold in the base season is counted as needed again, even if it is no longer made."
-        out, draft = run_node(raw, [{"fn": f, "opts": {"target": "27SS"}, "title": "A"} for f in ("order", "draft")])
+        out, draft = run_node(raw, [{"fn": f, "opts": {"target": "27SS", "channels": SHOPS}, "title": "A"} for f in ("order", "draft")])
         self.assertEqual(out["totals"]["need"], 30)
         self.assertIn(says, out["assumptions"])
         self.assertIn("- " + says, draft["text"].split("\n"))
@@ -716,16 +811,67 @@ class OrderAddsUpTests(unittest.TestCase):
             self.assertEqual((out["totals"]["need"], [n for n in out["notes"] if "suggestion is 0" in n]), (0, [why]))
         self.assertIn("already cover the target demand (4 units) in every size", " ".join(self.order(raw=made_up({"TWO": held}), growthPct=-60)["notes"]))
 
+    def test_no_sale_in_the_shops_is_no_figure_and_not_0(self):
+        # Row 136: an order of 0 reads as "enough", and here it only means that the shops never sold these items.
+        a = dict(category="TEES", style="S1", colour="RED", size="M")
+        raw = made_up({"SHOP": dict(a, brand="A", sold=10), "ONLINE": dict(a, brand="B", sold_fw=40, stock=3), "BACK": dict(a, brand="C", sold=-2)})
+        for brand in ("B", "C"):
+            out, draft = run_node(raw, [{"fn": f, "opts": {"target": "27SS", "channels": SHOPS, "filter": {"brand": brand}}, "title": brand} for f in ("order", "draft")])
+            self.assertEqual((out["available"], out.get("reason")), (False, "No order figure: none of these items sold in the shops in 26SS, so there is nothing to start from."), brand)
+            self.assertEqual((out["rows"], "totals" in out, draft["text"]), ([], False, ""), brand)
+        self.assertEqual([self.order(raw=raw, **k)["totals"]["need"] for k in ({"filter": {"brand": "A"}}, {})], [10, 10], "all brands is still the brands added up")
+        # The new book holds every channel, so there a 0 is a 0.
+        none = self.order(raw=raw, target="27FW", filter={"brand": "A"})
+        self.assertEqual((none["totals"]["need"], none["baseNote"]), (0, None))
+        self.assertIn("Nothing sold in the base season for these items, so the suggestion is 0.", none["notes"])
+
+    # Row 146: four breaks that the review of PR 678 found no test for.
+    def zero_reason(self, **k):
+        out = self.order(**k)
+        self.assertEqual(out["totals"]["need"], 0)
+        return [n for n in out["notes"] if "suggestion is 0" in n][0]
+
+    def test_the_reason_for_a_0_order_follows_the_growth_typed(self):
+        # Sold 1, 1 in stock. At 40% growth 1.4 is needed: the 0.4 that is left rounds to 0, and stock does not cover it.
+        raw = made_up({"ONE": dict(brand="A", category="TEES", style="S1", colour="RED", size="M", sold=1, stock=1)})
+        self.assertIn("already cover the target demand (1 units)", self.zero_reason(raw=raw))
+        self.assertIn("cover part of the target demand (1 units). The rest is only part of a unit", self.zero_reason(raw=raw, growthPct=40))
+
+    def test_the_reason_for_a_0_order_follows_a_picked_size(self):
+        # At -60% M needs 4 and holds 20. S needs 0.4 and holds none. Only Ask Claude can pick a size.
+        a = dict(brand="A", category="TEES", style="S1")
+        raw = made_up({"RED-M": dict(a, colour="RED", size="M", sold=10, stock=20), "BLUE-S": dict(a, colour="BLUE", size="S", sold=1)})
+        self.assertIn("already cover the target demand (4 units)", self.zero_reason(raw=raw, growthPct=-60, filter={"size": "M"}))
+        self.assertIn("The target demand is only part of a unit", self.zero_reason(raw=raw, growthPct=-60, filter={"size": "S"}))
+        self.assertIn("cover part of the target demand (4 units)", self.zero_reason(raw=raw, growthPct=-60))
+
+    def test_the_units_that_cover_nothing_else_follow_a_picked_size(self):
+        a = dict(brand="A", category="TEES", style="S1")
+        raw = made_up({"RED-M": dict(a, colour="RED", size="M", sold=10, stock=45), "BLUE-S": dict(a, colour="BLUE", size="S", sold=10, stock=17)})
+        for size, spare in (("M", 35), ("S", 7), ("", 42)):
+            out = self.order(raw=raw, filter={"size": size})
+            self.assertEqual((out["spare"], [n.split(" ")[0] for n in out["notes"] if "are taken off nothing else" in n]), (spare, [str(spare)]), size)
+
+    def test_the_size_split_line_counts_the_colours_of_each_way(self):
+        # Two colours sold in a complete season, one is new, and three bags have no size.
+        a = dict(brand="A", category="TEES", size="M", sold_fw=10)
+        items = {"OLD-%d" % i: dict(a, style="OLD", colour="COLOUR %d" % i, sold=5) for i in range(2)}
+        items.update({"NEW": dict(a, style="NEW", colour="RED")}, **{"BAG-%d" % i: dict(a, style="BAG", colour="COLOUR %d" % i, size="") for i in range(3)})
+        out = self.order(raw=made_up(items), target="27FW")
+        self.assertEqual(out["split"]["from"], {"seasons": 2, "base": 1, "none": 3})
+        said = {x["name"]: x["value"] for x in out["inputs"]}["Size split"]
+        self.assertTrue(said.endswith("2 colours of a style that way; 1 by the sizes sold in 26FW AC2; 3 with items that have no size."), said)
+
     def test_several_brands_are_named_as_a_sum_and_nothing_says_too_low(self):
         everything = self.order()
         self.assertEqual(everything["mix"], {"of": "brands", "lead": "All brands together: %s units" % format(everything["totals"]["need"], ","),
                                              "note": "This is the order of every brand added up. Pick a brand to see its own order."})
-        text = run_node(self.raw, [{"fn": "draft", "opts": {"target": "27SS"}, "title": "All brands"}])[0]["text"].split("\n")
+        text = run_node(self.raw, [{"fn": "draft", "opts": {"target": "27SS", "channels": SHOPS}, "title": "All brands"}])[0]["text"].split("\n")
         self.assertEqual(text[1], everything["mix"]["lead"] + ". " + everything["mix"]["note"], "the copied draft says it before its first figure")
         for pick in ({"brand": "TEST BRAND 0"}, {"style": "S000"}, {"brand": "TEST BRAND 0", "category": "TEST CATEGORY 0"}):
             self.assertIsNone(self.order(filter=pick)["mix"], "one brand is one order, whatever its categories")
         self.assertNotIn("too low to order", json.dumps(everything) + "\n".join(text))
-        self.assertIsNone(run_node(self.raw, [{"fn": "order", "noPo": True, "opts": {"target": "27SS"}}])[0]["mix"], "no order worked out, so there is no sum to name")
+        self.assertIsNone(run_node(self.raw, [{"fn": "order", "noPo": True, "opts": {"target": "27SS", "channels": SHOPS}}])[0]["mix"], "no order worked out, so there is no sum to name")
 
     def test_a_brand_that_only_sold_or_is_only_held_or_only_on_order_counts_as_another_brand(self):
         a = dict(brand="A", category="TEES", style="S1", colour="RED", size="M", sold=10, stock=1, open=1)
