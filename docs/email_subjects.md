@@ -6,7 +6,7 @@ Every email the automations send through n8n has a subject in one style (owner, 
 
 For example `[ XB Heartbeat ] Server PC Is Running, 24 Dec 2026` or `[ Stock Export ] Drive Copy Not Updated`.
 
-Live since 24 Dec 2026 ([live steps](#live-steps)). Older emails keep the older style, `[XB alert] ...`. EnergyGrid's bill emails have it from [their own live step](#energygrid) on.
+Live since 24 Dec 2026 ([live steps](#live-steps)). Older emails keep the older style, `[XB alert] ...`. EnergyGrid's bill emails have it since 26 Dec 2026 ([EnergyGrid](#energygrid)).
 
 ## The style
 
@@ -83,7 +83,7 @@ An alert without a `report` has only a code. These words are in the repository a
 
 ## EnergyGrid
 
-The bill emails (`energygrid_owner_email`) have this style in the repository since 26 Dec 2026. **They arrive with it from the workflow's own live step on**, which is in [the EnergyGrid runbook](../energygrid-bill-downloader/docs/native_daily_claude_free.md). An email from before that step keeps its older subject.
+The bill emails (`energygrid_owner_email`) have this style **live since 26 Dec 2026, 16:04 SGT**. An email from before that keeps its older subject. Not seen yet: the first real bill email in the new style. Runbook: [Claude-free daily run](../energygrid-bill-downloader/docs/native_daily_claude_free.md).
 
 | When | Subject | Without the month |
 | --- | --- | --- |

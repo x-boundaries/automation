@@ -2,7 +2,7 @@
 
 Every alert, report and notice the automations send through n8n, and the two emails of the heartbeat watch script, share one look (owner decisions INT-AUT325-003 and INT-AUT325-004). This page says what it is, where it is made and how to put a change live.
 
-**Live since 26 Dec 2026** in both n8n senders and the heartbeat script. A follow-up waits for [its live steps](#live-steps). EnergyGrid's bill emails get the same look [with their own step](#energygrid).
+**Live since 26 Dec 2026** in both n8n senders and the heartbeat script. A follow-up waits for [its live steps](#live-steps). EnergyGrid's bill emails have the same look, [from a workflow of their own](#energygrid).
 
 ## What the reader sees
 
@@ -74,7 +74,7 @@ n8n runs Code steps in a separate task runner. When that is busy or down, n8n do
 
 The bill emails (`energygrid_owner_email`) go through a workflow of their own. Its step `Draw Email` holds its own copy of the drawing code, the blocks `design` and `render`. When that step cannot run, the email goes once as plain text.
 
-- **From when:** the new look and [subjects](email_subjects.md#energygrid) arrive from that workflow's own live step on. An email from before that step keeps its older look.
+- **From when:** the new look and [subjects](email_subjects.md#energygrid) are live since 26 Dec 2026, 16:04 SGT. Not seen yet: the first real bill email in the new look.
 - **After a change of the drawing code:** EnergyGrid takes it over in a pull request of its own, because EnergyGrid files never share one with other work: `python tests/test_energygrid_owner_email_workflow.py --write-design`. Until then EnergyGrid's emails keep the drawing code they have and still go out. Its CI check `synthetic-windows (rest)` is red meanwhile on every pull request that starts it, also one that changes only `README.md` or `n8n-workflows/README.md`. So take it over at once.
 
 ## Live steps
