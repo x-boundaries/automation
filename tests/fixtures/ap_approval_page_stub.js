@@ -68,13 +68,23 @@
   // Bills whose supplier is in the table by now, between the two syncs that open them (#197 row 152).
   function foundRows() {
     var at = " at 2026-12-24T10:00:00+08:00: check the codes. Approve works once the status is WAITING, at the next sync (within about 15 minutes).";
+    var open_ = function (n, extra) {
+      return bill("courier-fake00000000" + n, "Example Courier", "EC-00" + n, "21.80", "WAITING",
+        Object.assign({ creditor_code: "400-E003", account_code: "6100-000", tax_code: "TX-9" }, extra));
+    };
     return [HEAD.slice(),
       bill("courier-fake0000000011", "Example Courier", "EC-0011", "21.80", "NO_SUPPLIER", { note: "Supplier found (Example Courier)" + at }),
       bill("courier-fake0000000012", "Example Courier", "EC-0012", "21.80", "NO_SUPPLIER", { approve: true, note: "Supplier found (Example Courier)" + at }),
       bill("courier-fake0000000013", "Example Courier", "EC-0013", "21.80", "NO_SUPPLIER",
         { approve: true, note: "Supplier found (Example Courier), but a box is ticked: clear Approve and Undo. The row opens two syncs later, within about 30 minutes." }),
       bill("courier-fake0000000014", "Example Courier", "EC-0014", "21.80", "NO_SUPPLIER", { note: NO_MAPPING }),
-      bill("town_council-fake00015", "Example Town Council", "TC-0015", "80.00", "NO_SUPPLIER", { note: NO_MAPPING })
+      bill("town_council-fake00015", "Example Town Council", "TC-0015", "80.00", "NO_SUPPLIER", { note: NO_MAPPING }),
+      // Open for Approve, while the supplier table has another code: as opened, corrected since, after a refused tick, and ticked.
+      open_("21", { note: "Supplier found (Example Courier)" + at.replace("codes. ", "codes. The supplier table says account_code 6200-000 and tax_code TX 9. ") }),
+      open_("22", { account_code: "6200-000", note: "Supplier found (Example Courier)" + at.replace("codes. ", "codes. The supplier table says account_code 6200-000. ") }),
+      open_("23", { note: "Ready to approve again (last tick not sent: made-up reason): tick Approve once the cause is fixed. The supplier table says account_code 6200-000." }),
+      open_("24", { approve: true, note: "Supplier found (Example Courier)" + at.replace("codes. ", "codes. The supplier table says account_code 6200-000. ") }),
+      open_("25", { note: "Supplier found (Example Courier)" + at })
     ];
   }
   // A bill whose last tick the sync refused, still ticked and with its tick just cleared in the Sheet (#197 row 9), and

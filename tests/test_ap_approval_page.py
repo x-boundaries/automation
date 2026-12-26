@@ -437,6 +437,21 @@ class PageInChrome(unittest.TestCase):
         self.assertEqual(["town_council-fake00015"], self.r[("foundbad", 1400)]["addSupIds"])
         self.assertEqual(["courier-fake0000000014", "town_council-fake00015"], self.r[("foundnolists", 1400)]["addSupIds"])
 
+    def test_a_waiting_bill_shows_the_code_that_the_supplier_table_has_instead(self):
+        # Review of #197 row 149: Sync leaves the row's code alone, so the approver has to see it before Approve is pressed.
+        said = "The supplier table has another code Account 6200-000 \u00b7 Freight"
+        bills = re.split(r"(?=Invoice EC-00)", self.r[("found", 1400)]["wait"])[1:]
+        self.assertEqual(["21", "22", "23", "24", "25"], sorted(b[13:15] for b in bills))
+        for text in bills:
+            with self.subTest(text[8:15]):
+                shown = text[13:15] in ("21", "23", "24")  # not when the code was put right since, or was never another one
+                self.assertEqual(shown, said in text, text)
+                self.assertEqual(shown, "supplier table" in text, text)
+                if text[13:15] == "21":
+                    self.assertIn(said + " Tax code TX 9 Change codes", text)
+        sync = (ROOT / "n8n-workflows" / "ap_approvals_sync.workflow.json").read_text(encoding="utf-8")
+        self.assertIn("' The supplier table says ' + other.map((name) => name + ' ' + resolved.codes[name]).join(' and ') + '.'", sync)
+
     def test_a_second_row_matching_the_same_bills_is_refused(self):
         r = self.r[("addclash", 1400)]
         self.assertEqual(self.calls("addclash", tool="update_values"), [])

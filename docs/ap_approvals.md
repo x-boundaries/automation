@@ -77,9 +77,9 @@ Number > Plain text), so a code such as `0100-000` keeps its leading zero.
 | --- | --- | --- |
 | `WAITING` | checked as MATCH, or a bill with a supplier, not approved yet | open the PDF and check note (a bill: its codes and red flags), then tick **Approve** |
 | `NO_SUPPLIER`, note `No matching supplier (no_mapping)` | a bill no supplier-table row matches; it cannot be approved, and a tick on it does nothing | add a supplier-table row (approval page: **Add to supplier table**). The next sync (within 15 minutes) fills in the codes, and the one after it moves the row to `WAITING` (about 30 minutes in all), both only while the two boxes are clear. The page says so and offers nothing to add in between |
-| `NO_SUPPLIER`, note `Supplier found (...) at <time>: check the codes` | the row opens for **Approve** at the next sync (about 15 minutes), so nobody approves a bill whose codes were not in the row yet. A tick that this sync finds is refused; one set in the seconds while it opens the row counts, because the codes stood there already | nothing, or correct a code in the Sheet: Sync fills in empty code cells only, so a code that somebody typed stays. So does a code that came in before the supplier table was changed: the note then says `The supplier table says ...`, and the code is changed in the row |
+| `NO_SUPPLIER`, note `Supplier found (...) at <time>: check the codes` | the row opens for **Approve** at the next sync (about 15 minutes), so nobody approves a bill whose codes were not in the row yet. A tick that this sync finds is refused; one set in the seconds while it opens the row counts, because the codes stood there already | nothing, or correct a code in the Sheet: Sync fills in empty code cells only, so a code that somebody typed stays. So does a code that came in before the supplier table was changed: the note then says `The supplier table says ...`, the approval page shows that code under the bill's codes, also while the row is `WAITING`, and the code is changed in the row |
 | `NO_SUPPLIER`, note `Supplier found (...), but a box is ticked` | a box was ticked before the row was open. That tick is never sent | clear **Approve** and **Undo**. The row opens two syncs later (about 30 minutes) |
-| `NO_SUPPLIER`, note `Supplier found (...), but the codes came in while the row was opened` | two syncs ran at the same time (one of them very slow, or started by hand), and the row was open for a moment with codes that nobody had looked at. A tick from then is never sent | clear **Approve** if it is ticked. The row opens again within two syncs, with the codes that stand in it |
+| `NO_SUPPLIER`, note `Supplier found (...), but another sync wrote in the row while it was opened` | syncs ran at the same time (one of them very slow, or started by hand), and the row was open for a moment with codes that nobody had looked at, or with a tick that was refused already. Such a tick is never sent | clear **Approve** if it is ticked. The row opens again within two syncs, with the codes that stand in it |
 | `NO_SUPPLIER`, note `No matching supplier (creditor_missing)` | the supplier table sends the bill to a creditor that is not an active AutoCount creditor | ask accounts to create the creditor in AutoCount (it reaches the `Lists` tab within about an hour), or point the supplier-table row at the right creditor. Then as above |
 | `APPROVED` | the approved file is written; the poster picks it up on its next run | nothing (unticking Approve does not withdraw it) |
 | `DRY_RUN` | the poster is in dry run: it says whether it would post or hold; nothing was posted | nothing; read the note |
@@ -267,7 +267,8 @@ v2 adds, for bills:
   code that is not in the list or not active is shown as "(not usable)" and blocks Approve. A bill whose last tick
   was not sent shows "Not sent" while Approve is ticked, and its Approve button opens only after the next sync has seen
   the cleared box (a tick before that would never be sent). The reader's flags show
-  as red chips.
+  as red chips. Under the codes, "The supplier table has another code" names each code that the supplier table had instead
+  when the bill was opened, until the bill has that code: look at it before you approve.
 - Approve on a bill also refuses when any of its three codes changed since the page read it ("its AutoCount codes
   changed since you looked"). **Approve all** leaves out bills whose codes are not usable.
 - A **Supplier table** section lists every row (with what is wrong with it), with **Edit** on `post` rows and **Add
@@ -706,7 +707,7 @@ both parts rendered by the real Render Email) and the alerts through the real `X
 validator, the real poster's result files (fake book and bridge) read by the real Sync and Daily Notices, and the consignment check's posting lines and approval row. v2: bill rows (no mapping gives `NO_SUPPLIER`, a
 tick on it is refused and writes no file; a mapping gives `WAITING` with the codes; a changed account at the tick goes
 into approved v2; two matching rows alert and write nothing; consignment unchanged), the supplier table moving a row
-from `NO_SUPPLIER` to `WAITING` one sync after its codes came in, a typed code that stays, two syncs that open and fill in one row, a tick set meanwhile that is never sent, a refused tick that is never sent later, an
+from `NO_SUPPLIER` to `WAITING` one sync after its codes came in, a typed code that stays, two syncs that open and fill in one row or refuse its tick, a tick set meanwhile that is never sent, a refused tick that is never sent later, an
 approval that a slower Sync at the same time wrote over, the `NO_SUPPLIER` notice rows, and Refresh
 Lists (old files and files with only a header row included). Bills answered by the poster: each answer to an approved v2 file is
 copied, then Undo and a new tick work, and an answer to another approval is still refused. The page tests add the bill

@@ -2129,6 +2129,52 @@ class BillSyncTests(unittest.TestCase):
                 (write,) = self.round(dict(row, approve=True), pending, now_ms=NOW_MS + 90 * MINUTE).writes
                 self.assertEqual("6200-000", json.loads(write["content"])["codes"]["account_code"])
 
+    def test_a_refused_tick_is_never_sent_by_a_sync_that_opens_the_row(self) -> None:
+        """Review of #197 row 149: the note of the refused tick stands in the row, so nothing says when its codes came in."""
+        row_id, pending = bill_pending()
+        empty = bill_row(row_id, **self.UNMAPPED)
+        slow = self.round(empty, pending, suppliers=[dict(POWER, account_code="6200-000")], now_ms=NOW_MS + 5000).update(row_id)
+        for codes, late in (("the same codes", {}), ("codes of a slow sync", slow)):
+            with self.subTest(codes):
+                row = dict(empty, **self.round(empty, pending).update(row_id))
+                opens = self.round(row, pending, now_ms=NOW_MS + MINUTE).update(row_id)
+                self.assertEqual("WAITING", opens["status"])
+                row.update(late, approve=True)
+                row.update(self.round(row, pending, now_ms=NOW_MS + MINUTE + 5000).update(row_id))
+                self.assertIn("but a box is ticked", row["note"])
+                row.update(opens)
+                for minutes in (15, 30, 45):
+                    sync = self.round(row, pending, now_ms=NOW_MS + minutes * MINUTE)
+                    self.assertEqual(([], []), (sync.writes, sync.codes()))
+                    row.update(sync.update(row_id) or {})
+                    self.assertEqual("NO_SUPPLIER", row["status"])
+                    self.assertIn("lear Approve", row["note"])
+                row["approve"] = False
+                for minutes in (60, 75):
+                    row.update(self.round(row, pending, now_ms=NOW_MS + minutes * MINUTE).update(row_id) or {})
+                self.assertEqual("WAITING", row["status"])
+                (write,) = self.round(dict(row, approve=True), pending, now_ms=NOW_MS + 90 * MINUTE).writes
+                self.assertEqual(row["account_code"], json.loads(write["content"])["codes"]["account_code"])
+
+    def test_the_code_of_the_supplier_table_stays_in_the_note_while_the_row_waits(self) -> None:
+        """Review of #197 row 149: the page reads it there, also after a tick that was not sent."""
+        row_id, pending = bill_pending()
+        says = " The supplier table says account_code 6200-000."
+        table = [dict(POWER, account_code="6200-000")]
+        row = bill_row(row_id, status_at=sgt(NOW_MS), note=self.filled(NOW_MS, "account_code 6200-000"))
+        steps = (({"tax_code": "ZZ", "approve": True}, "Not sent for posting: "), ({"approve": False}, "Ready to approve again (last tick not sent: "),
+                 ({"approve": True, "undo": True}, "Approve and Undo are both ticked"), ({"approve": False}, "Undo works only on a posted invoice"))
+        for n, (cells, note) in enumerate(steps, 1):
+            row.update(cells)
+            for again in (0, 5):
+                sync = self.round(row, pending, suppliers=table, now_ms=NOW_MS + (n * 15 + again) * MINUTE)
+                self.assertEqual([], sync.writes)
+                if again:
+                    self.assertIsNone(sync.update(row_id), "nothing more to write")
+                row.update(sync.update(row_id) or {})
+            self.assertTrue(row["note"].startswith(note), row["note"])
+            self.assertEqual((1, True), (row["note"].count(says), row["note"].endswith(says)), row["note"])
+
     def test_a_tick_set_while_the_codes_come_in_is_never_sent(self) -> None:
         """#197 row 50: Sync read the row without a tick, a person ticked it, then Sync wrote the codes."""
         row_id, pending = bill_pending()

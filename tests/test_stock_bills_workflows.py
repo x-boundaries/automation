@@ -2634,6 +2634,22 @@ class HandChangedFinishedRowTests(Case):
         for _ in range(2):
             self.assertEqual([True], [new in r["read_files"] for r in self.hour(world)])
 
+    def test_a_known_suppliers_bill_leaves_the_finished_row_of_an_unknown_one(self) -> None:
+        # Review of row 151 of #197: both bills came in the same hour with the same number, date and amounts, into one row of an
+        # unknown supplier. The row is set aside, and the known supplier's own file is saved again: its bill is in no other row.
+        world = World([supplier(folder=""), self.BETA])
+        world.file("scan g.pdf", form(supplier_name="Gamma Ltd"), INBOX)
+        old = world.file("scan a.pdf", form(), INBOX)
+        self.hour(world)
+        self.assertEqual([("Gamma Ltd", True)], [(r["supplier"], old["md5Checksum"] in r["read_files"]) for r in self.hour(world)])
+        world.cells(0, set_aside=True)
+        self.hour(world)
+        world.gone(old["id"])
+        new = world.file("scan a.pdf", form(due_date="2027-01-31"), INBOX, id=old["id"], md5=md5("v2"), created=world.now.replace(":40:", ":30:"))["md5Checksum"]
+        for _ in range(2):
+            self.assertEqual([("Gamma Ltd", False, ""), ("Alpha", True, self.ASIDE % "Gamma Ltd, 2026-12-10, USD 50.00")],
+                             [(r["supplier"], new in r["read_files"], r["note"]) for r in self.hour(world)])
+
     def test_the_second_rows_that_the_runbook_names_say_why_they_are_there(self) -> None:
         # Row 150 of #197: a file saved again after a rename gets a second row in these cases. Its note names the finished one.
         names = [supplier("Alpha Sports"), supplier("Alpha Sports Pro")]

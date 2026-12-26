@@ -568,13 +568,16 @@ function sbPlace(newReadings, older, sheetRows, suppliers, files, drive, startDa
   // Nor does it take the bill of another name, also when the table does not know that name: nobody would hear of it.
   const isOther = (row, head) => Boolean(aboutOf(row) && sbName(nameOf(row)) && sbName(head.cells.supplier)) && sbName(nameOf(row)) !== sbName(head.cells.supplier);
   const asked = new Map();
+  // When a reading of a finished row prints the row's own name, only such readings say whose bill it is: the row may hold a copy
+  // of another supplier's bill too.
   const supplierOf = (row) => {
     const name = nameOf(row);
     if (row.isNew || !sbNameLost({ ...row.cells, supplier: name }, names)) return name;
     if (!asked.has(row.cells.row_id)) {
       const copies = copiesOf(row);
-      const printed = !sbText(name) || copies.some(({ form }) => sbText(form.supplier_name) === sbText(name));
-      asked.set(row.cells.row_id, sbRowSupplier(copies, sbKey(row.before.invoice_no), suppliers) || (printed ? name : null));
+      const own = copies.filter(({ form }) => sbText(form.supplier_name) === sbText(name));
+      asked.set(row.cells.row_id, sbRowSupplier(aboutOf(row) && own.length ? own : copies, sbKey(row.before.invoice_no), suppliers)
+        || (!sbText(name) || own.length ? name : null));
     }
     return asked.get(row.cells.row_id);
   };
