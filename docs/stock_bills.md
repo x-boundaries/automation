@@ -72,6 +72,12 @@ which bill the row is about, so they are not guessed:
 - A `supplier` that was typed over is put back without an alert, when a file the row has or had says whose bill it is. In a
   `CANNOT READ` row of which no file ever said it, a typed name of the table stays.
 - A number may be typed into a `CANNOT READ` row while none of its files shows any. The readable copy then finds that row.
+- **In a finished row** (set aside, or in AutoCount for more than 90 days) nothing is put back and nobody is told, but nothing goes
+  wrong either: its `row_id` and its files still say which bill it is, also after the supplier was renamed. Its bill does not come
+  back. A new version of it gets its own row, whose `note` names the finished one. Another supplier's bill never joins it. While a
+  wrong number or supplier stands there, no new file joins it at all; an emptied one does not matter to a copy of its own bill.
+  When none of its saved readings can be opened, new bills get their own row and the note names it, just in case. A `NO SUPPLIER` row
+  names every finished row with its number, because nobody knows yet whose bill it is.
 
 | `status` | Meaning | Who acts |
 | --- | --- | --- |
@@ -264,6 +270,7 @@ Nothing here is done yet. Each step needs the owner's OK. Real names, prices and
    - [ ] a bill that is known to agree has no difference, or only "rounding"
    - [ ] two part bills of one delivery stay quiet when they fit, and name each other when they do not
    - [ ] set a row aside and add a copy of its bill with another date: a second row, and its note names the one set aside
+   - [ ] empty the `invoice_no` of that set-aside row and run both workflows: no new row, and the note stays
    - [ ] a locked PDF beside a credit note of the same number has its own `CANNOT READ` row
 8. **Approve:** in one `CHECK` row copy `check_id` into `approved_check`, tick `approve` and run the check:
    - [ ] `APPROVED`
