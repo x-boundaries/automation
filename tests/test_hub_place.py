@@ -433,7 +433,8 @@ job("a wide table", async function () {
   b.scrollLeft = 333; b.dispatchEvent(new Event("scroll")); await frame(); await frame();
   var t = titlesOf("seasons"), r = Object.assign({ wide: b.classList.contains("wide") }, shot("seasons")); r.boxH = Math.round(box(b).height); r.apart = Math.max.apply(null, t.cells.map(function (c, i) { return Math.abs(box(c).left - box(el("#seasons").tHead.rows[0].cells[i]).left); }));
   var y = scrollY; await tap(t.cells[4]); r.pressed = pressed.slice(); r.y = scrollY - y; r.left = el("#seasons").parentNode.scrollLeft; r.hint = t.cells[0].title; place.hold(drawView); r.at_once = titlesOf("seasons").copy;
-  r.ends = []; for (var px = 100; px >= 0; px -= 10) { await to(scrollY + box(el("#seasons").parentNode).bottom - menuH() - px); var e = titlesOf("seasons"); if (e.copy) r.ends.push(e.bottom - Math.round(box(el("#seasons").parentNode).bottom)); } return r;
+  r.ends = []; r.over = 0; for (var px = 100; px >= 0; px -= 10) { await to(scrollY + box(el("#seasons").parentNode).bottom - menuH() - px); var e = titlesOf("seasons"); if (e.copy) r.ends.push(e.bottom - Math.round(box(el("#seasons").parentNode).bottom));
+    for (var h of document.querySelectorAll(".hub-head.on")) for (var part of h.querySelectorAll("b, button")) { var q = box(part), at = document.elementFromPoint(q.left + 4, q.top + q.height / 2); if (q.height && q.top > menuH() && at && at.closest(".hub-cols")) r.over++; } } return r;
 });
 job("an opened row", async function () { S.open = "Style30"; drawView(); await frame(); await into(".inrow", 200); return shot("styles"); });
 job("a short section", async function () { var all = Array.from(document.querySelectorAll("h3")), h = all.filter(function (x) { return x.textContent === "Short"; })[0], n = all.filter(function (x) { return x.textContent === "Two tables"; })[0]; await into(h, 30); return { heads: heads(), next: top_(n), menu: menuH() }; });
@@ -539,6 +540,7 @@ class HeadingsFollow(unittest.TestCase):
 
             self.assertTrue(r["at_once"], "with the drawing itself")
             self.assertLessEqual(max(r["ends"]), 1, "they leave with their table")
+            self.assertEqual(r["over"], 0, "and go behind the title and its buttons")
         r = self.got["laptop"]["a wide table"]
         self.assertLessEqual(r["boxH"], r["high"] - r["heads"][0]["bottom"], "the box fits under the heading")
 
