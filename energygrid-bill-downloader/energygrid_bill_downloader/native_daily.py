@@ -19,8 +19,8 @@ retries a seal or a send, and never reads the v4 GMAIL_SEND intents. Drive Verif
 evidence only through `native_bridge.record_remote_listing`.
 
 Failure visibility (C6, docs/native_daily_claude_free.md section 5): the result line says
-`monitor_report: SUBMIT` only when every FAILURE notification this run called for was delivered and the
-run itself completed. Otherwise it says WITHHELD, the scheduler script does not run the unchanged monitor
+`monitor_report: SUBMIT` only when every FAILURE notification this run called for was delivered, no owner
+email of any kind was lost in this run (UNKNOWN or HOLD) and the run itself completed. Otherwise it says WITHHELD, the scheduler script does not run the unchanged monitor
 reporter, and the unchanged n8n monitor raises its one missed-report alert at 14:00 SGT.
 """
 
@@ -280,11 +280,17 @@ def probe_email(cfg: bridge.NativeConfig, client: Any) -> str:
     return "READY" if ok else "EG_DAILY_EMAIL_PROBE_FAILED"
 
 
-def _failure_states(cfg: bridge.NativeConfig) -> dict[str, str]:
-    from .native_notify import KIND_FAILURE, NotificationStore, store_path
+def _notice_states(cfg: bridge.NativeConfig) -> dict[str, tuple[str, str]]:
+    """Every owner notification as {id: (kind, state)}."""
+    with notify.NotificationStore(notify.store_path(cfg)) as store:
+        return {row["notification_id"]: (row["kind"], row["state"]) for row in store.rows()}
 
-    with NotificationStore(store_path(cfg)) as store:
-        return {row["notification_id"]: row["state"] for row in store.rows("kind=?", (KIND_FAILURE,))}
+
+def _lost_kinds(before: dict[str, tuple[str, str]], after: dict[str, tuple[str, str]]) -> set[str]:
+    """The kinds with an email that was lost in this run. An email lost in an earlier run is not lost again,
+    so the owner is told once; it is never sent again and its state stays as it is."""
+    return {notice[0] for nid, notice in after.items()
+            if notice[1] in ("UNKNOWN", "HOLD", "SEALED") and before.get(nid) != notice}
 
 
 def email_evidence(request: dict, answer: loopback.Answer) -> dict:
@@ -337,7 +343,7 @@ def run(cfg: bridge.NativeConfig, adapters: Callable[[], dict], *, client: Any =
     status: dict = {}
     with StateV4Store(cfg.state_path) as state:
         daily = DailyRun(cfg, state, client, clock)
-        before = _failure_states(cfg)
+        before = _notice_states(cfg)
         try:
             acquired = bridge.acquire(state, cfg, adapters(), run_id=daily.run_id, now_ms=clock.now_ms())
         except AppError as exc:
@@ -353,11 +359,14 @@ def run(cfg: bridge.NativeConfig, adapters: Callable[[], dict], *, client: Any =
             status = _refusal("status", exc)
             daily.withhold("EG_DAILY_STATUS_REFUSED")
         _write_once(run_dir / "status.json", _line(status))
-    after = _failure_states(cfg)
-    if any(state == "PENDING" for state in after.values()):
+    after = _notice_states(cfg)
+    if (notify.KIND_FAILURE, "PENDING") in after.values():
         daily.withhold("EG_DAILY_FAILURE_NOTICE_UNDELIVERED")
-    if any(state in ("UNKNOWN", "HOLD", "SEALED") and before.get(nid) != state for nid, state in after.items()):
+    lost = _lost_kinds(before, after)
+    if notify.KIND_FAILURE in lost:
         daily.withhold("EG_DAILY_FAILURE_NOTICE_UNCERTAIN")
+    if notify.KIND_SUCCESS in lost:  # the bill is in Drive, but the owner did not hear of it
+        daily.withhold("EG_DAILY_FILED_NOTICE_UNCERTAIN")
     report = WITHHELD if daily.withheld else SUBMIT
     evidence = {
         "schema": DAILY_EVIDENCE_SCHEMA, "run_id": daily.run_id, "started_at": started,
