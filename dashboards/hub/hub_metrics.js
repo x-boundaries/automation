@@ -1205,7 +1205,7 @@
       var stHow = "The top " + st.rows.length + " sellers by units from " + st.from + " to " + st.to + ", with stock now across sellable locations. Weeks of cover = stock now / weekly units sold; low = under " + st.lowCoverWeeks + " weeks. A seller not in the item list has no known stock.";
       out.push(bad
         ? { kind: "stock", level: c.belowZero ? "crit" : "warn", word: "Stock", title: bad + " of the top " + st.rows.length + " sellers are low, out, below zero or not in the item list",
-            detail: c.belowZero + " below zero, " + c.zero + " at zero, " + c.low + " under " + st.lowCoverWeeks + " weeks of cover, " + c.notInItemList + " not in the item list.", page: "stock", counts: c, how: stHow }
+            detail: c.belowZero + " below zero, " + c.zero + " at zero, " + c.low + " under " + st.lowCoverWeeks + " weeks of cover, " + c.notInItemList + " not in the item list.", page: "stock", counts: c, from: st.from, to: st.to, how: stHow }
         : { kind: "stock", level: "ok", word: "Stock", title: "Top sellers all have " + st.lowCoverWeeks + " weeks of cover or more", detail: "", page: "stock", counts: c, how: stHow });
     }
     // 6. Data files older than their schedule.

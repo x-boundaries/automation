@@ -15,7 +15,9 @@
  *   options(id, list)      -> the filter's list with that choice first, once (a filter of several picks, whose All is
  *                             an empty list, shows option(id).label instead)
  *   clear(picks, ids)      -> picks, with those filters back on All
- *   fromHome(picks)        -> picks, as a page opened from Home starts: every channel and both platforms
+ *   OPENS                  -> where each "Open ..." button of Home goes, by the item's page (HM.homeAttention): { page, sub }
+ *   fromHome(state, top, to) -> both, as a page opened from Home starts. to: { page, sub, month, from, to: the days Home counted (Top sellers) }.
+ *                             It shows what Home counted: every channel, platform and brand, no search words, one row per style
  *   settleBuying(picks, items, channels) -> picks, with each Buying pick that the items no longer hold back on All
  */
 (function (root, factory) {
@@ -46,13 +48,14 @@
 
   function all(id) { var v = FILTERS[id][2]; return Array.isArray(v) ? v.slice() : v; }
   function where(id) { return { in: FILTERS[id][0], key: FILTERS[id][1] }; }
+  function opensOn(id) { return FILTERS[id][4] || all(id); }
   function option(id) { return { value: all(id), label: FILTERS[id][3] }; }
   function start(holder, rest) {
     var out = Object.assign({}, rest);
     IDS.forEach(function (id) {
       if (FILTERS[id][0] !== holder) return;
       if (Object.prototype.hasOwnProperty.call(out, FILTERS[id][1])) { var e = new Error("the start of " + id + " comes from hub_picks.js"); e.code = "pick_owned"; throw e; }
-      out[FILTERS[id][1]] = FILTERS[id][4] || all(id);
+      out[FILTERS[id][1]] = opensOn(id);
     });
     return out;
   }
@@ -62,8 +65,23 @@
   }
   function clear(picks, ids) { ids.forEach(function (id) { picks[FILTERS[id][1]] = all(id); }); return picks; }
 
-  // Home speaks of the whole company, so what its Open buttons open does too, whatever was picked on another page.
-  function fromHome(picks) { return clear(picks, ["channels", "platform"]); }
+  // Home speaks of the whole company, so what its buttons open does too, whatever was picked there or on another page. Only the
+  // page that opens starts again: the picks of the others stay.
+  var OPENS = { sales: { page: "sales", sub: "summary" }, report: { page: "report", sub: "" }, checks: { page: "sales", sub: "issues" }, stock: { page: "sales", sub: "top" }, buying: { page: "buying", sub: "speed" } };
+  function fromHome(state, top, to) {
+    var restart = function (picks, ids) { ids.forEach(function (id) { picks[FILTERS[id][1]] = opensOn(id); }); };
+    restart(state, ["channels", "platform"]);
+    state.month = to.month;
+    if (to.page === "buying") {
+      restart(state, ["bChan", "bBrand", "bGender", "bCategory", "bStyle", "bSize", "bColour", "bDates"]);
+      state.bLevel = "style";                                    // Home counts styles
+    } else if (to.sub === "items") {
+      restart(state, ["iChan", "iBrand"]); state.itemQuery = "";
+    } else if (to.sub === "top") {
+      restart(top, ["tChans"]); top.query = "";
+      if (to.from) { top.from = to.from; top.to = to.to; }
+    }
+  }
 
   function same(a, b) { return String(a || "").toUpperCase() === String(b || "").toUpperCase(); }
   // Brand, gender, category and style narrow each other in this order. A brand that is gone takes the picks under it along.
@@ -79,5 +97,5 @@
     if (channels.indexOf(picks.bChan) < 0) picks.bChan = all("bChan");
     return picks;
   }
-  return { IDS: IDS, all: all, where: where, option: option, options: options, start: start, clear: clear, fromHome: fromHome, settleBuying: settleBuying };
+  return { IDS: IDS, all: all, where: where, option: option, options: options, start: start, clear: clear, OPENS: OPENS, fromHome: fromHome, settleBuying: settleBuying };
 });
