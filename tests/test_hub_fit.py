@@ -139,5 +139,46 @@ class ItemMarginTables(unittest.TestCase):
             self.assertGreaterEqual(round(c["width"]), 62)
 
 
+# The Brands tab with both platforms, drawn by the page's own code (made-up orders), before and after "More columns".
+BRANDS = """<!doctype html><meta name="viewport" content="width=device-width"><style>%(css)s body { margin: 0; } #view { padding: 0 16px; } .panel { padding: 12px 16px; }</style>
+<div id="view"><section class="panel" id="subview">%(html)s</section></div><script>%(js)s</script><script>
+var FIT = XBHubFit.watch({ view: document.getElementById("view") });
+var measure = function () {
+  var panel = document.getElementById("subview").getBoundingClientRect(), boxes = Array.from(document.querySelectorAll(".pair .scroll"));
+  return { window: innerWidth, page: document.documentElement.scrollWidth, panel: panel.right, tables: boxes.map(function (b) { return b.getBoundingClientRect().right; }), swipe: boxes.filter(function (b) { return b.scrollWidth > b.clientWidth + 1; }).length };
+};
+window.__xbt_result = { few: measure() };
+document.querySelectorAll(".pair .cx").forEach(function (b) { b.classList.add("more-on"); });      // what "More columns" does
+FIT();
+window.__xbt_result.more = measure();
+window.__xbt_done = true;
+</script>"""
+
+
+class TwoPlatformsStayOnTheScreen(unittest.TestCase):
+    """#520 row 198: the tables of Shopee and Lazada made the page 609 px wide on a phone, and 793 px at half a screen."""
+
+    @classmethod
+    def setUpClass(cls):
+        read = lambda *p: (ROOT / "dashboards").joinpath(*p).read_text(encoding="utf-8")
+        html = MadeUp().run({"fn": "html", "month": "2026-10", "channel": "marketplace", "sel": {"tab": "brands"}})[0]
+        page = BRANDS % {"css": read("shared", "xb_look.css") + read("hub", "hub_look.css"), "js": read("hub", "hub_fit.js"), "html": html}
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            got = run_chrome(page, tmp, [("phone", 375, 812), ("half", 683, 600), ("laptop", 1280, 720)], "brands")
+        cls.sizes = {width: r["result"] for width, r in zip((375, 683, 1280), got)}
+        assert all(cls.sizes.values()), got
+
+    def test_the_brands_tab_is_never_wider_than_the_window(self):
+        for width, r in self.sizes.items():
+            for columns, m in r.items():
+                with self.subTest(width=width, columns=columns):
+                    self.assertEqual((m["window"], len(m["tables"])), (width, 2), "Shopee and Lazada")
+                    self.assertLessEqual(m["page"], width, "the whole page slides sideways")
+                    self.assertLessEqual(max(m["tables"]), m["panel"], "a table runs out of the white panel")
+
+    def test_a_table_with_more_columns_slides_in_its_own_box(self):
+        self.assertEqual([self.sizes[w]["more"]["swipe"] for w in (375, 683)], [2, 2], "or the figures at its end cannot be reached")
+
+
 if __name__ == "__main__":
     unittest.main()
