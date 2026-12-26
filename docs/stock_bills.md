@@ -73,10 +73,12 @@ which bill the row is about, so they are not guessed:
   `CANNOT READ` row of which no file ever said it, a typed name of the table stays.
 - A number may be typed into a `CANNOT READ` row while none of its files shows any. The readable copy then finds that row.
 - **In a finished row** (set aside, or in AutoCount for more than 90 days) nobody is told of a typed cell, and it stays as it is
-  until a copy of the row's own bill comes. The `row_id` and the files still say which bill the row is about, also after the
-  supplier was renamed, so its bill does not come back, and another supplier's bill does not join it.
+  until a copy of the row's own bill comes. The `row_id` and the files still say which bill the row is about, so another
+  supplier's bill does not join it.
+  - The supplier is renamed after the row was finished: when its file is saved again (the same bill, with the old name in the
+    name it prints), it stays with the row. A copy in a new file gets its own row, whose `note` names the finished one.
   - An emptied number: a copy of its own bill joins the row, and the right number and supplier are written back. When only the
-    `supplier` was emptied, the copy joins too and the cell stays empty.
+    `supplier` was emptied, the copy joins too and the cell stays empty. A copy that prints no supplier changes no `supplier`.
   - A wrong number or supplier: no new file joins the row. The file gets its own row, whose `note` names the finished one. Only
     when the number is empty and the `row_id` proves the bill, a copy joins and puts a wrong supplier right too.
   - A new version of its bill (another date or amount) also gets its own row with that note.
@@ -158,13 +160,14 @@ papers are skipped.
   row was emptied by hand.
 - **Why there are two rows** stands in the `note` of the open one, beside any other note: "Another row with this number was set
   aside (2026-12-10, USD 50.00). Look at it before this one is approved or keyed." or "... is in AutoCount as PI-000001 (...)".
-  The brackets hold what the other row shows, with its supplier when that is another name (the one before a rename). The tick
-  is not stopped: the approver decides whether it is the same bill once more. The note goes when the old row is put back.
+  The brackets hold what the other row shows, with its supplier when that is another name (the one before a rename). When its
+  `invoice_no` was typed over or is empty, they say so first: "(it shows 70009, 2026-12-10, USD 50.00)" or "(it shows no
+  number, ...)". The tick is not stopped: the approver decides whether it is the same bill once more. The note goes when the old row is put back.
 - **A number that comes again while its bill is still open** joins the row. When the dates, the goods or the totals of the two
   files differ, the row says so as a difference. If it is another bill, key it by hand: this tab has one open row per number.
 - **When a supplier is renamed** in `Stock suppliers`, the next check writes the new name into its open rows. A new bill that
   comes before that check is placed by what the files of those rows say, so another supplier's bill with the same number never
-  joins them. A finished row keeps the old name: a new copy of its bill then gets a row of its own, and the note says why. An
+  joins them. A finished row keeps the old name: a copy of its bill in a new file then gets a row of its own, and the note says why. An
   open row also gets a second one when no saved reading that says whose bill it is could be opened. Set one of the two aside.
 - **When a locked file is replaced by a readable one,** the bill in it says where it belongs. It stays in the row it was in only
   when it is that bill: another supplier, or another name printed on it, gives it a row of its own.
