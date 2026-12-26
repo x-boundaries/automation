@@ -466,9 +466,10 @@ job("an answer in the toolbar", async function () {
     var row = follows ? "[data-row=Style24]" : "[data-row=Style1]", y = top_(row), one = { good: answer === GOOD, follows: follows, moved: [] }, step = function () { one.moved.push(top_(row) - y); };
     await tap(follows ? inHead("Export to Excel") : el("[data-do=xl]")); step(); one.first = readable(answer[0]); one.left = $("view").textContent.indexOf(answer[0]) >= 0;
     place.hold(drawView); await frame(); step(); one.drawn = readable(answer[0]);
+    await tap(el(row)); step(); one.next = readable(answer[0]); if (!one.next && !one.good) { await tap(follows ? inHead("Export to Excel") : el("[data-do=xl]")); await tap(el("#app > .hub-line .banner")); }
     ahead += 13000; late.splice(0).forEach(function (f) { f(); }); await frame(); step(); one.later = readable(answer[0]);
     var other = el(row); y = top_(row); await tap(other); step(); one.pressed = readable(answer[0]);
-    ANSWER = ["", ""]; await tap(follows ? inHead("Export to Excel") : el("[data-do=xl]")); step(); one.none = document.querySelectorAll("#app > .hub-line .banner").length; r.push(one);
+    ANSWER = ["", ""]; await tap(follows ? inHead("Export to Excel") : el("[data-do=xl]")); step(); one.told = el(".hub-line").getAttribute("role"); one.none = document.querySelectorAll("#app > .hub-line .banner").length; r.push(one);
   }
   return r;
 });
@@ -479,11 +480,14 @@ job("a swiped row of buttons", async function () {
     var b = inHead(words), k = strip(), fits = k.scrollWidth <= k.clientWidth + 1; k.scrollLeft += Math.max(0, box(b).right - box(k).right); await frame(); var left = k.scrollLeft, n = b.getAttribute("data-n");
     await tap(b); var to = strip().querySelector('[data-n="' + n + '"]'); r.push({ fits: fits, sight: sight(to), by: words.indexOf("column") < 0 ? Math.abs(strip().scrollLeft - left) : 0 }); place.look(); await frame(); r.push({ fits: fits, sight: sight(strip().querySelector('[data-n="' + n + '"]')), by: 0 });
   }
+  // A button half out at the start of the row, and another section in the same place of the next page.
+  k = strip(); b = inHead("Most units first"); k.scrollLeft = 0; k.scrollLeft = box(b).left - box(k).left + 25; await tap(b); r.push({ fits: fits, sight: sight(inHead("Most units first")), by: 0 });
+  strip().scrollLeft = 60; el(".tbar h3").textContent = "Another page"; place.look(); r.push({ fits: fits, sight: true, by: strip().scrollLeft });
   return r;
 });
 job("a jump link", async function () { el("[data-jump]").click(); await frame(); await frame(); return { under: top_(".tbar h3") - menuH(), heads: heads().map(function (h) { return h.title; }) }; });
 job("the page itself", async function () { var was = $("view").innerHTML.replace(/ style="[^"]*"/g, ""); await into("[data-row=Style20]", 0); return $("view").innerHTML.replace(/ style="[^"]*"/g, "") === was; });
-job("paper", async function () { await into("[data-row=Style20]", 0); var text = ""; Array.from(document.styleSheets).forEach(function (t) { Array.from(t.cssRules).forEach(function (m) { if (m.media && m.media.mediaText === "print") Array.from(m.cssRules).forEach(function (x) { text += x.cssText; }); }); }); var st = document.createElement("style"); st.textContent = text; document.head.appendChild(st); try { return getComputedStyle(document.querySelector(".hub-heads")).display; } finally { st.remove(); } });
+job("paper", async function () { await into("[data-row=Style20]", 0); var text = ""; Array.from(document.styleSheets).forEach(function (t) { Array.from(t.cssRules).forEach(function (m) { if (m.media && m.media.mediaText === "print") Array.from(m.cssRules).forEach(function (x) { text += x.cssText; }); }); }); var st = document.createElement("style"); st.textContent = text; document.head.appendChild(st); try { return [".hub-heads", ".hub-line"].map(function (x) { return getComputedStyle(document.querySelector(x)).display; }).join(" "); } finally { st.remove(); } });
 (async function () {
   for (var i = 0; i < jobs.length; i++) {
     S = Object.assign({}, FRESH); pressed = []; place.open(drawView); await frame(); await frame();
@@ -602,9 +606,10 @@ class HeadingsFollow(unittest.TestCase):
         for _, r in self.each("an answer in the toolbar"):
             self.assertEqual([(x["good"], x["follows"]) for x in r], [(True, True), (True, False), (False, True), (False, False)])
             for x in r:
-                self.assertEqual(x["moved"], [0] * 5, "the rows stay: %s" % x)
+                self.assertEqual(x["moved"], [0] * 6, "the rows stay: %s" % x)
                 self.assertFalse(x["left"], "no line in the section")
                 self.assertEqual((x["first"], x["drawn"]), (0, 0), "at the window's end, also when the page is drawn again")
+                self.assertEqual((x["next"], x["told"]), (0 if x["good"] else "", "status"), "a good one stays its seconds")
                 self.assertEqual(x["later"], "" if x["good"] else 0, "a good answer goes, what went wrong stays to be read")
                 self.assertEqual((x["pressed"], x["none"]), ("", 0), "until the next press")
 
@@ -646,7 +651,7 @@ class HeadingsFollow(unittest.TestCase):
         for _, r in self.each("the page itself"):
             self.assertTrue(r)
         for _, r in self.each("paper"):
-            self.assertEqual(r, "none")
+            self.assertEqual(r, "none none")
 
 
 # The page draws the whole view again on every press. Two drawings of the same view: before and after.

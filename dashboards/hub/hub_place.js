@@ -146,15 +146,15 @@
     }
 
     // ---- A line that a button writes into its toolbar shows at the window's end.
-    var line = doc.createElement("div"), said = answers(function () { return Date.now(); }), saidTimer = 0;
+    var line = doc.createElement("div"), said = answers(function () { return Date.now(); }), good = false;
     line.className = "hub-line"; line.setAttribute("role", "status"); page.appendChild(line);
-    function drawLine() { saidTimer = 0; line.innerHTML = said.html(esc); }
+    function drawLine() { line.innerHTML = said.html(esc); }
     function sayLine(text, level) {
-      clearTimeout(saidTimer); said.say(text, level); drawLine();
-      if (text && level === "ok") saidTimer = setTimeout(drawLine, SAID * 1000 + 50);
+      good = level === "ok"; said.say(text, level); drawLine();
+      if (good) setTimeout(drawLine, SAID * 1000 + 50);
     }
     new MutationObserver(function (changes) { changes.forEach(function (c) { each(c.addedNodes, function (e) {
-      if (e.nodeType !== 1 || !e.isConnected || !e.matches(".tbar > [role=status]")) return;
+      if (e.nodeType !== 1 || !e.matches(".tbar > [role=status]")) return;
       var text = e.textContent, level = e.getAttribute("data-level") || "";
       e.remove(); sayLine(text, level);
     }); }); }).observe(o.view, { childList: true, subtree: true });
@@ -165,7 +165,7 @@
       if (!t.closest) return;
       pressed = t.closest("button, a[href], summary, th, input, select, textarea, tr[tabindex], [role=option]") || t;
       opened = false; picking = o.bar.contains(t);
-      if (ev.type === "click" && !saidTimer && !line.contains(t)) sayLine("", "");   // a press on the line itself: its reference is being copied
+      if (ev.type === "click" && !good && !line.contains(t)) sayLine("", "");   // a press on the line itself: its reference is being copied
       var mine = pressed;
       setTimeout(function () { if (pressed === mine) pressed = null; }, 0);
       // A part that opens or closes by itself draws nothing, but a page that gets shorter would move it.
@@ -327,11 +327,11 @@
     function strip(p) { return p.head.querySelector(".hub-head-b"); }
     function read() {
       var old = parts, x0 = rect(page).left;
-      old.forEach(function (p) { var s = strip(p); p.swiped = s ? s.scrollLeft : 0; p.name = name(p); });
+      old.forEach(function (p) { var s = strip(p); p.swiped = s ? s.scrollLeft : 0; });
       parts = find();
       parts.forEach(function (p, i) {
         var was = old[i] || {}, css = getComputedStyle(p.box), b = rect(p.box), head = p.table && p.table.tHead, th = head && head.rows.length ? head.rows[0].cells[0] : null;
-        p.scroll = p.table && p.table.parentNode;
+        p.name = name(p); p.scroll = p.table && p.table.parentNode;
         p.titles = th ? rect(head).height : 0;
         var of = th && getComputedStyle(th);
         p.own = !!th && of.position === "sticky" && of.top !== "auto" && !p.scroll.classList.contains("wide");      // the browser holds them
@@ -352,7 +352,7 @@
         kinds.forEach(function (x) { if (x) p.head.classList.toggle(x, x === kind); });
         p.high = kind === "none" ? 0 : mine[kinds.indexOf(kind)];
         if (p.scroll) p.scroll.style.setProperty("--head-h", p.high + "px");
-        if (old[i] && old[i].swiped && old[i].name === name(p) && strip(p)) strip(p).scrollLeft = old[i].swiped;     // a swiped row of buttons stays there
+        if (old[i] && old[i].swiped && old[i].name === p.name && strip(p)) strip(p).scrollLeft = old[i].swiped;     // a swiped row of buttons stays there
       });
       follow();
     }
