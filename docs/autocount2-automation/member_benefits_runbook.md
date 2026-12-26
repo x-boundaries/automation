@@ -227,15 +227,15 @@ Why step 2 stops: a voided claim link lives only in this ledger, and the new sta
 
 | Step | What | Read back | Undo |
 |---|---|---|---|
-| 6 | Switch off `XB-MemberRemovals` and `XB-MemberBenefits`. The member core stays off until step 12, member removals until step 13 | Both `State` `Disabled`, not `Running` | Switch them on again |
-| 7 | Re-point `XB-XtTillStatus` and `XB-MemberTags` | `Done: ... Readback matches`, twice | The printed line |
+| 6 | Switch off `XB-MemberRemovals`, `XB-MemberBenefits` and `XB-MemberTags`. The member core and the tags task stay off until step 12, member removals until step 13 | All three `State` `Disabled`, not `Running`. Then `status` of the member core with today's clone: write down `claim_links` for step 12 | Switch them on again |
+| 7 | Re-point `XB-XtTillStatus` and `XB-MemberTags` | `Done: ... Readback matches`, twice; the tags task is still `Disabled` | The printed line |
 | 8 | Re-point `XB-MemberSync`, right after a run ended | As step 7. The next run ends `completed` or `completed_with_alerts`, no new refusal | The printed line |
 | 9 | Re-point `XB-MemberBenefits` | As step 7, and the task is still `Disabled` | The printed line |
 | 10 | The new state folder, commands below: old folder aside, new folder, `STOP`, read `STOP` back, `init` | `Test-Path` prints `True` before `init` runs. `init` prints `initialised` (`existing` means the old folder is still there: stop). `status`: **`stop_file_present` true**, `rule_settings_match` true, `receipts` empty | "Undo of the sitting", point 2 |
 | 11 | `observe` by hand, again and again until the last one has no alert `orders_read_incomplete`. One run reads at most `shopify_max_pages` x 5 orders (100), so a few weeks of orders take more than one. Only `observe` counts `would_upgrade`; the task's own runs do not | Each run exit 0 or 3. Then `status`: `watermark_set` true, `writes` empty, `stop_file_present` true | As step 10 |
-| 12 | Switch `XB-MemberBenefits` on, **only when `status` has just said `stop_file_present` true** | Its next run ends without a refusal. `status`: `writes` still empty | Switch it off |
+| 12 | Read `status` again. Switch `XB-MemberBenefits` on, **only when it says `stop_file_present` true**, and `XB-MemberTags`, only when `claim_links` is not lower than in step 6. Lower: leave the tags task off and tell the Controller | The next run of each ends without a refusal. `status`: `writes` still empty | Switch them off |
 | 13 | Re-point `XB-MemberRemovals`, one run of its status wrapper by hand (the task's exact action), then switch it on | As step 7; the run ends 0 or 3; its `digest` counts no `member_core_rule_changed` in runs from now on | The printed line |
-| 14 | Compare with step 2: `digest --hours 168` of the member core. Then watch the next run of each of the five | `receipts` in total equal to the orders of the period; `below_threshold` the same or higher; `would_upgrade` and `would_extend` the same or lower (also `membership_still_valid`, INT-AUT268-011); `gift_cards.receipts_paid_by_gift_card` the same. Each `discounts_unreconciled` order: tell the Controller (order ref only; section 9). No task has a new refusal | None (read only) |
+| 14 | Compare with step 2: `digest --hours 168` of the member core. Then watch the next run of each of the five | `receipts` in total equal to the orders of the period; `below_threshold` the same or higher; `receipts.ready` of `status` not higher than `ready`, `waiting_member` and `pending_signup` together in step 2, new orders apart (do not compare `would_upgrade` or `would_extend`: step 2 has no count of them, see step 11); `gift_cards.receipts_paid_by_gift_card` the same. Each `discounts_unreconciled` order: tell the Controller (order ref only; section 9). No task has a new refusal | None (read only) |
 
 Step 10, one line at a time, in the new clone's folder. The folder must be made by `prepare-state-root`: one made by hand is refused (`state_root_acl_inherited`).
 
@@ -249,13 +249,14 @@ python directlocal\xb_member_benefits.py status --config "<config>"
 ```
 
 - **`Rename-Item` is refused:** another tool is just reading the folder. Wait a minute and run it again.
-- **Between the rename and the first `observe`** the other tools find the ledger missing or empty. XT till status holds its AutoCount moves (`member_core_not_ready`), and a tags run in that gap may refuse; the next run after step 11 is right again. So do step 10 and step 11 back to back.
+- **Expected from XT till status in this gap only:** from the rename until `init`, a run fails with `links_unreadable`. From `init` until the first `observe`, it holds its AutoCount moves (`member_core_not_ready`). Both write nothing to AutoCount and are no reason to stop; the next run after that `observe` is right again. So do step 10 and step 11 back to back.
+- **Why the tags task waits for step 12:** until step 11 is done, the new folder does not know every claim link. With `remove_unbased_tags_enabled` on, a tags run would take the member tag, and so the discount, off a customer who is linked only by such a claim.
 - **The old folder** is never deleted: it is the evidence and the way back.
-- **If B3 of the table above (the index) ran before,** run it again now (dry runs, then `--apply`).
+- **If B3 of the table above (the index) ran before,** run it again after step 11 and before step 12 (dry runs, then `--apply`): it brings its claim links back.
 
 **Only now the undo mark:** step O4 of the sync runbook, when each of the five tasks shows its new clone. After O4 no member tool goes back to its version from before this sitting: the old member core and member removals still act on a link that was undone. So this whole sitting can be undone only before O4.
 
-**Stop the sitting** when `STOP` does not read back, `init` refuses or says `existing`, an `observe` ends with exit 2, a re-point says `Readback differs`, or a task refuses in a new way. Leave the member core and member removals off, and report.
+**Stop the sitting** when `STOP` does not read back, `init` refuses or says `existing`, an `observe` ends with exit 2, a re-point says `Readback differs`, or a task refuses in a new way. Leave every task off that is off, and report.
 
 **Undo of the sitting** (before O4; nothing in AutoCount or Shopify was touched):
 
@@ -263,7 +264,7 @@ python directlocal\xb_member_benefits.py status --config "<config>"
 2. Member core: rename the new state folder to `<folder name>-net-undone-<YYYYMMDD>`, rename the `-before-net-` folder back, and run the re-point line of step 9. `status` with the old clone: `stop_file_present` true (the old `STOP` came back with its folder) and `rule_settings_match` true. The settings line of step 3 may stay deleted.
 3. Member removals: the re-point line of step 13, if step 13 ran.
 4. The other three: their re-point lines. Each line asks for the password once.
-5. Switch member removals and the member core on again, the member core only with `stop_file_present` true.
+5. Switch member removals, the tags task and the member core on again, the member core only with `stop_file_present` true.
 
 `resolve` runs only after the writer deadline (`write_deadline_seconds` + grace); before that it holds with `writer_may_be_live`.
 
