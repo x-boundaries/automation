@@ -1205,6 +1205,45 @@ class MigrationBlockerTests(_BuiltPredecessorBase):
     def test_m5i_non_drive_stage_file_operation_hold(self) -> None:
         self._check_case("_file_operation", "HOLD")
 
+    def _legacy_move_record(self, *, legacy_key: bool = True, binding_id=None, role: str = "LEGACY_ARCHIVE") -> None:
+        """A finished LEGACY_MOVE record on the older bill, right in every other fact (size, bytes, target)."""
+        invoice_id = self.built["EB_BILL"]["older"]
+        invoice = _predecessor_rows(self.path, "SELECT * FROM energygrid_invoice_v2 WHERE invoice_id=?", (invoice_id,))[0]
+        statements = [(
+            "INSERT INTO energygrid_file_operation_v2 (operation_id, invoice_id, kind, state, private_path_ref, "
+            "target_relpath, binding_id, expected_size, expected_sha256, source_role, run_id, prepared_at_utc, "
+            "committed_at_utc, evidence_ref) VALUES (?,?,'LEGACY_MOVE','COMMITTED','EG_SYNTHETIC_TEMP',?,?,?,?,?,?,?,?,"
+            "'EG_SYNTHETIC_MOVE')",
+            (_deterministic_uuid("legacy-move:" + invoice_id), invoice_id, invoice["archive_relpath"], binding_id,
+             invoice["byte_size"], invoice["sha256"], role, PREDECESSOR_RUN, T_ARCHIVE, T_ARCHIVE),
+        )]
+        if legacy_key:
+            statements += [
+                ("INSERT INTO bills (filename_key, portal_filename, first_seen_at_utc, last_seen_at_utc, status) "
+                 "VALUES (?,?,?,?,'SEEN')", (invoice["source_invoice_key"], invoice["source_filename"], T_ACCEPT, T_ACCEPT)),
+                ("UPDATE energygrid_invoice_v2 SET legacy_filename_key=source_invoice_key, "
+                 "legacy_path=source_filename WHERE invoice_id=?", (invoice_id,)),
+            ]
+        inject_frozen_v2_evidence(self.path, tuple(statements), ())
+
+    def test_a_finished_file_record_with_one_wrong_fact_makes_the_older_state_file_unusable(self) -> None:
+        for label, wrong in (("a Drive binding", {"binding_id": "synthV2Binding"}), ("another role", {"role": "SOURCE_ACQUISITION"}),
+                             ("no old file name", {"legacy_key": False})):
+            with self.subTest(wrong=label):
+                self.tearDown()
+                self.setUp()
+                self._legacy_move_record(**wrong)
+                self.assertEqual("INCOMPATIBLE_V3", v3_status(self.path))
+                before = predecessor_digest(self.path)
+                self.assert_refused_unchanged(
+                    lambda: migrate_state_database_v4(self.path, apply=True), "EG_V4_PREDECESSOR_NOT_COMPLETE_V3", before,
+                )
+
+    def test_a_finished_file_record_with_the_right_facts_is_accepted(self) -> None:
+        self._legacy_move_record()
+        self.assertIn(v3_status(self.path), {"COMPLETE_V3", "RESUMABLE_V3"})
+        self.assertEqual("MIGRATED_V4", migrate_state_database_v4(self.path, apply=True)["status"])
+
     def test_m5_positive_the_clean_database_plans_and_migrates(self) -> None:
         before = predecessor_digest(self.path)
         self.assertEqual({"status": "PLAN_V4", "predecessor_digest": before}, migrate_state_database_v4(self.path))

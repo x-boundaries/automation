@@ -25,6 +25,7 @@ NAMED_SHARDS: dict[str, tuple[str, ...]] = {
     "supervisor-http-daily": ("test_claude_supervisor", "test_direct_http", "test_native_daily"),
     "bridge-state-orchestration": (
         "test_native_bridge",
+        "test_latest_bill_admission",
         "test_state_v4",
         "test_orchestration",
         "test_orchestration_v4",
