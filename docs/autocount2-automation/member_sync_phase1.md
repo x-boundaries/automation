@@ -1093,9 +1093,9 @@ steps below with the new codes in them, so **step P2 (`link-undo-readers-ready
 | Step | What | Check | Rollback |
 |---|---|---|---|
 | O1 | Read only: whether `link_undos.sqlite3` and `missed_matches.sqlite3` already exist in the state root | Neither exists, or was made by this commit. An older undo file links nothing (`undo_file_old`) or cannot undo every kind of link (`link_pair_undo_file_old`): stop, tell the Controller. An older case file gets the new tables on first use | None (read only) |
-| O2 | Repin every member tool to the merged commit: the sync and its alert wrapper, the tags tool, the member core, the removals tool and XT till status, and the daily summary if it is on (step P1) | Each task's action points at the merged clone; the next run ends `completed` or `completed_with_alerts` with no new refusal | Repin back to the previous commit, only before O4: an older member tool still acts on an undone link |
+| O2 | Move every member tool to the merged commit: the sync and its alert wrapper, the tags tool, the member core, the removals tool and XT till status, in one sitting ([member core runbook](member_benefits_runbook.md), section 7, NET, with the member core's new start and its `STOP` file), and the daily summary if it is on (step P1) | Each task's action points at the merged clone; the next run ends `completed` or `completed_with_alerts` with no new refusal | Repin back to the previous commit, only before O4: an older member tool still acts on an undone link |
 | O3 | n8n, server PC: import the updated `member_sync_error_alert.workflow.json` over the live workflow (dated backup first) | The live Code node lists `memberno_one_slip_away`; path and sub-workflow ID as before | Re-import the backup, only with O6 off and no open wrong-number case: check that `missed-matches` lists no `memberno_one_slip_away`. The older workflow refuses the whole missed-match email while one is open |
-| O4 | Step P2: `link-undo-readers-ready --config <live> --apply`, with `member_core_state_root` set | `readers_ready` true; `check-config` shows `member_core_state_root_set: true` | None needed for the mark |
+| O4 | **Only when the tasks of all five tools show their new clone (O2 done).** Right after a sync run ended: (1) dated backup of the live settings, then add only `member_core_state_root`, the member core's state folder; (2) `link-undo-readers-ready --config <live>`, then the same with `--apply` (step P2) | (1) `check-config` shows `member_core_state_root_set: true`. (2) Without `--apply` it now says `readers_ready` true, and `link_undos.sqlite3` is in the state root. The next sync run ends without a new refusal | Put the settings backup back. The mark needs none, but **from here no member tool goes back to its version from before O2:** an older one still acts on a link that was undone |
 | O5 | Dated config backup, then `"older_member_link_enabled": true` | `check-config` prints it true; the next runs count `older_member_rechecked` until every earlier skip was looked at once; read each `older_member_phone_and_name` link back in both systems | Remove the line. Undo a wrong link with `link-pair --undo --apply` (`links` gives its two refs); the next tags run takes the customer's member tags, and so the discount, off (read it back), and check what the undo lists under `not_taken_back` |
 | O6 | Dated config backup, then `"near_number_check_enabled": true`. Done first: O3, and W1 and W2 (the match window is 1 day). `changelog_xml_column` is set | `check-config` prints it true and `memberno_link_window_minutes` 1440; the next runs end without a new refusal | Remove the line: waiting sign-ups go on as before at the next run. An open wrong-number case stays listed until the sign-up is linked or the owner says NOT SAME |
 | O7 | Read back the next day | No `missed_match_unrecorded` and no `missed_matches_failed`; each new link is one person | As O5 and O6 |
@@ -1410,14 +1410,16 @@ that is linked, the member core and an open write:
 
 #### Live steps for `match_rule_enabled` (the Controller sends them)
 
-Nothing here runs on merge. O1 to O4 above come first.
+Nothing here runs on merge. The order: O1, M1 (it covers O3), M2 (it is O2),
+O4, M3a, M4. M3 only if `older_member_link_enabled` is on; O5 and O6 are not
+needed for the matching rule.
 
 | Step | What | Check | Rollback |
 |---|---|---|---|
 | M1 | n8n, server PC: import the updated `member_sync_error_alert.workflow.json` over the live workflow (dated backup first) | The live Code node lists every `match_...` code and `sign_up_without_member`; path and sub-workflow ID as before | Re-import the backup, only while no `match_...` question and no `sign_up_without_member` line is open |
-| M2 | Repin every member tool to the merged commit, as O2 | The next run ends `completed` or `completed_with_alerts` with no new refusal; `check-config` prints no `match_rule_enabled` | Repin back, only before M4 |
+| M2 | Move all five member tools in one sitting, with the member core's new start: [member core runbook](member_benefits_runbook.md), section 7, NET. Owner OK word there: "BENEFITS NET RULE" | As there: each task shows its new clone and ends its next run with no new refusal; the member core's `status` says `stop_file_present` true; the sync's `check-config` prints no `match_rule_enabled` | "Undo of the sitting" there, only before O4 |
 | M3 | If `older_member_link_enabled` is on: wait until `missed-matches` and the runs show no more `older_member_rechecked`. The rule stops that one-off look | A run without that count | None needed |
-| M3a | Dry run of the first look, right after a run ended: `match-everybody` (reads only; works with the setting off) | `would_do` or `too_many_links`, `first_look` true, no alerts, `seconds` under 300: note the number, the import needs it. Read the private list: every pair under `links` is one person. The owner agrees to the number of links | Delete the private list |
+| M3a | **After O4:** dry run of the first look on the live book, right after a run ended: `match-everybody` (it writes only its private list; `match_rule_enabled` may be off). Without the undo mark it refuses `match_rule_not_ready_undo_not_ready`, without `member_core_state_root` `match_rule_not_ready_member_core_unreadable` | `would_do` or `too_many_links`, `first_look` true, no alerts, `seconds` under 300: note the number, the import needs it. Read the private list: every pair under `links` is one person. The owner agrees to the number of links | Delete the private list |
 | M4 | Dated config backup, then `"match_rule_enabled": true`. At once, before the next run: `match-everybody --apply --max-links <the agreed number>` | `check-config` prints it true; the command says `done` with the agreed number of links; `missed-matches` gives the old questions as `backlog`; the next runs have no `match_rule_not_ready` and no `match_everybody_first_look_missing`; the first run after 05:00 counts `match_everybody_done`; read each `match_rule_same_person` link back in both systems | Remove the line, after the open `match_...` questions of waiting sign-ups are answered ("Undoing M4", below). Waiting sign-ups go on by the older rules at the next run. Undo a wrong link with `link-pair --undo --apply` |
 | M5 | The five approved pairs, below | As below | As below |
 | M6 | Read back the next day | No `missed_match_unrecorded` and no `missed_matches_failed`; each question in the email is one pair | As M4 |
@@ -1444,7 +1446,8 @@ second member. So first:
   `missed-matches`; there can be hundreds). Nobody waits for them. They stay
   on the private list and can be answered once the setting is on again.
 
-**Moving the clone back** comes after that, with the setting out: older code
+**Moving the clone back** (never to a version from before O2) comes after that,
+with the setting out: older code
 refuses the key (`sync_config_keys_invalid`). Code from before the look at
 everybody does not know the private list: it counts all old questions as open
 and emails them. Code from before the matching rule does not list the
@@ -1521,7 +1524,7 @@ Refusals, each with its own code (exit 2):
 | `link_pair_member_mismatch` | the member with that MemberNo is not the named member |
 | `link_pair_not_skipped` | the pair was not skipped with one of the two codes (nor undone before) |
 | `link_pair_undone_pair_differs` | the customer or the member had a link that was undone, with another partner: it is linked again only to that partner |
-| `link_pair_dismissed` | the owner said NOT SAME for this sign-up's same-number case |
+| `link_pair_dismissed` | the owner said NOT SAME for this sign-up's same-number case; only with `match_rule_enabled` on can a new decision record link it |
 | `link_pair_customer_linked`, `link_pair_member_linked` | either side is already linked in this ledger |
 | `link_pair_claim_linked` | either side has an active claim link in the member core |
 | `link_pair_unlinked_by_staff` | staff unlinked this pair in the member core before |
@@ -1570,11 +1573,15 @@ python directlocal\xb_member_sync.py link-pair --config <config> --undo --custom
   (skip code `link_undone`), at most once more; that link can be undone too. It
   needs the sign-up's mobile number: a link made by email alone, of a customer
   with no mobile number, cannot be made again this way.
-- **The member core leaves the pair alone too,** as it does a pair called NOT
-  SAME: a later order of S$300 or more is held for staff
-  (`claim_pair_unlinked`, one `claim_needs_review` alert) until somebody links
-  the pair again with `link-pair`. The customer may still be claimed to another
-  member, and the member to another customer.
+- **The member core leaves the pair alone too:** a later order of S$300 or
+  more is held for staff (`claim_pair_unlinked`, one `claim_needs_review`
+  alert) until somebody links the pair again with `link-pair`. The customer may
+  still be claimed to another member, and the member to another customer.
+- **A pair called NOT SAME is held in the same way, but `link-pair` does not
+  simply take it back.** With `match_rule_enabled` off it refuses a same-number
+  pair (`link_pair_dismissed`), so the order stays held and staff upgrade by
+  hand if it is due. With the setting on it links the pair on a new decision
+  record (`--owner-word`).
 - **The tags and the discount come off by themselves:** the next `apply` run of
   the tags tool takes both member tags off the customer, and the online
   discounts follow the tags. The output says so (`tags_and_discount`:
@@ -1609,7 +1616,7 @@ December 2026 are named only in the private mailbox: `<CUSTOMER_REF_1>` with
 
 | Step | What | Check | Rollback |
 |---|---|---|---|
-| P1 | Repin every member tool the VM runs to the merged commit (the usual repin): the sync task and its alert wrapper (the probe and the digest run from the same clone), the daily summary if it is switched on again, and the tags tool, the member core, the removals tool and XT till status where installed | Each task's action points at the merged commit's clone; the next sync run ends `completed` or `completed_with_alerts` with no new refusal code | Repin back to the previous commit (P2 not yet run) |
+| P1 | Move every member tool the VM runs to the merged commit, as step O2 above: the sync task and its alert wrapper (the probe and the digest run from the same clone), the daily summary if it is switched on again, and the tags tool, the member core, the removals tool and XT till status where installed | Each task's action points at the merged commit's clone; the next sync run ends `completed` or `completed_with_alerts` with no new refusal code | Repin back to the previous commit (P2 not yet run) |
 | P2 | `link-undo-readers-ready --config <live> --apply`. Before P3, `check-config` on the live config must show `member_core_state_root_set: true`; if not, set `member_core_state_root` to the member core's state root first (a dated config backup, that line only), or every `link-pair` refuses `link_pair_member_core_unset` | Without `--apply` it now shows `readers_ready` true; `link_undos.sqlite3` exists in the state root; `check-config` shows `member_core_state_root_set: true` | None needed for the mark: the file only enables `link-pair`; never repin a member tool below this commit afterwards. For a config change, put the backup back |
 | P3 | `link-pair` dry run for each pair, then `--apply` for each | The dry run shows `would_link`, the expected masked numbers and skip codes; the apply shows `result` `linked`; `missed-matches` no longer lists the pair; `digest --hours 1` shows `links` up by the number of pairs | `link-pair --undo ... --apply` for that pair: `result` `undone`, `digest` `link_undos.undos` up by 1; then hand-check the `not_taken_back` list. The two pairs of 22 December 2026 were skipped before missed-match cases were kept, so their undo opens no case and sends no email: record the undo in the mailbox by hand |
 | P4 | Read back the next day | The daily check sees no alert for either pair; the tags tool and the member core treat both members as linked | As P3 |
@@ -1621,8 +1628,8 @@ Run on the VM before the first Shopify -> AC2 run (that direction alerts
 
 1. Dry run (the default; writes no link, only its own progress mark):
    `python directlocal\xb_member_sync.py initial-link --config <config>`.
-   It reads the Shopify customers made before `shopify_cutover_utc` (any
-   tag; Customer.createdAt), looks their phone up in AC2 by MemberNo only
+   It reads every Shopify customer, takes those made before
+   `shopify_cutover_utc` (any tag; Customer.createdAt), looks their phone up in AC2 by MemberNo only
    (`65` + 8 digits, or the 8 digits), and reports `initial_link_would_link`,
    `initial_link_no_phone`, `initial_link_no_member`,
    `initial_link_already_linked`, `initial_link_held_by_open_write` and the
@@ -2421,8 +2428,8 @@ no longer exists.
   and the relinks, less every voided customer): the live run and
   `backfill-members` (link checks, open-write checks, settle), `digest`
   (the `links` count, plus a `link_voids` block with `voids` and `relinks`
-  only when the sidecar exists), `coverage`, `status` (a `link_voids` block
-  when it exists), `backfill-members-report`, the probe, the tags tool and
+  only when the sidecar exists), `coverage`, `status` (the same count and
+  block, and a `link_undos` block as in `digest`), `backfill-members-report`, the probe, the tags tool and
   the member core. Readers open the sidecar `mode=ro`; a sidecar that is
   unreadable, of another version, or made for another ledger is a refusal
   (`link_voids_unreadable`, `link_voids_version_unknown`,
@@ -3994,13 +4001,11 @@ Closed in fix round 3: the name rule (Q1, r3a) and the SQL login (always
    applied pass completes. `initial_link_cursor_stuck` (more than
    `shopify_max_pages` x 50 customers sharing one `updatedAt`) is remedied
    only by raising `shopify_max_pages` (max 40). The UAT dry run shows it.
-10. #155 slice BF1, the customers search filter: `initial-link` searches
-    `created_at:<'...'`. The Admin GraphQL `customers` reference for 2026-07
-    and 2026-10 documents `customer_date` (the createdAt filter), not
-    `created_at`, and the search syntax guide says an invalid field is
-    ignored and all results are returned. So the first link-up read every
-    customer and its own per-customer createdAt check did the work (the
-    3 November run read every older customer). The backfill and
+10. #155 slice BF1, the customers search filter: Shopify ignores `created_at`
+    in a customer search (read on 26 December 2026: a search for customers
+    made before the year 2000 returned one made in 2020). So `initial-link`
+    asks only for `updated_at` and reads every customer; its own per-customer
+    createdAt check keeps those made after the cutover out. The backfill and
     `coverage` use only `tag:'...'` and keep their own per-customer checks;
     the dry run compares `population.tagged` with the admin's tag count.
 11. #155 slice BF1: the backfill's RegisterDate for an older sign-up is

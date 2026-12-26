@@ -794,6 +794,15 @@ class LinkPairByRuleTests(MatchRuleTestCase):
         self.assertEqual(self.in_use(), {gid(1): number})
         self.assert_nothing_made()
 
+    def test_the_day_the_member_was_made_is_shown_also_for_a_member_no_run_has_seen(self):
+        # #268 row 127: such a member comes from the whole member list, which holds no CreatedTime.
+        number = self.by_email()
+        made = next(m for m in self.ac2.members if m.member_no == number).created_at
+        self.assertIsNotNone(made)
+        self.assertEqual(self.link_pair(1, number, word=WORD)["member_created_day"], made.astimezone(sync.SGT).strftime("%Y-%m-%d"))
+        self.ac2.members = [replace(m, created_at=None) for m in self.ac2.members]
+        self.assertIsNone(self.link_pair(1, number, word=WORD)["member_created_day"])  # AutoCount has none
+
     def test_a_word_does_not_link_two_records_the_rule_keeps_apart(self):
         number = self.by_email()
         self.change(1, first_name="Charlie", last_name="Nobody")

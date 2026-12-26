@@ -149,14 +149,13 @@ class FakeShopify:
 
     def registrations(self, search, max_pages, birthday):
         self.searches.append(search)
-        if search.startswith("created_at:<"):
-            # Round 7c initial link: customers made before the cutover, any
-            # tag, updated_at ascending from the cursor.
-            before = dl.parse_created_at(re.search(r"created_at:<'([^']+)'", search).group(1))
+        if "tag:" not in search:
+            # Round 7c initial link: every customer, updated_at ascending from
+            # the cursor. Shopify's customer search has no ``created_at``
+            # filter and ignores one (#268 row 127), so this fake does too.
             since = re.search(r"updated_at:>='([^']+)'", search)
             floor = dl.parse_created_at(since.group(1)) if since else None
-            found = sorted((c for c in self.customers.values() if c.created_at is not None and c.created_at < before and (floor is None or c.updated_at >= floor)),
-                           key=lambda c: (c.updated_at, c.gid))
+            found = sorted((c for c in self.customers.values() if floor is None or c.updated_at >= floor), key=lambda c: (c.updated_at, c.gid))
             if self.page_limit is not None and len(found) > self.page_limit:
                 return found[:self.page_limit], False
             return found, True
@@ -2795,6 +2794,23 @@ class InitialLinkTests(SyncTestCase):
         self.assertEqual((self.links(), self.ac2.creates, self.shopify.created), ({}, [], []))
         self.assertIsNone(self.ledger.watermark("initial_link_completed_at"))
         self.assert_no_pii(result)
+
+    def test_the_search_asks_only_for_filters_that_shopify_knows(self):
+        # #268 row 127: Shopify ignores ``created_at`` in a customer search.
+        # The cutover is kept by the pass's own check, in every page.
+        for n, minutes in ((39, 1), (40, 2)):
+            self.historical(n, updated=CUTOVER - timedelta(minutes=60 - minutes))
+            self.member(sg(n))
+        self.shopify.add(replace(customer(41), created_at=CUTOVER))  # made at the cutover: a sign-up of the live run
+        self.member(sg(41))
+        self.shopify.page_limit = 1
+        self.initial_link(apply=True, initial_link_enabled=True)
+        self.shopify.page_limit = None
+        self.assertTrue(self.initial_link(apply=True, initial_link_enabled=True)["complete"])
+        self.assertEqual(set(self.links()), {gid(39), gid(40)})
+        self.assertEqual(len(self.shopify.searches), 2)
+        for search in self.shopify.searches:
+            self.assertRegex(search, r"\Aupdated_at:>='[^']+'\Z")
 
     def test_apply_needs_its_own_owner_gate(self):
         self.historical(25)
@@ -6519,7 +6535,8 @@ class Bf2Ac2(FakeAc2):
         self.scans.append(after)
         if self.scan_error:
             raise dl.BridgeError("bridge_read_timeout")
-        rows = sorted(self.members, key=self.order)
+        # The pinned scan SQL has no CreatedTime column; the lookup has one.
+        rows = sorted((replace(m, created_at=None) for m in self.members), key=self.order)
         if after:
             rows = [m for m in rows if self.order(m) > (after.strip().casefold(), after)]
         return rows[:sync.BF2_SCAN_PAGE]
@@ -13276,6 +13293,28 @@ class LinkPairCliTests(GoLiveTestCase):
             self.assertNotIn(sg(31), json.dumps(out))
             self.assertNotIn(gid(31), json.dumps(out))
             self.assertEqual(self.cli("links", "--last3", sg(31), config=self.config), (2, {"status": "refused", "code": "links_last3_invalid"}))
+
+    def test_status_counts_the_links_in_use_and_shows_the_undone_ones(self):
+        # #268 row 127: an undone link stays in the ledger as a row; status counts links as digest does.
+        ledger = sync.SyncLedger(self.root, clock=lambda: self.now)
+        with ledger.tx() as conn:
+            for n in (31, 32):
+                ledger.add_link(conn, gid(n), sg(n), "matched", "memberno_and_created_time_match")
+        refs = {"customer_ref": ledger.ref("c", gid(31)), "member_ref": ledger.ref("m", sg(31))}
+        ledger.close()
+
+        def counted() -> tuple:
+            status = self.cli("status", config=self.config)[1]
+            digest = self.cli("digest", config=self.config)[1]
+            self.assertEqual((status["counts"]["links"], status.get("link_undos")), (digest["open"]["links"], digest.get("link_undos")))
+            return status["counts"]["links"], status.get("link_undos")
+
+        self.assertEqual(counted(), (2, None))
+        ledger = sync.SyncLedger(self.root, clock=lambda: self.now)
+        ledger.mark_undo_readers_ready()
+        self.assertEqual(sync.undo_link_pair(ledger, claims=sync.ClaimLinks({}, {}), **refs, apply=True)["result"], "undone")
+        ledger.close()
+        self.assertEqual(counted(), (1, {"undos": 1, "pair_relinks": 0}))
 
     def test_dismiss_through_main(self):
         with mock.patch.object(sync, "build_real_engine", side_effect=AssertionError("login")):

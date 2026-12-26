@@ -1824,6 +1824,19 @@ class ConfigTests(Base):
             with self.subTest(store_gid=gid[-3:]):
                 self.assertEqual(self.code(lambda: bm.parse_config(value)), "benefits_config_store_not_qualified")
 
+    def test_a_new_start_with_the_stop_file_in_place_before_init_saves_nothing(self):
+        # The runbook's new start (section 7, NET): STOP goes into the new state folder before ``init``,
+        # because the task runs ``apply`` with writes on.
+        (self.root / bm.STOP_FILE).touch()
+        member_no = self.guest_with_order(1)
+        engine = self.engine(benefits_write_enabled=True)  # makes and initialises the ledger
+        self.assertEqual((engine.status()["stop_file_present"], engine.status()["rule_settings_match"]), (True, True))
+        self.assertEqual(engine.run(apply=False)["counts"]["would_upgrade"], 1)
+        self.assertEqual((engine.run(apply=True)["stopped"], self.book.saves, engine.status()["writes"]), ("stop_file_present", 0, {}))
+        (self.root / bm.STOP_FILE).unlink()
+        engine.run(apply=True)  # what a new folder without it does
+        self.assertEqual((self.book.saves, self.book.members[member_no]["type"]), (1, "MEMBER"))
+
     def test_b0_runbook_says_to_replace_the_store_placeholders(self):
         # G2 #347 doc note: a re-install from the live example must fill in the two store values first.
         runbook = (ROOT / "docs" / "autocount2-automation" / "member_benefits_runbook.md").read_text(encoding="utf-8")
