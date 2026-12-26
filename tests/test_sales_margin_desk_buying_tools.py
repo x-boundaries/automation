@@ -61,6 +61,7 @@ process.stdin.on('end', () => {
       if (c.fn === 'byAttr') return B.salesByAttribute(model, index, c.opts || {});
       if (c.fn === 'seasons') return B.seasonHistory(model, ac1, index, c.opts || {});
       if (c.fn === 'po') return B.openPoBySize(po, index, c.opts || {});
+      if (c.fn === 'stock') return B.stockBySize(model, index, state, po, c.opts || {});
       if (c.fn === 'split') return B.sizeSplit(model, ac1, index, c.noState ? null : state, c.opts || {});
       if (c.fn === 'season') return c.months.map(B.seasonOf);
       if (c.fn === 'seasonSort') {
@@ -641,6 +642,23 @@ class BuyingToolsTests(unittest.TestCase):
         self.assertEqual(out["inputs"][0]["units"], {"S": 184, "M": 46})
         raw_split = self.call({"fn": "split", "opts": MARKET, "noState": True}, raw=raw)[0]
         self.assertEqual({r["key"]: r["pct"] for r in raw_split["rows"]}, {"S": 80.0, "M": 20.0})
+
+    def test_the_notes_on_open_units_name_the_goods_that_arrived_without_an_order_link(self):
+        """Those units are out of `open` already, so ordered less received is not it. A file from before has no such field."""
+        rule, more = "ordered - received on each PO line, never below 0", ", less units that arrived without an order link. They come off the oldest open order of the same item and vendor"
+        calls = [{"fn": "po", "opts": {}}, {"fn": "stock", "opts": {}}]
+        raw = copy.deepcopy(self.raw)
+        p = raw["purchasing"]
+        for i, name in reversed(list(enumerate(p["po_fields"]))):
+            if name == "arrived_unlinked":
+                p["po_fields"].pop(i)
+                p["po_rows"] = [r[:i] + r[i + 1:] for r in p["po_rows"]]
+        before = [json.dumps(x["notes"]) for x in self.call(*calls, raw=raw)]
+        p["po_fields"].append("arrived_unlinked")
+        p["po_rows"] = [[*r, 0] for r in p["po_rows"]]
+        for old, new in zip(before, [json.dumps(x["notes"]) for x in self.call(*calls, raw=raw)], strict=True):
+            self.assertIn(rule + ".", old)
+            self.assertIn(rule + more + ".", new)
 
     # ---- Contracts ------------------------------------------------------------------------------------
 

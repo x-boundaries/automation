@@ -28,7 +28,7 @@
   var CHARGES = ["fees", "affiliate", "shipping", "other", "unpaid_shipping"], SITE = "SiteGiant", LATEST = 10;
   var ROUNDING = 5;      // cents that a month's GST may be off, because a month is rounded from its exact amounts
   // What a column of SiteGiant's report counts as.
-  var KINDS = { fees: "Fees", affiliate: "Affiliate commission", shipping: "Shipping", other: "Adjustments and claims", sale: "Sale", refund: "Refund, comes off the sale", rebate: "Rebate, part of the sale", payout: "The payout", information: "For information, in no sum" };
+  var KINDS = { fees: "Fees", affiliate: "Affiliate commission", shipping: "Shipping", other: "Adjustments and claims", sale: "Sale", refund: "Refund, part of the sale", rebate: "Rebate, part of the sale", payout: "The payout", information: "For information, in no sum" };
   // Every line's name and, where the name is not enough, what it means.
   var WORDS = {
     payout: ["Payout in SiteGiant's report"], charges: ["Fees and shipping, taken off before the payout"],
@@ -56,9 +56,9 @@
   var NO_GOODS = ["Paid for orders without goods", "For example a lost parcel. The money belongs to no item, so it is not in the margin."], NO_REASON = ["No reason found", "Tell the owner of the Hub: these orders have other fees here than in SiteGiant's report."];
   var MARGIN_OFF = { off: "SiteGiant's figures per item are not in use", month: "SiteGiant's figures per item do not have this month", differs: "it does not agree with Home to the cent" };
 
-  // Shopee shows what it charges as a plus: such a column says that it comes off the payout.
-  var NO_MINUS = "Shopee shows what comes off the payout without a minus. Those columns say \"comes off\".";
-  function counts(c) { return KINDS[c.step] + (c.sign < 0 ? ", comes off" : ""); }
+  // Shopee shows what it charges as a plus, and a refund with its minus. Only the first kind needs a word.
+  var AS_A_PLUS = "shown as a plus, comes off", NO_MINUS = "Columns marked \"" + AS_A_PLUS + "\" have no minus in Shopee's report. All others have their own sign.";
+  function counts(c) { return KINDS[c.step] + (c.sign < 0 ? ", " + AS_A_PLUS : ""); }
   var NOTE_GST = "amounts without GST, unless it says so", NO_PAYOUT = "SiteGiant has no payout for it yet";
 
   function bad(msg) { var e = new Error(msg); e.code = "payments_unreadable"; return e; }
@@ -294,14 +294,14 @@
           (o.difference ? line_(reasonWords(o.why)[0], o.difference) : "") + line_("Net sale with GST", o.net_sale, "", true) + "</tbody></table></div>") +
       (o.note ? '<p class="muted small" data-raw>' + ui.esc(capital(o.note) + (/\d\.\d\d/.test(o.note) ? " (" + NOTE_GST + ")" : "")) + "</p>" : "");
   }
-  // The orders behind a line, the largest first. at = the line's key.
-  function orderList(p, rows, at, head, sel, ui) {
+  // The orders behind a line, the largest first. at = the line's key; open = what a pressed order shows, card() when it is not given.
+  function orderList(p, rows, at, head, sel, ui, open) {
     var id = "pay|" + at + "|" + p.platform, all = ui.isAll(id), sorted = rows.slice().sort(function (a, b) { return Math.abs(b.cents) - Math.abs(a.cents) || (a.order.day < b.order.day ? -1 : a.order.day > b.order.day ? 1 : 0); });
     return '<div><div class="under-head"><h4>' + ui.esc(p.platform + ": " + many(rows.length, "order")) + "</h4>" + (rows.length > LATEST ? ui.allBtn(id, rows.length, "orders") : "") + "</div>" + inner("payOrders", p.platform + " orders", ui) +
       '<thead><tr><th data-nosort>Order</th><th class="n" data-nosort>' + ui.esc(head) + "</th></tr></thead><tbody>" + sorted.slice(0, all ? sorted.length : LATEST).map(function (x) {
         var o = x.order, key = "o|" + at + "|" + p.platform + "|" + o.number + (o.second ? "|2" : ""), on = !o.plain && !!sel.open[key];
         var cells = "<td data-raw>" + (o.plain ? "" : mark(on)) + ui.esc(o.number) + '<div class="muted small">' + ui.esc(dayText(o.day) + " \u00b7 " + o.status + (o.second ? " \u00b7 second row" : o.waits ? " \u00b7 no payout yet" : "")) + "</div></td>" + figure(money(x.cents));
-        return o.plain ? "<tr>" + cells + "</tr>" : row(key, on, "", cells, ui) + (on ? wide(2, card(p, o, ui)) : "");
+        return o.plain ? "<tr>" + cells + "</tr>" : row(key, on, "", cells, ui) + (on ? wide(2, (open || card)(p, o, ui)) : "");
       }).join("") + "</tbody></table></div></div>";
   }
   function behindHtml(v, l, sel, ui) {
@@ -403,5 +403,7 @@
   }
 
   var TABS = [["way", "From payout to margin"], ["columns", "SiteGiant's columns"], ["sales", "By month, day and order"]];
-  return { read: read, line: line, view: view, html: html, press: press, file: file, snapshot: snapshot, TABS: TABS };
+  // For the page's other view of the same months (hub_exports.js): one look and one set of rules for both.
+  var kit = { need: need, whole: whole, text: text, list: list, sum: sum, flat: flat, has: has, isDay: isDay, monthLabel: monthLabel, capital: capital, both: both, money: money, shown: shown, many: many, mark: mark, wide: wide, inner: inner, row: row, figure: figure, orderList: orderList, monthSays: monthSays, goneOf: goneOf };
+  return { read: read, line: line, view: view, html: html, press: press, file: file, snapshot: snapshot, TABS: TABS, kit: kit };
 });

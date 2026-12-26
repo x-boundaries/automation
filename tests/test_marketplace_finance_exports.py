@@ -30,18 +30,18 @@ SLIM = [
 ]
 TOTAL = "Total Order Amount (SGD)"
 NAME, PHONE, STREET = "Example Buyer", "Example phone", "1 Example Street"
-SECOND, THIRD = "2611FAKE000002", "2611FAKE000003"
+SECOND, THIRD = "261110FAKE0002", "261110FAKE0003"
 
 
 class FinanceMixin:
     """For a case of test_marketplace_sales.py: the order export, and what every result must be like."""
 
-    LAZADA = "900000000000001"
+    ORDER, LAZADA = "261110FAKE0001", "900000000000001"  # Shopee's number starts with the day of the order
 
     @staticmethod
     def everyday_order(platform, day):
         """With the shape of a real number: the order export is read by it."""
-        return f"{day:%y%m}FAKEDAY0{day:%d}" if platform == "Shopee" else f"9000000{day:%Y%m%d}"
+        return f"{day:%y%m%d}FAKEDAY0" if platform == "Shopee" else f"9000000{day:%Y%m%d}"
 
     def setUp(self):
         super().setUp()
@@ -270,6 +270,7 @@ class ShopeeTest(FinanceCase):
         self.run_sales()
         step = self.step("more_taken", "Shopee")
         self.assertEqual((step["cents"], step["orders"]), (-1800, 2))
+        self.assertIn("Mostly what the platform's voucher or coins had paid. The files do not prove that for every order", step["says"])
         self.assertIn("For 1 of these orders the payment report does not have all of the refund yet, and the amount is our own value until it does", step["says"])
         self.payments["Shopee"] = [row for row in self.payments["Shopee"] if row["Order ID"] != f"#{self.ORDER}" and row["Order ID"] != self.ORDER]
         self.returns = [row for row in self.returns if row["COID"] != self.ORDER]
@@ -318,6 +319,25 @@ class OwnFilesTest(FinanceMixin, own_tests.OwnFilesCase):
         self.adjusted(self.ORDER, -9900)
         self.run_own()
         self.assertEqual(self.parts(self.ORDER, "Shopee"), {"shopee_took": -10900})
+
+    def test_beside_a_listed_return_what_only_shopee_shows_has_its_own_step(self):
+        """The list gave back 50.00 of 163.50. Shopee's own files show that the whole order was taken back, so nothing of it is a voucher."""
+        self.bought(self.ORDER, 16350, commission=1500, items=[("SKU-A", 1, 5450), ("SKU-B", 1, 5450), ("SKU-C", 1, 5450)])
+        self.came_back(self.ORDER, "SKU-A")["Total Refund Amount"] = "SGD 50.00"
+        self.released(self.ORDER, 14850)
+        self.adjusted(self.ORDER, -14850)
+        self.run_own()
+        self.assertEqual(self.parts(self.ORDER, "Shopee"), {"returns": -5000, "shopee_took": -11350})
+
+    def test_a_refund_that_the_report_shows_and_one_that_only_shopee_shows_are_both_taken(self):
+        """Two of three items came back, and both refunds were taken back, so nothing is still to come. What the total leaves out is another matter."""
+        self.bought(self.ORDER, 16350, total=15450, shopee_voucher=899, refund=-5450, items=[("SKU-A", 1, 5450), ("SKU-B", 1, 5450), ("SKU-C", 1, 5450)])
+        for number, item in (("R1", "SKU-A"), ("R2", "SKU-B")):
+            self.came_back(self.ORDER, item, number=number)["Total Refund Amount"] = "SGD 54.50"
+        self.released(self.ORDER, 10900)
+        self.adjusted(self.ORDER, -5450)
+        self.run_own()
+        self.assertEqual(self.parts(self.ORDER, "Shopee"), {"returns": -10900, "not_explained": 900})
 
 
 class LazadaTest(FinanceCase):
@@ -615,9 +635,12 @@ class PrivacyTest(FinanceCase):
         """A wrong copy can have the buyer's phone in that column. It must reach neither file that is kept."""
         local = "9" + "0" * 6 + "1"
         phones = {"local": local, "with the country": "65" + local, "dialled": "00" + "65" + local, "11 digits abroad": "86" + "138" + local,
-                  "14 digits": "00" + "62" + "81" + local, "14 digits, too": "00" + "81" + "90" + local}
+                  "14 digits": "00" + "62" + "81" + local, "14 digits, too": "00" + "81" + "90" + local,
+                  "14 digits that start as a month does": "86" + "01" + "38" + local, "two in one cell": local + local, "17 digits": "62" + "0812" + "345" + local}
+        another_day = "261111" + self.ORDER[6:]
         for platform in ("Shopee", "Lazada"):
-            for name, number in {**phones, "the other channel's": self.LAZADA if platform == "Shopee" else self.ORDER}.items():
+            others = {"the other channel's": self.LAZADA, "of another day than its row": another_day, "one character too long": self.ORDER + "7"} if platform == "Shopee" else {"the other channel's": self.ORDER}
+            for name, number in {**phones, **others}.items():
                 with self.subTest(name, platform=platform):
                     row = {**self.export_rows[-1], "marketplace": f"X-Boundaries {platform}", "marketplace_order_id": f"'{number}"}
                     self.stops(f"row {len(self.export_rows) + 1}: marketplace_order_id is not an order number of {platform}",
@@ -730,6 +753,14 @@ class LaterRunTest(FinanceCase):
         self.later_run()
         self.assertEqual(self.finance(month="2026-09"), before)
         self.assertIn("From finance's two exports to our net sales: 2026-10 Shopee", self.stdout)  # the months that this run read
+
+    def test_the_price_of_the_returned_goods_is_remembered(self):
+        """Without it, an older month's "more taken back" would turn into "not explained" in the next run."""
+        self.returns[-1]["Total Refund Amount"] = "SGD 100.00"
+        self.run_with_orders()
+        self.assertEqual(self.finance(month="2026-09")["orders"]["900000000000009"]["parts"], {"returns": -10000, "more_taken": -900})
+        self.later_run()
+        self.assertEqual(self.finance(month="2026-09")["orders"]["900000000000009"]["parts"], {"returns": -10000, "more_taken": -900})
 
     def test_the_export_is_remembered_when_its_month_is_read_again(self):
         self.run_with_orders()

@@ -6730,7 +6730,7 @@ class Bf2DecisionTests(Bf2TestCase):
 
     def test_D1_phone_only_is_never_created_and_counted_without_a_ref(self):
         self.add("BF2D01", phone=plus(sg(21)), email=None)
-        self.add("BF2D02", phone=plus(sg(22)), email="broken@")
+        self.add("BF2D02", phone=plus(sg(22)), email="no mail")
         result = self.bf2(apply=True)
         self.assertEqual(result["counts"]["bf2_phone_only_not_created"], 2)
         self.assertEqual((result["refs"], self.shopify.created, self.shopify.email_reads), ([], [], []))
@@ -7377,7 +7377,8 @@ class Bf2Fix1EmailTests(Bf2TestCase):
                 self.ledger.conn.commit()
                 result = self.bf2(apply=apply)
                 self.assertEqual(result["counts"]["bf2_email_unusable"], 12)
-                self.assertEqual((result["counts"]["bf2_phone_only_not_created"], result["counts"]["bf2_no_contact"]), (6, 6))
+                self.assertEqual(result["counts"], {"bf2_email_unusable": 12, "bf2_email_stray_sign": 12})  # row 124: staff see every one
+                self.assertEqual(self.codes_for(result, "BF2E0P") + self.codes_for(result, "BF2E0N"), ["bf2_email_stray_sign"] * 2)
                 self.assertEqual((self.shopify.email_reads, self.shopify.created), ([], []))
 
     def test_create_and_both_reads_refuse_an_odd_email_before_any_send(self):
@@ -7912,7 +7913,7 @@ class Bf2bEmailTrimTests(Bf2TestCase):
         result = self.bf2()
         # The tab-wrapped copy is no email to send, but another member's box holds the address (row 85).
         self.assertEqual(self.codes_for(result, "BF2T01"), ["bf2_email_shared_in_ac2"])
-        self.assertEqual(self.codes_for(result, "BF2T02"), ["bf2_no_contact"])
+        self.assertEqual(self.codes_for(result, "BF2T02"), ["bf2_email_stray_sign"])  # row 124: typed, so not "no contact"
         self.assertEqual(result["counts"]["bf2_email_unusable"], 1)
         self.assertEqual([m.member_no for m in self.ac2.lookup(None, [], email=em(1))], ["BF2T01"])  # the fake: as the SQL condition
         self.assertIsNone(sync.email_key(" " + em(1) + "\n"))
@@ -9899,6 +9900,17 @@ class ImportMatchRuleTests(ImportTestCase):
             with self.subTest(typed=typed):
                 self.world(email=typed)
                 self.held("bf2_phone_only_not_created")
+
+    def test_an_email_box_with_an_at_sign_and_no_clean_email_is_shown_to_staff(self):
+        """Row 124: with a mobile and without one; also an "@" typed full-width."""
+
+        mail = em(1)
+        for typed in ("broken@", "@example.com", mail.replace(".com", ",com"), mail.replace("@", " @"), mail.replace("@", "@ "), mail.replace("@", "@@"),
+                      mail.replace("@", "\u200b@"), mail.replace("@", "\uff20"), f"{mail}&{em(2)}"):
+            for phone in (plus(sg(1)), None):
+                with self.subTest(typed=ascii(typed), phone=phone):
+                    self.world(email=typed, phone=phone)
+                    self.held("bf2_email_stray_sign")
 
     def test_what_is_known_without_a_search_uses_up_no_search(self):
         self.world(email=None)

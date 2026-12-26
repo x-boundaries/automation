@@ -256,7 +256,9 @@
     });
     var openByItem = {};
     lines.forEach(function (l) { openByItem[codeKey(l.item)] = (openByItem[codeKey(l.item)] || 0) + l.open; });
-    return { lines: lines, openByItem: openByItem };
+    // How the file has worked `open` out, for the notes. A file from before the field counts such goods as still open.
+    var rule = "ordered - received on each PO line, never below 0" + (F.arrived_unlinked === undefined ? "" : ", less units that arrived without an order link. They come off the oldest open order of the same item and vendor") + ".";
+    return { lines: lines, openByItem: openByItem, openRule: rule };
   }
 
   function parseAc1(raw) {
@@ -720,7 +722,7 @@
       return { key: G.key, label: G.label, ordered: G.ordered, received: G.received, open: G.open, items: Object.keys(G.itemSet).length };
     });
     if (by === "size") rows.sort(bySizeThenKey); else rows.sort(function (a, b) { return b.open - a.open || (a.key < b.key ? -1 : 1); });
-    return { by: by, rows: rows, totals: tot, notes: ["Open = ordered - received on each PO line, never below 0. AutoCount keeps no supplier delivery date."] };
+    return { by: by, rows: rows, totals: tot, notes: ["Open = " + purchasing.openRule + " AutoCount keeps no supplier delivery date."] };
   }
 
   // Largest remainder in tenths of a percent, so the shares always sum to exactly 100.0.
@@ -890,7 +892,7 @@
       ? ["Stock now = the close on " + dayIso(state.closeDay) + " at " + (sp.all ? "every place in the stock file" : "the places " + sp.channels.join(", ") + (sp.channels.length === 1 ? " sells" : " sell") + " from") + " (" + sp.once.places.join(", ") + "), each counted once; negative balances are counted as they stand and shown apart."]
       : ["Stock now is not counted (n/a): " + noPoolWords(sp) + ", so its stock is not known. Pick All channels to count every place."];
     if (sp.counted && sp.noPool.length) notes.push(noPoolWords(sp) + ", so stock now counts only the pools of the other picked channels.");
-    notes.push(purchasing ? "Open PO units are company-wide (a PO has no location): ordered - received on each PO line, never below 0." : "Open PO units not loaded.");
+    notes.push(purchasing ? "Open PO units are company-wide (a PO has no location): " + purchasing.openRule : "Open PO units not loaded.");
     return { by: by, closeDay: dayIso(state.closeDay), channels: sp.channels, pools: sp.once.pools, places: sp.once.places, allPools: sp.all, stockCounted: sp.counted, noPoolChannels: sp.noPool,
       rows: rows, totals: tot, notes: notes };
   }

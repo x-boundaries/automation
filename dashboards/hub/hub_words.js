@@ -78,6 +78,10 @@
       "Step": "What is added or taken off. The bold lines are where the lines above them lead.", "Shopee": "Shopee's orders, by the day of the order.", "Lazada": "Lazada's orders, by the day of the order." } },
     payColumns: { say: "Every column of SiteGiant's payment report, with its total. Press one for its orders.", cols: {
       "Column in the report": "The name in SiteGiant, and what we count it as.", "Total": "The total of the column in SiteGiant's report, S$ with GST." } },
+    netExport: { say: "How the total of SiteGiant's order export becomes our net sales. Press a line for its steps and orders.", cols: {
+      "Step": "What is added or taken off. The bold lines are where the lines above them lead.", "Shopee": "Shopee's orders, by the day of the order.", "Lazada": "Lazada's orders, by the day of the order." } },
+    netReturns: { say: "Why the refund column of SiteGiant's return list adds up to more than buyers got back.", cols: {
+      "Refunds": "From the column's total to what was given back.", "Shopee": "Returns of the month's Shopee orders.", "Lazada": "Returns of the month's Lazada orders." } },
     netMonths: { say: "Shopee and Lazada sales of the month, from the platforms' own reports." },
     netDays: { say: "The same sales by the day of the order." },
     netOrders: { say: "The same sales, one line per order." },
@@ -146,6 +150,18 @@
         rows: [["Payout in SiteGiant's report", "97.01"], ["Fees and shipping", "+11.99"], ["Sale in SiteGiant's report", "109.00"], ["GST", "-9.00"], ["Net sales", "100.00"], ["Fees and shipping, without GST", "-11.00"], ["Cost of the goods", "-50.00"], ["Profit after fees", "39.00"], ["Margin after fees", "39.0%"]],
         note: "The payout is already without the fees. They are added back to find the sale, and come off again for the margin." },
       missing: "Not in it: ads, campaign and marketing packages, Lazada's programme fee and vouchers that we repay, so finance's net margin is lower."
+    },
+    exports: {
+      answers: "Why the totals of finance's two SiteGiant exports are not our net sales, and what makes the difference.",
+      steps: [["Total of the orders", "every order of the month in the order export, once. Without that export, the orders in SiteGiant's payment report."],
+        ["Returns", "what buyers got back by the return list, each return once. When the platform took back more than that, it is mostly what its voucher or coins had paid."],
+        ["Discounts that the platforms pay us", "the buyer paid less, and Shopee or Lazada pays us the rest. So it is our sale."],
+        ["Net sales with GST", "what is left. Each order can be opened to see its own steps."],
+        ["Net sales", "the same without GST. It is the month's figure on the other tabs."]],
+      example: { title: "An example: four orders on Lazada", cols: ["Column, added up", "Counted once"], key: ["Total of the orders", "Net sales with GST", "Net sales"],
+        rows: [["Total of the orders", "343.60", "300.00"], ["Cancelled orders", "", "-60.00"], ["Given back on the return list", "-87.20", "-43.60"], ["Lazada's part of a discount", "", "+5.00"], ["Net sales with GST", "", "201.40"], ["GST", "", "-16.63"], ["Net sales", "", "184.77"]],
+        note: "The returned order had two items, so both exports have it in two rows: its total of 43.60 and its refund of 43.60 are there twice. We count each once." },
+      missing: "Not in it: fees, cost and margin. They are on the tab From payout to margin."
     }
   };
   return { common: COMMON, tables: T, other: other, GUIDES: GUIDES };

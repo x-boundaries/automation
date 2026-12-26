@@ -36,8 +36,8 @@ SLIM_COLUMNS = frozenset((
     "coupon_amount", "bundle_amount", "discount_amount", "voucher_amount", "shipping_voucher_amount", "tax_total", "product_include_tax",
     "other_adjustment_total", "affiliate_commission_amount"))
 # The shape of a real order number, so that a buyer's phone number is none: with its country and "00" it can have 14 digits.
-# Shopee's has 14 characters and starts with the year and month, Lazada's has 15 digits.
-ORDER_NUMBERS = {SHOPEE: r"[2-9]\d(0[1-9]|1[0-2])[0-9A-Z]{10}", LAZADA: r"[1-9]\d{14,}"}
+# Shopee's is the day of the order (YYMMDD) and 8 characters more, Lazada's has 15 digits.
+ORDER_NUMBERS = {SHOPEE: r"\d{6}[0-9A-Z]{8}", LAZADA: r"[1-9]\d{14}"}
 # A status goes into the file for the Hub, so only words that are known to be one.
 KNOWN_STATUSES = {text.casefold(): text for text in ("Completed", "Cancelled", "Shipped", "Returned", "Pending Process", "Lost or Damaged", "Unpaid")}
 OTHER_STATUS = "another status"
@@ -57,7 +57,7 @@ SAYS = {  # in the order of the steps
     PLATFORM_VOUCHER: "Vouchers that Shopee paid for: the order total leaves them out, and we are paid for them",
     REBATE: "Rebates: Shopee's own, or Lazada's for LazCoins",
     CO_FUND: "The part of a discount that Lazada pays us",
-    MORE_TAKEN: "More taken back from us than the buyer got: what the platform's voucher or coins had paid goes back too",
+    MORE_TAKEN: "More taken back from us than the return list shows. Mostly what the platform's voucher or coins had paid. The files do not prove that for every order",
     LESS_TAKEN: "Given back on the return list, but not or not all taken back from us so far",
     TAKEN_IN_PART: "Some items of a return were given back. The return list shows only the refund of the whole return, so this is what was taken back from us",
     REPORT_REFUND: "Taken back in the payment report, and not given back on the return list",
@@ -187,7 +187,7 @@ class _SlimRow:
 
     def number(self, platform):
         text = self._cells[_NUMBER].lstrip("'#")
-        if not re.fullmatch(ORDER_NUMBERS[platform], text, re.ASCII):
+        if not re.fullmatch(ORDER_NUMBERS[platform], text, re.ASCII) or platform == SHOPEE and text[:6] != self.day()[2:].replace("-", ""):
             raise self._wrong(_NUMBER, f"an order number of {platform}")
         return text
 

@@ -30,7 +30,7 @@ Every 15 minutes (about 7 minutes after `\XB\XB-MemberSync`) the tool:
 
 **A held claim receipt is looked at again whenever its order is read again.** If the order stops qualifying while the receipt is held (a unit refund below S$300, a cancellation, any other reason), the receipt is settled for good with code `order_no_longer_qualifies` and never re-opens: silently, because nothing was granted. A refund by money settles it as `refund_unattributed` with that alert, once. A receipt re-opens only when the order as last read still qualifies. An order that is moved to another customer (or loses its customer) while its receipt is held settles the hold the same way, silently; the new customer is handled by hand.
 
-**Claim links are voided, never edited.** Links written in observe (B1, B2) and by the index (B3) are append-only rows. A wrong one is voided with `unlink` (section 4, "Void one claim link"): the link row stays as history and the void is a new row. A voided pair (that customer and that member) is never linked again by the tool: an order of that customer is held with `claim_pair_unlinked` and one `claim_needs_review` alert, and the index counts `index_pair_unlinked`. The customer may be claimed to another member, and the member to another customer, by the normal rule. Links of the #155 sync are never written, voided or masked by this tool: a wrong #155 link is fixed in the #155 process.
+**Claim links are voided, never edited.** Links written in observe (B1, B2) and by the index (B3) are append-only rows. A wrong one is voided with `unlink` (section 4, "Void one claim link"): the link row stays as history and the void is a new row. A voided pair (that customer and that member) is never linked again by the tool: an order of that customer is held with `claim_pair_unlinked` and one `claim_needs_review` alert, and the index counts `index_pair_unlinked`. **A pair taken apart in the sign-up sync counts the same**: its link was undone there (`link-pair --undo`), or the owner called the pair NOT SAME. Only a person links it again, with the sync's `link-pair`; the held order then goes on. The sync's answers are read read-only from `link_undos.sqlite3` and `missed_matches.sqlite3`; a file that cannot be read stops the run (exit 2). The customer may be claimed to another member, and the member to another customer, by the normal rule. Links of the #155 sync are never written, voided or masked by this tool: a wrong #155 link is fixed in the #155 process.
 
 ## 2. What it never does
 
@@ -224,7 +224,7 @@ Stop: `claim_links_voided` above 0 at step 1, `check-config` refuses (other than
 - Upgrade a `GUEST` to `MEMBER` in store after a S$300 receipt (and set the `ExpiryDate`). A `MEMBER` made by staff is never undone by the tool.
 - The in-store rule, one line for the staff briefing: "S$300 means what the customer keeps and pays for with money. Selling a gift card counts. The part of a bill paid **with** a gift card does not count. If an exchange within 7 days takes the bill below S$300, change the member back to GUEST."
 - Check the alerts from the digest:
-  - `claim_needs_review`: the customer and the AC2 member could not be linked safely (name mismatch, more than one customer on the phone, both MemberNo forms, a link conflict, or a pair voided by `unlink`: `claim_pair_unlinked`). The receipt is held and is **not** re-checked.
+  - `claim_needs_review`: the customer and the AC2 member could not be linked safely (name mismatch, more than one customer on the phone, both MemberNo forms, a link conflict, or a pair somebody took apart, by `unlink` here or in the sync by an undo or NOT SAME: `claim_pair_unlinked`). The receipt is held and is **not** re-checked.
   - `unlinked_with_applied`: a claim link was voided after its receipt was upgraded; check that member in AutoCount by hand.
   - A receipt held with `held_write_released`: its `HELD` write was released as not intended; upgrade that member by hand if still due.
   - `qualified_member_no_phone`: a signed-up customer with a S$300 order has no phone, so the sync never creates their member.
@@ -409,7 +409,7 @@ A pair that fails check 2, 4, 5, 6 or 8, or that waits for a take-back, is looke
 
 ### Taking an email back
 
-- **By itself:** when a link is undone (`link-pair --undo`, an import link void, or this tool's `unlink`), the next `on` run clears the email it wrote. It needs the undo record itself: a link that is only missing takes nothing back.
+- **By itself:** when a link is undone (`link-pair --undo`, an import link void, or this tool's `unlink`), the next `on` run clears the email it wrote. It needs the undo record itself, from after the run that wrote the email began: a link that is only missing takes nothing back, and an older undo (the pair was linked again before the email) does not count.
 - **By hand:** `email-undo` for one pair, or `--all` (at most 50 a run). It works in every mode and keeps the link.
 - **Only its own email.** If staff changed or cleared it since, theirs stays.
 - **Once.** A pair whose email was taken back never gets one again, also when it is linked again. Staff type it.
@@ -443,6 +443,7 @@ Refusals: `email_fill_settings_missing`, `email_fill_mode_not_allowed`, `email_f
 
 - **Unclear** (`email_write_uncertain`): the run ends. The next run after the time limit reads the record and settles it. A save is never sent a second time for the same decision. Until it is settled nothing else is written.
 - **Held** (`email_write_held`): our email is there but another column changed, the member is gone, or something was queued to go out. Every `apply` run refuses with `email_fill_held_rows_present`. Look at the member in AutoCount, then `release-held --customer-ref <c-ref> --member-last3 <3> --finding as_intended|not_as_intended`, dry run first. `as_intended`: AutoCount shows what the save meant (the email there after a fill, none after a take-back), and the pair goes on as if the save had landed. `not_as_intended` closes the pair.
+- **A take-back released as `not_as_intended`:** an email is still on the member, and no command removes it any more (`email-undo` answers `email_undo_not_ours`). The right person's link is closed too when the step next looks at it, because the box is not empty. If the email is the wrong one, clear it in AutoCount by hand and type the right one.
 - **`email_fill_failed`**: a read for the step failed. The S$300 part of the run still ran, and the run ends as failed (exit 2). The next run tries again.
 
 ### Going back to older code
