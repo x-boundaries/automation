@@ -267,6 +267,24 @@ class NewestBillTests(AdmissionBase):
         self.assertEqual(0, tenant.inventory_calls)
 
 
+class NameTakenTests(AdmissionBase):
+    def test_a_name_already_used_is_held_before_any_download(self) -> None:
+        self.acquire({EB: self.portal_with(EB, ("Invoice EB.pdf", "2026-10-01")), TN: self.tenant()})
+        portal = self.portal_with(EB, ("OCT 2026 - Invoice EB.pdf", "2026-10-09"))
+        result = self.acquire({EB: portal, TN: self.tenant()})
+        self.assertIn("EG_V4_DISPLAY_NAME_COLLISION", str(result["acquisition"][EB]))
+        self.assertEqual([], portal.acquire_calls)
+        self.assertFalse(self.archived("2026-10-09").exists())
+
+
+class FilingOrderTests(AdmissionBase):
+    def test_an_earlier_bill_that_still_waits_is_filed_before_the_newer_one(self) -> None:
+        for name, day in (("Invoice A.pdf", "2026-10-01"), ("Invoice B.pdf", "2026-11-01")):
+            self.acquire({EB: self.portal_with(EB, (name, day)), TN: self.portal_with(TN)})
+        self.assertEqual(["OCT 2026 - EnergyGrid - EB Bill - Invoice A.pdf", "NOV 2026 - EnergyGrid - EB Bill - Invoice B.pdf"],
+                         self.uploaded())
+
+
 if __name__ == "__main__":
     import unittest
 
