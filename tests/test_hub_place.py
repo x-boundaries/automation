@@ -376,7 +376,7 @@ class OnTheScreen(unittest.TestCase):
 
 # Sections as the Hub draws them: a title, the line under it, its buttons and its table. Made-up rows. The page is drawn again on every press.
 HEADS = """<!doctype html><meta name="viewport" content="width=device-width"><style>:root { --bg: rgb(246, 245, 238); --surface: rgb(255, 255, 255); --ink: rgb(0, 0, 0); --navy: rgb(10, 20, 60); --on-navy: rgb(255, 255, 255); --line: rgb(200, 200, 200); }
-%(css)s body { margin: 0; } .fb { height: 50px; } h1, h2, h3, p { margin: 0; } section.panel { padding: 16px; display: grid; gap: 12px; min-width: 0; background: var(--surface); } .split { display: grid; gap: 12px; } .sr-wide td { min-width: 190px; } .cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%%, 320px), 1fr)); gap: 14px; }</style>
+%(css)s body { margin: 0; } .fb { height: 50px; } h1, h2, h3, p { margin: 0; } section.panel { padding: 16px; display: grid; gap: 12px; min-width: 0; background: var(--surface); } .split { display: grid; gap: 12px; } .sr-wide td { min-width: 190px; } .cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%%, 320px), 1fr)); gap: 14px; } #seasons th { padding: 7px 2px 7px 31px; text-align: right; font-size: 15px; }</style>
 <div class="wrap" id="app"><div id="top"><div class="xbt-band"><div style="height: 60px">Title</div><nav class="xbt-tabs"><button class="xbt-tab">Page</button></nav></div></div>
 <div id="tabs"></div><div id="ctrls" class="fb-host"><div class="fb">Filters</div></div><main id="view" class="stack" tabindex="-1"></main></div>
 <script>window.requestAnimationFrame = function (f) { return setTimeout(function () { f(performance.now()); }, 16); };</script>
@@ -431,7 +431,8 @@ job("a box in use", async function () { $("box").focus({ preventScroll: true });
 job("a wide table", async function () {
   await intoWide(); var b = el("#seasons").parentNode;
   b.scrollLeft = 333; b.dispatchEvent(new Event("scroll")); await frame(); await frame();
-  var t = titlesOf("seasons"), r = Object.assign({ wide: b.classList.contains("wide") }, shot("seasons")); r.boxH = Math.round(box(b).height); r.apart = Math.max.apply(null, t.cells.map(function (c, i) { return Math.abs(box(c).left - box(el("#seasons").tHead.rows[0].cells[i]).left); }));
+  var t = titlesOf("seasons"), r = Object.assign({ wide: b.classList.contains("wide") }, shot("seasons")); r.boxH = Math.round(box(b).height); var wordsOf = function (e) { var g = document.createRange(); g.selectNodeContents(e); return g.getBoundingClientRect(); };
+  r.apart = Math.max.apply(null, t.cells.map(function (c, i) { var a = wordsOf(c), o = wordsOf(el("#seasons").tHead.rows[0].cells[i]); return Math.max(Math.abs(a.left - o.left), Math.abs(a.right - o.right)); }));
   var y = scrollY; await tap(t.cells[4]); r.pressed = pressed.slice(); r.y = scrollY - y; r.left = el("#seasons").parentNode.scrollLeft; r.hint = t.cells[0].title; place.hold(drawView); r.at_once = titlesOf("seasons").copy;
   r.ends = []; r.over = 0; for (var px = 100; px >= 0; px -= 10) { await to(scrollY + box(el("#seasons").parentNode).bottom - menuH() - px); var e = titlesOf("seasons"); if (e.copy) r.ends.push(e.bottom - Math.round(box(el("#seasons").parentNode).bottom));
     for (var h of document.querySelectorAll(".hub-head.on")) for (var part of h.querySelectorAll("b, button")) { var q = box(part), at = document.elementFromPoint(q.left + 4, q.top + q.height / 2); if (q.height && q.top > menuH() && at && at.closest(".hub-cols")) r.over++; } } return r;
@@ -535,7 +536,7 @@ class HeadingsFollow(unittest.TestCase):
             self.assertTrue(r["wide"])
             self.assertTrue(r["titles"]["copy"])
             self.under_each_other(r)
-            self.assertLessEqual(r["apart"], 1, "each title over its own column")
+            self.assertLessEqual(r["apart"], 1, "each title over its own column, in the table own spacing")
             self.assertEqual((r["pressed"], r["y"], r["left"], r["hint"]), (["seasons k3"], 0, 333, "What it is"), "they sort, and nothing moves")
 
             self.assertTrue(r["at_once"], "with the drawing itself")

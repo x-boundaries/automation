@@ -289,6 +289,8 @@
           list(c.attributes).forEach(function (a) { if (!/^(class|colspan|rowspan|data-mean)$/.test(a.name)) c.removeAttribute(a.name); });
           if (c.hasAttribute("data-mean")) c.title = c.getAttribute("data-mean");
           c.setAttribute("data-n", i + " " + n);
+          var as = getComputedStyle(own[i].cells[n]);   // a table can have its own spacing by its id
+          ["padding", "textAlign", "fontSize", "whiteSpace"].forEach(function (k) { c.style[k] = as[k]; });
           list(c.querySelectorAll("[id], [tabindex]")).forEach(function (x) { x.removeAttribute("id"); x.removeAttribute("tabindex"); });
         });
       });
