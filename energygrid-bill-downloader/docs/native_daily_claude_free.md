@@ -12,8 +12,8 @@ installed because the portal had changed its buttons, and the older copy `298fed
 checked by Google's SHA-256 and emailed once each, since 26 Dec 2026, 16:04 SGT in the shared email design (section 11.1).
 The Claude task the daily run replaced is deleted. Sections 9 and 10 stay as the record of the switch-over.
 
-**Waiting for the next install** (section 11.2): two stricter checks of the portal's buttons, and the 14:00 email about a
-lost bill filed email.
+**Waiting:** the newer drawing code of the owner email, in n8n only (section 11.2). With the next install (section 11.3):
+two stricter checks of the portal's buttons, and the 14:00 email about a lost bill filed email.
 
 ## 1. Outcome
 
@@ -584,7 +584,25 @@ stops the step:
 
 A setting that is missing live counts as the default only after a look at the n8n node of that version.
 
-### 11.2 With the next install of this source
+### 11.2 The newer drawing code (n8n only, not live yet)
+
+`Draw Email` takes over the shared drawing code of #727. It keeps dates in the small print and wide amounts on one line.
+Today's bill emails have neither, so they look exactly the same before and after. It is upkeep and not urgent.
+
+Only the code of `Draw Email` changes. Do it as "the next change" in section 11.1, with these values:
+
+1. **Try first:** step D4 in [the look of the emails](../../docs/email_design.md#live-steps) runs the same drawing code. Once
+   its email has arrived, no trial of its own is needed.
+2. **Back up** under `C:\XB\backups\n8n\`: `versionId` and `activeVersionId` must be `f26a18b9...`, the version
+   of 26 Dec 2026. Any other stops the step.
+3. **Drift check:** against the export at `20de6323`, with the list above.
+4. **Change:** in the copy of this backup, replace the code of `Draw Email` with the code in the merged export. Nothing else.
+5. **Read back:** besides the version ids, only the code of `Draw Email` differs from the backup, and it equals the export.
+
+**Undo:** `PUT` the backup of point 2, `POST .../activate`, read it back. The backup of section 11.1 is older: it brings back
+the plain email.
+
+### 11.3 With the next install of this source
 
 - Two stricter checks of the portal's buttons. The owner sees no change.
 - A lost bill filed email leads to the 14:00 email (section 5). An email lost before the install is not told again.
