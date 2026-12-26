@@ -33,7 +33,7 @@ SAMPLES = {
         "Drive: review copy stored in the review folder",
         "Gmail: message ...a1b, labelled Needs review, left in the inbox.",
         'What to do: docs/simba_invoice_intake.md, "Needs review".']),
-    "simba_waiting": ops("SIMBA-INV", "WARN", "year_folder_2027_missing", "year_folder_2027_missing", [
+    "simba_waiting": ops("SIMBA-INV", "WARN", "year_folder_2027_folder_missing", "year_folder_2027_folder_missing", [
         "A SIMBA bill is not filed yet: the folder for 2027 is not ready. Nothing was stored.",
         "What to do: make the folder 2027 in the SIMBA folder in Drive.",
         "Bill month 2027-01. Gmail message ...a1b, labelled Waiting for folder, left in the inbox.",
@@ -53,7 +53,7 @@ SAMPLES = {
         "It stopped before it handled any email. Nothing was filed or changed.",
         "What to do: open the failed execution in n8n (failed runs are kept) and fix the cause. If it was started by",
         "new emails, run each one again as described in docs/town_council_notice_intake.md (Recovery)."]),
-    "stock_bills": ops("CONSIGN-INV", "ERROR", "stock_bills:sb_rows_moved", "stock_bills:sb_rows_moved", [
+    "stock_bills": ops("CONSIGN-INV", "ERROR", "stock_bills:compare:sb_rows_moved", "stock_bills:sb_rows_moved", [
         "The stock bill check finished with problems.",
         "SB_ROWS_MOVED: rows were sorted or changed while this run wrote to them; the next hourly check writes them again.",
         "SB_ROW_CHANGED: the invoice number or document of a row was changed by hand, so the row is not compared; restore it from version history.",

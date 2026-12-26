@@ -181,7 +181,7 @@ const XB_TOKENS = {
     steps: [{ word: 24, side: 8, font: 'base', whole: true }, { word: 16, side: 8, font: 'base', whole: true },
       { word: 16, side: 4, font: 'base', whole: true }, { word: 16, side: 4, font: 'base' },
       { word: 12, side: 4, font: 'base' }, { word: 12, side: 4, font: 'small' }, { word: 12, side: 4, font: 'tiny' },
-      { word: 8, side: 4, font: 'tiny' }, { any: true, side: 4, font: 'tiny' }],
+      { word: 8, side: 4, font: 'tiny' }, { word: 8, side: 2, font: 'tiny' }, { any: true, side: 2, font: 'tiny' }],
   },
   // Tone -> colour names: [badge background, badge text and border].
   tone: {
@@ -315,10 +315,11 @@ function xbBanner(text) {
 }
 
 // The small print: each line stays one plain string, because the inbox check reads the last one.
+// The small print. Its dates and amounts stay on one line too, but the last line is plain: the inbox check reads it.
 function xbFooter(lines) {
   return xbRow('padding:' + XB_S.footer, '<div style="border-top:' + XB_Z.hairline + ' solid ' + XB_C.rule + ';padding-top:'
     + XB_S.footerRule + ';font-size:' + XB_F.tiny + ';line-height:' + XB_F.lineBody + ';color:' + XB_C.faint
-    + '">' + lines.map(xbEsc).join('<br>') + '</div>');
+    + '">' + lines.map((line, i) => (i < lines.length - 1 ? xbText(line) : xbEsc(line))).join('<br>') + '</div>');
 }
 
 // A square status badge: the header band and the badge columns.

@@ -24,6 +24,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+from tests.email_alert_samples import joined  # noqa: E402
 from tests.email_subjects import alert_subject  # noqa: E402
 
 WORKFLOW = ROOT / "n8n-workflows" / "xt_trip_discount_codes.workflow.json"
@@ -1845,7 +1846,7 @@ class XtAlertTests(XtBase):
         sent = self.send(alert)
         message = email.message_from_bytes(base64.urlsafe_b64decode(sent["raw"] + "=" * (-len(sent["raw"]) % 4)),
                                            policy=email.policy.default)
-        html = message.get_body(("html",)).get_content()
+        html = joined(message.get_body(("html",)).get_content())
         text = message.get_body(("plain",)).get_content()
         self.assertIn(">XT trip codes: rows not checked in Shopify<", html)
         self.assertTrue(text.startswith("XT TRIP CODES: ROWS NOT CHECKED IN SHOPIFY\r\nFAIL"), text[:80])

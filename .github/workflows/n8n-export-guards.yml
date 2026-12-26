@@ -4,7 +4,8 @@ name: n8n-export-guards
 # windows-full-suite legs, but that workflow triggers on listed paths only, so a pull
 # request that adds or changes an n8n export without touching a listed file skipped them. This job
 # runs both guards on any change under n8n-workflows/, and runs every export's Code steps with only what n8n's
-# Code steps have (#244; Node runs them). Offline: files only, fake data only; no
+# Code steps have (#244; Node runs them). It also checks the subject of everything that sends an email, a new export too,
+# and that the two email senders still tell somebody when n8n cannot run one of their steps (#325). Offline: files only, fake data only; no
 # secret, credential or live system is used. tests/test_n8n_export_guards_ci.py pins this file.
 #
 # live-import-dry-run (#316 G2 L7): the live-import helper's offline contract test. Docker is a
@@ -22,6 +23,11 @@ on:
       - "tests/test_n8n3_always_output_data_guard.py"
       - "tests/test_n8n_code_step_runtime.py"
       - "tests/n8n_code_runtime.py"
+      - "tests/test_xb_email_subjects.py"
+      - "tests/email_subjects.py"
+      - "tests/test_email_sender_whole_runs.py"
+      - "tests/intake_whole_run.js"
+      - "apps-script/**"
       - "tests/test_n8n_export_guards_ci.py"
       - ".github/workflows/n8n-export-guards.yml"
   workflow_dispatch:
@@ -54,9 +60,9 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - name: No Telegram node, no Always Output Data on a multi-output node, steps run as n8n runs them
+      - name: No Telegram node, no Always Output Data on a multi-output node, steps run as n8n runs them, emails
         shell: bash
-        run: python -m unittest tests.test_no_telegram_nodes tests.test_n8n3_always_output_data_guard tests.test_n8n_code_step_runtime tests.test_n8n_export_guards_ci -v
+        run: python -m unittest tests.test_no_telegram_nodes tests.test_n8n3_always_output_data_guard tests.test_n8n_code_step_runtime tests.test_xb_email_subjects tests.test_email_sender_whole_runs tests.test_n8n_export_guards_ci -v
   live-import-dry-run:
     runs-on: windows-latest
     steps:

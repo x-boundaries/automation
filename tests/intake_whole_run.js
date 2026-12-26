@@ -1,7 +1,7 @@
 // Walks a whole committed intake export offline, step by step, the way n8n 3.6.4 does (execution order v1: the higher
 // step first, a branch finished before the next one starts), against a made-up Gmail and Google Drive.
-// Used by tests/test_intake_whole_runs.py and tests/test_consignment_whole_runs.py. No network, no n8n. Code steps run through runCodeStep of
-// tests/n8n_code_runtime.py; which output `$('Step').first()` reads is worked out as n8n does (nearest connection).
+// Used by tests/test_intake_whole_runs.py, tests/test_consignment_whole_runs.py and tests/test_email_sender_whole_runs.py (the two
+// shared email senders, class SenderWorld). No network, no n8n. Code steps run through runCodeStep of tests/n8n_code_runtime.py; which output `$('Step').first()` reads is worked out as n8n does (nearest connection).
 //
 // "runner fails" is the fault a Code step cannot catch: n8n's task runner is busy, too slow or out of memory, so the code
 // never ran. n8n then ignores the step's error output. A step that goes on after an error hands its INPUT to its normal
@@ -16,6 +16,8 @@ const runCodeStep = new Function('require', plan.runner + '; return runCodeStep;
 const copy = (value) => JSON.parse(JSON.stringify(value));
 const FOLDER = 'application/vnd.google-apps.folder';
 class RunnerFails extends Error {}
+// n8n's own text helper in expressions (string-extensions.js: UTF-8, plain base64).
+String.prototype.base64Encode = function () { return Buffer.from(String(this), 'utf8').toString('base64'); };
 
 function walker(workflow, world, settings) {
   const nodes = Object.fromEntries(workflow.nodes.map((node) => [node.name, node]));
@@ -92,7 +94,7 @@ function walker(workflow, world, settings) {
     async function execute(node, items, previous) {
       const p = node.parameters;
       const kind = node.type.split('.').pop();
-      if (kind === 'noOp') return [items];
+      if (kind === 'noOp' || kind === 'executeWorkflowTrigger') return [items];
       if (kind === 'stopAndError') throw new Error(p.errorMessage);
       if (kind === 'set') {
         return [items.map((item) => ({ json: Object.assign({}, p.includeOtherFields ? item.json : {}, Object.fromEntries(
@@ -116,7 +118,7 @@ function walker(workflow, world, settings) {
       }
       if (kind === 'code') {
         world.codeRuns[node.name] = (world.codeRuns[node.name] || 0) + 1;
-        if (world.runner && world.runner.step === node.name && world.codeRuns[node.name] === (world.runner.nth || 1)) {
+        if (world.runner && ['every step', node.name].includes(world.runner.step) && world.codeRuns[node.name] === (world.runner.nth || 1)) {
           throw world.runner.error ? new Error('unexpected') : new RunnerFails('Task request timed out after 60 seconds');
         }
         const helpers = { getBinaryDataBuffer: async (index, key) => Buffer.from(items[index].binary[key].data, 'base64') };
@@ -143,6 +145,7 @@ function walker(workflow, world, settings) {
           if (kind === 'executeWorkflow') answers.push({ json: await world.send(node.name, work(p.workflowInputs.value, item, node.name)) });
           else if (kind === 'gmail') answers.push(...gmail(node, item).map((json) => ({ json })));
           else if (kind === 'httpRequest') answers.push(await http(node, item));
+          else if (kind === 'dataTable') answers.push(...world.dataTable(p.operation, work(p.operation === 'get' ? p.filters : p.columns.value, item, node.name), p.limit).map((json) => ({ json })));
           else throw new Error('step type not handled: ' + node.type);
         } catch (error) {
           // As n8n: one item that fails goes to the error output or stays in its place; the other items go on.
@@ -154,6 +157,7 @@ function walker(workflow, world, settings) {
     }
 
     const stack = [{ name: start, items: firstItems, previous: null }];
+    let answer = null; // what a called workflow gives its caller: the result of the step that ran last
     while (stack.length) {
       if (steps.length > 5000) throw new Error('endless run');
       const { name, items, previous } = stack.shift();
@@ -170,6 +174,7 @@ function walker(workflow, world, settings) {
         else return { steps, stopped_at: name, message: failed[0].json.error };
       }
       (ran[name] = ran[name] || []).push(result);
+      answer = (result.find((items) => items && items.length) || [{ json: null }])[0].json;
       const next = [];
       outputs(name).forEach((targets, output) => {
         const out = result[output] && result[output].length ? result[output]
@@ -179,7 +184,7 @@ function walker(workflow, world, settings) {
       const place = (one) => nodes[one.name].position;
       stack.unshift(...next.sort((a, b) => place(a)[1] - place(b)[1] || place(a)[0] - place(b)[0]));
     }
-    return { steps, stopped_at: null, message: '' };
+    return { steps, stopped_at: null, message: '', answer };
   };
 }
 
@@ -309,6 +314,31 @@ class World {
   path(id) { return !this.drive[id] || ['FOLDER_PARENT', 'FOLDER_REVIEW'].includes(id) ? id : this.path(this.drive[id].parents[0]) + '/' + this.drive[id].name; }
 }
 
+// The two shared email senders: a made-up alert log table and Gmail's send. Every row and email of one call is kept.
+class SenderWorld {
+  constructor(story) { Object.assign(this, { rows: copy(story.rows || []), runner: story.runner || null, down: story.gmail_down === true, logDown: story.log_down === true, codeRuns: {}, emails: [] }); }
+  dataTable(operation, given, limit) {
+    if (this.logDown) throw new Error('data table not reachable');
+    if (operation === 'insert') {
+      this.rows.push({ id: this.rows.length + 1, ...given });
+      return [copy(this.rows.at(-1))];
+    }
+    return copy(this.rows.filter((row) => given.conditions.every((one) => one.condition === 'eq' && row[one.keyName] === one.keyValue)).reverse().slice(0, limit));
+  }
+  http(step, { method, url, body }) {
+    if (method !== 'POST' || url !== 'https://gmail.googleapis.com/gmail/v1/users/me/messages/send') throw new Error('unknown call: ' + method + ' ' + url);
+    this.emails.push(body.raw === undefined ? null : body.raw);
+    return typeof body.raw !== 'string' || !body.raw ? { statusCode: 400, body: {} } : this.down ? { statusCode: 503, body: {} } : { statusCode: 200, body: { id: 'sent-1' } };
+  }
+}
+async function callSender(story) {
+  const world = new SenderWorld(story);
+  const before = world.rows.length;
+  const result = await walker(JSON.parse(fs.readFileSync(story.sender, 'utf8')), world, story.settings || {})(
+    'When Called By Another Workflow', [{ json: story.request }], '4321');
+  return { ...result, emails: world.emails, rows: world.rows, new_rows: world.rows.slice(before) };
+}
+
 // One story: made-up emails, then a list of things that happen. Every run of the workflow gives one snapshot.
 async function play(story) {
   const workflow = JSON.parse(fs.readFileSync(story.workflow, 'utf8'));
@@ -355,6 +385,6 @@ async function play(story) {
 
 (async () => {
   const results = [];
-  for (const story of plan.stories) results.push(await play(story));
+  for (const story of plan.stories) results.push(await (story.sender ? callSender(story) : play(story)));
   process.stdout.write(JSON.stringify(results));
 })().catch((error) => { console.error(error); process.exit(1); });
