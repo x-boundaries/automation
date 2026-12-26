@@ -1,0 +1,37 @@
+name: ci-area-files
+
+# Every file of the Performance Hub and of the marketplace tool is covered by a path pattern of the
+# workflows that test it (#211 row 22). Those workflows start on listed paths only, so none of them
+# would start for the very file their lists miss. This one has no path filter: it runs on every pull
+# request, reads file names and three workflow files, and names each file that no pattern covers.
+# No secret, credential or live system is used. tests/test_ci_area_files.py pins this file.
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  area-files:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Assert literal exact-head checkout
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          ACTUAL_SHA="$(git rev-parse HEAD)"
+          test -n "${EXPECTED_SHA}"
+          test "${ACTUAL_SHA}" = "${EXPECTED_SHA}"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Every Hub and marketplace file is covered by a workflow path pattern
+        shell: bash
+        run: python -m unittest tests.test_ci_area_files -v

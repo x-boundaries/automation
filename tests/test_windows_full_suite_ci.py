@@ -255,7 +255,7 @@ WINDOWS_JOB = """\
 PINNED_WORKFLOW = """\
 name: windows-full-suite
 
-# The repository's whole offline test suite on Windows, as eleven parallel legs on one asserted
+# The repository's whole offline test suite on Windows, as thirteen parallel legs on one asserted
 # exact head (#211). It runs when member-gateway-tests or member-create-uat-tests would run: its
 # pull request paths are both of their path lists, so a pull request that touches both member
 # areas runs these legs once, and only this workflow reports their check names (#211 rows 8
@@ -264,8 +264,9 @@ name: windows-full-suite
 # cover main, as member-gateway-tests did. No job contacts AutoCount, n8n, Google or any live
 # system.
 #
-# tests/_run_ci_full_suite.py names every leg (each targeted job's last leg and
-# full-offline-regression's last leg take the rest, so a new test or module always runs), and
+# tests/_run_ci_full_suite.py names every leg (each targeted job's last leg takes the rest of its
+# job, and a module no full-offline-regression leg names goes to one of them by a fixed rule, so
+# a new test or module always runs and changes nothing here), and
 # tests/test_windows_full_suite_ci.py pins this whole file, checks its path lists against the
 # two member workflows and its check names against every other workflow, and proves the legs run
 # every accepted test exactly once.
@@ -298,7 +299,7 @@ env:
 
 jobs:
   # Each targeted job runs its modules as two legs; full-offline-regression runs every other
-  # module as five legs, in parallel with them, and skips only the targeted jobs' modules.
+  # module as seven legs, in parallel with them, and skips only the targeted jobs' modules.
 @WINDOWS_JOBS@"""
 
 
@@ -461,11 +462,11 @@ class WindowsFullSuiteCiTests(unittest.TestCase):
         tzdata = "python -m pip install --quiet tzdata"
         for mutated in (
             # Matrix drift: a dropped or extra leg, include, exclude, a limit or fail-fast.
-            self.text.replace("        leg: [1, 2, 3, 4, 5]\n", "        leg: [1, 2, 3, 4]\n", 1),
+            self.text.replace("        leg: [1, 2, 3, 4, 5, 6, 7]\n", "        leg: [1, 2, 3, 4, 5, 6]\n", 1),
             self.text.replace("        leg: [1, 2]\n", "        leg: [1]\n", 1),
             self.text.replace("        leg: [1, 2]\n", "        leg: [1, 2, 3]\n", 1),
             self.text.replace("        leg: [1, 2]\n", "        leg: [1, 2]\n        include:\n          - leg: 2\n", 1),
-            self.text.replace("        leg: [1, 2, 3, 4, 5]\n", "        leg: [1, 2, 3, 4, 5]\n        exclude:\n          - leg: 5\n", 1),
+            self.text.replace("        leg: [1, 2, 3, 4, 5, 6, 7]\n", "        leg: [1, 2, 3, 4, 5, 6, 7]\n        exclude:\n          - leg: 7\n", 1),
             self.text.replace("      fail-fast: false\n", "      fail-fast: false\n      max-parallel: 1\n", 1),
             self.text.replace("      fail-fast: false\n", "      fail-fast: true\n", 1),
             # Job-level skips, the wrong runner, a timeout or a dependency that serialises the jobs.
@@ -496,7 +497,7 @@ class WindowsFullSuiteCiTests(unittest.TestCase):
                 1,
             ),
             self.text.replace(full_run, full_run + " --extra", 1),
-            self.text.replace(full_run, full_run.replace("${{ matrix.leg }}", "5"), 1),
+            self.text.replace(full_run, full_run.replace("${{ matrix.leg }}", "7"), 1),
             # The ACL diagnostic dropped, or the tzdata install widened, changed or doubled.
             self.text.replace(EXTRA_STEPS["powershell-static"], "", 1),
             self.text.replace(tzdata, tzdata + " requests", 1),
@@ -634,7 +635,7 @@ class WindowsFullSuiteCiTests(unittest.TestCase):
         for jobs in (
             "  offline:\n" + body,
             "  powershell-static-2:\n    name: Static checks (${{ matrix.leg }})\n" + body,
-            "  safe:\n    name: full-offline-regression (6)\n" + body,
+            "  safe:\n    name: full-offline-regression (8)\n" + body,
             "  safe:\n    needs:\n    - offline\n" + body.replace("- run: echo ok", "- name: powershell-static (1)\n        run: echo ok"),
             "  # powershell-static (1)\n  safe:\n    env:\n      name: powershell-static (1)\n" + body,
         ):
@@ -662,7 +663,7 @@ class WindowsFullSuiteCiTests(unittest.TestCase):
                 union.update(test.id() for test in selected)
         kept = runner.partition(accepted, runner.MEMBER_GATEWAY_TARGETED_MODULES)[0]
         for leg in runner.full_offline_legs():
-            selected, problems = runner.leg_tests(kept, runner.FULL_OFFLINE_SHARDS, leg, FULL_OFFLINE_JOB)
+            selected, problems = runner.full_offline_leg_tests(kept, leg)
             self.assertEqual(problems, [], leg)
             self.assertTrue(selected, leg)
             union.update(test.id() for test in selected)
