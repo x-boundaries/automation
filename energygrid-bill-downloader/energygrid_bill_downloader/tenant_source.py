@@ -571,14 +571,17 @@ class PlaywrightTenantRenderer:
                     raise SourceContractError(REF_RENDER_ROW_NOT_VISIBLE, stage=STAGE_RENDER)
                 # The innermost matching group is the table row; its first button opens the preview.
                 view = groups.last.locator("flt-semantics[role=button]").first
-                if (view.inner_text() or "").strip().casefold() not in PREVIEW_BUTTON_NAMES:
+                text = (view.inner_text() or "").strip()
+                # A name that is only in the label is no unnamed icon: it is a button this code does not know.
+                if text.casefold() not in PREVIEW_BUTTON_NAMES or (
+                        not text and (view.get_attribute("aria-label") or "").strip()):
                     raise SourceContractError(REF_RENDER_ROW_NOT_VISIBLE, stage=STAGE_RENDER)
                 view.click()
                 if not _wait(page, lambda: len(requested) > 0, deadline_s):
                     raise SourceContractError(REF_RENDER_ROW_MISMATCH, stage=STAGE_RENDER)
                 if requested != [row.row_id]:
                     raise SourceContractError(REF_RENDER_ROW_MISMATCH, stage=STAGE_RENDER)
-                action = _download_action(page, deadline_s)
+                action = _download_action(page, deadline_s, old_page=not text)
                 with page.expect_download(timeout=int(deadline_s * 1000)) as info:
                     page.mouse.click(action[0], action[1])
                 download = info.value
@@ -620,12 +623,13 @@ def _wait(page: Any, condition: Callable[[], bool], deadline_s: float) -> bool:
         page.wait_for_timeout(500)
 
 
-def _download_action(page: Any, deadline_s: float) -> tuple[int, int]:
+def _download_action(page: Any, deadline_s: float, *, old_page: bool) -> tuple[int, int]:
     """Where to click for the preview's download.
 
     The preview names its one button "Download". The older portal's preview has no names: there its action
-    bar is the lowest pair of icon buttons, and download is the right one. That pair is looked for only
-    after the head start: before the preview opens, two low icons of the table page would look the same.
+    bar is the lowest pair of icon buttons, and download is the right one. That pair is looked for only on
+    the older page (its row button had no name either), and only after the head start: before the preview
+    opens, two low icons of the table page would look the same.
     """
     named = page.get_by_role("button", name=DOWNLOAD_BUTTON_NAME, exact=True)
     found: list[tuple[int, int]] = []
@@ -640,7 +644,7 @@ def _download_action(page: Any, deadline_s: float) -> tuple[int, int]:
                 return False
             found[:] = [(int(box["x"] + box["width"] / 2), int(box["y"] + box["height"] / 2))]
             return True
-        if time.monotonic() < old_preview_from:
+        if not old_page or time.monotonic() < old_preview_from:
             return False
         boxes = page.evaluate(
             """() => Array.from(document.querySelectorAll('flt-semantics[role=button]'))
