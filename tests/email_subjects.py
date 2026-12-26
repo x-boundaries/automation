@@ -240,6 +240,22 @@ ALERT_CODES = [
      "[ AP Approvals ] Needs a Check"),
     ("CONSIGN-INV", "ERROR", "ap_approvals:daily_notices:ap_step_not_run", "ap_approvals:ap_step_not_run",
      "[ AP Approvals ] Needs a Check"),
+    ("TC-NOTICE", "WARN", "year_folder_2027_folder_missing", "year_folder_2027_folder_missing",
+     "[ Town Council Notices ] Not Filed Yet: The 2027 Folder Is Missing"),
+    ("SIMBA-INV", "WARN", "year_folder_2027_folder_twice", "year_folder_2027_folder_twice",
+     "[ SIMBA Bills ] Not Filed Yet: The 2027 Folder Is There Twice"),
+    ("TC-NOTICE", "WARN", "year_folder_2027_folder_read_only", "year_folder_2027_folder_read_only",
+     "[ Town Council Notices ] Not Filed Yet: The 2027 Folder Is Read-only"),
+    ("SIMBA-INV", "WARN", "year_folder_2027_parent_not_open", "year_folder_2027_parent_not_open",
+     "[ SIMBA Bills ] Not Filed Yet: The Main Folder Cannot Be Opened"),
+    ("SIMBA-INV", "ERROR", "waiting_label_stayed", "waiting_label_stayed",
+     "[ SIMBA Bills ] Emails Handled, but a Waiting Label Was Not Removed"),
+    ("TC-NOTICE", "ERROR", "run_failed:waiting_label_stayed:a1b", "run_failed:waiting_label_stayed",
+     "[ Town Council Notices ] Emails Handled, but a Waiting Label Was Not Removed"),
+    ("CONSIGN-INV", "ERROR", "stock_bills:compare:sb_rows_moved", "stock_bills:sb_rows_moved",
+     "[ Stock Bills ] Hourly Check Has Problems"),
+    ("CONSIGN-INV", "ERROR", "stock_bills:find_new_invoices:unexpected_error", "stock_bills:unexpected_error",
+     "[ Stock Bills ] Finding New Bills Has Problems"),
 ]
 
 # (key, severity, short, report title or None, subject) of the HEALTH and daily summary emails.

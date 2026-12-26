@@ -2,7 +2,7 @@
 
 The two repo-wide n8n export guards (tests/test_no_telegram_nodes.py, #288 T2, and
 tests/test_n8n3_always_output_data_guard.py, #332 T4) and the run of every Code step as n8n runs it
-(tests/test_n8n_code_step_runtime.py, #244) must run on every pull request that changes
+(tests/test_n8n_code_step_runtime.py, #244), the subject and the fault checks of the email senders (#325) must run on every pull request that changes
 anything under n8n-workflows/, not only when a listed path of another workflow changes. This test
 reads the workflow as text (no YAML library in CI) and fails if the trigger is narrowed, a guard is
 dropped from the run line, or the run is made to pass whatever the guards say. It also pins the
@@ -25,11 +25,17 @@ TRIGGER_PATHS = (
     "tests/test_n8n3_always_output_data_guard.py",
     "tests/test_n8n_code_step_runtime.py",
     "tests/n8n_code_runtime.py",
+    "tests/test_xb_email_subjects.py",
+    "tests/email_subjects.py",
+    "tests/test_email_sender_whole_runs.py",
+    "tests/intake_whole_run.js",
+    "apps-script/**",
     "tests/test_n8n_export_guards_ci.py",
     ".github/workflows/n8n-export-guards.yml",
 )
 RUN_LINE = ("run: python -m unittest tests.test_no_telegram_nodes tests.test_n8n3_always_output_data_guard "
-            "tests.test_n8n_code_step_runtime tests.test_n8n_export_guards_ci -v")
+            "tests.test_n8n_code_step_runtime tests.test_xb_email_subjects tests.test_email_sender_whole_runs "
+            "tests.test_n8n_export_guards_ci -v")
 JOBS = ("guards", "live-import-dry-run")
 DRY_RUN_LINES = (
     "python -m unittest tests.test_import_n8n_workflows_live_dry_run -v 2>&1 | tr -d '\\r' | tee live-import-dry-run.log",
