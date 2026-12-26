@@ -19,9 +19,10 @@ so a pull request that touches both runs them once.
 With ``--full-offline-leg N`` (used by that workflow's ``full-offline-regression``
 matrix, which runs in parallel with the targeted jobs) the modules the targeted
 windows-latest jobs of that workflow already run on the same asserted exact head are
-skipped as whole modules, and the rest is split into legs: ``FULL_OFFLINE_SHARDS``
-names legs 1 to 4 and the last leg (``rest``) takes every other test, so a new module
-always runs. ``tests/test_windows_full_suite_ci.py`` pins that workflow to these legs
+skipped as whole modules, and the rest is split into the legs of ``FULL_OFFLINE_SHARDS``:
+it names each leg's slow modules, and ``spread_leg`` gives every other module its leg by a
+fixed rule on the module's name, so a new module always runs, in one leg, without an edit
+here or in a workflow file. ``tests/test_windows_full_suite_ci.py`` pins that workflow to these legs
 and proves, test by test against a plain discover, that the targeted jobs plus the
 full-offline legs run every accepted test exactly once; ``tests/test_member_gateway_ci.py``
 checks the leg selection itself. Without arguments the whole accepted set runs.
@@ -38,6 +39,7 @@ import json
 import sys
 import time
 import unittest
+import zlib
 from collections import defaultdict
 from pathlib import Path
 
@@ -157,58 +159,44 @@ MEMBER_GATEWAY_TARGETED_SHARDS = {
     ),
 }
 # Legs of the windows-full-suite workflow's full-offline-regression matrix (CI speed-up, owner
-# 18 Dec): the suite left after the targeted modules, legs 1-4 named, leg 5 (rest) taking every
-# other test, so a new module always runs. Split by hosted Windows per-module seconds (each leg's
-# log ends with them): the averages of eight main runs on 23 Dec put about 6.2-6.6 min in legs
-# 1-4 and about 5 min in rest, which has room because every new module lands there (#211 row 17).
-# The modules whose times swing most from run to run are apart (member tags in leg 2, member sync
-# in leg 4), so one slow runner does not slow them all at once. The AP poster bridge module (each
-# test starts Windows PowerShell 5.1; about 8 min in all) is split by test across legs 1 and 3.
+# 18 Dec): the suite left after the targeted modules. Each leg names its slow modules (about 15 s
+# or more on hosted Windows); every other module goes to the leg ``spread_leg`` gives it. Until
+# 26 Dec every module nobody had named went to the last leg, which grew to 17-30 min against the
+# 12 min job budget (.github/ci-checkup.json). Split by the per-module seconds each leg's log
+# ends with, averaged over six runs of 25 Dec: about 480-500 s a leg, its share of the small
+# modules included. To rebalance, name a module that has become slow; the matrix in the workflow
+# changes only when a leg is added or removed. The AP poster bridge module (each test starts
+# Windows PowerShell 5.1; about 8 min in all) is split by test across legs 3 and 4.
 _AP_BRIDGE = "test_autocount_ap_poster_bridge_ps.BridgeTests."
 FULL_OFFLINE_SHARDS = (
-    # About 301 s of AP bridge tests, then 64 + 26 s.
+    # Leg 1, about 500 s.
     (
-        "test_ap_approvals_workflows",
-        "test_member_birthday_fill",
-        *(
-            _AP_BRIDGE + name
-            for name in (
-                "test_a_transfer_mismatch_names_the_field_and_plan_line_or_the_row_counts",
-                "test_an_empty_detail_cell_is_a_mismatch_not_an_unnamed_failure",
-                "test_an_error_that_is_not_a_code_names_its_step_type_and_line",
-                "test_cancel_refused_is_a_code",
-                "test_gate_refusals",
-                "test_marker_lost_in_the_master_row_stops_before_save",
-                "test_probe_resolves_the_real_overloads_and_reports_them",
-                "test_probe_without_a_master_table_is_not_supported",
-                "test_probe_without_autocount_reports_missing_assembly",
-                "test_real_mode_book_and_switch_refusals_before_stdin",
-                "test_real_session_posts_through_redirects_and_a_missing_optional_assembly",
-                "test_session_smoke_reaches_create_and_finds_the_post_calls_without_writing",
-                "test_wrong_transferred_qty_stops_before_save",
-            )
-        ),
-    ),
-    # About 83 + 75 + 71 s, then seven modules of 16-24 s.
-    (
-        "test_xt_trip_discount_codes_workflow",
+        "test_member_sync",
         "test_member_tags",
+        "test_pii_guard",
+        "test_member_match_rule",
+        "test_autocount_arap_aging",
+        "test_member_birthday_fill",
+        "test_write_proof_status",
+    ),
+    # Leg 2, about 500 s.
+    (
+        "test_consignment_invoice_check_workflow",
         "test_member_create_uat_approval",
+        "test_marketplace_weekly",
+        "test_marketplace_daily",
+        "test_marketplace_sales",
         "test_member_directlocal",
         "test_xt_till_status",
-        "test_autocount_sales_extract",
-        "test_sales_weekly",
-        "test_member_import_sitting",
-        "test_member_removals",
-        "test_consignment_invoice_check_workflow",
     ),
-    # About 181 s of AP bridge tests, then 100 s of stock balance and 54 + 19 + 16 + 10 s.
+    # Leg 3, about 500 s.
     (
-        "test_autocount_stock_balance_hourly",
-        "test_pii_guard",
-        "test_xt_till_moves",
-        "test_write_proof_status",
-        "test_simba_invoice_intake_workflow",
+        "test_xt_trip_discount_codes_workflow",
+        "test_consignment_whole_runs",
+        "test_member_benefits",
+        "test_autocount_arap_tracking",
+        "test_marketplace_shopee_files",
+        "test_sales_weekly",
         *(
             _AP_BRIDGE + name
             for name in (
@@ -229,16 +217,55 @@ FULL_OFFLINE_SHARDS = (
             )
         ),
     ),
-    # About 180 s of member sync, then mid-size modules of 15-55 s.
+    # Leg 4, about 500 s.
     (
-        "test_member_sync",
-        "test_member_benefits",
-        "test_xb_daily_health_workflow",
-        "test_autocount_arap_aging",
-        "test_autocount_arap_tracking",
+        "test_autocount_sales_extract",
+        "test_simba_invoice_intake_workflow",
+        "test_intake_year_folders",
         "test_ops_alert_email_workflow",
+        "test_hub_brands",
+        *(
+            _AP_BRIDGE + name
+            for name in (
+                "test_a_transfer_mismatch_names_the_field_and_plan_line_or_the_row_counts",
+                "test_an_empty_detail_cell_is_a_mismatch_not_an_unnamed_failure",
+                "test_an_error_that_is_not_a_code_names_its_step_type_and_line",
+                "test_cancel_refused_is_a_code",
+                "test_gate_refusals",
+                "test_marker_lost_in_the_master_row_stops_before_save",
+                "test_probe_resolves_the_real_overloads_and_reports_them",
+                "test_probe_without_a_master_table_is_not_supported",
+                "test_probe_without_autocount_reports_missing_assembly",
+                "test_real_mode_book_and_switch_refusals_before_stdin",
+                "test_real_session_posts_through_redirects_and_a_missing_optional_assembly",
+                "test_session_smoke_reaches_create_and_finds_the_post_calls_without_writing",
+                "test_wrong_transferred_qty_stops_before_save",
+            )
+        ),
+    ),
+    # Leg 5, about 480 s.
+    (
+        "test_stock_bills_workflows",
+        "test_xb_daily_health_workflow",
+        "test_member_import_sitting",
+        "test_autocount_consignment_month",
+    ),
+    # Leg 6, about 480 s.
+    (
+        "test_intake_whole_runs",
+        "test_autocount_stock_balance_hourly",
+        "test_member_email_fill",
         "test_town_council_notice_intake_workflow",
-        "test_autocount_ap_poster",
+        "test_autocount_purchase_documents",
+        "test_ap_bills_read_invoice_workflow",
+    ),
+    # Leg 7, about 500 s.
+    (
+        "test_ap_approvals_workflows",
+        "test_member_match_everybody",
+        "test_member_removals",
+        "test_ap_approval_page",
+        "test_xb_deliveries",
     ),
 )
 
@@ -275,8 +302,17 @@ def member_gateway_legs(job):
 
 
 def full_offline_legs():
-    """Leg numbers of the full-offline-regression matrix: its named legs, then ``rest``."""
-    return tuple(range(1, len(FULL_OFFLINE_SHARDS) + 2))
+    """Leg numbers of the full-offline-regression matrix."""
+    return tuple(range(1, len(FULL_OFFLINE_SHARDS) + 1))
+
+
+def spread_leg(module):
+    """The full-offline leg of a module no leg names: fixed by its name alone.
+
+    CRC-32 gives the same number on every computer and Python, so adding or removing one module
+    moves no other, and new modules spread over the legs instead of filling one.
+    """
+    return zlib.crc32(module.encode("utf-8")) % len(FULL_OFFLINE_SHARDS) + 1
 
 
 def _selects(selector, test_id):
@@ -288,11 +324,17 @@ def member_gateway_leg_tests(tests, job, leg):
     return leg_tests(tests, MEMBER_GATEWAY_TARGETED_SHARDS[job], leg, job)
 
 
-def leg_tests(tests, named, leg, label):
+def full_offline_leg_tests(tests, leg):
+    """(selected tests, problems) for one full-offline-regression leg (see ``leg_tests``)."""
+    return leg_tests(tests, FULL_OFFLINE_SHARDS, leg, "full-offline-regression", spread_leg)
+
+
+def leg_tests(tests, named, leg, label, unnamed_leg=None):
     """(selected tests, problems) for one leg of a matrix whose named legs are ``named``.
 
     ``tests`` are the loaded tests (ids with or without the ``tests.`` prefix). A test
-    goes to the one named leg that selects it, else to ``rest`` (the last leg), so the
+    goes to the one named leg that selects it, else to the leg ``unnamed_leg`` gives its
+    module or, without that rule, to ``rest`` (one leg after the named ones), so the
     legs together run each test exactly once. A test that two named legs select, a
     selector that matches no test, or an empty leg is a problem: the caller fails closed.
     """
@@ -308,7 +350,11 @@ def leg_tests(tests, named, leg, label):
                 owners.append(number)
         if len(owners) > 1:
             problems.append(f"{test_id} is selected by more than one leg: {owners}")
-        if (owners[0] if owners else rest) == leg:
+        if owners:
+            owner = owners[0]
+        else:
+            owner = unnamed_leg(test_id.split(".", 1)[0]) if unnamed_leg else rest
+        if owner == leg:
             selected.append(test)
     unmatched = sorted(selector for selectors in named for selector in selectors if selector not in used)
     if unmatched:
@@ -373,9 +419,9 @@ def run_full_offline_leg(argv):
         f"CI suite: skipped {len(skipped)} test(s) in {len(MEMBER_GATEWAY_TARGETED_MODULES) - len(missing)} module(s) "
         f"already run by this workflow's targeted Windows jobs on this exact head"
     )
-    selected, problems = leg_tests(kept, FULL_OFFLINE_SHARDS, leg, "full-offline-regression")
+    selected, problems = full_offline_leg_tests(kept, leg)
     print(
-        f"CI suite: full-offline-regression leg {leg} of {legs[-1]}{' (rest)' if leg == legs[-1] else ''} runs "
+        f"CI suite: full-offline-regression leg {leg} of {legs[-1]} runs "
         f"{len(selected)} of {len(kept)} test(s) in {len({module_name(test) for test in selected})} module(s); "
         f"the other legs run the rest on this exact head",
         flush=True,

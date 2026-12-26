@@ -3764,8 +3764,6 @@ $info = New-XbWorkerProcessStartInfo -WorkerScript $args[1] -LauncherMode Produc
                     str(install),
                     "-RuntimeRoot",
                     str(runtime),
-                    "-ExecutionTimeoutMilliseconds",
-                    "5000",
                 ],
                 cwd=ROOT,
                 env=env,
@@ -3825,41 +3823,70 @@ $info = New-XbWorkerProcessStartInfo -WorkerScript $args[1] -LauncherMode Produc
     def test_disabled_proof_does_not_read_production_config_or_secrets(self) -> None:
         if not self.pwsh:
             self.skipTest("PowerShell is required for behavioral validation")
+        launcher_path = ROOT / "scripts/launch_ac2_member_gateway_worker.ps1"
+        launcher = launcher_path.read_text(encoding="utf-8")
+        start = "    $startInfo = New-XbWorkerProcessStartInfo -WorkerScript $workerScript"
+        self.assertEqual(launcher.count(start), 1)
+
         with tempfile.TemporaryDirectory(prefix="xb-member-worker-disabled-") as temp_dir:
             root = Path(temp_dir)
             install = root / "install"
-            runtime = root / "runtime"
             install.mkdir()
             (install / "ac2_member_gateway_worker.ps1").write_text(
                 "[pscustomobject]@{ status = 'disabled'; writes = 0; dispatch_fence = $false } | ConvertTo-Json -Compress\n",
                 encoding="utf-8",
             )
-            completed = subprocess.run(
-                [
-                    self.pwsh,
-                    "-ExecutionPolicy",
-                    "Bypass",
-                    "-NoLogo",
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-File",
-                    str(ROOT / "scripts/launch_ac2_member_gateway_worker.ps1"),
-                    "-Mode",
-                    "DisabledProof",
-                    "-InstallRoot",
-                    str(install),
-                    "-RuntimeRoot",
-                    str(runtime),
-                    "-ExecutionTimeoutMilliseconds",
-                    "5000",
-                ],
-                cwd=ROOT,
-                capture_output=True,
-                text=True,
-            )
-            self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
-            observed = json.loads(completed.stdout)
-            self.assertEqual(observed["terminal_status"], "disabled_proof_pass")
+            for name, read_line, terminal_status in (
+                ("launcher", None, "disabled_proof_pass"),
+                # Controls: the same launcher made to read the settings, or a secret, before the
+                # worker starts must fail, or this test would not see such a read.
+                (
+                    "reads-config",
+                    '    $private = Join-Path $RuntimeRoot "config\\worker.config.json"\n'
+                    "    if (Test-Path -LiteralPath $private) { [void](Get-Content -Raw -LiteralPath $private) }\n",
+                    "launcher_failed",
+                ),
+                (
+                    "reads-secret",
+                    '    [void](Read-XbCurrentUserSecretArtifact -Path (Join-Path $RuntimeRoot "secrets\\worker-token.clixml"))\n',
+                    "launcher_failed",
+                ),
+            ):
+                with self.subTest(name=name):
+                    script = launcher_path
+                    if read_line:
+                        script = root / (name + ".ps1")
+                        script.write_text(launcher.replace(start, read_line + start), encoding="utf-8")
+                    # The settings and secrets are there by name, and any read of them fails: each is a folder.
+                    runtime = root / ("runtime-" + name)
+                    for private in ("config/worker.config.json", "secrets/worker-token.clixml", "secrets/autocount-password.clixml"):
+                        (runtime / private).mkdir(parents=True)
+                    # The launcher's own 10 minute limit applies: a short one ends the worker on a slow
+                    # computer, which looks the same as a read (#211 row 21).
+                    completed = subprocess.run(
+                        [
+                            self.pwsh,
+                            "-ExecutionPolicy",
+                            "Bypass",
+                            "-NoLogo",
+                            "-NoProfile",
+                            "-NonInteractive",
+                            "-File",
+                            str(script),
+                            "-Mode",
+                            "DisabledProof",
+                            "-InstallRoot",
+                            str(install),
+                            "-RuntimeRoot",
+                            str(runtime),
+                        ],
+                        cwd=ROOT,
+                        capture_output=True,
+                        text=True,
+                    )
+                    observed = json.loads(completed.stdout)
+                    self.assertEqual(observed["terminal_status"], terminal_status, completed.stdout + completed.stderr)
+                    self.assertEqual(completed.returncode, 0 if terminal_status == "disabled_proof_pass" else 1)
 
     def test_production_launcher_binds_exact_identity_and_removes_legacy_environment(self) -> None:
         launcher = (ROOT / "scripts/launch_ac2_member_gateway_worker.ps1").read_text(encoding="utf-8")
