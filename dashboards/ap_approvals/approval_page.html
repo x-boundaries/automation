@@ -619,11 +619,12 @@ td.act .under { max-width: 230px; }
     return !said ? [] : said[1].split(NEXT_SENT_CODE).map((part) => [part.split(' ', 1)[0], part.slice(part.indexOf(' ') + 1)])
       .filter(([name, value]) => CODE_NAMES[name] && value !== r[name]);
   }
-  // Does a supplier-table row of this bill's supplier have the code now? A supplier that has another name there by now is not
-  // found by name: then every row of that kind of bill counts, so that the approver is told too often rather than not at all.
+  // Does a supplier-table row of this bill's supplier have the code now? A row is the supplier's own when it has its name or the
+  // bill's creditor, since either may have been changed there. Without such a row every row of that kind of bill counts, so
+  // that the approver is told too often rather than not at all.
   function inSupplierTable(r, name, value) {
     const kind = state.sup ? state.sup.rows.filter((s) => s.source === r.source) : [];
-    const own = kind.filter((s) => s.supplier_label === r.supplier);
+    const own = kind.filter((s) => s.supplier_label === r.supplier || s.creditor_code === r.creditor_code);
     return (own.length ? own : kind).some((s) => s[name] === value);
   }
   // The codes of a waiting invoice, and those that the supplier table has instead: read before Approve is pressed. The sync's

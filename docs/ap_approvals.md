@@ -271,7 +271,10 @@ v2 adds, for bills:
   the cleared box (a tick before that would never be sent). The reader's flags show
   as red chips. Under the codes, "The supplier table has another code" names each code that the supplier table had instead
   when the bill was opened, as long as the row of that supplier still has it and the bill does not: look at it before you
-  approve. A code that is put into the supplier table after the bill was opened is not shown there: look at the table.
+  approve. The page takes a row for that supplier's when it has the supplier's name or the creditor of the bill; when no row
+  has either, any row of the same kind of bill with that code counts. **Look at the supplier table yourself** in two cases the
+  page does not show: a code was put there after the bill was opened, or a row got both a new name and another creditor while
+  another row has the old name or the old creditor.
 - Approve on a bill also refuses when any of its three codes changed since the page read it ("its AutoCount codes
   changed since you looked"). **Approve all** leaves out bills whose codes are not usable.
 - A **Supplier table** section lists every row (with what is wrong with it), with **Edit** on `post` rows and **Add

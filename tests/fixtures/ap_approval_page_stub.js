@@ -149,13 +149,23 @@
   function otherSupRows() {
     return supRows().map(function (r) { return r[2] === "Example Courier" ? r.slice(0, 5).concat(["6200-000", "TX 9"], r.slice(7)) : r; });
   }
-  // That row was put right after the bills opened; another supplier of the same kind has the other code (#197 row 153).
-  function backSupRows() {
-    return supRows().concat([["courier", "EX-REG-0009", "Example Parcel", "post", "400-E001", "6200-000", "TX 9", "", ""]]);
+  // That row was put right after the bills opened (#197 row 153). The other codes stand elsewhere: with another supplier of the
+  // same kind, with this supplier for another kind of bill, and in another column of the row itself.
+  function backSupRows(creditor) {
+    return supRows().map(function (r) { return r[2] === "Example Courier" ? r.slice(0, 4).concat([creditor || r[4], r[5], r[6], "TX 9", r[8]]) : r; })
+      .concat([["courier", "EX-REG-0009", "Example Parcel", "post", "400-E002", "6200-000", "TX 9", "", ""],
+        ["town_council", "", "Example Courier", "post", "400-E003", "6200-000", "TX 9", "", ""]]);
   }
-  // The supplier has another name in the table by now, and still the other codes.
+  // The same, and somebody typed the other account code into the creditor column of the row: only its name says whose row it is.
+  function creditorSupRows() { return backSupRows("6200-000"); }
+  // Two rows of one supplier. The one of these bills has the other codes and another name by now (review of row 153).
+  function twinSupRows() {
+    return [SUP_HEAD.slice(), ["courier", "EX-REG-0001", "Example Courier", "post", "400-E003", "6100-000", "TX-9", "", ""],
+      ["courier", "EX-REG-0002", "Example Courier Two", "post", "400-E003", "6200-000", "TX 9", "", ""]];
+  }
+  // The supplier has another name and another creditor in the table by now, and still the other codes: no row is surely its own.
   function renamedSupRows() {
-    return otherSupRows().map(function (r) { return r[2] === "Example Courier" ? r.slice(0, 2).concat(["Example Courier Two"], r.slice(3)) : r; });
+    return otherSupRows().map(function (r) { return r[2] === "Example Courier" ? r.slice(0, 2).concat(["Example Courier Two", r[3], "400-E001"], r.slice(5)) : r; });
   }
   // Rows damaged by hand in the Sheet that Add Row and Sync refuse (apReadSuppliers): the page must flag them too.
   function badSupRows() {
@@ -234,6 +244,8 @@
     doubletap: { mix: true, steps: ["doubleTap"] },
     found: { drive: [[file(ONE, "AP approvals")]], sheets: {}, sup: otherSupRows },
     foundback: { drive: [[file(ONE, "AP approvals")]], sheets: {}, sup: backSupRows },
+    foundcreditor: { drive: [[file(ONE, "AP approvals")]], sheets: {}, sup: creditorSupRows },
+    foundtwin: { drive: [[file(ONE, "AP approvals")]], sheets: {}, sup: twinSupRows },
     foundrenamed: { drive: [[file(ONE, "AP approvals")]], sheets: {}, sup: renamedSupRows },
     foundnosup: { drive: [[file(ONE, "AP approvals")]], sheets: {}, broken: "Suppliers" },
     foundbad: { drive: [[file(ONE, "AP approvals")]], sheets: {}, badSup: true },
@@ -247,7 +259,7 @@
   Object.keys(S).filter(function (k) { return S[k].mix; }).forEach(function (k) {
     S[k].drive = [[file(ONE, "AP approvals")]]; S[k].sheets = {}; S[k].sheets[ONE] = mixRows(); S[k].now = "2026-12-24T23:50:00+08:00";
   });
-  ["found", "foundback", "foundrenamed", "foundnosup", "foundbad", "foundnolists"].forEach(function (k) { S[k].sheets[ONE] = foundRows(); });
+  ["found", "foundback", "foundcreditor", "foundtwin", "foundrenamed", "foundnosup", "foundbad", "foundnolists"].forEach(function (k) { S[k].sheets[ONE] = foundRows(); });
   S.usedtick.sheets[ONE] = usedRows();
   S.usedraced.sheets[ONE] = usedRows();
   S.notabs.sheets[ONE] = demoRows();
