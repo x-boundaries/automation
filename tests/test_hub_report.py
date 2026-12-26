@@ -622,10 +622,9 @@ class VersionTests(ReportCase):
         r = self.keeper("load", unreadable="2026-10")[-1]
         self.assertEqual((r["failed"], r["kept"]), ({}, ["2026-11"]))
 
-    def test_the_page_names_every_month_not_kept_beside_any_other_message(self):
-        h = self.screen(notKept={"2026-11": "quota_exceeded"}, message="The report is copied.", messageLevel="ok")
+    def test_the_page_names_every_month_not_kept(self):
+        h = self.screen(notKept={"2026-11": "quota_exceeded"})
         self.assertIn("The latest figures of Nov 2026 could not be kept as a version. The report itself is not affected. Press Reload to try again. Reference: REF-keep_quota_exceeded.", h)
-        self.assertIn("The report is copied.", h)
         self.assertIn("The latest figures of Oct 2026 and Nov 2026 could not", self.screen(notKept={"2026-11": "a", "2026-10": "b"}))
         self.assertNotIn("could not be kept", self.screen(notKept={}))
 

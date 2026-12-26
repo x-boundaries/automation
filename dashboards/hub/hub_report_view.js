@@ -139,7 +139,7 @@
         esc(ms.map(function (m) { return env.refCode("keep_" + failed[m]); }).filter(function (c, i, a) { return a.indexOf(c) === i; }).join(", ")) + ".</div>";
     }
     /* html({ view, old (the version on screen, or null), list (versions()), asOf, readOn (the day of SiteGiant's figures, or none), moved { platform: [ISO] }, ready, canRead,
-     * trouble (code), open, all, notKept (keeper's failed()), message, messageLevel }) */
+     * trouble (code), open, all, notKept (keeper's failed()) }) */
     function html(r) {
       var v = RO.layout(r.view);
       v.tables[0].how = v.notes.concat(v.tables[0].how);   // one box, under the first table
@@ -147,7 +147,6 @@
         '<div class="report-state">' + statusHtml(r) + versionsHtml(r) + "</div>" +
         (r.old ? '<div class="banner verbar" role="status"><span>You are reading the version of ' + esc(nameOf(r.old, r.list)) + ', not the latest figures.</span><button type="button" data-ver="">Back to the latest</button></div>' : "") +
         notKeptHtml(r.notKept) +
-        (r.message ? '<div class="banner' + (r.messageLevel === "crit" ? " crit" : r.messageLevel === "ok" ? " ok" : "") + '" role="status">' + esc(r.message) + "</div>" : '<div role="status" class="sr"></div>') +
         '<div class="report-body">' + v.tables.map(tableHtml).join("") + "</div>";
     }
     function fileName(r, ext) { return ("Esales report " + HM.monthLabel(r.view.month) + (r.old ? " (version of " + nameOf(r.old, r.list) + ")" : "")).replace(/[:,]/g, "") + "." + ext; }

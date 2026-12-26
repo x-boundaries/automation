@@ -41,16 +41,16 @@ Row 1 holds these headings, in any order. Other columns may stand beside them.
 | `document` | workflow | `invoice` or `credit note`. Both may carry the same number: each has its own row |
 | `supplier`, `invoice_no`, `invoice_date`, `due_date`, `currency` | workflow | the head of the bill |
 | `goods`, `freight`, `other_charges`, `discount`, `tax`, `total` | workflow | as on the bill, in its own currency. Empty = the bill does not say |
-| `file_link`, `other_copies` | workflow | the copy that was used, and all others |
+| `file_link`, `other_copies` | workflow | the copy that was used, and all others. When it was deleted and only a copy nobody can read is left, `file_link` stays on the deleted file (it may still be in Drive's bin) and `other_copies` names the one that is left |
 | `orders`, `receipts` | workflow | the AutoCount documents it was compared with |
 | `result`, `differences`, `difference_count` | workflow | the outcome in one line, and every difference |
 | `checked_at`, `check_id` | workflow | when it was last compared, and the fingerprint of what this result says |
-| `status`, `ac2_invoice`, `note` | workflow | see below; the AutoCount invoice with this number; a hint |
+| `status`, `ac2_invoice`, `note` | workflow | see below; the AutoCount invoice with this number; a hint, also that another row with this number was set aside or is in AutoCount, and what that row shows |
 | `read_files` | workflow | which saved readings belong to the row, and which file each came from, with its name and the numbers of all bills in it (`-` before a credit note, `~` before a bill nobody could read). `gone` = that version is not in Drive any more. Never change it |
 | `approve` | **person** | tick box: "I checked this bill against the order and what we received" |
 | `approved_check` | **page** | the `check_id` the person saw when ticking |
 | `use_receipts` | **person** | receipt numbers, when the check cannot tell which ones belong to the bill (`GR-000001, GR-000002`; `gr 000001` with a space is fine too) |
-| `set_aside` | **person** | tick box: leave this bill alone. Untick to bring it back. A new file of it that nobody can read still gets a row of its own |
+| `set_aside` | **person** | tick box: leave this bill alone. Untick to bring it back. A new file of it that nobody can read still gets a row of its own, and so does a bill with its number but another date, currency or amount. The note of that row says that this one was set aside |
 
 The workflows never write into the last four.
 
@@ -69,6 +69,8 @@ which bill the row is about, so they are not guessed:
   gets a new row. Put back the old number, and the bill stands in two rows: keep one and tick `set_aside` in the other. Do the
   same when `SB_ROW_CHANGED` goes on although the right number is back: the bill has got its own row meanwhile.
 - An emptied `document` is filled in again without an alert, when the row still says what it was.
+- A `supplier` that was typed over is put back without an alert, when a file the row has or had says whose bill it is. In a
+  `CANNOT READ` row of which no file ever said it, a typed name of the table stays.
 - A number may be typed into a `CANNOT READ` row while none of its files shows any. The readable copy then finds that row.
 
 | `status` | Meaning | Who acts |
@@ -139,6 +141,20 @@ papers are skipped.
   readable copy comes. When its invoice is not known it has a `CANNOT READ` row of its own, which becomes `FILE GONE` then. That is
   also so when only a credit note has the number that stands in its name, or when the bill with that number is set aside or was
   finished more than 90 days ago (one day earlier already, so no file is missed in between).
+- **A number that comes again after its bill is finished.** Nobody looks at a finished row (set aside, or in AutoCount for more
+  than 90 days), so only the same bill joins it: date, currency, goods and total are the same wherever both show them. Any other
+  bill with that number gets its own row, also a corrected version of the finished one, and also when the number in the finished
+  row was emptied by hand.
+- **Why there are two rows** stands in the `note` of the open one, beside any other note: "Another row with this number was set
+  aside (2026-12-10, USD 50.00). Look at it before this one is approved or keyed." or "... is in AutoCount as PI-000001 (...)".
+  The brackets hold what the other row shows, with its supplier when that is another name (the one before a rename). The tick
+  is not stopped: the approver decides whether it is the same bill once more. The note goes when the old row is put back.
+- **A number that comes again while its bill is still open** joins the row. When the dates, the goods or the totals of the two
+  files differ, the row says so as a difference. If it is another bill, key it by hand: this tab has one open row per number.
+- **When a supplier is renamed** in `Stock suppliers`, the next check writes the new name into its open rows. A new bill that
+  comes before that check is placed by what the files of those rows say, so another supplier's bill with the same number never
+  joins them. A finished row keeps the old name: a new copy of its bill then gets a row of its own, and the note says why. An
+  open row also gets a second one when no saved reading that says whose bill it is could be opened. Set one of the two aside.
 - **When a locked file is replaced by a readable one,** the bill in it says where it belongs. It stays in the row it was in only
   when it is that bill: another supplier, or another name printed on it, gives it a row of its own.
 - **A corrected invoice** takes over the `CANNOT READ` row with its number. That also works after the supplier was renamed in
@@ -184,8 +200,8 @@ AutoCount already has is taken off the receipt first, so it does not count twice
 | Trust | a number of the bill also stands on another receipt that is billed already (it may be the same bill again under a new number; what is billed after this bill was keyed does not count); the order was made after the bill; no order; no number on the bill names the receipt, only the items fit; an order number that is unknown in AutoCount (any unknown number, when only the items fit); compared by style only; copies that differ or cannot be read; no copy left in Drive; the same invoice in two rows; another company's name on the bill, when `printed_name` is empty; another bill on the same receipt that could not be compared this time; a scan; what the reader was not sure about; keyed in AutoCount, but not the same |
 
 **Before a bill can be compared** (`CANNOT MATCH`, `WAITING FOR GOODS`, `NO SUPPLIER`, `BY HAND`, or a new bill while AutoCount's
-data is too old) the differences name only what nobody can read beside it: a part of its file, which may hold another bill, or
-a copy of it.
+data is too old) the differences name only what its other files say: copies with another date, goods or total, and what nobody
+can read beside it, a part of its file, which may hold another bill, or a copy of it.
 
 **An item on two lines with the same units and two prices** (a jacket billed as shell and lining) counts its units once
 when what arrived or was ordered says so. The prices are then added up. The row always says what was done.
@@ -247,6 +263,7 @@ Nothing here is done yet. Each step needs the owner's OK. Real names, prices and
    - [ ] a bill that is already keyed says so, with its number
    - [ ] a bill that is known to agree has no difference, or only "rounding"
    - [ ] two part bills of one delivery stay quiet when they fit, and name each other when they do not
+   - [ ] set a row aside and add a copy of its bill with another date: a second row, and its note names the one set aside
    - [ ] a locked PDF beside a credit note of the same number has its own `CANNOT READ` row
 8. **Approve:** in one `CHECK` row copy `check_id` into `approved_check`, tick `approve` and run the check:
    - [ ] `APPROVED`
@@ -268,6 +285,10 @@ back as they were. AutoCount and the supplier files were never touched.
 
 One alert email per failed run (system `CONSIGN-INV`, fixed codes only: no supplier, number or amount). The next hourly run
 goes on by itself; no bill is lost, because its file is still in Drive.
+
+The same alert is emailed once in 60 minutes. Each of the two workflows has its own name in the alert key
+(`stock_bills:find_new_invoices:<code>`, `stock_bills:compare:<code>`), so when one cause stops both, two emails come: one says
+that new bills are not found, the other that the rows keep their last result.
 
 | Code | What to do |
 | --- | --- |

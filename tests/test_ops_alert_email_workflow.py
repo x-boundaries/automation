@@ -13,12 +13,17 @@ import json
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tests"))
+
+from email_alert_samples import joined  # noqa: E402
+
 WORKFLOW = ROOT / "n8n-workflows" / "ops_alert_email.workflow.json"
 CALLER = ROOT / "n8n-workflows" / "ac2_stock_alert.workflow.json"
 README = ROOT / "n8n-workflows" / "README.md"
@@ -28,7 +33,7 @@ DECIDE = "Decide Fold Or Send"
 GMAIL = "Send Alert Email"
 RENDER = "Render Email"
 GENERATOR = ROOT / "n8n-workflows" / "scripts" / "generate_email_render.py"
-NEXT_BOX = "<strong>Next:</strong> forward this email to Claude.</div>"
+NEXT_BOX = "<strong>Next:</strong> Forward this email to Claude.</div>"
 RECIPIENT_PLACEHOLDER = "REPLACE_WITH_OPERATIONS_INBOX"
 TABLE_PLACEHOLDER = "REPLACE_WITH_ALERT_LOG_TABLE_ID"
 INPUT_FIELDS = [("system", "string"), ("severity", "string"), ("key", "string"), ("short", "string"),
@@ -282,7 +287,7 @@ class OpsAlertEmailShapeTests(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("generate_email_render", GENERATOR)
         generator = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(generator)
-        self.assertEqual(generator.TARGETS["ops_alert_email.workflow.json"], {VALIDATE: ["report-check"], "Decide Fold Or Send": ["subject"], RENDER: ["render"]})
+        self.assertEqual(generator.TARGETS["ops_alert_email.workflow.json"], {VALIDATE: ["report-check"], "Decide Fold Or Send": ["subject"], RENDER: ["design", "render"]})
 
     def test_render_failed_reaches_the_log_row_and_never_the_answer(self):
         code = self.nodes["Log Email Sent"]["parameters"]["columns"]["value"]["code"]
@@ -1060,7 +1065,7 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
         text, html = message.iter_parts()
         self.assertEqual((text.get_content_type(), text.get_content_charset()), ("text/plain", "utf-8"))
         self.assertEqual((html.get_content_type(), html.get_content_charset()), ("text/html", "utf-8"))
-        return message, text.get_payload(decode=True).decode("utf-8"), html.get_payload(decode=True).decode("utf-8")
+        return message, text.get_payload(decode=True).decode("utf-8"), joined(html.get_payload(decode=True).decode("utf-8"))
 
     def test_every_email_keeps_its_text_exactly_and_gains_an_html_part(self):
         fixtures = self.fixtures()
@@ -1087,42 +1092,42 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
                 self.assertIn(">" + small + "</div>", html)
                 self.assertNotIn("xb_alert_email_log", small)
 
-    def test_html_tone_badge_meta_and_next_box_follow_the_severity(self):
-        expected = {  # email: (badge, bar colour, Next box, system)
-            "alert": ("ERROR", "#b3261e", True, "AC2-STOCK"),
-            "fold": ("ERROR", "#b3261e", True, "AC2-STOCK"),
-            "flood": ("WARN", "#8a5300", True, "AC2-STOCK"),
-            "daily": ("INFO", "#1f513f", False, "MEMBER-SYNC"),
-            "health": ("ERROR", "#b3261e", True, "HEALTH"),
+    def test_badge_band_time_and_next_box_follow_the_severity(self):
+        expected = {  # email: (badge, badge colour, Next box, band line, title)
+            "alert": ("FAIL", "#b3261e", True, "OPS ALERT", None),
+            "fold": ("FAIL", "#b3261e", True, "OPS ALERT", None),
+            "flood": ("WARN", "#8a5300", True, "OPS ALERT", "Stock Export: Too Many Alerts, the Rest Are Held Back"),
+            "daily": ("OK", "#1f513f", False, "DAILY SUMMARY", "Member Sync: Daily Check OK, 7 Nov 2026"),
+            "health": ("FAIL", "#b3261e", True, "DAILY HEALTH", None),
         }
         for name, plan in self.fixtures().items():
-            badge, bar, next_box, system = expected[name]
+            badge, colour, next_box, band, title = expected[name]
             with self.subTest(email=name):
                 _, text, html = self.parts(self.render(plan))
-                self.assertIn("<td style=\"background:" + bar + ";height:6px;", html)
-                self.assertIn(">" + badge + "</span>", html)
-                self.assertIn(">" + system + " \u00b7 6 Nov 2026 14:30 SGT</span>", html)
+                self.assertIn('border:1px solid ' + colour + '">' + badge + "</span>", html)
+                self.assertIn(">X-BOUNDARIES \u00b7 " + band + "</div>", html)
+                self.assertIn(">6 Nov 2026 14:30 SGT</span>", html)
+                if title:
+                    self.assertIn(">" + title + "</div>", html)
                 self.assertEqual(html.count(NEXT_BOX), 1 if next_box else 0)
                 # The fixed box is HTML only.
-                self.assertNotIn("forward this email to Claude", text)
+                self.assertNotIn("orward this email to Claude", text)
                 if next_box:
                     self.assertLess(html.index(NEXT_BOX), html.index("XB automation: "))
         # WARN and INFO alerts of an ordinary system follow the same map.
-        warn = self.decide([], validated(severity="WARN"))
-        info = self.decide([], validated(severity="INFO"))
-        _, _, warn_html = self.parts(self.render(warn))
-        _, _, info_html = self.parts(self.render(info))
-        self.assertIn("background:#8a5300;height:6px;", warn_html)
+        _, _, warn_html = self.parts(self.render(self.decide([], validated(severity="WARN"))))
+        _, _, info_html = self.parts(self.render(self.decide([], validated(severity="INFO"))))
+        self.assertIn(">WARN</span>", warn_html)
         self.assertEqual(warn_html.count(NEXT_BOX), 1)
-        self.assertIn("background:#1f513f;height:6px;", info_html)
+        self.assertIn(">OK</span>", info_html)
         self.assertEqual(info_html.count(NEXT_BOX), 0)
 
-    def test_health_headline_shows_the_count_with_the_check_line_under_it(self):
-        _, _, html = self.parts(self.render(self.fixtures()["health"]))
-        self.assertIn(";padding-top:10px\">3 of 10 watched jobs need a look.</div>", html)
-        self.assertIn(";padding-top:2px\">XB daily health check, Thu 19 Nov 2026 07:30 SGT</div>", html)
-        _, _, alert = self.parts(self.render(self.decide([], validated(lines=["Export: ERROR", "- a: b"]))))
-        self.assertIn(";padding-top:10px\">Export: ERROR</div>", alert, "only the health email splits its headline")
+    def test_the_flood_email_names_the_system_in_plain_words(self):
+        _, text, html = self.parts(self.render(self.fixtures()["flood"]))
+        body = html[html.index("<body"):html.index("border-top:")]
+        self.assertIn("10 Stock Export alert emails were sent", body)
+        self.assertNotIn("AC2-STOCK", body)
+        self.assertIn("10 AC2-STOCK alert emails were sent", text)
 
     def test_alert_text_lands_in_the_html_as_text_only(self):
         hostile = ["Export <script>alert(1)</script>", '- "><img src=x onerror=alert(1)>', "Hour: <b>14</b> & more",
@@ -1395,7 +1400,7 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
                          "<strong>Next:</strong> Forward this email to Claude.</div>", ">Forward to Claude</td>",
                          ">AC2-STOCK | ERROR | run_failed:ledger_mismatch | " + FOLD_RULE + "</div>"):
             self.assertIn(fragment, html)
-        self.assertNotIn(NEXT_BOX, html, "the lines email's box is not added to a report")
+        self.assertEqual(html.count(NEXT_BOX), 1, "one Next box")
         # The caller's own period and Next are kept; an INFO report gets no Next; WARN gets the fixed one.
         own = self.render(self.decide([], validated(report=brief(period="Hour 14:00", next="Call the shop."))))
         _, own_text, own_html = self.parts(own)

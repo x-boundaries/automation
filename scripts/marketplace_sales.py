@@ -41,11 +41,14 @@ from decimal import Decimal
 from fractions import Fraction
 from itertools import combinations
 
+import marketplace_finance_exports as fe
 import marketplace_shopee_files as sf
 import marketplace_statements as ms
 from csv_safety import coerce_csv_cell
 from marketplace_items import OrderMoney, dump_months, load_months
-from marketplace_sitegiant import HANDLING_FEE, LAZADA, NOT_IN_SITEGIANT, OTHER, REPORT_COLUMNS, SHOPEE, SHOWN_AS_ADJUSTMENT, PaymentReport, ReportRow, counts_as
+from marketplace_sitegiant import (
+    FROM_AUTOCOUNT, HALF_SHOWN, HANDLING_FEE, IN_SHOPEES_FILES, LAZADA, NOT_IN_SITEGIANT, ON_LIST, OTHER, REPORT_COLUMNS, SHOPEE, SHOWN_AS_ADJUSTMENT,
+    PaymentReport, ReportError, ReportRow, counts_as)
 
 ROUNDING = 3  # cents without GST
 QUIET_DAYS = 3  # each channel has orders almost every day; a longer silence means a part of the month is missing
@@ -64,7 +67,6 @@ NOT_INVOICED = "no invoice in AutoCount"
 CREDIT_ALONE = "credit note without an invoice"
 NOT_IN_REPORT = "not in SiteGiant's report"
 NO_REASON = "no reason found"
-FROM_AUTOCOUNT = "no amounts in SiteGiant's report after the return time: AutoCount's net sale is used"
 SHARE_KEPT = "Lazada never took back its share of a refund: it stays in net sales"
 FAILING = (NO_REASON, NOT_IN_REPORT)
 
@@ -98,8 +100,6 @@ NOT_CLEAR = "not clear from Shopee's own files: still in net sales"
 GAVE_BACK = "taken back and given back by Shopee: the sale stands"
 NOT_TAKEN = "on SiteGiant's list, but Shopee took nothing back: taken off net sales"
 KEPT_AT_MOST = 1000  # cents. Shopee takes back the sale less its fees, plus something for the parcel: less than half of this on every return looked at
-ON_LIST, IN_SHOPEES_FILES = "refund only on the return list", "taken back by Shopee, not shown in SiteGiant"
-HALF_SHOWN = "the order came back whole, and Lazada's report still holds a part of it"
 
 ENDED = ("cancelled", "lost or damaged")
 COMPLETED = "completed"
@@ -428,6 +428,22 @@ class Comparer:
     def _price_sold(self, order, booked):
         """The price of what Shopee's report counts as sold, cents with GST. An item cancelled before delivery is not in it. 0 when nobody can tell."""
         return whole(max(map(_total, self._sold_lines(order, booked)), default=0) * (100 + self._gst_percent) / 100)
+
+    def price_back(self, c):
+        """What the goods that the list calls given back were sold for, cents with GST: no refund of them is larger.
+
+        Units that the invoice does not have count as the dearest ones left on it.
+        """
+        price, missing, left = Fraction(0), 0, []
+        goods = _goods(c.booked.of("IV"))
+        for item in {**goods, **c.order.returned}:
+            units, value = goods.get(item, (0, 0))
+            back = min(units, c.order.returned[item])
+            each = Fraction(value, units) if units else 0
+            price, missing = price + back * each, missing + c.order.returned[item] - back
+            left += [each] * (units - back)
+        price += sum(sorted(left, reverse=True)[:missing])
+        return whole(price * (100 + self._gst_percent) / 100)
 
     @staticmethod
     def only_in_autocount(key, booked):
@@ -1006,7 +1022,8 @@ class Figure:
 class MonthlySales:
     """The month asked for and the earlier ones that can still change, against what was reported before."""
 
-    def __init__(self, data, booked_orders, nothing_booked, comparer, month, reported, platforms, rule):
+    def __init__(self, data, booked_orders, nothing_booked, comparer, month, reported, platforms, rule, order_export=None):
+        """`order_export`: what marketplace_finance_exports.read_order_exports gave, when there is any."""
         self.month, self.platforms, self._reported, self._rule = month, platforms, reported, rule
         wanted = [month]
         for _ in range(EARLIER_MONTHS):
@@ -1020,11 +1037,15 @@ class MonthlySales:
         self.compared = self._compare(data, booked_orders, nothing_booked, comparer)
         self.not_listed = self._refunds_not_listed()
         self._money = {(m, p): [money for c in self.of(m, p) if (money := comparer.money(c))] for m in self.months for p in platforms}
+        self._goods_back = {(m, p): {c.number: comparer.price_back(c) for c in self.of(m, p) if c.order and c.order.returned} for m in self.months for p in platforms}
         self._report_rows = {(m, p): [comparer.report_row(c) for c in self.of(m, p) if c.order] for m in self.months for p in platforms}
         self._repeated = data.repeated
         self.figures = {(m, p): self._figure(m, p) for m in self.months for p in platforms}
         self._accepted, self._closed = data.accepted, data.closed
         self._coins = {order.number: order.typed_coins for order in data.orders.values() if order.typed_coins is not None}
+        self.exports_not_used = []  # (month, platform, the days it lacks) of an order export beside a whole one of an earlier run
+        self.exports_not_kept = []  # (month, platform) of an order export for a month that no run with this tool ever read
+        self._finance_files = self._files_of_finance(data, order_export or {})
         self._confirm()
         self.entries = {(m, p): self._entry(m, p) for m in self.months for p in platforms}
 
@@ -1297,7 +1318,7 @@ class MonthlySales:
     def to_report(self, files):
         """What the next run needs. Months this run did not read again are carried over, and so are the checksums (`files`)."""
         return Reported(self.all_months(), {*self._reported.files, *files}, {**self._reported.coins, **self._coins}, self._files_to_keep(), self.order_money(),
-                        self.payment_reports())
+                        self.payment_reports(), self.finance_files())
 
     def order_money(self):
         """{(month, platform): [OrderMoney]} of every month that a run with this tool ever read."""
@@ -1306,6 +1327,44 @@ class MonthlySales:
     def payment_reports(self):
         """{(month, platform): PaymentReport} of every month that a run with this tool ever read."""
         return {**self._reported.payment_reports, **{(month, platform): self._payment_report(month, platform) for month, platform in self._report_rows}}
+
+    def finance_files(self):
+        """{(month, platform): FinanceFiles} of every month that a run with this tool ever read."""
+        return {**self._reported.finance_files, **self._finance_files}
+
+    def _files_of_finance(self, data, order_export):
+        """The return list by month, for the months this run reads, and the order export, for every month it is given for."""
+        found = {}
+        for number_of, returns in (data.listed or {}).items():
+            platform, number = number_of
+            day = str(data.orders[number_of].day) if number_of in data.orders else returns[0][0]
+            for month in self.months:
+                if not day or str(month) == day[:7]:  # nobody can say in which month a return without a day belongs
+                    found.setdefault((month, platform), {})[number] = tuple(fe.ListedReturn(day or r[0], *r[1:]) for r in returns)
+        files = {} if data.listed is None else {(m, p): fe.FinanceFiles(found.get((m, p), {}), self._goods_back[(m, p)]) for m in self.months for p in self.platforms}
+        exported = defaultdict(dict)
+        for (platform, number), order in order_export.items():
+            exported[(Month.parse(order.day[:7]), platform)][number] = order
+        for key, before in self._reported.finance_files.items():
+            files.setdefault(key, before)
+        for key, now in files.items():
+            before = self._reported.finance_files.get(key)
+            orders = before.orders if before else None
+            if key in exported:
+                given = replace(now, orders=exported[key])
+                gap = self.export_gap(key[0], given)
+                if orders is None or not gap:
+                    orders = exported[key]
+                else:
+                    self.exports_not_used.append((*key, gap))
+            files[key] = replace(now, orders=orders)
+        self.exports_not_kept = sorted(exported.keys() - files.keys(), key=str)
+        self.finance_months_read = {(m, p) for m in self.months for p in self.platforms} | (exported.keys() & files.keys())
+        return files
+
+    def export_gap(self, month, files):
+        """The first days that the order export of the month lacks, as text."""
+        return files.gap(month.first, min(month.last, self._rule.read_on), QUIET_DAYS)
 
     def _payment_report(self, month, platform):
         orders = [c.order for c in self.of(month, platform) if c.order]
@@ -1357,22 +1416,24 @@ class Reported:
     that is Confirmed would turn into an estimate again. `shopee_files` is what Shopee's own files showed so far, so that
     each run needs only the newest ones. `sitegiant` is each order's money in SiteGiant, for the margin per item of the
     months that a later run does not read (marketplace_items.py). `payment_reports` is every line of its payment reports for
-    the same months (marketplace_sitegiant.py). A file from before one of them has none.
+    the same months (marketplace_sitegiant.py), and `finance_files` is the return list and the order export for them
+    (marketplace_finance_exports.py). A file from before one of them has none.
     """
 
     _ENTRY = {"net_sales", "autocount", "confirmed", "count", "open", "no_reason", "days", "orders"}
     _ORDER = {"day", "net", "refund", "confirmed", "why", "returns"}
 
-    def __init__(self, months=None, files=(), coins=None, shopee_files=None, order_money=None, payment_reports=None):
+    def __init__(self, months=None, files=(), coins=None, shopee_files=None, order_money=None, payment_reports=None, finance_files=None):
         self.months, self.files = months or {}, frozenset(files)  # files: the SHA-256 of each SiteGiant file any run read
         self.coins, self.shopee_files, self.order_money = coins or {}, shopee_files or sf.ShopeeFiles(), order_money or {}
         self.payment_reports = payment_reports or {}  # {(month, platform): PaymentReport}
+        self.finance_files = finance_files or {}  # {(month, platform): FinanceFiles}
 
     @classmethod
     def load(cls, text):
         try:
             raw = json.loads(text)
-            if set(raw) - {"coins", "shopee_files", "sitegiant", "payment_reports"} != {"format", "months", "files"} or raw["format"] != REPORTED_FORMAT:  # none given, not there
+            if set(raw) - {"coins", "shopee_files", "sitegiant", "payment_reports", "finance_exports"} != {"format", "months", "files"} or raw["format"] != REPORTED_FORMAT:  # none given, not there
                 raise ValueError
             coins = raw.get("coins", {})
             if not all(type(cents) is int and cents >= 0 for cents in coins.values()):
@@ -1387,9 +1448,11 @@ class Reported:
             order_money = load_months(raw["sitegiant"], Month.parse) if "sitegiant" in raw else {}
             reports = {(Month.parse(month), platform): PaymentReport.load(platform, report)
                        for month, platforms in raw.get("payment_reports", {}).items() for platform, report in platforms.items()}
-            if not all(platform in months.get(month, ()) for month, platform in (*order_money, *reports)):
+            finance_files = {(Month.parse(month), platform): fe.FinanceFiles.load(kept)
+                             for month, platforms in raw.get("finance_exports", {}).items() for platform, kept in platforms.items()}
+            if not all(platform in months.get(month, ()) for month, platform in (*order_money, *reports, *finance_files)):
                 raise ValueError
-            return cls(months, raw["files"], coins, sf.ShopeeFiles.load(raw["shopee_files"]) if "shopee_files" in raw else None, order_money, reports)
+            return cls(months, raw["files"], coins, sf.ShopeeFiles.load(raw["shopee_files"]) if "shopee_files" in raw else None, order_money, reports, finance_files)
         except (AttributeError, KeyError, TypeError, ValueError, ms.StatementError):
             raise ms.StatementError(f"{REPORTED_FILE} of the last run cannot be read") from None
 
@@ -1408,13 +1471,14 @@ class Reported:
 
     def dump(self):
         months = {str(month): platforms for month, platforms in self.months.items()}
-        reports = defaultdict(dict)
-        for (month, platform), report in self.payment_reports.items():
-            reports[str(month)][platform] = report.dump()
+        reports, finance = defaultdict(dict), defaultdict(dict)
+        for by_month, kept in ((reports, self.payment_reports), (finance, self.finance_files)):
+            for (month, platform), part in kept.items():
+                by_month[str(month)][platform] = part.dump()
         given = {name: kept for name, kept in (
             ("coins", self.coins), ("shopee_files", self.shopee_files.dump()), ("sitegiant", self.order_money and dump_months(self.order_money))) if kept}
         text = json.dumps({"format": REPORTED_FORMAT, "months": months, "files": sorted(self.files), **given}, indent=1, sort_keys=True)
-        return with_long_parts(text, payment_reports=reports)
+        return with_long_parts(text, payment_reports=reports, finance_exports=finance)
 
     def entry(self, month, platform):
         return self.months.get(month, {}).get(platform)
@@ -1571,6 +1635,27 @@ def payment_reports_json(sales, gst_percent):
         "order_columns": list(REPORT_COLUMNS),
         "months": [reports[(month, platform)].block(month, entry["net_sales"], gst_percent)
                    for month, platform, entry in _entries(sales) if (month, platform) in reports]}
+
+
+def finance_exports_json(sales, gst_percent, reports):
+    """The key `finance_exports` of the same file: from finance's two SiteGiant exports to our net sales. `reports`: what payment_reports_json gave.
+
+    A month that does not add up is refused alone, and named with the reason.
+    """
+    lines, files = sales.payment_reports(), sales.finance_files()
+    last_steps = {(m["month"], m["platform"]): m["steps"][-3:] for m in reports["months"]}  # net sales with GST, GST, net sales
+    months, missing = [], []
+    for month, platform, _ in _entries(sales):
+        key = month, platform
+        try:
+            if key not in lines or key not in files:
+                raise ReportError(fe.OLDER_TOOL)
+            gap = files[key].orders is not None and sales.export_gap(month, files[key])
+            no_export = f"the order export has no order for {gap}, so it is not the whole month" if gap else "" if files[key].orders else "no order export was given"
+            months.append(fe.FinanceMonth(platform, files[key], lines[key], no_export).block(month, last_steps[(str(month), platform)]))
+        except ReportError as error:
+            missing.append({"month": str(month), "platform": platform, "why": str(error)})
+    return {"version": 1, "gst_percent": gst_percent, "months_missing": missing, "order_columns": list(fe.ORDER_COLUMNS), "months": months}
 
 
 def _month_rows(sales):
