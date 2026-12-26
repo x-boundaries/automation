@@ -454,7 +454,9 @@ job("side by side", async function () { await into(".sz-two", 300); return { hea
 job("side by side in a part", async function () { S.more = true; drawView(); await frame(); await into("[data-row=Far5]", 0); return { heads: heads().map(function (h) { return h.title; }), near: titlesOf("near").top - heads()[0].bottom }; });
 job("the keyboard", async function () {
   await into("[data-row=Style20]", -3); var row = el("[data-row=Style20]"); row.focus({ preventScroll: true }); for (var i = 0; i < 4; i++) await frame(); var r = { seen: row.matches(":focus-visible"), row: top_(row) - titlesOf("styles").bottom };
-  await into(".tbar .linkbtn", 10); var b = el(".tbar .linkbtn"); b.focus({ preventScroll: true }); for (i = 0; i < 4; i++) await frame(); r.button = top_(b) - Math.max.apply(null, [menuH()].concat(heads().map(function (h) { return h.bottom; }))); return r;
+  await into(".tbar .linkbtn", 10); var b = el(".tbar .linkbtn"); b.focus({ preventScroll: true }); for (i = 0; i < 4; i++) await frame(); r.button = top_(b) - Math.max.apply(null, [menuH()].concat(heads().map(function (h) { return h.bottom; })));
+  // An answer that stays at the window's end hides nothing that gets the focus.
+  await into("[data-row=Style20]", 0); ANSWER = ["This app cannot save files.", ""]; await tap(inHead("Export to Excel")); var edge = Math.round(box(".hub-line .banner").top), hid = Array.from(el("#styles").tBodies[0].rows).filter(function (x) { return box(x).bottom > edge + 5; })[0]; hid.focus({ preventScroll: true }); for (i = 0; i < 4; i++) await frame(); r.end = edge - Math.round(box(hid).bottom); tap(el("h2")); return r;
 });
 // Where the reader can read these words now: "" nowhere, else how far they end above the window's end.
 var readable = function (words) { var e = Array.from(document.querySelectorAll("#app *")).filter(function (x) { return x.textContent === words && !x.closest("[aria-hidden=true]"); }).pop(), q = e && box(e), at = q && document.elementFromPoint(q.left + 20, q.top + q.height / 2); return at && e.contains(at) && q.top >= menuH() && q.bottom <= innerHeight ? Math.round(innerHeight - q.bottom) : ""; };
@@ -660,6 +662,7 @@ class HeadingsFollow(unittest.TestCase):
             self.assertTrue(r["seen"])
             self.assertGreaterEqual(r["row"], -1)
             self.assertGreaterEqual(r["button"], -1)
+            self.assertGreaterEqual(r["end"], 0, "an answer that stays covers nothing with the focus")
         for _, r in self.each("a jump link"):
             self.assertTrue(0 <= r["under"] <= 24, r)
             self.assertNotIn("Styles that sold", r["heads"], "the title itself is there")

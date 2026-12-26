@@ -184,12 +184,15 @@
       down = false;
       if (waiting) setTimeout(function () { var draw = waiting; waiting = null; if (draw) hold(draw); }, 0);
     }, true); });
-    // With the keyboard: what gets the focus never stays behind the menu, or behind a heading and column titles that stand under it.
+    // With the keyboard: what gets the focus never stays behind the menu, behind a heading and column titles
+    // that stand under it, or behind an answer at the window's end.
     o.view.addEventListener("focusin", function (ev) {
       var e = ev.target;
       if (holding || e === o.view || !e.matches(":focus-visible")) return;
-      var r = e.getBoundingClientRect(), top = barH + heads.over(e);
-      if (r.top < top - 1 && r.height < win.innerHeight - top) win.scrollBy({ top: r.top - top - GAP, behavior: "instant" });
+      var r = e.getBoundingClientRect(), top = barH + heads.over(e), end = line.firstChild ? topOf(line) : win.innerHeight;
+      if (r.height >= end - top) return;
+      if (r.top < top - 1) win.scrollBy({ top: r.top - top - GAP, behavior: "instant" });
+      else if (line.firstChild && r.bottom > end) win.scrollBy({ top: r.bottom - end + GAP, behavior: "instant" });
     });
 
     // ---- The menu
