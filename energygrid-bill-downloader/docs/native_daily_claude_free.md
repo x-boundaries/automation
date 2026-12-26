@@ -227,12 +227,15 @@ SEND request (exact keys; `null` where a field does not apply):
   | Needs attention | `[ EnergyGrid ] Tenant Bill Needs Attention` | `WARN` |
   | Hold released | `[ EnergyGrid ] EB Bill Hold Released, Aug 2026` | `INFO` |
 
-  The month comes from the file name; a name in another form is shown without a month. Codes are in the small print. If
-  the design cannot be drawn, the agreed subject and text go alone, so a plain email with the older subject means that
-  `Draw Email` needs a look. If no message can be built at all, the answer is 500 with no claim and no send.
+  The month comes from the file name; a name in another form is shown without a month. Codes are in the small print.
+- **Without the design:** if the page cannot be drawn, the agreed text goes alone with the same subject. If `Draw Email`
+  fails or n8n cannot run it, `Choose Message` builds that plain email itself, with the subject without the month. So a
+  plain email means that `Draw Email` needs a look. If there is no message at all, `Message Is Ready` answers 500, with
+  no claim and no send.
 - Recipient and sender are fixed in the workflow (`RECIPIENT`, and the account of the send's own credential), never
   taken from the request. The send is one call to the Gmail API with no retry. It is given up after 50 seconds, before
-  the Core stops waiting (60 seconds), and then counts as uncertain.
+  the Core stops waiting (60 seconds), and then counts as uncertain. If n8n needs longer than that before the send, the
+  Core records the notice as uncertain and the email can still arrive, once.
 
 Responses carry `schema: energygrid.owner_email.response.v1`, `mode`, the echoed `notification_id` and
 `dispatch_id`, `outcome` and, for SENT, `message_id`.
@@ -258,6 +261,10 @@ sources. Deliberate choices:
   decides `new`, `duplicate` or `failed`; the IF `Claim Lookup Failed` answers 422 for `failed`, and only
   `new` reaches `Draw Email`, `Insert Claim` and the send. Before this, a lookup error could run both the 422
   answer and the send path on n8n 2.x.
+- **A Code step n8n could not run** (no free runner, too slow, out of memory) does not use its error output: n8n hands the
+  step's input on as if it were the result. `Choose Message` therefore takes only a message that is really there. It is
+  an Edit Fields node, which needs no runner, and both outputs of `Draw Email` lead to it. At the other Code steps this
+  fault sends nothing, or comes after the one send.
 - `Draw Email` is a Code node with generated blocks of `n8n-workflows/shared/xb_email_render.js`, as in the two shared
   senders. EnergyGrid files ship in their own pull request, so the shared generator does not list this node: after a
   change of the design, run `python tests/test_energygrid_owner_email_workflow.py --write-design` in an EnergyGrid pull
@@ -297,6 +304,8 @@ The daily runner keeps that contract true:
   the same run.
 - An undelivered PENDING notification is retried by the next run (it was never sealed), and the report
   resumes once it is delivered. UNKNOWN and HOLD are never retried.
+- **Known gap:** a bill filed email that became UNKNOWN or HOLD does not withhold the report, so nobody is told. The bill
+  is in Drive; only `email` in that run's `daily.json` shows it (`uncertain` or `held`).
 - Accepted limit (unchanged owner choice): with the PC off or n8n stopped across 14:00 there is no alert.
 
 This uses the owner-selected email channel only: no owner notice goes to Telegram.
@@ -546,7 +555,8 @@ From here on, recovery is native-only fix-forward (section 9.2); the old route i
 ## 11. Waiting to go live
 
 Neither step has run. They do not depend on each other: the installed and the new Core send the same request, and the
-older and the newer workflow accept it. Do not work on either between 11:00 and 12:30 SGT.
+older and the newer workflow accept it. Do not work on either from 11:00 SGT until the run of the day has ended (12:45 at
+the latest): a bill email that meets the workflow while it is being replaced can be refused, and is then never sent.
 
 ### 11.1 The owner email in the shared design (n8n only)
 
@@ -554,13 +564,13 @@ Use the local n8n API only. Avoid 07:00 to 09:30 and the quarter hours. Keep the
 outside every repository.
 
 1. **Already tried** on a separate n8n 3.6.4 with no network and made-up data: one send per notification, also when
-   Gmail fails or never answers. If the live n8n has another version by then, try it there again first.
+   Gmail fails or never answers, or when n8n cannot run `Draw Email`. If the live n8n has another version by then, try it there again first.
 2. **Back up:** full GET of `EnergyGrid - Owner Email`, its SHA-256, `active`, `versionId` and `activeVersionId`.
 3. **Drift check:** compare it node by node with the last installed export. Only `SUBJECT_PREFIX`, `RECIPIENT`, the table
    ids, the credentials and the webhook id may differ. Anything else stops the step.
-4. **Change,** in the backup copy: add `Draw Email`; give `Send Owner Email` its new type, version and parameters, with
-   the Gmail credential it has today; set the outputs of `Claim Is New` and `Draw Email` as in the export; take the
-   note and the positions. `Validate Email Request` and every other node stay as they are live. `PUT` it only if
+4. **Change,** in the backup copy: add `Draw Email`, `Choose Message` and `Message Is Ready`; give `Send Owner Email` its
+   new type, version and parameters, with the Gmail credential it has today; set the outputs of `Claim Is New` and of the
+   three new steps as in the export; take the note and the positions. `Validate Email Request` and every other node stay as they are live. `PUT` it only if
    `versionId` is still the same, then `POST .../activate`.
 5. **Read back:** `active` is true, `activeVersionId` equals the new `versionId`, and every node equals the export
    except the values of point 3. A POST to the webhook on `127.0.0.1` without the auth header is refused with 403; a
