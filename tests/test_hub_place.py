@@ -382,15 +382,15 @@ HEADS = """<!doctype html><meta name="viewport" content="width=device-width"><st
 <script>window.requestAnimationFrame = function (f) { return setTimeout(function () { f(performance.now()); }, 16); };</script>
 <script>%(js)s</script><script>
 var $ = function (s) { return document.getElementById(s); }, root = document.documentElement, S, pressed = [];
-var FRESH = { all: true, by: "size", open: "", typed: "", more: false, before: false, many: "", wide: false };
-var rows = function (name, n, cells) { return Array.from({ length: n }, function (_, i) { return '<tr data-row="' + name + i + '" tabindex="0"><td>' + name + " " + i + "</td>" + '<td class="n">1</td>'.repeat(cells || 2) + "</tr>" + (S.open === name + i ? '<tr class="opened"><td colspan="3"><div class="inrow"><h3>Inside</h3><div class="scroll"><table class="in"><thead><tr><th>Order</th></tr></thead><tbody>' + "<tr><td>o</td></tr>".repeat(30) + "</tbody></table></div></div></td></tr>" : ""); }).join(""); };
-var table = function (id, name, n, cells, cls) { return '<div class="scroll"><table id="' + id + '" class="' + (cls || "") + '"><thead><tr><th data-key="a" data-mean="What it is" tabindex="0">' + name + "</th>" + Array.from({ length: cells || 2 }, function (_, i) { return '<th class="n" data-key="k' + i + '" tabindex="0">Column ' + i + "</th>"; }).join("") + "</tr></thead><tbody>" + rows(name, n, cells) + "</tbody></table></div>"; };
+var FRESH = { all: true, by: "size", open: "", typed: "", more: false, before: false, many: "", wide: false, other: false };
+var rows = function (name, n, cells) { return Array.from({ length: n }, function (_, k) { var i = S.many === "sort3" ? n - 1 - k : k; return '<tr data-row="' + name + i + '" tabindex="0"><td>' + name + " " + i + "</td>" + (S.wide ? '<td class="n">1<br>and one line more</td>' : '<td class="n">1</td>').repeat(cells || 2) + "</tr>" + (S.open === name + i ? '<tr class="opened"><td colspan="3"><div class="inrow"><h3>Inside</h3><div class="scroll"><table class="in"><thead><tr><th>Order</th></tr></thead><tbody>' + "<tr><td>o</td></tr>".repeat(30) + "</tbody></table></div></div></td></tr>" : ""); }).join(""); };
+var table = function (id, name, n, cells, cls) { return '<div class="scroll"><table id="' + id + '" class="' + (cls || "") + '"><thead><tr' + (S.tall ? ' style="height: 70px"' : "") + '><th data-key="a" data-mean="What it is" tabindex="0">' + name + "</th>" + Array.from({ length: cells || 2 }, function (_, i) { return '<th class="n" data-key="k' + i + '" tabindex="0">Column ' + i + "</th>"; }).join("") + "</tr></thead><tbody>" + rows(name, n, cells) + "</tbody></table></div>"; };
 var bar = function (title, line, buttons) { return '<div class="tbar">' + (title ? "<div><h3>" + title + "</h3>" + (line ? '<p class="say">' + line + "</p>" : "") + "</div>" : "<span></span>") + '<div class="tbar-r">' + buttons + "</div></div>"; };
 var button = function (what, words, on) { return '<button type="button" class="linkbtn" data-do="' + what + '"' + (on === undefined ? "" : ' aria-pressed="' + on + '"') + ">" + words + "</button>"; };
 function drawView() {
   $("view").innerHTML = '<section class="panel"><div class="panel-head"><div><h2 id="first">Sizes</h2><span class="small muted">What sold</span></div></div><p>Words</p><a href="#x" data-jump>Go to the styles</a><input id="box" value="' + S.typed + '"><div style="height: 500px">Bars</div>' + (S.before ? '<div class="split"><h3>One more</h3><p>Words</p></div>' : "") +
-    '<div class="split">' + bar("Styles that sold", "The styles behind these units, most sold first, with every word of a line that is longer than a phone.", button("all", S.all ? "Show top 20" : "Show all 100 styles") + (S.many ? ["Most units first", "Most sales first", "Newest styles first", "By category"].map(function (w, i) { return button("sort" + i, w, S.many === "sort" + i); }).join("") + button("more", S.wide ? "Fewer columns in the table" : "More columns") : "") + button("xl", "Export to Excel")) + table("styles", "Style", S.all ? 100 : 20, 2, "pin1") + '<p>Under the table</p><div class="seg"><button>Under it</button></div></div>' +
-    '<div class="split">' + bar("Season by season", "One season per line.", '<div class="seg">' + button("size", "Sizes", S.by === "size") + button("colour", "Colours", S.by === "colour") + "</div>" + button("xl2", "Export to Excel") + "<button hidden>Not now</button>") + table("seasons", "Season", 40, 12, "sr-wide") + "</div>" +
+    '<div class="split">' + bar(S.other ? "Newest styles" : "Styles that sold", "The styles behind these units, most sold first, with every word of a line that is longer than a phone.", button("all", S.all ? "Show top 20" : "Show all 100 styles") + (S.many ? ["Most units first", "Most sales first", "Newest styles first", "By category"].map(function (w, i) { return button("sort" + i, w, S.many === "sort" + i); }).join("") + button("more", S.wide ? "Fewer columns in the table" : "More columns") : "") + button("xl", "Export to Excel")) + table("styles", "Style", S.all ? 100 : 20, 2, "pin1") + '<p>Under the table</p><div class="seg"><button>Under it</button></div></div>' +
+    '<div class="split">' + bar("Season by season", "One season per line.", '<div class="seg">' + button("size", "Sizes", S.by === "size") + button("colour", "Colours", S.by === "colour") + "</div>" + button("xl2", "Export to Excel") + (S.many ? button("tall", S.wide ? "Hide the count" : "Show the count") : "") + "<button hidden>Not now</button>") + table("seasons", "Season", S.few ? 20 : 40, 12, "sr-wide") + "</div>" +
     '<div class="split"><h3>Short</h3><p>One line</p></div>' +
     '<div class="split"><h3>Two tables</h3>' + bar("", "", button("one", "Export one")) + table("one", "One", 30) + bar("", "", button("two", "Export two")) + table("two", "Two", 30) + "</div>" +
     '<details class="more"' + (S.more ? " open" : "") + "><summary>Fee lines</summary>" + table("fees", "Fee", 30) + '<div class="cols"><div><h3>Fees</h3>' + table("near", "Near", 20) + "</div><div><h3>Vouchers</h3>" + table("far", "Far", 40) + "</div></div></details></section>" +
@@ -402,7 +402,7 @@ var place = XBHubPlace.make({ view: $("view"), band: $("top"), tabs: $("tabs"), 
 var ANSWER = ["", ""], write = function (b) { Promise.resolve().then(function () { var bar = b.closest(".tbar"), m = bar.querySelector("[data-xmsg]"); if (!m) { m = document.createElement("span"); m.className = "small muted"; m.style.flexBasis = "100%%"; m.setAttribute("role", "status"); m.setAttribute("data-xmsg", ""); if (ANSWER[1]) m.setAttribute("data-level", ANSWER[1]); bar.appendChild(m); } m.textContent = ANSWER[0]; }); };
 // The clock of the page: what waits for seconds comes when the test says so.
 var late = [], ahead = 0, soon = window.setTimeout, now = Date.now; window.setTimeout = function (f, ms) { return ms > 5000 ? late.push(f) : soon(f, ms); }; Date.now = function () { return now() + ahead; };
-var ACTS = { more: function () { S.wide = !S.wide; }, sort0: function () { S.many = "sort0"; }, sort1: function () { S.many = "sort1"; }, sort2: function () { S.many = "sort2"; }, sort3: function () { S.many = "sort3"; }, all: function () { S.all = !S.all; }, size: function () { S.by = "size"; }, colour: function () { S.by = "colour"; } };
+var ACTS = { tall: function () { S.wide = !S.wide; }, more: function () { S.wide = !S.wide; }, sort0: function () { S.many = "sort0"; }, sort1: function () { S.many = "sort1"; }, sort2: function () { S.many = "sort2"; }, sort3: function () { S.many = "sort3"; }, all: function () { S.all = !S.all; }, size: function () { S.by = "size"; }, colour: function () { S.by = "colour"; } };
 $("view").addEventListener("click", function (e) {
   if (e.target.closest("[data-jump]")) { e.preventDefault(); place.show(document.querySelector(".tbar h3")); return; }
   var b = e.target.closest("[data-do]"), t = e.target.closest("th[data-key]"); if (!b && !t) return;
@@ -473,6 +473,24 @@ job("an answer in the toolbar", async function () {
   }
   return r;
 });
+job("rows that get higher", async function () {
+  S.many = "sort0"; drawView(); await frame(); var r = {};
+  // The first whole row under the heading: the one that is read.
+  var first = function (id) { var under = titlesOf(id).bottom - 1; return "#" + id + " [data-row=" + Array.from(el("#" + id).tBodies[0].rows).filter(function (x) { return top_(x) >= under; })[0].getAttribute("data-row") + "]"; };
+  await into("[data-row=Style60]", 0); var name = first("styles"), y = top_(name); await tap(inHead("More columns")); r.up = top_(name) - y; name = first("styles"); y = top_(name); await tap(inHead("Fewer columns in the table")); r.down = top_(name) - y;
+  await intoWide(); var b = el("#seasons").parentNode, own = b.scrollHeight > b.clientHeight + 1; if (own) { b.scrollTop = 500; b.dispatchEvent(new Event("scroll")); await frame(); }
+  b.scrollLeft = 120; name = first("seasons"); y = top_(name); await tap(inHead("Show the count")); r.box = top_(name) - y; r.sideways = el("#seasons").parentNode.scrollLeft - 120;
+  // At the end of the section, with its last row still in sight: it stays too.
+  S.wide = false; drawView(); await frame(); await intoWide(); el("#seasons").parentNode.scrollTop = 9999; await frame(); name = "[data-row=Season39]"; await to(scrollY + top_(name) - titlesOf("seasons").bottom - 1); y = top_(name); await tap(inHead("Colours")); r.end = top_(name) - y;
+  // The list gets shorter, and the row that is read is its last one now: it stays, and the start is not shown.
+  ACTS.size = function () { S.few = true; }; S.by = "colour"; drawView(); await frame(); b = el("#seasons").parentNode; b.scrollTop = 0; await intoWide(); name = "[data-row=Season19]"; b.scrollTop += top_(name) - titlesOf("seasons").bottom - 1; await frame(); await to(scrollY + top_(name) - titlesOf("seasons").bottom - 1); y = top_(name); r.first = name === first("seasons").slice(9) ? 0 : 99; await tap(inHead("Sizes")); r.shorter = top_(name) - y; S.few = false;
+  // At the end of a section without a table: a press that changes nothing moves nothing.
+  el(".sz-two h3").insertAdjacentHTML("afterend", '<div class="seg"><button>Left only</button></div>'); el(".sz-two > div > div:last-child").style.height = "90px"; await frame(); await into(el(".sz-two h3"), 20); await to(scrollY + Math.round(box(".sz-two > div").bottom) - heads()[0].bottom - 4); y = scrollY; await tap(inHead("Left only")); r.last = scrollY - y;
+  // The table's own titles in sight, and higher after the press: its rows stay.
+  S.wide = false; drawView(); await frame(); await into(".tbar h3", 10); ACTS.sort2 = function () { S.tall = true; }; y = top_("[data-row=Style0]"); await tap(inHead("Newest styles first")); r.titles = top_("[data-row=Style0]") - y; S.tall = false;
+  // Another order: the page stays, and shows what stands there now.
+  S.wide = false; drawView(); await frame(); await into("[data-row=Style60]", 0); y = scrollY; await tap(inHead("By category")); r.sorted = scrollY - y; return r;
+});
 job("a swiped row of buttons", async function () {
   S.many = "sort0"; drawView(); await frame(); await into("[data-row=Style20]", 0); var r = [], strip = function () { return seen(".hub-head-b")[0]; };
   var sight = function (b) { var q = box(b), k = box(strip()); return q.left >= k.left - 1 && q.right <= k.right + 1; };
@@ -482,6 +500,7 @@ job("a swiped row of buttons", async function () {
   }
   // A button half out at the start of the row, and another section in the same place of the next page.
   k = strip(); b = inHead("Most units first"); k.scrollLeft = 0; k.scrollLeft = box(b).left - box(k).left + 25; await tap(b); r.push({ fits: fits, sight: sight(inHead("Most units first")), by: 0 });
+  k = strip(); b = inHead("By category"); k.scrollLeft += Math.max(0, box(b).right - box(k).right); ACTS.sort3 = function () { S.other = true; }; await tap(b); r.push({ fits: fits, sight: sight(inHead("By category")), by: 0 });
   strip().scrollLeft = 60; el(".tbar h3").textContent = "Another page"; place.look(); r.push({ fits: fits, sight: true, by: strip().scrollLeft });
   return r;
 });
@@ -612,6 +631,10 @@ class HeadingsFollow(unittest.TestCase):
                 self.assertEqual((x["next"], x["told"]), (0 if x["good"] else "", "status"), "a good one stays its seconds")
                 self.assertEqual(x["later"], "" if x["good"] else 0, "a good answer goes, what went wrong stays to be read")
                 self.assertEqual((x["pressed"], x["none"]), ("", 0), "until the next press")
+
+    def test_the_row_that_is_read_stays_when_the_rows_get_higher(self):
+        for _, r in self.each("rows that get higher"):
+            self.assertLessEqual(max(abs(v) for v in r.values()), 1, r)
 
     def test_a_swiped_row_of_buttons_stays_where_it_was(self):
         for where, r in self.each("a swiped row of buttons"):

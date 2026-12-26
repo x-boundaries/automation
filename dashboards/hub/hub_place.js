@@ -132,16 +132,18 @@
       if (hidden && r.top >= top && r.bottom <= win.innerHeight) return;
       opened = true; scrollTo(win.scrollY + r.top - top - GAP);
     }
-    // A press in a heading that follows: the real button or column title gets the focus and the press. again(): where its section
-    // starts, when what is left of it no longer reaches down to the reader. -> the real one, as the page now has it.
-    function pressReal(e, again) {
-      var find = finder(e), was = holding;
+    // A press in a heading that follows: the real button or column title gets the focus and the press. row: the one that is read.
+    // after() -> { row: the one there now, it is put in the same place, also when every row above it got higher; start: where the
+    // section starts, when the press made it so short that it no longer reaches down to the reader }. -> the real one, as the page now has it.
+    function pressReal(e, row, after) {
+      var find = finder(e), was = holding, at = row && row.getBoundingClientRect();
       holding = true;                                            // the focus moves nothing
       try { e.focus({ preventScroll: true }); } finally { holding = was; }
       e = find && find();                                        // a box that was in use has drawn the page again
       if (!e) return null;
       e.click();
-      var start = again(); if (start) show(start);
+      var now = after();
+      if (now.row) putBack(now.row, at); else if (now.start) show(now.start);
       return find();
     }
 
@@ -246,7 +248,7 @@
     return { hold: hold, after: after, open: open, show: show, setTabs: setTabs, look: look };
   }
 
-  // The headings that follow. menu(): the height of what stands at the top of the window; press(e, again): see pressReal.
+  // The headings that follow. menu(): the height of what stands at the top of the window; press(e, row, after): see pressReal.
   function headings(view, page, menu, press) {
     var doc = view.ownerDocument, win = doc.defaultView, parts = [], PAD = 8;      // PAD: hub_place.css, over the title
     var TITLE = "h1, h2, h3, details.more > summary", LINE = "p.say, p.note, p.small, span.small", BUTTON = ".tbar-r button, .seg button";
@@ -393,10 +395,13 @@
       var b = e.target.closest("[data-n]"), i = b ? parts.findIndex(function (p) { return p.head.contains(b) || (p.cols && p.cols.contains(b)); }) : -1;
       if (i < 0) return;
       var p = parts[i], n = b.getAttribute("data-n").split(" "), was = name(p);
-      var real = press(b.tagName === "BUTTON" ? p.buttons[n[0]] : p.table.tHead.rows[n[0]].cells[n[1]], function () {
+      var under = menu() + p.high + p.titles, rows = p.table ? list(p.table.rows) : [], n0 = rows.findIndex(function (r) { return r.parentNode !== p.table.tHead && rect(r).top >= under - 1; });      // the first whole row
+      var near = function (k) { var q = parts[k]; return endOf(k) < menu() + q.high + 2 * q.titles + PAD; }, wasNear = near(i);
+      var real = press(b.tagName === "BUTTON" ? p.buttons[n[0]] : p.table.tHead.rows[n[0]].cells[n[1]], rows[n0], function () {
         read();
-        var now = parts[i] && name(parts[i]) === was ? i : parts.findIndex(function (x) { return name(x) === was; });
-        return now >= 0 && endOf(now) < menu() + parts[now].high + 2 * parts[now].titles + PAD ? parts[now].from : null;
+        var k = parts[i] && name(parts[i]) === was ? i : parts.findIndex(function (x) { return name(x) === was; }), now = parts[k];
+        if (!now) return {};
+        return { row: now.table && now.table.rows[n0], start: !wasNear && near(k) ? now.from : null };
       });
       // The pressed button in sight, also when its words or the title are others now.
       parts.forEach(function (x) {
