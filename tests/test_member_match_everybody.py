@@ -35,6 +35,7 @@ RULE, WAITING, MIN = rule.RULE, rule.WAITING, rule.MIN
 OTHER_NAME = {"first_name": "Bravo", "last_name": "Other"}
 NO_PHONE = "M000777"  # a member number that is no phone
 LOOK_WAITS = ("PENDING", "match_everybody_waiting")
+NUMBER_TAKEN = ("SKIPPED", "sign_up_mobile_on_other_member")
 NOT_COMPLETE, TOO_MANY, NO_FIRST = "match_everybody_not_complete", "match_everybody_too_many_links", "match_everybody_first_look_missing"
 TWO_RECORDS = "match_member_number_on_two_records"
 ODD = f"{local(1)[:4]}*{local(1)[4:]}"  # sign-up 1's number as only the look reads it: AutoCount's search does not find it
@@ -306,7 +307,66 @@ class NoSecondMemberTests(EverybodyTestCase):
                     self.assert_nothing_made()
                 self.not_same(1, odd)
                 self.at(6)
-                self.assertEqual(self.in_use(), {gid(1): sg(1)})  # another person's: this one gets a member
+                # Row 118: another person's, but with this sign-up's mobile: never a second member, staff are asked.
+                self.assertEqual((self.pending(1), self.no_member_cases()), (NUMBER_TAKEN, [self.no_member(1, odd)]))
+                self.assert_nothing_made()
+
+    def test_no_second_member_with_a_mobile_only_the_look_can_read(self):
+        """Row 118: called NOT SAME, or another person's by the rule and never asked."""
+
+        half, rest = local(1)[:4], local(1)[4:]
+        for typed in (f"{half}/{rest}", f"{half}\u2014{rest}", f"{half}*{rest}"):
+            for box in (True, False):
+                for asked in (True, False):
+                    with self.subTest(typed=ascii(typed), box=box, asked=asked):
+                        self.tearDown()
+                        self.setUp()
+                        number = NO_PHONE if box else typed
+                        self.member(number, "ALPHA TESTER" if asked else "BRAVO OTHER", typed if box else None)
+                        self.sign_up(1)
+                        self.run_sync("shopify_to_ac2")
+                        self.at(5)
+                        self.assertEqual({row[:2] for row in self.open()}, {(gid(1), number)} if asked else set())
+                        if asked:
+                            self.not_same(1, number)
+                        for hour, days in ((6, 1 if asked else 0), (6, 1), (7, 0)):
+                            self.at(hour, days=days)
+                            self.assertEqual((self.pending(1), self.no_member_cases()), (NUMBER_TAKEN, [self.no_member(1, number)]))
+                        self.assert_nothing_made()
+
+    def test_an_answer_given_after_the_mornings_look_counts_too(self):
+        self.member(NO_PHONE, phone=ODD)
+        self.sign_up(1)
+        self.run_sync("shopify_to_ac2")
+        self.at(5)
+        self.not_same(1, NO_PHONE)
+        self.at(6, days=0)
+        self.assert_nothing_made()
+        self.at(6)
+        self.assertEqual((self.pending(1), self.no_member_cases()), (NUMBER_TAKEN, [self.no_member(1, NO_PHONE)]))
+        self.assert_nothing_made()
+
+    def test_the_member_that_has_a_customer_is_named_before_one_that_has_none(self):
+        self.member("M000111", "BRAVO OTHER", ODD)
+        self.member(NO_PHONE, "BRAVO OTHER", ODD, email_address=em(33))
+        self.account(33)
+        with self.ledger.tx() as conn:
+            self.ledger.add_link(conn, gid(33), NO_PHONE, "matched", RULE)
+        self.sign_up(1)
+        self.at(5)
+        self.at(6, days=0)
+        self.assertEqual((self.pending(1), self.no_member_cases()), (("SKIPPED", "member_linked_to_other_customer"), [self.no_member(1, NO_PHONE)]))
+        self.assert_nothing_made()
+
+    def test_after_not_same_a_member_with_another_mobile_takes_nothing_from_a_sign_up(self):
+        self.member(NO_PHONE, "BRAVO OTHER", local(9), email_address=em(1))
+        self.sign_up(1)
+        self.run_sync("shopify_to_ac2")
+        self.at(5)
+        self.assertEqual({row[:2] for row in self.open()}, {(gid(1), NO_PHONE)})
+        self.not_same(1, NO_PHONE)
+        self.at(6)
+        self.assertEqual(self.in_use(), {gid(1): sg(1)})
 
     def test_a_list_that_was_not_read_to_its_end_decides_nothing_and_makes_nobody(self):
         def slow(engine):
@@ -519,7 +579,7 @@ class NoSecondMemberTests(EverybodyTestCase):
         self.assert_nothing_made()
         self.shopify.full_read_error = None
         self.at(6, 15, days=0)
-        self.assertEqual(self.in_use(), {gid(1): sg(1)})
+        self.assertEqual(self.pending(1), NUMBER_TAKEN)
 
     def test_a_sign_up_the_look_links_is_closed(self):
         self.sign_up(1)

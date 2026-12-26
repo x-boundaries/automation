@@ -1189,13 +1189,18 @@ class BenefitsLedger:
 
         return (gid, sync.member_no_key(member_no)) in self.unlinked_pairs()
 
-    def unlinked_pairs(self) -> set[ef.Pair]:
-        """Every (customer, MemberNo key) whose claim link was voided. The one
-        reader of ``claim_links`` outside the schema: a voided link is
-        history, never an active link."""
+    def unlinked_pairs(self) -> dict[ef.Pair, str]:
+        """Every (customer, MemberNo key) whose claim link was voided, with
+        the last time. The one reader of ``claim_links`` outside the schema: a
+        voided link is history, never an active link."""
 
-        return {tuple(row) for row in self.conn.execute(
-            "SELECT c.customer_gid, c.member_no_key FROM claim_links c JOIN claim_unlinks u ON u.link_id = c.link_id")}
+        return {(gid, key): at for gid, key, at in self.conn.execute(
+            "SELECT c.customer_gid, c.member_no_key, MAX(u.created_at) FROM claim_links c JOIN claim_unlinks u ON u.link_id = c.link_id "
+            "GROUP BY c.customer_gid, c.member_no_key")}
+
+    def run_started(self, run_id: str) -> str | None:
+        row = self.conn.execute("SELECT started_at FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+        return None if row is None else row[0]
 
     def upgraded_since(self, cutoff: datetime) -> frozenset[str]:
         """MemberNo keys of upgrades that landed or may have landed, for an
@@ -1297,12 +1302,16 @@ class SyncLinks:
     ``mode=ro`` and ``query_only``), never copied, never written, and only
     after its book, store and domain match this tool's."""
 
-    def __init__(self, by_gid: Mapping[str, str], by_key: Mapping[str, str]):
+    def __init__(self, by_gid: Mapping[str, str], by_key: Mapping[str, str], apart: Iterable[ef.Pair] = ()):
         self.by_gid = dict(by_gid)
         self.by_key = dict(by_key)
+        self.apart = frozenset(apart)  # #268 row 80: the pairs a person took apart
 
     @classmethod
-    def load(cls, root: str | Path, config: BenefitsConfig) -> "SyncLinks":
+    def load(cls, root: str | Path, config: BenefitsConfig, *, for_claims: bool = False) -> "SyncLinks":
+        """``for_claims``: also the pairs whose link was undone or that the
+        owner called NOT SAME, for a caller that may link by itself."""
+
         by_gid: dict[str, str] = {}
         by_key: dict[str, str] = {}
         with ef.open_sync_ledger(root, config.binding) as conn:
@@ -1311,7 +1320,8 @@ class SyncLinks:
             for gid, member_no, key, *_rest in sync.read_effective_links(conn, root):
                 by_gid[gid] = member_no
                 by_key[key] = gid
-        return cls(by_gid, by_key)
+            # After the links: an undo made in between is then seen in one of the two.
+            return cls(by_gid, by_key, sync.read_answered_pairs(conn, root) if for_claims else ())
 
 
 def link_conflicts(sync_links: SyncLinks, claims: Iterable[sqlite3.Row]) -> tuple[set[str], set[str]]:
@@ -1949,7 +1959,7 @@ class BenefitsEngine:
         self.ledger = ledger
         self.shopify = shopify
         self.ac2 = ac2
-        self._sync_links = sync_links or (lambda: SyncLinks.load(config.member_sync_state_root, config))
+        self._sync_links = sync_links or (lambda: SyncLinks.load(config.member_sync_state_root, config, for_claims=True))
         self.writer_probe = writer_probe
         self.links: SyncLinks | None = None
         self.conflict_gids: set[str] = set()
@@ -1983,6 +1993,14 @@ class BenefitsEngine:
         claims = self.ledger.active_claims()
         self.conflict_gids, self.conflict_keys = link_conflicts(self.links, claims)
         self.linked_gids = set(self.links.by_gid) | {row["customer_gid"] for row in claims}
+
+    def _taken_apart(self, gid: str, member_no: str) -> bool:
+        """A person took this customer and this member apart: here (``unlink``),
+        or in the #155 sync (an undone link, or NOT SAME; #268 row 80). Only a
+        person links them again (``link-pair``)."""
+
+        assert self.links is not None
+        return self.ledger.pair_unlinked(gid, member_no) or (gid, sync.member_no_key(member_no)) in self.links.apart
 
     def _reopen_claim_holds(self, summary: RunSummary) -> None:
         """G2 B2: a receipt held by a claim outcome goes back to ``ready``
@@ -2358,7 +2376,7 @@ class BenefitsEngine:
     def _email_links(self) -> ef.Links:
         links, undone = ef.read_sync_links(self.config.member_sync_state_root, self.config.binding)
         claims = [ef.Link(row["customer_gid"], row["member_no"], "claim", ef.CLAIM_LINK_CODE, row["created_at"]) for row in self.ledger.active_claims()]
-        return ef.Links.of(links + claims, undone | self.ledger.unlinked_pairs())
+        return ef.Links.of(links + claims, [*undone, *((*pair, at) for pair, at in self.ledger.unlinked_pairs().items())])
 
     def _email_step(self, settings: ef.Settings, record: ef.EmailRecord | None, summary: RunSummary, run_id: str, *, apply: bool = True,
                     named: bool = False) -> ef.EmailFill:
@@ -2366,6 +2384,7 @@ class BenefitsEngine:
             root=self.ledger.root, settings=settings, record=record, ac2=self.ac2,
             contact=lambda gid: self.shopify.contact(gid, settings.birthday_month_metafield), load_links=self._email_links,
             conflicts=lambda pair: pair[0] in self.conflict_gids or pair[1] in self.conflict_keys,
+            run_started=self.ledger.run_started,
             recent_upgrades=self.ledger.upgraded_since(self.now() - ef.UPGRADE_WAIT), ref=lambda gid: self.ledger.ref("c", gid), summary=summary,
             stop=self._stop_requested, writer_probe=self.writer_probe, now=self.now, new_salt=lambda: secrets.token_hex(16), run_id=run_id,
             write_deadline_seconds=self.config.write_deadline_seconds, apply=apply, named=named))
@@ -2587,7 +2606,7 @@ class BenefitsEngine:
         if member.member_type != MEMBER and member.member_type not in self.config.upgrade_sources():
             summary.count("claim_member_not_in_scope", ref, member_no)
             return None, member, "claim_member_not_in_scope"
-        if self.ledger.pair_unlinked(customer.gid, member_no):
+        if self._taken_apart(customer.gid, member_no):
             # Slice B1 (G0 1.6): a voided pair is never linked again by the
             # tool; its own review subject, so an earlier review of the same
             # customer does not swallow the alert.
@@ -3061,7 +3080,7 @@ class BenefitsEngine:
             self._index_review(key, "claim_phone_not_unique", summary, ref, member_no)
             return 1
         customer = same_phone[0]
-        if self.ledger.pair_unlinked(customer.gid, member_no):
+        if self._taken_apart(customer.gid, member_no):
             summary.count("index_pair_unlinked")  # slice B1: a voided pair is never linked again
             return 1
         read = MemberRead(True, member_no=member_no, member_type=member_type, name=row.get("name"))

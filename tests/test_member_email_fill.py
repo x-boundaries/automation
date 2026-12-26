@@ -549,14 +549,126 @@ class TakeBackTests(Base):
         """E2: a new, empty sync ledger in the old one's place takes nothing back."""
 
         no = self.filled()
+        self.lose_the_sync_ledger()
+        self.run_apply()
+        self.assertEqual((self.email_of(no), self.pair_state()[0]), (email(1), "filled"))
+
+    def lose_the_sync_ledger(self) -> None:
         self.close_sync(self.sync_ledger)
         shutil.rmtree(self.sync_root)
         self.sync_root.mkdir()
         self.sync_ledger = sync.SyncLedger(self.sync_root, clock=lambda: self.now, check_custody=False)
         self.addCleanup(self.close_sync, self.sync_ledger)
         self.sync_ledger.init_meta(autocount_book="AED_TESTINGAPI", store_gid=core.STORE_GID, shop_domain=core.SHOP)
+        self.sync_ledger.mark_undo_readers_ready()
+
+    def claimed_and_unlinked(self) -> str:
+        """This tool's own claim of the pair, voided by hand a day ago."""
+
+        no = self.signed_up(linked=False)
+        self.engine()
+        self.ledger.add_claim(core.customer_gid(1), no, "order", "claimed")
+        self.unlink_claim(no)
+        self.later()
+        return no
+
+    def unlink_claim(self, no: str) -> None:
+        self.engine().unlink(customer_ref=self.pair()["customer_ref"], member_last3=no[-3:], reason="wrong_person", accept_applied=False, apply=True)
+
+    def test_an_undo_from_before_the_email_is_no_proof_either(self):
+        """Row 76: unlinked here, linked again by the sync, filled; then the sync's file is lost."""
+
+        no = self.claimed_and_unlinked()
+        self.sync_link(1, no)
+        self.settings()
         self.run_apply()
+        self.assertEqual(self.email_of(no), email(1))
+        self.lose_the_sync_ledger()
+        for _ in range(2):
+            self.later()
+            self.run_apply()
         self.assertEqual((self.email_of(no), self.pair_state()[0]), (email(1), "filled"))
+
+    def test_a_new_undo_after_an_old_one_takes_the_email_back(self):
+        no = self.claimed_and_unlinked()
+        self.sync_link(1, no)
+        self.settings()
+        self.run_apply()
+        self.assertEqual(self.email_of(no), email(1))
+        self.later()
+        self.undo_link(1)
+        self.run_apply()
+        self.assertEqual((self.email_of(no), self.pair_state()[0]), (None, "taken_back"))
+
+    def test_a_second_unlink_of_the_same_pair_takes_the_email_back(self):
+        """Two undo records of one pair: the last one counts."""
+
+        no = self.signed_up()
+        self.undo_link(1)
+        self.later()
+        self.link_again(1)
+        self.settings()
+        self.run_apply()
+        self.assertEqual(self.email_of(no), email(1))
+        self.later()
+        self.undo_link(1)
+        self.run_apply()
+        self.assertEqual((self.email_of(no), self.pair_state()[0]), (None, "taken_back"))
+
+    def test_an_undo_made_while_the_email_was_being_written_takes_it_back(self):
+        """Row 76: the run read the links before the undo, so the email still
+        lands; the next run takes it back, also for an undo older than the save."""
+
+        def undo(*_):
+            self.advance(seconds=5)
+            self.undo_link(1)
+            self.advance(seconds=5)
+
+        def before_the_save_is_recorded():
+            real = self.shopify.contact
+
+            def contact(*args):
+                self.shopify.contact = real
+                undo()
+                return real(*args)
+            self.shopify.contact = contact
+
+        for label, arrange in (("before the save is on record", before_the_save_is_recorded), ("during the save", lambda: setattr(self.book, "before_email_save", undo))):
+            with self.subTest(label):
+                self.tearDown()
+                self.doCleanups()
+                self.setUp()
+                no = self.signed_up()
+                self.settings()
+                arrange()
+                self.run_apply()
+                self.assertEqual((self.email_of(no), self.sync_ledger.reader_link_for(gid=core.customer_gid(1))), (email(1), None))
+                self.run_apply()
+                self.assertEqual((self.email_of(no), self.pair_state()[0]), (None, "taken_back"))
+
+    def test_an_email_of_ours_that_staff_typed_on_another_member_is_not_waited_for(self):
+        """Row 78: it was written for member 2, so nothing of ours is on member 1."""
+
+        self.signed_up(2)
+        self.settings()
+        self.run_apply()
+        no = self.signed_up(1, linked=False)
+        self.staff_types(no, email(2))
+        right = self.right_person(1)
+        self.assertEqual(self.run_apply()["counts"].get("email_waits_for_take_back"), None)
+        self.assertEqual((self.pair_state(right), self.email_of(no)), (("closed", "email_already_there"), email(2)))
+
+    def test_a_wrong_email_that_came_back_after_the_take_back_is_not_waited_for(self):
+        """Row 78: a member's screen left open saved it again; it is staff's now."""
+
+        no = self.filled()
+        self.undo_link(1)
+        self.run_apply()
+        self.assertEqual((self.email_of(no), self.pair_state()[0]), (None, "taken_back"))
+        self.staff_types(no, email(1))
+        right = self.right_person(1)
+        self.assertEqual(self.run_apply()["counts"].get("email_waits_for_take_back"), None)
+        self.assertEqual((self.pair_state(right), self.email_of(no)), (("closed", "email_already_there"), email(1)))
 
     def test_an_unreadable_undo_file_stops_the_step_and_nothing_is_guessed(self):
         no = self.filled()
@@ -751,6 +863,25 @@ class UnknownResultTests(Base):
         self.undo_link(1)
         self.run_apply()
         self.assertIsNone(self.email_of(no))
+
+    def test_a_held_take_back_that_went_wrong_leaves_the_email_to_a_person(self):
+        """Row 77, as the runbook says: both pairs end closed and no command takes the email away."""
+
+        no = self.signed_up()
+        self.settings()
+        self.run_apply()
+        self.undo_link(1)
+        self.book.email_mode = "changes_name"
+        self.assertEqual(self.run_apply()["alerts"], ["email_write_held"])
+        self.book.email_mode = None
+        self.staff_types(no, email(1))  # a screen left open saved it back
+        right = self.right_person(1)
+        self.later()
+        self.assertEqual(self.engine().release_held_email(**self.pair(), finding="not_as_intended", apply=True)["pair_now"], "closed")
+        self.run_apply()
+        self.assertEqual((self.pair_state(1)[0], self.pair_state(right)[0]), ("closed", "closed"))
+        self.assertEqual(self.code(self.undo_email), "email_undo_not_ours")
+        self.assertEqual(self.email_of(no), email(1))
 
     def test_a_held_save_that_went_wrong_is_closed_by_its_release(self):
         no = self.signed_up()
