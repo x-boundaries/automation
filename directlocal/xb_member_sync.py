@@ -179,6 +179,7 @@ AC2_CREATED_TIME_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T(?:[01][0-9]|2[0-
 # until an applied pass has read every pre-cutover customer.
 INITIAL_LINK_DONE_MARK = "initial_link_completed_at"
 INITIAL_LINK_CURSORS = {True: "initial_link_updated_at", False: "initial_link_dry_run_updated_at"}
+INITIAL_LINK_FIRST_FLOOR = "2000-01-01T00:00:00Z"  # before any Shopify customer: a new pass reads all of them
 INITIAL_LINK_BATCH = PENDING_LOOKUP_BATCH // 2  # two MemberNo forms per customer
 # Watermarks-table key of the ChangeLog overlap the last run used (G2 H3).
 OVERLAP_MARK = "ac2_changelog_overlap"
@@ -2874,6 +2875,12 @@ class SyncLedger:
         return {"voids": int(self.conn.execute("SELECT COUNT(*) FROM lv.link_voids").fetchone()[0]),
                 "relinks": int(self.conn.execute("SELECT COUNT(*) FROM lv.relinks").fetchone()[0])}
 
+    def undo_counts(self) -> dict[str, int] | None:
+        if not self.undos_attached:
+            return None
+        return {"undos": int(self.conn.execute("SELECT COUNT(*) FROM lu.link_undos").fetchone()[0]),
+                "pair_relinks": int(self.conn.execute("SELECT COUNT(*) FROM lu.pair_relinks").fetchone()[0])}
+
     # -- #268 row 23: missed matches (the sidecar above) ----------------------
     def _missed_matches(self, *, create: bool) -> sqlite3.Connection | None:
         """The sidecar, opened under this ledger's lock (made on the first
@@ -3624,13 +3631,12 @@ class SyncEngine:
             raise dl.DirectLocalError("initial_link_disabled")
         cursor = INITIAL_LINK_CURSORS[apply]
         floor = self.ledger.watermark(cursor)
-        cutover = dl.ts(self.config.shopify_cutover_utc)
-        search = f"created_at:<'{cutover}'" + (f" AND updated_at:>='{floor}'" if floor else "")
+        search = f"updated_at:>='{floor or INITIAL_LINK_FIRST_FLOOR}'"
         customers, complete = self.shopify.registrations(search, self.config.shopify_max_pages, self.config.birthday_month_metafield)
         historical = []
         for customer in customers:
             if customer.created_at is None or customer.created_at >= self.config.shopify_cutover_utc:
-                continue  # defensive: the search already limits this
+                continue  # Shopify's customer search has no created_at filter: this is the only cutover check
             if self.ledger.link_for_gid(customer.gid) is not None:
                 self.summary.count("initial_link_already_linked")
                 continue
@@ -8015,7 +8021,11 @@ def _find_member(desk: MatchDesk, ref: str) -> Ac2Member:
         raise dl.DirectLocalError("link_pair_member_unknown")
     if len(found) > 1:
         raise dl.DirectLocalError("link_pair_memberno_conflict")  # two records whose numbers differ only in spaces or capitals
-    return found[0]
+    if key is not None:
+        return found[0]
+    # The whole list has no CreatedTime: that one field comes from the record's own read.
+    again = [m.created_at for m in desk.ac2.lookup(None, [found[0].member_no]) if m.member_no == found[0].member_no]
+    return replace(found[0], created_at=again[0]) if again else found[0]
 
 
 def _find_customer(desk: MatchDesk, ref: str, member: Ac2Member) -> ShopifyCustomer:
@@ -8453,10 +8463,13 @@ def main(argv: list[str] | None = None) -> int:
                 _emit(ledger.init_meta(autocount_book=config.autocount_book, store_gid=config.shopify.store_gid, shop_domain=config.shopify.shop_domain))
             elif args.command == "status":
                 check_binding(ledger.meta(), config)  # go-live L4
-                counts = {name: ledger.conn.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0] for name in ("links", "writes", "ac2_pending", "shopify_pending")}
-                voids = ledger.void_counts()  # #268 PR-B: only when the sidecar exists
+                counts = {name: ledger.conn.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0] for name in ("writes", "ac2_pending", "shopify_pending")}
+                # The links in use, as digest counts them: a voided or undone link stays as a row and is no link.
+                counts["links"] = ledger.conn.execute(f"SELECT COUNT(*) FROM ({ledger.reader_links_sql()})").fetchone()[0]
+                voids, undos = ledger.void_counts(), ledger.undo_counts()  # each only when its sidecar exists
                 _emit({"status": "ok", "counts": counts, "uncertain_writes": ledger.conn.execute("SELECT COUNT(*) FROM writes WHERE state = 'UNCERTAIN'").fetchone()[0],
-                       **({"link_voids": voids} if voids is not None else {})})
+                       **({"link_voids": voids} if voids is not None else {}),
+                       **({"link_undos": undos} if undos is not None else {})})
             elif args.command == "link-void-readers-ready":
                 # #268 PR-B: the VM step once the live sync, its summary, the
                 # tags tool and the member core run this code. No login.

@@ -53,6 +53,8 @@ The server PC's own tasks (daily health check, Drive mirror) are not covered her
 
 ## Update one job (new pinned clone, then re-point)
 
+The five member tools read each other's files and move together, in one sitting and in a fixed order: [member core runbook](member_benefits_runbook.md), section 7, NET. The steps below are how each of them moves.
+
 Each update needs the owner's OK for that task and that commit. Run in Windows PowerShell 5.1 as administrator, from `C:\XB\vm-work`. Never use the AutoCount `sa` login.
 
 1. **Pick the commit.** Use the merged `main` commit the owner approved. Write down the full SHA and its first 7 characters. To move a task off a shared folder **without changing its code**, pick the commit that folder holds today: the move then changes only the working folder. Run `xb_repoint_task_clone.ps1` from any clone that has it, for example a tools clone at `main` in `C:\XB\vm-work`.
