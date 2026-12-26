@@ -16,7 +16,7 @@
 @media (max-width: 640px) { .calm-acts button { min-height: 44px; } .calm-attn li { grid-template-columns: minmax(0, 1fr); } }
 
 /* Two platforms, two tables */
-.pair { display: grid; gap: 28px; }
+.pair { display: grid; gap: 28px; } .pair > * { min-width: 0; }   /* a wide table slides in its own box, the page stays as wide as the screen */
 
 /* Sizes and colours */
 .sz-two { display: grid; grid-template-columns: minmax(0, 6fr) minmax(0, 5fr); gap: 20px 40px; align-items: start; }
