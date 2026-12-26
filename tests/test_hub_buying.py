@@ -284,6 +284,9 @@ class BuyingViews(unittest.TestCase):
         self.assertEqual((o["rows"], o["styles"], o["sizes_left_out"], o["styles_left_out"]), ([], [], None, None))
         for k in ("totals", "demand", "mix", "spare", "base"):
             self.assertNotIn(k, o)
+        # The page switches Copy as order draft off then, and it looks off.
+        css = (ROOT / "dashboards" / "hub" / "hub_look.css").read_text(encoding="utf-8")
+        self.assertRegex(css, r"\[data-bcopy\]:disabled \{ opacity: \.55; cursor: not-allowed; \}")
 
     def test_ask_claude_reads_that_an_order_from_the_new_book_can_be_too_high(self):
         o = self.run_(dict(fn="ask", view="forecast", order={"target": "27FW", "growthPct": 0}), raw=self.full_size())[0]["r"]["order_suggestion"]
