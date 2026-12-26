@@ -3,31 +3,16 @@ name: marketplace-match-tests
 on:
   pull_request:
     paths:
-      # Marketplace match (#520): the offline readers and matchers, their example settings,
-      # runbook and tests. Without this file the tests would first run in the weekly full suite.
-      # Exact entries keep the trigger surface owned.
-      - "scripts/marketplace_finance_exports.py"
-      - "scripts/marketplace_items.py"
-      - "scripts/marketplace_match.py"
-      - "scripts/marketplace_sales.py"
-      - "scripts/marketplace_shopee_files.py"
-      - "scripts/marketplace_sitegiant.py"
-      - "scripts/marketplace_statements.py"
-      - "scripts/marketplace_weekly.py"
-      - "config/marketplace_match.example.json"
-      - "config/marketplace_weekly.example.json"
-      - "docs/marketplace_returns.md"
-      - "tests/test_marketplace_finance_exports.py"
-      - "tests/test_marketplace_items.py"
-      - "tests/test_marketplace_match.py"
-      - "tests/test_marketplace_sales.py"
-      - "tests/test_marketplace_shopee_files.py"
-      - "tests/test_marketplace_weekly.py"
-      - "scripts/marketplace_daily.py"
-      - "scripts/install_marketplace_daily_task.ps1"
-      - "n8n-workflows/marketplace_net_sales_alert.workflow.json"
-      - "tests/test_marketplace_daily.py"
-      - "tests/test_marketplace_net_sales_alert_workflow.py"
+      # The marketplace tool (#520): its scripts, example settings, runbook, workflow and tests, by pattern, so a new
+      # one changes no workflow file (#211 row 22). tests/test_ci_area_files.py fails when one is covered by no
+      # pattern. The daily health check reads the tool's status file, so a change to it runs these tests too.
+      - "scripts/marketplace_*.py"
+      - "scripts/install_marketplace_*.ps1"
+      - "config/marketplace_*.json"
+      - "docs/marketplace_*.md"
+      - "n8n-workflows/marketplace_*.workflow.json"
+      - "tests/test_marketplace_*.py"
+      - "tests/fixtures/marketplace_*"
       - "scripts/xb_daily_health.py"
       - ".github/workflows/marketplace-match-tests.yml"
   workflow_dispatch:
@@ -55,12 +40,9 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - name: Run the tests of the job by itself (no email is sent, nothing is installed)
+      - name: Run every marketplace test (made-up data, temp folders only; no email is sent, nothing is installed)
         shell: bash
-        run: python -m unittest tests.test_marketplace_daily tests.test_marketplace_net_sales_alert_workflow -v
-      - name: Run the marketplace match tests (made-up data, temp folders only)
-        shell: bash
-        run: python -m unittest tests.test_marketplace_finance_exports tests.test_marketplace_items tests.test_marketplace_match tests.test_marketplace_sales tests.test_marketplace_shopee_files tests.test_marketplace_weekly -v
+        run: python -m unittest discover -s tests -p "test_marketplace_*.py" -v
       - name: Whitespace check
         shell: bash
         run: git diff --check "$(git merge-base HEAD origin/main)" HEAD
