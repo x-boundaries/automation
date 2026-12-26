@@ -4,16 +4,16 @@ Status: source design and offline build for Web #226:6233858196 (owner-adopted T
 governance). It carries the historic G1 discovery (#226:6233468958) and the C1-C9 design challenge
 (#226:6233675384, Web adjudication #226:6233801525) into code. **It authorises no live effect.**
 
-**Live state (25 Dec 2026):** live. Task `\XB\EnergyGrid Daily Bills Native` runs every day at 11:30 SGT since
+**Live state (26 Dec 2026):** live. Task `\XB\EnergyGrid Daily Bills Native` runs every day at 11:30 SGT since
 19 Oct 2026 (section 10.2), since 25 Dec 2026 from the installed copy `83a0762`. That copy reads the old and the new
 portal page ([section 4b](native_connector_bridge.md#4b-tenant-bill-source-tenant_sourcepy) of the bridge page). It was
 installed because the portal had changed its buttons, and the older copy `298fed8` could not fetch the Tenant Bill on
 25 Dec 2026. A run by hand the same evening fetched, filed and emailed that bill once. New bills are filed in Drive,
-checked by Google's SHA-256 and emailed once each. The Claude task the daily run replaced is deleted.
-Sections 9 and 10 stay as the record of the switch-over.
+checked by Google's SHA-256 and emailed once each, since 26 Dec 2026, 16:04 SGT in the shared email design (section 11.1).
+The Claude task the daily run replaced is deleted. Sections 9 and 10 stay as the record of the switch-over.
 
-**Waiting to go live** (section 11): the owner email in the shared design, which changes only the n8n workflow; and two
-stricter checks of the portal's buttons, which come with the next install of this source.
+**Waiting for the next install** (section 11.2): two stricter checks of the portal's buttons, and the 14:00 email about a
+lost bill filed email.
 
 ## 1. Outcome
 
@@ -295,17 +295,19 @@ subjects since 24 Dec 2026.
 The daily runner keeps that contract true:
 
 - It **submits** the run report (the PowerShell script runs `egmonitor.cmd` once) only when every FAILURE
-  notification this run called for was delivered (SENT).
+  notification this run called for was delivered (SENT) and no email of any kind was lost in this run.
 - It **withholds** the report when, at the end of the run, a FAILURE notification is still undelivered
-  (`EG_DAILY_FAILURE_NOTICE_UNDELIVERED`: n8n email unavailable, probe failed, ceiling reached), or a
-  FAILURE notification became UNKNOWN or HOLD in this run (`EG_DAILY_FAILURE_NOTICE_UNCERTAIN`). It also
-  withholds when the run itself failed (refused acquire, unexpected error, deadline). The unchanged monitor
+  (`EG_DAILY_FAILURE_NOTICE_UNDELIVERED`: n8n email unavailable, probe failed, ceiling reached), or an email
+  became UNKNOWN or HOLD in this run (`EG_DAILY_FAILURE_NOTICE_UNCERTAIN` for a failure,
+  `EG_DAILY_FILED_NOTICE_UNCERTAIN` for a bill filed). It also withholds when the run itself failed (refused acquire, unexpected error, deadline). The unchanged monitor
   then raises its one missed-report email alert at 14:00 SGT. Nothing else sends a second message for
   the same run.
 - An undelivered PENDING notification is retried by the next run (it was never sealed), and the report
-  resumes once it is delivered. UNKNOWN and HOLD are never retried.
-- **Known gap:** a bill filed email that became UNKNOWN or HOLD does not withhold the report, so nobody is told. The bill
-  is in Drive; only `email` in that run's `daily.json` shows it (`uncertain` or `held`).
+  resumes once it is delivered. A bill filed email that still waits does not withhold the report.
+- UNKNOWN and HOLD are never retried and are told once: the next run reports as usual, with nothing to clear or
+  repair. After `EG_DAILY_FILED_NOTICE_UNCERTAIN` the bill is in Drive. Only its email is in doubt: look for the file in
+  the folder and for the email in the inbox.
+- The monitor counts one report a day. After a second run by hand on the same day, read its `daily.json` yourself.
 - Accepted limit (unchanged owner choice): with the PC off or n8n stopped across 14:00 there is no alert.
 
 This uses the owner-selected email channel only: no owner notice goes to Telegram.
@@ -552,36 +554,41 @@ Task `\XB\EnergyGrid Daily Bills Native` was registered disabled, one attended `
 `GOOGLE_SHA256_REQUIRED` written, real monitor report accepted), then the task was enabled at 11:30 SGT.
 From here on, recovery is native-only fix-forward (section 9.2); the old route is never resumed.
 
-## 11. Waiting to go live
+## 11. Changes after the switch-over
 
-Neither step has run. They do not depend on each other: the installed and the new Core send the same request, and the
-older and the newer workflow accept it. Do not work on either from 11:00 SGT until the run of the day has ended (12:45 at
-the latest): a bill email that meets the workflow while it is being replaced can be refused, and is then never sent.
+The installed and the new Core send the same request, and the older and the newer Owner Email workflow accept it, so the
+workflow and the Core can change in either order. Never change either from 11:00 SGT until the run of the day has ended
+(12:45 at the latest): a bill email that meets the workflow while it is being replaced can be refused, and is then never sent.
 
-### 11.1 The owner email in the shared design (n8n only)
+### 11.1 The owner email in the shared design (live since 26 Dec 2026, 16:04 SGT)
 
-Use the local n8n API only. Avoid 07:00 to 09:30 and the quarter hours. Keep the backup under `C:\XB\backups\n8n\`,
-outside every repository.
+Only the workflow `EnergyGrid - Owner Email` changed. Still to come: the first real bill email in the new design, with
+one `SENT` row in the claim table and `sent: 1` in `daily.json`. Never send a bill email again by hand to see it.
 
-1. **Already tried** on a separate n8n 3.6.4 with no network and made-up data: one send per notification, also when
-   Gmail fails or never answers, or when n8n cannot run `Draw Email`. If the live n8n has another version by then, try it there again first.
-2. **Back up:** full GET of `EnergyGrid - Owner Email`, its SHA-256, `active`, `versionId` and `activeVersionId`.
-3. **Drift check:** compare it node by node with the last installed export. Only `SUBJECT_PREFIX`, `RECIPIENT`, the table
-   ids, the credentials and the webhook id may differ. Anything else stops the step.
-4. **Change,** in the backup copy: add `Draw Email`, `Choose Message` and `Message Is Ready`; give `Send Owner Email` its
-   new type, version and parameters, with the Gmail credential it has today; set the outputs of `Claim Is New` and of the
-   three new steps as in the export; take the note and the positions. `Validate Email Request` and every other node stay as they are live. `PUT` it only if
-   `versionId` is still the same, then `POST .../activate`.
-5. **Read back:** `active` is true, `activeVersionId` equals the new `versionId`, and every node equals the export
-   except the values of point 3. A POST to the webhook on `127.0.0.1` without the auth header is refused with 403; a
-   404 means that the webhook is not registered.
-6. **Proof:** the next real notification: one email in the new design, one `SENT` row in the claim table, `sent: 1` in
-   `daily.json`. Never send a bill email again by hand to see it.
+**Undo:** `PUT` the backup of 26 Dec 2026 (`C:\XB\backups\n8n\244-owner-email-20261226\`), `POST .../activate`, read it
+back. A notification that waits goes out in either look, once.
 
-**Undo:** `PUT` the backup, `POST .../activate`, read it back. A notification that waits goes out in either look, once.
+**The next change of this workflow** goes through the local n8n API only, not from 07:00 to 09:30 or on a quarter hour:
+try it on a separate n8n of the live version, back up, drift check, `PUT` only if `versionId` is still the same, activate,
+read back, and one POST without the auth header, which must get 403 (404 means that the webhook is not registered).
 
-### 11.2 The stricter button checks (next install of this source)
+The **drift check** compares the live workflow node by node with the last installed export. Anything not in this list
+stops the step:
 
-They change nothing the owner sees and need no install of their own. They go live with the next copy of this source,
-installed beside `83a0762` as before (section 10, step 6), with the runner pointed at it. **Undo:** point the runner at
-`83a0762` again.
+| May differ | Why |
+|---|---|
+| `SUBJECT_PREFIX`, `RECIPIENT`, the table ids, the credentials, any webhook id | Set in the live copy only |
+| A setting that is missing live and has its default value in the export, or belongs to an option that is off; an empty `options` | A save in the n8n editor drops the first and adds the second |
+| The size and place of notes and nodes | Looks only |
+| `binaryMode: separate` in the workflow settings | n8n adds it; keep it as it is live |
+
+A setting that is missing live counts as the default only after a look at the n8n node of that version.
+
+### 11.2 With the next install of this source
+
+- Two stricter checks of the portal's buttons. The owner sees no change.
+- A lost bill filed email leads to the 14:00 email (section 5). An email lost before the install is not told again.
+
+They need no install of their own and go live with the next copy of this source, installed beside `83a0762` as before
+(section 10, step 6), with the runner pointed at it. The state and notification files are the same for both.
+**Undo:** point the runner at `83a0762` again.
