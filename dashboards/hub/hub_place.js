@@ -108,7 +108,7 @@
       holding = true;
       try {
         draw();
-        look(); if (o.settle) o.settle(); heads.read();
+        if (o.settle) o.settle(); look();
         each(boxes(), function (b, i) { var p = keep[boxKey(b, i)]; if (p) { b.scrollLeft = p[0]; b.scrollTop = p[1]; } });
         var to = findFocus && findFocus();
         if (to && to !== doc.activeElement) to.focus({ preventScroll: true });
@@ -120,7 +120,7 @@
     function after(draw) { if (down) waiting = draw; else hold(draw); }
     function open(draw) {
       holding = opened = true;
-      try { draw(); look(); if (o.settle) o.settle(); heads.read(); setRoom(0); scrollTo(0); } finally { holding = false; }
+      try { draw(); if (o.settle) o.settle(); look(); setRoom(0); scrollTo(0); } finally { holding = false; }
     }
     function show(e, hidden) {
       var r = e.getBoundingClientRect(), top = barH + heads.over(e);
