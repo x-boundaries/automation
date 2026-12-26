@@ -582,7 +582,7 @@ class CliTests(unittest.TestCase):
     def _scope_decision_script(self) -> str:
         """Return the committed scope-guard decision logic with git data-gathering removed.
 
-        Only the three `git`-reading lines are dropped; every classification and guard line is
+        Only the four `git`-reading lines are dropped; every classification and guard line is
         kept verbatim from the committed workflow, which is what binds these cases to it.
         """
         workflow = (
@@ -607,14 +607,19 @@ class CliTests(unittest.TestCase):
             if not line.startswith("$base = ")
             and not line.startswith("git diff --check ")
             and not line.startswith("$files = @(git ")
+            and not line.startswith("$deleted = @(git ")
         ]
+        self.assertEqual(len(body) - len(decision), 4, "only the lines that read git are dropped")
         script = "\n".join(decision)
         self.assertIn("$owned", script, "the committed guard must classify EnergyGrid ownership")
         self.assertIn("Out-of-scope changed path", script)
         return script
 
-    def _run_scope_case(self, changed: list[str]) -> subprocess.CompletedProcess[str]:
-        """Execute the committed decision logic against a synthetic changed-file set."""
+    def _run_scope_case(self, changed: list[str], deleted: tuple[str, ...] = ()) -> subprocess.CompletedProcess[str]:
+        """Execute the committed decision logic against a synthetic changed-file set.
+
+        `deleted` stands for what Git reports as deleted; those paths are changed paths too.
+        """
         # `pwsh` is the shell the workflow declares and is what runs on the Windows runner.
         # Windows PowerShell is accepted as an equivalent local host because the guard uses
         # only constructs both editions share, so these cases stay executable off-runner
@@ -622,8 +627,8 @@ class CliTests(unittest.TestCase):
         shell = shutil.which("pwsh") or shutil.which("powershell")
         if shell is None:  # pragma: no cover - no PowerShell host available
             self.skipTest("a PowerShell host is required to run the committed scope guard")
-        listing = ",".join("'{}'".format(path) for path in changed)
-        script = "$files = @({})\n{}".format(listing, self._scope_decision_script())
+        listing, removed = (",".join("'{}'".format(path) for path in paths) for paths in ((*changed, *deleted), deleted))
+        script = "$files = @({})\n$deleted = @({})\n{}".format(listing, removed, self._scope_decision_script())
         return subprocess.run(
             [shell, "-NoProfile", "-NonInteractive", "-Command", script],
             capture_output=True, text=True, check=False,
@@ -745,6 +750,68 @@ class CliTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn("Out-of-scope changed path", result.stdout + result.stderr)
         self.assertIn("not applicable", result.stdout)
+
+    # ---- #244 row 44: five shared files open only in the pull request that removes the old route ---- #
+
+    _OLD_ROUTE_EXPORTS = (
+        "n8n-workflows/energygrid_invoice_delivery.workflow.json",
+        "n8n-workflows/energygrid_drive_upload.workflow.json",
+        "n8n-workflows/energygrid_drive_destination_setup.workflow.json",
+    )
+    _OLD_ROUTE_SHARED = [
+        "tests/test_n8n3_always_output_data_guard.py",
+        "tests/test_n8n_code_step_runtime.py",
+        "tests/test_xb_email_subjects.py",
+        "docs/email_subjects.md",
+        ".github/plain-text-baseline.json",
+    ]
+
+    def _assert_refused(self, result: subprocess.CompletedProcess[str], path: str) -> None:
+        self.assertNotEqual(result.returncode, 0, "an out-of-scope path must fail closed")
+        # PowerShell may wrap the message at the console width.
+        shown = "".join((result.stdout + result.stderr).split())
+        self.assertIn(f"Out-of-scopechangedpath:{path}", shown)
+
+    def test_removing_all_three_old_exports_may_change_the_five_shared_files(self) -> None:
+        result = self._run_scope_case(self._OLD_ROUTE_SHARED, deleted=self._OLD_ROUTE_EXPORTS)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("not applicable", result.stdout)
+
+    def test_removing_only_two_old_exports_opens_no_shared_file(self) -> None:
+        for kept in self._OLD_ROUTE_EXPORTS:
+            with self.subTest(kept=kept):
+                deleted = tuple(path for path in self._OLD_ROUTE_EXPORTS if path != kept)
+                self._assert_refused(self._run_scope_case(self._OLD_ROUTE_SHARED[:1], deleted=deleted), self._OLD_ROUTE_SHARED[0])
+
+    def test_editing_the_three_old_exports_opens_no_shared_file(self) -> None:
+        for shared in self._OLD_ROUTE_SHARED:
+            with self.subTest(shared=shared):
+                self._assert_refused(self._run_scope_case([*self._OLD_ROUTE_EXPORTS, shared]), shared)
+
+    def test_removing_the_old_exports_opens_no_other_shared_file(self) -> None:
+        for other in ("tests/test_n8n_export_guards_ci.py", "docs/email_design.md", ".github/workflows/pii-guard.yml"):
+            with self.subTest(other=other):
+                self._assert_refused(self._run_scope_case([*self._OLD_ROUTE_SHARED, other], deleted=self._OLD_ROUTE_EXPORTS), other)
+
+    def test_a_later_energygrid_change_opens_no_shared_file(self) -> None:
+        """Once the exports are gone from main no pull request can delete them, so the rule stays shut."""
+        self._assert_refused(self._run_scope_case(
+            ["energygrid-bill-downloader/energygrid_bill_downloader/native_daily.py", self._OLD_ROUTE_SHARED[0]],
+            deleted=("energygrid-bill-downloader/docs/v3_claude_n8n_drive_contract.md",),
+        ), self._OLD_ROUTE_SHARED[0])
+
+    def test_the_removal_rule_reads_deletions_from_git_and_names_exact_files(self) -> None:
+        workflow = self._CI_WORKFLOW.read_text(encoding="utf-8")
+        exports, shared = (",\n".join(f"              '{path}'" for path in paths)
+                           for paths in (self._OLD_ROUTE_EXPORTS, self._OLD_ROUTE_SHARED))
+        self.assertIn("\n".join([
+            "          $deleted = @(git diff --name-only --diff-filter=D --no-renames $base HEAD)",
+            "          $oldExports = @(", exports, "          )",
+            "          $oldRouteRemoved = @($oldExports | Where-Object { $deleted -ccontains $_ }).Count -eq 3",
+            "          $removalFiles = @(", shared, "          )", "",
+        ]), workflow)
+        self.assertEqual(workflow.count("$oldRouteRemoved"), 2)
+        self.assertEqual(workflow.count("              if ($oldRouteRemoved -and $removalFiles -ccontains $file) { continue }\n"), 1)
 
     # ---- #226: supervisor custody applicability routing ---- #
     #

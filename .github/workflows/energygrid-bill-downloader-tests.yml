@@ -233,6 +233,23 @@ jobs:
           $base = (git merge-base HEAD origin/main).Trim()
           git diff --check $base HEAD
           $files = @(git diff --name-only $base HEAD)
+          # #244 row 44: the pull request that deletes all three exports of the old route also changes the
+          # five shared files that name them. They are open to that pull request only: afterwards the
+          # exports are not on main, so nothing can delete them again.
+          $deleted = @(git diff --name-only --diff-filter=D --no-renames $base HEAD)
+          $oldExports = @(
+              'n8n-workflows/energygrid_invoice_delivery.workflow.json',
+              'n8n-workflows/energygrid_drive_upload.workflow.json',
+              'n8n-workflows/energygrid_drive_destination_setup.workflow.json'
+          )
+          $oldRouteRemoved = @($oldExports | Where-Object { $deleted -ccontains $_ }).Count -eq 3
+          $removalFiles = @(
+              'tests/test_n8n3_always_output_data_guard.py',
+              'tests/test_n8n_code_step_runtime.py',
+              'tests/test_xb_email_subjects.py',
+              'docs/email_subjects.md',
+              '.github/plain-text-baseline.json'
+          )
           # #288 T1 deleted the download error handler, the alert ingress and their test. Their entries
           # stay owned so the pull request that deletes them stays in scope; they are inert on main.
           $owned = @($files | Where-Object {
@@ -261,6 +278,7 @@ jobs:
             Write-Host "No EnergyGrid-owned path changed; EnergyGrid scope guard not applicable."
           } else {
             foreach ($file in $files) {
+              if ($oldRouteRemoved -and $removalFiles -ccontains $file) { continue }
               if ($file -notmatch '^energygrid-bill-downloader/' -and
                   $file -notmatch '^n8n-workflows/energygrid_local_failure_monitor/' -and
                   $file -ne 'scripts/energygrid_one_shot_supervisor.ps1' -and
