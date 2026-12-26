@@ -2392,26 +2392,56 @@ class HandChangedFinishedRowTests(Case):
 
     def test_a_new_version_of_the_bill_whose_number_was_typed(self) -> None:
         # The new version has the date and the amount of the bill the finished row is about. It goes to its own row.
-        for aside, credit in ((False, False), (True, False), (True, True)):
-            with self.subTest(both_set_aside=aside, credit_notes=credit):
+        # The number in the row of the other bill may have been changed as well: its files still show it.
+        for aside, credit, other in ((False, False, "70002"), (True, False, "70002"), (True, True, "70002"), (True, False, "70009")):
+            with self.subTest(both_set_aside=aside, credit_notes=credit, other_row=other):
                 bill = lambda number, qty: excel(number, [bill_line(qty=-qty if credit else qty)], document_type="credit_note" if credit else "invoice")
                 world = self.renamed(bill("70001", 10), bill("70002", 7))
                 world.fill("70001", set_aside=True)
                 world.fill("70002", set_aside=aside)
                 self.hour(world)
                 world.cells(0, invoice_no="70002")
+                world.cells(1, invoice_no=other)
                 new = self.put(world, "INV 70002 b.xlsx", {**bill("70002", 10), "due_date": "2027-01-31"})
                 for _ in range(2):
                     rows = self.hour(world)
                     self.assertNotIn(new, rows[0]["read_files"])
                     self.assertEqual([("70002", True)], [(r["invoice_no"], "Another row with this number was set aside" in r["note"]) for r in rows if new in r["read_files"]])
 
+    def test_the_number_of_another_bill_whose_own_row_does_not_show_it_any_more(self) -> None:
+        # No other row says that 70001 is not the number of this one. Its date and amount still do.
+        for own in ("changed too", "deleted"):
+            with self.subTest(row_of_the_other_bill=own):
+                world = self.renamed(excel("70001"), excel("70002", [bill_line(qty=7)]), excel("70003", [bill_line(qty=4)]))
+                for number in ("70001", "70002"):
+                    world.fill(number, set_aside=True)
+                self.hour(world)
+                world.cells(1, invoice_no="70001")
+                if own == "deleted":
+                    world.data["sheet"]["Stock bills"].pop(1)
+                else:
+                    world.cells(0, invoice_no="70003")
+                self.put(world, "INV 70002 b.xlsx", excel("70002", [bill_line(qty=8)]))
+                for _ in range(2):
+                    back = [r for r in self.hour(world) if r["invoice_no"] == "70002"]
+                    self.assertEqual([True], ["Another row with this number was set aside" in r["note"] for r in back])
+
     def test_two_bills_of_one_file_with_the_same_date_and_amount(self) -> None:
-        # Nobody typed anything: the one that was set aside is not named beside the other one.
-        world = self.renamed(excel("70001"), excel("70002"))
+        # Only then can the one that was set aside be about either of them: it is named beside the other one too, just in case.
+        for qty, named in ((10, True), (7, False)):
+            with self.subTest(qty=qty):
+                world = self.renamed(excel("70001"), excel("70002", [bill_line(qty=qty)]))
+                world.fill("70002", set_aside=True)
+                for _ in range(2):
+                    self.assertEqual(named, "Another row with this number was set aside" in self.hour(world)[0]["note"])
+
+    def test_a_row_nobody_touched_when_no_saved_reading_can_be_opened(self) -> None:
+        world = self.renamed(excel("70001"), excel("70002", [bill_line(qty=7)]))
         world.fill("70002", set_aside=True)
-        for _ in range(2):
-            self.assertEqual("", self.hour(world)[0]["note"])
+        self.hour(world)
+        world.data["drive"] = [f for f in world.data["drive"] if f["id"] != self.reading_of(world.rows()[0])]
+        world.run("check")
+        self.assertNotIn("was set aside", world.rows()[0]["note"])
 
     def test_the_file_was_read_again_and_the_older_reading_is_still_there(self) -> None:
         # The finished row keeps the older one. The open row is compared with its own.

@@ -1433,11 +1433,11 @@ function sbOtherRows(rows, suppliers, readings) {
     }
     return row.about;
   };
-  // Was the number typed over with that of another bill in the same file (see sbIsDoubled)? Then the date and the amounts are still
-  // those of the bill the row is about. When no reading of that bill could be opened, it is named just in case.
+  // Was the number typed over with that of another bill in the same file? Then the date and the amounts are still those of the bill
+  // the row is about. When no reading of that bill could be opened, only another row can show it (see sbIsDoubled).
   const isStill = ({ cells, about }, bill) => {
     const own = about.copies.filter((copy) => sbBillMark(copy.form) === bill);
-    return !own.length || own.some((copy) => sbSameHead(cells, sbBill([copy]).cells));
+    return own.length ? own.some((copy) => sbSameHead(cells, sbBill([copy]).cells)) : sbIsDoubled(cells, rows, names);
   };
   return (own, head) => {
     const number = sbKey(head.invoice_no);
@@ -1450,7 +1450,7 @@ function sbOtherRows(rows, suppliers, readings) {
       const byName = !credit && !cells.document && !theirs && files.some((f) => sbNameHas(f.file_name, head.invoice_no));
       if (!shows && !byName && !bills.includes(bill)) return false;
       const { supplier, bills: about } = aboutOf(row);
-      if (!shows && !byName && !about.includes(bill) && !(bills.includes(bill) && isStill(row, bill) && sbIsDoubled(cells, rows, names))) return false;
+      if (!shows && !byName && !about.includes(bill) && !(bills.includes(bill) && isStill(row, bill))) return false;
       return !supplier || !names.has(head.supplier) || supplier === head.supplier || (shows && cells.supplier === head.supplier);
     };
     return done.filter((row) => row.cells !== own && may(row)).map(({ cells }) => {
