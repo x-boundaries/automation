@@ -2,14 +2,22 @@
 163 and 164): the rules with Node, and a page that really scrolls with headless Chrome, at a laptop's size, on a phone and in
 a short window. Made-up rows only; no network. A missing Node or Chrome fails the tests."""
 
+import base64
+import contextlib
 import json
+import os
+import socket
+import struct
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
+import urllib.request
 from pathlib import Path
 
 from tests.test_hub_brands import MadeUp
-from tests.test_xb_dash_top import run_chrome
+from tests.test_xb_dash_top import find_chrome, run_chrome
 
 ROOT = Path(__file__).resolve().parents[1]
 PLACE = ROOT / "dashboards" / "hub" / "hub_place.js"
@@ -138,7 +146,11 @@ job("a sub-tab far to the right", async function () {
 job("shown only when hidden", async function () { await to(scrollY + at("#seasons") - 300); var y = scrollY; place.show($("seasons"), true); var r = { was: y, now: scrollY }; await to(0); $("view").insertAdjacentHTML("beforeend", '<div style="height: 1500px"></div><p id="far">Far</p><div style="height: 1500px"></div>'); place.show($("far"), true); await frame(); r.far = at("#far"); r.under = Array.from(document.querySelectorAll(".hub-head.on")).reduce(function (m, h) { return Math.max(m, h.getBoundingClientRect().bottom); }, parseFloat(root.style.getPropertyValue("--bar-h"))); return r; });
 job("an answer to a press", async function () {
   $("view").innerHTML = '<section class="panel"><div id="long" style="height: 3000px">List</div><div class="hub-said" role="status"></div></section><p id="under">Under</p>'; await to(700);
-  var r = { was: at("#long"), under: at("#under"), high: innerHeight }; document.querySelector(".hub-said").innerHTML = '<p class="banner ok">Saved</p>'; var q = document.querySelector(".hub-said p").getBoundingClientRect(); r.now = at("#long"); r.top = q.top; r.bottom = q.bottom; return r;
+  var r = { was: at("#long"), under: at("#under"), high: innerHeight }; document.querySelector(".hub-said").innerHTML = '<p class="banner ok">Saved</p>'; var q = document.querySelector(".hub-said p").getBoundingClientRect(); r.now = at("#long"); r.top = q.top; r.bottom = q.bottom;
+  // The pressed button is at the window's end itself, in a page that draws itself again with the answer.
+  var draw = function (said) { $("view").innerHTML = '<section class="panel"><div style="height: 1800px">List</div><button type="button" class="btn" data-copy="1">Copy</button><div style="height: 1800px">List</div><div class="hub-said" role="status">' + (said ? '<p class="banner ok">Copied</p>' : "") + "</div></section>"; };
+  draw(false); await frame(); var b = $("view").querySelector("[data-copy]"); await to(scrollY + b.getBoundingClientRect().bottom - innerHeight + 4); var y = scrollY; b.addEventListener("click", function () { draw(true); }); b.click(); await frame();
+  var u = $("view").querySelector("[data-copy]").getBoundingClientRect(), v = $("view").querySelector(".banner"), w = v.getBoundingClientRect(); r.over = [u.top - w.bottom, scrollY - y, w.top > 0]; await to(y + 300); r.again = v.getBoundingClientRect().bottom - innerHeight; return r;
 });
 // The page's own answer, drawn again while it shows and later. The browser's clock for it is moved by hand.
 job("an answer is drawn again", async function () {
@@ -269,6 +281,9 @@ class OnTheScreen(unittest.TestCase):
             self.assertEqual(r["now"], r["was"])
             self.assertGreater(r["under"], r["high"], "the end of the list is out of sight")
             self.assertTrue(r["high"] / 2 < r["top"] < r["bottom"] <= r["high"] + 1, r)
+            self.assertTrue(0 <= r["over"][0] <= 12, "right over the pressed button when that is there: %s" % r["over"])
+            self.assertEqual(r["over"][1:], [0, True])
+            self.assertLessEqual(abs(r["again"]), 1, "at the window's end again when the button is elsewhere")
 
     def test_the_answer_leaves_the_windows_end_after_12_seconds_and_does_not_come_back(self):
         """Also for a reader who asked for less motion. The page draws itself again at any time."""
@@ -376,13 +391,13 @@ class OnTheScreen(unittest.TestCase):
 
 # Sections as the Hub draws them: a title, the line under it, its buttons and its table. Made-up rows. The page is drawn again on every press.
 HEADS = """<!doctype html><meta name="viewport" content="width=device-width"><style>:root { --bg: rgb(246, 245, 238); --surface: rgb(255, 255, 255); --ink: rgb(0, 0, 0); --navy: rgb(10, 20, 60); --on-navy: rgb(255, 255, 255); --line: rgb(200, 200, 200); }
-%(css)s body { margin: 0; } .fb { height: 50px; } h1, h2, h3, p { margin: 0; } section.panel { padding: 16px; display: grid; gap: 12px; min-width: 0; background: var(--surface); } .split { display: grid; gap: 12px; } .sr-wide td { min-width: 190px; } .cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%%, 320px), 1fr)); gap: 14px; } #seasons th { padding: 7px 2px 7px 31px; text-align: right; font-size: 15px; }</style>
+%(css)s body { margin: 0; } .fb { height: 50px; } h1, h2, h3, p { margin: 0; } section.panel { padding: 16px; display: grid; gap: 12px; min-width: 0; background: var(--surface); } .split { display: grid; gap: 12px; } .sr-wide td { min-width: 190px; } .cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%%, 320px), 1fr)); gap: 14px; } #seasons th { padding: 7px 2px 7px 31px; text-align: right; font-size: 15px; } .rows-short tr.older { display: none; }</style>
 <div class="wrap" id="app"><div id="top"><div class="xbt-band"><div style="height: 60px">Title</div><nav class="xbt-tabs"><button class="xbt-tab">Page</button></nav></div></div>
 <div id="tabs"></div><div id="ctrls" class="fb-host"><div class="fb">Filters</div></div><main id="view" class="stack" tabindex="-1"></main></div>
 <script>window.requestAnimationFrame = function (f) { return setTimeout(function () { f(performance.now()); }, 16); };</script>
 <script>%(js)s</script><script>
 var $ = function (s) { return document.getElementById(s); }, root = document.documentElement, S, pressed = [];
-var FRESH = { all: true, by: "size", open: "", typed: "", more: false, before: false, many: "", wide: false, other: false };
+var FRESH = { all: true, by: "size", open: "", typed: "", more: false, before: false, many: "", wide: false, other: false, orders: false, fold: true, byname: "By order", gone: false, arrow: "", history: "", side: true, tail: false };
 var rows = function (name, n, cells) { return Array.from({ length: n }, function (_, k) { var i = S.many === "sort3" ? n - 1 - k : k; return '<tr data-row="' + name + i + '" tabindex="0"><td>' + name + " " + i + "</td>" + (S.wide ? '<td class="n">1<br>and one line more</td>' : '<td class="n">1</td>').repeat(cells || 2) + "</tr>" + (S.open === name + i ? '<tr class="opened"><td colspan="3"><div class="inrow"><h3>Inside</h3><div class="scroll"><table class="in"><thead><tr><th>Order</th></tr></thead><tbody>' + "<tr><td>o</td></tr>".repeat(30) + "</tbody></table></div></div></td></tr>" : ""); }).join(""); };
 var table = function (id, name, n, cells, cls) { return '<div class="scroll"><table id="' + id + '" class="' + (cls || "") + '"><thead><tr' + (S.tall ? ' style="height: 70px"' : "") + '><th data-key="a" data-mean="What it is" tabindex="0">' + name + "</th>" + Array.from({ length: cells || 2 }, function (_, i) { return '<th class="n" data-key="k' + i + '" tabindex="0">Column ' + i + "</th>"; }).join("") + "</tr></thead><tbody>" + rows(name, n, cells) + "</tbody></table></div>"; };
 var bar = function (title, line, buttons) { return '<div class="tbar">' + (title ? "<div><h3>" + title + "</h3>" + (line ? '<p class="say">' + line + "</p>" : "") + "</div>" : "<span></span>") + '<div class="tbar-r">' + buttons + "</div></div>"; };
@@ -391,6 +406,9 @@ function drawView() {
   $("view").innerHTML = '<section class="panel"><div class="panel-head"><div><h2 id="first">Sizes</h2><span class="small muted">What sold</span></div></div><p>Words</p><a href="#x" data-jump>Go to the styles</a><input id="box" value="' + S.typed + '"><div style="height: 500px">Bars</div>' + (S.before ? '<div class="split"><h3>One more</h3><p>Words</p></div>' : "") +
     '<div class="split">' + bar(S.other ? "Newest styles" : "Styles that sold", "The styles behind these units, most sold first, with every word of a line that is longer than a phone.", button("all", S.all ? "Show top 20" : "Show all 100 styles") + (S.many ? ["Most units first", "Most sales first", "Newest styles first", "By category"].map(function (w, i) { return button("sort" + i, w, S.many === "sort" + i); }).join("") + button("more", S.wide ? "Fewer columns in the table" : "More columns") : "") + button("xl", "Export to Excel")) + table("styles", "Style", S.all ? 100 : 20, 2, "pin1") + '<p>Under the table</p><div class="seg"><button>Under it</button></div></div>' +
     '<div class="split">' + bar("Season by season", "One season per line.", '<div class="seg">' + button("size", "Sizes", S.by === "size") + button("colour", "Colours", S.by === "colour") + "</div>" + button("xl2", "Export to Excel") + (S.many ? button("tall", S.wide ? "Hide the count" : "Show the count") : "") + "<button hidden>Not now</button>") + table("seasons", "Season", S.few ? 20 : 40, 12, "sr-wide") + "</div>" +
+    // A list that hides its rows and does not remove them, with a total at its end; and one place for several tables, with a part under them.
+    (S.orders ? '<div class="split">' + bar(S.byname, "One order per line.", S.gone ? "" : button("fold", S.fold ? "Show all 345 rows" : "Show fewer")) + '<div class="' + (S.fold ? "scroll rows-short" : "scroll") + '">' + table("orders", "Order", 345).replace('<div class="scroll">', "").replace(/<tr (data-row="Order(\\d+)")/g, function (_, a, i) { return "<tr " + a + (i >= 20 ? ' class="older"' : ""); }).replace("</tbody>", '<tr data-row="total"><td>Total</td><td class="n">345</td><td class="n">345</td></tr></tbody>') + "</div>" : "") +
+    (S.history ? '<div class="split">' + bar("History", "", '<div class="seg">' + button("category", "By category", S.history === "Category") + button("brand", "By brand", S.history === "Brand") + "</div>" + button("big", "Biggest first")) + table("history", S.history, 30, 12, "sr-wide").replace(S.history + "</th>", S.history + S.arrow + "</th>") + (S.tail ? '<div style="height: 1500px">How this is worked out</div>' : "") + '<details class="more"' + (S.side ? " open" : "") + "><summary>Side by side</summary>" + table("side", "Year", 30) + "</details></div>" : "") +
     '<div class="split"><h3>Short</h3><p>One line</p></div>' +
     '<div class="split"><h3>Two tables</h3>' + bar("", "", button("one", "Export one")) + table("one", "One", 30) + bar("", "", button("two", "Export two")) + table("two", "Two", 30) + "</div>" +
     '<details class="more"' + (S.more ? " open" : "") + "><summary>Fee lines</summary>" + table("fees", "Fee", 30) + '<div class="cols"><div><h3>Fees</h3>' + table("near", "Near", 20) + "</div><div><h3>Vouchers</h3>" + table("far", "Far", 40) + "</div></div></details></section>" +
@@ -402,7 +420,7 @@ var place = XBHubPlace.make({ view: $("view"), band: $("top"), tabs: $("tabs"), 
 var ANSWER = ["", ""], write = function (b) { Promise.resolve().then(function () { var bar = b.closest(".tbar"), m = bar.querySelector("[data-xmsg]"); if (!m) { m = document.createElement("span"); m.className = "small muted"; m.style.flexBasis = "100%%"; m.setAttribute("role", "status"); m.setAttribute("data-xmsg", ""); if (ANSWER[1]) m.setAttribute("data-level", ANSWER[1]); bar.appendChild(m); } m.textContent = ANSWER[0]; }); };
 // The clock of the page: what waits for seconds comes when the test says so.
 var late = [], ahead = 0, soon = window.setTimeout, now = Date.now; window.setTimeout = function (f, ms) { return ms > 5000 ? late.push(f) : soon(f, ms); }; Date.now = function () { return now() + ahead; };
-var ACTS = { tall: function () { S.wide = !S.wide; }, more: function () { S.wide = !S.wide; }, sort0: function () { S.many = "sort0"; }, sort1: function () { S.many = "sort1"; }, sort2: function () { S.many = "sort2"; }, sort3: function () { S.many = "sort3"; }, all: function () { S.all = !S.all; }, size: function () { S.by = "size"; }, colour: function () { S.by = "colour"; } };
+var ACTS = { big: function () { S.arrow = " \u2193"; }, fold: function () { S.fold = !S.fold; }, category: function () { S.history = "Category"; S.side = false; }, brand: function () { S.history = "Brand"; S.side = false; }, tall: function () { S.wide = !S.wide; }, more: function () { S.wide = !S.wide; }, sort0: function () { S.many = "sort0"; }, sort1: function () { S.many = "sort1"; }, sort2: function () { S.many = "sort2"; }, sort3: function () { S.many = "sort3"; }, all: function () { S.all = !S.all; }, size: function () { S.by = "size"; }, colour: function () { S.by = "colour"; } };
 $("view").addEventListener("click", function (e) {
   if (e.target.closest("[data-jump]")) { e.preventDefault(); place.show(document.querySelector(".tbar h3")); return; }
   var b = e.target.closest("[data-do]"), t = e.target.closest("th[data-key]"); if (!b && !t) return;
@@ -424,6 +442,7 @@ var titlesOf = function (id) { var own = el("#" + id).tHead, c = seen(".hub-cols
 var tap = async function (b) { ["mousedown", "mouseup"].forEach(function (n) { b.dispatchEvent(new MouseEvent(n, { bubbles: true, cancelable: true })); }); b.click(); for (var i = 0; i < 4; i++) await frame(); };
 var inHead = function (words) { return seen(".hub-head button").filter(function (b) { return b.textContent === words; })[0]; };
 var shot = function (id) { var t = titlesOf(id); return { menu: menuH(), high: innerHeight, heads: heads(), titles: { copy: t.copy, top: t.top, bottom: t.bottom } }; };
+var faults = 0; window.addEventListener("error", function () { faults++; });
 var got = window.__xbt_result = {}, jobs = [], job = function (name, f) { jobs.push([name, f]); };
 job("at the top", async function () { return heads(); });
 job("in a table", async function () { await into("[data-row=Style20]", 0); var t = titlesOf("styles"), b = inHead("Export to Excel"); place.look(); return Object.assign(shot("styles"), { kept: b.isConnected, takes: !b.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true })), left: Math.round(box(t.cells[1]).left - box("[data-row=Style30] td:nth-child(2)").left), hides: document.querySelector(".hub-head").closest("[aria-hidden=true]") !== null, reach: Array.from(document.querySelectorAll(".hub-heads button, .hub-heads [tabindex]")).filter(function (b) { return b.tabIndex >= 0; }).length, ids: document.querySelectorAll(".hub-heads [id]").length }); });
@@ -493,6 +512,43 @@ job("rows that get higher", async function () {
   // Another order: the page stays, and shows what stands there now.
   S.wide = false; drawView(); await frame(); await into("[data-row=Style60]", 0); y = scrollY; await tap(inHead("By category")); r.sorted = scrollY - y; return r;
 });
+job("a list that hides its rows", async function () {
+  var r = {}, title = function () { return Array.from(document.querySelectorAll("h3")).filter(function (x) { return x.textContent.indexOf("By order") === 0; })[0]; };
+  // At the first row that goes (the total takes its number), deep in the list, at its last rows, and with only its total left to read. Then: the press also changes the title, or takes the button away, or both.
+  for (var at of ["Order20", "Order300", "Order343", "total", "new title", "no button", "neither"]) {
+    S.orders = true; S.fold = false; S.byname = "By order"; S.gone = false; drawView(); await frame(); var row = "[data-row=" + (/^(total|Order\\d+)$/.test(at) ? at : "Order300") + "]";
+    await into(row, -120); await to(scrollY + top_(row) - titlesOf("orders").bottom - 1);
+    ACTS.fold = function () { S.fold = !S.fold; if (at === "new title" || at === "neither") S.byname = "By order, short"; if (at === "no button" || at === "neither") S.gone = true; };
+    await tap(inHead("Show fewer")); r[at] = [top_(title()) - menuH(), Array.from(el("#orders").rows).filter(function (x) { return x.getClientRects().length; }).length, box("#orders").bottom > menuH()];
+  }
+  ACTS.fold = function () { S.fold = !S.fold; }; S.byname = "By order"; S.gone = false;
+  // A row that is still there after the press stays where it is.
+  S.fold = false; drawView(); await frame(); await into("[data-row=Order5]", 0); var name = "[data-row=" + Array.from(el("#orders").tBodies[0].rows).filter(function (x) { return top_(x) >= titlesOf("orders").bottom - 1; })[0].getAttribute("data-row") + "]", y = top_(name);
+  await tap(inHead("Show fewer")); r.stays = top_(name) - y; await tap(inHead("Show all 345 rows")); r.back = top_(name) - y; return r;
+});
+job("another table under the same title", async function () {
+  var r = {}, title = function () { return Array.from(document.querySelectorAll("h3")).filter(function (x) { return x.textContent === "History"; })[0]; };
+  // In the table, and at the open part under it: the heading is still there.
+  var deep = async function () { S.history = "Category"; S.side = true; drawView(); await frame(); var b = el("#history").parentNode; await into(b, 60); b.scrollTop = 400; await frame(); if (!b.scrollTop) await into("[data-row=Category12]", 0); };
+  for (var at of ["table", "part"]) { await deep(); if (at === "part") await to(scrollY + top_("details.more > summary") - heads()[0].bottom - 6); r[at + " heading"] = heads()[0].title; await tap(inHead("By brand")); r[at] = [top_(title()) - menuH(), titlesOf("history").cells[0].textContent, (function () { var g = document.createRange(); g.selectNodeContents(el("[data-row=Brand0] td")); return g.getBoundingClientRect().top >= titlesOf("history").bottom - 1; })()]; }
+  // The button of the table that is there already: nothing moves.
+  await deep(); var y = scrollY; await tap(inHead("By category")); r.same = scrollY - y; await deep(); y = scrollY; await tap(inHead("Biggest first")); r.sorted = scrollY - y;
+  // In the words under the table, far from the section's end: the same button moves nothing there either.
+  S.tail = true; S.side = false; drawView(); await frame(); await to(scrollY + box("#history").bottom + 300); r["tail heading"] = heads()[0].title; y = scrollY; await tap(inHead("By category")); r.tail = scrollY - y; return r;
+});
+job("an answer beside the pressed button", async function () {
+  var r = [];
+  for (var answer of [["Saved: Styles that sold.xlsx", "ok"], ["This app cannot save files. Open the page in a browser or on a computer to export. Reference: TEST-0000.", ""]]) for (var px of [2, 30]) {
+    S = Object.assign({}, FRESH); place.open(drawView); await frame(); ANSWER = answer; var b = el("[data-do=xl]"); await to(scrollY + Math.round(box(b).bottom) - innerHeight + px); var y = scrollY; await tap(b);
+    var q = box(b), line = box(".hub-line .banner"), free = function (x, y) { var e = document.elementFromPoint(x, y); return !!e && b.contains(e); }, one = { free: free(q.left + q.width / 2, q.top + q.height / 2) && (line.bottom <= q.top || line.top >= q.bottom), moved: scrollY - y, read: readable(answer[0]) !== "" };
+    // The chat button is a tab of 28px at the right edge (hub_look.css); the words end before it.
+    var words = document.createRange(); words.selectNodeContents(el(".hub-line .banner")); one.edge = Array.from(words.getClientRects()).every(function (t) { return t.right <= innerWidth - 28; });
+    // A press on the answer itself, to copy its reference, does not bring it back over the button.
+    if (one.free) { el(".hub-line .banner").click(); await to(y + 1); q = box(b); one.free = free(q.left + q.width / 2, q.top + Math.min(q.height / 2, innerHeight - q.top - 1)); }
+    if (px === 30) b.remove(); await to(y + 200); one.after = readable(answer[0]); r.push(one); ANSWER = ["", ""]; await tap(el("h2"));
+  }
+  return r;
+});
 job("a swiped row of buttons", async function () {
   S.many = "sort0"; drawView(); await frame(); await into("[data-row=Style20]", 0); var r = [], strip = function () { return seen(".hub-head-b")[0]; };
   var sight = function (b) { var q = box(b), k = box(strip()); return q.left >= k.left - 1 && q.right <= k.right + 1; };
@@ -514,9 +570,118 @@ job("paper", async function () { await into("[data-row=Style20]", 0); var text =
     S = Object.assign({}, FRESH); pressed = []; place.open(drawView); await frame(); await frame();
     try { got[jobs[i][0]] = await jobs[i][1](); } catch (e) { got[jobs[i][0]] = { error: String(e.stack) }; }
   }
-  window.__xbt_done = true;
+  got.faults = faults; window.__xbt_done = true;
 })();
 </script>"""
+
+
+def heads_page():
+    css = "".join(read(*p) for p in (("shared", "xb_dash_top.css"), ("shared", "xb_look.css"), ("hub", "hub_look.css"), ("hub", "hub_place.css")))
+    return HEADS % {"css": css, "js": read("hub", "hub_fit.js") + read("hub", "hub_place.js")}
+
+
+class Hand:
+    """A real mouse and wheel in headless Chrome, through its own debugging port on this computer (a WebSocket, by hand: no package)."""
+
+    def __init__(self, page, width, height):
+        with contextlib.ExitStack() as stack:
+            tmp = Path(stack.enter_context(tempfile.TemporaryDirectory(ignore_cleanup_errors=True)))
+            (tmp / "page.html").write_text(page, encoding="utf-8")
+            cmd = [find_chrome(), *(["--no-sandbox"] if sys.platform.startswith("linux") else []), "--headless=new", "--disable-gpu", "--no-first-run", "--hide-scrollbars", "--disable-extensions",
+                   "--remote-debugging-port=0", "--user-data-dir=" + str(tmp / "profile"), "about:blank"]
+            chrome = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            stack.callback(chrome.wait, 30)
+            stack.callback(chrome.kill)
+            port = self.until(lambda: (tmp / "profile" / "DevToolsActivePort").read_text().split()[0])
+            tab = self.until(lambda: next(t for t in json.load(urllib.request.urlopen("http://127.0.0.1:%s/json" % port, timeout=10)) if t["type"] == "page"))
+            self.wire = stack.enter_context(socket.create_connection(("127.0.0.1", int(port)), 60))
+            self.wire.sendall(("GET /devtools/page/%s HTTP/1.1\r\nHost: 127.0.0.1:%s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n" % (tab["id"], port, base64.b64encode(os.urandom(16)).decode())).encode())
+            self.pipe = stack.enter_context(self.wire.makefile("rb"))
+            while self.pipe.readline().strip():
+                pass
+            self.last, self.x, self.y = 0, width // 2, height * 7 // 10
+            self.ask("Emulation.setFocusEmulationEnabled", enabled=True)
+            self.ask("Emulation.setDeviceMetricsOverride", width=width, height=height, deviceScaleFactor=1, mobile=width <= 640)
+            self.ask("Page.navigate", url=(tmp / "page.html").as_uri())
+            self.until(lambda: self.js("window.READY") or 1 / 0)
+            self.stack = stack.pop_all()
+
+    @staticmethod
+    def until(get):
+        end = time.monotonic() + 60
+        while True:
+            try:
+                return get()
+            except (OSError, IndexError, StopIteration, ZeroDivisionError):
+                if time.monotonic() > end:
+                    raise
+                time.sleep(0.05)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.stack.close()
+
+    def ask(self, method, **params):
+        self.last += 1
+        data, mask = json.dumps({"id": self.last, "method": method, "params": params}).encode(), os.urandom(4)
+        self.wire.sendall(b"\x81" + (bytes([128 | len(data)]) if len(data) < 126 else b"\xfe" + struct.pack(">H", len(data))) + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
+        while True:
+            size = self.pipe.read(2)[1]
+            if size > 125:
+                size = struct.unpack(">H" if size == 126 else ">Q", self.pipe.read(2 if size == 126 else 8))[0]
+            got = json.loads(self.pipe.read(size))
+            if got.get("id") == self.last:
+                assert "error" not in got, got
+                return got["result"]
+
+    def js(self, code):
+        got = self.ask("Runtime.evaluate", expression=code, awaitPromise=True, returnByValue=True)
+        assert "exceptionDetails" not in got, got
+        return got["result"].get("value")
+
+    def frames(self):
+        self.js("(async function () { for (var i = 0; i < 5; i++) await new Promise(function (r) { setTimeout(r, 20); }); })()")
+
+    def wheel(self, by):
+        self.ask("Input.dispatchMouseEvent", type="mouseWheel", x=self.x, y=self.y, deltaX=0, deltaY=by)
+        self.frames()
+
+    def press(self, button):
+        """button: a script that gives the button; the middle of it is pressed."""
+        x, y = self.js("(function (b) { var r = b.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; })(%s)" % button)
+        for kind in ("mouseMoved", "mousePressed", "mouseReleased"):
+            self.ask("Input.dispatchMouseEvent", type=kind, x=x, y=y, button="none" if kind == "mouseMoved" else "left", clickCount=0 if kind == "mouseMoved" else 1)
+        self.frames()
+
+
+class WithARealMouse(unittest.TestCase):
+    """"Show fewer", pressed in the heading from deep in a long list: the mouse and the wheel do it all, as a reader does."""
+
+    def test_show_fewer_deep_in_a_list_shows_its_start(self):
+        page = heads_page()
+        i = page.index("(async function () {\n  for (var i = 0; i < jobs")
+        page = page[:i] + "S = Object.assign({}, FRESH, { orders: true }); place.open(drawView); window.READY = true;</script>"
+        for width, height in ((1280, 720), (375, 812)):
+            with self.subTest(width=width), Hand(page, width, height) as hand:
+                own, title = "el('[data-do=fold]')", "Array.from(document.querySelectorAll('h3')).filter(function (x) { return x.textContent === 'By order'; })[0]"
+                for _ in range(60):
+                    far = hand.js("top_(%s)" % own)
+                    if far < height * 0.6:
+                        break
+                    hand.wheel(min(600, far - height // 2))
+                hand.press(own)
+                self.assertEqual(hand.js("S.fold"), False, "the whole list shows")
+                for _ in range(60):
+                    far = hand.js("top_('[data-row=Order300]')")
+                    if far < height * 0.7:
+                        break
+                    hand.wheel(min(900, far - height // 2))
+                hand.press("inHead('Show fewer')")
+                self.assertEqual(hand.js("S.fold"), True)
+                self.assertTrue(0 <= hand.js("top_(%s) - menuH()" % title) <= 24, "the list from its title: %s" % hand.js("top_(%s)" % title))
+                self.assertGreater(hand.js("box('#orders').bottom"), hand.js("menuH()"), "the short list is in the window")
 
 
 class HeadingsFollow(unittest.TestCase):
@@ -524,11 +689,12 @@ class HeadingsFollow(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        css = "".join(read(*p) for p in (("shared", "xb_dash_top.css"), ("shared", "xb_look.css"), ("hub", "hub_look.css"), ("hub", "hub_place.css")))
-        page = HEADS % {"css": css, "js": read("hub", "hub_fit.js") + read("hub", "hub_place.js")}
+        page = heads_page()
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             got = [run_chrome(page, tmp, [size], "heads-" + size[0].split()[0])[0] for size in (("laptop", 1280, 650), ("phone", 375, 812), ("half a screen", 700, 600), ("low window", 1280, 400), ("small", 375, 330))]
         cls.got = {g["scenario"]: g["result"] for g in got}
+        faults = {w: g.pop("faults") for w, g in cls.got.items()}
+        assert not any(faults.values()), "no script fault in any job: %s" % faults
         cls.small = cls.got.pop("small")
         broken = {(w, k): r["error"] for w, all_ in cls.got.items() for k, r in all_.items() if isinstance(r, dict) and "error" in r}
         assert not broken, broken
@@ -637,6 +803,28 @@ class HeadingsFollow(unittest.TestCase):
     def test_the_row_that_is_read_stays_when_the_rows_get_higher(self):
         for _, r in self.each("rows that get higher"):
             self.assertLessEqual(max(abs(v) for v in r.values()), 1, r)
+
+    def test_a_list_that_hides_its_rows_shows_its_start_when_it_gets_short(self):
+        for _, r in self.each("a list that hides its rows"):
+            for at in ("Order20", "Order300", "Order343", "total", "new title", "no button"):
+                self.assertTrue(0 <= r[at][0] <= 24, "from its title: %s" % r)
+                self.assertEqual(r[at][1:], [22, True])
+            self.assertEqual(r["neither"][1], 22)
+            self.assertLessEqual(max(abs(r["stays"]), abs(r["back"])), 1, "a row that is still there stays")
+
+    def test_another_table_under_the_same_title_shows_its_start(self):
+        for _, r in self.each("another table under the same title"):
+            for at in ("table", "part"):
+                self.assertEqual(r[at + " heading"], "History")
+                self.assertTrue(0 <= r[at][0] <= 24, r)
+                self.assertEqual(r[at][1:], ["Brand", True])
+            self.assertEqual((r["same"], r["sorted"], r["tail"], r["tail heading"]), (0, 0, 0, "History"))
+
+    def test_the_answer_never_stands_on_the_pressed_button(self):
+        for _, r in self.each("an answer beside the pressed button"):
+            for x in r:
+                self.assertEqual((x["free"], x["moved"], x["read"], x["edge"]), (True, 0, True, True), x)
+                self.assertEqual(x["after"], 0, "at the window's end again when the button is elsewhere")
 
     def test_a_swiped_row_of_buttons_stays_where_it_was(self):
         for where, r in self.each("a swiped row of buttons"):

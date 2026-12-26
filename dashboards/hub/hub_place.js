@@ -133,24 +133,34 @@
       opened = true; scrollTo(win.scrollY + r.top - top - GAP);
     }
     // A press in a heading that follows: the real button or column title gets the focus and the press. row: the one that is read.
-    // after() -> { row: the one there now, it is put in the same place, also when every row above it got higher; start: where the
-    // section starts, when the press made it so short that it no longer reaches down to the reader }. -> the real one, as the page now has it.
+    // after(the real one, as the page now has it) -> { row: the one there now, it is put in the same place, also when every row above it
+    // got higher; start: where the section starts, when the press left nothing of it at the reader }. -> the real one.
     function pressReal(e, row, after) {
       var find = finder(e), was = holding, at = row && row.getBoundingClientRect();
       holding = true;                                            // the focus moves nothing
       try { e.focus({ preventScroll: true }); } finally { holding = was; }
       e = find && find();                                        // a box that was in use has drawn the page again
       if (!e) return null;
-      e.click();
-      var now = after();
+      e.click(); e = find();
+      var now = after(e);
       if (now.row) putBack(now.row, at); else if (now.start) show(now.start);
-      return find();
+      return e;
     }
 
     // ---- A line that a button writes into its toolbar shows at the window's end.
-    var line = doc.createElement("div"), said = answers(function () { return Date.now(); }), good = false;
+    var line = doc.createElement("div"), said = answers(function () { return Date.now(); }), good = false, asked = null, up = false;
     line.className = "hub-line"; line.setAttribute("role", "status"); page.appendChild(line);
     function drawLine() { line.innerHTML = said.html(esc); }
+    // The answer to a press (this line, and .hub-said) at the window's end, or right over the pressed button when that stands there.
+    function clear() {
+      var b = asked && asked(), r = b && b.getBoundingClientRect(), other = o.view.querySelector(".hub-said > .banner");
+      up = false;
+      [line].concat(other || []).forEach(function (e) {
+        e.style.removeProperty("--up");
+        var l = e.getBoundingClientRect();
+        if (r && r.bottom > l.top && r.top < l.bottom) { up = true; e.style.setProperty("--up", win.innerHeight - r.top + GAP + "px"); }
+      });
+    }
     function sayLine(text, level) {
       good = level === "ok"; said.say(text, level); drawLine();
       if (good) setTimeout(drawLine, SAID * 1000 + 50);
@@ -159,7 +169,7 @@
       if (e.nodeType !== 1 || !e.matches(".tbar > [role=status]")) return;
       var text = e.textContent, level = e.getAttribute("data-level") || "";
       e.remove(); sayLine(text, level);
-    }); }); }).observe(o.view, { childList: true, subtree: true });
+    }); }); clear(); }).observe(o.view, { childList: true, subtree: true });
 
     // What was pressed, for as long as its own press lasts. A drawing that comes later goes by the focus.
     function press(ev) {
@@ -167,6 +177,7 @@
       if (!t.closest) return;
       pressed = t.closest("button, a[href], summary, th, input, select, textarea, tr[tabindex], [role=option]") || t;
       opened = false; picking = o.bar.contains(t);
+      if (ev.type === "click" && !line.contains(t)) asked = finder(pressed);
       if (ev.type === "click" && !good && !line.contains(t)) sayLine("", "");   // a press on the line itself: its reference is being copied
       var mine = pressed;
       setTimeout(function () { if (pressed === mine) pressed = null; }, 0);
@@ -236,6 +247,7 @@
     }
     function ask() { if (!queued) { queued = true; requestAnimationFrame(look); } }
     win.addEventListener("scroll", follow, { passive: true });
+    win.addEventListener("scroll", function () { if (up) clear(); }, { passive: true });
     win.addEventListener("resize", ask);
     var size = new ResizeObserver(ask);
     [o.band, o.tabs, o.bar].forEach(function (e) { size.observe(e); });
@@ -329,6 +341,8 @@
       if (e.hubHtml !== html) { e.innerHTML = html; e.hubHtml = html; }
       return e;
     }
+    // What a part's table lists: the title of its first column, without the arrow of a sorted one.
+    function listOf(p) { var c = p.table && p.table.tHead && p.table.tHead.querySelector("th"); return c ? words(c).replace(/[^\p{L}\p{N}]+/gu, " ").trim() : ""; }
     function strip(p) { return p.head.querySelector(".hub-head-b"); }
     function read() {
       var old = parts, x0 = rect(page).left;
@@ -398,13 +412,23 @@
       var b = e.target.closest("[data-n]"), i = b ? parts.findIndex(function (p) { return p.head.contains(b) || (p.cols && p.cols.contains(b)); }) : -1;
       if (i < 0) return;
       var p = parts[i], n = b.getAttribute("data-n").split(" "), was = name(p);
-      var under = menu() + p.high + p.titles, rows = p.table ? list(p.table.rows) : [], n0 = rows.findIndex(function (r) { return r.parentNode !== p.table.tHead && rect(r).top >= under - 1; });      // the first whole row
-      var near = function (k) { var q = parts[k]; return endOf(k) < menu() + q.high + 2 * q.titles + PAD; }, wasNear = near(i);
-      var real = press(b.tagName === "BUTTON" ? p.buttons[n[0]] : p.table.tHead.rows[n[0]].cells[n[1]], rows[n0], function () {
+      // Only rows that are shown count: a short list may hide its other rows and not remove them. n0: the first whole one.
+      var rowsOf = function (q) { return q.table ? list(q.table.rows).filter(function (r) { return r.parentNode !== q.table.tHead && r.getClientRects().length; }) : []; };
+      var near = function (k) { var q = parts[k]; return endOf(k) < menu() + q.high + 2 * q.titles + PAD; };
+      var under = menu() + p.high + p.titles, rows = rowsOf(p), n0 = rows.findIndex(function (r) { return rect(r).top >= under - 1; }), what = listOf(p), wasNear = near(i);
+      var first = function (r) { return r ? words(r.cells[0]) : ""; }, read0 = first(rows[n0]);
+      var real = press(b.tagName === "BUTTON" ? p.buttons[n[0]] : p.table.tHead.rows[n[0]].cells[n[1]], rows[n0], function (e) {
         read();
-        var k = parts[i] && name(parts[i]) === was ? i : parts.findIndex(function (x) { return name(x) === was; }), now = parts[k];
-        if (!now) return {};
-        return { row: now.table && now.table.rows[n0], start: !wasNear && near(k) ? now.from : null };
+        var k = parts.findIndex(function (x) { return e && (x.buttons.indexOf(e) >= 0 || (x.table && x.table.contains(e))); });
+        if (k < 0) k = parts.findIndex(function (x) { return name(x) === was; });
+        if (k < 0) return {};
+        var now = parts[k], left = rowsOf(now), same = listOf(now) === what, fewer = left.length < rows.length;
+        // The start shows for another list under the same title, for one that got shorter without the row that is read, and for a
+        // section that no longer reaches down to the reader and did before.
+        if (same && left[n0] && (!fewer || first(left[n0]) === read0)) return { row: left[n0] };
+        if (same && !fewer && (wasNear || !near(k))) return {};
+        if (now.scroll) now.scroll.scrollTop = 0;
+        return { start: now.from };
       });
       // The pressed button in sight, also when its words or the title are others now.
       parts.forEach(function (x) {
