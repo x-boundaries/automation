@@ -49,9 +49,11 @@ class Rules(unittest.TestCase):
 # A small page of the Hub's own parts: the band with its page tabs, the sub-tabs, the filter bar and a view that is drawn again on
 # every press. Its text is made up. job(name, f) keeps what f returns; every job starts on a fresh page at its top.
 PAGE = """<!doctype html><meta name="viewport" content="width=device-width"><style>:root { --bg: rgb(246, 245, 238); --surface: rgb(255, 255, 255); --ink: rgb(0, 0, 0); --navy: rgb(10, 20, 60); --on-navy: rgb(255, 255, 255); }
-%(css)s body { margin: 0; }</style>
+%(css)s body { margin: 0; } .fb { height: 50px; }
+@media (min-width: 641px) and (max-width: 760px) { .fb { height: 150px; } }   /* the filters stand in three rows */
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }</style>
 <div class="wrap" id="app"><div id="top"><div class="xbt-band"><div style="height: 60px">Title</div><nav class="xbt-tabs"><button class="xbt-tab" id="page2">Other page</button></nav></div></div>
-<div id="tabs"></div><div id="ctrls" class="fb-host"><div class="fb" style="height: 50px"><button id="pick">Filter</button></div></div><main id="view" class="stack" tabindex="-1"></main></div>
+<div id="tabs"></div><div id="ctrls" class="fb-host"><div class="fb"><span class="fb-count"> (2)</span><button disabled>Off</button><button style="display: none">On a phone</button><button id="pick">Filter</button></div></div><main id="view" class="stack" tabindex="-1"></main></div>
 <script>// Chrome's --virtual-time-budget runs timers but no animation frames: a timer stands in for the frame clock, and frame() below
 // sends the scroll event that a frame would have sent. The scrolling itself is the browser's own.
 window.requestAnimationFrame = function (f) { return setTimeout(function () { f(performance.now()); }, 16); };</script>
@@ -101,7 +103,7 @@ job("show all", function () { return press("[data-all]", function () { S.open = 
 job("the last button", async function () { S.bottom = 3; draw(); await frame(); return press("[data-last]", function () { S.bottom = 0; S.top = 0; }); });
 job("pressed thing gone", async function () { var r, y; change = function () { S.gone = true; }; await to(600); y = scrollY; $("view").querySelector("[data-style]").focus({ preventScroll: true }); $("view").querySelector("[data-style]").click(); await frame(); return { was: y, now: scrollY, focus: who() }; });
 job("a filter", async function () { await to(700); var y = scrollY, box = function () { return document.querySelectorAll(".scroll")[1]; }; box().scrollLeft = 140; S.top = 3; $("pick").focus({ preventScroll: true }); $("pick").click(); place.hold(draw); await frame(); await frame(); return { was: y, now: scrollY, focus: who(), left: box().scrollLeft }; });
-job("a filter leaves nothing", async function () { await to(700); var bar = at("#ctrls"); S.tiny = true; $("pick").click(); place.hold(draw); await frame(); return { was: bar, now: at("#ctrls"), view: at("#view"), barH: parseFloat(root.style.getPropertyValue("--bar-h")) }; });
+job("a filter leaves nothing", async function () { await to(700); if (document.querySelector(".hub-menu-f").getClientRects().length) document.querySelector(".hub-menu-f").click(); var bar = at("#ctrls"); S.tiny = true; $("pick").click(); place.hold(draw); await frame(); return { was: bar, now: at("#ctrls"), view: at("#view"), barH: parseFloat(root.style.getPropertyValue("--bar-h")) }; });
 job("sideways", async function () { var b = document.querySelectorAll(".scroll")[1]; b.scrollLeft = 140; var r = await press("[data-sort]", function () { S.sort++; }); b = document.querySelectorAll(".scroll")[1]; await frame(); r.left = b.scrollLeft; r.wide = b.classList.contains("wide"); return r; });
 // A phone's name column gets its width from the measuring, so the table is narrower while it is measured.
 job("measured again", async function () {
@@ -131,6 +133,16 @@ job("an answer to a press", async function () {
   $("view").innerHTML = '<section class="panel"><div id="long" style="height: 3000px">List</div><div class="hub-said" role="status"></div></section><p id="under">Under</p>'; await to(700);
   var r = { was: at("#long"), under: at("#under"), high: innerHeight }; document.querySelector(".hub-said").innerHTML = '<p class="banner ok">Saved</p>'; var q = document.querySelector(".hub-said p").getBoundingClientRect(); r.now = at("#long"); r.top = q.top; r.bottom = q.bottom; return r;
 });
+// The page's own answer, drawn again while it shows and later. The browser's clock for it is moved by hand.
+job("an answer is drawn again", async function () {
+  var time = 1000, said = XBHubPlace.answers(function () { return time; }), esc = function (s) { return s.replace("<", "&lt;"); }, r = {}, shows = function () { return $("view").querySelector(".banner"); };
+  var draw = function () { $("view").innerHTML = '<section class="panel"><div style="height: 3000px">List</div><div class="hub-said" role="status">' + said.html(esc) + "</div></section>"; };
+  var there = function () { var b = shows(); return !b ? "none" : b.getBoundingClientRect().bottom <= innerHeight + 1 ? "at the end of the window" : "in its panel"; }, left = function () { var a = shows().getAnimations()[0]; return a ? Math.round((a.effect.getComputedTiming().endTime - a.currentTime) / 1000) : 0; };
+  draw(); r.nothing = there(); await to(400);
+  said.say("<Saved", "ok"); draw(); r.at_once = [there(), left(), shows().textContent, shows().className]; time += 5000; draw(); r.after_5 = [there(), left()];
+  shows().getAnimations().forEach(function (a) { a.finish(); }); r.over = there(); time += 7001; draw(); r.after_12 = there();
+  said.say("It did not work", "crit"); draw(); r.failed = there(); time += 12001; draw(); r.failed_later = there(); said.say("", ""); draw(); r.taken_back = there(); return r;
+});
 // The rules for paper, put on the screen: what they give is read from the browser.
 job("paper", async function () {
   S.open = true; draw(); await to(600); $("app").style.paddingBottom = "500px"; var text = ""; Array.from(document.styleSheets).forEach(function (t) { Array.from(t.cssRules).forEach(function (m) { if (m.media && m.media.mediaText === "print") Array.from(m.cssRules).forEach(function (x) { text += x.cssText; }); }); });
@@ -145,6 +157,20 @@ job("the menu", async function () {
   await to(400); var box = function (s) { var r = document.querySelector(s).getBoundingClientRect(); return [Math.round(r.top), Math.round(r.bottom)]; }, m = document.querySelector(".hub-menu-at"), b = document.querySelector(".hub-menu-b");
   return { strip: box(".xbt-tabs"), tabs: box("#tabs"), bar: box("#ctrls"), button: box(".hub-menu-b"), wide: b.offsetWidth, shows: m.classList.contains("on") && getComputedStyle(m).visibility === "visible", words: b.getAttribute("aria-label"),
     left: parseFloat(getComputedStyle($("ctrls")).paddingLeft), barH: parseFloat(root.style.getPropertyValue("--bar-h")), high: innerHeight };
+});
+job("filters that stand in rows", async function () {
+  await to(400); var b = document.querySelector(".hub-menu-f"), h = function () { return parseFloat(root.style.getPropertyValue("--bar-h")); }, seen = function () { var x = $("ctrls").getBoundingClientRect(); return x.bottom > 0 && x.top < innerHeight; };
+  var r = { high: innerHeight, offered: b.getClientRects().length > 0, words: b.textContent, barH: h(), seen: seen(), y: scrollY }; if (!r.offered) return r;
+  b.click(); await frame(); var c = $("ctrls").getBoundingClientRect(); r.open = { seen: seen(), under: Math.round(c.top - b.getBoundingClientRect().bottom), barH: h(), said: b.getAttribute("aria-expanded"), focus: who(), y: scrollY };
+  $("pick").click(); place.hold(draw); await frame(); r.stays = seen();
+  b.click(); await frame(); r.shut = { seen: seen(), said: b.getAttribute("aria-expanded"), y: scrollY };
+  b.click(); await to(0); await to(400); await frame(); r.again = seen(); b.click(); S.sub = "speed"; place.open(draw); await frame(); await to(400); r.other = seen(); return r;
+});
+job("a pick gives the filters a second row", async function () {
+  var fb = document.querySelector(".fb"), pick = $("pick"), grow = function () { place.hold(function () { fb.style.height = ""; draw(); }); }, seen = function () { return $("ctrls").getBoundingClientRect().bottom > 0; }, r = {};
+  fb.style.height = "50px"; place.look(); await to(400); r.one = seen(); pick.addEventListener("click", grow); pick.click(); await frame(); r.in_use = seen();
+  pick.removeEventListener("click", grow); fb.style.height = "50px"; place.look(); $("view").querySelector("tr[data-row]").click(); grow(); await frame(); r.not_in_use = seen();
+  await to(0); $("pick").click(); place.hold(draw); await frame(); r.at_the_top = [seen(), document.querySelector(".hub-menu-f").getAttribute("aria-expanded")]; await to(400); r.after_it = seen(); return r;
 });
 job("at the top", async function () { return { shows: document.querySelector(".hub-menu-at").classList.contains("on"), left: parseFloat(getComputedStyle($("ctrls")).paddingLeft), title: at("#top"), view: at("#view") }; });
 job("table titles", async function () { S.open = true; draw(); await frame(); await to(scrollY + at("#list") + 200); var c = document.querySelector("#list th"); return { top: at(c), sticky: getComputedStyle(c).position, barH: parseFloat(root.style.getPropertyValue("--bar-h")) }; });
@@ -169,9 +195,11 @@ class OnTheScreen(unittest.TestCase):
     def setUpClass(cls):
         css = "".join(read(*p) for p in (("shared", "xb_dash_top.css"), ("shared", "xb_look.css"), ("hub", "hub_look.css"), ("hub", "hub_place.css")))
         page = PAGE % {"css": css, "js": read("hub", "hub_fit.js") + read("hub", "hub_place.js")}
+        sizes = (("laptop", 1280, 650), ("phone", 375, 812), ("short window", 1024, 360), ("half a screen", 700, 480))
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             # One at a time: the focus is in one frame of a window only.
-            got = [run_chrome(page, tmp, [size], size[0].split()[0])[0] for size in (("laptop", 1280, 650), ("phone", 375, 812), ("short window", 1024, 380))]
+            got = [run_chrome(page, tmp, [size], size[0].split()[0])[0] for size in sizes]
+            got += [run_chrome(page, tmp, [("less motion", 1280, 650)], "less", ("--force-prefers-reduced-motion",))[0]]
         cls.got = {g["scenario"]: g["result"] for g in got}
         broken = {(w, k): r["error"] for w, all_ in cls.got.items() for k, r in all_.items() if isinstance(r, dict) and "error" in r}
         assert not broken, broken
@@ -234,6 +262,33 @@ class OnTheScreen(unittest.TestCase):
             self.assertEqual(r["now"], r["was"])
             self.assertGreater(r["under"], r["high"], "the end of the list is out of sight")
             self.assertTrue(r["high"] / 2 < r["top"] < r["bottom"] <= r["high"] + 1, r)
+
+    def test_the_answer_leaves_the_windows_end_after_12_seconds_and_does_not_come_back(self):
+        """Also for a reader who asked for less motion. The page draws itself again at any time."""
+        for _, r in self.each("an answer is drawn again"):
+            self.assertEqual(r["nothing"], "none")
+            self.assertEqual(r["at_once"], ["at the end of the window", 12, "<Saved", "banner small ok"])
+            self.assertEqual(r["after_5"], ["at the end of the window", 7], "it does not start again")
+            self.assertEqual((r["over"], r["after_12"]), ("in its panel", "none"))
+            self.assertEqual((r["failed"], r["failed_later"], r["taken_back"]), ("at the end of the window", "in its panel", "none"), "what went wrong can still be read")
+
+    def test_filters_in_rows_leave_the_window_and_come_back_with_a_press(self):
+        r = self.got["half a screen"]["filters that stand in rows"]
+        self.assertLessEqual(r["barH"], r["high"] / 4, "the tables keep their room")
+        self.assertEqual((r["offered"], r["seen"], r["words"]), (True, False, "Filters (2)"))
+        self.assertEqual(r["open"], {"seen": True, "under": 0, "barH": r["barH"] + 150, "said": "true", "focus": "pick", "y": r["y"]})
+        self.assertTrue(r["stays"], "for more than one pick")
+        self.assertEqual(r["shut"], {"seen": False, "said": "false", "y": r["y"]})
+        self.assertEqual((r["again"], r["other"]), (False, False), "at the top they are in their own place, and another page starts without them")
+
+    def test_the_filters_do_not_leave_the_reader_who_is_picking(self):
+        r = self.got["half a screen"]["a pick gives the filters a second row"]
+        self.assertEqual(r, {"one": True, "in_use": True, "not_in_use": False, "at_the_top": [True, "false"], "after_it": False})
+
+    def test_filters_in_one_row_follow_as_before(self):
+        for where in ("laptop", "phone", "short window"):
+            r = self.got[where]["filters that stand in rows"]
+            self.assertEqual((r["offered"], r["seen"]), (False, True), where)
 
     def test_on_paper_nothing_follows_and_no_room_is_printed(self):
         for _, r in self.each("paper"):

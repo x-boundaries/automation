@@ -19,11 +19,17 @@
  *
  * The menu: the page tabs, the sub-tabs and the filter bar stop under each other at the top of the window, and the band's
  * title line scrolls away. On a phone, or where the three rows would take more than a quarter of the window, one Menu button
- * stands there in their place and opens a list of every page. --bar-h on the root element is the height of what stays.
+ * stands there in their place and opens a list of every page. Filters that stand in several rows (a zoomed laptop, half a
+ * screen) would still take more than that under it: then they scroll away too, and a Filters button beside Menu brings
+ * them to where the reader is. --bar-h on the root element is the height of what stays.
+ *
+ * answers(clock) -> { say(text, level), html(esc) }: the page's answer to a press ("Saved"), for .hub-said. It stands at the
+ *   window's end for SAID seconds in all, however often the page is drawn again. After that a good answer is gone with the next
+ *   drawing. What went wrong stays in its panel, to be read. clock(): now, in ms.
  */
 (function (root) {
   "use strict";
-  var PHONE = 640, SHARE = 0.25, GAP = 8;
+  var PHONE = 640, SHARE = 0.25, GAP = 8, ONE_ROW = 60, SAID = 12;
   // Which menu follows the scroll. rows: the height of the three rows together.
   function menuKind(width, height, rows) { return width <= PHONE || rows > height * SHARE ? "button" : "rows"; }
   /* Where the page scrolls to, and the room its end needs for that. want: the scroll that leaves the pressed thing in its
@@ -36,9 +42,18 @@
     return { y: want, room: want && Math.max(0, Math.ceil(want - max)) };
   }
 
+  function answers(clock) {
+    var text = "", level = "", at = 0;
+    return { say: function (t, l) { text = t; level = l || ""; at = clock(); }, html: function (esc) {
+      var age = (clock() - at) / 1000;                           // the animation goes on where it was, so it does not start again
+      if (age >= SAID && level === "ok") text = "";
+      return text ? '<p class="banner small' + (level === "crit" || level === "ok" ? " " + level : "") + '" style="animation-delay: -' + age.toFixed(1) + 's !important">' + esc(text) + "</p>" : "";
+    } };
+  }
+
   function make(o) {
     var doc = o.view.ownerDocument, win = doc.defaultView, page = o.view.parentElement;
-    var pressed = null, down = false, waiting = null, holding = false, opened = false, room = 0, kind = "", lastTabs = null, stuckAt = 0, barH = 0, queued = false;
+    var pressed = null, down = false, waiting = null, holding = false, opened = false, room = 0, kind = "", lastTabs = null, stuckAt = 0, barH = 0, queued = false, called = false, picking = false;
     var each = function (l, f) { return Array.prototype.map.call(l, f); };
     var shown = function (e) { return e.getClientRects().length > 0; };
     var topOf = function (e) { return e.getBoundingClientRect().top; };
@@ -105,7 +120,7 @@
       var t = ev.target;
       if (!t.closest) return;
       pressed = t.closest("button, a[href], summary, th, input, select, textarea, tr[tabindex], [role=option]") || t;
-      opened = false;
+      opened = false; picking = o.bar.contains(t);
       var mine = pressed;
       setTimeout(function () { if (pressed === mine) pressed = null; }, 0);
       // A part that opens or closes by itself draws nothing, but a page that gets shorter would move it.
@@ -133,7 +148,10 @@
     });
 
     // ---- The menu
-    var menu = menuButton(doc, { pages: o.pages, now: o.now, onPick: function (p, s) { o.onPick(p, s); o.view.focus({ preventScroll: true }); } });
+    var menu = menuButton(doc, { pages: o.pages, now: o.now, onPick: function (p, s) { o.onPick(p, s); o.view.focus({ preventScroll: true }); }, onFilters: function () {
+      called = !called; look();
+      var first = called && Array.prototype.filter.call(o.bar.querySelectorAll("button:not(:disabled), input:not(:disabled)"), shown)[0]; if (first) first.focus({ preventScroll: true });
+    } });
     page.insertBefore(menu.host, page.firstChild);
     function look() {
       queued = false;
@@ -141,13 +159,18 @@
       if (!strip || !shown(strip)) return;                       // the page is not up yet
       var up = strip.getBoundingClientRect().top - topOf(o.band), one = h(strip), two = h(o.tabs), three = h(o.bar);
       kind = menuKind(doc.documentElement.clientWidth, win.innerHeight, one + two + three);
+      o.root.classList.remove("hub-away");
       var rows = kind === "rows", sticks = three > 0 && getComputedStyle(o.bar).position === "sticky";
       var beside = !rows && sticks && doc.documentElement.clientWidth <= PHONE;   // one row: the button stands in front of the filters
       o.root.classList.toggle("hub-rows", rows);
       o.root.classList.toggle("hub-beside", beside);
-      menu.name();
       stuckAt = rows ? one + two : beside ? 0 : menu.height();
-      barH = stuckAt + (sticks ? three : 0);
+      var count = o.bar.querySelector(".fb-count"), tall = !rows && !beside && sticks && three > ONE_ROW && stuckAt + three > win.innerHeight * SHARE;
+      // called: the reader pressed Filters, or is picking in them while a pick gives them one row more
+      called = tall && (called || (picking && o.root.classList.contains("hub-up")));
+      o.root.classList.toggle("hub-away", tall && !called);
+      menu.name(); menu.filters(tall, called, count ? count.textContent : "");
+      barH = stuckAt + (sticks && (!tall || called) ? three : 0);
       var set = function (n, px) { o.root.style.setProperty(n, px + "px"); };
       set("--band-up", -up); set("--tabs-at", one); set("--bar-at", stuckAt); set("--bar-h", barH); set("--menu-w", beside ? menu.width() : 0);
       follow();
@@ -157,6 +180,7 @@
       if (kind === "button") {
         var last = shown(o.tabs) ? o.tabs : o.band, up = o.root.classList.contains("hub-beside") ? topOf(o.bar) <= 0 : last.getBoundingClientRect().bottom <= stuckAt;
         menu.show(up); o.root.classList.toggle("hub-up", up);
+        if (called && !up && !holding) { called = false; look(); }                               // back at the top the filters stand in their own place
       } else { menu.show(false); o.root.classList.remove("hub-up"); }
       if (room && !holding) setRoom(Math.min(room, scrollFor(win.scrollY, maxScroll(), 0, false).room));
     }
@@ -180,9 +204,9 @@
   function menuButton(doc, o) {
     var host = doc.createElement("div"), esc = function (s) { return String(s).replace(/[&<>"]/g, function (c) { return "&#" + c.charCodeAt(0) + ";"; }); };
     host.className = "hub-menu";
-    host.innerHTML = '<div class="hub-menu-at"><button type="button" class="hub-menu-b" aria-haspopup="dialog"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 4h12M2 8h12M2 12h12" fill="none" stroke="currentColor" stroke-width="1.6"/></svg><span>Menu</span><span class="hub-menu-now"></span></button></div>' +
+    host.innerHTML = '<div class="hub-menu-at"><button type="button" class="hub-menu-b" aria-haspopup="dialog"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 4h12M2 8h12M2 12h12" fill="none" stroke="currentColor" stroke-width="1.6"/></svg><span>Menu</span><span class="hub-menu-now"></span></button><button type="button" class="hub-menu-b hub-menu-f" aria-controls="ctrls" hidden></button></div>' +
       '<dialog class="hub-menu-list" aria-label="Pages"><div class="hub-menu-head"><strong>Pages</strong><button type="button" data-menu-close>Close</button></div><nav aria-label="All pages"></nav></dialog>';
-    var btn = host.querySelector(".hub-menu-b"), at = host.firstChild, list = host.querySelector("dialog"), nav = host.querySelector("nav");
+    var btn = host.querySelector(".hub-menu-b"), at = host.firstChild, more = host.querySelector(".hub-menu-f"), list = host.querySelector("dialog"), nav = host.querySelector("nav");
     function item(p, s, label, on) { return '<button type="button" data-menu-page="' + esc(p) + '"' + (s ? ' data-menu-sub="' + esc(s) + '"' : "") + (on ? ' aria-current="page"' : "") + ">" + esc(label) + "</button>"; }
     btn.addEventListener("click", function () {
       var now = o.now();
@@ -193,6 +217,7 @@
       list.showModal();
       var on = nav.querySelector("[aria-current]"); if (on) on.focus();
     });
+    more.addEventListener("click", o.onFilters);
     list.addEventListener("click", function (e) {
       var b = e.target.closest("[data-menu-page]");
       if (b || e.target === list || e.target.closest("[data-menu-close]")) list.close();
@@ -206,9 +231,10 @@
         host.querySelector(".hub-menu-now").textContent = words;
         btn.setAttribute("aria-label", "Menu" + (words ? ", now " + words : ""));
       },
+      filters: function (on, open, count) { more.hidden = !on; more.textContent = "Filters" + count; more.setAttribute("aria-expanded", String(open)); },
       height: function () { return btn.offsetHeight; }, width: function () { return btn.offsetWidth; } };
   }
-  var api = { make: make, menuKind: menuKind, scrollFor: scrollFor };
+  var api = { make: make, answers: answers, menuKind: menuKind, scrollFor: scrollFor };
   if (typeof module === "object" && module.exports) module.exports = api;
   else root.XBHubPlace = api;
 })(typeof self !== "undefined" ? self : this);

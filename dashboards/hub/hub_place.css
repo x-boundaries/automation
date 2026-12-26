@@ -17,14 +17,17 @@
 
 /* The Menu button: a layer over the whole page, so it takes no room and moves nothing when it shows. */
 .hub-menu { position: absolute; inset: 0; pointer-events: none; }
-.hub-menu-at { position: sticky; top: 0; z-index: 22; visibility: hidden; }
+.hub-menu-at { position: sticky; top: 0; z-index: 22; visibility: hidden; display: flex; }
 .hub-menu-at.on { visibility: visible; }
-.hub-menu-b { pointer-events: auto; display: flex; align-items: center; gap: 8px; width: 100%; min-height: 44px; padding: 0 12px; border: 0; background: var(--navy); color: var(--on-navy); text-align: left; }
+.hub-menu-b { pointer-events: auto; display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; min-height: 44px; padding: 0 12px; border: 0; background: var(--navy); color: var(--on-navy); text-align: left; }
 .hub-menu-b svg { width: 16px; height: 16px; flex: none; }
 .hub-menu-b:focus-visible { outline: 2px solid var(--on-navy); outline-offset: -4px; }
 .hub-menu-now { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 400; color: var(--on-navy-muted); }
+/* Filters in several rows scroll away, and this button brings them back under the menu. */
+.hub-menu-f { flex: none; border-left: 1px solid var(--on-navy-muted); } .hub-menu-f[hidden] { display: none; }
+.hub-away #ctrls.fb-host { position: static; }
 /* On a phone it stands in front of the filters, in their row and as high as they are. */
-.hub-beside .hub-menu-b { width: auto; min-height: 50px; } .hub-beside .hub-menu-now { display: none; }
+.hub-beside .hub-menu-b { flex: none; min-height: 50px; } .hub-beside .hub-menu-now { display: none; }
 .hub-beside.hub-up #ctrls.fb-host { padding-left: var(--menu-w, 0px); }
 
 .hub-menu-list { pointer-events: auto; color: var(--ink); background: var(--surface); border: 1px solid var(--line-strong); padding: 0; width: min(100% - 32px, 560px); max-width: none; max-height: 86dvh; overscroll-behavior: contain; scroll-padding-top: 64px; }
@@ -47,9 +50,10 @@
 /* The answer to a press ("Saved: ..."): the last thing in its panel, so it moves nothing the reader looks at. For its first
  * seconds it also shows at the end of the window, wherever the panel ends. It needs no focus: an iPhone gives a button none. */
 .hub-said { display: contents; }
-.hub-said > .banner { position: sticky; bottom: auto; z-index: 5; margin: 0; animation: hub-said 12s; }
+/* Nothing moves: the animation only says for how long. So it also runs for a reader who asked for less motion, over the page's own
+ * rule for that. */
+.hub-said > .banner { position: sticky; bottom: auto; z-index: 5; margin: 0; animation: hub-said 12s !important; }
 @keyframes hub-said { from, to { bottom: 0; } }
-@media (prefers-reduced-motion: reduce) { .hub-said > .banner { bottom: 0; } }
 
 /* On paper nothing follows, a table's titles stand where they belong, and the room at the page's end is not printed. */
 @media print {

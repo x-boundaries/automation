@@ -276,7 +276,7 @@ It refuses a `reported.json` with this key or with `finance_exports`, so it cann
 
 ### From finance's two exports to our net sales
 
-Finance looks at two exports of SiteGiant: the monthly order export and the marketplace return list. Neither total is our net sales. Every run adds the key `finance_exports` to `marketplace_net_sales.json`: per month and channel the total of the order export, then every step down to our net sales, each with its amount, its orders and a plain reason. The rest of the file stays as it is. **Status:** the Performance Hub does not show it yet. A page for it is built from this section.
+Finance looks at two exports of SiteGiant: the monthly order export and the marketplace return list. Neither total is our net sales. Every run adds the key `finance_exports` to `marketplace_net_sales.json`: per month and channel the total of the order export, then every step down to our net sales, each with its amount, its orders and a plain reason. The rest of the file stays as it is. **Status:** built into the Performance Hub on 26 Dec 2026, live when the page is next published (Marketplace net sales, tab From order export to net sales; [what it shows](autocount2-automation/sales_margin_runbook.md#from-order-export-to-net-sales)).
 
 **The order export is optional.** Give its slim copy with `--sitegiant-orders`:
 
@@ -284,7 +284,8 @@ Finance looks at two exports of SiteGiant: the monthly order export and the mark
   `order_id`, `order_status`, `payment_status`, `payment_date`, `currency`, `marketplace`, `marketplace_order_id`, `order_creation_date`, `product_sku`, `isku`, `product_price`, `product_quantity`, `product_total`, `product_status`, `shipping_fee`, `total`, `coupon_amount`, `bundle_amount`, `discount_amount`, `voucher_amount`, `shipping_voucher_amount`, `tax_total`, `product_include_tax`, `other_adjustment_total`, `affiliate_commission_amount`.
   It uses `marketplace_order_id`, `marketplace`, `order_status`, `order_creation_date`, `total`, `product_status`, `product_total` and `currency`. The others may be left out.
 - **In SiteGiant:** the order export with products, Shopee and Lazada, **all statuses, also Cancelled and Unpaid**, for the whole month by the day the order was made. Make the slim copy at once and delete the full file. An export without any cancelled order of a channel may have been made without them, so its step `cancelled` is "not known", with that reason.
-- **An order number must look like one:** 14 characters for Shopee, starting with the year and month, and 15 digits or more for Lazada. Else the file is refused, because a wrong copy can have a buyer's phone number in that column.
+- **An order number must look like one:** 14 characters for Shopee, starting with the day of its own row (year, month, day), and exactly 15 digits for Lazada. Else the file is refused, because a wrong copy can have a buyer's phone number in that column. Should Lazada ever use longer numbers, the message names the row and the rule has to change first.
+- **SiteGiant repeats the order total on every item row,** in its own file and so in the slim copy. Adding up the `total` column counts an order with three items three times. The tool counts each order once.
 - **A shop belongs to the channel in its name,** wherever "Shopee" or "Lazada" stands in it. Other shops are left out, and a name with both is refused.
 - **Once per month is enough.** `reported.json` keeps what the tool used of it, so later runs have it without the file. It can also come later, for any month whose return list is kept. A newer export takes its place, but not one that lacks a part of the month.
 - **The weekly job takes no order export.** Give it in a run by hand that goes on from the job's newest result, and give the job that result with `start-from`. From then on the job keeps it.
@@ -314,7 +315,7 @@ All amounts are cents with GST. This example has made-up orders:
       {"step": "returns", "says": "Given back on SiteGiant's return list, each return once", "cents": -4500, "orders": 1, "total": false, "unknown": ""},
       {"step": "cancelled", "says": "Cancelled orders", "cents": -5000, "orders": 1, "total": false, "unknown": ""},
       {"step": "co_fund", "says": "The part of a discount that Lazada pays us", "cents": 900, "orders": 1, "total": false, "unknown": ""},
-      {"step": "more_taken", "says": "More taken back from us than the buyer got: what the platform's voucher or coins had paid goes back too", "cents": -950, "orders": 1, "total": false, "unknown": ""},
+      {"step": "more_taken", "says": "More taken back from us than the return list shows. Mostly what the platform's voucher or coins had paid. The files do not prove that for every order", "cents": -950, "orders": 1, "total": false, "unknown": ""},
       {"step": "net_sale", "says": "Our net sales with GST", "cents": 10900, "orders": 2, "total": true, "unknown": ""},
       {"step": "gst", "says": "GST", "cents": -900, "orders": null, "total": false, "unknown": ""},
       {"step": "net_sales", "says": "Net sales, as the month has them now", "cents": 10000, "orders": null, "total": true, "unknown": ""}
@@ -347,7 +348,7 @@ All amounts are cents with GST. This example has made-up orders:
 | `cancelled_items` | Items cancelled inside an order that went on. The export's total still has them |
 | `platform_voucher` | Shopee's own voucher, where the order total is without it |
 | `rebate`, `co_fund` | What the platform pays towards a discount. It is our sale |
-| `more_taken` | The platform took back more than the buyer got. What its voucher or coins had paid goes back too. The files do not prove this for every single order, so it has a limit: together with the refund it is never more than the price of the returned goods on AutoCount's invoice, plus the order's rebate. What is above that is `not_explained` |
+| `more_taken` | The platform took back more than the buyer got. What its voucher or coins had paid goes back too. The files do not prove this for every single order, so it has a limit: together with the refund it is never more than the price of the returned goods on AutoCount's invoice, plus the order's rebate. What is above that is `not_explained`. **That price is the one before our own bundle and voucher discount.** So on an order with a discount of ours, a second refund that is missing on the return list can stand here, up to the size of the discount. The price after it would be too low a limit: a discount can belong to one item only, and then a good order would look unexplained |
 | `less_taken` | The list has the return, and the platform has not taken back all of it yet. A refund that the payment report shows is never in it |
 | `in_part` | One return with items that were given back and items that were not. Every row has the refund of all of them, so the amount is from the payment report, with the same limit as `more_taken`. When nothing was taken back yet, `unknown` says of how many orders |
 | `report_refund` | The payment report has a refund, and the list has no return that was given back |
