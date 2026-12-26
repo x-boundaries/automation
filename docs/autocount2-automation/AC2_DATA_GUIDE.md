@@ -258,7 +258,8 @@ So an unknown customer's sale counts as `wholesale`, not `other`.
 
 **Traps:**
 
-- **Label it "AC1 history (channel mix unconfirmed)".** It has no location, day or channel, and it is not confirmed that it covered marketplace and wholesale as well as the outlet. Show it as its own series; **never add it into AC2 channel totals.**
+- **Label it "AC1 history (channel mix unconfirmed)".** It has no location, day or channel. Show it as its own series; **never add it into AC2 channel totals.** (The label is the one in the file.)
+- **It holds the shops only:** the MG and JBM stores together, with no split between them. Its July 2026 matches the shops' stock movements for most items, and Lazada's own statement of a whole season (Feb to Jul 2026) does not fit in it in any month. For Shopee, Shopify and wholesale the direct proof is July 2026 alone. Compare it with the two stores, never with all channels, and never use it as the past sales of an online or wholesale order.
 - **One source per month:** AC1 up to and including Jul 2026, AC2 from Aug 2026.
 - **Gaps are gaps, not zero.** Read `gaps` (at least one month is missing) and `partial_months` (a short export, flagged).
 - `sold` is net of returns; negatives kept.
@@ -283,7 +284,7 @@ So an unknown customer's sale counts as `wholesale`, not `other`.
 **Traps:**
 
 - **The same label and rules as the units file:** "AC1 history (channel mix unconfirmed)"; one source per month (AC1 to Jul 2026, AC2 from Aug 2026); gaps are gaps; its own series, **never added into AC2 channel totals**.
-- **Probably the MG store only.** It is not confirmed which channels the AC1 report covered, and the figures look like the store alone. Do not call it "all sales" or compare it with AC2's all-channel totals as if like for like.
+- **The shops only,** like the units file. Do not call it "all sales" or compare it with AC2's all-channel totals as if like for like.
 - **Tax basis not stated** in the export: say "AC1 Subtotal" rather than "ex-GST".
 - **AC1 brand is not AC2's brand rule.** AC1's Item Type can differ from AC2's item brand: say which you used.
 - Cost and margin: folder F only. Never copy the file, or figures from it, into the stock folder or anywhere shared more widely.
