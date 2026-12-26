@@ -586,7 +586,7 @@ A setting that is missing live counts as the default only after a look at the n8
 
 ### 11.2 The newer drawing code (n8n only, not live yet)
 
-`Draw Email` takes over the shared drawing code of #727. It keeps dates in the small print and wide amounts on one line.
+`Draw Email` takes over the newest shared drawing code. It keeps dates in the small print and wide amounts on one line.
 Today's bill emails have neither, so they look exactly the same before and after. It is upkeep and not urgent.
 
 Only the code of `Draw Email` changes. Do it as "the next change" in section 11.1, with these values:
