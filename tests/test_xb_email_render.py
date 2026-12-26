@@ -210,7 +210,7 @@ KEEP_SPANS = [("span", (("style", "white-space:nowrap"),)),
 
 # How closely a table is set follows the length of its text too: cell sides, text size, and what stays on one line.
 CLOSER = [(re.compile(old), new) for old, new in (
-    (r"\bpadding:(8px|6px) 4px;", r"padding:\1 8px;"), (r"overflow-wrap:anywhere;word-break:break-word", "overflow-wrap:normal;word-break:normal"),
+    (r"\bpadding:(8px|6px) [24]px;", r"padding:\1 8px;"), (r"overflow-wrap:anywhere;word-break:break-word", "overflow-wrap:normal;word-break:normal"),
     (r"(?<=word-break:normal;)font-size:1[123]px", "font-size:13px"),
     (r"(?<=padding:6px 8px;)font-size:1[12]px", "font-size:12px"), (r"white-space:nowrap", ""), (r";+", ";"), (r";$", ""))]
 
@@ -998,6 +998,7 @@ const run = async () => {
     const lines = (node) => new Set([...node.getClientRects()].map((r) => Math.round(r.top))).size;
     // Every figure of the page, found again in the finished text, whatever markup it has.
     const broken = [];
+    const cut = [];
     const figure = new RegExp(c.figure, 'g');
     // The text of one line of the source: pieces next to each other in the same cell, up to a <br>.
     let pieces = [];
@@ -1015,6 +1016,15 @@ const run = async () => {
         range.setEnd(...at(m.index + m[0].length));
         if (lines(range) > 1) broken.push(m[0]);
       }
+      // A word cut in the middle: short enough for every step of the table rules, so it never has to be.
+      for (const node of pieces) {
+        for (const m of node.data.matchAll(/(?<!\S)[A-Za-z]{2,8}(?=[.,:;]?(?:\s|$))/g)) {
+          const range = doc.createRange();
+          range.setStart(node, m.index);
+          range.setEnd(node, m.index + m[0].length);
+          if (lines(range) > 1) cut.push(m[0]);
+        }
+      }
       pieces = [];
     };
     const block = (node) => node.parentElement.closest('td,div,li');
@@ -1025,14 +1035,14 @@ const run = async () => {
     }
     check();
     out.push({ name: c.name, width: c.width, scroll: doc.documentElement.scrollWidth,
-      card: Math.round(doc.querySelector('table').getBoundingClientRect().width), broken });
+      card: Math.round(doc.querySelector('table').getBoundingClientRect().width), broken, cut });
     frame.remove();
   }
   document.getElementById('out').textContent = JSON.stringify(out);
 };
 run().catch((error) => { document.getElementById('out').textContent = JSON.stringify({ error: String(error) }); });
 </script></body>"""
-FIGURE = (r"-?(?:SGD |S\$ ?)[\d,]+(?:\.\d+)?|\b\d{1,2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4}|"
+FIGURE = (r"-?(?:SGD |S\$ ?)[\d,]+(?:\.\d+)?|(?:\b[A-Z][a-z]{2} )?\b\d{1,2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\b(?: \d{4})?|"
           r"\b\d{4}-\d\d-\d\d\b(?!\.json)|\bINV-[\d-]+\d")
 
 
@@ -1072,6 +1082,27 @@ def worst_tables():
                     **({"badge": True} if kind == "badge" else {})} for kind in kinds]
         out["%02d" % number] = brief_report(sections=[{"heading": "", "kind": "table", "columns": columns, "rows": rows}])
     return out
+
+
+def wide_tables():
+    """Tables a real report can have on the smallest phone: every figure stays whole and no ordinary word is cut."""
+    def table(columns, rows):
+        return brief_report(sections=[{"heading": "", "kind": "table", "rows": [{"cells": cells} for cells in rows],
+                                       "columns": [{"label": label, "align": align} for label, align in columns]}])
+    figures = [("Channel", "left"), ("Confirmed", "right"), ("Now", "right"), ("Change", "right")]
+    return {
+        # A month of S$100,000 or more in every column of "Confirmed figure changed" (#325 row 35).
+        "three amounts over S$100,000": table(figures, [["Lazada Nov 2026", "S$187,654.80", "S$987,654.80", "-S$800,000.00"],
+                                                        ["Shopee Nov 2026", "S$987,654.80", "S$987,654.80", "S$0.00"]]),
+        # Ordinary words beside a long text: the table keeps them whole although the email around it may break anywhere.
+        "short words beside a long text": table([("Step", "left"), ("Result", "left"), ("Where", "left"), ("What to do", "left")], [
+            ["AutoCount export", "Stopped", "Server PC", "Open the export task on the server PC and read its last log, then start it again by hand."],
+            ["Google Drive copy", "Skipped", "Folder", "Nothing: the copy is made again by the next run of the export, one hour later."]]),
+        # A number cell with spaces is one line, so all of it counts for the width.
+        "number cells with spaces": table([("Item", "left"), ("Stock", "right"), ("On order", "right")], [
+            ["Example Trek Pants", "12 of 1,234 pcs at 3 places", "40 of 1,200 pcs by 7 Jan"],
+            ["Sample Shell Jacket", "3 of 120 pcs at 2 places", "none"]]),
+    }
 
 
 def html_of(raw):
@@ -1125,6 +1156,8 @@ class EmailWidthTests(unittest.TestCase):
         cases["long key"] = {"fn": "ops", "request": {"system": "AC2-STOCK", "severity": "WARN", "key": "k" * 120, "short": "sample", "lines": ["x"]}}
         for name, value in worst_tables().items():
             cases["worst " + name] = {**weekly, "request": {**weekly["request"], "report": value}}
+        for name, value in wide_tables().items():
+            cases["wide " + name] = {**weekly, "request": {**weekly["request"], "report": value}}
         outs = senders.run(list(cases.values()))
         cls.pages = {}
         for name, out in zip(cases, outs):
@@ -1178,6 +1211,10 @@ class EmailWidthTests(unittest.TestCase):
         # In a made-up worst table a figure may break, when no phone has room for it.
         self.assertEqual({(g["name"], g["width"]): g["broken"] for g in self.seen
                           if g["broken"] and not g["name"].startswith("worst ")}, {})
+
+    def test_no_ordinary_word_of_a_table_is_cut_in_the_middle(self):
+        self.assertEqual({(g["name"], g["width"]): g["cut"] for g in self.seen
+                          if g["cut"] and not g["name"].startswith("worst ")}, {})
 
     def test_every_alert_without_a_report_has_the_daily_health_design(self):
         for name in SAMPLES:

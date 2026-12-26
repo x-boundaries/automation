@@ -291,9 +291,9 @@ Exactly `{ outcome, reason }`. It never throws to the caller.
 | `sent` | empty, or `render_failed` (sent text-only because the HTML could not be built) | done |
 | `held` | `NOTICE_DUPLICATE` | done (already sent) |
 | `held` | `NOTICE_FLOOD` | retry later |
-| `send_failed` | `gmail_error` or `http_<status>`: a Gmail API error, or an error in `Render Email` itself (its error output goes through the same classifier; nothing was sent) | retry later |
+| `send_failed` | `gmail_error` or `http_<status>`: a Gmail API error | retry later |
 | `send_failed` | `NOTICE_LOG_READ_FAILED` (the log could not be read, so nothing was sent rather than risk a duplicate) | retry later |
-| `send_failed` | `NOTICE_INTERNAL` (an unexpected error in another Code node; nothing was sent) | retry later |
+| `send_failed` | `NOTICE_INTERNAL` (a Code step gave no result: it stopped on an error, or n8n could not run it; nothing was sent, and the log has a row) | retry later |
 | `rejected` | a `NOTICE_*` code above | a caller bug; retrying does not help |
 
 The send has no automatic retry: a retry after a timeout can send twice.
@@ -320,7 +320,7 @@ Lines carry customer and supplier names and amounts. They exist only in the emai
 | `owner` | `REPLACE_WITH_OWNER_EMAIL` | set when the first sales or stock kind goes live |
 | `buying_lead` | `REPLACE_WITH_BUYING_LEAD_EMAIL` | set when `RESTOCK_WEEKLY` goes live |
 
-The four Data Table nodes carry `REPLACE_WITH_ALERT_LOG_TABLE_ID`: the ID of the existing `xb_alert_email_log` (no new table, no schema change). Addresses and IDs are set in the local, git-ignored import copy under `.tmp/` or in the n8n editor, never in this repository, a PR, an issue or a mailbox file.
+The five Data Table nodes carry `REPLACE_WITH_ALERT_LOG_TABLE_ID`: the ID of the existing `xb_alert_email_log` (no new table, no schema change). Addresses and IDs are set in the local, git-ignored import copy under `.tmp/` or in the n8n editor, never in this repository, a PR, an issue or a mailbox file.
 
 ## Live steps (each needs its own owner OK through the Controller)
 
@@ -342,7 +342,8 @@ The four Data Table nodes carry `REPLACE_WITH_ALERT_LOG_TABLE_ID`: the ID of the
     - Read back: `active` true, `activeVersionId` equal to the new `versionId`, only those differences from the backups, and `RESTOCK_WEEKLY` not in `live_kinds`.
     - The first email is the restock job's own first run, by hand, in test mode (step 4 of [restock_list.md](restock_list.md#live-steps)). It goes live with its own owner OK (step 6 there): fill `buying_lead` and `owner`, and add `RESTOCK_WEEKLY` to `live_kinds`.
     - Rollback: re-apply the backups, `Stock Issues Monthly - Send` first.
-13. **Wider emails in one design:** step D2 of [email_design.md](email_design.md#live-steps). Only the **Render Email** code changes.
+13. **Wider emails in one design:** step D2 of [email_design.md](email_design.md#live-steps). Done 26 Dec 2026, 14:32.
+14. **No email without a checked result:** step D5 of [email_design.md](email_design.md#live-steps). It also brings step 12's change of this workflow.
 
 ## Rollback
 
