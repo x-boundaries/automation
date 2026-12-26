@@ -215,6 +215,7 @@ const XB_NAMES = {
   'SIMBA-INV': 'SIMBA Bills',
   'TC-NOTICE': 'Town Council Notices',
   'CONSIGN-INV': 'Consignment Check',
+  'STOCK-BILLS': 'Stock Bills', // sent under CONSIGN-INV, see XB_KEY_WORDS
   HEALTH: 'Daily Health',
   heartbeat: 'XB Heartbeat', // apps-script/xb_heartbeat_watch/Code.js looks for this exact subject
   AR_OVERDUE_WEEKLY: 'Accounts',
@@ -236,7 +237,8 @@ const XB_NAMES = {
   CONSIGN: 'Consignment Check',
 };
 // An alert without a report: the start of its key -> [the name to use instead of the system's, or ''; the words].
-// The first match wins. A key that is not here gets the words of its severity, so a new code never shows.
+// The first match wins; $1 is the part of the key in brackets. A key that is not here gets the words of its severity,
+// so a new code never shows, but "needs a look" says little: give every code of a new alert its words here.
 const XB_KEY_WORDS = [
   [/^alert_flood$/, '', 'too many alerts, the rest are held back'],
   [/^sales_weekly_held:/, 'SALES_WEEKLY_ALL', 'email not sent'],
@@ -244,6 +246,14 @@ const XB_KEY_WORDS = [
   [/^stock_issues_monthly_held:/, 'STOCK_ISSUES_MONTHLY', 'email not sent'],
   [/^restock_weekly_held:/, 'RESTOCK_WEEKLY', 'email not sent'],
   [/^ap_approvals:/, 'AP_APPROVE', 'needs a check'],
+  [/^stock_bills:compare:/, 'STOCK-BILLS', 'hourly check has problems'],
+  [/^stock_bills:/, 'STOCK-BILLS', 'finding new bills has problems'],
+  [/^year_folder_(\d{4})_folder_missing/, '', 'not filed yet: the $1 folder is missing'],
+  [/^year_folder_(\d{4})_folder_twice/, '', 'not filed yet: the $1 folder is there twice'],
+  [/^year_folder_(\d{4})_folder_read_only/, '', 'not filed yet: the $1 folder is read-only'],
+  [/^year_folder_\d{4}_parent_not_open/, '', 'not filed yet: the main folder cannot be opened'],
+  [/^year_folder_/, '', 'not filed yet: the year folder is not ready'],
+  [/^(?:run_failed:)?waiting_label_stayed/, '', 'emails handled, but a waiting label was not removed'],
   [/^needs_review/, '', 'a bill needs a check'],
   [/^after_filing_failed/, '', 'bill filed, but a later step failed'],
   [/^no_notice_this_month/, '', 'no notice received this month'],
@@ -306,7 +316,8 @@ function xbOpsSubject({ system, severity, key, short, title }) {
     const need = Number(jobs[2]) === 1 ? ' job needs a look' : ' jobs need a look';
     return xbSubject(name, xbDated(jobs[1] === 'OK' ? 'all ' + jobs[2] + ' jobs OK' : jobs[2] + need, jobs[3]));
   }
-  const [, other, words] = XB_KEY_WORDS.find(([re]) => re.test(key)) || ['', '', ''];
+  const [start, other, text] = XB_KEY_WORDS.find(([re]) => re.test(key)) || ['', '', ''];
+  const words = text.replace('$1', () => start.exec(key)[1]);
   return xbSubject(other ? xbName(other) : name, words || xbFind(XB_SEVERITY_WORDS, severity) || XB_SEVERITY_WORDS.ERROR);
 }
 // XB Accounts Notice Email. `test` puts "Test" in the bracket.
@@ -382,7 +393,7 @@ const XB_TOKENS = {
     steps: [{ word: 24, side: 8, font: 'base', whole: true }, { word: 16, side: 8, font: 'base', whole: true },
       { word: 16, side: 4, font: 'base', whole: true }, { word: 16, side: 4, font: 'base' },
       { word: 12, side: 4, font: 'base' }, { word: 12, side: 4, font: 'small' }, { word: 12, side: 4, font: 'tiny' },
-      { word: 8, side: 4, font: 'tiny' }, { any: true, side: 4, font: 'tiny' }],
+      { word: 8, side: 4, font: 'tiny' }, { word: 8, side: 2, font: 'tiny' }, { any: true, side: 2, font: 'tiny' }],
   },
   // Tone -> colour names: [badge background, badge text and border].
   tone: {
@@ -516,10 +527,11 @@ function xbBanner(text) {
 }
 
 // The small print: each line stays one plain string, because the inbox check reads the last one.
+// The small print. Its dates and amounts stay on one line too, but the last line is plain: the inbox check reads it.
 function xbFooter(lines) {
   return xbRow('padding:' + XB_S.footer, '<div style="border-top:' + XB_Z.hairline + ' solid ' + XB_C.rule + ';padding-top:'
     + XB_S.footerRule + ';font-size:' + XB_F.tiny + ';line-height:' + XB_F.lineBody + ';color:' + XB_C.faint
-    + '">' + lines.map(xbEsc).join('<br>') + '</div>');
+    + '">' + lines.map((line, i) => (i < lines.length - 1 ? xbText(line) : xbEsc(line))).join('<br>') + '</div>');
 }
 
 // A square status badge: the header band and the badge columns.

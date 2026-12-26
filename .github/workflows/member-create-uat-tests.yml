@@ -158,6 +158,7 @@ on:
       - "n8n-workflows/shared/xb_email_render.js"
       - "n8n-workflows/scripts/generate_email_render.py"
       - "tests/test_xb_email_render.py"
+      - "tests/test_email_sender_whole_runs.py"
       # The AP due reminder n8n workflow (AR/AP accounts notices B3a) and its offline contract test
       # (Windows suite), which also reads the README entry and the ARAP runbook. Exact entries.
       - "n8n-workflows/accounts_reminder.workflow.json"
