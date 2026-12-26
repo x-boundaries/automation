@@ -35,9 +35,12 @@ SHOP_POOLS = ["retail_network", "outlets"]
 SHOPS_ONLY = "This is the shops' order only, from their sales in %s. The online shops sell from the same stock and open orders, so all channels together may need more."
 
 
+NOT_PROVEN = "This figure is worked out in a new way that still has to be checked against the sales of later weeks. Do not order from it yet."
+
+
 def few_days(items, units, of, season="26FW"):
-    """The line under an order that starts from items with few days in stock."""
-    return ("%s here %s in stock for 30 days or less in %s. %s %s of the %s units this order starts from, and that part can still be too high. Check %s in Base by style before you order." %
+    """The line under an order from the new book, when some of its items had few days in stock."""
+    return NOT_PROVEN + (" %s here %s in stock for 30 days or less in %s. %s %s of the %s units this order starts from, and that part can still be too high. Check %s first, in Base by style." %
             (("1 item", "was", season, "It is", units, of, "it") if items == 1 else ("%d items" % items, "were", season, "They are", units, of, "them")))
 
 
@@ -719,7 +722,7 @@ class NewBookBaseTests(unittest.TestCase):
         self.assertEqual((out["baseNote"], out["notes"].count(line)), (line, 1))
         self.assertEqual((draft["text"].split("\n")[1], draft["text"].count(line)), (line, 1), "the copied draft says it before its first figure, once")
         self.assertEqual({k: s["fewDays"] for k, s in self.styles(out).items()}, {"NEW": 1, "LONG": 0, "HAT": 0})
-        self.assertNotRegex(json.dumps(out), "Do not order from it yet|all season")
+        self.assertNotIn("all season", json.dumps(out), "the reason it gave before is gone: a few days no longer count as a season")
         two = dict(self.ITEMS, NEWER=dict(self.ITEMS["NEW"], size="L", style="NEW"))
         out = self.order(items=two)
         self.assertEqual(out["baseNote"], few_days(2, round(self.styles(out)["NEW"]["base"]), format(round(out["base"]["units"]), ",")))
@@ -728,18 +731,20 @@ class NewBookBaseTests(unittest.TestCase):
         units = round(self.season(12, 10, (12 + 12 + 61) / (10 + 10 + 122 + 122)))     # 90
         self.assertEqual(size["baseNote"], few_days(1, units, units), "only the size that is picked")
 
-    def test_no_line_when_no_item_in_the_pick_had_few_days(self):
-        out = self.order(filter={"style": "LONG"})
-        self.assertIsNone(out["baseNote"])
-        self.assertNotIn("too high", json.dumps(out))
-        self.assertNotIn("too high", self.order(fn="draft", filter={"style": "LONG"})["text"])
+    def test_without_such_items_the_line_still_says_not_to_order_from_it_yet(self):
+        # The check on weeks that played no part in the choice did not prove the rule (#292 row 175).
+        for channels in (None, ["marketplace"]):
+            out, draft = (self.order(fn=fn, channels=channels, filter={"style": "LONG"}) for fn in ("order", "draft"))
+            self.assertEqual((out["baseNote"], out["notes"].count(NOT_PROVEN)), (NOT_PROVEN, 1), channels)
+            self.assertEqual((draft["text"].split("\n")[1], draft["text"].count(NOT_PROVEN)), (NOT_PROVEN, 1), channels)
+            self.assertNotIn("too high", json.dumps(out) + draft["text"], channels)
 
     def test_thirty_days_is_few_and_thirty_one_is_not(self):
         # Sold out on its 30th and on its 31st day in stock: the day it sells out is a day in stock.
         for last, few in (("2026-08-30", 1), ("2026-08-31", 0)):
             out = self.order(items={"ONE": dict(self.TEE, style="ONE", stock=[("2026-08-01", 5)], sales=[(last, 5)])})
             self.assertEqual(self.styles(out)["ONE"]["fewDays"], few, last)
-            self.assertEqual(out["baseNote"] is not None, bool(few), last)
+            self.assertEqual("in stock for 30 days or less" in out["baseNote"], bool(few), last)
 
     def test_the_input_line_says_how_the_base_is_made(self):
         said = {i["name"]: i["value"] for i in self.order()["inputs"]}["Base for a full season"]

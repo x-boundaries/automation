@@ -1014,20 +1014,22 @@
       (readyOn === null ? "" : " From about " + dayWords(readyOn) + " this page gives " + target + " for every channel by itself.");
   }
   /* The line right under the figure, about the sales it starts from. The card shows it; it is also in the copied draft,
-   * both Excel files and what Ask Claude reads. The new book: how much of the base comes from items with few days in stock,
-   * the one group the test against later weeks still found too high (#292 row 175); null when there are none.
+   * both Excel files and what Ask Claude reads. The new book: not to order from it yet, because the check on weeks that played
+   * no part in choosing the rule did not prove it (#292 row 175); that part goes when a later check does. Then how much of
+   * the base comes from items with few days in stock, the group the tests found too high most often.
    * few: { items, units } of them; units: the whole base. */
   function baseLine(base, few, units) {
     if (base.source === "AC1") return "This is the shops' order only, from their sales in " + base.season + ". The online shops sell from the same stock and open orders, so all channels together may need more.";
-    if (!few.items) return null;
+    var open = "This figure is worked out in a new way that still has to be checked against the sales of later weeks. Do not order from it yet.";
+    if (!few.items) return open;
     var one = few.items === 1, n = function (v) { return Math.round(v).toLocaleString("en-SG"); };
-    return n(few.items) + (one ? " item here was" : " items here were") + " in stock for " + DEFAULTS.baseFewDays + " days or less in " + base.season + ". " + (one ? "It is " : "They are ") + n(few.units) + " of the " + n(units) +
-      " units this order starts from, and that part can still be too high. Check " + (one ? "it" : "them") + " in Base by style before you order.";
+    return open + " " + n(few.items) + (one ? " item here was" : " items here were") + " in stock for " + DEFAULTS.baseFewDays + " days or less in " + base.season + ". " + (one ? "It is " : "They are ") + n(few.units) + " of the " + n(units) +
+      " units this order starts from, and that part can still be too high. Check " + (one ? "it" : "them") + " first, in Base by style.";
   }
   /* What an item would sell in a season of `span` days with stock on every day. What it sold stays as sold. The days without
    * stock, or still to come, are added at its own speed mixed with mixDays days at the usual speed of its brand and category:
-   * a few days in stock say little about a whole season. Of the rules tried on later weeks, this one kept both the
-   * items with few days in stock and the good sellers near what they really sold (#292 row 175). */
+   * a few days in stock say little about a whole season. On later weeks it put items with few days in stock less
+   * too high than their plain speed did, and did not put good sellers that were in stock all along too low (#292 row 175). */
   function wholeSeason(sold, days, span, usual, mixDays) {
     return sold + (span - days) * (sold + mixDays * usual) / (days + mixDays);
   }
