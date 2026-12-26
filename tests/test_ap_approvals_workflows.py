@@ -2095,6 +2095,9 @@ class BillSyncTests(unittest.TestCase):
                 self.assertEqual(self.filled(NOW_MS if what == "all as in the table" else NOW_MS + 15 * MINUTE, table), row["note"])
                 (write,) = self.round(dict(row, approve=True), pending, suppliers=[power], now_ms=NOW_MS + 45 * MINUTE).writes
                 self.assertEqual(account, json.loads(write["content"])["codes"]["account_code"])
+        # A code cleared again after the codes came in is filled in first, so the row does not open without it.
+        update = self.round(dict(came_in, account_code=""), pending, now_ms=NOW_MS + 15 * MINUTE).update(row_id)
+        self.assertEqual(("NO_SUPPLIER", "6100-000"), (update["status"], update.get("account_code")))
 
     def test_two_syncs_never_open_a_row_with_codes_nobody_saw(self) -> None:
         """#197 row 149: a slow sync read the row while it was empty. Its codes, of a table that was changed, come in while others open the row."""
