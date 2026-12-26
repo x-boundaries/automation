@@ -123,13 +123,17 @@
     return { shown: list.slice(0, FIRST_STYLES), more: rest.length, units: styles.some(function (s) { return s.need === null; }) ? null : rest.reduce(function (n, s) { return n + s.need; }, 0) };
   }
   /* orderWords(r) -> what an order suggestion says first: lead (the big figure) and notes (the lines right under it), and
-   * the same words for its Excel files, over their rows: sizesFile and stylesFile, { title, lines } or null for none. */
+   * the same words for its Excel files, over their rows: sizesFile and stylesFile, { title, lines } or null for none.
+   * The file by style holds the styles on the screen, so it also says how many are not in it (row 145). */
   function orderWords(r) {
     var n = function (v) { return Math.round(v).toLocaleString("en-SG"); }, need = r.totals.need;
     var lead = r.mix ? r.mix.lead : (need !== null ? "Order " + n(need) : "Target demand " + n(r.demand)) + " units for " + r.target;
-    var notes = [r.baseNote, r.mix && r.mix.note].filter(Boolean);
+    var notes = [r.baseNote, r.mix && r.mix.note].filter(Boolean), st = orderStyles(r.styles);
+    var left = !st.more ? null : st.units === null ? "This file holds the " + st.shown.length + " largest of " + n(r.styles.length) + " styles."
+      : "This file holds the " + st.shown.length + " styles with the most to order. The other " + n(st.more) + (st.more === 1 ? " style comes to " : " styles come to ") + n(st.units) + " units to order.";
+    var styleLines = [r.baseNote, left].filter(Boolean);
     return { lead: lead, notes: notes, sizesFile: notes.length ? { title: lead, lines: notes } : null,
-      stylesFile: r.baseNote ? { title: "Order for " + r.target + ", by style", lines: [r.baseNote] } : null };
+      stylesFile: styleLines.length ? { title: "Order for " + r.target + ", by style", lines: styleLines } : null };
   }
   // The class of row i of a table of sizes: a row after the first ones of a long list hides until Show all.
   function rowCls(rows, i) { return isLong(rows) && i >= FIRST_ROWS ? ' class="older"' : ""; }
@@ -204,7 +208,7 @@
       var p = period(sizePeriods(d), s0.period), S = sizeRows(d, s0, "size", sizeFilter(s0, "size"), p), C = sizeRows(d, s0, "colour", sizeFilter(s0, "colour"), p), all = sizeRows(d, s0, "item", sizeFilter(s0), p);
       var topS = S.rows.filter(function (r) { return attrReal(r.key); }).sort(byUnits)[0], topC = C.rows.filter(function (r) { return attrReal(r.key); }).sort(byUnits)[0];
       var who = s0.style ? s0.styleName || s0.style : s0.brand ? nice(s0.brand) : "All brands", what = who + (s0.category ? ", " + nice(s0.category).toLowerCase() : "") + (s0.gender ? ", " + genderWord(s0.gender).toLowerCase() : "");
-      var chanLine = p.season ? "all channels (the old AutoCount did not record the channel)" : chanWords(s0);
+      var chanLine = p.season ? "the shops only (the old AutoCount holds no online or wholesale sales)" : chanWords(s0);
       var head = s0.size && s0.colour ? what + ": " + nf(all.total) + " units in " + attrWord("size", s0.size) + ", " + attrWord("colour", s0.colour).toLowerCase() + "."
         : s0.size && topC ? what + " in size " + s0.size + ": " + attrWord("colour", topC.key).toLowerCase() + " sold most."
         : s0.colour && topS ? what + " in " + attrWord("colour", s0.colour).toLowerCase() + ": size " + topS.key + " sold most."
@@ -230,7 +234,7 @@
       return '<div class="calm-head"><h2 class="calm-headline sum-lead">' + esc(head) + '</h2><p class="calm-line">' + esc(line) + "</p></div>" +
         (S.rows.length || C.rows.length ? '<div class="sz-two"><div' + (s0.size ? ' class="picked"' : "") + "><h3>Sizes" + (s0.colour ? " in " + esc(attrWord("colour", s0.colour).toLowerCase()) : "") + '</h3><p class="small muted">Smallest to largest. Press a size to see its colours.</p><div class="sz-run">' + run + "</div>" + rest(S.rows, sAll, sR, "szS", "sizes") + "</div>" +
           "<div" + (s0.colour ? ' class="picked"' : "") + "><h3>Colours" + (s0.size ? " in size " + esc(s0.size) : "") + '</h3><p class="small muted">Most sold first. Press a colour to see its sizes.</p><div class="cls">' + cols + "</div>" + rest(C.rows, cAll, cR, "szC", "colours") + "</div></div>" : '<p class="empty">Pick another period, or clear a filter.</p>') +
-        howBox("Units = pieces sold on sales documents, less returns; free gifts are not counted. " + (p.season ? "This season comes from the old AutoCount (AC1), as sold, for all channels." : "These days come from the new AutoCount (AC2) sales lines.") + " The two books are never added together. Sizes and colours are as filled in on the item in AutoCount, so one colour spelt two ways shows as two colours.") +
+        howBox("Units = pieces sold on sales documents, less returns; free gifts are not counted. " + (p.season ? "This season comes from the old AutoCount (AC1), as sold, for the shops only." : "These days come from the new AutoCount (AC2) sales lines.") + " The two books are never added together. Sizes and colours are as filled in on the item in AutoCount, so one colour spelt two ways shows as two colours.") +
         gridHtml(all, s0) + (s0.style ? "" : stylesHtml(all, s0)) + seasonsHtml(d, s0) + splitHtml(d, s0);
     }
     // Size by colour from the item rows of the same rule; its total must be the total above, or no table shows.
@@ -290,7 +294,7 @@
       function book(src, words) { var l = ss.filter(function (s) { return s.source === src; }); return l.length ? '<tr class="book"><td colspan="' + n + '">' + words + "</td></tr>" + l.map(line).join("") : ""; }
       var old = ss.filter(function (s) { return s.source === "AC1"; }), first = old.length ? old[old.length - 1].months[0].month : "";
       return '<div class="split">' + tbar("Season by season", segHtml("data-hist", [["size", "Sizes"], ["colour", "Colours"]], by, "Columns")) + '<div class="scroll"><table id="szSeasons" class="pin1"><thead><tr><th data-nosort>Season</th>' + keys.map(function (k) { return '<th class="n" data-nosort>' + esc(attrWord(by, k)) + "</th>"; }).join("") + (more > 0 ? '<th class="n" data-nosort>' + more + " others</th>" : "") + '<th class="n" data-nosort>Total</th></tr></thead><tbody>' +
-        book("AC2", "New AutoCount <span>since " + dayWords(TS.dayIso(d.btModel.dataFrom)) + ", " + esc(s0.channelLabel) + "</span>") + book("AC1", "Old AutoCount <span>before that, all channels. The history starts in " + esc(first ? HM.monthLabel(first) : "") + ".</span>") + "</tbody></table></div>" +
+        book("AC2", "New AutoCount <span>since " + dayWords(TS.dayIso(d.btModel.dataFrom)) + ", " + esc(s0.channelLabel) + "</span>") + book("AC1", "Old AutoCount <span>before that, the shops only. The history starts in " + esc(first ? HM.monthLabel(first) : "") + ".</span>") + "</tbody></table></div>" +
         howBox("The two AutoCount books are shown apart and never added together. A month that is missing has no figure; it is not 0.") + notesList(h.notes.slice(2)) + "</div>";
     }
     function splitHtml(d, s0) {
