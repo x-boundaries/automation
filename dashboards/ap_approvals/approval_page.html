@@ -444,6 +444,14 @@ td.act .under { max-width: 230px; }
     const creditor = (/sends this bill to creditor (\S+?),/.exec(note) || [])[1] || '';
     return { reason, reg, sender: sender.replace(/\.$/, ''), creditor };
   }
+  // When does a bill open whose supplier is in the table by now? Sync fills in the codes first and opens the bill one run later.
+  // '' = its supplier-table row is still missing or has to be changed.
+  function opensWhen(r, hits) {
+    const note = String(r.note || ''), ticked = r.approve || r.undo;
+    if (!ticked && /^Supplier found \(.*\) at /.test(note)) return 'Nothing to add. Approve opens at the next sync, within about 15 minutes.';
+    if (!note.startsWith('Supplier found (') && !(state.lists && hits.length === 1 && !supProblem(hits[0]))) return '';
+    return (ticked ? 'Then' : 'Nothing to add.') + ' Approve opens after two syncs, within about 30 minutes.';
+  }
   // A code's problem against the Lists tab, or ''.
   function codeProblem(name, value) {
     const l = state.lists;
@@ -604,13 +612,21 @@ td.act .under { max-width: 230px; }
     const l = state.lists, item = l && (name === 'creditor_code' ? l.creditor[value] : name === 'account_code' ? l.account[value] : l.tax[value]);
     return el('span', { class: 'code-line' }, [CODE_NAMES[name] + ' ', value ? raw(value) : 'empty', item && item.name ? ' \u00b7 ' + item.name : '']);
   }
-  // The sync's note names the codes a row was sent with when they were not the row's ("account_code 6200-000 and tax_code
-  // TX 9": a code may hold a space). Those that still differ are shown.
+  // The sync's note names codes that are not the row's: those it was sent with, or those of the supplier table ("account_code
+  // 6200-000 and tax_code TX 9": a code may hold a space). Those that still differ are shown.
   const NEXT_SENT_CODE = new RegExp(' and (?=(?:' + Object.keys(CODE_NAMES).join('|') + ') )');
-  function sentCodes(r) {
-    const said = / It was sent with (.+), not with what this row shows now\.$/.exec(r.note || '');
-    const other = !said ? [] : said[1].split(NEXT_SENT_CODE).map((part) => [part.split(' ', 1)[0], part.slice(part.indexOf(' ') + 1)])
+  function otherCodes(r, said) {
+    return !said ? [] : said[1].split(NEXT_SENT_CODE).map((part) => [part.split(' ', 1)[0], part.slice(part.indexOf(' ') + 1)])
       .filter(([name, value]) => CODE_NAMES[name] && value !== r[name]);
+  }
+  // The codes of a waiting invoice, and those that the supplier table has instead: read before Approve is pressed.
+  function postsTo(r) {
+    if (!r.bill) return [el('span', { class: 'muted', text: 'No codes to set here' })];
+    const other = otherCodes(r, / The supplier table says (.+?)\.(?= Approve works once |$)/.exec(r.note || ''));
+    return CODES.map((n) => codeLine(n, r[n])).concat(!other.length ? [] : under([pill('The supplier table has another code', 'warn')].concat(other.map(([name, value]) => codeLine(name, value)))));
+  }
+  function sentCodes(r) {
+    const other = otherCodes(r, / It was sent with (.+), not with what this row shows now\.$/.exec(r.note || ''));
     return !other.length ? null : under([pill('Sent with other codes', 'warn')].concat(other.map(([name, value]) =>
       el('span', { class: 'code-line' }, [codeLine(name, value), 'The row now shows ', r[name] ? raw(r[name]) : 'no code']))));
   }
@@ -675,20 +691,20 @@ td.act .under { max-width: 230px; }
   function noSupPanel(g) {
     if (!g.noSup.length) return null;
     const rows = g.noSup.filter(shown).map((r) => {
-      const f = noSupplierFacts(r), acts = [];
+      const f = noSupplierFacts(r), acts = [], hits = state.sup ? supplierHits(state.sup, r.source, [f.reg, f.sender]) : [], opens = opensWhen(r, hits);
       if (r.approve || r.undo) acts.push(pill('Box ticked', 'crit'), under(['A tick here does nothing: clear it in the Sheet.']));
-      if (state.sup && f.reason !== 'creditor_missing') acts.push(btn('Add to supplier table', Object.assign({ 'data-addsup': r.row_id }, needsLists()), 'primary'));
+      if (opens) acts.push(under([opens]));
+      else if (state.sup && f.reason !== 'creditor_missing') acts.push(btn('Add to supplier table', Object.assign({ 'data-addsup': r.row_id }, needsLists()), 'primary'));
       else if (state.sup && f.reason === 'creditor_missing') {
-        const hits = supplierHits(state.sup, r.source, [f.reg, f.sender]);
         if (hits.length === 1) acts.push(btn('Change the creditor', Object.assign({ 'data-editsup': String(hits[0].row_number) }, needsLists())));
         acts.push(under(['Or ask accounts to create creditor ' + (f.creditor || '?') + ' in AutoCount.']));
       }
       return el('tr', { 'data-row': r.row_id }, [who(r), dueCell(r), td('What is missing', [raw(r.note || '\u2014', 'note')], 'wide'), checkCell(r), amountCell(r), td('', acts, 'act')]);
     });
-    return panel('noSup', 'No matching supplier', 'These bills cannot be approved yet. Add a supplier-table row for each. ' + countWords(rows.length, g.noSup.length, 'bill'), null, [
+    return panel('noSup', 'No matching supplier', 'These bills cannot be approved yet. Add a supplier-table row where one is missing. ' + countWords(rows.length, g.noSup.length, 'bill'), null, [
       rows.length ? table('noSupTable', 'nosup', [['Supplier and invoice'], ['Due'], ['What is missing'], ['To check'], ['Total (S$)', 'n'], ['Next step']], rows) : empty('No bill here matches the filters.'),
       how(['A bill lands here when no supplier-table row matches it, or when the row names a creditor that AutoCount does not have. Add the row, or ask accounts to create the creditor in AutoCount.',
-        'The bill moves to Waiting for approval at the next sync, within about 15 minutes.'])]);
+        'Then the next sync fills in the codes, and the sync after it moves the bill to Waiting for approval: two syncs, within about 30 minutes.'])]);
   }
 
   function hiddenWords(n) { return 'A filter hides ' + n + ' more ' + (n === 1 ? 'invoice' : 'invoices') + ' ready to approve. Approve all leaves ' + (n === 1 ? 'it' : 'them') + ' out.'; }
@@ -703,8 +719,7 @@ td.act .under { max-width: 230px; }
       const approve = btn('Approve', { 'data-approve': r.row_id, 'aria-label': 'Approve ' + labelOf(r) }, 'primary');
       if (blocked) approve.setAttribute('data-blocked', '1');
       rows.push(el('tr', { 'data-row': r.row_id, class: open ? 'has-open' : '' }, [who(r), dueCell(r),
-        td('Posts to', r.bill ? CODES.map((n) => codeLine(n, r[n])).concat(!locked ? btn(open ? 'Close codes' : 'Change codes', { 'data-codes': r.row_id, 'data-fk': 'codes-' + r.row_id, 'aria-expanded': String(Boolean(open)) }, 'lnk') : null)
-          : [el('span', { class: 'muted', text: 'No codes to set here' })], 'wide'),
+        td('Posts to', postsTo(r).concat(r.bill && !locked ? btn(open ? 'Close codes' : 'Change codes', { 'data-codes': r.row_id, 'data-fk': 'codes-' + r.row_id, 'aria-expanded': String(Boolean(open)) }, 'lnk') : null), 'wide'),
         checkCell(r), amountCell(r), td('', [approve, blocked ? under([why], 'c') : null], 'act')]));
       if (open) rows.push(codeRow(r, span));
     });
@@ -713,7 +728,7 @@ td.act .under { max-width: 230px; }
         : r.approve && tickUsedUp(r) ? [pill('Not sent', 'crit'), raw(r.note)]
           : r.approve ? [pill('Approved', 'ok'), r.note && r.note.startsWith(NOTE_NOT_SENT) ? raw(r.note) : 'Waiting for the next sync, within about 15 minutes.']
             : [pill('Undo ticked', 'warn'), 'Undo does nothing on a waiting invoice: clear it in the Sheet.'];
-      rows.push(el('tr', { 'data-row': r.row_id }, [who(r), dueCell(r), td('Posts to', r.bill ? CODES.map((n) => codeLine(n, r[n])) : [el('span', { class: 'muted', text: 'No codes to set here' })], 'wide'), checkCell(r), amountCell(r), td('', [s[0], under([s[1]])], 'act')]));
+      rows.push(el('tr', { 'data-row': r.row_id }, [who(r), dueCell(r), td('Posts to', postsTo(r), 'wide'), checkCell(r), amountCell(r), td('', [s[0], under([s[1]])], 'act')]));
     });
     const ok = g.approvable.filter(shown), hidden = g.approvable.length - ok.length;
     ui.drawn = { ids: ok.map((r) => r.row_id), hidden };
@@ -1009,7 +1024,7 @@ td.act .under { max-width: 230px; }
       }
       return { kind: 'good', title: (rowNumber ? 'Supplier-table row ' + target + ' changed.' : 'Added to the supplier table.'),
         detail: v.supplier_label + ': creditor ' + v.creditor_code + ', account ' + v.account_code + ', tax ' + v.tax_code
-          + '. Matching bills move to Waiting at the next sync, within about 15 minutes.' };
+          + '. Matching bills without codes get these at the next sync and move to Waiting at the sync after it, within about 30 minutes.' };
     });
     if (unsure.length) {
       ask('Are these different suppliers?', 'This row matches by ' + v.match_value + '. A bill that also carries a match value below would match two rows, and two matching rows stop the bill. Only save if they are two different suppliers.',

@@ -508,16 +508,20 @@ function sbToPlace(readings, rows, startDate, limit, suppliers, nowMs) {
 // Their saved readings are looked at before a new bill is placed. Finished rows keep their old name for good. The one of a finished
 // row is looked at only when its row_id does not say whose bill it is: the name in it may have been typed there. What is left out
 // takes no bill. The day of a file (its `tag`) is that of its latest bill, so a row of an earlier day may be about another one.
+// A finished row whose file was saved again is always looked at when its supplier is in the table no more: only its reading says
+// who that is today. `drive` is the list of the shared drive: which file holds which content now.
 const sbNameLost = (cells, names) => !names.has(cells.supplier) && cells.status !== 'NO SUPPLIER';
-function sbToLookUp(rows, suppliers, toPlace, nowMs) {
+function sbToLookUp(rows, suppliers, toPlace, drive, nowMs) {
   if (!toPlace.length) return [];
   const names = new Set(suppliers.map((s) => s.supplier));
   // 'undated' sorts after every day.
   const latest = toPlace.map((r) => r.tag).sort().pop();
   const mayTake = (cells) => sbText(cells.invoice_date).replace(/-/g, '') <= latest;
   const unsure = (cells) => sbSoonFinished(cells, nowMs) && mayTake(cells) && !sbAbout(cells, names).supplier;
+  const again = new Set(drive.filter((f) => toPlace.some((r) => r.md5 === f.md5Checksum)).map((f) => f.id));
+  const savedAgain = (cells) => sbSoonFinished(cells, nowMs) && !names.has(sbAbout(cells, names).supplier) && sbReadFiles(cells.read_files).some((f) => again.has(f.file_id));
   const filesOf = (test) => rows.filter(({ cells }) => sbText(cells.row_id) && test(cells)).flatMap(({ cells }) => sbReadFiles(cells.read_files));
-  const asked = new Map([...filesOf((cells) => !sbIsFinished(cells, nowMs) && sbNameLost(cells, names)), ...filesOf(unsure).slice(-SB_LOOK_BACK)]
+  const asked = new Map([...filesOf((cells) => !sbIsFinished(cells, nowMs) && sbNameLost(cells, names)), ...filesOf(unsure).slice(-SB_LOOK_BACK), ...filesOf(savedAgain)]
     .map((f) => [f.md5, { md5: f.md5, reading_id: f.reading_id, look_up: true }]));
   for (const { md5 } of toPlace) asked.delete(md5);
   return [...asked.values()];
@@ -564,13 +568,16 @@ function sbPlace(newReadings, older, sheetRows, suppliers, files, drive, startDa
   // Nor does it take the bill of another name, also when the table does not know that name: nobody would hear of it.
   const isOther = (row, head) => Boolean(aboutOf(row) && sbName(nameOf(row)) && sbName(head.cells.supplier)) && sbName(nameOf(row)) !== sbName(head.cells.supplier);
   const asked = new Map();
+  // When a reading of a finished row prints the row's own name, only such readings say whose bill it is: the row may hold a copy
+  // of another supplier's bill too.
   const supplierOf = (row) => {
     const name = nameOf(row);
     if (row.isNew || !sbNameLost({ ...row.cells, supplier: name }, names)) return name;
     if (!asked.has(row.cells.row_id)) {
       const copies = copiesOf(row);
-      const printed = !sbText(name) || copies.some(({ form }) => sbText(form.supplier_name) === sbText(name));
-      asked.set(row.cells.row_id, sbRowSupplier(copies, sbKey(row.before.invoice_no), suppliers) || (printed ? name : null));
+      const own = copies.filter(({ form }) => sbText(form.supplier_name) === sbText(name));
+      asked.set(row.cells.row_id, sbRowSupplier(aboutOf(row) && own.length ? own : copies, sbKey(row.before.invoice_no), suppliers)
+        || (!sbText(name) || own.length ? name : null));
     }
     return asked.get(row.cells.row_id);
   };
@@ -593,10 +600,11 @@ function sbPlace(newReadings, older, sheetRows, suppliers, files, drive, startDa
   };
   // May this be a bill of the row's supplier at all? A supplier of the table is named by the table, any other one by the bill. A
   // name that is in the table no more may be this supplier's old one. In a finished row nobody would hear of a mistake, so there
-  // the printed name has to hold it.
+  // the readings of the row have to say so: they show the same supplier today, or print the same name when the table has none.
   const samePlace = (row, { supplier }, printedName) => {
     const name = nameOf(row);
     const [own, printed] = [sbName(name), sbName(printedName)];
+    if (aboutOf(row) && own && !names.has(name)) return supplier ? supplierOf(row) === supplier.supplier : !printed || copiesOf(row).some(({ form }) => sbName(form.supplier_name) === printed);
     if (row.cells.status === 'NO SUPPLIER' || aboutOf(row)) return !own || !printed || printed.includes(own);
     const now = supplierOf(row);
     if (supplier && now === null) return false;
