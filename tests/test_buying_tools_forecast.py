@@ -418,9 +418,26 @@ class StockAndOrderTests(unittest.TestCase):
             self.assertEqual((out["base"]["season"], out["base"]["source"], out["base"]["running"], out["base"]["heldDays"]), ("27SS", "AC2", True, 91), channels)
         stores = [self.order({"target": "28SS", "channels": SHOPS}, raw=raw)["base"] for raw in (before, after)]
         self.assertEqual([(b["season"], b["source"]) for b in stores], [("26SS", "AC1"), ("27SS", "AC2")])
+        # 29SS can start from 28SS or from 27SS. The page names the day of 27SS, which comes a year sooner.
+        for raw in (None, before):
+            for channels, why in ((None, self.NO_CHANNEL % "29SS"), (["marketplace"], self.NO_CHANNEL % "29SS"), (["jbm_pos"], self.ONE_SHOP)):
+                self.assertEqual(self.order({"target": "29SS", "channels": channels}, raw=raw)["reason"], why + ready.replace("28SS", "29SS"), channels)
+        base = self.order({"target": "29SS", "channels": None}, raw=after)["base"]
+        self.assertEqual((base["season"], base["source"], base["heldDays"]), ("27SS", "AC2", 91))
         # The season that 27SS starts from is over, so it never gets a figure for every channel and no day is named.
         for raw in (None, self.held_to("2026-09-30")):
             self.assertNotIn("From about", self.order({"target": "27SS", "channels": None}, raw=raw)["reason"])
+
+    def test_no_day_is_promised_to_wholesale_while_it_has_no_stock_place(self):
+        # Without a stock place its order stays n/a, also when the new book holds enough. Row 138 of #292 links one.
+        before, after = self.held_to("2027-05-01"), self.held_to("2027-05-02")
+        for target in ("28SS", "29SS"):
+            for raw in (None, before):
+                self.assertEqual(self.order({"target": target, "channels": ["other"]}, raw=raw)["reason"], self.NO_CHANNEL % target, target)
+            out = self.order({"target": target, "channels": ["other"]}, raw=after)
+            self.assertEqual((out["available"], out["stockCounted"], out["totals"]["need"]), (True, False, None), target)
+        # Picked with a channel that has a stock place, there will be an order, so the day is named.
+        self.assertIn(" From about 2 May 2027 ", self.order({"target": "28SS", "channels": ["marketplace", "other"]}, raw=before)["reason"])
 
     def test_july_in_the_new_book_does_not_move_an_order_that_starts_from_the_old_one(self):
         # Both books hold July 2026. A season comes from one book, so those rows are never counted on top.

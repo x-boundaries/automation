@@ -1003,7 +1003,7 @@
   }
   function dayWords(day) { var d = dayIso(day); return +d.slice(8) + " " + MONTHS[+d.slice(5, 7) - 1] + " " + d.slice(0, 4); }
   /* Why there is no figure when only the old book holds a base season and the pick is not what it holds. oneShop: only
-   * shops are picked, not all of them. readyOn: the day the new book holds enough of a newer season, or null. */
+   * shops are picked, not all of them. readyOn: the first day the new book holds enough of a newer season, or null. */
   function oldBookReason(model, target, season, oneShop, readyOn) {
     var of = season + " (" + seasonWords(season) + ")", from = dayIso(model.dataFrom);
     return (oneShop
@@ -1063,11 +1063,12 @@
       else if (held > 0 && held >= minShare * span) base = { season: bs, source: "AC2", from: lo, to: hi, span: span, held: held, running: true };
       else if (a1) oldOnly = oldOnly || bs;
       else skipped.push(bs + (held ? " (AC2 holds " + held + " of " + span + " days)" : " (no AC2 days" + (ac1 ? ", AC1 incomplete or missing" : ", AC1 not loaded") + ")"));
-      // Not a base yet, but the new book will hold enough of it: the first such day.
-      if (!base && readyOn === null && half > Math.min(model.dataTo, state.closeDay) && half <= sp2.to) readyOn = half;
+      // Not a base yet, but the new book will hold enough of it. The seasons go back in time, so the last day found is the first to come.
+      if (!base && half > Math.min(model.dataTo, state.closeDay) && half <= sp2.to) readyOn = half;
     }
     if (!base && oldOnly) {
-      result.reason = oldBookReason(model, target, oldOnly, onlyShops, readyOn);
+      // A pick without a stock place (wholesale, #292 row 138) gets no order on that day either, so no day is named.
+      result.reason = oldBookReason(model, target, oldOnly, onlyShops, sp.counted ? readyOn : null);
       return result;
     }
     if (skipped.length) result.notes.push("Base seasons passed over: " + skipped.join("; ") + ".");
