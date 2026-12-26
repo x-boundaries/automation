@@ -65,6 +65,18 @@
         { creditor_code: "400-E002", account_code: "6100-000", tax_code: "TX-9" })
     ];
   }
+  // Bills whose supplier is in the table by now, between the two syncs that open them (#197 row 152).
+  function foundRows() {
+    var at = " at 2026-12-24T10:00:00+08:00: check the codes. Approve works once the status is WAITING, at the next sync (within about 15 minutes).";
+    return [HEAD.slice(),
+      bill("courier-fake0000000011", "Example Courier", "EC-0011", "21.80", "NO_SUPPLIER", { note: "Supplier found (Example Courier)" + at }),
+      bill("courier-fake0000000012", "Example Courier", "EC-0012", "21.80", "NO_SUPPLIER", { approve: true, note: "Supplier found (Example Courier)" + at }),
+      bill("courier-fake0000000013", "Example Courier", "EC-0013", "21.80", "NO_SUPPLIER",
+        { approve: true, note: "Supplier found (Example Courier), but a box is ticked: clear Approve and Undo. The row opens two syncs later, within about 30 minutes." }),
+      bill("courier-fake0000000014", "Example Courier", "EC-0014", "21.80", "NO_SUPPLIER", { note: NO_MAPPING }),
+      bill("town_council-fake00015", "Example Town Council", "TC-0015", "80.00", "NO_SUPPLIER", { note: NO_MAPPING })
+    ];
+  }
   // A bill whose last tick the sync refused, still ticked and with its tick just cleared in the Sheet (#197 row 9), and
   // one whose stored file could not be read once (its tick stands).
   var USED = "Not sent for posting: tax_code ZZ is not an AutoCount purchase tax code. This tick is not used again: clear"
@@ -198,6 +210,9 @@
     moved: { mix: true, sortOnWrite: true, steps: ["openCourier", "confirm"] },
     nocode: { mix: true, steps: ["formWithoutCodes"] },
     doubletap: { mix: true, steps: ["doubleTap"] },
+    found: { drive: [[file(ONE, "AP approvals")]], sheets: {} },
+    foundbad: { drive: [[file(ONE, "AP approvals")]], sheets: {}, badSup: true },
+    foundnolists: { drive: [[file(ONE, "AP approvals")]], sheets: {}, broken: "Lists" },
     usedtick: { drive: [[file(ONE, "AP approvals")]], sheets: {} },
     usedraced: { drive: [[file(ONE, "AP approvals")]], sheets: {}, steps: ["raceUsed"] }
   };
@@ -207,6 +222,7 @@
   Object.keys(S).filter(function (k) { return S[k].mix; }).forEach(function (k) {
     S[k].drive = [[file(ONE, "AP approvals")]]; S[k].sheets = {}; S[k].sheets[ONE] = mixRows(); S[k].now = "2026-12-24T23:50:00+08:00";
   });
+  ["found", "foundbad", "foundnolists"].forEach(function (k) { S[k].sheets[ONE] = foundRows(); });
   S.usedtick.sheets[ONE] = usedRows();
   S.usedraced.sheets[ONE] = usedRows();
   S.notabs.sheets[ONE] = demoRows();
