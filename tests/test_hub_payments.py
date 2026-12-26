@@ -94,6 +94,7 @@ class Reports(Files):
     ONLY_REPORT, TWICE, ALL_BACK = "ONLY-REPORT", "LAZADA-2026-09-02", "ALL-BACK"
 
     def __init__(self):
+        self.only_net = []  # (number, day, net sale): Shopee orders without amounts, for which AutoCount's net sale is used
         self.waiting = []  # (number, day, status, the buyer's shipping): Shopee orders that the report has without a payout
         super().__init__()
         self.net["payment_reports"] = self.reports()
@@ -132,6 +133,7 @@ class Reports(Files):
                 orders.append(self.order(platform, self.ALL_BACK, "2026-10-21", "Returned", [1090, 0, 0, 0, 0, 0, -1090, 0, 0]))
             if platform == SHOP:
                 orders += [self.order(SHOP, *w[:3], [w[3], 0, 0, 0, 1308, 0, 0, 0], unpaid=w[3]) for w in self.waiting if w[1][:7] == ym]
+                orders += [self.order(SHOP, *n[:2], "Completed", [0] * 8, -n[2], "no amounts in SiteGiant's report after the return time") for n in self.only_net if n[1][:7] == ym]
             months.append(self.block(ym, platform, columns, orders, twice, m["figure"][0] + m["figure"][2]))
         return {"version": 1, "gst_percent": 9, "not_included": ["Shopee and Lazada ads", "campaign and marketing packages", "Lazada's programme fee", "vouchers that are repaid to the platform"], "months_missing": [],
                 "order_columns": ["number", "day", "status", *STEPS, "why", "note", "amounts"], "months": months}
@@ -548,11 +550,25 @@ class OrdersWithoutAPayout(unittest.TestCase):
         self.assertNotIn("no payout yet", plain(cancelled))
         self.assertNotIn(self.SAYS, plain(cancelled))
         back = plain(self.fx.ask(dict(OCT, fn="html", sel={"tab": "columns", "query": self.fx.ALL_BACK, "open": {"o|find|Lazada|" + self.fx.ALL_BACK: True}}))[0])
-        self.assertIn("Reversal Item Price -10.90 Refund, comes off the sale", back)
+        self.assertIn("Reversal Item Price -10.90 Refund, part of the sale", back)
         self.assertNotIn("no payout yet", back, "it came back, so it does not wait for one")
         sheet = next(f for f in files if f["name"] == "Shopee orders")
         why = [c["label"] for c in sheet["columns"]].index("Why")
         self.assertEqual({r[0]["v"]: r[why] and r[why]["v"] for r in sheet["rows"]}["WAITS-ONE"], "SiteGiant has no payout for it yet")
+
+    def test_an_order_that_autocounts_net_sale_is_used_for_does_not_wait_for_a_payout(self):
+        """It has no amounts either, but its net sale is settled."""
+        self.fx.wait("WAITS-ONE", "2026-10-25")
+        self.fx.only_net.append(("ONLY-NET", "2026-10-26", 5450))
+        self.fx.net["payment_reports"] = self.fx.reports()
+        key = "o|find|Shopee|ONLY-NET"
+        page, waits, files = self.fx.ask(dict(OCT, fn="html", sel={"tab": "columns", "query": "ONLY-NET", "open": {key: True}}), dict(OCT, fn="html", sel={"tab": "columns", "query": "WAITS"}), dict(OCT, fn="file"))
+        self.assertIn("no payout yet", plain(waits))
+        self.assertNotIn("no payout yet", plain(page))
+        self.assertIn("Net sale with GST 54.50", opened(page, key))
+        sheet = next(f for f in files if f["name"] == "Shopee orders")
+        why = [c["label"] for c in sheet["columns"]].index("Why")
+        self.assertIn("no amounts in SiteGiant's report", {r[0]["v"]: r[why] and r[why]["v"] for r in sheet["rows"]}["ONLY-NET"])
 
     def test_an_order_of_last_month_with_an_invoice_of_this_one_is_in_the_report_too(self):
         self.fx.wait("OVER-THE-MONTH", "2026-09-30", invoiced="2026-10-01")
@@ -606,14 +622,14 @@ class SiteGiantsColumns(unittest.TestCase):
         saved = {r[0]["v"]: r[2]["v"] for r in sheet["rows"]}
         steps = defaultdict(int)
         for (name, step, sign), total in zip(m["columns"], m["totals"]):
-            self.assertEqual(told[name].endswith(", comes off"), sign < 0, name)
+            self.assertEqual(told[name].endswith(", shown as a plus, comes off"), sign < 0, name)
             self.assertEqual((shown[name], saved[name]), (told[name], told[name]))
-            steps[step] -= -total if told[name].endswith(", comes off") else total
+            steps[step] -= -total if told[name].endswith(", shown as a plus, comes off") else total
         for step in ("fees", "affiliate", "shipping", "other"):
             self.assertEqual(steps[step], next(s["cents"] for s in m["steps"] if s["step"] == step), step)
-        self.assertEqual(told["Reverse Shipping Fee (SGD)"], "Shipping, comes off")
-        self.assertIn("Reverse Shipping Fee (SGD) 3.00 Shipping, comes off", opened(page, "o|find|Shopee|SHOPEE-2026-10-03"))
-        says = "Shopee shows what comes off the payout without a minus. Those columns say \"comes off\"."
+        self.assertEqual(told["Reverse Shipping Fee (SGD)"], "Shipping, shown as a plus, comes off")
+        self.assertIn("Reverse Shipping Fee (SGD) 3.00 Shipping, shown as a plus, comes off", opened(page, "o|find|Shopee|SHOPEE-2026-10-03"))
+        says = "Columns marked \"shown as a plus, comes off\" have no minus in Shopee's report. All others have their own sign."
         self.assertIn(says, plain(page))
         self.assertIn(says, json.dumps(sheet, ensure_ascii=False).replace('\\"', '"'))
         self.assertNotIn("comes off\"", json.dumps(next(f for f in files if f["name"] == "Lazada columns")).replace('\\"', '"'))
@@ -882,7 +898,7 @@ class ExcelAndAskClaude(unittest.TestCase):
                 self.assertNotIn(o[0], text)
         self.assertEqual([p["platform"] for p in snap["platforms"]], [SHOP, LAZ])
         self.assertEqual([x["sgd"] for x in snap["platforms"][0]["lines"] if x["line"] == "Payout in SiteGiant's report"], [lines_of(v)["payout"]["cells"][0] / 100])
-        self.assertIn({"column": "Service Fee (SGD)", "total_sgd": next(c["total"] for c in v["parts"][0]["columns"] if c["name"] == "Service Fee (SGD)") / 100, "counts_as": "Fees, comes off"}, snap["platforms"][0]["columns"])
+        self.assertIn({"column": "Service Fee (SGD)", "total_sgd": next(c["total"] for c in v["parts"][0]["columns"] if c["name"] == "Service Fee (SGD)") / 100, "counts_as": "Fees, shown as a plus, comes off"}, snap["platforms"][0]["columns"])
         self.assertIn("Lazada's programme fee", snap["not_in_it"])
 
     def test_words_from_a_file_stay_words(self):
