@@ -341,7 +341,7 @@ class MemberGatewayCiTests(unittest.TestCase):
         self.assertEqual(len(kept_ids), len(kept))
         ran = []
         for leg in runner.full_offline_legs():
-            selected, problems = runner.leg_tests(kept, runner.FULL_OFFLINE_SHARDS, leg, "full-offline-regression")
+            selected, problems = runner.full_offline_leg_tests(kept, leg)
             self.assertEqual(problems, [], leg)
             self.assertTrue(selected, leg)
             ran.extend(test.id() for test in selected)
@@ -376,6 +376,37 @@ class MemberGatewayCiTests(unittest.TestCase):
             problems = legs((("mod_a",), ("mod_a.Alpha.test_a",)), leg)[1]
             self.assertIn("mod_a.Alpha.test_a is selected by more than one leg: [1, 2]", problems)
         self.assertIn("leg 1 of job-x selects no test", legs((("mod_z",),), 1)[1])
+
+    def _spread_legs(self, modules, shards):
+        runner = _load_full_suite_runner()
+        with mock.patch.object(runner, "FULL_OFFLINE_SHARDS", shards):
+            return [runner.spread_leg(module) for module in modules]
+
+    def test_a_new_module_goes_to_a_full_offline_leg_by_a_fixed_rule(self):
+        # #211 row 22: a new test file changes neither the runner nor the workflow, moves no other
+        # module, and new files spread over the legs instead of filling the last one.
+        runner = _load_full_suite_runner()
+        legs = runner.full_offline_legs()
+        self.assertEqual(legs, tuple(range(1, len(runner.FULL_OFFLINE_SHARDS) + 1)))
+        named = {selector.split(".", 1)[0] for selectors in runner.FULL_OFFLINE_SHARDS for selector in selectors}
+        new = ["test_hub_new_view_%d" % number for number in range(140)]
+        self.assertFalse(named & set(new))
+        tests = _fake_tests(*("%s.Case.test_new" % module for module in new), "test_member_sync.Case.test_new", "unittest.loader._FailedTest.test_gone")
+        where = {}
+        for leg in legs:
+            for test in runner.full_offline_leg_tests(tests, leg)[0]:
+                self.assertNotIn(test.id(), where)
+                where[test.id()] = leg
+        self.assertEqual(len(where), len(tests))
+        # A module a leg names stays there; the others go where the rule says, alone or together.
+        self.assertEqual(where["test_member_sync.Case.test_new"], 1)
+        for module in new:
+            self.assertEqual(where["%s.Case.test_new" % module], runner.spread_leg(module))
+        # Fixed numbers: a rule that differs per computer or run (hash()) would drop or repeat tests.
+        self.assertEqual([runner.spread_leg(module) for module in ("test_hub_words", "test_marketplace_match", "test_hub_tables")], [7, 6, 7])
+        counts = [list(where.values()).count(leg) for leg in legs]
+        self.assertGreater(min(counts), 0)
+        self.assertLess(max(counts), len(new) / 3)
 
     def test_leg_runner_runs_one_leg_and_fails_closed(self):
         runner = _load_full_suite_runner()
@@ -441,7 +472,7 @@ class MemberGatewayCiTests(unittest.TestCase):
             self.assertEqual(runner.main([flag, str(runner.full_offline_legs()[-1] + 1)]), 2)
             with mock.patch.object(runner.unittest.TestLoader, "discover", return_value=trivial):
                 self.assertEqual(runner.main([]), 0)
-                # No targeted module and no named-leg module contributed a test.
+                # No targeted module and none of the modules the legs name contributed a test.
                 self.assertEqual(runner.main([flag, str(runner.full_offline_legs()[-1])]), 2)
 
     def _run_fake_full_offline_leg(self, files, shards, leg):
@@ -472,20 +503,22 @@ class MemberGatewayCiTests(unittest.TestCase):
             "test_xb211_fake_a": case % ("a", "pass"),
             "test_xb211_fake_b": case % ("b", "self.fail('xb211 rest leg failure')"),
         }
-        shards = (("test_xb211_fake_a",),)
+        # The fixed rule gives the module neither leg names (b) to leg 2, the failed leg's.
+        shards = (("test_xb211_fake_a",), ())
+        self.assertEqual(self._spread_legs(("test_xb211_fake_b",), shards), [2])
         code, stdout, stderr = self._run_fake_full_offline_leg(files, shards, 1)
         self.assertEqual(code, 0, stdout)
         self.assertIn("leg 1 of 2 runs 1 of 2 test(s) in 1 module(s)", stdout)
         self.assertIn("skipped 1 test(s) in 1 module(s)", stdout)
         self.assertIn("Ran 1 test", stderr)
         self.assertIn('seconds per module, slowest first: {"test_xb211_fake_a": ', stdout)
-        # The rest leg runs every other test, and its failure fails the leg.
+        # A module no leg names runs in the leg the rule gives it, and its failure fails that leg.
         code, stdout, stderr = self._run_fake_full_offline_leg(files, shards, 2)
         self.assertEqual(code, 1)
-        self.assertIn("leg 2 of 2 (rest) runs 1 of 2", stdout)
+        self.assertIn("leg 2 of 2 runs 1 of 2", stdout)
         self.assertIn("xb211 rest leg failure", stderr)
         # A stale selector fails closed after the leg has run, so the log stays useful.
-        code, stdout, stderr = self._run_fake_full_offline_leg(files, (("test_xb211_fake_gone",),), 2)
+        code, stdout, stderr = self._run_fake_full_offline_leg(files, (("test_xb211_fake_gone",),), 1)
         self.assertEqual(code, 2)
         self.assertIn("Ran 2 tests", stderr)
         self.assertIn("failing closed", stdout)
@@ -501,7 +534,7 @@ class MemberGatewayCiTests(unittest.TestCase):
         )
         quick = "import unittest\n\n\nclass Quick(unittest.TestCase):\n    def test_quick(self):\n        pass\n"
         files = {"test_xb211_fake_targeted": quick, "test_xb211_fake_slow": slow, "test_xb211_fake_quick": quick}
-        code, stdout, _ = self._run_fake_full_offline_leg(files, (("test_xb211_fake_quick",),), 2)
+        code, stdout, _ = self._run_fake_full_offline_leg(files, (("test_xb211_fake_quick",), ("test_xb211_fake_slow",)), 2)
         self.assertEqual(code, 0, stdout)
         line = next(line for line in stdout.splitlines() if "seconds per module, slowest first: " in line)
         seconds = json.loads(line.split("slowest first: ", 1)[1])
@@ -534,7 +567,7 @@ class MemberGatewayCiTests(unittest.TestCase):
             "test_xb211_fake_c": fixtures % (1000, 2000, 4000, "pass", 8000, 16000),
         }
         with mock.patch.dict(sys.modules, {"xb211_fake_clock": clock}), mock.patch.object(time, "perf_counter", lambda: clock.now):
-            code, stdout, stderr = self._run_fake_full_offline_leg(files, (), 1)
+            code, stdout, stderr = self._run_fake_full_offline_leg(files, ((),), 1)
         self.assertEqual(code, 1, stdout)
         self.assertIn("xb211 class setup boom", stderr)
         self.assertIn("Ran 2 tests", stderr)
@@ -549,7 +582,7 @@ class MemberGatewayCiTests(unittest.TestCase):
             "test_xb211_fake_targeted": 'raise ImportError("xb211 targeted import boom")\n',
             "test_xb211_fake_remainder": "import unittest\n\n\nclass Remainder(unittest.TestCase):\n    def test_ok(self):\n        pass\n",
         }
-        code, stdout, stderr = self._run_fake_full_offline_leg(files, (), 1)
+        code, stdout, stderr = self._run_fake_full_offline_leg(files, ((),), 1)
         self.assertEqual(code, 2)
         self.assertIn("xb211 targeted import boom", stdout)
         self.assertIn("failing closed", stdout)
