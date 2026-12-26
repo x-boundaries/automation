@@ -12,8 +12,9 @@ What it promises:
 * An email is written only over a blank (nothing, or only spaces), once per
   customer and member, ever; the AutoCount child checks the blank again.
 * An email is taken back only when it is exactly the one written here and an
-  undo, void or unlink row proves the link was undone. A missing link proves
-  nothing, so a lost or replaced file takes nothing back.
+  undo, void or unlink row proves the link was undone since the run that wrote
+  it began. A missing link proves nothing, nor does an older row (the pair was
+  linked again before the email), so a lost or replaced file takes nothing back.
 * A save is never sent again. An unknown result is settled by reading.
 * The email itself is never kept: the record holds a salted fingerprint.
 
@@ -202,20 +203,24 @@ class Link:
 
 @dataclass(frozen=True)
 class Links:
-    """The links in use, and the pairs whose undo is on record."""
+    """The links in use, and the pairs whose undo is on record, each with
+    the time of the last one (UTC, as ``dl.ts``)."""
 
     in_use: Mapping[Pair, tuple[Link, ...]]
-    undone: frozenset[Pair]
+    undone: Mapping[Pair, str]
 
     def __repr__(self) -> str:
         return "Links()"
 
     @classmethod
-    def of(cls, links: Iterable[Link], undone: Iterable[Pair]) -> "Links":
+    def of(cls, links: Iterable[Link], undone: Iterable[tuple[str, str, str]]) -> "Links":
         in_use: dict[Pair, tuple[Link, ...]] = {}
         for link in links:
             in_use[link.pair] = in_use.get(link.pair, ()) + (link,)
-        return cls(in_use, frozenset(undone))
+        last: dict[Pair, str] = {}
+        for gid, key, at in undone:
+            last[gid, key] = max(at, last.get((gid, key), ""))
+        return cls(in_use, last)
 
 
 @contextmanager
@@ -244,16 +249,17 @@ def open_sync_ledger(root: str | Path, binding: Binding) -> Iterator[sqlite3.Con
         conn.close()
 
 
-def read_sync_links(root: str | Path, binding: Binding) -> tuple[list[Link], set[Pair]]:
-    """The sync's links in use, and every pair with a void or undo row."""
+def read_sync_links(root: str | Path, binding: Binding) -> tuple[list[Link], list[tuple[str, str, str]]]:
+    """The sync's links in use, and every void or undo row as ``(customer
+    GID, MemberNo key, time)``."""
 
     with open_sync_ledger(root, binding) as conn:
         links = [Link(gid, member_no, origin, code, created) for gid, member_no, _key, origin, code, created in sync.read_effective_links(conn, root)]
-        undone: set[Pair] = set()
+        undone: list[tuple[str, str, str]] = []
         if sync.attach_link_voids_read_only(conn, root):
-            undone |= {tuple(row) for row in conn.execute("SELECT customer_gid, member_no_key FROM lv.link_voids")}
+            undone += [tuple(row) for row in conn.execute("SELECT customer_gid, member_no_key, created_at FROM lv.link_voids")]
         if sync.attach_link_undos_read_only(conn, root):
-            undone |= {tuple(row) for row in conn.execute("SELECT customer_gid, member_no_key FROM lu.link_undos")}
+            undone += [tuple(row) for row in conn.execute("SELECT customer_gid, member_no_key, created_at FROM lu.link_undos")]
         return links, undone
 
 
@@ -570,6 +576,7 @@ class StepContext:
     contact: Callable[[str], Contact | None]
     load_links: Callable[[], Links]
     conflicts: Callable[[Pair], bool]
+    run_started: Callable[[str], str | None]  # when a run of the member core began
     recent_upgrades: frozenset[str]  # MemberNo keys
     ref: Callable[[str], str]  # a customer's keyed ref
     summary: Any  # the run's count, alert and stopped
@@ -649,9 +656,21 @@ class EmailFill:
         filled = [(pair, row) for pair, row in self._pairs().items() if row["state"] == "filled"]
         if not filled or self._stopped():
             return
-        undone = [row for pair, row in filled if pair in self.links.undone and pair not in self.links.in_use]
+        undone = [row for pair, row in filled if pair not in self.links.in_use and self._undone_since_the_fill(pair)]
         for row in undone[:TAKE_BACKS_PER_RUN]:
             self.take_back(row)
+
+    def _undone_since_the_fill(self, pair: Pair) -> bool:
+        """#268 row 76: an undo counts from the start of the run that wrote
+        the email. That run read the links after it began, so an older undo
+        was over by then (the pair was linked again); one made while the email
+        was being saved is not older. A run no longer on record: from the save."""
+
+        at = self.links.undone.get(pair)
+        if at is None:
+            return False
+        fill = self.c.record.landed_fill(pair)
+        return dl.parse_ts(at) >= dl.parse_ts(self.c.run_started(fill["run_id"]) or fill["created_at"])
 
     def take_back(self, row: sqlite3.Row) -> None:
         """Only an email that is still exactly the one written here."""

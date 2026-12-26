@@ -4319,6 +4319,98 @@ class UnlinkTests(Base):
         self.assertEqual(self.run_main("status")[1]["claim_links_voided"], 1)
 
 
+class TakenApartInTheSyncTests(Base):
+    """#268 row 80: a pair whose link was undone in the sync, or that the owner
+    called NOT SAME, is never linked again by the member core itself."""
+
+    def through_the_sync_ledger(self, answer: str) -> sync.SyncLedger:
+        """From here the core reads a real sync ledger, in which a person took
+        customer 1 and member 1 apart: ``undone`` or ``not_same``."""
+
+        if answer == "undone":
+            make_undone_sync_ledger(self.sync_root, STORE_GID, SHOP)
+        ledger = sync.SyncLedger(self.sync_root, clock=lambda: self.now, check_custody=False)
+        self.addCleanup(ledger.close)
+        if answer != "undone":
+            ledger.init_meta(autocount_book="AED_TESTINGAPI", store_gid=STORE_GID, shop_domain=SHOP)
+            ledger.mark_undo_readers_ready()
+            ledger.record_missed_match(customer_gid(1), sg(1), "match_same_mobile_other_name", signed_up=self.now, member_created=None, names_match=True)
+            if answer == "not_same":
+                case, = ledger.open_cases(gid=customer_gid(1))
+                ledger.dismiss_missed_match(sync._missed_match_view(case, ledger.meta()["ref_key"])["case_ref"], apply=True)
+        return ledger
+
+    def engine(self, **overrides):
+        config = super().engine(**overrides).config  # opens the ledger once
+        return bm.BenefitsEngine(config, self.ledger, shopify=self.shopify, ac2=self.book)
+
+    def test_a_pair_a_person_took_apart_in_the_sync_is_held_and_never_claimed(self):
+        """#268 row 80: a later S$300 order, observed and applied, then the
+        owner's own ``link-pair``."""
+
+        for answer in ("undone", "not_same"):
+            for apply in (False, True):
+                with self.subTest(answer=answer, apply=apply):
+                    self.tearDown()
+                    self.doCleanups()
+                    self.setUp()
+                    ledger = self.through_the_sync_ledger(answer)
+                    member_no = self.guest_with_order(1, linked=False)
+                    out = self.engine().run(apply=apply)
+                    self.assertEqual((self.receipt(1)["state"], self.receipt(1)["code"], out["saves"]), ("held", "claim_pair_unlinked", 0))
+                    self.assertEqual((self.ledger.claim_counts(), self.book.members[member_no]["type"]), ((0, 0), "GUEST"))
+                    self.assertEqual(out["alerts"], ["claim_needs_review"])
+                    self.assertIn({"ref": self.ledger.ref("c", customer_gid(1)), "code": "claim_pair_unlinked", "member_no_masked": bm.mask(member_no)}, out["refs"])
+                    self.advance(minutes=15)
+                    again = self.engine().run(apply=apply)
+                    self.assertEqual((again["alerts"], self.ledger.claim_counts()), ([], (0, 0)))
+                    # A person links the pair after all: the held order goes on.
+                    with ledger.tx() as conn:
+                        conn.execute(f"INSERT INTO lu.pair_relinks({sync.LINK_COLUMNS}) VALUES (?, ?, ?, 'matched', ?, ?)",
+                                     (customer_gid(1), member_no, sync.member_no_key(member_no), sync.LINK_PAIR_CODE, dl.ts(self.now)))
+                    self.advance(minutes=15)
+                    self.engine().run(apply=apply)
+                    self.assertEqual((self.receipt(1)["state"], self.receipt(1)["link_source"]), ("applied" if apply else "ready", "sync155"))
+
+    def test_the_index_never_claims_a_pair_a_person_took_apart_in_the_sync(self):
+        for answer in ("undone", "not_same"):
+            with self.subTest(answer):
+                self.tearDown()
+                self.doCleanups()
+                self.setUp()
+                self.through_the_sync_ledger(answer)
+                self.book.members[sg(1)] = fake_member(sg(1), name="Fake Member 1")
+                self.shopify.customers[customer_gid(1)] = customer_node(1)
+                for apply in (False, True):
+                    out = self.engine().index(apply=apply, max_members=10)
+                    self.assertEqual((out["counts"].get("index_pair_unlinked"), out["counts"].get("index_would_claim"), self.ledger.claim_counts()), (1, None, (0, 0)))
+
+    def test_only_an_answer_about_this_very_pair_holds_the_claim(self):
+        """An open question is no answer, and the right customer may still be claimed."""
+
+        with self.subTest("the question is still open"):
+            self.through_the_sync_ledger("asked")
+            self.guest_with_order(1, linked=False)
+            self.engine().run(apply=False)
+            self.assertEqual(self.ledger.claim_counts(), (1, 0))
+        with self.subTest("another customer with the same member"):
+            self.tearDown()
+            self.doCleanups()
+            self.setUp()
+            self.through_the_sync_ledger("undone")
+            self.book.members[sg(1)] = fake_member(sg(1), name="Fake Member 1")
+            self.shopify.add(order_node(6, customer=customer_node(6, phone="+" + sg(1), last="Member 1")))
+            self.engine().run(apply=False)
+            self.assertEqual({r["customer_gid"]: r["member_no"] for r in self.ledger.active_claims()}, {customer_gid(6): sg(1)})
+
+    def test_an_answer_file_that_cannot_be_read_stops_the_run(self):
+        make_undone_sync_ledger(self.sync_root, STORE_GID, SHOP)
+        (self.sync_root / sync.MISSED_MATCHES_FILE).write_bytes(b"not a database at all")
+        self.guest_with_order(1, linked=False)
+        self.assertEqual(self.code(lambda: self.engine().run(apply=False)), "missed_matches_unreadable")
+        self.assertEqual(self.ledger.claim_counts(), (0, 0))
+
+
 class ClaimConflictTriggerTests(Base):
     """Slice B1: the column UNIQUEs of claim_links are now insert triggers.
     The engine's own checks still turn a conflict into a review before any
