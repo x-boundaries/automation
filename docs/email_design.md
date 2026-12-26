@@ -76,6 +76,7 @@ The bill emails (`energygrid_owner_email`) go through a workflow of their own. I
 
 - **From when:** the new look and [subjects](email_subjects.md#energygrid) are live since 26 Dec 2026, 16:04 SGT. Not seen yet: the first real bill email in the new look.
 - **After a change of the drawing code:** EnergyGrid takes it over in a pull request of its own, because EnergyGrid files never share one with other work: `python tests/test_energygrid_owner_email_workflow.py --write-design`. Until then EnergyGrid's emails keep the drawing code they have and still go out. Its CI check `synthetic-windows (rest)` is red meanwhile on every pull request that starts it, also one that changes only `README.md` or `n8n-workflows/README.md`. So take it over at once.
+- **One step behind now:** the copy lacks the small-print dates on one line and the extra table step for wide amounts. The EnergyGrid pull request after this change takes them over.
 
 ## Live steps
 
