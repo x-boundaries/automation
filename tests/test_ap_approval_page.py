@@ -67,6 +67,7 @@ FRAMES = [
     ("nocode", 1400), ("doubletap", 1400), ("midnightweek", 1400), ("doubled", 1400),
     ("undoheld", 1400), ("undotwice", 1400), ("undonosup", 1400), ("undolostlists", 1400),
     ("found", 1400), ("foundbad", 1400), ("foundnolists", 1400),
+    ("foundback", 1400), ("foundrenamed", 1400), ("foundnosup", 1400),
 ]
 READS = [{"spreadsheetId": ONE, "range": "'Approvals'"}, {"spreadsheetId": ONE, "range": "'Suppliers'"},
          {"spreadsheetId": ONE, "range": "'Lists'"}]
@@ -451,6 +452,15 @@ class PageInChrome(unittest.TestCase):
                     self.assertIn(said + " Tax code TX 9 Change codes", text)
         sync = (ROOT / "n8n-workflows" / "ap_approvals_sync.workflow.json").read_text(encoding="utf-8")
         self.assertIn("' The supplier table says ' + other.map((name) => name + ' ' + resolved.codes[name]).join(' and ') + '.'", sync)
+
+    def test_a_code_that_the_supplier_table_no_longer_has_is_not_shown(self):
+        # #197 row 153: the table was put right after the bill opened. The sync's note still names the old code, and
+        # somebody who follows it changes a right code to a wrong one. Another supplier's row with that code does not count.
+        for scenario, shown in (("foundback", 0), ("foundnosup", 0), ("foundrenamed", 3)):
+            with self.subTest(scenario):
+                text = self.r[(scenario, 1400)]["wait"]
+                self.assertEqual(5, text.count("Invoice EC-00"))
+                self.assertEqual(shown, text.count("The supplier table has another code"), text)
 
     def test_a_second_row_matching_the_same_bills_is_refused(self):
         r = self.r[("addclash", 1400)]

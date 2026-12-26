@@ -145,6 +145,18 @@
       ["simba", "", "Example Freight", "post", "400-E002", "6100-000", "TX-9", "", "kept by accounts"],
       ["consignment", "", "Example Consignor", "consignment", "400-C001", "", "", "", ""]];
   }
+  // The supplier table has other codes than the open bills of this supplier (#197 row 149).
+  function otherSupRows() {
+    return supRows().map(function (r) { return r[2] === "Example Courier" ? r.slice(0, 5).concat(["6200-000", "TX 9"], r.slice(7)) : r; });
+  }
+  // That row was put right after the bills opened; another supplier of the same kind has the other code (#197 row 153).
+  function backSupRows() {
+    return supRows().concat([["courier", "EX-REG-0009", "Example Parcel", "post", "400-E001", "6200-000", "TX 9", "", ""]]);
+  }
+  // The supplier has another name in the table by now, and still the other codes.
+  function renamedSupRows() {
+    return otherSupRows().map(function (r) { return r[2] === "Example Courier" ? r.slice(0, 2).concat(["Example Courier Two"], r.slice(3)) : r; });
+  }
   // Rows damaged by hand in the Sheet that Add Row and Sync refuse (apReadSuppliers): the page must flag them too.
   function badSupRows() {
     return supRows().concat([
@@ -220,7 +232,10 @@
     moved: { mix: true, sortOnWrite: true, steps: ["openCourier", "confirm"] },
     nocode: { mix: true, steps: ["formWithoutCodes"] },
     doubletap: { mix: true, steps: ["doubleTap"] },
-    found: { drive: [[file(ONE, "AP approvals")]], sheets: {} },
+    found: { drive: [[file(ONE, "AP approvals")]], sheets: {}, sup: otherSupRows },
+    foundback: { drive: [[file(ONE, "AP approvals")]], sheets: {}, sup: backSupRows },
+    foundrenamed: { drive: [[file(ONE, "AP approvals")]], sheets: {}, sup: renamedSupRows },
+    foundnosup: { drive: [[file(ONE, "AP approvals")]], sheets: {}, broken: "Suppliers" },
     foundbad: { drive: [[file(ONE, "AP approvals")]], sheets: {}, badSup: true },
     foundnolists: { drive: [[file(ONE, "AP approvals")]], sheets: {}, broken: "Lists" },
     usedtick: { drive: [[file(ONE, "AP approvals")]], sheets: {} },
@@ -232,7 +247,7 @@
   Object.keys(S).filter(function (k) { return S[k].mix; }).forEach(function (k) {
     S[k].drive = [[file(ONE, "AP approvals")]]; S[k].sheets = {}; S[k].sheets[ONE] = mixRows(); S[k].now = "2026-12-24T23:50:00+08:00";
   });
-  ["found", "foundbad", "foundnolists"].forEach(function (k) { S[k].sheets[ONE] = foundRows(); });
+  ["found", "foundback", "foundrenamed", "foundnosup", "foundbad", "foundnolists"].forEach(function (k) { S[k].sheets[ONE] = foundRows(); });
   S.usedtick.sheets[ONE] = usedRows();
   S.usedraced.sheets[ONE] = usedRows();
   S.notabs.sheets[ONE] = demoRows();
@@ -256,7 +271,7 @@
   var tabs = {};
   Object.keys(scn.sheets || {}).forEach(function (id) {
     tabs[id] = { Approvals: scn.sheets[id] };
-    if (!scn.noTabs) { tabs[id].Suppliers = scn.badSup ? badSupRows() : scn.crossSup ? crossSupRows() : supRows(); tabs[id].Lists = listRows(); }
+    if (!scn.noTabs) { tabs[id].Suppliers = scn.sup ? scn.sup() : scn.badSup ? badSupRows() : scn.crossSup ? crossSupRows() : supRows(); tabs[id].Lists = listRows(); }
   });
   function breakTab(what) {
     var t = what.split(" ")[0];

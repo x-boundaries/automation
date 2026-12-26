@@ -6,7 +6,9 @@ AutoCount server key it as a Purchase Invoice. The poster's answer comes back in
 posted without a tick, and this lane never touches AutoCount itself.
 
 Status (24 Dec 2026): **set up, off**. In n8n, Add Row and Save Queue File are published (they run only when called);
-Sync, Daily Notices and Refresh Lists are switched off. The Sheet (with its version 2 tabs) and the queue folders are in
+Sync, Daily Notices and Refresh Lists are switched off. Those three equal the merged exports of 26 Dec 2026; the published
+Add Row is still version 1 with three newer Drive steps ([its step](#a-step-n8n-cannot-run-update-the-live-add-row)), and
+Save Queue File is behind too ([its step](#a-step-n8n-cannot-run-update-the-live-save-queue-file-and-sync)). The Sheet (with its version 2 tabs) and the queue folders are in
 the company shared drive since 24 Dec 2026, where a made-up bill passed the whole flow in dry run. The approval page is
 live in the shared dashboard design, with the supplier table, since 24 Dec 2026. No real bill has gone through. In this repository: five inactive n8n exports (v2 adds `AP Approvals - Refresh Lists` and the bill rows; its
 own live steps are under [v2: supplier bills](#v2-supplier-bills)), a change to the consignment check (switched off by its
@@ -268,7 +270,8 @@ v2 adds, for bills:
   was not sent shows "Not sent" while Approve is ticked, and its Approve button opens only after the next sync has seen
   the cleared box (a tick before that would never be sent). The reader's flags show
   as red chips. Under the codes, "The supplier table has another code" names each code that the supplier table had instead
-  when the bill was opened, until the bill has that code: look at it before you approve.
+  when the bill was opened, as long as the row of that supplier still has it and the bill does not: look at it before you
+  approve. A code that is put into the supplier table after the bill was opened is not shown there: look at the table.
 - Approve on a bill also refuses when any of its three codes changed since the page read it ("its AutoCount codes
   changed since you looked"). **Approve all** leaves out bills whose codes are not usable.
 - A **Supplier table** section lists every row (with what is wrong with it), with **Edit** on `post` rows and **Add
@@ -451,7 +454,8 @@ Plan r2 (slices R1 to R5). Readers go live before writers: nothing writes a v2 b
       back the `Lists` tab; then activate it;
    2. update `XB Accounts Notice Email` and AP Approvals - Daily Notices together, back to back and not around
       09:00 (the notice check now knows `NO_SUPPLIER`);
-   3. update AP Approvals - Add Row (re-publish it; add `suppliers_tab` and `lists_tab` to its settings);
+   3. update AP Approvals - Add Row (re-publish it; add `suppliers_tab` and `lists_tab` to its settings), as in [its own
+      step below](#a-step-n8n-cannot-run-update-the-live-add-row), which may be done before 4.1;
    4. update AP Approvals - Sync Ticks And Results (same settings), if step 4.1 of the live steps has not done it.
 5. **The reader (R5)** last: its own switch-on, which is the first time an `expense_ap` request is sent.
 
@@ -616,21 +620,31 @@ copy can answer `rejected` without a reason, or hand Google's own answer to the 
 `AP_STEP_NOT_RUN` and writes no row from a step that gave nothing. Its good answers stay as they were, with one more field:
 `status` is there for every caller, and empty for a consignment invoice.
 
+**The live copy is still version 1** (26 Dec 2026): the first export, with the three Drive steps and the note of [Shared
+drives](#shared-drives-update-the-live-copies). So this one step is also step 4.3 of [v2: supplier bills](#v2-supplier-bills):
+do not do that one again. It may be done before 4.1 there. An empty `Lists` tab does not stop consignment invoices, and nothing
+sends supplier bills yet.
+
 | What | Steps |
 | --- | --- |
 | New | `Sheet Was Checked`, `Payload Is Stored`, `Return Answer` |
-| New `parameters` | `Return Rejected`, `Compare Pending File`, `Return Failed` and the note `Start Here` |
+| New `parameters` | `Approval Settings` (adds `suppliers_tab` and `lists_tab`), `Validate Row Request`, `Return Rejected`, `Read Approval Sheet`, `Find Existing Row`, `Compare Pending File`, `Check Row Added`, `Return Failed` and the note `Start Here` |
 | New connections | `Find Existing Row`, `Check Pending Saved`, `Compare Pending File` and `Check Row Added` |
+| New place on the canvas only | `Row Already There` and the steps to the right of it |
 
-1. **Check first (read only).** It is published, and it equals the export it was last updated from in everything but ids,
-   credentials, the values in `Approval Settings` and the workflow's own settings. It is the v2 copy, and the Sheet has its
-   `Suppliers` and `Lists` tabs. No run of it is going on. Anything else: stop and report.
+1. **Check first (read only).** It is published, it is version 1 as above, and from the merged export it differs only in the
+   table, ids, credentials, the values in `Approval Settings`, the called workflow id in `Save Pending File` and the
+   workflow's own settings. The Sheet has its `Suppliers` and `Lists` tabs with their headers, and the four v2 headers in
+   `Approvals`. No run of it is going on. Anything else: stop and report.
 2. **Back up, update and read back** as in steps 2 to 4 of Save Queue File above: `PUT`, then `POST /workflows/<id>/activate`.
+   Keep the values in `Approval Settings` and the called workflow id too, and add `suppliers_tab` (`Suppliers`) and `lists_tab`
+   (`Lists`).
 3. **One made-up row,** as in step 5 of [Shared drives](#shared-drives-update-the-live-copies), runs 1 and 2 only: `added`, then
    `exists`, with one row and one file. Then the same with a total of three decimals: `rejected` with `AP_ROW_AMOUNT`, no row.
 4. **Clean up** as in step 6 there.
 
-**Undo:** `PUT` the backup, activate it, and read back. The older copy adds rows as before.
+**Undo:** `PUT` the backup, activate it, and read back. The older copy adds rows as before, but only for consignment invoices:
+version 1 does not know supplier bills, `MATCH (totals only)` or `LOOK_ONLY`.
 
 ### A step n8n cannot run: update Daily Notices and Refresh Lists
 

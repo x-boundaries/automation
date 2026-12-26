@@ -619,10 +619,18 @@ td.act .under { max-width: 230px; }
     return !said ? [] : said[1].split(NEXT_SENT_CODE).map((part) => [part.split(' ', 1)[0], part.slice(part.indexOf(' ') + 1)])
       .filter(([name, value]) => CODE_NAMES[name] && value !== r[name]);
   }
-  // The codes of a waiting invoice, and those that the supplier table has instead: read before Approve is pressed.
+  // Does a supplier-table row of this bill's supplier have the code now? A supplier that has another name there by now is not
+  // found by name: then every row of that kind of bill counts, so that the approver is told too often rather than not at all.
+  function inSupplierTable(r, name, value) {
+    const kind = state.sup ? state.sup.rows.filter((s) => s.source === r.source) : [];
+    const own = kind.filter((s) => s.supplier_label === r.supplier);
+    return (own.length ? own : kind).some((s) => s[name] === value);
+  }
+  // The codes of a waiting invoice, and those that the supplier table has instead: read before Approve is pressed. The sync's
+  // note says what the table had when the bill opened, so a code that is no longer there is left out.
   function postsTo(r) {
     if (!r.bill) return [el('span', { class: 'muted', text: 'No codes to set here' })];
-    const other = otherCodes(r, / The supplier table says (.+?)\.(?= Approve works once |$)/.exec(r.note || ''));
+    const other = otherCodes(r, / The supplier table says (.+?)\.(?= Approve works once |$)/.exec(r.note || '')).filter(([name, value]) => inSupplierTable(r, name, value));
     return CODES.map((n) => codeLine(n, r[n])).concat(!other.length ? [] : under([pill('The supplier table has another code', 'warn')].concat(other.map(([name, value]) => codeLine(name, value)))));
   }
   function sentCodes(r) {
