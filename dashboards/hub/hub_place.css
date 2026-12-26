@@ -61,7 +61,7 @@
 .hub-head.short, .hub-head.one { align-items: center; padding-block: 4px; } .hub-head.short .hub-head-t span, .hub-head.one .hub-head-t span { display: none; }
 .hub-head.one { flex-wrap: nowrap; } .hub-head.one .hub-head-t { flex-basis: 0; }
 @media (max-width: 640px) { .hub-head { align-items: center; row-gap: 0; padding-block: 4px; } .hub-head-t span { display: none; } }
-.hub-cols { overflow: hidden; } .hub-cols > table { table-layout: fixed; } .hub-cols th { background: var(--surface); box-shadow: 0 1px 0 var(--line-strong); }
+.hub-cols { overflow: hidden; } .hub-cols th { background: var(--surface); box-shadow: 0 1px 0 var(--line-strong); }
 /* The name column stays while the table scrolls sideways, where the table's own does (hub_look.css). */
 @media (max-width: 1080px) { .hub-cols.wide > table:not(.pin2) > thead > tr > :first-child:not([colspan]) { position: sticky; left: 0; z-index: 1; box-shadow: 1px 0 0 var(--line), 0 1px 0 var(--line-strong); } }
 /* The tables' own titles stop under the heading, and a table that scrolls in its own box leaves it room. */

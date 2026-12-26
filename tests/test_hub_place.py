@@ -382,15 +382,15 @@ HEADS = """<!doctype html><meta name="viewport" content="width=device-width"><st
 <script>window.requestAnimationFrame = function (f) { return setTimeout(function () { f(performance.now()); }, 16); };</script>
 <script>%(js)s</script><script>
 var $ = function (s) { return document.getElementById(s); }, root = document.documentElement, S, pressed = [];
-var FRESH = { all: true, by: "size", open: "", typed: "", more: false };
+var FRESH = { all: true, by: "size", open: "", typed: "", more: false, before: false };
 var rows = function (name, n, cells) { return Array.from({ length: n }, function (_, i) { return '<tr data-row="' + name + i + '" tabindex="0"><td>' + name + " " + i + "</td>" + '<td class="n">1</td>'.repeat(cells || 2) + "</tr>" + (S.open === name + i ? '<tr class="opened"><td colspan="3"><div class="inrow"><h3>Inside</h3><div class="scroll"><table class="in"><thead><tr><th>Order</th></tr></thead><tbody>' + "<tr><td>o</td></tr>".repeat(30) + "</tbody></table></div></div></td></tr>" : ""); }).join(""); };
 var table = function (id, name, n, cells, cls) { return '<div class="scroll"><table id="' + id + '" class="' + (cls || "") + '"><thead><tr><th data-key="a" data-mean="What it is" tabindex="0">' + name + "</th>" + Array.from({ length: cells || 2 }, function (_, i) { return '<th class="n" data-key="k' + i + '" tabindex="0">Column ' + i + "</th>"; }).join("") + "</tr></thead><tbody>" + rows(name, n, cells) + "</tbody></table></div>"; };
 var bar = function (title, line, buttons) { return '<div class="tbar">' + (title ? "<div><h3>" + title + "</h3>" + (line ? '<p class="say">' + line + "</p>" : "") + "</div>" : "<span></span>") + '<div class="tbar-r">' + buttons + "</div></div>"; };
 var button = function (what, words, on) { return '<button type="button" class="linkbtn" data-do="' + what + '"' + (on === undefined ? "" : ' aria-pressed="' + on + '"') + ">" + words + "</button>"; };
 function drawView() {
-  $("view").innerHTML = '<section class="panel"><div class="panel-head"><div><h2 id="first">Sizes</h2><span class="small muted">What sold</span></div></div><p>Words</p><a href="#x" data-jump>Go to the styles</a><input id="box" value="' + S.typed + '"><div style="height: 500px">Bars</div>' +
-    '<div class="split">' + bar("Styles that sold", "The styles behind these units, most sold first, with every word of a line that is longer than a phone.", button("all", S.all ? "Show top 20" : "Show all 100 styles") + button("xl", "Export to Excel")) + table("styles", "Style", S.all ? 100 : 20, 2, "pin1") + "<p>Under the table</p></div>" +
-    '<div class="split">' + bar("Season by season", "One season per line.", '<div class="seg">' + button("size", "Sizes", S.by === "size") + button("colour", "Colours", S.by === "colour") + "</div>" + button("xl2", "Export to Excel")) + table("seasons", "Season", 40, 12, "sr-wide") + "</div>" +
+  $("view").innerHTML = '<section class="panel"><div class="panel-head"><div><h2 id="first">Sizes</h2><span class="small muted">What sold</span></div></div><p>Words</p><a href="#x" data-jump>Go to the styles</a><input id="box" value="' + S.typed + '"><div style="height: 500px">Bars</div>' + (S.before ? '<div class="split"><h3>One more</h3><p>Words</p></div>' : "") +
+    '<div class="split">' + bar("Styles that sold", "The styles behind these units, most sold first, with every word of a line that is longer than a phone.", button("all", S.all ? "Show top 20" : "Show all 100 styles") + button("xl", "Export to Excel")) + table("styles", "Style", S.all ? 100 : 20, 2, "pin1") + '<p>Under the table</p><div class="seg"><button>Under it</button></div></div>' +
+    '<div class="split">' + bar("Season by season", "One season per line.", '<div class="seg">' + button("size", "Sizes", S.by === "size") + button("colour", "Colours", S.by === "colour") + "</div>" + button("xl2", "Export to Excel") + "<button hidden>Not now</button>") + table("seasons", "Season", 40, 12, "sr-wide") + "</div>" +
     '<div class="split"><h3>Short</h3><p>One line</p></div>' +
     '<div class="split"><h3>Two tables</h3>' + bar("", "", button("one", "Export one")) + table("one", "One", 30) + bar("", "", button("two", "Export two")) + table("two", "Two", 30) + "</div>" +
     '<details class="more"' + (S.more ? " open" : "") + "><summary>Fee lines</summary>" + table("fees", "Fee", 30) + '<div class="cols"><div><h3>Fees</h3>' + table("near", "Near", 20) + "</div><div><h3>Vouchers</h3>" + table("far", "Far", 40) + "</div></div></details></section>" +
@@ -421,7 +421,7 @@ var inHead = function (words) { return seen(".hub-head button").filter(function 
 var shot = function (id) { var t = titlesOf(id); return { menu: menuH(), high: innerHeight, heads: heads(), titles: { copy: t.copy, top: t.top, bottom: t.bottom } }; };
 var got = window.__xbt_result = {}, jobs = [], job = function (name, f) { jobs.push([name, f]); };
 job("at the top", async function () { return heads(); });
-job("in a table", async function () { await into("[data-row=Style20]", 0); var t = titlesOf("styles"); return Object.assign(shot("styles"), { left: Math.round(box(t.cells[1]).left - box("[data-row=Style30] td:nth-child(2)").left), hides: document.querySelector(".hub-head").closest("[aria-hidden=true]") !== null, reach: Array.from(document.querySelectorAll(".hub-heads button, .hub-heads [tabindex]")).filter(function (b) { return b.tabIndex >= 0; }).length, ids: document.querySelectorAll(".hub-heads [id]").length }); });
+job("in a table", async function () { await into("[data-row=Style20]", 0); var t = titlesOf("styles"), b = inHead("Export to Excel"); place.look(); return Object.assign(shot("styles"), { kept: b.isConnected, takes: !b.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true })), left: Math.round(box(t.cells[1]).left - box("[data-row=Style30] td:nth-child(2)").left), hides: document.querySelector(".hub-head").closest("[aria-hidden=true]") !== null, reach: Array.from(document.querySelectorAll(".hub-heads button, .hub-heads [tabindex]")).filter(function (b) { return b.tabIndex >= 0; }).length, ids: document.querySelectorAll(".hub-heads [id]").length }); });
 job("the title goes", async function () { var h = el(".tbar h3"), r = {}; await into(h, -20); r.before = heads().map(function (x) { return x.title; }); await into(h, 2); r.after = heads().map(function (x) { return x.title; }); var a = seen(".hub-head").filter(function (x) { return x.textContent.indexOf("Styles") === 0; })[0]; r.moved = Math.abs(top_(a.querySelector("b")) - top_(h)); return r; });
 job("the next section", async function () { await intoWide(); return shot("seasons"); });
 job("show all", async function () { S.all = false; drawView(); await frame(); await into("[data-row=Style8]", 0); var y = scrollY, was = top_("[data-row=Style15]"); await tap(inHead("Show all 100 styles")); return { pressed: pressed, y: scrollY - y, moved: top_("[data-row=Style15]") - was, rows: el("#styles").tBodies[0].rows.length, buttons: heads()[0].buttons }; });
@@ -431,16 +431,18 @@ job("a box in use", async function () { $("box").focus({ preventScroll: true });
 job("a wide table", async function () {
   await intoWide(); var b = el("#seasons").parentNode;
   b.scrollLeft = 333; b.dispatchEvent(new Event("scroll")); await frame(); await frame();
-  var t = titlesOf("seasons"), r = Object.assign({ wide: b.classList.contains("wide") }, shot("seasons")); r.apart = Math.max.apply(null, t.cells.map(function (c, i) { return i ? Math.abs(box(c).left - box(el("#seasons").tHead.rows[0].cells[i]).left) : 0; }));
-  var y = scrollY; await tap(t.cells[4]); r.pressed = pressed.slice(); r.y = scrollY - y; r.left = el("#seasons").parentNode.scrollLeft; r.hint = t.cells[0].title; return r;
+  var t = titlesOf("seasons"), r = Object.assign({ wide: b.classList.contains("wide") }, shot("seasons")); r.boxH = Math.round(box(b).height); r.apart = Math.max.apply(null, t.cells.map(function (c, i) { return Math.abs(box(c).left - box(el("#seasons").tHead.rows[0].cells[i]).left); }));
+  var y = scrollY; await tap(t.cells[4]); r.pressed = pressed.slice(); r.y = scrollY - y; r.left = el("#seasons").parentNode.scrollLeft; r.hint = t.cells[0].title; place.hold(drawView); r.at_once = titlesOf("seasons").copy;
+  r.ends = []; for (var px = 100; px >= 0; px -= 10) { await to(scrollY + box(el("#seasons").parentNode).bottom - menuH() - px); var e = titlesOf("seasons"); if (e.copy) r.ends.push(e.bottom - Math.round(box(el("#seasons").parentNode).bottom)); } return r;
 });
 job("an opened row", async function () { S.open = "Style30"; drawView(); await frame(); await into(".inrow", 200); return shot("styles"); });
 job("a short section", async function () { var all = Array.from(document.querySelectorAll("h3")), h = all.filter(function (x) { return x.textContent === "Short"; })[0], n = all.filter(function (x) { return x.textContent === "Two tables"; })[0]; await into(h, 30); return { heads: heads(), next: top_(n), menu: menuH() }; });
 job("two tables", async function () { await into("[data-row=One10]", 0); var a = heads()[0]; await into("[data-row=Two10]", 0); var b = heads()[0]; return { one: [a.title, a.buttons], two: [b.title, b.buttons], titles: titlesOf("two").top - b.bottom }; });
 job("the end of a section", async function () { var r = [], end = el("#two").closest(".split"); for (var px = 160; px >= 0; px -= 8) { await to(scrollY + box(end).bottom - menuH() - px); r.push(heads().filter(function (h) { return h.title === "Two tables"; }).every(function (h) { return h.bottom <= box(end).bottom + 1; })); } return r; });
-job("a part that is open", async function () { await into("details.more", 100); var shut = heads().map(function (h) { return h.title; }); S.more = true; drawView(); await frame(); await into("[data-row=Fee10]", 0); return { shut: shut, open: heads()[0].title }; });
+job("a part that is open", async function () { await into("details.more", 100); var shut = Array.from(document.querySelectorAll(".hub-head b")).map(function (b) { return b.textContent; }); S.more = true; drawView(); await frame(); await into("[data-row=Fee10]", 0); return { shut: shut, open: heads()[0].title }; });
 // A phone moves the reader when the page gets wider than its screen, if only for a moment.
 job("a part is opened", async function () { var r = []; for (var px of [-60, -200, -380]) { await into("details.more", px); var s = el("details.more > summary"), was = [scrollY, top_(s)]; s.click(); for (var i = 0; i < 4; i++) await frame(); r.push([scrollY - was[0], top_(s) - was[1]]); s.click(); for (i = 0; i < 4; i++) await frame(); r.push([scrollY - was[0], top_(s) - was[1]]); } var w = root.scrollWidth, d = document.createElement("div"); d.style.cssText = "position: absolute; width: 5000px; height: 9px"; el(".hub-heads-at").appendChild(d); r.push(root.scrollWidth - w); d.remove(); return r; });
+job("nothing is left over", async function () { var n = function () { return [document.querySelectorAll(".hub-head").length, document.querySelectorAll(".hub-cols").length]; }, was = n(), r = []; for (var k of ["more", "before"]) { S[k] = true; place.hold(drawView); await frame(); r.push(n()[0] > was[0]); S[k] = false; place.hold(drawView); await frame(); r.push(String(n()) === String(was)); } return r; });
 job("side by side", async function () { await into(".sz-two", 300); return { heads: heads().map(function (h) { return h.title; }), left: seen(".hub-head").map(function (h) { return Math.round(box(h).left); }), own: Array.from(document.querySelectorAll(".sz-two > div")).map(function (d) { return Math.round(box(d).left); }) }; });
 job("side by side in a part", async function () { S.more = true; drawView(); await frame(); await into("[data-row=Far5]", 0); return { heads: heads().map(function (h) { return h.title; }), near: titlesOf("near").top - heads()[0].bottom }; });
 job("the keyboard", async function () {
@@ -468,8 +470,9 @@ class HeadingsFollow(unittest.TestCase):
         css = "".join(read(*p) for p in (("shared", "xb_dash_top.css"), ("shared", "xb_look.css"), ("hub", "hub_look.css"), ("hub", "hub_place.css")))
         page = HEADS % {"css": css, "js": read("hub", "hub_fit.js") + read("hub", "hub_place.js")}
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
-            got = [run_chrome(page, tmp, [size], "heads-" + size[0].split()[0])[0] for size in (("laptop", 1280, 650), ("phone", 375, 812), ("half a screen", 700, 600), ("low window", 1280, 400))]
+            got = [run_chrome(page, tmp, [size], "heads-" + size[0].split()[0])[0] for size in (("laptop", 1280, 650), ("phone", 375, 812), ("half a screen", 700, 600), ("low window", 1280, 400), ("small", 375, 330))]
         cls.got = {g["scenario"]: g["result"] for g in got}
+        cls.small = cls.got.pop("small")
         broken = {(w, k): r["error"] for w, all_ in cls.got.items() for k, r in all_.items() if isinstance(r, dict) and "error" in r}
         assert not broken, broken
 
@@ -497,8 +500,10 @@ class HeadingsFollow(unittest.TestCase):
             self.assertEqual(r["heads"][0]["cut"], 0, where + ": every word of the title and the buttons")
             if where in ("phone", "low window"):
                 self.assertEqual(r["heads"][0]["line"], "")
-            if where == "low window":
-                self.assertLessEqual(r["heads"][0]["high"], 40)
+            self.assertLessEqual(r["heads"][0]["high"], {"low window": 40, "phone": 80}.get(where, 56), "a long line pushes no button down")
+        r = self.small["the next section"]["heads"][0]
+        self.assertEqual((r["title"], r["line"]), ("Season by season", ""))
+        self.assertLessEqual(r["high"], 56, "one row, its buttons swiped sideways")
 
     def test_the_title_takes_over_where_it_stands(self):
         for _, r in self.each("the title goes"):
@@ -532,6 +537,11 @@ class HeadingsFollow(unittest.TestCase):
             self.assertLessEqual(r["apart"], 1, "each title over its own column")
             self.assertEqual((r["pressed"], r["y"], r["left"], r["hint"]), (["seasons k3"], 0, 333, "What it is"), "they sort, and nothing moves")
 
+            self.assertTrue(r["at_once"], "with the drawing itself")
+            self.assertLessEqual(max(r["ends"]), 1, "they leave with their table")
+        r = self.got["laptop"]["a wide table"]
+        self.assertLessEqual(r["boxH"], r["high"] - r["heads"][0]["bottom"], "the box fits under the heading")
+
     def test_an_opened_row_keeps_the_heading_of_its_table(self):
         for _, r in self.each("an opened row"):
             self.assertEqual(self.under_each_other(r)["title"], "Styles that sold")
@@ -550,7 +560,9 @@ class HeadingsFollow(unittest.TestCase):
 
     def test_a_part_that_is_shut_has_no_heading_and_an_open_one_has(self):
         for _, r in self.each("a part that is open"):
-            self.assertNotIn("Fee lines", r["shut"])
+            self.assertEqual(r["shut"].count("Two tables"), 2, "one for each table")
+            for title in ("Fee lines", "Fees", "Vouchers"):
+                self.assertNotIn(title, r["shut"])
             self.assertEqual(r["open"], "Fee lines")
 
     def test_a_part_that_opens_or_closes_moves_nothing(self):
@@ -577,7 +589,10 @@ class HeadingsFollow(unittest.TestCase):
     def test_it_is_a_second_view_of_the_page_and_changes_nothing_in_it(self):
         """So Excel and Copy for email are the same, a screen reader hears each part once, and paper shows none of it."""
         for _, r in self.each("in a table"):
-            self.assertEqual((r["hides"], r["reach"], r["ids"]), (True, 0, 0))
+            self.assertEqual((r["hides"], r["reach"], r["ids"], r["takes"]), (True, 0, 0, True))
+            self.assertTrue(r["kept"], "a button under the pointer is not replaced")
+        for _, r in self.each("nothing is left over"):
+            self.assertEqual(r, [True] * 4)
         for _, r in self.each("the page itself"):
             self.assertTrue(r)
         for _, r in self.each("paper"):

@@ -212,7 +212,7 @@
     win.addEventListener("scroll", follow, { passive: true });
     win.addEventListener("resize", ask);
     var size = new ResizeObserver(ask);
-    [o.band, o.tabs, o.bar, o.view].forEach(function (e) { size.observe(e); });
+    [o.band, o.tabs, o.bar].forEach(function (e) { size.observe(e); });
     new MutationObserver(ask).observe(o.view, { childList: true, subtree: true, attributes: true, attributeFilter: ["class", "open", "aria-pressed", "aria-disabled"] });
     function setTabs(html) {
       if (html !== lastTabs) { lastTabs = html; o.tabs.innerHTML = html; }
@@ -259,9 +259,9 @@
           if (part && !part.open) return;
           start(e, e, part || e.closest(BOX) || view);
         } else if (e.tagName === "TABLE") { (owner(e) || start(null, e, e.parentNode)).table = e; }      // a table without a title: only its column titles follow
-        else if (e.matches(".tbar")) { if (!e.querySelector(TITLE)) owner(e); }
+        else if (e.matches(".tbar")) owner(e);
         else if (last && !last.table && last.box.contains(e)) {
-          if (e.tagName === "BUTTON") last.buttons.push(e); else if (!last.line && last.from === last.title) last.line = e;
+          if (e.tagName === "BUTTON") last.buttons.push(e); else if (!last.line) last.line = e;
         }
       });
       return got;
