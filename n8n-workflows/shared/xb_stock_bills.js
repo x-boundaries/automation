@@ -361,7 +361,7 @@ function sbAbout(cells, names) {
   const files = sbReadFiles(cells.read_files).map((f) => ({ md5: f.md5, bills: forPart(f) ? [] : f.bills.map((mark) => mark.replace(/^~/, '')).filter(Boolean) }));
   const typed = sbKey(cells.invoice_no) && (sbIsCredit(cells) ? '-' : '') + sbKey(cells.invoice_no);
   const suppliers = [...new Set([cells.supplier, ...names])].filter((name) => sbName(name));
-  for (const bill of new Set([typed, ...files.flatMap((f) => f.bills)].filter(Boolean))) {
+  for (const bill of new Set(files.flatMap((f) => f.bills))) {
     const [number, credit] = [bill.replace(/^-/, ''), bill.startsWith('-')];
     const supplier = suppliers.find((name) => sbBillId(name, number, credit) === id);
     if (supplier || files.some((f) => sbFileId(f.md5, number, credit) === id)) return { supplier: supplier || null, bills: [bill] };
@@ -540,7 +540,7 @@ function sbPlace(newReadings, older, sheetRows, suppliers, files, drive, startDa
   // The number, the kind and the supplier's name of a row. In a finished one a person may have typed over them: see sbAbout.
   const aboutOf = (row) => (sbSoonFinished(row.cells, nowMs) ? row.about : null);
   const numberOf = (row) => (aboutOf(row) ? (row.about.bills.length === 1 ? row.about.bills[0].replace(/^-/, '') : '') : sbKey(row.cells.invoice_no));
-  const creditOf = (row) => (aboutOf(row) && row.about.bills.length ? row.about.bills[0].startsWith('-') : sbIsCredit(row.cells));
+  const creditOf = (row) => (aboutOf(row) ? (row.about.bills[0] || '').startsWith('-') : sbIsCredit(row.cells));
   const named = new Map();
   // null = nothing says whose bill this finished row is.
   const nameOf = (row) => {
@@ -592,12 +592,12 @@ function sbPlace(newReadings, older, sheetRows, suppliers, files, drive, startDa
     return !readable || (!known && !row.cells.document);
   };
   // May this be a bill of the row's supplier at all? A supplier of the table is named by the table, any other one by the bill. A
-  // name that is in the table no more may be this supplier's old one. In a row that was set aside nobody would hear of a mistake,
-  // so there the printed name has to hold it.
+  // name that is in the table no more may be this supplier's old one. In a finished row nobody would hear of a mistake, so there
+  // the printed name has to hold it.
   const samePlace = (row, { supplier }, printedName) => {
     const name = nameOf(row);
     const [own, printed] = [sbName(name), sbName(printedName)];
-    if (row.cells.status === 'NO SUPPLIER' || (row.cells.set_aside === true && !names.has(name))) return !own || !printed || printed.includes(own);
+    if (row.cells.status === 'NO SUPPLIER' || aboutOf(row)) return !own || !printed || printed.includes(own);
     const now = supplierOf(row);
     if (supplier && now === null) return false;
     return !names.has(now) || (supplier ? now === supplier.supplier : !printed);
@@ -637,8 +637,11 @@ function sbPlace(newReadings, older, sheetRows, suppliers, files, drive, startDa
     // This file, or an older version of it, was this very bill already. A locked file only joined the row by the number in its
     // name: when it can be read, it may be the bill of somebody else.
     const wasThis = (f) => f.bills.includes((credit ? '-' : '') + number);
-    const belongs = (r) => !isShut(r) && !isOther(r, head) && (fits(r, head, readable)
-      || (samePlace(r, head, form.supplier_name) && reads(r, (f) => sameFile(f) && (!r.cells.document || wasThis(f)))));
+    // A row with another name, that is in the table no more, may still be this supplier's (renamed after the row was finished):
+    // only its own file, saved again, joins it then.
+    const belongs = (r) => !isShut(r) && ((!isOther(r, head) && fits(r, head, readable))
+      || (!(isOther(r, head) && names.has(nameOf(r))) && samePlace(r, head, form.supplier_name)
+        && reads(r, (f) => sameFile(f) && (!r.cells.document || wasThis(f)))));
     const name = head.supplier ? head.supplier.supplier : form.supplier_name;
     // Without any name the number says nothing about whose bill it is, so the row is made for this file.
     let id = number && sbName(name) ? sbBillId(name, number, credit) : sbFileId(reading.md5, number, credit);
@@ -663,7 +666,9 @@ function sbPlace(newReadings, older, sheetRows, suppliers, files, drive, startDa
     }
     if (row) {
       attach(row, reading);
-      if (readable && !(row.cells.invoice_no && row.cells.document)) Object.assign(row.cells, start);
+      // A copy that prints no supplier says nothing about the one of the row.
+      const kept = !start.supplier ? { supplier: row.cells.supplier } : {};
+      if (readable && !(row.cells.invoice_no && row.cells.document)) Object.assign(row.cells, start, kept);
       continue;
     }
     if (twice.includes(id) || rows.some((r) => r.cells.row_id === id)) { problems.push('SB_ROW_ID_TAKEN'); continue; }
@@ -1399,7 +1404,7 @@ function sbRowCopies(files, readings, cells) {
 }
 // Nobody compares a row again that was set aside or is in AutoCount.
 const sbIsDone = (cells) => cells.set_aside === true || cells.status === 'IN AUTOCOUNT';
-// Which saved readings does the check open? Those of the rows it looks at, and those of a row that is done, may be about the same
+// Which saved readings does the check open? Those of the rows it looks at, and those of a closed row that may be about the same
 // number as one of them, and does not say by its row_id which supplier of the table it belongs to (see sbOtherRows).
 function sbToOpen(rows, suppliers, nowMs) {
   const names = new Set(suppliers.map((s) => s.supplier));
@@ -1409,7 +1414,7 @@ function sbToOpen(rows, suppliers, nowMs) {
   const open = list.filter((row) => row.open);
   const asked = new Set(open.flatMap(numbersOf));
   const byName = ({ cells, files }) => !cells.document && !sbKey(cells.invoice_no) && open.some((o) => files.some((f) => sbNameHas(f.file_name, o.cells.invoice_no)));
-  const unsure = list.filter((row) => !row.open && sbIsDone(row.cells) && (numbersOf(row).some((n) => asked.has(n)) || byName(row)) && !names.has(sbAbout(row.cells, names).supplier));
+  const unsure = list.filter((row) => !row.open && (numbersOf(row).some((n) => asked.has(n)) || byName(row)) && !names.has(sbAbout(row.cells, names).supplier));
   // The open rows come last, because the last reading of a file counts.
   const files = new Map([...unsure.flatMap((row) => row.files).slice(-SB_LOOK_BACK), ...open.flatMap((row) => row.files)].map((f) => [f.md5 + f.reading_id, f]));
   return { open: open.length, files: [...files.values()] };
@@ -1454,7 +1459,8 @@ function sbOtherRows(rows, suppliers, readings) {
       return !supplier || !names.has(head.supplier) || supplier === head.supplier || (shows && cells.supplier === head.supplier);
     };
     return done.filter((row) => row.cells !== own && may(row)).map(({ cells }) => {
-      const shown = [cells.supplier === head.supplier ? '' : sbText(cells.supplier), sbText(cells.invoice_date), cells.document ? [cells.currency, cells.total || cells.goods].map(sbText).filter(Boolean).join(' ') : 'nobody could read it'];
+      const its = sbText(cells.invoice_no);
+      const shown = [its === sbText(head.invoice_no) ? '' : 'it shows ' + (its || 'no number'), cells.supplier === head.supplier ? '' : sbText(cells.supplier), sbText(cells.invoice_date), cells.document ? [cells.currency, cells.total || cells.goods].map(sbText).filter(Boolean).join(' ') : 'nobody could read it'];
       return 'Another row with this number ' + (cells.set_aside === true ? 'was set aside' : 'is in AutoCount as ' + sbText(cells.ac2_invoice)) + ' (' + shown.filter(Boolean).join(', ') + ').';
     }).join(' ');
   };

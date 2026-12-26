@@ -1860,12 +1860,12 @@ class ClosedRowTests(Case):
             "corrected": (self.set_aside, later, None, "2026-12-10, USD 50.00"),
             "the same bill after a rename": (self.set_aside, {"due_date": "2027-01-31"}, renamed, "Alpha, 2026-12-10, USD 50.00"),
             "corrected after a rename": (self.set_aside, later, renamed, "Alpha, 2026-12-10, USD 50.00"),
-            "its number was emptied": (lambda: self.set_aside(invoice_no=""), later, None, "2026-12-10, USD 50.00"),
-            "its number was typed over": (lambda: self.set_aside(invoice_no="70009"), {"due_date": "2027-01-31"}, None, "2026-12-10, USD 50.00"),
+            "its number was emptied": (lambda: self.set_aside(invoice_no=""), later, None, "it shows no number, 2026-12-10, USD 50.00"),
+            "its number was typed over": (lambda: self.set_aside(invoice_no="70009"), {"due_date": "2027-01-31"}, None, "it shows 70009, 2026-12-10, USD 50.00"),
             "its supplier was typed over": (lambda: self.set_aside(*CorrectedInvoiceTests.TWO, supplier="Beta"), {"due_date": "2027-01-31"}, None, "Beta, 2026-12-10, USD 50.00"),
-            "its number was emptied, then a rename": (lambda: self.set_aside(invoice_no=""), later, renamed, "Alpha, 2026-12-10, USD 50.00"),
+            "its number was emptied, then a rename": (lambda: self.set_aside(invoice_no=""), later, renamed, "it shows no number, Alpha, 2026-12-10, USD 50.00"),
             "nobody could read it, the file shows the number": (lambda: self.set_aside(first=mixed), {}, None, "nobody could read it"),
-            "nobody could read it, the file name has the number": (lambda: self.set_aside(first=unread()), {}, None, "nobody could read it"),
+            "nobody could read it, the file name has the number": (lambda: self.set_aside(first=unread()), {}, None, "it shows no number, nobody could read it"),
         }
         for what, (start, more, table, shown) in cases.items():
             with self.subTest(what):
@@ -1892,7 +1892,7 @@ class ClosedRowTests(Case):
         world.file("INV 70001 c.pdf", form(invoice_date="2026-12-15"))
         for _ in range(2):
             note = self.hour(world)[2]["note"]
-            for shown in ("(2026-12-10, USD 50.00)", "(2026-12-12, USD 35.00)"):
+            for shown in ("(2026-12-10, USD 50.00)", "(it shows no number, 2026-12-12, USD 35.00)"):
                 self.assertEqual(1, note.count("Another row with this number was set aside %s." % shown), note)
             self.assertEqual(1, note.count("Look at it"))
 
@@ -2071,7 +2071,7 @@ class HandChangedFinishedRowTests(Case):
                             old, own = self.hour(world)
                             self.assertEqual((number, "2026-12-10"), (old["invoice_no"], old["invoice_date"]))
                             said = "was set aside" if now == NOW else "is in AutoCount as PI-000001"
-                            self.assertIn("Another row with this number %s (2026-12-10, USD 50.00)." % said, own["note"])
+                            self.assertIn("Another row with this number %s (it shows %s, 2026-12-10, USD 50.00)." % (said, number or "no number"), own["note"])
 
     def test_a_locked_file_whose_number_is_known(self) -> None:
         # Nobody could read the bill, but its number. It was set aside, its supplier was renamed, and its number was typed over.
@@ -2087,7 +2087,7 @@ class HandChangedFinishedRowTests(Case):
                 self.assertEqual(1, len(self.hour(world)))
                 self.put(world, "good.pdf", form())
                 for _ in range(2):
-                    self.assertEqual(self.ASIDE % "nobody could read it", self.hour(world)[1]["note"])
+                    self.assertEqual(self.ASIDE % ("it shows %s, nobody could read it" % (number or "no number")), self.hour(world)[1]["note"])
 
     def test_the_bill_of_another_supplier_never_joins(self) -> None:
         # It has the same number, date and amount.
@@ -2157,7 +2157,7 @@ class HandChangedFinishedRowTests(Case):
         for _ in range(2):
             rows = self.hour(world)
             self.assertEqual(["70002", "70002", "70003", "70001"], [r["invoice_no"] for r in rows])
-            self.assertEqual(["", self.ASIDE % "2026-12-10, USD 50.00"], [r["note"] for r in rows[2:]])
+            self.assertEqual(["", self.ASIDE % "it shows 70002, 2026-12-10, USD 50.00"], [r["note"] for r in rows[2:]])
 
     def test_the_number_of_another_bill_when_the_own_one_has_a_new_version(self) -> None:
         world = World([self.ALPHA, self.BETA], ac=books([PO], [GR]))
@@ -2174,7 +2174,7 @@ class HandChangedFinishedRowTests(Case):
             rows = self.hour(world)
         self.assertEqual(["70002", "70002", "70001"], [r["invoice_no"] for r in rows])
         self.assertEqual("2026-12-12", rows[2]["invoice_date"])
-        self.assertIn("Another row with this number was set aside (2026-12-10, USD 50.00).", rows[2]["note"])
+        self.assertIn("Another row with this number was set aside (it shows 70002, 2026-12-10, USD 50.00).", rows[2]["note"])
 
     def test_the_row_id_says_which_bill_of_a_file_it_is(self) -> None:
         # Made for a supplier and a number, or (in the inbox, where no name is known) for the file and a number.
@@ -2237,7 +2237,7 @@ class HandChangedFinishedRowTests(Case):
 
     def test_the_locked_file_of_another_supplier_is_not_named(self) -> None:
         # Only its file name has the number. Its folder says whose it is.
-        for place, note, name, number in ((where, said, *names) for where, said in ((BETA_DIR, ""), (ALPHA_DIR, self.ASIDE % "nobody could read it"))
+        for place, note, name, number in ((where, said, *names) for where, said in ((BETA_DIR, ""), (ALPHA_DIR, self.ASIDE % "it shows no number, nobody could read it"))
                                           for names in (("INV 70001 locked.pdf", "70001"), ("INV-2026-0012 locked.pdf", "INV/2026/0012"))):
             with self.subTest(place=place, number=number):
                 world = World([self.ALPHA, self.BETA], ac=books([PO], [GR]))
@@ -2531,6 +2531,128 @@ class HandChangedFinishedRowTests(Case):
             of = [i for i in range(100) if any("reading-%04d" % i in u for u in asked)]
             self.assertEqual((which, 100 + new, list(range(100))), (which, len(asked), of))
         self.assertIn("Another row with this number was set aside (2026-12-10, USD 50.00).", world.rows()[-1]["note"])
+
+    # Rows 145 to 148 of #197: a rename after the row was finished, a copy without a name, and what the note says.
+    def test_a_file_saved_again_after_a_later_rename_stays_with_its_row(self) -> None:
+        # Nobody typed anything. The supplier is renamed after the bill was finished, then its file is saved again with a due date.
+        for now in (NOW, self.MARCH):
+            for printed, rows in (("Alpha Outdoor", 1), ("Beta GmbH", 2)):  # saved again with the bill of another supplier: not its bill
+                with self.subTest(now=now, printed=printed):
+                    world = World([self.ALPHA, self.BETA], ac=books([PO], [GR], [PI] if now != NOW else []))
+                    old = world.file("INV 70001.pdf", form(), INBOX)
+                    self.hour(world)
+                    if now == NOW:
+                        world.cells(0, set_aside=True)
+                    else:
+                        world.now = now
+                        world.books(books([PO], [GR], [PI], as_at=now.replace(":40:", ":36:")))
+                    self.hour(world)
+                    world.data["sheet"]["Stock suppliers"][1] = supplier("Alpha Sports")
+                    world.gone(old["id"])
+                    new = world.file("INV 70001.pdf", form(supplier_name=printed, due_date="2027-01-31"), INBOX, id=old["id"], md5=md5("v2"),
+                                     created=world.now.replace(":40:", ":30:"))["md5Checksum"]
+                    for _ in range(2):
+                        found = self.hour(world)
+                        self.assertEqual((rows, rows == 1), (len(found), new in found[0]["read_files"]))
+                        self.assertEqual("Alpha", found[0]["supplier"])
+
+    def test_a_new_file_after_a_later_rename_gets_its_own_row_with_the_note(self) -> None:
+        world = self.finished("for its bill")
+        world.data["sheet"]["Stock suppliers"][1] = supplier("Alpha Sports")
+        self.put(world, "INV 70001 b.pdf", form(due_date="2027-01-31"))
+        for _ in range(2):
+            self.assertEqual(["", self.ASIDE % "Alpha, 2026-12-10, USD 50.00"], [r["note"] for r in self.hour(world)])
+
+    def test_a_copy_that_prints_no_supplier_leaves_the_supplier_of_the_row(self) -> None:
+        # It is the same bill (number, date and amount), so it joins and an emptied number comes back.
+        for now in (NOW, self.MARCH):
+            for made in ("for its bill", "for a locked file"):
+                for cells, kept in (({}, "Alpha"), ({"invoice_no": ""}, "Alpha"), ({"invoice_no": "", "supplier": ""}, "")):
+                    with self.subTest(now=now, made=made, **cells):
+                        world = self.finished(made, now, **cells)
+                        copy_ = self.put(world, "copy.xlsx", excel(due_date="2027-01-31"), INBOX)
+                        for _ in range(2):
+                            self.assertEqual([("70001", True)], [(r["invoice_no"], copy_ in r["read_files"]) for r in self.hour(world)])
+                            if kept or now == NOW:  # a row in AutoCount is compared again, which writes an emptied name
+                                self.assertEqual(kept, world.rows()[0]["supplier"])
+
+    def test_a_named_copy_writes_an_emptied_number_and_supplier_back(self) -> None:
+        for now in (NOW, self.MARCH):
+            with self.subTest(now=now):
+                world = self.finished("for its bill", now, invoice_no="", supplier="")
+                self.put(world, "INV 70001 b.pdf", form(due_date="2027-01-31"))
+                self.quiet(world.run("drafts"))
+                self.assertEqual([("Alpha", "70001")], [(r["supplier"], r["invoice_no"]) for r in world.rows()])
+
+    def test_a_file_saved_again_with_the_bill_of_a_supplier_with_a_similar_name(self) -> None:
+        # Its name holds "Alpha", but Alpha is in the table still, so this is no rename: the bill gets its own row.
+        world = World([self.ALPHA, supplier("Alpha Shop", "400-A002", folder="", printed="The Alpha Shop")], ac=books([PO], [GR]))
+        old = world.file("INV 70001.pdf", form(), INBOX)
+        self.hour(world)
+        world.cells(0, set_aside=True)
+        self.hour(world)
+        world.gone(old["id"])
+        new = world.file("INV 70001.pdf", form(supplier_name="The Alpha Shop"), INBOX, id=old["id"], md5=md5("v2"))["md5Checksum"]
+        for _ in range(2):
+            self.assertEqual([("Alpha", False), ("Alpha Shop", True)], [(r["supplier"], new in r["read_files"]) for r in self.hour(world)])
+
+    def test_a_named_copy_finds_the_row_of_a_bill_without_a_name(self) -> None:
+        # The first copy printed no supplier, and nobody knew whose bill it is.
+        world = World([self.ALPHA, self.BETA])
+        world.file("scan.xlsx", excel(), INBOX)
+        self.hour(world)
+        world.cells(0, set_aside=True)
+        self.assertEqual([("", "SET ASIDE")], [(r["supplier"], r["status"]) for r in self.hour(world)])
+        copy_ = self.put(world, "INV 70001.pdf", form(due_date="2027-01-31"))
+        for _ in range(2):
+            self.assertEqual([True], [copy_ in r["read_files"] for r in self.hour(world)])
+
+    def test_a_copy_without_a_date_of_a_supplier_nobody_knows(self) -> None:
+        # The name in the row was emptied. The name its file prints still says that the two are one bill.
+        world = World([self.ALPHA, self.BETA])
+        self.put(world, "first.pdf", form(supplier_name="Foo Ltd", invoice_date=""), INBOX)
+        self.hour(world)
+        world.cells(0, set_aside=True)
+        self.hour(world)
+        world.cells(0, supplier="")
+        copy_ = self.put(world, "second.pdf", form(supplier_name="Foo Ltd", invoice_date="", due_date="2027-01-31"), INBOX)
+        for _ in range(2):
+            self.assertEqual([True], [copy_ in r["read_files"] for r in self.hour(world)])
+
+    def test_the_note_says_which_number_the_finished_row_shows(self) -> None:
+        for number, shown in (("70001", ""), ("70009", "it shows 70009, "), ("", "it shows no number, "), ("70-001", "it shows 70-001, ")):
+            for now, said in ((NOW, "was set aside"), (self.MARCH, "is in AutoCount as PI-000001")):
+                with self.subTest(number=number, now=now):
+                    world = self.finished("for its bill", now, invoice_no=number)
+                    self.put(world, "INV 70001 b.pdf", form(invoice_date="2026-12-12"))
+                    for _ in range(2):
+                        self.assertIn("Another row with this number %s (%s2026-12-10, USD 50.00)." % (said, shown), self.hour(world)[1]["note"])
+
+    def test_the_names_of_the_table_are_tried_for_the_row_id(self) -> None:
+        # Supplier and number were both typed over, the number with that of the other bill in the file. The row_id still fits
+        # Alpha and 70001, so the other bill is never taken for the one that was set aside, and 70001 is not shown again.
+        for typed in ("Beta", ""):
+            with self.subTest(supplier=typed):
+                world = World([self.ALPHA, self.BETA], ac=books([PO], [GR]))
+                world.file("December.xlsx", [excel("70001"), excel("70002", [bill_line(qty=7)])])
+                self.hour(world)
+                world.fill("70001", set_aside=True, invoice_no="70002", supplier=typed)
+                for _ in range(2):
+                    self.assertEqual(["70002", "70002"], [r["invoice_no"] for r in self.hour(world)])
+                self.put(world, "INV 70001 b.pdf", form(invoice_date="2026-12-12"))
+                for _ in range(2):
+                    self.hour(world)
+                    self.assertIn("Another row with this number was set aside (it shows 70002, ", world.row()["note"])
+
+    def test_the_bill_of_another_supplier_does_not_name_a_finished_row_whose_reading_says_whose_it_is(self) -> None:
+        # The row_id does not say it: the supplier was renamed since, or the row was made for a locked file and its number was typed.
+        for made, cells, number in (("for its bill", {}, "70001"), ("for a locked file", {"invoice_no": "70002"}, "70002")):
+            with self.subTest(made=made):
+                world = self.finished(made, **cells)
+                world.data["sheet"]["Stock suppliers"][1] = supplier("Alpha Sports")
+                self.put(world, "Beta.pdf", form(number, supplier_name="Beta GmbH"), BETA_DIR)
+                for _ in range(2):
+                    self.assertEqual(["", ""], [r["note"] for r in self.hour(world)])
 
 
 class CorrectedInvoiceTests(Case):

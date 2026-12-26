@@ -1054,12 +1054,14 @@ class SyncTests(unittest.TestCase):
         # After a cancel and a new approval (K2), the result file still holds the cancel answer to U1 until the
         # poster answers K2: the row stays APPROVED, with no alert.
         k2, u1 = NOW_MS - 12 * MINUTE, NOW_MS - 100 * MINUTE
-        files = [queue_file("approved", self.ROW, k2), queue_file("undo", self.ROW, u1),
-                 queue_file("results", self.ROW, NOW_MS - 14 * MINUTE)]
-        contents = {files[0]["id"]: approved_file(self.ROW, k2), files[1]["id"]: undo_file(self.ROW, u1),
-                    files[2]["id"]: result_file(self.ROW, "CANCELLED", NOW_MS - 14 * MINUTE, doc="PI-EX101", requested_at=sgt(u1))}
         for status in ("APPROVED", "WAITING", "HELD"):
             with self.subTest(status):
+                # A WAITING row has no new approval: its file is still the first one. (One as new as the row was sent: row 50 of #197.)
+                approval = u1 - 20 * MINUTE if status == "WAITING" else k2
+                files = [queue_file("approved", self.ROW, approval), queue_file("undo", self.ROW, u1),
+                         queue_file("results", self.ROW, NOW_MS - 14 * MINUTE)]
+                contents = {files[0]["id"]: approved_file(self.ROW, approval), files[1]["id"]: undo_file(self.ROW, u1),
+                            files[2]["id"]: result_file(self.ROW, "CANCELLED", NOW_MS - 14 * MINUTE, doc="PI-EX101", requested_at=sgt(u1))}
                 sync = SyncRound([sheet_row(self.ROW, status=status, approve=status != "WAITING", status_at=sgt(k2))], files, contents)
                 self.assertIn("result", [d["purpose"] for d in sync.plan["downloads"]])
                 self.assertIsNone(sync.update(self.ROW))
@@ -2041,22 +2043,112 @@ class BillSyncTests(unittest.TestCase):
         self.assertTrue(update["note"].endswith("Approve does nothing until then: clear it."), update)
         self.assertEqual([], sync.codes())
 
+    UNMAPPED = {"status": "NO_SUPPLIER", "codes": ("", "", ""), "supplier": "Example Power Pte Ltd", "note": "No matching supplier (no_mapping): x"}
+
     def test_a_new_mapping_moves_the_row_to_waiting_with_the_defaults(self) -> None:
         row_id, pending = bill_pending()
-        row = bill_row(row_id, status="NO_SUPPLIER", codes=("", "", ""), supplier="Example Power Pte Ltd",
-                       note="No matching supplier (no_mapping): x")
+        row = bill_row(row_id, **self.UNMAPPED)
+        # First the codes come into the row. It opens for Approve one sync later, so nobody ticks a bill whose codes were not there.
         sync = self.round(row, pending)
         self.assertEqual([], sync.writes)
-        self.assertEqual({"status": "WAITING", "status_at": sgt(NOW_MS), "ac2_doc_no": "",
-                          "note": "Supplier found: check the codes, then tick Approve.", "supplier": "Example Power",
+        self.assertEqual({"status": "NO_SUPPLIER", "status_at": sgt(NOW_MS), "ac2_doc_no": "",
+                          "note": "Supplier found (Example Power) and the codes are filled in: nothing to add. Approve opens at the next sync,"
+                                  " within about 15 minutes.", "supplier": "Example Power",
                           "creditor_code": "400-E001", "account_code": "6100-000", "tax_code": "TX-9"}, sync.update(row_id))
         letters = sorted(d["range"].split("!")[1].rstrip("0123456789") for d in sync.built["body"]["data"])
         self.assertEqual(["B", "L", "M", "N", "O", "P", "Q", "R"], letters)  # supplier, the automation columns, the codes
+        filled, later = dict(row, **sync.update(row_id)), NOW_MS + 15 * MINUTE
+        self.assertEqual({"status": "WAITING", "status_at": sgt(later), "ac2_doc_no": "",
+                          "note": "Supplier found: check the codes, then tick Approve."}, self.round(filled, pending, now_ms=later).update(row_id))
+        # The supplier table was changed meanwhile, or a code was typed over: the codes of the table are filled in first.
+        for changed, tables in ((filled, {"suppliers": [dict(POWER, account_code="6200-000")]}), (dict(filled, account_code="6200-000"), {})):
+            again = self.round(changed, pending, now_ms=later, **tables).update(row_id)
+            self.assertEqual(("NO_SUPPLIER", "6200-000" if tables else "6100-000"), (again["status"], again["account_code"]))
         # A box ticked before the mapping: the row stays NO_SUPPLIER until both boxes are clear.
         ticked = self.round(dict(row, approve=True), pending)
         self.assertEqual([], ticked.writes)
         self.assertEqual("NO_SUPPLIER", ticked.update(row_id)["status"])
         self.assertTrue(ticked.update(row_id)["note"].startswith("Supplier found (Example Power), but a box is ticked"))
+
+    def test_a_tick_set_while_the_codes_come_in_is_never_sent(self) -> None:
+        """#197 row 50: Sync read the row without a tick, a person ticked it, then Sync wrote the codes."""
+        row_id, pending = bill_pending()
+        row = bill_row(row_id, **self.UNMAPPED)
+        row = dict(row, **self.round(row, pending).update(row_id), approve=True)
+        for minutes in (15, 30):
+            sync = self.round(row, pending, now_ms=NOW_MS + minutes * MINUTE)
+            self.assertEqual([], sync.writes)
+            row.update(sync.update(row_id) or {})
+            self.assertEqual("NO_SUPPLIER", row["status"])
+            self.assertIn("a box is ticked: clear Approve and Undo", row["note"])
+        # Cleared: the row opens, and only a tick after that is sent.
+        row["approve"] = False
+        row.update(self.round(row, pending, now_ms=NOW_MS + 45 * MINUTE).update(row_id))
+        self.assertEqual("WAITING", row["status"])
+        row["approve"] = True
+        self.assertEqual(["approved"], [w["kind"] for w in self.round(row, pending, now_ms=NOW_MS + 60 * MINUTE).writes])
+
+    def overlapped(self, late: dict, sent: dict, saved_ms: int, now_ms: int, result: dict | None = None, **ticks) -> SyncRound:
+        """The next sync after `late`, the row as the slower of two overlapping syncs wrote it last. The other one had saved `sent`."""
+        row_id = late["row_id"]
+        files = [queue_file("pending", row_id, NOW_MS - 90 * MINUTE), queue_file("approved", row_id, saved_ms)]
+        contents = {files[0]["id"]: bill_pending()[1], files[1]["id"]: sent}
+        if result:
+            files.append(queue_file("results", row_id, saved_ms + MINUTE))
+            contents[files[2]["id"]] = result
+        return SyncRound([dict(late, **ticks)], files, contents, suppliers=[POWER], lists=LIST_ROWS, now_ms=now_ms)
+
+    def test_a_late_write_of_an_overlapping_sync_never_hides_a_saved_approval(self) -> None:
+        """#197 row 50: two syncs overlap. The slower one read the row before the other one saved its approval, and writes last."""
+        row_id, pending = bill_pending()
+        bad = bill_row(row_id, codes=("400-E001", "6100-000", "ZZ"), approve=True)
+        good = dict(bad, tax_code="TX-9")
+        cleared = dict(bad, approve=False, **self.round(bad, pending, now_ms=NOW_MS - 15 * MINUTE).update(row_id))
+        cases = {"it refuses the tick": bad, "it opens a refused tick again": cleared, "it fills in the codes": bill_row(row_id, **self.UNMAPPED)}
+        # The slow sync decides some seconds after the other one, in the same second, or just before that one's file is stored.
+        for what, seen in cases.items():
+            for decided, stored in ((8, 6), (4, 6), (5, 6)):
+                for approve in (False, True):
+                    with self.subTest(what, decided=decided, approve=approve):
+                        (write,) = self.round(good, pending, now_ms=NOW_MS + 4000).writes
+                        late = dict(good, **self.round(seen, pending, now_ms=NOW_MS + decided * 1000).update(row_id))
+                        self.assertIn(late["status"], ("WAITING", "NO_SUPPLIER"))
+                        sync = self.overlapped(late, json.loads(write["content"]), NOW_MS + stored * 1000, NOW_MS + 15 * MINUTE, approve=approve)
+                        self.assertEqual([], sync.writes)
+                        update = sync.update(row_id)
+                        self.assertEqual(("APPROVED", sgt(NOW_MS + 4000)), (update["status"], update["status_at"]))
+                        self.assertEqual([] if approve else ["AP_CHANGED_AFTER_SEND"], sync.codes())
+                        self.assertEqual(not approve, "It was sent for posting before Approve was cleared." in update["note"])
+
+    def test_what_the_poster_said_about_an_approval_that_a_slower_sync_wrote_over(self) -> None:
+        """Only a refusal for good, and only of this very approval, says that nothing is under way."""
+        row_id, pending = bill_pending()
+        (write,) = self.round(bill_row(row_id, approve=True), pending).writes
+        late = bill_row(row_id, status_at=sgt(NOW_MS + 8000))
+        results = {
+            "it refused an earlier one": (result_file(row_id, "HELD", NOW_MS - MINUTE, reason="ac2_refused_other", retry="new_tick", approved_at=sgt(NOW_MS - 2 * MINUTE)), "APPROVED"),
+            "it holds this one and tries again": (result_file(row_id, "HELD", NOW_MS + MINUTE, reason="item_not_found", retry="auto", approved_at=sgt(NOW_MS)), "HELD"),
+            "it posted this one": (result_file(row_id, "POSTED", NOW_MS + MINUTE, doc="PI-EX101", approved_at=sgt(NOW_MS)), "POSTED"),
+        }
+        for what, (result, status) in results.items():
+            for approve in (False, True):
+                with self.subTest(what, approve=approve):
+                    sync = self.overlapped(late, json.loads(write["content"]), NOW_MS + 6000, NOW_MS + 15 * MINUTE, result, approve=approve)
+                    self.assertEqual([], sync.writes)
+                    self.assertEqual((status, "PI-EX101" if status == "POSTED" else ""), tuple(sync.update(row_id)[name] for name in ("status", "ac2_doc_no")))
+
+    def test_an_approval_the_poster_refused_a_minute_ago_is_not_taken_for_a_saved_one(self) -> None:
+        """Sync run by hand: approved, refused, cleared and open again, all within five minutes."""
+        stored, row = self.approved_bill()
+        row_id = row["row_id"]
+        refused = result_file(row_id, "HELD", NOW_MS + MINUTE, reason="ac2_refused_other", retry="new_tick", approved_at=stored["approved_at"])
+        late = dict(row, approve=False)
+        late.update(self.overlapped(late, stored, NOW_MS, NOW_MS + 2 * MINUTE, refused).update(row_id))
+        self.assertEqual("WAITING", late["status"])
+        still = self.overlapped(late, stored, NOW_MS, NOW_MS + 3 * MINUTE, refused)
+        self.assertEqual(([], [], None), (still.codes(), still.writes, still.update(row_id)))
+        again = self.overlapped(late, stored, NOW_MS, NOW_MS + 3 * MINUTE, refused, approve=True)
+        self.assertEqual(([], ["approved"]), (again.codes(), [w["kind"] for w in again.writes]))
 
     def test_changing_the_account_then_ticking_writes_approved_v2_with_it(self) -> None:
         row_id, pending = bill_pending()
@@ -3445,6 +3537,20 @@ class SentFileTests(poster_tests.PosterCase):
         self.row["approve"] = True
         self.assertEqual(([], "APPROVED"), (self.sync(), self.row["status"]))
         self.assertEqual(sgt(self.ms), json.loads(self.writes[0]["content"])["approved_at"])
+
+    def test_an_undo_refused_a_minute_ago_is_not_taken_for_a_new_one(self) -> None:
+        """The same for Undo: refused and cleared within five minutes. A new tick after that is sent."""
+        self.posted_row()
+        self.row["undo"] = True
+        self.assertEqual([], self.sync())
+        asked = json.loads(self.writes[0]["content"])["requested_at"]
+        self.ms += MINUTE
+        self.drive.add("F_RESULT_0001", self.ROW + ".json", FOLDERS["results"], json.dumps(result_file(
+            self.ROW, "POSTED", self.ms, reason="undo_paid", doc=self.row["ac2_doc_no"], requested_at=asked)), self.ms)
+        for undo, wait, status, writes in ((True, 0.5, "POSTED", 0), (False, 0.5, "POSTED", 0), (False, 6, "POSTED", 0), (True, 15, "UNDO_REQUESTED", 1)):
+            self.ms += int(wait * MINUTE)
+            self.row["undo"] = undo
+            self.assertEqual(([], status, writes), (self.sync(), self.row["status"], len(self.writes)))
 
     def bill(self, taxed: bool = True) -> dict:
         """A supplier bill instead of a consignment invoice. The poster of this repository cannot read bills yet, so
