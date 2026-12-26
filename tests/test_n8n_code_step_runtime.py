@@ -38,10 +38,7 @@ REQUIRE_ALLOWED = {
 }
 
 # Hash steps whose next step still expects the file. Exact steps, each with its reason.
-FILE_LOST_KNOWN = {
-    ("energygrid_drive_upload.workflow.json", "Hash PDF SHA256"):
-        "EnergyGrid files ship in their own pull request; keep the PDF for Hash PDF MD5 there, then remove this line",
-}
+FILE_LOST_KNOWN = {}
 
 # Steps that take a file from their own input, by type: the parameter that must hold the value to make it so.
 FILE_READERS = {
@@ -199,11 +196,8 @@ class FileAfterHashTests(unittest.TestCase):
             findings += [f for f in lost_file_findings(name, workflow) if f[:2] not in FILE_LOST_KNOWN]
         self.assertEqual(findings, [], "the Crypto step leaves the file behind: take it from the step before the hash")
 
-    def test_the_known_exception_is_still_needed(self):
-        for (name, step), reason in FILE_LOST_KNOWN.items():
-            self.assertIn("own pull request", reason)
-            self.assertIn((name, step), [f[:2] for f in lost_file_findings(name, load(name))],
-                          "%s: %s no longer loses its file: remove the exception" % (name, step))
+    def test_no_step_is_excused(self):
+        self.assertEqual(FILE_LOST_KNOWN, {}, "no step needs an excuse: name a new one here, with its reason")
 
     # The step that gets the file, the first step that needs it with its hash, and the JSON of earlier steps.
     CHAINS = {

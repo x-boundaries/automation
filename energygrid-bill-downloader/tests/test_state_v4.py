@@ -479,12 +479,14 @@ def _predecessor_drive(state, invoice: dict, *, verified: bool) -> None:
     )
 
 
-def _predecessor_delivery(state, invoice: dict, outcome: str) -> None:
-    from energygrid_bill_downloader.delivery import DELIVERY_SCHEMA
+# What the retired email step wrote into v3 rows; state.py checks the same words.
+PREDECESSOR_DELIVERY_SCHEMA = "energygrid.invoice_delivery.v1"
 
+
+def _predecessor_delivery(state, invoice: dict, outcome: str) -> None:
     delivery_id = "egmail-v1-" + hashlib.sha256(("delivery:" + invoice["invoice_id"]).encode("ascii")).hexdigest()[:32]
     metadata = {
-        "schema": DELIVERY_SCHEMA, "stream": invoice["stream"], "bill_date": invoice["bill_date"],
+        "schema": PREDECESSOR_DELIVERY_SCHEMA, "stream": invoice["stream"], "bill_date": invoice["bill_date"],
         "attachment_name": invoice["canonical_filename"], "pdf_byte_size": invoice["byte_size"],
         "pdf_sha256": invoice["sha256"],
     }
@@ -536,11 +538,9 @@ def build_predecessor_v3(path: Path, archive_root: Path, scenarios: dict) -> dic
 
 def _predecessor_pending_delivery(state, invoice: dict, *, dispatched: bool) -> None:
     """A v3 PENDING_SEND delivery (Drive is verified first, as v3 requires), optionally with a claimed dispatch."""
-    from energygrid_bill_downloader.delivery import DELIVERY_SCHEMA
-
     delivery_id = "egmail-v1-" + hashlib.sha256(("delivery:" + invoice["invoice_id"]).encode("ascii")).hexdigest()[:32]
     metadata = {
-        "schema": DELIVERY_SCHEMA, "stream": invoice["stream"], "bill_date": invoice["bill_date"],
+        "schema": PREDECESSOR_DELIVERY_SCHEMA, "stream": invoice["stream"], "bill_date": invoice["bill_date"],
         "attachment_name": invoice["canonical_filename"], "pdf_byte_size": invoice["byte_size"],
         "pdf_sha256": invoice["sha256"],
     }
@@ -1270,7 +1270,7 @@ class MigrationBlockerTests(_BuiltPredecessorBase):
 
 
 class PredecessorClassifierTests(_BuiltPredecessorBase):
-    """M1-M4 at the classifier and adoption boundary. Orchestration-level runs are in test_orchestration_v4."""
+    """M1-M4 at the classifier and adoption boundary. Whole `acquire` runs are in test_latest_bill_admission."""
 
     def classify(self, stream: str = "EB_BILL") -> dict:
         with StateV4Store(self.path) as store:
@@ -1418,7 +1418,7 @@ class MigrationRunLockTests(_BuiltPredecessorBase):
 
         before = predecessor_digest(self.path)
         state_bytes = self.path.read_bytes()
-        with RunLock(self.path.parent):  # exactly as cli.py and orchestration.py hold it around StateV3Store
+        with RunLock(self.path.parent):  # exactly as cli.py holds it around the v3 migration
             with self.assertRaises(OfflineV4Error) as caught:
                 migrate_state_database_v4(self.path, apply=True)
             self.assertEqual("EG_V4_RUN_LOCKED", caught.exception.support_ref)
@@ -1552,7 +1552,7 @@ class ShippedV3LockStaticProofTests(unittest.TestCase):
                 if isinstance(scope, ast.With):
                     for item in scope.items:
                         expr = item.context_expr
-                        if (isinstance(expr, ast.Call) and self._callee(expr) in {"RunLock", "lock_factory"}
+                        if (isinstance(expr, ast.Call) and self._callee(expr) == "RunLock"
                                 and [ast.unparse(a) for a in expr.args] == ["config.state_path.parent"]):
                             lock = ast.unparse(expr)
                 scope = parents.get(scope)
@@ -1560,25 +1560,18 @@ class ShippedV3LockStaticProofTests(unittest.TestCase):
         return sites
 
     def test_m9c_shipped_v3_entry_points_are_enclosed_by_the_run_lock(self) -> None:
-        cli = [(name, lock) for _line, name, lock in self._call_sites("cli.py")]
-        orchestration = [(name, lock) for _line, name, lock in self._call_sites("orchestration.py")]
+        sites = {path.name: sorted((name, lock) for _line, name, lock in self._call_sites(path.name))
+                 for path in self.PACKAGE.glob("*.py") if path.name != "state.py"}
+        self.assertIn("native_bridge.py", sites)
         self.assertEqual(
-            sorted([
-                ("StateV3Store", "RunLock(config.state_path.parent)"),
-                ("migrate", "RunLock(config.state_path.parent)"),
-                ("migrate", "PLAN_READ_ONLY"),
-            ]),
-            sorted(cli),
+            {
+                "cli.py": sorted([("migrate", "RunLock(config.state_path.parent)"), ("migrate", "PLAN_READ_ONLY")]),
+                # `init-uat` builds a brand new test file and refuses an existing one, so nothing can share it.
+                "native_cli.py": [("migrate_state_database_v3", "UNLOCKED")],
+            },
+            {name: found for name, found in sites.items() if found},
+            "cli.py alone opens a v3 writer on an existing file, and it holds the run lock",
         )
-        self.assertEqual([("StateV3Store", "core.lock_factory(config.state_path.parent)")], orchestration)
-
-    def test_m9c_the_shipped_lock_factory_default_is_the_run_lock(self) -> None:
-        import ast
-
-        tree = ast.parse((self.PACKAGE / "orchestration.py").read_text(encoding="utf-8"))
-        assigned = [ast.unparse(node.value) for node in ast.walk(tree)
-                    if isinstance(node, ast.Assign) and [ast.unparse(t) for t in node.targets] == ["lock_factory"]]
-        self.assertEqual(["RunLock"], assigned)
 
     def test_m9c_config_state_paths_are_resolved_and_v4_locks_the_resolved_parent(self) -> None:
         import ast
