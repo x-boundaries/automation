@@ -2680,6 +2680,25 @@ class HandChangedFinishedRowTests(Case):
                 for _ in range(2):
                     self.assertEqual(["", self.ASIDE % (shown + "2026-12-10, USD 50.00")], [r["note"] for r in self.hour(world)])
 
+    def test_the_second_row_after_a_new_printed_name_that_only_the_other_copy_fits(self) -> None:
+        # Row 154 of #197, the runbook's fifth case: one copy prints the row's own name, and the supplier's new names fit only the other one.
+        for again in (0, 1):
+            with self.subTest(saved_again=("the copy with the row's name", "the other copy")[again]):
+                world = World([supplier(folder="", printed="Alpha"), self.BETA], ac=books([PO], [GR]))
+                old = [world.file(name, form(supplier_name=printed), INBOX) for name, printed in (("INV 70001.pdf", "Alpha"), ("copy 70001.pdf", "Alpha Outdoor Pte Ltd"))]
+                self.hour(world)
+                self.assertEqual([2], [len(r["read_files"].split("\n")) for r in self.hour(world)])
+                world.cells(0, set_aside=True)
+                self.hour(world)
+                world.data["sheet"]["Stock suppliers"][1] = supplier("Alpha Sports", folder="", printed="Alpha Outdoor")
+                self.hour(world)
+                world.gone(old[again]["id"])
+                new = world.file(old[again]["name"], form(supplier_name="Alpha Outdoor Pte Ltd", due_date="2027-01-31"), INBOX, id=old[again]["id"],
+                                 md5=md5("v9"), created=world.now.replace(":40:", ":30:"))["md5Checksum"]
+                for _ in range(2):
+                    self.assertEqual([("Alpha", False, ""), ("Alpha Sports", True, self.ASIDE % "Alpha, 2026-12-10, USD 50.00")],
+                                     [(r["supplier"], new in r["read_files"], r["note"]) for r in self.hour(world)])
+
     def test_a_named_copy_finds_the_row_of_a_bill_without_a_name(self) -> None:
         # The first copy printed no supplier, and nobody knew whose bill it is.
         world = World([self.ALPHA, self.BETA])

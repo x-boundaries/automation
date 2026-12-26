@@ -40,6 +40,8 @@
 .cl .bar { height: 12px; } .cl .bar i { display: block; height: 100%; background: var(--accent); border-radius: 0 3px 3px 0; min-width: 1px; }
 .cl em { font-style: normal; font-weight: 600; text-align: right; } .cl small { text-align: right; }
 .cl:hover:not(:disabled) { background: var(--sunk); }
+/* Copy as order draft, off while there is no order figure. */
+#view [data-bcopy]:disabled { opacity: .55; cursor: not-allowed; }
 #szGrid td.h { background: color-mix(in srgb, var(--accent) calc(var(--a) * 1%), var(--surface)); border-left: 2px solid var(--surface); }
 #szGrid td.z, #szSeasons td.z { color: var(--muted); }
 #szGrid th.n:not(:last-child), #szGrid td.n:not(:last-child) { padding-left: 6px; padding-right: 8px; }

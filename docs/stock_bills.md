@@ -78,9 +78,10 @@ which bill the row is about, so they are not guessed:
   - The supplier is renamed after the row was finished: when its file is saved again with the same bill, it stays with the row.
     The saved reading of the old version says whose bill the row is about, so the bill of another supplier with a similar name
     gets its own row. When the row holds bills of two suppliers, the reading that prints the row's own name counts. A copy in a new file gets its own row too, whose `note` names the finished one.
-  - A file saved again after a rename also gets a second row, with that note, in four rare cases: the supplier was renamed both
+  - A file saved again after a rename also gets a second row, with that note, in five rare cases: the supplier was renamed both
     before and after the row was finished; the row was first made for a locked file; it was first made for a bill that prints no
-    name; or the saved reading of the old version cannot be opened. Tick `set_aside` in the new row when it is the same bill.
+    name; the saved reading of the old version cannot be opened; or the row holds two copies of the bill, one prints exactly the
+    supplier name of the row, and the supplier's new name and new printed name fit only the other copy. Tick `set_aside` in the new row when it is the same bill.
   - An emptied number: a copy of its own bill joins the row, and the right number and supplier are written back. When only the
     `supplier` was emptied, the copy joins too and the cell stays empty. A copy that prints no supplier changes no `supplier`.
   - A wrong number or supplier: no new file joins the row. The file gets its own row, whose `note` names the finished one. Only
