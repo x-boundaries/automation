@@ -2560,6 +2560,8 @@ class HandChangedFinishedRowTests(Case):
         world = self.finished("for its bill")
         world.data["sheet"]["Stock suppliers"][1] = supplier("Alpha Sports")
         self.put(world, "INV 70001 b.pdf", form(due_date="2027-01-31"))
+        old = world.rows()[0]["read_files"].split("=")[1].split("@")[0]
+        self.assertFalse([u for u in self.quiet(world.run("drafts"))["urls"] if old in u], "a reading is opened only when its own file was saved again")
         for _ in range(2):
             self.assertEqual(["", self.ASIDE % "Alpha, 2026-12-10, USD 50.00"], [r["note"] for r in self.hour(world)])
 
@@ -2595,6 +2597,72 @@ class HandChangedFinishedRowTests(Case):
         new = world.file("INV 70001.pdf", form(supplier_name="The Alpha Shop"), INBOX, id=old["id"], md5=md5("v2"))["md5Checksum"]
         for _ in range(2):
             self.assertEqual([("Alpha", False), ("Alpha Shop", True)], [(r["supplier"], new in r["read_files"]) for r in self.hour(world)])
+
+    def saved_again_after_a_rename(self, form_, others=(), first=None, own=None, lost=False) -> tuple[World, str]:
+        """Alpha's bill is set aside and Alpha is renamed. Then the same file is saved again and holds `form_`."""
+        world = World([own or self.ALPHA, *others], ac=books([PO], [GR]))
+        old = world.file("INV 70001.pdf", first or form(), INBOX)
+        self.hour(world)
+        world.cells(0, set_aside=True)
+        reading = self.hour(world)[0]["read_files"].split("=")[1].split("@")[0]
+        world.data["sheet"]["Stock suppliers"][1] = supplier("Alpha Sports")
+        if lost:
+            world.gone(reading)
+        world.gone(old["id"])
+        return world, world.file("INV 70001.pdf", form_, INBOX, id=old["id"], md5=md5("v2"), created=world.now.replace(":40:", ":30:"))["md5Checksum"]
+
+    def test_the_bill_of_another_supplier_whose_name_holds_the_old_name_gets_its_own_row(self) -> None:
+        # Row 151 of #197. Same file, number, date and amounts: only the reading of the old version says whose row it is.
+        for printed, others in (("Alphabet Trading", [supplier("Alphabet", "400-A002", folder="", printed="Alphabet Trading")]),
+                                ("Alpha Trading", [supplier("Alpha Trading", "400-A002", folder="", printed="Alpha Trading")]),
+                                ("Alphabet Trading", [])):  # a supplier that the table does not know
+            with self.subTest(printed=printed, known=bool(others)):
+                world, new = self.saved_again_after_a_rename(form(supplier_name=printed), others)
+                for _ in range(2):
+                    self.assertEqual([("Alpha", False), (others[0][0] if others else printed, True)], [(r["supplier"], new in r["read_files"]) for r in self.hour(world)])
+
+    def test_the_renamed_suppliers_own_file_stays_with_its_row(self) -> None:
+        # The table has its supplier under the new name, or the table lost it and the file prints the same name as before.
+        cases = {"the old name stands in the bill": {}, "the old name does not stand in it": {"own": supplier("AOT")}}
+        for what, more in cases.items():
+            with self.subTest(what):
+                world, new = self.saved_again_after_a_rename(form(due_date="2027-01-31"), [self.BETA], **more)
+                for _ in range(2):
+                    self.assertEqual([True], [new in r["read_files"] for r in self.hour(world)])
+        world, new = self.saved_again_after_a_rename(form(due_date="2027-01-31"), [self.BETA])
+        world.data["sheet"]["Stock suppliers"].pop(1)
+        for _ in range(2):
+            self.assertEqual([True], [new in r["read_files"] for r in self.hour(world)])
+
+    def test_the_second_rows_that_the_runbook_names_say_why_they_are_there(self) -> None:
+        # Row 150 of #197: a file saved again after a rename gets a second row in these cases. Its note names the finished one.
+        names = [supplier("Alpha Sports"), supplier("Alpha Sports Pro")]
+        for what in ("renamed before and after", "made for a locked file", "made without a name", "its old reading is gone"):
+            with self.subTest(what):
+                name, place, shown, last = "INV 70001.pdf", ALPHA_DIR, "Alpha, ", form(due_date="2027-01-31")
+                if what == "its old reading is gone":
+                    world = self.saved_again_after_a_rename(last, [self.BETA], lost=True)[0]
+                else:
+                    world = World([self.ALPHA, self.BETA], ac=books([PO], [GR]))
+                    if what == "made without a name":
+                        name, place, last = "INV 70001.xlsx", INBOX, excel(due_date="2027-01-31")
+                    old = world.file(name, unread() if "locked" in what else excel() if place == INBOX else form(), place)
+                    self.hour(world)
+                    if what == "made for a locked file":
+                        old = self.swap(world, old, name, form())
+                    elif what == "made without a name":
+                        self.put(world, "b.pdf", form())
+                    else:
+                        world.data["sheet"]["Stock suppliers"][1], shown = names.pop(0), "Alpha Sports, "
+                    self.assertEqual(1, len(self.hour(world)))
+                    world.cells(0, set_aside=True)
+                    self.hour(world)
+                    world.data["sheet"]["Stock suppliers"][1] = names.pop(0) if "before" in what else supplier("Alpha Sports")
+                    self.hour(world)
+                    world.gone(old["id"])
+                    world.file(name, last, place, id=old["id"], md5=md5("v9"), created=world.now.replace(":40:", ":30:"))
+                for _ in range(2):
+                    self.assertEqual(["", self.ASIDE % (shown + "2026-12-10, USD 50.00")], [r["note"] for r in self.hour(world)])
 
     def test_a_named_copy_finds_the_row_of_a_bill_without_a_name(self) -> None:
         # The first copy printed no supplier, and nobody knew whose bill it is.

@@ -66,6 +66,7 @@ FRAMES = [
     ("lostsup", 1400), ("lostlists", 1400), ("lostcode", 1400), ("lostall", 1400), ("raceall", 1400), ("moved", 1400),
     ("nocode", 1400), ("doubletap", 1400), ("midnightweek", 1400), ("doubled", 1400),
     ("undoheld", 1400), ("undotwice", 1400), ("undonosup", 1400), ("undolostlists", 1400),
+    ("found", 1400), ("foundbad", 1400), ("foundnolists", 1400),
 ]
 READS = [{"spreadsheetId": ONE, "range": "'Approvals'"}, {"spreadsheetId": ONE, "range": "'Suppliers'"},
          {"spreadsheetId": ONE, "range": "'Lists'"}]
@@ -419,6 +420,23 @@ class PageInChrome(unittest.TestCase):
         self.assertEqual([c["input"]["range"] for c in self.calls("addsup", tool="get_values")][-4:],
                          ["'Suppliers'", "'Approvals'", "'Suppliers'", "'Lists'"])  # read back, then Reload
 
+    def test_after_the_supplier_is_added_the_page_says_two_syncs_and_offers_nothing_to_add(self):
+        # #197 row 152: Sync fills in the codes first and opens the bill one run later.
+        two = "Approve opens after two syncs, within about 30 minutes."
+        added = self.r[("addsup", 1400)]
+        self.assertIn("move to Waiting at the sync after it, within about 30 minutes.", added["msg"])
+        self.assertEqual([], added["addSupIds"])
+        self.assertIn("Nothing to add. " + two, added["noSup"])
+        self.assertIn("two syncs, within about 30 minutes", added["noSup"])
+        found = self.r[("found", 1400)]
+        self.assertEqual(["town_council-fake00015"], found["addSupIds"])  # the only one whose supplier-table row is missing
+        self.assertEqual(1, found["noSup"].count("Nothing to add. Approve opens at the next sync, within about 15 minutes."))
+        self.assertEqual(2, found["noSup"].count("clear it in the Sheet. Then " + two))
+        self.assertEqual(1, found["noSup"].count("Nothing to add. " + two))  # Sync did not run yet: its note still says that the row is missing
+        # A table row that has to be repaired opens nothing. Without the lists nobody knows whether AutoCount has the creditor.
+        self.assertEqual(["town_council-fake00015"], self.r[("foundbad", 1400)]["addSupIds"])
+        self.assertEqual(["courier-fake0000000014", "town_council-fake00015"], self.r[("foundnolists", 1400)]["addSupIds"])
+
     def test_a_second_row_matching_the_same_bills_is_refused(self):
         r = self.r[("addclash", 1400)]
         self.assertEqual(self.calls("addclash", tool="update_values"), [])
@@ -493,6 +511,9 @@ class PageInChrome(unittest.TestCase):
         for words in ("Not sent for posting: ", "This tick is not used again"):
             self.assertIn("'" + words, sync)
             self.assertIn("'" + words, page)
+        self.assertIn("'Supplier found (' + label + ') at ' + at + ': ", sync)
+        self.assertIn("), but a box is ticked: clear Approve and Undo.", sync)
+        self.assertIn(r"/^Supplier found \(.*\) at /.test(note)", page)
 
     # ---- the new design against the page it replaces (#292 row 88)
     def test_same_rows_words_and_writes_as_the_page_it_replaces(self):

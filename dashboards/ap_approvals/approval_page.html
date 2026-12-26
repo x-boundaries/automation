@@ -444,6 +444,14 @@ td.act .under { max-width: 230px; }
     const creditor = (/sends this bill to creditor (\S+?),/.exec(note) || [])[1] || '';
     return { reason, reg, sender: sender.replace(/\.$/, ''), creditor };
   }
+  // When does a bill open whose supplier is in the table by now? Sync fills in the codes first and opens the bill one run later.
+  // '' = its supplier-table row is still missing or has to be changed.
+  function opensWhen(r, hits) {
+    const note = String(r.note || ''), ticked = r.approve || r.undo;
+    if (!ticked && /^Supplier found \(.*\) at /.test(note)) return 'Nothing to add. Approve opens at the next sync, within about 15 minutes.';
+    if (!note.startsWith('Supplier found (') && !(state.lists && hits.length === 1 && !supProblem(hits[0]))) return '';
+    return (ticked ? 'Then' : 'Nothing to add.') + ' Approve opens after two syncs, within about 30 minutes.';
+  }
   // A code's problem against the Lists tab, or ''.
   function codeProblem(name, value) {
     const l = state.lists;
@@ -675,20 +683,20 @@ td.act .under { max-width: 230px; }
   function noSupPanel(g) {
     if (!g.noSup.length) return null;
     const rows = g.noSup.filter(shown).map((r) => {
-      const f = noSupplierFacts(r), acts = [];
+      const f = noSupplierFacts(r), acts = [], hits = state.sup ? supplierHits(state.sup, r.source, [f.reg, f.sender]) : [], opens = opensWhen(r, hits);
       if (r.approve || r.undo) acts.push(pill('Box ticked', 'crit'), under(['A tick here does nothing: clear it in the Sheet.']));
-      if (state.sup && f.reason !== 'creditor_missing') acts.push(btn('Add to supplier table', Object.assign({ 'data-addsup': r.row_id }, needsLists()), 'primary'));
+      if (opens) acts.push(under([opens]));
+      else if (state.sup && f.reason !== 'creditor_missing') acts.push(btn('Add to supplier table', Object.assign({ 'data-addsup': r.row_id }, needsLists()), 'primary'));
       else if (state.sup && f.reason === 'creditor_missing') {
-        const hits = supplierHits(state.sup, r.source, [f.reg, f.sender]);
         if (hits.length === 1) acts.push(btn('Change the creditor', Object.assign({ 'data-editsup': String(hits[0].row_number) }, needsLists())));
         acts.push(under(['Or ask accounts to create creditor ' + (f.creditor || '?') + ' in AutoCount.']));
       }
       return el('tr', { 'data-row': r.row_id }, [who(r), dueCell(r), td('What is missing', [raw(r.note || '\u2014', 'note')], 'wide'), checkCell(r), amountCell(r), td('', acts, 'act')]);
     });
-    return panel('noSup', 'No matching supplier', 'These bills cannot be approved yet. Add a supplier-table row for each. ' + countWords(rows.length, g.noSup.length, 'bill'), null, [
+    return panel('noSup', 'No matching supplier', 'These bills cannot be approved yet. Add a supplier-table row where one is missing. ' + countWords(rows.length, g.noSup.length, 'bill'), null, [
       rows.length ? table('noSupTable', 'nosup', [['Supplier and invoice'], ['Due'], ['What is missing'], ['To check'], ['Total (S$)', 'n'], ['Next step']], rows) : empty('No bill here matches the filters.'),
       how(['A bill lands here when no supplier-table row matches it, or when the row names a creditor that AutoCount does not have. Add the row, or ask accounts to create the creditor in AutoCount.',
-        'The bill moves to Waiting for approval at the next sync, within about 15 minutes.'])]);
+        'Then the next sync fills in the codes, and the sync after it moves the bill to Waiting for approval: two syncs, within about 30 minutes.'])]);
   }
 
   function hiddenWords(n) { return 'A filter hides ' + n + ' more ' + (n === 1 ? 'invoice' : 'invoices') + ' ready to approve. Approve all leaves ' + (n === 1 ? 'it' : 'them') + ' out.'; }
@@ -1009,7 +1017,7 @@ td.act .under { max-width: 230px; }
       }
       return { kind: 'good', title: (rowNumber ? 'Supplier-table row ' + target + ' changed.' : 'Added to the supplier table.'),
         detail: v.supplier_label + ': creditor ' + v.creditor_code + ', account ' + v.account_code + ', tax ' + v.tax_code
-          + '. Matching bills move to Waiting at the next sync, within about 15 minutes.' };
+          + '. Matching bills without codes get these at the next sync and move to Waiting at the sync after it, within about 30 minutes.' };
     });
     if (unsure.length) {
       ask('Are these different suppliers?', 'This row matches by ' + v.match_value + '. A bill that also carries a match value below would match two rows, and two matching rows stop the bill. Only save if they are two different suppliers.',

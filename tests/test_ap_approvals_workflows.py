@@ -2052,23 +2052,79 @@ class BillSyncTests(unittest.TestCase):
         sync = self.round(row, pending)
         self.assertEqual([], sync.writes)
         self.assertEqual({"status": "NO_SUPPLIER", "status_at": sgt(NOW_MS), "ac2_doc_no": "",
-                          "note": "Supplier found (Example Power) and the codes are filled in: nothing to add. Approve opens at the next sync,"
-                                  " within about 15 minutes.", "supplier": "Example Power",
+                          "note": self.filled(NOW_MS), "supplier": "Example Power",
                           "creditor_code": "400-E001", "account_code": "6100-000", "tax_code": "TX-9"}, sync.update(row_id))
         letters = sorted(d["range"].split("!")[1].rstrip("0123456789") for d in sync.built["body"]["data"])
         self.assertEqual(["B", "L", "M", "N", "O", "P", "Q", "R"], letters)  # supplier, the automation columns, the codes
         filled, later = dict(row, **sync.update(row_id)), NOW_MS + 15 * MINUTE
-        self.assertEqual({"status": "WAITING", "status_at": sgt(later), "ac2_doc_no": "",
-                          "note": "Supplier found: check the codes, then tick Approve."}, self.round(filled, pending, now_ms=later).update(row_id))
-        # The supplier table was changed meanwhile, or a code was typed over: the codes of the table are filled in first.
-        for changed, tables in ((filled, {"suppliers": [dict(POWER, account_code="6200-000")]}), (dict(filled, account_code="6200-000"), {})):
-            again = self.round(changed, pending, now_ms=later, **tables).update(row_id)
-            self.assertEqual(("NO_SUPPLIER", "6200-000" if tables else "6100-000"), (again["status"], again["account_code"]))
+        # status_at stays the time in the note: they prove that the row was opened with the codes of that time.
+        self.assertEqual({"status": "WAITING", "status_at": sgt(NOW_MS)}, self.round(filled, pending, now_ms=later).update(row_id))
         # A box ticked before the mapping: the row stays NO_SUPPLIER until both boxes are clear.
         ticked = self.round(dict(row, approve=True), pending)
         self.assertEqual([], ticked.writes)
         self.assertEqual("NO_SUPPLIER", ticked.update(row_id)["status"])
         self.assertTrue(ticked.update(row_id)["note"].startswith("Supplier found (Example Power), but a box is ticked"))
+
+    @staticmethod
+    def filled(at_ms: int, table: str = "") -> str:
+        return ("Supplier found (Example Power) at %s: check the codes.%s Approve works once the status is WAITING, at the next sync"
+                " (within about 15 minutes)." % (sgt(at_ms), table and " The supplier table says %s." % table))
+
+    def test_a_code_somebody_typed_is_never_written_over(self) -> None:
+        """#197 row 149. The table may be changed meanwhile too: its codes come only into empty cells, and the note names the others."""
+        row_id, pending = bill_pending()
+        empty = bill_row(row_id, **self.UNMAPPED)
+        came_in = dict(empty, **self.round(empty, pending).update(row_id))
+        changed = dict(POWER, account_code="6200-000")
+        cases = {
+            "typed before the supplier was found": (dict(empty, account_code="6200-000"), POWER, "6200-000", "account_code 6100-000"),
+            "typed after the codes came in": (dict(came_in, account_code="6200-000"), POWER, "6200-000", "account_code 6100-000"),
+            "the table was changed after the codes came in": (came_in, changed, "6100-000", "account_code 6200-000"),
+            "two codes typed": (dict(came_in, account_code="6200-000", tax_code="NR-0"), POWER, "6200-000", "account_code 6100-000 and tax_code TX-9"),
+            "all as in the table": (came_in, POWER, "6100-000", ""),
+        }
+        for what, (row, power, account, table) in cases.items():
+            with self.subTest(what):
+                for minutes in (15, 30):
+                    update = self.round(row, pending, suppliers=[power], now_ms=NOW_MS + minutes * MINUTE).update(row_id) or {}
+                    self.assertNotIn("account_code", update)
+                    row = dict(row, **update)
+                    if row["status"] == "WAITING":
+                        break
+                self.assertEqual(("WAITING", "400-E001", account), (row["status"], row["creditor_code"], row["account_code"]))
+                self.assertEqual(self.filled(NOW_MS if what == "all as in the table" else NOW_MS + 15 * MINUTE, table), row["note"])
+                (write,) = self.round(dict(row, approve=True), pending, suppliers=[power], now_ms=NOW_MS + 45 * MINUTE).writes
+                self.assertEqual(account, json.loads(write["content"])["codes"]["account_code"])
+
+    def test_two_syncs_never_open_a_row_with_codes_nobody_saw(self) -> None:
+        """#197 row 149: a slow sync read the row while it was empty. Its codes, of a table that was changed, come in while others open the row."""
+        row_id, pending = bill_pending()
+        empty = bill_row(row_id, **self.UNMAPPED)
+        slow = self.round(empty, pending, suppliers=[dict(POWER, account_code="6200-000")], now_ms=NOW_MS + 5000).update(row_id)
+        came_in = dict(empty, **self.round(empty, pending).update(row_id))
+        opens = self.round(came_in, pending, now_ms=NOW_MS + MINUTE).update(row_id)
+        self.assertEqual("WAITING", opens["status"])
+        # The person ticked at 6100-000, before or after the row was open. Whichever sync writes last, 6200-000 is not sent on that tick.
+        for order in ((slow, opens), (opens, slow), (slow, opens, opens), (opens, slow, opens)):
+            with self.subTest([update["status"] for update in order]):
+                row = dict(came_in, approve=True)
+                for update in order:
+                    row.update(update)
+                self.assertEqual("6200-000", row["account_code"])
+                for minutes in (15, 30):
+                    sync = self.round(row, pending, now_ms=NOW_MS + minutes * MINUTE)
+                    self.assertEqual(([], []), (sync.writes, sync.codes()))
+                    row.update(sync.update(row_id) or {})
+                    self.assertEqual("NO_SUPPLIER", row["status"])
+                    self.assertIn("lear Approve", row["note"])
+                # Cleared: the row opens again within two syncs, with the codes that stand in it, and a new tick is sent.
+                row["approve"] = False
+                for minutes in (45, 60):
+                    row.update(self.round(row, pending, now_ms=NOW_MS + minutes * MINUTE).update(row_id) or {})
+                self.assertEqual("WAITING", row["status"])
+                self.assertIsNone(self.round(row, pending, now_ms=NOW_MS + 75 * MINUTE).update(row_id))
+                (write,) = self.round(dict(row, approve=True), pending, now_ms=NOW_MS + 90 * MINUTE).writes
+                self.assertEqual("6200-000", json.loads(write["content"])["codes"]["account_code"])
 
     def test_a_tick_set_while_the_codes_come_in_is_never_sent(self) -> None:
         """#197 row 50: Sync read the row without a tick, a person ticked it, then Sync wrote the codes."""
@@ -2081,12 +2137,13 @@ class BillSyncTests(unittest.TestCase):
             row.update(sync.update(row_id) or {})
             self.assertEqual("NO_SUPPLIER", row["status"])
             self.assertIn("a box is ticked: clear Approve and Undo", row["note"])
-        # Cleared: the row opens, and only a tick after that is sent.
+        # Cleared: the row opens after two syncs, and only a tick after that is sent.
         row["approve"] = False
-        row.update(self.round(row, pending, now_ms=NOW_MS + 45 * MINUTE).update(row_id))
-        self.assertEqual("WAITING", row["status"])
+        for minutes, status in ((45, "NO_SUPPLIER"), (60, "WAITING")):
+            row.update(self.round(row, pending, now_ms=NOW_MS + minutes * MINUTE).update(row_id))
+            self.assertEqual(status, row["status"])
         row["approve"] = True
-        self.assertEqual(["approved"], [w["kind"] for w in self.round(row, pending, now_ms=NOW_MS + 60 * MINUTE).writes])
+        self.assertEqual(["approved"], [w["kind"] for w in self.round(row, pending, now_ms=NOW_MS + 75 * MINUTE).writes])
 
     def overlapped(self, late: dict, sent: dict, saved_ms: int, now_ms: int, result: dict | None = None, **ticks) -> SyncRound:
         """The next sync after `late`, the row as the slower of two overlapping syncs wrote it last. The other one had saved `sent`."""
