@@ -2,7 +2,7 @@
 
 Checks each consignment supplier's monthly invoice against our sales report for the same supplier and month, files the invoice in the supplier's Drive folder and tells accounts the result. Workflow export: [`n8n-workflows/consignment_invoice_check.workflow.json`](../n8n-workflows/consignment_invoice_check.workflow.json), live name `Consignment Invoices - Check Against Sales Report`.
 
-Status (24 Dec 2026): in n8n, updated to this version on 24 Dec 2026, switched off. It cannot run yet: most settings and the ids of the workflows it calls are filled in, but its seven Gmail nodes have no Gmail credential, and the two price list steps have no Google Drive credential or price list file. It goes live with the other invoice intakes on the intake mailbox ([below](#go-live-with-the-other-invoice-intakes)), which is the operations inbox today. Each live step below needs its own owner OK. The version in this repository is newer than the one in n8n: it carries on after an email that fails, holds a bill when another bill of its month was held, and takes the first day of a forwarded report. The go-live update (S2 / S5) brings it in. Prices from the price list ([below](#prices-from-the-price-list)) are built and not live yet: they stay off for a supplier until its row has `price_source`.
+Status (26 Dec 2026): in n8n, updated to this version on 26 Dec 2026, switched off. It cannot run yet: most settings and the ids of the workflows it calls are filled in, but its seven Gmail nodes have no Gmail credential, and the two price list steps have no Google Drive credential or price list file. It goes live with the other invoice intakes on the intake mailbox ([below](#go-live-with-the-other-invoice-intakes)), which is the operations inbox today. Each live step below needs its own owner OK. Prices from the price list ([below](#prices-from-the-price-list)) are built and not live yet: they stay off for a supplier until its row has `price_source`.
 
 ## What it does
 
@@ -240,22 +240,26 @@ Built, not live yet. Nothing here switches the check itself on: it stays inactiv
 ### Update the live check: alerts that name each email, and notes that were not stored
 
 Do this before approval rows are switched on. The older copy tells only the first of two emails that fail for the same cause
-within 60 minutes, and when a newer check note was not stored, an older `MATCH` can count in its place. Two steps change, and
-no connection, setting or credential:
+within 60 minutes, and when a newer check note was not stored, an older `MATCH` can count in its place.
 
-| What | Steps |
+**Done on 26 Dec 2026, with the whole export.** The live copy was three merged versions behind. For another time, compare the
+live copy with the merged export first. What differs, apart from the private values that step 1 names, decides:
+
+| What differs | What to take |
 | --- | --- |
-| New `parameters` | `Decide What To File` and `Report Problems After Filing` |
+| Only the `parameters` of `Decide What To File` and `Report Problems After Filing` | these two steps, and no connection, setting or credential |
+| Anything more, because the live copy is an older version | **the whole merged export**: every step, connection and place on the canvas. Two steps alone would mix two versions |
 
 1. **Check first (read only).** Read the live workflow and note whether it is active. It equals the export it was last updated
    from in everything but ids, credentials, called workflow ids, the workflow's own settings and the values in `Supplier Settings`
    and `Email To Run Again`. Anything else that differs: stop and report. No run of it is going on.
 2. **Back up.** Export it with the date in the file name, outside this repository, and read the copy back.
-3. **Update.** Build the new version from the backup: replace the whole `parameters` of the two steps with those of the merged
-   export, and nothing else. `PUT` it. Only if it was active: then `POST /workflows/<id>/activate`, because after a `PUT` alone the
+3. **Update.** Two steps: build the new version from the backup, replace the whole `parameters` of the two steps with those of
+   the merged export, and nothing else. Whole export: take its steps, connections and places, and keep the private values of
+   step 1 from the backup, the workflow's name too. `PUT` it. Only if it was active: then `POST /workflows/<id>/activate`, because after a `PUT` alone the
    old version keeps running. If it was inactive, leave it inactive.
-4. **Read back.** Both steps equal the merged export, nothing else differs from the backup, and it is active or inactive as
-   before. If it is active, `activeVersionId` equals the new `versionId`.
+4. **Read back.** The two steps, or with the whole export every step and connection, equal the merged export apart from the
+   private values. Those are the same as in the backup, nothing else changed, and it is active or inactive as before. If it is active, `activeVersionId` equals the new `versionId`.
 
 **Undo:** `PUT` the backup, activate it only if it was active, and read back. Files stored meanwhile stay as they are: the older
 copy ignores the extra number on a PDF. Keep `approval_rows` at `false` until the new copy is in again.
