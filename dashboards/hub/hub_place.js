@@ -21,7 +21,9 @@
  * title line scrolls away. On a phone, or where the three rows would take more than a quarter of the window, one Menu button
  * stands there in their place and opens a list of every page. Filters that stand in several rows (a zoomed laptop, half a
  * screen) would still take more than that under it: then they scroll away too, and a Filters button beside Menu brings
- * them to where the reader is. --bar-h on the root element is the height of what stays.
+ * them to where the reader is. Nothing else brings them: not a drawing or another size of the window after a pick (#292 row 174).
+ * Only filters that are at the reader already stay when a pick gives them one row more. --bar-h on the root element is the
+ * height of what stays.
  *
  * The headings (#292 row 172): while a section is on the screen, its title, the line under it, its buttons and its column
  * titles stand right under the menu; then the next section's take their place. They are a second view of what is on the page,
@@ -219,15 +221,15 @@
       if (!strip || !shown(strip)) return;                       // the page is not up yet
       var up = strip.getBoundingClientRect().top - topOf(o.band), one = h(strip), two = h(o.tabs), three = h(o.bar);
       kind = menuKind(doc.documentElement.clientWidth, win.innerHeight, one + two + three);
-      o.root.classList.remove("hub-away");
+      var away = o.root.classList.contains("hub-away"); o.root.classList.remove("hub-away");
       var rows = kind === "rows", sticks = three > 0 && getComputedStyle(o.bar).position === "sticky";
       var beside = !rows && sticks && doc.documentElement.clientWidth <= PHONE;   // one row: the button stands in front of the filters
       o.root.classList.toggle("hub-rows", rows);
       o.root.classList.toggle("hub-beside", beside);
       stuckAt = rows ? one + two : beside ? 0 : menu.height();
       var count = o.bar.querySelector(".fb-count"), tall = !rows && !beside && sticks && three > ONE_ROW && stuckAt + three > win.innerHeight * SHARE;
-      // called: the reader pressed Filters, or is picking in them while a pick gives them one row more
-      called = tall && (called || (picking && o.root.classList.contains("hub-up")));
+      // called: the reader pressed Filters, or is picking in them, at the menu, while a pick gives them one row more
+      called = tall && (called || (picking && !away && o.root.classList.contains("hub-up")));
       o.root.classList.toggle("hub-away", tall && !called);
       menu.name(); menu.filters(tall, called, count ? count.textContent : "");
       barH = stuckAt + (sticks && (!tall || called) ? three : 0);
@@ -248,6 +250,8 @@
     function ask() { if (!queued) { queued = true; requestAnimationFrame(look); } }
     win.addEventListener("scroll", follow, { passive: true });
     win.addEventListener("scroll", function () { if (up) clear(); }, { passive: true });
+    // Who scrolls on is done picking, unless a list of the filters is open or the caret is in their search box.
+    win.addEventListener("scroll", function () { if (!doc.activeElement || !doc.activeElement.closest(".fb-panel, .fb-q")) picking = false; }, { passive: true });
     win.addEventListener("resize", ask);
     var size = new ResizeObserver(ask);
     [o.band, o.tabs, o.bar].forEach(function (e) { size.observe(e); });
