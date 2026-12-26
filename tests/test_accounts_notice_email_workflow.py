@@ -48,7 +48,7 @@ SETTING_PLACEHOLDERS = {
 }
 INPUT_FIELDS = [("kind", "string"), ("ref", "string"), ("short", "string"), ("lines", "array"), ("report", "object")]
 LOG_COLUMNS = ["system", "key", "severity", "outcome", "code", "folded_count", "sent_at"]
-LOG_NODES = ("Log Notice Sent", "Log Send Failed", "Log Not Sent")
+LOG_NODES = ("Log Notice Sent", "Log Send Failed", "Log Not Sent", "Log Not Handled")
 RETURN_NODES = ("Return Sent", "Return Send Failed", "Return Not Sent", "Return Rejected", "Return Internal Error")
 ALLOWED_TYPES = {
     "n8n-nodes-base.executeWorkflowTrigger",
@@ -63,16 +63,23 @@ EXPECTED_EDGES = {
     (TRIGGER, 0, SETTINGS),
     (SETTINGS, 0, VALIDATE),
     (VALIDATE, 0, "Request Is Valid"),
-    (VALIDATE, 1, "Return Internal Error"),
+    (VALIDATE, 1, "Log Not Handled"),
     ("Request Is Valid", 0, READ),
-    ("Request Is Valid", 1, "Return Rejected"),
+    ("Request Is Valid", 1, "Request Was Refused"),
+    ("Request Was Refused", 0, "Return Rejected"),
+    ("Request Was Refused", 1, "Log Not Handled"),
     (READ, 0, DECIDE),
     (DECIDE, 0, "Send It"),
-    (DECIDE, 1, "Return Internal Error"),
+    (DECIDE, 1, "Log Not Handled"),
     ("Send It", 0, RENDER),
-    (RENDER, 0, GMAIL),
-    (RENDER, 1, "Classify Send Error"),
-    ("Send It", 1, "Log Not Sent"),
+    (RENDER, 0, "Email Was Written"),
+    (RENDER, 1, "Log Not Handled"),
+    ("Email Was Written", 0, GMAIL),
+    ("Email Was Written", 1, "Log Not Handled"),
+    ("Send It", 1, "Notice Was Held"),
+    ("Notice Was Held", 0, "Log Not Sent"),
+    ("Notice Was Held", 1, "Log Not Handled"),
+    ("Log Not Handled", 0, "Return Internal Error"),
     (GMAIL, 0, "Log Notice Sent"),
     (GMAIL, 1, "Classify Send Error"),
     ("Log Notice Sent", 0, "Return Sent"),
@@ -350,12 +357,12 @@ class AccountsNoticeEmailShapeTests(unittest.TestCase):
         self.assertEqual(working - {e[0] for e in EXPECTED_EDGES}, set(RETURN_NODES))
         for name in (VALIDATE, DECIDE, RENDER, GMAIL):
             self.assertEqual(self.nodes[name].get("onError"), "continueErrorOutput", name)
-        # A rejected request can never reach Gmail or the log.
-        rejected_path = reachable({e for e in edges if e != ("Request Is Valid", 0, READ)}, "Request Is Valid")
-        self.assertEqual(rejected_path, {"Return Rejected"})
+        # A rejected request can never reach Gmail or the log; one with no result at all never reaches Gmail.
+        self.assertEqual({t for s, _, t in edges if s == "Return Rejected" or (s, _) == ("Request Was Refused", 0)}, {"Return Rejected"})
+        self.assertEqual(reachable(edges, "Log Not Handled"), {"Return Internal Error"})
         # Gmail is reached only through the decision's "send" branch, then Render Email.
         self.assertEqual([(s, i) for s, i, t in edges if t == RENDER], [("Send It", 0)])
-        self.assertEqual([(s, i) for s, i, t in edges if t == GMAIL], [(RENDER, 0)])
+        self.assertEqual([(s, i) for s, i, t in edges if t == GMAIL], [("Email Was Written", 0)])
         send_it = self.nodes["Send It"]["parameters"]["conditions"]["conditions"]
         self.assertEqual([(c["leftValue"], c["rightValue"]) for c in send_it], [("={{ $json.send === true }}", True)])
         valid = self.nodes["Request Is Valid"]["parameters"]["conditions"]["conditions"]
@@ -428,6 +435,8 @@ class AccountsNoticeEmailShapeTests(unittest.TestCase):
             self.assertEqual([c["id"] for c in columns["schema"]], LOG_COLUMNS, name)
             self.assertEqual(node.get("onError"), "continueRegularOutput", name)
             self.assertIs(node.get("alwaysOutputData"), True, name)
+            if name == "Log Not Handled":  # no decision to take from: tests/test_email_sender_whole_runs.py checks its row
+                continue
             # Every logged value comes from the decision's log row (keys and codes) or a fixed word.
             for column, value in columns["value"].items():
                 self.assertTrue(value.startswith("={{ $('Decide Send Or Hold').first().json.log_row.")

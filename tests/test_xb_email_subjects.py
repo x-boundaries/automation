@@ -26,6 +26,7 @@ import email_subjects as want  # noqa: E402
 SHARED = ROOT / "n8n-workflows" / "shared"
 OPS = ROOT / "n8n-workflows" / "ops_alert_email.workflow.json"
 ACCOUNTS = ROOT / "n8n-workflows" / "accounts_notice_email.workflow.json"
+ENERGYGRID_OWNER = ROOT / "n8n-workflows" / "energygrid_owner_email.workflow.json"
 # 23 Dec 2026 10:05:00 SGT: a fixed clock for the fold window and the mail Date header.
 NOW_MS = 1797991500000
 # The shape of every subject: one space inside each bracket, then a word, a number or a kept lower-case name.
@@ -76,6 +77,20 @@ process.stdout.write(JSON.stringify(JSON.parse(fs.readFileSync(casesPath, 'utf8'
   try { return { ok: true, out: FN[c.fn](c) }; } catch (error) { return { ok: false, error: String(error.stack) }; }
 })));
 """
+
+# Keys a workflow puts together from parts the search below cannot follow: the fixed start of each.
+KEY_OF = {
+    "stock_issues_monthly_send.workflow.json": ["stock_issues_monthly_held:", "restock_weekly_held:"],
+    "town_council_notice_intake.workflow.json": ["run_failed:", "no_notice_this_month"],
+    "consignment_invoice_check.workflow.json": ["run_failed:", "consign_", "unexpected_error"],
+}
+
+
+def _strings(value):
+    if isinstance(value, dict):
+        value = list(value.values())
+    return [value] if isinstance(value, str) else [text for one in value for text in _strings(one)] if isinstance(value, list) else []
+
 
 STATUS = {"ERROR": "FAIL", "WARN": "WARN", "INFO": "OK"}
 
@@ -175,6 +190,32 @@ class EmailSubjectTests(unittest.TestCase):
         self.assert_subjects([alert(system, severity, key, short) for system, severity, key, short, _ in want.ALERT_CODES],
                              [subject for *_, subject in want.ALERT_CODES])
 
+    def test_no_code_an_automation_can_raise_reads_needs_a_look_or_something_failed(self):
+        # Every workflow that calls XB Ops Alert Email without a report: its subject comes only from its key. Each key it
+        # writes down starts with fixed words, which must be known to XB_KEY_WORDS, with or without an ending.
+        cases, origin = [], []
+        for path in sorted((ROOT / "n8n-workflows").glob("*.workflow.json")):
+            workflow = json.loads(path.read_text(encoding="utf-8"))
+            sends = [node["parameters"]["workflowInputs"]["value"] for node in workflow["nodes"]
+                     if node["type"] == "n8n-nodes-base.executeWorkflow"]
+            sends = [value for value in sends if "severity" in value and "report" not in value]
+            if not sends:
+                continue
+            words = "\n".join([value["key"] for value in sends if not value["key"].startswith("=")]
+                              + [line for node in workflow["nodes"] for text in _strings(node["parameters"]) for line in text.split("\n")
+                                 if not line.strip().startswith("//")])
+            starts = set(re.findall(r"\bkey(?: =|:) \(?(?:\w+ \? )?'([a-z]+_[a-z_:]*)", words)) | set(KEY_OF.get(path.name, ()))
+            self.assertTrue(starts or path.name in ("xb_heartbeat.workflow.json", "member_sync_daily_summary.workflow.json"),
+                            path.name + ": no key found, so name one in KEY_OF")
+            for start in starts:
+                for key in {start, start + "x1"} if start[-1] in "_:" else {start}:
+                    cases.append(alert(sends[0]["system"], "ERROR", key, key))
+                    origin.append((path.name, key))
+        self.assertGreater(len(cases), 15)
+        for (name, key), out in zip(origin, self.outs(cases)):
+            with self.subTest(workflow=name, key=key):
+                self.assertNotRegex(subject_of(out["raw"]), r"\] (Something Failed|Needs a Look)$", "give it words in XB_KEY_WORDS")
+
     def test_heartbeat_health_and_daily_summary_subjects(self):
         cases = [alert("MEMBER-SYNC" if key == "daily_summary" else "HEALTH", severity, key, short, title)
                  for key, severity, short, title, _ in want.DAILY]
@@ -250,6 +291,151 @@ class EmailSubjectTests(unittest.TestCase):
                 self.assertRegex(subject, r"^\[ [A-Z][A-Za-z/ ]* \] \S")
                 self.assertNotIn("undefined", subject)
                 self.assertNotIn("_", subject)
+
+
+# What sends an email. A workflow: a Send Email step, a Gmail step that sends or replies, or a request to a mail API.
+# A script: one of these calls.
+MAIL_API = re.compile(r"gmail/v1/users/[^\s\"']*(?:messages|drafts)/send|graph\.microsoft\.com/[^\s\"']*sendMail|"
+                      r"api\.(?:sendgrid|mailgun|postmarkapp|resend)\.(?:com|net)/")
+MAIL_CALL = re.compile(r"\b(?:MailApp|GmailApp)\s*\.\s*(?:sendEmail|createDraft)|\bsmtplib\b|Send-MailMessage|Net\.Mail\.|\bnodemailer\b|"
+                       + MAIL_API.pattern)
+SCRIPTS = {".py", ".js", ".cjs", ".mjs", ".gs", ".ps1", ".cmd"}
+# Senders whose subject is not in this style, with the reason. Everything else must follow it.
+EXCEPTIONS = {
+    "n8n-workflows/member_welcome_email_outbox.workflow.json":
+        "goes to a customer, who reads a greeting and not the name of a system; not live",
+    "n8n-workflows/energygrid_invoice_delivery.workflow.json":
+        "not live, and an EnergyGrid file: its subject changes in an EnergyGrid pull request, before it goes live",
+}
+
+
+def sends_email(node):
+    kind, given = node["type"], node["parameters"]
+    if kind == "n8n-nodes-base.emailSend":
+        return True
+    if kind == "n8n-nodes-base.gmail":  # n8n leaves out the values it takes by itself: a message, sent
+        return (given.get("resource", "message"), given.get("operation", "send")) in {
+            ("message", "send"), ("message", "reply"), ("message", "sendAndWait"), ("thread", "reply")}
+    return any(MAIL_API.search(text) for text in _strings(given)) and kind == "n8n-nodes-base.httpRequest"
+
+
+def email_senders():
+    """Path -> the sending steps of a workflow, or the text of a script, for every sender Git knows or could add."""
+    listed = subprocess.run(["git", "ls-files", "--cached", "--others", "--exclude-standard"], cwd=ROOT, capture_output=True,
+                            text=True, encoding="utf-8", check=True).stdout.splitlines()
+    found = {}
+    for name in sorted(set(listed)):
+        path = ROOT / name
+        if "tests" in Path(name).parts or not path.is_file():
+            continue
+        if name.endswith(".workflow.json"):
+            steps = [node for node in json.loads(path.read_text(encoding="utf-8"))["nodes"] if sends_email(node)]
+            if steps:
+                found[name] = steps
+        elif path.suffix in SCRIPTS:
+            text = path.read_text(encoding="utf-8", errors="replace")
+            if MAIL_CALL.search(text):
+                found[name] = text
+    return found
+
+
+class EverySenderTests(unittest.TestCase):
+    """Every workflow and script that sends an email, also one that is added later (#325)."""
+
+    def test_energygrid_names_the_bill_with_its_month_and_without_it(self):
+        subjects = energygrid_subjects(None)
+        self.assertLessEqual({"[ EnergyGrid ] EB Bill Filed, Sep 2026", "[ EnergyGrid ] EB Bill Filed",
+                              "[ EnergyGrid ] Tenant Bill Needs Attention", "[ EnergyGrid ] EB Bill Hold Released, Sep 2026"},
+                             set(subjects))
+
+    def test_every_sender_follows_the_subject_style_or_is_a_named_exception(self):
+        found = email_senders()
+        self.assertEqual(set(EXCEPTIONS) - set(found), set(), "an exception that sends nothing any more: take it out")
+        for name, sender in found.items():
+            if name in EXCEPTIONS:
+                continue
+            with self.subTest(sender=name):
+                subjects = SUBJECTS_OF.get(name, written_subjects)(sender)
+                self.assertTrue(subjects, "no subject found: say in SUBJECTS_OF how to read it")
+                for subject in subjects:
+                    self.assertRegex(subject, STYLE_RE)
+                    self.assertLessEqual(len(subject), MAX_SUBJECT)
+
+    def test_the_search_finds_each_way_to_send(self):
+        def step(kind, **given):
+            return {"type": "n8n-nodes-base." + kind, "parameters": given}
+        for node, sends in ((step("emailSend"), True), (step("gmail", sendTo="a@example.com"), True),
+                            (step("gmail", operation="reply"), True), (step("gmail", resource="thread", operation="addLabels"), False),
+                            (step("gmail", operation="get"), False), (step("httpRequest", url="https://example.com/x"), False),
+                            (step("httpRequest", url="https://gmail.googleapis.com/gmail/v1/users/me/messages/send"), True)):
+            self.assertIs(sends_email(node), sends, node)
+        self.assertLessEqual({"n8n-workflows/ops_alert_email.workflow.json", "n8n-workflows/accounts_notice_email.workflow.json",
+                              "apps-script/xb_heartbeat_watch/Code.js"}, set(email_senders()))
+        self.assertIsNone(STYLE_RE.match("Stock report for November"))
+
+
+def written_subjects(sender):
+    """A sender that is not in SUBJECTS_OF: the subject must be plain text in the sending step."""
+    if isinstance(sender, str):
+        return []
+    return [str(node["parameters"].get("subject", "")).removeprefix("=") for node in sender]
+
+
+def ops_subjects(_steps):
+    # The subject comes from the shared code (all titles and codes go through it above), or is the one of the plain email.
+    code = json.dumps(json.loads(OPS.read_text(encoding="utf-8"))["nodes"], ensure_ascii=False)
+    plain = re.findall(r"const subject = decided \? plan\.mail\.subject : '([^']+)';", code)
+    return plain + drawn([alert(*row[:4]) for row in want.ALERT_CODES])
+
+
+def accounts_subjects(_steps):
+    return drawn([notice(kind, short, live=True) for kind, short, _ in want.NOTICES])
+
+
+def heartbeat_watch_subjects(text):
+    names = set(re.findall(r"^\s+emailOwner\((\w+),", text, re.M))
+    return [re.search(r"^const " + name + r" = '([^']+)';$", text, re.M).group(1) for name in sorted(names)]
+
+
+# Both steps of EnergyGrid's own sender that can write the message: Draw Email, and Choose Message without it.
+ENERGYGRID = r"""
+const [path, given] = process.argv.slice(1); // node -e has no script name
+const nodes = JSON.parse(require('fs').readFileSync(path, 'utf8')).nodes;
+const step = (name) => nodes.find((node) => node.name === name).parameters;
+String.prototype.base64Encode = function () { return Buffer.from(String(this), 'utf8').toString('base64'); };
+const code = step('Draw Email').jsCode;
+const plain = step('Choose Message').assignments.assignments[0].value.replace(/^=\{\{/, '').replace(/\}\}$/, '');
+const raws = JSON.parse(given).flatMap((request) => {
+  const mail = { recipient: 'owner@example.com', text: 'Made-up text.', request };
+  const at = () => ({ first: () => ({ json: mail }) });
+  return [new Function('$', code)(at)[0].json.raw, new Function('$', '$json', 'return (' + plain + ');')(at, {})];
+});
+process.stdout.write(JSON.stringify(raws));
+"""
+
+
+def energygrid_subjects(_steps):
+    requests = [{"kind": kind, "stream": stream, "status_text": status, "display_filename": name, "drive_file_id": "x", "support_ref": "x"}
+                for stream in ("EB_BILL", "TENANT_BILL") for name in ("SEP 2026 - EnergyGrid - EB Bill - x.pdf", "x.pdf")
+                for kind, status in (("SUCCESS", "SUCCESS"), ("ATTENTION", "DRIVE_UPLOAD_HOLD"),
+                                     ("ATTENTION", "HOLD_RELEASED_NO_DISPATCH"))]
+    done = subprocess.run([shutil.which("node") or "node", "-e", ENERGYGRID, str(ENERGYGRID_OWNER), json.dumps(requests)],
+                          capture_output=True, encoding="utf-8", timeout=60, check=False)
+    if done.returncode:
+        raise AssertionError(done.stderr[-2000:])
+    return [subject_of(raw) for raw in json.loads(done.stdout)]
+
+
+def drawn(cases):
+    return [subject_of(result["out"]["raw"]) for result in run(cases)]
+
+
+SUBJECTS_OF = {
+    "n8n-workflows/ops_alert_email.workflow.json": ops_subjects,
+    "n8n-workflows/accounts_notice_email.workflow.json": accounts_subjects,
+    "apps-script/xb_heartbeat_watch/Code.js": heartbeat_watch_subjects,
+    "n8n-workflows/energygrid_owner_email.workflow.json": energygrid_subjects,
+}
 
 
 if __name__ == "__main__":

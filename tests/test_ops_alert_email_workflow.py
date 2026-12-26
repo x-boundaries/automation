@@ -32,6 +32,8 @@ VALIDATE = "Validate Alert Request"
 DECIDE = "Decide Fold Or Send"
 GMAIL = "Send Alert Email"
 RENDER = "Render Email"
+CHOOSE = "Choose Message"
+MESSAGE = "$('Choose Message').first().json.message."
 GENERATOR = ROOT / "n8n-workflows" / "scripts" / "generate_email_render.py"
 NEXT_BOX = "<strong>Next:</strong> Forward this email to Claude.</div>"
 RECIPIENT_PLACEHOLDER = "REPLACE_WITH_OPERATIONS_INBOX"
@@ -42,7 +44,7 @@ INPUT_FIELDS = [("system", "string"), ("severity", "string"), ("key", "string"),
 FOLD_RULE = "XB automation: repeats within 60 minutes are folded"
 LOG_COLUMNS = ["system", "key", "severity", "outcome", "code", "folded_count", "sent_at"]
 LOG_NODES = ("Log Held Back Alert", "Log Email Sent", "Log Send Failed")
-RETURN_NODES = ("Return Sent", "Return Send Failed", "Return Held Back", "Return Rejected", "Return Internal Error")
+RETURN_NODES = ("Return Sent", "Return Send Failed", "Return Held Back", "Return Rejected")
 ALLOWED_TYPES = {
     "n8n-nodes-base.executeWorkflowTrigger",
     "n8n-nodes-base.code",
@@ -55,18 +57,21 @@ ALLOWED_TYPES = {
 EXPECTED_EDGES = {
     ("When Called By Another Workflow", 0, VALIDATE),
     (VALIDATE, 0, "Request Is Valid"),
-    (VALIDATE, 1, "Return Internal Error"),
+    (VALIDATE, 1, CHOOSE),
     ("Request Is Valid", 0, "Read Recent Log"),
-    ("Request Is Valid", 1, "Return Rejected"),
+    ("Request Is Valid", 1, "Request Was Refused"),
+    ("Request Was Refused", 0, "Return Rejected"),
+    ("Request Was Refused", 1, CHOOSE),
     ("Read Recent Log", 0, DECIDE),
     (DECIDE, 0, "Hold Back Alert"),
-    (DECIDE, 1, "Return Internal Error"),
+    (DECIDE, 1, CHOOSE),
     ("Hold Back Alert", 0, "Log Held Back Alert"),
     ("Hold Back Alert", 1, RENDER),
     ("Log Held Back Alert", 0, "Flood Notice Due"),
     ("Flood Notice Due", 0, RENDER),
-    (RENDER, 0, GMAIL),
-    (RENDER, 1, "Classify Send Error"),
+    (RENDER, 0, CHOOSE),
+    (RENDER, 1, CHOOSE),
+    (CHOOSE, 0, GMAIL),
     ("Flood Notice Due", 1, "Return Held Back"),
     (GMAIL, 0, "Log Email Sent"),
     (GMAIL, 1, "Classify Send Error"),
@@ -241,6 +246,9 @@ class OpsAlertEmailShapeTests(unittest.TestCase):
         self.assertEqual(sinks, set(RETURN_NODES))
         for name in (VALIDATE, DECIDE, RENDER, GMAIL):
             self.assertEqual(self.nodes[name].get("onError"), "continueErrorOutput", name)
+        # The step that settles the message needs no task runner. If it fails itself, the run fails: the caller sees it.
+        self.assertEqual((self.nodes[CHOOSE]["type"], self.nodes[CHOOSE].get("onError"), self.nodes[CHOOSE]["executeOnce"]),
+                         ("n8n-nodes-base.set", None, True))
 
     def test_a_failed_log_read_reaches_decide_once(self):
         # G2 H1: with an error output wired too, a failed read ran Decide twice (once on the empty
@@ -266,7 +274,7 @@ class OpsAlertEmailShapeTests(unittest.TestCase):
             "sendBody": True,
             "contentType": "json",
             "specifyBody": "json",
-            "jsonBody": "={{ JSON.stringify({ raw: $('Render Email').first().json.raw }) }}",
+            "jsonBody": "={{ JSON.stringify({ raw: " + MESSAGE + "raw }) }}",
             "options": {"redirect": {"redirect": {"followRedirects": False}}, "timeout": 60000},
         })
         # No automatic retry: a retry after a timeout can double-send (same rule as Owner Email).
@@ -278,10 +286,11 @@ class OpsAlertEmailShapeTests(unittest.TestCase):
         self.assertNotIn("n8n-nodes-base.gmail", types)
         render = self.nodes[RENDER]
         self.assertEqual((render["type"], render.get("onError")), ("n8n-nodes-base.code", "continueErrorOutput"))
-        # The placeholder is the only recipient value in the export (outside the notes), in Render Email only.
+        # The placeholder is the only recipient value in the export (outside the notes), in the two steps that write a message.
         working = json.dumps([n for n in self.workflow["nodes"] if n["type"] != "n8n-nodes-base.stickyNote"])
-        self.assertEqual(working.count(RECIPIENT_PLACEHOLDER), 1)
+        self.assertEqual(working.count(RECIPIENT_PLACEHOLDER), 2)
         self.assertIn("const RECIPIENT = '" + RECIPIENT_PLACEHOLDER + "';", render["parameters"]["jsCode"])
+        self.assertIn("'To: " + RECIPIENT_PLACEHOLDER + "'", self.message_expression())
         self.assertNotIn('"sendTo"', WORKFLOW.read_text(encoding="utf-8"))
         # Its renderer is the generated copy of the shared source (the drift check covers this target).
         spec = importlib.util.spec_from_file_location("generate_email_render", GENERATOR)
@@ -289,20 +298,16 @@ class OpsAlertEmailShapeTests(unittest.TestCase):
         spec.loader.exec_module(generator)
         self.assertEqual(generator.TARGETS["ops_alert_email.workflow.json"], {VALIDATE: ["report-check"], "Decide Fold Or Send": ["subject"], RENDER: ["design", "render"]})
 
-    def test_render_failed_reaches_the_log_row_and_never_the_answer(self):
-        code = self.nodes["Log Email Sent"]["parameters"]["columns"]["value"]["code"]
-        self.assertEqual(code, "={{ $('Decide Fold Or Send').first().json.mail_row.code"
-                               " || $('Render Email').first().json.render_code }}")
-        sent = {a["name"]: a["value"] for a in self.nodes["Return Sent"]["parameters"]["assignments"]["assignments"]}
-        self.assertEqual(sent["code"], "={{ $('Decide Fold Or Send').first().json.mail_row.code }}")
-        body = code[4:-3]
-        script = ("const cases = %s; process.stdout.write(JSON.stringify(cases.map(([a, b]) => { const $ = (n) => "
-                  "({ first: () => ({ json: n === 'Render Email' ? { render_code: b } : { mail_row: { code: a } } }) }); "
-                  "return (%s); })));" % (json.dumps([["", ""], ["", "render_failed"], ["log_read_failed", "render_failed"],
-                                                      ["log_read_failed", ""]]), body))
-        done = subprocess.run([shutil.which("node"), "-e", script], capture_output=True, text=True, timeout=60)
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual(json.loads(done.stdout), ["", "render_failed", "log_read_failed", "log_read_failed"])
+    def message_expression(self):
+        (one,) = self.nodes[CHOOSE]["parameters"]["assignments"]["assignments"]
+        self.assertEqual((one["name"], one["type"]), ("message", "object"))
+        return one["value"]
+
+    def test_the_expression_is_one_n8n_can_read(self):
+        # n8n ends an expression at the first "}}".
+        value = self.message_expression()
+        self.assertTrue(value.startswith("={{ ") and value.endswith(" }}"))
+        self.assertNotIn("}}", value[:-2])
 
     def test_every_outcome_is_logged_and_a_log_failure_never_blocks(self):
         outcomes = {}
@@ -336,13 +341,13 @@ class OpsAlertEmailShapeTests(unittest.TestCase):
         self.assertEqual(read["limit"], 500)
         # G2 L3: a send_failed row carries the same k as the send it stands for; the doc says so.
         self.assertEqual(self.nodes["Log Send Failed"]["parameters"]["columns"]["value"]["folded_count"],
-                         "={{ $('Decide Fold Or Send').first().json.mail_row.folded_count }}")
+                         "={{ " + MESSAGE + "folded_count }}")
         self.assertIn("On a `sent` or `send_failed` row of an alert", TABLE_DOC.read_text(encoding="utf-8"))
 
     def test_send_failed_is_returned_never_thrown(self):
         failed = {a["name"]: a["value"] for a in
                   self.nodes["Return Send Failed"]["parameters"]["assignments"]["assignments"]}
-        self.assertEqual(failed["outcome"], "={{ $('Decide Fold Or Send').first().json.held_outcome || 'send_failed' }}")
+        self.assertEqual(failed["outcome"], "={{ " + MESSAGE + "held_outcome || 'send_failed' }}")
         self.assertEqual(failed["code"], "={{ $('Classify Send Error').first().json.send_code }}")
         for name in RETURN_NODES:
             fields = [a["name"] for a in self.nodes[name]["parameters"]["assignments"]["assignments"]]
@@ -1156,8 +1161,8 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
                 self.assertEqual(message["Subject"], plan["mail"]["subject"])
 
     def test_a_message_that_cannot_be_built_fails_to_the_error_output(self):
-        # Render Email continues on its error output to Classify Send Error, so this is send_failed, never lost
-        # silently and never sent with a broken header.
+        # Render Email continues on its error output to Choose Message, which sends the text plain, with a clean header
+        # (tests/test_email_sender_whole_runs.py).
         plan = self.decide([])
         result = self.render({**plan, "mail": {**plan["mail"], "subject": "x\r\nBcc: someone"}}, expect_ok=False)
         self.assertEqual(result, {"ok": False, "error": "bad header Subject"})
