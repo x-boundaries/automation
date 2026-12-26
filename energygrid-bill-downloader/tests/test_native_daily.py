@@ -685,6 +685,48 @@ class OwnerEmailTests(DailyBase):
         self.assertIn("EG_DAILY_FAILURE_NOTICE_UNCERTAIN", result["withheld_reasons"])
         self.assertEqual([], self.n8n.sent)
 
+    def test_a_lost_bill_filed_email_withholds_the_report_once(self) -> None:
+        """Row #244:43: the bill is in Drive but its email is lost, so the 14:00 missed-report email must come."""
+        faults = {"no answer": ("email_mode", "TIMEOUT", "UNKNOWN"), "Gmail failed": ("email_mode", "GMAIL_ERROR", "UNKNOWN"),
+                  "n8n refused": ("prefix", "Another Prefix", "HOLD")}
+        for name, (attribute, value, state) in faults.items():
+            with self.subTest(name):
+                self.tearDown()
+                self.setUp()
+                healthy = getattr(self.n8n, attribute)
+                setattr(self.n8n, attribute, value)
+                lost = self.run_daily()
+                self.assertEqual((daily.WITHHELD, 20, ["EG_DAILY_FILED_NOTICE_UNCERTAIN"], "DRAINED"), (
+                    lost["monitor_report"], lost["exit_code"], lost["withheld_reasons"], lost["status_outcome"]))
+                self.assertEqual({("SUCCESS", EB, state), ("SUCCESS", TN, state)}, set(self.notification_states()))
+                setattr(self.n8n, attribute, healthy)
+                sent = list(self.n8n.sent)
+                for _ in range(2):  # told once: the next days report as usual and send nothing again
+                    later = self.run_daily()
+                    self.assertEqual((daily.SUBMIT, 0, []), (
+                        later["monitor_report"], later["exit_code"], later["withheld_reasons"]))
+                self.assertEqual(sent, self.n8n.sent)
+                self.assertEqual({state}, {row[2] for row in self.notification_states()}, "no state is changed for it")
+                # A lost email of a later bill is told again.
+                setattr(self.n8n, attribute, value)
+                newer = self.run_daily(self.adapters({EB: [("EB Invoice 0003.pdf", "2026-10-01")], TN: []}))
+                self.assertEqual(["EG_DAILY_FILED_NOTICE_UNCERTAIN"], newer["withheld_reasons"])
+
+    def test_a_bill_filed_email_lost_in_a_crash_is_told_by_the_next_run(self) -> None:
+        self.n8n.email_mode = "CRASH"
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_daily()  # no result line, so no report either
+        self.n8n.email_mode = "OK"
+        reasons = [self.run_daily()["withheld_reasons"] for _ in range(2)]
+        self.assertEqual([["EG_DAILY_FILED_NOTICE_UNCERTAIN"], []], reasons)
+
+    def test_a_lost_email_of_each_kind_has_its_own_reason(self) -> None:
+        self.n8n.email_mode = "GMAIL_ERROR"
+        portal = self.adapters()
+        portal[TN] = FailingAdapter()
+        self.assertEqual({"EG_DAILY_FAILURE_NOTICE_UNCERTAIN", "EG_DAILY_FILED_NOTICE_UNCERTAIN"},
+                         set(self.run_daily(portal)["withheld_reasons"]))
+
     def test_render_mismatch_is_refused_before_any_send_and_held(self) -> None:
         self.n8n.prefix = "Another Prefix"
         self.run_daily()
