@@ -192,10 +192,10 @@ class StaticContractTests(unittest.TestCase):
                           "responseMode": "responseNode", "options": {}}, hooks[0]["parameters"])
 
     def test_exactly_one_gmail_send_with_no_retry_attribution_or_extra_recipients(self) -> None:
-        gmail = [node for node in self.workflow["nodes"] if "gmail.googleapis.com" in json.dumps(node["parameters"])
-                 or node["type"] == "n8n-nodes-base.gmail"]
-        self.assertEqual([GMAIL], [node["name"] for node in gmail])
-        node = gmail[0]
+        # No Gmail node is allowed (ALLOWED_TYPES), so only an HTTP Request can send; the other one is a GET.
+        calls = {name for name, node in self.nodes.items() if node["type"] == "n8n-nodes-base.httpRequest"}
+        self.assertEqual({"Get Sender Identity", GMAIL}, calls)
+        node = self.nodes[GMAIL]
         self.assertIs(False, node["retryOnFail"], "at most one send attempt: never retried")
         self.assertEqual("continueErrorOutput", node["onError"])
         # The message is the one Draw Email built; an answer that is not a plain success goes to the error output.

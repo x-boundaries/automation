@@ -216,7 +216,7 @@ SEND request (exact keys; `null` where a field does not apply):
   `native_notify.message_for` and its fixed `SUBJECT_PREFIX`. `render_sha256` is the SHA-256 (hex) of the
   UTF-8 bytes `subject + "\n" + body`. A different digest is refused (422) before any send: the Core and the
   workflow must agree on every byte of that text.
-- **What the owner sees** (#325 row 29): after that check and the claim lookup, `Draw Email` puts the same facts into the
+- **What the owner sees:** after that check and the claim lookup, `Draw Email` puts the same facts into the
   shared email design ([the look of the emails](../../docs/email_design.md)). The agreed text goes along unchanged as
   the email's plain-text part. The subject and the laid-out part are made in the workflow, so a new look needs no
   change and no install of the Core:
