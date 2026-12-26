@@ -365,67 +365,18 @@ on:
       - "dashboards/shared/xb_ask.js"
       - "tests/test_xb_ask.py"
       - "tests/fixtures/xb_ask_rules.fake.md"
-      # Performance Hub metrics (#246 Hub H1). The Windows suite runs tests/test_hub_metrics.py (Node over
-      # a fake fixture, the real sales builder's fake output and the L3 buying tools). Exact entries.
-      - "dashboards/hub/hub_metrics.js"
-      - "tests/test_hub_metrics.py"
-      - "tests/fixtures/hub_metrics.fake.fixture"
-      # Hub AC1 money history and the feed's .gz choice (#246 Hub H5): Node over the real AC1 builder's
-      # output from fake workbooks, in the Windows suite. Exact entry.
-      - "tests/test_hub_ac1_money.py"
-      # Hub Report mode (#246 Hub H3): the report PDF writer; the Windows suite runs tests/test_hub_report.py
-      # (Node over the same fake fixture). Exact entries.
-      - "dashboards/hub/hub_pdf.js"
-      - "tests/test_hub_report.py"
-      # Hub Consignment page (#197 row 13): the month's figures and the vendor's Excel file, which the table and
-      # Excel modules write; the Windows suite runs tests/test_hub_consignment.py (Node over the real builder's fake files).
-      - "dashboards/hub/hub_consignment.js"
-      - "dashboards/hub/hub_tables.js"
-      - "dashboards/hub/hub_xlsx.js"
-      - "tests/test_hub_consignment.py"
-      # Finished days, order lookup, later files and phone tables (#292 rows 128 to 131 and 144): Node over made-up data.
-      - "dashboards/hub/hub_finished.js"
-      - "dashboards/hub/hub_fit.js"
-      - "dashboards/hub/hub_load.js"
-      - "dashboards/hub/hub_orders.js"
-      - "dashboards/hub/hub_place.css"
-      - "dashboards/hub/hub_place.js"
-      - "tests/test_hub_finished.py"
-      - "tests/test_hub_fit.py"
-      - "tests/test_hub_load.py"
-      - "tests/test_hub_orders.py"
-      - "tests/test_hub_place.py"
-      # The one "How this is worked out" box per table (#292): the Windows suite runs tests/test_hub_notes.py (Node).
-      - "dashboards/hub/hub_notes.css"
-      - "dashboards/hub/hub_notes.js"
-      - "tests/test_hub_notes.py"
-      # Marketplace net sales on the Hub (#520 row 41): the Windows suite runs tests/test_hub_marketplace.py (Node).
-      - "dashboards/hub/hub_marketplace.js"
-      - "tests/test_hub_marketplace.py"
-      # SiteGiant's payment reports on the Hub (#520 row 96): the Windows suite runs tests/test_hub_payments.py (Node).
-      - "dashboards/hub/hub_payments.js"
-      - "tests/test_hub_payments.py"
-      # The marketplace job by itself (#520 row 90): its installer runs under Windows PowerShell 5.1 with -DryRun only.
-      - "scripts/marketplace_daily.py"
-      - "scripts/install_marketplace_daily_task.ps1"
-      - "n8n-workflows/marketplace_net_sales_alert.workflow.json"
-      - "tests/test_marketplace_daily.py"
-      - "tests/test_marketplace_net_sales_alert_workflow.py"
-      # The Hub's design (#292): items and brands for every channel, the Buying views, column words, the report
-      # and its kept versions. The Windows suite runs the tests below (Node over fake data). Exact entries.
-      - "dashboards/hub/hub_brands.js"
-      - "dashboards/hub/hub_figures.js"
-      - "dashboards/hub/hub_buying.js"
-      - "dashboards/hub/hub_picks.js"
-      - "dashboards/hub/hub_words.js"
-      - "dashboards/hub/hub_look.css"
-      - "dashboards/hub/hub_report_out.js"
-      - "dashboards/hub/hub_report_view.js"
-      - "tests/test_hub_brands.py"
-      - "tests/test_hub_figures.py"
-      - "tests/test_hub_buying.py"
-      - "tests/test_hub_picks.py"
-      - "tests/test_hub_words.py"
+      # The Performance Hub (#246, #292) and the marketplace tool (#520): their files and tests by pattern, so a new
+      # one changes no workflow file (#211 row 22). The Windows suite runs the tests. tests/test_ci_area_files.py
+      # fails, in a workflow that runs on every pull request, when a file of either is covered by no pattern here.
+      - "dashboards/hub/*"
+      - "dashboards/hub/*/*"
+      - "tests/test_hub_*.py"
+      - "tests/fixtures/hub_*"
+      - "scripts/marketplace_*.py"
+      - "scripts/install_marketplace_*.ps1"
+      - "n8n-workflows/marketplace_*.workflow.json"
+      - "tests/test_marketplace_*.py"
+      - "tests/fixtures/marketplace_*"
       # AP approvals page (#117). The Windows suite runs tests/test_ap_approval_page.py (the real page in headless
       # Chrome on the runner image behind fake Google Drive and Sheets connectors, fake rows). Exact entries.
       - "dashboards/ap_approvals/approval_page.html"

@@ -1,6 +1,6 @@
 name: windows-full-suite
 
-# The repository's whole offline test suite on Windows, as eleven parallel legs on one asserted
+# The repository's whole offline test suite on Windows, as thirteen parallel legs on one asserted
 # exact head (#211). It runs when member-gateway-tests or member-create-uat-tests would run: its
 # pull request paths are both of their path lists, so a pull request that touches both member
 # areas runs these legs once, and only this workflow reports their check names (#211 rows 8
@@ -9,8 +9,9 @@ name: windows-full-suite
 # cover main, as member-gateway-tests did. No job contacts AutoCount, n8n, Google or any live
 # system.
 #
-# tests/_run_ci_full_suite.py names every leg (each targeted job's last leg and
-# full-offline-regression's last leg take the rest, so a new test or module always runs), and
+# tests/_run_ci_full_suite.py names every leg (each targeted job's last leg takes the rest of its
+# job, and a module no full-offline-regression leg names goes to one of them by a fixed rule, so
+# a new test or module always runs and changes nothing here), and
 # tests/test_windows_full_suite_ci.py pins this whole file, checks its path lists against the
 # two member workflows and its check names against every other workflow, and proves the legs run
 # every accepted test exactly once.
@@ -373,52 +374,15 @@ on:
       - "dashboards/shared/xb_ask.js"
       - "tests/test_xb_ask.py"
       - "tests/fixtures/xb_ask_rules.fake.md"
-      - "dashboards/hub/hub_metrics.js"
-      - "tests/test_hub_metrics.py"
-      - "tests/fixtures/hub_metrics.fake.fixture"
-      - "tests/test_hub_ac1_money.py"
-      - "dashboards/hub/hub_pdf.js"
-      - "tests/test_hub_report.py"
-      - "dashboards/hub/hub_consignment.js"
-      - "dashboards/hub/hub_tables.js"
-      - "dashboards/hub/hub_xlsx.js"
-      - "tests/test_hub_consignment.py"
-      - "dashboards/hub/hub_finished.js"
-      - "dashboards/hub/hub_fit.js"
-      - "dashboards/hub/hub_load.js"
-      - "dashboards/hub/hub_orders.js"
-      - "dashboards/hub/hub_place.css"
-      - "dashboards/hub/hub_place.js"
-      - "tests/test_hub_finished.py"
-      - "tests/test_hub_fit.py"
-      - "tests/test_hub_load.py"
-      - "tests/test_hub_orders.py"
-      - "tests/test_hub_place.py"
-      - "dashboards/hub/hub_notes.css"
-      - "dashboards/hub/hub_notes.js"
-      - "tests/test_hub_notes.py"
-      - "dashboards/hub/hub_marketplace.js"
-      - "tests/test_hub_marketplace.py"
-      - "dashboards/hub/hub_payments.js"
-      - "tests/test_hub_payments.py"
-      - "scripts/marketplace_daily.py"
-      - "scripts/install_marketplace_daily_task.ps1"
-      - "n8n-workflows/marketplace_net_sales_alert.workflow.json"
-      - "tests/test_marketplace_daily.py"
-      - "tests/test_marketplace_net_sales_alert_workflow.py"
-      - "dashboards/hub/hub_brands.js"
-      - "dashboards/hub/hub_figures.js"
-      - "dashboards/hub/hub_buying.js"
-      - "dashboards/hub/hub_picks.js"
-      - "dashboards/hub/hub_words.js"
-      - "dashboards/hub/hub_look.css"
-      - "dashboards/hub/hub_report_out.js"
-      - "dashboards/hub/hub_report_view.js"
-      - "tests/test_hub_brands.py"
-      - "tests/test_hub_figures.py"
-      - "tests/test_hub_buying.py"
-      - "tests/test_hub_picks.py"
-      - "tests/test_hub_words.py"
+      - "dashboards/hub/*"
+      - "dashboards/hub/*/*"
+      - "tests/test_hub_*.py"
+      - "tests/fixtures/hub_*"
+      - "scripts/marketplace_*.py"
+      - "scripts/install_marketplace_*.ps1"
+      - "n8n-workflows/marketplace_*.workflow.json"
+      - "tests/test_marketplace_*.py"
+      - "tests/fixtures/marketplace_*"
       - "dashboards/ap_approvals/approval_page.html"
       - "tests/test_ap_approval_page.py"
       - "tests/fixtures/ap_approval_page_stub.js"
@@ -615,7 +579,7 @@ env:
 
 jobs:
   # Each targeted job runs its modules as two legs; full-offline-regression runs every other
-  # module as five legs, in parallel with them, and skips only the targeted jobs' modules.
+  # module as seven legs, in parallel with them, and skips only the targeted jobs' modules.
   powershell-static:
     runs-on: windows-latest
     strategy:
@@ -801,7 +765,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        leg: [1, 2, 3, 4, 5]
+        leg: [1, 2, 3, 4, 5, 6, 7]
     steps:
       # Check out the LITERAL head commit, never the synthetic pull-request merge ref, so the
       # tree under test is exactly the reviewed commit. Pushes, the weekly run and manual runs
