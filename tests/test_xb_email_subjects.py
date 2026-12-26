@@ -26,6 +26,7 @@ import email_subjects as want  # noqa: E402
 SHARED = ROOT / "n8n-workflows" / "shared"
 OPS = ROOT / "n8n-workflows" / "ops_alert_email.workflow.json"
 ACCOUNTS = ROOT / "n8n-workflows" / "accounts_notice_email.workflow.json"
+ENERGYGRID_OWNER = ROOT / "n8n-workflows" / "energygrid_owner_email.workflow.json"
 # 23 Dec 2026 10:05:00 SGT: a fixed clock for the fold window and the mail Date header.
 NOW_MS = 1797991500000
 # The shape of every subject: one space inside each bracket, then a word, a number or a kept lower-case name.
@@ -303,9 +304,6 @@ SCRIPTS = {".py", ".js", ".cjs", ".mjs", ".gs", ".ps1", ".cmd"}
 EXCEPTIONS = {
     "n8n-workflows/member_welcome_email_outbox.workflow.json":
         "goes to a customer, who reads a greeting and not the name of a system; not live",
-    "n8n-workflows/energygrid_owner_email.workflow.json":
-        "its new subjects, '[ EnergyGrid ] EB Bill Filed, Aug 2026' and so on, come with its own pull request "
-        "(EnergyGrid files never share one with other work). Give it a line in SUBJECTS_OF once that is merged",
     "n8n-workflows/energygrid_invoice_delivery.workflow.json":
         "not live, and an EnergyGrid file: its subject changes in an EnergyGrid pull request, before it goes live",
 }
@@ -343,6 +341,12 @@ def email_senders():
 
 class EverySenderTests(unittest.TestCase):
     """Every workflow and script that sends an email, also one that is added later (#325)."""
+
+    def test_energygrid_names_the_bill_with_its_month_and_without_it(self):
+        subjects = energygrid_subjects(None)
+        self.assertLessEqual({"[ EnergyGrid ] EB Bill Filed, Sep 2026", "[ EnergyGrid ] EB Bill Filed",
+                              "[ EnergyGrid ] Tenant Bill Needs Attention", "[ EnergyGrid ] EB Bill Hold Released, Sep 2026"},
+                             set(subjects))
 
     def test_every_sender_follows_the_subject_style_or_is_a_named_exception(self):
         found = email_senders()
@@ -393,6 +397,35 @@ def heartbeat_watch_subjects(text):
     return [re.search(r"^const " + name + r" = '([^']+)';$", text, re.M).group(1) for name in sorted(names)]
 
 
+# Both steps of EnergyGrid's own sender that can write the message: Draw Email, and Choose Message without it.
+ENERGYGRID = r"""
+const [path, given] = process.argv.slice(1); // node -e has no script name
+const nodes = JSON.parse(require('fs').readFileSync(path, 'utf8')).nodes;
+const step = (name) => nodes.find((node) => node.name === name).parameters;
+String.prototype.base64Encode = function () { return Buffer.from(String(this), 'utf8').toString('base64'); };
+const code = step('Draw Email').jsCode;
+const plain = step('Choose Message').assignments.assignments[0].value.replace(/^=\{\{/, '').replace(/\}\}$/, '');
+const raws = JSON.parse(given).flatMap((request) => {
+  const mail = { recipient: 'owner@example.com', text: 'Made-up text.', request };
+  const at = () => ({ first: () => ({ json: mail }) });
+  return [new Function('$', code)(at)[0].json.raw, new Function('$', '$json', 'return (' + plain + ');')(at, {})];
+});
+process.stdout.write(JSON.stringify(raws));
+"""
+
+
+def energygrid_subjects(_steps):
+    requests = [{"kind": kind, "stream": stream, "status_text": status, "display_filename": name, "drive_file_id": "x", "support_ref": "x"}
+                for stream in ("EB_BILL", "TENANT_BILL") for name in ("SEP 2026 - EnergyGrid - EB Bill - x.pdf", "x.pdf")
+                for kind, status in (("SUCCESS", "SUCCESS"), ("ATTENTION", "DRIVE_UPLOAD_HOLD"),
+                                     ("ATTENTION", "HOLD_RELEASED_NO_DISPATCH"))]
+    done = subprocess.run([shutil.which("node") or "node", "-e", ENERGYGRID, str(ENERGYGRID_OWNER), json.dumps(requests)],
+                          capture_output=True, encoding="utf-8", timeout=60, check=False)
+    if done.returncode:
+        raise AssertionError(done.stderr[-2000:])
+    return [subject_of(raw) for raw in json.loads(done.stdout)]
+
+
 def drawn(cases):
     return [subject_of(result["out"]["raw"]) for result in run(cases)]
 
@@ -401,6 +434,7 @@ SUBJECTS_OF = {
     "n8n-workflows/ops_alert_email.workflow.json": ops_subjects,
     "n8n-workflows/accounts_notice_email.workflow.json": accounts_subjects,
     "apps-script/xb_heartbeat_watch/Code.js": heartbeat_watch_subjects,
+    "n8n-workflows/energygrid_owner_email.workflow.json": energygrid_subjects,
 }
 
 

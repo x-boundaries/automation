@@ -6,7 +6,7 @@ Every email the automations send through n8n has a subject in one style (owner, 
 
 For example `[ XB Heartbeat ] Server PC Is Running, 24 Dec 2026` or `[ Stock Export ] Drive Copy Not Updated`.
 
-Live since 24 Dec 2026 ([live steps](#live-steps)). Older emails keep the older style, `[XB alert] ...`. EnergyGrid's bill emails follow with [their own step](#energygrid).
+Live since 24 Dec 2026 ([live steps](#live-steps)). Older emails keep the older style, `[XB alert] ...`. EnergyGrid's bill emails have it from [their own live step](#energygrid) on.
 
 ## The style
 
@@ -79,20 +79,24 @@ An alert without a `report` has only a code. These words are in the repository a
 `tests/test_xb_email_subjects.py` reads every workflow and script here that sends an email and fails when a subject has another style. The exceptions are in its `EXCEPTIONS` list, each with its reason:
 
 - **Member welcome email:** it goes to a customer, who reads a greeting. Not live.
-- **EnergyGrid's bill emails:** until [their own step](#energygrid).
 - **EnergyGrid's invoice email** (`energygrid_invoice_delivery`): not live. Its subject changes before it goes live.
 
 ## EnergyGrid
 
-The bill emails (`energygrid_owner_email`) get this style in a pull request of their own, because EnergyGrid files never share one with other work. **From its live step on:**
+The bill emails (`energygrid_owner_email`) have this style in the repository since 26 Dec 2026. **They arrive with it from the workflow's own live step on**, which is in [the EnergyGrid runbook](../energygrid-bill-downloader/docs/native_daily_claude_free.md). An email from before that step keeps its older subject.
 
-| When | Subject |
-| --- | --- |
-| A bill is filed | `[ EnergyGrid ] EB Bill Filed, Aug 2026` |
-| A bill needs a person | `[ EnergyGrid ] Tenant Bill Needs Attention` |
-| A held bill is released | `[ EnergyGrid ] EB Bill Hold Released, Aug 2026` |
+| When | Subject | Without the month |
+| --- | --- | --- |
+| A bill is filed | `[ EnergyGrid ] EB Bill Filed, Sep 2026` | `[ EnergyGrid ] EB Bill Filed` |
+| A bill needs a person | `[ EnergyGrid ] Tenant Bill Needs Attention` | the same |
+| A held bill is released | `[ EnergyGrid ] EB Bill Hold Released, Sep 2026` | `[ EnergyGrid ] EB Bill Hold Released` |
 
-A file name without a clear month leaves the month out. The alerts of the EnergyGrid run monitor go through `XB Ops Alert Email` and have the style since 24 Dec 2026.
+Each kind comes for both bills, `EB Bill` and `Tenant Bill`. The month is left out in two cases:
+
+- The file name does not start with a clear month.
+- n8n could not run the step that draws the email (`Draw Email`). The email is then plain text only, and that step needs a look.
+
+The alerts of the EnergyGrid run monitor go through `XB Ops Alert Email` and have the style since 24 Dec 2026.
 
 ## Live steps
 

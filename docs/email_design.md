@@ -72,7 +72,10 @@ n8n runs Code steps in a separate task runner. When that is busy or down, n8n do
 
 ## EnergyGrid
 
-The bill emails (`energygrid_owner_email`) hold their own copy of the `design` block. An EnergyGrid pull request never shares files with other work, so that copy changes only there: `python tests/test_energygrid_owner_email_workflow.py --write-design`. Its test fails while the copy is behind the source, so the next EnergyGrid pull request takes the newest design over. Its new look and [subjects](email_subjects.md#energygrid) count from its own live step on.
+The bill emails (`energygrid_owner_email`) go through a workflow of their own. Its step `Draw Email` holds its own copy of the drawing code, the blocks `design` and `render`. When that step cannot run, the email goes once as plain text.
+
+- **From when:** the new look and [subjects](email_subjects.md#energygrid) arrive from that workflow's own live step on. An email from before that step keeps its older look.
+- **After a change of the drawing code:** EnergyGrid takes it over in a pull request of its own, because EnergyGrid files never share one with other work: `python tests/test_energygrid_owner_email_workflow.py --write-design`. Until then EnergyGrid's emails keep the drawing code they have and still go out. Its CI check `synthetic-windows (rest)` is red meanwhile on every pull request that starts it, also one that changes only `README.md` or `n8n-workflows/README.md`. So take it over at once.
 
 ## Live steps
 
