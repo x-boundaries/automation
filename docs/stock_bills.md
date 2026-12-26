@@ -72,12 +72,17 @@ which bill the row is about, so they are not guessed:
 - A `supplier` that was typed over is put back without an alert, when a file the row has or had says whose bill it is. In a
   `CANNOT READ` row of which no file ever said it, a typed name of the table stays.
 - A number may be typed into a `CANNOT READ` row while none of its files shows any. The readable copy then finds that row.
-- **In a finished row** (set aside, or in AutoCount for more than 90 days) nothing is put back and nobody is told, but nothing goes
-  wrong either: its `row_id` and its files still say which bill it is, also after the supplier was renamed. Its bill does not come
-  back. A new version of it gets its own row, whose `note` names the finished one. Another supplier's bill never joins it. While a
-  wrong number or supplier stands there, no new file joins it at all; an emptied one does not matter to a copy of its own bill.
-  When none of its saved readings can be opened, new bills get their own row and the note names it, just in case. A `NO SUPPLIER` row
-  names every finished row with its number, because nobody knows yet whose bill it is.
+- **In a finished row** (set aside, or in AutoCount for more than 90 days) nobody is told of a typed cell, and it stays as it is
+  until a copy of the row's own bill comes. The `row_id` and the files still say which bill the row is about, also after the
+  supplier was renamed, so its bill does not come back, and another supplier's bill does not join it.
+  - An emptied number: a copy of its own bill joins the row, and the right number and supplier are written back. When only the
+    `supplier` was emptied, the copy joins too and the cell stays empty.
+  - A wrong number or supplier: no new file joins the row. The file gets its own row, whose `note` names the finished one. Only
+    when the number is empty and the `row_id` proves the bill, a copy joins and puts a wrong supplier right too.
+  - A new version of its bill (another date or amount) also gets its own row with that note.
+  - When nothing says for sure which bill the row is about (no saved reading can be opened, or a file holds several bills), the
+    new bill gets its own row and the note names the finished one, just in case.
+  - A `NO SUPPLIER` row names every finished row with its number, because nobody knows yet whose bill it is.
 
 | `status` | Meaning | Who acts |
 | --- | --- | --- |
