@@ -1229,7 +1229,9 @@ email, and compares every record it finds:
 - **After NOT SAME** the sign-up gets its own member only when its mobile
   number is free. If the other member holds it, nothing is made
   (`sign_up_mobile_on_other_member`) and the person is kept as a sign-up
-  without a member, below.
+  without a member, below. It is the same when only the morning's look can
+  read the number (`8000/0001`), and when that member is another person by the
+  rule, so that nothing was asked.
 - **A side that has a link** keeps it. A sign-up whose mobile is on such a
   member is a sign-up without a member too (`member_linked_to_other_customer`),
   also when only the morning's look can read the number (`8000/0001`).
@@ -1568,10 +1570,11 @@ python directlocal\xb_member_sync.py link-pair --config <config> --undo --custom
   (skip code `link_undone`), at most once more; that link can be undone too. It
   needs the sign-up's mobile number: a link made by email alone, of a customer
   with no mobile number, cannot be made again this way.
-- **The member core can still claim the pair by itself:** when the customer
-  later places an order of S$300 or more and the number and the name match. The
-  tags and the discount then come back. If staff know the pair is wrong, tell
-  the Controller at the undo.
+- **The member core leaves the pair alone too,** as it does a pair called NOT
+  SAME: a later order of S$300 or more is held for staff
+  (`claim_pair_unlinked`, one `claim_needs_review` alert) until somebody links
+  the pair again with `link-pair`. The customer may still be claimed to another
+  member, and the member to another customer.
 - **The tags and the discount come off by themselves:** the next `apply` run of
   the tags tool takes both member tags off the customer, and the online
   discounts follow the tags. The output says so (`tags_and_discount`:
@@ -1861,7 +1864,7 @@ an account):
 | A2 | Active member core claim | count | `bf2_claim_linked` |
 | A3 | Open write (INTENT, UNCERTAIN, DONE) | hold, never re-sent | `bf2_member_held_by_open_write` |
 | A4 | Out of scope | count | `bf2_out_of_scope_type`, `_inactive`, `_expired` |
-| A5 | No usable phone and no usable email | person | `bf2_no_contact` |
+| A5 | No usable phone and nothing typed as an email | person | `bf2_no_contact` |
 | A6 | Email shared with another member (capitals, spaces and stray signs around it do not matter) | person | `bf2_email_shared_in_ac2` |
 | A8 | Both forms of the number are MemberNos (or two MemberNos with the same key) | person | `bf2_memberno_conflict` |
 | A7 | Phone shared with another member (the sync's phone rule, or that member's `+` member number even when their MobilePhone is another number), or a foreign member number made from another member's number: a digit 2-9 added, or a Singapore number with digits added (member import) | person | `bf2_phone_shared_in_ac2` |
@@ -1874,8 +1877,8 @@ an account):
 | B2 | A pair of this member was called NOT SAME or undone, in this sync or in the member core. The member stays held on every pass, also when that online account is deleted later | person | `bf2_pair_answered` |
 | B3 | A question about this member is open, or the rule would ask one (same mobile and another email, same email and another mobile, almost the same number, and so on) | person | `bf2_match_question` |
 | B4 | The customer who fits is linked to another member (either ledger), or is the account this call just made for another member | person | `bf2_customer_linked_elsewhere` |
-| D1 | Nobody online may be this member, no usable email | count, never created (owner 12 Nov) | `bf2_phone_only_not_created` |
-| D7 | An email is typed, but not cleanly: any sign or line break beside it, also one nobody sees, or a second address in the box (`name@example.com ;`). Plain spaces at the ends alone do not matter | person; staff correct the email | `bf2_email_stray_sign` |
+| D1 | Nobody online may be this member, nothing typed as an email | count, never created (owner 12 Nov) | `bf2_phone_only_not_created` |
+| D7 | An email is typed, but not cleanly: any sign or line break beside it, also one nobody sees, a second address in the box (`name@example.com ;`), or an `@` without a clean email (`name@example,com`), with or without a mobile. Plain spaces at the ends alone do not matter | person; staff correct the email | `bf2_email_stray_sign` |
 | D2 | As D1, decline marker (or the row did not say) | never created | `bf2_declined_not_created` |
 | D3 | As D1, the member's uncertain create was settled in this call | wait for the next call | `bf2_member_linked_elsewhere` |
 | D8 | The search right before the create finds the mobile or the email with somebody (an account made after the list was read, or somebody online with the same email and another name) | person; asked again in the next pass, not the next call. In the second case the member stays held until staff enter another email | `bf2_contact_online` |

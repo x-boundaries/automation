@@ -2126,6 +2126,27 @@ def read_undone_pairs(conn: sqlite3.Connection, root: str | Path) -> list[tuple[
         conn.execute("DETACH DATABASE lu")
 
 
+def read_answered_pairs(conn: sqlite3.Connection, root: str | Path) -> frozenset[tuple[str, str]]:
+    """#268 row 80: every pair a person took apart, as ``(customer_gid,
+    member_no_key)``: its link was undone, or the owner called it NOT SAME.
+    No tool may link such a pair by itself. The same kind of connection as
+    ``read_undone_pairs``; a file that cannot be read is a refusal."""
+
+    pairs = set(read_undone_pairs(conn, root))
+    path = Path(root) / MISSED_MATCHES_FILE
+    if path.is_file():
+        ledger_id = conn.execute("SELECT ledger_id FROM meta WHERE id = 1").fetchone()[0]
+        answers = _open_read_only(path, "missed_matches_missing", "missed_matches_unreadable")
+        try:
+            _check_missed_matches(answers, ledger_id)
+            pairs |= {(row["customer_gid"], row["member_no_key"]) for row in missed_match_rows(answers) if row["closed"] == "not_same"}
+        except sqlite3.Error:
+            raise dl.DirectLocalError("missed_matches_unreadable") from None
+        finally:
+            answers.close()
+    return frozenset(pairs)
+
+
 # #268 row 23 (owner INT-AUT268-008, 22 Dec 2026): missed matches. When the
 # sync finds the phone MemberNo of a sign-up in AutoCount but does not link
 # the two (the codes below), it keeps one case row in its own file
@@ -4078,8 +4099,8 @@ class SyncEngine:
         code = self._bf2_precheck(member, index, claims) or by_rule.get(key)
         if code is not None:
             return code
-        if _typed_emails(member.email_address) != {email} - {None}:
-            return "bf2_email_stray_sign"  # rows 109, 119: staff correct it; never sent as it is, never "no email"
+        if _typed_emails(member.email_address) != {email} - {None} or (email is None and _email_typed(member.email_address)):
+            return "bf2_email_stray_sign"  # rows 109, 119, 124: staff correct it; never sent as it is, never "no email"
         if email is None:
             return "bf2_phone_only_not_created"  # D1 (owner, 12 Nov)
         if member.no_shopify is not False:
@@ -4107,7 +4128,7 @@ class SyncEngine:
         digits = _import_phone(member)
         email = email_key(member.email_address)
         if digits is None and email is None:
-            return "bf2_no_contact"  # A5
+            return "bf2_email_stray_sign" if _email_typed(member.email_address) else "bf2_no_contact"  # A5
         if any(len(index.by_email[mail]) > 1 for mail in _typed_emails(member.email_address)):
             return "bf2_email_shared_in_ac2"  # A6
         if len(index.by_key.get(key, ())) > 1 or (digits is not None and len({k for k in member_no_forms(digits) if k in index.by_key}) > 1):
@@ -4642,7 +4663,8 @@ class SyncEngine:
             return
         holder = self.everybody.number_holder(gid) if self.config.match_rule_enabled else None
         if holder is not None:
-            self._no_member(customer, None, holder, "member_linked_to_other_customer", instant, ref)
+            taken = self.ledger.reader_link_for(key=member_no_key(holder)) is not None or member_no_key(holder) in self.desk.claims.by_key
+            self._no_member(customer, None, holder, "member_linked_to_other_customer" if taken else "sign_up_mobile_on_other_member", instant, ref)
             return
         if decision.member_no is None and not self.config.ac2_create_without_phone:
             # Go-live R8 (Owner Q2 = A): past the cutoff and no usable phone.
@@ -5704,6 +5726,13 @@ def _typed_emails(text: Any) -> set[str]:
     return {_typed_email(part) for part in _EMAIL_BOX_SPLIT_RE.split(text)} - {None}
 
 
+def _email_typed(text: Any) -> bool:
+    """#268 row 124: there is an "@" (also a full-width one) in the box, so
+    somebody typed an email, whether it can be read or not."""
+
+    return isinstance(text, str) and "@" in unicodedata.normalize("NFKC", text)
+
+
 def _digit_groups(text: str) -> list[str]:
     """The groups of digits in a typed number, without separators and leading
     zeros (0065), and those that appear once the signs inside the number (a
@@ -5752,7 +5781,7 @@ def _match_side(key: str, name: Any, email: Any, mobile: Any, birthday: Any, *, 
                 refused_domains: Iterable[str] = (), **known: Any) -> member_match.Side:
     own_email = _typed_email(email)
     in_box = _typed_emails(email) - {own_email}
-    email_unread = own_email is None and isinstance(email, str) and "@" in email
+    email_unread = own_email is None and _email_typed(email)
     if email_placeholder(own_email, refused_domains):
         own_email = None
     in_number = _typed_email(member_no)
@@ -5994,8 +6023,8 @@ LOOK_SECONDS = 300  # both lists read, or the look is not complete; a run has 52
 LOOK_REST = timedelta(hours=1)  # after a look that never came back (the run was stopped), so other runs get their turn
 LOOK_FIRST_MARK, LOOK_DONE_MARK = "match_everybody_first_at", "match_everybody_done_at"
 LOOK_STARTED_MARK, LOOK_ALERTS_MARK = "match_everybody_started_at", "match_everybody_alerts"
-# The waiting sign-ups this look found nobody for, by ref: null, or the linked
-# member whose number is theirs. Any other sign-up gets no member before the next look.
+# The waiting sign-ups this look found nobody for, by ref: null, or the member
+# whose number is theirs. Any other sign-up gets no member before the next look.
 LOOK_CLEARED_MARK = "match_everybody_cleared"
 LOOK_WAITING_CODE = "match_everybody_waiting"
 LOOK_LIST_SCHEMA = "xb.member_sync.match_everybody_list.v1"
@@ -6044,7 +6073,9 @@ class EverybodyLook:
         return json.loads(self.ledger.watermark(LOOK_CLEARED_MARK) or "{}")
 
     def number_holder(self, gid: str) -> str | None:
-        """#268 row 110: the linked member whose number is this sign-up's mobile."""
+        """#268 rows 110 and 118: the member whose number is this sign-up's
+        mobile, however it is typed: linked to somebody else, called NOT SAME,
+        or another person's by the rule. A new member needs a free number."""
 
         return self._cleared().get(self.ledger.ref("c", gid))
 
@@ -6173,7 +6204,7 @@ class EverybodyLook:
             summary.count(answer.question, self.ledger.ref("c", answer.customer))
         found = {a.customer for a in look.answers if a.result == member_match.LINK} | look.fits_twice
         linked = look.linked | {member_no_key(member.member_no) for _gid, member in links}
-        cleared = {self.ledger.ref("c", gid): next((look.members[key].member_no for key in look.same_number[gid] if key in linked), None)
+        cleared = {self.ledger.ref("c", gid): next((look.members[key].member_no for key in sorted(look.same_number[gid], key=lambda key: key not in linked)), None)
                    for gid in (waiting & look.customers.keys()) - found}
         with self.ledger.tx() as conn:
             for gid, member in links:
