@@ -695,11 +695,11 @@
    "0"
   ],
   "approveAll": "Approve all 2",
-  "msg": "Added to the supplier table. Example Power Pte Ltd: creditor 400-E001, account 6100-000, tax TX-9. Matching bills move to Waiting at the next sync, within about 15 minutes.",
+  "msg": "Added to the supplier table. Example Power Pte Ltd: creditor 400-E001, account 6100-000, tax TX-9. Matching bills without codes get these at the next sync and move to Waiting at the sync after it, within about 30 minutes.",
   "rows": {
    "nosup Example Power Pte Ltd EB-0001": {
     "total": "109.00",
-    "act": "data-addsup on=energygrid-fake00000001",
+    "act": "none",
     "links": "https://drive.example.com/file/energygrid-fake00000001",
     "flags": "Scanned bill"
    },
@@ -1047,7 +1047,7 @@
   "rows": {
    "nosup Example Power Pte Ltd EB-0001": {
     "total": "109.00",
-    "act": "data-addsup on=energygrid-fake00000001",
+    "act": "none",
     "links": "https://drive.example.com/file/energygrid-fake00000001",
     "flags": "Scanned bill"
    },
@@ -1127,7 +1127,7 @@
    "0"
   ],
   "approveAll": "Approve all 2",
-  "msg": "Added to the supplier table. Example Power Two: creditor 400-E003, account 6100-000, tax TX-9. Matching bills move to Waiting at the next sync, within about 15 minutes.",
+  "msg": "Added to the supplier table. Example Power Two: creditor 400-E003, account 6100-000, tax TX-9. Matching bills without codes get these at the next sync and move to Waiting at the sync after it, within about 30 minutes.",
   "rows": {
    "nosup Example Power Pte Ltd EB-0001": {
     "total": "109.00",
