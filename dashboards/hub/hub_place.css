@@ -44,6 +44,32 @@
 .hub-menu-group > div { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
 @media (max-width: 640px) { .hub-menu-list { width: 100%; margin: auto 0 0; border-width: 1px 0 0; padding-bottom: env(safe-area-inset-bottom, 0px); } }
 
+/* The headings that follow (#292 row 172): a second view of a section's title, line, buttons and column titles, right under the menu.
+ * A layer like the Menu button's, under the menu and its lists, over the tables. It never makes the page wider: a phone would move
+ * the reader. */
+.hub-heads { position: absolute; inset: 0; pointer-events: none; overflow-x: clip; }
+.hub-heads-at { position: sticky; top: 0; height: 0; z-index: 19; }
+.hub-head, .hub-cols { position: absolute; visibility: hidden; box-sizing: border-box; background: var(--surface); }
+.hub-head.on, .hub-cols.on { visibility: visible; pointer-events: auto; }
+.hub-head { display: flex; flex-wrap: wrap; align-items: end; justify-content: space-between; gap: 6px 16px; padding: 8px 0 6px; border-bottom: 1px solid var(--line); }
+.hub-head-t { flex: 1 1 auto; min-width: 96px; max-width: 100%; }
+.hub-head-t > * { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hub-head-t b { font: 600 1rem/1.4 var(--font-body); } .hub-head-t b.big { font: 400 1.25rem/1.3 var(--font-display); letter-spacing: .02em; }
+.hub-head-t span { width: 0; min-width: 100%; font-size: .88rem; color: var(--muted); }   /* a long line pushes no button down */
+/* Buttons that do not fit in the row are reached by swiping it sideways. */
+.hub-head-b { flex: 0 1 auto; max-width: 100%; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; overscroll-behavior-x: contain; } .hub-head-b > * { flex: none; } .hub-head-b .seg { flex-wrap: nowrap; } .hub-head-b button { white-space: nowrap; }
+.hub-head.short, .hub-head.one { align-items: center; padding-block: 4px; } .hub-head.short .hub-head-t span, .hub-head.one .hub-head-t span { display: none; }
+.hub-head.one { flex-wrap: nowrap; } .hub-head.one .hub-head-t { flex-basis: 0; }
+@media (max-width: 640px) { .hub-head { align-items: center; row-gap: 0; padding-block: 4px; } .hub-head-t span { display: none; } }
+.hub-cols { overflow: hidden; } .hub-cols > table { table-layout: fixed; } .hub-cols th { background: var(--surface); box-shadow: 0 1px 0 var(--line-strong); }
+/* The name column stays while the table scrolls sideways, where the table's own does (hub_look.css). */
+@media (max-width: 1080px) { .hub-cols.wide > table:not(.pin2) > thead > tr > :first-child:not([colspan]) { position: sticky; left: 0; z-index: 1; box-shadow: 1px 0 0 var(--line), 0 1px 0 var(--line-strong); } }
+/* The tables' own titles stop under the heading, and a table that scrolls in its own box leaves it room. */
+@media (min-width: 1081px) {
+  #view .scroll:not(.wide) > table > thead > tr > th { top: calc(var(--bar-h, 0px) + var(--head-h, 0px)); }
+  #view .scroll.wide { max-height: calc(100dvh - var(--bar-h, 0px) - var(--head-h, 0px) - 24px); }
+}
+
 /* A button at work: it does nothing, and unlike a disabled one it keeps the focus. */
 #view button[aria-disabled="true"] { opacity: .55; cursor: default; }
 
@@ -58,6 +84,6 @@
 /* On paper nothing follows, a table's titles stand where they belong, and the room at the page's end is not printed. */
 @media print {
   #app { padding-bottom: 0 !important; }
-  #top, #tabs, #ctrls { position: static !important; } .hub-menu { display: none !important; }
+  #top, #tabs, #ctrls { position: static !important; } .hub-menu, .hub-heads { display: none !important; }
   #view .scroll > table > thead > tr > th { position: static !important; }
 }
