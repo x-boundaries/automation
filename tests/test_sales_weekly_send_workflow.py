@@ -305,7 +305,7 @@ class SalesWeeklySendShapeTests(unittest.TestCase):
         self.assertIn("Sales Reports - Send", ROOT_README.read_text(encoding="utf-8"))
         runbook = RUNBOOK.read_text(encoding="utf-8")
         for text in list(PLACEHOLDERS.values()) + ["Sales Reports - Send", "A held week", "A held month", "live_kinds",
-                                                   "[XB sales TEST]", "SALES-WEEKLY"]:
+                                                   "[ Weekly Sales Test ]", "SALES-WEEKLY"]:
             self.assertIn(text, runbook)
         self.assertIn("Sales Reports - Send", SENDER_RUNBOOK.read_text(encoding="utf-8"))
         self.assertIn("`SALES-WEEKLY`", TABLE_DOC.read_text(encoding="utf-8"))

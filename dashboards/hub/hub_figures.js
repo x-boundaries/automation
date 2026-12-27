@@ -59,7 +59,7 @@
     }
     sh.orders.forEach(function (o) {
       var t = at(o.day.slice(0, 7), o.platform);
-      if (o.lines.length) t.orders++;
+      if (o.lines.some(function (l) { return l.units > 0; })) t.orders++;   // only a return in it: no second order
       if (o.source === SITE) t.site++; else t.fresh++;
     });
     rows.list.forEach(function (r) {
@@ -101,6 +101,23 @@
         whole: figures(whole), fee_items: linesOf(by[ym].fees, ps), discount_items: linesOf(by[ym].off, ps), sitegiant: ps.filter(function (p) { return at(ym, p).site > 0; }) });
     }) });
   }
+  // The margin feed counts an order in every month it has a document in, so one that only has a credit note there counts twice.
+  // Without SiteGiant's figures the pages read the feed's own counts: here they become the orders with goods sold in the month.
+  function countSold(raw) {
+    var off = 0, out = Object.assign({}, raw, { months: raw.months.map(function (m) {
+      var less = {}, all = 0;
+      m.orders.forEach(function (o) {
+        var lines = o.documents.reduce(function (n, d) { return n.concat(d.products); }, []);
+        if (lines.length && !lines.some(function (p) { return p[2] > 0; })) { less[o.platform] = (less[o.platform] || 0) + 1; all++; }
+      });
+      if (!all) return m;
+      off += all;
+      var ps = Object.assign({}, m.platforms);
+      Object.keys(less).forEach(function (p) { ps[p] = Object.assign({}, ps[p], { orders: ps[p].orders - less[p] }); });
+      return Object.assign({}, m, { platforms: ps, whole: Object.assign({}, m.whole, { orders: m.whole.orders - all }) });
+    }) });
+    return off ? out : raw;
+  }
   // Final here is Confirmed in Marketplace net sales, with no order left that only AutoCount has.
   function status(sh, ym, p, t) {
     var net = sh.months.filter(function (m) { return m.month === ym && m.platform === p; })[0], why = [];
@@ -122,7 +139,7 @@
   function of(input) {
     function use(sh) {
       var model = sh.on ? HM.parseItemDays(sh.days) : input.model, ts = TS.parseItemDays(sh.days), rows = HB.rows(sh.days, model), cat = HB.catalogue(ts.items, sh.on ? input.index : null);
-      var raw = sh.on ? months(sh, model, rows, cat, input.raw) : input.raw, feed = sh.on ? HM.parseMarginFeed(raw) : input.feed;
+      var raw = sh.on ? months(sh, model, rows, cat, input.raw) : input.feed ? countSold(input.raw) : input.raw, feed = raw === input.raw ? input.feed : HM.parseMarginFeed(raw);
       if (sh.on) HM.reconcile(model, feed);
       return { sg: sh, model: model, raw: raw, feed: feed, ts: ts, rows: rows, cat: cat, keep: sh.on || sh.why === "absent" };
     }
@@ -148,11 +165,12 @@
 
   /* weeklyFile(figures) -> the weekly file as HM.homeAlerts takes the data files, so Home names it when it is late. It is read on
    * Mondays: late from the ninth day after that, the same day as in the daily health check (more than eight whole days).
-   * Without SiteGiant's figures in use it is no file to wait for, and the pages say that in their own line. */
+   * A file that is not there, or cannot be used, is not on schedule either (#292 row 133). One without SiteGiant's part is no
+   * file to wait for, and the pages say that in their own line. */
   function weeklyFile(f) {
-    if (!f.sg.on) return [];
-    var day = f.sg.readOn;
-    return [{ name: "SiteGiant's weekly figures (read on " + +day.slice(8) + " " + HM.monthLabel(day.slice(0, 7)) + ")", asOf: day + "T00:00:00+08:00", staleAfterMinutes: 9 * 24 * 60 }];
+    var day = f.sg.readOn, name = "SiteGiant's weekly figures";
+    if (!f.sg.on) return f.sg.why === "absent" ? [] : [{ name: name, asOf: null, staleAfterMinutes: HM.DEFAULTS.late.weekly }];
+    return [{ name: name, when: "read on " + +day.slice(8) + " " + HM.monthLabel(day.slice(0, 7)), asOf: day + "T00:00:00+08:00", staleAfterMinutes: HM.DEFAULTS.late.weekly }];
   }
 
   return { of: of, basis: basis, lineHtml: lineHtml, weeklyFile: weeklyFile, NEW_FEES: NEW_FEES };

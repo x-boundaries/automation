@@ -337,13 +337,15 @@ class TheWeeklyFileIsLate(unittest.TestCase):
         at = lambda day: {"fn": "late", "month": "2026-10", "now": day + "+08:00"}  # noqa: E731
         monday, tuesday, late = fx.get(at("2026-11-16T09:00:00"), at("2026-11-17T23:59:00"), at("2026-11-18T00:01:00"))
         self.assertEqual((monday["level"], tuesday["level"], late["level"]), ("ok", "ok", "warn"))
-        self.assertEqual((late["title"], late["detail"]), ("1 data file is older than its schedule", "SiteGiant's weekly figures (read on 9 Nov 2026)"))
+        self.assertEqual((late["title"], late["detail"]), ("1 data file is late", "SiteGiant's weekly figures: read on 9 Nov 2026"))
 
-    def test_figures_that_are_not_in_use_are_not_called_late(self):
-        """The page already says that SiteGiant's figures are missing or refused."""
-        net = {k: v for k, v in Files().net.items() if k != "sitegiant"}
-        for x in (net, "missing"):
-            self.assertEqual(Files().get({"fn": "late", "month": "2026-10", "now": "2026-12-24T09:00:00+08:00"}, net=x)[0]["level"], "ok")
+    def test_a_file_that_is_not_there_is_not_on_schedule(self):
+        """#292 row 133: Home said that every file was on schedule while the weekly one was missing."""
+        ask = {"fn": "late", "month": "2026-10", "now": "2026-11-16T09:00:00+08:00"}
+        got = Files().get(ask, net="missing")[0]
+        self.assertEqual((got["level"], got["detail"]), ("warn", "SiteGiant's weekly figures: not loaded"))
+        older = {k: v for k, v in Files().net.items() if k != "sitegiant"}
+        self.assertEqual(Files().get(ask, net=older)[0]["level"], "ok", "the file is there, without this part: nothing is late")
 
 
 class MonthStatus(unittest.TestCase):

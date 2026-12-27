@@ -9,7 +9,7 @@
  *        head(title, sub), adjustText(), rowName(row) }
  *   d  = the page's loaded data { btModel, btIndex, stockState, purchasing, purchasingNote, ac1 }
  *   s  = what is picked { period, size, colour, hist, brand, gender, category, style, styleName, channels (null = all),
- *        channelLabel, level, sort, showAll {} }
+ *        channelLabel, level, sort, showAll {}, show ("soldOut": Clear speed has the products of Home's sold-out alert only) }
  *
  * Sizes and colours reads days of the new AutoCount book or one whole season of the old one, never both. Clear speed
  * needs sales and stock, so it reads the new book only: the days that both files hold. Own dates may start before
@@ -310,11 +310,11 @@
     function speedResult(d, s) {
       var days = speedPicked(d, s);
       if (!days.held) throw fail("period");
-      return BT.salesClearSpeed(d.btModel, d.btIndex, d.stockState, d.purchasing, { level: s.level, sort: s.sort, channels: s.channels, filter: filterOf(s), from: days.from, to: days.to });
+      return BT.salesClearSpeed(d.btModel, d.btIndex, d.stockState, d.purchasing, { level: s.level, sort: s.sort, channels: s.channels, filter: filterOf(s), from: days.from, to: days.to, keep: s.show === "soldOut" ? HM.soldOut : null });
     }
     /* speedHtml(d, s) -> the Clear speed view. */
     function speedHtml(d, s) {
-      var days = speedPicked(d, s), head = ui.head("Clear speed" + (days.held ? ", " + daysWords(days.from, days.to) : ""), "What sells fastest while it is in stock. " + (s.sort === "units" ? "Most units first." : "Fastest first."));
+      var days = speedPicked(d, s), head = ui.head("Clear speed" + (days.held ? ", " + daysWords(days.from, days.to) : ""), (s.show === "soldOut" ? "Only products that sold " + HM.DEFAULTS.soldOutMin + " or more, ran out fast and are still out, with a sound stock record. " : "What sells fastest while it is in stock. ") + (s.sort === "units" ? "Most units first." : "Fastest first."));
       if (days.note) head += '<p class="facts" data-dates>' + esc(days.note) + "</p>";
       if (!days.held) return head + '<p class="empty">Pick dates with sales and stock data.</p>';
       var r = speedResult(d, s), shown = r.rows.slice(0, MAX_ROWS), lv = LEVELS.filter(function (l) { return l[0] === s.level; })[0][1], t = r.totals;
@@ -331,7 +331,7 @@
         (r.rows.length ? '<div class="scroll cx' + moreCls("bSpeed") + '"><table id="bSpeed" class="pin2"><thead><tr><th class="n">#</th><th>' + esc(lv) + '</th><th class="n">Units sold</th><th class="n">Sold per day</th><th class="n">Stock now</th><th class="n">On order</th><th>Look at</th><th class="n x">Days in stock</th><th class="n x">Days without stock</th><th class="x">Sold out on</th><th class="x">Sales missed</th><th class="n x">Sell-through</th><th class="x">Checks</th></tr></thead><tbody>' +
           body + '<tr class="total"><td></td><td>Total (' + r.rows.length + (r.rows.length === 1 ? " row" : " rows") + ")</td><td class=\"n" + cls(t.units) + "\">" + units(t.units) + '</td><td></td><td class="n' + cls(t.qtyNow) + '">' + units(t.qtyNow) + '</td><td class="n">' + (t.onOrder == null ? "n/a" : units(t.onOrder)) + '</td><td></td><td class="x"></td><td class="x"></td><td class="x"></td><td class="x"></td><td class="n x">' + (t.base > 0 ? pct(t.sold / t.base, 0) : "n/a") + '</td><td class="x"></td></tr></tbody></table></div>' +
           (r.rows.length > MAX_ROWS ? '<p class="note">The first ' + MAX_ROWS + " of " + nf(r.rows.length) + " rows are listed; the totals cover all of them. Use the filters to see the rest.</p>" : "")
-          : '<p class="empty">No sales or stock for these items in the period.</p>') +
+          : (s.show === "soldOut" ? '<p class="empty">No product is sold out by this rule.</p>' : '<p class="empty">No sales or stock for these items in the period.</p>')) +
         howBox([how, "Stock now and On order are of the last night in the file, whichever dates you pick.", ui.adjustText()]) + notesList(r.notes.concat(d.purchasing ? [] : [d.purchasingNote]));
     }
     /* askView(d, s, view, order, level) -> what Ask Claude reads of one Buying view ("seasons", "speed", "stock" or

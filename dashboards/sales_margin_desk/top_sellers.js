@@ -34,6 +34,7 @@
   var CSGN_GROUP = "CSGN";
   // AutoCount's placeholder item, left out of every view (owner, 8 Nov 2026; same list as the stock dashboard).
   var EXCLUDE_CODES = ["DEFAULT ITEM", "NOT IN AUTOCOUNT YET"];
+  var PACKAGING = ["PKG", "BOX", "PEG"];   // how an item is packed, typed into AutoCount's size field (#292 row 143)
   // Stock now leaves out stock that is not available to sell: in-transit and defective locations.
   var NOT_SELLABLE_RE = /transit|defect/i;
   var MARKETPLACE = "marketplace";
@@ -118,6 +119,9 @@
 
   // feedLocations: [{code, label}] from the stock feed, or null when the feed could not be read
   // (then only location codes are checked for transit/defective words, and the result says so).
+  // The size as the item list read it, else as typed in AutoCount; a packaging word is no size.
+  function sizeOf(size, raw) { return size || (PACKAGING.indexOf(raw.trim().toUpperCase()) >= 0 ? "" : raw); }
+
   function parseStockIndex(raw, feedLocations) {
     if (!raw || raw.schema !== INDEX_SCHEMA) throw fail("index_schema");
     if (parseInt(raw.schema_version, 10) !== INDEX_MAJOR) throw fail("index_version");
@@ -139,7 +143,7 @@
       var it = {
         code: code, description: get(r, "description"), group: get(r, "group"), brand: get(r, "brand"),
         category: get(r, "category"), styleCode: get(r, "style_code"), styleName: get(r, "style_name"),
-        colour: get(r, "colour"), size: get(r, "size") || get(r, "size_raw"),
+        colour: get(r, "colour"), size: sizeOf(get(r, "size"), get(r, "size_raw")),
         sizeOrder: IF.size_order !== undefined && typeof r[IF.size_order] === "number" ? r[IF.size_order] : null,
         stockNow: 0
       };
@@ -155,7 +159,7 @@
     return {
       asOf: str(raw.as_of_local), hasAttrs: hasAttrs, labelsRead: !!feedLocations, excluded: excluded,
       notSellable: locs.filter(function (l) { return !l.sellable; }).map(function (l) { return l.label || l.code; }),
-      byCode: byCode, items: list.filter(Boolean)
+      byCode: byCode, items: list.filter(Boolean), placeholders: EXCLUDE_CODES
     };
   }
 
@@ -645,7 +649,7 @@
     }).join("");
     var issues = iss.splitStyles.length + iss.notInIndex.length;
     return '<div><h2>Top sellers</h2><p class="note">' + esc(view.fromIso) + " to " + esc(view.toIso) + " \u00b7 " + esc(sel.channels) + "</p></div>" + ui.guide() + (chips.length ? '<div class="chips">' + chips.join("") + "</div>" : "") + says.map(function (t) { return '<p class="facts">' + esc(t) + "</p>"; }).join("") +
-      ui.tbar("", ui.seg("data-tgroup", [["category", "Category"], ["brand", "Brand"]], view.groupBy, "Group by") + ui.moreBtn("top")) +
+      ui.tbar("", ui.seg("data-tgroup", ui.groups || [["category", "Category"], ["brand", "Brand"]], view.groupBy, "Group by") + ui.moreBtn("top")) +
       '<div class="scroll cx' + ui.moreCls("top") + '"><table class="top" data-box="itemGuide"><thead><tr>' + head + "</tr></thead><tbody>" + (body || '<tr><td colspan="' + n + '" class="empty">No sales in this period for these channels' + (view.query ? " and this search" : "") + ".</td></tr>") +
       '<tr class="total"><td>Total</td>' + cellsOf(Object.assign({ prev: view.prevTotal }, view.total), cols, ui) + "</tr></tbody></table></div>" + ui.under() +
       '<p class="facts">' + esc([view.coverage.matchedUnits.toLocaleString("en-SG") + " of " + view.coverage.units.toLocaleString("en-SG") + " units matched to the item list", view.stockAvailable ? "Stock as of " + ui.time(view.stockAsOf) : "Stock now: not available"].join(" \u00b7 ")) + "</p>" +
@@ -657,7 +661,7 @@
   return {
     html: html,
     ITEM_DAYS_SCHEMA: ITEM_DAYS_SCHEMA, INDEX_SCHEMA: INDEX_SCHEMA, NO_CATEGORY: NO_CATEGORY, CSGN_GROUP: CSGN_GROUP,
-    dayNum: dayNum, dayIso: dayIso, parseItemDays: parseItemDays, parseStockIndex: parseStockIndex,
+    dayNum: dayNum, dayIso: dayIso, parseItemDays: parseItemDays, parseStockIndex: parseStockIndex, sizeOf: sizeOf,
     presets: presets, previousPeriod: previousPeriod, marginPct: marginPct, marginAfterFeesPct: marginAfterFeesPct,
     weeksOfCover: weeksOfCover, buildView: buildView, monthlyByChannel: monthlyByChannel,
     chatSnapshot: chatSnapshot,
