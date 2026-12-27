@@ -18,6 +18,8 @@ Today is {{today}}.
 ```rules page_hub
 Fake hub data block. Orders go to suppliers about 9 months ahead.
 Fake AC1 margin is sales minus cost, before any fees. Compare AC1 years month for month, or name each year's month counts.
+Fake AC1 holds the shops only: compare it with the two stores, never with all channels. AC1 sales are without GST.
+A till sale counts on the day it was rung up; months follow AutoCount.
 Forecasts are allowed here; a suggested split or order quantity is labelled Suggestion.
 ```
 

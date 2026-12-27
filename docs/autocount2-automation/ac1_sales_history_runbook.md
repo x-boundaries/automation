@@ -11,7 +11,7 @@ Script: `scripts/ac1_sales_history_build.py` (stdlib only). Tests: `tests/test_a
 
 - AC1 history is used for **size mix and seasonality only**. Stock-based views (stock-outs, zero days, corrected share, sell-through, slow sellers, placement) stay AC2-only from 31 Jul 2026.
 - Use as much AC1 data as exists. **Each month comes from one source:** AC1 up to and including **Jul 2026**, AC2 from **Aug 2026**. AC2 has outlet sales from 3 Jul 2026 that are the same sales as AC1's July; AC2's July is outlet-only and misses 1-2 Jul, so AC1's complete July is kept and AC2's July is not added to this series.
-- Label: **"AC1 history (channel mix unconfirmed)"**. The AC1 exports have no location, day or channel column. The label is older than what we know now: AC1 holds the **shops only**, the MG and JBM stores together, with no marketplace, Shopify or wholesale sales (found Dec 2026; the proof is in [AC2_DATA_GUIDE.md](AC2_DATA_GUIDE.md)). Show it as its own series; never add it into AC2 per-channel totals.
+- Label: **"AC1 history (the shops only)"**. AC1 holds the MG and JBM stores together, with no marketplace, Shopify or wholesale sales (found Dec 2026; the proof is in [AC2_DATA_GUIDE.md](AC2_DATA_GUIDE.md)). The AC1 exports have no location, day or channel column. The files in the folders today were built earlier and still say "(channel mix unconfirmed)"; the next build puts it right. The Hub uses its own name for it, "The old book: the shops only". Show it as its own series; never add it into AC2 per-channel totals.
 - A missing month is a **gap** (no data), never zero. A short export is kept and **flagged partial** (default `2025-01`).
 - Sold Qty is treated as units **net of returns**, negatives kept as they are (the same rule as AC2 `sold`).
 - AC1 item codes that are not AC2 item codes are kept and flagged `item_mapped: false`, so totals stay complete.
@@ -75,7 +75,7 @@ The script refuses to write into the Drive folder by design, so every publish is
 
 Adds the money columns of the same AC1 reports, so the Hub can show sales, cost and margin by month, item, brand and category from Feb 2023. The units file above is not changed: the units build still reads only columns A and G, and gives byte-identical output.
 
-**Owner decisions (8 Dec 2026, G0 L8 addendum):** use the AC1 data too (Q4); one source per month as for units (AC1 up to and including Jul 2026, AC2 from Aug 2026), so AC2's July till sales are not added; money goes to the finance folder only, never the stock folder. Label: **"AC1 history (channel mix unconfirmed)"**. The figures are the shops only, like the units file; never present them as all channels.
+**Owner decisions (8 Dec 2026, G0 L8 addendum):** use the AC1 data too (Q4); one source per month as for units (AC1 up to and including Jul 2026, AC2 from Aug 2026), so AC2's July till sales are not added; money goes to the finance folder only, never the stock folder. The same label as the units file. The figures are the shops only and without GST; never present them as all channels.
 
 **What is read:** columns A (Item Code), D (Item Group), E (Item Type), G (Sold Qty), H (Subtotal), I (Total Cost) and J (Profit, a check only). Never the descriptions (B, C), UOM (F) or the ratio and average columns (K-N).
 

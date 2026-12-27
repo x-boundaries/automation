@@ -11,9 +11,8 @@ month) and writes one of two history files the dashboard can show as its own ser
   folder that holds stock-folder files, and the units build never reads a money column.
 
 Scope (owner decision, 9 Nov 2026): AC1 history feeds size mix and seasonality only. It is
-labelled "AC1 history (channel mix unconfirmed)" because the exports have no location, day or
-channel column and it is not known whether the report covered every channel. Stock-based views
-stay AC2-only. Each month comes from one source: AC1 up to ``--last-month`` (default 2026-07),
+labelled "AC1 history (the shops only)": it holds the MG and JBM stores together, and the exports
+have no location, day or channel column to tell them apart. Stock-based views stay AC2-only. Each month comes from one source: AC1 up to ``--last-month`` (default 2026-07),
 AC2 from the month after.
 
 Privacy contract: the units build reads only two columns of a data row, A (Item Code) and G
@@ -47,7 +46,7 @@ MANIFEST_NAME = "ac1_sales_monthly_manifest.json"
 DATA_SCHEMA = "xb.ac1.sales_monthly"
 MANIFEST_SCHEMA = "xb.ac1.sales_monthly_manifest"
 SCHEMA_VERSION = 1
-LABEL = "AC1 history (channel mix unconfirmed)"
+LABEL = "AC1 history (the shops only)"
 DEFAULT_LAST_MONTH = "2026-07"
 DEFAULT_PARTIAL_MONTHS = ("2025-01",)
 REPO_ROOT = Path(__file__).resolve().parents[1]
