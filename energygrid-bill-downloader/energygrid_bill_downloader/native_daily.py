@@ -9,9 +9,12 @@ The run drives the Core functions in one fixed order, with no model in the loop:
         DRIVE_PRECHECK           Drive Verify listing -> drive_seal (the Core writes the synced file)
                                  -> poll Drive Verify -> drive_record once Google's SHA-256 matches
         RECONCILE (from seal)    drive_adopt with the same listing (exact bytes only)
-        DRIVE_RECONCILE_PENDING  the same bounded poll for a sealed-but-unrecorded upload
+        DRIVE_RECONCILE_PENDING  the same bounded poll for an earlier run's sealed-but-unrecorded upload
         NOTIFY_DRAFT             one PROBE, then seal_n8n -> one POST -> record
     status -> status.json -> daily.json, and one result line
+
+Each bill gets one attempt per run. One that cannot go on is left for the next run, and the loop goes on
+with the other bill type, so a stuck upload never hides the other one.
 
 Every decision stays in the Core: this module never marks anything VERIFIED or SENT itself, never
 retries a seal or a send, and never reads the v4 GMAIL_SEND intents. Drive Verify answers become
@@ -98,8 +101,7 @@ class DailyRun:
         self.withheld: list[str] = []
         self.email: dict[str, Any] = {"probe": None, "sent": 0, "uncertain": 0, "held": 0}
         self.email_ready: bool | None = None
-        self.tried_reconcile: set[str] = set()
-        self.tried_precheck: set[str] = set()
+        self.tried: set[str] = set()  # Drive intents that had their one attempt in this run
 
     # -- small helpers -----------------------------------------------------
 
@@ -137,11 +139,10 @@ class DailyRun:
             self.note("drive-verify", "REFUSED", support_ref=getattr(exc, "support_ref", None))
             return None
 
-    def await_verified(self, intent_id: str, title: str, stream: str) -> bool:
+    def await_verified(self, intent_id: str, title: str, stream: str) -> None:
         """Bounded poll after a seal (or for a sealed-but-unrecorded upload): record once Google's SHA-256
-        and the local mirror match. Returns False when it ends without a record (duplicates, or the window
-        ended): the caller then stops the run, because the next `next_step` would treat the still-DISPATCHED
-        intent as a crash and make it UNKNOWN."""
+        and the local mirror match. It can end without a record (duplicates, or the window ended): the intent
+        then stays as it is, and the next run offers it again."""
         window_end = min(self.deadline_ms, self.now() + self.cfg.daily.verify_window_minutes * 60_000)
         polls = 0
         while True:
@@ -153,7 +154,7 @@ class DailyRun:
                     # Never record, adopt or touch anything; an operator decides.
                     self.note("drive-await", "DUPLICATE_NAME", stream=stream, intent_id=intent_id,
                               support_ref="EG_DAILY_DRIVE_DUPLICATE_NAME", polls=polls)
-                    return False
+                    return
                 if occupants:
                     result = self.core("drive-record", bridge.drive_record, self.state, self.cfg, intent_id,
                                        {"outcome": "CREATED", "listing_nonce": listing["nonce"]},
@@ -161,34 +162,32 @@ class DailyRun:
                     if result.get("support_ref") not in _RETRY_REFS:
                         self.note("drive-record", result["outcome"], stream=stream, intent_id=intent_id,
                                   support_ref=result.get("support_ref"), polls=polls)
-                        return result["exit_code"] != bridge.EXIT_REFUSED
+                        return
             if self.now() + self.cfg.daily.verify_poll_seconds * 1000 > window_end:
                 # Late sync: the intent stays as it is; the next run offers DRIVE_RECONCILE_PENDING.
                 self.note("drive-await", "SYNC_PENDING", stream=stream, intent_id=intent_id,
                           support_ref="EG_DAILY_DRIVE_SYNC_PENDING", polls=polls)
-                return False
+                return
             self.clock.sleep(self.cfg.daily.verify_poll_seconds)
 
-    def precheck(self, step: dict) -> bool:
-        """DRIVE_PRECHECK. Returns False when the loop must stop."""
+    def precheck(self, step: dict) -> None:
+        """DRIVE_PRECHECK: file one bill. Whatever stops it, the bill stays as it is for the next run."""
         intent_id, stream, title = step["intent_id"], step["stream"], step["display_filename"]
         listing = self.listing()
         if listing is None:
-            return False
+            return
         evidence = {"listing_nonce": listing["nonce"]}
         sealed = self.core("drive-seal", bridge.drive_seal, self.state, self.cfg, intent_id, evidence,
                            run_id=self.run_id, now_ms=self.now())
         outcome = sealed["outcome"]
         self.note("drive-seal", outcome, stream=stream, intent_id=intent_id, support_ref=sealed.get("support_ref"))
         if outcome == "SEALED":
-            return self.await_verified(intent_id, title, stream)
-        if outcome == "RECONCILE":
+            self.await_verified(intent_id, title, stream)
+        elif outcome == "RECONCILE":
             adopted = self.core("drive-adopt", bridge.drive_adopt, self.state, self.cfg, intent_id, evidence,
                                 run_id=self.run_id, now_ms=self.now())
             self.note("drive-adopt", adopted["outcome"], stream=stream, intent_id=intent_id,
                       support_ref=adopted.get("support_ref"))
-            return adopted["exit_code"] != bridge.EXIT_REFUSED
-        return outcome == "HOLD"
 
     # -- owner email ---------------------------------------------------------
 
@@ -229,21 +228,18 @@ class DailyRun:
                 self.withhold("EG_DAILY_DEADLINE_REACHED")
                 return
             step = self.core("next", bridge.next_step, self.state, self.cfg, run_id=self.run_id, now_ms=self.now(),
-                             plan_notifications=self.email_ready is not False)
+                             plan_notifications=self.email_ready is not False, tried=frozenset(self.tried))
             outcome = step["outcome"]
             if outcome == "DRIVE_PRECHECK":
-                if step["intent_id"] in self.tried_precheck:
-                    return  # one attempt per intent per run (for example Google's SHA-256 not ready yet)
-                self.tried_precheck.add(step["intent_id"])
-                if not self.precheck(step):
-                    return
+                self.tried.add(step["intent_id"])
+                self.precheck(step)
             elif outcome == "DRIVE_RECONCILE_PENDING":
-                intent_id = step["intent_id"]
-                if intent_id in self.tried_reconcile:
-                    return  # once per run; the next run offers it again
-                self.tried_reconcile.add(intent_id)
-                if not self.await_verified(intent_id, step["display_filename"], step["stream"]):
-                    return
+                self.tried.add(step["intent_id"])
+                self.await_verified(step["intent_id"], step["display_filename"], step["stream"])
+            elif outcome == "RETRY_LATER":
+                # This bill cannot start now (no named copy, or no synced folder). The other one may.
+                self.tried.add(step["intent_id"])
+                self.note("next", outcome, stream=step["stream"], support_ref=step["support_ref"])
             elif outcome == "NOTIFY_DRAFT":
                 if self.email_ready is None:
                     self.email_ready = self.probe()
@@ -253,9 +249,9 @@ class DailyRun:
             elif outcome == "HOLD":
                 self.note("next", "HOLD", stream=step.get("stream"), support_ref=step.get("support_ref"))
             else:
-                # IDLE, CEILING_REACHED, NOTIFY_CEILING_REACHED, RETRY_LATER, a refusal: stop this run.
+                # IDLE, CEILING_REACHED, NOTIFY_CEILING_REACHED, a refusal, another command at work: stop this run.
                 self.note("next", outcome, stream=step.get("stream"), support_ref=step.get("support_ref"))
-                if outcome == "REFUSED" or step.get("exit_code") == bridge.EXIT_REFUSED:
+                if outcome in ("REFUSED", "RUN_IN_PROGRESS") or step.get("exit_code") == bridge.EXIT_REFUSED:
                     self.withhold("EG_DAILY_CORE_REFUSED")
                 return
         self.withhold("EG_DAILY_STEP_LIMIT_REACHED")

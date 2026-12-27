@@ -103,7 +103,7 @@ def core_files(run_dir, acquire_at=None, status_at=None):
 
 
 class RunDirBindingTests(unittest.TestCase):
-    """acquire.json and status.json must come from one fresh egnative new-run folder, reported once."""
+    """acquire.json and status.json must come from one fresh run folder of the native daily run, reported once."""
 
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)

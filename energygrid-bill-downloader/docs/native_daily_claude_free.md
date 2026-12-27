@@ -9,12 +9,13 @@ governance). It carries the historic G1 discovery (#226:6233468958) and the C1-C
 portal page ([section 4b](native_connector_bridge.md#4b-tenant-bill-source-tenant_sourcepy) of the Core's page). It was
 installed because the portal had changed its buttons, and the older copy `298fed8` could not fetch the Tenant Bill on
 25 Dec 2026. A run by hand the same evening fetched, filed and emailed that bill once. New bills are filed in Drive,
-checked by Google's SHA-256 and emailed once each, since 26 Dec 2026, 16:04 SGT in the shared email design (section 11.1).
+checked by Google's SHA-256 and emailed once each, since 26 Dec 2026, 16:04 SGT in the shared email design (section 11.1),
+and since 27 Dec 2026, 17:35 SGT with its newest drawing code (section 11.2).
 The Claude task the daily run replaced is deleted. Sections 9 and 10 stay as the record of the switch-over.
 
-**Waiting:** the newer drawing code of the owner email, in n8n only (section 11.2). With the next install (section 11.3):
-two stricter checks of the portal's buttons, the 14:00 email about a bill filed email that is lost or
-still waits, and the copy without the old Claude route.
+**Waiting for the next install (section 11.3):** two stricter checks of the portal's buttons, the 14:00 email about a
+bill filed email that is lost or still waits, the copy without the old Claude route, and a stuck upload that no longer
+hides the other bill type's.
 
 ## 1. Outcome
 
@@ -58,7 +59,7 @@ Refusals at load (closed shape, nothing coerced):
   other value in every config, with or without `daily`.
 - Both streams must name the **same** Drive folder (the owner's flat folder). Drive Verify lists one fixed folder.
 - `verify_window_minutes` 1..60, `verify_poll_seconds` 15..300, `run_deadline_minutes` 10..150 and the
-  window must fit inside the deadline. With an 11:30 start the run ends before 12:45, well before the
+  window must fit inside the deadline. With an 11:30 start the run ends at about 12:45 at the latest, well before the
   monitor's 14:00 SGT deadline.
 - `header_name` matches `X-[A-Za-z0-9-]{1,60}`; `port` 1..65535; paths are absolute, local and outside the
   checkout, as for every other native path.
@@ -281,7 +282,7 @@ sources. Deliberate choices:
 
 ## 5. Failure visibility (C6)
 
-The reporter is byte-unchanged and the monitor's rules are unchanged: the monitor alerts on a missing run
+The reporter and the monitor's rules are unchanged: the monitor alerts on a missing run
 report by 14:00 SGT and on a bill still PENDING, and stays silent on FAILURE streams because the Core emails
 them. Since #288 T1 (20 Nov 2026) the monitor sends its alerts by email through the shared `XB Ops Alert
 Email` workflow (system `ENERGYGRID`), not Telegram: `[ EnergyGrid ] Daily Run Report Missing` and
@@ -311,7 +312,7 @@ The daily runner keeps that contract true:
   `EnergyGrid - Owner Email` is off, or that its Google sign-in has ended or is another account. Once that is repaired,
   the next run sends the email. An empty `probe` means that the run ended before its emails. The cause is
   `EG_DAILY_ACQUIRE_REFUSED` or `EG_DAILY_DEADLINE_REACHED` when `withheld_reasons` has one of them. Otherwise the last
-  entry in `steps` names it, for example Drive Verify was down or the email limit was reached.
+  entry in `steps` names it, for example the email limit was reached.
 - UNKNOWN and HOLD are never retried and are told once: the next run reports as usual, with nothing to clear or
   repair. After `EG_DAILY_FILED_NOTICE_UNCERTAIN` the bill is in Drive. Only its email is in doubt: look for the file in
   the folder and for the email in the inbox.
@@ -336,6 +337,23 @@ This uses the owner-selected email channel only: no owner notice goes to Telegra
 
 If the missed-report email arrives: check Task Scheduler's last result for the 11:30 task and the newest
 run folder's `daily.json` (`withheld_reasons`), then the Core status. Never replay bill effects by hand.
+
+### An upload that waits
+
+An upload waits when its file is written to the synced folder, but Drive does not show it yet or Google gives no SHA-256.
+
+- **Every run checks every waiting upload,** of both bill types, for up to `verify_window_minutes` each. One that stays
+  stuck, or a bill that cannot be filed, does not hold up the other bill type.
+- **On the first day nothing is told.** An upload that is only late is recorded by the next run, without an alarm.
+- **When the next run still finds it waiting, the owner gets one email:** `[ EnergyGrid ] EB Bill Needs Attention` (or
+  `Tenant Bill`), with `DRIVE_UPLOAD_UNKNOWN` in the small print. It is not sent again on later days. The check goes on
+  each day, and the bill filed email follows once Google confirms the file. A run by hand counts as the next run.
+- **What to do after that email:** look for the file in the Drive folder and at Drive for desktop on the server PC. Never
+  upload or copy the bill by hand: a second file with the same name stops the check until one of them is gone.
+- **If that email cannot go out,** the report is held back with `EG_DAILY_FAILURE_NOTICE_UNDELIVERED` (above).
+- **Two stuck uploads take two windows** (40 minutes with the settings above), and up to four when a newer bill waits
+  behind each of them. Keep `run_deadline_minutes` longer than two windows. A run that reaches its deadline holds its report
+  back, and the next run goes on.
 
 ## 6. Non-public webhooks (C7)
 
@@ -569,7 +587,8 @@ From here on, recovery is native-only fix-forward (section 9.2); the old route i
 
 The installed and the new Core send the same request, and the older and the newer Owner Email workflow accept it, so the
 workflow and the Core can change in either order. Never change either from 11:00 SGT until the run of the day has ended
-(12:45 at the latest): a bill email that meets the workflow while it is being replaced can be refused, and is then never sent.
+(about 12:45 when it started at 11:30; later when the PC was off at that time): a bill email that meets the workflow
+while it is being replaced can be refused, and is then never sent.
 
 ### 11.1 The owner email in the shared design (live since 26 Dec 2026, 16:04 SGT)
 
@@ -595,34 +614,56 @@ stops the step:
 
 A setting that is missing live counts as the default only after a look at the n8n node of that version.
 
-### 11.2 The newer drawing code (n8n only, not live yet)
+### 11.2 The newer drawing code (n8n only, live since 27 Dec 2026, 17:35 SGT)
 
-`Draw Email` takes over the newest shared drawing code. It keeps dates in the small print and wide amounts on one line, and
-a folder path or number that ends a line ends its row there. No bill email has any of these today, so they look exactly the
-same before and after. It is upkeep and not urgent. This one step brings every change since the live version.
+`Draw Email` has the newest shared drawing code. It keeps dates in the small print and wide amounts on one line, and a
+folder path or number that ends a line ends its row there. No bill email has any of these today, so they look the same as
+before.
 
-Only the code of `Draw Email` changes. Do it as "the next change" in section 11.1, with these values:
+Only the code of `Draw Email` changed. The live version is `ecfdcb7f...`, read back twice: the other steps, the links, the
+settings and the logins equal the backup, the code equals the merged export, and a POST without the auth header got 403.
+Still to come: the first real bill email with it (section 11.1 names the proof).
 
-1. **No trial of its own:** the alert sender runs the same drawing code since 27 Dec 2026, 15:26 SGT (step D7 in
-   [the look of the emails](../../docs/email_design.md#live-steps)), and its email arrived.
-2. **Back up** under `C:\XB\backups\n8n\`: `versionId` and `activeVersionId` must be `f26a18b9...`, the version
-   of 26 Dec 2026. Any other stops the step.
-3. **Drift check:** against the export at `20de6323`, with the list above. That is the live version. The merged export
-   differs from it only in the code of `Draw Email`.
-4. **Change:** in the copy of this backup, replace the code of `Draw Email` with the code in the merged export. Nothing else.
-5. **Read back:** besides the version ids, only the code of `Draw Email` differs from the backup, and it equals the export.
+**Undo:** `python C:/XB/backups/n8n/244-draw-email-20261227/tools/draw.py undo` puts the version of 26 Dec 2026 back
+(`f26a18b9...`). It has not been tried.
 
-**Undo:** `PUT` the backup of point 2, `POST .../activate`, read it back. The backup of section 11.1 is older: it brings back
-the plain email.
+**This command does not look at the clock.** Never use it from 11:00 SGT until the run of the day has ended (about 12:45
+when it started at 11:30; later when the PC was off at that time): a bill email that meets the workflow while it is being
+replaced can be refused, and is then never sent.
 
-### 11.3 With the next install of this source
+The backup of section 11.1 is older: it brings back the plain email.
+
+### 11.3 With the next install of this source (not live yet)
+
+**What it brings:**
 
 - The copy no longer holds the old Claude route. The daily run, its settings file and its state files stay as they are.
 - Two stricter checks of the portal's buttons. The owner sees no change.
 - A lost bill filed email leads to the 14:00 email (section 5). An email lost before the install is not told again.
 - A bill filed email that still waits after the next run leads to the 14:00 email too, every day until it is out
   (section 5 names the exceptions).
+- A stuck upload no longer hides the other bill type's, and the owner hears of it once, after the check instead of before
+  it ([an upload that waits](#an-upload-that-waits)).
 
-They need no install of their own and go live with the next copy of this source, installed beside `83a0762` as before
-(section 10, step 6), with the runner pointed at it. The state and notification files are the same for both.
-**Undo:** point the runner at `83a0762` again.
+All of it is one install, beside the copy in use (`83a0762`). It needs the owner's OK. Steps 2 and 4 and the
+undo need an administrator window; the owner accepts the Windows prompt. Never do it from 11:00 SGT until the run of the day
+has ended.
+
+1. **Before:** the task `\XB\EnergyGrid Daily Bills Native` is not running. Note the SHA-256 of the installed `egdaily.ps1`
+   and keep a copy of that file.
+2. **Copy:** put the merged commit into `C:\Program Files\EnergyGrid\app\<full commit>`, with the locks of the folder
+   beside it. Compare every file with Git's own hash.
+3. **Check from the new copy:** `daily-preflight` with the live `native.daily.json` (section 8 names what it writes). Go on
+   only with exit 0. A bill email that already waits stops it here.
+4. **Switch:** render `egdaily.ps1` from the template with the new commit. It may differ from the installed one only by the
+   commit and by comments. Replace it and keep its locks. The task, settings, state, clean-up script and monitor stay. The
+   monitor's two files differ from this source by comments and help text only.
+5. **First proof:** start the task once by hand on a day with nothing new, after the 11:30 run has reported. Expected in
+   `daily.json`: one step `IDLE`, `monitor_report` is `SUBMIT`. Exit code 0.
+6. **Second proof:** the next real bill is in Drive with Google's SHA-256, with one email.
+
+If an upload waits at the time of the install, the first new run checks it and, if it still waits, tells the owner once.
+One that was already told is not told again.
+
+**Undo:** put the kept `egdaily.ps1` back (it points at `83a0762`) and read its SHA-256 back. The state and notification
+files are the same for both copies and need nothing. Leave the new folder until the undo is proven.
