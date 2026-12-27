@@ -6,10 +6,9 @@ AutoCount server key it as a Purchase Invoice. The poster's answer comes back in
 posted without a tick, and this lane never touches AutoCount itself.
 
 Status (27 Dec 2026): **set up, off**. In n8n, Add Row and Save Queue File are published (they run only when called);
-Sync, Daily Notices and Refresh Lists are switched off. Save Queue File is in its current version since 27 Dec 2026, 14:55. The
-published Add Row is still version 1 with three newer Drive steps ([its step](#a-step-n8n-cannot-run-update-the-live-add-row)).
-Refresh Lists equals the merged export and only has to be switched on (the same step). Sync and Daily Notices equalled the merged
-exports of 26 Dec 2026. The Sheet (with its version 2 tabs) and the queue folders are in
+Sync and Daily Notices are switched off. Since 27 Dec 2026 Save Queue File (14:55) and Add Row (17:14) are in their current
+versions, so **Add Row takes supplier bills** (nothing sends it any yet), and **Refresh Lists runs every hour** at :45 (switched on
+at 17:19). Sync and Daily Notices equalled the merged exports of 26 Dec 2026. The Sheet (with its version 2 tabs) and the queue folders are in
 the company shared drive since 24 Dec 2026, where a made-up bill passed the whole flow in dry run. The approval page is
 live in the shared dashboard design, with the supplier table, since 24 Dec 2026. No real bill has gone through. In this repository: five inactive n8n exports (v2 adds `AP Approvals - Refresh Lists` and the bill rows; its
 own live steps are under [v2: supplier bills](#v2-supplier-bills)), a change to the consignment check (switched off by its
@@ -453,12 +452,12 @@ Plan r2 (slices R1 to R5). Readers go live before writers: nothing writes a v2 b
    digital@ and check it reads all three tabs.
 4. **"OK AP approvals v2 workflows"**, in this order, each backed up first and read back after (private values,
    bindings and published state kept; Code nodes match the export):
-   1. import AP Approvals - Refresh Lists inactive (after step AL1 of the AR/AP runbook: the export writes its files); fill in
+   1. **done, on since 27 Dec 2026, 17:19:** import AP Approvals - Refresh Lists inactive (after step AL1 of the AR/AP runbook: the export writes its files); fill in
       its Approval Settings; bind the credential; set its error alert workflow id; run it once by hand and read
       back the `Lists` tab; then activate it;
    2. update `XB Accounts Notice Email` and AP Approvals - Daily Notices together, back to back and not around
       09:00 (the notice check now knows `NO_SUPPLIER`);
-   3. update AP Approvals - Add Row (re-publish it; add `suppliers_tab` and `lists_tab` to its settings), as in [its own
+   3. **done 27 Dec 2026:** update AP Approvals - Add Row (re-publish it; add `suppliers_tab` and `lists_tab` to its settings), as in [its own
       step below](#a-step-n8n-cannot-run-update-the-live-add-row), which may be done before 4.1;
    4. update AP Approvals - Sync Ticks And Results (same settings), if step 4.1 of the live steps has not done it.
 5. **The reader (R5)** last: its own switch-on, which is the first time an `expense_ap` request is sent.
@@ -624,7 +623,9 @@ copy can answer `rejected` without a reason, or hand Google's own answer to the 
 `AP_STEP_NOT_RUN` and writes no row from a step that gave nothing. Its good answers stay as they were, with one more field:
 `status` is there for every caller, and empty for a consignment invoice.
 
-**The live copy is still version 1** (26 Dec 2026): the first export, with the three Drive steps and the note of [Shared
+**Done on 27 Dec 2026, 17:14:** updated, tried with six made-up requests, and cleaned up. What follows is how it was done.
+
+**The live copy was version 1 before that:** the first export, with the three Drive steps and the note of [Shared
 drives](#shared-drives-update-the-live-copies). So this one step is also step 4.3 of [v2: supplier bills](#v2-supplier-bills):
 do not do that one again. It may be done before 4.1 there. An empty `Lists` tab does not stop consignment invoices, and nothing
 sends supplier bills yet. Save Queue File was updated on 27 Dec 2026.

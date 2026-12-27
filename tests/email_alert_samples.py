@@ -58,7 +58,7 @@ SAMPLES = {
         "The stock bill check finished with problems.",
         "SB_ROWS_MOVED: rows were sorted or changed while this run wrote to them; the next hourly check writes them again.",
         "SB_ROW_CHANGED: the invoice number or document of a row was changed by hand, so the row is not compared; restore it from version history.",
-        "Nothing is written to AutoCount. What to do: docs/stock_bills.md, When it stops."]),
+        "This check writes nothing to AutoCount itself. What to do: docs/stock_bills.md, When it stops."]),
     "ap_approvals": ops("CONSIGN-INV", "ERROR", "ap_approvals:ap_result_file_invalid", "ap_approvals:ap_result_file_invalid", [
         "AP approvals sync finished with problems. The rows named below were not acted on as ticked.",
         "AP_RESULT_FILE_INVALID (rows ending a1b, c2d): a result file from the AutoCount poster could not be used, so nothing was copied.",
