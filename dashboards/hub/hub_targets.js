@@ -243,6 +243,8 @@
       if (gone()) return;
       s.book = fresh;
       if (fresh.gap) { to("edit"); gapped(fresh); env.changed(); return; }
+      // A box that holds the figure it started with is no change of this person: it never goes over somebody else's new figure.
+      Object.keys(s.edits).forEach(function (k) { if (box(s.edits[k]) === val(s.seen, k) && !s.force[k]) delete s.edits[k]; });
       // Somebody else changed one of these boxes since they were opened: nothing is written until the person has chosen.
       s.conflicts = changes().filter(function (c) { return val(fresh, c.key) !== val(s.seen, c.key) && val(fresh, c.key) !== c.now; })
         .map(function (c) { var n = fresh.now[c.key]; return { key: c.key, was: c.was, theirs: n ? n.cents : null, by: n ? n.by : "", at: n ? n.at : "", mine: c.now }; });

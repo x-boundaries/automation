@@ -269,6 +269,15 @@ class Saving(unittest.TestCase):
           const at = [p.d.state.mode, p.d.value(S)]; await p.save(); return { at, then: p.d.state.mode };""")
         self.assertEqual(r, {"at": ["edit", "5"], "then": "conflict"})
 
+    def test_a_figure_typed_or_pasted_as_it_was_never_goes_over_a_colleagues_new_one(self):
+        """The list before the save does not name such a box, so nobody said yes to it."""
+        for what, way in (("pasted", """p.d.paste(S, "42,500\\t33,333");"""), ("typed back", """p.d.type(S, "1"); p.d.type(S, "42500"); p.type({ [L]: "33333" });""")):
+            with self.subTest(what):
+                r = js("""const s = new Sheet(HEAD.concat([["2027", "3", "Shopee", "42500.00", "none", "B", "", "1"]])), p = await new Person(s, "A").open(s); """ + way + """ p.d.check(); const listed = p.d.changes().map((c) => c.key);
+                  s.rows.push(["2027", "3", "Shopee", "55555.00", "42500.00", "B", "", "2"]); await p.d.save();
+                  return { listed, end: [p.d.state.mode, say(p.d), p.d.state.note.detail], added: s.rows.slice(3).map((c) => c.slice(2, 5)), shopee: p.d.value(S) };""")
+                self.assertEqual(r, {"listed": ["2027-03|Lazada"], "end": ["look", "Saved.", "1 change is in the Sheet."], "added": [["Lazada", "33333.00", "none"]], "shopee": "55,555"})
+
     def test_drop_it_shows_the_newest_rows_the_page_has_read(self):
         """#292 row 204: they came with a Reload while the boxes were open, or with the look before a save."""
         theirs = """s.rows.push(["2027", "3", "Shopee", "9.00", "none", "B", "", "1"]);"""
