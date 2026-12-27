@@ -76,33 +76,6 @@ The production n8n instance runs from a Docker Compose stack outside this reposi
 - This JSON is evidence, not proof that the workflow is deployed, imported, activated, or has executed anywhere.
 - This is UAT scaffolding, not the permanent production member-intake workflow, which remains newly designed and unbuilt (see [member intake automation blueprint](../docs/autocount2-automation/member_intake_automation_blueprint.md)).
 
-### energygrid_invoice_delivery.workflow.json
-
-- Purpose: inactive multipart webhook design for one EnergyGrid invoice email. It validates the exact `energygrid.invoice_delivery.v1` metadata object and one PDF binary, hashes the PDF bytes, checks the secondary delivery ledger, sends at most once, records a bounded outcome, and responds to the caller.
-- Architecture: authenticated POST webhook -> strict request validation -> Crypto SHA-256 -> Data Table readback -> pending row -> one Send Email node -> delivered ledger update and readback verification -> bounded webhook response. Validation and node errors use closed 422/503 JSON results.
-- Privacy: only `metadata` and the `pdf` multipart field are accepted. Success, error, and manual execution payloads are not saved. The workflow stores no caller-selected sender or recipient, and the PDF is never copied into a durable execution record.
-- Status: source-controlled, inactive, MCP-disabled, with placeholder webhook path and Data Table ID and no credential, webhook ID, sender, recipient, or instance binding. A local import copy may be considered only under separate authority; keep the webhook loopback-only and bind approved Header Auth and SMTP credentials locally.
-- Delivery authority: SQLite in the Windows runner is the primary no-resend authority. The Data Table is secondary evidence; its Get and Insert are not atomic and do not require global concurrency one. `Send Email` has automatic retry disabled. A send error attempts to record `DELIVERY_OUTCOME_UNCERTAIN`; a later request with an existing uncertain row is never sent again.
-- Runbook: [Energy@Grid runbook](../energygrid-bill-downloader/docs/runbook.md) (Dual-stream v2 repository contract).
-- #226 G3: unchanged. The core calls it only after `DRIVE_VERIFIED`; it has no Drive path.
-- Committing this file performs no n8n import, activation, execution, SMTP send, or Drive operation. The workflow is evidence, not proof of deployment or execution.
-- Focused offline coverage: [tests/test_energygrid_invoice_delivery_workflow.py](../tests/test_energygrid_invoice_delivery_workflow.py).
-
-### energygrid_drive_upload.workflow.json
-
-- Purpose: inactive loopback boundary that puts one exact EnergyGrid PDF into the bound Google Drive folder and reads it back (#226 G3). Modes: `RESERVE_ID` (`files.generateIds`, creates nothing), `RECONCILE` (read-only), `UPLOAD_IF_ABSENT`, `RESOLVE_DESTINATION` (read-only, operator `drive-bind`).
-- Architecture: Header Auth webhook -> strict `energygrid.drive_request.v3` validation -> SHA-256 and MD5 of the PDF -> destination folder check -> reserved-ID lookup, identity search and canonical-name search -> classify -> (only when the reserved ID is absent and both complete searches are empty) one resumable create carrying the pre-generated ID -> one PUT of the bytes -> read-back and both searches again -> bounded `energygrid.drive_result.v3` response. A 409 on create is read back, never re-minted.
-- Credential: every Google call is an HTTP Request node declaring the predefined credential type `googleDriveOAuth2Api`; private setup binds it with `customScopes=true` and exactly `https://www.googleapis.com/auth/drive`. No credential ID, token, webhook ID or folder ID is committed.
-- Status: source-controlled, inactive, MCP-disabled, no saved executions, `retryOnFail=false` everywhere, placeholder webhook path. The reconcile branch cannot reach any create node; the workflow has no SMTP node. The core alone decides success from the raw read-back.
-- Contract: [v3_claude_n8n_drive_contract.md](../energygrid-bill-downloader/docs/v3_claude_n8n_drive_contract.md).
-- Focused offline coverage: [tests/test_energygrid_drive_upload_workflow.py](../tests/test_energygrid_drive_upload_workflow.py).
-
-### energygrid_drive_destination_setup.workflow.json
-
-- Purpose: manual, inactive, one-time destination setup (#226 G3). Resolves `My Drive/Automation/_MandarinGallery/Utilities/EnergyGrid` one level at a time without creating chain levels, then finds or creates exactly once the `EB Bill` and `Tenant Bill` child folders and reports their folder IDs for the private v3 config.
-- Status: Manual Trigger only, inactive, MCP-disabled, no saved executions, `googleDriveOAuth2Api` predefined credential type with no binding, no delete. Never called by Claude, the core or another workflow.
-- Focused offline coverage: [tests/test_energygrid_drive_destination_setup_workflow.py](../tests/test_energygrid_drive_destination_setup_workflow.py).
-
 ### energygrid_drive_verify.workflow.json
 
 - Purpose: read-only Google-side verification for the Claude-free EnergyGrid daily run (#226 V3 G1, live name `EnergyGrid - Drive Verify`). One authenticated loopback POST carrying only a nonce lists the one fixed flat Drive folder (every page, at most 20) with Google's own `sha256Checksum`, and returns the files unchanged plus completeness flags and the reader account. The EnergyGrid Core alone decides VERIFIED (Google SHA-256 plus exact metadata plus the local mirror).
@@ -529,6 +502,7 @@ The approved n8n import/export helper-script package from the Toolkit source (`a
 - Status: the source export stays import-safe: no credentials, addresses or bill identifiers, `ENABLE_OWNER_ALERTS = false`, and the placeholder `REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID`. The live copy on the same-PC n8n (first installed 16 October 2026, #226) sends its alerts by email through `XB Ops Alert Email` since live step E1 on 20 Nov 2026 (#288); it no longer uses Telegram. Evidence and rollback are in the [package README](energygrid_local_failure_monitor/README.md).
 - Failed runs (#288 option (c), owner 20 Nov 2026): no execution is saved, success or error, because a rejected report's saved execution would keep the valid webhook token. `settings.errorWorkflow` (placeholder `REPLACE_WITH_ENERGYGRID_MONITOR_ERROR_LOG_WORKFLOW_ID`) names `energygrid_monitor_error_log.workflow.json`, which records one closed-code row per failed run for `XB Daily Health`. The n8n validator warns that the export carries `settings.errorWorkflow`; that is intended here (the value is a placeholder).
 - Retired in #288 T1: the download error handler (`energygrid_download_error_handler.workflow.json`, archived and nobody's error workflow) and the alert ingress (`energygrid_alert_ingress.workflow.json`, never live; its only senders were the legacy direct-HTTP `run` command and the legacy Claude supervisor, both dormant). Both exports and their tests were deleted, not converted.
+- Retired in December 2026: the exports of the old EnergyGrid route (`energygrid_invoice_delivery`, `energygrid_drive_upload` and `energygrid_drive_destination_setup`), deleted with their tests. `energygrid_drive_verify.workflow.json` and `energygrid_owner_email.workflow.json` do the work in the daily run.
 - Package: [n8n local monitor package](energygrid_local_failure_monitor/README.md) and the original [one-shot local executor brief](energygrid_local_failure_monitor/LOCAL_EXECUTOR_ONE_SHOT.md) (historical: it describes the first, Telegram install).
 - Requirements: n8n API key and webhook secret must never be committed or printed. Any further live change, credential change or re-import needs a separate owner OK.
 - Tests: isolated Python reporter unit tests and Node n8n-Code behavioural tests in `n8n-workflows/energygrid_local_failure_monitor/`, run in CI by `energygrid-bill-downloader-tests` (#288 T1). The Node test also runs every alert the monitor can emit through the sender's own `Validate Alert Request` code. The export and package alone are **not evidence** of a live import, webhook, alert receipt or production release.

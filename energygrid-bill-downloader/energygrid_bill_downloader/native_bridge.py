@@ -1376,13 +1376,19 @@ def acquire(state, cfg: NativeConfig, adapters: dict[str, Any], *, run_id: str, 
                    acquisition=acquisition, named_archive=named)
 
 
+def _v4_rotated(streams: tuple[str, ...], cursor: str | None) -> list[str]:
+    if cursor not in streams:
+        return list(streams)
+    index = streams.index(cursor) + 1
+    return list(streams[index:]) + list(streams[:index])
+
+
 def next_step(state, cfg: NativeConfig, *, run_id: str, now_ms: int, plan_notifications: bool = True) -> dict:
     """Plan the next native step (no seal): a Drive step first, otherwise one pending notification.
 
     plan_notifications=False (daily run, owner email unavailable this run) leaves every notification
     PENDING and plans the next Drive reconcile instead, so an email outage never blocks Drive work."""
     from . import native_notify
-    from .orchestration import _v4_rotated
     from .state import V4_STREAMS
 
     now_iso = _iso(now_ms)

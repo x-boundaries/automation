@@ -481,6 +481,23 @@ class GoogleVerificationTests(DailyBase):
         self.assertEqual("EG_DRIVE_LISTING_TAMPERED", caught.exception.support_ref)
 
 
+class TurnOrderTests(DailyBase):
+    def test_a_bill_that_cannot_be_filed_does_not_keep_the_other_bill_type_back(self) -> None:
+        """The EB bill was filed by hand and Drive gives no SHA-256 for it, so every attempt stops."""
+        self.acquire()
+        with StateV4Store(self.db) as state:
+            invoice = state.invoices_for_stream(EB)[0]
+        data = (self.cfg.archive_root / invoice["archive_relpath"]).read_bytes()
+        (self.root / "sync" / invoice["display_filename"]).write_bytes(data)
+        self.n8n.put(invoice["display_filename"], data, no_sha=True)
+        seen = []
+        for _day in range(3):
+            self.run_daily()
+            seen.append(tuple(self.drive_states()))
+        self.assertNotEqual("VERIFIED", seen[-1][0], "the EB bill stays stuck in this case")
+        self.assertEqual("VERIFIED", seen[1][1], "the Tenant bill gets its turn on the next day")
+
+
 class RemotePolicyTests(DailyBase):
     def test_host_attested_evidence_is_refused_under_the_daily_config(self) -> None:
         self.acquire()

@@ -178,5 +178,23 @@ class RunnerTemplateBehaviour(unittest.TestCase):
         self.assertEqual([], self.monitor_calls())
 
 
+@unittest.skipUnless(Path(POWERSHELL).exists(), "Windows PowerShell 5.1 is required")
+class FileInvocationPreservesExitCode(unittest.TestCase):
+    """The task's -File form returns the script's own exit code."""
+
+    def test_script_exit_code_survives_file_invocation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "exit_probe.ps1"
+            script.write_text("param([string[]]$X)\nexit ([int]$X[0])\n", encoding="utf-8")
+            for code in (0, 10, 20, 64, 70):
+                with self.subTest(code=code):
+                    completed = subprocess.run(
+                        [POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                         "-File", str(script), "-X", str(code)],
+                        capture_output=True, text=True, timeout=120,
+                    )
+                    self.assertEqual(code, completed.returncode, completed.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

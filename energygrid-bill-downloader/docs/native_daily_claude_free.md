@@ -307,8 +307,18 @@ The daily runner keeps that contract true:
 - UNKNOWN and HOLD are never retried and are told once: the next run reports as usual, with nothing to clear or
   repair. After `EG_DAILY_FILED_NOTICE_UNCERTAIN` the bill is in Drive. Only its email is in doubt: look for the file in
   the folder and for the email in the inbox.
-- The monitor counts one report a day. After a second run by hand on the same day, read its `daily.json` yourself.
-- Accepted limit (unchanged owner choice): with the PC off or n8n stopped across 14:00 there is no alert.
+- **A held-back report does not bring the 14:00 email in these cases:**
+  - Another run of the same day submitted its report, before or after. The monitor counts one report a day, so a clean
+    second run by hand before 14:00 hides the loss of the 11:30 run.
+  - n8n missed two of its 5-minute checks in a row between 11:30 and 14:00 (a restart, a sleeping PC). The monitor then
+    says nothing for the rest of that day.
+  - n8n was not running between 11:10 and 11:30, or it was off across 14:00, or the PC was (accepted limit, unchanged
+    owner choice). Back later that day, it still says nothing.
+- **So after a run by hand, read the `daily.json` of every run of that day**, not only the newest one:
+  `withheld_reasons` names what was lost.
+- **The second signal is the daily health email** at 07:30 the next morning. A run that held back its report ends with
+  exit 20, and the health check then says that EnergyGrid's task ended with an error. It reads only the task's last
+  result: a clean second run started in Task Scheduler hides the first one there too.
 
 This uses the owner-selected email channel only: no owner notice goes to Telegram.
 

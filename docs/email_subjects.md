@@ -79,7 +79,6 @@ An alert without a `report` has only a code. These words are in the repository a
 `tests/test_xb_email_subjects.py` reads every workflow and script here that sends an email and fails when a subject has another style. The exceptions are in its `EXCEPTIONS` list, each with its reason:
 
 - **Member welcome email:** it goes to a customer, who reads a greeting. Not live.
-- **EnergyGrid's invoice email** (`energygrid_invoice_delivery`): not live. Its subject changes before it goes live.
 
 ## EnergyGrid
 

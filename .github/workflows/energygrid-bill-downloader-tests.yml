@@ -4,7 +4,6 @@ on:
   pull_request:
     paths:
       - "energygrid-bill-downloader/**"
-      - "scripts/energygrid_one_shot_supervisor.ps1"
       - ".github/workflows/energygrid-bill-downloader-tests.yml"
       # EnergyGrid n8n exports and their focused offline tests, with exact entries, not a broad
       # n8n-workflows/** or tests/** glob, which would widen the reviewed trigger surface beyond
@@ -14,14 +13,6 @@ on:
       # Monitor error log (#288 option (c)): the monitor's error workflow and its focused test.
       - "n8n-workflows/energygrid_monitor_error_log.workflow.json"
       - "tests/test_energygrid_monitor_error_log_workflow.py"
-      # Invoice delivery (#226/#228): inactive sanitized export and focused offline test.
-      - "n8n-workflows/energygrid_invoice_delivery.workflow.json"
-      - "tests/test_energygrid_invoice_delivery_workflow.py"
-      # Drive upload and destination setup (#226 G3): inactive exports and focused offline tests.
-      - "n8n-workflows/energygrid_drive_upload.workflow.json"
-      - "n8n-workflows/energygrid_drive_destination_setup.workflow.json"
-      - "tests/test_energygrid_drive_upload_workflow.py"
-      - "tests/test_energygrid_drive_destination_setup_workflow.py"
       # Claude-free daily run (#226 V3 G1): inactive Drive Verify and Owner Email exports and focused tests.
       - "n8n-workflows/energygrid_drive_verify.workflow.json"
       - "n8n-workflows/energygrid_owner_email.workflow.json"
@@ -37,9 +28,8 @@ permissions:
 
 jobs:
   synthetic-windows:
-    # #211: one leg per run_project_suite.py shard, under the same job id so the hosted
-    # supervisor custody binding (GITHUB_JOB) is unchanged. Every leg proves the literal
-    # head; the one-off checks and the summary artifact run on the rest leg only.
+    # #211: one leg per run_project_suite.py shard. Every leg proves the literal head; the
+    # one-off checks run on the rest leg only.
     runs-on: windows-latest
     strategy:
       fail-fast: false
@@ -47,8 +37,8 @@ jobs:
         shard:
           - runtime-launcher
           - portal-hardening
-          - supervisor-http-daily
-          - bridge-state-orchestration
+          - http-daily
+          - bridge-state
           - rest
     steps:
       - uses: actions/checkout@v7
@@ -62,35 +52,14 @@ jobs:
         run: |
           ACTUAL_SHA="$(git rev-parse HEAD)"
           test "${ACTUAL_SHA}" = "${EXPECTED_SHA}"
-      - name: Assert native Windows PowerShell 5.1 supervisor boundary
+      - name: Assert native Windows PowerShell 5.1
         shell: powershell
         run: |
           if ($PSVersionTable.PSEdition -cne 'Desktop' -or
               $PSVersionTable.PSVersion.Major -ne 5 -or
               $PSVersionTable.PSVersion.Minor -ne 1 -or
               [IntPtr]::Size -ne 8) {
-            throw "The supervisor gate requires native 64-bit Windows PowerShell 5.1."
-          }
-          $supervisor = (Resolve-Path "scripts/energygrid_one_shot_supervisor.ps1").Path
-          $errors = $null
-          [System.Management.Automation.Language.Parser]::ParseFile(
-            $supervisor, [ref]$null, [ref]$errors
-          ) | Out-Null
-          if (@($errors).Count -gt 0) { throw "Supervisor parse failed." }
-          $source = Get-Content -LiteralPath $supervisor -Raw
-          $marker = "`$script:EgNativeSource = @"
-          $start = $source.IndexOf($marker)
-          if ($start -lt 0) { throw "Supervisor native source marker missing." }
-          $start += $marker.Length
-          if ($source[$start] -eq [char]39) { $start++ }
-          if ($source[$start] -eq "`r") { $start++ }
-          if ($source[$start] -eq "`n") { $start++ }
-          $end = $source.IndexOf(([char]39).ToString() + "@", $start)
-          if ($end -lt 0) { throw "Supervisor native source terminator missing." }
-          $native = $source.Substring($start, $end - $start)
-          Add-Type -TypeDefinition $native -ReferencedAssemblies @("System.Management.dll") -ErrorAction Stop
-          if (-not [EnergyGridOneShotSupervisorNative]::VerifyX64StructureSizes()) {
-            throw "Supervisor x64 native structure assertion failed."
+            throw "These tests require native 64-bit Windows PowerShell 5.1."
           }
           Write-Host ("candidate head=" + (git rev-parse HEAD).Trim())
           Write-Host ("windows_version=" + [Environment]::OSVersion.Version)
@@ -108,66 +77,12 @@ jobs:
         shell: pwsh
         working-directory: energygrid-bill-downloader
         run: python -m playwright install chromium
-      - name: PowerShell parse-only check
-        if: matrix.shard == 'rest'
-        shell: pwsh
-        run: |
-          $errors = $null
-          [System.Management.Automation.Language.Parser]::ParseFile(
-            (Resolve-Path "energygrid-bill-downloader/task-scheduler/register_task.example.ps1"),
-            [ref]$null,
-            [ref]$errors
-          ) | Out-Null
-          if (@($errors).Count -gt 0) { throw "Scheduler example has parse errors." }
-      - name: Decide supervisor custody applicability
-        # The hosted supervisor custody tests bind an exact approved candidate branch
-        # (APPROVED_CANDIDATE_BRANCHES in test_one_shot_supervisor.py). They apply to a pull
-        # request that changes the supervisor, its custody test module or its protected
-        # AV-harness helpers; any other change still runs every other suite. Matching is
-        # case-insensitive and rename-split so a lookalike or moved path over-includes.
-        # workflow_dispatch always applies, as before.
-        id: supervisor_custody
-        shell: pwsh
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-        run: |
-          $base = (git merge-base HEAD origin/main).Trim()
-          if ($LASTEXITCODE -ne 0) { throw "merge-base failed" }
-          $files = @(git diff --name-only --no-renames $base HEAD)
-          if ($LASTEXITCODE -ne 0) { throw "changed-path listing failed" }
-          $supervisorOwned = @($files | Where-Object {
-            $_ -eq 'scripts/energygrid_one_shot_supervisor.ps1' -or
-            $_ -eq 'energygrid-bill-downloader/tests/test_one_shot_supervisor.py' -or
-            $_ -eq 'energygrid-bill-downloader/tests/fixtures/one_shot_supervisor_harness.ps1' -or
-            $_ -eq 'energygrid-bill-downloader/tests/fixtures/one_shot_supervisor_functions.ps1' -or
-            $_ -eq 'energygrid-bill-downloader/tests/fixtures/one_shot_supervisor_support.cs' -or
-            $_ -eq 'energygrid-bill-downloader/tests/fixtures/energygrid_bill_downloader.py' -or
-            $_ -like 'energygrid-bill-downloader/tests/fixtures/supervisor_launcher/*'
-          })
-          $applicable = ($env:EVENT_NAME -ne 'pull_request') -or ($supervisorOwned.Count -gt 0)
-          if ($applicable) {
-            Write-Host "Supervisor custody suite applicable."
-          } else {
-            Write-Host "No supervisor-owned path changed; supervisor custody suite not applicable."
-          }
-          $value = if ($applicable) { 'true' } else { 'false' }
-          "applicable=$value" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
       - name: Project synthetic test suite
         env:
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/energygrid-playwright
         shell: pwsh
         working-directory: energygrid-bill-downloader
-        run: |
-          if ('${{ steps.supervisor_custody.outputs.applicable }}' -eq 'true') {
-            python tests/run_project_suite.py --shard ${{ matrix.shard }}
-          } else {
-            python tests/run_project_suite.py --shard ${{ matrix.shard }} --exclude-module test_one_shot_supervisor
-          }
-          exit $LASTEXITCODE
-      - name: EnergyGrid one-shot supervisor focused test suite
-        if: matrix.shard == 'rest' && steps.supervisor_custody.outputs.applicable == 'true'
-        shell: powershell
-        run: python -m unittest discover -s energygrid-bill-downloader/tests -p "test_one_shot_supervisor.py" -v
+        run: python tests/run_project_suite.py --shard ${{ matrix.shard }}
       - name: EnergyGrid n8n run monitor focused offline tests
         if: matrix.shard == 'rest'
         # #288 T1: the project suite above discovers only energygrid-bill-downloader/tests, so the
@@ -186,22 +101,6 @@ jobs:
         # no n8n, Data Table or email contact.
         shell: pwsh
         run: python -m unittest discover -s tests -p "test_energygrid_monitor_error_log_workflow.py" -v
-      - name: EnergyGrid n8n invoice delivery focused offline test
-        if: matrix.shard == 'rest'
-        # Root-level export coverage runs the committed Code-node JavaScript with Node;
-        # it does not import, activate, or execute an n8n workflow.
-        shell: pwsh
-        run: python -m unittest discover -s tests -p "test_energygrid_invoice_delivery_workflow.py" -v
-      - name: EnergyGrid n8n Drive upload and destination setup focused offline tests
-        if: matrix.shard == 'rest'
-        # #226 G3: Node executes the committed Code-node JavaScript with mocked Google
-        # responses and the Python core verifies the answers; no n8n or Google contact.
-        shell: pwsh
-        run: |
-          python -m unittest discover -s tests -p "test_energygrid_drive_upload_workflow.py" -v
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -m unittest discover -s tests -p "test_energygrid_drive_destination_setup_workflow.py" -v
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: EnergyGrid n8n Drive Verify and Owner Email focused offline tests
         if: matrix.shard == 'rest'
         # #226 V3 G1 Claude-free daily run: Node executes the committed Code nodes and Respond expressions,
@@ -233,7 +132,25 @@ jobs:
           $base = (git merge-base HEAD origin/main).Trim()
           git diff --check $base HEAD
           $files = @(git diff --name-only $base HEAD)
-          # #288 T1 deleted the download error handler, the alert ingress and their test. Their entries
+          # #244 row 44: the pull request that deletes all three exports of the old route also changes the
+          # five shared files that name them. They are open to that pull request only: afterwards the
+          # exports are not on main, so nothing can delete them again.
+          $deleted = @(git diff --name-only --diff-filter=D --no-renames $base HEAD)
+          $oldExports = @(
+              'n8n-workflows/energygrid_invoice_delivery.workflow.json',
+              'n8n-workflows/energygrid_drive_upload.workflow.json',
+              'n8n-workflows/energygrid_drive_destination_setup.workflow.json'
+          )
+          $oldRouteRemoved = @($oldExports | Where-Object { $deleted -ccontains $_ }).Count -eq 3
+          $removalFiles = @(
+              'tests/test_n8n3_always_output_data_guard.py',
+              'tests/test_n8n_code_step_runtime.py',
+              'tests/test_xb_email_subjects.py',
+              'docs/email_subjects.md',
+              '.github/plain-text-baseline.json'
+          )
+          # #288 T1 deleted the download error handler, the alert ingress and their test, and #244 row 44
+          # the one-shot supervisor and the three exports of the old route with their tests. Their entries
           # stay owned so the pull request that deletes them stays in scope; they are inert on main.
           $owned = @($files | Where-Object {
             $_ -match '^energygrid-bill-downloader/' -or
@@ -261,6 +178,7 @@ jobs:
             Write-Host "No EnergyGrid-owned path changed; EnergyGrid scope guard not applicable."
           } else {
             foreach ($file in $files) {
+              if ($oldRouteRemoved -and $removalFiles -ccontains $file) { continue }
               if ($file -notmatch '^energygrid-bill-downloader/' -and
                   $file -notmatch '^n8n-workflows/energygrid_local_failure_monitor/' -and
                   $file -ne 'scripts/energygrid_one_shot_supervisor.ps1' -and
@@ -288,25 +206,3 @@ jobs:
               }
             }
           }
-      - name: Write bounded supervisor synthetic summary
-        if: always() && matrix.shard == 'rest'
-        shell: powershell
-        run: |
-          $summary = Join-Path $env:RUNNER_TEMP 'energygrid-supervisor-summary.txt'
-          @(
-            ("candidate_head=" + (git rev-parse HEAD).Trim()),
-            ("windows_version=" + [Environment]::OSVersion.Version),
-            ("powershell_version=" + $PSVersionTable.PSVersion),
-            "supervisor_summary=synthetic_only"
-          ) | Set-Content -LiteralPath $summary -Encoding ascii
-          if ((Get-Item -LiteralPath $summary).Length -gt 4096) {
-            throw "Supervisor summary exceeded its bound."
-          }
-      - name: Upload supervisor synthetic summary
-        if: always() && matrix.shard == 'rest'
-        uses: actions/upload-artifact@v7
-        with:
-          name: energygrid-supervisor-synthetic-summary
-          path: ${{ runner.temp }}/energygrid-supervisor-summary.txt
-          if-no-files-found: error
-          retention-days: 7
