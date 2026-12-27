@@ -3,7 +3,7 @@
 **Status (25 Dec 2026):** the [Claude-free daily run](docs/native_daily_claude_free.md) is live every day at
 11:30 SGT on the owner PC, for EB Bills and Tenant Bills, since 19 Oct 2026. The daily
 [clean-up of old run records](docs/run_log_retention.md) is live at 19:30 SGT since 20 Oct 2026. The other daily
-paths below (browser, direct HTTP, native connector, dual-stream v3) are earlier designs, and no scheduled task starts
+paths below (browser, direct HTTP, native connector) are earlier designs, and no scheduled task starts
 them; the live run reuses their direct-HTTP and browser code to fetch the bills.
 
 Deterministic Windows downloader for the Energy@Grid tenant portal. The normal
@@ -14,9 +14,7 @@ publishes each new bill exactly once to a private archive.
 This project is intentionally self-contained under this directory. It does not
 add AutoCount integration or recurring LLM use. The legacy browser source uses
 the selectors in `energygrid_bill_downloader/portal.py`; all tests use local
-synthetic sources. The dual-stream v2 repository path includes a bounded direct
-HTTP adapter and optional loopback email delivery, but requires no runtime n8n
-dependency; its inactive workflow export lives at the repository root.
+synthetic sources.
 
 ## Direct-HTTP MVP daily path (DL-XB-199 G3-101)
 
@@ -55,43 +53,13 @@ for 90 complete SGT days, then prunes only independently proven clean runs. It a
 privately with SHA-256 readback and rotates `egdaily.log` without truncating it. Dry run by default; the
 task template ships disabled. Live on the owner PC since 20 Oct 2026, with `-Apply`. See `docs/run_log_retention.md`.
 
-## Dual-stream v3 path (EnergyGrid #226 G3)
+## State file migration
 
-The `energygrid.runtime.v3` configuration separates `EB_BILL` and `TENANT_BILL`.
-Daily work is a planned sequence of deterministic core commands sequenced by
-the bounded Claude supervisor: `acquire` (complete inventory, one unique latest
-per stream, canonical PDF below `EB Bill/` or `Tenant Bill/`, never a backfill),
-`drive-intent`, `drive-upload` / `drive-reconcile` (exact bytes to Google Drive
-through the inactive n8n "EnergyGrid - Drive Upload" workflow using one
-pre-generated Drive file ID per operation) and `deliver` (email only after
-`DRIVE_VERIFIED`). `DRIVE_VERIFIED` requires the reserved file ID, folder,
-canonical name, MIME type, the exact seven appProperties, size and a SHA-256 or
-MD5+size checksum read back from Google; size alone or an HTTP 200 never counts.
-Google Drive for desktop and filesystem `DRIVE_STAGED` are retired; historical
-`DRIVE_STAGED` rows are preserved and frozen. The combined v2 `run`/`list` is
-retired. See [the v3 contract](docs/v3_claude_n8n_drive_contract.md).
-
-Tenant Bill production admission remains `UNBOUND` pending accepted #227
-evidence. No endpoint, discriminator, or date format is inferred. The committed
-`config/energygrid.dual_stream.example.json` is an inert v3 shape with both
-streams and both Drive folder bindings unbound and all private paths as
-examples.
-
-Email dispatch is backed by SQLite. The runner durably creates `PENDING_SEND`
-and atomically writes a one-time dispatch marker before its single webhook
-request. A crash, timeout, invalid response, or lost result becomes
-`DELIVERY_OUTCOME_UNCERTAIN`; ordinary runs never resend that invoice. The n8n
-Data Table is secondary evidence and does not provide transactional uniqueness
-or send permission. See the [EnergyGrid runbook](docs/runbook.md) and the
-[inactive invoice-delivery workflow notes](../n8n-workflows/README.md).
-
-`migrate-state` plans are read-only unless `--apply` is explicitly supplied.
-With a v3 config it migrates v1 or v2 state to v3 in one backed-up transaction.
-Any migration of a real private database and any classification of historical
-PDFs require a separate reviewed handoff; repository tests use synthetic data
-only. The 08:00 +08:00 Scheduler XML remains disabled. Repository changes do
-not register a task, contact Energy@Grid, stage real files, import a workflow,
-or send email.
+`migrate-state` moves an older state file to the v3 shape. Its plans are read-only unless `--apply` is
+explicitly supplied. With a v3 config it migrates v1 or v2 state to v3 in one backed-up transaction. The
+committed `config/energygrid.dual_stream.example.json` is an inert v3 shape with every source and Drive
+folder unbound. The combined v2 or v3 `run`/`list` is retired and is refused. Any migration of a real
+private state file needs a separate reviewed handoff; repository tests use synthetic data only.
 
 ## Install and configure
 
@@ -195,6 +163,6 @@ eventual archive, provision a host, install a browser on a host, or register a
 Task Scheduler job. Before unattended scheduling, a separately approved
 validation must run a headed `list`, confirm the observed selectors and complete
 pagination, perform a controlled download/backfill, verify idempotency, and
-review private archive/state/log results. The scheduler file is an inert design
-template only; it contains no account, password, start time, or secret-loading
+review private archive/state/log results. The files in `task-scheduler/` are inert
+templates only; they contain no account, password, or secret-loading
 implementation.

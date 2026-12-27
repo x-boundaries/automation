@@ -30,10 +30,7 @@ MULTI_OUTPUT_TYPES = {
 }
 
 # Exact file names only, each with its reason (owner, #332 Q1b, 20 Nov 2026).
-EXEMPT = {
-    "energygrid_invoice_delivery.workflow.json":
-        "archived live (Q1b); remove the exemption if restored",
-}
+EXEMPT = {}
 
 # n8n 3.0 removals (#332 slice C). Source: https://docs.n8n.io/changelog/v30-breaking-changes.md, read
 # 15 Dec 2026. That page names nodes only; each type ID below is the node's `name` in n8n's source at tag
@@ -192,11 +189,7 @@ class AlwaysOutputDataGuardTests(unittest.TestCase):
         self.assertEqual(findings, [], "use onError: continueRegularOutput with alwaysOutputData (single output)")
 
     def test_exemptions_are_exact_files_with_a_reason(self):
-        self.assertEqual(set(EXEMPT), {"energygrid_invoice_delivery.workflow.json"})
-        for name, reason in EXEMPT.items():
-            self.assertNotIn("*", name)
-            self.assertNotIn("/", name)
-            self.assertIn("remove the exemption if restored", reason)
+        self.assertEqual(EXEMPT, {}, "no export needs an exemption: name a new one here, with its reason")
 
     def test_the_guard_catches_each_multi_output_shape(self):
         # Mutation proof: a clean single-output read of the daily health export, turned multi-output in
@@ -216,17 +209,6 @@ class AlwaysOutputDataGuardTests(unittest.TestCase):
         self.assertEqual(changed(lambda w, n: w["connections"]["Read Health Runs"]["main"].append(
             [{"node": "Email Plan", "type": "main", "index": 0}])), ["x: Read Health Runs"])
         self.assertEqual(changed(lambda w, n: n.update(onError="continueErrorOutput", alwaysOutputData=False)), [])
-
-    def test_the_exempt_export_is_the_known_case(self):
-        # The archived invoice delivery export still holds the pattern; the guard sees it, the exemption hides it.
-        # A stale exemption fails instead of skipping (#334 G2 L3): when the export is removed or no longer
-        # holds the pattern, remove its EXEMPT entry in the same change.
-        for name in EXEMPT:
-            path = EXPORTS / name
-            with self.subTest(name=name):
-                self.assertTrue(path.is_file(), "%s is gone: remove its EXEMPT entry" % name)
-                found = multi_output_always_output_nodes(name, json.loads(path.read_text(encoding="utf-8")))
-                self.assertGreaterEqual(len(found), 1, "%s no longer needs the exemption: remove it" % name)
 
 
 if __name__ == "__main__":

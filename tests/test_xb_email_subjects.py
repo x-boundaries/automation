@@ -304,8 +304,6 @@ SCRIPTS = {".py", ".js", ".cjs", ".mjs", ".gs", ".ps1", ".cmd"}
 EXCEPTIONS = {
     "n8n-workflows/member_welcome_email_outbox.workflow.json":
         "goes to a customer, who reads a greeting and not the name of a system; not live",
-    "n8n-workflows/energygrid_invoice_delivery.workflow.json":
-        "not live, and an EnergyGrid file: its subject changes in an EnergyGrid pull request, before it goes live",
 }
 
 

@@ -1,16 +1,13 @@
 # Energy@Grid bill downloader runbook
 
 **Status (25 Dec 2026):** the [Claude-free daily run](native_daily_claude_free.md) is live every day at 11:30 SGT
-since 19 Oct 2026, for EB Bills and Tenant Bills. The dual-stream v3 and v2, browser and direct-HTTP sections
+since 19 Oct 2026, for EB Bills and Tenant Bills. The browser and direct-HTTP sections
 below describe earlier daily paths that no scheduled task starts; the live run reuses their direct-HTTP and browser
 code to fetch the bills.
 
 This project is a deterministic, local Windows utility. Its legacy browser path
 inventories the settled EB Bill results table; its direct-HTTP path uses a
-bounded configured source. The repository-only dual-stream v2 successor adds
-separate EB Bill and Tenant Bill seams, local Drive staging, and a one-shot
-loopback email handoff. Tenant Bill remains unbound pending accepted #227
-evidence. The project does not use recurring LLM calls or AutoCount.
+bounded configured source. The project does not use recurring LLM calls or AutoCount.
 
 ## Repository and private runtime boundary
 
@@ -56,81 +53,6 @@ The full contract is [native_daily_claude_free.md](native_daily_claude_free.md).
   **not** a rollback: recovery is fix-forward, running `daily` once by hand after the cause is fixed, and
   during a Drive Verify outage new bills wait unfiled and visible to the monitor (contract sections 9.2
   and 9.3, owner decision `D1`).
-
-## Dual-stream v3 contract: Claude, n8n Google Drive, deterministic core (#226 G3)
-
-The full contract is [v3_claude_n8n_drive_contract.md](v3_claude_n8n_drive_contract.md).
-Operator summary:
-
-- Cadence: Windows Task Scheduler (disabled template) -> `claude_supervisor.ps1` ->
-  pinned standalone Claude Code CLI -> `egcore.cmd` (eleven exact commands) ->
-  installed `launcher.ps1` -> Python core. Claude only sequences commands; business
-  success comes from the supervisor's own final `status`.
-- Drive: exact PDF bytes go to Google Drive through the inactive n8n
-  "EnergyGrid - Drive Upload" workflow, credential type `googleDriveOAuth2Api`
-  with `customScopes=true` and exactly `https://www.googleapis.com/auth/drive`.
-  Every operation reserves one pre-generated file ID (`files.generateIds`), frozen
-  in SQLite before any upload dispatch; every create and retry uses that ID.
-- `DRIVE_VERIFIED` needs the reserved ID, folder, name, MIME, the exact seven
-  appProperties, size and a SHA-256 (preferred) or MD5+size checksum. No checksum:
-  HOLD `EG_DRIVE_VERIFICATION_UNAVAILABLE`. Email waits for `DRIVE_VERIFIED`.
-- Uncertainty: a lost upload result becomes `DRIVE_UPLOAD_UNCERTAIN`; the next
-  reconcile reads the reserved ID first, then both conflict searches. A retry is
-  authorised only by the core, only in a later run, at most twice in total.
-- Migration: `migrate-state` with a v3 config plans by default; `--apply` backs up,
-  then migrates v1 or v2 to v3 in one transaction. Historical `DRIVE_STAGED` rows
-  are preserved and frozen; an open `DRIVE_STAGE` operation holds the migration.
-- Private setup (later, separate authority): Google credential binding, the manual
-  "EnergyGrid - Drive Destination Setup" run, the private v3 config, `drive-bind
-  --apply`, Drive and email Header Auth tokens, Claude install and DPAPI token
-  custody, supervisor install, controlled E2E, then Scheduler registration (disabled).
-
-## Dual-stream v2 repository contract (G3 #226/#228) - historical
-
-#226 G3 supersedes the local Drive stage and the combined `run` below; this section
-is retained as historical evidence. `config/energygrid.dual_stream.example.json`
-is now the v3 shape. The earlier closed v2 shape had example paths
-are examples, both source streams are `UNBOUND`, Drive is unbound, and its
-loopback delivery path is a placeholder. Copying or editing the example does
-not bind a source, Drive folder, webhook, or credential.
-
-For every production-bound stream, a run must finish both stream inventory
-attempts before any acquisition, archive, Drive, or email effect. Each complete
-inventory must have one unique candidate on its maximum admitted ISO date; older
-candidates are not backfilled. Archive names are deterministic:
-`EB Bill/YYYY-MM-DD.pdf` and `Tenant Bill/YYYY-MM-DD.pdf`. The Tenant Bill
-adapter stays `UNBOUND` until Web accepts a #227 terminal contract. Synthetic
-same-family HTTP, distinct HTTP, and browser seams do not change production
-admission.
-
-The local Drive-for-desktop stage copies and verifies exact PDF bytes at the
-canonical stream path. `DRIVE_STAGED` is the MVP sink result. It proves the
-local mirrored copy and hash, not remote cloud confirmation.
-
-Email uses an opaque delivery ID saved in SQLite. Before the only webhook POST,
-SQLite stores `PENDING_SEND` and atomically sets a write-once dispatch marker.
-After that marker, timeout, process failure, lost or malformed response, and
-ambiguous acceptance become `DELIVERY_OUTCOME_UNCERTAIN`; ordinary Scheduler
-runs never send again. `DELIVERED` also never sends again. The n8n Data Table is
-secondary evidence; its Get and Insert are not atomic and do not authorise sends.
-The inactive export accepts exactly one `metadata` text field and one validated
-PDF field, stores no success/error execution payload, sends once with retry
-disabled, records a bounded outcome, then responds.
-
-The repository migration code and fixtures cover additive SQLite v2 migration
-without reading or changing private live state. `migrate-state` defaults to a
-read-only plan. The `--apply` option writes a local state database and is not
-part of this repository-only handoff. The four historical PDFs remain
-unclassified until a separate authority supplies private evidence; tests use
-synthetic fixtures only. The Scheduler template stays disabled at 08:00
-`+08:00`; no task is registered here.
-
-The shared lower-case UUID RunId flows from the one-shot supervisor through the
-launcher and Python metadata to the delivery webhook. The inactive workflow
-contains no live webhook path, Header Auth binding, sender, recipient, SMTP
-credential, Data Table ID, or instance ID. Import, credential binding,
-activation, source contact, private-state migration, Drive staging, and email
-remain separate actions requiring their own authority.
 
 ## Runtime prerequisites
 
@@ -546,8 +468,7 @@ scheduled re-entry; the lock covers a manual run overlapping a scheduled one.
 
 **Dormant since #288 T1 (20 Nov 2026): it has no consumer.** The n8n alert ingress
 it posted to (`energygrid_alert_ingress.workflow.json`) was retired, and every owner
-notification is now email. Keep the private config's `alert` object unset (the same
-holds for the legacy Claude supervisor's `alert` setting). The live daily path
+notification is now email. Keep the private config's `alert` object unset. The live daily path
 (`native_cli daily`) never sends this alert; its failures reach the owner through the
 Core's FAILURE emails and the run monitor (`native_daily_claude_free.md` section 5).
 Removing the feature is a later EnergyGrid code round. The text below records how it
@@ -820,65 +741,6 @@ The ordering matters more than the mechanism.
 Retaining a verified copy preserves the option to recover. It performs no restoration and
 asserts no automatic recovery.
 
-## One-shot supervisor boundary
-
-The repository-only one-shot supervisor is a separate Windows PowerShell 5.1 control
-boundary. It has no live authority by itself and fixes the operation to `run`. Its mandatory
-parameters are `LauncherPath`, `ExpectedLauncherSha256`,
-`ExpectedLauncherLibrarySha256`, `ConfigPath`, `PythonExe`, `CheckoutRoot`,
-`CredentialPath`, `BrowserCachePath`, `ExpectedBranch`,
-`AuthorisedLauncherRootWriteSid[]`, `LogRoot`, `EvidenceRoot`, `RunId`, and
-`TimeoutSeconds` (`1..3600`). Filesystem inputs are local absolute paths; UNC, device,
-control-character, embedded-double-quote, invalid-hash, invalid-RunId and oversized
-serialised inputs are rejected before launcher creation. The launcher must be the fixed
-`launcher.ps1` identity beside `launcher_lib.ps1`, and both expected SHA-256 values are
-verified before any process is created. The supervisor never opens the credential, parses
-the private configuration, or executes the launcher during input validation.
-
-Containment is creation-time containment: an unnamed Job Object is configured with
-kill-on-job-close and no active-process, CPU, memory, breakaway or job-time ceiling. The
-launcher is created suspended through `STARTUPINFOEX` and the Job Object attribute list,
-before its initial thread can run. Standard input, output and error use three anonymous
-pipes; only the three launcher-side stream handles are inherited. Supervisor drain workers
-count bytes through fixed 64-KiB buffers and retain zero raw `stdout`/`stderr` bytes. A
-resume is attempted exactly once, only after the create-new INTENT has been flushed with
-`Flush(true)` and the control-state gate remains healthy. A failed or late durability
-operation closes that gate and never reopens it.
-
-`TimeoutSeconds` covers the contained launcher and descendant lifetime. Timeout,
-interruption, resume anomaly, membership/configuration failure, or another post-create
-infrastructure failure closes the gate, calls `TerminateJobObject` once with the fixed
-termination code, and performs bounded accounting/reap. Polling is bounded to 100 ms;
-there is no infinite wait. Reap is confirmed only by a successful final Job Object query
-showing `ActiveProcesses == 0`; closing a handle or observing a launcher exit is not proof.
-If terminal accounting cannot be established, the result remains `AMBIGUOUS`. No retry is
-permitted.
-
-The durable evidence pair is `<RunId>.intent.json` and `<RunId>.outcome.json`. Both are
-UTF-8 without BOM, one JSON object plus LF, create-new, exclusive while written, and
-flushed durably. OUTCOME carries the SHA-256 of the exact committed INTENT bytes, or null
-when INTENT was not committed. Evidence contains only bounded control/accounting fields,
-the positive application-child Boolean and observation elapsed milliseconds, byte counts,
-reap state, launcher exit code, and the fixed start verdict. Raw stdout/stderr, credentials,
-credential lengths, cookies, private command lines, private environment, private paths,
-customer content and exception bodies are never published. Evidence retention is 30 days
-pending separate operator disposition; the supervisor performs no cleanup.
-
-Start verdicts are conservative. `NOT_STARTED_PROVEN` requires a durable pre-creation
-rejection or the accepted launcher-only accounting predicate (`TotalProcesses == 1`,
-baseline and terminal accounting valid, `ActiveProcesses == 0`, no positive application
-observation, and no containment/evidence contradiction). `STARTED_PROVEN` requires a
-positive local `Win32_Process` observation matching the live launcher parent, normalized
-Python image and exact canonical application command line, consistent accounting with at
-least one descendant, valid durable INTENT/OUTCOME and confirmed reap. Everything else is
-`AMBIGUOUS`; a missed observer is not negative proof. Launcher exit 70, a launcher-failure
-log, missing application log, or stream content alone never proves `NOT_STARTED_PROVEN`.
-
-This section does not grant later authority. Repository implementation is separate from
-deployment, Credential import, `ValidateOnly`, a REAL run, and Scheduler registration.
-Each of those actions requires its own explicit current-turn authority and exact target;
-the supervisor implementation supplies no retry or escalation path.
-
 ## Recovery guidance
 
 `ARCHIVE_CONFLICT`, `STATE_INCONSISTENT`, `PORTAL_LAYOUT_CHANGED`, and
@@ -894,29 +756,3 @@ when the newly validated content has the recorded SHA-256. A different content h
 `ARCHIVE_CONFLICT`. If the final file exists without a state row, a valid PDF is
 hashed and recorded as `PRESENT_RECONCILED`; an invalid file is not silently
 replaced.
-
-## Later Task Scheduler handoff
-
-#226 G3: the template's action now runs the installed `claude_supervisor.ps1` with
-`-File` and one private `-SettingsPath`; the task never invokes `launcher.ps1`,
-Python or Claude directly. Success is the supervisor's exit 0, returned only when its
-final deterministic `status` is terminal, has no outstanding uncertainty and is
-`NO_WORK` or `COMPLETED`. The policy below is unchanged.
-
-`task-scheduler/energygrid_daily.task.example.xml` is the inert, reviewed task shape
-first introduced for the direct-HTTP MVP (DL-XB-199 G3-101): absolute Windows PowerShell 5.1 path,
-the installed `launcher.ps1` through `-File` (which preserves the launcher's exit
-code; a `-Command` wrapper reports 0 when the script cannot load), a non-elevated
-`LeastPrivilege` run principal with a stored password so the DPAPI credential
-import works, `MultipleInstancesPolicy` `IgnoreNew`, a hard `ExecutionTimeLimit`
-of 30 minutes, `StartWhenAvailable`, and `Enabled=false`. `-AuthorisedLauncherRootWriteSid`
-is passed as ONE comma-separated argument: `-File` binds it as a single string and
-the launcher splits it. Before G3-101 that single string was refused, so every
-multi-trustee set failed position 16 under the scheduled invocation.
-
-`task-scheduler/register_task.example.ps1` is intentionally non-operational. A
-separate current-turn approval is required before any scheduler registration,
-account selection, environment-secret loading, or live headed validation.
-Scheduler enablement is also blocked by
-`PRE_SCHEDULER_RESULT_COMPLETENESS_EVIDENCE_REQUIRED=YES` until Web accepts the
-result-completeness evidence.

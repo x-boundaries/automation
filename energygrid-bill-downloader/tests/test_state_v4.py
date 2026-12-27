@@ -479,12 +479,14 @@ def _predecessor_drive(state, invoice: dict, *, verified: bool) -> None:
     )
 
 
-def _predecessor_delivery(state, invoice: dict, outcome: str) -> None:
-    from energygrid_bill_downloader.delivery import DELIVERY_SCHEMA
+# What the retired email step wrote into v3 rows; state.py checks the same words.
+PREDECESSOR_DELIVERY_SCHEMA = "energygrid.invoice_delivery.v1"
 
+
+def _predecessor_delivery(state, invoice: dict, outcome: str) -> None:
     delivery_id = "egmail-v1-" + hashlib.sha256(("delivery:" + invoice["invoice_id"]).encode("ascii")).hexdigest()[:32]
     metadata = {
-        "schema": DELIVERY_SCHEMA, "stream": invoice["stream"], "bill_date": invoice["bill_date"],
+        "schema": PREDECESSOR_DELIVERY_SCHEMA, "stream": invoice["stream"], "bill_date": invoice["bill_date"],
         "attachment_name": invoice["canonical_filename"], "pdf_byte_size": invoice["byte_size"],
         "pdf_sha256": invoice["sha256"],
     }
@@ -536,11 +538,9 @@ def build_predecessor_v3(path: Path, archive_root: Path, scenarios: dict) -> dic
 
 def _predecessor_pending_delivery(state, invoice: dict, *, dispatched: bool) -> None:
     """A v3 PENDING_SEND delivery (Drive is verified first, as v3 requires), optionally with a claimed dispatch."""
-    from energygrid_bill_downloader.delivery import DELIVERY_SCHEMA
-
     delivery_id = "egmail-v1-" + hashlib.sha256(("delivery:" + invoice["invoice_id"]).encode("ascii")).hexdigest()[:32]
     metadata = {
-        "schema": DELIVERY_SCHEMA, "stream": invoice["stream"], "bill_date": invoice["bill_date"],
+        "schema": PREDECESSOR_DELIVERY_SCHEMA, "stream": invoice["stream"], "bill_date": invoice["bill_date"],
         "attachment_name": invoice["canonical_filename"], "pdf_byte_size": invoice["byte_size"],
         "pdf_sha256": invoice["sha256"],
     }
@@ -1205,6 +1205,45 @@ class MigrationBlockerTests(_BuiltPredecessorBase):
     def test_m5i_non_drive_stage_file_operation_hold(self) -> None:
         self._check_case("_file_operation", "HOLD")
 
+    def _legacy_move_record(self, *, legacy_key: bool = True, binding_id=None, role: str = "LEGACY_ARCHIVE") -> None:
+        """A finished LEGACY_MOVE record on the older bill, right in every other fact (size, bytes, target)."""
+        invoice_id = self.built["EB_BILL"]["older"]
+        invoice = _predecessor_rows(self.path, "SELECT * FROM energygrid_invoice_v2 WHERE invoice_id=?", (invoice_id,))[0]
+        statements = [(
+            "INSERT INTO energygrid_file_operation_v2 (operation_id, invoice_id, kind, state, private_path_ref, "
+            "target_relpath, binding_id, expected_size, expected_sha256, source_role, run_id, prepared_at_utc, "
+            "committed_at_utc, evidence_ref) VALUES (?,?,'LEGACY_MOVE','COMMITTED','EG_SYNTHETIC_TEMP',?,?,?,?,?,?,?,?,"
+            "'EG_SYNTHETIC_MOVE')",
+            (_deterministic_uuid("legacy-move:" + invoice_id), invoice_id, invoice["archive_relpath"], binding_id,
+             invoice["byte_size"], invoice["sha256"], role, PREDECESSOR_RUN, T_ARCHIVE, T_ARCHIVE),
+        )]
+        if legacy_key:
+            statements += [
+                ("INSERT INTO bills (filename_key, portal_filename, first_seen_at_utc, last_seen_at_utc, status) "
+                 "VALUES (?,?,?,?,'SEEN')", (invoice["source_invoice_key"], invoice["source_filename"], T_ACCEPT, T_ACCEPT)),
+                ("UPDATE energygrid_invoice_v2 SET legacy_filename_key=source_invoice_key, "
+                 "legacy_path=source_filename WHERE invoice_id=?", (invoice_id,)),
+            ]
+        inject_frozen_v2_evidence(self.path, tuple(statements), ())
+
+    def test_a_finished_file_record_with_one_wrong_fact_makes_the_older_state_file_unusable(self) -> None:
+        for label, wrong in (("a Drive binding", {"binding_id": "synthV2Binding"}), ("another role", {"role": "SOURCE_ACQUISITION"}),
+                             ("no old file name", {"legacy_key": False})):
+            with self.subTest(wrong=label):
+                self.tearDown()
+                self.setUp()
+                self._legacy_move_record(**wrong)
+                self.assertEqual("INCOMPATIBLE_V3", v3_status(self.path))
+                before = predecessor_digest(self.path)
+                self.assert_refused_unchanged(
+                    lambda: migrate_state_database_v4(self.path, apply=True), "EG_V4_PREDECESSOR_NOT_COMPLETE_V3", before,
+                )
+
+    def test_a_finished_file_record_with_the_right_facts_is_accepted(self) -> None:
+        self._legacy_move_record()
+        self.assertIn(v3_status(self.path), {"COMPLETE_V3", "RESUMABLE_V3"})
+        self.assertEqual("MIGRATED_V4", migrate_state_database_v4(self.path, apply=True)["status"])
+
     def test_m5_positive_the_clean_database_plans_and_migrates(self) -> None:
         before = predecessor_digest(self.path)
         self.assertEqual({"status": "PLAN_V4", "predecessor_digest": before}, migrate_state_database_v4(self.path))
@@ -1231,7 +1270,7 @@ class MigrationBlockerTests(_BuiltPredecessorBase):
 
 
 class PredecessorClassifierTests(_BuiltPredecessorBase):
-    """M1-M4 at the classifier and adoption boundary. Orchestration-level runs are in test_orchestration_v4."""
+    """M1-M4 at the classifier and adoption boundary. Whole `acquire` runs are in test_latest_bill_admission."""
 
     def classify(self, stream: str = "EB_BILL") -> dict:
         with StateV4Store(self.path) as store:
@@ -1379,7 +1418,7 @@ class MigrationRunLockTests(_BuiltPredecessorBase):
 
         before = predecessor_digest(self.path)
         state_bytes = self.path.read_bytes()
-        with RunLock(self.path.parent):  # exactly as cli.py and orchestration.py hold it around StateV3Store
+        with RunLock(self.path.parent):  # exactly as cli.py holds it around the v3 migration
             with self.assertRaises(OfflineV4Error) as caught:
                 migrate_state_database_v4(self.path, apply=True)
             self.assertEqual("EG_V4_RUN_LOCKED", caught.exception.support_ref)
@@ -1513,7 +1552,7 @@ class ShippedV3LockStaticProofTests(unittest.TestCase):
                 if isinstance(scope, ast.With):
                     for item in scope.items:
                         expr = item.context_expr
-                        if (isinstance(expr, ast.Call) and self._callee(expr) in {"RunLock", "lock_factory"}
+                        if (isinstance(expr, ast.Call) and self._callee(expr) == "RunLock"
                                 and [ast.unparse(a) for a in expr.args] == ["config.state_path.parent"]):
                             lock = ast.unparse(expr)
                 scope = parents.get(scope)
@@ -1521,25 +1560,18 @@ class ShippedV3LockStaticProofTests(unittest.TestCase):
         return sites
 
     def test_m9c_shipped_v3_entry_points_are_enclosed_by_the_run_lock(self) -> None:
-        cli = [(name, lock) for _line, name, lock in self._call_sites("cli.py")]
-        orchestration = [(name, lock) for _line, name, lock in self._call_sites("orchestration.py")]
+        sites = {path.name: sorted((name, lock) for _line, name, lock in self._call_sites(path.name))
+                 for path in self.PACKAGE.glob("*.py") if path.name != "state.py"}
+        self.assertIn("native_bridge.py", sites)
         self.assertEqual(
-            sorted([
-                ("StateV3Store", "RunLock(config.state_path.parent)"),
-                ("migrate", "RunLock(config.state_path.parent)"),
-                ("migrate", "PLAN_READ_ONLY"),
-            ]),
-            sorted(cli),
+            {
+                "cli.py": sorted([("migrate", "RunLock(config.state_path.parent)"), ("migrate", "PLAN_READ_ONLY")]),
+                # `init-uat` builds a brand new test file and refuses an existing one, so nothing can share it.
+                "native_cli.py": [("migrate_state_database_v3", "UNLOCKED")],
+            },
+            {name: found for name, found in sites.items() if found},
+            "cli.py alone opens a v3 writer on an existing file, and it holds the run lock",
         )
-        self.assertEqual([("StateV3Store", "core.lock_factory(config.state_path.parent)")], orchestration)
-
-    def test_m9c_the_shipped_lock_factory_default_is_the_run_lock(self) -> None:
-        import ast
-
-        tree = ast.parse((self.PACKAGE / "orchestration.py").read_text(encoding="utf-8"))
-        assigned = [ast.unparse(node.value) for node in ast.walk(tree)
-                    if isinstance(node, ast.Assign) and [ast.unparse(t) for t in node.targets] == ["lock_factory"]]
-        self.assertEqual(["RunLock"], assigned)
 
     def test_m9c_config_state_paths_are_resolved_and_v4_locks_the_resolved_parent(self) -> None:
         import ast

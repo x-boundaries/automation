@@ -58,138 +58,6 @@ def _dual_cli_fixture(root: Path, *, initialize_v2: bool = True) -> tuple[Path, 
     return config_path, state_path, root
 
 
-def _v3_cli_fixture(root: Path) -> tuple[Path, Path]:
-    from fixtures.synthetic_dual_stream import create_v3_database
-
-    example = Path(__file__).parents[1] / "config" / "energygrid.dual_stream.example.json"
-    raw = json.loads(example.read_text(encoding="utf-8"))
-    (root / "archive").mkdir()
-    state_path = root / "state" / "bills.sqlite3"
-    raw.update(archive_root=str(root / "archive"), state_path=str(state_path),
-               temp_root=str(root / "temp"), log_root=str(root / "logs"))
-    config_path = root / "config.json"
-    config_path.write_text(json.dumps(raw), encoding="utf-8")
-    create_v3_database(state_path, bound=())
-    return config_path, state_path
-
-
-class CoreCommandCliTests(unittest.TestCase):
-    """#226 G3 public CLI boundary for the deterministic core commands."""
-
-    def invoke(self, argv: list[str]) -> tuple[int, str]:
-        stdout = io.StringIO()
-        with mock.patch.dict(os.environ, {"ENERGYGRID_RUN_ID": "00000000-0000-4000-8000-000000000123"}), \
-                contextlib.redirect_stdout(stdout):
-            code = main(argv)
-        return code, stdout.getvalue()
-
-    def test_plan_and_status_emit_one_strict_json_line_of_fixed_words(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
-            config_path, _state = _v3_cli_fixture(Path(temporary))
-            code, out = self.invoke(["plan", "--config", str(config_path)])
-            self.assertEqual(0, code)
-            self.assertEqual(1, len(out.strip().splitlines()))
-            plan = json.loads(out)
-            self.assertEqual("energygrid.core.plan.v3", plan["schema"])
-            self.assertEqual({"action": "ACQUIRE_LATEST", "stream": None, "argv": "egcore.cmd acquire"}, plan["next"])
-            self.assertNotIn(temporary.replace("\\", "\\\\"), out)
-            code, out = self.invoke(["status", "--config", str(config_path)])
-            self.assertEqual((0, "INCOMPLETE"), (code, json.loads(out)["business_outcome"]))
-
-    def test_unbound_streams_acquire_records_holds_and_status_is_terminal_hold(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
-            config_path, _state = _v3_cli_fixture(Path(temporary))
-            code, out = self.invoke(["acquire", "--config", str(config_path)])
-            self.assertEqual(0, code, out)
-            code, out = self.invoke(["status", "--config", str(config_path)])
-            status = json.loads(out)
-            self.assertEqual((True, "HOLD", False), (status["terminal"], status["business_outcome"], status["uncertainty_outstanding"]))
-
-    def test_caller_cannot_supply_ids_paths_or_extra_arguments(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
-            config_path, _state = _v3_cli_fixture(Path(temporary))
-            for argv in (
-                ["deliver", "--config", str(config_path)],
-                ["deliver", "--config", str(config_path), "--stream", "OTHER"],
-                ["drive-upload", "--config", str(config_path), "--stream", "EB_BILL", "--file-id", "x"],
-                ["plan", "--config", str(config_path), "--stream", "EB_BILL"],
-                ["submit-drive-result", "--config", str(config_path)],
-            ):
-                with self.subTest(argv=argv[0]):
-                    self.assertEqual(64, self.invoke(argv)[0])
-
-    def test_unplanned_stream_command_is_refused_without_mutation(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
-            config_path, state_path = _v3_cli_fixture(Path(temporary))
-            before = state_path.read_bytes()
-            code, out = self.invoke(["drive-upload", "--config", str(config_path), "--stream", "EB_BILL"])
-            self.assertEqual(64, code)
-            self.assertEqual(("REFUSED", "EG_CORE_ACTION_NOT_PLANNED", False),
-                             (json.loads(out)["outcome"], json.loads(out)["support_ref"], json.loads(out)["mutated"]))
-            self.assertEqual(before, state_path.read_bytes())
-
-    def test_v2_config_is_refused_by_core_commands(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
-            config_path, _state, _ = _dual_cli_fixture(Path(temporary))
-            code, out = self.invoke(["plan", "--config", str(config_path)])
-            self.assertEqual((64, "EG_CORE_CONFIG_INVALID"), (code, json.loads(out)["support_ref"]))
-
-    def test_fallback_and_refusal_documents_carry_run_stop(self) -> None:
-        """#226 G2 fairness reclosure R15: every CLI fallback is one RUN_STOP result document."""
-        from energygrid_bill_downloader.errors import DependencyError, SourceTransportError, StateError
-
-        keys = {"schema", "command", "stream", "outcome", "support_ref", "mutated", "disposition"}
-        with tempfile.TemporaryDirectory() as temporary:
-            config_path, _state = _v3_cli_fixture(Path(temporary))
-            (Path(temporary) / "v2").mkdir()
-            v2_config, _v2_state, _ = _dual_cli_fixture(Path(temporary) / "v2")
-            code, out = self.invoke(["plan", "--config", str(v2_config)])
-            refused = json.loads(out)
-            self.assertEqual(keys, set(refused))
-            self.assertEqual((64, "REFUSED", "EG_CORE_CONFIG_INVALID", False, "RUN_STOP"),
-                             (code, refused["outcome"], refused["support_ref"], refused["mutated"], refused["disposition"]))
-            code, out = self.invoke(["drive-upload", "--config", str(config_path), "--stream", "EB_BILL"])
-            self.assertEqual((64, "EG_CORE_ACTION_NOT_PLANNED", "RUN_STOP"),
-                             (code, json.loads(out)["support_ref"], json.loads(out)["disposition"]))
-            for error, expected_code in ((StateError("forced"), 20), (SourceTransportError("EG_SYNTHETIC_DOWN"), 10),
-                                         (DependencyError("forced"), 20)):
-                with self.subTest(error=type(error).__name__), \
-                        mock.patch("energygrid_bill_downloader.orchestration.run_command", side_effect=error):
-                    code, out = self.invoke(["deliver", "--config", str(config_path), "--stream", "TENANT_BILL"])
-                    self.assertEqual(1, len(out.strip().splitlines()))
-                    failed = json.loads(out)
-                    self.assertEqual(keys, set(failed))
-                    self.assertEqual((expected_code, "FAILED", None, "RUN_STOP", "TENANT_BILL"),
-                                     (code, failed["outcome"], failed["mutated"], failed["disposition"], failed["stream"]))
-
-    def test_plan_and_status_keep_their_schemas_and_gain_only_stopped_for_run(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
-            config_path, _state = _v3_cli_fixture(Path(temporary))
-            self.assertEqual(0, self.invoke(["acquire", "--config", str(config_path)])[0])
-            for command, stream_keys in (
-                ("plan", {"action", "archive", "drive", "email", "support_ref", "stopped_for_run"}),
-                ("status", {"latest_present", "action", "archive", "drive", "drive_verification_method", "drive_attempts",
-                            "email", "legacy_local_stage", "support_ref", "outcome", "fully_handled", "stopped_for_run"}),
-            ):
-                with self.subTest(command=command):
-                    code, out = self.invoke([command, "--config", str(config_path)])
-                    document = json.loads(out)
-                    self.assertEqual(0, code)
-                    self.assertNotIn("disposition", document)
-                    for item in document["streams"].values():
-                        self.assertEqual(stream_keys, set(item))
-                        self.assertIs(False, item["stopped_for_run"])
-
-    def test_drive_bind_without_apply_is_a_plan_with_no_network(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
-            config_path, state_path = _v3_cli_fixture(Path(temporary))
-            before = state_path.read_bytes()
-            code, out = self.invoke(["drive-bind", "--config", str(config_path)])
-            self.assertEqual(0, code)
-            self.assertEqual({"EB_BILL": "UNBOUND", "TENANT_BILL": "UNBOUND"}, json.loads(out)["streams"])
-            self.assertEqual(before, state_path.read_bytes())
-
-
 def _cli_tree_snapshot(root: Path) -> dict[str, tuple[bool, int, bytes | None]]:
     if not root.exists():
         return {}
@@ -272,7 +140,6 @@ class CliTests(unittest.TestCase):
             "SafeLogger",
             "_ReadOnlyLogger",
             "StateStore",
-            "StateV2Store",
             "RunLock",
             "cleanup_stale_owned_temp",
             "PlaywrightPortal",
@@ -280,7 +147,6 @@ class CliTests(unittest.TestCase):
             "run_direct_http",
             "reconcile_inventory",
             "reconcile_listed_inventory",
-            "reconcile_dual_stream",
             "notify_failure",
             "send_alert",
             "migrate_state_database",
@@ -411,7 +277,6 @@ class CliTests(unittest.TestCase):
             [
                 "    paths:",
                 '      - "energygrid-bill-downloader/**"',
-                '      - "scripts/energygrid_one_shot_supervisor.ps1"',
                 '      - ".github/workflows/energygrid-bill-downloader-tests.yml"',
                 "      # EnergyGrid n8n exports and their focused offline tests, with exact entries, not a broad",
                 "      # n8n-workflows/** or tests/** glob, which would widen the reviewed trigger surface beyond",
@@ -421,14 +286,6 @@ class CliTests(unittest.TestCase):
                 "      # Monitor error log (#288 option (c)): the monitor's error workflow and its focused test.",
                 '      - "n8n-workflows/energygrid_monitor_error_log.workflow.json"',
                 '      - "tests/test_energygrid_monitor_error_log_workflow.py"',
-                "      # Invoice delivery (#226/#228): inactive sanitized export and focused offline test.",
-                '      - "n8n-workflows/energygrid_invoice_delivery.workflow.json"',
-                '      - "tests/test_energygrid_invoice_delivery_workflow.py"',
-                "      # Drive upload and destination setup (#226 G3): inactive exports and focused offline tests.",
-                '      - "n8n-workflows/energygrid_drive_upload.workflow.json"',
-                '      - "n8n-workflows/energygrid_drive_destination_setup.workflow.json"',
-                '      - "tests/test_energygrid_drive_upload_workflow.py"',
-                '      - "tests/test_energygrid_drive_destination_setup_workflow.py"',
                 "      # Claude-free daily run (#226 V3 G1): inactive Drive Verify and Owner Email exports and focused tests.",
                 '      - "n8n-workflows/energygrid_drive_verify.workflow.json"',
                 '      - "n8n-workflows/energygrid_owner_email.workflow.json"',
@@ -442,6 +299,11 @@ class CliTests(unittest.TestCase):
         for retired in ("energygrid_download_error_handler.workflow.json", "energygrid_alert_ingress.workflow.json",
                         "test_energygrid_n8n_error_handler.py"):
             self.assertNotIn(retired, "\n".join(pull_request), "#288 T1: retired paths no longer trigger")
+        # #244 row 44: the removed files stay only in the scope lists; no trigger or step names them.
+        before_scope = workflow[:workflow.index("      - name: Scope and whitespace check\n")]
+        for removed in ("supervisor", "energygrid_invoice_delivery", "energygrid_drive_upload",
+                        "energygrid_drive_destination_setup", "register_task.example"):
+            self.assertNotIn(removed, before_scope)
         self.assertNotIn('-p "test_energygrid_n8n_error_handler.py"', workflow, "#288 T1: the retired test step is gone")
         self.assertNotIn("- name: EnergyGrid n8n error handler focused test", workflow)
         monitor_step = block_for(job_lines, "- name: EnergyGrid n8n run monitor focused offline tests", 6)
@@ -452,13 +314,6 @@ class CliTests(unittest.TestCase):
         self.assertIn(
             '        run: python -m unittest discover -s tests -p "test_energygrid_monitor_error_log_workflow.py" -v',
             error_log_step,
-        )
-        invoice_delivery_step = block_for(
-            job_lines, "- name: EnergyGrid n8n invoice delivery focused offline test", 6
-        )
-        self.assertIn(
-            '        run: python -m unittest discover -s tests -p "test_energygrid_invoice_delivery_workflow.py" -v',
-            invoice_delivery_step,
         )
 
         scope_guard = block_for(lines, "foreach ($file in $files) {", 12)
@@ -582,7 +437,7 @@ class CliTests(unittest.TestCase):
     def _scope_decision_script(self) -> str:
         """Return the committed scope-guard decision logic with git data-gathering removed.
 
-        Only the three `git`-reading lines are dropped; every classification and guard line is
+        Only the four `git`-reading lines are dropped; every classification and guard line is
         kept verbatim from the committed workflow, which is what binds these cases to it.
         """
         workflow = (
@@ -607,14 +462,19 @@ class CliTests(unittest.TestCase):
             if not line.startswith("$base = ")
             and not line.startswith("git diff --check ")
             and not line.startswith("$files = @(git ")
+            and not line.startswith("$deleted = @(git ")
         ]
+        self.assertEqual(len(body) - len(decision), 4, "only the lines that read git are dropped")
         script = "\n".join(decision)
         self.assertIn("$owned", script, "the committed guard must classify EnergyGrid ownership")
         self.assertIn("Out-of-scope changed path", script)
         return script
 
-    def _run_scope_case(self, changed: list[str]) -> subprocess.CompletedProcess[str]:
-        """Execute the committed decision logic against a synthetic changed-file set."""
+    def _run_scope_case(self, changed: list[str], deleted: tuple[str, ...] = ()) -> subprocess.CompletedProcess[str]:
+        """Execute the committed decision logic against a synthetic changed-file set.
+
+        `deleted` stands for what Git reports as deleted; those paths are changed paths too.
+        """
         # `pwsh` is the shell the workflow declares and is what runs on the Windows runner.
         # Windows PowerShell is accepted as an equivalent local host because the guard uses
         # only constructs both editions share, so these cases stay executable off-runner
@@ -622,8 +482,8 @@ class CliTests(unittest.TestCase):
         shell = shutil.which("pwsh") or shutil.which("powershell")
         if shell is None:  # pragma: no cover - no PowerShell host available
             self.skipTest("a PowerShell host is required to run the committed scope guard")
-        listing = ",".join("'{}'".format(path) for path in changed)
-        script = "$files = @({})\n{}".format(listing, self._scope_decision_script())
+        listing, removed = (",".join("'{}'".format(path) for path in paths) for paths in ((*changed, *deleted), deleted))
+        script = "$files = @({})\n$deleted = @({})\n{}".format(listing, removed, self._scope_decision_script())
         return subprocess.run(
             [shell, "-NoProfile", "-NonInteractive", "-Command", script],
             capture_output=True, text=True, check=False,
@@ -746,161 +606,91 @@ class CliTests(unittest.TestCase):
         self.assertNotIn("Out-of-scope changed path", result.stdout + result.stderr)
         self.assertIn("not applicable", result.stdout)
 
-    # ---- #226: supervisor custody applicability routing ---- #
-    #
-    # The hosted supervisor custody tests bind an exact approved candidate branch. A shared
-    # trigger (for example n8n-workflows/README.md in the #249 monitor PR) or any other
-    # non-supervisor change must run every other suite without them, while a change to the
-    # supervisor or its protected harness still runs them and stays branch-bound. These cases
-    # execute the COMMITTED decision logic, as the scope-guard cases above do.
+    # ---- #244 row 44: five shared files open only in the pull request that removes the old route ---- #
 
-    def _supervisor_custody_case(self, changed: list[str], event: str = "pull_request") -> bool:
-        workflow = (
-            Path(__file__).parents[2] / ".github" / "workflows"
-            / "energygrid-bill-downloader-tests.yml"
-        ).read_text(encoding="utf-8")
-        lines = workflow.splitlines()
-        start = next(
-            index for index, line in enumerate(lines)
-            if line.strip() == "- name: Decide supervisor custody applicability"
-        )
-        run_at = next(index for index in range(start, len(lines)) if lines[index].strip() == "run: |")
-        body: list[str] = []
-        for line in lines[run_at + 1:]:
-            if line.strip() and (len(line) - len(line.lstrip(" "))) <= 8:
-                break
-            body.append(line[10:])
-        decision = [
-            line for line in body
-            if not line.startswith("$base = ")
-            and not line.startswith("$files = @(git ")
-            and not line.startswith("if ($LASTEXITCODE")
-            and "GITHUB_OUTPUT" not in line
-        ]
-        self.assertEqual(len(body) - len(decision), 5, "only data-gathering and output lines are dropped")
-        shell = shutil.which("pwsh") or shutil.which("powershell")
-        if shell is None:  # pragma: no cover - no PowerShell host available
-            self.skipTest("a PowerShell host is required to run the committed decision")
-        listing = ",".join("'{}'".format(path) for path in changed)
-        script = "$env:EVENT_NAME = '{}'\n$files = @({})\n{}\nWrite-Output \"RESULT=$value\"".format(
-            event, listing, "\n".join(decision)
-        )
-        result = subprocess.run(
-            [shell, "-NoProfile", "-NonInteractive", "-Command", script],
-            capture_output=True, text=True, check=False,
-        )
+    _OLD_ROUTE_EXPORTS = (
+        "n8n-workflows/energygrid_invoice_delivery.workflow.json",
+        "n8n-workflows/energygrid_drive_upload.workflow.json",
+        "n8n-workflows/energygrid_drive_destination_setup.workflow.json",
+    )
+    _OLD_ROUTE_SHARED = [
+        "tests/test_n8n3_always_output_data_guard.py",
+        "tests/test_n8n_code_step_runtime.py",
+        "tests/test_xb_email_subjects.py",
+        "docs/email_subjects.md",
+        ".github/plain-text-baseline.json",
+    ]
+
+    def _assert_refused(self, result: subprocess.CompletedProcess[str], path: str) -> None:
+        self.assertNotEqual(result.returncode, 0, "an out-of-scope path must fail closed")
+        # PowerShell may wrap the message at the console width.
+        shown = "".join((result.stdout + result.stderr).split())
+        self.assertIn(f"Out-of-scopechangedpath:{path}", shown)
+
+    def test_removing_all_three_old_exports_may_change_the_five_shared_files(self) -> None:
+        result = self._run_scope_case(self._OLD_ROUTE_SHARED, deleted=self._OLD_ROUTE_EXPORTS)
         self.assertEqual(result.returncode, 0, result.stderr)
-        verdicts = [line for line in result.stdout.splitlines() if line.startswith("RESULT=")]
-        self.assertEqual(len(verdicts), 1, result.stdout)
-        return verdicts[0] == "RESULT=true"
+        self.assertNotIn("not applicable", result.stdout)
 
-    def test_monitor_only_readme_change_does_not_run_supervisor_custody(self) -> None:
-        """PR #249's shape: n8n README plus the monitor package."""
-        self.assertFalse(self._supervisor_custody_case([
-            "n8n-workflows/README.md",
-            "n8n-workflows/energygrid_local_failure_monitor.workflow.json",
-            "n8n-workflows/energygrid_local_failure_monitor/energygrid_monitor_report.py",
-        ]))
-        self.assertFalse(self._supervisor_custody_case(["n8n-workflows/README.md"]))
+    def test_removing_only_two_old_exports_opens_no_shared_file(self) -> None:
+        for kept in self._OLD_ROUTE_EXPORTS:
+            with self.subTest(kept=kept):
+                deleted = tuple(path for path in self._OLD_ROUTE_EXPORTS if path != kept)
+                self._assert_refused(self._run_scope_case(self._OLD_ROUTE_SHARED[:1], deleted=deleted), self._OLD_ROUTE_SHARED[0])
 
-    def test_core_and_ci_routing_changes_do_not_run_supervisor_custody(self) -> None:
-        """Core or workflow edits still run the whole project suite, minus custody only."""
-        self.assertFalse(self._supervisor_custody_case([
-            "energygrid-bill-downloader/energygrid_bill_downloader/native_bridge.py",
-            "energygrid-bill-downloader/tests/test_native_bridge.py",
-        ]))
-        self.assertFalse(self._supervisor_custody_case([
-            ".github/workflows/energygrid-bill-downloader-tests.yml",
-            "energygrid-bill-downloader/tests/test_cli.py",
-            "energygrid-bill-downloader/tests/run_project_suite.py",
-        ]))
+    def test_editing_the_three_old_exports_opens_no_shared_file(self) -> None:
+        for shared in self._OLD_ROUTE_SHARED:
+            with self.subTest(shared=shared):
+                self._assert_refused(self._run_scope_case([*self._OLD_ROUTE_EXPORTS, shared]), shared)
 
-    def test_every_supervisor_owned_path_runs_supervisor_custody(self) -> None:
-        for path in (
-            "scripts/energygrid_one_shot_supervisor.ps1",
-            "energygrid-bill-downloader/tests/test_one_shot_supervisor.py",
-            "energygrid-bill-downloader/tests/fixtures/one_shot_supervisor_harness.ps1",
-            "energygrid-bill-downloader/tests/fixtures/one_shot_supervisor_functions.ps1",
-            "energygrid-bill-downloader/tests/fixtures/one_shot_supervisor_support.cs",
-            "energygrid-bill-downloader/tests/fixtures/energygrid_bill_downloader.py",
-            "energygrid-bill-downloader/tests/fixtures/supervisor_launcher/launcher.ps1",
-            "energygrid-bill-downloader/tests/fixtures/supervisor_launcher/launcher_lib.ps1",
-        ):
-            with self.subTest(path=path):
-                self.assertTrue(self._supervisor_custody_case(["README.md", path]))
+    def test_removing_the_old_exports_opens_no_other_shared_file(self) -> None:
+        for other in ("tests/test_n8n_export_guards_ci.py", "docs/email_design.md", ".github/workflows/pii-guard.yml"):
+            with self.subTest(other=other):
+                self._assert_refused(self._run_scope_case([*self._OLD_ROUTE_SHARED, other], deleted=self._OLD_ROUTE_EXPORTS), other)
 
-    def test_supervisor_custody_matching_over_includes_and_dispatch_always_applies(self) -> None:
-        # Case variants could alias the real file on a Windows checkout: they must still apply.
-        self.assertTrue(self._supervisor_custody_case(["SCRIPTS/Energygrid_One_Shot_Supervisor.ps1"]))
-        # Lookalikes that are not the supervisor stay outside custody.
-        self.assertFalse(self._supervisor_custody_case(["scripts/energygrid_one_shot_supervisor.ps1.orig"]))
-        self.assertFalse(self._supervisor_custody_case(["energygrid-bill-downloader/tests/fixtures/other.ps1"]))
-        self.assertTrue(self._supervisor_custody_case([], event="workflow_dispatch"))
+    def test_a_later_energygrid_change_opens_no_shared_file(self) -> None:
+        """Once the exports are gone from main no pull request can delete them, so the rule stays shut."""
+        self._assert_refused(self._run_scope_case(
+            ["energygrid-bill-downloader/energygrid_bill_downloader/native_daily.py", self._OLD_ROUTE_SHARED[0]],
+            deleted=("energygrid-bill-downloader/docs/v3_claude_n8n_drive_contract.md",),
+        ), self._OLD_ROUTE_SHARED[0])
 
-    def test_supervisor_custody_routing_is_wired_and_never_skips_the_rest(self) -> None:
-        workflow = (
-            Path(__file__).parents[2] / ".github" / "workflows"
-            / "energygrid-bill-downloader-tests.yml"
-        ).read_text(encoding="utf-8")
-        # Deletions and renames list both sides, and a failed git call fails the job.
-        self.assertIn("git diff --name-only --no-renames $base HEAD", workflow)
-        self.assertEqual(workflow.count('if ($LASTEXITCODE -ne 0) { throw '), 2)
-        self.assertIn("            python tests/run_project_suite.py --shard ${{ matrix.shard }}\n          } else {\n"
-                      "            python tests/run_project_suite.py --shard ${{ matrix.shard }}"
-                      " --exclude-module test_one_shot_supervisor\n",
-                      workflow)
-        # The native PS 5.1 custody run stays alongside the pwsh run, once, on the rest leg.
-        self.assertIn("        if: matrix.shard == 'rest' && steps.supervisor_custody.outputs.applicable == 'true'\n"
-                      "        shell: powershell\n"
-                      '        run: python -m unittest discover -s energygrid-bill-downloader/tests '
-                      '-p "test_one_shot_supervisor.py" -v', workflow)
-        # Routing is the only conditional: no other step is skipped by it.
-        self.assertEqual(workflow.count("steps.supervisor_custody.outputs.applicable"), 2)
-        # The branch-bound custody guard itself is untouched by routing.
-        supervisor_tests = (Path(__file__).parent / "test_one_shot_supervisor.py").read_text(encoding="utf-8")
-        self.assertIn(
-            "APPROVED_CANDIDATE_BRANCHES = frozenset({TARGET_BRANCH, OFFLINE_V4_BRANCH, HARDENING_BRANCH})",
-            supervisor_tests,
-        )
-
-    def test_project_suite_runner_leaves_out_exactly_the_named_module(self) -> None:
-        import importlib.util
-
-        spec = importlib.util.spec_from_file_location(
-            "run_project_suite", Path(__file__).parent / "run_project_suite.py"
-        )
-        run_project_suite = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(run_project_suite)
-
-        names = run_project_suite.module_names()
-        self.assertIn("test_one_shot_supervisor", names)
-        self.assertIn("test_orchestration", names)  # a same-prefix sibling must stay in
-        suite = run_project_suite.build_suite({"test_one_shot_supervisor"})
-
-        def modules(item) -> set[str]:
-            if isinstance(item, unittest.TestSuite):
-                return set().union(*(modules(child) for child in item)) if item.countTestCases() else set()
-            return {type(item).__module__}
-
-        found = modules(suite)
-        self.assertNotIn("test_one_shot_supervisor", found)
-        self.assertTrue(set(names).difference({"test_one_shot_supervisor"}).issubset(found), found)
-        with self.assertRaises(SystemExit):
-            run_project_suite.build_suite({"test_no_such_module"})
+    def test_the_removal_rule_reads_deletions_from_git_and_names_exact_files(self) -> None:
+        workflow = self._CI_WORKFLOW.read_text(encoding="utf-8")
+        exports, shared = (",\n".join(f"              '{path}'" for path in paths)
+                           for paths in (self._OLD_ROUTE_EXPORTS, self._OLD_ROUTE_SHARED))
+        self.assertIn("\n".join([
+            "          $deleted = @(git diff --name-only --diff-filter=D --no-renames $base HEAD)",
+            "          $oldExports = @(", exports, "          )",
+            "          $oldRouteRemoved = @($oldExports | Where-Object { $deleted -ccontains $_ }).Count -eq 3",
+            "          $removalFiles = @(", shared, "          )", "",
+        ]), workflow)
+        self.assertEqual(workflow.count("$oldRouteRemoved"), 2)
+        self.assertEqual(workflow.count("              if ($oldRouteRemoved -and $removalFiles -ccontains $file) { continue }\n"), 1)
 
     def test_project_suite_runner_imports_the_package_when_run_as_the_workflow_runs_it(self) -> None:
-        """Run exactly as the workflow does (script path, project folder as cwd) on one module."""
-        project = Path(__file__).parents[1]
-        names = sorted(path.stem for path in (project / "tests").glob("test_*.py"))
-        excluded = [arg for name in names if name != "test_naming" for arg in ("--exclude-module", name)]
-        environment = {**os.environ, "PYTHONPATH": ""}
-        result = subprocess.run(
-            [sys.executable, "tests/run_project_suite.py", "--shard", "rest", *excluded],
-            cwd=project, capture_output=True, text=True, check=False, env=environment,
-        )
+        """Run the committed runner by script path with the project folder as cwd, in a small project."""
+        runner = self._load_project_suite_runner()
+        with tempfile.TemporaryDirectory() as temporary:
+            project = Path(temporary)
+            tests = project / "tests"
+            package = project / "only_in_the_project_folder"
+            tests.mkdir()
+            package.mkdir()
+            (package / "__init__.py").write_text("", encoding="utf-8")
+            shutil.copy(self._CI_RUNNER, tests)
+            for names in runner.NAMED_SHARDS.values():
+                for name in names:
+                    (tests / f"{name}.py").write_text("", encoding="utf-8")
+            (tests / "test_small.py").write_text(
+                "import unittest\nimport only_in_the_project_folder\n\n\n"
+                "class Small(unittest.TestCase):\n    def test_it(self):\n        pass\n", encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, "tests/run_project_suite.py", "--shard", "rest"],
+                cwd=project, capture_output=True, text=True, check=False, env={**os.environ, "PYTHONPATH": ""},
+            )
         self.assertEqual(result.returncode, 0, result.stderr[-2000:])
-        self.assertRegex(result.stderr, r"Ran [1-9]\d* tests")
-        self.assertNotIn("Failed to import test module", result.stderr)
+        self.assertIn("Ran 1 test", result.stderr)
 
     # ---- #211: CI shards ---- #
     #
@@ -915,11 +705,10 @@ class CliTests(unittest.TestCase):
     _CI_UNCONDITIONAL_STEPS = (
         "- uses: actions/checkout@v7",
         "- name: Assert literal exact-head checkout",
-        "- name: Assert native Windows PowerShell 5.1 supervisor boundary",
+        "- name: Assert native Windows PowerShell 5.1",
         "- uses: actions/setup-python@v7",
         "- name: Install pinned test dependency",
         "- name: Provision Chromium with official Playwright mechanism",
-        "- name: Decide supervisor custody applicability",
         "- name: Project synthetic test suite",
     )
     # Exact non-comment text of the steps whose exit status is the evidence.
@@ -939,21 +728,7 @@ class CliTests(unittest.TestCase):
             "          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/energygrid-playwright",
             "        shell: pwsh",
             "        working-directory: energygrid-bill-downloader",
-            "        run: |",
-            "          if ('${{ steps.supervisor_custody.outputs.applicable }}' -eq 'true') {",
-            "            python tests/run_project_suite.py --shard ${{ matrix.shard }}",
-            "          } else {",
-            "            python tests/run_project_suite.py --shard ${{ matrix.shard }}"
-            " --exclude-module test_one_shot_supervisor",
-            "          }",
-            "          exit $LASTEXITCODE",
-        ],
-        "- name: EnergyGrid one-shot supervisor focused test suite": [
-            "      - name: EnergyGrid one-shot supervisor focused test suite",
-            "        if: matrix.shard == 'rest' && steps.supervisor_custody.outputs.applicable == 'true'",
-            "        shell: powershell",
-            '        run: python -m unittest discover -s energygrid-bill-downloader/tests'
-            ' -p "test_one_shot_supervisor.py" -v',
+            "        run: python tests/run_project_suite.py --shard ${{ matrix.shard }}",
         ],
         "- name: EnergyGrid n8n run monitor focused offline tests": [
             "      - name: EnergyGrid n8n run monitor focused offline tests",
@@ -964,22 +739,6 @@ class CliTests(unittest.TestCase):
             "          python -m unittest -v test_energygrid_monitor.py",
             "          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
             "          node test_n8n_workflow_code.js",
-            "          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
-        ],
-        "- name: EnergyGrid n8n invoice delivery focused offline test": [
-            "      - name: EnergyGrid n8n invoice delivery focused offline test",
-            "        if: matrix.shard == 'rest'",
-            "        shell: pwsh",
-            '        run: python -m unittest discover -s tests -p "test_energygrid_invoice_delivery_workflow.py" -v',
-        ],
-        "- name: EnergyGrid n8n Drive upload and destination setup focused offline tests": [
-            "      - name: EnergyGrid n8n Drive upload and destination setup focused offline tests",
-            "        if: matrix.shard == 'rest'",
-            "        shell: pwsh",
-            "        run: |",
-            '          python -m unittest discover -s tests -p "test_energygrid_drive_upload_workflow.py" -v',
-            "          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
-            '          python -m unittest discover -s tests -p "test_energygrid_drive_destination_setup_workflow.py" -v',
             "          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
         ],
         "- name: EnergyGrid n8n Drive Verify and Owner Email focused offline tests": [
@@ -1008,12 +767,9 @@ class CliTests(unittest.TestCase):
             "          }",
         ],
     }
-    # One-off steps gated to the rest leg; the artifact name must not repeat across legs.
+    # One-off steps gated to the rest leg.
     _CI_REST_ONLY_STEPS = {
-        "- name: PowerShell parse-only check": "if: matrix.shard == 'rest'",
         "- name: Scope and whitespace check": "if: matrix.shard == 'rest'",
-        "- name: Write bounded supervisor synthetic summary": "if: always() && matrix.shard == 'rest'",
-        "- name: Upload supervisor synthetic summary": "if: always() && matrix.shard == 'rest'",
     }
 
     @staticmethod
@@ -1093,7 +849,7 @@ class CliTests(unittest.TestCase):
                 violations.append(f"{marker} must be gated exactly by {gate!r}")
         return violations
 
-    def _runner_union_violations(self, runner, plain: list[str], excluded: tuple[str, ...] = ()) -> list[str]:
+    def _runner_union_violations(self, runner, plain: list[str]) -> list[str]:
         """Drive main() leg by leg, as CI does, and compare the union with plain discover."""
         collected: dict[str, list[str]] = {}
         violations: list[str] = []
@@ -1109,21 +865,19 @@ class CliTests(unittest.TestCase):
 
         for shard in runner.SHARDS:
             current.append(shard)
-            argv = ["--shard", shard, *(arg for name in excluded for arg in ("--exclude-module", name))]
             with mock.patch.object(unittest, "TextTestRunner", RecordingRunner), \
                     mock.patch.object(sys, "path", list(sys.path)):
-                if runner.main(argv) != 0:
+                if runner.main(["--shard", shard]) != 0:
                     violations.append(f"main() failed for shard {shard}")
         sharded = [test_id for ids in collected.values() for test_id in ids]
-        expected = [test_id for test_id in plain if test_id.split(".")[0] not in excluded]
         if set(collected) != set(runner.SHARDS):
             violations.append("not every shard ran")
         if len(sharded) != len(set(sharded)):
             violations.append("a test runs in more than one shard")
-        if sorted(set(sharded)) != sorted(expected):
+        if sorted(set(sharded)) != sorted(plain):
             violations.append(
                 "shard union differs from plain discover: "
-                f"{len(set(expected) - set(sharded))} missing, {len(set(sharded) - set(expected))} extra"
+                f"{len(set(plain) - set(sharded))} missing, {len(set(sharded) - set(plain))} extra"
             )
         return violations
 
@@ -1134,29 +888,27 @@ class CliTests(unittest.TestCase):
         claimed = [name for modules in per_shard.values() for name in modules]
         self.assertEqual(len(claimed), len(set(claimed)), "a module is in more than one shard")
         self.assertEqual(sorted(claimed), names)
-        # New modules land in rest, and rest carries the custody module routing may leave out.
-        self.assertIn("test_one_shot_supervisor", per_shard[runner.REST_SHARD])
+        # New modules land in rest.
         self.assertIn("test_cli", per_shard[runner.REST_SHARD])
 
         # Test by test against an independent plain discover (which also recurses into
-        # packages): with custody applicable nothing is excluded, otherwise only custody is.
+        # packages).
         plain = self._plain_discover_ids()
         self.assertGreater(len(plain), 0)
         self.assertFalse([test_id for test_id in plain if "_FailedTest" in test_id], plain[:5])
         self.assertEqual(self._runner_union_violations(runner, plain), [])
-        self.assertEqual(self._runner_union_violations(runner, plain, ("test_one_shot_supervisor",)), [])
 
     def test_ci_shard_union_rejects_runner_mutations(self) -> None:
         source = self._CI_RUNNER.read_text(encoding="utf-8")
         plain = self._plain_discover_ids()
         mutations = {
             "main() ignores --shard": (
-                "build_suite(set(args.exclude_module), shard=args.shard)",
-                "build_suite(set(args.exclude_module), shard=REST_SHARD)",
+                "build_suite(args.shard)",
+                "build_suite(REST_SHARD)",
             ),
             "build_suite drops a module": (
-                "        if name not in excluded:\n",
-                '        if name not in excluded and name != "test_naming":\n',
+                "for name in shard_modules(shard, start):",
+                "for name in (n for n in shard_modules(shard, start) if n != \"test_naming\"):",
             ),
             "rest drops a module": (
                 "return [name for name in available if name not in claimed]",
@@ -1177,7 +929,7 @@ class CliTests(unittest.TestCase):
             runner.main(["--shard", "no-such-shard"])
         self.assertEqual(raised.exception.code, 2)
         with self.assertRaises(SystemExit) as raised, contextlib.redirect_stderr(io.StringIO()):
-            runner.main(["--exclude-module", "test_naming"])
+            runner.main([])
         self.assertEqual(raised.exception.code, 2, "a run must name its shard")
         with mock.patch.dict(runner.NAMED_SHARDS, {"renamed": ("test_no_such_module",)}):
             with self.assertRaises(SystemExit):
@@ -1185,8 +937,8 @@ class CliTests(unittest.TestCase):
         with mock.patch.dict(runner.NAMED_SHARDS, {"duplicate": ("test_runtime_launcher",)}):
             with self.assertRaises(SystemExit):
                 runner.shard_modules("runtime-launcher")
-        with self.assertRaises(SystemExit):
-            runner.build_suite({"test_runtime_launcher"}, shard="runtime-launcher")
+        with mock.patch.object(runner, "shard_modules", return_value=[]), self.assertRaises(SystemExit):
+            runner.build_suite("runtime-launcher")
 
     def test_ci_matrix_and_gates_are_exactly_the_declared_shards(self) -> None:
         runner = self._load_project_suite_runner()
@@ -1196,7 +948,8 @@ class CliTests(unittest.TestCase):
     def test_ci_shard_guard_rejects_narrowing_or_masking_edits(self) -> None:
         runner = self._load_project_suite_runner()
         workflow = self._CI_WORKFLOW.read_text(encoding="utf-8")
-        suite_tail = "        shell: pwsh\n        working-directory: energygrid-bill-downloader\n        run: |\n"
+        suite_tail = "        shell: pwsh\n        working-directory: energygrid-bill-downloader\n"
+        suite_tail += "        run: python tests/run_project_suite.py"
         mutations = {
             "drop a leg": ("          - portal-hardening\n", ""),
             "duplicate a leg": ("          - rest\n", "          - rest\n          - rest\n"),
@@ -1219,24 +972,16 @@ class CliTests(unittest.TestCase):
                 "          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}\n",
                 "          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}\n        if: false\n",
             ),
-            "PS 5.1 boundary gated to rest": (
-                "      - name: Assert native Windows PowerShell 5.1 supervisor boundary\n",
-                "      - name: Assert native Windows PowerShell 5.1 supervisor boundary\n"
+            "PS 5.1 check gated to rest": (
+                "      - name: Assert native Windows PowerShell 5.1\n",
+                "      - name: Assert native Windows PowerShell 5.1\n"
                 "        if: matrix.shard == 'rest'\n",
             ),
-            "custody decision if: false": (
-                "        id: supervisor_custody\n", "        id: supervisor_custody\n        if: false\n",
+            "suite runs one shard on every leg": (
+                "--shard ${{ matrix.shard }}\n", "--shard rest\n",
             ),
-            "suite exit 0": ("          }\n          exit $LASTEXITCODE\n", "          }\n          exit 0\n"),
-            "suite applicable line ; exit 0": (
+            "suite ; exit 0": (
                 "--shard ${{ matrix.shard }}\n", "--shard ${{ matrix.shard }}; exit 0\n",
-            ),
-            "suite excluded line ; exit 0": (
-                "--exclude-module test_one_shot_supervisor\n          }",
-                "--exclude-module test_one_shot_supervisor; exit 0\n          }",
-            ),
-            "PS 5.1 custody ; exit 0": (
-                '-p "test_one_shot_supervisor.py" -v\n', '-p "test_one_shot_supervisor.py" -v; exit 0\n',
             ),
             "run monitor node ; exit 0": (
                 "          node test_n8n_workflow_code.js\n",
@@ -1254,13 +999,9 @@ class CliTests(unittest.TestCase):
                 "    runs-on: windows-latest\n", "    runs-on: windows-latest\n    continue-on-error: true\n",
             ),
             "job-level if": ("    runs-on: windows-latest\n", "    runs-on: windows-latest\n    if: false\n"),
-            "upload on every leg": (
-                "      - name: Upload supervisor synthetic summary\n        if: always() && matrix.shard == 'rest'\n",
-                "      - name: Upload supervisor synthetic summary\n        if: always()\n",
-            ),
-            "parse check on every leg": (
-                "      - name: PowerShell parse-only check\n        if: matrix.shard == 'rest'\n",
-                "      - name: PowerShell parse-only check\n",
+            "scope check on no leg": (
+                "      - name: Scope and whitespace check\n        if: matrix.shard == 'rest'\n",
+                "      - name: Scope and whitespace check\n        if: false\n",
             ),
             # #316 C2: the offline validator step cannot be skipped, masked or narrowed.
             "validator step on no leg": (
@@ -1953,14 +1694,6 @@ class LoginDiagnosticCliTests(unittest.TestCase):
                 "navigation-diagnostic",
                 "download-preflight-diagnostic",
                 "migrate-state",
-                "plan",
-                "status",
-                "acquire",
-                "drive-intent",
-                "drive-upload",
-                "drive-reconcile",
-                "deliver",
-                "drive-bind",
             ],
         )
 

@@ -90,6 +90,14 @@ class PublicationTests(unittest.TestCase):
         with self.assertRaises(InvalidPdfError):
             validate_pdf(target)
 
+    def test_a_cut_off_or_unreadable_pdf_is_refused(self) -> None:
+        target = self.archive / "bill.pdf"
+        target.write_bytes(synthetic_pdf().rstrip()[:-len(b"%%EOF")])
+        with self.assertRaisesRegex(InvalidPdfError, "no terminal PDF EOF marker"):
+            validate_pdf(target)
+        with self.assertRaisesRegex(InvalidPdfError, "could not be read"):
+            validate_pdf(self.archive / "gone.pdf")
+
     def test_publication_is_no_replace_and_cleanup_is_owned_only(self) -> None:
         source = self.temp / "download.bin"
         destination = self.archive / "bill.pdf"

@@ -88,9 +88,7 @@ Guards the database enforces, so a direct SQL write cannot skip them:
 - Migration lock (F1). `migrate_state_database_v4(path, apply=True)` first takes the shipped single-run
   lock, `RunLock` on the resolved state directory (`path.resolve(strict=False).parent`). That is the same
   lock file every shipped v3 writer holds for its whole run: `cli.py` (`RunLock(config.state_path.parent)`
-  around `StateV3Store` and the v3 migration apply) and `orchestration.run_command`
-  (`core.lock_factory(config.state_path.parent)`, default `RunLock`), where `config.state_path` is already
-  resolved. The lock is taken before SQLite is opened and held until the commit or rollback and the
+  around the v3 migration apply), where `config.state_path` is already resolved. The lock is taken before SQLite is opened and held until the commit or rollback and the
   close; it is released on every exit. If it is held, the apply is refused with `EG_V4_RUN_LOCKED`
   (status `RUN_IN_PROGRESS`, exit 10): no backup, no schema change, `user_version` stays 3 and the
   predecessor digest is unchanged. A plan (`apply=False`) stays read-only and lock-free. The v1 store
@@ -105,7 +103,7 @@ Guards the database enforces, so a direct SQL write cannot skip them:
   pass. Any failure rolls back.
 - Trust assumption: only the enumerated shipped v3 entry points write v3 state, and each holds the
   single-run lock. A v3 handle opened without that lock before the migration (a non-cooperating stale
-  handle) can still write after it; that case is OUT_OF_MODEL here and is not fixed (section 8, D2).
+  handle) can still write after it; that case is OUT_OF_MODEL here and is not fixed (section 7, D2).
 - v4 never re-admits v3 history by portal identity. The stream's CURRENT latest v3 invoice is
   classified from frozen v3 evidence. Older history is never classified, so it is never backfilled:
 
@@ -160,104 +158,47 @@ UNKNOWN --REJECTED / conflict--> HOLD;   VERIFIED --conflicting outcome--> HOLD;
 - An identical replayed outcome is a no-op (`REPLAY`). A different outcome after a terminal state is
   kept as evidence and holds the intent.
 
-## 5. Run order (`orchestration.run_offline_dual_stream_v4`)
+## 5. Admission order (`reconcile.admit_latest_offline_v4`)
 
-1. Refuse any live profile (`config.assert_offline_fake_profile`), any connector that is not one of
-   the two fakes (`connector_actions.require_fake_connectors`), and any portal adapter that does not
-   declare `OFFLINE_FAKE = True` (`connector_actions.require_fake_adapters`). Validate the run identity.
-2. Take the lease. The stored owner token is unique to this session. A lease held by a live session
-   stops the run with no mutation (`EG_V4_LEASE_HELD`, exit 10).
-3. Fence every later step. Each write re-checks, inside its own transaction, that this session still
-   owns the lease. The session also checks ownership before each portal call, before each archive
-   publication and before each provider call. A session whose lease was taken over therefore stops
-   before any further external effect, and the run ends with `EG_V4_LEASE_LOST`. A takeover is possible
-   only after the lease expires.
-4. Recover: every `DISPATCHED` intent with no receipt becomes `UNKNOWN`.
-5. Classify, adopt and admit: for each stream, first classify the current latest v3 invoice (section 3).
-   An ADOPTABLE latest is adopted once, with no portal call or fetch. A DELIVERED latest is no action.
-   A HOLD stops that stream's admissions and inventory call. Otherwise take one inventory, pick the
-   unique latest candidate and decide it in this precedence, before any fetch:
-   1. the same identity already admitted with the same names: `ALREADY_ADMITTED`;
-   2. an identity conflict, a predecessor identity or archive, or a source regression: `ADMISSION_REFUSED`
-      (an older candidate is refused for regression even when its name is invalid or non-ASCII);
-   3. display computation, then display collision: any `EG_V4_DISPLAY_*` is a typed stream `HOLD`;
-   4. archive path collision: `ADMISSION_REFUSED`.
-   A display HOLD fetches nothing and writes no archive, admission or effect for that candidate, does
-   not stop older admitted work in that stream from draining, and is not stored: a later newer valid
-   candidate proceeds. Then fetch and admit, subject to section 3. A portal or fetch failure is recorded
-   against its stream, and pending work still
-   drains. The archive is published before its admission row. A crash between them leaves a file on
-   disk that the next run can reuse, but only while that invoice is still the stream's latest and the
-   portal returns the same bytes. If a newer invoice is admitted first, the older archive file stays
-   unadmitted and is not sent. If the portal returns different bytes for that identity, the stream is
-   refused with `EG_V4_ARCHIVE_CONFLICT`, the existing file is never overwritten, and the invoice is not
-   sent until an operator decides.
-6. Drain: each step picks the stream after the last served one (durable round-robin). Within a
-   stream, only the oldest invoice that is not fully handled is considered, so earlier admissions
-   always drain before newer ones. Per invoice, Drive dispatches before Gmail, and Gmail attaches
-   only the bytes of the VERIFIED Drive object.
-7. Release the lease on a normal return or an ordinary exception. A simulated crash leaves it to
-   expire, as a real crash would.
+For each stream, first classify the current latest v3 invoice (section 3). An ADOPTABLE latest is adopted
+once, with no portal call or fetch. A DELIVERED latest is no action. A HOLD stops that stream's admissions
+and inventory call. Otherwise take one inventory, pick the unique latest candidate and decide it in this
+precedence, before any fetch:
 
-An immediate second run with nothing new performs zero dispatches.
+1. the same identity already admitted with the same names: `ALREADY_ADMITTED`;
+2. an identity conflict, a predecessor identity or archive, or a source regression: `ADMISSION_REFUSED`
+   (an older candidate is refused for regression even when its name is invalid or non-ASCII);
+3. display computation, then display collision: any `EG_V4_DISPLAY_*` is a typed stream `HOLD`;
+4. archive path collision: `ADMISSION_REFUSED`.
 
-### Run report (F5/F7)
+A display HOLD fetches nothing, writes no archive, admission or effect for that candidate, and is not
+stored: a later newer valid candidate proceeds. A portal or fetch failure is recorded against its own
+stream. The archive is published before its admission row. A crash between them leaves a file on disk that
+the next run can reuse, but only while that invoice is still the stream's latest and the portal returns the
+same bytes. If the portal returns different bytes for that identity, the stream is refused with
+`EG_V4_ARCHIVE_CONFLICT`, the existing file is never overwritten, and the invoice is not sent until an
+operator decides.
 
-The result keeps acquisition and drain truth separate:
+The offline run order, run report and in-memory test providers that surrounded this step were removed in
+December 2026. The live order is in [native_daily_claude_free.md](native_daily_claude_free.md).
 
-- `acquisition[stream]`: status and `support_ref` of this run's admission step (and the predecessor result).
-- `drain.streams[stream]`: the drain truth after the drain, `BLOCKED` (with the held or UNKNOWN intent's
-  reference), `PENDING` or `DRAINED`. It is never overwritten by acquisition.
-- `streams[stream]`: `outcome`, `acquisition_status`, `acquisition_ref`, `drain_state`, `drain_ref`. Both
-  references stay visible, for example an acquisition display HOLD on a stream whose older dispatch is
-  BLOCKED by an UNKNOWN Drive upload.
-- `outcome` precedence: `BLOCKED` > `HOLD` > `PENDING` > `ACQUISITION_FAILED` / `REFUSED` > `DRAINED`.
-  `REFUSED` is `ADMISSION_REFUSED`; every other unhandled acquisition status (`PORTAL_ACQUISITION_FAILED`,
-  `FETCH_FAILED`, `ARCHIVE_CONFLICT`, `INVALID_PDF`, `INVENTORY_INVALID`, `LATEST_AMBIGUOUS`,
-  `ADAPTER_UNAVAILABLE`, `ARCHIVE_PUBLISH_FAILED`) is `ACQUISITION_FAILED`. `DRAINED` needs an idle drain
-  and an acquisition of `ADMITTED`, `ALREADY_ADMITTED`, `PREDECESSOR_DELIVERED` or `EMPTY`.
-- `overall` is `DRAINED` only when both streams are `DRAINED`; otherwise it is the most severe stream outcome.
-
-A predecessor HOLD stays permanent and fail-closed offline. Its audited operator resolution is a later
-live-cutover G2 decision (D1) and is not implemented here.
-
-## 6. Connector facade (`connector_actions.py`)
-
-- Only in-memory fakes exist: `FakeDriveConnector`, `FakeGmailConnector`, `FakeProviderLedger`.
-  The module imports no provider, network or process module.
-- Portal adapters must declare `OFFLINE_FAKE = True` on their class. The offline core refuses any
-  other adapter before it takes the lease. This is a declared boundary, not an enforced one. The
-  runtime proof is what shows no real call is made.
-- The ledger records every simulated effect. It is the evidence for "zero" and "exactly once".
-- `SimulatedCrash` is a `BaseException`, so the core never swallows it.
-
-## 7. Evidence
+## 6. Evidence
 
 | Area | Test module |
 |---|---|
 | Month, prefix, conflicts, ambiguity rules and positive controls (M14), collisions, length, leading whitespace | `tests/test_naming.py` |
 | Pinned predecessor, migration and open-work refusal, each blocker in plan and apply (M5a-M5i), run lock refusal, identity and release (M9, M9b), shipped v3 lock call sites (M9c), classifier (M1-M3), stale adoption (M4), digest, immutability (including `INSERT OR REPLACE`), guards, lease fencing, receipts, admission, predecessor cutover and regression | `tests/test_state_v4.py` |
-| Fake contract, live-profile refusal, adapter declaration, static import and name proof (including adoption, classification, admission and migration functions), runtime no-call proofs for a native run and for migration plus adoption of an ADOPTABLE predecessor | `tests/test_connector_actions.py` |
-| End to end: fairness, catch-up, second run, crashes at each checkpoint, lost response, lease takeover, portal failure and regression, plain-adapter refusal, predecessor cutover, M1-M3 run holds, adopted-archive liveness (M10), send-time integrity and FIFO (M11), display HOLD (M12, M14), regression precedence (M13), truthful report (M15), two-stream isolation with HOLD, UNKNOWN and no backfill | `tests/test_orchestration_v4.py` |
+| Admission and adoption through the live `acquire` command: older state file, changed or missing archive, tie, regression, refused names, one stream failing alone, lost lease | `tests/test_latest_bill_admission.py` |
+| Provider steps, recovery, send-time integrity and stream order through the live bridge | `tests/test_native_bridge.py` |
 
-Commands (run from `energygrid-bill-downloader/`):
-
-```bash
-python -m unittest discover -s tests -p "test_naming.py"
-python -m unittest discover -s tests -p "test_state_v4.py"
-python -m unittest discover -s tests -p "test_connector_actions.py"
-python -m unittest discover -s tests -p "test_orchestration_v4.py"
-python -m unittest discover -s tests
-```
-
-## 8. Known exclusions
+## 7. Known exclusions
 
 - No live provider, and no real Gmail, Drive, SMTP, n8n, portal or Shopify call. The v4 surface is
   proven by source inspection and a runtime patch of the socket, process and urllib entry points.
   Other package modules keep their v3 behaviour and are not reached by v4.
 - No production database inspection or migration. The migration is proven only on the fixture and
   synthetic databases.
-- No v4 entry point in `cli.py`; `cli.py`, `egcore.cmd` and `claude_supervisor.ps1` are unchanged. The UAT-only
+- No v4 entry point in `cli.py`. The UAT-only
   native connector bridge (`native_cli.py`, #226 V3 G1) is the v4 entry point for controlled UAT; see
   `native_connector_bridge.md`. It has no production mode and adds no scheduling.
 - Cutover decisions still open for Web: a stream whose current latest is DRIVE_VERIFIED in v3 with no

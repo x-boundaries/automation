@@ -641,14 +641,8 @@
     {
       "file": "energygrid-bill-downloader/docs/runbook.md",
       "rule": "number-reference",
-      "fingerprint": "37bd30d82a4d2c0ca11a23ca2ba0637995d107dd2cab981c15858596c4c71d97",
-      "count": 2
-    },
-    {
-      "file": "energygrid-bill-downloader/docs/runbook.md",
-      "rule": "number-reference",
       "fingerprint": "9f643c7e673b11375f05998b2704ba43624bacf394a12d15c67e1c8033792818",
-      "count": 5
+      "count": 1
     },
     {
       "file": "energygrid-bill-downloader/docs/runtime_source_durability_design.md",
@@ -669,52 +663,16 @@
       "count": 1
     },
     {
-      "file": "energygrid-bill-downloader/docs/v3_claude_n8n_drive_contract.md",
-      "rule": "number-reference",
-      "fingerprint": "0d4ff6c243a392de9b6e3f5d385561d3731dc406f759da1857db57eb2628c797",
-      "count": 1
-    },
-    {
-      "file": "energygrid-bill-downloader/docs/v3_claude_n8n_drive_contract.md",
-      "rule": "number-reference",
-      "fingerprint": "297326374091d5fd73ad46556260404e35e55c676a5d0df57893100dd84e99e7",
-      "count": 3
-    },
-    {
-      "file": "energygrid-bill-downloader/docs/v3_claude_n8n_drive_contract.md",
-      "rule": "number-reference",
-      "fingerprint": "362851182f89722a4e8709da9c88407a1bfe352e36e2e69fed3c0be8409ea2dd",
-      "count": 1
-    },
-    {
-      "file": "energygrid-bill-downloader/docs/v3_claude_n8n_drive_contract.md",
-      "rule": "number-reference",
-      "fingerprint": "bc6f64440ba4fe761d518e760391333ef20b6fbb6483532e5e2ae795d90e26f8",
-      "count": 1
-    },
-    {
       "file": "energygrid-bill-downloader/README.md",
       "rule": "number-reference",
       "fingerprint": "547accb6f1345a6a0f4697017ee379a8e0375b92638a9b2209eb9ba2f12aaa6b",
-      "count": 3
-    },
-    {
-      "file": "energygrid-bill-downloader/README.md",
-      "rule": "number-reference",
-      "fingerprint": "8c88f23584cae1f3eb944553319bf16240948f38dba2607b0d8acd21a6d543c1",
-      "count": 1
+      "count": 2
     },
     {
       "file": "energygrid-bill-downloader/README.md",
       "rule": "number-reference",
       "fingerprint": "bd62abe1b926d572de6872256f6b6b41e7cd5929ff91c73a0c8408e6617425df",
       "count": 1
-    },
-    {
-      "file": "energygrid-bill-downloader/runtime/README.md",
-      "rule": "number-reference",
-      "fingerprint": "bdd7d6aa4962792b22fd7b06508c31809de0ca3105485925348153eed4623a48",
-      "count": 2
     },
     {
       "file": "n8n-workflows/energygrid_local_failure_monitor/LOCAL_EXECUTOR_ONE_SHOT.md",
@@ -756,7 +714,7 @@
       "file": "n8n-workflows/README.md",
       "rule": "number-reference",
       "fingerprint": "287b7997e27a4dbd67aed6cec660478a8e262d9fd298a5be572b1d12b72a5efd",
-      "count": 7
+      "count": 4
     },
     {
       "file": "n8n-workflows/README.md",
