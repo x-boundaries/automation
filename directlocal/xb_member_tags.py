@@ -143,12 +143,8 @@ SGT = sync.SGT
 EXPIRY_FLOOR = date(2020, 1, 1)
 REGISTRATION_TAG = sync.REGISTRATION_TAG  # "member-mg": the MG member dates Flow's tag
 
-# Shopify: the scope sets this app's token may hold (shopify.dev does not say
-# which list a write_customers-only token reports; both are pinned).
-SCOPE_SETS = {
-    frozenset({"write_customers"}): "write_only",
-    frozenset({"read_customers", "write_customers"}): "read_write",
-}
+# Shopify: the scope sets this app's token may hold, with their names.
+SCOPE_SETS = direct.CUSTOMER_WRITE_SCOPE_SETS
 
 _CUSTOMER_GID_RE = re.compile(r"^gid://shopify/Customer/([1-9][0-9]{0,19})\Z")
 _LAST3_RE = re.compile(r"^[A-Za-z0-9._/-]{1,3}\Z")
