@@ -1,8 +1,8 @@
-# Sales checks: AutoCount's Shopify sales against Shopify (#520)
+# Sales checks: AutoCount's Shopify sales against Shopify
 
 AutoCount's Shopify sales are not right for every order: a refund can be taken off twice, and an item added by an exchange is not invoiced. Every night this job compares AutoCount with Shopify's own order records and writes one list of the orders that differ. **AutoCount's figure plus the list is Shopify's own net sale**, per order, item and day.
 
-**Status:** built, not live. The live steps are [below](#live-steps). Until the Performance Hub reads the list (the next part of #520), nobody sees a different figure.
+**Status:** built, not live. The live steps are [below](#live-steps). Until the Performance Hub reads the list, which is the next part of this work, nobody sees a different figure.
 
 | | |
 | --- | --- |
