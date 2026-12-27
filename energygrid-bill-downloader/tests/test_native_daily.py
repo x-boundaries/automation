@@ -453,12 +453,35 @@ class OwnerEmailTests(DailyBase):
         self.assertEqual([], self.n8n.sent)
         self.assertEqual("EG_DAILY_N8N_UNHEALTHY" if not self.n8n.healthy else "EG_DAILY_EMAIL_PROBE_FAILED",
                          self.run_json(first, "daily.json")["email"]["probe"])
-        # Only SUCCESS notices are waiting: the report is submitted (email is optional feedback).
+        # Only SUCCESS notices are waiting, since this run: the report is submitted (the next run sends them).
         self.assertEqual(daily.SUBMIT, first["monitor_report"])
         self.n8n.email_up = True
         self.run_daily()
         self.run_daily()
         self.assertEqual(2, len(self.n8n.successes()))
+
+    def test_a_bill_filed_email_that_still_waits_after_the_next_run_is_told_until_it_is_out(self) -> None:
+        """Row #244:49: a sign-in that no longer works keeps the email waiting, and every run looked like a good one."""
+        faults = {"n8n is down": ("healthy", False), "the workflow does not answer": ("email_up", False),
+                  "another sender signed in": ("sender", "other@example.com")}
+        for name, (attribute, value) in faults.items():
+            with self.subTest(name):
+                self.restart()
+                self.clock = int(datetime(2026, 10, 20, 11, 30).timestamp() * 1000)
+                working = getattr(self.n8n, attribute)
+                setattr(self.n8n, attribute, value)
+                first = self.run_daily()  # the first try: the next run may still send it, so nothing is told
+                self.assertEqual((daily.SUBMIT, 0, []), (first["monitor_report"], first["exit_code"], first["withheld_reasons"]))
+                for _ in range(2):
+                    later = self.run_daily()
+                    self.assertEqual((daily.WITHHELD, 20, ["EG_DAILY_FILED_NOTICE_UNDELIVERED"], "DRAINED"), (
+                        later["monitor_report"], later["exit_code"], later["withheld_reasons"], later["status_outcome"]))
+                self.assertEqual({("SUCCESS", EB, "PENDING"), ("SUCCESS", TN, "PENDING")}, set(self.notification_states()))
+                setattr(self.n8n, attribute, working)
+                for _ in range(2):  # repaired: each email goes out once and the reports are back
+                    repaired = self.run_daily()
+                    self.assertEqual((daily.SUBMIT, []), (repaired["monitor_report"], repaired["withheld_reasons"]))
+                    self.assertEqual(2, len(self.n8n.sent))
 
     def test_undelivered_failure_notice_withholds_the_monitor_report(self) -> None:
         self.n8n.email_up = False

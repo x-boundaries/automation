@@ -18,9 +18,10 @@ retries a seal or a send, and never reads the v4 GMAIL_SEND intents. Drive Verif
 evidence only through `native_bridge.record_remote_listing`.
 
 Failure visibility (C6, docs/native_daily_claude_free.md section 5): the result line says
-`monitor_report: SUBMIT` only when every FAILURE notification this run called for was delivered, no owner
-email of any kind was lost in this run (UNKNOWN or HOLD) and the run itself completed. Otherwise it says WITHHELD, the scheduler script does not run the unchanged monitor
-reporter, and the unchanged n8n monitor raises its one missed-report alert at 14:00 SGT.
+`monitor_report: SUBMIT` only when every FAILURE notification this run called for was delivered, no bill filed
+email that waited before this run still waits, no owner email of any kind was lost in this run (UNKNOWN or
+HOLD) and the run itself completed. Otherwise it says WITHHELD, the scheduler script does not run the unchanged
+monitor reporter, and the unchanged n8n monitor raises its one missed-report alert at 14:00 SGT.
 """
 
 from __future__ import annotations
@@ -361,6 +362,10 @@ def run(cfg: bridge.NativeConfig, adapters: Callable[[], dict], *, client: Any =
     after = _notice_states(cfg)
     if (notify.KIND_FAILURE, "PENDING") in after.values():
         daily.withhold("EG_DAILY_FAILURE_NOTICE_UNDELIVERED")
+    waiting = (notify.KIND_SUCCESS, "PENDING")
+    if any(before.get(nid) == notice == waiting for nid, notice in after.items()):
+        # This run could not send it either. The first run is left out: the next one sends it as a rule.
+        daily.withhold("EG_DAILY_FILED_NOTICE_UNDELIVERED")
     lost = _lost_kinds(before, after)
     if notify.KIND_FAILURE in lost:
         daily.withhold("EG_DAILY_FAILURE_NOTICE_UNCERTAIN")

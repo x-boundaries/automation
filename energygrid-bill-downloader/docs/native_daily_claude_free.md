@@ -13,8 +13,8 @@ checked by Google's SHA-256 and emailed once each, since 26 Dec 2026, 16:04 SGT 
 The Claude task the daily run replaced is deleted. Sections 9 and 10 stay as the record of the switch-over.
 
 **Waiting:** the newer drawing code of the owner email, in n8n only (section 11.2). With the next install (section 11.3):
-two stricter checks of the portal's buttons, the 14:00 email about a lost bill filed email, and the copy without the old
-Claude route.
+two stricter checks of the portal's buttons, the 14:00 email about a bill filed email that is lost or
+still waits, and the copy without the old Claude route.
 
 ## 1. Outcome
 
@@ -289,16 +289,27 @@ Email` workflow (system `ENERGYGRID`), not Telegram: `[ EnergyGrid ] Daily Run R
 subjects since 24 Dec 2026.
 The daily runner keeps that contract true:
 
-- It **submits** the run report (the PowerShell script runs `egmonitor.cmd` once) only when every FAILURE
-  notification this run called for was delivered (SENT) and no email of any kind was lost in this run.
-- It **withholds** the report when, at the end of the run, a FAILURE notification is still undelivered
-  (`EG_DAILY_FAILURE_NOTICE_UNDELIVERED`: n8n email unavailable, probe failed, ceiling reached), or an email
-  became UNKNOWN or HOLD in this run (`EG_DAILY_FAILURE_NOTICE_UNCERTAIN` for a failure,
-  `EG_DAILY_FILED_NOTICE_UNCERTAIN` for a bill filed). It also withholds when the run itself failed (refused acquire, unexpected error, deadline). The unchanged monitor
-  then raises its one missed-report email alert at 14:00 SGT. Nothing else sends a second message for
-  the same run.
-- An undelivered PENDING notification is retried by the next run (it was never sealed), and the report
-  resumes once it is delivered. A bill filed email that still waits does not withhold the report.
+- It **submits** the run report (the PowerShell script runs `egmonitor.cmd` once) only when no notification needs
+  the owner's eye.
+- It **withholds** the report when the run itself failed (refused acquire, unexpected error, deadline), or for one of
+  these reasons at the end of the run:
+
+  | Reason | What it means |
+  |---|---|
+  | `EG_DAILY_FAILURE_NOTICE_UNDELIVERED` | A failure email still waits: n8n email unavailable, probe failed, ceiling reached |
+  | `EG_DAILY_FILED_NOTICE_UNDELIVERED` | A bill filed email already waited when this run began, and this run could not send it either |
+  | `EG_DAILY_FAILURE_NOTICE_UNCERTAIN` | A failure email became UNKNOWN or HOLD in this run |
+  | `EG_DAILY_FILED_NOTICE_UNCERTAIN` | A bill filed email became UNKNOWN or HOLD in this run |
+
+  The unchanged monitor then raises its one missed-report email alert at 14:00 SGT. Nothing else sends a second message
+  for the same run.
+- An undelivered PENDING notification is retried by the next run (it was never sealed), and the report resumes once it
+  is delivered. The first run whose bill filed email has to wait still reports a good day. Every later run is held back
+  while the email waits, so a broken sign-in is told each day until it is repaired.
+- After `EG_DAILY_FILED_NOTICE_UNDELIVERED` the bill is in Drive and its email is safe: nothing is lost. See `probe` in
+  `daily.json`: `EG_DAILY_N8N_UNHEALTHY` means that n8n does not run, `EG_DAILY_EMAIL_PROBE_FAILED` that the workflow
+  `EnergyGrid - Owner Email` is off, or that its Google sign-in has ended or is another account. Once that is repaired,
+  the next run sends the email.
 - UNKNOWN and HOLD are never retried and are told once: the next run reports as usual, with nothing to clear or
   repair. After `EG_DAILY_FILED_NOTICE_UNCERTAIN` the bill is in Drive. Only its email is in doubt: look for the file in
   the folder and for the email in the inbox.
@@ -600,6 +611,7 @@ the plain email.
 
 - Two stricter checks of the portal's buttons. The owner sees no change.
 - A lost bill filed email leads to the 14:00 email (section 5). An email lost before the install is not told again.
+- A bill filed email that still waits after the next run leads to the 14:00 email too, every day until it is out.
 
 They need no install of their own and go live with the next copy of this source, installed beside `83a0762` as before
 (section 10, step 6), with the runner pointed at it. The state and notification files are the same for both.

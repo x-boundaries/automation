@@ -35,8 +35,8 @@ The full contract is [native_daily_claude_free.md](native_daily_claude_free.md).
   Verify listing, exact metadata and the local mirror. md5 or size alone never verify.
   There is no other way to file a bill.
 - Email: optional, at most one attempt per notification through the n8n Owner Email workflow; UNKNOWN and
-  HOLD are never resent. An undelivered or uncertain FAILURE notice withholds the monitor report, so the
-  monitor's 14:00 missed-report alert fires.
+  HOLD are never resent. A lost email, a failure email that waits, or a bill filed email that still waits after the
+  next run withholds the monitor report, so the monitor's 14:00 missed-report alert fires (contract section 5).
 - Never restore the state file, the notification store or the outbox from a backup: the outbox dispatch
   markers and the n8n claim are what stop a second email, and a restore removes protection.
 - Before the first `daily` against the production state, `native_cli daily-preflight` must answer PASS (no
