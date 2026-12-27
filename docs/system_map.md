@@ -83,7 +83,7 @@ Shopify sign-up -> **member sync** (links it to the AutoCount member, or makes a
 | --- | --- | --- |
 | Member sync stops, or cannot reach Shopify or AutoCount | New sign-ups have no AutoCount member | The sync emails its own errors, and the daily health check sees a task that did not run |
 | Sign-up and AutoCount record keyed more than a day apart, or an older member signs up online | The two are not linked, so no tag | The owner, by the missed-match email |
-| Member core paused (now) | No one moves to `MEMBER` by online order | Known; it needs a new start. The daily health check does not watch it yet |
+| Member core paused (now) | No one moves to `MEMBER` by online order | Known; its new start is done (26 Dec 2026), and it waits for the owner's OK to upgrade the first members. The daily health check does not watch it yet |
 | Member removals fails | An expired member stays `MEMBER` | The daily health check |
 | Member tags stops | Tags go out of date; the birthday tag does not change with the month | The daily health check |
 
