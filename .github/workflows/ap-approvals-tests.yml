@@ -26,8 +26,6 @@ on:
       - "tests/test_autocount_purchase_documents.py"
       - "n8n-workflows/consignment_invoice_check.workflow.json"
       - "tests/test_consignment_invoice_check_workflow.py"
-      # Its call of Save Queue File is checked against the fields that one declares.
-      - "n8n-workflows/stock_bill_drafts.workflow.json"
       - "n8n-workflows/accounts_notice_email.workflow.json"
       - "n8n-workflows/ops_alert_email.workflow.json"
       - "autocount-ap-poster/xb_ap_poster.py"

@@ -355,7 +355,7 @@ class GeneratedCodeTests(unittest.TestCase):
 
     def test_ci_runs_on_every_file_these_tests_read(self) -> None:
         ci = (ROOT / ".github" / "workflows" / "ap-approvals-tests.yml").read_text(encoding="utf-8")
-        for path in (*NEW_EXPORTS, CONSIGN, STOCK_DRAFTS, ACCOUNTS, OPS, GENERATOR, WF / "shared" / "xb_ap_approvals.js",
+        for path in (*NEW_EXPORTS, CONSIGN, ACCOUNTS, OPS, GENERATOR, WF / "shared" / "xb_ap_approvals.js",
                      ROOT / "tests" / "test_ap_approvals_workflows.py", ROOT / "tests" / "test_consignment_invoice_check_workflow.py",
                      ROOT / "docs" / "ap_approvals.md", ROOT / "autocount-ap-poster" / "xb_ap_poster.py",
                      ROOT / "tests" / "test_autocount_ap_poster.py"):
@@ -3195,6 +3195,7 @@ class CalledFieldsTests(unittest.TestCase):
 
     CALLED = {"REPLACE_WITH_AP_APPROVALS_ADD_ROW_WORKFLOW_ID": ADD, "REPLACE_WITH_AP_APPROVALS_SAVE_QUEUE_FILE_WORKFLOW_ID": SAVE}
     # The invoice reader's request is not here: no workflow sends it yet. bill_request() is its shape.
+    # Save Reading is also checked by tests/test_stock_bills_workflows.py, which CI runs when its workflow changes.
     CALLS = {(CONSIGN, "Add Approval Row", ADD), (ADD, "Save Pending File", SAVE), (SYNC, "Save Queue File", SAVE),
              (STOCK_DRAFTS, "Save Reading", SAVE)}
 
