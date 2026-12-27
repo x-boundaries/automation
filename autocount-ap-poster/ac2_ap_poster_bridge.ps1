@@ -71,6 +71,8 @@ $script:XbApLineKeys = @("pc_doc_key", "pc_doc_no", "pc_dtl_key", "item_code", "
 $script:XbApCancelKeys = @("book", "doc_key", "doc_no", "ref_no2")
 # Must equal MAX_LINES in xb_ap_poster.py.
 $script:XbApMaxLines = 400
+# Must equal MAX_CHARGES there.
+$script:XbApMaxCharges = 20
 # AutoCount 2.2's TransferFrom name of each source document the bridge may take lines from.
 $script:XbApTransferFromNames = @{ PG = "PurchaseConsignment"; GR = "GoodsReceiveNote" }
 $script:XbApProbeMethods = @("Create", "AddNew", "Edit", "View", "CancelDocument", "Save", "PartialTransfer", "FullTransfer", "AddPartialTransferRow", "SetPartialTransfer")
@@ -523,7 +525,7 @@ function Assert-XbApFigures {
     foreach ($name in @("tax_total", "total", "limit")) { if ([string]$Figures.$name -cnotmatch '^[0-9]{1,12}(\.[0-9]{1,2})?$') { throw $bad } }
     if ([decimal]$Figures.total -le 0 -or [decimal]$Figures.limit -gt 5) { throw $bad }
     $charges = @($Figures.charges)
-    if ($charges.Count -gt 2) { throw $bad }  # freight and one other
+    if ($charges.Count -gt $script:XbApMaxCharges) { throw $bad }
     foreach ($charge in $charges) {
         [void](ConvertTo-XbApRecord -Raw $charge -Names $script:XbApChargeKeys -Code $bad)
         if ($charge.item_code -isnot [string] -or $charge.item_code -cnotmatch '^\S(.{0,28}\S)?$') { throw $bad }

@@ -485,6 +485,11 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(self.harness("stock_no_figures", "post", request(self.fence, stock_payload()))[1]["error"], "sdk_surface_figures_unknown")
         self.assertFalse(self.claim().exists())
 
+    def test_the_bridge_takes_as_many_charges_as_the_poster_reads(self):
+        charge = {"item_code": "X-FREIGHT", "uom": "UNIT", "amount": "8"}
+        payload = stock_payload({"charges": [charge] * ap.MAX_CHARGES, "total": str(82.5 + 8 * ap.MAX_CHARGES)})
+        self.assertEqual(self.harness("stock_ok", "post", request(self.fence, payload))[0], 0)
+
     def test_a_malformed_stock_request_is_refused(self):
         charge = {"item_code": "X-FREIGHT", "uom": "UNIT", "amount": "8"}
         without = {k: v for k, v in stock_payload().items() if k != "figures"}
@@ -492,7 +497,7 @@ class BridgeTests(unittest.TestCase):
                  stock_payload({"tax_code": "ZR"}), stock_payload({"currency": "usd"}), stock_payload({"rate": "0"}), stock_payload({"rate": "-1"}),
                  stock_payload({"inclusive": "false"}), stock_payload({"total": "0"}), stock_payload({"limit": "5.01"}), stock_payload({"tax_total": "-1"}),
                  stock_payload({"charges": [dict(charge, amount="-8")]}), stock_payload({"charges": [dict(charge, item_code=" ")]}),
-                 stock_payload({"charges": [charge] * 3}), stock_payload({"charges": [dict(charge, x=1)]})]
+                 stock_payload({"charges": [charge] * (ap.MAX_CHARGES + 1)}), stock_payload({"charges": [dict(charge, x=1)]})]
         for number, payload in enumerate(cases):
             with self.subTest(case=number):
                 code, out = self.harness("stock_ok", "post", request(self.fence, payload))

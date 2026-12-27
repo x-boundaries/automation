@@ -158,6 +158,7 @@ BRIDGE_DETAIL_RES = {
 MONEY_TOLERANCE = Decimal("0.01")
 TOTAL_TOLERANCE = Decimal("0.05")
 MAX_LINES = 400  # must equal XbApMaxLines in ac2_ap_poster_bridge.ps1
+MAX_CHARGES = 20  # must equal XbApMaxCharges there
 BRIDGE_ASSEMBLIES = ("AutoCount.dll", "AutoCount.Invoicing.dll", "AutoCount.Purchase.dll")
 
 EXIT_OK = 0
@@ -712,7 +713,7 @@ def parse_stock_approved(raw: Mapping[str, Any], file_row_id: str) -> StockAppro
     keys = [line.line_key for line in lines if line.line_key is not None]
     if len(set(keys)) != len(keys):
         raise PosterError("approval_line_twice")
-    if not isinstance(payload["charges"], list) or len(payload["charges"]) > 20 \
+    if not isinstance(payload["charges"], list) or len(payload["charges"]) > MAX_CHARGES \
             or not all(isinstance(c, dict) and set(c) == {"kind", "amount"} and c["kind"] in CHARGE_KINDS for c in payload["charges"]):
         raise PosterError("approval_charges_invalid")
     charges = tuple(Charge(c["kind"], _dec(c["amount"], MONEY_RE, "approval_charges_invalid")) for c in payload["charges"])
@@ -1478,7 +1479,7 @@ def preview_report(answer: Mapping[str, Any]) -> dict[str, Any]:
              for name, rule in PREVIEW_FIGURE_RES.items()} if isinstance(figures, dict) else None
     return {"ok": answer.get("ok") is True and header_ok and problem is None, "header_ok": header_ok,
             "problem": bridge_detail(problem) if isinstance(problem, dict) else None,
-            "rows_expected": _small_int(answer.get("rows_expected"), MAX_LINES), "rows_found": _small_int(answer.get("rows_found"), 9999),
+            "rows_expected": _small_int(answer.get("rows_expected"), MAX_LINES + MAX_CHARGES), "rows_found": _small_int(answer.get("rows_found"), 9999),
             "source_columns": columns, "rows": rows, **({"figures": shown} if shown else {})}
 
 
