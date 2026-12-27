@@ -252,6 +252,49 @@ class Saving(unittest.TestCase):
         self.assertEqual(r, ["look", None, None, 0])
 
 
+class WhatTheHubCompares(unittest.TestCase):
+    """The typed targets in the Hub's own pace figures (hub_metrics.js), on its made-up sales of January to 15 March 2027."""
+
+    def pace(self, cells, picked=("esales",)):
+        fx = json.loads((ROOT / "tests" / "fixtures" / "hub_metrics.fake.fixture").read_text(encoding="utf-8"))["pace"]
+        return js("""const rows = HEAD.slice(); Object.keys(x.cells).forEach((c) => { for (let m = 1; m <= 12; m++) if (x.cells[c][m - 1] !== null) rows.push(["2027", String(m), c, x.cells[c][m - 1], "none", "u", "", ""]); });
+          const model = H.parseItemDays(x.fx.item_days), feed = H.parseMarginFeed(x.fx.feed), rest = H.groupOptions(model).filter((k) => ["esales", "shopify", "mg", "jbm"].indexOf(k) < 0);
+          const s = T.toSupplied(T.read(rows), 2027, rest); return { b: H.budgetPace(model, s, { asOfMonth: "2027-03", channels: x.picked }), t: H.targetPace(feed, s, { platform: "Shopee", asOfMonth: "2027-03" }), s,
+            table: H.reportTables(H.monthlyReport(feed, "2027-03", { model, supplied: s })).tables.filter((t) => t.key === "pace")[0] };""", {"cells": cells, "fx": fx, "picked": list(picked)}, hm=True)
+
+    def test_the_figure_for_both_goes_before_the_two_parts(self):
+        self.assertEqual(self.pace({"Shopee": ["1000.00"] * 12, "Lazada": ["500.00"] * 12})["b"]["plan"], 12 * 150000)
+        r = self.pace({"Shopee": ["1000.00"] * 12, "Lazada": ["500.00"] * 12, "Shopee + Lazada": ["1700.00"] * 12})
+        self.assertEqual((r["b"]["plan"], r["t"]["plan"]), (12 * 170000, 1200000), "and Shopee keeps a target of its own beside it")
+        self.assertEqual(r["b"]["label"], "Manual figure: Sales targets page")
+        self.assertEqual([x["label"] for x in r["table"]["rows"]], ["Target (Shopee + Lazada)", "Target (Shopee)"])
+        self.assertRegex(r["table"]["rows"][0]["cells"][0], r"^Actual to date .* expected to date: (ahead|behind) by ")
+        self.assertEqual(r["table"]["title"], "3. Sales targets")
+
+    def test_a_missing_month_is_named_and_nothing_is_compared(self):
+        r = self.pace({"Shopee": ["1000.00"] * 12, "Lazada": ["500.00"] * 6 + [None] + ["500.00"] * 5})
+        self.assertEqual((r["b"]["state"], r["b"]["text"]), ("none", "Not shown: no target typed for Shopee + Lazada in Jul 2027."))
+        self.assertIn(r["t"]["state"], ("ahead", "behind"), "Shopee has every month")
+
+    def test_mg_store_and_shopify_together_or_each_on_its_own(self):
+        both, one = "MG store + Shopify", ["1.00"] * 12
+        self.assertEqual(self.pace({both: ["3000.00"] * 12}, ("mg", "shopify"))["b"]["plan"], 3600000)
+        self.assertEqual(self.pace({both: ["3000.00"] * 12}, ("mg",))["b"]["text"], "No target typed yet for MG store.")
+        self.assertEqual(self.pace({both: ["3000.00"] * 12, "MG store": one, "Shopify": one}, ("mg", "shopify"))["b"]["plan"], 3600000)
+        self.assertEqual(self.pace({both: ["3000.00"] * 6 + [None] * 6, "MG store": one, "Shopify": one}, ("mg",))["b"]["plan"], 1200)
+        self.assertEqual(self.pace({both: ["3000.00"] * 6 + [None] * 6, "Shopify": one}, ("mg", "shopify"))["b"]["text"], "Not shown: no target typed for MG store + Shopify in Jul to Dec 2027.")
+
+    def test_a_year_without_a_target_is_as_today(self):
+        self.assertIsNone(js("return T.toSupplied(T.read(x), 2028, ['rest']);", FIXTURE["rows"]))
+        gone = js("return T.toSupplied(T.read(HEAD.concat([['2027','1','Shopee','5.00','none','','',''],['2027','1','Shopee','none','5.00','','','']])), 2027, []);")
+        self.assertIsNone(gone, "a target that was taken away is none")
+
+    def test_what_ask_claude_reads(self):
+        r = js("return T.askView(T.read(x), 2027, (ym) => (ym === '2027-01' ? 4975000 : null));", FIXTURE["rows"])
+        self.assertEqual(r["months"][0], {"month": "2027-01", "targets": {"MG store + Shopify together": 30500, "JBM store": 1000, "Shopee": 40000, "Lazada": 20000, "Wholesale and other": 8000}, "total_target": 99500, "net_sales_so_far": 49750})
+        self.assertEqual((r["months"][6]["total_target"], r["months"][6]["net_sales_so_far"]), (None, None))
+
+
 class Years(unittest.TestCase):
     def test_newest_year_first_and_the_year_with_targets_opens(self):
         code = """const at = (now, rows) => { const p = new Person(new Sheet(HEAD), "A", { now: () => now }); p.d.put(HEAD.concat(rows)); return [p.d.years(), p.d.state.year]; };

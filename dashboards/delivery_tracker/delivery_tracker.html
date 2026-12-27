@@ -8,7 +8,7 @@
    orders and lets several people enter expected dates. It reads the hourly order file from the AC2 stock folder
    through the viewer's own Google Drive connector, and the dates from the `Expected deliveries` Sheet through the
    viewer's own Google Sheets connector. It only ever adds rows to that Sheet. No Sheet id, order or vendor is kept
-   in this file. The rules are in dashboards/shared/xb_deliveries.js. Before publishing, fill the EMBED lines with
+   in this file. The rules are in dashboards/shared/xb_deliveries.js, the calls to the Sheet in dashboards/shared/xb_sheet.js. Before publishing, fill the EMBED lines with
    scripts/dashboard_embed.py. */
 /* Colours and fonts from the private XB brand guide (Drive). Change them there first. */
 :root {
