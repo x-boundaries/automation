@@ -1,10 +1,6 @@
 """Claude-free daily run (#226 V3 G1): offline end-to-end tests through the real Core boundaries.
 
-`FakeN8n` plays the two loopback n8n workflows (Drive Verify and Owner Email) and Google: a cloud
-folder that Drive for desktop fills from the synced folder when the run waits, Google's own
-sha256Checksum (available or not yet), and a mailer with the workflow's Data Table claim. It renders
-messages from its own copy of the templates, so a drift from native_notify.message_for is caught by the
-render digest. `FakeClock` makes every wait instant. Synthetic data only; no network, n8n or Google.
+n8n, Google and the clock are the fakes of `fixtures.synthetic_n8n`. Synthetic data only.
 """
 
 from __future__ import annotations
@@ -29,196 +25,15 @@ from energygrid_bill_downloader.errors import ConfigError
 from energygrid_bill_downloader.native_bridge import NativeRefusal
 from energygrid_bill_downloader.state import StateV4Store
 
-from test_native_bridge import EB, FLAT, RECIPIENT, REPO_ROOT, SENDER, TN, FailingAdapter, NativeBridgeBase
+from fixtures.synthetic_n8n import EB, FLAT, READER, TN
+from test_native_bridge import REPO_ROOT, FailingAdapter, NativeBridgeBase
 
-READER = "reader@example.com"
-PREFIX = "EnergyGrid UAT"
-LABELS = {EB: "EB Bill", TN: "Tenant Bill"}
 MONITOR = REPO_ROOT / "n8n-workflows" / "energygrid_local_failure_monitor" / "energygrid_monitor_report.py"
 
 
-def render(prefix: str, request: dict) -> tuple[str, str]:
-    """The Owner Email workflow's own templates (independent of native_notify.message_for)."""
-    label = LABELS[request["stream"]]
-    if request["kind"] == "SUCCESS":
-        return (f"{prefix}: {label} processed - {request['display_filename']}",
-                f"EnergyGrid processed a new {label}.\nFile: {request['display_filename']}\n"
-                f"Google Drive: https://drive.google.com/file/d/{request['drive_file_id']}/view\n")
-    if request["status_text"] == "HOLD_RELEASED_NO_DISPATCH":
-        return (f"{prefix}: {label} hold released - {request['support_ref']}",
-                f"An operator released a held {label} upload that was never sent to Google Drive.\n"
-                f"File: {request['display_filename']}\nStatus: {request['status_text']}\n"
-                f"Reference: {request['support_ref']}\nThe next scheduled run tries it again; it is never uploaded "
-                "twice. Check the EnergyGrid status report.\n")
-    return (f"{prefix}: {label} needs attention - {request['support_ref']}",
-            f"EnergyGrid could not complete the {label} stream.\nStatus: {request['status_text']}\n"
-            f"Reference: {request['support_ref']}\nUncertain uploads are never retried automatically. "
-            "Check the EnergyGrid status report.\n")
-
-
-class FakeN8n:
-    """Drive Verify + Owner Email + Google, in memory."""
-
-    def __init__(self, test: "DailyBase") -> None:
-        self.test = test
-        self.cloud: dict[str, dict] = {}
-        self.counter = 0
-        self.healthy = True
-        self.verify_up = True
-        self.email_up = True
-        self.sha_ready = True
-        self.sync_enabled = True
-        self.sync_after_waits = 1
-        self.waits = 0
-        self.reader = READER
-        self.sender = SENDER
-        self.recipient = RECIPIENT
-        self.prefix = PREFIX
-        self.email_mode = "OK"
-        self.claims: dict[str, str] = {}
-        self.sent: list[dict] = []
-        self.verify_calls = 0
-        self.tamper = None
-
-    def _id(self, prefix: str) -> str:
-        self.counter += 1
-        return f"{prefix}{self.counter:012d}"
-
-    # -- Google Drive --------------------------------------------------------
-    def put(self, name: str, data: bytes | None, **extra) -> str:
-        file_id = self._id("CLOUDFILE")
-        self.cloud[file_id] = {"name": name, "parents": [FLAT], "mimeType": "application/pdf", "bytes": data, **extra}
-        return file_id
-
-    def sync(self) -> None:
-        """Drive for desktop: upload every final-named local file the cloud folder does not have yet."""
-        names = {row["name"] for row in self.cloud.values()}
-        for path in sorted((self.test.root / "sync").iterdir()):
-            if path.name.startswith(".eg-stage-") or path.name in names:
-                continue
-            self.put(path.name, path.read_bytes())
-
-    def on_wait(self) -> None:
-        self.waits += 1
-        if self.sync_enabled and self.waits >= self.sync_after_waits:
-            self.sync()
-
-    def _file(self, file_id: str, row: dict) -> dict:
-        item = {"id": file_id, "name": row["name"], "mimeType": row["mimeType"], "parents": list(row["parents"]),
-                "trashed": row.get("trashed", False)}
-        if row.get("shortcut"):
-            item["shortcutDetails"] = {"targetId": "TARGETFILE000001"}
-        if row["bytes"] is not None:
-            item["size"] = str(len(row["bytes"]))
-            item["md5Checksum"] = hashlib.md5(row["bytes"]).hexdigest()
-            if self.sha_ready and not row.get("no_sha"):
-                item["sha256Checksum"] = hashlib.sha256(row["bytes"]).hexdigest()
-        return item
-
-    def verify(self, doc: dict) -> loopback.Answer:
-        self.verify_calls += 1
-        if not self.verify_up:
-            return loopback.Answer(loopback.NOT_SENT, support_ref="EG_N8N_UNREACHABLE")
-        if set(doc) != {"schema", "nonce"} or doc["schema"] != bridge.LISTING_REQUEST_SCHEMA:
-            return loopback.Answer(loopback.HTTP_STATUS, status=422, body={"outcome": "REFUSED"})
-        files = [self._file(key, row) for key, row in self.cloud.items()
-                 if FLAT in row["parents"] and not row.get("trashed")]
-        body = {"schema": bridge.LISTING_RESPONSE_SCHEMA, "nonce": doc["nonce"], "folder_id": FLAT,
-                "reader_account": self.reader, "complete": True, "pages": 1, "incomplete_search": False,
-                "next_page_token_present": False, "files": files}
-        if self.tamper is not None:
-            self.tamper(body)
-        return loopback.Answer(loopback.OK, status=200, body=body)
-
-    # -- Owner Email -----------------------------------------------------------
-    def email(self, doc: dict) -> loopback.Answer:
-        if not self.email_up:
-            return loopback.Answer(loopback.NOT_SENT, support_ref="EG_N8N_UNREACHABLE")
-        schema = notify.EMAIL_RESPONSE_SCHEMA
-        if doc.get("mode") == "PROBE":
-            return loopback.Answer(loopback.OK, status=200, body={
-                "schema": schema, "mode": "PROBE", "nonce": doc["nonce"], "ready": True, "sender_account": self.sender,
-                "recipient_sha256": hashlib.sha256(self.recipient.lower().encode()).hexdigest()})
-        ids = {"notification_id": doc["notification_id"], "dispatch_id": doc["dispatch_id"]}
-        subject, body = render(self.prefix, doc)
-        if hashlib.sha256(f"{subject}\n{body}".encode()).hexdigest() != doc["render_sha256"]:
-            return loopback.Answer(loopback.HTTP_STATUS, status=422, body={
-                "schema": schema, "mode": "SEND", **ids, "outcome": "REFUSED", "reason": "EG_EMAIL_RENDER_MISMATCH"})
-        if doc["notification_id"] in self.claims:
-            return loopback.Answer(loopback.HTTP_STATUS, status=409, body={
-                "schema": schema, "mode": "SEND", **ids, "outcome": "DUPLICATE"})
-        self.claims[doc["notification_id"]] = "CLAIMED"
-        if self.email_mode == "GMAIL_ERROR":
-            return loopback.Answer(loopback.HTTP_STATUS, status=502, body={
-                "schema": schema, "mode": "SEND", **ids, "outcome": "SEND_UNCERTAIN"})
-        message_id = self._id("MSG")
-        self.sent.append({"to": self.recipient, "subject": subject, "body": body, "message_id": message_id})
-        if self.email_mode == "TIMEOUT":
-            return loopback.Answer(loopback.SENT_UNCERTAIN, support_ref="EG_N8N_TRANSPORT_UNCERTAIN")
-        if self.email_mode == "CRASH":
-            raise KeyboardInterrupt("simulated crash after the send")
-        return loopback.Answer(loopback.OK, status=200, body={
-            "schema": schema, "mode": "SEND", **ids, "outcome": "SENT", "message_id": message_id})
-
-    # -- client interface --------------------------------------------------------
-    def health(self) -> bool:
-        return self.healthy
-
-    def post(self, path: str, document: dict, timeout: int) -> loopback.Answer:
-        document = json.loads(json.dumps(document))
-        if path == loopback.VERIFY_PATH:
-            return self.verify(document)
-        if path == loopback.EMAIL_PATH:
-            return self.email(document)
-        raise AssertionError(path)
-
-    def successes(self) -> list[dict]:
-        return [m for m in self.sent if " processed - " in m["subject"]]
-
-    def failures(self) -> list[dict]:
-        return [m for m in self.sent if " needs attention - " in m["subject"]]
-
-
-class FakeClock:
-    def __init__(self, test: "DailyBase") -> None:
-        self.test = test
-        self.slept = 0.0
-
-    def now_ms(self) -> int:
-        return self.test.tick()
-
-    def local_now(self) -> datetime:
-        return datetime.fromtimestamp(self.test.clock / 1000)
-
-    def sleep(self, seconds: float) -> None:
-        self.slept += seconds
-        self.test.clock += int(seconds * 1000)
-        self.test.n8n.on_wait()
-
-
 class DailyBase(NativeBridgeBase):
-    folders = {EB: FLAT, TN: FLAT}
-    window, poll, deadline = 20, 60, 75
-
-    def make_config(self, **changes) -> bridge.NativeConfig:
-        sync = self.root / "sync"
-        sync.mkdir(exist_ok=True)
-        token = self.root / "token.txt"
-        token.write_text("t" * 40, encoding="utf-8")
-        drive = bridge.NativeDriveSettings(account="uat@example.com", folder_ids=dict(self.folders),
-                                           mode=bridge.DRIVE_LOCAL_SYNC, sync_folders={EB: sync, TN: sync})
-        settings = bridge.NativeDailySettings(
-            runs_root=self.root / "runs", drive_reader_account=READER, n8n_port=5678, token_file=token,
-            header_name="X-EnergyGrid-Monitor-Key", verify_window_minutes=self.window,
-            verify_poll_seconds=self.poll, run_deadline_minutes=self.deadline)
-        values = dict(drive=drive, daily=settings)
-        values.update(changes)
-        return super().make_config(**values)
-
     def setUp(self) -> None:
         super().setUp()
-        self.n8n = FakeN8n(self)
-        self.fake_clock = FakeClock(self)
         # Each run is a later wall-clock run (the run folder is named after local time).
         self.clock = int(datetime(2026, 10, 20, 11, 30).timestamp() * 1000)
 
@@ -497,6 +312,27 @@ class TurnOrderTests(DailyBase):
         self.assertNotEqual("VERIFIED", seen[-1][0], "the EB bill stays stuck in this case")
         self.assertEqual("VERIFIED", seen[1][1], "the Tenant bill gets its turn on the next day")
 
+    def test_the_second_look_starts_after_the_bill_type_whose_turn_was_last(self) -> None:
+        """Both bills are written, and the run ended before it could record either of them."""
+        for last, first in ((TN, EB), (EB, TN)):
+            with self.subTest(last_turn=last):
+                self.restart()
+                if last == EB:  # an EB bill filed earlier: the Tenant bill then goes before the next EB bill
+                    self.run_daily(self.adapters({EB: [("EB Invoice 0001.pdf", "2026-08-01")], TN: []}))
+                self.acquire()
+                sealed = []
+                for _ in (EB, TN):
+                    step = self.next()
+                    self.assertEqual("SEALED", self.host.seal(step["intent_id"])["outcome"])
+                    sealed.append(step["stream"])
+                self.assertEqual([first, last], sealed)
+                self.n8n.sync()
+                look = self.next()
+                while look["outcome"] == "NOTIFY_DRAFT":
+                    self.host.notify_step(look)
+                    look = self.next()
+                self.assertEqual(("DRIVE_RECONCILE_PENDING", first), (look["outcome"], look["stream"]))
+
 
 class RemotePolicyTests(DailyBase):
     def test_host_attested_evidence_is_refused_under_the_daily_config(self) -> None:
@@ -506,45 +342,6 @@ class RemotePolicyTests(DailyBase):
         with self.assertRaises(NativeRefusal) as caught:
             self.call(bridge.drive_seal, intent, evidence)
         self.assertEqual("EG_DRIVE_REMOTE_VERIFY_REQUIRED", caught.exception.support_ref)
-
-    def test_latched_state_refuses_the_claude_bridge_paths_under_any_config(self) -> None:
-        self.run_daily(self.adapters({EB: [("EB Invoice 0001.pdf", "2026-08-01")], TN: []}))
-        self.cfg = self.classic_cfg()
-        self.assertTrue(bridge.remote_required(self.cfg))
-        self.acquire(self.adapters({EB: [("EB Invoice 0002.pdf", "2026-09-01")], TN: []}))
-        step = self.next()
-        self.assertEqual("DRIVE_PRECHECK", step["outcome"])
-        evidence = {"folder_id": FLAT, "title": step["display_filename"], "query": step["precheck_query"],
-                    "complete": True, "matches": []}
-        refusals = {
-            "drive-seal": lambda: self.call(bridge.drive_seal, step["intent_id"], evidence),
-            "drive-readback": lambda: self.readback(step["intent_id"], "DRIVEFILE000000000001", "QUJD"),
-            "notify-seal": lambda: self.notify(lambda store: notify.seal(store, self.cfg, "egn-" + "1" * 32,
-                                                                         "DRAFT1", self.now_iso())),
-        }
-        for name, action in refusals.items():
-            with self.subTest(command=name), self.assertRaises(NativeRefusal) as caught:
-                action()
-            self.assertIn(caught.exception.support_ref, ("EG_DRIVE_REMOTE_VERIFY_REQUIRED", "EG_DAILY_READBACK_DISABLED",
-                                                         "EG_DAILY_GMAIL_DRAFT_PATH_DISABLED"))
-
-    def test_backfill_is_refused_once_latched(self) -> None:
-        self.run_daily()
-        path = self.root / "native.json"
-        raw = {"schema": bridge.NATIVE_CONFIG_SCHEMA}
-        from energygrid_bill_downloader import native_cli
-
-        args = native_cli.build_parser().parse_args(["backfill-run", "--config", str(path), "--drive-evidence",
-                                                     str(path), "--max", "1"])
-        original = native_cli._load_config
-        native_cli._load_config = lambda _path: self.classic_cfg()
-        try:
-            with self.assertRaises(NativeRefusal) as caught:
-                native_cli._dispatch(args)
-        finally:
-            native_cli._load_config = original
-        self.assertEqual("EG_DAILY_BACKFILL_DISABLED", caught.exception.support_ref)
-        self.assertTrue(raw)
 
 
 class PostLatchRecoveryTests(DailyBase):
@@ -799,30 +596,13 @@ class OwnerEmailTests(DailyBase):
         self.assertEqual({"UNKNOWN"}, {state for _k, _s, state in self.notification_states()})
 
     def test_historic_sent_notifications_are_never_resent_after_the_switch(self) -> None:
-        # Classic Claude-bridge history first (Gmail drafts), then the daily run on the same state.
-        classic = self.classic_cfg()
-        self.cfg = classic
+        # The state as the Claude route left it: both bills filed, both emails sent from a Gmail draft.
         self.acquire()
-        host_cfg = self.make_config(daily=None)
-        self.assertIsNone(host_cfg.daily)
-        for _ in range(8):
-            step = self.next()
-            if step["outcome"] == "DRIVE_PRECHECK":
-                evidence = {"folder_id": step["folder_id"], "title": step["display_filename"], "complete": True,
-                            "query": step["precheck_query"], "matches": []}
-                sealed = self.call(bridge.drive_seal, step["intent_id"], evidence)
-                self.assertEqual("SEALED", sealed["outcome"])
-                self.n8n.sync()
-                found = [k for k, r in self.n8n.cloud.items() if r["name"] == step["display_filename"]][0]
-                meta = {"id": found, "title": step["display_filename"], "parentId": FLAT,
-                        "mimeType": "application/pdf", "fileSize": str(step["byte_size"])}
-                self.call(bridge.drive_record, step["intent_id"], {"outcome": "CREATED", "file": meta})
-            elif step["outcome"] == "NOTIFY_DRAFT":
-                self.host.notify_step(step)
-            else:
-                break
-        self.assertEqual(2, len(self.host.sent))
-        self.cfg = self.make_config()
+        for _ in (EB, TN):
+            self.host.drive_step(self.next())
+        with notify.NotificationStore(notify.store_path(self.cfg)) as store, store.write() as connection:
+            connection.execute("UPDATE notification SET state='SENT', draft_id='GMAILDRAFT1', message_id='GMAILMESSAGE1'")
+        self.assertEqual({("SUCCESS", EB, "SENT"), ("SUCCESS", TN, "SENT")}, set(self.notification_states()))
         result = self.run_daily()
         self.assertEqual([], self.n8n.sent, "historic SENT notices are never sent again")
         self.assertEqual(daily.SUBMIT, result["monitor_report"])
@@ -933,8 +713,6 @@ class DailyConfigTests(unittest.TestCase):
         from test_native_bridge import ConfigTests
 
         raw = ConfigTests().raw(root)
-        raw["drive"] = {"account": "uat@example.com", "folder_ids": {EB: FLAT, TN: FLAT}, "mode": "LOCAL_SYNC",
-                        "sync_folders": {EB: str(root / "sync"), TN: str(root / "sync")}}
         raw["daily"] = {
             "schema": bridge.DAILY_SCHEMA, "runs_root": str(root / "runs"), "drive_reader_account": READER,
             "n8n": {"port": 5678, "token_file": str(root / "token.txt"), "header_name": "X-EnergyGrid-Monitor-Key"},

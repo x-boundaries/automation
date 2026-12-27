@@ -10,7 +10,7 @@ import unittest
 from energygrid_bill_downloader import native_backfill as backfill
 from energygrid_bill_downloader import native_bridge as bridge
 from energygrid_bill_downloader.native_bridge import NativeRefusal
-from test_native_bridge import EB, FLAT, TN, NativeBridgeBase, pdf
+from test_claude_route import EB, FLAT, TN, NativeBridgeBase, pdf
 
 EB_HISTORY = [("EB Invoice 0001.pdf", "2026-06-01"), ("EB Invoice 0002.pdf", "2026-07-01"),
               ("EB Invoice 0003.pdf", "2026-08-01"), ("EB Invoice 0004.pdf", "2026-09-01")]
