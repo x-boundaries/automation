@@ -15,6 +15,7 @@ import tempfile
 import unittest
 from datetime import datetime
 from pathlib import Path
+from unittest import mock
 
 from energygrid_bill_downloader import n8n_loopback as loopback
 from energygrid_bill_downloader import native_bridge as bridge
@@ -128,22 +129,21 @@ class GoogleVerificationTests(DailyBase):
     def test_late_sync_stays_pending_then_verifies_next_run_without_a_reseal(self) -> None:
         self.n8n.sync_enabled = False
         first = self.run_daily()
-        self.assertEqual(["DISPATCHED", "PENDING"], self.drive_states())
+        self.assertEqual(["DISPATCHED", "DISPATCHED"], self.drive_states())
         steps = self.run_json(first, "daily.json")["steps"]
         self.assertIn("EG_DAILY_DRIVE_SYNC_PENDING", [s.get("support_ref") for s in steps])
         # The poll window is bounded in minutes, well inside the deadline.
-        self.assertLessEqual(self.fake_clock.slept, self.window * 60)
-        # In flight is BLOCKED; the next run raises the UNKNOWN incident by email.
+        self.assertLessEqual(self.fake_clock.slept, 2 * self.window * 60)
+        # In flight is BLOCKED; the next run looks again before it tells the owner anything.
         self.assertEqual("BLOCKED", first["status_outcome"])
         self.n8n.sync_enabled = True
         self.n8n.sync()
         drive_before, _ = self.dispatches()
         second = self.run_daily()
         self.assertEqual(["VERIFIED", "VERIFIED"], self.drive_states())
-        self.assertEqual(drive_before + 1, self.dispatches()[0], "only the Tenant bill is newly sealed")
+        self.assertEqual(drive_before, self.dispatches()[0], "nothing is sealed again")
         self.assertEqual(1, sum(1 for row in self.n8n.cloud.values() if " EB Bill " in row["name"]))
-        # The earlier lost receipt raised one UNKNOWN incident (POST_SHIP noise), delivered once.
-        self.assertEqual(1, len(self.n8n.failures()))
+        self.assertEqual([], self.n8n.failures(), "both arrived in the meantime: no false alarm")
         self.assertEqual(2, len(self.n8n.successes()))
         self.assertEqual(daily.SUBMIT, second["monitor_report"])
 
@@ -291,6 +291,144 @@ class GoogleVerificationTests(DailyBase):
         self.assertEqual("EG_DRIVE_LISTING_TAMPERED", caught.exception.support_ref)
 
 
+class WaitingUploadTests(DailyBase):
+    """Row #244:54: an upload that is written but not yet recorded waits for Google. It is checked at every run
+    beside the other bill type's, and the owner hears once of one that still waits at the next day's run."""
+
+    EB_NAME = "SEP 2026 - EnergyGrid - EB Bill - EB Invoice 0002.pdf"
+    TN_NAME = "SEP 2026 - EnergyGrid - Tenant Bill - TN Invoice 0002.pdf"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.without_sha: set[str] = set()  # the files Google gives no SHA-256 for
+
+        def strip(body: dict) -> None:
+            for item in body["files"]:
+                if item["name"] in self.without_sha:
+                    item.pop("sha256Checksum", None)
+        self.n8n.tamper = strip
+
+    def day(self, adapters=None) -> tuple[dict, list[tuple]]:
+        """One run: its result and (step, outcome, stream) of every Drive step in it."""
+        result = self.run_daily(adapters)
+        steps = self.run_json(result, "daily.json")["steps"]
+        return result, [(s["step"], s["outcome"], s["stream"]) for s in steps if "stream" in s and s["step"] != "next"]
+
+    def test_an_upload_that_never_gets_its_sha256_does_not_hide_the_other_one(self) -> None:
+        for stuck, other, stuck_name, other_name in ((EB, TN, self.EB_NAME, self.TN_NAME),
+                                                     (TN, EB, self.TN_NAME, self.EB_NAME)):
+            with self.subTest(stuck=stuck):
+                self.restart()
+                self.clock = int(datetime(2026, 10, 20, 11, 30).timestamp() * 1000)
+                self.without_sha.update((stuck_name, other_name))
+                for _ in range(3):
+                    self.day()
+                for _ in range(3):  # each day both get their look, whichever stands first
+                    _result, steps = self.day()
+                    self.assertEqual({("drive-await", "SYNC_PENDING", EB), ("drive-await", "SYNC_PENDING", TN)}, set(steps))
+                    self.assertEqual(2, len(steps), "one look each")
+                self.without_sha.discard(other_name)
+                _result, steps = self.day()
+                self.assertIn(("drive-record", "VERIFIED", other), steps)
+                self.assertIn(("drive-await", "SYNC_PENDING", stuck), steps)
+                self.assertEqual([other_name], [m["subject"].split(" - ", 1)[1] for m in self.n8n.successes()])
+                self.assertEqual(2, self.dispatches()[0], "each bill was written once")
+                self.assertEqual(2, len(self.n8n.cloud))
+
+    def test_an_upload_that_still_waits_the_next_day_is_told_once_and_not_every_day(self) -> None:
+        self.without_sha.update((self.EB_NAME, self.TN_NAME))
+        told = []
+        for _ in range(6):
+            before = len(self.n8n.sent)
+            result, _steps = self.day()
+            self.assertEqual((daily.SUBMIT, []), (result["monitor_report"], result["withheld_reasons"]))
+            told.append([m["subject"] for m in self.n8n.sent[before:]])
+        notices = [f"EnergyGrid UAT: {label} needs attention - EG_V4_DISPATCH_OUTCOME_UNKNOWN"
+                   for label in ("EB Bill", "Tenant Bill")]
+        self.assertEqual([[], notices, [], [], [], []], told)
+
+    def test_an_upload_that_arrived_in_the_meantime_is_filed_without_an_alarm(self) -> None:
+        self.without_sha.update((self.EB_NAME, self.TN_NAME))
+        self.day()
+        self.without_sha.discard(self.EB_NAME)
+        self.day()
+        self.assertEqual((1, 1), (len(self.n8n.successes()), len(self.n8n.failures())))
+        self.assertIn("EB Bill processed", self.n8n.successes()[0]["subject"])
+        self.assertIn("Tenant Bill needs attention", self.n8n.failures()[0]["subject"])
+
+    def test_a_waiting_upload_is_told_once_even_when_drive_verify_is_down_and_a_new_bill_waits(self) -> None:
+        self.without_sha.add(self.TN_NAME)
+        self.day(self.adapters({EB: [], TN: [("TN Invoice 0002.pdf", "2026-09-03")]}))
+        self.n8n.verify_up = False
+        for _ in range(2):
+            result, _steps = self.day()
+            self.assertEqual((daily.SUBMIT, "BLOCKED"), (result["monitor_report"], result["status_outcome"]))
+            self.assertEqual(1, len(self.n8n.failures()))
+        self.assertEqual(["PENDING", "UNKNOWN"], self.drive_states())
+
+    def test_an_upload_of_this_run_is_waiting_and_not_a_crash(self) -> None:
+        self.without_sha.update((self.EB_NAME, self.TN_NAME))
+        self.day()
+        self.assertEqual(["DISPATCHED", "DISPATCHED"], self.drive_states())
+        self.assertEqual([], self.notification_states())
+        self.assertLessEqual(self.fake_clock.slept, 2 * self.window * 60, "one window for each upload")
+
+    def test_a_bill_that_cannot_be_filed_does_not_hide_a_waiting_upload(self) -> None:
+        """The Tenant upload waits. Each day the EB bill ends in another way without being filed."""
+        def by_hand_without_sha() -> None:
+            self.n8n.file_by_hand(self.EB_NAME, bridge.synthetic_pdf("EB_BILL EB Invoice 0002.pdf"))
+            self.without_sha.add(self.EB_NAME)
+
+        def no_named_copy() -> None:
+            (self.cfg.named_archive_root / "EB Bill").write_text("a file where the folder should be", encoding="utf-8")
+
+        cases = {"filed by hand, no SHA-256 yet": (by_hand_without_sha, ("drive-adopt", "REFUSED", EB)),
+                 "no named copy": (no_named_copy, None)}
+        for name, (spoil, expected) in cases.items():
+            with self.subTest(name):
+                self.restart()
+                self.clock = int(datetime(2026, 10, 20, 11, 30).timestamp() * 1000)
+                self.without_sha.add(self.TN_NAME)
+                self.day(self.adapters({EB: [], TN: [("TN Invoice 0002.pdf", "2026-09-03")]}))
+                spoil()
+                self.day()
+                self.without_sha.discard(self.TN_NAME)
+                _result, steps = self.day()
+                self.assertIn(("drive-record", "VERIFIED", TN), steps)
+                if expected is not None:
+                    self.assertIn(expected, steps)
+                self.assertEqual("PENDING", self.drive_states()[0], "the EB bill stays as it is in this case")
+
+    def test_two_files_with_the_name_of_one_bill_do_not_hide_the_other_waiting_upload(self) -> None:
+        self.without_sha.update((self.EB_NAME, self.TN_NAME))
+        for _ in range(2):
+            self.day()
+        self.n8n.put(self.EB_NAME, b"%PDF-1.4 another one")  # an operator decides; nothing is recorded for it
+        self.without_sha.discard(self.TN_NAME)
+        _result, steps = self.day()
+        self.assertEqual({("drive-await", "DUPLICATE_NAME", EB), ("drive-record", "VERIFIED", TN)}, set(steps))
+
+    def test_a_run_stopped_by_another_command_before_its_look_holds_its_report_back(self) -> None:
+        """PR 757 G2 L1: the uploads were not looked at and nobody was told, so the day must not count as good."""
+        self.without_sha.update((self.EB_NAME, self.TN_NAME))
+        self.day()
+        real = bridge.next_step
+
+        def while_another_command_is_busy(state, cfg, **kwargs):
+            with StateV4Store(self.db) as other:
+                other.acquire_lease("native-bridge", now_ms=kwargs["now_ms"], ttl_ms=60_000)
+                try:
+                    return real(state, cfg, **kwargs)
+                finally:
+                    other.release_lease("native-bridge")
+        with mock.patch.object(bridge, "next_step", while_another_command_is_busy):
+            result, steps = self.day()
+        self.assertEqual(([], []), (steps, self.n8n.sent), "no look and no email on this day")
+        self.assertEqual((daily.WITHHELD, ["EG_DAILY_CORE_REFUSED"]), (result["monitor_report"], result["withheld_reasons"]))
+        result, steps = self.day()
+        self.assertEqual((daily.SUBMIT, 2, 2), (result["monitor_report"], len(steps), len(self.n8n.failures())))
+
+
 class TurnOrderTests(DailyBase):
     def test_a_bill_that_cannot_be_filed_does_not_keep_the_other_bill_type_back(self) -> None:
         """The EB bill was filed by hand and Drive gives no SHA-256 for it, so every attempt stops."""
@@ -432,8 +570,8 @@ class PostLatchRecoveryTests(DailyBase):
         self.run_daily()
         self.n8n.sha_ready = False
         waiting = self.run_daily(self.adapters(self.NEW))
-        # The first new upload is written and synced but not VERIFIED; the run stops there.
-        self.assertEqual(["DISPATCHED", "PENDING", "VERIFIED", "VERIFIED"], sorted(self.drive_states()))
+        # Both new uploads are written and synced but not VERIFIED.
+        self.assertEqual(["DISPATCHED", "DISPATCHED", "VERIFIED", "VERIFIED"], sorted(self.drive_states()))
         self.assertEqual(2, len(self.n8n.successes()))
         self.assertIn("EG_DAILY_DRIVE_SYNC_PENDING",
                       [s.get("support_ref") for s in self.run_json(waiting, "daily.json")["steps"]])

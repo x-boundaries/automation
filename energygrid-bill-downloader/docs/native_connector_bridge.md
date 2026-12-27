@@ -61,7 +61,7 @@ effect outside the state.
 
 | Step | What the Core does |
 |---|---|
-| `next_step` | Recovers what a crash left behind, then plans one step: a Drive step first (the streams take turns, oldest bill first), then the oldest waiting notification, then a second look at an upload that was sealed but never recorded (section 4c). Never seals. Outcomes: `DRIVE_PRECHECK`, `NOTIFY_DRAFT`, `DRIVE_RECONCILE_PENDING`, `HOLD`, `RETRY_LATER` (also when the synced folder is unavailable), `CEILING_REACHED`, `NOTIFY_CEILING_REACHED`, `IDLE`. |
+| `next_step` | Recovers what a crash left behind, then plans one step: a Drive step first (the streams take turns, oldest bill first), then the oldest waiting notification, then a second look at an upload that was sealed but never recorded (section 4c). A bill that already had its attempt in this run is not offered again. Never seals. Outcomes: `DRIVE_PRECHECK`, `NOTIFY_DRAFT`, `DRIVE_RECONCILE_PENDING`, `HOLD`, `RETRY_LATER` (also when the synced folder is unavailable), `CEILING_REACHED`, `NOTIFY_CEILING_REACHED`, `IDLE`. |
 | `drive_seal` | Needs a complete listing of the Drive folder. Name free: seals, then writes the synced file once. Exactly one file with the name: `RECONCILE`, nothing changed. Several: HOLD. |
 | `drive_record` | Google's SHA-256, the exact metadata and the local mirror match: VERIFIED. A file that differs: REJECTED, HOLD. Not there yet or no SHA-256 yet: a retry. |
 | `drive_adopt` | After `RECONCILE`: takes the file that is there as this bill's upload only when it is exactly the same. Otherwise HOLD; nothing is overwritten. |
@@ -84,7 +84,7 @@ resolves it (late receipt).
   - its archive still has the Core hash;
   - its local mirror holds exactly those bytes.
 
-  The daily run waits for the file in Drive and records it late; only a VERIFIED late receipt advances it. Nothing is re-sealed, rewritten, re-uploaded or re-sent. Without the mirror nothing is offered: the stream stays BLOCKED, and the owner keeps the one `DRIVE_UPLOAD_UNKNOWN` incident already raised.
+  The daily run waits for the file in Drive and records it late; only a VERIFIED late receipt advances it. Nothing is re-sealed, rewritten, re-uploaded or re-sent. The owner gets one `DRIVE_UPLOAD_UNKNOWN` incident, after a look that found it still waiting. Without the mirror nothing is offered: the stream stays BLOCKED, and that one incident is raised at once.
 - **Effect ceilings (P-4).** `effect_ceiling` keeps its lifetime UAT meaning by default.
   - **Opt-in shape:** `{"mode": "PER_PERIOD", "period_days": 1..31, "drive_uploads": 0..20, "gmail_sends": 0..20}`. It counts per UTC bucket of `period_days` whole days from the Unix epoch, so no time zone, DST or wall-clock reset moves the boundary.
   - **What counts:** **sealed** actions, including any whose outcome is UNKNOWN or REJECTED. Drive counts come from the v4 dispatch table. Gmail counts come from an append-only seal ledger; an older seal with no ledger time counts unless it is provably earlier.

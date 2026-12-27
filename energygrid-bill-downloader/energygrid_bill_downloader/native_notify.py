@@ -6,7 +6,8 @@ per event to one private recipient:
 
 - SUCCESS: an invoice's Drive upload is VERIFIED (body carries the Drive link).
 - FAILURE: an actionable incident, deduplicated: a Drive intent in HOLD or UNKNOWN (once
-  per intent and state), or a failed acquisition (once per incident; a stream that
+  per intent and state; an upload that can still be checked only after a check found it still
+  waiting), or a failed acquisition (once per incident; a stream that
   recovers closes it, and a later failure opens a new one).
 - FAILURE (owner notice, P-7): an operator's audited `hold-release NO_DISPATCH`, once per
   release (derived from the v5 audit row, so it survives a crash after the release).
@@ -193,8 +194,12 @@ def recover(store: NotificationStore, now_iso: str) -> int:
         ).rowcount
 
 
-def sweep(state, store: NotificationStore, now_iso: str, acquisition: dict | None = None) -> int:
-    """Create the notifications that current Core state calls for. Returns how many were created."""
+def sweep(state, store: NotificationStore, now_iso: str, acquisition: dict | None = None, *,
+          unchecked: frozenset[str]) -> int:
+    """Create the notifications that current Core state calls for. Returns how many were created.
+
+    unchecked: the waiting uploads this run still has to look for in Drive. The owner is not told of one
+    before that look, because it may have arrived since."""
     from .native_bridge import verified_drive_file_id
 
     created = 0
@@ -214,7 +219,7 @@ def sweep(state, store: NotificationStore, now_iso: str, acquisition: dict | Non
                             drive_file_id=file_id, invoice_key=invoice["invoice_key"], sha256=invoice["sha256"],
                             byte_size=invoice["byte_size"],
                         )
-                elif drive["state"] in ("HOLD", "UNKNOWN"):
+                elif drive["state"] in ("HOLD", "UNKNOWN") and drive["intent_id"] not in unchecked:
                     created += store._insert(
                         conn, f"INTENT|{drive['intent_id']}|{drive['state']}", now_iso, kind=KIND_FAILURE,
                         stream=stream, status_text=f"DRIVE_UPLOAD_{drive['state']}",

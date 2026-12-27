@@ -3849,14 +3849,18 @@ class StateV4Store:
                          run_id=run_id, now_iso=now_iso)
 
     def recover_unfinished(self, run_id: str, *, now_iso: str) -> int:
-        """Mark each DISPATCHED intent that has no receipt as UNKNOWN. Nothing is resent."""
+        """Mark each DISPATCHED intent that has no receipt as UNKNOWN. Nothing is resent.
+
+        A dispatch sealed by this same run is left alone: the run still waits for it, so it is no crash."""
         with self._write() as conn:
             ids = [
                 row[0]
                 for row in conn.execute(
                     "SELECT s.intent_id FROM energygrid_v4_intent_status s WHERE s.state='DISPATCHED' "
                     "AND NOT EXISTS (SELECT 1 FROM energygrid_v4_receipt r WHERE r.intent_id=s.intent_id) "
-                    "ORDER BY s.intent_id"
+                    "AND NOT EXISTS (SELECT 1 FROM energygrid_v4_dispatch d WHERE d.intent_id=s.intent_id AND d.run_id=?) "
+                    "ORDER BY s.intent_id",
+                    (run_id,),
                 ).fetchall()
             ]
             for intent_id in ids:

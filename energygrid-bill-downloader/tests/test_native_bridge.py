@@ -353,6 +353,16 @@ class CoreSuccessIndependenceTests(NativeBridgeBase):
         self.assert_refused("EG_NATIVE_NOTIFICATION_CONFLICT", record, late | {"message_id": "MSG2"})
 
 
+    def test_an_answer_from_n8n_never_settles_an_old_gmail_draft(self) -> None:
+        self.acquire()
+        nid = self.drive_until_notification()["notification_id"]
+        with notify.NotificationStore(notify.store_path(self.cfg)) as store, store.write() as connection:
+            connection.execute("UPDATE notification SET state='UNKNOWN', draft_id='GMAILDRAFT1' WHERE notification_id=?", (nid,))
+        answer = {"transport": notify.TRANSPORT_N8N, "outcome": "SENT", "draft_id": "GMAILDRAFT1", "message_id": "MSG1"}
+        self.assert_refused("EG_NATIVE_TRANSPORT_MISMATCH", self.notify,
+                            lambda store: notify.record(store, nid, answer, self.now_iso()))
+
+
 class FailureNotificationTests(NativeBridgeBase):
     def test_portal_failure_is_notified_once_per_incident(self) -> None:
         failing = {EB: FailingAdapter(), TN: self.adapters()[TN]}
@@ -552,6 +562,15 @@ class DriveSafetyTests(NativeBridgeBase):
         self.assertEqual("HOLD", self.host.record(step["intent_id"])["outcome"])
         self.assert_held(step["stream"], "EG_V4_LATE_OUTCOME_CONFLICT")
         self.assertEqual(1, self.dispatches()[0])
+
+    def test_a_listing_from_before_the_upload_is_no_proof_of_it(self) -> None:
+        self.acquire()
+        intent, early = self.next()["intent_id"], self.host.listing()
+        self.assertEqual("SEALED", self.host.seal(intent)["outcome"])
+        self.n8n.sync()
+        self.assert_refused("EG_DRIVE_LISTING_BEFORE_SEAL", self.call, bridge.drive_record, intent,
+                            {"outcome": "CREATED", "listing_nonce": early})
+        self.assertEqual("DISPATCHED", self.intent_state(intent))
 
     def test_only_a_created_file_is_recorded(self) -> None:
         """The Core writes the file itself, so there is no refused or lost upload call to report."""
