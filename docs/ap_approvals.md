@@ -626,12 +626,18 @@ copy can answer `rejected` without a reason, or hand Google's own answer to the 
 **The live copy is still version 1** (26 Dec 2026): the first export, with the three Drive steps and the note of [Shared
 drives](#shared-drives-update-the-live-copies). So this one step is also step 4.3 of [v2: supplier bills](#v2-supplier-bills):
 do not do that one again. It may be done before 4.1 there. An empty `Lists` tab does not stop consignment invoices, and nothing
-sends supplier bills yet.
+sends supplier bills yet. Save Queue File was updated on 27 Dec 2026.
+
+**The start step changes too.** n8n drops a field that the start step does not declare, without an error, and gives `null` for a
+declared one the caller does not send. The start step now declares the six fields only a bill sends (`kind`, `sender`, `reg_no`,
+`printed_supplier`, `currency`, `check_flags`), and `Validate Row Request` takes `null` for not sent. **The two go live in the same
+`PUT`:** with only the start step new, every consignment invoice is refused (`AP_ROW_KEYS`); with only the check new, every bill is
+refused. Build the new version from the merged export, never from a copy prepared before this change.
 
 | What | Steps |
 | --- | --- |
 | New | `Sheet Was Checked`, `Payload Is Stored`, `Return Answer` |
-| New `parameters` | `Approval Settings` (adds `suppliers_tab` and `lists_tab`), `Validate Row Request`, `Return Rejected`, `Read Approval Sheet`, `Find Existing Row`, `Compare Pending File`, `Check Row Added`, `Return Failed` and the note `Start Here` |
+| New `parameters` | `When Called By Another Workflow` (20 fields, 14 before), `Approval Settings` (adds `suppliers_tab` and `lists_tab`), `Validate Row Request`, `Return Rejected`, `Read Approval Sheet`, `Find Existing Row`, `Compare Pending File`, `Check Row Added`, `Return Failed` and the note `Start Here` |
 | New connections | `Find Existing Row`, `Check Pending Saved`, `Compare Pending File` and `Check Row Added` |
 | New place on the canvas only | `Row Already There` and the steps to the right of it |
 
@@ -642,16 +648,40 @@ sends supplier bills yet.
 2. **Back up, update and read back** as in steps 2 to 4 of Save Queue File above: `PUT`, then `POST /workflows/<id>/activate`.
    Keep the values in `Approval Settings` and the called workflow id too, and add `suppliers_tab` (`Suppliers`) and `lists_tab`
    (`Lists`).
-3. **One made-up row,** as in step 5 of [Shared drives](#shared-drives-update-the-live-copies), runs 1 and 2 only: `added`, then
-   `exists`, with one row and one file. Then the same with a total of three decimals: `rejected` with `AP_ROW_AMOUNT`, no row.
-4. **Clean up** as in step 6 there.
+3. **One made-up row of each kind.** Sync and Daily Notices are off. Make a throwaway workflow with a manual trigger and Execute
+   Workflow steps that call Add Row. Each step maps only the fields of its own kind; a field of the other kind is left out, not
+   filled with an empty text. Never use a real invoice, and do not tick Approve.
+   - Consignment invoice: the 14 fields of `row_request()` in the test file, invoice number `TEST-ADDROW-0001`, intake key
+     `TEST-ADDROW-0001`.
+   - Supplier bill: the 17 fields of `bill_request()`, with source `ap_inbox`, invoice number `TEST-ADDROW-0002` and check flag
+     `scanned`. Use `ap_inbox`: no supplier-table row names the made-up registration number, so the bill can never be approved. Another
+     source could match a real supplier row.
 
-**Undo:** `PUT` the backup, activate it, and read back. The older copy adds rows as before, but only for consignment invoices:
-version 1 does not know supplier bills, `MATCH (totals only)` or `LOOK_ONLY`.
+   | Run | Must give |
+   | --- | --- |
+   | 1. the consignment invoice | `added`; one row, `WAITING`, `check_result` `MATCH`, the three code cells and `check_flags` empty; one file in `pending/` with schema `xb.ap_posting.pending.v1` |
+   | 2. the same again | `exists`; still one row and one file |
+   | 3. the bill | `added` with `status` `NO_SUPPLIER`; one more row: `supplier` is the printed supplier, `check_result` `READ`, `check_flags` `scanned`, and a note that starts `No matching supplier (no_mapping)` and names the registration number and the sender; one more file, schema `xb.ap_posting.pending.v2`, whose payload has `kind`, `sender`, `reg_no`, `printed_supplier` and `currency` as sent |
+   | 4. the same bill again | `exists`; still two rows and two files |
+   | 5. the consignment invoice with a total of three decimals | `rejected`, `AP_ROW_AMOUNT`; nothing new |
+   | 6. the bill in `USD` | `rejected`, `AP_ROW_CURRENCY`; nothing new |
+
+   Any other answer: stop, clean up, undo and report.
+4. **Clean up.** Delete the two made-up rows (find them by `row_id`), move their two files to the bin by id and archive the throwaway
+   workflow. The Drive connector may refuse a file that n8n made: then bin it in Drive itself. Read back that the Sheet and
+   `pending/` hold no made-up data.
+5. **Then switch on Refresh Lists,** when the owner's OK names it too. Its live copy equalled the merged export on 27 Dec 2026 (ids,
+   credentials and private values apart). Compare it again: when it differs, stop and do [its own
+   update](#a-step-n8n-cannot-run-update-daily-notices-and-refresh-lists) first. Activate it, wait for its run at :45, and read the
+   `Lists` tab: creditors, accounts and tax codes are there, `as_at` is the time of the oldest of the three list files (under 3 hours old), and there was no alert.
+
+**Undo Add Row:** `PUT` the backup, activate it, and read back: the start step and the check go back together. The older copy adds
+rows as before, but only for consignment invoices: version 1 does not know supplier bills, `MATCH (totals only)` or `LOOK_ONLY`.
+**Undo Refresh Lists:** deactivate it and read back that it is off. The lists it wrote stay and do no harm.
 
 ### A step n8n cannot run: update Daily Notices and Refresh Lists
 
-Both are switched off and stay off. Do this before they are switched on. The older copies end well when their last check did
+Both are switched off. Do this before they are switched on (on 27 Dec 2026 Refresh Lists already had it). The older copies end well when their last check did
 not run, and Daily Notices then says nothing about a notice nobody confirmed.
 
 | Workflow | New steps | New `parameters` |
