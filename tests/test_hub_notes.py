@@ -39,7 +39,7 @@ CHANNELS = ("Share = this group's net sales / all channels' net sales. Margin be
             "JBM store: share 0.00 / 479.50 = 0.00%. All channels = the sum of the rows above. Here: net sales 329.50 + 150.00 = 479.50.")
 TREND = ("net sales = item lines after vouchers (returns as minus) + vouchers on no item; after fees % = margin after fees / net sales. "
          "Here: Oct 2026: net sales 365.00 + 0.00 = 365.00; margin 5.00 | 1 Nov 2026 to 21 Nov 2026: net sales 479.50 = 479.50.")
-PROSE = "No budget figure has been supplied, so nothing is compared."
+PROSE = "No target has been typed, so nothing is compared."
 SPEED = ("Speed = units sold 2026-10-01 to 2026-11-20 (51 days, All channels) / days in stock in the same days. "
          "4 of 4 rows ranked, 0 with lost demand. Totals: 0 units, stock now 22, on order 12.")
 FEED = "from the sales feed: sales = net sale ex-GST after vouchers; margin before fees = (sales - cost) / sales."

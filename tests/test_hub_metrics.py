@@ -607,15 +607,15 @@ class ReportTests(HubCase):
         self.assertIn("S$2.05 less", item["detail"])
         self.assertNotIn("cost_moved", {a["kind"] for a in self.main_call("alerts", month="2026-11")})
 
-    def test_missing_budget_shows_no_budget_loaded_yet(self):
-        """Draft UAT: a missing budget gives "No budget loaded yet"; never a made-up figure."""
+    def test_without_a_target_the_report_says_that_none_is_typed(self):
+        """Never a made-up figure."""
         r = self.main_call("report", month="2026-10")
-        self.assertEqual((r["pace"]["budget"]["state"], r["pace"]["budget"]["text"]), ("none", "No budget loaded yet"))
-        self.assertEqual((r["pace"]["target"]["state"], r["pace"]["target"]["text"]), ("none", "No target loaded yet"))
+        self.assertEqual((r["pace"]["budget"]["state"], r["pace"]["budget"]["text"]), ("none", "No target typed yet"))
+        self.assertEqual((r["pace"]["target"]["state"], r["pace"]["target"]["text"]), ("none", "No target typed yet"))
         for pace in r["pace"].values():
             self.assertFalse({"plan", "expectedToDate", "actualToDate", "gap"} & set(pace))
         b = self.main_call("budget", supplied=None, sel={"asOfMonth": "2026-11", "channels": ["All"]})
-        self.assertEqual(b["text"], "No budget loaded yet")
+        self.assertEqual(b["text"], "No target typed yet")
         self.assertNotIn("plan", b)
 
     def test_supplied_marketing_is_labelled_and_adds_up(self):
@@ -638,14 +638,14 @@ class ReportTests(HubCase):
         mk = {"marketing": copy.deepcopy(self.fx["supplied_2026"]["marketing"])}
         r = self.call(fn="report", feed=self.main["feed"], month="2026-10", opts={"supplied": mk})
         self.assertEqual(r["marketing"]["state"], "supplied")
-        self.assertEqual(r["pace"]["budget"]["text"], "No budget loaded yet")
+        self.assertEqual(r["pace"]["budget"]["text"], "No target typed yet")
 
     def test_a_supplied_budget_without_the_model_throws(self):
-        """G2 F4: never "No budget loaded yet" when a budget was supplied; the report needs the model for it."""
+        """G2 F4: never "No target typed yet" when a budget was supplied; the report needs the model for it."""
         self.assertEqual(self.error(fn="report", feed=self.main["feed"], month="2026-10", opts={"supplied": self.fx["supplied_2026"]}), "model_missing")
-        # No budget supplied and no model: the plain "none" line is still right.
+        # No target and no model: the plain "none" line is still right.
         r = self.call(fn="report", feed=self.main["feed"], month="2026-10")
-        self.assertEqual(r["pace"]["budget"]["text"], "No budget loaded yet")
+        self.assertEqual(r["pace"]["budget"]["text"], "No target typed yet")
 
     def test_top_rows_rank_by_profit_after_fees(self):
         f = copy.deepcopy(self.main["feed"])
@@ -677,7 +677,7 @@ class PaceTests(HubCase):
         self.assertEqual(b["neededPerMonth"], 120621)
         self.assertIn("Here: expected to date 1,100.00 + 1,100.00 + 1,240.00 x 15 / 31 = 2,800.00; actual to date 1,000.00 + 1,200.00 + 500.00 = 2,700.00;"
                       " gap 2,700.00 - 2,800.00 = -100.00; needed per month (14,240.00 - 2,700.00) / (291 / 365 x 12) = 1,206.21.", b["how"])
-        self.assertIn("The budget is a Manual figure: fake budget typed for the test.", b["how"])
+        self.assertIn("The target is a Manual figure: fake budget typed for the test.", b["how"])
 
     def test_budget_pace_two_groups_and_all_without_every_group(self):
         b = self.pace_call("budget", supplied=self.fx["supplied_2027"], sel={"asOfMonth": "2027-03", "channels": ["esales", "shopify", "mg"]})
@@ -687,13 +687,13 @@ class PaceTests(HubCase):
         self.assertEqual(results(b["how"]), ["3,550.00", "3,390.00", "-160.00", "1,511.43"])
         b = self.pace_call("budget", supplied=self.fx["supplied_2027"], sel={"asOfMonth": "2027-03", "channels": ["All"]})
         self.assertEqual(b["state"], "none")
-        self.assertEqual(b["text"], "No budget loaded yet for JBM store, Wholesale and other (not split by customer yet).")
+        self.assertEqual(b["text"], "No target typed yet for JBM store, Wholesale and other (not split by customer yet).")
         self.assertNotIn("plan", b)
 
     def test_the_joint_shopify_and_mg_budget_needs_both(self):
         call = dict(fn="budget", itemDays=self.pace["item_days"], feed=self.pace["feed"], sel={"asOfMonth": "2027-03", "channels": ["shopify"]})
         b = self.call(supplied=self.fx["supplied_2027"], **call)
-        self.assertEqual((b["state"], b["text"]), ("none", "No budget loaded yet for Shopify."))
+        self.assertEqual((b["state"], b["text"]), ("none", "No target typed yet for Shopify."))
         twice = json.loads(json.dumps(self.fx["supplied_2027"]))
         twice["budget"]["groups"]["shopify"] = twice["budget"]["groups"]["shopify_mg"]
         self.assertEqual(self.error(supplied=twice, **call), "supplied_shape")
@@ -715,21 +715,27 @@ class PaceTests(HubCase):
         feb = self.pace_call("target", supplied=self.fx["supplied_2027"], sel={"platform": "Shopee", "asOfMonth": "2027-02"})
         self.assertEqual((feb["asOf"], feb["expectedToDate"], feb["actualToDate"]), ("2027-02-28", 177000, 150000))
         none = self.pace_call("target", supplied=self.fx["supplied_2027"], sel={"platform": "Lazada", "asOfMonth": "2027-03"})
-        self.assertEqual((none["state"], none["text"]), ("none", "No target loaded yet for Lazada."))
+        self.assertEqual((none["state"], none["text"]), ("none", "No target typed yet for Lazada."))
 
     def test_a_monthly_figure_with_a_missing_month_throws(self):
-        """G2 F1: a month left out of a monthly budget or target is never counted as 0."""
-        bad = copy.deepcopy(self.fx["supplied_2027"])
-        bad["budget"]["groups"]["esales"]["months"] = {"2027-01": 110000, "2027-02": 110000}
-        self.assertEqual(self.error(fn="budget", itemDays=self.pace["item_days"], supplied=bad, sel={"asOfMonth": "2027-03", "channels": ["esales"]}), "supplied_shape")
-        bad = copy.deepcopy(self.fx["supplied_2027"])
-        del bad["budget"]["groups"]["esales"]["months"]["2027-12"]  # a later month missing is still missing
-        self.assertEqual(self.error(fn="budget", itemDays=self.pace["item_days"], supplied=bad, sel={"asOfMonth": "2027-03", "channels": ["esales"]}), "supplied_shape")
+        """G2 F1: a month left out is never counted as 0: the pace is not shown, and the missing months are named (#292 row 183)."""
+        def without(months, group="esales"):
+            fx = copy.deepcopy(self.fx["supplied_2027"])
+            for m in months:
+                del fx["budget"]["groups"][group]["months"]["2027-%02d" % m]
+            return self.pace_call("budget", supplied=fx, sel={"asOfMonth": "2027-03", "channels": ["esales"]})
+        for months, words in (([12], "Dec 2027"), ([1], "Jan 2027"), ([3, 7, 8, 9], "Mar 2027, Jul to Sep 2027"), (range(3, 13), "Mar to Dec 2027")):
+            b = without(months)
+            self.assertEqual((b["state"], b["text"]), ("none", "Not shown: no target typed for Shopee + Lazada in " + words + "."))
+            self.assertEqual(b["missingTargets"], ["2027-%02d" % m for m in months])
+            self.assertNotIn("plan", b)
+            self.assertIn("0", b["how"])
         bad = copy.deepcopy(self.fx["supplied_2027"])
         bad["targets"]["platforms"]["Shopee"] = {"months": {"2027-01": 70000}}
-        self.assertEqual(self.error(fn="target", feed=self.pace["feed"], supplied=bad, sel={"platform": "Shopee", "asOfMonth": "2027-03"}), "supplied_shape")
+        t = self.pace_call("target", supplied=bad, sel={"platform": "Shopee", "asOfMonth": "2027-03"})
+        self.assertEqual((t["state"], t["text"]), ("none", "Not shown: no target typed for Shopee in Feb to Dec 2027."))
         bad = copy.deepcopy(self.fx["supplied_2027"])
-        del bad["budget"]["groups"]["esales"]["months"]["2027-01"]  # H1 G2 L1: only January missing
+        bad["budget"]["groups"]["esales"] = {}
         self.assertEqual(self.error(fn="budget", itemDays=self.pace["item_days"], supplied=bad, sel={"asOfMonth": "2027-03", "channels": ["esales"]}), "supplied_shape")
         bad = copy.deepcopy(self.fx["supplied_2027"])
         bad["budget"]["groups"]["esales"]["months"]["2026-12"] = 5000  # H1 G2 L2: a month from another year
@@ -982,7 +988,7 @@ class AlertTests(HubCase):
             with self.subTest(change):
                 got = alert(**change)
                 # It did sell out fast, so "no product did" would not be true: the sentence names what the rule leaves out.
-                self.assertEqual((got["level"], got["title"], got["count"]), ("ok", "No product sold out fast and stayed out, apart from 1 that sold fewer than 5 or has a stock count in doubt", 0))
+                self.assertEqual((got["level"], got["title"], got["count"]), ("ok", "No product sold out fast and stayed out, apart from 1 that sold fewer than 5 or has a stock count in doubt; 2 products have no stock history, so nobody can tell", 0))
                 self.assertIn("1 more sold fewer, or their stock count is in doubt", got["how"])
         self.assertEqual(alert(flags=["few_sales"])["count"], 1, "a mark on another figure is none on the stock")
 
@@ -990,7 +996,7 @@ class AlertTests(HubCase):
         """#292 row 133, second review: Home denied sold-out products that the rule had not looked for."""
         speed = self.speed_result()
         for r in speed["rows"]:
-            r.update(lostDemand=False)
+            r.update(lostDemand=False, flags=[])
         def alerts(**kw):  # noqa: E306
             return {a["kind"]: a for a in self.main_call("alerts", month="2026-11", settled=True, now="2026-11-10T19:30:00+08:00", **kw)}
         files = [{"name": n, "asOf": "2026-11-10T19:00:00+08:00", "staleAfterMinutes": 70} for n in ("Item list", "Stock history")]
@@ -1004,10 +1010,15 @@ class AlertTests(HubCase):
             "files": ("ok", "The 2 data files checked are on schedule")})
         self.assertIn("Item list, Stock history", got["files"]["how"], "the files it speaks of are listed")
         # A product without a stock record cannot be judged: the working-out counts it.
-        blind = sum("no_stock_history" in r["flags"] for r in speed["rows"])
-        self.assertNotIn("no stock history", got["lost_demand"]["how"]) if not blind else None
+        self.assertNotIn("no stock history", got["lost_demand"]["how"])
         speed["rows"][0]["flags"] = ["no_stock_history"]
-        self.assertIn("no stock history", alerts(speed=speed)["lost_demand"]["how"])
+        got = alerts(speed=speed)["lost_demand"]
+        self.assertIn("no stock history", got["how"])
+        # #292 row 193: the sentence itself says it too, since that is what Home and Ask Claude read out.
+        self.assertEqual((got["level"], got["title"]), ("ok", "No product sold out fast and stayed out; 1 product has no stock history, so nobody can tell"))
+        speed["rows"][1].update(flags=["no_stock_history"])
+        speed["rows"][2].update(lostDemand=True, lostUnits=2, flags=[])
+        self.assertEqual(alerts(speed=speed)["lost_demand"]["title"], "No product sold out fast and stayed out, apart from 1 that sold fewer than 5 or has a stock count in doubt; 2 products have no stock history, so nobody can tell")
         one = alerts(files=files[:1], stock=dict(stock, rows=stock["rows"][:1]))
         self.assertEqual((one["files"]["title"], one["stock"]["title"]), ("The 1 data file checked is on schedule", "The top seller has stock for 2 weeks or more"))
 

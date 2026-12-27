@@ -24,7 +24,7 @@
   // Nothing was supplied to show: the page keeps its line, a file or an email leaves the table out.
   function idle(t) {
     if (t.key === "marketing") return !t.rows.length;
-    return t.key === "pace" && t.rows.every(function (r) { return r.cells.every(function (c) { return /^No (budget|target)/i.test(c); }); });
+    return t.key === "pace" && t.rows.every(function (r) { return r.cells.every(function (c) { return HM.noTarget(c); }); });
   }
   /* layout(view, forFile): the tables in reading order, the answer first, without their old numbers. */
   function layout(view, forFile) {
@@ -123,7 +123,7 @@
     var pct = /%$/.test(text), raw = text.replace(/[,%]/g, ""), dec = (raw.split(".")[1] || "").length;
     return pct ? { t: "n", v: +(+raw / 100).toFixed(dec + 2), fmt: ["0%", "0.0%", "0.00%"][Math.min(dec, 2)] } : { t: "n", v: +raw, fmt: ["#,##0", "#,##0.0", "#,##0.00"][Math.min(dec, 2)] };
   }
-  var SHEET = { summary: "Sales and margin", expenses: "Expenses", brands: "Top brands", items: "Top items", marketing: "Marketing", pace: "Budget and target" };
+  var SHEET = { summary: "Sales and margin", expenses: "Expenses", brands: "Top brands", items: "Top items", marketing: "Marketing", pace: "Sales targets" };
   /* book(view, { heading }): view from layout(view, true) -> what the workbook writer takes. */
   function book(view, opts) {
     var sub = [[view.unit, opts.heading].filter(Boolean).join(" \u00b7 "), statusLines(view).map(function (s) { return (s.final ? "Final: " : "Provisional: ") + s.text; }).join("; ")];
