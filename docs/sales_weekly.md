@@ -244,8 +244,8 @@ Rollback: disable the task (`Disable-ScheduledTask -TaskPath '\XB\' -TaskName 'X
 
 | You see | Means | Do |
 |---|---|---|
-| An `[XB alert] AC2-SALES` email with key `sales_weekly_held:<code>` | No weekly email went out: see [A held week](#a-held-week) | Fix the cause, then run the task by hand once |
-| An `[XB alert] AC2-SALES` email with key `sales_monthly_held:<code>` | No monthly email went out: see [A held month](#a-held-month) | Fix the cause, then run that month by hand once |
+| An email `[ Weekly Sales ] Email Not Sent` | No weekly email went out: see [A held week](#a-held-week) | Fix the cause, then run the task by hand once |
+| An email `[ Monthly Sales ] Email Not Sent` | No monthly email went out: see [A held month](#a-held-month) | Fix the cause, then run that month by hand once |
 | Some emails arrived, others not (only with `channel_emails` on) | A POST failed for those kinds | The next hourly run retries them; or run by hand |
 | The daily health email says that "Weekly sales report" did not run, is disabled or ended with an error | The PC or the task was off on Monday, or a run crashed or could not send | See why, then start the late run through the task: `Start-ScheduledTask -TaskPath '\XB\' -TaskName 'XB-SalesWeekly'`. Not from a console: the task would not count that run, and the row would stay |
 | `held` `unreadable` / `state` | The state file is damaged | Look at `sales_weekly_state.json` in the record folder; fix or move it aside (the sender's duplicate rule still stops a resend) |

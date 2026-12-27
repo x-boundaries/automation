@@ -15,7 +15,7 @@ DRIVER = r"""
 const H = require(process.argv[1]), ui = { esc: (t) => String(t).replace(/</g, '&lt;'), arrow: (c) => (c > 0 ? 'up ' : 'down ') + Math.abs(c * 100).toFixed(1), how: (t) => '<how>' + t + '</how>' };
 let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => { const j = JSON.parse(s);
   if (j.at && j.off) j.off.forEach((k) => { j.at[k] = undefined; });
-  process.stdout.write(JSON.stringify({ files: () => H.files(j.at), rows: () => H.channelRows(j.table, (k) => 'Name of ' + k, ui), list: () => H.topSellersHtml(j.list, { period: 'PERIOD', channels: 'All <channels', seg: '<seg>' }, ui), fees: () => H.FEES }[j.fn]())); });
+  process.stdout.write(JSON.stringify({ files: () => H.files(j.at), rows: () => H.channelRows(j.table, (k) => 'Name of ' + k, ui), list: () => H.topSellersHtml(j.list, { period: 'PERIOD', channels: 'All <channels', seg: '<seg>' }, ui), fees: () => H.FEES, consign: () => j.cases.map((c) => { const r = H.consignmentAt(c); return r === undefined ? 'not waited for' : r; }) }[j.fn]())); });
 """
 
 
@@ -40,6 +40,37 @@ class Files(unittest.TestCase):
         got = node("files", at=dict(self.NIGHT, state=None, index=""), off=["purchasing", "consignment"])
         self.assertEqual([f["name"] for f in got if f["asOf"] is None], ["Item list and stock now", "Stock history"])
         self.assertEqual(len(got), 5)
+
+
+class ConsignmentFile(unittest.TestCase):
+    """Home said that every file was on schedule while last night's consignment files could not be made (#292 row 133)."""
+
+    MONTHS = 'require("./dashboards/hub/hub_consignment.js").months'
+
+    def lists(self, *manifests):
+        """The month lists as the page has them: the real reader over made-up nights."""
+        p = subprocess.run(["node", "-e", "process.stdout.write(JSON.stringify(JSON.parse(process.argv[1]).map(%s)))" % self.MONTHS, json.dumps(manifests)], capture_output=True, text=True, encoding="utf-8", timeout=60, cwd=ROOT)
+        self.assertEqual(p.returncode, 0, p.stderr[-800:])
+        return json.loads(p.stdout)
+
+    def test_a_failed_or_unreadable_file_is_not_on_schedule(self):
+        night, dec = "2026-12-27T00:00:01+08:00", {"name": "consignment_2026-12.json.gz"}
+        off, waiting, failed_first, failed_later, record, no_file, good = self.lists(
+            {}, {"consignment": {"status": "published", "closed_months": [], "month_to_date": None}},
+            {"consignment": {"status": "failed", "failure_class": "source_failed", "closed_months": [], "month_to_date": None}},
+            {"files": [dec], "consignment": {"status": "failed", "closed_months": ["2026-12"], "month_to_date": None}},
+            {"consignment": {"status": "failed", "failure_class": "consignment_record_failed", "closed_months": [], "month_to_date": None}},
+            {"files": [dec], "consignment": {"status": "published", "closed_months": ["2026-11", "2026-12"], "month_to_date": None}},
+            {"files": [dec], "consignment": {"status": "published", "closed_months": ["2026-12"], "month_to_date": None}})
+        file = lambda list_, read=None: {"list": list_, "read": read or {}, "asOf": night}  # noqa: E731
+        cases = {"still loading": (None, "not waited for"), "not switched on": (file(off), "not waited for"), "no month to show yet": (file(waiting), "not waited for"),
+                 "failed, no final month yet": (file(failed_first), None), "failed, a final month is there": (file(failed_later, {"2026-12": {"model": {}}}), None),
+                 "private record lost": (file(record), None), "a final month without a file": (file(no_file), None),
+                 "month read": (file(good, {"2026-12": {"model": {}}}), night), "another month could not be read": (file(good, {"2026-12": {"model": {}}, "mtd": {"code": "partial"}}), None)}
+        for code in ("partial", "mixed", "file_unreadable", "tool_error"):
+            cases["month file " + code] = (file(good, {"2026-12": {"code": code, "ref": "HUB-X"}}), None)
+        got = node("consign", cases=[c[0] for c in cases.values()])
+        self.assertEqual(dict(zip(cases, got)), {k: v[1] for k, v in cases.items()})
 
 
 class ChannelRows(unittest.TestCase):

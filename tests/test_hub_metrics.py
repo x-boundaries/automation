@@ -61,6 +61,8 @@ process.stdin.on('end', () => {
         case 'alerts': {
           const input = { feed: feed, month: c.month, marketplaceSold: c.marketplaceSold, targetPace: c.targetPace, speed: c.speed, files: c.files, now: c.now };
           if (c.index) input.stock = H.topSellerStock(model, T.parseStockIndex(c.index, null), c.stockSel);
+          if (c.stock) input.stock = c.stock;
+          if (c.settled) { const m = feed.months.find((x) => x.month === c.month); feed.platforms.forEach((p) => { m.status[p].state = 'final'; }); m.issues.noFee = []; m.issues.unallocated = []; m.held = []; }
           return H.homeAlerts(input);
         }
         case 'summary': return { summary: H.homeSummary(model, feed, c.sel, c.opts), tiles: H.homeTiles(model, feed, c.sel) };
@@ -979,9 +981,45 @@ class AlertTests(HubCase):
         for change in ({"lostUnits": 4}, {"flags": ["check_stock"]}, {"flags": ["sold_while_out"]}, {"flags": ["check_adjustments"]}, {"flags": ["stock_source_unclear"]}):
             with self.subTest(change):
                 got = alert(**change)
-                self.assertEqual((got["level"], got["title"], got["count"]), ("ok", "No product that sold 5 or more is sold out", 0))
+                # It did sell out fast, so "no product did" would not be true: the sentence names what the rule leaves out.
+                self.assertEqual((got["level"], got["title"], got["count"]), ("ok", "No product sold out fast and stayed out, apart from 1 that sold fewer than 5 or has a stock count in doubt", 0))
                 self.assertIn("1 more sold fewer, or their stock count is in doubt", got["how"])
         self.assertEqual(alert(flags=["few_sales"])["count"], 1, "a mark on another figure is none on the stock")
+
+    def test_no_all_clear_says_more_than_its_rule_checked(self):
+        """#292 row 133, second review: Home denied sold-out products that the rule had not looked for."""
+        speed = self.speed_result()
+        for r in speed["rows"]:
+            r.update(lostDemand=False)
+        def alerts(**kw):  # noqa: E306
+            return {a["kind"]: a for a in self.main_call("alerts", month="2026-11", settled=True, now="2026-11-10T19:30:00+08:00", **kw)}
+        files = [{"name": n, "asOf": "2026-11-10T19:00:00+08:00", "staleAfterMinutes": 70} for n in ("Item list", "Stock history")]
+        stock = {"from": "2026-11-01", "to": "2026-11-10", "lowCoverWeeks": 2, "counts": {}, "rows": [{"name": "A", "state": "ok"}, {"name": "B", "state": "ok"}, {"name": "C", "state": "ok"}]}
+        got = alerts(speed=speed, stock=stock, files=files)
+        self.assertEqual({k: (a["level"], a["title"]) for k, a in got.items() if k != "target"}, {
+            "provisional": ("ok", "Shopee and Lazada figures for Nov 2026 are final"),
+            "data_checks": ("ok", "Nov 2026 has no marketplace order without fees, no voucher or fee that is not shared to an item, and no held order"),
+            "lost_demand": ("ok", "No product sold out fast and stayed out"),
+            "stock": ("ok", "The top 3 sellers all have stock for 2 weeks or more"),
+            "files": ("ok", "The 2 data files checked are on schedule")})
+        self.assertIn("Item list, Stock history", got["files"]["how"], "the files it speaks of are listed")
+        # A product without a stock record cannot be judged: the working-out counts it.
+        blind = sum("no_stock_history" in r["flags"] for r in speed["rows"])
+        self.assertNotIn("no stock history", got["lost_demand"]["how"]) if not blind else None
+        speed["rows"][0]["flags"] = ["no_stock_history"]
+        self.assertIn("no stock history", alerts(speed=speed)["lost_demand"]["how"])
+        one = alerts(files=files[:1], stock=dict(stock, rows=stock["rows"][:1]))
+        self.assertEqual((one["files"]["title"], one["stock"]["title"]), ("The 1 data file checked is on schedule", "The top seller has stock for 2 weeks or more"))
+
+    def test_the_other_top_sellers_are_counted_and_none_is_no_all_clear(self):
+        def stock(*states):
+            rows = [{"name": "P%d" % i, "state": s, "stockNow": -1 if s == "below_zero" else 90, "units": 3, "onOrder": 0} for i, s in enumerate(states)]
+            return {a["kind"]: a for a in self.main_call("alerts", month="2026-11", stock={"from": "2026-11-01", "to": "2026-11-10", "lowCoverWeeks": 2, "counts": {}, "rows": rows})}
+        self.assertEqual(stock("below_zero", "ok", "ok")["stock"]["title"], "The other 2 of the top 3 sellers have stock for 2 weeks or more")
+        self.assertEqual(stock("below_zero", "ok")["stock"]["title"], "The other 1 of the top 2 sellers has stock for 2 weeks or more")
+        self.assertNotIn("stock", stock("below_zero", "below_zero"), "every one needs a stock check: none is left to call good")
+        none = stock()["stock"]
+        self.assertEqual((none["level"], none["title"]), ("idle", "No top sellers yet to check the stock of"))
 
     def test_a_long_list_names_the_first_ones_and_says_how_many_more(self):
         speed = self.speed_result()
@@ -1259,7 +1297,7 @@ class HomeAttentionTests(HubCase):
         out = self.call(fn="attention", alerts=self.full_alerts(files=[
             {"name": "Item list", "asOf": "2026-11-10T19:00:00+08:00", "staleAfterMinutes": 70}]))
         self.assertNotIn("files", [a["kind"] for a in out["items"]])
-        self.assertTrue(out["quiet"].startswith("All data files are on schedule. Nov 2026 figures are still provisional."), out["quiet"])
+        self.assertTrue(out["quiet"].startswith("The 1 data file checked is on schedule. Nov 2026 figures are still provisional."), out["quiet"])
         out = self.call(fn="attention", alerts=self.main_call("alerts", month="2026-11"))
         self.assertEqual([a["kind"] for a in out["items"]], ["data_checks"])
         # A source the page has not loaded is named, never dropped.
@@ -1267,13 +1305,30 @@ class HomeAttentionTests(HubCase):
 
     def test_a_month_with_no_marketplace_sale_yet_is_one_quiet_sentence(self):
         out = self.call(fn="attention", alerts=self.main_call("alerts", month="2026-12", marketplaceSold=False))
-        self.assertEqual(out, {"items": [], "quiet": "No marketplace sales this month yet, so there is no month status or data check."
-                                                     " Not loaded on this page: target pace, lost demand, top seller stock, data file times."})
+        self.assertEqual((out["items"], out["quiet"]), ([], "No marketplace sales this month yet, so there is no month status or data check."
+                                                            " Not loaded on this page: target pace, lost demand, top seller stock, data file times."))
+
+    def test_nothing_to_look_at_is_only_said_of_what_was_checked(self):
+        ok = {"kind": "stock", "level": "ok", "word": "Stock", "title": "Fine", "detail": "", "page": "stock", "how": "Rule of stock"}
+        out = self.call(fn="attention", alerts=[ok])
+        self.assertEqual((out["clear"], out["unchecked"]), ("The checks below found nothing that needs a look.", False))
+        gone = self.call(fn="attention", alerts=[ok] + [a for a in self.main_call("alerts", month="2026-11") if a["kind"] == "lost_demand"])
+        self.assertEqual((gone["items"], gone["unchecked"]), ([], True))
+        self.assertEqual(gone["clear"], "Nothing that needs a look was found, but not everything could be checked. See below.")
+        self.assertIn("Not loaded on this page: lost demand.", gone["quiet"])
+
+    def test_the_rule_behind_every_sentence_is_in_the_working_out(self):
+        """The limits of an all-clear were in its data and never on the page."""
+        alerts = self.full_alerts(files=[{"name": "Item list", "asOf": "2026-11-10T19:00:00+08:00", "staleAfterMinutes": 70}])
+        how = self.call(fn="attention", alerts=alerts)["how"]
+        self.assertEqual(sorted(h["text"] for h in how), sorted(a["how"] for a in alerts))
+        self.assertEqual([h["label"] for h in how][-2:], ["Nov 2026 figures are still provisional", "The 1 data file checked is on schedule"], "what needs a look comes first")
+        self.assertEqual(self.call(fn="attention", alerts=[a for a in self.main_call("alerts", month="2026-11") if a["word"] == "Not loaded"])["how"], [])
 
     def test_every_alert_lands_in_the_list_or_the_quiet_line(self):
         alerts = [
             {"kind": "target", "level": "ok", "word": "On pace", "title": "Shopee on or ahead of target pace by S$10.00.", "detail": "", "page": "sales", "how": "x"},
-            {"kind": "provisional", "level": "ok", "word": "Final", "title": "Oct 2026 figures are final on every platform", "detail": "", "page": "report", "how": "x"},
+            {"kind": "provisional", "level": "ok", "word": "Final", "title": "Shopee and Lazada figures for Oct 2026 are final", "detail": "", "page": "report", "how": "x"},
             {"kind": "data_checks", "level": "warn", "word": "Data", "title": "t", "detail": "d", "page": "checks", "counts": {"noFee": 0, "unallocated": 2, "held": 0}, "how": "x"},
             {"kind": "lost_demand", "level": "ok", "word": "Lost demand", "title": "Nothing sold out fast and stayed out", "detail": "", "page": "buying", "count": 0, "how": "x"},
             {"kind": "stock", "level": "ok", "word": "Stock", "title": "Top sellers all have 2 weeks of cover or more", "detail": "", "page": "stock", "how": "x"},
@@ -1281,7 +1336,7 @@ class HomeAttentionTests(HubCase):
         ]
         out = self.call(fn="attention", alerts=alerts)
         self.assertEqual([(a["title"], a["detail"]) for a in out["items"]], [("2 vouchers or fees are not shared to any item", "")])
-        self.assertEqual(out["quiet"], "Shopee on or ahead of target pace by S$10.00. Oct 2026 figures are final on every platform."
+        self.assertEqual(out["quiet"], "Shopee on or ahead of target pace by S$10.00. Shopee and Lazada figures for Oct 2026 are final."
                                        " Nothing sold out fast and stayed out. Top sellers all have 2 weeks of cover or more. All data files are on schedule.")
         for text in [out["quiet"]] + [a["title"] + " " + a["detail"] for a in out["items"]]:
             self.assertNotRegex(text, r"XB05|unallocated|undefined|null")

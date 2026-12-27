@@ -117,6 +117,16 @@ class SideFiles(unittest.TestCase):
         got = node(self.BODY + "try { await file(async () => { throw err('needs_reauth'); }); } catch (e) { out.e = e.code; }")
         self.assertEqual(got["e"], "needs_reauth")
 
+    def test_a_reload_keeps_the_last_good_figures_when_the_fault_can_pass(self):
+        """A Reload during a short fault emptied the Buying pages (#292 row 140, second review)."""
+        got = node(r"""
+        const err = (code) => Object.assign(new Error(code), { code });
+        out.r = ['unknown', 'tool_error', 'timeout', 'partial', 'mixed', 'file_missing', 'file_unreadable', 'file_version', 'budget'].map((c) => [c, L.keepsLast(err(c), true), L.keepsLast(err(c), false)]);
+        out.none = L.keepsLast(null, true);""")
+        self.assertEqual([r[0] for r in got["r"] if r[1]], ["unknown", "tool_error", "timeout", "partial", "mixed"], "a file that is gone, damaged or too new does not come back by waiting")
+        self.assertFalse(any(r[2] for r in got["r"]), "nothing to keep: the Hub opens without it")
+        self.assertTrue(got["none"])
+
     def test_which_files_the_hub_opens_without(self):
         self.assertEqual(node("out.side = L.SIDE;")["side"], ["state", "purchasing", "netSales"], "sales, sales by item and day, and the item list are behind every page")
 

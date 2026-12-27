@@ -8,6 +8,9 @@
  *                              orders, index, state, purchasing, consignment: the time in each file or its night's list, with or
  *                              without an offset (Singapore's then); null: it should be there and could not be read; undefined:
  *                              nobody waits for it, for example a file that is not switched on; weekly: hub_figures.weeklyFile() }
+ *   consignmentAt(c)        -> that time for the consignment files. c = { list: XBHubConsignment.months(), read: { month key: { model } or
+ *                              { code } }, asOf: the time of the night's list }, or empty while they load. A night that failed, a final
+ *                              month without its file and a month file that could not be read all count as not read.
  *   channelRows(table, name, ui) -> "Where sales came from", one short row per channel, from HM.channelGroupTable
  *   topSellers(view, index, purchasing) -> the best sellers of a Top sellers view with their stock, as Home counts them
  *   topSellersHtml(list, sel, ui) -> the Top 20 way to look at Top sellers: those that need a look first
@@ -28,6 +31,12 @@
       var t = at[f[0]];
       return { name: f[1], asOf: !t ? null : /([+-]\d\d:\d\d|Z)$/.test(t) ? t : t + "+08:00", staleAfterMinutes: HM.DEFAULTS.late[f[2] || "nightly"] };
     }).concat(at.weekly || []);
+  }
+  function consignmentAt(c) {
+    var l = c && c.list;
+    if (!l) return undefined;
+    if (l.failed || l.missing.length || Object.keys(c.read).some(function (k) { return c.read[k].code; })) return null;
+    return l.state === "not_ready" ? undefined : c.asOf;
   }
 
   function channelRows(table, name, ui) {
@@ -60,5 +69,5 @@
         ui.how("the " + rows.length + " item codes that sold most units in the period. Weeks left = stock now / units sold a week in the period; low is under " + list.lowCoverWeeks + " weeks.")
         : '<p class="empty">No sales in this period for these channels.</p>');
   }
-  return { FEES: FEES, files: files, channelRows: channelRows, topSellers: topSellers, topSellersHtml: topSellersHtml };
+  return { FEES: FEES, files: files, consignmentAt: consignmentAt, channelRows: channelRows, topSellers: topSellers, topSellersHtml: topSellersHtml };
 });

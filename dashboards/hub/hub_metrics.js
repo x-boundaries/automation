@@ -1198,7 +1198,8 @@
    * input: { feed, month, marketplaceSold (false: the item days hold no marketplace line in the month, so a month
  *   missing from the feed is not an error), targetPace, speed (buying_tools salesClearSpeed result), stock (topSellerStock),
    *   files: [{ name, asOf (ISO with offset; null: the file is not there), staleAfterMinutes, when (words for that time, if it is no writing time) }], now (ISO with offset) }.
-   * detail is text: the lost demand one has a line per item, so the page shows its line breaks. */
+   * detail is text: the lost demand one has a line per item, so the page shows its line breaks.
+   * An "ok" title is an all-clear: it says what its rule checked and no more, and how gives the rule's limits. */
   function homeAlerts(input) {
     var out = [], m = null;
     if (input.feed) {
@@ -1227,13 +1228,13 @@
         ? { kind: "provisional", level: "warn", word: "Provisional", title: m.label + " figures are still provisional",
             detail: prov.map(function (p) { return p + ": " + statusText(m.status[p]); }).join(" "), page: "report", how: provHow,
             notFinal: prov.map(function (p) { return { platform: p, reasons: m.status[p].reasons.slice() }; }) }
-        : { kind: "provisional", level: "ok", word: "Final", title: m.label + " figures are final on every platform", detail: "", page: "report", how: provHow });
+        : { kind: "provisional", level: "ok", word: "Final", title: input.feed.platforms.join(" and ") + " figures for " + m.label + " are final", detail: "", page: "report", how: provHow });
       var nf = m.issues.noFee.length, un = m.issues.unallocated.length, held = m.held.reduce(function (n, h) { return n + h.orders; }, 0);
       var dcHow = "Counted from the sales feed for " + m.label + ": marketplace invoices with items but no fee line, vouchers or fees not shared to any item, and orders held for payment reconciliation.";
       out.push(nf || un || held
         ? { kind: "data_checks", level: "warn", word: "Data", title: nf + " marketplace orders with no fee lines, " + un + " unallocated vouchers or fees, " + held + " held orders",
             detail: "Margin after fees is overstated for orders whose fees have not arrived.", site: m.site.length > 0, page: "checks", counts: { noFee: nf, unallocated: un, held: held }, how: dcHow }
-        : { kind: "data_checks", level: "ok", word: "Data", title: "No open sales data checks for " + m.label, detail: "", page: "checks", counts: { noFee: 0, unallocated: 0, held: 0 }, how: dcHow });
+        : { kind: "data_checks", level: "ok", word: "Data", title: m.label + " has no marketplace order without fees, no voucher or fee that is not shared to an item, and no held order", detail: "", page: "checks", counts: { noFee: 0, unallocated: 0, held: 0 }, how: dcHow });
     }
     // A Final month whose cost has moved since (#520 row 43): any month, since nobody opens an old one to look.
     var moved = input.feed ? input.feed.months.filter(function (x) { return x.costMoved; }) : [];
@@ -1250,12 +1251,12 @@
       // The buying tool states its own rule (with the days it used) in its notes; reuse it word for word.
       var ldHow = (sp.notes || []).filter(function (n) { return /^Lost demand = /.test(str(n)); })[0];
       if (!ldHow) throw fail("speed_shape", "the buying tool result has no lost demand rule note");
-      var others = sp.rows.filter(function (r) { return r.lostDemand; }).length - lost.length;
-      ldHow += " Named here: those that sold " + DEFAULTS.soldOutMin + " or more before they ran out, with a sound stock record." + (others ? " " + others + " more sold fewer, or their stock count is in doubt: Clear speed marks them all." : "");
+      var others = sp.rows.filter(function (r) { return r.lostDemand; }).length - lost.length, blind = sp.rows.filter(function (r) { return r.flags.indexOf("no_stock_history") >= 0; }).length;
+      ldHow += " Named here: those that sold " + DEFAULTS.soldOutMin + " or more before they ran out, with a sound stock record." + (others ? " " + others + " more sold fewer, or their stock count is in doubt: Clear speed marks them all." : "") + (blind ? " " + plural(blind, "product has", "products have") + " no stock history, so nobody can tell." : "");
       out.push(lost.length
         ? { kind: "lost_demand", level: "crit", word: "Lost demand", title: plural(lost.length, "product", "products") + " sold out fast and " + (lost.length === 1 ? "is" : "are") + " still out",
             detail: named(lost, function (r) { return rowName(r) + ": " + r.signal + (r.onOrder ? " (" + r.onOrder + " on order)" : ""); }), page: "buying", only: "soldOut", count: lost.length, how: ldHow }
-        : { kind: "lost_demand", level: "ok", word: "Lost demand", title: "No product that sold " + DEFAULTS.soldOutMin + " or more is sold out", detail: "", page: "buying", count: 0, how: ldHow });
+        : { kind: "lost_demand", level: "ok", word: "Lost demand", title: "No product sold out fast and stayed out" + (others ? ", apart from " + others + " that sold fewer than " + DEFAULTS.soldOutMin + (others === 1 ? " or has" : " or have") + " a stock count in doubt" : ""), detail: "", page: "buying", count: 0, how: ldHow });
     }
     // 5. Top sellers at or below zero, or low.
     var st = input.stock;
@@ -1268,10 +1269,12 @@
         out.push({ kind: "stock_count", level: "warn", word: "Stock count", title: odd.length + of + (odd.length === 1 ? "needs" : "need") + " a stock check",
           detail: named(odd, function (r) { return r.name + ": " + (r.stockNow === null ? "not in the item list" : formatUnits(r.stockNow) + " in AutoCount"); }), page: "stock", only: "topSellers", count: odd.length, from: st.from, to: st.to, how: stHow });
       }
-      out.push(few.length
+      var rest = st.rows.length - odd.length, top = "top " + st.rows.length + " sellers";
+      if (!st.rows.length) out.push({ kind: "stock", level: "idle", word: "Stock", title: "No top sellers yet to check the stock of", detail: "", page: "stock", counts: c, how: stHow });
+      else if (few.length || rest) out.push(few.length
         ? { kind: "stock", level: "warn", word: "Low stock", title: few.length + of + (few.length === 1 ? "is" : "are") + " low on stock",
             detail: named(few, left), page: "stock", only: "topSellers", count: few.length, counts: c, from: st.from, to: st.to, how: stHow }
-        : { kind: "stock", level: "ok", word: "Stock", title: odd.length ? "The other top sellers have stock for " + st.lowCoverWeeks + " weeks or more" : "Top sellers all have stock for " + st.lowCoverWeeks + " weeks or more", detail: "", page: "stock", counts: c, how: stHow });
+        : { kind: "stock", level: "ok", word: "Stock", title: (odd.length ? "The other " + rest + " of the " + top + (rest === 1 ? " has" : " have") : rest === 1 ? "The top seller has" : "The " + top + " all have") + " stock for " + st.lowCoverWeeks + " weeks or more", detail: "", page: "stock", counts: c, how: stHow });
     }
     // 6. Data files older than their schedule.
     if (!input.files) out.push(notLoaded("files", "Data file times", "checks"));
@@ -1288,7 +1291,7 @@
       out.push(late.length
         ? { kind: "files", level: "warn", word: "Late", title: plural(late.length, "data file is", "data files are") + " late",
             detail: late.map(function (f) { return f.name + ": " + (f.asOf === null ? "not loaded" : f.when || "last written " + stampWords(f.asOf)); }).join("\n"), page: "", how: fHow }
-        : { kind: "files", level: "ok", word: "On time", title: "All data files are on schedule", detail: "", page: "", how: fHow });
+        : { kind: "files", level: "ok", word: "On time", title: "The " + plural(input.files.length, "data file checked is", "data files checked are") + " on schedule", detail: "", page: "", how: fHow });
     }
     return out;
   }
@@ -1382,15 +1385,18 @@
   function plural(n, one, many) { return n + " " + (n === 1 ? one : many); }
   var LEVEL_ORDER = { crit: 0, warn: 1, ok: 2, idle: 2 };
 
-  /* homeAttention(alerts) -> { items, quiet } from homeAlerts(...).
+  /* homeAttention(alerts) -> { items, quiet, clear, unchecked, how } from homeAlerts(...).
+   * clear: the words when items is empty. unchecked: something could not be checked, so there is no green tick. how: the rule
+   * behind each sentence, those in items first, so the limits of an all-clear are on the page too.
    * items: the warn and crit alerts (crit first, then warn, each in homeAlerts' order), each with `open` (the
    * link words) and `ask` (the "Ask Claude why" question). Month still provisional is a note, not an alarm, so
    * it goes to the quiet line with the ok and idle alerts. quiet: one plain line, "" when there is nothing. */
   function homeAttention(alerts) {
     if (!Array.isArray(alerts)) throw fail("alerts", "a list is needed");
-    var items = [], ok = [], idle = [], notLoadedNames = [], provisional = "";
+    var items = [], ok = [], idle = [], notLoadedNames = [], provisional = "", rules = [];
     alerts.forEach(function (a) {
       if (!a || !has(LEVEL_ORDER, a.level)) throw fail("alerts", "unknown level " + str(a && a.level));
+      if (a.how && a.word !== "Not loaded" && a.level !== "warn" && a.level !== "crit" || a.kind === "provisional" && a.level === "warn") rules.push({ label: a.title, text: a.how });
       if (a.kind === "provisional" && a.level === "warn") {
         // The builder's reasons usually name their platform already ("Shopee final from 10 Dec"): no "Shopee: " then.
         provisional = [sentence(a.title)].concat((a.notFinal || []).map(function (p) {
@@ -1423,7 +1429,9 @@
     });
     items.sort(function (x, y) { return LEVEL_ORDER[x.level] - LEVEL_ORDER[y.level]; });  // stable: ties keep homeAlerts' order
     var quiet = ok.concat(provisional ? [provisional] : [], idle, notLoadedNames.length ? ["Not loaded on this page: " + notLoadedNames.join(", ") + "."] : []);
-    return { items: items, quiet: quiet.join(" ") };
+    var unchecked = notLoadedNames.length > 0;
+    return { items: items, quiet: quiet.join(" "), unchecked: unchecked, how: items.map(function (a) { return { label: a.title, text: a.how }; }).concat(rules),
+      clear: unchecked ? "Nothing that needs a look was found, but not everything could be checked. See below." : "The checks below found nothing that needs a look." };
   }
 
   // ---- Order planner (owner ruling, 9 Dec 2026; the Buying page wires it in lane H4).
