@@ -314,7 +314,6 @@ function xbBanner(text) {
     + ';font-weight:bold', xbText(text));
 }
 
-// The small print: each line stays one plain string, because the inbox check reads the last one.
 // The small print. Its dates and amounts stay on one line too, but the last line is plain: the inbox check reads it.
 function xbFooter(lines) {
   return xbRow('padding:' + XB_S.footer, '<div style="border-top:' + XB_Z.hairline + ' solid ' + XB_C.rule + ';padding-top:'
@@ -516,7 +515,8 @@ const xbStart = (text) => (/^(?!icebreaker\b)[a-z]+(?![\w./:-])/.test(text) ? te
 // The parts of the plain lines: { headline, rows: [{ what, detail: [lines] }], next, small: [texts], codes }.
 // Line shapes: "CODE: help" (the lines right after it belong to it), "Label: value", "Why:" (names what follows),
 // "- item", "Next: x", a runbook or run id (small print), and any other sentence (a "Details" row). A blank line ends a
-// row. A long line without an end mark goes on in the next one: callers wrap their sentences.
+// row. A long line without an end mark goes on in the next one: callers wrap their sentences. Not so after a folder path
+// or a number that ends the line ("with these names: 2027/Bills"): that is a value to copy, and the next line is its own.
 function xbAlertParts(opts) {
   const codes = [];
   const words = (text) => xbStart(text.split(' ').map((word) => {
@@ -536,11 +536,13 @@ function xbAlertParts(opts) {
     return m && m[1].replace(/\([^)]*\)/g, ' ').trim().split(/ +/).length <= most ? m : null;
   };
   const isBullet = (line) => /^ *- +\S/.test(line);
+  const endsOnValue = (line) => /: (?:[^:]*\/[^:]*|[^:]*\d[^\s:]*)$/.test((CODE_LINE.exec(line) || labelOf(line) || ['', '', line])[2]);
   const lines = [];
   for (const line of opts.lines.map(String)) {
     const last = lines.length ? lines[lines.length - 1] : '';
     const text = line.trim();
-    const goesOn = last.length >= 60 && !/[.:!?)]$/.test(last) && !CODE_LINE.test(text) && !labelOf(text) && !/:$/.test(text);
+    const goesOn = last.length >= 60 && !/[.:!?)]$/.test(last) && !CODE_LINE.test(text) && !labelOf(text) && !/:$/.test(text)
+      && !(/^[A-Z]/.test(text) && endsOnValue(last));
     if (text && last && !isBullet(line) && (goesOn || (/^ /.test(line) && !/:$/.test(last)))) lines[lines.length - 1] = last + ' ' + text;
     else lines.push(isBullet(line) ? line.replace(/^( *)- +/, '$1- ').trimEnd() : text);
   }

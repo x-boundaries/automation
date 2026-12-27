@@ -244,5 +244,95 @@ class AccountsNoticeFaultTests(SenderCase):
         self.assertEqual((got["emails"], got["new_rows"], got["answer"]), ([], [], {"outcome": "rejected", "reason": "NOTICE_KIND"}))
 
 
+# No connection was made, so nothing was sent: the only faults a sender may try again after.
+NO_CONNECTION = ("ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED")
+# Gmail may have the email already, or it answered no: never tried again. Fault -> the reason in the log row.
+FINAL = {"ECONNABORTED": "no_answer", "ETIMEDOUT": "no_answer", "ECONNRESET": "no_answer", "EPIPE": "no_answer",
+         "ENETUNREACH": "gmail_error", "401": "http_401", "429": "http_429", "503": "http_503"}
+SENDERS = {
+    # sender -> (a call of it, waits when every try fails, the answer after a send, the answer after a failed one)
+    "alert": (lambda **extra: alert(ALERTS["lines"][0], **extra), [2, 2], lambda: {"ok": True, "outcome": "sent", "code": ""},
+              lambda code: {"ok": False, "outcome": "send_failed", "code": code}),
+    "heartbeat": (lambda **extra: alert(ALERTS["heartbeat"][0], **extra), [30, 30], lambda: {"ok": True, "outcome": "sent", "code": ""},
+                  lambda code: {"ok": False, "outcome": "send_failed", "code": code}),
+    "notice": (lambda **extra: notice(**extra), [2, 2], lambda: {"outcome": "sent", "reason": ""},
+               lambda code: {"outcome": "send_failed", "reason": code}),
+}
+
+
+class SendAgainTests(SenderCase):
+    """A send is tried again only when no connection to Gmail was made (#325 row 41, the lost heartbeat of 27 Dec 2026)."""
+
+    def test_an_email_goes_out_once_after_a_moment_without_a_connection(self):
+        cases = {(name, fault, lost): call(gmail=[fault] * lost + [""]) for name, (call, *_) in SENDERS.items()
+                 for fault in NO_CONNECTION for lost in (1, 2)}
+        for (name, fault, lost), got in zip(cases, play(list(cases.values()))):
+            with self.subTest(sender=name, fault=fault, lost=lost):
+                _, waits, sent, _ = SENDERS[name]
+                self.check_mail(got)
+                self.assertEqual((got["tries"], got["waits"]), (lost + 1, waits[:lost]))
+                self.assertEqual(got["answer"], sent())
+                self.check_rows(got["new_rows"], 1)
+                self.assertEqual((got["new_rows"][0]["outcome"], got["new_rows"][0]["code"]), ("sent", ""))
+
+    def test_the_second_try_sends_the_same_email(self):
+        for name, (call, *_) in SENDERS.items():
+            with self.subTest(sender=name):
+                first, second = (read(got["emails"][0]) for got in play([call(), call(gmail=["EAI_AGAIN", ""])]))
+                self.assertEqual((second["Subject"], second["To"]), (first["Subject"], first["To"]))
+                clean = lambda message: re.sub(r"\d\d:\d\d", "", text_of(message))  # noqa: E731
+                self.assertEqual(clean(second), clean(first))
+
+    def test_three_tries_at_most_and_one_row_that_says_why(self):
+        for name, (call, waits, _, failed) in SENDERS.items():
+            for fault, got in zip(NO_CONNECTION, play([call(gmail=[fault]) for fault in NO_CONNECTION])):
+                with self.subTest(sender=name, fault=fault):
+                    self.assertEqual((got["emails"], got["tries"], got["waits"]), ([], 3, waits))
+                    self.assertEqual(got["answer"], failed("no_connection"))
+                    self.check_rows(got["new_rows"], 1)
+                    self.assertEqual((got["new_rows"][0]["outcome"], got["new_rows"][0]["code"]), ("send_failed", "no_connection"))
+
+    def test_an_email_that_may_have_been_sent_is_never_sent_again(self):
+        for name, (call, _, _, failed) in SENDERS.items():
+            for (fault, code), got in zip(FINAL.items(), play([call(gmail=[fault, ""]) for fault in FINAL])):
+                with self.subTest(sender=name, fault=fault):
+                    self.assertEqual((len(got["emails"]), got["tries"], got["waits"]), (1, 1, []))
+                    self.assertEqual(got["answer"], failed(code))
+                    self.check_rows(got["new_rows"], 1)
+                    self.assertEqual((got["new_rows"][0]["outcome"], got["new_rows"][0]["code"]), ("send_failed", code))
+
+    def test_a_dropped_line_on_the_second_try_ends_it(self):
+        for name, (call, waits, _, failed) in SENDERS.items():
+            with self.subTest(sender=name):
+                (got,) = play([call(gmail=["ENOTFOUND", "ECONNRESET", ""])])
+                self.assertEqual((len(got["emails"]), got["tries"], got["waits"]), (1, 2, waits[:1]))
+                self.assertEqual(got["answer"], failed("no_answer"))
+                self.assertEqual([(one["outcome"], one["code"]) for one in got["new_rows"]], [("send_failed", "no_answer")])
+
+    def test_the_caller_has_its_answer_within_ten_seconds(self):
+        # The server jobs that call a webhook give up after 10 seconds. One that gave up would ask for the same alert again
+        # next time. A good send takes 1 to 2.3 seconds (live log, Dec 2026). The heartbeat has no such limit.
+        for name in ("alert", "notice"):
+            call = SENDERS[name][0]
+            slow = (0.1, 1, 2, 3.5, 3.9, 4.1, 9)
+            for seconds, lost, sent in zip(slow, play([call(gmail=["EAI_AGAIN"], slow=s) for s in slow]),
+                                           play([call(gmail=["EAI_AGAIN", ""], slow=s) for s in slow])):
+                with self.subTest(sender=name, seconds=seconds):
+                    self.assertLess(lost["took"], 10)
+                    if sent["emails"]:
+                        self.assertLess(sent["took"] + 2.3, 10)
+                    self.assertEqual(sent["tries"], 2 if seconds < 4 else 1)
+        (heartbeat,) = play([SENDERS["heartbeat"][0](gmail=["EAI_AGAIN"], slow=9)])
+        self.assertEqual((heartbeat["tries"], heartbeat["waits"]), (3, [30, 30]))
+
+    def test_an_alert_is_sent_when_a_step_and_the_first_try_both_fail(self):
+        steps = [*code_steps(OPS), "every step"]
+        for step, got in zip(steps, play([alert(ALERTS["heartbeat"][0], runner={"step": step}, gmail=["ENOTFOUND", ""]) for step in steps])):
+            with self.subTest(step=step):
+                self.check_mail(got)
+                self.assertEqual(got["answer"], {"ok": True, "outcome": "sent", "code": ""})
+                self.check_rows(got["new_rows"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()
