@@ -69,6 +69,11 @@
     return { title: words[0], detail: words[1] };
   }
 
+  // Was a call certainly refused? Any other error (no answer in time, an answer that is too large) leaves open whether it was done.
+  var REFUSED = ["tool_error", "needs_reauth", "server_not_connected", "selection_required", "server_not_found", "not_in_manifest", "blocked_by_policy", "approval_required", "consent_required", "bad_request",
+    "rate_limited", "not_granted", "capability_disabled", "capability_removed", "transform_error", "held_export"];
+  function refused(error) { return !!error && REFUSED.indexOf(error.code) >= 0; }
+
   function link(mcp, opts) {
     var sleep = (opts && opts.sleep) || function (ms) { return new Promise(function (r) { setTimeout(r, ms); }); };
     async function call(server, tool, input, again) {
@@ -97,5 +102,5 @@
     }
     return { call: function (server, tool, input) { return call(server, tool, input); }, rows: rows, look: look, add: add };
   }
-  return { DRIVE: DRIVE, SHEETS: SHEETS, link: link, gap: gap, cells: cells, trouble: trouble };
+  return { DRIVE: DRIVE, SHEETS: SHEETS, link: link, gap: gap, cells: cells, trouble: trouble, refused: refused };
 });

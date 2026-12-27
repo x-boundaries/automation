@@ -178,11 +178,28 @@ class Saving(unittest.TestCase):
         self.assertEqual(r, [1, ["Shopee", "200.00", "200.00"], 0, "Saved."])
 
     def test_a_refused_or_lost_save_is_never_called_saved_and_keeps_what_was_typed(self):
-        for wrong, title in (("refuse", "Not saved."), ("lost", "Not saved.")):
+        for wrong, title in (("refuse", "Not saved."), ("lost", "The save may still arrive.")):
             r = js("""const s = new Sheet(HEAD), p = await new Person(s, "A").open(s); s.wrong[x] = true; await p.save({ [S]: "45000" });
               return { mode: p.d.state.mode, title: say(p.d), detail: p.d.state.note.detail, typed: p.d.value(S), adds: s.adds, told: p.saved.length, rows: s.rows.length };""", wrong)
             self.assertEqual((r["mode"], r["title"], r["typed"], r["adds"], r["told"], r["rows"]), ("edit", title, "45000", 1, 0, 1), wrong)
-            self.assertIn("Google Sheets refused it" if wrong == "refuse" else "did not reach the Sheet", r["detail"])
+            self.assertIn("Google Sheets refused it" if wrong == "refuse" else "Google may still add it", r["detail"])
+
+    def test_only_a_refusal_is_not_saved_and_an_unknown_end_says_so_after_drop_it_too(self):
+        r = js("""const out = {};
+          for (const code of ["tool_error", "needs_reauth", "approval_required", "server_unavailable", "upstream_error", "response_too_large", "something_new", null]) {
+            const s = new Sheet(HEAD), p = await new Person(s, "A").open(s); s.add = async () => { if (code) throw { code, svc: "Google Sheets" }; }; await p.save({ [S]: "45000" });
+            const at = say(p.d); p.d.cancel(); p.d.drop(); out[code] = [at, say(p.d) || ""];
+          } return out;""")
+        for code, got in r.items():
+            sure = code in ("tool_error", "needs_reauth", "approval_required")
+            self.assertEqual(got, ["Not saved.", ""] if sure else ["The save may still arrive.", "The last save could not be checked."], code)
+
+    def test_a_save_that_lands_after_the_page_looked_is_found_and_not_added_again(self):
+        r = js("""const s = new Sheet(HEAD), add = s.add.bind(s), p = await new Person(s, "A").open(s); let land;
+          s.add = async (l) => { land = () => add(l); throw { code: "server_unavailable", svc: "Google Sheets" }; };
+          await p.save({ [S]: "45000" }); const at = [say(p.d), p.d.state.mode, p.d.value(S)]; await land(); p.d.check(); await p.d.save();
+          return [at, say(p.d), p.d.value(S), s.rows.length];""")
+        self.assertEqual(r, [["The save may still arrive.", "edit", "45000"], "These figures are in the Sheet already.", "45,000", 2])
 
     def test_when_the_answer_never_comes_the_sheet_decides(self):
         r = js("""const s = new Sheet(HEAD), p = await new Person(s, "A").open(s); s.wrong.noAnswer = true; await p.save({ [S]: "45000" }); return [say(p.d), s.rows.length, s.adds];""")
@@ -300,6 +317,28 @@ class WhatTheHubCompares(unittest.TestCase):
         self.assertEqual((r["months"][6]["total_target"], r["months"][6]["net_sales_so_far"]), (None, None))
 
 
+class Words(unittest.TestCase):
+    HTML = """const tab = T.make({ me: () => "A", may: () => false, now: () => "2027-03-10T15:00:00+08:00", esc: String, timeOf: String, how: () => "", phone: () => false, sales: () => null,
+      profiles: () => Promise.resolve({}), draw: () => {} }), show = (rows) => { tab.desk.put(HEAD.concat(rows)); return tab.html().replace(/<[^>]+>/g, " ").replace(/\\s+/g, " "); };
+      const row = (now, before, by, id) => ["2027", "3", "Shopee", now, before, by, "", id];"""
+
+    def test_the_page_says_where_shopee_and_lazada_sales_come_from(self):
+        page, ask = js(self.HTML + "return [show([]), T.askView(T.read(HEAD), 2027, () => null).sales_from];")
+        self.assertNotIn("the same way", page)
+        for said in (page, ask):
+            self.assertIn("The Hub counts Shopee and Lazada from SiteGiant. The sales emails count them from AutoCount for now", said)
+
+    def test_a_row_that_does_not_know_the_one_before_it_is_told_in_words_that_always_hold(self):
+        cases = {"the same moment": """[row("100.00", "none", "A", "1"), row("300.00", "none", "B", "2")]""", "typed by hand": """[row("100.00", "none", "A", "1"), row("300.00", "none", "", "")]""",
+                 "a spoiled row between": """[row("100.00", "none", "A", "1"), row("2oo", "100.00", "A", "2"), row("300.00", "200.00", "B", "3")]""", "no row before it": """[row("300.00", "100.00", "B", "3")]"""}
+        for what, rows in cases.items():
+            page = js(self.HTML + "return show(" + rows + ");")
+            self.assertIn("Shopee, Mar 2027: the last figure did not take the one before it into account.", page, what)
+            self.assertIn("Before: %s. Last: 300" % ("none" if what == "no row before it" else "100, saved by Someone"), page, what)
+            self.assertIn("The last one counts for now", page, what)
+            self.assertNotIn("two people saved", page.lower(), what)
+
+
 class Years(unittest.TestCase):
     def test_newest_year_first_and_the_year_with_targets_opens(self):
         code = """const at = (now, rows) => { const p = new Person(new Sheet(HEAD), "A", { now: () => now }); p.d.put(HEAD.concat(rows)); return [p.d.years(), p.d.state.year]; };
@@ -389,6 +428,7 @@ class OnThePage(unittest.TestCase):
         self.assertIn("Jan 2027 over - - 30,500 1,000 40,000 20,000 - 8,000 99,500 49,750 50.0%", self.r["computer"]["reader"]["text"])
         self.assertIn("Feb 2027 over - - 31,000 1,000 40,000 20,000 - 8,000 100,000 0 0.0%", self.r["computer"]["reader"]["text"])
         self.assertIn("Jul 2027 - - 33,500 1,000 40,000 20,000 - - - - -", self.r["computer"]["reader"]["text"], "one channel without a target: no Total")
+        self.assertIn("Apr 2027 - - 32,000 1,000 40,000 20,000 - 8,000 101,000 - -", self.r["computer"]["reader"]["text"], "a target but no sales yet: no share, not 0.0%")
         self.assertIn("Wholesale and other 8,000 Net sales so far 49,750 Of target 50.0%", self.r["phone"]["reader"]["card"])
 
     def test_the_boxes_are_big_enough_and_the_page_does_not_slide_sideways(self):

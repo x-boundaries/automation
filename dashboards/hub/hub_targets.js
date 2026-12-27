@@ -5,7 +5,7 @@
  * "Shopee + Lazada" are one figure for two channels: it goes before the two of its own, which may stand beside it.
  *
  * Rows:   read(rows) -> the book: { now: { "2027-03|Shopee": { cents, by, at } }, history, bad: [row numbers in the Sheet that cannot be
- *         read], gap (XBSheet.gap), clash: { key: two people saved it in the same moment } }.
+ *         read], gap (XBSheet.gap), clash: { key: the last figure did not know the one before it } }.
  *         monthTotal(book, ym) -> cents, or null unless every channel has a figure or is part of a "together" figure.
  *         toSupplied(book, year, restKeys) -> what hub_metrics.js compares sales with, or null when the year has no target.
  *         block(text, at) -> the figures of a block copied in Excel. askView(...) -> what Ask Claude gets.
@@ -30,6 +30,11 @@
   var COLUMNS = ["MG store", "Shopify", MG, "JBM store", "Shopee", "Lazada", ES, "Wholesale and other"];   // as on the screen
   var MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(" ");
   var NONE = "none", MAX = 10000000 * 100, FIRST_YEAR = 2026, LAST_YEAR = 2099, AGAIN_MS = 8000, SHORT = 20;
+  var LOOKS_FIRST = " What you typed is still here. Select Check and save again in a minute: the page then looks first whether it is in the Sheet.";
+
+  // Where the sales beside a target come from. The emails' sentence stands only here: the page and Ask Claude both show it.
+  var EMAILS = "The sales emails count them from AutoCount for now, so their share of a target can differ.";
+  var SALES_FROM = "The Hub counts Shopee and Lazada from SiteGiant. " + EMAILS;
 
   function has(o, k) { return Object.prototype.hasOwnProperty.call(o, k); }
   function ymOf(y, m) { return y + "-" + (m < 10 ? "0" : "") + m; }
@@ -64,7 +69,7 @@
       var y = /^\d{4}$/.test(r[0]) ? +r[0] : 0, m = /^\d{1,2}$/.test(r[1]) ? +r[1] : 0, v = cents(r[3]), was = cents(r[4]);
       if (y < FIRST_YEAR || y > LAST_YEAR || m < 1 || m > 12 || COLUMNS.indexOf(r[2]) < 0 || v === undefined || was === undefined) { bad.push(i + 1); return; }
       var k = ymOf(y, m) + "|" + r[2], old = now[k] ? now[k].cents : null, by = String(r[5] || ""), at = String(r[6] || "");
-      // This row did not know the one before it: two saves in the same moment. One more save settles it.
+      // This row did not know the one before it: two saves in the same moment, or a row typed by hand. One more save settles it.
       if (was !== old && v !== old) clash[k] = { key: k, now: v, other: old, by: by, otherBy: now[k] ? now[k].by : "" };
       else delete clash[k];
       now[k] = { cents: v, by: by, at: at };
@@ -250,7 +255,7 @@
       if (gone()) return;
       try { raw = await env.sheet.read(); after = read(raw); } catch (e) {
         if (gone()) return;
-        to("edit"); s.unsure = true; note("crit", "The save was sent, but could not be checked.", XS.trouble(e, "Check and save").title + " What you typed is still here. Select Check and save again: the page then looks first whether it is in the Sheet, and saves nothing twice."); env.changed();
+        to("edit"); s.unsure = true; note("crit", "The save was sent, but could not be checked.", XS.trouble(e, "Check and save").title + LOOKS_FIRST); env.changed();
         return;
       }
       if (gone()) return;
@@ -264,7 +269,8 @@
       }
       s.seen = s.book = after; to("edit");
       if (how === "changed") note("crit", "The Sheet changed what was saved.", 'Tell the automation owner: every cell of the tab "' + TAB + '" must be plain text.');
-      else note("crit", "Not saved.", (failed && failed.code === "tool_error" ? "Google Sheets refused it. You may only be able to view the Sheet." : "It did not reach the Sheet.") + " What you typed is still here.");
+      else if (XS.refused(failed)) note("crit", "Not saved.", (failed.code === "tool_error" ? "Google Sheets refused it. You may only be able to view the Sheet." : XS.trouble(failed, "Check and save").title) + " What you typed is still here.");
+      else { s.unsure = true; note("crit", "The save may still arrive.", (failed ? XS.trouble(failed, "Check and save").title + " " : "") + "It is not in the Sheet yet, but Google may still add it." + LOOKS_FIRST); }
       env.changed();
     }
     async function again(mine) {
@@ -316,7 +322,7 @@
 
   // What Ask Claude reads for the view: a year's targets in S$, and each month's sales where the page has them.
   function askView(book, year, sales) {
-    return { year: year, unit: "S$ net sales a month, without GST", source: "typed by a person on the Sales targets page", months: monthsOf(year).map(function (ym) {
+    return { year: year, unit: "S$ net sales a month, without GST", sales_from: SALES_FROM, source: "typed by a person on the Sales targets page", months: monthsOf(year).map(function (ym) {
       var o = { month: ym, targets: {}, total_target: null, net_sales_so_far: null }, t = monthTotal(book, ym), n = sales(ym);
       COLUMNS.forEach(function (c) { var v = val(book, ym + "|" + c); if (v !== null) o.targets[label(c)] = v / 100; });
       if (t !== null) o.total_target = t / 100;
@@ -414,8 +420,9 @@
       }).join("") + "<div>" + btn("back", "Back to the boxes") + "</div>";
     }
     function clashHtml() {
+      var by = function (id) { return id ? ", saved by " + name(id) : ""; };
       return d.clashes().map(function (c) {
-        return banner({ level: "", title: nameOf(c.key) + ": two people saved it in the same moment.", detail: name(c.otherBy) + " saved " + figure(c.other) + " and " + name(c.by) + " saved " + figure(c.now) + ". The last one counts for now: " + figure(c.now) + "." },
+        return banner({ level: "", title: nameOf(c.key) + ": the last figure did not take the one before it into account.", detail: "Before: " + figure(c.other) + by(c.otherBy) + ". Last: " + figure(c.now) + by(c.by) + ". The last one counts for now. This happens when two people save in the same moment, or when somebody types in the Sheet itself." },
           env.may() ? '<div class="tg-acts">' + btn("settle", "Keep " + figure(c.now), at(c.key, c.now)) + btn("settle", "Use " + figure(c.other), at(c.key, c.other)) + "</div>" : "");
       }).join("");
     }
@@ -432,7 +439,7 @@
     }
     function html() {
       var b = s.seen || s.book, editing = s.mode === "edit", may = env.may(), listing = s.mode === "check" || s.mode === "saving" || s.mode === "conflict";
-      var out = '<div class="tg-page"><div class="panel-head"><h2>Sales targets</h2></div><p class="say">Net sales per month in S$, <strong>without GST</strong>, after vouchers and returns. The Hub and the sales emails count sales the same way.</p>';
+      var out = '<div class="tg-page"><div class="panel-head"><h2>Sales targets</h2></div><p class="say">Net sales per month in S$, <strong>without GST</strong>, after vouchers and returns.</p><p class="small muted">' + esc(SALES_FROM) + "</p>";
       if (!b) return out + "</div>";
       learn();
       if (s.jump) open = s.jump.slice(0, 7);   // on a phone the box that was refused stands in its month's card
