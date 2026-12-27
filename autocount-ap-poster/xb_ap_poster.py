@@ -115,6 +115,7 @@ ROW_ID_RE = re.compile(r"\A[a-z0-9][a-z0-9_-]{7,63}\Z")
 SUPPLIER_KEY_RE = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,31}\Z")
 PRINTABLE_RE = re.compile(r"\A[\x20-\x7e]*\Z")
 INVOICE_NO_RE = re.compile(r"\A[\x21-\x7e](?:[\x20-\x7e]{0,28}[\x21-\x7e])?\Z")  # 30 characters: AutoCount's PI.SupplierInvoiceNo
+FILE_INVOICE_NO_RE = re.compile(r"\A[\x21-\x7e](?:[\x20-\x7e]{0,38}[\x21-\x7e])?\Z")  # what the approval workflow takes: over 30 is read, then held
 ITEM_CODE_RE = re.compile(r"\A[\x21-\x7e](?:[\x20-\x7e]{0,28}[\x21-\x7e])?\Z")
 CODE_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9 ._/-]{0,29}\Z")
 QTY_RE = re.compile(r"\A[0-9]{1,9}(?:\.[0-9]{1,4})?\Z")
@@ -172,6 +173,10 @@ EXIT_LOCKED = 4
 # shared example is tests/fixtures/ap_poster_status.fake.fixture.
 STATUS_SCHEMA = "xb.ap_poster.status.v1"
 UNEXPECTED_ERROR = "unexpected_error"  # the ledger code for a run that ended on an unexpected error
+# What a value that nobody foresaw raises (an empty quantity, a date outside the calendar). It holds that one bill, or
+# marks that one read-back; an error of the database or the bridge (PosterError and all others) still ends the run.
+UNFORESEEN_VALUE = (ArithmeticError, AttributeError, LookupError, TypeError, ValueError)
+NOT_JUDGED = "bill_cannot_be_judged"
 STATUS_NAME = "last_run_status.json"
 STATUS_KEYS = ("schema", "finished_at", "book_live", "dry_run", "exit", "result", "attention", "login_hold", "rows")
 # result by exit code; "failed" when the run itself failed (run_failed, an unreadable audit, a crash)
@@ -621,7 +626,7 @@ def parse_approved(raw: Any, file_row_id: str) -> Approval | StockApproval:
     if not isinstance(supplier, str) or not SUPPLIER_KEY_RE.match(supplier):
         raise PosterError("approval_supplier_invalid")
     invoice_no = payload["invoice_no"]
-    if not isinstance(invoice_no, str) or not INVOICE_NO_RE.match(invoice_no):
+    if not isinstance(invoice_no, str) or not FILE_INVOICE_NO_RE.match(invoice_no):
         raise PosterError("approval_invoice_no_invalid")
     invoice_date = _iso_date(payload["invoice_date"], "approval_invoice_date_invalid")
     if payload.get("due_date") is not None:
@@ -769,6 +774,18 @@ def publish_in_place(target: Path, data: bytes) -> None:
     writer.publish_verified(target, data, WRITE_TAG)
 
 
+class RefusedApproval(PosterError):
+    """An approved file that is not taken. `approved_at` is the tick it names, so that the answer can name it too: the
+    approval workflow shows a reason only on the tick it answers. None when the file names none for its own row."""
+
+    def __init__(self, code: str, raw: Any, file_row_id: str):
+        super().__init__(code)
+        self.approved_at: str | None = None
+        if isinstance(raw, dict) and raw.get("row_id") == file_row_id:
+            with contextlib.suppress(PosterError):
+                self.approved_at = _timestamp(raw.get("approved_at"), code)
+
+
 class QueueFolder:
     """Reads approved/ and undo/, writes results/. Never edits or deletes an
     approved or undo file."""
@@ -790,12 +807,13 @@ class QueueFolder:
         except (OSError, ValueError):
             return None
 
-    def approvals(self) -> Iterator[tuple[str, Approval | StockApproval | PosterError]]:
+    def approvals(self) -> Iterator[tuple[str, Approval | StockApproval | RefusedApproval]]:
         for row_id, path in self._list("approved"):
+            raw = self._read(path)
             try:
-                yield row_id, parse_approved(self._read(path), row_id)
+                yield row_id, parse_approved(raw, row_id)
             except PosterError as exc:
-                yield row_id, exc
+                yield row_id, RefusedApproval(exc.code, raw, row_id)
 
     def undos(self) -> Iterator[tuple[str, UndoRequest | PosterError]]:
         for row_id, path in self._list("undo"):
@@ -1820,7 +1838,7 @@ def result_record(row: RowState, settings: Settings, at: str) -> dict[str, Any] 
         record["detail"] = row.detail
     # The key this result answers, so the approval workflow can tell a fresh
     # answer from an old one: approved_at for a post or hold answer (null only
-    # when the approved file could not be read), requested_at for an undo answer.
+    # when the approved file names no tick), requested_at for an undo answer.
     record["approved_at"] = row.approved_at
     if row.requested_at:
         record["requested_at"] = row.requested_at
@@ -1860,7 +1878,7 @@ class ConsignmentSource:
 
     def source_lines(self, reader: Any, creditor_code: str, doc_keys: Iterable[int]) -> dict[int, SourceLine]:
         """By line key; every open PC line of the creditor, whichever documents are asked for."""
-        return {int(r["pc_dtl_key"]): SourceLine(_d(r["transfered_qty"] or 0), _norm(r["tax_code"])) for r in reader.pc_lines(creditor_code)}
+        return source_lines_of(reader.pc_lines(creditor_code), "pc_dtl_key")
 
     def undo_mismatches(self, reader: Any, doc_key: int) -> list[str]:
         """What else, besides the source counters, a cancel must have put right."""
@@ -1871,15 +1889,20 @@ class ConsignmentSource:
 
     def retry(self, reasons: Iterable[str]) -> str:
         """A guard hold is checked again on every run."""
-        return RETRY_AUTO
+        return RETRY_NEW_TICK if NOT_JUDGED in reasons else RETRY_AUTO
+
+    def supplier(self, settings: Settings, approval: Approval) -> SupplierSettings | None:
+        return settings.suppliers.get(approval.supplier)
 
     def evaluate(self, reader: Any, settings: Settings, approval: Approval, today: date) -> Decision:
-        supplier = settings.suppliers.get(approval.supplier)
+        supplier = self.supplier(settings, approval)
         if supplier is None:
             return Decision(None, None, ["supplier_not_configured"])
         reasons: list[str] = []
         if approval.check_result != "MATCH":
             reasons.append("check_result_not_match")
+        if not INVOICE_NO_RE.match(approval.invoice_no):
+            reasons.append("invoice_no_too_long")
         reasons += money_reasons(approval, supplier.tax_code)
         reasons += date_reasons(approval.invoice_date, settings.from_date, today)
         reasons += creditor_reasons(reader, supplier.creditor_code)
@@ -1891,9 +1914,11 @@ class ConsignmentSource:
             # (VM proof r10, C7), so a repost after an undo needs the number re-keyed: hold before any AutoCount call.
             reasons.append("supplier_invoice_no_used_by_cancelled")
         reasons += marker_reasons(reader, approval.row_id)
-        allocations, alloc_reasons = allocate(approval, reader.pc_lines(supplier.creditor_code), supplier.tax_code)
+        pc_rows = reader.pc_lines(supplier.creditor_code)
+        allocations, alloc_reasons = allocate(approval, pc_rows, supplier.tax_code)
         reasons += alloc_reasons
-        return Decision(supplier, planned(self, reader, supplier.creditor_code, approval, allocations), sorted(set(reasons)))
+        return Decision(supplier, planned(self.kind, supplier.creditor_code, approval, allocations, source_lines_of(pc_rows, "pc_dtl_key")),
+                        sorted(set(reasons)))
 
 
 # Every reason a stock bill is held for, and what happens next (plan #197 row 52, 5.3). A reason that is not here
@@ -1902,7 +1927,7 @@ STOCK_RETRY: Mapping[str, str] = {
     **dict.fromkeys(("supplier_not_configured", "stock_supplier_off", "creditor_not_found", "creditor_inactive", "before_from_date", "invoice_date_in_future",
                      "charge_item_not_set", "charge_item_not_usable"), RETRY_AUTO),
     **dict.fromkeys(("approval_withdrawn", "creditor_not_the_suppliers", "tax_treatment_not_the_suppliers", "billed_more_than_received", "receipt_cancelled",
-                     "receipt_line_gone", "receipt_changed", "receipt_has_gst", "receipt_tax_code_wrong", "receipt_inclusive_wrong"), RETRY_NEW_TICK),
+                     "receipt_line_gone", "receipt_changed", "receipt_has_gst", "receipt_tax_code_wrong", "receipt_inclusive_wrong", NOT_JUDGED), RETRY_NEW_TICK),
     **dict.fromkeys(("bill_differs_from_receipt", "bill_line_not_on_receipt", "part_of_receipt_not_exact", "totals_do_not_fit", "gst_does_not_fit",
                      "whole_bill_discount", "credit_note", "receipt_free_quantity", "receipt_line_discount", "receipt_too_precise", "receipt_other_supplier",
                      "receipt_already_billed", "supplier_invoice_no_used", "supplier_invoice_no_used_by_cancelled", "looks_like_another_invoice",
@@ -1922,8 +1947,7 @@ class StockSource:
 
     def source_lines(self, reader: Any, creditor_code: str, doc_keys: Iterable[int]) -> dict[int, SourceLine]:
         """By line key; every line of the receipts asked for."""
-        return {int(r["dtl_key"]): SourceLine(_d(r["transfered_qty"] or 0), _norm(r["tax_code"]))
-                for key in sorted(set(doc_keys)) for r in reader.receipt_lines(key)}
+        return source_lines_of((r for key in sorted(set(doc_keys)) for r in reader.receipt_lines(key)), "dtl_key")
 
     def undo_mismatches(self, reader: Any, doc_key: int) -> list[str]:
         """The A/P invoice that AutoCount made with the invoice must be cancelled with it."""
@@ -1937,8 +1961,11 @@ class StockSource:
         answers = {STOCK_RETRY[reason] for reason in reasons}
         return next(answer for answer in (RETRY_BY_HAND, RETRY_NEW_TICK, RETRY_AUTO) if answer in answers)
 
+    def supplier(self, settings: Settings, approval: StockApproval) -> StockSupplier | None:
+        return settings.stock_suppliers.get(approval.supplier)
+
     def evaluate(self, reader: Any, settings: Settings, approval: StockApproval, today: date) -> Decision:
-        supplier = settings.stock_suppliers.get(approval.supplier)
+        supplier = self.supplier(settings, approval)
         if supplier is None:
             return Decision(None, None, ["supplier_not_configured"])
         if supplier.mode == "off":
@@ -1949,20 +1976,24 @@ class StockSource:
         reasons += creditor_reasons(reader, supplier.creditor_code)
         reasons += self._number_reasons(reader, approval)
         reasons += marker_reasons(reader, approval.row_id)
-        first, last = (approval.invoice_date + timedelta(days=days) for days in (-SAME_BILL_DAYS, SAME_BILL_DAYS))
-        if any(abs(total - approval.total) <= bill_limit(approval.currency)
-               for total in reader.live_totals(supplier.creditor_code, approval.currency, first, last)):
+        if not date_reasons(approval.invoice_date, supplier.from_date, today) and self._looks_like_another(reader, supplier.creditor_code, approval):
             reasons.append("looks_like_another_invoice")
         bill = self._bill_reasons(approval, supplier)
         charges, charge_reasons = self._charge_lines(reader, approval, supplier)
         reasons += bill + charge_reasons
         plan = None
         if not bill:
-            allocations, figures, receipt_reasons = self._from_receipts(reader, approval, charges)
+            plan, receipt_reasons = self._from_receipts(reader, supplier.creditor_code, approval, charges)
             reasons += receipt_reasons
-            if figures is not None:
-                plan = planned(self, reader, supplier.creditor_code, approval, allocations, figures)
         return Decision(supplier, plan, sorted(set(reasons)))
+
+    @staticmethod
+    def _looks_like_another(reader: Any, creditor_code: str, approval: StockApproval) -> bool:
+        """A live PI of the supplier with the same currency and total, dated around the bill. Not asked for a date that
+        holds the bill anyway: around the ends of the calendar there are no such days."""
+        first, last = (approval.invoice_date + timedelta(days=days) for days in (-SAME_BILL_DAYS, SAME_BILL_DAYS))
+        return any(abs(total - approval.total) <= bill_limit(approval.currency)
+                   for total in reader.live_totals(creditor_code, approval.currency, first, last))
 
     @staticmethod
     def _number_reasons(reader: Any, approval: StockApproval) -> list[str]:
@@ -2009,13 +2040,15 @@ class StockSource:
             lines.append(ChargeLine(code, str(item["uom"]).strip(), charge.amount))
         return lines, reasons
 
-    def _from_receipts(self, reader: Any, approval: StockApproval, charges: list[ChargeLine]) -> tuple[list[Allocation], BillFigures | None, list[str]]:
-        """The invoice lines and figures that the receipts give, and every way they do not fit the bill."""
+    def _from_receipts(self, reader: Any, creditor_code: str, approval: StockApproval,
+                       charges: list[ChargeLine]) -> tuple[PostedPlan | None, list[str]]:
+        """The plan that the receipts give, and every way they do not fit the bill. Each receipt is read once: the
+        counters in the plan are the ones that were judged."""
         rows = {key: reader.receipt_lines(key) for key in sorted({line.receipt_key for line in approval.lines})}
         by_line = {(key, int(row["dtl_key"])): row for key, receipt in rows.items() for row in receipt}
         found = [(line, by_line.get((line.receipt_key, line.line_key))) for line in approval.lines]
         if any(row is None for _line, row in found):
-            return [], None, ["receipt_line_gone"]
+            return None, ["receipt_line_gone"]
         reasons = [reason for line, row in found for reason in self._line_reasons(approval, line, row)]
         heads = [receipt[0] for receipt in rows.values()]
         reasons += self._rate_reasons(approval.currency, [head["currency_rate"] for head in heads])
@@ -2024,7 +2057,7 @@ class StockSource:
         if approval.item_match != "exact" and any(billed.get(int(row["dtl_key"]), Decimal(0)) != _d(row["qty"]) for receipt in rows.values() for row in receipt):
             reasons.append("part_of_receipt_not_exact")
         if reasons:
-            return [], None, reasons
+            return None, reasons
         allocations = [Allocation(line.receipt_key, str(row["doc_no"]), line.line_key, str(row["item_code"]), str(row["uom"]).strip(), line.qty, _d(row["unit_price"]))
                        for line, row in found]
         limit = bill_limit(approval.currency)
@@ -2044,7 +2077,8 @@ class StockSource:
             reasons.append("totals_do_not_fit")
         figures = BillFigures(approval.currency, _d(heads[0]["currency_rate"]), approval.tax_treatment == TAX_INCLUDED,
                               "" if approval.tax_treatment == TAX_NONE else GST_TAX_CODE, approval.tax_total, approval.total, limit, tuple(charges))
-        return allocations, figures, reasons
+        before = source_lines_of((row for receipt in rows.values() for row in receipt), "dtl_key")
+        return planned(self.kind, creditor_code, approval, allocations, before, figures), reasons
 
     @staticmethod
     def _bill_total(approval: StockApproval) -> Decimal:
@@ -2101,11 +2135,11 @@ def _yes(value: Any) -> bool:
     return _norm(value) in ("T", "TRUE", "1", "Y")
 
 
-def figure_mismatches(reader: Any, doc_key: int, lines: list[dict[str, Any]], figures: BillFigures) -> tuple[list[dict[str, Any]], list[str]]:
+def figure_mismatches(reader: Any, doc_key: int, lines: list[dict[str, Any]], figures: BillFigures,
+                      now: Mapping[str, Any]) -> tuple[list[dict[str, Any]], list[str]]:
     """A stock bill's invoice against its planned figures: (the lines that are no charge, what is wrong)."""
 
     found = []
-    now = reader.pi_figures(doc_key)
     if _norm(now["currency_code"]) != figures.currency:
         found.append("currency")
     if _d(now["currency_rate"] or 0) != figures.rate:
@@ -2151,13 +2185,17 @@ def marker_reasons(reader: Any, row_id: str) -> list[str]:
     return ["marker_already_used"] if any(str(d["cancelled"]).upper() != "T" for d in reader.marker_docs(marker_for(row_id))) else []
 
 
-def planned(source: Any, reader: Any, creditor_code: str, approval: Approval | StockApproval, allocations: list[Allocation],
+def source_lines_of(rows: Iterable[Mapping[str, Any]], key: str) -> dict[int, SourceLine]:
+    return {int(row[key]): SourceLine(_d(row["transfered_qty"] or 0), _norm(row["tax_code"])) for row in rows}
+
+
+def planned(kind: str, creditor_code: str, approval: Approval | StockApproval, allocations: list[Allocation], judged: Mapping[int, SourceLine],
             figures: BillFigures | None = None) -> PostedPlan:
-    """The plan, with AutoCount's own counter on each source line as it is just before the post: the read-back proves
-    it grew by the planned quantity."""
-    before = source.source_lines(reader, creditor_code, {a.pc_doc_key for a in allocations})
-    return PostedPlan(source.kind, creditor_code, invoice_no_mark(approval.invoice_no), approval.invoice_date, tuple(allocations),
-                      {a.pc_dtl_key: before[a.pc_dtl_key].transfered_qty for a in allocations if a.pc_dtl_key in before}, figures)
+    """The plan, with AutoCount's own counter on each source line: the read-back proves it grew by the planned quantity.
+    `judged` must come from the very rows the guards saw. A second read could already hold an invoice that a person saved
+    in between, and then the same goods would be billed twice without an alert."""
+    return PostedPlan(kind, creditor_code, invoice_no_mark(approval.invoice_no), approval.invoice_date, tuple(allocations),
+                      {a.pc_dtl_key: judged[a.pc_dtl_key].transfered_qty for a in allocations}, figures)
 
 
 # --------------------------------------------------------------------------
@@ -2259,8 +2297,8 @@ class Poster:
             undos = list(self.queue.undos())
             self._refuse_early_undos({row_id for row_id, item in approvals if isinstance(item, StockApproval)}, undos)
             for row_id, item in approvals:
-                if isinstance(item, PosterError):
-                    self._hold_invalid(row_id, item.code)
+                if isinstance(item, RefusedApproval):
+                    self._hold_invalid(row_id, item)
                     continue
                 self._handle_approval(item)
             for row_id, item in undos:
@@ -2290,20 +2328,31 @@ class Poster:
         return EXIT_ATTENTION if self.summary.attention else EXIT_OK
 
     # -- approvals -------------------------------------------------------
-    def _hold_invalid(self, row_id: str, code: str) -> None:
+    def _hold_invalid(self, row_id: str, refused: RefusedApproval) -> None:
+        code = refused.code
         row = self.ledger.row(row_id)
         if row.status in ("POSTING", "POSTED", "CANCELLING"):
             self.ledger.append("approval_ignored", row_id=row_id, reason=code)
             self._attention(code)
             return
-        if row.status != "HELD" or row.reasons != [code]:
-            self.ledger.append("evaluated", row_id=row_id, status="HELD", approval_key=None, payload_sha256=None, reasons=[code])
+        if row.status != "HELD" or row.reasons != [code] or row.approved_at != refused.approved_at:
+            key = f"{row_id}@{refused.approved_at}" if refused.approved_at else None
+            self.ledger.append("evaluated", row_id=row_id, status="HELD", approval_key=key, payload_sha256=None, reasons=[code])
         self.summary.bump("held")
 
     def evaluate(self, approval: Approval | StockApproval) -> Decision:
-        """All guards of the approval's kind, read-only."""
+        """All guards of the approval's kind, read-only. A value that they cannot read holds this bill, never the run."""
 
-        return SOURCES[approval.kind].evaluate(self.reader, self.settings, approval, self.clock().date())
+        source = SOURCES[approval.kind]
+        try:
+            return source.evaluate(self.reader, self.settings, approval, self.clock().date())
+        except UNFORESEEN_VALUE:
+            return Decision(source.supplier(self.settings, approval), None, [NOT_JUDGED])
+
+    def _source_moved(self, plan: PostedPlan) -> bool:
+        """A last look before the post: someone billed (or gave back) one of the plan's source lines since it was judged."""
+        now = SOURCES[plan.kind].source_lines(self.reader, plan.creditor_code, {a.pc_doc_key for a in plan.lines})
+        return any(key not in now or now[key].transfered_qty != qty for key, qty in plan.transfered_before.items())
 
     def _handle_approval(self, approval: Approval | StockApproval) -> None:
         source = SOURCES[approval.kind]
@@ -2333,6 +2382,8 @@ class Poster:
             self.summary.bump("held")
             return
         decision = self.evaluate(approval)
+        if NOT_JUDGED in decision.reasons:
+            self._attention(NOT_JUDGED)
         # An unknown supplier is held, not previewed, once posting is on.
         if self.settings.dry_run or (decision.supplier is not None and decision.supplier.dry_run):
             self._evaluated(approval, "DRY_RUN", decision.reasons, "hold" if decision.reasons else "post")
@@ -2341,6 +2392,9 @@ class Poster:
         if decision.reasons:
             self._evaluated(approval, "HELD", decision.reasons, None, source.retry(decision.reasons))
             self.summary.bump("held")
+            return
+        if self._source_moved(decision.plan):
+            self.ledger.append("post_deferred", row_id=approval.row_id, reason="source_line_moved")  # the next run judges it afresh
             return
         why_not = self._ac2_gate()
         if why_not == LOGIN_REFUSED:
@@ -2412,12 +2466,7 @@ class Poster:
             if answer is None or "error" in answer:
                 reasons.append("posted_after_bridge_error")
                 self._attention("posted_after_bridge_error")
-            mismatches = ["readback_mismatch_" + m for m in self._readback_mismatches(int(doc["doc_key"]), plan, marker)] if plan else ["readback_plan_missing"]
-            if mismatches:
-                reasons += mismatches
-                self._attention("readback_mismatch")
-            elif plan.figures and _d(self.reader.pi_figures(int(doc["doc_key"]))["total"]) != plan.figures.total:
-                reasons.append("rounding_difference")  # within the limit: said in the row, no alert
+            reasons += self._read_back(int(doc["doc_key"]), plan, marker)
             self.ledger.append("posted", row_id=row_id, approval_key=approval_key, marker=marker, doc_no=str(doc["doc_no"]), doc_key=int(doc["doc_key"]),
                                reasons=reasons, **detail)
             self.summary.bump("posted")
@@ -2439,7 +2488,22 @@ class Poster:
             self._attention(code)
         self.summary.bump("held")
 
-    def _readback_mismatches(self, doc_key: int, plan: PostedPlan, marker: str) -> list[str]:
+    def _read_back(self, doc_key: int, plan: PostedPlan | None, marker: str) -> list[str]:
+        """What the row says about the read-back: every mismatch (with the alert), else a rounding within the limit."""
+        if plan is None:
+            found = ["readback_plan_missing"]
+        else:
+            try:
+                figures = self.reader.pi_figures(doc_key) if plan.figures else None
+                found = ["readback_mismatch_" + m for m in self._readback_mismatches(doc_key, plan, marker, figures)]
+                if not found:
+                    return ["rounding_difference"] if plan.figures and _d(figures["total"]) != plan.figures.total else []
+            except UNFORESEEN_VALUE:
+                found = ["readback_mismatch_unreadable"]  # the PI stands: a person looks at it, and the run goes on
+        self._attention("readback_mismatch")
+        return found
+
+    def _readback_mismatches(self, doc_key: int, plan: PostedPlan, marker: str, figures: Mapping[str, Any] | None) -> list[str]:
         """By SQL after Save, every check, each failing one named once (a
         bounded list from a fixed set): the head; each PI line tied by exactly
         one DocTransfer row to its planned source line (document and line, item,
@@ -2463,7 +2527,7 @@ class Poster:
         if (doc_date.date() if isinstance(doc_date, datetime) else doc_date) != plan.doc_date:
             found.append("doc_date")
         if plan.figures:
-            lines, wrong = figure_mismatches(self.reader, doc_key, lines, plan.figures)
+            lines, wrong = figure_mismatches(self.reader, doc_key, lines, plan.figures, figures)
             found += wrong
         if any(_norm(line["from_doc_type"]) != source_kind.doc_type for line in lines):
             found.append(source_kind.not_from_source)

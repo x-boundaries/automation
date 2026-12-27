@@ -804,15 +804,115 @@ class RecoveredPostReadBackTests(PosterCase):
                 self.assertIn("readback_mismatch", poster.summary.attention)
 
 
+class BilledWhileJudgedTests(PosterCase):
+    """A person bills the same goods right after the poster looked at them. After its first look (the judging) nothing is
+    posted, and the next run holds the bill. After its last look, just before the post, only the read-back can tell: the
+    counter moved by more than the plan."""
+
+    def stock_case(self):
+        case = StockCase("setUp")
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        return case
+
+    def bill_after_look(self, look, book, name, bill):
+        read, looks = getattr(book, name), []
+
+        def read_then_bill(key):
+            rows = read(key)
+            looks.append(key)
+            if len(looks) == look:
+                bill()
+            return rows
+        setattr(book, name, read_then_bill)
+
+    def check(self, look, case, settings, row, reader, bill, held, mismatch):
+        self.bill_after_look(look, case.book, reader, lambda: bill(case.book))
+        code, poster = case.run_poster(settings)
+        if look == 1:
+            self.assertEqual((code, poster.summary.attention, case.bridge.posts), (ap.EXIT_OK, [], []))
+            self.assertEqual([e["reason"] for e in case.audit() if e["event"] == "post_deferred"], ["source_line_moved"])
+            case.run_poster(settings)
+            self.assertEqual((case.result(row)["status"], case.result(row)["reason"], case.bridge.posts), ("HELD", held, []))
+        else:
+            self.assertEqual((code, poster.summary.attention), (ap.EXIT_ATTENTION, ["readback_mismatch"]))
+            self.assertEqual((case.result(row)["status"], case.result(row)["reason"]), ("POSTED", "readback_mismatch_" + mismatch))
+
+    def test_consignment_lines(self):
+        def bill(book):
+            book.save_pi({"lines": [{"pc_doc_key": 1, "pc_dtl_key": 11, "item_code": "ITEMA01", "qty": "5", "unit_price": "10"}],
+                          "doc_date": "2027-01-05", "creditor_code": CREDITOR, "supplier_invoice_no": "OTHER", "ref_no2": None})
+
+        for look in (1, 2):
+            with self.subTest(look=look):
+                self.setUp()
+                self.put(approved())
+                self.check(look, self, self.posting(), "consign-ex000001", "pc_lines", bill, "pc_qty_not_enough", "pc_transfered_qty")
+
+    def test_receipt_lines(self):
+        for look in (1, 2):
+            with self.subTest(look=look):
+                case = self.stock_case()
+                case.put(stock_approved())
+                self.check(look, case, case.stock(), STOCK_ROW, "receipt_lines", lambda book: book.staff_invoice("OTHER", take=[(5011, "4"), (5012, "10")]),
+                           "receipt_already_billed", "receipt_transfered_qty")
+
+    def test_the_total_that_was_checked_is_the_one_the_row_speaks_of(self):
+        case = self.stock_case()
+        read, looks = case.book.pi_figures, []
+
+        def then_someone_edits(key):
+            looks.append(key)
+            return {**read(key), "total": Decimal("82.50") if len(looks) == 1 else Decimal("99.00")}
+        case.book.pi_figures = then_someone_edits
+        case.put(stock_approved())
+        case.run_poster(case.stock())
+        self.assertEqual(case.answer(), ("POSTED", None, None))
+
+
 class LimitTests(PosterCase):
     def test_a_supplier_invoice_number_has_at_most_30_characters(self):
-        # AutoCount's PI.SupplierInvoiceNo holds 30 characters.
-        for length, want in ((30, ("POSTED", None)), (31, ("HELD", "approval_invoice_no_invalid"))):
+        # AutoCount's PI.SupplierInvoiceNo holds 30 characters. The approval workflow takes 40, so a longer number is
+        # read and held, and the answer names its tick: without that the reason never reaches the Sheet.
+        for length, want in ((30, ("POSTED", None)), (31, ("HELD", "invoice_no_too_long")), (40, ("HELD", "invoice_no_too_long")),
+                             (41, ("HELD", "approval_invoice_no_invalid"))):
             with self.subTest(length=length):
                 self.setUp()
                 self.put(approved(body=payload(invoice_no="N" * length)))
                 self.run_poster(self.posting())
-                self.assertEqual((self.result()["status"], self.result()["reason"]), want)
+                result = self.result()
+                self.assertEqual((result["status"], result["reason"], result["approved_at"]), (*want, "2027-01-09T09:00:00+08:00"))
+
+    def test_a_refused_file_still_answers_the_tick_it_names(self):
+        tick = "2027-01-09T09:00:00+08:00"
+        broken = dict(approved(), payload_sha256="0" * 64)
+        cases = [(broken, "approval_payload_sha256_mismatch", tick), (dict(approved(), more=1), "approval_shape_invalid", tick),
+                 (stock_approved(row_id="consign-ex000001", invoice_no=" x"), "approval_invoice_no_invalid", tick),
+                 # a file that names no tick of its own, or another row's, answers none
+                 (dict(approved(), approved_at="yesterday"), "approval_approved_at_invalid", None), ({"row_id": "consign-ex000001"}, "approval_shape_invalid", None)]
+        for record, reason, answers in cases:
+            with self.subTest(reason=reason, answers=answers):
+                self.setUp()
+                self.put(record)
+                self.run_poster(self.posting())
+                result = self.result()
+                self.assertEqual((result["status"], result["reason"], result["approved_at"]), ("HELD", reason, answers))
+        (self.tmp / "queue" / "approved" / "consign-ex000001.json").write_text(json.dumps(approved(row_id="consign-ex000002")), encoding="utf-8")
+        self.run_poster(self.posting())
+        self.assertEqual((self.result()["reason"], self.result()["approved_at"]), ("approval_row_id_mismatch", None))
+
+    def test_a_new_tick_on_a_file_that_is_still_refused_is_answered_too(self):
+        self.put(dict(approved(), more=1))
+        self.run_poster(self.posting())
+        self.put(dict(approved(approved_at="2027-01-10T09:00:00+08:00"), more=1))
+        self.run_poster(self.posting())
+        self.assertEqual(self.result()["approved_at"], "2027-01-10T09:00:00+08:00")
+        lines = len(self.audit())
+        self.run_poster(self.posting())
+        self.assertEqual([e["event"] for e in self.audit()[lines:]], ["run_start", "run_end"])  # nothing new to say
+        self.put(approved(approved_at="2027-01-10T09:00:00+08:00"))  # the file put right: the same tick posts
+        self.run_poster(self.posting())
+        self.assertEqual(self.result()["status"], "POSTED")
 
     def test_an_invoice_has_at_most_400_lines(self):
         line = {"item_code": "ITEMA01", "qty": "1", "unit_cost": "10.00"}
@@ -1034,6 +1134,7 @@ class StockHoldTests(StockCase):
             ("bill_differs_from_receipt", hand, {"goods_total": "82.56", "total": "82.56"}, None, {}),
             ("bill_line_not_on_receipt", hand, {"lines": [stock_line(5011), stock_line(5012), stock_line(receipt_no=None, receipt_key=None, line_key=None)]}, None, {}),
             ("totals_do_not_fit", hand, {"total": "82.56"}, None, {}),
+            ("totals_do_not_fit", hand, {"goods_total": "82.55", "total": "82.60"}, None, {}),  # each within 5 cents of the next, not of the receipt
             ("totals_do_not_fit", hand, {"charges_total": "8.00", "total": "90.50"}, None, {}),
             ("whole_bill_discount", hand, {"charges": [{"kind": "discount", "amount": "5.00"}], "charges_total": "-5.00", "total": "77.50"}, None, {}),
             ("credit_note", hand, {"goods_total": "-82.50", "total": "-82.50"}, None, {}),
@@ -1082,6 +1183,7 @@ class StockHoldTests(StockCase):
             ("supplier_invoice_no_used_by_cancelled", hand, {}, lambda: self.book.staff_invoice("Ex/70001", cancelled="T"), {}),
             ("looks_like_another_invoice", hand, {}, lambda: self.book.staff_invoice("", total="82.50"), {}),
             ("looks_like_another_invoice", hand, {}, lambda: self.book.staff_invoice("X", total="82.45", doc_date=date(2026, 11, 6)), {}),
+            ("looks_like_another_invoice", hand, {}, lambda: self.book.staff_invoice("X", total="82.55", doc_date=date(2027, 3, 6)), {}),
             ("marker_already_used", hand, {}, lambda: self.book.staff_invoice("X") and self.book.pis[101]["head"].update(ref_no2=ap.marker_for(STOCK_ROW)), {}),
             # the supplier and the date
             ("supplier_not_configured", auto, {"supplier": "someone-else"}, None, {}),
@@ -1109,7 +1211,56 @@ class StockHoldTests(StockCase):
                 self.assertEqual((code, self.answer()), (ap.EXIT_OK, ("HELD", reason, retry)))
                 self.assertEqual((self.bridge_made, len(self.book.pis)), (0, pis))
                 seen.add(reason)
-        self.assertEqual(seen | {"currency_rates_differ"}, set(ap.STOCK_RETRY), "every reason has a case, and only these reasons exist")
+        self.assertEqual(seen | {"currency_rates_differ", ap.NOT_JUDGED}, set(ap.STOCK_RETRY), "every reason has a case, and only these reasons exist")
+
+    def test_a_bill_that_cannot_be_judged_is_held_and_every_other_row_gets_its_answer(self):
+        def text_line():
+            row = self.book.receipt_row(501, 5013, "", "0", "0")
+            row.update(qty=None, unit_price=None, item_code=None, uom=None)
+            self.book.receipt_rows.append(row)
+
+        for name, spoil, body in (("a text line on the receipt", text_line, {"item_match": "style"}),
+                                  ("a billed line without a price", self.row(unit_price=None), {}), ("without a quantity", self.row(qty=None), {})):
+            for settings, want in ((self.stock, ("HELD", "bill_cannot_be_judged", "new_tick")),
+                                   (lambda: self.stock("dry_run"), ("DRY_RUN", "bill_cannot_be_judged", None))):
+                with self.subTest(name=name, want=want[0]):
+                    self.setUp()
+                    spoil()
+                    self.put(stock_approved(**body))
+                    self.put(approved())
+                    code, poster = self.run_poster(settings())
+                    self.assertEqual((code, poster.summary.attention, self.answer()), (ap.EXIT_ATTENTION, ["bill_cannot_be_judged"], want))
+                    self.assertEqual((self.result("consign-ex000001")["status"], self.bridge.posts), ("DRY_RUN", []))
+
+    def test_a_consignment_invoice_that_cannot_be_judged_is_held_too(self):
+        self.book.pc[0]["qty"] = None
+        self.put(approved())
+        self.put(stock_approved())
+        code, _ = self.run_poster(self.posting())
+        result = self.result("consign-ex000001")
+        self.assertEqual((code, result["status"], result["reason"], result["retry"]), (ap.EXIT_ATTENTION, "HELD", "bill_cannot_be_judged", "new_tick"))
+        self.assertEqual(self.answer(), ("HELD", "stock_supplier_off", "auto"))
+
+    def test_a_date_at_either_end_of_the_calendar_is_held(self):
+        for day, reason in (("9999-12-31", "invoice_date_in_future"), ("0001-01-01", "before_from_date")):
+            with self.subTest(day=day):
+                self.setUp()
+                self.put(stock_approved(invoice_date=day))
+                code, _ = self.run_poster(self.stock())
+                self.assertEqual((code, self.answer()), (ap.EXIT_OK, ("HELD", reason, "auto")))
+
+    def test_a_database_error_still_ends_the_run(self):
+        self.put(stock_approved())
+        self.book.receipt_lines = lambda key: (_ for _ in ()).throw(ap.PosterError("sql_read_failed"))
+        code, poster = self.run_poster(self.stock())
+        self.assertEqual((code, poster.summary.failed), (ap.EXIT_ATTENTION, "sql_read_failed"))
+
+    def test_the_second_receipts_gst_tick_counts_too(self):
+        self.book.gst()
+        self.book.receipts[502]["inclusive_tax"] = "T"
+        self.put(stock_approved(lines=[stock_line(5011), stock_line(5012), stock_line(5021)], goods_total="107.50", tax_treatment="added", tax_total="9.68", total="117.18"))
+        self.run_poster(self.stock(supplier={"tax_treatment": "added"}))
+        self.assertEqual(self.answer(), ("HELD", "receipt_inclusive_wrong", "new_tick"))
 
     def test_receipts_with_different_rates_are_held(self):
         self.book.receipts[502]["currency_rate"] = Decimal("1.36")
@@ -1296,6 +1447,21 @@ class StockPostTests(StockCase):
                 self.assertEqual((Decimal(figures["total"]), Decimal(figures["tax_total"]), figures["inclusive"], figures["tax_code"]),
                                  (Decimal(want[0]), Decimal(want[1]), *want[2:]))
                 self.assertEqual(figures["charges"], [{"item_code": "X-FREIGHT", "uom": "UNIT", "amount": "8"}])
+
+    def test_every_charge_of_a_bill_gets_its_own_line(self):
+        self.book.items["X-OTHER"] = {"active": "T", "stock_control": "F", "uom": "UNIT"}
+        self.put(stock_approved(charges=[{"kind": "freight", "amount": "8.00"}, {"kind": "other", "amount": "2.00"}], charges_total="10.00", total="92.50"))
+        code, _ = self.run_poster(self.stock(supplier={"freight_item": "X-FREIGHT", "other_charge_item": "X-OTHER"}))
+        self.assertEqual((code, self.answer()), (ap.EXIT_OK, ("POSTED", None, None)))
+        self.assertEqual([(line["item_code"], line["unit_price"]) for line in self.book.pis[101]["lines"][2:]], [("X-FREIGHT", Decimal("8")), ("X-OTHER", Decimal("2"))])
+
+    def test_an_invoice_that_cannot_be_read_back_is_said_so_and_stops_no_other_row(self):
+        self.bridge.tamper = lambda head, lines, links: lines[0].update(qty=None)
+        self.put(stock_approved())
+        self.put(approved())
+        code, poster = self.run_poster(self.stock())
+        self.assertEqual((code, poster.summary.attention, self.answer()), (ap.EXIT_ATTENTION, ["readback_mismatch"], ("POSTED", "readback_mismatch_unreadable", None)))
+        self.assertEqual(self.result("consign-ex000001")["status"], "DRY_RUN")
 
     def test_a_rounding_is_posted_as_the_receipt_has_it_and_said_in_the_row(self):
         self.put(stock_approved(goods_total="82.53", total="82.53"))

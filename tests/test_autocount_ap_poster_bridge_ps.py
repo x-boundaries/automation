@@ -183,7 +183,11 @@ namespace XbApFake {
       if (Mode == "stock_currency_reset") { M["CurrencyCode"] = "EUR"; }
       Total();
     }
-    public StockDetail AddDetail() { DataRow r = DataTableDetail.NewRow(); DataTableDetail.Rows.Add(r); return new StockDetail(this, r); }
+    public StockDetail AddDetail() {
+      DataRow r = DataTableDetail.NewRow(); DataTableDetail.Rows.Add(r);
+      if (Mode == "stock_charge_from_receipt") { r["FromDocType"] = "GR"; }
+      return new StockDetail(this, r);
+    }
     public void Save() { DocNo = "PI-EX901"; DocKey = 901; }
     public void Save(bool saveAsDraft) { throw new WrongOverloadException(); }
   }
@@ -471,7 +475,7 @@ class BridgeTests(unittest.TestCase):
         cases = [("stock_gst_tick_lost", gst, "InclusiveTax", None), ("stock_rate_reset", {}, "CurrencyRate", None), ("stock_currency_reset", {}, "CurrencyCode", None),
                  ("stock_tax_off", {}, "Tax", None), ("stock_total_off", {}, "FinalTotal", None), ("stock_tax_within", {}, "Tax", None),
                  ("stock_gst", {}, "TaxCode", "1"), ("stock_ok", gst, "TaxCode", "1"), ("stock_not_from_receipt", {}, "FromDocType", "1"),
-                 ("stock_charge_price", {}, "UnitPrice", "3"), ("stock_ok", {"total": "90.56"}, "FinalTotal", None)]
+                 ("stock_charge_price", {}, "UnitPrice", "3"), ("stock_charge_from_receipt", {}, "FromDocType", "3"), ("stock_ok", {"total": "90.56"}, "FinalTotal", None)]
         for mode, figures, field, line in cases:
             with self.subTest(mode=mode, field=field):
                 code, out = self.harness(mode, "post", request(self.fence, stock_payload(figures)))

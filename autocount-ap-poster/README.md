@@ -47,6 +47,7 @@ Expense bills (utilities, telco, Town Council, courier) are **out of scope**: Au
 | --- | --- |
 | `supplier_not_configured` | the file's `supplier` is a key in the settings |
 | `check_result_not_match` | the consignment check said `MATCH` |
+| `invoice_no_too_long` | the supplier invoice number has at most 30 characters, which is what AutoCount stores. The approval workflow takes 40: accounts key a longer one by hand |
 | `lines_do_not_add_to_subtotal` | qty x unit cost of the lines = subtotal, within S$0.05 |
 | `subtotal_plus_tax_not_total` | subtotal + tax = total, within S$0.01 |
 | `tax_on_non_gst_supplier` | tax is 0 when the supplier's tax code is `NR` |
@@ -62,6 +63,7 @@ Expense bills (utilities, telco, Town Council, courier) are **out of scope**: Au
 | `pc_uom_missing` | the PC line has a unit of measure (AutoCount's transfer call needs it) |
 | `pc_price_too_precise`, `pc_qty_too_precise` | the PC unit price needs at most 6 decimals and each quantity taken from a PC line at most 4, which is what the bridge accepts. AutoCount stores 8 decimals (`10.00000000`); the poster sends them without trailing zeros (`10`) and never rounds |
 | `pc_qty_not_enough` | enough quantity remains on the PC lines (oldest PC first; remaining = PC qty minus the larger of AutoCount's own counter and the live PI transfers) |
+| `bill_cannot_be_judged` | every value the guards need can be read (for example, no empty quantity on a PC line). Holds only this row, with `retry: "new_tick"`; the run says it needs attention (exit 2), and the daily health email shows `poster_problems` |
 
 No amount cap: a person approves each invoice, and the PC caps both quantity and price.
 
@@ -100,7 +102,7 @@ All files are UTF-8 JSON. `<row_id>` matches `^[a-z0-9][a-z0-9_-]{7,63}$` and eq
 - `payload` is the `pending/<row_id>.json` payload, copied unchanged. `item_code` is **our** AutoCount item code (from our sales report), not the supplier's.
 - `payload_sha256` = sha256 of the canonical form of `payload`: keys sorted at every level, no whitespace (`,` and `:` separators), UTF-8, non-ASCII characters written as is (not `\u` escaped). A mismatch holds the row (`approval_payload_sha256_mismatch`).
 - `approved_at` (with a time zone) identifies the approval. Each approval is posted at most once. After an undo, a **new tick** (new `approved_at`) is needed to post the row again.
-- **Which holds are retried:** a guard hold (the table above) is checked again on every run, and the approval posts by itself once the cause is fixed (result `retry: "auto"`). A refused AutoCount login (`ac2_login_refused`, also `retry: "auto"`) is tried again by itself at the night retry, 00:00-00:59 SGT, with no new tick; approvals ticked while it waits wait for that night too. A post that was tried and not made (AutoCount or the bridge refused it, the bridge gave no answer, or the post could not be confirmed) is never tried again for that approval, nor is an approval whose file changed after the tick (`approval_changed_after_tick`): the result says `retry: "new_tick"`, and only a new tick tries again. The approval workflow then tells staff to clear Approve, which puts the row back to WAITING for a new Approve, and its daily email lists the row as `Not posted`, not `Held`.
+- **Which holds are retried:** a guard hold (the table above) is checked again on every run, and the approval posts by itself once the cause is fixed (result `retry: "auto"`). A refused AutoCount login (`ac2_login_refused`, also `retry: "auto"`) is tried again by itself at the night retry, 00:00-00:59 SGT, with no new tick; approvals ticked while it waits wait for that night too. A post that was tried and not made (AutoCount or the bridge refused it, the bridge gave no answer, or the post could not be confirmed) is never tried again for that approval, nor is an approval whose file changed after the tick (`approval_changed_after_tick`) or that could not be judged (`bill_cannot_be_judged`): the result says `retry: "new_tick"`, and only a new tick tries again. The approval workflow then tells staff to clear Approve, which puts the row back to WAITING for a new Approve, and its daily email lists the row as `Not posted`, not `Held`.
 - **Undo, then post again:** cancelling a PI cancels its AP invoice too, but both keep the supplier invoice number, and AutoCount refuses that number again. So the approval workflow keeps the row `CANCELLED` (it offers no new Approve), and any new approval of the same invoice is held with `supplier_invoice_no_used_by_cancelled` and never reaches AutoCount. To re-enter the invoice, accounts key it into AutoCount by hand with a suffix on the supplier invoice number (for example `-R1`), and the automation owner drops the row (Failure and recovery, "Drop a row for good").
 - A tick the poster first sees while the row is `POSTED` is **used up**: it is answered (`POSTED`, with its `approved_at`) and never posts later, even after an undo. Only a tick made after the undo is taken as a new approval (and held, as above, while a cancelled document keeps its supplier invoice number).
 - Keys are closed: an unknown key holds the row (`approval_payload_keys_invalid`). Currency must be `SGD`.
@@ -131,7 +133,7 @@ Each `requested_at` is acted on once. An undo for a row that is not posted is ig
 ```
 
 Each result names the tick it answers, so the approval workflow can tell a fresh answer from an old one:
-- `approved_at`: the approval the latest post or hold answer answers. It is null only when the approved file could not be read (`approval_*` hold reasons).
+- `approved_at`: the approval the latest post or hold answer answers. A refused file (`approval_*` hold reasons) is answered on the tick it names, so its reason reaches the Sheet too. It is null only when the file names no tick for its row.
 - `requested_at`: present only when the latest answer is to an undo (`CANCELLED`, an `undo_*` reason on `POSTED`, or an undo for a row that was not posted). A later approval answer drops it.
 - `retry` (on `HELD` only): `auto` or `new_tick`, as in "Which holds are retried" above, or `by_hand` (stock bills only: accounts key this bill themselves).
 - A reader takes a result only when the key matches the row's current approval or undo, and ignores keys it does not know.
@@ -260,7 +262,9 @@ The status file never changes the run: the run goes first, and the poster then w
   - A run with nothing for AutoCount to do clears the hold (`login_hold_cleared`, `no_work`). A dry run never logs in and leaves the hold as it is.
   - A refusal that keeps coming back at night means AutoCount clients left open overnight, the licence count, or the `AUTOPOST` user or its stored password: check those, then wait for the next night. `session-smoke` run by hand proves the login works now, but it does not clear the hold: the rows still wait for the night retry.
 - **The SQL identity is refused** (`sql_identity_sa_refused`, `sql_identity_privileged`, `sql_identity_login_mismatch`, `sql_book_identity_mismatch`, `sql_identity_unreadable`): every command that reads SQL stops before any other query. Point `sql.identity` at the read-only login, or, while the reads still use the Windows login, set `allow_privileged_identity` true. `sql_credential_missing` or `sql_credential_unreadable`: store the `credential_target` entry for the Windows account the task runs as.
-- **The server dies mid-post:** the audit holds a `post_intent` with the whole plan of the post (lines, quantities, prices, a stock bill's figures), so a post found after a crash gets the same full read-back as any other. `readback_plan_missing` means the plan of a post from an older version was not stored: check that PI by hand. The next run after the intent's deadline (bridge timeout + 60 s) looks for the marker by SQL: found = recorded as posted (and flagged for a check), not found = released and posted again normally.
+- **The server dies mid-post:** the audit holds a `post_intent` with the whole plan of the post (lines, quantities, prices, a stock bill's figures), so a post found after a crash gets the same full read-back as any other. The audit therefore holds prices: leave the field `plan` out when you copy its lines anywhere. `readback_plan_missing` means the plan of a post from an older version was not stored: check that PI by hand. The next run after the intent's deadline (bridge timeout + 60 s) looks for the marker by SQL: found = recorded as posted (and flagged for a check), not found = released and posted again normally.
+- **A person bills the same goods while the poster works:** the source lines are read once to judge and plan, and looked at once more right before the post. If a counter moved in between, nothing is posted (`post_deferred`, `source_line_moved` in the audit), and the next run judges the row afresh. A person who saves during the post itself, unless AutoCount refuses one of the two, gives `readback_mismatch_pc_transfered_qty` (stock bills: `readback_mismatch_receipt_transfered_qty`): the goods may be billed twice, so accounts compare the two PIs.
+- **`readback_mismatch_unreadable`:** the PI was made, but a value in it could not be read back (an empty quantity, for example). Check that PI by hand.
 - **`audit.jsonl` ends with a partial line** (power cut during a write): the poster stops with `audit_tail_invalid`. Move the file aside, keep it, remove the partial last line in a copy, put the copy back, run again.
 - **An AutoCount update:** the pins no longer match, every write stops with `autocount_build_not_qualified` (exit 2). Rerun `probe` and the test-book proof, then update the pins. The rows held meanwhile carry `retry: "new_tick"` and are not retried by themselves: once the pins are updated, ask accounts to clear Approve on each of them and tick it again (the Sheet note says the same).
 - **Drop a row for good** (for example an invoice re-keyed by hand after an undo): with no run going (no `poster.lock`), delete `approved/<row_id>.json` and any `undo/<row_id>.json` from the queue folder, then delete the row from the `AP approvals` Sheet. The `pending/` and `results/` files may stay: the sync reads them only for rows in the Sheet. The ledger keeps the row's history, and the poster rewrites its last `results/<row_id>.json` if that file is missing, which is harmless.
@@ -382,6 +386,7 @@ Same folder, hash and rules as the consignment file, with these keys (fake value
 | `new_tick` | `receipt_changed`, `receipt_cancelled`, `receipt_line_gone`, `billed_more_than_received` | the receipt is not what it was at the check |
 | `new_tick` | `creditor_not_the_suppliers`, `tax_treatment_not_the_suppliers` | the file and the settings disagree |
 | `new_tick` | `approval_withdrawn` | the tick was taken away before the post |
+| `new_tick` | `bill_cannot_be_judged` | a value on the receipt cannot be read, for example a text line without a quantity, or a line without a price |
 | `auto` | `supplier_not_configured`, `stock_supplier_off`, `creditor_not_found`, `creditor_inactive`, `before_from_date`, `invoice_date_in_future` | as for consignment |
 | `auto` | `charge_item_not_set`, `charge_item_not_usable` | no item is named for this charge, or it is missing, inactive or a stock item |
 
@@ -411,6 +416,8 @@ Each step has its own OK. The numbers are those of the plan.
 | A receipt without GST, `none`; a local bill, `added`; one `included` | tax and total are the bill's |
 | Freight | an extra line on the account that accounts expect, no stock movement |
 | 4 of 10, then the other 6, then once more | receipt counters 4, then 10; the third is `receipt_already_billed` |
+| More than was received (T9): first with an approved file; then by hand, a person pulls the same receipt line into a second PI for more than is left | ours: `billed_more_than_received`. **Write down what AutoCount itself does: refuse, ask, or save.** If it saves, only the alert after the post protects against a person who bills in the same minute |
+| GST taken out of a saved receipt (T12): a receipt with `TX` for a `none` supplier, then a person clears the tax on that receipt and approves again | first `receipt_has_gst`. **Write down whether AutoCount allows the change, and whether the stock cost follows.** If not, overseas bills can only post from receipts made without GST |
 | A person keys the receipt first | held |
 | The program stopped right before and right after `Save` | one PI in the end, with a full read-back |
 | Undo | counters back, A/P invoice cancelled; can a person change the number on the cancelled PI? |
@@ -422,7 +429,7 @@ Each step has its own OK. The numbers are those of the plan.
 1. Note `counts`. Re-point the task to the new pinned clone ([Scheduled task](#scheduled-task), Upgrades).
 2. In one go: add the first suppliers with `mode` `dry_run`; give `AUTOPOST` the right `INV_PURCHASE_PI_XFER_GR` in the live book; add it to `ac2.expected_rights`.
 3. Run `check-config`, `check-schema`, `check-rights --user AUTOPOST`, `probe`, `session-smoke`.
-4. *Proof:* all ok, the next run's `last_run_status.json` is `ok`, `counts` has not moved because of the poster, and an approved stock bill gets `DRY_RUN`.
+4. *Proof:* all ok, `probe` shows `stock.supported` true (it also answers ok when only consignment is supported), the next run's `last_run_status.json` is `ok`, `counts` has not moved because of the poster, and an approved stock bill gets `DRY_RUN`.
 5. *Undo:* point the task back to the old clone, put the old settings back, take the right away.
 
 Posting a first real bill is a later step with its own OK, one supplier at a time. The `STOP` file and undo work as for consignment.
