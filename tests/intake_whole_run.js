@@ -16,6 +16,16 @@ const runCodeStep = new Function('require', plan.runner + '; return runCodeStep;
 const copy = (value) => JSON.parse(JSON.stringify(value));
 const FOLDER = 'application/vnd.google-apps.folder';
 class RunnerFails extends Error {}
+// No usable answer from a server. n8n puts the whole error object on the error output of an HTTP Request step, not only
+// its text: httpCode is the network code when no answer came, else the HTTP status as text (n8n 3.6.4,
+// HttpRequestV3.node.ts and node-api.error.ts).
+class RequestFails extends Error {
+  constructor(given) { super(given.message); this.given = given; }
+}
+const errorItem = (error) => ({ json: { error: error instanceof RequestFails ? copy(error.given) : String((error && error.message) || error) } });
+// Waiting costs no time here: the clock the steps read is moved on instead.
+const clock = { now: Date.now, ahead: 0 };
+Date.now = () => clock.now() + clock.ahead;
 // n8n's own text helper in expressions (string-extensions.js: UTF-8, plain base64).
 String.prototype.base64Encode = function () { return Buffer.from(String(this), 'utf8').toString('base64'); };
 
@@ -55,13 +65,14 @@ function walker(workflow, world, settings) {
     };
     const $execution = { id: executionId };
     const work = (value, item, step) => {
+      const $runIndex = (ran[step] || []).length; // 0 the first time a step runs
       if (Array.isArray(value)) return value.map((one) => work(one, item, step));
       if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, one]) => [key, work(one, item, step)]));
       if (typeof value !== 'string' || !value.startsWith('=')) return value;
       const code = value.match(/^=\{\{([\s\S]*)\}\}$/);
       if (!code) throw new Error('expression form not handled: ' + value.slice(0, 60));
       // As n8n (expression.ts, setErrorHandler): a field of something missing gives no value, not an error.
-      try { return new Function('$json', '$', '$execution', 'return (' + code[1] + ')')(item.json, refer(step), $execution); } catch (error) {
+      try { return new Function('$json', '$', '$execution', '$runIndex', 'return (' + code[1] + ')')(item.json, refer(step), $execution, $runIndex); } catch (error) {
         if (error instanceof TypeError) return null;
         throw error;
       }
@@ -107,6 +118,14 @@ function walker(workflow, world, settings) {
         }
         return sides;
       }
+      if (kind === 'wait') {
+        const seconds = work(p.amount, items[0], node.name);
+        // From 65 seconds on n8n puts the run away and hands the caller nothing back in time (base-execute-context.ts).
+        if (p.resume !== 'timeInterval' || p.unit !== 'seconds' || !(seconds > 0 && seconds < 65)) throw new Error('wait not handled: ' + seconds);
+        clock.ahead += seconds * 1000;
+        world.waits.push(seconds);
+        return [items];
+      }
       if (kind === 'splitInBatches') {
         const loop = loops[node.name];
         if (!loop) loops[node.name] = { left: items.slice(), done: [] };
@@ -150,7 +169,7 @@ function walker(workflow, world, settings) {
         } catch (error) {
           // As n8n: one item that fails goes to the error output or stays in its place; the other items go on.
           if (items.length === 1 || !node.onError) throw error;
-          (node.onError === 'continueErrorOutput' ? failed : answers).push({ json: { error: String((error && error.message) || error) } });
+          (node.onError === 'continueErrorOutput' ? failed : answers).push(errorItem(error));
         }
       }
       return [answers, failed];
@@ -167,11 +186,11 @@ function walker(workflow, world, settings) {
       try {
         result = await execute(node, node.executeOnce ? items.slice(0, 1) : items, previous);
       } catch (error) {
-        const failed = [{ json: { error: String((error && error.message) || error) } }];
+        const failed = [errorItem(error)];
         if (error instanceof RunnerFails && ['continueErrorOutput', 'continueRegularOutput'].includes(node.onError)) result = [items];
         else if (node.onError === 'continueErrorOutput') result = [[], failed];
         else if (node.onError === 'continueRegularOutput') result = [failed];
-        else return { steps, stopped_at: name, message: failed[0].json.error };
+        else return { steps, stopped_at: name, message: String((error && error.message) || error) };
       }
       (ran[name] = ran[name] || []).push(result);
       answer = (result.find((items) => items && items.length) || [{ json: null }])[0].json;
@@ -315,8 +334,29 @@ class World {
 }
 
 // The two shared email senders: a made-up alert log table and Gmail's send. Every row and email of one call is kept.
+// What the send step gets back when Gmail's answer is no use. `reached`: Gmail may have the email, so it may never go twice.
+const refusal = (status, message) => ({ reached: true, given: { name: 'NodeApiError', httpCode: String(status), message, messages: [status + ' - {"error":{"code":' + status + '}}'] } });
+const network = (httpCode, reached, message, raw) => ({ reached, given: { name: 'NodeApiError', httpCode, message, messages: [raw] } });
+const GMAIL_FAULTS = {
+  ENOTFOUND: network('ENOTFOUND', false, 'The connection cannot be established, this usually occurs due to an incorrect host (domain) value', 'getaddrinfo ENOTFOUND gmail.googleapis.com'),
+  EAI_AGAIN: network('EAI_AGAIN', false, 'The DNS server returned an error, perhaps the server is offline', 'getaddrinfo EAI_AGAIN gmail.googleapis.com'),
+  ECONNREFUSED: network('ECONNREFUSED', false, 'The service refused the connection - perhaps it is offline', 'connect ECONNREFUSED 192.0.2.1:443'),
+  ECONNABORTED: network('ECONNABORTED', true, 'The connection was aborted, perhaps the server is offline', 'timeout of 60000ms exceeded'),
+  ETIMEDOUT: network('ETIMEDOUT', true, 'The connection timed out, consider setting the \'Retry on Fail\' option in the node settings', 'connect ETIMEDOUT 192.0.2.1:443'),
+  ECONNRESET: network('ECONNRESET', true, 'The connection to the server was closed unexpectedly, perhaps it is offline', 'read ECONNRESET'),
+  EPIPE: network('EPIPE', true, 'write EPIPE', 'write EPIPE'),
+  ENETUNREACH: network('ENETUNREACH', true, 'connect ENETUNREACH 192.0.2.1:443', 'connect ENETUNREACH 192.0.2.1:443'),
+  401: refusal(401, 'Authorization failed - please check your credentials'),
+  429: refusal(429, 'The service is receiving too many requests from you'),
+  503: refusal(503, 'Service unavailable - try again later or consider setting this node to retry automatically (in the node settings)'),
+};
+// Gmail of one story. `gmail` lists what happens per try ('' = sent; the last one stays); `slow` is how many seconds a
+// failed try takes.
 class SenderWorld {
-  constructor(story) { Object.assign(this, { rows: copy(story.rows || []), runner: story.runner || null, down: story.gmail_down === true, logDown: story.log_down === true, codeRuns: {}, emails: [] }); }
+  constructor(story) {
+    Object.assign(this, { rows: copy(story.rows || []), runner: story.runner || null, faults: story.gmail_down === true ? ['503'] : story.gmail || [''],
+      slow: story.slow || 0, logDown: story.log_down === true, codeRuns: {}, emails: [], waits: [], tries: 0 });
+  }
   dataTable(operation, given, limit) {
     if (this.logDown) throw new Error('data table not reachable');
     if (operation === 'insert') {
@@ -327,16 +367,25 @@ class SenderWorld {
   }
   http(step, { method, url, body }) {
     if (method !== 'POST' || url !== 'https://gmail.googleapis.com/gmail/v1/users/me/messages/send') throw new Error('unknown call: ' + method + ' ' + url);
+    const name = this.faults[Math.min(this.tries, this.faults.length - 1)];
+    this.tries += 1;
+    const fault = name && GMAIL_FAULTS[name];
+    if (name && !fault) throw new Error('unknown Gmail fault: ' + name);
+    if (fault) clock.ahead += this.slow * 1000;
+    if (fault && !fault.reached) throw new RequestFails(fault.given);
     this.emails.push(body.raw === undefined ? null : body.raw);
-    return typeof body.raw !== 'string' || !body.raw ? { statusCode: 400, body: {} } : this.down ? { statusCode: 503, body: {} } : { statusCode: 200, body: { id: 'sent-1' } };
+    if (fault) throw new RequestFails(fault.given);
+    if (typeof body.raw !== 'string' || !body.raw) throw new RequestFails(refusal(400, 'Bad request - please check your parameters').given);
+    return { statusCode: 200, body: { id: 'sent-1' } };
   }
 }
 async function callSender(story) {
   const world = new SenderWorld(story);
   const before = world.rows.length;
+  clock.ahead = 0;
   const result = await walker(JSON.parse(fs.readFileSync(story.sender, 'utf8')), world, story.settings || {})(
     'When Called By Another Workflow', [{ json: story.request }], '4321');
-  return { ...result, emails: world.emails, rows: world.rows, new_rows: world.rows.slice(before) };
+  return { ...result, emails: world.emails, tries: world.tries, waits: world.waits, took: clock.ahead / 1000, rows: world.rows, new_rows: world.rows.slice(before) };
 }
 
 // One story: made-up emails, then a list of things that happen. Every run of the workflow gives one snapshot.

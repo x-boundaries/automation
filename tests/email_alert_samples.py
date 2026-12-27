@@ -35,7 +35,7 @@ SAMPLES = {
         'What to do: docs/simba_invoice_intake.md, "Needs review".']),
     "simba_waiting": ops("SIMBA-INV", "WARN", "year_folder_2027_folder_missing", "year_folder_2027_folder_missing", [
         "A SIMBA bill is not filed yet: the folder for 2027 is not ready. Nothing was stored.",
-        "What to do: make the folder 2027 in the SIMBA folder in Drive.",
+        "What to do: make every folder of this path that is not there yet, inside the parent folder, with exactly these names: 2027/Example Unit",
         "Bill month 2027-01. Gmail message ...a1b, labelled Waiting for folder, left in the inbox.",
         "Nothing else is needed. Waiting emails are looked at again every morning (08:00) and filed once the folder is ready.",
         'More: docs/simba_invoice_intake.md, "Year folders".']),
