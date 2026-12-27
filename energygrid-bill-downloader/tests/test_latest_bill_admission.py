@@ -57,7 +57,7 @@ class AdmissionBase(NativeBridgeBase):
     def uploaded(self) -> list[str]:
         """File every admitted bill as the daily run would, then name what reached Drive."""
         self.host.drain()
-        return [row["title"] for row in self.host.drive.values()]
+        return self.n8n.names()
 
     def invoices(self, stream: str) -> list[dict]:
         with StateV4Store(self.db) as state:
@@ -159,10 +159,10 @@ class BillFromBeforeTheSwitchTests(AdmissionBase):
 class NewestBillTests(AdmissionBase):
     """No bill from before the switch: only the portal's newest bill counts, and doubt is never sent."""
 
-    def assert_eb_reported(self, eb, status: str, support_ref: str) -> None:
+    def assert_eb_reported(self, eb, status: str, support_ref: str, *, tenant: str = "ADMITTED") -> None:
         result = self.acquire({EB: eb, TN: self.tenant()})
         self.assertEqual({"status": status, "support_ref": support_ref, "predecessor": "NONE"}, result["acquisition"][EB])
-        self.assertEqual("ADMITTED", result["acquisition"][TN]["status"], "the other stream goes on")
+        self.assertEqual(tenant, result["acquisition"][TN]["status"], "the other stream goes on")
 
     def test_two_newest_bills_of_one_day_are_refused_and_neither_is_fetched(self) -> None:
         eb = self.portal_with(EB, ("first.pdf", "2026-10-01"), ("second.pdf", "2026-10-01"), ("older.pdf", "2026-09-01"))
@@ -177,8 +177,7 @@ class NewestBillTests(AdmissionBase):
             ("OCT2026-invoice.pdf", "EG_V4_DISPLAY_PREFIX_CONFLICT"),
         ):
             with self.subTest(name=name):
-                self.tearDown()
-                self.setUp()
+                self.restart()
                 eb = self.portal_with(EB, (name, "2026-10-01"))
                 self.assert_eb_reported(eb, "HOLD", support_ref)
                 self.assertEqual([], eb.acquire_calls)
@@ -197,6 +196,38 @@ class NewestBillTests(AdmissionBase):
                 self.assertEqual([], eb.acquire_calls)
         self.assertEqual(1, len(self.invoices(EB)))
 
+    def test_the_same_bill_listed_later_under_another_name_is_refused_and_not_fetched_again(self) -> None:
+        self.acquire({EB: self.portal_with(EB, OCTOBER), TN: self.tenant()})
+        for name, status, support_ref in (
+            ("INVOICE EB OCT.pdf", "ADMISSION_REFUSED", "EG_V4_INVOICE_IDENTITY_CONFLICT"),
+            ("Resent bill.pdf", "ADMISSION_REFUSED", "EG_V4_ARCHIVE_PATH_COLLISION"),
+        ):
+            with self.subTest(name=name):
+                eb = self.portal_with(EB, (name, OCTOBER[1]))
+                self.assert_eb_reported(eb, status, support_ref, tenant="ALREADY_ADMITTED")
+                self.assertEqual([], eb.acquire_calls)
+        self.assertEqual([OCT_EB], [row["display_filename"] for row in self.invoices(EB)])
+        self.assertEqual(1, self.uploaded().count(OCT_EB), "the bill is filed once, under its first name")
+
+    def test_a_missing_portal_part_is_reported_and_the_other_stream_goes_on(self) -> None:
+        for missing in (EB, TN):
+            with self.subTest(missing=missing):
+                self.restart()
+                portal = {EB: self.portal_with(EB, OCTOBER), TN: self.tenant()}
+                del portal[missing]
+                result = self.acquire(portal)["acquisition"]
+                self.assertEqual({"status": "ADAPTER_UNAVAILABLE", "support_ref": "EG_V4_ADAPTER_UNAVAILABLE",
+                                  "predecessor": "NONE"}, result[missing])
+                self.assertEqual("ADMITTED", result[TN if missing == EB else EB]["status"])
+                self.assertEqual([], self.invoices(missing))
+
+    def test_a_listing_of_the_wrong_bill_type_is_refused_and_nothing_is_fetched(self) -> None:
+        """The Tenant portal's answer must never be filed as an EB bill."""
+        wrong = self.portal_with(TN, OCTOBER)
+        self.assert_eb_reported(wrong, "INVENTORY_INVALID", "EG_V4_INVENTORY_INVALID")
+        self.assertEqual([], wrong.acquire_calls)
+        self.assertEqual([], self.invoices(EB))
+
     def test_a_failed_download_is_reported_with_its_own_reference_and_archives_nothing(self) -> None:
         def broken() -> None:
             raise RuntimeError("a private detail that must not be shown")
@@ -207,8 +238,7 @@ class NewestBillTests(AdmissionBase):
             ("untyped", self.portal_with(EB, OCTOBER, on_acquire=broken), "EG_V4_FETCH_FAILED"),
         ):
             with self.subTest(failure=label):
-                self.tearDown()
-                self.setUp()
+                self.restart()
                 self.assert_eb_reported(eb, "FETCH_FAILED", support_ref)
                 self.assertFalse(self.archived(OCTOBER[1]).exists())
                 self.assertEqual([], self.invoices(EB))
@@ -224,8 +254,7 @@ class NewestBillTests(AdmissionBase):
     def test_a_different_file_already_in_the_archive_is_a_conflict_and_stays_as_it_is(self) -> None:
         for label, content in (("another PDF", pdf("someone else")), ("not a PDF", b"someone else")):
             with self.subTest(present=label):
-                self.tearDown()
-                self.setUp()
+                self.restart()
                 path = self.archived(OCTOBER[1])
                 path.parent.mkdir(parents=True)
                 path.write_bytes(content)
