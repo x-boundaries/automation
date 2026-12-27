@@ -208,6 +208,9 @@ class FakeBridge:
         if self.mode == "unknown_saved":
             self.book.save_pi(payload)
             raise ap.BridgeOutcomeUnknown("bridge_timeout")
+        if self.mode == "killed_after_save":
+            self.book.save_pi(payload, tamper=self.tamper)
+            raise KeyboardInterrupt  # the whole program stops here: no answer, no `posted` line
         if self.mode == "login_refused":
             # What the real bridge answers when AutoCount refuses the login (no seat, wrong password, inactive
             # user): the member adapter turns every login failure into this one code (bridge test below).
@@ -738,6 +741,87 @@ class CrashRecoveryTests(PosterCase):
         with self.assertRaises(ap.PosterError) as caught:
             ap.Ledger(self.tmp / "state" / "audit.jsonl", lambda: NOW)
         self.assertEqual(caught.exception.code, "audit_tail_invalid")
+
+
+class RecoveredPostReadBackTests(PosterCase):
+    """A program that dies right after Save: the next run finds the PI by its marker and proves it line by line from
+    the plan stored with the intent, as a post that got its answer is proven."""
+
+    def die_after_save(self, tamper=None):
+        self.bridge.mode, self.bridge.tamper = "killed_after_save", tamper
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_poster(self.posting())
+        self.bridge.mode = "ok"
+        self.now = NOW + timedelta(minutes=30)
+
+    def test_a_recovered_post_is_read_back_from_the_stored_plan(self):
+        self.put(approved())
+        self.die_after_save()
+        code, _ = self.run_poster(self.posting())
+        self.assertEqual((code, len(self.bridge.posts), self.result()["status"], self.result()["reason"]),
+                         (ap.EXIT_ATTENTION, 1, "POSTED", "posted_after_bridge_error"))
+
+    def test_a_wrong_line_in_a_recovered_post_is_named_and_raises_the_read_back_alert(self):
+        wrong = {
+            "readback_mismatch_doc_date": lambda head, lines, links: head.update(doc_date=date(2027, 1, 6)),
+            "readback_mismatch_supplier_invoice_no": lambda head, lines, links: head.update(supplier_invoice_no="OTHER-0001"),
+            "readback_mismatch_unit_price": lambda head, lines, links: lines[0].update(unit_price=Decimal("11")),
+            "readback_mismatch_pc_transfered_qty": lambda head, lines, links: self.book.pc[1].update(transfered_qty=Decimal("1")),
+        }
+        for reason, tamper in wrong.items():
+            with self.subTest(reason=reason):
+                self.setUp()
+                self.put(approved())
+                self.die_after_save(tamper)
+                _code, poster = self.run_poster(self.posting())
+                self.assertEqual(self.result()["reason"], "posted_after_bridge_error," + reason)
+                self.assertIn("readback_mismatch", poster.summary.attention)
+
+    def test_the_stored_plan_holds_no_supplier_invoice_number(self):
+        self.put(approved())
+        self.run_poster(self.posting())
+        plan = next(e for e in self.audit() if e["event"] == "post_intent")["plan"]
+        self.assertEqual([(line["pc_dtl_key"], line["qty"], line["unit_price"]) for line in plan["lines"]], [(11, "2", "10"), (12, "5", "4.5")])
+        self.assertNotIn("INV-EX-0001", (self.tmp / "state" / "audit.jsonl").read_text(encoding="utf-8"))
+
+    def test_an_intent_without_a_plan_says_that_nothing_was_read_back(self):
+        # An audit line written before plans were stored, or one that cannot be read: never a silent "all fine".
+        for plan in ({}, {"plan": None}, {"plan": {"kind": "other"}}):
+            with self.subTest(plan=plan):
+                self.setUp()
+                settings = self.posting()
+                ap.Ledger(settings.state_root / "audit.jsonl", lambda: self.now).append(
+                    "post_intent", row_id="consign-ex000001", approval_key="consign-ex000001@2027-01-09T09:00:00+08:00",
+                    payload_sha256=ap.sha256_hex(ap.canonical_bytes(payload())), marker=ap.marker_for("consign-ex000001"),
+                    fence="fence-" + "0" * 32, deadline=(NOW - timedelta(minutes=1)).isoformat(), lines=0, proof=False, **plan)
+                self.put(approved())
+                self.book.save_pi({"lines": [], "doc_date": "2027-01-05", "creditor_code": CREDITOR, "supplier_invoice_no": "INV-EX-0001",
+                                   "ref_no2": ap.marker_for("consign-ex000001")})
+                _code, poster = self.run_poster(settings)
+                self.assertEqual(self.result()["reason"], "posted_after_bridge_error,readback_plan_missing")
+                self.assertIn("readback_mismatch", poster.summary.attention)
+
+
+class LimitTests(PosterCase):
+    def test_a_supplier_invoice_number_has_at_most_30_characters(self):
+        # AutoCount's PI.SupplierInvoiceNo holds 30 characters.
+        for length, want in ((30, ("POSTED", None)), (31, ("HELD", "approval_invoice_no_invalid"))):
+            with self.subTest(length=length):
+                self.setUp()
+                self.put(approved(body=payload(invoice_no="N" * length)))
+                self.run_poster(self.posting())
+                self.assertEqual((self.result()["status"], self.result()["reason"]), want)
+
+    def test_an_invoice_has_at_most_400_lines(self):
+        line = {"item_code": "ITEMA01", "qty": "1", "unit_cost": "10.00"}
+        for count, want in ((400, ("POSTED", None)), (401, ("HELD", "approval_lines_invalid"))):
+            with self.subTest(count=count):
+                self.setUp()
+                self.book.pc[0]["qty"] = sql8("400")
+                total = "%d.00" % (10 * count)
+                self.put(approved(body=payload(lines=[line] * count, subtotal=total, total=total)))
+                self.run_poster(self.posting())
+                self.assertEqual((self.result()["status"], self.result()["reason"]), want)
 
 
 class UndoTests(PosterCase):

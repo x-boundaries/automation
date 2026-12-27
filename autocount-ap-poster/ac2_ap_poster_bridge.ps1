@@ -62,6 +62,8 @@ $script:XbApPiType = "AutoCount.Invoicing.Purchase.PurchaseInvoice.PurchaseInvoi
 $script:XbApPostKeys = @("book", "creditor_code", "doc_date", "supplier_invoice_no", "ref_no2", "description", "from_doc_type", "lines")
 $script:XbApLineKeys = @("pc_doc_key", "pc_doc_no", "pc_dtl_key", "item_code", "uom", "qty", "unit_price")
 $script:XbApCancelKeys = @("book", "doc_key", "doc_no", "ref_no2")
+# Must equal MAX_LINES in xb_ap_poster.py.
+$script:XbApMaxLines = 400
 # AutoCount 2.2's TransferFrom enum names the Purchase Consignment "PurchaseConsignment".
 $script:XbApFromDocTypeNames = @("PurchaseConsignment")
 $script:XbApProbeMethods = @("Create", "AddNew", "Edit", "View", "CancelDocument", "Save", "PartialTransfer", "FullTransfer", "AddPartialTransferRow", "SetPartialTransfer")
@@ -324,14 +326,14 @@ function Get-XbApRowSummary {
     # What the preview may show of each transferred row: the item code's last
     # 3 characters, numbers, the source type when it is a short code, which
     # plan line it belongs to, which checked cells are empty and which source
-    # columns (names from Get-XbApSourceColumns) are filled. At most 100 rows.
+    # columns (names from Get-XbApSourceColumns) are filled. At most XbApMaxLines rows.
     param([Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Rows, [Parameter(Mandatory)]$Request, [AllowEmptyCollection()][string[]]$SourceColumns = @())
     $lines = @($Request.lines)
     $out = @()
     $index = 0
     foreach ($row in $Rows) {
         $index++
-        if ($index -gt 100) { break }
+        if ($index -gt $script:XbApMaxLines) { break }
         $item = $(if (Test-XbApEmptyCell $row["ItemCode"]) { "" } else { ([string]$row["ItemCode"]).Trim() })
         $type = $(if (Test-XbApEmptyCell $row["FromDocType"]) { $null } else { ([string]$row["FromDocType"]).Trim() })
         if ($null -ne $type -and $type -cnotmatch '^[A-Za-z]{1,8}$') { $type = "other" }
@@ -404,7 +406,7 @@ function Assert-XbApPostRequest {
     if ([string]$Request.ref_no2 -cnotmatch '^AUTO-[0-9A-F]{12}$') { throw "post_request_invalid" }
     if ([string]$Request.doc_date -cnotmatch '^[0-9]{4}-[0-9]{2}-[0-9]{2}$') { throw "post_request_invalid" }
     $lines = @($Request.lines)
-    if ($lines.Count -lt 1 -or $lines.Count -gt 100) { throw "post_request_invalid" }
+    if ($lines.Count -lt 1 -or $lines.Count -gt $script:XbApMaxLines) { throw "post_request_invalid" }
     foreach ($line in $lines) {
         [void](ConvertTo-XbApRecord -Raw $line -Names $script:XbApLineKeys -Code "post_request_invalid")
         if ([string]$line.qty -cnotmatch '^[0-9]{1,9}(\.[0-9]{1,4})?$' -or [decimal]$line.qty -le 0) { throw "post_request_invalid" }

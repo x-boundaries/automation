@@ -85,7 +85,7 @@ PC_DOC_TYPE = "PG"  # Purchase Consignment in this AutoCount build (VM r3 report
 ROW_ID_RE = re.compile(r"\A[a-z0-9][a-z0-9_-]{7,63}\Z")
 SUPPLIER_KEY_RE = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,31}\Z")
 PRINTABLE_RE = re.compile(r"\A[\x20-\x7e]*\Z")
-INVOICE_NO_RE = re.compile(r"\A[\x21-\x7e](?:[\x20-\x7e]{0,38}[\x21-\x7e])?\Z")
+INVOICE_NO_RE = re.compile(r"\A[\x21-\x7e](?:[\x20-\x7e]{0,28}[\x21-\x7e])?\Z")  # 30 characters: AutoCount's PI.SupplierInvoiceNo
 ITEM_CODE_RE = re.compile(r"\A[\x21-\x7e](?:[\x20-\x7e]{0,28}[\x21-\x7e])?\Z")
 CODE_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9 ._/-]{0,29}\Z")
 QTY_RE = re.compile(r"\A[0-9]{1,9}(?:\.[0-9]{1,4})?\Z")
@@ -123,7 +123,7 @@ BRIDGE_DETAIL_RES = {
 
 MONEY_TOLERANCE = Decimal("0.01")
 TOTAL_TOLERANCE = Decimal("0.05")
-MAX_LINES = 100
+MAX_LINES = 400  # must equal XbApMaxLines in ac2_ap_poster_bridge.ps1
 BRIDGE_ASSEMBLIES = ("AutoCount.dll", "AutoCount.Invoicing.dll", "AutoCount.Purchase.dll")
 
 EXIT_OK = 0
@@ -616,6 +616,7 @@ class RowState:
     intent_at: str | None = None
     intent_deadline: str | None = None
     fence: str | None = None
+    plan: Any = None  # the post intent's PostedPlan record, for the read-back of a post that a crash interrupted
     posted_keys: set[str] = field(default_factory=set)
     refused_keys: set[str] = field(default_factory=set)
     detail: dict[str, Any] | None = None  # why the last post or cancel was not made
@@ -713,6 +714,7 @@ class Ledger:
         elif kind == "post_intent":
             r.status, r.approval_key, r.payload_sha256 = "POSTING", e["approval_key"], e["payload_sha256"]
             r.marker, r.fence, r.intent_at, r.intent_deadline = e["marker"], e["fence"], e["at"], e["deadline"]
+            r.plan = e.get("plan")
             r.reasons, r.would = [], None
         elif kind == "posted":
             self.posted_at.append(e["at"])
@@ -1188,7 +1190,7 @@ def preview_report(answer: Mapping[str, Any]) -> dict[str, Any]:
 
     columns = [c for c in (answer.get("source_columns") or []) if isinstance(c, str) and _COLUMN_NAME_RE.match(c)][:40]
     rows = []
-    for raw in (answer.get("rows") or [])[:100]:
+    for raw in (answer.get("rows") or [])[:MAX_LINES]:
         if not isinstance(raw, dict):
             continue
         row: dict[str, Any] = {"row": _small_int(raw.get("row"), 1000), "plan_line": _small_int(raw.get("plan_line"), MAX_LINES)}
@@ -1376,6 +1378,8 @@ def fits_places(value: Decimal, places: int) -> bool:
 
 @dataclass(frozen=True)
 class Allocation:
+    """One PI line to be: how much to take of which line of the source document."""
+
     pc_doc_key: int
     pc_doc_no: str
     pc_dtl_key: int
@@ -1383,6 +1387,45 @@ class Allocation:
     uom: str
     qty: Decimal
     unit_price: Decimal
+
+    def record(self) -> dict[str, Any]:
+        """As the bridge takes it and the ledger keeps it."""
+        return {"pc_doc_key": self.pc_doc_key, "pc_doc_no": self.pc_doc_no, "pc_dtl_key": self.pc_dtl_key, "item_code": self.item_code, "uom": self.uom,
+                "qty": plain(self.qty), "unit_price": plain(self.unit_price)}
+
+
+def invoice_no_mark(invoice_no: Any) -> str:
+    """What the ledger keeps of a supplier invoice number: enough to compare it, never the number itself."""
+    return sha256_hex(_norm(invoice_no).encode("utf-8"))
+
+
+@dataclass(frozen=True)
+class PostedPlan:
+    """What one post must have left in AutoCount. Stored with the post intent, so a post that a crash interrupted is
+    read back like any other."""
+
+    kind: str
+    creditor_code: str
+    invoice_no_mark: str
+    doc_date: date
+    lines: tuple[Allocation, ...]
+    transfered_before: Mapping[int, Decimal]  # AutoCount's counter on each source line, just before the post
+
+    def record(self) -> dict[str, Any]:
+        return {"kind": self.kind, "creditor_code": self.creditor_code, "invoice_no_mark": self.invoice_no_mark, "doc_date": self.doc_date.isoformat(),
+                "lines": [line.record() for line in self.lines],
+                "transfered_before": {str(key): plain(qty) for key, qty in self.transfered_before.items()}}
+
+    @classmethod
+    def read(cls, raw: Any) -> PostedPlan | None:
+        """None for anything that is not exactly a stored plan: the caller then says that nothing was read back."""
+        try:
+            lines = tuple(Allocation(**{**line, "qty": Decimal(line["qty"]), "unit_price": Decimal(line["unit_price"])}) for line in raw["lines"])
+            plan = cls(raw["kind"], raw["creditor_code"], raw["invoice_no_mark"], date.fromisoformat(raw["doc_date"]), lines,
+                       {int(key): Decimal(qty) for key, qty in raw["transfered_before"].items()})
+        except (KeyError, TypeError, ValueError, AttributeError, InvalidOperation):
+            return None
+        return plan if plan.kind in SOURCES and plan.record() == raw else None
 
 
 def allocate(approval: Approval, pc_rows: list[dict[str, Any]], tax_code: str | None) -> tuple[list[Allocation], list[str]]:
@@ -1464,6 +1507,35 @@ def result_record(row: RowState, settings: Settings, at: str) -> dict[str, Any] 
     if row.requested_at:
         record["requested_at"] = row.requested_at
     return record
+
+
+# --------------------------------------------------------------------------
+# Sources: one adapter per kind of document a PI is made from
+# --------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class SourceLine:
+    """A line of the source document as AutoCount has it now."""
+
+    transfered_qty: Decimal
+    tax_code: str
+
+
+class ConsignmentSource:
+    """PIs made from a supplier's Purchase Consignment lines."""
+
+    kind = "consignment"
+    doc_type = PC_DOC_TYPE
+    # what the read-back calls a PI line that does not come from the source, and a source counter that moved wrongly
+    not_from_source, counter = "line_not_from_pc", "pc_transfered_qty"
+
+    def source_lines(self, reader: Any, creditor_code: str, doc_keys: Iterable[int]) -> dict[int, SourceLine]:
+        """By line key; every open PC line of the creditor, whichever documents are asked for."""
+        return {int(r["pc_dtl_key"]): SourceLine(_d(r["transfered_qty"] or 0), _norm(r["tax_code"])) for r in reader.pc_lines(creditor_code)}
+
+
+SOURCES: Mapping[str, Any] = {source.kind: source for source in (ConsignmentSource(),)}
 
 
 # --------------------------------------------------------------------------
@@ -1698,8 +1770,7 @@ class Poster:
             "book": self.settings.book, "creditor_code": supplier.creditor_code, "doc_date": approval.invoice_date.isoformat(),
             "supplier_invoice_no": approval.invoice_no, "ref_no2": marker_for(approval.row_id), "description": supplier.description,
             "from_doc_type": PC_DOC_TYPE,
-            "lines": [{"pc_doc_key": a.pc_doc_key, "pc_doc_no": a.pc_doc_no, "pc_dtl_key": a.pc_dtl_key, "item_code": a.item_code, "uom": a.uom,
-                       "qty": plain(a.qty), "unit_price": plain(a.unit_price)} for a in allocations],
+            "lines": [a.record() for a in allocations],
         }
 
     def _post(self, approval: Approval, supplier: SupplierSettings, allocations: list[Allocation], *, proof: bool = False) -> None:
@@ -1709,9 +1780,12 @@ class Poster:
         marker = marker_for(approval.row_id)
         payload = self.post_payload(approval, supplier, allocations)
         # AutoCount's own counter on each PC line, just before the post: the read-back proves it grew by the planned quantity.
-        transfered_before = {int(r["pc_dtl_key"]): _d(r["transfered_qty"] or 0) for r in self.reader.pc_lines(supplier.creditor_code)}
+        source = SOURCES[ConsignmentSource.kind]
+        before = source.source_lines(self.reader, supplier.creditor_code, {a.pc_doc_key for a in allocations})
+        plan = PostedPlan(source.kind, supplier.creditor_code, invoice_no_mark(approval.invoice_no), approval.invoice_date, tuple(allocations),
+                          {a.pc_dtl_key: before[a.pc_dtl_key].transfered_qty for a in allocations if a.pc_dtl_key in before})
         self.ledger.append("post_intent", row_id=approval.row_id, approval_key=approval.key, payload_sha256=approval.payload_sha256, marker=marker,
-                           fence=fence, deadline=deadline.isoformat(), lines=len(allocations), proof=proof)
+                           fence=fence, deadline=deadline.isoformat(), lines=len(allocations), proof=proof, plan=plan.record())
         answer: dict[str, Any] | None
         unknown: dict[str, str] | None = None
         try:
@@ -1720,11 +1794,10 @@ class Poster:
             answer, unknown = None, exc.detail
             self._attention(str(exc))
         self._note_login(answer, unknown)
-        self._settle_post(approval.row_id, approval.key, marker, answer, allocations, approval, supplier, unknown, transfered_before)
+        self._settle_post(approval.row_id, approval.key, marker, answer, plan, unknown)
 
-    def _settle_post(self, row_id: str, approval_key: str, marker: str, answer: dict[str, Any] | None, allocations: list[Allocation] | None,
-                     approval: Approval | None, supplier: SupplierSettings | None, unknown: dict[str, str] | None = None,
-                     transfered_before: Mapping[int, Decimal] | None = None) -> None:
+    def _settle_post(self, row_id: str, approval_key: str, marker: str, answer: dict[str, Any] | None, plan: PostedPlan | None,
+                     unknown: dict[str, str] | None = None) -> None:
         """SQL decides: a live PI with our marker means posted, none means not."""
 
         detail = failure_detail(answer) or ({"detail": unknown} if unknown else {})
@@ -1741,11 +1814,10 @@ class Poster:
             if answer is None or "error" in answer:
                 reasons.append("posted_after_bridge_error")
                 self._attention("posted_after_bridge_error")
-            if allocations is not None and approval is not None and supplier is not None:
-                mismatches = self._readback_mismatches(int(doc["doc_key"]), approval, supplier, allocations, marker, transfered_before)
-                if mismatches:
-                    reasons += ["readback_mismatch_" + m for m in mismatches]
-                    self._attention("readback_mismatch")
+            mismatches = ["readback_mismatch_" + m for m in self._readback_mismatches(int(doc["doc_key"]), plan, marker)] if plan else ["readback_plan_missing"]
+            if mismatches:
+                reasons += mismatches
+                self._attention("readback_mismatch")
             self.ledger.append("posted", row_id=row_id, approval_key=approval_key, marker=marker, doc_no=str(doc["doc_no"]), doc_key=int(doc["doc_key"]),
                                reasons=reasons, **detail)
             self.summary.bump("posted")
@@ -1767,12 +1839,11 @@ class Poster:
             self._attention(code)
         self.summary.bump("held")
 
-    def _readback_mismatches(self, doc_key: int, approval: Approval, supplier: SupplierSettings, allocations: list[Allocation], marker: str,
-                             transfered_before: Mapping[int, Decimal] | None = None) -> list[str]:
+    def _readback_mismatches(self, doc_key: int, plan: PostedPlan, marker: str) -> list[str]:
         """By SQL after Save, every check, each failing one named once (a
         bounded list from a fixed set): the head; each PI line tied by exactly
-        one DocTransfer row to its planned PC line (PC doc and line, item,
-        qty, price) with that PC line's tax code; each PC line's TransferedQty
+        one DocTransfer row to its planned source line (document and line, item,
+        qty, price) with that line's tax code; each source line's TransferedQty
         grown by exactly the planned quantity. AutoCount 2.2 never fills
         PIDTL.FromDocDtlKey on a transfer from a PC (VM proofs r8 and r9):
         the link lives in DocTransfer, so that is what proves it."""
@@ -1780,49 +1851,49 @@ class Poster:
         head, lines = self.reader.pi(doc_key)
         if head is None:
             return ["head_missing"]
+        source_kind = SOURCES[plan.kind]
         found: list[str] = []
-        if _norm(head["creditor_code"]) != _norm(supplier.creditor_code):
+        if _norm(head["creditor_code"]) != _norm(plan.creditor_code):
             found.append("creditor")
-        if _norm(head["supplier_invoice_no"]) != _norm(approval.invoice_no):
+        if invoice_no_mark(head["supplier_invoice_no"]) != plan.invoice_no_mark:
             found.append("supplier_invoice_no")
         if str(head["ref_no2"]) != marker:
             found.append("marker")
         doc_date = head["doc_date"]
-        if (doc_date.date() if isinstance(doc_date, datetime) else doc_date) != approval.invoice_date:
+        if (doc_date.date() if isinstance(doc_date, datetime) else doc_date) != plan.doc_date:
             found.append("doc_date")
-        if any(_norm(line["from_doc_type"]) != PC_DOC_TYPE for line in lines):
-            found.append("line_not_from_pc")
-        # The link: one DocTransfer row per PI line, from a PC line, for the line's own qty, and none for a line not on this PI.
+        if any(_norm(line["from_doc_type"]) != source_kind.doc_type for line in lines):
+            found.append(source_kind.not_from_source)
+        # The link: one DocTransfer row per PI line, from a source line, for the line's own qty, and none for a line not on this PI.
         links: dict[int, list[dict[str, Any]]] = {}
         for t in self.reader.pi_links(doc_key):
             links.setdefault(int(t["pi_dtl_key"] or 0), []).append(t)
         source: dict[int, tuple[int, int]] = {}
         for line in lines:
             mine = links.get(int(line["dtl_key"]), [])
-            if len(mine) == 1 and _norm(mine[0]["from_doc_type"]) == PC_DOC_TYPE and _d(mine[0]["qty"]) == _d(line["qty"]):
+            if len(mine) == 1 and _norm(mine[0]["from_doc_type"]) == source_kind.doc_type and _d(mine[0]["qty"]) == _d(line["qty"]):
                 source[int(line["dtl_key"])] = (int(mine[0]["from_doc_key"] or 0), int(mine[0]["from_dtl_key"] or 0))
         if len(source) != len(lines) or set(links) - {int(line["dtl_key"]) for line in lines}:
             found.append("line_link")
-        # Each PI line against its planned PC line. A line with no clean link counts as (0, 0), so it never matches a plan line.
-        want = sorted((a.pc_doc_key, a.pc_dtl_key, _norm(a.item_code), a.qty.normalize(), a.unit_price) for a in allocations)
+        # Each PI line against its planned source line. A line with no clean link counts as (0, 0), so it never matches a plan line.
+        want = sorted((a.pc_doc_key, a.pc_dtl_key, _norm(a.item_code), a.qty.normalize(), a.unit_price) for a in plan.lines)
         got = sorted((*source.get(int(line["dtl_key"]), (0, 0)), _norm(line["item_code"]), _d(line["qty"]).normalize(), _d(line["unit_price"]))
                      for line in lines)
         if [w[:4] for w in want] != [g[:4] for g in got]:
             found.append("lines")
         elif any(abs(g[4] - w[4]) > MONEY_TOLERANCE for g, w in zip(got, want)):
             found.append("unit_price")  # prices pair up only once the lines do
-        pc = {int(r["pc_dtl_key"]): r for r in self.reader.pc_lines(supplier.creditor_code)}
-        # each PI line carries its PC line's tax code (NR for Brimag at go-live)
-        if any(source.get(int(line["dtl_key"]), (0, 0))[1] not in pc
-               or _norm(line["tax_code"]) != _norm(pc[source[int(line["dtl_key"])][1]]["tax_code"]) for line in lines):
+        now = source_kind.source_lines(self.reader, plan.creditor_code, {a.pc_doc_key for a in plan.lines})
+        # each PI line carries its source line's tax code (NR for Brimag at go-live)
+        if any(source.get(int(line["dtl_key"]), (0, 0))[1] not in now
+               or _norm(line["tax_code"]) != now[source[int(line["dtl_key"])][1]].tax_code for line in lines):
             found.append("tax_code")
-        if transfered_before is not None:
-            planned: dict[int, Decimal] = {}
-            for a in allocations:
-                planned[a.pc_dtl_key] = planned.get(a.pc_dtl_key, Decimal(0)) + a.qty
-            after = {key: _d(r["transfered_qty"] or 0) for key, r in pc.items()}
-            if any(key not in after or key not in transfered_before or after[key] - transfered_before[key] != qty for key, qty in planned.items()):
-                found.append("pc_transfered_qty")
+        planned: dict[int, Decimal] = {}
+        for a in plan.lines:
+            planned[a.pc_dtl_key] = planned.get(a.pc_dtl_key, Decimal(0)) + a.qty
+        if any(key not in now or key not in plan.transfered_before or now[key].transfered_qty - plan.transfered_before[key] != qty
+               for key, qty in planned.items()):
+            found.append(source_kind.counter)
         return found
 
     # -- crash recovery --------------------------------------------------
@@ -1837,7 +1908,7 @@ class Poster:
             if row.status == "POSTING":
                 live = [d for d in self.reader.marker_docs(row.marker or "") if str(d["cancelled"]).upper() != "T"]
                 if live:
-                    self._settle_post(row.row_id, row.approval_key or "", row.marker or "", None, None, None, None)
+                    self._settle_post(row.row_id, row.approval_key or "", row.marker or "", None, PostedPlan.read(row.plan))
                     self._attention("post_recovered_after_crash")
                 else:
                     self.ledger.append("post_released", row_id=row.row_id, reason="no_pi_with_marker_after_deadline")

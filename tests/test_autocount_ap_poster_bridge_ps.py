@@ -345,6 +345,16 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(self.harness("ok", "preview", {"assembly_pins": {}, "payload": post_payload(from_doc_type="PO")})[1]["error"], "post_request_invalid")
         self.assertEqual(self.harness("ok", "preview", {"assembly_pins": {}})[1]["error"], "bridge_request_invalid")
 
+    def test_an_invoice_of_400_lines_is_saved_and_one_more_is_refused(self):
+        # The supplier invoices staff keyed have up to 264 lines. The bridge and the engine hold the same limit.
+        line = post_payload()["lines"][1]
+        code, out = self.harness("ok", "post", request(self.fence, post_payload(lines=[line] * ap.MAX_LINES)))
+        self.assertEqual((ap.MAX_LINES, code, out.get("ok")), (400, 0, True), out)
+        self.fence = "fence-" + "b" * 32
+        code, out = self.harness("ok", "post", request(self.fence, post_payload(lines=[line] * (ap.MAX_LINES + 1))))
+        self.assertEqual((code, out["error"]), (1, "post_request_invalid"))
+        self.assertFalse(self.claim().exists())
+
     def test_existing_claim_exits_3_without_save(self):
         self.claim().write_text("", encoding="ascii")
         code, out = self.harness("ok", "post", request(self.fence, post_payload()))
