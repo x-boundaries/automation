@@ -11,6 +11,9 @@ or executes an n8n workflow, and nothing contacts Gmail or Google Drive.
 
 from __future__ import annotations
 
+import base64
+import email
+import email.policy
 import json
 from pathlib import Path
 import re
@@ -23,6 +26,8 @@ if str(ROOT) not in sys.path:
 
 from tests import test_simba_invoice_intake_workflow as simba  # noqa: E402
 from tests import test_town_council_notice_intake_workflow as tc  # noqa: E402
+from tests import test_xb_email_subjects as senders  # noqa: E402
+from tests.email_alert_samples import joined  # noqa: E402
 from tests.n8n_code_runtime import nearest_output, run_code_steps  # noqa: E402
 from tests.test_n8n_code_step_runtime import EARLIER_STEP, texts_in  # noqa: E402
 
@@ -107,6 +112,15 @@ def ops_answer(system: str, alert: dict) -> dict:
     result = run_code_steps([{"code": code, "input": [{"json": dict(alert, system=system)}], "refs": {}}])[0]
     assert result["ok"], result
     return result["output"][0]["json"]
+
+
+def email_rows(system: str, alert: dict) -> list[tuple[str, str]]:
+    """The What / Detail rows a person sees: the alert goes through every step of XB Ops Alert Email that shapes it."""
+    (out,) = senders.run([{"fn": "ops", "request": dict(alert, system=system)}])
+    raw = out["out"]["raw"]
+    message = email.message_from_bytes(base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)), policy=email.policy.default)
+    page = joined(message.get_body(("html",)).get_content())
+    return re.findall(r'<tr valign="top"[^>]*><td[^>]*>(.*?)</td><td[^>]*>(.*?)</td></tr>', page)
 
 
 class WhichFolderTests(unittest.TestCase):
@@ -223,9 +237,10 @@ class WaitingTests(unittest.TestCase):
         return {"labels": [{"id": "INBOX", "name": "INBOX", "type": "system"},
                            {"id": self.LABEL_ID, "name": intake.waiting_label.upper(), "type": "user"}]}
 
-    def alert(self, intake: Intake, problem: str, place: str, mail: str = MAIL, gmail: dict | None = None) -> dict:
+    def alert(self, intake: Intake, problem: str, place: str, mail: str = MAIL, gmail: dict | None = None,
+              plan: dict | None = None) -> dict:
         return intake.run("Build Waiting Alert", gmail or {"id": mail, "labelIds": ["INBOX", self.LABEL_ID]}, {
-            "Plan Year Folder": dict(intake.plan(), gmail_message_id=mail), "Read Labels For Waiting Bill": self.labels(intake),
+            "Plan Year Folder": dict(plan or intake.plan(), gmail_message_id=mail), "Read Labels For Waiting Bill": self.labels(intake),
             "Pick Year Folder": {"folder_ready": False, "problem": problem, "place": place, "year": "2026"}})
 
     def test_the_alert_says_what_to_do_and_the_shared_sender_accepts_it(self) -> None:
@@ -248,6 +263,18 @@ class WaitingTests(unittest.TestCase):
                     self.assertNotIn(MAIL, text)
                     self.assertNotIn(PARENT, text)
                     self.assertIs(True, ops_answer(intake.system, alert)["valid"], ops_answer(intake.system, alert))
+
+    def test_the_folder_name_stands_alone_in_the_email(self) -> None:
+        # It is copied by hand into Drive. "2027 Example Bill month 2027-01." makes a folder with the wrong name.
+        for intake in INTAKES:
+            for path, name in (("{YYYY} Example", "2027 Example"), ("{YYYY}", "2027"), ("{YYYY}/Example Unit", "2027/Example Unit")):
+                plan = intake.plan("2027-01-15", path)
+                for problem in ("FOLDER_MISSING", "FOLDER_TWICE", "FOLDER_READ_ONLY"):
+                    with self.subTest(intake.system, name=name, problem=problem):
+                        rows = email_rows(intake.system, self.alert(intake, problem, name, plan=plan)["output"][0]["json"]["alert"])
+                        self.assertEqual(["What to do", "Details"], [what for what, _ in rows])
+                        self.assertTrue(rows[0][1].endswith(": " + name), rows[0][1])
+                        self.assertTrue(rows[1][1].startswith("Bill month 2027-01. "), rows[1][1])
 
     def test_bills_waiting_for_one_folder_share_one_alert_key(self) -> None:
         for intake in INTAKES:

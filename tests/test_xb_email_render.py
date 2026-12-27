@@ -11,11 +11,13 @@ Code node copy matches the source (the generator's drift check).
 """
 
 import base64
+import contextlib
 import copy
 import email
 import email.policy
 import html as html_lib
 import importlib.util
+import io
 import json
 import random
 import re
@@ -26,6 +28,7 @@ import tempfile
 import unittest
 from html.parser import HTMLParser
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tests"))
@@ -948,6 +951,27 @@ class EmailRenderTests(unittest.TestCase):
                 self.assertIn(name, tokens["colour"])
         for word, tone in tokens["status"].items():
             self.assertIn(tone, tokens["tone"], word)
+
+    def test_the_generator_says_when_energygrids_own_copy_is_behind(self):
+        # EnergyGrid's copy ships in its own pull request. On 27 Dec 2026 nobody was told, and other pull requests went red.
+        command = "python tests/test_energygrid_owner_email_workflow.py --write-design"
+        generator = load_generator()
+        blocks, render = generator.source_blocks(), generator.render_workflow
+        file_name, nodes = generator.ENERGYGRID
+        # Right after EnergyGrid took the shared code over, whatever its copy holds today.
+        up_to_date = render(ROOT / "n8n-workflows" / file_name, nodes, blocks)[1]
+
+        def rendered(path, targets, given):
+            current, generated = render(path, targets, given)
+            return (up_to_date if path.name == file_name else current), generated
+
+        for changed, told in (("design", True), ("render", True), ("subject", False), (None, False)):
+            with self.subTest(changed=changed):
+                source = {name: text.replace("\n", "\n// changed\n", 1) if name == changed else text for name, text in blocks.items()}
+                said = io.StringIO()
+                with mock.patch.multiple(generator, source_blocks=lambda: source, render_workflow=rendered), contextlib.redirect_stdout(said):
+                    self.assertEqual(generator.main(["generate", "--check"]), 1 if changed else 0)
+                self.assertEqual(command in said.getvalue(), told, said.getvalue())
 
     def test_every_code_node_copy_matches_the_source(self):
         done = subprocess.run([sys.executable, str(GENERATOR), "--check"], capture_output=True, text=True, timeout=60,

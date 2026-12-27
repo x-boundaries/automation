@@ -2,7 +2,7 @@
 
 Export: [`n8n-workflows/town_council_notice_intake.workflow.json`](../n8n-workflows/town_council_notice_intake.workflow.json), live name `Town Council Notices - Email To Drive`.
 
-**Status (25 Dec 2026):** built, off. This repository copy is inactive and holds no login or private value. Since 25 Dec 2026 n8n holds the version of commit 40112ae (year folders, oldest first, one stopped email does not stop the others, a stored copy is checked before it counts), switched off; a trial with test copies of that version passed the same day. This repository copy is newer (a folder alert names the whole path, each new email that stops gets its own alert): the [live update](#live-update-to-this-version) brings n8n to it. n8n's copy has its logins and settings except the parent folder and year path, and refuses to run until those two are filled. Each live step below needs the owner's own OK.
+**Status (25 Dec 2026):** built, off. This repository copy is inactive and holds no login or private value. Since 25 Dec 2026 n8n holds the version of commit 40112ae (year folders, oldest first, one stopped email does not stop the others, a stored copy is checked before it counts), switched off; a trial with test copies of that version passed the same day. This repository copy is newer (a folder alert names the whole path and keeps the folder name on a line of its own, each new email that stops gets its own alert): the [live update](#live-update-to-this-version) brings n8n to it. n8n's copy has its logins and settings except the parent folder and year path, and refuses to run until those two are filled. Each live step below needs the owner's own OK.
 
 ## What it does
 
@@ -134,13 +134,13 @@ Its own live step, with the owner's OK, while the workflow is switched off. Fold
 
 1. **Look first:** in Drive, note the parent folder, the exact name of each level down to this year's folder, and that the n8n Drive account has Editor access to the parent. If it does not, the folder's owner shares it first.
 2. **Back up** the live `Town Council Notices - Email To Drive` (n8n's local API) and note its sha256.
-3. **Drift check:** compare the backup with the export it was last updated from. Only the settings, credentials, sub-workflow ids and error workflow may differ. Anything else: stop and report.
+3. **Drift check:** compare the backup with the export it was last updated from (commit 40112ae since 25 Dec 2026). Only the settings, credentials, sub-workflow ids and error workflow may differ. Anything else: stop and report.
 4. **Update** from the merged export, still inactive. Carry over every setting that still exists, the credentials and the sub-workflow ids, and fill `bills_parent_folder_id` and `year_folder_path`. The version n8n holds already has the bindings below, and the newer rules need none. Only an older copy needs them bound now:
    - Gmail credential: `Make Waiting Label`, `Read Labels For Waiting Bill`, `Put On Waiting Label`, `List Labels For Daily Look`, `List Waiting Emails`, `Take Off Waiting Label`.
    - Drive credential: `Open Parent Folder`, `Look For Year Folder`.
    - The `XB Ops Alert Email` id: `Send Waiting Alert`.
-5. **Read back:** the difference from the export is those settings, credentials and ids only, and the workflow is still inactive.
-6. **Trial** with [test copies](simba_invoice_intake.md#trial-with-test-copies): a test parent folder without the folder of the test notice's year first (the email waits, one alert), then with it (the notice is filed). The test copy has no daily timer, but its temporary timer hands the same email in again, which goes through the same steps. To see the waiting label come off, let one run start from `Intake Settings` without an email `id`, as the daily look does.
+5. **Read back:** the difference from the export is those settings, credentials and ids only, and the workflow is still inactive. In the code of **Build Waiting Alert**, the line after "What to do" is an empty one (`''`).
+6. **Trial** with [test copies](simba_invoice_intake.md#trial-with-test-copies): a test parent folder without the folder of the test notice's year first (the email waits, one alert; in that email nothing follows the folder name), then with it (the notice is filed). The test copy has no daily timer, but its temporary timer hands the same email in again, which goes through the same steps. To see the waiting label come off, let one run start from `Intake Settings` without an email `id`, as the daily look does.
 7. **Put back:** restore the backup from step 2 and read it back. Files already stored stay where they are. File by hand any notice that still waits, and take the waiting label off its email.
 
 ## Failures
