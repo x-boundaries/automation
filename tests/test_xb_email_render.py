@@ -394,6 +394,22 @@ class EmailRenderTests(unittest.TestCase):
         self.assertIn("One item has another quantity on the invoice.\nThe invoice total is not the report total.",
                       table("consign_notice"))
 
+    def test_a_folder_path_to_copy_ends_where_it_ends(self):
+        # The folder alert of the two intakes: the next line ran on behind the path, as if it were part of the folder name.
+        def rows(*lines):
+            (out,) = self.call(self.alert(["Head.", *lines]))
+            return re.findall(r'<tr valign="top"[^>]*><td[^>]*>(.*?)</td><td[^>]*>(.*?)</td></tr>', joined(out["html"]))
+        todo = "What to do: make every folder of this path that is not there yet, inside the parent folder, with exactly these names: "
+        after = "Bill month 2027-01. Gmail message ...a1b, labelled Waiting for folder, left in the inbox."
+        for path in ("2027/Example Unit", "Bills/2027", "2027"):
+            with self.subTest(path=path):
+                self.assertEqual(rows(todo + path, after), [("What to do", todo[len("What to do: m"):].join(["M", path])), ("Details", after)])
+        # A sentence a caller wrapped still goes on, also when the next line starts with a name and a number came before.
+        first, rest = "The check stopped at 08:01: 3 of the bills could not be read by the", "Example Brand reader. Nothing was filed."
+        self.assertEqual(rows(first, rest), [("Details", first + " " + rest)])
+        long = "What to do: open the failed execution in n8n, fix the cause and then run it again from"
+        self.assertEqual(rows(long, "Intake Settings."), [("What to do", "O" + long[len("What to do: o"):] + " Intake Settings.")])
+
     def test_the_callers_own_next_step_wins_over_the_fixed_one(self):
         fixed = "Forward this email to Claude."
         for lines in (["Head.", "Next: call the shop."], ["Head.", "Next step: call the shop."],
