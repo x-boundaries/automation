@@ -98,7 +98,7 @@ The bill emails (`energygrid_owner_email`) go through a workflow of their own. I
 - **From when:** the new look and [subjects](email_subjects.md#energygrid) are live since 26 Dec 2026, 16:04 SGT. Not seen yet: the first real bill email in the new look.
 - **After a change of the drawing code:** EnergyGrid takes it over in a pull request of its own, because EnergyGrid files never share one with other work: `python tests/test_energygrid_owner_email_workflow.py --write-design`. Until then EnergyGrid's emails keep the drawing code they have and still go out. Its CI check `synthetic-windows (rest)` is red meanwhile on every pull request that starts it, also one that changes only `README.md` or `n8n-workflows/README.md`. So take it over at once.
 - **The generator says so too:** it names that command as long as EnergyGrid's copy differs from the shared code.
-- **In n8n:** a take-over goes live with a step of its own, section 11.2 of [EnergyGrid's runbook](../energygrid-bill-downloader/docs/native_daily_claude_free.md).
+- **In step now:** since 27 Dec 2026, 17:35 SGT, n8n runs the same drawing code for EnergyGrid as `XB Ops Alert Email`. Each later take-over needs a live step like that one: section 11.2 of [EnergyGrid's runbook](../energygrid-bill-downloader/docs/native_daily_claude_free.md).
 
 ## Live steps
 
