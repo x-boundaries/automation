@@ -276,24 +276,6 @@ The finance dashboard is the **XB Performance Hub**, a private claude.ai page. I
   - **Who sees them:** the Hub's owner only, as before.
 - **Ask Claude** reads Items and brands for any channel (`item_channel`) and Clear speed for any dates, with the same notes as the page; dates that are no real day, or an end before the start, are refused.
 
-### Sales targets on the Hub
-
-Built 27 Dec 2026, live once published. Tab **Sales targets** under Sales & margin (`hub_targets.js`, `hub_targets.css`; the Google Sheet part is `dashboards/shared/xb_sheet.js`, shared with the [delivery tracker](../delivery_tracker.md)).
-
-- **What a target is:** net sales of one month and channel in S$, without GST, after vouchers and returns: the same sales as on the Hub and in the sales emails.
-- **On the screen:** twelve months by eight columns, the newest year first. MG store and Shopify can have one figure together, and so can Shopee and Lazada; that figure goes before the two of their own. The Total shows only when every channel of the month has a target. Beside it: net sales so far, and that as a share of the Total. On a phone each month is a card.
-- **Where it is kept:** one Google Sheet named `Sales targets` in the shared folder Automation Source Data > Finance, first tab `Targets`, all cells plain text, with this header: `year | month | channel | target | before | saved_by | saved_at | save_id`. The page only ever adds rows, one for each changed figure; the newest row of a month and channel counts, and `none` takes a target away. So the Sheet is also the history of who changed what.
-- **Who may edit:** the people whose Claude IDs are in the page's private settings, with the Sheet's ID. Neither is on GitHub. Everybody else sees no Edit button. This is a rule of the page, not a lock on the Sheet: whoever can edit the shared folder can still type in the Sheet itself, and Google's version history shows it.
-- **Looking** uses the Google Drive connector the Hub already has. **Saving** also needs the Google Sheets connector, in the Claude account of the person who saves; Claude asks for it at the first Edit.
-- **A save:** the page reads the Sheet again, shows each change with the old and the new figure, adds the rows and reads them back. It says "Saved." only when the rows are there as sent. After any failure the figures stay in the boxes, and nothing is sent a second time by itself.
-- **Two people at once:** a figure that somebody else changed since Edit is shown with both figures, and one of them is picked. Two saves in the same moment cannot see each other, so the page looks once more 8 seconds after a save and tells both people.
-- **A row typed by hand in the Sheet** that cannot be read does not count. The tab names its row number, and the figure before it stays.
-- **What uses it:** the Marketplace report compares sales with the targets of its year. All 12 months of a channel must have a target (0 is a target); if not, the report names the missing months and compares nothing. The first target of a year makes a new kept version of that year's open reports, since the report then says something new. Ask Claude reads the tab too. Without the Sheet, or when it cannot be read, the Hub opens as before and only this tab says so.
-- **Switch on (live steps, each with the owner's OK):**
-  - [ ] Make the Sheet as digital@ in that folder: tab `Targets` first, the header above, all cells plain text (Format > Number > Plain text). Undo: move it to the bin.
-  - [ ] Put the Sheet's ID and the Claude IDs of the people who may edit in the page's private settings, and publish the page with the Google Sheets tools `get_values` and `append_values` and the `user` scope `profile`. Undo: publish the version before.
-  - [ ] One person who may edit saves one figure, reads it back in the Sheet and takes it away again. One person who may not edit opens the tab and sees no Edit.
-
 **Home.** Answers "how is the month going and what needs a look" on the first screen. Always this month and All channels: a channel or month picked on another page never changes it, and its Open buttons go to every channel, both platforms and the month they speak of (built 25 Dec 2026, live once published).
 
 - **Summary:** a headline ("November is 11.5% behind October so far: MG store rose most and Esales fell most.", "level" within 1% either way; the channel names are left out when none rose or fell) and one line with the net sales figures it compares. The page works the sentence out from the figures beside it with a fixed template; Claude never writes it.
@@ -473,6 +455,24 @@ Built 27 Dec 2026, live once published. Tab **Sales targets** under Sales & marg
 **Marketplace report set-up:** its links (`#report-<YYYY-MM>`), saved copies (`reports/<YYYY-MM>`) and Ask Claude view key (`monthly_report`) keep the old name, so nothing saved is lost; the page holds the `db` capability (rules: only the owner reads and writes, used for the sent copy) and the `downloads` capability (Download PDF). After the owner's first Save as the sent report, check that no one below owner can list the saved reports.
 
 **Before the Hub replaces the desk (owner steps):** share `AC2 Sales Margin - finance (cost)` and `AC2 Stock Balance (daily)` with each new viewer, view only; then the owner's OK to publish the Hub over the desk's link.
+
+### Sales targets on the Hub
+
+Built 27 Dec 2026, live once published. Tab **Sales targets** under Sales & margin (`hub_targets.js`, `hub_targets.css`; the Google Sheet part is `dashboards/shared/xb_sheet.js`, shared with the [delivery tracker](../delivery_tracker.md)).
+
+- **What a target is:** net sales of one month and channel in S$, without GST, after vouchers and returns: the same sales as on the Hub and in the sales emails.
+- **On the screen:** twelve months by eight columns, the newest year first. MG store and Shopify can have one figure together, and so can Shopee and Lazada; that figure goes before the two of their own. The Total shows only when every channel of the month has a target. Beside it: net sales so far, and that as a share of the Total. On a phone each month is a card.
+- **Where it is kept:** one Google Sheet named `Sales targets` in the shared folder Automation Source Data > Finance, first tab `Targets`, all cells plain text, with this header: `year | month | channel | target | before | saved_by | saved_at | save_id`. The page only ever adds rows, one for each changed figure; the newest row of a month and channel counts, and `none` takes a target away. So the Sheet is also the history of who changed what.
+- **Who may edit:** the people whose Claude IDs are in the page's private settings, with the Sheet's ID. Neither is on GitHub. Everybody else sees no Edit button. This is a rule of the page, not a lock on the Sheet: whoever can edit the shared folder can still type in the Sheet itself, and Google's version history shows it.
+- **Looking** uses the Google Drive connector the Hub already has. **Saving** also needs the Google Sheets connector, in the Claude account of the person who saves; Claude asks for it at the first Edit.
+- **A save:** the page reads the Sheet again, shows each change with the old and the new figure, adds the rows and reads them back. It says "Saved." only when the rows are there as sent. After any failure the figures stay in the boxes, and nothing is sent a second time by itself.
+- **Two people at once:** a figure that somebody else changed since Edit is shown with both figures, and one of them is picked. Two saves in the same moment cannot see each other, so the page looks once more 8 seconds after a save and tells both people.
+- **A row typed by hand in the Sheet** that cannot be read does not count. The tab names its row number, and the figure before it stays.
+- **What uses it:** the Marketplace report compares sales with the targets of its year. All 12 months of a channel must have a target (0 is a target); if not, the report names the missing months and compares nothing. The first target of a year makes a new kept version of that year's open reports, since the report then says something new. Ask Claude reads the tab too. Without the Sheet, or when it cannot be read, the Hub opens as before and only this tab says so.
+- **Switch on (live steps, each with the owner's OK):**
+  - [ ] Make the Sheet as digital@ in that folder: tab `Targets` first, the header above, all cells plain text (Format > Number > Plain text). Undo: move it to the bin.
+  - [ ] Put the Sheet's ID and the Claude IDs of the people who may edit in the page's private settings, and publish the page with the Google Sheets tools `get_values` and `append_values` and the `user` scope `profile`. Undo: publish the version before.
+  - [ ] One person who may edit saves one figure, reads it back in the Sheet and takes it away again. One person who may not edit opens the tab and sees no Edit.
 
 ## Hard errors
 

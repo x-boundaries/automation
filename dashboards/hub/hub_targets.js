@@ -133,11 +133,11 @@
     return { cells: out };
   }
 
-  // The rows of one save in the Sheet, compared to the letter.
+  // The rows of one save in the Sheet, compared to the letter. The same row twice changes no figure.
   function landed(rows, sent) {
     var id = sent[0][HEADER.indexOf("save_id")], there = rows.filter(function (r) { return r[HEADER.indexOf("save_id")] === id; }).map(function (r) { return JSON.stringify(r); });
     if (!there.length) return "none";
-    return there.length === sent.length && sent.every(function (r) { return there.indexOf(JSON.stringify(r)) >= 0; }) ? "all" : "changed";
+    return sent.every(function (r) { return there.indexOf(JSON.stringify(r)) >= 0; }) ? "all" : "changed";
   }
 
   /* desk(env): env = { sheet: { read() -> promise of the rows, add(rows) -> promise }, me() the person's Claude ID, may() may they edit,
@@ -289,7 +289,7 @@
     }
     // One figure from a list, up to the check before a save. force: also when it is the figure that counts now.
     async function want(k, c, force) {
-      if (!env.may() || !(await edit())) return;
+      if (!(await edit())) return;
       to("edit"); s.edits[k] = show(c); s.year = +k.slice(0, 4);
       if (force) s.force[k] = true;
       check();
@@ -432,7 +432,7 @@
     }
     function html() {
       var b = s.seen || s.book, editing = s.mode === "edit", may = env.may(), listing = s.mode === "check" || s.mode === "saving" || s.mode === "conflict";
-      var out = '<div class="tg-page"><div class="panel-head"><h2>Sales targets</h2></div><p>Net sales per month in S$, <strong>without GST</strong>, after vouchers and returns. The Hub and the sales emails count sales the same way.</p>';
+      var out = '<div class="tg-page"><div class="panel-head"><h2>Sales targets</h2></div><p class="say">Net sales per month in S$, <strong>without GST</strong>, after vouchers and returns. The Hub and the sales emails count sales the same way.</p>';
       if (!b) return out + "</div>";
       learn();
       if (s.jump) open = s.jump.slice(0, 7);   // on a phone the box that was refused stands in its month's card

@@ -205,6 +205,11 @@ class Saving(unittest.TestCase):
         self.assertEqual(r[0], "The Sheet changed what was saved.")
         self.assertIn("plain text", r[1])
 
+    def test_rows_that_google_wrote_twice_are_saved_and_the_figure_is_right(self):
+        r = js("""const s = new Sheet(HEAD), add = s.add.bind(s), p = await new Person(s, "A").open(s); s.add = async (l) => { await add(l); await add(l); };
+          await p.save({ [S]: "45000", [L]: "1" }); return [say(p.d), p.d.value(S), p.d.clashes().length, s.rows.length];""")
+        self.assertEqual(r, ["Saved.", "45,000", 0, 5])
+
     def test_an_empty_row_stops_saving_before_a_row_lands_on_another(self):
         r = js("""const rows = HEAD.concat([["2027", "3", "Lazada", "1.00", "none", "u", "", "1"], ["", ""], ["2027", "4", "Lazada", "2.00", "none", "u", "", "2"]]);
           const s = new Sheet(rows), p = await new Person(s, "A").open(s); const at = [p.d.state.mode, say(p.d), p.d.state.note.detail];
@@ -326,7 +331,7 @@ const T = window.XBHubTargets;
   const high = (q) => Math.min(...[...view.querySelectorAll(q)].map((e) => e.getBoundingClientRect().height)), open = (m) => { const b = $('[data-tm="' + m + '"]'); if (b.getAttribute("aria-expanded") !== "true") b.click(); };
   try {
     may = false; tab.desk.put(await sheet.read()); draw(); await tick();
-    out.reader = { boxes: view.querySelectorAll("input").length, buttons: [...view.querySelectorAll("[data-tg]")].map((b) => b.getAttribute("data-tg")).filter((a) => a !== "open"), text: text(), wide: wide(), markup: view.querySelectorAll("b b").length };
+    out.reader = { boxes: view.querySelectorAll("input").length, buttons: [...view.querySelectorAll("[data-tg]")].map((b) => b.getAttribute("data-tg")).filter((a) => a !== "open"), text: text(), line: view.querySelector("p.say").textContent, wide: wide(), markup: view.querySelectorAll("b b").length };
     if (phone) { open("2027-01"); out.reader.card = $(".tg-card.on").innerText.replace(/\s+/g, " "); open("2027-02"); }
     may = true; draw(); act("edit"); await tick();
     if (phone) open("2027-03");
@@ -377,6 +382,7 @@ class OnThePage(unittest.TestCase):
             self.assertEqual(v["boxes"], 0)
             self.assertEqual([b for b in v["buttons"] if b != "all"], [])
             self.assertIn("without GST", v["text"])
+            self.assertIn("without GST", v["line"], "the line that stays under the menu with the title (hub_place.js)")
             self.assertIn("Row %d of the Sheet cannot be read" % FIXTURE["bad_rows"][0], v["text"])
             self.assertIn("Ann <b>Example</b>", v["text"], "a name is text")
             self.assertEqual(v["markup"], 0)
