@@ -46,7 +46,7 @@ process.stdin.on('end', () => {
       const ask = (l, o) => B.salesClearSpeed(l[0], l[1], l[2], l[3], o), a = load(job.raw), b = load(c.raw), one = ask(a, { level: 'item' }), n = one.rows.length;
       const again = ask(a, { level: 'item' }), same = again.rows === one.rows;
       again.rows = [];           // a caller that shortens its own list
-      return { same: same, untouched: ask(a, { level: 'item' }).rows.length === n, otherAsk: ask(a, { level: 'size' }).rows !== one.rows, noPo: B.salesClearSpeed(a[0], a[1], a[2], null, { level: 'item' }).totals.onOrder,
+      return { same: same, untouched: ask(a, { level: 'item' }).rows.length === n, otherAsk: ask(a, { level: 'size' }).rows !== one.rows, picked: [2, 1].map((most) => ask(a, { level: 'item', keep: (r) => r.units > 0 && r.units <= most }).rows.length), noPo: B.salesClearSpeed(a[0], a[1], a[2], null, { level: 'item' }).totals.onOrder,
         next: ask(b, { level: 'item' }).totals.units, newModel: B.salesClearSpeed(b[0], a[1], a[2], a[3], { level: 'item' }).totals.units, first: one.totals.units };
     }
     try {
@@ -219,6 +219,7 @@ class BuyingToolsTests(unittest.TestCase):
         raw["item_days"]["rows"] = [r for r in raw["item_days"]["rows"] if r[f["units"]] < 3]
         got = run_node(self.raw, [{"fn": "kept", "raw": raw}])[0]
         self.assertEqual((got["same"], got["untouched"], got["otherAsk"], got["noPo"]), (True, True, True, None), got)
+        self.assertEqual(len(set(got["picked"])), 2, "a page's own pick of the rows is worked out for that pick, never taken from another: %s" % got)
         self.assertNotEqual(got["next"], got["first"])
         self.assertEqual(got["newModel"], got["next"])
 
@@ -698,7 +699,8 @@ class BuyingToolsTests(unittest.TestCase):
         self.assertEqual([o.get("error") for o in self.call(*calls)], [e for _, e in cases])
 
     def test_module_has_no_page_network_storage_or_clock_access(self):
-        src = MODULE.read_text(encoding="utf-8")
+        # The one thing it takes from elsewhere is the size rule of the other item-list reader (#292 row 143).
+        src = MODULE.read_text(encoding="utf-8").replace('require("./top_sellers.js")', "", 1)
         for word in ("fetch(", "XMLHttpRequest", "document.", "window.", "localStorage", "sessionStorage",
                      "Date.now", "new Date()", "require(", "import "):
             self.assertNotIn(word, src, word)

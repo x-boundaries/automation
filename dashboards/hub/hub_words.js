@@ -113,6 +113,9 @@
     bStyles: { say: "The styles behind the suggestion.", cols: { "Sold in base (actual)": "Units really sold in the season it starts from.", "Base, full season": "The same, plus sales for the days without stock and for those still to come.", "Items": "How many item codes are in the style.", "In stock 1 to 30 days": "How many of those items were in stock for 1 to 30 days in that season. Their base can still be too high. An item with no day in stock on record is not counted here.",
       "Suggestion: order": "What the colours of this style still need after their own stock and open orders, added up." } },
     consVendors: CONS, consItemTable: { say: "This vendor's items.", cols: CONS.cols },
+    topList: { say: "The item codes that sold most, and whether there is stock left.", cols: {
+      "#": "Place by units sold.", "Units sold": "Pieces sold in the period, after returns.", "Stock now": "Units on hand at the last hourly count. Goods in transit and defective goods are left out.",
+      "On order": "Units on purchase orders that have not arrived. For the whole company.", "Weeks left": "How long the stock lasts at the period's pace." } },
     top: { say: "What sold best, and whether there is stock left. Open a row to see its products.", cols: { "Stock now": "Units on hand at the last hourly count. Goods in transit and defective goods are left out.",
       "Margin before fees": "What is left after cost, before platform fees, as a % of sales. n/a when sales are 0 or less. Consignment items may use another cost." } }
   };

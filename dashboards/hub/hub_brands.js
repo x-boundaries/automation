@@ -323,6 +323,7 @@
   function autocounts(f) {
     var out = [];
     if (f.market && f.why === "missing") out.push("The weekly file with SiteGiant's figures was not found. Shopee and Lazada use AutoCount's vouchers and fees until it is there.");
+    if (f.market && f.why === "failed") out.push("The weekly file with SiteGiant's figures could not be loaded. Shopee and Lazada use AutoCount's vouchers and fees until it is.");
     if (f.market && f.why === "absent") out.push("Shopee and Lazada use AutoCount's vouchers and fees: SiteGiant's figures per item are not in the weekly file yet.");
     if (f.market && f.why === "refused") out.push("SiteGiant's figures per item could not be used, because they do not add up. Shopee and Lazada use AutoCount's vouchers and fees until that is fixed." + (f.ref ? " Reference: " + f.ref + "." : ""));
     if (f.newOrders) out.push(many(f.newOrders, "new order still uses", "new orders still use") + " AutoCount's fees.");

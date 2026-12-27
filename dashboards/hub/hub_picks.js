@@ -16,7 +16,8 @@
  *                             an empty list, shows option(id).label instead)
  *   clear(picks, ids)      -> picks, with those filters back on All
  *   OPENS                  -> where each "Open ..." button of Home goes, by the item's page (HM.homeAttention): { page, sub }
- *   fromHome(state, top, to) -> both, as a page opened from Home starts. to: { page, sub, month, from, to: the days Home counted (Top sellers) }.
+ *   fromHome(state, top, to) -> both, as a page opened from Home starts. to: { page, sub, month, from, to: the days Home counted (Top sellers),
+ *                             only: "soldOut" (the products of the sold-out alert) or "topSellers" (the best sellers Home looked at) }.
  *                             It shows what Home counted: every channel, platform and brand, no search words, one row per style
  *   settleBuying(picks, items, channels) -> picks, with each Buying pick that the items no longer hold back on All
  */
@@ -42,7 +43,8 @@
     bStyle: ["state", "bStyle", "", "All styles"],
     bSize: ["state", "bSize", "", "All sizes"],
     bColour: ["state", "bColour", "", "All colours"],
-    bDates: ["state", "bDates", "all", "All days"]
+    bDates: ["state", "bDates", "all", "All days"],
+    bShow: ["state", "bShow", "all", "All products"]
   };
   var IDS = Object.keys(FILTERS);
 
@@ -73,13 +75,15 @@
     restart(state, ["channels", "platform"]);
     state.month = to.month;
     if (to.page === "buying") {
-      restart(state, ["bChan", "bBrand", "bGender", "bCategory", "bStyle", "bSize", "bColour", "bDates"]);
+      restart(state, ["bChan", "bBrand", "bGender", "bCategory", "bStyle", "bSize", "bColour", "bDates", "bShow"]);
+      if (to.only) state.bShow = to.only;
       state.bLevel = "style";                                    // Home counts styles
     } else if (to.sub === "items") {
       restart(state, ["iChan", "iBrand"]); state.itemQuery = "";
     } else if (to.sub === "top") {
       restart(top, ["tChans"]); top.query = "";
       if (to.from) { top.from = to.from; top.to = to.to; }
+      if (to.only) top.groupBy = "top20";
     }
   }
 

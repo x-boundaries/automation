@@ -9,11 +9,11 @@ Until the owner switches a report to staff, it goes to the operations inbox only
 
 Four more weekly emails, **Shopify**, **MG POS**, **JBM POS** and **Marketplace** (Shopee and Lazada), are built in but off (owner decision, 22 Dec 2026). The setting [`channel_emails`](#the-four-channel-emails-off-by-default) turns all four back on.
 
-**Status (24 Dec 2026):** live every Monday at 09:00 SGT, to the owner's mailbox only.
+**Status (27 Dec 2026):** live every Monday at 09:00 SGT, to the owner's mailbox only.
 
-- **What runs:** the task `\XB\XB-SalesWeekly` (since 7 Dec 2026), the n8n workflow **Sales Reports - Send** (still called `Sales Weekly - Send Report` in n8n until its next update) and the shared accounts notice sender.
-- **Real emails:** since 19 Dec 2026 all five weekly kinds are in the sender's `live_kinds`; the owner's mailbox stands in for every recipient until the owner names them.
-- **Still five emails a week:** the task runs from a clone made before the single All channels email. That email, the monthly email and the renamed workflow are **built, not live yet**: they start when the task moves to a newer clone and the n8n workflows are updated ([install steps](#install-each-step-needs-its-own-owner-ok), [monthly email steps](#monthly-email-live-steps)).
+- **What runs:** the task `\XB\XB-SalesWeekly` (since 7 Dec 2026), the n8n workflow **Sales Reports - Send** (called `Sales Weekly - Send Report` until 27 Dec 2026) and the shared accounts notice sender.
+- **Weekly:** one real All channels email a week (`SALES_WEEKLY_ALL` is in the sender's `live_kinds`), from Mon 28 Dec 2026 on. The owner's mailbox stands in for every recipient until the owner names them. The four channel emails are off.
+- **Monthly:** live as a test (`SALES_MONTHLY_ALL` is not in `live_kinds`), so it goes to the operations inbox. The first scheduled one is on Mon 4 Jan 2027, for Dec 2026.
 - **When it did not run:** from step HJ1 of the [daily health check](daily_health_check.md#report-jobs-that-did-not-run) on (built, not live yet), the next 07:30 health email says so.
 
 ## What it does
@@ -74,7 +74,7 @@ A weekly run sends one kind, `SALES_WEEKLY_ALL`. With `channel_emails` on it sen
 - **What starts it:** the task's POST to `http://127.0.0.1:5678/webhook/<path>` with the Header Auth header. A request that came through the public proxy (any of the headers `cf-ray`, `cf-connecting-ip`, `cf-ipcountry`, `cf-visitor`, `x-forwarded-for`, `x-forwarded-host`, `x-forwarded-proto` or `x-real-ip`) gets 404: only a caller on this PC is served.
 - **Check:** the event must match the table above exactly (one notice per `send` event, a Sunday `week_end` 1-8 days ago or a `month` that is last month, both in Singapore time, a kind that belongs to that event, the notice's `ref` = `week:<week end>` or `month:<month>`, a report that passes the sender's own report check). Anything else is a 400 with a fixed `SALES_*` reason and nothing is sent. The event has no recipient field, so a caller can never choose who gets an email.
 - **Send:** one call to `XB Accounts Notice Email` with the notice's kind, ref, short, lines and report. That sender holds the recipients by role (DIRECTOR and SALES_LEAD, cc OWNER, Reply-To OWNER), test mode, the `<kind>:<ref>` duplicate rule, the Gmail API send and its own log rows (`ACCOUNTS-TEST` or `ACCOUNTS`).
-- **Test mode:** a sales kind goes for real only when the sender's `test_mode` is false **and** the kind is in its `live_kinds`. Until then each report is a `[XB sales TEST] Weekly sales <short>` email (`short` is the report title, for example `Shopify week to 6 Dec: S$12,341 net sales, +8.1%`) to the operations inbox only (the owner's), or `[XB sales TEST] Monthly sales <short>` for the monthly one, whose first line names the roles it would go to. Owner rule (6 Dec 2026): every report goes to the owner only until the owner OKs a switch.
+- **Test mode:** a sales kind goes for real only when the sender's `test_mode` is false **and** the kind is in its `live_kinds`. Until then each report is a `[ Weekly Sales Test ] <short>` email (`short` is the report title, for example `Shopify week to 6 Dec: S$12,341 net sales, +8.1%`; the subject has it with capital letters) to the operations inbox only (the owner's), or `[ Monthly Sales Test ] <short>` for the monthly one, whose first line names the roles it would go to. Owner rule (6 Dec 2026): every report goes to the owner only until the owner OKs a switch.
 - **Held:** one call to `XB Ops Alert Email` (system `AC2-SALES`, severity `ERROR`, key `sales_weekly_held:<hold code>` or `sales_monthly_held:<hold code>`) with fixed lines naming the week or month, the reason, the part and the run id. No staff email.
 
 | Answer | When | The task |
@@ -103,7 +103,7 @@ All money is ex-GST Singapore dollars, written `S$12,341` (tiles and the subject
 
 ### The monthly email
 
-All channels for one closed month, for example `All channels Dec 2026: S$12,341 net sales, +8.1%` (made-up figures). Subject: `[XB sales] Monthly sales <title>`.
+All channels for one closed month, for example `All channels Dec 2026: S$12,341 net sales, +8.1%` (made-up figures). Subject: `[ Monthly Sales ] <title>`.
 
 - **KPI tiles:** as the weekly email, against the month before.
 - **By channel:** the weekly rows, for the month, the month before and the change.
@@ -131,7 +131,7 @@ Every channel email also has: the last 8 weeks (newest first, bar against the la
 
 Every weekly email (and the monthly one, with its month in place of the week) is table-first (the shared sender's E1 layout):
 
-- **Title and subject:** the outcome with the week's date, for example `Shopify week to 6 Dec: S$12,341 net sales, +8.1%`, or `JBM store week to 6 Dec: no sales`. The change is left out when there is no base. The same text is the notice's `short`, so the subject is `[XB sales] Weekly sales <title>`.
+- **Title and subject:** the outcome with the week's date, for example `Shopify week to 6 Dec: S$12,341 net sales, +8.1%`, or `JBM store week to 6 Dec: no sales`. The change is left out when there is no base. The same text is the notice's `short`, so the subject is `[ Weekly Sales ] <title>`.
 - **Status badge:** `INFO` (a weekly report needs no action).
 - **Also this week:** a short list shown only when one of these applies: last week's figure was restated (below), Shopify orders whose refund may be counted twice ("also adjusted on invoice", below), or marketplace months still provisional. The All channels email carries all three; it names every provisional month in its month table. Figures already in the tiles and tables are not repeated in words.
 - **One note** in the small print: the basis, when S2 read AutoCount and `Definitions: sales_weekly.md` (this page), for example `Ex-GST, AutoCount till receipts, as read at 02:41 on Mon 7 Dec. Definitions: sales_weekly.md`.
@@ -216,21 +216,23 @@ Preconditions: this slice and SW2 merged; the tier 2 email renderer merged; `XB 
    - `XB Accounts Notice Email` from this version of the file: if it is not live yet, its own live steps 1 and 2 ([accounts_notice_email.md](accounts_notice_email.md)); if it is, back it up and update it, keeping its settings and adding `live_kinds` (empty, or the accounts kinds already in real mode, so they stay real), `sales_lead` and `owner` (placeholders), then publish and read back.
    - `Sales Reports - Send`: fill the four placeholders, import inactive, bind the Header Auth credential, read back (inactive, MCP off, both save-data settings `none`), publish, and wait until the webhook answers (n8n registers it a moment after publishing).
    - Set the task's `send.webhook_url` to `http://127.0.0.1:5678/webhook/<path>` in the settings file; `check-settings` passes. `send.enabled` stays false.
-3. **W3 "OK sales weekly W3":** switch `send.enabled` on and do one `run` by hand: one `[XB sales TEST] Weekly sales All channels ...` email to the operations inbox (the owner's address) only, no Cc, in the staff report layout (Show original: a `text/plain` and a `text/html` part); one `ACCOUNTS-TEST` `sent` row and no `SALES-WEEKLY` row; the run's summary lists `SALES_WEEKLY_ALL` as sent, and a second `run` says `already_sent`. Then the reconciliation for the same week, run from a clone at or after the SW2 merge commit (the W1 pin `d65e7b2` has the old R6 rule; repin the task to the SW2 merge at W2, or use a second pinned clone).
+3. **W3 "OK sales weekly W3":** switch `send.enabled` on and do one `run` by hand: one `[ Weekly Sales Test ] All Channels ...` email to the operations inbox (the owner's address) only, no Cc, in the staff report layout (Show original: a `text/plain` and a `text/html` part); one `ACCOUNTS-TEST` `sent` row and no `SALES-WEEKLY` row; the run's summary lists `SALES_WEEKLY_ALL` as sent, and a second `run` says `already_sent`. Then the reconciliation for the same week, run from a clone at or after the SW2 merge commit (the W1 pin `d65e7b2` has the old R6 rule; repin the task to the SW2 merge at W2, or use a second pinned clone).
 4. **W4 "OK sales weekly W4":** enable the task; two Mondays in test mode, reconciliation after each (from the same SW2-or-later clone as W3).
-5. **W5 "OK sales weekly live <kind>":** one kind at a time (`SALES_WEEKLY_ALL` first): add it to the sender's `live_kinds` (with `test_mode` false and `director`, `sales_lead`, `owner` filled). Each real email goes to DIRECTOR and SALES_LEAD, cc OWNER, subject `[XB sales] Weekly sales <title>`, for example `[XB sales] Weekly sales All channels week to 6 Dec: S$12,341 net sales, +8.1%`.
+5. **W5 "OK sales weekly live <kind>":** one kind at a time (`SALES_WEEKLY_ALL` first): add it to the sender's `live_kinds` (with `test_mode` false and `director`, `sales_lead`, `owner` filled). Each real email goes to DIRECTOR and SALES_LEAD, cc OWNER, subject `[ Weekly Sales ] <title>`, for example `[ Weekly Sales ] All Channels Week to 6 Dec: S$12,341 Net Sales, +8.1%`.
 
 **Moving the task to a new version (repin):** before Monday 09:00, make a pinned clone `C:\XB\golive\automation-sales-weekly-<sha7>` at the merge commit, then run `scripts\xb_repoint_task_clone.ps1 -TaskName XB-SalesWeekly -NewRepoRoot <clone> -BackupDir <private backup folder>`, first as it is (a dry run), then with `-Apply`. Then `sales_weekly.py check --config <settings file> --write-event <private file>` from the new clone prints `send` and `SALES_WEEKLY_ALL` only. The settings file needs no change. **Undo:** the same script back to the old clone, with no `channel_emails` key in the settings file; the state file works both ways. A clone from before the one-email change sends the four channel emails again, also for a week whose All channels email already went if it runs that week.
 
 ### Monthly email: live steps
+
+**Done on 27 Dec 2026:** C1 to C3 and the first look (step 4). What is left: step 5.
 
 n8n first, so it accepts the monthly event before the task can post one. Each step needs its own owner OK. Not on a Monday between 08:30 and 12:30, and all three before Mon 4 Jan 2027, 09:00.
 
 1. **C1, the sender:** back up the live `XB Accounts Notice Email` (private folder, note its SHA-256) and check it against the last merged file (only the private values may differ). Update it from this version through the local API, keeping `Notice Settings` as it is: `live_kinds` unchanged, so `SALES_MONTHLY_ALL` stays in test. Publish and read back.
 2. **C2, the send workflow:** the same for `Sales Weekly - Send Report`, which becomes `Sales Reports - Send`: keep the webhook path, the two workflow IDs, the table ID and the Header Auth binding. Publish, wait until the webhook answers, read back.
 3. **C3, the task:** move it to a pinned clone of the merge commit ("Moving the task to a new version" above). The settings file needs no change. Then, from the new clone, `sales_weekly.py check --config <settings file> --month <last month>` prints `send` and `SALES_MONTHLY_ALL`. A task moved by 28 Dec 2026 sends no Nov 2026 email by itself.
-4. **Optional, a first look for the owner:** `sales_weekly.py run --config <settings file> --month <last month>` once: one `[XB sales TEST] Monthly sales All channels ...` email to the operations inbox only, and `already_sent` on a second run.
-5. **Mon 4 Jan 2027:** the 09:00 run sends the weekly email, then the first scheduled monthly one (Dec 2026), both to the operations inbox. `SALES_MONTHLY_ALL` goes to staff only by adding it to `live_kinds`, on the owner's OK for that kind.
+4. **Optional, a first look for the owner:** `sales_weekly.py run --config <settings file> --month <last month>` once: one `[ Monthly Sales Test ] All Channels ...` email to the operations inbox only, and `already_sent` on a second run.
+5. **Mon 4 Jan 2027:** the 09:00 run sends the weekly email (a real one), then the first scheduled monthly one (Dec 2026) as a test to the operations inbox. `SALES_MONTHLY_ALL` goes to staff only by adding it to `live_kinds`, on the owner's OK for that kind.
 
 **Undo**, in reverse: move the task back to the old clone (first take `monthly_from_day` out of the settings file if someone added it; the old clone refuses it), then restore the send workflow, then the sender, from their backups. The state file works both ways. To stop only the monthly email, move the task back; the two workflows can stay as they are.
 
@@ -242,8 +244,8 @@ Rollback: disable the task (`Disable-ScheduledTask -TaskPath '\XB\' -TaskName 'X
 
 | You see | Means | Do |
 |---|---|---|
-| An `[XB alert] AC2-SALES` email with key `sales_weekly_held:<code>` | No weekly email went out: see [A held week](#a-held-week) | Fix the cause, then run the task by hand once |
-| An `[XB alert] AC2-SALES` email with key `sales_monthly_held:<code>` | No monthly email went out: see [A held month](#a-held-month) | Fix the cause, then run that month by hand once |
+| An email `[ Weekly Sales ] Email Not Sent` | No weekly email went out: see [A held week](#a-held-week) | Fix the cause, then run the task by hand once |
+| An email `[ Monthly Sales ] Email Not Sent` | No monthly email went out: see [A held month](#a-held-month) | Fix the cause, then run that month by hand once |
 | Some emails arrived, others not (only with `channel_emails` on) | A POST failed for those kinds | The next hourly run retries them; or run by hand |
 | The daily health email says that "Weekly sales report" did not run, is disabled or ended with an error | The PC or the task was off on Monday, or a run crashed or could not send | See why, then start the late run through the task: `Start-ScheduledTask -TaskPath '\XB\' -TaskName 'XB-SalesWeekly'`. Not from a console: the task would not count that run, and the row would stay |
 | `held` `unreadable` / `state` | The state file is damaged | Look at `sales_weekly_state.json` in the record folder; fix or move it aside (the sender's duplicate rule still stops a resend) |
