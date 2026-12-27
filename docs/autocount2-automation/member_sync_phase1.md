@@ -2,17 +2,19 @@
 
 **Cancelled (owner, 22 Nov 2026):** AutoCount -> Shopify creates (S6) and the backfill of AutoCount members to Shopify (BF2) will not go live. The sync stays one way, Shopify -> AutoCount; this code stays in the repository, switched off (`shopify_create_enabled` and `backfill_members_enabled` false, no `write_customers` scope). The S6 and BF2 text below is kept as the record of what was built.
 
-**Status (24 Dec 2026):** live on the AutoCount server, one way (Shopify -> AutoCount), every 15 minutes
-from a pinned clone at `3b54edd` (since 23 Dec 2026).
+**Status (27 Dec 2026):** live on the AutoCount server, one way (Shopify -> AutoCount), every 15 minutes
+from a pinned clone at `aa6c4ed` (since 26 Dec 2026).
 
 - **On:** links, `GUEST` creates in AutoCount (capped per run) and the error alert emails (since 8 Dec
   2026).
 - **Off:** the daily summary, and creates in Shopify (cancelled, above).
 - **On since 23 Dec 2026:** the 1-day link window (steps W1 and W2; the W3 watch is still open), the
   missed-match email and `link-pair`.
-- **Built, not on the server yet:** older members that link by themselves, the almost-the-same number
-  check, member numbers typed with a `+` or spaces, undoing any link, and the matching rule (off
-  until `match_rule_enabled`).
+- **On since 26 Dec 2026:** member numbers typed with a `+` or spaces count as the same number.
+- **On the server, switched off:** older members that link by themselves
+  (`older_member_link_enabled`), the almost-the-same number check (`near_number_check_enabled`) and
+  the matching rule (`match_rule_enabled`).
+- **Needs the undo mark (step O4):** `link-pair --apply`, and undoing a link (`--undo --apply`).
 - **History:** built from October 2026 and proven on the test book (owner UAT, 23-24 October 2026). In
   the code every write switch is off by default, and so are ChangeLog reads (`changelog_xml_column`
   null); turning one on, any AutoCount login and any scheduling each need their own owner approval.
@@ -1093,9 +1095,9 @@ steps below with the new codes in them, so **step P2 (`link-undo-readers-ready
 | Step | What | Check | Rollback |
 |---|---|---|---|
 | O1 | Read only: whether `link_undos.sqlite3` and `missed_matches.sqlite3` already exist in the state root | Neither exists, or was made by this commit. An older undo file links nothing (`undo_file_old`) or cannot undo every kind of link (`link_pair_undo_file_old`): stop, tell the Controller. An older case file gets the new tables on first use | None (read only) |
-| O2 | Move every member tool to the merged commit: the sync and its alert wrapper, the tags tool, the member core, the removals tool and XT till status, in one sitting ([member core runbook](member_benefits_runbook.md), section 7, NET, with the member core's new start and its `STOP` file), and the daily summary if it is on (step P1) | Each task's action points at the merged clone; the next run ends `completed` or `completed_with_alerts` with no new refusal | Repin back to the previous commit, only before O4: an older member tool still acts on an undone link |
+| O2 | **Done 26 Dec 2026** (`aa6c4ed`). Move every member tool to the merged commit: the sync and its alert wrapper, the tags tool, the member core, the removals tool and XT till status, in one sitting ([member core runbook](member_benefits_runbook.md), section 7, NET, with the member core's new start and its `STOP` file), and the daily summary if it is on (step P1) | Each task's action points at the merged clone; the next run ends `completed` or `completed_with_alerts` with no new refusal | Repin back to the previous commit, only before O4: an older member tool still acts on an undone link |
 | O3 | n8n, server PC: import the updated `member_sync_error_alert.workflow.json` over the live workflow (dated backup first) | The live Code node lists `memberno_one_slip_away`; path and sub-workflow ID as before | Re-import the backup, only with O6 off and no open wrong-number case: check that `missed-matches` lists no `memberno_one_slip_away`. The older workflow refuses the whole missed-match email while one is open |
-| O4 | **Only when the tasks of all five tools show their new clone (O2 done).** Right after a sync run ended: (1) dated backup of the live settings, then add only `member_core_state_root`, the member core's state folder; (2) `link-undo-readers-ready --config <live>`, then the same with `--apply` (step P2) | (1) `check-config` shows `member_core_state_root_set: true`. (2) Without `--apply` it now says `readers_ready` true, and `link_undos.sqlite3` is in the state root. The next sync run ends without a new refusal | Put the settings backup back. The mark needs none, but **from here no member tool goes back to its version from before O2:** an older one still acts on a link that was undone |
+| O4 | **Only when the tasks of all five tools show their new clone and each has ended a run on it with no new refusal (O2 done).** Right after a sync run ended: (1) dated backup of the live settings, then add only `member_core_state_root`, the member core's state folder; (2) `link-undo-readers-ready --config <live>`; (3) only when (1) and (2) read as they should, the same with `--apply` (step P2) | (1) `check-config` shows `member_core_state_root_set: true`. (2) Before the mark: `status` `ok`, `readers_ready` **false**, and no `link_undos.sqlite3` in the state root. `readers_ready` true here means the file is already there: stop, tell the Controller. (3) `--apply` says `status` `created`. After it, the command without `--apply` says `readers_ready` **true**, and `link_undos.sqlite3` is in the state root. The next sync run ends without a new refusal | Put the settings backup back. The mark needs none, but **from here no member tool goes back to its version from before O2:** an older one still acts on a link that was undone |
 | O5 | Dated config backup, then `"older_member_link_enabled": true` | `check-config` prints it true; the next runs count `older_member_rechecked` until every earlier skip was looked at once; read each `older_member_phone_and_name` link back in both systems | Remove the line. Undo a wrong link with `link-pair --undo --apply` (`links` gives its two refs); the next tags run takes the customer's member tags, and so the discount, off (read it back), and check what the undo lists under `not_taken_back` |
 | O6 | Dated config backup, then `"near_number_check_enabled": true`. Done first: O3, and W1 and W2 (the match window is 1 day). `changelog_xml_column` is set | `check-config` prints it true and `memberno_link_window_minutes` 1440; the next runs end without a new refusal | Remove the line: waiting sign-ups go on as before at the next run. An open wrong-number case stays listed until the sign-up is linked or the owner says NOT SAME |
 | O7 | Read back the next day | No `missed_match_unrecorded` and no `missed_matches_failed`; each new link is one person | As O5 and O6 |
@@ -1417,7 +1419,7 @@ needed for the matching rule.
 | Step | What | Check | Rollback |
 |---|---|---|---|
 | M1 | n8n, server PC: import the updated `member_sync_error_alert.workflow.json` over the live workflow (dated backup first) | The live Code node lists every `match_...` code and `sign_up_without_member`; path and sub-workflow ID as before | Re-import the backup, only while no `match_...` question and no `sign_up_without_member` line is open |
-| M2 | Move all five member tools in one sitting, with the member core's new start: [member core runbook](member_benefits_runbook.md), section 7, NET. Owner OK word there: "BENEFITS NET RULE" | As there: each task shows its new clone and ends its next run with no new refusal; the member core's `status` says `stop_file_present` true; the sync's `check-config` prints no `match_rule_enabled` | "Undo of the sitting" there, only before O4 |
+| M2 | **Done 26 Dec 2026** (`aa6c4ed`). Move all five member tools in one sitting, with the member core's new start: [member core runbook](member_benefits_runbook.md), section 7, NET. Owner OK word there: "BENEFITS NET RULE" | As there: each task shows its new clone and ends its next run with no new refusal; the member core's `status` says `stop_file_present` true; the sync's `check-config` prints no `match_rule_enabled` | "Undo of the sitting" there, only before O4 |
 | M3 | If `older_member_link_enabled` is on: wait until `missed-matches` and the runs show no more `older_member_rechecked`. The rule stops that one-off look | A run without that count | None needed |
 | M3a | **After O4:** dry run of the first look on the live book, right after a run ended: `match-everybody` (it writes only its private list; `match_rule_enabled` may be off). Without the undo mark it refuses `match_rule_not_ready_undo_not_ready`, without `member_core_state_root` `match_rule_not_ready_member_core_unreadable` | `would_do` or `too_many_links`, `first_look` true, no alerts, `seconds` under 300: note the number, the import needs it. Read the private list: every pair under `links` is one person. The owner agrees to the number of links | Delete the private list |
 | M4 | Dated config backup, then `"match_rule_enabled": true`. At once, before the next run: `match-everybody --apply --max-links <the agreed number>` | `check-config` prints it true; the command says `done` with the agreed number of links; `missed-matches` gives the old questions as `backlog`; the next runs have no `match_rule_not_ready` and no `match_everybody_first_look_missing`; the first run after 05:00 counts `match_everybody_done`; read each `match_rule_same_person` link back in both systems | Remove the line, after the open `match_...` questions of waiting sign-ups are answered ("Undoing M4", below). Waiting sign-ups go on by the older rules at the next run. Undo a wrong link with `link-pair --undo --apply` |
@@ -1607,7 +1609,8 @@ file. Tools on an older commit never read it and would still see an undone
 link, so the mark is set only after every member tool runs the merged
 commit; until then `link-pair --apply` and `--undo --apply` refuse, so no
 pair is ever linked while a wrong link could not be undone everywhere.
-`link-undo-readers-ready` without `--apply` shows whether it is set.
+`link-undo-readers-ready` without `--apply` shows whether it is set:
+`readers_ready` false before the mark, true after it.
 
 **Live step P1-P4 (VM, owner-approved pairs; after this change is merged;
 the Controller sends it).** For each pair the owner approved (the two of 22
@@ -1617,7 +1620,7 @@ December 2026 are named only in the private mailbox: `<CUSTOMER_REF_1>` with
 | Step | What | Check | Rollback |
 |---|---|---|---|
 | P1 | Move every member tool the VM runs to the merged commit, as step O2 above: the sync task and its alert wrapper (the probe and the digest run from the same clone), the daily summary if it is switched on again, and the tags tool, the member core, the removals tool and XT till status where installed | Each task's action points at the merged commit's clone; the next sync run ends `completed` or `completed_with_alerts` with no new refusal code | Repin back to the previous commit (P2 not yet run) |
-| P2 | `link-undo-readers-ready --config <live> --apply`. Before P3, `check-config` on the live config must show `member_core_state_root_set: true`; if not, set `member_core_state_root` to the member core's state root first (a dated config backup, that line only), or every `link-pair` refuses `link_pair_member_core_unset` | Without `--apply` it now shows `readers_ready` true; `link_undos.sqlite3` exists in the state root; `check-config` shows `member_core_state_root_set: true` | None needed for the mark: the file only enables `link-pair`; never repin a member tool below this commit afterwards. For a config change, put the backup back |
+| P2 | When every task of P1 has ended a run on its new clone with no new refusal: `link-undo-readers-ready --config <live>`, then the same with `--apply`. Before P3, `check-config` on the live config must show `member_core_state_root_set: true`; if not, set `member_core_state_root` to the member core's state root first (a dated config backup, that line only), or every `link-pair` refuses `link_pair_member_core_unset` | Before `--apply`: `status` `ok`, `readers_ready` false, no `link_undos.sqlite3` in the state root. After it, without `--apply`: `readers_ready` true, and `link_undos.sqlite3` exists in the state root; `check-config` shows `member_core_state_root_set: true` | None needed for the mark: the file only enables `link-pair`; never repin a member tool below this commit afterwards. For a config change, put the backup back |
 | P3 | `link-pair` dry run for each pair, then `--apply` for each | The dry run shows `would_link`, the expected masked numbers and skip codes; the apply shows `result` `linked`; `missed-matches` no longer lists the pair; `digest --hours 1` shows `links` up by the number of pairs | `link-pair --undo ... --apply` for that pair: `result` `undone`, `digest` `link_undos.undos` up by 1; then hand-check the `not_taken_back` list. The two pairs of 22 December 2026 were skipped before missed-match cases were kept, so their undo opens no case and sends no email: record the undo in the mailbox by hand |
 | P4 | Read back the next day | The daily check sees no alert for either pair; the tags tool and the member core treat both members as linked | As P3 |
 
@@ -2486,9 +2489,8 @@ voided links would come back and relinks would disappear.
 **R1: readers' move and the readers-ready mark (step 4 above; its own owner
 OK; before the probe).** Readers before writers: every live tool that
 reads the sync's links must run the link-void commit (a63bf74) or later. As
-of 23 Dec 2026 they all do: the live sync (3b54edd), the member core
-(509f121), the member removals (6b0d02c), the XT till status tool (3b54edd)
-and the tags tool (e89ddeb). The daily summary task is switched off, and its
+of 27 Dec 2026 they all do: the live sync, the member core, the member
+removals, the XT till status tool and the tags tool all run aa6c4ed. The daily summary task is switched off, and its
 clone (4b83e9d) is older: move it before it is switched on again. Check each
 clone's commit again on the day; move an older one after the usual full-diff
 check and two clean scheduled runs. Then, between two runs of the live sync,
