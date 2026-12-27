@@ -34,7 +34,9 @@ Authentication (no secret is ever written in plaintext)
   existing legacy custom app created in the Shopify admin (new ones cannot be
   created since 1 January 2026). It cannot be refreshed; a 401 fails closed.
 * Either way the granted scopes must be exactly ``read_customers``; a write
-  scope (or any other scope) refuses before any customer is read.
+  scope (or any other scope) refuses before any customer is read. Only a tool
+  that may create or change customers passes ``CUSTOMER_WRITE_SCOPE_SETS`` as
+  the sign-in's ``accepted_scopes`` instead.
 """
 
 from __future__ import annotations
@@ -53,13 +55,22 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Mapping, Protocol
+from typing import Any, Callable, Collection, Mapping, Protocol
 
 import xb_directlocal as dl
 from xb_member_gateway.shopify_admission import ShopifyThrottleStatus, parse_retry_after_seconds, parse_throttle_status
 
 MAX_RESPONSE_BYTES = 4_194_304
 REQUIRED_SCOPES = frozenset({"read_customers"})
+READ_ONLY_SCOPE_SETS = frozenset({REQUIRED_SCOPES})
+# What the sign-in may answer for an app that holds read_customers and
+# write_customers. Shopify names write_customers alone (the import app, seen
+# 27 Dec 2026: writing includes reading), and shopify.dev does not say that
+# this is always so, so both forms are pinned. Nothing wider.
+CUSTOMER_WRITE_SCOPE_SETS = {
+    frozenset({"write_customers"}): "write_only",
+    frozenset({"read_customers", "write_customers"}): "read_write",
+}
 TOKEN_REFRESH_MARGIN_SECONDS = 300
 TOKEN_MIN_LIFETIME_SECONDS = 600
 TOKEN_MAX_LIFETIME_SECONDS = 172_800
@@ -222,8 +233,8 @@ def _scopes(text: Any) -> frozenset[str]:
     return frozenset(items)
 
 
-def require_minimal_scopes(scopes: frozenset[str]) -> None:
-    if scopes != REQUIRED_SCOPES:
+def require_minimal_scopes(scopes: frozenset[str], accepted: Collection[frozenset[str]] = READ_ONLY_SCOPE_SETS) -> None:
+    if scopes not in accepted:
         raise ShopifyDirectError("shopify_token_scope_not_minimal")
 
 
@@ -307,8 +318,9 @@ class TokenCache:
     expiring is discarded (with a visible ``note``) and a fresh token is
     exchanged; it is never trusted. The client secret is never cached."""
 
-    def __init__(self, path: Path, protector: Any, *, shop_domain: str, client_id: str):
+    def __init__(self, path: Path, protector: Any, *, shop_domain: str, client_id: str, accepted_scopes: Collection[frozenset[str]] = READ_ONLY_SCOPE_SETS):
         self.path = Path(path)
+        self._accepted_scopes = accepted_scopes
         self.protector = protector
         self.shop_domain = shop_domain
         # Entropy: a blob made for another store or app never decrypts here.
@@ -336,7 +348,7 @@ class TokenCache:
                 raise ShopifyDirectError("token_cache_unreadable")
             expires_at = dl.parse_created_at(value["expires_at"])
             token = _secret(value["access_token"], "token_cache_unreadable")
-            require_minimal_scopes(_scopes(value["scope"]))
+            require_minimal_scopes(_scopes(value["scope"]), self._accepted_scopes)
             if expires_at is None:
                 raise ShopifyDirectError("token_cache_unreadable")
         except (ShopifyDirectError, UnicodeDecodeError, json.JSONDecodeError, RecursionError):
@@ -385,16 +397,19 @@ class ClientCredentialsTokenProvider:
 
     method = "client_credentials"
 
-    def __init__(self, shop_domain: str, client_id: Any, client_secret: Any, *, transport: Transport, clock: Callable[[], datetime], timeout: int = 30, cache_protector: Any = None, cache_path: Path | None = None):
+    def __init__(self, shop_domain: str, client_id: Any, client_secret: Any, *, transport: Transport, clock: Callable[[], datetime], timeout: int = 30, cache_protector: Any = None, cache_path: Path | None = None,
+                 accepted_scopes: Collection[frozenset[str]] = READ_ONLY_SCOPE_SETS):
         self._url = store_url(shop_domain, "/admin/oauth/access_token")
         self._client_id = _secret(client_id, "shopify_token_missing")
         self._client_secret = _secret(client_secret, "shopify_token_missing")
         self._transport = transport
         self._clock = clock
         self._timeout = timeout
+        self._accepted_scopes = accepted_scopes
         self._token: str | None = None
         self._expires_at: datetime | None = None
-        self.cache = None if cache_protector is None else TokenCache(cache_path, cache_protector, shop_domain=shop_domain, client_id=self._client_id)
+        self.cache = None if cache_protector is None else TokenCache(
+            cache_path, cache_protector, shop_domain=shop_domain, client_id=self._client_id, accepted_scopes=accepted_scopes)
         self.requests = 0
         self.cache_hits = 0
 
@@ -432,7 +447,7 @@ class ClientCredentialsTokenProvider:
         if isinstance(expires_in, bool) or not isinstance(expires_in, int) or not TOKEN_MIN_LIFETIME_SECONDS <= expires_in <= TOKEN_MAX_LIFETIME_SECONDS:
             raise ShopifyDirectError("shopify_token_response_invalid")
         scopes = _scopes(value.get("scope"))
-        require_minimal_scopes(scopes)
+        require_minimal_scopes(scopes, self._accepted_scopes)
         self._token, self._expires_at = token, now + timedelta(seconds=expires_in)
         if self.cache is not None:
             self.cache.save(token, self._expires_at, scopes)

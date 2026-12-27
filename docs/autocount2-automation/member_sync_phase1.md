@@ -521,7 +521,7 @@ Unknown keys, at the top level or nested, are refused.
 | `shopify` | required | Store, API version, auth env names, token cache (as the poller) |
 | `shopify_cutover_utc` | required | Registrations before it are skipped by the regular sync; customers made before it are linked once by the initial link (round 7c); older `member-mg` sign-ups with no member are brought in by the one-off backfill (slice BF1, below) |
 | `ac2_create_enabled` | `false` | Shopify -> AC2 SaveMember |
-| `shopify_create_enabled` | `false` | AC2 -> Shopify `customerCreate`; Q3 gate above. The app also needs `write_customers` (the session check requires exactly `read_customers` while off, and `read_customers` + `write_customers` while on) |
+| `shopify_create_enabled` | `false` | AC2 -> Shopify `customerCreate`; Q3 gate above. The app also needs `write_customers` (the sign-in and the session check require exactly `read_customers` while off; while on, the session check requires `read_customers` + `write_customers`, and the sign-in also takes Shopify's answer `write_customers` alone) |
 | `max_writes_per_run` | `5` | 0-5, both directions together |
 | `birthday_month_metafield` | `custom.birthday_month`, `number_integer` | Owner: placeholder until Shopify's developer confirms it |
 | `ac2_member_no_metafield` | `custom.ac2_member_no`, `single_line_text_field` | Sent on every create from AC2 (Owner round 2, Q2) |
@@ -535,7 +535,7 @@ Unknown keys, at the top level or nested, are refused.
 | `changelog_overlap` | `50` | 0-200 (below `changelog_batch`); IDs re-read below the watermark; 0 = no overlap |
 | `max_shopify_customers_per_run` | `20` | 1-100. Round 8: new sign-ups only; pending ones never use it |
 | `max_pending_rechecks_per_run` | `100` | Round 8 (G2 M1): 1-500 pending sign-ups re-checked per run, oldest first, outside the budget above; more pending than this: alert `shopify_pending_backlog` (the rest wait for the next run) |
-| `shopify_max_pages` | `10` | 1-40 |
+| `shopify_max_pages` | `10` | 1-40. Pages of 50 customers in one read by tag: 500, at most 2,000 (`coverage`: for each tag) |
 | `http_timeout_seconds` | `30` | 5-60 |
 | `deferred_create_local_time` | `"06:00"` | Round 6: `HH:MM` (00:00-23:59) in Asia/Singapore on the day after sign-up; before it an unmatched sign-up waits for staff |
 | `ac2_create_member_type` | `"REGISTERED"` | Round 6: the AutoCount member type of a member the sync creates (1-20 of `A-Z a-z 0-9 _ -`, starting with a letter or digit). The test book type is `REGISTERED`. Production: `GUEST` since S5 went live (5 November 2026). The live book has three member types, `Default`, `GUEST` and `MEMBER`, all Level 1: website sign-ups the sync creates get `GUEST`; staff-keyed counter members are `MEMBER` (existing members stay on `Default` until #268). Owner Q1 and VM fact V2 first named `Default`, then the only type there. Go-live R7: the bridge checks the type exists in the book before every create (`member_type_unknown`, not written) |
@@ -1805,6 +1805,14 @@ Shopify (with `token_cache` `dpapi_current_user` the Shopify token cache in
 the state root may be refreshed, as for every command). It needs no paused
 task.
 
+**Its limit.** It reads at most `shopify_max_pages` x 50 customers of each of
+the two tags. With more it reports nothing and stops with
+`coverage_read_incomplete` (exit 2). Up to 2,000 of one tag, raise the setting
+(at most 40) in the config it is run with. Past 2,000 no setting helps: tell
+the Controller, the tool itself needs a change first. The backfill of older
+sign-ups has the same limit; the member import has not, it reads the whole
+customer list another way.
+
 - `shopify.classes`: every tagged customer in exactly one class, adding up
   to `tagged_total`: `linked`, `linked_claim_only` (an active member core
   claim only), `open_write`, `claim_unlinked_not_linked` (staff unlinked a
@@ -2030,8 +2038,10 @@ phone for the probe (design 6.1).
    shows only named exceptions; the person list goes to the owner weekly.
 
 **Rollback at any point:** `shopify_create_enabled` false AND remove
-`write_customers` together (one alone makes every run refuse on scope,
-`shopify_token_scope_not_expected`: safe but stopped). Customers the
+`write_customers` together (one alone makes every run refuse on scope:
+`shopify_token_scope_not_minimal` at the sign-in, or
+`shopify_token_scope_not_expected` while a kept token from before is still
+used. Safe but stopped). Customers the
 backfill made carry the tag `ac2-backfill` and can be deleted by hand while
 they have no orders.
 
@@ -2047,9 +2057,10 @@ import's G0 design of 1 Dec 2026. This first slice adds to the BF2 command; noth
 **Who gets an account (owner, INT-AUT268-042).** Only a member with no possible
 match online, by the matching rule on both whole lists (rows B1 to B4 above).
 The import links nobody: sure pairs are for the morning's look, so
-`match_rule_enabled` goes on first (step M4) and its questions are answered
-before the first batch. Without that the import still makes no second account;
-it only leaves more members out.
+`match_rule_enabled` goes on first (step M4). Without that the import still
+makes no second account; it only leaves more members out. The open questions
+of the look need no answer before the first batch: the import never makes an
+account for a member with an open question (row B3).
 
 **The 300 seconds.** Every account the import makes is one more to read, for
 the import and for each morning's look. Past 300 seconds both stop, and no
@@ -2152,7 +2163,9 @@ sitting running. At 240 or more, make no further batch and tell the Controller.
      look clean.
   4. `to_import` has no long run in `consecutive`.
   5. Staff have checked every pair in `to_import` that the rule below
-     questions.
+     questions. A member of such a pair also counts as checked when its number
+     was read and looks right, or when it is marked `XB-NO-SHOPIFY` (the
+     import never makes an account for it). The count still shows both.
 
   **Which country code and length pairs to question.** A foreign number typed
   without its country code can start with another country's code. Only these
@@ -2201,6 +2214,11 @@ sitting running. At 240 or more, make no further batch and tell the Controller.
 `read_customers` and `write_customers`), created and installed by the owner
 (step O1), never `write_customers` on the live sync app: the live run's scope
 check is exact, so adding the scope there would stop it or force S6 on.
+Shopify's sign-in names only `write_customers` for this app (seen on 27 Dec
+2026: writing includes reading). A config with `shopify_create_enabled` true
+accepts that answer, or both rights, and nothing else; the check right after
+it still wants exactly the two rights on the app. A config with the switch
+off accepts `read_customers` alone.
 `config/member_import.live.example.json` is the import's config copy: the
 live config plus the import app's variable names
 (`XB_SHOPIFY_IMPORT_CLIENT_ID` / `_SECRET`, set by the owner on the VM, never
@@ -2290,7 +2308,14 @@ procedure above.
 
 1. **O1, the owner makes the app.** In Shopify: the app "XB Member Import"
    with exactly `read_customers` and `write_customers`, installed on the
-   store. On the VM: the user variables `XB_SHOPIFY_IMPORT_CLIENT_ID` and
+   store. Its access to customer data, on the owner's own word: in the
+   [Dev Dashboard](https://dev.shopify.com/dashboard/) open **Apps**, the app,
+   **Settings**, **Access requests**, then **Manage** beside "Protected
+   customer data access", and ask for name, email and phone, not address
+   ([Shopify's page](https://shopify.dev/docs/apps/launch/protected-customer-data#request-access-for-a-custom-app),
+   read 27 Dec 2026). Without it Shopify refuses every customer read, and an
+   import call stops with `bf2_read_incomplete`.
+   On the VM: the user variables `XB_SHOPIFY_IMPORT_CLIENT_ID` and
    `XB_SHOPIFY_IMPORT_CLIENT_SECRET`. In the test book: first create the
    member type `PROBE` (the book has only Default, GUEST and MEMBER), then one
    active fake member of that type, with an expiry in the future, a birth
@@ -2302,13 +2327,30 @@ procedure above.
    values win. Take only these from the live config: the store and book, the
    state root and file paths, the cutover time and the AutoCount field names.
    The example differs from live on purpose in `ac2_create_enabled`,
-   `changelog_xml_column`, `ac2_create_member_type` and `max_writes_per_run`.
+   `changelog_xml_column`, `ac2_create_member_type`, `max_writes_per_run` and
+   `shopify_max_pages` (40, the most there is, for the sign-in check below).
+   The server's own copy `member_import_live.json` was made before that value
+   changed: set `shopify_max_pages` to 40 in it, never in the live config.
    Then fill in the member core's and the tags tool's state roots, and
    `import_refused_email_domains`: the example holds a placeholder for the
    shop's own domain and the reserved test domains, and **the Controller
    confirms the real list before V1**. `backfill_members_enabled` stays false.
    `check-config --config <copy>` answers `ok`. The live config's sha256 is
-   the same before and after. Undo: delete the copy and the clone.
+   the same before and after. Then the sign-in check, which must pass before
+   P0: `coverage --config <copy>` signs in with the import's app and reads
+   customers with name, email and phone (reads only: no AutoCount, no lock,
+   nothing written). Exit 0 with a report: the sign-in and the access to
+   customer data work. `shopify_token_scope_not_minimal`: the clone is older
+   than this rule, or the app has other rights.
+   `shopify_token_scope_not_expected`: the app does not have exactly the two
+   rights. `shopify_access_denied`: the access to customer data in O1 is
+   missing. `coverage_read_incomplete` (exit 2): the sign-in and the access
+   work, but the shop has more customers with one tag than the copy reads.
+   With `shopify_max_pages` below 40, set it to 40 and run the check again. At
+   40 the shop has passed 2,000: the check has passed for P0, because the tool
+   read 2,000 customers before it stopped, and the import has no such limit;
+   tell the Controller, `coverage` itself needs a change. Undo: delete the
+   copy and the clone.
 3. **R0, the count.** `member-number-count --config <copy>`, judged as above.
    Staff can check the questioned pairs while steps 4 to 6 go on; L1 waits.
    Nothing to undo (read only).
