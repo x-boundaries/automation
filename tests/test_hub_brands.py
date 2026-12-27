@@ -269,7 +269,7 @@ const D = process.argv[1], HM = require(D + '/hub/hub_metrics.js'), HB = require
 const esc = (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => {
   const job = JSON.parse(s), before = JSON.stringify(job.days);
-  const read = job.net === 'missing' ? { block: null, why: 'missing' } : job.net ? M.items(job.net, M.parse(job.net)) : { block: null, why: '' }, sh = M.shared(job.days, job.feed, read);
+  const read = job.net === 'missing' || job.net === 'failed' ? { block: null, why: job.net } : job.net ? M.items(job.net, M.parse(job.net)) : { block: null, why: '' }, sh = M.shared(job.days, job.feed, read);
   const model = HM.parseItemDays(sh.days), ts = TS.parseItemDays(sh.days), rows = HB.rows(sh.days, model), cat = HB.catalogue(ts.items, null), day = TS.dayNum, open = new Set(job.all || []);
   // The nightly file of the other channels' orders comes in after the page has opened. full = the item file before the unfinished day was cut off.
   const full = job.full || job.days;
@@ -857,6 +857,8 @@ class WhatThePageSays(unittest.TestCase):
         for said in (items, claude):
             self.assertIn("The weekly file with SiteGiant's figures was not found. Shopee and Lazada use AutoCount's vouchers and fees until it is there.", said)
             self.assertNotIn("not in the weekly file yet", said)
+        for said in self.both(net="failed")[::2]:
+            self.assertIn("The weekly file with SiteGiant's figures could not be loaded. Shopee and Lazada use AutoCount's vouchers and fees until it is.", said)
         self.assertIn("Lazada bills that fee apart from its orders. Finance's", items, "there is no Programme figure without SiteGiant's")
 
     def test_gst_comes_from_the_file(self):

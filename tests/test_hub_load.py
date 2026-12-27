@@ -1,4 +1,4 @@
-"""Offline tests for how the Hub reads its files (dashboards/hub/hub_load.js, #292 row 144, INT-AUT292-039).
+"""Offline tests for how the Hub reads its files (dashboards/hub/hub_load.js, #292 rows 140 and 144, INT-AUT292-039).
 
 Made-up folders and files; the clock is stepped by hand. No network.
 """
@@ -86,6 +86,48 @@ class LaterFiles(unittest.TestCase):
 
     def test_a_key_the_page_does_not_know_is_a_mistake_and_throws(self):
         self.assertEqual(node("const w = L.later([], {}); try { w.state('zz'); } catch (e) { out.e = e.code; } try { w.missing(['zz']); } catch (e) { out.m = e.code; }"), {"e": "load_key", "m": "load_key"})
+
+
+class SideFiles(unittest.TestCase):
+    """The Hub opens without a side file; only a page that needs it says so (#292 row 140)."""
+
+    BODY = r"""
+    const err = (code) => Object.assign(new Error(code), { code });
+    const locks = (e) => e.code === 'needs_reauth';
+    const file = (load) => L.side(load, { locks, timeoutMs: 1000, setTimer: (f) => { out.timer = f; return 0; }, clearTimer: () => {} });
+    """
+
+    def test_a_side_file_that_is_there_is_handed_over(self):
+        got = node(self.BODY + "out.r = await file(async () => ({ figure: 5 })); out.none = await file(async () => null);")
+        self.assertEqual(got["r"], {"ok": True, "value": {"figure": 5}, "error": None})
+        self.assertEqual(got["none"], {"ok": True, "value": None, "error": None})
+
+    def test_a_missing_or_broken_side_file_does_not_hold_up_the_hub(self):
+        got = node(self.BODY + r"""
+        out.r = []; for (const code of ['file_missing', 'partial', 'mixed', 'budget', 'file_version', 'file_unreadable', 'tool_error', 'timeout']) { const r = await file(async () => { throw err(code); }); out.r.push([code, r.ok, r.value, r.error.code]); }
+        const thrown = await file(() => { throw err('at once'); }); out.thrown = [thrown.ok, thrown.error.code]; const empty = await file(() => Promise.reject()); out.empty = [empty.ok, empty.error.code];""")
+        self.assertEqual([r[1:] for r in got["r"]], [[False, None, r[0]] for r in got["r"]])
+        self.assertEqual((got["thrown"], got["empty"]), ([False, "at once"], [False, "unknown"]))
+
+    def test_a_side_file_that_never_answers_is_given_up(self):
+        got = node(self.BODY + "const p = file(() => new Promise(() => {})); await tick(); out.timer(); const r = await p; out.r = [r.ok, r.error.code]; delete out.timer;")
+        self.assertEqual(got["r"], [False, "timeout"])
+
+    def test_no_access_to_google_drive_still_locks_the_hub(self):
+        got = node(self.BODY + "try { await file(async () => { throw err('needs_reauth'); }); } catch (e) { out.e = e.code; }")
+        self.assertEqual(got["e"], "needs_reauth")
+
+    def test_which_files_the_hub_opens_without(self):
+        self.assertEqual(node("out.side = L.SIDE;")["side"], ["state", "purchasing", "netSales"], "sales, sales by item and day, and the item list are behind every page")
+
+    def test_only_the_views_that_need_a_file_wait_for_it(self):
+        got = node(r"""
+        const views = ['home', 'report', 'sales summary', 'sales trend', 'sales top', 'sales items', 'sales net', 'sales orders', 'sales stores', 'sales issues', 'sales history', 'buying speed', 'buying seasons', 'buying stock', 'buying forecast', 'consign'];
+        out.without = {}; ['state', 'purchasing', 'netSales', 'ac1', 'ac1Money', 'consignment', 'orderLines'].forEach((k) => { out.without[k] = views.filter((v) => L.needs(v).indexOf(k) >= 0); });""")
+        self.assertEqual(got["without"], {
+            "state": ["buying speed", "buying seasons", "buying stock", "buying forecast"], "purchasing": [], "netSales": [],
+            "ac1": ["buying seasons", "buying forecast"], "ac1Money": ["sales history"], "consignment": ["consign"], "orderLines": []},
+            "purchase orders, marketplace net sales and the orders are named in a line of the pages that show them")
 
 
 if __name__ == "__main__":

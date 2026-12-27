@@ -66,6 +66,7 @@ process.stdin.on('end', () => {
         case 'summary': return { summary: H.homeSummary(model, feed, c.sel, c.opts), tiles: H.homeTiles(model, feed, c.sel) };
         case 'attention': return H.homeAttention(c.alerts);
         case 'names': return c.rows.map(H.rowName);
+        case 'limits': return H.DEFAULTS;
         case 'selection': return H.selection(c.picked, c.options);
         case 'options': return H.filterOptions(c.values);
         case 'format': return { money: c.cents.map(H.formatCents), pct: c.ratios.map((r) => H.formatPct(r)) };
@@ -946,23 +947,70 @@ class AlertTests(HubCase):
                                     {"name": "Item list", "asOf": "2026-11-10T07:00:00+08:00", "staleAfterMinutes": 70}])
         self.assertEqual([(a["kind"], a["level"]) for a in out], [
             ("target", "warn"), ("provisional", "warn"), ("data_checks", "warn"), ("lost_demand", "crit"),
-            ("stock", "crit"), ("files", "warn")])
+            ("stock_count", "warn"), ("stock", "warn"), ("files", "warn")])
         by = {a["kind"]: a for a in out}
         self.assertEqual(by["target"]["title"], "Shopee behind target pace by S$420.00.")
         self.assertEqual(by["target"]["how"], target["how"])
         self.assertEqual(by["data_checks"]["counts"], {"noFee": 1, "unallocated": 0, "held": 1})
         self.assertEqual(by["lost_demand"]["detail"], "FAKEBRAND FKB200 Fake Shell: sold 5 in 2 days, out for 120 days (30 on order)")
         self.assertTrue(by["lost_demand"]["how"].startswith("Lost demand = sold out within 14 days of stocking"))
-        self.assertEqual(by["files"]["detail"], "Item list")
-        # Every state that needs a look is counted: 1 below zero, 1 at zero, 1 low, 1 not in the item list.
-        self.assertEqual(by["stock"]["title"], "4 of the top 6 sellers are low, out, below zero or not in the item list")
-        self.assertEqual(by["stock"]["detail"], "1 below zero, 1 at zero, 1 under 2 weeks of cover, 1 not in the item list.")
+        self.assertIn("Named here: those that sold 5 or more before they ran out, with a sound stock record.", by["lost_demand"]["how"])
+        self.assertEqual((by["files"]["title"], by["files"]["detail"], by["files"]["page"]), ("1 data file is late", "Item list: last written 10 Nov 2026, 07:00", ""))
+        self.assertIn("Looked at: Sales and margin figures, Item list.", by["files"]["how"])
+        # Every state that needs a look is named: 1 low and 1 at zero are to buy, 1 below zero and 1 not in the item list to check.
+        self.assertEqual((by["stock"]["title"], by["stock"]["count"]), ("2 of the top 6 sellers are low on stock", 2))
+        self.assertEqual(by["stock"]["detail"], "ZZ Foxtrot Test Bottle: sold 15, 1 left\nZZ Beta Test Tee: sold 3, 0 left")
+        self.assertEqual((by["stock_count"]["title"], by["stock_count"]["count"]), ("2 of the top 6 sellers need a stock check", 2))
+        self.assertEqual(by["stock_count"]["detail"], "ZZ Alpha Test Jacket: -2 in AutoCount\nZZG001: not in the item list")
+
+    def test_a_file_that_is_not_there_is_not_on_schedule(self):
+        files = [{"name": "Stock history", "asOf": None, "staleAfterMinutes": 60}, {"name": "Item list", "asOf": "2026-11-10T19:00:00+08:00", "staleAfterMinutes": 70}]
+        got = next(a for a in self.main_call("alerts", month="2026-11", now="2026-11-10T19:30:00+08:00", files=files) if a["kind"] == "files")
+        self.assertEqual((got["level"], got["title"], got["detail"]), ("warn", "1 data file is late", "Stock history: not loaded"))
+
+    def test_the_sold_out_alert_needs_enough_sales_and_a_sound_stock_record(self):
+        """#292 row 133: the alert named products that had sold 1 or 2 pieces."""
+        def alert(**change):
+            speed = self.speed_result()
+            row = next(r for r in speed["rows"] if r["lostDemand"])
+            row.update(change)
+            return next(a for a in self.main_call("alerts", month="2026-11", speed=speed) if a["kind"] == "lost_demand")
+        self.assertEqual((alert()["title"], alert()["count"], alert(lostUnits=9)["count"]), ("1 product sold out fast and is still out", 1, 1))
+        for change in ({"lostUnits": 4}, {"flags": ["check_stock"]}, {"flags": ["sold_while_out"]}, {"flags": ["check_adjustments"]}, {"flags": ["stock_source_unclear"]}):
+            with self.subTest(change):
+                got = alert(**change)
+                self.assertEqual((got["level"], got["title"], got["count"]), ("ok", "No product that sold 5 or more is sold out", 0))
+                self.assertIn("1 more sold fewer, or their stock count is in doubt", got["how"])
+        self.assertEqual(alert(flags=["few_sales"])["count"], 1, "a mark on another figure is none on the stock")
+
+    def test_a_long_list_names_the_first_ones_and_says_how_many_more(self):
+        speed = self.speed_result()
+        for n, r in enumerate(speed["rows"][1:6]):
+            r.update(lostDemand=True, lostUnits=20 + n, flags=[], signal="sold %d in 4 days, out for 3 days" % (20 + n), onOrder=0)
+        got = next(a for a in self.main_call("alerts", month="2026-11", speed=speed) if a["kind"] == "lost_demand")
+        lines = got["detail"].split("\n")
+        self.assertEqual((got["count"], len(lines), lines[-1]), (6, 4, "And 3 more."))
+        self.assertEqual([int(x.split("sold ")[1].split()[0]) for x in lines[:3]], [24, 23, 22], "those that sold most first")
+
+    def test_the_limits_are_in_one_place(self):
+        got = self.call(fn="limits")
+        self.assertEqual({k: got[k] for k in ("topSellers", "lowCoverWeeks", "soldOutMin", "named", "late")},
+                         {"topSellers": 20, "lowCoverWeeks": 2, "soldOutMin": 5, "named": 3, "late": {"nightly": 1590, "hourly": 180, "weekly": 12960}})
+
+    def test_a_placeholder_is_no_top_seller_and_an_order_is_shown_when_known(self):
+        days = copy.deepcopy(self.main["item_days"])
+        code = next(i for i, x in enumerate(days["items"]) if x[0] == "ZZG001")
+        days["items"][code][0] = "Default Item"
+        sel = {"from": "2026-10-01", "to": "2026-10-31", "channels": ["All"]}
+        got = self.call(fn="stock", itemDays=days, index=self.fx["index"], sel=sel, opts={"onOrder": {"ZZF001": 24}})["rows"]
+        self.assertEqual([(r["item"], r["onOrder"]) for r in got][:3], [("ZZF001", 24), ("ZZA001", 0), ("ZZB001", 0)])
+        self.assertIsNone(self.call(fn="stock", itemDays=days, index=self.fx["index"], sel=sel)["rows"][0]["onOrder"], "not known is not 0")
 
     def test_lost_demand_names_each_item_on_its_own_line(self):
         # Seen live on 23 Dec 2026: "[object Object]: sold 16 in 2 days". A row's label is a set of parts, not text.
         speed = self.speed_result()
         for r in speed["rows"][1:3]:
-            r.update(lostDemand=True, signal="sold 1 in 1 day, out for 3 days", onOrder=0)
+            r.update(lostDemand=True, lostUnits=6, flags=[], signal="sold 6 in 1 day, out for 3 days", onOrder=0)
         lost = [a for a in self.main_call("alerts", month="2026-11", speed=speed) if a["kind"] == "lost_demand"][0]
         lines = lost["detail"].split("\n")
         self.assertEqual(len(lines), 3)
@@ -1190,9 +1238,9 @@ class HomeAttentionTests(HubCase):
         alerts = self.full_alerts()
         out = self.call(fn="attention", alerts=alerts)
         self.assertEqual([(a["kind"], a["level"]) for a in out["items"]], [
-            ("lost_demand", "crit"), ("stock", "crit"), ("target", "warn"), ("data_checks", "warn"), ("files", "warn")])
+            ("lost_demand", "crit"), ("target", "warn"), ("data_checks", "warn"), ("stock_count", "warn"), ("stock", "warn"), ("files", "warn")])
         self.assertEqual([a["open"] for a in out["items"]],
-                         ["Open Buying", "Open Top sellers", "Open Sales & margin", "Open Data issues", "Open Data issues"])
+                         ["Open Buying", "Open Sales & margin", "Open Data issues", "Open Top sellers", "Open Top sellers", ""], "a late file is named here and has no page of its own")
         for a in out["items"]:
             self.assertTrue(a["ask"].endswith("?") and a["how"], a["kind"])
         by = {a["kind"]: a for a in out["items"]}

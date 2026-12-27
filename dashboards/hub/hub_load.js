@@ -1,4 +1,4 @@
-/* XB Performance Hub: reading the files fast without ever showing half of them (#292 row 144, INT-AUT292-039).
+/* XB Performance Hub: reading the files fast without ever showing half of them (#292 rows 140 and 144, INT-AUT292-039).
  *
  * folderLister({ search, folders, full }): each Google Drive folder is listed once per opening, not once per file.
  *   folders = { folder name: [every title the page reads there] }; search(folderId, titles) -> Promise of file records;
@@ -12,6 +12,11 @@
  *   half the files. opts: { limit, timeoutMs, onChange(key), setTimer, clearTimer }.
  *   -> { state(key) -> { status, value, error }, missing(keys) -> the first of them not ready or null, stop(), done }.
  *   stop() ends it: what still comes back is dropped, and onChange is not called again.
+ *
+ * SIDE: the files read before Home shows that it can also do without. side(load, opts) reads one of them and never holds up
+ *   the Hub: -> { ok, value, error }. Only an error for which opts.locks(error) is true (no access to Google Drive at all)
+ *   is still thrown. opts: { locks, timeoutMs, setTimer, clearTimer }.
+ * needs(view) -> the files a view cannot be drawn without. It says so in its place until they are in; the other views stay.
  * No DOM, no network of its own. Tests: tests/test_hub_load.py.
  */
 (function (root, factory) {
@@ -71,5 +76,23 @@
       stop: function () { stopped = true; }
     };
   }
-  return { folderLister: folderLister, later: later };
+
+  var SIDE = ["state", "purchasing", "netSales"];
+  function side(load, opts) {
+    var setTimer = opts.setTimer || function (f, ms) { return setTimeout(f, ms); }, clearTimer = opts.clearTimer || function (t) { clearTimeout(t); };
+    return new Promise(function (ok, no) {
+      var timer = opts.timeoutMs ? setTimer(function () { bad(fail("timeout")); }, opts.timeoutMs) : null;
+      function bad(e) {
+        if (timer !== null) clearTimer(timer);
+        e = e || fail("unknown");
+        if (opts.locks(e)) no(e); else ok({ ok: false, value: null, error: e });
+      }
+      Promise.resolve().then(load).then(function (v) { if (timer !== null) clearTimer(timer); ok({ ok: true, value: v, error: null }); }, bad);
+    });
+  }
+  // Purchase orders, marketplace net sales and the orders behind the items are not here: the views that show them carry on
+  // without them and say so in a line.
+  var NEEDS = { "sales history": ["ac1Money"], "buying speed": ["state"], "buying seasons": ["state", "ac1"], "buying stock": ["state"], "buying forecast": ["state", "ac1"], consign: ["consignment"] };
+  function needs(view) { return NEEDS[view] || []; }
+  return { folderLister: folderLister, later: later, SIDE: SIDE, side: side, needs: needs };
 });
