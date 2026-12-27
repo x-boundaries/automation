@@ -75,6 +75,8 @@ TARGETS = {
 SCRIPT_TARGETS = {
     "apps-script/xb_heartbeat_watch/Code.js": ["design"],
 }
+# EnergyGrid's own copy: its files ship in a pull request of their own, so this script only says when it is behind.
+ENERGYGRID = ("energygrid_owner_email.workflow.json", {"Draw Email": ["design", "render"]})
 BLOCK_RE = re.compile(
     r'^// ==== BEGIN xb_email_render\.js block "(?P<name>[a-z-]+)".*?^// ==== END xb_email_render\.js block "(?P=name)" ====$',
     re.MULTILINE | re.DOTALL,
@@ -133,6 +135,10 @@ def main(argv):
             drifted.append(file_name)
             if not check:
                 path.write_text(generated, encoding="utf-8")
+    current, generated = render_workflow(ROOT / "n8n-workflows" / ENERGYGRID[0], ENERGYGRID[1], blocks)
+    if current != generated:
+        print("EnergyGrid's copy is behind now. Right after this change is merged, open a pull request of its own:")
+        print("  python tests/test_energygrid_owner_email_workflow.py --write-design")
     if check and drifted:
         print("Out of date (run python n8n-workflows/scripts/generate_email_render.py): " + ", ".join(drifted))
         return 1
