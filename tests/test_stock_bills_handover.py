@@ -429,6 +429,19 @@ class QueueTests(HandOverCase):
         self.check(world, "SB_QUEUE_LIST", fail={"List Queue Files": 500})
         self.assertEqual(before, world.data["sheet"])
 
+    def test_a_download_that_gets_no_answer_stops_the_hand_over(self) -> None:
+        # The answers would be taken for the files of other rows, and a bill that was sent would be sent again.
+        world = self.bill()
+        self.answer(world, "HELD", "receipt_cancelled", retry="new_tick")
+        first, sheet = self.content(world), copy.deepcopy(world.data["sheet"])
+        world.hour += 1
+        world.now = day("50:00", world.hour)
+        world.books({**world.ac, "as_at_local": day("36:00", world.hour)})
+        for lost in (0, 1):
+            log = world.run("check", ON, no_answer={"Download Queue File": lost})
+            self.assertEqual({"stock_bills:compare:sb_queue_read", "stock_bills:compare:unexpected_error"}, {a["key"] for a in log["alerts"]})
+            self.assertEqual(([], first, sheet), (log["saved"], self.content(world), world.data["sheet"]))
+
     def test_two_files_for_one_row_are_left_alone(self) -> None:
         world = self.bill()
         twin = {**next(f for f in world.data["drive"] if FOLDERS["approved"] in f["parents"]), "id": "approved-twin-001"}
@@ -531,6 +544,23 @@ class AnswerTests(HandOverCase):
         self.answer(world, "POSTED", approved_at=old)
         self.check(world)
         self.assertSays(world, "POSTED", "PI-EX901")
+
+    def test_an_approval_given_while_the_bill_was_posted_is_undone_with_it(self) -> None:
+        # The answer came late, so the row was unticked and ticked again meanwhile. The poster never uses that second approval.
+        world = self.bill()
+        old = self.sent(world)["approved_at"]
+        world.fill(approve=False)
+        self.check(world)
+        world.approve()
+        self.check(world)
+        self.answer(world, "POSTED", approved_at=old)
+        self.check(world)
+        world.fill(undo=True)
+        self.check(world)
+        self.answer(world, "CANCELLED", approved_at=old, requested_at=self.sent(world, "undo")["requested_at"])
+        world.fill(undo=False)
+        self.check(world)
+        self.assertSays(world, "CANCELLED")
 
     def test_an_answer_that_cannot_be_read(self) -> None:
         good = {"schema": ap.RESULT_SCHEMA, "status": "POSTED", "ac2_doc_no": "PI-EX901", "reason": None}

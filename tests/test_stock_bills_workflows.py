@@ -183,7 +183,12 @@ async function run(node, items) {
   if (type === 'set') {
     return [items.map((item) => ({ json: Object.fromEntries(node.parameters.assignments.assignments.map((a) => [a.name, a.name in settings ? settings[a.name] : evaluate(a.value, node.name, item.json)])) }))];
   }
-  if (type === 'httpRequest') return [http(node, items)];
+  if (type === 'httpRequest') {
+    // No answer at all for one item (a time-out): n8n hands it on by the error output, and the others go on without it.
+    const lost = (world.no_answer || {})[node.name];
+    if (lost === undefined) return [http(node, items)];
+    return [http(node, items.filter((_, i) => i !== lost)), [{ json: { error: 'made-up time-out' } }]];
+  }
   if (type === 'if') { const yes = (item) => evaluate(node.parameters.conditions.conditions[0].leftValue, node.name, item.json) === true; return [items.filter(yes), items.filter((i) => !yes(i))]; }
   if (type === 'executeWorkflow') return [items.flatMap((item) => call(node, item))];
   if (type === 'compression') {
