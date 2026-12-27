@@ -1,18 +1,16 @@
 """#226 production hardening (Web #226:6186622535): P-2, P-3, P-4, P-5, P-7 and H-1..H-6.
 
-Synthetic data and fake providers only: a FakeNativeHost plays Drive and Gmail, the LOCAL_SYNC
-folder is a temporary directory, and no network, real bill, credential or host setting is used.
+Synthetic data and fake providers only: bills are filed the way the daily run does (`StepHost`), the
+synced folder is a temporary directory, and no network, real bill, credential or host setting is used.
 """
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
-import re
 import sqlite3
-import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -29,8 +27,6 @@ from energygrid_bill_downloader.native_bridge import NativeRefusal
 from energygrid_bill_downloader.state import StateV4Store
 
 EB, TN, FLAT = base.EB, base.TN, base.FLAT
-PACKAGE_ROOT = Path(__file__).resolve().parents[1]
-NATIVE_HOST = PACKAGE_ROOT / "runtime" / "native_host"
 DAY_MS = 86_400_000
 # 2026-10-15T00:00:00Z
 OCT15 = 1_792_022_400_000
@@ -41,37 +37,7 @@ def eb_only() -> dict:
 
 
 class SyncBase(base.NativeBridgeBase):
-    """LOCAL_SYNC into one flat folder, with helpers that drive one step at a time."""
-
-    folders = {EB: FLAT, TN: FLAT}
-
-    def make_config(self, **changes) -> bridge.NativeConfig:
-        sync = self.root / "sync"
-        sync.mkdir(exist_ok=True)
-        drive = bridge.NativeDriveSettings(account="uat@example.com", folder_ids=dict(self.folders),
-                                           mode=bridge.DRIVE_LOCAL_SYNC, sync_folders={EB: sync, TN: sync})
-        return super().make_config(drive=drive, **changes)
-
-    @property
-    def sync_dir(self) -> Path:
-        return self.root / "sync"
-
-    def sync(self) -> None:
-        known = {row["title"] for row in self.host.drive.values() if row["parent"] == FLAT}
-        for path in self.sync_dir.iterdir():
-            if path.name not in known and not path.name.startswith(bridge.STAGE_PREFIX):
-                self.host.put(FLAT, path.name, path.read_bytes())
-
-    def precheck(self, step: dict) -> dict:
-        return {"folder_id": step["folder_id"], "title": step["display_filename"], "complete": True,
-                "query": step["precheck_query"], "matches": self.host.search(FLAT, step["display_filename"])}
-
-    def seal(self, step: dict) -> dict:
-        return self.call(bridge.drive_seal, step["intent_id"], self.precheck(step))
-
-    def record_found(self, intent_id: str, title: str) -> dict:
-        found = self.host.search(FLAT, title)
-        return self.call(bridge.drive_record, intent_id, {"outcome": "CREATED", "file": self.host.metadata(found[0]["id"])})
+    """Helpers that drive one step at a time and look at one part of the state."""
 
     def status_now(self) -> dict:
         with StateV4Store(self.cfg.state_path) as state:
@@ -84,19 +50,12 @@ class SyncBase(base.NativeBridgeBase):
             if step["outcome"] in wanted:
                 return step
             if step["outcome"] == "DRIVE_PRECHECK":
-                sealed = self.seal(step)
-                if sealed["outcome"] == "SEALED":
-                    self.sync()
-                    self.record_found(step["intent_id"], step["display_filename"])
+                self.host.drive_step(step)
             elif step["outcome"] == "NOTIFY_DRAFT":
                 self.host.notify_step(step)
             elif step["outcome"] != "HOLD":
                 return step
         raise AssertionError(f"no outcome in {wanted}")
-
-    def state_of(self, intent_id: str) -> str:
-        with StateV4Store(self.cfg.state_path) as state:
-            return state.intent(intent_id)["state"]
 
     def dispatches_now(self) -> int:
         with StateV4Store(self.cfg.state_path) as state:
@@ -123,10 +82,10 @@ class SyncFolderUnavailableTests(SyncBase):
         step = self.next()
         self.assertEqual("DRIVE_PRECHECK", step["outcome"])
         hidden = self.hide_sync()
-        sealed = self.seal(step)
+        sealed = self.host.seal(step["intent_id"])
         self.assertEqual(("RETRY_LATER", bridge.EXIT_RETRY, "EG_NATIVE_SYNC_FOLDER_UNAVAILABLE"),
                          (sealed["outcome"], sealed["exit_code"], sealed["support_ref"]))
-        self.assertEqual("PENDING", self.state_of(step["intent_id"]))
+        self.assertEqual("PENDING", self.intent_state(step["intent_id"]))
         self.assertEqual(0, self.dispatches_now())
         self.assertFalse(any(row["kind"] == "FAILURE" and "DRIVE" in row["status_text"] for row in self.notification_rows()))
         # `next` also refuses to plan a precheck while the folder is missing, with no state change.
@@ -135,9 +94,9 @@ class SyncFolderUnavailableTests(SyncBase):
         # Folder back: one seal, one write, VERIFIED.
         hidden.rename(self.sync_dir)
         step = self.next()
-        self.assertEqual("SEALED", self.seal(step)["outcome"])
-        self.sync()
-        self.assertEqual("VERIFIED", self.record_found(step["intent_id"], step["display_filename"])["outcome"])
+        self.assertEqual("SEALED", self.host.seal(step["intent_id"])["outcome"])
+        self.n8n.sync()
+        self.assertEqual("VERIFIED", self.host.record(step["intent_id"])["outcome"])
         self.assertEqual(1, self.dispatches_now())
         self.assertEqual([step["display_filename"]], [p.name for p in self.sync_dir.iterdir()])
 
@@ -146,7 +105,7 @@ class SyncFolderUnavailableTests(SyncBase):
         step = self.next()
         self.hide_sync()
         self.sync_dir.write_bytes(b"not a folder")
-        sealed = self.seal(step)
+        sealed = self.host.seal(step["intent_id"])
         self.assertEqual("RETRY_LATER", sealed["outcome"])
         self.assertEqual(b"not a folder", self.sync_dir.read_bytes())
         self.assertEqual(0, self.dispatches_now())
@@ -159,7 +118,7 @@ class SyncFolderUnavailableTests(SyncBase):
         self.sync_dir.rmdir()
         if not base.make_junction(self.sync_dir, elsewhere):
             self.skipTest("junctions unavailable")
-        sealed = self.seal(step)
+        sealed = self.host.seal(step["intent_id"])
         self.assertEqual(("RETRY_LATER", "EG_NATIVE_SYNC_FOLDER_UNSAFE"), (sealed["outcome"], sealed["support_ref"]))
         self.assertEqual([], list(elsewhere.iterdir()))
         self.assertEqual(0, self.dispatches_now())
@@ -248,7 +207,7 @@ class SealCleansStagesTests(SyncBase):
         stale = self.sync_dir / f"{bridge.STAGE_PREFIX}{'c' * 32}{bridge.STAGE_SUFFIX}"
         stale.write_bytes(b"%PDF-truncated")
         step = self.next()
-        self.assertEqual("SEALED", self.seal(step)["outcome"])
+        self.assertEqual("SEALED", self.host.seal(step["intent_id"])["outcome"])
         self.assertEqual([step["display_filename"]], [p.name for p in self.sync_dir.iterdir()])
 
 
@@ -261,22 +220,21 @@ class ReconcilePendingTests(SyncBase):
     def seal_without_record(self) -> dict:
         self.acquire(self.adapters(eb_only()))
         step = self.next()
-        self.assertEqual("SEALED", self.seal(step)["outcome"])
+        self.assertEqual("SEALED", self.host.seal(step["intent_id"])["outcome"])
         return step
 
     def test_a_late_sync_is_reconciled_by_a_later_run_with_no_second_write_or_email(self) -> None:
         step = self.seal_without_record()
-        self.sync()
+        self.n8n.sync()
         offer = self.next_until(("DRIVE_RECONCILE_PENDING",))
         self.assertEqual(step["intent_id"], offer["intent_id"])
         self.assertEqual("UNKNOWN", offer["intent_state"])
-        self.assertEqual({"title": step["display_filename"], "parentId": FLAT, "fileSize": str(step["byte_size"])},
-                         offer["await_file"])
-        recorded = self.record_found(offer["intent_id"], offer["display_filename"])
+        self.assertEqual(step["display_filename"], offer["display_filename"])
+        recorded = self.host.record(offer["intent_id"])
         self.assertEqual("VERIFIED", recorded["outcome"])
         self.assertEqual(1, self.dispatches_now())
         self.assertEqual([step["display_filename"]], [p.name for p in self.sync_dir.iterdir()])
-        self.assertEqual(1, sum(1 for row in self.host.drive.values() if row["title"] == step["display_filename"]))
+        self.assertEqual(1, self.n8n.names().count(step["display_filename"]))
         self.assertEqual("IDLE", self.next_until(("IDLE",))["outcome"])
         successes = [row for row in self.notification_rows() if row["kind"] == "SUCCESS"]
         self.assertEqual(1, len(successes))
@@ -301,20 +259,19 @@ class ReconcilePendingTests(SyncBase):
 
     def test_a_changed_archive_is_never_offered(self) -> None:
         self.seal_without_record()
-        self.sync()
+        self.n8n.sync()
         with StateV4Store(self.db) as state:
             invoice = state.invoices_for_stream(EB)[0]
         archive = self.cfg.archive_root / invoice["archive_relpath"]
         archive.write_bytes(archive.read_bytes() + b"\n%tampered")
         self.assertNotEqual("DRIVE_RECONCILE_PENDING", self.next_until(("IDLE", "DRIVE_RECONCILE_PENDING"))["outcome"])
 
-    def test_a_loose_or_wrong_file_is_never_verified(self) -> None:
+    def test_a_file_with_another_name_is_never_taken_for_the_bill(self) -> None:
         step = self.seal_without_record()
         offer = self.next_until(("DRIVE_RECONCILE_PENDING",))
-        other = self.host.put(FLAT, "SEP 2026 - EnergyGrid - Tenant Bill - other.pdf", b"%PDF-other")
-        recorded = self.call(bridge.drive_record, offer["intent_id"], {"outcome": "CREATED", "file": self.host.metadata(other)})
-        self.assertNotEqual("VERIFIED", recorded["outcome"])
-        self.assertNotEqual("VERIFIED", self.state_of(step["intent_id"]))
+        self.n8n.put("SEP 2026 - EnergyGrid - Tenant Bill - other.pdf", b"%PDF-other")
+        self.assert_refused("EG_DRIVE_REMOTE_FILE_NOT_LISTED", self.host.record, offer["intent_id"])
+        self.assertEqual("UNKNOWN", self.intent_state(step["intent_id"]))
         self.assertEqual(1, self.dispatches_now())
 
     def test_a_hold_ahead_in_the_stream_is_never_skipped(self) -> None:
@@ -324,21 +281,19 @@ class ReconcilePendingTests(SyncBase):
         self.acquire(self.adapters(eb_only()))
         later = self.next()
         self.assertEqual("DRIVE_PRECHECK", later["outcome"])
-        self.assertEqual("SEALED", self.seal(later)["outcome"])
-        self.sync()
+        self.assertEqual("SEALED", self.host.seal(later["intent_id"])["outcome"])
+        self.n8n.sync()
         with StateV4Store(self.db) as state:
             older = state.intents_for_invoice(state.invoices_for_stream(EB)[0]["invoice_key"])["DRIVE_UPLOAD"]
         # A conflicting outcome for the older, VERIFIED upload holds it (v4 rule).
-        self.call(bridge.drive_record, older["intent_id"], {"outcome": "DENIED"})
-        self.assertEqual("HOLD", self.state_of(older["intent_id"]))
+        with StateV4Store(self.db) as state:
+            filed = state.invoices_for_stream(EB)[0]["display_filename"]
+        self.n8n.named(filed)["bytes"] = b"%PDF-changed later"
+        self.host.record(older["intent_id"])
+        self.assertEqual("HOLD", self.intent_state(older["intent_id"]))
         outcome = self.next_until(("IDLE", "DRIVE_RECONCILE_PENDING", "NOTIFY_CEILING_REACHED", "CEILING_REACHED"))
         self.assertNotEqual("DRIVE_RECONCILE_PENDING", outcome["outcome"])
-        self.assertNotEqual("VERIFIED", self.state_of(later["intent_id"]))
-
-    def test_native_upload_mode_never_offers_a_reconcile(self) -> None:
-        cfg = base.NativeBridgeBase.make_config(self)
-        with StateV4Store(self.db) as state:
-            self.assertIsNone(bridge.reconcile_candidate(state, cfg, EB))
+        self.assertNotEqual("VERIFIED", self.intent_state(later["intent_id"]))
 
 
 # ---------------------------------------------------------------------------
@@ -396,9 +351,9 @@ class PerPeriodCeilingTests(SyncBase):
     def test_drive_cap_holds_within_the_day_and_releases_in_the_next(self) -> None:
         self.acquire()
         first = self.next()
-        self.assertEqual("SEALED", self.seal(first)["outcome"])
-        self.sync()
-        self.record_found(first["intent_id"], first["display_filename"])
+        self.assertEqual("SEALED", self.host.seal(first["intent_id"])["outcome"])
+        self.n8n.sync()
+        self.host.record(first["intent_id"])
         blocked = self.next_until(("CEILING_REACHED", "NOTIFY_CEILING_REACHED"))
         self.assertIn(blocked["outcome"], ("CEILING_REACHED", "NOTIFY_CEILING_REACHED"))
         other = TN if first["stream"] == EB else EB
@@ -418,8 +373,9 @@ class PerPeriodCeilingTests(SyncBase):
     def test_a_sealed_dispatch_counts_even_when_its_outcome_is_unknown(self) -> None:
         self.acquire()
         first = self.next()
-        self.seal(first)
-        self.call(bridge.drive_record, first["intent_id"], {"outcome": "NO_RESPONSE"})
+        self.host.seal(first["intent_id"])
+        self.next()  # the run died after the write: a later run records the outcome as unknown
+        self.assertEqual("UNKNOWN", self.intent_state(first["intent_id"]))
         with StateV4Store(self.db) as state:
             self.assertEqual(1, bridge.drive_dispatches_counted(state, self.cfg, self.clock))
             self.assertTrue(bridge._at_ceiling(state, self.cfg, "DRIVE_UPLOAD", self.clock))
@@ -431,9 +387,7 @@ class PerPeriodCeilingTests(SyncBase):
         for _ in range(12):
             step = self.next()
             if step["outcome"] == "DRIVE_PRECHECK":
-                self.seal(step)
-                self.sync()
-                self.record_found(step["intent_id"], step["display_filename"])
+                self.host.drive_step(step)
             elif step["outcome"] == "NOTIFY_DRAFT":
                 self.host.notify_step(step)
                 sent += 1
@@ -451,15 +405,11 @@ class PerPeriodCeilingTests(SyncBase):
         self.acquire(self.adapters(eb_only()))
         step = self.next_until(("NOTIFY_DRAFT",))
         nid = step["notification_id"]
-        draft_id = self.host.create_draft(step)
-        self.notify(lambda store: notify.draft_evidence(store, self.cfg, nid, draft_id,
-                                                        self.raw_file(draft_id, self.host.raw(draft_id))))
-        self.clock = OCT15 + DAY_MS - 5_000  # sealed at 23:59:55 on 15 Oct
-        sealed = self.notify(lambda store: notify.seal(store, self.cfg, nid, draft_id, self.now_iso()))
+        self.clock = OCT15 + DAY_MS - 5_000  # sealed at 23:59:56 on 15 Oct
+        request = self.host.notify_step(step, crash_after_seal=True)
         self.clock = OCT15 + DAY_MS + 60_000  # recorded after midnight
-        message_id = self.host.send_draft(sealed["send_draft_id"])
-        self.notify(lambda store: notify.record(
-            store, nid, {"outcome": "SENT", "draft_id": draft_id, "message_id": message_id}, self.now_iso()))
+        sent = {"transport": notify.TRANSPORT_N8N, "outcome": "SENT", "draft_id": request["dispatch_id"], "message_id": "MSG1"}
+        self.assertEqual("SENT", self.notify(lambda store: notify.record(store, nid, sent, self.now_iso()))["outcome"])
         with notify.NotificationStore(notify.store_path(self.cfg)) as store:
             self.assertEqual(0, notify.sends_counted(store, self.cfg, bridge._iso(self.clock)))
             self.assertEqual(1, notify.sends_counted(store, self.cfg, "2026-10-15T23:59:59Z"))
@@ -512,13 +462,18 @@ class HoldReleaseTests(SyncBase):
     def dispatched_hold(self) -> tuple[dict, dict]:
         self.acquire(self.adapters(eb_only()))
         step = self.next()
-        self.seal(step)
-        self.sync()
-        found = self.host.search(FLAT, step["display_filename"])[0]
-        wrong = dict(self.host.metadata(found["id"]), fileSize="1")
-        self.call(bridge.drive_record, step["intent_id"], {"outcome": "CREATED", "file": wrong})
-        self.assertEqual("HOLD", self.state_of(step["intent_id"]))
-        return step, self.host.metadata(found["id"])
+        self.host.seal(step["intent_id"])
+        self.n8n.sync()
+        row = self.n8n.named(step["display_filename"])
+        genuine, row["bytes"] = row["bytes"], b"1"
+        self.host.record(step["intent_id"])
+        self.assertEqual("HOLD", self.intent_state(step["intent_id"]))
+        row["bytes"] = genuine
+        return step, row
+
+    def late_evidence(self) -> dict:
+        """What the operator hands in: the nonce of a new Drive listing."""
+        return {"mode": "LATE_EVIDENCE", "listing_nonce": self.host.listing()}
 
     def test_an_undispatched_hold_returns_to_pending_once_then_delivers_once(self) -> None:
         intent = self.named_conflict_hold()
@@ -533,35 +488,35 @@ class HoldReleaseTests(SyncBase):
             self.release(intent["intent_id"], {"mode": "NO_DISPATCH"}, "NAMED_ARCHIVE_CONFLICT_CLEARED")
         self.assertEqual("EG_V5_RELEASE_NOT_HOLD", again.exception.support_ref)
         self.next_until(("IDLE",))
-        self.assertEqual("VERIFIED", self.state_of(intent["intent_id"]))
+        self.assertEqual("VERIFIED", self.intent_state(intent["intent_id"]))
         self.assertEqual(1, self.dispatches_now())
 
     def notices(self) -> list[dict]:
         return [row for row in self.notification_rows() if row["status_text"] == notify.HOLD_RELEASED_STATUS]
 
     def released_mail(self) -> list[dict]:
-        return [message for message in self.host.sent if " hold released - " in message["subject"]]
+        return [message for message in self.n8n.sent if " hold released - " in message["subject"]]
 
     def test_a_no_dispatch_release_stages_exactly_one_owner_notice(self) -> None:
         intent = self.named_conflict_hold()
         self.migrate()
-        sent_before = len(self.host.sent)
+        sent_before = len(self.n8n.sent)
         self.release(intent["intent_id"], {"mode": "NO_DISPATCH"}, "NAMED_ARCHIVE_CONFLICT_CLEARED")
         self.assertEqual([("PENDING", EB, notify.HOLD_RELEASED_REF)],
                          [(row["state"], row["stream"], row["support_ref"]) for row in self.notices()])
-        self.assertEqual(sent_before, len(self.host.sent), "staged only: the operator command never sends")
+        self.assertEqual(sent_before, len(self.n8n.sent), "staged only: the operator command never sends")
         with self.assertRaises(NativeRefusal):
             self.release(intent["intent_id"], {"mode": "NO_DISPATCH"}, "NAMED_ARCHIVE_CONFLICT_CLEARED")
         self.assertEqual(1, len(self.notices()))
         self.next_until(("IDLE",))
         mail = self.released_mail()
         self.assertEqual(1, len(mail))
-        self.assertEqual(([base.RECIPIENT], [], "SEP 2026 - EnergyGrid - EB Bill - EB Invoice 0002.pdf"),
-                         (mail[0]["to"], mail[0]["cc"], mail[0]["body"].split("File: ")[1].split("\n")[0]))
+        self.assertEqual((base.RECIPIENT, "SEP 2026 - EnergyGrid - EB Bill - EB Invoice 0002.pdf"),
+                         (mail[0]["to"], mail[0]["body"].split("File: ")[1].split("\n")[0]))
         self.assertEqual(1, self.dispatches_now())
-        sent = len(self.host.sent)
+        sent = len(self.n8n.sent)
         self.next_until(("IDLE",))  # restarts and repeats: no second notice, send or upload
-        self.assertEqual((sent, 1, 1), (len(self.host.sent), len(self.notices()), self.dispatches_now()))
+        self.assertEqual((sent, 1, 1), (len(self.n8n.sent), len(self.notices()), self.dispatches_now()))
 
     def test_a_crash_right_after_the_release_is_healed_once_by_the_next_run(self) -> None:
         intent = self.named_conflict_hold()
@@ -569,7 +524,7 @@ class HoldReleaseTests(SyncBase):
         with mock.patch.object(bridge, "_sweep_notifications", side_effect=RuntimeError("crash")):
             with self.assertRaises(RuntimeError):
                 self.release(intent["intent_id"], {"mode": "NO_DISPATCH"}, "NAMED_ARCHIVE_CONFLICT_CLEARED")
-        self.assertEqual(("PENDING", []), (self.state_of(intent["intent_id"]), self.notices()))
+        self.assertEqual(("PENDING", []), (self.intent_state(intent["intent_id"]), self.notices()))
         self.next_until(("IDLE",))
         self.next_until(("IDLE",))
         self.assertEqual((1, 1), (len(self.notices()), len(self.released_mail())))
@@ -581,12 +536,11 @@ class HoldReleaseTests(SyncBase):
         for _ in range(12):
             step = self.next()
             if step["outcome"] == "NOTIFY_DRAFT" and step["notification_id"] == self.notices()[0]["notification_id"]:
-                self.host.notify_step(step, outcome="NO_RESPONSE")
+                self.host.notify_step(step, crash_after_seal=True)
+                self.next()
                 break
             if step["outcome"] == "DRIVE_PRECHECK":
-                if self.seal(step)["outcome"] == "SEALED":
-                    self.sync()
-                    self.record_found(step["intent_id"], step["display_filename"])
+                self.host.drive_step(step)
             elif step["outcome"] == "NOTIFY_DRAFT":
                 self.host.notify_step(step)
         self.assertEqual("UNKNOWN", self.notices()[0]["state"])
@@ -603,25 +557,49 @@ class HoldReleaseTests(SyncBase):
         self.assertEqual("EG_V5_ROLLBACK_AFTER_RELEASE", refused.exception.support_ref)
         self.assertEqual(v5_bytes, self.db.read_bytes())
 
+    def test_the_operator_cli_releases_a_hold_only_with_readable_evidence(self) -> None:
+        intent = self.named_conflict_hold()
+        self.migrate()
+        evidence = self.root / "evidence.json"
+        line = ("hold-release", "--config", str(self.config_file()), "--intent", intent["intent_id"], "--evidence",
+                str(evidence), "--reason", "OPERATOR_REVIEWED_NO_EFFECT", "--operator", "ops-synthetic")
+        for text, reference in ((None, "EG_NATIVE_EVIDENCE_MISSING"), ("not json", "EG_NATIVE_EVIDENCE_UNREADABLE"),
+                                ("[]", "EG_NATIVE_EVIDENCE_UNREADABLE")):
+            if text is not None:
+                evidence.write_text(text, encoding="utf-8")
+            code, result, _ = base.run_cli(*line)
+            with self.subTest(evidence=text):
+                self.assertEqual((64, reference, "HOLD"), (code, result["support_ref"], self.intent_state(intent["intent_id"])))
+        evidence.write_text(json.dumps({"mode": "NO_DISPATCH"}), encoding="utf-8")
+        code, result, _ = base.run_cli(*line)
+        self.assertEqual((0, "PENDING", "PENDING"), (code, result["outcome"], self.intent_state(intent["intent_id"])))
+
     def test_a_dispatched_hold_never_returns_to_pending(self) -> None:
-        step, _metadata = self.dispatched_hold()
+        step, _row = self.dispatched_hold()
         self.migrate()
         with self.assertRaises(NativeRefusal) as refused:
             self.release(step["intent_id"], {"mode": "NO_DISPATCH"}, "OPERATOR_REVIEWED_NO_EFFECT")
         self.assertEqual("EG_V5_RELEASE_AFTER_DISPATCH", refused.exception.support_ref)
-        self.assertEqual("HOLD", self.state_of(step["intent_id"]))
+        self.assertEqual("HOLD", self.intent_state(step["intent_id"]))
 
     def test_a_dispatched_hold_becomes_verified_only_with_exact_evidence_and_no_new_effect(self) -> None:
-        step, metadata = self.dispatched_hold()
+        step, row = self.dispatched_hold()
         self.migrate()
-        for bad in (dict(metadata, title=metadata["title"].lower()), dict(metadata, parentId="FOLDER_OTHER_00000"),
-                    dict(metadata, mimeType="text/plain"), dict(metadata, fileSize="2")):
-            with self.subTest(bad=bad), self.assertRaises(NativeRefusal):
-                self.release(step["intent_id"], {"mode": "LATE_EVIDENCE", "file": bad}, "LATE_EVIDENCE_VERIFIED")
-        with self.assertRaises(NativeRefusal):
-            self.release(step["intent_id"], {"mode": "LATE_EVIDENCE", "file": metadata}, "OPERATOR_REVIEWED_NO_EFFECT")
-        self.assertEqual("HOLD", self.state_of(step["intent_id"]))
-        released = self.release(step["intent_id"], {"mode": "LATE_EVIDENCE", "file": metadata}, "LATE_EVIDENCE_VERIFIED")
+        genuine = dict(row)
+        for bad in ({"name": row["name"].lower()}, {"parents": ["FOLDER_OTHER_00000"]}, {"mimeType": "text/plain"},
+                    {"bytes": b"22"}, {"no_sha": True}):
+            with self.subTest(bad=bad):
+                row.update(bad)
+                self.assert_refused("EG_NATIVE_DRIVE_READBACK_REQUIRED", self.release, step["intent_id"],
+                                    self.late_evidence(), "LATE_EVIDENCE_VERIFIED")
+                row.clear()
+                row.update(genuine)
+        self.assert_refused("EG_V5_RELEASE_WITHOUT_EVIDENCE", self.release, step["intent_id"], self.late_evidence(),
+                            "OPERATOR_REVIEWED_NO_EFFECT")
+        self.assert_refused("EG_V5_RELEASE_INVALID", self.release, step["intent_id"], {"mode": "OTHER"},
+                            "LATE_EVIDENCE_VERIFIED")
+        self.assertEqual("HOLD", self.intent_state(step["intent_id"]))
+        released = self.release(step["intent_id"], self.late_evidence(), "LATE_EVIDENCE_VERIFIED")
         self.assertEqual("VERIFIED", released["outcome"])
         self.assertEqual(1, self.dispatches_now())
         report = self.status_now()["streams"][EB]["invoices"][0]["drive_upload"]
@@ -629,12 +607,11 @@ class HoldReleaseTests(SyncBase):
         self.assertEqual([], self.notices(), "late evidence is notified as the normal success, not a release notice")
 
     def test_late_evidence_needs_the_exact_local_mirror(self) -> None:
-        step, metadata = self.dispatched_hold()
+        step, _row = self.dispatched_hold()
         (self.sync_dir / step["display_filename"]).unlink()
         self.migrate()
-        with self.assertRaises(NativeRefusal) as refused:
-            self.release(step["intent_id"], {"mode": "LATE_EVIDENCE", "file": metadata}, "LATE_EVIDENCE_VERIFIED")
-        self.assertEqual("EG_NATIVE_DRIVE_READBACK_REQUIRED", refused.exception.support_ref)
+        self.assert_refused("EG_NATIVE_DRIVE_READBACK_REQUIRED", self.release, step["intent_id"], self.late_evidence(),
+                            "LATE_EVIDENCE_VERIFIED")
 
     def test_a_version_4_database_cannot_release(self) -> None:
         intent = self.named_conflict_hold()
@@ -643,7 +620,7 @@ class HoldReleaseTests(SyncBase):
         self.assertEqual("EG_V5_SCHEMA_REQUIRED", refused.exception.support_ref)
 
     def test_direct_sql_cannot_bypass_the_audit_or_the_proof(self) -> None:
-        step, _metadata = self.dispatched_hold()
+        step, _row = self.dispatched_hold()
         self.migrate()
         connection = sqlite3.connect(str(self.db), isolation_level=None)
         try:
@@ -659,7 +636,7 @@ class HoldReleaseTests(SyncBase):
                     (step["intent_id"], version, "PENDING", "OPERATOR_REVIEWED_NO_EFFECT", "x", "0" * 64, "r" * 36, "t"))
         finally:
             connection.close()
-        self.assertEqual("HOLD", self.state_of(step["intent_id"]))
+        self.assertEqual("HOLD", self.intent_state(step["intent_id"]))
 
     def test_audit_rows_are_append_only(self) -> None:
         intent = self.named_conflict_hold()
@@ -791,6 +768,17 @@ class HoldRecoveryMigrationTests(base.NativeBridgeBase):
 # ---------------------------------------------------------------------------
 
 
+# The manual backfill of October 2026 left this table beside the live state file. No code writes it any more,
+# but the switch and every later open still check that its history is there.
+BACKFILL_SCHEMA = """
+CREATE TABLE IF NOT EXISTS backfill (
+  display_key TEXT PRIMARY KEY, stream TEXT NOT NULL, display_filename TEXT NOT NULL, invoice_date TEXT NOT NULL,
+  sha256 TEXT NOT NULL, byte_size INTEGER NOT NULL, state TEXT NOT NULL, support_ref TEXT, drive_file_id TEXT,
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+"""
+
+
 class HoldRecoverySwitchTests(base.NativeBridgeBase):
     """The v4 -> v5 switch keeps the state filename, so the stores named after it keep their history."""
 
@@ -798,23 +786,23 @@ class HoldRecoverySwitchTests(base.NativeBridgeBase):
         """Both streams delivered and notified (two sends), with provenance and one backfill row."""
         self.acquire()
         self.host.drain()
-        from energygrid_bill_downloader.native_backfill import BackfillLedger, ledger_path
-
-        with BackfillLedger(ledger_path(self.cfg)) as ledger, ledger.write() as conn:
+        with contextlib.closing(sqlite3.connect(str(self.backfill_store()))) as conn, conn:
+            conn.executescript(BACKFILL_SCHEMA)
             conn.execute(
                 "INSERT INTO backfill (display_key, stream, display_filename, invoice_date, sha256, byte_size, state, "
                 "drive_file_id, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
                 ("jul 2026 - energygrid - eb bill - old.pdf", EB, "JUL 2026 - EnergyGrid - EB Bill - old.pdf",
                  "2026-07-01", "a" * 64, 10, "VERIFIED", "FILE_BACKFILL_SYNTHETIC_1", self.now_iso(), self.now_iso()))
 
+    def backfill_store(self) -> Path:
+        return self.db.with_name(self.db.stem + ".backfill.sqlite")
+
     def snapshot(self) -> dict:
         status = self.status()
-        from energygrid_bill_downloader.native_backfill import BackfillLedger, ledger_path
-
-        with BackfillLedger(ledger_path(self.cfg)) as ledger:
-            backfill = [(row["display_key"], row["state"]) for row in ledger.rows()]
+        with contextlib.closing(sqlite3.connect(str(self.backfill_store()))) as conn:
+            backfill = conn.execute("SELECT display_key, state FROM backfill ORDER BY display_key").fetchall()
         return {
-            "sent": len(self.host.sent), "drafts": len(self.host.drafts),
+            "sent": len(self.n8n.sent), "claims": len(self.n8n.claims),
             "effects": status["effects"], "gmail_used": status["ceiling"]["gmail_sends"]["used"],
             "notifications": status["notifications"]["counts"],
             "provenance": sorted(item["drive_upload"]["hash_provenance"]
@@ -832,7 +820,7 @@ class HoldRecoverySwitchTests(base.NativeBridgeBase):
         self.history()
         before = self.snapshot()
         self.assertEqual((2, 2, 2), (before["sent"], before["effects"]["gmail_dispatches"], before["gmail_used"]))
-        self.assertEqual([bridge.HASH_PROVIDER_READBACK] * 2, before["provenance"])
+        self.assertEqual([bridge.HASH_LOCAL_MIRROR] * 2, before["provenance"])
         result = self.switch()
         self.assertEqual("SWITCHED_V5", result["status"])
         with StateV4Store(self.db) as state:
@@ -844,7 +832,7 @@ class HoldRecoverySwitchTests(base.NativeBridgeBase):
         self.assertEqual(before, self.snapshot(), "notification, ceiling, provenance and backfill history unchanged")
         self.assertEqual("IDLE", self.next()["outcome"])
         self.host.drain()
-        self.assertEqual(before, self.snapshot(), "zero additional drafts, sends or uploads")
+        self.assertEqual(before, self.snapshot(), "zero additional sends or uploads")
         backup = self.db.with_name(result["v4_backup"])
         self.assertFalse(os.access(backup, os.W_OK), "the v4 backup is read-only")
         self.assertEqual(result["v4_sha256"], hashlib.sha256(backup.read_bytes()).hexdigest())
@@ -880,7 +868,7 @@ class HoldRecoverySwitchTests(base.NativeBridgeBase):
         with self.assertRaises(NativeRefusal) as refused:
             self.next()
         self.assertEqual("EG_V5_HISTORY_MISSING", refused.exception.support_ref)
-        self.assertEqual((before["sent"], before["drafts"]), (len(self.host.sent), len(self.host.drafts)))
+        self.assertEqual((before["sent"], before["claims"]), (len(self.n8n.sent), len(self.n8n.claims)))
 
     def test_a_journal_left_beside_a_store_does_not_block_later_runs(self) -> None:
         self.history()
@@ -963,7 +951,7 @@ class HoldRecoverySwitchTests(base.NativeBridgeBase):
 
     def test_a_sealed_upload_with_no_outcome_refuses_the_switch(self) -> None:
         self.acquire()
-        self.host.drive_step(self.next(), crash_after_seal=True)  # DISPATCHED with no outcome
+        self.host.seal(self.next()["intent_id"])  # DISPATCHED with no outcome
         source = self.db.read_bytes()
         with self.assertRaises(OfflineV4Error) as dispatched:
             self.switch()
@@ -994,7 +982,7 @@ class HoldRecoverySwitchTests(base.NativeBridgeBase):
         self.host.drain()
         labels = [(item["display_filename"], item["drive_upload"]["hash_provenance"])
                   for item in self.status()["streams"][EB]["invoices"]]
-        self.assertEqual([bridge.HASH_UNRECORDED, bridge.HASH_PROVIDER_READBACK], [label for _name, label in labels])
+        self.assertEqual([bridge.HASH_UNRECORDED, bridge.HASH_LOCAL_MIRROR], [label for _name, label in labels])
 
     def test_a_second_switch_and_a_held_lease_are_refused_without_leftovers(self) -> None:
         self.history()
@@ -1183,15 +1171,15 @@ class HoldRecoverySwitchTests(base.NativeBridgeBase):
         bridge.provenance_path(self.cfg).unlink()  # a pre-H-3 install: legitimately absent
         self.switch()
         self.acquire(self.adapters(self.NEWER))
-        self.host.drain()  # v5 records PROVIDER_READBACK provenance for the new upload
-        sent = len(self.host.sent)
+        self.host.drain()  # v5 records the provenance for the new upload
+        sent = len(self.n8n.sent)
         bridge.provenance_path(self.cfg).unlink()
         for command in (self.next, self.status):
             with self.assertRaises(NativeRefusal) as refused:
                 command()
             self.assertEqual("EG_V5_HISTORY_MISSING", refused.exception.support_ref)
         self.assertFalse(bridge.provenance_path(self.cfg).exists())
-        self.assertEqual(sent, len(self.host.sent))
+        self.assertEqual(sent, len(self.n8n.sent))
 
     def test_the_binding_rows_are_immutable_to_direct_sql(self) -> None:
         self.history()
@@ -1207,72 +1195,22 @@ class HoldRecoverySwitchTests(base.NativeBridgeBase):
         self.assertEqual("IDLE", self.next()["outcome"])
 
     def test_the_operator_cli_switches_and_rolls_back_under_the_same_filename(self) -> None:
-        import contextlib
         import io
 
         from energygrid_bill_downloader import native_cli
 
         self.history()
-        raw = {
-            "schema": bridge.NATIVE_CONFIG_SCHEMA, "mode": bridge.MODE_UAT_SYNTHETIC, "state_path": str(self.db),
-            "archive_root": str(self.root / "archive"), "named_archive_root": str(self.root / "bills"),
-            "temp_root": str(self.root / "temp"), "outbox_root": str(self.root / "outbox"),
-            "synthetic_root": str(self.root / "portal"),
-            "drive": {"account": "uat@example.com", "folder_ids": dict(base.FOLDERS), "mode": "NATIVE_UPLOAD"},
-            "gmail": {"account": base.SENDER, "to": [base.RECIPIENT], "subject_prefix": "EnergyGrid UAT",
-                      "attach_pdf": False},
-            "effect_ceiling": {"drive_uploads": self.ceilings[0], "gmail_sends": self.ceilings[1]},
-        }
-        config = self.root / "native.json"
-        config.write_text(json.dumps(raw), encoding="utf-8")
+        config = self.config_file()
 
-        def cli(*argv: str) -> tuple[int, dict]:
-            out = io.StringIO()
-            with contextlib.redirect_stdout(out):
-                code = native_cli.main(list(argv))
-            return code, json.loads(out.getvalue())
-
-        code, switched = cli("migrate-hold-recovery", "--config", str(config))
+        code, switched, _ = base.run_cli("migrate-hold-recovery", "--config", str(config))
         self.assertEqual((0, "SWITCHED_V5"), (code, switched["outcome"]))
-        code, status = cli("status", "--config", str(config))
+        code, status, _ = base.run_cli("status", "--config", str(config))
         self.assertEqual((0, 2), (code, status["effects"]["gmail_dispatches"]))
-        code, rolled = cli("migrate-hold-recovery", "--config", str(config),
-                           "--rollback", str(self.db.with_name(switched["v4_backup"])))
+        code, rolled, _ = base.run_cli("migrate-hold-recovery", "--config", str(config),
+                                       "--rollback", str(self.db.with_name(switched["v4_backup"])))
         self.assertEqual((0, "ROLLED_BACK_V4"), (code, rolled["outcome"]))
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             native_cli.build_parser().parse_args(["migrate-hold-recovery", "--config", str(config), "--dest", "x"])
-
-
-# ---------------------------------------------------------------------------
-# H-1: exact Gmail body
-# ---------------------------------------------------------------------------
-
-
-class ExactDraftBodyTests(base.NativeBridgeBase):
-    def notification_step(self) -> dict:
-        self.acquire()
-        return self.drive_until_notification()
-
-    def test_appended_or_prepended_text_is_refused(self) -> None:
-        for name, change in (("appended", lambda body: body + "\nP.S. click here"),
-                             ("prepended", lambda body: "Note\n" + body),
-                             ("inner", lambda body: body.replace("Google Drive:", "Google Drive (moved):"))):
-            with self.subTest(name=name):
-                self.setUp()
-                step = self.notification_step()
-                with self.assertRaises(NativeRefusal) as refused:
-                    self.host.notify_step(step, body=change(step["body"]))
-                self.assertEqual("EG_NATIVE_DRAFT_BODY_MISMATCH", refused.exception.support_ref)
-                self.tearDown()
-
-    def test_the_exact_body_with_gmail_link_wrapping_and_whitespace_passes(self) -> None:
-        step = self.notification_step()
-        nid = step["notification_id"]
-        draft_id = self.host.create_draft(step, body=step["body"].replace("\n", "\r\n  "))
-        self.notify(lambda store: notify.draft_evidence(
-            store, self.cfg, nid, draft_id, self.raw_file(draft_id, self.host.raw(draft_id, gmail_wraps_links=True))))
-        sealed = self.notify(lambda store: notify.seal(store, self.cfg, nid, draft_id, self.now_iso()))
-        self.assertEqual("SEALED", sealed["outcome"])
 
 
 # ---------------------------------------------------------------------------
@@ -1307,14 +1245,14 @@ class InvoiceTokenTests(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 
-class NativeUploadProvenanceTests(base.NativeBridgeBase):
-    def test_native_upload_is_labelled_provider_readback_and_old_receipts_are_not_relabelled(self) -> None:
+class HashProvenanceTests(base.NativeBridgeBase):
+    def test_a_filed_bill_is_labelled_local_mirror_and_old_receipts_are_not_relabelled(self) -> None:
         self.acquire()
         self.host.drain()
         with StateV4Store(self.db) as state:
             streams = bridge.status(state, self.cfg, self.tick())["streams"]
         methods = {row["drive_upload"]["hash_provenance"] for stream in streams.values() for row in stream["invoices"]}
-        self.assertEqual({bridge.HASH_PROVIDER_READBACK}, methods)
+        self.assertEqual({bridge.HASH_LOCAL_MIRROR}, methods)
         bridge.provenance_path(self.cfg).unlink()
         with StateV4Store(self.db) as state:
             streams = bridge.status(state, self.cfg, self.tick())["streams"]
@@ -1404,109 +1342,6 @@ class HttpsOnlyTests(unittest.TestCase):
             browser.write_text(json.dumps(raw), encoding="utf-8")
             with self.assertRaisesRegex(ConfigError, "https"):
                 native_cli._tenant_adapter(cfg.tenant_config_path)
-
-
-# ---------------------------------------------------------------------------
-# P-5: host policy templates
-# ---------------------------------------------------------------------------
-
-LOOP_SUBCOMMANDS = ("new-run", "wait", "acquire", "next", "status", "drive-seal", "drive-record", "drive-adopt",
-                    "notify-draft-evidence", "notify-seal", "notify-record")
-OPERATOR_SUBCOMMANDS = ("backfill-run", "backfill-record", "init-uat", "make-synthetic-fixture",
-                        "migrate-hold-recovery", "hold-release", "drive-readback")
-
-
-class HostPolicyTemplateTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self.settings = json.loads((NATIVE_HOST / "settings.template.json").read_text(encoding="utf-8"))
-        self.allow = self.settings["permissions"]["allow"]
-        self.deny = self.settings["permissions"]["deny"]
-
-    def test_unlisted_tools_are_refused_not_prompted(self) -> None:
-        self.assertEqual("dontAsk", self.settings["permissions"]["defaultMode"])
-
-    def test_launcher_rules_name_only_exact_loop_subcommands(self) -> None:
-        launcher_rules = [rule for rule in self.allow if rule.startswith("PowerShell(")]
-        for rule in launcher_rules:
-            match = re.fullmatch(r"PowerShell\(\{\{LAUNCHER\}\} ([a-z-]+)(?: --[a-z-]+ \*)?\)", rule)
-            self.assertIsNotNone(match, rule)
-            self.assertIn(match.group(1), LOOP_SUBCOMMANDS)
-        self.assertEqual(sorted(LOOP_SUBCOMMANDS), sorted(re.match(r"PowerShell\(\{\{LAUNCHER\}\} ([a-z-]+)", rule).group(1)
-                                                         for rule in launcher_rules))
-        self.assertNotIn("PowerShell({{LAUNCHER}} *)", self.allow)
-        self.assertFalse(any(rule in ("Bash", "PowerShell") or rule.startswith("Bash(") for rule in self.allow))
-
-    def test_operator_commands_and_drive_writes_are_explicitly_denied(self) -> None:
-        for sub in OPERATOR_SUBCOMMANDS:
-            self.assertIn(f"PowerShell({{{{LAUNCHER}}}} {sub} *)", self.deny)
-        for tool in ("create_file", "update_file", "copy_file", "trash_file", "download_file_content"):
-            self.assertIn(f"mcp__{{{{DRIVE_MCP}}}}__{tool}", self.deny)
-            self.assertNotIn(f"mcp__{{{{DRIVE_MCP}}}}__{tool}", self.allow)
-        self.assertIn("Bash", self.deny)
-
-    def test_templates_carry_no_private_values(self) -> None:
-        for path in NATIVE_HOST.iterdir():
-            text = path.read_text(encoding="utf-8")
-            with self.subTest(file=path.name):
-                self.assertIsNone(re.search(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[a-z]{2,}", text))
-                # Drive and Gmail ids look like long mixed-case alphanumeric tokens; placeholders do not.
-                for token in re.findall(r"[0-9A-Za-z_-]{25,}", text):
-                    self.assertFalse(re.search(r"[0-9]", token) and re.search(r"[A-Z]", token)
-                                     and re.search(r"[a-z]", token) and "__" not in token, token)
-                self.assertNotIn("C:\\XB", text)
-
-    def test_host_prompt_carries_the_exact_poll_and_the_new_outcomes(self) -> None:
-        prompt = (NATIVE_HOST / "host_prompt.template.md").read_text(encoding="utf-8")
-        for needle in ("Rule P1", "character for character", "AND parentId equal to EXPECT_PARENT",
-                       "2 or more exact matches: STOP", "exactly once", "DRIVE_RECONCILE_PENDING", "RETRY_LATER"):
-            self.assertIn(needle, prompt)
-        for sub in OPERATOR_SUBCOMMANDS:
-            self.assertNotIn(f"CLI `{sub}", prompt)
-
-
-@unittest.skipUnless(os.name == "nt", "the launcher is a Windows batch file")
-class LauncherTemplateTests(unittest.TestCase):
-    """The launcher refuses every non-loop subcommand before Python starts (exact, case-sensitive)."""
-
-    def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
-        root = Path(self._tmp.name)
-        text = (NATIVE_HOST / "egnative.cmd.template").read_text(encoding="ascii")
-        text = text.replace("{{EG_HOME}}", str(root)).replace("{{PINNED_COMMIT}}", "synthetic")
-        # Point the launcher at this interpreter and package so an admitted call really reaches the CLI.
-        text = text.replace('set "EG_PY=%EG_HOME%\\runtime\\venv\\Scripts\\python.exe"', f'set "EG_PY={sys.executable}"')
-        text = text.replace('set "EG_CODE=%EG_HOME%\\app\\synthetic\\energygrid-bill-downloader"',
-                            f'set "EG_CODE={PACKAGE_ROOT}"')
-        self.launcher = root / "egnative.cmd"
-        self.launcher.write_text(text.replace("\r\n", "\n").replace("\n", "\r\n"), encoding="ascii")
-
-    def tearDown(self) -> None:
-        self._tmp.cleanup()
-
-    def run_launcher(self, *args: str) -> subprocess.CompletedProcess:
-        return subprocess.run(["cmd.exe", "/d", "/c", str(self.launcher), *args], capture_output=True, text=True,
-                              timeout=120)
-
-    def test_operator_and_lookalike_subcommands_are_refused_before_python(self) -> None:
-        for sub in (*OPERATOR_SUBCOMMANDS, "Acquire", "STATUS", "acquire2", "", "--help", "backfill-run;next"):
-            with self.subTest(sub=sub):
-                completed = self.run_launcher(sub) if sub else self.run_launcher()
-                self.assertEqual(64, completed.returncode, completed.stdout)
-                self.assertIn("EG_HOST_SUBCOMMAND_DENIED", completed.stdout)
-                self.assertNotIn("EXIT=", completed.stdout)
-
-    def test_separator_smuggling_after_a_loop_subcommand_is_refused_by_the_cli(self) -> None:
-        # cmd splits `next;backfill-run` into two arguments: the launcher admits `next`, and the CLI's
-        # argument parser refuses the extra word before any command runs (exit 2, no effect).
-        completed = self.run_launcher("next;backfill-run")
-        self.assertIn("EXIT=2", completed.stdout)
-        self.assertNotIn('"command"', completed.stdout)
-
-    def test_a_loop_subcommand_reaches_the_cli(self) -> None:
-        completed = self.run_launcher("status")
-        self.assertIn("EXIT=", completed.stdout)
-        self.assertNotIn("EG_HOST_SUBCOMMAND_DENIED", completed.stdout)
-        self.assertIn('"command": "status"', completed.stdout)
 
 
 if __name__ == "__main__":

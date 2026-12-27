@@ -1,31 +1,27 @@
-"""Native Claude connector bridge for the EnergyGrid v4 Core (#226 V3 G1).
+"""The native Core of the EnergyGrid daily run on the v4 state (#226 V3 G1).
 
-The v4 Core cannot call the claude.ai Google Drive and Gmail connectors: only the
-Claude host can. This module is the deterministic half of a stepwise protocol in
-which the Core decides, seals and verifies, and the host performs exactly one
-native connector call per sealed dispatch.
+`native_daily` drives these steps; this module decides, writes and verifies.
 
 Core success for a stream is "archived and verified in Drive" (Web #226:6168033136).
 Email is optional owner feedback in native_notify.py and never gates Drive work.
 
-    acquire                                 portal -> archive -> admission -> named archive copy
-    next                                    plan one Drive step (or one notification); no seal
-    DRIVE  drive-seal   (precheck evidence) name free -> seal -> host create_file
-                                            one same-name file -> RECONCILE (no state change)
-           drive-readback (download base64) Core hashes what Drive returns
-           drive-record (create evidence)   metadata + readback -> VERIFIED, else REJECTED/UNKNOWN
-           drive-adopt  (existing file)     same name, exact bytes -> VERIFIED with no upload
+    acquire         portal -> archive -> admission -> named archive copy
+    next_step       plan one Drive step (or one notification); no seal
+    drive_seal      name free in a complete Drive listing -> seal -> write the synced file
+                    one same-name file -> RECONCILE (no state change)
+    drive_record    Google's SHA-256 + local mirror -> VERIFIED, else REJECTED or a later retry
+    drive_adopt     the existing same-name file, exact bytes -> VERIFIED with no upload
+    hold_release    operator only: one audited release of a held upload
 
-Drive modes: NATIVE_UPLOAD (the host sends the PDF as base64 through the native create_file tool)
-or LOCAL_SYNC (the Core writes the PDF into the folder that Google Drive for desktop syncs to the
-destination; no PDF bytes pass through the host, and the local mirror stands in for the readback).
+The Core writes the PDF into the folder that Google Drive for desktop syncs to the destination.
+Every Drive step names a listing that this Core recorded from Drive Verify (n8n); nothing a caller
+says about Drive is taken as evidence.
 
-Authority stays in SQLite (StateV4Store). Every write is lease-fenced. A seal is
-durable before the host is told to act, and the host acts only on the seal
-command's answer. A crash or a lost answer after a seal leaves DISPATCHED, which
-the next `acquire` or `next` turns into UNKNOWN; UNKNOWN is never resent and is
-resolved only by a late VERIFIED receipt with the exact archive SHA-256. Bridge
-files under the private outbox are evidence and payload staging, never authority.
+Authority stays in SQLite (StateV4Store). Every write is lease-fenced. A seal is durable
+before the file is written. A crash after a seal leaves DISPATCHED, which the next `acquire`
+or `next_step` turns into UNKNOWN; UNKNOWN is never written again and is resolved only by a late
+VERIFIED receipt with the exact archive SHA-256. Files under the private outbox are evidence,
+never authority.
 
 The module imports no network, Google or process code. The CLI builds the real
 portal adapters separately.
@@ -33,8 +29,6 @@ portal adapters separately.
 
 from __future__ import annotations
 
-import base64
-import binascii
 import contextlib
 import hashlib
 import json
@@ -88,28 +82,24 @@ class NativeRefusal(OfflineV4Error):
 # ---------------------------------------------------------------------------
 
 
-DRIVE_NATIVE_UPLOAD = "NATIVE_UPLOAD"
 DRIVE_LOCAL_SYNC = "LOCAL_SYNC"
 
 
 @dataclass(frozen=True)
 class NativeDriveSettings:
-    account: str = field(repr=False)
     folder_ids: dict[str, str] = field(repr=False)
-    mode: str = DRIVE_NATIVE_UPLOAD
-    # LOCAL_SYNC only: the local folder Google Drive for desktop keeps in sync with each stream's folder.
-    sync_folders: dict[str, Path] | None = field(default=None, repr=False)
+    # The local folder Google Drive for desktop keeps in sync with each stream's folder.
+    sync_folders: dict[str, Path] = field(repr=False)
 
 
 @dataclass(frozen=True)
 class NativeGmailSettings:
     """Owner notifications. `account` is the expected sender (the account's default send-as address);
-    `to` is exactly one private recipient. A PDF attachment is optional and always byte-checked."""
+    `to` is exactly one private recipient. The email never carries the PDF."""
 
     account: str = field(repr=False)
     to: tuple[str, ...] = field(repr=False)
     subject_prefix: str = field(repr=False)
-    attach_pdf: bool = False
 
 
 DAILY_SCHEMA = "energygrid.native_daily.v1"
@@ -118,9 +108,9 @@ _HEADER_NAME_RE = re.compile(r"X-[A-Za-z0-9-]{1,60}", re.ASCII)
 
 @dataclass(frozen=True)
 class NativeDailySettings:
-    """The Claude-free daily run (docs/native_daily_claude_free.md section 2). n8n is on 127.0.0.1;
+    """The daily run (docs/native_daily_claude_free.md section 2). n8n is on 127.0.0.1;
     the webhook paths are fixed in n8n_loopback. The token file holds the existing monitor Header Auth
-    value (C1: one host principal, one credential)."""
+    value (C1)."""
 
     runs_root: Path = field(repr=False)
     drive_reader_account: str = field(repr=False)
@@ -155,7 +145,7 @@ class NativeConfig:
     ceiling_period_days: int | None = None
     # UAT_PORTAL only, optional: the private Tenant Bill source config (tenant_source.py). Absent = UNBOUND.
     tenant_config_path: Path | None = field(default=None, repr=False)
-    # Optional: the Claude-free daily run. Present = Google-side SHA-256 verification is required.
+    # The daily run. Only the commands that never touch Drive (init-uat, acquire, status) work without it.
     daily: NativeDailySettings | None = field(default=None, repr=False)
 
 
@@ -213,7 +203,7 @@ def load_native_config(raw: Any, *, checkout_root: Path | tuple[Path, ...] | Non
     if type(raw) is not dict or raw.get("schema") != NATIVE_CONFIG_SCHEMA:
         raise ConfigError("native config schema is invalid")
     mode = raw.get("mode")
-    # `daily` is optional in both modes: present selects the Claude-free daily run (n8n verification).
+    # `daily` is optional in both modes: only the commands that never touch Drive work without it.
     common = common | ({"daily"} & set(raw)) if type(raw) is dict else common
     if mode == MODE_UAT_SYNTHETIC:
         data = _closed(raw, common | {"synthetic_root"}, "native config")
@@ -229,13 +219,10 @@ def load_native_config(raw: Any, *, checkout_root: Path | tuple[Path, ...] | Non
     named = paths["named_archive_root"].resolve(strict=False)
     if internal == named or internal in named.parents or named in internal.parents:
         raise ConfigError("named_archive_root must be separate from archive_root")
-    drive_mode = data["drive"].get("mode") if type(data["drive"]) is dict else None
-    if drive_mode == DRIVE_LOCAL_SYNC:
-        drive_raw = _closed(data["drive"], {"account", "folder_ids", "mode", "sync_folders"}, "drive")
-    elif drive_mode == DRIVE_NATIVE_UPLOAD:
-        drive_raw = _closed(data["drive"], {"account", "folder_ids", "mode"}, "drive")
-    else:
-        raise ConfigError("drive.mode must be NATIVE_UPLOAD or LOCAL_SYNC")
+    drive_raw = _closed(data["drive"], {"account", "folder_ids", "mode", "sync_folders"}, "drive")
+    if drive_raw["mode"] != DRIVE_LOCAL_SYNC:
+        raise ConfigError("drive.mode must be LOCAL_SYNC")
+    _email(drive_raw["account"], "drive.account")  # for whoever reads the config: the owner of the Drive folder
     folders_raw = _closed(drive_raw["folder_ids"], {"EB_BILL", "TENANT_BILL"}, "drive.folder_ids")
     folders: dict[str, str] = {}
     for stream, folder in folders_raw.items():
@@ -243,24 +230,21 @@ def load_native_config(raw: Any, *, checkout_root: Path | tuple[Path, ...] | Non
             raise ConfigError(f"drive.folder_ids.{stream} is invalid")
         folders[stream] = folder
     # Both streams may share one flat folder (Web #226:6168238127); the precheck guards name collisions.
-    sync_folders = None
-    if drive_mode == DRIVE_LOCAL_SYNC:
-        sync_raw = _closed(drive_raw["sync_folders"], {"EB_BILL", "TENANT_BILL"}, "drive.sync_folders")
-        sync_folders = {stream: _private_path(value, f"drive.sync_folders.{stream}", checkout_root)
-                        for stream, value in sync_raw.items()}
-        same_folder = folders["EB_BILL"] == folders["TENANT_BILL"]
-        same_sync = sync_folders["EB_BILL"].resolve(strict=False) == sync_folders["TENANT_BILL"].resolve(strict=False)
-        if same_folder != same_sync:
-            raise ConfigError("drive.sync_folders must map one to one onto drive.folder_ids")
+    sync_raw = _closed(drive_raw["sync_folders"], {"EB_BILL", "TENANT_BILL"}, "drive.sync_folders")
+    sync_folders = {stream: _private_path(value, f"drive.sync_folders.{stream}", checkout_root)
+                    for stream, value in sync_raw.items()}
+    same_folder = folders["EB_BILL"] == folders["TENANT_BILL"]
+    same_sync = sync_folders["EB_BILL"].resolve(strict=False) == sync_folders["TENANT_BILL"].resolve(strict=False)
+    if same_folder != same_sync:
+        raise ConfigError("drive.sync_folders must map one to one onto drive.folder_ids")
     gmail_raw = _closed(data["gmail"], {"account", "to", "subject_prefix", "attach_pdf"}, "gmail")
     to = gmail_raw["to"]
     if type(to) is not list or len(to) != 1:
         raise ConfigError("gmail.to must list exactly one recipient")
     recipients = tuple(_email(item, "gmail.to") for item in to)
     subject_prefix = _text(gmail_raw["subject_prefix"], "gmail.subject_prefix", max_length=60)
-    attach_pdf = gmail_raw["attach_pdf"]
-    if type(attach_pdf) is not bool:
-        raise ConfigError("gmail.attach_pdf must be true or false")
+    if gmail_raw["attach_pdf"] is not False:
+        raise ConfigError("gmail.attach_pdf must be false")
     ceiling_raw = data["effect_ceiling"]
     ceiling_mode = ceiling_raw.get("mode", CEILING_LIFETIME) if type(ceiling_raw) is dict else None
     if ceiling_mode == CEILING_PER_PERIOD:
@@ -284,20 +268,14 @@ def load_native_config(raw: Any, *, checkout_root: Path | tuple[Path, ...] | Non
     daily = None
     if "daily" in data:
         daily = _daily_settings(data["daily"], checkout_root)
-        # One fixed Drive Verify folder and a Core-written synced copy (section 2 of the daily doc).
-        if drive_mode != DRIVE_LOCAL_SYNC:
-            raise ConfigError("daily needs drive.mode LOCAL_SYNC")
+        # Drive Verify lists one fixed folder (section 2 of the daily doc).
         if folders["EB_BILL"] != folders["TENANT_BILL"]:
             raise ConfigError("daily needs one Drive folder for both streams")
-        if attach_pdf:
-            raise ConfigError("daily needs gmail.attach_pdf false")
     return NativeConfig(
         mode=mode,
-        drive=NativeDriveSettings(account=_email(drive_raw["account"], "drive.account"), folder_ids=folders,
-                                  mode=drive_mode, sync_folders=sync_folders),
+        drive=NativeDriveSettings(folder_ids=folders, sync_folders=sync_folders),
         gmail=NativeGmailSettings(
             account=_email(gmail_raw["account"], "gmail.account"), to=recipients, subject_prefix=subject_prefix,
-            attach_pdf=attach_pdf,
         ),
         max_drive_uploads=_ceiling(ceiling["drive_uploads"], "effect_ceiling.drive_uploads"),
         max_gmail_sends=_ceiling(ceiling["gmail_sends"], "effect_ceiling.gmail_sends"),
@@ -479,15 +457,6 @@ def _session(state, now_ms: int, cfg: NativeConfig) -> Iterator[None]:
         state.release_lease(OWNER_TOKEN)
 
 
-def _other_title(match: Any, title: str) -> bool:
-    """True only for a well-formed precheck match that names a different file (case-insensitive)."""
-    from .naming import display_key
-
-    if type(match) is not dict or type(match.get("title")) is not str or not match["title"]:
-        return False
-    return display_key(match["title"]) != display_key(title)
-
-
 def _check_intent_id(intent_id: Any) -> str:
     if type(intent_id) is not str or not _INTENT_ID_RE.fullmatch(intent_id):
         raise NativeRefusal("EG_NATIVE_INTENT_ID_INVALID")
@@ -500,15 +469,6 @@ def _outbox(cfg: NativeConfig) -> Path:
     return cfg.outbox_root
 
 
-def _write_atomic(path: Path, data: bytes) -> None:
-    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
-    with open(temporary, "xb") as handle:
-        handle.write(data)
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(temporary, path)
-
-
 def _write_json_once(path: Path, document: dict) -> None:
     """Write-once evidence: an existing file is never replaced."""
     with open(path, "x", encoding="utf-8") as handle:
@@ -518,22 +478,15 @@ def _write_json_once(path: Path, document: dict) -> None:
         os.fsync(handle.fileno())
 
 
-def _read_json(path: Path) -> dict | None:
+def load_evidence(path: Path) -> dict:
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return None
+        raise NativeRefusal("EG_NATIVE_EVIDENCE_MISSING") from None
     except (OSError, ValueError):
-        raise NativeRefusal("EG_NATIVE_EVIDENCE_UNREADABLE")
+        raise NativeRefusal("EG_NATIVE_EVIDENCE_UNREADABLE") from None
     if type(value) is not dict:
         raise NativeRefusal("EG_NATIVE_EVIDENCE_UNREADABLE")
-    return value
-
-
-def load_evidence(path: Path) -> dict:
-    value = _read_json(path)
-    if value is None:
-        raise NativeRefusal("EG_NATIVE_EVIDENCE_MISSING")
     return value
 
 
@@ -578,16 +531,14 @@ def _archive_matches(cfg: NativeConfig, invoice: dict) -> bool:
 
 
 def reconcile_candidate(state, cfg: NativeConfig, stream: str) -> tuple[dict, dict] | None:
-    """P-3: the head-of-stream LOCAL_SYNC Drive intent that was sealed but never recorded, if it can be
+    """P-3: the head-of-stream Drive intent that was sealed but never recorded, if it can be
     reconciled read-only: DISPATCHED or UNKNOWN, a sealed dispatch row, archive bytes still equal to
     the Core hash, and the local mirror holding exactly those bytes. Reads only.
 
     Only the oldest unresolved invoice of the stream is considered (FIFO), so a HOLD ahead of it is
-    never skipped. The host then runs the exact Drive poll (rule P1) and a late `drive-record`; nothing
-    is re-sealed, rewritten, re-uploaded or re-sent.
+    never skipped. The daily run then waits for the file in Drive and records it late; nothing is
+    re-sealed, rewritten, re-uploaded or re-sent.
     """
-    if cfg.drive.mode != DRIVE_LOCAL_SYNC:
-        return None
     for invoice in state.invoices_for_stream(stream):
         drive = state.intents_for_invoice(invoice["invoice_key"])["DRIVE_UPLOAD"]
         if drive["state"] == "VERIFIED":
@@ -639,7 +590,6 @@ def _named_archive_state(cfg: NativeConfig, invoice: dict) -> str:
 
 
 def sync_path(cfg: NativeConfig, invoice: dict) -> Path:
-    assert cfg.drive.sync_folders is not None
     return cfg.drive.sync_folders[invoice["stream"]] / invoice["display_filename"]
 
 
@@ -657,7 +607,7 @@ def _file_state(path: Path, invoice: dict) -> str:
 
 
 def _local_mirror_verdict(cfg: NativeConfig, invoice: dict) -> bool | None:
-    """LOCAL_SYNC: the Drive file's local mirror holds the exact archive bytes (True), other bytes
+    """The Drive file's local mirror holds the exact archive bytes (True), other bytes
     (False), or is not there yet (None). Drive for desktop serves it from the synced copy."""
     state = _file_state(sync_path(cfg, invoice), invoice)
     return None if state == "MISSING" else state == "PRESENT"
@@ -669,7 +619,7 @@ _STAGE_NAME_RE = re.compile(r"\.eg-stage-[0-9a-f]{32}\.part", re.ASCII)
 
 
 def sync_folder_problem(folder: Path) -> str | None:
-    """None when a LOCAL_SYNC folder can be written now; otherwise a closed reference. Reads only.
+    """None when a synced folder can be written now; otherwise a closed reference. Reads only.
 
     Absent (Drive for desktop not mounted), not a directory, or containing a reparse point in its
     path: no seal may happen (P-2), and nothing is ever written outside the configured folder.
@@ -689,7 +639,7 @@ def sync_folder_problem(folder: Path) -> str | None:
 def clean_stale_stages(folder: Path) -> int:
     """Remove staging files a crashed run left behind. Only exact Core staging names are touched.
 
-    Callers hold the v4 lease (or the backfill lease), so no live writer owns one of these files.
+    Callers hold the v4 lease, so no live writer owns one of these files.
     """
     removed = 0
     try:
@@ -733,7 +683,7 @@ def publish_staged(folder: Path, name: str, payload: bytes) -> None:
 
 
 def _write_sync_file(cfg: NativeConfig, invoice: dict, payload: bytes) -> bool:
-    """LOCAL_SYNC: publish the file once in the synced folder (staged, atomic, never overwrite)."""
+    """Publish the file once in the synced folder (staged, atomic, never overwrite)."""
     path = sync_path(cfg, invoice)
     try:
         publish_staged(path.parent, path.name, payload)
@@ -812,15 +762,8 @@ def _check_ceiling(state, cfg: NativeConfig, action: str, now_ms: int) -> None:
         raise NativeRefusal("EG_NATIVE_EFFECT_CEILING_REACHED")
 
 
-def drive_title_query(folder_id: str, title: str) -> str:
-    """The exact Drive search query for the precheck. String values are single-quoted with
-    backslash and quote escaped, so a title containing an apostrophe cannot break the query."""
-    escaped = title.replace("\\", "\\\\").replace("'", "\\'")
-    return f"parentId = '{folder_id}' and title = '{escaped}'"
-
-
 def verified_drive_file_id(state, invoice: dict) -> str | None:
-    """The file id of the invoice's VERIFIED Drive upload, from the Core receipt, never from host text."""
+    """The file id of the invoice's VERIFIED Drive upload, from the Core receipt."""
     drive_intent = state.intents_for_invoice(invoice["invoice_key"])["DRIVE_UPLOAD"]
     if drive_intent["state"] != "VERIFIED":
         return None
@@ -829,23 +772,6 @@ def verified_drive_file_id(state, invoice: dict) -> str | None:
         return None
     file_id = reference[len("gdrive:"):]
     return file_id if _PROVIDER_ID_RE.fullmatch(file_id) else None
-
-
-def _archive_payload(state, cfg: NativeConfig, invoice_key: str) -> bytes | None:
-    """Exact archive bytes of an admitted invoice for a notification attachment, or None. Reads only."""
-    for stream in STREAM_LABELS:
-        for invoice in state.invoices_for_stream(stream):
-            if invoice["invoice_key"] != invoice_key:
-                continue
-            try:
-                path = cfg.archive_root / invoice["archive_relpath"]
-                ensure_no_reparse_components(path)
-                payload = path.read_bytes()
-            except (AppError, OSError):
-                return None
-            same = hashlib.sha256(payload).hexdigest() == invoice["sha256"] and len(payload) == invoice["byte_size"]
-            return payload if same else None
-    return None
 
 
 def _notification_store(cfg: NativeConfig):
@@ -865,14 +791,14 @@ def _sweep_notifications(state, cfg: NativeConfig, now_iso: str) -> None:
 # ---------------------------------------------------------------------------
 # Hash provenance (H-3)
 #
-# A Drive receipt's provider_sha256 must equal the Core hash for a VERIFIED state (v4 trigger). In
-# LOCAL_SYNC that value comes from the synced local mirror, not from bytes Drive returned. This
-# bridge-owned, append-only store says which method produced each verification. Receipts recorded
-# before it existed are reported as UNRECORDED_LEGACY and are never relabelled.
+# A Drive receipt's provider_sha256 must equal the Core hash for a VERIFIED state (v4 trigger). That
+# value comes from the synced local mirror, not from bytes Drive returned. This Core-owned,
+# append-only store says which method produced each verification. The schema also allows the method
+# of the first test uploads (PROVIDER_READBACK_SHA256): those rows stay readable, no code writes it.
+# Receipts recorded before the store existed are reported as UNRECORDED_LEGACY and never relabelled.
 # ---------------------------------------------------------------------------
 
 HASH_LOCAL_MIRROR = "LOCAL_MIRROR_SHA256"
-HASH_PROVIDER_READBACK = "PROVIDER_READBACK_SHA256"
 HASH_UNRECORDED = "UNRECORDED_LEGACY"
 _PROVENANCE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS drive_hash_provenance (
@@ -964,14 +890,15 @@ def hash_provenance(cfg: NativeConfig | None, intent_id: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Google-side verification for the Claude-free daily run (C2, C3)
+# Google-side verification (C2, C3)
 #
 # Drive Verify (n8n) lists the one fixed folder completely and returns Google's own metadata,
 # including sha256Checksum. The Core alone decides: a listing is recorded write-once (outbox file
-# plus a digest row) and later steps name it by nonce, so no step trusts host-written evidence.
+# plus a digest row) and every Drive step names it by nonce, so no step trusts a caller's word.
 # VERIFIED needs Google's SHA-256 equal to the Core hash plus the exact local mirror; md5 or size
-# alone never verify. Once a state has run with `daily`, the policy is latched in the provenance
-# store and every config that opens the state must verify remotely.
+# alone never verify. This code has no other way to file a bill. An older installed copy has one, so
+# the daily run still latches the policy in the provenance store: such a copy, pointed at this state
+# again, refuses to file a bill without Google's SHA-256.
 # ---------------------------------------------------------------------------
 
 REMOTE_POLICY = "GOOGLE_SHA256_REQUIRED"
@@ -1002,27 +929,15 @@ def remote_policy_latched(cfg: NativeConfig) -> bool:
         return connection.execute("SELECT 1 FROM remote_verify_policy WHERE policy=?", (REMOTE_POLICY,)).fetchone() is not None
 
 
-def remote_required(cfg: NativeConfig) -> bool:
-    """Google-side verification is required: the config has `daily`, or the state was latched by it."""
-    return cfg.daily is not None or remote_policy_latched(cfg)
-
-
 def latch_remote_policy(cfg: NativeConfig, now_iso: str) -> None:
-    """Write-once: from now on this state needs Google-side verification under every config."""
+    """Write-once: an older installed copy also needs Google-side verification on this state from now on."""
     with _provenance(cfg, create=True) as connection:
         connection.execute("INSERT OR IGNORE INTO remote_verify_policy (policy, latched_at) VALUES (?,?)",
                            (REMOTE_POLICY, now_iso))
 
 
-def _require_classic(cfg: NativeConfig, support_ref: str) -> None:
-    """Refuse a host-attested (Claude bridge) command once Google-side verification is required."""
-    if remote_required(cfg):
-        raise NativeRefusal(support_ref)
-
-
 def _daily_folder(cfg: NativeConfig) -> str:
-    # load_native_config guarantees one folder for both streams when `daily` is set; a latched state
-    # opened by another config must still name one folder.
+    # load_native_config guarantees one folder for both streams when `daily` is set.
     folders = set(cfg.drive.folder_ids.values())
     if len(folders) != 1:
         raise NativeRefusal("EG_DRIVE_REMOTE_FOLDER_NOT_SINGLE")
@@ -1136,11 +1051,8 @@ def remote_verdict(cfg: NativeConfig, invoice: dict, item: dict) -> str:
 
 def _listing_evidence(cfg: NativeConfig, evidence: dict, keys: set[str], folder: str, *, now_ms: int,
                       not_before_iso: str | None = None) -> dict:
-    """The recorded listing named by remote-mode evidence. Fresh for a precheck or adoption; obtained at or
-    after the seal for a record or late release."""
-    if cfg.drive.mode != DRIVE_LOCAL_SYNC:
-        # Google-side verification is defined for the Core-written synced copy only.
-        raise NativeRefusal("EG_DRIVE_REMOTE_NEEDS_LOCAL_SYNC")
+    """The recorded listing named by the evidence, which has exactly `keys`. Fresh for a precheck or adoption;
+    obtained at or after the seal for a record or late release."""
     if type(evidence) is not dict or set(evidence) != keys:
         raise NativeRefusal("EG_DRIVE_REMOTE_VERIFY_REQUIRED")
     listing = load_remote_listing(cfg, evidence.get("listing_nonce"))
@@ -1205,10 +1117,12 @@ _HISTORY_QUERIES = {
 
 
 def history_paths(cfg: NativeConfig) -> dict[str, Path]:
-    from .native_backfill import ledger_path
     from .native_notify import store_path
 
-    return {"NOTIFICATIONS": store_path(cfg), "PROVENANCE": provenance_path(cfg), "BACKFILL": ledger_path(cfg)}
+    # BACKFILL: the ledger of the one manual backfill of older bills. No code writes it any more; its
+    # history was bound at the switch, so it must still be there.
+    backfill = cfg.state_path.with_name(cfg.state_path.stem + ".backfill.sqlite")
+    return {"NOTIFICATIONS": store_path(cfg), "PROVENANCE": provenance_path(cfg), "BACKFILL": backfill}
 
 
 @contextlib.contextmanager
@@ -1325,10 +1239,6 @@ def verify_history(state, cfg: NativeConfig) -> None:
             raise NativeRefusal("EG_V5_HISTORY_MISSING")
 
 
-def _payload_path(cfg: NativeConfig, intent_id: str) -> Path:
-    return _outbox(cfg) / f"{intent_id}.pdf.b64"
-
-
 def _result(command: str, outcome: str, exit_code: int, **fields: Any) -> dict:
     return {"schema": NATIVE_RESULT_SCHEMA, "command": command, "outcome": outcome, "exit_code": exit_code, **fields}
 
@@ -1421,29 +1331,20 @@ def next_step(state, cfg: NativeConfig, *, run_id: str, now_ms: int, plan_notifi
                 return _result("next", outcome if outcome == "HOLD" else "RETRY_LATER",
                                EXIT_HOLD if outcome == "HOLD" else EXIT_RETRY, run_id=run_id, intent_id=intent_id,
                                stream=stream, support_ref=reference)
-            extra: dict[str, Any] = {"drive_mode": cfg.drive.mode}
-            if cfg.drive.mode == DRIVE_LOCAL_SYNC:
-                problem = sync_folder_problem(cfg.drive.sync_folders[stream])
-                if problem is not None:
-                    # P-2: do not send the host to a precheck it cannot complete. No state change.
-                    return _result("next", "RETRY_LATER", EXIT_RETRY, run_id=run_id, intent_id=intent_id,
-                                   stream=stream, support_ref=problem)
-            if cfg.drive.mode == DRIVE_NATIVE_UPLOAD:
-                payload_path = _payload_path(cfg, intent_id)
-                _write_atomic(payload_path, base64.b64encode(payload))
-                extra["payload_base64_path"] = str(payload_path)
+            problem = sync_folder_problem(cfg.drive.sync_folders[stream])
+            if problem is not None:
+                # P-2: no precheck that cannot be completed. No state change.
+                return _result("next", "RETRY_LATER", EXIT_RETRY, run_id=run_id, intent_id=intent_id,
+                               stream=stream, support_ref=problem)
             state.set_cursor(stream, now_iso=now_iso)
-            folder = cfg.drive.folder_ids[stream]
             return _result(
                 "next", "DRIVE_PRECHECK", EXIT_OK, run_id=run_id, recovered_unknown=recovered, intent_id=intent_id,
-                stream=stream, display_filename=invoice["display_filename"], byte_size=invoice["byte_size"],
-                sha256=invoice["sha256"], drive_account=cfg.drive.account, folder_id=folder,
-                precheck_query=drive_title_query(folder, invoice["display_filename"]), **extra,
+                stream=stream, display_filename=invoice["display_filename"],
             )
         packet = None
         if plan_notifications:
             with _notification_store(cfg) as store:
-                packet = native_notify.plan(store, cfg, lambda key: _archive_payload(state, cfg, key), now_iso)
+                packet = native_notify.plan(store, cfg, now_iso)
         reconcile = None
         for stream in _v4_rotated(V4_STREAMS, state.cursor()):
             found = reconcile_candidate(state, cfg, stream)
@@ -1455,12 +1356,9 @@ def next_step(state, cfg: NativeConfig, *, run_id: str, now_ms: int, plan_notifi
         return _result("next", "NOTIFY_DRAFT", EXIT_OK, **common, **{k: v for k, v in packet.items() if k != "outcome"})
     if reconcile is not None:
         stream, invoice, intent = reconcile
-        folder = cfg.drive.folder_ids[stream]
         return _result(
             "next", "DRIVE_RECONCILE_PENDING", EXIT_OK, **common, intent_id=intent["intent_id"], stream=stream,
-            intent_state=intent["state"], display_filename=invoice["display_filename"], folder_id=folder,
-            precheck_query=drive_title_query(folder, invoice["display_filename"]),
-            await_file={"title": invoice["display_filename"], "parentId": folder, "fileSize": str(invoice["byte_size"])},
+            intent_state=intent["state"], display_filename=invoice["display_filename"],
         )
     if stepping:
         outcome = "CEILING_REACHED"
@@ -1472,28 +1370,18 @@ def next_step(state, cfg: NativeConfig, *, run_id: str, now_ms: int, plan_notifi
 
 
 def drive_seal(state, cfg: NativeConfig, intent_id: str, evidence: dict, *, run_id: str, now_ms: int) -> dict:
-    """Seal one Drive upload after a complete name-occupancy precheck of the configured folder.
+    """Seal one Drive upload and write its file, after a complete listing shows that the name is free.
 
-    evidence: {"folder_id": <id searched>, "title": <title searched>, "query": <the exact precheck_query
-               from `next`>, "complete": true, "matches": [{"id": ..., "title": ..., "parentId": ...}, ...]}
-    When Google-side verification is required: {"listing_nonce": <a fresh listing this Core recorded>}.
+    evidence: {"listing_nonce": <a fresh listing this Core recorded>}.
     """
     intent_id = _check_intent_id(intent_id)
     now_iso = _iso(now_ms)
     with _session(state, now_ms, cfg):
         _intent, invoice = _current_step(state, intent_id, "DRIVE_UPLOAD")
         folder = cfg.drive.folder_ids[invoice["stream"]]
-        if remote_required(cfg):
-            # C3: occupancy from a complete fixed-folder listing; the Core alone applies the name rules.
-            listing = _listing_evidence(cfg, evidence, {"listing_nonce"}, folder, now_ms=now_ms)
-            matches = [{"id": item["id"], "title": item["name"], "parentId": folder}
-                       for item in name_occupants(listing, invoice["display_filename"])]
-        else:
-            matches = evidence.get("matches")
-            if (evidence.get("folder_id") != folder or evidence.get("title") != invoice["display_filename"]
-                    or evidence.get("query") != drive_title_query(folder, invoice["display_filename"])
-                    or evidence.get("complete") is not True or type(matches) is not list):
-                raise NativeRefusal("EG_NATIVE_PRECHECK_EVIDENCE_INVALID")
+        # C3: occupancy from a complete fixed-folder listing; the Core alone applies the name rules.
+        listing = _listing_evidence(cfg, evidence, {"listing_nonce"}, folder, now_ms=now_ms)
+        occupants = name_occupants(listing, invoice["display_filename"])
         _check_ceiling(state, cfg, "DRIVE_UPLOAD", now_ms)
         payload = _verified_payload(state, cfg, intent_id, invoice, run_id, now_iso)
         if payload is None:
@@ -1504,107 +1392,36 @@ def drive_seal(state, cfg: NativeConfig, intent_id: str, evidence: dict, *, run_
             raise NativeRefusal(reference)
         if outcome == "HOLD":
             return _result("drive-seal", "HOLD", EXIT_HOLD, intent_id=intent_id, support_ref=reference)
-        # Drive's `title =` search is not exact: it also returns other files that share words with the
-        # name (observed live: the EB bill for the Tenant bill's query). Only a well-formed match whose
-        # title differs from this name is ignored; an equal name in any letter case, or a malformed
-        # match, still occupies the name.
-        matches = [match for match in matches if not _other_title(match, invoice["display_filename"])]
-        if len(matches) == 1 and type(matches[0]) is dict and type(matches[0].get("id")) is str \
-                and _PROVIDER_ID_RE.fullmatch(matches[0]["id"]):
-            # A file with this exact name already exists (for example filed by hand). Never overwrite or
-            # duplicate: the host downloads it and the Core adopts it only if the bytes are identical.
-            return _result("drive-seal", "RECONCILE", EXIT_OK, intent_id=intent_id, reconcile_file_id=matches[0]["id"])
-        if matches:
-            # Several same-name files, or an unusable match: never overwrite or guess. An operator decides.
+        if len(occupants) == 1:
+            # A file with this name already exists (for example filed by hand). Never overwrite or
+            # duplicate: drive_adopt takes it only if the bytes are identical.
+            return _result("drive-seal", "RECONCILE", EXIT_OK, intent_id=intent_id)
+        if occupants:
+            # Several same-name files: never overwrite or guess. An operator decides.
             state.hold_pending(intent_id, support_ref="EG_NATIVE_DRIVE_NAME_OCCUPIED", run_id=run_id, now_iso=now_iso)
             return _result("drive-seal", "HOLD", EXIT_HOLD, intent_id=intent_id,
                            support_ref="EG_NATIVE_DRIVE_NAME_OCCUPIED")
-        if cfg.drive.mode == DRIVE_LOCAL_SYNC:
-            folder_path = cfg.drive.sync_folders[invoice["stream"]]
-            problem = sync_folder_problem(folder_path)
-            if problem is not None:
-                # P-2: Drive for desktop not mounted (or the path is unsafe). No seal, no effect, no HOLD.
-                return _result("drive-seal", "RETRY_LATER", EXIT_RETRY, intent_id=intent_id, support_ref=problem)
-            clean_stale_stages(folder_path)
-            if _local_mirror_verdict(cfg, invoice) is False:
-                # A different local file already has this name: never overwrite it.
-                state.hold_pending(intent_id, support_ref="EG_NATIVE_DRIVE_NAME_OCCUPIED", run_id=run_id,
-                                   now_iso=now_iso)
-                return _result("drive-seal", "HOLD", EXIT_HOLD, intent_id=intent_id,
-                               support_ref="EG_NATIVE_DRIVE_NAME_OCCUPIED")
-            state.assert_lease_held()
-            state.seal_dispatch(intent_id, run_id=run_id, now_iso=now_iso)
-            if not _write_sync_file(cfg, invoice, payload):
-                # Sealed but nothing was written for Drive to pick up: fail closed, never retried.
-                result = state.record_receipt(intent_id, outcome="REJECTED", provider_ref="gdrive:sync-write-failed",
-                                              provider_sha256="", run_id=run_id, now_iso=now_iso)
-                _sweep_notifications(state, cfg, now_iso)
-                return _result("drive-seal", result, EXIT_HOLD, intent_id=intent_id,
-                               support_ref="EG_NATIVE_DRIVE_SYNC_WRITE_FAILED")
-            return _result("drive-seal", "SEALED", EXIT_OK, intent_id=intent_id, sync_written=True,
-                           await_file={"title": invoice["display_filename"], "parentId": folder,
-                                       "fileSize": str(invoice["byte_size"])})
-        payload_path = _payload_path(cfg, intent_id)
-        _write_atomic(payload_path, base64.b64encode(payload))
+        folder_path = cfg.drive.sync_folders[invoice["stream"]]
+        problem = sync_folder_problem(folder_path)
+        if problem is not None:
+            # P-2: Drive for desktop not mounted (or the path is unsafe). No seal, no effect, no HOLD.
+            return _result("drive-seal", "RETRY_LATER", EXIT_RETRY, intent_id=intent_id, support_ref=problem)
+        clean_stale_stages(folder_path)
+        if _local_mirror_verdict(cfg, invoice) is False:
+            # A different local file already has this name: never overwrite it.
+            state.hold_pending(intent_id, support_ref="EG_NATIVE_DRIVE_NAME_OCCUPIED", run_id=run_id, now_iso=now_iso)
+            return _result("drive-seal", "HOLD", EXIT_HOLD, intent_id=intent_id,
+                           support_ref="EG_NATIVE_DRIVE_NAME_OCCUPIED")
         state.assert_lease_held()
         state.seal_dispatch(intent_id, run_id=run_id, now_iso=now_iso)
-    return _result(
-        "drive-seal", "SEALED", EXIT_OK, intent_id=intent_id,
-        create_file={
-            "title": invoice["display_filename"], "parentId": folder, "contentMimeType": PDF_MIME,
-            "disableConversionToGoogleType": True, "base64Content_path": str(payload_path),
-        },
-    )
-
-
-def _readback(state, cfg: NativeConfig, intent_id: str, kind: str, provider_id: str, encoded_path: Path) -> dict:
-    """Hash the bytes a provider returned and write a write-once Core attestation."""
-    intent_id = _check_intent_id(intent_id)
-    if type(provider_id) is not str or not _PROVIDER_ID_RE.fullmatch(provider_id):
-        raise NativeRefusal("EG_NATIVE_PROVIDER_ID_INVALID")
-    _intent, invoice = _invoice_for_intent(state, intent_id)
-    try:
-        text = encoded_path.read_text(encoding="ascii").strip()
-        raw = base64.b64decode(re.sub(r"\s+", "", text), validate=True)
-    except (OSError, UnicodeDecodeError, ValueError, binascii.Error):
-        raise NativeRefusal("EG_NATIVE_READBACK_UNDECODABLE")
-    digest = hashlib.sha256(raw).hexdigest()
-    attestation = {
-        "intent_id": intent_id, "kind": kind, "provider_id": provider_id, "sha256": digest, "byte_size": len(raw),
-        "matches_archive": digest == invoice["sha256"] and len(raw) == invoice["byte_size"],
-    }
-    path = _outbox(cfg) / f"{intent_id}.{kind}-readback.{provider_id}.json"
-    try:
-        _write_json_once(path, attestation)
-    except FileExistsError:
-        if _read_json(path) != attestation:
-            raise NativeRefusal("EG_NATIVE_READBACK_CONFLICT")
-    return _result(f"{kind}-readback", "MATCH" if attestation["matches_archive"] else "MISMATCH", EXIT_OK,
-                   intent_id=intent_id, provider_id=provider_id, matches_archive=attestation["matches_archive"])
-
-
-def drive_readback(state, cfg: NativeConfig, intent_id: str, file_id: str, encoded_path: Path) -> dict:
-    # Host-supplied bytes are not Google-side evidence; the daily run never uses them.
-    _require_classic(cfg, "EG_DAILY_READBACK_DISABLED")
-    return _readback(state, cfg, intent_id, "drive", file_id, encoded_path)
-
-
-def _attestation(cfg: NativeConfig, intent_id: str, kind: str, provider_id: str) -> dict | None:
-    """The attestation for exactly this intent, kind and provider id. Windows file names are
-    case-insensitive, so the stored identity is compared as well as the file name."""
-    document = _read_json(cfg.outbox_root / f"{intent_id}.{kind}-readback.{provider_id}.json")
-    if document is None:
-        return None
-    if (document.get("intent_id"), document.get("kind"), document.get("provider_id")) != (intent_id, kind, provider_id):
-        return None
-    return document
-
-
-def _provider_outcome(evidence: dict, success: str) -> str:
-    outcome = evidence.get("outcome")
-    if outcome not in (success, "DENIED", "ERROR", "NO_RESPONSE"):
-        raise NativeRefusal("EG_NATIVE_OUTCOME_INVALID")
-    return outcome
+        if not _write_sync_file(cfg, invoice, payload):
+            # Sealed but nothing was written for Drive to pick up: fail closed, never retried.
+            result = state.record_receipt(intent_id, outcome="REJECTED", provider_ref="gdrive:sync-write-failed",
+                                          provider_sha256="", run_id=run_id, now_iso=now_iso)
+            _sweep_notifications(state, cfg, now_iso)
+            return _result("drive-seal", result, EXIT_HOLD, intent_id=intent_id,
+                           support_ref="EG_NATIVE_DRIVE_SYNC_WRITE_FAILED")
+    return _result("drive-seal", "SEALED", EXIT_OK, intent_id=intent_id)
 
 
 def _dispatched_intent(state, intent_id: str, action: str) -> tuple[dict, dict]:
@@ -1617,110 +1434,49 @@ def _dispatched_intent(state, intent_id: str, action: str) -> tuple[dict, dict]:
 
 
 def drive_record(state, cfg: NativeConfig, intent_id: str, evidence: dict, *, run_id: str, now_ms: int) -> dict:
-    """Record the outcome of the one sealed Drive create.
+    """Record the outcome of the one sealed upload.
 
-    evidence: {"outcome": "CREATED" | "DENIED" | "ERROR" | "NO_RESPONSE",
-               "file": {"id", "title", "parentId", "mimeType", "fileSize"}}   (file for CREATED only)
-    CREATED needs matching metadata and a matching Core readback attestation for the same file id.
-    DENIED (the native call was refused before any effect) is REJECTED -> HOLD; ERROR and
-    NO_RESPONSE are UNKNOWN. None of them is ever resent.
-    """
+    evidence: {"outcome": "CREATED", "listing_nonce": <a listing obtained at or after the seal>}.
+    The file is taken from that listing. Nothing is written unless exactly one file occupies the name:
+    none yet, or Google's SHA-256 not yet available, is a retry; two or more is refused for an operator.
+    One occupant that is not exactly ours (or whose Google SHA-256 differs) is REJECTED. A match is
+    VERIFIED only with the exact local mirror; the Google attestation is written before the provenance
+    row and the receipt. The upload is never written again."""
     intent_id = _check_intent_id(intent_id)
     now_iso = _iso(now_ms)
     with _session(state, now_ms, cfg):
         _intent, invoice = _dispatched_intent(state, intent_id, "DRIVE_UPLOAD")
-        outcome = _provider_outcome(evidence, "CREATED")
-        if remote_required(cfg):
-            return _remote_record(state, cfg, invoice, intent_id, evidence, outcome, run_id=run_id, now_ms=now_ms)
-        if outcome == "DENIED":
-            result = state.record_receipt(intent_id, outcome="REJECTED", provider_ref="gdrive:denied",
-                                          provider_sha256="", run_id=run_id, now_iso=now_iso)
-            return _result("drive-record", result, EXIT_HOLD, intent_id=intent_id)
-        if outcome in ("ERROR", "NO_RESPONSE"):
-            result = state.record_receipt(intent_id, outcome="UNKNOWN", provider_ref="gdrive:unknown",
-                                          provider_sha256="", run_id=run_id, now_iso=now_iso)
-            return _result("drive-record", result, EXIT_HOLD, intent_id=intent_id)
-        file = evidence.get("file")
-        if type(file) is not dict or type(file.get("id")) is not str or not _PROVIDER_ID_RE.fullmatch(file["id"]):
-            raise NativeRefusal("EG_NATIVE_DRIVE_EVIDENCE_INVALID")
-        provider_ref = "gdrive:" + file["id"]
-        size = file.get("fileSize")
-        metadata_ok = (
-            file.get("parentId") == cfg.drive.folder_ids[invoice["stream"]]
-            and file.get("title") == invoice["display_filename"]
-            and file.get("mimeType") == PDF_MIME
-            and type(size) in (str, int) and str(size) == str(invoice["byte_size"])
-        )
-        if not metadata_ok:
-            result = state.record_receipt(intent_id, outcome="REJECTED", provider_ref=provider_ref,
-                                          provider_sha256="", run_id=run_id, now_iso=now_iso)
+        if evidence.get("outcome") != "CREATED":
+            # The Core wrote the synced file itself; there is no provider call to have been denied or lost.
+            raise NativeRefusal("EG_DRIVE_REMOTE_OUTCOME_INVALID")
+        folder = cfg.drive.folder_ids[invoice["stream"]]
+        sealed_at = state.dispatch_row(intent_id)["sealed_at_utc"]
+        listing = _listing_evidence(cfg, evidence, {"outcome", "listing_nonce"}, folder, now_ms=now_ms,
+                                    not_before_iso=sealed_at)
+        occupants = name_occupants(listing, invoice["display_filename"])
+        if not occupants:
+            raise NativeRefusal("EG_DRIVE_REMOTE_FILE_NOT_LISTED", exit_code=EXIT_RETRY)
+        if len(occupants) > 1:
+            raise NativeRefusal("EG_DRIVE_REMOTE_NAME_NOT_UNIQUE")
+        item = occupants[0]
+        provider_ref = "gdrive:" + item["id"]
+        verdict = remote_verdict(cfg, invoice, item)
+        if verdict == "PENDING":
+            raise NativeRefusal("EG_DRIVE_REMOTE_SHA256_UNAVAILABLE", exit_code=EXIT_RETRY)
+        mirror = _local_mirror_verdict(cfg, invoice) if verdict == "MATCH" else False
+        if mirror is None:
+            raise NativeRefusal("EG_NATIVE_DRIVE_READBACK_REQUIRED")
+        if verdict != "MATCH" or mirror is not True:
+            result = state.record_receipt(intent_id, outcome="REJECTED", provider_ref=provider_ref, provider_sha256="",
+                                          run_id=run_id, now_iso=now_iso)
+            _sweep_notifications(state, cfg, now_iso)
             return _result("drive-record", result, EXIT_HOLD, intent_id=intent_id,
-                           support_ref="EG_NATIVE_DRIVE_METADATA_MISMATCH")
-        if cfg.drive.mode == DRIVE_LOCAL_SYNC:
-            verdict = _local_mirror_verdict(cfg, invoice)
-            if verdict is None:
-                raise NativeRefusal("EG_NATIVE_DRIVE_READBACK_REQUIRED")
-            verified, observed_sha = verdict, invoice["sha256"] if verdict else ""
-        else:
-            attestation = _attestation(cfg, intent_id, "drive", file["id"])
-            if attestation is None:
-                # Nothing is written: the intent stays DISPATCHED until a readback is attested.
-                raise NativeRefusal("EG_NATIVE_DRIVE_READBACK_REQUIRED")
-            verified = attestation.get("matches_archive") is True and attestation.get("sha256") == invoice["sha256"]
-            observed_sha = str(attestation.get("sha256", ""))
-        if verified:
-            method = HASH_LOCAL_MIRROR if cfg.drive.mode == DRIVE_LOCAL_SYNC else HASH_PROVIDER_READBACK
-            _record_provenance(cfg, intent_id, method, observed_sha, provider_ref, now_iso)
-        result = state.record_receipt(
-            intent_id, outcome="VERIFIED" if verified else "REJECTED", provider_ref=provider_ref,
-            provider_sha256=observed_sha, run_id=run_id, now_iso=now_iso,
-        )
+                           support_ref="EG_DRIVE_REMOTE_MISMATCH")
+        _record_remote_attestation(cfg, intent_id, item, invoice, listing["nonce"], now_iso)
+        _record_provenance(cfg, intent_id, HASH_LOCAL_MIRROR, invoice["sha256"], provider_ref, now_iso)
+        result = state.record_receipt(intent_id, outcome="VERIFIED", provider_ref=provider_ref,
+                                      provider_sha256=invoice["sha256"], run_id=run_id, now_iso=now_iso)
         _sweep_notifications(state, cfg, now_iso)
-    return _result("drive-record", result, EXIT_OK if result in ("VERIFIED", "REPLAY") else EXIT_HOLD,
-                   intent_id=intent_id, provider_ref=provider_ref)
-
-
-def _remote_record(state, cfg: NativeConfig, invoice: dict, intent_id: str, evidence: dict, outcome: str, *,
-                   run_id: str, now_ms: int) -> dict:
-    """drive-record when Google-side verification is required (inside the caller's session).
-
-    The file is taken from a listing obtained at or after the seal, never from host text. Nothing is
-    written unless exactly one file occupies the name: none yet, or Google's SHA-256 not yet available,
-    is a retry; two or more is refused for an operator, as host rule P1 did. One occupant that is not
-    exactly ours (or whose Google SHA-256 differs) is REJECTED. A match is VERIFIED only with the exact
-    local mirror; the Google attestation is written before the provenance row and the receipt."""
-    now_iso = _iso(now_ms)
-    if outcome != "CREATED":
-        # The Core wrote the synced file itself; there is no provider call to have been denied or lost.
-        raise NativeRefusal("EG_DRIVE_REMOTE_OUTCOME_INVALID")
-    folder = cfg.drive.folder_ids[invoice["stream"]]
-    sealed_at = state.dispatch_row(intent_id)["sealed_at_utc"]
-    listing = _listing_evidence(cfg, evidence, {"outcome", "listing_nonce"}, folder, now_ms=now_ms,
-                                not_before_iso=sealed_at)
-    occupants = name_occupants(listing, invoice["display_filename"])
-    if not occupants:
-        raise NativeRefusal("EG_DRIVE_REMOTE_FILE_NOT_LISTED", exit_code=EXIT_RETRY)
-    if len(occupants) > 1:
-        raise NativeRefusal("EG_DRIVE_REMOTE_NAME_NOT_UNIQUE")
-    item = occupants[0]
-    provider_ref = "gdrive:" + item["id"]
-    verdict = remote_verdict(cfg, invoice, item)
-    if verdict == "PENDING":
-        raise NativeRefusal("EG_DRIVE_REMOTE_SHA256_UNAVAILABLE", exit_code=EXIT_RETRY)
-    mirror = _local_mirror_verdict(cfg, invoice) if verdict == "MATCH" else False
-    if mirror is None:
-        raise NativeRefusal("EG_NATIVE_DRIVE_READBACK_REQUIRED")
-    if verdict != "MATCH" or mirror is not True:
-        result = state.record_receipt(intent_id, outcome="REJECTED", provider_ref=provider_ref, provider_sha256="",
-                                      run_id=run_id, now_iso=now_iso)
-        _sweep_notifications(state, cfg, now_iso)
-        return _result("drive-record", result, EXIT_HOLD, intent_id=intent_id,
-                       support_ref="EG_DRIVE_REMOTE_MISMATCH")
-    _record_remote_attestation(cfg, intent_id, item, invoice, listing["nonce"], now_iso)
-    _record_provenance(cfg, intent_id, HASH_LOCAL_MIRROR, invoice["sha256"], provider_ref, now_iso)
-    result = state.record_receipt(intent_id, outcome="VERIFIED", provider_ref=provider_ref,
-                                  provider_sha256=invoice["sha256"], run_id=run_id, now_iso=now_iso)
-    _sweep_notifications(state, cfg, now_iso)
     return _result("drive-record", result, EXIT_OK if result in ("VERIFIED", "REPLAY") else EXIT_HOLD,
                    intent_id=intent_id, provider_ref=provider_ref, remote_attestation=REMOTE_ATTESTED)
 
@@ -1728,28 +1484,23 @@ def _remote_record(state, cfg: NativeConfig, invoice: dict, intent_id: str, evid
 def drive_adopt(state, cfg: NativeConfig, intent_id: str, evidence: dict, *, run_id: str, now_ms: int) -> dict:
     """Adopt the one existing same-name Drive file as this invoice's upload, only with identical bytes.
 
-    evidence: {"file": {"id", "title", "parentId", "mimeType", "fileSize"}} for the RECONCILE file, plus a
-    Core drive-readback attestation of that file. Exact match: seal and record VERIFIED with no upload,
-    so no duplicate is created. Any mismatch HOLDs the intent; nothing is overwritten or renamed.
-    """
+    evidence: {"listing_nonce": <a fresh listing this Core recorded>}. The file is adopted only when
+    Google's SHA-256, its exact metadata and the local mirror all match: no upload, so no duplicate.
+    Google's SHA-256 not yet available is a retry with no state change; anything else that differs
+    HOLDs the intent and nothing is overwritten or renamed."""
     intent_id = _check_intent_id(intent_id)
     now_iso = _iso(now_ms)
     with _session(state, now_ms, cfg):
         _intent, invoice = _current_step(state, intent_id, "DRIVE_UPLOAD")
-        if remote_required(cfg):
-            return _remote_adopt(state, cfg, invoice, intent_id, evidence, run_id=run_id, now_ms=now_ms)
-        file = evidence.get("file")
-        if type(file) is not dict or type(file.get("id")) is not str or not _PROVIDER_ID_RE.fullmatch(file["id"]):
-            raise NativeRefusal("EG_NATIVE_DRIVE_EVIDENCE_INVALID")
-        if cfg.drive.mode == DRIVE_LOCAL_SYNC:
-            verdict = _local_mirror_verdict(cfg, invoice)
-            if verdict is None:
-                raise NativeRefusal("EG_NATIVE_DRIVE_READBACK_REQUIRED")
-            attestation = {"matches_archive": verdict, "sha256": invoice["sha256"] if verdict else ""}
-        else:
-            attestation = _attestation(cfg, intent_id, "drive", file["id"])
-            if attestation is None:
-                raise NativeRefusal("EG_NATIVE_DRIVE_READBACK_REQUIRED")
+        folder = cfg.drive.folder_ids[invoice["stream"]]
+        listing = _listing_evidence(cfg, evidence, {"listing_nonce"}, folder, now_ms=now_ms)
+        occupants = name_occupants(listing, invoice["display_filename"])
+        verdict = remote_verdict(cfg, invoice, occupants[0]) if len(occupants) == 1 else "MISMATCH"
+        if not occupants:
+            # The name is free after all: nothing to adopt. `next` offers a fresh precheck.
+            raise NativeRefusal("EG_DRIVE_REMOTE_FILE_NOT_LISTED", exit_code=EXIT_RETRY)
+        if verdict == "PENDING":
+            raise NativeRefusal("EG_DRIVE_REMOTE_SHA256_UNAVAILABLE", exit_code=EXIT_RETRY)
         payload = _verified_payload(state, cfg, intent_id, invoice, run_id, now_iso)
         if payload is None:
             return _result("drive-adopt", "HOLD", EXIT_HOLD, intent_id=intent_id,
@@ -1759,86 +1510,24 @@ def drive_adopt(state, cfg: NativeConfig, intent_id: str, evidence: dict, *, run
             raise NativeRefusal(reference)
         if outcome == "HOLD":
             return _result("drive-adopt", "HOLD", EXIT_HOLD, intent_id=intent_id, support_ref=reference)
-        size = file.get("fileSize")
-        identical = (
-            file.get("parentId") == cfg.drive.folder_ids[invoice["stream"]]
-            and file.get("title") == invoice["display_filename"]
-            and file.get("mimeType") == PDF_MIME
-            and type(size) in (str, int) and str(size) == str(invoice["byte_size"])
-            and attestation.get("matches_archive") is True and attestation.get("sha256") == invoice["sha256"]
-        )
-        if not identical:
+        mirror = _local_mirror_verdict(cfg, invoice) if verdict == "MATCH" else False
+        if mirror is None:
+            raise NativeRefusal("EG_NATIVE_DRIVE_READBACK_REQUIRED", exit_code=EXIT_RETRY)
+        if verdict != "MATCH" or mirror is not True:
             state.hold_pending(intent_id, support_ref="EG_NATIVE_DRIVE_NAME_OCCUPIED", run_id=run_id, now_iso=now_iso)
-            return _result("drive-adopt", "HOLD", EXIT_HOLD, intent_id=intent_id,
-                           support_ref="EG_NATIVE_DRIVE_NAME_OCCUPIED")
+            return _result("drive-adopt", "HOLD", EXIT_HOLD, intent_id=intent_id, support_ref="EG_NATIVE_DRIVE_NAME_OCCUPIED")
+        item = occupants[0]
+        provider_ref = "gdrive:" + item["id"]
         state.assert_lease_held()
-        method = HASH_LOCAL_MIRROR if cfg.drive.mode == DRIVE_LOCAL_SYNC else HASH_PROVIDER_READBACK
-        _record_provenance(cfg, intent_id, method, invoice["sha256"], "gdrive:" + file["id"], now_iso)
+        _record_remote_attestation(cfg, intent_id, item, invoice, listing["nonce"], now_iso)
+        _record_provenance(cfg, intent_id, HASH_LOCAL_MIRROR, invoice["sha256"], provider_ref, now_iso)
         state.seal_dispatch(intent_id, run_id=run_id, now_iso=now_iso)
-        result = state.record_receipt(intent_id, outcome="VERIFIED", provider_ref="gdrive:" + file["id"],
+        result = state.record_receipt(intent_id, outcome="VERIFIED", provider_ref=provider_ref,
                                       provider_sha256=invoice["sha256"], run_id=run_id, now_iso=now_iso)
         _sweep_notifications(state, cfg, now_iso)
     return _result("drive-adopt", "ADOPTED" if result == "VERIFIED" else result,
-                   EXIT_OK if result == "VERIFIED" else EXIT_HOLD, intent_id=intent_id, provider_ref="gdrive:" + file["id"])
-
-
-def _remote_adopt(state, cfg: NativeConfig, invoice: dict, intent_id: str, evidence: dict, *, run_id: str,
-                  now_ms: int) -> dict:
-    """drive-adopt when Google-side verification is required (inside the caller's session).
-
-    The one existing same-name file is adopted only when Google's SHA-256, its exact metadata and the
-    local mirror all match: no upload, so no duplicate. Google's SHA-256 not yet available is a retry
-    with no state change; anything else that differs HOLDs the intent and nothing is overwritten."""
-    now_iso = _iso(now_ms)
-    folder = cfg.drive.folder_ids[invoice["stream"]]
-    listing = _listing_evidence(cfg, evidence, {"listing_nonce"}, folder, now_ms=now_ms)
-    occupants = name_occupants(listing, invoice["display_filename"])
-    verdict = remote_verdict(cfg, invoice, occupants[0]) if len(occupants) == 1 else "MISMATCH"
-    if not occupants:
-        # The name is free after all: nothing to adopt. `next` offers a fresh precheck.
-        raise NativeRefusal("EG_DRIVE_REMOTE_FILE_NOT_LISTED", exit_code=EXIT_RETRY)
-    if verdict == "PENDING":
-        raise NativeRefusal("EG_DRIVE_REMOTE_SHA256_UNAVAILABLE", exit_code=EXIT_RETRY)
-    payload = _verified_payload(state, cfg, intent_id, invoice, run_id, now_iso)
-    if payload is None:
-        return _result("drive-adopt", "HOLD", EXIT_HOLD, intent_id=intent_id,
-                       support_ref=state.intent(intent_id)["support_ref"])
-    outcome, reference = _ensure_named_archive(state, cfg, invoice, intent_id, payload, run_id, now_iso)
-    if outcome == "UNAVAILABLE":
-        raise NativeRefusal(reference)
-    if outcome == "HOLD":
-        return _result("drive-adopt", "HOLD", EXIT_HOLD, intent_id=intent_id, support_ref=reference)
-    mirror = _local_mirror_verdict(cfg, invoice) if verdict == "MATCH" else False
-    if mirror is None:
-        raise NativeRefusal("EG_NATIVE_DRIVE_READBACK_REQUIRED", exit_code=EXIT_RETRY)
-    if verdict != "MATCH" or mirror is not True:
-        state.hold_pending(intent_id, support_ref="EG_NATIVE_DRIVE_NAME_OCCUPIED", run_id=run_id, now_iso=now_iso)
-        return _result("drive-adopt", "HOLD", EXIT_HOLD, intent_id=intent_id, support_ref="EG_NATIVE_DRIVE_NAME_OCCUPIED")
-    item = occupants[0]
-    provider_ref = "gdrive:" + item["id"]
-    state.assert_lease_held()
-    _record_remote_attestation(cfg, intent_id, item, invoice, listing["nonce"], now_iso)
-    _record_provenance(cfg, intent_id, HASH_LOCAL_MIRROR, invoice["sha256"], provider_ref, now_iso)
-    state.seal_dispatch(intent_id, run_id=run_id, now_iso=now_iso)
-    result = state.record_receipt(intent_id, outcome="VERIFIED", provider_ref=provider_ref,
-                                  provider_sha256=invoice["sha256"], run_id=run_id, now_iso=now_iso)
-    _sweep_notifications(state, cfg, now_iso)
-    return _result("drive-adopt", "ADOPTED" if result == "VERIFIED" else result,
                    EXIT_OK if result == "VERIFIED" else EXIT_HOLD, intent_id=intent_id, provider_ref=provider_ref,
                    remote_attestation=REMOTE_ATTESTED)
-
-
-def _exact_drive_metadata(cfg: NativeConfig, invoice: dict, file: Any) -> bool:
-    """The Drive file is exactly this invoice's upload: id shape, folder, title, PDF type and size."""
-    if type(file) is not dict or type(file.get("id")) is not str or not _PROVIDER_ID_RE.fullmatch(file["id"]):
-        return False
-    size = file.get("fileSize")
-    return (
-        file.get("parentId") == cfg.drive.folder_ids[invoice["stream"]]
-        and file.get("title") == invoice["display_filename"]
-        and file.get("mimeType") == PDF_MIME
-        and type(size) in (str, int) and str(size) == str(invoice["byte_size"])
-    )
 
 
 def hold_release(state, cfg: NativeConfig, intent_id: str, evidence: dict, *, reason_code: str, operator: str,
@@ -1846,9 +1535,8 @@ def hold_release(state, cfg: NativeConfig, intent_id: str, evidence: dict, *, re
     """Operator-only audited release of one Drive HOLD (P-7). Needs a version-5 state database.
 
     evidence: {"mode": "NO_DISPATCH"}  -> PENDING, only if the intent was never dispatched; or
-              {"mode": "LATE_EVIDENCE", "file": {"id","title","parentId","mimeType","fileSize"}}
-              -> VERIFIED, only with exact Drive metadata plus the exact local mirror (LOCAL_SYNC) or a
-              matching Core readback attestation (NATIVE_UPLOAD). No provider effect is ever made here.
+              {"mode": "LATE_EVIDENCE", "listing_nonce": <a listing obtained at or after the seal>}
+              -> VERIFIED, only with the same proof as drive_record. No upload is ever made here.
     """
     intent_id = _check_intent_id(intent_id)
     now_iso = _iso(now_ms)
@@ -1871,13 +1559,13 @@ def hold_release(state, cfg: NativeConfig, intent_id: str, evidence: dict, *, re
                 raise NativeRefusal("EG_V5_RELEASE_AFTER_DISPATCH")
             result = state.hold_release(intent_id, to_state="PENDING", reason_code=reason_code, operator=operator,
                                         evidence_sha256=evidence_sha, run_id=run_id, now_iso=now_iso)
-            # One owner notice, staged for the normal draft/seal/send pipeline (never sent from here). The
+            # One owner notice, staged for the next daily run (never sent from here). The
             # sweep derives it from the audit row, so a crash right after the release is healed by the next run.
             _sweep_notifications(state, cfg, now_iso)
-        elif mode == "LATE_EVIDENCE" and remote_required(cfg):
+        elif mode == "LATE_EVIDENCE":
             if reason_code != "LATE_EVIDENCE_VERIFIED" or state.dispatch_row(intent_id) is None:
                 raise NativeRefusal("EG_V5_RELEASE_WITHOUT_EVIDENCE")
-            # C2: the same Google-side proof as drive-record, from a listing obtained after the seal.
+            # C2: the same Google-side proof as drive_record, from a listing obtained after the seal.
             folder = cfg.drive.folder_ids[invoice["stream"]]
             listing = _listing_evidence(cfg, evidence, {"mode", "listing_nonce"}, folder, now_ms=now_ms,
                                         not_before_iso=state.dispatch_row(intent_id)["sealed_at_utc"])
@@ -1888,27 +1576,6 @@ def hold_release(state, cfg: NativeConfig, intent_id: str, evidence: dict, *, re
             provider_ref = "gdrive:" + occupants[0]["id"]
             _record_remote_attestation(cfg, intent_id, occupants[0], invoice, listing["nonce"], now_iso)
             _record_provenance(cfg, intent_id, HASH_LOCAL_MIRROR, invoice["sha256"], provider_ref, now_iso)
-            result = state.hold_release(intent_id, to_state="VERIFIED", reason_code=reason_code, operator=operator,
-                                        evidence_sha256=evidence_sha, run_id=run_id, now_iso=now_iso,
-                                        provider_ref=provider_ref, provider_sha256=invoice["sha256"])
-            _sweep_notifications(state, cfg, now_iso)
-        elif mode == "LATE_EVIDENCE":
-            if reason_code != "LATE_EVIDENCE_VERIFIED" or state.dispatch_row(intent_id) is None:
-                raise NativeRefusal("EG_V5_RELEASE_WITHOUT_EVIDENCE")
-            file = evidence.get("file")
-            if not _exact_drive_metadata(cfg, invoice, file):
-                raise NativeRefusal("EG_NATIVE_DRIVE_METADATA_MISMATCH")
-            if cfg.drive.mode == DRIVE_LOCAL_SYNC:
-                matched, method = _local_mirror_verdict(cfg, invoice) is True, HASH_LOCAL_MIRROR
-            else:
-                attestation = _attestation(cfg, intent_id, "drive", file["id"])
-                matched = (attestation is not None and attestation.get("matches_archive") is True
-                           and attestation.get("sha256") == invoice["sha256"])
-                method = HASH_PROVIDER_READBACK
-            if not matched:
-                raise NativeRefusal("EG_NATIVE_DRIVE_READBACK_REQUIRED")
-            provider_ref = "gdrive:" + file["id"]
-            _record_provenance(cfg, intent_id, method, invoice["sha256"], provider_ref, now_iso)
             result = state.hold_release(intent_id, to_state="VERIFIED", reason_code=reason_code, operator=operator,
                                         evidence_sha256=evidence_sha, run_id=run_id, now_iso=now_iso,
                                         provider_ref=provider_ref, provider_sha256=invoice["sha256"])
@@ -1998,5 +1665,5 @@ def status(state, cfg: NativeConfig | None = None, now_ms: int | None = None) ->
         "status", overall, EXIT_OK if overall != "BLOCKED" else EXIT_HOLD, streams=report,
         notifications=notifications, ceiling=ceiling,
         effects={"drive_dispatches": state.dispatch_count("DRIVE_UPLOAD"), "gmail_dispatches": gmail_dispatches},
-        remote_verify={"required": remote_required(cfg)} if cfg is not None else None,
+        remote_verify={"required": True} if cfg is not None else None,
     )

@@ -93,7 +93,7 @@ class RunnerTemplateStatic(unittest.TestCase):
         self.assertIn("if ($args.Count -ne 0)", text)
         self.assertIn("-m energygrid_bill_downloader.native_cli daily --config $Config", text)
         self.assertIn("-E -s -X utf8", text)
-        # Its own config file: the classic native.json (egnative.cmd, installed af84e547) is never the daily one.
+        # Its own config file: the native.json of the old route is never the daily one.
         self.assertIn(r"$Config = Join-Path $EgHome 'runtime\config\native.daily.json'", text)
         self.assertNotIn(r"'runtime\config\native.json'", text)
         self.assertEqual({"{{EG_HOME}}", "{{PINNED_COMMIT}}"},

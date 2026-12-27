@@ -30,15 +30,13 @@ The full contract is [native_daily_claude_free.md](native_daily_claude_free.md).
   `task-scheduler/energygrid_daily_native.task.example.xml`, same interactive user) -> the installed,
   admin-write locked `runtime\egdaily.ps1` (no arguments) -> `native_cli daily` with its own
   `runtime\config\native.daily.json` -> one monitor report through the unchanged `egmonitor.cmd` when the
-  run says `SUBMIT`. The classic `native.json` used by `egnative.cmd` is never edited (`af84e547` refuses a
-  config with `daily`).
+  run says `SUBMIT`.
 - Drive: the Core writes the synced copy; VERIFIED needs Google's own `sha256Checksum` from the n8n Drive
-  Verify listing, exact metadata and the local mirror. md5 or size alone never verify. Once a state has
-  run with `daily` (even an IDLE run), this code requires that verification under every config (latched);
-  the installed `af84e547` code does not read the latch.
+  Verify listing, exact metadata and the local mirror. md5 or size alone never verify.
+  There is no other way to file a bill.
 - Email: optional, at most one attempt per notification through the n8n Owner Email workflow; UNKNOWN and
-  HOLD are never resent. An undelivered or uncertain FAILURE notice withholds the monitor report, so the
-  monitor's 14:00 missed-report alert fires.
+  HOLD are never resent. A lost email, a failure email that waits, or a bill filed email that still waits after the
+  next run withholds the monitor report, so the monitor's 14:00 missed-report alert fires (contract section 5).
 - Never restore the state file, the notification store or the outbox from a backup: the outbox dispatch
   markers and the n8n claim are what stop a second email, and a restore removes protection.
 - Before the first `daily` against the production state, `native_cli daily-preflight` must answer PASS (no
@@ -48,11 +46,8 @@ The full contract is [native_daily_claude_free.md](native_daily_claude_free.md).
 - Order: owner UAT on the unmerged candidate in an inactive slot, owner acceptance, fresh final V3 G2,
   then merge and promotion; no merge or 11:30 enable is needed for UAT (contract section 9.1).
 - That order was completed on 19 Oct 2026, and the first `daily` has run, so only the fix-forward below applies.
-- Rollback before the first `daily` on the production state: deactivate the two workflows and keep (or
-  re-enable) the WORK-profile Claude task on the unchanged `af84e54` launcher. After it, the Claude task is
-  **not** a rollback: recovery is fix-forward, running `daily` once by hand after the cause is fixed, and
-  during a Drive Verify outage new bills wait unfiled and visible to the monitor (contract sections 9.2
-  and 9.3, owner decision `D1`).
+- Recovery is fix-forward: run `daily` once by hand after the cause is fixed. During a Drive Verify outage new bills wait
+  unfiled and visible to the monitor (contract section 9.2). The old Claude route is gone and is never a rollback.
 
 ## Runtime prerequisites
 

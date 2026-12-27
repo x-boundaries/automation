@@ -1506,7 +1506,7 @@ STREAM_ACQUIRE_RESULTS = (
 )
 # #226 G2 fairness reclosure: the closed set of (command, outcome, exit code)
 # results that stop one stream for the current run. The run stream stop table
-# accepts exactly these tuples; orchestration classifies with the same set.
+# accepts exactly these tuples.
 RUN_STREAM_STOP_RESULTS = frozenset({
     ("drive-intent", "HOLD", 20),
     ("drive-upload", "HOLD", 20),
