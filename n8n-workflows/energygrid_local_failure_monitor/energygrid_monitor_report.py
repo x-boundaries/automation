@@ -4,8 +4,8 @@ This script reads Core-generated acquire/status JSON files only. It never touche
 EnergyGrid SQLite, Drive, Gmail or the existing scheduler. No retries, redirects,
 or non-local destinations are permitted.
 
-With --run-dir, both files must come from the same fresh `egnative.cmd new-run`
-folder, and that folder is reported at most once (monitor-report.json is created
+With --run-dir, both files must come from the same fresh run folder
+of the native daily run, and that folder is reported at most once (monitor-report.json is created
 exclusively before the POST and is never overwritten).
 """
 from __future__ import annotations
@@ -120,7 +120,7 @@ def _core_result(obj: dict, command: str) -> dict:
 
 def bind_run_dir(run_dir: Path, runs_root: Path, now: datetime | None = None) -> tuple[dict, dict]:
     """Return (acquire, status) only when both belong to one fresh run folder under runs_root."""
-    now = now or datetime.now()  # naive local time, same clock as `egnative.cmd new-run`
+    now = now or datetime.now()  # naive local time, same clock as the native daily run
     try:
         root = runs_root.resolve(strict=True)
         folder = run_dir.resolve(strict=True)
@@ -187,7 +187,7 @@ def send(endpoint: str, token_file: Path, payload: dict) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Report latest completed EnergyGrid Core run to local n8n")
-    p.add_argument("--run-dir", type=Path, help="egnative new-run folder holding acquire.json + status.json")
+    p.add_argument("--run-dir", type=Path, help="run folder of the native daily run, with acquire.json + status.json")
     p.add_argument("--runs-root", type=Path, help="required with --run-dir: the EnergyGrid data/runs folder")
     p.add_argument("--acquire-file", type=Path)
     p.add_argument("--status-file", type=Path)
