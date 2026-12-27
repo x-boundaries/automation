@@ -558,7 +558,7 @@ It begins when SiteGiant's files are there. How they arrive is the setting `rout
 
 1. Reads the last good run, and finishes a copy to the Hub that an earlier command could not.
 2. Checks SiteGiant's set. It is used whole or not at all, and only once.
-3. Copies last night's AutoCount files, the margin feed too, and checks each against the manifest of that night. Then it copies the newest list of goods received back from `stock_receives_folder`.
+3. Copies last night's AutoCount files, the margin feed too, and checks each against the manifest of that night. In the first days of a month its sales lines may be missing, when the order lines of the same night have no sale in it either; the match gets `--no-sale-yet` for that. Then it copies the newest list of goods received back from `stock_receives_folder`.
 4. Takes new files that finance saved from Shopee, when there are any. Without them, or with one that cannot be read, the run goes on.
 5. Runs the match with `--previous` on the last good run.
 6. Makes sure that every Confirmed figure of the last run is still there at its amount.
@@ -765,7 +765,7 @@ It is offline and read only. It reads files and writes four files into one local
 2. Collect the files:
    - **Shopee:** Income released workbooks, as downloaded, with all their sheets. Together they must cover every day from the start date.
    - **Lazada:** Income reports, as downloaded (CSV or Income Overview workbook), or finance's joined workbook. Before the first raw export is used, [compare it with finance's file](#first-raw-lazada-export).
-   - **AutoCount:** the nightly `sales_lines_<YYYY-MM>.csv` files, one for every month from the start date to the day they were made, all copied on the same day. See the [AC2 data guide](autocount2-automation/AC2_DATA_GUIDE.md#7-sales-and-margin).
+   - **AutoCount:** the nightly `sales_lines_<YYYY-MM>.csv` files, one for every month from the start date to the day they were made, all copied on the same day. A month without any sale yet has no file: use the files of a later night. See the [AC2 data guide](autocount2-automation/AC2_DATA_GUIDE.md#7-sales-and-margin).
 3. Run it (one line) with two days. Both are required:
    - `--autocount-read-on` is the day the nightly files were made, not today's date if you use older files.
    - `--statements-to` is the last day that **every** statement must reach. If Shopee goes to 14 September and Lazada to 20 September, give 14 September.

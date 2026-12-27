@@ -35,13 +35,16 @@ WF = ROOT / "n8n-workflows"
 DRAFTS, CHECK = WF / "stock_bill_drafts.workflow.json", WF / "stock_bill_check.workflow.json"
 SHARED = WF / "shared" / "xb_stock_bills.js"
 FOLDER, XLSX = "application/vnd.google-apps.folder", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-PEOPLE = {"approve", "approved_check", "use_receipts", "set_aside"}
+PEOPLE = {"approve", "approved_check", "use_receipts", "set_aside", "undo"}
 COLUMNS = re.findall(r"'(\w+)'", re.search(r"const SB_COLUMNS = \[(.*?)\];", SHARED.read_text(encoding="utf-8"), re.S).group(1))
 SUPPLIER_COLUMNS = ["supplier", "creditor_code", "currency", "file_name_contains", "folder_id", "printed_name", "tax_expected", "active"]
 SHEET, DRIVE, INBOX, READINGS = "sheet-0000000001", "drive-0000000001", "inbox-0000000001", "readings-000000001"
 PURCHASE, STOCK, ALPHA_DIR, BETA_DIR = "purchase-00000001", "stock-0000000001", "alpha-folder-0001", "beta-folder-00001"
 SETTINGS = {"spreadsheet_id": SHEET, "shared_drive_id": DRIVE, "inbox_folder_id": INBOX, "readings_folder_id": READINGS,
             "start_date": "2026-12-01", "purchase_folder_id": PURCHASE, "stock_folder_id": STOCK}
+# The hand-over to the AutoCount poster, switched on (tests/test_stock_bills_handover.py). The export has it off.
+FOLDERS = {"approved": "approved-folder-1", "undo": "undo-folder-00001", "results": "results-folder-01"}
+ON = {"post_approved": "on", **{kind + "_folder_id": folder for kind, folder in FOLDERS.items()}}
 NOW = "2026-12-20T10:40:00+08:00"
 
 WALK_JS = runtime.RUNNER_JS + r"""
@@ -180,7 +183,12 @@ async function run(node, items) {
   if (type === 'set') {
     return [items.map((item) => ({ json: Object.fromEntries(node.parameters.assignments.assignments.map((a) => [a.name, a.name in settings ? settings[a.name] : evaluate(a.value, node.name, item.json)])) }))];
   }
-  if (type === 'httpRequest') return [http(node, items)];
+  if (type === 'httpRequest') {
+    // No answer at all for one item (a time-out): n8n hands it on by the error output, and the others go on without it.
+    const lost = (world.no_answer || {})[node.name];
+    if (lost === undefined) return [http(node, items)];
+    return [http(node, items.filter((_, i) => i !== lost)), [{ json: { error: 'made-up time-out' } }]];
+  }
   if (type === 'if') { const yes = (item) => evaluate(node.parameters.conditions.conditions[0].leftValue, node.name, item.json) === true; return [items.filter(yes), items.filter((i) => !yes(i))]; }
   if (type === 'executeWorkflow') return [items.flatMap((item) => call(node, item))];
   if (type === 'compression') {
@@ -1141,7 +1149,7 @@ class StepNotRunTests(Case):
     STEPS = {which: [n["name"] for n in w["nodes"] if n["type"].endswith(".code")] for which, w in WORKFLOWS.items()}
 
     ACTS = {"drafts": {"Plan Reading": "Read Invoice", "Keep What Was Read": "Save Reading", "Plan Rows": "Download Reading", "Place Bills In Rows": "Write Rows"},
-            "check": {"Plan Check": "Download Reading", "Build Sheet Update": "Write Rows"}}
+            "check": {"Plan Check": "Download Reading", "Pick Queue Files": "Write Rows", "Plan Hand-Over": "Write Rows", "Build Sheet Update": "Write Rows"}}
 
     @staticmethod
     def new_bills() -> World:
@@ -1166,9 +1174,9 @@ class StepNotRunTests(Case):
 
     def one_run(self, start: World, which: str, steps: list) -> None:
         good, world = copy.deepcopy(start), copy.deepcopy(start)
-        good.run(which)
+        good.run(which, ON)
         before, after = self.sheet(world), self.sheet(good)
-        log = world.run(which, not_run=steps)
+        log = world.run(which, ON, not_run=steps)
         self.assertIn(self.sheet(world), (before, after), "no wrong and no empty row")
         self.assertFalse({self.ACTS[which].get(s) for s in steps} & set(log["steps"]), "nothing is done with what is no result")
         self.assertTrue(set(steps) & set(log["steps"]))
@@ -1176,12 +1184,12 @@ class StepNotRunTests(Case):
         # The step that unpacks is n8n's own. It stops on a file without its ending, but cannot say why.
         self.alerted(log, "unexpected_error" if steps == ["Name As Packed File"] else "SB_STEP_NOT_RUN")
         # The next hour does what this one left.
-        world.run(which)
-        good.run(which)
+        world.run(which, ON)
+        good.run(which, ON)
         self.assertEqual(self.sheet(good), self.sheet(world))
 
     def test_every_step_alone_and_all_together(self) -> None:
-        self.assertEqual({"drafts": 6, "check": 7}, {which: len(steps) for which, steps in self.STEPS.items()})
+        self.assertEqual({"drafts": 6, "check": 9}, {which: len(steps) for which, steps in self.STEPS.items()})
         for name, start in (("new bills", self.new_bills()), ("a problem to tell", self.with_a_problem())):
             for which, steps in self.STEPS.items():
                 if which == "check":
@@ -4578,7 +4586,7 @@ class ExportTests(unittest.TestCase):
                             self.assertEqual("Write Rows", node["name"], "the Sheet is the only thing written")
                     if node["type"].endswith("executeWorkflow"):
                         self.assertIn(node["parameters"]["workflowId"]["value"], calls)
-        self.assertEqual(["Send Ops Alert"], [n["name"] for n in WORKFLOWS["check"]["nodes"] if n["type"].endswith("executeWorkflow")])
+        self.assertEqual({"Send Ops Alert", "Save Queue File"}, {n["name"] for n in WORKFLOWS["check"]["nodes"] if n["type"].endswith("executeWorkflow")})
 
     def test_steps_run_as_in_n8n(self) -> None:
         for name, workflow in WORKFLOWS.items():
@@ -4609,7 +4617,7 @@ class ExportTests(unittest.TestCase):
         book = (ROOT / "docs" / "stock_bills.md").read_text(encoding="utf-8")
         code = SHARED.read_text(encoding="utf-8") + json.dumps(list(WORKFLOWS.values()))
         states = ("WAITING FOR GOODS", "CHECK", "CANNOT MATCH", "CANNOT READ", "NO SUPPLIER", "BY HAND", "APPROVED", "IN AUTOCOUNT", "SET ASIDE", "FILE GONE")
-        alerts = set(re.findall(r"SB_(?:AC|ROWS?|FILE|READING|DRIVE|SETTINGS|SHEET)[A-Z_]*(?=['\":])", code)) - {"SB_READING_SCHEMA"}
+        alerts = set(re.findall(r"SB_(?:AC|ROWS?|FILE|READING|DRIVE|SETTINGS|SHEET|QUEUE)[A-Z_]*(?=['\":])", code)) - {"SB_READING_SCHEMA"}
         self.assertGreater(len(alerts), 12)
         for word in [*COLUMNS, *SUPPLIER_COLUMNS, *states, *sorted(alerts)]:
             self.assertIn("`%s`" % word, book)

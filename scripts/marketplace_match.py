@@ -252,12 +252,13 @@ class Extract:
     newest: date
 
 
-def read_sales_files(paths, platforms, created_from, read_on):
+def read_sales_files(paths, platforms, created_from, read_on, no_sale_yet=False):
     """Read the nightly sales_lines_<month>.csv files.
 
     Every month from the start date to the day the files were read must be there, and each earlier month
     must reach its last day: AutoCount has sales every day, so a file that ends sooner is an older copy.
     A credit note in a file that was left out or is too old would make a credited refund look open.
+    With `no_sale_yet` the month of `read_on` itself has no file, because AutoCount had no sale in it.
     """
     orders, days, seen = defaultdict(Booked), set(), set()
     for path in sorted(paths, key=lambda p: Path(p).name):
@@ -287,7 +288,7 @@ def read_sales_files(paths, platforms, created_from, read_on):
         raise MatchError(f"the AutoCount sales files have lines dated after the day given as read ({read_on})")
     year, month = created_from.year, created_from.month
     while (year, month) <= (read_on.year, read_on.month):
-        if (year, month) not in seen:
+        if (year, month) not in seen and not (no_sale_yet and (year, month) == (read_on.year, read_on.month)):
             raise MatchError(f"no AutoCount sales file for {year}-{month:02d}; a credit note in it would be missed")
         year, month = (year + 1, 1) if month == 12 else (year, month + 1)
     for year, month in sorted(seen):
@@ -1033,7 +1034,7 @@ def run(args):
         if gaps:
             raise MatchError(f"{s.platform}: no statement for {gaps}; a refund in it would be missed. Add the file for those days")
     platforms = {s.platform for s in statements}
-    extract = read_sales_files(args.sales_lines, set(settings.platforms), settings.created_from, read_on)
+    extract = read_sales_files(args.sales_lines, set(settings.platforms), settings.created_from, read_on, args.no_sale_yet)
     last = max(s.last for s in statements)
     if read_on < last:
         raise MatchError(f"the AutoCount sales files were read on {read_on}, older than the statement ({last}); "
@@ -1096,7 +1097,7 @@ def run_sales(args, today):
     order_export = read_order_exports(args.sitegiant_orders)
     checksums = {path: hashlib.sha256(Path(path).read_bytes()).hexdigest() for path in (*args.sitegiant_payments, *args.sitegiant_returns)}
     again = [Path(path).name for path, checksum in checksums.items() if checksum in reported.files]
-    extract = read_sales_files(args.sales_lines, set(settings.platforms), settings.created_from, read_on)
+    extract = read_sales_files(args.sales_lines, set(settings.platforms), settings.created_from, read_on, args.no_sale_yet)
     shopee = settings.platforms["Shopee"]
     comparer = marketplace_sales.Comparer(settings.gst_percent, shopee["refund_line_code"], shopee["bundle_code"])
     old_files = any(checksums[path] in reported.files for path in args.sitegiant_payments)
@@ -1332,6 +1333,9 @@ def read_arguments(argv=None):
     parser.add_argument("--sales-lines", nargs="+", required=True, help="nightly sales_lines_<month>.csv files")
     parser.add_argument("--autocount-read-on", required=True, metavar="YYYY-MM-DD",
                         help="the day the nightly files were made; its month must be among them")
+    parser.add_argument("--no-sale-yet", action="store_true",
+                        help="AutoCount had no sale yet in the month the files were made, so that month has no file. The weekly job says so after it "
+                             "checked it; never add this by hand to get past a missing file")
     parser.add_argument("--statements-to", metavar="YYYY-MM-DD",
                         help="the last day every statement must cover; the run stops when a file for an earlier day is missing")
     sitegiant = parser.add_argument_group("monthly net sales from SiteGiant (instead of --shopee, --lazada and --statements-to)")
