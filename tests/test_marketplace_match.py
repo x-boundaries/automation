@@ -271,11 +271,11 @@ class Case(unittest.TestCase):
         settings.write_text(json.dumps(self.settings), encoding="utf-8")
         return shopee, lazada, paths, settings
 
-    def run_match(self, out="out", expect=0, drop_months=()):
+    def run_match(self, out="out", expect=0, drop_months=(), more=()):
         shopee, lazada, sales, settings = self.files()
         sales = [p for p in sales if p.stem[-7:] not in drop_months]
         argv = ["--settings", str(settings), "--out", str(self.dir / out), "--autocount-read-on", self.read_on,
-                "--statements-to", self.statements_to, "--sales-lines", *map(str, sales)]
+                "--statements-to", self.statements_to, *more, "--sales-lines", *map(str, sales)]
         if self.shopee:
             argv += ["--shopee", str(shopee), *map(str, self.more_shopee)]
         if self.lazada:
@@ -1193,6 +1193,15 @@ class OutputTest(Case):
         self.read_on = "2026-12-29"  # an old copy given with today's date
         self.run_match(expect=2)
         self.assertIn("older copy", self.stderr)
+
+    def test_no_sale_yet_excuses_the_newest_month_only(self):
+        """The weekly job says so on the first of a month. The month before must still be whole."""
+        self.fill()  # the newest line is dated 28 December
+        self.read_on = "2027-01-01"
+        self.run_match(expect=2, more=["--no-sale-yet"])
+        self.assertIn("2026-12 ends on 2026-12-28", self.stderr)
+        self.run_match(expect=2, more=["--no-sale-yet"], drop_months=("2026-12",))
+        self.assertIn("no AutoCount sales file for 2026-12", self.stderr)
 
     def test_both_end_dates_are_on_the_screen(self):
         self.fill()
