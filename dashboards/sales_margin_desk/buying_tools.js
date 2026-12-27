@@ -56,7 +56,7 @@
     splitWeights: [3, 2, 1],
     adjustShare: 0.1,    // L8 rule: adjustments moving this share of sold + received: use the real closes
     baseMixDays: 60,     // order suggestion: days at the usual speed of its brand and category, mixed into an item's own speed
-    baseFewDays: 30,     // order suggestion: in stock for this many days or less in the base season: named under the figure
+    baseFewDays: 30,     // order suggestion: in stock for 1 to this many days in the base season: named under the figure
     baseMinShare: 0.5,   // order suggestion: a running season held for less than this share of its days is no base
     seasonsAhead: 4      // order suggestion: target seasons offered after the current one (orders go ~18 months ahead)
   };
@@ -906,7 +906,7 @@
   // ---- Tool: suggested order for a target season (labelled "Suggestion", owner ruling R1, 8 Dec 2026;
   // G0 r2 section 11). The decision stays with the buyer; every input and assumption is returned.
   //   Base:  the same half-season one year before the target (or the latest older one with data):
-  //          an AC2 season = per item, units as sold plus the days without stock at a mixed speed (wholeSeason; an item
+  //          an AC2 season = per item, units as sold plus the days without stock or still to come at a mixed speed (wholeSeason; an item
   //          with no day in stock on record is scaled by the days held only);
   //          an AC1 season = units as sold (no stock data before go-live: no correction), and only when the picked
   //          channels are the ones it holds, the two shops together. For any other pick the search passes over it.
@@ -1016,20 +1016,21 @@
   /* The line right under the figure, about the sales it starts from. The card shows it; it is also in the copied draft,
    * both Excel files and what Ask Claude reads. The new book: not to order from it yet, because the check on weeks that played
    * no part in choosing the rule did not prove it (#292 row 175); that part goes when a later check does. Then how much of
-   * the base comes from items with few days in stock, the group the tests found too high most often.
+   * the base comes from items with few days in stock, the group the tests put furthest above its later sales. An item
+   * with no day in stock on record is not one of them: a few days did not stretch it.
    * few: { items, units } of them; units: the whole base. */
   function baseLine(base, few, units) {
     if (base.source === "AC1") return "This is the shops' order only, from their sales in " + base.season + ". The online shops sell from the same stock and open orders, so all channels together may need more.";
     var open = "This figure is worked out in a new way that still has to be checked against the sales of later weeks. Do not order from it yet.";
     if (!few.items) return open;
     var one = few.items === 1, n = function (v) { return Math.round(v).toLocaleString("en-SG"); };
-    return open + " " + n(few.items) + (one ? " item here was" : " items here were") + " in stock for " + DEFAULTS.baseFewDays + " days or less in " + base.season + ". " + (one ? "It is " : "They are ") + n(few.units) + " of the " + n(units) +
+    return open + " " + n(few.items) + (one ? " item here was" : " items here were") + " in stock for 1 to " + DEFAULTS.baseFewDays + " days in " + base.season + ". " + (one ? "It is " : "They are ") + n(few.units) + " of the " + n(units) +
       " units this order starts from, and that part can still be too high. Check " + (one ? "it" : "them") + " first, in Base by style.";
   }
   /* What an item would sell in a season of `span` days with stock on every day. What it sold stays as sold. The days without
    * stock, or still to come, are added at its own speed mixed with mixDays days at the usual speed of its brand and category:
-   * a few days in stock say little about a whole season. On later weeks it put items with few days in stock less
-   * too high than their plain speed did, and did not put good sellers that were in stock all along too low (#292 row 175). */
+   * a few days in stock say little about a whole season. On later weeks its errors were smaller on average than
+   * those of the plain speed. Other rules had smaller ones: this one was chosen because it keeps what was really sold (#292 row 175). */
   function wholeSeason(sold, days, span, usual, mixDays) {
     return sold + (span - days) * (sold + mixDays * usual) / (days + mixDays);
   }
@@ -1234,7 +1235,7 @@
       ? (base.running ? "AC2 sales lines, " + base.season + " so far (" + dayIso(base.from) + " to " + dayIso(base.to) + ", " + base.held + " of " + base.span + " days)" : "AC2 sales lines, " + base.season + " (" + dayIso(base.from) + " to " + dayIso(base.to) + ")")
       : "AC1 history, " + base.season + " (" + seasonMonths(base.season)[0] + " to " + seasonMonths(base.season)[5] + ")";
     var methodWords = base.source === "AC2"
-      ? "units as sold; for the days of the season without stock, sales are added at the item's own speed, mixed with " + mixDays + " days at the usual speed of its brand and category (" + corrected + " item" + (corrected === 1 ? "" : "s") + "; " +
+      ? "units as sold; for the days of the season without stock or still to come, sales are added at the item's own speed, mixed with " + mixDays + " days at the usual speed of its brand and category (" + corrected + " item" + (corrected === 1 ? "" : "s") + "; " +
         scaled + " with no day in stock on record " + (scaled === 1 ? "is" : "are") + " scaled by the days held only)"
       : "units as sold; no stock-out correction is possible before go-live";
     result.available = true;
@@ -1289,7 +1290,7 @@
       result.notes.push("The base is AC1 history: no stock-out correction is possible.");
       if (base.partialMonths.length) result.notes.push("AC1 marks " + base.partialMonths.join(", ") + " as a partial month, so the base may read low.");
     }
-    if (base.running) result.notes.push(base.season + " is still running: its days so far are scaled up to the whole season.");
+    if (base.running) result.notes.push(base.season + " is still running: sales are added for its days still to come.");
     if (leadMonths < 18) result.notes.push("The target starts in " + leadMonths + " months, inside the usual 18-month order lead time: an in-season or late order.");
     if (needOk && spare >= 0.5) result.notes.push(Math.round(spare).toLocaleString("en-SG") + " units in stock or on open POs are more than their own style, colour and size is expected to sell, so they are taken off nothing else.");
     if (from.none) result.notes.push("Items that sold without a size are one " + NO_SIZE + " row: their whole target demand, less all their stock and open PO units.");

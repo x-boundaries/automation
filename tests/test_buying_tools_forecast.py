@@ -40,7 +40,7 @@ NOT_PROVEN = "This figure is worked out in a new way that still has to be checke
 
 def few_days(items, units, of, season="26FW"):
     """The line under an order from the new book, when some of its items had few days in stock."""
-    return NOT_PROVEN + (" %s here %s in stock for 30 days or less in %s. %s %s of the %s units this order starts from, and that part can still be too high. Check %s first, in Base by style." %
+    return NOT_PROVEN + (" %s here %s in stock for 1 to 30 days in %s. %s %s of the %s units this order starts from, and that part can still be too high. Check %s first, in Base by style." %
             (("1 item", "was", season, "It is", units, of, "it") if items == 1 else ("%d items" % items, "were", season, "They are", units, of, "them")))
 
 
@@ -643,10 +643,11 @@ class NewBookBaseTests(unittest.TestCase):
 
     @staticmethod
     def new_book(items, close="2026-11-30"):
-        """The fake files with only these items, their stock and marketplace sales in the online place. shop_sales: sold at the MG till."""
-        raw = made_up({c: {k: v for k, v in x.items() if k not in ("stock", "sales", "shop_sales")} for c, x in items.items()})
+        """The fake files with only these items, their stock and marketplace sales in the online place. shop_sales: sold at the MG till;
+        shop_stock: stock at a shop."""
+        raw = made_up({c: {k: v for k, v in x.items() if k not in ("stock", "sales", "shop_sales", "shop_stock")} for c, x in items.items()})
         book = l3.small_raw(raw, [(day, c, n) for c, x in items.items() for day, n in x.get("sales", ())],
-                            [[day, c, "ES1", n, "GR"] for c, x in items.items() for day, n in x.get("stock", ())], close)
+                            [[day, c, place, n, "GR"] for c, x in items.items() for key, place in (("stock", "ES1"), ("shop_stock", "OU1")) for day, n in x.get(key, ())], close)
         days = book["item_days"]
         till, codes = [c["name"] for c in days["channels"]].index("mg_pos"), [i[0] for i in days["items"]]
         days["rows"] += [[(date.fromisoformat(day) - date.fromisoformat(days["data_from"])).days, till, codes.index(c), n] + [0] * 8 for c, x in items.items() for day, n in x.get("shop_sales", ())]
@@ -698,12 +699,25 @@ class NewBookBaseTests(unittest.TestCase):
         self.assertAlmostEqual(got["GHOST"]["base"], 6 / 122 * 184, places=6)
         self.assertAlmostEqual(got["NEW"]["base"], self.season(12, 10, self.USUAL), places=6)
         self.assertEqual((out["base"]["corrected"], out["base"]["scaled"]), (4, 1))
+        # It is not an item with 1 to 30 days in stock: a few days did not stretch it. NEW is the only one.
+        self.assertEqual((got["GHOST"]["fewDays"], got["NEW"]["fewDays"]), (0, 1))
+        self.assertIn(" 1 item here was in stock for 1 to 30 days in 26FW. It is %d of the " % round(got["NEW"]["base"]), out["baseNote"])
 
     def test_the_usual_speed_is_that_of_the_picked_channels(self):
         items = dict(self.ITEMS, LONG=dict(self.ITEMS["LONG"], shop_sales=[("2026-08-06", 200)]))
         online, every = (self.styles(self.order(items=items, channels=c)) for c in (["marketplace"], None))
         self.assertAlmostEqual(online["NEW"]["base"], self.season(12, 10, self.USUAL), places=6)
         self.assertAlmostEqual(every["NEW"]["base"], self.season(12, 10, (12 + 261) / 254), places=6)
+
+    def test_days_in_stock_are_those_at_the_places_the_picked_channels_sell_from(self):
+        # NEW is at a shop all season and online for 10 days. For Esales it had 10 days in stock, whatever the shop holds.
+        items = dict(self.ITEMS, NEW=dict(self.ITEMS["NEW"], shop_stock=[("2026-08-01", 50)]))
+        online = self.styles(self.order(items=items, channels=["marketplace"]))["NEW"]
+        self.assertAlmostEqual(online["base"], self.season(12, 10, self.USUAL), places=6)
+        self.assertEqual(online["fewDays"], 1)
+        every = self.styles(self.order(items=items))["NEW"]
+        self.assertAlmostEqual(every["base"], self.season(12, 122, 73 / (3 * 122)), places=6)
+        self.assertEqual(every["fewDays"], 0, "with every channel picked, the days at the shop count")
 
     def test_the_usual_speed_is_that_of_the_season_only(self):
         # The season is over: February is not in it.
@@ -744,12 +758,20 @@ class NewBookBaseTests(unittest.TestCase):
         for last, few in (("2026-08-30", 1), ("2026-08-31", 0)):
             out = self.order(items={"ONE": dict(self.TEE, style="ONE", stock=[("2026-08-01", 5)], sales=[(last, 5)])})
             self.assertEqual(self.styles(out)["ONE"]["fewDays"], few, last)
-            self.assertEqual("in stock for 30 days or less" in out["baseNote"], bool(few), last)
+            self.assertEqual("in stock for 1 to 30 days" in out["baseNote"], bool(few), last)
 
     def test_the_input_line_says_how_the_base_is_made(self):
         said = {i["name"]: i["value"] for i in self.order()["inputs"]}["Base for a full season"]
-        self.assertIn("units as sold; for the days of the season without stock, sales are added at the item's own speed, mixed with 60 days at the usual speed of its brand and category", said)
+        self.assertIn("units as sold; for the days of the season without stock or still to come, sales are added at the item's own speed, mixed with 60 days at the usual speed of its brand and category", said)
         self.assertIn("(4 items; 0 with no day in stock on record are scaled by the days held only)", said)
+
+    def test_a_season_still_running_says_that_its_days_to_come_are_added(self):
+        # LONG was in stock on every day so far: all that is added to its 61 is for the days still to come.
+        running, over = (self.order(filter={"style": "LONG"}, close=close) for close in ("2026-11-30", "2027-01-31"))
+        self.assertAlmostEqual(self.styles(running)["LONG"]["base"], self.season(61, 122, self.USUAL), places=6)
+        self.assertIn("26FW is still running: sales are added for its days still to come.", running["notes"])
+        self.assertFalse([n for n in over["notes"] if "still running" in n])
+        self.assertNotIn("scaled up to the whole season", json.dumps(running))
 
 
 class OrderAddsUpTests(unittest.TestCase):

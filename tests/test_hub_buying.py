@@ -64,7 +64,7 @@ def words(h):
 # The page's channel pick "Both stores": the only one the old AutoCount, and so an order for 27SS, can be worked out for (#292 row 136).
 SHOPS = ["mg_pos", "jbm_pos"]
 SHOPS_LINE = "This is the shops' order only, from their sales in 26SS. The online shops sell from the same stock and open orders, so all channels together may need more."
-FEW_DAYS = r"^This figure is worked out in a new way that still has to be checked against the sales of later weeks\. Do not order from it yet\. \d+ items? here (was|were) in stock for 30 days or less in 26FW\. (It is|They are) [\d,]+ of the [\d,]+ units this order starts from, and that part can still be too high\. Check (it|them) first, in Base by style\.$"
+FEW_DAYS = r"^This figure is worked out in a new way that still has to be checked against the sales of later weeks\. Do not order from it yet\. \d+ items? here (was|were) in stock for 1 to 30 days in 26FW\. (It is|They are) [\d,]+ of the [\d,]+ units this order starts from, and that part can still be too high\. Check (it|them) first, in Base by style\.$"
 
 
 class BuyingViews(unittest.TestCase):
