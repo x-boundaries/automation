@@ -723,6 +723,22 @@ class AnswerTests(HandOverCase):
             self.assertIsNone(self.content(world))
             self.assertSays(world, "CANCELLED")
 
+    def test_a_cancelled_bill_that_staff_keyed_again_closes_with_set_aside(self) -> None:
+        world = self.posted()
+        world.fill(undo=True)
+        self.check(world)
+        self.answer(world, "CANCELLED", requested_at=self.sent(world, "undo")["requested_at"])
+        # Keyed as the row says, under another number: the check does not take it for this bill.
+        self.check(world, ac=books([PO], [GR], [{**PI, "supplier_reference": "70001-R1"}]))
+        self.assertSays(world, "CANCELLED", "tick set_aside")
+        self.assertNotEqual("IN AUTOCOUNT", world.row()["status"])
+        world.fill(set_aside=True)
+        self.check(world)
+        self.assertEqual(("SET ASIDE", "CANCELLED"), (world.row()["status"], world.row()["posting"]))
+        before = copy.deepcopy(world.data["sheet"])
+        self.assertEqual([], self.check(world)["saved"])
+        self.assertEqual(before, world.data["sheet"])
+
     def test_the_cells_of_people_are_not_written(self) -> None:
         world = self.posted()
         world.fill(undo=True)
