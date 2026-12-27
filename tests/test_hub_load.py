@@ -132,12 +132,12 @@ class SideFiles(unittest.TestCase):
 
     def test_only_the_views_that_need_a_file_wait_for_it(self):
         got = node(r"""
-        const views = ['home', 'report', 'sales summary', 'sales trend', 'sales top', 'sales items', 'sales net', 'sales orders', 'sales stores', 'sales issues', 'sales history', 'buying speed', 'buying seasons', 'buying stock', 'buying forecast', 'consign'];
-        out.without = {}; ['state', 'purchasing', 'netSales', 'ac1', 'ac1Money', 'consignment', 'orderLines'].forEach((k) => { out.without[k] = views.filter((v) => L.needs(v).indexOf(k) >= 0); });""")
+        const views = ['home', 'report', 'sales summary', 'sales trend', 'sales top', 'sales items', 'sales net', 'sales orders', 'sales stores', 'sales issues', 'sales history', 'buying speed', 'buying seasons', 'buying stock', 'buying forecast', 'consign', 'sales targets'];
+        out.without = {}; ['state', 'purchasing', 'netSales', 'ac1', 'ac1Money', 'consignment', 'orderLines', 'targets'].forEach((k) => { out.without[k] = views.filter((v) => L.needs(v).indexOf(k) >= 0); });""")
         self.assertEqual(got["without"], {
             "state": ["buying speed", "buying seasons", "buying stock", "buying forecast"], "purchasing": [], "netSales": [],
-            "ac1": ["buying seasons", "buying forecast"], "ac1Money": ["sales history"], "consignment": ["consign"], "orderLines": []},
-            "purchase orders, marketplace net sales and the orders are named in a line of the pages that show them")
+            "ac1": ["buying seasons", "buying forecast"], "ac1Money": ["sales history"], "consignment": ["consign"], "orderLines": [], "targets": ["sales targets"]},
+            "purchase orders, marketplace net sales and the orders are named in a line of the pages that show them, and so are the targets on the Marketplace report")
 
 
 if __name__ == "__main__":

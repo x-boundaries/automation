@@ -8,7 +8,7 @@
    orders and lets several people enter expected dates. It reads the hourly order file from the AC2 stock folder
    through the viewer's own Google Drive connector, and the dates from the `Expected deliveries` Sheet through the
    viewer's own Google Sheets connector. It only ever adds rows to that Sheet. No Sheet id, order or vendor is kept
-   in this file. The rules are in dashboards/shared/xb_deliveries.js. Before publishing, fill the EMBED lines with
+   in this file. The rules are in dashboards/shared/xb_deliveries.js, the calls to the Sheet in dashboards/shared/xb_sheet.js. Before publishing, fill the EMBED lines with
    scripts/dashboard_embed.py. */
 /* Colours and fonts from the private XB brand guide (Drive). Change them there first. */
 :root {
@@ -300,13 +300,14 @@ summary { cursor: pointer; min-height: 44px; display: flex; align-items: center;
 </div>
 
 <!-- EMBED dashboards/shared/xb_deliveries.js -->
+<!-- EMBED dashboards/shared/xb_sheet.js -->
 <!-- EMBED dashboards/hub/hub_tables.js -->
 <!-- EMBED dashboards/hub/hub_xlsx.js -->
 <script>
 (() => {
   'use strict';
-  const D = window.XBDeliveries, T = window.XBHubTables, X = window.XBHubXlsx;
-  const DRIVE = 'Google Drive', SHEETS = 'Google Sheets';
+  const D = window.XBDeliveries, S = window.XBSheet, T = window.XBHubTables, X = window.XBHubXlsx;
+  const DRIVE = S.DRIVE;
   // Fixed names; the runbook (docs/delivery_tracker.md) creates the Sheet so.
   const SHEET_TITLE = 'Expected deliveries';
   const TAB = 'Deliveries', ITEM_TAB = 'Delivery items';
@@ -316,7 +317,7 @@ summary { cursor: pointer; min-height: 44px; display: flex; align-items: center;
   const FOLDER_MIME = 'application/vnd.google-apps.folder';
   const ID_RE = /^[A-Za-z0-9_-]{20,100}$/;
   const STORE_KEY = 'xb-deliveries-pick';
-  const FIND_MAX_PAGES = 5, ROWS_PER_PAGE = 300, ORDERS_PER_PAGE = 25, APPEND_ROWS = 500, PICK_ROWS = 300;
+  const FIND_MAX_PAGES = 5, ROWS_PER_PAGE = 300, ORDERS_PER_PAGE = 25, PICK_ROWS = 300;
   const $ = (id) => document.getElementById(id);
 
   // ---------- small helpers (every value from the Sheet, the file or Drive is set as text, never markup)
@@ -371,41 +372,20 @@ summary { cursor: pointer; min-height: 44px; display: flex; align-items: center;
       console.error(err);
       return { title: 'The page could not work out the counts.', detail: 'This is a fault of the page, not of your connection. Tell the automation owner.', code: 'Code: page_fault' };
     }
-    const code = (err && err.code) || 'upstream_error', svc = (err && err.svc) || 'The connection';
-    const map = {
-      needs_reauth: [svc + ' needs to be reconnected.', 'Reconnect ' + svc + ' in claude.ai Settings > Connectors, then select Reload.'],
-      server_not_connected: [svc + ' is not connected for you.', 'Add ' + svc + ' in claude.ai Settings > Connectors, then select Reload.'],
-      selection_required: ['Choose which ' + svc + ' connection to use.', 'claude.ai asks which one; then select Reload.'],
-      not_in_manifest: ['This page is not allowed to use ' + svc + ' for you.', 'Allow ' + svc + ' in this page\'s Permissions menu, then select Reload.'],
-      blocked_by_policy: [svc + ' is not available to this page for you.', 'Ask the automation owner.'],
-      approval_required: ['This needs your approval.', 'Select Reload and allow ' + svc + ' when claude.ai asks.'],
-      tool_error: [svc + ' refused the request.', 'Check that the Sheet and the AC2 stock folder are shared with you, then select Reload.'],
-      server_unavailable: [svc + ' did not answer in time.', 'Select Reload in a minute.'],
-      response_too_large: ['The Sheet is too large to read here.', 'Tell the automation owner.'],
-      file_schema: ['The purchase order file is not one this page can read.', 'Tell the automation owner. Nothing was saved.'],
-      sheet_layout: ['The Sheet does not have the expected layout.', (err && err.message) || ''],
+    const code = (err && err.code) || 'upstream_error';
+    const own = {
+      tool_error: 'Check that the Sheet and the AC2 stock folder are shared with you, then select Reload.',
+      file_schema: 'Tell the automation owner. Nothing was saved.',
     };
-    const [title, detail] = map[code] || [svc + ' could not be reached.', 'Select Reload. If it keeps failing, tell the automation owner.'];
+    const said = S.trouble(err, 'Reload'), title = code === 'file_schema' ? 'The purchase order file is not one this page can read.' : said.title, detail = own[code] || said.detail;
     return { title, detail, code: 'Code: ' + code };
   }
 
-  /* The viewer's connectors. A failed read is tried once more; a write never is (reading back shows if it landed). */
+  /* The viewer's connectors. How they are called, and how rows are added to the Sheet, is in dashboards/shared/xb_sheet.js. */
   class Connectors {
-    constructor(mcp) { this.mcp = mcp; }
-    async call(server, tool, input, retried) {
-      try {
-        const r = await this.mcp.callTool(server, tool, input, { cache: false });
-        let p = r && r.payload !== undefined ? r.payload : r;
-        if (p && typeof p.content === 'object' && p.content && !Array.isArray(p.content)) p = p.content;
-        if (typeof p === 'string') { try { p = JSON.parse(p); } catch (e) { /* not JSON: the caller refuses it */ } }
-        return p;
-      } catch (err) {
-        if (!retried && err && err.retryable && tool !== 'append_values') {
-          await new Promise((r) => setTimeout(r, Math.max(err.retryAfterMs || 0, 1500)));
-          return this.call(server, tool, input, true);
-        }
-        throw { code: err && err.code, message: err && err.message, svc: server };
-      }
+    constructor(mcp) {
+      const link = S.link(mcp);
+      this.call = link.call; this.rows = link.rows; this.add = link.add;
     }
     // Every file with exactly this title that the viewer can see. The page never picks between several.
     async find(query, title, mime) {
@@ -469,21 +449,15 @@ summary { cursor: pointer; min-height: 44px; display: flex; align-items: center;
         list: found.map((f) => el('span', null, ['Last changed ' + time(f.modifiedTime) + ' · ', el('a', { href: sheetUrl(f.id), target: '_blank', rel: 'noopener', text: 'Open this copy ↗' })])),
       } : { title: 'No Sheet called "' + SHEET_TITLE + '" is shared with you.', detail: 'Ask the automation owner to share it with you as an editor, then select Reload.' });
     }
-    async tab(name) {
-      const p = await this.c.call(SHEETS, 'get_values', { spreadsheetId: this.id, range: "'" + name + "'" });
-      if (!p || (p.values !== undefined && !Array.isArray(p.values))) throw { code: 'tool_error', svc: SHEETS };
-      return p.values || [];
-    }
     async read() {
       // Items last: a delivery row read here always has its item rows, which were written before it.
-      const deliveries = await this.tab(TAB);
-      return D.parseSheet(deliveries, await this.tab(ITEM_TAB));
+      const deliveries = await this.c.rows(this.id, TAB);
+      return D.parseSheet(deliveries, await this.c.rows(this.id, ITEM_TAB));
     }
-    append(tab, values) { return this.c.call(SHEETS, 'append_values', { spreadsheetId: this.id, range: "'" + tab + "'!A1", values }); }
     // The delivery row goes last: until it is there, the change does not count.
     async add(rows) {
-      for (let i = 0; i < rows.items.length; i += APPEND_ROWS) await this.append(ITEM_TAB, rows.items.slice(i, i + APPEND_ROWS));
-      await this.append(TAB, [rows.delivery]);
+      await this.c.add(this.id, ITEM_TAB, rows.items);
+      await this.c.add(this.id, TAB, [rows.delivery]);
     }
   }
 
