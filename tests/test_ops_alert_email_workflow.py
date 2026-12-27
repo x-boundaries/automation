@@ -52,6 +52,7 @@ ALLOWED_TYPES = {
     "n8n-nodes-base.dataTable",
     "n8n-nodes-base.httpRequest",
     "n8n-nodes-base.set",
+    "n8n-nodes-base.wait",
     "n8n-nodes-base.stickyNote",
 }
 EXPECTED_EDGES = {
@@ -76,7 +77,10 @@ EXPECTED_EDGES = {
     (GMAIL, 0, "Log Email Sent"),
     (GMAIL, 1, "Classify Send Error"),
     ("Log Email Sent", 0, "Return Sent"),
-    ("Classify Send Error", 0, "Log Send Failed"),
+    ("Classify Send Error", 0, "Try Sending Again"),
+    ("Try Sending Again", 0, "Wait Before Next Try"),
+    ("Try Sending Again", 1, "Log Send Failed"),
+    ("Wait Before Next Try", 0, GMAIL),
     ("Log Send Failed", 0, "Return Send Failed"),
 }
 HEALTH_WORKFLOW = Path(__file__).resolve().parents[1] / "n8n-workflows" / "xb_daily_health.workflow.json"
@@ -729,16 +733,22 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
                       {"error": "Request failed with status code 429"},
                       # Defensive: an object shape, or nothing at all, still maps to a closed code.
                       {"error": {"message": "socket hang up", "code": "ECONNRESET"}},
+                      # The HTTP Request step gives n8n's error object: httpCode is the network code when no answer came.
+                      {"error": {"httpCode": "ENOTFOUND", "message": "getaddrinfo ENOTFOUND gmail.googleapis.com"}},
+                      {"error": {"httpCode": "EAI_FAIL", "message": "getaddrinfo EAI_FAIL gmail.googleapis.com"}},
+                      # A port or a word in the text is no status, and a text alone never proves "no connection".
+                      {"error": {"httpCode": "ENETUNREACH", "message": "connect ENETUNREACH 192.0.2.1:443"}},
+                      {"error": "getaddrinfo ENOTFOUND gmail.googleapis.com"},
                       {"error": {"message": "Forbidden", "httpCode": "403"}},
                       {},
                   ]), body))
         done = subprocess.run([shutil.which("node"), "-e", script], capture_output=True, text=True, timeout=60)
         self.assertEqual(done.returncode, 0, done.stderr)
         codes = json.loads(done.stdout)
-        self.assertEqual(codes, ["gmail_error", "gmail_error", "gmail_error", "http_429", "gmail_error", "http_403",
-                                 "gmail_error"])
+        self.assertEqual(codes, ["gmail_error", "gmail_error", "gmail_error", "http_429", "no_answer", "no_connection",
+                                 "no_connection", "gmail_error", "gmail_error", "http_403", "gmail_error"])
         for code in codes:
-            self.assertRegex(code, r"^(gmail_error|http_[45][0-9][0-9])$")
+            self.assertRegex(code, r"^(no_connection|no_answer|gmail_error|http_[45][0-9][0-9])$")
 
     # ---- daily summary path (#288 slice 3) ---- #
     def daily(self, **overrides):
