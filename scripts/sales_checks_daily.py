@@ -26,15 +26,15 @@ Standard library only. Docs: docs/sales_checks.md
 """
 
 import argparse
+import contextlib
 import csv
-import gzip
 import io
 import json
 import os
 import re
 import sys
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
@@ -65,6 +65,8 @@ NO_NUMBER, NOT_YET, NEVER, NOT_IN_SHOPIFY = "no_order_number", "not_in_autocount
 TWICE, NOT_INVOICED, LIST_PRICE, NO_GST, GIFT_CARD = "refund_twice", "replacement_not_invoiced", "credit_note_at_list_price", "no_gst", "gift_card"
 OTHER_DAY, NOT_EXPLAINED = "credit_note_on_another_day", "not_explained"
 
+NO_ITEM = "\0no item"  # AutoCount's money that no item of its document could take, in the place of an item code. In the list it is null
+
 CODES = {
     "done": (0, "The new list is made and the Hub can read it."),
     "tried": (0, "A trial: the list is in the folder you named. Nothing else was touched."),
@@ -74,7 +76,7 @@ CODES = {
         "autocount_missing", "autocount_failed", "autocount_old", "autocount_incomplete")},
     "autocount_unreadable": (1, "A nightly file of AutoCount does not have the shape this job knows."),
     "key_missing": (1, "A key is not in toolkit env on this computer. Its name is given."),
-    "shopify_key_refused": (1, "Shopify does not accept the key."),
+    "shopify_key_refused": (1, "Shopify does not accept the key, or it was not saved whole."),
     "shopify_orders_refused": (1, "The key is right, but Shopify does not let the app read orders: its access to protected customer data is missing."),
     "shopify_rights_differ": (1, "The key must have exactly two rights: read orders, and read orders older than 60 days. No order was read."),
     "shopify_wrong_store": (1, "The key belongs to another store. No order was read."),
@@ -183,7 +185,7 @@ ORDERS_QUERY = """query XbSalesChecksOrders($first: Int, $after: String, $search
   orders(first: $first, after: $after, query: $search, sortKey: ID) {
     pageInfo { hasNextPage endCursor }
     nodes {
-      id name createdAt edited test
+      id name edited test
       agreements(first: %d) {
         pageInfo { hasNextPage endCursor }
         nodes { happenedAt sales(first: %d) { pageInfo { hasNextPage endCursor } nodes { ...SaleLine } } }
@@ -193,7 +195,7 @@ ORDERS_QUERY = """query XbSalesChecksOrders($first: Int, $after: String, $search
 }""" % (EVENTS_ON_A_PAGE, LINES_ON_A_PAGE) + _LINE
 ONE_ORDER_QUERY = """query XbSalesChecksOneOrder($id: ID!, $event: String, $line: String) {
   order(id: $id) {
-    id name createdAt edited test
+    id name edited test
     agreements(first: 1, after: $event) {
       pageInfo { hasNextPage endCursor }
       nodes { happenedAt sales(first: %d, after: $line) { pageInfo { hasNextPage endCursor } nodes { ...SaleLine } } }
@@ -239,6 +241,15 @@ def _cut_short(good):
         raise JobError("shopify_cut_short")
 
 
+@contextlib.contextmanager
+def _in_our_words():
+    """What the Shopify client says, as one of this job's codes."""
+    try:
+        yield
+    except direct.ShopifyDirectError as error:
+        raise JobError(SHOPIFY_CODES.get(error.code, "shopify_cut_short"), error.code) from None
+
+
 class ShopifyOrders(direct.ShopifyDirectClient):
     """Reads order records with a key that has two rights and no other."""
 
@@ -247,9 +258,10 @@ class ShopifyOrders(direct.ShopifyDirectClient):
     MOST_SECONDS = 1200  # the task itself is stopped after 30 minutes
 
     def __init__(self, settings, read_key, transport):
-        tokens = direct.ClientCredentialsTokenProvider(
-            settings.shop_domain, read_key(settings.client_id_name), read_key(settings.client_secret_name),
-            transport=transport, clock=lambda: datetime.now(direct.timezone.utc), accepted_scopes=self.accepted_scopes)
+        with _in_our_words():
+            tokens = direct.ClientCredentialsTokenProvider(
+                settings.shop_domain, read_key(settings.client_id_name), read_key(settings.client_secret_name),
+                transport=transport, clock=lambda: datetime.now(direct.timezone.utc), accepted_scopes=self.accepted_scopes)
         super().__init__(shop_domain=settings.shop_domain, api_version=settings.api_version, token_provider=tokens, transport=transport,
                          sleep=lambda seconds: direct.time.sleep(seconds), deadline=direct.time.monotonic() + self.MOST_SECONDS)
         self._store_gid = settings.store_gid
@@ -259,7 +271,7 @@ class ShopifyOrders(direct.ShopifyDirectClient):
 
     def read(self, first_day, wanted):
         """{number: order} of every order that changed since `first_day`, and of the `wanted` numbers when Shopify has them."""
-        try:
+        with _in_our_words():
             self.verify_session(store_gid=self._store_gid)
             since = datetime(first_day.year, first_day.month, first_day.day) - timedelta(hours=8)
             found = self._orders(f"updated_at:>='{since:%Y-%m-%dT%H:%M:%SZ}'")
@@ -267,8 +279,6 @@ class ShopifyOrders(direct.ShopifyDirectClient):
             _cut_short(found and len(missing) <= MOST_ASKED_BY_NAME)
             for number in missing:
                 found.update({name: order for name, order in self._orders(f"name:'{number}'").items() if name == number})
-        except direct.ShopifyDirectError as error:
-            raise JobError(SHOPIFY_CODES.get(error.code, "shopify_cut_short"), error.code) from None
         return found
 
     def _orders(self, search):
@@ -352,7 +362,7 @@ class Document:
     type: str
     number: str
     order: str  # empty when AutoCount has none
-    lines: tuple  # of (item code, units, net cents, cost cents)
+    lines: tuple  # of (item code or NO_ITEM, units, net cents, cost cents)
 
 
 class AutoCountSales:
@@ -364,14 +374,12 @@ class AutoCountSales:
         self.checked_to = self.read_on - timedelta(days=1)
         try:
             self._read_documents()
-            self.adjusted = self._adjusted_orders(settings.adjustment_item_code)
+            self._read_sales_lines(settings.adjustment_item_code)
         except (KeyError, IndexError, TypeError, ValueError, ArithmeticError, EOFError, OSError):
             raise JobError("autocount_unreadable") from None
 
     def _read_documents(self):
-        raw = json.loads(gzip.decompress(self._files.finance_file(outputs.ORDER_LINES_NAME, "order lines")))
-        if (raw["schema"], raw["version"], raw["as_of_local"]) != (outputs.ORDER_LINES_SCHEMA, outputs.ORDER_LINES_VERSION, self.read_at.isoformat()):
-            raise ValueError
+        raw = self._files.order_lines()
         self.first_day = date.fromisoformat(raw["data_from"])
         shopify = [channel["name"] for channel in raw["channels"]].index(outputs.SHOPIFY_CHANNEL)
         self.documents, self._newest_cost = [], {}
@@ -386,14 +394,27 @@ class AutoCountSales:
                 day = self.first_day + timedelta(days=row["day"])
                 self.documents.append(Document(day, row["doc_type"], row["doc_no"], row["shopify_order"], tuple(lines)))
 
-    def _adjusted_orders(self, code):
-        """The orders that still have the plugin's own line on an invoice. The amount is never used."""
-        total = defaultdict(Decimal)
+    def _read_sales_lines(self, adjustment_code):
+        """What the order lines do not have: the money on no item, and the orders that still have the plugin's own line on an invoice.
+
+        A discount line gives its money to the items of its document. What it has left has no item there to take it, for
+        example on a correction with only an adjustment line. The Hub counts it as sales on no product, so it counts here."""
+        adjusted, on_no_item = defaultdict(Decimal), defaultdict(Decimal)
         for _, data in self._files.sales_lines_from(self.first_day):
             for row in csv.DictReader(io.StringIO(data.decode("utf-8"))):
-                if row["channel"] == outputs.SHOPIFY_CHANNEL and row["item_code"] == code:
-                    total[row["mp_order_id"].strip()] += Decimal(row["subtotal"])
-        return {order for order, amount in total.items() if amount}
+                if row["channel"] != outputs.SHOPIFY_CHANNEL:
+                    continue
+                if row["item_code"] == adjustment_code:
+                    adjusted[row["mp_order_id"].strip()] += Decimal(row["subtotal"])
+                if row["kind"] == "discount" and Decimal(row["net_subtotal"]):
+                    on_no_item[(date.fromisoformat(row["doc_date"]), row["doc_type"], row["doc_no"])] += Decimal(row["net_subtotal"])
+        self.adjusted = {order for order, amount in adjusted.items() if amount}
+        for place, document in enumerate(self.documents):
+            net = outputs.to_cents(on_no_item.pop((document.day, document.type, document.number), 0))
+            if net:
+                self.documents[place] = replace(document, lines=(*document.lines, (NO_ITEM, 0, net, 0)))
+        if any(day >= self.first_day for day, _, _ in on_no_item):
+            raise ValueError  # money of a document that the order lines do not have
 
     def unit_cost(self, code, documents):
         """What the item cost on this order, else what it cost last anywhere. None when AutoCount never sold it."""
@@ -412,15 +433,15 @@ class Difference:
     document: str  # its number, only for a document without an order number
     why: list
     to_put_right: bool
-    autocount: tuple  # (units, cents), so that the Hub sees when AutoCount changed after this list
+    autocount: tuple  # (units, cents) on its items and the number of documents, so that the Hub sees when AutoCount changed after this list
     shopify: tuple
-    lines: list  # of (day, item code, units, net cents, cost cents)
+    lines: list  # of (day, item code or NO_ITEM, units, net cents, cost cents)
     last_day: date  # of the last sale, refund or document. A refund of today can make the day of an old sale differ
 
     def as_written(self, first_day):
         return {"order": self.order, "document": self.document, "why": self.why, "to_put_right": self.to_put_right,
-                "autocount": [_number(self.autocount[0]), self.autocount[1]], "shopify": [_number(self.shopify[0]), self.shopify[1]],
-                "lines": [[(day - first_day).days, code, _number(units), net, cost] for day, code, units, net, cost in self.lines]}
+                "autocount": [_number(self.autocount[0]), self.autocount[1]], "autocount_documents": self.autocount[2], "shopify": [_number(self.shopify[0]), self.shopify[1]],
+                "lines": [[(day - first_day).days, None if code == NO_ITEM else code, _number(units), net, cost] for day, code, units, net, cost in self.lines]}
 
 
 def _number(units):
@@ -452,7 +473,7 @@ class Comparison:
         """Shopify's side of it stands under its own order, so this one is left out: together they would count twice."""
         sold = self._in_autocount([document])
         lines = [(day, code, -units, -net, -cost) for (day, code), (units, net, cost) in sorted(sold.items())]
-        return Difference("", document.number, [NO_NUMBER], True, _sum(sold), (0, 0), lines, document.day)
+        return Difference("", document.number, [NO_NUMBER], True, self._in_the_order_lines([document]), (0, 0), lines, document.day)
 
     def _compare(self, number, documents):
         ours, theirs = self._in_autocount(documents), self._in_shopify(self._orders.get(number))
@@ -477,7 +498,7 @@ class Comparison:
         why = self._why(order, documents, lines, any(change > 0 for change in units.values()), not items_differ and abs(off) < ROUNDING)
         wrong = why != [NOT_YET] and (items_differ or abs(off) >= ROUNDING)
         days = [thing.day for thing in (*documents, *(order.lines if order else ())) if thing.day <= self._books.checked_to]
-        return Difference(number, "", why, wrong, _sum(ours), _sum(theirs), lines, max(days))
+        return Difference(number, "", why, wrong, self._in_the_order_lines(documents), _sum(theirs), lines, max(days))
 
     def _in_autocount(self, documents):
         """{(day, item code): [units, net, cost]}"""
@@ -487,6 +508,11 @@ class Comparison:
                 for code, *figures in document.lines:
                     found[(document.day, code)] = [a + b for a, b in zip(found[(document.day, code)], figures)]
         return dict(found)
+
+    def _in_the_order_lines(self, documents):
+        """(units, net, documents) as a reader finds them in the nightly order lines, which have no money on no item."""
+        sold = self._in_autocount(documents)
+        return (*_sum({key: figures for key, figures in sold.items() if key[1] != NO_ITEM}), sum(document.day <= self._books.checked_to for document in documents))
 
     def _in_shopify(self, order):
         """{(day, item code): [units, net]}. Money that is on no item goes to the largest item of that day, else of any day."""
@@ -510,7 +536,7 @@ class Comparison:
     def _give_codes(theirs, ours):
         """A Shopify line without a code takes the only AutoCount item of the same order, day and units."""
         for key in [key for key in theirs if not key[1]]:
-            same = [k for k, figures in ours.items() if k[0] == key[0] and k not in theirs and figures[0] == theirs[key][0]]
+            same = [k for k, figures in ours.items() if k[0] == key[0] and k[1] != NO_ITEM and k not in theirs and figures[0] == theirs[key][0]]
             if len(same) == 1:
                 theirs[same[0]] = theirs.pop(key)
 
@@ -561,13 +587,15 @@ class DifferencesList:
     """The file the Hub reads, as bytes."""
 
     BASIS = ("Shopify's own net sale less AutoCount's, without GST and shipping, in cents. day counts from data_from. AutoCount's figure of an order holds "
-             "until checked_to. cost is AutoCount's; null when it never sold the item. Add every line of an order, or none.")
+             "until checked_to. cost is AutoCount's; null when it never sold the item. Add every line of an order, or none. "
+             "item_code null takes off money that AutoCount has on no item, which sales_item_days has under unallocated.")
 
     def __init__(self, data):
         self.data, self.raw = data, weekly._json(data)
         if self.raw is None or self.raw.get("schema") != LIST_SCHEMA:
             raise ValueError
         self.list_of = date.fromisoformat(self.raw["autocount_as_of"][:10])
+        self.orders, self.counts = self.raw["orders"], self.raw["counts"]
 
     @classmethod
     def make(cls, books, orders, now):
@@ -635,17 +663,36 @@ class ListFile:
         weekly._write_whole(self._own, made.data)
 
     def give_to_the_hub(self, made):
-        """Write it over the Hub's copy in place and read it back. This also puts right a copy that was cut short."""
+        """Write it over the Hub's copy in place and read it back. This also puts right a copy that was cut short.
+
+        When that fails, the copy from before is put back: half a list is no list."""
         try:
             if not self._hub.exists():
                 with open(self._hub, "xb"):  # the folder itself is never made: a drive that is not there must be seen
                     pass
-            if self._hub.read_bytes() != made.data:
-                weekly._write_in_place(self._hub, made.data)
-            if self._hub.read_bytes() != made.data:
-                raise OSError
+            before = self._hub.read_bytes()
+            try:
+                self._write(made.data)
+            except OSError:
+                self._write(before)
+                raise
         except OSError:
             raise JobError("list_not_copied") from None
+
+    def _write(self, data):
+        """The opening brace goes in last: the start of a new list with the end of an old one behind it can be read as a list."""
+        if self._hub.read_bytes() != data:
+            for whole in (b" " + data[1:], data) if data else (data,):
+                weekly._write_in_place(self._hub, whole)
+        if self._hub.read_bytes() != data:
+            raise OSError
+
+    def the_hub_has(self):
+        """The list that the Hub can read now, or None."""
+        try:
+            return DifferencesList(self._hub.read_bytes())
+        except (KeyError, TypeError, ValueError, OSError):
+            return None
 
 
 # ---------------------------------------------------------------------------------------------
@@ -673,7 +720,7 @@ class SalesChecks:
         return made
 
     def run(self):
-        """(code, where, the list the Hub has now or None). Whatever happens, the status file says how the night ended."""
+        """(code, where, the list the Hub can read now or None). Whatever happens, the status file says how the night ended."""
         code, where, last = "done", "", None
         try:
             last = self._file.last()
@@ -691,14 +738,15 @@ class SalesChecks:
                 self._file.give_to_the_hub(last)
             except JobError as error:
                 code = error.code if code == "done" else code  # the first thing that went wrong is what a person must know
-        self._write_status(code, last)
-        return code, where, last
+        shown = self._file.the_hub_has()
+        self._write_status(code, shown)
+        return code, where, shown
 
-    def _write_status(self, code, last):
-        counts = last.raw["counts"] if last else {}
+    def _write_status(self, code, shown):
+        counts = shown.counts if shown else {}
         weekly._write_json(self._settings.work_folder / STATUS_FILE, {
             "schema": STATUS_SCHEMA, "finished_at": self._now.strftime("%Y-%m-%dT%H:%M:%S+08:00"), "code": code, "exit": CODES[code][0],
-            "list_of": last and str(last.list_of), "orders": len(last.raw["orders"]) if last else 0,
+            "list_of": shown and str(shown.list_of), "orders": len(shown.orders) if shown else 0,
             **{name: counts.get(name, 0) for name in ("to_put_right", "new_to_put_right", "not_explained", "new_not_explained", "lines_without_cost")}})
 
 
@@ -710,8 +758,8 @@ def _said(code, where="", made=None):
     number, sentence = CODES[code]
     print(f"{sentence} ({code}){': ' + where if where else ''}", file=sys.stderr if number else sys.stdout)
     if made and not number:
-        counts = made.raw["counts"]
-        print(f"Checked to {made.raw['checked_to']}: {counts['orders_compared']} orders of Shopify, {len(made.raw['orders'])} differ, {counts['to_put_right']} to put right, "
+        counts = made.counts
+        print(f"Checked to {made.raw['checked_to']}: {counts['orders_compared']} orders of Shopify, {len(made.orders)} differ, {counts['to_put_right']} to put right, "
               f"{counts['not_explained']} not explained, {counts['lines_without_cost']} lines without a cost.")
         print("Reasons: " + (", ".join(f"{reason} {count}" for reason, count in counts["by_reason"].items()) or "none") + ".")
     return number

@@ -31,6 +31,7 @@ Standard library only. Docs: docs/marketplace_returns.md, "The weekly job".
 import argparse
 import contextlib
 import csv
+import gzip
 import hashlib
 import io
 import itertools
@@ -48,6 +49,7 @@ import marketplace_items
 import marketplace_match
 import marketplace_sales
 import marketplace_statements as ms
+import sales_margin_outputs as nightly
 
 REPO = Path(__file__).resolve().parent.parent
 SGT = timezone(timedelta(hours=8))
@@ -58,7 +60,7 @@ STATUS_SCHEMA = "xb.marketplace_weekly.status.v1"
 HUB_COPY_SCHEMA = "xb.marketplace_weekly.hub_copy.v1"
 RECEIPT_FILE, RUN_FILE, SCREEN_FILE = "pulled_files.json", "run.json", "screen.txt"
 STATUS_FILE, STOP_FILE, HUB_COPY_FILE, NEWEST_FILE = "last_run_status.json", "last_stop.txt", "hub_copy.json", "newest_run.json"
-MANIFEST_FILE, MARGIN_FEED_FILE = "latest_manifest.json", "sales_margin_feed.json.gz"
+MANIFEST_FILE, MARGIN_FEED_FILE, SALES_FILE = "latest_manifest.json", "sales_margin_feed.json.gz", "sales_lines_{}.csv"  # and the month
 REPORTED_FILE, NET_SALES_FILE = marketplace_sales.REPORTED_FILE, marketplace_sales.NET_SALES_FILE
 
 ROUTES = ("folder",)  # an API or a script that pulls the files can come later
@@ -327,7 +329,7 @@ class AutoCountFiles:
         if self.read_on < not_before:
             raise JobError("autocount_old")
         folder.mkdir(parents=True)
-        return [self._keep(folder / f"sales_lines_{month}.csv", data) for month, data in self.sales_lines_from(first_day)]
+        return [self._keep(folder / SALES_FILE.format(month), data) for month, data in self.sales_lines_from(first_day)]
 
     def copy_margin_feed_to(self, folder):
         """The cost of every item sold, from the same night."""
@@ -337,11 +339,29 @@ class AutoCountFiles:
         """The bytes of one file of the finance folder, which are the ones in the manifest."""
         return self._read(self._finance, name, self._finance_names, label)
 
+    def order_lines(self):
+        """The documents of the same night, of every channel but the marketplaces. ValueError when it is not that table."""
+        raw = json.loads(gzip.decompress(self.finance_file(nightly.ORDER_LINES_NAME, "order lines")))
+        if (raw["schema"], raw["version"], raw["as_of_local"]) != (nightly.ORDER_LINES_SCHEMA, nightly.ORDER_LINES_VERSION, self.read_at.isoformat()):
+            raise ValueError
+        return raw
+
+    def _no_sale_yet(self, month):
+        """The nightly job writes the sales lines of a month only when it has a sale. The orders of the same night must say so too."""
+        try:
+            raw = self.order_lines()
+            first_day, day = date.fromisoformat(raw["data_from"]), raw["document_fields"].index("day")
+            return all(marketplace_sales.Month.of(first_day + timedelta(days=document[day])) != month for document in raw["documents"])
+        except (KeyError, IndexError, TypeError, ValueError, EOFError, OSError):
+            raise JobError("autocount_missing", str(month)) from None
+
     def sales_lines_from(self, first_day):
         """(month, the bytes of its sales lines) for every month from `first_day` on, newest first."""
         month = marketplace_sales.Month.of(self.read_on)
+        if SALES_FILE.format(month) not in self._names and self._no_sale_yet(month):
+            month = month.before
         while month.last >= first_day:
-            yield str(month), self._read(self._sales, f"sales_lines_{month}.csv", self._names, str(month))
+            yield str(month), self._read(self._sales, SALES_FILE.format(month), self._names, str(month))
             month = month.before
 
     @staticmethod
@@ -1076,9 +1096,10 @@ class WeeklyJob:
     def _match(self, result, last, month, read_on, pulled, sales_files, feed, receives, shopee_files):
         """The same command a person gives, with its screen kept beside the result."""
         screen = io.StringIO()
+        no_sale_yet = SALES_FILE.format(marketplace_sales.Month.of(read_on)) not in [path.name for path in sales_files]  # AutoCountFiles has checked that
         args = marketplace_match.read_arguments([
             "--settings", str(self._settings.match_settings), "--out", str(result), "--previous", str(last.folder), "--month", str(month),
-            "--autocount-read-on", str(read_on), "--sales-lines", *map(str, sales_files), "--sitegiant-payments", *pulled.paths(*PAYMENTS),
+            "--autocount-read-on", str(read_on), *(["--no-sale-yet"] if no_sale_yet else []), "--sales-lines", *map(str, sales_files), "--sitegiant-payments", *pulled.paths(*PAYMENTS),
             "--sitegiant-returns", *pulled.paths(RETURNS), "--sales-feed", str(feed), *(["--stock-receives", str(receives)] if receives else []),
             *(["--shopee-files", *map(str, shopee_files)] if shopee_files else [])])
         with contextlib.redirect_stdout(screen):

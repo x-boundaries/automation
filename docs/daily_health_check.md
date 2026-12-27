@@ -633,7 +633,7 @@ The [sales checks](sales_checks.md) start every night at 05:45 on this PC and co
 
 | What | In the email |
 | --- | --- |
-| A run failed (its code is named), a month that does not add up included | WARN every morning until a run ends well |
+| A run failed, a month that does not add up included | WARN every morning until a run ends well. It says in words when Shopify refused the orders, the key has other rights, Shopify did not answer, or its answer was cut; for the rest it names the code. It also says whether the last good list stays, or the Performance Hub has none |
 | No good list for more than three days | FAIL: the Performance Hub shows AutoCount's own Shopify sales again |
 | An order of the last seven days that differs and the check does not know why | WARN with the number of such orders |
 | New orders of the last seven days with a known reason | No problem: one INFO row, `3 new orders to put right in AutoCount`, in an email that goes out anyway |

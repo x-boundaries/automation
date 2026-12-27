@@ -57,7 +57,7 @@ The screen shows codes, days and counts, never an order number or an amount. The
 | `settings_invalid` | 2 | Correct the key that is named |
 | `internal_error` | 3 | A fault in the program: tell Claude |
 | `key_missing` | 1 | Put the named key into `toolkit env` for the user of the task |
-| `shopify_key_refused` | 1 | The app was removed, or its secret changed: put the new secret into `toolkit env` |
+| `shopify_key_refused` | 1 | With `shopify_token_missing` behind it: a key in `toolkit env` is empty, too short, or was saved with a space or a line end; save it again. Else the app was removed, or its secret changed: put the new secret into `toolkit env` |
 | `shopify_orders_refused` | 1 | The secret is right, so leave it. Shopify does not let the app read orders: do [step L2a](#live-steps) again |
 | `shopify_rights_differ` | 1 | The app must have exactly `read_orders` and `read_all_orders`. Take any other right away, or add the missing one |
 | `shopify_wrong_store` | 1 | The key or `store_gid` is of another store |
@@ -65,13 +65,13 @@ The screen shows codes, days and counts, never an order number or an amount. The
 | `shopify_cut_short` | 1 | Shopify's answer was not whole or not in the known shape. The word after it names the case. When it comes back, tell Claude |
 | `shopify_unknown_line` | 1 | An order has a type of line (named on the screen) that nobody has decided on, for example a tip or a duty. Decide how it counts, then change the program |
 | `does_not_add_up` | 1 | AutoCount plus the list is not Shopify's figure for the month that is named. Tell Claude |
-| `autocount_missing`, `autocount_failed`, `autocount_old`, `autocount_incomplete` | 1 | See the health check's row of the nightly sales export. The files must be of last night, whole, and not older than those of the last list |
+| `autocount_missing`, `autocount_failed`, `autocount_old`, `autocount_incomplete` | 1 | See the health check's row of the nightly sales export. The files must be of last night, whole, and not older than those of the last list. In the first days of a month its sales lines may be missing, as long as the order lines of the same night have no sale in it either |
 | `autocount_unreadable` | 1 | The nightly file has a shape this job does not know: the two programs are not of the same version |
-| `list_not_copied` | 1 | The list is made, but the finance folder could not be written: Google Drive for desktop. The next run tries again |
+| `list_not_copied` | 1 | The list is made, but the finance folder could not be written: Google Drive for desktop. The list from before was put back. The next run tries again |
 | `run_in_progress` | 1 | Another run is still busy |
 | `work_folder_error` | 1 | The work folder cannot be read or written |
 
-**When a run fails, the list of the night before stays.** Every run also puts the last good list back when the copy in the finance folder is damaged or gone. After three days without a new list the health check says FAIL.
+**When a run fails, the last good list stays.** Every run also puts it back when the copy in the finance folder is damaged or gone. A copy that was cut short cannot be read as a list. When the list in the finance folder is more than three days old, the health check says FAIL.
 
 ## The list
 
@@ -82,7 +82,7 @@ The screen shows codes, days and counts, never an order number or an amount. The
  "data_from": "2026-10-01", "checked_to": "2026-11-30", "basis": "...",
  "line_fields": ["day", "item_code", "units", "net_sale", "cost"],
  "orders": [{"order": "#<number>", "document": "", "why": ["refund_twice"], "to_put_right": true,
-             "autocount": [1, 5000], "shopify": [1, 10000], "lines": [[40, "ZP001", 0, 5000, 0]]}],
+             "autocount": [1, 5000], "autocount_documents": 2, "shopify": [1, 10000], "lines": [[40, "ZP001", 0, 5000, 0]]}],
  "months": {"2026-11": {"autocount": 5000, "shopify": 10000, "rounding_left": 0, "reasons": {"refund_twice": 5000}}},
  "counts": {"orders_compared": 1, "to_put_right": 1, "new_to_put_right": 0, "not_explained": 0, "new_not_explained": 0,
             "lines_without_cost": 0, "by_reason": {"refund_twice": 1}}}
@@ -92,16 +92,19 @@ The screen shows codes, days and counts, never an order number or an amount. The
 | --- | --- |
 | `autocount_as_of` | The nightly read the list was made from (`as_of_local` in `latest_manifest.json`) |
 | `orders[].order`, `document` | The Shopify order number; for a document without one, `order` is empty and `document` has AutoCount's number |
-| `orders[].autocount`, `shopify` | Units and net sale of the whole order on each side, up to `checked_to` |
-| `orders[].lines` | What to **add** to AutoCount: `day` counts from `data_from`; units, net sale and cost in cents are signed. `cost` is `null` when AutoCount never sold the item |
+| `orders[].autocount`, `autocount_documents` | Units and net sale of the order's items in `sales_order_lines.json.gz`, and the number of its documents there, up to `checked_to` |
+| `orders[].shopify` | Units and net sale of the whole order in Shopify, up to `checked_to` |
+| `orders[].lines` | What to **add** to AutoCount: `day` counts from `data_from`; units, net sale and cost in cents are signed. `cost` is `null` when AutoCount never sold the item. `item_code` is empty when Shopify has none. It is `null` on a line that takes off money AutoCount has on no item, see below |
 | `months` | Both totals of each month and the way between them. An order's amount stands under its first reason |
 | `counts.new_...` | Orders whose last sale, refund or document is not older than seven days |
 
-**For a reader:** take a list only when its schema is known and it is at most three days old; a file that cannot be read counts as none. Use an order only when AutoCount's total of it, up to `checked_to`, is still the one in `autocount`. Add all lines of an order or none.
+**For a reader:** take a list only when its schema is known and it is at most three days old; a file that cannot be read counts as none. Use an order only when AutoCount's units, net sale and number of documents of it, up to `checked_to`, are still the ones in `autocount` and `autocount_documents`. Add all lines of an order or none.
+
+**Money on no item:** a correction can be a document with only an adjustment line, or a credit note without an item. AutoCount's per-item file then has the money under `unallocated`, by month and without a day. The list counts it on its order and takes it off with an `item_code` of `null`, so the order is not corrected twice. A reader that shows part of a month, and so leaves `unallocated` out, leaves these lines out as well.
 
 ## Status file
 
-`last_run_status.json` in the work folder has codes, days and counts only: `schema` (`xb.sales_checks.status.v1`), `finished_at`, `code`, `exit`, `list_of` (the day of AutoCount's files behind the last good list), `orders`, `to_put_right`, `new_to_put_right`, `not_explained`, `new_not_explained`, `lines_without_cost`. After a failed run the counts are those of the last good list.
+`last_run_status.json` in the work folder has codes, days and counts only: `schema` (`xb.sales_checks.status.v1`), `finished_at`, `code`, `exit`, `list_of` (the day of AutoCount's files behind the list the Hub can read now; `null` when it has none), `orders`, `to_put_right`, `new_to_put_right`, `not_explained`, `new_not_explained`, `lines_without_cost`. The counts are those of that list too, also after a failed run.
 
 ## Live steps
 
@@ -112,7 +115,7 @@ Nothing here is done by merging. Every step has its undo.
 | **L2: the key** (done 27 Dec 2026) | The app "XB Sales Check" of our own organisation, for this job only, in Shopify's Dev Dashboard. 1. Make it with the one right `read_orders`: the form for a new app refuses `read_all_orders`. 2. Add `read_all_orders` (orders older than 60 days) in a second version, and no other right. 3. Install it on the store. 4. Put its client ID and secret into `toolkit env` on the server PC as `XB_SHOPIFY_SALES_CHECK_CLIENT_ID` and `XB_SHOPIFY_SALES_CHECK_CLIENT_SECRET` | Uninstall and delete the app; remove the two names from `toolkit env` |
 | **L2a: access to orders** (done 27 Dec 2026) | Shopify counts order records as protected customer data, so the two rights alone are not enough: it answers "This app is not approved to access the Order object". Dev Dashboard, the app, Settings, Access requests, Manage: ask for level 1 of protected customer data. Leave name, email, phone and address not selected. The same key works at once, without a new version or install | Take the access back on the same page. The job then stops with `shopify_orders_refused` |
 | **L3: a trial** | Copy the example settings to a private folder outside every clone and fill them in. `check-settings` says `settings_ok`. Then `trial --to` a private folder. Hold the list against the private list of orders for finance, and `months` against Shopify's own sales report (net sales without shipping, less the gift cards). Look by hand at every order that is `not_explained` | Delete the trial folder and the settings |
-| **L4: switch it on** | 1. Add the work folder to the backup. 2. `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install_sales_checks_task.ps1 -PythonExe <python.exe> -UserId <PC\user> -ConfigPath <settings file> -DryRun` from a pinned clone, then again without `-DryRun`: the task is registered switched off. 3. `run` once by hand: `done`, and the finance folder has the list. 4. Switch the task on. 5. [Step HN2](daily_health_check.md#sales-checks) of the health check. The next morning: last result 0 and no problem row | Switch the task off, set the health check's row to `off`, delete `shopify_differences.json` from the finance folder |
+| **L4: switch it on** | 1. Add the work folder to the backup. 2. `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install_sales_checks_task.ps1 -PythonExe <python.exe> -UserId <PC\user> -ConfigPath <settings file> -DryRun` from a pinned clone, then again without `-DryRun`: the task is registered switched off. 3. `run` once by hand: `done`, and the finance folder has the list. 4. Switch the task on. 5. [Step HN2](daily_health_check.md#sales-checks) of the health check. The next morning: last result 0 and no problem row | 1. Remove the task: `Unregister-ScheduledTask -TaskPath '\XB\' -TaskName 'Sales Checks'`. Switched off only, it stays in the way of the installer. 2. In the health check's settings set `sales_checks` to `not_installed` and take `Sales Checks` out of `known_tasks`. 3. Delete `shopify_differences.json` from the finance folder. 4. Delete the work folder and take it out of the backup. To stop the job for a few days only, switch the task off and pause its row |
 
 The health check's own step HN1 can go before L4: until HN2 it only knows the job as not installed.
 

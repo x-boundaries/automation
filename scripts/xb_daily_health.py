@@ -1302,13 +1302,15 @@ class SalesChecksRules:
 
     def reasons(self, status: Mapping[str, Any], now: datetime) -> tuple[list[str], dict[str, Any]]:
         """The job's own reasons (the reader adds the age reasons). `count` belongs to the first of these that holds: the
-        days since the last good list, the new orders nobody can explain, the new orders to put right in AutoCount."""
+        days since the last good list, the new orders nobody can explain, the new orders to put right in AutoCount. It is
+        None when the Performance Hub has no list at all."""
 
         days = 0 if status["list_of"] is None else (now.astimezone(SGT).date() - date.fromisoformat(status["list_of"])).days
         found = {"list_too_old": days > self.list_days, "run_failed": status["exit"] != 0,
                  "order_not_explained": days <= self.list_days and status["new_not_explained"] > 0}
         count = days if found["list_too_old"] else status["new_not_explained"] if found["order_not_explained"] else status["new_to_put_right"]
-        return [reason for reason, holds in found.items() if holds], {"detail": status["code"], "count": min(count, COUNT_MAX)}
+        return [reason for reason, holds in found.items() if holds], {
+            "detail": status["code"], "count": None if status["list_of"] is None else min(count, COUNT_MAX)}
 
 
 class StatusFileJob:

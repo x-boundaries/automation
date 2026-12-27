@@ -2237,7 +2237,16 @@ class SalesChecksEmailTests(unittest.TestCase):
     """#520 rows 98 and 168: the sales checks from the real checker, through Validate, Judge and the sender."""
 
     CASES = {
-        "The last run failed (does_not_add_up); the list of the night before stays": {"code": "does_not_add_up", "exit": 1, "list_of": "2026-11-18"},
+        "The last run failed (does_not_add_up); the last good list stays": {"code": "does_not_add_up", "exit": 1, "list_of": "2026-11-18"},
+        "Shopify does not let the job read orders: the app's access to protected customer data is missing; the last good list stays":
+            {"code": "shopify_orders_refused", "exit": 1, "list_of": "2026-11-18"},
+        "The Shopify key has other rights than the two it needs, so no order was read; the last good list stays":
+            {"code": "shopify_rights_differ", "exit": 1, "list_of": "2026-11-18"},
+        "Shopify did not answer; the last good list stays": {"code": "shopify_not_reached", "exit": 1, "list_of": "2026-11-18"},
+        "Shopify's answer was not whole, so it was not used; the last good list stays": {"code": "shopify_cut_short", "exit": 1, "list_of": "2026-11-18"},
+        "Shopify did not answer; the Performance Hub has no list, so it shows AutoCount's own Shopify sales": {"code": "shopify_not_reached", "exit": 1, "list_of": None},
+        "The last good list is 5 days old, so the Performance Hub shows AutoCount's own Shopify sales; Shopify did not answer":
+            {"code": "shopify_not_reached", "exit": 1, "list_of": "2026-11-14"},
         "2 Shopify order(s) of the last 7 days differ from AutoCount and the check does not know why": {"new_not_explained": 2, "not_explained": 2},
         "The last good list is 4 days old, so the Performance Hub shows AutoCount's own Shopify sales": {"list_of": "2026-11-15"},
         "No new run for 26 h (last 18 Nov 05:45)": {"finished_at": "2026-11-18T05:45:00+08:00"},
@@ -2278,11 +2287,6 @@ class SalesChecksEmailTests(unittest.TestCase):
         for detail in (None, "Does not add up", "order 2611"):
             next(e for e in event["jobs"] if e["job"] == "sales_checks")["detail"] = detail
             self.assertEqual(validate(event), [{"valid": False, "reason": "HEALTH_DETAIL"}])
-
-    def test_refused_orders_say_what_is_missing(self):
-        plan = judge_plan(sales_checks_event(code="shopify_orders_refused", exit=1))
-        self.assertIn("Shopify does not let the job read orders", json.dumps(plan))
-        self.assertIn("protected customer data", json.dumps(plan))
 
     def test_dead_man_retry_names_the_sales_checks(self):
         row = {"date": "2026-11-20", "kind": "check", "verdict": "WARN", "watched": 14, "problems": 1,

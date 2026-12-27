@@ -29,6 +29,10 @@ import marketplace_weekly as weekly  # noqa: E402
 import sales_checks_daily as checks  # noqa: E402
 import sales_margin_outputs as outputs  # noqa: E402
 
+if str(REPO / "tests") not in sys.path:
+    sys.path.insert(0, str(REPO / "tests"))
+import test_sales_margin_build as nightly  # noqa: E402 - the real nightly builder on its made-up lines
+
 FIRST_DAY = date(2026, 8, 1)
 STORE, SHOP = "gid://shopify/Shop/1000001", "fake-store.synthetic.invalid"
 RIGHTS = ("read_orders", "read_all_orders")
@@ -59,9 +63,10 @@ class FakeShop:
     def __init__(self):
         self.orders, self.rights, self.store, self.bodies = [], RIGHTS, STORE, []
         self.token_rights, self.spoil, self.hidden = None, None, set()
+        self.since = "2026-07-31T16:00:00Z"  # midnight in Singapore before AutoCount's first day
 
     def order(self, name, day, *lines, edited=False, test=False, at="04:00:00"):
-        order = {"id": f"gid://shopify/Order/{len(self.orders) + 1}", "name": name, "createdAt": f"{day}T{at}Z", "edited": edited, "test": test, "events": []}
+        order = {"id": f"gid://shopify/Order/{len(self.orders) + 1}", "name": name, "edited": edited, "test": test, "events": []}
         self.orders.append(order)
         self.event(name, day, *lines, at=at)
         return order
@@ -83,7 +88,7 @@ class FakeShop:
         for event in page:
             sales, sales_info = self._page(event["lines"], lines, line_after)
             nodes.append({"happenedAt": event["happenedAt"], "sales": {"pageInfo": sales_info, "nodes": sales}})
-        return {**{key: order[key] for key in ("id", "name", "createdAt", "edited", "test")}, "agreements": {"pageInfo": info, "nodes": nodes}}
+        return {**{key: order[key] for key in ("id", "name", "edited", "test")}, "agreements": {"pageInfo": info, "nodes": nodes}}
 
     def _data(self, query, variables):
         if "currentAppInstallation" in query:
@@ -97,8 +102,9 @@ class FakeShop:
         if by_name:
             found = [order for order in self.orders if order["name"].startswith(by_name[1])]  # a search may find more than was asked for
         else:
-            since = re.fullmatch(r"updated_at:>='(2026-07-31T16:00:00Z)'", variables["search"])[1]
-            found = [order for order in self.orders if order["name"] not in self.hidden and max(event["happenedAt"] for event in order["events"]) >= since]
+            if variables["search"] != f"updated_at:>='{self.since}'":
+                raise AssertionError("a question the shop does not know")
+            found = [order for order in self.orders if order["name"] not in self.hidden and max(event["happenedAt"] for event in order["events"]) >= self.since]
         page, info = self._page(found, variables["first"], variables["after"])
         return {"orders": {"pageInfo": info, "nodes": [self._shown(order, checks.EVENTS_ON_A_PAGE, None, checks.LINES_ON_A_PAGE, None) for order in page]}}
 
@@ -135,10 +141,12 @@ class FakeAutoCount:
         self.finance.mkdir()
         self.sales.mkdir()
         self.documents, self.adjustments, self.status = [], [], "success"
+        self.months_with_sales_only = False
 
-    def document(self, kind, number, day, order, *lines, channel="shopify"):
-        """`lines` are (code, units, net cents, cost cents)."""
-        self.documents.append({"kind": kind, "number": number, "day": day, "order": order, "channel": channel, "lines": [list(line) for line in lines]})
+    def document(self, kind, number, day, order, *lines, channel="shopify", no_item=0):
+        """`lines` are (code, units, net cents, cost cents). `no_item` is money that no item of the document could take:
+        the builder names it in the sales lines, and the order lines have the document without it."""
+        self.documents.append({"kind": kind, "number": number, "day": day, "order": order, "channel": channel, "lines": [list(line) for line in lines], "no_item": no_item})
 
     def adjustment(self, order, day, net):
         """The plugin's own line on an invoice. The builder spreads its money over the invoice's items by their size."""
@@ -172,14 +180,25 @@ class FakeAutoCount:
                            [[items.index(code), units, net, 0, net, cost] for code, units, net, cost in d["lines"]]] for d in self.documents]}
         (self.finance / outputs.ORDER_LINES_NAME).write_bytes(gzip.compress(json.dumps(table).encode("utf-8")))
         names, month = {}, FIRST_DAY
+        sold_in = {d["day"][:7] for d in self.documents}
         while month <= read_on:
+            if self.months_with_sales_only and f"{month:%Y-%m}" not in sold_in:  # as the real builder
+                month = (month + timedelta(days=31)).replace(day=1)
+                continue
             path = self.sales / f"sales_lines_{month:%Y-%m}.csv"
             with open(path, "w", newline="", encoding="utf-8") as handle:
                 writer = csv.DictWriter(handle, outputs.SALES_LINE_FIELDS)
                 writer.writeheader()
                 for day, order, net in self.adjustments:
                     if day[:7] == f"{month:%Y-%m}":
-                        writer.writerow({"doc_date": day, "doc_type": "IV", "mp_order_id": order, "channel": "shopify", "item_code": ADJUSTMENT, "kind": "discount", "subtotal": net / 100})
+                        writer.writerow({"doc_date": day, "doc_type": "IV", "mp_order_id": order, "channel": "shopify", "item_code": ADJUSTMENT, "kind": "discount",
+                                         "subtotal": net / 100, "allocated_discount": -net / 100, "net_subtotal": 0})
+                for d in self.documents:
+                    if d["no_item"] and d["day"][:7] == f"{month:%Y-%m}":
+                        writer.writerow({"doc_date": d["day"], "doc_type": d["kind"], "doc_no": d["number"], "mp_order_id": d["order"], "channel": d["channel"],
+                                         "item_code": "NO-ITEM-CODE", "kind": "discount", "subtotal": d["no_item"] / 100, "allocated_discount": 0, "net_subtotal": d["no_item"] / 100})
+                    writer.writerows({"doc_date": d["day"], "doc_type": d["kind"], "doc_no": d["number"], "mp_order_id": d["order"], "channel": d["channel"], "item_code": code,
+                                      "kind": "product", "net_subtotal": net / 100} for code, _, net, _ in d["lines"] if d["day"][:7] == f"{month:%Y-%m}")
             names[path.name] = self._sha(path)
             month = (month + timedelta(days=31)).replace(day=1)
         (self.finance / "latest_manifest.json").write_text(json.dumps({"status": self.status, "as_of_local": as_of, "outputs": {
@@ -204,6 +223,7 @@ class ChecksCase(unittest.TestCase):
             "shopify": {"store_gid": STORE, "shop_domain": SHOP, "api_version": "2026-10", "client_id_name": "XB_FAKE_CLIENT_ID", "client_secret_name": "XB_FAKE_CLIENT_SECRET"},
             "autocount_finance_folder": str(self.dir / "finance"), "autocount_sales_folder": str(self.dir / "sales"),
             "list_file": str(self.list_file), "work_folder": str(self.dir / "work"), "adjustment_item_code": ADJUSTMENT, "max_autocount_age_hours": 30}
+        self.keys = {"XB_FAKE_CLIENT_ID": CLIENT_ID, "XB_FAKE_CLIENT_SECRET": SECRET}
         self.sold("#9001", "2026-12-01", ("SKU-A", 1, 10000, 4000))
         waits = mock.patch.object(checks.direct.time, "sleep")
         waits.start()
@@ -228,10 +248,9 @@ class ChecksCase(unittest.TestCase):
             self.books.write(f"{day}T02:40:11")
         path, said = self.dir / "settings.json", io.StringIO()
         path.write_text(json.dumps(self.settings), encoding="utf-8")
-        keys = {"XB_FAKE_CLIENT_ID": CLIENT_ID, "XB_FAKE_CLIENT_SECRET": SECRET}
         with contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
             code = checks.main([*(arguments or ("run",)), "--config", str(path)], now=lambda: datetime.fromisoformat(f"{day}T05:45:00"),
-                               read_key=keys.__getitem__, transport=self.shop)
+                               read_key=self.keys.__getitem__, transport=self.shop)
         self.said = said.getvalue()
         if expect:
             self.assertIn(f"({expect})", self.said)
@@ -257,7 +276,7 @@ class ChecksCase(unittest.TestCase):
         for d in self.books.documents:
             day = date.fromisoformat(d["day"])
             if d["channel"] == "shopify" and day <= last:
-                days[day] += sum(line[2] for line in d["lines"])
+                days[day] += sum(line[2] for line in d["lines"]) + d["no_item"]
         for entry in found["orders"]:
             for line in entry["lines"]:
                 days[FIRST_DAY + timedelta(days=line[0])] += line[3]
@@ -414,6 +433,44 @@ class ReasonsTest(ChecksCase):
         self.assertEqual(sum(line[3] for line in self.lines(entry)), 0)
         self.assertEqual(self.status()["to_put_right"], 0)
 
+    def test_a_correction_on_a_document_without_an_item_is_counted_once(self):
+        """The Hub has this money from AutoCount, as "on no product". The list says so with an item code of null."""
+        self.refunded_twice()
+        self.books.document("IV", "DN-9101", "2026-12-20", "#9101", no_item=5000)
+        entry = self.checked()["#9101"]
+        self.assertEqual(entry["to_put_right"], False)
+        self.assertEqual(self.lines(entry)[-1], ("2026-12-20", None, 0, -5000, 0))
+        self.assertEqual(sum(line[3] for line in self.lines(entry)), 0)
+        self.assertEqual((entry["autocount"], entry["autocount_documents"], entry["shopify"]), ([1, 5000], 3, [1, 10000]))
+
+    def test_a_refund_on_a_credit_note_without_an_item_is_counted_once(self):
+        self.sold("#9101", "2026-11-10", ("SKU-A", 1, 10000, 4000), ("SKU-B", 1, 5000, 2000))
+        self.shop.event("#9101", "2026-11-14", product("SKU-B", -1, -5000, "RETURN"))
+        self.books.document("CN", "CN-9101", "2026-11-14", "#9101", no_item=-5000)
+        self.assertEqual(self.checked(), {})
+
+    def test_half_a_correction_on_a_document_without_an_item(self):
+        self.refunded_twice()
+        self.books.document("IV", "DN-9101", "2026-12-20", "#9101", no_item=2000)
+        entry = self.checked()["#9101"]
+        self.assertEqual((entry["to_put_right"], sum(line[3] for line in self.lines(entry))), (True, 3000))
+
+    def test_money_on_no_item_beside_an_item_that_was_given_away(self):
+        """The builder shares a discount by the items' prices, so a free item takes none of it."""
+        self.shop.order("#9119", "2026-12-10", product("SKU-A", 1, 0), sale("ADJUSTMENT", "RETURN", -700))
+        self.books.document("IV", "IV-9119", "2026-12-10", "#9119", ("SKU-A", 1, 0, 4000), no_item=-700)
+        self.assertEqual(self.checked(), {})
+
+    def test_money_on_no_item_without_an_order_number_is_left_out(self):
+        self.books.document("CN", "CN-HAND", "2026-12-12", "", no_item=-2500)
+        self.assertEqual(self.lines(self.checked()["CN-HAND"]), [("2026-12-12", None, 0, 2500, 0)])
+
+    def test_a_line_without_a_code_never_takes_the_place_of_money_on_no_item(self):
+        self.shop.order("#9120", "2026-07-20", sale("SHIPPING", "ORDER", 500))
+        self.shop.event("#9120", "2026-08-03", sale("ADJUSTMENT", "RETURN", -300, gst=False))
+        self.books.document("CN", "CN-9120", "2026-08-03", "#9120", no_item=-100)
+        self.assertEqual(self.lines(self.checked()["#9120"]), [("2026-08-03", "", 0, -300, 0), ("2026-08-03", None, 0, 100, 0)])
+
     def test_a_document_without_an_order_number_is_left_out(self):
         """An invoice by hand for an order that Shopify has: without its number it would count twice."""
         self.shop.order("#9113", "2026-12-10", product("SKU-A", 1, 10000))
@@ -506,6 +563,15 @@ class NothingTwiceTest(ChecksCase):
         for name, entry in before.items():
             now = sum(line[2] for d in self.books.documents if d["order"] == name for line in d["lines"])
             self.assertEqual(entry["autocount"][1] == now, name != self.ORDERS[0], name)
+
+    def test_a_correction_without_an_item_shows_in_the_number_of_documents(self):
+        """Its money is not in the nightly order lines, but the document is. Without this last night's list would add it once more."""
+        before = self.checked()[self.ORDERS[0]]
+        self.books.document("IV", "DN-1", "2026-12-26", self.ORDERS[0], no_item=2000)
+        now = self.checked()[self.ORDERS[0]]
+        self.assertEqual((before["autocount_documents"], now["autocount_documents"], now["autocount"]), (2, 3, before["autocount"]))
+        self.books.document("IV", "DN-2", "2026-12-27", self.ORDERS[0], no_item=1000)  # today is not checked yet
+        self.assertEqual(self.checked()[self.ORDERS[0]]["autocount_documents"], 3)
 
 
 class ReadingTest(ChecksCase):
@@ -673,6 +739,51 @@ class ReadingTest(ChecksCase):
         self.job(expect="autocount_missing", write=False)
         self.assertEqual(self.list_file.read_bytes(), before)
 
+    def sold_every_month(self):
+        """The builder writes a month's sales lines only when the month has a sale."""
+        self.books.months_with_sales_only = True
+        for month in range(8, 12):
+            self.sold(f"#97{month:02}", f"2026-{month:02}-15", ("SKU-A", 1, 10000, 4000))
+
+    def test_the_first_days_of_a_month_without_a_sale_yet(self):
+        self.sold_every_month()
+        self.refunded_twice()
+        for day in ("2027-01-01", "2027-01-02"):
+            self.assertEqual(sorted(self.checked(day)), ["#9101"])
+            self.assertNotIn("2027-01", self.list()["months"])
+
+    def test_any_other_month_that_is_missing_stops_the_job(self):
+        self.sold_every_month()
+        self.books.write("2027-01-02T02:40:11")
+        manifest = self.books.finance / "latest_manifest.json"
+        whole = json.loads(manifest.read_text(encoding="utf-8"))
+        del whole["outputs"]["sales"]["sales_lines_2026-12.csv"]
+        manifest.write_text(json.dumps(whole), encoding="utf-8")
+        self.job(expect="autocount_missing", day="2027-01-02", write=False)
+        self.assertIn("2026-12", self.said)
+        self.books.document("CS", "CS-1", "2027-01-01", "", ("SKU-A", 1, 10000, 4000), channel="mg_pos")  # the month has a sale, so its file must be there
+        self.books.write("2027-01-02T02:40:11")
+        whole = json.loads(manifest.read_text(encoding="utf-8"))
+        del whole["outputs"]["sales"]["sales_lines_2027-01.csv"]
+        manifest.write_text(json.dumps(whole), encoding="utf-8")
+        self.job(expect="autocount_missing", day="2027-01-02", write=False)
+        self.assertIn("2027-01", self.said)
+
+    def test_money_of_a_document_that_the_order_lines_do_not_have(self):
+        def another_night():
+            self.books.document("CN", "CN-1", "2026-12-20", "#9001", no_item=-1000)
+            self.books.write("2026-12-27T02:40:11")
+            path, manifest = self.books.finance / outputs.ORDER_LINES_NAME, self.books.finance / "latest_manifest.json"
+            table, whole = json.loads(gzip.decompress(path.read_bytes())), json.loads(manifest.read_text(encoding="utf-8"))
+            table["documents"].pop()
+            path.write_bytes(gzip.compress(json.dumps(table).encode("utf-8")))
+            whole["outputs"]["finance"][path.name] = self.books._sha(path)
+            manifest.write_text(json.dumps(whole), encoding="utf-8")
+        before = self.last_night()
+        another_night()
+        self.job(expect="autocount_unreadable", write=False)
+        self.assertEqual(self.list_file.read_bytes(), before)
+
     def test_files_older_than_the_last_list_are_not_used(self):
         self.job(expect="done", day="2026-12-27")
         self.books.write("2026-12-26T02:40:11")
@@ -706,7 +817,7 @@ class KeyTest(ChecksCase):
             words |= set(re.findall(r"\$?\b[A-Za-z]+\b", query))
         self.assertEqual({word for word in words if not word.startswith("$")} - {"query", "String", "Int", "ID", "on", "fragment"}, {
             "XbSalesChecksOrders", "XbSalesChecksOneOrder", "SaleLine", "Sale", "ProductSale", "orders", "order", "first", "after", "sortKey", "id", "name",
-            "createdAt", "edited", "test", "agreements", "happenedAt", "sales", "pageInfo", "hasNextPage", "endCursor", "nodes", "actionType", "lineType", "quantity",
+            "edited", "test", "agreements", "happenedAt", "sales", "pageInfo", "hasNextPage", "endCursor", "nodes", "actionType", "lineType", "quantity",
             "totalAmount", "totalTaxAmount", "totalDiscountAmountAfterTaxes", "shopMoney", "amount", "lineItem", "sku"})
         self.refunded_twice()
         self.job(expect="done")
@@ -732,10 +843,80 @@ class KeyTest(ChecksCase):
                 real("XB_FAKE_MISSING")
         self.assertEqual((caught.exception.code, caught.exception.where), ("key_missing", "XB_FAKE_MISSING"))
 
+    def test_a_key_that_was_saved_badly(self):
+        for name in tuple(self.keys):
+            for bad in ("", SECRET + "\n", "short", "with a space in it"):
+                with self.subTest(name=name, bad=bad), mock.patch.dict(self.keys, {name: bad}):
+                    for command in (("run",), ("trial", "--to", str(self.dir / "trial"))):
+                        self.job(*command, expect="shopify_key_refused")
+                        self.assertNotIn(SECRET, self.said)
+        self.assertEqual(self.shop.bodies, [])
+
     def test_the_key_is_read_where_toolkit_env_keeps_it(self):
         with mock.patch.object(checks.health, "read_credential_bytes", return_value=SECRET.encode("utf-8")) as read:
             self.assertEqual(checks.read_key("XB_FAKE_CLIENT_SECRET"), SECRET)
         read.assert_called_once_with("ai-agent-toolkit/env/XB_FAKE_CLIENT_SECRET")
+
+
+@unittest.skipUnless(shutil.which("node"), "a Node runtime is required to run the Hub's own code")
+class WholeWayTest(ChecksCase):
+    """The real nightly builder makes AutoCount's files, the real command the list, and the Hub's own code adds AutoCount up.
+
+    One order of 150.00: one item for 50.00 comes back, and the plugin takes it off twice."""
+
+    HUB = """const hub = require(process.argv[1]), model = hub.parseItemDays(JSON.parse(require("fs").readFileSync(0, "utf8")));
+        console.log(JSON.stringify(hub.totals(model, model.dataFrom, model.dataTo, ["shopify"], {})));"""
+    ADJUSTMENT = {"item_code": "ZA003", "item_description": "Adjustment", "item_group": "FAKE-FEE-GROUP", "item_category": "", "item_brand": "", "qty": "1", "cost": "0"}
+
+    def setUp(self):
+        super().setUp()
+        with open(nightly.LINES, newline="", encoding="utf-8") as handle:
+            reader = csv.DictReader(handle)
+            self.head, rows = reader.fieldnames, list(reader)
+        self.jacket = {**next(row for row in rows if row["doc_no"] == "IV-2611-0301"), "mp_order_id": "#1001", "order_id": "7001", "doc_no": "IV-A", "doc_date": "2026-11-10",
+                       "subtotal": "100.00", "cost": "40.00"}
+        self.others = [row for row in rows if row["doc_no"] != "IV-2611-0301"]
+        socks = {**self.jacket, "item_code": "ZP002", "item_description": "Test Socks", "item_category": "SOCKS", "subtotal": "50.00", "cost": "20.00", "qty": "1"}
+        self.taken_off = {**self.jacket, **self.ADJUSTMENT, "subtotal": "-50.00"}
+        self.credit_note = {**socks, "doc_type": "CN", "doc_no": "CN-A", "doc_date": "2026-11-14", "qty": "-1", "subtotal": "-50.00", "cost": "-20.00"}
+        self.sale = [self.jacket, socks]
+        self.shop.orders.clear()
+        self.shop.order("#1001", "2026-11-10", product(self.jacket["item_code"], 1, 10000), product("ZP002", 1, 5000))
+        self.shop.event("#1001", "2026-11-14", product("ZP002", -1, -5000, "RETURN"))
+
+    def night(self, *lines):
+        """(what the Hub reads from AutoCount, what the list adds) in cents."""
+        path = self.dir / "lines.csv"
+        with open(path, "w", newline="", encoding="utf-8") as handle:
+            writer = csv.DictWriter(handle, self.head)
+            writer.writeheader()
+            writer.writerows([*self.others, *lines])
+        run = nightly.BuildRun(str(self.dir), lines=(path,), as_of="2026-12-01T02:40:11")
+        self.assertEqual(run.proc.returncode, 0, run.proc.stdout + run.proc.stderr)
+        finance, sales = run.out / "finance", run.out / "sales"
+        table = json.loads(gzip.decompress((finance / outputs.ORDER_LINES_NAME).read_bytes()))
+        (finance / "latest_manifest.json").write_text(json.dumps({"status": "success", "as_of_local": table["as_of_local"], "outputs": {
+            place.name: {file.name: FakeAutoCount._sha(file) for file in place.iterdir() if file.is_file()} for place in (finance, sales)}}), encoding="utf-8")
+        self.list_file = finance / checks.LIST_FILE
+        self.settings.update(autocount_finance_folder=str(finance), autocount_sales_folder=str(sales), list_file=str(self.list_file), adjustment_item_code="ZA003")
+        self.shop.since = f"{date.fromisoformat(table['data_from']) - timedelta(days=1)}T16:00:00Z"
+        self.job(expect="done", day="2026-12-01", write=False)
+        added = subprocess.run([shutil.which("node"), "-e", self.HUB, str(REPO / "dashboards" / "hub" / "hub_metrics.js")],
+                               input=gzip.decompress((finance / outputs.ITEM_DAYS_NAME).read_bytes()), capture_output=True, timeout=60)
+        self.assertEqual(added.returncode, 0, added.stderr.decode("utf-8", "replace"))
+        return json.loads(added.stdout)["sales"], sum(line[3] for order in self.list()["orders"] for line in order["lines"])
+
+    def test_today(self):
+        self.assertEqual(self.night(*self.sale, self.taken_off, self.credit_note), (5000, 5000))
+
+    def test_finance_gives_it_back_on_a_document_with_only_the_adjustment_line(self):
+        back = {**self.taken_off, "doc_no": "DN-A", "doc_date": "2026-11-24", "subtotal": "50.00"}
+        self.assertEqual(self.night(*self.sale, self.taken_off, self.credit_note, back), (10000, 0))
+        self.assertEqual(self.list()["counts"]["to_put_right"], 0)
+
+    def test_the_refund_is_a_credit_note_without_an_item(self):
+        note = {**self.taken_off, "doc_type": "CN", "doc_no": "CN-B", "doc_date": "2026-11-14", "item_code": "NO-ITEM-CODE", "item_group": "", "qty": "0"}
+        self.assertEqual(self.night(*self.sale, note), (10000, 0))
 
 
 class ListFileTest(ChecksCase):
@@ -747,7 +928,7 @@ class ListFileTest(ChecksCase):
         self.assertEqual(sorted(found), ["autocount_as_of", "basis", "checked_to", "counts", "data_from", "line_fields", "made_at", "months", "orders", "schema"])
         self.assertEqual((found["schema"], found["data_from"], found["autocount_as_of"]), ("xb.shopify_differences.v1", "2026-08-01", "2026-12-27T02:40:11"))
         self.assertEqual(found["line_fields"], ["day", "item_code", "units", "net_sale", "cost"])
-        self.assertEqual(sorted(found["orders"][0]), ["autocount", "document", "lines", "order", "shopify", "to_put_right", "why"])
+        self.assertEqual(sorted(found["orders"][0]), ["autocount", "autocount_documents", "document", "lines", "order", "shopify", "to_put_right", "why"])
         self.assertEqual(found["months"]["2026-11"], {"autocount": 5000, "reasons": {"refund_twice": 5000}, "rounding_left": 0, "shopify": 10000})
 
     def test_a_copy_that_was_cut_short_is_put_right_by_the_next_run(self):
@@ -770,6 +951,53 @@ class ListFileTest(ChecksCase):
         self.job(expect="done")
         self.assertEqual(len(self.list()["orders"]), 1)
 
+    def copy_breaks(self, times):
+        """The copy stops half way, and what is written after that not at all, `times` in all."""
+        real, left = weekly._write_in_place, [times]
+
+        def broken(path, data):
+            if not left[0]:
+                return real(path, data)
+            left[0] -= 1
+            if left[0] == times - 1:
+                with open(path, "r+b") as handle:
+                    handle.write(data[:len(data) // 2])
+            raise OSError
+        return mock.patch.object(weekly, "_write_in_place", broken)
+
+    def test_a_copy_that_stops_half_way_leaves_the_list_of_the_night_before(self):
+        self.job(expect="done", day="2026-12-26")
+        before = self.list_file.read_bytes()
+        self.refunded_twice()
+        for day in range(27, 32):
+            with self.copy_breaks(1):
+                self.job(expect="list_not_copied", day=f"2026-12-{day}")
+            self.assertEqual(self.list_file.read_bytes(), before)
+            self.assertEqual((self.status()["list_of"], self.status()["to_put_right"]), ("2026-12-26", 0))  # what the Hub has, so the health check sees its age
+        self.job(expect="done", day="2027-01-01")
+        self.assertEqual((self.status()["list_of"], self.status()["to_put_right"]), ("2027-01-01", 1))
+
+    def test_when_the_list_before_cannot_be_put_back_either_the_hub_has_none(self):
+        self.job(expect="done", day="2026-12-26")
+        self.refunded_twice()
+        with self.copy_breaks(2):
+            self.job(expect="list_not_copied")
+        with self.assertRaises(ValueError):  # the start of the new list and the end of the old one must not read as a list
+            self.list()
+        self.assertEqual((self.status()["list_of"], self.status()["orders"]), (None, 0))
+
+    def test_a_first_copy_that_stops_half_way_leaves_no_half_list(self):
+        self.refunded_twice()
+        with self.copy_breaks(1):
+            self.job(expect="list_not_copied")
+        self.assertEqual((self.list_file.read_bytes(), self.status()["list_of"]), (b"", None))
+
+    def test_a_list_of_the_hub_without_its_counts_is_no_list(self):
+        self.list_file.write_text(json.dumps({"schema": checks.LIST_SCHEMA, "autocount_as_of": "2026-12-26T02:40:11", "orders": []}), encoding="utf-8")
+        with mock.patch.object(weekly, "_write_in_place", side_effect=OSError):
+            self.job(expect="list_not_copied")
+        self.assertIsNone(self.status()["list_of"])
+
     def test_a_drive_that_is_not_there(self):
         """The folder is never made: it would be a folder on this PC that nobody reads."""
         self.settings["list_file"] = str(self.dir / "gone" / checks.LIST_FILE)
@@ -786,7 +1014,7 @@ class ListFileTest(ChecksCase):
     def test_a_damaged_copy_of_its_own_is_made_new(self):
         self.job(expect="done", day="2026-12-26")
         own = self.dir / "work" / checks.LIST_FILE
-        for damage in (b"", b"[]", b'{"schema": "xb.shopify_differences.v1"}'):
+        for damage in (b"", b"[]", b'{"schema": "xb.shopify_differences.v1"}', b'{"schema": "xb.shopify_differences.v1", "autocount_as_of": "2026-12-26T02:40:11"}'):
             own.write_bytes(damage)
             self.job(expect="done")
             self.assertEqual(own.read_bytes(), self.list_file.read_bytes())

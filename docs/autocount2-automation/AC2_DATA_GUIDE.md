@@ -375,7 +375,7 @@ So an unknown customer's sale counts as `wholesale`, not `other`.
 
 | File | What it is |
 | --- | --- |
-| `sales_lines_<YYYY-MM>.csv` | Every sales line of the month, every channel, one row per document, item code and location: `doc_date, doc_type, doc_no, order_id, mp_order_id, channel, platform, location, outlet, item_code, item_description, kind, qty, subtotal, allocated_discount, net_subtotal` |
+| `sales_lines_<YYYY-MM>.csv` | Every sales line of the month (no file for a month without a sale yet), every channel, one row per document, item code and location: `doc_date, doc_type, doc_no, order_id, mp_order_id, channel, platform, location, outlet, item_code, item_description, kind, qty, subtotal, allocated_discount, net_subtotal` |
 | `marketplace_deductions_<YYYY-MM>.csv` | Marketplace vouchers and fees per document and item: `doc_date, doc_type, doc_no, order_id, mp_order_id, channel, platform, location, kind, item_code, name, amount`; `kind` is `discount` (a voucher or discount) or `fee` |
 | `store_sales_week_ending_<YYYY-MM-DD>.xlsx` | The last complete Monday-Sunday week per store and channel (the marketplace row counts fees as deductions, not sales, so it matches the finance workbooks): sales ex-GST, documents, returns, units and average basket, against the week before and the same week last year (`n/a` without data), with top items and brands. A new file each week; earlier weeks stay. Take the newest date |
 

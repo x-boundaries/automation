@@ -1385,7 +1385,7 @@ class SalesChecksTests(unittest.TestCase):
     def test_each_thing_that_is_wrong(self):
         for changes, verdict, reasons, detail, count in (
                 ({"code": "does_not_add_up", "exit": 1, "list_of": "2026-11-18"}, "WARN", ["run_failed"], "does_not_add_up", 0),
-                ({"code": "key_missing", "exit": 1, "list_of": None, "orders": 0}, "WARN", ["run_failed"], "key_missing", 0),
+                ({"code": "key_missing", "exit": 1, "list_of": None, "orders": 0}, "WARN", ["run_failed"], "key_missing", None),  # the Hub has no list at all
                 ({"new_not_explained": 2, "not_explained": 5, "new_to_put_right": 4}, "WARN", ["order_not_explained"], None, 2),
                 ({"not_explained": 5}, "OK", [], None, 0),  # seen for a week already
                 ({"code": "shopify_not_reached", "exit": 1, "list_of": "2026-11-16"}, "WARN", ["run_failed"], "shopify_not_reached", 0),
