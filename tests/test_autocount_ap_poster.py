@@ -21,7 +21,7 @@ import stat
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 from datetime import date, datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -208,6 +208,11 @@ class FakeBridge:
         if self.mode == "unknown_saved":
             self.book.save_pi(payload)
             raise ap.BridgeOutcomeUnknown("bridge_timeout")
+        if self.mode == "killed_after_save":
+            self.book.save_pi(payload, tamper=self.tamper)
+            raise KeyboardInterrupt  # the whole program stops here: no answer, no `posted` line
+        if self.mode == "killed_before_save":
+            raise KeyboardInterrupt
         if self.mode == "login_refused":
             # What the real bridge answers when AutoCount refuses the login (no seat, wrong password, inactive
             # user): the member adapter turns every login failure into this one code (bridge test below).
@@ -738,6 +743,974 @@ class CrashRecoveryTests(PosterCase):
         with self.assertRaises(ap.PosterError) as caught:
             ap.Ledger(self.tmp / "state" / "audit.jsonl", lambda: NOW)
         self.assertEqual(caught.exception.code, "audit_tail_invalid")
+
+
+class RecoveredPostReadBackTests(PosterCase):
+    """A program that dies right after Save: the next run finds the PI by its marker and proves it line by line from
+    the plan stored with the intent, as a post that got its answer is proven."""
+
+    def die_after_save(self, tamper=None):
+        self.bridge.mode, self.bridge.tamper = "killed_after_save", tamper
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_poster(self.posting())
+        self.bridge.mode = "ok"
+        self.now = NOW + timedelta(minutes=30)
+
+    def test_a_recovered_post_is_read_back_from_the_stored_plan(self):
+        self.put(approved())
+        self.die_after_save()
+        code, _ = self.run_poster(self.posting())
+        self.assertEqual((code, len(self.bridge.posts), self.result()["status"], self.result()["reason"]),
+                         (ap.EXIT_ATTENTION, 1, "POSTED", "posted_after_bridge_error"))
+
+    def test_a_wrong_line_in_a_recovered_post_is_named_and_raises_the_read_back_alert(self):
+        wrong = {
+            "readback_mismatch_doc_date": lambda head, lines, links: head.update(doc_date=date(2027, 1, 6)),
+            "readback_mismatch_supplier_invoice_no": lambda head, lines, links: head.update(supplier_invoice_no="OTHER-0001"),
+            "readback_mismatch_unit_price": lambda head, lines, links: lines[0].update(unit_price=Decimal("11")),
+            "readback_mismatch_pc_transfered_qty": lambda head, lines, links: self.book.pc[1].update(transfered_qty=Decimal("1")),
+        }
+        for reason, tamper in wrong.items():
+            with self.subTest(reason=reason):
+                self.setUp()
+                self.put(approved())
+                self.die_after_save(tamper)
+                _code, poster = self.run_poster(self.posting())
+                self.assertEqual(self.result()["reason"], "posted_after_bridge_error," + reason)
+                self.assertIn("readback_mismatch", poster.summary.attention)
+
+    def test_the_stored_plan_holds_no_supplier_invoice_number(self):
+        self.put(approved())
+        self.run_poster(self.posting())
+        plan = next(e for e in self.audit() if e["event"] == "post_intent")["plan"]
+        self.assertEqual([(line["pc_dtl_key"], line["qty"], line["unit_price"]) for line in plan["lines"]], [(11, "2", "10"), (12, "5", "4.5")])
+        self.assertNotIn("INV-EX-0001", (self.tmp / "state" / "audit.jsonl").read_text(encoding="utf-8"))
+
+    def test_an_intent_without_a_plan_says_that_nothing_was_read_back(self):
+        # An audit line written before plans were stored, or one that cannot be read: never a silent "all fine".
+        for plan in ({}, {"plan": None}, {"plan": {"kind": "other"}}):
+            with self.subTest(plan=plan):
+                self.setUp()
+                settings = self.posting()
+                ap.Ledger(settings.state_root / "audit.jsonl", lambda: self.now).append(
+                    "post_intent", row_id="consign-ex000001", approval_key="consign-ex000001@2027-01-09T09:00:00+08:00",
+                    payload_sha256=ap.sha256_hex(ap.canonical_bytes(payload())), marker=ap.marker_for("consign-ex000001"),
+                    fence="fence-" + "0" * 32, deadline=(NOW - timedelta(minutes=1)).isoformat(), lines=0, proof=False, **plan)
+                self.put(approved())
+                self.book.save_pi({"lines": [], "doc_date": "2027-01-05", "creditor_code": CREDITOR, "supplier_invoice_no": "INV-EX-0001",
+                                   "ref_no2": ap.marker_for("consign-ex000001")})
+                _code, poster = self.run_poster(settings)
+                self.assertEqual(self.result()["reason"], "posted_after_bridge_error,readback_plan_missing")
+                self.assertIn("readback_mismatch", poster.summary.attention)
+
+
+class BilledWhileJudgedTests(PosterCase):
+    """A person bills the same goods right after the poster looked at them. After its first look (the judging) nothing is
+    posted, and the next run holds the bill. After its last look, just before the post, only the read-back can tell: the
+    counter moved by more than the plan."""
+
+    def stock_case(self):
+        case = StockCase("setUp")
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        return case
+
+    def bill_after_look(self, look, book, name, bill):
+        read, looks = getattr(book, name), []
+
+        def read_then_bill(key):
+            rows = read(key)
+            looks.append(key)
+            if len(looks) == look:
+                bill()
+            return rows
+        setattr(book, name, read_then_bill)
+
+    def check(self, look, case, settings, row, reader, bill, held, mismatch):
+        self.bill_after_look(look, case.book, reader, lambda: bill(case.book))
+        code, poster = case.run_poster(settings)
+        if look == 1:
+            self.assertEqual((code, poster.summary.attention, case.bridge.posts), (ap.EXIT_OK, [], []))
+            self.assertEqual([e["reason"] for e in case.audit() if e["event"] == "post_deferred"], ["source_line_moved"])
+            case.run_poster(settings)
+            self.assertEqual((case.result(row)["status"], case.result(row)["reason"], case.bridge.posts), ("HELD", held, []))
+        else:
+            self.assertEqual((code, poster.summary.attention), (ap.EXIT_ATTENTION, ["readback_mismatch"]))
+            self.assertEqual((case.result(row)["status"], case.result(row)["reason"]), ("POSTED", "readback_mismatch_" + mismatch))
+
+    def test_consignment_lines(self):
+        def bill(book):
+            book.save_pi({"lines": [{"pc_doc_key": 1, "pc_dtl_key": 11, "item_code": "ITEMA01", "qty": "5", "unit_price": "10"}],
+                          "doc_date": "2027-01-05", "creditor_code": CREDITOR, "supplier_invoice_no": "OTHER", "ref_no2": None})
+
+        for look in (1, 2):
+            with self.subTest(look=look):
+                self.setUp()
+                self.put(approved())
+                self.check(look, self, self.posting(), "consign-ex000001", "pc_lines", bill, "pc_qty_not_enough", "pc_transfered_qty")
+
+    def test_receipt_lines(self):
+        for look in (1, 2):
+            with self.subTest(look=look):
+                case = self.stock_case()
+                case.put(stock_approved())
+                self.check(look, case, case.stock(), STOCK_ROW, "receipt_lines", lambda book: book.staff_invoice("OTHER", take=[(5011, "4"), (5012, "10")]),
+                           "receipt_already_billed", "receipt_transfered_qty")
+
+    def test_the_total_that_was_checked_is_the_one_the_row_speaks_of(self):
+        case = self.stock_case()
+        read, looks = case.book.pi_figures, []
+
+        def then_someone_edits(key):
+            looks.append(key)
+            return {**read(key), "total": Decimal("82.50") if len(looks) == 1 else Decimal("99.00")}
+        case.book.pi_figures = then_someone_edits
+        case.put(stock_approved())
+        case.run_poster(case.stock())
+        self.assertEqual(case.answer(), ("POSTED", None, None))
+
+
+class LimitTests(PosterCase):
+    def test_a_supplier_invoice_number_has_at_most_30_characters(self):
+        # AutoCount's PI.SupplierInvoiceNo holds 30 characters. The approval workflow takes 40, so a longer number is
+        # read and held, and the answer names its tick: without that the reason never reaches the Sheet.
+        for length, want in ((30, ("POSTED", None)), (31, ("HELD", "invoice_no_too_long")), (40, ("HELD", "invoice_no_too_long")),
+                             (41, ("HELD", "approval_invoice_no_invalid"))):
+            with self.subTest(length=length):
+                self.setUp()
+                self.put(approved(body=payload(invoice_no="N" * length)))
+                self.run_poster(self.posting())
+                result = self.result()
+                self.assertEqual((result["status"], result["reason"], result["approved_at"]), (*want, "2027-01-09T09:00:00+08:00"))
+
+    def test_a_refused_file_still_answers_the_tick_it_names(self):
+        tick = "2027-01-09T09:00:00+08:00"
+        broken = dict(approved(), payload_sha256="0" * 64)
+        cases = [(broken, "approval_payload_sha256_mismatch", tick), (dict(approved(), more=1), "approval_shape_invalid", tick),
+                 (stock_approved(row_id="consign-ex000001", invoice_no=" x"), "approval_invoice_no_invalid", tick),
+                 # a file that names no tick of its own, or another row's, answers none
+                 (dict(approved(), approved_at="yesterday"), "approval_approved_at_invalid", None), ({"row_id": "consign-ex000001"}, "approval_shape_invalid", None)]
+        for record, reason, answers in cases:
+            with self.subTest(reason=reason, answers=answers):
+                self.setUp()
+                self.put(record)
+                self.run_poster(self.posting())
+                result = self.result()
+                self.assertEqual((result["status"], result["reason"], result["approved_at"]), ("HELD", reason, answers))
+        (self.tmp / "queue" / "approved" / "consign-ex000001.json").write_text(json.dumps(approved(row_id="consign-ex000002")), encoding="utf-8")
+        self.run_poster(self.posting())
+        self.assertEqual((self.result()["reason"], self.result()["approved_at"]), ("approval_row_id_mismatch", None))
+
+    def test_a_new_tick_on_a_file_that_is_still_refused_is_answered_too(self):
+        self.put(dict(approved(), more=1))
+        self.run_poster(self.posting())
+        self.put(dict(approved(approved_at="2027-01-10T09:00:00+08:00"), more=1))
+        self.run_poster(self.posting())
+        self.assertEqual(self.result()["approved_at"], "2027-01-10T09:00:00+08:00")
+        lines = len(self.audit())
+        self.run_poster(self.posting())
+        self.assertEqual([e["event"] for e in self.audit()[lines:]], ["run_start", "run_end"])  # nothing new to say
+        self.put(approved(approved_at="2027-01-10T09:00:00+08:00"))  # the file put right: the same tick posts
+        self.run_poster(self.posting())
+        self.assertEqual(self.result()["status"], "POSTED")
+
+    def test_an_invoice_has_at_most_400_lines(self):
+        line = {"item_code": "ITEMA01", "qty": "1", "unit_cost": "10.00"}
+        for count, want in ((400, ("POSTED", None)), (401, ("HELD", "approval_lines_invalid"))):
+            with self.subTest(count=count):
+                self.setUp()
+                self.book.pc[0]["qty"] = sql8("400")
+                total = "%d.00" % (10 * count)
+                self.put(approved(body=payload(lines=[line] * count, subtotal=total, total=total)))
+                self.run_poster(self.posting())
+                self.assertEqual((self.result()["status"], self.result()["reason"]), want)
+
+
+STOCK_CREDITOR = "400-S001"
+STOCK_ROW = "sb-ex0000000001"
+
+
+class StockBook(FakeBook):
+    """The fake book with two goods receipts of a supplier that bills in USD and charges no GST."""
+
+    def __init__(self):
+        super().__init__()
+        self.creditors[STOCK_CREDITOR] = True
+        head = {"creditor_code": STOCK_CREDITOR, "cancelled": "F", "currency_code": "USD", "currency_rate": Decimal("1.350000000000"), "inclusive_tax": "F"}
+        self.receipts = {501: dict(head, doc_key=501, doc_no="GR-EX01"), 502: dict(head, doc_key=502, doc_no="GR-EX02")}
+        self.receipt_rows = [self.receipt_row(501, 5011, "ITEMS01", "4", "12.5"), self.receipt_row(501, 5012, "ITEMS02", "10", "3.25"),
+                             self.receipt_row(502, 5021, "ITEMS01", "2", "12.5")]
+        self.items = {"X-FREIGHT": {"active": "T", "stock_control": "F", "uom": "UNIT"}, "ITEMS01": {"active": "T", "stock_control": "T", "uom": "UNIT"}}
+        self.stock_rows: dict[int, int] = {}  # StockDTL rows by PI
+        self.ap_of_pi: list[dict] = [{}]  # the A/P invoices of each PI: what each says differently from the PI
+        self.ap_stays_on_cancel = False
+
+    @staticmethod
+    def receipt_row(doc_key, dtl_key, item, qty, price):
+        return {"doc_key": doc_key, "dtl_key": dtl_key, "item_code": item, "uom": "UNIT", "qty": sql8(qty), "foc_qty": sql8("0"), "unit_price": sql8(price),
+                "discount_amt": sql8("0"), "tax_code": None, "tax": sql8("0"), "transfered_qty": sql8("0")}
+
+    def gst(self, code="TX", inclusive="F", rate="0.09"):
+        """Every receipt line with GST, on top of the price or taken out of it."""
+        for row in self.receipt_rows:
+            amount = row["qty"] * row["unit_price"]
+            tax = amount * Decimal(rate) if inclusive == "F" else amount * Decimal(rate) / (1 + Decimal(rate))
+            row.update(tax_code=code, tax=tax.quantize(Decimal("0.01")))
+        for head in self.receipts.values():
+            head["inclusive_tax"] = inclusive
+
+    # reader interface -------------------------------------------------
+    def receipt_lines(self, doc_key):
+        rows = []
+        for row in self.receipt_rows:
+            if row["doc_key"] == doc_key and doc_key in self.receipts:
+                used = sum((t["qty"] for t in self.transfers if t["from_doc_type"] == "GR" and t["from_dtl_key"] == row["dtl_key"]
+                            and self.pis[t["pi_doc_key"]]["head"]["cancelled"] == "F"), Decimal(0))
+                rows.append({**self.receipts[doc_key], **row, "pi_qty": used})
+        return copy.deepcopy(rows)
+
+    def supplier_numbers(self, creditor):
+        docs = [pi["head"] for pi in self.pis.values()] + self.ap_invoices
+        return [(d["supplier_invoice_no"], d.get("cancelled", "F") == "F") for d in docs if d["creditor_code"] == creditor]
+
+    def live_totals(self, creditor, currency, first, last):
+        return [pi["head"]["total"] for pi in self.pis.values() if pi["head"]["creditor_code"] == creditor and pi["head"]["cancelled"] == "F"
+                and pi["head"]["currency_code"] == currency and first <= pi["head"]["doc_date"] <= last]
+
+    def item(self, code):
+        return dict(self.items[code]) if code in self.items else None
+
+    def staff_invoice(self, number, total="1.00", doc_date=date(2027, 1, 4), currency="USD", cancelled="F", take=()):
+        """An invoice a person keyed: no marker; `take` is (receipt line key, quantity)."""
+        self.next_key += 1
+        key = self.next_key
+        links = [{"pi_doc_key": key, "pi_dtl_key": key * 10 + i, "from_doc_type": "GR", "from_doc_key": dtl // 10, "from_dtl_key": dtl, "qty": Decimal(qty)}
+                 for i, (dtl, qty) in enumerate(take)]
+        self.pis[key] = {"lines": [], "head": {"doc_key": key, "doc_no": f"PI-EX{key}", "doc_date": doc_date, "creditor_code": STOCK_CREDITOR,
+                                               "supplier_invoice_no": number, "ref_no2": None, "cancelled": cancelled, "currency_code": currency,
+                                               "total": Decimal(total)}}
+        self.transfers += links
+        if cancelled == "F":
+            self.move_transfered(links, +1)
+        return key
+
+    def pi_figures(self, doc_key):
+        head = self.pis[doc_key]["head"]
+        return {**{k: head[k] for k in ("currency_code", "currency_rate", "inclusive_tax", "tax", "total")}, "stock_rows": self.stock_rows.get(doc_key, 0)}
+
+    def pi_ap_invoices(self, doc_key):
+        """AutoCount makes one A/P invoice with each PI, and cancels it with the PI."""
+        head = self.pis[doc_key]["head"]
+        cancelled = "F" if self.ap_stays_on_cancel else head["cancelled"]
+        return [{"currency_code": head["currency_code"], "currency_rate": head["currency_rate"], "total": head["total"], "cancelled": cancelled, **over}
+                for over in self.ap_of_pi]
+
+    # what the fake bridge does ---------------------------------------
+    def save_pi(self, payload, *, tamper=None):
+        """As AutoCount: the lines carry the receipt lines' tax code, a charge line links to nothing, tax is worked out line by line."""
+        if payload["from_doc_type"] != "GR":
+            return super().save_pi(payload, tamper=tamper)
+        figures = payload["figures"]
+        rate = Decimal("0.09") if figures["tax_code"] else Decimal(0)
+        self.next_key += 1
+        key = self.next_key
+        lines = [{"item_code": l["item_code"], "qty": Decimal(l["qty"]), "unit_price": Decimal(l["unit_price"]), "from_doc_type": payload["from_doc_type"],
+                  "tax_code": next(r["tax_code"] for r in self.receipt_rows if r["dtl_key"] == l["pc_dtl_key"])} for l in payload["lines"]]
+        lines += [{"item_code": c["item_code"], "qty": Decimal(1), "unit_price": Decimal(c["amount"]), "from_doc_type": None, "tax_code": figures["tax_code"] or None}
+                  for c in figures["charges"]]
+        for i, line in enumerate(lines):
+            line["dtl_key"] = key * 10 + i
+        links = [{"pi_doc_key": key, "pi_dtl_key": key * 10 + i, "from_doc_type": "GR", "from_doc_key": l["pc_doc_key"], "from_dtl_key": l["pc_dtl_key"],
+                  "qty": Decimal(l["qty"])} for i, l in enumerate(payload["lines"])]
+        amounts = [(l["qty"] * l["unit_price"]).quantize(ap.CENT) for l in lines]
+        tax = sum(((a * rate / (1 + rate) if figures["inclusive"] else a * rate).quantize(ap.CENT, ROUND_HALF_UP) for a in amounts), Decimal(0))
+        head = {"doc_key": key, "doc_no": f"PI-EX{key}", "doc_date": date.fromisoformat(payload["doc_date"]), "creditor_code": payload["creditor_code"],
+                "supplier_invoice_no": payload["supplier_invoice_no"], "ref_no2": payload["ref_no2"], "cancelled": "F", "currency_code": figures["currency"],
+                "currency_rate": Decimal(figures["rate"]), "inclusive_tax": "T" if figures["inclusive"] else "F", "tax": tax,
+                "total": sum(amounts, Decimal(0)) + (Decimal(0) if figures["inclusive"] else tax)}
+        self.pis[key] = {"head": head, "lines": lines}
+        self.transfers += links
+        self.move_transfered(links, +1)
+        if tamper:
+            tamper(head, lines, links)
+        return head["doc_no"], key
+
+    def move_transfered(self, links, sign):
+        super().move_transfered(links, sign)
+        for link in links:
+            for row in self.receipt_rows:
+                if row["dtl_key"] == link["from_dtl_key"]:
+                    row["transfered_qty"] += sign * link["qty"]
+
+
+def stock_line(dtl_key=5011, **over) -> dict:
+    value = {5011: {"receipt_no": "GR-EX01", "receipt_key": 501, "line_key": 5011, "item_code": "ITEMS01", "uom": "UNIT", "qty": "4", "unit_price": "12.5"},
+             5012: {"receipt_no": "GR-EX01", "receipt_key": 501, "line_key": 5012, "item_code": "ITEMS02", "uom": "UNIT", "qty": "10", "unit_price": "3.25"},
+             5021: {"receipt_no": "GR-EX02", "receipt_key": 502, "line_key": 5021, "item_code": "ITEMS01", "uom": "UNIT", "qty": "2", "unit_price": "12.5"}}[dtl_key]
+    return {**value, **over}
+
+
+def stock_payload(**over) -> dict:
+    """A bill for the whole receipt GR-EX01."""
+    value = {"supplier": "example-supplier", "creditor_code": STOCK_CREDITOR, "invoice_no": "EX-70001", "invoice_date": "2027-01-05", "currency": "USD",
+             "tax_treatment": "none", "item_match": "exact", "lines": [stock_line(5011), stock_line(5012)], "charges": [], "goods_total": "82.50",
+             "charges_total": "0.00", "tax_total": "0.00", "total": "82.50"}
+    value.update(over)
+    return value
+
+
+def stock_approved(row_id=STOCK_ROW, approved_at="2027-01-09T09:00:00+08:00", check_id="c-0123456789abcdef", **over) -> dict:
+    body = stock_payload(**over)
+    return {"schema": ap.STOCK_APPROVED_SCHEMA, "row_id": row_id, "approved_at": approved_at, "kind": "stock_pi", "check_id": check_id, "payload": body,
+            "payload_sha256": ap.sha256_hex(ap.canonical_bytes(body))}
+
+
+class StockCase(PosterCase):
+    def setUp(self):
+        super().setUp()
+        self.book = StockBook()
+        self.bridge = FakeBridge(self.book)
+
+    def stock(self, mode="post", *, dry_run=False, supplier=None, **over) -> ap.Settings:
+        entry = {"mode": mode, "creditor_code": STOCK_CREDITOR, "from_date": "2027-01-01", "tax_treatment": "none", "freight_item": None,
+                 "other_charge_item": None, "description": "Supplier invoice (auto)", **(supplier or {})}
+        return self.settings(dry_run=dry_run, stock_suppliers={"example-supplier": entry}, **over)
+
+    def result(self, row_id=STOCK_ROW) -> dict:
+        return super().result(row_id)
+
+    def undo(self, row_id=STOCK_ROW, at="2027-01-10T09:30:00+08:00"):
+        super().undo(row_id, at)
+
+    def answer(self) -> tuple:
+        result = self.result()
+        return result["status"], result["reason"], result.get("retry")
+
+
+class StockDryRunTests(StockCase):
+    def test_a_dry_run_says_what_would_happen_and_opens_no_bridge(self):
+        for settings in (lambda: self.stock("dry_run"), lambda: self.stock("post", dry_run=True)):
+            for body, want in (({}, ("post", None)), ({"goods_total": "90.00", "total": "90.00"}, ("hold", "bill_differs_from_receipt"))):
+                with self.subTest(want=want):
+                    self.setUp()
+                    self.put(stock_approved(**body))
+                    code, _ = self.run_poster(settings())
+                    result = self.result()
+                    self.assertEqual((code, self.bridge_made, self.book.pis), (ap.EXIT_OK, 0, {}))
+                    self.assertEqual((result["status"], result["would"], result["reason"]), ("DRY_RUN", *want))
+
+    def test_two_receipts_on_one_bill_would_post(self):
+        self.put(stock_approved(lines=[stock_line(5011), stock_line(5012), stock_line(5021)], goods_total="107.50", total="107.50"))
+        self.run_poster(self.stock("dry_run"))
+        self.assertEqual((self.result()["status"], self.result()["would"], self.result()["reason"]), ("DRY_RUN", "post", None))
+
+    def test_a_dry_run_hold_is_judged_again_on_every_run(self):
+        self.put(stock_approved())
+        self.book.receipts[501]["cancelled"] = "T"  # a new tick would be needed, were posting on
+        self.run_poster(self.stock("dry_run"))
+        self.assertEqual(self.result()["reason"], "receipt_cancelled")
+        self.book.receipts[501]["cancelled"] = "F"
+        self.run_poster(self.stock("dry_run"))
+        self.assertEqual((self.result()["would"], self.result()["reason"]), ("post", None))
+
+
+class StockHoldTests(StockCase):
+    """Every hold of the plan (#197 row 52, 5.3): the reason in the row, and who acts next. None reaches the bridge."""
+
+    def receipt(self, **over):
+        return lambda: self.book.receipts[501].update(over)
+
+    def row(self, **over):
+        return lambda: self.book.receipt_rows[0].update(over)
+
+    def cases(self):
+        """(reason, retry, what the file says otherwise, what is otherwise in AutoCount, the supplier's settings)"""
+        hand, tick, auto = "by_hand", "new_tick", "auto"
+        nine = {"tax_code": "TX", "tax": sql8("4.5")}
+        added = {"tax_treatment": "added", "tax_total": "7.43", "total": "89.93"}
+        charge = {"charges_total": "8.00", "total": "90.50"}
+        return [
+            # the bill against the receipt
+            ("bill_differs_from_receipt", hand, {"goods_total": "82.56", "total": "82.56"}, None, {}),
+            ("bill_line_not_on_receipt", hand, {"lines": [stock_line(5011), stock_line(5012), stock_line(receipt_no=None, receipt_key=None, line_key=None)]}, None, {}),
+            ("totals_do_not_fit", hand, {"total": "82.56"}, None, {}),
+            ("totals_do_not_fit", hand, {"goods_total": "82.55", "total": "82.60"}, None, {}),  # each within 5 cents of the next, not of the receipt
+            ("totals_do_not_fit", hand, {"charges_total": "8.00", "total": "90.50"}, None, {}),
+            ("whole_bill_discount", hand, {"charges": [{"kind": "discount", "amount": "5.00"}], "charges_total": "-5.00", "total": "77.50"}, None, {}),
+            ("credit_note", hand, {"goods_total": "-82.50", "total": "-82.50"}, None, {}),
+            ("billed_more_than_received", tick, {"lines": [stock_line(5011, qty="5"), stock_line(5012)], "goods_total": "95.00", "total": "95.00"}, None, {}),
+            ("part_of_receipt_not_exact", hand, {"lines": [stock_line(5011)], "goods_total": "50.00", "total": "50.00", "item_match": "style"}, None, {}),
+            ("invoice_no_too_long", hand, {"invoice_no": "N" * 31}, None, {}),
+            ("too_many_lines", hand, {"lines": [stock_line(line_key=9000 + i) for i in range(401)]}, None, {}),
+            ("invoice_no_unusable", hand, {"invoice_no": "#"}, None, {}),
+            # GST
+            ("receipt_has_gst", tick, {}, self.row(**nine), {}),
+            ("receipt_has_gst", tick, {}, self.row(tax=sql8("0.01")), {}),
+            ("receipt_tax_code_wrong", tick, added, None, {"tax_treatment": "added"}),
+            ("receipt_inclusive_wrong", tick, added, lambda: self.book.gst(inclusive="T"), {"tax_treatment": "added"}),
+            ("receipt_inclusive_wrong", tick, {"tax_treatment": "included", "tax_total": "6.81"}, lambda: self.book.gst(), {"tax_treatment": "included"}),
+            ("gst_does_not_fit", hand, {"tax_total": "1.00", "total": "83.50"}, None, {}),
+            ("gst_does_not_fit", hand, {**added, "tax_total": "7.00", "total": "89.50"}, lambda: self.book.gst(), {"tax_treatment": "added"}),
+            ("tax_treatment_not_the_suppliers", tick, {"tax_treatment": "added"}, None, {}),
+            # freight and other charges
+            ("charge_item_not_set", auto, {"charges": [{"kind": "freight", "amount": "8.00"}], **charge}, None, {}),
+            ("charge_item_not_set", auto, {"charges": [{"kind": "other", "amount": "8.00"}], **charge}, None, {"freight_item": "X-FREIGHT"}),
+            ("charge_item_not_usable", auto, {"charges": [{"kind": "freight", "amount": "8.00"}], **charge}, None, {"freight_item": "ITEMS01"}),
+            ("charge_item_not_usable", auto, {"charges": [{"kind": "freight", "amount": "8.00"}], **charge}, None, {"freight_item": "X-NONE"}),
+            # the receipt
+            ("receipt_cancelled", tick, {}, self.receipt(cancelled="T"), {}),
+            ("receipt_line_gone", tick, {}, lambda: self.book.receipt_rows.pop(0), {}),
+            ("receipt_changed", tick, {}, self.row(unit_price=sql8("12.51")), {}),
+            ("receipt_changed", tick, {}, self.row(item_code="ITEMS09"), {}),
+            ("receipt_changed", tick, {}, self.row(uom="BOX"), {}),
+            ("receipt_other_supplier", hand, {}, self.receipt(creditor_code="400-S002"), {}),
+            ("receipt_free_quantity", hand, {}, self.row(foc_qty=sql8("1")), {}),
+            ("receipt_line_discount", hand, {}, self.row(discount_amt=sql8("2")), {}),
+            ("receipt_too_precise", hand, {"lines": [stock_line(5011, unit_price="12.50000001"), stock_line(5012)]}, self.row(unit_price=sql8("12.50000001")), {}),
+            ("receipt_already_billed", hand, {}, lambda: self.book.staff_invoice("OTHER", take=[(5011, "4")]), {}),
+            ("receipt_already_billed", hand, {}, self.row(transfered_qty=sql8("1")), {}),
+            ("gst_does_not_fit", hand, {"tax_total": "0.05"}, None, {}),  # no GST means none at all, not a rounding
+            ("receipt_has_gst", tick, {}, self.row(tax_code="NR"), {}),  # any code at all, also one that charges nothing
+            ("receipt_has_gst", tick, {}, self.row(tax_code="-"), {}),
+            # an invoice that links to the line, though AutoCount's own counter does not show it
+            ("receipt_already_billed", hand, {}, lambda: (self.book.staff_invoice("OTHER", take=[(5011, "4")]), self.row(transfered_qty=sql8("0"))()), {}),
+            ("currency_differs", hand, {}, self.receipt(currency_code="EUR"), {}),
+            ("currency_rate_invalid", hand, {}, self.receipt(currency_rate=None), {}),
+            ("currency_rate_invalid", hand, {}, self.receipt(currency_rate=Decimal("1")), {}),
+            ("currency_rate_invalid", hand, {"currency": "SGD"}, self.receipt(currency_code="SGD"), {}),
+            # the number, and a bill that looks the same
+            ("supplier_invoice_no_used", hand, {}, lambda: self.book.staff_invoice("ex 70001"), {}),
+            ("supplier_invoice_no_used_by_cancelled", hand, {}, lambda: self.book.staff_invoice("Ex/70001", cancelled="T"), {}),
+            ("looks_like_another_invoice", hand, {}, lambda: self.book.staff_invoice("", total="82.50"), {}),
+            ("looks_like_another_invoice", hand, {}, lambda: self.book.staff_invoice("X", total="82.45", doc_date=date(2026, 11, 6)), {}),
+            ("looks_like_another_invoice", hand, {}, lambda: self.book.staff_invoice("X", total="82.55", doc_date=date(2027, 3, 6)), {}),
+            ("marker_already_used", hand, {}, lambda: self.book.staff_invoice("X") and self.book.pis[101]["head"].update(ref_no2=ap.marker_for(STOCK_ROW)), {}),
+            # the supplier and the date
+            ("supplier_not_configured", auto, {"supplier": "someone-else"}, None, {}),
+            ("creditor_not_the_suppliers", tick, {"creditor_code": "400-S002"}, None, {}),
+            ("stock_supplier_off", auto, {}, None, {"mode": "off"}),
+            ("creditor_not_found", auto, {}, lambda: self.book.creditors.clear(), {}),
+            ("creditor_inactive", auto, {}, lambda: self.book.creditors.update({STOCK_CREDITOR: False}), {}),
+            ("before_from_date", auto, {"invoice_date": "2026-12-31"}, None, {}),
+            ("invoice_date_in_future", auto, {"invoice_date": "2027-01-11"}, None, {}),
+            # the approval
+            ("approval_withdrawn", tick, {"withdrawn": True}, None, {}),
+        ]
+
+    def test_each_hold_names_its_reason_and_its_retry_and_never_reaches_the_bridge(self):
+        seen = set()
+        for number in range(len(self.cases())):
+            self.setUp()
+            reason, retry, body, book, supplier = self.cases()[number]
+            with self.subTest(case=number, reason=reason):
+                if book:
+                    book()
+                pis = len(self.book.pis)
+                self.put(stock_approved(**body))
+                code, _ = self.run_poster(self.stock(supplier=supplier))
+                self.assertEqual((code, self.answer()), (ap.EXIT_OK, ("HELD", reason, retry)))
+                self.assertEqual((self.bridge_made, len(self.book.pis)), (0, pis))
+                seen.add(reason)
+        self.assertEqual(seen | {"currency_rates_differ", ap.NOT_JUDGED}, set(ap.STOCK_RETRY), "every reason has a case, and only these reasons exist")
+
+    def test_a_bill_that_cannot_be_judged_is_held_and_every_other_row_gets_its_answer(self):
+        def text_line():
+            row = self.book.receipt_row(501, 5013, "", "0", "0")
+            row.update(qty=None, unit_price=None, item_code=None, uom=None)
+            self.book.receipt_rows.append(row)
+
+        for name, spoil, body in (("a text line on the receipt", text_line, {"item_match": "style"}),
+                                  ("a billed line without a price", self.row(unit_price=None), {}), ("without a quantity", self.row(qty=None), {})):
+            for settings, want in ((self.stock, ("HELD", "bill_cannot_be_judged", "new_tick")),
+                                   (lambda: self.stock("dry_run"), ("DRY_RUN", "bill_cannot_be_judged", None))):
+                with self.subTest(name=name, want=want[0]):
+                    self.setUp()
+                    spoil()
+                    self.put(stock_approved(**body))
+                    self.put(approved())
+                    code, poster = self.run_poster(settings())
+                    self.assertEqual((code, poster.summary.attention, self.answer()), (ap.EXIT_ATTENTION, ["bill_cannot_be_judged"], want))
+                    self.assertEqual((self.result("consign-ex000001")["status"], self.bridge.posts), ("DRY_RUN", []))
+
+    def test_a_consignment_invoice_that_cannot_be_judged_is_held_too(self):
+        self.book.pc[0]["qty"] = None
+        self.put(approved())
+        self.put(stock_approved())
+        code, _ = self.run_poster(self.posting())
+        result = self.result("consign-ex000001")
+        self.assertEqual((code, result["status"], result["reason"], result["retry"]), (ap.EXIT_ATTENTION, "HELD", "bill_cannot_be_judged", "new_tick"))
+        self.assertEqual(self.answer(), ("HELD", "stock_supplier_off", "auto"))
+
+    def test_a_date_at_either_end_of_the_calendar_is_held(self):
+        for day, reason in (("9999-12-31", "invoice_date_in_future"), ("0001-01-01", "before_from_date")):
+            with self.subTest(day=day):
+                self.setUp()
+                self.put(stock_approved(invoice_date=day))
+                code, _ = self.run_poster(self.stock())
+                self.assertEqual((code, self.answer()), (ap.EXIT_OK, ("HELD", reason, "auto")))
+
+    def test_a_database_error_still_ends_the_run(self):
+        self.put(stock_approved())
+        self.book.receipt_lines = lambda key: (_ for _ in ()).throw(ap.PosterError("sql_read_failed"))
+        code, poster = self.run_poster(self.stock())
+        self.assertEqual((code, poster.summary.failed), (ap.EXIT_ATTENTION, "sql_read_failed"))
+
+    def test_the_second_receipts_gst_tick_counts_too(self):
+        self.book.gst()
+        self.book.receipts[502]["inclusive_tax"] = "T"
+        self.put(stock_approved(lines=[stock_line(5011), stock_line(5012), stock_line(5021)], goods_total="107.50", tax_treatment="added", tax_total="9.68", total="117.18"))
+        self.run_poster(self.stock(supplier={"tax_treatment": "added"}))
+        self.assertEqual(self.answer(), ("HELD", "receipt_inclusive_wrong", "new_tick"))
+
+    def test_receipts_with_different_rates_are_held(self):
+        self.book.receipts[502]["currency_rate"] = Decimal("1.36")
+        self.put(stock_approved(lines=[stock_line(5011), stock_line(5012), stock_line(5021)], goods_total="107.50", total="107.50"))
+        self.run_poster(self.stock())
+        self.assertEqual(self.answer(), ("HELD", "currency_rates_differ", "by_hand"))
+
+    def test_several_reasons_are_all_named_and_the_strictest_retry_wins(self):
+        self.book.receipts[501]["cancelled"] = "T"
+        self.put(stock_approved(invoice_date="2027-01-11"))
+        self.run_poster(self.stock())
+        self.assertEqual(self.answer(), ("HELD", "invoice_date_in_future,receipt_cancelled", "new_tick"))
+        self.setUp()
+        self.book.receipts[501]["cancelled"] = "T"
+        self.book.staff_invoice("70001 ex")
+        self.book.staff_invoice("EX70001")
+        self.put(stock_approved())
+        self.run_poster(self.stock())
+        self.assertEqual(self.answer(), ("HELD", "receipt_cancelled,supplier_invoice_no_used", "by_hand"))
+
+    def test_an_auto_hold_posts_by_itself_and_the_others_wait_for_a_new_tick(self):
+        for reason, retry, spoil, repair in (
+                ("invoice_date_in_future", "auto", lambda: None, lambda: setattr(self, "now", NOW + timedelta(days=5))),
+                ("receipt_cancelled", "new_tick", self.receipt(cancelled="T"), lambda: self.receipt(cancelled="F")()),
+                ("receipt_free_quantity", "by_hand", self.row(foc_qty=sql8("1")), lambda: self.row(foc_qty=sql8("0"))())):
+            with self.subTest(reason=reason):
+                self.setUp()
+                spoil()
+                body = {"invoice_date": "2027-01-12"} if retry == "auto" else {}
+                self.put(stock_approved(**body))
+                self.run_poster(self.stock())
+                self.assertEqual(self.answer(), ("HELD", reason, retry))
+                repair()
+                self.run_poster(self.stock())
+                self.assertEqual(len(self.bridge.posts), 1 if retry == "auto" else 0)
+                if retry != "auto":
+                    self.assertEqual(self.answer(), ("HELD", reason, retry))
+                    self.put(stock_approved(approved_at="2027-01-10T09:00:00+08:00", **body))
+                    self.run_poster(self.stock())
+                    self.assertEqual(len(self.bridge.posts), 1)
+
+    def test_a_withdrawn_approval_stays_dead_when_the_mark_goes_away(self):
+        self.put(stock_approved(invoice_date="2027-01-12"))
+        self.run_poster(self.stock())
+        self.put(stock_approved(invoice_date="2027-01-12", withdrawn=True))
+        self.run_poster(self.stock())
+        self.assertEqual(self.answer(), ("HELD", "approval_withdrawn", "new_tick"))
+        self.put(stock_approved(invoice_date="2027-01-12"))
+        self.now = NOW + timedelta(days=5)
+        self.run_poster(self.stock())
+        self.assertEqual((self.bridge.posts, self.answer()), ([], ("HELD", "approval_withdrawn", "new_tick")))
+
+    def test_a_number_typed_another_way_is_the_same_number(self):
+        spellings = json.loads((ROOT / "tests" / "fixtures" / "stock_bill_number_spellings.fake.fixture").read_text(encoding="utf-8"))["spellings"]
+        for typed, key in spellings:
+            with self.subTest(typed=typed):
+                self.assertEqual(ap.number_key(typed), key)
+        self.assertGreater(len(spellings), 10)
+        # an invoice without a number is never "the same number" as another without one
+        self.book.staff_invoice("--")
+        self.put(stock_approved(invoice_no="#"))
+        self.run_poster(self.stock())
+        self.assertEqual(self.answer(), ("HELD", "invoice_no_unusable", "by_hand"))
+
+    def test_yen_has_a_limit_of_5_and_other_currencies_of_5_cents(self):
+        for currency, off, held in (("USD", "82.55", False), ("USD", "82.56", True), ("JPY", "87.50", False), ("JPY", "88.00", True)):
+            with self.subTest(currency=currency, off=off):
+                self.setUp()
+                self.book.receipts[501]["currency_code"] = currency
+                self.put(stock_approved(currency=currency, goods_total=off, total=off))
+                self.run_poster(self.stock("dry_run"))
+                self.assertEqual(self.result()["reason"], "bill_differs_from_receipt" if held else None)
+
+    def test_a_file_that_is_not_exactly_a_v3_file_is_held_with_one_code(self):
+        def with_line(**over):
+            return stock_approved(lines=[stock_line(5011, **over), stock_line(5012)])
+
+        def without(key):
+            body = stock_payload()
+            del body[key]
+            return {**stock_approved(), "payload": body, "payload_sha256": ap.sha256_hex(ap.canonical_bytes(body))}
+
+        for code, record in (
+                ("approval_shape_invalid", {**stock_approved(), "kind": "expense"}),
+                ("approval_shape_invalid", {**stock_approved(), "extra": 1}),
+                ("approval_shape_invalid", {**stock_approved(), "schema": "xb.ap_posting.approved.v2"}),
+                ("approval_row_id_mismatch", {**stock_approved(), "row_id": "sb-ex0000000002"}),
+                ("approval_check_id_invalid", stock_approved(check_id="0123")),
+                ("approval_payload_sha256_mismatch", {**stock_approved(), "payload_sha256": "0" * 64}),
+                ("approval_payload_keys_invalid", without("item_match")),
+                ("approval_payload_keys_invalid", stock_approved(note="x")),
+                ("approval_supplier_invalid", stock_approved(supplier="Example Supplier")),
+                ("approval_creditor_code_invalid", stock_approved(creditor_code="")),
+                ("approval_invoice_no_invalid", stock_approved(invoice_no=" x")),
+                ("approval_invoice_date_invalid", stock_approved(invoice_date="05/01/2027")),
+                ("approval_currency_invalid", stock_approved(currency="usd")),
+                ("approval_tax_treatment_invalid", stock_approved(tax_treatment="TX")),
+                ("approval_item_match_invalid", stock_approved(item_match="maybe")),
+                ("approval_lines_invalid", stock_approved(lines=[])),
+                ("approval_line_invalid", with_line(description="x")),
+                ("approval_line_invalid", with_line(receipt_key="501")),
+                ("approval_line_invalid", with_line(receipt_key=None)),
+                ("approval_line_twice", stock_approved(lines=[stock_line(5011), stock_line(5011)])),
+                ("approval_line_item_code_invalid", with_line(item_code="")),
+                ("approval_line_qty_invalid", with_line(qty="0")),
+                ("approval_line_qty_invalid", with_line(qty=4)),
+                ("approval_line_unit_price_invalid", with_line(unit_price="-1")),
+                ("approval_charges_invalid", stock_approved(charges=[{"kind": "tip", "amount": "1.00"}])),
+                ("approval_amounts_invalid", stock_approved(total="82.505")),
+                ("approval_withdrawn_invalid", stock_approved(withdrawn="yes"))):
+            with self.subTest(code=code):
+                self.setUp()
+                (self.tmp / "queue" / "approved" / f"{STOCK_ROW}.json").write_text(json.dumps(record), encoding="utf-8")
+                self.run_poster(self.stock())
+                self.assertEqual((self.answer(), self.bridge_made), (("HELD", code, "auto"), 0))
+
+
+class StockSettingsTests(StockCase):
+    def test_stock_suppliers_are_read_default_deny(self):
+        self.assertEqual(self.stock().stock_suppliers["example-supplier"].mode, "post")
+        self.assertEqual(self.settings(stock_suppliers={"a": {"creditor_code": "400-S001", "from_date": "2027-01-01", "tax_treatment": "none"}})
+                         .stock_suppliers["a"].mode, "off")
+        for code, over in (("settings_stock_supplier_invalid", {"typo": 1}), ("settings_stock_supplier_mode_invalid", {"mode": "on"}),
+                           ("settings_stock_supplier_creditor_code_invalid", {"creditor_code": None}),
+                           ("settings_stock_supplier_from_date_invalid", {"from_date": None}),
+                           ("settings_stock_supplier_tax_treatment_invalid", {"tax_treatment": "TX"}),
+                           ("settings_stock_supplier_charge_item_invalid", {"freight_item": " "}),
+                           ("settings_stock_supplier_charge_item_invalid", {"other_charge_item": 5})):
+            with self.subTest(code=code), self.assertRaises(ap.PosterError) as caught:
+                self.stock(supplier=over)
+            self.assertEqual(str(caught.exception), code)
+        one = {"creditor_code": "400-S001", "from_date": "2027-01-01", "tax_treatment": "none"}
+        with self.assertRaises(ap.PosterError) as caught:
+            self.settings(stock_suppliers={"a": one, "b": one})
+        self.assertEqual(str(caught.exception), "settings_stock_supplier_creditor_code_duplicate")
+
+    def test_a_stock_supplier_on_post_needs_the_assembly_pins(self):
+        value = base_settings(self.tmp, dry_run=False, stock_suppliers={"a": {"mode": "post", "creditor_code": "400-S001", "from_date": "2027-01-01",
+                                                                              "tax_treatment": "none"}})
+        value["ac2"]["assembly_pins"] = {}
+        with self.assertRaises(ap.PosterError) as caught:
+            ap.parse_settings(value)
+        self.assertEqual(str(caught.exception), "settings_ac2_assembly_pins_required")
+
+    def test_one_bill_per_run_unless_the_settings_say_more(self):
+        for over, want in (({}, 1), ({"max_stock_posts_per_run": 2}, 2)):
+            with self.subTest(want=want):
+                self.setUp()
+                self.put(stock_approved())
+                self.put(stock_approved(row_id="sb-ex0000000002", invoice_no="EX-70002", lines=[stock_line(5021)], goods_total="25.00", total="25.00"))
+                self.run_poster(self.stock(**over))
+                self.assertEqual(len(self.bridge.posts), want)
+
+
+class StockPostTests(StockCase):
+    def test_a_bill_is_sent_with_its_receipt_lines_and_figures_and_read_back_clean(self):
+        self.put(stock_approved())
+        code, poster = self.run_poster(self.stock())
+        self.assertEqual((code, poster.summary.attention, self.answer()), (ap.EXIT_OK, [], ("POSTED", None, None)))
+        self.assertEqual(self.bridge.posts, [{
+            "book": "AED_TESTINGAPI", "creditor_code": STOCK_CREDITOR, "doc_date": "2027-01-05", "supplier_invoice_no": "EX-70001",
+            "ref_no2": ap.marker_for(STOCK_ROW), "description": "Supplier invoice (auto)", "from_doc_type": "GR",
+            "lines": [{"pc_doc_key": 501, "pc_doc_no": "GR-EX01", "pc_dtl_key": 5011, "item_code": "ITEMS01", "uom": "UNIT", "qty": "4", "unit_price": "12.5"},
+                      {"pc_doc_key": 501, "pc_doc_no": "GR-EX01", "pc_dtl_key": 5012, "item_code": "ITEMS02", "uom": "UNIT", "qty": "10", "unit_price": "3.25"}],
+            "figures": {"currency": "USD", "rate": "1.35", "inclusive": False, "tax_code": "", "tax_total": "0", "total": "82.5", "limit": "0.05", "charges": []}}])
+        self.run_poster(self.stock())
+        self.assertEqual((len(self.bridge.posts), len(self.book.pis)), (1, 1))
+
+    def test_each_tax_treatment_and_freight_reach_the_invoice(self):
+        freight = {"charges": [{"kind": "freight", "amount": "8.00"}, {"kind": "other", "amount": "0"}], "charges_total": "8.00"}
+        items = {"freight_item": "X-FREIGHT"}
+        for treatment, inclusive, body, want in (
+                ("none", "F", {**freight, "total": "90.50"}, ("90.50", "0", False, "")),
+                ("added", "F", {**freight, "tax_total": "8.15", "total": "98.65"}, ("98.65", "8.15", False, "TX")),
+                ("included", "T", {**freight, "tax_total": "7.47", "total": "90.50"}, ("90.50", "7.47", True, "TX"))):
+            with self.subTest(treatment=treatment):
+                self.setUp()
+                if treatment != "none":
+                    self.book.gst(inclusive=inclusive)
+                self.put(stock_approved(tax_treatment=treatment, **body))
+                code, _ = self.run_poster(self.stock(supplier={"tax_treatment": treatment, **items}))
+                self.assertEqual((code, self.answer()), (ap.EXIT_OK, ("POSTED", None, None)))
+                figures = self.bridge.posts[0]["figures"]
+                self.assertEqual((Decimal(figures["total"]), Decimal(figures["tax_total"]), figures["inclusive"], figures["tax_code"]),
+                                 (Decimal(want[0]), Decimal(want[1]), *want[2:]))
+                self.assertEqual(figures["charges"], [{"item_code": "X-FREIGHT", "uom": "UNIT", "amount": "8"}])
+
+    def test_every_charge_of_a_bill_gets_its_own_line(self):
+        self.book.items["X-OTHER"] = {"active": "T", "stock_control": "F", "uom": "UNIT"}
+        self.put(stock_approved(charges=[{"kind": "freight", "amount": "8.00"}, {"kind": "other", "amount": "2.00"}], charges_total="10.00", total="92.50"))
+        code, _ = self.run_poster(self.stock(supplier={"freight_item": "X-FREIGHT", "other_charge_item": "X-OTHER"}))
+        self.assertEqual((code, self.answer()), (ap.EXIT_OK, ("POSTED", None, None)))
+        self.assertEqual([(line["item_code"], line["unit_price"]) for line in self.book.pis[101]["lines"][2:]], [("X-FREIGHT", Decimal("8")), ("X-OTHER", Decimal("2"))])
+
+    def test_an_invoice_that_cannot_be_read_back_is_said_so_and_stops_no_other_row(self):
+        self.bridge.tamper = lambda head, lines, links: lines[0].update(qty=None)
+        self.put(stock_approved())
+        self.put(approved())
+        code, poster = self.run_poster(self.stock())
+        self.assertEqual((code, poster.summary.attention, self.answer()), (ap.EXIT_ATTENTION, ["readback_mismatch"], ("POSTED", "readback_mismatch_unreadable", None)))
+        self.assertEqual(self.result("consign-ex000001")["status"], "DRY_RUN")
+
+    def test_a_rounding_is_posted_as_the_receipt_has_it_and_said_in_the_row(self):
+        self.put(stock_approved(goods_total="82.53", total="82.53"))
+        code, poster = self.run_poster(self.stock())
+        self.assertEqual((code, poster.summary.attention, self.answer()), (ap.EXIT_OK, [], ("POSTED", "rounding_difference", None)))
+
+    def test_a_receipt_line_without_a_tax_code_may_hold_nothing_or_an_empty_text(self):
+        # no such line exists in AutoCount yet (step L0), so both are taken, and nothing else is
+        for empty in (None, "", " "):
+            with self.subTest(empty=empty):
+                self.setUp()
+                for row in self.book.receipt_rows:
+                    row["tax_code"] = empty
+                self.put(stock_approved())
+                self.run_poster(self.stock())
+                self.assertEqual(self.answer(), ("POSTED", None, None))
+
+    def test_a_receipt_billed_in_parts_is_billed_once(self):
+        def part(row, number, qty, total):
+            return stock_approved(row_id=row, invoice_no=number, lines=[stock_line(5012, qty=qty)], goods_total=total, total=total)
+
+        for row, record in (("sb-ex0000000001", part("sb-ex0000000001", "EX-1", "4", "13.00")), ("sb-ex0000000002", part("sb-ex0000000002", "EX-2", "6", "19.50"))):
+            self.put(record)
+            self.run_poster(self.stock())
+            self.assertEqual((self.result(row)["status"], self.result(row)["reason"]), ("POSTED", None))
+        self.put(part("sb-ex0000000003", "EX-3", "1", "3.25"))
+        self.run_poster(self.stock())
+        self.assertEqual((self.result("sb-ex0000000003")["reason"], self.result("sb-ex0000000003")["retry"], len(self.bridge.posts)),
+                         ("receipt_already_billed", "by_hand", 2))
+
+    def test_each_wrong_value_in_autocount_has_its_own_alert(self):
+        head = lambda **over: lambda h, lines, links: h.update(over)  # noqa: E731
+        line = lambda **over: lambda h, lines, links: lines[0].update(over)  # noqa: E731
+        book = lambda act: lambda h, lines, links: act(h)  # noqa: E731
+        charged = {"charges": [{"kind": "freight", "amount": "8.00"}], "charges_total": "8.00", "total": "90.50"}
+        cases = [
+            ("creditor", head(creditor_code="400-S002"), {}), ("supplier_invoice_no", head(supplier_invoice_no="EX-70002"), {}),
+            ("doc_date", head(doc_date=date(2027, 1, 6)), {}), ("currency", head(currency_code="EUR"), {}), ("currency_rate", head(currency_rate=Decimal("1.36")), {}),
+            ("inclusive", head(inclusive_tax="T"), {}), ("tax", head(tax=Decimal("0.01")), {}), ("total", head(total=Decimal("82.56")), {}),
+            ("tax_code", line(tax_code="TX"), {}), ("unit_price", line(unit_price=Decimal("12.52")), {}), ("line_not_from_receipt", line(from_doc_type="PO"), {}),
+            ("charges", lambda h, lines, links: lines[-1].update(unit_price=Decimal("9")), charged), ("charges", lambda h, lines, links: lines.pop(), charged),
+            ("charges", lambda h, lines, links: lines.append({**lines[-1], "dtl_key": 1}), charged),
+            ("receipt_transfered_qty", lambda h, lines, links: self.book.move_transfered(links[:1], +1), {}),
+            ("stock_movement", book(lambda h: self.book.stock_rows.update({h["doc_key"]: 1})), {}),
+            ("ap_invoice", book(lambda h: self.book.ap_of_pi.clear()), {}), ("ap_invoice", book(lambda h: self.book.ap_of_pi.append({})), {}),
+            ("ap_invoice", book(lambda h: self.book.ap_of_pi[0].update(total=Decimal("82.49"))), {}),
+            ("ap_invoice", book(lambda h: self.book.ap_of_pi[0].update(currency_rate=Decimal("1"))), {}),
+        ]
+        for number, (code, tamper, body) in enumerate(cases):
+            for recovered in (False, True):  # the same proof when the program died right after Save
+                with self.subTest(case=number, code=code, recovered=recovered):
+                    self.setUp()
+                    self.bridge.tamper = tamper
+                    self.put(stock_approved(**body))
+                    settings = self.stock(supplier={"freight_item": "X-FREIGHT"})
+                    if recovered:
+                        self.bridge.mode = "killed_after_save"
+                        with self.assertRaises(KeyboardInterrupt):
+                            self.run_poster(settings)
+                        self.now = NOW + timedelta(minutes=30)
+                    _code, poster = self.run_poster(settings)
+                    status, reason, _retry = self.answer()
+                    first = ["posted_after_bridge_error"] if recovered else []
+                    self.assertEqual((status, reason.split(",")), ("POSTED", first + ["readback_mismatch_" + code]))
+                    self.assertIn("readback_mismatch", poster.summary.attention)
+
+    def test_undo_cancels_the_invoice_and_proves_counters_and_the_ap_invoice(self):
+        for spoil, reason in ((lambda: None, None), (lambda: setattr(self.book, "returns_qty_on_cancel", False), "undo_readback_receipt_transfered_qty"),
+                              (lambda: setattr(self.book, "ap_stays_on_cancel", True), "undo_readback_ap_invoice")):
+            with self.subTest(reason=reason):
+                self.setUp()
+                self.put(stock_approved())
+                self.run_poster(self.stock())
+                spoil()
+                self.undo()
+                _code, poster = self.run_poster(self.stock())
+                self.assertEqual((self.answer()[:2], poster.summary.attention), (("CANCELLED", reason), ["undo_readback_mismatch"] if reason else []))
+
+    def test_a_consignment_invoice_and_a_stock_bill_post_side_by_side(self):
+        # one queue, one ledger: the consignment supplier's switch and the stock supplier's mode do not touch each other
+        for stock_mode, consignment_on, want in (("post", False, ("POSTED", "DRY_RUN")), ("dry_run", True, ("DRY_RUN", "POSTED")),
+                                                 ("post", True, ("POSTED", "POSTED"))):
+            with self.subTest(stock=stock_mode, consignment=consignment_on):
+                self.setUp()
+                self.put(stock_approved())
+                self.put(approved())
+                stock_suppliers = {"example-supplier": {"mode": stock_mode, "creditor_code": STOCK_CREDITOR, "from_date": "2027-01-01", "tax_treatment": "none"}}
+                code, _ = self.run_poster(self.settings(dry_run=False, supplier={"enabled": consignment_on}, stock_suppliers=stock_suppliers))
+                self.assertEqual((code, self.result()["status"], self.result("consign-ex000001")["status"]), (ap.EXIT_OK, *want))
+
+
+class StockClosureMatrixTests(StockCase):
+    """Who may do what, in which state (plan #197 row 52, 5.4): every cell once, seen from the poster. What the
+    approver, the check and staff do reaches it only as a queue file or as a document in AutoCount; that the Sheet
+    and the check then write exactly these files is proven with the hand-over (PR 2)."""
+
+    LATER = "2027-01-10T09:00:00+08:00"
+
+    def new_tick(self):
+        self.book.receipts[501]["cancelled"] = "F"
+        self.put(stock_approved(approved_at=self.LATER))
+
+    def staff_key_it(self, number="ex 70001", take=((5011, "4"), (5012, "10"))):
+        self.book.staff_invoice(number, total="82.50", take=take)
+
+    # the states ---------------------------------------------------------
+    def check(self):
+        """The bill is on the Sheet only."""
+
+    approved_not_sent = check
+
+    def sent(self):
+        self.put(stock_approved())
+
+    def held(self):
+        self.book.receipts[501]["cancelled"] = "T"
+        self.sent()
+        self.go()
+
+    def posting(self):  # the program stopped right before Save; the deadline has not passed
+        self.sent()
+        self.bridge.mode = "killed_before_save"
+        with self.assertRaises(KeyboardInterrupt):
+            self.go()
+        self.bridge.mode = "ok"
+
+    def posted(self):
+        self.sent()
+        self.go()
+
+    def cancelled(self):
+        self.posted()
+        self.undo()
+        self.go()
+
+    def in_autocount(self):
+        self.staff_key_it()
+        self.sent()
+
+    def go(self):
+        return self.run_poster(self.stock())
+
+    # what each may do ---------------------------------------------------
+    def nothing(self):
+        """The Sheet or the check writes nothing."""
+
+    def withdraw(self):
+        self.put(stock_approved(withdrawn=True))
+
+    def same_file(self):
+        self.put(stock_approved())
+
+    def after_deadline(self):
+        self.go()
+        self.assertEqual(len(self.bridge.posts), 1, "nothing is tried before the deadline has passed")
+        self.now = NOW + timedelta(minutes=30)
+        self.go()
+
+    def staff_bill_it_while_we_do(self):
+        self.book.save_pi(self.bridge.posts[0])  # our Save did go through
+        self.staff_key_it()
+        self.now = NOW + timedelta(minutes=30)
+
+    def another_bill_for_the_same_goods(self):
+        self.put(stock_approved(row_id="sb-ex0000000002", invoice_no="EX-9", goods_total="82.45", total="82.45"))
+
+    NOT_SENT = (None, None, None)
+    WITHDRAWN = ("HELD", "approval_withdrawn", "new_tick")
+    STILL_HELD = ("HELD", "receipt_cancelled", "new_tick")
+    POSTED = ("POSTED", None, None)
+    CANCELLED = ("CANCELLED", None, None)
+    NUMBER_USED = ("HELD", "supplier_invoice_no_used_by_cancelled", "by_hand")
+    THEIRS = ("HELD", "looks_like_another_invoice,receipt_already_billed,supplier_invoice_no_used", "by_hand")
+
+    # (state, who): what they do, the row's answer after two runs, posts tried, our live invoices
+    CELLS = {
+        ("check", "tick"): (nothing, NOT_SENT, 0, 0),
+        ("check", "hand_over"): (nothing, NOT_SENT, 0, 0),
+        ("check", "post"): (nothing, NOT_SENT, 0, 0),
+        ("check", "undo"): (StockCase.undo, NOT_SENT, 0, 0),
+        ("check", "staff"): (staff_key_it, NOT_SENT, 0, 0),
+        ("approved_not_sent", "tick"): (nothing, NOT_SENT, 0, 0),
+        ("approved_not_sent", "hand_over"): (sent, POSTED, 1, 1),
+        ("approved_not_sent", "post"): (nothing, NOT_SENT, 0, 0),
+        ("approved_not_sent", "undo"): (StockCase.undo, NOT_SENT, 0, 0),
+        ("approved_not_sent", "staff"): (staff_key_it, NOT_SENT, 0, 0),
+        ("sent", "tick"): (withdraw, WITHDRAWN, 0, 0),
+        ("sent", "hand_over"): (same_file, POSTED, 1, 1),
+        ("sent", "post"): (nothing, POSTED, 1, 1),
+        ("sent", "undo"): (StockCase.undo, POSTED, 1, 1),  # an undo from before the post is refused: unticking stops a sent bill
+        ("sent", "staff"): (staff_key_it, THEIRS, 0, 0),
+        ("held", "tick"): (withdraw, STILL_HELD, 0, 0),
+        ("held", "hand_over"): (new_tick, POSTED, 1, 1),
+        ("held", "post"): (nothing, STILL_HELD, 0, 0),
+        ("held", "undo"): (StockCase.undo, STILL_HELD, 0, 0),
+        ("held", "staff"): (staff_key_it, STILL_HELD, 0, 0),
+        ("posting", "tick"): (withdraw, NOT_SENT, 1, 0),
+        ("posting", "hand_over"): (same_file, NOT_SENT, 1, 0),
+        ("posting", "post"): (after_deadline, POSTED, 2, 1),
+        ("posting", "undo"): (StockCase.undo, NOT_SENT, 1, 0),
+        ("posting", "staff"): (staff_bill_it_while_we_do, ("POSTED", "posted_after_bridge_error,readback_mismatch_receipt_transfered_qty", None), 1, 1),
+        ("posted", "tick"): (withdraw, POSTED, 1, 1),
+        ("posted", "hand_over"): (same_file, POSTED, 1, 1),
+        ("posted", "post"): (nothing, POSTED, 1, 1),
+        ("posted", "undo"): (StockCase.undo, CANCELLED, 1, 0),
+        ("posted", "staff"): (another_bill_for_the_same_goods, POSTED, 1, 1),
+        ("cancelled", "tick"): (new_tick, NUMBER_USED, 1, 0),
+        ("cancelled", "hand_over"): (same_file, CANCELLED, 1, 0),
+        ("cancelled", "post"): (nothing, CANCELLED, 1, 0),
+        ("cancelled", "undo"): (lambda case: case.undo(at="2027-01-10T09:45:00+08:00"), CANCELLED, 1, 0),
+        ("cancelled", "staff"): (staff_key_it, CANCELLED, 1, 0),
+        ("in_autocount", "tick"): (new_tick, THEIRS, 0, 0),
+        ("in_autocount", "hand_over"): (withdraw, WITHDRAWN, 0, 0),
+        ("in_autocount", "post"): (nothing, THEIRS, 0, 0),
+        ("in_autocount", "undo"): (StockCase.undo, THEIRS, 0, 0),
+        ("in_autocount", "staff"): (nothing, THEIRS, 0, 0),
+    }
+
+    def test_every_cell(self):
+        states = ("check", "approved_not_sent", "sent", "held", "posting", "posted", "cancelled", "in_autocount")
+        self.assertEqual(set(self.CELLS), {(state, who) for state in states for who in ("tick", "hand_over", "post", "undo", "staff")})
+        for (state, who), (act, answer, posts, live) in self.CELLS.items():
+            with self.subTest(state=state, who=who):
+                self.setUp()
+                getattr(self, state)()
+                act(self)
+                self.go()
+                self.go()
+                sent = (self.tmp / "queue" / "results" / f"{STOCK_ROW}.json").exists()
+                self.assertEqual(self.answer() if sent else self.NOT_SENT, answer)
+                ours = [pi for pi in self.book.pis.values() if pi["head"]["ref_no2"] == ap.marker_for(STOCK_ROW) and pi["head"]["cancelled"] == "F"]
+                self.assertEqual((len(self.bridge.posts), len(ours)), (posts, live))
+                self.assertEqual(len(self.bridge.cancels), 1 if state == "cancelled" or (state, who) == ("posted", "undo") else 0)
+
+    def test_goods_we_billed_are_never_billed_again_on_another_row(self):
+        self.posted()
+        self.another_bill_for_the_same_goods()
+        self.go()
+        self.assertEqual(self.result("sb-ex0000000002")["reason"], "looks_like_another_invoice,receipt_already_billed")
+
+    def test_an_undo_waits_while_the_post_is_open_and_then_cancels(self):
+        self.posting()
+        self.undo()
+        self.go()
+        self.assertEqual([e for e in self.audit() if e["event"] == "undo_processed"], [])
+        self.book.save_pi(self.bridge.posts[0])
+        self.now = NOW + timedelta(minutes=30)
+        self.go()
+        self.assertEqual((self.result()["status"], len(self.bridge.cancels)), ("CANCELLED", 1))
 
 
 class UndoTests(PosterCase):
@@ -1657,6 +2630,59 @@ def ac22_book(*, memberships=(), rights=(), login="EXAMPLE\\xb-task", database="
     columns.update(AC22_USER_TABLES)
     conn.executemany("INSERT INTO INFORMATION_SCHEMA.COLUMNS VALUES (?, ?)", [(t, c) for t, cols in columns.items() for c in cols])
     return SqliteAsOdbc(conn)
+
+
+class StockSqlTests(unittest.TestCase):
+    """The pinned SELECT texts of stock bills, run on made-up rows of AutoCount's tables (columns as the poster requires them)."""
+
+    ROWS = {
+        "GR": [(501, "GR-EX01", STOCK_CREDITOR, "F", "USD", "1.35", "F"), (502, "GR-EX02", STOCK_CREDITOR, "F", "USD", "1.35", "F")],
+        "GRDTL": [(501, 5011, "ITEMS01", "UNIT", 4, None, 12.5, None, None, None, 3), (501, 5012, "ITEMS02", "UNIT", 10, 1, 3.25, 2, "TX", 2.93, None),
+                  (502, 5021, "ITEMS01", "UNIT", 2, 0, 12.5, 0, None, 0, 0)],
+        # a live and a cancelled invoice of the supplier, one of another supplier, one in another currency
+        "PI": [(1, "PI-1", "2027-01-04", STOCK_CREDITOR, "EX-1", None, "F", "USD", 82.5, 1.35, "F", 0), (2, "PI-2", "2027-01-05", STOCK_CREDITOR, "EX-2", None, "T", "USD", 99, 1.35, "F", 0),
+               (3, "PI-3", "2027-01-05", "400-S002", "EX-3", None, "F", "USD", 82.5, 1.35, "F", 0), (4, "PI-4", "2027-01-05", STOCK_CREDITOR, None, None, "F", "EUR", 82.5, 1.5, "T", 7),
+               (5, "PI-5", "2026-10-01", STOCK_CREDITOR, "EX-5", None, "F", "USD", 82.5, 1.35, "F", 0)],
+        "DocTransfer": [("GR", 501, 5011, "PI", 1, 11, 3), ("GR", 501, 5011, "PI", 2, 21, 4), ("GR", 501, 5011, "PR", 1, 11, 9)],
+        "APInvoice": [(STOCK_CREDITOR, "EX-1", "F", "PI", 1, "USD", 1.35, 82.5), (STOCK_CREDITOR, "EX-77", "T", "AP", 1, "SGD", 1, 5)],
+        "StockDTL": [("GR", 1), ("PI", 4), ("PI", 4)],
+        "Item": [("X-FREIGHT", "T", "F", "UNIT")],
+    }
+
+    def setUp(self):
+        conn = sqlite3.connect(":memory:")
+        for table, rows in self.ROWS.items():
+            columns = ap.REQUIRED_COLUMNS[table]
+            conn.execute("CREATE TABLE %s (%s)" % (table, ", ".join(columns)))
+            conn.executemany("INSERT INTO %s VALUES (%s)" % (table, ", ".join("?" * len(columns))), rows)
+        self.book = SqliteAsOdbc(conn)
+        self.addCleanup(self.book.close)
+        self.reader = ap.SqlReader(None)
+        self.reader._conn = self.book
+
+    def test_a_receipt_with_what_live_invoices_took_of_each_line(self):
+        first, second = self.reader.receipt_lines(501)
+        self.assertEqual({k: first[k] for k in ("doc_no", "creditor_code", "currency_code", "currency_rate", "dtl_key", "foc_qty", "discount_amt", "tax_code", "tax",
+                                                "transfered_qty", "pi_qty")},
+                         {"doc_no": "GR-EX01", "creditor_code": STOCK_CREDITOR, "currency_code": "USD", "currency_rate": "1.35", "dtl_key": 5011, "foc_qty": 0,
+                          "discount_amt": 0, "tax_code": None, "tax": 0, "transfered_qty": 3, "pi_qty": 3})  # not the cancelled one, not another kind
+        self.assertEqual((second["dtl_key"], second["foc_qty"], second["discount_amt"], second["tax_code"], second["tax"], second["pi_qty"]), (5012, 1, 2, "TX", 2.93, 0))
+        self.assertEqual(self.reader.receipt_lines(999), [])
+
+    def test_the_suppliers_numbers_live_and_cancelled(self):
+        self.assertEqual(sorted(self.reader.supplier_numbers(STOCK_CREDITOR)),
+                         [("", True), ("EX-1", True), ("EX-1", True), ("EX-2", False), ("EX-5", True), ("EX-77", False)])
+
+    def test_live_totals_of_one_supplier_and_currency_between_two_dates(self):
+        self.assertEqual(self.reader.live_totals(STOCK_CREDITOR, "USD", "2026-11-06", "2027-03-06"), [Decimal("82.5")])
+
+    def test_the_figures_the_stock_rows_and_the_ap_invoice_of_an_invoice(self):
+        self.assertEqual(self.reader.pi_figures(4), {"currency_code": "EUR", "currency_rate": 1.5, "inclusive_tax": "T", "tax": 7, "total": 82.5, "stock_rows": 2})
+        self.assertEqual(self.reader.pi_figures(1)["stock_rows"], 0)
+        self.assertEqual(self.reader.pi_ap_invoices(1), [{"currency_code": "USD", "currency_rate": 1.35, "total": 82.5, "cancelled": "F"}])
+
+    def test_an_item(self):
+        self.assertEqual((self.reader.item("X-FREIGHT"), self.reader.item("NONE")), ({"active": "T", "stock_control": "F", "uom": "UNIT"}, None))
 
 
 H1_RIGHTS = ["INV_PURCHASE_PI_NEW", "INV_PURCHASE_PI_EDIT", "INV_PURCHASE_PI_CANCEL", "INV_PURCHASE_PI_VIEW"]

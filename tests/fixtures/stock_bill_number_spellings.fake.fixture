@@ -1,0 +1,19 @@
+{
+  "note": "Supplier invoice numbers as people type them, with the one form they compare in. Read by the AP poster's test and the stock bill check's test, so both sides treat the same spellings as the same number. Made-up numbers.",
+  "spellings": [
+    ["EX-70001", "EX70001"],
+    ["ex 70001", "EX70001"],
+    [" EX/70001 ", "EX70001"],
+    ["70001", "70001"],
+    ["INV#70001", "70001"],
+    ["Inv-70001", "70001"],
+    ["Invoice No. 70001", "70001"],
+    ["INVOICE NUMBER 70001", "70001"],
+    ["INV-EX-70001", "INVEX70001"],
+    ["INVEX 70001", "INVEX70001"],
+    ["70001-A", "70001A"],
+    ["070001", "070001"],
+    ["\uff17\uff10\uff10\uff10\uff11", "70001"],
+    ["", ""]
+  ]
+}
