@@ -98,6 +98,7 @@ resolves it (late receipt).
   - The Invoice No. must appear as a whole token in the rendered PDF's text, decoded per text operator.
   - The credential reader runs `powershell.exe` from the Windows system directory (`GetSystemDirectoryW`), never via PATH.
   - The Tenant sign-in, list and browser portal URLs must be `https`.
+
 ## 4d. Audited HOLD recovery (P-7, operator only)
 
 A v4 HOLD is terminal. Recovery needs the state database switched to version 5 by `migrate-hold-recovery`.

@@ -609,6 +609,7 @@ the plain email.
 
 ### 11.3 With the next install of this source
 
+- The copy no longer holds the old Claude route. The daily run, its settings file and its state files stay as they are.
 - Two stricter checks of the portal's buttons. The owner sees no change.
 - A lost bill filed email leads to the 14:00 email (section 5). An email lost before the install is not told again.
 - A bill filed email that still waits after the next run leads to the 14:00 email too, every day until it is out.
