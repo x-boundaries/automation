@@ -2036,7 +2036,7 @@ class StockSource:
         total = goods + extra + (tax if approval.tax_treatment == TAX_ADDED else 0)
         if abs(goods - approval.goods_total) > limit:
             reasons.append("bill_differs_from_receipt")
-        elif abs(tax - approval.tax_total) > limit:
+        elif abs(tax - approval.tax_total) > (0 if approval.tax_treatment == TAX_NONE else limit):  # as the bridge and the read-back
             reasons.append("gst_does_not_fit")
         elif sum((c.amount for c in approval.charges), Decimal(0)) != approval.charges_total or abs(self._bill_total(approval) - approval.total) > limit:
             reasons.append("totals_do_not_fit")
