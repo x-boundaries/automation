@@ -557,6 +557,23 @@ class HoldReleaseTests(SyncBase):
         self.assertEqual("EG_V5_ROLLBACK_AFTER_RELEASE", refused.exception.support_ref)
         self.assertEqual(v5_bytes, self.db.read_bytes())
 
+    def test_the_operator_cli_releases_a_hold_only_with_readable_evidence(self) -> None:
+        intent = self.named_conflict_hold()
+        self.migrate()
+        evidence = self.root / "evidence.json"
+        line = ("hold-release", "--config", str(self.config_file()), "--intent", intent["intent_id"], "--evidence",
+                str(evidence), "--reason", "OPERATOR_REVIEWED_NO_EFFECT", "--operator", "ops-synthetic")
+        for text, reference in ((None, "EG_NATIVE_EVIDENCE_MISSING"), ("not json", "EG_NATIVE_EVIDENCE_UNREADABLE"),
+                                ("[]", "EG_NATIVE_EVIDENCE_UNREADABLE")):
+            if text is not None:
+                evidence.write_text(text, encoding="utf-8")
+            code, result, _ = base.run_cli(*line)
+            with self.subTest(evidence=text):
+                self.assertEqual((64, reference, "HOLD"), (code, result["support_ref"], self.intent_state(intent["intent_id"])))
+        evidence.write_text(json.dumps({"mode": "NO_DISPATCH"}), encoding="utf-8")
+        code, result, _ = base.run_cli(*line)
+        self.assertEqual((0, "PENDING", "PENDING"), (code, result["outcome"], self.intent_state(intent["intent_id"])))
+
     def test_a_dispatched_hold_never_returns_to_pending(self) -> None:
         step, _row = self.dispatched_hold()
         self.migrate()
@@ -1183,32 +1200,14 @@ class HoldRecoverySwitchTests(base.NativeBridgeBase):
         from energygrid_bill_downloader import native_cli
 
         self.history()
-        raw = {
-            "schema": bridge.NATIVE_CONFIG_SCHEMA, "mode": bridge.MODE_UAT_SYNTHETIC, "state_path": str(self.db),
-            "archive_root": str(self.root / "archive"), "named_archive_root": str(self.root / "bills"),
-            "temp_root": str(self.root / "temp"), "outbox_root": str(self.root / "outbox"),
-            "synthetic_root": str(self.root / "portal"),
-            "drive": {"account": "uat@example.com", "folder_ids": {EB: FLAT, TN: FLAT}, "mode": "LOCAL_SYNC",
-                      "sync_folders": {EB: str(self.sync_dir), TN: str(self.sync_dir)}},
-            "gmail": {"account": base.SENDER, "to": [base.RECIPIENT], "subject_prefix": "EnergyGrid UAT",
-                      "attach_pdf": False},
-            "effect_ceiling": {"drive_uploads": self.ceilings[0], "gmail_sends": self.ceilings[1]},
-        }
-        config = self.root / "native.json"
-        config.write_text(json.dumps(raw), encoding="utf-8")
+        config = self.config_file()
 
-        def cli(*argv: str) -> tuple[int, dict]:
-            out = io.StringIO()
-            with contextlib.redirect_stdout(out):
-                code = native_cli.main(list(argv))
-            return code, json.loads(out.getvalue())
-
-        code, switched = cli("migrate-hold-recovery", "--config", str(config))
+        code, switched, _ = base.run_cli("migrate-hold-recovery", "--config", str(config))
         self.assertEqual((0, "SWITCHED_V5"), (code, switched["outcome"]))
-        code, status = cli("status", "--config", str(config))
+        code, status, _ = base.run_cli("status", "--config", str(config))
         self.assertEqual((0, 2), (code, status["effects"]["gmail_dispatches"]))
-        code, rolled = cli("migrate-hold-recovery", "--config", str(config),
-                           "--rollback", str(self.db.with_name(switched["v4_backup"])))
+        code, rolled, _ = base.run_cli("migrate-hold-recovery", "--config", str(config),
+                                       "--rollback", str(self.db.with_name(switched["v4_backup"])))
         self.assertEqual((0, "ROLLED_BACK_V4"), (code, rolled["outcome"]))
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             native_cli.build_parser().parse_args(["migrate-hold-recovery", "--config", str(config), "--dest", "x"])

@@ -141,8 +141,7 @@ class NativeBridgeBase(unittest.TestCase):
         values = dict(
             mode=bridge.MODE_UAT_SYNTHETIC, state_path=self.db, archive_root=self.root / "archive",
             named_archive_root=self.root / "bills", temp_root=self.root / "temp", outbox_root=self.root / "outbox",
-            drive=bridge.NativeDriveSettings(account="uat@example.com", folder_ids={EB: FLAT, TN: FLAT},
-                                             mode=bridge.DRIVE_LOCAL_SYNC,
+            drive=bridge.NativeDriveSettings(folder_ids={EB: FLAT, TN: FLAT},
                                              sync_folders={EB: self.sync_dir, TN: self.sync_dir}),
             gmail=bridge.NativeGmailSettings(account=SENDER, to=(RECIPIENT,), subject_prefix="EnergyGrid UAT"),
             max_drive_uploads=self.ceilings[0], max_gmail_sends=self.ceilings[1], synthetic_root=self.root / "portal",
@@ -153,6 +152,16 @@ class NativeBridgeBase(unittest.TestCase):
         )
         values.update(changes)
         return bridge.NativeConfig(**values)
+
+    def config_file(self) -> Path:
+        """The private settings file (without `daily`) for this test's own state, archive and folders."""
+        raw = ConfigTests().raw(self.root)
+        for name in ("state_path", "archive_root", "named_archive_root", "temp_root", "outbox_root", "synthetic_root"):
+            raw[name] = str(getattr(self.cfg, name))
+        raw["effect_ceiling"] = {"drive_uploads": self.cfg.max_drive_uploads, "gmail_sends": self.cfg.max_gmail_sends}
+        path = self.root / "native.json"
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        return path
 
     def prepare_database(self) -> None:
         create_v3_database(self.db)
@@ -338,6 +347,7 @@ class CoreSuccessIndependenceTests(NativeBridgeBase):
 
         self.assert_refused("EG_NATIVE_DRAFT_NOT_BOUND", record, late | {"draft_id": "egd-" + "1" * 32})
         self.assert_refused("EG_NATIVE_GMAIL_EVIDENCE_INVALID", record, late | {"message_id": "not an id"})
+        self.assert_refused("EG_NATIVE_OUTCOME_INVALID", record, late | {"outcome": "DELIVERED"})
         self.assertEqual("SENT", record(late)["outcome"])
         self.assertEqual("REPLAY", record(late)["outcome"])
         self.assert_refused("EG_NATIVE_NOTIFICATION_CONFLICT", record, late | {"message_id": "MSG2"})
@@ -452,6 +462,18 @@ class FlatFolderTests(NativeBridgeBase):
                             {"listing_nonce": self.host.listing()})
         self.assertEqual("PENDING", self.intent_state(intent))
 
+    def test_a_same_name_file_that_is_gone_again_is_not_adopted_and_the_bill_is_filed(self) -> None:
+        by_hand = self.n8n.put(EB_SEP, pdf("EB_BILL EB Invoice 0002.pdf"))
+        self.acquire()
+        intent = self.step_for(EB)["intent_id"]
+        self.assertEqual("RECONCILE", self.host.seal(intent)["outcome"])
+        del self.n8n.cloud[by_hand]
+        self.assert_refused("EG_DRIVE_REMOTE_FILE_NOT_LISTED", self.call, bridge.drive_adopt, intent,
+                            {"listing_nonce": self.host.listing()})
+        self.assertEqual("PENDING", self.intent_state(intent))
+        self.host.drain()
+        self.assertEqual({EB_SEP, TN_SEP}, set(self.n8n.names()))
+
 
 class DriveSafetyTests(NativeBridgeBase):
     def seal_and_sync(self) -> dict:
@@ -514,6 +536,22 @@ class DriveSafetyTests(NativeBridgeBase):
                 self.n8n.named(EB_SEP).update(change)
                 result = self.host.record(step["intent_id"])
                 self.assertEqual(("HOLD", "EG_DRIVE_REMOTE_MISMATCH"), (result["outcome"], result["support_ref"]))
+
+    def test_two_files_with_the_name_after_the_upload_are_refused_and_nothing_is_recorded(self) -> None:
+        step = self.seal_and_sync()
+        self.n8n.put(step["display_filename"], pdf("a second one"))
+        self.assert_refused("EG_DRIVE_REMOTE_NAME_NOT_UNIQUE", self.host.record, step["intent_id"])
+        self.assertEqual("DISPATCHED", self.intent_state(step["intent_id"]))
+
+    def test_a_wrong_file_found_after_a_crash_is_held_and_never_taken_for_the_bill(self) -> None:
+        step = self.seal_and_sync()
+        self.next()
+        self.assertEqual("UNKNOWN", self.intent_state(step["intent_id"]))
+        row = self.n8n.named(step["display_filename"])
+        row["bytes"] = other_bytes(row["bytes"])
+        self.assertEqual("HOLD", self.host.record(step["intent_id"])["outcome"])
+        self.assert_held(step["stream"], "EG_V4_LATE_OUTCOME_CONFLICT")
+        self.assertEqual(1, self.dispatches()[0])
 
     def test_only_a_created_file_is_recorded(self) -> None:
         """The Core writes the file itself, so there is no refused or lost upload call to report."""
@@ -835,7 +873,6 @@ class ConfigTests(unittest.TestCase):
         example = REPO_ROOT / "energygrid-bill-downloader" / "config" / "energygrid.native_uat.example.json"
         cfg = bridge.load_native_config(json.loads(example.read_text(encoding="utf-8")), checkout_root=REPO_ROOT)
         self.assertEqual(bridge.MODE_UAT_SYNTHETIC, cfg.mode)
-        self.assertFalse(cfg.gmail.attach_pdf)
 
     def test_invalid_configs_are_refused(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -852,6 +889,9 @@ class ConfigTests(unittest.TestCase):
                 "two recipients": lambda r: r["gmail"].update(to=[RECIPIENT, "other@example.com"]),
                 "old template keys": lambda r: r["gmail"].update(subject_template="x"),
                 "attach not bool": lambda r: r["gmail"].update(attach_pdf="yes"),
+                "attach pdf": lambda r: r["gmail"].update(attach_pdf=True),
+                "attach missing": lambda r: r["gmail"].pop("attach_pdf"),
+                "bad drive account": lambda r: r["drive"].update(account="nobody"),
                 "empty prefix": lambda r: r["gmail"].update(subject_prefix=""),
                 "ceiling too high": lambda r: r["effect_ceiling"].update(drive_uploads=21),
                 "ceiling not int": lambda r: r["effect_ceiling"].update(gmail_sends=True),
@@ -859,7 +899,9 @@ class ConfigTests(unittest.TestCase):
                 "named root missing": lambda r: r.pop("named_archive_root"),
                 "drive mode missing": lambda r: r["drive"].pop("mode"),
                 "unknown drive mode": lambda r: r["drive"].update(mode="SMTP"),
-                "sync folders without sync mode": lambda r: r["drive"].update(mode="NATIVE_UPLOAD"),
+                "direct upload": lambda r: r.update(drive={"account": "uat@example.com", "mode": "NATIVE_UPLOAD",
+                                                           "folder_ids": {EB: FLAT, TN: FLAT}}),
+                "direct upload with sync folders": lambda r: r["drive"].update(mode="NATIVE_UPLOAD"),
                 "sync mode without folders": lambda r: r["drive"].pop("sync_folders"),
                 "sync folders not one to one": lambda r: r["drive"].update(
                     sync_folders={EB: str(root / "s1"), TN: str(root / "s2")}),
@@ -874,22 +916,24 @@ class ConfigTests(unittest.TestCase):
                     bridge.load_native_config(raw, checkout_root=REPO_ROOT)
 
 
+def run_cli(*argv: str) -> tuple[int, dict, str]:
+    """The program itself: its exit code, its one result line and what it printed."""
+    import contextlib
+    import io
+
+    from energygrid_bill_downloader import native_cli
+
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        code = native_cli.main(list(argv))
+    return code, json.loads(out.getvalue()), out.getvalue()
+
+
 class CliSafetyTests(unittest.TestCase):
     def write_config(self, root: Path) -> Path:
         path = root / "native.json"
         path.write_text(json.dumps(ConfigTests().raw(root)), encoding="utf-8")
         return path
-
-    def run_cli(self, *argv: str) -> tuple[int, dict, str]:
-        import contextlib
-        import io
-
-        from energygrid_bill_downloader import native_cli
-
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            code = native_cli.main(list(argv))
-        return code, json.loads(out.getvalue()), out.getvalue()
 
     def test_init_uat_refuses_a_non_empty_outbox(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -897,7 +941,7 @@ class CliSafetyTests(unittest.TestCase):
             config = self.write_config(root)
             (root / "o").mkdir()
             (root / "o" / "stale-evidence.json").write_text("{}")
-            code, result, _ = self.run_cli("init-uat", "--config", str(config))
+            code, result, _ = run_cli("init-uat", "--config", str(config))
             self.assertEqual((64, "EG_NATIVE_UAT_DIRECTORY_NOT_EMPTY"), (code, result["support_ref"]))
             self.assertFalse((root / "s.sqlite").exists())
 
@@ -909,7 +953,7 @@ class CliSafetyTests(unittest.TestCase):
             config = self.write_config(root)
             with mock.patch("energygrid_bill_downloader.native_cli._dispatch",
                             side_effect=FileExistsError(str(root / "secret-path.json"))):
-                code, result, printed = self.run_cli("status", "--config", str(config))
+                code, result, printed = run_cli("status", "--config", str(config))
         self.assertEqual((20, "FAILED", "EG_NATIVE_UNEXPECTED_FAILURE"), (code, result["outcome"], result["support_ref"]))
         self.assertNotIn("secret-path", printed)
 

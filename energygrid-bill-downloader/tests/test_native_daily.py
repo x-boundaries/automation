@@ -1,4 +1,4 @@
-"""Claude-free daily run (#226 V3 G1): offline end-to-end tests through the real Core boundaries.
+"""The daily run (#226 V3 G1): offline end-to-end tests through the real Core boundaries.
 
 n8n, Google and the clock are the fakes of `fixtures.synthetic_n8n`. Synthetic data only.
 """
@@ -6,7 +6,6 @@ n8n, Google and the clock are the fakes of `fixtures.synthetic_n8n`. Synthetic d
 from __future__ import annotations
 
 import contextlib
-import hashlib
 import importlib.util
 import io
 import json
@@ -26,7 +25,7 @@ from energygrid_bill_downloader.native_bridge import NativeRefusal
 from energygrid_bill_downloader.state import StateV4Store
 
 from fixtures.synthetic_n8n import EB, FLAT, READER, TN
-from test_native_bridge import REPO_ROOT, FailingAdapter, NativeBridgeBase
+from test_native_bridge import REPO_ROOT, FailingAdapter, NativeBridgeBase, run_cli
 
 MONITOR = REPO_ROOT / "n8n-workflows" / "energygrid_local_failure_monitor" / "energygrid_monitor_report.py"
 
@@ -52,10 +51,6 @@ class DailyBase(NativeBridgeBase):
 
     def drive_states(self) -> list[str]:
         return [intent["state"] for intent in self.intents()]
-
-    def classic_cfg(self) -> bridge.NativeConfig:
-        """The same state opened by a config without `daily` (for example the Claude bridge config)."""
-        return self.make_config(daily=None)
 
 
 class DailyJourneyTests(DailyBase):
@@ -138,7 +133,7 @@ class GoogleVerificationTests(DailyBase):
         self.assertIn("EG_DAILY_DRIVE_SYNC_PENDING", [s.get("support_ref") for s in steps])
         # The poll window is bounded in minutes, well inside the deadline.
         self.assertLessEqual(self.fake_clock.slept, self.window * 60)
-        # In flight is BLOCKED (as under the Claude host); the next run raises the UNKNOWN incident by email.
+        # In flight is BLOCKED; the next run raises the UNKNOWN incident by email.
         self.assertEqual("BLOCKED", first["status_outcome"])
         self.n8n.sync_enabled = True
         self.n8n.sync()
@@ -335,7 +330,7 @@ class TurnOrderTests(DailyBase):
 
 
 class RemotePolicyTests(DailyBase):
-    def test_host_attested_evidence_is_refused_under_the_daily_config(self) -> None:
+    def test_a_listing_that_was_not_recorded_by_the_core_is_refused(self) -> None:
         self.acquire()
         intent = self.intents()[0]["intent_id"]
         evidence = {"folder_id": FLAT, "title": "x.pdf", "query": "q", "complete": True, "matches": []}
@@ -346,8 +341,20 @@ class RemotePolicyTests(DailyBase):
 
 class PostLatchRecoveryTests(DailyBase):
     """Web #226:6235489184: once `daily` has latched a state, a bill found later is recovered only through the
-    native route (an attended `daily` run once the cause is fixed). The Claude bridge route is refused and
-    changes nothing; the latch, Google's SHA-256 requirement and the notification history stay as they are."""
+    daily run (an attended one once the cause is fixed). The commands of the old Claude route are unknown and
+    change nothing; the latch, Google's SHA-256 requirement and the notification history stay as they are."""
+
+    OLD_COMMANDS = {
+        "next": (), "backfill-run": (),
+        "drive-seal": ("--intent", "INTENT", "--evidence", "x.json"),
+        "drive-record": ("--intent", "INTENT", "--evidence", "x.json"),
+        "drive-adopt": ("--intent", "INTENT", "--evidence", "x.json"),
+        "drive-readback": ("--intent", "INTENT", "--file-id", "x", "--content", "x.b64"),
+        "notify-draft-evidence": ("--notification", "x", "--draft-id", "x", "--raw", "x"),
+        "notify-seal": ("--notification", "x", "--draft-id", "x"),
+        "notify-record": ("--notification", "x", "--evidence", "x.json"),
+        "backfill-record": ("--evidence", "x.json"),
+    }
 
     NEW = {EB: [("EB Invoice 0002.pdf", "2026-09-01"), ("EB Invoice 0003.pdf", "2026-10-01")],
            TN: [("TN Invoice 0002.pdf", "2026-09-03"), ("TN Invoice 0003.pdf", "2026-10-03")]}
@@ -362,9 +369,8 @@ class PostLatchRecoveryTests(DailyBase):
                 sorted(p.name for p in self.cfg.outbox_root.iterdir() if not p.name.endswith(".drive-listing.json")))
 
     def test_new_bills_after_the_latch_wait_unfiled_then_recover_once_through_an_attended_daily_run(self) -> None:
-        daily_cfg = self.cfg
         self.run_daily()
-        self.assertTrue(bridge.remote_policy_latched(daily_cfg))
+        self.assertTrue(bridge.remote_policy_latched(self.cfg))
         self.assertEqual(2, len(self.n8n.successes()))
 
         # New EB and Tenant bills arrive while Drive Verify is down: acquired and archived, nothing filed or sent.
@@ -379,20 +385,19 @@ class PostLatchRecoveryTests(DailyBase):
         self.assertEqual(2, len(self.n8n.sent))
         waiting = self.effects()
 
-        # The Claude bridge route on the same state (classic config, host-attested evidence) is refused and
-        # changes nothing: the latch holds under every config and is never cleared.
-        self.cfg = self.classic_cfg()
-        self.assertTrue(self.status()["remote_verify"]["required"])
-        step = self.next()
-        self.assertEqual("DRIVE_PRECHECK", step["outcome"])
-        evidence = {"folder_id": FLAT, "title": step["display_filename"], "query": step["precheck_query"],
-                    "complete": True, "matches": []}
-        with self.assertRaises(NativeRefusal) as caught:
-            self.call(bridge.drive_seal, step["intent_id"], evidence)
-        self.assertEqual("EG_DRIVE_REMOTE_VERIFY_REQUIRED", caught.exception.support_ref)
-        with self.assertRaises(NativeRefusal) as caught:
-            self.notify(lambda store: notify.seal(store, self.cfg, "egn-" + "1" * 32, "DRAFT1", self.now_iso()))
-        self.assertEqual("EG_DAILY_GMAIL_DRAFT_PATH_DISABLED", caught.exception.support_ref)
+        # The commands of the old Claude route are unknown to the program and change nothing. The settings file
+        # does open this state: `status` reads it and still asks for Google's SHA-256.
+        config = str(self.config_file())
+        intent = next(row["intent_id"] for row in self.intents() if row["state"] == "PENDING")
+        _code, shown, _printed = run_cli("status", "--config", config)
+        self.assertEqual(("PENDING", True), (shown["outcome"], shown["remote_verify"]["required"]))
+        for command, arguments in self.OLD_COMMANDS.items():
+            line = [command, "--config", config, *(intent if part == "INTENT" else part for part in arguments)]
+            with self.subTest(command=command), contextlib.redirect_stderr(io.StringIO()) as told, \
+                    self.assertRaises(SystemExit) as caught:
+                run_cli(*line)
+            self.assertEqual(2, caught.exception.code)
+            self.assertIn(f"invalid choice: '{command}'", told.getvalue())
         with bridge._provenance(self.cfg, create=False) as connection, self.assertRaises(sqlite3.DatabaseError):
             connection.execute("DELETE FROM remote_verify_policy")
         self.assertTrue(bridge.remote_policy_latched(self.cfg))
@@ -400,7 +405,6 @@ class PostLatchRecoveryTests(DailyBase):
 
         # Recovery: Drive Verify is back and the owner runs `daily` once by hand (the same entry point the
         # scheduler uses). Each new bill is filed once, VERIFIED by Google's SHA-256, and emailed once.
-        self.cfg = daily_cfg
         self.n8n.verify_up = True
         recovered = self.run_daily(self.adapters(self.NEW))
         self.assertEqual(("COMPLETED", daily.SUBMIT, "DRAINED"),
@@ -428,7 +432,7 @@ class PostLatchRecoveryTests(DailyBase):
         self.run_daily()
         self.n8n.sha_ready = False
         waiting = self.run_daily(self.adapters(self.NEW))
-        # The first new upload is written and synced but not VERIFIED; the run stops there (host rule P1).
+        # The first new upload is written and synced but not VERIFIED; the run stops there.
         self.assertEqual(["DISPATCHED", "PENDING", "VERIFIED", "VERIFIED"], sorted(self.drive_states()))
         self.assertEqual(2, len(self.n8n.successes()))
         self.assertIn("EG_DAILY_DRIVE_SYNC_PENDING",
@@ -682,10 +686,14 @@ class LeaseAndCeilingTests(DailyBase):
 
 class PreflightTests(DailyBase):
     def test_preflight_passes_after_a_clean_run(self) -> None:
+        for _ in range(2):  # it reports that Google's SHA-256 is not locked in yet, and does not lock it in itself
+            first = daily.preflight(self.cfg, client=self.n8n, now_ms=self.tick())
+            self.assertEqual("NO", first["checks"]["remote_policy_latched"])
         self.run_daily()
         result = daily.preflight(self.cfg, client=self.n8n, now_ms=self.tick())
         self.assertEqual(("PASS", []), (result["outcome"], result["holds"]))
         self.assertEqual("PASS", result["checks"]["google_sha256_EB_BILL"])
+        self.assertEqual("YES", result["checks"]["remote_policy_latched"])
         self.assertEqual("2", result["checks"]["legacy_gmail_send_pending"])
 
     def test_preflight_holds_on_pending_notices_or_unproven_google_hash(self) -> None:
@@ -730,7 +738,6 @@ class DailyConfigTests(unittest.TestCase):
         example = REPO_ROOT / "energygrid-bill-downloader" / "config" / "energygrid.native_daily.example.json"
         cfg = bridge.load_native_config(json.loads(example.read_text(encoding="utf-8")), checkout_root=REPO_ROOT)
         self.assertIsNotNone(cfg.daily)
-        self.assertEqual(bridge.DRIVE_LOCAL_SYNC, cfg.drive.mode)
 
     def test_invalid_daily_blocks_are_refused(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -764,7 +771,6 @@ class DailyConfigTests(unittest.TestCase):
 
 class DailyCliTests(unittest.TestCase):
     def test_daily_without_a_daily_block_is_refused_with_no_change(self) -> None:
-        from energygrid_bill_downloader import native_cli
         from test_native_bridge import ConfigTests
 
         with tempfile.TemporaryDirectory() as directory:
@@ -772,10 +778,7 @@ class DailyCliTests(unittest.TestCase):
             path = root / "native.json"
             path.write_text(json.dumps(ConfigTests().raw(root)), encoding="utf-8")
             for command in ("daily", "daily-preflight", "drive-verify"):
-                out = io.StringIO()
-                with contextlib.redirect_stdout(out):
-                    code = native_cli.main([command, "--config", str(path)])
-                result = json.loads(out.getvalue())
+                code, result, _printed = run_cli(command, "--config", str(path))
                 with self.subTest(command=command):
                     self.assertEqual((64, "EG_DAILY_CONFIG_REQUIRED"), (code, result["support_ref"]))
             self.assertFalse((root / "runs").exists())
