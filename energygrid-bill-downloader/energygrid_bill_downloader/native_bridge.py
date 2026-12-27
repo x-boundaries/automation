@@ -18,8 +18,8 @@ Every Drive step names a listing that this Core recorded from Drive Verify (n8n)
 says about Drive is taken as evidence.
 
 Authority stays in SQLite (StateV4Store). Every write is lease-fenced. A seal is durable
-before the file is written. A crash after a seal leaves DISPATCHED, which the next `acquire`
-or `next_step` turns into UNKNOWN; UNKNOWN is never written again and is resolved only by a late
+before the file is written. A crash after a seal leaves DISPATCHED, which the next run's
+`acquire` or `next_step` turns into UNKNOWN; UNKNOWN is never written again and is resolved only by a late
 VERIFIED receipt with the exact archive SHA-256. Files under the private outbox are evidence,
 never authority.
 
@@ -550,6 +550,17 @@ def reconcile_candidate(state, cfg: NativeConfig, stream: str) -> tuple[dict, di
     return None
 
 
+def waiting_uploads(state, cfg: NativeConfig, tried: frozenset[str] = frozenset()) -> dict[str, tuple[dict, dict]]:
+    """Each stream's upload that is written but not recorded, can still be checked and is not in `tried`,
+    as {stream: (invoice, intent)}. Reads only."""
+    found = {stream: reconcile_candidate(state, cfg, stream) for stream in STREAM_LABELS}
+    return {stream: pair for stream, pair in found.items() if pair is not None and pair[1]["intent_id"] not in tried}
+
+
+def _intent_ids(uploads: dict[str, tuple[dict, dict]]) -> frozenset[str]:
+    return frozenset(intent["intent_id"] for _invoice, intent in uploads.values())
+
+
 def _current_step(state, intent_id: str, action: str) -> tuple[dict, dict]:
     """The intent must be PENDING and be exactly the next planned Drive step of its stream (FIFO)."""
     intent, invoice = _invoice_for_intent(state, intent_id)
@@ -785,7 +796,7 @@ def _sweep_notifications(state, cfg: NativeConfig, now_iso: str) -> None:
     from . import native_notify
 
     with _notification_store(cfg) as store:
-        native_notify.sweep(state, store, now_iso)
+        native_notify.sweep(state, store, now_iso, unchecked=_intent_ids(waiting_uploads(state, cfg)))
 
 
 # ---------------------------------------------------------------------------
@@ -1280,7 +1291,8 @@ def acquire(state, cfg: NativeConfig, adapters: dict[str, Any], *, run_id: str, 
 
         with _notification_store(cfg) as store:
             recovered_notifications = native_notify.recover(store, now_iso)
-            created = native_notify.sweep(state, store, now_iso, acquisition)
+            created = native_notify.sweep(state, store, now_iso, acquisition,
+                                          unchecked=_intent_ids(waiting_uploads(state, cfg)))
     return _result("acquire", "ACQUIRED", EXIT_OK, run_id=run_id, recovered_unknown=recovered,
                    recovered_notifications=recovered_notifications, notifications_created=created,
                    acquisition=acquisition, named_archive=named)
@@ -1293,22 +1305,29 @@ def _v4_rotated(streams: tuple[str, ...], cursor: str | None) -> list[str]:
     return list(streams[index:]) + list(streams[:index])
 
 
-def next_step(state, cfg: NativeConfig, *, run_id: str, now_ms: int, plan_notifications: bool = True) -> dict:
+def next_step(state, cfg: NativeConfig, *, run_id: str, now_ms: int, plan_notifications: bool = True,
+              tried: frozenset[str] = frozenset()) -> dict:
     """Plan the next native step (no seal): a Drive step first, otherwise one pending notification.
 
     plan_notifications=False (daily run, owner email unavailable this run) leaves every notification
-    PENDING and plans the next Drive reconcile instead, so an email outage never blocks Drive work."""
+    PENDING and plans the next Drive reconcile instead, so an email outage never blocks Drive work.
+
+    tried: the Drive intents that already had their one attempt in this run. They are not offered again,
+    so a bill that cannot go on never hides the other stream's. An upload that still waits after its look
+    is told to the owner, once."""
     from . import native_notify
     from .state import V4_STREAMS
 
     now_iso = _iso(now_ms)
     with _session(state, now_ms, cfg):
         recovered = state.recover_unfinished(run_id, now_iso=now_iso)
+        waiting = waiting_uploads(state, cfg, tried)
         with _notification_store(cfg) as store:
             recovered_notifications = native_notify.recover(store, now_iso)
-            native_notify.sweep(state, store, now_iso)
+            native_notify.sweep(state, store, now_iso, unchecked=_intent_ids(waiting))
         plans = {stream: drive_stream_step(state, stream) for stream in V4_STREAMS}
-        stepping = [stream for stream in _v4_rotated(V4_STREAMS, state.cursor()) if plans[stream][0] == "STEP"]
+        stepping = [stream for stream in _v4_rotated(V4_STREAMS, state.cursor())
+                    if plans[stream][0] == "STEP" and plans[stream][3]["intent_id"] not in tried]
         drive_capped = bool(stepping) and _at_ceiling(state, cfg, "DRIVE_UPLOAD", now_ms)
         ready = [] if drive_capped else stepping
         if drive_capped:
@@ -1345,12 +1364,8 @@ def next_step(state, cfg: NativeConfig, *, run_id: str, now_ms: int, plan_notifi
         if plan_notifications:
             with _notification_store(cfg) as store:
                 packet = native_notify.plan(store, cfg, now_iso)
-        reconcile = None
-        for stream in _v4_rotated(V4_STREAMS, state.cursor()):
-            found = reconcile_candidate(state, cfg, stream)
-            if found is not None:
-                reconcile = (stream, *found)
-                break
+        reconcile = next(((stream, *waiting[stream]) for stream in _v4_rotated(V4_STREAMS, state.cursor())
+                          if stream in waiting), None)
     common = {"run_id": run_id, "recovered_unknown": recovered, "recovered_notifications": recovered_notifications}
     if packet is not None and packet["outcome"] == "NOTIFY_DRAFT":
         return _result("next", "NOTIFY_DRAFT", EXIT_OK, **common, **{k: v for k, v in packet.items() if k != "outcome"})

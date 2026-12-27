@@ -1055,6 +1055,12 @@ class ProviderOutcomeTests(_V4Base):
         self.assertEqual("EG_V4_DISPATCH_OUTCOME_UNKNOWN", self.store.intent(self.drive)["support_ref"])
         self.assertEqual(0, self.store.recover_unfinished(RUN_ID_2, now_iso=NOW))
 
+    def test_recovery_leaves_the_upload_its_own_run_still_waits_for(self) -> None:
+        self.store.seal_dispatch(self.drive, run_id=RUN_ID, now_iso=NOW)
+        self.assertEqual(0, self.store.recover_unfinished(RUN_ID, now_iso=NOW))
+        self.assertEqual("DISPATCHED", self._state())
+        self.assertEqual(1, self.store.recover_unfinished(RUN_ID_2, now_iso=NOW))
+
     def test_recovery_leaves_a_verified_intent_untouched(self) -> None:
         self.store.seal_dispatch(self.drive, run_id=RUN_ID, now_iso=NOW)
         self._record("VERIFIED")

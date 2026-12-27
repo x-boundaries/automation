@@ -1,6 +1,6 @@
 @echo off
 rem EnergyGrid run monitor hook (#226): report ONE finished run folder to the local n8n monitor, at most once.
-rem Usage: egmonitor.cmd <run folder printed by "egnative.cmd new-run" or by the native daily run>
+rem Usage: egmonitor.cmd <run folder printed by the native daily run>
 rem Reads only acquire.json + status.json in that folder; never runs Core commands, never retries.
 rem EG_HOME is the folder above this script's own monitor folder, so the same file serves every install
 rem (for example the protected C:\Program Files\EnergyGrid) without editing.
