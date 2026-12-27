@@ -13387,5 +13387,141 @@ class LinkPairCliTests(GoLiveTestCase):
         self.assertEqual((seen["create_enabled"], seen["refs"], seen["apply"]), (False, (self.ref, self.mref), False))
 
 
+class PlainProtector:
+    """Stands in for Windows DPAPI: bound to its entropy, never the plain text."""
+
+    def protect(self, data: bytes, entropy: bytes) -> bytes:
+        return hashlib.sha256(entropy).digest() + bytes(byte ^ 0x5A for byte in data)
+
+    def unprotect(self, blob: bytes, entropy: bytes) -> bytes:
+        if blob[:32] != hashlib.sha256(entropy).digest():
+            raise direct.ShopifyDirectError("token_cache_unreadable")
+        return bytes(byte ^ 0x5A for byte in blob[32:])
+
+
+class ShopifyOnTheWire:
+    """Shopify's own answers, at the transport: everything above it is the real code. The sign-in
+    answers as the live store did for the import app on 27 Dec 2026 (#268 row 140): three fields,
+    and a ``scope`` that names ``write_customers`` alone, while the app holds both rights."""
+
+    TOKEN = "shpca_synthetic_import_token_0001"
+
+    def __init__(self, scope: str = "write_customers", rights: tuple[str, ...] = ("read_customers", "write_customers")):
+        self.scope, self.rights = scope, rights
+        self.sign_ins = 0
+        self.queries: list[str] = []
+        self.inputs: list[dict] = []
+
+    def __call__(self, url, body, headers, timeout):
+        if url == f"https://{DOMAIN}/admin/oauth/access_token":
+            self.sign_ins += 1
+            answer = {"access_token": self.TOKEN, "expires_in": 86399, "scope": self.scope}
+            return direct.HttpResponse(200, {}, json.dumps(answer).encode("utf-8"))
+        assert headers["X-Shopify-Access-Token"] == self.TOKEN
+        request = json.loads(body)
+        self.queries.append(request["query"])
+        if request["query"] == sync.CUSTOMER_CREATE_MUTATION:
+            self.inputs.append(request["variables"]["input"])
+        contact = {"marketingState": "NOT_SUBSCRIBED"}
+        return _graphql({
+            direct.SESSION_QUERY: {"shop": {"id": STORE, "myshopifyDomain": DOMAIN},
+                                   "currentAppInstallation": {"accessScopes": [{"handle": right} for right in self.rights]}},
+            sync.CUSTOMERS_QUERY: {"customers": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": [
+                {"id": NOBODY.gid, "createdAt": dl.ts(T0), "updatedAt": dl.ts(T0), "tags": [], "firstName": "Zulu", "lastName": "Nobody",
+                 "defaultEmailAddress": None, "defaultPhoneNumber": None, "registration": None, "birthday": None}]}},
+            sync.PHONE_LOOKUP_QUERY: {"customers": {"nodes": []}},
+            sync.EMAIL_LOOKUP_QUERY: {"customerByIdentifier": None},
+            sync.CUSTOMER_CREATE_MUTATION: {"customerCreate": {"customer": {"id": gid(50)}, "userErrors": []}},
+            sync.CONSENT_QUERY: {"customer": {"id": gid(50), "defaultEmailAddress": contact, "defaultPhoneNumber": contact}},
+        }[request["query"]])
+
+
+class ImportSignInTests(Bf2TestCase):
+    """#268 row 140: the import signs in with the rights Shopify really gives, and nothing wider.
+    The real path: the builders the commands use, the sign-in, the token cache and the session check."""
+
+    ENV = {"XB_SHOPIFY_IMPORT_CLIENT_ID": "synthetic-import-client-id", "XB_SHOPIFY_IMPORT_CLIENT_SECRET": "synthetic-import-client-secret"}
+    WRITE_ANSWERS = ("write_customers", "read_customers,write_customers", "write_customers,read_customers")
+
+    def config(self, *, creates: bool = True, cache: str = "none", **overrides) -> sync.SyncConfig:
+        shopify = {"store_gid": STORE, "shop_domain": DOMAIN, "api_version": "2026-07", "token_cache": cache,
+                   "auth": {"method": "client_credentials", "client_id_env": "XB_SHOPIFY_IMPORT_CLIENT_ID", "client_secret_env": "XB_SHOPIFY_IMPORT_CLIENT_SECRET"}}
+        return make_config(shopify=shopify, shopify_create_enabled=creates, **overrides)
+
+    def on(self, wire: ShopifyOnTheWire):
+        """The network and Windows' own secret store are the only stand-ins."""
+
+        for name, value in (("UrllibTransport", lambda: wire), ("DpapiProtector", PlainProtector)):
+            patcher = mock.patch.object(direct, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return wire
+
+    def sign_in(self, builder: str, config: sync.SyncConfig) -> str:
+        """``ok``, or the code the tool refuses with."""
+
+        try:
+            if builder == "engine":
+                sync.build_real_engine(config, self.ledger, environ=self.ENV)
+            else:
+                sync.build_read_only_shopify(config, self.ledger.root, environ=self.ENV)
+        except direct.ShopifyDirectError as exc:
+            return exc.code
+        return "ok"
+
+    def test_the_sign_in_takes_exactly_the_rights_its_setting_needs(self):
+        refused = "shopify_token_scope_not_minimal"
+        wider = ("write_customers,read_orders", "read_customers,write_customers,read_orders", "read_customers,write_customers,write_orders",
+                 "write_orders", "read_customers,read_orders")
+        table = [(True, scope, "ok") for scope in self.WRITE_ANSWERS] + [(True, scope, refused) for scope in ("read_customers", *wider)]
+        table += [(False, "read_customers", "ok")] + [(False, scope, refused) for scope in (*self.WRITE_ANSWERS, *wider)]
+        for builder in ("engine", "read_only"):
+            for creates, scope, expected in table:
+                with self.subTest(builder=builder, creates=creates, scope=scope):
+                    wire = self.on(ShopifyOnTheWire(scope, ("read_customers", "write_customers") if creates else ("read_customers",)))
+                    self.assertEqual(self.sign_in(builder, self.config(creates=creates)), expected)
+                    # Refused at the sign-in: the token was never used.
+                    self.assertEqual(wire.queries, [direct.SESSION_QUERY] if expected == "ok" else [])
+
+    def test_after_the_sign_in_the_app_must_hold_exactly_the_two_rights(self):
+        for rights in (("write_customers",), ("read_customers",), ("read_customers", "write_customers", "read_orders")):
+            for builder in ("engine", "read_only"):
+                with self.subTest(rights=rights, builder=builder):
+                    self.on(ShopifyOnTheWire(rights=rights))
+                    self.assertEqual(self.sign_in(builder, self.config()), "shopify_token_scope_not_expected")
+
+    def test_a_kept_token_is_used_again_and_checked_by_the_same_rule(self):
+        import xb_shopify_poller as poller
+
+        for scope in self.WRITE_ANSWERS:
+            with self.subTest(scope=scope):
+                wire = self.on(ShopifyOnTheWire(scope))
+                kept = self.config(cache="dpapi_current_user")
+                self.assertEqual((self.sign_in("engine", kept), self.sign_in("read_only", kept), wire.sign_ins), ("ok", "ok", 1))
+                self.assertNotIn(wire.TOKEN.encode(), (self.ledger.root / poller.TOKEN_CACHE_FILE).read_bytes())
+                # Creates off: the kept token can write, so it is thrown away, and the new one is refused too.
+                self.assertEqual(self.sign_in("engine", self.config(creates=False, cache="dpapi_current_user")), "shopify_token_scope_not_minimal")
+                self.assertEqual(wire.sign_ins, 2)
+                self.assertFalse((self.ledger.root / poller.TOKEN_CACHE_FILE).exists())
+
+    def test_the_probe_of_the_import_runs_from_sign_in_to_consent_check(self):
+        # Runbook step P0: the test book's own config, a dry run, then one applied call.
+        config = self.config(backfill_members_enabled=True, shopify_create_member_types=["PROBE"])
+        self.add("BF2P01", phone=plus(sg(1)), email=em(1), dob="1990-05-04", member_type="PROBE")
+        wire = self.on(ShopifyOnTheWire())
+        with mock.patch.object(sync, "build_ac2_client", return_value=self.ac2), mock.patch.dict(os.environ, self.ENV):
+            dry = sync.run_backfill_members(config, self.ledger, apply=False, max_creates=1)
+            self.assertEqual((dry["complete"], dry["stopped"], dry["counts"].get("bf2_would_create"), wire.inputs), (True, None, 1, []))
+            done = sync.run_backfill_members(config, self.ledger, apply=True, max_creates=1)
+        self.assertEqual((done["complete"], done["stopped"], done["counts"].get("bf2_created"), len(wire.inputs)), (True, None, 1, 1))
+        self.assertEqual(self.link_rows()["BF2P01"][0], gid(50))
+        self.assertEqual(wire.queries[-1], sync.CONSENT_QUERY)
+
+    def test_the_write_rights_are_one_shared_rule(self):
+        import xb_member_tags as tags
+
+        self.assertIs(tags.SCOPE_SETS, direct.CUSTOMER_WRITE_SCOPE_SETS)
+
+
 if __name__ == "__main__":
     unittest.main()

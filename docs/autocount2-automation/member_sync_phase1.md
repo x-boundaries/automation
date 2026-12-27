@@ -521,7 +521,7 @@ Unknown keys, at the top level or nested, are refused.
 | `shopify` | required | Store, API version, auth env names, token cache (as the poller) |
 | `shopify_cutover_utc` | required | Registrations before it are skipped by the regular sync; customers made before it are linked once by the initial link (round 7c); older `member-mg` sign-ups with no member are brought in by the one-off backfill (slice BF1, below) |
 | `ac2_create_enabled` | `false` | Shopify -> AC2 SaveMember |
-| `shopify_create_enabled` | `false` | AC2 -> Shopify `customerCreate`; Q3 gate above. The app also needs `write_customers` (the session check requires exactly `read_customers` while off, and `read_customers` + `write_customers` while on) |
+| `shopify_create_enabled` | `false` | AC2 -> Shopify `customerCreate`; Q3 gate above. The app also needs `write_customers` (the sign-in and the session check require exactly `read_customers` while off; while on, the session check requires `read_customers` + `write_customers`, and the sign-in also takes Shopify's answer `write_customers` alone) |
 | `max_writes_per_run` | `5` | 0-5, both directions together |
 | `birthday_month_metafield` | `custom.birthday_month`, `number_integer` | Owner: placeholder until Shopify's developer confirms it |
 | `ac2_member_no_metafield` | `custom.ac2_member_no`, `single_line_text_field` | Sent on every create from AC2 (Owner round 2, Q2) |
@@ -2031,7 +2031,7 @@ phone for the probe (design 6.1).
 
 **Rollback at any point:** `shopify_create_enabled` false AND remove
 `write_customers` together (one alone makes every run refuse on scope,
-`shopify_token_scope_not_expected`: safe but stopped). Customers the
+`shopify_token_scope_not_minimal`: safe but stopped). Customers the
 backfill made carry the tag `ac2-backfill` and can be deleted by hand while
 they have no orders.
 
@@ -2047,9 +2047,10 @@ import's G0 design of 1 Dec 2026. This first slice adds to the BF2 command; noth
 **Who gets an account (owner, INT-AUT268-042).** Only a member with no possible
 match online, by the matching rule on both whole lists (rows B1 to B4 above).
 The import links nobody: sure pairs are for the morning's look, so
-`match_rule_enabled` goes on first (step M4) and its questions are answered
-before the first batch. Without that the import still makes no second account;
-it only leaves more members out.
+`match_rule_enabled` goes on first (step M4). Without that the import still
+makes no second account; it only leaves more members out. The open questions
+of the look need no answer before the first batch: the import never makes an
+account for a member with an open question (row B3).
 
 **The 300 seconds.** Every account the import makes is one more to read, for
 the import and for each morning's look. Past 300 seconds both stop, and no
@@ -2152,7 +2153,9 @@ sitting running. At 240 or more, make no further batch and tell the Controller.
      look clean.
   4. `to_import` has no long run in `consecutive`.
   5. Staff have checked every pair in `to_import` that the rule below
-     questions.
+     questions. A member of such a pair also counts as checked when its number
+     was read and looks right, or when it is marked `XB-NO-SHOPIFY` (the
+     import never makes an account for it). The count still shows both.
 
   **Which country code and length pairs to question.** A foreign number typed
   without its country code can start with another country's code. Only these
@@ -2201,6 +2204,11 @@ sitting running. At 240 or more, make no further batch and tell the Controller.
 `read_customers` and `write_customers`), created and installed by the owner
 (step O1), never `write_customers` on the live sync app: the live run's scope
 check is exact, so adding the scope there would stop it or force S6 on.
+Shopify's sign-in names only `write_customers` for this app (seen on 27 Dec
+2026: writing includes reading). A config with `shopify_create_enabled` true
+accepts that answer, or both rights, and nothing else; the check right after
+it still wants exactly the two rights on the app. A config with the switch
+off accepts `read_customers` alone.
 `config/member_import.live.example.json` is the import's config copy: the
 live config plus the import app's variable names
 (`XB_SHOPIFY_IMPORT_CLIENT_ID` / `_SECRET`, set by the owner on the VM, never
@@ -2290,7 +2298,14 @@ procedure above.
 
 1. **O1, the owner makes the app.** In Shopify: the app "XB Member Import"
    with exactly `read_customers` and `write_customers`, installed on the
-   store. On the VM: the user variables `XB_SHOPIFY_IMPORT_CLIENT_ID` and
+   store. Its access to customer data, on the owner's own word: in the
+   [Dev Dashboard](https://dev.shopify.com/dashboard/) open **Apps**, the app,
+   **Settings**, **Access requests**, then **Manage** beside "Protected
+   customer data access", and ask for name, email and phone, not address
+   ([Shopify's page](https://shopify.dev/docs/apps/launch/protected-customer-data#request-access-for-a-custom-app),
+   read 27 Dec 2026). Without it Shopify refuses every customer read, and an
+   import call stops with `bf2_read_incomplete`.
+   On the VM: the user variables `XB_SHOPIFY_IMPORT_CLIENT_ID` and
    `XB_SHOPIFY_IMPORT_CLIENT_SECRET`. In the test book: first create the
    member type `PROBE` (the book has only Default, GUEST and MEMBER), then one
    active fake member of that type, with an expiry in the future, a birth
@@ -2308,7 +2323,15 @@ procedure above.
    shop's own domain and the reserved test domains, and **the Controller
    confirms the real list before V1**. `backfill_members_enabled` stays false.
    `check-config --config <copy>` answers `ok`. The live config's sha256 is
-   the same before and after. Undo: delete the copy and the clone.
+   the same before and after. Then the sign-in check, which must pass before
+   P0: `coverage --config <copy>` signs in with the import's app and reads
+   customers with name, email and phone (reads only: no AutoCount, no lock,
+   nothing written). Exit 0 with a report: the sign-in and the access to
+   customer data work. `shopify_token_scope_not_minimal`: the clone is older
+   than this rule, or the app has other rights.
+   `shopify_token_scope_not_expected`: the app does not have exactly the two
+   rights. `shopify_access_denied`: the access to customer data in O1 is
+   missing. Undo: delete the copy and the clone.
 3. **R0, the count.** `member-number-count --config <copy>`, judged as above.
    Staff can check the questioned pairs while steps 4 to 6 go on; L1 waits.
    Nothing to undo (read only).
