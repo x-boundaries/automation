@@ -597,16 +597,18 @@ A setting that is missing live counts as the default only after a look at the n8
 
 ### 11.2 The newer drawing code (n8n only, not live yet)
 
-`Draw Email` takes over the newest shared drawing code. It keeps dates in the small print and wide amounts on one line.
-Today's bill emails have neither, so they look exactly the same before and after. It is upkeep and not urgent.
+`Draw Email` takes over the newest shared drawing code. It keeps dates in the small print and wide amounts on one line, and
+a folder path or number that ends a line ends its row there. No bill email has any of these today, so they look exactly the
+same before and after. It is upkeep and not urgent. This one step brings every change since the live version.
 
 Only the code of `Draw Email` changes. Do it as "the next change" in section 11.1, with these values:
 
-1. **Try first:** step D4 in [the look of the emails](../../docs/email_design.md#live-steps) runs the same drawing code. Once
-   its email has arrived, no trial of its own is needed.
+1. **No trial of its own:** the alert sender runs the same drawing code since 27 Dec 2026, 15:26 SGT (step D7 in
+   [the look of the emails](../../docs/email_design.md#live-steps)), and its email arrived.
 2. **Back up** under `C:\XB\backups\n8n\`: `versionId` and `activeVersionId` must be `f26a18b9...`, the version
    of 26 Dec 2026. Any other stops the step.
-3. **Drift check:** against the export at `20de6323`, with the list above.
+3. **Drift check:** against the export at `20de6323`, with the list above. That is the live version. The merged export
+   differs from it only in the code of `Draw Email`.
 4. **Change:** in the copy of this backup, replace the code of `Draw Email` with the code in the merged export. Nothing else.
 5. **Read back:** besides the version ids, only the code of `Draw Email` differs from the backup, and it equals the export.
 
