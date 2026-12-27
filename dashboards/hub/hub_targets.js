@@ -1,0 +1,514 @@
+/* XB Performance Hub: the sales targets, typed by a person and kept in one Google Sheet (#292 rows 183 and 184).
+ *
+ * A target is the net sales of one month and channel, in S$ without GST. Rows are only ever added, one for each saved figure:
+ * HEADER says what is in it. The newest row of a month and channel counts; "none" takes a target away. "MG store + Shopify" and
+ * "Shopee + Lazada" are one figure for two channels: it goes before the two of its own, which may stand beside it.
+ *
+ * Rows:   read(rows) -> the book: { now: { "2027-03|Shopee": { cents, by, at } }, history, bad: [row numbers in the Sheet that cannot be
+ *         read], gap (XBSheet.gap), clash: { key: the last figure did not know the one before it } }.
+ *         monthTotal(book, ym) -> cents, or null unless every channel has a figure or is part of a "together" figure.
+ *         toSupplied(book, year, restKeys) -> what hub_metrics.js compares sales with, or null when the year has no target.
+ *         block(text, at) -> the figures of a block copied in Excel. askView(...) -> what Ask Claude gets.
+ * A save: desk(env) holds what is typed and takes it to the Sheet: read again, check, add the rows, read back. "Saved" is said only when
+ *         the rows are there as sent. Whatever goes wrong, what was typed stays in the boxes and nothing is sent a second time by itself.
+ * Screen: make(env) -> { desk, html(), mount(root) }. Everything a person typed is drawn as text, never as markup.
+ *
+ * The page gives the Sheet, who the person is, and who may edit (its own private settings): none of that is in this file.
+ * Pairs with hub_targets.css. Tests: tests/test_hub_targets.py, tests/test_hub_fit.py.
+ */
+(function (root, factory) {
+  "use strict";
+  var node = typeof module === "object" && module.exports, api = factory(node ? require("../shared/xb_sheet.js") : root.XBSheet);
+  if (node) module.exports = api;
+  else root.XBHubTargets = api;
+})(typeof self !== "undefined" ? self : this, function (XS) {
+  "use strict";
+  var TAB = "Targets", HEADER = ["year", "month", "channel", "target", "before", "saved_by", "saved_at", "save_id"];
+  var ONE = ["MG store", "Shopify", "JBM store", "Shopee", "Lazada", "Wholesale and other"];
+  var MG = "MG store + Shopify", ES = "Shopee + Lazada", TWO = {};
+  TWO[MG] = ["MG store", "Shopify"]; TWO[ES] = ["Shopee", "Lazada"];
+  var COLUMNS = ["MG store", "Shopify", MG, "JBM store", "Shopee", "Lazada", ES, "Wholesale and other"];   // as on the screen
+  var MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(" ");
+  var NONE = "none", MAX = 10000000 * 100, FIRST_YEAR = 2026, LAST_YEAR = 2099, AGAIN_MS = 8000, SHORT = 20;
+  var LOOKS_FIRST = " What you typed is still here. Select Check and save again in a minute: the page then looks first whether it is in the Sheet.";
+
+  // Where the sales beside a target come from. The emails' sentence stands only here: the page and Ask Claude both show it.
+  var EMAILS = "The sales emails count them from AutoCount for now, so their share of a target can differ.";
+  var SALES_FROM = "The Hub counts Shopee and Lazada from SiteGiant. " + EMAILS;
+
+  function has(o, k) { return Object.prototype.hasOwnProperty.call(o, k); }
+  function ymOf(y, m) { return y + "-" + (m < 10 ? "0" : "") + m; }
+  function monthsOf(y) { return MONTHS.map(function (_, i) { return ymOf(y, i + 1); }); }
+  function monthName(ym) { return MONTHS[+ym.slice(5, 7) - 1] + " " + ym.slice(0, 4); }
+  function nameOf(key) { var p = key.split("|"); return p[1] + ", " + monthName(p[0]); }
+  function label(c) { return c + (TWO[c] ? " together" : ""); }
+  function plural(n, one) { return n + " " + one + (n === 1 ? "" : "s"); }
+
+  // "250,000.50" -> cents; "none" -> null; anything else that is no figure -> undefined.
+  function cents(t) {
+    t = String(t == null ? "" : t).trim();
+    if (t === NONE) return null;
+    if (!/^(\d{1,3}(,\d{3})+|\d+)(\.\d{1,2})?$/.test(t)) return undefined;
+    var c = Math.round(parseFloat(t.replace(/,/g, "")) * 100);
+    return c <= MAX ? c : undefined;
+  }
+  function inSheet(c) { return c === null ? NONE : (c / 100).toFixed(2); }
+  function show(c) { return c === null ? "" : (c / 100).toLocaleString("en-SG", { minimumFractionDigits: c % 100 ? 2 : 0, maximumFractionDigits: 2 }); }
+  function box(t) { return String(t).trim() ? cents(t) : null; }   // an empty box is no target
+
+  // ---- The rows
+  function read(rows) {
+    if (!rows.length || HEADER.some(function (h, i) { return rows[0][i] !== h; })) {
+      var e = new Error('In the tab "' + TAB + '", row 1 must hold these titles: ' + HEADER.join(", ") + ".");
+      e.code = "sheet_layout";
+      throw e;
+    }
+    var now = {}, history = [], bad = [], clash = {};
+    rows.forEach(function (r, i) {
+      if (!i || !r.some(function (c) { return String(c == null ? "" : c).trim(); })) return;
+      var y = /^\d{4}$/.test(r[0]) ? +r[0] : 0, m = /^\d{1,2}$/.test(r[1]) ? +r[1] : 0, v = cents(r[3]), was = cents(r[4]);
+      if (y < FIRST_YEAR || y > LAST_YEAR || m < 1 || m > 12 || COLUMNS.indexOf(r[2]) < 0 || v === undefined || was === undefined) { bad.push(i + 1); return; }
+      var k = ymOf(y, m) + "|" + r[2], old = now[k] ? now[k].cents : null, by = String(r[5] || ""), at = String(r[6] || "");
+      // This row did not know the one before it: two saves in the same moment, or a row typed by hand. One more save settles it.
+      if (was !== old && v !== old) clash[k] = { key: k, now: v, other: old, by: by, otherBy: now[k] ? now[k].by : "" };
+      else delete clash[k];
+      now[k] = { cents: v, by: by, at: at };
+      history.push({ key: k, cents: v, before: old, by: by, at: at });
+    });
+    return { now: now, history: history, bad: bad, gap: XS.gap(rows), clash: clash };
+  }
+  function val(book, k) { return book && has(book.now, k) ? book.now[k].cents : null; }
+  function totalOf(value) {   // value(channel) -> cents, null, or undefined (a box that holds no figure)
+    var sum = 0, left = ONE.slice(), open = false;
+    function add(v) { if (v === null || v === undefined) open = true; else sum += v; }
+    Object.keys(TWO).forEach(function (j) {
+      var v = value(j);
+      if (v === null) return;
+      add(v); left = left.filter(function (c) { return TWO[j].indexOf(c) < 0; });
+    });
+    left.forEach(function (c) { add(value(c)); });
+    return open ? null : sum;
+  }
+  function monthTotal(book, ym) { return totalOf(function (c) { return val(book, ym + "|" + c); }); }
+
+  /* For budgetPace and targetPace of hub_metrics.js. A channel group with a target in at least one month is given with the months
+   * it has: hub_metrics.js names the months that are missing. restKeys: the Hub's channel groups that make up "Wholesale and other". */
+  function toSupplied(book, year, restKeys) {
+    var ms = monthsOf(year), groups = {}, platforms = {};
+    function months(f) { var o = {}; ms.forEach(function (ym) { var v = f(ym); if (v !== null) o[ym] = v; }); return o; }
+    function one(c) { return function (ym) { return val(book, ym + "|" + c); }; }
+    function both(j) {
+      return function (ym) {
+        var v = val(book, ym + "|" + j), a = val(book, ym + "|" + TWO[j][0]), b = val(book, ym + "|" + TWO[j][1]);
+        return v !== null ? v : a === null || b === null ? null : a + b;
+      };
+    }
+    function put(o, k, m) { if (Object.keys(m).length) o[k] = { months: m }; }
+    var whole = function (m) { return Object.keys(m).length === 12; };
+    put(groups, "esales", months(both(ES)));
+    // hub_metrics.js takes MG store and Shopify together or each on its own, never both.
+    var pair = months(one(MG)), mg = months(one("MG store")), shop = months(one("Shopify"));
+    if (whole(pair) || (Object.keys(pair).length && !(whole(mg) && whole(shop)))) put(groups, "shopify_mg", months(both(MG)));
+    else { put(groups, "mg", mg); put(groups, "shopify", shop); }
+    put(groups, "jbm", months(one("JBM store")));
+    if (restKeys.length === 1) put(groups, restKeys[0], months(one("Wholesale and other")));
+    TWO[ES].forEach(function (c) { put(platforms, c, months(one(c))); });
+    if (!Object.keys(groups).length && !Object.keys(platforms).length) return null;
+    var from = { source: "manual", note: "Sales targets page", year: year };
+    return { budget: Object.assign({ groups: groups }, from), targets: Object.assign({ platforms: platforms }, from) };
+  }
+
+  /* A block copied in Excel, put down with its first cell at `at` ("2027-03|Shopee") -> { cells: { key: text } } or { why }. An empty cell
+   * leaves its box as it is. Nothing is taken from a block with a word in it, or one that is too big: half a block is worse than none. */
+  function block(text, at) {
+    var p = at.split("|"), m = +p[0].slice(5), c = COLUMNS.indexOf(p[1]), rows = XS.cells(text, "\t"), out = {};
+    var filled = function (r) { return r.reduce(function (n, x, i) { return x.trim() ? i + 1 : n; }, 0); };
+    while (rows.length && !filled(rows[rows.length - 1])) rows.pop();
+    var wide = Math.max.apply(null, rows.map(filled).concat(0));
+    if (rows.length > 13 - m) return { why: "The block has " + plural(rows.length, "row") + ", and from " + monthName(p[0]) + " on there " + (m === 12 ? "is 1 month." : "are " + (13 - m) + " months.") };
+    if (wide > COLUMNS.length - c) return { why: "The block has " + plural(wide, "column") + ", and from " + label(p[1]) + " on there " + (c === 7 ? "is 1." : "are " + (COLUMNS.length - c) + ".") + " Copy it without the Total." };
+    for (var i = 0; i < rows.length; i++) {
+      for (var j = 0; j < rows[i].length; j++) {
+        var t = rows[i][j].trim();
+        if (!t) continue;
+        if (cents(t) === undefined || cents(t) === null) return { why: "Row " + (i + 1) + ", column " + (j + 1) + ' of the block is "' + t.slice(0, 30) + '", which is not a figure.' };
+        out[ymOf(p[0].slice(0, 4), m + i) + "|" + COLUMNS[c + j]] = t;
+      }
+    }
+    return { cells: out };
+  }
+
+  // The rows of one save in the Sheet, compared to the letter. The same row twice changes no figure.
+  function landed(rows, sent) {
+    var id = sent[0][HEADER.indexOf("save_id")], there = rows.filter(function (r) { return r[HEADER.indexOf("save_id")] === id; }).map(function (r) { return JSON.stringify(r); });
+    if (!there.length) return "none";
+    return sent.every(function (r) { return there.indexOf(JSON.stringify(r)) >= 0; }) ? "all" : "changed";
+  }
+
+  /* desk(env): env = { sheet: { read() -> promise of the rows, add(rows) -> promise }, me() the person's Claude ID, may() may they edit,
+   *   now() "2027-02-10T15:00:00+08:00", newId(), later(f, ms), changed() draw again, saved(book) }
+   * state.mode: look | opening | edit | check (the list before a save) | saving | conflict (somebody else changed a box). */
+  function desk(env) {
+    var s = {}, turn = 0;
+    function reset() { turn++; Object.keys(s).forEach(function (k) { delete s[k]; }); Object.assign(s, { mode: "look", book: null, seen: null, year: null, edits: {}, every: {}, force: {}, marked: {}, conflicts: [], note: null, dropping: false, unsure: false, jump: "" }); }
+    reset();
+    var base = function () { return s.seen || s.book; };
+    var over = function (ym) { return ym < env.now().slice(0, 7); };
+    function note(level, title, detail, list) { s.note = { level: level, title: title, detail: detail || "", list: list || [] }; }
+    function to(mode) { s.mode = mode; s.dropping = false; }
+    function look(book) { s.book = book; s.seen = null; s.edits = {}; s.every = {}; s.force = {}; s.marked = {}; s.conflicts = []; s.unsure = false; to("look"); }
+    function gapped(book) { note("crit", "Nothing can be saved now.", "Row " + book.gap + " of the Sheet is empty, with rows under it, so a new row could land on top of them. Ask the automation owner to delete the empty row, then try again."); }
+
+    function put(rows) {
+      s.book = read(rows);
+      if (s.year === null) {
+        var this_ = +env.now().slice(0, 4), typed = Object.keys(s.book.now).filter(function (k) { return s.book.now[k].cents !== null; }).map(function (k) { return +k.slice(0, 4); });
+        s.year = typed.indexOf(this_) >= 0 ? this_ : typed.length ? Math.max.apply(null, typed) : this_ + (env.now().slice(5, 7) === "12" ? 1 : 0);
+      }
+    }
+    function years() {
+      var last = Math.max.apply(null, [+env.now().slice(0, 4) + 1].concat(Object.keys((base() || { now: {} }).now).map(function (k) { return +k.slice(0, 4); }))), out = [];
+      for (var y = last; y >= FIRST_YEAR; y--) out.push(y);
+      return out;
+    }
+    function value(k) { return has(s.edits, k) ? s.edits[k] : show(val(base(), k)); }
+    function centsNow(k) { return has(s.edits, k) ? box(s.edits[k]) : val(base(), k); }
+    // In the order of the screen: month by month, channel by channel.
+    function sorted(keys) { return keys.sort(function (a, b) { a = a.split("|"); b = b.split("|"); return a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : COLUMNS.indexOf(a[1]) - COLUMNS.indexOf(b[1]); }); }
+    function wrong() { return sorted(Object.keys(s.edits).filter(function (k) { return box(s.edits[k]) === undefined; })); }
+    function changes() {
+      return sorted(Object.keys(s.edits).filter(function (k) { var c = box(s.edits[k]); return c !== undefined && (c !== val(base(), k) || s.force[k]); }))
+        .map(function (k) { return { key: k, was: val(base(), k), now: box(s.edits[k]), over: over(k.slice(0, 7)) }; });
+    }
+
+    async function edit() {
+      if (s.mode !== "look" || !env.may()) return s.mode === "edit" || s.mode === "check";
+      s.note = null;
+      if (!env.me()) { note("crit", "Nothing can be saved now.", "Claude did not tell this page who you are, so it could not write down who made the change. Open the page again."); env.changed(); return false; }
+      to("opening"); env.changed();
+      var mine = ++turn, book;
+      try { book = read(await env.sheet.read()); } catch (e) {
+        if (mine !== turn) return false;
+        var t = XS.trouble(e, "Edit");
+        to("look"); note("crit", t.title, t.detail); env.changed();
+        return false;
+      }
+      if (mine !== turn) return false;
+      s.book = book; to("look");
+      if (book.gap) gapped(book); else { s.seen = book; to("edit"); }
+      env.changed();
+      return s.mode === "edit";
+    }
+    var typing = function () { return s.mode === "edit"; };
+    function type(k, text) { if (typing()) { s.edits[k] = text; delete s.marked[k]; delete s.force[k]; s.dropping = false; } }
+    function leave(k) { if (typing() && has(s.edits, k) && box(s.edits[k]) === undefined) s.marked[k] = true; }
+    function fill(channel, text) {
+      if (!typing()) return;
+      s.note = null; s.every[channel] = text;
+      var c = box(text);
+      if (c === undefined) note("crit", "Nothing was filled in.", '"' + String(text).trim().slice(0, 30) + '" is not a figure.');
+      else if (c !== null) { monthsOf(s.year).forEach(function (ym) { var k = ym + "|" + channel; if (!value(k).trim()) type(k, String(text).trim()); }); delete s.every[channel]; }
+      env.changed();
+    }
+    function paste(at, text) {
+      if (!typing()) return;
+      var b = block(text, at);
+      s.note = null;
+      if (b.why) note("crit", "Nothing was pasted.", b.why); else Object.keys(b.cells).forEach(function (k) { type(k, b.cells[k]); });
+      env.changed();
+    }
+    function check() {
+      if (!typing()) return;
+      var bad = wrong();
+      s.note = null; s.dropping = false;
+      if (bad.length) { bad.forEach(function (k) { s.marked[k] = true; }); s.year = +bad[0].slice(0, 4); s.jump = bad[0]; note("crit", "Nothing is saved: these boxes do not hold a figure.", "Type a figure such as 40,000 or 40,000.50, at most 10 million, or leave the box empty.", bad.map(function (k) { return nameOf(k) + ": " + s.edits[k].trim(); })); }
+      else if (!changes().length) note("", "Nothing has changed, so there is nothing to save.");
+      else to("check");
+      env.changed();
+    }
+    function back() { if (s.mode === "check" || s.mode === "conflict") { to("edit"); s.note = null; env.changed(); } }
+
+    async function save() {
+      if (s.mode !== "check" || !env.may()) return;
+      var mine = ++turn, sent = [], failed = null, fresh, after, raw;
+      var gone = function () { return mine !== turn; };
+      to("saving"); s.note = null; env.changed();
+      try { fresh = read(await env.sheet.read()); } catch (e) {
+        if (gone()) return;
+        var t = XS.trouble(e, "Check and save");
+        to("edit"); note("crit", "Nothing was saved.", "The Sheet could not be read again. " + t.title + " " + t.detail); env.changed();
+        return;
+      }
+      if (gone()) return;
+      if (fresh.gap) { to("edit"); gapped(fresh); env.changed(); return; }
+      // Somebody else changed one of these boxes since they were opened: nothing is written until the person has chosen.
+      s.conflicts = changes().filter(function (c) { return val(fresh, c.key) !== val(s.seen, c.key) && val(fresh, c.key) !== c.now; })
+        .map(function (c) { var n = fresh.now[c.key]; return { key: c.key, was: c.was, theirs: n ? n.cents : null, by: n ? n.by : "", at: n ? n.at : "", mine: c.now }; });
+      Object.keys(s.force).forEach(function (k) { if (!has(fresh.clash, k)) delete s.force[k]; });
+      s.fresh = fresh;
+      if (s.conflicts.length) { to("conflict"); env.changed(); return; }
+      s.seen = fresh;
+      var at = env.now(), id = env.newId();
+      sent = changes().map(function (c) { var p = c.key.split("|"); return [p[0].slice(0, 4), String(+p[0].slice(5)), p[1], inSheet(c.now), inSheet(c.was), env.me(), at, id]; });
+      if (!sent.length) { look(fresh); note("ok", "These figures are in the Sheet already."); env.saved(fresh); env.changed(); return; }
+      try { await env.sheet.add(sent); } catch (e) { failed = e; }
+      if (gone()) return;
+      try { raw = await env.sheet.read(); after = read(raw); } catch (e) {
+        if (gone()) return;
+        to("edit"); s.unsure = true; note("crit", "The save was sent, but could not be checked.", XS.trouble(e, "Check and save").title + LOOKS_FIRST); env.changed();
+        return;
+      }
+      if (gone()) return;
+      var how = landed(raw, sent);
+      if (how === "all") {
+        look(after); note("ok", "Saved.", plural(sent.length, "change") + (sent.length === 1 ? " is" : " are") + " in the Sheet.");
+        env.saved(after); env.changed();
+        // Somebody who saved in the same moment may add a row right after this look.
+        env.later(function () { return again(mine); }, AGAIN_MS);
+        return;
+      }
+      s.seen = s.book = after; to("edit");
+      if (how === "changed") note("crit", "The Sheet changed what was saved.", 'Tell the automation owner: every cell of the tab "' + TAB + '" must be plain text.');
+      else if (XS.refused(failed)) note("crit", "Not saved.", (failed.code === "tool_error" ? "Google Sheets refused it. You may only be able to view the Sheet." : XS.trouble(failed, "Check and save").title) + " What you typed is still here.");
+      else { s.unsure = true; note("crit", "The save may still arrive.", (failed ? XS.trouble(failed, "Check and save").title + " " : "") + "It is not in the Sheet yet, but Google may still add it." + LOOKS_FIRST); }
+      env.changed();
+    }
+    async function again(mine) {
+      if (mine !== turn || s.mode !== "look") return;
+      try { var book = read(await env.sheet.read()); } catch (e) { return; }   // only a second look: the save itself was checked
+      if (mine !== turn || s.mode !== "look") return;
+      var known = Object.keys(s.book.clash).length;
+      s.book = book;
+      env.saved(book);
+      if (Object.keys(book.clash).length > known) s.note = null;
+      env.changed();
+    }
+    function pick(k, whose) {
+      if (s.mode !== "conflict") return;
+      if (whose === "theirs") delete s.edits[k];
+      s.conflicts = s.conflicts.filter(function (c) { return c.key !== k; });
+      if (!s.conflicts.length) {
+        s.seen = s.book = s.fresh;
+        if (changes().length) to("check"); else { to("edit"); note("", "Nothing is left to save."); }
+      }
+      env.changed();
+    }
+    // One figure from a list, up to the check before a save. force: also when it is the figure that counts now.
+    async function want(k, c, force) {
+      if (!(await edit())) return;
+      to("edit"); s.edits[k] = show(c); s.year = +k.slice(0, 4);
+      if (force) s.force[k] = true;
+      check();
+    }
+    function drop() {
+      if (!s.seen) return;
+      var unsure = s.unsure;
+      look(s.seen); s.note = null;
+      if (unsure) note("crit", "The last save could not be checked.", "The figures here may be the ones from before it. Press Reload to see what is in the Sheet.");
+      env.changed();
+    }
+    return {
+      state: s, put: put, reset: reset, years: years, value: value, cents: centsNow, changes: changes, over: over,
+      was: function (k) { return val(base(), k); }, total: function (ym) { return totalOf(function (c) { return centsNow(ym + "|" + c); }); },
+      setYear: function (y) { s.year = y; s.note = null; env.changed(); },
+      clashes: function () { var b = base(); return b ? sorted(Object.keys(b.clash)).map(function (k) { return b.clash[k]; }) : []; },
+      history: function () { var b = base(); return b ? b.history.map(function (h) { return Object.assign({ undo: h.before !== val(b, h.key) }, h); }).reverse() : []; },
+      edit: edit, type: type, leave: leave, fill: fill, paste: paste, check: check, back: back, save: save, pick: pick,
+      putBack: function (k, c) { return want(k, c); }, settle: function (k, c) { return want(k, c, true); },
+      cancel: function () { if (!typing()) return; if (changes().length || wrong().length) { s.dropping = true; env.changed(); } else drop(); },
+      stay: function () { s.dropping = false; env.changed(); }, drop: drop
+    };
+  }
+
+  // What Ask Claude reads for the view: a year's targets in S$, and each month's sales where the page has them.
+  function askView(book, year, sales) {
+    return { year: year, unit: "S$ net sales a month, without GST", sales_from: SALES_FROM, source: "typed by a person on the Sales targets page", months: monthsOf(year).map(function (ym) {
+      var o = { month: ym, targets: {}, total_target: null, net_sales_so_far: null }, t = monthTotal(book, ym), n = sales(ym);
+      COLUMNS.forEach(function (c) { var v = val(book, ym + "|" + c); if (v !== null) o.targets[label(c)] = v / 100; });
+      if (t !== null) o.total_target = t / 100;
+      if (n !== null) o.net_sales_so_far = n / 100;
+      return o;
+    }), rule: "A month without a target is not a target of 0. total_target is null unless every channel has a target." };
+  }
+
+  /* make(env): what desk(env) needs, and
+   *   esc, timeOf(iso), how(notes) the box "How this is worked out"; phone() is the screen a phone's; sales(ym) -> cents, or null when the
+   *   page does not hold the whole month so far; profiles(ids) -> promise of { id: { name } }; draw() draws the view again;
+   *   after(draw) draws once the press that is under way has done its work; show(element) brings it on the screen. */
+  function make(env) {
+    var esc = env.esc, names = {}, asked = {}, open = "", all = false, late = false, d;
+    d = desk(Object.assign({}, env, { changed: function () { if (late) env.after(env.draw); else env.draw(); } }));
+    var s = d.state;
+    function name(id) { return !id ? "somebody who typed it in the Sheet" : names[id] || "Someone"; }
+    function who(id) { return id && id === env.me() ? "you" : name(id); }
+    function learn() {
+      var ids = {};
+      d.history().slice(0, all ? undefined : SHORT).concat(d.clashes().map(function (c) { return { by: c.otherBy }; }), s.conflicts).forEach(function (h) { if (h.by && !asked[h.by]) ids[h.by] = asked[h.by] = true; });
+      ids = Object.keys(ids);
+      if (ids.length) env.profiles(ids).then(function (p) { ids.forEach(function (i) { names[i] = (p && p[i] && p[i].name) || ""; }); env.draw(); }, function () { /* the list says "Someone" */ });
+    }
+    function btn(act, text, attrs, cls) { return '<button type="button" data-tg="' + act + '"' + (attrs || "") + (cls ? ' class="' + cls + '"' : "") + ">" + esc(text) + "</button>"; }
+    function at(k, c) { return ' data-tk="' + esc(k) + '"' + (c === undefined ? "" : ' data-tc="' + (c === null ? "" : c) + '"'); }
+    function figure(c) { return c === null ? "none" : show(c); }
+    function banner(n, extra) {
+      return '<div class="banner' + (n.level ? " " + n.level : "") + '"' + (n === s.note ? ' data-tnote tabindex="-1"' : "") + ' role="' + (n.level === "crit" ? "alert" : "status") + '"><strong>' + esc(n.title) + "</strong>" + (n.detail ? "<span>" + esc(n.detail) + "</span>" : "") +
+        (n.list && n.list.length ? "<ul>" + n.list.map(function (l) { return "<li>" + esc(l) + "</li>"; }).join("") + "</ul>" : "") + (extra || "") + "</div>";
+    }
+
+    // ---- One box: on the computer in the table, on a phone in the month's card
+    function boxState(k) {
+      var was = d.was(k), c = d.cents(k);
+      if (s.marked[k]) return { cls: "bad", under: "not a figure" };
+      return c !== was && c !== undefined ? { cls: "ch", under: was === null ? "was empty" : "was " + show(was) } : { cls: "", under: "" };
+    }
+    function input(k) {
+      var st = boxState(k), id = "tg-" + k.replace(/[^A-Za-z0-9]+/g, "-");
+      return '<input type="text" class="tg-box" data-tbox="' + esc(k) + '" inputmode="decimal" autocomplete="off" aria-label="' + esc(nameOf(k)) + '" aria-describedby="' + id + '"' + (st.cls === "bad" ? ' aria-invalid="true"' : "") +
+        ' value="' + esc(d.value(k)) + '"><small id="' + id + '" class="tg-was">' + esc(st.under) + "</small>";
+    }
+    function every(c) { return '<input type="text" class="tg-box" data-tevery="' + esc(c) + '" inputmode="decimal" autocomplete="off" aria-label="' + esc(c) + ', every empty month" value="' + esc(s.every[c] || "") + '">'; }
+    function month(ym) {
+      var t = d.total(ym), n = env.sales(ym);
+      return { total: t === null ? "-" : show(t), sales: n === null ? "-" : show(Math.round(n / 100) * 100), of: n === null || !t ? "-" : (n / t * 100).toFixed(1) + "%" };
+    }
+    function table(editing) {
+      var th = function (t, two) { return '<th class="n' + (two ? " two" : "") + '" data-nosort scope="col">' + esc(t) + "</th>"; };
+      return '<div class="scroll"><table id="targets" class="tg' + (editing ? " edit" : "") + '" data-tkey="targets"' + (editing ? " data-noexport" : "") + ' data-ttitle="Sales targets ' + s.year + '"><thead><tr><th data-nosort scope="col">Month</th>' +
+        COLUMNS.map(function (c) { return th(label(c), TWO[c]); }).join("") + th("Total") + (editing ? "" : th("Net sales so far") + th("Of target")) + "</tr></thead><tbody>" +
+        (editing ? '<tr class="every"><td>Every empty month</td>' + COLUMNS.map(function (c) { return '<td class="n' + (TWO[c] ? " two" : "") + '">' + every(c) + "</td>"; }).join("") + "<td></td></tr>" : "") +
+        monthsOf(s.year).map(function (ym) {
+          var m = month(ym);
+          return "<tr><td>" + monthName(ym) + (d.over(ym) ? ' <span class="muted">over</span>' : "") + "</td>" + COLUMNS.map(function (c) {
+            var k = ym + "|" + c, two = TWO[c] ? " two" : "";
+            return editing ? '<td class="n' + two + '" data-tcell="' + esc(k) + '" data-tst="' + boxState(k).cls + '">' + input(k) + "</td>" : '<td class="n' + two + '">' + (d.was(k) === null ? '<span class="muted">-</span>' : show(d.was(k))) + "</td>";
+          }).join("") + '<td class="n t" data-ttotal="' + ym + '">' + m.total + "</td>" + (editing ? "" : '<td class="n">' + m.sales + '</td><td class="n">' + m.of + "</td>") + "</tr>";
+        }).join("") + "</tbody></table></div>";
+    }
+    function card(id, title, right, body) {
+      var on = open === id;
+      return '<div class="tg-card' + (on ? " on" : "") + '">' + btn("open", "", ' data-tm="' + id + '" aria-expanded="' + on + '"', "tg-top").replace("></button>", "><b>" + esc(title) + "</b><span" + (id === "every" ? "" : ' data-ttotal="' + id + '"') + ">" + esc(right) + "</span></button>") + (on ? body() : "") + "</div>";
+    }
+    function cards(editing) {
+      var row = function (c, cell, st) { return '<div class="tg-f' + (TWO[c] ? " two" : "") + '"' + (st || "") + "><span>" + esc(label(c)) + "</span><div>" + cell + "</div></div>"; };
+      return '<div class="tg-cards">' + (editing ? card("every", "Every empty month", "Fill", function () { return COLUMNS.map(function (c) { return row(c, every(c)); }).join(""); }) : "") + monthsOf(s.year).map(function (ym) {
+        var m = month(ym);
+        return card(ym, monthName(ym) + (d.over(ym) ? ", over" : ""), "Total " + m.total, function () {
+          return COLUMNS.map(function (c) { var k = ym + "|" + c; return editing ? row(c, input(k), ' data-tcell="' + esc(k) + '" data-tst="' + boxState(k).cls + '"') : row(c, d.was(k) === null ? "-" : show(d.was(k))); }).join("") +
+            (editing ? "" : row("Net sales so far", m.sales) + row("Of target", m.of));
+        });
+      }).join("") + "</div>";
+    }
+    function unsaved() { var n = d.changes().length; return "<b>" + plural(n, "change") + "</b> not saved"; }
+    function saveBar() {
+      if (s.dropping) return '<div class="tg-save"><span role="alert">What you typed is not saved. Drop it?</span><div>' + btn("drop", "Drop it") + btn("stay", "Go on typing", "", "primary") + "</div></div>";
+      return '<div class="tg-save"><span data-tcount role="status">' + unsaved() + "</span><div>" + btn("check", "Check and save", "", "primary") + btn("cancel", "Cancel") + "</div></div>";
+    }
+
+    // ---- The list before a save, and the boxes somebody else changed
+    function listed(head, rows) { return '<div class="scroll"><table class="tg-list" data-noexport><thead><tr>' + head.map(function (h, i) { return "<th" + (i > 1 && i < 4 ? ' class="n"' : "") + ' data-nosort scope="col">' + h + "</th>"; }).join("") + "</tr></thead><tbody>" + rows.join("") + "</tbody></table></div>"; }
+    function checkHtml() {
+      var list = d.changes(), over = list.filter(function (c) { return c.over; }).length, busy = s.mode === "saving", off = busy ? " disabled" : "";
+      return '<h3 tabindex="-1" data-tfocus>' + (busy ? "Saving " : "Save ") + plural(list.length, "change") + (busy ? "" : "?") + "</h3>" +
+        (over ? banner({ level: "", title: (over === 1 ? "One change is" : over + " changes are") + " for a month that is over.", detail: "Save " + (over === 1 ? "it" : "them") + " anyway? The list of changes will show it." }) : "") +
+        '<div class="tg-save top"><span role="status">' + (busy ? "Looking at the Sheet, adding the rows and reading them back." : "") + "</span><div>" + btn("save", busy ? "Saving\u2026" : over ? "Save anyway" : "Save", off, "primary") + btn("back", "Back to the boxes", off) + "</div></div>" +
+        listed(["Month", "Channel", "Before", "After"], list.map(function (c) { return "<tr><td>" + monthName(c.key) + (c.over ? ' <span class="muted">over</span>' : "") + "</td><td>" + esc(label(c.key.split("|")[1])) + '</td><td class="n">' + figure(c.was) + '</td><td class="n"><b>' + figure(c.now) + "</b></td></tr>"; }));
+    }
+    function conflictHtml() {
+      return '<h3 tabindex="-1" data-tfocus>Somebody changed ' + (s.conflicts.length === 1 ? "a box" : s.conflicts.length + " boxes") + " while you were typing</h3><p>Nothing is saved yet. Choose for each one.</p>" + s.conflicts.map(function (c) {
+        return '<div class="banner"><strong>' + esc(nameOf(c.key)) + " was changed by " + esc(who(c.by)) + (c.at ? ", " + esc(env.timeOf(c.at)) : "") + "</strong><span>From " + figure(c.was) + " to " + figure(c.theirs) + ". You typed " + figure(c.mine) + '.</span><div class="tg-acts">' +
+          btn("theirs", "Keep theirs: " + figure(c.theirs), at(c.key)) + btn("mine", "Use mine: " + figure(c.mine), at(c.key)) + "</div></div>";
+      }).join("") + "<div>" + btn("back", "Back to the boxes") + "</div>";
+    }
+    function clashHtml() {
+      var by = function (id) { return id ? ", saved by " + name(id) : ""; };
+      return d.clashes().map(function (c) {
+        return banner({ level: "", title: nameOf(c.key) + ": the last figure did not take the one before it into account.", detail: "Before: " + figure(c.other) + by(c.otherBy) + ". Last: " + figure(c.now) + by(c.by) + ". The last one counts for now. This happens when two people save in the same moment, or when somebody types in the Sheet itself." },
+          env.may() ? '<div class="tg-acts">' + btn("settle", "Keep " + figure(c.now), at(c.key, c.now)) + btn("settle", "Use " + figure(c.other), at(c.key, c.other)) + "</div>" : "");
+      }).join("");
+    }
+    function changesHtml() {
+      var list = d.history(), some = all ? list : list.slice(0, SHORT), may = env.may();
+      if (!list.length) return "";
+      var undo = function (h) { return may && h.undo ? btn("undo", h.before === null ? "Take away" : "Put " + show(h.before) + " back", at(h.key, h.before) + ' aria-label="' + esc((h.before === null ? "Take away" : "Put " + show(h.before) + " back") + ": " + nameOf(h.key)) + '"', "linkbtn") : ""; };
+      var by = function (h) { return h.by ? '<span data-raw>' + esc(name(h.by)) + "</span>" : "Typed in the Sheet"; };
+      return '<div class="tg-log"><h3>Changes</h3><p class="note">Newest first. Nothing is ever lost: a figure that is put back is one more change.</p>' + (env.phone()
+        ? "<ul>" + some.map(function (h) { return "<li><b>" + esc(nameOf(h.key)) + "</b><span>" + figure(h.before) + " \u2192 " + figure(h.cents) + '</span><span class="muted">' + by(h) + (h.at ? ", " + esc(env.timeOf(h.at)) : "") + "</span>" + undo(h) + "</li>"; }).join("") + "</ul>"
+        : listed(["Month", "Channel", "Before", "After", "Who", "When"].concat(may ? [""] : []), some.map(function (h) {
+          return "<tr><td>" + monthName(h.key) + "</td><td>" + esc(label(h.key.split("|")[1])) + '</td><td class="n">' + figure(h.before) + '</td><td class="n">' + figure(h.cents) + "</td><td>" + by(h) + "</td><td>" + esc(h.at ? env.timeOf(h.at) : "") + "</td>" + (may ? "<td>" + undo(h) + "</td>" : "") + "</tr>";
+        }))) + (list.length > SHORT ? btn("all", all ? "Show fewer" : "Show all " + list.length + " changes", ' aria-pressed="' + all + '"', "linkbtn") : "") + "</div>";
+    }
+    function html() {
+      var b = s.seen || s.book, editing = s.mode === "edit", may = env.may(), listing = s.mode === "check" || s.mode === "saving" || s.mode === "conflict";
+      var out = '<div class="tg-page"><div class="panel-head"><h2>Sales targets</h2></div><p class="say">Net sales per month in S$, <strong>without GST</strong>, after vouchers and returns.</p><p class="small muted">' + esc(SALES_FROM) + "</p>";
+      if (!b) return out + "</div>";
+      learn();
+      if (s.jump) open = s.jump.slice(0, 7);   // on a phone the box that was refused stands in its month's card
+      out += (s.note ? banner(s.note) : "") + clashHtml();
+      if (b.bad.length) out += banner({ level: "", title: (b.bad.length === 1 ? "Row " : "Rows ") + b.bad.join(", ") + " of the Sheet cannot be read, so " + (b.bad.length === 1 ? "it does" : "they do") + " not count.", detail: "Somebody typed in the Sheet itself. The figure before it counts. Type the right figure here, or ask the automation owner to mend the row." });
+      if (listing) return out + (s.mode === "conflict" ? conflictHtml() : checkHtml()) + "</div>";
+      out += '<div class="tg-bar"><label>Year <select data-tyear>' + d.years().map(function (y) { return "<option" + (y === s.year ? " selected" : "") + ">" + y + "</option>"; }).join("") + "</select></label>" +
+        (may && !editing ? btn("edit", s.mode === "opening" ? "Opening\u2026" : "Edit", s.mode === "opening" ? " disabled" : "", "primary") + '<span class="small muted">The first time, Claude asks you to allow Google Sheets.</span>' : "") + "</div>" +
+        (editing ? '<p class="small muted">' + (env.phone() ? "Tap a month to open its boxes." : "Paste a block from Excel into any box, or type one figure in the first row to fill every empty month.") + " An empty box means no target. Type 0 where a channel has none and the Total should still show. A target that includes GST: divide it by 1.09 first.</p>" : "") +
+        (env.phone() ? cards(editing) : table(editing)) + (editing ? saveBar() : "") +
+        env.how(["Total: shown when every channel has a target or is part of a \u201ctogether\u201d target. The \u201ctogether\u201d target counts instead of the two of its own.",
+          "Net sales so far: what the Hub holds for that month, every channel, on finished days, in whole dollars. \u201c-\u201d means that the Hub does not hold the month from its first day.",
+          "Of target: net sales so far \u00f7 Total. It is not adjusted for a month that is still running."]) + changesHtml();
+      return out + "</div>";
+    }
+
+    // ---- Typing: the box in use is never drawn again under the person's hands; only what stands around it changes.
+    function around(root, k) {
+      var cell = root.querySelector('[data-tcell="' + k + '"]'), st = boxState(k), ym = k.slice(0, 7), n = root.querySelector("[data-tcount]"), t = root.querySelector('[data-ttotal="' + ym + '"]');
+      if (cell) {
+        cell.setAttribute("data-tst", st.cls); cell.querySelector("small").textContent = st.under;
+        if (st.cls === "bad") cell.querySelector("input").setAttribute("aria-invalid", "true"); else cell.querySelector("input").removeAttribute("aria-invalid");
+      }
+      if (t) t.textContent = (env.phone() ? "Total " : "") + month(ym).total;
+      if (n) n.innerHTML = unsaved();
+    }
+    function mount(root) {
+      var caret = null, mode = s.mode, acts = {
+        edit: d.edit, check: d.check, back: d.back, save: d.save, cancel: d.cancel, drop: d.drop, stay: d.stay,
+        mine: function (b) { d.pick(b.getAttribute("data-tk"), "mine"); }, theirs: function (b) { d.pick(b.getAttribute("data-tk"), "theirs"); },
+        settle: function (b) { return d.settle(b.getAttribute("data-tk"), coin(b)); }, undo: function (b) { return d.putBack(b.getAttribute("data-tk"), coin(b)); },
+        open: function (b) { var m = b.getAttribute("data-tm"); open = open === m ? "" : m; env.draw(); }, all: function () { all = !all; env.draw(); }
+      };
+      function coin(b) { var c = b.getAttribute("data-tc"); return c === "" ? null : +c; }
+      function on(type, f) { root.addEventListener(type, function (e) { if (e.target.closest && e.target.closest(".tg-page")) f(e); }); }
+      function remember(e) { var k = e.target.getAttribute && e.target.getAttribute("data-tbox"); if (k) caret = { box: e.target, key: k, from: e.target.selectionStart, to: e.target.selectionEnd }; }
+      on("click", function (e) { var b = e.target.closest("[data-tg]"); if (b && !b.disabled) acts[b.getAttribute("data-tg")](b); });
+      on("input", function (e) { var k = e.target.getAttribute("data-tbox"); if (k) { d.type(k, e.target.value); around(root, k); remember(e); } });
+      ["keyup", "pointerup"].forEach(function (t) { on(t, remember); });
+      // The box was drawn again while it was in use (a file came in): the caret goes back to where it was.
+      on("focusin", function (e) {
+        var k = e.target.getAttribute("data-tbox");
+        if (k && caret && caret.key === k && caret.box !== e.target && !caret.box.isConnected) e.target.setSelectionRange(caret.from, caret.to);
+      });
+      on("change", function (e) {
+        var t = e.target, k = t.getAttribute("data-tbox"), c = t.getAttribute("data-tevery");
+        if (t.hasAttribute("data-tyear")) { d.setYear(+t.value); return; }
+        if (k) { d.leave(k); around(root, k); }
+        if (c) { late = true; try { d.fill(c, t.value); } finally { late = false; } }
+      });
+      on("paste", function (e) {
+        var k = e.target.getAttribute("data-tbox"), text = k && e.clipboardData ? e.clipboardData.getData("text/plain") : "";
+        if (/\t|[\r\n]+\S/.test(text)) { e.preventDefault(); d.paste(k, text); }
+      });
+      // After a drawing: a box that was refused, the title of another step, or what a save came to gets the focus, on the screen.
+      return function drawn() {
+        var from = mode, find = function (q) { return root.querySelector(".tg-page " + q); }, e = s.jump ? find('[data-tbox="' + s.jump + '"]') : null, away = !!e;
+        mode = s.mode; s.jump = "";
+        if (!e && from !== mode) {
+          e = find("[data-tfocus]") || (from === "look" ? null : find("[data-tnote]")); away = !!e;
+          e = e || (mode === "edit" ? !env.phone() && find("[data-tbox]") : mode === "look" && find('[data-tg="edit"]'));
+        }
+        if (!e) return;
+        if (away) env.show(e);
+        e.focus({ preventScroll: true });
+      };
+    }
+    return { desk: d, html: html, mount: mount };
+  }
+
+  return { TAB: TAB, HEADER: HEADER, COLUMNS: COLUMNS, ymOf: ymOf, cents: cents, show: show, read: read, monthTotal: monthTotal, toSupplied: toSupplied, block: block, askView: askView, desk: desk, make: make };
+});
