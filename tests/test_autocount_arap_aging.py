@@ -58,13 +58,15 @@ FIXTURE_RUN_ID = "0" * 32
 # A run id that contains the fixture amounts 1200, 1335 and 150000 as hex digits. The privacy test pins
 # it, so a check that matched amounts inside the run id or a hash would fail every time, not 0.1% of runs.
 AMOUNT_LIKE_RUN_ID = "1200133515000000000000000000abcd"
-# Only a standalone run id (32 hex) or sha256 (64 hex) is masked, so an amount glued to an id
+# The same for the commit that the manifest names: a real one held 1200 once, and its checks could never pass.
+AMOUNT_LIKE_COMMIT = "abcd12001335150000" + "0" * 22
+# Only a standalone run id (32 hex), commit (40 hex) or sha256 (64 hex) is masked, so an amount glued to an id
 # with no separator still shows (PR #327 G2 L-a).
-HEX_ID = re.compile(r"(?<![0-9a-f])(?:[0-9a-f]{64}|[0-9a-f]{32})(?![0-9a-f])")
+HEX_ID = re.compile(r"(?<![0-9a-f])(?:[0-9a-f]{64}|[0-9a-f]{40}|[0-9a-f]{32})(?![0-9a-f])")
 
 
 def without_hex_ids(text):
-    """Blank out run ids and sha256 hashes: their digit runs are not amounts."""
+    """Blank out run ids, commits and sha256 hashes: their digit runs are not amounts."""
     return HEX_ID.sub("<hex>", text)
 
 FAKE_DB = "AED_EXAMPLE_BOOK"
@@ -1223,7 +1225,8 @@ class CsvAndPrivacyTests(TempDirTestCase):
         }), encoding="utf-8")
         out = io.StringIO()
         with contextlib.redirect_stdout(out), \
-                mock.patch.object(arap.uuid, "uuid4", return_value=uuid.UUID(hex=AMOUNT_LIKE_RUN_ID)):
+                mock.patch.object(arap.uuid, "uuid4", return_value=uuid.UUID(hex=AMOUNT_LIKE_RUN_ID)), \
+                mock.patch.object(arap.stock, "git_commit", return_value=AMOUNT_LIKE_COMMIT):
             code = arap.main(["--config", str(config)], source=FakeSource(fixture_data()), environ=ENV,
                              clock=lambda: FIXED_NOW)
         self.assertEqual(code, arap.EXIT_OK)
@@ -1232,8 +1235,9 @@ class CsvAndPrivacyTests(TempDirTestCase):
             (self.tmp / "archive" / arap.LAST_RUN_STATUS_NAME).read_text(encoding="utf-8"),
             (self.tmp / "archive" / arap.LATEST_MANIFEST_NAME).read_text(encoding="utf-8"),
         ]
-        # The pinned run id really is in the status, so the masking below is exercised on every run.
+        # The pinned run id and commit really are in the texts, so the masking below is exercised on every run.
         self.assertIn(AMOUNT_LIKE_RUN_ID, texts[1])
+        self.assertIn(AMOUNT_LIKE_COMMIT, texts[2])
         forbidden = ["DEBT-", "CRED-", "Example ", "IV-0", "PI-0", "PM-0", "CN-0", "1200", "1335", "150000", "95.5",
                      FAKE_SERVER, "FAKE-SQL-HOST", FAKE_LOGIN, "Trusted_Connection"]
         for text in texts:
