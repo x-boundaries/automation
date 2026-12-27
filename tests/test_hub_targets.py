@@ -367,7 +367,10 @@ PAGE = """<!doctype html><meta name="viewport" content="width=device-width"><sty
 const T = window.XBHubTargets;
 """ + WORLD.replace("%", "%%") + r"""
 (async () => {
-  const out = window.__xbt_result = {}, view = document.getElementById("view"), phone = matchMedia("(max-width: 640px)").matches, tick = () => new Promise((r) => setTimeout(r, 5)), errors = [];
+  const out = window.__xbt_result = {}, view = document.getElementById("view"), tick = () => new Promise((r) => setTimeout(r, 5)), errors = [];
+  // On a slow machine the frame can get its size late, and a frame without one is a phone's.
+  while (innerWidth + "px" !== frameElement.style.width) await tick();
+  const phone = innerWidth <= 640;
   addEventListener("error", (e) => errors.push(e.message)); addEventListener("unhandledrejection", (e) => errors.push(String(e.reason && e.reason.stack || JSON.stringify(e.reason))));
   const sheet = new Sheet(%(rows)s), waiting = []; let may = true, drawn = null, shown = [];
   // As the Hub's own keeper of the place (hub_place.js): what had the focus has it again, found by its data- attributes.
