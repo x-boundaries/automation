@@ -5,7 +5,7 @@
 Slice S2 also puts the traveller on the `TREKKERS` member type in AutoCount while the trip code is live (so staff see it at the till), makes an AutoCount record for a traveller who has none, and tags the Shopify customer `trekkers-trip`; at trip end the record goes back to `GUEST`.
 
 **Status:** live since 8 Dec 2026 (in observe until 16 Dec 2026); every write switch is on since 18 Dec 2026.
-- The scheduled task `\XB\XB-XtTillStatus` on the AutoCount server runs `apply` hourly from 10:20 to 22:20 from a pinned clone (main at 3b54edd since 23 Dec 2026; 06423e8 before).
+- The scheduled task `\XB\XB-XtTillStatus` on the AutoCount server runs `apply` hourly from 10:20 to 22:20 from a pinned clone (main at aa6c4ed since 26 Dec 2026; 3b54edd from 23 Dec 2026, 06423e8 before).
 - Shopify limit writes (`shopify_write_enabled`, step L4) are live since 18 Dec 2026 22:27 SGT: the first lowered limit was read back correct (Controller, 18 Dec 2026).
 - AutoCount type moves (`ac2_write_enabled`, step S2-L4) and the Shopify tag `trekkers-trip` (`tag_write_enabled`, step S2-L5) are live since 16 Dec 2026; AutoCount creates (`create_enabled`, step S2-L6) since 16 Dec 2026, with the first backlog cleared on 17 Dec 2026.
 - Installed with it: the tool's Shopify app "XB XT Till Status", the error emails (system `XT-TILL`, through "XT Till Status - Error Email" and "XB Ops Alert Email"), and the member type `TREKKERS` in AutoCount (S2-L2). Steps L1 to L4, S2-L1 to S2-L6, H-L1, H-L2, XP-L1, AU-L1, AU-V1, QC-L1, TL-L1 and ME-L1 below are done.
