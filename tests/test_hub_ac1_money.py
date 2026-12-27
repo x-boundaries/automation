@@ -254,6 +254,36 @@ class HistoryTests(Ac1MoneyCase):
         nov25 = [r for r in self.call(fn="history", money=self.money, opts={"view": "months", "year": "2025"})["rows"] if r["key"] == "2025-11"][0]
         self.assertIsNone(nov25["yearBefore"])   # no AC1 month a year before: no change, never against 0
 
+    def test_a_brand_spelt_two_ways_is_one_row(self):
+        """#292 row 143: in other capitals, or cut after 8 characters by the old book."""
+        types = self.money["types"]
+        def history(*names):  # noqa: E306
+            spelt = dict(zip(("FAKE-BRAND-A", "FAKE-BRAND-B"), names))
+            money = self.mutated(lambda m: m.update(types=[spelt.get(t, t) for t in types]))
+            return {r["label"]: r for r in self.call(fn="history", money=money, opts={"view": "brands"})["rows"]}
+        plain, both = history("Alpha", "Beta"), [r for rows in MONTHS.values() for r in rows if r[5]]
+        for names, label in ((("ALPINEWO", "ALPINEWOOL"), "ALPINEWOOL"), (("Alpine W", "Alpine Wool"), "Alpine Wool"), (("Alpine Wool", "ALPINE W"), "Alpine Wool"), (("ALPINE", "Alpine"), "ALPINE")):
+            with self.subTest(names):
+                rows = history(*names)
+                self.assertEqual(set(rows), {label, "No brand in AC1"}, "the whole name, else the spelling that sold most")
+                one, other = rows[label], names[1] if label == names[0] else names[0]
+                self.assertEqual((one["sales"], one["cost"], one["units"]), (cents(both, 2), cost_cents(both), sum(r[1] for r in both)))
+                self.assertAlmostEqual(one["share"], plain["Alpha"]["share"] + plain["Beta"]["share"])
+                self.assertIn("Also spelt %s in AC1." % other, one["how"])
+        for names in (("ALPINE", "ALPINEWOOL"), ("ALPINE-W", "ALPINEWOOL"), ("Alpine", "Alpina")):
+            with self.subTest(names):
+                self.assertEqual(set(history(*names)), {*names, "No brand in AC1"}, "a shorter name is another brand, unless it was cut")
+
+    def test_a_cut_name_that_fits_two_brands_stays_by_itself(self):
+        money = self.mutated(lambda m: None)
+        extra = ["ALPINEWO", "ALPINEWOOL", "ALPINEWORKS"]
+        kept = [t for t in money["types"]]
+        money["types"] = kept + extra
+        for item, name in enumerate(extra):
+            money["item_type"][item] = len(kept) + item
+        rows = self.call(fn="history", money=money, opts={"view": "brands"})["rows"]
+        self.assertTrue(set(extra) <= {r["label"] for r in rows})
+
     def test_brands_and_categories_add_up_to_the_period_and_name_blanks(self):
         for view, blank in (("brands", "No brand in AC1"), ("categories", "No category in AC1")):
             h = self.call(fn="history", money=self.money, opts={"view": view, "year": "2025"})

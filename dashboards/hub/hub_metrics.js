@@ -72,7 +72,19 @@
   var BUDGET_JOINS = { shopify_mg: ["shopify", "mg"] };
   var REST_UNSPLIT = { key: "rest", label: "Wholesale and other (not split by customer yet)" };
   var SOURCE_LABELS = { manual: "Manual figure", ai_analysis: "AI analysis" };
-  var DEFAULTS = { top: 5, topSellers: 20, lowCoverWeeks: 2 };
+  // Every limit behind Home's alerts, in this one place: the alerts, their words and the pages their buttons open all read it.
+  var DEFAULTS = {
+    top: 5,
+    topSellers: 20,                 // how many best sellers Home looks at
+    lowCoverWeeks: 2,               // low = stock for fewer weeks than this at the period's pace
+    soldOutMin: 5,                  // a sell-out is named when at least this many sold before it ran out
+    named: 3,                       // products an alert names; its button shows all of them
+    // A file is late when it is older than this, in minutes: sales, stock history and purchase orders are written nightly, the
+    // item list hourly, and SiteGiant's figures are read on Mondays (late from the ninth day after).
+    late: { nightly: 26 * 60 + 30, hourly: 3 * 60, weekly: 9 * 24 * 60 }
+  };
+  // Marks of a stock record that cannot be trusted, so a sell-out on it is not an alert (buying_tools.js explains each).
+  var UNSOUND = ["check_stock", "sold_while_out", "check_adjustments", "stock_source_unclear"];
   var NOTE_FEES = "Fees are marketplace fees only: other channels' fees are not in AutoCount.";
   var NOTE_SALES = "Sales are ex-GST, after vouchers and discounts; returns are taken off.";
   // With SiteGiant's figures on the page: every month counts a return this way, also a month whose figures are AutoCount's.
@@ -124,6 +136,8 @@
   }
   function formatUnits(n) { return Math.round(n) === n ? String(n) : (Math.round(n * 100) / 100).toFixed(2); }
   // A term inside a sum: negatives in brackets, so "600.00 + (-90.00)" reads and evaluates plainly.
+  // Whole dollars, rounded, for cards and chart labels.
+  function wholeDollars(c) { return (c < 0 ? "-" : "") + "S$" + Math.round(Math.abs(c) / 100).toLocaleString("en-SG"); }
   function tc(c) { return c < 0 ? "(" + formatCents(c) + ")" : formatCents(c); }
   function tu(n) { return n < 0 ? "(" + formatUnits(n) + ")" : formatUnits(n); }
   function sumSeg(label, list, total) { return label + " " + list.map(tc).join(" + ") + " = " + formatCents(total); }
@@ -1091,15 +1105,53 @@
     });
     return { same: !cells.length && !added.length && !removed.length && !tables.length, cells: cells, addedRows: added, removedRows: removed, tables: tables };
   }
+  /* giftPieces(month) -> { rows, pieces, orders, unknown } of one month of the margin feed: its free gifts (zero price), each row
+   * with its pieces. The feed's list has none, so they come from the gift's own line in the month's documents, each line
+   * once. A gift without such a line has pieces null and is counted in unknown. */
+  function giftPieces(month) {
+    var lines = {}, docs = {}, pieces = 0, unknown = 0;
+    month.orders.forEach(function (o) { o.documents.forEach(function (d) { d.products.forEach(function (p) {
+      if (Math.round(p[3] * 100) !== 0) return;
+      var k = d.doc_no + "|" + p[0];
+      (lines[k] = lines[k] || []).push(p[2]);
+    }); }); });
+    var rows = month.issues.giveaways.map(function (g) {
+      var n = (lines[g.doc_no + "|" + g.item_code] || []).shift();
+      docs[g.doc_no] = 1;
+      if (n === undefined) unknown++; else pieces += n;
+      return Object.assign({}, g, { pieces: n === undefined ? null : n });
+    });
+    return { rows: rows, pieces: pieces, orders: Object.keys(docs).length, unknown: unknown };
+  }
+
+  // The first few of a list by name, one a line, and how many more there are.
+  function named(rows, words) {
+    var more = rows.length - DEFAULTS.named;
+    return rows.slice(0, DEFAULTS.named).map(words).concat(more > 0 ? ["And " + more + " more."] : []).join("\n");
+  }
+  // A file's own time in words, "9 Nov 2026, 02:40": the clock of its offset, which is Singapore's.
+  function stampWords(iso) { iso = str(iso); return dayLabel(dayNum(iso.slice(0, 10))) + (iso.length > 15 ? ", " + iso.slice(11, 16) : ""); }
+
   // ---- Home alerts (plan r2 section 9, without AR and AP: owner, 9 Dec 2026), in the plan's order. A
   // source the page has not loaded gives a "Not loaded" line instead of disappearing.
   function notLoaded(kind, title, page) {
     return { kind: kind, level: "idle", word: "Not loaded", name: title, title: title + " not loaded on this page", detail: "", page: page, how: "The page has not read this file yet." };
   }
 
+  /* The products behind Home's "sold out" alert: they sold out fast and are still out (lostDemand), sold at least soldOutMin before
+   * that, and their stock record is sound. row = one of salesClearSpeed. Clear speed shows the same ones by the same rule. */
+  function soldOut(row) { return row.lostDemand && row.lostUnits >= DEFAULTS.soldOutMin && !row.flags.some(function (f) { return UNSOUND.indexOf(f) >= 0; }); }
+
+  // An item's name for a reader: the style, its colour and its size; the filler word DEFAULT is neither.
+  function itemName(ix, code) {
+    var parts = ix ? [ix.styleName || ix.description, ix.colour, ix.size].filter(function (x) { return x && x.toUpperCase() !== "DEFAULT"; }) : [];
+    return parts.join(" \u00b7 ") || code;
+  }
+
   /* topSellerStock(model, index, sel, opts) -> the period's top sellers by units with their stock now.
    * index: XBTopSellers.parseStockIndex(...) (items byCode with stockNow over sellable locations).
-   * sel: { from, to (ISO days), channels }. opts: { top, lowCoverWeeks }. */
+   * sel: { from, to (ISO days), channels }. opts: { top, lowCoverWeeks, onOrder (open purchase order units by item code in
+   * capitals; null: not known) }. sellerStock(units, index, from, to, opts): the same for units already counted by item. */
   function topSellerStock(model, index, sel, opts) {
     opts = opts || {};
     if (!index || !index.byCode) throw fail("index_missing");
@@ -1108,9 +1160,14 @@
     if (days < 1) throw fail("period", "end before start");
     var units = {};
     model.rows.forEach(function (r) { if (r.day >= from && r.day <= to && keys.indexOf(r.group) >= 0) units[r.item] = (units[r.item] || 0) + r.units; });
+    return sellerStock(units, index, from, to, opts);
+  }
+  function sellerStock(units, index, from, to, opts) {
+    opts = opts || {};
+    var days = to - from + 1, no = (index.placeholders || []);
     var low = opts.lowCoverWeeks || DEFAULTS.lowCoverWeeks;
     var rule = "Weeks of cover = stock now / (units sold in the period / (days in the period / 7)); low = under " + low + " weeks.";
-    var rows = Object.keys(units).filter(function (c) { return units[c] > 0; })
+    var rows = Object.keys(units).filter(function (c) { return units[c] > 0 && no.indexOf(codeKey(c)) < 0; })
       .sort(function (a, b) { return units[b] - units[a] || (a < b ? -1 : 1); }).slice(0, opts.top || DEFAULTS.topSellers)
       .map(function (code) {
         var ix = index.byCode[codeKey(code)], stock = ix ? ix.stockNow : null;
@@ -1119,7 +1176,8 @@
         var h = stock === null ? how("Not in the item list, so its stock is not known.")
           : stock <= 0 ? how("Stock now is 0 or below, so there is no cover.", ["stock now " + tu(stock)])
           : how(rule, ["cover " + tu(stock) + " / (" + tu(units[code]) + " / (" + days + " / 7)) = " + cover.toFixed(2) + " weeks"]);
-        return { item: code, description: ix ? ix.description : "", units: units[code], stockNow: stock, coverWeeks: cover, state: state, how: h };
+        return { item: code, description: ix ? ix.description : "", name: itemName(ix, code), brand: ix ? str(ix.brand) : "", units: units[code], stockNow: stock, coverWeeks: cover, state: state,
+          onOrder: opts.onOrder ? opts.onOrder[codeKey(code)] || 0 : null, how: h };
       });
     return { from: dayIso(from), to: dayIso(to), lowCoverWeeks: low, rows: rows,
       counts: { belowZero: rows.filter(function (r) { return r.state === "below_zero"; }).length, zero: rows.filter(function (r) { return r.state === "zero"; }).length,
@@ -1139,8 +1197,9 @@
   /* homeAlerts(input) -> the Needs attention list.
    * input: { feed, month, marketplaceSold (false: the item days hold no marketplace line in the month, so a month
  *   missing from the feed is not an error), targetPace, speed (buying_tools salesClearSpeed result), stock (topSellerStock),
-   *   files: [{ name, asOf (ISO with offset), staleAfterMinutes }], now (ISO with offset) }.
-   * detail is text: the lost demand one has a line per item, so the page shows its line breaks. */
+   *   files: [{ name, asOf (ISO with offset; null: the file is not there), staleAfterMinutes, when (words for that time, if it is no writing time) }], now (ISO with offset) }.
+   * detail is text: the lost demand one has a line per item, so the page shows its line breaks.
+   * An "ok" title is an all-clear: it says what its rule checked and no more, and how gives the rule's limits. */
   function homeAlerts(input) {
     var out = [], m = null;
     if (input.feed) {
@@ -1169,13 +1228,13 @@
         ? { kind: "provisional", level: "warn", word: "Provisional", title: m.label + " figures are still provisional",
             detail: prov.map(function (p) { return p + ": " + statusText(m.status[p]); }).join(" "), page: "report", how: provHow,
             notFinal: prov.map(function (p) { return { platform: p, reasons: m.status[p].reasons.slice() }; }) }
-        : { kind: "provisional", level: "ok", word: "Final", title: m.label + " figures are final on every platform", detail: "", page: "report", how: provHow });
+        : { kind: "provisional", level: "ok", word: "Final", title: input.feed.platforms.join(" and ") + " figures for " + m.label + " are final", detail: "", page: "report", how: provHow });
       var nf = m.issues.noFee.length, un = m.issues.unallocated.length, held = m.held.reduce(function (n, h) { return n + h.orders; }, 0);
       var dcHow = "Counted from the sales feed for " + m.label + ": marketplace invoices with items but no fee line, vouchers or fees not shared to any item, and orders held for payment reconciliation.";
       out.push(nf || un || held
         ? { kind: "data_checks", level: "warn", word: "Data", title: nf + " marketplace orders with no fee lines, " + un + " unallocated vouchers or fees, " + held + " held orders",
             detail: "Margin after fees is overstated for orders whose fees have not arrived.", site: m.site.length > 0, page: "checks", counts: { noFee: nf, unallocated: un, held: held }, how: dcHow }
-        : { kind: "data_checks", level: "ok", word: "Data", title: "No open sales data checks for " + m.label, detail: "", page: "checks", counts: { noFee: 0, unallocated: 0, held: 0 }, how: dcHow });
+        : { kind: "data_checks", level: "ok", word: "Data", title: m.label + " has no marketplace order without fees, no voucher or fee that is not shared to an item, and no held order", detail: "", page: "checks", counts: { noFee: 0, unallocated: 0, held: 0 }, how: dcHow });
     }
     // A Final month whose cost has moved since (#520 row 43): any month, since nobody opens an old one to look.
     var moved = input.feed ? input.feed.months.filter(function (x) { return x.costMoved; }) : [];
@@ -1188,25 +1247,34 @@
     var sp = input.speed;
     if (!sp) out.push(notLoaded("lost_demand", "Lost demand", "buying"));
     else {
-      var lost = sp.rows.filter(function (r) { return r.lostDemand; }).sort(function (a, b) { return b.units - a.units || (a.key < b.key ? -1 : 1); });
+      var lost = sp.rows.filter(soldOut).sort(function (a, b) { return b.lostUnits - a.lostUnits || (a.key < b.key ? -1 : 1); });
       // The buying tool states its own rule (with the days it used) in its notes; reuse it word for word.
       var ldHow = (sp.notes || []).filter(function (n) { return /^Lost demand = /.test(str(n)); })[0];
       if (!ldHow) throw fail("speed_shape", "the buying tool result has no lost demand rule note");
+      var others = sp.rows.filter(function (r) { return r.lostDemand; }).length - lost.length, blind = sp.rows.filter(function (r) { return r.flags.indexOf("no_stock_history") >= 0; }).length;
+      ldHow += " Named here: those that sold " + DEFAULTS.soldOutMin + " or more before they ran out, with a sound stock record." + (others ? " " + others + " more sold fewer, or their stock count is in doubt: Clear speed marks them all." : "") + (blind ? " " + plural(blind, "product has", "products have") + " no stock history, so nobody can tell." : "");
       out.push(lost.length
-        ? { kind: "lost_demand", level: "crit", word: "Lost demand", title: lost.length + " sold out fast and are still out",
-            detail: lost.slice(0, 3).map(function (r) { return rowName(r) + ": " + r.signal + (r.onOrder ? " (" + r.onOrder + " on order)" : ""); }).join("\n"), page: "buying", count: lost.length, how: ldHow }
-        : { kind: "lost_demand", level: "ok", word: "Lost demand", title: "Nothing sold out fast and stayed out", detail: "", page: "buying", count: 0, how: ldHow });
+        ? { kind: "lost_demand", level: "crit", word: "Lost demand", title: plural(lost.length, "product", "products") + " sold out fast and " + (lost.length === 1 ? "is" : "are") + " still out",
+            detail: named(lost, function (r) { return rowName(r) + ": " + r.signal + (r.onOrder ? " (" + r.onOrder + " on order)" : ""); }), page: "buying", only: "soldOut", count: lost.length, how: ldHow }
+        : { kind: "lost_demand", level: "ok", word: "Lost demand", title: "No product sold out fast and stayed out" + (others ? ", apart from " + others + " that sold fewer than " + DEFAULTS.soldOutMin + (others === 1 ? " or has" : " or have") + " a stock count in doubt" : ""), detail: "", page: "buying", count: 0, how: ldHow });
     }
     // 5. Top sellers at or below zero, or low.
     var st = input.stock;
     if (!st) out.push(notLoaded("stock", "Top seller stock", "stock"));
     else {
-      var c = st.counts, bad = c.belowZero + c.zero + c.low + c.notInItemList;
+      var c = st.counts, of = " of the top " + st.rows.length + " sellers ", left = function (r) { return r.name + ": sold " + tu(r.units) + ", " + tu(r.stockNow) + " left" + (r.onOrder === null ? "" : ", " + tu(r.onOrder) + " on order"); };
+      var few = st.rows.filter(function (r) { return r.state === "low" || r.state === "zero"; }), odd = st.rows.filter(function (r) { return r.state === "below_zero" || r.state === "not_in_item_list"; });
       var stHow = "The top " + st.rows.length + " sellers by units from " + st.from + " to " + st.to + ", with stock now across sellable locations. Weeks of cover = stock now / weekly units sold; low = under " + st.lowCoverWeeks + " weeks. A seller not in the item list has no known stock.";
-      out.push(bad
-        ? { kind: "stock", level: c.belowZero ? "crit" : "warn", word: "Stock", title: bad + " of the top " + st.rows.length + " sellers are low, out, below zero or not in the item list",
-            detail: c.belowZero + " below zero, " + c.zero + " at zero, " + c.low + " under " + st.lowCoverWeeks + " weeks of cover, " + c.notInItemList + " not in the item list.", page: "stock", counts: c, from: st.from, to: st.to, how: stHow }
-        : { kind: "stock", level: "ok", word: "Stock", title: "Top sellers all have " + st.lowCoverWeeks + " weeks of cover or more", detail: "", page: "stock", counts: c, how: stHow });
+      if (odd.length) {
+        out.push({ kind: "stock_count", level: "warn", word: "Stock count", title: odd.length + of + (odd.length === 1 ? "needs" : "need") + " a stock check",
+          detail: named(odd, function (r) { return r.name + ": " + (r.stockNow === null ? "not in the item list" : formatUnits(r.stockNow) + " in AutoCount"); }), page: "stock", only: "topSellers", count: odd.length, from: st.from, to: st.to, how: stHow });
+      }
+      var rest = st.rows.length - odd.length, top = "top " + st.rows.length + " sellers";
+      if (!st.rows.length) out.push({ kind: "stock", level: "idle", word: "Stock", title: "No top sellers yet to check the stock of", detail: "", page: "stock", counts: c, how: stHow });
+      else if (few.length || rest) out.push(few.length
+        ? { kind: "stock", level: "warn", word: "Low stock", title: few.length + of + (few.length === 1 ? "is" : "are") + " low on stock",
+            detail: named(few, left), page: "stock", only: "topSellers", count: few.length, counts: c, from: st.from, to: st.to, how: stHow }
+        : { kind: "stock", level: "ok", word: "Stock", title: (odd.length ? "The other " + rest + " of the " + top + (rest === 1 ? " has" : " have") : rest === 1 ? "The top seller has" : "The " + top + " all have") + " stock for " + st.lowCoverWeeks + " weeks or more", detail: "", page: "stock", counts: c, how: stHow });
     }
     // 6. Data files older than their schedule.
     if (!input.files) out.push(notLoaded("files", "Data file times", "checks"));
@@ -1214,15 +1282,16 @@
       var now = Date.parse(str(input.now));
       if (!isFinite(now)) throw fail("now", "a time with its offset is needed");
       var late = input.files.filter(function (f) {
+        if (f.asOf === null) return true;
         var at = Date.parse(str(f.asOf));
         if (!isFinite(at) || typeof f.staleAfterMinutes !== "number") throw fail("files", str(f.name) + " time or schedule missing");
         return now - at > f.staleAfterMinutes * 60000;
       });
-      var fHow = "A file is late when its data time is older than its schedule allows.";
+      var fHow = "Looked at: " + input.files.map(function (f) { return f.name; }).join(", ") + ". A file is late when its data time is older than its schedule allows, or when it could not be read.";
       out.push(late.length
-        ? { kind: "files", level: "warn", word: "Late", title: late.length + " data file" + (late.length === 1 ? " is" : "s are") + " older than " + (late.length === 1 ? "its" : "their") + " schedule",
-            detail: late.map(function (f) { return f.name; }).join(", "), page: "checks", how: fHow }
-        : { kind: "files", level: "ok", word: "On time", title: "All data files are on schedule", detail: "", page: "checks", how: fHow });
+        ? { kind: "files", level: "warn", word: "Late", title: plural(late.length, "data file is", "data files are") + " late",
+            detail: late.map(function (f) { return f.name + ": " + (f.asOf === null ? "not loaded" : f.when || "last written " + stampWords(f.asOf)); }).join("\n"), page: "", how: fHow }
+        : { kind: "files", level: "ok", word: "On time", title: "The " + plural(input.files.length, "data file checked is", "data files checked are") + " on schedule", detail: "", page: "", how: fHow });
     }
     return out;
   }
@@ -1307,7 +1376,8 @@
     target: "Why are we behind target pace, and what would it take to catch up?",
     data_checks: "Which sales data checks are open this month, and what needs fixing?",
     lost_demand: "Which items sold out fast and are still out, and what is on order?",
-    stock: "Which top sellers are low, out or below zero, and what is on order?",
+    stock: "Which top sellers are low on stock, and what is on order?",
+    stock_count: "Which top sellers have a stock count that cannot be right, and what could explain it?",
     cost_moved: "Which final months have another cost in AutoCount now, and by how much?",
     files: "Which data files are late, and what does that mean for today's figures?",
     provisional: "Why are this month's figures still provisional, and when do they turn final?"
@@ -1315,15 +1385,18 @@
   function plural(n, one, many) { return n + " " + (n === 1 ? one : many); }
   var LEVEL_ORDER = { crit: 0, warn: 1, ok: 2, idle: 2 };
 
-  /* homeAttention(alerts) -> { items, quiet } from homeAlerts(...).
+  /* homeAttention(alerts) -> { items, quiet, clear, unchecked, how } from homeAlerts(...).
+   * clear: the words when items is empty. unchecked: something could not be checked, so there is no green tick. how: the rule
+   * behind each sentence, those in items first, so the limits of an all-clear are on the page too.
    * items: the warn and crit alerts (crit first, then warn, each in homeAlerts' order), each with `open` (the
    * link words) and `ask` (the "Ask Claude why" question). Month still provisional is a note, not an alarm, so
    * it goes to the quiet line with the ok and idle alerts. quiet: one plain line, "" when there is nothing. */
   function homeAttention(alerts) {
     if (!Array.isArray(alerts)) throw fail("alerts", "a list is needed");
-    var items = [], ok = [], idle = [], notLoadedNames = [], provisional = "";
+    var items = [], ok = [], idle = [], notLoadedNames = [], provisional = "", rules = [];
     alerts.forEach(function (a) {
       if (!a || !has(LEVEL_ORDER, a.level)) throw fail("alerts", "unknown level " + str(a && a.level));
+      if (a.how && a.word !== "Not loaded" && a.level !== "warn" && a.level !== "crit" || a.kind === "provisional" && a.level === "warn") rules.push({ label: a.title, text: a.how });
       if (a.kind === "provisional" && a.level === "warn") {
         // The builder's reasons usually name their platform already ("Shopee final from 10 Dec"): no "Shopee: " then.
         provisional = [sentence(a.title)].concat((a.notFinal || []).map(function (p) {
@@ -1331,7 +1404,7 @@
           return sentence(!said ? p.platform + " is not final yet" : said.indexOf(p.platform) === 0 ? said : p.platform + ": " + said);
         })).join(" ");
       } else if (a.level === "warn" || a.level === "crit") {
-        var item = Object.assign({}, a, { open: OPEN_WORDS[a.page] || "Open", ask: ASK_WHY[a.kind] || "Why does this need attention?" });
+        var item = Object.assign({}, a, { open: a.page ? OPEN_WORDS[a.page] || "Open" : "", ask: ASK_WHY[a.kind] || "Why does this need attention?" });
         if (a.kind === "data_checks") {
           // Plain words, and only the checks that found something.
           var c = a.counts, parts = [];
@@ -1356,7 +1429,9 @@
     });
     items.sort(function (x, y) { return LEVEL_ORDER[x.level] - LEVEL_ORDER[y.level]; });  // stable: ties keep homeAlerts' order
     var quiet = ok.concat(provisional ? [provisional] : [], idle, notLoadedNames.length ? ["Not loaded on this page: " + notLoadedNames.join(", ") + "."] : []);
-    return { items: items, quiet: quiet.join(" ") };
+    var unchecked = notLoadedNames.length > 0;
+    return { items: items, quiet: quiet.join(" "), unchecked: unchecked, how: items.map(function (a) { return { label: a.title, text: a.how }; }).concat(rules),
+      clear: unchecked ? "Nothing that needs a look was found, but not everything could be checked. See below." : "The checks below found nothing that needs a look." };
   }
 
   // ---- Order planner (owner ruling, 9 Dec 2026; the Buying page wires it in lane H4).
@@ -1502,6 +1577,21 @@
    * year before), "brands" (AC1 Item Type) or "categories" (AC1 Item Group); opts.year: "2025" for one year,
    * empty for every year. Rows carry sales, cost, profit and margin (cents, ratio) and a how text; a gap month
    * is a row with no figures. total = the rows added together (sales exact; cost rounded once). */
+  // The old book cut some brand names after 8 characters and spelt others in two kinds of capitals. brandNames(money) -> for each
+  // of its names the one the page uses: the whole name for a cut one (when it fits one brand only), else the spelling that sold most.
+  var AC1_CUT = 8;
+  function brandNames(money) {
+    var sold = {}, out = {}, up = function (n) { return n.toUpperCase(); };
+    money.types.forEach(function (t) { sold[t] = 0; });
+    money.rows.forEach(function (r) { var ix = money.itemType[r.item]; if (ix !== null) sold[money.types[ix]] += r.sales; });
+    var all = Object.keys(sold), kinds = all.map(up).filter(function (n, i, a) { return a.indexOf(n) === i; });
+    all.forEach(function (n) {
+      var whole = n.length === AC1_CUT ? kinds.filter(function (k) { return k.length > AC1_CUT && k.indexOf(up(n)) === 0; }) : [], kind = whole.length === 1 ? whole[0] : up(n);
+      out[n] = all.filter(function (x) { return up(x) === kind; }).sort(function (a, b) { return sold[b] - sold[a] || (a < b ? -1 : 1); })[0];
+    });
+    return out;
+  }
+
   function ac1History(money, opts) {
     opts = opts || {};
     var view = str(opts.view || "years"), year = str(opts.year || "");
@@ -1539,10 +1629,11 @@
         return r;
       });
     } else {
-      var byType = view === "brands", names = byType ? money.types : money.groups, of = byType ? money.itemType : money.itemGroup, acc = {};
+      var byType = view === "brands", names = byType ? money.types : money.groups, of = byType ? money.itemType : money.itemGroup, acc = {}, called = byType ? brandNames(money) : null, also = {};
       money.rows.forEach(function (row) {
         if (!inYear(money.months[row.month])) return;
         var ix = of[row.item], key = ix === null ? "" : names[ix];
+        if (called && key && called[key] !== key) { (also[called[key]] = also[called[key]] || {})[key] = 1; key = called[key]; }
         var a = acc[key] = acc[key] || { sales: 0, cost4: 0, units: 0 };
         a.sales += row.sales; a.cost4 += row.cost4; a.units += row.sold;
       });
@@ -1551,7 +1642,7 @@
         var r = ac1Figures(k, k || AC1_BLANK[view], acc[k].sales, acc[k].cost4, acc[k].units);
         r.share = ratio(r.sales, periodSales);
         r.how = how("Margin = sales - cost; % = margin / sales; share = this " + (byType ? "brand" : "category") + "'s sales / the period's sales. " + AC1_COST_RULE,
-          marginSegs(r).concat([pctSeg("share", r.sales, periodSales, r.share)]));
+          marginSegs(r).concat([pctSeg("share", r.sales, periodSales, r.share)])) + (also[k] ? " Also spelt " + Object.keys(also[k]).sort().join(", ") + " in AC1." : "");
         return r;
       }).sort(function (a, b) { return b.sales - a.sales || (a.label < b.label ? -1 : a.label > b.label ? 1 : 0); });
     }
@@ -1672,12 +1763,12 @@
     dayNum: dayNum, dayIso: dayIso, monthLabel: monthLabel, comparePeriod: comparePeriod,
     filterOptions: filterOptions, selection: selection, selectionLabel: selectionLabel,
     parseItemDays: parseItemDays, parseMarginFeed: parseMarginFeed, reconcile: reconcile,
-    groupOptions: groupOptions, groupLabel: groupLabel, monthPeriod: monthPeriod, totals: totals, storeCompare: storeCompare, seasonOf: seasonOf, seasonList: seasonList, dataChecks: dataChecks, costMovedText: costMovedText,
+    groupOptions: groupOptions, groupLabel: groupLabel, monthPeriod: monthPeriod, totals: totals, storeCompare: storeCompare, seasonOf: seasonOf, seasonList: seasonList, dataChecks: dataChecks, giftPieces: giftPieces, costMovedText: costMovedText,
     homeTiles: homeTiles, channelGroupTable: channelGroupTable,
     budgetPace: budgetPace, targetPace: targetPace, monthlyReport: monthlyReport,
-    topSellerStock: topSellerStock, rowName: rowName, homeAlerts: homeAlerts, homeSummary: homeSummary, homeAttention: homeAttention, orderPlan: orderPlan,
+    topSellerStock: topSellerStock, sellerStock: sellerStock, soldOut: soldOut, rowName: rowName, homeAlerts: homeAlerts, homeSummary: homeSummary, homeAttention: homeAttention, orderPlan: orderPlan,
     parseAc1Money: parseAc1Money, ac1History: ac1History, ac1BesideAc2: ac1BesideAc2, feedSource: feedSource, financeWorkbooks: financeWorkbooks,
     reportTables: reportTables, reportSnapshot: reportSnapshot, parseSnapshot: parseSnapshot, reportDiff: reportDiff,
-    formatCents: formatCents, formatPct: formatPct, formatUnits: formatUnits, moneyDeltaText: moneyDeltaText, costDeltaText: costDeltaText
+    formatCents: formatCents, wholeDollars: wholeDollars, formatPct: formatPct, formatUnits: formatUnits, moneyDeltaText: moneyDeltaText, costDeltaText: costDeltaText
   };
 });

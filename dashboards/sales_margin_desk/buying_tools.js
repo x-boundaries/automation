@@ -35,10 +35,10 @@
  */
 (function (root, factory) {
   "use strict";
-  var api = factory();
-  if (typeof module === "object" && module.exports) module.exports = api;
+  var node = typeof module === "object" && module.exports, api = factory(node ? require("./top_sellers.js") : root.XBTopSellers);
+  if (node) module.exports = api;
   else root.XBBuyingTools = api;
-})(typeof self !== "undefined" ? self : this, function () {
+})(typeof self !== "undefined" ? self : this, function (TS) {
   "use strict";
 
   var EXCLUDE_CODES = ["DEFAULT ITEM"];
@@ -163,7 +163,7 @@
       if (EXCLUDE_CODES.indexOf(codeKey(code)) >= 0 || (IF.excluded !== undefined && r[IF.excluded] === true)) return;
       byCode[codeKey(code)] = {
         code: code, brand: get(r, "brand"), gender: get(r, "gender"), category: get(r, "category"),
-        size: get(r, "size") || get(r, "size_raw"), colour: get(r, "colour"),
+        size: TS.sizeOf(get(r, "size"), get(r, "size_raw")), colour: get(r, "colour"),
         styleCode: get(r, "style_code"), styleName: get(r, "style_name"),
         sizeOrder: IF.size_order !== undefined && typeof r[IF.size_order] === "number" ? r[IF.size_order] : null
       };
@@ -434,13 +434,14 @@
 
   // ---- Tool: sales clear speed
   // opts: {from, to (ISO days), channels, pools, level: style|colour|size|item, filter, sort: speed|units,
-  //        minDays, fewSales, lostWithinDays}
+  //        minDays, fewSales, lostWithinDays, keep(row): only the rows for which it is true}
   // The answer is worked out once per load and set of options (#292 row 144): Home and Clear speed ask for the same one at
   // every draw. It is kept with the stock state it came from, so a new load never meets an old answer.
   var speedKept = typeof WeakMap === "function" ? new WeakMap() : null;
   function salesClearSpeed(model, index, state, purchasing, opts) {
     opts = opts || {};
     if (!state) throw fail("stock_state_missing");
+    if (opts.keep) return clearSpeed(model, index, state, purchasing, opts);   // a rule has no key to keep its answer by
     var kept = speedKept && speedKept.get(state), key = JSON.stringify(opts);
     if (!kept || kept.model !== model || kept.index !== index || kept.purchasing !== purchasing) {
       kept = { model: model, index: index, purchasing: purchasing, by: {} };
@@ -521,7 +522,7 @@
     var rows = Object.keys(groups).map(function (gk) {
       var G = groups[gk], row = {
         key: G.key, label: G.label, items: G.items, units: G.units, returned: G.returned, giveaway: G.giveaway,
-        inStockDays: null, outDays: null, soldWhileOut: null, speed: null, sellOutDays: null, soldOutOn: null, lostDemand: false, signal: "",
+        inStockDays: null, outDays: null, soldWhileOut: null, speed: null, sellOutDays: null, soldOutOn: null, lostDemand: false, lostUnits: 0, signal: "",
         sellThrough: { sold: G.life, base: G.opening + G.received, pct: G.opening + G.received > 0 ? G.life / (G.opening + G.received) : null },
         qtyNow: G.qtyNow, onOrder: G.onOrder, flags: [], ranked: false, rank: null
       };
@@ -549,6 +550,7 @@
           var len = last.to - last.from + 1, outFor = state.closeDay - last.to;
           if (len <= lostWithin && sold > 0) {
             row.lostDemand = true;
+            row.lostUnits = sold;
             row.signal = "sold " + sold + " in " + len + " day" + (len === 1 ? "" : "s") + ", " +
               (outFor > 0 ? "out for " + outFor + " day" + (outFor === 1 ? "" : "s") : "sold out on the close day");
             if (last.from < model.dataFrom) row.flags.push("spell_before_sales_file");
@@ -570,6 +572,7 @@
       return row;
     });
 
+    if (opts.keep) rows = rows.filter(opts.keep);   // ranks, counts and totals are then of these rows only
     var sort = opts.sort || "speed";
     if (sort !== "speed" && sort !== "units") throw fail("sort", sort);
     var cmp = function (a, b) {
