@@ -2,7 +2,7 @@
 
 Every alert, report and notice the automations send through n8n, and the two emails of the heartbeat watch script, share one look (owner decisions INT-AUT325-003 and INT-AUT325-004). This page says what it is, where it is made and how to put a change live.
 
-**Live since 26 Dec 2026** in both n8n senders and the heartbeat script, with every follow-up of that day. The second try for a lost connection waits for [its live steps](#live-steps), D7 and D8. EnergyGrid's bill emails have the same look, [from a workflow of their own](#energygrid).
+**Live since 26 Dec 2026** in both n8n senders and the heartbeat script, with every follow-up of that day. The second try for a lost connection is live in both senders since 27 Dec 2026 ([D7 and D8](#live-steps)). EnergyGrid's bill emails have the same look, [from a workflow of their own](#energygrid).
 
 ## What the reader sees
 
@@ -41,7 +41,7 @@ A calling workflow needs no change. When it sends no `report`, the shared code d
 | `What to do: docs/...`, `Code: ...`, `Execution: ...` | Small print |
 | Any other sentence | A `Details` row |
 
-A long line without an end mark goes on in the next line. A folder path or number after a colon ends its line, so it can be copied as it stands (from step D7 on).
+A long line without an end mark goes on in the next line. A folder path or number after a colon ends its line, so it can be copied as it stands. A name with a word after the number (`2027 Example`) looks like a sentence that goes on: the caller puts an empty line after it, as the two bill intakes do.
 
 An `ERROR` or `WARN` alert without a `Next:` line says "Forward this email to Claude."
 
@@ -74,7 +74,7 @@ n8n runs Code steps in a separate task runner. When that is busy or down, n8n do
 
 ## When Gmail cannot be reached
 
-Both senders try again only when **no connection to Gmail was made**, because then nothing can have been sent (from steps D7 and D8 on). Every other failure is final, so one call never sends an email twice.
+Both senders try again only when **no connection to Gmail was made**, because then nothing can have been sent. Every other failure is final, so one call never sends an email twice.
 
 **An email can still come twice after `no_answer`:** Gmail may have taken it, but the caller hears `send_failed` and may call again later. That was so before the second try too. For an alert, twice is better than never.
 
@@ -97,7 +97,8 @@ The bill emails (`energygrid_owner_email`) go through a workflow of their own. I
 
 - **From when:** the new look and [subjects](email_subjects.md#energygrid) are live since 26 Dec 2026, 16:04 SGT. Not seen yet: the first real bill email in the new look.
 - **After a change of the drawing code:** EnergyGrid takes it over in a pull request of its own, because EnergyGrid files never share one with other work: `python tests/test_energygrid_owner_email_workflow.py --write-design`. Until then EnergyGrid's emails keep the drawing code they have and still go out. Its CI check `synthetic-windows (rest)` is red meanwhile on every pull request that starts it, also one that changes only `README.md` or `n8n-workflows/README.md`. So take it over at once.
-- **One step behind now:** the copy lacks the rule that a folder path ends its line. No EnergyGrid email has such a line. The next EnergyGrid pull request takes it over.
+- **The generator says so too:** it names that command as long as EnergyGrid's copy differs from the shared code.
+- **In step now:** since 27 Dec 2026, 17:35 SGT, n8n runs the same drawing code for EnergyGrid as `XB Ops Alert Email`. Each later take-over needs a live step like that one: section 11.2 of [EnergyGrid's runbook](../energygrid-bill-downloader/docs/native_daily_claude_free.md).
 
 ## Live steps
 
@@ -118,31 +119,33 @@ Avoid 07:00 to 09:30 and the quarter hours. Use the local API only, and keep eve
 - [x] **D4, `XB Ops Alert Email`:** 17:48. It also accepts the marketplace job's `NET-SALES` alerts since then.
 - [x] **D5, `XB Accounts Notice Email`:** 17:54. It also accepts the weekly restock email since then, in test only: `RESTOCK_WEEKLY` is not in `live_kinds`.
 
-**Next: a second try when no connection to Gmail was made, and a folder path that ends where it ends.** Do D7 and check it before D8. No calling workflow changes.
+**Done, 27 Dec 2026: a second try when no connection to Gmail was made, and a folder path that ends where it ends.** No calling workflow changed. The steps stay here for the next change of a sender.
 
-- [ ] **Before D7, the callers' time limits:** read `timeout_seconds` (the number only) in the live settings of each server job below that is switched on. Read only.
+- [ ] **The callers' time limits:** nearly done. Every one on record is 10 or more (27 Dec 2026). Not on record: the `alert` and `summary` of the AR/AP export. A job that is switched on later is read then. Read `timeout_seconds` (the number only) in the live settings of each server job below that is switched on. Read only.
   - **On the AutoCount server:** the stock export (`alert`), the AR/AP export (`alert`, `summary`, `reminder`), the sales extract (`alert`), the member discount check (`alert`), the XT till status (`alert`), the member sync (`send`, in its daily summary and its error alert).
-  - **On the server PC:** the daily health check, the sales reports, the stock issue and restock emails (`send`), the marketplace job (`email`).
+  - **On the server PC:** the daily health check, the sales reports, the stock issue and restock emails (`send`), the marketplace job (`email`), the courier statement job (`alert`; without the setting its code waits 20).
   - **Pass:** every one is 10 or more. With less, a job can give up while the second try still goes out, and the same alert can come twice. Then set that job to 10 first, as a step of its own with its own OK.
 
-- [ ] **D7, `XB Ops Alert Email`:**
+- [x] **D7, `XB Ops Alert Email`:** 15:26. Both trials passed, and a hand run of `XB Heartbeat` sent one email at 15:32. Not seen yet: a lost connection followed by a send that works.
   1. **Back up:** full GET, its sha256, `active`, `versionId` and `activeVersionId`.
-  2. **Drift check:** compare it step by step with the export at `2a2ed83`. Only the recipient (in **Render Email** and **Choose Message**), the table id and the Gmail credential may differ. The live workflow setting `binaryMode` (`separate`), which the export does not have, is expected too. Anything else stops the step.
+  2. **Drift check:** compare it step by step with the export that is live (`2a2ed83` before D7 and D8, `68fd234` since then). Only the recipient (in **Render Email** and **Choose Message**), the table id and the Gmail credential may differ. The live workflow setting `binaryMode` (`separate`), which the export does not have, is expected too. n8n also gives **Wait Before Next Try** a `webhookId` of its own when it saves the workflow; it is expected in the read-back, and nothing uses it, because the step waits for a time. Anything else stops the step.
   3. **Prepare:** the merged export with the live values put in: the setting `binaryMode`, the table id in the four Data Table steps, the credential on **Send Alert Email**, and the recipient in **Render Email** (`RECIPIENT`) and **Choose Message** (`To:`). Compare each with the backup by sha256. No `REPLACE_WITH_` may be left outside the notes.
   4. **Try the fault on a copy first:** import the prepared workflow as `XB Ops Alert Email - Trial`, not published. In the copy change the address in **Send Alert Email** to `https://gmail.invalid/` and switch **Log Send Failed** off. Keep the credential, so the copy takes the same way as a real send. No email and no token can leave it: a name that ends in `.invalid` never exists, so no connection is made. Pick the copy by its id, because an older archived one has the same name. Run it twice from the editor, with made-up alerts:
-     - **As a server job:** `COURIER`, `WARN`, key `trial:1`. It ends in under 10 seconds.
+     - **As a server job:** `COURIER`, `WARN`, key `trial:1`, short `trial:1` (one word: with a space the sender refuses the alert, and the trial proves nothing). It ends in under 10 seconds.
      - **As the heartbeat:** `HEALTH`, `INFO`, key `heartbeat`, short `OK <today as YYYY-MM-DD>`, one line, no report. It takes about a minute.
      - **Pass, both times:** **Send Alert Email** ran three times, **Wait Before Next Try** twice, and the last answer is `send_failed` with `no_connection`. Then archive the copy.
   5. **Change:** `PUT` only if `versionId` is still the same, then `POST .../activate` at once: in n8n 3.6.4 the `PUT` alone already goes live.
-  6. **Read back:** `active` is true, `activeVersionId` equals the new `versionId`, and the live workflow equals the prepared one. New: **Try Sending Again**, **Wait Before Next Try**. Changed: **Classify Send Error**, **Render Email** (the drawing code) and the notes. `binaryMode` is still `separate`.
+  6. **Read back:** `active` is true, `activeVersionId` equals the new `versionId`, and the live workflow equals the prepared one, apart from that `webhookId`. New: **Try Sending Again**, **Wait Before Next Try**. Changed: **Classify Send Error**, **Render Email** (the drawing code) and the notes. `binaryMode` is still `separate`.
   7. **Proof:** run `XB Heartbeat` once by hand. One email arrives in the usual look, and `xb_alert_email_log` has one new `sent` row with an empty code. The next morning, look for the 07:00 email itself, by its time.
-- [ ] **D8, `XB Accounts Notice Email`:** parts 1, 2, 3, 5 and 6 as in D7, without a trial: the same steps decide there.
+- [x] **D8, `XB Accounts Notice Email`:** 15:34. No test notice was sent; the next real notice is the proof. Parts 1, 2, 3, 5 and 6 as in D7, without a trial: the same steps decide there.
   - **Prepare:** every value of **Notice Settings** stays as it is live. The table id goes into five Data Table steps, the credential on **Send Notice Email**.
   - **Proof:** the next real notice, on time, with one `sent` row and an empty code.
 - [ ] **D6, optional, the heartbeat script:** its copy of the design changed, but its two emails look the same. Take it over with the next change of that script.
 
-D7 and D8 do not depend on each other.
-
 **Undo of D7 or D8:** if nobody changed that workflow since, put its backup back (`PUT`, then `POST .../activate`) and read it back. If somebody did, take out only what the step brought. Without the second try a moment without a connection loses that email again. Emails already sent stay as they are.
 
 **Undo of D4 or D5:** the same, with the backup of 26 Dec 2026. A workflow that sends `NET-SALES` alerts or restock emails must be switched off first, because the older sender refuses them.
+
+**Next:**
+
+- [ ] **D9, the folder alert of the two bill intakes:** an empty line after the folder name, in **Build Waiting Alert**. Both intakes are switched off in n8n and wait for a larger update; this goes with it. Backup, drift check, update, read-back and undo: [SIMBA](simba_invoice_intake.md#live-update-to-this-version), [Town Council](town_council_notice_intake.md#live-update-to-this-version). The senders do not change.
