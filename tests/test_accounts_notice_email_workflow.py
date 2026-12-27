@@ -57,6 +57,7 @@ ALLOWED_TYPES = {
     "n8n-nodes-base.dataTable",
     "n8n-nodes-base.httpRequest",
     "n8n-nodes-base.set",
+    "n8n-nodes-base.wait",
     "n8n-nodes-base.stickyNote",
 }
 EXPECTED_EDGES = {
@@ -83,7 +84,10 @@ EXPECTED_EDGES = {
     (GMAIL, 0, "Log Notice Sent"),
     (GMAIL, 1, "Classify Send Error"),
     ("Log Notice Sent", 0, "Return Sent"),
-    ("Classify Send Error", 0, "Log Send Failed"),
+    ("Classify Send Error", 0, "Try Sending Again"),
+    ("Try Sending Again", 0, "Wait Before Next Try"),
+    ("Try Sending Again", 1, "Log Send Failed"),
+    ("Wait Before Next Try", 0, GMAIL),
     ("Log Send Failed", 0, "Return Send Failed"),
     ("Log Not Sent", 0, "Return Not Sent"),
 }
@@ -360,9 +364,9 @@ class AccountsNoticeEmailShapeTests(unittest.TestCase):
         # A rejected request can never reach Gmail or the log; one with no result at all never reaches Gmail.
         self.assertEqual({t for s, _, t in edges if s == "Return Rejected" or (s, _) == ("Request Was Refused", 0)}, {"Return Rejected"})
         self.assertEqual(reachable(edges, "Log Not Handled"), {"Return Internal Error"})
-        # Gmail is reached only through the decision's "send" branch, then Render Email.
+        # Gmail is reached only through the decision's "send" branch, then Render Email; again only after "no connection".
         self.assertEqual([(s, i) for s, i, t in edges if t == RENDER], [("Send It", 0)])
-        self.assertEqual([(s, i) for s, i, t in edges if t == GMAIL], [("Email Was Written", 0)])
+        self.assertEqual([(s, i) for s, i, t in edges if t == GMAIL], [("Email Was Written", 0), ("Wait Before Next Try", 0)])
         send_it = self.nodes["Send It"]["parameters"]["conditions"]["conditions"]
         self.assertEqual([(c["leftValue"], c["rightValue"]) for c in send_it], [("={{ $json.send === true }}", True)])
         valid = self.nodes["Request Is Valid"]["parameters"]["conditions"]["conditions"]
@@ -1080,14 +1084,16 @@ class AccountsNoticeEmailCodeTests(unittest.TestCase):
         body = expression[4:-3]
         script = "const out = [];\n" + "".join(
             "out.push(((json) => { const $json = json; return %s; })(%s));\n" % (body, json.dumps(case))
-            for case in ({"error": "Quota exceeded 429 for user ops@example.com"},
+            for case in ({"error": "Request failed with status code 429 for user ops@example.com"},
                          {"error": {"httpCode": "503", "message": "Backend Error"}},
                          {"error": {"message": "Invalid To header for director@example.com"}},
+                         {"error": {"httpCode": "EAI_AGAIN", "message": "The DNS server returned an error, perhaps the server is offline"}},
+                         {"error": {"httpCode": "ECONNRESET", "message": "The connection to the server was closed unexpectedly"}},
                          {}))
         script += "process.stdout.write(JSON.stringify(out));"
         done = subprocess.run([shutil.which("node"), "-e", script], capture_output=True, text=True, timeout=60)
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual(json.loads(done.stdout), ["http_429", "http_503", "gmail_error", "gmail_error"])
+        self.assertEqual(json.loads(done.stdout), ["http_429", "http_503", "gmail_error", "no_connection", "no_answer", "gmail_error"])
 
 
 if __name__ == "__main__":
