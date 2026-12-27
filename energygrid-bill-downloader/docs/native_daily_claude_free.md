@@ -59,7 +59,7 @@ Refusals at load (closed shape, nothing coerced):
   other value in every config, with or without `daily`.
 - Both streams must name the **same** Drive folder (the owner's flat folder). Drive Verify lists one fixed folder.
 - `verify_window_minutes` 1..60, `verify_poll_seconds` 15..300, `run_deadline_minutes` 10..150 and the
-  window must fit inside the deadline. With an 11:30 start the run ends before 12:45, well before the
+  window must fit inside the deadline. With an 11:30 start the run ends at about 12:45 at the latest, well before the
   monitor's 14:00 SGT deadline.
 - `header_name` matches `X-[A-Za-z0-9-]{1,60}`; `port` 1..65535; paths are absolute, local and outside the
   checkout, as for every other native path.
@@ -351,8 +351,9 @@ An upload waits when its file is written to the synced folder, but Drive does no
 - **What to do after that email:** look for the file in the Drive folder and at Drive for desktop on the server PC. Never
   upload or copy the bill by hand: a second file with the same name stops the check until one of them is gone.
 - **If that email cannot go out,** the report is held back with `EG_DAILY_FAILURE_NOTICE_UNDELIVERED` (above).
-- **Two stuck uploads take two windows** (40 minutes with the settings above), so keep `run_deadline_minutes` longer than
-  two windows. A run that reaches its deadline holds its report back.
+- **Two stuck uploads take two windows** (40 minutes with the settings above), and up to four when a newer bill waits
+  behind each of them. Keep `run_deadline_minutes` longer than two windows. A run that reaches its deadline holds its report
+  back, and the next run goes on.
 
 ## 6. Non-public webhooks (C7)
 
@@ -586,7 +587,8 @@ From here on, recovery is native-only fix-forward (section 9.2); the old route i
 
 The installed and the new Core send the same request, and the older and the newer Owner Email workflow accept it, so the
 workflow and the Core can change in either order. Never change either from 11:00 SGT until the run of the day has ended
-(12:45 at the latest): a bill email that meets the workflow while it is being replaced can be refused, and is then never sent.
+(about 12:45 when it started at 11:30; later when the PC was off at that time): a bill email that meets the workflow
+while it is being replaced can be refused, and is then never sent.
 
 ### 11.1 The owner email in the shared design (live since 26 Dec 2026, 16:04 SGT)
 
@@ -625,8 +627,9 @@ Still to come: the first real bill email with it (section 11.1 names the proof).
 **Undo:** `python C:/XB/backups/n8n/244-draw-email-20261227/tools/draw.py undo` puts the version of 26 Dec 2026 back
 (`f26a18b9...`). It has not been tried.
 
-**This command does not look at the clock.** Never use it from 11:00 SGT until the run of the day has ended (12:45 at the
-latest): a bill email that meets the workflow while it is being replaced can be refused, and is then never sent.
+**This command does not look at the clock.** Never use it from 11:00 SGT until the run of the day has ended (about 12:45
+when it started at 11:30; later when the PC was off at that time): a bill email that meets the workflow while it is being
+replaced can be refused, and is then never sent.
 
 The backup of section 11.1 is older: it brings back the plain email.
 
@@ -642,8 +645,9 @@ The backup of section 11.1 is older: it brings back the plain email.
 - A stuck upload no longer hides the other bill type's, and the owner hears of it once, after the check instead of before
   it ([an upload that waits](#an-upload-that-waits)).
 
-All of it is one install, beside the copy in use (`83a0762`). It needs the owner's OK. Never do it from 11:00 SGT until the
-run of the day has ended.
+All of it is one install, beside the copy in use (`83a0762`). It needs the owner's OK. Steps 2 and 4 and the
+undo need an administrator window; the owner accepts the Windows prompt. Never do it from 11:00 SGT until the run of the day
+has ended.
 
 1. **Before:** the task `\XB\EnergyGrid Daily Bills Native` is not running. Note the SHA-256 of the installed `egdaily.ps1`
    and keep a copy of that file.

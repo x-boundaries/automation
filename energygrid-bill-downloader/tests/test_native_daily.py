@@ -15,6 +15,7 @@ import tempfile
 import unittest
 from datetime import datetime
 from pathlib import Path
+from unittest import mock
 
 from energygrid_bill_downloader import n8n_loopback as loopback
 from energygrid_bill_downloader import native_bridge as bridge
@@ -406,6 +407,26 @@ class WaitingUploadTests(DailyBase):
         self.without_sha.discard(self.TN_NAME)
         _result, steps = self.day()
         self.assertEqual({("drive-await", "DUPLICATE_NAME", EB), ("drive-record", "VERIFIED", TN)}, set(steps))
+
+    def test_a_run_stopped_by_another_command_before_its_look_holds_its_report_back(self) -> None:
+        """PR 757 G2 L1: the uploads were not looked at and nobody was told, so the day must not count as good."""
+        self.without_sha.update((self.EB_NAME, self.TN_NAME))
+        self.day()
+        real = bridge.next_step
+
+        def while_another_command_is_busy(state, cfg, **kwargs):
+            with StateV4Store(self.db) as other:
+                other.acquire_lease("native-bridge", now_ms=kwargs["now_ms"], ttl_ms=60_000)
+                try:
+                    return real(state, cfg, **kwargs)
+                finally:
+                    other.release_lease("native-bridge")
+        with mock.patch.object(bridge, "next_step", while_another_command_is_busy):
+            result, steps = self.day()
+        self.assertEqual(([], []), (steps, self.n8n.sent), "no look and no email on this day")
+        self.assertEqual((daily.WITHHELD, ["EG_DAILY_CORE_REFUSED"]), (result["monitor_report"], result["withheld_reasons"]))
+        result, steps = self.day()
+        self.assertEqual((daily.SUBMIT, 2, 2), (result["monitor_report"], len(steps), len(self.n8n.failures())))
 
 
 class TurnOrderTests(DailyBase):

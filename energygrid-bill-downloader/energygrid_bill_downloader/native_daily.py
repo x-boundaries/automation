@@ -249,9 +249,9 @@ class DailyRun:
             elif outcome == "HOLD":
                 self.note("next", "HOLD", stream=step.get("stream"), support_ref=step.get("support_ref"))
             else:
-                # IDLE, CEILING_REACHED, NOTIFY_CEILING_REACHED, a refusal: stop this run.
+                # IDLE, CEILING_REACHED, NOTIFY_CEILING_REACHED, a refusal, another command at work: stop this run.
                 self.note("next", outcome, stream=step.get("stream"), support_ref=step.get("support_ref"))
-                if outcome == "REFUSED" or step.get("exit_code") == bridge.EXIT_REFUSED:
+                if outcome in ("REFUSED", "RUN_IN_PROGRESS") or step.get("exit_code") == bridge.EXIT_REFUSED:
                     self.withhold("EG_DAILY_CORE_REFUSED")
                 return
         self.withhold("EG_DAILY_STEP_LIMIT_REACHED")
