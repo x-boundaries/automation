@@ -5,10 +5,11 @@ known payable that the invoice reader filed, gets one row in a private Google Sh
 AutoCount server key it as a Purchase Invoice. The poster's answer comes back into the same row. Nothing is ever
 posted without a tick, and this lane never touches AutoCount itself.
 
-Status (24 Dec 2026): **set up, off**. In n8n, Add Row and Save Queue File are published (they run only when called);
-Sync, Daily Notices and Refresh Lists are switched off. Those three equal the merged exports of 26 Dec 2026; the published
-Add Row is still version 1 with three newer Drive steps ([its step](#a-step-n8n-cannot-run-update-the-live-add-row)), and
-Save Queue File is behind too ([its step](#a-step-n8n-cannot-run-update-the-live-save-queue-file-and-sync)). The Sheet (with its version 2 tabs) and the queue folders are in
+Status (27 Dec 2026): **set up, off**. In n8n, Add Row and Save Queue File are published (they run only when called);
+Sync, Daily Notices and Refresh Lists are switched off. Save Queue File is in its current version since 27 Dec 2026, 14:55. The
+published Add Row is still version 1 with three newer Drive steps ([its step](#a-step-n8n-cannot-run-update-the-live-add-row)).
+Refresh Lists equals the merged export and only has to be switched on (the same step). Sync and Daily Notices equalled the merged
+exports of 26 Dec 2026. The Sheet (with its version 2 tabs) and the queue folders are in
 the company shared drive since 24 Dec 2026, where a made-up bill passed the whole flow in dry run. The approval page is
 live in the shared dashboard design, with the supplier table, since 24 Dec 2026. No real bill has gone through. In this repository: five inactive n8n exports (v2 adds `AP Approvals - Refresh Lists` and the bill rows; its
 own live steps are under [v2: supplier bills](#v2-supplier-bills)), a change to the consignment check (switched off by its
