@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -111,11 +112,87 @@ namespace XbApFake {
     public OddPI() { DataTableMaster = new DataTable(); DataTableMaster.Columns.Add("RefNo2", typeof(string)); DataTableMaster.Rows.Add(DataTableMaster.NewRow()); }
     public void PartialTransfer(TransferFrom transferFrom, string transferFromDocNo, string itemCode, string uom, decimal qty, decimal focQty, long fromDocDtlKey, bool mystery) { }
   }
+  // AutoCount's own number and text types: they take a plain value, and are not one.
+  public struct DBNumber {
+    private readonly decimal v; private DBNumber(decimal value) { v = value; }
+    public static implicit operator DBNumber(decimal value) { return new DBNumber(value); }
+    public static implicit operator decimal(DBNumber value) { return value.v; }
+  }
+  public struct DBText {
+    private readonly string v; private DBText(string value) { v = value; }
+    public static implicit operator DBText(string value) { return new DBText(value); }
+    public static implicit operator string(DBText value) { return value.v; }
+    public override string ToString() { return v; }
+  }
+  // One added line of a purchase invoice (AddDetail). As AutoCount does, setting the item fills in the item's own values.
+  public class StockDetail {
+    private readonly StockPI doc; private readonly DataRow row;
+    public StockDetail(StockPI owner, DataRow newRow) { doc = owner; row = newRow; }
+    public DBText ItemCode { set { row["ItemCode"] = (string)value; row["UOM"] = "BOX"; row["Qty"] = 1m; row["UnitPrice"] = 99m; row["TaxCode"] = doc.Mode == "stock_item_tax" ? (object)"ZR" : DBNull.Value; doc.Total(); } }
+    public DBText UOM { set { row["UOM"] = (string)value; row["UnitPrice"] = 98m; doc.Total(); } }
+    public DBNumber Qty { set { row["Qty"] = (decimal)value; doc.Total(); } }
+    public DBNumber UnitPrice { set { row["UnitPrice"] = doc.Mode == "stock_charge_price" ? 7m : (decimal)value; doc.Total(); } }
+    public DBText TaxCode { set { row["TaxCode"] = string.IsNullOrEmpty((string)value) ? (object)DBNull.Value : (string)value; doc.Total(); } }
+  }
+  // A purchase invoice made from goods receipts. Its figures are in the master row, worked out as lines come in.
+  public class StockPI {
+    public string Mode;
+    public DBText CreditorCode { get { return (string)M["CreditorCode"]; } set { M["CreditorCode"] = (string)value; M["CurrencyCode"] = "EUR"; M["CurrencyRate"] = 1.5m; M["InclusiveTax"] = "T"; } }
+    public DateTime DocDate { get; set; }
+    public DBText SupplierInvoiceNo { get; set; }
+    public DBText Description { get; set; }
+    public DBText CurrencyCode { set { M["CurrencyCode"] = (string)value; M["CurrencyRate"] = 1.44m; } }
+    public DBNumber CurrencyRate { set { M["CurrencyRate"] = (decimal)value; } }
+    public bool InclusiveTax { set { M["InclusiveTax"] = value ? "T" : "F"; } }
+    public string DocNo { get; set; }
+    public long DocKey { get; set; }
+    public DataTable DataTableMaster { get; private set; }
+    public DataTable DataTableDetail { get; private set; }
+    private DataRow M { get { return DataTableMaster.Rows[0]; } }
+    public StockPI(string mode) {
+      Mode = mode; DocNo = "<<New>>";
+      DataTableMaster = new DataTable();
+      foreach (string c in new[] { "RefNo2", "CreditorCode", "CurrencyCode", "InclusiveTax" }) { DataTableMaster.Columns.Add(c, typeof(string)); }
+      foreach (string c in new[] { "CurrencyRate", "Tax", "FinalTotal" }) { if (mode != "stock_no_figures" || c != "Tax") { DataTableMaster.Columns.Add(c, typeof(decimal)); } }
+      DataTableMaster.Rows.Add(DataTableMaster.NewRow());
+      DataTableDetail = new DataTable();
+      foreach (string c in new[] { "ItemCode", "UOM", "TaxCode", "FromDocType", "FromDocNo" }) { DataTableDetail.Columns.Add(c, typeof(string)); }
+      DataTableDetail.Columns.Add("Qty", typeof(decimal)); DataTableDetail.Columns.Add("UnitPrice", typeof(decimal)); DataTableDetail.Columns.Add("FromDocDtlKey", typeof(long));
+    }
+    public void Total() {
+      decimal sum = 0m, tax = 0m; bool inclusive = (string)M["InclusiveTax"] == "T";
+      foreach (DataRow r in DataTableDetail.Rows) {
+        if (r["Qty"] == DBNull.Value || r["UnitPrice"] == DBNull.Value) { continue; }
+        decimal amount = Math.Round((decimal)r["Qty"] * (decimal)r["UnitPrice"], 2, MidpointRounding.AwayFromZero); sum += amount;
+        if (r["TaxCode"] != DBNull.Value) { tax += Math.Round(inclusive ? amount * 9m / 109m : amount * 0.09m, 2, MidpointRounding.AwayFromZero); }
+      }
+      if (Mode == "stock_tax_off") { tax += 0.06m; }
+      if (Mode == "stock_tax_within") { tax += 0.05m; }
+      if (Mode != "stock_no_figures") { M["Tax"] = tax; }
+      M["FinalTotal"] = sum + (inclusive ? 0m : tax) + (Mode == "stock_total_off" ? 0.06m : Mode == "stock_total_within" ? 0.05m : 0m);
+    }
+    public void PartialTransfer(TransferFrom transferFrom, string transferFromDocNo, string itemCode, string uom, decimal qty, decimal focQty, long fromDocDtlKey) {
+      if (transferFrom != TransferFrom.GoodsReceiveNote || transferFromDocNo != "GR-EX01" || focQty != 0m) { throw new WrongOverloadException(); }
+      DataRow r = DataTableDetail.NewRow();
+      r["ItemCode"] = itemCode; r["UOM"] = uom; r["Qty"] = qty; r["UnitPrice"] = fromDocDtlKey % 2 == 1 ? 12.5m : 3.25m;
+      r["TaxCode"] = Mode.StartsWith("stock_gst") ? (object)"TX" : DBNull.Value;
+      r["FromDocType"] = Mode == "stock_not_from_receipt" ? "PO" : "GR"; r["FromDocNo"] = transferFromDocNo;
+      DataTableDetail.Rows.Add(r);
+      if (Mode == "stock_gst_tick_lost") { M["InclusiveTax"] = "F"; }
+      if (Mode == "stock_rate_reset") { M["CurrencyRate"] = 1.36m; }
+      if (Mode == "stock_currency_reset") { M["CurrencyCode"] = "EUR"; }
+      Total();
+    }
+    public StockDetail AddDetail() { DataRow r = DataTableDetail.NewRow(); DataTableDetail.Rows.Add(r); return new StockDetail(this, r); }
+    public void Save() { DocNo = "PI-EX901"; DocKey = 901; }
+    public void Save(bool saveAsDraft) { throw new WrongOverloadException(); }
+  }
   public class FakeCommand {
     public string Mode;
     public FakeCommand(string mode) { Mode = mode; }
     public object AddNew() {
       if (Mode == "odd") { return new OddPI(); }
+      if (Mode.StartsWith("stock_")) { return new StockPI(Mode); }
       if (Mode == "no_doc") { return null; }
       if (Mode == "load_failed") { throw new System.IO.FileLoadException("vendor text", "Example.Dependency, Version=1.2.3.4, Culture=neutral, PublicKeyToken=null", new InvalidOperationException("inner vendor text")); }
       if (Mode == "load_failed_path") { throw new System.IO.FileLoadException("vendor text", "file:///C:/Users/someone/AppData/Example.Dependency.dll"); }
@@ -167,6 +244,17 @@ def post_payload(**over) -> dict:
              "ref_no2": ap.marker_for("consign-ex000001"), "description": "Consignment invoice (auto)", "from_doc_type": "PG",
              "lines": [{"pc_doc_key": 1, "pc_doc_no": "PC-EX01", "pc_dtl_key": 11, "item_code": "ITEMA01", "uom": "UNIT", "qty": "2", "unit_price": "10.00"},
                        {"pc_doc_key": 1, "pc_doc_no": "PC-EX01", "pc_dtl_key": 12, "item_code": "ITEMB02", "uom": "UNIT", "qty": "5", "unit_price": "4.50"}]}
+    value.update(over)
+    return value
+
+
+def stock_payload(figures: dict | None = None, **over) -> dict:
+    value = {"book": "AED_TESTINGAPI", "creditor_code": "400-S001", "doc_date": "2027-01-05", "supplier_invoice_no": "EX-70001",
+             "ref_no2": ap.marker_for("sb-ex0000000001"), "description": "Supplier invoice (auto)", "from_doc_type": "GR",
+             "lines": [{"pc_doc_key": 501, "pc_doc_no": "GR-EX01", "pc_dtl_key": 5011, "item_code": "ITEMS01", "uom": "UNIT", "qty": "4", "unit_price": "12.5"},
+                       {"pc_doc_key": 501, "pc_doc_no": "GR-EX01", "pc_dtl_key": 5012, "item_code": "ITEMS02", "uom": "UNIT", "qty": "10", "unit_price": "3.25"}],
+             "figures": {"currency": "USD", "rate": "1.35", "inclusive": False, "tax_code": "", "tax_total": "0", "total": "90.5", "limit": "0.05",
+                         "charges": [{"item_code": "X-FREIGHT", "uom": "UNIT", "amount": "8"}], **(figures or {})}}
     value.update(over)
     return value
 
@@ -355,6 +443,71 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual((code, out["error"]), (1, "post_request_invalid"))
         self.assertFalse(self.claim().exists())
 
+    def test_a_stock_bill_is_made_from_its_receipt_lines_with_its_own_figures(self):
+        # The stand-in fills in the supplier's currency, rate and GST tick, and the item's price and unit, as AutoCount does: the bill's values must win.
+        code, out = self.harness("stock_ok", "post", request(self.fence, stock_payload()))
+        self.assertEqual((code, out), (0, {"ok": True, "doc_no": "PI-EX901", "doc_key": 901}))
+        self.assertTrue(self.claim().exists())
+        row = {"plan_line": None, "from_doc_dtl_key": None, "filled": ["FromDocType", "FromDocNo"], "numbers": {}, "from_doc_type": "GR", "empty": ["FromDocDtlKey"]}
+        charge = dict(row, from_doc_type=None, filled=[], empty=["FromDocType", "FromDocNo", "FromDocDtlKey"])
+        code, out = self.harness("stock_item_tax", "preview", {"assembly_pins": {}, "payload": stock_payload()})
+        self.assertEqual((code, out), (0, {
+            "ok": True, "header_ok": True, "problem": None, "rows_expected": 3, "rows_found": 3, "source_columns": ["FromDocType", "FromDocNo", "FromDocDtlKey"],
+            "rows": [dict(row, row=1, item_last3="S01", qty="4", unit_price="12.5"), dict(row, row=2, item_last3="S02", qty="10", unit_price="3.25"),
+                     dict(charge, row=3, item_last3="GHT", qty="1", unit_price="8")],
+            "figures": {"CurrencyCode": "USD", "CurrencyRate": "1.35", "InclusiveTax": "F", "Tax": "0", "FinalTotal": "90.5"}}))
+        self.assertEqual(ap.preview_report(out)["figures"], out["figures"])
+
+    def test_a_stock_bill_with_gst_included_or_added(self):
+        for figures, seen in (({"inclusive": True, "tax_code": "TX", "tax_total": "7.47"}, ("T", "7.47", "90.5")),
+                              ({"tax_code": "TX", "tax_total": "8.15", "total": "98.65"}, ("F", "8.15", "98.65"))):
+            with self.subTest(figures=figures):
+                _code, out = self.harness("stock_gst", "preview", {"assembly_pins": {}, "payload": stock_payload(figures)})
+                self.assertEqual((out["ok"], out["problem"]), (True, None))
+                self.assertEqual(tuple(out["figures"][name] for name in ("InclusiveTax", "Tax", "FinalTotal")), seen)
+
+    def test_a_stock_bill_that_autocount_makes_differently_is_never_saved(self):
+        gst = {"inclusive": True, "tax_code": "TX", "tax_total": "7.47"}
+        cases = [("stock_gst_tick_lost", gst, "InclusiveTax", None), ("stock_rate_reset", {}, "CurrencyRate", None), ("stock_currency_reset", {}, "CurrencyCode", None),
+                 ("stock_tax_off", {}, "Tax", None), ("stock_total_off", {}, "FinalTotal", None), ("stock_tax_within", {}, "Tax", None),
+                 ("stock_gst", {}, "TaxCode", "1"), ("stock_ok", gst, "TaxCode", "1"), ("stock_not_from_receipt", {}, "FromDocType", "1"),
+                 ("stock_charge_price", {}, "UnitPrice", "3"), ("stock_ok", {"total": "90.56"}, "FinalTotal", None)]
+        for mode, figures, field, line in cases:
+            with self.subTest(mode=mode, field=field):
+                code, out = self.harness(mode, "post", request(self.fence, stock_payload(figures)))
+                want = {"error": "transfer_result_mismatch", "stage": "before_save", "step": "Bridge.CheckTransfer", "check_field": field, "check_problem": "differs"}
+                self.assertEqual((code, out), (1, {**want, **({"check_line": line} if line else {})}))
+                self.assertEqual(ap.bridge_detail(out).get("check_field"), field)
+                self.assertFalse(self.claim().exists())
+        # exactly at the limit is within it, and a table without the figures is no reason to guess
+        self.assertEqual(self.harness("stock_total_within", "post", request(self.fence, stock_payload()))[0], 0)
+        self.fence = "fence-" + "b" * 32
+        self.assertEqual(self.harness("stock_no_figures", "post", request(self.fence, stock_payload()))[1]["error"], "sdk_surface_figures_unknown")
+        self.assertFalse(self.claim().exists())
+
+    def test_a_malformed_stock_request_is_refused(self):
+        charge = {"item_code": "X-FREIGHT", "uom": "UNIT", "amount": "8"}
+        without = {k: v for k, v in stock_payload().items() if k != "figures"}
+        cases = [without, {**post_payload(), "figures": stock_payload()["figures"]}, stock_payload(figures=None, from_doc_type="PO"), stock_payload({"x": 1}),
+                 stock_payload({"tax_code": "ZR"}), stock_payload({"currency": "usd"}), stock_payload({"rate": "0"}), stock_payload({"rate": "-1"}),
+                 stock_payload({"inclusive": "false"}), stock_payload({"total": "0"}), stock_payload({"limit": "5.01"}), stock_payload({"tax_total": "-1"}),
+                 stock_payload({"charges": [dict(charge, amount="-8")]}), stock_payload({"charges": [dict(charge, item_code=" ")]}),
+                 stock_payload({"charges": [charge] * 3}), stock_payload({"charges": [dict(charge, x=1)]})]
+        for number, payload in enumerate(cases):
+            with self.subTest(case=number):
+                code, out = self.harness("stock_ok", "post", request(self.fence, payload))
+                self.assertEqual((code, out["error"]), (1, "post_request_invalid"))
+                self.assertFalse(self.claim().exists())
+
+    def test_the_bridge_only_ever_opens_a_purchase_invoice(self):
+        # It must never make or change an order, a receipt or a stock document, and never write SQL.
+        source = "".join((BRIDGE.parent / name).read_text(encoding="utf-8") for name in (BRIDGE.name, "ac2_bridge_common.ps1"))
+        self.assertEqual(set(re.findall(r"AutoCount\.[A-Za-z.]*Command\b", source)), {"AutoCount.Invoicing.Purchase.PurchaseInvoice.PurchaseInvoiceCommand"})
+        self.assertEqual(set(re.findall(r'-CallName "([A-Za-z.]+)"', source)),
+                         {"PurchaseInvoiceCommand." + name for name in ("Create", "AddNew", "Edit", "CancelDocument")}
+                         | {"PurchaseInvoice." + name for name in ("SetHeader", "SetMarker", "PartialTransfer", "AddDetail", "SetCharge", "Save", "CancelDocument")})
+        self.assertIsNone(re.search(r"\b(INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM|MERGE\s+INTO|ExecuteNonQuery|SqlCommand)\b", source, re.I))
+
     def test_existing_claim_exits_3_without_save(self):
         self.claim().write_text("", encoding="ascii")
         code, out = self.harness("ok", "post", request(self.fence, post_payload()))
@@ -453,6 +606,8 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(resolved["save"], "InvoicingDocument.Save()")
         self.assertEqual(resolved["master"], "InvoicingDocument.DataTableMaster : System.Data.DataTable")
         self.assertIsNone(resolved["refno2_property"])
+        # what a stock bill needs on top; `supported` stays about consignment
+        self.assertEqual(out["stock"], {"supported": True, "transfer_from": "GoodsReceiveNote", "header_missing": [], "charge_line_missing": []})
 
     def build_real_stand_in(self) -> Path:
         """A stand-in AutoCount folder for the bridge's REAL session path
@@ -567,6 +722,9 @@ class BridgeTests(unittest.TestCase):
         self.assertTrue(deps["complete"])
         # The 1.0.0.0 reference is served by the folder's 2.0.0.0 and the CefSharp one from x64\ or x86\;
         # only the absent assembly fails.
+        # this stand-in has no currency, rate, tick or added line: consignment is supported, stock bills are not
+        self.assertEqual((out["supported"], out["stock"]), (True, {"supported": False, "transfer_from": "GoodsReceiveNote",
+                                                                   "header_missing": ["CurrencyCode", "CurrencyRate", "InclusiveTax"], "charge_line_missing": ["AddDetail"]}))
         self.assertEqual(deps["failed"], [{"load_exception_type": "System.IO.FileNotFoundException", "assembly": "XbApGone, Version=0.0.0.0",
                                            "hresult": "0x80070002", "requested": "XbApGone, Version=0.0.0.0"}])
         self.assertGreaterEqual(deps["checked"], 2)
@@ -614,6 +772,9 @@ namespace AutoCount.Invoicing.Purchase {
   public class PurchaseDocument : AutoCount.Invoicing.InvoicingDocument {
     public string CreditorCode { get; set; }
     public string SupplierInvoiceNo { get; set; }
+    public string CurrencyCode { get; set; }
+    public decimal CurrencyRate { get; set; }
+    public bool InclusiveTax { get; set; }
     public void AddPartialTransferRow(DataRow newRow, DataRow fromRow) {}
     public void FullTransfer(string[] fromDocNos, TransferFrom transferFrom, AutoCount.Invoicing.FullTransferOption transferOption) {}
     public void PartialTransfer(TransferFrom transferFrom, string transferFromDocNo, string itemCode, string uom, decimal qty, decimal focQty) {}
@@ -627,7 +788,16 @@ namespace AutoCount.Invoicing.Purchase {
 Add-Type -OutputAssembly (Join-Path $Root "AutoCount.Invoicing.dll") -TypeDefinition $invoicing.Replace("MASTER", $master) -ReferencedAssemblies System.Data, System.Xml
 $purchase = @'
 namespace AutoCount.Invoicing.Purchase.PurchaseInvoice {
-  public class PurchaseInvoice : AutoCount.Invoicing.Purchase.PurchaseWithStockDocument {}
+  public class PurchaseInvoiceDetail {
+    public string ItemCode { get; set; }
+    public string UOM { get; set; }
+    public decimal Qty { get; set; }
+    public decimal UnitPrice { get; set; }
+    public string TaxCode { get; set; }
+  }
+  public class PurchaseInvoice : AutoCount.Invoicing.Purchase.PurchaseWithStockDocument {
+    public PurchaseInvoiceDetail AddDetail() { return null; }
+  }
   public class PurchaseInvoiceCommand : AutoCount.Invoicing.PurchaseWithStockCommonCommand {
     public static PurchaseInvoiceCommand Create(AutoCount.Authentication.UserSession userSession, AutoCount.Data.DBSetting dbSetting) { return null; }
     public PurchaseInvoice AddNew() { return null; }

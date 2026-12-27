@@ -144,7 +144,8 @@ BRIDGE_DETAIL_RES = {
     "hresult": re.compile(r"\A0x[0-9A-F]{8}\Z"),
     "inner_exception_type": _TYPE_NAME_RE,
     # transfer_result_mismatch: the field and plan line (from 1) that differ, or the row counts. Never values.
-    "check_field": re.compile(r"\A(?:row_count|FromDocType|FromDocNo|FromDocDtlKey|ItemCode|Qty|UnitPrice)\Z"),
+    "check_field": re.compile(r"\A(?:row_count|FromDocType|FromDocNo|FromDocDtlKey|ItemCode|Qty|UnitPrice|UOM|TaxCode"
+                              r"|CurrencyCode|CurrencyRate|InclusiveTax|Tax|FinalTotal)\Z"),
     "check_problem": re.compile(r"\A(?:empty|unreadable|differs)\Z"),
     "check_line": re.compile(r"\A[1-9][0-9]{0,2}\Z"),
     "rows_found": re.compile(r"\A[0-9]{1,4}\Z"),
@@ -1439,6 +1440,8 @@ PREVIEW_ROW_RES = {
     "from_doc_type": re.compile(r"\A[A-Za-z]{1,8}\Z"),
     "from_doc_dtl_key": re.compile(r"\A-?[0-9]{1,19}\Z"),
 }
+PREVIEW_FIGURE_RES = {"CurrencyCode": re.compile(r"\A[A-Z]{3}\Z"), "CurrencyRate": _NUMBER_TEXT_RE, "InclusiveTax": re.compile(r"\A[TF]\Z"), "Tax": _NUMBER_TEXT_RE,
+                      "FinalTotal": _NUMBER_TEXT_RE}
 
 
 def _small_int(value: Any, high: int) -> int | None:
@@ -1450,7 +1453,8 @@ def preview_report(answer: Mapping[str, Any]) -> dict[str, Any]:
     its pattern: the check's answer (names and counts), detail column names
     that may hold the source line, and per row the item code's last 3
     characters, numbers, the source type code, which plan line its source
-    key names, and the numbers held in its source columns."""
+    key names, and the numbers held in its source columns. A stock bill also
+    shows the currency, rate, GST tick, tax and total that AutoCount made."""
 
     columns = [c for c in (answer.get("source_columns") or []) if isinstance(c, str) and _COLUMN_NAME_RE.match(c)][:40]
     rows = []
@@ -1469,10 +1473,13 @@ def preview_report(answer: Mapping[str, Any]) -> dict[str, Any]:
         rows.append(row)
     problem = answer.get("problem")
     header_ok = answer.get("header_ok") is True
+    figures = answer.get("figures")
+    shown = {name: figures.get(name) if isinstance(figures.get(name), str) and rule.match(figures[name]) else None
+             for name, rule in PREVIEW_FIGURE_RES.items()} if isinstance(figures, dict) else None
     return {"ok": answer.get("ok") is True and header_ok and problem is None, "header_ok": header_ok,
             "problem": bridge_detail(problem) if isinstance(problem, dict) else None,
             "rows_expected": _small_int(answer.get("rows_expected"), MAX_LINES), "rows_found": _small_int(answer.get("rows_found"), 9999),
-            "source_columns": columns, "rows": rows}
+            "source_columns": columns, "rows": rows, **({"figures": shown} if shown else {})}
 
 
 class Bridge:
