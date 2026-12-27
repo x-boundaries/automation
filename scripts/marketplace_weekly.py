@@ -296,7 +296,8 @@ class AutoCountFiles:
     def __init__(self, settings, now):
         self._finance, self._sales = settings.autocount_finance_folder, settings.autocount_sales_folder
         self._now, self._max_age = now, timedelta(hours=settings.max_autocount_age_hours)
-        self._names, self._finance_names, self.read_on = self._manifest()
+        self._names, self._finance_names, self.read_at = self._manifest()
+        self.read_on = self.read_at.date()
 
     def _manifest(self):
         try:
@@ -311,7 +312,7 @@ class AutoCountFiles:
             raise JobError("autocount_failed")
         if not -FUTURE <= self._now - read_at <= self._max_age:
             raise JobError("autocount_old")
-        return names, finance_names, read_at.date()
+        return names, finance_names, read_at
 
     @property
     def newest_month(self):
@@ -326,18 +327,25 @@ class AutoCountFiles:
         if self.read_on < not_before:
             raise JobError("autocount_old")
         folder.mkdir(parents=True)
-        month, paths = marketplace_sales.Month.of(self.read_on), []
-        while month.last >= first_day:
-            paths.append(self._copy(self._sales, f"sales_lines_{month}.csv", self._names, folder, str(month)))
-            month = month.before
-        return paths
+        return [self._keep(folder / f"sales_lines_{month}.csv", data) for month, data in self.sales_lines_from(first_day)]
 
     def copy_margin_feed_to(self, folder):
         """The cost of every item sold, from the same night."""
-        return self._copy(self._finance, MARGIN_FEED_FILE, self._finance_names, folder, "margin feed")
+        return self._keep(folder / MARGIN_FEED_FILE, self.finance_file(MARGIN_FEED_FILE, "margin feed"))
+
+    def finance_file(self, name, label):
+        """The bytes of one file of the finance folder, which are the ones in the manifest."""
+        return self._read(self._finance, name, self._finance_names, label)
+
+    def sales_lines_from(self, first_day):
+        """(month, the bytes of its sales lines) for every month from `first_day` on, newest first."""
+        month = marketplace_sales.Month.of(self.read_on)
+        while month.last >= first_day:
+            yield str(month), self._read(self._sales, f"sales_lines_{month}.csv", self._names, str(month))
+            month = month.before
 
     @staticmethod
-    def _copy(source, name, names, folder, label):
+    def _read(source, name, names, label):
         if name not in names:
             raise JobError("autocount_missing", label)
         try:
@@ -346,8 +354,12 @@ class AutoCountFiles:
             raise JobError("autocount_missing", label) from None
         if _sha(data) != names[name]:
             raise JobError("autocount_incomplete", label)
-        (folder / name).write_bytes(data)
-        return folder / name
+        return data
+
+    @staticmethod
+    def _keep(path, data):
+        path.write_bytes(data)
+        return path
 
 
 class StockReceives:

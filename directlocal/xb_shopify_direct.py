@@ -476,7 +476,11 @@ class ClientStats:
 
 
 class ShopifyDirectClient:
-    """Read-only Admin GraphQL client for one poller invocation."""
+    """Read-only Admin GraphQL client for one poller invocation. A subclass
+    for another app names the rights that app holds and how long it may wait."""
+
+    accepted_scopes: Collection[frozenset[str]] = READ_ONLY_SCOPE_SETS
+    max_total_wait_seconds = RETRY_MAX_TOTAL_WAIT_SECONDS
 
     def __init__(self, *, shop_domain: str, api_version: str, token_provider: Any, transport: Transport, sleep: Callable[[float], None] = time.sleep, monotonic: Callable[[], float] = time.monotonic, deadline: float | None = None, timeout: int = 30):
         if not isinstance(api_version, str) or not dl.API_VERSION_RE.fullmatch(api_version):
@@ -500,7 +504,7 @@ class ShopifyDirectClient:
         seconds = max(0, math.ceil(seconds))
         if seconds == 0:
             return
-        if self.stats.wait_seconds + seconds > RETRY_MAX_TOTAL_WAIT_SECONDS:
+        if self.stats.wait_seconds + seconds > self.max_total_wait_seconds:
             raise ShopifyDirectError("shopify_retry_budget_exhausted")
         if self._deadline is not None and self._monotonic() + seconds > self._deadline:
             raise ShopifyDirectError("poller_time_budget_exceeded")
@@ -588,8 +592,9 @@ class ShopifyDirectClient:
             return data
 
     def verify_session(self, *, store_gid: str) -> None:
-        """Store identity equals the ledger's store; scopes are exactly
-        ``read_customers``. Runs before any customer read."""
+        """Store identity equals the ledger's store; scopes are exactly one
+        of ``accepted_scopes`` (here ``read_customers``). Runs before any
+        customer or order read."""
 
         data = self.execute(SESSION_QUERY, {})
         if set(data) != {"shop", "currentAppInstallation"} or data.get("shop") != {"id": store_gid, "myshopifyDomain": self.shop_domain}:
@@ -601,7 +606,7 @@ class ShopifyDirectClient:
         handles = [item["handle"] for item in scopes]
         if len(set(handles)) != len(handles):
             raise ShopifyDirectError("shopify_response_shape_invalid")
-        require_minimal_scopes(frozenset(handles))
+        require_minimal_scopes(frozenset(handles), self.accepted_scopes)
 
 
 # --------------------------------------------------------------------------

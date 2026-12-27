@@ -15,6 +15,8 @@ Read-only. Once a day (task ``\\XB\\XB-DailyHealth``, 07:30 SGT) it reads:
   its local state folder on this PC (no account, file name or portal text in it);
 - the marketplace job's codes-only ``last_run_status.json`` (#520), written every morning by ``marketplace_daily.py``
   into its local work folder on this PC (no order, figure or path in it);
+- the sales checks' codes-only ``last_run_status.json`` (#520), written every night by ``sales_checks_daily.py`` into
+  its local work folder on this PC (no order number, amount or path in it);
 - the AP poster's codes-only ``last_run_status.json`` (#117 AUTOPOST), written by each 15-minute run of its VM task
   into its own Drive-synced folder (no row id, supplier, invoice number, amount or path in it);
 - the weekly Drive mirror's ``last_run_status.json`` in its local log folder;
@@ -98,6 +100,7 @@ JOBS = (
     "stock_issues_monthly",
     "restock_list",
     "marketplace_net_sales",
+    "sales_checks",
     "energygrid_daily_bills",
     "energygrid_retention",
     "courier_statements",
@@ -183,6 +186,12 @@ REASONS: dict[str, dict[str, str]] = {
         "good_set_too_old": FAIL, "last_run_old": WARN, "run_failed": WARN, "good_set_old": WARN,
         "alert_send_failed": WARN, "old_files_left": WARN,
     },
+    # #520 rows 98 and 168: the nightly check of AutoCount's Shopify sales against Shopify, judged from its codes-only
+    # status file (see SalesChecksRules below). An order with a known reason is a count in the email, not a problem.
+    "sales_checks": {
+        "pause_expired": FAIL, "status_missing": FAIL, "last_run_too_old": FAIL, "list_too_old": FAIL,
+        "last_run_old": WARN, "run_failed": WARN, "order_not_explained": WARN,
+    },
     "energygrid_daily_bills": {
         "pause_expired": FAIL, "task_missing": FAIL, "task_disabled": FAIL, "last_run_too_old": FAIL,
         "task_query_failed": WARN, "task_result_nonzero": WARN, "last_run_old": WARN,
@@ -238,10 +247,11 @@ MAX_REASONS = 6
 # A job may carry one `detail` code that explains one of its reasons (the n8n workflow holds the same map):
 # the closed refusal code of a refused removals run, for example `removal_uncertain_unresolved`, or the
 # closed result code of a stopped courier run in lower case, for example `ll_layout_drift`, or the result code of
-# the marketplace job's last run, for example `rows_differ`. Every other
+# the last run of the marketplace job or the sales checks, for example `rows_differ`. Every other
 # entry carries null. The code follows the VM tools' own code rule (DETAIL_RE): lower case, digits, `_:.-`,
 # at most 80 characters and never a run of 4 digits (that could be part of a member number).
-DETAIL_REASONS = {"member_removals": "run_refused", "courier_statements": "run_stopped", "marketplace_net_sales": "run_failed"}
+DETAIL_REASONS = {"member_removals": "run_refused", "courier_statements": "run_stopped", "marketplace_net_sales": "run_failed",
+                  "sales_checks": "run_failed"}
 DETAIL_RE = re.compile(r"^[a-z0-9_:.-]{1,80}$")
 DIGITS_RE = re.compile(r"[0-9]{4}")
 
@@ -285,6 +295,9 @@ THRESHOLDS: dict[str, tuple[int, int, int]] = {
     # morning's run is missing, over 48 h two.
     "marketplace_warn_age": (24 * 60, 60, 7 * 1440),
     "marketplace_fail_age": (48 * 60, 120, 14 * 1440),
+    # The sales checks start at 05:45 every day: the same two ages.
+    "sales_checks_warn_age": (24 * 60, 60, 7 * 1440),
+    "sales_checks_fail_age": (48 * 60, 120, 14 * 1440),
     # The AP poster runs at :05, :20, :35 and :50 and writes its status file after every run: no new file for over
     # 45 min (three runs missed) is a WARN, over 2 h a FAIL.
     "ap_poster_warn_age": (45, 5, 600),
@@ -310,7 +323,7 @@ WARN_FAIL_PAIRS = (
     ("energygrid_bills_warn_age", "energygrid_bills_fail_age"),
     ("energygrid_retention_warn_age", "energygrid_retention_fail_age"), ("mirror_warn_age", "mirror_fail_age"),
     ("removals_warn_age", "removals_fail_age"), ("courier_warn_age", "courier_fail_age"),
-    ("marketplace_warn_age", "marketplace_fail_age"),
+    ("marketplace_warn_age", "marketplace_fail_age"), ("sales_checks_warn_age", "sales_checks_fail_age"),
     ("ap_poster_warn_age", "ap_poster_fail_age"), ("member_sync_warn_age", "member_sync_fail_age"),
     ("member_core_warn_age", "member_core_fail_age"), ("member_tags_warn_age", "member_tags_fail_age"),
     ("xt_till_warn_age", "xt_till_fail_age"),
@@ -365,11 +378,11 @@ AGE_MAX = 1000000
 COUNT_MAX = 10000
 
 SETTINGS_KEYS = {"schema", "record_dir", "drive_root", "stock_folder", "arap_folder", "sales_folder",
-                 "removals_folder", "courier_folder", "marketplace_folder", "ap_poster_folder", "mirror_log_dir", "member_sync_folder",
+                 "removals_folder", "courier_folder", "marketplace_folder", "sales_checks_folder", "ap_poster_folder", "mirror_log_dir", "member_sync_folder",
                  "member_core_folder", "member_tags_folder", "xt_till_status_folder", "n8n_backup_folder", "task_path",
                  "tasks", "known_tasks", "expected", "thresholds", "pauses", "send"}
 FOLDER_KEYS = ("record_dir", "drive_root", "stock_folder", "arap_folder", "sales_folder", "removals_folder",
-               "courier_folder", "marketplace_folder", "ap_poster_folder", "mirror_log_dir", "member_sync_folder", "member_core_folder",
+               "courier_folder", "marketplace_folder", "sales_checks_folder", "ap_poster_folder", "mirror_log_dir", "member_sync_folder", "member_core_folder",
                "member_tags_folder", "xt_till_status_folder", "n8n_backup_folder")
 # Optional settings blocks: without them the checker behaves exactly as before.
 OPTIONAL_SETTINGS_KEYS = {"proof"}
@@ -1257,6 +1270,47 @@ class MarketplaceNetSalesRules:
         return [reason for reason, holds in found.items() if holds] + ([late] if late else []), {"detail": status["code"], "count": days}
 
 
+class SalesChecksRules:
+    """The closed status file of the nightly sales checks (``\\XB\\Sales Checks`` on this PC, 05:45), written by
+    ``scripts/sales_checks_daily.py`` after every run (schema ``xb.sales_checks.status.v1``). Default-deny: a file that
+    is not exactly that shape is ``status_missing``. Codes, days and counts only: no order number and no amount."""
+
+    schema = "xb.sales_checks.status.v1"
+    counts = ("orders", "to_put_right", "new_to_put_right", "not_explained", "new_not_explained", "lines_without_cost")
+    keys = {"schema", "finished_at", "code", "exit", "list_of", *counts}
+    finished_re = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+08:00$")
+    code_re = re.compile(r"^[a-z_]{1,40}$")
+    # The Performance Hub uses the last good list for three days, then shows AutoCount's own Shopify sales again.
+    list_days = 3
+
+    def valid(self, status: Any) -> bool:
+        """Exactly the job's own contract, else False."""
+
+        if not (isinstance(status, dict) and set(status) == self.keys and status["schema"] == self.schema):
+            return False
+        if not (isinstance(status["finished_at"], str) and self.finished_re.fullmatch(status["finished_at"])
+                and isinstance(status["code"], str) and self.code_re.fullmatch(status["code"])):
+            return False
+        if not (is_whole(status["exit"], 0, 3) and all(is_whole(status[key], 0, 999999) for key in self.counts)):
+            return False
+        if status["list_of"] is None:
+            return status["exit"] != 0  # a run that ended well made a list
+        try:
+            return date.fromisoformat(status["list_of"]).isoformat() == status["list_of"]
+        except (TypeError, ValueError):
+            return False
+
+    def reasons(self, status: Mapping[str, Any], now: datetime) -> tuple[list[str], dict[str, Any]]:
+        """The job's own reasons (the reader adds the age reasons). `count` belongs to the first of these that holds: the
+        days since the last good list, the new orders nobody can explain, the new orders to put right in AutoCount."""
+
+        days = 0 if status["list_of"] is None else (now.astimezone(SGT).date() - date.fromisoformat(status["list_of"])).days
+        found = {"list_too_old": days > self.list_days, "run_failed": status["exit"] != 0,
+                 "order_not_explained": days <= self.list_days and status["new_not_explained"] > 0}
+        count = days if found["list_too_old"] else status["new_not_explained"] if found["order_not_explained"] else status["new_to_put_right"]
+        return [reason for reason, holds in found.items() if holds], {"detail": status["code"], "count": min(count, COUNT_MAX)}
+
+
 class StatusFileJob:
     """A job judged from one closed, codes-only ``last_run_status.json`` that a VM task writes into its own
     Drive-synced folder (settings key ``folder_key``). The reader owns what every such job shares: the file is
@@ -1300,6 +1354,8 @@ STATUS_FILE_JOBS = (
                   CourierStatementsRules(), drive=False),
     StatusFileJob("marketplace_net_sales", "marketplace_folder", "marketplace_warn_age", "marketplace_fail_age",
                   MarketplaceNetSalesRules(), drive=False),
+    StatusFileJob("sales_checks", "sales_checks_folder", "sales_checks_warn_age", "sales_checks_fail_age",
+                  SalesChecksRules(), drive=False),
     StatusFileJob("ap_poster", "ap_poster_folder", "ap_poster_warn_age", "ap_poster_fail_age", ApPosterRules()),
     # #325 row 3: the VM jobs' did-it-run files.
     StatusFileJob("member_sync", "member_sync_folder", "member_sync_warn_age", "member_sync_fail_age",
@@ -1815,8 +1871,8 @@ class CredentialUnavailable(Exception):
     pass
 
 
-def read_credential_secret(target: str) -> str:
-    """The generic credential's secret from Windows Credential Manager (CredReadW). Only the
+def read_credential_bytes(target: str) -> bytes:
+    """What Windows Credential Manager keeps for this generic credential (CredReadW). Only the
     value is returned; it is never printed, logged or written."""
 
     if os.name != "nt":
@@ -1846,11 +1902,16 @@ def read_credential_secret(target: str) -> str:
     if not cred_read(target, 1, 0, ctypes.byref(pointer)):  # 1: CRED_TYPE_GENERIC
         raise CredentialUnavailable()
     try:
-        blob = ctypes.string_at(pointer.contents.CredentialBlob, pointer.contents.CredentialBlobSize)
+        return ctypes.string_at(pointer.contents.CredentialBlob, pointer.contents.CredentialBlobSize)
     finally:
         cred_free(pointer)
+
+
+def read_credential_secret(target: str) -> str:
+    """The secret of a credential that Windows' own tools wrote (UTF-16)."""
+
     try:
-        secret = blob.decode("utf-16-le")
+        secret = read_credential_bytes(target).decode("utf-16-le")
     except UnicodeDecodeError:
         raise CredentialUnavailable() from None
     if not secret:

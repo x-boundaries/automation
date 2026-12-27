@@ -1,0 +1,24 @@
+{
+  "notes": [
+    "Example settings for scripts/sales_checks_daily.py. Copy it to a private folder outside any clone and fill in every REPLACE value. See docs/sales_checks.md.",
+    "shopify: the store, and the names in toolkit env under which the client ID and the client secret of the app are kept. Never the keys themselves. The app has two rights: read_orders and read_all_orders.",
+    "autocount_finance_folder has latest_manifest.json and sales_order_lines.json.gz of the nightly sales extract, autocount_sales_folder its sales_lines_<YYYY-MM>.csv files.",
+    "list_file: the full path of shopify_differences.json in the finance folder that the Hub reads. The folder must be there; the first run makes the file.",
+    "work_folder: the last good list and the status file for the daily health check. Private, outside any clone, in the backup.",
+    "adjustment_item_code: the item code of the line that the order sync puts on an invoice when an item comes back."
+  ],
+  "schema": "xb.sales_checks.settings.v1",
+  "shopify": {
+    "store_gid": "gid://shopify/Shop/REPLACE",
+    "shop_domain": "REPLACE.myshopify.com",
+    "api_version": "2026-10",
+    "client_id_name": "REPLACE_WITH_TOOLKIT_ENV_NAME",
+    "client_secret_name": "REPLACE_WITH_TOOLKIT_ENV_NAME"
+  },
+  "autocount_finance_folder": "REPLACE_WITH_THE_AC2_FINANCE_FOLDER",
+  "autocount_sales_folder": "REPLACE_WITH_THE_AC2_SALES_FOLDER",
+  "list_file": "REPLACE_WITH_THE_AC2_FINANCE_FOLDER/shopify_differences.json",
+  "work_folder": "REPLACE_WITH_A_PRIVATE_FOLDER_IN_THE_BACKUP",
+  "adjustment_item_code": "REPLACE",
+  "max_autocount_age_hours": 30
+}
