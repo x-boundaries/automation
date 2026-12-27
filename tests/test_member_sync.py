@@ -10949,8 +10949,10 @@ class ImportConfigExampleTests(unittest.TestCase):
     def test_example(self):
         value = example_config("member_import.live.example.json")
         live = example_config("member_sync.live.example.json")
-        self.assertEqual({k: v for k, v in value.items() if k in live and k not in ("shopify", "shopify_create_enabled")},
-                         {k: v for k, v in live.items() if k not in ("shopify", "shopify_create_enabled")})
+        differ = ("shopify", "shopify_create_enabled", "shopify_max_pages")
+        self.assertEqual({k: v for k, v in value.items() if k in live and k not in differ}, {k: v for k, v in live.items() if k not in differ})
+        # The sign-in check of step V1 (coverage) reads as many sign-ups as the tool can.
+        self.assertEqual(value["shopify_max_pages"], sync._BOUNDS["shopify_max_pages"][1])
         self.assertEqual({k: v for k, v in value["shopify"].items() if k not in ("auth", "token_cache")},
                          {k: v for k, v in live["shopify"].items() if k not in ("auth", "token_cache")})
         value["shopify_cutover_utc"] = dl.ts(CUTOVER)  # as the operator copies the live value
@@ -13411,6 +13413,15 @@ class ShopifyOnTheWire:
         self.sign_ins = 0
         self.queries: list[str] = []
         self.inputs: list[dict] = []
+        self.sign_ups = 0  # customers with the sign-up tag
+
+    def sign_up_page(self, variables: dict) -> dict:
+        start = int(variables["after"] or 0)
+        end = min(start + variables["first"], self.sign_ups if sync.REGISTRATION_TAG in variables["search"] else 0)
+        return {"customers": {"pageInfo": {"hasNextPage": end < self.sign_ups and end > start, "endCursor": str(end)}, "nodes": [
+            {"id": f"gid://shopify/Customer/{800001 + n}", "createdAt": dl.ts(T0), "updatedAt": dl.ts(T0), "tags": [sync.REGISTRATION_TAG],
+             "firstName": "Alpha", "lastName": "Tester", "defaultEmailAddress": None, "defaultPhoneNumber": None, "registration": None,
+             "birthday": None} for n in range(start, end)]}}
 
     def __call__(self, url, body, headers, timeout):
         if url == f"https://{DOMAIN}/admin/oauth/access_token":
@@ -13429,6 +13440,7 @@ class ShopifyOnTheWire:
             sync.CUSTOMERS_QUERY: {"customers": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": [
                 {"id": NOBODY.gid, "createdAt": dl.ts(T0), "updatedAt": dl.ts(T0), "tags": [], "firstName": "Zulu", "lastName": "Nobody",
                  "defaultEmailAddress": None, "defaultPhoneNumber": None, "registration": None, "birthday": None}]}},
+            sync.REGISTRATIONS_QUERY: self.sign_up_page(request["variables"]) if request["query"] == sync.REGISTRATIONS_QUERY else None,
             sync.PHONE_LOOKUP_QUERY: {"customers": {"nodes": []}},
             sync.EMAIL_LOOKUP_QUERY: {"customerByIdentifier": None},
             sync.CUSTOMER_CREATE_MUTATION: {"customerCreate": {"customer": {"id": gid(50)}, "userErrors": []}},
@@ -13516,6 +13528,20 @@ class ImportSignInTests(Bf2TestCase):
         self.assertEqual((done["complete"], done["stopped"], done["counts"].get("bf2_created"), len(wire.inputs)), (True, None, 1, 1))
         self.assertEqual(self.link_rows()["BF2P01"][0], gid(50))
         self.assertEqual(wire.queries[-1], sync.CONSENT_QUERY)
+
+    def test_the_sign_in_check_reads_every_sign_up_with_the_examples_setting(self):
+        # Runbook step V1. The live shop has had more than 500 sign-ups since Dec 2026; 2,000 is the tool's own limit.
+        config = self.config(shopify_max_pages=example_config("member_import.live.example.json")["shopify_max_pages"])
+        wire = self.on(ShopifyOnTheWire())
+        for sign_ups in (501, 2000):
+            with self.subTest(sign_ups=sign_ups):
+                wire.sign_ups = sign_ups
+                report = sync.coverage_report(self.ledger.root, config, shopify=sync.build_read_only_shopify(config, self.ledger.root, environ=self.ENV), claims=None)
+                self.assertEqual(report["shopify"]["tagged_total"], sign_ups)
+        wire.sign_ups = 2001
+        with self.assertRaises(dl.DirectLocalError) as caught:
+            sync.coverage_report(self.ledger.root, config, shopify=sync.build_read_only_shopify(config, self.ledger.root, environ=self.ENV), claims=None)
+        self.assertEqual(caught.exception.code, "coverage_read_incomplete")
 
     def test_the_write_rights_are_one_shared_rule(self):
         import xb_member_tags as tags
