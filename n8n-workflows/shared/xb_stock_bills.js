@@ -6,20 +6,25 @@
 //   bills    the two tabs, the supplier table, one bill out of its copies (needs decimal; the row ids need hash too)
 //   find     which files to read and which row each invoice belongs to (needs decimal, hash, bills)
 //   compare  one bill against AutoCount's orders and goods received (needs decimal, hash, bills)
+//   plan     what the AutoCount poster may post of a compared bill, or why staff key it (needs decimal, bills, compare)
+//   queue    the hand-over: which file goes to the poster, and its answer in plain words (needs hash, bills)
 // Nothing here writes anywhere. Amounts and quantities are exact text; an empty text means unknown, never 0.
 
 // ==== BEGIN xb_stock_bills.js block "bills" (generated: edit n8n-workflows/shared/xb_stock_bills.js, then run n8n-workflows/scripts/generate_stock_bills_code.py) ====
 const SB_COLUMNS = ['row_id', 'supplier', 'invoice_no', 'document', 'invoice_date', 'due_date', 'currency', 'goods', 'freight',
   'other_charges', 'discount', 'tax', 'total', 'file_link', 'other_copies', 'orders', 'receipts', 'result', 'differences', 'difference_count',
-  'checked_at', 'check_id', 'approve', 'approved_check', 'status', 'ac2_invoice', 'use_receipts', 'set_aside', 'note', 'read_files'];
+  'checked_at', 'check_id', 'approve', 'approved_check', 'status', 'ac2_invoice', 'use_receipts', 'set_aside', 'note', 'read_files',
+  'undo', 'posting', 'posting_note', 'sent_at'];
 // People (and the approval page) fill these. The workflows only read them.
-const SB_PEOPLE = ['approve', 'approved_check', 'use_receipts', 'set_aside'];
+const SB_PEOPLE = ['approve', 'approved_check', 'use_receipts', 'set_aside', 'undo'];
 const SB_HEAD = ['supplier', 'invoice_no', 'invoice_date', 'due_date', 'currency', 'goods', 'freight', 'other_charges', 'discount',
   'tax', 'total'];
 const SB_SUPPLIER_COLUMNS = ['supplier', 'creditor_code', 'currency', 'file_name_contains', 'folder_id', 'printed_name',
   'tax_expected', 'active'];
 const SB_READING_SCHEMA = 'xb.stock_bill_reading.v1';
 const SB_NO_CENTS = ['JPY', 'KRW', 'VND'];
+// The states of `posting` in which a file of the row may still wait for the AutoCount poster.
+const SB_POSTING_OPEN = ['SENT', 'HELD', 'DRY RUN', 'NOT SENT', 'NOT TAKEN BACK', 'UNDO ASKED'];
 const SB_ID_RE = /^[A-Za-z0-9_-]{10,100}$/;
 
 const sbText = (value) => String(value === null || value === undefined ? '' : value).replace(/\s+/g, ' ').trim();
@@ -400,6 +405,18 @@ function sbGiven(items, isResult) {
   if (!list.length || !list.every(isResult)) throw new Error('SB_STEP_NOT_RUN: a step before this one gave no result');
   return list;
 }
+// All files of a paged Google Drive list (one item per page). A list that is not complete is never used.
+function sbDriveFiles(pages, code) {
+  const files = [];
+  pages.forEach((page, i) => {
+    const body = page && page.statusCode === 200 ? page.body : null;
+    if (!body || !Array.isArray(body.files)) throw new Error(code + ': HTTP ' + (page && page.statusCode));
+    if (body.incompleteSearch === true || Boolean(body.nextPageToken) !== (i < pages.length - 1)) throw new Error(code + ': the list is not complete');
+    files.push(...body.files);
+  });
+  if (!pages.length) throw new Error(code + ': no answer');
+  return files;
+}
 function sbSettings(settings, ids) {
   for (const name of ids) if (!SB_ID_RE.test(sbText(settings[name])) || /^REPLACE_/.test(settings[name])) throw new Error('SB_SETTINGS: ' + name);
   if (!sbText(settings.bills_tab) || !sbText(settings.suppliers_tab)) throw new Error('SB_SETTINGS: tab name');
@@ -415,18 +432,6 @@ function sbTabs(answer) {
 // ==== END xb_stock_bills.js block "bills" ====
 
 // ==== BEGIN xb_stock_bills.js block "find" (generated: edit n8n-workflows/shared/xb_stock_bills.js, then run n8n-workflows/scripts/generate_stock_bills_code.py) ====
-// All files of a paged Google Drive list (one item per page). A list that is not complete is never used.
-function sbDriveFiles(pages, code) {
-  const files = [];
-  pages.forEach((page, i) => {
-    const body = page && page.statusCode === 200 ? page.body : null;
-    if (!body || !Array.isArray(body.files)) throw new Error(code + ': HTTP ' + (page && page.statusCode));
-    if (body.incompleteSearch === true || Boolean(body.nextPageToken) !== (i < pages.length - 1)) throw new Error(code + ': the list is not complete');
-    files.push(...body.files);
-  });
-  if (!pages.length) throw new Error(code + ': no answer');
-  return files;
-}
 // The PDF and Excel files that may be a bill: in a supplier's folder with a fitting name, or anywhere in the inbox.
 function sbBillFiles(folders, files, suppliers, inboxId) {
   const parents = new Map(folders.map((f) => [f.id, (f.parents || [])[0] || '']));
@@ -983,6 +988,7 @@ const sbIsOpen = (receipt, ac, mine) => receipt.lines.some((l) => { const left =
 // `say` holds the differences by group. `claims` is what the bill takes of each receipt, for sbShared.
 // `say` depends only on the bill, the orders and the receipts: an AutoCount invoice that agrees changes nothing.
 // `later` holds other AutoCount invoices that are left out, as if they were not keyed yet.
+// `facts` is what sbPosting builds the posting plan from: the groups that the bill bills, its charges and the lines nobody found.
 function sbCompare(bill, supplier, ac, index, typed, gstPercent, later = new Set()) {
   const { form } = bill;
   const currency = form.currency;
@@ -993,7 +999,8 @@ function sbCompare(bill, supplier, ac, index, typed, gstPercent, later = new Set
   const { invoice } = match;
   const say = { Units: [], Price: [], Items: [], Money: [], Trust: [] };
   const claims = [];
-  const out = { orders: match.orders || [], receipts: match.receipts || [], invoice, invoiceProblems: [], say, claims, canApprove: false };
+  const facts = { groups: [], charges: [], missing: [] };
+  const out = { orders: match.orders || [], receipts: match.receipts || [], invoice, invoiceProblems: [], say, claims, facts, canApprove: false };
   if (invoice) out.invoiceProblems = sbInvoiceProblems(bill, supplier, invoice, amountOf);
   if (match.stop) return { ...out, say: { ...say, Trust: bill.beside }, status: match.stop, reason: match.reason };
 
@@ -1023,6 +1030,7 @@ function sbCompare(bill, supplier, ac, index, typed, gstPercent, later = new Set
     const fitting = spare.filter((l) => sbSame(amountOf(l.line), amount));
     const hit = fitting.find((l) => !used.has(l));
     const label = (charge.kind === 'other' ? 'charge "' + sbText(charge.description).slice(0, 60) + '"' : charge.kind) + ' of ' + (sbMoney(amount, currency) || 'an unknown amount');
+    facts.charges.push({ charge, hit });
     if (!hit) { say.Money.push(label + ' is on the bill, not on ' + names); continue; }
     used.add(hit);
     if (sbSame(sbUnits(hit.line), hit.free) || !hit.free) claims.push({ group: 'Money', label, need: xbDec.parse('1'), lines: fitting.map((l) => ({ key: l.key, number: l.doc.number, left: xbDec.parse('1') })) });
@@ -1033,6 +1041,7 @@ function sbCompare(bill, supplier, ac, index, typed, gstPercent, later = new Set
   const groupOf = (code) => { const key = root(code); if (!groups.has(key)) groups.set(key, { bill: [], received: [], ordered: [] }); return groups.get(key); };
   const missing = [];
   for (const f of found) if (f.codes.length) groupOf(f.codes[0]).bill.push(f); else missing.push(f);
+  facts.missing = missing;
   for (const l of receiptLines) if (!used.has(l) && l.code) groupOf(l.code).received.push(l);
   for (const l of orderLines) if (l.code) groupOf(l.code).ordered.push(l);
   for (const l of receiptLines) {
@@ -1100,30 +1109,31 @@ function sbCompare(bill, supplier, ac, index, typed, gstPercent, later = new Set
         + sbShow(once && c.parts ? c.first : units(false, c.lines)) + (once && c.parts ? ': the prices are added up, the units count once' : ''));
     }
 
-    const facts = [];
+    if (g.bill.length) facts.groups.push({ label, billed, amount, exact: g.bill.every((f) => f.exact), lines: g.received });
+    const uneven = [];
     if (!g.bill.length) {
       if (received && xbDec.isZero(received)) continue;
-      facts.push(sbShow(received) + ' received but not billed');
-      if (free && !xbDec.isZero(free) && sbSame(free, received)) facts.push('free goods');
-    } else if (!billed || !received) facts.push('units are unknown');
+      uneven.push(sbShow(received) + ' received but not billed');
+      if (free && !xbDec.isZero(free) && sbSame(free, received)) uneven.push('free goods');
+    } else if (!billed || !received) uneven.push('units are unknown');
     else {
       const apart = xbDec.sub(billed, received);
-      if (xbDec.cmp(apart, xbDec.zero) > 0) facts.push(sbShow(apart) + ' billed but not received');
-      if (xbDec.cmp(apart, xbDec.zero) < 0) facts.push(sbShow(xbDec.neg(apart)) + ' received but not billed' + (sbSame(free, xbDec.neg(apart)) ? ' (free goods)' : ''));
+      if (xbDec.cmp(apart, xbDec.zero) > 0) uneven.push(sbShow(apart) + ' billed but not received');
+      if (xbDec.cmp(apart, xbDec.zero) < 0) uneven.push(sbShow(xbDec.neg(apart)) + ' received but not billed' + (sbSame(free, xbDec.neg(apart)) ? ' (free goods)' : ''));
     }
     if (orders.length && g.ordered.length && g.bill.length) {
-      if (!ordered) facts.push('ordered units are unknown');
+      if (!ordered) uneven.push('ordered units are unknown');
       else {
         const more = billed ? xbDec.sub(billed, ordered) : null;
-        if (more && xbDec.cmp(more, xbDec.zero) > 0) facts.push(sbShow(more) + ' more than ordered');
+        if (more && xbDec.cmp(more, xbDec.zero) > 0) uneven.push(sbShow(more) + ' more than ordered');
         const open = received ? xbDec.sub(ordered, received) : null;
-        if (open && xbDec.cmp(open, xbDec.zero) > 0) facts.push(sbShow(open) + ' ordered but not received yet');
+        if (open && xbDec.cmp(open, xbDec.zero) > 0) uneven.push(sbShow(open) + ' ordered but not received yet');
       }
     }
-    if (facts.length) {
+    if (uneven.length) {
       const others = [...new Set(g.received.flatMap((l) => (ac.billedBy.get(ac.lineKey(l.doc.key, l.line.key)) || []).filter((b) => !mine.has(b.invoice)).map((b) => b.invoice.number)))];
       say.Units.push(label + ': billed ' + (g.bill.length ? sbShow(billed) : '0') + ', received ' + sbShow(received) + (g.ordered.length ? ', ordered ' + sbShow(ordered) : '')
-        + ': ' + facts.join(', ') + (others.length ? '; other units are billed on ' + others.join(', ') : ''));
+        + ': ' + uneven.join(', ') + (others.length ? '; other units are billed on ' + others.join(', ') : ''));
     }
     if (orders.length && !g.ordered.length) say.Items.push(label + ': not on ' + sbList(orders));
     const unit = new Set([...g.received, ...g.ordered].map((l) => sbText(l.line.unit).toUpperCase()).filter(Boolean));
@@ -1281,6 +1291,7 @@ function sbShared(list, blocked) {
     });
   }
   // In a fixed order, so sorting the Sheet never changes a check_id.
+  for (const [row, texts] of found) row.r.shared = texts.size > 0;
   for (const [row, texts] of found) for (const t of [...texts].sort()) for (const { say } of [row.r, ...row.r.before]) say[t.slice(0, t.indexOf('|'))].push(t.slice(t.indexOf('|') + 1));
 }
 
@@ -1299,7 +1310,7 @@ function sbCompareRow(cells, { copies, all, gone }, suppliers, ac, index, gstPer
   if (otherName) bill.notes.unshift(otherName);
   const compare = (later) => sbCompare(bill, head.supplier, ac, index, cells.use_receipts, gstPercent, later);
   const r = compare();
-  return { head, r: { ...r, before: cells.approve === true ? sbBefore(r, compare, ac) : [] } };
+  return { head, bill, r: { ...r, before: cells.approve === true ? sbBefore(r, compare, ac) : [] } };
 }
 // The cells of one row. `cells` is the row as it stands in the Sheet. Returns only cells that the workflow owns.
 // A tick counts only when it carries the check_id of this very result.
@@ -1476,7 +1487,9 @@ function sbOtherRows(rows, suppliers, readings) {
 // Every open row against files that are fresh enough. Returns { rows: [{ row_id, seen, cells }], problems }, only cells that
 // differ from the Sheet. `seen` is what people had filled in: a row changed since then waits for the next hour.
 // AutoCount's file older than 3 hours: nothing is compared and no tick is accepted, the rows only say from when the data is.
-function sbCheckAll(rows, readings, suppliers, purchaseFile, itemFile, gstPercent, nowMs) {
+// `planOf` (sbPosting) is given only when approved bills are handed to the poster. Then `posting` says of every row that was looked
+// at: { row_id, seen, known, status, check_id, plan }. `known` false = this run could not compare it.
+function sbCheckAll(rows, readings, suppliers, purchaseFile, itemFile, gstPercent, nowMs, planOf = null) {
   const problems = [];
   const asAt = Date.parse(purchaseFile && purchaseFile.as_at_local);
   const ac = sbAutoCount(purchaseFile);
@@ -1525,18 +1538,321 @@ function sbCheckAll(rows, readings, suppliers, purchaseFile, itemFile, gstPercen
     unsure.map(({ cells }) => ({ number: sbText(cells.invoice_no), supplier: sbText(cells.supplier), receipts: sbText(cells.receipts).split(/[\s,]+/).filter(Boolean) })));
   const checkedAt = apNowSgt(nowMs).slice(0, 16).replace('T', ' ');
   const out = [];
+  const posting = [];
   for (const { id, cells, head, checked, wanted = sbRowCells(cells, checked, checkedAt) } of work) {
+    const seen = Object.fromEntries(SB_PEOPLE.map((name) => [name, cells[name]]));
     const said = head ? others(cells, head) : '';
     if (said) wanted.note = [wanted.note, said, (wanted.status || cells.status) === 'IN AUTOCOUNT' ? '' : 'Look at it before this one is approved or keyed.'].filter(Boolean).join(' ');
     const changed = Object.fromEntries(Object.entries(wanted).filter(([name, value]) => String(cells[name]) !== String(value)));
-    if (Object.keys(changed).length) out.push({ row_id: id, seen: Object.fromEntries(SB_PEOPLE.map((name) => [name, cells[name]])), cells: changed });
+    if (Object.keys(changed).length) out.push({ row_id: id, seen, cells: changed });
+    if (planOf) {
+      const r = checked && checked.r;
+      posting.push({ row_id: id, seen, known: Boolean(checked || wanted.status), status: wanted.status || cells.status, check_id: wanted.check_id || '',
+        plan: r && r.status === 'CHECK' ? planOf(checked.bill, checked.head.supplier, r, gstPercent) : null });
+    }
   }
-  return { rows: out, problems: [...new Set(problems)] };
+  return { rows: out, problems: [...new Set(problems)], ...(planOf ? { posting } : {}) };
 }
-// A row that needs no check any more: finished (and marked so), or its unreadable file is gone.
+// A row that needs no check any more: finished (and marked so), or its unreadable file is gone. Never while the poster may still
+// act on it, or a person asks for an undo.
 function sbIsClosed(cells, nowMs) {
+  if ((cells.undo === true && cells.posting !== 'CANCELLED') || (SB_POSTING_OPEN.includes(cells.posting) && !(cells.status === 'IN AUTOCOUNT' && cells.posting === 'DRY RUN'))) return false;
   if (cells.set_aside === true) return cells.status === 'SET ASIDE';
   if (sbFileGone(cells)) return cells.status === 'FILE GONE';
   return sbIsFinished(cells, nowMs);
 }
 // ==== END xb_stock_bills.js block "compare" ====
+
+// ==== BEGIN xb_stock_bills.js block "plan" (generated: edit n8n-workflows/shared/xb_stock_bills.js, then run n8n-workflows/scripts/generate_stock_bills_code.py) ====
+// What the AutoCount poster takes (parse_stock_approved and StockSource in autocount-ap-poster/xb_ap_poster.py).
+const SB_POST_LINES = 400;
+const SB_POST_CHARGES = 20;
+const SB_POST_NUMBER = 30;
+const SB_POST_TAX_CODE = 'TX';
+const SB_POST_DOC_RE = /^[\x21-\x7e]{1,30}$/;
+const SB_POST_ITEM_RE = /^[\x21-\x7e](?:[\x20-\x7e]{0,28}[\x21-\x7e])?$/;
+const SB_POST_CODE_RE = /^[A-Za-z0-9][A-Za-z0-9 ._/-]{0,29}$/;
+const SB_POST_KEY_RE = /^[1-9]\d{0,14}$/;
+const SB_POST_MONEY_RE = /^\d{1,9}\.\d{2}$/;
+const sbFits = (d, places) => Boolean(d) && xbDec.trim(d).s <= places;
+// To the cent, half up, as the poster rounds each line.
+function sbCents(d) {
+  if (d.s <= 2) return d;
+  const p = 10n ** BigInt(d.s - 2);
+  const u = ((d.u < 0n ? -d.u : d.u) + p / 2n) / p;
+  return xbDec.make(d.u < 0n ? -u : u, 2);
+}
+// The poster knows a supplier by its creditor code in small letters: 400-A001 is 400-a001 in its settings.
+const sbPosterKey = (creditorCode) => creditorCode.toLowerCase().replace(/[^a-z0-9_-]/g, '-');
+
+// The receipt lines that one group of bill lines takes: { take: [{ doc, line, quantity }] }, or { hand } or { wait } with the reason.
+function sbTake({ label, billed, amount, exact, lines }, currency) {
+  if (!billed || !amount || xbDec.cmp(billed, xbDec.zero) <= 0) return { hand: label + ': its units or its amount are not certain' };
+  if (!lines.length) return { wait: label + ': billed, but not on the receipt' };
+  const left = sbSum(lines.map((l) => l.free));
+  if (!left) return { hand: label + ': the units on the receipt are not known' };
+  if (xbDec.cmp(billed, left) > 0) {
+    const all = sbSum(lines.map((l) => sbUnits(l.line)));
+    return all && xbDec.cmp(billed, all) <= 0 ? { hand: label + ': another invoice in AutoCount already bills these goods' } : { wait: label + ': more is billed than was received' };
+  }
+  const open = lines.filter((l) => !xbDec.isZero(l.free));
+  const part = xbDec.cmp(billed, left) < 0;
+  if (part && !(exact && open.length === 1)) return { hand: label + ': only a part of what was received is billed, and it is not certain which line' };
+  if (open.some((l) => xbDec.cmp(l.free, xbDec.zero) < 0)) return { hand: label + ': AutoCount has billed more than was received' };
+  const take = open.map((l) => ({ doc: l.doc, line: l.line, quantity: part ? billed : l.free }));
+  const theirs = sbSum(take.map(({ line, quantity }) => { const price = sbNum(line.unit_price); return price ? xbDec.mul(price, quantity) : null; }));
+  if (!theirs || sbPricesDiffer(amount, billed, theirs, billed, currency)) return { hand: label + ': the price is not the one on the receipt' };
+  return { take };
+}
+
+// The posting plan of one compared bill: { payload } for the approved file (v3), or { stop, why }. BY HAND = staff key it. WAITS = a
+// person puts something right in AutoCount first. Nothing is guessed: the
+// poster gets the very receipt lines, and they must give the bill's own totals.
+function sbPosting(bill, supplier, r, gstPercent) {
+  const { form } = bill;
+  const { currency } = form;
+  const hand = [];
+  const wait = [];
+  if (r.invoice) hand.push('AutoCount already has this invoice as ' + r.invoice.number);
+  if (r.shared) wait.push('another open row bills the same receipt (see the differences): settle that one first');
+  if (form.invoice_no.length > SB_POST_NUMBER) hand.push('its invoice number has ' + form.invoice_no.length + ' characters, and AutoCount takes ' + SB_POST_NUMBER);
+  if (!sbKey(form.invoice_no) || !/^[\x21-\x7e](?:[\x20-\x7e]*[\x21-\x7e])?$/.test(form.invoice_no)) hand.push('its invoice number holds signs that cannot be sent');
+  if (!/^\d{4}-\d\d-\d\d$/.test(form.invoice_date) || !/^[A-Z]{3}$/.test(currency)) hand.push('its date or its currency is not known');
+  if (!SB_POST_CODE_RE.test(supplier.creditor_code)) hand.push('the creditor code in Stock suppliers holds signs that cannot be sent');
+  if (form.discount_total && !(sbNum(form.discount_total) && xbDec.isZero(sbNum(form.discount_total)))) hand.push('it takes a discount off the whole bill');
+  const lost = r.facts.missing.filter(({ line }) => !(sbNum(line.amount) && xbDec.isZero(sbNum(line.amount)))).length;
+  if (lost) hand.push((lost === 1 ? '1 line of the bill is' : lost + ' lines of the bill are') + ' not found in AutoCount');
+
+  const take = [];
+  for (const group of r.facts.groups) {
+    const found = sbTake(group, currency);
+    if (found.hand) hand.push(found.hand); else if (found.wait) wait.push(found.wait); else take.push(...found.take);
+  }
+  // A freight or charge line that stands on the receipt is billed from there, like the goods. Any other one becomes a line of its own.
+  const onReceipt = r.facts.charges.filter(({ hit }) => hit);
+  take.push(...onReceipt.map(({ hit }) => ({ doc: hit.doc, line: hit.line, quantity: sbNum(hit.line.quantity) })));
+  const charges = r.facts.charges.filter(({ hit }) => !hit).map(({ charge }) => ({ kind: charge.kind === 'freight' ? 'freight' : 'other', amount: sbNum(charge.amount) }));
+  if (charges.some(({ amount }) => !amount || xbDec.cmp(amount, xbDec.zero) < 0)) hand.push('the amount of a charge is not certain');
+  if (charges.length > SB_POST_CHARGES || take.length > SB_POST_LINES) hand.push('it has too many lines');
+  if (!take.length && !hand.length && !wait.length) hand.push('no line of it stands on a receipt');
+
+  // What the receipts must be like.
+  const docs = [...new Set(take.map(({ doc }) => doc))];
+  const rates = docs.map((doc) => sbNum(doc.rate));
+  const one = xbDec.parse('1');
+  if (docs.some((doc) => sbText(doc.currency) !== currency)) hand.push('the receipt is in another currency');
+  else if (rates.some((rate) => !rate || xbDec.cmp(rate, xbDec.zero) <= 0 || sbSame(rate, one) !== (currency === 'SGD'))) hand.push('the exchange rate on the receipt cannot be right');
+  else if (rates.some((rate) => !sbSame(rate, rates[0]))) hand.push('its receipts have different exchange rates');
+  const nonZero = (value) => { const d = sbNum(value); return Boolean(d) && !xbDec.isZero(d); };
+  if (take.some(({ line }) => nonZero(line.free_quantity) || nonZero(line.discount))) hand.push('the receipt has free units or a discount on a line');
+  if (take.some(({ doc, line, quantity }) => !SB_POST_DOC_RE.test(doc.number) || !SB_POST_KEY_RE.test(doc.key) || !SB_POST_KEY_RE.test(line.key)
+    || !SB_POST_ITEM_RE.test(line.item) || !SB_POST_CODE_RE.test(line.unit) || !sbFits(quantity, 4) || xbDec.cmp(quantity, xbDec.zero) <= 0 || !sbFits(sbNum(line.unit_price), 6))) {
+    hand.push('a line of the receipt holds something that cannot be sent (its number, item, unit, quantity or price)');
+  }
+  const exact = r.facts.groups.every((group) => group.exact);
+  const billed = new Map(take.map(({ line, quantity }) => [line, quantity]));
+  if (!exact && r.receipts.some((doc) => doc.lines.some((line) => !sbSame(billed.get(line) || xbDec.zero, sbNum(line.quantity) || xbDec.zero)))) {
+    hand.push('it was compared by style only and does not bill the whole receipt');
+  }
+
+  // Money. The bill's own figures first, then the receipt lines against them.
+  const tax = form.tax_amount ? sbNum(form.tax_amount) : xbDec.zero;
+  const total = sbNum(form.total);
+  const own = sbSum([bill.goods, bill.freight, bill.others]);
+  const near = (a, b) => sbTiny(xbDec.sub(a, b), currency);
+  let treatment = 'none';
+  if (!total) hand.push('it shows no total');
+  else if (!own || !tax) hand.push('an amount on it is not certain');
+  else if (!supplier.tax_expected) {
+    if (!xbDec.isZero(tax)) hand.push('it charges GST, but this supplier charges none');
+    else if (!near(own, total)) hand.push('its own amounts do not add up to its total');
+  } else if (xbDec.cmp(tax, xbDec.zero) <= 0) hand.push('it shows no GST');
+  else {
+    treatment = near(xbDec.add(own, tax), total) ? 'added' : 'included';
+    const percent = xbDec.parse(gstPercent);
+    const hundred = treatment === 'added' ? xbDec.parse('100') : xbDec.add(xbDec.parse('100'), percent);
+    const apart = xbDec.abs(xbDec.sub(xbDec.mul(tax, hundred), xbDec.mul(own, percent)));
+    if (treatment === 'included' && !near(own, total)) hand.push('its own amounts do not add up to its total');
+    else if (xbDec.cmp(apart, xbDec.mul(xbDec.parse(sbPlaces(currency) ? '0.05' : '5'), hundred)) > 0) hand.push('its GST is not ' + gstPercent + '%');
+  }
+  const wrongGst = docs.filter((doc) => (treatment !== 'none' && doc.tax_inclusive !== (treatment === 'included'))
+    || take.some(({ doc: of, line }) => of === doc && (treatment === 'none'
+      ? sbText(line.tax_code) || nonZero(line.tax_amount) || !sbSame(sbNum(line.amount), sbNum(line.amount_before_tax)) : sbText(line.tax_code).toUpperCase() !== SB_POST_TAX_CODE)));
+  if (wrongGst.length) wait.push('the GST on ' + sbList(wrongGst) + ' is not right for this supplier: a person corrects the receipt in AutoCount');
+  if (!hand.length && !wait.length) {
+    const goods = sbSum(take.map(({ line, quantity }) => sbCents(xbDec.mul(sbNum(line.unit_price), quantity))));
+    const extra = sbSum(charges.map(({ amount }) => amount));
+    const billGoods = xbDec.sub(own, extra);
+    const amounts = { goods_total: billGoods, charges_total: extra, tax_total: tax, total };
+    if (!near(goods, billGoods) || !near(sbSum([goods, extra, treatment === 'added' ? tax : xbDec.zero]), total)) hand.push('the goods on the receipt do not give the total of the bill');
+    else if (![...Object.values(amounts), ...charges.map(({ amount }) => amount)].every((d) => SB_POST_MONEY_RE.test(xbDec.text(d, 2))) || xbDec.isZero(billGoods)) hand.push('an amount on it cannot be sent');
+    else {
+      const text = (d) => xbDec.text(d, 2);
+      return { payload: {
+        supplier: sbPosterKey(supplier.creditor_code), creditor_code: supplier.creditor_code, invoice_no: form.invoice_no, invoice_date: form.invoice_date, currency,
+        tax_treatment: treatment, item_match: exact ? 'exact' : 'style',
+        lines: take.map(({ doc, line, quantity }) => ({ receipt_no: doc.number, receipt_key: Number(doc.key), line_key: Number(line.key), item_code: line.item, uom: line.unit,
+          qty: xbDec.text(quantity), unit_price: xbDec.text(sbNum(line.unit_price)) })),
+        charges: charges.map(({ kind, amount }) => ({ kind, amount: text(amount) })),
+        ...Object.fromEntries(Object.entries(amounts).map(([name, d]) => [name, text(d)])),
+      } };
+    }
+  }
+  return { stop: hand.length ? 'BY HAND' : 'WAITS', why: [...hand, ...wait].join('; ') };
+}
+// ==== END xb_stock_bills.js block "plan" ====
+
+// ==== BEGIN xb_stock_bills.js block "queue" (generated: edit n8n-workflows/shared/xb_stock_bills.js, then run n8n-workflows/scripts/generate_stock_bills_code.py) ====
+// The AutoCount poster's queue: one file per row and folder, all named <row_id>.json. The files are the truth, not the Sheet: what a
+// row says about posting is worked out again on every run, so a run that broke off, or a cell that was typed over, mends itself.
+const SB_QUEUE = ['approved', 'undo', 'results'];
+const SB_APPROVED_SCHEMA = 'xb.ap_posting.approved.v3';
+const SB_UNDO_SCHEMA = 'xb.ap_posting.undo.v1';
+const SB_RESULT_SCHEMA = 'xb.ap_posting.result.v1';
+// The files of the rows that were looked at: { files: [{ row_id, kind, file_id }], twice: [row_id] }.
+function sbQueueFiles(files, rowIds, folderIds) {
+  const wanted = new Set(rowIds);
+  const found = new Map();
+  for (const f of files) {
+    const id = String(f.name || '').replace(/\.json$/, '');
+    for (const [i, kind] of SB_QUEUE.entries()) {
+      if (id + '.json' === f.name && wanted.has(id) && (f.parents || []).includes(folderIds[i])) found.set(id + '|' + kind, [...(found.get(id + '|' + kind) || []), { row_id: id, kind, file_id: f.id }]);
+    }
+  }
+  const twice = new Set([...found.values()].filter((list) => list.length > 1).map(([f]) => f.row_id));
+  return { files: [...found.values()].map(([f]) => f).filter((f) => !twice.has(f.row_id)), twice: [...twice] };
+}
+const sbIsTime = (value) => typeof value === 'string' && /(Z|[+-]\d\d:\d\d)$/.test(value) && Number.isFinite(Date.parse(value));
+function sbJson(text) {
+  try { const value = JSON.parse(text); return value && typeof value === 'object' && !Array.isArray(value) ? value : null; } catch (error) { return null; }
+}
+// An approved or undo file as this workflow writes it, or null: an empty or damaged one was never taken by the poster.
+function sbSentFile(kind, text, rowId) {
+  const f = sbJson(text);
+  if (!f || f.row_id !== rowId) return null;
+  if (kind === 'undo') return f.schema === SB_UNDO_SCHEMA && sbIsTime(f.requested_at) ? f : null;
+  return f.schema === SB_APPROVED_SCHEMA && sbIsTime(f.approved_at) && sbText(f.check_id) && f.payload && typeof f.payload === 'object' ? f : null;
+}
+// The poster's answer, or null when it is not one.
+function sbAnswer(text, rowId) {
+  const r = sbJson(text);
+  if (!r || r.schema !== SB_RESULT_SCHEMA || r.row_id !== rowId || !['DRY_RUN', 'HELD', 'POSTED', 'CANCELLED'].includes(r.status)) return null;
+  const codes = r.reason === null || r.reason === undefined ? [] : String(r.reason).split(',');
+  if (!codes.every((code) => /^[a-z0-9_]{1,64}$/.test(code)) || (r.approved_at && !sbIsTime(r.approved_at)) || (r.requested_at && !sbIsTime(r.requested_at))) return null;
+  if (['POSTED', 'CANCELLED'].includes(r.status) && !/^[\x21-\x7e]{1,30}$/.test(String(r.ac2_doc_no || ''))) return null;
+  if ((r.status === 'HELD' && !['auto', 'new_tick', 'by_hand'].includes(r.retry)) || (r.status === 'DRY_RUN' && !['post', 'hold'].includes(r.would))) return null;
+  return { status: r.status, codes, retry: r.retry, would: r.would, doc: r.ac2_doc_no, approved_at: r.approved_at || '', requested_at: r.requested_at || '' };
+}
+// Every reason why the poster holds a stock bill, in plain words. A fault of the poster itself is shown with its code.
+const SB_POSTER_WORDS = {
+  supplier_not_configured: 'this supplier is not set up in the poster', stock_supplier_off: 'this supplier is not switched on in the poster',
+  creditor_not_found: 'AutoCount does not have this creditor code', creditor_inactive: 'the creditor is not active in AutoCount',
+  before_from_date: 'the bill is dated before the start date of this supplier', invoice_date_in_future: 'the date of the bill is still to come',
+  charge_item_not_set: 'accounts have not named an AutoCount item for its freight or charge', charge_item_not_usable: 'the AutoCount item for its freight or charge is missing, not active or a stock item',
+  approval_withdrawn: 'the approval was taken back', creditor_not_the_suppliers: 'the poster has another creditor code for this supplier',
+  tax_treatment_not_the_suppliers: 'the poster expects other GST from this supplier', billed_more_than_received: 'it bills more than was received',
+  receipt_cancelled: 'the receipt was cancelled', receipt_line_gone: 'a line of the receipt is gone', receipt_changed: 'the receipt was changed after the check',
+  receipt_has_gst: 'the receipt has GST, but this supplier charges none', receipt_tax_code_wrong: 'the receipt has the wrong tax code',
+  receipt_inclusive_wrong: 'the GST-inclusive tick on the receipt is wrong', bill_cannot_be_judged: 'a value on the receipt cannot be read',
+  bill_differs_from_receipt: 'the goods on the receipt do not give the total of the bill', bill_line_not_on_receipt: 'a line of the bill is not on the receipt',
+  part_of_receipt_not_exact: 'it bills a part of the receipt, and it is not certain which', totals_do_not_fit: 'its amounts do not add up',
+  gst_does_not_fit: 'its GST is not the one on the receipt', whole_bill_discount: 'it takes a discount off the whole bill', credit_note: 'it is a credit note',
+  receipt_free_quantity: 'the receipt has free units', receipt_line_discount: 'the receipt has a discount on a line', receipt_too_precise: 'a price or quantity on the receipt has too many decimals',
+  receipt_other_supplier: 'the receipt belongs to another supplier', receipt_already_billed: 'another invoice in AutoCount already bills these goods',
+  supplier_invoice_no_used: 'AutoCount already has an invoice with this number', supplier_invoice_no_used_by_cancelled: 'a cancelled invoice in AutoCount keeps this number, and AutoCount does not take it twice',
+  looks_like_another_invoice: 'AutoCount has an invoice of this supplier with the same total around the same date', marker_already_used: 'this row already has an invoice in AutoCount',
+  currency_differs: 'the receipt is in another currency', currency_rate_invalid: 'the exchange rate on the receipt cannot be right', currency_rates_differ: 'its receipts have different exchange rates',
+  invoice_no_too_long: 'its invoice number has more than 30 characters', invoice_no_unusable: 'its invoice number has no letter or digit', too_many_lines: 'it has too many lines',
+  ac2_login_refused: 'AutoCount refused the login; it is tried again after midnight', approval_changed_after_tick: 'the file was changed after the tick',
+};
+const sbWhy = (codes) => codes.map((code) => SB_POSTER_WORDS[code]
+  || (code.startsWith('ac2_refused_') ? 'AutoCount refused it (' : 'the poster could not finish it (') + code + ')').join('; ');
+const SB_NEW_TICK = 'untick approve, wait until this note changes (the check at :50), then tick again';
+const SB_SAYS = {
+  by_hand: ['BY HAND', 'Key this bill in AutoCount by hand. The next check then finds it.'],
+  new_tick: ['NOT POSTED', 'Put it right, then ' + SB_NEW_TICK + '.'],
+  auto: ['HELD', 'It is tried again by itself and posted once that is put right. No new tick is needed.'],
+};
+// What the row says about an answer to its approval that is not about an undo.
+function sbAnswerSays({ status, codes, retry, would, doc }) {
+  if (status === 'DRY_RUN') return ['DRY RUN', (would === 'post' ? 'Trial run: this bill would be posted.' : 'Trial run: this bill would not be posted: ' + (sbWhy(codes) || 'no reason given') + '.') + ' Nothing was written. Key it as today.'];
+  if (status === 'HELD') return [SB_SAYS[retry][0], 'Not posted: ' + (sbWhy(codes) || 'no reason given') + '. ' + SB_SAYS[retry][1]];
+  if (status === 'CANCELLED') {
+    return ['CANCELLED', doc + ' is cancelled in AutoCount.' + (codes.length ? ' Look at it there: something did not come back as it should (' + codes.join(', ') + ').' : '')
+      + ' AutoCount keeps the number of the bill on it and does not take it twice, so key the bill by hand with an ending such as -R1.'];
+  }
+  const wrong = codes.filter((code) => code !== 'rounding_difference' && !code.startsWith('undo_'));
+  return ['POSTED', 'Posted as ' + doc + '.' + (codes.includes('rounding_difference') ? ' The total differs by a rounding.' : '')
+    + (wrong.length ? ' Look at it in AutoCount now, something is not as planned: ' + wrong.join(', ') + '.' : '') + ' To cancel it, tick undo.'];
+}
+const sbShortTime = (iso) => (iso ? new Date(Date.parse(iso) + 8 * 3600000).toISOString().slice(0, 16).replace('T', ' ') : '');
+// Keys in order at every level, as the poster hashes a payload. All its texts are printable ASCII, its numbers whole.
+const sbInOrder = (v) => (Array.isArray(v) ? v.map(sbInOrder) : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sbInOrder(v[k])])) : v);
+
+// One row: what goes to the poster now, and what the row says. `cells` is the row as it stands this minute, `look` what sbCheckAll
+// said of it, `sent` its approved file, `undo` its undo file, `answer` the poster's. `unsure`: the answer could not be read.
+// Returns { file: { kind, content }, says: { posting, posting_note, sent_at }, unsaved }: `unsaved` is said when the file was not saved.
+// No `says` = the row keeps what it says.
+function sbHandOver(rowId, cells, look, { sent, undo, answer, unsure }, nowIso) {
+  const says = ([posting, note], at = sent && sent.approved_at) => ({ posting, posting_note: note, sent_at: sbShortTime(at) });
+  const undoHint = cells.undo === true ? ' Undo works only when posting says POSTED: untick undo.' : '';
+  // Since the comparison a person changed the row: what was compared does not count for it.
+  const known = look.known && SB_PEOPLE.every((name) => cells[name] === look.seen[name]);
+  // An answer to an earlier approval says nothing about this one. Only POSTED always counts: that invoice stands in AutoCount, and the
+  // poster never takes a second approval while it does.
+  const now = answer && (answer.status === 'POSTED' || (sent ? answer.approved_at === sent.approved_at : answer.status === 'CANCELLED')) ? answer : null;
+  if (unsure && ['POSTED', 'UNDO ASKED', 'UNDO NOT DONE'].includes(cells.posting)) return {};
+  const approve = (payload) => {
+    const body = sbInOrder(payload);
+    return { kind: 'approved', content: { schema: SB_APPROVED_SCHEMA, kind: 'stock_pi', row_id: rowId, check_id: look.check_id, approved_at: nowIso, payload: body, payload_sha256: apSha256Text(JSON.stringify(body)) } };
+  };
+  const takeBack = () => {
+    const body = sbInOrder({ ...sent.payload, withdrawn: true });
+    return { kind: 'approved', content: { ...sent, payload: body, payload_sha256: apSha256Text(JSON.stringify(body)) } };
+  };
+
+  if (now && now.status === 'POSTED') {
+    const asked = undo && !(Date.parse(undo.requested_at) <= Date.parse(now.approved_at)) ? undo : null;
+    const refused = Boolean(asked) && now.requested_at === asked.requested_at && now.codes.some((code) => code.startsWith('undo_'));
+    if (asked && !refused) return { says: says(['UNDO ASKED', 'The poster cancels ' + now.doc + ' on its next run. That cannot be called back.']) };
+    // A tick counts only when the person saw the row say POSTED: one from before the posting, or one that was refused, is used up.
+    const last = refused ? ' The last undo was refused (' + now.codes.join(', ') + ').' : '';
+    if (cells.undo !== true) { const [posting, note] = sbAnswerSays(now); return { says: says([posting, note + last]) }; }
+    if (cells.posting !== 'POSTED' && (cells.posting !== 'UNDO ASKED' || asked)) {
+      return { says: says(['UNDO NOT DONE', 'Posted as ' + now.doc + ', and it is still in AutoCount.' + (last || ' Undo was ticked before the bill was posted, so it was not used.')
+        + ' To cancel it, untick undo, wait until posting says POSTED (the check at :50), then tick undo again.']) };
+    }
+    return { file: { kind: 'undo', content: { schema: SB_UNDO_SCHEMA, row_id: rowId, requested_at: nowIso } },
+      says: says(['UNDO ASKED', 'The poster cancels ' + now.doc + ' on its next run. That cannot be called back.']),
+      unsaved: says(['POSTED', 'Posted as ' + now.doc + '. The undo could not be sent: the next check tries again.']) };
+  }
+
+  const live = Boolean(sent) && sent.payload.withdrawn !== true;
+  const tick = cells.approve === true && cells.set_aside !== true && cells.undo !== true;
+  const mine = live && tick && sbText(cells.approved_check) === sent.check_id;
+  const keyed = known && look.status === 'IN AUTOCOUNT';
+  const plan = known ? look.plan : null;
+  const wanted = known && tick && look.status === 'APPROVED' && Boolean(plan && plan.payload);
+  // What a row without a file at the poster says.
+  const idle = (back) => {
+    if (now && now.status === 'CANCELLED') return says(sbAnswerSays(now));
+    if (keyed) return cells.posting === 'DRY RUN' ? null : says(['', '']);
+    if (plan && plan.stop === 'BY HAND') return says(['BY HAND', 'The automation does not post this bill: ' + plan.why + '. Once it is approved, staff key it in AutoCount.' + undoHint]);
+    if (plan && plan.stop) return says(['WAITS', 'The automation cannot post this bill yet: ' + plan.why + '. Once that is put right, the next check sends it, or asks for a new tick when the check has changed.' + undoHint]);
+    if (back) return says(['WITHDRAWN', 'The approval was taken back. If the poster was faster, the next check says POSTED. To send the bill, tick approve.' + undoHint]);
+    return says(['', undoHint.trim()]);
+  };
+  if (live && mine && (!known || wanted)) {
+    return { says: now ? says(sbAnswerSays(now)) : says(['SENT', 'Approved and sent. The poster picks it up on its next run.' + (unsure ? ' Its answer could not be read.' : '')]) };
+  }
+  if (wanted && !unsure && !(now && now.status === 'CANCELLED' && !sent)) {
+    return { file: approve(plan.payload), says: says(['SENT', 'Approved and sent. The poster picks it up on its next run.'], nowIso),
+      unsaved: says(['NOT SENT', 'Approved, but the file for the poster could not be saved. The next check tries again.'], '') };
+  }
+  if (live) {
+    return { file: takeBack(), says: idle(true),
+      unsaved: says(['NOT TAKEN BACK', 'The approval is gone, but the file at the poster could not be marked. The next check tries again; until then the bill can still be posted.']) };
+  }
+  return !known || unsure ? {} : { says: idle(Boolean(sent)) };
+}
+// ==== END xb_stock_bills.js block "queue" ====

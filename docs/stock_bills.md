@@ -15,9 +15,15 @@ Sheet tab `Stock bills`: one row per supplier and invoice
    v
 A person looks at the differences and approves. Staff then key the invoice in AutoCount, as today.
 The next check finds it there and says so.
+
+With `post_approved` on (it is off):
+   approved row --> approved/<row_id>.json --> the AutoCount AP poster makes the purchase invoice
+   its answer   <-- results/<row_id>.json      the row says what came of it, and offers the undo
 ```
 
-They never write to AutoCount, never call the AutoCount poster, and never move, rename or delete a file.
+They never write to AutoCount and never move, rename or delete a supplier's file. Compare hands approved bills to the
+[AutoCount AP poster](../autocount-ap-poster/README.md#stock-bills) only while its setting `post_approved` is `on`
+([below](#handing-approved-bills-to-the-poster)).
 
 ## Files
 
@@ -27,6 +33,7 @@ They never write to AutoCount, never call the AutoCount poster, and never move, 
 | `n8n-workflows/stock_bill_check.workflow.json` | Stock Bills - Compare With Orders And Goods Received |
 | `n8n-workflows/shared/xb_stock_bills.js` | the rules, copied into both by `n8n-workflows/scripts/generate_stock_bills_code.py` |
 | `tests/test_stock_bills_workflows.py` | runs both committed workflows offline against made-up data |
+| `tests/test_stock_bills_handover.py` | the hand-over: its files are read, posted and undone by the real poster program against a made-up AutoCount |
 
 They use [AP Bills - Read Invoice](ap_bills_read_invoice.md) (reads one file), AP Approvals - Save Queue File (saves one
 small file in Drive) and XB Ops Alert Email.
@@ -52,7 +59,12 @@ Row 1 holds these headings, in any order. Other columns may stand beside them.
 | `use_receipts` | **person** | receipt numbers, when the check cannot tell which ones belong to the bill (`GR-000001, GR-000002`; `gr 000001` with a space is fine too) |
 | `set_aside` | **person** | tick box: leave this bill alone. Untick to bring it back. A new file of it that nobody can read still gets a row of its own, and so does a bill with its number but another date, currency or amount. The note of that row says that this one was set aside |
 
-The workflows never write into the last four.
+| `undo` | **person** | tick box: cancel the invoice that the poster made. It works only while `posting` says `POSTED` |
+| `posting`, `posting_note` | workflow | what became of the bill at the poster, and the next step. Empty while `post_approved` is `off` |
+| `sent_at` | workflow | when the approval that counts now was sent to the poster (Singapore time) |
+
+The workflows never write into the cells of a person or of the page. All 34 headings must be there, also while nothing is
+handed to the poster.
 
 **When someone types over a cell of the workflow,** the next hourly check writes it again. Only `invoice_no` and `document` say
 which bill the row is about, so they are not guessed:
@@ -99,7 +111,7 @@ which bill the row is about, so they are not guessed:
 | `CANNOT READ` | nobody could read the file; `result` says why. Such a file never hides in the row of a credit note, of a bill that is set aside, or of one that was finished more than 90 days ago | replace the file by a better copy, or compare by hand |
 | `NO SUPPLIER` | no usable row in `Stock suppliers` fits | add or correct that row |
 | `BY HAND` | a credit note. The invoice it belongs to keeps its own row and is compared as usual | key it by hand |
-| `APPROVED` | approved, not yet in AutoCount | key the invoice from the goods receipt |
+| `APPROVED` | approved, not yet in AutoCount | key the invoice from the goods receipt. With `post_approved` on, `posting` says who acts |
 | `IN AUTOCOUNT` | AutoCount has the invoice and its total and currency agree. 90 days after the invoice date the row is not looked at any more | nobody |
 | `SET ASIDE` | a person took it out | nobody |
 | `FILE GONE` | nobody could read the file, and it was deleted or replaced in Drive. A readable copy has its own row, or stands in the row of its bill | nobody |
@@ -115,6 +127,56 @@ change of the bill, its order, its receipt or its own invoice still asks for a n
 than the receipt has left, the finished bill stays as it is: the row of that later bill says it.
 
 To get rid of a row, tick `set_aside`. A deleted row comes back within the hour while its file is in Drive.
+
+## Handing approved bills to the poster
+
+**Off by default** (`post_approved` in Stock Check Settings: `off` or `on`). Off: no file is written, the four new columns stay
+empty, and staff key every approved bill. On: every hourly check does this for each open row.
+
+1. It works out what may be posted: the exact receipt lines, the freight and charges, the GST and the totals. Any doubt keeps
+   the bill by hand, and `posting_note` says why, **before anyone ticks it**.
+2. A bill that is `APPROVED` and may be posted gets one file, `approved/<row_id>.json`, in the queue of the poster. The same
+   approval is never sent twice.
+3. When the tick or the check goes away, or staff key the bill, the file is marked as taken back. The poster then leaves it.
+4. The poster's answer is put into the row. An answer to an earlier approval is ignored.
+
+| `posting` | Meaning | Who acts |
+| --- | --- | --- |
+| empty | nothing to say: not approved yet, or staff keyed it | nobody |
+| `BY HAND` | the automation does not post this bill, `posting_note` says why | staff key it in AutoCount |
+| `WAITS` | something must be put right in AutoCount first: the goods are not received, the GST on the receipt is wrong, or another open row bills the same receipt | the person who keys receipts |
+| `SENT` | at the poster, no answer yet | nobody |
+| `NOT SENT`, `NOT TAKEN BACK` | the file could not be saved. The next check tries again. `NOT TAKEN BACK`: until then the bill can still be posted | nobody, unless it stays |
+| `DRY RUN` | the poster runs on trial: it says whether it would post, and writes nothing | staff key it, as today |
+| `HELD` | the poster tries it again by itself, for example until accounts name an AutoCount item for the freight | the note says what is missing |
+| `NOT POSTED` | not tried again for this approval | put it right, untick `approve`, wait for the next check, tick again |
+| `WITHDRAWN` | the approval was taken back in time, or the poster was faster and the next check says `POSTED` | tick `approve` to send it again |
+| `POSTED` | the invoice is in AutoCount, `posting_note` has its number | nobody; tick `undo` to cancel it |
+| `UNDO ASKED` | the poster cancels the invoice on its next run. That cannot be called back | nobody |
+| `UNDO NOT DONE` | the invoice still stands: `undo` was ticked before the bill was posted, or AutoCount refused the undo | untick `undo`, wait until it says `POSTED`, tick it again |
+| `CANCELLED` | the invoice is cancelled. AutoCount keeps the bill's number on it | key the bill by hand, with an ending such as `-R1` |
+
+**What stays by hand**
+
+- its price or its goods are not those of the receipt, or a line is not found in AutoCount;
+- it bills a part of a receipt and more than one line could be meant, or its items were matched by style only and it does not
+  take the whole receipt;
+- a discount on the whole bill, free units, a discount on a receipt line, a credit note;
+- GST that does not fit, or amounts that do not add up. Up to 5 cents (5 yen) is a rounding: it posts;
+- an invoice number of more than 30 characters, more than 400 lines, a price with more than 6 decimals;
+- another currency than the receipt, no rate, or receipts with different rates.
+
+**A receipt that is put right** (`WAITS`): the next check sends the bill when the check is still the one that was approved. When
+the check has changed, the row asks for a new tick.
+
+**Name of a supplier in the poster's settings.** The file calls a supplier by its creditor code in small letters: the key in
+`stock_suppliers` for `400-X001` is `400-x001` (any sign but a letter, a digit, `-` or `_` becomes `-`). A supplier that is not
+there is `HELD`.
+
+**Do not delete a row that was sent.** Untick `approve` and wait for `WITHDRAWN` first: nobody takes the file of a deleted row back.
+
+**Switching `post_approved` off again** stops new files and leaves the last words in the row. What was sent stays at the poster: to
+stop that too, set the supplier to `off` there, or untick the bills first and wait for `WITHDRAWN`.
 
 ## The tab `Stock suppliers`
 
@@ -276,7 +338,7 @@ Nothing here is done yet. Each step needs the owner's OK. Real names, prices and
    - [ ] one row per invoice, also for the bills that lie there as PDF and Excel
    - [ ] currency, goods, freight, tax and total are what the paper says
    - [ ] a second run adds nothing
-7. **Compare:** open the check and click Execute. For each row, open the bill, the order and the receipt in AutoCount:
+7. **Compare:** open the check (`post_approved` is `off`) and click Execute. For each row, open the bill, the order and the receipt in AutoCount:
    - [ ] the receipts named in the row are the right ones, or the row says `CANNOT MATCH`
    - [ ] every difference in the row is real, and every difference you find by hand is in the row
    - [ ] a bill that is already keyed says so, with its number
@@ -296,7 +358,43 @@ Nothing here is done yet. Each step needs the owner's OK. Real names, prices and
 10. **Go live:** make the two tabs in the real Sheet, fill `folder_id`, set the real Sheet, inbox and start date, empty the
     folder for readings, publish both workflows. Look at the first real row together with the approver.
 
-**Undo:** unpublish both workflows. Then hide or delete the two tabs, and delete the two workflows and the folder for
+### Live steps of the hand-over
+
+The numbers go on from the poster's own list ([L1, L2 and L4](../autocount-ap-poster/README.md#live-steps)). Each has its own OK.
+
+**L3, the new Compare, `post_approved` off** (nothing is handed over)
+
+1. When the tab `Stock bills` was made before this change: keep a copy of the Sheet, then add the headings `undo`, `posting`,
+   `posting_note` and `sent_at` at the right end, and make `undo` a tick box. Do this **before** both workflows are updated:
+   without the headings they stop with `SB_SHEET_COLUMNS`. Older copies ignore extra columns.
+2. Back up both live workflows, then update both from the merged exports (they share the code). Keep `post_approved` `off`. Fill in
+   the three folder ids (`approved_folder_id`, `undo_folder_id`, `results_folder_id`: the folders that AP Approvals uses), the
+   Google login on the ten HTTP steps, and the id of AP Approvals - Save Queue File in the step Save Queue File.
+3. *Proof:* one run by hand ends well; every row as before, the new cells empty, no new file in `approved/`.
+4. *Undo:* put the two downloads back. The four columns can stay.
+
+**L3b, trial of the files** (trial Sheet and three empty trial folders, never the poster's own)
+
+- [ ] `post_approved` `on`, run Compare: bills that stay by hand say `BY HAND` with a reason you agree with; the others say nothing
+- [ ] approve one: one file in `approved/`, `SENT`. Run again: no change
+- [ ] open the file: the receipt lines, freight and totals are those of the bill
+- [ ] untick: `WITHDRAWN`, and the file holds `"withdrawn": true`
+- [ ] take a folder id away: the run ends with `SB_SETTINGS`. Put it back
+- [ ] run once with no file in the three folders, and once with files in all three
+
+**L5, `post_approved` on, the poster still in dry run** (after L4)
+
+1. Look at the rows that say `APPROVED` now: all of them are sent with the first run. Untick those that staff are about to key.
+2. Set the real folder ids and `post_approved` `on`.
+3. *Proof:* over some days `DRY RUN` says "would be posted" for the bills that staff key without a change, and gives the right
+   reason for the others.
+4. *Undo:* `post_approved` `off`.
+
+**L6, the first real bill** (owner's OK): one supplier to `mode` `post` in the poster, one approved bill. Compare the invoice with
+the paper line by line, then also try the undo on a bill that may be cancelled. *Undo:* the supplier back to `dry_run`, `undo` on the row.
+**L7:** accounts confirm the first invoices, then supplier by supplier.
+
+**Undo of the bill check itself:** unpublish both workflows. Then hide or delete the two tabs, and delete the two workflows and the folder for
 readings if they are not wanted. When one of the three called workflows was imported anew in step 1, import the download
 that was kept there again, over the same workflow, publish it, and compare it once more: ids, logins and settings must be
 back as they were. AutoCount and the supplier files were never touched.
@@ -327,6 +425,10 @@ that new bills are not found, the other that the rows keep their last result.
 | `SB_AC_FILE_DOWNLOAD`, `SB_AC_FILE` | the file is damaged, cut off, empty or without a date, or dated in the future (check the clock of the AutoCount server). The next export writes a new one |
 | `SB_STEP_NOT_RUN` | n8n could not run one of its Code steps: none was free within a minute, it took too long or the memory was full. The run stopped there and nothing wrong was written. The next hour does it again. When it goes on, look at the memory of the n8n server and restart n8n |
 | `unexpected_error` | a step failed without a code of its own. A packed AutoCount file that cannot be unpacked at all gives this one, from the step Unpack File: the next export puts it right. The same when n8n could not run the step before it, Name As Packed File: the next hour does it again. Else open the run named in the email |
+| `SB_QUEUE_LIST` | Google Drive gave no complete list of the poster's folders. No row was updated. Look again after an hour |
+| `SB_QUEUE_READ` | a file of the poster's folders could not be read. That row waits, or says that its answer could not be read. A tick that goes away is still passed on when only the answer is damaged. When it stays, look at the poster's runs |
+| `SB_QUEUE_SAVE` | a file for the poster could not be saved. The row says `NOT SENT` or `NOT TAKEN BACK`. The next check tries again. See the runs of AP Approvals - Save Queue File |
+| `SB_QUEUE_TWICE` | two files with the same name lie in one of the poster's folders. The row is left alone until one is gone: keep the newest |
 | `SB_AC_FILE_OLD` | the purchase file is older than 3 hours. See the AC2 ARAP Aging task and its `purchase_documents_problem`. Told once, then once a day at 09:00 |
 
 ## Offline checks
@@ -334,6 +436,7 @@ that new bills are not found, the other that the rows keep their last result.
 ```text
 python n8n-workflows/scripts/generate_stock_bills_code.py --check
 python -m unittest tests.test_stock_bills_workflows
+python -m unittest tests.test_stock_bills_handover
 ```
 
 After a change in `xb_stock_bills.js`, run the generator without `--check`. It also copies the block "decimal" of
