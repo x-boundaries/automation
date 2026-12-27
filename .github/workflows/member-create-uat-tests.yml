@@ -378,6 +378,13 @@ on:
       - "n8n-workflows/marketplace_*.workflow.json"
       - "tests/test_marketplace_*.py"
       - "tests/fixtures/marketplace_*"
+      # The nightly check of AutoCount's Shopify sales (#520 rows 98 and 168), its installer (tested with Windows
+      # PowerShell 5.1 -DryRun), example settings, runbook and tests. The Windows suite runs the tests.
+      - "scripts/sales_checks_*.py"
+      - "scripts/install_sales_checks_*.ps1"
+      - "config/sales_checks.example.json"
+      - "docs/sales_checks.md"
+      - "tests/test_sales_checks_*.py"
       # AP approvals page (#117). The Windows suite runs tests/test_ap_approval_page.py (the real page in headless
       # Chrome on the runner image behind fake Google Drive and Sheets connectors, fake rows). Exact entries.
       - "dashboards/ap_approvals/approval_page.html"

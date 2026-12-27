@@ -52,6 +52,7 @@ def raw_settings(tmp, **overrides):
                sales_folder=str(Path(tmp) / "drive" / "sales"), removals_folder=str(Path(tmp) / "drive" / "removals"),
                courier_folder=str(Path(tmp) / "courier" / "state"),
                marketplace_folder=str(Path(tmp) / "marketplace" / "daily"),
+               sales_checks_folder=str(Path(tmp) / "sales_checks"),
                ap_poster_folder=str(Path(tmp) / "drive" / "ap_poster"), mirror_log_dir=str(Path(tmp) / "mirror"),
                member_sync_folder=str(Path(tmp) / "drive" / "member_sync"),
                member_core_folder=str(Path(tmp) / "drive" / "member_core"),
@@ -113,6 +114,8 @@ def healthy_obs():
         "courier_statements_status": courier_status(),
         # The marketplace job's status file after this morning's 06:15 run.
         "marketplace_net_sales_status": marketplace_status(),
+        # The sales checks' status file after this morning's 05:45 run.
+        "sales_checks_status": sales_checks_status(),
         # The AP poster's status file after its 07:20 run (the shared fixture as a clean run, no hold).
         "ap_poster_status": poster_status(),
         # #325 row 3: the VM jobs' did-it-run files (the shared fixture): the member sync and member core after
@@ -137,6 +140,13 @@ def marketplace_status(**changes):
 
     return {"schema": "xb.marketplace_daily.status.v1", "finished_at": "2026-11-19T06:15:20+08:00", "code": "nothing_due", "exit": 0,
             "failed_mornings": 0, "good_set_of": "2026-11-16", "sign_in_needed": False, "emails_waiting": 0, "old_files_left": False, **changes}
+
+
+def sales_checks_status(**changes):
+    """What scripts/sales_checks_daily.py writes on a normal morning."""
+
+    return {"schema": "xb.sales_checks.status.v1", "finished_at": "2026-11-19T05:45:00+08:00", "code": "done", "exit": 0, "list_of": "2026-11-19",
+            "orders": 12, "to_put_right": 9, "new_to_put_right": 0, "not_explained": 0, "new_not_explained": 0, "lines_without_cost": 1, **changes}
 
 
 def courier_status(**changes):
@@ -266,13 +276,13 @@ class RuleTests(unittest.TestCase):
         # extract and its alert route (#246 L8-D), plus the member removals task (#268 R2), plus the courier
         # statement downloader (#342 S2), plus the AP poster (#117 AUTOPOST S3), plus the member sync, member core
         # and XT till status did-it-run checks and the n8n backup age (#325 rows 3 and 4), plus the SiteGiant
-        # orders into AutoCount (#520 row 11a), plus the three report jobs of this PC (#292 row 52) and the
-        # marketplace job (#520 row 90): 27 jobs.
+        # orders into AutoCount (#520 row 11a), plus the three report jobs of this PC (#292 row 52) the
+        # marketplace job (#520 row 90) and the sales checks (#520 row 98): 28 jobs.
         self.assertEqual([e["job"] for e in event["jobs"]], [
             "member_sync", "member_core", "member_tags", "member_removals", "xt_till_status", "ac2_stock_export",
             "stock_alert_route", "arap_export", "arap_alert_route", "ac2_sales_export", "sales_alert_route",
             "sitegiant_orders", "ap_poster", "sales_weekly", "stock_issues_monthly", "restock_list", "marketplace_net_sales",
-            "energygrid_daily_bills", "energygrid_retention", "courier_statements", "drive_mirror", "n8n_backup",
+            "sales_checks", "energygrid_daily_bills", "energygrid_retention", "courier_statements", "drive_mirror", "n8n_backup",
             "n8n_workflows", "simba_intake", "server_tasks", "checker", "drive_folder"])
         self.assertEqual(event["schema"], "xb.daily_health.v1")
         self.assertEqual((event["date"], event["checked_at"]), ("2026-11-19", "2026-11-19T07:30+08:00"))
@@ -281,7 +291,7 @@ class RuleTests(unittest.TestCase):
         for e in event["jobs"]:
             with self.subTest(job=e["job"]):
                 if e["job"] in ("member_sync", "member_core", "member_tags", "member_removals", "xt_till_status",
-                                "simba_intake", "sales_alert_route", "sitegiant_orders", "courier_statements", "ap_poster", "marketplace_net_sales",
+                                "simba_intake", "sales_alert_route", "sitegiant_orders", "courier_statements", "ap_poster", "marketplace_net_sales", "sales_checks",
                                 "n8n_backup", "sales_weekly", "stock_issues_monthly", "restock_list"):
                     self.assertEqual((e["state"], e["verdict"]), ("not_installed", "NA"))
                 elif e["job"] == "n8n_workflows":
@@ -479,7 +489,7 @@ class RuleTests(unittest.TestCase):
 
     def test_job_list_puts_the_arap_route_right_after_the_arap_export(self):
         jobs = list(health.JOBS)
-        self.assertEqual(len(jobs), 27)
+        self.assertEqual(len(jobs), 28)
         self.assertEqual(jobs.index("arap_alert_route"), jobs.index("arap_export") + 1)
         self.assertEqual(health.REASONS["arap_alert_route"], health.REASONS["stock_alert_route"])
 
@@ -1358,6 +1368,60 @@ class MarketplaceNetSalesTests(unittest.TestCase):
             self.assertEqual(self.shown(status, now)[0], verdict)
             if code == "done":
                 (case.dir / "work" / "runs" / case.runs()[-1] / "run.json").unlink()
+
+
+class SalesChecksTests(unittest.TestCase):
+    """#520 rows 98 and 168: the nightly check of AutoCount's Shopify sales, from its own status file."""
+
+    def shown(self, status, now=NOW):
+        obs = dict(healthy_obs(), sales_checks_status=status)
+        e = entry(judge(obs, now=now, expected=dict(settings()["expected"], sales_checks="on")), "sales_checks")
+        return e["verdict"], e["reasons"], e["detail"], e["count"]
+
+    def test_a_normal_morning_carries_the_count_of_new_orders(self):
+        self.assertEqual(self.shown(sales_checks_status()), ("OK", [], None, 0))
+        self.assertEqual(self.shown(sales_checks_status(new_to_put_right=3)), ("OK", [], None, 3))
+
+    def test_each_thing_that_is_wrong(self):
+        for changes, verdict, reasons, detail, count in (
+                ({"code": "does_not_add_up", "exit": 1, "list_of": "2026-11-18"}, "WARN", ["run_failed"], "does_not_add_up", 0),
+                ({"code": "key_missing", "exit": 1, "list_of": None, "orders": 0}, "WARN", ["run_failed"], "key_missing", None),  # the Hub has no list at all
+                ({"new_not_explained": 2, "not_explained": 5, "new_to_put_right": 4}, "WARN", ["order_not_explained"], None, 2),
+                ({"not_explained": 5}, "OK", [], None, 0),  # seen for a week already
+                ({"code": "shopify_not_reached", "exit": 1, "list_of": "2026-11-16"}, "WARN", ["run_failed"], "shopify_not_reached", 0),
+                ({"code": "shopify_not_reached", "exit": 1, "list_of": "2026-11-15", "new_not_explained": 1}, "FAIL", ["list_too_old", "run_failed"], "shopify_not_reached", 4),
+                ({"finished_at": "2026-11-18T05:45:00+08:00"}, "WARN", ["last_run_old"], None, 0),  # this morning's run is missing
+                ({"finished_at": "2026-11-17T05:45:00+08:00"}, "FAIL", ["last_run_too_old"], None, 0)):
+            self.assertEqual(self.shown(sales_checks_status(**changes)), (verdict, reasons, detail, count), changes)
+
+    def test_a_file_that_is_not_the_contract_is_no_status(self):
+        for bad in (None, [], {}, {**sales_checks_status(), "order": "x"}, *(sales_checks_status(**change) for change in (
+                {"schema": "x"}, {"finished_at": "2026-11-19T05:45:00"}, {"code": "Not done"}, {"code": 1}, {"exit": 9}, {"exit": True}, {"list_of": "2026-02-30"},
+                {"list_of": None}, {"orders": -1}, {"to_put_right": "1"}, {"new_to_put_right": None}, {"new_not_explained": True}, {"lines_without_cost": 1.5}))):
+            self.assertEqual(self.shown(bad)[:2], ("FAIL", ["status_missing"]), bad)
+
+    def test_the_job_writes_what_is_read_here(self):
+        """The real file of the real job, for a good night and one that fails."""
+
+        sys.path.insert(0, str(ROOT / "tests"))
+        import test_sales_checks_daily as own  # noqa: E402 - the job with its made-up shop
+
+        case = own.ChecksCase()
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        case.refunded_twice(day="2026-12-18", back="2026-12-22")
+        now = datetime(2026, 12, 27, 7, 30, tzinfo=SGT)
+        case.job(expect="done")
+        self.assertEqual(self.shown(case.status(), now), ("OK", [], None, 1))
+        case.shop.rights = ("read_orders",)
+        case.job(expect="shopify_rights_differ")
+        self.assertEqual(self.shown(case.status(), now), ("WARN", ["run_failed"], "shopify_rights_differ", 1))
+
+    def test_every_code_of_the_job_can_be_shown(self):
+        import sales_checks_daily as checks  # noqa: E402
+
+        for code in checks.CODES:
+            self.assertTrue(health.is_detail_code(code) and health.SalesChecksRules.code_re.fullmatch(code), code)
 
 
 class CourierStatementsTests(unittest.TestCase):

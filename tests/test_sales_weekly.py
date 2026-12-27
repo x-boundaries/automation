@@ -1853,6 +1853,18 @@ class SiteGiantTests(Base):
         self.assertEqual([r["cells"][0] for r in section(monthly, "Also this month")["rows"]][-1],
                          "Not in SiteGiant's file of 6 Dec yet, so from AutoCount: all of Oct 2026.")
 
+    def test_a_month_is_final_once_sitegiant_says_so(self):
+        self.held()
+        month = next(x for x in self.net["months"] if (x["month"], x["platform"]) == ("2026-11", "Lazada"))
+        month["open"], month["figure"][1], month["days"][0][2] = 0, "Confirmed", "Confirmed"
+        for order in month["orders"]:
+            order[3], order[5] = "Confirmed", ""
+        (self.f.finance / mos.FILE).write_text(json.dumps(self.net), encoding="utf-8")
+        weekly, monthly = self.run_job()   # in AutoCount's own word Lazada's November can still change
+        self.assertIn("Not final yet and may change: Shopee Nov 2026, Lazada Dec 2026, Shopee Dec 2026.",
+                      [r["cells"][0] for r in section(weekly, sw.ALSO)["rows"]])
+        self.assertIn("Not final yet and may change: Shopee Nov 2026.", [r["cells"][0] for r in section(monthly, "Also this month")["rows"]])
+
     def test_no_line_when_the_file_holds_every_order(self):
         self.site = {k: (day, round(net * 109), code) for k, (day, net, code) in self.orders().items()}
         self.write_file(self.site)

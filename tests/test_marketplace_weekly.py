@@ -24,6 +24,7 @@ for folder in (REPO / "scripts", REPO / "tests"):
 
 import marketplace_match as mm  # noqa: E402
 import marketplace_weekly as weekly  # noqa: E402
+import sales_margin_outputs as outputs  # noqa: E402
 import test_marketplace_items as items_tests  # noqa: E402
 import test_marketplace_match as base  # noqa: E402
 import test_marketplace_shopee_files as own_tests  # noqa: E402
@@ -891,6 +892,31 @@ class AutoCountFilesTest(WeeklyCase):
         del raw["outputs"]["sales"]["sales_lines_2026-09.csv"]
         self.manifest.write_text(json.dumps(raw), encoding="utf-8")
         self.stops("autocount_missing", where="2026-09")
+
+    def test_the_first_day_of_a_month_without_a_sale_yet(self):
+        """The nightly builder writes no sales lines for it. The orders of the same night say whether that is right."""
+        self.pull(read_on="2027-01-01")
+        whole = json.loads(self.manifest.read_text(encoding="utf-8"))
+        del whole["outputs"]["sales"]["sales_lines_2027-01.csv"]
+        path = self.dir / "finance" / outputs.ORDER_LINES_NAME
+
+        def orders_on(*days, **changes):
+            path.write_bytes(gzip.compress(json.dumps({
+                "schema": outputs.ORDER_LINES_SCHEMA, "version": outputs.ORDER_LINES_VERSION, "as_of_local": "2027-01-01T02:40:11", "data_from": "2026-08-01",
+                "document_fields": list(outputs.DOCUMENT_FIELDS), "documents": [[(date.fromisoformat(day) - date(2026, 8, 1)).days, 0, "IV", "IV-1", "", None, []] for day in days],
+                **changes}).encode("utf-8")))
+            whole["outputs"]["finance"][path.name] = sha(path)
+            self.manifest.write_text(json.dumps(whole), encoding="utf-8")
+
+        self.manifest.write_text(json.dumps(whole), encoding="utf-8")
+        self.stops("autocount_missing")  # no orders file: nobody can say
+        orders_on("2026-12-31", "2027-01-01")
+        self.stops("autocount_missing", where="2027-01")
+        orders_on("2026-12-31", as_of_local="2026-12-31T02:40:11")
+        self.stops("autocount_missing", where="2027-01")
+        orders_on("2026-12-31")
+        self.command("run")
+        self.assertIn("(done)", self.said)
 
 
 class MatchTest(WeeklyCase):

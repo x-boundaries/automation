@@ -46,6 +46,7 @@ NOTICES = WF / "ap_approvals_daily_notices.workflow.json"
 LISTS = WF / "ap_approvals_refresh_lists.workflow.json"
 CONSIGN = WF / "consignment_invoice_check.workflow.json"
 STOCK_DRAFTS = WF / "stock_bill_drafts.workflow.json"
+STOCK_CHECK = WF / "stock_bill_check.workflow.json"
 ACCOUNTS = WF / "accounts_notice_email.workflow.json"
 OPS = WF / "ops_alert_email.workflow.json"
 GENERATOR = WF / "scripts" / "generate_ap_approvals_code.py"
@@ -3195,9 +3196,9 @@ class CalledFieldsTests(unittest.TestCase):
 
     CALLED = {"REPLACE_WITH_AP_APPROVALS_ADD_ROW_WORKFLOW_ID": ADD, "REPLACE_WITH_AP_APPROVALS_SAVE_QUEUE_FILE_WORKFLOW_ID": SAVE}
     # The invoice reader's request is not here: no workflow sends it yet. bill_request() is its shape.
-    # Save Reading is also checked by tests/test_stock_bills_workflows.py, which CI runs when its workflow changes.
+    # The two stock bill calls also run in the stock bill tests, which CI runs when their workflows change.
     CALLS = {(CONSIGN, "Add Approval Row", ADD), (ADD, "Save Pending File", SAVE), (SYNC, "Save Queue File", SAVE),
-             (STOCK_DRAFTS, "Save Reading", SAVE)}
+             (STOCK_DRAFTS, "Save Reading", SAVE), (STOCK_CHECK, "Save Queue File", SAVE)}
 
     @staticmethod
     def sent(caller: Path, step: str) -> dict:

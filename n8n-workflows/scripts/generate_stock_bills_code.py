@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SHARED = ROOT / "n8n-workflows" / "shared"
 DECIMAL = ("xb_bill_reader.js", "decimal")
 HASH = ("xb_ap_approvals.js", "hash")
-BILLS, FIND, COMPARE = (("xb_stock_bills.js", name) for name in ("bills", "find", "compare"))
+BILLS, FIND, COMPARE, PLAN, QUEUE = (("xb_stock_bills.js", name) for name in ("bills", "find", "compare", "plan", "queue"))
 # workflow file -> {Code node name: [(shared file, block name), in the order they appear in the node]}
 TARGETS = {
     "stock_bill_drafts.workflow.json": {
@@ -34,7 +34,9 @@ TARGETS = {
     },
     "stock_bill_check.workflow.json": {
         "Plan Check": [DECIMAL, HASH, BILLS, COMPARE],
-        "Compare Bills": [DECIMAL, HASH, BILLS, COMPARE],
+        "Compare Bills": [DECIMAL, HASH, BILLS, COMPARE, PLAN],
+        "Pick Queue Files": [DECIMAL, HASH, BILLS, QUEUE],
+        "Plan Hand-Over": [DECIMAL, HASH, BILLS, QUEUE],
         "Build Sheet Update": [DECIMAL, BILLS],
         "Check Rows Written": [DECIMAL, BILLS],
     },
