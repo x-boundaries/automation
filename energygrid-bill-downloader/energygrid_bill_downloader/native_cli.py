@@ -1,19 +1,18 @@
-"""Command line for the native Claude connector bridge (#226 V3 G1).
+"""Command line of the native Core (#226 V3 G1): the daily run and the operator commands beside it.
 
     python -m energygrid_bill_downloader.native_cli <command> --config <private native config> [options]
 
 Every command prints exactly one line of JSON and exits 0 (done or nothing to do),
 10 (lease held, retry later), 20 (HOLD or uncertainty recorded) or 64 (refused, no
 state change). The config, state, archive and outbox live outside the Git checkout.
-See docs/native_connector_bridge.md for the host protocol, and docs/native_daily_claude_free.md for the
-Claude-free `daily`, `daily-preflight` and `drive-verify` commands.
+See docs/native_daily_claude_free.md for `daily`, `daily-preflight` and `drive-verify`, and
+docs/native_connector_bridge.md for the other commands.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import sys
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -192,29 +191,7 @@ def _with_state(cfg: bridge.NativeConfig, action: Callable[[Any], dict]) -> dict
         return action(state)
 
 
-def _notify(cfg: bridge.NativeConfig, now_ms: int, action: Callable[[Any], dict]) -> dict:
-    """Run one notification command inside the v4 lease, so it serialises with every bridge write."""
-    from .native_notify import NotificationStore, store_path
-    from .state import StateV4Store
-
-    with StateV4Store(cfg.state_path) as state, bridge._session(state, now_ms, cfg), \
-            NotificationStore(store_path(cfg)) as store:
-        return action(store)
-
-
-def _backfill(cfg: bridge.NativeConfig, now_ms: int, action: Callable[[Any], dict]) -> dict:
-    """Run one manual backfill command inside the v4 lease, so it never overlaps a scheduled run."""
-    from .native_backfill import BackfillLedger, ledger_path
-    from .state import StateV4Store
-
-    with StateV4Store(cfg.state_path) as state, bridge._session(state, now_ms, cfg), \
-            BackfillLedger(ledger_path(cfg)) as ledger:
-        return action(ledger)
-
-
 def _dispatch(args) -> dict:
-    from . import native_notify as notify
-
     cfg = _load_config(args.config)
     command = args.command
     if command == "init-uat":
@@ -223,29 +200,11 @@ def _dispatch(args) -> dict:
         return _make_fixture(cfg, args)
     run_id = bridge.new_run_id()
     now = _now_ms()
-    now_iso = bridge._iso(now)
     if command == "acquire":
         adapters = _adapters(cfg)
         return _with_state(cfg, lambda s: bridge.acquire(s, cfg, adapters, run_id=run_id, now_ms=now))
-    if command == "next":
-        return _with_state(cfg, lambda s: bridge.next_step(s, cfg, run_id=run_id, now_ms=now))
     if command == "status":
         return _with_state(cfg, lambda s: bridge.status(s, cfg, now))
-    if command in ("drive-seal", "drive-record", "drive-adopt"):
-        evidence = bridge.load_evidence(Path(args.evidence))
-        function = {"drive-seal": bridge.drive_seal, "drive-record": bridge.drive_record,
-                    "drive-adopt": bridge.drive_adopt}[command]
-        return _with_state(cfg, lambda s: function(s, cfg, args.intent, evidence, run_id=run_id, now_ms=now))
-    if command == "drive-readback":
-        return _with_state(cfg, lambda s: bridge.drive_readback(s, cfg, args.intent, args.file_id, Path(args.base64_file)))
-    if command == "notify-draft-evidence":
-        return _notify(cfg, now, lambda store: notify.draft_evidence(store, cfg, args.notification, args.draft_id,
-                                                                     Path(args.raw_file)))
-    if command == "notify-seal":
-        return _notify(cfg, now, lambda store: notify.seal(store, cfg, args.notification, args.draft_id, now_iso))
-    if command == "notify-record":
-        evidence = bridge.load_evidence(Path(args.evidence))
-        return _notify(cfg, now, lambda store: notify.record(store, args.notification, evidence, now_iso))
     if command == "migrate-hold-recovery":
         # Operator only (P-7), scheduled task disabled: switch the configured state file to version 5
         # under the SAME filename, so its notification, provenance and backfill stores keep their
@@ -262,7 +221,7 @@ def _dispatch(args) -> dict:
         return _with_state(cfg, lambda s: bridge.hold_release(s, cfg, args.intent, evidence, reason_code=args.reason,
                                                               operator=args.operator, run_id=run_id, now_ms=now))
     if command == "daily":
-        # The Claude-free daily run (docs/native_daily_claude_free.md). Adapters are built inside the run,
+        # The daily run (docs/native_daily_claude_free.md). Adapters are built inside the run,
         # so a portal or credential problem is a refused acquire with a withheld monitor report.
         from . import native_daily
 
@@ -282,53 +241,18 @@ def _dispatch(args) -> dict:
             raise bridge.NativeRefusal("EG_DAILY_VERIFY_UNAVAILABLE", exit_code=bridge.EXIT_RETRY)
         return bridge._result("drive-verify", "RECORDED", bridge.EXIT_OK, listing_nonce=listing["nonce"],
                               files=len(listing["files"]))
-    if command in ("backfill-run", "backfill-record"):
-        from . import native_backfill as backfill
-
-        # Historical backfill is never part of the Claude-free run, and its host-attested Drive listing is
-        # not Google-side evidence.
-        bridge._require_classic(cfg, "EG_DAILY_BACKFILL_DISABLED")
-        evidence = bridge.load_evidence(Path(args.drive_evidence))
-        if command == "backfill-run":
-            adapters = _adapters(cfg)
-            return _backfill(cfg, now, lambda ledger: backfill.run(cfg, ledger, adapters, evidence,
-                                                                   max_files=args.max, now_iso=now_iso))
-        return _backfill(cfg, now, lambda ledger: backfill.record(cfg, ledger, evidence, now_iso=now_iso))
     raise bridge.NativeRefusal("EG_NATIVE_COMMAND_UNKNOWN")
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="energygrid-native", add_help=True)
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("init-uat", "acquire", "next", "status", "daily", "daily-preflight", "drive-verify"):
+    for name in ("init-uat", "acquire", "status", "daily", "daily-preflight", "drive-verify"):
         sub.add_parser(name).add_argument("--config", required=True)
     fixture = sub.add_parser("make-synthetic-fixture")
     fixture.add_argument("--config", required=True)
     fixture.add_argument("--listing")
-    for name in ("drive-seal", "drive-record", "drive-adopt"):
-        command = sub.add_parser(name)
-        command.add_argument("--config", required=True)
-        command.add_argument("--intent", required=True)
-        command.add_argument("--evidence", required=True)
-    readback = sub.add_parser("drive-readback")
-    readback.add_argument("--config", required=True)
-    readback.add_argument("--intent", required=True)
-    readback.add_argument("--file-id", required=True)
-    readback.add_argument("--base64-file", required=True)
-    for name, extra in (("notify-draft-evidence", ("--draft-id", "--raw-file")), ("notify-seal", ("--draft-id",)),
-                        ("notify-record", ("--evidence",))):
-        command = sub.add_parser(name)
-        command.add_argument("--config", required=True)
-        command.add_argument("--notification", required=True)
-        for option in extra:
-            command.add_argument(option, required=True)
-    for name in ("backfill-run", "backfill-record"):
-        command = sub.add_parser(name)
-        command.add_argument("--config", required=True)
-        command.add_argument("--drive-evidence", required=True)
-        if name == "backfill-run":
-            command.add_argument("--max", required=True, type=int)
-    # Operator-only commands (P-7). The scheduled host policy denies both.
+    # Operator-only commands (P-7).
     migrate = sub.add_parser("migrate-hold-recovery")
     migrate.add_argument("--config", required=True)
     migrate.add_argument("--rollback", metavar="V4_BACKUP")

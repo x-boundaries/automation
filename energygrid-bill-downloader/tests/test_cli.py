@@ -482,7 +482,8 @@ class CliTests(unittest.TestCase):
         shell = shutil.which("pwsh") or shutil.which("powershell")
         if shell is None:  # pragma: no cover - no PowerShell host available
             self.skipTest("a PowerShell host is required to run the committed scope guard")
-        listing, removed = (",".join("'{}'".format(path) for path in paths) for paths in ((*changed, *deleted), deleted))
+        listing, removed = (",".join("'{}'".format(path.replace("'", "''")) for path in paths)
+                            for paths in ((*changed, *deleted), deleted))
         script = "$files = @({})\n$deleted = @({})\n{}".format(listing, removed, self._scope_decision_script())
         return subprocess.run(
             [shell, "-NoProfile", "-NonInteractive", "-Command", script],
@@ -605,6 +606,54 @@ class CliTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn("Out-of-scope changed path", result.stdout + result.stderr)
         self.assertIn("not applicable", result.stdout)
+
+    # ---- #244 row 51: a moved file counts with its old and its new path ---- #
+    #
+    # The workflow step lists a moved file under its new path only. So an unrelated shared file that is
+    # moved into the EnergyGrid folder passes there. These cases read Git themselves, with both paths,
+    # and put the list through the committed rule. The project suite runs on every pull request the
+    # step runs on, so such a pull request is red.
+
+    def _run_scope_on_commits(self, repository: Path, base: str) -> subprocess.CompletedProcess[str]:
+        """The committed rule on what really changed between `base` and HEAD of one repository."""
+        def paths(*options: str) -> list[str]:
+            listed = subprocess.run(
+                ["git", "-C", str(repository), "diff", "-z", "--name-only", "--no-renames", *options, base, "HEAD"],
+                capture_output=True, check=True,
+            )
+            return [path for path in listed.stdout.decode("utf-8").split("\0") if path]
+
+        return self._run_scope_case(paths(), tuple(paths("--diff-filter=D")))
+
+    def test_this_branch_is_in_scope_with_the_old_paths_of_moved_files(self) -> None:
+        """No skip: without `origin/main` there is nothing to compare with, and the case fails."""
+        repository = Path(__file__).resolve().parents[2]
+        base = subprocess.run(["git", "-C", str(repository), "merge-base", "HEAD", "origin/main"],
+                              capture_output=True, text=True, check=True).stdout.strip()
+        result = self._run_scope_on_commits(repository, base)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_a_shared_file_moved_into_or_out_of_the_energygrid_folder_fails_closed(self) -> None:
+        shared, own = "scripts/shared_tool.py", "energygrid-bill-downloader/tests/tool.py"
+        for name, before, after in (("into", shared, own), ("out of", own, shared)):
+            with self.subTest(moved=name), tempfile.TemporaryDirectory() as directory:
+                repository = Path(directory)
+
+                def git(*arguments: str) -> None:
+                    subprocess.run(["git", "-C", directory, "-c", "user.name=test", "-c", "user.email=test@example.com",
+                                    "-c", "commit.gpgsign=false", *arguments], capture_output=True, check=True)
+
+                git("init", "--quiet")
+                for path in (before, after):
+                    (repository / path).parent.mkdir(parents=True)
+                (repository / before).write_text("print('the same content before and after')\n" * 20, encoding="utf-8")
+                git("add", "--all")
+                git("commit", "--quiet", "-m", "before")
+                git("mv", before, after)
+                git("commit", "--quiet", "-m", "moved")
+                result = self._run_scope_on_commits(repository, "HEAD~1")
+                self.assertNotEqual(result.returncode, 0, "a moved shared file must fail closed")
+                self.assertIn("Out-of-scope changed path: " + shared, result.stdout + result.stderr)
 
     # ---- #244 row 44: five shared files open only in the pull request that removes the old route ---- #
 

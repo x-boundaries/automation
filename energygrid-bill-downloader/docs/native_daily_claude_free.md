@@ -6,14 +6,15 @@ governance). It carries the historic G1 discovery (#226:6233468958) and the C1-C
 
 **Live state (26 Dec 2026):** live. Task `\XB\EnergyGrid Daily Bills Native` runs every day at 11:30 SGT since
 19 Oct 2026 (section 10.2), since 25 Dec 2026 from the installed copy `83a0762`. That copy reads the old and the new
-portal page ([section 4b](native_connector_bridge.md#4b-tenant-bill-source-tenant_sourcepy) of the bridge page). It was
+portal page ([section 4b](native_connector_bridge.md#4b-tenant-bill-source-tenant_sourcepy) of the Core's page). It was
 installed because the portal had changed its buttons, and the older copy `298fed8` could not fetch the Tenant Bill on
 25 Dec 2026. A run by hand the same evening fetched, filed and emailed that bill once. New bills are filed in Drive,
 checked by Google's SHA-256 and emailed once each, since 26 Dec 2026, 16:04 SGT in the shared email design (section 11.1).
 The Claude task the daily run replaced is deleted. Sections 9 and 10 stay as the record of the switch-over.
 
 **Waiting:** the newer drawing code of the owner email, in n8n only (section 11.2). With the next install (section 11.3):
-two stricter checks of the portal's buttons, and the 14:00 email about a lost bill filed email.
+two stricter checks of the portal's buttons, the 14:00 email about a bill filed email that is lost or
+still waits, and the copy without the old Claude route.
 
 ## 1. Outcome
 
@@ -28,19 +29,16 @@ The normal daily run uses no model:
            status
       -> egmonitor.cmd <run folder> (unchanged reporter; the run monitor alerts by email, #288 T1)
 
-Everything the Claude host used to decide is already decided by the Core (`native_bridge.py`,
-`native_notify.py`). The daily runner (`native_daily.py`) only drives the same Core functions in a bounded
-loop and talks to two authenticated loopback n8n webhooks through `n8n_loopback.py`. The v4 SQLite schema,
-the state path and every dependent store (notifications, provenance, backfill) are unchanged and reused.
+Every decision is made by the Core (`native_bridge.py`, `native_notify.py`). The daily runner
+(`native_daily.py`) only drives its functions in a bounded loop and talks to two authenticated loopback n8n webhooks
+through `n8n_loopback.py`. The v4 SQLite schema, the state path and every dependent store (notifications, provenance,
+backfill) are unchanged and reused.
 
 ## 2. Daily configuration block
 
-The private native config (`energygrid.native.v4.config.v1`) gains one optional key, `daily`. Without it
-every command behaves exactly as before. The daily config is its **own file**,
-`runtime\config\native.daily.json` (the classic config plus `daily`, same state path). The classic
-`runtime\config\native.json` that `egnative.cmd` reads stays byte-unchanged: the installed `af84e547` code
-refuses any config that carries `daily` (offline proof, 17 Oct 2026: `ConfigError`), so writing the block
-into the shared file would stop the Claude route before it is disabled. With `daily`:
+The private native config (`energygrid.native.v4.config.v1`) carries the key `daily`. Without it only `init-uat`,
+`make-synthetic-fixture`, `acquire`, `status` and the operator commands of the Core's page work; nothing can be filed or
+sent. The daily config is its **own file**, `runtime\config\native.daily.json`:
 
 ```json
 "daily": {
@@ -56,9 +54,9 @@ into the shared file would stop the Claude route before it is disabled. With `da
 
 Refusals at load (closed shape, nothing coerced):
 
-- `drive.mode` must be `LOCAL_SYNC`, and both streams must name the **same** Drive folder (the owner's flat
-  folder). Drive Verify lists one fixed folder.
-- `gmail.attach_pdf` must be `false` (status-only mail).
+- `drive.mode` must be `LOCAL_SYNC` and `gmail.attach_pdf` must be `false` (status-only mail). Both are refused with any
+  other value in every config, with or without `daily`.
+- Both streams must name the **same** Drive folder (the owner's flat folder). Drive Verify lists one fixed folder.
 - `verify_window_minutes` 1..60, `verify_poll_seconds` 15..300, `run_deadline_minutes` 10..150 and the
   window must fit inside the deadline. With an 11:30 start the run ends before 12:45, well before the
   monitor's 14:00 SGT deadline.
@@ -109,23 +107,23 @@ to the configured folder, `reader_account` equal to `daily.drive_reader_account`
 well-formed file entries whose `parents` contain the folder. It writes the canonical listing write-once to
 the outbox (`<nonce>.drive-listing.json`) and appends a `drive_remote_listing` row (nonce, folder, listing
 SHA-256, file count, time) to the provenance store. Later steps name the listing by nonce; the Core re-reads
-the file and re-checks its digest, so no step trusts a host-written listing.
+the file and re-checks its digest, so no step trusts a listing that the Core did not record.
 
-Name occupancy uses the existing case-insensitive display key (`_other_title` semantics): every file whose
+Name occupancy uses the case-insensitive display key: every file whose
 name has the invoice's display key occupies the name, including a shortcut, a non-PDF or a different case.
 
-| Occupants of the name | DRIVE_PRECHECK (`drive-seal`) | after the seal (`drive-record`) |
+| Occupants of the name | DRIVE_PRECHECK (`drive_seal`) | after the seal (`drive_record`) |
 |---|---|---|
 | 0 | seal, Core writes the synced file once | not there yet: pending (late-sync path) |
 | 1 | `RECONCILE` (adopt only if exact) | exact checks below |
-| 2 or more | HOLD `EG_NATIVE_DRIVE_NAME_OCCUPIED` | stop, record nothing (as host rule P1) |
+| 2 or more | HOLD `EG_NATIVE_DRIVE_NAME_OCCUPIED` | stop, record nothing; an operator decides |
 
 A single occupant is **VERIFIED** only with all of: exact `name`, `parents == [folder]`,
 `mimeType == application/pdf`, not trashed, no `shortcutDetails`, `size` equal to the Core byte size,
 `sha256Checksum` present and equal to the Core archive SHA-256, and the local mirror holding exactly the
 archive bytes. `md5Checksum` and size alone never verify. A missing `sha256Checksum` leaves the intent
 pending (refusal, no state change), never VERIFIED. A present but different `sha256Checksum` is REJECTED
-(HOLD). For `drive-record` the listing must have been obtained at or after the dispatch seal.
+(HOLD). For `drive_record` the listing must have been obtained at or after the dispatch seal.
 
 The Core writes the `drive_remote_attestation` row (intent, file id, Google SHA-256, size, listing nonce)
 **before** the hash-provenance row and the VERIFIED receipt. A crash between them leaves an attestation
@@ -136,22 +134,19 @@ labels (`UNRECORDED_LEGACY`) and are never re-attested.
 
 ### 3.3 Enforcement at every Core boundary
 
-Remote verification is **required** when the config has `daily`, and it is latched: the first daily
-command writes an append-only `remote_verify_policy` row (`GOOGLE_SHA256_REQUIRED`) to the provenance
-store, and from then on every config that opens this state requires it. When required:
+Google-side verification is **always required**. This source has no other way to file a bill:
 
-- `drive-seal`, `drive-record`, `drive-adopt` and `hold-release LATE_EVIDENCE` accept only
-  `{"listing_nonce": ...}` evidence (plus `outcome` for `drive-record`, `mode` for `hold-release`). The
-  v2 host-attested evidence (`query`, `matches`, `file`) is refused with `EG_DRIVE_REMOTE_VERIFY_REQUIRED`.
-- `drive-readback`, the native Gmail draft path (`notify-draft-evidence`, `notify-seal`) and the manual
-  backfill (`backfill-run`, `backfill-record`) are refused (`EG_DAILY_*_DISABLED`).
-- The operator command `drive-verify` obtains one listing through the same client and records it; it is
-  not in the scheduled launcher's allow-list.
+- `drive_seal`, `drive_record`, `drive_adopt` and `hold-release LATE_EVIDENCE` accept only
+  `{"listing_nonce": ...}` evidence (plus `outcome` for `drive_record`, `mode` for `hold-release`). Evidence of any
+  other shape is refused with `EG_DRIVE_REMOTE_VERIFY_REQUIRED`.
+- The operator command `drive-verify` obtains one listing through the same client and records it.
+- The daily run also writes an append-only `remote_verify_policy` row (`GOOGLE_SHA256_REQUIRED`) to the provenance
+  store, the **latch**. It is there for an older installed copy: `83a0762` and `298fed8` still hold the old Claude
+  route, and on a latched state they refuse to file a bill without Google's SHA-256.
 
-The latch is enforced by this code only. The installed `af84e547` code has no latch table and does not read
-it: offline proof (17 Oct 2026) on a state latched by `daily`, with a classic config, `af84e547` acquired a
-new EB bill and **sealed its upload on host-attested evidence**. Running `af84e547` against a latched state
-therefore bypasses Google-side verification; it is not a rollback (section 9.2).
+The very first copy, `af84e547`, does not read the latch: offline proof (17 Oct 2026) on a state latched by `daily`,
+with a config of the old route, it acquired a new EB bill and **sealed its upload on host-attested evidence**. Running
+`af84e547` against a latched state therefore bypasses Google-side verification; it is not a rollback (section 9.2).
 
 ## 4. Owner email through n8n (C4, C5)
 
@@ -192,8 +187,8 @@ are not one atomic unique operation, so the workflow does not by itself guarante
 concurrent POSTs. Concurrent POSTs for one notification cannot come from the Core. Restoring Core state
 from a backup is prohibited (`runbook.md`); `daily-preflight` re-checks the invariant before cutover.
 
-`seal_n8n` refuses draft ids that look like Gmail ids, and the Gmail draft `seal` refuses `egd-` ids.
-`record` requires the `N8N_OWNER_EMAIL` transport for an `egd-` row and refuses it for any other row.
+`record` takes only an `egd-` row and only evidence with the `N8N_OWNER_EMAIL` transport. The first notices, from Oct
+2026, hold a Gmail draft id instead: they stay readable, and `record` refuses them.
 
 ### 4.2 Owner Email wire contract
 
@@ -279,7 +274,7 @@ sources. Deliberate choices:
 - The two historic `SENT` notifications are never re-sent: `dedup_key` uniqueness plus the CAS states
   already guarantee it, and replay tests cover it.
 - The v4 `GMAIL_SEND` intents (two legacy PENDING on the UAT host, and one per new invoice) are never read
-  for dispatch by the bridge or the daily runner. Tests cover it.
+  for dispatch by the Core or the daily runner. Tests cover it.
 - `daily-preflight` requires notification PENDING = 0 and SEALED = 0 and a SUCCESS row for every VERIFIED
   invoice; otherwise it answers HOLD for an owner decision. It never deletes or suppresses a row. It is
   **stateful**, not read-only (section 8).
@@ -294,16 +289,29 @@ Email` workflow (system `ENERGYGRID`), not Telegram: `[ EnergyGrid ] Daily Run R
 subjects since 24 Dec 2026.
 The daily runner keeps that contract true:
 
-- It **submits** the run report (the PowerShell script runs `egmonitor.cmd` once) only when every FAILURE
-  notification this run called for was delivered (SENT) and no email of any kind was lost in this run.
-- It **withholds** the report when, at the end of the run, a FAILURE notification is still undelivered
-  (`EG_DAILY_FAILURE_NOTICE_UNDELIVERED`: n8n email unavailable, probe failed, ceiling reached), or an email
-  became UNKNOWN or HOLD in this run (`EG_DAILY_FAILURE_NOTICE_UNCERTAIN` for a failure,
-  `EG_DAILY_FILED_NOTICE_UNCERTAIN` for a bill filed). It also withholds when the run itself failed (refused acquire, unexpected error, deadline). The unchanged monitor
-  then raises its one missed-report email alert at 14:00 SGT. Nothing else sends a second message for
-  the same run.
-- An undelivered PENDING notification is retried by the next run (it was never sealed), and the report
-  resumes once it is delivered. A bill filed email that still waits does not withhold the report.
+- It **submits** the run report (the PowerShell script runs `egmonitor.cmd` once) only when no notification needs
+  the owner's eye.
+- It **withholds** the report when the run itself failed (refused acquire, unexpected error, deadline), or for one of
+  these reasons at the end of the run:
+
+  | Reason | What it means |
+  |---|---|
+  | `EG_DAILY_FAILURE_NOTICE_UNDELIVERED` | A failure email still waits: n8n email unavailable, probe failed, ceiling reached |
+  | `EG_DAILY_FILED_NOTICE_UNDELIVERED` | A bill filed email already waited when this run began, and this run could not send it either |
+  | `EG_DAILY_FAILURE_NOTICE_UNCERTAIN` | A failure email became UNKNOWN or HOLD in this run |
+  | `EG_DAILY_FILED_NOTICE_UNCERTAIN` | A bill filed email became UNKNOWN or HOLD in this run |
+
+  The unchanged monitor then raises its one missed-report email alert at 14:00 SGT. Nothing else sends a second message
+  for the same run.
+- An undelivered PENDING notification is retried by the next run (it was never sealed), and the report resumes once it
+  is delivered. The first run whose bill filed email has to wait still reports a good day. Every later run is held back
+  while the email waits, so the owner is told each day until it is out (exceptions below).
+- After `EG_DAILY_FILED_NOTICE_UNDELIVERED` the bill is in Drive and its email is safe: nothing is lost. See `probe` in
+  `daily.json`: `EG_DAILY_N8N_UNHEALTHY` means that n8n does not run, `EG_DAILY_EMAIL_PROBE_FAILED` that the workflow
+  `EnergyGrid - Owner Email` is off, or that its Google sign-in has ended or is another account. Once that is repaired,
+  the next run sends the email. An empty `probe` means that the run ended before its emails. The cause is
+  `EG_DAILY_ACQUIRE_REFUSED` or `EG_DAILY_DEADLINE_REACHED` when `withheld_reasons` has one of them. Otherwise the last
+  entry in `steps` names it, for example Drive Verify was down or the email limit was reached.
 - UNKNOWN and HOLD are never retried and are told once: the next run reports as usual, with nothing to clear or
   repair. After `EG_DAILY_FILED_NOTICE_UNCERTAIN` the bill is in Drive. Only its email is in doubt: look for the file in
   the folder and for the email in the inbox.
@@ -314,6 +322,10 @@ The daily runner keeps that contract true:
     says nothing for the rest of that day.
   - n8n was not running between 11:10 and 11:30, or it was off across 14:00, or the PC was (accepted limit, unchanged
     owner choice). Back later that day, it still says nothing.
+  - The Gmail sign-in in n8n has ended. The bill emails, the 14:00 email and the daily health email all use that one
+    sign-in, so none of them goes out. The heartbeat watch, which runs outside the server PC, then emails the owner at
+    about 09:00 each morning until it is repaired ([who watches the
+    watcher](../../docs/daily_health_check.md#who-watches-the-watcher)).
 - **So after a run by hand, read the `daily.json` of every run of that day**, not only the newest one:
   `withheld_reasons` names what was lost.
 - **The second signal is the daily health email** at 07:30 the next morning. A run that held back its report ends with
@@ -358,10 +370,9 @@ exposure is a separate follow-up and is not changed here.
 - `task-scheduler/energygrid_daily_native.task.example.xml`: disabled, one daily trigger at 11:30 +08:00,
   same interactive user (`InteractiveToken`, LeastPrivilege) because the Tenant DPAPI credential and Drive
   for desktop live in that session, `IgnoreNew`, `StartWhenAvailable`, a hard `PT2H` limit.
-- M-5 (C9) is inapplicable to this model-free task only after the install proves: task action and principal,
-  the locked no-argument script and installed code (blob-verified), and negative controls showing the
-  standard user cannot modify the script, the app folder or the config. M-5 stays in force for the Claude
-  rollback route.
+- The install proves the task action and principal, the locked no-argument script and the installed code
+  (blob-verified), with negative controls showing that the standard user cannot modify the script, the app folder or the
+  config.
 - **Every executed file counts, including its parents** (G2 CB1, 18 Oct 2026). Locking the runner and app is
   not enough when the venv, its base CPython, Chromium or the monitor are user-writable, or when any parent
   folder can be renamed by the standard user (the folder could then be swapped for another tree at the same
@@ -431,17 +442,15 @@ runs the attended `daily` of section 9.2, which is the same command the task wil
 ### 9.2 Recovery after the latch (tested)
 
 The first `daily` against a state writes the append-only latch (section 3.3), whatever its outcome,
-including IDLE. From then on this code verifies every Drive step by Google's SHA-256 under **every**
-config. The Claude bridge commands are refused with no state change (`EG_DRIVE_REMOTE_VERIFY_REQUIRED`,
-`EG_DAILY_READBACK_DISABLED`, `EG_DAILY_GMAIL_DRAFT_PATH_DISABLED`, `EG_DAILY_BACKFILL_DISABLED`). The
-latch and the provenance rows cannot be updated or deleted (triggers) and are never cleared by hand.
+including IDLE. The latch and the provenance rows cannot be updated or deleted (triggers) and are never cleared by
+hand. The commands of the old Claude route no longer exist (section 3.3).
 
 - **The recovery route is the native route itself.** If a run fails (scheduler, n8n, Google, Gmail),
   fix the cause and run `daily` once by hand: `egdaily.ps1` with no arguments, or the Windows task's Run.
   Offline proof `tests/test_native_daily.py::PostLatchRecoveryTests` covers this. New EB and Tenant bills
   found while Drive Verify is down are acquired and archived, but nothing is written to the synced folder,
-  filed or emailed. Status says PENDING, so the unchanged monitor alerts. A classic-config Claude bridge
-  session in between is refused and changes nothing, and the latch survives it. After the repair, one
+  filed or emailed. Status says PENDING, so the unchanged monitor alerts. The old route's commands are unknown to the
+  program and change nothing, and the latch stays. After the repair, one
   attended `daily` files each new bill once, VERIFIED by Google's SHA-256, with one email each. A further
   run makes zero effects. A listing without Google's SHA-256 never verifies a bill (md5 or size alone never
   do); the next run records it once Google reports it.
@@ -455,11 +464,8 @@ latch and the provenance rows cannot be updated or deleted (triggers) and are ne
   unavailable), no new bill reaches the Drive folder or the owner email. No verification-preserving
   fallback route exists. The bill waits in the internal archive, visible to the monitor, until the native
   route is repaired.
-- **The WORK-profile Claude task is not a rollback after the latch.** The installed `af84e547` code does
-  not read the latch. On a latched state it would seal a new bill on host-attested evidence (offline
-  proof, section 3.3), which bypasses Google-side verification. With `native.daily.json` separate, its
-  classic `native.json` still loads, so nothing stops it technically. After UAT step 9 it stays disabled.
-  Re-enabling it is the owner policy downgrade of section 9.3 (c), never a rollback step.
+- **The old Claude route is never resumed.** Its task is deleted and its commands are gone from this source. The first
+  installed copy, `af84e547`, does not read the latch and is never run on this state (section 3.3).
 - Never restore the state, the notification store, the provenance store or the outbox from a backup, and
   never re-seal or re-send by hand (`runbook.md`).
 
@@ -470,12 +476,7 @@ latch and the provenance rows cannot be updated or deleted (triggers) and are ne
   the WORK-profile Claude task on the unchanged `af84e54` launcher. The only state additions are the
   stateful preflight's listing rows, tables and files, which `af84e547` never reads.
 - **After it** (UAT step 9 onward): section 9.2. Disable the Windows task if one exists and deactivate the
-  workflows only to stop the native route; nothing old resumes by itself.
-- Earlier offline proof (G1 builder, 17 Oct 2026): after two synthetic daily runs with no new bill,
-  `af84e547` reopened the state with the classic config: `DRAINED`, both bills `ALREADY_ADMITTED` and
-  VERIFIED, `next` = `IDLE`, two SENT notices, no extra dispatch. It shows that settled history is read
-  unchanged. It does not prove recovery for a bill that arrives after the latch (Web #226:6235489184). That
-  case is the bypass in section 3.3.
+  workflows only to stop the native route; nothing old resumes by itself (Web #226:6235489184).
 
 `D1`, the owner's recorded choice before UAT step 9:
 
@@ -485,8 +486,8 @@ latch and the provenance rows cannot be updated or deleted (triggers) and are ne
   new owner decision under (c), not an automatic rollback.
 - (b) As (a), but UAT step 9 first runs against an isolated copy of the state in the candidate slot, so
   the production state stays unlatched until promotion. Copying private state needs its own grant.
-- (c) Keep the Claude task as an emergency fallback after the latch. The owner then explicitly accepts
-  host-attested (not Google SHA-256) verification for any bill it files. Each use is recorded in #226.
+- (c) Keep the Claude task as an emergency fallback after the latch, each use recorded in #226. No longer possible: the
+  task and its commands are gone.
 
 ## 10. Owner UAT on the unmerged candidate (owner PC `DESKTOP-Q43QKQF`)
 
@@ -614,8 +615,11 @@ the plain email.
 
 ### 11.3 With the next install of this source
 
+- The copy no longer holds the old Claude route. The daily run, its settings file and its state files stay as they are.
 - Two stricter checks of the portal's buttons. The owner sees no change.
 - A lost bill filed email leads to the 14:00 email (section 5). An email lost before the install is not told again.
+- A bill filed email that still waits after the next run leads to the 14:00 email too, every day until it is out
+  (section 5 names the exceptions).
 
 They need no install of their own and go live with the next copy of this source, installed beside `83a0762` as before
 (section 10, step 6), with the runner pointed at it. The state and notification files are the same for both.
