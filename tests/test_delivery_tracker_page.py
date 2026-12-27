@@ -304,8 +304,8 @@ def js_string(text):
 
 def built_page():
     page, report = dashboard_embed.embed(PAGE.read_text(encoding="utf-8"))
-    if len(report) != 3:
-        raise AssertionError("the page must embed three modules, got %r" % (report,))
+    if len(report) != 4:
+        raise AssertionError("the page must embed four modules, got %r" % (report,))
     return page
 
 
@@ -339,8 +339,10 @@ class PageContract(unittest.TestCase):
 
     def test_page_holds_no_id_and_only_reads_or_adds_rows(self):
         self.assertEqual(re.findall(r"[A-Za-z0-9_-]{25,}", re.sub(r"https?://\S+", "", self.page)), [])
-        tools = set(re.findall(r"call\((?:DRIVE|SHEETS), '([a-z_]+)'", self.page))
-        self.assertEqual(tools, {"search_files", "download_file_content", "get_values", "append_values"})
+        self.assertEqual(set(re.findall(r"call\(DRIVE, '([a-z_]+)'", self.page)), {"search_files", "download_file_content"})
+        shared = (ROOT / "dashboards" / "shared" / "xb_sheet.js").read_text(encoding="utf-8")
+        self.assertEqual(set(re.findall(r'"([a-z]+_[a-z_]+)"', shared)) & {"get_values", "append_values", "update_values", "batch_clear_values", "update_spreadsheet", "insert_dimension"}, {"get_values", "append_values"})
+        self.assertEqual(re.findall(r"\w*callTool\w*|\w+_values", self.page), [], "the Sheet is reached through the shared part only")
         self.assertNotIn("innerHTML", self.page)
         self.assertNotIn("window.confirm(", self.page)
 
