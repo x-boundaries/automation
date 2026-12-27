@@ -617,6 +617,14 @@ class ReadingTest(ChecksCase):
             raise checks.direct.ShopifyDirectError("shopify_transport_failed", retryable=True)
         self.assert_stays("shopify_not_reached", lambda: setattr(self.shop, "spoil", spoil))
 
+    def test_shopify_keeps_the_orders_from_a_key_that_is_right(self):
+        """The app's access to protected customer data is missing: the secret is good, so nobody should change it."""
+        def refused(request, answer):
+            if "orders" in answer["data"]:
+                answer["data"]["orders"] = None
+                answer["errors"] = [{"message": "made up", "extensions": {"code": "ACCESS_DENIED"}}]
+        self.assert_stays("shopify_orders_refused", lambda: setattr(self.shop, "spoil", refused))
+
     def test_a_month_that_does_not_add_up(self):
         """Many small differences in one direction are no rounding."""
         def nine_cents_each():

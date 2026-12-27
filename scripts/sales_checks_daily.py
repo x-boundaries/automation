@@ -75,6 +75,7 @@ CODES = {
     "autocount_unreadable": (1, "A nightly file of AutoCount does not have the shape this job knows."),
     "key_missing": (1, "A key is not in toolkit env on this computer. Its name is given."),
     "shopify_key_refused": (1, "Shopify does not accept the key."),
+    "shopify_orders_refused": (1, "The key is right, but Shopify does not let the app read orders: its access to protected customer data is missing."),
     "shopify_rights_differ": (1, "The key must have exactly two rights: read orders, and read orders older than 60 days. No order was read."),
     "shopify_wrong_store": (1, "The key belongs to another store. No order was read."),
     "shopify_not_reached": (1, "Shopify did not answer in time."),
@@ -85,8 +86,9 @@ CODES = {
 }
 # What the Shopify client says, as the code a person reads. Everything else is an answer that cannot be used.
 SHOPIFY_CODES = {
-    **dict.fromkeys(("shopify_auth_rejected", "shopify_access_denied", "shopify_client_credentials_rejected", "shopify_shop_unavailable",
+    **dict.fromkeys(("shopify_auth_rejected", "shopify_client_credentials_rejected", "shopify_shop_unavailable",
                      "shopify_not_found", "shopify_token_missing"), "shopify_key_refused"),
+    "shopify_access_denied": "shopify_orders_refused",
     "shopify_token_scope_not_minimal": "shopify_rights_differ",
     "shopify_store_identity_mismatch": "shopify_wrong_store",
     **dict.fromkeys(("shopify_transport_failed", "shopify_token_request_failed", "shopify_retry_budget_exhausted", "shopify_retry_after_exceeds_bound",

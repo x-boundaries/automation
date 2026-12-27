@@ -2279,6 +2279,11 @@ class SalesChecksEmailTests(unittest.TestCase):
             next(e for e in event["jobs"] if e["job"] == "sales_checks")["detail"] = detail
             self.assertEqual(validate(event), [{"valid": False, "reason": "HEALTH_DETAIL"}])
 
+    def test_refused_orders_say_what_is_missing(self):
+        plan = judge_plan(sales_checks_event(code="shopify_orders_refused", exit=1))
+        self.assertIn("Shopify does not let the job read orders", json.dumps(plan))
+        self.assertIn("protected customer data", json.dumps(plan))
+
     def test_dead_man_retry_names_the_sales_checks(self):
         row = {"date": "2026-11-20", "kind": "check", "verdict": "WARN", "watched": 14, "problems": 1,
                "fail_jobs": "", "warn_jobs": "sales_checks", "email": "send_failed", "code": ""}

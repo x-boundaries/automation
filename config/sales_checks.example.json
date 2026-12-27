@@ -12,8 +12,8 @@
     "store_gid": "gid://shopify/Shop/REPLACE",
     "shop_domain": "REPLACE.myshopify.com",
     "api_version": "2026-10",
-    "client_id_name": "REPLACE_WITH_TOOLKIT_ENV_NAME",
-    "client_secret_name": "REPLACE_WITH_TOOLKIT_ENV_NAME"
+    "client_id_name": "XB_SHOPIFY_SALES_CHECK_CLIENT_ID",
+    "client_secret_name": "XB_SHOPIFY_SALES_CHECK_CLIENT_SECRET"
   },
   "autocount_finance_folder": "REPLACE_WITH_THE_AC2_FINANCE_FOLDER",
   "autocount_sales_folder": "REPLACE_WITH_THE_AC2_SALES_FOLDER",
