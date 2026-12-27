@@ -1773,13 +1773,21 @@ const SB_SAYS = {
   new_tick: ['NOT POSTED', 'Put it right, then ' + SB_NEW_TICK + '.'],
   auto: ['HELD', 'It is tried again by itself and posted once that is put right. No new tick is needed.'],
 };
+// While suppliers are switched on one by one nobody puts these right for one bill, so staff do not wait for it.
+const SB_KEY_AS_TODAY = ['supplier_not_configured', 'stock_supplier_off', 'before_from_date'];
+const SB_KEY_AGAIN = 'key the bill by hand with an ending such as -R1, then tick set_aside: the check does not find it under that number.';
+function sbHeldNext(codes, retry) {
+  if (retry === 'auto' && codes.some((code) => SB_KEY_AS_TODAY.includes(code))) return 'Staff key it in AutoCount, as today. Only if that changes first, the poster posts it by itself.';
+  if (retry === 'by_hand' && codes.includes('supplier_invoice_no_used_by_cancelled')) return SB_KEY_AGAIN[0].toUpperCase() + SB_KEY_AGAIN.slice(1);
+  return SB_SAYS[retry][1];
+}
 // What the row says about an answer to its approval that is not about an undo.
 function sbAnswerSays({ status, codes, retry, would, doc }) {
   if (status === 'DRY_RUN') return ['DRY RUN', (would === 'post' ? 'Trial run: this bill would be posted.' : 'Trial run: this bill would not be posted: ' + (sbWhy(codes) || 'no reason given') + '.') + ' Nothing was written. Key it as today.'];
-  if (status === 'HELD') return [SB_SAYS[retry][0], 'Not posted: ' + (sbWhy(codes) || 'no reason given') + '. ' + SB_SAYS[retry][1]];
+  if (status === 'HELD') return [SB_SAYS[retry][0], 'Not posted: ' + (sbWhy(codes) || 'no reason given') + '. ' + sbHeldNext(codes, retry)];
   if (status === 'CANCELLED') {
     return ['CANCELLED', doc + ' is cancelled in AutoCount.' + (codes.length ? ' Look at it there: something did not come back as it should (' + codes.join(', ') + ').' : '')
-      + ' AutoCount keeps the number of the bill on it and does not take it twice, so key the bill by hand with an ending such as -R1.'];
+      + ' AutoCount keeps the number of the bill on it and does not take it twice, so ' + SB_KEY_AGAIN];
   }
   const wrong = codes.filter((code) => code !== 'rounding_difference' && !code.startsWith('undo_'));
   return ['POSTED', 'Posted as ' + doc + '.' + (codes.includes('rounding_difference') ? ' The total differs by a rounding.' : '')
@@ -1794,7 +1802,7 @@ const sbInOrder = (v) => (Array.isArray(v) ? v.map(sbInOrder) : v && typeof v ==
 // Returns { file: { kind, content }, says: { posting, posting_note, sent_at }, unsaved }: `unsaved` is said when the file was not saved.
 // No `says` = the row keeps what it says.
 function sbHandOver(rowId, cells, look, { sent, undo, answer, unsure }, nowIso) {
-  const says = ([posting, note], at = sent && sent.approved_at) => ({ posting, posting_note: note, sent_at: sbShortTime(at) });
+  const says = ([posting, note], at = sbShortTime(sent && sent.approved_at)) => ({ posting, posting_note: note, sent_at: at });
   const undoHint = cells.undo === true ? ' Undo works only when posting says POSTED: untick undo.' : '';
   // Since the comparison a person changed the row: what was compared does not count for it.
   const known = look.known && SB_PEOPLE.every((name) => cells[name] === look.seen[name]);
@@ -1829,31 +1837,46 @@ function sbHandOver(rowId, cells, look, { sent, undo, answer, unsure }, nowIso) 
   }
 
   const live = Boolean(sent) && sent.payload.withdrawn !== true;
+  const cancelled = Boolean(now) && now.status === 'CANCELLED';
+  // One tick sends one file. When the file was taken back, its invoice was cancelled, or the bill was for staff to key or keyed already,
+  // the tick is used up: nothing is sent until a check has seen approve unticked. The row remembers it: sent_at is emptied only by a
+  // check that sees approve unticked, and BY HAND stays until then.
+  const forStaff = cells.posting === 'BY HAND' || cells.status === 'IN AUTOCOUNT';
+  const stopped = !live && sbText(cells.sent_at) !== '' && (Boolean(sent) || cancelled || cells.posting === 'WITHDRAWN');
+  const usedUp = cells.approve === true && (forStaff || stopped);
   const tick = cells.approve === true && cells.set_aside !== true && cells.undo !== true;
   const mine = live && tick && sbText(cells.approved_check) === sent.check_id;
   const keyed = known && look.status === 'IN AUTOCOUNT';
   const plan = known ? look.plan : null;
   const wanted = known && tick && look.status === 'APPROVED' && Boolean(plan && plan.payload);
-  // What a row without a file at the poster says.
-  const idle = (back) => {
-    if (now && now.status === 'CANCELLED') return says(sbAnswerSays(now));
-    if (keyed) return cells.posting === 'DRY RUN' ? null : says(['', '']);
-    if (plan && plan.stop === 'BY HAND') return says(['BY HAND', 'The automation does not post this bill: ' + plan.why + '. Once it is approved, staff key it in AutoCount.' + undoHint]);
-    if (plan && plan.stop) return says(['WAITS', 'The automation cannot post this bill yet: ' + plan.why + '. Once that is put right, the next check sends it, or asks for a new tick when the check has changed.' + undoHint]);
-    if (back) return says(['WITHDRAWN', 'The approval was taken back. If the poster was faster, the next check says POSTED. To send the bill, tick approve.' + undoHint]);
-    return says(['', undoHint.trim()]);
+  // What a row without a file at the poster says. A file that is taken back now uses up its tick too.
+  const idle = () => {
+    const spent = cells.approve === true && (live || usedUp);
+    const at = !spent ? '' : sent ? sbShortTime(sent.approved_at) : sbText(cells.sent_at);
+    if (cancelled) { const [posting, note] = sbAnswerSays(now); return says([posting, note + (spent ? ' It is not sent again under this tick.' : '')], at); }
+    if (keyed) return cells.posting === 'DRY RUN' ? null : says(['', ''], at);
+    if (plan && plan.stop === 'BY HAND') return says(['BY HAND', 'The automation does not post this bill: ' + plan.why + '. Once it is approved, staff key it in AutoCount.' + undoHint], at);
+    if (usedUp && forStaff && !stopped) {
+      return says(['BY HAND', 'This bill was left to staff, or was in AutoCount already, so its tick sends nothing. Key it in AutoCount. If nobody does and the automation should post it: ' + SB_NEW_TICK + '.' + undoHint], at);
+    }
+    if (plan && plan.stop) {
+      return says(['WAITS', 'The automation cannot post this bill yet: ' + plan.why + '. Once that is put right, '
+        + (spent ? SB_NEW_TICK + '.' : 'the next check sends it, or asks for a new tick when the check has changed.') + undoHint], at);
+    }
+    if (sent || stopped) return says(['WITHDRAWN', 'The approval was taken back. If the poster was faster, the next check says POSTED. To send the bill, ' + (spent ? SB_NEW_TICK : 'tick approve') + '.' + undoHint], at);
+    return says(['', undoHint.trim()], at);
   };
   if (live && mine && (!known || wanted)) {
-    return { says: now ? says(sbAnswerSays(now)) : says(['SENT', 'Approved and sent. The poster picks it up on its next run.' + (unsure ? ' Its answer could not be read.' : '')]) };
+    return { says: cancelled ? idle() : now ? says(sbAnswerSays(now)) : says(['SENT', 'Approved and sent. The poster picks it up on its next run.' + (unsure ? ' Its answer could not be read.' : '')]) };
   }
-  if (wanted && !unsure && !(now && now.status === 'CANCELLED' && !sent)) {
-    return { file: approve(plan.payload), says: says(['SENT', 'Approved and sent. The poster picks it up on its next run.'], nowIso),
+  if (wanted && !usedUp && !unsure && !(cancelled && !sent)) {
+    return { file: approve(plan.payload), says: says(['SENT', 'Approved and sent. The poster picks it up on its next run.'], sbShortTime(nowIso)),
       unsaved: says(['NOT SENT', 'Approved, but the file for the poster could not be saved. The next check tries again.'], '') };
   }
   if (live) {
-    return { file: takeBack(), says: idle(true),
+    return { file: takeBack(), says: idle(),
       unsaved: says(['NOT TAKEN BACK', 'The approval is gone, but the file at the poster could not be marked. The next check tries again; until then the bill can still be posted.']) };
   }
-  return !known || unsure ? {} : { says: idle(Boolean(sent)) };
+  return !known || unsure ? {} : { says: idle() };
 }
 // ==== END xb_stock_bills.js block "queue" ====

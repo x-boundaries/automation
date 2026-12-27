@@ -58,10 +58,9 @@ Row 1 holds these headings, in any order. Other columns may stand beside them.
 | `approved_check` | **page** | the `check_id` the person saw when ticking |
 | `use_receipts` | **person** | receipt numbers, when the check cannot tell which ones belong to the bill (`GR-000001, GR-000002`; `gr 000001` with a space is fine too) |
 | `set_aside` | **person** | tick box: leave this bill alone. Untick to bring it back. A new file of it that nobody can read still gets a row of its own, and so does a bill with its number but another date, currency or amount. The note of that row says that this one was set aside |
-
 | `undo` | **person** | tick box: cancel the invoice that the poster made. It works only while `posting` says `POSTED` |
 | `posting`, `posting_note` | workflow | what became of the bill at the poster, and the next step. Empty while `post_approved` is `off` |
-| `sent_at` | workflow | when the approval that counts now was sent to the poster (Singapore time) |
+| `sent_at` | workflow | when the last approval was sent to the poster (Singapore time). A check that sees `approve` unticked empties it: only then can a new tick send the bill again. Never change it |
 
 The workflows never write into the cells of a person or of the page. All 34 headings must be there, also while nothing is
 handed to the poster.
@@ -135,26 +134,27 @@ empty, and staff key every approved bill. On: every hourly check does this for e
 
 1. It works out what may be posted: the exact receipt lines, the freight and charges, the GST and the totals. Any doubt keeps
    the bill by hand, and `posting_note` says why, **before anyone ticks it**.
-2. A bill that is `APPROVED` and may be posted gets one file, `approved/<row_id>.json`, in the queue of the poster. The same
-   approval is never sent twice.
+2. A bill that is `APPROVED` and may be posted gets one file, `approved/<row_id>.json`, in the queue of the poster. One tick
+   sends one file ([a tick that is used up](#a-tick-that-is-used-up)).
 3. When the tick or the check goes away, or staff key the bill, the file is marked as taken back. The poster then leaves it.
 4. The poster's answer is put into the row. An answer to an earlier approval is ignored.
 
 | `posting` | Meaning | Who acts |
 | --- | --- | --- |
 | empty | nothing to say: not approved yet, or staff keyed it | nobody |
-| `BY HAND` | the automation does not post this bill, `posting_note` says why | staff key it in AutoCount |
+| `BY HAND` | the automation does not post this bill, `posting_note` says why. It stays so while `approve` is ticked, also when the reason goes away | staff key it in AutoCount |
 | `WAITS` | something must be put right in AutoCount first: the goods are not received, the GST on the receipt is wrong, or another open row bills the same receipt | the person who keys receipts |
 | `SENT` | at the poster, no answer yet | nobody |
 | `NOT SENT`, `NOT TAKEN BACK` | the file could not be saved. The next check tries again. `NOT TAKEN BACK`: until then the bill can still be posted | nobody, unless it stays |
 | `DRY RUN` | the poster runs on trial: it says whether it would post, and writes nothing | staff key it, as today |
-| `HELD` | the poster tries it again by itself, for example until accounts name an AutoCount item for the freight | the note says what is missing |
+| `HELD`: the supplier is not set up or not switched on in the poster, or the bill is dated before the supplier's start date | the poster would post it by itself only if that changes. A bill from before the start date never posts | staff key it, as today |
+| `HELD` for another reason | the poster tries it again by itself, for example until accounts name an AutoCount item for the freight | the note says what is missing |
 | `NOT POSTED` | not tried again for this approval | put it right, untick `approve`, wait for the next check, tick again |
-| `WITHDRAWN` | the approval was taken back in time, or the poster was faster and the next check says `POSTED` | tick `approve` to send it again |
+| `WITHDRAWN` | the approval was taken back in time, or the poster was faster and the next check says `POSTED` | to send it again: untick `approve`, wait until the note changes, tick again |
 | `POSTED` | the invoice is in AutoCount, `posting_note` has its number | nobody; tick `undo` to cancel it |
 | `UNDO ASKED` | the poster cancels the invoice on its next run. That cannot be called back | nobody |
 | `UNDO NOT DONE` | the invoice still stands: `undo` was ticked before the bill was posted, or AutoCount refused the undo | untick `undo`, wait until it says `POSTED`, tick it again |
-| `CANCELLED` | the invoice is cancelled. AutoCount keeps the bill's number on it | key the bill by hand, with an ending such as `-R1` |
+| `CANCELLED` | the invoice is cancelled. AutoCount keeps the bill's number on it | key the bill by hand, with an ending such as `-R1`, then tick `set_aside`: the check does not find it under that number |
 
 **What stays by hand**
 
@@ -166,8 +166,17 @@ empty, and staff key every approved bill. On: every hourly check does this for e
 - an invoice number of more than 30 characters, more than 400 lines, a price with more than 6 decimals;
 - another currency than the receipt, no rate, or receipts with different rates.
 
-**A receipt that is put right** (`WAITS`): the next check sends the bill when the check is still the one that was approved. When
-the check has changed, the row asks for a new tick.
+### A tick that is used up
+
+Once a file was taken back, its invoice was cancelled, or the row said `BY HAND` or `IN AUTOCOUNT` while `approve` was ticked,
+**nothing is sent until one check has seen `approve` unticked.** The row says so. Untick `approve`, wait until `posting_note`
+changes (the check at :50), then tick again. Ticking or unticking `undo` or `set_aside` alone never sends a bill, and neither does
+a quick untick and tick between two checks.
+
+**A receipt that is put right** (`WAITS`): a bill that was not sent yet goes out with the next check under the tick it has, when the
+`check_id` is still the approved one. Then the approver did not see what changed: the exchange rate, the tax code or the date of
+the receipt, a discount on a receipt line, or a receipt line that was typed again. Another amount, unit, receipt or order gives a
+new `check_id`, and the row asks for a new tick.
 
 **Name of a supplier in the poster's settings.** The file calls a supplier by its creditor code in small letters: the key in
 `stock_suppliers` for `400-X001` is `400-x001` (any sign but a letter, a digit, `-` or `_` becomes `-`). A supplier that is not
@@ -176,7 +185,8 @@ there is `HELD`.
 **Do not delete a row that was sent.** Untick `approve` and wait for `WITHDRAWN` first: nobody takes the file of a deleted row back.
 
 **Switching `post_approved` off again** stops new files and leaves the last words in the row. What was sent stays at the poster: to
-stop that too, set the supplier to `off` there, or untick the bills first and wait for `WITHDRAWN`.
+stop that too, set the supplier to `off` there, or untick the bills first and wait for `WITHDRAWN`. **`undo` does nothing while it is
+off,** and the row does not say so; the undo goes out when it is switched on again. So undo first, and wait for `CANCELLED`.
 
 ## The tab `Stock suppliers`
 
@@ -327,7 +337,7 @@ Nothing here is done yet. Each step needs the owner's OK. Real names, prices and
 2. **Private folder for readings.** Make an empty folder in Drive. It will hold purchase prices, so check who can open it.
    digital@ needs edit rights there, and read rights on the shared drive.
 3. **Trial Sheet.** Make a new Google Sheet, not the real one, with the tabs `Stock bills` and `Stock suppliers` and their
-   headings. Set `approve` and `set_aside` as tick boxes. Fill `Stock suppliers`, but leave `folder_id` empty.
+   headings, all 34 of `Stock bills`. Set `approve`, `set_aside` and `undo` as tick boxes: a typed "yes" or "x" does nothing. Fill `Stock suppliers`, but leave `folder_id` empty.
 4. **Trial inbox.** Make an empty folder in the shared drive and copy the trial bills of the private plan into it.
 5. **Import both exports.** They arrive unpublished. Connect the Google Drive login of digital@ to every HTTP step, and set
    the ids in the settings step and in the three steps that call another workflow. For the trial use the trial Sheet, the
@@ -355,7 +365,8 @@ Nothing here is done yet. Each step needs the owner's OK. Real names, prices and
      run again: the row is as before
 9. **Alert:** set a wrong purchase folder id and run the check. One alert email comes with `SB_AC_FILE_FIND`, the rows stay
    as they were. Put the right id back.
-10. **Go live:** make the two tabs in the real Sheet, fill `folder_id`, set the real Sheet, inbox and start date, empty the
+10. **Go live:** make the two tabs in the real Sheet, with the same headings and the three tick boxes (`approve`, `set_aside`,
+    `undo`), fill `folder_id`, set the real Sheet, inbox and start date, empty the
     folder for readings, publish both workflows. Look at the first real row together with the approver.
 
 ### Live steps of the hand-over
@@ -375,12 +386,17 @@ The numbers go on from the poster's own list ([L1, L2 and L4](../autocount-ap-po
 
 **L3b, trial of the files** (trial Sheet and three empty trial folders, never the poster's own)
 
+Use a **second copy of Compare**, not the live one: import the merged export once more, name it `TRIAL Stock Bills - Compare`, leave it
+unpublished and start it by hand. Only this copy gets the ids of the trial Sheet of step 3 (with the four new headings) and of the
+trial folders. The live copy keeps its settings.
+
 - [ ] `post_approved` `on`, run Compare: bills that stay by hand say `BY HAND` with a reason you agree with; the others say nothing
 - [ ] approve one: one file in `approved/`, `SENT`. Run again: no change
 - [ ] open the file: the receipt lines, freight and totals are those of the bill
 - [ ] untick: `WITHDRAWN`, and the file holds `"withdrawn": true`
 - [ ] take a folder id away: the run ends with `SB_SETTINGS`. Put it back
 - [ ] run once with no file in the three folders, and once with files in all three
+- [ ] at the end: archive the trial copy, open the live Compare and see that it has the real Sheet and folders and `post_approved` `off`
 
 **L5, `post_approved` on, the poster still in dry run** (after L4)
 
@@ -390,9 +406,24 @@ The numbers go on from the poster's own list ([L1, L2 and L4](../autocount-ap-po
    reason for the others.
 4. *Undo:* `post_approved` `off`.
 
-**L6, the first real bill** (owner's OK): one supplier to `mode` `post` in the poster, one approved bill. Compare the invoice with
-the paper line by line, then also try the undo on a bill that may be cancelled. *Undo:* the supplier back to `dry_run`, `undo` on the row.
-**L7:** accounts confirm the first invoices, then supplier by supplier.
+**L6, the first real bill** (owner's OK, for one bill)
+
+After L5 every approved bill of a supplier already has its file at the poster, and the poster posts one bill **per run**, every 15
+minutes. So the other bills go first:
+
+1. Choose the supplier and the one bill.
+2. Untick `approve` on **every other** approved bill of that supplier. Wait until each of them says `WITHDRAWN`, and until the
+   poster's own queue folder has these files too.
+3. Look once more: only the chosen bill of this supplier says `DRY RUN`, `HELD` or `SENT`. Nobody ticks another one until step 6.
+4. Set the supplier to `mode` `post` in the poster.
+5. *Proof:* one invoice, equal to the paper line by line. Set the supplier back to `dry_run` before the next run if you can, at the
+   latest before another bill is ticked.
+6. Try the undo on a bill that may be cancelled: its invoice keeps the number for good, and the bill is keyed by hand with an ending
+   such as `-R1`.
+7. *Undo:* the supplier back to `dry_run`, then `undo` on the row.
+
+**L7, supplier by supplier** (owner's OK for each): accounts confirm the first invoices. Then set the next supplier to `post`. **All
+approved bills of that supplier post then, one per run, without a new tick.** Look at them first, and untick those that must not go.
 
 **Undo of the bill check itself:** unpublish both workflows. Then hide or delete the two tabs, and delete the two workflows and the folder for
 readings if they are not wanted. When one of the three called workflows was imported anew in step 1, import the download

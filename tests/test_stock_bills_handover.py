@@ -245,6 +245,11 @@ class PlanTests(HandOverCase):
     def test_a_number_of_30_characters_is_sent(self) -> None:
         self.assertEqual("7" * 30, self.payload(form("7" * 30), books([PO], [{**GR, "supplier_reference": "7" * 30}]))["invoice_no"])
 
+    def test_ten_small_roundings_together_are_no_rounding(self) -> None:
+        items = [["IT-%d" % i, "AL_AB%d_THING" % (500 + i), "", "A"] for i in range(10)]
+        self.by_hand("BY HAND", "the goods on the receipt do not give the total of the bill", form(lines=[bill_line("AB%d" % (500 + i), 10, "3.335", "33.36") for i in range(10)]),
+                     books([], [receipt(*[ac_line(str(30 + i), item="IT-%d" % i, qty=10, price="3.335", amount="33.35") for i in range(10)])]), items=items)
+
     def test_receipts_with_two_rates(self) -> None:
         two = [receipt(ac_line("21", qty=5)), receipt(ac_line("41", qty=5), key="4", number="GR-000002", rate="1.36")]
         world = self.bill(ac=books([], two), tick=False)
@@ -408,7 +413,7 @@ class QueueTests(HandOverCase):
 
     def test_a_file_that_cannot_be_read_stops_only_its_row(self) -> None:
         world = self.bill()
-        first, row = self.content(world), world.row()
+        first = self.content(world)
         self.check(world, "SB_QUEUE_READ", fail={"Download Queue File": 500})
         self.assertEqual((first, "SENT"), (self.content(world), world.row()["posting"]))
         world.fill(approve=False)
@@ -416,7 +421,7 @@ class QueueTests(HandOverCase):
         self.assertEqual(first, self.content(world), "nobody knows what was sent, so nothing is written over it")
         self.check(world)
         self.assertSays(world, "WITHDRAWN")
-        self.assertEqual(row["sent_at"], world.row()["sent_at"])
+        self.assertEqual("", world.row()["sent_at"], "a check has seen approve unticked")
 
     def test_the_list_of_the_queue_is_complete_or_not_used(self) -> None:
         world = self.bill()
@@ -441,6 +446,26 @@ class QueueTests(HandOverCase):
             log = world.run("check", ON, no_answer={"Download Queue File": lost})
             self.assertEqual({"stock_bills:compare:sb_queue_read", "stock_bills:compare:unexpected_error"}, {a["key"] for a in log["alerts"]})
             self.assertEqual(([], first, sheet), (log["saved"], self.content(world), world.data["sheet"]))
+
+    def test_the_file_of_an_older_check_is_not_the_answer_to_a_new_tick(self) -> None:
+        world = self.bill(form(charges=[FREIGHT]))
+        other = {**GR, "lines": [{**GR["lines"][0], "key": "29"}], "number": "GR-000009"}
+        self.check(world, "SB_QUEUE_SAVE", ac=books([PO], [other]), save_fails=True)
+        self.assertSays(world, "NOT TAKEN BACK")
+        world.approve()
+        self.check(world)
+        file = self.sent(world)
+        self.assertEqual((world.row()["check_id"], "GR-000009"), (file["check_id"], file["payload"]["lines"][0]["receipt_no"]))
+
+    def test_an_answer_that_cannot_be_read_sends_nothing_new(self) -> None:
+        world = self.bill()
+        world.fill(approve=False)
+        self.check(world)
+        before = self.content(world)
+        world.approve()
+        self.put(world, "results", "damaged")
+        self.check(world, "SB_QUEUE_READ")
+        self.assertEqual(before, self.content(world))
 
     def test_two_files_for_one_row_are_left_alone(self) -> None:
         world = self.bill()
@@ -509,6 +534,10 @@ class AnswerTests(HandOverCase):
             (("DRY_RUN", None, {"would": "post"}), "DRY RUN", "Trial run: this bill would be posted.", "Key it as today."),
             (("DRY_RUN", "charge_item_not_set", {"would": "hold"}), "DRY RUN", "would not be posted: accounts have not named an AutoCount item", "Key it as today."),
             (("HELD", "charge_item_not_set", {"retry": "auto"}), "HELD", "accounts have not named an AutoCount item", "No new tick is needed."),
+            (("HELD", "supplier_not_configured", {"retry": "auto"}), "HELD", "not set up in the poster", "Staff key it in AutoCount, as today"),
+            (("HELD", "stock_supplier_off", {"retry": "auto"}), "HELD", "not switched on in the poster", "Staff key it in AutoCount, as today"),
+            (("HELD", "before_from_date,charge_item_not_set", {"retry": "auto"}), "HELD", "before the start date", "Staff key it in AutoCount, as today"),
+            (("HELD", "supplier_invoice_no_used_by_cancelled", {"retry": "by_hand"}), "BY HAND", "a cancelled invoice in AutoCount keeps this number", "-R1", "tick set_aside"),
             (("HELD", "receipt_changed", {"retry": "new_tick"}), "NOT POSTED", "the receipt was changed after the check", "untick approve", "tick again"),
             (("HELD", "supplier_invoice_no_used,looks_like_another_invoice", {"retry": "by_hand"}), "BY HAND", "already has an invoice with this number; AutoCount has an invoice", "Key this bill in AutoCount by hand"),
             (("HELD", "ac2_refused_example", {"retry": "new_tick"}), "NOT POSTED", "AutoCount refused it (ac2_refused_example)", "tick again"),
@@ -606,7 +635,7 @@ class AnswerTests(HandOverCase):
         self.assertSays(world, "UNDO ASKED", "cannot be called back")
         self.answer(world, "CANCELLED", requested_at=file["requested_at"])
         self.check(world)
-        self.assertSays(world, "CANCELLED", "PI-EX901 is cancelled", "-R1")
+        self.assertSays(world, "CANCELLED", "PI-EX901 is cancelled", "-R1", "tick set_aside", "not sent again under this tick")
         self.assertIs(True, world.row()["approve"], "the cells of people are never touched")
 
     def test_an_undo_is_taken_only_from_a_row_that_says_posted(self) -> None:
@@ -680,6 +709,20 @@ class AnswerTests(HandOverCase):
         self.check(world)
         self.assertGreater(self.sent(world)["approved_at"], json.loads(first)["approved_at"])
 
+    def test_a_cancelled_bill_whose_file_is_gone_is_not_sent_again(self) -> None:
+        world = self.posted()
+        world.fill(undo=True)
+        self.check(world)
+        self.answer(world, "CANCELLED", requested_at=self.sent(world, "undo")["requested_at"])
+        self.check(world)
+        world.data["drive"] = [f for f in world.data["drive"] if FOLDERS["approved"] not in f["parents"]]
+        world.fill(undo=False)
+        for tick in (True, False, True):
+            world.fill(approve=tick)
+            self.check(world)
+            self.assertIsNone(self.content(world))
+            self.assertSays(world, "CANCELLED")
+
     def test_the_cells_of_people_are_not_written(self) -> None:
         world = self.posted()
         world.fill(undo=True)
@@ -687,6 +730,128 @@ class AnswerTests(HandOverCase):
         self.check(world)
         self.check(world)
         self.assertEqual(before, {name: world.row()[name] for name in PEOPLE})
+
+
+class UsedUpTickTests(HandOverCase):
+    """One tick sends one file. After a stop nothing goes out until a check has seen `approve` unticked."""
+
+    NEW_TICK = "untick approve, wait until this note changes"
+
+    def stays_until_a_new_tick(self, world: World, posting: str, *parts: str, ac=None) -> None:
+        """Nobody touches `approve`: nothing is sent. Unticked and ticked again within the hour: neither. Then a real new tick."""
+        before = self.content(world)
+        for _ in range(3):
+            self.assertEqual([], self.check(world, **({"ac": ac} if ac else {}))["saved"])
+            self.assertSays(world, posting, *parts)
+        self.assertEqual(before, self.content(world))
+        world.fill(approve=False)
+        self.check(world)
+        self.assertNotIn(self.NEW_TICK, self.says(world)[1])
+        self.assertEqual("", world.rows()[0]["sent_at"])
+        world.approve()
+        self.check(world)
+        self.assertSays(world, "SENT")
+        self.assertNotIn("withdrawn", self.sent(world)["payload"])
+        self.assertNotEqual(before, self.content(world))
+
+    def test_a_bill_that_was_stopped(self) -> None:
+        for name in ("undo", "set_aside"):
+            with self.subTest(name):
+                world = self.bill()
+                world.fill(**{name: True})
+                self.check(world)
+                self.assertSays(world, "WITHDRAWN", self.NEW_TICK)
+                world.fill(**{name: False})
+                self.stays_until_a_new_tick(world, "WITHDRAWN", self.NEW_TICK)
+
+    def test_a_receipt_that_was_wrong_for_a_while(self) -> None:
+        # The tax code changes no check_id, so the tick still names the check of this row.
+        bill = form(lines=[bill_line(qty=1, price="100.00")], currency="SGD", tax_amount="9")
+        right, wrong = (books([], [receipt(gst_line("21", code=code), **SGD)]) for code in ("TX", "ZR"))
+        world = self.bill(bill, right, suppliers=SGD_SUPPLIER)
+        check_id = world.row()["check_id"]
+        self.check(world, ac=wrong)
+        self.assertSays(world, "WAITS", "the GST on GR-000001 is not right", self.NEW_TICK)
+        self.assertIs(True, self.sent(world)["payload"]["withdrawn"])
+        self.stays_until_a_new_tick(world, "WITHDRAWN", self.NEW_TICK, ac=right)
+        self.assertEqual(check_id, world.row()["check_id"])
+
+    def test_a_bill_that_never_went_out_goes_when_its_receipt_is_put_right(self) -> None:
+        bill = form(lines=[bill_line(qty=1, price="100.00")], currency="SGD", tax_amount="9")
+        right, wrong = (books([], [receipt(gst_line("21", code=code), **SGD)]) for code in ("TX", "ZR"))
+        world = self.bill(bill, wrong, suppliers=SGD_SUPPLIER)
+        self.assertSays(world, "WAITS", "the next check sends it")
+        self.check(world, ac=right)
+        self.assertSays(world, "SENT")
+        # The same for a new tick on a bill that was taken back before.
+        world.fill(approve=False)
+        self.check(world, ac=wrong)
+        world.approve()
+        self.check(world)
+        self.assertSays(world, "WAITS", "the next check sends it")
+        self.check(world, ac=right)
+        self.assertSays(world, "SENT")
+        self.assertNotIn("withdrawn", self.sent(world)["payload"])
+
+    def test_a_bill_that_staff_were_told_to_key(self) -> None:
+        discount = receipt({**GR["lines"][0], "discount": "1"})
+        for name, bad in (("rate", {**GR, "rate": "1"}), ("discount", discount)):
+            with self.subTest(name):
+                world = self.bill(ac=books([PO], [bad]))
+                self.assertSays(world, "BY HAND", "staff key it in AutoCount")
+                check_id = world.row()["check_id"]
+                self.stays_until_a_new_tick(world, "BY HAND", self.NEW_TICK, ac=books([PO], [GR]))
+                self.assertEqual(check_id, world.row()["check_id"])
+        # Also when it waits for something in between.
+        bill = form(lines=[bill_line(qty=1, price="100.00")], currency="SGD", tax_amount="9")
+        got = lambda code, rate: books([], [receipt(gst_line("21", code=code), currency="SGD", rate=rate)])
+        world = self.bill(bill, got("TX", "1.2"), suppliers=SGD_SUPPLIER)
+        self.assertSays(world, "BY HAND")
+        self.check(world, ac=got("ZR", "1"))
+        self.assertSays(world, "BY HAND", self.NEW_TICK)
+        self.stays_until_a_new_tick(world, "BY HAND", self.NEW_TICK, ac=got("TX", "1"))
+
+    def test_a_bill_whose_invoice_staff_took_out_again(self) -> None:
+        keyed, open_again = books([PO], [GR], [PI]), books([PO], [GR])
+        world = self.bill()
+        self.check(world, ac=keyed)
+        self.assertSays(world, "")
+        self.stays_until_a_new_tick(world, "WITHDRAWN", self.NEW_TICK, ac=open_again)
+        # Never sent: approved and keyed before the hand-over was switched on.
+        world = self.bill(tick=False)
+        world.approve()
+        self.check(world, settings={})
+        self.check(world, ac=keyed)
+        self.assertEqual("IN AUTOCOUNT", world.row()["status"])
+        self.stays_until_a_new_tick(world, "BY HAND", self.NEW_TICK, ac=open_again)
+
+    def test_a_quick_untick_that_no_check_saw(self) -> None:
+        world = self.bill()
+        world.fill(set_aside=True)
+        self.check(world)
+        world.fill(set_aside=False, approve=False)
+        world.approve()
+        self.assertEqual([], self.check(world)["saved"])
+        self.assertSays(world, "WITHDRAWN", self.NEW_TICK)
+
+    def test_the_file_that_was_taken_back_is_gone(self) -> None:
+        world = self.bill()
+        world.fill(set_aside=True)
+        self.check(world)
+        world.data["drive"] = [f for f in world.data["drive"] if FOLDERS["approved"] not in f["parents"]]
+        world.fill(set_aside=False)
+        self.stays_until_a_new_tick(world, "WITHDRAWN", self.NEW_TICK)
+
+    def test_a_file_that_could_not_be_saved_after_a_new_tick_is_tried_again(self) -> None:
+        world = self.bill()
+        world.fill(approve=False)
+        self.check(world)
+        world.approve()
+        self.check(world, "SB_QUEUE_SAVE", save_fails=True)
+        self.assertSays(world, "NOT SENT")
+        self.check(world)
+        self.assertSays(world, "SENT")
+        self.assertNotIn("withdrawn", self.sent(world)["payload"])
 
 
 class MatrixTests(HandOverCase):
@@ -805,6 +970,49 @@ class RealPosterTests(HandOverCase):
         self.check(world)
         self.assertSays(world, "BY HAND", "a cancelled invoice in AutoCount keeps this number")
         self.assertEqual(1, len(self.case.bridge.posts))
+
+    def books_now(self) -> dict:
+        """AutoCount's next hourly file: the invoices that stand in the poster's made-up book now."""
+        invoices = [ac_doc(str(key), pi["head"]["doc_no"], [ac_line(str(key) + "1", sources=[("GR", "2", "21", 10)])], supplier_reference=pi["head"]["supplier_invoice_no"])
+                    for key, pi in self.case.book.pis.items() if pi["head"]["cancelled"] == "F"]
+        return books([PO], [GR], invoices)
+
+    def test_a_bill_that_was_stopped_is_not_posted_without_a_new_tick(self) -> None:
+        world = self.bill()
+        world.fill(undo=True)
+        self.check(world)
+        self.go(world)
+        world.fill(undo=False)
+        self.check(world)
+        self.go(world)
+        self.assertEqual([], self.case.bridge.posts)
+
+    def test_a_cancelled_bill_is_not_sent_again_by_an_old_tick(self) -> None:
+        # AutoCount's file shows the posted invoice, as it does in real life, and may be from before the cancel for an hour.
+        for late in (False, True):
+            for renamed in (False, True):
+                with self.subTest(late_file=late, number_changed_on_the_cancelled_invoice=renamed):
+                    self.case.doCleanups()
+                    self.setUp()
+                    world = self.bill()
+                    self.go(world)
+                    self.check(world, ac=self.books_now())
+                    self.assertEqual("IN AUTOCOUNT", world.row()["status"])
+                    world.fill(undo=True)
+                    self.check(world, ac=self.books_now())
+                    before = self.books_now()
+                    self.assertEqual("CANCELLED", self.go(world)["status"])
+                    if renamed:
+                        next(iter(self.case.book.pis.values()))["head"]["supplier_invoice_no"] += "-X"
+                    world.fill(undo=False)
+                    self.check(world, ac=before if late else self.books_now())
+                    self.assertSays(world, "CANCELLED")
+                    first = self.content(world)
+                    for _ in range(2):
+                        self.check(world, ac=self.books_now())
+                        self.go(world)
+                        self.assertSays(world, "CANCELLED")
+                    self.assertEqual((first, 1), (self.content(world), len(self.case.bridge.posts)))
 
     def test_a_trial_run_posts_nothing(self) -> None:
         world = self.bill(ac=books([PO], [GR]))
