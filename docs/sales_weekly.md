@@ -14,7 +14,7 @@ Four more weekly emails, **Shopify**, **MG POS**, **JBM POS** and **Marketplace*
 - **What runs:** the task `\XB\XB-SalesWeekly` (since 7 Dec 2026), the n8n workflow **Sales Reports - Send** (called `Sales Weekly - Send Report` until 27 Dec 2026) and the shared accounts notice sender.
 - **Weekly:** one real All channels email a week (`SALES_WEEKLY_ALL` is in the sender's `live_kinds`), from Mon 28 Dec 2026 on. The owner's mailbox stands in for every recipient until the owner names them. The four channel emails are off.
 - **Monthly:** live as a test (`SALES_MONTHLY_ALL` is not in `live_kinds`), so it goes to the operations inbox. The first scheduled one is on Mon 4 Jan 2027, for Dec 2026.
-- **Built, not live yet (#292):** the month's [targets](#the-targets) in both emails, and [Shopee and Lazada from SiteGiant](#shopee-and-lazada-from-sitegiant), as on the XB Performance Hub. Each has its own setting; without them both emails stay as they are. [Live steps](#targets-and-sitegiant-live-steps).
+- **Built, not live yet (part of the owner dashboards task):** the month's [targets](#the-targets) in both emails, and [Shopee and Lazada from SiteGiant](#shopee-and-lazada-from-sitegiant), as on the XB Performance Hub. Each has its own setting; without them both emails stay as they are. [Live steps](#targets-and-sitegiant-live-steps).
 - **When it did not run:** from step HJ1 of the [daily health check](daily_health_check.md#report-jobs-that-did-not-run) on (built, not live yet), the next 07:30 health email says so.
 
 ## What it does
@@ -194,7 +194,7 @@ Every weekly email (and the monthly one, with its month in place of the week) is
 4. **Shopify reconciliation (default):** an offline command run by hand during the two test weeks and then on request; nothing runs it on a schedule.
 5. **One email (owner decided, 22 Dec 2026):** only All channels is sent; the four channel emails are switched off, not deleted.
 6. **Monthly email (owner decided, 22 Dec 2026):** a separate monthly All channels email with 12 months and a brand breakdown; every new email goes to the owner first.
-7. **Shopee and Lazada (owner decided, #292 row 197):** the emails count them from SiteGiant, like the Hub, so the share of the target is the same in both.
+7. **Shopee and Lazada (default, off until its live step):** the emails count them from SiteGiant, like the Hub, so the share of the target is the same in both.
 
 ## Shopify reconciliation (offline, private)
 
