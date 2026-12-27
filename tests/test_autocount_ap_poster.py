@@ -1068,6 +1068,8 @@ class StockHoldTests(StockCase):
             ("receipt_too_precise", hand, {"lines": [stock_line(5011, unit_price="12.50000001"), stock_line(5012)]}, self.row(unit_price=sql8("12.50000001")), {}),
             ("receipt_already_billed", hand, {}, lambda: self.book.staff_invoice("OTHER", take=[(5011, "4")]), {}),
             ("receipt_already_billed", hand, {}, self.row(transfered_qty=sql8("1")), {}),
+            # an invoice that links to the line, though AutoCount's own counter does not show it
+            ("receipt_already_billed", hand, {}, lambda: (self.book.staff_invoice("OTHER", take=[(5011, "4")]), self.row(transfered_qty=sql8("0"))()), {}),
             ("currency_differs", hand, {}, self.receipt(currency_code="EUR"), {}),
             ("currency_rate_invalid", hand, {}, self.receipt(currency_rate=None), {}),
             ("currency_rate_invalid", hand, {}, self.receipt(currency_rate=Decimal("1")), {}),

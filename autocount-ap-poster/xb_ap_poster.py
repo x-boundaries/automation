@@ -1729,8 +1729,8 @@ class PostedPlan:
     figures: BillFigures | None = None  # stock bills only
 
     def record(self) -> dict[str, Any]:
-        return {**({"figures": self.figures.record()} if self.figures else {}), "kind": self.kind, "creditor_code": self.creditor_code, "invoice_no_mark": self.invoice_no_mark, "doc_date": self.doc_date.isoformat(),
-                "lines": [line.record() for line in self.lines],
+        return {**({"figures": self.figures.record()} if self.figures else {}), "kind": self.kind, "creditor_code": self.creditor_code,
+                "invoice_no_mark": self.invoice_no_mark, "doc_date": self.doc_date.isoformat(), "lines": [line.record() for line in self.lines],
                 "transfered_before": {str(key): plain(qty) for key, qty in self.transfered_before.items()}}
 
     @classmethod
