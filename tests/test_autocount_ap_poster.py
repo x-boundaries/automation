@@ -1069,6 +1069,8 @@ class StockHoldTests(StockCase):
             ("receipt_already_billed", hand, {}, lambda: self.book.staff_invoice("OTHER", take=[(5011, "4")]), {}),
             ("receipt_already_billed", hand, {}, self.row(transfered_qty=sql8("1")), {}),
             ("gst_does_not_fit", hand, {"tax_total": "0.05"}, None, {}),  # no GST means none at all, not a rounding
+            ("receipt_has_gst", tick, {}, self.row(tax_code="NR"), {}),  # any code at all, also one that charges nothing
+            ("receipt_has_gst", tick, {}, self.row(tax_code="-"), {}),
             # an invoice that links to the line, though AutoCount's own counter does not show it
             ("receipt_already_billed", hand, {}, lambda: (self.book.staff_invoice("OTHER", take=[(5011, "4")]), self.row(transfered_qty=sql8("0"))()), {}),
             ("currency_differs", hand, {}, self.receipt(currency_code="EUR"), {}),
@@ -1299,6 +1301,17 @@ class StockPostTests(StockCase):
         self.put(stock_approved(goods_total="82.53", total="82.53"))
         code, poster = self.run_poster(self.stock())
         self.assertEqual((code, poster.summary.attention, self.answer()), (ap.EXIT_OK, [], ("POSTED", "rounding_difference", None)))
+
+    def test_a_receipt_line_without_a_tax_code_may_hold_nothing_or_an_empty_text(self):
+        # no such line exists in AutoCount yet (step L0), so both are taken, and nothing else is
+        for empty in (None, "", " "):
+            with self.subTest(empty=empty):
+                self.setUp()
+                for row in self.book.receipt_rows:
+                    row["tax_code"] = empty
+                self.put(stock_approved())
+                self.run_poster(self.stock())
+                self.assertEqual(self.answer(), ("POSTED", None, None))
 
     def test_a_receipt_billed_in_parts_is_billed_once(self):
         def part(row, number, qty, total):

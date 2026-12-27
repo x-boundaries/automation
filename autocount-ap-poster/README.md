@@ -406,6 +406,7 @@ Each step has its own OK. The numbers are those of the plan.
 
 | Try | Expected |
 | --- | --- |
+| **First of all:** a new receipt without a tax code, `none`, `transfer-preview` only. No such receipt exists in the live book (every line has `TX`), so how AutoCount stores "no code" is not known | the receipt line's `TaxCode` is empty (NULL or an empty text) and its tax 0; the preview shows `problem` null, tax 0 and the bill's total, for the receipt lines and the freight line. Anything else is held (`receipt_has_gst`, or `check_field` `TaxCode`): stop there and report what AutoCount stored |
 | A bill staff keyed, repeated under a test number after cancelling theirs (USD, EUR, and the longest JPY one) | head, lines, tax, total and A/P invoice equal theirs; note how long the longest takes |
 | A receipt without GST, `none`; a local bill, `added`; one `included` | tax and total are the bill's |
 | Freight | an extra line on the account that accounts expect, no stock movement |
