@@ -133,7 +133,7 @@ With `"marketplace_from_sitegiant": true`, both All channels emails take Shopee 
 
 - **The figure:** what the buyers paid for the items after vouchers and returns, without GST, on the day of the order.
 - **Once each:** an order in SiteGiant's file counts from there and AutoCount's documents for it do not. An order the file does not hold yet counts from AutoCount. The two are matched by platform and order number.
-- **Said in the email:** `Not in SiteGiant's file of 26 Dec yet, so from AutoCount: 146 orders of Dec 2026, all of Aug 2026.` (made-up numbers). The file is read about once a week, so the newest orders are usually in this line.
+- **Said in the email:** `Not in SiteGiant's file of 26 Dec yet, so from AutoCount: 146 orders of Dec 2026, all of Aug 2026.` (made-up numbers). The file is read about once a week and leaves out an order that still waits for its amounts, so orders of the last weeks are usually in this line.
 - **An old file** (over 8 days) is still used, as on the Hub, and the line starts with `SiteGiant's file of 14 Dec is late.`
 - **No file, or one that fails its checks:** all of Shopee and Lazada comes from AutoCount, and the email says so.
 - **What changes against AutoCount's figures:** a return comes off on the day of its order, not on the day of the credit note. So the newest weeks can still fall, and `Last week's figure was revised` shows up more often. The months that can still change are named as before.
