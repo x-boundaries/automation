@@ -45,6 +45,7 @@ SYNC = WF / "ap_approvals_sync.workflow.json"
 NOTICES = WF / "ap_approvals_daily_notices.workflow.json"
 LISTS = WF / "ap_approvals_refresh_lists.workflow.json"
 CONSIGN = WF / "consignment_invoice_check.workflow.json"
+STOCK_DRAFTS = WF / "stock_bill_drafts.workflow.json"
 ACCOUNTS = WF / "accounts_notice_email.workflow.json"
 OPS = WF / "ops_alert_email.workflow.json"
 GENERATOR = WF / "scripts" / "generate_ap_approvals_code.py"
@@ -227,8 +228,23 @@ def http_before(workflow: Path, node: str) -> str | None:
     return found[0] if found else None
 
 
+def declared(workflow: Path) -> list[str]:
+    """The fields the start step of a called workflow declares; none when no other workflow calls it."""
+    return [field["name"] for node in export(workflow)["nodes"] if node["type"] == "n8n-nodes-base.executeWorkflowTrigger"
+            for field in node["parameters"]["workflowInputs"]["values"]]
+
+
+def as_called(workflow: Path, request: dict) -> dict:
+    """What the start step hands on (ExecuteWorkflowTrigger.node.ts, execute, at n8n@3.6.4): every declared field, null when
+    the caller does not send it. A field that is sent but not declared is dropped without a word."""
+    return {name: request.get(name) for name in declared(workflow)}
+
+
 def step_item(workflow: Path, step: str | None, value: dict) -> dict:
-    """One item of a step. Google's answer { statusCode, body } becomes what the committed HTTP step makes of it."""
+    """One item of a step. Google's answer { statusCode, body } becomes what the committed HTTP step makes of it, and a
+    caller's request becomes what the start step makes of it."""
+    if step == "When Called By Another Workflow":
+        return j(as_called(workflow, value))
     if "statusCode" not in value:
         return j(value)
     assert step in http_steps(workflow) and set(value) == {"statusCode", "body"}, (step, "is not an HTTP step's answer")
@@ -528,7 +544,7 @@ class AddRowTests(unittest.TestCase):
     def test_bad_requests_are_rejected_with_a_fixed_code(self) -> None:
         line = {"item_code": "XB-TENT-2P-001", "qty": "2", "unit_cost": "100"}
         cases = {
-            "AP_ROW_KEYS": dict(row_request(), extra="x"),
+            "AP_ROW_KEYS": row_request(sender="billing@example.com"),
             "AP_ROW_SOURCE": row_request(source="SIMBA"),
             "AP_ROW_NOT_MATCH": row_request(check_result="MISMATCH"),
             "AP_ROW_SUPPLIER": row_request(supplier_name="Bad<Name>"),
@@ -656,7 +672,6 @@ class SaveQueueFileTests(unittest.TestCase):
 
     def test_bad_requests_write_nothing(self) -> None:
         cases = {
-            "AP_SAVE_KEYS": dict(self.request(), extra="x"),
             "AP_SAVE_FOLDER": self.request(folder_id="x' or '1"),
             "AP_SAVE_NAME": self.request(file_name="../evil.json"),
             "AP_SAVE_CONTENT": self.request(content="not json"),
@@ -1940,7 +1955,7 @@ class BillRowTests(unittest.TestCase):
 
     def test_bad_bill_requests_are_rejected_with_a_fixed_code(self) -> None:
         cases = {
-            "AP_ROW_KEYS": dict(bill_request(), extra="x"),
+            "AP_ROW_KEYS": bill_request(intake_key="Example Consignor-INV-0042"),
             "AP_ROW_KIND": bill_request(kind="consignment_pi"),
             "AP_ROW_SOURCE": bill_request(source="shopify"),
             "AP_ROW_CURRENCY": bill_request(currency="USD"),
@@ -3175,6 +3190,81 @@ class SaveStepNotRunTests(unittest.TestCase):
             self.assertEqual((expected, []), ((answer["outcome"], answer["reason"]), drive.calls))
 
 
+class CalledFieldsTests(unittest.TestCase):
+    """n8n drops a field that the start step of a called workflow does not declare, without a word (#197 row 159)."""
+
+    CALLED = {"REPLACE_WITH_AP_APPROVALS_ADD_ROW_WORKFLOW_ID": ADD, "REPLACE_WITH_AP_APPROVALS_SAVE_QUEUE_FILE_WORKFLOW_ID": SAVE}
+    # The invoice reader's request is not here: no workflow sends it yet. bill_request() is its shape.
+    # Save Reading is also checked by tests/test_stock_bills_workflows.py, which CI runs when its workflow changes.
+    CALLS = {(CONSIGN, "Add Approval Row", ADD), (ADD, "Save Pending File", SAVE), (SYNC, "Save Queue File", SAVE),
+             (STOCK_DRAFTS, "Save Reading", SAVE)}
+
+    @staticmethod
+    def sent(caller: Path, step: str) -> dict:
+        (node,) = [n for n in export(caller)["nodes"] if n["name"] == step]
+        return node["parameters"]["workflowInputs"]["value"]
+
+    def test_these_are_all_the_calls(self) -> None:
+        found = {(path, node["name"], self.CALLED[node["parameters"]["workflowId"]["value"]])
+                 for path in WF.glob("*.workflow.json") for node in export(path)["nodes"]
+                 if node["type"] == "n8n-nodes-base.executeWorkflow" and node["parameters"]["workflowId"]["value"] in self.CALLED}
+        self.assertEqual(self.CALLS, found)
+        self.assertEqual({ADD, SAVE}, {path for path in NEW_EXPORTS if declared(path)})
+
+    def test_every_field_a_caller_sends_is_declared(self) -> None:
+        for caller, step, called in self.CALLS:
+            with self.subTest(caller=caller.name, called=called.name):
+                self.assertLessEqual(set(self.sent(caller, step)), set(declared(called)))
+        self.assertLessEqual(set(bill_request()), set(declared(ADD)))
+
+    def test_every_field_the_code_reads_is_declared_and_no_other(self) -> None:
+        for called, step in ((ADD, "Validate Row Request"), (SAVE, "Validate Save Request")):
+            with self.subTest(called.name):
+                (code,) = [n["parameters"]["jsCode"] for n in export(called)["nodes"] if n["name"] == step]
+                self.assertIn("const req = items[0].json;", code)
+                self.assertEqual(set(re.findall(r"\breq\.([a-z_0-9]+)", code)), set(declared(called)))
+                self.assertEqual(len(declared(called)), len(set(declared(called))))
+
+    def test_the_consignment_checks_own_call_is_still_a_consignment_invoice(self) -> None:
+        helper = ConsignmentApprovalRowTests()
+        planned = helper.plan(helper.match())
+        inputs = self.sent(CONSIGN, "Add Approval Row")
+        request = dict(zip(inputs, evaluate(list(inputs.values()), planned, {})))
+        self.assertEqual(planned["approval_request"], request)
+        # n8n hands on the caller's whole item with the mapped fields on top (GenericFunctions.ts, getWorkflowInputValues, at
+        # n8n@3.6.4): a field of the item with a declared name, such as `currency`, would reach Add Row although nobody mapped it.
+        valid = validate_row({**planned, **request})["output"][0]["json"]
+        self.assertTrue(valid["valid"], valid)
+        # The same answer as for the mapped fields alone.
+        (before,) = run_items(ADD, "Validate Row Request", [], {"Approval Settings": [j(ADD_SETTINGS)],
+                                                               "When Called By Another Workflow": [j(as_called(ADD, request))]})["output"]
+        self.assertEqual(before["json"], valid)
+        self.assertEqual(("consignment_pi", "xb.ap_posting.pending.v1", None), (valid["kind"], valid["pending_schema"], valid["bill"]))
+        look = validate_row(dict(request, check_result="LOOK_ONLY", lines=[]))["output"][0]["json"]
+        self.assertEqual((True, True, valid["row_id"]), (look["valid"], look["look_only"], look["row_id"]))
+
+    def test_the_check_steps_still_refuse_a_field_nobody_knows(self) -> None:
+        """n8n drops such a field before the check step sees it; the check step does not rely on that."""
+        save = {"folder_id": FOLDERS["approved"], "file_name": "consign-0123456789abcdef.json", "content": "{}\n"}
+        for called, step, request, code in ((ADD, "Validate Row Request", row_request(), "AP_ROW_KEYS"),
+                                            (ADD, "Validate Row Request", bill_request(), "AP_ROW_KEYS"),
+                                            (SAVE, "Validate Save Request", save, "AP_SAVE_KEYS")):
+            for extra, want in (({}, {"valid": True}), ({"extra": "x"}, {"valid": False, "reason": code})):
+                with self.subTest(called.name, code=code, extra=extra, kind=request.get("kind")):
+                    (item,) = run_items(called, step, [], {"Approval Settings": [j(ADD_SETTINGS)],
+                                                           "When Called By Another Workflow": [j({**request, **extra})]})["output"]
+                    self.assertEqual(want, {k: item["json"].get(k) for k in want})
+
+    def test_a_missing_field_keeps_its_own_code_and_a_bill_without_kind_is_never_a_consignment_invoice(self) -> None:
+        for request, reason in ((row_request(due_date=None), "AP_ROW_DATE"), (row_request(total=None), "AP_ROW_AMOUNT"),
+                                (bill_request(due_date=None), "AP_ROW_DATE"), (bill_request(sender=None), "AP_ROW_SENDER"),
+                                (bill_request(check_flags=None), "AP_ROW_FLAGS"), (bill_request(kind=None), "AP_ROW_KEYS"),
+                                (bill_request(kind=""), "AP_ROW_KIND"), (row_request(kind=""), "AP_ROW_KEYS"),
+                                (row_request(kind="expense_ap"), "AP_ROW_KEYS")):
+            with self.subTest(reason, kind=request.get("kind")):
+                self.assertEqual({"valid": False, "reason": reason}, validate_row(request)["output"][0]["json"])
+
+
 class ApprovalStepNotRunTests(unittest.TestCase):
     """n8n cannot run a Code step of the other four approval workflows and hands on what the step was given (#197 row 114).
     Each workflow is walked whole, against a made-up Sheet and Drive: nothing wrong is written or sent, somebody is told,
@@ -3237,6 +3327,33 @@ class ApprovalStepNotRunTests(unittest.TestCase):
             bad = row_request(total="1.234")
             self.assertEqual(("rejected", "AP_ROW_AMOUNT"), tuple(self.add(sheets, "", bad)[k] for k in ("outcome", "reason")))
             self.assertEqual(("failed", "AP_STEP_NOT_RUN"), tuple(self.add(sheets, "Validate Row Request", bad)[k] for k in ("outcome", "reason")))
+
+    def test_a_called_bill_ends_as_a_bill_row_with_its_values_in_the_right_columns(self) -> None:
+        """#197 row 159: the start step dropped `kind` and five more fields, so a bill was refused as a consignment invoice."""
+        lists = table(LISTS_HEADERS, LIST_ROWS)
+        for suppliers, want in (([POWER], ("WAITING", "Example Power", "400-E001", "6100-000", "TX-9", "")),
+                                ([], ("NO_SUPPLIER", "Example Power Pte Ltd", "", "", "", None))):
+            with self.subTest(want[0]):
+                self.setUp()
+                sheets = FakeSheets(Approvals=[HEADERS], Suppliers=table(SUPPLIER_HEADERS, suppliers), Lists=lists)
+                request = bill_request(check_flags=["scanned"], tax="7.00", total="107.00")
+                answer = self.add(sheets, request=request)
+                self.assertEqual(("added", "", want[0]), tuple(answer[k] for k in ("outcome", "reason", "status")))
+                (row,) = sheets.rows()
+                note = row["note"]
+                self.assertEqual(want[:5] + (note if want[5] is None else "",),
+                                 tuple(row[k] for k in ("status", "supplier", *CODES, "note")))
+                if want[5] is None:  # the sender and the registration number are in the note for whoever adds the supplier
+                    self.assertIn(REG_NO + ", sent by billing@example.com", note)
+                self.assertEqual({"invoice_no": "EB-0001", "invoice_date": "2026-11-05", "due_date": "2026-11-26", "total": "107.00",
+                                  "check_result": "READ", "check_note_link": "", "check_flags": "gst_off,scanned"},
+                                 {k: row[k] for k in ("invoice_no", "invoice_date", "due_date", "total", "check_result", "check_note_link",
+                                                      "check_flags")})
+                (file,) = self.drive.files.values()
+                payload = json.loads(file["content"])["payload"]
+                self.assertEqual({k: request[k] for k in ("kind", "sender", "reg_no", "printed_supplier", "currency")},
+                                 {k: payload[k] for k in ("kind", "sender", "reg_no", "printed_supplier", "currency")})
+                self.assertEqual("exists", self.add(sheets, request=request)["outcome"])
 
     def test_add_row_still_tells_the_status_of_a_bill(self) -> None:
         sheets = FakeSheets(Approvals=[HEADERS], Suppliers=[SUPPLIER_HEADERS], Lists=[LISTS_HEADERS])
