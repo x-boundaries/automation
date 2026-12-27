@@ -1849,9 +1849,10 @@ function sbHandOver(rowId, cells, look, { sent, undo, answer, unsure }, nowIso) 
   const keyed = known && look.status === 'IN AUTOCOUNT';
   const plan = known ? look.plan : null;
   const wanted = known && tick && look.status === 'APPROVED' && Boolean(plan && plan.payload);
-  // What a row without a file at the poster says. A file that is taken back now uses up its tick too.
+  // What a row without a file at the poster says. A file that is taken back now uses up its tick too, and so does a stop (undo or
+  // set aside) after an earlier file was taken back.
   const idle = () => {
-    const spent = cells.approve === true && (live || usedUp);
+    const spent = cells.approve === true && (live || usedUp || (Boolean(sent) && !tick));
     const at = !spent ? '' : sent ? sbShortTime(sent.approved_at) : sbText(cells.sent_at);
     if (cancelled) { const [posting, note] = sbAnswerSays(now); return says([posting, note + (spent ? ' It is not sent again under this tick.' : '')], at); }
     if (keyed) return cells.posting === 'DRY RUN' ? null : says(['', ''], at);

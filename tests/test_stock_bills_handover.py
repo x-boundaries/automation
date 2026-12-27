@@ -858,6 +858,21 @@ class UsedUpTickTests(HandOverCase):
         world.fill(set_aside=False)
         self.stays_until_a_new_tick(world, "WITHDRAWN", self.NEW_TICK)
 
+    def test_a_new_tick_that_was_stopped_before_its_file_was_saved(self) -> None:
+        for name in ("undo", "set_aside"):
+            with self.subTest(name):
+                world = self.bill()
+                world.fill(approve=False)
+                self.check(world)
+                world.approve()
+                self.check(world, "SB_QUEUE_SAVE", save_fails=True)
+                self.assertSays(world, "NOT SENT")
+                world.fill(**{name: True})
+                self.check(world)
+                self.assertSays(world, "WITHDRAWN", self.NEW_TICK)
+                world.fill(**{name: False})
+                self.stays_until_a_new_tick(world, "WITHDRAWN", self.NEW_TICK)
+
     def test_a_file_that_could_not_be_saved_after_a_new_tick_is_tried_again(self) -> None:
         world = self.bill()
         world.fill(approve=False)

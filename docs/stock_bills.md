@@ -170,8 +170,8 @@ empty, and staff key every approved bill. On: every hourly check does this for e
 
 Once a file was taken back, its invoice was cancelled, or the row said `BY HAND` or `IN AUTOCOUNT` while `approve` was ticked,
 **nothing is sent until one check has seen `approve` unticked.** The row says so. Untick `approve`, wait until `posting_note`
-changes (the check at :50), then tick again. Ticking or unticking `undo` or `set_aside` alone never sends a bill, and neither does
-a quick untick and tick between two checks.
+changes (the check at :50), then tick again. A bill that was stopped does not go out when only `undo` or `set_aside` is unticked, nor after
+a quick untick and tick of `approve` between two checks.
 
 **A receipt that is put right** (`WAITS`): a bill that was not sent yet goes out with the next check under the tick it has, when the
 `check_id` is still the approved one. Then the approver did not see what changed: the exchange rate, the tax code or the date of
@@ -414,13 +414,14 @@ minutes. So the other bills go first:
 1. Choose the supplier and the one bill.
 2. Untick `approve` on **every other** approved bill of that supplier. Wait until each of them says `WITHDRAWN`, and until the
    poster's own queue folder has these files too.
-3. Look once more: only the chosen bill of this supplier says `DRY RUN`, `HELD` or `SENT`. Nobody ticks another one until step 6.
+3. Look once more: only the chosen bill of this supplier says `DRY RUN`, `HELD` or `SENT`. Nobody ticks another one until step 5 is done.
 4. Set the supplier to `mode` `post` in the poster.
-5. *Proof:* one invoice, equal to the paper line by line. Set the supplier back to `dry_run` before the next run if you can, at the
-   latest before another bill is ticked.
+5. *Proof:* one invoice, equal to the paper line by line. Then set the supplier back to `dry_run`, before
+   another bill is ticked.
 6. Try the undo on a bill that may be cancelled: its invoice keeps the number for good, and the bill is keyed by hand with an ending
    such as `-R1`.
-7. *Undo:* the supplier back to `dry_run`, then `undo` on the row.
+7. *Undo:* the supplier back to `dry_run`, then `undo` on the row. It works in that `mode`, but waits while the poster's own
+   setting `dry_run` is true.
 
 **L7, supplier by supplier** (owner's OK for each): accounts confirm the first invoices. Then set the next supplier to `post`. **All
 approved bills of that supplier post then, one per run, without a new tick.** Look at them first, and untick those that must not go.
