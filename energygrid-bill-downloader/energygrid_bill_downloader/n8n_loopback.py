@@ -1,4 +1,4 @@
-"""Authenticated same-PC n8n client for the Claude-free daily run (#226 V3 G1).
+"""Authenticated same-PC n8n client for the daily run (#226 V3 G1).
 
 Two fixed webhooks on 127.0.0.1 only (docs/native_daily_claude_free.md sections 3 and 4):
 

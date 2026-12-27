@@ -12,31 +12,27 @@ per event to one private recipient:
   release (derived from the v5 audit row, so it survives a crash after the release).
 
 Gmail's own failures never create notifications (no recursion), never block Drive work
-or the other stream, and are never resent. A notification is PENDING until the host
-drafts it; the Core parses the RAW draft itself, verifies it and SEALs it before the host
-sends that exact draft. A crash or lost answer after the seal becomes UNKNOWN; only a
-late SENT for the bound draft resolves it.
+or the other stream, and are never resent. A notification is PENDING until the daily run
+SEALs it for its one POST to the Owner Email workflow. A crash or lost answer after the seal
+becomes UNKNOWN; only a late SENT for the bound dispatch resolves it. Rows of the first runs
+hold a Gmail draft id instead of a dispatch id: they stay as they are and are never sent again.
 
 The store is a separate bridge-owned SQLite file next to the v4 state, so the reviewed
-v4 schema is unchanged. Every command runs inside the v4 lease session of the bridge.
+v4 schema is unchanged. Every step runs inside the v4 lease session of the Core.
 """
 
 from __future__ import annotations
 
-import base64
-import binascii
 import contextlib
 import hashlib
-import json
 import re
 import sqlite3
 from pathlib import Path
 from typing import Any, Iterator
 
 from .native_bridge import (
-    EXIT_HOLD, EXIT_OK, PDF_MIME, STREAM_LABELS, NativeConfig, NativeRefusal, _PROVIDER_ID_RE, _outbox,
-    _provider_outcome, _read_json, _require_classic, _result, _write_atomic, _write_json_once, ceiling_period,
-    ms_from_iso,
+    EXIT_HOLD, EXIT_OK, STREAM_LABELS, NativeConfig, NativeRefusal, _PROVIDER_ID_RE, _outbox, _result,
+    _write_json_once, ceiling_period, ms_from_iso,
 )
 
 KIND_SUCCESS, KIND_FAILURE = "SUCCESS", "FAILURE"
@@ -288,25 +284,6 @@ def message_for(cfg: NativeConfig, row: dict) -> tuple[str, str]:
     return subject, body
 
 
-_GOOGLE_REDIRECT_RE = re.compile(r"https://www\.google\.com/url\?q=([^&\s]+)(?:&[^\s]*)?")
-
-
-def _unwrap_google_redirects(text: str) -> str:
-    """Gmail stores links in a draft as `https://www.google.com/url?q=<link>&source=gmail&...`.
-    Only that exact wrapper is unwrapped (percent-decoded) back to `<link>`; nothing else changes."""
-    def unwrap(match: re.Match) -> str:
-        return re.sub(r"%([0-9A-Fa-f]{2})", lambda escape: chr(int(escape.group(1), 16)), match.group(1))
-    return _GOOGLE_REDIRECT_RE.sub(unwrap, text)
-
-
-def _normalised(text: str) -> str:
-    return " ".join(_unwrap_google_redirects(text).split())
-
-
-def attaches_pdf(cfg: NativeConfig, row: dict) -> bool:
-    return cfg.gmail.attach_pdf and row["kind"] == KIND_SUCCESS
-
-
 def render_sha256(cfg: NativeConfig, row: dict) -> str:
     """SHA-256 of `subject + "\\n" + body` (UTF-8): the exact message the n8n workflow must render."""
     subject, body = message_for(cfg, row)
@@ -367,8 +344,6 @@ def seal_n8n(store: NotificationStore, cfg: NativeConfig, notification_id: str, 
     row = store.row(notification_id)
     if row["state"] != "PENDING":
         raise NativeRefusal("EG_NATIVE_NOTIFICATION_NOT_PENDING")
-    if attaches_pdf(cfg, row):
-        raise NativeRefusal("EG_NATIVE_DRAFT_ATTACHMENT_MISMATCH")
     if sends_counted(store, cfg, now_iso) >= cfg.max_gmail_sends:
         raise NativeRefusal("EG_NATIVE_EFFECT_CEILING_REACHED")
     dispatch_id = DISPATCH_PREFIX + uuid.uuid4().hex
@@ -412,140 +387,35 @@ def ceiling_incidents(store: NotificationStore, streams: list[str], period_key: 
     return created
 
 
-def plan(store: NotificationStore, cfg: NativeConfig, archive_payload, now_iso: str) -> dict | None:
-    """The oldest PENDING notification as a NOTIFY_DRAFT packet, or None. Writes only the payload file."""
+def plan(store: NotificationStore, cfg: NativeConfig, now_iso: str) -> dict | None:
+    """The oldest PENDING notification to send next, or None. Writes nothing."""
     pending = store.rows("state='PENDING'")
     if not pending:
         return None
     if sends_counted(store, cfg, now_iso) >= cfg.max_gmail_sends:
         return {"outcome": "NOTIFY_CEILING_REACHED", "pending_notifications": len(pending)}
     row = pending[0]
-    subject, body = message_for(cfg, row)
-    packet: dict[str, Any] = {
-        "outcome": "NOTIFY_DRAFT", "notification_id": row["notification_id"], "kind": row["kind"],
-        "stream": row["stream"], "gmail_account": cfg.gmail.account, "to": list(cfg.gmail.to), "cc": [], "bcc": [],
-        "subject": subject, "body": body, "attach_pdf": attaches_pdf(cfg, row),
-    }
-    if attaches_pdf(cfg, row):
-        payload = archive_payload(row["invoice_key"])
-        if payload is None:
-            return {"outcome": "NOTIFY_ATTACHMENT_UNAVAILABLE", "notification_id": row["notification_id"]}
-        path = _outbox(cfg) / f"{row['notification_id']}.pdf.b64"
-        _write_atomic(path, base64.b64encode(payload))
-        packet.update(attachment_filename=row["display_filename"], attachment_mime_type=PDF_MIME,
-                      payload_base64_path=str(path))
-    return packet
-
-
-def _evidence_path(cfg: NativeConfig, notification_id: str, draft_id: str) -> Path:
-    return _outbox(cfg) / f"{notification_id}.draft.{draft_id}.json"
-
-
-def draft_evidence(store: NotificationStore, cfg: NativeConfig, notification_id: str, draft_id: str,
-                   raw_path: Path) -> dict:
-    """Parse the native get_draft RAW result in the Core and write write-once draft evidence."""
-    from email import policy
-    from email.parser import BytesParser
-    from email.utils import getaddresses
-
-    _require_classic(cfg, "EG_DAILY_GMAIL_DRAFT_PATH_DISABLED")
-    store.row(notification_id)
-    if type(draft_id) is not str or not _PROVIDER_ID_RE.fullmatch(draft_id):
-        raise NativeRefusal("EG_NATIVE_PROVIDER_ID_INVALID")
-    try:
-        text = re.sub(r"\s+", "", raw_path.read_text(encoding="ascii"))
-        if not re.fullmatch(r"[A-Za-z0-9_-]+={0,2}", text):
-            # urlsafe_b64decode would silently drop foreign characters; refuse them instead.
-            raise ValueError("not base64url")
-        message = BytesParser(policy=policy.default).parsebytes(
-            base64.urlsafe_b64decode(text + "=" * (-len(text) % 4)))
-        body_part = message.get_body(preferencelist=("plain", "html"))
-        attachments = []
-        for part in message.iter_attachments():
-            data = part.get_payload(decode=True) or b""
-            attachments.append({"filename": part.get_filename(), "mimeType": part.get_content_type(),
-                                "size": len(data), "sha256": hashlib.sha256(data).hexdigest()})
-
-        def addresses(header: str) -> list[str]:
-            return [address for _name, address in getaddresses([str(value) for value in message.get_all(header, [])])]
-
-        senders = addresses("From")
-        evidence = {
-            "notification_id": notification_id, "draft_id": draft_id,
-            "from": senders[0] if len(senders) == 1 else None, "to": addresses("To"), "cc": addresses("Cc"),
-            "bcc": addresses("Bcc"), "subject": str(message.get("Subject", "")),
-            "body": body_part.get_content() if body_part is not None else "", "attachments": attachments,
-        }
-    except (OSError, UnicodeDecodeError, ValueError, binascii.Error, LookupError, TypeError, AttributeError):
-        raise NativeRefusal("EG_NATIVE_DRAFT_RAW_UNDECODABLE")
-    path = _evidence_path(cfg, notification_id, draft_id)
-    try:
-        _write_json_once(path, evidence)
-    except FileExistsError:
-        if _read_json(path) != evidence:
-            raise NativeRefusal("EG_NATIVE_DRAFT_EVIDENCE_CONFLICT")
-    return _result("notify-draft-evidence", "PARSED", EXIT_OK, notification_id=notification_id, draft_id=draft_id,
-                   attachments=len(attachments))
-
-
-def seal(store: NotificationStore, cfg: NativeConfig, notification_id: str, draft_id: str, now_iso: str) -> dict:
-    """Verify the Core-parsed draft, then SEAL and bind exactly that draft. A wrong draft changes nothing."""
-    _require_classic(cfg, "EG_DAILY_GMAIL_DRAFT_PATH_DISABLED")
-    if type(draft_id) is str and draft_id.startswith(DISPATCH_PREFIX):
-        # A Core-minted n8n dispatch id is never a Gmail draft (typed transports never mix).
-        raise NativeRefusal("EG_NATIVE_DRAFT_ID_INVALID")
-    row = store.row(notification_id)
-    if row["state"] != "PENDING":
-        raise NativeRefusal("EG_NATIVE_NOTIFICATION_NOT_PENDING")
-    evidence = _read_json(_evidence_path(cfg, notification_id, draft_id)) if _PROVIDER_ID_RE.fullmatch(
-        draft_id if type(draft_id) is str else "") else None
-    if evidence is None or (evidence.get("notification_id"), evidence.get("draft_id")) != (notification_id, draft_id):
-        raise NativeRefusal("EG_NATIVE_DRAFT_EVIDENCE_REQUIRED")
-    subject, body = message_for(cfg, row)
-    sender = evidence.get("from")
-    if (type(sender) is not str or sender.lower() != cfg.gmail.account.lower()
-            or [str(item).lower() for item in evidence.get("to") or []] != [item.lower() for item in cfg.gmail.to]
-            or evidence.get("cc") != [] or evidence.get("bcc") != []
-            or evidence.get("subject") != subject):
-        raise NativeRefusal("EG_NATIVE_DRAFT_ENVELOPE_MISMATCH")
-    # Exact equality after whitespace normalisation and Gmail's link-wrapper unwrap (H-1): appended or
-    # prepended text in the draft is a mismatch, not a superset that passes.
-    if type(evidence.get("body")) is not str or _normalised(body) != _normalised(evidence["body"]):
-        raise NativeRefusal("EG_NATIVE_DRAFT_BODY_MISMATCH")
-    attachments = evidence.get("attachments") or []
-    if attaches_pdf(cfg, row):
-        if (len(attachments) != 1 or attachments[0].get("filename") != row["display_filename"]
-                or attachments[0].get("mimeType") != PDF_MIME or attachments[0].get("size") != row["byte_size"]):
-            raise NativeRefusal("EG_NATIVE_DRAFT_ATTACHMENT_MISMATCH")
-        if attachments[0].get("sha256") != row["sha256"]:
-            raise NativeRefusal("EG_NATIVE_DRAFT_BYTES_MISMATCH")
-    elif attachments:
-        raise NativeRefusal("EG_NATIVE_DRAFT_ATTACHMENT_MISMATCH")
-    if sends_counted(store, cfg, now_iso) >= cfg.max_gmail_sends:
-        raise NativeRefusal("EG_NATIVE_EFFECT_CEILING_REACHED")
-    with store.write() as conn:
-        store._move(conn, notification_id, ("PENDING",), "SEALED", now_iso, draft_id=draft_id)
-        # Durable seal time in the same transaction: the PER_PERIOD count survives restarts (P-4).
-        conn.execute("INSERT INTO gmail_seal (notification_id, sealed_at) VALUES (?,?)", (notification_id, now_iso))
-    return _result("notify-seal", "SEALED", EXIT_OK, notification_id=notification_id, send_draft_id=draft_id)
+    return {"outcome": "NOTIFY_DRAFT", "notification_id": row["notification_id"], "kind": row["kind"],
+            "stream": row["stream"]}
 
 
 def record(store: NotificationStore, notification_id: str, evidence: dict, now_iso: str) -> dict:
-    """Record the outcome of sending the bound draft.
+    """Record the outcome of the one POST of the bound dispatch.
 
-    evidence: {"outcome": "SENT" | "DENIED" | "ERROR" | "NO_RESPONSE", "draft_id", "message_id"}
-    SENT for the bound draft: SENT (also resolves UNKNOWN). DENIED: HOLD. ERROR/NO_RESPONSE: UNKNOWN.
+    evidence: {"transport": "N8N_OWNER_EMAIL", "outcome": "SENT" | "DENIED" | "ERROR" | "NO_RESPONSE",
+               "draft_id": <the dispatch id>, "message_id"}
+    SENT for the bound dispatch: SENT (also resolves UNKNOWN). DENIED: HOLD. ERROR/NO_RESPONSE: UNKNOWN.
     Never resent, and a Gmail failure never notifies about itself.
     """
     row = store.row(notification_id)
-    outcome = _provider_outcome(evidence, "SENT")
+    outcome = evidence.get("outcome")
+    if outcome not in ("SENT", "DENIED", "ERROR", "NO_RESPONSE"):
+        raise NativeRefusal("EG_NATIVE_OUTCOME_INVALID")
     if row["state"] == "PENDING":
         raise NativeRefusal("EG_NATIVE_NOT_DISPATCHED")
-    # Typed transports: an n8n dispatch (egd- id) is recorded only with n8n transport evidence, and n8n
-    # transport evidence never resolves a Gmail draft dispatch.
-    n8n_row = type(row["draft_id"]) is str and row["draft_id"].startswith(DISPATCH_PREFIX)
-    if n8n_row != (evidence.get("transport") == TRANSPORT_N8N) or (
-            "transport" in evidence and evidence["transport"] != TRANSPORT_N8N):
+    # Typed transport: only an n8n dispatch (egd- id) is recorded, and only with n8n transport evidence.
+    # That evidence never resolves a row that was sent from a Gmail draft.
+    if not str(row["draft_id"]).startswith(DISPATCH_PREFIX) or evidence.get("transport") != TRANSPORT_N8N:
         raise NativeRefusal("EG_NATIVE_TRANSPORT_MISMATCH")
     if outcome == "SENT":
         message_id = evidence.get("message_id")

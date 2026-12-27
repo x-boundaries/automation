@@ -257,7 +257,7 @@ Once a week (Sunday 03:00 SGT) the server PC copies this repository's `main` bra
 | What | Replaced by |
 | --- | --- |
 | Telegram alerts (credential deleted and bot revoked, 21 Nov 2026) | Email through `XB Ops Alert Email` (#288). |
-| EnergyGrid Claude routine, with its supervisor script, scheduler files and three n8n workflow exports (taken out of the repository in December 2026) | The Claude-free native daily task (#226, 19 Oct 2026). |
+| EnergyGrid Claude routine, with its supervisor script, scheduler files, three n8n workflow exports and its commands and settings files (taken out of the repository in December 2026) | The Claude-free native daily task (#226, 19 Oct 2026). |
 | EnergyGrid alert ingress and download error handler workflows (never live / archived) | The email run monitor (#288). |
 | Member gateway worker and its Google Forms gateway workflow (never activated) | AC2 member sync phase 1 (#155). |
 | Member intake lookup bridge (Gates 3-5) and the n8n member intake UAT workflows (earlier member intake design, not in use) | AC2 member sync phase 1 (#155). The scripts and runbooks stay below as reference. |
