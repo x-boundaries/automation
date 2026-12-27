@@ -33,7 +33,15 @@ MODULE = l3.MODULE
 SHOPS = ["mg_pos", "jbm_pos"]
 SHOP_POOLS = ["retail_network", "outlets"]
 SHOPS_ONLY = "This is the shops' order only, from their sales in %s. The online shops sell from the same stock and open orders, so all channels together may need more."
-TOO_HIGH = "This figure can be too high: an item that was in stock for only a few days counts as if it sold like that all season. Do not order from it yet."
+
+
+NOT_PROVEN = "This figure is worked out in a new way that still has to be checked against the sales of later weeks. Do not order from it yet."
+
+
+def few_days(items, units, of, season="26FW"):
+    """The line under an order from the new book, when some of its items had few days in stock."""
+    return NOT_PROVEN + (" %s here %s in stock for 1 to 30 days in %s. %s %s of the %s units this order starts from, and that part can still be too high. Check %s first, in Base by style." %
+            (("1 item", "was", season, "It is", units, of, "it") if items == 1 else ("%d items" % items, "were", season, "They are", units, of, "them")))
 
 
 def picked_shops(opts):
@@ -453,18 +461,6 @@ class StockAndOrderTests(unittest.TestCase):
         self.assertEqual((out["base"], out["totals"], out["rows"]), (plain["base"], plain["totals"], plain["rows"]))
         self.assertEqual(out["base"]["source"], "AC1")
 
-    def test_an_order_from_the_new_book_says_it_can_be_too_high(self):
-        # #292 row 175 is a build of its own; until then the page says that this is not a figure to order from.
-        opts = {"target": "27FW", "filter": {"brand": "FAKEBRAND"}}
-        for channels in (None, ["marketplace"]):
-            out, draft = self.call({"fn": "order", "opts": dict(opts, channels=channels)}, {"fn": "draft", "opts": dict(opts, channels=channels), "title": "x"})
-            self.assertEqual((out["base"]["source"], out["baseNote"], out["notes"].count(TOO_HIGH)), ("AC2", TOO_HIGH, 1), channels)
-            self.assertNotIn("shops' order only", json.dumps(out))
-            self.assertEqual((draft["text"].split("\n")[1], draft["text"].count(TOO_HIGH)), (TOO_HIGH, 1), "the copied draft says it before its first figure, once")
-        self.assertEqual({i["name"]: i["value"] for i in self.order({"target": "27FW"})["inputs"]}["Channels"], "all channels")
-        # An order from the old book is not stretched, so it does not say so.
-        self.assertNotIn("too high", json.dumps(self.order({"target": "27SS"})))
-
     def test_nothing_says_that_the_old_book_is_not_understood(self):
         # It is proven now, so the words claim it: no "looks like", no "unknown", no "cannot be split by channel".
         said = json.dumps([self.order({"target": "27SS"})] + self.call({"fn": "split"}, {"fn": "draft", "opts": {"target": "27SS", "channels": SHOPS}, "title": "x"}, raw=self.shops))
@@ -628,6 +624,154 @@ def made_up(items):
     raw["ac1"].update(items=list(items), item_mapped=[True] * len(items), columns={"item": [i for i, _n in sold], "month": [raw["ac1"]["months"].index("2026-03")] * len(sold), "sold": [n for _i, n in sold]})
     raw["purchasing"].update(items=list(items), po_rows=[[i, 0, "2026-10-01", x["open"], 0, x["open"], 1, 1, 0, 60, False, 0] for i, x in enumerate(items.values()) if x.get("open")])
     return raw
+
+
+class NewBookBaseTests(unittest.TestCase):
+    """#292 row 175: an item that was in stock for a few days no longer counts as if it sold at that speed all season.
+    What it sold stays as sold. The days of the season without stock are added at its own speed, mixed with 60 days at the
+    usual speed of its brand and category. Target 27FW, so the base is 26FW: 1 Aug to 30 Nov held, 122 of 184 days."""
+
+    TEE = dict(brand="A", category="TEES", colour="RED", size="M")
+    ITEMS = {
+        "NEW": dict(TEE, style="NEW", stock=[("2026-08-01", 12)], sales=[("2026-08-05", 8), ("2026-08-10", 4)]),           # 12 in 10 days, then out
+        "LONG": dict(TEE, style="LONG", stock=[("2026-08-01", 500)], sales=[("2026-08-05", 30), ("2026-11-20", 31)]),       # 61 in all 122 days
+        "QUIET": dict(TEE, style="QUIET", stock=[("2026-08-01", 5)]),                                                       # nothing in 122 days
+        "HAT": dict(TEE, style="HAT", category="HATS", stock=[("2026-08-01", 900)], sales=[("2026-08-05", 610)]),           # another category
+        "OTHER": dict(TEE, style="OTHER", brand="B", stock=[("2026-08-01", 900)], sales=[("2026-08-05", 488)]),             # another brand
+    }
+    USUAL = (12 + 61 + 0) / (10 + 122 + 122)     # units per day in stock of brand A, TEES
+
+    @staticmethod
+    def new_book(items, close="2026-11-30"):
+        """The fake files with only these items, their stock and marketplace sales in the online place. shop_sales: sold at the MG till;
+        shop_stock: stock at a shop."""
+        raw = made_up({c: {k: v for k, v in x.items() if k not in ("stock", "sales", "shop_sales", "shop_stock")} for c, x in items.items()})
+        book = l3.small_raw(raw, [(day, c, n) for c, x in items.items() for day, n in x.get("sales", ())],
+                            [[day, c, place, n, "GR"] for c, x in items.items() for key, place in (("stock", "ES1"), ("shop_stock", "OU1")) for day, n in x.get(key, ())], close)
+        days = book["item_days"]
+        till, codes = [c["name"] for c in days["channels"]].index("mg_pos"), [i[0] for i in days["items"]]
+        days["rows"] += [[(date.fromisoformat(day) - date.fromisoformat(days["data_from"])).days, till, codes.index(c), n] + [0] * 8 for c, x in items.items() for day, n in x.get("shop_sales", ())]
+        return dict(raw, item_days=days, state=book["state"])
+
+    def order(self, items=None, close="2026-11-30", fn="order", **opts):
+        out = run_node(self.new_book(items or self.ITEMS, close), [{"fn": fn, "opts": dict({"target": "27FW"}, **opts), "title": "x"}])[0]
+        self.assertNotIn("error", out, out)
+        return out
+
+    def styles(self, out):
+        return {s["label"]["style"] if "style" in s["label"] else s["key"].split(" | ")[-1]: s for s in out["styles"]}
+
+    def season(self, sold, days, usual, span=184):
+        return sold + (span - days) * (sold + 60 * usual) / (days + 60)
+
+    def test_a_few_days_in_stock_do_not_count_for_a_whole_season(self):
+        got = self.styles(self.order())
+        # 12 in 10 days was 12 / 10 x 184 = 220.8. Now 12, plus 174 days at (12 + 60 x 0.287) / 70 a day: 84.7.
+        self.assertAlmostEqual(got["NEW"]["base"], self.season(12, 10, self.USUAL), places=6)
+        self.assertAlmostEqual(got["NEW"]["base"], 84.69, places=2)
+        self.assertAlmostEqual(got["LONG"]["base"], self.season(61, 122, self.USUAL), places=6)
+        self.assertNotIn("QUIET", got, "an item that did not sell is no base, but its days count for the usual speed")
+
+    def test_an_item_alone_in_its_brand_and_category_keeps_its_own_speed(self):
+        got = self.styles(self.order())
+        self.assertAlmostEqual(got["HAT"]["base"], 610 / 122 * 184, places=6)
+        self.assertAlmostEqual(got["OTHER"]["base"], 488 / 122 * 184, places=6)
+
+    def test_every_pick_starts_from_the_same_base(self):
+        # The usual speed is that of the whole brand and category, also when one style or size of it is picked.
+        every = self.styles(self.order())
+        for pick in ({"brand": "A"}, {"brand": "A", "category": "TEES"}, {"style": "NEW"}, {"size": "M"}, {"colour": "RED"}):
+            out = self.order(filter=pick)
+            for style, s in self.styles(out).items():
+                self.assertAlmostEqual(s["base"], every[style]["base"], places=9, msg=(pick, style))
+        self.assertAlmostEqual(sum(self.order(filter={"brand": b})["base"]["units"] for b in "AB"), self.order()["base"]["units"], places=6)
+
+    def test_an_item_in_stock_all_season_counts_as_it_sold(self):
+        got = self.styles(self.order(close="2027-01-31"))
+        self.assertAlmostEqual(got["LONG"]["base"], 61, places=9)
+        self.assertGreater(got["NEW"]["base"], 12, "never less than it sold")
+
+    def test_an_item_with_no_day_in_stock_is_scaled_by_the_days_held(self):
+        # A sale with no stock on record says nothing of a speed per day in stock, and does not move the usual speed.
+        # Its stock came and went in July, before the season.
+        out = self.order(items=dict(self.ITEMS, GHOST=dict(self.TEE, style="GHOST", stock=[("2026-07-05", 3), ("2026-07-10", -3)], sales=[("2026-09-01", 6)])))
+        got = self.styles(out)
+        self.assertAlmostEqual(got["GHOST"]["base"], 6 / 122 * 184, places=6)
+        self.assertAlmostEqual(got["NEW"]["base"], self.season(12, 10, self.USUAL), places=6)
+        self.assertEqual((out["base"]["corrected"], out["base"]["scaled"]), (4, 1))
+        # It is not an item with 1 to 30 days in stock: a few days did not stretch it. NEW is the only one.
+        self.assertEqual((got["GHOST"]["fewDays"], got["NEW"]["fewDays"]), (0, 1))
+        self.assertIn(" 1 item here was in stock for 1 to 30 days in 26FW. It is %d of the " % round(got["NEW"]["base"]), out["baseNote"])
+
+    def test_the_usual_speed_is_that_of_the_picked_channels(self):
+        items = dict(self.ITEMS, LONG=dict(self.ITEMS["LONG"], shop_sales=[("2026-08-06", 200)]))
+        online, every = (self.styles(self.order(items=items, channels=c)) for c in (["marketplace"], None))
+        self.assertAlmostEqual(online["NEW"]["base"], self.season(12, 10, self.USUAL), places=6)
+        self.assertAlmostEqual(every["NEW"]["base"], self.season(12, 10, (12 + 261) / 254), places=6)
+
+    def test_days_in_stock_are_those_at_the_places_the_picked_channels_sell_from(self):
+        # NEW is at a shop all season and online for 10 days. For Esales it had 10 days in stock, whatever the shop holds.
+        items = dict(self.ITEMS, NEW=dict(self.ITEMS["NEW"], shop_stock=[("2026-08-01", 50)]))
+        online = self.styles(self.order(items=items, channels=["marketplace"]))["NEW"]
+        self.assertAlmostEqual(online["base"], self.season(12, 10, self.USUAL), places=6)
+        self.assertEqual(online["fewDays"], 1)
+        every = self.styles(self.order(items=items))["NEW"]
+        self.assertAlmostEqual(every["base"], self.season(12, 122, 73 / (3 * 122)), places=6)
+        self.assertEqual(every["fewDays"], 0, "with every channel picked, the days at the shop count")
+
+    def test_the_usual_speed_is_that_of_the_season_only(self):
+        # The season is over: February is not in it.
+        items = dict(self.ITEMS, LONG=dict(self.ITEMS["LONG"], sales=self.ITEMS["LONG"]["sales"] + [("2027-02-10", 90)]))
+        got = self.styles(self.order(items=items, close="2027-02-20"))
+        self.assertAlmostEqual(got["NEW"]["base"], self.season(12, 10, 73 / (10 + 184 + 184)), places=6)
+        self.assertAlmostEqual(got["LONG"]["base"], 61, places=9)
+
+    def test_returns_above_the_sales_do_not_lower_the_usual_speed(self):
+        items = dict(self.ITEMS, QUIET=dict(self.ITEMS["QUIET"], sales=[("2026-08-05", -3)]))
+        self.assertAlmostEqual(self.styles(self.order(items=items))["NEW"]["base"], self.season(12, 10, self.USUAL), places=6)
+
+    def test_the_line_counts_the_items_with_few_days_in_stock(self):
+        out, draft = (self.order(fn=fn, filter={"brand": "A"}) for fn in ("order", "draft"))
+        line = few_days(1, 85, format(round(out["base"]["units"]), ","))
+        self.assertEqual((out["baseNote"], out["notes"].count(line)), (line, 1))
+        self.assertEqual((draft["text"].split("\n")[1], draft["text"].count(line)), (line, 1), "the copied draft says it before its first figure, once")
+        self.assertEqual({k: s["fewDays"] for k, s in self.styles(out).items()}, {"NEW": 1, "LONG": 0, "HAT": 0})
+        self.assertNotIn("all season", json.dumps(out), "the reason it gave before is gone: a few days no longer count as a season")
+        two = dict(self.ITEMS, NEWER=dict(self.ITEMS["NEW"], size="L", style="NEW"))
+        out = self.order(items=two)
+        self.assertEqual(out["baseNote"], few_days(2, round(self.styles(out)["NEW"]["base"]), format(round(out["base"]["units"]), ",")))
+        self.assertEqual(self.styles(out)["NEW"]["fewDays"], 2)
+        size = self.order(items=two, filter={"size": "L"})
+        units = round(self.season(12, 10, (12 + 12 + 61) / (10 + 10 + 122 + 122)))     # 90
+        self.assertEqual(size["baseNote"], few_days(1, units, units), "only the size that is picked")
+
+    def test_without_such_items_the_line_still_says_not_to_order_from_it_yet(self):
+        # The check on weeks that played no part in the choice did not prove the rule (#292 row 175).
+        for channels in (None, ["marketplace"]):
+            out, draft = (self.order(fn=fn, channels=channels, filter={"style": "LONG"}) for fn in ("order", "draft"))
+            self.assertEqual((out["baseNote"], out["notes"].count(NOT_PROVEN)), (NOT_PROVEN, 1), channels)
+            self.assertEqual((draft["text"].split("\n")[1], draft["text"].count(NOT_PROVEN)), (NOT_PROVEN, 1), channels)
+            self.assertNotIn("too high", json.dumps(out) + draft["text"], channels)
+
+    def test_thirty_days_is_few_and_thirty_one_is_not(self):
+        # Sold out on its 30th and on its 31st day in stock: the day it sells out is a day in stock.
+        for last, few in (("2026-08-30", 1), ("2026-08-31", 0)):
+            out = self.order(items={"ONE": dict(self.TEE, style="ONE", stock=[("2026-08-01", 5)], sales=[(last, 5)])})
+            self.assertEqual(self.styles(out)["ONE"]["fewDays"], few, last)
+            self.assertEqual("in stock for 1 to 30 days" in out["baseNote"], bool(few), last)
+
+    def test_the_input_line_says_how_the_base_is_made(self):
+        said = {i["name"]: i["value"] for i in self.order()["inputs"]}["Base for a full season"]
+        self.assertIn("units as sold; for the days of the season without stock or still to come, sales are added at the item's own speed, mixed with 60 days at the usual speed of its brand and category", said)
+        self.assertIn("(4 items; 0 with no day in stock on record are scaled by the days held only)", said)
+
+    def test_a_season_still_running_says_that_its_days_to_come_are_added(self):
+        # LONG was in stock on every day so far: all that is added to its 61 is for the days still to come.
+        running, over = (self.order(filter={"style": "LONG"}, close=close) for close in ("2026-11-30", "2027-01-31"))
+        self.assertAlmostEqual(self.styles(running)["LONG"]["base"], self.season(61, 122, self.USUAL), places=6)
+        self.assertIn("26FW is still running: sales are added for its days still to come.", running["notes"])
+        self.assertFalse([n for n in over["notes"] if "still running" in n])
+        self.assertNotIn("scaled up to the whole season", json.dumps(running))
 
 
 class OrderAddsUpTests(unittest.TestCase):
