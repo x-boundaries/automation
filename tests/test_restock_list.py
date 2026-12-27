@@ -869,7 +869,7 @@ class FetchTests(RestockFolder):
 
     def fetch(self, reply):
         self.replies.append(reply)
-        return rl.fetch(self.url, {"X-Fake-Auth": "FAKE", "Content-Type": "application/json"}, b"{}", 5)
+        return rl.sw.fetch_answer(self.url, {"X-Fake-Auth": "FAKE", "Content-Type": "application/json"}, b"{}", 5)
 
     def test_an_answer_and_a_refusal_come_back_with_their_body(self):
         self.assertEqual(self.fetch(b'HTTP/1.0 200 OK\r\n\r\n{"ok":true}'), (200, b'{"ok":true}'))
@@ -882,7 +882,7 @@ class FetchTests(RestockFolder):
         self.assertEqual(len(self.seen), 1)
 
     def test_an_endless_or_broken_answer_is_no_answer(self):
-        with unittest.mock.patch.object(rl, "MAX_ANSWER_BYTES", 10), self.assertRaises(OSError):
+        with unittest.mock.patch.object(rl.sw, "MAX_ANSWER_BYTES", 10), self.assertRaises(OSError):
             self.fetch(b"HTTP/1.0 200 OK\r\n\r\n" + b"x" * 11)
         for reply, code in ((b"", "files_missing"), (b"not http at all\r\n\r\n", "files_missing"),
                             (b'HTTP/1.0 200 OK\r\nContent-Length: 50\r\n\r\n{"ok":tr', "unreadable")):

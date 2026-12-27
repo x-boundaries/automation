@@ -234,6 +234,17 @@ Committing either file performs no import, activation, execution, Drive read or 
 - Runbook: [sales_weekly.md](../docs/sales_weekly.md). Committing this file performs no import, activation, execution or email send.
 - Focused offline coverage: [tests/test_sales_weekly_send_workflow.py](../tests/test_sales_weekly_send_workflow.py) (the task's real events through this workflow's Code nodes and on into the two senders' validators).
 
+### sales_targets_read.workflow.json
+
+- Purpose: reads the monthly sales targets staff type on the XB Performance Hub's Sales targets page, for the weekly and monthly sales emails (live name `Sales Targets - Read`). It only reads. **Built, not live:** not imported.
+- Input: one `xb.sales_targets.request.v1` POST from the sales task on the same PC (`\XB\XB-SalesWeekly`, [scripts/sales_weekly.py](../scripts/sales_weekly.py)), right before it builds an email: `schema` and `run_id`, nothing else.
+- Architecture: Header Auth webhook, proxy headers answered 404, a strict check, then one Google Sheets read of the tab `Targets`: the titles in row 1, and columns A to E.
+- Answers: 200 `xb.sales_targets.v1` with every row that has something in those columns (`[sheet row, year, month, channel, target, before]`, text as the Sheet shows it, an empty cell is `null`); 400 a wrong request; 422 row 1 does not hold the page's eight titles; 502 Google refused or gave no answer; 500 internal error. A refusal holds a closed `TARGETS_*` reason, never a cell value. The task judges the rows by the page's own rules, and sends its email also without them.
+- Privacy: targets only. Who saved a row, when, and its save id are never read. No executions are saved, and request headers are read only for the proxy check.
+- Status: source-controlled, inactive, credential-free, MCP exposure disabled. Placeholders: `REPLACE_WITH_SALES_TARGETS_WEBHOOK_PATH`, `REPLACE_WITH_SALES_TARGETS_SPREADSHEET_ID`. The Header Auth and Google Sheets OAuth2 credentials are bound only in n8n.
+- Runbook: [sales_weekly.md](../docs/sales_weekly.md#the-targets). Committing this file performs no import, activation or execution.
+- Focused offline coverage: [tests/test_sales_targets_read_workflow.py](../tests/test_sales_targets_read_workflow.py) (the whole workflow against the page's made-up Sheet, and its answer through the task's own check).
+
 ### stock_issues_monthly_send.workflow.json
 
 - Purpose: sends the monthly stock issue email and the weekly restock email (live name `Stock Issues Monthly - Send`, from its first email). **Built, not live:** not imported.
