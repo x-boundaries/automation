@@ -1,4 +1,4 @@
-/* XB Performance Hub: metrics for Home, budget and target pace, the monthly report and the order
+/* XB Performance Hub: metrics for Home, target pace, the monthly report and the order
  * planner (#246 lane H1).
  *
  * Pure functions only: no DOM, no network, no clock, no module state. The private Hub page embeds this
@@ -18,9 +18,11 @@
  *   - finance/ac1_sales_monthly_money.json.gz  xb.ac1.sales_monthly_money v1 (#246 Hub H5): the one-off AC1
  *     sales and cost history per item and month (Feb 2023 to Jul 2026). parseAc1Money ties it to the cent;
  *     ac1History and ac1BesideAc2 show it as its own series, never added to AC2 figures.
- *   - Budget, target and marketing figures: there is no inputs file (owner ruling Q3, 8 Dec 2026). They
- *     exist only when someone supplies them on request, and every figure carries its source label
- *     ("Manual figure" or "AI analysis"). With none, pace shows "No budget loaded yet". Never invented.
+ *   - Sales targets: typed on the page's Sales targets tab and kept in one Google Sheet (#292 row 183).
+ *     hub_targets.js reads the Sheet and gives them as `supplied`, with their source label. With none, the
+ *     pace says "No target typed yet"; with some months missing it names them. Never invented.
+ *   - Marketing figures: there is no file. They exist only when someone supplies them, with their source label
+ *     ("Manual figure" or "AI analysis"). Never invented.
  *   AR and AP are not part of the Hub (owner, 9 Dec 2026): they stay on their own dashboard.
  *
  * Correctness rules (owner, 8 Dec 2026: data must be 100% correct):
@@ -55,8 +57,10 @@
   var ITEM_DAYS_SCHEMA = "xb.ac2.sales_item_days";
   var FEED_SCHEMA = "xb.ac2.sales_margin_feed";
   var ALL = "All";
-  var NO_BUDGET = "No budget loaded yet";
-  var NO_TARGET = "No target loaded yet";
+  var NO_TARGET = "No target typed yet";
+  var NO_TARGET_HOW = "No target has been typed, so nothing is compared.";
+  // Said in any of the words used so far (kept reports hold the older ones): there is no target, so there is nothing to compare.
+  function noTarget(text) { return /^No (budget|target)/i.test(text); }
   var MARKETPLACE = "marketplace";
   var REST_CHANNEL = "other";
   // Channel groups for Home and the channel filter: every channel the file has, each on its own (#292 row 86).
@@ -68,8 +72,8 @@
     { key: "mg", label: "MG store", channels: ["mg_pos"] },
     { key: "jbm", label: "JBM store", channels: ["jbm_pos"] }
   ];
-  // The 2027 budget has one figure for Shopify and the MG store together (plan r2 section 9).
-  var BUDGET_JOINS = { shopify_mg: ["shopify", "mg"] };
+  // One target can stand for the MG store and Shopify together.
+  var BUDGET_JOINS = { shopify_mg: ["mg", "shopify"] };
   var REST_UNSPLIT = { key: "rest", label: "Wholesale and other (not split by customer yet)" };
   var SOURCE_LABELS = { manual: "Manual figure", ai_analysis: "AI analysis" };
   // Every limit behind Home's alerts, in this one place: the alerts, their words and the pages their buttons open all read it.
@@ -687,7 +691,21 @@
       compare: cp ? { from: dayIso(cp.from), to: dayIso(cp.to), basis: linesOnly ? "item_lines" : "whole" } : null };
   }
 
-  // ---- Budget and target pace. Figures are supplied on request only, with a source label.
+  // ---- Target pace, for channel groups (budgetPace, its name in the code) and for one platform (targetPace).
+  // The name of a group beside its target is the one of the Sales targets tab.
+  function planName(model, key) { return key === "esales" ? "Shopee + Lazada" : groupLabel(model, key); }
+  // ["2027-03", "2027-07", "2027-08"] of one year -> "Mar 2027, Jul to Aug 2027".
+  function monthsWords(yms) {
+    var runs = [];
+    yms.forEach(function (ym) { var last = runs[runs.length - 1]; if (last && addMonths(last[1], 1) === ym) last[1] = ym; else runs.push([ym, ym]); });
+    return runs.map(function (x) { return (x[0] === x[1] ? "" : monthLabel(x[0]).slice(0, 3) + " to ") + monthLabel(x[1]); }).join(", ");
+  }
+  // lacks: [{ name, months }], the targets that do not have every month of their year.
+  function lackingMonths(lacks) {
+    return { state: "none", missingTargets: lacks.reduce(function (all, x) { return all.concat(x.months); }, []),
+      text: "Not shown: no target typed for " + lacks.map(function (x) { return x.name + " in " + monthsWords(x.months); }).join(" and for ") + ".",
+      how: "Compared only when all 12 months of the year have a target. A month without one is not counted as 0; type 0 where none is planned." };
+  }
   function suppliedLabel(s, what) {
     if (!s || !has(SOURCE_LABELS, s.source)) throw fail("supplied_source", what + " needs source manual or ai_analysis");
     return SOURCE_LABELS[s.source] + (s.note ? ": " + str(s.note) : "");
@@ -754,26 +772,25 @@
         if (+ym.slice(0, 4) !== year) throw fail("supplied_shape", what + " month " + ym + " is not in " + year);
         pm[ym] = intCents(s.months[ym], what + " " + ym);
       });
-      // Every month of the year must be given (an explicit 0 is fine): a missing month is never counted as 0.
-      for (var k = 0; k < 12; k++) {
-        var ym = addMonths(year + "-01", k);
-        if (!has(pm, ym)) throw fail("supplied_shape", what + " has no figure for " + ym + " (give every month, 0 where there is none)");
-      }
-      return { year: year, months: pm, annual: null };
+      // Every month of the year must be given (an explicit 0 is fine): a missing month is named, never counted as 0.
+      var lacks = [];
+      for (var k = 0; k < 12; k++) if (!has(pm, addMonths(year + "-01", k))) lacks.push(addMonths(year + "-01", k));
+      return { year: year, months: pm, annual: null, lacks: lacks };
     }
-    if (has(s, "annual_cents")) return { year: year, months: null, annual: intCents(s.annual_cents, what + " annual") };
+    if (has(s, "annual_cents")) return { year: year, months: null, annual: intCents(s.annual_cents, what + " annual"), lacks: [] };
     throw fail("supplied_shape", what + " needs months or annual_cents");
   }
 
-  /* budgetPace(model, supplied, sel) -> sales against the budget for the picked channel groups.
+  /* budgetPace(model, supplied, sel) -> sales against the target for the picked channel groups.
    * supplied: null, or { budget: { source, note, year, groups: { <group key, or a BUDGET_JOINS key>: { months: {ym: cents} }
    * or { annual_cents } } } }. A joint figure counts only when all of its groups are picked. sel: { asOfMonth, channels }. The as-of day is the file's last day in its
    * last month, else the month end. */
   function budgetPace(model, supplied, sel) {
     var b = supplied && supplied.budget;
-    if (!b) return { state: "none", text: NO_BUDGET, how: "No budget figure has been supplied, so nothing is compared." };
-    var label = suppliedLabel(b, "budget");
     var pick = selection(sel.channels || [], groupOptions(model)), keys = pick.values;
+    var nameOf = function (k) { return planName(model, k); }, channelsLabel = selectionLabel(pick, nameOf, "All channels");
+    if (!b) return { state: "none", text: NO_TARGET, channels: channelsLabel, how: NO_TARGET_HOW };
+    var label = suppliedLabel(b, "budget");
     var plansFor = {};    // budget key -> the picked groups it covers
     Object.keys(b.groups || {}).forEach(function (k) {
       var parts = has(BUDGET_JOINS, k) ? BUDGET_JOINS[k] : [k];
@@ -784,10 +801,15 @@
     var budgeted = [].concat.apply([], Object.keys(plansFor).map(function (k) { return plansFor[k]; }));
     var lacking = keys.filter(function (k) { return budgeted.indexOf(k) < 0; });
     if (lacking.length) {
-      return { state: "none", label: label, text: NO_BUDGET + " for " + lacking.map(function (k) { return groupLabel(model, k); }).join(", ") + ".",
-        how: "A budget is compared only when every picked channel group has one." };
+      return { state: "none", label: label, channels: channelsLabel, text: NO_TARGET + " for " + lacking.map(nameOf).join(", ") + ".",
+        how: "Compared only when every picked channel group has a target." };
     }
-    var plans = Object.keys(plansFor).map(function (k) { return planOf(Object.assign({ year: b.year }, b.groups[k]), "budget " + k); });
+    var lacks = [], plans = Object.keys(plansFor).map(function (k) {
+      var pl = planOf(Object.assign({ year: b.year }, b.groups[k]), "budget " + k);
+      if (pl.lacks.length) lacks.push({ name: plansFor[k].map(nameOf).join(" + "), months: pl.lacks });
+      return pl;
+    });
+    if (lacks.length) return Object.assign(lackingMonths(lacks), { label: label, channels: channelsLabel });
     var byMonth = plans.every(function (pl) { return pl.months; }), annualOnly = plans.every(function (pl) { return !pl.months; });
     if (!byMonth && !annualOnly) throw fail("supplied_shape", "budget groups mix monthly and annual figures");
     var planMonths = null, annual = 0;
@@ -800,10 +822,9 @@
     var actual = {};
     model.months.forEach(function (ym) { if (ym <= ymAsOf) { var mp = monthPeriod(model, ym); actual[ym] = totals(model, mp.from, mp.to, keys).sales; } });
     var covered = function (ym) { return model.dataFrom <= monthStart(ym) && model.months.indexOf(ym) >= 0; };
-    var channelsLabel = selectionLabel(pick, function (k) { return groupLabel(model, k); }, "All channels");
     var out = paceCore(b.year, planMonths, annual, actual, covered, asOf,
-      "Expected to date = the budget for the months so far" + (planMonths ? ", the current month pro rata by day." : ", spread evenly by day.") +
-      " Actual = AC2 net sales for " + channelsLabel + ". The budget is a " + label + ".");
+      "Expected to date = the target for the months so far" + (planMonths ? ", the current month pro rata by day." : ", spread evenly by day.") +
+      " Actual = AC2 net sales for " + channelsLabel + ". The target is a " + label + ".");
     out.label = label;
     out.channels = channelsLabel;
     out.assumptions.unshift("Actual = AC2 sales ex-GST after vouchers, for " + out.channels + ".");
@@ -818,10 +839,11 @@
     var platform = str(sel.platform);
     if (feed.platforms.indexOf(platform) < 0) throw fail("selection_unknown", platform);
     if (!t || !t.platforms || !t.platforms[platform]) {
-      return { state: "none", platform: platform, text: NO_TARGET + (t ? " for " + platform + "." : ""), how: "No target figure has been supplied, so nothing is compared." };
+      return { state: "none", platform: platform, text: NO_TARGET + (t ? " for " + platform + "." : ""), how: NO_TARGET_HOW };
     }
     var label = suppliedLabel(t, "target");
     var pl = planOf(Object.assign({ year: t.year }, t.platforms[platform]), "target " + platform);
+    if (pl.lacks.length) return Object.assign(lackingMonths([{ name: platform, months: pl.lacks }]), { platform: platform, label: label });
     var ymAsOf = checkMonth(sel.asOfMonth), last = feed.months.length ? feed.months[feed.months.length - 1].month : null;
     // The last finished day the figures count (hub_finished.js writes it), else the day the feed was read.
     var asOf = ymAsOf === last && (feed.dataTo !== null || feed.asOf) ? (feed.dataTo !== null ? feed.dataTo : dayNum(feed.asOf)) : monthEnd(ymAsOf);
@@ -925,11 +947,11 @@
             .concat(each(function (n, i) { return pctSeg(n + " margin", net[i], sales[i], mam[i]); }))) };
     }
     var allFinal = ps.every(function (p) { return m.status[p].state === "final"; });
-    // A supplied budget needs the item days model for its actuals: never report "No budget loaded yet" then.
-    if (opts.supplied && opts.supplied.budget && !opts.model) throw fail("model_missing", "a budget was supplied but the item days model was not passed");
+    // Targets need the item days model for their actuals: never report "No target typed yet" when there are some.
+    if (opts.supplied && opts.supplied.budget && !opts.model) throw fail("model_missing", "targets were supplied but the item days model was not passed");
     var pace = {
       budget: opts.model ? budgetPace(opts.model, opts.supplied || null, { asOfMonth: ym, channels: opts.budgetChannels || ["esales"] })
-        : { state: "none", text: NO_BUDGET, how: "No budget figure has been supplied, so nothing is compared." },
+        : { state: "none", text: NO_TARGET, how: NO_TARGET_HOW },
       target: targetPace(feed, opts.supplied || null, { platform: opts.targetPlatform || ps[0], asOfMonth: ym })
     };
     return {
@@ -967,7 +989,7 @@
   /* reportTables(report) -> { schema, version, month, title, unit, status, allFinal, tables, notes } from
    * monthlyReport(). Every cell is a display string. tables: [{ key, title, note, columns, rows: [{ id, label,
    * cells, total }], text, how: [strings] }], in the email's order: expenses, sales and margins, marketing,
-   * budget and target pace, top brands, top items. Row ids are unique within a table (they key the diff). */
+   * sales targets, top brands, top items. Row ids are unique within a table (they key the diff). */
   function reportTables(r) {
     if (!r || !r.expenses || !r.summary) throw fail("report_missing");
     var fc = formatCents, fp = function (v) { return v === null || v === undefined ? "n/a" : formatPct(v); };
@@ -992,8 +1014,8 @@
       tables.push({ key: "marketing", title: "Marketing spend", text: mk.text + " AutoCount does not hold the ads bought on the platforms, so the margins above are before marketing.", columns: [], rows: [], how: [] });
     }
     var bud = r.pace.budget, tgt = r.pace.target;
-    tables.push({ key: "pace", title: "3. Budget and target pace", columns: ["", "Pace"],
-      rows: [{ id: "budget", label: "Budget" + (bud.channels ? " (" + bud.channels + ")" : ""), cells: [paceCell(bud)], total: false },
+    tables.push({ key: "pace", title: "3. Sales targets", columns: ["", "Pace"],
+      rows: [{ id: "budget", label: "Target" + (bud.channels ? " (" + bud.channels + ")" : ""), cells: [paceCell(bud)], total: false },
         { id: "target", label: "Target" + (tgt.platform ? " (" + tgt.platform + ")" : ""), cells: [paceCell(tgt)], total: false }],
       how: [bud.how, tgt.how] });
     var topRows = function (list, units) {
@@ -1099,7 +1121,7 @@
         if (!o) { added.push({ table: t.key, title: t.title, id: r.id, label: r.label }); return; }
         t.columns.slice(1).forEach(function (col, j) {
           var k = s.columns.indexOf(col), was = k > 0 ? o.cells[k - 1] : undefined;
-          if (was !== r.cells[j]) cells.push({ table: t.key, title: t.title, id: r.id, label: r.label, column: col, sent: was === undefined ? "" : was, now: r.cells[j] });
+          if (was !== r.cells[j] && !(t.key === "pace" && noTarget(str(was)) && noTarget(r.cells[j]))) cells.push({ table: t.key, title: t.title, id: r.id, label: r.label, column: col, sent: was === undefined ? "" : was, now: r.cells[j] });
         });
       });
     });
@@ -1256,7 +1278,7 @@
       out.push(lost.length
         ? { kind: "lost_demand", level: "crit", word: "Lost demand", title: plural(lost.length, "product", "products") + " sold out fast and " + (lost.length === 1 ? "is" : "are") + " still out",
             detail: named(lost, function (r) { return rowName(r) + ": " + r.signal + (r.onOrder ? " (" + r.onOrder + " on order)" : ""); }), page: "buying", only: "soldOut", count: lost.length, how: ldHow }
-        : { kind: "lost_demand", level: "ok", word: "Lost demand", title: "No product sold out fast and stayed out" + (others ? ", apart from " + others + " that sold fewer than " + DEFAULTS.soldOutMin + (others === 1 ? " or has" : " or have") + " a stock count in doubt" : ""), detail: "", page: "buying", count: 0, how: ldHow });
+        : { kind: "lost_demand", level: "ok", word: "Lost demand", title: "No product sold out fast and stayed out" + (others ? ", apart from " + others + " that sold fewer than " + DEFAULTS.soldOutMin + (others === 1 ? " or has" : " or have") + " a stock count in doubt" : "") + (blind ? "; " + plural(blind, "product has", "products have") + " no stock history, so nobody can tell" : ""), detail: "", page: "buying", count: 0, how: ldHow });
     }
     // 5. Top sellers at or below zero, or low.
     var st = input.stock;
@@ -1759,7 +1781,7 @@
   }
 
   return {
-    ALL: ALL, NO_BUDGET: NO_BUDGET, NO_TARGET: NO_TARGET, UNMATCHED_ITEM: UNMATCHED_ITEM, UNMATCHED_NOTE: UNMATCHED_NOTE, NOTE_RETURNS: NOTE_RETURNS, DEFAULTS: DEFAULTS, SOURCE_LABELS: SOURCE_LABELS, FIXED_GROUPS: FIXED_GROUPS,
+    ALL: ALL, NO_TARGET: NO_TARGET, noTarget: noTarget, UNMATCHED_ITEM: UNMATCHED_ITEM, UNMATCHED_NOTE: UNMATCHED_NOTE, NOTE_RETURNS: NOTE_RETURNS, DEFAULTS: DEFAULTS, SOURCE_LABELS: SOURCE_LABELS, FIXED_GROUPS: FIXED_GROUPS,
     dayNum: dayNum, dayIso: dayIso, monthLabel: monthLabel, comparePeriod: comparePeriod,
     filterOptions: filterOptions, selection: selection, selectionLabel: selectionLabel,
     parseItemDays: parseItemDays, parseMarginFeed: parseMarginFeed, reconcile: reconcile,

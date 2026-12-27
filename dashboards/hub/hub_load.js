@@ -18,7 +18,8 @@
  *   is still thrown. opts: { locks, timeoutMs, setTimer, clearTimer }.
  * keepsLast(error, had) -> on a Reload: keep the figures that are on screen, all of them, when a side file they were made with
  *   (had) fails for a reason that can pass, such as a dropped connection or a file still syncing. A file that is gone, damaged or
- *   too new does not come back by waiting, so the Hub then opens without it.
+ *   too new does not come back by waiting, so the Hub then opens without it. One that is gone or changed while the night's list still
+ *   names it counts as still syncing: the last figures stay and the red line names the file.
  * needs(view) -> the files a view cannot be drawn without. It says so in its place until they are in; the other views stay.
  * No DOM, no network of its own. Tests: tests/test_hub_load.py.
  */
@@ -96,8 +97,8 @@
   var LASTING = ["file_missing", "file_unreadable", "file_version", "budget"];
   function keepsLast(error, had) { return !!had && LASTING.indexOf((error && error.code) || "unknown") < 0; }
   // Purchase orders, marketplace net sales and the orders behind the items are not here: the views that show them carry on
-  // without them and say so in a line.
-  var NEEDS = { "sales history": ["ac1Money"], "buying speed": ["state"], "buying seasons": ["state", "ac1"], "buying stock": ["state"], "buying forecast": ["state", "ac1"], consign: ["consignment"] };
+  // without them and say so in a line. Nor are the sales targets on the Marketplace report.
+  var NEEDS = { "sales history": ["ac1Money"], "buying speed": ["state"], "buying seasons": ["state", "ac1"], "buying stock": ["state"], "buying forecast": ["state", "ac1"], consign: ["consignment"], "sales targets": ["targets"] };
   function needs(view) { return NEEDS[view] || []; }
   return { folderLister: folderLister, later: later, SIDE: SIDE, side: side, keepsLast: keepsLast, needs: needs };
 });

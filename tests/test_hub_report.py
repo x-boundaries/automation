@@ -250,7 +250,7 @@ class ReportTablesTests(ReportCase):
             ["Margin after fees", "25.00%", "18.00%", "22.67%"]])
         self.assertEqual(t["marketing"]["rows"], [])
         self.assertIn("Marketing spend outside AutoCount is not included.", t["marketing"]["text"])
-        self.assertEqual([[r["label"]] + r["cells"] for r in t["pace"]["rows"]], [["Budget", "No budget loaded yet"], ["Target (Shopee)", "No target loaded yet"]])
+        self.assertEqual([[r["label"]] + r["cells"] for r in t["pace"]["rows"]], [["Target (Shopee + Lazada)", "No target typed yet"], ["Target (Shopee)", "No target typed yet"]])
         self.assertEqual([[r["label"]] + r["cells"] for r in t["brands"]["rows"]], [
             ["ZZ Alpha", "1,010.00", "210.00", "20.79%"], ["ZZ Beta", "400.00", "100.00", "25.00%"], ["ZZ Gamma", "100.00", "40.00", "40.00%"]])
         self.assertEqual([[r["label"]] + r["cells"] for r in t["items"]["rows"]][0], ["ZZA001 ZZ Alpha Test Jacket", "8", "210.00", "20.79%"])
@@ -533,6 +533,20 @@ class DiffTests(ReportCase):
         self.assertEqual([(t["table"], t["change"]) for t in d["diff"]["tables"]], [("pace", "only in the earlier version")])
         self.assertEqual(d["said"]["more"][:2], ["ZZ Delta came into the top brands.", "ZZ Gamma left the top brands."])
 
+    def test_no_target_in_other_words_is_not_a_change(self):
+        """#292 row 183: a month without a target must not be kept again just because the page says it in new words."""
+        old = self.call(fn="snapshot", view=self.view(), meta=SAVED)
+        pace = [t for t in old["tables"] if t["key"] == "pace"][0]
+        pace["title"] = "3. Budget and target pace"
+        for row, label, cell in zip(pace["rows"], ("Budget", "Target (Shopee)"), ("No budget loaded yet", "No target loaded yet")):
+            row["label"], row["cells"] = label, [cell]
+        d = self.call(fn="diff", sent=old, now=self.view())
+        self.assertTrue(d["diff"]["same"], d)
+        self.assertIsNone(self.call(fn="keep", list=[{"id": "2026-10_2026-11-01-0900", "byHand": False, "view": old}], now=self.view(), meta=dict(SAVED, dataAsOf="2026-12-31T19:00:00+08:00")))
+        typed = self.view()
+        [t for t in typed["tables"] if t["key"] == "pace"][0]["rows"][0]["cells"] = ["Not shown: no target typed for Shopee + Lazada in Dec 2026."]
+        self.assertEqual([c["table"] for c in self.call(fn="diff", sent=old, now=typed)["diff"]["cells"]], ["pace"], "a target that is typed is a change")
+
     def test_a_name_written_another_way_is_not_a_changed_figure(self):
         sent = self.call(fn="snapshot", view=self.view(), meta=SAVED)
         now = copy.deepcopy(sent)
@@ -726,7 +740,7 @@ class EmailTests(ReportCase):
     def test_the_answer_comes_first_and_the_old_numbers_are_gone(self):
         laid = self.call(fn="layout", view=self.view(), forFile=False)
         self.assertEqual([t["title"] for t in laid["tables"]], ["Sales, profit and margin", "Expenses by fee line", "Top 3 brands by profit after fees",
-                                                                    "Top 3 items by profit after fees", "Marketing spend", "Budget and target pace"], "the page keeps every table")
+                                                                    "Top 3 items by profit after fees", "Marketing spend", "Sales targets"], "the page keeps every table")
 
     def test_copy_uses_brand_colours_only(self):
         html = self.call(fn="email", view=self.view(), opts={"heading": "x"})["html"]
