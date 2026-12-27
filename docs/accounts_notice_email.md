@@ -291,12 +291,13 @@ Exactly `{ outcome, reason }`. It never throws to the caller.
 | `sent` | empty, or `render_failed` (sent text-only because the HTML could not be built) | done |
 | `held` | `NOTICE_DUPLICATE` | done (already sent) |
 | `held` | `NOTICE_FLOOD` | retry later |
-| `send_failed` | `gmail_error` or `http_<status>`: a Gmail API error | retry later |
+| `send_failed` | `no_connection`: no connection to Gmail on up to three tries, nothing was sent | retry later |
+| `send_failed` | `no_answer` (no answer from Gmail, so the notice may have gone out), `http_<status>` (Gmail refused it) or `gmail_error` (anything else) | retry later |
 | `send_failed` | `NOTICE_LOG_READ_FAILED` (the log could not be read, so nothing was sent rather than risk a duplicate) | retry later |
 | `send_failed` | `NOTICE_INTERNAL` (a Code step gave no result: it stopped on an error, or n8n could not run it; nothing was sent, and the log has a row) | retry later |
 | `rejected` | a `NOTICE_*` code above | a caller bug; retrying does not help |
 
-The send has no automatic retry: a retry after a timeout can send twice.
+The sender tries again by itself only when no connection to Gmail was made ([how](email_design.md#when-gmail-cannot-be-reached)). After `no_answer` it does not. When the caller then calls again, staff can get the notice twice, because Gmail may have taken the first one.
 
 ### Log
 

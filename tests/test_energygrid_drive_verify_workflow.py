@@ -252,8 +252,7 @@ class CodeNodeTests(unittest.TestCase):
             cfg = bridge.NativeConfig(
                 mode=bridge.MODE_UAT_SYNTHETIC, state_path=root / "s.sqlite", archive_root=root / "a",
                 named_archive_root=root / "n", temp_root=root / "t", outbox_root=root / "o",
-                drive=bridge.NativeDriveSettings(account="uat@example.com", folder_ids={"EB_BILL": FOLDER, "TENANT_BILL": FOLDER},
-                                                 mode=bridge.DRIVE_LOCAL_SYNC,
+                drive=bridge.NativeDriveSettings(folder_ids={"EB_BILL": FOLDER, "TENANT_BILL": FOLDER},
                                                  sync_folders={"EB_BILL": root / "y", "TENANT_BILL": root / "y"}),
                 gmail=bridge.NativeGmailSettings(account="s@example.com", to=("r@example.com",), subject_prefix="EG"),
                 max_drive_uploads=1, max_gmail_sends=1, synthetic_root=root / "p",

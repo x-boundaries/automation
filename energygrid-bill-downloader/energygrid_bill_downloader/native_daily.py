@@ -1,15 +1,14 @@
-"""Claude-free daily run for the EnergyGrid native Core (#226 V3 G1, Web #226:6233858196).
+"""The daily run of the EnergyGrid native Core (#226 V3 G1, Web #226:6233858196).
 
     python -m energygrid_bill_downloader.native_cli daily --config <private native config with `daily`>
 
-The run drives the existing Core functions in the order the Claude host used to (host protocol,
-docs/native_connector_bridge.md section 4), with no model in the loop:
+The run drives the Core functions in one fixed order, with no model in the loop:
 
     new run folder -> acquire -> acquire.json
-    bounded loop of `next`:
-        DRIVE_PRECHECK           Drive Verify listing -> drive-seal (the Core writes the synced file)
-                                 -> poll Drive Verify -> drive-record once Google's SHA-256 matches
-        RECONCILE (from seal)    drive-adopt with the same listing (exact bytes only)
+    bounded loop of `next_step`:
+        DRIVE_PRECHECK           Drive Verify listing -> drive_seal (the Core writes the synced file)
+                                 -> poll Drive Verify -> drive_record once Google's SHA-256 matches
+        RECONCILE (from seal)    drive_adopt with the same listing (exact bytes only)
         DRIVE_RECONCILE_PENDING  the same bounded poll for a sealed-but-unrecorded upload
         NOTIFY_DRAFT             one PROBE, then seal_n8n -> one POST -> record
     status -> status.json -> daily.json, and one result line
@@ -19,9 +18,10 @@ retries a seal or a send, and never reads the v4 GMAIL_SEND intents. Drive Verif
 evidence only through `native_bridge.record_remote_listing`.
 
 Failure visibility (C6, docs/native_daily_claude_free.md section 5): the result line says
-`monitor_report: SUBMIT` only when every FAILURE notification this run called for was delivered, no owner
-email of any kind was lost in this run (UNKNOWN or HOLD) and the run itself completed. Otherwise it says WITHHELD, the scheduler script does not run the unchanged monitor
-reporter, and the unchanged n8n monitor raises its one missed-report alert at 14:00 SGT.
+`monitor_report: SUBMIT` only when every FAILURE notification this run called for was delivered, no bill filed
+email that waited before this run still waits, no owner email of any kind was lost in this run (UNKNOWN or
+HOLD) and the run itself completed. Otherwise it says WITHHELD, the scheduler script does not run the unchanged
+monitor reporter, and the unchanged n8n monitor raises its one missed-report alert at 14:00 SGT.
 """
 
 from __future__ import annotations
@@ -44,7 +44,7 @@ PREFLIGHT_SCHEMA = "energygrid.native_daily.preflight.v1"
 RUN_DIR_FORMAT = "%Y%m%d-%H%M%S"
 MAX_STEPS = 40
 SUBMIT, WITHHELD = "SUBMIT", "WITHHELD"
-# drive-record / drive-adopt refusals that mean "not yet": the poll waits and asks again.
+# drive_record / drive_adopt refusals that mean "not yet": the poll waits and asks again.
 _RETRY_REFS = frozenset({
     "EG_DRIVE_REMOTE_FILE_NOT_LISTED", "EG_DRIVE_REMOTE_SHA256_UNAVAILABLE", "EG_NATIVE_DRIVE_READBACK_REQUIRED",
     "EG_DRIVE_LISTING_BEFORE_SEAL", "EG_DRIVE_LISTING_STALE",
@@ -58,7 +58,7 @@ class Clock:
         return time.time_ns() // 1_000_000
 
     def local_now(self) -> datetime:
-        return datetime.now()  # the same naive local clock as `egnative.cmd new-run` and the monitor
+        return datetime.now()  # naive local time: the same clock as the monitor
 
     def sleep(self, seconds: float) -> None:
         time.sleep(seconds)
@@ -140,8 +140,8 @@ class DailyRun:
     def await_verified(self, intent_id: str, title: str, stream: str) -> bool:
         """Bounded poll after a seal (or for a sealed-but-unrecorded upload): record once Google's SHA-256
         and the local mirror match. Returns False when it ends without a record (duplicates, or the window
-        ended): the caller then stops the run, because the next `next` would treat the still-DISPATCHED
-        intent as a crash and make it UNKNOWN (host rule P1 stopped the loop for the same reason)."""
+        ended): the caller then stops the run, because the next `next_step` would treat the still-DISPATCHED
+        intent as a crash and make it UNKNOWN."""
         window_end = min(self.deadline_ms, self.now() + self.cfg.daily.verify_window_minutes * 60_000)
         polls = 0
         while True:
@@ -150,7 +150,7 @@ class DailyRun:
             if listing is not None:
                 occupants = bridge.name_occupants(listing, title)
                 if len(occupants) > 1:
-                    # Host rule P1: never record, adopt or touch anything; an operator decides.
+                    # Never record, adopt or touch anything; an operator decides.
                     self.note("drive-await", "DUPLICATE_NAME", stream=stream, intent_id=intent_id,
                               support_ref="EG_DAILY_DRIVE_DUPLICATE_NAME", polls=polls)
                     return False
@@ -199,7 +199,7 @@ class DailyRun:
         return verdict == "READY"
 
     def send(self, notification_id: str) -> None:
-        """Seal, one POST, record: inside one lease session, exactly as the CLI notify commands run."""
+        """Seal, one POST, record: inside one lease session."""
         from .native_notify import NotificationStore, store_path
 
         now_iso = bridge._iso(self.now())
@@ -240,7 +240,7 @@ class DailyRun:
             elif outcome == "DRIVE_RECONCILE_PENDING":
                 intent_id = step["intent_id"]
                 if intent_id in self.tried_reconcile:
-                    return  # once per run, as the host did; the next run offers it again
+                    return  # once per run; the next run offers it again
                 self.tried_reconcile.add(intent_id)
                 if not self.await_verified(intent_id, step["display_filename"], step["stream"]):
                     return
@@ -249,7 +249,7 @@ class DailyRun:
                     self.email_ready = self.probe()
                 if self.email_ready:
                     self.send(step["notification_id"])
-                # Not ready: the next `next` leaves notifications PENDING and plans Drive work only.
+                # Not ready: the next `next_step` leaves notifications PENDING and plans Drive work only.
             elif outcome == "HOLD":
                 self.note("next", "HOLD", stream=step.get("stream"), support_ref=step.get("support_ref"))
             else:
@@ -362,6 +362,10 @@ def run(cfg: bridge.NativeConfig, adapters: Callable[[], dict], *, client: Any =
     after = _notice_states(cfg)
     if (notify.KIND_FAILURE, "PENDING") in after.values():
         daily.withhold("EG_DAILY_FAILURE_NOTICE_UNDELIVERED")
+    waiting = (notify.KIND_SUCCESS, "PENDING")
+    if any(before.get(nid) == notice == waiting for nid, notice in after.items()):
+        # This run could not send it either. The first run is left out: the next one sends it as a rule.
+        daily.withhold("EG_DAILY_FILED_NOTICE_UNDELIVERED")
     lost = _lost_kinds(before, after)
     if notify.KIND_FAILURE in lost:
         daily.withhold("EG_DAILY_FAILURE_NOTICE_UNCERTAIN")

@@ -1033,6 +1033,14 @@ class ProviderOutcomeTests(_V4Base):
         self.assertEqual("VERIFIED", self._record("VERIFIED", ref="fake-late"))
         self.assertEqual("VERIFIED", self._state())
 
+    def test_a_late_outcome_that_is_no_proof_holds_or_leaves_unknown(self) -> None:
+        self.store.seal_dispatch(self.drive, run_id=RUN_ID, now_iso=NOW)
+        self._record("UNKNOWN", sha="")
+        self.assertEqual("RECORDED", self._record("UNKNOWN", sha="", ref="fake-late"))
+        self.assertEqual("UNKNOWN", self._state())
+        self.assertEqual("HOLD", self._record("REJECTED", sha="", ref="fake-late"))
+        self.assertEqual("EG_V4_LATE_OUTCOME_CONFLICT", self.store.intent(self.drive)["support_ref"])
+
     def test_a_conflicting_outcome_after_verified_holds_and_keeps_both_receipts(self) -> None:
         self.store.seal_dispatch(self.drive, run_id=RUN_ID, now_iso=NOW)
         self._record("VERIFIED")
