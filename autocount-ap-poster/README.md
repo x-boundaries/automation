@@ -4,7 +4,7 @@ Status (24 Dec 2026): **installed in dry run, posts nothing.** The task runs eve
 
 It handles two kinds of approved supplier invoice:
 - **Consignment invoices**, made from the supplier's Purchase Consignment. Most of this page describes these.
-- **Stock bills**, made from goods receipts: [Stock bills](#stock-bills) says what differs. Built, tested offline only, and off: no supplier is set up for it, and nothing writes these files yet.
+- **Stock bills**, made from goods receipts: [Stock bills](#stock-bills) says what differs. Built, tested offline only, and off: no supplier is set up for it, and the check that writes these files has its hand-over switched off.
 
 ## What it does
 
@@ -309,9 +309,11 @@ AutoCount's own SDK connects to SQL Server with its built-in admin login whichev
 
 A stock bill is a supplier's invoice for goods we received. The poster makes its Purchase Invoice from the lines of the goods receipts (GR to PI), so AutoCount knows those receipts are billed and stock does not move a second time. The stock bill check ([docs/stock_bills.md](../docs/stock_bills.md)) compares the bill with the receipts, accounts approve it, and the approved file names the exact receipt lines. The poster chooses nothing itself: it reads those lines again and posts only if they still give the bill's own totals.
 
-**Today:** the poster can read these files, judge them and post them. Nothing writes them yet (the hand-over from the check is the next build), and no supplier is set up.
+**Today:** the poster can read these files, judge them and post them. The check writes them only while its setting `post_approved` is `on` ([the hand-over](../docs/stock_bills.md#handing-approved-bills-to-the-poster)). It is off, and no supplier is set up.
 
 ### Settings of a supplier (`stock_suppliers.<key>`)
+
+`<key>` is the creditor code in small letters, as the check writes it: `400-s001` for `400-S001`.
 
 | Key | Meaning |
 | --- | --- |
@@ -334,7 +336,7 @@ Same folder, hash and rules as the consignment file, with these keys (fake value
   "check_id": "<id of the check this approval belongs to>",
   "approved_at": "2027-01-09T09:00:00+08:00",
   "payload": {
-    "supplier": "example-supplier",
+    "supplier": "400-s001",
     "creditor_code": "400-S001",
     "invoice_no": "EX-70001",
     "invoice_date": "2027-01-05",
@@ -425,7 +427,7 @@ Each step has its own OK. The numbers are those of the plan.
 - *Proof:* every try as expected, no `readback_mismatch_*`, and stock balances, orders and receipts otherwise the same before and after.
 - *Undo:* undo files for the test PIs, or restore the backup.
 
-**L4, live server, dry run** (owner's OK: it adds a right on the live book). L3 is the hand-over from the check, built separately.
+**L4, live server, dry run** (owner's OK: it adds a right on the live book). L3, L5, L6 and L7 are in the runbook of the check ([live steps of the hand-over](../docs/stock_bills.md#live-steps-of-the-hand-over)).
 1. Note `counts`. Re-point the task to the new pinned clone ([Scheduled task](#scheduled-task), Upgrades).
 2. In one go: add the first suppliers with `mode` `dry_run`; give `AUTOPOST` the right `INV_PURCHASE_PI_XFER_GR` in the live book; add it to `ac2.expected_rights`.
 3. Run `check-config`, `check-schema`, `check-rights --user AUTOPOST`, `probe`, `session-smoke`.
