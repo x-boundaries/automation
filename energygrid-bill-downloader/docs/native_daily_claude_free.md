@@ -305,11 +305,13 @@ The daily runner keeps that contract true:
   for the same run.
 - An undelivered PENDING notification is retried by the next run (it was never sealed), and the report resumes once it
   is delivered. The first run whose bill filed email has to wait still reports a good day. Every later run is held back
-  while the email waits, so a broken sign-in is told each day until it is repaired.
+  while the email waits, so the owner is told each day until it is out (exceptions below).
 - After `EG_DAILY_FILED_NOTICE_UNDELIVERED` the bill is in Drive and its email is safe: nothing is lost. See `probe` in
   `daily.json`: `EG_DAILY_N8N_UNHEALTHY` means that n8n does not run, `EG_DAILY_EMAIL_PROBE_FAILED` that the workflow
   `EnergyGrid - Owner Email` is off, or that its Google sign-in has ended or is another account. Once that is repaired,
-  the next run sends the email.
+  the next run sends the email. An empty `probe` means that the run ended before its emails. The cause is
+  `EG_DAILY_ACQUIRE_REFUSED` or `EG_DAILY_DEADLINE_REACHED` when `withheld_reasons` has one of them. Otherwise the last
+  entry in `steps` names it, for example Drive Verify was down or the email limit was reached.
 - UNKNOWN and HOLD are never retried and are told once: the next run reports as usual, with nothing to clear or
   repair. After `EG_DAILY_FILED_NOTICE_UNCERTAIN` the bill is in Drive. Only its email is in doubt: look for the file in
   the folder and for the email in the inbox.
@@ -320,6 +322,10 @@ The daily runner keeps that contract true:
     says nothing for the rest of that day.
   - n8n was not running between 11:10 and 11:30, or it was off across 14:00, or the PC was (accepted limit, unchanged
     owner choice). Back later that day, it still says nothing.
+  - The Gmail sign-in in n8n has ended. The bill emails, the 14:00 email and the daily health email all use that one
+    sign-in, so none of them goes out. The heartbeat watch, which runs outside the server PC, then emails the owner at
+    about 09:00 each morning until it is repaired ([who watches the
+    watcher](../../docs/daily_health_check.md#who-watches-the-watcher)).
 - **So after a run by hand, read the `daily.json` of every run of that day**, not only the newest one:
   `withheld_reasons` names what was lost.
 - **The second signal is the daily health email** at 07:30 the next morning. A run that held back its report ends with
@@ -612,7 +618,8 @@ the plain email.
 - The copy no longer holds the old Claude route. The daily run, its settings file and its state files stay as they are.
 - Two stricter checks of the portal's buttons. The owner sees no change.
 - A lost bill filed email leads to the 14:00 email (section 5). An email lost before the install is not told again.
-- A bill filed email that still waits after the next run leads to the 14:00 email too, every day until it is out.
+- A bill filed email that still waits after the next run leads to the 14:00 email too, every day until it is out
+  (section 5 names the exceptions).
 
 They need no install of their own and go live with the next copy of this source, installed beside `83a0762` as before
 (section 10, step 6), with the runner pointed at it. The state and notification files are the same for both.
