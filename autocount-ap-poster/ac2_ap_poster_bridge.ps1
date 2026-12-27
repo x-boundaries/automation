@@ -8,9 +8,12 @@
 #   probe   read only, no login: sha256 of the pinned assemblies and the SDK
 #           members this bridge needs (transfer, save, cancel, details), and
 #           whether each has a shape this bridge can call.
-#   post    one Purchase Invoice transferred from Purchase Consignment (PG)
-#           lines: AddNew, header, PartialTransfer per line, a check of the
-#           transferred lines BEFORE saving, a claim file, then Save.
+#   post    one Purchase Invoice transferred from Purchase Consignment (PG) or
+#           goods receipt (GR) lines: AddNew, header, PartialTransfer per line,
+#           a check of the transferred lines BEFORE saving, a claim file, then
+#           Save. A GR post also carries the bill's figures: currency, rate and
+#           the GST tick go in with the header, freight is an added line, and
+#           tax and total must be the bill's before anything is saved.
 #   cancel  cancel one Purchase Invoice this poster made.
 #   smoke   read only: the real session path up to PurchaseInvoiceCommand.Create
 #           (pins, login, book check, Create), then the transfer and save
@@ -60,16 +63,29 @@ $script:XbApPiCommandType = "AutoCount.Invoicing.Purchase.PurchaseInvoice.Purcha
 $script:XbApPiType = "AutoCount.Invoicing.Purchase.PurchaseInvoice.PurchaseInvoice"
 # Must equal Poster.post_payload / _handle_undo in xb_ap_poster.py.
 $script:XbApPostKeys = @("book", "creditor_code", "doc_date", "supplier_invoice_no", "ref_no2", "description", "from_doc_type", "lines")
+# A stock bill (from_doc_type GR) also carries BillFigures.record() of xb_ap_poster.py.
+$script:XbApFiguresKeys = @("currency", "rate", "inclusive", "tax_code", "tax_total", "total", "limit", "charges")
+$script:XbApChargeKeys = @("item_code", "uom", "amount")
+# The pc_* names mean the source document, whatever its kind.
 $script:XbApLineKeys = @("pc_doc_key", "pc_doc_no", "pc_dtl_key", "item_code", "uom", "qty", "unit_price")
 $script:XbApCancelKeys = @("book", "doc_key", "doc_no", "ref_no2")
-# AutoCount 2.2's TransferFrom enum names the Purchase Consignment "PurchaseConsignment".
-$script:XbApFromDocTypeNames = @("PurchaseConsignment")
+# Must equal MAX_LINES in xb_ap_poster.py.
+$script:XbApMaxLines = 400
+# Must equal MAX_CHARGES there.
+$script:XbApMaxCharges = 20
+# AutoCount 2.2's TransferFrom name of each source document the bridge may take lines from.
+$script:XbApTransferFromNames = @{ PG = "PurchaseConsignment"; GR = "GoodsReceiveNote" }
 $script:XbApProbeMethods = @("Create", "AddNew", "Edit", "View", "CancelDocument", "Save", "PartialTransfer", "FullTransfer", "AddPartialTransferRow", "SetPartialTransfer")
 $script:XbApProbeProperties = @("DataTableMaster", "DataTableDetail", "DocNo", "DocKey", "DocDate", "CreditorCode", "SupplierInvoiceNo", "RefNo2", "Description")
 # The PI has no public RefNo2 property in 2.2.29.41: the marker lives in this column of the master row.
 $script:XbApMarkerColumn = "RefNo2"
 # The detail columns the pre-save check reads.
 $script:XbApCheckColumns = @("ItemCode", "Qty", "UnitPrice", "FromDocType", "FromDocNo", "FromDocDtlKey")
+# What a stock bill sets on the header and on an added charge line (names read on AutoCount 2.2.29.41, step L0 of #197),
+# and the master row columns that hold what AutoCount made of it.
+$script:XbApFigureProperties = @("CurrencyCode", "CurrencyRate", "InclusiveTax")
+$script:XbApChargeProperties = @("ItemCode", "UOM", "Qty", "UnitPrice", "TaxCode")
+$script:XbApFigureColumns = @("CurrencyCode", "CurrencyRate", "InclusiveTax", "Tax", "FinalTotal")
 
 function Assert-XbApBook {
     # The test book always; the live book only with -LiveOk (the poster sets
@@ -153,8 +169,8 @@ function Resolve-XbApCall {
 # The values each SDK call is given. Shared by the real calls and the probe,
 # so the probe proves the very overloads a post or cancel will use.
 function Get-XbApTransferValues {
-    param([Parameter(Mandatory)]$Line)
-    return @{ from_doc_type = $script:XbApFromDocTypeNames; doc_no = [string]$Line.pc_doc_no; item_code = [string]$Line.item_code
+    param([Parameter(Mandatory)]$Line, [Parameter(Mandatory)][string]$FromDocType)
+    return @{ from_doc_type = $script:XbApTransferFromNames[$FromDocType]; doc_no = [string]$Line.pc_doc_no; item_code = [string]$Line.item_code
         uom = [string]$Line.uom; qty = [decimal]$Line.qty; foc_qty = [decimal]0; dtl_key = [long]$Line.pc_dtl_key }
 }
 
@@ -238,12 +254,12 @@ function ConvertTo-XbApDecimal {
 }
 
 function Get-XbApDetailTable {
-    param([Parameter(Mandatory)]$Doc)
+    param([Parameter(Mandatory)]$Doc, [AllowEmptyCollection()][string[]]$AlsoNeeded = @())
     $property = $Doc.GetType().GetProperty("DataTableDetail")
     if ($null -eq $property) { throw "sdk_surface_detail_unknown" }
     $table = $property.GetValue($Doc, $null)
     if ($table -isnot [System.Data.DataTable]) { throw "sdk_surface_detail_unknown" }
-    foreach ($column in $script:XbApCheckColumns) {
+    foreach ($column in $script:XbApCheckColumns + $AlsoNeeded) {
         if (-not $table.Columns.Contains($column)) { throw "sdk_surface_detail_unknown" }
     }
     return , $table
@@ -259,12 +275,76 @@ function Get-XbApDetailRows {
     return , $rows
 }
 
+function Get-XbApFigures {
+    # The figures of a stock bill, or $null for a consignment invoice.
+    param([Parameter(Mandatory)]$Request)
+    $property = $Request.PSObject.Properties["figures"]
+    if ($null -eq $property) { return $null }
+    return $property.Value
+}
+
+function Get-XbApFigureValues {
+    # What AutoCount has in the master row for a stock bill: text, and numbers as text.
+    param([Parameter(Mandatory)]$Doc)
+    $master = Get-XbApMasterRow -Doc $Doc
+    $values = [ordered]@{}
+    foreach ($column in $script:XbApFigureColumns) {
+        if (-not $master.Table.Columns.Contains($column)) { throw "sdk_surface_figures_unknown" }
+        $cell = ConvertFrom-XbApCell $master[$column]
+        if ($column -ceq "CurrencyCode" -or $column -ceq "InclusiveTax") { $values[$column] = $(if ($null -eq $cell) { $null } else { ([string]$cell).Trim() }) }
+        else { $values[$column] = Get-XbApNumberText $cell }
+    }
+    return $values
+}
+
+function Get-XbApFigureProblem {
+    # The first way AutoCount's own currency, rate, GST tick, tax or total differ from the bill's, or $null.
+    # Without a tax code the tax must be exactly nothing; else tax and total may be off by the rounding limit.
+    param([Parameter(Mandatory)]$Values, [Parameter(Mandatory)]$Figures)
+    $limit = [decimal]$Figures.limit
+    $taxLimit = $(if ([string]$Figures.tax_code -ceq "") { [decimal]0 } else { $limit })
+    $wrong = [ordered]@{
+        CurrencyCode = { $Values["CurrencyCode"] -cne [string]$Figures.currency }
+        CurrencyRate = { [decimal]$Values["CurrencyRate"] -ne [decimal]$Figures.rate }
+        InclusiveTax = { $Values["InclusiveTax"] -cne $(if ($Figures.inclusive) { "T" } else { "F" }) }
+        Tax          = { [Math]::Abs([decimal]$Values["Tax"] - [decimal]$Figures.tax_total) -gt $taxLimit }
+        FinalTotal   = { [Math]::Abs([decimal]$Values["FinalTotal"] - [decimal]$Figures.total) -gt $limit }
+    }
+    foreach ($field in $wrong.Keys) {
+        if ($null -eq $Values[$field]) { return [ordered]@{ check_field = $field; check_problem = "empty" } }
+        if (& $wrong[$field]) { return [ordered]@{ check_field = $field; check_problem = "differs" } }
+    }
+    return $null
+}
+
+function Test-XbApSameText {
+    # An empty cell and "" are the same.
+    param([AllowNull()]$Cell, [AllowEmptyString()][string]$Text)
+    $have = $(if (Test-XbApEmptyCell $Cell) { "" } else { ([string]$Cell).Trim() })
+    return [string]::Equals($have, $Text.Trim(), [StringComparison]::OrdinalIgnoreCase)
+}
+
+function Get-XbApChargeProblem {
+    # The first way an added charge line differs from the plan, or $null. It must come from no document.
+    param([Parameter(Mandatory)]$Row, [Parameter(Mandatory)]$Charge, [Parameter(Mandatory)]$Figures, [Parameter(Mandatory)][string]$At)
+    $wrong = $null
+    if (-not (Test-XbApEmptyCell $Row["FromDocType"])) { $wrong = "FromDocType" }
+    elseif (-not (Test-XbApSameText $Row["ItemCode"] ([string]$Charge.item_code))) { $wrong = "ItemCode" }
+    elseif (-not (Test-XbApSameText $Row["UOM"] ([string]$Charge.uom))) { $wrong = "UOM" }
+    elseif ((ConvertTo-XbApDecimal $Row["Qty"]) -ne [decimal]1) { $wrong = "Qty" }
+    elseif ((ConvertTo-XbApDecimal $Row["UnitPrice"]) -ne [decimal]$Charge.amount) { $wrong = "UnitPrice" }
+    elseif (-not (Test-XbApSameText $Row["TaxCode"] ([string]$Figures.tax_code))) { $wrong = "TaxCode" }
+    if ($null -eq $wrong) { return $null }
+    return [ordered]@{ check_field = $wrong; check_problem = "differs"; check_line = $At }
+}
+
 function Get-XbApTransferProblem {
     # The first way the transferred rows differ from the plan, or $null:
     # the field, the problem and the plan line (from 1), or the row counts.
     # Names and numbers only, never values. Each PartialTransfer adds one row,
-    # so row N answers plan line N: it must come from the planned PC (doc no,
-    # type PG) with the planned item, quantity and price. AutoCount 2.2 leaves
+    # so row N answers plan line N: it must come from the planned document (doc
+    # no and type) with the planned item, quantity and price; a stock bill's line
+    # also has its tax code, and its charge lines follow. AutoCount 2.2 leaves
     # FromDocDtlKey empty before Save (VM proof r8), so an empty key is allowed
     # here; a key that is there must be the planned PC line. After Save the
     # poster proves each PI line's PC line by SQL (its FromDocDtlKey, and the
@@ -273,6 +353,8 @@ function Get-XbApTransferProblem {
     # that every planned line arrived.
     param([Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Rows, [Parameter(Mandatory)]$Request)
     $lines = @($Request.lines)
+    $figures = Get-XbApFigures -Request $Request
+    $charges = @($(if ($null -ne $figures) { $figures.charges }))
     for ($i = 0; $i -lt $lines.Count; $i++) {
         $line = $lines[$i]
         $at = [string]($i + 1)
@@ -281,7 +363,7 @@ function Get-XbApTransferProblem {
         foreach ($field in @("ItemCode", "Qty", "UnitPrice", "FromDocType", "FromDocNo")) {
             if (Test-XbApEmptyCell $row[$field]) { return [ordered]@{ check_field = $field; check_problem = "empty"; check_line = $at } }
         }
-        if (([string]$row["FromDocType"]).Trim() -cne "PG") { return [ordered]@{ check_field = "FromDocType"; check_problem = "differs"; check_line = $at } }
+        if (([string]$row["FromDocType"]).Trim() -cne [string]$Request.from_doc_type) { return [ordered]@{ check_field = "FromDocType"; check_problem = "differs"; check_line = $at } }
         if (-not [string]::Equals(([string]$row["FromDocNo"]).Trim(), ([string]$line.pc_doc_no).Trim(), [StringComparison]::OrdinalIgnoreCase)) {
             return [ordered]@{ check_field = "FromDocNo"; check_problem = "differs"; check_line = $at }
         }
@@ -299,9 +381,18 @@ function Get-XbApTransferProblem {
         $price = ConvertTo-XbApDecimal $row["UnitPrice"]
         if ($null -eq $price) { return [ordered]@{ check_field = "UnitPrice"; check_problem = "unreadable"; check_line = $at } }
         if ([Math]::Abs($price - [decimal]$line.unit_price) -gt [decimal]"0.01") { return [ordered]@{ check_field = "UnitPrice"; check_problem = "differs"; check_line = $at } }
+        if ($null -ne $figures -and -not (Test-XbApSameText $row["TaxCode"] ([string]$figures.tax_code))) {
+            return [ordered]@{ check_field = "TaxCode"; check_problem = "differs"; check_line = $at }
+        }
     }
-    if ($Rows.Count -ne $lines.Count) {
-        return [ordered]@{ check_field = "row_count"; check_problem = "differs"; rows_found = [string]$Rows.Count; rows_expected = [string]$lines.Count }
+    for ($i = 0; $i -lt $charges.Count; $i++) {
+        $n = $lines.Count + $i
+        if ($n -ge $Rows.Count) { break }
+        $problem = Get-XbApChargeProblem -Row $Rows[$n] -Charge $charges[$i] -Figures $figures -At ([string]($n + 1))
+        if ($null -ne $problem) { return $problem }
+    }
+    if ($Rows.Count -ne $lines.Count + $charges.Count) {
+        return [ordered]@{ check_field = "row_count"; check_problem = "differs"; rows_found = [string]$Rows.Count; rows_expected = [string]($lines.Count + $charges.Count) }
     }
     return $null
 }
@@ -324,14 +415,14 @@ function Get-XbApRowSummary {
     # What the preview may show of each transferred row: the item code's last
     # 3 characters, numbers, the source type when it is a short code, which
     # plan line it belongs to, which checked cells are empty and which source
-    # columns (names from Get-XbApSourceColumns) are filled. At most 100 rows.
+    # columns (names from Get-XbApSourceColumns) are filled. At most XbApMaxLines rows.
     param([Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Rows, [Parameter(Mandatory)]$Request, [AllowEmptyCollection()][string[]]$SourceColumns = @())
     $lines = @($Request.lines)
     $out = @()
     $index = 0
     foreach ($row in $Rows) {
         $index++
-        if ($index -gt 100) { break }
+        if ($index -gt $script:XbApMaxLines) { break }
         $item = $(if (Test-XbApEmptyCell $row["ItemCode"]) { "" } else { ([string]$row["ItemCode"]).Trim() })
         $type = $(if (Test-XbApEmptyCell $row["FromDocType"]) { $null } else { ([string]$row["FromDocType"]).Trim() })
         if ($null -ne $type -and $type -cnotmatch '^[A-Za-z]{1,8}$') { $type = "other" }
@@ -380,6 +471,13 @@ function Set-XbApHeader {
         $Doc.DocDate = [datetime]::ParseExact([string]$Request.doc_date, "yyyy-MM-dd", [System.Globalization.CultureInfo]::InvariantCulture)
         $Doc.SupplierInvoiceNo = [string]$Request.supplier_invoice_no
         $Doc.Description = [string]$Request.description
+        $figures = Get-XbApFigures -Request $Request
+        if ($null -ne $figures) {
+            # After the supplier and the date, which bring their own; the rate after the currency, for the same reason.
+            $Doc.CurrencyCode = [string]$figures.currency
+            $Doc.CurrencyRate = [decimal]$figures.rate
+            $Doc.InclusiveTax = [bool]$figures.inclusive
+        }
     }
     catch { throw (New-XbApVendorError -Exception $_.Exception -Stage "before_save" -CallName "PurchaseInvoice.SetHeader") }
     $master = Get-XbApMasterRow -Doc $Doc
@@ -396,15 +494,64 @@ function Assert-XbApHeader {
     }
 }
 
+function Add-XbApCharge {
+    # One added line for freight or another charge. The item brings its own unit, price and tax code, so the
+    # bill's values are set after it; the tax code only when it is not already right.
+    param([Parameter(Mandatory)]$Doc, [Parameter(Mandatory)]$Charge, [Parameter(Mandatory)]$Figures)
+    $add = $Doc.GetType().GetMethod("AddDetail", [Type[]]@())
+    if ($null -eq $add) { throw "sdk_surface_charge_unknown" }
+    $detail = Invoke-XbApVendor -Stage "before_save" -CallName "PurchaseInvoice.AddDetail" -VendorBlock { $add.Invoke($Doc, [object[]]@()) }
+    if ($null -eq $detail) { throw "sdk_surface_charge_unknown" }
+    $rows = Get-XbApDetailRows -Table (Get-XbApDetailTable -Doc $Doc -AlsoNeeded @("UOM", "TaxCode"))
+    if ($rows.Count -eq 0) { throw "sdk_surface_charge_unknown" }
+    $row = $rows[$rows.Count - 1]
+    [void](Invoke-XbApVendor -Stage "before_save" -CallName "PurchaseInvoice.SetCharge" -VendorBlock {
+            $detail.ItemCode = [string]$Charge.item_code
+            $detail.UOM = [string]$Charge.uom
+            $detail.Qty = [decimal]1
+            $detail.UnitPrice = [decimal]$Charge.amount
+            if (-not (Test-XbApSameText $row["TaxCode"] ([string]$Figures.tax_code))) { $detail.TaxCode = [string]$Figures.tax_code }
+        })
+}
+
+function Assert-XbApFigures {
+    # Must fit BillFigures.record() of xb_ap_poster.py.
+    param([AllowNull()]$Figures)
+    $bad = "post_request_invalid"
+    [void](ConvertTo-XbApRecord -Raw $Figures -Names $script:XbApFiguresKeys -Code $bad)
+    if ($Figures.currency -cnotmatch '^[A-Z]{3}$' -or $Figures.inclusive -isnot [bool]) { throw $bad }
+    if ($Figures.tax_code -isnot [string] -or @("", "TX") -cnotcontains $Figures.tax_code) { throw $bad }
+    if ([string]$Figures.rate -cnotmatch '^[0-9]{1,6}(\.[0-9]{1,12})?$' -or [decimal]$Figures.rate -le 0) { throw $bad }
+    foreach ($name in @("tax_total", "total", "limit")) { if ([string]$Figures.$name -cnotmatch '^[0-9]{1,12}(\.[0-9]{1,2})?$') { throw $bad } }
+    if ([decimal]$Figures.total -le 0 -or [decimal]$Figures.limit -gt 5) { throw $bad }
+    $charges = @($Figures.charges)
+    if ($charges.Count -gt $script:XbApMaxCharges) { throw $bad }
+    foreach ($charge in $charges) {
+        [void](ConvertTo-XbApRecord -Raw $charge -Names $script:XbApChargeKeys -Code $bad)
+        if ($charge.item_code -isnot [string] -or $charge.item_code -cnotmatch '^\S(.{0,28}\S)?$') { throw $bad }
+        if ($charge.uom -isnot [string] -or $charge.uom -cnotmatch '^\S(.{0,28}\S)?$') { throw $bad }
+        if ([string]$charge.amount -cnotmatch '^[0-9]{1,12}(\.[0-9]{1,2})?$' -or [decimal]$charge.amount -le 0) { throw $bad }
+    }
+}
+
+function ConvertTo-XbApPostPayload {
+    # A post's exact keys: a stock bill has its figures, a consignment invoice has none.
+    param([AllowNull()]$Raw)
+    $names = $script:XbApPostKeys
+    if ($Raw -is [System.Management.Automation.PSCustomObject] -and $null -ne $Raw.PSObject.Properties["from_doc_type"] -and [string]$Raw.from_doc_type -ceq "GR") { $names += "figures" }
+    return ConvertTo-XbApRecord -Raw $Raw -Names $names -Code "post_request_invalid"
+}
+
 function Assert-XbApPostRequest {
     param([Parameter(Mandatory)]$Request)
     Assert-XbApBook -Book ([string]$Request.book)
     if ($null -eq $SessionFactory -and -not (Test-XbApOrdinal ([string]$Request.book) $TargetBook)) { throw "payload_book_mismatch" }
-    if ([string]$Request.from_doc_type -cne "PG") { throw "post_request_invalid" }
+    if (@($script:XbApTransferFromNames.Keys) -cnotcontains [string]$Request.from_doc_type) { throw "post_request_invalid" }
+    if ([string]$Request.from_doc_type -ceq "GR") { Assert-XbApFigures -Figures (Get-XbApFigures -Request $Request) }
     if ([string]$Request.ref_no2 -cnotmatch '^AUTO-[0-9A-F]{12}$') { throw "post_request_invalid" }
     if ([string]$Request.doc_date -cnotmatch '^[0-9]{4}-[0-9]{2}-[0-9]{2}$') { throw "post_request_invalid" }
     $lines = @($Request.lines)
-    if ($lines.Count -lt 1 -or $lines.Count -gt 100) { throw "post_request_invalid" }
+    if ($lines.Count -lt 1 -or $lines.Count -gt $script:XbApMaxLines) { throw "post_request_invalid" }
     foreach ($line in $lines) {
         [void](ConvertTo-XbApRecord -Raw $line -Names $script:XbApLineKeys -Code "post_request_invalid")
         if ([string]$line.qty -cnotmatch '^[0-9]{1,9}(\.[0-9]{1,4})?$' -or [decimal]$line.qty -le 0) { throw "post_request_invalid" }
@@ -416,7 +563,8 @@ function Assert-XbApPostRequest {
 
 function Invoke-XbApTransferLines {
     # A post's steps before the check: AddNew, header and marker, then one
-    # PartialTransfer per plan line. Nothing is saved here.
+    # PartialTransfer per plan line, then one added line per charge of a stock
+    # bill. Nothing is saved here.
     param([Parameter(Mandatory)]$Session, [Parameter(Mandatory)]$Request)
     $command = $Session.Command
     $doc = Invoke-XbApVendor -Stage "before_save" -CallName "PurchaseInvoiceCommand.AddNew" -VendorBlock { $command.AddNew() }
@@ -424,11 +572,25 @@ function Invoke-XbApTransferLines {
     $docType = $doc.GetType()
     foreach ($line in @($Request.lines)) {
         Write-XbApStep -Name "Bridge.TransferShape"
-        $call = Resolve-XbApCall -Type $docType -Name "PartialTransfer" -Values (Get-XbApTransferValues -Line $line)
+        $call = Resolve-XbApCall -Type $docType -Name "PartialTransfer" -Values (Get-XbApTransferValues -Line $line -FromDocType ([string]$Request.from_doc_type))
         if ($null -eq $call) { throw "sdk_surface_transfer_unknown" }
         [void](Invoke-XbApVendor -Stage "before_save" -CallName "PurchaseInvoice.PartialTransfer" -VendorBlock { $call.Method.Invoke($doc, [object[]]$call.Arguments) })
     }
+    $figures = Get-XbApFigures -Request $Request
+    if ($null -ne $figures) { foreach ($charge in @($figures.charges)) { Add-XbApCharge -Doc $doc -Charge $charge -Figures $figures } }
     return , $doc  # never unrolled, whatever the document type implements
+}
+
+function Get-XbApCheck {
+    # The document as it stands before Save: its detail table and rows, a stock bill's figures, and the first problem.
+    param([Parameter(Mandatory)]$Doc, [Parameter(Mandatory)]$Request)
+    $figures = Get-XbApFigures -Request $Request
+    $table = Get-XbApDetailTable -Doc $Doc -AlsoNeeded @($(if ($null -ne $figures) { "UOM"; "TaxCode" }))
+    $rows = Get-XbApDetailRows -Table $table
+    $values = $(if ($null -eq $figures) { $null } else { Get-XbApFigureValues -Doc $Doc })
+    $problem = Get-XbApTransferProblem -Rows $rows -Request $Request
+    if ($null -eq $problem -and $null -ne $figures) { $problem = Get-XbApFigureProblem -Values $values -Figures $figures }
+    return [pscustomobject]@{ Table = $table; Rows = $rows; Figures = $values; Problem = $problem }
 }
 
 function Invoke-XbApTransferPreview {
@@ -439,24 +601,26 @@ function Invoke-XbApTransferPreview {
     Write-XbApStep -Name "Bridge.CheckTransfer"
     $headerOk = $true
     try { Assert-XbApHeader -Doc $doc -Request $Request } catch { $headerOk = $false }
-    $table = Get-XbApDetailTable -Doc $doc
-    $rows = Get-XbApDetailRows -Table $table
-    $problem = Get-XbApTransferProblem -Rows $rows -Request $Request
-    $sourceColumns = Get-XbApSourceColumns -Table $table
+    $check = Get-XbApCheck -Doc $doc -Request $Request
+    $sourceColumns = Get-XbApSourceColumns -Table $check.Table
+    $figures = Get-XbApFigures -Request $Request
+    $expected = @($Request.lines).Count + @($(if ($null -ne $figures) { $figures.charges })).Count
     Write-XbApStep -Name "Bridge.PreviewDone"
-    return [ordered]@{ ok = ($headerOk -and $null -eq $problem); header_ok = $headerOk; problem = $problem; rows_expected = @($Request.lines).Count
-        rows_found = $rows.Count; source_columns = $sourceColumns; rows = (Get-XbApRowSummary -Rows $rows -Request $Request -SourceColumns $sourceColumns) }
+    $out = [ordered]@{ ok = ($headerOk -and $null -eq $check.Problem); header_ok = $headerOk; problem = $check.Problem; rows_expected = $expected
+        rows_found = $check.Rows.Count; source_columns = $sourceColumns; rows = (Get-XbApRowSummary -Rows $check.Rows -Request $Request -SourceColumns $sourceColumns) }
+    if ($null -ne $figures) { $out["figures"] = $check.Figures }
+    return $out
 }
 
 function Invoke-XbApPost {
     param([Parameter(Mandatory)]$Session, [Parameter(Mandatory)]$Request, [Parameter(Mandatory)][string]$ClaimPath)
     $doc = Invoke-XbApTransferLines -Session $Session -Request $Request
     $docType = $doc.GetType()
-    # Nothing is saved unless the transferred lines are exactly the plan.
+    # Nothing is saved unless the lines, and a stock bill's figures, are the plan's.
     Write-XbApStep -Name "Bridge.CheckTransfer"
     Assert-XbApHeader -Doc $doc -Request $Request
-    $problem = Get-XbApTransferProblem -Rows (Get-XbApDetailRows -Table (Get-XbApDetailTable -Doc $doc)) -Request $Request
-    if ($null -ne $problem) { throw (New-XbApMismatchError -Problem $problem) }
+    $check = Get-XbApCheck -Doc $doc -Request $Request
+    if ($null -ne $check.Problem) { throw (New-XbApMismatchError -Problem $check.Problem) }
     $save = $docType.GetMethod("Save", [Type[]]@())
     if ($null -eq $save) { throw "sdk_surface_save_unknown" }
     New-XbApClaim -ClaimPath $ClaimPath
@@ -528,7 +692,7 @@ function Invoke-XbApSessionSmoke {
     $session = New-XbApSession -Pins $Pins
     Write-XbApStep -Name "Bridge.SmokeShapes"
     $piType = Find-XbApType -Name $script:XbApPiType
-    $transfer = $(if ($null -eq $piType) { $null } else { Resolve-XbApCall -Type $piType -Name "PartialTransfer" -Values (Get-XbApTransferValues -Line (New-XbApSampleLine)) })
+    $transfer = $(if ($null -eq $piType) { $null } else { Resolve-XbApCall -Type $piType -Name "PartialTransfer" -Values (Get-XbApTransferValues -Line (New-XbApSampleLine) -FromDocType "PG") })
     $save = $(if ($null -eq $piType) { $null } else { $piType.GetMethod("Save", [Type[]]@()) })
     $hasCommand = ($null -ne $session.Command)
     return [ordered]@{ ok = [bool]($hasCommand -and $null -ne $transfer -and $null -ne $save); command = $hasCommand; transfer = ($null -ne $transfer); save = ($null -ne $save) }
@@ -569,6 +733,18 @@ function Test-XbApDependencies {
     return [ordered]@{ checked = $checked; failed = $failed; complete = ($queue.Count -eq 0) }
 }
 
+function Get-XbApStockSupport {
+    # What a stock bill needs on top of a consignment invoice: the receipt as a source, the header figures and an added line.
+    param([Parameter(Mandatory)][Type]$PiType, [Parameter(Mandatory)]$SampleLine)
+    $canSet = { param($Type, $Name) $property = $Type.GetProperty($Name); $null -ne $property -and $null -ne $property.GetSetMethod() }
+    $transfer = Resolve-XbApCall -Type $PiType -Name "PartialTransfer" -Values (Get-XbApTransferValues -Line $SampleLine -FromDocType "GR")
+    $header = @($script:XbApFigureProperties | Where-Object { -not (& $canSet $PiType $_) })
+    $add = $PiType.GetMethod("AddDetail", [Type[]]@())
+    $charge = $(if ($null -eq $add) { , @("AddDetail") } else { , @($script:XbApChargeProperties | Where-Object { -not (& $canSet $add.ReturnType $_) }) })
+    return [ordered]@{ supported = ($null -ne $transfer -and $header.Count -eq 0 -and $charge.Count -eq 0)
+        transfer_from = $(if ($null -eq $transfer) { $null } else { [string]$transfer.Arguments[0] }); header_missing = $header; charge_line_missing = $charge }
+}
+
 function Invoke-XbApProbe {
     # Read only: loads the assemblies (no login, no database) and reports.
     $root = [System.IO.Path]::GetFullPath($AcRoot)
@@ -607,10 +783,11 @@ function Invoke-XbApProbe {
         $props = @($script:XbApProbeProperties | Where-Object { $null -ne $type.GetProperty($_) })
         $report.types[$typeName] = [ordered]@{ base_chain = $chain; methods = @($methods | Sort-Object); properties = $props }
         if ($typeName -ceq $script:XbApPiType) {
-            $transfer = Resolve-XbApCall -Type $type -Name "PartialTransfer" -Values (Get-XbApTransferValues -Line $sampleLine)
+            $transfer = Resolve-XbApCall -Type $type -Name "PartialTransfer" -Values (Get-XbApTransferValues -Line $sampleLine -FromDocType "PG")
             & $note "transfer" $transfer
             # The enum value the transfer passes as its first argument.
             $resolved["transfer_from"] = $(if ($null -eq $transfer) { $null } else { [string]$transfer.Arguments[0] })
+            $report["stock"] = Get-XbApStockSupport -PiType $type -SampleLine $sampleLine
             & $note "save" $type.GetMethod("Save", [Type[]]@())
             foreach ($tableName in @("DataTableDetail", "DataTableMaster")) {
                 $property = $type.GetProperty($tableName)
@@ -666,7 +843,7 @@ try {
         if ([string]::IsNullOrWhiteSpace($line)) { throw "bridge_input_missing" }
         try { $raw = $line | ConvertFrom-Json } catch { throw "bridge_request_invalid" }
         $request = ConvertTo-XbApRecord -Raw $raw -Names @("assembly_pins", "payload") -Code "bridge_request_invalid"
-        $payload = ConvertTo-XbApRecord -Raw $request.payload -Names $script:XbApPostKeys -Code "post_request_invalid"
+        $payload = ConvertTo-XbApPostPayload -Raw $request.payload
         Assert-XbApPostRequest -Request $payload
         if (-not (Test-XbApOrdinal ([string]$payload.book) $script:XbApTestBook)) { throw "preview_test_book_only" }
         $session = New-XbApSession -Pins $request.assembly_pins
@@ -683,7 +860,7 @@ try {
     $request = Read-XbApFencedRequest -Fence $FenceId
     $claimPath = Join-Path $ClaimDirectory ($FenceId + ".claim")
     if ($Operation -ceq "post") {
-        $payload = ConvertTo-XbApRecord -Raw $request.Payload -Names $script:XbApPostKeys -Code "post_request_invalid"
+        $payload = ConvertTo-XbApPostPayload -Raw $request.Payload
         Assert-XbApPostRequest -Request $payload
         $session = New-XbApSession -Pins $request.Pins
         $result = Invoke-XbApPost -Session $session -Request $payload -ClaimPath $claimPath

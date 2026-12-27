@@ -5,6 +5,7 @@
   "dry_run": true,
   "from_date": "2027-01-01",
   "max_posts_per_run": 10,
+  "max_stock_posts_per_run": 1,
   "run_budget_seconds": 240,
   "queue_root": "C:\\example\\AP posting",
   "state_root": "C:\\example\\ap-poster-state",
@@ -33,6 +34,16 @@
       "creditor_code": "400-X001",
       "tax_code": "NR",
       "description": "Consignment invoice (auto)"
+    }
+  },
+  "stock_suppliers": {
+    "example-supplier": {
+      "mode": "off",
+      "creditor_code": "400-S001",
+      "from_date": "2027-01-01",
+      "tax_treatment": "none",
+      "freight_item": "X-FREIGHT",
+      "description": "Supplier invoice (auto)"
     }
   }
 }

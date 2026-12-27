@@ -46,7 +46,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Collection, Mapping
 
 _HERE = Path(__file__).resolve().parent
 # Appended, never prepended (same rule as the Core's gateway path): nothing
@@ -191,8 +191,10 @@ def load_config(path: str | Path) -> PollerConfig:
     return parse_config(value)
 
 
-def token_provider(config: PollerConfig, environ: Mapping[str, str], transport: direct.Transport, clock: Callable[[], datetime], *, root: Path | None = None, protector: Any = None) -> Any:
-    """``protector`` replaces Windows DPAPI in offline tests only."""
+def token_provider(config: PollerConfig, environ: Mapping[str, str], transport: direct.Transport, clock: Callable[[], datetime], *, root: Path | None = None, protector: Any = None,
+                   accepted_scopes: Collection[frozenset[str]] = direct.READ_ONLY_SCOPE_SETS) -> Any:
+    """``protector`` replaces Windows DPAPI in offline tests only.
+    ``accepted_scopes``: what the sign-in may answer (read only by default)."""
 
     if config.auth_method == "admin_api_access_token":
         return direct.StaticTokenProvider(environ.get(config.auth_env["token_env"]))
@@ -202,7 +204,7 @@ def token_provider(config: PollerConfig, environ: Mapping[str, str], transport: 
     return direct.ClientCredentialsTokenProvider(
         config.shop_domain, environ.get(config.auth_env["client_id_env"]), environ.get(config.auth_env["client_secret_env"]),
         transport=transport, clock=clock, timeout=config.http_timeout_seconds,
-        cache_protector=cache_protector, cache_path=None if root is None else root / TOKEN_CACHE_FILE,
+        cache_protector=cache_protector, cache_path=None if root is None else root / TOKEN_CACHE_FILE, accepted_scopes=accepted_scopes,
     )
 
 

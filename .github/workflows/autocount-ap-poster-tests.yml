@@ -4,7 +4,7 @@ on:
   pull_request:
     paths:
       # AutoCount AP poster: the engine, its bridge, its runbook and settings template, its task
-      # installer and the pinned-clone check it dot-sources, the status file example, the focused
+      # installer and the pinned-clone check it dot-sources, the status file example, the number spellings, the focused
       # test files, the reviewed login adapter the bridge dot-sources, the exporters' Drive-safe writer the
       # poster imports for its result and status files (with the modules it imports), and this workflow.
       - "autocount-ap-poster/**"
@@ -12,6 +12,7 @@ on:
       - "tests/test_autocount_ap_poster_bridge_ps.py"
       - "tests/test_autocount_ap_poster_installer_ps.py"
       - "tests/fixtures/ap_poster_status.fake.fixture"
+      - "tests/fixtures/stock_bill_number_spellings.fake.fixture"
       - "scripts/install_autocount_ap_poster_task.ps1"
       - "scripts/xb_pinned_clone.ps1"
       - "scripts/ac2_member_gateway_autocount_adapter.ps1"

@@ -7144,20 +7144,30 @@ def linked_member_keys(root: Path, config: SyncConfig, claims: ClaimLinks | None
     return frozenset(keys | set(claims.by_key if claims is not None else ()))
 
 
-def build_read_only_shopify(config: SyncConfig, root: Path, *, environ: Mapping[str, str]) -> SyncShopifyClient:
-    """The sync's Shopify client with every write refused: the session is
-    checked against the scopes the config expects, then its one mutation is
-    switched off for the rest of the process."""
+def _signed_in_shopify(config: SyncConfig, root: Path, *, environ: Mapping[str, str]) -> SyncShopifyClient:
+    """The sync's Shopify client, signed in and its session checked. Only a
+    config that may create customers may sign in with the right to write
+    them (#268 row 140); every other config refuses any write right."""
 
     import xb_shopify_poller as poller
 
     transport = direct.UrllibTransport()
     shopify = SyncShopifyClient(
         create_enabled=config.shopify_create_enabled, shop_domain=config.shopify.shop_domain, api_version=config.shopify.api_version,
-        token_provider=poller.token_provider(config.shopify, environ, transport, dl.utc_now, root=root), transport=transport,
-        timeout=config.http_timeout_seconds,
+        token_provider=poller.token_provider(config.shopify, environ, transport, dl.utc_now, root=root,
+                                             accepted_scopes=direct.CUSTOMER_WRITE_SCOPE_SETS if config.shopify_create_enabled else direct.READ_ONLY_SCOPE_SETS),
+        transport=transport, timeout=config.http_timeout_seconds,
     )
     shopify.verify_session(store_gid=config.shopify.store_gid)
+    return shopify
+
+
+def build_read_only_shopify(config: SyncConfig, root: Path, *, environ: Mapping[str, str]) -> SyncShopifyClient:
+    """The sync's Shopify client with every write refused: the session is
+    checked against the scopes the config expects, then its one mutation is
+    switched off for the rest of the process."""
+
+    shopify = _signed_in_shopify(config, root, environ=environ)
     shopify.create_enabled = False
     return shopify
 
@@ -7177,15 +7187,7 @@ def _state_root(config: SyncConfig) -> Path:
 
 
 def build_real_engine(config: SyncConfig, ledger: SyncLedger, *, environ: Mapping[str, str]) -> SyncEngine:
-    import xb_shopify_poller as poller
-
-    transport = direct.UrllibTransport()
-    shopify = SyncShopifyClient(
-        create_enabled=config.shopify_create_enabled, shop_domain=config.shopify.shop_domain, api_version=config.shopify.api_version,
-        token_provider=poller.token_provider(config.shopify, environ, transport, dl.utc_now, root=ledger.root), transport=transport,
-        timeout=config.http_timeout_seconds,
-    )
-    shopify.verify_session(store_gid=config.shopify.store_gid)
+    shopify = _signed_in_shopify(config, ledger.root, environ=environ)
     return SyncEngine(ledger, config, shopify=shopify, ac2=build_ac2_client(config, ledger.root, environ=environ))
 
 
