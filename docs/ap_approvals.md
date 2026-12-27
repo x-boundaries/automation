@@ -633,7 +633,8 @@ sends supplier bills yet. Save Queue File was updated on 27 Dec 2026.
 declared one the caller does not send. The start step now declares the six fields only a bill sends (`kind`, `sender`, `reg_no`,
 `printed_supplier`, `currency`, `check_flags`), and `Validate Row Request` takes `null` for not sent. **The two go live in the same
 `PUT`:** with only the start step new, every consignment invoice is refused (`AP_ROW_KEYS`); with only the check new, every bill is
-refused. Build the new version from the merged export, never from a copy prepared before this change.
+refused. Build the new version from the merged export, never from a copy prepared before this change. n8n also hands on every other
+field of the caller's item, so a field there with one of the 20 names reaches Add Row even when it is not mapped.
 
 | What | Steps |
 | --- | --- |

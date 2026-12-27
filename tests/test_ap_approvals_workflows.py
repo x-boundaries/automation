@@ -3231,11 +3231,13 @@ class CalledFieldsTests(unittest.TestCase):
         inputs = self.sent(CONSIGN, "Add Approval Row")
         request = dict(zip(inputs, evaluate(list(inputs.values()), planned, {})))
         self.assertEqual(planned["approval_request"], request)
-        valid = validate_row(request)["output"][0]["json"]
+        # n8n hands on the caller's whole item with the mapped fields on top (GenericFunctions.ts, getWorkflowInputValues, at
+        # n8n@3.6.4): a field of the item with a declared name, such as `currency`, would reach Add Row although nobody mapped it.
+        valid = validate_row({**planned, **request})["output"][0]["json"]
         self.assertTrue(valid["valid"], valid)
-        # What Add Row made of this request when its start step declared the fourteen consignment fields only.
+        # The same answer as for the mapped fields alone.
         (before,) = run_items(ADD, "Validate Row Request", [], {"Approval Settings": [j(ADD_SETTINGS)],
-                                                               "When Called By Another Workflow": [j(request)]})["output"]
+                                                               "When Called By Another Workflow": [j(as_called(ADD, request))]})["output"]
         self.assertEqual(before["json"], valid)
         self.assertEqual(("consignment_pi", "xb.ap_posting.pending.v1", None), (valid["kind"], valid["pending_schema"], valid["bill"]))
         look = validate_row(dict(request, check_result="LOOK_ONLY", lines=[]))["output"][0]["json"]
