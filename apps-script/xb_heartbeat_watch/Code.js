@@ -536,7 +536,7 @@ function xbAlertParts(opts) {
     return m && m[1].replace(/\([^)]*\)/g, ' ').trim().split(/ +/).length <= most ? m : null;
   };
   const isBullet = (line) => /^ *- +\S/.test(line);
-  const endsOnValue = (line) => /: [^:]*[\d/][^:]*$/.test((CODE_LINE.exec(line) || labelOf(line) || ['', '', line])[2]);
+  const endsOnValue = (line) => /: (?:[^:]*\/[^:]*|[^:]*\d[^\s:]*)$/.test((CODE_LINE.exec(line) || labelOf(line) || ['', '', line])[2]);
   const lines = [];
   for (const line of opts.lines.map(String)) {
     const last = lines.length ? lines[lines.length - 1] : '';

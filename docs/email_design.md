@@ -74,7 +74,9 @@ n8n runs Code steps in a separate task runner. When that is busy or down, n8n do
 
 ## When Gmail cannot be reached
 
-Both senders try again only when **no connection to Gmail was made**, because then nothing can have been sent (from steps D7 and D8 on). Every other failure is final, so an email never goes twice.
+Both senders try again only when **no connection to Gmail was made**, because then nothing can have been sent (from steps D7 and D8 on). Every other failure is final, so one call never sends an email twice.
+
+**An email can still come twice after `no_answer`:** Gmail may have taken it, but the caller hears `send_failed` and may call again later. That was so before the second try too. For an alert, twice is better than never.
 
 | What happened | Reason in the log | Tried again |
 | --- | --- | --- |
@@ -83,8 +85,8 @@ Both senders try again only when **no connection to Gmail was made**, because th
 | Gmail refused it | `http_<status>` | No |
 | Anything else | `gmail_error` | No |
 
-- **How long it waits:** 2 seconds each time, and only in the first 4 seconds, because the server jobs that wait for an answer give up after 10. The heartbeat and the daily health email wait 30 seconds each time: nobody waits for those.
-- **How n8n tells them apart:** the send step hands on n8n's error object. Its `httpCode` holds the network code (`ENOTFOUND`, `EAI_AGAIN`, `ECONNREFUSED`, ...) when no answer came, else the HTTP status. Read in the source of n8n 2.48.5: `HttpRequestV3.node.ts`, `legacy-request.ts` and `node-api.error.ts`. Check it again when n8n gets a new main version.
+- **How long it waits:** 2 seconds each time, and only in the first 4 seconds, because the server jobs that wait for an answer give up after 10 (`timeout_seconds` in their settings; keep it at 10 or more). The heartbeat and the daily health email wait 30 seconds each time: nobody waits for those.
+- **How n8n tells them apart:** the send step hands on n8n's error object. Its `httpCode` holds the network code (`ENOTFOUND`, `EAI_AGAIN`, `ECONNREFUSED`, ...) when no answer came, else the HTTP status. Read in the source of n8n 3.6.4, the live version: `HttpRequestV3.node.ts`, `legacy-request.ts` and `node-api.error.ts`. Check it again when n8n gets a new main version.
 - **Leave the send step's own "Retry On Fail" off:** it repeats on every error, also after a timeout.
 
 `tests/test_email_sender_whole_runs.py` plays each kind of failure through both workflows.
@@ -111,20 +113,28 @@ Avoid 07:00 to 09:30 and the quarter hours. Use the local API only, and keep eve
 
 **Lost:** the 07:00 heartbeat of 27 Dec 2026. The send failed within 0.1 seconds, most likely at the name lookup: Windows had no free network port in that second. D7 is the answer to it.
 
-**Done, 26 Dec 2026, evening: the plain email when a step cannot run, the words for vague codes, dates and amounts on one line.** Both live workflows equal the merged export, apart from the values set at import (checked 27 Dec 2026).
+**Done, 26 Dec 2026, evening: the plain email when a step cannot run, the words for vague codes, dates and amounts on one line.** Both live workflows equal the merged export, apart from the values set at import and the setting `binaryMode` of the alert sender (checked 27 Dec 2026).
 
 - [x] **D4, `XB Ops Alert Email`:** 17:48. It also accepts the marketplace job's `NET-SALES` alerts since then.
 - [x] **D5, `XB Accounts Notice Email`:** 17:54. It also accepts the weekly restock email since then, in test only: `RESTOCK_WEEKLY` is not in `live_kinds`.
 
-**Next: a second try when no connection to Gmail was made, and a folder path that ends where it ends.** Do D7 and check it before D8. No calling workflow or server job changes.
+**Next: a second try when no connection to Gmail was made, and a folder path that ends where it ends.** Do D7 and check it before D8. No calling workflow changes.
+
+- [ ] **Before D7, the callers' time limits:** read `timeout_seconds` (the number only) in the live settings of each server job below that is switched on. Read only.
+  - **On the AutoCount server:** the stock export (`alert`), the AR/AP export (`alert`, `summary`, `reminder`), the sales extract (`alert`), the member discount check (`alert`), the XT till status (`alert`), the member sync (`send`, in its daily summary and its error alert).
+  - **On the server PC:** the daily health check, the sales reports, the stock issue and restock emails (`send`), the marketplace job (`email`).
+  - **Pass:** every one is 10 or more. With less, a job can give up while the second try still goes out, and the same alert can come twice. Then set that job to 10 first, as a step of its own with its own OK.
 
 - [ ] **D7, `XB Ops Alert Email`:**
   1. **Back up:** full GET, its sha256, `active`, `versionId` and `activeVersionId`.
-  2. **Drift check:** compare it step by step with the export at `2a2ed83`. Only the recipient (in **Render Email** and **Choose Message**), the table id and the Gmail credential may differ. Anything else stops the step.
-  3. **Prepare:** the merged export with the live values put in: the table id in the four Data Table steps, the credential on **Send Alert Email**, and the recipient in **Render Email** (`RECIPIENT`) and **Choose Message** (`To:`). Compare each with the backup by sha256. No `REPLACE_WITH_` may be left outside the notes.
-  4. **Try the fault on a copy first:** import the prepared workflow as `XB Ops Alert Email - Trial`, not published. In the copy change the address in **Send Alert Email** to `https://gmail.invalid/` and switch **Log Send Failed** off. Keep the credential, so the copy takes the same way as a real send. No email and no token can leave it: a name that ends in `.invalid` never exists, so no connection is made. Run it once from the editor with a made-up alert (for example `COURIER`, `WARN`, key `trial:1`). Pass: **Send Alert Email** ran three times, **Wait Before Next Try** twice, the last answer is `send_failed` with `no_connection`, and the run took under 10 seconds. Then archive the copy.
-  5. **Change:** `PUT` only if `versionId` is still the same, then `POST .../activate`.
-  6. **Read back:** `active` is true, `activeVersionId` equals the new `versionId`, and the live workflow equals the prepared one. New: **Try Sending Again**, **Wait Before Next Try**. Changed: **Classify Send Error**, **Render Email** (the drawing code) and the notes.
+  2. **Drift check:** compare it step by step with the export at `2a2ed83`. Only the recipient (in **Render Email** and **Choose Message**), the table id and the Gmail credential may differ. The live workflow setting `binaryMode` (`separate`), which the export does not have, is expected too. Anything else stops the step.
+  3. **Prepare:** the merged export with the live values put in: the setting `binaryMode`, the table id in the four Data Table steps, the credential on **Send Alert Email**, and the recipient in **Render Email** (`RECIPIENT`) and **Choose Message** (`To:`). Compare each with the backup by sha256. No `REPLACE_WITH_` may be left outside the notes.
+  4. **Try the fault on a copy first:** import the prepared workflow as `XB Ops Alert Email - Trial`, not published. In the copy change the address in **Send Alert Email** to `https://gmail.invalid/` and switch **Log Send Failed** off. Keep the credential, so the copy takes the same way as a real send. No email and no token can leave it: a name that ends in `.invalid` never exists, so no connection is made. Pick the copy by its id, because an older archived one has the same name. Run it twice from the editor, with made-up alerts:
+     - **As a server job:** `COURIER`, `WARN`, key `trial:1`. It ends in under 10 seconds.
+     - **As the heartbeat:** `HEALTH`, `INFO`, key `heartbeat`, short `OK <today as YYYY-MM-DD>`, one line, no report. It takes about a minute.
+     - **Pass, both times:** **Send Alert Email** ran three times, **Wait Before Next Try** twice, and the last answer is `send_failed` with `no_connection`. Then archive the copy.
+  5. **Change:** `PUT` only if `versionId` is still the same, then `POST .../activate` at once: in n8n 3.6.4 the `PUT` alone already goes live.
+  6. **Read back:** `active` is true, `activeVersionId` equals the new `versionId`, and the live workflow equals the prepared one. New: **Try Sending Again**, **Wait Before Next Try**. Changed: **Classify Send Error**, **Render Email** (the drawing code) and the notes. `binaryMode` is still `separate`.
   7. **Proof:** run `XB Heartbeat` once by hand. One email arrives in the usual look, and `xb_alert_email_log` has one new `sent` row with an empty code. The next morning, look for the 07:00 email itself, by its time.
 - [ ] **D8, `XB Accounts Notice Email`:** parts 1, 2, 3, 5 and 6 as in D7, without a trial: the same steps decide there.
   - **Prepare:** every value of **Notice Settings** stays as it is live. The table id goes into five Data Table steps, the credential on **Send Notice Email**.

@@ -366,7 +366,7 @@ class AccountsNoticeEmailShapeTests(unittest.TestCase):
         self.assertEqual(reachable(edges, "Log Not Handled"), {"Return Internal Error"})
         # Gmail is reached only through the decision's "send" branch, then Render Email; again only after "no connection".
         self.assertEqual([(s, i) for s, i, t in edges if t == RENDER], [("Send It", 0)])
-        self.assertEqual([(s, i) for s, i, t in edges if t == GMAIL], [("Email Was Written", 0), ("Wait Before Next Try", 0)])
+        self.assertEqual({(s, i) for s, i, t in edges if t == GMAIL}, {("Email Was Written", 0), ("Wait Before Next Try", 0)})
         send_it = self.nodes["Send It"]["parameters"]["conditions"]["conditions"]
         self.assertEqual([(c["leftValue"], c["rightValue"]) for c in send_it], [("={{ $json.send === true }}", True)])
         valid = self.nodes["Request Is Valid"]["parameters"]["conditions"]["conditions"]

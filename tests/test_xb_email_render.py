@@ -404,7 +404,9 @@ class EmailRenderTests(unittest.TestCase):
         for path in ("2027/Example Unit", "Bills/2027", "2027"):
             with self.subTest(path=path):
                 self.assertEqual(rows(todo + path, after), [("What to do", todo[len("What to do: m"):].join(["M", path])), ("Details", after)])
-        # A sentence a caller wrapped still goes on, also when the next line starts with a name.
+        # A sentence a caller wrapped still goes on, also when the next line starts with a name and a number came before.
+        first, rest = "The check stopped at 08:01: 3 of the bills could not be read by the", "Example Brand reader. Nothing was filed."
+        self.assertEqual(rows(first, rest), [("Details", first + " " + rest)])
         long = "What to do: open the failed execution in n8n, fix the cause and then run it again from"
         self.assertEqual(rows(long, "Intake Settings."), [("What to do", "O" + long[len("What to do: o"):] + " Intake Settings.")])
 

@@ -307,6 +307,7 @@ class SendAgainTests(SenderCase):
                 (got,) = play([call(gmail=["ENOTFOUND", "ECONNRESET", ""])])
                 self.assertEqual((len(got["emails"]), got["tries"], got["waits"]), (1, 2, waits[:1]))
                 self.assertEqual(got["answer"], failed("no_answer"))
+                self.assertEqual([(one["outcome"], one["code"]) for one in got["new_rows"]], [("send_failed", "no_answer")])
 
     def test_the_caller_has_its_answer_within_ten_seconds(self):
         # The server jobs that call a webhook give up after 10 seconds. One that gave up would ask for the same alert again

@@ -297,7 +297,7 @@ Exactly `{ outcome, reason }`. It never throws to the caller.
 | `send_failed` | `NOTICE_INTERNAL` (a Code step gave no result: it stopped on an error, or n8n could not run it; nothing was sent, and the log has a row) | retry later |
 | `rejected` | a `NOTICE_*` code above | a caller bug; retrying does not help |
 
-The send has no automatic retry: a retry after a timeout can send twice.
+The sender tries again by itself only when no connection to Gmail was made ([how](email_design.md#when-gmail-cannot-be-reached)). After `no_answer` it does not. When the caller then calls again, staff can get the notice twice, because Gmail may have taken the first one.
 
 ### Log
 

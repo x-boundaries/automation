@@ -17,7 +17,7 @@ const copy = (value) => JSON.parse(JSON.stringify(value));
 const FOLDER = 'application/vnd.google-apps.folder';
 class RunnerFails extends Error {}
 // No usable answer from a server. n8n puts the whole error object on the error output of an HTTP Request step, not only
-// its text: httpCode is the network code when no answer came, else the HTTP status as text (n8n 2.48.5,
+// its text: httpCode is the network code when no answer came, else the HTTP status as text (n8n 3.6.4,
 // HttpRequestV3.node.ts and node-api.error.ts).
 class RequestFails extends Error {
   constructor(given) { super(given.message); this.given = given; }
