@@ -534,6 +534,15 @@ class NothingTwice(Nights):
                 self.assertEqual({i["code"]: (i["units"], i["net"]) for i in october["items"]}, {OTHER: (1, 5000)})
                 self.assertEqual((november[0]["cents"], state["left"]), (10000, ["#1020"]))
 
+    def test_last_nights_list_sees_a_correction_without_an_item(self):
+        """Its money is not in the orders file, but the document is. Without this the fifty of #1001 would count twice."""
+        self.night()
+        self.booked.append(self.row("IV", "DN-1001", "2026-11-28", "#1001", item_code="NO-ITEM-CODE", item_description="Correction", item_group="", qty="0", cost="0", subtotal="50.00"))
+        self.night("2026-12-02", check=False)
+        state, tile = self.hub({"fn": "state"}, {"fn": "tile", "month": "2026-11"}, today="2026-12-02", early=True)
+        self.assertEqual(state["left"], ["#1001", "#1003"])
+        self.assertEqual(tile[0]["cents"], self.in_month("2026-11"), "the fifty is there once")
+
     def test_a_list_of_a_later_night_adds_no_day_that_the_files_do_not_have(self):
         self.only_a_quiet_order()
         self.shop.order("#1021", "2026-11-19", product(ITEM, 1, 7000))
