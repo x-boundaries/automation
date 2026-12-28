@@ -21,7 +21,7 @@
 })(typeof self !== "undefined" ? self : this, function (HM) {
   "use strict";
   var SCHEMA = "xb.shopify_differences.v1", CHANNEL = "shopify", OLDEST_DAYS = 3, LINE = ["day", "item_code", "units", "net_sale", "cost"];
-  var NO_CODE = "No code in Shopify";
+  var NO_CODE = "No code in Shopify", NO_NAME = "Not in the item list";
   // The two fields a row of the per-item file gets: the place of its order in the list (from 1; 0 for AutoCount's own rows), and whether AutoCount has no cost for the item.
   var ORDER_FIELD = "shopify_order", NO_COST_FIELD = "shopify_no_cost";
   var WHY = { refund_twice: "Refund taken off twice", replacement_not_invoiced: "Exchanged item never invoiced", credit_note_at_list_price: "Credit note at the price before the discount",
@@ -117,7 +117,7 @@
     function item(name) {
       name = name.trim() || NO_CODE;
       var k = name.toUpperCase(), known = (index && index.byCode[k]) || {};
-      if (at[k] === undefined) { at[k] = items.length; items.push(days.item_fields.map(function (f) { return f === "code" ? name : known[f] || ""; })); }
+      if (at[k] === undefined) { at[k] = items.length; items.push(days.item_fields.map(function (f) { return f === "code" ? name : known[f] || (f === "description" && index ? NO_NAME : ""); })); }
       return at[k];
     }
     l.orders.forEach(function (o, n) {

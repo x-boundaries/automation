@@ -204,6 +204,8 @@ class ShopifysOwnFigure(Nights):
         new = next(i for i in view["items"] if i["code"] == "ZZ-NEW")
         self.assertEqual((new["description"], new["brand"], new["net"], new["cost"], new["margin"], new["without"]), ("Made-up new coat", "ZZ ALPHA", 12000, None, None, True))
         self.assertIn("No cost", page)
+        unknown = next(i for i in self.hub({"fn": "view", "month": "2026-11"}, index={"byCode": {}})[0]["items"] if i["code"] == "ZZ-NEW")
+        self.assertEqual(unknown["description"], "Not in the item list")
         for said in (page, " ".join(basis["more"])):
             self.assertIn("No cost in AutoCount for 1 item, S$120.00 of sales: ZZ-NEW.", said)
 
@@ -334,7 +336,13 @@ class WhenTheListCannotBeUsed(Nights):
             "failed": ("failed", {}, "The nightly check against Shopify could not be loaded. Shopify uses AutoCount's sales until it is."),
             "old": ("made", {"today": "2026-12-05"}, "Shopify was last checked up to 30 Nov 2026, too long ago to use. Shopify uses AutoCount's sales until there is a new check."),
         }
-        faults = {"another schema": lambda r: r.update(schema="xb.shopify_differences.v9"), "a cent more": lambda r: first(r)["lines"][0].__setitem__(3, first(r)["lines"][0][3] + 1), "a line lost": lambda r: first(r)["lines"].pop(),
+
+        def two_orders(raw):
+            """A cent more on one order and a cent less on another: the month still adds up."""
+            line = {o["order"]: o["lines"][-1] for o in raw["orders"]}
+            line["#1001"][3] += 1
+            line["#1005"][3] -= 1
+        faults = {"a cent in the wrong order": two_orders, "another schema": lambda r: r.update(schema="xb.shopify_differences.v9"), "a cent more": lambda r: first(r)["lines"][0].__setitem__(3, first(r)["lines"][0][3] + 1), "a line lost": lambda r: first(r)["lines"].pop(),
                   "an order lost": lambda r: r["orders"].pop(), "an order twice": lambda r: r["orders"].append(copy.deepcopy(first(r))), "half a cent": lambda r: first(r)["lines"][0].__setitem__(3, .5), "a day after the last": lambda r: first(r)["lines"][0].__setitem__(0, 9999),
                   "no months": lambda r: r.pop("months"), "a month that does not add up": lambda r: r["months"]["2026-11"].update(shopify=1), "no fields": lambda r: r.pop("line_fields"), "no orders": lambda r: r.pop("orders"), "a cost in words": lambda r: first(r)["lines"][0].__setitem__(4, "x"),
                   "no day of the files": lambda r: r.pop("autocount_as_of"), "a list": lambda r: r.clear()}
