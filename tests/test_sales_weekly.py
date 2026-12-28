@@ -18,9 +18,11 @@ import os
 import random
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from collections import defaultdict
 from datetime import date, datetime, timedelta
@@ -37,6 +39,7 @@ for folder in (ROOT, SCRIPTS):
 import marketplace_order_sales as mos  # noqa: E402
 import sales_weekly as sw  # noqa: E402
 from tests.test_hub_brands import MadeUp, ex_gst  # noqa: E402
+from tests.test_marketplace_order_sales import hub  # noqa: E402
 
 BUILDER = SCRIPTS / "sales_margin_build.py"
 BUILDER_SETTINGS = ROOT / "config" / "sales_margin.example.json"
@@ -340,10 +343,12 @@ def fake_cred(target):
 
 
 class Base(unittest.TestCase):
+    MADE_UP = Fake
+
     @classmethod
     def setUpClass(cls):
         cls.build_dir = Path(tempfile.mkdtemp())
-        cls.rows = Fake().build()
+        cls.rows = cls.MADE_UP().build()
         by_month = defaultdict(list)
         for r in cls.rows:
             by_month[r["doc_date"][:7]].append(r)
@@ -1182,6 +1187,23 @@ class ReadTargetsTests(unittest.TestCase):
         sheet = Sheet(good)
         self.assertEqual((self.read(sheet, no_secret).problem, sheet.calls), ("secret_unavailable", []))
 
+    def test_an_answer_that_is_no_http_is_a_fault_like_any_other(self):
+        listener = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(listener.close)
+
+        def answer():
+            for _ in range(sw.TARGET_TRIES):
+                with listener.accept()[0] as call:
+                    call.recv(65536)
+                    call.sendall(b"not http at all\r\n\r\n")
+
+        server = threading.Thread(target=answer, daemon=True)
+        server.start()
+        hook = dict(TARGETS, webhook_url="http://127.0.0.1:%d/webhook/fake" % listener.getsockname()[1], timeout_seconds=5)
+        book = sw.read_targets(hook, self.RUN_ID, NOW, cred_reader=fake_cred, wait=lambda s: None)
+        server.join(5)
+        self.assertEqual((server.is_alive(), book.problem, book.total("2026-12")), (False, "no_answer", None))
+
     def test_an_empty_sheet_is_no_fault(self):
         book = self.read(Sheet())
         self.assertEqual((book.problem, book.total("2026-12")), (None, None))
@@ -1972,6 +1994,88 @@ class SiteGiantTests(Base):
         self.assertEqual(self.summary["sources"], {"shopee_lazada": "sitegiant", "targets": "read"})
         record = json.loads((self.f.record / "sales_weekly_2026-12-06.json").read_text(encoding="utf-8"))
         self.assertEqual(record["sources"], self.summary["sources"])
+
+
+class AwkwardOrders(Fake):
+    """The made-up shop and seven orders with a document that lacks the marketplace number, comes early or comes late."""
+
+    ORDERS = (  # AutoCount's order number, marketplace number, day, amount; a fee has no goods
+        ("900001", "IN-FILE", date(2026, 11, 10), 100), ("900001", "", date(2026, 11, 14), -40),
+        ("900002", "NOT-IN-FILE", date(2026, 11, 10), 80), ("900002", "", date(2026, 11, 16), -30),
+        ("900003", "FEE-FIRST", date(2026, 11, 11), "fee"), ("900003", "FEE-FIRST", date(2026, 11, 13), 50),
+        ("900004", "", date(2026, 11, 17), 70), ("900004", "IN-FILE-TOO", date(2026, 11, 18), -20),
+        ("900005", "NEXT-MONTH", date(2026, 11, 25), 90), ("900005", "", date(2026, 12, 3), -10),
+        ("900006", "BACK-TODAY", date(2026, 12, 5), 60), ("900006", "BACK-TODAY", date(2026, 12, 7), -60),
+        ("900007", "SOLD-TODAY", date(2026, 12, 7), 45))
+
+    def build(self):
+        super().build()
+        for order, number, day, amount in self.ORDERS:
+            kind = "CN" if amount != "fee" and amount < 0 else "IV"
+            at = {"location": "FAKE-LOC-MKT", "order_id": order, "mp_order_id": number}
+            if amount == "fee":
+                self.add(kind, self.doc(kind), day, "FAKE-DEBTOR-SHOPEE", "ZF001", "Commission Fee", "FAKE-FEE-GROUP", 1, "-3.00", **at)
+            else:
+                self.add(kind, self.doc(kind), day, "FAKE-DEBTOR-SHOPEE", "ZP001", "ZZ_000001_Fake Item 1", "FAKE-STOCK",
+                         -1 if kind == "CN" else 1, "%d.00" % amount, cost="5.00", **at)
+        # A Lazada order with nothing but a fee: AutoCount knows an order of November that SiteGiant's file lacks.
+        self.add("IV", self.doc("IV"), date(2026, 11, 20), "FAKE-DEBTOR-LAZADA", "ZF001", "Commission Fee", "FAKE-FEE-GROUP", 1,
+                 "-1.00", location="FAKE-LOC-MKT", order_id="900008", mp_order_id="FEE-ONLY")
+        return self.rows
+
+
+class SameOrdersAsTheHubTests(Base):
+    """One order, one key: the email groups and dates AutoCount's documents as the feed and the Hub do. The nightly builder
+    makes the files; the Hub's own code reads the same ones (#292 row 197, review finding L1)."""
+
+    MADE_UP = AwkwardOrders
+
+    def setUp(self):
+        super().setUp()
+        maker = SiteGiantTests()
+        maker.f, maker.rows = self.f, self.rows
+        site = {k: (day, round(net * 109), code) for k, (day, net, code) in maker.orders().items()
+                if day[:7] == "2026-11" and k[1][:6] == "FAKEMP"}
+        site["Shopee", "IN-FILE"] = ("2026-11-10", 100 * 109, "ZP001")
+        site["Shopee", "IN-FILE-TOO"] = ("2026-11-17", 70 * 109, "ZP001")
+        maker.write_file(site)
+        self.net = maker.net
+        for month in self.net["months"]:   # so that only an order from AutoCount can keep November open
+            month["open"], month["figure"][1], month["days"][0][2] = 0, "Confirmed", "Confirmed"
+            for order in month["orders"]:
+                order[3], order[5] = "Confirmed", ""
+        (self.f.finance / mos.FILE).write_text(json.dumps(self.net), encoding="utf-8")
+        self.snap = self.snapshot()
+        self.market, problem = sw.read_market(self.f.settings(sitegiant=True), self.snap)
+        self.assertIsNone(problem)
+
+    def test_each_awkward_order_counts_once_on_the_day_of_its_first_document(self):
+        ours = {"IN-FILE", "NOT-IN-FILE", "FEE-FIRST", "IN-FILE-TOO", "NEXT-MONTH", "BACK-TODAY", "SOLD-TODAY"}
+        got = {(o.number, o.source, o.day.isoformat(), sum(cents for _, cents in o.items) // 100)
+               for o in self.market.orders if o.number in ours or o.number.startswith("9000")}
+        self.assertEqual(got, {
+            ("IN-FILE", mos.SITEGIANT, "2026-11-10", 100),        # its credit note without the number is not taken off again
+            ("NOT-IN-FILE", mos.AUTOCOUNT, "2026-11-10", 50),     # and here it comes off on the day of the order
+            ("FEE-FIRST", mos.AUTOCOUNT, "2026-11-11", 50),
+            ("IN-FILE-TOO", mos.SITEGIANT, "2026-11-17", 70),
+            ("900004", mos.AUTOCOUNT, "2026-11-17", 50),          # the first document has no number, so the Hub does not join them either
+            ("NEXT-MONTH", mos.AUTOCOUNT, "2026-11-25", 90),
+            ("900005", mos.AUTOCOUNT, "2026-12-03", -10),         # nor across months
+            ("BACK-TODAY", mos.AUTOCOUNT, "2026-12-05", 60)})     # 7 Dec is not over: its documents wait
+
+    def test_every_day_and_every_months_word_is_the_hubs(self):
+        feed = json.loads((self.f.finance / "sales_margin_feed.json").read_text(encoding="utf-8"))
+        days = json.loads(gzip.decompress((self.f.finance / "sales_item_days.json.gz").read_bytes()))
+        (theirs,) = hub({"days": days, "feed": feed, "net": self.net, "states": True, "cut": True})
+        self.assertEqual((theirs["on"], theirs["loose"]), (True, {k: 0 for k in theirs["loose"]}))
+        by_day = defaultdict(int)
+        for key, cents in theirs["nets"].items():
+            by_day[tuple(key.split("|")[:2])] += cents
+        for platform in mos.PLATFORMS:
+            for n in range((WEEK_END - DATA_FROM).days + 1):
+                day = DATA_FROM + timedelta(days=n)
+                self.assertEqual(self.market.net(platform, day, day), by_day[platform, day.isoformat()], (platform, day))
+        self.assertEqual({month: self.market.states(month, word) for month, word in self.snap.month_status.items()}, theirs["state"])
 
 
 class TargetRunTests(Base):

@@ -26,9 +26,10 @@ DATA_FROM, LAST = date(2026, 8, 1), date(2026, 11, 10)
 
 # The Hub's answer: whether it uses the file, the net of every order, day and item, and the word of each month.
 HUB = r"""
-const D = process.argv[1], HM = require(D + '/hub/hub_metrics.js'), M = require(D + '/hub/hub_marketplace.js'), F = require(D + '/hub/hub_figures.js');
+const D = process.argv[1], HM = require(D + '/hub/hub_metrics.js'), M = require(D + '/hub/hub_marketplace.js'), F = require(D + '/hub/hub_figures.js'), FD = require(D + '/hub/hub_finished.js');
 const jobs = JSON.parse(require('fs').readFileSync(0, 'utf8'));
 process.stdout.write(JSON.stringify(jobs.map((job) => {
+  if (job.cut) Object.assign(job, FD.cut(job.feed, job.days));   // as the page does with the nightly files
   let read;
   try { read = M.items(job.net, M.parse(job.net)); } catch (e) { return { on: false }; }
   const sh = M.shared(job.days, job.feed, read);

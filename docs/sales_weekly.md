@@ -136,7 +136,7 @@ With `"marketplace_from_sitegiant": true`, both All channels emails take Shopee 
 - **Said in the email:** `Not in SiteGiant's file of 26 Dec yet, so from AutoCount: 146 orders of Dec 2026, all of Aug 2026.` (made-up numbers). The file is read about once a week and leaves out an order that still waits for its amounts, so orders of the last weeks are usually in this line.
 - **An old file** (over 8 days) is still used, as on the Hub, and the line starts with `SiteGiant's file of 14 Dec is late.`
 - **No file, or one that fails its checks:** all of Shopee and Lazada comes from AutoCount, and the email says so.
-- **What changes against AutoCount's figures:** a return comes off on the day of its order, not on the day of the credit note. So the newest weeks can still fall, and `Last week's figure was revised` shows up more often. The months that can still change are named as before.
+- **What changes against AutoCount's figures:** a return comes off on the day of its order, not on the day of the credit note. So the newest weeks can still fall, and `Last week's figure was revised` shows up more often. The months that can still change are named as before. A credit note without the marketplace order number stays with its order when both are of one month. In a later month it counts on its own, as on the Hub, so the number belongs on every credit note.
 - **Where:** every table and tile, By brand too (by the item sold; an item code AutoCount does not know is under `Brand missing in AutoCount`). The checks above still run on AutoCount's own lines first.
 - **Not together with `channel_emails`:** the Marketplace email splits AutoCount's invoices, fees and vouchers, so one week would have two figures. The settings check refuses the pair.
 

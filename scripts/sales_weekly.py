@@ -795,18 +795,20 @@ def _in_cents(value):
 
 
 def _autocount_orders(snap):
-    """The marketplace lines without fees as marketplace_order_sales wants them: each product line with its part of the
-    vouchers, and what is left of the document on no item."""
-    out, left = [], defaultdict(int)
-    for l in snap.lines["marketplace"]:
-        if l.kind == "fee":
-            continue
-        at = (l.platform, l.mp_order_id or l.order_id or l.doc_no, l.doc_date)
-        left[at] += _in_cents(l.subtotal)
+    """The marketplace documents as marketplace_order_sales wants them: each product line with its part of the vouchers,
+    and what is left of the document on no item. A document with fees only has 0 there: it still dates its order.
+
+    One order, one key, as in the feed the Hub reads (_orders in sales_margin_build.py): the documents an order has in one
+    month go under the marketplace number of the first one, so a credit note without that number stays with its order."""
+    first, out, left = {}, [], defaultdict(int)
+    for l in sorted(snap.lines["marketplace"], key=lambda l: (l.doc_date, l.doc_no)):
+        head = first.setdefault((l.order_id or l.doc_no, l.doc_date.strftime("%Y-%m")), l)
+        at = (head.platform, head.mp_order_id or l.order_id or l.doc_no, l.doc_date)
+        left[at] += 0 if l.kind == "fee" else _in_cents(l.subtotal)
         if l.net_subtotal is not None:
             left[at] -= _in_cents(l.net_subtotal)
             out.append(mos.AutoCountLine(*at, l.item_code, _in_cents(l.net_subtotal)))
-    return out + [mos.AutoCountLine(*at, None, v) for at, v in left.items() if v]
+    return out + [mos.AutoCountLine(*at, None, v) for at, v in left.items()]
 
 
 def read_market(settings, snap):

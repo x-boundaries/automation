@@ -184,7 +184,7 @@ def read(raw):
 class MarketSales:
     """Every Shopee and Lazada order once: SiteGiant's figure where the file holds the order, else AutoCount's.
 
-    autocount: the AutoCountLine of every marketplace document, fees left out. last: the last finished day; an order or a
+    autocount: the AutoCountLine of every marketplace document, without its fees. last: the last finished day; an order or a
     document after it waits for the next files, as on the Hub."""
 
     def __init__(self, block, autocount, data_from, last):
