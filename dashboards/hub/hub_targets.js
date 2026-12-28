@@ -33,8 +33,8 @@
   var LOOKS_FIRST = " What you typed is still here. Select Check and save again in a minute: the page then looks first whether it is in the Sheet.";
 
   // Where the sales beside a target come from. The emails' sentence stands only here: the page and Ask Claude both show it.
-  var EMAILS = "The sales emails count them from AutoCount for now, so their share of a target can differ.";
-  var SALES_FROM = "The Hub counts Shopee and Lazada from SiteGiant. " + EMAILS;
+  var EMAILS = "The sales emails count Shopee and Lazada from AutoCount for now, so their share of a target can differ.";
+  var SALES_FROM = "The Hub counts Shopee and Lazada from SiteGiant. Orders that SiteGiant's file does not have yet count from AutoCount. " + EMAILS;
 
   function has(o, k) { return Object.prototype.hasOwnProperty.call(o, k); }
   function ymOf(y, m) { return y + "-" + (m < 10 ? "0" : "") + m; }
@@ -147,6 +147,7 @@
 
   /* desk(env): env = { sheet: { read() -> promise of the rows, add(rows) -> promise }, me() the person's Claude ID, may() may they edit,
    *   now() "2027-02-10T15:00:00+08:00", newId(), later(f, ms), changed() draw again, saved(book) }
+   * state.book: the newest rows read, also while the boxes are open. state.seen: the rows that the open boxes started from.
    * state.mode: look | opening | edit | check (the list before a save) | saving | conflict (somebody else changed a box). */
   function desk(env) {
     var s = {}, turn = 0;
@@ -240,7 +241,10 @@
         return;
       }
       if (gone()) return;
+      s.book = fresh;
       if (fresh.gap) { to("edit"); gapped(fresh); env.changed(); return; }
+      // A box that holds the figure it started with is no change of this person: it never goes over somebody else's new figure.
+      Object.keys(s.edits).forEach(function (k) { if (box(s.edits[k]) === val(s.seen, k) && !s.force[k]) delete s.edits[k]; });
       // Somebody else changed one of these boxes since they were opened: nothing is written until the person has chosen.
       s.conflicts = changes().filter(function (c) { return val(fresh, c.key) !== val(s.seen, c.key) && val(fresh, c.key) !== c.now; })
         .map(function (c) { var n = fresh.now[c.key]; return { key: c.key, was: c.was, theirs: n ? n.cents : null, by: n ? n.by : "", at: n ? n.at : "", mine: c.now }; });
@@ -288,7 +292,7 @@
       if (whose === "theirs") delete s.edits[k];
       s.conflicts = s.conflicts.filter(function (c) { return c.key !== k; });
       if (!s.conflicts.length) {
-        s.seen = s.book = s.fresh;
+        s.seen = s.fresh;
         if (changes().length) to("check"); else { to("edit"); note("", "Nothing is left to save."); }
       }
       env.changed();
@@ -303,7 +307,7 @@
     function drop() {
       if (!s.seen) return;
       var unsure = s.unsure;
-      look(s.seen); s.note = null;
+      look(s.book); s.note = null;
       if (unsure) note("crit", "The last save could not be checked.", "The figures here may be the ones from before it. Press Reload to see what is in the Sheet.");
       env.changed();
     }
