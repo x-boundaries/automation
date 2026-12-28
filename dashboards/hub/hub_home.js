@@ -24,7 +24,7 @@
 })(typeof self !== "undefined" ? self : this, function (HM) {
   "use strict";
   var FEES = { card: "after Shopee and Lazada fees", how: "The fees in it are Shopee's and Lazada's only. Card fees, rent, staff and ads are not taken off." };
-  var NIGHT = [["feed", "Sales and margin figures"], ["itemDays", "Sales by item and day"], ["orders", "Orders of Shopify, stores and wholesale"], ["index", "Item list and stock now", "hourly"],
+  var NIGHT = [["feed", "Sales and margin figures"], ["itemDays", "Sales by item and day"], ["orders", "Orders of Shopify, stores and wholesale"], ["shopify", "Check against Shopify"], ["index", "Item list and stock now", "hourly"],
     ["state", "Stock history"], ["purchasing", "Purchase orders"], ["consignment", "Consignment month"]];
   function files(at) {
     return NIGHT.filter(function (f) { return at[f[0]] !== undefined; }).map(function (f) {

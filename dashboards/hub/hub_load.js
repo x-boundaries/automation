@@ -81,7 +81,7 @@
     };
   }
 
-  var SIDE = ["state", "purchasing", "netSales"];
+  var SIDE = ["state", "purchasing", "netSales", "shopify"];
   function side(load, opts) {
     var setTimer = opts.setTimer || function (f, ms) { return setTimeout(f, ms); }, clearTimer = opts.clearTimer || function (t) { clearTimeout(t); };
     return new Promise(function (ok, no) {

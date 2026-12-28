@@ -63,7 +63,7 @@ MOST_ASKED_BY_NAME = 20  # orders AutoCount has and Shopify's list lacks. More t
 # Why an order is on the list, the largest cause first: a month's amounts stand under an order's first reason.
 NO_NUMBER, NOT_YET, NEVER, NOT_IN_SHOPIFY = "no_order_number", "not_in_autocount_yet", "never_in_autocount", "not_in_shopify"
 TWICE, NOT_INVOICED, LIST_PRICE, NO_GST, GIFT_CARD = "refund_twice", "replacement_not_invoiced", "credit_note_at_list_price", "no_gst", "gift_card"
-OTHER_DAY, NOT_EXPLAINED = "credit_note_on_another_day", "not_explained"
+ON_NO_ITEM, OTHER_DAY, NOT_EXPLAINED = "money_on_no_item", "credit_note_on_another_day", "not_explained"
 
 NO_ITEM = "\0no item"  # AutoCount's money that no item of its document could take, in the place of an item code. In the list it is null
 
@@ -484,8 +484,9 @@ class Comparison:
                 per_day[day] += sign * figures[1]
                 units[code] += sign * figures[0]
         order = self._orders.get(number)
-        items_differ = any(units.values())
-        if all(abs(net) < ROUNDING for net in per_day.values()) and not (order and order.edited and items_differ):
+        items_differ, on_no_item = any(units.values()), any(code == NO_ITEM for _, code in ours)
+        # Money on no item has no day in the Hub, so an order with some is on the list also when each day adds up.
+        if all(abs(net) < ROUNDING for net in per_day.values()) and not on_no_item and not (order and order.edited and items_differ):
             for day, net in per_day.items():
                 self.rounding_left[f"{day:%Y-%m}"] += net
             return None
@@ -495,8 +496,9 @@ class Comparison:
             if has != had or net != had_net:
                 lines.append((day, code, has - had, net - had_net, self._cost(code, documents, has - had)))
         off = sum(per_day.values())
-        why = self._why(order, documents, lines, any(change > 0 for change in units.values()), not items_differ and abs(off) < ROUNDING)
-        wrong = why != [NOT_YET] and (items_differ or abs(off) >= ROUNDING)
+        adds_up = abs(off) < ROUNDING
+        why = self._why(order, documents, lines, any(change > 0 for change in units.values()), ON_NO_ITEM if on_no_item and adds_up else OTHER_DAY if adds_up and not items_differ else NOT_EXPLAINED)
+        wrong = why != [NOT_YET] and (items_differ or not adds_up)
         days = [thing.day for thing in (*documents, *(order.lines if order else ())) if thing.day <= self._books.checked_to]
         return Difference(number, "", why, wrong, self._in_the_order_lines(documents), _sum(theirs), lines, max(days))
 
@@ -544,7 +546,7 @@ class Comparison:
         each = self._books.unit_cost(code, documents) if units else 0
         return None if each is None else _whole(units * each)
 
-    def _why(self, order, documents, lines, lacks_an_item, all_right):
+    def _why(self, order, documents, lines, lacks_an_item, otherwise):
         if all((self._books.read_on - line[0]).days < YOUNG_DAYS for line in lines):
             return [NOT_YET]
         if order is None:
@@ -559,7 +561,7 @@ class Comparison:
             (LIST_PRICE, self._at_list_price(bought, documents)),
             (NO_GST, bought and not any(line.tax for line in bought)),
             (GIFT_CARD, any(line.type == GIFT for line in order.lines))) if holds]
-        return why or [OTHER_DAY if all_right else NOT_EXPLAINED]
+        return why or [otherwise]
 
     @staticmethod
     def _at_list_price(bought, documents):

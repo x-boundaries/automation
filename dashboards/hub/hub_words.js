@@ -26,6 +26,7 @@
     "Price": "The price of the units sold, before discounts and returns.",
     "Returns": "What went back to customers for returned units.",
     "Discounts": "Bundles, vouchers and other discounts on these units.",
+    "Shopify difference": "What to add to AutoCount's sale to get Shopify's own, for example a refund that AutoCount took off twice.",
     "Cost": "AutoCount's stock cost of the units sold.",
     "Commission": "The platform's commission. " + FEE,
     "Payment": "The platform's payment fee. " + FEE,
@@ -80,6 +81,8 @@
       "Column in the report": "The name in SiteGiant, and what we count it as.", "Total": "The total of the column in SiteGiant's report, S$ with GST." } },
     netExport: { say: "How the total of SiteGiant's order export becomes our net sales. Press a line for its steps and orders.", cols: {
       "Step": "What is added or taken off. The bold lines are where the lines above them lead.", "Shopee": "Shopee's orders, by the day of the order.", "Lazada": "Lazada's orders, by the day of the order." } },
+    "iss-shopify": { say: "Why Shopify in the Hub is not AutoCount's figure.", cols: { "Step": "A figure in bold, or what comes on or off on the way to the next one.", "Amount": "S$ without GST and shipping." } },
+    "iss-shopify-orders": { say: "The orders behind it. Those to correct in AutoCount come first.", cols: { "Order": "Shopify's order number, or AutoCount's document number when it has none.", "Why": "What differs.", "To add": "S$ without GST that the Hub adds to AutoCount's sale of this month.", "In AutoCount": "Whether somebody has to correct the order there." } },
     netReturns: { say: "Why the refund column of SiteGiant's return list adds up to more than buyers got back.", cols: {
       "Refunds": "From the column's total to what was given back.", "Shopee": "Returns of the month's Shopee orders.", "Lazada": "Returns of the month's Lazada orders." } },
     netMonths: { say: "Shopee and Lazada sales of the month, from the platforms' own reports." },
