@@ -172,7 +172,7 @@ An order that still waits for its amounts, or that only AutoCount has, is not in
 
 ### The payment reports line by line
 
-Every run adds one more key to `marketplace_net_sales.json`: `payment_reports`. It has every money line of SiteGiant's two payment reports, per month, channel and order, and the steps from SiteGiant's payout to our net sales. It needs no option. The rest of the file stays as it is. **Status:** built for the Performance Hub, page Sales & margin, view [Marketplace net sales](autocount2-automation/sales_margin_runbook.md#from-payout-to-margin); live when the page is next published and the weekly file has the key.
+Every run adds one more key to `marketplace_net_sales.json`: `payment_reports`. It has every money line of SiteGiant's two payment reports, per month, channel and order, and the steps from SiteGiant's payout to our net sales. It needs no option. The rest of the file stays as it is. **Status:** live in the Performance Hub since 26 Dec 2026, page Sales & margin, view [Marketplace net sales](autocount2-automation/sales_margin_runbook.md#from-payout-to-margin).
 
 **SiteGiant's lines are never corrected.** The totals of the columns are the totals of SiteGiant's own report to the cent. What we count in another way is a step of its own, with its reason and its orders.
 
@@ -276,7 +276,7 @@ It refuses a `reported.json` with this key or with `finance_exports`, so it cann
 
 ### From finance's two exports to our net sales
 
-Finance looks at two exports of SiteGiant: the monthly order export and the marketplace return list. Neither total is our net sales. Every run adds the key `finance_exports` to `marketplace_net_sales.json`: per month and channel the total of the order export, then every step down to our net sales, each with its amount, its orders and a plain reason. The rest of the file stays as it is. **Status:** built into the Performance Hub on 26 Dec 2026, live when the page is next published (Marketplace net sales, tab From order export to net sales; [what it shows](autocount2-automation/sales_margin_runbook.md#from-order-export-to-net-sales)).
+Finance looks at two exports of SiteGiant: the monthly order export and the marketplace return list. Neither total is our net sales. Every run adds the key `finance_exports` to `marketplace_net_sales.json`: per month and channel the total of the order export, then every step down to our net sales, each with its amount, its orders and a plain reason. The rest of the file stays as it is. **Status:** live in the Performance Hub since 26 Dec 2026 (Marketplace net sales, tab From order export to net sales; [what it shows](autocount2-automation/sales_margin_runbook.md#from-order-export-to-net-sales)).
 
 **The order export is optional.** Give its slim copy with `--sitegiant-orders`:
 

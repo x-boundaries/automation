@@ -29,6 +29,8 @@ from test_hub_metrics import check_how, fc, fp, load_fixture  # noqa: E402
 from scripts import ac1_sales_history_build as builder  # noqa: E402
 
 MODULE = ROOT / "dashboards" / "hub" / "hub_metrics.js"
+WORDS = ROOT / "dashboards" / "hub" / "hub_words.js"
+OLD_BOOK = "The old book: the shops only"
 
 DRIVER = r"""
 const H = require(process.argv[1]);
@@ -129,7 +131,6 @@ class Ac1MoneyCase(unittest.TestCase):
 class ParseTests(Ac1MoneyCase):
     def test_the_builders_file_parses_with_its_gap_and_partial_month(self):
         p = self.call(fn="parse", money=self.money)
-        self.assertEqual(p["label"], "AC1 history (channel mix unconfirmed)")
         self.assertEqual(p["gaps"], ["2025-12"])
         self.assertEqual(p["partial"], ["2026-01"])
         self.assertEqual(p["firstMonth"], "2025-10")
@@ -218,7 +219,7 @@ class TieTests(Ac1MoneyCase):
 class HistoryTests(Ac1MoneyCase):
     def test_years_show_the_files_own_year_totals_with_their_how(self):
         h = self.call(fn="history", money=self.money, opts={"view": "years"})
-        self.assertEqual(h["label"], "AC1 history (channel mix unconfirmed)")
+        self.assertEqual(h["label"], OLD_BOOK)
         years = {r["key"]: r for r in h["rows"]}
         rows25 = MONTHS["2025-10"] + MONTHS["2025-11"]
         self.assertEqual(years["2025"]["sales"], cents(rows25, 2))
@@ -230,6 +231,16 @@ class HistoryTests(Ac1MoneyCase):
             self.assertIn(fc(r["sales"] - r["cost"]), r["how"])
             self.assertIn(fp(r["margin"]), r["how"])
         self.assertIn(" + ".join(fc(r["sales"]) for r in h["rows"]) + " = " + fc(h["total"]["sales"]), h["total"]["how"])
+
+    def test_every_view_says_the_shops_only_and_without_gst(self):
+        """#292 row 135: the page's own words, whatever name the file on Drive still carries."""
+        old = self.mutated(lambda m: m.update(label="AC1 history (channel mix unconfirmed)"))
+        for view in ("years", "months", "brands", "categories"):
+            h = self.call(fn="history", money=old, opts={"view": view})
+            said = " ".join([h["label"], *h["notes"]])
+            self.assertEqual(h["label"], OLD_BOOK, view)
+            self.assertIn("The MG and JBM stores together, up to Oct 2026. Sales without GST.", said, view)
+            self.assertNotIn("channel mix", json.dumps(h), view)
 
     def test_months_show_a_gap_as_a_gap_never_zero(self):
         h = self.call(fn="history", money=self.money, opts={"view": "months", "year": "2025"})
@@ -324,6 +335,49 @@ class BesideAc2Tests(Ac1MoneyCase):
             self.assertNotIn(word, flat)
         self.assertIn("never added", s["note"])
 
+    def with_jbm_from(self, *days):
+        """The made-up day file, where the JBM till has a receipt on each of these days of the file and no other."""
+        d = copy.deepcopy(self.item_days)
+        jbm = [c["name"] for c in d["channels"]].index("jbm_pos")
+        like = [r for r in d["rows"] if r[1] == jbm][0]
+        d["rows"] = sorted([r for r in d["rows"] if r[1] != jbm] + [[day] + like[1:] for day in days], key=lambda r: r[0])
+        return d
+
+    def test_the_old_book_stands_beside_the_two_stores_only(self):
+        """#292 row 135: it holds the shops only, so beside all channels it looked as if sales had jumped."""
+        days = self.with_jbm_from(37)
+        names, start = [c["name"] for c in days["channels"]], 31   # 1 Nov 2026, the new book's first month here
+        nov = {n: [r for r in days["rows"] if r[0] >= start and names[r[1]] == n] for n in names}
+        self.assertTrue(all(nov[n] for n in names), "every channel sells in the month, so a wrong pick shows")
+        stores = nov["mg_pos"] + nov["jbm_pos"]
+        s = self.call(fn="side", money=self.money, itemDays=days)
+        got = {r["month"]: r for r in s["months"]}["2026-11"]["ac2"]
+        self.assertEqual((got["sales"], got["cost"], got["units"]), tuple(sum(r[days["row_fields"].index(k)] for r in stores) for k in ("net_sale", "cost", "units")))
+        self.assertEqual({y["year"]: y for y in s["years"]}["2026"]["ac2"]["sales"], got["sales"])
+        self.assertIn("never beside all channels", s["note"])
+
+    def test_it_says_from_which_day_jbm_has_receipts(self):
+        for days, said in (((37, 39), "JBM store has receipts in the new book since 7 Nov 2026."), ((), "JBM store has no receipts in the new book yet."), ((31,), None), ((20, 39), None)):
+            note = self.call(fn="side", money=self.money, itemDays=self.with_jbm_from(*days))["note"]
+            if said:
+                self.assertIn(said, note)
+            else:
+                self.assertNotIn("receipts", note, "it had receipts from the first day compared")
+
+
+class TillDayTests(unittest.TestCase):
+    """#292 row 137: the pages that count by day or week say which day a till sale counts on."""
+
+    def test_the_day_and_week_views_say_it_and_no_other(self):
+        views = ["home", "sales stores", "sales top", "buying speed", "buying seasons", "sales history", "sales targets", "buying stock", "report", "consign"]
+        p = subprocess.run(["node", "-e", "const W = require(process.argv[1]); process.stdout.write(JSON.stringify(JSON.parse(process.argv[2]).map((v) => W.byDay(v))));", str(WORDS), json.dumps(views)],
+                           capture_output=True, text=True, timeout=60, encoding="utf-8")
+        self.assertEqual(p.returncode, 0, p.stderr[-800:])
+        said = dict(zip(views, json.loads(p.stdout)))
+        for v in views[:5]:
+            self.assertRegex(said[v], r"till sale counts on the day it was rung up\. Months follow AutoCount", v)
+        self.assertEqual([said[v] for v in views[5:]], [""] * 5)
+
 
 class FeedSourceTests(unittest.TestCase):
     SHA = "ab" * 32
@@ -353,7 +407,8 @@ def rules_blocks(md):
 def ac1_rules_problems(blocks):
     """What the Hub's Ask rules must say about AC1 money history (PR 493 G2 L1 and L2). Each check names the
     wrong answer it prevents: AC2-only sourcing hides AC1 figures' source, a year-on-year answer over part years
-    compares unlike periods, and an AC1 margin read as after fees is set against the wrong AC2 margin."""
+    compares unlike periods, and an AC1 margin read as after fees is set against the wrong AC2 margin. The shops beside
+    all channels read as growth (#292 row 135), and a till day read as the counter's day finds empty days (row 137)."""
     skeleton, hub = blocks.get("skeleton", ""), blocks.get("page_hub", "")
     out = []
     if not re.search(r"\bAC1\b", skeleton):
@@ -362,6 +417,12 @@ def ac1_rules_problems(blocks):
         out.append("page_hub: compare AC1 years month for month, or name each year's month counts")
     if not re.search(r"AC1 margin[^\n.]*before any fees", hub):
         out.append("page_hub: AC1 margin is before any fees")
+    if not re.search(r"AC1[^\n]*shops only", hub) or not re.search(r"AC1[^\n]*never with all channels", hub):
+        out.append("page_hub: AC1 holds the shops only: compare it with the two stores, never with all channels")
+    if not re.search(r"AC1[^\n]*without GST", hub) or "does not say whether" in hub or "channel mix" in hub:
+        out.append("page_hub: AC1 sales are without GST")
+    if not re.search(r"till sale counts on the day it was rung up[^\n]*months follow AutoCount", hub):
+        out.append("page_hub: a till sale counts on the day it was rung up, months follow AutoCount")
     return out
 
 
@@ -376,10 +437,13 @@ class AskRulesTests(unittest.TestCase):
         # The v7 shape: AC2-only skeleton, part-year AC1 years not flagged, no fee basis for AC1 margin.
         old = {"skeleton": "The figures come from AutoCount (AC2) export files.",
                "page_hub": "AC1 history has sales, cost and margin. Jan 2025 is partial: never compare it with another month."}
-        self.assertEqual(len(ac1_rules_problems(old)), 3)
+        self.assertEqual(len(ac1_rules_problems(old)), 6)
         fixed = {"skeleton": "AC2 and AC1 history exports.",
-                 "page_hub": "AC1 margin is Subtotal minus Total Cost, before any fees. Compare AC1 years month for month, or name each year's month counts."}
+                 "page_hub": "AC1 holds the shops only: compare it with the two stores, never with all channels. AC1 sales are without GST. AC1 margin is Subtotal minus Total Cost, before any fees. "
+                             "Compare AC1 years month for month, or name each year's month counts.\nA till sale counts on the day it was rung up; months follow AutoCount."}
         self.assertEqual(ac1_rules_problems(fixed), [])
+        for wrong in ("The export does not say whether Subtotal includes GST.", 'Label "AC1 history (channel mix unconfirmed)".'):
+            self.assertEqual(len(ac1_rules_problems(dict(fixed, page_hub=fixed["page_hub"] + "\n" + wrong))), 1, wrong)
 
     def test_the_private_rules_carry_the_ac1_lines(self):
         path = os.environ.get("XB_ASK_RULES_FILE")
