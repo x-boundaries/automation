@@ -60,13 +60,14 @@ Row 1 holds these headings, in any order. Other columns may stand beside them.
 | `set_aside` | **person** | tick box: leave this bill alone. Untick to bring it back. A new file of it that nobody can read still gets a row of its own, and so does a bill with its number but another date, currency or amount. The note of that row says that this one was set aside |
 | `undo` | **person** | tick box: cancel the invoice that the poster made. It works only while `posting` says `POSTED` |
 | `posting`, `posting_note` | workflow | what became of the bill at the poster, and the next step. Empty while `post_approved` is `off` |
-| `sent_at` | workflow | when the last approval was sent to the poster (Singapore time). A check that sees `approve` unticked empties it: only then can a new tick send the bill again. Never change it |
+| `sent_at` | workflow | when the last approval was sent to the poster (Singapore time). A check that sees `approve` unticked writes `unticked after <that time> (<row_id>)`: only then can a new tick send the bill again. Never change it |
 
 The workflows never write into the cells of a person or of the page. All 34 headings must be there, also while nothing is
 handed to the poster.
 
-**When someone types over a cell of the workflow,** the next hourly check writes it again. Only `invoice_no` and `document` say
-which bill the row is about, so they are not guessed:
+**When someone types over a cell of the workflow,** the next hourly check writes it again. Two cells of the hand-over are
+not always written again ([a tick that is used up](#a-tick-that-is-used-up)). `invoice_no` and `document` say which bill the row is
+about, so they are not guessed:
 
 - A number that was typed over or emptied, or a `document` that was typed over, is told as `SB_ROW_CHANGED` every hour, and the
   note says so. The row keeps its last result and is not compared. Put the right value back: the next check goes on as before.
@@ -141,8 +142,8 @@ empty, and staff key every approved bill. On: every hourly check does this for e
 
 | `posting` | Meaning | Who acts |
 | --- | --- | --- |
-| empty | nothing to say: not approved yet, or staff keyed it | nobody |
-| `BY HAND` | the automation does not post this bill, `posting_note` says why. It stays so while `approve` is ticked, also when the reason goes away | staff key it in AutoCount |
+| empty | nothing to say: not approved yet, staff keyed it, or the row is set aside and the poster is done with it | nobody |
+| `BY HAND` | the automation does not post this bill, `posting_note` says why. It stays so while `approve` is ticked, also when the reason goes away | staff key it in AutoCount, unless the row is set aside |
 | `WAITS` | something must be put right in AutoCount first: the goods are not received, the GST on the receipt is wrong, or another open row bills the same receipt | the person who keys receipts |
 | `SENT` | at the poster, no answer yet | nobody |
 | `NOT SENT`, `NOT TAKEN BACK` | the file could not be saved. The next check tries again. `NOT TAKEN BACK`: until then the bill can still be posted | nobody, unless it stays |
@@ -150,7 +151,7 @@ empty, and staff key every approved bill. On: every hourly check does this for e
 | `HELD`: the supplier is not set up or not switched on in the poster, or the bill is dated before the supplier's start date | the poster would post it by itself only if that changes. A bill from before the start date never posts | staff key it, as today |
 | `HELD` for another reason | the poster tries it again by itself, for example until accounts name an AutoCount item for the freight | the note says what is missing |
 | `NOT POSTED` | not tried again for this approval | put it right, untick `approve`, wait for the next check, tick again |
-| `WITHDRAWN` | the approval was taken back in time, or the poster was faster and the next check says `POSTED` | to send it again: untick `approve`, wait until the note changes, tick again |
+| `WITHDRAWN` | the approval was taken back in time, or the poster was faster and the next check says `POSTED`. A row that is set aside is looked at until the poster has answered | to send it again: untick `approve`, wait until the note changes, tick again |
 | `POSTED` | the invoice is in AutoCount, `posting_note` has its number | nobody; tick `undo` to cancel it |
 | `UNDO ASKED` | the poster cancels the invoice on its next run. That cannot be called back | nobody |
 | `UNDO NOT DONE` | the invoice still stands: `undo` was ticked before the bill was posted, or AutoCount refused the undo | untick `undo`, wait until it says `POSTED`, tick it again |
@@ -171,7 +172,14 @@ empty, and staff key every approved bill. On: every hourly check does this for e
 Once a file was taken back, its invoice was cancelled, or the row said `BY HAND` or `IN AUTOCOUNT` while `approve` was ticked,
 **nothing is sent until one check has seen `approve` unticked.** The row says so. Untick `approve`, wait until `posting_note`
 changes (the check at :50), then tick again. A bill that was stopped does not go out when only `undo` or `set_aside` is unticked, nor after
-a quick untick and tick of `approve` between two checks.
+a quick untick and tick of `approve` between two checks. The proof is the mark in `sent_at`, which names the approval that ended: without
+it a bill that was sent once is not sent again, also when the cell was emptied or Google refused to write the row.
+
+**Two cells that a check cannot write again** once someone emptied them or typed over them:
+
+- `BY HAND` in `posting`, when its reason is gone: nothing else remembers that the bill was left to staff. With `approve` still ticked
+  the next check **sends the bill**. Untick `approve` before you touch that cell.
+- `unticked after ...` in `sent_at`, when `approve` is ticked again already: the new tick does not count, and the row asks for one more.
 
 **A receipt that is put right** (`WAITS`): a bill that was not sent yet goes out with the next check under the tick it has, when the
 `check_id` is still the approved one. Then the approver did not see what changed: the exchange rate, the tax code or the date of
@@ -412,9 +420,13 @@ After L5 every approved bill of a supplier already has its file at the poster, a
 minutes. So the other bills go first:
 
 1. Choose the supplier and the one bill.
-2. Untick `approve` on **every other** approved bill of that supplier. Wait until each of them says `WITHDRAWN`, and until the
-   poster's own queue folder has these files too.
-3. Look once more: only the chosen bill of this supplier says `DRY RUN`, `HELD` or `SENT`. Nobody ticks another one until step 5 is done.
+2. Untick `approve` on **every other** approved bill of that supplier, **also on one that says `WAITS` or `BY HAND`**: a bill that
+   waits is sent by itself as soon as its receipt is put right. Then wait for the check at :50:
+   - a bill that was sent says `WITHDRAWN`. Wait until the poster's own queue folder has these files too;
+   - a bill that was never sent keeps `WAITS` or `BY HAND`, or says nothing. It never says `WITHDRAWN`: do not wait for that;
+   - in each of them `sent_at` is now empty or starts with `unticked after`: the check has seen it.
+3. Look once more at the bills of this supplier that are not in AutoCount yet: only the chosen one has `approve` ticked, and only it says
+   `DRY RUN`, `HELD` or `SENT`. Nobody ticks another one until step 5 is done.
 4. Set the supplier to `mode` `post` in the poster.
 5. *Proof:* one invoice, equal to the paper line by line. Then set the supplier back to `dry_run`, before
    another bill is ticked.
