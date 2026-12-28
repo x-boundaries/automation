@@ -136,6 +136,18 @@ class Nights(nightly.WholeWay):
                 self.fail("%s: %s" % (call, got["error"]))
         return out
 
+    def only_a_quiet_order(self):
+        """An empty shop but for one order that agrees, for a test that brings its own."""
+        self.shop.orders.clear()
+        self.booked = []
+        self.sell("#4000", "2026-11-05", (ITEM, 1, 10000))
+
+    def list_of_a_later_night(self, files, made):
+        """The files of one night beside the list of the next, as when Google Drive still gives the older files."""
+        self.night(made)
+        self.booked = [row for row in self.booked if row["doc_date"] <= files]
+        return self.night(files, check=False)
+
     def shop_sold(self, last="2026-11-30"):
         """What the shop sold per day, in cents."""
         return {str(day): cents for day, cents in self.shop.per_day(date.fromisoformat(last)).items() if cents}
@@ -274,6 +286,66 @@ class OrderLookup(Nights):
         self.assertIn("Never reached AutoCount", got["card"])
         self.assertNotIn("AutoCount: ", got["card"], "it has no document to name")
 
+    AFTER = "The check against Shopify goes up to 30 Nov 2026, and AutoCount has a newer document of this order. So this card has AutoCount's figures only."
+
+    def late_invoice(self):
+        self.shop.order("#4001", "2026-11-30", product(ITEM, 1, 10000), at="15:50:00")
+        self.booked.append(self.row("IV", "IV-4001", "2026-12-01", "#4001", **self.item(ITEM, 1, 10000)))
+
+    def late_credit(self):
+        self.sell("#4001", "2026-11-20", (ITEM, 1, 10000))
+        self.shop.event("#4001", "2026-11-30", product(ITEM, -1, -10000, action="RETURN"), at="15:50:00")
+        self.booked.append(self.row("CN", "CN-4001", "2026-12-01", "#4001", **self.item(ITEM, -1, -10000)))
+
+    def late_correction(self):
+        self.sell("#4001", "2026-11-10", (ITEM, 1, 10000), (OTHER, 1, 5000))
+        self.back("#4001", "2026-11-14", OTHER, 5000, twice="2026-11-10")
+        self.booked.append(self.row("IV", "DN-4001", "2026-12-01", "#4001", **self.item(ITEM, 0, 5000)))
+
+    def test_a_document_after_the_last_day_checked_never_counts_beside_the_difference(self):
+        """The card shows AutoCount's documents of the morning of the files too, and the list ends the day before."""
+        for make, net, units in ((self.late_invoice, 10000, 1), (self.late_credit, 0, 0), (self.late_correction, 10000, 1)):
+            with self.subTest(make.__name__):
+                self.only_a_quiet_order()
+                make()
+                self.night()
+                got, was, november, tile = self.hub({"fn": "order", "query": "4001"}, {"fn": "find", "query": "4001"}, {"fn": "order", "query": "4001", "from": "2026-11-01", "to": "2026-11-30"}, {"fn": "tile", "month": "2026-11"})
+                total = got["figures"]["total"]
+                self.assertEqual((total["net"], total["units"], total["shopify_difference"]), (net, units, None))
+                self.assertIn(self.AFTER, got["card"])
+                self.assertNotIn("Shopify difference", got["card"])
+                self.assertEqual([x[0] for x in was], ["#4001"])
+                self.assertEqual(november["figures"]["total"]["net"], self.in_month("2026-11") - 10000, "on the days that were checked the difference counts")
+                self.assertIn("Shopify difference", november["card"])
+                self.assertNotIn(self.AFTER, november["card"])
+                self.assertEqual(tile[0]["cents"], self.in_month("2026-11"))
+
+    def test_the_same_with_the_list_of_a_later_night(self):
+        """Then the list knows the document, but its line for that day is past the end of the per-item file."""
+        self.only_a_quiet_order()
+        self.late_invoice()
+        self.shop.order("#4002", "2026-12-01", product(ITEM, 1, 10000))
+        self.list_of_a_later_night("2026-12-01", "2026-12-02")
+        got, state, found = self.hub({"fn": "order", "query": "4001"}, {"fn": "state"}, {"fn": "find", "query": "4002"}, today="2026-12-02", early=True)
+        self.assertEqual((state["on"], state["left"], state["last"]), (True, [], "2026-11-30"))
+        self.assertEqual((got["figures"]["total"]["net"], got["figures"]["total"]["units"]), (10000, 1))
+        self.assertIn(self.AFTER, got["card"])
+        self.assertEqual(found, [], "an order of a day that no page has yet has no card to show")
+
+    def test_a_card_with_autocounts_figures_only_says_why(self):
+        self.night()
+        only = " So this card has AutoCount's figures only."
+        off, mg = self.hub({"fn": "order", "query": "1004"}, {"fn": "order", "query": "POS-0001"}, listed="missing")
+        self.assertIn("The nightly check against Shopify is not in the folder. Shopify uses AutoCount's sales until it is.", off["card"])
+        self.assertNotIn("check against Shopify", mg["card"], "a till's sale has nothing to do with it")
+        self.assertNotIn("check against Shopify", self.hub({"fn": "order", "query": "1004"})[0]["card"], "an order that agrees needs no words")
+        next(row for row in self.booked if row["doc_no"] == "IV-1001")["subtotal"] = "120.00"
+        self.night("2026-12-02", check=False)
+        changed, waits, same = self.hub({"fn": "order", "query": "1001"}, {"fn": "order", "query": "1003"}, {"fn": "order", "query": "1002"}, today="2026-12-02", early=True)
+        self.assertIn("AutoCount changed this order since the check against Shopify." + only, changed["card"])
+        self.assertIn("This order has money on no item, so it waits for a new check against Shopify." + only, waits["card"])
+        self.assertNotIn(only, same["card"])
+
     def test_a_sale_without_a_cost_has_no_margin_on_its_card(self):
         card = self.night().hub({"fn": "order", "query": "1002"})[0]["card"]
         self.assertIn("No cost", card)
@@ -343,8 +415,8 @@ class WhenTheListCannotBeUsed(Nights):
             line["#1001"][3] += 1
             line["#1005"][3] -= 1
         faults = {"a cent in the wrong order": two_orders, "another schema": lambda r: r.update(schema="xb.shopify_differences.v9"), "a cent more": lambda r: first(r)["lines"][0].__setitem__(3, first(r)["lines"][0][3] + 1), "a line lost": lambda r: first(r)["lines"].pop(),
-                  "an order lost": lambda r: r["orders"].pop(), "an order twice": lambda r: r["orders"].append(copy.deepcopy(first(r))), "half a cent": lambda r: first(r)["lines"][0].__setitem__(3, .5), "a day after the last": lambda r: first(r)["lines"][0].__setitem__(0, 9999),
-                  "no months": lambda r: r.pop("months"), "a month that does not add up": lambda r: r["months"]["2026-11"].update(shopify=1), "no fields": lambda r: r.pop("line_fields"), "no orders": lambda r: r.pop("orders"), "a cost in words": lambda r: first(r)["lines"][0].__setitem__(4, "x"),
+                  "an order lost": lambda r: r["orders"].pop(), "an order twice": lambda r: r["orders"].append(copy.deepcopy(first(r))), "half a cent": lambda r: first(r)["lines"][0].__setitem__(3, .5), "a unit more": lambda r: first(r)["lines"][0].__setitem__(2, first(r)["lines"][0][2] + 1), "a day after the last": lambda r: first(r)["lines"][0].__setitem__(0, 9999),
+                  "another sale in AutoCount than its lines": lambda r: first(r)["autocount_lines"][0].__setitem__(3, 1), "no AutoCount lines": lambda r: first(r).pop("autocount_lines"), "no months": lambda r: r.pop("months"), "a month that does not add up": lambda r: r["months"]["2026-11"].update(shopify=1), "no fields": lambda r: r.pop("line_fields"), "no orders": lambda r: r.pop("orders"), "a cost in words": lambda r: first(r)["lines"][0].__setitem__(4, "x"),
                   "no day of the files": lambda r: r.pop("autocount_as_of"), "a list": lambda r: r.clear()}
         for name, change in faults.items():
             cases[name] = (broken(change), {}, "The nightly check against Shopify could not be used, because it does not add up. Shopify uses AutoCount's sales until that is fixed.")
@@ -401,9 +473,9 @@ class NothingTwice(Nights):
                 self.corrected(day)
                 self.night("2026-12-02", check=False)
                 state, days, basis = self.hub({"fn": "state"}, {"fn": "days"}, {"fn": "basis", "month": "2026-11"}, today="2026-12-02", early=True)
-                self.assertEqual((state["on"], state["orders"], state["left"]), (True, 4, ["#1001"]))
-                whole = sum(days.values())
-                self.assertEqual(whole, want + self.in_month("2026-10"), "the fifty is there once")
+                self.assertEqual((state["on"], state["orders"], state["left"]), (True, 3, ["#1001", "#1003"]))
+                whole = sum(days.values()) - 5000   # the refund of #1003 is on no item, so AutoCount has it on no day
+                self.assertEqual(whole, want + self.in_month("2026-10"), "the fifty of #1001 is there once")
                 self.assertIn("1 more order keeps AutoCount's figures, because AutoCount changed since that check.", basis["line"])
                 self.assertIn("up to 30 Nov 2026", basis["line"], "not the day AutoCount's file ends")
 
@@ -412,9 +484,68 @@ class NothingTwice(Nights):
         self.shop.order("#1010", "2026-12-01", product(ITEM, 1, 10000))
         self.booked.append(self.row("IV", "IV-1010", "2026-12-01", "#1010", **self.item(ITEM, 1, 10000)))
         self.night("2026-12-02", check=False)
-        state, days = self.hub({"fn": "state"}, {"fn": "days"}, today="2026-12-02", early=True)
-        self.assertEqual((state["left"], state["last"]), ([], "2026-12-01"))
-        self.assertEqual(days, self.shop_sold("2026-12-01"))
+        state, days, tile = self.hub({"fn": "state"}, {"fn": "days"}, {"fn": "tile", "month": "2026-11"}, today="2026-12-02", early=True)
+        self.assertEqual((state["orders"], state["left"], state["last"]), (4, ["#1003"], "2026-12-01"))
+        self.assertEqual({k: v for k, v in days.items() if k != "2026-11-18"}, {k: v for k, v in self.shop_sold("2026-12-01").items() if k != "2026-11-18"})
+        self.assertEqual(tile[0]["cents"], self.in_month("2026-11"), "the refund on no item is in the month")
+
+    def test_last_nights_list_leaves_out_an_order_with_money_on_no_item(self):
+        """The order lines do not have that money, so nobody can see here whether it has changed."""
+        self.night()
+        next(row for row in self.booked if row["doc_no"] == "CN-1003")["subtotal"] = "-10.00"
+        self.night("2026-12-02", check=False)
+        state, basis, issue, mg = self.hub({"fn": "state"}, {"fn": "basis", "month": "2026-11"}, {"fn": "issueHtml", "month": "2026-11"}, {"fn": "basis", "month": "2026-10"}, today="2026-12-02", early=True)
+        self.assertEqual(state["left"], ["#1003"])
+        self.assertTrue(basis["line"].endswith(" 1 order with money on no item keeps AutoCount's figures until there is a new check."), basis["line"])
+        self.assertNotIn("changed since", basis["line"], "nobody knows that it has")
+        self.assertIn(">Waits for a new check<", issue["rows"])
+        self.assertNotIn("money on no item", mg["line"], "October has none")
+
+    def test_last_nights_list_sees_a_change_of_units_alone(self):
+        self.night()
+        next(row for row in self.booked if row["doc_no"] == "IV-1001" and row["item_code"] == ITEM)["qty"] = "2"
+        self.night("2026-12-02", check=False)
+        self.assertIn("#1001", self.hub({"fn": "state"}, today="2026-12-02", early=True)[0]["left"])
+
+    def test_last_nights_list_sees_a_wrong_item_put_right_at_the_same_price(self):
+        """Units and money stay the same; only the two new documents tell. Else the item would be put right twice."""
+        self.only_a_quiet_order()
+        self.shop.order("#1020", "2026-11-10", product(OTHER, 1, 5000), edited=True)
+        self.booked.append(self.row("IV", "IV-1020", "2026-11-10", "#1020", **self.item(ITEM, 1, 5000)))
+        self.night()
+        self.booked += [self.row("CN", "CN-1020", "2026-11-28", "#1020", **self.item(ITEM, -1, -5000)), self.row("IV", "DN-1020", "2026-11-28", "#1020", **self.item(OTHER, 1, 5000))]
+        self.night("2026-12-02", check=False)
+        state, view = self.hub({"fn": "state"}, {"fn": "view", "month": "2026-11"}, today="2026-12-02", early=True)
+        self.assertEqual(state["left"], ["#1020"])
+        self.assertEqual({i["code"]: (i["units"], i["net"]) for i in view["items"]}, {ITEM: (1, 10000), OTHER: (1, 5000)})
+
+    def test_last_nights_list_sees_an_invoice_put_right_in_place(self):
+        """Another item or another day on the same document: units, money and the number of documents all stay the same."""
+        for change in ({"item_code": OTHER, "item_description": "Test Socks"}, {"doc_date": "2026-10-31"}):
+            with self.subTest(sorted(change)):
+                self.only_a_quiet_order()
+                self.shop.order("#1020", "2026-10-31", product(OTHER, 1, 5000), edited=True)
+                self.booked.append(self.row("IV", "IV-1020", "2026-10-31" if "item_code" in change else "2026-11-01", "#1020", **self.item(ITEM if "item_code" in change else OTHER, 1, 5000)))
+                self.night()
+                self.assertEqual([o["order"] for o in self.made["orders"]], ["#1020"])
+                self.booked[-1].update(change)
+                self.night("2026-12-02", check=False)
+                state, october, november = self.hub({"fn": "state"}, {"fn": "view", "month": "2026-10"}, {"fn": "tile", "month": "2026-11"}, today="2026-12-02", early=True)
+                self.assertEqual({i["code"]: (i["units"], i["net"]) for i in october["items"]}, {OTHER: (1, 5000)})
+                self.assertEqual((november[0]["cents"], state["left"]), (10000, ["#1020"]))
+
+    def test_a_list_of_a_later_night_adds_no_day_that_the_files_do_not_have(self):
+        self.only_a_quiet_order()
+        self.shop.order("#1021", "2026-11-19", product(ITEM, 1, 7000))
+        self.shop.order("#1022", "2026-11-21", product(ITEM, 1, 9000))
+        self.list_of_a_later_night("2026-11-21", "2026-11-22")
+        state, days, stores, issue, basis = self.hub({"fn": "state"}, {"fn": "days"}, {"fn": "stores", "month": "2026-11"}, {"fn": "issueHtml", "month": "2026-11"}, {"fn": "basis", "month": "2026-11"}, today="2026-11-22", early=True)
+        self.assertEqual((state["on"], state["left"], state["last"]), (True, [], "2026-11-20"))
+        self.assertEqual(days, self.shop_sold("2026-11-20"))
+        month = next(m for m in stores["stores"]["months"] if m["month"] == "2026-11")["views"]["shopify"]
+        self.assertEqual((month["sales"], month["units"]), (170, 2), "not the 90.00 of the day after")
+        for said in (basis["line"], issue["help"], stores["note"]):
+            self.assertIn("up to 20 Nov 2026", said, "the last day that the page has")
 
     def test_last_nights_list_waits_for_the_orders(self):
         self.night().night("2026-12-02", check=False)

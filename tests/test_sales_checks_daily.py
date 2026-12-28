@@ -442,6 +442,10 @@ class ReasonsTest(ChecksCase):
         self.assertEqual(self.lines(entry)[-1], ("2026-12-20", None, 0, -5000, 0))
         self.assertEqual(sum(line[3] for line in self.lines(entry)), 0)
         self.assertEqual((entry["autocount"], entry["autocount_documents"], entry["shopify"]), ([1, 5000], 3, [1, 10000]))
+        first = date.fromisoformat(self.list()["data_from"])
+        sold = [(str(first + timedelta(days=day)), *rest) for day, *rest in entry["autocount_lines"]]
+        self.assertEqual((sum(line[2] for line in sold), sum(line[3] for line in sold)), (1, 5000), "without the money on no item, as in the orders file")
+        self.assertEqual({line[0] for line in sold}, {"2026-11-10", "2026-11-14"})
 
     def test_a_refund_on_a_credit_note_without_an_item_is_counted_once(self):
         self.sold("#9101", "2026-11-10", ("SKU-A", 1, 10000, 4000), ("SKU-B", 1, 5000, 2000))
@@ -473,6 +477,19 @@ class ReasonsTest(ChecksCase):
         entry = self.checked()["#9101"]
         self.assertEqual((entry["why"], entry["to_put_right"]), (["money_on_no_item"], False))
         self.assertEqual(self.lines(entry), [("2026-11-14", "SKU-A", 0, -700, 0), ("2026-11-16", None, 0, 700, 0)])
+
+    def test_money_on_no_item_that_cancels_out_on_its_day_is_no_difference(self):
+        """An order stands on the list only with a line to add; without one it would also get the reason of an order too new to judge."""
+        self.sold("#9101", "2026-11-10", ("SKU-A", 1, 10000, 4000))
+        self.books.document("CN", "CN-9101", "2026-11-14", "#9101", no_item=-700)
+        self.books.document("IV", "DN-9101", "2026-11-14", "#9101", no_item=700)
+        self.assertNotIn("#9101", self.checked())
+
+    def test_a_document_without_an_order_number_that_sells_nothing_is_no_difference(self):
+        self.books.document("IV", "IV-EMPTY", "2026-12-12", "")
+        self.books.document("IV", "IV-GIFT-NOTE", "2026-12-12", "", ("SKU-A", 0, 0, 0))
+        found = self.checked()
+        self.assertEqual([number for number in ("IV-EMPTY", "IV-GIFT-NOTE") if number in found], [])
 
     def test_money_on_no_item_that_does_not_add_up_is_still_not_explained(self):
         self.sold("#9101", "2026-11-10", ("SKU-A", 1, 10000, 4000))
@@ -958,7 +975,7 @@ class ListFileTest(ChecksCase):
         self.assertEqual(sorted(found), ["autocount_as_of", "basis", "checked_to", "counts", "data_from", "line_fields", "made_at", "months", "orders", "schema"])
         self.assertEqual((found["schema"], found["data_from"], found["autocount_as_of"]), ("xb.shopify_differences.v1", "2026-08-01", "2026-12-27T02:40:11"))
         self.assertEqual(found["line_fields"], ["day", "item_code", "units", "net_sale", "cost"])
-        self.assertEqual(sorted(found["orders"][0]), ["autocount", "autocount_documents", "document", "lines", "order", "shopify", "to_put_right", "why"])
+        self.assertEqual(sorted(found["orders"][0]), ["autocount", "autocount_documents", "autocount_lines", "document", "lines", "order", "shopify", "to_put_right", "why"])
         self.assertEqual(found["months"]["2026-11"], {"autocount": 5000, "reasons": {"refund_twice": 5000}, "rounding_left": 0, "shopify": 10000})
 
     def test_a_copy_that_was_cut_short_is_put_right_by_the_next_run(self):

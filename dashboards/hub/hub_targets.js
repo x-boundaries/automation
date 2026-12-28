@@ -13,7 +13,8 @@
  *         the rows are there as sent. Whatever goes wrong, what was typed stays in the boxes and nothing is sent a second time by itself.
  * Screen: make(env) -> { desk, html(), mount(root) }. Everything a person typed is drawn as text, never as markup.
  *
- * The page gives the Sheet, who the person is, and who may edit (its own private settings): none of that is in this file.
+ * The page gives the Sheet, who the person is, who may edit (its own private settings), and checked(year): up to which day Shopify's
+ * sales are checked (XBHubShopify.says). None of that is in this file.
  * Pairs with hub_targets.css. Tests: tests/test_hub_targets.py, tests/test_hub_fit.py.
  */
 (function (root, factory) {
@@ -32,9 +33,11 @@
   var NONE = "none", MAX = 10000000 * 100, FIRST_YEAR = 2026, LAST_YEAR = 2099, AGAIN_MS = 8000, SHORT = 20;
   var LOOKS_FIRST = " What you typed is still here. Select Check and save again in a minute: the page then looks first whether it is in the Sheet.";
 
-  // Where the sales beside a target come from. The emails' sentence stands only here: the page and Ask Claude both show it.
+  // Where the sales beside a target come from. The emails' sentences stand only here: the page and Ask Claude both show them. One for
+  // each source: when the emails read SiteGiant, EMAILS changes and EMAILS_SHOPIFY stays, until they also read the check against Shopify.
   var EMAILS = "The sales emails count Shopee and Lazada from AutoCount for now, so their share of a target can differ.";
-  var SALES_FROM = "The Hub counts Shopee and Lazada from SiteGiant. Orders that SiteGiant's file does not have yet count from AutoCount. " + EMAILS;
+  var EMAILS_SHOPIFY = "The sales emails count Shopify as AutoCount has it, without the check against Shopify, so its share of a target can differ too.";
+  var SALES_FROM = "The Hub counts Shopee and Lazada from SiteGiant. Orders that SiteGiant's file does not have yet count from AutoCount. " + EMAILS + " " + EMAILS_SHOPIFY;
 
   function has(o, k) { return Object.prototype.hasOwnProperty.call(o, k); }
   function ymOf(y, m) { return y + "-" + (m < 10 ? "0" : "") + m; }
@@ -324,15 +327,16 @@
     };
   }
 
-  // What Ask Claude reads for the view: a year's targets in S$, and each month's sales where the page has them.
-  function askView(book, year, sales) {
-    return { year: year, unit: "S$ net sales a month, without GST", sales_from: SALES_FROM, source: "typed by a person on the Sales targets page", months: monthsOf(year).map(function (ym) {
+  // What Ask Claude reads for the view: a year's targets in S$, and each month's sales where the page has them. checked(year), where
+  // the page has it: the line on up to which day Shopify's sales are checked, or why they are AutoCount's.
+  function askView(book, year, sales, checked) {
+    return Object.assign(checked ? { shopify_check: checked(year) } : {}, { year: year, unit: "S$ net sales a month, without GST", sales_from: SALES_FROM, source: "typed by a person on the Sales targets page", months: monthsOf(year).map(function (ym) {
       var o = { month: ym, targets: {}, total_target: null, net_sales_so_far: null }, t = monthTotal(book, ym), n = sales(ym);
       COLUMNS.forEach(function (c) { var v = val(book, ym + "|" + c); if (v !== null) o.targets[label(c)] = v / 100; });
       if (t !== null) o.total_target = t / 100;
       if (n !== null) o.net_sales_so_far = n / 100;
       return o;
-    }), rule: "A month without a target is not a target of 0. total_target is null unless every channel has a target." };
+    }), rule: "A month without a target is not a target of 0. total_target is null unless every channel has a target." });
   }
 
   /* make(env): what desk(env) needs, and
@@ -443,7 +447,7 @@
     }
     function html() {
       var b = s.seen || s.book, editing = s.mode === "edit", may = env.may(), listing = s.mode === "check" || s.mode === "saving" || s.mode === "conflict";
-      var out = '<div class="tg-page"><div class="panel-head"><h2>Sales targets</h2></div><p class="say">Net sales per month in S$, <strong>without GST</strong>, after vouchers and returns.</p><p class="small muted">' + esc(SALES_FROM) + "</p>";
+      var out = '<div class="tg-page"><div class="panel-head"><h2>Sales targets</h2></div><p class="say">Net sales per month in S$, <strong>without GST</strong>, after vouchers and returns.</p><p class="small muted">' + esc(SALES_FROM) + "</p>" + (env.checked ? '<p class="facts" data-basis>' + esc(env.checked(s.year)) + "</p>" : "");
       if (!b) return out + "</div>";
       learn();
       if (s.jump) open = s.jump.slice(0, 7);   // on a phone the box that was refused stands in its month's card

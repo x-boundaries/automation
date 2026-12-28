@@ -142,13 +142,16 @@
     return r;
   }
   function isDifference(x) { return x.from !== undefined; }
-  // The documents with the check's reason on each of its orders, on a copy -> the place of each order of the list in it.
+  // The documents with the check's reason on each of its orders, on a copy -> the place of each order of the list in it. An order that
+  // AutoCount never had is added only with a row in these figures: one of a day after them has nothing to show yet.
   function withShopify(r, docs) {
-    var orders = docs.orders.slice(), by = {};
+    var orders = docs.orders.slice(), by = {}, rowed = {};
+    r.list.forEach(function (x) { if (isDifference(x)) rowed[x.from] = 1; });
     orders.forEach(function (o, i) { if (o.part === HS.CHANNEL) by[o.number] = i; });
     r.docs = Object.assign({}, docs, { orders: orders });
-    return r.shopify.orders.map(function (o) {
+    return r.shopify.orders.map(function (o, n) {
       var number = o.number || o.document, i = by[number];
+      if (i === undefined && !rowed[n]) return null;
       if (i === undefined) { i = by[number] = orders.length; orders.push({ number: number, title: "Order " + number, part: HS.CHANNEL, label: "Shopify", docs: [], day: o.lines.length ? o.lines[0].day : r.shopify.to }); }
       orders[i] = Object.assign({}, orders[i], { shopify: o });
       return i;
@@ -563,8 +566,10 @@
   function order(r, sh, n, span) {
     if (!r.byOrder) { r.byOrder = {}; behind(r).forEach(function (x) { (r.byOrder[x.order] = r.byOrder[x.order] || []).push(x); }); }
     var list = (r.byOrder[n] || []).filter(function (x) { return !span || (x.day >= span.from && x.day <= span.to); });
-    if (other(r, n)) list = sumBy(list, function (x) { return x.key; }, function (x) { return rec({ code: x.code, name: x.name }); });
-    return { lines: list.map(function (x) { return finish(Object.assign({}, x), true); }), total: finish(list.reduce(add, rec()), true) };
+    var o = other(r, n), late = !!o && list.some(isDifference) && HS.unseen(r.shopify, o, function (day) { return !span || (day >= span.from && day <= span.to); });
+    if (late) list = list.filter(function (x) { return !isDifference(x); });
+    if (o) list = sumBy(list, function (x) { return x.key; }, function (x) { return rec({ code: x.code, name: x.name }); });
+    return { late: late, lines: list.map(function (x) { return finish(Object.assign({}, x), true); }), total: finish(list.reduce(add, rec()), true) };
   }
   var BUNDLE = { one: "SiteGiant", exact: "Each item's own", open: "By price, our split: the report does not split it", "item unknown": "By price, our split: the returned item is not known" }, OURS = "By net sale, our split";
   /* A card: the items side by side, the steps from top to bottom. title and about = its heading, says = the lines under it, f = order(),
@@ -591,6 +596,8 @@
     if (here.length && o.number !== here[0].no) says.push("AutoCount: " + docsText(here));
     if (rest.length) says.push("Not in the days on screen: " + docsText(rest));
     if (f.lines.some(function (t) { return t[DIFFERENCE] !== null; })) says.push(reasonText(o.shopify));
+    var only = HS.cardNote(r.shopify, o, f.late);
+    if (only) says.push(only);
     if (!f.lines.length) says.push("No item on it, for example a credit of a discount only.");
     if (f.total.noCost > 0) says.push("AutoCount has no cost for one or more of these items" + (f.total.without ? "." : ", so the order's margin reads too high."));
     return card(o.title, o.label + " \u00b7 " + dayText(HM.dayIso(here.length ? here[0].day : firstDay(o))), says, f, ui, function (line, book) {

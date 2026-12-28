@@ -6,12 +6,13 @@
  * Every night scripts/sales_checks_daily.py writes shopify_differences.json: for each order that differs, what to add to
  * AutoCount's sales to get Shopify's. apply() puts those lines into the per-item sales file before any figure is made from it
  * (hub_figures.js), so every money page has the same Shopify figure. AutoCount itself is not changed, and the cost stays
- * AutoCount's. Layout and rules of the list: docs/sales_checks.md.
+ * AutoCount's for each unit, so the total cost follows the units. Layout and rules of the list: docs/sales_checks.md.
  *
  * Never a figure from half a list: a list that is missing, broken or too old is not used at all, the file comes back
  * untouched and says() has one line on it. An order counts with all its lines or with none. With a list of another night, an
  * order counts only when AutoCount's documents of it are still the ones the list was made from; any other keeps AutoCount's
- * figures, so nothing is corrected twice.
+ * figures, so nothing is corrected twice. For the same reason the list's lines never stand beside AutoCount's documents of a
+ * day after `last`, the last day that both the list and the per-item file have.
  */
 (function (root, factory) {
   "use strict";
@@ -60,7 +61,9 @@
       });
       var had = list(o.autocount, what + " AutoCount"), has = list(o.shopify, what + " Shopify"), items = lines.filter(function (l) { return l.code !== null; });
       if (!near(amount(had[0], what) + sum(items, "units"), amount(has[0], what)) || whole(had[1], what) + sum(items, "net") !== whole(has[1], what)) throw bad(what + " does not lead from AutoCount's sale to Shopify's");
-      return { number: o.order, document: o.document, why: o.why.map(String), right: o.to_put_right === true, units: had[0], net: had[1], documents: whole(o.autocount_documents, what + " documents"), lines: lines };
+      var sold = list(o.autocount_lines, what + " AutoCount lines").map(function (l) { return { day: start + whole(l[0], what + " day"), code: String(l[1]), units: amount(l[2], what + " units"), net: whole(l[3], what + " net sale") }; });
+      if (!near(sum(sold, "units"), had[0]) || sum(sold, "net") !== had[1]) throw bad(what + " has other lines in AutoCount than its sale");
+      return { number: o.order, document: o.document, why: o.why.map(String), right: o.to_put_right === true, sold: perItem(sold), documents: whole(o.autocount_documents, what + " documents"), lines: lines };
     });
     var months = raw.months || {};
     Object.keys(per).concat(Object.keys(months)).forEach(function (ym) {
@@ -69,22 +72,30 @@
     });
     return out;
   }
-  // What AutoCount's documents have now: { order or document number: { units, net, documents up to the day, later: one after it } }.
+  // Lines as one text for each day and item with something sold, so that two sets of them can be compared.
+  function perItem(lines) {
+    var by = {};
+    lines.forEach(function (l) { var k = l.day + "|" + l.code.trim().toUpperCase(), t = by[k] = by[k] || [0, 0]; t[0] += l.units; t[1] += l.net; });
+    return Object.keys(by).sort().map(function (k) { return k + "|" + by[k][0].toFixed(4) + "|" + by[k][1]; }).filter(function (t) { return !/\|-?0\.0000\|0$/.test(t); }).join("\n");
+  }
+  // What AutoCount's documents have now: { order or document number: { sold: perItem(), documents: up to the day, later: one after it } }.
   function booked(docs, to) {
-    var by = docs.orders.map(function () { return { units: 0, net: 0, documents: 0, later: false }; }), out = {};
+    var by = docs.orders.map(function () { return { lines: [], documents: 0, later: false }; }), out = {};
     docs.orders.forEach(function (o, i) {
       if (o.part !== CHANNEL) return;
       out[o.number] = by[i];
       o.docs.forEach(function (d) { if (d.day <= to) by[i].documents++; else by[i].later = true; });
     });
-    docs.lines.forEach(function (l) { if (l.day <= to) { by[l.order].units += l.units; by[l.order].net += l.net; } });
+    docs.lines.forEach(function (l) { if (l.day <= to) by[l.order].lines.push(l); });
+    Object.keys(out).forEach(function (k) { out[k].sold = perItem(out[k].lines); });
     return out;
   }
 
   /* read({ raw, why, today }, days, docs): raw = the list as read, or null with why "missing" or "failed"; today = the day in
    * Singapore; days = the per-item file on finished days; docs = XBHubOrders.read() or null, needed only for a list of another night.
-   * -> { on, why, detail, madeAt, to: the last day checked, same: made from these very files, orders: the ones put right, left:
-   *      the ones that keep AutoCount's figures, because AutoCount changed since, months }
+   * -> { on, why, detail, madeAt, to: the last day checked, last: the last day that the per-item file has too, same: made from these
+   *      very files, orders: the ones put right, left: the ones that keep AutoCount's figures, because AutoCount changed since, or
+   *      because nobody can see whether it did (waits: true): the orders file has no money on no item, months }
    * why: "" used, "missing", "failed", "refused" (broken; detail says where, without an order number), "old" (more than three
    * days), "unchecked" (of another night, and AutoCount's documents are not there to compare it with). */
   function read(input, days, docs) {
@@ -94,13 +105,17 @@
     try {
       if (raw.schema !== SCHEMA) throw bad("another file");
       night = String(raw.autocount_as_of).slice(0, 19); to = HM.dayNum(raw.checked_to); all = orders(raw);
-      out = { madeAt: String(raw.made_at), to: to, of: HM.dayNum(night.slice(0, 10)), same: night === String(days.as_of_local).slice(0, 19), months: raw.months };
+      out = { madeAt: String(raw.made_at), to: to, last: Math.min(to, HM.dayNum(days.data_to)), of: HM.dayNum(night.slice(0, 10)), same: night === String(days.as_of_local).slice(0, 19), months: raw.months };
     } catch (e) { return off("refused", e.code ? String(e.message) : "not in the agreed shape"); }
     if (HM.dayNum(input.today) - out.of > OLDEST_DAYS) return off("old", "", { madeAt: out.madeAt, to: to });
     if (!out.same && !(docs && docs.on)) return off("unchecked", "", { madeAt: out.madeAt, to: to });
     if (!out.same) {
-      var now = booked(docs, to), none = { units: 0, net: 0, documents: 0, later: false };
-      all.forEach(function (o) { var b = now[o.number || o.document] || none; o.still = !b.later && b.documents === o.documents && b.net === o.net && near(b.units, o.units); });
+      var now = booked(docs, to), none = { sold: "", documents: 0, later: false };
+      all.forEach(function (o) {
+        var b = now[o.number || o.document] || none;
+        o.still = !b.later && b.documents === o.documents && b.sold === o.sold;
+        if (o.still && o.lines.some(function (x) { return x.code === null; })) { o.still = false; o.waits = true; }
+      });
     }
     return Object.assign({ on: true, why: "", detail: "", orders: all.filter(function (o) { return o.still !== false; }), left: all.filter(function (o) { return o.still === false; }) }, out);
   }
@@ -188,15 +203,28 @@
       l.why === "old" ? "Shopify was last checked up to " + dayText(l.to) + ", too long ago to use." + NOT + "there is a new check." :
       l.why === "unchecked" ? "The newest check against Shopify is of an earlier night and could not be compared with AutoCount's orders." + NOT + "there is a new check." :
       "The nightly check against Shopify could not be used, because it does not add up." + NOT + "that is fixed." + (l.ref ? " Reference: " + l.ref + "." : "") };
-    var why = reasons(l, inside), n = sum(why, "orders"), left = l.left.filter(function (o) { return o.lines.some(function (x) { return inside(x.day); }); }).length;
-    return { line: "Shopify is checked against Shopify's own sales up to " + dayText(l.to) + ": " + (n ? many(n, "order", "orders") + (n === 1 ? " is" : " are") + " put right here." : "nothing to put right here.") +
-        (left ? " " + many(left, "more order keeps", "more orders keep") + " AutoCount's figures, because AutoCount changed since that check." : ""),
-      more: n ? ["Put right for Shopify, without GST: " + why.map(function (r) { return words(r.why) + ", " + many(r.orders, "order", "orders") + ", " + s(r.net); }).join("; ") + ". AutoCount itself is not changed, and the cost is AutoCount's."] : [] };
+    var why = reasons(l, inside), n = sum(why, "orders"), here = l.left.filter(function (o) { return o.lines.some(function (x) { return inside(x.day); }); }), waits = here.filter(function (o) { return o.waits; }).length, left = here.length - waits;
+    return { line: "Shopify is checked against Shopify's own sales up to " + dayText(l.last) + ": " + (n ? many(n, "order", "orders") + (n === 1 ? " is" : " are") + " put right here." : "nothing to put right here.") +
+        (left ? " " + many(left, "more order keeps", "more orders keep") + " AutoCount's figures, because AutoCount changed since that check." : "") +
+        (waits ? " " + many(waits, "order with money on no item keeps", "orders with money on no item keep") + " AutoCount's figures until there is a new check." : ""),
+      more: n ? ["Put right for Shopify, without GST: " + why.map(function (r) { return words(r.why) + ", " + many(r.orders, "order", "orders") + ", " + s(r.net); }).join("; ") + ". AutoCount itself is not changed. The total cost follows the units, at AutoCount's cost of each item."] : [] };
+  }
+  /* unseen(list, order, inside) -> has AutoCount a document of this order (XBHubOrders) after the last day that was checked, on a day
+   * that inside() holds? Then the list's lines may not be added to it. */
+  function unseen(l, o, inside) { return !!l && l.on && o.docs.some(function (d) { return d.day > l.last && inside(d.day); }); }
+  /* cardNote(list, order, late) -> why the card of an order of Shopify's has AutoCount's figures only, or "". late = unseen(). */
+  function cardNote(l, o, late) {
+    if (!l || o.part !== CHANNEL) return "";
+    if (!l.on) return says(l, function () { return true; }).line;
+    var left = l.left.filter(function (x) { return (x.number || x.document) === o.number; })[0];
+    var why = late ? "The check against Shopify goes up to " + dayText(l.last) + ", and AutoCount has a newer document of this order." :
+      !left ? "" : left.waits ? "This order has money on no item, so it waits for a new check against Shopify." : "AutoCount changed this order since the check against Shopify.";
+    return why && why + " So this card has AutoCount's figures only.";
   }
   /* storesNote(list) -> the line on the Stores page. */
   function storesNote(l) {
     var t = says(l, function () { return true; });
-    return l.on ? "Shopify here is put right as on Home, up to " + dayText(l.to) + ". Its number of sales and average basket count AutoCount's invoices." : t.line;
+    return l.on ? "Shopify here is put right as on Home, up to " + dayText(l.last) + ". Its number of sales and average basket count AutoCount's invoices." : t.line;
   }
 
   /* month(list, ym, hub, end) -> the way from AutoCount's Shopify sale of a month to Shopify's own, for Data issues: { autocount, reasons, hub,
@@ -206,7 +234,7 @@
     var inside = function (day) { return day <= end && HM.dayIso(day).slice(0, 7) === ym; }, why = reasons(l, inside), m = l.months[ym] || null;
     var fits = l.on && m && !l.left.length && l.to === end && hub + m.rounding_left === m.shopify;
     var rows = function (from) {
-      return from.map(function (o) { var mine = o.lines.filter(function (x) { return inside(x.day); }); return mine.length ? { number: o.number || o.document, why: o.why, net: sum(mine, "net"), right: o.right } : null; }).filter(Boolean)
+      return from.map(function (o) { var mine = o.lines.filter(function (x) { return inside(x.day); }); return mine.length ? { number: o.number || o.document, why: o.why, net: sum(mine, "net"), right: o.right, waits: o.waits === true } : null; }).filter(Boolean)
         .sort(function (a, b) { return b.right - a.right || Math.abs(b.net) - Math.abs(a.net) || (a.number < b.number ? -1 : 1); });
     };
     return { autocount: hub - sum(why, "net"), reasons: why, hub: hub, rounding: fits ? m.rounding_left : null, shopify: fits ? m.shopify : null, orders: rows(l.orders), left: rows(l.left) };
@@ -223,13 +251,13 @@
     }
     var way = [["AutoCount's Shopify sale", m.autocount, 1]].concat(m.reasons.map(function (r) { return [words(r.why) + ", " + many(r.orders, "order", "orders"), r.net]; }), [["Shopify in the Hub", m.hub, 1]], m.shopify === null ? [] : [["Rounding left", m.rounding], ["Shopify's own net sales", m.shopify, 1]]);
     var rows = table("iss-shopify", "From AutoCount to Shopify", [["Step"], ["Amount", 1]], way.map(function (r) { return "<tr><td>" + ui.esc(r[0]) + "</td>" + td(r[1], r[2]) + "</tr>"; }));
-    var each = m.orders.map(function (o) { return [o, o.right ? "Correct it" : "Nothing to do"]; }).concat(m.left.map(function (o) { return [o, "Changed since the check"]; }));
+    var each = m.orders.map(function (o) { return [o, o.right ? "Correct it" : "Nothing to do"]; }).concat(m.left.map(function (o) { return [o, o.waits ? "Waits for a new check" : "Changed since the check"]; }));
     if (each.length) rows += table("iss-shopify-orders", "Shopify orders that differ", [["Order"], ["Why"], ["To add", 1], ["In AutoCount"]], each.map(function (x) {
       return "<tr><td data-raw>" + ui.esc(x[0].number) + "</td><td>" + ui.esc(x[0].why.map(words).join("; ")) + "</td>" + td(x[0].net) + "<td>" + x[1] + "</td></tr>";
     }));
     return { title: title, n: each.length, word: wrong ? wrong + " to correct" : many(each.length, "order", "orders"), level: wrong ? "warn" : "idle", rows: rows,
-      help: "What the Hub adds to AutoCount's sales to show Shopify's own, without GST, up to " + dayText(l.to) + ". An order leaves this list by itself once it is right in AutoCount. Its items are in Order lookup." };
+      help: "What the Hub adds to AutoCount's sales to show Shopify's own, without GST, up to " + dayText(l.last) + ". An order leaves this list by itself once it is right in AutoCount. Its items are in Order lookup." };
   }
 
-  return { read: read, issue: issue, apply: apply, stores: stores, says: says, storesNote: storesNote, month: month, words: words, CHANNEL: CHANNEL, NO_CODE: NO_CODE, ORDER_FIELD: ORDER_FIELD, NO_COST_FIELD: NO_COST_FIELD };
+  return { read: read, issue: issue, apply: apply, stores: stores, says: says, storesNote: storesNote, unseen: unseen, cardNote: cardNote, month: month, words: words, CHANNEL: CHANNEL, NO_CODE: NO_CODE, ORDER_FIELD: ORDER_FIELD, NO_COST_FIELD: NO_COST_FIELD };
 });
