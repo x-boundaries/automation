@@ -269,6 +269,28 @@ class Saving(unittest.TestCase):
           const at = [p.d.state.mode, p.d.value(S)]; await p.save(); return { at, then: p.d.state.mode };""")
         self.assertEqual(r, {"at": ["edit", "5"], "then": "conflict"})
 
+    def test_a_figure_typed_or_pasted_as_it_was_never_goes_over_a_colleagues_new_one(self):
+        """The list before the save does not name such a box, so nobody said yes to it."""
+        for what, way in (("pasted", """p.d.paste(S, "42,500\\t33,333");"""), ("typed back", """p.d.type(S, "1"); p.d.type(S, "42500"); p.type({ [L]: "33333" });""")):
+            with self.subTest(what):
+                r = js("""const s = new Sheet(HEAD.concat([["2027", "3", "Shopee", "42500.00", "none", "B", "", "1"]])), p = await new Person(s, "A").open(s); """ + way + """ p.d.check(); const listed = p.d.changes().map((c) => c.key);
+                  s.rows.push(["2027", "3", "Shopee", "55555.00", "42500.00", "B", "", "2"]); await p.d.save();
+                  return { listed, end: [p.d.state.mode, say(p.d), p.d.state.note.detail], added: s.rows.slice(3).map((c) => c.slice(2, 5)), shopee: p.d.value(S) };""")
+                self.assertEqual(r, {"listed": ["2027-03|Lazada"], "end": ["look", "Saved.", "1 change is in the Sheet."], "added": [["Lazada", "33333.00", "none"]], "shopee": "55,555"})
+
+    def test_drop_it_shows_the_newest_rows_the_page_has_read(self):
+        """#292 row 204: they came with a Reload while the boxes were open, or with the look before a save."""
+        theirs = """s.rows.push(["2027", "3", "Shopee", "9.00", "none", "B", "", "1"]);"""
+        ways = {"reload": theirs + ' p.d.put(await s.read()); p.type({ [L]: "5" });',
+                "reload, nothing typed": theirs + " p.d.put(await s.read());",
+                "look before a save": theirs + ' await p.save({ [S]: "5" }); const mode = p.d.state.mode; p.d.back(); if (mode !== "conflict") throw new Error(mode);',
+                "reload after the look before a save": theirs + """ await p.save({ [S]: "5" }); s.rows.push(["2027", "3", "Shopee", "9.50", "9.00", "B", "", "2"], ["2027", "3", "Lazada", "7.00", "none", "B", "", "2"]);
+                  p.d.put(await s.read()); p.d.pick(S, "theirs");""",
+                "a save that was refused": theirs + ' s.wrong.refuse = true; await p.save({ [L]: "5" });'}
+        for what, code in ways.items():
+            r = js('const s = new Sheet(HEAD), p = await new Person(s, "A").open(s); ' + code + " p.d.cancel(); if (p.d.state.dropping) p.d.drop(); return [p.d.state.mode, p.d.value(S), p.d.value(L), p.d.history().length, s.rows.length];")
+            self.assertEqual(r, ["look", "9.50", "7", 3, 4] if what.startswith("reload after") else ["look", "9", "", 1, 2], what)
+
     def test_a_save_that_ends_after_the_hub_was_locked_shows_nothing(self):
         r = js("""const s = new Sheet(HEAD), p = await new Person(s, "A").open(s); p.type({ [S]: "5" }); p.d.check(); const w = p.d.save(); p.d.reset(); await w; return [p.d.state.mode, p.d.state.book, p.d.state.note, p.saved.length];""")
         self.assertEqual(r, ["look", None, None, 0])
@@ -326,7 +348,7 @@ class Words(unittest.TestCase):
         page, ask = js(self.HTML + "return [show([]), T.askView(T.read(HEAD), 2027, () => null).sales_from];")
         self.assertNotIn("the same way", page)
         for said in (page, ask):
-            self.assertIn("The Hub counts Shopee and Lazada from SiteGiant. The sales emails count them from AutoCount for now", said)
+            self.assertIn("The Hub counts Shopee and Lazada from SiteGiant. Orders that SiteGiant's file does not have yet count from AutoCount. The sales emails count Shopee and Lazada from AutoCount for now", said)
 
     def test_a_row_that_does_not_know_the_one_before_it_is_told_in_words_that_always_hold(self):
         cases = {"the same moment": """[row("100.00", "none", "A", "1"), row("300.00", "none", "B", "2")]""", "typed by hand": """[row("100.00", "none", "A", "1"), row("300.00", "none", "", "")]""",
@@ -354,7 +376,10 @@ PAGE = """<!doctype html><meta name="viewport" content="width=device-width"><sty
 const T = window.XBHubTargets;
 """ + WORLD.replace("%", "%%") + r"""
 (async () => {
-  const out = window.__xbt_result = {}, view = document.getElementById("view"), phone = matchMedia("(max-width: 640px)").matches, tick = () => new Promise((r) => setTimeout(r, 5)), errors = [];
+  const out = window.__xbt_result = {}, view = document.getElementById("view"), tick = () => new Promise((r) => setTimeout(r, 5)), errors = [];
+  // On a slow machine the frame can get its size late, and a frame without one is a phone's.
+  while (innerWidth + "px" !== frameElement.style.width) await tick();
+  const phone = innerWidth <= 640;
   addEventListener("error", (e) => errors.push(e.message)); addEventListener("unhandledrejection", (e) => errors.push(String(e.reason && e.reason.stack || JSON.stringify(e.reason))));
   const sheet = new Sheet(%(rows)s), waiting = []; let may = true, drawn = null, shown = [];
   // As the Hub's own keeper of the place (hub_place.js): what had the focus has it again, found by its data- attributes.

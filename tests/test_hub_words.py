@@ -66,6 +66,13 @@ class Words(unittest.TestCase):
         missing = [p for p, m in zip(pairs, self.meanings(pairs)) if not m and p[1] not in ("Style", "Size")]
         self.assertEqual(missing, [])
 
+    def test_the_old_book_beside_the_two_stores_has_words(self):
+        # The page draws this table itself (History), so its titles stand here: another title there or here leaves a column without words.
+        got = self.meanings([["sideTable", t] for t in ("Old book: sales", "Old book: margin %", "MG and JBM stores now: net sales", "MG and JBM stores now: margin %")])
+        for words, book in zip(got, ("old", "old", "new", "new")):
+            self.assertIn("of the two stores in the %s AutoCount book" % book, words or "")
+        self.assertFalse(self.meanings([["sideTable", "AC2 net sales (all channels)"]])[0])
+
     def test_the_order_columns_give_the_rule_the_page_follows(self):
         # The private page draws these two tables, so their titles are named here (PR 678 review, M1).
         size = ["Suggestion: split", "Base season, full", "Suggestion: target demand", "Stock now", "Open PO", "Suggestion: order"]

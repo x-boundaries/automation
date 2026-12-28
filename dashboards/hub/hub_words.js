@@ -3,7 +3,7 @@
  * Embedded in the private Hub page by scripts/dashboard_embed.py; the page passes it to XBColumns.make()
  * (dashboards/shared/xb_columns.js), which shows the words as a hint on the column title and as a list in the table's
  * "How this is worked out" box. tests/test_hub_words.py checks that every column the Hub modules draw has its words.
- * GUIDES explains a whole view: hub_notes.js draws it. Words only: no real figures, no code, no names of people.
+ * GUIDES explains a whole view: hub_notes.js draws it. byDay(view) is one line for the page to show there. Words only: no real figures, no code, no names of people.
  */
 (function (root, factory) {
   "use strict";
@@ -61,10 +61,10 @@
     "Waiting for": "What has to arrive before the order's figure is final.",
     "AutoCount margin": "Margin as AutoCount shows it, before vouchers and fees.",
     "Units before": "Pieces sold in the month before.",
-    "AC1 sales": "Sales in the old AutoCount book, before Aug 2026.",
-    "AC1 margin %": "Margin in the old AutoCount book.",
-    "AC2 net sales (all channels)": "Sales in the new AutoCount book, since Aug 2026. Never added to the old book.",
-    "AC2 margin % before fees": "Margin in the new AutoCount book, before platform fees."
+    "Old book: sales": "Sales of the two stores in the old AutoCount book, before Aug 2026. S$ without GST.",
+    "Old book: margin %": "Margin of the two stores in the old AutoCount book.",
+    "MG and JBM stores now: net sales": "Sales of the two stores in the new AutoCount book, since Aug 2026. Never added to the old book. " + NOGST,
+    "MG and JBM stores now: margin %": "Margin of the two stores in the new AutoCount book."
   };
   var CONS = {
     say: "How many units each vendor's items moved this month. No prices.",
@@ -170,5 +170,8 @@
       missing: "Not in it: fees, cost and margin. They are on the tab From payout to margin."
     }
   };
-  return { common: COMMON, tables: T, other: other, GUIDES: GUIDES };
+  // The views that count by day or week, and the line that says which day a till sale counts on (#292 row 137).
+  var BY_DAY = ["home", "sales stores", "sales top", "buying speed", "buying seasons"];
+  function byDay(view) { return BY_DAY.indexOf(view) < 0 ? "" : "A till sale counts on the day it was rung up. Months follow AutoCount's date, so they match the books."; }
+  return { common: COMMON, tables: T, other: other, GUIDES: GUIDES, byDay: byDay };
 });
