@@ -1492,6 +1492,8 @@
   var AC1_MONEY_SCHEMA = "xb.ac1.sales_monthly_money", AC1_MONEY_MAJOR = 1;
   var AC1_VIEWS = ["years", "months", "brands", "categories"];
   var AC1_BLANK = { brands: "No brand in AC1", categories: "No category in AC1" };
+  // What the old book holds (#292 row 135; the proof is in AC2_DATA_GUIDE.md). The page uses this name, not the file's own.
+  var OLD_BOOK = "The old book: the shops only", OLD_BOOK_STORES = ["mg", "jbm"];
   var AC1_COST_RULE = "Sales and cost are AC1's Subtotal and Total Cost as exported; costs are kept to 4 decimals and rounded to the cent once per figure.";
   // Cost in ten-thousandths of a dollar, as the builder keeps it (4 decimals).
   function costUnits(v, what) {
@@ -1524,8 +1526,7 @@
     if (!raw || raw.schema !== AC1_MONEY_SCHEMA) throw fail("ac1_money_schema");
     if (parseInt(raw.schema_version, 10) !== AC1_MONEY_MAJOR) throw fail("ac1_money_version");
     fieldMap(raw.fields, ["item", "month", "sold", "subtotal", "cost"], "ac1 money");
-    var label = str(raw.label).trim();
-    if (!label) throw fail("shape", "ac1 money label missing");
+    if (!str(raw.label).trim()) throw fail("shape", "ac1 money label missing");
     var months = strList(raw.months, "ac1 money months").map(checkMonth);
     if (!months.length) throw fail("shape", "ac1 money has no months");
     months.forEach(function (m, i) { if (i && m <= months[i - 1]) throw inconsistent("months are not in order at " + m); });
@@ -1579,7 +1580,7 @@
     var years = Object.keys(byYear).sort().map(function (k) { var y = byYear[k]; y.cost = unitsToCents(y.cost4); return y; });
     if (years.some(function (y) { return !seen[y.year]; })) throw inconsistent("year_totals leaves out a year");
     return {
-      label: label, firstMonth: months[0], lastMonth: months[months.length - 1], ac2FromMonth: ac2From,
+      firstMonth: months[0], lastMonth: months[months.length - 1], ac2FromMonth: ac2From,
       months: months, gaps: gaps, partial: partial, items: items, groups: groups, types: types, itemGroup: itemGroup, itemType: itemType,
       rows: rows, monthSales: mSales, monthCost: mCost, monthCost4: mCost4, monthUnits: mUnits, years: years
     };
@@ -1594,7 +1595,7 @@
   }
   function monthNames(list) { return list.map(monthLabel).join(", "); }
 
-  /* ac1History(money, opts) -> one view of the AC1 money history, labelled with the file's label.
+  /* ac1History(money, opts) -> one view of the AC1 money history, labelled OLD_BOOK.
    * opts.view: "years" (each year, from the file's year totals), "months" (each month with the same month a
    * year before), "brands" (AC1 Item Type) or "categories" (AC1 Item Group); opts.year: "2025" for one year,
    * empty for every year. Rows carry sales, cost, profit and margin (cents, ratio) and a how text; a gap month
@@ -1624,9 +1625,9 @@
     money.months.forEach(function (m, i) { monthIx[m] = i; });
     var gaps = money.gaps.filter(inYear), partial = money.partial.filter(inYear);
     var notes = [];
-    if (gaps.length) notes.push(monthNames(gaps) + (gaps.length > 1 ? " are gaps" : " is a gap") + ": AC1 has no report for " + (gaps.length > 1 ? "them" : "it") + ", so there is no figure (never 0).");
-    if (partial.length) notes.push(monthNames(partial) + (partial.length > 1 ? " are" : " is") + " only partly in AC1's reports: shown, but never compared with another month.");
-    notes.push(money.label + ": AC1 sales up to " + monthLabel(money.lastMonth) + ", from the old AutoCount reports. Its own series: never added to AC2 figures. " + AC1_COST_RULE);
+    if (gaps.length) notes.push(monthNames(gaps) + (gaps.length > 1 ? " are gaps" : " is a gap") + ": the old book has no report for " + (gaps.length > 1 ? "them" : "it") + ", so there is no figure (never 0).");
+    if (partial.length) notes.push(monthNames(partial) + (partial.length > 1 ? " are" : " is") + " only partly in the old book's reports: shown, but never compared with another month.");
+    notes.push("The MG and JBM stores together, up to " + monthLabel(money.lastMonth) + ". Sales without GST. Never added to the new book.");
     var rows;
     if (view === "years") {
       rows = money.years.filter(function (y) { return inYear(y.year + "-01"); }).map(function (y) {
@@ -1671,22 +1672,22 @@
     var shown = rows.filter(function (r) { return !r.gap; });
     var tSales = shown.reduce(function (n, r) { return n + r.sales; }, 0), tUnits = shown.reduce(function (n, r) { return n + r.units; }, 0);
     var tCost4 = money.months.reduce(function (n, m, i) { return inYear(m) ? n + money.monthCost4[i] : n; }, 0);
-    var total = ac1Figures("all", year ? "All of " + year + " in AC1" : "All AC1 months", tSales, tCost4, tUnits);
+    var total = ac1Figures("all", year ? "All of " + year + " in the old book" : "All months of the old book", tSales, tCost4, tUnits);
     total.how = how("Total = the rows above added together; margin = sales - cost; % = margin / sales. " + AC1_COST_RULE,
       [sumSeg("sales", shown.map(function (r) { return r.sales; }), tSales)].concat(marginSegs(total)));
-    return { label: money.label, view: view, year: year, rows: rows, total: total, notes: notes };
+    return { label: OLD_BOOK, view: view, year: year, rows: rows, total: total, notes: notes };
   }
 
-  /* ac1BesideAc2(money, model) -> month by month and year by year, AC1 (to its last month) beside AC2 (all
-   * channels, from AC1's ac2_from_month), never added together: a month AC1 covers is AC1 only, even when the
-   * AC2 file has sales in it. AC2 figures are net sales and cost from the item days file (cents). */
+  /* ac1BesideAc2(money, model) -> month by month and year by year, AC1 (to its last month) beside AC2 (the
+   * MG and JBM stores only, as in AC1, from AC1's ac2_from_month), never added together: a month AC1 covers is AC1 only, even
+   * when the AC2 file has sales in it. AC2 figures are net sales and cost from the item days file (cents). */
   function ac1BesideAc2(money, model) {
-    var keys = groupOptions(model), ac2First = monthOf(model.dataFrom), ac2Last = monthOf(model.dataTo), monthIx = {};
+    var ac2First = monthOf(model.dataFrom), ac2Last = monthOf(model.dataTo), monthIx = {};
     money.months.forEach(function (m, i) { monthIx[m] = i; });
     var last = ac2Last > money.lastMonth ? ac2Last : money.lastMonth;
     var ac2Of = function (ym) {
       if (ym < money.ac2FromMonth || ym < ac2First || ym > ac2Last) return null;
-      var p = monthPeriod(model, ym), t = totals(model, p.from, p.to, keys);
+      var p = monthPeriod(model, ym), t = totals(model, p.from, p.to, OLD_BOOK_STORES);
       return { sales: t.sales, cost: t.cost, profit: t.profitBeforeFees, margin: t.marginBeforeFees, units: t.units, partial: p.partial || p.startsLate, from: dayIso(p.from), to: dayIso(p.to) };
     };
     var months = monthSeq(money.firstMonth, last).map(function (ym) {
@@ -1712,9 +1713,11 @@
       if (y.ac2) { y.ac2.profit = y.ac2.sales - y.ac2.cost; y.ac2.margin = ratio(y.ac2.profit, y.ac2.sales); }
       delete y.a1cost4;
     });
-    return { label: money.label, ac1Last: money.lastMonth, ac2From: money.ac2FromMonth, months: months, years: years,
-      note: money.label + " to " + monthLabel(money.lastMonth) + " and AC2 (all channels, net sales) from " + monthLabel(money.ac2FromMonth) +
-        " are shown side by side and never added: AC1's channel mix is not confirmed, so the two are not the same measure." };
+    // JBM's till came into the new book later than MG's: the days before are MG alone.
+    var jbm = model.rows.reduce(function (n, r) { return r.group === "jbm" && r.day < n ? r.day : n; }, Infinity);
+    return { label: OLD_BOOK, ac1Last: money.lastMonth, ac2From: money.ac2FromMonth, months: months, years: years,
+      note: "The old book holds the MG and JBM stores together, up to " + monthLabel(money.lastMonth) + ". So the same two stores stand beside it from " + monthLabel(money.ac2FromMonth) + ", never beside all channels. The two books are never added together." +
+        (jbm === Infinity ? " JBM store has no receipts in the new book yet." : jbm > monthStart(money.ac2FromMonth) ? " JBM store has receipts in the new book since " + dayLabel(jbm) + "." : "") };
   }
 
   // ---- Margin feed: read the gzipped copy first when the finance folder's latest_manifest.json lists it (with
