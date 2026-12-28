@@ -567,9 +567,25 @@ class FiguresTests(Base):
     def test_month_table_marks_the_part_month(self):
         report = self.notices()[sw.KIND_MG]["report"]
         months = section(report, "Month by month since Oct 2026")
-        self.assertEqual([r["cells"][0] for r in months["rows"]], ["Oct 2026", "Nov 2026", "Dec (to 6th)"])
-        self.assertEqual(months["rows"][-1]["style"], "muted")
-        self.assertEqual(months["rows"][-1]["cells"][3], "part month")
+        self.assertEqual([r["cells"][0] for r in months["rows"]], ["Dec (to 6th)", "Nov 2026", "Oct 2026"])
+        self.assertEqual(months["rows"][0]["style"], "muted")
+        self.assertEqual(months["rows"][0]["cells"][3], "part month")
+        # A month is still compared with the one before it, now the row below.
+        nov, octo = (Decimal(r["cells"][1].replace(",", "")) for r in months["rows"][1:])
+        self.assertEqual([r["cells"][3] for r in months["rows"][1:]], [sw.change_cell(nov, octo), "-"])
+
+    def test_every_week_and_month_table_has_the_newest_on_top(self):
+        reports = {kind: notice["report"] for kind, notice in self.notices().items()}
+        brands = sw.read_brand_months(self.f.settings(), self.snapshot(), ("2026-10", "2026-11"))
+        reports[sw.KIND_MONTHLY] = sw.build_monthly_notice(self.snapshot(), "2026-11", brands, None)[0]["report"]
+        self.assertEqual(len(reports), 6)
+        for kind, report in reports.items():
+            with self.subTest(kind=kind):
+                tables = {s["columns"][0]["label"]: [r["cells"][0] for r in s["rows"]] for s in report["sections"] if s.get("columns")}
+                months = ["Nov 2026", "Oct 2026"]
+                self.assertEqual(tables["Month"], months if kind == sw.KIND_MONTHLY else ["Dec (to 6th)", *months])
+                if kind != sw.KIND_MONTHLY:
+                    self.assertEqual(tables["Week to"], ["6 Dec", "29 Nov", "22 Nov", "15 Nov", "8 Nov", "1 Nov", "25 Oct", "18 Oct"])
 
     def test_trend_is_eight_weeks_newest_first(self):
         trend = section(self.notices()[sw.KIND_MG]["report"], "Last 8 weeks")

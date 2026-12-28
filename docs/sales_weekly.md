@@ -102,7 +102,7 @@ All money is ex-GST Singapore dollars, written `S$12,341` (tiles and the subject
 - **KPI tiles:** All channels, Stores, Online, Online share.
 - **By channel:** MG POS, JBM POS, Shopify, Shopee, Lazada, Other / wholesale and **Total**, for the two weeks and the change. The week columns are headed with their dates, for example `14-20 Dec` and `7-13 Dec`, or `30 Nov-6 Dec` across two months.
 - **Month to date by channel:** the same rows from the 1st of the month the week ends in to that Sunday, for example `Dec to 20th` (`Jan 2027` when the Sunday is the month's last day). A week across two months counts only the new month's days here. **Target** (`Dec target`) and **Of target** come from [the targets](#the-targets); `-` where none is typed. Once a target is typed for the month, a line on top says how much of it is over, for example `6 of 31 days of December are over (19%).`
-- **Last 8 weeks** and **Month by month** as Stores / Online / All, then **Share of sales this week**.
+- **Last 8 weeks** and **Month by month** as Stores / Online / All, both newest first, then **Share of sales this week**.
 
 ### The monthly email
 
@@ -153,7 +153,7 @@ The key is refused (`settings_keys`) by a clone from before it existed, so take 
 | JBM POS | as MG | Net sales, Receipts, Average sale, Days with a sale | Top brands, or "No JBM store sales this week" |
 | Marketplace | Sales before vouchers; Vouchers and discounts; Returns (credit notes); **Net sales**; Platform fees; After fees; Orders; Average order | Net sales, Orders, Average order, Platform fees | By platform (Shopee, Lazada, Total) |
 
-Every channel email also has: the last 8 weeks (newest first, bar against the largest week), month by month since the data starts (the current month as "Dec (to 6th)") and the top 8 items (from the feed).
+Every channel email also has: the last 8 weeks (newest first, bar against the largest week), month by month since the data starts (newest first, the current month on top as "Dec (to 6th)") and the top 8 items (from the feed).
 
 ### Every email
 
@@ -269,7 +269,7 @@ n8n first, so it accepts the monthly event before the task can post one. Each st
 
 ### Targets and SiteGiant: live steps
 
-Each step needs its own owner OK. Not on a Monday between 08:30 and 12:30. T1 and T2 change no email.
+Each step needs its own owner OK. Not on a Monday between 08:30 and 12:30. T1 changes no email. T2 only turns **Month by month** in the weekly email, so that the newest month is on top; it does not need T1 or T3.
 
 1. **T1, the reader:** make an import copy of `sales_targets_read.workflow.json` outside the clone, as its Setup note says: a new private webhook path and the ID of the targets Sheet. Import it inactive. In n8n, bind a new Header Auth credential on `Sales Targets Webhook` (name `X-XB-Sales-Targets`, a new secret, also saved as its own entry in Windows Credential Manager, compared by hash only) and the Google Sheets OAuth2 credential of an account that can open the Sheet on `Read Targets Sheet`. Read back (MCP off, both save-data settings `none`), publish and wait until the webhook answers.
 2. **T2, the task:** move it to a pinned clone of the merge commit ("Moving the task to a new version" above). `check` prints the same kinds as before and no `sources`.

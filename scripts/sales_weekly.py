@@ -1183,6 +1183,7 @@ def _trend_section(ctx, channels, heading="Last 8 weeks"):
 
 
 def _month_section(ctx, channels, provisional_marks=False):
+    """Newest first; each month's change is against the month before it."""
     rows, prev = [], None
     for m, first, last, partial in ctx.months():
         f = [figures(ctx.lines(c), first, last) for c in channels]
@@ -1200,7 +1201,7 @@ def _month_section(ctx, channels, provisional_marks=False):
         rows.append(row)
         prev = net
     return _table("Month by month since %s" % month_bounds(ctx.months()[0][0])[0].strftime("%b %Y"),
-                  [_col("Month", "left"), _col("Net sales"), _col("Docs"), _col("Change")], rows)
+                  [_col("Month", "left"), _col("Net sales"), _col("Docs"), _col("Change")], rows[::-1])
 
 
 def _top_section(ctx, view, key, heading, label_key, empty):
@@ -1577,7 +1578,7 @@ def build_all(ctx):
             row["style"] = "band_navy"
         trend_rows.append(row)
     month_rows = []
-    for m, first, last, partial in ctx.months():
+    for m, first, last, partial in ctx.months()[::-1]:
         label = "%s (to %s)" % (first.strftime("%b"), ordinal(last.day)) if partial else month_label(m)
         row = {"cells": [label] + [money(v) for v in _split(_all_nets(ctx, first, last))]}
         if partial:
