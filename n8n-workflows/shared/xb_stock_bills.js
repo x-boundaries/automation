@@ -1858,7 +1858,10 @@ function sbHandOver(rowId, cells, look, { sent, undo, answer, unsure }, nowIso) 
   const mine = live && tick && sbText(cells.approved_check) === sent.check_id;
   const keyed = known && look.status === 'IN AUTOCOUNT';
   const plan = known ? look.plan : null;
-  const wanted = known && tick && look.status === 'APPROVED' && Boolean(plan && plan.payload);
+  const ready = known && tick && look.status === 'APPROVED' && Boolean(plan && plan.payload);
+  // While the row still says SET ASIDE, a tick in set_aside closes it at once. A file sent now would be forgotten when the row cannot be
+  // written, so the check that opens the row again sends nothing. The next one does.
+  const wanted = ready && cells.status !== 'SET ASIDE';
   // The poster's last word on this file: whatever happens to the file now, it never posts.
   const over = Boolean(now) && now.status === 'HELD' && now.retry !== 'auto';
   // What a row without a file at the poster says, or null when it keeps what it says. A file that is taken back now uses up its tick
@@ -1879,6 +1882,7 @@ function sbHandOver(rowId, cells, look, { sent, undo, answer, unsure }, nowIso) 
     }
     // A row that is set aside is closed once the poster has given its last word, not before: it may be posting the bill right now.
     if (aside && over) return says(['', undoHint.trim()], at);
+    if (ready && !wanted && !spent) return says(['NOT SENT', 'Approved, but this row was set aside until now. The next check sends the bill.'], at);
     if (sent || spent) return says(['WITHDRAWN', 'The approval was taken back. If the poster was faster, the next check says POSTED. To send the bill, ' + (spent ? SB_NEW_TICK : 'tick approve') + '.' + undoHint], at);
     return says(['', undoHint.trim()], at);
   };

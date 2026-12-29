@@ -313,8 +313,8 @@ new one (see [the queue files](#the-queue-files-the-contract-with-the-autocount-
 | `AP_ROW_ID_INVALID`, `AP_ROW_STATUS_UNKNOWN` | a `row_id` or `status` cell was edited by hand | restore it from version history |
 | `AP_SHEET_TARGET_NOT_EMPTY` | the row under the last row has someone's text | clear that row or move the text |
 | `AP_SHEET_ROW_MOVED`, `AP_SHEET_WRITE_NOT_READ_BACK` | rows moved while the sync wrote, or the protection blocks digital@ | check those rows; the next run sets them again |
-| `AP_QUEUE_FILE_DUPLICATE` | two files with the same name in one queue folder | move the older one out of the folder |
-| `AP_QUEUE_TOO_MANY_FILES` | more than 1000 files in the queue folders | archive old files of finished rows (`POSTED` or `CANCELLED` long ago) into a subfolder |
+| `AP_QUEUE_FILE_DUPLICATE` | two files with the same name in one queue folder | move the older one out of the folder. Never both: for a stock bill (`sb-....json`) see `SB_QUEUE_TWICE` in the [stock bills runbook](stock_bills.md#when-it-stops) |
+| `AP_QUEUE_TOO_MANY_FILES` | more than 1000 files in the queue folders | archive old files of finished rows (`POSTED` or `CANCELLED` long ago) into a subfolder. **A stock bill** (`sb-....json`, tab `Stock bills`): first untick `approve` and wait for `WITHDRAWN`, else its old tick may send it again ([which rows keep their word](stock_bills.md#a-tick-that-is-used-up)) |
 | `AP_DRIVE_SEARCH_INCOMPLETE` | Google answered a file search without looking in every drive, so "not found" proves nothing; the run stopped before it created, changed or copied any file | nothing at first: Sync and Refresh Lists try again on their next run; for a consignment invoice, run its email again (a **new** invoice shows `AP_PENDING_NOT_SAVED` instead, next line). If it keeps coming, tell the automation owner |
 | `AP_PENDING_NOT_SAVED` | Add Row could not save a new invoice's queue file, so it added no row. It can mean an incomplete Google search or a wrong pending folder (a wrong id, or digital@ has no access to it): then no file was created either. It can also mean two files with that name, or an upload that failed or did not read back as sent (a file may then be left in `pending/`; the next good run fills that same file) | delete nothing. Check `pending_folder_id` and that digital@ can open the folder, then run that email again. If it comes back, tell the automation owner |
 | `AP_PENDING_READ_FAILED` (Add Row) | the invoice already has its row, but its stored invoice file in `pending/` could not be read, or it is empty. Nothing was changed | delete nothing. Run that email again. If it comes back, tell the automation owner |
@@ -733,7 +733,8 @@ invoice), and nothing is written to the old folder instead. But a result file th
    back that `as_at` in the `Lists` tab is new.
 
 **Undo of the move:** switch Sync off if it is on. Check that no file waits in the new folders; one that does is moved back
-by hand first (not the made-up row's: those go to the bin, and a result file the poster wrote again may stay).
+by hand first (not the made-up row's: those go to the bin, and a result file the poster wrote again may stay). For a stock
+bill (`sb-....json`) first untick `approve` in its row and wait for `WITHDRAWN` ([why](stock_bills.md#a-tick-that-is-used-up)).
 Put back the old id in Add Row and publish it again, put back **all four** old ids in Sync, and set the poster's `queue_root` back. Read back the five ids. If Refresh Lists was changed, put its old id back too.
 
 ### Rollback

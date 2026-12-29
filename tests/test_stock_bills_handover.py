@@ -1213,6 +1213,73 @@ class SetAsideTests(HandOverCase):
         self.check(world, "SB_QUEUE_READ", fail={"Download Queue File": 500})
         self.assertEqual(("SET ASIDE", "SENT"), (world.row("70002")["status"], world.row("70001")["posting"]))
 
+    def aside(self) -> World:
+        """Approved and set aside before a check had sent it: the row is closed and never went out."""
+        world = self.bill(tick=False)
+        world.approve()
+        world.fill(set_aside=True)
+        self.check(world)
+        self.assertEqual(("SET ASIDE", "", ""), (world.row()["status"], *self.says(world)))
+        self.assertNotIn("Compare Bills", self.check(world)["steps"])
+        return world
+
+    def test_a_row_that_is_put_back_is_sent_by_the_check_after_the_one_that_opened_it(self) -> None:
+        world = self.aside()
+        world.fill(set_aside=False)
+        self.assertEqual([], self.check(world)["saved"])
+        self.assertEqual("APPROVED", world.row()["status"])
+        self.assertSays(world, "NOT SENT", "The next check sends the bill")
+        self.assertEqual(1, len(self.check(world)["saved"]))
+        self.assertSays(world, "SENT")
+        # Also after an earlier file was taken back, with a new tick that a check could tell from the old one.
+        world.fill(set_aside=True)
+        self.check(world)
+        world.fill(approve=False)
+        self.check(world)
+        self.assertUnticked(world)
+        world.fill(set_aside=False, approve=True)
+        self.assertEqual([], self.check(world)["saved"])
+        self.assertSays(world, "NOT SENT", "The next check sends the bill")
+        self.assertUnticked(world)
+        self.assertEqual(1, len(self.check(world)["saved"]))
+        self.assertSays(world, "SENT")
+
+    def test_a_row_that_cannot_be_written_after_it_was_put_back_sends_nothing(self) -> None:
+        # While the row still says SET ASIDE, setting it aside again closes it: a file sent now would be forgotten.
+        world = self.aside()
+        world.fill(set_aside=False)
+        for _ in range(2):
+            self.assertEqual([], self.check(world, "SB_SHEET_WRITE", fail={"Write Rows": 500})["saved"])
+            self.assertEqual("SET ASIDE", world.row()["status"])
+        self.assertIsNone(self.content(world))
+
+    def test_a_file_that_could_not_be_taken_back_is_taken_back_after_the_row_is_put_back(self) -> None:
+        world = self.bill()
+        world.fill(set_aside=True)
+        self.check(world, "SB_QUEUE_SAVE", save_fails=True)
+        self.assertEqual("SET ASIDE", world.row()["status"])
+        self.assertSays(world, "NOT TAKEN BACK")
+        world.fill(set_aside=False)
+        self.check(world)
+        self.assertIs(True, self.sent(world)["payload"]["withdrawn"])
+        self.assertSays(world, "WITHDRAWN", UsedUpTickTests.NEW_TICK)
+
+    def test_a_row_that_is_set_aside_again_after_an_unwritten_send_takes_its_file_back(self) -> None:
+        # The check that opened the row could write it, the one that sent the bill could not.
+        for code, step in (("SB_SHEET_WRITE", "Write Rows"), ("SB_SHEET_READ", "Read Sheet After Saving")):
+            for also in ({}, {"approve": False}):
+                with self.subTest(step, also=also):
+                    world = self.aside()
+                    world.fill(set_aside=False)
+                    self.check(world)
+                    self.check(world, code, fail={step: 500})
+                    self.assertNotIn("withdrawn", self.sent(world)["payload"])
+                    world.fill(set_aside=True, **also)
+                    self.check(world)
+                    self.assertIs(True, self.sent(world)["payload"]["withdrawn"])
+                    self.assertEqual("SET ASIDE", world.row()["status"])
+                    self.assertSays(world, "WITHDRAWN")
+
     def test_a_bill_that_staff_keyed_is_not_for_staff_to_key(self) -> None:
         # Never sent: approved and keyed before the hand-over was switched on.
         world = self.bill(tick=False)
@@ -1451,6 +1518,18 @@ class RealPosterTests(HandOverCase):
         self.assertEqual("POSTED", self.go(world)["status"])
         self.check(world, ac=self.books_now())
         self.assertSays(world, "POSTED", "To cancel it, tick undo")
+
+    def test_a_bill_that_is_put_back_and_set_aside_again_is_not_posted(self) -> None:
+        world = self.bill(tick=False)
+        world.approve()
+        world.fill(set_aside=True)
+        self.check(world)
+        world.fill(set_aside=False)
+        self.check(world, "SB_SHEET_WRITE", fail={"Write Rows": 500})
+        world.fill(set_aside=True)
+        self.check(world)
+        self.go(world)
+        self.assertEqual([], self.case.bridge.posts)
 
     def test_a_bill_that_was_set_aside_too_late_says_that_it_was_posted(self) -> None:
         world = self.bill()
