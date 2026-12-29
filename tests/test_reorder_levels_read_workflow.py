@@ -84,8 +84,8 @@ class Walk:
     `steps` yields each piece of JavaScript and takes its result back, so that run_walks can run many calls together.
     """
 
-    def __init__(self, google, body, headers=None):
-        self.google, self.done, self.path = google, {}, []
+    def __init__(self, google, body, headers=None, workflow=WORKFLOW):
+        self.google, self.done, self.path, self.workflow = google, {}, [], workflow
         self.items = [{"json": {"headers": headers or {"content-type": "application/json"}, "params": {}, "query": {}, "body": body}}]
         self.status = self.answer = None
 
@@ -99,9 +99,10 @@ class Walk:
         return result["output"][0]["json"].get("value")
 
     def steps(self):
-        name, items = "Reorder Levels Webhook", self.items
+        nodes = {n["name"]: n for n in self.workflow["nodes"]}
+        (name,), items = [n["name"] for n in nodes.values() if n["type"].endswith(".webhook")], self.items
         while True:
-            node, output = NODES[name], 0
+            node, output = nodes[name], 0
             kind, p = node["type"].rsplit(".", 1)[1], node["parameters"]
             self.path.append(name)
             if kind == "respondToWebhook":
@@ -126,7 +127,7 @@ class Walk:
             elif kind == "httpRequest":
                 items = [{"json": self.google.get((yield from self.value(p["url"], items)))}]
             self.done[name] = items
-            name = WORKFLOW["connections"][name]["main"][output][0]["node"]
+            name = self.workflow["connections"][name]["main"][output][0]["node"]
 
 
 def run_walks(walks):

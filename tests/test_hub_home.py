@@ -27,19 +27,19 @@ def node(fn, **job):
 
 
 class Files(unittest.TestCase):
-    NIGHT = {k: "2026-11-11T02:40:00" for k in ("feed", "itemDays", "orders", "index", "state", "purchasing", "consignment")}
+    NIGHT = {k: "2026-11-11T02:40:00" for k in ("feed", "itemDays", "orders", "shopify", "index", "state", "purchasing", "consignment")}
 
     def test_every_nightly_file_is_looked_at_with_its_own_limit(self):
         got = node("files", at=dict(self.NIGHT, state="2026-11-11T00:00:01+08:00", weekly=[{"name": "Weekly"}]))
         self.assertEqual([(f["name"], f["staleAfterMinutes"]) for f in got[:-1]], [
-            ("Sales and margin figures", 1590), ("Sales by item and day", 1590), ("Orders of Shopify, stores and wholesale", 1590), ("Item list and stock now", 180),
+            ("Sales and margin figures", 1590), ("Sales by item and day", 1590), ("Orders of Shopify, stores and wholesale", 1590), ("Check against Shopify", 1590), ("Item list and stock now", 180),
             ("Stock history", 1590), ("Purchase orders", 1590), ("Consignment month", 1590)])
-        self.assertEqual((got[0]["asOf"], got[4]["asOf"], got[-1]), ("2026-11-11T02:40:00+08:00", "2026-11-11T00:00:01+08:00", {"name": "Weekly"}), "a time without an offset is Singapore's")
+        self.assertEqual((got[0]["asOf"], got[5]["asOf"], got[-1]), ("2026-11-11T02:40:00+08:00", "2026-11-11T00:00:01+08:00", {"name": "Weekly"}), "a time without an offset is Singapore's")
 
     def test_a_file_that_could_not_be_read_is_named_and_one_nobody_waits_for_is_not(self):
-        got = node("files", at=dict(self.NIGHT, state=None, index=""), off=["purchasing", "consignment"])
-        self.assertEqual([f["name"] for f in got if f["asOf"] is None], ["Item list and stock now", "Stock history"])
-        self.assertEqual(len(got), 5)
+        got = node("files", at=dict(self.NIGHT, state=None, index="", shopify=None), off=["purchasing", "consignment"])
+        self.assertEqual([f["name"] for f in got if f["asOf"] is None], ["Check against Shopify", "Item list and stock now", "Stock history"])
+        self.assertEqual(len(got), 6)
 
 
 class ConsignmentFile(unittest.TestCase):

@@ -442,12 +442,19 @@ class ReasonsTest(ChecksCase):
         self.assertEqual(self.lines(entry)[-1], ("2026-12-20", None, 0, -5000, 0))
         self.assertEqual(sum(line[3] for line in self.lines(entry)), 0)
         self.assertEqual((entry["autocount"], entry["autocount_documents"], entry["shopify"]), ([1, 5000], 3, [1, 10000]))
+        first = date.fromisoformat(self.list()["data_from"])
+        sold = [(str(first + timedelta(days=day)), *rest) for day, *rest in entry["autocount_lines"]]
+        self.assertEqual((sum(line[2] for line in sold), sum(line[3] for line in sold)), (1, 5000), "without the money on no item, as in the orders file")
+        self.assertEqual({line[0] for line in sold}, {"2026-11-10", "2026-11-14"})
 
     def test_a_refund_on_a_credit_note_without_an_item_is_counted_once(self):
         self.sold("#9101", "2026-11-10", ("SKU-A", 1, 10000, 4000), ("SKU-B", 1, 5000, 2000))
         self.shop.event("#9101", "2026-11-14", product("SKU-B", -1, -5000, "RETURN"))
         self.books.document("CN", "CN-9101", "2026-11-14", "#9101", no_item=-5000)
-        self.assertEqual(self.checked(), {})
+        entry = self.checked()["#9101"]
+        self.assertEqual((entry["why"], entry["to_put_right"]), (["money_on_no_item"], True), "the day adds up, but the item never came back in AutoCount")
+        self.assertEqual(self.lines(entry), [("2026-11-14", None, 0, 5000, 0), ("2026-11-14", "SKU-B", -1, -5000, -2000)])
+        self.assertEqual(self.list()["counts"]["not_explained"], 0)
 
     def test_half_a_correction_on_a_document_without_an_item(self):
         self.refunded_twice()
@@ -459,7 +466,36 @@ class ReasonsTest(ChecksCase):
         """The builder shares a discount by the items' prices, so a free item takes none of it."""
         self.shop.order("#9119", "2026-12-10", product("SKU-A", 1, 0), sale("ADJUSTMENT", "RETURN", -700))
         self.books.document("IV", "IV-9119", "2026-12-10", "#9119", ("SKU-A", 1, 0, 4000), no_item=-700)
-        self.assertEqual(self.checked(), {})
+        entry = self.checked()["#9119"]
+        self.assertEqual((entry["why"], entry["to_put_right"]), (["money_on_no_item"], False))
+        self.assertEqual(self.lines(entry), [("2026-12-10", None, 0, 700, 0), ("2026-12-10", "SKU-A", 0, -700, 0)])
+
+    def test_money_on_no_item_that_adds_up_on_another_day(self):
+        self.sold("#9101", "2026-11-10", ("SKU-A", 1, 10000, 4000))
+        self.shop.event("#9101", "2026-11-14", sale("ADJUSTMENT", "RETURN", -700))
+        self.books.document("CN", "CN-9101", "2026-11-16", "#9101", no_item=-700)
+        entry = self.checked()["#9101"]
+        self.assertEqual((entry["why"], entry["to_put_right"]), (["money_on_no_item"], False))
+        self.assertEqual(self.lines(entry), [("2026-11-14", "SKU-A", 0, -700, 0), ("2026-11-16", None, 0, 700, 0)])
+
+    def test_money_on_no_item_that_cancels_out_on_its_day_is_no_difference(self):
+        """An order stands on the list only with a line to add; without one it would also get the reason of an order too new to judge."""
+        self.sold("#9101", "2026-11-10", ("SKU-A", 1, 10000, 4000))
+        self.books.document("CN", "CN-9101", "2026-11-14", "#9101", no_item=-700)
+        self.books.document("IV", "DN-9101", "2026-11-14", "#9101", no_item=700)
+        self.assertNotIn("#9101", self.checked())
+
+    def test_a_document_without_an_order_number_that_sells_nothing_is_no_difference(self):
+        self.books.document("IV", "IV-EMPTY", "2026-12-12", "")
+        self.books.document("IV", "IV-GIFT-NOTE", "2026-12-12", "", ("SKU-A", 0, 0, 0))
+        found = self.checked()
+        self.assertEqual([number for number in ("IV-EMPTY", "IV-GIFT-NOTE") if number in found], [])
+
+    def test_money_on_no_item_that_does_not_add_up_is_still_not_explained(self):
+        self.sold("#9101", "2026-11-10", ("SKU-A", 1, 10000, 4000))
+        self.shop.event("#9101", "2026-11-14", sale("ADJUSTMENT", "RETURN", -700))
+        self.books.document("CN", "CN-9101", "2026-11-14", "#9101", no_item=-900)
+        self.assertEqual(self.checked()["#9101"]["why"], ["not_explained"])
 
     def test_money_on_no_item_without_an_order_number_is_left_out(self):
         self.books.document("CN", "CN-HAND", "2026-12-12", "", no_item=-2500)
@@ -859,13 +895,11 @@ class KeyTest(ChecksCase):
 
 
 @unittest.skipUnless(shutil.which("node"), "a Node runtime is required to run the Hub's own code")
-class WholeWayTest(ChecksCase):
-    """The real nightly builder makes AutoCount's files, the real command the list, and the Hub's own code adds AutoCount up.
+class WholeWay(ChecksCase):
+    """The real nightly builder makes AutoCount's files and the real command the list. Also used by test_hub_shopify.py.
 
     One order of 150.00: one item for 50.00 comes back, and the plugin takes it off twice."""
 
-    HUB = """const hub = require(process.argv[1]), model = hub.parseItemDays(JSON.parse(require("fs").readFileSync(0, "utf8")));
-        console.log(JSON.stringify(hub.totals(model, model.dataFrom, model.dataTo, ["shopify"], {})));"""
     ADJUSTMENT = {"item_code": "ZA003", "item_description": "Adjustment", "item_group": "FAKE-FEE-GROUP", "item_category": "", "item_brand": "", "qty": "1", "cost": "0"}
 
     def setUp(self):
@@ -884,14 +918,14 @@ class WholeWayTest(ChecksCase):
         self.shop.order("#1001", "2026-11-10", product(self.jacket["item_code"], 1, 10000), product("ZP002", 1, 5000))
         self.shop.event("#1001", "2026-11-14", product("ZP002", -1, -5000, "RETURN"))
 
-    def night(self, *lines):
-        """(what the Hub reads from AutoCount, what the list adds) in cents."""
+    def build(self, *lines, as_of="2026-12-01T02:40:11"):
+        """AutoCount's nightly files with these sales lines beside the fixture's; the list job then reads them. -> their folder."""
         path = self.dir / "lines.csv"
         with open(path, "w", newline="", encoding="utf-8") as handle:
             writer = csv.DictWriter(handle, self.head)
             writer.writeheader()
             writer.writerows([*self.others, *lines])
-        run = nightly.BuildRun(str(self.dir), lines=(path,), as_of="2026-12-01T02:40:11")
+        run = nightly.BuildRun(str(self.dir), lines=(path,), as_of=as_of)
         self.assertEqual(run.proc.returncode, 0, run.proc.stdout + run.proc.stderr)
         finance, sales = run.out / "finance", run.out / "sales"
         table = json.loads(gzip.decompress((finance / outputs.ORDER_LINES_NAME).read_bytes()))
@@ -900,6 +934,18 @@ class WholeWayTest(ChecksCase):
         self.list_file = finance / checks.LIST_FILE
         self.settings.update(autocount_finance_folder=str(finance), autocount_sales_folder=str(sales), list_file=str(self.list_file), adjustment_item_code="ZA003")
         self.shop.since = f"{date.fromisoformat(table['data_from']) - timedelta(days=1)}T16:00:00Z"
+        return finance
+
+
+class WholeWayTest(WholeWay):
+    """The Hub's own code adds AutoCount up."""
+
+    HUB = """const hub = require(process.argv[1]), model = hub.parseItemDays(JSON.parse(require("fs").readFileSync(0, "utf8")));
+        console.log(JSON.stringify(hub.totals(model, model.dataFrom, model.dataTo, ["shopify"], {})));"""
+
+    def night(self, *lines):
+        """(what the Hub reads from AutoCount, what the list adds) in cents."""
+        finance = self.build(*lines)
         self.job(expect="done", day="2026-12-01", write=False)
         added = subprocess.run([shutil.which("node"), "-e", self.HUB, str(REPO / "dashboards" / "hub" / "hub_metrics.js")],
                                input=gzip.decompress((finance / outputs.ITEM_DAYS_NAME).read_bytes()), capture_output=True, timeout=60)
@@ -917,6 +963,7 @@ class WholeWayTest(ChecksCase):
     def test_the_refund_is_a_credit_note_without_an_item(self):
         note = {**self.taken_off, "doc_type": "CN", "doc_no": "CN-B", "doc_date": "2026-11-14", "item_code": "NO-ITEM-CODE", "item_group": "", "qty": "0"}
         self.assertEqual(self.night(*self.sale, note), (10000, 0))
+        self.assertEqual([order["why"] for order in self.list()["orders"]], [["money_on_no_item"]], "it adds up, but the Hub has the refund on no day")
 
 
 class ListFileTest(ChecksCase):
@@ -928,7 +975,7 @@ class ListFileTest(ChecksCase):
         self.assertEqual(sorted(found), ["autocount_as_of", "basis", "checked_to", "counts", "data_from", "line_fields", "made_at", "months", "orders", "schema"])
         self.assertEqual((found["schema"], found["data_from"], found["autocount_as_of"]), ("xb.shopify_differences.v1", "2026-08-01", "2026-12-27T02:40:11"))
         self.assertEqual(found["line_fields"], ["day", "item_code", "units", "net_sale", "cost"])
-        self.assertEqual(sorted(found["orders"][0]), ["autocount", "autocount_documents", "document", "lines", "order", "shopify", "to_put_right", "why"])
+        self.assertEqual(sorted(found["orders"][0]), ["autocount", "autocount_documents", "autocount_lines", "document", "lines", "order", "shopify", "to_put_right", "why"])
         self.assertEqual(found["months"]["2026-11"], {"autocount": 5000, "reasons": {"refund_twice": 5000}, "rounding_left": 0, "shopify": 10000})
 
     def test_a_copy_that_was_cut_short_is_put_right_by_the_next_run(self):
@@ -1090,7 +1137,7 @@ class RunbookTest(unittest.TestCase):
     def test_every_code_and_reason_is_explained(self):
         """A code on the screen or a reason in the list that the runbook does not name helps nobody."""
         text = (REPO / "docs" / "sales_checks.md").read_text(encoding="utf-8")
-        reasons = (checks.TWICE, checks.NOT_INVOICED, checks.LIST_PRICE, checks.NO_GST, checks.GIFT_CARD, checks.OTHER_DAY, checks.NEVER, checks.NOT_YET,
+        reasons = (checks.TWICE, checks.NOT_INVOICED, checks.LIST_PRICE, checks.NO_GST, checks.GIFT_CARD, checks.ON_NO_ITEM, checks.OTHER_DAY, checks.NEVER, checks.NOT_YET,
                    checks.NO_NUMBER, checks.NOT_IN_SHOPIFY, checks.NOT_EXPLAINED)
         self.assertEqual([word for word in (*checks.CODES, *reasons) if f"`{word}`" not in text], [])
 

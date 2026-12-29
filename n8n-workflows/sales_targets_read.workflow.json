@@ -1,0 +1,450 @@
+{
+  "id": "xbSalesTargetsRd1",
+  "name": "Sales Targets - Read",
+  "active": false,
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "REPLACE_WITH_SALES_TARGETS_WEBHOOK_PATH",
+        "authentication": "headerAuth",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "00000000-0000-4000-8292-000000000201",
+      "name": "Sales Targets Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "00000000-0000-4000-8292-000000000203",
+              "leftValue": "={{ Object.keys($json.headers || {}).map((name) => name.toLowerCase()).some((name) => ['cf-ray', 'cf-connecting-ip', 'cf-ipcountry', 'cf-visitor', 'x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto', 'x-real-ip'].includes(name)) }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "00000000-0000-4000-8292-000000000202",
+      "name": "Request Came Through Proxy",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        220,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "noData",
+        "options": {
+          "responseCode": 404
+        }
+      },
+      "id": "00000000-0000-4000-8292-000000000204",
+      "name": "Respond Not Found",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.3,
+      "position": [
+        440,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Closed question of the sales email job (scripts/sales_weekly.py, #292). It names no column and no month: what can leave the\n// Sheet is fixed further on, whatever the caller sends. A wrong question reads nothing and answers 400.\nfunction problem(body) {\n  if (!body || typeof body !== 'object' || Array.isArray(body)) return 'TARGETS_KEYS';\n  if (Object.keys(body).sort().join() !== 'run_id,schema') return 'TARGETS_KEYS';\n  if (body.schema !== 'xb.sales_targets.request.v1') return 'TARGETS_SCHEMA';\n  if (typeof body.run_id !== 'string' || !/^sw-\\d{8}T\\d{6}-[0-9a-f]{6}$/.test(body.run_id)) return 'TARGETS_RUN_ID';\n  return '';\n}\n\nconst body = $input.first().json.body;\nconst reason = problem(body);\nif (reason) return [{ json: { valid: false, status: 400, reason } }];\nreturn [{ json: { valid: true, run_id: body.run_id } }];\n"
+      },
+      "id": "00000000-0000-4000-8292-000000000205",
+      "name": "Check Targets Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        440,
+        400
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "00000000-0000-4000-8292-000000000207",
+              "leftValue": "={{ $json.valid === true }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "00000000-0000-4000-8292-000000000206",
+      "name": "Request Is Valid",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        660,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "00000000-0000-4000-8292-000000000209",
+              "name": "spreadsheet_id",
+              "value": "REPLACE_WITH_SALES_TARGETS_SPREADSHEET_ID",
+              "type": "string"
+            },
+            {
+              "id": "00000000-0000-4000-8292-000000000210",
+              "name": "sheet_tab",
+              "value": "Targets",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "00000000-0000-4000-8292-000000000208",
+      "name": "Sheet Settings",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        880,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ 'https://sheets.googleapis.com/v4/spreadsheets/' + $json.spreadsheet_id + '/values:batchGet?' + ['A1:H1', 'A:E'].map((cells) => 'ranges=' + encodeURIComponent(\"'\" + $json.sheet_tab.replace(/'/g, \"''\") + \"'!\" + cells)).join('&') + '&majorDimension=ROWS&valueRenderOption=FORMATTED_VALUE' }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleSheetsOAuth2Api",
+        "sendQuery": false,
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "json"
+            }
+          },
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          },
+          "timeout": 15000
+        }
+      },
+      "id": "00000000-0000-4000-8292-000000000211",
+      "name": "Read Targets Sheet",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1100,
+        200
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// The answer to the job: every row with something in its first five columns, as [sheet row, year, month, channel, target, before].\n// The cells go on as text; the job applies the page's rules (dashboards/hub/hub_targets.js). Who saved a row, when, and its save\n// id are never read: only their titles are, because the page too accepts the Sheet only with all eight titles.\nconst TITLES = ['year', 'month', 'channel', 'target', 'before', 'saved_by', 'saved_at', 'save_id'];\nconst COLUMNS = 5;\nconst LONGEST = 40;\nconst stop = (status, reason) => [{ json: { ready: false, status, reason } }];\n// A longer text is no year, channel or figure. It is not cut: a part of it could look like one.\nconst cellOut = (value) => {\n  const text = value === undefined || value === null ? '' : String(value);\n  return text.trim() === '' ? null : text.length > LONGEST ? '#TOO LONG' : text;\n};\n\nconst answer = $input.first().json;\n// Google's own error text is never passed on: it may name the Sheet or an account.\nif (!answer || answer.statusCode === undefined) return stop(502, 'TARGETS_GOOGLE_NO_ANSWER');\nif (answer.statusCode !== 200) return stop(502, 'TARGETS_GOOGLE_REFUSED');\nconst ranges = answer.body && answer.body.valueRanges;\nif (!Array.isArray(ranges) || ranges.length !== 2) return stop(502, 'TARGETS_GOOGLE_UNREADABLE');\nconst [titles, cells] = ranges.map((range) => (range && range.values === undefined ? [] : range && range.values));\nif (![titles, cells].every((rows) => Array.isArray(rows) && rows.every(Array.isArray))) return stop(502, 'TARGETS_GOOGLE_UNREADABLE');\nif (!titles.length || TITLES.some((title, n) => titles[0][n] !== title)) return stop(422, 'TARGETS_TITLES');\n\nconst rows = [];\nfor (let n = 1; n < cells.length; n += 1) {\n  const row = Array.from({ length: COLUMNS }, (_, at) => cellOut(cells[n][at]));\n  if (row.some((cell) => cell !== null)) rows.push([n + 1, ...row]);\n}\nreturn [{ json: { ready: true, answer: { ok: true, schema: 'xb.sales_targets.v1', run_id: $('Check Targets Request').first().json.run_id,\n  read_at: new Date().toISOString(), rows } } }];\n"
+      },
+      "id": "00000000-0000-4000-8292-000000000212",
+      "name": "Build Answer",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1320,
+        200
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "00000000-0000-4000-8292-000000000214",
+              "leftValue": "={{ $json.ready === true }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "00000000-0000-4000-8292-000000000213",
+      "name": "Answer Is Ready",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1540,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $json.answer }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "00000000-0000-4000-8292-000000000215",
+      "name": "Respond Targets",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.3,
+      "position": [
+        1760,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { ok: false, reason: $json.reason } }}",
+        "options": {
+          "responseCode": "={{ $json.status }}"
+        }
+      },
+      "id": "00000000-0000-4000-8292-000000000216",
+      "name": "Respond Problem",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.3,
+      "position": [
+        1760,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { ok: false, reason: 'TARGETS_INTERNAL_ERROR' } }}",
+        "options": {
+          "responseCode": 500
+        }
+      },
+      "id": "00000000-0000-4000-8292-000000000217",
+      "name": "Respond Internal Error",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.3,
+      "position": [
+        1760,
+        700
+      ]
+    },
+    {
+      "parameters": {
+        "content": "# START HERE: Sales Targets - Read\n\n- **What it is for:** it reads the sales targets for the weekly and monthly sales emails. Staff type them on the Sales targets page of the XB Performance Hub, which keeps them in a Google Sheet. This only reads: it never changes the Sheet.\n- **When:** the sales email job on the server PC (`\\XB\\XB-SalesWeekly`, `scripts/sales_weekly.py`) calls it once, right before it builds an email (Monday 09:00; again at 10:00, 11:00 or 12:00 if the email has not gone out).\n- **Input (closed):** `xb.sales_targets.request.v1`: `schema` and `run_id`, nothing else.\n- **Flow:** Header Auth on the webhook -> proxy headers present: 404 -> strict check of the request -> one read of the tab: the titles in row 1, and columns A to E -> check the titles -> answer.\n- **Output (200):** `xb.sales_targets.v1`: `run_id`, `read_at`, `rows` as `[sheet row, year, month, channel, target, before]`, all text as the Sheet shows it. An empty cell is `null`; `none` means the target was taken away. The job checks every row by the page's own rules. Who saved a row and when are never read.\n- **When it cannot read:** 400 the request is wrong; 422 row 1 does not hold the page's titles (`TARGETS_TITLES`); 502 Google did not answer or refused; 500 internal error. The answer holds only the reason, never a cell. The job tries once more, then sends the email with \"-\" for the targets and says so in it.\n- **Who acts:** wrong titles are put back in the Sheet by its owner. For the rest see docs/sales_weekly.md, \"The targets\".\n- **Privacy:** no executions are saved: the webhook item holds the Header Auth secret. Request headers are never read except the proxy check.\n",
+        "height": 560,
+        "width": 960
+      },
+      "id": "00000000-0000-4000-8292-000000000218",
+      "name": "Start Here",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -40,
+        -560
+      ]
+    },
+    {
+      "parameters": {
+        "content": "# Setup (local import copy only)\n\n- Import inactive; publishing is a separate owner OK.\n\n## Required manual configuration:\n\n- **Sales Targets Webhook**\n  - `Path`: replace `REPLACE_WITH_SALES_TARGETS_WEBHOOK_PATH` with a new private path (8-128 of A-Z a-z 0-9 _ -); the job's `targets.webhook_url` ends with the same path.\n- **Sheet Settings**\n  - `spreadsheet_id`: replace `REPLACE_WITH_SALES_TARGETS_SPREADSHEET_ID` with the ID of the sales targets Sheet.\n  - `sheet_tab`: stays `Targets`, the tab the page writes to.\n- **Read Targets Sheet**\n  - `Google Sheets OAuth2 API`: choose the credential whose account can open the Sheet.\n\nThe Header Auth credential is bound on the webhook in n8n only; its header name is the job's `targets.auth_header_name`. Runbook: docs/sales_weekly.md.\n",
+        "height": 560,
+        "width": 680
+      },
+      "id": "00000000-0000-4000-8292-000000000219",
+      "name": "Setup",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        960,
+        -560
+      ]
+    }
+  ],
+  "connections": {
+    "Sales Targets Webhook": {
+      "main": [
+        [
+          {
+            "node": "Request Came Through Proxy",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Request Came Through Proxy": {
+      "main": [
+        [
+          {
+            "node": "Respond Not Found",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Check Targets Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Targets Request": {
+      "main": [
+        [
+          {
+            "node": "Request Is Valid",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Internal Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Request Is Valid": {
+      "main": [
+        [
+          {
+            "node": "Sheet Settings",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Problem",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sheet Settings": {
+      "main": [
+        [
+          {
+            "node": "Read Targets Sheet",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Targets Sheet": {
+      "main": [
+        [
+          {
+            "node": "Build Answer",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Answer": {
+      "main": [
+        [
+          {
+            "node": "Answer Is Ready",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Internal Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Answer Is Ready": {
+      "main": [
+        [
+          {
+            "node": "Respond Targets",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Problem",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "availableInMCP": false,
+    "timezone": "Asia/Singapore",
+    "saveDataErrorExecution": "none",
+    "saveDataSuccessExecution": "none",
+    "saveManualExecutions": false,
+    "saveExecutionProgress": false
+  },
+  "staticData": null,
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "nodeGroups": [],
+  "versionId": "00000000-0000-4000-8292-000000001200"
+}
