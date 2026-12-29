@@ -37,7 +37,8 @@ AutoCountLine = namedtuple("AutoCountLine", "platform number day code cents")  #
 
 
 class Unusable(Exception):
-    """The file cannot be used. code: "absent" (it has no part of SiteGiant's) or "refused" (it does not add up)."""
+    """SiteGiant's figures cannot be used. code: "absent" (the file has no part of SiteGiant's) or "refused" (the file does
+    not add up, or AutoCount's orders in the feed do not add up to the sales lines)."""
 
     def __init__(self, code, detail=""):
         super().__init__(detail or code)

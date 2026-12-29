@@ -808,7 +808,8 @@ def _autocount_orders(snap):
 
 def read_market(settings, snap):
     """(MarketSales, None), or (None, "missing", "absent" or "refused") when the file cannot be used: all of Shopee and
-    Lazada then stays AutoCount's, as on the Hub. The file is not in the nightly manifest; it has checks of its own."""
+    Lazada then stays AutoCount's, as on the Hub. The file is not in the nightly manifest; it has checks of its own.
+    "refused" also when the file is good but the feed's orders do not add up to the sales lines (_autocount_orders)."""
     path = Path(settings["finance_folder"]) / mos.FILE
     if not path.exists():
         return None, "missing"

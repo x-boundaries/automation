@@ -320,7 +320,10 @@ The email went out with `-` and said so. The reason is `sources.targets` in `sal
 | `status_403`, `secret_unavailable` | The secret differs or is not in Credential Manager | Save the same secret on both sides |
 | any other word | The reader and the task do not fit each other | Report the word to the automation programme |
 
-`targets_bad_rows` names Sheet rows that are no target (an unknown channel, a figure that is not one). `sources.shopee_lazada`: `sitegiant` is good; `missing` (no file), `refused` (it failed its checks) or `absent` (a file from before the per-order figures) mean AutoCount's figures were used: see [the marketplace job](marketplace_returns.md).
+`targets_bad_rows` names Sheet rows that are no target (an unknown channel, a figure that is not one). `sources.shopee_lazada`: `sitegiant` is good; `missing` (no file), `absent` (a file from before the per-order figures) or `refused` mean AutoCount's figures were used. `refused` has two causes, and the Hub tells them apart:
+
+- **The Hub also shows AutoCount's figures:** SiteGiant's file failed its checks. For this, `missing` and `absent`, see [the marketplace job](marketplace_returns.md).
+- **The Hub shows SiteGiant's figures:** the file is good, but the marketplace orders in the nightly feed do not add up to the sales files or cannot be read. Look at the [nightly sales job](autocount2-automation/sales_extract_runbook.md).
 
 To see that it works again, run `check`. An email already sent is not sent again.
 
