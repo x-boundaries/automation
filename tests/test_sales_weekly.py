@@ -566,7 +566,7 @@ class FiguresTests(Base):
         self.assertEqual(parts, everything)
         self.assertEqual(row(table, "Other / wholesale")["cells"][3], "new")
         self.assertEqual([s["heading"] for s in report["sections"]],
-                         ["By channel", "Month to date by channel", "Last 8 weeks", "Month by month since Oct 2026",
+                         ["By channel", "Last 8 weeks", "Month by month since Oct 2026",
                           "Share of sales this week", sw.ALSO])
 
     def test_month_table_marks_the_part_month(self):
@@ -907,6 +907,7 @@ class RendererContractTests(Base):
             (lambda r: r["sections"][0]["rows"][0]["cells"].append("x"), "NOTICE_REPORT_VALUE"),
             (lambda r: r["sections"][0]["rows"][0]["cells"].__setitem__(0, "x" * 121), "NOTICE_REPORT_TEXT"),
             (lambda r: r["sections"].extend([r["sections"][0]] * 2), "NOTICE_REPORT_LIMIT"),
+            (lambda r: r["sections"][0]["columns"].extend([{"label": "x", "align": "right"}] * 3), "NOTICE_REPORT_LIMIT"),
             (lambda r: r["sections"][0].update(rows=r["sections"][0]["rows"] * 4), "NOTICE_REPORT_LIMIT"),
             (lambda r: r["sections"].append({"heading": "x", "kind": "bullets", "rows": [{"cells": ["x"]}],
                                              "columns": [{"label": "x", "align": "left"}]}), "NOTICE_REPORT_VALUE"),
@@ -1210,7 +1211,7 @@ class ReadTargetsTests(unittest.TestCase):
 
 
 class AllChannelsLayoutTests(Base):
-    """INT-AUT292-009/010: the week columns show their dates, then a month-to-date table with a target column."""
+    """INT-AUT292-009/050: the week columns show their dates; there is no month to date table."""
 
     CELLS = (("mg_pos", ""), ("jbm_pos", ""), ("shopify", ""), ("marketplace", "Shopee"), ("marketplace", "Lazada"),
              ("other", ""))
@@ -1234,55 +1235,45 @@ class AllChannelsLayoutTests(Base):
 
     def test_week_columns_show_their_real_dates(self):
         for week_end, this, prior in (
-                (date(2026, 12, 20), "14-20 Dec", "7-13 Dec"),
-                (date(2026, 12, 6), "30 Nov-6 Dec", "23-29 Nov"),
-                (date(2027, 1, 3), "28 Dec-3 Jan", "21-27 Dec")):
+                (date(2026, 12, 20), "14 - 20 Dec", "7 - 13 Dec"),
+                (date(2026, 12, 6), "30 Nov - 6 Dec", "23 - 29 Nov"),
+                (date(2027, 1, 3), "28 Dec - 3 Jan", "21 - 27 Dec")):
             with self.subTest(week_end=week_end):
                 report = self.report(week_end, {week_end: "10.00"})
                 self.assertEqual(self.columns(report, "By channel"), ["Channel", this, prior, "Change"])
 
-    def test_month_to_date_counts_only_the_month_the_week_ends_in(self):
+    def test_the_newest_month_counts_only_the_month_the_week_ends_in(self):
         cases = (
             # The week to 6 Dec starts on 30 Nov: that day is in the week, never in December.
             (date(2026, 12, 6), {date(2026, 11, 30): "1000.00", date(2026, 12, 1): "10.00", date(2026, 12, 6): "1.00"},
-             ["Channel", "Dec to 6th", "Dec target", "Of target"], "1,011.00", "11.00"),
+             "Dec (to 6th)", "1,011.00", "66.00"),
             # A week over the new year: only January's days.
             (date(2027, 1, 3), {date(2026, 12, 31): "1000.00", date(2027, 1, 1): "10.00", date(2027, 1, 3): "1.00"},
-             ["Channel", "Jan to 3rd", "Jan target", "Of target"], "1,011.00", "11.00"),
+             "Jan (to 3rd)", "1,011.00", "66.00"),
             # A month's earlier weeks count; a day after the Sunday (in Monday's files) does not.
             (date(2026, 12, 20), {date(2026, 12, 1): "1000.00", date(2026, 12, 20): "11.00", date(2026, 12, 21): "5.00"},
-             ["Channel", "Dec to 20th", "Dec target", "Of target"], "11.00", "1,011.00"),
+             "Dec (to 20th)", "11.00", "6,066.00"),
             # The Sunday is the month's last day: the whole month, named as such.
-            (date(2027, 1, 31), {date(2027, 1, 1): "1000.00", date(2027, 1, 31): "11.00"},
-             ["Channel", "Jan 2027", "Jan target", "Of target"], "11.00", "1,011.00"),
+            (date(2027, 1, 31), {date(2027, 1, 1): "1000.00", date(2027, 1, 31): "11.00"}, "Jan 2027", "11.00", "6,066.00"),
         )
-        for week_end, days, labels, week, month in cases:
+        for week_end, days, label, week, month in cases:
             with self.subTest(week_end=week_end):
                 report = self.report(week_end, days)
-                self.assertEqual(self.columns(report, "Month to date"), labels)
                 self.assertEqual(row(section(report, "By channel"), "MG POS")["cells"][1], week)
-                self.assertEqual(row(section(report, "Month to date"), "MG POS")["cells"][1], month)
+                newest = section(report, "Month by month")["rows"][0]["cells"]
+                self.assertEqual((newest[0], newest[3]), (label, month))
 
-    def test_month_table_has_every_channel_a_total_and_a_dash_for_the_missing_target(self):
+    def test_without_the_targets_setting_the_table_has_no_target_columns(self):
+        # As live until the targets are switched on: no column that holds nothing but "-".
         report = self.notices()[sw.KIND_ALL]["report"]
-        month = section(report, "Month to date")
-        self.assertEqual([r["cells"][0] for r in month["rows"]], self.LABELS)
-        self.assertEqual({tuple(r["cells"][2:]) for r in month["rows"]}, {("-", "-")})
-        self.assertEqual(month["rows"][-1]["style"], "total")
-        # From the fake extract rows, not the code under test: 1-6 Dec, so 30 Nov is left out.
-        first = date(2026, 12, 1)
-        figures = {"MG POS": self.expected(outlet="FAKE-OUTLET-MG", start=first),
-                   "JBM POS": self.expected(outlet="FAKE-OUTLET-JBM", start=first),
-                   "Shopify": self.expected(debtor="FAKE-DEBTOR-SHOPIFY", start=first),
-                   "Shopee": self.expected(debtor="FAKE-DEBTOR-SHOPEE", start=first),
-                   "Lazada": self.expected(debtor="FAKE-DEBTOR-LAZADA", start=first),
-                   "Other / wholesale": self.expected(debtor="FAKE-DEBTOR-TRADE", start=first),
-                   "Total": self.expected(start=first)}
-        self.assertEqual({r["cells"][0]: r["cells"][1] for r in month["rows"]}, {k: m(v) for k, v in figures.items()})
-        self.assertNotEqual(figures["Total"], self.expected())  # the week's total holds 30 Nov too
-        # The same figure as the current month's row further down.
-        self.assertEqual(month["rows"][-1]["cells"][1],
-                         row(section(report, "Month by month"), "Dec (to 6th)")["cells"][3])
+        table = section(report, "By channel")
+        self.assertEqual([r["cells"][0] for r in table["rows"]], self.LABELS)
+        self.assertEqual(self.columns(report, "By channel"), ["Channel", "30 Nov - 6 Dec", "23 - 29 Nov", "Change"])
+        self.assertEqual((table["rows"][-1]["style"], "intro" in table), ("total", False))
+        self.assertEqual(table["rows"][-1]["cells"][1], m(self.expected()))
+        self.assertNotIn("target", json.dumps(report).lower())
+        # The month so far still has its row. From the fake extract rows, not the code under test: 30 Nov is left out.
+        self.assertEqual(row(section(report, "Month by month"), "Dec (to 6th)")["cells"][3], m(self.expected(start=date(2026, 12, 1))))
 
     def test_also_list_carries_the_double_count_and_the_provisional_months(self):
         # Both facts used to be told only in the Shopify and Marketplace emails.
@@ -1401,15 +1392,10 @@ class MonthlyReportTests(Base):
         self.assertGreater(min(changes), 1)  # so none is shown as "= flat"
         self.assertEqual([k.get("delta") for k in report["kpis"]], ["+%.1f%%" % c for c in changes] + [None])
 
-    def test_the_target_columns_show_a_dash(self):
-        # INT-AUT292-010: no target source yet, so never a figure.
+    def test_without_the_targets_setting_there_is_no_word_on_targets(self):
         report = self.real()[0]["report"]
-        table = section(report, "Against target")
-        self.assertEqual([c["label"] for c in table["columns"]], ["Channel", "Nov 2026", "Nov target", "Of target"])
-        self.assertEqual([r["cells"][0] for r in table["rows"]], self.LABELS)
-        self.assertEqual({tuple(r["cells"][2:]) for r in table["rows"]}, {("-", "-")})
-        self.assertEqual([r["cells"][1] for r in table["rows"]],
-                         [r["cells"][1] for r in section(report, "By channel")["rows"]])
+        self.assertNotIn("target", json.dumps(report).lower())
+        self.assertEqual([s["heading"] for s in report["sections"]][:2], ["By channel", "Month by month since Oct 2026"])
 
     def test_months_are_newest_first_up_to_twelve_with_a_bar_and_a_summary(self):
         months = ["2026-%02d" % n for n in range(8, 13)] + ["2027-%02d" % n for n in range(1, 10)]  # Aug 2026-Sep 2027
@@ -1504,7 +1490,7 @@ class MonthlyReportTests(Base):
             "Documents changed in AutoCount later and not in these figures: Oct 2026 (3)."])
         quiet = self.made_up("2026-12", {"2026-11": "1.00", "2026-12": "1.00"})
         self.assertEqual([s["heading"] for s in quiet["sections"]],
-                         ["By channel", "Against target", "Month by month since Aug 2026", "By brand"])
+                         ["By channel", "Month by month since Aug 2026", "By brand"])
 
     def test_a_long_list_of_changed_months_says_how_many_more(self):
         # A bullet holds 120 characters: the list is never cut in the middle.
@@ -1749,55 +1735,146 @@ class MonthlyRunTests(Base):
 
 
 class TargetColumnsTests(unittest.TestCase):
-    """Target and Of target in the weekly and the monthly email (#292 row 184)."""
+    """Target and Of target in the By channel table of the weekly and the monthly email (#292 rows 184 and 213)."""
 
     CELLS, report = AllChannelsLayoutTests.CELLS, AllChannelsLayoutTests.report
+    HOW = "Week target: the month's target shared evenly over its days "
 
-    def book(self, month="2026-12", **targets):
-        return sw.Extras(targets=sw.TargetBook(answer_rows([TARGET_ROWS["rows"][0], *typed(month, **targets)])))
+    def book(self, *months, **targets):
+        """Extras with these targets typed for each of `months` (December without any)."""
+        rows = [r for month in months or ("2026-12",) for r in typed(month, **targets)]
+        return self.sheet(rows)
 
-    def weekly(self, extras, heading="Month to date"):
-        """1,000.00 of sales per channel to 6 Dec."""
-        return section(self.report(date(2026, 12, 6), {date(2026, 12, 6): "1000.00"}, extras=extras), heading)
+    @staticmethod
+    def sheet(rows):
+        return sw.Extras(targets=sw.TargetBook(answer_rows([TARGET_ROWS["rows"][0], *rows])))
 
-    def test_each_channel_has_its_target_and_its_share_of_it(self):
-        table = self.weekly(self.book(MG_store="4000.00", JBM_store="1500.50", Shopify="0", Shopee="333.00", Lazada="none",
-                                      Wholesale_and_other="8000"))
+    def weekly(self, extras, week_end=date(2026, 12, 20), sales="1000.00"):
+        """The email of a week with `sales` per channel, and half of 1,000.00 the week before."""
+        return self.report(week_end, {week_end: sales, week_end - timedelta(days=7): "500.00"}, extras=extras)
+
+    def monthly(self, extras):
+        return MonthlyReportTests.made_up(self, "2026-12", {"2026-11": "500.00", "2026-12": "1000.00"}, extras=extras)
+
+    def target(self, extras, week_end, name="Shopee", sales="1000.00"):
+        return row(section(self.weekly(extras, week_end, sales), "By channel"), name)["cells"][2:4]
+
+    def under(self, report):
+        """What stands right under the By channel table, when it is not the next table."""
+        after = report["sections"][1]
+        return after["rows"][0]["cells"][0] if after["kind"] == "bullets" else None
+
+    def test_a_plain_week_has_each_channels_part_of_the_month(self):
+        report = self.weekly(self.book(MG_store="4000.00", JBM_store="1500.50", Shopify="0", Shopee="333.00", Lazada="none",
+                                       Wholesale_and_other="8000"))
+        table = section(report, "By channel")
+        self.assertEqual([c["label"] for c in table["columns"]],
+                         ["Channel", "14 - 20 Dec", "Week target", "Of target", "7 - 13 Dec", "Change"])
+        # 7 of December's 31 days: 4,000 is 903.23, and the share is of that, not of the 903 shown.
         self.assertEqual([r["cells"] for r in table["rows"]], [
-            ["MG POS", "1,000.00", "4,000", "25.0%"], ["JBM POS", "1,000.00", "1,500.50", "66.6%"],
-            ["Shopify", "1,000.00", "0", "-"], ["Shopee", "1,000.00", "333", "300.3%"], ["Lazada", "1,000.00", "-", "-"],
-            ["Other / wholesale", "1,000.00", "8,000", "12.5%"], ["Total", "6,000.00", "-", "-"]])   # Lazada has none: no total
-        self.assertEqual(table["intro"], "6 of 31 days of December are over (19%).")
+            ["MG POS", "1,000", "903", "110.7%", "500", "+100%"], ["JBM POS", "1,000", "339", "295.1%", "500", "+100%"],
+            ["Shopify", "1,000", "0", "-", "500", "+100%"], ["Shopee", "1,000", "75", "1329.9%", "500", "+100%"],
+            ["Lazada", "1,000", "-", "-", "500", "+100%"], ["Other / wholesale", "1,000", "1,806", "55.4%", "500", "+100%"],
+            ["Total", "6,000", "-", "-", "3,000", "+100%"]])   # Lazada has none: no total
+        self.assertEqual(table["intro"], "Whole dollars, so rows may not add up exactly to the Total.")
+        self.assertEqual(self.under(report), self.HOW + "(7 of 31 in Dec).")
+        self.assertEqual(report["headline"], "All channels net sales S$6,000.00, +100.0% on the prior week.")
 
-    def test_a_target_of_two_channels_together_has_a_row_of_its_own(self):
-        table = self.weekly(self.book(MG_store_plus_Shopify="4000.00", JBM_store="1000.00", Shopee="1.00", Lazada="1.00",
-                                      Shopee_plus_Lazada="8000.00", Wholesale_and_other="7000.00"))
-        self.assertEqual([(r["cells"], r.get("style")) for r in table["rows"][-3:]], [
-            (["MG POS + Shopify", "2,000.00", "4,000", "50.0%"], "muted"),
-            (["Shopee + Lazada", "2,000.00", "8,000", "25.0%"], "muted"),
-            (["Total", "6,000.00", "20,000", "30.0%"], "total")])   # 4,000 + 1,000 + 8,000 + 7,000: the parts are not added again
-        self.assertEqual([r["cells"][2] for r in table["rows"][:3]], ["-", "1,000", "-"])
+    def test_a_week_across_two_months_adds_a_part_of_each(self):
+        extras = self.sheet(typed("2026-12", Shopee="3100") + typed("2027-01", Shopee="6200"))
+        report = self.weekly(extras, date(2027, 1, 3))
+        # 28-31 Dec at 100 a day, 1-3 Jan at 200 a day.
+        self.assertEqual(row(section(report, "By channel"), "Shopee")["cells"][2:4], ["1,000", "100.0%"])
+        self.assertEqual(self.under(report), self.HOW + "(4 of 31 in Dec, 3 of 31 in Jan).")
 
-    def test_nothing_typed_for_the_month_leaves_the_table_as_it_was(self):
-        plain = self.weekly(sw.NO_EXTRAS)
-        self.assertEqual(self.weekly(self.book("2027-01", Shopee="5")), plain)
-        self.assertEqual(self.weekly(self.book(Shopee="none")), plain)
-        self.assertNotIn("intro", plain)
+    def test_a_month_without_a_target_leaves_the_week_without_one(self):
+        for month in ("2026-12", "2027-01"):
+            with self.subTest(typed=month):
+                report = self.weekly(self.book(month, Shopee="3100"), date(2027, 1, 3))
+                self.assertEqual({tuple(r["cells"][2:4]) for r in section(report, "By channel")["rows"]}, {("-", "-")})
+                self.assertIsNone(self.under(report))   # no target shown, so not a word on how it is worked out
+
+    def test_february_has_its_own_number_of_days(self):
+        for year, day, target in ((2027, 14, "700"), (2028, 13, "676")):   # 7 of 28 days, 7 of 29
+            with self.subTest(year=year):
+                extras = self.book("%d-02" % year, Shopee="2800")
+                report = self.weekly(extras, date(year, 2, day))
+                self.assertEqual(row(section(report, "By channel"), "Shopee")["cells"][2], target)
+                self.assertEqual(self.under(report), self.HOW + "(7 of %d in Feb)." % (28 if year == 2027 else 29))
+        # 28 Feb-5 Mar 2028: the 29th counts too.
+        self.assertEqual(self.target(self.sheet(typed("2028-02", Shopee="2900") + typed("2028-03", Shopee="6200")),
+                                     date(2028, 3, 5)), ["1,200", "83.3%"])
+
+    def test_the_target_is_rounded_once_at_the_end(self):
+        # 4/31 of 3.10 is 0.40 and 3/31 of 1.03 is 0.0997: 0.4997 is 0. Rounding the parts to the cent first gives 0.50, so 1.
+        extras = self.sheet(typed("2026-12", Shopee="3.10") + typed("2027-01", Shopee="1.03"))
+        self.assertEqual(self.target(extras, date(2027, 1, 3))[0], "0")
+        # Exactly half a dollar goes up: 8/31 and 7.5/31 have no end as decimals, their sum is 0.5.
+        half = self.sheet(typed("2026-12", Shopee="2.00") + typed("2027-01", Shopee="2.50"))
+        self.assertEqual(self.target(half, date(2027, 1, 3))[0], "1")
+        # The share too: 256.20 of 1,200 x 7/31 is exactly 94.55%, which decimals cut off at some digit make 94.5%.
+        self.assertEqual(self.target(self.book(Shopee="1200"), date(2026, 12, 20), sales="256.20"), ["271", "94.6%"])
+        # A return in a quiet week: never "-0.0%".
+        self.assertEqual(self.target(self.book(Shopee="100000"), date(2026, 12, 20), sales="-1.00")[1], "0.0%")
+
+    def test_two_channels_with_one_target_have_a_row_of_their_own(self):
+        targets = dict(MG_store_plus_Shopify="3100.00", JBM_store="620.00", Shopee="1.00", Lazada="1.00",
+                       Shopee_plus_Lazada="6200.00", Wholesale_and_other="5580.00")
+        last = lambda report: [(r["cells"], r.get("style")) for r in section(report, "By channel")["rows"][-3:]]
+        self.assertEqual(last(self.weekly(self.book(**targets))), [
+            (["MG POS + Shopify", "2,000", "700", "285.7%", "1,000", "+100%"], "muted"),
+            (["Shopee + Lazada", "2,000", "1,400", "142.9%", "1,000", "+100%"], "muted"),
+            (["Total", "6,000", "3,500", "171.4%", "3,000", "+100%"], "total")])   # 15,500 x 7/31: the parts are not added again
+        self.assertEqual(last(self.monthly(self.book(**targets))), [
+            (["MG POS + Shopify", "2,000", "3,100", "64.5%", "1,000", "+100%"], "muted"),
+            (["Shopee + Lazada", "2,000", "6,200", "32.3%", "1,000", "+100%"], "muted"),
+            (["Total", "6,000", "15,500", "38.7%", "3,000", "+100%"], "total")])
+
+    def test_together_in_one_month_and_each_in_the_next(self):
+        rest = dict(JBM_store="0", Shopee="0", Lazada="0", Wholesale_and_other="0")
+        rows = (typed("2026-12", MG_store_plus_Shopify="3100", **rest) + typed("2027-01", MG_store="3100", Shopify="3100", **rest))
+        table = section(self.weekly(self.sheet(rows), date(2027, 1, 3)), "By channel")
+        # 4 days at 100 and 3 at 200. Alone, neither has a target for December.
+        self.assertEqual(row(table, "MG POS")["cells"][2:4], ["-", "-"])
+        self.assertEqual(row(table, "MG POS + Shopify")["cells"][2:4], ["1,000", "200.0%"])
+        self.assertEqual(row(table, "Total")["cells"][2:4], ["1,000", "600.0%"])
+        only_december = section(self.weekly(self.sheet(rows[:1]), date(2027, 1, 3)), "By channel")
+        self.assertEqual(row(only_december, "MG POS + Shopify")["cells"][2:4], ["-", "-"])
+
+    def test_the_total_has_a_target_when_every_channel_has_one(self):
+        each = dict(MG_store="3100", JBM_store="310", Shopify="3100", Shopee="1550", Lazada="1550", Wholesale_and_other="6200")
+        self.assertEqual(self.target(self.book(**each), date(2026, 12, 20), "Total"), ["3,570", "168.1%"])   # 15,810 x 7/31
+        both = self.sheet(typed("2026-12", **each) + typed("2027-01", **each))
+        self.assertEqual(self.target(both, date(2027, 1, 3), "Total")[0], "3,570")
+        short = self.sheet(typed("2026-12", **each) + typed("2027-01", **{k: v for k, v in each.items() if k != "Lazada"}))
+        self.assertEqual(self.target(short, date(2027, 1, 3), "Total"), ["-", "-"])
+
+    def test_the_monthly_email_has_the_target_of_the_whole_month(self):
+        report = self.monthly(self.book(Shopee="4000.50"))
+        table = section(report, "By channel")
+        self.assertEqual([c["label"] for c in table["columns"]],
+                         ["Channel", "Dec", "Month target", "Of target", "Nov", "Change"])
+        self.assertEqual(row(table, "Shopee")["cells"], ["Shopee", "1,000", "4,001", "25.0%", "500", "+100%"])
+        self.assertEqual({tuple(r["cells"][2:4]) for r in table["rows"] if r["cells"][0] != "Shopee"}, {("-", "-")})
+        self.assertEqual([s["heading"] for s in report["sections"]], ["By channel", "Month by month since Aug 2026", "By brand"])
+
+    def test_the_text_only_email_has_the_target_columns_too(self):
+        weekly = self.weekly(self.book(Shopee="3100"))
+        lines = sw.report_lines(weekly)
+        self.assertIn("- Shopee; 14 - 20 Dec 1,000; Week target 700; Of target 142.9%; 7 - 13 Dec 500; Change +100%", lines)
+        self.assertIn("- " + self.HOW + "(7 of 31 in Dec).", lines)
+        self.assertNotIn("##", [line.strip() for line in lines])   # the line under the table has no heading
+        self.assertIn("- Shopee; Dec 1,000; Month target 3,100; Of target 32.3%; Nov 500; Change +100%",
+                      sw.report_lines(self.monthly(self.book(Shopee="3100"))))
 
     def test_a_sheet_that_could_not_be_read_is_said_once_and_shows_no_target(self):
         extras = sw.Extras(targets=sw.TargetBook(problem="no_answer"))
-        self.assertEqual(self.weekly(extras), self.weekly(sw.NO_EXTRAS))
         line = 'The sales targets could not be read this time, so the target columns show "-".'
-        self.assertEqual([r["cells"][0] for r in self.weekly(extras, sw.ALSO)["rows"]], [line])
-        monthly = MonthlyReportTests.made_up(self, "2026-12", {"2026-11": "9.00", "2026-12": "10.00"}, extras=extras)
-        self.assertEqual([r["cells"][0] for r in section(monthly, "Also this month")["rows"]], [line])
-
-    def test_the_monthly_email_has_the_targets_of_its_month(self):
-        report = MonthlyReportTests.made_up(self, "2026-12", {"2026-11": "9.00", "2026-12": "1000.00"}, extras=self.book(Shopee="4000.00"))
-        table = section(report, "Against target")
-        self.assertEqual(row(table, "Shopee")["cells"], ["Shopee", "1,000.00", "4,000", "25.0%"])
-        self.assertEqual({tuple(r["cells"][2:]) for r in table["rows"] if r["cells"][0] != "Shopee"}, {("-", "-")})
-        self.assertNotIn("intro", table)   # the month is over
+        for report, also in ((self.weekly(extras), sw.ALSO), (self.monthly(extras), "Also this month")):
+            table = section(report, "By channel")
+            self.assertEqual({tuple(r["cells"][2:4]) for r in table["rows"]}, {("-", "-")})
+            self.assertEqual([r["cells"][0] for r in section(report, also)["rows"]], [line])
+            self.assertEqual(json.dumps(report).count("target columns"), 1)
 
 
 class SiteGiantTests(Base):
@@ -1853,13 +1930,11 @@ class SiteGiantTests(Base):
         self.held()
         weekly, monthly = self.run_job()
         self.assertEqual(self.summary["sent"], ["SALES_WEEKLY_ALL"])
-        month = section(weekly, "Month to date")
         by_channel, nov = section(weekly, "By channel"), section(monthly, "By channel")
         for p in self.MARKET:
             first, end = date(2026, 11, 1), date(2026, 11, 30)
             self.assertEqual(row(by_channel, p)["cells"][1:3], [m(self.expect(p, WEEK_START, WEEK_END)),
                                                                m(self.expect(p, WEEK_START - timedelta(days=7), PRIOR_END))])
-            self.assertEqual(row(month, p)["cells"][1], m(self.expect(p, date(2026, 12, 1), WEEK_END)))
             self.assertEqual(row(nov, p)["cells"][1:3], [m(self.expect(p, first, end)), m(self.expect(p, date(2026, 10, 1), date(2026, 10, 31)))])
         # The others are AutoCount's, and every table's total holds the same sales.
         shop = self.expected(debtor="FAKE-DEBTOR-SHOPIFY")
@@ -2007,10 +2082,12 @@ class SiteGiantTests(Base):
         sheet = Sheet(typed("2026-12", Shopee="1000.00") + typed("2026-11", Shopee="2000.00"))
         weekly, monthly = self.run_job(targets=TARGETS, sheet=sheet)
         self.assertEqual(len(sheet.calls), 1)   # one read for both emails
-        for table, first, last, target in ((section(weekly, "Month to date"), date(2026, 12, 1), WEEK_END, 1000),
-                                           (section(monthly, "Against target"), date(2026, 11, 1), date(2026, 11, 30), 2000)):
+        # The week is 30 Nov to 6 Dec: 1 of November's 30 days and 6 of December's 31.
+        for report, first, last, target in ((weekly, WEEK_START, WEEK_END, Decimal(2000) / 30 + Decimal(6000) / 31),
+                                            (monthly, date(2026, 11, 1), date(2026, 11, 30), Decimal(2000))):
             net = self.expect("Shopee", first, last)
-            self.assertEqual(row(table, "Shopee")["cells"], ["Shopee", m(net), "{:,}".format(target), "%.1f%%" % (net * 100 / target)])
+            self.assertEqual(row(section(report, "By channel"), "Shopee")["cells"][1:4],
+                             [whole(m(net)), whole(m(target)), "%.1f%%" % (net * 100 / target)])
         self.assertEqual(self.summary["sources"], {"shopee_lazada": "sitegiant", "targets": "read"})
         record = json.loads((self.f.record / "sales_weekly_2026-12-06.json").read_text(encoding="utf-8"))
         self.assertEqual(record["sources"], self.summary["sources"])
@@ -2187,9 +2264,9 @@ class TargetRunTests(Base):
         self.assertEqual(len(sheet.calls), 1)
 
     def test_a_dry_run_reads_the_targets_too_and_says_so(self):
-        summary, event = self.job(Sheet(typed("2026-12", Shopee="5"))).check()
+        summary, event = self.job(Sheet(typed("2026-12", Shopee="1550") + typed("2026-11", Shopee="300"))).check()
         self.assertEqual((summary["sources"], self.poster.calls), ({"targets": "read"}, []))
-        self.assertEqual(row(section(event["notices"][0]["report"], "Month to date"), "Shopee")["cells"][2], "5")
+        self.assertEqual(row(section(event["notices"][0]["report"], "By channel"), "Shopee")["cells"][2], "310")
 
 
 class RunTests(Base):
@@ -2809,6 +2886,7 @@ class RendererParityTests(Base):
 
         variant(lambda r: r["kpis"].append(dict(r["kpis"][0])))  # 5 KPIs
         variant(lambda r: r.update(sections=r["sections"] * 2))  # 12 sections
+        variant(lambda r: r["sections"][0]["columns"].extend([{"label": "x", "align": "right"}] * 3))  # 7 columns
         variant(lambda r: r["sections"][0]["rows"][0]["cells"].__setitem__(0, "x" * 121))  # cell over 120
         variant(lambda r: r["sections"][0]["rows"][0].update(style="band_green"))  # unknown style
         variant(lambda r: r["kpis"][0].update(delta="13%"))  # delta without a sign
