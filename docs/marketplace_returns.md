@@ -142,8 +142,8 @@ SiteGiant has one line per order, and AutoCount has the items and their cost. Wi
 | Shopee bundle | The items it covered, when one way of 0, 5, 10 or 15% per item gives its amount. Else by price, and the order is marked `open` |
 | Other discounts | Price after the bundle. Money that the platform pays towards the sale is taken off them, so this can be a small plus |
 | Refund | The item on the return list, or the one with the credit note. When nobody knows which: all items by price, marked `item unknown`, and the cost stays |
-| Commission, payment and programme fee | Net sale of the item, as the platforms charge it |
-| Affiliate commission and other charges | Net sale of the item. This is our own choice |
+| Platform commission, payment processing, voucher and free shipping fees | Net sale of the item, as the platforms charge it |
+| Affiliate commission, corrections and small fees | Net sale of the item. This is our own choice |
 | Shipping | Number of pieces. Return shipping goes to the returned item. This is our own choice |
 
 Every part is a whole cent, and the parts always add up to the order in SiteGiant.

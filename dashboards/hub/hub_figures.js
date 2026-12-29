@@ -17,15 +17,15 @@
 (function (root, factory) {
   "use strict";
   var node = typeof module === "object" && module.exports;
-  var api = node ? factory(require("./hub_metrics.js"), require("./hub_marketplace.js"), require("./hub_brands.js"), require("../sales_margin_desk/top_sellers.js"), require("./hub_shopify.js"))
-    : factory(root.XBHubMetrics, root.XBHubMarketplace, root.XBHubBrands, root.XBTopSellers, root.XBHubShopify);
+  var api = node ? factory(require("./hub_metrics.js"), require("./hub_marketplace.js"), require("./hub_brands.js"), require("../sales_margin_desk/top_sellers.js"), require("./hub_shopify.js"), require("./hub_fees.js"))
+    : factory(root.XBHubMetrics, root.XBHubMarketplace, root.XBHubBrands, root.XBTopSellers, root.XBHubShopify, root.XBHubFees);
   if (node) module.exports = api;
   else root.XBHubFigures = api;
-})(typeof self !== "undefined" ? self : this, function (HM, HN, HB, TS, HS) {
+})(typeof self !== "undefined" ? self : this, function (HM, HN, HB, TS, HS, FE) {
   "use strict";
   var SITE = "SiteGiant", MARKET = "marketplace";
-  var KINDS = { commission: "Commission", payment: "Payment", programme: "Programme", shipping: "Shipping", affiliate: "Affiliate", other: "Other" };
-  var NEW_FEES = "New orders, fees not split yet", NEW_OFF = "New orders", OFF = "Vouchers and discounts";
+  var KINDS = ["commission", "payment", "programme", "shipping", "affiliate", "other"], NEW_FEES = FE.KINDS.fresh.id;     // the lines are added up by their id
+  var NEW_OFF = "New orders", OFF = "Vouchers and discounts";
 
   function cents(v) { return Math.round((v || 0) * 100); }
   function sgd(c) { return c / 100 + 0; }
@@ -71,7 +71,7 @@
       t.sales += r.net; t.cost += r.cost; t.fees += r.fees;
       if (!site) return;
       t.discounts += r.discounts; put(by[ym].off, OFF, r.part, r.discounts);
-      Object.keys(KINDS).forEach(function (k) { put(by[ym].fees, KINDS[k], r.part, r[k]); });
+      KINDS.forEach(function (k) { put(by[ym].fees, FE.KINDS[k].id, r.part, r[k]); });
     });
     rows.off.forEach(function (u) { if (ps.indexOf(u.part) >= 0) { var t = at(u.month, u.part); t.sales += u.cents; t.fees += u.fees; } });
     // AutoCount's own names for the fees and vouchers of the orders only it has. In a month of SiteGiant's they are one line.
@@ -101,7 +101,7 @@
         v.parts[0].brands.forEach(function (x) { if (!x.without) out.brands.push(line(x, {})); });
       });
       return Object.assign({ month: ym, label: HM.monthLabel(ym), issues: {}, held_orders: {}, orders: [], workbooks: null, changed_since_final: null }, had, out, {
-        whole: figures(whole), fee_items: linesOf(by[ym].fees, ps), discount_items: linesOf(by[ym].off, ps), sitegiant: ps.filter(function (p) { return at(ym, p).site > 0; }) });
+        whole: figures(whole), fee_items: linesOf(by[ym].fees, ps).map(function (r) { return Object.assign({ id: r.name }, r, { name: FE.line(r.name).name }); }), discount_items: linesOf(by[ym].off, ps), sitegiant: ps.filter(function (p) { return at(ym, p).site > 0; }) });
     }) });
   }
   // The margin feed counts an order in every month it has a document in, so one that only has a credit note there counts twice.
@@ -187,5 +187,5 @@
     return [{ name: name, when: "read on " + +day.slice(8) + " " + HM.monthLabel(day.slice(0, 7)), asOf: day + "T00:00:00+08:00", staleAfterMinutes: HM.DEFAULTS.late.weekly }];
   }
 
-  return { of: of, basis: basis, lineHtml: lineHtml, weeklyFile: weeklyFile, NEW_FEES: NEW_FEES };
+  return { of: of, basis: basis, lineHtml: lineHtml, weeklyFile: weeklyFile };
 });

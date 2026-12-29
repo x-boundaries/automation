@@ -1,4 +1,4 @@
-/* XB Performance Hub: from finance's two SiteGiant exports to our net sales (#520 row 96).
+/* XB Performance Hub: from the two SiteGiant exports to our net sales (#520 row 96).
  *
  * Pure functions only: no DOM, no network, no clock, no module state. The private Hub page embeds this file unchanged, after
  * hub_payments.js, whose tables, order list and checks it uses. tests/test_hub_exports.py runs it with Node on files written by

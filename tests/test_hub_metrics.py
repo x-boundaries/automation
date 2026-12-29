@@ -621,7 +621,7 @@ class ReportTests(HubCase):
     def test_supplied_marketing_is_labelled_and_adds_up(self):
         r = self.main_call("report", month="2026-10", opts={"supplied": self.fx["supplied_2026"]})
         mk = r["marketing"]
-        self.assertEqual(mk["label"], "Manual figure: fake ads spend")
+        self.assertEqual(mk["label"], "made-up figures")
         self.assertEqual(mk["spend"], [9000, 4500, 13500])
         self.assertEqual(mk["profitAfterMarketing"], [16000, 4500, 20500])
         self.assertEqual(results(mk["how"])[:3], ["160.00", "45.00", "205.00"])
@@ -630,7 +630,7 @@ class ReportTests(HubCase):
         self.assertEqual(b["state"], "missing_actuals")
         self.assertEqual(b["missingMonths"], ["2026-%02d" % m for m in range(1, 10)])
         self.assertNotIn("actualToDate", b)
-        bad = copy.deepcopy(self.fx["supplied_2026"]); bad["marketing"]["months"]["2026-10"]["Shopee"] = -9000
+        bad = copy.deepcopy(self.fx["supplied_2026"]); bad["marketing"]["months"]["2026-10"]["Shopee"][0]["cents"] = -9000
         self.assertEqual(self.error(fn="report", feed=self.main["feed"], month="2026-10", opts={"supplied": bad}), "supplied_shape")
 
     def test_marketing_only_needs_no_model(self):
