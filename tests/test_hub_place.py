@@ -437,6 +437,7 @@ function drawView() {
     // A list that hides its rows and does not remove them, with a total at its end; and one place for several tables, with a part under them.
     (S.orders ? '<div class="split">' + bar(S.byname, "One order per line.", S.gone ? "" : button("fold", S.fold ? "Show all 345 rows" : "Show fewer")) + '<div class="' + (S.fold ? "scroll rows-short" : "scroll") + '">' + table("orders", "Order", 345).replace('<div class="scroll">', "").replace(/<tr (data-row="Order(\\d+)")/g, function (_, a, i) { return "<tr " + a + (i >= 20 ? ' class="older"' : ""); }).replace("</tbody>", '<tr data-row="total"><td>Total</td><td class="n">345</td><td class="n">345</td></tr></tbody>') + "</div>" : "") +
     (S.history ? '<div class="split">' + bar("History", "", '<div class="seg">' + button("category", "By category", S.history === "Category") + button("brand", "By brand", S.history === "Brand") + "</div>" + button("big", "Biggest first")) + table("history", S.history, 30, 12, "sr-wide").replace(S.history + "</th>", S.history + S.arrow + "</th>") + (S.tail ? '<div style="height: 1500px">How this is worked out</div>' : "") + '<details class="more"' + (S.side ? " open" : "") + "><summary>Side by side</summary>" + table("side", "Year", 30) + "</details></div>" : "") +
+    (S.chart ? '<div class="split" id="chart">' + bar("Against target", "", '<div class="seg">' + button("aschart", "Chart", true) + "</div>") + table("behind", "Behind", 12).replace('class="scroll"', 'class="scroll xbc-away"') + '<div style="height: 1500px">Bars</div></div>' : "") +
     '<div class="split"><h3>Short</h3><p>One line</p></div>' +
     '<div class="split"><h3>Two tables</h3>' + bar("", "", button("one", "Export one")) + table("one", "One", 30) + bar("", "", button("two", "Export two")) + table("two", "Two", 30) + "</div>" +
     '<details class="more"' + (S.more ? " open" : "") + "><summary>Fee lines</summary>" + table("fees", "Fee", 30) + '<div class="cols"><div><h3>Fees</h3>' + table("near", "Near", 20) + "</div><div><h3>Vouchers</h3>" + table("far", "Far", 40) + "</div></div></details></section>" +
@@ -491,6 +492,7 @@ job("a wide table", async function () {
 });
 job("an opened row", async function () { S.open = "Style30"; drawView(); await frame(); await into(".inrow", 200); return shot("styles"); });
 job("a short section", async function () { var all = Array.from(document.querySelectorAll("h3")), h = all.filter(function (x) { return x.textContent === "Short"; })[0], n = all.filter(function (x) { return x.textContent === "Two tables"; })[0]; await into(h, 30); return { heads: heads(), next: top_(n), menu: menuH() }; });
+job("a chart with its table behind it", async function () { S.chart = true; drawView(); await frame(); await into("#chart", 300); return { heads: heads().map(function (h) { return [h.title, h.buttons]; }), titles: Array.from(document.querySelectorAll(".hub-cols")).filter(function (c) { return c.textContent.indexOf("Behind") >= 0; }).length }; });
 job("two tables", async function () { await into("[data-row=One10]", 0); var a = heads()[0]; await into("[data-row=Two10]", 0); var b = heads()[0]; return { one: [a.title, a.buttons], two: [b.title, b.buttons], titles: titlesOf("two").top - b.bottom }; });
 job("the end of a section", async function () { var r = [], end = el("#two").closest(".split"); for (var px = 160; px >= 0; px -= 8) { await to(scrollY + box(end).bottom - menuH() - px); r.push(heads().filter(function (h) { return h.title === "Two tables"; }).every(function (h) { return h.bottom <= box(end).bottom + 1; })); } return r; });
 job("a part that is open", async function () { await into("details.more", 100); var shut = Array.from(document.querySelectorAll(".hub-head b")).map(function (b) { return b.textContent; }); S.more = true; drawView(); await frame(); await into("[data-row=Fee10]", 0); return { shut: shut, open: heads()[0].title }; });
@@ -604,7 +606,7 @@ job("paper", async function () { await into("[data-row=Style20]", 0); var text =
 
 
 def heads_page():
-    css = "".join(read(*p) for p in (("shared", "xb_dash_top.css"), ("shared", "xb_look.css"), ("hub", "hub_look.css"), ("hub", "hub_place.css")))
+    css = "".join(read(*p) for p in (("shared", "xb_dash_top.css"), ("shared", "xb_look.css"), ("shared", "xb_charts.css"), ("hub", "hub_look.css"), ("hub", "hub_place.css")))
     return HEADS % {"css": css, "js": read("hub", "hub_fit.js") + read("hub", "hub_place.js")}
 
 
@@ -809,6 +811,10 @@ class HeadingsFollow(unittest.TestCase):
         for _, r in self.each("two tables"):
             self.assertEqual((r["one"], r["two"]), (["Two tables", ["Export one"]], ["Two tables", ["Export two"]]))
             self.assertAlmostEqual(r["titles"], 0, delta=1)
+
+    def test_a_chart_keeps_its_heading_and_not_the_titles_of_the_table_behind_it(self):
+        for where, r in self.each("a chart with its table behind it"):
+            self.assertEqual(r, {"heads": [["Against target", ["Chart*"]]], "titles": 0}, where)
 
     def test_a_part_that_is_shut_has_no_heading_and_an_open_one_has(self):
         for _, r in self.each("a part that is open"):

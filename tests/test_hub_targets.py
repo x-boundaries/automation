@@ -1,5 +1,5 @@
 """Offline tests for the sales targets on the XB Performance Hub (dashboards/hub/hub_targets.js, #292 rows 183 and 184): the
-rules of the rows and the steps of a save with Node, and typing on the page with headless Chrome. Made-up figures and
+rules of the rows and the steps of a save with Node, and typing and the chart (row 214) on the page with headless Chrome. Made-up figures and
 people only; no network, no Google Sheet. A missing Node or Chrome fails the tests."""
 
 import json
@@ -334,9 +334,112 @@ class WhatTheHubCompares(unittest.TestCase):
         self.assertIsNone(gone, "a target that was taken away is none")
 
     def test_what_ask_claude_reads(self):
-        r = js("return T.askView(T.read(x), 2027, (ym) => (ym === '2027-01' ? 4975000 : null));", FIXTURE["rows"])
+        r = js("return T.askView(T.read(x), 2027, (ym) => (ym === '2027-01' ? { total: 4975000 } : null));", FIXTURE["rows"])
         self.assertEqual(r["months"][0], {"month": "2027-01", "targets": {"MG store + Shopify together": 30500, "JBM store": 1000, "Shopee": 40000, "Lazada": 20000, "Wholesale and other": 8000}, "total_target": 99500, "net_sales_so_far": 49750})
         self.assertEqual((r["months"][6]["total_target"], r["months"][6]["net_sales_so_far"]), (None, None))
+
+
+class SalesOfAMonth(unittest.TestCase):
+    """What stands beside a target, from the Hub's own figures: one place for the table, the chart and Ask Claude."""
+
+    FX = json.loads((ROOT / "tests" / "fixtures" / "hub_metrics.fake.fixture").read_text(encoding="utf-8"))["pace"]
+    CODE = """const model = H.parseItemDays(x.item_days), feed = x.feed && H.parseMarginFeed(x.feed), at = (ym) => { const m = T.monthSales(H, model, feed, ym); return m && Object.assign({}, m, { of: Object.fromEntries(T.COLUMNS.map((c) => [c, m.of(c)])) }); };
+      return { months: ["2026-12", "2027-01", "2027-02", "2027-03", "2027-04"].map(at), all: ["2027-01", "2027-02", "2027-03"].filter((ym) => ym >= x.from).map((ym) => { const p = H.monthPeriod(model, ym); return H.totals(model, p.from, p.to, H.groupOptions(model)).sales; }) };"""
+
+    def test_each_channel_and_the_total_as_the_hub_counts_them(self):
+        r = js(self.CODE, dict(self.FX, **{"from": "2027-01"}), hm=True)
+        self.assertEqual([m and m["total"] for m in r["months"]], [None] + r["all"] + [None])
+        self.assertEqual([(m["day"], m["days"], m["part"]) for m in r["months"][1:4]], [(31, 31, False), (28, 28, False), (15, 31, True)])
+        self.assertEqual(r["months"][2]["of"], {"MG store": 0, "Shopify": 29000, "MG store + Shopify": 29000, "JBM store": 0, "Shopee": 80000, "Lazada": 40000, "Shopee + Lazada": 120000, "Wholesale and other": 0})
+        for m in r["months"][1:4]:
+            self.assertEqual(sum(m["of"][c] for c in ("MG store + Shopify", "JBM store", "Shopee + Lazada", "Wholesale and other")), m["total"])
+
+    def test_shopee_and_lazada_apart_only_when_the_feed_agrees_with_the_whole(self):
+        off = json.loads(json.dumps(self.FX))
+        off["feed"]["months"] = off["feed"]["months"][1:]
+        for fx in (off, dict(self.FX, feed=None)):
+            jan = js(self.CODE, dict(fx, **{"from": "2027-01"}), hm=True)["months"][1]["of"]
+            self.assertEqual((jan["Shopee"], jan["Lazada"], jan["Shopee + Lazada"]), (None, None, 100000))
+
+    def test_a_month_that_the_hub_holds_only_from_its_middle_has_no_sales(self):
+        late = json.loads(json.dumps(self.FX))
+        late["item_days"]["data_from"] = "2027-01-05"
+        late["item_days"]["rows"] = [[r[0] - 4] + r[1:] for r in late["item_days"]["rows"]]
+        r = js(self.CODE, dict(late, **{"from": "2027-02"}), hm=True)
+        self.assertEqual([m and m["total"] for m in r["months"]][:3], [None, None, r["all"][0]])
+
+
+class TheChart(unittest.TestCase):
+    """The words and the marks of the chart, for each kind of month (row 214). The names of the marks are what a screen reader says."""
+
+    CODE = """const sold = (t, day, days, of) => ({ total: t, day, days, part: day < days, of: (c) => (of[c] !== undefined ? of[c] : c.split(" + ").reduce((a, p) => a + of[p], 0)) });
+      const b = { "MG store": 1000, Shopify: 500, "JBM store": 100, Shopee: 400, Lazada: 200, "Wholesale and other": 300 };
+      const tab = T.make(Object.assign({ me: () => "A", may: () => false, now: () => x.at || "2027-03-10T15:00:00+08:00", esc: String, timeOf: String, how: (n) => n.join(" "), phone: () => false, profiles: () => Promise.resolve({}), draw: () => {} },
+        { sales: (ym) => (ym === "2027-03" ? x.now && sold(...x.now) : null) }));
+      tab.desk.put(HEAD.concat(Object.entries(Object.assign({}, b, x.targets)).filter((e) => e[1] !== null).map(([c, v]) => ["2027", "3", c, v.toFixed(2), "none", "u", "", ""])));
+      const html = tab.html(), said = {}; for (const m of html.matchAll(/data-xbc-key="hub-targets\\|([^"]*)" tabindex="-?\\d" aria-label="([^"]*)"/g)) said[m[1]] = m[2];
+      const row = (k) => html.split('data-xbc-key="hub-targets|' + k + '"')[1].split('<span class="xbc-said')[0].replace(/<[^>]+>/g, " ").replace(/^[^>]*>/, "").replace(/\\s+/g, " ").trim();
+      return { said, rows: Object.fromEntries(Object.keys(said).map((k) => [k, row(k)])), sum: html.match(/<p class="tg-sum">(.*?)<\\/p>/)[1], legend: (html.match(/xbc-legend">(.*?)<\\/div>/) || ["", ""])[1].replace(/<[^>]+>/g, "|").replace(/\\|+/g, "|"), striped: (html.match(/xbc-bar part/g) || []).length };"""
+
+    def draw(self, now=None, at=None, **targets):
+        return js(self.CODE, {"now": now, "at": at, "targets": {k.replace("_and_", " + ").replace("_", " "): v for k, v in targets.items()}})
+
+    SOLD = {"MG store": 40000, "Shopify": 10000, "JBM store": 0, "Shopee": 30000, "Lazada": 10000, "Wholesale and other": 30000}
+
+    def test_a_month_that_still_runs_is_compared_with_its_even_pace(self):
+        r = self.draw([120000, 9, 31, self.SOLD])
+        self.assertEqual(list(r["said"]), ["MG store", "Shopify", "JBM store", "Shopee", "Lazada", "Wholesale and other", "all"])
+        self.assertEqual(r["said"]["MG store"], "MG store. S$400. MG store, 1 to 9 Mar 2027, still running. 40.0% of the target S$1,000. S$600 to go")
+        self.assertEqual(r["rows"]["MG store"], "MG store On pace 40.0% S$400 of S$1,000")
+        self.assertEqual(r["rows"]["Shopify"], "Shopify Behind pace 20.0% S$100 of S$500")
+        self.assertEqual(r["rows"]["JBM store"], "JBM store Behind pace 0.0% S$0 of S$100")
+        self.assertEqual(r["rows"]["Wholesale and other"], "Wholesale and other On pace 100.0% S$300 of S$300")
+        self.assertEqual(r["rows"]["all"], "All channels On pace 48.0% S$1,200 of S$2,500")
+        self.assertEqual(r["sum"], "All channels: S$1,200 of S$2,500, 48.0% of target after 9 of 31 days (even pace 29.0%).")
+        self.assertEqual(r["striped"], 6, "every bar; the zero has none")
+        self.assertEqual(r["legend"], "|Target|Even pace to 9 Mar|Month still running|")
+
+    def test_a_month_that_is_over_and_not_whole_in_the_files_does_not_run_any_more(self):
+        r = self.draw([120000, 28, 31, self.SOLD], at="2027-04-02T09:00:00+08:00")
+        self.assertIn("MG store, 1 to 28 Mar 2027, later days are not in yet.", r["said"]["MG store"])
+        self.assertEqual(r["legend"], "|Target|Even pace to 28 Mar|Not every day is in yet|")
+        self.assertIn("MG store, 1 Mar 2027, still running.", self.draw([120000, 1, 31, self.SOLD])["said"]["MG store"])
+
+    def test_a_whole_month_met_its_target_or_was_short(self):
+        r = self.draw([120000, 31, 31, self.SOLD])
+        self.assertEqual((r["rows"]["MG store"], r["rows"]["Wholesale and other"]), ("MG store Short 40.0% S$400 of S$1,000", "Wholesale and other Target met 100.0% S$300 of S$300"))
+        self.assertIn("MG store, Mar 2027. 40.0% of the target S$1,000. S$600 short", r["said"]["MG store"])
+        self.assertIn("Exactly on target", r["said"]["Wholesale and other"])
+        self.assertEqual((r["sum"], r["striped"]), ("All channels: S$1,200 of S$2,500, 48.0% of target. 1 of 6 met their target.", 0))
+
+    def test_a_figure_for_two_channels_is_one_bar_with_both_in_it(self):
+        r = self.draw([120000, 9, 31, self.SOLD], Shopee_and_Lazada=800)
+        self.assertEqual(list(r["said"]), ["MG store", "Shopify", "JBM store", "Shopee + Lazada", "Wholesale and other", "all"])
+        self.assertEqual(r["said"]["Shopee + Lazada"], "Shopee + Lazada. S$400. Shopee + Lazada, 1 to 9 Mar 2027, still running. 50.0% of the target S$800. S$400 to go. Shopee S$300, own target S$400. Lazada S$100, own target S$200")
+        self.assertIn("|Shopee|Lazada|", r["legend"], "two colours in one bar are named")
+        r = self.draw([120000, 9, 31, dict(self.SOLD, Shopee=None, Lazada=None, **{"Shopee + Lazada": 40000})], Shopee_and_Lazada=800)
+        self.assertTrue(r["said"]["Shopee + Lazada"].endswith("S$400 to go"), "the parts are not known, the figure for both is")
+        self.assertNotIn("|Shopee|", r["legend"])
+
+    def test_no_target_no_sales_and_a_target_of_zero_are_said_and_never_look_like_zero(self):
+        r = self.draw([120000, 9, 31, dict(self.SOLD, Shopee=None, Lazada=None)], Shopify=None, JBM_store=0)
+        self.assertEqual(r["rows"]["Shopify"], "Shopify No target yet - S$100 sold")
+        self.assertEqual(r["rows"]["JBM store"], "JBM store Target is 0 - S$0 of S$0")
+        self.assertEqual(r["rows"]["Shopee"], "Shopee No figure - Target S$400")
+        self.assertEqual(r["rows"]["all"], "All channels No target yet - S$1,200 sold")
+        self.assertEqual(r["sum"], "All channels: S$1,200 after 9 of 31 days. There is no total target yet: not every channel has one.")
+        self.assertIn("|No target or no figure|", r["legend"])
+
+    def test_a_month_without_a_finished_day(self):
+        r = self.draw(None)
+        self.assertEqual(r["rows"]["MG store"], "MG store No finished day yet - Target S$1,000")
+        self.assertEqual(r["said"]["MG store"], "MG store. No finished day yet. MG store, Mar 2027. The target is S$1,000")
+        self.assertEqual(r["sum"], "Mar 2027 has no finished day yet.")
+
+    def test_more_given_back_than_sold(self):
+        r = self.draw([-50000, 9, 31, dict(self.SOLD, **{"MG store": -20000})])
+        self.assertEqual(r["rows"]["MG store"], "MG store Behind pace -20.0% -S$200 of S$1,000")
+        self.assertIn("S$1,200 to go", r["said"]["MG store"])
 
 
 class Words(unittest.TestCase):
@@ -390,6 +493,10 @@ PAGE = """<!doctype html><meta name="viewport" content="width=device-width"><sty
   --warn: #850; --warn-soft: #fec; --crit: #b00; --crit-soft: #fdd; --action: #333; --on-action: #fff; --radius: 10px; --radius-control: 0; } * { box-sizing: border-box; } body { margin: 0; padding: 0 16px; font: 15px/1.55 Arial, sans-serif; } button { padding: 6px 12px; }
 %(css)s</style><div style="height: 300px"></div><div id="view"></div><div style="height: 900px"></div><script>%(js)s</script><script>
 const T = window.XBHubTargets;
+// The sales that the page gives, as monthSales does. March still runs.
+const ONE = ["MG store", "Shopify", "JBM store", "Shopee", "Lazada", "Wholesale and other"];
+const SOLD = { "2027-01": [2000000, 1000000, 75000, 1200000, 300000, 400000], "2027-02": [0, 0, 0, 0, 0, 0], "2027-03": [900000, 200000, 20000, 1400000, 500000, -80000] };
+const sales = (ym) => { const v = SOLD[ym], part = ym === "2027-03"; return v ? { total: v.reduce((a, b) => a + b, 0), day: part ? 9 : 28, days: part ? 31 : 28, part, of: (c) => c.split(" + ").reduce((a, n) => a + v[ONE.indexOf(n)], 0) } : null; };
 """ + WORLD.replace("%", "%%") + r"""
 (async () => {
   const out = window.__xbt_result = {}, view = document.getElementById("view"), tick = () => new Promise((r) => setTimeout(r, 5)), errors = [];
@@ -401,7 +508,7 @@ const T = window.XBHubTargets;
   // As the Hub's own keeper of the place (hub_place.js): what had the focus has it again, found by its data- attributes.
   const draw = () => { const q = [...document.activeElement.attributes].filter((a) => a.name.startsWith("data-")).map((a) => "[" + a.name + '="' + a.value + '"]').join(""); view.innerHTML = tab.html(); const n = q && view.querySelector(q); if (n) n.focus({ preventScroll: true }); drawn(); };
   const tab = T.make({ sheet, me: () => "u-one", may: () => may, now: () => "2027-03-10T15:00:00+08:00", newId: () => "save-page", later: () => {}, saved: () => {}, esc: (t) => String(t).replace(/[&<>"]/g, (c) => "&#" + c.charCodeAt(0) + ";"),
-    timeOf: (t) => "at " + t.slice(0, 10), how: (n) => '<details class="how"><summary>How</summary>' + n.length + "</details>", phone: () => phone, sales: (ym) => ({ "2027-01": 4975000, "2027-02": 0 }[ym] ?? null),
+    timeOf: (t) => "at " + t.slice(0, 10), how: (n) => '<details class="how"><summary>How</summary>' + n.length + "</details>", phone: () => phone, sales,
     profiles: async (ids) => Object.fromEntries(ids.map((i) => [i, { name: { "u-one": "Ann <b>Example</b>", "u-two": "Ben Example" }[i] || "" }])), draw, after: (f) => { waiting.push(f); }, show: (e) => { shown.push(e.tagName); e.scrollIntoView({ block: "center" }); } });
   drawn = tab.mount(view);
   const $ = (q) => { const e = view.querySelector(q); if (!e) throw new Error("not there: " + q); return e; }, box = (k) => $('[data-tbox="' + k + '"]'), act = (a, i) => { const e = view.querySelectorAll('[data-tg="' + a + '"]')[i || 0]; if (!e) throw new Error("no button " + a); e.click(); };
@@ -410,7 +517,15 @@ const T = window.XBHubTargets;
   const text = () => view.innerText.replace(/\s+/g, " "), wide = () => document.documentElement.scrollWidth - innerWidth;
   const high = (q) => Math.min(...[...view.querySelectorAll(q)].map((e) => e.getBoundingClientRect().height)), open = (m) => { const b = $('[data-tm="' + m + '"]'); if (b.getAttribute("aria-expanded") !== "true") b.click(); };
   try {
-    may = false; tab.desk.put(await sheet.read()); draw(); await tick();
+%(steps)s
+  } catch (e) { out.error = String(e.stack || e); }
+  out.errors = errors; window.__xbt_done = true;
+})();
+</script>"""
+
+
+# From looking to a save that lands, with a colleague who saves in between.
+TYPING = r"""    may = false; tab.desk.put(await sheet.read()); draw(); $('[data-xbc-view="hub-targets|table"]').click(); await tick();
     out.reader = { boxes: view.querySelectorAll("input").length, buttons: [...view.querySelectorAll("[data-tg]")].map((b) => b.getAttribute("data-tg")).filter((a) => a !== "open"), text: text(), line: view.querySelector("p.say").textContent, wide: wide(), markup: view.querySelectorAll("b b").length };
     if (phone) { open("2027-01"); out.reader.card = $(".tg-card.on").innerText.replace(/\s+/g, " "); open("2027-02"); }
     may = true; draw(); act("edit"); await tick();
@@ -433,25 +548,99 @@ const T = window.XBHubTargets;
     act("check"); out.check = { focus: document.activeElement.tagName, text: text(), wide: wide() }; act("save"); out.saving = [...view.querySelectorAll("[data-tg]")].map((b) => b.disabled); await tick(); await tick();
     out.conflict = { text: text(), wide: wide(), adds: sheet.adds }; act("mine"); act("save"); await tick(); await tick();
     out.saved = { text: text(), focus: document.activeElement.className, last: sheet.rows[sheet.rows.length - 1].slice(0, 6), n: sheet.rows.length, wide: wide() };
-    const undo = $('[data-tg="undo"]'); out.undo = undo.textContent; undo.click(); await tick(); await tick(); out.back = text();
-  } catch (e) { out.error = String(e.stack || e); }
-  out.errors = errors; window.__xbt_done = true;
-})();
-</script>"""
+    const undo = $('[data-tg="undo"]'); out.undo = undo.textContent; undo.click(); await tick(); await tick(); out.back = text();"""
+
+# What a reader does with the chart, and what the page's "Export to Excel" reads: only rows and titles that have a box.
+CHART = r"""    may = false; tab.desk.put(await sheet.read()); draw(); await tick();
+    const row = (k) => $('[data-xbc-key="hub-targets|' + k + '"]'), words = (e) => e.innerText.replace(/\s+/g, " ").trim(), at = () => document.activeElement.getAttribute("data-xbc-key"), cols = () => [...view.querySelectorAll('[data-xbc="hub-targets-months"] [data-xbc-key]')].map((e) => e.getAttribute("aria-label"));
+    const file = () => { const t = view.querySelector("#targets"), shown = (e) => e.getClientRects().length > 0; if (!t) return null; const ths = [...t.tHead.rows[0].cells].filter(shown);
+      const sheet = XBHubTables.sheet({ name: "Targets", title: t.getAttribute("data-ttitle"), sub: [], columns: ths.map((h) => ({ label: h.textContent, num: h.classList.contains("n") })), rows: [...t.tBodies[0].rows].filter(shown).map((r) => [...r.cells].map((c) => c.textContent.replace(/\s+/g, " ").trim())) });
+      return [sheet.rows.length, sheet.columns.length, sheet.rows[0].map((c) => c && c.v), btoa(String.fromCharCode(...XBHubXlsx.build({ sheets: [sheet] })))]; };
+    const pick = (q, v) => { const e = $(q); e.value = v; e.dispatchEvent(new Event("change", { bubbles: true })); };
+    out.first = { chart: words($(".xbc-rows")), sum: words($(".tg-sum")), month: $("[data-tmonth]").value, months: [...$("[data-tmonth]").options].map((o) => o.textContent), cards: view.querySelectorAll(".tg-card").length, wide: wide(), text: text().includes("Net sales so far Of target") };
+    out.file = [file()];
+    row("MG store + Shopify").focus(); row("MG store + Shopify").click(); await tick();
+    const seen = (e) => { const r = e.getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight + 1; };
+    out.open = { at: at(), expanded: row("MG store + Shopify").getAttribute("aria-expanded"), title: words($(".tg-detail h4")), cols: cols(), key: words($(".tg-detail .xbc-legend")), seen: seen($(".tg-detail")), wide: wide() };
+    $('[data-tg="shut"]').click(); await tick(); out.shut = [at(), view.querySelectorAll(".tg-detail").length];
+    pick("[data-tmonth]", "2027-01"); out.jan = { all: words(row("all")), sum: words($(".tg-sum")), mg: words(row("MG store + Shopify")) };
+    pick("[data-tmonth]", "2027-07"); out.jul = { all: words(row("all")), sum: words($(".tg-sum")), jbm: words(row("JBM store")), wide: wide() };
+    pick("[data-tyear]", "2026"); out.old = { month: $("[data-tmonth]").value, sum: words($(".tg-sum")), mg: words(row("MG store")) }; row("MG store").click(); await tick(); out.old.detail = words($(".tg-detail")); pick("[data-tyear]", "2027"); out.back = $("[data-tmonth]").value;
+    $('[data-xbc-view="hub-targets|table"]').focus(); document.activeElement.click(); await tick(); out.table = { at: document.activeElement.getAttribute("data-xbc-view"), marks: view.querySelectorAll("[data-xbc-key]").length, months: view.querySelectorAll("[data-tmonth]").length, text: text() }; out.file.push(file());
+    if (phone) open("2027-01"); out.table.jan = text();
+    $('[data-xbc-view="hub-targets|chart"]').click(); await tick();
+    may = true; draw(); act("edit"); await tick(); out.edit = { boxes: view.querySelectorAll("[data-tbox], [data-tm]").length > 0, marks: view.querySelectorAll("[data-xbc-key], [data-xbc-view]").length, away: view.querySelectorAll(".xbc-away").length };
+    act("cancel"); await tick(); out.again = view.querySelectorAll("[data-xbc-key]").length;"""
+
+
+def on_the_page(steps):
+    read = lambda *p: (ROOT / "dashboards").joinpath(*p).read_text(encoding="utf-8")
+    page = PAGE % {"steps": steps, "rows": json.dumps(FIXTURE["rows"]), "css": "".join(read(*p) for p in (("shared", "xb_look.css"), ("shared", "xb_charts.css"), ("hub", "hub_look.css"), ("hub", "hub_targets.css"))),
+                   "js": "\n".join(read(*p) for p in (("shared", "xb_sheet.js"), ("shared", "xb_charts.js"), ("hub", "hub_tables.js"), ("hub", "hub_xlsx.js"), ("hub", "hub_targets.js")))}
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        # One at a time: two frames in one window take the focus from each other.
+        r = {name: run_chrome(page, tmp, [(name, width, 700)], name)[0]["result"] for name, width in (("computer", 1280), ("phone", 375))}
+    for where, got in r.items():
+        if got.get("error") or got.get("errors"):
+            raise AssertionError(where + ": " + str(got.get("error") or got["errors"]))
+    return r
+
+
+class ChartAndTable(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.r = on_the_page(CHART)
+
+    def test_the_chart_shows_first_for_the_month_that_runs(self):
+        for where, r in self.r.items():
+            f = r["first"]
+            self.assertEqual((f["month"], f["wide"], f["cards"], f["text"]), ("2027-03", 0, 0, False), where)
+            self.assertEqual(f["months"][:4] + f["months"][-1:], ["Jan", "Feb", "Mar, so far", "Apr, not started", "Dec, not started"], where)
+            self.assertEqual(f["sum"], "All channels: S$29,400 of S$102,500.50, 28.7% of target after 9 of 31 days (even pace 29.0%).", where)
+            self.assertIn("Wholesale and other Behind pace", f["chart"], where)
+
+    def test_chart_and_table_have_the_same_figures(self):
+        for where, r in self.r.items():
+            self.assertEqual(r["jan"]["sum"], "All channels: S$49,750 of S$99,500, 50.0% of target. 0 of 5 met their target.", where)
+            self.assertIn("S$49,750 of S$99,500", r["jan"]["all"], where)
+        self.assertIn("99,500 49,750 50.0%", self.r["computer"]["table"]["jan"])
+        self.assertIn("Net sales so far 49,750 Of target 50.0%", self.r["phone"]["table"]["jan"])
+
+    def test_the_excel_file_is_the_same_in_both(self):
+        chart, table = self.r["computer"]["file"]
+        self.assertEqual(chart[:3], [12, 12, ["Jan 2027 over", "-", "-", 30500, 1000, 40000, 20000, "-", 8000, 99500, 49750, 0.5]])
+        self.assertEqual(chart, table, "to the last byte")
+        self.assertEqual(self.r["phone"]["file"], [None, None], "a phone has cards and no table, as before")
+
+    def test_a_press_opens_the_channel_month_by_month_and_close_goes_back_to_it(self):
+        for where, r in self.r.items():
+            o = r["open"]
+            self.assertEqual((o["at"], o["expanded"], o["title"], o["seen"], o["wide"]), ("hub-targets|MG store + Shopify", "true", "MG store + Shopify, month by month", True, 0), where)
+            self.assertEqual(o["cols"], ["Jan. S$30,000. MG store + Shopify, Jan 2027. 98.4% of the target S$30,500. S$500 short. MG store S$20,000. Shopify S$10,000", "Feb. S$0. MG store + Shopify, Feb 2027. 0.0% of the target S$31,000. S$31,000 short. MG store S$0. Shopify S$0",
+                                         "Mar. S$11,000. MG store + Shopify, 1 to 9 Mar 2027, still running. 34.9% of the target S$31,500. S$20,500 to go. MG store S$9,000. Shopify S$2,000"], where)
+            self.assertEqual(o["key"], "MG store Shopify Month still running", where)
+            self.assertEqual(r["shut"], ["hub-targets|MG store + Shopify", 0], where)
+
+    def test_a_month_that_has_not_started_and_a_year_the_hub_does_not_hold(self):
+        for where, r in self.r.items():
+            self.assertEqual((r["jul"]["sum"], r["jul"]["wide"]), ("Jul 2027 has not started.", 0), where)
+            self.assertRegex(r["jul"]["jbm"], r"^JBM store.*Not started.*Target S\$1,000$")
+            self.assertNotIn("%", r["jul"]["all"])
+            self.assertEqual((r["old"]["month"], r["old"]["sum"]), ("2026-01", "The Hub does not hold Jan 2026 from its first day, so there are no sales to compare."), where)
+            self.assertIn("The Hub holds no sales of 2026.", r["old"]["detail"], where)
+            self.assertEqual(r["back"], "2027-03", where)
+
+    def test_the_switch_and_the_boxes(self):
+        for where, r in self.r.items():
+            self.assertEqual((r["table"]["at"], r["table"]["marks"], r["table"]["months"]), ("hub-targets|table", 0, 0), where)
+            self.assertEqual(r["edit"], {"boxes": True, "marks": 0, "away": 0}, where + ": who types has the boxes, whatever was picked")
+            self.assertEqual(r["again"], 6, where)
 
 
 class OnThePage(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        read = lambda *p: (ROOT / "dashboards").joinpath(*p).read_text(encoding="utf-8")
-        rows = json.loads(json.dumps(FIXTURE["rows"]))
-        page = PAGE % {"css": read("shared", "xb_look.css") + read("hub", "hub_look.css") + read("hub", "hub_targets.css"), "js": read("shared", "xb_sheet.js") + read("hub", "hub_targets.js"), "rows": json.dumps(rows)}
-        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
-            # One at a time: two frames in one window take the focus from each other.
-            cls.r = {name: run_chrome(page, tmp, [(name, width, 700)], name)[0]["result"] for name, width in (("computer", 1280), ("phone", 375))}
-        for where, r in cls.r.items():
-            if r.get("error") or r.get("errors"):
-                raise AssertionError(where + ": " + str(r.get("error") or r["errors"]))
+        cls.r = on_the_page(TYPING)
 
     def each(self):
         return self.r.items()

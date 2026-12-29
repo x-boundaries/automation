@@ -9,9 +9,12 @@
  *         monthTotal(book, ym) -> cents, or null unless every channel has a figure or is part of a "together" figure.
  *         toSupplied(book, year, restKeys) -> what hub_metrics.js compares sales with, or null when the year has no target.
  *         block(text, at) -> the figures of a block copied in Excel. askView(...) -> what Ask Claude gets.
+ * Sales:  monthSales(XBHubMetrics, model, feed, ym) -> what stands beside a target, or null when the files do not hold the month from its
+ *         first day: { total (cents), day of days, part: the files do not hold all of its days, of(channel) -> cents, or null when not known }.
  * A save: desk(env) holds what is typed and takes it to the Sheet: read again, check, add the rows, read back. "Saved" is said only when
  *         the rows are there as sent. Whatever goes wrong, what was typed stays in the boxes and nothing is sent a second time by itself.
- * Screen: make(env) -> { desk, html(), mount(root) }. Everything a person typed is drawn as text, never as markup.
+ * Screen: make(env) -> { desk, html(), mount(root) }. Everything a person typed is drawn as text, never as markup. Who looks has a chart of
+ *         one month (../shared/xb_charts.js, row 214) and the table of the year behind the same switch; who types has the boxes.
  *
  * The page gives the Sheet, who the person is, who may edit (its own private settings), and checked(year): up to which day Shopify's
  * sales are checked (XBHubShopify.says). None of that is in this file.
@@ -19,16 +22,18 @@
  */
 (function (root, factory) {
   "use strict";
-  var node = typeof module === "object" && module.exports, api = factory(node ? require("../shared/xb_sheet.js") : root.XBSheet);
+  var node = typeof module === "object" && module.exports, api = node ? factory(require("../shared/xb_sheet.js"), require("../shared/xb_charts.js")) : factory(root.XBSheet, root.XBCharts);
   if (node) module.exports = api;
   else root.XBHubTargets = api;
-})(typeof self !== "undefined" ? self : this, function (XS) {
+})(typeof self !== "undefined" ? self : this, function (XS, XC) {
   "use strict";
   var TAB = "Targets", HEADER = ["year", "month", "channel", "target", "before", "saved_by", "saved_at", "save_id"];
   var ONE = ["MG store", "Shopify", "JBM store", "Shopee", "Lazada", "Wholesale and other"];
   var MG = "MG store + Shopify", ES = "Shopee + Lazada", TWO = {};
   TWO[MG] = ["MG store", "Shopify"]; TWO[ES] = ["Shopee", "Lazada"];
   var COLUMNS = ["MG store", "Shopify", MG, "JBM store", "Shopee", "Lazada", ES, "Wholesale and other"];   // as on the screen
+  // A channel's colour, by its name in xb_charts.css.
+  var COLOUR = { "MG store": "mg", Shopify: "shopify", "JBM store": "jbm", Shopee: "shopee", Lazada: "lazada", "Wholesale and other": "other" };
   var MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(" ");
   var NONE = "none", MAX = 10000000 * 100, FIRST_YEAR = 2026, LAST_YEAR = 2099, AGAIN_MS = 8000, SHORT = 20;
   var LOOKS_FIRST = " What you typed is still here. Select Check and save again in a minute: the page then looks first whether it is in the Sheet.";
@@ -81,18 +86,32 @@
     return { now: now, history: history, bad: bad, gap: XS.gap(rows), clash: clash };
   }
   function val(book, k) { return book && has(book.now, k) ? book.now[k].cents : null; }
-  function totalOf(value) {   // value(channel) -> cents, null, or undefined (a box that holds no figure)
-    var sum = 0, left = ONE.slice(), open = false;
-    function add(v) { if (v === null || v === undefined) open = true; else sum += v; }
-    Object.keys(TWO).forEach(function (j) {
-      var v = value(j);
-      if (v === null) return;
-      add(v); left = left.filter(function (c) { return TWO[j].indexOf(c) < 0; });
-    });
-    left.forEach(function (c) { add(value(c)); });
-    return open ? null : sum;
+  // The channels that make up the Total. value(channel) -> cents, null, or undefined (a box that holds no figure).
+  function counted(value) {
+    var both = Object.keys(TWO).filter(function (j) { return value(j) !== null; });
+    return COLUMNS.filter(function (c) { return TWO[c] ? both.indexOf(c) >= 0 : !both.some(function (j) { return TWO[j].indexOf(c) >= 0; }); });
+  }
+  function totalOf(value) {
+    return counted(value).map(value).reduce(function (sum, v) { return sum === null || v === null || v === undefined ? null : sum + v; }, 0);
   }
   function monthTotal(book, ym) { return totalOf(function (c) { return val(book, ym + "|" + c); }); }
+
+  function monthSales(HM, model, feed, ym) {
+    if (model.months.indexOf(ym) < 0) return null;
+    var p = HM.monthPeriod(model, ym), keys = HM.groupOptions(model), own = { "MG store": "mg", Shopify: "shopify", "JBM store": "jbm" };
+    if (p.startsLate) return null;
+    var sum = function (k) { return HM.totals(model, p.from, p.to, k).sales; };
+    function of(c) {
+      if (c === MG) return of(TWO[MG][0]) + of(TWO[MG][1]);
+      if (c === ES) return sum(["esales"]);
+      if (own[c]) return sum([own[c]]);
+      if (TWO[ES].indexOf(c) < 0) return sum(keys.filter(function (k) { return k !== "esales" && k !== "mg" && k !== "shopify" && k !== "jbm"; }));
+      // One platform: the margin feed has it, and counts only while its two add up to the figure for both.
+      var m = feed ? feed.months.filter(function (x) { return x.month === ym; })[0] : null, two = m && TWO[ES].map(function (x) { return m.platforms[x] ? m.platforms[x].sales : NaN; });
+      return two && two[0] + two[1] === of(ES) ? two[TWO[ES].indexOf(c)] : null;
+    }
+    return { total: sum(keys), day: +HM.dayIso(p.to).slice(8), days: new Date(Date.UTC(+ym.slice(0, 4), +ym.slice(5), 0)).getUTCDate(), part: p.partial, of: of };
+  }
 
   /* For budgetPace and targetPace of hub_metrics.js. A channel group with a target in at least one month is given with the months
    * it has: hub_metrics.js names the months that are missing. restKeys: the Hub's channel groups that make up "Wholesale and other". */
@@ -334,17 +353,18 @@
       var o = { month: ym, targets: {}, total_target: null, net_sales_so_far: null }, t = monthTotal(book, ym), n = sales(ym);
       COLUMNS.forEach(function (c) { var v = val(book, ym + "|" + c); if (v !== null) o.targets[label(c)] = v / 100; });
       if (t !== null) o.total_target = t / 100;
-      if (n !== null) o.net_sales_so_far = n / 100;
+      if (n !== null) o.net_sales_so_far = n.total / 100;
       return o;
     }), rule: "A month without a target is not a target of 0. total_target is null unless every channel has a target." });
   }
 
   /* make(env): what desk(env) needs, and
-   *   esc, timeOf(iso), how(notes) the box "How this is worked out"; phone() is the screen a phone's; sales(ym) -> cents, or null when the
-   *   page does not hold the whole month so far; profiles(ids) -> promise of { id: { name } }; draw() draws the view again;
+   *   esc, timeOf(iso), how(notes) the box "How this is worked out"; phone() is the screen a phone's; sales(ym) -> monthSales(...);
+   *   profiles(ids) -> promise of { id: { name } }; draw() draws the view again;
    *   after(draw) draws once the press that is under way has done its work; show(element) brings it on the screen. */
   function make(env) {
     var esc = env.esc, names = {}, asked = {}, open = "", all = false, late = false, d;
+    var CHART = "hub-targets", picked = "", channel = "", opened = false, back = "";   // the month and the channel of the chart; what the next drawing shows
     d = desk(Object.assign({}, env, { changed: function () { if (late) env.after(env.draw); else env.draw(); } }));
     var s = d.state;
     function name(id) { return !id ? "somebody who typed it in the Sheet" : names[id] || "Someone"; }
@@ -375,13 +395,15 @@
         ' value="' + esc(d.value(k)) + '"><small id="' + id + '" class="tg-was">' + esc(st.under) + "</small>";
     }
     function every(c) { return '<input type="text" class="tg-box" data-tevery="' + esc(c) + '" inputmode="decimal" autocomplete="off" aria-label="' + esc(c) + ', every empty month" value="' + esc(s.every[c] || "") + '">'; }
+    function whole(c) { return show(Math.round(c / 100) * 100); }
+    function percent(v) { return (v * 100).toFixed(1) + "%"; }
     function month(ym) {
       var t = d.total(ym), n = env.sales(ym);
-      return { total: t === null ? "-" : show(t), sales: n === null ? "-" : show(Math.round(n / 100) * 100), of: n === null || !t ? "-" : (n / t * 100).toFixed(1) + "%" };
+      return { total: t === null ? "-" : show(t), sales: n === null ? "-" : whole(n.total), of: n === null || !t ? "-" : percent(n.total / t) };
     }
     function table(editing) {
       var th = function (t, two) { return '<th class="n' + (two ? " two" : "") + '" data-nosort scope="col">' + esc(t) + "</th>"; };
-      return '<div class="scroll"><table id="targets" class="tg' + (editing ? " edit" : "") + '" data-tkey="targets"' + (editing ? " data-noexport" : "") + ' data-ttitle="Sales targets ' + s.year + '"><thead><tr><th data-nosort scope="col">Month</th>' +
+      return '<div class="scroll' + (editing ? "" : XC.away(CHART)) + '"><table id="targets" class="tg' + (editing ? " edit" : "") + '" data-tkey="targets"' + (editing ? " data-noexport" : "") + ' data-ttitle="Sales targets ' + s.year + '"><thead><tr><th data-nosort scope="col">Month</th>' +
         COLUMNS.map(function (c) { return th(label(c), TWO[c]); }).join("") + th("Total") + (editing ? "" : th("Net sales so far") + th("Of target")) + "</tr></thead><tbody>" +
         (editing ? '<tr class="every"><td>Every empty month</td>' + COLUMNS.map(function (c) { return '<td class="n' + (TWO[c] ? " two" : "") + '">' + every(c) + "</td>"; }).join("") + "<td></td></tr>" : "") +
         monthsOf(s.year).map(function (ym) {
@@ -410,6 +432,76 @@
     function saveBar() {
       if (s.dropping) return '<div class="tg-save"><span role="alert">What you typed is not saved. Drop it?</span><div>' + btn("drop", "Drop it") + btn("stay", "Go on typing", "", "primary") + "</div></div>";
       return '<div class="tg-save"><span data-tcount role="status">' + unsaved() + "</span><div>" + btn("check", "Check and save", "", "primary") + btn("cancel", "Cancel") + "</div></div>";
+    }
+
+    // ---- The chart: each channel's sales against its own target in one month, and one channel month by month
+    function dollars(c) { return c < 0 && Math.round(c / 100) ? "-S$" + whole(-c) : "S$" + whole(Math.abs(c)); }
+    function thisMonth() { return env.now().slice(0, 7); }
+    // The month picked; else the newest one with sales, this month before a finished day in a year without any, or January.
+    function chartMonth() {
+      var ms = monthsOf(s.year);
+      if (ms.indexOf(picked) >= 0) return picked;
+      return ms.filter(function (ym) { return env.sales(ym) !== null; }).pop() || (ms.indexOf(thisMonth()) >= 0 ? thisMonth() : ms[0]);
+    }
+    // One channel in one month, or all of them (c is ""): its figures, and why there is no bar when there is none.
+    function stand(c, ym) {
+      var n = env.sales(ym), v = n ? (c ? n.of(c) : n.total) : null, t = c ? d.was(ym + "|" + c) : d.total(ym), name = c || "All channels", share = v !== null && t ? v / t : null;
+      var none = v !== null ? "" : n || ym < thisMonth() ? "No figure" : ym > thisMonth() ? "Not started" : "No finished day yet";
+      var parts = v !== null && TWO[c] && n.of(TWO[c][0]) !== null ? TWO[c] : [];
+      var tip = [none || dollars(v), name + ", " + (n && n.part ? (n.day > 1 ? "1 to " : "") + n.day + " " + monthName(ym) + (ym < thisMonth() ? ", later days are not in yet" : ", still running") : monthName(ym))];
+      if (none === "No figure") tip.push(n ? "The Hub has no figure for this channel alone. This is not zero." : "The Hub does not hold this month from its first day. This is not zero.");
+      if (share === null) tip.push(t === null ? "No target yet" : "The target is S$" + show(t));
+      else tip.push(percent(share) + " of the target S$" + show(t), v === t ? "Exactly on target" : v > t ? dollars(v - t) + " over target" : dollars(t - v) + (n.part ? " to go" : " short"));
+      parts.forEach(function (p) { var own = d.was(ym + "|" + p); tip.push(p + " " + dollars(n.of(p)) + (own === null ? "" : ", own target S$" + show(own))); });
+      return { name: name, sales: v, target: t, share: share, none: none, tip: tip, part: !!n && n.part, parts: parts, pace: n && n.part ? n.day / n.days : null,
+        segs: v === null ? [] : parts.length ? parts.map(function (p) { return { v: n.of(p), c: COLOUR[p] }; }) : [{ v: v, c: COLOUR[c] || "rest" }] };
+    }
+    function chartRow(c, ym) {
+      var x = stand(c, ym), none = x.none || (x.target === null ? "No target yet" : x.target ? "" : "Target is 0"), good = x.share !== null && x.share >= (x.pace === null ? 1 : x.pace);
+      var row = { key: c || "all", name: x.name, tip: x.tip, none: none, part: x.part, value: x.share === null ? "-" : percent(x.share), stand: x,
+        sub: x.sales === null ? (x.target === null ? "No target yet" : "Target S$" + show(x.target)) : x.target === null ? dollars(x.sales) + " sold" : dollars(x.sales) + " of S$" + show(x.target),
+        segs: none ? [] : x.segs.map(function (g) { return { v: g.v / x.target, c: g.c }; }) };
+      if (!none) {
+        row.state = x.pace === null ? { level: good ? "ok" : "warn", text: good ? "Target met" : "Short" } : { level: good ? "ok" : "warn", text: good ? "On pace" : "Behind pace" };
+        row.marks = [{ at: 1 }].concat(x.pace === null ? [] : { at: x.pace, look: "pace" });
+      }
+      if (c) row.open = channel === c; else row.total = true;
+      return row;
+    }
+    function sumLine(ym, rows) {
+      var n = env.sales(ym), all = stand("", ym), said = "All channels: " + (n ? dollars(n.total) : ""), after = n && n.part ? " after " + n.day + " of " + n.days + " days" : "", own = rows.filter(function (r) { return r.stand.share !== null; });
+      if (!n) return ym > thisMonth() ? monthName(ym) + " has not started." : ym === thisMonth() ? monthName(ym) + " has no finished day yet." : "The Hub does not hold " + monthName(ym) + " from its first day, so there are no sales to compare.";
+      if (all.target === null) return said + after + ". There is no total target yet: not every channel has one.";
+      if (all.share === null) return said + " of S$0" + after + ".";
+      return said + " of S$" + show(all.target) + ", " + percent(all.share) + " of target" + after + (after ? " (even pace " + percent(all.pace) + ")." : ". " + own.filter(function (r) { return r.stand.share >= 1; }).length + " of " + own.length + " met their target.");
+    }
+    // What the marks mean, for the legend.
+    function partKeys(parts) { return parts.map(function (p) { return { c: COLOUR[p], text: p }; }); }
+    function openKey(ym) { return { c: "rest", look: "part", text: ym < thisMonth() ? "Not every day is in yet" : "Month still running" }; }
+    function detail(c) {
+      var ms = monthsOf(s.year).filter(function (ym) { return ym <= thisMonth(); }), held = ms.map(function (ym) { return stand(c, ym); }), from = held.findIndex(function (x) { return x.sales !== null; });
+      return '<div class="tg-detail"><div class="tg-bar"><h4>' + esc(c) + ", month by month</h4>" + btn("shut", "Close") + "</div>" + (from < 0 ? "<p>The Hub holds no sales of " + s.year + ".</p>"
+        : (from ? '<p class="small muted">The Hub holds them from ' + monthName(ms[from]) + " on.</p>" : "") + XC.columns({ id: CHART + "-months", label: c + ", net sales by month", axis: XC.money, items: held.slice(from).map(function (x, i) {
+          return { key: ms[from + i], name: monthName(ms[from + i]).slice(0, 3), tip: x.tip, none: x.none, part: x.part, segs: x.segs, figure: x.none ? "" : XC.money(x.sales) };
+        }) }) + XC.legend(partKeys((held.filter(function (x) { return x.parts.length; })[0] || { parts: [] }).parts).concat(
+          held.reduce(function (keys, x, i) { return x.part ? [openKey(ms[i])] : keys; }, []), held.slice(from).some(function (x) { return x.none; }) ? { look: "none", text: "No figure" } : []))) + "</div>";
+    }
+    function chart(ym) {
+      var list = counted(function (c) { return d.was(ym + "|" + c); });
+      if (list.indexOf(channel) < 0) channel = "";
+      var rows = list.map(function (c) { return chartRow(c, ym); }), all = rows.concat(chartRow("", ym)), n = env.sales(ym), some = function (f) { return all.some(f); }, part = !!n && n.part, keys = [];
+      if (some(function (r) { return r.marks; })) keys.push({ look: "line", text: "Target" });
+      if (keys.length && part) keys.push({ look: "pace", text: "Even pace to " + n.day + " " + monthName(ym).slice(0, 3) });
+      rows.forEach(function (r) { if (!r.none) keys = keys.concat(partKeys(r.stand.parts)); });
+      if (part) keys.push(openKey(ym));
+      if (some(function (r) { return r.none; })) keys.push({ look: "none", text: "No target or no figure" });
+      return '<p class="tg-sum">' + esc(sumLine(ym, rows)) + "</p>" + XC.rows({ id: CHART, label: "Net sales against target by channel, " + monthName(ym), max: 1.2, items: all, axis: [{ at: 1, text: "Target" }, { at: 0, text: "0%" }, { at: 0.5, text: "50%" }] }) +
+        XC.legend(keys) + (channel ? detail(channel) : "");
+    }
+    function monthPick(ym) {
+      return '<label>Month <select data-tmonth>' + monthsOf(s.year).map(function (m) {
+        return '<option value="' + m + '"' + (m === ym ? " selected" : "") + ">" + monthName(m).slice(0, 3) + (m === thisMonth() ? ", so far" : m > thisMonth() ? ", not started" : "") + "</option>";
+      }).join("") + "</select></label>";
     }
 
     // ---- The list before a save, and the boxes somebody else changed
@@ -454,13 +546,16 @@
       out += (s.note ? banner(s.note) : "") + clashHtml();
       if (b.bad.length) out += banner({ level: "", title: (b.bad.length === 1 ? "Row " : "Rows ") + b.bad.join(", ") + " of the Sheet cannot be read, so " + (b.bad.length === 1 ? "it does" : "they do") + " not count.", detail: "Somebody typed in the Sheet itself. The figure before it counts. Type the right figure here, or ask the automation owner to mend the row." });
       if (listing) return out + (s.mode === "conflict" ? conflictHtml() : checkHtml()) + "</div>";
-      out += '<div class="tg-bar"><label>Year <select data-tyear>' + d.years().map(function (y) { return "<option" + (y === s.year ? " selected" : "") + ">" + y + "</option>"; }).join("") + "</select></label>" +
+      var drawn = !editing && XC.view(CHART) === "chart", ym = drawn ? chartMonth() : "";
+      out += '<div class="tg-bar"><label>Year <select data-tyear>' + d.years().map(function (y) { return "<option" + (y === s.year ? " selected" : "") + ">" + y + "</option>"; }).join("") + "</select></label>" + (drawn ? monthPick(ym) : "") +
         (may && !editing ? btn("edit", s.mode === "opening" ? "Opening\u2026" : "Edit", s.mode === "opening" ? " disabled" : "", "primary") + '<span class="small muted">The first time, Claude asks you to allow Google Sheets.</span>' : "") + "</div>" +
         (editing ? '<p class="small muted">' + (env.phone() ? "Tap a month to open its boxes." : "Paste a block from Excel into any box, or type one figure in the first row to fill every empty month.") + " An empty box means no target. Type 0 where a channel has none and the Total should still show. A target that includes GST: divide it by 1.09 first.</p>" : "") +
-        (env.phone() ? cards(editing) : table(editing)) + (editing ? saveBar() : "") +
+        (editing ? "" : '<div class="tbar"><h3>Sales against target</h3><div class="tbar-r">' + XC.viewSwitch(CHART) + "</div></div>") +
+        (!env.phone() ? table(editing) : drawn ? "" : cards(editing)) + (drawn ? chart(ym) : "") + (editing ? saveBar() : "") +
         env.how(["Total: shown when every channel has a target or is part of a \u201ctogether\u201d target. The \u201ctogether\u201d target counts instead of the two of its own.",
           "Net sales so far: what the Hub holds for that month, every channel, on finished days, in whole dollars. \u201c-\u201d means that the Hub does not hold the month from its first day.",
-          "Of target: net sales so far \u00f7 Total. It is not adjusted for a month that is still running."]) + changesHtml();
+          "Of target: net sales so far \u00f7 Total. It is not adjusted for a month that is still running.",
+          "Chart: each channel's net sales so far \u00f7 its own target. Even pace: the days sold \u00f7 the days of the month. On pace: at or over it. A whole month met its target or was short."]) + changesHtml();
       return out + "</div>";
     }
 
@@ -479,8 +574,10 @@
         edit: d.edit, check: d.check, back: d.back, save: d.save, cancel: d.cancel, drop: d.drop, stay: d.stay,
         mine: function (b) { d.pick(b.getAttribute("data-tk"), "mine"); }, theirs: function (b) { d.pick(b.getAttribute("data-tk"), "theirs"); },
         settle: function (b) { return d.settle(b.getAttribute("data-tk"), coin(b)); }, undo: function (b) { return d.putBack(b.getAttribute("data-tk"), coin(b)); },
-        open: function (b) { var m = b.getAttribute("data-tm"); open = open === m ? "" : m; env.draw(); }, all: function () { all = !all; env.draw(); }
+        open: function (b) { var m = b.getAttribute("data-tm"); open = open === m ? "" : m; env.draw(); }, all: function () { all = !all; env.draw(); },
+        shut: function () { back = channel; channel = ""; env.draw(); }
       };
+      XC.listen(root, CHART, { pick: function (c) { opened = channel !== c; channel = opened ? c : ""; env.draw(); }, view: function () { env.draw(); } });
       function coin(b) { var c = b.getAttribute("data-tc"); return c === "" ? null : +c; }
       function on(type, f) { root.addEventListener(type, function (e) { if (e.target.closest && e.target.closest(".tg-page")) f(e); }); }
       function remember(e) { var k = e.target.getAttribute && e.target.getAttribute("data-tbox"); if (k) caret = { box: e.target, key: k, from: e.target.selectionStart, to: e.target.selectionEnd }; }
@@ -494,7 +591,8 @@
       });
       on("change", function (e) {
         var t = e.target, k = t.getAttribute("data-tbox"), c = t.getAttribute("data-tevery");
-        if (t.hasAttribute("data-tyear")) { d.setYear(+t.value); return; }
+        if (t.hasAttribute("data-tyear")) { picked = ""; d.setYear(+t.value); return; }
+        if (t.hasAttribute("data-tmonth")) { picked = t.value; env.draw(); return; }
         if (k) { d.leave(k); around(root, k); }
         if (c) { late = true; try { d.fill(c, t.value); } finally { late = false; } }
       });
@@ -504,8 +602,10 @@
       });
       // After a drawing: a box that was refused, the title of another step, or what a save came to gets the focus, on the screen.
       return function drawn() {
-        var from = mode, find = function (q) { return root.querySelector(".tg-page " + q); }, e = s.jump ? find('[data-tbox="' + s.jump + '"]') : null, away = !!e;
-        mode = s.mode; s.jump = "";
+        var from = mode, find = function (q) { return root.querySelector(".tg-page " + q); }, row = back && find('[data-xbc-key="' + CHART + "|" + back + '"]'), months = opened && find(".tg-detail"), e = s.jump ? find('[data-tbox="' + s.jump + '"]') : null, away = !!e;
+        mode = s.mode; s.jump = back = ""; opened = false;
+        if (row) row.focus({ preventScroll: true });
+        if (months) months.scrollIntoView({ block: "nearest" });
         if (!e && from !== mode) {
           e = find("[data-tfocus]") || (from === "look" ? null : find("[data-tnote]")); away = !!e;
           e = e || (mode === "edit" ? !env.phone() && find("[data-tbox]") : mode === "look" && find('[data-tg="edit"]'));
@@ -518,5 +618,5 @@
     return { desk: d, html: html, mount: mount };
   }
 
-  return { TAB: TAB, HEADER: HEADER, COLUMNS: COLUMNS, ymOf: ymOf, cents: cents, show: show, read: read, monthTotal: monthTotal, toSupplied: toSupplied, block: block, askView: askView, desk: desk, make: make };
+  return { TAB: TAB, HEADER: HEADER, COLUMNS: COLUMNS, ymOf: ymOf, cents: cents, show: show, read: read, monthTotal: monthTotal, monthSales: monthSales, toSupplied: toSupplied, block: block, askView: askView, desk: desk, make: make };
 });
