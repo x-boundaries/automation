@@ -1,0 +1,232 @@
+"""Offline tests for the shared chart part (dashboards/shared/xb_charts.js and .css, #292 row 214): what it draws with Node,
+and the tip, the keyboard and the layout with headless Chrome at a computer's and a phone's size, light and dark. Made-up
+figures only; no network. A missing Node or Chrome fails the tests."""
+
+import json
+import re
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from tests.test_xb_dash_top import run_chrome
+
+ROOT = Path(__file__).resolve().parents[1]
+SHARED = ROOT / "dashboards" / "shared"
+JS, CSS = SHARED / "xb_charts.js", SHARED / "xb_charts.css"
+
+DRIVER = "const C = require(process.argv[1]); const f = new Function('C', 'x', JSON.parse(require('fs').readFileSync(0, 'utf8')).code); process.stdout.write(JSON.stringify(f(C, null)));"
+
+# Lying bars: over the target, a stack of two, a loss, a part of 1%, a zero, no figure, and the total.
+ROWS = """{ id: "t", label: "Sales against target", max: 1.2, axis: [{ at: 1, text: "Target" }, { at: 0, text: "0%" }, { at: .5, text: "50%" }], items: [
+  { key: "a", name: "First shop", state: { level: "ok", text: "Target met" }, segs: [{ v: 1.08, c: "mg" }], marks: [{ at: 1 }], value: "108.0%", sub: "S$1,080 of S$1,000", tip: ["S$1,080", "First shop, Feb 2027"], open: false },
+  { key: "b", name: "Two together", segs: [{ v: .5, c: "shopee" }, { v: .01, c: "lazada" }], part: true, marks: [{ at: 1 }, { at: .4, look: "pace" }], value: "51.0%", tip: ["S$510", "Two together, 1 to 10 Mar 2027, still running"], open: true },
+  { key: "c", name: "More back than sold", segs: [{ v: -.2, c: "other" }], value: "-20.0%", tip: ["-S$200"], open: false },
+  { key: "d", name: "Nothing sold", segs: [{ v: 0, c: "jbm" }], value: "0.0%", tip: ["S$0"], open: false },
+  { key: "e", name: "Not known", none: "No figure", value: "-", tip: ["No figure"], open: false },
+  { key: "all", name: "All", segs: [{ v: .6, c: "rest" }], value: "60.0%", tip: ["S$2,000"], total: true }] }"""
+# Standing bars: twelve months, one missing, one with more given back than sold, the last still running.
+COLS = """{ id: "m", label: "Sales by month", axis: C.money, items: "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(" ").map((n, i) => ({ key: n, name: n, tip: [i === 3 ? "No figure" : "S$" + i, n + " 2027"], figure: "S$" + (100 + i) + "k",
+  none: i === 3 ? "No figure" : "", part: i === 11, segs: [{ v: (i === 6 ? -20 : 100 + i) * 100000, c: "shopee" }, { v: i === 6 ? 0 : 1000000, c: "lazada" }] })) }"""
+
+
+def js(code):
+    p = subprocess.run(["node", "-e", DRIVER, str(JS)], input=json.dumps({"code": code}), capture_output=True, text=True, encoding="utf-8", timeout=60)
+    if p.returncode:
+        raise AssertionError("node failed: " + p.stderr[-2000:])
+    return json.loads(p.stdout)
+
+
+class WhatIsDrawn(unittest.TestCase):
+    def test_a_name_with_markup_is_text_everywhere(self):
+        bad = '<img src=x onerror=1>"&'
+        html = js("const b = %s; return C.rows({ id: b, label: b, axis: [{ at: 0, text: b }], items: [{ key: b, name: b, state: { level: 'ok', text: b }, segs: [{ v: 1, c: 'mg' }], value: b, sub: b, tip: [b, b] }, { key: 'n', name: b, none: b, tip: [b] }] })"
+                  " + C.columns({ id: b, label: b, axis: () => b, items: [{ key: b, name: b, segs: [{ v: 1, c: 'mg' }], figure: b, tip: [b] }, { key: 'n', name: b, none: b, tip: [b] }] }) + C.legend([{ c: 'mg', text: b }]);" % json.dumps(bad))
+        self.assertNotIn("<img", html)
+        self.assertGreaterEqual(html.count("&lt;img src=x onerror=1&gt;&quot;&amp;"), 20)
+
+    def test_the_name_for_a_screen_reader_has_the_state_and_the_words_of_a_dashed_box(self):
+        names = js("return C.rows({ id: 'x', label: 'x', items: [{ key: 'a', name: 'A', state: { level: 'warn', text: 'Behind pace' }, segs: [{ v: 1, c: 'mg' }], tip: ['S$1', 'Mar'] }, { key: 'b', name: 'B', none: 'Target is 0', tip: ['S$2', 'Mar'] }, { key: 'c', name: 'C', none: 'No figure', tip: ['No figure', 'Mar'] }] })"
+                   " + C.columns({ id: 'y', label: 'y', axis: String, items: [{ key: 'd', name: 'D', none: 'Not started', tip: ['S$0'] }] });")
+        self.assertEqual(re.findall(r'data-xbc-key="[^"]*" tabindex="-?\d" aria-label="([^"]*)"', names), ["A. Behind pace. S$1. Mar", "B. Target is 0. S$2. Mar", "C. No figure. Mar", "D. Not started. S$0"])
+
+    def test_a_colour_is_a_name_from_the_list_and_nothing_else(self):
+        self.assertEqual(js("return ['red;}', '#fff', 'url(x)', '', undefined].map((c) => { try { C.rows({ id: 'x', label: 'x', items: [{ key: 'a', name: 'a', segs: [{ v: 1, c }], tip: ['1'] }] }); return 'drawn'; } catch (e) { return 'refused'; } });"), ["refused"] * 5)
+
+    def test_a_figure_that_is_no_number_is_refused_and_never_drawn_as_zero(self):
+        for v in ("undefined", "null", "NaN", "'12'"):
+            for how in ("rows", "columns"):
+                self.assertEqual(js("try { C.%s({ id: 'x', label: 'x', axis: %s, items: [{ key: 'a', name: 'a', segs: [{ v: %s, c: 'mg' }], tip: ['1'] }] }); return 'drawn'; } catch (e) { return e.message; }" % (how, "[]" if how == "rows" else "String", v)), "a chart figure is not a number", (how, v))
+
+    def test_the_figures_on_the_axis_are_round_and_hold_every_bar(self):
+        self.assertEqual(js("return [C.ticks(0, 230), C.ticks(-20, 90), C.ticks(0, 0), C.ticks(0, 0.3)];"), [[0, 100, 200, 300], [-50, 0, 50, 100], [0], [0, 0.1, 0.2, 0.3]])
+
+    def test_money_is_short_and_rounded_to_the_nearest(self):
+        self.assertEqual(js("return [0, 99900, 1234500, 25000000, -1234500, 123456700000].map(C.money);"), ["S$0", "S$999", "S$12.3k", "S$250k", "-S$12.3k", "S$1,234.6m"])
+        self.assertEqual(js("return [71360, 71349, -71360, 99960, 40, -40, 50, -50].map(C.money);"), ["S$714", "S$713", "-S$714", "S$1k", "S$0", "S$0", "S$1", "S$0"])
+
+    def test_labels_of_the_axis_that_would_touch_leave_out_the_later_ones(self):
+        html = js("return C.rows({ id: 'x', label: 'x', axis: [{ at: 1, text: 'Target' }, { at: 0, text: '0%' }, { at: .5, text: '50%' }], items: [{ key: 'a', name: 'a', segs: [{ v: 5, c: 'mg' }], tip: ['1'] }] });")
+        self.assertEqual(re.findall(r">(Target|0%|50%)<", html), ["Target", "0%"])
+
+    def test_without_a_place_to_keep_it_the_chart_shows_first(self):
+        self.assertEqual(js("return [C.view('x'), C.away('x')];"), ["chart", " xbc-away"])
+
+
+# Both charts on a page, drawn again on every press, as the Hub does.
+PAGE = """<!doctype html><meta name="viewport" content="width=device-width"><style>:root { --surface: #fff; --sunk: #eee; --ink: #111; --muted: #555; --line: #ddd; --line-strong: #888; --accent: #00f; --accent-soft: #eef; --navy: #003; --on-navy: #fff; --on-navy-muted: #ccd;
+  --action: #333; --on-action: #fff; --ok: #060; --ok-soft: #dfd; --warn: #850; --warn-soft: #fec; --crit: #b00; --crit-soft: #fdd; --font-body: Arial, sans-serif; --radius: 10px; } * { box-sizing: border-box; } body { margin: 0; padding: 0 16px; font: 15px/1.55 Arial, sans-serif; } button { font: inherit; padding: 6px 12px; }
+__CSS__</style><script>if (window.name.includes("dark")) document.documentElement.dataset.theme = "dark";</script><div style="height: 200px"></div><button id="before">Before</button><div id="view"></div><button id="after">After</button><div style="height: 1500px"></div><script>__JS__</script><script>
+(async () => {
+  const C = window.XBCharts, out = window.__xbt_result = {}, view = document.getElementById("view"), tick = () => new Promise((r) => setTimeout(r, 20)), errors = [];
+  addEventListener("error", (e) => errors.push(e.message));
+  while (innerWidth + "px" !== frameElement.style.width) await tick();
+  let picks = [], kinds = [];
+  const rows = __ROWS__, cols = __COLS__;
+  const draw = () => { const key = document.activeElement.getAttribute("data-xbc-key"); view.innerHTML = C.viewSwitch("t") + '<div class="scroll' + C.away("t") + '"><table><tr><td>1,000</td></tr></table></div>' + (C.view("t") === "chart" ? C.rows(rows) + C.columns(cols) + C.legend([{ c: "mg", text: "One" }, { look: "line", text: "Target" }, { look: "part", c: "rest", text: "Still running" }, { look: "none", text: "No figure" }]) : "");
+    const again = key && [...view.querySelectorAll("[data-xbc-key]")].find((e) => e.getAttribute("data-xbc-key") === key); if (again) again.focus({ preventScroll: true }); };
+  draw(); C.listen(view, "t", { pick: (k) => { picks.push(k); rows.items.forEach((i) => { if (i.open !== undefined) i.open = i.key === k && !i.open; }); draw(); }, view: (v) => { kinds.push(v); draw(); } });
+  const $ = (q) => { const e = document.querySelector(q); if (!e) throw new Error("not there: " + q); return e; }, mark = (k) => [...view.querySelectorAll("[data-xbc-key]")].find((e) => e.getAttribute("data-xbc-key") === k), box = (e) => { const r = e.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height }; };
+  const tip = () => { const t = $(".xbc-tip"); return t.hidden ? null : t.innerText.split("\\n").filter(Boolean); }, key = (k, more) => document.activeElement.dispatchEvent(new KeyboardEvent("keydown", Object.assign({ key: k, bubbles: true, cancelable: true }, more)));
+  const at = () => document.activeElement.getAttribute("data-xbc-key"), stops = (id) => [...view.querySelectorAll('[data-xbc="' + id + '"] [data-xbc-key]')].filter((e) => e.tabIndex === 0).map((e) => e.getAttribute("data-xbc-key"));
+  const point = (e, type, kind, more) => { const r = e.getBoundingClientRect(); e.dispatchEvent(new PointerEvent(type, Object.assign({ pointerType: kind, bubbles: true, cancelable: true, clientX: r.left + 30, clientY: r.top + 10 }, more))); };
+  try {
+    const bars = (k) => [...mark(k).querySelectorAll(".xbc-bar")].map(box), track = box(mark("t|a").querySelector(".xbc-track")), zero = box(mark("t|a").querySelector(".xbc-zero")).left;
+    out.rows = { track, zero, a: bars("t|a"), b: bars("t|b"), c: bars("t|c"), d: bars("t|d").length, e: bars("t|e").length, marks: [...mark("t|b").querySelectorAll(".xbc-mark")].map((m) => box(m).left), target: box(mark("t|a").querySelector(".xbc-mark")).left,
+      none: getComputedStyle(mark("t|e").querySelector(".xbc-none")).borderTopStyle, noneText: mark("t|e").querySelector(".xbc-none").textContent, striped: ["a", "b"].map((k) => getComputedStyle(mark("t|" + k).querySelector(".xbc-bar")).backgroundImage.includes("repeating")), colours: ["a", "b"].map((k) => getComputedStyle(mark("t|" + k).querySelector(".xbc-bar")).backgroundColor),
+      high: Math.min(...[...view.querySelectorAll("button.xbc-row, .seg button")].map((e) => e.getBoundingClientRect().height)) };
+    const colBars = (k) => [...mark("m|" + k).querySelectorAll(".xbc-bar")].map(box), base = colBars("Jan")[0].bottom;
+    out.cols = { base, plot: box(mark("m|Jul").querySelector(".xbc-plot")), jan: colBars("Jan"), dec: colBars("Dec"), jul: colBars("Jul"), apr: { bars: colBars("Apr").length, none: getComputedStyle(mark("m|Apr").querySelector(".xbc-none")).borderTopStyle, high: box(mark("m|Apr").querySelector(".xbc-none")).height }, striped: getComputedStyle(mark("m|Dec").querySelector(".xbc-bar")).backgroundImage.includes("repeating"),
+      names: [...view.querySelectorAll(".xbc-short")].filter((e) => getComputedStyle(e).visibility === "visible").map((e) => { const r = document.createRange(); r.selectNodeContents(e); return box(r); }), caps: [...view.querySelectorAll(".xbc-cap")].filter((e) => e.getClientRects().length).map((e) => [e.textContent, box(e)]) };
+    out.wide = [document.documentElement.scrollWidth - innerWidth, view.scrollWidth - view.clientWidth];
+    const away = $(".xbc-away"); out.away = { cell: away.querySelector("td").getClientRects().length, seen: getComputedStyle(away.querySelector("td")).visibility, high: away.getBoundingClientRect().height };
+    // Mouse: the tip starts with the figure, stays on the screen, and goes with the pointer.
+    point(mark("t|a"), "pointermove", "mouse"); out.mouse = [tip(), box($(".xbc-tip")).left >= 0 && box($(".xbc-tip")).right <= innerWidth];
+    point(mark("t|a"), "pointerout", "mouse", { relatedTarget: document.body }); out.gone = tip();
+    // Tap: the same tip, and the press; it stays with the mark after the drawing.
+    point(mark("t|b"), "pointerdown", "touch"); mark("t|b").click(); out.tap = [tip(), picks.slice()]; point($("#after"), "pointerdown", "touch"); out.tapAway = tip();
+    // Keyboard: one stop for a chart, the arrows from mark to mark, Enter opens, the place stays.
+    out.stops = [stops("t"), stops("m")]; mark("t|a").focus(); key("ArrowDown"); key("ArrowRight"); out.keys = [at(), stops("t")]; key("End"); out.end = [at(), document.activeElement.tagName]; key("Home"); key("ArrowUp"); out.home = at();
+    key("ArrowDown"); out.focusTip = tip(); document.activeElement.click(); out.enter = [at(), picks[picks.length - 1], stops("t"), document.activeElement.getAttribute("aria-expanded")]; key("Escape"); out.escape = tip();
+    out.named = mark("t|b").getAttribute("aria-label"); out.img = [mark("m|Apr").getAttribute("role"), mark("m|Apr").getAttribute("aria-label")];
+    // A screen that moves under a tip of the keyboard keeps it with its mark.
+    mark("t|a").focus(); key("ArrowDown"); const was = box($(".xbc-tip")).top; scrollBy(0, 40); await tick(); await tick(); out.scrolled = tip() && Math.round(was - box($(".xbc-tip")).top);
+    [...view.querySelectorAll(".seg button")][1].click(); out.table = { kinds, view: C.view("t"), charts: view.querySelectorAll("[data-xbc-key]").length, away: view.querySelectorAll(".xbc-away").length, tip: tip(), pressed: [...view.querySelectorAll(".seg button")].map((b) => b.getAttribute("aria-pressed")) };
+  } catch (e) { out.error = String(e.stack || e); }
+  out.errors = errors; window.__xbt_done = true;
+})();
+</script>"""
+
+
+class OnAPage(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        page = PAGE.replace("__CSS__", (SHARED / "xb_look.css").read_text(encoding="utf-8") + CSS.read_text(encoding="utf-8")).replace("__JS__", JS.read_text(encoding="utf-8")).replace("__ROWS__", ROWS).replace("__COLS__", COLS)
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            # One at a time: two frames in one window take the focus from each other.
+            cls.r = {name: run_chrome(page, tmp, [(name, width, 700)], name)[0]["result"] for name, width in (("computer", 1280), ("phone", 375), ("phone-dark", 375))}
+        for where, r in cls.r.items():
+            if r.get("error") or r.get("errors"):
+                raise AssertionError(where + ": " + str(r.get("error") or r["errors"]))
+
+    def test_lying_bars_start_at_zero_and_a_loss_goes_left(self):
+        for where, r in self.r.items():
+            v = r["rows"]
+            one = v["target"] - v["zero"]
+            self.assertAlmostEqual(v["a"][0]["left"], v["zero"], delta=1.5, msg=where)
+            self.assertAlmostEqual(v["a"][0]["width"], 1.08 * one, delta=2, msg=where)
+            self.assertAlmostEqual(v["c"][0]["right"], v["zero"], delta=1.5, msg=where + ": left of zero")
+            self.assertGreaterEqual(v["c"][0]["left"], v["track"]["left"] - 1, where + ": and not over the name")
+            self.assertAlmostEqual(v["c"][0]["width"], 0.2 * one, delta=2, msg=where)
+            self.assertAlmostEqual(v["marks"][1] - v["zero"], 0.4 * one, delta=2, msg=where + ": the even pace")
+            self.assertLessEqual(v["a"][0]["right"], v["track"]["right"] + 1, where + ": over the target and still in its box")
+
+    def test_a_part_of_one_percent_is_seen_and_a_zero_draws_nothing(self):
+        for where, r in self.r.items():
+            v = r["rows"]
+            self.assertEqual(len(v["b"]), 2)
+            self.assertGreaterEqual(v["b"][1]["width"], 3, where)
+            self.assertGreaterEqual(v["b"][1]["left"] - v["b"][0]["right"], 1.5, where + ": a gap between the two")
+            self.assertEqual((v["d"], v["e"]), (0, 0), where + ": no bar for zero, and none for a missing figure")
+
+    def test_missing_is_dashed_with_its_words_and_running_is_striped(self):
+        for where, r in self.r.items():
+            self.assertEqual((r["rows"]["none"], r["rows"]["noneText"]), ("dashed", "No figure"), where)
+            self.assertEqual(r["rows"]["striped"], [False, True], where)
+            c = r["cols"]
+            self.assertEqual((c["apr"]["bars"], c["apr"]["none"], c["striped"]), (0, "dashed", True), where)
+            self.assertGreater(c["apr"]["high"], 20, where + ": a missing month never looks like a zero")
+
+    def test_standing_bars_share_one_base_line_and_a_loss_hangs_under_it(self):
+        for where, r in self.r.items():
+            c = r["cols"]
+            jan, dec = c["base"] - min(b["top"] for b in c["jan"]), c["base"] - min(b["top"] for b in c["dec"])
+            self.assertAlmostEqual(dec / jan, 121 / 110, delta=0.02, msg=where)
+            self.assertAlmostEqual(c["dec"][0]["bottom"], c["base"], delta=1, msg=where)
+            self.assertAlmostEqual(c["jul"][0]["top"], c["base"], delta=1, msg=where)
+            self.assertLessEqual(c["jul"][0]["bottom"], c["plot"]["bottom"] + 1, where + ": and not over the month's name")
+            self.assertAlmostEqual(c["jul"][0]["height"] / jan, 20 / 110, delta=0.02, msg=where)
+
+    def test_nothing_is_wider_than_the_page_and_the_names_do_not_touch(self):
+        for where, r in self.r.items():
+            self.assertEqual(r["wide"], [0, 0], where)
+            for what in (r["cols"]["names"], [b for _, b in r["cols"]["caps"]]):
+                for a, b in zip(what, what[1:]):
+                    self.assertGreaterEqual(b["left"], a["right"] + 3, where)
+                self.assertLessEqual(max(b["right"] for b in what), 1280 if where == "computer" else 375, where)
+        self.assertEqual([len(self.r[w]["cols"]["names"]) for w in ("computer", "phone")], [12, 6], "on a phone every second name, the newest too")
+        self.assertEqual(len(self.r["computer"]["cols"]["caps"]), 12, "with room, every month has its figure")
+        self.assertEqual([t for t, _ in self.r["phone"]["cols"]["caps"]], ["S$111k"], "on a phone the highest")
+        self.assertGreaterEqual(self.r["phone"]["rows"]["high"], 44)
+
+    def test_the_tip_starts_with_the_figure_for_mouse_tap_and_keyboard(self):
+        for where, r in self.r.items():
+            self.assertEqual(r["mouse"], [["S$1,080", "First shop, Feb 2027"], True], where)
+            self.assertIsNone(r["gone"], where)
+            running = ["S$510", "Two together, 1 to 10 Mar 2027, still running"]
+            self.assertEqual(r["tap"], [running, ["b"]], where)
+            self.assertIsNone(r["tapAway"], where)
+            self.assertEqual(r["focusTip"], running, where)
+            self.assertIsNone(r["escape"], where)
+            self.assertEqual(r["scrolled"], 40, where)
+
+    def test_the_keyboard_goes_from_mark_to_mark_and_keeps_its_place(self):
+        for where, r in self.r.items():
+            self.assertEqual(r["stops"], [["t|a"], ["m|Jan"]], where + ": one stop each")
+            self.assertEqual(r["keys"], ["t|c", ["t|c"]], where)
+            self.assertEqual(r["end"], ["t|all", "DIV"], where + ": the total has a tip and nothing to open")
+            self.assertEqual(r["home"], "t|a", where)
+            self.assertEqual(r["enter"], ["t|b", "b", ["t|b"], "true"], where)
+            self.assertEqual(r["named"], "Two together. S$510. Two together, 1 to 10 Mar 2027, still running", where)
+            self.assertEqual(r["img"], ["img", "Apr. No figure. Apr 2027"], where)
+
+    def test_the_exact_table_keeps_its_boxes_behind_the_chart_and_the_switch_shows_it(self):
+        for where, r in self.r.items():
+            self.assertEqual(r["away"], {"cell": 1, "seen": "hidden", "high": 0}, where + ": the Excel button of a page reads only cells that have a box")
+            self.assertEqual(r["table"], {"kinds": ["table"], "view": "table", "charts": 0, "away": 0, "tip": None, "pressed": ["false", "true"]}, where)
+
+    def test_dark_has_colours_of_its_own(self):
+        light, dark = self.r["phone"]["rows"]["colours"], self.r["phone-dark"]["rows"]["colours"]
+        self.assertTrue(all(a != b for a, b in zip(light, dark)), (light, dark))
+
+
+class Files(unittest.TestCase):
+    def test_colours_stand_only_in_the_list_on_top_and_both_modes_have_all_of_them(self):
+        text = re.sub(r"/\*.*?\*/", "", CSS.read_text(encoding="utf-8"), flags=re.S)
+        lists = re.findall(r":root[^{]*\{([^{}]*)\}", text)
+        self.assertEqual(len(lists), 3, "light, dark by the device, dark by the page's own switch")
+        names = [re.findall(r"(--xbc-[a-z]+): #[0-9a-f]{6};", part) for part in lists]
+        self.assertEqual(names[0], names[1])
+        self.assertEqual(re.sub(r"\s+", " ", lists[1]).strip(), re.sub(r"\s+", " ", lists[2]).strip())
+        rest = re.sub(r":root[^{]*\{[^{}]*\}", "", text)
+        self.assertEqual(re.findall(r"#[0-9a-fA-F]{3,8}\b|\b(?:rgba?|hsla?|oklch)\(", rest), [])
+        self.assertEqual(sorted(js("return C.COLOURS;")), sorted(n[6:] for n in names[0]))
+
+    def test_the_part_is_small_and_asks_for_nothing_from_outside(self):
+        text = JS.read_text(encoding="utf-8") + CSS.read_text(encoding="utf-8")
+        self.assertLess(len(text.encode("utf-8")), 40000)
+        self.assertEqual(re.findall(r"https?:|fetch\(|XMLHttpRequest|@import|url\(", text), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

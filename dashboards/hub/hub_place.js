@@ -284,10 +284,10 @@
     var list = function (l) { return Array.prototype.slice.call(l); };
     var words = function (e) { return e.textContent.replace(/\s+/g, " ").trim(); };
     var rect = function (e) { return e.getBoundingClientRect(); };
-    // Not what a closed part holds, and not what an opened row holds: that belongs to the row's own table.
+    // Not what a closed part holds, not what an opened row holds (that belongs to the row's own table), and not the table behind a chart.
     function shown(e) {
       var shut = e.closest("details:not([open])");
-      return !e.closest(".inrow") && e.getClientRects().length > 0 && (!shut || (e.tagName === "SUMMARY" && e.parentNode === shut && !shut.parentNode.closest("details:not([open])")));
+      return !e.closest(".inrow, .xbc-away") && e.getClientRects().length > 0 && (!shut || (e.tagName === "SUMMARY" && e.parentNode === shut && !shut.parentNode.closest("details:not([open])")));
     }
 
     // The view, read from top to bottom: a part starts at a title, or at the next table (or its row of buttons) under the same title.

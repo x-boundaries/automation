@@ -1,6 +1,6 @@
 /* XB Performance Hub: the sales targets (#292 row 183). Pairs with hub_targets.js; stands after hub_look.css on the page.
  * No colour, font or radius values here: the page's own CSS variables (brand guide section 6). */
-.tg-page { display: grid; gap: 12px; min-width: 0; } .tg-page > * { min-width: 0; margin: 0; }
+.tg-page { position: relative; display: grid; gap: 12px; min-width: 0; } .tg-page > * { min-width: 0; margin: 0; }
 .tg-page .banner ul { margin: 0; padding-left: 20px; } .tg-page .banner:focus-visible { outline-offset: 2px; }
 .tg-bar, .tg-acts { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
 .tg-page button.primary { background: var(--action); color: var(--on-action); border-color: var(--action); }
@@ -24,6 +24,10 @@ table.tg.edit td { vertical-align: top; padding-block: 4px; } table.tg.edit td:f
 
 .tg-log { display: grid; gap: 6px; margin-top: 14px !important; } .tg-log > * { min-width: 0; margin: 0; justify-self: start; } .tg-log .scroll, .tg-log ul { justify-self: stretch; }
 .tg-log ul { list-style: none; padding: 0; } .tg-log li { display: grid; gap: 2px; justify-items: start; padding: 10px 0; border-top: 1px solid var(--line); }
+
+/* The chart, and one channel month by month under it. */
+.tg-page h3, .tg-page h4, .tg-detail p { margin: 0; } .tg-page h4 { font-size: 1rem; } .tg-sum { max-width: none; }
+.tg-detail { display: grid; gap: 10px; padding-top: 12px; border-top: 1px solid var(--line); scroll-margin-bottom: 12px; } .tg-detail > * { min-width: 0; } .tg-detail .tg-bar { flex-wrap: nowrap; justify-content: space-between; } .tg-detail h4 { min-width: 0; }
 
 /* A phone: one card a month. */
 .tg-cards { display: grid; gap: 8px; }
