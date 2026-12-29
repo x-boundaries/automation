@@ -544,6 +544,15 @@ class YearQuestionTests(unittest.TestCase):
         # The folder of the same name inside another year is never taken.
         self.assert_waits("FOLDER_MISSING", missing, year_folder_path=way)
 
+    def test_only_the_exact_name_of_each_level_counts(self) -> None:
+        # The one search finds the folders of every level, so the folder of the second level can turn up in the parent too.
+        way, stray = "{YYYY}/03 Bills", folder("MADEUPSTRAY001", "03 Bills", PARENT)
+        year = [folder("MADEUPLEVEL001", "2027", PARENT), folder(YEAR_2027, "03 Bills", "MADEUPLEVEL001")]
+        ready, missing = walk([{"body": question(), "drive": [HOLDER, stray, *year, JAN]},
+                               {"body": question(), "drive": [HOLDER, stray]}], way=way)
+        self.assertEqual((True, YEAR_2027), (ready["body"]["folder_ready"], ready["body"].get("folder_id")), ready["body"])
+        self.assert_waits("FOLDER_MISSING", missing, year_folder_path=way)
+
     def test_a_folder_that_is_not_ready_has_one_cause_and_no_list(self) -> None:
         cases = {
             "no folder of that year": ("FOLDER_MISSING", {"drive": [HOLDER, LOOSE]}),
@@ -583,7 +592,11 @@ class YearQuestionTests(unittest.TestCase):
         }
         parents = {**faults, "another folder": [{"statusCode": 200, "body": DRIVE[1]}],
                    "a second reason": [{"statusCode": 403, "body": {"error": {"errors": [
-                       {"reason": "insufficientFilePermissions"}, {"reason": "rateLimitExceeded"}]}}}]}
+                       {"reason": "insufficientFilePermissions"}, {"reason": "rateLimitExceeded"}]}}}],
+                   # Google's reason counts only together with its own status.
+                   "500 that says not found": google_error(500, "notFound"),
+                   "500 that says no right": google_error(500, "insufficientFilePermissions"),
+                   "no word what it is": [{"statusCode": 200, "body": {"id": PARENT, "trashed": False}}]}
         searches = {
             **faults, "not found": google_error(404, "notFound"),
             "incomplete search": google_files([], incompleteSearch=True),
