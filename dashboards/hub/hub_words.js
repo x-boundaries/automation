@@ -1,19 +1,19 @@
 /* XB Performance Hub: what every table answers and what every column means, in plain words (#292 row 85).
  *
- * Embedded in the private Hub page by scripts/dashboard_embed.py; the page passes it to XBColumns.make()
+ * Embedded in the private Hub page by scripts/dashboard_embed.py, after hub_fees.js; the page passes it to XBColumns.make()
  * (dashboards/shared/xb_columns.js), which shows the words as a hint on the column title and as a list in the table's
  * "How this is worked out" box. tests/test_hub_words.py checks that every column the Hub modules draw has its words.
  * GUIDES explains a whole view: hub_notes.js draws it. byDay(view) is one line for the page to show there. Words only: no real figures, no code, no names of people.
  */
 (function (root, factory) {
   "use strict";
-  var api = factory();
-  if (typeof module === "object" && module.exports) module.exports = api;
+  var node = typeof module === "object" && module.exports, api = factory(node ? require("./hub_fees.js") : root.XBHubFees);
+  if (node) module.exports = api;
   else root.XBHubWords = api;
-})(typeof self !== "undefined" ? self : this, function () {
+})(typeof self !== "undefined" ? self : this, function (FE) {
   "use strict";
   var NOGST = "S$ without GST, after vouchers and returns.";
-  var FEE = "A minus is a cost, a plus is a rebate. A dash: this channel has none in AutoCount.";
+  var FEE = "A minus is a cost, a plus is money back. A dash: this channel has none in AutoCount.";
   var COMMON = {
     "Brand": "The item's brand in AutoCount.",
     "Category": "The item's category in AutoCount.",
@@ -28,16 +28,10 @@
     "Discounts": "Bundles, vouchers and other discounts on these units.",
     "Shopify difference": "What to add to AutoCount's sale to get Shopify's own, for example a refund that AutoCount took off twice.",
     "Cost": "AutoCount's stock cost of the units sold.",
-    "Commission": "The platform's commission. " + FEE,
-    "Payment": "The platform's payment fee. " + FEE,
-    "Programme": "The fees on each order of programmes we joined, such as free shipping and cashback. " + FEE,
-    "Shipping": "Shipping the platform charged us for. We share it by piece. " + FEE,
-    "Affiliate": "Commission for affiliates who brought the order. We share it by net sale. " + FEE,
-    "Other": "Fees that fit none of the others, and all fees of an order that still uses AutoCount's. We share them by net sale. " + FEE,
-    "All fees": "The Shopee or Lazada fees together. A minus is a cost, a plus is a rebate. Other channels have no fees in AutoCount.",
+    "All fees": "The Shopee or Lazada fees together. A minus is a cost, a plus is money back. Other channels have no fees in AutoCount.",
     "Profit": "Net sale, less fees, less cost. Before ads, campaign packages and Lazada's programme fee.",
     "Margin before fees": "What is left after cost, before platform fees, as a % of net sales.",
-    "Platform fees": "Shopee and Lazada fees. A minus is a cost, a plus is a rebate.",
+    "Platform fees": "Shopee and Lazada fees. A minus is a cost, a plus is money back.",
     "Profit after fees": "Net sale less cost and platform fees.",
     "Net profit": "Net sale less cost, before platform fees.",
     "Margin after fees": "What is left after cost and Shopee or Lazada fees, as a % of net sale. Other channels have no fees in AutoCount.",
@@ -122,6 +116,9 @@
     top: { say: "What sold best, and whether there is stock left. Open a row to see its products.", cols: { "Stock now": "Units on hand at the last hourly count. Goods in transit and defective goods are left out.",
       "Margin before fees": "What is left after cost, before platform fees, as a % of sales. n/a when sales are 0 or less. Consignment items may use another cost." } }
   };
+  // The fees: what each is (hub_fees.js), and how one order's fee is shared over its items.
+  var SHARED = { shipping: "We share it by piece. ", affiliate: "We share it by net sale. ", other: "We share them by net sale. ", fresh: "They are AutoCount's, shared by net sale. " };
+  Object.keys(FE.KINDS).forEach(function (k) { COMMON[FE.KINDS[k].name] = FE.KINDS[k].says + " " + (SHARED[k] || "") + FEE; });
   // Titles that change with the picks: a month ("Oct 2026"), the same days of it ("1 to 21 Oct 2026"), a channel.
   function other(label, key) {
     if (/^[A-Z][a-z]{2} \d{4}$/.test(label)) return "Sales in " + label + ". " + NOGST;
@@ -135,15 +132,15 @@
     itemMargin: {
       answers: "What each item leaves us after discounts, returns, platform fees and its cost.",
       steps: [["Net sale", "the item's price, less its own discounts and returns."],
-        ["Fees", "SiteGiant's fees for the order. Commission, payment and programme fees go to each item by its net sale, because that is what the platforms charge on."],
-        ["Exact or estimate", "exact: orders with one item, and commission, payment and programme fees. Estimates: affiliate and other fees (by net sale), shipping (by piece), and every line of an order whose discount or returned item SiteGiant does not tell. The order card marks them \"our split\"."],
+        ["Fees", "SiteGiant's fees for the order. Platform commission, payment processing, and voucher and free shipping fees go to each item by its net sale, because that is what the platforms charge on."],
+        ["Exact or estimate", "exact: orders with one item, and the platform commission, payment processing, and voucher and free shipping fees. Estimates: affiliate commission, corrections and small fees (by net sale), shipping (by piece), and every line of an order whose discount or returned item SiteGiant does not tell. The order card marks them \"our split\"."],
         ["Profit", "net sale, less fees, less AutoCount's cost. A returned item's cost comes out once the goods are back in stock."],
         ["Margin after fees", "profit as a % of net sale. Affiliate commission counts as a fee here."]],
       example: { title: "An example: one order with a jacket and a cap", cols: ["Jacket", "Cap", "Order"], key: ["Net sale", "Payout from SiteGiant", "Profit", "Margin after fees"],
-        rows: [["Price", "218.00", "54.50", "272.50"], ["Bundle 10%, then voucher", "-61.04", "-15.26", "-76.30"], ["Net sale", "156.96", "39.24", "196.20"], ["Commission, payment, programme", "-35.93", "-8.98", "-44.91"], ["Affiliate", "-8.72", "-2.18", "-10.90"],
-          ["Shipping", "-1.15", "-1.15", "-2.30"], ["Payout from SiteGiant", "111.16", "26.93", "138.09"], ["Without GST", "101.98", "24.71", "126.69"], ["Cost", "-60.00", "-15.00", "-75.00"], ["Profit", "41.98", "9.71", "51.69"], ["Margin after fees", "29.2%", "27.0%", "28.7%"]],
+        rows: [["Price", "218.00", "54.50", "272.50"], ["Bundle 10%, then voucher", "-61.04", "-15.26", "-76.30"], ["Net sale", "156.96", "39.24", "196.20"], ["Platform commission", "-22.24", "-5.56", "-27.80"], ["Payment processing", "-5.14", "-1.28", "-6.42"], ["Voucher and free shipping fees", "-8.55", "-2.14", "-10.69"], ["Affiliate commission", "-8.72", "-2.18", "-10.90"],
+          ["Shipping we paid", "-1.15", "-1.15", "-2.30"], ["Payout from SiteGiant", "111.16", "26.93", "138.09"], ["Without GST", "101.98", "24.71", "126.69"], ["Cost", "-60.00", "-15.00", "-75.00"], ["Profit", "41.98", "9.71", "51.69"], ["Margin after fees", "29.2%", "27.0%", "28.7%"]],
         note: "The margin is a % of the net sale without GST: 144.00, 36.00 and 180.00." },
-      missing: "Not in it: ads, campaign packages and Lazada's programme fee, so finance's net margin is lower. Lazada bills that fee apart from its orders; Programme here is the fee on each order. Shopify's payment fees are not in it either."
+      missing: "Not in it: ads, campaign packages and Lazada's programme fee, so finance's net margin is lower. Lazada bills that fee apart from its orders, so it is not in the voucher and free shipping fees. Shopify's payment fees are not in it either."
     },
     payments: {
       answers: "How the payout in SiteGiant's report becomes our net sales, and what is left after fees and cost.",

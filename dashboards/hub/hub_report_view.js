@@ -13,10 +13,10 @@
 (function (root, factory) {
   "use strict";
   var node = typeof module === "object" && module.exports;
-  var api = factory(node ? require("./hub_metrics.js") : root.XBHubMetrics, node ? require("./hub_report_out.js") : root.XBReportOut);
+  var api = node ? factory(require("./hub_metrics.js"), require("./hub_report_out.js"), require("./hub_marketing.js")) : factory(root.XBHubMetrics, root.XBReportOut, root.XBHubMarketing);
   if (node) module.exports = api;
   else root.XBHubReportView = api;
-})(typeof self !== "undefined" ? self : this, function (HM, RO) {
+})(typeof self !== "undefined" ? self : this, function (HM, RO, MK) {
   "use strict";
   var ID = /^\d{4}-\d\d(_\d{4}-\d\d-\d\d-\d{4})?$/, SHORT = 10;    // versions listed before "Show all"
 
@@ -83,17 +83,26 @@
 
   /* make(env): env = the page's own helpers { esc, howBox, dayOf(iso) "3 Dec 2026", timeOf(iso), refCode(code) }. */
   function make(env) {
-    var esc = env.esc, NUM = /^(-?[\d,]+(\.\d+)?%?|n\/a)$/;
-    function tableHtml(t) {
-      var numeric = t.columns.map(function (c, j) { return j > 0 && t.rows.length > 0 && t.rows.every(function (row) { return NUM.test(row.cells[j - 1]); }); });
+    var esc = env.esc;
+    // The plain line of a cost under its name, and in the fees how large it is beside the largest one. A plus is money back.
+    function saysHtml(t, row) {
+      if (!row.says) return "";
+      var size = function (r) { return parseFloat(r.cells[r.cells.length - 1].replace(/,/g, "")) || 0; }, own = size(row), told = t.rows.filter(function (r) { return r.says; }), most = Math.max.apply(null, told.map(function (r) { return Math.abs(size(r)); }));
+      return '<span class="says" data-xskip><span>' + (own > 0 && t.key === "expenses" ? "Money back. " : "") + esc(row.says) + "</span></span>" +
+        (t.key === "expenses" && own && told.length > 1 ? '<span class="fee-bar' + (own > 0 ? " back" : "") + '" aria-hidden="true"><i style="width:' + (Math.abs(own) / most * 100).toFixed(1) + '%"></i></span>' : "");
+    }
+    // above: what stands between the table's words and its figures.
+    function tableHtml(t, above) {
+      var numeric = t.columns.map(function (c, j) { return j > 0 && t.rows.length > 0 && t.rows.every(function (row) { return HM.isFigure(row.cells[j - 1]); }); });
       var out = '<div class="rtable" data-table="' + esc(t.key) + '"><h3>' + esc(t.title) + "</h3>";
       if (t.note) out += '<p class="note">' + esc(t.note) + "</p>";
       if (t.text) out += "<p>" + esc(t.text) + "</p>";
+      out += above || "";
       if (t.rows.length) {
         out += '<div class="scroll"><table class="report" data-tkey="rpt-' + esc(t.key) + '"><thead><tr>' + t.columns.map(function (c, j) {
           return "<th" + (numeric[j] ? ' class="n"' : "") + ">" + esc(c) + "</th>";
         }).join("") + "</tr></thead><tbody>" + t.rows.map(function (row) {
-          return "<tr" + (row.total ? ' class="total"' : "") + "><td data-raw>" + esc(row.label) + "</td>" + row.cells.map(function (c, j) { return "<td" + (numeric[j + 1] ? ' class="n"' : "") + ">" + esc(c) + "</td>"; }).join("") + "</tr>";
+          return "<tr" + (row.total ? ' class="total"' : "") + "><td data-raw>" + esc(row.label) + saysHtml(t, row) + "</td>" + row.cells.map(function (c, j) { return "<td" + (numeric[j + 1] ? ' class="n"' : "") + ">" + esc(c) + "</td>"; }).join("") + "</tr>";
         }).join("") + "</tbody></table></div>";
       }
       return out + env.howBox(t.how) + "</div>";
@@ -139,7 +148,8 @@
         esc(ms.map(function (m) { return env.refCode("keep_" + failed[m]); }).filter(function (c, i, a) { return a.indexOf(c) === i; }).join(", ")) + ".</div>";
     }
     /* html({ view, old (the version on screen, or null), list (versions()), asOf, readOn (the day of SiteGiant's figures, or none), moved { platform: [ISO] }, ready, canRead,
-     * trouble (code), open, all, notKept (keeper's failed()) }) */
+     * trouble (code), open, all, notKept (keeper's failed()), costs: { marketing: what the report took as supplied.marketing, months: [the
+     * report's months] } or none }) */
     function html(r) {
       var v = RO.layout(r.view);
       v.tables[0].how = v.notes.concat(v.tables[0].how);   // one box, under the first table
@@ -147,7 +157,7 @@
         '<div class="report-state">' + statusHtml(r) + versionsHtml(r) + "</div>" +
         (r.old ? '<div class="banner verbar" role="status"><span>You are reading the version of ' + esc(nameOf(r.old, r.list)) + ', not the latest figures.</span><button type="button" data-ver="">Back to the latest</button></div>' : "") +
         notKeptHtml(r.notKept) +
-        '<div class="report-body">' + v.tables.map(tableHtml).join("") + "</div>";
+        '<div class="report-body">' + v.tables.map(function (t) { return tableHtml(t, t.key === "marketing" && r.costs && !r.old ? MK.monthsHtml(r.costs.marketing, r.costs.months, r.view.month, esc) : ""); }).join("") + "</div>";
     }
     function fileName(r, ext) { return ("Esales report " + HM.monthLabel(r.view.month) + (r.old ? " (version of " + nameOf(r.old, r.list) + ")" : "")).replace(/[:,]/g, "") + "." + ext; }
     return { html: html, heading: heading, fileName: fileName };

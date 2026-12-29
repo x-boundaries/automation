@@ -301,6 +301,7 @@ let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => {
 });
 """
 FEES = ("commission", "payment", "programme", "shipping", "other", "affiliate")
+FEE_NAMES = ["Platform commission", "Payment processing", "Voucher and free shipping fees", "Shipping we paid", "Affiliate commission", "Corrections and small fees"]
 STEPS = ("units", "net", "cost", "fees")
 
 
@@ -483,15 +484,15 @@ class OneFigure(unittest.TestCase):
         self.fx.run({"fn": "state"})
         call = {"fn": "view", "month": "2026-11", "channel": "Shopee"}
         before = self.fx.run(call)[0]
-        self.assertEqual([(i["code"], i["units"], i["net"], i["cost"], i["fees"], i["other"]) for i in before["items"]], [("SOCK-S", 1, 1100, 400, -250, -250)])
+        self.assertEqual([(i["code"], i["units"], i["net"], i["cost"], i["fees"], i["fresh"]) for i in before["items"]], [("SOCK-S", 1, 1100, 400, -250, -250)])
         self.assertEqual(before["facts"]["newOrders"], 1)
-        self.assertEqual({k: before["items"][0][k] for k in FEES if k != "other"}, dict.fromkeys(("commission", "payment", "programme", "shipping", "affiliate")), "AutoCount has one fee figure: the kinds are not known, which is not 0")
+        self.assertEqual({k: before["items"][0][k] for k in FEES}, dict.fromkeys(FEES), "AutoCount has one fee figure: the kinds are not known, which is not 0")
         page = self.fx.run({"fn": "html", "month": "2026-11", "channel": "Shopee", "sel": {"tab": "items"}})[0]
         self.assertNotIn(">Commission<", page, "a kind of fee that nothing here has gets no column")
-        self.assertIn(">Other<", page)
+        self.assertIn(">Fees not split yet<", page)
         later = self.fx.file(self.fx.orders + [("Shopee", "NEW-ORDER", "2026-11-03", [["SOCK-S", 1, 0, 0, 1308, -109, 0, 109, 0, 109, 0, 0, 0, 400]])])
         after = self.fx.run(call, net=later)[0]
-        self.assertEqual([(i["code"], i["units"], i["net"], i["cost"], i["fees"], i["other"]) for i in after["items"]], [("SOCK-S", 1, 1100, 400, -200, 0)])
+        self.assertEqual([(i["code"], i["units"], i["net"], i["cost"], i["fees"], i["fresh"]) for i in after["items"]], [("SOCK-S", 1, 1100, 400, -200, None)])
         self.assertEqual(after["facts"]["newOrders"], 0)
 
     def test_an_order_after_the_sales_files_last_day_waits_for_that_file(self):
@@ -544,7 +545,7 @@ class ExcelFile(unittest.TestCase):
         got, v = self.fx.run({"fn": "file", "month": "2026-10", "channel": "marketplace", "table": "items"}, {"fn": "view", "month": "2026-10", "channel": "marketplace"})
         o = got["orders"]
         self.assertEqual(o["name"], "Orders")
-        self.assertEqual([c["label"] for c in o["columns"]], ["Day", "Order", "Channel", "Item", "Description", "Units", "Price", "Discounts", "Returns", "Net sale", "Commission", "Payment", "Programme", "Shipping", "Affiliate", "Other", "All fees", "Cost", "Profit", "Margin after fees", "Figures from", "AutoCount document", "Note"])
+        self.assertEqual([c["label"] for c in o["columns"]], ["Day", "Order", "Channel", "Item", "Description", "Units", "Price", "Discounts", "Returns", "Net sale", *FEE_NAMES, "All fees", "Cost", "Profit", "Margin after fees", "Figures from", "AutoCount document", "Note"])
         want = [sum(p["total"][k] or 0 for p in v["parts"]) for k in ("net", "fees", "cost")]
         rows = self.cells(o, "Net sale", "All fees", "Cost")
         money = lambda s: 0 if s in ("No cost", "-") else round(float(s.replace(",", "")) * 100)  # noqa: E731
@@ -561,7 +562,7 @@ class ExcelFile(unittest.TestCase):
                                        {"fn": "file", "month": "2026-11", "channel": "Shopee", "table": "items"})
         self.assertEqual({r[0] for r in self.cells(one["orders"], "Item")[:-1]}, {"CAP-ONE"})
         self.assertEqual({r[0] for r in self.cells(shopee["orders"], "Channel")[:-1]}, {"Shopee"})
-        self.assertEqual(self.cells(nov["orders"], "Order", "Figures from", "All fees", "Commission")[0], ["NEW-ORDER", "AutoCount", "-2.50", "-"])
+        self.assertEqual(self.cells(nov["orders"], "Order", "Figures from", "All fees", "Platform commission", "Fees not split yet")[0], ["NEW-ORDER", "AutoCount", "-2.50", "-", "-2.50"])
 
     def test_where_there_are_no_orders_there_is_no_sheet(self):
         every, mg, absent = self.fx.run({"fn": "file", "month": "2026-10", "channel": "all", "table": "items"}, {"fn": "file", "month": "2026-10", "channel": "mg", "table": "items"}, {"fn": "state"})
@@ -736,16 +737,16 @@ class WhatThePageSays(unittest.TestCase):
     def test_lazadas_programme_fee_is_named_as_left_out(self):
         for said in self.both() + (self.fx.run({"fn": "guide"})[0].replace("&#39;", "'"),):
             self.assertRegex(said, r"[Aa]ds, campaign packages and Lazada's programme fee")
-            self.assertIn("Programme here is the fee on each order", said)
+            self.assertIn("so it is not in the voucher and free shipping fees", said)
         items = self.both(channel="Shopee")[0]
         self.assertIn("<strong>Before ads and campaign packages.</strong> Finance's net margin takes those off too, so it is lower.", items, "Lazada is not in this view")
 
     def test_the_guide_says_what_is_exact_and_what_is_an_estimate(self):
         guide = self.fx.run({"fn": "guide"})[0]
         exact, estimate = re.search(r"Exact or estimate:</b>(.*?)Estimates:(.*?)</li>", guide, re.S).groups()
-        for word in ("one item", "commission", "payment", "programme"):
+        for word in ("one item", "platform commission", "payment processing", "voucher and free shipping fees"):
             self.assertIn(word, exact)
-        for word in ("affiliate", "other fees", "shipping", "our split"):
+        for word in ("affiliate", "corrections and small fees", "shipping", "our split"):
             self.assertIn(word, estimate)
         self.assertLessEqual(guide.count("<li>"), 5)
 
@@ -762,9 +763,9 @@ class WhatThePageSays(unittest.TestCase):
         ours = lambda how: {k for k, v in how.items() if "our split" in v}  # noqa: E731
         phone = [{k.strip() for k, more in re.findall(r'<th scope="row">([^<]+)(.*?)</th>', c) if '<span class="phone">' in more and "(our split)" in more} for c in cards]
         self.assertEqual(phone, [ours(how) for how in (known, opened, unknown, new, one)], "the How column starts off a phone's screen, so the name says it too")
-        self.assertEqual(ours(known), {"Shipping", "Affiliate", "Other"})
+        self.assertEqual(ours(known), set(FEE_NAMES[3:]))
         for how in (opened, unknown):
-            self.assertEqual(ours(how), {"Bundles and vouchers", "Commission", "Payment", "Programme", "Shipping", "Affiliate", "Other"})
+            self.assertEqual(ours(how), {"Bundles and vouchers", *FEE_NAMES})
         self.assertEqual(ours(new), {"Fees"}, "AutoCount has one fee figure for the order")
         self.assertEqual(ours(one), set(), "one item: nothing is split")
 
@@ -859,7 +860,7 @@ class WhatThePageSays(unittest.TestCase):
             self.assertNotIn("not in the weekly file yet", said)
         for said in self.both(net="failed")[::2]:
             self.assertIn("The weekly file with SiteGiant's figures could not be loaded. Shopee and Lazada use AutoCount's vouchers and fees until it is.", said)
-        self.assertIn("Lazada bills that fee apart from its orders. Finance's", items, "there is no Programme figure without SiteGiant's")
+        self.assertIn("Lazada bills that fee apart from its orders. Finance's", items, "there is no such figure without SiteGiant's")
 
     def test_gst_comes_from_the_file(self):
         net = self.key(gst_percent=8)
@@ -883,8 +884,8 @@ class WhatThePageSays(unittest.TestCase):
 class ItemMarginPages(unittest.TestCase):
     """What the two views, the panel and the order card show."""
     OCT = {"from": "2026-10-01", "to": "2026-10-31"}
-    ADS = "<strong>Before ads, campaign packages and Lazada's programme fee.</strong> Lazada bills that fee apart from its orders; Programme here is the fee on each order. Finance's net margin takes all of them off, so it is lower."
-    ALL_COLUMNS = ["Item", "Units", "Price", "Returns", "Discounts", "Net sale", "Cost", "Margin before fees", "Commission", "Payment", "Programme", "Shipping", "Affiliate", "Other", "All fees", "Profit", "Margin after fees"]
+    ADS = "<strong>Before ads, campaign packages and Lazada's programme fee.</strong> Lazada bills that fee apart from its orders, so it is not in the voucher and free shipping fees. Finance's net margin takes all of them off, so it is lower."
+    ALL_COLUMNS = ["Item", "Units", "Price", "Returns", "Discounts", "Net sale", "Cost", "Margin before fees", *FEE_NAMES, "All fees", "Profit", "Margin after fees"]
 
     @classmethod
     def setUpClass(cls):
@@ -972,7 +973,7 @@ class ItemMarginPages(unittest.TestCase):
         h = self.fx.run({"fn": "html", "month": "2026-10", "channel": "all", "sel": {"tab": "items", "open": "JACKET-L"}})[0]
         steps = re.search(r'<table[^>]*data-tkey="itemSteps".*?</table>', h).group(0)
         self.assertEqual(re.findall(r"<th(?: [^>]*)?>(.*?)</th>", steps.split("</thead>")[0]), ["", "Shopee", "Lazada", "MG store", "Total"], "a channel without a sale is left out")
-        for name in ("Discounts", "Commission", "All fees"):
+        for name in ("Discounts", "Platform commission", "All fees"):
             cells = [re.sub(r"<[^>]+>", "", c) for c in re.findall(r"<td.*?</td>", re.search(r"<tr[^>]*><th[^>]*>%s</th>.*?</tr>" % name, steps).group(0))]
             self.assertEqual(cells[2], "-", name)
             self.assertNotEqual(cells[0], "-", name)
@@ -1004,8 +1005,8 @@ class ItemMarginPages(unittest.TestCase):
         for name in ("Price", "Net sale", "Payout", "Net sale without GST", "Fees without GST", "Cost", "Profit"):
             self.assertEqual(sum(num(c) for c in rows[name][:3]), num(rows[name][3]), name)
         self.assertEqual(num(rows["Payout"][3]), pick["payout"])
-        self.assertEqual(num(rows["Net sale"][3]) - num(rows["Payout"][3]), -sum(num(rows[n][3]) for n in ("Commission", "Payment", "Programme", "Shipping", "Affiliate", "Other") if n in rows))
-        self.assertEqual((rows["Shipping"][4], rows["Affiliate"][4], rows["Commission"][4]), ("Per piece, our split", "By net sale, our split", "By net sale"))
+        self.assertEqual(num(rows["Net sale"][3]) - num(rows["Payout"][3]), -sum(num(rows[n][3]) for n in FEE_NAMES if n in rows))
+        self.assertEqual((rows["Shipping we paid"][4], rows["Affiliate commission"][4], rows["Platform commission"][4]), ("Per piece, our split", "By net sale, our split", "By net sale"))
         self.assertNotIn("our split", one)
         self.assertIn("Cancelled, without money.", cancelled)
         self.assertIn("Paid for a lost parcel", lost)
@@ -1037,7 +1038,7 @@ class ItemMarginPages(unittest.TestCase):
     def test_ask_claude_gets_the_steps_and_never_an_order_number(self):
         items, top = self.fx.run({"fn": "snapshot", "month": "2026-10", "channel": "all"}, dict(self.OCT, fn="topSnap"))
         jacket = next(i for i in items["items"] if i["item_code"] == "JACKET-M")
-        self.assertLess(jacket["commission_sgd"], 0)
+        self.assertLess(jacket["platform_commission_sgd"], 0)
         self.assertEqual(set(jacket["net_sale_by_channel_sgd"]), {"Shopee", "Lazada", "Wholesale"})
         self.assertIn("Before ads, campaign packages and Lazada's programme fee.", " ".join(items["notes"]))
         text = json.dumps([items, top])
@@ -1361,7 +1362,7 @@ class Guide(unittest.TestCase):
         gst = [l["gst"] for l in o["lines"]] + [{k: sum(l["gst"][k] for l in o["lines"]) for k in o["lines"][0]["gst"]}]
         both = lambda *names: [sum(g[n] for n in names) for g in gst]  # noqa: E731
         want = {"Price": both("price"), "Bundle 10%, then voucher": both("discounts"), "Net sale": both("price", "discounts", "returns"),
-                "Commission, payment, programme": [-x for x in both("commission", "payment", "programme")], "Affiliate": [-x for x in both("affiliate")], "Shipping": [-x for x in both("shipping")],
+                **{name: [-x for x in both(k)] for name, k in zip(FEE_NAMES, ("commission", "payment", "programme", "shipping", "affiliate"))},
                 "Payout from SiteGiant": [a - b for a, b in zip(both("price", "discounts", "returns"), both(*FEES))], "Without GST": [c["net"] + c["fees"] for c in cols], "Cost": [-c["cost"] for c in cols], "Profit": [c["profitAfterFees"] for c in cols]}
         shown = {re.sub(r"<[^>]+>", "", n): [re.sub(r"<[^>]+>", "", c) for c in re.findall(r"<td.*?</td>", r)] for n, r in re.findall(r"<tr[^>]*>(<th scope.*?</th>)(.*?)</tr>", guide)}
         for name, cents in want.items():

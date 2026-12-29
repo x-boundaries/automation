@@ -716,7 +716,7 @@ class EmailTests(ReportCase):
         self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt; &amp; Co", html)
         # Nothing was supplied for marketing or pace, so a file or an email leaves those two tables out and says why.
         self.assertEqual([t["key"] for t in laid["tables"]], ["summary", "expenses", "brands", "items"])
-        self.assertIn("Margins are before marketing spend, which AutoCount does not hold.", plain)
+        self.assertIn("Marketing spend outside AutoCount is not included.", plain)
         self.assertEqual(html.count("<thead>"), 4)
         # Every figure, in order, in both the HTML and the plain copy.
         pos_h = pos_p = 0
@@ -739,8 +739,8 @@ class EmailTests(ReportCase):
 
     def test_the_answer_comes_first_and_the_old_numbers_are_gone(self):
         laid = self.call(fn="layout", view=self.view(), forFile=False)
-        self.assertEqual([t["title"] for t in laid["tables"]], ["Sales, profit and margin", "Expenses by fee line", "Top 3 brands by profit after fees",
-                                                                    "Top 3 items by profit after fees", "Marketing spend", "Sales targets"], "the page keeps every table")
+        self.assertEqual([t["title"] for t in laid["tables"]], ["Sales, profit and margin", "Expenses by fee line", "Marketing spend", "Top 3 brands by profit after fees",
+                                                                    "Top 3 items by profit after fees", "Sales targets"], "the page keeps every table")
 
     def test_copy_uses_brand_colours_only(self):
         html = self.call(fn="email", view=self.view(), opts={"heading": "x"})["html"]

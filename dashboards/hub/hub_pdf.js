@@ -85,7 +85,7 @@
     if (cur) lines.push(cur);
     return lines.length ? lines : [""];
   }
-  var NUMERIC = /^(-?[\d,]+(\.\d+)?%?|n\/a)$/;
+  var NUMERIC = /^(-?[\d,]+(\.\d+)?%?|n\/a|-|not in yet)$/;     // as XBHubMetrics.isFigure
 
   /* reportPdf(view, opts) -> { bytes: Uint8Array, pages, replaced }.
    * opts: { heading: "AutoCount sales as of ...", made: footer text }. Page 1 opens with the navy band; a later page
@@ -97,7 +97,7 @@
     opts = opts || {};
     if (!view || !Array.isArray(view.tables)) throw new Error("report_missing");
     var seen = { replaced: 0 }, pages = [], ops = null, y = 0;
-    var cw = PAGE.w - PAGE.left - PAGE.right, ROW = 15, SIZE = 9;
+    var cw = PAGE.w - PAGE.left - PAGE.right, ROW = 15, SIZE = 9, SAYS = 7.5;
     function text(x, yy, s, bold, size, grey) { ink(x, yy, s, bold, size, grey ? GREY : INK); }
     function ink(x, yy, s, bold, size, colour) {
       ops.push("BT " + colour + " rg /" + (bold ? "F2" : "F1") + " " + size + " Tf 1 0 0 1 " + n2(x) + " " + n2(yy) + " Tm " + pdfString(s, seen) + " Tj ET");
@@ -169,8 +169,9 @@
       widths.reduce(function (x, v, j) { xs[j] = x; return x + v; }, PAGE.left);
       var titles = t.columns.map(function (c, j) { return wrap(c, true, 8, widths[j] - 10); });
       var lines = t.rows.map(function (r) { return [r.label].concat(r.cells).map(function (c, j) { return numeric[j] ? [str(c)] : wrap(c, r.total, SIZE, widths[j] - 10); }); });
+      var says = t.rows.map(function (r) { return r.says ? wrap(r.says, false, SAYS, widths[0] - 10) : []; });
       var most = function (ls) { return Math.max.apply(null, ls.map(function (l) { return l.length; })); };
-      return { numeric: numeric, widths: widths, xs: xs, titles: titles, head: most(titles) * 10 + 8, lines: lines, heights: lines.map(function (l) { return ROW + (most(l) - 1) * 12; }) };
+      return { numeric: numeric, widths: widths, xs: xs, titles: titles, head: most(titles) * 10 + 8, lines: lines, says: says, heights: lines.map(function (l, i) { return ROW + Math.max((most(l) - 1) * 12, (l[0].length - 1) * 12 + says[i].length * 9.5); }) };
     }
     function drawTable(t, T) {
       function put(ls, j, top, step, bold, size) {
@@ -190,6 +191,7 @@
         if (y - h < PAGE.bottom) { newPage(); head(); }
         if (r.total) { fill(PAGE.left, y - h, cw, h, SAND); rule(y, 0.8, LINE); }
         T.lines[i].forEach(function (ls, j) { put(ls, j, y - 10.5, 12, r.total, SIZE); });
+        T.says[i].forEach(function (ln, k) { text(PAGE.left + 5, y - 10.5 - (T.lines[i][0].length - 1) * 12 - (k + 1) * 9.5, ln, false, SAYS, true); });     // what the cost is, under its name
         y -= h; rule(y, 0.4, SOFTLINE);
       });
       y -= 6;
