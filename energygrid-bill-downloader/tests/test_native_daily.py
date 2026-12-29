@@ -547,6 +547,17 @@ class HeldAgainTests(DailyBase):
                 self.run_daily()
                 self.assertEqual(("HOLD", emails), (self.drive_states()[0], len(self.told())))
 
+    def test_the_release_of_one_held_bill_does_not_tell_of_another_one_again(self) -> None:
+        """Two EB bills are held, and the operator releases only the older one."""
+        listing = {EB: [("EB Invoice 0003.pdf", "2026-10-01")], TN: [("TN Invoice 0002.pdf", "2026-09-03")]}
+        (self.conflict.parent / "OCT 2026 - EnergyGrid - EB Bill - EB Invoice 0003.pdf").write_bytes(b"another file")
+        self.run_daily(self.adapters(listing))
+        self.assertEqual((["HOLD", "HOLD"], 2), (self.drive_states()[:2], len(self.told())))
+        self.release()
+        for _day in range(2):
+            self.run_daily(self.adapters(listing))
+            self.assertEqual((["HOLD", "HOLD"], 3), (self.drive_states()[:2], len(self.told())))
+
     def test_a_released_bill_whose_upload_then_waits_keeps_its_one_email(self) -> None:
         """The record of a waiting upload keeps its name, so an install never tells the owner a second time."""
         self.conflict.unlink()

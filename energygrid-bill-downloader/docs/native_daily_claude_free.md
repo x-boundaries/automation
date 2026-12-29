@@ -4,18 +4,18 @@ Status: source design and offline build for Web #226:6233858196 (owner-adopted T
 governance). It carries the historic G1 discovery (#226:6233468958) and the C1-C9 design challenge
 (#226:6233675384, Web adjudication #226:6233801525) into code. **It authorises no live effect.**
 
-**Live state (26 Dec 2026):** live. Task `\XB\EnergyGrid Daily Bills Native` runs every day at 11:30 SGT since
-19 Oct 2026 (section 10.2), since 25 Dec 2026 from the installed copy `83a0762`. That copy reads the old and the new
-portal page ([section 4b](native_connector_bridge.md#4b-tenant-bill-source-tenant_sourcepy) of the Core's page). It was
-installed because the portal had changed its buttons, and the older copy `298fed8` could not fetch the Tenant Bill on
-25 Dec 2026. A run by hand the same evening fetched, filed and emailed that bill once. New bills are filed in Drive,
-checked by Google's SHA-256 and emailed once each, since 26 Dec 2026, 16:04 SGT in the shared email design (section 11.1),
-and since 27 Dec 2026, 17:35 SGT with its newest drawing code (section 11.2).
+**Live state (29 Dec 2026):** live. Task `\XB\EnergyGrid Daily Bills Native` runs every day at 11:30 SGT since
+19 Oct 2026 (section 10.2), since 29 Dec 2026, 12:53 SGT from the installed copy `6764b9b` (section 11.3). The copy
+before it, `83a0762`, was installed on 25 Dec 2026 because the portal had changed its buttons, and the older copy
+`298fed8` could not fetch the Tenant Bill that day. A run by hand the same evening fetched, filed and emailed that bill
+once. Both newer copies read the old and the new portal page
+([section 4b](native_connector_bridge.md#4b-tenant-bill-source-tenant_sourcepy) of the Core's page). New bills are filed
+in Drive, checked by Google's SHA-256 and emailed once each, since 26 Dec 2026, 16:04 SGT in the shared email design
+(section 11.1), and since 27 Dec 2026, 17:35 SGT with its newest drawing code (section 11.2).
 The Claude task the daily run replaced is deleted. Sections 9 and 10 stay as the record of the switch-over.
 
-**Waiting for the next install (section 11.3):** two stricter checks of the portal's buttons, the 14:00 email about a
-bill filed email that is lost or still waits, the copy without the old Claude route, and a stuck upload that no longer
-hides the other bill type's.
+**Still to come:** the next real bill, filed by the installed copy `6764b9b` with one email (section 11.3, step 6). The same
+bill is the first one in the new email design (sections 11.1 and 11.2).
 
 ## 1. Outcome
 
@@ -586,10 +586,10 @@ From here on, recovery is native-only fix-forward (section 9.2); the old route i
 
 ## 11. Changes after the switch-over
 
-The installed and the new Core send the same request, and the older and the newer Owner Email workflow accept it, so the
-workflow and the Core can change in either order. Never change either from 11:00 SGT until the run of the day has ended
-(about 12:45 when it started at 11:30; later when the PC was off at that time): a bill email that meets the workflow
-while it is being replaced can be refused, and is then never sent.
+The Core in use (`6764b9b`) and the one before it (`83a0762`) send the same request, and the older and the newer Owner
+Email workflow accept it, so the workflow and the Core can change in either order. Never change either from 11:00 SGT
+until the run of the day has ended (about 12:45 when it started at 11:30; later when the PC was off at that time): a bill
+email that meets the workflow while it is being replaced can be refused, and is then never sent.
 
 ### 11.1 The owner email in the shared design (live since 26 Dec 2026, 16:04 SGT)
 
@@ -634,9 +634,11 @@ replaced can be refused, and is then never sent.
 
 The backup of section 11.1 is older: it brings back the plain email.
 
-### 11.3 With the next install of this source (not live yet)
+### 11.3 The copy in use, `6764b9b` (live since 29 Dec 2026, 12:53 SGT)
 
-**What it brings:**
+Steps 1 to 5 below are done. **Still to come: step 6**, the next real bill with one email.
+
+**What it brought:**
 
 - The copy no longer holds the old Claude route. The daily run, its settings file and its state files stay as they are.
 - Two stricter checks of the portal's buttons. The owner sees no change.
@@ -650,26 +652,27 @@ The backup of section 11.1 is older: it brings back the plain email.
   limit the same day, not the next one.
 - A bill that was released by hand and is held again gets a new `Needs Attention` email, once after each release.
 
-All of it is one install, beside the copy in use (`83a0762`). It needs the owner's OK. Steps 2 and 4 and the
-undo need an administrator window; the owner accepts the Windows prompt. Never do it from 11:00 SGT until the run of the day
-has ended.
+It was one install, beside the copy before it (`83a0762`), with the owner's OK. The next install goes the same way and needs
+its own OK. Steps 2 and 4 and the undo need an administrator window; the owner accepts the Windows prompt. Never do it from
+11:00 SGT until the run of the day has ended.
 
 1. **Before:** the task `\XB\EnergyGrid Daily Bills Native` is not running. Note the SHA-256 of the installed `egdaily.ps1`
-   and keep a copy of that file.
+   and keep a copy of that file. On 29 Dec 2026: kept as `C:\XB\backups\energygrid-20261229\egdaily.ps1`, SHA-256
+   `0E589172C8F3E2F025ACAD669D28A7DCE5F33FA38BD072602E9DA2E506DD4523`.
 2. **Copy:** put the merged commit into `C:\Program Files\EnergyGrid\app\<full commit>`, with the locks of the folder
-   beside it. Compare every file with Git's own hash.
+   beside it. Compare every file with Git's own hash. On 29 Dec 2026 all 20 files were equal.
 3. **Check from the new copy:** `daily-preflight` with the live `native.daily.json` (section 8 names what it writes). Go on
-   only with exit 0. A bill email that already waits stops it here.
+   only with exit 0. A bill email that already waits stops it here. On 29 Dec 2026: exit 0, and no email waited.
 4. **Switch:** render `egdaily.ps1` from the template with the new commit. It may differ from the installed one only by the
    commit and by comments. Replace it and keep its locks. The task, settings, state, clean-up script and monitor stay. The
    monitor's two files differ from this source by comments and help text only.
 5. **First proof:** start the task once by hand on a day with nothing new, after the 11:30 run has reported. Expected in
-   `daily.json`: one step `IDLE`, `monitor_report` is `SUBMIT`. Exit code 0.
-6. **Second proof:** the next real bill is in Drive with Google's SHA-256, with one email.
+   `daily.json`: one step `IDLE`, `monitor_report` is `SUBMIT`. Exit code 0. The run by hand on 29 Dec 2026, 12:53 SGT gave
+   exactly this, with no email.
+6. **Second proof (still to come):** the next real bill is in Drive with Google's SHA-256, with one email. Expected in
+   January 2027.
 
-If an upload waits at the time of the install, the first new run checks it and, if it still waits, tells the owner once.
-One that was already told is not told again. A bill that was held again after a release before the install, with nobody
-told, gets its email at the first new run.
-
-**Undo:** put the kept `egdaily.ps1` back (it points at `83a0762`) and read its SHA-256 back. The state and notification
-files are the same for both copies and need nothing. Leave the new folder until the undo is proven.
+**Undo:** copy the `egdaily.ps1` kept in step 1 over the installed one (it points at `83a0762`), and check that its SHA-256
+is the one in step 1. Copy it, never move it: a moved file does not keep the locks. The state and notification files are the
+same for both copies and need nothing. The undo was tried on a made-up folder only, not on the live one.
+Leave the folder of `83a0762` until step 6 is done, and after an undo leave the one of `6764b9b` until the undo is proven.
