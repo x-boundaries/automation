@@ -31,7 +31,7 @@
       ],
       "parameters": {
         "mode": "runOnceForAllItems",
-        "jsCode": "// Drive Verify: the request carries a nonce and nothing else. The folder is a fixed constant.\nconst FOLDER_ID = 'REPLACE_WITH_DRIVE_FOLDER_ID';\nconst SCHEMA = 'energygrid.drive_verify.response.v1';\n\nconst PROXY_HEADERS = ['cf-ray', 'cf-connecting-ip', 'cf-ipcountry', 'x-forwarded-for', 'x-forwarded-host', 'x-real-ip'];\nconst item = $input.first().json;\nconst headers = item && item.headers && typeof item.headers === 'object' ? item.headers : {};\nconst present = Object.keys(headers).map((key) => key.toLowerCase());\nif (PROXY_HEADERS.some((name) => present.includes(name))) {\n  // Defence in depth only: a proxy-marked request is answered 404 with no body. It is not the\n  // non-public boundary (that is the Cloudflare path exclusion or a private-only listener).\n  return [{ json: { route: 'NOT_FOUND' } }];\n}\nconst own = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);\nconst body = item ? item.body : undefined;\n\nconst keys = own(body) ? Object.keys(body).sort().join('|') : '';\nif (keys !== 'nonce|schema' || body.schema !== 'energygrid.drive_verify.request.v1'\n    || typeof body.nonce !== 'string' || !/^[0-9a-f]{32}$/.test(body.nonce)) {\n  return [{ json: { route: 'REFUSED', response_code: 422,\n    response: { schema: SCHEMA, outcome: 'REFUSED', reason: 'EG_VERIFY_REQUEST_INVALID' } } }];\n}\nreturn [{ json: { route: 'OK', nonce: body.nonce, folder_id: FOLDER_ID } }];\n"
+        "jsCode": "// Drive Verify: a question of version 1 carries a nonce and nothing else; the folder is a fixed constant.\n// A question of version 2 also carries a year. No question can name a folder: \"Plan Year Folder\" holds the\n// fixed parent folder and the way down to the folder of a year.\nconst FOLDER_ID = 'REPLACE_WITH_DRIVE_FOLDER_ID';\nconst SCHEMA = 'energygrid.drive_verify.response.v1';\n\nconst PROXY_HEADERS = ['cf-ray', 'cf-connecting-ip', 'cf-ipcountry', 'x-forwarded-for', 'x-forwarded-host', 'x-real-ip'];\nconst item = $input.first().json;\nconst headers = item && item.headers && typeof item.headers === 'object' ? item.headers : {};\nconst present = Object.keys(headers).map((key) => key.toLowerCase());\nif (PROXY_HEADERS.some((name) => present.includes(name))) {\n  // Defence in depth only: a proxy-marked request is answered 404 with no body. It is not the\n  // non-public boundary (that is the Cloudflare path exclusion or a private-only listener).\n  return [{ json: { route: 'NOT_FOUND' } }];\n}\nconst own = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);\nconst body = item ? item.body : undefined;\n\nconst keys = own(body) ? Object.keys(body).sort().join('|') : '';\nif (keys === 'nonce|schema|year' && body.schema === 'energygrid.drive_verify.request.v2'\n    && typeof body.nonce === 'string' && /^[0-9a-f]{32}$/.test(body.nonce)\n    && typeof body.year === 'string' && /^20\\d{2}$/.test(body.year)) {\n  return [{ json: { route: 'YEAR', nonce: body.nonce, year: body.year } }];\n}\nif (keys !== 'nonce|schema' || body.schema !== 'energygrid.drive_verify.request.v1'\n    || typeof body.nonce !== 'string' || !/^[0-9a-f]{32}$/.test(body.nonce)) {\n  return [{ json: { route: 'REFUSED', response_code: 422,\n    response: { schema: SCHEMA, outcome: 'REFUSED', reason: 'EG_VERIFY_REQUEST_INVALID' } } }];\n}\nreturn [{ json: { route: 'OK', nonce: body.nonce, folder_id: FOLDER_ID } }];\n"
       },
       "onError": "continueErrorOutput"
     },
@@ -107,7 +107,7 @@
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [
-        960,
+        1200,
         460
       ],
       "parameters": {
@@ -152,7 +152,7 @@
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [
-        1200,
+        1440,
         460
       ],
       "parameters": {
@@ -232,7 +232,7 @@
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        1440,
+        1680,
         460
       ],
       "parameters": {
@@ -247,7 +247,7 @@
       "type": "n8n-nodes-base.respondToWebhook",
       "typeVersion": 1.3,
       "position": [
-        1680,
+        1920,
         680
       ],
       "parameters": {
@@ -281,7 +281,7 @@
       "type": "n8n-nodes-base.respondToWebhook",
       "typeVersion": 1.3,
       "position": [
-        1680,
+        1920,
         380
       ],
       "parameters": {
@@ -309,18 +309,404 @@
       }
     },
     {
+      "id": "00000000-0000-4000-8401-000000000101",
+      "name": "Question Carries A Year",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        960,
+        460
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "00000000-0000-4000-8401-000000000151",
+              "leftValue": "={{ $json.route }}",
+              "rightValue": "YEAR",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "00000000-0000-4000-8401-000000000103",
+      "name": "Plan Year Folder",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1200,
+        1240
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Which folder holds the bills of this year? The question gives the year; everything else is fixed here.\n// {YYYY} in YEAR_FOLDER_PATH becomes the year. One search finds every folder on the way; \"Pick Year Folder\" then\n// walks down from the parent. Settings that are not filled in, or wrong, answer 500 and ask Google nothing.\nconst YEARS_PARENT_FOLDER_ID = 'REPLACE_WITH_YEARS_PARENT_FOLDER_ID';\nconst YEAR_FOLDER_PATH = 'REPLACE_WITH_YEAR_FOLDER_PATH';\nconst { nonce, year } = $input.first().json;\nconst levels = YEAR_FOLDER_PATH.split('/');\nif (YEARS_PARENT_FOLDER_ID.startsWith('REPLACE_WITH_') || !/^[A-Za-z0-9_-]{10,200}$/.test(YEARS_PARENT_FOLDER_ID)) {\n  throw new Error('Drive Verify settings: YEARS_PARENT_FOLDER_ID is not a Google Drive folder id.');\n}\nif (YEAR_FOLDER_PATH.length > 120 || levels.length > 4 || !YEAR_FOLDER_PATH.includes('{YYYY}')\n  || !levels.every((name) => name.trim() === name && /^[A-Za-z0-9 ._()&+,-]+$/.test(name.split('{YYYY}').join(year))\n    && !/^\\.+$/.test(name))) {\n  throw new Error('Drive Verify settings: YEAR_FOLDER_PATH must be 1 to 4 plain folder names separated by \"/\", with {YYYY} where the year goes.');\n}\nconst names = levels.map((name) => name.split('{YYYY}').join(year));\nconst query = \"mimeType = 'application/vnd.google-apps.folder' and trashed = false and (('\" + YEARS_PARENT_FOLDER_ID\n  + \"' in parents and name = '\" + names[0] + \"')\" + names.slice(1).map((name) => \" or name = '\" + name + \"'\").join('') + ')';\nreturn [{ json: { nonce, year, parent_folder_id: YEARS_PARENT_FOLDER_ID, year_folder_path: YEAR_FOLDER_PATH, names, query } }];\n"
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "00000000-0000-4000-8401-000000000104",
+      "name": "Get Account For Year",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1440,
+        1240
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "https://www.googleapis.com/drive/v3/about",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleDriveOAuth2Api",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "fields",
+              "value": "user(emailAddress)"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "json"
+            }
+          },
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          },
+          "timeout": 30000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "alwaysOutputData": false,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "00000000-0000-4000-8401-000000000105",
+      "name": "Open Parent Folder",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1680,
+        1240
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ 'https://www.googleapis.com/drive/v3/files/' + encodeURIComponent($('Plan Year Folder').first().json.parent_folder_id) }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleDriveOAuth2Api",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "fields",
+              "value": "id,mimeType,trashed"
+            },
+            {
+              "name": "supportsAllDrives",
+              "value": "false"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "json"
+            }
+          },
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          },
+          "timeout": 30000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "alwaysOutputData": false,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "00000000-0000-4000-8401-000000000106",
+      "name": "Look For Year Folder",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1920,
+        1240
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "https://www.googleapis.com/drive/v3/files",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleDriveOAuth2Api",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "q",
+              "value": "={{ $('Plan Year Folder').first().json.query }}"
+            },
+            {
+              "name": "corpora",
+              "value": "user"
+            },
+            {
+              "name": "spaces",
+              "value": "drive"
+            },
+            {
+              "name": "supportsAllDrives",
+              "value": "false"
+            },
+            {
+              "name": "includeItemsFromAllDrives",
+              "value": "false"
+            },
+            {
+              "name": "pageSize",
+              "value": "1000"
+            },
+            {
+              "name": "fields",
+              "value": "nextPageToken,incompleteSearch,files(id,name,mimeType,parents,trashed,capabilities(canAddChildren))"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "json"
+            }
+          },
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          },
+          "timeout": 30000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "alwaysOutputData": false,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "00000000-0000-4000-8401-000000000107",
+      "name": "Pick Year Folder",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2160,
+        1240
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Walks from the parent folder down to the folder of the year. Exactly one folder must match at every level, and this\n// Google account must be able to add files to the last one. Otherwise the answer is folder_ready false with one cause.\n// A fault at Google (no answer, asked too often, an incomplete search, an answer in another shape) is an error here,\n// so it goes out as \"unavailable\": it says nothing about the folder and must never look like a missing one.\nconst FOLDER = 'application/vnd.google-apps.folder';\nconst plan = $('Plan Year Folder').first().json;\nconst about = $('Get Account For Year').first().json;\nconst opened = $('Open Parent Folder').first().json;\nconst search = $input.first().json;\nconst own = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);\nconst fault = (step) => new Error('Drive Verify: no clear answer from Google (' + step + ').');\nif (!Array.isArray(plan.names)) throw new Error('Drive Verify: the year folder was not planned.');\nconst user = about.statusCode === 200 && own(about.body) && own(about.body.user) ? about.body.user : {};\nif (typeof user.emailAddress !== 'string' || !user.emailAddress) throw fault('account');\nconst answer = { schema: 'energygrid.drive_verify.response.v2', nonce: plan.nonce, year: plan.year,\n  parent_folder_id: plan.parent_folder_id, year_folder_path: plan.year_folder_path, reader_account: user.emailAddress };\nconst notReady = (cause) => [{ json: { folder_ready: false, response: { ...answer, folder_ready: false, cause } } }];\n\n// Google answers 403 for more than a missing right, also when it is asked too often. Only its own clear reason counts.\nconst parent = own(opened.body) ? opened.body : {};\nconst errors = own(parent.error) && Array.isArray(parent.error.errors) ? parent.error.errors : [];\nconst only = (reason) => errors.length > 0 && errors.every((entry) => own(entry) && entry.reason === reason);\nif ((opened.statusCode === 404 && only('notFound')) || (opened.statusCode === 403 && only('insufficientFilePermissions'))) {\n  return notReady('PARENT_NOT_OPEN');\n}\nif (opened.statusCode !== 200 || parent.id !== plan.parent_folder_id || typeof parent.mimeType !== 'string') throw fault('parent folder');\nif (parent.mimeType !== FOLDER || parent.trashed === true) return notReady('PARENT_NOT_OPEN');\n\nconst found = search.statusCode === 200 && own(search.body) ? search.body : {};\nif (!Array.isArray(found.files) || found.incompleteSearch === true || found.nextPageToken\n  || !found.files.every((file) => own(file) && typeof file.id === 'string' && typeof file.name === 'string')) {\n  throw fault('search');\n}\nlet here = parent.id;\nlet folder = null;\nfor (const name of plan.names) {\n  const matches = found.files.filter((file) => file.name === name && file.mimeType === FOLDER && file.trashed !== true\n    && Array.isArray(file.parents) && file.parents.includes(here));\n  if (matches.length === 0) return notReady('FOLDER_MISSING');\n  if (matches.length > 1) return notReady('FOLDER_TWICE');\n  folder = matches[0];\n  here = folder.id;\n}\nconst mayAdd = own(folder.capabilities) ? folder.capabilities.canAddChildren : undefined;\nif (mayAdd === false) return notReady('FOLDER_READ_ONLY');\nif (mayAdd !== true) throw fault('right to add files');\nreturn [{ json: { folder_ready: true, folder_id: here, answer } }];\n"
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "00000000-0000-4000-8401-000000000108",
+      "name": "Year Folder Ready",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2400,
+        1240
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "00000000-0000-4000-8401-000000000158",
+              "leftValue": "={{ $json.folder_ready === true }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "00000000-0000-4000-8401-000000000109",
+      "name": "List Year Folder",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2640,
+        1160
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "https://www.googleapis.com/drive/v3/files",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleDriveOAuth2Api",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "q",
+              "value": "={{ \"'\" + $('Pick Year Folder').first().json.folder_id + \"' in parents and trashed = false\" }}"
+            },
+            {
+              "name": "supportsAllDrives",
+              "value": "true"
+            },
+            {
+              "name": "includeItemsFromAllDrives",
+              "value": "true"
+            },
+            {
+              "name": "pageSize",
+              "value": "1000"
+            },
+            {
+              "name": "fields",
+              "value": "nextPageToken,incompleteSearch,files(id,name,mimeType,parents,size,sha256Checksum,md5Checksum,trashed,shortcutDetails)"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "json"
+            }
+          },
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          },
+          "timeout": 30000,
+          "pagination": {
+            "pagination": {
+              "paginationMode": "updateAParameterInEachRequest",
+              "parameters": {
+                "parameters": [
+                  {
+                    "type": "qs",
+                    "name": "pageToken",
+                    "value": "={{ $response.body.nextPageToken }}"
+                  }
+                ]
+              },
+              "paginationCompleteWhen": "other",
+              "completeExpression": "={{ !$response.body.nextPageToken }}",
+              "limitPagesFetched": true,
+              "maxRequests": 20,
+              "requestInterval": 200
+            }
+          }
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "alwaysOutputData": false,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "00000000-0000-4000-8401-000000000110",
+      "name": "Assemble Year Listing",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2880,
+        1160
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// The whole list of the year folder: Google's own file metadata, unchanged (listed fields only). Complete only when the\n// last page has no nextPageToken and no page reported incompleteSearch. The Core decides the rest.\nconst FIELDS = ['id', 'name', 'mimeType', 'parents', 'size', 'sha256Checksum', 'md5Checksum', 'trashed', 'shortcutDetails'];\nconst MAX_PAGES = 20;\nconst picked = $('Pick Year Folder').first().json;\nconst pages = $input.all().map((entry) => entry.json);\nconst own = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);\nif (pages.length < 1 || pages.length > MAX_PAGES || !pages.every((page) => page.statusCode === 200 && own(page.body)\n  && Array.isArray(page.body.files) && page.body.files.every(own))) {\n  throw new Error('Drive Verify: no clear answer from Google (list of the year folder).');\n}\nconst files = pages.flatMap((page) => page.body.files).map((file) => Object.fromEntries(\n  FIELDS.filter((key) => Object.prototype.hasOwnProperty.call(file, key)).map((key) => [key, file[key]])));\nconst incomplete = pages.some((page) => page.body.incompleteSearch === true);\nconst token = pages[pages.length - 1].body.nextPageToken;\nconst tokenPresent = typeof token === 'string' && token.length > 0;\nreturn [{ json: { response: { ...picked.answer, folder_ready: true, folder_id: picked.folder_id,\n  complete: !incomplete && !tokenPresent, pages: pages.length, incomplete_search: incomplete,\n  next_page_token_present: tokenPresent, files } } }];\n"
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "00000000-0000-4000-8401-000000000111",
+      "name": "Respond Year Answer",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.3,
+      "position": [
+        3120,
+        1240
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $json.response || { schema: 'energygrid.drive_verify.response.v2', nonce: $('Validate Verify Request').first().json.nonce, outcome: 'GOOGLE_UNAVAILABLE' } }}",
+        "options": {
+          "responseCode": "={{ $json.response ? 200 : 502 }}"
+        }
+      }
+    },
+    {
+      "id": "00000000-0000-4000-8401-000000000112",
+      "name": "Folder of a year",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1200,
+        860
+      ],
+      "parameters": {
+        "content": "# The folder of a year (question of version 2)\n\n- The question gives the year of the bill. It can never name a folder: the parent folder and the way down are fixed in **Plan Year Folder**.\n- Exactly one folder must match at every level, and this Google account must be able to add files to the last one. Then the answer holds the folder and its whole list.\n- Not ready: `folder_ready` is false, with one cause: `PARENT_NOT_OPEN`, `FOLDER_MISSING`, `FOLDER_TWICE` or `FOLDER_READ_ONLY`. A person puts it right in Google Drive; the next daily run asks again.\n- A fault at Google is answered as `GOOGLE_UNAVAILABLE` (502), never as a missing folder. Nothing here makes a folder.\n\n## Required manual configuration:\n\n- **Plan Year Folder**\n  - `YEARS_PARENT_FOLDER_ID`: the id of the Drive folder that holds the folder of each year.\n  - `YEAR_FOLDER_PATH`: the way down from it, with `{YYYY}` where the year goes. One level is `{YYYY}` alone; several are separated by \"/\".",
+        "width": 1500,
+        "height": 330
+      }
+    },
+    {
       "id": "00000000-0000-4000-8401-000000000014",
       "name": "Drive Verify boundary",
       "type": "n8n-nodes-base.stickyNote",
       "typeVersion": 1,
       "position": [
         240,
-        -540
+        -580
       ],
       "parameters": {
-        "content": "# START HERE: What is EnergyGrid - Drive Verify?\n\n**Purpose:** Checks that an EB Bill or Tenant Bill PDF *already downloaded and filed by the Python automation* has reached the correct Google Drive folder intact.\n\n**Follow the nodes from left to right:**\n1. **Webhook / Validate / Request Is ...** Receive one authenticated private request; reject invalid or public/proxy-marked requests.\n2. **Get Drive Account / List Fixed Folder** Read the Google account and the files in one approved folder, including every page and Google's SHA-256 checksum.\n3. **Assemble Listing / Respond ...** Return the file details, or a clear failure answer, to Python.\n\n**Who confirms success?** Python compares Google's checksum with its archived PDF and checks the exact name, folder and size. Only Python marks a bill **VERIFIED**. If the check cannot complete, the bill stays pending or held.\n\n**This workflow does NOT** log in to EnergyGrid, download bills, upload or delete Drive files, or send emails.\n\n**Maintainer:** keep Header Auth and the Cloudflare path exclusion. Set `FOLDER_ID` in **Validate Verify Request** to the approved folder. Google reads may retry but must never change files. Full contract: `energygrid-bill-downloader/docs/native_daily_claude_free.md` sections 3 and 6.\n\n---\n\n## Maintainer reference\n\n- Lists the one fixed folder with Google's own metadata, including sha256Checksum, every page (at most 20).\n- Takes no query input: the request carries a nonce only. The EnergyGrid Core decides VERIFIED.\n- No create, update, delete, upload or share call. Header Auth plus the Cloudflare path exclusion keep it non-public.\n- Read-only GETs retry at most 3 times. Every failure answers the Core, which owns owner visibility.\n\n## Required manual configuration:\n\n- **Validate Verify Request**\n  - `FOLDER_ID`: the owner-selected flat EnergyGrid Drive folder id.",
+        "content": "# START HERE: What is EnergyGrid - Drive Verify?\n\n**Purpose:** Checks that an EB Bill or Tenant Bill PDF *already downloaded and filed by the Python automation* has reached the correct Google Drive folder intact.\n\n**Follow the nodes from left to right:**\n1. **Webhook / Validate / Request Is ...** Receive one authenticated private request; reject invalid or public/proxy-marked requests.\n2. **Question Carries A Year** The installed program asks with version 1: one fixed folder. A question of version 2 names the year of the bill and takes the lower row (its own note).\n3. **Get Drive Account / List Fixed Folder** Read the Google account and the files in one approved folder, including every page and Google's SHA-256 checksum.\n4. **Assemble Listing / Respond ...** Return the file details, or a clear failure answer, to Python.\n\n**Who confirms success?** Python compares Google's checksum with its archived PDF and checks the exact name, folder and size. Only Python marks a bill **VERIFIED**. If the check cannot complete, the bill stays pending or held.\n\n**This workflow does NOT** log in to EnergyGrid, download bills, upload or delete Drive files, or send emails.\n\n**Maintainer:** keep Header Auth and the Cloudflare path exclusion. Set the constants named below. Google reads may retry but must never change files. Full contract: `energygrid-bill-downloader/docs/native_daily_claude_free.md` sections 3 and 6.\n\n---\n\n## Maintainer reference\n\n- Lists one folder with Google's own metadata, including sha256Checksum, every page (at most 20).\n- Takes no query input: the request carries a nonce, and in version 2 a year. No request can name a folder. The EnergyGrid Core decides VERIFIED.\n- No create, update, delete, upload or share call. Header Auth plus the Cloudflare path exclusion keep it non-public.\n- Read-only GETs retry at most 3 times. Every failure answers the Core, which owns owner visibility.\n\n## Required manual configuration:\n\n- **Validate Verify Request**\n  - `FOLDER_ID`: the owner-selected flat EnergyGrid Drive folder id (version 1).\n- **Plan Year Folder**\n  - The two constants of version 2: see the note at that row.",
         "width": 760,
-        "height": 780
+        "height": 820
       }
     }
   ],
@@ -383,7 +769,7 @@
         ],
         [
           {
-            "node": "Get Drive Account",
+            "node": "Question Carries A Year",
             "type": "main",
             "index": 0
           }
@@ -438,6 +824,168 @@
         [
           {
             "node": "Respond Google Unavailable",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Question Carries A Year": {
+      "main": [
+        [
+          {
+            "node": "Plan Year Folder",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Get Drive Account",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Plan Year Folder": {
+      "main": [
+        [
+          {
+            "node": "Get Account For Year",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Bounded Failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Account For Year": {
+      "main": [
+        [
+          {
+            "node": "Open Parent Folder",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Year Answer",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Open Parent Folder": {
+      "main": [
+        [
+          {
+            "node": "Look For Year Folder",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Year Answer",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Look For Year Folder": {
+      "main": [
+        [
+          {
+            "node": "Pick Year Folder",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Year Answer",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Pick Year Folder": {
+      "main": [
+        [
+          {
+            "node": "Year Folder Ready",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Year Answer",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Year Folder Ready": {
+      "main": [
+        [
+          {
+            "node": "List Year Folder",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Year Answer",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "List Year Folder": {
+      "main": [
+        [
+          {
+            "node": "Assemble Year Listing",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Year Answer",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Assemble Year Listing": {
+      "main": [
+        [
+          {
+            "node": "Respond Year Answer",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Year Answer",
             "type": "main",
             "index": 0
           }
