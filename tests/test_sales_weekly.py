@@ -1924,6 +1924,14 @@ class BoardTests(unittest.TestCase):
         self.assertEqual((weekly["board"]["name"], weekly["board"]["total"]["against"]), ("Week to 20 Dec", "last week"))
         self.assertEqual((monthly["board"]["name"], monthly["board"]["total"]["against"]), ("December 2026", "November"))
 
+    def test_a_share_is_rounded_before_it_is_capped(self):
+        # 999.95% rounds to 1000.0%, which the email's own check refuses: that week had no email at all.
+        for part, share in (("6999.60", "999.9%"), ("6999.64", "999.9%"), ("6999.65", ">999%"), ("6999.80", ">999%"), ("6999.99", ">999%"), ("7000", ">999%"),
+                            ("-6999.60", "-999.9%"), ("-6999.64", "-999.9%"), ("-6999.65", "<-999%"), ("-6999.80", "<-999%"), ("-7000", "<-999%")):
+            with self.subTest(part=part):
+                report = self.sales(date(2026, 12, 20), sw.Extras(targets=self.book(MG_store="3100").targets), mg_pos={date(2026, 12, 16): part})
+                self.assertEqual(self.targets(report)["MG POS"]["target"], {"amount": "S$700", "share": share})
+
     def test_the_weekly_and_the_monthly_have_their_own_charts(self):
         weekly, monthly = self.weekly(self.book(**self.EACH)), self.monthly(self.book(**self.EACH))
         self.assertEqual([(c["kind"], c["heading"]) for c in weekly["board"]["charts"]],
@@ -2155,6 +2163,7 @@ class SiteGiantTests(Base):
                                            "compared with the week to 29 Nov")
         self.assertEqual(monthly["period"], "Nov 2026 - S$ ex-GST - AutoCount, Shopee and Lazada from SiteGiant - compared with Oct 2026")
         for report in (weekly, monthly):
+            self.assertIn("Before GST. Shopee and Lazada from SiteGiant, the rest from AutoCount.", report["board"]["notes"][0])
             self.assertEqual(report["notes"], ["Ex-GST, all channels; Shopee and Lazada from SiteGiant, read on 6 Dec, the rest from "
                                                "AutoCount, as read at 02:40 on Mon 7 Dec. Definitions: sales_weekly.md"])
         late = sum(1 for (p, n), (day, _, _) in self.orders().items() if "2026-12-03" < day <= "2026-12-06")

@@ -1667,8 +1667,9 @@ def _bar_row(name, net, colour, fmt=money_whole):
 
 def _share_of_target(part, target):
     """_percent_of, and nothing longer than 999%: a target typed too low must not push the amounts off a phone (row 215)."""
-    share = _decimal(Fraction(part) * 100 / target)
-    return ">999%" if share >= 1000 else "<-999%" if share <= -1000 else _percent_of(part, target)
+    said = _percent_of(part, target)
+    share = Decimal(said[:-1])  # as rounded: 999.95% would be written 1000.0%
+    return ">999%" if share >= 1000 else "<-999%" if share <= -1000 else said
 
 
 def _against_target(ctx, net, channel=None):

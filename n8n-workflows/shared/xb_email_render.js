@@ -1234,18 +1234,18 @@ function xbBoardTargets(rows) {
   }).join('');
 }
 
-const xbBoardKey = (items) => '<div style="font-size:' + XB_F.base + ';line-height:' + XB_F.lineBody + ';color:' + XB_C.ink + ';padding-top:' + XB_BS.key + '">'
-  + items.map(([name, colour, extra]) => '<span style="white-space:nowrap;padding-right:' + XB_BS.keyItem + '"><span style="color:' + XB_BC[colour] + ';font-size:'
+const xbBoardKey = (items, order = '') => '<div style="font-size:' + XB_F.base + ';line-height:' + XB_F.lineBody + ';color:' + XB_C.ink + ';padding-top:' + XB_BS.key + '">'
+  + (order ? '<span style="white-space:nowrap;color:' + XB_C.muted + '">' + order + ':</span> ' : '') + items.map(([name, colour, extra]) => '<span style="white-space:nowrap;padding-right:' + XB_BS.keyItem + '"><span style="color:' + XB_BC[colour] + ';font-size:'
     + XB_F.lead + '">' + XB_BOARD_TOKENS.sign.key + '</span> ' + xbEsc(name) + (extra ? ' <strong>' + xbEsc(extra) + '</strong>' : '') + '</span>').join(' ') + '</div>';
 
-// One bar in the channels' colours. A share stands in its piece when there is room, else beside the name.
+// One bar in the channels' colours. Every share stands beside its name, so no colour has to be told apart; also in its piece when there is room.
 function xbBoardSplit(rows) {
   const sum = rows.reduce((all, row) => all + row.value, 0);
   const part = (row) => (sum > 0 ? (row.value * 100) / sum : 0);
   const inBar = (row) => row.share && part(row) >= XB_BZ.inBar;
   const cells = rows.filter((row) => row.value > 0).map((row, i) => (i ? xbBoardCell(XB_BZ.gap, XB_C.card, XB_BZ.split, true) : '')
     + xbBoardCell(part(row), XB_BC[row.colour], XB_BZ.split, false, inBar(row) ? xbEsc(row.share) : ''));
-  return xbBoardTable('<tr>' + cells.join('') + '</tr>') + xbBoardKey(rows.map((row) => [row.name, row.colour, inBar(row) ? '' : row.share]));
+  return xbBoardTable('<tr>' + cells.join('') + '</tr>') + xbBoardKey(rows.map((row) => [row.name, row.colour, row.share]));
 }
 
 // Standing bars, the newest on the right and bold; `key` names the parts from the bottom up.
@@ -1263,7 +1263,7 @@ function xbBoardColumns(chart) {
   }).join('');
   const names = chart.rows.map((row, i) => '<td align="center" valign="top" style="font-size:' + XB_F.small + ';line-height:' + XB_F.lineTitle + ';padding-top:'
     + XB_BS.over + ';' + weight(i) + '">' + xbEsc(row.name).replace(' ', '<br>') + '</td>').join('');
-  return xbBoardTable('<tr>' + bars + '</tr><tr>' + names + '</tr>', 'table-layout:fixed') + xbBoardKey(chart.key.map((k) => [k.name, k.colour]));
+  return xbBoardTable('<tr>' + bars + '</tr><tr>' + names + '</tr>', 'table-layout:fixed') + xbBoardKey(chart.key.map((k) => [k.name, k.colour]), 'From the bottom up');
 }
 
 // Lying bars from zero, one a row, with the figure and its change at the end.

@@ -1261,15 +1261,15 @@ class ScoreboardTests(unittest.TestCase):
         self.assertIn("No target typed for Jan 2027", joined(without["html"]))
         self.assertNotIn("target", off["html"].split("Channels against target")[0])
 
-    def test_shares_stand_in_the_bar_when_there_is_room_and_always_once(self):
+    def test_shares_stand_beside_every_name_and_in_the_bar_when_there_is_room(self):
         def slices(*shares):
             colours = ("mg", "jbm", "shopify")
             return self.board(charts=[{"kind": "split", "heading": "x", "rows": [
                 {"name": "C%d" % n, "colour": c, "value": v, **({"share": s} if s else {})} for n, (c, (v, s)) in enumerate(zip(colours, shares))]}])
         (out, bare) = self.draw(slices((850, "85%"), (100, "10%"), (50, "5%")), slices((85, None), (10, None), (0, None)))
-        for share in ("85%", "10%", "5%"):
-            self.assertEqual(len(re.findall(r">%s<" % share, out["html"])), 1, share)
-        self.assertEqual(re.findall(r"<strong>([0-9]+%)</strong>", out["html"]), ["10%", "5%"])  # too narrow: beside the name
+        self.assertEqual(re.findall(r"</span> (C[0-9]) <strong>([0-9]+%)</strong>", out["html"]), [("C0", "85%"), ("C1", "10%"), ("C2", "5%")])
+        self.assertEqual(re.findall(r">([0-9]+%)</td>", out["html"]), ["85%"])
+        self.assertNotRegex(bare["html"], r">[0-9]+%<")
         self.assertEqual([w for w, _ in bars(out["html"])[0]], ["85.00%", "2", "10.00%", "2", "5.00%"])
         self.assertEqual([w for w, _ in bars(bare["html"])[0]], ["89.47%", "2", "10.53%"])
 
@@ -1282,6 +1282,7 @@ class ScoreboardTests(unittest.TestCase):
                               self.board(charts=[{**columns, "rows": columns["rows"][1:]}, {"kind": "bars", "heading": "y", "rows": rows[3:]}]))
         self.assertEqual(re.findall(r'<td width="100.00%" height="([0-9]+)" bgcolor="(#[0-9a-f]{6})"', out["html"])[:3],
                          [("65", "#0a8f7f"), ("1", "#ffffff"), ("65", self.MG)])   # the first name of the key stands at the bottom
+        self.assertRegex(re.sub(r"<[^>]*>", "", out["html"]), r"From the bottom up: &#9632; Stores\s+&#9632; Online")
         self.assertEqual([row[0] for row in bars(out["html"]) if row[0][0] != "100.00%" or len(row) == 1][-4:],
                          [("25.00%", self.MG), ("1.00%", self.MG), ("100.00%", self.TRACK), ("100.00%", self.TRACK)][-4:])
         self.assertNotIn("NaN", none["html"] + out["html"])
@@ -1294,6 +1295,7 @@ class ScoreboardTests(unittest.TestCase):
                 linked = {**report, "board": {**report["board"], "link": page}}
                 bare = {**report, "board": {k: v for k, v in report["board"].items() if k != "link"}}
                 old, new, without = self.call(("xbRenderReport", plain, self.CTX), ("xbRenderBoard", linked, self.CTX), ("xbRenderBoard", bare, self.CTX))
+                self.assertEqual(new["text"].count("\nSee the details in the Hub: %s\n" % page), 1)
                 self.assertEqual(new["text"].replace("See the details in the Hub: %s\n" % page, ""), old["text"])
                 self.assertEqual(without["text"], old["text"])
                 self.assertEqual(re.findall(r'<a href="([^"]*)"', new["html"]), [page])
@@ -1301,6 +1303,21 @@ class ScoreboardTests(unittest.TestCase):
                 self.assertLess(len(new["html"]), 40000)
                 for word in ("<img", "<script", "url(", "@import", "<svg", "finance"):
                     self.assertNotIn(word, new["html"].lower())
+
+    def test_what_can_change_a_reading_is_drawn(self):
+        row = {"name": "Shopee", "amount": "S$5", "change": "-", "parts": [{"colour": "shopee", "value": 5}], "missing": "No target", "tag": "not final"}
+        bar = {"name": "Lazada", "figure": "S$4", "value": 4, "colour": "lazada", "tag": "can change"}
+        board = self.board(notes=["Before GST.", "Last week's figure was revised.", "The targets could not be read."], link="https://claude.ai/example/fake-page",
+                           charts=[{"kind": "targets", "heading": "x", "rows": [row]}, {"kind": "bars", "heading": "y", "rows": [bar]}])
+        live, test = (parse(out["html"]) for out in (*self.draw(board), *self.draw(board, banner="TEST: would go to DIRECTOR")))
+        seen = " ".join("".join(live.text).split())
+        for tagged in ("Shopee not final", "Lazada can change"):
+            self.assertIn(tagged, seen)
+        places = [seen.index(text) for text in ("Last week's figure was revised.", "The targets could not be read.", "See the details in the Hub", "Before GST.")]
+        self.assertEqual(places, sorted(places))   # the facts above the button, the basis in the small print
+        self.assertNotIn("TEST:", seen)
+        shown = " ".join("".join(test.text).split())
+        self.assertLess(shown.index("TEST: would go to DIRECTOR"), shown.index("X-BOUNDARIES - SALES"))
 
     def test_no_element_or_attribute_comes_from_a_board(self):
         def filled(text):
