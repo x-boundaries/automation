@@ -31,7 +31,7 @@ Anything else is refused with no email and no log row:
 
 ### The report input
 
-A `report` is plain data: the sender decides every colour, size and layout from it, so a caller can never put markup, a link, an image or a recipient into the email.
+A `report` is plain data: the sender decides every colour, size and layout from it, so a caller can never put markup, an image or a recipient into the email. The one link it can ask for is the button of a `board`, to a page on `https://claude.ai/`.
 
 | Field | Rule |
 | --- | --- |
@@ -45,6 +45,7 @@ A `report` is plain data: the sender decides every colour, size and layout from 
 | `notes` | 0-4 lines, 1-200 characters, shown in a notes box (0-2 lines in a table-first report, shown as small print). |
 | `status` | Optional: `FAIL`, `WARN`, `OK`, `TO DO` or `INFO`. A report with a `status` is **table-first** (see Email format). Anything else is `NOTICE_REPORT_VALUE`. |
 | `next` | Optional: one line, 1-200 characters, shown as the Next box and the text part's `Next:` line. |
+| `board` | Optional: the drawing of the two All channels sales emails ([the scoreboard](sales_weekly.md#the-scoreboard)). The HTML then shows it instead of the tables; the text part keeps the tables. Closed too: names, amounts as text, whole numbers for the bars, colours by name. Its shape is `XB_BOARD.shapes` in the shared renderer. No other sender takes it (`NOTICE_REPORT_KEYS`). |
 
 All text is printable ASCII, and the whole report is at most 60,000 characters of JSON. Anything else is `rejected` with a `NOTICE_REPORT_*` code and no email.
 

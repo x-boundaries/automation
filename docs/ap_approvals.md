@@ -87,6 +87,7 @@ Number > Plain text), so a code such as `0100-000` keeps its leading zero.
 | `DRY_RUN` | the poster is in dry run: it says whether it would post or hold; nothing was posted | nothing; read the note |
 | `HELD`, note `Held (...)` | a check failed before AutoCount was called (reason codes in the note); the poster keeps the approval and checks it again on every run | fix the cause (for example the supplier or item mapping in AutoCount): the poster then posts it by itself and the row turns `POSTED`. Ticking again changes nothing. To drop a held invoice for good, ask the automation owner |
 | `HELD`, note `Held (...)` with `invoice_no_too_long` | the supplier invoice number has more than 30 characters, the most AutoCount takes, so the poster can never post it | ask accounts to key the bill into AutoCount by hand, then ask the automation owner to drop the row. Ticking again changes nothing |
+| `HELD`, note `Held (approved_file_unreadable)` | the poster could not read the approved file of this tick twice in a row, so nothing was posted. There was one alert, `AP_APPROVED_FILE_UNREADABLE` | nothing on the row: the poster tries again on every run and posts the invoice once it can read the file. The automation owner looks at Google Drive on the AutoCount server |
 | `HELD`, note `Held (ac2_login_refused)` | AutoCount refused the poster's login (no free seat, or the login failed). After that the poster makes no AutoCount login until its night run, just after midnight, so every approval waits for tonight | nothing: the poster tries it again by itself tonight. Ticking again changes nothing |
 | `HELD`, note `Not posted (...)` | AutoCount or the poster's link to it refused this approval (for example a closed period, a credit limit, or an AutoCount update); the poster never tries this approval again | fix the cause (ask accounts if unsure), then clear **Approve**: at the next sync the row goes back to `WAITING` with the note `Ready to approve again (last try not posted: <reason codes>)`, and a new **Approve** sends it again |
 | `POSTED` | the PI is in AutoCount (`ac2_doc_no`) | check it in AutoCount; tick **Undo** only to cancel it |
@@ -191,7 +192,9 @@ contract". The poster reads `approved/` and `undo/` and writes `results/`; n8n w
   these is not copied (alert `AP_RESULT_FILE_INVALID`). Sync reads a result
   only when its file changed after the row's `status_at` (5 minutes of clock slack), together with the row's approved
   and undo files, and copies it only when its key is the one in those files now. A result with another key, or none
-  (an older poster), is never copied: alert `AP_RESULT_KEY_MISMATCH`. An answer the row has already moved past waits
+  (an older poster), is never copied: alert `AP_RESULT_KEY_MISMATCH`. One exception: a result with `approved_file_unreadable`
+  whose `at` is later than the row's tick says that the poster cannot read the file of that tick, so the row turns `HELD` with
+  that reason. When the file reads again before the poster has dealt with it, the row goes back to `APPROVED`. An answer the row has already moved past waits
   (for example the `POSTED` answer while the row waits for its undo). `APPROVED`, `HELD`, `DRY_RUN` and `POSTED` rows
   take approval answers; `UNDO_REQUESTED`, `POSTED` and `CANCELLED` rows take undo answers. A bill's answers (approved v2)
   are read the same way as a consignment invoice's (approved v1). A new PI for a
@@ -257,7 +260,7 @@ and no invoice data: it reads the Sheet at view time through the viewer's own Go
 waiting rows first (supplier, invoice, dates, total, links) with **Approve** per row and
 **Approve all** (a confirm dialog lists the rows), and **Undo** on posted rows (confirm dialog). Approve all
 takes only the invoices on screen, and its button and confirmation say how many a filter hides. It leaves out an invoice
-marked `number_too_long` (do not approve: accounts key it by hand) and does not count it. Before each
+marked `number_too_long` and does not count it: such a row says **Do not approve** and has no Approve button, because accounts key it by hand. Before each
 write it reads the row again by `row_id`: a row that is no longer `WAITING` (approve) or `POSTED` (undo), or whose
 total changed, is refused. It writes only the `approve` or `undo` cell, as the viewer, so the Sheet's version
 history shows who approved. After writing it reads the Sheet back: if rows were sorted or moved during the write,
@@ -305,9 +308,10 @@ v2 adds, for bills:
 
 Every failure sends one `XB Ops Alert Email` (system `CONSIGN-INV`, key `ap_approvals:<code>`, row ids by their
 last 3 characters only; never a supplier, invoice number or amount) and the run ends as failed.
+With more than 8 kinds of problem at once the email has one line of help for each; the table below has the rest.
 `XB Ops Alert Email` sends the same key once in 60 minutes. Daily Notices and Refresh Lists therefore have their own name in
 the key (`ap_approvals:daily_notices:<code>`, `ap_approvals:refresh_lists:<code>`): an alert of Sync for the same cause does
-not hold theirs back. A problem that is told only once (`AP_CHANGED_AFTER_SEND`,
+not hold theirs back. A problem that is told only once (`AP_APPROVED_FILE_UNREADABLE`, `AP_CHANGED_AFTER_SEND`,
 `AP_SHEET_ROW_MOVED`, `AP_SHEET_WRITE_NOT_READ_BACK`) therefore has its rows in the key (`ap_approvals:<code>:<last 3>`), and so
 does a run of Sync that stopped after it found problems. After 10 emails in an hour for `CONSIGN-INV` there is one "too many
 alerts" email and no more: then look in n8n at every failed run of that hour. Ticks are not lost:
@@ -341,7 +345,8 @@ new one (see [the queue files](#the-queue-files-the-contract-with-the-autocount-
 | `AP_PENDING_MISSING` | the stored invoice file of a ticked row, or of a `NO_SUPPLIER` bill, is not in `pending/`. In Sync it can also be there twice: `AP_QUEUE_FILE_DUPLICATE` then comes with it | delete nothing at first. Check the row's status: a row that is approved or posted (`APPROVED`, `UNDO_REQUESTED`, `HELD`, `DRY_RUN`, `POSTED` or `CANCELLED` now or before) must stay, so tell the automation owner. Then check `pending_folder_id` and that digital@ can open that folder: with a wrong folder every file looks missing. If the file is there twice, move the older one out and leave the row. Only if the file is really gone and the row was never approved, delete that row, then run its email again (a consignment invoice: in the consignment check): the row and its pending file are added again. Running it again while the row is there changes nothing |
 | `AP_PENDING_INVALID` | Sync could not use the stored invoice file of a ticked row, or of a `NO_SUPPLIER` bill. Either Google did not give the file this once (a passing error), or the file is damaged. Nothing was sent for posting. (From Add Row the file was read, so it is damaged) | from Sync, delete nothing at first: leave the tick and look at the row again after the next run (15 minutes). After a passing Google error, that run approves the ticked row by itself. If the row still says `Not sent for posting: the stored invoice data is missing or damaged` (or the bill's alert keeps coming), check that digital@ can open its file in `pending/`. If it opens, it is damaged: delete that row and that file, then run its email again (a consignment invoice: in the consignment check): both are added again |
 | `AP_RESULT_FILE_INVALID` | a result file from the poster could not be used: Google did not give it this once (a passing error), or the file is damaged. Nothing was copied | nothing at first: the next run (15 minutes) reads it again. If the alert comes back, check the poster on the AutoCount server |
-| `AP_RESULT_KEY_MISMATCH` | a poster result does not echo the row's current approval or undo (an older poster, a file changed by hand, or a first approved file that the poster could not read twice in a row), or Google did not give the row's approved or undo file this once (a passing error); nothing was copied. On a bill's row it can also be a poster that does not read bills yet: it holds the approved file with `approval_shape_invalid` and, in versions before stock bills, names no approval (newer ones name it, so the row shows the reason) | nothing at first: after a passing error the next run copies it. If the alert comes back, check that PI in AutoCount and the poster version (a bill needs the poster of step 2 under [v2: supplier bills](#v2-supplier-bills)); the alert repeats every run until the next answer arrives |
+| `AP_APPROVED_FILE_UNREADABLE` | the poster could not read the approved file of this row twice in a row. Nothing was posted, and the row says `HELD`. Told once; the daily health email shows `poster_problems` until the file reads | on the AutoCount server, look whether Google Drive runs and whether the file opens in `approved/`. Once it reads, the poster goes on by itself with the same tick. Never copy or write the file by hand |
+| `AP_RESULT_KEY_MISMATCH` | a poster result does not echo the row's current approval or undo (an older poster, or a file changed by hand), or Google did not give the row's approved or undo file this once (a passing error); nothing was copied. On a bill's row it can also be a poster that does not read bills yet: it holds the approved file with `approval_shape_invalid` and, in versions before stock bills, names no approval (newer ones name it, so the row shows the reason) | nothing at first: after a passing error the next run copies it. If the alert comes back, check that PI in AutoCount and the poster version (a bill needs the poster of step 2 under [v2: supplier bills](#v2-supplier-bills)); the alert repeats every run until the next answer arrives |
 | `AP_RESULT_POSTED_AFTER_UNDO` | the poster posted a new PI for a row that was cancelled | check that PI in AutoCount and cancel it there if it is not wanted; tell the automation owner (the poster should never do this) |
 | `AP_NOTICE_FAILED` | `XB Accounts Notice Email` did not send | check that workflow; tomorrow's run sends again |
 | `AP_SUPPLIER_AMBIGUOUS` (v2) | two or more supplier-table rows match one bill; nothing was written for it | change or clear the extra row (give each a different `match_value`) |
@@ -736,10 +741,21 @@ around 09:00**. Before Daily Notices is switched on.
 Check, back up, update and read back each as in steps 1 to 4 of Save Queue File above. **Undo:** `PUT` both backups, activate
 `XB Accounts Notice Email`, and read back.
 
+### Update Sync: an approved file that the poster cannot read
+
+The row then says so, and one alert names it. Before the poster posts anything. **The poster first** (its step
+[L4](../autocount-ap-poster/README.md#live-steps)), then this: until the poster names such a file, Sync works as before.
+
+| What | New `parameters`, nothing else |
+| --- | --- |
+| Sync (off) | `Decide Changes`, `Report Problems`; they come with step 4.1 when that is still to be done |
+
+Check, back up, update and read back as in steps 1 to 4 of Sync above. **Undo:** `PUT` the backup and read back.
+
 ### Publish the approval page with the codes that were sent
 
 The page in this repository shows **Sent with other codes** on a posted, approved or held bill whose note says so, and its
-**Approve all** leaves out an invoice marked `number_too_long`. The published page does neither yet. This is one live step: take a copy of the published version, publish the built page to the same
+**Approve all** leaves out an invoice marked `number_too_long`, which has no **Approve** button either. The published page does none of this yet. This is one live step: take a copy of the published version, publish the built page to the same
 link ([the two pages](arap_pages.md)), and look at the Posted view. It needs no change of the Sheet or of a workflow.
 **Undo:** publish the copy of the older version again.
 

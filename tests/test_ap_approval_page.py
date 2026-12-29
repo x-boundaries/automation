@@ -61,7 +61,7 @@ FRAMES = [
     ("supraced", 1400), ("notabs", 1400), ("supbad", 1400),
     ("crosssame", 1400), ("crossother", 1400), ("crossyes", 1400), ("crossraced", 1400), ("usedtick", 1400), ("usedraced", 1400),
     ("crosssource", 1400), ("crosssourcematch", 1400), ("editself", 1400), ("editsame", 1400),
-    ("filterone", 1400), ("filterone", 375), ("filterlone", 1400), ("filterall", 1400), ("approveall", 1400), ("longnumber", 1400),
+    ("filterone", 1400), ("filterone", 375), ("filterlone", 1400), ("filterall", 1400), ("approveall", 1400), ("longnumber", 1400), ("longnumber", 375), ("markedraced", 1400),
     ("mix", 1400), ("mix", 375), ("midnight", 1400), ("nosup", 1400), ("suphead", 1400), ("nolists", 1400), ("listhead", 1400),
     ("lostsup", 1400), ("lostlists", 1400), ("lostcode", 1400), ("lostall", 1400), ("raceall", 1400), ("moved", 1400),
     ("nocode", 1400), ("doubletap", 1400), ("midnightweek", 1400), ("doubled", 1400),
@@ -410,6 +410,18 @@ class PageInChrome(unittest.TestCase):
 
     def test_a_number_autocount_cannot_hold_is_marked_in_words(self):
         self.assertEqual(self.r[("longnumber", 1400)]["flagChips"], ["Number over 30 characters: key by hand"])
+
+    def test_a_number_autocount_cannot_hold_has_no_approve_button(self):
+        # #197 row 187: its question said "It will be posted into AutoCount", which never happens. No button: nothing to click or press.
+        for width in (1400, 375):
+            with self.subTest(width=width):
+                r = self.r[("longnumber", width)]
+                self.assertEqual((r["shownRows"], r["approveIds"], r["waitButtons"]), (["consign-fake-205"], [], 0))
+                self.assertIn("Do not approve Accounts key it into AutoCount by hand.", r["wait"])
+
+    def test_an_invoice_marked_while_the_page_is_open_is_not_ticked(self):
+        self.assertEqual(self.ticked("markedraced"), ["J3", "J4", "J5"])
+        self.assertIn("invoice EX-2001, S$10.00, because AutoCount cannot take its number: accounts key it by hand.", self.r[("markedraced", 1400)]["msg"])
 
     def test_add_a_mapping_writes_one_supplier_row_and_reads_it_back(self):
         r = self.r[("addsup", 1400)]
