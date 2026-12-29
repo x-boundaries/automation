@@ -187,7 +187,8 @@
   function shopeeShort(p, ym, platform) { return platform === "Shopee" && past(p, ym) && !(p.shopeeTo && HM.dayNum(p.shopeeTo) >= lastDay(ym)); }
   // Was this month over when the weekly file was made?
   function past(p, ym) { return ym < p.sg.readOn.slice(0, 7); }
-  function inUse(p, key) { return key === "shopify" ? p.shopify.on : key === "state" ? p.files.some(function (f) { return f.key === key && f.asOf; }) : p.sg.on; }
+  // Is it in the figures now? The weekly file and what is in it are left to OTHER.
+  function inUse(p, key) { return key === "shopify" ? p.shopify.on : key !== "state" || p.files.some(function (f) { return f.key === key && f.asOf; }); }
   // All that is behind a figure, each as the state it gives, or null when it is fine.
   function parts(p, s, id) {
     var b = BEHIND[id], file = function (k) { return OTHER[k] ? OTHER[k](p) : trouble(p, k); };

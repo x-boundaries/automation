@@ -404,6 +404,20 @@ class TheStateFollowsTheFiles(Case):
                 self.assertEqual(self.state(got, row), ("info", "Shopee's files missing"), row)
                 self.assertIn("Shopee's own files do not reach the end of " + ("Oct 2026." if to == "2026-09-30" else "Sep 2026 and Oct 2026."), got["states"][row]["now"])
 
+    def test_autocounts_own_figures_are_as_weak_as_the_nightly_sales(self):
+        """Nothing of SiteGiant or Shopify is in use, so only the nightly files are behind the cost and the stock."""
+        got = node(self.good(net=None, steps=False, shopify={"why": "missing"}, at=self.sales_late("itemDays")))[0]
+        for row in ("cost", "stock"):
+            self.assertEqual(self.state(got, row), ("warn", "Late"), row)
+            self.assertIn("Sales by item and day", got["states"][row]["now"])
+        self.assertIn("Sales on Shopee and Lazada", got["states"]["units"]["now"], "each part is named, not only the orders")
+
+    def test_the_running_month_needs_no_files_of_shopee_yet(self):
+        def in_october(net):
+            net["sitegiant"]["reports_read_on"] = "2026-10-31"
+        got = node(self.good(in_october, shopee="2026-09-30", now="2026-11-01T09:00:00+08:00"))[0]
+        self.assertEqual(self.state(got, "export"), ("ok", "Adds up"))
+
     def test_the_goods_received_back_stand_beside_the_cost_that_waits_for_them(self):
         """Until a returned item is on that list, its cost still counts. The sales do not wait for it."""
         def warned(net):
@@ -826,6 +840,8 @@ class EveryFileOfEveryFigure(Case):
             with self.subTest(file=name, fault=fault):
                 self.assertEqual({row for row in hit if level[row] == "ok"}, self.STAYS.get((name, fault), set()))
                 self.assertEqual([row for row in self.rows if got["states"][row]["word"] == "Not there yet"], [], "the fault is the one meant")
+                if name in self.NIGHT:
+                    self.assertEqual({c["level"] for r in got["months"]["rows"] for c in r["cells"]} - {"warn", "idle", "info"}, set(), "nor a month")
                 self.assertEqual({row for row in self.rows if row not in hit and level[row] != good["states"][row]["level"]}, set())
 
 
