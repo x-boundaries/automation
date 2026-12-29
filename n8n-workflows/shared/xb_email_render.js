@@ -5,7 +5,7 @@
 // differs from this file (tests/test_xb_email_render.py).
 //
 // Pure functions: no I/O, no clock, no randomness. Every caller string is HTML-escaped and only ever
-// placed in element text, never in an attribute, a URL or a style. Colours and widths come only from the
+// placed in element text, never in an attribute, a URL or a style (one exception: the Hub's own address, XB_BOARD.link). Colours and widths come only from the
 // fixed tables below, picked by enum values or the integer `bar`. Plain ASCII only in this file.
 
 // ==== BEGIN xb_email_render.js block "report-check" (generated: edit n8n-workflows/shared/xb_email_render.js, then run n8n-workflows/scripts/generate_email_render.py) ====
@@ -159,6 +159,87 @@ function xbReportProblem(report) {
   return '';
 }
 // ==== END xb_email_render.js block "report-check" ====
+
+// ==== BEGIN xb_email_render.js block "board-check" (generated: edit n8n-workflows/shared/xb_email_render.js, then run n8n-workflows/scripts/generate_email_render.py) ====
+// Closed `board` input: the drawing of the weekly and monthly All channels sales email, the scoreboard. It comes inside
+// the `report`, whose tables make the plain text part. Only the two senders of those emails hold this block; every other
+// one refuses the key, and so the whole email. Needs the "report-check" block above it.
+// A shape names its keys ("?": may be left out) and what stands there: a word of `text`, `whole`, `percent`, `colour`,
+// `link`, another shape, or [shape or word, fewest, most] for a list. A chart's shape goes by its kind.
+const XB_BOARD = {
+  shapes: {
+    board: { name: 'label', total: 'total', charts: ['chart', 1, 4], notes: ['line', 1, 6], 'link?': 'link' },
+    total: { amount: 'label', change: 'label', against: 'label', 'target?': 'target', 'missing?': 'line' },
+    target: { amount: 'label', share: 'percent' },
+    'chart targets': { kind: 'label', heading: 'label', rows: ['channel', 1, 6] },
+    'chart split': { kind: 'label', heading: 'label', rows: ['slice', 1, 6] },
+    'chart columns': { kind: 'label', heading: 'label', key: ['key', 1, 3], rows: ['column', 1, 8] },
+    'chart bars': { kind: 'label', heading: 'label', rows: ['bar', 1, 12] },
+    channel: { name: 'label', amount: 'label', change: 'label', parts: ['part', 1, 2], 'target?': 'target',
+      'missing?': 'line', 'tag?': 'label' },
+    part: { colour: 'colour', value: 'whole' },
+    slice: { name: 'label', colour: 'colour', value: 'whole', 'share?': 'label' },
+    key: { name: 'label', colour: 'colour' },
+    column: { name: 'label', figure: 'label', parts: ['whole', 1, 3] },
+    bar: { name: 'label', figure: 'label', value: 'whole', colour: 'colour', 'change?': 'label', 'tag?': 'label' },
+  },
+  text: { label: 60, line: 200 },
+  colours: ['mg', 'jbm', 'shopify', 'shopee', 'lazada', 'other', 'all', 'pale'],
+  percent: /^(>999%|<-999%|-?[0-9]{1,3}\.[0-9]%)$/,
+  // The Hub's own page and nothing else: the one string of a caller that reaches a link.
+  link: /^https:\/\/claude\.ai\/[A-Za-z0-9/_-]{1,120}$/,
+  most: 1000000000,
+};
+
+function xbBoardProblem(value, shape = 'board') {
+  const has = (key) => Object.prototype.hasOwnProperty.call(value, key);
+  if (Array.isArray(shape)) {
+    const [of, fewest, most] = shape;
+    if (!Array.isArray(value)) return 'NOTICE_REPORT_TYPE';
+    if (value.length < fewest || value.length > most) return 'NOTICE_REPORT_LIMIT';
+    return value.map((v) => xbBoardProblem(v, of)).find((problem) => problem !== '') || '';
+  }
+  if (shape === 'whole') {
+    if (typeof value !== 'number') return 'NOTICE_REPORT_TYPE';
+    return Number.isInteger(value) && Math.abs(value) <= XB_BOARD.most ? '' : 'NOTICE_REPORT_VALUE';
+  }
+  if (Object.keys(XB_BOARD.text).includes(shape) || ['percent', 'colour', 'link'].includes(shape)) {
+    if (typeof value !== 'string') return 'NOTICE_REPORT_TYPE';
+    const most = XB_BOARD.text[shape];
+    if (most) return /^[\x20-\x7E]*$/.test(value) && value.length <= most && value.trim() !== '' ? '' : 'NOTICE_REPORT_TEXT';
+    return (shape === 'colour' ? XB_BOARD.colours.includes(value) : XB_BOARD[shape].test(value)) ? '' : 'NOTICE_REPORT_VALUE';
+  }
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return 'NOTICE_REPORT_TYPE';
+  let name = shape;
+  if (shape === 'chart') {
+    if (!has('kind')) return 'NOTICE_REPORT_KEYS';
+    if (typeof value.kind !== 'string') return 'NOTICE_REPORT_TYPE';
+    name = 'chart ' + value.kind;
+    if (!Object.keys(XB_BOARD.shapes).includes(name)) return 'NOTICE_REPORT_VALUE';
+  }
+  const keys = Object.entries(XB_BOARD.shapes[name]);
+  const plain = (key) => key.replace('?', '');
+  if (!Object.keys(value).every((key) => keys.some(([known]) => plain(known) === key))
+    || !keys.every(([key]) => key.endsWith('?') || has(key))) return 'NOTICE_REPORT_KEYS';
+  for (const [key, of] of keys) {
+    const problem = has(plain(key)) ? xbBoardProblem(value[plain(key)], of) : '';
+    if (problem !== '') return problem;
+  }
+  // A target or the reason why there is none, never both.
+  if (has('target') && has('missing')) return 'NOTICE_REPORT_VALUE';
+  if (name === 'chart columns' && !value.rows.every((row) => row.parts.length === value.key.length)) return 'NOTICE_REPORT_VALUE';
+  return '';
+}
+
+// xbReportProblem for a report that may also hold a `board`.
+function xbNoticeReportProblem(report) {
+  if (report === null || typeof report !== 'object' || !Object.prototype.hasOwnProperty.call(report, 'board')) {
+    return xbReportProblem(report);
+  }
+  const { board, ...plain } = report;
+  return xbReportProblem(plain) || xbBoardProblem(board);
+}
+// ==== END xb_email_render.js block "board-check" ====
 
 // ==== BEGIN xb_email_render.js block "brief" (generated: edit n8n-workflows/shared/xb_email_render.js, then run n8n-workflows/scripts/generate_email_render.py) ====
 // Caller helper for the common table-first alert: xbBrief(opts) returns a `report` with one What / Status /
@@ -1018,10 +1099,223 @@ function xbBuildMime(m) {
 }
 // ==== END xb_email_render.js block "render" ====
 
+// ==== BEGIN xb_email_render.js block "board" (generated: edit n8n-workflows/shared/xb_email_render.js, then run n8n-workflows/scripts/generate_email_render.py) ====
+// The scoreboard: how the weekly and monthly All channels sales email looks. xbRenderBoard draws a report with a `board`:
+// the total on the navy band against its target, one bar a channel, where the sales came from, the last weeks or months,
+// in the monthly one the top brands, a button to the Hub and the small print. Bars are table cells with a background, so
+// they need no picture, web font or script. Needs the "design" block above it, whose colours and fonts it uses.
+const XB_BOARD_TOKENS = {
+  // The channels' colours are the Hub's. `all`: every channel together; `pale`: the months before.
+  channel: { mg: '#2c5aa0', jbm: '#4f93e6', shopify: '#0a8f7f', shopee: '#d9661f', lazada: '#94479b', other: '#8c867d',
+    all: '#2c5aa0', pale: '#a9bad6' },
+  colour: { track: '#e9e5da', navyTrack: '#33456e', button: '#393939' },
+  // Share of target from `from` percent -> [the word beside it, badge tone, colour on the navy band], best first.
+  state: [{ from: 100, word: 'On target', tone: 'ok', onNavy: '#7fd3a8' }, { from: 90, word: 'Close', tone: 'warn', onNavy: '#f2b84b' },
+    { from: -Infinity, word: 'Behind', tone: 'error', onNavy: '#ff8d80' }],
+  sign: { up: '&#9650; ', down: '&#9660; ', key: '&#9632;' },
+  // A bar against a target ends at `full` percent; the line on it is the target.
+  scale: { full: 120 },
+  // Numbers are px of a bar's height, a line or a column; `inBar` is the smallest share, in percent, that has room for its figure.
+  size: { amount: '46px', amountLine: '1.15', head: '17px', share: '19px', inBar: 14, total: 18, channel: 20, split: 40,
+    lying: 22, column: 130, line: 3, gap: 2, nameColumn: 100, figureColumn: 96, nothing: '1px' },
+  space: { band: '20px 20px 24px 20px', bandName: '10px', bandBar: '16px', under: '7px', over: '6px', section: '26px 20px 0 20px',
+    head: '12px', channel: '18px', lying: '5px', lyingName: '10px', key: '10px', keyItem: '14px', column: '0 3px', columnFigure: '4px',
+    button: '14px', noTarget: '3px 8px', facts: '20px 20px 0 20px', between: '8px' },
+};
+const XB_BZ = XB_BOARD_TOKENS.size;
+const XB_BS = XB_BOARD_TOKENS.space;
+const XB_BC = { ...XB_BOARD_TOKENS.colour, ...XB_BOARD_TOKENS.channel };
+const xbBoardTable = (rows, style = '') => '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" '
+  + 'style="border-collapse:collapse;' + style + '">' + rows + '</table>';
+const xbBoardLine = (text) => '<span style="white-space:nowrap">' + text + '</span>';
+
+// One piece of a bar: `share` percent of its row, or that many px when `fixed`. Mail apps need the size as an attribute too.
+function xbBoardCell(share, colour, height, fixed, text = '') {
+  const width = fixed ? share : share.toFixed(2) + '%';
+  return '<td width="' + width + '" height="' + height + '" bgcolor="' + colour + '" align="center" style="background:' + colour
+    + ';width:' + width + (fixed ? 'px' : '') + ';height:' + height + 'px;' + (text === '' ? 'font-size:' + XB_BZ.nothing + ';line-height:' + XB_BZ.nothing
+      : 'font-size:' + XB_BZ.share + ';line-height:' + height + 'px;font-weight:bold;color:' + XB_C.onNavy) + '">'
+    + (text === '' ? '<div style="width:' + (fixed ? width : 1) + 'px">&nbsp;</div>' : text) + '</td>';
+}
+
+// "-S$420" and a share below zero have no length; a share over 999% is only known to be past the end.
+const xbBoardShare = (share) => (share[0] === '>' ? Infinity : share[0] === '<' ? -Infinity : parseFloat(share));
+const xbBoardState = (share) => XB_BOARD_TOKENS.state.find((s) => xbBoardShare(share) >= s.from);
+
+// A share of a target as a bar from zero to `full` percent, with a line at 100. parts: [[colour, value]].
+function xbBoardGauge(share, parts, height, track, line) {
+  const { full } = XB_BOARD_TOKENS.scale;
+  const length = Math.max(0, Math.min(full, xbBoardShare(share)));
+  const sum = parts.reduce((all, [, value]) => all + Math.max(0, value), 0);
+  const ends = [];
+  for (const [colour, value] of parts) {
+    const from = ends.length ? ends[ends.length - 1][1] : 0;
+    if (sum > 0 && value > 0) ends.push([colour, from + (length * value) / sum]);
+  }
+  if (length < full) ends.push([track, full]);
+  let from = 0;
+  let html = '';
+  const mark = xbBoardCell(XB_BZ.line, line, height, true);
+  const piece = (to, colour) => { html += to > from ? xbBoardCell(((to - from) * 100) / full, colour, height) : ''; from = Math.max(from, to); };
+  for (const [colour, to] of ends) {
+    if (from < 100 && to >= 100) {
+      piece(100, colour);
+      html += mark;
+    }
+    piece(to, colour);
+  }
+  return xbBoardTable('<tr>' + html + '</tr>');
+}
+
+// "+8.1%" with an arrow, "new", or nothing when there is nothing to compare with.
+function xbBoardChange(change) {
+  if (change === '-') return '';
+  const up = /^[+>]/.test(change);
+  const down = /^[-<]/.test(change);
+  return xbBoardLine((up ? XB_BOARD_TOKENS.sign.up : down ? XB_BOARD_TOKENS.sign.down : '') + xbEsc(change));
+}
+
+function xbBoardChip(state) {
+  const [background, colour] = XB_TONE[state.tone];
+  return '<span style="display:inline-block;white-space:nowrap;background:' + background + ';color:' + colour + ';font-size:' + XB_F.small
+    + ';font-weight:bold;padding:' + XB_S.badge + '">' + state.word + '</span>';
+}
+
+// Two texts on one line, left and right; the right one goes under it when a phone has no room for both.
+const xbBoardPair = (left, right, style) => xbBoardTable('<tr><td style="' + style + '">' + left + '</td><td align="right" style="' + style + '">'
+  + right + '</td></tr>');
+
+function xbBoardBand(board, ctx) {
+  const { total } = board;
+  const small = 'font-size:' + XB_F.lead + ';color:' + XB_C.bandText;
+  const change = xbBoardChange(total.change);
+  let target = '';
+  if (total.target) {
+    const state = xbBoardState(total.target.share);
+    target = '<div style="padding-top:' + XB_BS.bandBar + '">' + xbBoardGauge(total.target.share, [[state.onNavy, 1]], XB_BZ.total, XB_BC.navyTrack, XB_C.onNavy)
+      + '</div>' + xbBoardPair('<strong style="color:' + state.onNavy + '">' + state.word + ': ' + xbBoardLine(xbEsc(total.target.share) + ' of target') + '</strong>',
+      xbBoardLine(xbEsc(total.target.amount)), small + ';padding-top:' + XB_BS.under);
+  } else if (total.missing) {
+    target = '<div style="' + small + ';padding-top:' + XB_BS.bandBar + '">' + xbText(total.missing) + '</div>';
+  }
+  return xbRow('background:' + XB_C.navy + ';padding:' + XB_BS.band,
+    '<div style="font-size:' + XB_F.tiny + ';letter-spacing:' + XB_F.trackBrand + ';color:' + XB_C.brand + ';font-weight:bold">'
+    + xbEsc(ctx.brand) + '</div>'
+    + '<div style="' + small + ';padding-top:' + XB_BS.bandName + '">' + xbText(board.name) + '</div>'
+    + '<div style="font-size:' + XB_BZ.amount + ';line-height:' + XB_BZ.amountLine + ';font-weight:bold;color:' + XB_C.onNavy + '">' + xbEsc(total.amount) + '</div>'
+    + (change ? '<div style="' + small + '"><strong style="color:' + XB_C.onNavy + '">' + change + '</strong> on ' + xbEsc(total.against) + '</div>' : '')
+    + target);
+}
+
+const xbBoardTag = (row) => (row.tag ? ' <span style="white-space:nowrap;font-size:' + XB_F.small + ';font-weight:normal;color:' + XB_C.muted + '">'
+  + xbEsc(row.tag) + '</span>' : '');
+
+function xbBoardTargets(rows) {
+  return rows.map((row) => {
+    const parts = row.parts.map((p) => [XB_BC[p.colour], p.value]);
+    const small = 'font-size:' + XB_F.base + ';color:' + XB_C.muted + ';padding-top:' + XB_BS.over;
+    const change = xbBoardChange(row.change);
+    let bar;
+    let under;
+    if (row.target) {
+      const state = xbBoardState(row.target.share);
+      const below = xbBoardShare(row.target.share) < 0;
+      bar = xbBoardGauge(row.target.share, parts, XB_BZ.channel, XB_BC.track, XB_C.ink);
+      under = xbBoardPair((below ? '' : '<strong style="font-size:' + XB_F.body + ';color:' + XB_C.ink + '">' + xbEsc(row.target.share) + '</strong> &nbsp;')
+        + xbBoardChip(state) + (below ? ' &nbsp;' + xbBoardLine('net returns') : ''), (change ? change + ' &nbsp; ' : '') + xbBoardLine('target ' + xbEsc(row.target.amount)), small);
+    } else {
+      // No target is no bar and no judgement: an empty bar would read as nothing sold.
+      bar = '<div style="border:' + XB_Z.hairline + ' dashed ' + XB_C.strong + ';padding:' + XB_BS.noTarget + ';font-size:' + XB_F.small + ';color:'
+        + XB_C.muted + '">' + xbText(row.missing || 'No target') + '</div>';
+      under = change ? xbBoardPair('', change, small) : '';
+    }
+    return '<div style="padding-bottom:' + XB_BS.channel + '">' + xbBoardPair('<strong>' + xbEsc(row.name) + '</strong>' + xbBoardTag(row), xbBoardLine(xbEsc(row.amount)),
+      'font-size:' + XB_F.lead + ';color:' + XB_C.ink + ';padding-bottom:' + XB_BS.over) + bar + under + '</div>';
+  }).join('');
+}
+
+const xbBoardKey = (items) => '<div style="font-size:' + XB_F.base + ';line-height:' + XB_F.lineBody + ';color:' + XB_C.ink + ';padding-top:' + XB_BS.key + '">'
+  + items.map(([name, colour, extra]) => '<span style="white-space:nowrap;padding-right:' + XB_BS.keyItem + '"><span style="color:' + XB_BC[colour] + ';font-size:'
+    + XB_F.lead + '">' + XB_BOARD_TOKENS.sign.key + '</span> ' + xbEsc(name) + (extra ? ' <strong>' + xbEsc(extra) + '</strong>' : '') + '</span>').join(' ') + '</div>';
+
+// One bar in the channels' colours. A share stands in its piece when there is room, else beside the name.
+function xbBoardSplit(rows) {
+  const sum = rows.reduce((all, row) => all + row.value, 0);
+  const part = (row) => (sum > 0 ? (row.value * 100) / sum : 0);
+  const inBar = (row) => row.share && part(row) >= XB_BZ.inBar;
+  const cells = rows.filter((row) => row.value > 0).map((row, i) => (i ? xbBoardCell(XB_BZ.gap, XB_C.card, XB_BZ.split, true) : '')
+    + xbBoardCell(part(row), XB_BC[row.colour], XB_BZ.split, false, inBar(row) ? xbEsc(row.share) : ''));
+  return xbBoardTable('<tr>' + cells.join('') + '</tr>') + xbBoardKey(rows.map((row) => [row.name, row.colour, inBar(row) ? '' : row.share]));
+}
+
+// Standing bars, the newest on the right and bold; `key` names the parts from the bottom up.
+function xbBoardColumns(chart) {
+  const last = chart.rows.length - 1;
+  const up = (parts) => parts.reduce((all, v) => all + Math.max(0, v), 0);
+  const top = Math.max(1, ...chart.rows.map((row) => up(row.parts)));
+  const weight = (i) => (i === last ? 'font-weight:bold;color:' + XB_C.ink : 'color:' + XB_C.muted);
+  const bars = chart.rows.map((row, i) => {
+    const pieces = row.parts.map((v, n) => [v, XB_BC[chart.key[n].colour]]).filter(([v]) => v > 0).reverse();
+    return '<td valign="bottom" align="center" style="padding:' + XB_BS.column + ';border-bottom:' + XB_Z.accent + ' solid ' + XB_C.ink + '"><div style="font-size:'
+      + (i === last ? XB_F.body : XB_F.small) + ';' + weight(i) + ';padding-bottom:' + XB_BS.columnFigure + '">' + xbBoardLine(xbEsc(row.figure)) + '</div>'
+      + (pieces.length ? xbBoardTable(pieces.map(([v, colour]) => '<tr>' + xbBoardCell(100, colour, Math.max(1, Math.round((XB_BZ.column * v) / top))) + '</tr>')
+        .join('<tr>' + xbBoardCell(100, XB_C.card, 1) + '</tr>')) : '') + '</td>';
+  }).join('');
+  const names = chart.rows.map((row, i) => '<td align="center" valign="top" style="font-size:' + XB_F.small + ';line-height:' + XB_F.lineTitle + ';padding-top:'
+    + XB_BS.over + ';' + weight(i) + '">' + xbEsc(row.name).replace(' ', '<br>') + '</td>').join('');
+  return xbBoardTable('<tr>' + bars + '</tr><tr>' + names + '</tr>', 'table-layout:fixed') + xbBoardKey(chart.key.map((k) => [k.name, k.colour]));
+}
+
+// Lying bars from zero, one a row, with the figure and its change at the end.
+function xbBoardBars(rows) {
+  const top = Math.max(1, ...rows.map((row) => row.value));
+  return xbBoardTable(rows.map((row) => {
+    const share = row.value > 0 ? Math.max(1, (row.value * 100) / top) : 0;
+    const change = row.change ? xbBoardChange(row.change) : '';
+    const pad = 'padding:' + XB_BS.lying + ' 0;';
+    return '<tr><td width="' + XB_BZ.nameColumn + '" style="' + pad + 'width:' + XB_BZ.nameColumn + 'px;font-size:' + XB_F.base + ';line-height:'
+      + XB_F.lineTitle + ';color:' + XB_C.ink + '">' + xbText(row.name) + xbBoardTag(row) + '</td><td style="' + pad + 'padding-left:' + XB_BS.lyingName + '">'
+      + xbBoardTable('<tr>' + (share > 0 ? xbBoardCell(share, XB_BC[row.colour], XB_BZ.lying) : '') + (share < 100 ? xbBoardCell(100 - share, XB_BC.track, XB_BZ.lying) : '') + '</tr>')
+      + '</td><td width="' + XB_BZ.figureColumn + '" align="right" style="' + pad + 'width:' + XB_BZ.figureColumn + 'px;white-space:nowrap;font-size:' + XB_F.body + ';line-height:'
+      + XB_F.lineTitle + ';color:' + XB_C.ink + '"><strong>' + xbEsc(row.figure) + '</strong>' + (change ? '<br><span style="font-size:' + XB_F.small + ';color:'
+      + XB_C.muted + '">' + change + '</span>' : '') + '</td></tr>';
+  }).join(''), 'table-layout:fixed');
+}
+
+const XB_BOARD_DRAW = { targets: (chart) => xbBoardTargets(chart.rows), split: (chart) => xbBoardSplit(chart.rows), columns: xbBoardColumns,
+  bars: (chart) => xbBoardBars(chart.rows) };
+
+// ctx: { brand, banner, footer: [lines] }. Returns { html, text }: the text part is made from the tables of the report and
+// keeps every figure. The first note is the small print; the others are facts the reader would miss, so they are read size.
+function xbRenderBoard(report, ctx) {
+  const { board, ...plain } = report;
+  const words = 'See the details in the Hub';
+  const [basis, ...facts] = board.notes;
+  const rows = (ctx.banner ? [xbBanner(ctx.banner)] : []).concat(xbBoardBand(board, ctx));
+  for (const chart of board.charts) {
+    rows.push(xbRow('padding:' + XB_BS.section, '<div style="font-size:' + XB_BZ.head + ';font-weight:bold;color:' + XB_C.ink + ';padding-bottom:' + XB_BS.head + '">'
+      + xbEsc(chart.heading) + '</div>' + XB_BOARD_DRAW[chart.kind](chart)));
+  }
+  if (facts.length) {
+    rows.push(xbRow('padding:' + XB_BS.facts + ';font-size:' + XB_F.base + ';line-height:' + XB_F.lineBody + ';color:' + XB_C.ink,
+      facts.map((fact) => '<div style="padding-bottom:' + XB_BS.between + '">' + xbText(fact) + '</div>').join('')));
+  }
+  if (board.link) {
+    // The check let only the Hub's own address through (XB_BOARD.link).
+    rows.push(xbRow('padding:' + XB_BS.section, xbBoardTable('<tr><td align="center" bgcolor="' + XB_BC.button + '" style="background:' + XB_BC.button + '"><a href="'
+      + xbEsc(board.link) + '" style="display:block;padding:' + XB_BS.button + ';font-size:' + XB_F.lead + ';font-weight:bold;color:' + XB_C.onNavy
+      + ';text-decoration:none">' + words + '</a></td></tr>')));
+  }
+  rows.push(xbFooter([basis, ...ctx.footer]));
+  return { html: xbFrame(report.title, rows),
+    text: xbBriefText(plain, { ...ctx, footer: [...(board.link ? [words + ': ' + board.link] : []), ...ctx.footer] }) };
+}
+// ==== END xb_email_render.js block "board" ====
+
 // Exports for the offline tests only; the generator copies the blocks above, never this line.
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
-    XB_REPORT, XB_MAX_HTML, XB_TOKENS, XB_NAMES, xbReportProblem, xbBrief, xbOpsSubject, xbNoticeSubject, xbEsc, xbRenderAlert, xbRenderReport,
+    XB_REPORT, XB_BOARD, XB_MAX_HTML, XB_TOKENS, XB_BOARD_TOKENS, XB_NAMES, xbReportProblem, xbBoardProblem, xbNoticeReportProblem, xbRenderBoard, xbBrief, xbOpsSubject, xbNoticeSubject, xbEsc, xbRenderAlert, xbRenderReport,
     xbReportText, xbSgtStamp,
     xbUtf8, xbBase64, xbMailDate, xbBuildMime,
   };

@@ -166,9 +166,12 @@ MONTHLY_LAST_DAY = 20
 SETTINGS_KEYS = {"schema", "finance_folder", "sales_folder", "record_dir", "max_data_age_hours",
                  "final_attempt_hour", "shopify_adjustment_item_codes", "send"}
 # Optional, so a settings file written before the key existed stays valid. Missing means false and the 3rd.
-OPTIONAL_SETTINGS_KEYS = {"channel_emails", "monthly_from_day", "marketplace_from_sitegiant", "targets"}
+OPTIONAL_SETTINGS_KEYS = {"channel_emails", "hub_page", "monthly_from_day", "marketplace_from_sitegiant", "targets"}
 SEND_KEYS = {"enabled", "webhook_url", "auth_header_name", "secret_credential_target", "timeout_seconds"}
 TARGETS_KEYS = SEND_KEYS - {"enabled"}
+# The Hub's own page and nothing else: the one address that reaches a link of an email.
+HUB_PAGE_RE = re.compile(r"https://claude\.ai/[A-Za-z0-9/_-]{1,120}")
+HUB_WORDS = "See the details in the Hub"
 # Loopback only: the request carries the webhook secret, so it must never leave this PC.
 WEBHOOK_RE = re.compile(r"^http://(127\.0\.0\.1|localhost):[0-9]{2,5}/webhook/[A-Za-z0-9_-]{8,128}$")
 HEADER_RE = re.compile(r"^[A-Za-z][A-Za-z0-9-]{0,63}$")
@@ -198,6 +201,10 @@ def _folder(value, code):
     _require(isinstance(value, str) and bool(value) and PLACEHOLDER not in value, code)
     _require(os.path.isabs(value) and not value.startswith("\\\\") and ".." not in Path(value).parts, code)
     return value
+
+
+def _is_hub_page(value):
+    return isinstance(value, str) and HUB_PAGE_RE.fullmatch(value) is not None and PLACEHOLDER not in value
 
 
 def parse_send(send):
@@ -243,6 +250,8 @@ def parse_settings(raw):
     _require(isinstance(s["marketplace_from_sitegiant"], bool), "settings_marketplace_from_sitegiant_invalid")
     # The Marketplace email splits AutoCount's own invoices, fees and vouchers: beside it, one week would have two figures.
     _require(not (s["marketplace_from_sitegiant"] and channel_emails), "settings_marketplace_from_sitegiant_with_channel_emails")
+    s["hub_page"] = raw.get("hub_page")
+    _require("hub_page" not in raw or _is_hub_page(s["hub_page"]), "settings_hub_page_invalid")
     s["targets"] = None
     if "targets" in raw:
         _require(isinstance(raw["targets"], dict) and set(raw["targets"]) == TARGETS_KEYS, "settings_targets_keys")
@@ -306,6 +315,19 @@ def money_whole(value):
 def money_narrow(value):
     """Table money in whole dollars, for a table that must stay narrow. Never "-0"."""
     return "{:,.0f}".format(value.quantize(Decimal("1"), rounding=ROUND_HALF_UP) + 0)
+
+
+def money_short(value):
+    """An amount above a column or beside a bar, three figures at most: "950", "3.1k", "66k", "1.2m"."""
+    for step, unit in ((1, ""), (1000, "k"), (1000000, "m")):
+        part = value / step
+        # One decimal under 10, and none where it says nothing (3k); a million always has one, as the next step is far.
+        places = "0.1" if step > 1 and abs(part) < Decimal("9.95") else "1"
+        part = part.quantize(Decimal(places), rounding=ROUND_HALF_UP) + 0
+        if abs(part) < 1000:
+            break
+    text = str(part)
+    return (text[:-2] if unit == "k" and text.endswith(".0") else text) + unit
 
 
 def money_sgd(value):
@@ -879,6 +901,10 @@ class TargetBook:
         """The target in dollars as typed, or None."""
         return self._now.get((month, channel))
 
+    def typed(self, month):
+        """Whether any channel has a target for the month."""
+        return any(self.of(month, c) is not None for c in TARGET_CHANNELS)
+
     def _worth(self, month, channel):
         """of(), and for two channels without a target together: theirs added up, when both have one."""
         parts = [self.of(month, channel)]
@@ -897,11 +923,18 @@ class TargetBook:
         touch has no target."""
         out = Fraction(0)
         for month, days, of_days in days_by_month(first, last):
-            target = self._worth(month, channel) if channel else self.total(month)
+            target = self._for(month, channel)
             if target is None:
                 return None
             out += Fraction(target) * days / of_days
         return out
+
+    def _for(self, month, channel):
+        return self._worth(month, channel) if channel else self.total(month)
+
+    def missing(self, first, last, channel=None):
+        """The months over() has no target for, among those these days touch."""
+        return [m for m in months_between(first, last) if self._for(m, channel) is None]
 
     def together(self, first, last):
         """The pairs of TOGETHER with a target typed for a month these days touch."""
@@ -972,10 +1005,11 @@ def read_targets(hook, run_id, now, *, fetcher=fetch_answer, cred_reader=None, w
     return TargetBook(problem=problem)
 
 
-class Extras(namedtuple("Extras", "targets market market_problem", defaults=(None, None, None))):
-    """What the two optional settings bring to one run; all None when they are off.
+class Extras(namedtuple("Extras", "targets market market_problem hub_page", defaults=(None, None, None, None))):
+    """What the optional settings bring to one run; all None when they are off.
 
-    targets: TargetBook. market: MarketSales. market_problem: why that is missing although the setting is on."""
+    targets: TargetBook. market: MarketSales. market_problem: why that is missing although the setting is on.
+    hub_page: the address behind the button of the two All channels emails."""
 
     __slots__ = ()
 
@@ -1134,7 +1168,7 @@ class ReportContext:
             elif late:
                 facts.append("SiteGiant's file of %s is late." % short_day(market.read_on))
         if self.extras.targets and self.extras.targets.problem:
-            facts.append('The sales targets could not be read this time, so the target columns show "-".')
+            facts.append(TARGETS_UNREAD + ', so the target columns show "-".')
         return facts
 
     def read_at(self):
@@ -1261,6 +1295,7 @@ STATUS = "INFO"
 DEFINITIONS = "sales_weekly.md"
 ALSO = "Also this week"
 NOT_FINAL = "Not final yet and may change: %s."
+TARGETS_UNREAD = "The sales targets could not be read this time"
 SITEGIANT_LATE_DAYS = 8  # read once a week: late from the ninth day after, as in the Hub and the daily health check
 
 
@@ -1532,6 +1567,7 @@ def _split(nets):
 
 # The two channels the targets page names in another way than these emails do.
 TARGET_NAME = {"MG POS": "MG store", "JBM POS": "JBM store", "Other / wholesale": "Wholesale and other"}
+CHANNEL_OF = {label: TARGET_NAME.get(label, label) for label, _, _ in ALL_ROWS}
 WHOLE_DOLLARS = "Whole dollars, so rows may not add up exactly to the Total."
 
 
@@ -1550,24 +1586,41 @@ def _channel_section(ctx, this, prior, this_label, prior_label, target_label):
         out["cells"][2:2] = ["-", "-"] if target is None else [money_narrow(_decimal(target)), _percent_of(nets[0], target)]
         return out
 
-    channel_of = {label: TARGET_NAME.get(label, label) for label, _, _ in ALL_ROWS}
-    rows = [row(label, [label], channel) for label, channel in channel_of.items()]
-    for both in book.together(ctx.start, ctx.end) if book else ():
-        names = [label for label, channel in channel_of.items() if channel in TOGETHER[both]]
-        rows.append(row(" + ".join(names), names, both, "muted"))
-    rows.append(row("Total", list(channel_of), None, "total"))
+    rows = [row(label, [label], channel) for label, channel in CHANNEL_OF.items()]
+    rows += [row(name, names, both, "muted") for name, names, both in _with_target(ctx) if len(names) > 1] if book else []
+    rows.append(row("Total", list(CHANNEL_OF), None, "total"))
     targets = [_col(target_label), _col("Of target")] if book else []
     return _table("By channel", [_col("Channel", "left"), _col(this_label), *targets, _col(prior_label), _col("Change")], rows,
                   intro=WHOLE_DOLLARS if book else None)
 
 
+def _with_target(ctx):
+    """[(name, its ALL_ROWS labels, its channel in the TargetBook)]: every channel once, two with one target as one."""
+    pair_of = {c: both for both in ctx.extras.targets.together(ctx.start, ctx.end) for c in TOGETHER[both]}
+    names = {}
+    for label, channel in CHANNEL_OF.items():
+        names.setdefault(pair_of.get(channel, channel), []).append(label)
+    return [(" + ".join(labels), labels, channel) for channel, labels in names.items()]
+
+
 def _week_target_line(ctx, table):
-    """[one line for under the weekly By channel table], or [] when that shows no target."""
-    if not ctx.extras.targets or all(row["cells"][2] == "-" for row in table["rows"]):
+    """[the lines for under the weekly By channel table]: how a week's target is made, when one is shown, and for a week
+    in two months which channels have a target in only one of them, so none for the week (row 216)."""
+    book = ctx.extras.targets
+    if not book:
         return []
-    parts = ["%d of %d in %s" % (days, of_days, month_label(month)[:3])
-             for month, days, of_days in days_by_month(ctx.start, ctx.end)]
-    return [_bullets("", ["Week target: the month's target shared evenly over its days (%s)." % ", ".join(parts)])]
+    lines = []
+    if any(row["cells"][2] != "-" for row in table["rows"]):
+        parts = ["%d of %d in %s" % (days, of_days, month_label(month)[:3])
+                 for month, days, of_days in days_by_month(ctx.start, ctx.end)]
+        lines.append("Week target: the month's target shared evenly over its days (%s)." % ", ".join(parts))
+    missing = {name: book.missing(ctx.start, ctx.end, channel) for name, _, channel in _with_target(ctx)}
+    months = months_between(ctx.start, ctx.end)
+    for month in months if len(months) > 1 else ():
+        names = [name for name, without in missing.items() if without == [month]]
+        if names:
+            lines.append("No week target where none is typed for %s: %s." % (month_label(month), ", ".join(names)))
+    return [_bullets("", lines)] if lines else []
 
 
 def _decimal(value):
@@ -1597,6 +1650,97 @@ def _all_documents(ctx):
     return sum(figures(ctx.lines(c), ctx.start, ctx.end)["documents"] for c in CHANNELS)
 
 
+# The drawing of the two All channels emails, the scoreboard: `board` in their report. The sender draws the email from
+# it and makes the plain text part from the tables, which keep every figure to the cent. A reader finds the rest on the Hub.
+BOARD_COLOUR = {"MG POS": "mg", "JBM POS": "jbm", "Shopify": "shopify", "Shopee": "shopee", "Lazada": "lazada",
+                "Other / wholesale": "other"}
+BOARD_BRANDS = 5
+
+
+def _dollars(value):
+    return int(value.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
+def _bar_row(name, net, colour, fmt=money_whole):
+    return {"name": name, "figure": fmt(net), "value": _dollars(net), "colour": colour}
+
+
+def _share_of_target(part, target):
+    """_percent_of, and nothing longer than 999%: a target typed too low must not push the amounts off a phone (row 215)."""
+    share = _decimal(Fraction(part) * 100 / target)
+    return ">999%" if share >= 1000 else "<-999%" if share <= -1000 else _percent_of(part, target)
+
+
+def _against_target(ctx, net, channel=None):
+    """{"target": amount and share} of a channel (none: of all of them), or {"missing": why there is none}: a target that
+    is not there must never read as zero or as a miss. {} without the setting or when the Sheet could not be read."""
+    book = ctx.extras.targets
+    if not book or book.problem:
+        return {}
+    without = book.missing(ctx.start, ctx.end, channel)
+    if without:
+        said = "No target for %s"
+        if channel is None:
+            untyped = [m for m in without if not book.typed(m)]
+            said = "No target typed for %s" if untyped else "No total target: not every channel has one for %s"
+            without = untyped or without
+        return {"missing": said % " and ".join(map(month_label, without))}
+    target = book.over(ctx.start, ctx.end, channel)
+    if _dollars(_decimal(target)) <= 0:
+        return {"missing": "Target is S$0"}
+    return {"target": {"amount": money_whole(_decimal(target)), "share": _share_of_target(net, target)}}
+
+
+def _channel_charts(ctx, this, prior, moving):
+    """The channels against their targets and where the sales came from; without a target to draw, the sales as bars."""
+    def tagged(row, names):
+        return dict(row, tag="not final") if set(names) & set(moving) else row
+
+    if ctx.extras.targets and not ctx.extras.targets.problem:
+        rows = []
+        for name, labels, channel in _with_target(ctx):
+            net, before = (sum((side[label] for label in labels), ZERO) for side in (this, prior))
+            rows.append(tagged({"name": name, "amount": money_whole(net), "change": change_narrow(net, before),
+                                "parts": [{"colour": BOARD_COLOUR[label], "value": _dollars(this[label])} for label in labels],
+                                **_against_target(ctx, net, channel)}, labels))
+        if any("target" in row for row in rows):
+            charts = [{"kind": "targets", "heading": "Channels against target", "rows": rows}]
+            total, sold = sum(this.values(), ZERO), [label for label in this if _dollars(this[label]) > 0]
+            if sold:
+                split = [{"name": label, "colour": BOARD_COLOUR[label], "value": _dollars(this[label])} for label in sold]
+                if min(this.values()) >= 0:  # beside returns the shares would add up to more than all of it
+                    for row in split:
+                        share = _dollars(this[row["name"]] * 100 / total)
+                        row["share"] = "%d%%" % share if share else "<1%"
+                charts.append({"kind": "split", "heading": "Where sales came from", "rows": split})
+            return charts
+    ranked = sorted(this, key=lambda label: -this[label])  # stable: equal ones keep the usual order
+    return [{"kind": "bars", "heading": "Where sales came from", "rows": [
+        tagged(dict(_bar_row(label, this[label], BOARD_COLOUR[label]), change=change_narrow(this[label], prior[label])), [label])
+        for label in ranked]}]
+
+
+def _board(ctx, name, against, this, prior, charts, facts):
+    """`facts` are the report's "Also" lines: those the Hub does not tell go under the drawing too."""
+    total, prior_total = (sum(side.values(), ZERO) for side in (this, prior))
+    may_change = ctx.provisional(ctx.week_months())
+    moving = [p for p in PLATFORMS if any(text.startswith(p + " ") for text in may_change)]
+    basis = "Before GST. Shopee and Lazada from SiteGiant, the rest from AutoCount." if ctx.extras.market else "Before GST, from AutoCount."
+    if moving:
+        basis += " %s can still change." % " and ".join(moving)
+    board = {
+        "name": name,
+        "total": {"amount": money_whole(total), "change": change_narrow(total, prior_total), "against": against,
+                  **_against_target(ctx, total)},
+        "charts": _channel_charts(ctx, this, prior, moving) + charts,
+        "notes": [basis] + [TARGETS_UNREAD + "." if fact.startswith(TARGETS_UNREAD) else fact
+                            for fact in facts if not fact.startswith(NOT_FINAL.split("%")[0])],
+    }
+    if ctx.extras.hub_page:
+        board["link"] = ctx.extras.hub_page
+    return board
+
+
 def build_all(ctx):
     this, prior = _all_nets(ctx, ctx.start, ctx.end), _all_nets(ctx, week_start(ctx.prior_end), ctx.prior_end)
     total, prior_total = _split(this)[2], _split(prior)[2]
@@ -1604,10 +1748,9 @@ def build_all(ctx):
                                   range_label(week_start(ctx.prior_end), ctx.prior_end), "Week target")
     ends = ctx.trend_ends()
     trend = [_split(_all_nets(ctx, week_start(e), e)) for e in ends]
-    top = max((t[2] for t in trend), default=ZERO)
     trend_rows = []
     for i, e in enumerate(ends):
-        row = {"cells": [short_day(e)] + [money(v) for v in trend[i]], "bar": _bar(trend[i][2], top)}
+        row = {"cells": [short_day(e)] + [money(v) for v in trend[i]]}
         if i == 0:
             row["style"] = "band_navy"
         trend_rows.append(row)
@@ -1618,8 +1761,7 @@ def build_all(ctx):
         if partial:
             row["style"] = "muted"
         month_rows.append(row)
-    share_rows = [{"cells": [label, _percent_of(this[label], total), money(this[label])],
-                   "bar": _bar(this[label], max(this.values()))} for label, _, _ in ALL_ROWS]
+    share_rows = [{"cells": [label, _percent_of(this[label], total), money(this[label])]} for label, _, _ in ALL_ROWS]
     headline = "All channels net sales %s, %s on the prior week." % (money_sgd(total), change_cell(total, prior_total))
     also = [x for x in (ctx.restated(KIND_ALL, prior_total),) if x]
     # Two facts the Shopify and Marketplace emails tell: said here too, as those emails are normally off.
@@ -1632,16 +1774,21 @@ def build_all(ctx):
     if provisional:
         also.append(_listed(NOT_FINAL, provisional))
     also += ctx.source_facts(shown_months)
+    columns = {"kind": "columns", "heading": "Last 8 weeks",
+               "key": [{"name": n, "colour": c} for n, c in (("Stores", "mg"), ("Online", "shopify"), ("Wholesale", "other"))],
+               "rows": [{"name": short_day(e), "figure": money_short(all_), "parts": [_dollars(v) for v in (stores, online, all_ - stores - online)]}
+                        for e, (stores, online, all_) in zip(ends[::-1], trend[::-1])]}
     report = {
         "title": ctx.title("All channels", {"net": total, "documents": _all_documents(ctx)}, {"net": prior_total}),
         "status": STATUS,
         "period": ctx.period(),
         "headline": headline,
+        "board": _board(ctx, "Week to %s" % short_day(ctx.end), "last week", this, prior, [columns], also),
         "kpis": _all_kpis(this, prior),
         "sections": [
             by_channel, *_week_target_line(ctx, by_channel),
             _table("Last 8 weeks", [_col("Week to", "left"), _col("Stores"), _col("Online"), _col("All")], trend_rows,
-                   intro="Newest first; the bar shows All against the largest week."),
+                   intro="Newest first."),
             _table("Month by month since %s" % month_label(ctx.months()[0][0]),
                    [_col("Month", "left"), _col("Stores"), _col("Online"), _col("All")], month_rows),
             _table("Share of sales this week", [_col("Channel", "left"), _col("Share"), _col("Net (S$)")], share_rows),
@@ -1651,14 +1798,17 @@ def build_all(ctx):
     return report, total
 
 
-def _monthly_months_section(ctx):
-    """Up to 12 closed months, newest first. AutoCount 2 starts in Aug 2026; older AC1 sales have no channel and
-    are never added in."""
-    months = [(m, _split(_all_nets(ctx, first, last))) for m, first, last, _ in ctx.months()[-MONTHLY_MONTHS:]][::-1]
+def _closed_months(ctx):
+    """[(month, (stores, online, all))], up to 12 closed months, newest first. AutoCount 2 starts in Aug 2026; older AC1
+    sales have no channel and are never added in."""
+    return [(m, _split(_all_nets(ctx, first, last))) for m, first, last, _ in ctx.months()[-MONTHLY_MONTHS:]][::-1]
+
+
+def _monthly_months_section(ctx, months):
     alls = [split[2] for _, split in months]
-    rows = [{"cells": [month_label(m)] + [money(v) for v in split], "bar": _bar(split[2], max(alls))} for m, split in months]
+    rows = [{"cells": [month_label(m)] + [money(v) for v in split]} for m, split in months]
     rows[0]["style"] = "band_navy"
-    intro = "Newest first; the bar shows All against the largest month. %s ranks %s of %d." % (
+    intro = "Newest first. %s ranks %s of %d." % (
         month_label(ctx.month), ordinal(1 + sum(1 for v in alls if v > alls[0])), len(alls))
     heading = "Last 12 months"
     if len(months) < MONTHLY_MONTHS:
@@ -1677,13 +1827,18 @@ def brand_label(brand):
     return re.sub(r"[A-Z0-9]+('S\b)?", lambda word: word.group().capitalize(), brand)
 
 
-def _brand_section(ctx, brands):
-    """The month's top brands, the rest in one row and the Total, which equals By channel's. Whole dollars and
-    brand_label keep it within a phone's 360 px (measured with six-figure amounts; docs/sales_weekly.md)."""
+def _ranked_brands(ctx, brands):
+    """({brand: (net this month, net the month before)}, the brands that sold, largest first). None: not on an item."""
     this, prior = brands[ctx.month], brands[ctx.prior_month]
     pairs = {b: (this.get(b, ZERO), prior.get(b, ZERO)) for b in set(this) | set(prior)}
-    off_item = pairs.pop(None, (ZERO, ZERO))
-    ranked = sorted((b for b, nets in pairs.items() if any(nets)), key=lambda b: (-pairs[b][0], -pairs[b][1], b))
+    return pairs, sorted((b for b, nets in pairs.items() if b is not None and any(nets)),
+                         key=lambda b: (-pairs[b][0], -pairs[b][1], b))
+
+
+def _brand_section(ctx, pairs, ranked):
+    """The month's top brands, the rest in one row and the Total, which equals By channel's. Whole dollars and
+    brand_label keep it within a phone's 360 px (measured with six-figure amounts; docs/sales_weekly.md)."""
+    off_item = pairs.get(None, (ZERO, ZERO))
     rest = ranked[MONTHLY_BRANDS:]
 
     def total(names):
@@ -1718,16 +1873,24 @@ def build_monthly(ctx, brands):
     if changed:
         also.append(_listed("Documents changed in AutoCount later and not in these figures: %s.", changed))
     also += ctx.source_facts(shown_months)
+    months, (pairs, ranked) = _closed_months(ctx), _ranked_brands(ctx, brands)
+    charts = [{"kind": "bars", "heading": "Last 12 months" if len(months) == MONTHLY_MONTHS else "Month by month",
+               "rows": [_bar_row(month_label(m), split[2], "all" if m == ctx.month else "pale", money_short) for m, split in months]}]
+    top = [b for b in ranked if pairs[b][0] > 0][:BOARD_BRANDS]
+    if top:
+        charts.append({"kind": "bars", "heading": "Top brands", "rows": [
+            dict(_bar_row(ascii_text(brand_label(b), R["MAX_LABEL"]), pairs[b][0], "all", money_short), change=change_narrow(*pairs[b])) for b in top]})
     report = {
         "title": ctx.title("All channels", {"net": total, "documents": _all_documents(ctx)}, {"net": prior_total}),
         "status": STATUS,
         "period": ctx.period(),
+        "board": _board(ctx, ctx.start.strftime("%B %Y"), month_bounds(ctx.prior_month)[0].strftime("%B"), this, prior, charts, also),
         "headline": "All channels net sales %s, %s on %s." % (money_sgd(total), change_cell(total, prior_total), prior_label),
         "kpis": _all_kpis(this, prior),
         "sections": [
             _channel_section(ctx, this, prior, *heads, "Month target"),
-            _monthly_months_section(ctx),
-            _brand_section(ctx, brands),
+            _monthly_months_section(ctx, months),
+            _brand_section(ctx, pairs, ranked),
         ] + _also(also, "Also this month"),
         "notes": [ctx.note(ctx.basis())],
     }
@@ -1750,6 +1913,8 @@ def report_lines(report):
             out += ["- " + r["cells"][0] for r in section["rows"]]
     out.append("## Notes")
     out += ["- " + n for n in report["notes"]]
+    if "link" in report.get("board", {}):
+        out.append("- %s: %s" % (HUB_WORDS, report["board"]["link"]))
     return [ascii_text(line, 300) for line in out][:40]
 
 
@@ -1928,6 +2093,81 @@ def report_problem(report):
     return ""
 
 
+# `board`, the drawing of an All channels email: a Python copy of XB_BOARD and xbBoardProblem (block "board-check" of the shared
+# renderer), pinned by RendererParityTests. A shape names its keys ("?": may be left out) and what stands there: a word of
+# BOARD_LEAVES, another shape, or [shape or word, fewest, most] for a list. A chart's shape goes by its kind.
+BOARD_SHAPES = {
+    "board": {"name": "label", "total": "total", "charts": ["chart", 1, 4], "notes": ["line", 1, 6], "link?": "link"},
+    "total": {"amount": "label", "change": "label", "against": "label", "target?": "target", "missing?": "line"},
+    "target": {"amount": "label", "share": "percent"},
+    "chart targets": {"kind": "label", "heading": "label", "rows": ["channel", 1, 6]},
+    "chart split": {"kind": "label", "heading": "label", "rows": ["slice", 1, 6]},
+    "chart columns": {"kind": "label", "heading": "label", "key": ["key", 1, 3], "rows": ["column", 1, 8]},
+    "chart bars": {"kind": "label", "heading": "label", "rows": ["bar", 1, 12]},
+    "channel": {"name": "label", "amount": "label", "change": "label", "parts": ["part", 1, 2], "target?": "target",
+                "missing?": "line", "tag?": "label"},
+    "part": {"colour": "colour", "value": "whole"},
+    "slice": {"name": "label", "colour": "colour", "value": "whole", "share?": "label"},
+    "key": {"name": "label", "colour": "colour"},
+    "column": {"name": "label", "figure": "label", "parts": ["whole", 1, 3]},
+    "bar": {"name": "label", "figure": "label", "value": "whole", "colour": "colour", "change?": "label", "tag?": "label"},
+}
+BOARD_COLOURS = ("mg", "jbm", "shopify", "shopee", "lazada", "other", "all", "pale")
+BOARD_PERCENT_RE = re.compile(r">999%|<-999%|-?[0-9]{1,3}\.[0-9]%")
+BOARD_MAX_WHOLE = 10 ** 9
+BOARD_TEXT = {"label": R["MAX_LABEL"], "line": R["MAX_TEXT"]}
+
+
+def board_problem(value, shape="board"):
+    """'' when the drawing fits BOARD_SHAPES, else the same codes as report_problem."""
+    if isinstance(shape, list):
+        of, fewest, most = shape
+        if not isinstance(value, list):
+            return "NOTICE_REPORT_TYPE"
+        if not fewest <= len(value) <= most:
+            return "NOTICE_REPORT_LIMIT"
+        return next(filter(None, (board_problem(v, of) for v in value)), "")
+    if shape == "whole":
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return "NOTICE_REPORT_TYPE"
+        return "" if abs(value) <= BOARD_MAX_WHOLE and value == int(value) else "NOTICE_REPORT_VALUE"
+    if shape in BOARD_TEXT or shape in ("percent", "colour", "link"):
+        if not isinstance(value, str):
+            return "NOTICE_REPORT_TYPE"
+        if shape in BOARD_TEXT:
+            return "" if _text_ok(value, BOARD_TEXT[shape], True) else "NOTICE_REPORT_TEXT"
+        good = value in BOARD_COLOURS if shape == "colour" else (HUB_PAGE_RE if shape == "link" else BOARD_PERCENT_RE).fullmatch(value)
+        return "" if good else "NOTICE_REPORT_VALUE"
+    if not isinstance(value, dict):
+        return "NOTICE_REPORT_TYPE"
+    if shape == "chart":
+        if not isinstance(value.get("kind"), str):
+            return "NOTICE_REPORT_KEYS" if "kind" not in value else "NOTICE_REPORT_TYPE"
+        shape = "chart " + value["kind"]
+        if shape not in BOARD_SHAPES:
+            return "NOTICE_REPORT_VALUE"
+    keys = {name.rstrip("?"): of for name, of in BOARD_SHAPES[shape].items()}
+    if not set(value) <= set(keys) or any(name not in value for name in BOARD_SHAPES[shape] if not name.endswith("?")):
+        return "NOTICE_REPORT_KEYS"
+    for name, of in keys.items():
+        problem = board_problem(value[name], of) if name in value else ""
+        if problem:
+            return problem
+    # A target or the reason why there is none, never both.
+    if "target" in value and "missing" in value:
+        return "NOTICE_REPORT_VALUE"
+    if shape == "chart columns" and any(len(row["parts"]) != len(value["key"]) for row in value["rows"]):
+        return "NOTICE_REPORT_VALUE"
+    return ""
+
+
+def notice_report_problem(report):
+    """report_problem, for a report that may also hold a `board`: an older sender refuses that key, and so the email."""
+    if not isinstance(report, dict) or "board" not in report:
+        return report_problem(report)
+    return report_problem({k: v for k, v in report.items() if k != "board"}) or board_problem(report["board"])
+
+
 def notice_problem(notice, kinds=KINDS + (KIND_MONTHLY,)):
     """'' when the notice fits the sender's input rules, else a closed code."""
     if set(notice) != {"kind", "ref", "short", "lines", "report"}:
@@ -1942,7 +2182,7 @@ def notice_problem(notice, kinds=KINDS + (KIND_MONTHLY,)):
     if (not isinstance(lines, list) or not 1 <= len(lines) <= 40
             or not all(_text_ok(l, 300, False) for l in lines) or len("\n".join(lines)) > 6000):
         return "NOTICE_LINES"
-    return report_problem(notice["report"])
+    return notice_report_problem(notice["report"])
 
 
 # --------------------------------------------------------------------------------------------- #
@@ -2211,7 +2451,7 @@ class SalesWeeklyRun:
                                    cred_reader=self.cred_reader) if hook else None
             if self.settings["marketplace_from_sitegiant"]:
                 market = read_market(self.settings, snap)
-            self._extras = Extras(targets, *market)
+            self._extras = Extras(targets, *market, self.settings["hub_page"])
         return self._extras
 
     def with_sources(self, summary):
