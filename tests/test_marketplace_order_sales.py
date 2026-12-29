@@ -57,30 +57,12 @@ def hub(*jobs):
     return json.loads(done.stdout)
 
 
-def autocount(feed):
-    """The feed's documents as the email job hands over its own sales lines: goods lines with their part of the
-    vouchers, and what is on no item."""
-    lines = []
-    for month in feed["months"]:
-        for o in month["orders"]:
-            for d in o["documents"]:
-                at = (o["platform"], o["mp_order_id"] or o["order_id"], date.fromisoformat(d["date"]))
-                left = sum(round(x[1] * 100) for x in d["discounts"])
-                for p in d["products"]:
-                    share = round(p[5] * 100)
-                    left -= share
-                    lines.append(mos.AutoCountLine(*at, p[0], round(p[3] * 100) + share))
-                if left:
-                    lines.append(mos.AutoCountLine(*at, None, left))
-    return lines
-
-
 class Base(unittest.TestCase):
     def setUp(self):
         self.fx = Files()
 
     def sales(self, net=None, last=LAST, data_from=DATA_FROM):
-        return mos.MarketSales(mos.read(net or self.fx.net), autocount(self.fx.feed), data_from, last)
+        return mos.MarketSales(mos.read(net or self.fx.net), mos.autocount_lines(self.fx.feed["months"]), data_from, last)
 
 
 class SameAsTheHub(Base):
