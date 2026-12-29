@@ -567,7 +567,7 @@ class WholeRunTests(unittest.TestCase):
         subjects = {"filed": "EB Bill Filed", "tenant filed": "Tenant Bill Filed", "attention": "Tenant Bill Needs Attention",
                     "held": "EB Bill Needs Attention", "uncertain": "EB Bill Needs Attention",
                     "ceiling": "Tenant Bill Needs Attention", "new status": "EB Bill Needs Attention",
-                    "released": "EB Bill Hold Released"}
+                    "released": "EB Bill Hold Released", **{cause: "Tenant Bill Needs Attention" for cause in YEAR_CAUSES}}
         sources = {**KINDS, "accents": {**SUCCESS, "display_filename": "Caf\u00e9 \u20ac " + "x" * 200 + ".pdf"}}
         for fault in ("not_run", "throws"):
             cases = [{"body": notify.email_request(CFG, source), fault: [DRAW]} for source in sources.values()]
@@ -641,8 +641,13 @@ CEILING = row("FAILURE", stream="TENANT_BILL", status_text="DRIVE_CEILING_REACHE
 NEW_STATUS = row("FAILURE", status_text="SOMETHING_NEW", support_ref="EG_SOMETHING_NEW")
 TENANT = row("SUCCESS", stream="TENANT_BILL", drive_file_id="CLOUDFILE0000000002",
              display_filename="NOV 2026 - EnergyGrid - Tenant Bill - INV-EXAMPLE-0001.pdf")
+# #244 row 9: a bill waits because the folder of its year is not ready. The status is DRIVE_YEAR_, the cause that Drive
+# Verify gives, and the year of the bill.
+YEAR_CAUSES = ("PARENT_NOT_OPEN", "FOLDER_MISSING", "FOLDER_TWICE", "FOLDER_READ_ONLY")
+WAITING = {cause: row("FAILURE", stream="TENANT_BILL", status_text=f"DRIVE_YEAR_{cause}_2027",
+                      support_ref=f"EG_DRIVE_YEAR_{cause}") for cause in YEAR_CAUSES}
 KINDS = {"filed": SUCCESS, "tenant filed": TENANT, "attention": FAILURE, "held": HELD, "uncertain": UNCERTAIN,
-         "ceiling": CEILING, "new status": NEW_STATUS, "released": RELEASED}
+         "ceiling": CEILING, "new status": NEW_STATUS, "released": RELEASED, **WAITING}
 
 
 class DesignTests(unittest.TestCase):
@@ -662,6 +667,7 @@ class DesignTests(unittest.TestCase):
             "ceiling": "[ EnergyGrid ] Tenant Bill Needs Attention",
             "new status": "[ EnergyGrid ] EB Bill Needs Attention",
             "released": "[ EnergyGrid ] EB Bill Hold Released, Sep 2026",
+            **{cause: "[ EnergyGrid ] Tenant Bill Needs Attention" for cause in YEAR_CAUSES},
         }, {name: mail["subject"] for name, mail in self.mails.items()})
 
     def test_the_text_part_is_the_proven_text_byte_for_byte(self) -> None:
@@ -711,6 +717,41 @@ class DesignTests(unittest.TestCase):
             for text in words:
                 with self.subTest(email=name, text=text):
                     self.assertIn(text, words_of(self.mails[name]["html"]))
+
+    def test_a_bill_that_waits_for_its_year_folder_says_which_year_and_what_to_do(self) -> None:
+        self.assertEqual(set(YEAR_CAUSES), self.causes_of_drive_verify())
+        says = {
+            "PARENT_NOT_OPEN": ("cannot open the Google Drive folder that holds the folder of each year",
+                                "Next: Check that this folder is still in Google Drive"),
+            "FOLDER_MISSING": ("its folder for 2027 is not in Google Drive", "Next: Make the folder for 2027"),
+            "FOLDER_TWICE": ("more than one folder for 2027", "Next: Keep one folder for 2027"),
+            "FOLDER_READ_ONLY": ("may not add files to the folder for 2027", "Next: Share the folder for 2027"),
+        }
+        for cause, words in says.items():
+            shown = words_of(self.mails[cause]["html"])
+            for text in (*words, "The Tenant Bill for 2027 waits", "Nothing is lost.", "files the bill by itself",
+                         "never uploaded twice"):
+                with self.subTest(cause=cause, text=text):
+                    self.assertIn(text, shown)
+            for text in ("uncertain", "not certain", "never sent again", "Forward this email"):
+                with self.subTest(cause=cause, never=text):
+                    self.assertNotIn(text, shown)
+
+    def test_the_year_comes_from_the_status_and_an_unknown_cause_stays_the_general_email(self) -> None:
+        def drawn(status: str) -> str:
+            (mail,) = draw([row("FAILURE", status_text=status, support_ref="EG_SOMETHING_NEW")])
+            return words_of(mail["html"])
+
+        self.assertIn("The EB Bill for 2031 waits: its folder for 2031", drawn("DRIVE_YEAR_FOLDER_MISSING_2031"))
+        for status in ("DRIVE_YEAR_FOLDER_MISSING", "DRIVE_YEAR_FOLDER_MISSING_27", "DRIVE_YEAR_FOLDER_GONE_2027",
+                       "DRIVE_YEAR_FOLDER_MISSING_2027_X"):
+            with self.subTest(status=status):
+                self.assertIn("EnergyGrid could not finish the EB Bill.", drawn(status))
+
+    def causes_of_drive_verify(self) -> set[str]:
+        verify = REPO_ROOT / "n8n-workflows" / "energygrid_drive_verify.workflow.json"
+        code = {node["name"]: node["parameters"].get("jsCode") for node in json.loads(verify.read_text(encoding="utf-8"))["nodes"]}
+        return set(re.findall(r"notReady\('([A-Z_]+)'\)", code["Pick Year Folder"]))
 
     def test_any_file_name_is_shown_as_it_is_and_never_as_markup(self) -> None:
         names = ["<img src=x onerror=alert(1)>&\"'.pdf", "OCT 2026 - EnergyGrid - EB Bill - MY_OWN_CODE (A_B) x.pdf",
