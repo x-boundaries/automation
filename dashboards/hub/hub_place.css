@@ -94,3 +94,5 @@
   #top, #tabs, #ctrls { position: static !important; } .hub-menu, .hub-heads, .hub-line { display: none !important; }
   #view .scroll > table > thead > tr > th { position: static !important; }
 }
+/* Six page tabs fit side by side on a phone. */
+@media (max-width: 640px) { #top .xbt-tabs { gap: 0; justify-content: space-between; } #top .xbt-tab { padding-inline: 4px; font-size: .8125rem; } #top .xbt-tab:first-child { margin-left: -4px; } }

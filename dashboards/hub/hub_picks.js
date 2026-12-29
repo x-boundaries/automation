@@ -69,7 +69,7 @@
 
   // Home speaks of the whole company, so what its buttons open does too, whatever was picked there or on another page. Only the
   // page that opens starts again: the picks of the others stay.
-  var OPENS = { sales: { page: "sales", sub: "summary" }, report: { page: "report", sub: "" }, checks: { page: "sales", sub: "issues" }, stock: { page: "sales", sub: "top" }, buying: { page: "buying", sub: "speed" } };
+  var OPENS = { sales: { page: "sales", sub: "summary" }, report: { page: "report", sub: "" }, checks: { page: "sales", sub: "issues" }, stock: { page: "sales", sub: "top" }, buying: { page: "buying", sub: "speed" }, inputs: { page: "inputs", sub: "files" } };
   function fromHome(state, top, to) {
     var restart = function (picks, ids) { ids.forEach(function (id) { picks[FILTERS[id][1]] = opensOn(id); }); };
     restart(state, ["channels", "platform"]);
