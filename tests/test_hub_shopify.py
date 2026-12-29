@@ -543,6 +543,33 @@ class NothingTwice(Nights):
         self.assertEqual(state["left"], ["#1001", "#1003"])
         self.assertEqual(tile[0]["cents"], self.in_month("2026-11"), "the fifty is there once")
 
+    def cancels_out(self):
+        """#1030 has a refund taken off twice in October, and in November fifty on no item that comes and goes on one day."""
+        self.only_a_quiet_order()
+        self.sell("#1030", "2026-10-10", (ITEM, 1, 10000), (OTHER, 1, 5000))
+        self.back("#1030", "2026-10-14", OTHER, 5000, twice="2026-10-10")
+        for kind, number, amount in (("CN", "CN-1030B", "-50.00"), ("IV", "DN-1030", "50.00")):
+            self.booked.append(self.row(kind, number, "2026-11-20", "#1030", item_code="NO-ITEM-CODE", item_description="Correction", item_group="", qty="0", cost="0", subtotal=amount))
+        return self.night()
+
+    def test_last_nights_list_waits_when_money_that_cancelled_out_has_changed(self):
+        """Row 216: one of the two amounts is changed. The orders file does not have them, so the order waits for a new check."""
+        self.cancels_out()
+        next(row for row in self.booked if row["doc_no"] == "CN-1030B")["subtotal"] = "-100.00"
+        self.night("2026-12-02", check=False)
+        state, issue = self.hub({"fn": "state"}, {"fn": "issueHtml", "month": "2026-10"}, today="2026-12-02", early=True)
+        self.assertEqual(state["left"], ["#1030"])
+        self.assertIn(">Waits for a new check<", issue["rows"])
+
+    def test_money_that_cancelled_out_puts_nothing_right_in_its_month(self):
+        """The order is to be corrected in October. November has nothing to add, so it does not name the order."""
+        self.cancels_out()
+        state, basis, issue, tile, october = self.hub({"fn": "state"}, {"fn": "basis", "month": "2026-11"}, {"fn": "issue", "month": "2026-11"}, {"fn": "tile", "month": "2026-11"}, {"fn": "issue", "month": "2026-10"})
+        self.assertEqual((state["orders"], state["left"], tile[0]["cents"]), (1, [], self.in_month("2026-11")))
+        self.assertTrue(basis["line"].endswith("nothing to put right here."), basis["line"])
+        self.assertEqual((issue["orders"], issue["reasons"]), ([], []))
+        self.assertEqual([order["number"] for order in october["orders"]], ["#1030"])
+
     def test_a_list_of_a_later_night_adds_no_day_that_the_files_do_not_have(self):
         self.only_a_quiet_order()
         self.shop.order("#1021", "2026-11-19", product(ITEM, 1, 7000))

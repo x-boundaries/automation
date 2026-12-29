@@ -146,7 +146,7 @@ def sales_checks_status(**changes):
     """What scripts/sales_checks_daily.py writes on a normal morning."""
 
     return {"schema": "xb.sales_checks.status.v1", "finished_at": "2026-11-19T05:45:00+08:00", "code": "done", "exit": 0, "list_of": "2026-11-19",
-            "orders": 12, "to_put_right": 9, "new_to_put_right": 0, "not_explained": 0, "new_not_explained": 0, "lines_without_cost": 1, **changes}
+            "no_list_since": None, "orders": 12, "to_put_right": 9, "new_to_put_right": 0, "not_explained": 0, "new_not_explained": 0, "lines_without_cost": 1, **changes}
 
 
 def courier_status(**changes):
@@ -1385,7 +1385,8 @@ class SalesChecksTests(unittest.TestCase):
     def test_each_thing_that_is_wrong(self):
         for changes, verdict, reasons, detail, count in (
                 ({"code": "does_not_add_up", "exit": 1, "list_of": "2026-11-18"}, "WARN", ["run_failed"], "does_not_add_up", 0),
-                ({"code": "key_missing", "exit": 1, "list_of": None, "orders": 0}, "WARN", ["run_failed"], "key_missing", None),  # the Hub has no list at all
+                ({"code": "key_missing", "exit": 1, "list_of": None, "no_list_since": "2026-11-16", "orders": 0}, "WARN", ["run_failed"], "key_missing", None),  # the Hub has no list at all
+                ({"code": "key_missing", "exit": 1, "list_of": None, "no_list_since": "2026-11-15", "orders": 0}, "FAIL", ["list_too_old", "run_failed"], "key_missing", None),  # row 215: for more than three days
                 ({"new_not_explained": 2, "not_explained": 5, "new_to_put_right": 4}, "WARN", ["order_not_explained"], None, 2),
                 ({"not_explained": 5}, "OK", [], None, 0),  # seen for a week already
                 ({"code": "shopify_not_reached", "exit": 1, "list_of": "2026-11-16"}, "WARN", ["run_failed"], "shopify_not_reached", 0),
@@ -1397,7 +1398,8 @@ class SalesChecksTests(unittest.TestCase):
     def test_a_file_that_is_not_the_contract_is_no_status(self):
         for bad in (None, [], {}, {**sales_checks_status(), "order": "x"}, *(sales_checks_status(**change) for change in (
                 {"schema": "x"}, {"finished_at": "2026-11-19T05:45:00"}, {"code": "Not done"}, {"code": 1}, {"exit": 9}, {"exit": True}, {"list_of": "2026-02-30"},
-                {"list_of": None}, {"orders": -1}, {"to_put_right": "1"}, {"new_to_put_right": None}, {"new_not_explained": True}, {"lines_without_cost": 1.5}))):
+                {"list_of": None}, {"list_of": None, "no_list_since": "2026-11-15"}, {"code": "key_missing", "exit": 1, "list_of": None},
+                {"code": "key_missing", "exit": 1, "list_of": None, "no_list_since": "2026-02-30"}, {"code": "key_missing", "exit": 1, "no_list_since": "2026-11-15"}, {"orders": -1}, {"to_put_right": "1"}, {"new_to_put_right": None}, {"new_not_explained": True}, {"lines_without_cost": 1.5}))):
             self.assertEqual(self.shown(bad)[:2], ("FAIL", ["status_missing"]), bad)
 
     def test_the_job_writes_what_is_read_here(self):
@@ -1416,6 +1418,21 @@ class SalesChecksTests(unittest.TestCase):
         case.shop.rights = ("read_orders",)
         case.job(expect="shopify_rights_differ")
         self.assertEqual(self.shown(case.status(), now), ("WARN", ["run_failed"], "shopify_rights_differ", 1))
+
+    def test_no_list_for_more_than_three_days_fails(self):
+        """#520 row 215: the finance folder is away night after night, and the job itself runs well up to the copy."""
+
+        sys.path.insert(0, str(ROOT / "tests"))
+        import test_sales_checks_daily as own  # noqa: E402
+
+        case = own.ChecksCase()
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        case.job(expect="done", day="2026-12-20")
+        case.settings["list_file"] = str(case.dir / "gone" / own.checks.LIST_FILE)
+        for day, verdict, reasons in ((21, "WARN", ["run_failed"]), (23, "WARN", ["run_failed"]), (24, "FAIL", ["list_too_old", "run_failed"]), (27, "FAIL", ["list_too_old", "run_failed"])):
+            case.job(expect="list_not_copied", day=f"2026-12-{day}")
+            self.assertEqual(self.shown(case.status(), datetime(2026, 12, day, 7, 30, tzinfo=SGT)), (verdict, reasons, "list_not_copied", None), day)
 
     def test_every_code_of_the_job_can_be_shown(self):
         import sales_checks_daily as checks  # noqa: E402

@@ -2,7 +2,7 @@
 
 Export: [`n8n-workflows/town_council_notice_intake.workflow.json`](../n8n-workflows/town_council_notice_intake.workflow.json), live name `Town Council Notices - Email To Drive`.
 
-**Status (25 Dec 2026):** built, off. This repository copy is inactive and holds no login or private value. Since 25 Dec 2026 n8n holds the version of commit 40112ae (year folders, oldest first, one stopped email does not stop the others, a stored copy is checked before it counts), switched off; a trial with test copies of that version passed the same day. This repository copy is newer (a folder alert names the whole path and keeps the folder name on a line of its own, each new email that stops gets its own alert): the [live update](#live-update-to-this-version) brings n8n to it. n8n's copy has its logins and settings except the parent folder and year path, and refuses to run until those two are filled. Each live step below needs the owner's own OK.
+**Status (29 Dec 2026):** built, off. This repository copy is inactive and holds no login or private value. Since 27 Dec 2026 n8n holds the version of commit 794f90fc, switched off. Of that version only the folder alert was tried in n8n (27 Dec 2026, passed). The full trial with test copies passed on 25 Dec 2026 for the version before it, so [run it again](simba_invoice_intake.md#trial-with-test-copies) before the switch-on. This repository copy is newer in one step, **Build Waiting Alert**: the alert about a folder that is not ready asks for one thing, in its "Next" line. The [live update](#live-update-to-this-version) brings it to n8n. n8n's copy has its logins and settings except the parent folder and year path, and refuses to run until those two are filled. Each live step below needs the owner's own OK.
 
 ## What it does
 
@@ -106,7 +106,7 @@ The workflow looks for the folder just before it stores the bill. If a folder on
 
 1. nothing is stored;
 2. the email gets the label `Automation/Town Council/Waiting for year folder` and nothing else. It stays in the inbox, and no trial copy is sent;
-3. one `WARN` alert says what to do. Its key is `year_folder_<year>_<cause>`, so several bills waiting for one folder give one email.
+3. one `WARN` alert says what to do, once, in its "Next" line. Its key is `year_folder_<year>_<cause>`, so several bills waiting for one folder give one email.
 
 | Cause | What a person does |
 | --- | --- |
@@ -134,13 +134,13 @@ Its own live step, with the owner's OK, while the workflow is switched off. Fold
 
 1. **Look first:** in Drive, note the parent folder, the exact name of each level down to this year's folder, and that the n8n Drive account has Editor access to the parent. If it does not, the folder's owner shares it first.
 2. **Back up** the live `Town Council Notices - Email To Drive` (n8n's local API) and note its sha256.
-3. **Drift check:** compare the backup with the export it was last updated from (commit 40112ae since 25 Dec 2026). Only the settings, credentials, sub-workflow ids and error workflow may differ. Anything else: stop and report.
+3. **Drift check:** compare the backup with the export it was last updated from (commit 794f90fc since 27 Dec 2026). Only the settings, credentials, sub-workflow ids, error workflow and n8n's own `webhookId` may differ. n8n also gives `List Waiting Emails` a `webhookId` of its own when it saves the workflow; that is expected, and nothing uses it. Anything else: stop and report.
 4. **Update** from the merged export, still inactive. Carry over every setting that still exists, the credentials and the sub-workflow ids, and fill `bills_parent_folder_id` and `year_folder_path`. The version n8n holds already has the bindings below, and the newer rules need none. Only an older copy needs them bound now:
    - Gmail credential: `Make Waiting Label`, `Read Labels For Waiting Bill`, `Put On Waiting Label`, `List Labels For Daily Look`, `List Waiting Emails`, `Take Off Waiting Label`.
    - Drive credential: `Open Parent Folder`, `Look For Year Folder`.
    - The `XB Ops Alert Email` id: `Send Waiting Alert`.
-5. **Read back:** the difference from the export is those settings, credentials and ids only, and the workflow is still inactive. In the code of **Build Waiting Alert**, the line after "What to do" is an empty one (`''`).
-6. **Trial** with [test copies](simba_invoice_intake.md#trial-with-test-copies): a test parent folder without the folder of the test notice's year first (the email waits, one alert; in that email nothing follows the folder name), then with it (the notice is filed). The test copy has no daily timer, but its temporary timer hands the same email in again, which goes through the same steps. To see the waiting label come off, let one run start from `Intake Settings` without an email `id`, as the daily look does.
+5. **Read back:** the difference from the export is those settings, credentials and ids and n8n's own `webhookId` (step 3) only, and the workflow is still inactive. In the code of **Build Waiting Alert**, what to do starts with `'Next: '` and the line after it is an empty one (`''`).
+6. **Trial** with [test copies](simba_invoice_intake.md#trial-with-test-copies): a test parent folder without the folder of the test notice's year first (the email waits, one alert; in that email "Next" asks for the folder, nothing follows the folder name, and nothing asks to forward the email), then with it (the notice is filed). The test copy has no daily timer, but its temporary timer hands the same email in again, which goes through the same steps. To see the waiting label come off, let one run start from `Intake Settings` without an email `id`, as the daily look does.
 7. **Put back:** restore the backup from step 2 and read it back. Files already stored stay where they are. File by hand any notice that still waits, and take the waiting label off its email.
 
 ## Failures
@@ -255,7 +255,7 @@ These cannot be proven offline:
 - The first monthly check on the 18th after activation finds that month's notice (or its review note) and ends quietly, with no alert. If activation comes after the 10th, the first check may alert `no_notice_this_month` simply because that month's notice arrived before activation: then confirm it was filed by hand.
 - Checked in a separate n8n 3.6.4 with made-up mail (24 Dec 2026): `$('Node').first()` gives the current email's data, and `Keep PDF With Fingerprint` puts the PDF back after the Crypto step, which leaves the file behind. A made-up notice was filed, labelled and archived; the same notice again, and `Run Again For One Email`, stored nothing new.
 - Checked in a separate n8n 3.6.4 with made-up mail and no network (24 Dec 2026): a notice whose folder was missing waited, with one alert. Nothing was stored while the folder was missing. Once it existed, the next look filed the bill in its own year and took the waiting label off; the same mail again stored nothing new. The rules added since then (oldest first, one stopped email, a copy that could not be checked) are proven offline only, on whole runs with made-up answers.
-- Checked in n8n itself with a test copy of the version of commit 40112ae and a test folder in real Drive (25 Dec 2026): without the year folder the notice waited, with one alert; once the folder was there, the daily look filed it, archived the email and took the waiting label off; the same email again stored nothing. Still to see: the real parent folder opens for the n8n account.
+- Checked in n8n itself with a test copy of the version it held then and a test folder in real Drive (25 Dec 2026): without the year folder the notice waited, with one alert; once the folder was there, the daily look filed it, archived the email and took the waiting label off; the same email again stored nothing. Still to see: the real parent folder opens for the n8n account.
 
 ## Not covered
 
