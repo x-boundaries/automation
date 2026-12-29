@@ -100,8 +100,7 @@ All money is ex-GST Singapore dollars, written `S$12,341` (tiles and the subject
 ### All channels
 
 - **KPI tiles:** All channels, Stores, Online, Online share.
-- **By channel:** MG POS, JBM POS, Shopify, Shopee, Lazada, Other / wholesale and **Total**, for the two weeks and the change. The week columns are headed with their dates, for example `14-20 Dec` and `7-13 Dec`, or `30 Nov-6 Dec` across two months.
-- **Month to date by channel:** the same rows from the 1st of the month the week ends in to that Sunday, for example `Dec to 20th` (`Jan 2027` when the Sunday is the month's last day). A week across two months counts only the new month's days here. **Target** (`Dec target`) and **Of target** come from [the targets](#the-targets); `-` where none is typed. Once a target is typed for the month, a line on top says how much of it is over, for example `6 of 31 days of December are over (19%).`
+- **By channel:** MG POS, JBM POS, Shopify, Shopee, Lazada, Other / wholesale and **Total**, for the two weeks and the change. The week columns are headed with their dates, for example `14 - 20 Dec` and `7 - 13 Dec`, or `30 Nov - 6 Dec` across two months. With the setting `targets` on, **Week target** and **Of target** stand between the two weeks ([the targets](#the-targets)), and a line under the table says how the week target is worked out.
 - **Last 8 weeks** and **Month by month** as Stores / Online / All, both newest first, then **Share of sales this week**.
 
 ### The monthly email
@@ -109,8 +108,7 @@ All money is ex-GST Singapore dollars, written `S$12,341` (tiles and the subject
 All channels for one closed month, for example `All channels Dec 2026: S$12,341 net sales, +8.1%` (made-up figures). Subject: `[ Monthly Sales ] <title>`.
 
 - **KPI tiles:** as the weekly email, against the month before.
-- **By channel:** the weekly rows, for the month, the month before and the change.
-- **Against target:** each channel's net sales with **Target** and **Of target** for that month, from [the targets](#the-targets); `-` where none is typed.
+- **By channel:** the weekly rows, for the month, the month before and the change. With the setting `targets` on, also **Month target** and **Of target** ([the targets](#the-targets)).
 - **Last 12 months** as Stores / Online / All, newest first, with a bar on All and a line saying where the month ranks. AutoCount 2 data begins in Aug 2026, so until the Jul 2027 report it is headed `Month by month since Aug 2026` and shows the months there are. Older AutoCount 1 sales have no channel and are never added in.
 - **By brand:** the 20 largest brands of the month against the month before, the rest in one `Other brands` row with their number, `Not on an item (discounts)` when a document's discount belongs to no product, and **Total**, which equals the By channel total. The brand is the item's brand in AutoCount today, so a corrected brand also moves past months. Items with none are one row, `Brand missing in AutoCount`; AutoCount's Default Item reads `Product not matched in AutoCount` ([Brand](autocount2-automation/sales_margin_runbook.md#brand)). To fit a phone (360 px), this table is in whole dollars, a name in capitals with a word of 9 letters or more is shown in title case, and a change from 100% has no decimal, up to `>999%`.
 - **Also this month:** shown only when one applies: last month's figure changed by S$1.00 or more since its email, marketplace months still provisional, or documents changed in AutoCount after a month was final (those changes are not in the figures).
@@ -122,9 +120,13 @@ Staff type each month's targets on the Sales targets page of the XB Performance 
 - **How they are read:** right before it builds an email, the task asks the n8n workflow **Sales Targets - Read** ([`sales_targets_read.workflow.json`](../n8n-workflows/sales_targets_read.workflow.json)) once for all rows; the weekly and the monthly email of one run share that answer. The workflow only reads. It never asks Google for who saved a row or when, only for those columns' titles.
 - **Which row counts:** the page's own rules (`dashboards/hub/hub_targets.js`; a test runs both on the same made-up Sheet). The newest row of a month and channel counts, `none` means the target was taken away, and a row that is no target is skipped and its Sheet row number goes in the run record (`targets_bad_rows`).
 - **Names:** MG store = MG POS, JBM store = JBM POS, Wholesale and other = Other / wholesale.
-- **Two channels with one target** (`MG store + Shopify`, `Shopee + Lazada`): a row of its own above the Total, with their sales added up.
+- **Month target:** as typed for that month.
+- **Week target:** each month's target shared evenly over its days: target x days of the week in that month / days of the month. A week across two months adds both parts. Example (made up): 3,100 for December and 6,200 for January give the week of 28 Dec to 3 Jan 4 x 100 + 3 x 200 = 1,000. A month in it without a target leaves the week at `-`.
+- **Two channels with one target** (`MG store + Shopify`, `Shopee + Lazada`): a row of its own above the Total, with their sales added up. When a week's other month has a target for each of the two instead, that row adds those up.
 - **Total:** has a target only when every channel has one, its own or together with another. It then counts a together target instead of the two.
-- **Of target:** net sales / target, one decimal. `-` when there is no target or it is 0. A target is shown without cents when it has none.
+- **Of target:** net sales / target, one decimal, worked out from the exact target and not from the rounded one shown. `-` when there is no target or it is 0.
+- **Whole dollars:** with the two target columns, By channel is in whole dollars, a change from 100% has no decimal, and the monthly email heads its months `Dec` and `Nov` without the year. Six columns fit a phone (360 px) only that way, up to S$999,999 in a column. The headline has the total to the cent.
+- **Setting off:** no target columns, and By channel is in dollars and cents.
 - **When the Sheet cannot be read:** two tries, at most about a minute, then every target shows `-` and the email says `The sales targets could not be read this time, so the target columns show "-".` The reason is in the run's summary and record under `sources` ([table](#the-targets-could-not-be-read)). It never holds an email.
 
 ### Shopee and Lazada from SiteGiant
@@ -176,7 +178,7 @@ Every weekly email (and the monthly one, with its month in place of the week) is
 | Shopify: Gross / Discounts / Adjustments / Other invoice lines / Refunds | Invoice product lines with quantity above 0 / invoice discount lines not in `shopify_adjustment_item_codes` / those that are / invoice product lines with quantity 0 or below / all credit-note lines |
 | Shipping (Shopify), Platform fees (marketplace) | The channel's fee lines; never sales |
 | Change | (this - prior) / prior, 1 decimal. A change that rounds to zero is `0.0%`, with no sign. Prior 0 and this above 0: "new"; otherwise no base: "-". Two negative figures compare by size. KPI pills: `+ new`, `= flat` (within 1%) |
-| Month to date | Net sales dated from the 1st of the month the week ends in to that Sunday; the Total equals that month's row in Month by month |
+| Current month in Month by month | Net sales dated from the 1st of the month the week ends in to that Sunday, for example `Dec (to 20th)`; `Jan 2027` when the Sunday is the month's last day |
 | Prior week, prior month | From the same (today's) files, so late documents count in both |
 | Restated | When last week's figure for that email differs by S$1.00 or more from what was sent last week (state file), one line under "Also this week" says so |
 | Stores: returns and exchanges | Net sales are after till discounts and returns. A return counts on the day it is processed; an exchange shows the returned item under Returns and the new item under Sales |
@@ -196,6 +198,7 @@ Every weekly email (and the monthly one, with its month in place of the week) is
 5. **One email (owner decided, 22 Dec 2026):** only All channels is sent; the four channel emails are switched off, not deleted.
 6. **Monthly email (owner decided, 22 Dec 2026):** a separate monthly All channels email with 12 months and a brand breakdown; every new email goes to the owner first.
 7. **Shopee and Lazada (default, off until its live step):** the emails count them from SiteGiant, like the Hub, so the share of the target is the same in both.
+8. **Targets in the By channel table (owner decided, 29 Dec 2026):** the week's target in the weekly email, the month's in the monthly one, and no table of their own. Default until the owner says otherwise: the week target is the month's, shared evenly over its days.
 
 ## Shopify reconciliation (offline, private)
 
@@ -270,11 +273,12 @@ n8n first, so it accepts the monthly event before the task can post one. Each st
 
 ### Targets and SiteGiant: live steps
 
-Each step needs its own owner OK. Not on a Monday between 08:30 and 12:30. T1 changes no email. T2 only turns **Month by month** in the weekly email, so that the newest month is on top; it does not need T1 or T3.
+Each step needs its own owner OK. Not on a Monday between 08:30 and 12:30. T1 and T1b change no email. T2 takes the table **Month to date by channel** out of the weekly email and **Against target** out of the monthly one, writes week dates as `21 - 27 Dec`, and turns **Month by month** in the weekly email, so that the newest month is on top; it does not need T1, T1b or T3.
 
 1. **T1, the reader:** make an import copy of `sales_targets_read.workflow.json` outside the clone, as its Setup note says: a new private webhook path and the ID of the targets Sheet. Import it inactive. In n8n, bind a new Header Auth credential on `Sales Targets Webhook` (name `X-XB-Sales-Targets`, a new secret, also saved as its own entry in Windows Credential Manager, compared by hash only) and the Google Sheets OAuth2 credential of an account that can open the Sheet on `Read Targets Sheet`. Read back (MCP off, both save-data settings `none`), publish and wait until the webhook answers.
-2. **T2, the task:** move it to a pinned clone of the merge commit ("Moving the task to a new version" above). `check` prints the same kinds as before and no `sources`. Before T3 the clone must have `autocount_lines` in `scripts/marketplace_order_sales.py` (a later voucher comes off its items). The nightly sales job on the AutoCount VM needs the same merge commit ([sales extract runbook](autocount2-automation/sales_extract_runbook.md)): it gives an order the number of any of its documents, for the Hub and the emails alike. The two moves can go in either order.
-3. **T3, the settings:** back up the settings file (sha256), then add
+2. **T1b, the two senders, before T3:** a table with targets has 6 columns, and the senders refused more than 4 until this version. Update **XB Accounts Notice Email** (`accounts_notice_email.workflow.json`) and **Sales Reports - Send** (`sales_weekly_send.workflow.json`) from the same merge commit as T2, with a backup and a read-back. An old copy of either one refuses the whole email (`SALES_REPORT` or `NOTICE_REPORT_LIMIT`); it never sends a cut table. With `targets` on, that means no sales email on Monday: the task tries again until 12:00 and ends with an error. No alert comes that day; the daily health email of Tuesday 07:30 names "Weekly sales report". Nothing is lost: update the two workflows, then start the late run through the task ([Failure and recovery](#failure-and-recovery)). The four other workflows with the same check (`ops_alert_email`, `ac2_arap_weekly_summary`, `accounts_reminder`, `stock_issues_monthly_send`) send no table that wide and can wait for their next update.
+3. **T2, the task:** move it to a pinned clone of the merge commit ("Moving the task to a new version" above). `check` prints the same kinds as before and no `sources`. Before T3 the clone must have `autocount_lines` in `scripts/marketplace_order_sales.py` (a later voucher comes off its items). The nightly sales job on the AutoCount VM needs the same merge commit ([sales extract runbook](autocount2-automation/sales_extract_runbook.md)): it gives an order the number of any of its documents, for the Hub and the emails alike. The two moves can go in either order.
+4. **T3, the settings:** back up the settings file (sha256), then add
 
    ```json
    "marketplace_from_sitegiant": true,
@@ -287,8 +291,8 @@ Each step needs its own owner OK. Not on a Monday between 08:30 and 12:30. T1 ch
    ```
 
    Then `check-settings`, and `check --config <settings file> --write-event <private file>`: it prints `"sources": {"shopee_lazada": "sitegiant", "targets": "read"}` and posts nothing. Compare the built report with the Hub: Shopee and Lazada of the last full month, and one typed target with its share.
-4. **T4, the next Monday email:** read it. The first one may say that last week's figure was revised: last week's email still had AutoCount's figure.
-5. **T5, the Hub:** its Sales targets page still says that the emails count Shopee and Lazada from AutoCount (`EMAILS` in `dashboards/hub/hub_targets.js`). Change that line and publish the Hub again.
+5. **T4, the next Monday email:** read it. The first one may say that last week's figure was revised: last week's email still had AutoCount's figure.
+6. **T5, the Hub:** its Sales targets page still says that the emails count Shopee and Lazada from AutoCount (`EMAILS` in `dashboards/hub/hub_targets.js`). Change that line and publish the Hub again.
 
 **Undo:** take out one key or both, or put the settings backup back; the next email is as before. **Before** moving the task to an older clone, take both keys out: the old clone refuses them (`settings_keys`) and no email would go. The state file works both ways. The reader can stay or be unpublished.
 
