@@ -1751,12 +1751,14 @@ class PosterResultIntoRealSyncTests(poster_tests.PosterCase):
         contents = {files[0]["id"]: poster_tests.approved(), files[1]["id"]: result}
         return SyncRound([row], files, contents, now_ms=now_ms)
 
-    def quarter(self, row: dict, settings, cut: bool = False) -> SyncRound:
-        """A quarter of an hour later the poster runs, with its copy of the approved file whole or cut short, and five
+    def quarter(self, row: dict, settings, cut: bool = False, gone: bool = False) -> SyncRound:
+        """A quarter of an hour later the poster runs, with its copy of the approved file whole, cut short or gone, and five
         minutes after it Sync, for which Drive has the file whole. `row` takes what Sync writes."""
         self.now += dt.timedelta(minutes=15)
         file = self.tmp / "queue" / "approved" / (self.ROW + ".json")
         file.write_text(json.dumps(poster_tests.approved())[:100 if cut else None], encoding="utf-8")
+        if gone:
+            file.unlink()
         self.run_poster(settings)
         said = self.sync(row, self.result(), int(self.now.timestamp() * 1000) + 5 * MINUTE)
         row.update(said.update(self.ROW) or {})
@@ -1935,6 +1937,34 @@ class PosterResultIntoRealSyncTests(poster_tests.PosterCase):
             self.assertEqual((alerts, "HELD"), (said.codes(), row["status"]))
             self.assertTrue(row["note"].startswith(start) and row["note"].endswith(sent_with), row["note"])
             self.assertEqual(1, row["note"].count("It was sent with"))
+
+    def test_a_row_stays_held_when_its_unreadable_file_is_then_gone_from_the_posters_folder(self) -> None:
+        # #197 row 188: the row went back to "Approved: the poster picks it up on its next run.", with no further alert.
+        for before in ("first file", "refused under an earlier tick", "stopped in the middle of the post"):
+            with self.subTest(before=before):
+                self.setUp()
+                row = self.approved_row()
+                if before == "refused under an earlier tick":
+                    self.bridge.mode = "refused"
+                    self.put(poster_tests.approved(approved_at="2027-01-08T09:00:00+08:00"))
+                    self.run_poster(self.posting())
+                elif before == "stopped in the middle of the post":
+                    self.bridge.mode = "killed_before_save"
+                    self.put(poster_tests.approved())
+                    with self.assertRaises(KeyboardInterrupt):
+                        self.run_poster(self.posting())
+                    self.now += dt.timedelta(minutes=15)
+                self.bridge.mode = "ok"
+                file = self.tmp / "queue" / "approved" / (self.ROW + ".json")
+                file.write_text(json.dumps(poster_tests.approved())[:100], encoding="utf-8")
+                self.run_poster(self.posting())  # one bad moment
+                told = [self.quarter(row, self.posting(), cut=True).codes()]
+                for _ in range(4):
+                    told.append(self.quarter(row, self.posting(), gone=True).codes())
+                    self.assertEqual(("HELD", self.UNREAD), (row["status"], row["note"]))
+                self.assertEqual([["AP_APPROVED_FILE_UNREADABLE"], [], [], [], []], told)  # one alert for the bill
+                self.assertEqual([], self.quarter(row, self.posting()).codes())
+                self.assertEqual(("POSTED", 1), (row["status"], len(self.book.pis)))
 
     def test_a_post_is_copied_with_its_pi_number(self) -> None:
         self.put(poster_tests.approved())

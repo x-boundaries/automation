@@ -1505,6 +1505,57 @@ class RealPosterTests(HandOverCase):
         self.assertSays(world, "POSTED")
         self.assertEqual(2, len(self.case.bridge.posts))
 
+    def test_a_bill_stays_held_when_its_unreadable_file_is_then_gone_from_the_posters_folder(self) -> None:
+        # #197 row 188: a second tick went back to "Approved and sent" while nothing could be posted.
+        unread = "the poster cannot read the file of this approval. It is tried again by itself"
+        for before in ("first file", "refused under an earlier tick", "stopped in the middle of the post"):
+            for ends in ("reads again", "taken back"):
+                with self.subTest(before=before, ends=ends):
+                    self.case.doCleanups()
+                    self.setUp()
+                    world = self.bill()
+                    if before == "refused under an earlier tick":
+                        self.case.bridge.mode = "refused"
+                        self.go(world)
+                        self.check(world)
+                        world.fill(approve=False)
+                        self.check(world)
+                        world.approve()
+                        self.check(world)
+                    elif before == "stopped in the middle of the post":
+                        self.case.bridge.mode = "killed_before_save"
+                        with self.assertRaises(KeyboardInterrupt):
+                            self.go(world)
+                        self.check(world)
+                    self.case.bridge.mode = "ok"
+                    whole = self.content(world)
+                    with mock.patch.object(self, "content", lambda _world, kind="approved": whole[:200] if kind == "approved" else None):
+                        for _ in range(3):
+                            self.go(world)
+                            self.check(world)
+                    self.assertSays(world, "HELD", unread)
+                    (self.case.tmp / "queue" / "approved" / (world.rows()[0]["row_id"] + ".json")).unlink()
+                    with mock.patch.object(self, "content", lambda _world, kind="approved": None):
+                        for _ in range(3):
+                            self.go(world)
+                            self.check(world)
+                            self.assertSays(world, "HELD", unread)
+                    if ends == "taken back":
+                        world.fill(approve=False)
+                        self.check(world)
+                        self.assertSays(world, "WITHDRAWN")
+                        self.assertEqual("approval_withdrawn", self.go(world)["reason"])
+                        self.check(world)
+                        self.assertSays(world, "WITHDRAWN")
+                        self.assertEqual({}, self.case.book.pis)
+                        world.approve()
+                        self.check(world)
+                        self.assertSays(world, "SENT", "Approved and sent.")
+                    self.assertEqual("POSTED", self.go(world)["status"])
+                    self.check(world)
+                    self.assertSays(world, "POSTED")
+                    self.assertEqual(1, len(self.case.book.pis))
+
     def test_a_bill_refused_for_good_keeps_that_answer_when_its_file_is_damaged_later(self) -> None:
         # #197 row 189: "No new tick is needed" would be wrong, because the poster never tries this tick again.
         world = self.bill()
