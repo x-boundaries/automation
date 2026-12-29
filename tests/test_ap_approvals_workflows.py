@@ -503,6 +503,11 @@ class ExportShapeTests(unittest.TestCase):
         self.assertEqual({"rule": {"interval": [{"field": "hours", "triggerAtMinute": 45}]}}, lists)
 
 
+# What Add Row and Sync say about a consignment invoice whose number AutoCount cannot hold (#197 row 162).
+NUMBER_TOO_LONG = ("the supplier invoice number has more than 30 characters, the most AutoCount takes, so the poster can never post it."
+                   " Ask accounts to key this bill into AutoCount by hand, then ask the automation owner to drop this row.")
+
+
 class AddRowTests(unittest.TestCase):
     def test_a_match_becomes_a_waiting_row_and_a_pending_file_the_poster_accepts(self) -> None:
         (item,) = out(ADD, "Validate Row Request", [row_request()],
@@ -528,6 +533,18 @@ class AddRowTests(unittest.TestCase):
         self.assertEqual(("WAITING", False, False, "", ""), (row["status"], row["approve"], row["undo"], row["ac2_doc_no"], row["note"]))
         self.assertEqual("318.50", row["total"])
         self.assertNotIn("lines", json.dumps(row))
+
+    def test_a_number_over_30_characters_is_marked_before_anyone_ticks_it(self) -> None:
+        """#197 row 162: AutoCount takes 30 characters, so accounts key such a bill by hand."""
+        for length in (30, 31, 40):
+            with self.subTest(length=length):
+                request = row_request(invoice_no="N" * length)
+                (item,) = out(ADD, "Validate Row Request", [], {"Approval Settings": [ADD_SETTINGS], "When Called By Another Workflow": [request]})
+                assert_poster_accepts_payload(self, json.loads(item["pending_content"])["payload"])
+                (found,) = out(ADD, "Find Existing Row", [batch([])], {"Validate Row Request": [item]})
+                written = dict(zip(HEADERS, found["row_values"]))
+                want = ("number_too_long", "Do not approve: " + NUMBER_TOO_LONG) if length > 30 else ("", "")
+                self.assertEqual(("WAITING", False, *want), tuple(written[k] for k in ("status", "approve", "check_flags", "note")))
 
     def test_no_due_date_leaves_it_out_of_the_payload(self) -> None:
         (item,) = out(ADD, "Validate Row Request", [], {"Approval Settings": [ADD_SETTINGS],
@@ -880,6 +897,9 @@ class SyncTests(unittest.TestCase):
                       " supplier invoice number, so it cannot be posted again under the same number. Ask accounts to key it into"
                       " AutoCount by hand with a suffix on the supplier invoice number (for example -R1), then ask the automation"
                       " owner to drop this row.")),
+            # #197 row 162: the number never gets shorter, so the note never promises a post
+            ("HELD", {"reason": "invoice_no_too_long,supplier_not_mapped", "retry": "auto"},
+             ("HELD", "", "Held (invoice_no_too_long,supplier_not_mapped): " + NUMBER_TOO_LONG)),
             # G2 #444 F1: AutoCount or the bridge refused it, so the poster never tries this approval again
             ("HELD", {"reason": "ac2_refused_other", "retry": "new_tick"},
              ("HELD", "", "Not posted (ac2_refused_other): the poster does not try this approval again by itself. Fix the cause"
@@ -1681,6 +1701,27 @@ class PosterResultIntoRealSyncTests(poster_tests.PosterCase):
         note = held.update(self.ROW)["note"]
         self.assertTrue(note.startswith("Held (invoice_date_in_future): the poster tries it again on every run"), note)
         self.assertEqual("0 posted, 1 held, 0 not posted, 0 cancelled, 0 dry run", self.notice(note)["short"])
+
+    def test_a_number_autocount_cannot_hold_says_that_accounts_key_the_bill(self) -> None:
+        body = poster_tests.payload(invoice_no="N" * 31)
+        self.put(poster_tests.approved(body=body))
+        self.run_poster(self.posting())
+        held = self.sync(self.approved_row(), self.result())
+        self.assertEqual(("HELD", "Held (invoice_no_too_long): " + NUMBER_TOO_LONG),
+                         tuple(held.update(self.ROW)[k] for k in ("status", "note")))
+        self.assertEqual([], held.codes())
+
+    def test_an_approved_file_cut_short_for_a_run_keeps_the_first_reason_and_raises_no_alert(self) -> None:
+        # #197 row 161: the answer then named no tick, so Sync never copied the first reason (AP_RESULT_KEY_MISMATCH).
+        self.put(poster_tests.approved())
+        self.bridge.mode = "refused"
+        self.run_poster(self.posting())
+        file = self.tmp / "queue" / "approved" / (self.ROW + ".json")
+        file.write_text(file.read_text(encoding="utf-8")[:100], encoding="utf-8")
+        self.run_poster(self.posting())
+        held = self.sync(self.approved_row(), self.result())
+        self.assertEqual([], held.codes())
+        self.assertTrue(held.update(self.ROW)["note"].startswith("Not posted (ac2_refused_duplicate): "))
 
     def test_a_post_is_copied_with_its_pi_number(self) -> None:
         self.put(poster_tests.approved())

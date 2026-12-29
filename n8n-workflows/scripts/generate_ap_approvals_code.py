@@ -22,7 +22,7 @@ SOURCE = ROOT / "n8n-workflows" / "shared" / "xb_ap_approvals.js"
 # workflow file -> {Code node name: [block names, in the order they appear in the node]}
 TARGETS = {
     "ap_approvals_add_row.workflow.json": {
-        "Validate Row Request": ["sheet", "hash", "supplier"],
+        "Validate Row Request": ["sheet", "long-number", "hash", "supplier"],
         "Find Existing Row": ["sheet", "supplier"],
         "Compare Pending File": ["hash"],
     },
@@ -31,7 +31,7 @@ TARGETS = {
     },
     "ap_approvals_sync.workflow.json": {
         "Plan Sync": ["sheet", "supplier"],
-        "Decide Changes": ["sheet", "hash", "supplier"],
+        "Decide Changes": ["sheet", "long-number", "hash", "supplier"],
         "Check Sheet Updated": ["sheet"],
     },
     "ap_approvals_daily_notices.workflow.json": {
