@@ -789,19 +789,22 @@ class ReturnStatusTest(SalesCase):
             self.assertEqual(self.month_row(platform)["Orders not final"], str(len(not_final)))
 
     def test_a_closed_rejected_or_cancelled_return_leaves_the_sale(self):
-        for platform, status in (("Shopee", "CANCELLED"), ("Lazada", "REFUND_REJECT"), ("Lazada", "REQUEST_CANCEL")):
+        for platform, status in (("Shopee", "CANCELLED"), ("Lazada", "REFUND_REJECT"), ("Lazada", "RETURN_REJECT"), ("Lazada", "REQUEST_CANCEL")):
             self.check(platform, status, ("equal", "100.00", "0.00"), {})
         self.check("Shopee", "CLOSED", ("equal", "100.00", "0.00"), {ClosedReturnTest.CLOSED: ("still in", 1, "100.00")})
 
     def test_an_undecided_return_leaves_the_sale_and_keeps_the_order_open(self):
         still_in = {self.UNDECIDED: ("still in", 1, "50.00")}
-        for platform, status in (("Shopee", "PROCESSING"), ("Lazada", "REQUEST_INITIATE"), ("Lazada", "SELLER_AGREE_RETURN"), ("Lazada", "BUYER_RETURN_ITEM")):
+        for platform, status in (("Shopee", "REQUESTED"), ("Shopee", "PROCESSING"), ("Shopee", "JUDGING"), ("Shopee", "SELLER_DISPUTE"),
+                                 ("Lazada", "REQUEST_INITIATE"), ("Lazada", "SELLER_AGREE_RETURN"), ("Lazada", "SELLER_AGREE_REFUND"),
+                                 ("Lazada", "SELLER_REJECT_RETURN"), ("Lazada", "SELLER_REJECT_REFUND"), ("Lazada", "BUYER_RETURN_ITEM")):
             self.check(platform, status, ("equal", "100.00", "0.00"), still_in)
             self.assertIn("a return is not decided yet, still in net sales 50.00", self.sale(getattr(self, platform.upper()))["Note"])
             self.assertIn(f"1 order not final: {self.UNDECIDED}", self.stdout)
 
     def test_lazadas_report_settles_a_return_whatever_the_list_says(self):
-        for status in ("REFUND_PENDING", "REFUND_SUCCESS", "BUYER_RETURN_ITEM", "SELLER_AGREE_RETURN", "REQUEST_INITIATE"):
+        for status in ("REFUND_PENDING", "REFUND_SUCCESS", "BUYER_RETURN_ITEM", "SELLER_AGREE_RETURN", "SELLER_AGREE_REFUND", "SELLER_REJECT_RETURN",
+                       "SELLER_REJECT_REFUND", "REQUEST_INITIATE"):
             self.check("Lazada", status, ("return not booked", "50.00", "-50.00"), {}, back=-5450)
 
     def test_lazadas_list_alone_takes_nothing_off(self):
@@ -2690,7 +2693,7 @@ class ReaderTest(SalesCase):
     def test_an_unknown_return_status_channel_or_number_of_units_stops_the_run(self):
         self.shopee_sold("2611FAKE000001", 10900)
         row = self.came_back("2611FAKE000001", "SKU-A")
-        for column, value, text in (("Return Order Status", "JUDGING", "unknown return status 'JUDGING' on Shopee"),
+        for column, value, text in (("Return Order Status", "NEVER_SEEN", "unknown return status 'NEVER_SEEN' on Shopee; find out if the sale is given back"),
                                     ("Return Order Status", "REFUND_SUCCESS", "unknown return status 'REFUND_SUCCESS' on Shopee"),
                                     ("Return Order Status", "REQUEST_INITIATE", "unknown return status 'REQUEST_INITIATE' on Shopee"), ("Channel", "Elsewhere", "unknown channel"),
                                     ("Returned Quantity", "1.5", "not a number of units"), ("iSKU", "", "iSKU is empty")):
@@ -2706,8 +2709,11 @@ class ReaderTest(SalesCase):
 
     def test_a_status_of_the_other_platform_stops_the_run(self):
         self.lazada_row("900000000001", price=10900)
-        self.came_back("900000000001", "SKU-A", platform="Lazada", status="ACCEPTED")
-        self.stops("unknown return status 'ACCEPTED' on Lazada")
+        row = self.came_back("900000000001", "SKU-A", platform="Lazada")
+        for status in ("ACCEPTED", "JUDGING", "NEVER_SEEN"):
+            with self.subTest(status=status):
+                row["Return Order Status"] = status
+                self.stops(f"unknown return status '{status}' on Lazada")
 
     def test_the_same_order_in_two_files(self):
         self.shopee_sold("2611FAKE000001", 10900)

@@ -457,14 +457,17 @@ None of these rules makes a credit note or suggests one.
 | --- | --- | --- |
 | `ACCEPTED` | Shopee | Given back |
 | `REFUND_SUCCESS`, `REFUND_PENDING` | Lazada | Given back for the returned items, once the payment report shows it |
-| `REQUEST_INITIATE`, `BUYER_RETURN_ITEM`, `SELLER_AGREE_RETURN` | Lazada | Undecided: the buyer has only just asked, or the return is on its way. The order stays Provisional. Given back once the payment report has taken back the price of those items |
-| `PROCESSING` | Shopee | Undecided, unless nothing is left of the sale |
+| `REQUEST_INITIATE`, `BUYER_RETURN_ITEM`, `SELLER_AGREE_RETURN`, `SELLER_AGREE_REFUND` | Lazada | Undecided: the buyer has only just asked, the return is on its way, or the refund has not started. The order stays Provisional. Given back once the payment report has taken back the price of those items |
+| `SELLER_REJECT_RETURN`, `SELLER_REJECT_REFUND` | Lazada | Undecided in the same way: we said no, but the buyer can still change the request or dispute it |
+| `REQUESTED`, `PROCESSING` | Shopee | Undecided, unless nothing is left of the sale: the buyer has asked, or the return is on its way |
+| `JUDGING`, `SELLER_DISPUTE` | Shopee | Undecided in the same way: the return is disputed and Shopee still has to decide |
 | `CANCELLED` | Shopee | The sale stands |
 | `CLOSED` | Shopee | **Proves nothing.** Shopee took money back for a return that the list calls closed, and SiteGiant does not show it. The sale stays in net sales and the order stays Provisional, with all that is left of it in `not_final.csv`, until [Shopee's own files](#shopees-own-files-an-extra-check) go past its return time |
-| `REFUND_REJECT`, `REQUEST_CANCEL` | Lazada | The sale stands, for that return only |
+| `REFUND_REJECT`, `RETURN_REJECT`, `REQUEST_CANCEL` | Lazada | The sale stands, for that return only |
 
 - **Shopee's payment report cannot decide alone.** It leaves out refunds after the payout, so a refund of 0 there proves nothing.
 - **Several returns on one order** are looked at one by one. A rejected return does not cancel the next one.
+- **Where the words come from:** the return flow charts in [Shopee's](https://open.shopee.com/developer-guide/227) and [Lazada's](https://open.lazada.com/apps/doc/doc?nodeId=45496&docId=121371) own developer guides, read on 29 December 2026. The table has every status in them. Lazada's [message service](https://open.lazada.com/apps/doc/doc?nodeId=29537&docId=120232) has more words, such as `RTM_INIT`. They are left out, because the return list has not shown them.
 - **Any other status stops the run**, and so does a known one on the other platform.
 
 ### Reasons
@@ -494,7 +497,7 @@ An order with several causes is named after its return, and the note lists each 
 
 ### When it stops
 
-- **Unknown column, return status or channel:** SiteGiant changed the export. Find out what it holds, then add it in `scripts/marketplace_sitegiant.py`. For a return status, look at a few orders that have it. A new Lazada fee name goes into `scripts/marketplace_statements.py`, which both checks use.
+- **Unknown column, return status or channel:** SiteGiant changed the export. Find out what it holds, then add it in `scripts/marketplace_sitegiant.py`. For a return status, look it up in the [platform's own guide](#what-a-return-status-means) and look at a few orders that have it. A new Lazada fee name goes into `scripts/marketplace_statements.py`, which both checks use.
 - **An amount that `was never seen there`:** a column that was always 0 now has money, or a charge became a credit. It changes the payout, so a person must find out what it is.
 - **`the payment report has no order for <days>`:** more than 3 days in a row without an order. Export the whole month.
 - **`the return list lacks <n> Shopee refunds of <month>`:** the payment report has refunds that the list does not. So the list is incomplete, and refunds after the payout, which only the list shows, are missing too. Press Sync and export the whole list again.
