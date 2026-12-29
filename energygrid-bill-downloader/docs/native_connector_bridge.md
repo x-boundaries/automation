@@ -31,8 +31,9 @@ the state (`<state>.notifications.sqlite`).
   sends a notification about itself.
   - SUCCESS: once per invoice when its Drive upload is VERIFIED; the body carries the Drive link built
     from the Core receipt (`https://drive.google.com/file/d/<id>/view`).
-  - FAILURE: once per incident: a Drive intent in HOLD or UNKNOWN (once per intent and state), or a failed
-    acquisition (once until the stream acquires successfully again; a later failure is a new incident).
+  - FAILURE: once per incident: a Drive intent in HOLD or UNKNOWN (once per intent and state; a bill held
+    again after a `hold-release` is a new incident), or a failed acquisition (once until the stream acquires
+    successfully again; a later failure is a new incident).
     The body holds only the stream, a status word and the closed `EG_` support reference.
   - The email never carries the PDF.
 
@@ -88,7 +89,7 @@ resolves it (late receipt).
 - **Effect ceilings (P-4).** `effect_ceiling` keeps its lifetime UAT meaning by default.
   - **Opt-in shape:** `{"mode": "PER_PERIOD", "period_days": 1..31, "drive_uploads": 0..20, "gmail_sends": 0..20}`. It counts per UTC bucket of `period_days` whole days from the Unix epoch, so no time zone, DST or wall-clock reset moves the boundary.
   - **What counts:** **sealed** actions, including any whose outcome is UNKNOWN or REJECTED. Drive counts come from the v4 dispatch table. Gmail counts come from an append-only seal ledger; an older seal with no ledger time counts unless it is provably earlier.
-  - **Drive cap reached:** the held-back stream reports BLOCKED with `EG_NATIVE_EFFECT_CEILING_REACHED`, and the owner gets at most one `DRIVE_CEILING_REACHED` notification per stream per period.
+  - **Drive cap reached:** the held-back stream reports BLOCKED with `EG_NATIVE_EFFECT_CEILING_REACHED`, and the owner gets at most one `DRIVE_CEILING_REACHED` notification per stream per period. This includes a bill that already had its attempt in the same run.
   - **Gmail cap reached:** reported in `status.ceiling` only, never by email.
   - **Limits:** no production limit is chosen in this repository.
 - **Hash provenance (H-3).** A Drive receipt's `provider_sha256` must equal the Core hash for VERIFIED (v4 trigger), so a Core-owned append-only store (`<state>.provenance.sqlite`) records how that hash was obtained: `LOCAL_MIRROR_SHA256`, from the synced local copy. Beside it, `remote_attestation: GOOGLE_SHA256` says that Google's own SHA-256 matched too. An old row can say `PROVIDER_READBACK_SHA256` (the bytes Drive returned); nothing writes it any more.

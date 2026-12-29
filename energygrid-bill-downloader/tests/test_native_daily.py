@@ -23,7 +23,7 @@ from energygrid_bill_downloader import native_daily as daily
 from energygrid_bill_downloader import native_notify as notify
 from energygrid_bill_downloader.errors import ConfigError, OfflineV4Error
 from energygrid_bill_downloader.native_bridge import NativeRefusal
-from energygrid_bill_downloader.state import StateV4Store
+from energygrid_bill_downloader.state import StateV4Store, switch_hold_recovery_v5
 
 from fixtures.synthetic_n8n import EB, FLAT, READER, TN
 from test_native_bridge import REPO_ROOT, FailingAdapter, NativeBridgeBase, run_cli
@@ -481,6 +481,22 @@ class TurnOrderTests(DailyBase):
         self.assertNotEqual("VERIFIED", seen[-1][0], "the EB bill stays stuck in this case")
         self.assertEqual("VERIFIED", seen[1][1], "the Tenant bill gets its turn on the next day")
 
+    def test_a_bill_held_at_the_next_step_is_told_by_its_own_email_and_the_run_still_reports(self) -> None:
+        """A held bill does not end the run, so holding the report back too would tell the owner twice."""
+        real = bridge.next_step
+
+        def after_the_archived_file_was_damaged(state, cfg, **kwargs):
+            invoice = state.invoices_for_stream(EB)[0]
+            (cfg.archive_root / invoice["archive_relpath"]).write_bytes(b"%PDF-1.4 damaged")
+            return real(state, cfg, **kwargs)
+
+        with mock.patch.object(bridge, "next_step", after_the_archived_file_was_damaged):
+            result = self.run_daily()
+        steps = [(step["step"], step["outcome"]) for step in self.run_json(result, "daily.json")["steps"]]
+        self.assertIn(("next", "HOLD"), steps)
+        self.assertEqual(["HOLD", "VERIFIED"], self.drive_states(), "the other bill is still filed")
+        self.assertEqual((daily.SUBMIT, 1), (result["monitor_report"], len(self.n8n.failures())))
+
     def test_the_second_look_starts_after_the_bill_type_whose_turn_was_last(self) -> None:
         """Both bills are written, and the run ended before it could record either of them."""
         for last, first in ((TN, EB), (EB, TN)):
@@ -501,6 +517,47 @@ class TurnOrderTests(DailyBase):
                     self.host.notify_step(look)
                     look = self.next()
                 self.assertEqual(("DRIVE_RECONCILE_PENDING", first), (look["outcome"], look["stream"]))
+
+
+class HeldAgainTests(DailyBase):
+    """A bill that an operator released by hand (`hold-release`, the mode for a bill never sent to Drive)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.conflict = self.cfg.named_archive_root / "EB Bill" / "SEP 2026 - EnergyGrid - EB Bill - EB Invoice 0002.pdf"
+        self.conflict.parent.mkdir(parents=True)
+        self.conflict.write_bytes(b"another file with the name of this bill")
+        self.run_daily()
+        self.assertEqual((["HOLD", "VERIFIED"], 1), (self.drive_states(), len(self.told())))
+        switch_hold_recovery_v5(self.db, now_ms=self.clock + 1000, history=bridge.switch_history(self.cfg))
+
+    def told(self) -> list[str]:
+        return [mail["subject"] for mail in self.n8n.failures() if "needs attention" in mail["subject"]]
+
+    def release(self) -> None:
+        with StateV4Store(self.db) as state:
+            bridge.hold_release(state, self.cfg, self.intents()[0]["intent_id"], {"mode": "NO_DISPATCH"},
+                                reason_code="NAMED_ARCHIVE_CONFLICT_CLEARED", operator="ops-synthetic",
+                                run_id=bridge.new_run_id(), now_ms=self.clock + 2000)
+
+    def test_a_released_bill_that_is_held_again_is_told_once_after_each_release(self) -> None:
+        for emails in (2, 3):
+            self.release()  # the other file is still there, so the next run holds the bill again
+            for _day in range(2):
+                self.run_daily()
+                self.assertEqual(("HOLD", emails), (self.drive_states()[0], len(self.told())))
+
+    def test_a_released_bill_whose_upload_then_waits_keeps_its_one_email(self) -> None:
+        """The record of a waiting upload keeps its name, so an install never tells the owner a second time."""
+        self.conflict.unlink()
+        self.release()
+        self.n8n.sync_enabled = False
+        for _day in range(3):
+            self.run_daily()
+        self.assertEqual(("UNKNOWN", 2), (self.drive_states()[0], len(self.told())))
+        with notify.NotificationStore(notify.store_path(self.cfg)) as store:
+            keys = [row["dedup_key"] for row in store.rows("status_text='DRIVE_UPLOAD_UNKNOWN'")]
+        self.assertEqual([f"INTENT|{self.intents()[0]['intent_id']}|UNKNOWN"], keys)
 
 
 class RemotePolicyTests(DailyBase):
@@ -874,6 +931,19 @@ class LeaseAndCeilingTests(DailyBase):
         self.assertEqual(1, self.dispatches()[0])
         self.assertEqual("BLOCKED", result["status_outcome"])
         self.assertEqual(1, len(self.n8n.failures()), "one DRIVE_CEILING_REACHED notice")
+
+    def test_a_bill_that_waits_when_the_other_one_takes_the_last_upload_is_told_the_same_day(self) -> None:
+        """The EB bill had its attempt and still waits; then the Tenant bill reaches the upload limit."""
+        self.cfg = self.make_config(max_drive_uploads=1)
+        self.cfg.named_archive_root.mkdir()
+        (self.cfg.named_archive_root / "EB Bill").write_text("a file where the folder should be", encoding="utf-8")
+        result = self.run_daily()
+        self.assertEqual(["PENDING", "VERIFIED"], self.drive_states())
+        self.assertEqual((daily.SUBMIT, "BLOCKED"), (result["monitor_report"], result["status_outcome"]))
+        for when in ("the same day", "and not again the next day"):
+            self.assertEqual(["EnergyGrid UAT: EB Bill needs attention - EG_NATIVE_EFFECT_CEILING_REACHED"],
+                             [mail["subject"] for mail in self.n8n.failures()], when)
+            self.run_daily()
 
     def test_deadline_bounds_the_run(self) -> None:
         self.n8n.sync_enabled = False
