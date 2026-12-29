@@ -1277,7 +1277,7 @@ class SalesChecksRules:
 
     schema = "xb.sales_checks.status.v1"
     counts = ("orders", "to_put_right", "new_to_put_right", "not_explained", "new_not_explained", "lines_without_cost")
-    keys = {"schema", "finished_at", "code", "exit", "list_of", *counts}
+    keys = {"schema", "finished_at", "code", "exit", "list_of", "no_list_since", *counts}
     finished_re = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+08:00$")
     code_re = re.compile(r"^[a-z_]{1,40}$")
     # The Performance Hub uses the last good list for three days, then shows AutoCount's own Shopify sales again.
@@ -1293,19 +1293,22 @@ class SalesChecksRules:
             return False
         if not (is_whole(status["exit"], 0, 3) and all(is_whole(status[key], 0, 999999) for key in self.counts)):
             return False
-        if status["list_of"] is None:
-            return status["exit"] != 0  # a run that ended well made a list
+        if (status["list_of"] is None) == (status["no_list_since"] is None):
+            return False  # the Hub has a list, or none since a day
+        if status["list_of"] is None and status["exit"] == 0:
+            return False  # a run that ended well made a list
+        day = status["list_of"] or status["no_list_since"]
         try:
-            return date.fromisoformat(status["list_of"]).isoformat() == status["list_of"]
+            return date.fromisoformat(day).isoformat() == day
         except (TypeError, ValueError):
             return False
 
     def reasons(self, status: Mapping[str, Any], now: datetime) -> tuple[list[str], dict[str, Any]]:
         """The job's own reasons (the reader adds the age reasons). `count` belongs to the first of these that holds: the
         days since the last good list, the new orders nobody can explain, the new orders to put right in AutoCount. It is
-        None when the Performance Hub has no list at all."""
+        None when the Performance Hub has no list at all. Then `no_list_since` says for how long."""
 
-        days = 0 if status["list_of"] is None else (now.astimezone(SGT).date() - date.fromisoformat(status["list_of"])).days
+        days = (now.astimezone(SGT).date() - date.fromisoformat(status["list_of"] or status["no_list_since"])).days
         found = {"list_too_old": days > self.list_days, "run_failed": status["exit"] != 0,
                  "order_not_explained": days <= self.list_days and status["new_not_explained"] > 0}
         count = days if found["list_too_old"] else status["new_not_explained"] if found["order_not_explained"] else status["new_to_put_right"]

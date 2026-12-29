@@ -144,9 +144,14 @@ class FakeAutoCount:
         self.months_with_sales_only = False
 
     def document(self, kind, number, day, order, *lines, channel="shopify", no_item=0):
-        """`lines` are (code, units, net cents, cost cents). `no_item` is money that no item of the document could take:
-        the builder names it in the sales lines, and the order lines have the document without it."""
+        """`lines` are (code, units, net cents, cost cents). `no_item` is money that no item of the document could take, one amount
+        or several: the builder names each in the sales lines, and the order lines have the document without them."""
         self.documents.append({"kind": kind, "number": number, "day": day, "order": order, "channel": channel, "lines": [list(line) for line in lines], "no_item": no_item})
+
+    @staticmethod
+    def on_no_item(document):
+        amounts = document["no_item"]
+        return amounts if isinstance(amounts, tuple) else (amounts,) if amounts else ()
 
     def adjustment(self, order, day, net):
         """The plugin's own line on an invoice. The builder spreads its money over the invoice's items by their size."""
@@ -194,9 +199,9 @@ class FakeAutoCount:
                         writer.writerow({"doc_date": day, "doc_type": "IV", "mp_order_id": order, "channel": "shopify", "item_code": ADJUSTMENT, "kind": "discount",
                                          "subtotal": net / 100, "allocated_discount": -net / 100, "net_subtotal": 0})
                 for d in self.documents:
-                    if d["no_item"] and d["day"][:7] == f"{month:%Y-%m}":
+                    for cents in self.on_no_item(d) if d["day"][:7] == f"{month:%Y-%m}" else ():
                         writer.writerow({"doc_date": d["day"], "doc_type": d["kind"], "doc_no": d["number"], "mp_order_id": d["order"], "channel": d["channel"],
-                                         "item_code": "NO-ITEM-CODE", "kind": "discount", "subtotal": d["no_item"] / 100, "allocated_discount": 0, "net_subtotal": d["no_item"] / 100})
+                                         "item_code": "NO-ITEM-CODE", "kind": "discount", "subtotal": cents / 100, "allocated_discount": 0, "net_subtotal": cents / 100})
                     writer.writerows({"doc_date": d["day"], "doc_type": d["kind"], "doc_no": d["number"], "mp_order_id": d["order"], "channel": d["channel"], "item_code": code,
                                       "kind": "product", "net_subtotal": net / 100} for code, _, net, _ in d["lines"] if d["day"][:7] == f"{month:%Y-%m}")
             names[path.name] = self._sha(path)
@@ -276,7 +281,7 @@ class ChecksCase(unittest.TestCase):
         for d in self.books.documents:
             day = date.fromisoformat(d["day"])
             if d["channel"] == "shopify" and day <= last:
-                days[day] += sum(line[2] for line in d["lines"]) + d["no_item"]
+                days[day] += sum(line[2] for line in d["lines"]) + sum(self.books.on_no_item(d))
         for entry in found["orders"]:
             for line in entry["lines"]:
                 days[FIRST_DAY + timedelta(days=line[0])] += line[3]
@@ -409,6 +414,75 @@ class ReasonsTest(ChecksCase):
             self.checked(day)
             self.assertEqual((self.status()["to_put_right"], self.status()["new_to_put_right"]), (1, new), day)
 
+    def new(self):
+        status = self.status()
+        return status["new_to_put_right"], status["new_not_explained"]
+
+    def test_an_old_order_that_comes_on_the_list_tonight_is_new_for_a_week(self):
+        """Row 212: an invoice of months ago is changed, and another is taken out of AutoCount."""
+        self.sold("#9110", "2026-09-10", ("SKU-A", 1, 10000, 4000))
+        self.sold("#9111", "2026-09-11", ("SKU-A", 1, 10000, 4000))
+        self.assertEqual(self.checked("2026-12-10"), {})
+        next(d for d in self.books.documents if d["order"] == "#9110")["lines"][0][2] = 9000
+        self.books.documents = [d for d in self.books.documents if d["order"] != "#9111"]
+        for day, new in (("2026-12-11", (2, 1)), ("2026-12-12", (2, 1)), ("2026-12-18", (2, 1)), ("2026-12-19", (0, 0))):
+            found = self.checked(day)
+            self.assertEqual((self.new(), self.status()["to_put_right"]), (new, 2), day)
+            self.assertEqual({name: (entry["why"], entry["since"]) for name, entry in found.items()},
+                             {"#9110": (["not_explained"], "2026-12-11"), "#9111": (["never_in_autocount"], "2026-12-11")}, day)
+
+    def test_an_order_that_stood_on_the_list_and_goes_wrong_tonight_is_new(self):
+        """First it adds up and nobody has to do anything; then its credit note is changed; then the check loses the reason."""
+        self.refunded_twice(day="2026-09-10", back="2026-09-14")
+        self.books.document("IV", "DN-9101", "2026-09-20", "#9101", no_item=5000)
+        entry = self.checked("2026-12-10")["#9101"]
+        self.assertEqual((entry["to_put_right"], entry["since"], self.new()), (False, "2026-09-20", (0, 0)))
+        self.books.documents[-1]["no_item"] = 2000
+        entry = self.checked("2026-12-11")["#9101"]
+        self.assertEqual((entry["to_put_right"], entry["since"], self.new()), (True, "2026-12-11", (1, 0)))
+        self.assertEqual((self.checked("2026-12-19")["#9101"]["since"], self.new()), ("2026-12-11", (0, 0)))
+        self.books.take_adjustment_off("#9101")
+        entry = self.checked("2026-12-20")["#9101"]
+        self.assertEqual((entry["why"], entry["since"], self.new()), (["not_explained"], "2026-12-20", (1, 1)))
+
+    def test_an_order_that_is_put_right_in_part_is_not_new_again(self):
+        self.refunded_twice(day="2026-09-10", back="2026-09-14")
+        self.books.document("IV", "DN-9101", "2026-09-20", "#9101", no_item=2000)
+        self.checked("2026-12-10")
+        self.books.documents[-1]["no_item"] = 4000
+        entry = self.checked("2026-12-11")["#9101"]
+        self.assertEqual((entry["to_put_right"], entry["since"], self.new()), (True, "2026-09-20", (0, 0)))
+
+    def test_a_refund_of_this_week_on_an_order_that_stands_on_the_list_is_new(self):
+        self.refunded_twice(day="2026-09-10", back="2026-09-14")
+        self.checked("2026-12-10")
+        self.assertEqual(self.new(), (0, 0))
+        self.shop.event("#9101", "2026-12-12", product("SKU-A", -1, -10000, "RETURN"))
+        self.books.document("CN", "CN-9101B", "2026-12-12", "#9101", ("SKU-A", -1, -10000, -4000))
+        for day, new in (("2026-12-19", (1, 0)), ("2026-12-20", (0, 0))):
+            self.assertEqual((self.checked(day)["#9101"]["since"], self.new()), ("2026-09-14", new), day)
+
+    def test_new_is_what_the_last_good_list_did_not_have(self):
+        """A night without a list in between, and an order that was put right and goes wrong again."""
+        self.sold("#9110", "2026-09-10", ("SKU-A", 1, 10000, 4000))
+        line = self.books.documents[-1]["lines"][0]
+        self.checked("2026-12-10")
+        line[2], self.shop.rights = 9000, ("read_orders",)
+        self.job(expect="shopify_rights_differ", day="2026-12-11")
+        self.shop.rights = RIGHTS
+        self.assertEqual((self.checked("2026-12-12")["#9110"]["since"], self.new()), ("2026-12-12", (1, 1)))
+        line[2] = 10000
+        self.assertEqual(self.checked("2026-12-13"), {})
+        line[2] = 9000
+        self.assertEqual((self.checked("2026-12-22")["#9110"]["since"], self.new()), ("2026-12-22", (1, 1)))
+
+    def test_the_first_list_calls_no_old_order_new(self):
+        """It has nothing to compare with, so the last day of the order itself counts, also for a document without an order number."""
+        self.refunded_twice(day="2026-09-10", back="2026-09-14")
+        self.books.document("IV", "IV-HAND", "2026-12-24", "", ("SKU-A", 1, 12345, 4000))
+        self.assertEqual({name: entry["since"] for name, entry in self.checked().items()}, {"#9101": "2026-09-14", "IV-HAND": "2026-12-24"})
+        self.assertEqual(self.new(), (1, 0))
+
     def test_nine_cents_are_rounding_and_ten_are_not(self):
         for name, off in (("#9111", 9), ("#9112", 10)):
             self.sold(name, "2026-12-10", ("SKU-A", 1, 10000, 4000))
@@ -484,6 +558,36 @@ class ReasonsTest(ChecksCase):
         self.books.document("CN", "CN-9101", "2026-11-14", "#9101", no_item=-700)
         self.books.document("IV", "DN-9101", "2026-11-14", "#9101", no_item=700)
         self.assertNotIn("#9101", self.checked())
+
+    def cancels_out(self, *documents):
+        """#9101 is on the list for its refund. It also has money on no item that cancels out on one day."""
+        self.refunded_twice()
+        for kind, number, cents in documents:
+            self.books.document(kind, number, "2026-11-20", "#9101", no_item=cents)
+        return self.lines(self.checked()["#9101"])
+
+    def test_money_on_no_item_that_cancels_out_keeps_its_line_on_a_listed_order(self):
+        """Row 216: the line tells the Hub that a change of this money cannot be seen in the orders file."""
+        lines = self.cancels_out(("CN", "CN-9101B", -5000), ("IV", "DN-9101", 5000))
+        self.assertEqual(lines[-1], ("2026-11-20", None, 0, 0, 0))
+        self.assertEqual((sum(line[3] for line in lines), self.list()["counts"]["by_reason"]), (5000, {"refund_twice": 1}))
+
+    def test_money_on_no_item_that_cancels_out_on_one_document_keeps_its_line_too(self):
+        self.assertEqual(self.cancels_out(("IV", "DN-9101", (5000, -5000)))[-1], ("2026-11-20", None, 0, 0, 0))
+        self.books.document("IV", "IV-HAND", "2026-11-21", "", ("SKU-A", 1, 10000, 4000), no_item=(700, -700))
+        self.books.document("IV", "IV-NOTHING", "2026-11-21", "", no_item=(700, -700))
+        found = self.checked()
+        self.assertEqual(self.lines(found["IV-HAND"]), [("2026-11-21", None, 0, 0, 0), ("2026-11-21", "SKU-A", -1, -10000, -4000)])
+        self.assertNotIn("IV-NOTHING", found, "it sells nothing")
+
+    def test_a_refund_of_yesterday_is_no_fault_yet_beside_old_money_that_cancels_out(self):
+        self.sold("#9109", "2026-11-10", ("SKU-A", 1, 10000, 4000))
+        self.books.document("CN", "CN-9109", "2026-11-20", "#9109", no_item=-5000)
+        self.books.document("IV", "DN-9109", "2026-11-20", "#9109", no_item=5000)
+        self.shop.event("#9109", "2026-12-26", product("SKU-A", -1, -10000, "RETURN"))
+        entry = self.checked()["#9109"]
+        self.assertEqual((entry["why"], entry["to_put_right"]), (["not_in_autocount_yet"], False))
+        self.assertIn(("2026-11-20", None, 0, 0, 0), self.lines(entry))
 
     def test_a_document_without_an_order_number_that_sells_nothing_is_no_difference(self):
         self.books.document("IV", "IV-EMPTY", "2026-12-12", "")
@@ -975,7 +1079,7 @@ class ListFileTest(ChecksCase):
         self.assertEqual(sorted(found), ["autocount_as_of", "basis", "checked_to", "counts", "data_from", "line_fields", "made_at", "months", "orders", "schema"])
         self.assertEqual((found["schema"], found["data_from"], found["autocount_as_of"]), ("xb.shopify_differences.v1", "2026-08-01", "2026-12-27T02:40:11"))
         self.assertEqual(found["line_fields"], ["day", "item_code", "units", "net_sale", "cost"])
-        self.assertEqual(sorted(found["orders"][0]), ["autocount", "autocount_documents", "autocount_lines", "document", "lines", "order", "shopify", "to_put_right", "why"])
+        self.assertEqual(sorted(found["orders"][0]), ["autocount", "autocount_documents", "autocount_lines", "document", "lines", "order", "shopify", "since", "to_put_right", "why"])
         self.assertEqual(found["months"]["2026-11"], {"autocount": 5000, "reasons": {"refund_twice": 5000}, "rounding_left": 0, "shopify": 10000})
 
     def test_a_copy_that_was_cut_short_is_put_right_by_the_next_run(self):
@@ -1051,6 +1155,30 @@ class ListFileTest(ChecksCase):
         self.job(expect="list_not_copied")
         self.assertFalse((self.dir / "gone").exists())
 
+    def no_list(self):
+        return self.status()["list_of"], self.status()["no_list_since"]
+
+    def test_the_status_says_since_when_the_hub_has_no_list(self):
+        """Row 215: from the day of the last list it had, through every night without one, until it has one again."""
+        self.job(expect="done", day="2026-12-20")
+        self.assertEqual(self.no_list(), ("2026-12-20", None))
+        there, self.settings["list_file"] = self.settings["list_file"], str(self.dir / "gone" / checks.LIST_FILE)
+        for day in range(21, 26):
+            self.job(expect="list_not_copied", day=f"2026-12-{day}")
+            self.assertEqual(self.no_list(), (None, "2026-12-20"), day)
+        self.settings["list_file"] = there
+        self.job(expect="done", day="2026-12-26")
+        self.assertEqual(self.no_list(), ("2026-12-26", None))
+
+    def test_a_hub_that_never_had_a_list_counts_from_the_first_run(self):
+        self.shop.rights = ("read_orders",)
+        for day in ("2026-12-20", "2026-12-21"):
+            self.job(expect="shopify_rights_differ", day=day)
+            self.assertEqual(self.no_list(), (None, "2026-12-20"))
+        (self.dir / "work" / checks.STATUS_FILE).write_text("{", encoding="utf-8")  # nobody can say since when
+        self.job(expect="shopify_rights_differ", day="2026-12-22")
+        self.assertEqual(self.no_list(), (None, "2026-12-22"))
+
     def test_the_first_thing_that_went_wrong_is_named(self):
         self.job(expect="done", day="2026-12-26")
         self.list_file.unlink()
@@ -1059,9 +1187,11 @@ class ListFileTest(ChecksCase):
             self.job(expect="shopify_rights_differ")
 
     def test_a_damaged_copy_of_its_own_is_made_new(self):
+        self.refunded_twice()
         self.job(expect="done", day="2026-12-26")
         own = self.dir / "work" / checks.LIST_FILE
-        for damage in (b"", b"[]", b'{"schema": "xb.shopify_differences.v1"}', b'{"schema": "xb.shopify_differences.v1", "autocount_as_of": "2026-12-26T02:40:11"}'):
+        for damage in (b"", b"[]", b'{"schema": "xb.shopify_differences.v1"}', b'{"schema": "xb.shopify_differences.v1", "autocount_as_of": "2026-12-26T02:40:11"}',
+                       self.list_file.read_bytes().replace(b'"since"', b'"other"')):
             own.write_bytes(damage)
             self.job(expect="done")
             self.assertEqual(own.read_bytes(), self.list_file.read_bytes())
@@ -1098,7 +1228,7 @@ class NothingPrivateTest(ChecksCase):
         for private in ("9101", "9001", "IV-HAND", "SKU", "123.45", "12345", "50.00", "5000", SECRET, CLIENT_ID, TOKEN, str(self.dir)):
             self.assertNotIn(private, seen)
         self.assertEqual(sorted(self.status()), sorted([
-            "schema", "finished_at", "code", "exit", "list_of", "orders", "to_put_right", "new_to_put_right", "not_explained", "new_not_explained", "lines_without_cost"]))
+            "schema", "finished_at", "code", "exit", "list_of", "no_list_since", "orders", "to_put_right", "new_to_put_right", "not_explained", "new_not_explained", "lines_without_cost"]))
 
     def test_a_fault_in_the_program_says_nothing_private(self):
         with mock.patch.object(checks.Comparison, "__init__", side_effect=RuntimeError("#9001 of a buyer")):
