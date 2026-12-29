@@ -638,7 +638,7 @@ The [sales checks](sales_checks.md) start every night at 05:45 on this PC and co
 | A [new order](sales_checks.md#why-an-order-is-on-the-list) that differs and the check does not know why | WARN with the number of such orders |
 | New orders with a known reason | No problem: one INFO row, `3 new orders to put right in AutoCount`, in an email that goes out anyway |
 
-The event changes again (**28** jobs), and the settings gain `sales_checks_folder`, one `expected` key and two optional thresholds. So the checker, its settings and the n8n workflow change **in one sitting**, between 08:15 and the next 07:30. **Until HN1 is done, no other step updates the live `XB Daily Health` or the live clone from `main`.** When HM1 is still open, do HM1 and HN1 as one step.
+The event changes again (**28** jobs), and the settings gain `sales_checks_folder`, one `expected` key and two optional thresholds. So the checker, its settings and the n8n workflow change **in one sitting**, between 08:15 and the next 07:30. **Until HN1 is done, no other step updates the live `XB Daily Health` or the live clone from `main`.** When HM1 is still open, do HM1 and HN1 as one step. The checker and the sales checks must run from the same version of the code: the checker refuses a status file of another version (`status_missing`). If HN1 was done with an earlier version, do it again before HN2.
 
 | # | Step | OK words | Rollback |
 | --- | --- | --- | --- |
