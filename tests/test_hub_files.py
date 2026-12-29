@@ -17,6 +17,10 @@ HUB = ROOT / "dashboards" / "hub"
 LIST = json.loads((ROOT / "tests" / "fixtures" / "hub_month_files.fake.fixture").read_text(encoding="utf-8"))
 NOW = "2027-02-05T10:41:00+08:00"
 BEFORE = "2027-02-05T01:00:00Z"        # a file that was in the folder when the list was written, at 10:20
+DEC, JAN, SHORT = "Income.released.sg.20261201_20261231.xlsx", "Income.released.sg.20270101_20270131.xlsx", "Income.released.sg...._....xlsx"      # made up, in the way of Shopee's names; SHORT: as the server PC writes both
+HAVE, WEEK = "You already have this one. You can delete it.", "Only one week of January. Download the whole month."
+KEEP = "The list has 2 files that this one can be, with different reasons. Keep it until the server PC has looked again."
+GONE = " If you deleted or moved this file, it leaves the list at the next look."
 TODO = ("missing", "wrong_file", "days_missing", "cannot_read", "does_not_add_up")
 WORDS = {"not_yet": "Not yet, from 3 Mar", "missing": "Missing", "left_out": "Left out on purpose", "wrong_file": "Wrong file", "days_missing": "Days missing: 30 and 31 Jan",
          "waits": "In, waits for the Shopee income statement", "new_line": "In, not checked: new kind of line", "cannot_read": "In, cannot be read", "does_not_add_up": "Does not add up: 12 Jan", "checked": "In, checked"}
@@ -67,6 +71,7 @@ class TheMenu(unittest.TestCase):
         self.assertEqual((r["item"]["open"], r["to"]), ("Open Monthly files", {"page": "inputs", "sub": "files"}))
         self.assertEqual(r["item"]["ask"], "Which monthly files are missing, and what waits for them?")
         self.assertNotIn("export (2).csv", json.dumps(r["a"]), "no file name on Home")
+        self.assertTrue(r["a"]["how"].endswith("This line shows while a file is missing or has to be downloaded again, and when the list is old, does not have a finished month, or has a status that is not known."), r["a"]["how"])
 
     def test_home_has_no_line_when_everything_is_in_or_nothing_is_asked(self):
         for codes in (["checked"] * 5, ["checked"] * 4 + ["left_out"], ["not_yet"] * 5, ["waits", "waits", "new_line", "checked", "checked"]):
@@ -171,26 +176,27 @@ const I = window.XBHubInputs, x = %(x)s;
   const out = window.__xbt_result = {}, view = document.getElementById("view"), tick = () => new Promise((r) => setTimeout(r, 5)), errors = [];
   while (innerWidth + "px" !== frameElement.style.width) await tick();
   addEventListener("error", (e) => errors.push(e.message)); addEventListener("unhandledrejection", (e) => errors.push(String(e.reason && e.reason.stack || JSON.stringify(e.reason))));
-  const world = { list: x.list, files: x.files || [], now: x.now, link: x.link || "", wrong: x.wrong || {}, asked: [], on: "page", drawn: 0, changed: 0 };
+  const world = { list: x.list, files: x.files || [], now: x.now, link: x.link || "", wrong: x.wrong || {}, asked: [], on: "page", drawn: 0, changed: 0, limits: [], hold: (f) => f() }, never = () => new Promise(() => {});
   const read = () => { if (world.wrong.status) return { status: world.wrong.status, text: "Made-up reason.", ref: "HUB-MADE-UP", link: world.link }; if (!world.list) return { status: "absent", link: world.link };
     try { return { status: "ready", list: I.read(world.list), link: world.link }; } catch (e) { return e.code === "files_newer" ? { status: "newer", link: world.link } : { status: "failed", text: "Made-up reason.", ref: "HUB-MADE-UP", link: world.link }; } };
   let source = { ...read(), at: x.at || x.now }, drawn = () => {}, minute = () => {};
   const setEvery = window.setInterval; window.setInterval = (f, ms) => { if (ms === 60000) { minute = f; return 0; } return setEvery(f, ms); };   // the test's clock runs by hand
+  const setLate = window.setTimeout; window.setTimeout = (f, ms, ...a) => ms > 5000 ? -world.limits.push(f) : setLate(f, ms, ...a); const over = async () => { world.limits.splice(0).forEach((f) => f()); await settle(); };
   const draw = () => { world.drawn += 1; view.innerHTML = page.html(); drawn(); };
-  const page = I.make({ esc: (t) => String(t).replace(/[&<>"]/g, (c) => "&#" + c.charCodeAt(0) + ";"), now: () => world.now, draw, how: (n) => '<details class="how"><summary>How</summary>' + n.length + "</details>", source: () => source, onScreen: () => world.on,
-    again: async () => { world.asked.push("list"); await tick(); if (world.wrong.again) throw { code: "network" }; source = { ...read(), at: world.now }; }, changed: () => { world.changed += 1; },
-    folders: async (name) => { world.asked.push("folder " + name); await tick(); if (world.wrong.folder) throw { code: world.wrong.folder }; return world.wrong.unseen ? [{ id: "ANOTHER" }] : [{ id: "ANOTHER" }, { id: "FOLDER-MADE-UP" }]; },
-    files: async (id) => { world.asked.push("files " + id); await tick(); if (world.wrong.files) throw { code: world.wrong.files }; return world.files; }, cause: (e) => e.code === "folder_missing" ? "access" : "other" });
+  const page = I.make({ esc: (t) => String(t).replace(/[&<>"]/g, (c) => "&#" + c.charCodeAt(0) + ";"), now: () => world.now, draw: () => world.hold(draw), how: (n) => '<details class="how"><summary>How</summary>' + n.length + "</details>", source: () => source, onScreen: () => world.on,
+    again: async (still) => { world.asked.push("list"); await tick(); if (world.wrong.hang === "list") await never(); if (world.wrong.late) { await world.wrong.late; if (!still()) return; } if (world.wrong.again) throw { code: "network" }; source = { ...read(), at: world.now }; }, changed: () => { world.changed += 1; },
+    folders: async (name) => { world.asked.push("folder " + name); await tick(); if (world.wrong.hang === "folder") await never(); if (world.wrong.folder) throw { code: world.wrong.folder }; return world.wrong.unseen ? [{ id: "ANOTHER" }] : [{ id: "ANOTHER" }, { id: "FOLDER-MADE-UP" }]; },
+    files: async (id) => { world.asked.push("files " + id); await tick(); if (world.wrong.hang === "files") await never(); if (world.wrong.files) throw { code: world.wrong.files }; return world.files; }, cause: (e) => e.code === "folder_missing" ? "access" : "other" });
   const words = (e) => (e ? e.innerText : "").replace(/\\s+/g, " ").trim(), all = (q, e) => [...(e || view).querySelectorAll(q)], settle = async () => { for (let i = 0; i < 12; i++) await tick(); };
   const press = async (act, i) => { const b = all('[data-in="' + act + '"]')[i || 0]; if (!b) throw new Error("no button " + act); b.click(); await settle(); };
   addEventListener("focusin", (e) => { world.focus = words(e.target) + "|" + (e.target.getAttribute("data-inmonth") || ""); });     // the two frames take the focus from each other
   const pointer = (type, e, buttons) => e.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, buttons, pointerId: 1 }));
   const click = async (b) => { pointer("pointerup", b, 0); if (b.isConnected) b.click(); await settle(); }, find = (t) => all("button, a.in-btn").find((b) => words(b) === t);
-  const comeBack = async () => { dispatchEvent(new Event("focus")); await settle(); }, later = async (now) => { world.now = now; minute(); await settle(); };
+  const comeBack = async () => { dispatchEvent(new Event("focus")); await settle(); }, tapped = async (b) => { pointer("pointerup", b, 0); await settle(); const same = b.isConnected; if (same) b.click(); await settle(); return same; }, later = async (now) => { world.now = now; minute(); await settle(); };
   const look = () => ({ home: page.home(), drawn: world.drawn, focus: world.focus, text: words(view), wide: document.documentElement.scrollWidth - innerWidth, green: all(".pill.ok").length, busy: all('[data-in="look"][aria-disabled]').length,
     banners: all(".banner").map((b) => [b.className.replace("banner ", ""), b.getAttribute("role"), words(b)]), cards: all("[data-incard]").map((c) => c.getAttribute("data-incard")), low: all("button, a.in-btn").filter((b) => b.getBoundingClientRect().height < 43.9).map(words),
     cut: all("td, li, button, a").filter((e) => e.scrollWidth > e.clientWidth + 1 && getComputedStyle(e).display !== "inline").map(words),
-    rows: all("tr[data-file]").map((r) => ({ file: r.dataset.file, status: r.dataset.status, pill: words(r.querySelector(".pill")), tone: r.querySelector(".pill").className.replace("pill ", ""), why: words(r.querySelector(".in-status .in-small")), say: words(r.querySelector(".in-do > span")), do: words(r.querySelector(".in-do")),
+    rows: all("tr[data-file]").map((r) => ({ file: r.dataset.file, status: r.dataset.status, pill: words(r.querySelector(".pill")), tone: r.querySelector(".pill").className.replace("pill ", ""), why: words(r.querySelector(".in-status .in-small")), notes: all(".in-status .in-small", r).map(words), say: words(r.querySelector(".in-do > span")), do: words(r.querySelector(".in-do")),
       wait: words(r.querySelector(".in-wait")), links: all("a", r).map((a) => [words(a), a.getAttribute("href"), a.target, a.rel]) })),
     months: all(".in-line").map(words), folder: all(".in-files li").map((l) => [words(l.querySelector(".pill")), l.querySelector(".pill").className.replace("pill ", ""), words(l.querySelector("b")), words(l.querySelector(".in-small"))]), code: all("script, img, i", view).length });
   drawn = page.mount(view);
@@ -203,13 +209,17 @@ const I = window.XBHubInputs, x = %(x)s;
 </script>"""
 
 
-def on_the_page(steps="", **x):
+SCREENS = [("computer", 1280, 900), ("phone", 375, 800)]
+
+
+def on_the_page(steps="", screens=SCREENS, **x):
     x.setdefault("now", NOW)
     x.setdefault("list", LIST)
     css = "".join((HUB / n).read_text(encoding="utf-8") for n in ("hub_look.css", "hub_inputs.css"))
-    page = PAGE % {"steps": steps, "x": json.dumps(x).replace("</", "<\\/"), "css": css, "js": (HUB / "hub_inputs.js").read_text(encoding="utf-8")}
+    js_of = lambda n: (HUB / n).read_text(encoding="utf-8")
+    page = PAGE % {"steps": steps, "x": json.dumps(x).replace("</", "<\\/"), "css": css, "js": js_of("hub_place.js") + "</script><script>" + js_of("hub_inputs.js")}
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
-        r = {f["width"]: f["result"] for f in run_chrome(page, tmp, [("computer", 1280, 900), ("phone", 375, 800)])}
+        r = {f["width"]: f["result"] for f in run_chrome(page, tmp, screens)}
     for where, got in r.items():
         if got.get("error") or got.get("errors"):
             raise AssertionError(str(where) + ": " + str(got.get("error") or got["errors"]))
@@ -372,11 +382,16 @@ class ThePage(unittest.TestCase):
 
     def test_two_files_of_one_name_are_both_there(self):
         have = "You already have this one. You can delete it."
-        got = self.names([("export (2) (1).csv", "have_it", have)], [("export (2).csv", BEFORE)] * 2)
-        self.assertEqual(got, [("You have this one", "export (2).csv", have + " There is more than one file with this name.")], "the first one is on its row")
-        got = self.names([("export (2) (1).csv", "have_it", have)], [("export (2).csv", BEFORE)])
-        self.assertEqual([x[:2] for x in got], [("Not found in the folder", "export (2) (1).csv")], "only one is left, and nobody can tell which")
-        self.assertTrue(got[0][2].startswith(have), "the reason stays")
+        two = "There are 2 files with this name. Which one it is cannot be told."
+        d = changed(lambda d: d.update(loose=[{"name": "export (2) (1).csv", "code": "have_it", "words": have}]))
+        for width, got in on_the_page(list=d, files=[{"title": "export (2).csv", "createdTime": BEFORE}] * 2).items():
+            self.assertEqual([(x[0], x[2], x[3]) for x in got["first"]["folder"]], [("You have this one", "export (2).csv", have + " " + two)], "the first one is on its row")
+            self.assertEqual(got["first"]["rows"][1]["notes"], ["export (2).csv has days of December and January. You can delete it.", two], "and the row says it too")
+            self.assertEqual((got["first"]["wide"], got["first"]["cut"]), (0, []), width)
+        got = on_the_page(list=d, files=[{"title": "export (2).csv", "createdTime": BEFORE}])[375]["first"]
+        self.assertEqual([(x[0], x[2], x[3]) for x in got["folder"]], [("Cannot be told", "export (2).csv", KEEP)], "only one is left, and nobody can tell which")
+        self.assertEqual(got["rows"][1]["notes"][1:], ["It cannot be told whether this is export (2).csv, so delete nothing yet."])
+        self.assertEqual(self.names([("a.csv", "have_it", have), ("a (1).csv", "have_it", have)], [("a.csv", BEFORE)]), [("You have this one", "a.csv", have), ("Not found in the folder", "a (1).csv", have + GONE)], "with the same reason it does not matter which one is left")
 
     def test_a_second_copy_is_not_guessed(self):
         got = self.names([("sales (3).csv", "unknown", "Not a file from this list.")], [("sales.csv", BEFORE)])
@@ -392,10 +407,52 @@ class ThePage(unittest.TestCase):
 
     def test_when_it_can_be_any_of_several_files_the_page_says_so(self):
         two = [("scan 20270104123.pdf", BEFORE), ("scan 20270104999.pdf", BEFORE)]
-        both = "This is one of: scan 20270104123.pdf, scan 20270104999.pdf."
+        both = "This is one of: scan 20270104123.pdf, scan 20270104999.pdf. Which one it is cannot be told."
         self.assertEqual(self.names([("scan ....pdf", "unknown", "A."), ("scan ....pdf", "other_shop", "B.")], two), [("Not used", "scan ....pdf", "A. " + both), ("Not used", "scan ....pdf", "B. " + both)])
         self.assertEqual(self.names([("scan ....pdf", "unknown", "A.")], two), [("Not used", "scan ....pdf", "A. " + both), ("Not on the list", "scan 20270104123.pdf, scan 20270104999.pdf", "The list names only 1 of these 2 files. If this stays, tell the owner.")])
         self.assertEqual([x[:2] for x in self.names([("scan ....pdf", "unknown", "A.")] * 2, two)], [("Not used", t) for t, _ in two], "with the same words it does not matter which is which")
+
+    # Shopee's own names have dates of 8 digits, which the server PC shortens: two months have one name on the list.
+    def shopee(self, files, *more):
+        loose = [(SHORT, "have_it", HAVE), (SHORT, "wrong_days", WEEK), *more]
+        d = changed(lambda d: d.update(loose=[{"name": n, "code": c, "words": w} for n, c, w in loose]))
+        return [(x["pill"], x["name"], x["words"]) for x in js("return I.model(I.read(x.list), { now: x.now, here: x.here }).folder;", {"list": d, "now": NOW, "here": [{"title": t, "createdTime": BEFORE} for t in files]})]
+
+    def test_two_months_with_one_name_both_there_have_both_reasons_and_no_file_has_one_of_them(self):
+        one = f" This is one of: {DEC}, {JAN}. Which one it is cannot be told."
+        self.assertEqual(self.shopee([DEC, JAN]), [("You have this one", SHORT, HAVE + one), ("Not used", SHORT, WEEK + one)])
+
+    def test_when_one_of_two_months_is_deleted_the_other_does_not_get_its_reason(self):
+        for left in (DEC, JAN):
+            self.assertEqual(self.shopee([left]), [("Cannot be told", left, KEEP)])
+        got = self.names([(SHORT, "wrong_days", WEEK), (SHORT, "wrong_days", "Only one week of December.")], [(JAN, BEFORE)])
+        self.assertEqual(got, [("Cannot be told", JAN, KEEP)], "two reasons of one kind are two reasons")
+
+    def test_a_month_that_is_there_twice_beside_another_one_is_found(self):
+        one = f" This is one of: {DEC}, {JAN} (2 files). Which one it is cannot be told."
+        twice = (SHORT.replace(".xlsx", " (1).xlsx"), "have_it", HAVE)
+        self.assertEqual(self.shopee([DEC, JAN, JAN], twice), [("You have this one", SHORT, HAVE + one), ("Not used", SHORT, WEEK + one), ("You have this one", twice[0], HAVE + one)])
+        self.assertEqual(self.shopee([JAN, JAN], twice), [("Cannot be told", JAN, KEEP.replace("2 files", "3 files"))] * 2)
+
+    def test_a_date_of_eight_digits_is_shortened_and_one_file_alone_keeps_its_reason(self):
+        self.assertEqual(self.names([(SHORT, "wrong_days", WEEK)], [(JAN, BEFORE)]), [("Not used", JAN, WEEK)])
+        self.assertEqual([x[0] for x in self.names([("a ....csv", "unknown", "W.")], [("a 1234567.csv", BEFORE)])], ["Not used"], "seven digits too")
+
+    def test_the_numbers_that_a_browser_writes_are_no_second_files(self):
+        """report.csv, report (1).csv and report (2).csv are three files with names of their own: each has its own reason."""
+        loose = [("report.csv", "have_it", "A."), ("report (1).csv", "less", "B."), ("report (2).csv", "unknown", "C.")]
+        self.assertEqual([x[1:] for x in self.names(loose, [(n, BEFORE) for n, _, _ in loose])], [(n, w) for n, _, w in loose])
+        got = self.names(loose, [("report.csv", BEFORE), ("report (2).csv", BEFORE)])
+        self.assertEqual([x[:2] for x in got], [("Cannot be told", "report.csv"), ("Not used", "report (2).csv")], "Google Drive can have had two files report.csv, so the one that is left can be either")
+
+    def test_doubt_goes_on_along_the_numbers(self):
+        """There were two files r.csv and one r (1).csv; one r.csv is deleted. The one that is left can be the first or the second."""
+        loose = [("r.csv", "have_it", HAVE), ("r (1).csv", "less", "B."), ("r (1) (1).csv", "less", "B.")]
+        self.assertEqual([x[:2] for x in self.names(loose, [("r.csv", BEFORE), ("r (1).csv", BEFORE)])], [("Cannot be told", "r.csv"), ("Cannot be told", "r (1).csv")])
+
+    def test_names_that_windows_writes_the_same_do_not_swap_their_reasons(self):
+        got = self.names([("a_b.csv", "have_it", HAVE), ("a_b (1).csv", "less", "Fewer days.")], [("a/b.csv", BEFORE), ("a_b.csv", BEFORE)])
+        self.assertEqual([x[1:] for x in got], [(n, w + " This is one of: a/b.csv, a_b.csv. Which one it is cannot be told.") for n, w in (("a_b.csv", HAVE), ("a_b (1).csv", "Fewer days."))])
 
     def test_a_file_that_was_there_well_before_the_look_is_not_being_checked(self):
         got = self.names([], [("old.csv", "2027-02-05T01:49:00Z"), ("just before.csv", "2027-02-05T01:51:00Z"), ("no time.csv", ""), ("new.csv", "2027-02-05T02:21:00Z")])
@@ -472,6 +529,42 @@ class ThePage(unittest.TestCase):
             self.assertNotIn("within about 15 minutes", got["off"]["text"].split("In the upload folder")[0])
             self.assertEqual((got["on"]["green"], got["on"]["banners"]), (3, []))
 
+    def test_an_old_list_loses_its_green_before_the_page_looks_again(self):
+        steps = """    world.now = "2027-02-05T13:41:00+08:00"; world.wrong.hang = "list"; const b = find("Show"); pointer("pointerdown", b, 1); await comeBack(); out.held = look(); out.same = b.isConnected; pointer("pointercancel", b, 0); await settle(); out.during = look();"""
+        for width, got in on_the_page(steps).items():
+            self.assertEqual((got["held"]["green"], got["same"]), (3, True), "it waits for a press")
+            self.assertEqual((got["during"]["green"], got["during"]["busy"], got["during"]["banners"]), (0, 1, [["warn", "status", "This list is from today at 10:20 am. The page is looking for a newer one."]]), width)
+            self.assertNotIn("within about 15 minutes", got["during"]["text"].split("In the upload folder")[0])
+        steps = """    world.wrong.hang = "list"; world.now = "2027-02-05T10:43:00+08:00"; await comeBack(); out.busy = look(); world.now = "2027-02-05T13:41:00+08:00"; await comeBack(); out.again = look(); out.n = world.asked.filter((a) => a === "list").length;"""
+        got = on_the_page(steps)[1280]
+        self.assertEqual((got["busy"]["green"], got["again"]["green"], got["n"]), (3, 0, 1), "also when it was looking already when the person went away")
+        steps = """    world.now = "2027-02-05T12:20:00+08:00"; await comeBack(); out.fresh = look(); world.now = "2027-02-05T12:20:30+08:00"; await comeBack(); out.old = look();"""
+        got = on_the_page(steps)[375]
+        self.assertEqual((got["fresh"]["green"], got["old"]["green"]), (3, 0), "and when the last look is less than a minute old")
+
+    def test_a_look_that_gets_no_answer_ends(self):
+        steps = """    world.now = "2027-02-05T13:41:00+08:00"; let answer; world.wrong.late = new Promise((r) => { answer = r; }); await comeBack(); await over(); out.lost = look(); delete world.wrong.late;
+    world.list = JSON.parse(JSON.stringify(world.list)); world.list.looked_at = "2027-02-05T13:20:00+08:00"; answer(); await settle(); await later("2027-02-05T13:42:00+08:00"); out.late = look();
+    await press("look"); out.on = look(); out.limits = world.limits.length;"""
+        for width, got in on_the_page(steps).items():
+            f = got["lost"]
+            self.assertEqual((f["green"], f["busy"], f["banners"][0][2]), (0, 0, "This list is from today at 10:20 am. It could not be read again just now, so there may be a newer one."), width)
+            self.assertIn("The list could not be read again just now, so this is still the one from before. Try again in a minute.", f["text"])
+            self.assertIn("This list is from today at 10:20 am.", got["late"]["text"], "an answer that comes after the end changes nothing")
+            self.assertEqual((got["on"]["green"], got["on"]["busy"], got["on"]["banners"]), (3, 0, []), "Look again works")
+        for where in ("folder", "files"):
+            got = on_the_page("""    out.before = look(); await over(); out.after = look();""", wrong={"hang": where})[375]
+            self.assertEqual((got["before"]["busy"], got["after"]["busy"]), (1, 0), where)
+            self.assertIn("The upload folder could not be read just now.", got["after"]["text"])
+        got = on_the_page("""    world.on = "line"; world.now = "2027-02-05T13:41:00+08:00"; world.wrong.hang = "list"; page.visit(); await over(); out.home = page.home(); out.changed = world.changed;""")[1280]
+        self.assertTrue(got["home"]["detail"].endswith("It could not be read again just now, so there may be a newer one."), "Home's line too")
+        self.assertEqual(got["changed"], 1)
+
+    def test_after_a_look_that_failed_it_does_not_ask_again_at_once(self):
+        steps = """    const n = () => world.asked.filter((a) => a === "list").length; world.wrong.again = true; world.now = "2027-02-05T10:43:00+08:00"; await comeBack(); await comeBack(); draw(); await settle(); out.n = [n()];
+    world.now = "2027-02-05T10:43:50+08:00"; await comeBack(); out.n.push(n()); world.now = "2027-02-05T10:44:10+08:00"; await comeBack(); out.n.push(n());"""
+        self.assertEqual(on_the_page(steps)[1280]["n"], [1, 1, 2], "once a minute at most")
+
     def test_opened_from_the_menu_the_page_reads_again_when_the_last_look_is_old(self):
         steps = """    world.on = ""; world.now = "2027-02-05T13:41:00+08:00"; world.list = JSON.parse(JSON.stringify(world.list)); world.list.looked_at = "2027-02-05T13:20:00+08:00";
     world.list.months[4].files.forEach((f) => Object.assign(f, { status: "checked", words: "In, checked", why: "", file: "a.csv" })); world.on = "page"; draw(); out.flash = look(); await settle(); out.back = look(); draw(); await settle(); out.n = world.asked.filter((a) => a === "list").length;"""
@@ -530,6 +623,39 @@ class ThePage(unittest.TestCase):
     pointer("pointerdown", find("Show"), 1); out.n.push(await news("2027-02-05T10:46:00+08:00", "b.csv")); pointer("pointermove", view, 0); await settle(); out.n.push(view.innerText.includes("b.csv"));
     pointer("pointerdown", find("Show"), 1); dispatchEvent(new Event("blur")); await settle(); out.n.push(await news("2027-02-05T10:49:00+08:00", "c.csv"));"""
         self.assertEqual(on_the_page(steps)[1280]["n"], [False, True, False, True, True])
+
+    def test_a_tap_arrives_on_its_button_also_when_the_click_comes_after_the_finger(self):
+        """After a finger the browser sends the click a moment later. What came in meanwhile is drawn after that click."""
+        steps = """    out.same = []; const news = (now, title) => { world.now = now; world.files = [{ title, createdTime: "2027-02-05T02:42:00Z" }]; };
+    news("2027-02-05T10:43:00+08:00", "a.csv"); let b = find("Show"); pointer("pointerdown", b, 1); await comeBack(); out.same.push(await tapped(b)); out.show = look();
+    let came = 0; const count = (e) => { came += 1; e.preventDefault(); }; news("2027-02-05T10:46:00+08:00", "b.csv"); b = find("Download from Shopee"); b.addEventListener("click", count); pointer("pointerdown", b, 1); await comeBack(); pointer("pointerup", b, 0); await tick();
+    const c = find("Look again"); pointer("pointerdown", c, 1); out.same.push(b.isConnected); b.click(); await settle(); out.same.push(c.isConnected); out.held = look(); out.same.push(await tapped(c)); out.came = came; out.last = look();"""
+        for width, got in on_the_page(steps).items():
+            self.assertEqual((got["same"], got["came"]), ([True] * 4, 1), width)
+            self.assertEqual(len(got["show"]["rows"]), 10, "the tap opened the month")
+            self.assertIn("a.csv", got["show"]["text"], "the news comes right after the click")
+            self.assertNotIn("b.csv", got["held"]["text"], "the first tap's click does not draw under the next finger")
+            self.assertIn("b.csv", got["last"]["text"])
+            self.assertIn("Looked again today at 10:46 am", got["last"]["text"])
+
+    def test_a_touch_that_is_no_tap_holds_the_page_for_a_moment_only(self):
+        steps = """    const news = async (now, title) => { world.now = now; world.files = [{ title, createdTime: "2027-02-05T02:42:00Z" }]; pointer("pointerdown", find("Show"), 1); await comeBack(); }, seen = (t) => view.innerText.includes(t);
+    await news("2027-02-05T10:43:00+08:00", "a.csv"); pointer("pointercancel", view, 0); await settle(); out.n = [seen("a.csv")];
+    await news("2027-02-05T10:46:00+08:00", "b.csv"); pointer("pointerup", view, 0); await settle(); out.n.push(seen("b.csv")); const wait = () => new Promise((r) => setTimeout(r, 600)); await wait(); out.n.push(seen("b.csv"));
+    await news("2027-02-05T10:49:00+08:00", "c.csv"); pointer("pointerup", view, 0); await tick(); pointer("pointerdown", find("Show"), 1); await wait(); out.n.push(seen("c.csv")); pointer("pointercancel", view, 0); await settle(); out.n.push(seen("c.csv"));"""
+        self.assertEqual(on_the_page(steps)[375]["n"], [True, False, True, False, True], "a swipe has no click; a finger that lifts elsewhere may have one; the next finger on the screen holds the page again")
+
+    def test_a_link_keeps_the_keyboard_focus_when_the_page_is_drawn_again(self):
+        """Through the Hub's own way of drawing (hub_place.js), which finds a thing again by its data- marks."""
+        steps = """    ["band", "tabs", "bar"].forEach((n) => { const e = document.createElement("div"); e.id = n; document.body.insertBefore(e, view); }); const by = (n) => document.getElementById(n);
+    world.hold = XBHubPlace.make({ view, band: by("band"), tabs: by("tabs"), bar: by("bar"), root: document.documentElement, pages: () => [], now: () => ({}) }).hold; const at = () => { const e = document.activeElement, r = e.closest("tr"); return words(e) + "|" + (r ? r.dataset.file : ""); };
+    out.at = []; let n = 43; for (const [i, j] of [[0, 0], [1, 1], [2, 0], [2, 1]]) { const e = all("a", all("tr[data-file]")[i])[j]; e.focus(); const was = at(), d = world.drawn; world.now = "2027-02-05T10:" + n + ":00+08:00"; world.files = [{ title: n + ".csv", createdTime: "2027-02-05T02:42:00Z" }]; n += 2; await comeBack(); out.at.push([was, at(), e.isConnected, world.drawn > d]); }
+    find("Download from Lazada").focus(); world.now = "2027-02-05T10:52:00+08:00"; world.list = JSON.parse(JSON.stringify(world.list)); world.list.looked_at = "2027-02-05T10:51:00+08:00"; Object.assign(world.list.months[4].files[0], { status: "checked", words: "In, checked", file: "a.pdf" });
+    out.was = at(); await comeBack(); out.up = [at(), all("tr[data-file]")[0].dataset.file];"""
+        for screen in SCREENS:       # one at a time: two frames take the focus from each other
+            width, got = on_the_page(steps, [screen]).popitem()
+            self.assertEqual(got["at"], [[t, t, False, True] for t in ("Download from Shopee|shopee_statement", "Upload the file|lazada_income", "Download from Lazada|lazada_balance", "Upload the file|lazada_balance")], width)
+            self.assertEqual((got["was"], got["up"]), ("Download from Lazada|lazada_income", ["Download from Lazada|lazada_income", "lazada_income"]), "also when a file above it is in now")
 
     def test_show_older_months_moves_on_to_the_first_one_that_it_added(self):
         for width, got in on_the_page("""    find("Show 1 older month").focus(); await press("all"); out.all = look();""").items():
