@@ -147,7 +147,7 @@ Every Monday the server PC builds sales reports from the nightly AC2 sales files
 - **Who gets it:** real emails since 19 Dec 2026, but only to the owner's mailbox, which stands in for every recipient until the owner names them.
 - **What goes out:** one All channels email a week (from Mon 28 Dec 2026), with the month to date by channel and a target column. It is table-first: the title and subject state the week's outcome with its date (for example `All channels week to 6 Dec: S$12,341 net sales, +8.1%`, a made-up figure). Four more, one for each channel, are off behind the setting `channel_emails`.
 - **Monthly:** an All channels email on the first Monday from the 3rd, live as a test to the operations inbox. The first scheduled one is on Mon 4 Jan 2027.
-- **Built, not live yet (27 Dec 2026):** the targets typed on the Hub's Sales targets page in both emails, read through the n8n workflow `Sales Targets - Read`; and Shopee and Lazada from SiteGiant's per-order figures, as on the Hub. Each is off until its setting is added. If the Sheet or SiteGiant's file cannot be read, the email still goes and says so.
+- **Built, not live yet (29 Dec 2026):** the targets typed on the Hub's Sales targets page in both emails, read through the n8n workflow `Sales Targets - Read`; and Shopee and Lazada from SiteGiant's per-order figures, as on the Hub. Each is off until its setting is added. If the targets or SiteGiant's figures cannot be used, the email still goes and says so.
 - **Runbook:** [weekly and monthly sales by channel](docs/sales_weekly.md).
 
 ### AC2 member sync and member core

@@ -203,6 +203,18 @@ class AllocationTest(TempDirCase):
         self.assertEqual(self.doc("IV-2610-0105")["note"], "deductions shared over IV-2610-0104")
         self.assertEqual(self.oct["issues"]["late_deductions"][0]["doc_no"], "IV-2610-0105")
 
+    def test_an_order_takes_its_marketplace_number_from_any_of_its_documents(self):
+        header, rows = self.fixture_rows()
+        invoice = [r for r in rows if r["doc_no"] == "IV-2610-0001"]
+        socks = next(r for r in invoice if r["item_code"] == "ZP002")
+        # A credit note of the same day, from another stock location, typed without the number. CN- sorts before IV-.
+        note = dict(socks, doc_type="CN", doc_no="CN-2610-0099", mp_order_id="", qty="-1", subtotal="-10.00", cost="-2.50",
+                    location="FAKE-LOC-MG")
+        run = self.ok(lines=(self.write_lines("lines.csv", header, [note] + rows),))
+        (order,) = [o for o in run.month("2026-10")["orders"] if o["order_id"] == "5001"]
+        self.assertEqual([d["doc_no"] for d in order["documents"]], ["CN-2610-0099", "IV-2610-0001"])
+        self.assertEqual(order["mp_order_id"], "261001ZZTEST01")
+
     def test_fee_only_document_without_invoice_is_unallocated(self):
         self.assertEqual(self.oct["unallocated"], {"Lazada": {"discounts": 0.0, "fees": -1.5, "documents": 1}})
         self.assertEqual(self.oct["issues"]["unallocated"][0]["doc_no"], "IV-2610-0106")
