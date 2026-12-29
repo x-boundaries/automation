@@ -184,7 +184,7 @@ Under `--out-dir`:
   - `held_orders.<platform>` (settlement platforms): `stored`, `count`, `value`, `value_basis`, `orders[]`, `text`;
   - `unallocated.<platform>`: `discounts`, `fees`, `documents`;
   - `items[]` and `brands[]` (the month the product was sold, after allocation): `channel` (the view name), `platform`, `item_code`/`brand`, `units`, `orders`, `gross`, `discount`, `net_sale`, `cost`, `net_profit`, `net_margin`, `fees`, `late_fees`, `profit_after_fees`, `margin_after_fees`, `giveaway_lines`;
-  - `orders[]`: `channel`, `order_id`, `mp_order_id`, `platform`, `documents[]` with `products` as `[item_code, description, qty, gross, cost, discount_share, fee_share, late_fee_share]`, `discounts`, `fees` (`[name, amount]`) and `note`;
+  - `orders[]`: `channel`, `order_id`, `mp_order_id` (the first one that a document of the order in this month has, by day and document number), `platform`, `documents[]` with `products` as `[item_code, description, qty, gross, cost, discount_share, fee_share, late_fee_share]`, `discounts`, `fees` (`[name, amount]`) and `note`;
   - `issues`: `no_fee_orders` (each with `credit_note`: a credit note on the same marketplace order exists, so a no-fee order may be a cancelled sale), `unallocated`, `giveaways`, `mixed_sign`, `late_deductions`;
   - `changed_since_final`: the extract's count for a kept month (`checked`, `since`, `basis`, `documents`, `by_doc_type`, `last_change`), else `null`;
   - `workbooks`: the two file names in `finance/<YYYY-MM>/`.

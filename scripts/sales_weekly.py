@@ -6,8 +6,9 @@ for desktop:
 
   finance folder:  last_run_status.json, latest_manifest.json, sales_margin_feed.json.gz when
                    the manifest lists it, else sales_margin_feed.json (the same feed; only
-                   as_of_local, data_from, stores and each month's platform status are used; no
-                   cost or margin field is ever read into an output)
+                   as_of_local, data_from, stores and each month's platform status are used, and
+                   for SiteGiant's figures the marketplace orders; no cost or margin field is ever
+                   read into an output)
   sales folder:    sales_lines_<YYYY-MM>.csv, every month listed in the manifest
 
 For the monthly report only, also sales_item_days.json.gz (finance folder): each item's brand and its net
@@ -428,9 +429,7 @@ def months_between(first, last):
 # Figures from the sales lines (pure)
 # --------------------------------------------------------------------------------------------- #
 
-# net_subtotal: a product line with its part of the document's vouchers; None on any other line.
-Line = namedtuple("Line", "doc_date doc_type doc_no mp_order_id channel platform item_code kind qty subtotal order_id net_subtotal",
-                  defaults=("", None))
+Line = namedtuple("Line", "doc_date doc_type doc_no mp_order_id channel platform item_code kind qty subtotal")
 
 
 def figures(lines, start, end, adjustment_codes=()):
@@ -486,9 +485,10 @@ class Hold(Exception):
 
 
 # feed_months: the months whose store figures the lines were tied to. changed: {month: the feed's
-# changed_since_final, unchecked} (monthly report only, so an odd value never holds the weekly one).
-Snapshot = namedtuple("Snapshot", "as_of week_end data_from lines feed_weeks month_status feed_months changed",
-                      defaults=((), {}))
+# changed_since_final, unchecked} (monthly report only, so an odd value never holds the weekly one). months: the feed's
+# months as read, for their marketplace orders (_autocount_orders checks them).
+Snapshot = namedtuple("Snapshot", "as_of week_end data_from lines feed_weeks month_status feed_months changed months",
+                      defaults=((), {}, ()))
 
 
 def _read_bytes(path):
@@ -572,8 +572,7 @@ def _parse_lines(data, month):
                 or day.strftime("%Y-%m") != month or not row[idx["doc_no"]] or not row[idx["doc_type"]]):
             raise Hold(HOLD_UNREADABLE, "files")
         lines.append(Line(day, row[idx["doc_type"]], row[idx["doc_no"]], row[idx["mp_order_id"]], channel,
-                          row[idx["platform"]], row[idx["item_code"]], kind, qty, subtotal, row[idx["order_id"]],
-                          to_decimal(row[idx["net_subtotal"]]) if kind == "product" else None))
+                          row[idx["platform"]], row[idx["item_code"]], kind, qty, subtotal))
     return lines
 
 
@@ -707,7 +706,7 @@ def read_snapshot(settings, now):
                 raise Hold(HOLD_TIE_OUT, name)
     return Snapshot(as_of, week_end, data_from, lines_by_channel, feed_weeks, month_status,
                     tuple(row["month"] for row in feed_months),
-                    {entry["month"]: entry.get("changed_since_final") for entry in feed["months"]})
+                    {entry["month"]: entry.get("changed_since_final") for entry in feed["months"]}, feed["months"])
 
 
 def read_brand_months(settings, snap, months, market=None):
@@ -795,20 +794,16 @@ def _in_cents(value):
 
 
 def _autocount_orders(snap):
-    """The marketplace documents as marketplace_order_sales wants them: each product line with its part of the vouchers,
-    and what is left of the document on no item. A document with fees only has 0 there: it still dates its order.
-
-    One order, one key, as in the feed the Hub reads (_orders in sales_margin_build.py): the documents an order has in one
-    month go under the marketplace number of the first one, so a credit note without that number stays with its order."""
-    first, out, left = {}, [], defaultdict(int)
-    for l in sorted(snap.lines["marketplace"], key=lambda l: (l.doc_date, l.doc_no)):
-        head = first.setdefault((l.order_id or l.doc_no, l.doc_date.strftime("%Y-%m")), l)
-        at = (head.platform, head.mp_order_id or l.order_id or l.doc_no, l.doc_date)
-        left[at] += 0 if l.kind == "fee" else _in_cents(l.subtotal)
-        if l.net_subtotal is not None:
-            left[at] -= _in_cents(l.net_subtotal)
-            out.append(mos.AutoCountLine(*at, l.item_code, _in_cents(l.net_subtotal)))
-    return out + [mos.AutoCountLine(*at, None, v) for at, v in left.items()]
+    """The marketplace documents from the feed's orders, which the Hub reads too, once every platform and month of them adds
+    up to the checked sales lines to the cent."""
+    lines, off = mos.autocount_lines(snap.months), defaultdict(int)
+    for l in lines:
+        off[l.platform, l.day.strftime("%Y-%m")] += l.cents
+    for l in snap.lines["marketplace"]:
+        off[l.platform, l.doc_date.strftime("%Y-%m")] -= 0 if l.kind == "fee" else _in_cents(l.subtotal)
+    if any(off.values()):
+        raise mos.Unusable("refused", "the feed's orders do not add up to the sales lines")
+    return lines
 
 
 def read_market(settings, snap):
@@ -823,7 +818,7 @@ def read_market(settings, snap):
         return mos.MarketSales(block, _autocount_orders(snap), snap.data_from, last), None
     except mos.Unusable as problem:
         return None, problem.code
-    except (Hold, ValueError, RecursionError):
+    except (Hold, ValueError, RecursionError, KeyError, IndexError, TypeError, AttributeError, OverflowError):
         return None, "refused"
 
 

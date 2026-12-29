@@ -555,6 +555,8 @@ class SalesMarginBuild:
             o = orders.setdefault(d.order_id, {
                 "channel": self.market_channel, "order_id": d.order_id, "mp_order_id": d.mp_order_id,
                 "platform": d.platform, "documents": []})
+            # Any document of the order can give the number: a credit note of the invoice's day can come first and lack it.
+            o["mp_order_id"] = o["mp_order_id"] or d.mp_order_id
             note = None
             if d.doc_no in targets:
                 note = "deductions shared over " + ", ".join(targets[d.doc_no])

@@ -6,7 +6,7 @@ document. This is the same rule in Python, so a month has one figure in the Hub 
 dashboards/hub/hub_marketplace.js; tests/test_marketplace_order_sales.py runs both on the same made-up files and compares
 them to the cent. Change both together.
 
-    sales = MarketSales(read(raw), autocount_lines, data_from, last)
+    sales = MarketSales(read(raw), autocount_lines(feed["months"]), data_from, last)
     sales.net("Shopee", first, last)     cents without GST
 
 A file that does not add up is refused as a whole (Unusable), never partly used. Pure: no file, network or clock.
@@ -179,6 +179,26 @@ def read(raw):
         return _block(raw["sitegiant"], months)
     except (KeyError, IndexError, TypeError, ValueError, AttributeError, OverflowError):
         raise Unusable("refused", "not in the agreed shape") from None
+
+
+def autocount_lines(months):
+    """The AutoCountLine of every marketplace document in the months of the sales margin feed, the file the Hub reads too.
+    An order's number and the items its vouchers come off, also a voucher on a later document, are the feed's
+    (_orders in sales_margin_build.py). What a document has on no item is a line of its own, 0 for one with fees only:
+    that one still dates its order."""
+    def cents(amount):
+        return round(amount * 100)
+
+    lines = []
+    for order in (o for month in months for o in month["orders"]):
+        for document in order["documents"]:
+            at = order["platform"], order["mp_order_id"] or order["order_id"], date.fromisoformat(document["date"])
+            loose = sum(cents(amount) for _, amount in document["discounts"])
+            for code, _, _, gross, _, voucher, *_ in document["products"]:
+                lines.append(AutoCountLine(*at, code, cents(gross) + cents(voucher)))
+                loose -= cents(voucher)
+            lines.append(AutoCountLine(*at, None, loose))
+    return lines
 
 
 class MarketSales:
