@@ -229,6 +229,7 @@
     filterlone: { drive: [[file(ONE, "AP approvals")]], sheets: {}, steps: ["filterTrail"] },
     filterall: { drive: [[file(ONE, "AP approvals")]], sheets: {}, steps: ["filterGear", "openAll", "confirm"] },
     approveall: { drive: [[file(ONE, "AP approvals")]], sheets: {}, steps: ["openAll", "confirm"] },
+    markedraced: { drive: [[file(ONE, "AP approvals")]], sheets: {}, steps: ["openAll", "markNumber", "confirm"] },
     // #292 row 88, after the first review: the filters by date and kind, the page left open past midnight, bills
     // without one of the two tables, what the page checks again before it writes, and a double tap.
     mix: { mix: true, steps: ["everyFilter"] },
@@ -262,7 +263,7 @@
   ["bills", "supbad", "addsup", "addclash", "setcode", "raced", "supraced"].forEach(function (k) { S[k].sheets[ONE] = billRows(); });
   ["crosssame", "crossother", "crossyes", "crossraced", "crosssource", "crosssourcematch", "editself", "editsame"].forEach(function (k) { S[k].sheets[ONE] = billRows(); });
   S.longnumber.sheets[ONE] = [HEAD.slice(), longNumberRow()];
-  ["filterone", "filterlone", "filterall", "approveall"].forEach(function (k) { S[k].sheets[ONE] = filterRows(); });
+  ["filterone", "filterlone", "filterall", "approveall", "markedraced"].forEach(function (k) { S[k].sheets[ONE] = filterRows(); });
   S.approveall.sheets[ONE].push(longNumberRow());
   Object.keys(S).filter(function (k) { return S[k].mix; }).forEach(function (k) {
     S[k].drive = [[file(ONE, "AP approvals")]]; S[k].sheets = {}; S[k].sheets[ONE] = mixRows(); S[k].now = "2026-12-24T23:50:00+08:00";
@@ -421,6 +422,7 @@
     filterGear: async function () { choose(filter("supplier"), "Example Gear Co"); await sleep(5); },
     filterTrail: async function () { choose(filter("supplier"), "Test Trail Supplies"); await sleep(5); },
     openAll: async function () { q("#approveAllBtn").click(); await sleep(20); window.__ap_all = text("#dlgBody"); },
+    markNumber: async function () { poke("Approvals", 2, HEAD, "check_flags", "number_too_long"); },
     crossSame: async function () { await addPower("400-E001"); },
     crossOther: async function () { await addPower("400-E003"); },
     everyFilter: async function () {
@@ -568,6 +570,7 @@
       out.wait = text("#wait"); out.noSup = vis("#noSup") ? text("#noSup") : null;
       out.approveAll = vis("#approveAllBtn") ? text("#approveAllBtn") : null; out.hiddenNote = text("#hiddenNote");
       out.approveIds = each("[data-approve]", function (b) { return [b.getAttribute("data-approve"), b.disabled]; });
+      out.waitButtons = document.querySelectorAll("#waitTable tbody button, #waitTable tbody [tabindex]").length;
       out.codesIds = each("[data-codes]", function (b) { return b.getAttribute("data-codes"); });
       out.addSupOff = each("[data-addsup], #noSup [data-editsup]", function (b) { return b.disabled; });
       out.addSupIds = each("[data-addsup]", function (b) { return b.getAttribute("data-addsup"); });
