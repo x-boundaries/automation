@@ -234,7 +234,7 @@
   },
   "supplied_2026": {
     "budget": {"source": "manual", "note": "fake 2026 budget", "year": 2026, "groups": {"esales": {"annual_cents": 2000000}}},
-    "marketing": {"source": "manual", "note": "fake ads spend", "months": {"2026-10": {"Shopee": 9000, "Lazada": 4500}}}
+    "marketing": {"label": "made-up figures", "months": {"2026-10": {"Shopee": [{"id": "Made-up ads", "name": "Made-up ads", "says": "Made-up.", "cents": 9000, "final": true, "completeTo": "2026-10-31", "note": ""}], "Lazada": [{"id": "Made-up fee", "name": "Made-up fee", "says": "Made-up.", "cents": 4500, "final": true, "completeTo": "2026-10-31", "note": ""}]}}}
   },
   "index": {
     "schema": "xb.ac2.stock_item_index",
