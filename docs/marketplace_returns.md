@@ -7,7 +7,7 @@
 | [Monthly sales from SiteGiant](#monthly-sales-from-sitegiant) | SiteGiant's payment reports and return list | What marketplace net sales really were, and why AutoCount differs |
 | [Returns without a credit note](#returns-without-a-credit-note) | Shopee's and Lazada's own statements | Which refunds have no credit note |
 
-**Status:** built, not live. Both only find and list. There is no step that posts anything.
+**Status:** the monthly sales are run by hand, with [the weekly job](#the-weekly-job) since 29 Dec 2026. The returns check is built, not live. Both only find and list. There is no step that posts anything.
 
 ## Monthly sales from SiteGiant
 
@@ -540,7 +540,7 @@ These `CHECK` lines on the screen do not stop the run:
 
 ### The weekly job
 
-`scripts/marketplace_weekly.py` does steps 3 and 4 above, and puts the result where the Performance Hub reads it, with one command. **Status:** built, not live. [The job by itself](#the-job-by-itself) starts it every morning, once that is switched on.
+`scripts/marketplace_weekly.py` does steps 3 and 4 above, and puts the result where the Performance Hub reads it, with one command. **Status:** started by hand; its first real run, on 29 Dec 2026, put the new file where the Hub reads it. There is no schedule yet: [the job by itself](#the-job-by-itself) starts it every morning, once that is switched on.
 
 It begins when SiteGiant's files are there. How they arrive is the setting `route`. Only `folder` is built: somebody puts the set into a folder. It opens no page, signs in nowhere and sends nothing.
 
