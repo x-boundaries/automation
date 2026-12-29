@@ -357,9 +357,11 @@ class SalesOfAMonth(unittest.TestCase):
     def test_shopee_and_lazada_apart_only_when_the_feed_agrees_with_the_whole(self):
         off = json.loads(json.dumps(self.FX))
         off["feed"]["months"] = off["feed"]["months"][1:]
-        for fx in (off, dict(self.FX, feed=None)):
+        more = json.loads(json.dumps(self.FX))
+        more["item_days"]["rows"][0][4] = more["item_days"]["rows"][0][6] = 100100
+        for what, fx, both in (("no such month in the feed", off, 100000), ("no feed", dict(self.FX, feed=None), 100000), ("S$1 apart", more, 100100)):
             jan = js(self.CODE, dict(fx, **{"from": "2027-01"}), hm=True)["months"][1]["of"]
-            self.assertEqual((jan["Shopee"], jan["Lazada"], jan["Shopee + Lazada"]), (None, None, 100000))
+            self.assertEqual((jan["Shopee"], jan["Lazada"], jan["Shopee + Lazada"]), (None, None, both), what)
 
     def test_a_month_that_the_hub_holds_only_from_its_middle_has_no_sales(self):
         late = json.loads(json.dumps(self.FX))
@@ -562,7 +564,7 @@ CHART = r"""    may = false; tab.desk.put(await sheet.read()); draw(); await tic
     row("MG store + Shopify").focus(); row("MG store + Shopify").click(); await tick();
     const seen = (e) => { const r = e.getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight + 1; };
     out.open = { at: at(), expanded: row("MG store + Shopify").getAttribute("aria-expanded"), title: words($(".tg-detail h4")), cols: cols(), key: words($(".tg-detail .xbc-legend")), seen: seen($(".tg-detail")), wide: wide() };
-    $('[data-tg="shut"]').click(); await tick(); out.shut = [at(), view.querySelectorAll(".tg-detail").length];
+    $('[data-tg="shut"]').focus(); document.activeElement.click(); await tick(); out.shut = [at(), view.querySelectorAll(".tg-detail").length];
     pick("[data-tmonth]", "2027-01"); out.jan = { all: words(row("all")), sum: words($(".tg-sum")), mg: words(row("MG store + Shopify")) };
     pick("[data-tmonth]", "2027-07"); out.jul = { all: words(row("all")), sum: words($(".tg-sum")), jbm: words(row("JBM store")), wide: wide() };
     pick("[data-tyear]", "2026"); out.old = { month: $("[data-tmonth]").value, sum: words($(".tg-sum")), mg: words(row("MG store")) }; row("MG store").click(); await tick(); out.old.detail = words($(".tg-detail")); pick("[data-tyear]", "2027"); out.back = $("[data-tmonth]").value;
