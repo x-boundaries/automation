@@ -88,6 +88,16 @@ function apReadSheet(values) {
 }
 // ==== END xb_ap_approvals.js block "sheet" ====
 
+// ==== BEGIN xb_ap_approvals.js block "long-number" (generated: edit n8n-workflows/shared/xb_ap_approvals.js, then run n8n-workflows/scripts/generate_ap_approvals_code.py) ====
+// AutoCount keeps at most 30 characters of a supplier invoice number (INVOICE_NO_RE in autocount-ap-poster/xb_ap_poster.py),
+// so the poster holds a longer one for good (invoice_no_too_long). Add Row marks such a consignment invoice in check_flags
+// and in its note before anyone ticks it; Sync says the same words when the poster has held it.
+const AP_NUMBER_MAX = 30;
+const AP_FLAG_NUMBER_TOO_LONG = 'number_too_long';
+const AP_NUMBER_TOO_LONG = 'the supplier invoice number has more than ' + AP_NUMBER_MAX + ' characters, the most AutoCount takes, so the'
+  + ' poster can never post it. Ask accounts to key this bill into AutoCount by hand, then ask the automation owner to drop this row.';
+// ==== END xb_ap_approvals.js block "long-number" ====
+
 // ==== BEGIN xb_ap_approvals.js block "supplier" (generated: edit n8n-workflows/shared/xb_ap_approvals.js, then run n8n-workflows/scripts/generate_ap_approvals_code.py) ====
 // The supplier table (#197 v2). Two more tabs of the `AP approvals` Sheet, both read by header name:
 // - `Suppliers` (people edit it, on the approval page or in the Sheet): which AutoCount creditor, expense account

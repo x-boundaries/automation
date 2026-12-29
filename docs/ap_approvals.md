@@ -64,7 +64,7 @@ columns are found by header name, so a moved column still works; a missing or do
 | `ac2_doc_no` | automation | the AutoCount PI number once posted |
 | `note` | automation | what happened, in plain words, and what to do next |
 | `creditor_code`, `account_code`, `tax_code` (v2) | automation, then people | a bill's AutoCount creditor, expense account and tax code, filled from the supplier table when the row is added. People may change them while the row is `WAITING` with both boxes clear (on the approval page or in the Sheet); the approval takes them as they are at the tick. Empty on consignment rows. |
-| `check_flags` (v2) | automation | what the reader found odd on a bill, comma-separated: `sums_off`, `gst_off`, `not_in_pdf`, `scanned`, `supplier_mismatch`, `date_odd`, `total_jump` |
+| `check_flags` (v2) | automation | what the reader found odd on a bill, comma-separated: `sums_off`, `gst_off`, `not_in_pdf`, `scanned`, `supplier_mismatch`, `date_odd`, `total_jump`. On a consignment invoice only `number_too_long`, from Add Row: the invoice number has more than 30 characters, so do not approve it; accounts key it by hand |
 
 The item lines (our item codes, quantities, unit costs) stay out of the Sheet: they are in the pending file.
 Rows are matched by `row_id`, never by position. The protected columns stop staff from sorting the Sheet: use a
@@ -86,6 +86,7 @@ Number > Plain text), so a code such as `0100-000` keeps its leading zero.
 | `APPROVED` | the approved file is written; the poster picks it up on its next run | nothing (unticking Approve does not withdraw it) |
 | `DRY_RUN` | the poster is in dry run: it says whether it would post or hold; nothing was posted | nothing; read the note |
 | `HELD`, note `Held (...)` | a check failed before AutoCount was called (reason codes in the note); the poster keeps the approval and checks it again on every run | fix the cause (for example the supplier or item mapping in AutoCount): the poster then posts it by itself and the row turns `POSTED`. Ticking again changes nothing. To drop a held invoice for good, ask the automation owner |
+| `HELD`, note `Held (...)` with `invoice_no_too_long` | the supplier invoice number has more than 30 characters, the most AutoCount takes, so the poster can never post it | ask accounts to key the bill into AutoCount by hand, then ask the automation owner to drop the row. Ticking again changes nothing |
 | `HELD`, note `Held (ac2_login_refused)` | AutoCount refused the poster's login (no free seat, or the login failed). After that the poster makes no AutoCount login until its night run, just after midnight, so every approval waits for tonight | nothing: the poster tries it again by itself tonight. Ticking again changes nothing |
 | `HELD`, note `Not posted (...)` | AutoCount or the poster's link to it refused this approval (for example a closed period, a credit limit, or an AutoCount update); the poster never tries this approval again | fix the cause (ask accounts if unsure), then clear **Approve**: at the next sync the row goes back to `WAITING` with the note `Ready to approve again (last try not posted: <reason codes>)`, and a new **Approve** sends it again |
 | `POSTED` | the PI is in AutoCount (`ac2_doc_no`) | check it in AutoCount; tick **Undo** only to cancel it |
@@ -203,6 +204,9 @@ an unknown flag, more than 50 lines, a line without `description`, `amount` or `
 or links that are not Drive links. For a consignment invoice: an unknown key, a bad supplier
 name or invoice number, more than 100 lines, a quantity or cost with more than 4 decimals, lines that do not add up
 to the subtotal within S$0.05, or a subtotal plus tax that is not the total within S$0.01.
+A consignment invoice number of 31 to 40 characters is added and marked, because AutoCount takes 30: `number_too_long` in
+`check_flags` (a red mark on the approval page) and a note that starts with `Do not approve`. Rows added before this version
+have no mark; the poster holds them, and the note then says the same. Over 40 characters is refused.
 
 A consignment request with `check_result` `LOOK_ONLY` never writes anything: the consignment check sends it for an
 invoice that was filed as `MATCH` but no longer checks as one. Add Row answers `exists` when the row is in the Sheet,
@@ -693,6 +697,23 @@ not run, and Daily Notices then says nothing about a notice nobody confirmed.
 | Refresh Lists | `Lists Are Ready`, `Lists Were Checked` | `Build Lists Update`, `Build Error Alert` (also Execute Once), the note `Start Here` |
 
 Check, back up, update and read back each one as in steps 1 to 4 of Sync above. **Undo:** `PUT` its backup and read back.
+
+### Mark an invoice number that AutoCount cannot hold
+
+Add Row marks a consignment invoice whose number has more than 30 characters, and Sync says that accounts key it by hand. Before
+the first real consignment row. The order does not matter: an older page shows the mark as `number_too_long`.
+
+| What | New `parameters`, nothing else |
+| --- | --- |
+| Add Row (published) | `Validate Row Request` |
+| Sync (off) | `Decide Changes`; it comes with step 4.1 when that is still to be done |
+| Approval page | publish it again, as in the next section |
+
+1. Check, back up, update and read back each workflow as in steps 1 to 4 of Save Queue File above.
+2. Send the made-up consignment invoice of run 1 above with an invoice number of 31 characters. Must give: `added`, a row `WAITING`
+   with `check_flags` `number_too_long` and a note that starts `Do not approve`. Clean up as there.
+
+**Undo:** `PUT` the backups, activate Add Row, and read back.
 
 ### Publish the approval page with the codes that were sent
 
