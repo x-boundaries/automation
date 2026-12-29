@@ -300,17 +300,17 @@ class Marketing(Case):
         self.assertEqual(got["Profit after fees and marketing"][1:], ["not in yet"] * 2)
         self.assertEqual(got["Margin after fees and marketing"][1:], ["not in yet"] * 2)
         self.assertRegex(got["Profit after fees and marketing"][0], r"^-?[\d,.]+$")
-        self.assertIn("Lazada's programme fee is not in yet: it is missing from the monthly marketplace cost file.", t["note"])
+        self.assertIn("Lazada's programme fee is not in yet: it has no row in the Marketing costs Sheet.", t["note"])
         raw = one(fn="report", feed=self.feed, month="2026-11", rows=ROWS)["marketing"]
         self.assertEqual((raw["spend"][1:], raw["profitAfterMarketing"][1:], raw["marginAfterMarketing"][1:]), ([None] * 2,) * 3, "no sum takes a missing cost for 0")
 
     def test_a_month_without_figures_says_so_everywhere(self):
         v = self.view("2026-08")
         t = table(v, "marketing")
-        self.assertEqual((t["rows"], t["text"]), ([], "The marketing costs of Aug 2026 are not in yet: the month is missing from the monthly marketplace cost file. Every margin in this report is before them."))
+        self.assertEqual((t["rows"], t["text"]), ([], "The marketing costs of Aug 2026 are not in yet: the month has no row in the Marketing costs Sheet. Every margin in this report is before them."))
         self.assertIn(t["text"], one(fn="email", view=v)["plain"])
         self.assertNotIn("0.00", t["text"])
-        self.assertIn("missing from the monthly marketplace cost file", table(self.view("2026-08", rows=ROWS[:1]), "marketing")["text"], "a Sheet without rows names it too")
+        self.assertIn("no row in the Marketing costs Sheet", table(self.view("2026-08", rows=ROWS[:1]), "marketing")["text"], "a Sheet without rows says it too")
         wait = one(fn="view", feed=self.feed, month="2026-10", waiting="The marketing costs could not be loaded.")
         self.assertEqual(table(wait, "marketing")["text"], "The marketing costs could not be loaded. Every margin in this report is before them.")
 
@@ -337,7 +337,7 @@ class Marketing(Case):
         self.assertEqual(node({"fn": "read", "rows": []})[0]["error"], "sheet_layout")
 
     def test_figures_that_are_no_whole_cents_or_below_zero_are_refused_by_the_report_too(self):
-        good = {"label": "a made-up source", "months": {"2026-10": {SHOP: [{"id": "a", "name": "A", "says": "", "cents": 5, "final": True, "completeTo": "2026-10-31", "note": ""}], LAZ: []}}}
+        good = {"months": {"2026-10": {SHOP: [{"id": "a", "name": "A", "says": "", "from": "a made-up source", "cents": 5, "final": True, "completeTo": "2026-10-31", "note": ""}], LAZ: []}}}
         for cents_ in (-5, 1.5, "5"):
             x = copy.deepcopy(good)
             x["months"]["2026-10"][SHOP][0]["cents"] = cents_
@@ -372,8 +372,38 @@ class Marketing(Case):
 
     def test_lazadas_programme_fee_says_what_it_is(self):
         says = next(r["says"] for r in table(self.view(), "marketing")["rows"] if r["id"] == "Lazada's programme fee")
-        self.assertIn("What Lazada charges us for its seller programme", says)
-        self.assertIn("pays for our Lazada ads", says)
+        self.assertIn("What Lazada charged us that month for its seller programme.", says)
+        self.assertIn("Its voucher pays for our Lazada ads, so nothing is counted twice, also when some of it is not used yet.", says)
+        self.assertNotIn("by the vouchers used", says)
+
+    def test_each_cost_names_its_own_source_and_a_month_may_mix_them(self):
+        """Lazada's fee from Lazada's own monthly file, Shopee's costs from the cost file (row 229)."""
+        rows = copy.deepcopy(ROWS)
+        for r in rows[1:]:
+            if r[3] == "Lazada's programme fee" and r[1] == "10":
+                r[7] = "monthly file"
+        v = self.view(rows=rows)
+        t = table(v, "marketing")
+        said = {r["label"]: r["says"] for r in t["rows"] if not r["total"] and r.get("says")}
+        self.assertEqual({k: x.rsplit(" From ", 1)[1] for k, x in said.items()}, {"Shopee ads": "the monthly marketplace cost file.", "Shopee campaign packages": "the monthly marketplace cost file.", "Lazada's programme fee": "Lazada's own monthly file."})
+        self.assertEqual(t["title"], "Marketing costs, from the monthly marketplace cost file and Lazada's own monthly file")
+        self.assertIn("The costs come from the monthly marketplace cost file and Lazada's own monthly file: SiteGiant and AutoCount do not have them.", t["how"][0])
+        self.assertEqual(cells(t), cells(table(self.view(), "marketing")), "the source moves no figure")
+        self.assertTrue(one(fn="changes", old=dict(self.view(), schema=KEPT["sitegiant 2026-10"]["schema"], **META), now=v)["same"], "and keeps no new version")
+        self.assertEqual(table(self.view("2026-09", rows=rows), "marketing")["title"], "Marketing costs, from the monthly marketplace cost file", "a month names its own sources only")
+        pdf = " ".join(re.findall(r"\((.*?)\) Tj", one(fn="pdf", view=v)))
+        for out in (one(fn="email", view=v)["plain"], json.dumps(one(fn="book", view=v)), one(fn="screen", view=v).replace("&#39;", "'"), pdf):
+            self.assertIn("From Lazada's own monthly file.", out)
+
+    def test_the_monthly_file_is_the_platforms_own_and_any_other_source_is_refused(self):
+        rows = copy.deepcopy(ROWS)
+        rows[1][7] = "monthly file"
+        self.assertTrue(table(self.view("2026-09", rows=rows), "marketing")["rows"][0]["says"].endswith("From Shopee's own monthly file."))
+        for source in ("Monthly file", "Lazada", "own file", "toString"):
+            rows[1][7] = source
+            got = node({"fn": "read", "rows": rows})[0]
+            self.assertEqual((got["error"], got["rows"]), ("marketing_rows", [2]), source)
+            self.assertIn("the source is not cost file or monthly file", got["message"])
 
     def test_the_table_reads_from_top_to_bottom_so_it_has_no_sorting(self):
         page = one(fn="screen", feed=self.feed, month="2026-10", rows=ROWS, months=["2026-10"])
@@ -414,7 +444,7 @@ class OnScreen(Case):
             self.assertLessEqual(g["wide"], w, w)
             self.assertTrue(all(x <= 0 for x in g["tables"]), (w, g["tables"]))
             self.assertGreater(len(g["says"]), 7)
-            self.assertTrue(all(12 <= h <= 60 for h in g["says"]), "each plain line is in sight, not in a hint, and not squeezed into the first column: %s" % g["says"])
+            self.assertTrue(all(12 <= h <= 76 for h in g["says"]), "each plain line is in sight, not in a hint, and not squeezed into the first column: %s" % g["says"])
             self.assertGreater(max(g["bars"]), 60)
             self.assertGreaterEqual(min(g["bars"]), 2, "a small cost still shows")
 

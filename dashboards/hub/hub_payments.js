@@ -405,5 +405,5 @@
   var TABS = [["way", "From payout to margin"], ["columns", "SiteGiant's columns"], ["sales", "By month, day and order"]];
   // For the page's other view of the same months (hub_exports.js): one look and one set of rules for both.
   var kit = { need: need, whole: whole, text: text, list: list, sum: sum, flat: flat, has: has, isDay: isDay, monthLabel: monthLabel, capital: capital, both: both, money: money, shown: shown, many: many, mark: mark, wide: wide, inner: inner, row: row, figure: figure, orderList: orderList, monthSays: monthSays, goneOf: goneOf };
-  return { read: read, line: line, view: view, html: html, press: press, file: file, snapshot: snapshot, TABS: TABS, kit: kit };
+  return { read: read, line: line, view: view, html: html, press: press, file: file, snapshot: snapshot, TABS: TABS, MARGIN_OFF: MARGIN_OFF, kit: kit };
 });
