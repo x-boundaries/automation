@@ -606,8 +606,9 @@ def _returns(rows):
 class ShopeeOwnFiles:
     """New files that finance saved from Shopee. An extra: none of them, or a bad one, never stops a run (INT-AUT520-021)."""
 
-    _DAYS = r"\.\d{8}_\d{8}( ?\(\d+\))?\.xlsx"
-    NAMES = re.compile(rf"(Income\.released\.sg|my_balance_transaction_report\.shopee){_DAYS}")
+    _COPY = r"( ?\(\d+\))?"
+    NAMES = re.compile(rf"(?P<kind>Income\.released\.sg|my_balance_transaction_report\.shopee)\.\d{{8}}_(?P<to>\d{{8}}){_COPY}\.xlsx")
+    STATEMENT = re.compile(rf"monthly_report_(?P<month>\d{{4}}(?:0[1-9]|1[0-2]))01{_COPY}\.pdf")
 
     def __init__(self, folder):
         self._folder = folder
@@ -617,17 +618,19 @@ class ShopeeOwnFiles:
     def copy_new_to(self, folder, used):
         """Copies of the files that no run has used, each read alone first. The folder itself is only read."""
         try:
-            found = sorted(p for p in self._folder.iterdir() if self.NAMES.fullmatch(p.name)) if self._folder else None
+            found = sorted(p for p in self._folder.iterdir() if self.NAMES.fullmatch(p.name) or self.STATEMENT.fullmatch(p.name)) if self._folder else None
         except OSError:
             found = None
         if found is None:
             self.note = "no_folder"
             return []
-        paths = []
+        paths, whole_months = [], self._whole_months(found, used)
         for path in found:
+            if self.STATEMENT.fullmatch(path.name) and path not in whole_months:
+                continue
             try:
                 data = path.read_bytes()
-                if _sha(data) in {*used, *self.checksums}:
+                if _sha(data) in {*(() if path in whole_months else used), *self.checksums}:
                     continue
                 folder.mkdir(exist_ok=True)
                 (folder / path.name).write_bytes(data)
@@ -639,9 +642,30 @@ class ShopeeOwnFiles:
             paths.append(folder / path.name)
         return paths
 
+    def _whole_months(self, found, used):
+        """The files of each month whose statement lies beside a pair that ends with that month, when one of them is new.
+
+        They are read together, also when some were used before: the statement can come later, and shows that their last day has all its order income.
+        """
+        def is_new(path):
+            try:
+                return _sha(path.read_bytes()) not in used
+            except OSError:
+                return True  # the copy will fail, and say so
+        wanted = set()
+        for statement in found:
+            if month := self.STATEMENT.fullmatch(statement.name):
+                last = f"{marketplace_sales.Month(int(month['month'][:4]), int(month['month'][4:])).last:%Y%m%d}"
+                pair = {path: name["kind"] for path in found if (name := self.NAMES.fullmatch(path.name)) and name["to"] == last}
+                if len(set(pair.values())) == 2 and any(is_new(path) for path in (statement, *pair)):
+                    wanted |= {statement, *pair}
+        return wanted
+
     @staticmethod
     def _read_alone(path):
-        if ms.is_balance_report(path):
+        if path.suffix == ".pdf":
+            ms.read_shopee_statement(path)
+        elif ms.is_balance_report(path):
             ms.read_shopee_balance(path)
         else:
             ms.read_shopee([path], [])  # an adjustment nobody knows yet is no reason to leave the file out: the match holds its order
