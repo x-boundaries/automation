@@ -1168,10 +1168,17 @@ def health_report():
                             {"cells": ["Member discount check", "WARN", "23 Dec", "The till sync is late, invoice INV-2026-0123 waits"]}]}])
 
 
+BAR_CELL = re.compile(r'<td width="([^"]*)" height="[0-9]+" bgcolor="(#[0-9a-f]{6})"')
+
+
 def bars(html):
-    """[[(colour, width)]] of every row of bar cells, in the order of the page."""
-    rows = re.findall(r"<tr>((?:<td width=\"[^>]*bgcolor=[^>]*>(?:<div[^>]*>&nbsp;</div>|[^<]*)</td>)+)</tr>", html)
-    return [re.findall(r'<td width="([^"]*)" height="[0-9]+" bgcolor="(#[0-9a-f]{6})"', row) for row in rows]
+    """[[(width, colour)]] of every row that holds bar cells only, in the order of the page."""
+    rows = []
+    for part in html.split("<tr>")[1:]:
+        cells = [BAR_CELL.match(cell) for cell in part.split("</tr>")[0].split("</td>")[:-1]]
+        if cells and all(cells):
+            rows.append([cell.groups() for cell in cells])
+    return rows
 
 
 class ScoreboardTests(unittest.TestCase):
