@@ -1326,10 +1326,10 @@ def next_step(state, cfg: NativeConfig, *, run_id: str, now_ms: int, plan_notifi
             recovered_notifications = native_notify.recover(store, now_iso)
             native_notify.sweep(state, store, now_iso, unchecked=_intent_ids(waiting))
         plans = {stream: drive_stream_step(state, stream) for stream in V4_STREAMS}
-        stepping = [stream for stream in _v4_rotated(V4_STREAMS, state.cursor())
-                    if plans[stream][0] == "STEP" and plans[stream][3]["intent_id"] not in tried]
+        # A bill in `tried` counts for the ceiling: once that is reached, only this incident tells of it today.
+        stepping = [stream for stream in _v4_rotated(V4_STREAMS, state.cursor()) if plans[stream][0] == "STEP"]
         drive_capped = bool(stepping) and _at_ceiling(state, cfg, "DRIVE_UPLOAD", now_ms)
-        ready = [] if drive_capped else stepping
+        ready = [] if drive_capped else [stream for stream in stepping if plans[stream][3]["intent_id"] not in tried]
         if drive_capped:
             # P-4: visible, at most one owner incident per stream per ceiling period. No email is made about
             # the Gmail ceiling itself (that would be recursive); it is reported in status only.
@@ -1375,7 +1375,7 @@ def next_step(state, cfg: NativeConfig, *, run_id: str, now_ms: int, plan_notifi
             "next", "DRIVE_RECONCILE_PENDING", EXIT_OK, **common, intent_id=intent["intent_id"], stream=stream,
             intent_state=intent["state"], display_filename=invoice["display_filename"],
         )
-    if stepping:
+    if drive_capped:
         outcome = "CEILING_REACHED"
     elif packet is not None:
         outcome = packet["outcome"]

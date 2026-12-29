@@ -314,9 +314,9 @@ The daily runner keeps that contract true:
   the next run sends the email. An empty `probe` means that the run ended before its emails. The cause is
   `EG_DAILY_ACQUIRE_REFUSED` or `EG_DAILY_DEADLINE_REACHED` when `withheld_reasons` has one of them. Otherwise the last
   entry in `steps` names it, for example the email limit was reached.
-- UNKNOWN and HOLD are never retried and are told once: the next run reports as usual, with nothing to clear or
-  repair. After `EG_DAILY_FILED_NOTICE_UNCERTAIN` the bill is in Drive. Only its email is in doubt: look for the file in
-  the folder and for the email in the inbox.
+- An email that became UNKNOWN or HOLD is never sent again and is told once: the next run reports as usual, with nothing
+  to clear or repair. After `EG_DAILY_FILED_NOTICE_UNCERTAIN` the bill is in Drive. Only its email is in doubt: look for
+  the file in the folder and for the email in the inbox.
 - **A held-back report does not bring the 14:00 email in these cases:**
   - Another run of the same day submitted its report, before or after. The monitor counts one report a day, so a clean
     second run by hand before 14:00 hides the loss of the 11:30 run.
@@ -646,6 +646,9 @@ The backup of section 11.1 is older: it brings back the plain email.
 - A stuck upload no longer hides the other bill type's, and the owner hears of it once, after the check instead of before
   it ([an upload that waits](#an-upload-that-waits)).
 - A run that is refused its next step leads to the 14:00 email the same day, whatever the reason (section 5).
+- When a bill still waits and the other bill type takes the last upload of the limit, the owner gets the email about the
+  limit the same day, not the next one.
+- A bill that was released by hand and is held again gets a new `Needs Attention` email, once after each release.
 
 All of it is one install, beside the copy in use (`83a0762`). It needs the owner's OK. Steps 2 and 4 and the
 undo need an administrator window; the owner accepts the Windows prompt. Never do it from 11:00 SGT until the run of the day
@@ -665,7 +668,8 @@ has ended.
 6. **Second proof:** the next real bill is in Drive with Google's SHA-256, with one email.
 
 If an upload waits at the time of the install, the first new run checks it and, if it still waits, tells the owner once.
-One that was already told is not told again.
+One that was already told is not told again. A bill that was held again after a release before the install, with nobody
+told, gets its email at the first new run.
 
 **Undo:** put the kept `egdaily.ps1` back (it points at `83a0762`) and read its SHA-256 back. The state and notification
 files are the same for both copies and need nothing. Leave the new folder until the undo is proven.
