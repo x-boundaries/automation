@@ -8,7 +8,7 @@
  *   An item: { key, name, tip: [the figure, then what it is], segs: [{ v, c }] or none: "No figure" (why there is no bar),
  *     part: true while it still runs (striped),
  *     open: true or false when a press opens something; without it the bar cannot be pressed
- *     rows:    note, state: { level: "ok" | "warn" | "crit", text }, value, sub, total: true (the line that adds up),
+ *     rows:    state: { level: "ok" | "warn" | "crit", text }, value, sub, total: true (the line that adds up),
  *              marks: [{ at, look }], look "pace" for the dotted one
  *     columns: figure (over the bar, where there is room) }
  *   c is a name out of COLOURS. A bar starts at zero; a loss goes to the left, or down. A small amount keeps 3px, a zero has no bar.
@@ -47,16 +47,17 @@
     return out;
   }
   function money(cents) {
-    var d = Math.abs(cents) / 100, big = d >= 1e6, t = d < 1000 ? Math.floor(d) : big ? d / 1e6 : d / 1000;
-    return (cents < 0 && d >= 1 ? "-" : "") + "S$" + t.toLocaleString("en-SG", { maximumFractionDigits: d < 1000 ? 0 : 1 }) + (d < 1000 ? "" : big ? "m" : "k");
+    var whole = Math.round(cents / 100), d = Math.abs(whole), big = d >= 1e6, t = d < 1000 ? d : big ? d / 1e6 : d / 1000;
+    return (whole < 0 ? "-" : "") + "S$" + t.toLocaleString("en-SG", { maximumFractionDigits: d < 1000 ? 0 : 1 }) + (d < 1000 ? "" : big ? "m" : "k");
   }
 
   // What is drawn above and under zero, of an item's parts.
   function ends(item) { var e = { up: 0, down: 0 }; if (!item.none) item.segs.forEach(function (s) { if (number(s.v) > 0) e.up += s.v; else e.down += s.v; }); return e; }
   // A mark: a button when a press opens something, else a picture with a name. What the tip says stands in it, hidden.
   function mark(chart, item, first, cls, inner) {
-    var press = item.open !== undefined, tag = press ? "button" : "div";
-    return "<" + tag + (press ? ' type="button" aria-expanded="' + !!item.open + '"' : ' role="img"') + ' class="xbc-m ' + cls + '" data-xbc-key="' + esc(chart.id + "|" + item.key) + '" tabindex="' + (first ? 0 : -1) + '" aria-label="' + esc([item.name].concat(item.tip).join(". ")) + '">' +
+    var press = item.open !== undefined, tag = press ? "button" : "div", how = item.state ? item.state.text : item.none;
+    var said = [item.name].concat(how && item.tip.indexOf(how) < 0 ? how : [], item.tip).join(". ");
+    return "<" + tag + (press ? ' type="button" aria-expanded="' + !!item.open + '"' : ' role="img"') + ' class="xbc-m ' + cls + '" data-xbc-key="' + esc(chart.id + "|" + item.key) + '" tabindex="' + (first ? 0 : -1) + '" aria-label="' + esc(said) + '">' +
       inner + '<span class="xbc-said" hidden>' + item.tip.map(function (t, i) { return i ? "<span>" + esc(t) + "</span>" : "<b>" + esc(t) + "</b>"; }).join("") + "</span></" + tag + ">";
   }
   function group(chart, cls, html) { return '<div class="' + cls + '" role="group" aria-label="' + esc(chart.label) + '" data-xbc="' + esc(chart.id) + '">' + html + "</div>"; }
@@ -75,7 +76,7 @@
     var labels = (chart.axis || []).filter(function (a) { var x = (a.at - low) / (high - low); return !taken.some(function (t) { return Math.abs(t - x) < APART; }) && taken.push(x); });
     return '<div class="xbc">' + (labels.length ? '<div class="xbc-axis" aria-hidden="true"><span>' + labels.map(function (a) { return '<i style="left:' + at(a.at) + '"' + (a.at === low ? ' class="first"' : "") + ">" + esc(a.text) + "</i>"; }).join("") + "</span></div>" : "") +
       group(chart, "xbc-rows", chart.items.map(function (it, i) {
-        return mark(chart, it, !i, "xbc-row" + (it.total ? " total" : ""), '<span class="xbc-name">' + esc(it.name) + (it.state ? '<small><span class="pill ' + esc(it.state.level) + '">' + esc(it.state.text) + "</span></small>" : "") + (it.note ? "<small>" + esc(it.note) + "</small>" : "") + "</span>" +
+        return mark(chart, it, !i, "xbc-row" + (it.total ? " total" : ""), '<span class="xbc-name">' + esc(it.name) + (it.state ? '<small><span class="pill ' + esc(it.state.level) + '">' + esc(it.state.text) + "</span></small>" : "") + "</span>" +
           '<span class="xbc-track"><i class="xbc-zero" style="left:' + at(0) + '"></i>' + (it.none ? '<i class="xbc-none" style="left:' + at(0) + '">' + esc(it.none) + "</i>" : side(it, true) + side(it, false)) +
           (it.marks || []).map(function (m) { return '<i class="xbc-mark' + (m.look === "pace" ? " pace" : "") + '" style="left:' + at(m.at) + '"></i>'; }).join("") + "</span>" +
           '<span class="xbc-val">' + esc(it.value) + (it.sub ? "<small>" + esc(it.sub) + "</small>" : "") + "</span>");

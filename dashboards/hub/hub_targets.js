@@ -435,7 +435,7 @@
     }
 
     // ---- The chart: each channel's sales against its own target in one month, and one channel month by month
-    function dollars(c) { return c < 0 && Math.round(c / 100) ? "-S$" + whole(-c) : "S$" + whole(Math.abs(c)); }
+    function dollars(c) { var r = Math.round(c / 100) * 100; return (r < 0 ? "-S$" : "S$") + show(Math.abs(r)); }
     function thisMonth() { return env.now().slice(0, 7); }
     // The month picked; else the newest one with sales, this month before a finished day in a year without any, or January.
     function chartMonth() {
@@ -481,7 +481,7 @@
     function detail(c) {
       var ms = monthsOf(s.year).filter(function (ym) { return ym <= thisMonth(); }), held = ms.map(function (ym) { return stand(c, ym); }), from = held.findIndex(function (x) { return x.sales !== null; });
       return '<div class="tg-detail"><div class="tg-bar"><h4>' + esc(c) + ", month by month</h4>" + btn("shut", "Close") + "</div>" + (from < 0 ? "<p>The Hub holds no sales of " + s.year + ".</p>"
-        : (from ? '<p class="small muted">The Hub holds them from ' + monthName(ms[from]) + " on.</p>" : "") + XC.columns({ id: CHART + "-months", label: c + ", net sales by month", axis: XC.money, items: held.slice(from).map(function (x, i) {
+        : (from ? '<p class="small muted">The Hub holds sales from ' + monthName(ms[from]) + " on.</p>" : "") + XC.columns({ id: CHART + "-months", label: c + ", net sales by month", axis: XC.money, items: held.slice(from).map(function (x, i) {
           return { key: ms[from + i], name: monthName(ms[from + i]).slice(0, 3), tip: x.tip, none: x.none, part: x.part, segs: x.segs, figure: x.none ? "" : XC.money(x.sales) };
         }) }) + XC.legend(partKeys((held.filter(function (x) { return x.parts.length; })[0] || { parts: [] }).parts).concat(
           held.reduce(function (keys, x, i) { return x.part ? [openKey(ms[i])] : keys; }, []), held.slice(from).some(function (x) { return x.none; }) ? { look: "none", text: "No figure" } : []))) + "</div>";
@@ -495,7 +495,7 @@
       rows.forEach(function (r) { if (!r.none) keys = keys.concat(partKeys(r.stand.parts)); });
       if (part) keys.push(openKey(ym));
       if (some(function (r) { return r.none; })) keys.push({ look: "none", text: "No target or no figure" });
-      return '<p class="tg-sum">' + esc(sumLine(ym, rows)) + "</p>" + XC.rows({ id: CHART, label: "Net sales against target by channel, " + monthName(ym), max: 1.2, items: all, axis: [{ at: 1, text: "Target" }, { at: 0, text: "0%" }, { at: 0.5, text: "50%" }] }) +
+      return '<p class="tg-sum say">' + esc(sumLine(ym, rows)) + "</p>" + XC.rows({ id: CHART, label: "Net sales against target by channel, " + monthName(ym), max: 1.2, items: all, axis: [{ at: 1, text: "Target" }, { at: 0, text: "0%" }, { at: 0.5, text: "50%" }] }) +
         XC.legend(keys) + (channel ? detail(channel) : "");
     }
     function monthPick(ym) {

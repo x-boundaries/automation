@@ -40,10 +40,15 @@ def js(code):
 class WhatIsDrawn(unittest.TestCase):
     def test_a_name_with_markup_is_text_everywhere(self):
         bad = '<img src=x onerror=1>"&'
-        html = js("const b = %s; return C.rows({ id: b, label: b, axis: [{ at: 0, text: b }], items: [{ key: b, name: b, note: b, state: { level: 'ok', text: b }, segs: [{ v: 1, c: 'mg' }], value: b, sub: b, tip: [b, b] }, { key: 'n', name: b, none: b, tip: [b] }] })"
+        html = js("const b = %s; return C.rows({ id: b, label: b, axis: [{ at: 0, text: b }], items: [{ key: b, name: b, state: { level: 'ok', text: b }, segs: [{ v: 1, c: 'mg' }], value: b, sub: b, tip: [b, b] }, { key: 'n', name: b, none: b, tip: [b] }] })"
                   " + C.columns({ id: b, label: b, axis: () => b, items: [{ key: b, name: b, segs: [{ v: 1, c: 'mg' }], figure: b, tip: [b] }, { key: 'n', name: b, none: b, tip: [b] }] }) + C.legend([{ c: 'mg', text: b }]);" % json.dumps(bad))
         self.assertNotIn("<img", html)
         self.assertGreaterEqual(html.count("&lt;img src=x onerror=1&gt;&quot;&amp;"), 20)
+
+    def test_the_name_for_a_screen_reader_has_the_state_and_the_words_of_a_dashed_box(self):
+        names = js("return C.rows({ id: 'x', label: 'x', items: [{ key: 'a', name: 'A', state: { level: 'warn', text: 'Behind pace' }, segs: [{ v: 1, c: 'mg' }], tip: ['S$1', 'Mar'] }, { key: 'b', name: 'B', none: 'Target is 0', tip: ['S$2', 'Mar'] }, { key: 'c', name: 'C', none: 'No figure', tip: ['No figure', 'Mar'] }] })"
+                   " + C.columns({ id: 'y', label: 'y', axis: String, items: [{ key: 'd', name: 'D', none: 'Not started', tip: ['S$0'] }] });")
+        self.assertEqual(re.findall(r'data-xbc-key="[^"]*" tabindex="-?\d" aria-label="([^"]*)"', names), ["A. Behind pace. S$1. Mar", "B. Target is 0. S$2. Mar", "C. No figure. Mar", "D. Not started. S$0"])
 
     def test_a_colour_is_a_name_from_the_list_and_nothing_else(self):
         self.assertEqual(js("return ['red;}', '#fff', 'url(x)', '', undefined].map((c) => { try { C.rows({ id: 'x', label: 'x', items: [{ key: 'a', name: 'a', segs: [{ v: 1, c }], tip: ['1'] }] }); return 'drawn'; } catch (e) { return 'refused'; } });"), ["refused"] * 5)
@@ -56,8 +61,9 @@ class WhatIsDrawn(unittest.TestCase):
     def test_the_figures_on_the_axis_are_round_and_hold_every_bar(self):
         self.assertEqual(js("return [C.ticks(0, 230), C.ticks(-20, 90), C.ticks(0, 0), C.ticks(0, 0.3)];"), [[0, 100, 200, 300], [-50, 0, 50, 100], [0], [0, 0.1, 0.2, 0.3]])
 
-    def test_money_is_short_on_an_axis(self):
+    def test_money_is_short_and_rounded_to_the_nearest(self):
         self.assertEqual(js("return [0, 99900, 1234500, 25000000, -1234500, 123456700000].map(C.money);"), ["S$0", "S$999", "S$12.3k", "S$250k", "-S$12.3k", "S$1,234.6m"])
+        self.assertEqual(js("return [71360, 71349, -71360, 99960, 40, -40, 50, -50].map(C.money);"), ["S$714", "S$713", "-S$714", "S$1k", "S$0", "S$0", "S$1", "S$0"])
 
     def test_labels_of_the_axis_that_would_touch_leave_out_the_later_ones(self):
         html = js("return C.rows({ id: 'x', label: 'x', axis: [{ at: 1, text: 'Target' }, { at: 0, text: '0%' }, { at: .5, text: '50%' }], items: [{ key: 'a', name: 'a', segs: [{ v: 5, c: 'mg' }], tip: ['1'] }] });")
@@ -89,8 +95,8 @@ __CSS__</style><script>if (window.name.includes("dark")) document.documentElemen
     out.rows = { track, zero, a: bars("t|a"), b: bars("t|b"), c: bars("t|c"), d: bars("t|d").length, e: bars("t|e").length, marks: [...mark("t|b").querySelectorAll(".xbc-mark")].map((m) => box(m).left), target: box(mark("t|a").querySelector(".xbc-mark")).left,
       none: getComputedStyle(mark("t|e").querySelector(".xbc-none")).borderTopStyle, noneText: mark("t|e").querySelector(".xbc-none").textContent, striped: ["a", "b"].map((k) => getComputedStyle(mark("t|" + k).querySelector(".xbc-bar")).backgroundImage.includes("repeating")), colours: ["a", "b"].map((k) => getComputedStyle(mark("t|" + k).querySelector(".xbc-bar")).backgroundColor),
       high: Math.min(...[...view.querySelectorAll("button.xbc-row, .seg button")].map((e) => e.getBoundingClientRect().height)) };
-    const plot = box($(".xbc-plot")), colBars = (k) => [...mark("m|" + k).querySelectorAll(".xbc-bar")].map(box), base = colBars("Jan")[0].bottom;
-    out.cols = { base, jan: colBars("Jan"), dec: colBars("Dec"), jul: colBars("Jul"), apr: { bars: colBars("Apr").length, none: getComputedStyle(mark("m|Apr").querySelector(".xbc-none")).borderTopStyle, high: box(mark("m|Apr").querySelector(".xbc-none")).height }, striped: getComputedStyle(mark("m|Dec").querySelector(".xbc-bar")).backgroundImage.includes("repeating"),
+    const colBars = (k) => [...mark("m|" + k).querySelectorAll(".xbc-bar")].map(box), base = colBars("Jan")[0].bottom;
+    out.cols = { base, plot: box(mark("m|Jul").querySelector(".xbc-plot")), jan: colBars("Jan"), dec: colBars("Dec"), jul: colBars("Jul"), apr: { bars: colBars("Apr").length, none: getComputedStyle(mark("m|Apr").querySelector(".xbc-none")).borderTopStyle, high: box(mark("m|Apr").querySelector(".xbc-none")).height }, striped: getComputedStyle(mark("m|Dec").querySelector(".xbc-bar")).backgroundImage.includes("repeating"),
       names: [...view.querySelectorAll(".xbc-short")].filter((e) => getComputedStyle(e).visibility === "visible").map((e) => { const r = document.createRange(); r.selectNodeContents(e); return box(r); }), caps: [...view.querySelectorAll(".xbc-cap")].filter((e) => e.getClientRects().length).map((e) => [e.textContent, box(e)]) };
     out.wide = [document.documentElement.scrollWidth - innerWidth, view.scrollWidth - view.clientWidth];
     const away = $(".xbc-away"); out.away = { cell: away.querySelector("td").getClientRects().length, seen: getComputedStyle(away.querySelector("td")).visibility, high: away.getBoundingClientRect().height };
@@ -130,6 +136,7 @@ class OnAPage(unittest.TestCase):
             self.assertAlmostEqual(v["a"][0]["left"], v["zero"], delta=1.5, msg=where)
             self.assertAlmostEqual(v["a"][0]["width"], 1.08 * one, delta=2, msg=where)
             self.assertAlmostEqual(v["c"][0]["right"], v["zero"], delta=1.5, msg=where + ": left of zero")
+            self.assertGreaterEqual(v["c"][0]["left"], v["track"]["left"] - 1, where + ": and not over the name")
             self.assertAlmostEqual(v["c"][0]["width"], 0.2 * one, delta=2, msg=where)
             self.assertAlmostEqual(v["marks"][1] - v["zero"], 0.4 * one, delta=2, msg=where + ": the even pace")
             self.assertLessEqual(v["a"][0]["right"], v["track"]["right"] + 1, where + ": over the target and still in its box")
@@ -157,6 +164,7 @@ class OnAPage(unittest.TestCase):
             self.assertAlmostEqual(dec / jan, 121 / 110, delta=0.02, msg=where)
             self.assertAlmostEqual(c["dec"][0]["bottom"], c["base"], delta=1, msg=where)
             self.assertAlmostEqual(c["jul"][0]["top"], c["base"], delta=1, msg=where)
+            self.assertLessEqual(c["jul"][0]["bottom"], c["plot"]["bottom"] + 1, where + ": and not over the month's name")
             self.assertAlmostEqual(c["jul"][0]["height"] / jan, 20 / 110, delta=0.02, msg=where)
 
     def test_nothing_is_wider_than_the_page_and_the_names_do_not_touch(self):

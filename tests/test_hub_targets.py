@@ -379,19 +379,22 @@ class TheChart(unittest.TestCase):
       const tab = T.make(Object.assign({ me: () => "A", may: () => false, now: () => x.at || "2027-03-10T15:00:00+08:00", esc: String, timeOf: String, how: (n) => n.join(" "), phone: () => false, profiles: () => Promise.resolve({}), draw: () => {} },
         { sales: (ym) => (ym === "2027-03" ? x.now && sold(...x.now) : null) }));
       tab.desk.put(HEAD.concat(Object.entries(Object.assign({}, b, x.targets)).filter((e) => e[1] !== null).map(([c, v]) => ["2027", "3", c, v.toFixed(2), "none", "u", "", ""])));
+      if (x.open) { const root = { ownerDocument: { defaultView: { addEventListener() {} } }, on: {}, addEventListener(t, f) { (this.on[t] = this.on[t] || []).push(f); }, contains: () => true, querySelectorAll: () => [] }, m = { tagName: "BUTTON", closest: (q) => (q === "[data-xbc-key]" ? m : q === "[data-xbc]" ? { getAttribute: () => "hub-targets" } : null), matches: () => false, getAttribute: () => "hub-targets|" + x.open };
+        tab.mount(root); root.on.click.forEach((f) => f({ target: m })); }
       const html = tab.html(), said = {}; for (const m of html.matchAll(/data-xbc-key="hub-targets\\|([^"]*)" tabindex="-?\\d" aria-label="([^"]*)"/g)) said[m[1]] = m[2];
       const row = (k) => html.split('data-xbc-key="hub-targets|' + k + '"')[1].split('<span class="xbc-said')[0].replace(/<[^>]+>/g, " ").replace(/^[^>]*>/, "").replace(/\\s+/g, " ").trim();
-      return { said, rows: Object.fromEntries(Object.keys(said).map((k) => [k, row(k)])), sum: html.match(/<p class="tg-sum">(.*?)<\\/p>/)[1], legend: (html.match(/xbc-legend">(.*?)<\\/div>/) || ["", ""])[1].replace(/<[^>]+>/g, "|").replace(/\\|+/g, "|"), striped: (html.match(/xbc-bar part/g) || []).length };"""
+      return { said, rows: Object.fromEntries(Object.keys(said).map((k) => [k, row(k)])), cap: (html.match(/xbc-cap keep"[^>]*>(.*?)</) || [])[1], sum: html.match(/<p class="tg-sum[^"]*">(.*?)<\\/p>/)[1], legend: (html.match(/xbc-legend">(.*?)<\\/div>/) || ["", ""])[1].replace(/<[^>]+>/g, "|").replace(/\\|+/g, "|"), striped: (html.match(/xbc-bar part/g) || []).length };"""
 
-    def draw(self, now=None, at=None, **targets):
-        return js(self.CODE, {"now": now, "at": at, "targets": {k.replace("_and_", " + ").replace("_", " "): v for k, v in targets.items()}})
+    def draw(self, now=None, at=None, open=None, **targets):
+        return js(self.CODE, {"now": now, "at": at, "open": open, "targets": {k.replace("_and_", " + ").replace("_", " "): v for k, v in targets.items()}})
 
     SOLD = {"MG store": 40000, "Shopify": 10000, "JBM store": 0, "Shopee": 30000, "Lazada": 10000, "Wholesale and other": 30000}
 
     def test_a_month_that_still_runs_is_compared_with_its_even_pace(self):
         r = self.draw([120000, 9, 31, self.SOLD])
         self.assertEqual(list(r["said"]), ["MG store", "Shopify", "JBM store", "Shopee", "Lazada", "Wholesale and other", "all"])
-        self.assertEqual(r["said"]["MG store"], "MG store. S$400. MG store, 1 to 9 Mar 2027, still running. 40.0% of the target S$1,000. S$600 to go")
+        self.assertEqual(r["said"]["MG store"], "MG store. On pace. S$400. MG store, 1 to 9 Mar 2027, still running. 40.0% of the target S$1,000. S$600 to go")
+        self.assertTrue(r["said"]["Shopify"].startswith("Shopify. Behind pace. S$100."))
         self.assertEqual(r["rows"]["MG store"], "MG store On pace 40.0% S$400 of S$1,000")
         self.assertEqual(r["rows"]["Shopify"], "Shopify Behind pace 20.0% S$100 of S$500")
         self.assertEqual(r["rows"]["JBM store"], "JBM store Behind pace 0.0% S$0 of S$100")
@@ -411,13 +414,14 @@ class TheChart(unittest.TestCase):
         r = self.draw([120000, 31, 31, self.SOLD])
         self.assertEqual((r["rows"]["MG store"], r["rows"]["Wholesale and other"]), ("MG store Short 40.0% S$400 of S$1,000", "Wholesale and other Target met 100.0% S$300 of S$300"))
         self.assertIn("MG store, Mar 2027. 40.0% of the target S$1,000. S$600 short", r["said"]["MG store"])
+        self.assertTrue(r["said"]["MG store"].startswith("MG store. Short. ") and r["said"]["Wholesale and other"].startswith("Wholesale and other. Target met. "))
         self.assertIn("Exactly on target", r["said"]["Wholesale and other"])
         self.assertEqual((r["sum"], r["striped"]), ("All channels: S$1,200 of S$2,500, 48.0% of target. 1 of 6 met their target.", 0))
 
     def test_a_figure_for_two_channels_is_one_bar_with_both_in_it(self):
         r = self.draw([120000, 9, 31, self.SOLD], Shopee_and_Lazada=800)
         self.assertEqual(list(r["said"]), ["MG store", "Shopify", "JBM store", "Shopee + Lazada", "Wholesale and other", "all"])
-        self.assertEqual(r["said"]["Shopee + Lazada"], "Shopee + Lazada. S$400. Shopee + Lazada, 1 to 9 Mar 2027, still running. 50.0% of the target S$800. S$400 to go. Shopee S$300, own target S$400. Lazada S$100, own target S$200")
+        self.assertEqual(r["said"]["Shopee + Lazada"], "Shopee + Lazada. On pace. S$400. Shopee + Lazada, 1 to 9 Mar 2027, still running. 50.0% of the target S$800. S$400 to go. Shopee S$300, own target S$400. Lazada S$100, own target S$200")
         self.assertIn("|Shopee|Lazada|", r["legend"], "two colours in one bar are named")
         r = self.draw([120000, 9, 31, dict(self.SOLD, Shopee=None, Lazada=None, **{"Shopee + Lazada": 40000})], Shopee_and_Lazada=800)
         self.assertTrue(r["said"]["Shopee + Lazada"].endswith("S$400 to go"), "the parts are not known, the figure for both is")
@@ -427,6 +431,7 @@ class TheChart(unittest.TestCase):
         r = self.draw([120000, 9, 31, dict(self.SOLD, Shopee=None, Lazada=None)], Shopify=None, JBM_store=0)
         self.assertEqual(r["rows"]["Shopify"], "Shopify No target yet - S$100 sold")
         self.assertEqual(r["rows"]["JBM store"], "JBM store Target is 0 - S$0 of S$0")
+        self.assertEqual([r["said"][c].count(w) for c, w in (("Shopify", "No target yet"), ("JBM store", "Target is 0"), ("Shopee", "No figure"))], [1, 1, 1], "said, and once")
         self.assertEqual(r["rows"]["Shopee"], "Shopee No figure - Target S$400")
         self.assertEqual(r["rows"]["all"], "All channels No target yet - S$1,200 sold")
         self.assertEqual(r["sum"], "All channels: S$1,200 after 9 of 31 days. There is no total target yet: not every channel has one.")
@@ -437,6 +442,11 @@ class TheChart(unittest.TestCase):
         self.assertEqual(r["rows"]["MG store"], "MG store No finished day yet - Target S$1,000")
         self.assertEqual(r["said"]["MG store"], "MG store. No finished day yet. MG store, Mar 2027. The target is S$1,000")
         self.assertEqual(r["sum"], "Mar 2027 has no finished day yet.")
+
+    def test_a_month_with_cents_reads_the_same_in_the_row_the_tip_and_over_its_column(self):
+        for cents, said in ((71360, "S$714"), (-71360, "-S$714"), (-51, "-S$1"), (-50, "S$0"), (-40, "S$0")):
+            r = self.draw([cents, 9, 31, {c: cents if c == "JBM store" else 0 for c in self.SOLD}], open="JBM store")
+            self.assertEqual((r["rows"]["JBM store"].split("% ")[1], r["said"]["JBM store"].split(". ")[2], r["cap"]), (said + " of S$100", said, said))
 
     def test_more_given_back_than_sold(self):
         r = self.draw([-50000, 9, 31, dict(self.SOLD, **{"MG store": -20000})])
@@ -572,13 +582,19 @@ CHART = r"""    may = false; tab.desk.put(await sheet.read()); draw(); await tic
     if (phone) open("2027-01"); out.table.jan = text();
     $('[data-xbc-view="hub-targets|chart"]').click(); await tick();
     may = true; draw(); act("edit"); await tick(); out.edit = { boxes: view.querySelectorAll("[data-tbox], [data-tm]").length > 0, marks: view.querySelectorAll("[data-xbc-key], [data-xbc-view]").length, away: view.querySelectorAll(".xbc-away").length };
-    act("cancel"); await tick(); out.again = view.querySelectorAll("[data-xbc-key]").length;"""
+    act("cancel"); await tick(); out.again = view.querySelectorAll("[data-xbc-key]").length;
+    // The heading that stays in view (hub_place.js), with a channel open that the Hub holds from February on. No frame clock in this Chrome: a timer.
+    window.requestAnimationFrame = (f) => setTimeout(f, 5); delete SOLD["2027-01"]; row("MG store + Shopify").click();
+    view.insertAdjacentHTML("beforebegin", '<div id="top"><div class="xbt-band"><nav class="xbt-tabs"><button class="xbt-tab">Page</button></nav></div></div><div id="tabs"></div><div id="ctrls"><div class="fb">Filters</div></div>');
+    const id = (i) => document.getElementById(i), place = XBHubPlace.make({ view, band: id("top"), tabs: id("tabs"), bar: id("ctrls"), root: document.documentElement, pages: () => [], now: () => ({}), onPick: () => {} });
+    place.hold(draw); scrollTo(0, scrollY + $(".xbc-rows").getBoundingClientRect().top + 60); dispatchEvent(new Event("scroll")); for (let i = 0; i < 6; i++) await tick();
+    out.heading = { heads: [...document.querySelectorAll(".hub-head")].map(words).filter((t) => t.startsWith("Sales against target")), sum: words($(".tg-sum")), held: words($(".tg-detail p")) };"""
 
 
 def on_the_page(steps):
     read = lambda *p: (ROOT / "dashboards").joinpath(*p).read_text(encoding="utf-8")
-    page = PAGE % {"steps": steps, "rows": json.dumps(FIXTURE["rows"]), "css": "".join(read(*p) for p in (("shared", "xb_look.css"), ("shared", "xb_charts.css"), ("hub", "hub_look.css"), ("hub", "hub_targets.css"))),
-                   "js": "\n".join(read(*p) for p in (("shared", "xb_sheet.js"), ("shared", "xb_charts.js"), ("hub", "hub_tables.js"), ("hub", "hub_xlsx.js"), ("hub", "hub_targets.js")))}
+    page = PAGE % {"steps": steps, "rows": json.dumps(FIXTURE["rows"]), "css": "".join(read(*p) for p in (("shared", "xb_look.css"), ("shared", "xb_charts.css"), ("hub", "hub_look.css"), ("hub", "hub_place.css"), ("hub", "hub_targets.css"))),
+                   "js": "\n".join(read(*p) for p in (("shared", "xb_sheet.js"), ("shared", "xb_charts.js"), ("hub", "hub_tables.js"), ("hub", "hub_xlsx.js"), ("hub", "hub_place.js"), ("hub", "hub_targets.js")))}
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         # One at a time: two frames in one window take the focus from each other.
         r = {name: run_chrome(page, tmp, [(name, width, 700)], name)[0]["result"] for name, width in (("computer", 1280), ("phone", 375))}
@@ -631,6 +647,14 @@ class ChartAndTable(unittest.TestCase):
             self.assertEqual((r["old"]["month"], r["old"]["sum"]), ("2026-01", "The Hub does not hold Jan 2026 from its first day, so there are no sales to compare."), where)
             self.assertIn("The Hub holds no sales of 2026.", r["old"]["detail"], where)
             self.assertEqual(r["back"], "2027-03", where)
+
+    def test_the_heading_that_stays_in_view_has_the_charts_own_line(self):
+        for where, r in self.r.items():
+            h = r["heading"]
+            self.assertEqual(h["held"], "The Hub holds sales from Feb 2027 on.", where)
+            self.assertEqual(len(h["heads"]), 1, where)
+            self.assertNotIn("The Hub holds", h["heads"][0], where)
+        self.assertIn(self.r["computer"]["heading"]["sum"], self.r["computer"]["heading"]["heads"][0])
 
     def test_the_switch_and_the_boxes(self):
         for where, r in self.r.items():
