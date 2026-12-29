@@ -11,29 +11,35 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import date
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tests"))
 import tests.test_hub_figures as figures  # noqa: E402
+from tests.test_hub_exports import Block  # noqa: E402
+from tests.test_hub_payments import Reports  # noqa: E402
 from tests.test_xb_dash_top import run_chrome  # noqa: E402
 
-SHOP, LAZ = "Shopee", "Lazada"
+SHOP, LAZ, SHOPS = "Shopee", "Lazada", "Stores, wholesale and Metro"
 COSTS = json.loads((ROOT / "tests/fixtures/marketing_costs.fake.fixture").read_text(encoding="utf-8"))
 NOW = "2026-11-11T09:00:00+08:00"
 # Titles in the Hub's tables that are no figure: what a row is, or how it is marked.
 NO_FIGURE = {"Brand", "Category", "Item", "Platform", "#", "Step", "Why", "In AutoCount", "Look at", "Checks", "Best size", "Best colour", "Order"}
+# The figures whose titles stand in the private page itself, not in the shared word list: Order lookup and Stores.
+PAGE_ONLY = {"Gross sale", "Voucher share", "Fee share", "Late fee share", "Net margin", "Number of sales", "Average basket"}
 VIEWS = ["home", "report", "sales summary", "sales trend", "sales top", "sales items", "sales net", "sales orders", "sales stores", "sales issues", "sales history", "sales targets",
          "buying speed", "buying seasons", "buying stock", "buying forecast", "consign"]
 NODE = r"""
 const D = process.argv[1], hub = (n) => require(D + '/hub/' + n + '.js');
-const HM = hub('hub_metrics'), FD = hub('hub_finished'), HN = hub('hub_marketplace'), HF = hub('hub_figures'), HH = hub('hub_home'), MK = hub('hub_marketing'), SR = hub('hub_sources');
+const HM = hub('hub_metrics'), FD = hub('hub_finished'), HN = hub('hub_marketplace'), HF = hub('hub_figures'), HH = hub('hub_home'), HP = hub('hub_payments'), HE = hub('hub_exports'), MK = hub('hub_marketing'), SR = hub('hub_sources');
 let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => process.stdout.write(JSON.stringify(JSON.parse(s).map((j) => {
   try {
     if (j.fn === 'static') return { figures: SR.FIGURES, lanes: SR.LANES, views: SR.VIEWS };
     if (j.fn === 'links') return SR.linksHtml(j.view);
     const cut = FD.cut(j.feed, j.days), net = j.net ? HN.parse(j.net) : null, model = HM.parseItemDays(cut.days);
-    const f = HF.of({ days: cut.days, raw: cut.feed, model, feed: HM.parseMarginFeed(cut.feed), read: j.net ? HN.items(j.net, net) : { block: null, why: 'missing', detail: '' }, index: null, shopify: Object.assign({ raw: null, why: 'missing', today: j.now.slice(0, 10) }, j.shopify) });
+    const f = HF.of({ days: cut.days, raw: cut.feed, model, feed: HM.parseMarginFeed(cut.feed), read: j.net ? HN.items(j.net, net) : { block: null, why: 'missing', detail: '' }, index: null, shopify: Object.assign({ raw: null, why: 'missing', today: j.now.slice(0, 10) }, j.shopify), docs: j.docs ? { on: true, orders: j.docs.map((o) => ({ part: 'shopify', number: o.number, docs: o.days.map((d) => ({ day: HM.dayNum(d) })) })), lines: [] } : null });
+    if (j.other) f.raw.months.forEach((m) => { m.platforms.Shopee.cost += j.other; });
     if (j.fn === 'names') {
       const rep = HM.reportTables(HM.monthlyReport(f.feed, '2026-10', { model: f.model, supplied: { marketing: MK.toSupplied(MK.read(j.costs)) } }));
       const W = hub('hub_words'), by = (k) => rep.tables.filter((t) => t.key === k)[0], out = { columns: Object.keys(W.common), report: [], tiles: HM.homeTiles(f.model, f.feed, { month: '2026-10', channels: [] }).tiles.map((t) => t.label) };
@@ -42,10 +48,10 @@ let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => process
       ['brands', 'items'].forEach((k) => { out.report = out.report.concat(by(k).columns.slice(1)); });
       return out;
     }
-    const feed = Object.assign({}, f.feed, { months: f.feed.months.map((m) => Object.assign({}, m, j.moved && j.moved.indexOf(m.month) >= 0 ? { costMoved: { documents: 1 } } : {})) });
+    const part = (H) => { const got = H.read(j.net, net); return { data: got.data, line: H.line(got, 'HUB-MADE-UP') }; };
     const costs = j.costs ? MK.toSupplied(MK.read(j.costs)) : j.costsWait ? MK.waiting(j.costsWait) : null;
-    const p = { now: j.now, sg: f.sg, shopify: f.shopify, feed, shopeeTo: net ? net.shopeeTo : null, costs, files: HH.files(Object.assign({ weekly: HF.weeklyFile(f), shopify: f.shopify.madeAt || null }, j.at)),
-      payments: j.payments || null, exports: j.exports || null, loads: Object.assign({ ac1Money: 'in', targets: 'in', netSales: 'in', state: 'in', purchasing: 'in', consignment: 'in', orderLines: 'in' }, j.loads) };
+    const p = { now: j.now, sg: f.sg, shopify: f.shopify, feed: f.feed, market: f.raw, shopeeTo: net ? net.shopeeTo : null, costs, files: HH.files(Object.assign({ weekly: HF.weeklyFile(f), shopify: f.shopify.madeAt || null }, j.at)),
+      payments: j.steps ? part(HP) : j.payments || null, exports: j.steps ? part(HE) : j.exports || null, loads: Object.assign({ ac1Money: 'in', targets: 'in', netSales: 'in', state: 'in', purchasing: 'in', consignment: 'in', orderLines: 'in' }, j.loads) };
     return { states: SR.states(p), months: SR.months(p), html: j.html ? SR.html(p, j) : '' };
   } catch (e) { return { error: String(e.stack) }; }
 }))));
@@ -67,11 +73,25 @@ def plain(h):
     return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", h)).replace("&#39;", "'").strip()
 
 
+def nightly(fx):
+    """The nightly file of these made-up files with every figure in it. August and September are final: kept as they were last read,
+    and nothing changed in AutoCount since."""
+    months = fx.get(*[{"fn": "raw", "month": m} for m in figures.MONTHS])
+    for m in months[:2]:
+        m["changed_since_final"] = since()
+    return dict(fx.feed, months=months)
+
+
+def since(documents=0, cost=0):
+    """What the nightly job says of a final month: the documents changed since it was last read, and those with another cost now."""
+    return {"checked": documents is not None, "documents": documents, "cost": None if cost is None else {"documents": cost, "then": 100.0, "now": 100.0 + cost, "change": float(cost)}}
+
+
 class Case(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.files = figures.Files()
-        cls.feed = dict(cls.files.feed, months=cls.files.get(*[{"fn": "raw", "month": m} for m in figures.MONTHS]))      # with every figure of the nightly file
+        cls.feed = nightly(cls.files)
         cls.static = node({"fn": "static"})[0]
         cls.rows = {f["id"]: f for f in cls.static["figures"]}
         night = "2026-11-11T03:00:00"
@@ -84,9 +104,33 @@ class Case(unittest.TestCase):
     def page(self, **more):
         return node(self.job(**more))[0]
 
-    def shopify_list(self, to="2026-11-10", night="2026-11-11T03:00:00"):
-        """The morning's list when everything agrees with Shopify."""
-        return {"raw": {"schema": "xb.shopify_differences.v1", "made_at": "2026-11-11T05:45:00+08:00", "autocount_as_of": night, "data_from": "2026-08-01", "checked_to": to, "line_fields": ["day", "item_code", "units", "net_sale", "cost"], "orders": [], "months": {}}}
+    def final(self, **months):
+        """The nightly file with other words on its final months: final(Sep=since(4)); None for a month that is still read every night."""
+        feed = copy.deepcopy(self.feed)
+        for m in feed["months"]:
+            if m["label"][:3] in months:
+                m["changed_since_final"] = months[m["label"][:3]]
+        return feed
+
+    def shopify_list(self, to="2026-11-10", night="2026-11-11T03:00:00", made="2026-11-11T05:45:00+08:00", first="2026-08-01", orders=()):
+        """The morning's list when everything agrees with Shopify. orders: (number, day, code) of one unit for S$10.00 that is
+        in Shopify and not in AutoCount; with code None AutoCount has S$10.00 on no item that Shopify does not have."""
+        rows, months = [], {}
+        for number, day, code in orders:
+            at = (date.fromisoformat(day) - date.fromisoformat(first)).days
+            rows.append({"order": number, "document": "", "why": ["not_explained"], "to_put_right": True, "autocount": [0, 0], "shopify": [0, 0] if code is None else [1, 1000], "autocount_documents": 0,
+                         "lines": [[at, None, 0, -1000, None] if code is None else [at, code, 1, 1000, None]], "autocount_lines": []})
+            m = months.setdefault(day[:7], {"autocount": 0, "shopify": 0, "rounding_left": 0})
+            m["autocount" if code is None else "shopify"] += 1000
+        return {"raw": {"schema": "xb.shopify_differences.v1", "made_at": made, "autocount_as_of": night, "data_from": first, "checked_to": to, "line_fields": ["day", "item_code", "units", "net_sale", "cost"], "orders": rows, "months": months}}
+
+    def cells(self, got, column):
+        """{ month: (level, word) } of one column of "Compared so far"."""
+        i = [c["name"] for c in got["months"]["columns"]].index(column)
+        return {m["label"][:3]: (m["cells"][i]["level"], m["cells"][i]["word"]) for m in got["months"]["rows"]}
+
+    def state(self, got, row):
+        return got["states"][row]["level"], got["states"][row]["word"]
 
 
 class EveryFigureHasItsRow(Case):
@@ -94,13 +138,13 @@ class EveryFigureHasItsRow(Case):
         named = {n for f in self.static["figures"] for n in f["names"]}
         got = node(dict(self.job(), fn="names"))[0]
         self.assertGreater(len(got["columns"]), 60)
-        shown = [n for n in got["columns"] + got["report"] + [re.sub(r" \(ex-GST\)$", "", t) for t in got["tiles"]] if n not in NO_FIGURE]
+        shown = [n for n in sorted(PAGE_ONLY) + got["columns"] + got["report"] + [re.sub(r" \(ex-GST\)$", "", t) for t in got["tiles"]] if n not in NO_FIGURE]
         self.assertEqual(sorted({n for n in shown if n not in named}), [], "a figure on a page has no row on the sources page")
         self.assertEqual(sorted(named & NO_FIGURE), [])
 
     def test_no_row_names_a_figure_that_no_page_has(self):
         got = node(dict(self.job(), fn="names"))[0]
-        shown = set(got["columns"] + got["report"] + [re.sub(r" \(ex-GST\)$", "", t) for t in got["tiles"]])
+        shown = PAGE_ONLY | set(got["columns"] + got["report"] + [re.sub(r" \(ex-GST\)$", "", t) for t in got["tiles"]])
         self.assertEqual(sorted({n for f in self.static["figures"] for n in f["names"]} - shown), [])
 
     def test_each_row_answers_every_question(self):
@@ -143,7 +187,6 @@ class TheStateFollowsTheFiles(Case):
         self.assertEqual((by["Sep 2026"][SHOP]["level"], by["Sep 2026"][SHOP]["word"]), ("ok", "Confirmed"))
         self.assertEqual((by["Sep 2026"][LAZ]["level"], by["Sep 2026"][LAZ]["word"]), ("info", "25 of 25 orders open"))
         self.assertEqual((by["Aug 2026"][SHOP]["level"], by["Aug 2026"][SHOP]["word"]), ("idle", "Not compared"))
-        self.assertEqual(by["Aug 2026"]["Stores, wholesale and Metro"]["word"], "Adds up")
         s = got["states"]["market"]
         self.assertEqual((s["level"], s["word"]), ("info", "Partly confirmed"))
         self.assertIn("80 of 105 orders are still open.", s["now"])
@@ -152,6 +195,16 @@ class TheStateFollowsTheFiles(Case):
             for p in (SHOP, LAZ):
                 fx.confirm(ym, p)
         s = self.page(files=fx)["states"]["market"]
+        self.assertEqual((s["level"], s["word"]), ("info", "Partly confirmed"), "August and November are on the pages too")
+        self.assertIn("AutoCount's figures, compared with nothing: Aug 2026 and Nov 2026.", s["now"])
+        feed = self.final()
+        old = {o["mp_order_id"] for o in feed["months"][0]["orders"]}
+        feed["months"][1]["orders"] = [o for o in feed["months"][1]["orders"] if o["mp_order_id"] not in old]       # its credit note
+        for m in (feed["months"][0], feed["months"][3]):        # nothing sold on Shopee and Lazada
+            for f in (*m["platforms"].values(), m["whole"]):
+                f.update({k: 0 for k in f if not k.startswith("margin")})
+            m.update(orders=[], items=[], brands=[], fee_items=[], discount_items=[])
+        s = self.page(files=fx, feed=feed)["states"]["market"]
         self.assertEqual((s["level"], s["word"]), ("ok", "Confirmed"))
 
     def test_without_the_weekly_file_nothing_is_called_compared(self):
@@ -199,14 +252,69 @@ class TheStateFollowsTheFiles(Case):
         self.assertIn("Sales on Shopee and Lazada", got["margin"]["now"])
 
     def test_a_cost_that_moved_names_its_month(self):
-        self.assertEqual(self.page()["states"]["cost"]["level"], "ok")
-        s = self.page(moved=["2026-09"])["states"]["cost"]
-        self.assertEqual((s["level"], s["word"]), ("warn", "Moved"))
-        self.assertIn("Sep 2026", s["now"])
+        got = self.page()
+        self.assertEqual(self.state(got, "cost"), ("ok", "Unchanged"))
+        self.assertNotIn("Cost", got["states"]["margin"]["now"])
+        got = self.page(feed=self.final(Sep=since(cost=1)))
+        self.assertEqual(self.state(got, "cost"), ("warn", "Moved"))
+        self.assertIn("Sep 2026", got["states"]["cost"]["now"])
+
+    def test_a_cost_that_nobody_compared_is_not_unchanged(self):
+        got = self.page(feed=self.final(Aug=None, Sep=None))
+        self.assertEqual(self.state(got, "cost"), ("idle", "Not compared"))
+        self.assertIn("No month is final yet", got["states"]["cost"]["now"])
+        got = self.page(feed=self.final(Sep=since(cost=None)))
+        self.assertEqual(self.state(got, "cost"), ("idle", "Not compared"))
+        self.assertIn("Sep 2026", got["states"]["cost"]["now"])
+        self.assertNotIn("Aug 2026", got["states"]["cost"]["now"])
+        self.assertIn("Cost", got["states"]["margin"]["now"])
+
+    def test_a_final_month_says_how_many_documents_changed_since(self):
+        """It is not read again, so it is compared with AutoCount as it was."""
+        got = self.page(feed=self.final(Sep=since(4)))
+        self.assertEqual(self.cells(got, SHOPS), {"Nov": ("ok", "Adds up"), "Oct": ("ok", "Adds up"), "Sep": ("info", "4 changed since final"), "Aug": ("ok", "Adds up")})
+        for row in ("shops", "orders"):
+            self.assertEqual(self.state(got, row), ("info", "4 changed since final"), row)
+            self.assertIn("4 invoices and credit notes of Sep 2026 changed", got["states"][row]["now"])
+        for row in ("units", "margin"):
+            self.assertIn("Sales in the stores, wholesale and Metro", got["states"][row]["now"], row)
+        got = self.page(feed=self.final(Aug=since(1), Sep=since(4)))
+        self.assertEqual(self.state(got, "shops"), ("info", "5 changed since final"))
+        self.assertIn("1 invoice or credit note of Aug 2026 and 4 invoices and credit notes of Sep 2026 changed", got["states"]["shops"]["now"])
+        self.assertIn("Final months: Aug 2026 and Sep 2026, with nothing changed since.", self.page()["states"]["shops"]["now"])
+
+    def test_a_final_month_whose_changes_were_not_counted_is_not_green(self):
+        got = self.page(feed=self.final(Aug=since(4), Sep=since(None)))
+        self.assertEqual(self.cells(got, SHOPS)["Sep"], ("idle", "Changes not counted"))
+        for row in ("shops", "orders"):
+            self.assertEqual(self.state(got, row), ("idle", "Changes not counted"))
+            self.assertIn("Sep 2026", got["states"][row]["now"])
+
+    def test_the_words_say_that_a_final_month_is_compared_as_it_was_last_read(self):
+        self.assertIn("A final month is compared with AutoCount as it was when it was last read", self.rows["shops"]["against"])
+        self.assertIn("a final month as it was last read", self.static["lanes"][0]["check"])
+        self.assertIn("final", self.rows["shops"]["open"])
+
+    def test_no_month_is_green_when_its_file_is_late_or_not_in(self):
+        for night, word in (("2026-11-08T03:00:00", "Late"), (None, "Not in")):
+            got = self.page(at=dict(self.at, feed=night, itemDays=night))
+            self.assertEqual(set(self.cells(got, SHOPS).values()), {("warn", word)})
+        fx = figures.Files()
+        fx.confirm("2026-09", SHOP)
+        cells = self.cells(self.page(files=fx, now="2026-11-19T09:00:00+08:00"), SHOP)
+        self.assertEqual(cells["Sep"], ("warn", "Late"))
+        self.assertEqual(cells["Oct"], ("info", "27 of 27 orders open"), "what is not green says what it is")
 
     def test_a_file_behind_home_is_loading_in_or_missing(self):
         for loads, word in (("in", "Adds up"), ("loading", "Loading"), ("failed", "Not in")):
             self.assertEqual(self.page(loads={"ac1Money": loads})["states"]["old"]["word"], word)
+        self.assertEqual(self.state(self.page(loads={"targets": "loading"}), "targets"), ("idle", "Loading"))
+        self.assertEqual(self.state(self.page(loads={"targets": "failed"}), "targets"), ("warn", "Not in"))
+
+    def test_a_file_that_has_not_come_yet_is_loading_or_not_there_yet(self):
+        at = {k: v for k, v in self.at.items() if k != "state"}
+        self.assertEqual(self.state(self.page(at=at, loads={"state": "loading"}), "days"), ("idle", "Loading"))
+        self.assertEqual(self.state(self.page(at=at), "days"), ("idle", "Not there yet"))
 
     def test_what_nobody_compares_never_looks_checked(self):
         for i in ("targets", "marketing", "suggest", "po"):
@@ -228,14 +336,163 @@ class TheStateFollowsTheFiles(Case):
         s = self.page(costs=None, costsWait="The marketing costs could not be used, so none is shown.")["states"]["marketing"]
         self.assertEqual((s["level"], s["word"], s["now"]), ("warn", "Not in", "The marketing costs could not be used, so none is shown."))
 
+    def test_a_confirmed_month_with_an_open_order_is_open_as_in_the_report(self):
+        fx = figures.Files()
+        for ym in ("2026-09", "2026-10"):
+            for p in (SHOP, LAZ):
+                fx.confirm(ym, p)
+        month = next(m for m in fx.net["months"] if (m["month"], m["platform"]) == ("2026-09", SHOP))
+        month["orders"][0][5], month["open"] = "a return is open", 1
+        got = self.page(files=fx)
+        self.assertEqual(self.cells(got, SHOP)["Sep"], ("info", "1 of 25 orders open"))
+        self.assertEqual(self.cells(got, SHOP)["Oct"], ("ok", "Confirmed"))
+        self.assertEqual(self.state(got, "market"), ("info", "Partly confirmed"))
+
+    def test_a_month_with_orders_that_only_autocount_has_is_not_confirmed(self):
+        fx = figures.Files()
+        fx.confirm("2026-10", SHOP)
+        fx.invoice(SHOP, "LATE-ONE", "IV-LATE-ONE", "2026-10-20", [["CAP-ONE", "Made-up Cap", 1, 60.0, 20.0, -6.0, -9.0, 0]])
+        self.assertEqual(self.cells(self.page(files=fx, feed=nightly(fx)), SHOP)["Oct"], ("info", "Not confirmed yet"))
+
+    def test_sitegiants_own_warning_stands_beside_its_state(self):
+        fx = figures.Files()
+        fx.net["sitegiant"]["stock_receives_warning"] = "The list of goods received back is 12 days old."
+        self.assertIn("The list of goods received back is 12 days old.", self.page(files=fx)["states"]["market"]["now"])
+
+    def test_fees_that_do_not_lead_to_the_payout_are_named(self):
+        """A refund after the payout: the sale less the fees is S$50.00 away from the payout, and the order says why."""
+        fx = figures.Files()
+        self.assertNotIn("payout", self.page(files=fx)["states"]["fees"]["now"])
+        month = fx.net["sitegiant"]["months"][0]
+        order = next(o for o in month["orders"] if o[7])
+        for o in (order[2:5], ):
+            order[2], order[4], order[5] = o[0] - 5000, o[2] + 5000, "refunded after the payout"
+        month["totals"]["payout"] -= 5000
+        month["totals"]["not_in_payout"] += 5000
+        self.assertIn("On 1 order the sale less the fees is not the payout. The order says why.", self.page(files=fx)["states"]["fees"]["now"])
+        row = self.rows["fees"]
+        self.assertNotIn("to the cent", row["against"])
+        self.assertIn("Where the two differ, the order says why", row["against"])
+        self.assertIn("refund after the payout", row["open"])
+        self.assertNotIn("The order's total is not", row["open"])
+
+    def test_shopify_with_orders_left_out_is_not_checked(self):
+        """AutoCount changed one since the check, the other has money on no item: both keep AutoCount's figures."""
+        lst = self.shopify_list(to="2026-11-09", night="2026-11-10T03:00:00", orders=[("#1001", "2026-10-05", "CAP-ONE"), ("#1002", "2026-10-06", None)])
+        got = self.page(shopify=lst, docs=[{"number": "#1001", "days": ["2026-11-09"]}])
+        self.assertEqual(self.state(got, "shopify"), ("info", "2 orders not compared"))
+        self.assertEqual(self.cells(got, "Shopify")["Oct"], ("info", "2 orders not compared"))
+        for row in ("units", "margin"):
+            self.assertIn("Sales on Shopify", got["states"][row]["now"])
+
+    def test_a_shopify_check_that_does_not_reach_every_day_says_how_far(self):
+        got = self.page(shopify=self.shopify_list(to="2026-10-31"))
+        self.assertEqual(self.state(got, "shopify"), ("info", "Checked to 31 Oct"))
+        self.assertEqual(self.cells(got, "Shopify"), {"Nov": ("idle", "Not compared"), "Oct": ("ok", "Checked"), "Sep": ("ok", "Checked"), "Aug": ("ok", "Checked")})
+        got = self.page(shopify=self.shopify_list(first="2026-09-01"))
+        self.assertEqual(self.state(got, "shopify"), ("info", "Checked from 1 Sep"))
+        self.assertEqual(self.cells(got, "Shopify")["Aug"], ("idle", "Not compared"))
+        got = self.page(shopify=self.shopify_list(to="2026-11-09", night="2026-11-10T03:00:00"), docs=[])
+        self.assertEqual(self.state(got, "shopify"), ("info", "Checked to 9 Nov"))
+        self.assertEqual(self.cells(got, "Shopify")["Oct"], ("info", "Checked an earlier night"), "AutoCount can have changed since")
+
+    def test_a_shopify_check_that_is_late(self):
+        got = self.page(shopify=self.shopify_list(made="2026-11-09T05:45:00+08:00"))
+        self.assertEqual(self.state(got, "shopify"), ("warn", "Late"))
+        self.assertEqual(self.cells(got, "Shopify")["Oct"], ("warn", "Late"))
+
+    def test_the_margin_is_as_weak_as_its_fees_and_its_cost(self):
+        got = self.page(shopify=self.shopify_list(), feed=self.final(Sep=since(cost=1)))
+        self.assertEqual(self.state(got, "margin"), ("warn", "Moved"))
+        self.assertEqual(got["states"]["margin"]["now"], "Because of: Sales on Shopee and Lazada, Shopee and Lazada fees and Cost.")
+
+    def test_units_are_as_good_as_the_orders_they_are_compared_with(self):
+        got = self.page(at=dict(self.at, orders=None))["states"]["units"]
+        self.assertIn("Orders", got["now"])
+        self.assertEqual(got["level"], "warn")
+
     def test_steps_that_were_refused_say_so(self):
-        good, bad = {"data": {"months": []}, "line": ""}, {"data": None, "line": "They do not add up. Reference: HUB-MADE-UP."}
-        got = self.page(payments=good, exports=bad)["states"]
-        self.assertEqual((got["payout"]["word"], got["export"]["word"]), ("Adds up", "Not in"))
+        got = self.page(files=Reports(), steps=True, exports=None)["states"]
+        self.assertEqual((got["payout"]["word"], got["export"]["word"]), ("Adds up", "Not there yet"))
+        got = self.page(payments=None, exports={"data": None, "line": "They do not add up. Reference: HUB-MADE-UP."})["states"]
+        self.assertEqual((got["payout"]["word"], got["export"]["word"]), ("Not in", "Not in"))
         self.assertIn("HUB-MADE-UP", got["export"]["now"])
+        got = self.page(loads={"netSales": "loading"})
+        for row in ("payout", "export"):
+            self.assertEqual(self.state(got, row), ("idle", "Loading"))
+
+    def steps(self, change=lambda net: None, **more):
+        """Both pages of steps, as SiteGiant's weekly file has them."""
+        fx = Reports()
+        fx.net["finance_exports"] = Block().net["finance_exports"]
+        change(fx.net)
+        return self.page(files=fx, steps=True, **more)
+
+    def test_steps_that_lead_to_other_figures_than_the_pages_show_do_not_add_up(self):
+        got = self.steps(lambda net: net.pop("sitegiant"))
+        for row in ("payout", "export"):
+            self.assertEqual(self.state(got, row), ("warn", "Not compared"), row)
+            self.assertIn("AutoCount's figures", got["states"][row]["now"])
+
+    def test_a_margin_that_the_tab_holds_back_is_no_margin_that_adds_up(self):
+        got = self.steps(other=.01)
+        self.assertEqual(self.state(got, "payout"), ("warn", "Margin not shown"))
+        self.assertIn("Sep 2026 and Oct 2026", got["states"]["payout"]["now"])
+        self.assertIn("it does not agree with Home to the cent", got["states"]["payout"]["now"])
+        def lost(net):
+            net["sitegiant"]["months"] = [m for m in net["sitegiant"]["months"] if (m["month"], m["platform"]) != ("2026-10", LAZ)]
+        got = self.steps(lost)["states"]["payout"]
+        self.assertEqual((got["level"], got["word"]), ("warn", "Margin not shown"))
+        self.assertIn("Oct 2026", got["now"])
+        self.assertNotIn("Sep 2026", got["now"])
+
+    def test_export_steps_with_something_unexplained_say_so(self):
+        got = self.steps()
+        self.assertEqual(self.state(got, "export"), ("info", "Not all explained"))
+        self.assertIn("Oct 2026", got["states"]["export"]["now"])
+        def explained(net, known=True):
+            block = Block()
+            for ym in ("2026-09", "2026-10"):
+                block.replace(SHOP, [o for o in Block.ORDERS[SHOP] if "not_explained" not in o[5]], ym)
+            if known:
+                block.replace(LAZ, Block.ORDERS[LAZ], "2026-09", never="x")
+            net["finance_exports"] = block.net["finance_exports"]
+        self.assertEqual(self.state(self.steps(explained), "export"), ("ok", "Adds up"))
+        now = self.steps(lambda net: explained(net, known=False))["states"]["export"]["now"]
+        self.assertIn("A part of Sep 2026 is not known or has no reason yet", now, "Lazada's cancelled orders are only in the export, which nobody gave")
+
+    def test_steps_of_a_weekly_file_that_is_too_old_are_late(self):
+        got = self.steps(now="2026-11-19T09:00:00+08:00")
+        for row in ("payout", "export"):
+            self.assertEqual(self.state(got, row), ("warn", "Late"), row)
+
+    def test_the_way_from_the_payout_says_which_orders_are_in_it(self):
+        """It has lines for orders without a payout, and for orders that only AutoCount has."""
+        row = self.rows["payout"]
+        self.assertNotIn("Only orders", row["open"])
+        self.assertIn("without a payout", row["from"])
+        self.assertIn("AutoCount", row["from"])
+
+    def test_to_the_cent_stands_only_where_nothing_else_is_let_through(self):
+        """Another row that wants to say so needs its own look at the code first."""
+        self.assertEqual({f["id"] for f in self.static["figures"] if "to the cent" in f["against"]}, {"shops", "payout", "export", "orders", "cost", "old"})
+        self.assertIn("a cent for each such line, two at least", self.rows["cost"]["against"])
+        self.assertIn("what is left", self.rows["payout"]["against"])
+        self.assertIn("what is left", self.rows["export"]["against"])
+        self.assertEqual([l["check"] for l in self.static["lanes"] if "to the cent" in l["check"]], [self.static["lanes"][0]["check"]])
 
 
 class ThePage(Case):
+    def test_every_figure_of_the_picture_has_its_own_state_beside_it(self):
+        got = self.page(html=True, at=dict(self.at, state=None))
+        lanes = re.findall(r'<li class="sr-lane">.*?</li>', got["html"], re.S)
+        self.assertEqual(len(lanes), len(self.static["lanes"]))
+        for lane, h in zip(self.static["lanes"], lanes):
+            self.assertEqual(re.findall(r'data-how="([a-z]+)">[^<]*</a><span class="pill ([a-z]+)">([^<]*)</span>', h), [(i, *self.state(got, i)) for i in lane["rows"]])
+            worst = max((self.state(got, i)[0] for i in lane["rows"]), key=("ok", "info", "idle", "warn").index)
+            self.assertIn('class="sr-check %s"' % worst, h, "the check has the colour of its weakest figure")
+        self.assertEqual([self.state(got, i)[1] for i in ("stock", "days")], ["Adds up", "Not in"])
+
     def test_the_picture_comes_first_then_the_months_then_the_rows(self):
         h = self.page(html=True)["html"]
         self.assertLess(h.index('class="sr-map"'), h.index('class="sr-months'))

@@ -6,11 +6,11 @@
 .sr-lane { padding: 8px 0; border-top: 1px solid var(--line); }
 .sr-from { display: flex; flex-wrap: wrap; gap: 6px; align-content: center; }
 .sr-from b { font-size: .86rem; font-weight: 600; padding: 4px 10px; background: var(--navy); color: var(--on-navy); }
-.sr-check { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; justify-content: space-between; padding: 8px 12px; background: var(--sunk); border-left: 3px solid var(--line-strong); font-size: .92rem; }
-.sr-check > span:not(.pill):not(.sr-label) { flex: 1 1 220px; }
+.sr-check { display: grid; align-content: center; padding: 8px 12px; background: var(--sunk); border-left: 3px solid var(--line-strong); font-size: .92rem; }
 .sr-check.ok { border-left-color: var(--ok); } .sr-check.info { border-left-color: var(--accent); } .sr-check.warn { border-left-color: var(--warn); }
-.sr-to { display: grid; align-content: center; gap: 2px; } .sr-to small { color: var(--muted); font-size: .8rem; }
-.sr-rows { display: flex; flex-wrap: wrap; gap: 2px 16px; } .sr-rows a { font-weight: 600; }
+.sr-to { display: grid; align-content: center; gap: 6px; } .sr-to small { color: var(--muted); font-size: .8rem; }
+/* Each figure with its own state beside it. */
+.sr-rows { display: grid; gap: 6px; } .sr-rows > span { display: flex; justify-content: space-between; align-items: center; gap: 12px; } .sr-rows a { font-weight: 600; }
 .sr-map a, .sr-links a { color: var(--accent); text-underline-offset: 3px; }
 /* The arrow between two parts: a line and its head. */
 .sr-go { position: relative; align-self: center; height: 10px; margin: 0 7px; }
@@ -34,10 +34,10 @@ table.sr-months { width: 100%; font-size: .9rem; } table.sr-months th { text-ali
 @media (max-width: 760px) {
   .sr-heads { display: none; }
   .sr-lane { grid-template-columns: minmax(0, 1fr); gap: 4px; padding: 14px 0; }
-  .sr-label { display: block; flex-basis: 100%; font-size: .78rem; color: var(--muted); }
+  .sr-label { display: block; font-size: .78rem; color: var(--muted); }
   .sr-go { width: 10px; height: 18px; margin: 0 0 0 16px; justify-self: start; align-self: auto; }
   .sr-go::before { left: 4px; right: auto; top: 0; bottom: 1px; width: 2px; height: auto; } .sr-go::after { right: auto; left: 1px; top: auto; bottom: 1px; transform: rotate(135deg); }
-  .sr-rows { display: grid; gap: 0; } .sr-map a, .sr-links a { display: inline-flex; align-items: center; min-height: 44px; }
+  .sr-rows { gap: 0; } .sr-map a, .sr-links a { display: inline-flex; align-items: center; min-height: 44px; }
   table.sr-months, table.sr-months tbody { display: block; } table.sr-months thead { display: none; }
   table.sr-months tr { display: grid; gap: 4px; padding: 10px 0; border-top: 1px solid var(--line); } table.sr-months tbody :is(th, td) { padding: 0; border: 0; }
   table.sr-months td { display: flex; justify-content: space-between; align-items: center; gap: 12px; } table.sr-months td::before { content: attr(data-label); color: var(--muted); }

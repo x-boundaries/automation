@@ -94,7 +94,7 @@
 
   /* read({ raw, why, today }, days, docs): raw = the list as read, or null with why "missing" or "failed"; today = the day in
    * Singapore; days = the per-item file on finished days; docs = XBHubOrders.read() or null, needed only for a list of another night.
-   * -> { on, why, detail, madeAt, to: the last day checked, last: the last day that the per-item file has too, same: made from these
+   * -> { on, why, detail, madeAt, from, to: the first and the last day checked, last: the last day that the per-item file has too, same: made from these
    *      very files, orders: the ones put right, left: the ones that keep AutoCount's figures, because AutoCount changed since, or
    *      because nobody can see whether it did (waits: true): the orders file has no money on no item, months }
    * why: "" used, "missing", "failed", "refused" (broken; detail says where, without an order number), "old" (more than three
@@ -106,7 +106,7 @@
     try {
       if (raw.schema !== SCHEMA) throw bad("another file");
       night = String(raw.autocount_as_of).slice(0, 19); to = HM.dayNum(raw.checked_to); all = orders(raw);
-      out = { madeAt: String(raw.made_at), to: to, last: Math.min(to, HM.dayNum(days.data_to)), of: HM.dayNum(night.slice(0, 10)), same: night === String(days.as_of_local).slice(0, 19), months: raw.months };
+      out = { madeAt: String(raw.made_at), from: HM.dayNum(raw.data_from), to: to, last: Math.min(to, HM.dayNum(days.data_to)), of: HM.dayNum(night.slice(0, 10)), same: night === String(days.as_of_local).slice(0, 19), months: raw.months };
     } catch (e) { return off("refused", e.code ? String(e.message) : "not in the agreed shape"); }
     if (HM.dayNum(input.today) - out.of > OLDEST_DAYS) return off("old", "", { madeAt: out.madeAt, to: to });
     if (!out.same && !(docs && docs.on)) return off("unchecked", "", { madeAt: out.madeAt, to: to });

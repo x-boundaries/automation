@@ -372,6 +372,13 @@
     out.change = out.now - out.then;
     return out;
   }
+  /* kept(entry, what): null for a month that was read last night; for a final month, which stays as it was last read,
+   * { documents: how many invoices and credit notes AutoCount has changed in it since, every channel (null: not counted), cost: was its cost
+   * compared with AutoCount's cost now }. */
+  function kept(entry, what) {
+    if (!entry) return null;
+    return { documents: entry.documents === null || entry.documents === undefined ? null : number(entry.documents, what + " documents changed"), cost: !!entry.cost };
+  }
   function costMovedText(m) {
     var c = m.costMoved;
     var weekly = (m.site || []).length > 0;
@@ -459,7 +466,7 @@
         feeLines: lines(m.fee_items, "fees", "fee"), discountLines: lines(m.discount_items, "discounts", "voucher"),
         brands: rowsOf(m.brands, "brand"), items: rowsOf(m.items, "item_code"),
         issues: { noFee: count("no_fee_orders"), unallocated: count("unallocated") },
-        costMoved: costMoved(m.changed_since_final, what),
+        costMoved: costMoved(m.changed_since_final, what), kept: kept(m.changed_since_final, what),
         held: Object.keys(m.held_orders || {}).map(function (p) { var h = m.held_orders[p] || {}; return { platform: p, stored: h.stored !== false, orders: Array.isArray(h.orders) ? h.orders.length : 0, text: str(h.text) }; })
       };
     });
