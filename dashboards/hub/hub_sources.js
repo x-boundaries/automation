@@ -6,10 +6,11 @@
  * FIGURES  one row per figure: { id, name, names: its titles on the pages, what, from, gst, age, against: what it is compared with,
  *          open: what is not proven, fails: what a reader sees when the check fails or has not run }. These words say how the code
  *          works, so they change with it. How things stand today is never in them.
+ * BEHIND   the one list of the files and figures behind each figure. states() reads it, so a file that gets into a figure needs its place there only.
  * LANES    the picture: the systems, the check and the rows it holds. VIEWS: the rows that each page leads to.
  * states(p) -> { row id: { level: ok, info (some of it still open), idle (compared with nothing) or warn, word, now } }: how things
  *   stand, worked out from the files that were read. No check is called done here because somebody typed so: a state is green only when
- *   the check was made on what the pages show, and a figure is as weak as the weakest file and figure in it (asWeak). A final month is
+ *   the check was made on what the pages show, and a figure is as weak as the weakest file and figure in BEHIND (asWeak). A final month is
  *   not read again, so it says how many invoices and credit notes changed in it since; no count has a till receipt or a deleted document.
  * months(p) -> { columns: [{ id, name }], rows: [{ month, label, cells: [{ level, word }] }] }: what is compared so far, newest month first.
  * html(p, { pick, back, phone }) -> the page; pick = the row the reader came for; back = the name of the page they came from, for its button;
@@ -125,10 +126,34 @@
     { from: ["Monthly cost file", "Platforms' monthly files", "Our own targets"], check: "Compared with nothing", rows: ["marketing", "targets"] }
   ];
   var ALL_SALES = ["shops", "market", "shopify"];
+  /* What is behind each figure. main: the file it cannot be without. files: the others that are always in it. made: the figures it is made of, with all
+   * their files. inUse: files and figures (by row id) that are in it only while the Hub uses them: without them the pages show AutoCount's own figures,
+   * or no stock on Buying. Not files of the night: received = SiteGiant's list of goods received back, which corrects the cost, and shopeeFiles =
+   * Shopee's own files, which show what it took back after the payout. The weekly file says how far both go. */
+  var BEHIND = {
+    shops: { main: "feed", files: ["itemDays"] },
+    market: { files: ["weekly", "shopeeFiles", "feed", "itemDays"] },
+    fees: { made: ["market"] },
+    payout: { files: ["weekly", "received", "shopeeFiles", "feed", "itemDays"] },
+    export: { files: ["weekly", "shopeeFiles"] },
+    shopify: { files: ["shopify", "feed", "itemDays"] },
+    units: { made: ALL_SALES.concat("orders") },
+    orders: { main: "orders", made: ["market"], inUse: ["shopify"] },
+    cost: { main: "feed", files: ["itemDays"], inUse: ["weekly", "received", "shopify"] },
+    margin: { made: ALL_SALES.concat("fees", "cost") },
+    stock: { main: "index", files: ["itemDays"], inUse: ["weekly", "shopify", "state"] },
+    days: { main: "state", made: ["shops"] },
+    po: { main: "purchasing" },
+    suggest: { files: ["itemDays", "state", "purchasing"] },
+    consign: { main: "consignment" },
+    old: { main: "ac1Money" },
+    marketing: { main: "costs", made: ["fees", "cost"] },
+    targets: { main: "targets" }
+  };
   var VIEWS = {
     home: ALL_SALES.concat("fees", "cost", "margin", "stock", "orders"), report: ["market", "fees", "cost", "margin", "marketing", "targets"],
     "sales summary": ALL_SALES.concat("fees", "cost", "margin"), "sales targets": ["targets"].concat(ALL_SALES), "sales trend": ALL_SALES.concat("fees", "cost", "margin"),
-    "sales top": ALL_SALES.concat("units", "cost", "margin", "stock", "po"), "sales items": ALL_SALES.concat("units", "fees", "cost", "margin"), "sales net": ["market", "payout", "export", "orders"],
+    "sales top": ALL_SALES.concat("units", "cost", "margin", "stock", "po"), "sales items": ALL_SALES.concat("units", "fees", "cost", "margin"), "sales net": ["market", "payout", "export", "orders", "cost", "margin"],
     "sales orders": ["orders", "market", "shopify", "shops", "fees", "cost"], "sales stores": ["shops", "shopify", "units", "cost", "margin"], "sales issues": ["market", "shopify", "cost"], "sales history": ["old", "shops"],
     "buying speed": ["days", "units", "stock", "po"], "buying seasons": ["units", "old"], "buying stock": ["stock", "days", "po"], "buying forecast": ["suggest", "days", "units", "stock", "po", "old"], consign: ["consign"]
   };
@@ -137,18 +162,36 @@
   FIGURES.forEach(function (f) { BY_ID[f.id] = f; });
 
   function state(level, word, now) { return { level: level, word: word, now: now }; }
-  /* How the files behind a row stand: null when each is in and on time, else the state to show. A file that nobody waits for has no
-   * entry: it is still loading, or it is not switched on. */
-  function trouble(p, keys, loads) {
-    var bad = null;
-    keys.forEach(function (k) {
-      if (bad) return;
-      var f = p.files.filter(function (x) { return x.key === k; })[0];
-      if (!f) bad = p.loads[loads] === "loading" ? state("idle", "Loading", "The file is still loading.") : state("idle", "Not there yet", "The file is not made yet.");
-      else if (!f.asOf) bad = state("warn", "Not in", "The file \"" + f.name + "\" is not there or could not be used.");
-      else if (Date.parse(p.now) - Date.parse(f.asOf) > f.staleAfterMinutes * 60000) bad = state("warn", "Late", "The newest figures in the file \"" + f.name + "\" are of " + (f.when ? day(sgt(f.asOf)) : time(f.asOf)) + ".");
-    });
-    return bad;
+  /* How a file stands: null when it is in and on time, else the state to show. A file that nobody waits for has no entry: it is still
+   * loading, or it is not switched on. */
+  function trouble(p, key) {
+    var f = p.files.filter(function (x) { return x.key === key; })[0];
+    if (!f) return p.loads[key === "orders" ? "orderLines" : key] === "loading" ? state("idle", "Loading", "The file is still loading.") : state("idle", "Not there yet", "The file is not made yet.");
+    if (!f.asOf || isNaN(Date.parse(f.asOf))) return state("warn", "Not in", "The file \"" + f.name + "\" is not there or could not be used.");
+    return Date.parse(p.now) - Date.parse(f.asOf) > f.staleAfterMinutes * 60000 ? state("warn", "Late", "The newest figures in the file \"" + f.name + "\" are of " + (f.when ? day(sgt(f.asOf)) : time(f.asOf)) + ".") : null;
+  }
+  // SiteGiant's weekly file and what is in it. While it is not in use, the figures that cannot be without it say so themselves.
+  var OTHER = {
+    weekly: function (p) { return p.sg.on ? trouble(p, "weekly") : null; },
+    received: function (p) {
+      return !p.sg.on ? null : p.sg.received === null ? state("warn", "Not in", "There is no list of goods received back, so returned goods keep their cost until AutoCount has a credit note.") :
+        !p.sg.received ? state("idle", "Not known", "The weekly file does not say how new the list of goods received back is.") : p.sg.warning ? state("warn", "Late", p.sg.warning) : null;
+    },
+    shopeeFiles: function (p) {
+      var not = p.sg.on ? p.sg.months.filter(function (m) { return shopeeShort(p, m.month, m.platform); }).map(function (m) { return m.month; }).sort() : [];
+      return not.length ? state("info", SHOPEE_SHORT, "Shopee's own files do not reach the end of " + and(not.map(HM.monthLabel)) + ".") : null;
+    }
+  };
+  var SHOPEE_SHORT = "Shopee's files missing";
+  // Is this a past month that Shopee's own files do not have to its end? Lazada has no such files, and the running month cannot have them yet.
+  function shopeeShort(p, ym, platform) { return platform === "Shopee" && past(p, ym) && !(p.shopeeTo && HM.dayNum(p.shopeeTo) >= lastDay(ym)); }
+  // Was this month over when the weekly file was made?
+  function past(p, ym) { return ym < p.sg.readOn.slice(0, 7); }
+  function inUse(p, key) { return key === "shopify" ? p.shopify.on : key === "state" ? p.files.some(function (f) { return f.key === key && f.asOf; }) : p.sg.on; }
+  // All that is behind a figure, each as the state it gives, or null when it is fine.
+  function parts(p, s, id) {
+    var b = BEHIND[id], file = function (k) { return OTHER[k] ? OTHER[k](p) : trouble(p, k); };
+    return (b.files || []).map(file).concat((b.made || []).map(function (i) { return part(s, i); }), (b.inUse || []).filter(function (k) { return inUse(p, k); }).map(function (k) { return BY_ID[k] ? part(s, k) : file(k); }));
   }
   // A figure is as weak as the weakest of what is in it: its own state stays, unless a part (a state, or null when it is fine) is weaker.
   function asWeak(own, parts) {
@@ -157,8 +200,6 @@
   }
   // Another figure as a part. The reader finds the rest in its own row.
   function part(s, id) { return state(s[id].level, s[id].word, "The weakest part of it: " + BY_ID[id].name + "."); }
-  // SiteGiant's weekly file as a part: only while its figures are on the pages.
-  function weeklyState(p) { return p.sg.on ? trouble(p, ["weekly"]) : null; }
   function asOf(p, key) { return "As of " + time(p.files.filter(function (x) { return x.key === key; })[0].asOf) + "."; }
   // A file that loads behind Home and checks itself.
   function behind(p, key, words) {
@@ -175,7 +216,6 @@
     return not.length ? state("idle", "Changes not counted", now) : state("info", n.toLocaleString("en-SG") + " changed since final", now);
   }
   function labels(months) { return months.map(function (m) { return m.label; }); }
-  function nightState(p) { return trouble(p, ["feed", "itemDays"]); }
   function addsUp(p, key) {
     var kept = p.feed.months.filter(function (m) { return m.kept; }), old = sinceFinal(p.feed.months);
     return old ? state(old.level, old.word, asOf(p, key) + " " + old.now) : state("ok", "Adds up", asOf(p, key) + (kept.length ? " Final months: " + and(labels(kept)) + ", with no invoice or credit note changed since." : ""));
@@ -184,12 +224,12 @@
   // One month of Shopee or Lazada, by the rule of the Marketplace report: Confirmed only when no order of it can change any more.
   function marketCell(p, m, platform) {
     var x = p.sg.on && p.sg.months.filter(function (y) { return y.month === m.month && y.platform === platform; })[0];
-    return !x ? state("idle", "Not compared") : m.status[platform].state === "final" ? state("ok", "Confirmed") : state("info", x.open ? x.open.toLocaleString("en-SG") + " of " + count(x.orders, "order", "orders") + " open" : "Not confirmed yet");
+    return !x ? state("idle", "Not compared") : m.status[platform].state === "final" ? (shopeeShort(p, m.month, platform) ? state("info", SHOPEE_SHORT) : state("ok", "Confirmed")) : state("info", x.open ? x.open.toLocaleString("en-SG") + " of " + count(x.orders, "order", "orders") + " open" : "Not confirmed yet");
   }
   function named(platforms, of, label) { return platforms.length === of.length ? label : and(platforms) + " of " + label; }
   function soldOn(m) { return MARKET.filter(function (x) { return m.platforms[x].orders || m.platforms[x].sales; }); }
   function marketState(p) {
-    var sg = p.sg, old = weeklyState(p);
+    var sg = p.sg;
     if (!sg.on) return state("warn", "Not compared", sg.why === "loading" ? "SiteGiant's weekly file is still loading, so these are AutoCount's figures." : (sg.why === "absent" ? "SiteGiant's weekly file does not have the orders yet" : sg.why === "missing" ? "SiteGiant's weekly file is not there" : "SiteGiant's weekly file could not be read or does not add up") + ", so these are AutoCount's figures.");
     var all = sg.months.reduce(function (n, m) { return n + m.orders; }, 0), open = sg.months.reduce(function (n, m) { return n + m.open; }, 0), done = 0, cells = 0, not = [];
     p.feed.months.forEach(function (m) {
@@ -201,8 +241,8 @@
       if (alone.length) not.push(named(alone, sold, m.label));
     });
     var now = "Read on " + day(sg.readOn) + ". " + (open ? open.toLocaleString("en-SG") + " of " + count(all, "order", "orders") + (open === 1 ? " is" : " are") + " still open. " : "") + (not.length ? "AutoCount's figures, compared with nothing: " + and(not) + ". " : "") +
-      (p.shopeeTo ? "Shopee is checked against its own files up to " + day(p.shopeeTo) + "." : "Shopee is not checked against its own files yet.") + (sg.warning ? " " + sg.warning : "");
-    return old ? state("warn", "Late", now) : done && done === cells ? state("ok", "Confirmed", now) : done ? state("info", "Partly confirmed", now) : state("info", "Still open", now);
+      (p.shopeeTo ? "Shopee is checked against its own files up to " + day(p.shopeeTo) + "." : "Shopee is not checked against its own files yet.");
+    return trouble(p, "weekly") ? state("warn", "Late", now) : done && done === cells ? state("ok", "Confirmed", now) : done ? state("info", "Partly confirmed", now) : state("info", "Still open", now);
   }
   // way: the months of the tab From payout to margin, which finds the fees that differ without a reason.
   function feesState(p, sales, way) {
@@ -222,14 +262,14 @@
     var gone = monthsGone(p, got.data);
     if (!got.data.months.length) return state("warn", "Not in", "No month has these steps." + (gone ? " " + gone.now : ""));
     var all = notes(got.data).concat(gone).filter(Boolean), worst = asWeak(state("ok", "Adds up", ""), all);
-    return asWeak(state(worst.level, worst.word, ["The steps lead to our net sales."].concat(all.map(function (x) { return x.now; })).join(" ")), [weeklyState(p)]);
+    return state(worst.level, worst.word, ["The steps lead to our net sales."].concat(all.map(function (x) { return x.now; })).join(" "));
   }
   // Each month once, though it has a part for each platform.
   function monthsOf(parts) { return parts.map(function (m) { return m.month; }).filter(function (ym, i, a) { return a.indexOf(ym) === i; }).sort(); }
-  // The months of a platform that the reports do not have: the file names them, or AutoCount has sales there between its first and last month.
+  // The past months of a platform that the reports do not have: the file names them, or AutoCount has sales there after its first month.
   function monthsGone(p, data) {
     var all = monthsOf(data.months.concat(data.missing)), has = function (list, ym, x) { return list.some(function (m) { return m.month === ym && m.platform === x; }); };
-    p.feed.months.forEach(function (m) { if (all.indexOf(m.month) < 0 && m.month > all[0] && m.month < all[all.length - 1]) all.push(m.month); });
+    p.feed.months.forEach(function (m) { if (all.indexOf(m.month) < 0 && m.month > all[0] && past(p, m.month)) all.push(m.month); });
     var out = all.sort().map(function (ym) {
       var sold = p.feed.months.filter(function (m) { return m.month === ym; }).reduce(function (l, m) { return l.concat(soldOn(m)); }, []);
       var off = MARKET.filter(function (x) { return !has(data.months, ym, x) && (has(data.missing, ym, x) || sold.indexOf(x) >= 0); });
@@ -250,15 +290,19 @@
     var odd = way.filter(function (m) { return m.odd; });
     return odd.length ? "A fee of " + and(odd.map(function (m) { return HM.monthLabel(m.ym); })) + " differs without a reason: the tab From payout to margin names it." : "";
   }
-  function payoutNotes(way) {
+  function payoutNotes(p, way) {
+    // A cost that moved after its month was final, or that nobody compared, is in the margin of that month here too.
+    var cost = costOf(p.feed.months.filter(function (m) { return m.kept && way.some(function (w) { return w.ym === m.month; }); }));
     var off = way.filter(function (m) { return !m.margin.on; }), odd = oddFees(way);
-    return [off.length ? state("warn", "Margin not shown", "The margin of " + and(off.map(function (m) { return HM.monthLabel(m.ym); })) + " is held back: " + HP.MARGIN_OFF[off[off.length - 1].margin.why] + ".") : null,
+    return [cost, off.length ? state("warn", "Margin not shown", "The margin of " + and(off.map(function (m) { return HM.monthLabel(m.ym); })) + " is held back: " + HP.MARGIN_OFF[off[off.length - 1].margin.why] + ".") : null,
       odd ? state("info", "Not all explained", odd) : null];
   }
   function exportNotes(data) {
     var of = function (test) { return and(monthsOf(data.months.filter(test)).map(HM.monthLabel)); };
     var off = of(function (m) { return m.steps.some(function (x) { return x.unknown || (x.step === "not_explained" && x.orders); }); }), without = of(function (m) { return m.why; });
+    var unread = of(function (m) { return Object.keys(m.list).some(function (k) { return m.list[k].once === null; }); });
     return [off ? state("info", "Not all explained", "A part of " + off + " is not known or has no reason yet: the tab names it.") : null,
+      unread ? state("info", "Not all explained", "A refund of " + unread + " on the return list cannot be read: the table of refunds says so.") : null,
       without ? state("info", "Months missing", "The order export of " + without + " is not in the reports: the steps start from the payment report.") : null];
   }
   function short(n) { return day(HM.dayIso(n)).replace(/ \d{4}$/, ""); }
@@ -266,15 +310,19 @@
   function shopifyState(p) {
     var sh = p.shopify, line = HS.says(sh, function () { return true; }).line;
     if (!sh.on) return state("warn", "Not compared", line);
-    return trouble(p, ["shopify"]) || (sh.left.length ? state("info", count(sh.left.length, "order", "orders") + " not compared", line) : !sh.same || sh.last < p.feed.dataTo ? state("info", "Checked to " + short(sh.last), line) :
+    return trouble(p, "shopify") || (sh.left.length ? state("info", count(sh.left.length, "order", "orders") + " not compared", line) : !sh.same || sh.last < p.feed.dataTo ? state("info", "Checked to " + short(sh.last), line) :
       sh.from > p.feed.dataFrom ? state("info", "Checked from " + short(sh.from), line) : state("ok", "Checked", line));
   }
-  function costState(p) {
-    var kept = p.feed.months.filter(function (m) { return m.kept; }), moved = kept.filter(function (m) { return m.costMoved; }), not = kept.filter(function (m) { return !m.kept.cost; });
+  // The cost of final months against AutoCount's cost now: null when none of them moved and all were compared.
+  function costOf(kept) {
+    var moved = kept.filter(function (m) { return m.costMoved; }), not = kept.filter(function (m) { return !m.kept.cost; });
     var left = not.length ? "The cost of " + and(labels(not)) + " was not compared with AutoCount's cost now." : "";
-    return moved.length ? state("warn", "Moved", "The cost of " + and(labels(moved)) + " changed after the month was final." + (left ? " " + left : "")) :
-      !kept.length ? state("idle", "Not compared", "No month is final yet: each is read again every night, and there is nothing to compare it with.") :
-      left ? state("idle", "Not compared", left) : state("ok", "Unchanged", "The cost of " + and(labels(kept)) + " is still the one in AutoCount.");
+    return moved.length ? state("warn", "Moved", "The cost of " + and(labels(moved)) + " changed after the month was final." + (left ? " " + left : "")) : left ? state("idle", "Not compared", left) : null;
+  }
+  function costState(p) {
+    var kept = p.feed.months.filter(function (m) { return m.kept; });
+    return !kept.length ? state("idle", "Not compared", "No month is final yet: each is read again every night, and there is nothing to compare it with.") :
+      costOf(kept) || state("ok", "Unchanged", "The cost of " + and(labels(kept)) + " is still the one in AutoCount.");
   }
   function marketingState(p) {
     if (!p.costs) return state("idle", "Not set up", "The Hub has no marketing costs yet.");
@@ -290,38 +338,48 @@
   var ORDER = ["ok", "info", "idle", "warn"];
   function weakest(s, ids) { return ids.reduce(function (w, i) { return ORDER.indexOf(s[i].level) > ORDER.indexOf(w.level) ? s[i] : w; }, s[ids[0]]); }
   // A figure made of others is as good as the weakest of them.
-  function madeOf(s, ids, word) {
-    var worst = weakest(s, ids), not = ids.filter(function (i) { return s[i].level !== "ok"; });
-    return not.length ? state(worst.level, worst.word, "Because of: " + and(not.map(function (i) { return BY_ID[i].name; })) + ".") : state("ok", word, "All of it: " + and(ids.map(function (i) { return BY_ID[i].name; })) + ".");
+  function madeOf(s, id) {
+    var ids = BEHIND[id].made, worst = weakest(s, ids), not = ids.filter(function (i) { return s[i].level !== "ok"; });
+    return not.length ? state(worst.level, worst.word, "Because of: " + and(not.map(function (i) { return BY_ID[i].name; })) + ".") : state("ok", "Adds up", "All of it: " + and(ids.map(function (i) { return BY_ID[i].name; })) + ".");
   }
+  // How each figure stands by itself, once its main file is in. What is behind it is in BEHIND.
+  var OWN = {
+    shops: function (p) { return addsUp(p, "feed"); },
+    market: marketState,
+    fees: function (p, s, way) { return feesState(p, s.market, way); },
+    payout: function (p, s, way) { return steps(p, p.payments, function () { return payoutNotes(p, way); }); },
+    export: function (p) { return steps(p, p.exports, exportNotes); },
+    shopify: shopifyState,
+    orders: function (p) { return addsUp(p, "orders"); },
+    units: function (p, s) { return madeOf(s, "units"); },
+    cost: costState,
+    margin: function (p, s) { return madeOf(s, "margin"); },
+    stock: function (p) { return state("ok", "Adds up", asOf(p, "index")); },
+    days: function (p) { return state("ok", "Adds up", asOf(p, "state")); },
+    po: function (p) { return state("idle", "Not compared", asOf(p, "purchasing")); },
+    suggest: function () { return state("idle", "A suggestion", "Worked out again each time the Hub opens."); },
+    consign: function (p) { return state("ok", "Adds up", asOf(p, "consignment")); },
+    old: function (p) { return behind(p, "ac1Money", "Added up again when the Hub opened."); },
+    marketing: marketingState,
+    targets: function (p) { return p.loads.targets === "in" ? state("idle", "Not compared", "Read when the Hub opened.") : p.loads.targets === "loading" ? state("idle", "Loading", "The targets are still loading.") : state("warn", "Not in", "The targets are not there or could not be loaded."); }
+  };
+  var SELF = ["ac1Money", "costs", "targets"];      // these files come with their own word, and not with a time
+  // A figure comes after those it is made of.
+  var IN_TURN = ALL_SALES.concat("fees", "payout", "export", "orders", "units", "cost", "margin", "stock", "days", "po", "suggest", "consign", "old", "marketing", "targets");
   function states(p) {
-    var s = {}, night = nightState(p), way = payoutWay(p), late = function (key) { return p.files.some(function (f) { return f.key === key && f.asOf; }) ? trouble(p, [key]) : null; };
-    s.shops = night || addsUp(p, "feed");
-    s.market = asWeak(marketState(p), [night]);
-    s.fees = feesState(p, s.market, way);
-    s.payout = asWeak(steps(p, p.payments, function () { return payoutNotes(way); }), [night]);
-    s.export = steps(p, p.exports, exportNotes);
-    s.shopify = asWeak(shopifyState(p), [night]);
-    // Without the list from Shopify its orders are AutoCount's own, and those add up to the items.
-    s.orders = asWeak(trouble(p, ["orders"], "orderLines") || addsUp(p, "orders"), [part(s, "market"), p.shopify.on ? part(s, "shopify") : null]);
-    s.units = madeOf(s, ALL_SALES.concat("orders"), "Adds up");
-    s.cost = asWeak(night || costState(p), [weeklyState(p)]);
-    s.margin = madeOf(s, ALL_SALES.concat("fees", "cost"), "Adds up");
-    // How long it lasts comes from the sales, and Buying shows the stock history's close. Buying shows nothing without that file, so only a late one counts.
-    s.stock = asWeak(trouble(p, ["index"]) || state("ok", "Adds up", asOf(p, "index")), [late("itemDays"), weeklyState(p), late("state")]);
-    s.days = asWeak(trouble(p, ["state"], "state") || state("ok", "Adds up", asOf(p, "state")), [part(s, "shops")]);
-    s.po = trouble(p, ["purchasing"], "purchasing") || state("idle", "Not compared", asOf(p, "purchasing"));
-    s.suggest = asWeak(state("idle", "A suggestion", "Worked out again each time the Hub opens."), [part(s, "days"), part(s, "stock"), part(s, "po")]);
-    s.consign = trouble(p, ["consignment"], "consignment") || state("ok", "Adds up", asOf(p, "consignment"));
-    s.old = behind(p, "ac1Money", "Added up again when the Hub opened.");
-    s.marketing = asWeak(marketingState(p), p.costs ? [part(s, "fees"), part(s, "cost")] : []);        // the profit after them
-    s.targets = p.loads.targets === "in" ? state("idle", "Not compared", "Read when the Hub opened.") : p.loads.targets === "loading" ? state("idle", "Loading", "The targets are still loading.") : state("warn", "Not in", "The targets are not there or could not be loaded.");
+    var s = {}, way = payoutWay(p);
+    IN_TURN.forEach(function (id) {
+      var main = BEHIND[id].main;
+      var own = main && SELF.indexOf(main) < 0 && trouble(p, main) || OWN[id](p, s, way);
+      // Without marketing costs there is no profit after them, so nothing else is in that row.
+      s[id] = id === "marketing" && !p.costs ? own : asWeak(own, parts(p, s, id));
+    });
     return s;
   }
 
   function lastDay(ym) { return HM.dayNum(new Date(Date.UTC(+ym.slice(0, 4), +ym.slice(5), 0)).toISOString().slice(0, 10)); }
   function months(p) {
-    var sh = p.shopify, night = nightState(p), weekly = weeklyState(p) || night, morning = sh.on && trouble(p, ["shopify"]) || night;
+    var sh = p.shopify, night = trouble(p, "feed") || trouble(p, "itemDays"), weekly = p.sg.on && trouble(p, "weekly") || night, morning = sh.on && trouble(p, "shopify") || night;
     // A cell is not green while its file is late or not in.
     function cell(c, bad) { return bad && c.level === "ok" ? { level: bad.level, word: bad.word } : { level: c.level, word: c.word }; }
     function shopify(ym) {
@@ -368,5 +426,5 @@
           (f.names.length ? '<p class="sr-names">On the pages: ' + esc(f.names.join(", ")) + "</p>" : "") + "</details></article>";
       }).join("") + "</div></section>";
   }
-  return { FIGURES: FIGURES, LANES: LANES, VIEWS: VIEWS, states: states, months: months, html: html, linksHtml: linksHtml };
+  return { FIGURES: FIGURES, LANES: LANES, VIEWS: VIEWS, BEHIND: BEHIND, states: states, months: months, html: html, linksHtml: linksHtml };
 });
