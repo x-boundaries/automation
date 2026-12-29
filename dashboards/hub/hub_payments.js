@@ -18,22 +18,22 @@
  */
 (function (root, factory) {
   "use strict";
-  var api = factory();
-  if (typeof module === "object" && module.exports) module.exports = api;
+  var node = typeof module === "object" && module.exports, api = factory(node ? require("./hub_fees.js") : root.XBHubFees);
+  if (node) module.exports = api;
   else root.XBHubPayments = api;
-})(typeof self !== "undefined" ? self : this, function () {
+})(typeof self !== "undefined" ? self : this, function (FE) {
   "use strict";
   var MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
   var ORDER = ["number", "day", "status", "payout", "fees", "affiliate", "shipping", "other", "unpaid_shipping", "sale", "difference", "net_sale", "why", "note", "amounts"];
   var CHARGES = ["fees", "affiliate", "shipping", "other", "unpaid_shipping"], SITE = "SiteGiant", LATEST = 10;
   var ROUNDING = 5;      // cents that a month's GST may be off, because a month is rounded from its exact amounts
   // What a column of SiteGiant's report counts as.
-  var KINDS = { fees: "Fees", affiliate: "Affiliate commission", shipping: "Shipping", other: "Adjustments and claims", sale: "Sale", refund: "Refund, part of the sale", rebate: "Rebate, part of the sale", payout: "The payout", information: "For information, in no sum" };
+  var FEE = FE.KINDS, KINDS = { fees: "Fees", affiliate: FEE.affiliate.name, shipping: FEE.shipping.name, other: "Adjustments and claims", sale: "Sale", refund: "Refund, part of the sale", rebate: "Rebate, part of the sale", payout: "The payout", information: "For information, in no sum" };
   // Every line's name and, where the name is not enough, what it means.
   var WORDS = {
     payout: ["Payout in SiteGiant's report"], charges: ["Fees and shipping, taken off before the payout"],
-    fees: ["Fees", "Commission, payment, service and programme fees."], affiliate: ["Affiliate commission", "For affiliates who brought the order."],
-    shipping: ["Shipping", "What we were charged, less what the buyer and the platform paid."],
+    fees: ["Fees", FEE.commission.name + ", " + FEE.payment.name.toLowerCase() + ", " + FEE.programme.name.toLowerCase() + ", and Lazada's small fees."], affiliate: [FEE.affiliate.name, FEE.affiliate.says],
+    shipping: [FEE.shipping.name, FEE.shipping.says],
     other: ["Adjustments and claims", "Corrections, claims and handling fees. Affiliate commission that Shopee took later is in here too."],
     unpaid_shipping: ["Buyer's shipping that nobody paid out", "The report shows it on orders without a sale, or without their amounts yet. It is in the shipping above, so it goes back out here."],
     twice: ["Orders that the report has twice", "SiteGiant's totals count both rows. We count one."],
@@ -42,7 +42,7 @@
     wait: ["Orders that SiteGiant has no payout for yet", "SiteGiant has the order, but not its payout and fees. Until then AutoCount's sale and fees count."],
     "new": ["New orders that only AutoCount has yet", "SiteGiant's report does not have them yet. Until it does, AutoCount's sale and fees count."],
     hub_fees: ["Fees and shipping, without GST"], report_fees: ["Fees and shipping in SiteGiant's report", "The same amount as above, with GST."], fee_gst: ["GST on them"],
-    new_fees: ["Fees of orders without a payout", "From AutoCount, until SiteGiant has them."], cost: ["Cost of the goods"], profit: ["Profit after fees"], margin: ["Margin after fees"]
+    new_fees: [FEE.fresh.name, "Of orders without a payout. From AutoCount, until SiteGiant has them."], cost: ["Cost of the goods"], profit: ["Profit after fees"], margin: ["Margin after fees"]
   };
   // Why we count an order in another way: how the file's reason starts, our title, what it means for the sale, and what for the fees.
   var FEES_TOO = "The percentage fees on the refunded part come off too.";

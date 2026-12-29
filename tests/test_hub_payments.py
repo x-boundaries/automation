@@ -536,7 +536,7 @@ class OrdersWithoutAPayout(unittest.TestCase):
         self.fx.wait("WAITS-ONE", "2026-10-25")
         self.fx.invoice(SHOP, "NOT-IN-REPORT", "IV-NOT", "2026-10-26", [["SOCK-S", "Made-up Socks", 1, 24.0, 8.0, -2.0, -5.0, 0]])
         fees = {s["key"]: s for s in lines_of(self.fx.ask(dict(OCT, fn="view"))[0])["hub_fees"]["lines"]}["hub_fees|new"]
-        self.assertEqual((fees["title"], fees["means"], fees["cells"], fees["orders"]), ("Fees of orders without a payout", "From AutoCount, until SiteGiant has them.", [-750, None], [2, 0]))
+        self.assertEqual((fees["title"], fees["means"], fees["cells"], fees["orders"]), ("Fees not split yet", "Of orders without a payout. From AutoCount, until SiteGiant has them.", [-750, None], [2, 0]))
 
     def test_the_other_tab_says_why_there_is_no_amount(self):
         self.fx.wait("WAITS-ONE", "2026-10-25", "Completed")
@@ -627,8 +627,8 @@ class SiteGiantsColumns(unittest.TestCase):
             steps[step] -= -total if told[name].endswith(", shown as a plus, comes off") else total
         for step in ("fees", "affiliate", "shipping", "other"):
             self.assertEqual(steps[step], next(s["cents"] for s in m["steps"] if s["step"] == step), step)
-        self.assertEqual(told["Reverse Shipping Fee (SGD)"], "Shipping, shown as a plus, comes off")
-        self.assertIn("Reverse Shipping Fee (SGD) 3.00 Shipping, shown as a plus, comes off", opened(page, "o|find|Shopee|SHOPEE-2026-10-03"))
+        self.assertEqual(told["Reverse Shipping Fee (SGD)"], "Shipping we paid, shown as a plus, comes off")
+        self.assertIn("Reverse Shipping Fee (SGD) 3.00 Shipping we paid, shown as a plus, comes off", opened(page, "o|find|Shopee|SHOPEE-2026-10-03"))
         says = "Columns marked \"shown as a plus, comes off\" have no minus in Shopee's report. All others have their own sign."
         self.assertIn(says, plain(page))
         self.assertIn(says, json.dumps(sheet, ensure_ascii=False).replace('\\"', '"'))

@@ -308,7 +308,7 @@ EXPENSES_OCT = "Mkp Expenses Oct 26 - with platform.xlsx"
 
 
 class FinanceWorkbooksTests(ReportCase):
-    """#292 row 18 (owner, 22 Dec 2026, INT-AUT292-005): the Marketplace report offers the finance team's two workbooks
+    """#292 row 18 (owner, 22 Dec 2026, INT-AUT292-005): the Marketplace report offers the two monthly workbooks
     for the chosen month. The files are found only by the names the feed records and the paths and sha256 the finance
     folder's latest_manifest.json lists, never by a guessed name; a month without them gets a plain sentence, and the
     month says whether it is Final or Provisional."""
@@ -361,7 +361,7 @@ class FinanceWorkbooksTests(ReportCase):
             out = self.call(fn="workbooks", manifest=manifest, feed=self.feed(), month="2026-10")
             self.assertEqual(out["missing"], "not_listed", why)
             self.assertEqual(out["files"], [], why)
-            self.assertEqual(out["note"], "The finance workbooks for Oct 2026 are not in last night's build list (latest_manifest.json), so they are not "
+            self.assertEqual(out["note"], "The monthly workbooks for Oct 2026 are not in last night's build list (latest_manifest.json), so they are not "
                                           "offered. Press Reload after the next nightly run; tell the owner if this stays.", why)
             self.assertFalse(out["final"], why)
             self.assertTrue(out["statusText"].startswith("Provisional: "), why)
@@ -378,14 +378,14 @@ class FinanceWorkbooksTests(ReportCase):
             out = self.call(fn="workbooks", manifest=self.manifest(), feed=feed, month="2026-10")
             self.assertEqual(out["missing"], "not_built", why)
             self.assertEqual(out["files"], [], why)
-            self.assertEqual(out["note"], "The sales feed names no finance workbooks for Oct 2026, so none are offered. "
+            self.assertEqual(out["note"], "The sales feed names no monthly workbooks for Oct 2026, so none are offered. "
                                           "Tell the owner if this stays after the next nightly run.", why)
 
     def test_a_month_with_no_sales_has_no_workbooks(self):
         out = self.call(fn="workbooks", manifest=self.manifest(), feed=self.feed(), month="2026-09")
         self.assertEqual(out["missing"], "no_month")
         self.assertEqual(out["files"], [])
-        self.assertEqual(out["note"], "There are no finance workbooks for Sep 2026: the nightly job writes them only for months with sales in AutoCount.")
+        self.assertEqual(out["note"], "There are no monthly workbooks for Sep 2026: the nightly job writes them only for months with sales in AutoCount.")
 
     def test_a_bad_month_is_refused(self):
         self.assertEqual(self.error(fn="workbooks", manifest=self.manifest(), feed=self.feed(), month="2026-13"), "month")
@@ -716,7 +716,7 @@ class EmailTests(ReportCase):
         self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt; &amp; Co", html)
         # Nothing was supplied for marketing or pace, so a file or an email leaves those two tables out and says why.
         self.assertEqual([t["key"] for t in laid["tables"]], ["summary", "expenses", "brands", "items"])
-        self.assertIn("Margins are before marketing spend, which AutoCount does not hold.", plain)
+        self.assertIn("Marketing spend outside AutoCount is not included.", plain)
         self.assertEqual(html.count("<thead>"), 4)
         # Every figure, in order, in both the HTML and the plain copy.
         pos_h = pos_p = 0
@@ -739,8 +739,8 @@ class EmailTests(ReportCase):
 
     def test_the_answer_comes_first_and_the_old_numbers_are_gone(self):
         laid = self.call(fn="layout", view=self.view(), forFile=False)
-        self.assertEqual([t["title"] for t in laid["tables"]], ["Sales, profit and margin", "Expenses by fee line", "Top 3 brands by profit after fees",
-                                                                    "Top 3 items by profit after fees", "Marketing spend", "Sales targets"], "the page keeps every table")
+        self.assertEqual([t["title"] for t in laid["tables"]], ["Sales, profit and margin", "Expenses by fee line", "Marketing spend", "Top 3 brands by profit after fees",
+                                                                    "Top 3 items by profit after fees", "Sales targets"], "the page keeps every table")
 
     def test_copy_uses_brand_colours_only(self):
         html = self.call(fn="email", view=self.view(), opts={"heading": "x"})["html"]

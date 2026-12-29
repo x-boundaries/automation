@@ -12,7 +12,7 @@
  *   - finance/sales_margin_feed.json(.gz) xb.ac2.sales_margin_feed v1: the marketplace month figures per
  *     platform (Shopee, Lazada), month status, fee lines, brands and items, data issues. Money in SGD.
  *     feedSource(latest_manifest) picks the .gz when the manifest lists it (with its sha256), else the .json.
- *   - finance/<YYYY-MM>/Mkp Margin|Mkp Expenses ... .xlsx: the finance team's two workbooks per month.
+ *   - finance/<YYYY-MM>/Mkp Margin|Mkp Expenses ... .xlsx: two workbooks per month.
  *     financeWorkbooks(latest_manifest, feed, parsed feed, month) offers them only by the names the feed
  *     gives for that month and only when the manifest lists each path with its sha256 (#292 row 18).
  *   - finance/ac1_sales_monthly_money.json.gz  xb.ac1.sales_monthly_money v1 (#246 Hub H5): the one-off AC1
@@ -21,8 +21,8 @@
  *   - Sales targets: typed on the page's Sales targets tab and kept in one Google Sheet (#292 row 183).
  *     hub_targets.js reads the Sheet and gives them as `supplied`, with their source label. With none, the
  *     pace says "No target typed yet"; with some months missing it names them. Never invented.
- *   - Marketing figures: there is no file. They exist only when someone supplies them, with their source label
- *     ("Manual figure" or "AI analysis"). Never invented.
+ *   - Marketing costs: finance's figures from one private Google Sheet (#292 row 218). hub_marketing.js reads the rows and
+ *     gives them as `supplied.marketing`, with their label. A month or a channel without figures is "not in yet", never 0.
  *   AR and AP are not part of the Hub (owner, 9 Dec 2026): they stay on their own dashboard.
  *
  * Correctness rules (owner, 8 Dec 2026: data must be 100% correct):
@@ -48,10 +48,10 @@
  */
 (function (root, factory) {
   "use strict";
-  var api = factory();
-  if (typeof module === "object" && module.exports) module.exports = api;
+  var node = typeof module === "object" && module.exports, api = factory(node ? require("./hub_fees.js") : root.XBHubFees);
+  if (node) module.exports = api;
   else root.XBHubMetrics = api;
-})(typeof self !== "undefined" ? self : this, function () {
+})(typeof self !== "undefined" ? self : this, function (FE) {
   "use strict";
 
   var ITEM_DAYS_SCHEMA = "xb.ac2.sales_item_days";
@@ -94,6 +94,10 @@
   // With SiteGiant's figures on the page: every month counts a return this way, also a month whose figures are AutoCount's.
   var NOTE_RETURNS = "A Shopee or Lazada return is taken off on the day of its order, so more of them can still come, most of all for the newest month.";
   var NOTE_MARKETING = "Marketing spend outside AutoCount is not included.";
+  var NOTE_REPAID = "The marketing costs do not have vouchers that we repay to the platforms. The Hub has no figure for those.";
+  var NOT_IN = "not in yet", NOT_ITS = "-";     // a figure that is still missing, and a cost that the other channel does not have
+  // A cell that stands with the figures of its column: a number, or the words for why there is none.
+  function isFigure(text) { return /^(-?[\d,]+(\.\d+)?%?|n\/a|-|not in yet)$/.test(text); }
 
   function fail(code, detail) {
     var e = new Error(code + (detail ? ": " + detail : ""));
@@ -414,7 +418,8 @@
         var sums = {};
         platforms.forEach(function (p) { sums[p] = 0; });
         var rows = (list || []).map(function (r, i) {
-          var row = { name: str(r.name), byPlatform: {}, total: 0 };
+          // hub_figures.js gives a fee its id beside its name; AutoCount's own lines have their name only.
+          var row = { id: str(r.id || r.name), name: str(r.name), byPlatform: {}, total: 0 };
           Object.keys(r.by_platform || {}).forEach(function (p) {
             if (platforms.indexOf(p) < 0) throw fail("feed_inconsistent", what + " " + kind + " line " + i + " names an unknown platform " + p);
           });
@@ -608,7 +613,7 @@
         how: how("Margin before fees = net sales - AutoCount stock cost of the items sold; % = margin / net sales." + cmpWords,
           ["margin " + tc(cur.sales) + " - " + tc(cur.cost) + " = " + formatCents(cur.profitBeforeFees), pctSeg("% of net sales", cur.profitBeforeFees, cur.sales, cur.marginBeforeFees), dSeg("profitBeforeFees"), chSeg("profitBeforeFees")]) },
       { key: "fees", label: "Platform fees", cents: cur.fees, pctOfSales: cur.feesPctOfSales, change: ch("fees"), prior: prior("fees"),
-        how: how("Platform fees = the marketplace fee lines shared over the items, plus fees on no item; costs are minus, rebates plus. Other channels' fees are not in AutoCount." +
+        how: how("Platform fees = the marketplace fee lines shared over the items, plus fees on no item; a cost is a minus, money back is a plus. Other channels' fees are not in AutoCount." +
           (prev ? " The change is in the size of the cost (fees as a positive cost): a plus change means fees cost more." + cmpWords : ""),
           [sumSeg("fees", [cur.lineFees, cur.unallocatedFees], cur.fees), pctSeg("% of net sales", -cur.fees, cur.sales, cur.feesPctOfSales), dSeg("fees"), chSeg("fees")]) },
       { key: "margin_after_fees", label: "Margin after fees", cents: cur.profitAfterFees, pctOfSales: cur.marginAfterFees, change: ch("profitAfterFees"), prior: prior("profitAfterFees"), pointsChange: pts,
@@ -864,7 +869,7 @@
     return out;
   }
 
-  // ---- Marketplace report (its old name, Monthly report, stays in the ids and saved copies): laid out like the finance lead's monthly Esales email.
+  // ---- Marketplace report (its old name, Monthly report, stays in the ids and saved copies): laid out like the monthly Esales email.
   // The result is plain data, so H3 can keep it as a version and build the email, PDF and Excel file from it.
   var UNMATCHED_ITEM = "Product not matched in AutoCount";
   var UNMATCHED_NOTE = UNMATCHED_ITEM + " = AutoCount's Default Item: the order's product code is not in AutoCount. Its cost is missing, so its margin reads too high.";
@@ -887,6 +892,41 @@
     }).sort(function (a, b) { return b.profitAfterFees - a.profitAfterFees || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0); })
       .slice(0, n);
   }
+  /* marketingOf(mk, ym, ps, names, after, sales) -> the marketing costs of one month beside the profit after fees. mk =
+   * XBHubMarketing.toSupplied(): { label, months: { ym: { platform: [{ id, name, says, cents (null: not in yet), final, completeTo, note }] } },
+   * waiting: why there are none, while they load or when they cannot be used }. What is not in stays null through every sum. */
+  function marketingOf(mk, ym, ps, names, after, sales) {
+    var m = (mk.months || {})[ym], label = monthLabel(ym), before = " Every margin in this report is before them.";
+    if (mk.waiting) return { state: "waiting", text: str(mk.waiting) + before, how: "" };
+    if (!str(mk.label)) throw fail("supplied_source", "marketing needs the name of its source");
+    if (!m) return { state: "missing", text: "The marketing costs of " + label + " are not in yet: the month is missing from " + str(mk.label) + "." + before, how: "" };
+    var parts = [], sum = function (list) { return list.length && list.every(function (v) { return v !== null; }) ? list.reduce(function (n, v) { return n + v; }, 0) : null; };
+    ps.forEach(function (p) {
+      (m[p] || []).forEach(function (x) {
+        var c = x.cents === null ? null : intCents(x.cents, "marketing " + ym + " " + x.name);
+        if (c !== null && c < 0) throw fail("supplied_shape", "marketing " + ym + " " + x.name + " is a cost: give it as a positive amount");
+        parts.push({ id: str(x.id), platform: p, name: str(x.name), says: str(x.says), cents: c, final: x.final === true, completeTo: str(x.completeTo), note: str(x.note) });
+      });
+    });
+    var spend = ps.map(function (p) { return sum(parts.filter(function (x) { return x.platform === p; }).map(function (x) { return x.cents; })); });
+    spend.push(sum(spend));
+    var net = after.map(function (v, i) { return spend[i] === null ? null : v - spend[i]; }), margin = net.map(function (v, i) { return v === null ? null : ratio(v, sales[i]); });
+    var known = names.map(function (n, i) { return i; }).filter(function (i) { return spend[i] !== null; });
+    // What is not final, with its day and its reason; costs with the same words are named together.
+    var open = [], days = parts.map(function (x) { return x.completeTo; }).sort();
+    parts.filter(function (x) { return x.cents !== null && !x.final; }).forEach(function (x) {
+      var says = (x.completeTo ? "complete up to " + dayLabel(dayNum(x.completeTo)) + ". " : "") + x.note.replace(/([^.!?])$/, "$1."), same = open.filter(function (o) { return o.says === says; })[0];
+      if (same) same.names.push(x.name); else open.push({ names: [x.name], says: says });
+    });
+    var status = (open.length ? ["Not final yet."] : parts.every(function (x) { return x.final; }) ? ["Final, complete up to " + dayLabel(dayNum(days[0])) + "."] : [])
+      .concat(open.map(function (o) { return o.names.join(" and ") + ": " + o.says; }), parts.filter(function (x) { return x.cents === null; }).map(function (x) { return x.name + " is not in yet: it is missing from " + str(mk.label) + "."; }));
+    return { state: "supplied", label: str(mk.label), parts: parts, spend: spend, profitAfterFees: after, marginAfterFees: after.map(function (v, i) { return ratio(v, sales[i]); }), profitAfterMarketing: net, marginAfterMarketing: margin,
+      text: "S$ without GST. A minus is a cost. " + status.join(" "),
+      how: how("Profit after fees and marketing = profit after fees - the marketing costs; margin = that / sales. The costs come from " + str(mk.label) + ": SiteGiant and AutoCount do not have them.",
+        known.map(function (i) { return names[i] + " " + tc(after[i]) + " - " + tc(spend[i]) + " = " + formatCents(net[i]); })
+          .concat(known.map(function (i) { return pctSeg(names[i] + " margin", net[i], sales[i], margin[i]); }))) };
+  }
+
   /* monthlyReport(feed, ym, opts) -> the report's tables for one month. opts: { supplied, model,
    * budgetChannels, targetPlatform, top, basis }. basis = XBHubFigures.basis() of the month: its line goes beside the margins, the
    * rest into the notes. The Total / Whole month columns are the sums of the platform
@@ -897,7 +937,7 @@
     var names = ps.concat(["whole month"]);
     var sum = function (k) { return ps.reduce(function (n, p) { return n + m.platforms[p][k]; }, 0); };
     var expenseRows = m.feeLines.map(function (r) {
-      return { name: r.name, values: ps.map(function (p) { return r.byPlatform[p]; }), total: r.total,
+      return { id: r.id, name: r.name, says: FE.line(r.id).says, values: ps.map(function (p) { return r.byPlatform[p]; }), total: r.total,
         how: how("Total = the platforms added together.", [sumSeg("total", ps.map(function (p) { return r.byPlatform[p]; }), r.total)]) };
     });
     var expenseTotal = { name: "Total expenses (net)", values: ps.map(function (p) { return m.platforms[p].fees; }), total: sum("fees") };
@@ -920,7 +960,7 @@
       { key: "margin_before_fees", label: "Margin before fees", ratio: mb,
         how: how("Margin before fees = profit before fees / sales.", each(function (n, i) { return pctSeg(n, before[i], sales[i], mb[i]); })) },
       { key: "expenses", label: "Total expenses (net)", cents: fees,
-        how: how("Total expenses = the fee lines in the expense table; costs are minus, rebates plus.", [lastSum("whole month", fees)]) },
+        how: how("Total expenses = the fee lines in the expense table; a cost is a minus, money back is a plus.", [lastSum("whole month", fees)]) },
       { key: "expenses_pct", label: "Expenses as % of sales", ratio: ep,
         how: how("Expenses as % of sales = total expenses (as a positive cost) / sales.", each(function (n, i) { return pctSeg(n, -fees[i], sales[i], ep[i]); })) },
       { key: "profit_after_fees", label: "Profit after fees", cents: after,
@@ -930,22 +970,7 @@
     ];
     var marketing = { state: "none", text: NOTE_MARKETING, how: "No marketing figure has been supplied; AutoCount does not hold the ads bought on the platforms." };
     var mk = opts.supplied && opts.supplied.marketing;
-    if (mk && mk.months && mk.months[ym]) {
-      var mm = mk.months[ym], mlabel = suppliedLabel(mk, "marketing");
-      var spend = ps.map(function (p) {
-        if (!has(mm, p)) throw fail("supplied_shape", "marketing " + ym + " has no " + p + " figure");
-        var v = intCents(mm[p], "marketing " + ym + " " + p);
-        if (v < 0) throw fail("supplied_shape", "marketing " + ym + " " + p + " is a spend: give it as a positive amount");
-        return v;
-      });
-      spend.push(spend.reduce(function (n, v) { return n + v; }, 0));
-      var net = after.map(function (v, i) { return v - spend[i]; }), mam = pcts(net);
-      marketing = { state: "supplied", label: mlabel, spend: spend, profitAfterMarketing: net, marginAfterMarketing: mam,
-        text: "Marketing spend outside AutoCount, as supplied (" + mlabel + "). Not AutoCount data.",
-        how: how("Profit after marketing = profit after fees - the supplied marketing spend; margin = that / sales. The spend is a " + mlabel + ", not AutoCount data.",
-          each(function (n, i) { return n + " " + tc(after[i]) + " - " + tc(spend[i]) + " = " + formatCents(net[i]); })
-            .concat(each(function (n, i) { return pctSeg(n + " margin", net[i], sales[i], mam[i]); }))) };
-    }
+    if (mk) marketing = marketingOf(mk, ym, ps, names, after, sales);
     var allFinal = ps.every(function (p) { return m.status[p].state === "final"; });
     // Targets need the item days model for their actuals: never report "No target typed yet" when there are some.
     if (opts.supplied && opts.supplied.budget && !opts.model) throw fail("model_missing", "targets were supplied but the item days model was not passed");
@@ -958,11 +983,11 @@
       month: ym, label: m.label, title: "Esales report: " + monthLabel(ym), platforms: ps,
       status: ps.map(function (p) { return { platform: p, state: m.status[p].state, text: statusText(m.status[p]), restatedAfterFinal: m.status[p].restated }; }),
       allFinal: allFinal,
-      expenses: { columns: ps.concat(["Total"]), note: "Negatives are costs, positives are rebates. S$ ex-GST.", rows: expenseRows, total: expenseTotal },
+      expenses: { columns: ps.concat(["Total"]), note: "S$ without GST. A minus is a cost. A plus is money back.", rows: expenseRows, total: expenseTotal },
       summary: { columns: ps.concat(["Whole month"]), rows: summary, check: check },
       marketing: marketing, pace: pace,
       topBrands: topBy(m.brands, "key", top), topItems: topBy(m.items, "key", top), basis: opts.basis ? opts.basis.line : "",
-      notes: [NOTE_SALES, "Margin = profit / sales (sales before fees).", feed.months.some(function (x) { return x.site.length > 0; }) ? NOTE_RETURNS : "Figures include credit notes dated in the month, so reversed fees on returns appear as positive amounts."]
+      notes: [NOTE_SALES].concat(marketing.state === "supplied" ? [NOTE_REPAID] : [], ["Margin = profit / sales (sales before fees).", feed.months.some(function (x) { return x.site.length > 0; }) ? NOTE_RETURNS : "Figures include credit notes dated in the month, so reversed fees on returns appear as positive amounts."])
         .concat(opts.basis ? opts.basis.more.filter(function (n) { return n !== NOTE_RETURNS; }) : [], feed.costNote ? [feed.costNote] : [], m.costMoved && !m.site.length ? [costMovedText(m)] : [])
     };
   }
@@ -995,7 +1020,7 @@
     var fc = formatCents, fp = function (v) { return v === null || v === undefined ? "n/a" : formatPct(v); };
     var ps = r.platforms, tables = [];
     tables.push({ key: "expenses", title: "1. Expenses by fee line", note: r.expenses.note, columns: ["Fee line"].concat(r.expenses.columns),
-      rows: r.expenses.rows.map(function (x) { return { id: x.name, label: x.name, cells: x.values.concat([x.total]).map(fc), total: false }; })
+      rows: r.expenses.rows.map(function (x) { return { id: x.id, label: x.name, says: x.says, cells: x.values.concat([x.total]).map(fc), total: false }; })
         .concat([{ id: "total", label: r.expenses.total.name, cells: r.expenses.total.values.concat([r.expenses.total.total]).map(fc), total: true }]),
       how: [joinHow("Each fee line's Total = the platforms added together.", r.expenses.rows.map(function (x) { return { label: x.name, how: x.how }; })), r.expenses.total.how] });
     tables.push({ key: "summary", title: "2. Sales, profit and margin", note: "S$ ex-GST. Margins and expenses are % of sales." + (r.basis ? " " + r.basis : ""), columns: [""].concat(r.summary.columns),
@@ -1005,11 +1030,17 @@
       how: r.summary.rows.map(function (x) { return x.how; }) });
     var mk = r.marketing;
     if (mk.state === "supplied") {
-      tables.push({ key: "marketing", title: "Marketing spend (supplied, not AutoCount data)", note: mk.text, columns: [""].concat(r.summary.columns),
-        rows: [{ id: "spend", label: "Marketing spend", cells: mk.spend.map(fc), total: false },
-          { id: "profit_after_marketing", label: "Profit after marketing", cells: mk.profitAfterMarketing.map(fc), total: true },
-          { id: "margin_after_marketing", label: "Margin after marketing", cells: mk.marginAfterMarketing.map(fp), total: true }],
+      var cost = function (c) { return c === null ? NOT_IN : fc(-c || 0); }, there = function (list, show) { return list.map(function (v, i) { return mk.spend[i] === null ? NOT_IN : show(v); }); };
+      tables.push({ key: "marketing", title: "Marketing costs, from " + mk.label, note: mk.text, columns: ["Marketing cost"].concat(r.summary.columns),
+        rows: mk.parts.map(function (x) { return { id: x.id, label: x.name, says: x.says, cells: ps.map(function (p) { return p === x.platform ? cost(x.cents) : NOT_ITS; }).concat([cost(x.cents)]), total: false }; })
+          .concat([{ id: "spend", label: "Marketing costs together", cells: mk.spend.map(cost), total: true },
+            { id: "profit_after_fees", label: "Profit after fees", cells: mk.profitAfterFees.map(fc), total: false },
+            { id: "profit_after_marketing", label: "Profit after fees and marketing", cells: there(mk.profitAfterMarketing, fc), total: true },
+            { id: "margin_after_fees", label: "Margin after fees", cells: mk.marginAfterFees.map(fp), total: false },
+            { id: "margin_after_marketing", label: "Margin after fees and marketing", cells: there(mk.marginAfterMarketing, fp), total: true }]),
         how: [mk.how] });
+    } else if (mk.state !== "none") {
+      tables.push({ key: "marketing", title: "Marketing costs", text: mk.text, columns: [], rows: [], how: [] });
     } else {
       tables.push({ key: "marketing", title: "Marketing spend", text: mk.text + " AutoCount does not hold the ads bought on the platforms, so the margins above are before marketing.", columns: [], rows: [], how: [] });
     }
@@ -1088,7 +1119,9 @@
             ids[id] = 1;
             var cells = list(r.cells, SNAP_LIMITS.cols, w + " cells").map(function (c) { return text(c, w + " cell", true); });
             if (cells.length !== cols.length - 1) throw bad(w + " row " + ri + " has " + cells.length + " cells for " + cols.length + " columns");
-            return { id: id, label: text(r.label, w + " row label", true), cells: cells, total: r.total === true };
+            var row = { id: id, label: text(r.label, w + " row label", true), cells: cells, total: r.total === true };
+            if (r.says !== undefined) row.says = text(r.says, w + " row says", true);     // versions kept before Dec 2026 have none
+            return row;
           }),
           how: list(t.how || [], SNAP_LIMITS.rows, w + " how").map(function (h) { return text(h, w + " how", true); }) };
         if (t.note !== undefined) o.note = text(t.note, w + " note", true);
@@ -1111,6 +1144,11 @@
     now.tables.forEach(function (t) {
       var s = a[t.key];
       if (!s) { tables.push({ table: t.key, title: t.title, change: "not in the earlier version" }); return; }
+      // Marketing costs come in after the month: that is one change, not one for each row. Without figures on both sides only words differ.
+      if (t.key === "marketing" && !(s.rows.length && t.rows.length)) {
+        if (s.rows.length || t.rows.length) tables.push({ table: t.key, title: t.title, change: t.rows.length ? "came in" : "went out" });
+        return;
+      }
       if (str(s.text) !== str(t.text)) tables.push({ table: t.key, title: t.title, change: "text changed" });
       var rowsA = {}, rowsB = {};
       s.rows.forEach(function (r) { rowsA[r.id] = r; });
@@ -1734,8 +1772,8 @@
     return { name: FEED_JSON, gz: false, sha256: null };
   }
 
-  /* financeWorkbooks(manifest, raw, feed, ym) -> the finance team's two workbooks for one month (#292 row 18,
-   * INT-AUT292-005), for the Marketplace report's Finance workbooks button. Never a guessed name: the feed's
+  /* financeWorkbooks(manifest, raw, feed, ym) -> the two Excel workbooks of one month (#292 row 18,
+   * INT-AUT292-005), for the Marketplace report's Monthly workbooks button. Never a guessed name: the feed's
    * months[].workbooks names each file (the builder's own record) and the finance folder's latest_manifest.json
    * must list it at "<YYYY-MM>/<name>" with a sha256, which the page checks on the bytes it reads.
    * manifest: latest_manifest.json (null when the folder has none); raw: the margin feed as read; feed:
@@ -1752,7 +1790,7 @@
     var fm = feed && Array.isArray(feed.months) ? feed.months.filter(function (m) { return m.month === ym; })[0] : null;
     if (!rm || !fm) {
       out.missing = "no_month";
-      out.note = "There are no finance workbooks for " + label + ": the nightly job writes them only for months with sales in AutoCount.";
+      out.note = "There are no monthly workbooks for " + label + ": the nightly job writes them only for months with sales in AutoCount.";
       return out;
     }
     var open = feed.platforms.filter(function (p) { return fm.status[p].state !== "final"; });
@@ -1775,16 +1813,16 @@
     });
     if (unnamed) {
       out.missing = "not_built";
-      out.note = "The sales feed names no finance workbooks for " + label + ", so none are offered. Tell the owner if this stays after the next nightly run.";
+      out.note = "The sales feed names no monthly workbooks for " + label + ", so none are offered. Tell the owner if this stays after the next nightly run.";
     } else if (unlisted) {
       out.missing = "not_listed";
-      out.note = "The finance workbooks for " + label + " are not in last night's build list (latest_manifest.json), so they are not offered. Press Reload after the next nightly run; tell the owner if this stays.";
+      out.note = "The monthly workbooks for " + label + " are not in last night's build list (latest_manifest.json), so they are not offered. Press Reload after the next nightly run; tell the owner if this stays.";
     } else out.files = files;
     return out;
   }
 
   return {
-    ALL: ALL, NO_TARGET: NO_TARGET, noTarget: noTarget, UNMATCHED_ITEM: UNMATCHED_ITEM, UNMATCHED_NOTE: UNMATCHED_NOTE, NOTE_RETURNS: NOTE_RETURNS, DEFAULTS: DEFAULTS, SOURCE_LABELS: SOURCE_LABELS, FIXED_GROUPS: FIXED_GROUPS,
+    ALL: ALL, NO_TARGET: NO_TARGET, noTarget: noTarget, isFigure: isFigure, UNMATCHED_ITEM: UNMATCHED_ITEM, UNMATCHED_NOTE: UNMATCHED_NOTE, NOTE_RETURNS: NOTE_RETURNS, DEFAULTS: DEFAULTS, SOURCE_LABELS: SOURCE_LABELS, FIXED_GROUPS: FIXED_GROUPS,
     dayNum: dayNum, dayIso: dayIso, monthLabel: monthLabel, comparePeriod: comparePeriod,
     filterOptions: filterOptions, selection: selection, selectionLabel: selectionLabel,
     parseItemDays: parseItemDays, parseMarginFeed: parseMarginFeed, reconcile: reconcile,

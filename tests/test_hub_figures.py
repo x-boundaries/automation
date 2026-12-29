@@ -56,7 +56,8 @@ let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => {
 """
 SHOP, LAZ = "Shopee", "Lazada"
 MONTHS = ("2026-08", "2026-09", "2026-10", "2026-11")
-NEW_FEES = "New orders, fees not split yet"
+NEW_FEES = "Fees not split yet"
+NAMES = {"commission": "Platform commission", "payment": "Payment processing", "programme": "Voucher and free shipping fees", "shipping": "Shipping we paid", "affiliate": "Affiliate commission", "other": "Corrections and small fees"}
 
 
 def run(days, feed, net, *calls, real=False):
@@ -168,11 +169,11 @@ class FeeLines(unittest.TestCase):
 
     def test_sitegiants_six_kinds_add_up_to_the_month(self):
         got, views = self.lines("2026-10"), self.fx.get(*[{"fn": "view", "month": "2026-10", "channel": p} for p in (SHOP, LAZ)])
-        self.assertLessEqual(set(got), {k.capitalize() for k in FEES})
+        self.assertLessEqual(set(got), {NAMES[k] for k in FEES})
         for p, v in zip((SHOP, LAZ), views):
             block = next(m for m in self.fx.net["sitegiant"]["months"] if (m["month"], m["platform"]) == ("2026-10", p))
             for i, k in enumerate(FEES):
-                self.assertLess(abs(cents(got.get(k.capitalize(), {}).get(p, 0)) + sum(l[7 + i] for o in block["orders"] for l in o[7]) / 1.09), 60, (p, k))
+                self.assertLess(abs(cents(got.get(NAMES[k], {}).get(p, 0)) + sum(l[7 + i] for o in block["orders"] for l in o[7]) / 1.09), 60, (p, k))
             self.assertEqual(sum(cents(x.get(p, 0)) for x in got.values()), v["parts"][0]["total"]["fees"] + v["facts"]["noItem"]["fees"])
 
     def test_a_new_orders_fees_have_a_line_of_their_own(self):

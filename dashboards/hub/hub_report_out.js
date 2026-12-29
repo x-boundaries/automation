@@ -15,13 +15,13 @@
   // Colours and fonts from the private XB brand guide (Drive). Change them there first.
   var C = { ink: "#1c1d1d", muted: "#6b6661", dim: "#f2f2f2", sand: "#f6f4ee", line: "#e3dfd2", strong: "#8c867d", navy: "#0f1e3d", onNavy: "#ffffff", onNavyMuted: "#c9d2e3",
     good: "#1f513f", goodSoft: "#e4efe9", warn: "#8a5300", warnSoft: "#fbf0dc" };
-  var ORDER = ["summary", "expenses", "brands", "items", "marketing", "pace"];
+  var ORDER = ["summary", "expenses", "marketing", "brands", "items", "pace"];
   function esc(s) { return String(s == null ? "" : s).replace(/[&<>"]/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]; }); }
   function titleOf(t) {
     if (t.key === "brands" || t.key === "items") return "Top " + t.rows.length + " " + t.key + " by profit after fees";
     return t.title.replace(/^\d+\. /, "");
   }
-  // Nothing was supplied to show: the page keeps its line, a file or an email leaves the table out.
+  // Nothing was supplied to show: the page keeps its line, a file or an email leaves the table out. Of marketing its line then goes to the notes.
   function idle(t) {
     if (t.key === "marketing") return !t.rows.length;
     return t.key === "pace" && t.rows.every(function (r) { return r.cells.every(function (c) { return HM.noTarget(c); }); });
@@ -36,7 +36,7 @@
       if (t.key === "summary") o.columns = ["Figure"].concat(t.columns.slice(1));
       return o;
     });
-    if (forFile && known.some(function (t) { return t.key === "marketing" && idle(t); })) notes.push("Margins are before marketing spend, which AutoCount does not hold.");
+    if (forFile) known.forEach(function (t) { if (t.key === "marketing" && idle(t)) notes.push(t.text); });
     return Object.assign({}, view, { tables: tables, notes: notes });
   }
   function rowsOf(view, key) { var t = view.tables.filter(function (x) { return x.key === key; })[0]; return t ? t.rows : []; }
@@ -64,7 +64,10 @@
     function list(x) { return x === "items" ? "the top items" : x === "brands" ? "the top brands" : "the list"; }
     came.forEach(function (r) { more.push(r.label + " came into " + list(r.table) + "."); });
     gone.forEach(function (r) { more.push(r.label + " left " + list(r.table) + "."); });
-    d.tables.forEach(function (t) { more.push(t.title.replace(/^\d+\. /, "") + " changed."); });
+    d.tables.forEach(function (t) {
+      if (t.change === "came in" || t.change === "went out") main.push(t.change === "came in" ? "The marketing costs are in the report now." : "The marketing costs are no longer in the report.");
+      else more.push(t.title.replace(/^\d+\. /, "") + " changed.");
+    });
     var figures = main.length + more.length > 0;
     if (names.length) main.push((names.length === 1 ? "One name is written another way: " : names.length + " names are written another way: ") + names.join(", ") + "." + (figures ? "" : " No figure changed."));
     return { same: !figures && !names.length, namesOnly: !figures && names.length > 0, main: main, more: more };
@@ -79,8 +82,7 @@
   // "Shopee, since 10 Dec 2026" when final, "Lazada: <why not yet>" when not.
   function statusLine(s) { var rest = plainStatus(s.text); return s.platform + (rest ? (s.state === "final" ? ", " : ": ") + rest : ""); }
   function statusLines(view) { return view.status.map(function (s) { return { final: s.state === "final", text: statusLine(s) }; }); }
-  var NUM = /^(-?[\d,]+(\.\d+)?%?|n\/a)$/;
-  function numeric(t) { return t.columns.map(function (c, j) { return j > 0 && t.rows.length > 0 && t.rows.every(function (r) { return NUM.test(r.cells[j - 1]); }); }); }
+  function numeric(t) { return t.columns.map(function (c, j) { return j > 0 && t.rows.length > 0 && t.rows.every(function (r) { return HM.isFigure(r.cells[j - 1]); }); }); }
   /* email(view, { heading }): view from layout(view, true) -> { html, plain }. */
   function email(view, opts) {
     var h = [], p = [], T = '<table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="border-collapse:collapse;width:100%;">';
@@ -103,10 +105,11 @@
         }).join("") + "</tr></thead><tbody>" + t.rows.map(function (r) {
           return "<tr>" + [r.label].concat(r.cells).map(function (c, j) {
             return '<td align="' + (n[j] ? "right" : "left") + '" valign="top"' + (r.total ? ' bgcolor="' + C.sand + '"' : "") + ' style="' + F + "font-size:13px;color:" + C.ink + ";padding:6px 6px;border-bottom:1px solid " + C.line + ";text-align:" + (n[j] ? "right;white-space:nowrap" : "left") +
-              (r.total ? ";font-weight:bold;background-color:" + C.sand + ";border-top:1px solid " + C.strong : "") + ';">' + esc(c) + "</td>";
+              (r.total ? ";font-weight:bold;background-color:" + C.sand + ";border-top:1px solid " + C.strong : "") + ';">' + esc(c) + (r.says && j === 0 ? '<div style="' + F + "font-size:11px;line-height:1.35;color:" + C.muted + ';">' + esc(r.says) + "</div>" : "") + "</td>";
           }).join("") + "</tr>";
         }).join("") + "</tbody></table>");
         p.push(t.columns.join("\t")); t.rows.forEach(function (r) { p.push([r.label].concat(r.cells).join("\t")); });
+        t.rows.forEach(function (r) { if (r.says) p.push(r.label + ": " + r.says); });
       }
       p.push("");
     });
@@ -129,9 +132,10 @@
     var sub = [[view.unit, opts.heading].filter(Boolean).join(" \u00b7 "), statusLines(view).map(function (s) { return (s.final ? "Final: " : "Provisional: ") + s.text; }).join("; ")];
     var sheets = view.tables.filter(function (t) { return t.rows.length; }).map(function (t) {
       var split = t.key === "items";     // the label is "<code> <name>": two columns in a sheet, so a code can be looked up
+      var says = t.rows.some(function (r) { return r.says; });     // what a cost is, beside its name
       return { name: SHEET[t.key] || t.title, title: view.title + " \u00b7 " + t.title, sub: sub.concat(t.note ? [t.note] : []),
-        columns: (split ? ["Item code", "Item"].concat(t.columns.slice(1)) : t.columns).map(function (c) { return { label: c }; }),
-        rows: t.rows.map(function (r) { return (split ? [{ t: "s", v: r.id }, r.label === r.id ? null : { t: "s", v: r.label.slice(r.id.length + 1) }] : [{ t: "s", v: r.label }]).concat(r.cells.map(cell)); }),
+        columns: (split ? ["Item code", "Item"].concat(t.columns.slice(1)) : says ? [t.columns[0], "What it is"].concat(t.columns.slice(1)) : t.columns).map(function (c) { return { label: c }; }),
+        rows: t.rows.map(function (r) { return (split ? [{ t: "s", v: r.id }, r.label === r.id ? null : { t: "s", v: r.label.slice(r.id.length + 1) }] : [{ t: "s", v: r.label }].concat(says ? [r.says ? { t: "s", v: r.says } : null] : [])).concat(r.cells.map(cell)); }),
         totals: t.rows.map(function (r) { return r.total; }) };
     });
     var how = [];
