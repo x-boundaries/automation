@@ -169,6 +169,7 @@ td.act .under { max-width: 230px; }
     number_too_long: 'Number over 30 characters: key by hand' };
   // The mark of an invoice that nobody should approve (AP_FLAG_NUMBER_TOO_LONG in n8n-workflows/shared/xb_ap_approvals.js).
   const DO_NOT_APPROVE_FLAG = 'number_too_long';
+  function doNotApprove(r) { return r.flags.includes(DO_NOT_APPROVE_FLAG); }
   const CODE_RE = /^[\x21-\x7E](?:[\x20-\x7E]{0,22}[\x21-\x7E])?$/;
   const LABEL_RE = /^[\x21-\x7E](?:[\x20-\x7E]{0,58}[\x21-\x7E])?$/;
   const MATCH_RE = /^[\x21-\x7E](?:[\x20-\x7E]{0,98}[\x21-\x7E])?$/;
@@ -507,7 +508,7 @@ td.act .under { max-width: 230px; }
     const other = rows.filter((r) => !noSup.includes(r) && !waiting.includes(r) && !tickedRows.includes(r) && !posted.includes(r));
     // Approve all takes only rows that can be approved as they stand (bills with good codes, and both tables read), and none
     // that is marked "Do not approve".
-    const approvable = waiting.filter((r) => !r.flags.includes(DO_NOT_APPROVE_FLAG) && !tickUsedUp(r) && !billLocked(r) && !billProblems(r).length);
+    const approvable = waiting.filter((r) => !doNotApprove(r) && !tickUsedUp(r) && !billLocked(r) && !billProblems(r).length);
     return { noSup, waiting, tickedRows, posted, other, approvable };
   }
 
@@ -733,7 +734,8 @@ td.act .under { max-width: 230px; }
       if (blocked) approve.setAttribute('data-blocked', '1');
       rows.push(el('tr', { 'data-row': r.row_id, class: open ? 'has-open' : '' }, [who(r), dueCell(r),
         td('Posts to', postsTo(r).concat(r.bill && !locked ? btn(open ? 'Close codes' : 'Change codes', { 'data-codes': r.row_id, 'data-fk': 'codes-' + r.row_id, 'aria-expanded': String(Boolean(open)) }, 'lnk') : null), 'wide'),
-        checkCell(r), amountCell(r), td('', [approve, blocked ? under([why], 'c') : null], 'act')]));
+        checkCell(r), amountCell(r), td('', doNotApprove(r) ? [pill('Do not approve', 'crit'), under(['Accounts key it into AutoCount by hand.'])]
+          : [approve, blocked ? under([why], 'c') : null], 'act')]));
       if (open) rows.push(codeRow(r, span));
     });
     late.forEach((r) => {
@@ -752,7 +754,7 @@ td.act .under { max-width: 230px; }
           : all ? empty('No waiting invoice matches the filters.') : empty('Nothing is waiting for approval. New bills appear here after the reader files them; consignment invoices after the check marks them MATCH.'),
         how(['A bill posts with the creditor, account and tax code shown on it. Change them here first if they are wrong.',
           'A red mark under To check is something the reader found odd on the bill. Consignment invoices were compared with our own sales report.',
-          'Approve all takes only the invoices on screen that can be approved as they stand, and leaves out one marked to key by hand. It lists them before anything is ticked.'])]);
+          'Approve all takes only the invoices on screen that can be approved as they stand, and leaves out one marked to key by hand, which has no Approve button. It lists them before anything is ticked.'])]);
   }
   // The sync writes "Undo refused (why): what to do" as the row's note, and takes the note away once Undo is cleared.
   function undoRefused(r) { return String(r.note || '').startsWith('Undo refused'); }
@@ -937,6 +939,7 @@ td.act .under { max-width: 230px; }
         if (kind === 'approve' && (r.status !== 'WAITING' || r.approve || r.undo)) { refused.push([want.label, 'it is no longer waiting (now ' + (r.status || 'no status') + ')']); continue; }
         if (kind === 'undo' && (r.status !== 'POSTED' || r.undo)) { refused.push([want.label, 'it is no longer posted (now ' + (r.status || 'no status') + ')']); continue; }
         if (kind === 'approve' && tickUsedUp(r)) { refused.push([want.label, 'its last tick was not sent, and the next sync (within about 15 minutes) has to see the cleared box first']); continue; }
+        if (kind === 'approve' && doNotApprove(r)) { refused.push([want.label, 'AutoCount cannot take its number: accounts key it by hand']); continue; }
         if (r.bill && missing) { refused.push([want.label, missing + ' could not be read']); continue; }
         if (money(r.total).n !== want.total_n) { refused.push([want.label, 'its total changed since you looked']); continue; }
         if (kind === 'approve' && CODES.some((n) => r[n] !== want.codes[n])) { refused.push([want.label, 'its AutoCount codes changed since you looked']); continue; }

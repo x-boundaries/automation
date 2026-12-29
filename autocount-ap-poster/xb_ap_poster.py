@@ -860,6 +860,7 @@ class RowState:
     posted_keys: set[str] = field(default_factory=set)
     refused_keys: set[str] = field(default_factory=set)
     unreadable: bool = False  # the approved file names no tick since an earlier run, so nothing on record was touched
+    cannot_read: str | None = None  # its code, once a second run in a row could not read it either: this file waits, whatever the status says
     detail: dict[str, Any] | None = None  # why the last post or cancel was not made
     retry: str = RETRY_AUTO  # of a HELD row; anything but RETRY_AUTO: never tried again for this approval
     approved_at: str | None = None  # the approval the latest post or hold answer answers
@@ -972,6 +973,9 @@ class Ledger:
             r.refused_keys.add(e["approval_key"])
         elif kind in ("approval_unreadable", "approval_readable"):
             r.unreadable = kind == "approval_unreadable"
+            r.cannot_read = e["reason"] if e.get("again") else None
+        elif kind == "approval_file_gone":
+            r.cannot_read = None  # `unreadable` stays: when the file is back and still not whole, the alert comes at once
         elif kind == "post_released":
             r.status, r.reasons = "NEW", []
         elif kind == "cancel_intent":
@@ -1857,6 +1861,10 @@ def result_record(row: RowState, settings: Settings, at: str) -> dict[str, Any] 
     record["approved_at"] = row.approved_at
     if row.requested_at:
         record["requested_at"] = row.requested_at
+    # The approved file that is there now cannot be read. The answer above stays the answer of its own tick, so a reader
+    # compares `at` (written anew by every run that tried) with the tick it waits for. A posted row takes no other tick.
+    if row.cannot_read and row.status != "POSTED":
+        record["approved_file_unreadable"] = row.cannot_read
     return record
 
 
@@ -2311,6 +2319,7 @@ class Poster:
             approvals = list(self.queue.approvals())
             undos = list(self.queue.undos())
             self._refuse_early_undos({row_id for row_id, item in approvals if isinstance(item, StockApproval)}, undos)
+            self._note_gone({row_id for row_id, _item in approvals})
             for row_id, item in approvals:
                 self._note_readable(row_id, item)
                 if isinstance(item, RefusedApproval):
@@ -2344,6 +2353,11 @@ class Poster:
         return EXIT_ATTENTION if self.summary.attention else EXIT_OK
 
     # -- approvals -------------------------------------------------------
+    def _note_gone(self, there: set[str]) -> None:
+        for row in self.ledger.rows.values():
+            if row.cannot_read and row.row_id not in there:
+                self.ledger.append("approval_file_gone", row_id=row.row_id)
+
     def _note_readable(self, row_id: str, item: Approval | StockApproval | RefusedApproval) -> None:
         row = self.ledger.rows.get(row_id)
         if row is not None and row.unreadable and not (isinstance(item, RefusedApproval) and item.approved_at is None):
@@ -2352,7 +2366,8 @@ class Poster:
     def _hold_invalid(self, row_id: str, refused: RefusedApproval) -> None:
         """A refused file answers the tick it names. It never takes away what is on record for a tick: a file cut short
         for a moment (Drive still writes it) names none, and a final answer stays the answer of its tick. A row without
-        any answer yet is held, for no tick, once its file could not be read twice in a row."""
+        any answer yet is held, for no tick, once its file could not be read twice in a row. From then on the row's answer
+        and the `status` command also say that the file cannot be read, so the alert leads to the bill."""
         code = refused.code
         row = self.ledger.row(row_id)
         key = f"{row_id}@{refused.approved_at}" if refused.approved_at else None
@@ -2362,6 +2377,8 @@ class Poster:
                 self.ledger.append("approval_unreadable", row_id=row_id, reason=code)
                 return
             self._attention(code)
+            if row.cannot_read != code:
+                self.ledger.append("approval_unreadable", row_id=row_id, reason=code, again=True)
             if row.approval_key is not None:
                 return
         if row.status in ("POSTING", "POSTED", "CANCELLING"):
@@ -2741,13 +2758,15 @@ class Poster:
 
     # -- results ---------------------------------------------------------
     def _write_results(self) -> None:
-        for row in self.ledger.rows.values():
+        # A file that cannot be read is said again, with a new `at`, on every run that tried: a reader then knows that it is
+        # about the tick made meanwhile too. These come last, so a folder that takes no writes holds back no other answer.
+        for row in sorted(self.ledger.rows.values(), key=lambda r: r.cannot_read is not None):
             record = result_record(row, self.settings, self.clock().isoformat())
             if record is None:
                 continue
             current = self.queue.read_result(row.row_id)
             stable = {k: v for k, v in record.items() if k != "at"}
-            if isinstance(current, dict) and {k: v for k, v in current.items() if k != "at"} == stable:
+            if "approved_file_unreadable" not in record and isinstance(current, dict) and {k: v for k, v in current.items() if k != "at"} == stable:
                 continue
             self.queue.write_result(row.row_id, record)
             self.ledger.append("result_written", row_id=row.row_id, status=row.status)
@@ -3047,7 +3066,8 @@ def main(argv: list[str] | None = None, *, reader_factory: Callable[[Settings], 
             ledger = Ledger(settings.state_root / "audit.jsonl", now)
             if args.command == "status":
                 hold = ledger.login_hold
-                _emit({"ok": True, "rows": {r.row_id: {"status": r.status, "doc_no": r.doc_no, "reasons": r.reasons} for r in ledger.rows.values()},
+                _emit({"ok": True, "rows": {r.row_id: {"status": r.status, "doc_no": r.doc_no, "reasons": r.reasons,
+                                                       **({"approved_file_unreadable": r.cannot_read} if r.cannot_read else {})} for r in ledger.rows.values()},
                        "login_hold": None if hold is None else {"since": hold.since, "night_failures": hold.night_failures, "night_try": hold.night_try}})
                 return EXIT_OK
             poster = Poster(settings, ledger, QueueFolder(settings.queue_root), reader, make_bridge, now)

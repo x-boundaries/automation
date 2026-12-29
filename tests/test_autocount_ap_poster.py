@@ -2080,8 +2080,9 @@ class UnreadableApprovedFileTests(StockCase):
             first = self.refuse(row, make(), settings)
             self.cut(row, make())
             seen = [self.run_poster(settings)[1].summary.attention for _ in range(3)]
-            self.assertEqual((seen, self.result(row)), ([[], ["approval_shape_invalid"], ["approval_shape_invalid"]], first))
-            self.assertEqual(len([e for e in self.audit() if e["event"] == "approval_unreadable"]), 1)
+            self.assertEqual(seen, [[], ["approval_shape_invalid"], ["approval_shape_invalid"]])
+            self.assertEqual(self.result(row), {**first, "at": self.now.isoformat(), "approved_file_unreadable": "approval_shape_invalid"})
+            self.assertEqual(len([e for e in self.audit() if e["event"] == "approval_unreadable"]), 2)  # one bad moment, then for good
             self.put(make())
             self.assertEqual(self.run_poster(settings)[1].summary.attention, [])
             self.cut(row, make())  # another moment, on another day
@@ -2099,7 +2100,7 @@ class UnreadableApprovedFileTests(StockCase):
                 answer = self.result(row)
                 self.assertEqual((code, poster.summary.attention, answer["status"], answer["reason"], answer["approved_at"]),
                                  (ap.EXIT_ATTENTION, ["approval_shape_invalid"], "HELD", "approval_shape_invalid", None))
-            self.assertEqual([e["event"] for e in self.audit() if e.get("row_id") == row], ["approval_unreadable", "evaluated", "result_written"])
+            self.assertEqual([e["event"] for e in self.audit() if e.get("row_id") == row], ["approval_unreadable", "approval_unreadable", "evaluated", "result_written", "result_written", "result_written"])
             self.put(make())  # whole at last: the same tick posts
             code, poster = self.run_poster(settings)
             self.assertEqual((code, poster.summary.attention, self.result(row)["status"], self.result(row)["approved_at"]), (ap.EXIT_OK, [], "POSTED", self.TICK))
@@ -2111,6 +2112,79 @@ class UnreadableApprovedFileTests(StockCase):
             self.put(make())
             code, _ = self.run_poster(settings)
             self.assertEqual((code, self.result(row)["status"], len(self.bridge.posts)), (ap.EXIT_OK, "POSTED", 1))
+
+    def status_rows(self, settings) -> dict:
+        """What the `status` command says, as a person at the server reads it."""
+        path = self.tmp / "settings.json"
+        path.write_text(json.dumps(base_settings(self.tmp)), encoding="utf-8")
+        said = io.StringIO()
+        with redirect_stdout(said):
+            code = ap.main(["status", "--settings", str(path)], reader_factory=lambda _s: self.book, clock=lambda: self.now)
+        self.assertEqual(code, ap.EXIT_OK)
+        return json.loads(said.getvalue())["rows"]
+
+    def test_a_second_tick_whose_file_never_reads_is_named_in_the_answer_and_in_status(self):
+        # #197 row 186: the alert came on every run, and nothing said which bill it was about.
+        for row, make, _changed, settings in self.each():
+            first = self.refuse(row, make(), settings)
+            self.cut(row, make(approved_at=self.LATER))
+            self.now += timedelta(minutes=15)
+            self.assertEqual(self.run_poster(settings)[1].summary.attention, [])
+            self.assertEqual((self.result(row), "approved_file_unreadable" in self.status_rows(settings)[row]), (first, False))  # one bad moment
+            for _ in range(3):
+                self.now += timedelta(minutes=15)
+                code, poster = self.run_poster(settings)
+                self.assertEqual((code, poster.summary.attention), (ap.EXIT_ATTENTION, ["approval_shape_invalid"]))
+                # The earlier answer stays the answer of its own tick; `at` says when the file was last tried.
+                self.assertEqual(self.result(row), {**first, "at": self.now.isoformat(), "approved_file_unreadable": "approval_shape_invalid"})
+                said = self.status_rows(settings)[row]
+                self.assertEqual((said["status"], said["reasons"], said["approved_file_unreadable"]), ("HELD", ["ac2_refused_duplicate"], "approval_shape_invalid"))
+            self.assertEqual(len(self.bridge.posts), 1)
+            self.put(make(approved_at=self.LATER))  # whole at last: the second tick posts, once
+            for _ in range(2):
+                self.assertEqual(self.run_poster(settings)[1].summary.attention, [])
+            answer = self.result(row)
+            self.assertEqual((answer["status"], answer["approved_at"], "approved_file_unreadable" in answer, len(self.bridge.posts)), ("POSTED", self.LATER, False, 2))
+            self.assertNotIn("approved_file_unreadable", self.status_rows(settings)[row])
+
+    def test_a_posted_bill_whose_file_is_damaged_later_is_named_in_status_only(self):
+        for row, make, _changed, settings in self.each():
+            self.put(make())
+            self.run_poster(settings)
+            first = self.result(row)
+            self.cut(row, make())
+            for _ in range(3):
+                self.now += timedelta(minutes=15)
+                self.run_poster(settings)
+            self.assertEqual((first["status"], self.result(row)), ("POSTED", first))
+            self.assertEqual(self.status_rows(settings)[row]["approved_file_unreadable"], "approval_shape_invalid")
+
+    def test_a_file_that_is_gone_is_no_longer_called_unreadable(self):
+        for row, make, _changed, settings in self.each():
+            first = self.refuse(row, make(), settings)
+            self.cut(row, make(approved_at=self.LATER))
+            for _ in range(2):
+                self.run_poster(settings)
+            (self.tmp / "queue" / "approved" / f"{row}.json").unlink()
+            self.assertEqual(self.run_poster(settings)[1].summary.attention, [])
+            self.assertEqual({**self.result(row), "at": None}, {**first, "at": None})
+            self.assertNotIn("approved_file_unreadable", self.status_rows(settings)[row])
+            self.cut(row, make(approved_at=self.LATER))  # back, and still not whole: an alert at once
+            self.assertEqual(self.run_poster(settings)[1].summary.attention, ["approval_shape_invalid"])
+            self.assertEqual(self.result(row)["approved_file_unreadable"], "approval_shape_invalid")
+
+    def test_an_answer_that_only_says_again_that_a_file_cannot_be_read_comes_last(self):
+        # It is written on every run, so a Drive that takes no writes must not hold back the answers of the other bills.
+        settings = self.posting()
+        self.refuse("consign-ex000001", approved(), settings)
+        self.cut("consign-ex000001", approved(approved_at=self.LATER))
+        for _ in range(2):
+            self.run_poster(settings)
+        self.put(approved(row_id="consign-ex000002", body=payload(invoice_no="INV-EX-0002")))
+        written, real = [], ap.QueueFolder.write_result
+        with mock.patch.object(ap.QueueFolder, "write_result", lambda queue, row_id, result: (written.append(row_id), real(queue, row_id, result))[1]):
+            self.run_poster(settings)
+        self.assertEqual(written, ["consign-ex000002", "consign-ex000001"])
 
     # The three edges that no test noticed (review g2-197-20: M10a, M11a, M13).
     def test_a_cancelled_row_stays_cancelled_when_its_file_is_refused_under_the_posted_tick(self):

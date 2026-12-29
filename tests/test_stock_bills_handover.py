@@ -537,7 +537,7 @@ class AnswerTests(HandOverCase):
         words = re.search(r"const SB_POSTER_WORDS = \{(.*?)\n\};", SHARED.read_text(encoding="utf-8"), re.S).group(1)
         told = set(re.findall(r"\b([a-z0-9_]+): '", words))
         self.assertEqual(set(), set(ap.STOCK_RETRY) - told)
-        self.assertEqual({ap.LOGIN_REFUSED, "approval_changed_after_tick"}, told - set(ap.STOCK_RETRY))
+        self.assertEqual({ap.LOGIN_REFUSED, "approval_changed_after_tick", "approved_file_unreadable"}, told - set(ap.STOCK_RETRY))
 
     def test_every_answer_in_plain_words_with_the_next_step(self) -> None:
         cases = [
@@ -1471,11 +1471,62 @@ class RealPosterTests(HandOverCase):
             self.assertSays(world, "SENT", "Approved and sent.")
             self.assertEqual(("HELD", None), tuple(self.go(world)[k] for k in ("status", "approved_at")))
         self.check(world)
-        self.assertSays(world, "HELD", "the poster could not finish it (approval_shape_invalid). It is tried again by itself")
+        self.assertSays(world, "HELD", "the poster cannot read the file of this approval. It is tried again by itself")
         self.assertEqual(whole, self.content(world))  # no second file, no new tick
         self.assertEqual("POSTED", self.go(world)["status"])
         self.check(world)
         self.assertSays(world, "POSTED")
+
+    def test_a_second_file_the_poster_never_reads_does_not_stay_at_sent(self) -> None:
+        # #197 row 186: AutoCount refused the bill, a person ticked it again, and the row said "Approved and sent" for good.
+        world = self.bill()
+        self.case.bridge.mode = "refused"
+        self.assertEqual("ac2_refused_duplicate", self.go(world)["reason"])
+        self.case.bridge.mode = "ok"
+        self.check(world)
+        self.assertSays(world, "NOT POSTED", "AutoCount refused it")
+        world.fill(approve=False)
+        self.check(world)
+        world.approve()
+        self.check(world)
+        self.assertSays(world, "SENT", "Approved and sent.")
+        whole = self.content(world)
+        with mock.patch.object(self, "content", lambda _world, kind="approved": whole[:200] if kind == "approved" else None):
+            self.go(world)  # one bad moment: nothing is said
+            self.check(world)
+            self.assertSays(world, "SENT", "Approved and sent.")
+            for _ in range(2):
+                self.go(world)
+                self.check(world)
+                self.assertSays(world, "HELD", "the poster cannot read the file of this approval. It is tried again by itself", "No new tick is needed.")
+        self.assertEqual((whole, 1), (self.content(world), len(self.case.bridge.posts)))  # no second file, and nothing posted
+        self.assertEqual("POSTED", self.go(world)["status"])
+        self.check(world)
+        self.assertSays(world, "POSTED")
+        self.assertEqual(2, len(self.case.bridge.posts))
+
+    def test_a_file_that_could_not_be_read_says_nothing_about_a_tick_made_after_it(self) -> None:
+        world = self.bill()
+        old = self.sent(world)["approved_at"]
+        self.answer(world, "HELD", "ac2_refused_duplicate", retry="new_tick", approved_file_unreadable="approval_shape_invalid")
+        self.check(world)
+        self.assertSays(world, "NOT POSTED", "AutoCount refused it")  # the last word on this very tick stands
+        record = json.loads(self.content(world, "results"))
+        world.fill(approve=False)
+        self.check(world)
+        world.approve()
+        self.check(world)
+        self.assertNotEqual(old, self.sent(world)["approved_at"])
+        self.assertSays(world, "SENT", "Approved and sent.")
+        self.check(world)
+        self.assertSays(world, "SENT", "Approved and sent.")
+        self.put(world, "results", {**record, "at": world.now})  # tried again since: now it is about this tick
+        self.check(world)
+        self.assertSays(world, "HELD", "the poster cannot read the file of this approval")
+        world.fill(approve=False)  # and it can still be taken back
+        self.check(world)
+        self.assertIs(True, self.sent(world)["payload"]["withdrawn"])
+        self.assertSays(world, "WITHDRAWN")
 
     def test_a_trial_run_posts_nothing(self) -> None:
         world = self.bill(ac=books([PO], [GR]))
