@@ -503,9 +503,9 @@ class EmailRenderTests(unittest.TestCase):
             kpis=[{"label": "l" * 60, "value": "v" * 60, "tone": "neg", "delta": "+" + "d" * 39, "note": "n" * 120}] * 4,
             notes=["n" * 200] * 4,
             sections=[{"heading": "s" * 120, "intro": "i" * 200, "kind": "table",
-                       "columns": [{"label": "c" * 60, "align": "right"}] * 4,
-                       "rows": [{"cells": ["x" * 20] * 4, "bar": b % 101, "tag": "t" * 40, "sub": "u" * 40,
-                                 "style": "none", "tones": ["muted"] * 4} for b in range(25)]}] * 2,
+                       "columns": [{"label": "c" * 60, "align": "right"}] * 6,
+                       "rows": [{"cells": ["x" * 20] * 6, "bar": b % 101, "tag": "t" * 40, "sub": "u" * 40,
+                                 "style": "none", "tones": ["muted"] * 6} for b in range(25)]}] * 2,
         )
         bullets = report(sections=[{"heading": "h", "kind": "bullets", "columns": [], "rows": [{"cells": ["one"]}]}],
                          kpis=[], notes=[])
@@ -555,7 +555,7 @@ class EmailRenderTests(unittest.TestCase):
             ("NOTICE_REPORT_LIMIT", report(notes=["n"] * 5)),
             ("NOTICE_REPORT_LIMIT", change(lambda r: r["sections"][0]["rows"].extend([{"cells": ["a", "b", "c"]}] * 22))),
             ("NOTICE_REPORT_LIMIT", change(lambda r: r["sections"][1].update(rows=[]))),
-            ("NOTICE_REPORT_LIMIT", change(lambda r: r["sections"][0]["columns"].extend([{"label": "x", "align": "left"}] * 2))),
+            ("NOTICE_REPORT_LIMIT", change(lambda r: r["sections"][0]["columns"].extend([{"label": "x", "align": "left"}] * 4))),
             ("NOTICE_REPORT_LIMIT", report(sections=[{"heading": "h", "kind": "table",
                                                       "columns": [{"label": "c", "align": "left"}] * 4,
                                                       "rows": [{"cells": ["x" * 120] * 4}] * 25}] * 6)),
@@ -1111,7 +1111,7 @@ def worst_tables():
     rnd = random.Random(325)
     out = {}
     for number in range(40):
-        count = rnd.choice((2, 3, 4, 4, 4))
+        count = rnd.choice((2, 3, 4, 5, 6))
         kinds = ["left"] + [rnd.choice(("left", "right", "badge")) for _ in range(count - 1)]
         if kinds.count("badge") > 1:
             kinds = ["right" if kind == "badge" else kind for kind in kinds]
@@ -1134,6 +1134,10 @@ def wide_tables():
         # A month of S$100,000 or more in every column of "Confirmed figure changed" (#325 row 35).
         "three amounts over S$100,000": table(figures, [["Lazada Nov 2026", "S$187,654.80", "S$987,654.80", "-S$800,000.00"],
                                                         ["Shopee Nov 2026", "S$987,654.80", "S$987,654.80", "S$0.00"]]),
+        # By channel of the monthly sales email with its targets (#292 row 213), a month of S$900,000 or more.
+        "six columns of the sales emails": table(
+            [("Channel", "left"), ("Sep", "right"), ("Month target", "right"), ("Of target", "right"), ("Aug", "right"), ("Change", "right")],
+            [["Other / wholesale", "987,654", "900,000", "109.7%", "887,654", "+11.3%"], ["MG POS + Shopify", "0", "-", "-", "8", "-100%"]]),
         # Ordinary words beside a long text: the table keeps them whole although the email around it may break anywhere.
         "short words beside a long text": table([("Step", "left"), ("Result", "left"), ("Where", "left"), ("What to do", "left")], [
             ["AutoCount export", "Stopped", "Server PC", "Open the export task on the server PC and read its last log, then start it again by hand."],

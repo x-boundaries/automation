@@ -43,7 +43,7 @@ const XB_REPORT = {
   BADGES: ['FAIL', 'WARN', 'OK', 'TO DO', 'INFO', 'CHECK', 'WAITING'],
   MAX_KPIS: 4,
   MAX_SECTIONS: 6,
-  MAX_COLUMNS: 4,
+  MAX_COLUMNS: 6,
   MAX_ROWS: 25,
   MAX_NOTES: 4,
   MAX_NOTES_STATUS: 2,
@@ -118,7 +118,7 @@ function xbReportProblem(report) {
     if (!Array.isArray(section.columns) || !Array.isArray(section.rows)) return 'NOTICE_REPORT_TYPE';
     if (section.columns.length > XB_REPORT.MAX_COLUMNS || section.rows.length < 1
       || section.rows.length > XB_REPORT.MAX_ROWS) return 'NOTICE_REPORT_LIMIT';
-    // A table has 1-4 columns and every row fills each one; a bullet list has no columns and one cell a row.
+    // A table has 1-6 columns and every row fills each one; a bullet list has no columns and one cell a row.
     const width = section.kind === 'table' ? section.columns.length : 1;
     if (section.kind === 'table' ? width < 1 : section.columns.length !== 0) return 'NOTICE_REPORT_VALUE';
     for (const column of section.columns) {

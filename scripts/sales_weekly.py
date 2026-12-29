@@ -67,6 +67,7 @@ import uuid
 from collections import defaultdict, namedtuple
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from fractions import Fraction
 from pathlib import Path
 from time import sleep as _sleep
 
@@ -385,9 +386,10 @@ def short_day(d):
 
 
 def range_label(start, end):
-    """A date range for a column head: "14-20 Dec", or "30 Nov-6 Dec" across two months."""
-    first = str(start.day) if (start.year, start.month) == (end.year, end.month) else short_day(start)
-    return "%s-%s" % (first, short_day(end))
+    """A date range for a column head: "14 - 20 Dec", or "30 Nov - 6 Dec" across two months. The spaces let a phone
+    break it in two lines beside a dash, never inside a date."""
+    same = (start.year, start.month) == (end.year, end.month)
+    return "%s - %s" % (start.day if same else short_day(start), short_day(end))
 
 
 def ordinal(n):
@@ -422,6 +424,15 @@ def months_between(first, last):
     while (y, m) <= (last.year, last.month):
         out.append("%04d-%02d" % (y, m))
         y, m = (y + (m == 12), m % 12 + 1)
+    return out
+
+
+def days_by_month(first, last):
+    """[(month, how many of its days are from first to last, how many it has)]."""
+    out = []
+    for month in months_between(first, last):
+        start, end = month_bounds(month)
+        out.append((month, (min(last, end) - max(first, start)).days + 1, end.day))
     return out
 
 
@@ -827,6 +838,8 @@ TARGET_CHANNELS = ("MG store", "Shopify", "MG store + Shopify", "JBM store", "Sh
                    "Wholesale and other")
 # A target for two channels together stands in for theirs in the month's total.
 TOGETHER = {"MG store + Shopify": ("MG store", "Shopify"), "Shopee + Lazada": ("Shopee", "Lazada")}
+# The channels that add up to the total.
+TOTAL_CHANNELS = tuple(c for c in TARGET_CHANNELS if not any(c in two for two in TOGETHER.values()))
 TARGET_NONE = "none"  # typed or saved in a row: the target was taken away
 TARGET_MONEY_RE = re.compile(r"([0-9]{1,3}(,[0-9]{3})+|[0-9]+)(\.[0-9]{1,2})?")
 TARGET_MAX = Decimal(10_000_000)
@@ -863,20 +876,36 @@ class TargetBook:
         return t == TARGET_NONE or (TARGET_MONEY_RE.fullmatch(t) is not None and cls._money(t) <= TARGET_MAX)
 
     def of(self, month, channel):
-        """The target in dollars, or None."""
+        """The target in dollars as typed, or None."""
         return self._now.get((month, channel))
+
+    def _worth(self, month, channel):
+        """of(), and for two channels without a target together: theirs added up, when both have one."""
+        parts = [self.of(month, channel)]
+        if parts == [None] and channel in TOGETHER:
+            parts = [self.of(month, c) for c in TOGETHER[channel]]
+        return None if None in parts else sum(parts, ZERO)
 
     def total(self, month):
         """The month's target, or None unless every channel has one, its own or together with another."""
-        parts = {c: self.of(month, c) for c in TARGET_CHANNELS if c not in TOGETHER}
-        for both, two in TOGETHER.items():
-            if self.of(month, both) is not None:
-                parts = {c: v for c, v in parts.items() if c not in two}
-                parts[both] = self.of(month, both)
-        return None if None in parts.values() else sum(parts.values(), ZERO)
+        parts = [self._worth(month, c) for c in TOTAL_CHANNELS]
+        return None if None in parts else sum(parts, ZERO)
 
-    def typed(self, month):
-        return any(self.of(month, c) is not None for c in TARGET_CHANNELS)
+    def over(self, first, last, channel=None):
+        """The target of the days from first to last (without a channel: of all of them) as an exact Fraction: each
+        month's target shared evenly over its days, so a whole month has its own target. None when a month these days
+        touch has no target."""
+        out = Fraction(0)
+        for month, days, of_days in days_by_month(first, last):
+            target = self._worth(month, channel) if channel else self.total(month)
+            if target is None:
+                return None
+            out += Fraction(target) * days / of_days
+        return out
+
+    def together(self, first, last):
+        """The pairs of TOGETHER with a target typed for a month these days touch."""
+        return [both for both in TOGETHER if any(self.of(m, both) is not None for m in months_between(first, last))]
 
 
 def fetch_answer(url, headers, body, timeout):
@@ -1501,42 +1530,56 @@ def _split(nets):
     return part(STORES), part(ONLINE), sum(nets.values(), ZERO)
 
 
-def _channel_section(this, prior, this_label, prior_label):
-    rows = [_figure_row(label, this[label], prior[label]) for label, _, _ in ALL_ROWS]
-    rows.append(_figure_row("Total", _split(this)[2], _split(prior)[2], style="total"))
-    return _table("By channel", [_col("Channel", "left"), _col(this_label), _col(prior_label), _col("Change")], rows)
-
-
 # The two channels the targets page names in another way than these emails do.
 TARGET_NAME = {"MG POS": "MG store", "JBM POS": "JBM store", "Other / wholesale": "Wholesale and other"}
+WHOLE_DOLLARS = "Whole dollars, so rows may not add up exactly to the Total."
 
 
-def target_text(target):
-    """Dollars, with cents only when there are some."""
-    return "-" if target is None else money(target) if target % 1 else money_narrow(target)
+def _channel_section(ctx, this, prior, this_label, prior_label, target_label):
+    """The By channel table of the two All channels emails. With the setting `targets` on it also has the target of the
+    shown days and the share of it, "-" where none is typed; a target typed for two channels together has a row of its
+    own above the Total. Its six columns fit a phone in whole dollars only."""
+    book = ctx.extras.targets
+
+    def row(label, names, channel, style=None):
+        nets = [sum((side[name] for name in names), ZERO) for side in (this, prior)]
+        if not book:
+            return _figure_row(label, *nets, style=style)
+        out = _figure_row(label, *nets, style=style, fmt=money_narrow, change=change_narrow)
+        target = book.over(ctx.start, ctx.end, channel)
+        out["cells"][2:2] = ["-", "-"] if target is None else [money_narrow(_decimal(target)), _percent_of(nets[0], target)]
+        return out
+
+    channel_of = {label: TARGET_NAME.get(label, label) for label, _, _ in ALL_ROWS}
+    rows = [row(label, [label], channel) for label, channel in channel_of.items()]
+    for both in book.together(ctx.start, ctx.end) if book else ():
+        names = [label for label, channel in channel_of.items() if channel in TOGETHER[both]]
+        rows.append(row(" + ".join(names), names, both, "muted"))
+    rows.append(row("Total", list(channel_of), None, "total"))
+    targets = [_col(target_label), _col("Of target")] if book else []
+    return _table("By channel", [_col("Channel", "left"), _col(this_label), *targets, _col(prior_label), _col("Change")], rows,
+                  intro=WHOLE_DOLLARS if book else None)
 
 
-def _target_section(ctx, heading, nets, label, month, intro=None):
-    """Net sales against the month's targets; "-" where none is typed. A target typed for two channels together has a row
-    of its own above the Total."""
-    book = ctx.extras.targets or TargetBook()
+def _week_target_line(ctx, table):
+    """[one line for under the weekly By channel table], or [] when that shows no target."""
+    if not ctx.extras.targets or all(row["cells"][2] == "-" for row in table["rows"]):
+        return []
+    parts = ["%d of %d in %s" % (days, of_days, month_label(month)[:3])
+             for month, days, of_days in days_by_month(ctx.start, ctx.end)]
+    return [_bullets("", ["Week target: the month's target shared evenly over its days (%s)." % ", ".join(parts)])]
 
-    def row(name, net, target):
-        return {"cells": [name, money(net), target_text(target), "-" if target is None else _percent_of(net, target)]}
 
-    rows = [row(name, nets[name], book.of(month, TARGET_NAME.get(name, name))) for name, _, _ in ALL_ROWS]
-    for both, two in TOGETHER.items():
-        target = book.of(month, both)
-        if target is not None:
-            names = [name for name, _, _ in ALL_ROWS if TARGET_NAME.get(name, name) in two]
-            rows.append(dict(row(" + ".join(names), sum((nets[n] for n in names), ZERO), target), style="muted"))
-    rows.append(dict(row("Total", _split(nets)[2], book.total(month)), style="total"))
-    return _table(heading, [_col("Channel", "left"), _col(label), _col("%s target" % month_bounds(month)[0].strftime("%b")),
-                            _col("Of target")], rows, intro=intro if book.typed(month) else None)
+def _decimal(value):
+    """A Fraction to round: 28 digits, so what lies on a half stays on it and nothing else gets there."""
+    return Decimal(value.numerator) / value.denominator
 
 
 def _percent_of(part, whole):
-    return "%s%%" % (part * 100 / whole).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP) if whole > 0 else "-"
+    if whole <= 0:
+        return "-"
+    share = _decimal(Fraction(part) * 100 / Fraction(whole))
+    return "%s%%" % (share.quantize(Decimal("0.1"), rounding=ROUND_HALF_UP) + 0)  # + 0: never "-0.0%"
 
 
 def _all_kpis(this, prior):
@@ -1554,18 +1597,11 @@ def _all_documents(ctx):
     return sum(figures(ctx.lines(c), ctx.start, ctx.end)["documents"] for c in CHANNELS)
 
 
-def _month_to_date_section(ctx):
-    """The month the week ends in, from its 1st to that Sunday."""
-    month, first, last, partial = ctx.months()[-1]
-    label = "%s to %s" % (first.strftime("%b"), ordinal(last.day)) if partial else month_label(month)
-    days = month_bounds(month)[1].day
-    intro = "%d of %d days of %s are over (%d%%)." % (last.day, days, first.strftime("%B"), int(last.day * 100 / days + 0.5))
-    return _target_section(ctx, "Month to date by channel", _all_nets(ctx, first, last), label, month, intro)
-
-
 def build_all(ctx):
     this, prior = _all_nets(ctx, ctx.start, ctx.end), _all_nets(ctx, week_start(ctx.prior_end), ctx.prior_end)
     total, prior_total = _split(this)[2], _split(prior)[2]
+    by_channel = _channel_section(ctx, this, prior, range_label(ctx.start, ctx.end),
+                                  range_label(week_start(ctx.prior_end), ctx.prior_end), "Week target")
     ends = ctx.trend_ends()
     trend = [_split(_all_nets(ctx, week_start(e), e)) for e in ends]
     top = max((t[2] for t in trend), default=ZERO)
@@ -1603,9 +1639,7 @@ def build_all(ctx):
         "headline": headline,
         "kpis": _all_kpis(this, prior),
         "sections": [
-            _channel_section(this, prior, range_label(ctx.start, ctx.end),
-                             range_label(week_start(ctx.prior_end), ctx.prior_end)),
-            _month_to_date_section(ctx),
+            by_channel, *_week_target_line(ctx, by_channel),
             _table("Last 8 weeks", [_col("Week to", "left"), _col("Stores"), _col("Online"), _col("All")], trend_rows,
                    intro="Newest first; the bar shows All against the largest week."),
             _table("Month by month since %s" % month_label(ctx.months()[0][0]),
@@ -1665,7 +1699,7 @@ def _brand_section(ctx, brands):
         rows.append(row("Not on an item (discounts)", off_item, "muted"))
     rows.append(row("Total", [a + b for a, b in zip(total(ranked), off_item)], "total"))
     return _table("By brand", [_col("Brand", "left"), _col(month_label(ctx.month)), _col(month_label(ctx.prior_month)),
-                               _col("Change")], rows, intro="Whole dollars, so rows may not add up exactly to the Total.")
+                               _col("Change")], rows, intro=WHOLE_DOLLARS)
 
 
 def build_monthly(ctx, brands):
@@ -1673,6 +1707,8 @@ def build_monthly(ctx, brands):
     prior = _all_nets(ctx, *month_bounds(ctx.prior_month))
     total, prior_total = _split(this)[2], _split(prior)[2]
     label, prior_label = month_label(ctx.month), month_label(ctx.prior_month)
+    # Beside the target columns a month has no room for its year on a phone; the title and the period line name it.
+    heads = [name[:3] if ctx.extras.targets else name for name in (label, prior_label)]
     shown_months = [m for m, _, _, _ in ctx.months()[-MONTHLY_MONTHS:]]
     also = [x for x in (ctx.restated(KIND_MONTHLY, prior_total),) if x]
     provisional = ctx.provisional(shown_months)
@@ -1689,8 +1725,7 @@ def build_monthly(ctx, brands):
         "headline": "All channels net sales %s, %s on %s." % (money_sgd(total), change_cell(total, prior_total), prior_label),
         "kpis": _all_kpis(this, prior),
         "sections": [
-            _channel_section(this, prior, label, prior_label),
-            _target_section(ctx, "Against target", this, label, ctx.month),
+            _channel_section(ctx, this, prior, *heads, "Month target"),
             _monthly_months_section(ctx),
             _brand_section(ctx, brands),
         ] + _also(also, "Also this month"),
@@ -1711,7 +1746,7 @@ def report_lines(report):
         out.append("- " + "; ".join("%s %s" % (labels[i], v) if i else v for i, v in enumerate(row["cells"]) if v))
     for section in report["sections"][1:]:
         if section["kind"] == "bullets":
-            out.append("## %s" % section["heading"])
+            out += ["## %s" % section["heading"]] if section["heading"] else []
             out += ["- " + r["cells"][0] for r in section["rows"]]
     out.append("## Notes")
     out += ["- " + n for n in report["notes"]]
@@ -1769,7 +1804,7 @@ R = {
     "STYLES": ("none", "item", "muted", "total", "band_red", "band_amber", "band_navy"), "ALIGNS": ("left", "right"),
     "STATUSES": ("FAIL", "WARN", "OK", "TO DO", "INFO"),
     "BADGES": ("FAIL", "WARN", "OK", "TO DO", "INFO", "CHECK", "WAITING"),
-    "MAX_KPIS": 4, "MAX_SECTIONS": 6, "MAX_COLUMNS": 4, "MAX_ROWS": 25, "MAX_NOTES": 4, "MAX_NOTES_STATUS": 2,
+    "MAX_KPIS": 4, "MAX_SECTIONS": 6, "MAX_COLUMNS": 6, "MAX_ROWS": 25, "MAX_NOTES": 4, "MAX_NOTES_STATUS": 2,
     "MAX_TEXT": 200, "MAX_CELL": 120, "MAX_LABEL": 60, "MAX_TAG": 40, "MAX_JSON": 60000,
 }
 DELTA_RE = re.compile(r"^[+=-][\x20-\x7E]{0,39}$")
