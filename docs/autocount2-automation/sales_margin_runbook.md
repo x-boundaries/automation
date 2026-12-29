@@ -486,7 +486,7 @@ Built 29 Dec 2026, live once the page is published. The menu entry **Inputs** ho
 - **Where it comes from:** the list `marketplace_files.json` (`xb.marketplace_files.v1`) in the Hub's data folder. The head of `hub_inputs.js` gives its exact form, and `tests/fixtures/hub_month_files.fake.fixture` is a made-up one. The job that writes it is not built yet: until the list is there, the page says "This list is not switched on yet" and never that the files are in.
 - **Order:** months with something to do first, and in a month the files with something to do first. A month that is not due yet and a finished month are one line each, which opens at a press.
 - **Look again** reads the list and the upload folder again. The page also does it by itself when it is opened again or left open. A list that got too old loses its green before that look, and a look without an answer from Google Drive ends after one minute. A file that came after the server PC last looked shows as "Arrived, being checked".
-- **Names of files:** the server PC sees some files under another name than Google Drive shows (long numbers shortened, a Sheet, a second file of one name). The rule that matches them is at the head of `hub_inputs.js`. An entry of the list that fits no file, and a file that fits no entry, are both shown, never left out. A reason such as "You can delete it" stands beside a file only when it is sure to be that file's.
+- **Which file is which:** the list has Google Drive's own id of each file in the upload folder and the time of its last change. A reason such as "You can delete it" stands beside a file only when both are still the same. Names are not compared: the server PC sees some files under another name, and people use a name again. The rule is at the head of `hub_inputs.js`. The ids are private: they stand in the list only, never on the page or in a message.
 - **Buttons** open Shopee's seller centre, Lazada's seller centre and the upload folder in Google Drive, nothing else: an address on any other site gives no button. The upload folder's address is in the page's private settings.
 - **Elsewhere on the Hub:** Home has one line while a file is missing, and while the list is old or does not have a finished month. The Marketplace report names what waits for a file of its month, and a missing sales target, each with a button to the place to fill it in.
 
@@ -501,9 +501,10 @@ Built 29 Dec 2026, live once the page is published. The menu entry **Inputs** ho
 | Not known, being looked into | The list has a status or a code that this page does not know. The other lines still count | Look at the job that writes the list, or publish the newest page |
 | A month "Not on the list" | A finished month is not in the list, so nothing is known about its files | Look at the job that writes the list |
 | A file "Not on the list" | It was in the upload folder well before the server PC looked, and the list does not name it | If it stays for an hour, look at the job that writes the list |
-| A file "Cannot be told" | The list has more entries that this file can be than there are files, with different reasons. It happens when one of two files with alike names was deleted | Keep the file. The next list says which it is |
-| "Which one it is cannot be told" | The reason belongs to one of the files named there | Open the files to see which one it is, before anything is deleted |
-| Not found in the folder | The list names a file that is not in the upload folder now | Nothing, when somebody deleted or moved it |
+| A file "Arrived, being checked" | It is new, or it has changed since the server PC looked at it | Nothing. If it stays for an hour, look at the job that writes the list |
+| A file "Cannot be told" | The server PC had no id of it yet, two files have the same name and time and not the same reason, the folder has 100 files or more, or it was not read. The line says which | Keep the file until the next list |
+| "This is the one last changed ..." | Several files have this name, and the reason is for the one with this time | Look at the time in Google Drive before anything is deleted |
+| Not found in the folder | A file of the list is not in the upload folder now | Nothing, when somebody deleted or moved it |
 | Your Google account cannot open the upload folder | The reader has no right to the folder. The Upload buttons are left out | The owner shares the folder |
 
 ### Fee names on the Hub

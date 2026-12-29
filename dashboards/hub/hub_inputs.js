@@ -15,27 +15,31 @@
  *     folder: { id, name, link },                                   the upload folder; name is its title on Google Drive
  *     months: [{ month: "2027-01", files: [{ kind, name, platform ("Shopee" or "Lazada"), status (a key of STATUS), words (the status
  *       in words), why, choose (the days), address, path (the menu path), waits (what waits for this file), file }] }],
- *     loose: [{ name, code (a key of LOOSE), words }] }              files in the upload folder that are on no row
+ *     loose: [{ name, code (a key of LOOSE), words, id, changed }] } files in the upload folder that are on no row
+ *   id, changed: which file in the upload folder it is: Google Drive's own id of it, and the time of its last change with seconds, as the
+ *   server PC saw both. id is "" while the PC has none. A row has both keys when its file is in the upload folder, so always for "wrong_file".
+ *   The id is private: it stands in the list only, never on the page, in a message or in a test.
  *   months: from the first one to the running one without a gap, and none after it. The page names a finished month that is not there.
  *   file is the name of the file that is in, of the wrong one for "wrong_file", and "" where there is none. words are "In, checked" for
- *   "checked" and for nothing else; only a file that is in has words that start with "In,". why may be "", except for "wrong_file".
+ *   "checked" and for nothing else; only a file that is in has words that start with "In,". why may be "", except for "wrong_file",
+ *   where it starts with file, letter by letter: the page writes the name that Google Drive shows now in its place.
  *   choose and path may be "" where there is nothing to download. A key that is not named here is left alone. A status or a code that this
  *   page does not know is shown as not known, on its own line; the rest of the list stays.
  *
- * Names of files: the server PC sees a file under another name than Google Drive shows. Two names are the same file when they are equal
- *   after this (alike, ownKind and first):
- *   1. as they are;  2. without regard to capitals, with "_" for each of \ / : * ? " < > |, without dots and spaces at the end, and with "..."
- *   for each run of 7 or more digits (the server PC shortens long numbers);  3. the same without .gsheet, .gdoc and so on at the end of the
- *   PC's name (Google changed the file into its own kind);  4. the same without " (1)" before the PC's ending (a second file of one name).
- *   A file that came after the list was written matches nothing. 4. counts only while two files have that name, or when another entry has
- *   the name without the number and the entry's own file is not there or in doubt: then one of the two may have been deleted.
- *   Entries and files that can be each other's belong together (groupsOf). A reason of the list stands beside a file only when it is sure to be
- *   that file's: one entry and one file, or entries that all say the same. Else, with a file for each entry, each reason stands with the names
- *   of all the files it can be; with fewer files than entries, no reason is shown and the file has "Cannot be told". The row of a wrong file
- *   says so too. Every entry of the list is shown or counted there, and every file in the folder is shown.
+ * Which file is which: a reason of the list stands beside a file only when Google Drive has the same id for it and it has not changed since
+ *   (the two times differ by less than SAME_MS). No name is compared for that: the server PC sees other names than Google Drive shows, and
+ *   people use a name again. In all other cases the page says only what it knows itself (SAY), in the folder part and on the file's row:
+ *   - the entry's file is gone: a line of its own says so. It stands for no other file;
+ *   - the file has changed, or no entry has its id: "Arrived, being checked". One that nothing on the list can be and that was there well
+ *     before the look (SETTLE_MS) is "Not on the list";
+ *   - the entry has no id: "Cannot be told". So is every file without an entry that was there when the PC looked: it can be that one;
+ *   - the file is not found, and the folder has more files than the page can see: "Cannot be told";
+ *   - two files have one name and one time and not the same reason, so a person cannot tell them apart: "Cannot be told";
+ *   - the folder was not read: "Cannot be told".
+ *   Every file in the folder is shown, and every entry too, but for one that a file with "Cannot be told" stands for.
  *
- * model(list, { now, here, denied }) -> what the page shows. here: the files in the upload folder now ([{ title, createdTime }]), or null
- *   while that is not known. A list older than STALE_MS, or a folder that the person cannot open, has nothing green.
+ * model(list, { now, here, denied }) -> what the page shows. here: the files in the upload folder now, as Google Drive gives them (id, title,
+ *   createdTime, modifiedTime), or null while that is not known. A list older than STALE_MS, or a folder that the person cannot open, has nothing green.
  * alert(list, now, read) -> the line on Home (an item for XBHubMetrics.homeAttention), or null when there is nothing to do.
  *   read: "now" (the list was read just now), "old" (some time ago) or "lost" (it could not be read again). Only "now" blames the server PC.
  * waitsHtml(list, month, esc, now) -> the line on a page with that month's figures: what waits for a file, with the way to this page.
@@ -64,6 +68,7 @@
   var AGAIN_MS = 60000, SURE_MS = 600000;           // read again when the page is opened; how long a reading still says what is true now
   var LOOK_MS = 60000, CLICK_MS = 500;              // a look without an answer ends; how long after a finger its click can still come
   var SETTLE_MS = 30 * 60000, TICK_MS = 60000;      // a file this long in the folder when the list was written should be on it
+  var SAME_MS = 2000, BACK_MS = 100;                // two readings of one time differ by less; a press comes this soon after the focus
   var FEW = 3, FULL = 100, IN_CHECKED = "In, checked", NOT_KNOWN = "Not known, being looked into", IF_STAYS = "If this stays, tell the owner.";
   var HOSTS = { Shopee: "seller.shopee.sg", Lazada: "sellercenter.lazada.sg", Drive: "drive.google.com" };
   // tone: the colour of the status. todo: the person has something to do: the file is not there, or it has to be downloaded again.
@@ -83,6 +88,14 @@
   };
   var ARRIVED = "Arrived, being checked";
   var LOOSE = { arriving: ["info", ARRIVED], have_it: ["idle", "You have this one"], less: ["warn", "Not used"], wrong_days: ["warn", "Not used"], changed: ["warn", "Not used"], other_shop: ["warn", "Not used"], unknown: ["warn", "Not used"], cannot_tell: ["info", "Not used, being looked into"], "?": ["info", NOT_KNOWN] };
+  // What the page itself says of a file that has no reason of the list.
+  var UNTOLD = "Cannot be told", SAY = {
+    unread: "The upload folder has not been read yet, so keep this file.",
+    unseen: "The folder holds more files than this page can see, and this one is not among them. Keep it if it is there.",
+    unsure: "The list does not say for sure which file this is. Keep it until the server PC has looked again. " + IF_STAYS,
+    gone: "This file is not in the folder any more. It leaves the list at the next look.",
+    changed: "This file has changed since the server PC looked at it, so it is checked again. " + IF_STAYS
+  };
   var MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
 
   var SUBS = [["files", "Monthly files"], ["targets", "Sales targets"]];
@@ -100,12 +113,20 @@
     function thing(o, what) { if (!o || typeof o !== "object" || Array.isArray(o)) throw bad(what); return o; }
     function text(o, k, what, empty) { if (typeof o[k] !== "string" || !empty && !o[k].trim()) throw bad(what + " " + k); return o[k].trim(); }
     function list(o, k, what, empty) { if (!Array.isArray(o[k]) || !empty && !o[k].length) throw bad(what + " " + k); return o[k]; }
+    function moment(t, exact) { return /^\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d)?\+08:00$/.test(t) && (!exact || t.length === 25) && !isNaN(Date.parse(t)) && clock(t).slice(0, 10) === t.slice(0, 10); }
+    // Which file in the upload folder a line is about. may: a line that need not have one.
+    function fileOf(o, what, may) {
+      if (may && !has(o, "id")) return { id: "", changed: NaN };
+      var id = text(o, "id", what, true), changed = text(o, "changed", what, !id);
+      if (id && !moment(changed, true)) throw bad(what + " changed");
+      return { id: id, changed: Date.parse(changed) };
+    }
     function known(table, code) { return has(table, code) ? code : "?"; }
     var form = String(thing(raw, "list").schema), v = form.indexOf(FORM) === 0 ? form.slice(FORM.length) : "";
     if (!/^\d+$/.test(v) || +v < VERSION) throw bad("schema");
     if (+v > VERSION) throw fail("files_newer", form);
     var at = text(raw, "looked_at", "list"), f = thing(raw.folder, "folder"), seen = {};
-    if (!/^\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d)?\+08:00$/.test(at) || isNaN(Date.parse(at)) || clock(at).slice(0, 10) !== at.slice(0, 10)) throw bad("looked_at");
+    if (!moment(at)) throw bad("looked_at");
     return {
       lookedAt: at,
       folder: { id: text(f, "id", "folder"), name: text(f, "name", "folder"), link: text(f, "link", "folder") },
@@ -121,12 +142,12 @@
           var none = code === "?", words = text(x, "words", what, none), file = text(x, "file", what, none || !STATUS[code].isIn && code !== "wrong_file");
           if (!none && ((code === "checked") !== (words === IN_CHECKED) || /^in,/i.test(words) && !STATUS[code].isIn || file && !STATUS[code].isIn && code !== "wrong_file")) throw bad(what + " contradicts itself");
           return { kind: kind, name: text(x, "name", what), platform: x.platform, status: code, words: none ? NOT_KNOWN : words, why: text(x, "why", what, code !== "wrong_file"),
-            choose: text(x, "choose", what, !todo), address: text(x, "address", what, true), path: text(x, "path", what, !todo), waits: text(x, "waits", what), file: file };
+            choose: text(x, "choose", what, !todo), address: text(x, "address", what, true), path: text(x, "path", what, !todo), waits: text(x, "waits", what), file: file, seen: fileOf(x, what, code !== "wrong_file") };
         }) };
       }),
       loose: list(raw, "loose", "list", true).map(function (x, i) {
         var what = "loose " + i, code = known(LOOSE, text(thing(x, what), "code", what));
-        return { name: text(x, "name", what), code: code, words: text(x, "words", what, code === "arriving" || code === "?") };
+        return { name: text(x, "name", what), code: code, words: text(x, "words", what, code === "arriving" || code === "?"), seen: fileOf(x, what) };
       })
     };
   }
@@ -178,83 +199,54 @@
         return { file: x.f, todo: s.todo || "", tone: s.tone === "ok" && calm ? "idle" : s.tone, say: s.say, then: s.then || "", address: s.todo ? opens(x.f.address, x.f.platform) : "" };
       }) };
   }
-  // ---- The files in the upload folder now, against what the list says of them. The rule for the names is at the top.
-  function alike(name) { return name.normalize("NFC").toLowerCase().replace(/[\\\/:*?"<>|]/g, "_").replace(/\d{7,}/g, "...").replace(/[. ]+$/, ""); }
-  function ownKind(name) { return name.replace(/\.g(sheet|doc|slides|draw|form|map|site|table|script|jam|link|note)$/i, ""); }
-  function first(name) { return name.replace(/ \(\d+\)(?=(\.[^.]*)?$)/, ""); }
-  // The entries and the files that can be each other's, as groups { es, fs }. An entry that no file fits is a group without files.
-  function groupsOf(entries, files) {
-    var groups = [], more = true;
-    entries.forEach(function (e) {
-      var own = ownKind(e.name), base = alike(first(own));
-      e.keys = [alike(e.name), alike(own)];
-      e.fs = files.filter(function (f) { return e.keys.indexOf(alike(f.title)) >= 0; });
-      e.own = e.fs.length > 0;
-      e.second = base === e.keys[1] ? [] : files.filter(function (f) { return alike(f.title) === base; });
-      e.twin = entries.some(function (o) { return o !== e && [alike(o.name), alike(ownKind(o.name))].indexOf(base) >= 0; });
-    });
-    // As a second file of one name an entry counts when its own file is in doubt, and that can put the next one in doubt.
-    function doubted(e) { return !e.fs.length || e.fs.some(function (f) { return entries.some(function (o) { return o !== e && o.fs.indexOf(f) >= 0; }); }); }
-    while (more) {
-      more = false;
-      entries.forEach(function (e) {
-        if (!e.second.length || e.second.length < 2 && !(e.twin && doubted(e))) return;
-        e.fs = e.fs.concat(e.second); e.second = []; more = true;
-      });
-    }
-    entries.forEach(function (e) {
-      var g = { es: [e], fs: e.fs };
-      groups = groups.filter(function (o) {
-        if (!o.fs.some(function (f) { return g.fs.indexOf(f) >= 0; })) return true;
-        g = { es: o.es.concat(g.es), fs: o.fs.concat(g.fs.filter(function (f) { return o.fs.indexOf(f) < 0; })) };
-        return false;
-      });
-      groups.push(g);
-    });
-    return groups;
-  }
-  // -> { files: what stands in the folder part, rows: [{ file, words }], the rows whose own file cannot be told }
+  // ---- The files in the upload folder now, against what the list says of them. The rule is at the top (which file is which).
+  // -> { files: what stands in the folder part, rows: [{ file, words }], what a row says of its file in the upload folder }
   function folderView(list, here, now) {
-    var at = Date.parse(list.lookedAt), shown = [], rest = [], rows = [], entries = list.loose.map(function (x, i) { return { name: x.name, x: x, i: i }; });
-    list.months.forEach(function (m) { m.files.forEach(function (f) { if (f.file && !STATUS[f.status].isIn) entries.push({ name: f.file, x: null, row: f, i: entries.length }); }); });   // these stand on their row
-    function say(e, name, more, pill) { if (e.x) shown.push({ i: e.i, name: name, tone: pill ? "idle" : LOOSE[e.x.code][0], pill: pill || LOOSE[e.x.code][1], words: [e.x.words, more].filter(Boolean).join(" ") }); }
-    if (!here) { entries.forEach(function (e) { say(e, e.name); }); return { files: shown, rows: rows }; }
-    var files = here.map(function (r) { return { title: String(r.title), time: Date.parse(r.createdTime || r.modifiedTime || "") }; });
-    var known = files.filter(function (f) { return !(f.time > at); }), left = files.filter(function (f) { return f.time > at; });
-    groupsOf(entries, known).forEach(function (g) {
-      var es = g.es, fs = g.fs, same = es.every(function (e) { return e.x && es[0].x && e.x.code === es[0].x.code && e.x.words === es[0].x.words; });
-      known = known.filter(function (f) { return fs.indexOf(f) < 0; });
-      if (es.length === 1 && fs.length === 1 || same && es.length >= fs.length) {     // sure; which of them is gone is told by its name
-        es.sort(function (a, b) { return b.own - a.own || a.i - b.i; }).forEach(function (e, i) {
-          if (fs[i]) say(e, fs[i].title); else if (here.length >= FULL) say(e, e.name); else say(e, e.name, "If you deleted or moved this file, it leaves the list at the next look.", "Not found in the folder");
-        });
-        return;
-      }
-      if (!fs.length) return;       // a wrong file that is gone: its row says what to do
-      var titles = fs.map(function (f) { return f.title; }), names = titles.filter(function (t, i) { return titles.indexOf(t) === i; });
-      var named = names.map(function (t) { var n = titles.filter(function (x) { return x === t; }).length; return n > 1 && names.length > 1 ? t + " (" + n + " files)" : t; });
-      if (fs.length < es.length) {
-        fs.forEach(function (f) { shown.push({ i: es[0].i, name: f.title, tone: "info", pill: "Cannot be told", words: "The list has " + es.length + " files that this one can be, with different reasons. Keep it until the server PC has looked again." }); });
-        es.forEach(function (e) { if (e.row) rows.push({ file: e.row, words: "It cannot be told whether this is " + names.join(" or ") + ", so delete nothing yet." }); });
-        return;
-      }
-      var which = (names.length > 1 ? "This is one of: " + named.join(", ") + "." : "There are " + fs.length + " files with this name.") + " Which one it is cannot be told.";
-      es.forEach(function (e) { say(e, names.length > 1 ? e.name : names[0], which); if (e.row) rows.push({ file: e.row, words: which }); });
-      if (fs.length > es.length) rest.push({ name: named.join(", "), tone: "warn", pill: "Not on the list", words: "The list names only " + es.length + " of these " + fs.length + " files. " + IF_STAYS });
+    var at = Date.parse(list.lookedAt), arrived = isStale(list, now) ? "Arrived, not checked yet" : ARRIVED, shown = [], rest = [], rows = [];
+    var files = (here || []).map(function (r) {
+      var f = { id: r.id, name: String(r.title).normalize("NFC").replace(/\s+/g, " ").trim(), came: Date.parse(r.createdTime || r.modifiedTime || ""), changed: Date.parse(r.modifiedTime || ""), state: "", why: "" };
+      f.time = isNaN(f.changed) ? "" : when(new Date(f.changed).toISOString(), now);
+      return f;
     });
-    known.concat(left).forEach(function (f) {
-      var t = isNaN(f.time) ? "" : when(new Date(f.time).toISOString(), now, true);
-      if (f.time > at - SETTLE_MS) rest.push({ name: f.title, tone: "info", pill: isStale(list, now) ? "Arrived, not checked yet" : ARRIVED, words: t });
-      else rest.push({ name: f.title, tone: "warn", pill: "Not on the list", words: "The list of " + when(list.lookedAt, now, true) + " does not name this file. " + (isStale(list, now) ? "" : "One that you just moved here is checked within about 15 minutes. ") + IF_STAYS });
+    function line(pill, name, words) { return { tone: pill[0], pill: pill[1], name: name, words: words }; }
+    var entries = list.loose.map(function (x) { return { seen: x.seen, name: x.name, why: x.words, pill: LOOSE[x.code] }; });
+    list.months.forEach(function (m) { m.files.forEach(function (f) { if (f.file && !STATUS[f.status].isIn) entries.push({ seen: f.seen, name: f.file, why: f.why, row: f }); }); });
+    entries.forEach(function (e) {
+      var f = e.file = files.filter(function (x) { return e.seen.id && x.id === e.seen.id; })[0];
+      e.state = !here ? "unread" : f ? (Math.abs(f.changed - e.seen.changed) < SAME_MS ? "sure" : "changed") : !e.seen.id ? "unsure" : here.length < FULL ? "gone" : "unseen";
+      if (f) { f.state = e.state; f.why += JSON.stringify([e.row ? "row" : e.pill, e.why]); }
     });
-    return { files: shown.sort(function (a, b) { return a.i - b.i; }).concat(rest), rows: rows };
+    // For the reader: files that have one name are told apart by their time.
+    files.forEach(function (f) {
+      var alike = files.filter(function (x) { return x.name === f.name; }), same = alike.filter(function (x) { return x.time === f.time; });
+      f.which = alike.length < 2 ? "" : "There are " + alike.length + " files with this name." + (same.length === alike.length ? "" : (same.length > 1 ? " This is about the " + same.length : " This is the one") + " last changed " + f.time + ".");
+      f.twin = same.some(function (x) { return x.state !== f.state || x.why !== f.why; });
+    });
+    entries.forEach(function (e) { if (e.state === "sure" && e.file.twin) e.state = "unsure"; });
+    // The entries without an id, and the files that they can be. With enough of them a line of the entry would name one of them twice.
+    var open = entries.filter(function (e) { return e.state === "unsure" && !e.file; }), can = open.length ? files.filter(function (f) { return !f.state && !(f.came > at); }) : [];
+    files.forEach(function (f) {
+      if (f.state === "sure" && !f.twin) return;        // it stands with its reason
+      var came = isNaN(f.came) ? "" : when(new Date(f.came).toISOString(), now, true);
+      if (f.state === "changed") rest.push(line(["info", arrived], f.name, SAY.changed));
+      else if (f.twin || can.indexOf(f) >= 0) rest.push(line(["info", UNTOLD], f.name, SAY.unsure));
+      else if (f.came > at - SETTLE_MS) rest.push(line(["info", arrived], f.name, came));
+      else rest.push(line(["warn", "Not on the list"], f.name, "The list of " + when(list.lookedAt, now, true) + " does not name this file. " + (isStale(list, now) ? "" : "One that you just moved here is checked within about 15 minutes. ") + IF_STAYS));
+    });
+    entries.forEach(function (e) {
+      var sure = e.state === "sure";
+      if (e.row) rows.push({ file: e.row, words: sure ? [e.file.name + (e.why.indexOf(e.name) ? ": " + e.why : e.why.slice(e.name.length)), e.file.which].filter(Boolean).join(" ") : SAY[e.state] });
+      else if (sure) shown.push(line(e.pill, e.file.name, [e.why, e.file.which].filter(Boolean).join(" ")));
+      else if (!e.file && !(e.state === "unsure" && can.length >= open.length)) shown.push(line(["idle", e.state === "gone" ? "Not found in the folder" : UNTOLD], e.name, SAY[e.state]));
+    });
+    return { files: shown.concat(rest), rows: rows };
   }
   function model(list, o) {
     var stale = isStale(list, o.now), calm = stale || !!o.denied, months = list.months.map(function (m) { return monthView(m, calm); });
     var busy = list.months.filter(function (m) { return todo(m).length; }).sort(oldest), n = busy.reduce(function (s, m) { return s + todo(m).length; }, 0);
     var open = months.filter(function (m) { return !m.done; }).sort(function (a, b) { return !b.todo - !a.todo ? !a.todo - !b.todo : oldest(a, b); });
     var lacks = absent(list, o.now), odd = [].concat.apply([], list.months.map(notKnown)).length, folder = folderView(list, o.here, o.now);
-    return { stale: stale, denied: !!o.denied, here: !!o.here, full: !!o.here && o.here.length >= FULL, todo: n, open: open, absent: lacks, folder: folder.files, unsure: folder.rows, link: opens(list.folder.link, "Drive"),
+    return { stale: stale, denied: !!o.denied, here: !!o.here, full: !!o.here && o.here.length >= FULL, todo: n, open: open, absent: lacks, folder: folder.files, rows: folder.rows, link: opens(list.folder.link, "Drive"),
       finished: months.filter(function (m) { return m.done; }).sort(oldest).reverse(), looked: when(list.lookedAt, o.now),
       lead: (n ? (busy.length === 1 ? count(n, "file") + " to do for " + monthName(busy[0].month) : n + " files to do: " + listed(perMonth(busy))) + "." + (o.denied ? "" : " Download a file, then upload it. Upload opens our folder in Google Drive. Drag the file into it. Any file name is fine: the file is recognised, checked and named for you.")
         : stale ? "This list has nothing to download, but it is old." : open.length || calm || lacks.length ? "Nothing to download now." : "Every file on the list is in, checked.") +
@@ -322,6 +314,12 @@
     function clockMs() { return Date.parse(env.now()); }
     function age() { return clockMs() - Math.max(tried, Date.parse(env.source().at) || 0); }
     function reading() { return lost ? "lost" : age() <= SURE_MS ? "now" : "old"; }
+    // The focus comes a millisecond before the press that brought the window back. So this drawing waits a moment, and then for that press.
+    // The green of a list that got too old goes at once: only its colour, so nothing moves.
+    function paintSoon() {
+      if (old()) root.querySelectorAll(".in-page .pill.ok").forEach(function (e) { e.classList.replace("ok", "idle"); });
+      setTimeout(function () { whenFree(paint); }, BACK_MS);
+    }
     function paint() { if (env.onScreen() === "page" && build() !== drawnHtml) env.draw(); }
     function pill(tone, words) { return '<span class="pill ' + tone + '">' + esc(words) + "</span>"; }
     function link(address, words, quiet, mark) { return address ? '<a class="in-btn' + (quiet ? " quiet" : "") + '" data-inlink="' + esc(mark) + '" href="' + esc(address) + '" target="_blank" rel="noopener noreferrer">' + esc(words) + "</a>" : ""; }
@@ -344,9 +342,9 @@
       var th = function (t) { return '<th scope="col" role="columnheader" data-nosort>' + t + "</th>"; }, td = function (cls, inner) { return '<td role="cell" class="' + cls + '">' + inner + "</td>"; };
       return '<table class="in-list" role="table" data-dressed data-noexport data-tkey="files-' + m.month + '" aria-label="Files for ' + m.name + '"><thead role="rowgroup"><tr role="row">' + ["File", "Status", "What to do", "What waits for it"].map(th).join("") + '</tr></thead><tbody role="rowgroup">' +
         m.rows.map(function (r) {
-          var unsure = v.unsure.filter(function (u) { return u.file === r.file; }).map(function (u) { return u.words; });
+          var own = v.rows.filter(function (x) { return x.file === r.file; })[0];      // of a file in the upload folder the page says itself what counts
           return '<tr role="row" data-file="' + esc(r.file.kind) + '" data-status="' + r.file.status + '"' + (r.todo ? ' class="todo"' : "") + ">" + td("in-name", esc(r.file.name)) +
-            td("in-status", pill(r.tone, r.file.words) + [r.file.status === "?" ? r.file.file : "", r.file.why].concat(unsure).filter(Boolean).map(function (t) { return '<span class="in-small">' + esc(t) + "</span>"; }).join("")) + td("in-do", todoCell(m, r, v)) + td("in-wait", '<span class="in-label">What waits for it: </span>' + esc(r.file.waits)) + "</tr>";
+            td("in-status", pill(r.tone, r.file.words) + [r.file.status === "?" ? r.file.file : "", own ? own.words : r.file.why].filter(Boolean).map(function (t) { return '<span class="in-small">' + esc(t) + "</span>"; }).join("")) + td("in-do", todoCell(m, r, v)) + td("in-wait", '<span class="in-label">What waits for it: </span>' + esc(r.file.waits)) + "</tr>";
         }).join("") + "</tbody></table>";
     }
     function folderCard(v) {
@@ -407,7 +405,7 @@
     async function look(listToo) {
       var was = busy;
       busy = true;
-      if (old() && !drawnOld) whenFree(paint);
+      if (old() && !drawnOld) paintSoon();
       if (was) return;
       var s, before = seen.here, line = lineNow(), limit = timeLimit();
       mark();
@@ -470,7 +468,7 @@
       // Back from the upload in another window or tab: the new file shows by itself.
       function back() {
         if (document.visibilityState !== "visible" || env.onScreen() !== "page" || env.source().status === "loading") return;
-        if (age() > AGAIN_MS) look(true); else whenFree(paint);
+        if (age() > AGAIN_MS) look(true); else paintSoon();
       }
       document.addEventListener("visibilitychange", back); window.addEventListener("focus", back);
       // The page stays open: its words follow the clock, and a list that got old is read again before anybody is blamed for it.

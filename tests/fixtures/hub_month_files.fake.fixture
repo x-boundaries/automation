@@ -340,7 +340,9 @@
      "address": "https://sellercenter.lazada.sg/",
      "path": "My Income, Income Overview, Released, Download",
      "waits": "Lazada's fees for each order",
-     "file": "export (2).csv"
+     "file": "export (2).csv",
+     "id": "MADE-UP-WRONG",
+     "changed": "2027-02-05T09:00:00+08:00"
     },
     {
      "kind": "lazada_balance",
@@ -432,17 +434,23 @@
   {
    "name": "scan 0004.pdf",
    "code": "unknown",
-   "words": "Not a file from this list. Move it to where it belongs, or delete it."
+   "words": "Not a file from this list. Move it to where it belongs, or delete it.",
+   "id": "MADE-UP-SCAN",
+   "changed": "2027-02-05T09:00:00+08:00"
   },
   {
    "name": "copy of income.xlsx",
    "code": "have_it",
-   "words": "You already have this one. You can delete it."
+   "words": "You already have this one. You can delete it.",
+   "id": "MADE-UP-COPY",
+   "changed": "2027-02-05T09:00:00+08:00"
   },
   {
    "name": "gone already.pdf",
    "code": "unknown",
-   "words": "Not a file from this list."
+   "words": "Not a file from this list.",
+   "id": "MADE-UP-GONE",
+   "changed": "2027-02-05T09:00:00+08:00"
   }
  ]
 }

@@ -16,11 +16,15 @@ ROOT = Path(__file__).resolve().parents[1]
 HUB = ROOT / "dashboards" / "hub"
 LIST = json.loads((ROOT / "tests" / "fixtures" / "hub_month_files.fake.fixture").read_text(encoding="utf-8"))
 NOW = "2027-02-05T10:41:00+08:00"
-BEFORE = "2027-02-05T01:00:00Z"        # a file that was in the folder when the list was written, at 10:20
-DEC, JAN, SHORT = "Income.released.sg.20261201_20261231.xlsx", "Income.released.sg.20270101_20270131.xlsx", "Income.released.sg...._....xlsx"      # made up, in the way of Shopee's names; SHORT: as the server PC writes both
-HAVE, WEEK = "You already have this one. You can delete it.", "Only one week of January. Download the whole month."
-KEEP = "The list has 2 files that this one can be, with different reasons. Keep it until the server PC has looked again."
-GONE = " If you deleted or moved this file, it leaves the list at the next look."
+BEFORE, SEEN = "2027-02-05T01:00:00.480Z", "2027-02-05T09:00:00+08:00"        # one moment, before the list was written at 10:20: as Google Drive has it, and as the server PC writes it
+SEP, OCT, SHORT = "Income.released.sg.20260901_20260930.xlsx", "Income.released.sg.20261001_20261031.xlsx", "Income.released.sg...._....xlsx"      # made up, in the way of Shopee's names; SHORT: as the server PC writes both
+HAVE, WEEK, OTHER = "You already have this one. You can delete it.", "Only one week of October. Download the whole month.", "Not a file from this list."
+STAYS = "If this stays, tell the owner."
+UNSURE = ("Cannot be told", "The list does not say for sure which file this is. Keep it until the server PC has looked again. " + STAYS)
+GONE = ("Not found in the folder", "This file is not in the folder any more. It leaves the list at the next look.")
+CHANGED = ("Arrived, being checked", "This file has changed since the server PC looked at it, so it is checked again. " + STAYS)
+UNREAD = ("Cannot be told", "The upload folder has not been read yet, so keep this file.")
+WRONG = "export (2).csv has days of December and January. You can delete it."
 TODO = ("missing", "wrong_file", "days_missing", "cannot_read", "does_not_add_up")
 WORDS = {"not_yet": "Not yet, from 3 Mar", "missing": "Missing", "left_out": "Left out on purpose", "wrong_file": "Wrong file", "days_missing": "Days missing: 30 and 31 Jan",
          "waits": "In, waits for the Shopee income statement", "new_line": "In, not checked: new kind of line", "cannot_read": "In, cannot be read", "does_not_add_up": "Does not add up: 12 Jan", "checked": "In, checked"}
@@ -35,6 +39,16 @@ def js(code, x=None):
     if p.returncode:
         raise AssertionError("node failed: " + p.stderr[-2000:])
     return json.loads(p.stdout)
+
+
+def drive(title, no="", created=BEFORE, changed=BEFORE):
+    """A file as Google Drive has it now. no: which made-up file it is; without it, one that no list knows."""
+    return {"id": "MADE-UP-" + (no or "NEW-" + title), "title": title, "createdTime": created, "modifiedTime": changed}
+
+
+def loose(name, no, code, words, changed=SEEN):
+    """A file as the server PC saw it. no "": the PC has no id of it yet."""
+    return {"name": name, "code": code, "words": words, "id": no and "MADE-UP-" + no, "changed": no and changed}
 
 
 def changed(change):
@@ -54,7 +68,7 @@ def with_status(*codes, month="2027-01"):
             if code in TODO:
                 f.update(choose="1 to 31 Jan 2027", path="My Balance, Export", address="https://seller.shopee.sg/portal/finance/income?a=1" if shopee else "https://sellercenter.lazada.sg/")
             if code == "wrong_file":
-                f.update(why="made-up.xlsx has days of December.")
+                f.update(why="made-up.xlsx has days of December.", id="MADE-UP-WRONG", changed=SEEN)
     return changed(change)
 
 
@@ -123,7 +137,7 @@ class TheReader(unittest.TestCase):
         r = js("return [Object.keys(I.STATUS), Object.keys(I.LOOSE)];")
         self.assertEqual(r[0], [*WORDS, "?"])
         self.assertEqual(self.codes([with_status(*[c] * 5) for c in WORDS]), ["read"] * len(WORDS))
-        d = changed(lambda d: d.update(loose=[{"name": c + ".csv", "code": c, "words": "Made-up words."} for c in r[1]]))
+        d = changed(lambda d: d.update(loose=[loose(c + ".csv", c, c, "Made-up words.") for c in r[1]]))
         self.assertEqual(js("return I.read(x).loose.map((l) => l.code);", d), r[1])
 
     def test_anything_else_that_is_not_right_is_refused_whole(self):
@@ -150,6 +164,11 @@ class TheReader(unittest.TestCase):
             spoil(lambda d: d["months"][4]["files"][0].update({key: " "}))
         for key in ("why", "file"):                                   # a wrong file is named, with the reason
             spoil(lambda d: d["months"][4]["files"][3].update({key: ""}))
+        for line in (lambda d: d["loose"][0], lambda d: d["months"][4]["files"][3]):      # which file it is: a key that is not there is a mistake
+            for key in ("id", "changed"):
+                spoil(lambda d: line(d).pop(key))
+            for bad in ("", "2027-02-05T09:00+08:00", "2027-02-05T01:00:00Z", "2027-02-30T09:00:00+08:00", 5):
+                spoil(lambda d: line(d).update(changed=bad))
         spoil(lambda d: d["loose"][0].pop("words"))
         spoil(lambda d: d["loose"][0].update(name=7))
         self.assertEqual(self.codes(wrong), ["files_shape"] * len(wrong))
@@ -181,7 +200,7 @@ const I = window.XBHubInputs, x = %(x)s;
     try { return { status: "ready", list: I.read(world.list), link: world.link }; } catch (e) { return e.code === "files_newer" ? { status: "newer", link: world.link } : { status: "failed", text: "Made-up reason.", ref: "HUB-MADE-UP", link: world.link }; } };
   let source = { ...read(), at: x.at || x.now }, drawn = () => {}, minute = () => {};
   const setEvery = window.setInterval; window.setInterval = (f, ms) => { if (ms === 60000) { minute = f; return 0; } return setEvery(f, ms); };   // the test's clock runs by hand
-  const setLate = window.setTimeout; window.setTimeout = (f, ms, ...a) => ms > 5000 ? -world.limits.push(f) : setLate(f, ms, ...a); const over = async () => { world.limits.splice(0).forEach((f) => f()); await settle(); };
+  const setLate = window.setTimeout; window.setTimeout = (f, ms, ...a) => ms > 5000 ? -world.limits.push(f) + 0 * (out.limit = ms) : setLate(f, ms, ...a); const over = async () => { world.limits.splice(0).forEach((f) => f()); await settle(); };
   const draw = () => { world.drawn += 1; view.innerHTML = page.html(); drawn(); };
   const page = I.make({ esc: (t) => String(t).replace(/[&<>"]/g, (c) => "&#" + c.charCodeAt(0) + ";"), now: () => world.now, draw: () => world.hold(draw), how: (n) => '<details class="how"><summary>How</summary>' + n.length + "</details>", source: () => source, onScreen: () => world.on,
     again: async (still) => { world.asked.push("list"); await tick(); if (world.wrong.hang === "list") await never(); if (world.wrong.late) { await world.wrong.late; if (!still()) return; } if (world.wrong.again) throw { code: "network" }; source = { ...read(), at: world.now }; }, changed: () => { world.changed += 1; },
@@ -192,7 +211,7 @@ const I = window.XBHubInputs, x = %(x)s;
   addEventListener("focusin", (e) => { world.focus = words(e.target) + "|" + (e.target.getAttribute("data-inmonth") || ""); });     // the two frames take the focus from each other
   const pointer = (type, e, buttons) => e.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, buttons, pointerId: 1 }));
   const click = async (b) => { pointer("pointerup", b, 0); if (b.isConnected) b.click(); await settle(); }, find = (t) => all("button, a.in-btn").find((b) => words(b) === t);
-  const comeBack = async () => { dispatchEvent(new Event("focus")); await settle(); }, tapped = async (b) => { pointer("pointerup", b, 0); await settle(); const same = b.isConnected; if (same) b.click(); await settle(); return same; }, later = async (now) => { world.now = now; minute(); await settle(); };
+  const pause = (ms) => new Promise((r) => setTimeout(r, ms)), comeBack = async () => { dispatchEvent(new Event("focus")); await pause(150); await settle(); }, tapped = async (b) => { pointer("pointerup", b, 0); await settle(); const same = b.isConnected; if (same) b.click(); await settle(); return same; }, later = async (now) => { world.now = now; minute(); await settle(); };
   const look = () => ({ home: page.home(), drawn: world.drawn, focus: world.focus, text: words(view), wide: document.documentElement.scrollWidth - innerWidth, green: all(".pill.ok").length, busy: all('[data-in="look"][aria-disabled]').length,
     banners: all(".banner").map((b) => [b.className.replace("banner ", ""), b.getAttribute("role"), words(b)]), cards: all("[data-incard]").map((c) => c.getAttribute("data-incard")), low: all("button, a.in-btn").filter((b) => b.getBoundingClientRect().height < 43.9).map(words),
     cut: all("td, li, button, a").filter((e) => e.scrollWidth > e.clientWidth + 1 && getComputedStyle(e).display !== "inline").map(words),
@@ -228,7 +247,7 @@ def on_the_page(steps="", screens=SCREENS, **x):
 
 class ThePage(unittest.TestCase):
     def test_what_is_missing_comes_first_and_a_finished_month_is_one_line(self):
-        files = [{"title": "scan 0004.pdf", "createdTime": "2027-02-05T01:00:00Z"}, {"title": "copy of income.xlsx", "createdTime": "2027-02-05T01:00:00Z"}, {"title": "export (2).csv", "createdTime": "2027-02-05T01:00:00Z"}, {"title": "export (3).xlsx", "createdTime": "2027-02-05T02:31:00Z"}]
+        files = [drive("scan 0004.pdf", "SCAN"), drive("copy of income.xlsx", "COPY"), drive("export (2).csv", "WRONG"), drive("export (3).xlsx", "", "2027-02-05T02:31:00Z")]
         r = on_the_page("""    await press("show", 0); out.shown = look(); await press("show", 0); await press("all"); out.all = look();""", files=files)
         for width, got in r.items():
             with self.subTest(width=width):
@@ -239,12 +258,12 @@ class ThePage(unittest.TestCase):
                 self.assertEqual([(x["file"], x["status"]) for x in f["rows"][:5]], [("shopee_statement", "missing"), ("lazada_income", "wrong_file"), ("lazada_balance", "missing"), ("shopee_income", "waits"), ("shopee_balance", "new_line")])
                 self.assertEqual(f["months"], ["January 2027 2 of 5 files in", "February 2027 Not yet, from 3 Mar Show", "December 2026 All 5 files in, checked Show", "November 2026 All 5 files in, checked Show", "October 2026 All 4 files in, checked, 1 left out on purpose Show"])
                 self.assertIn("Show 1 older month", f["text"])
-                self.assertEqual(f["rows"][1]["why"], "export (2).csv has days of December and January. You can delete it.")
+                self.assertEqual(f["rows"][1]["why"], WRONG)
                 self.assertEqual(f["rows"][1]["links"], [["Download from Lazada", "https://sellercenter.lazada.sg/", "_blank", "noopener noreferrer"], ["Upload the file", "https://drive.google.com/drive/folders/FOLDER-MADE-UP", "_blank", "noopener noreferrer"]])
                 self.assertIn("Choose 25 Dec 2026 to 2 Feb 2027 My Balance, Export, Transactions details", f["rows"][2]["do"])
                 self.assertIn("Lazada's payouts to the bank", f["rows"][2]["wait"])
                 self.assertEqual(f["folder"], [["Not used", "warn", "scan 0004.pdf", "Not a file from this list. Move it to where it belongs, or delete it."], ["You have this one", "idle", "copy of income.xlsx", "You already have this one. You can delete it."],
-                                               ["Not found in the folder", "idle", "gone already.pdf", "Not a file from this list. If you deleted or moved this file, it leaves the list at the next look."],
+                                               [GONE[0], "idle", "gone already.pdf", GONE[1]],
                                                ["Arrived, being checked", "info", "export (3).xlsx", "10:31 am"]], "the wrong file stands on its row")
                 self.assertEqual(len(got["shown"]["rows"]), 10, "a month in one line opens")
                 self.assertIn("September 2026 All 5 files in, checked Show", got["all"]["months"])
@@ -291,7 +310,7 @@ class ThePage(unittest.TestCase):
             self.assertNotIn("within about 15 minutes", got["first"]["text"])
             self.assertEqual(got["shown"]["green"], 0, width)
             self.assertEqual({x["tone"] for x in got["shown"]["rows"] if x["status"] == "checked"}, {"idle"})
-        f = on_the_page(list=d, files=[{"title": "export (9).csv", "createdTime": "2027-02-05T02:40:00Z"}])[375]["first"]
+        f = on_the_page(list=d, files=[drive("export (9).csv", "", "2027-02-05T02:40:00Z")])[375]["first"]
         self.assertEqual(f["folder"][-1][0], "Arrived, not checked yet", "nobody checks while the PC is off")
         edge = lambda at: on_the_page(list=changed(lambda d: d.update(looked_at=at)))[1280]["first"]
         self.assertEqual(edge("2027-02-05T08:41:00+08:00")["banners"], [], "two hours are still fine")
@@ -307,7 +326,7 @@ class ThePage(unittest.TestCase):
 
     def test_a_person_without_the_folder_is_told_and_gets_no_upload_button(self):
         for wrong in ({"unseen": True}, {"folder": "folder_missing"}, {"files": "folder_missing"}):
-            for width, got in on_the_page(wrong=wrong, files=[{"title": "x.csv"}]).items():
+            for width, got in on_the_page(wrong=wrong, files=[drive("x.csv")]).items():
                 f = got["first"]
                 self.assertEqual(f["banners"], [["crit", "alert", "Your Google account cannot open the upload folder. Ask the owner."]], wrong)
                 self.assertEqual((f["green"], [x[2] for x in f["folder"]], f["wide"]), (0, ["scan 0004.pdf", "copy of income.xlsx", "gone already.pdf"], 0), width)
@@ -325,7 +344,7 @@ class ThePage(unittest.TestCase):
             f[3].update(address="javascript:alert(1)", file=name, why=name + " has days of December.")
             d["folder"]["link"] = "https://drive.google.com.example.com/x"
             d["loose"][0]["name"] = name + "2"
-        for width, got in on_the_page("    out.bad = window.__bad || 0;", list=changed(change), files=[{"title": name + "2", "createdTime": "2027-02-05T01:00:00Z"}, {"title": "<i>new</i>.csv", "createdTime": "2027-02-05T02:30:00Z"}]).items():
+        for width, got in on_the_page("    out.bad = window.__bad || 0;", list=changed(change), files=[drive(name + "2", "SCAN"), drive(name, "WRONG"), drive("<i>new</i>.csv", "", "2027-02-05T02:30:00Z")]).items():
             f = got["first"]
             rows = {x["file"]: x for x in f["rows"][:5]}
             self.assertEqual((rows["shopee_statement"]["links"], rows["lazada_income"]["links"], [a[0] for a in rows["lazada_balance"]["links"]]), ([], [], ["Download from Lazada"]))
@@ -363,112 +382,123 @@ class ThePage(unittest.TestCase):
         self.assertNotRegex(json.dumps(got), r"\.(csv|pdf|xlsx)")
         self.assertIsNone(on_the_page(list=None)[1280]["claude"])
 
-    def test_a_file_that_comes_back_under_a_known_name_is_new_again(self):
-        r = on_the_page(files=[{"title": "scan 0004.pdf", "createdTime": "2027-02-05T02:30:00Z"}, {"title": "scan 0004.pdf", "createdTime": "2027-02-04T02:30:00Z"}])[1280]["first"]
-        self.assertEqual([x[0] for x in r["folder"]], ["Not used", "Not found in the folder", "Not found in the folder", "Arrived, being checked"])
+    # ---- Which file is which: only Google Drive's id and the time of the last change say so. A reason that stands beside another file loses it.
+    def folder(self, entries, files, wrong=None, **more):
+        """entries: the loose files of the list; files: what is in the folder now -> the lines of the folder part, and what the row of the wrong file says."""
+        def change(d):
+            d["loose"] = entries
+            d["months"][4]["files"][3].update(wrong or {})
+        m = js("return I.model(I.read(x.list), { now: x.now, here: x.here });", {"list": changed(change), "now": NOW, "here": files, **more})
+        return [(x["pill"], x["name"], x["words"]) for x in m["folder"]], [x["words"] for x in m["rows"]]
 
+    def test_a_new_file_does_not_get_the_reason_of_the_deleted_one(self):
+        """The three lines of the review: the new file came a minute before the list, the server PC had not seen it, and the old one was deleted."""
+        late = "2027-02-05T02:19:00Z"
+        sep, week = loose(SHORT, "A", "have_it", HAVE), loose(SHORT, "A", "wrong_days", WEEK)
+        new = ("Arrived, being checked", OCT, "10:19 am")
+        for entry in (sep, week):
+            with self.subTest(entry["words"]):
+                self.assertEqual(self.folder([entry], [drive(OCT, "", late, late)])[0], [(GONE[0], SHORT, GONE[1]), new])
+        lines, row = self.folder([], [drive("export (2).csv", "", late, late)])
+        self.assertEqual((lines, row), ([("Arrived, being checked", "export (2).csv", "10:19 am")], [GONE[1]]), "the row does not say delete, and the new file is there")
+        for width, got in on_the_page(list=changed(lambda d: d.update(loose=[sep])), files=[drive(OCT, "", late, late), drive("export (2).csv", "", late, late)]).items():
+            self.assertNotIn("delete it", got["first"]["text"])
+            self.assertEqual([(x[0], x[2]) for x in got["first"]["folder"]], [(GONE[0], SHORT), new[:2], (new[0], "export (2).csv")])
+            self.assertEqual((got["first"]["rows"][1]["notes"], got["first"]["wide"], got["first"]["cut"]), ([GONE[1]], 0, []), width)
 
-    # ---- One rule for all of these: what the page says follows from a list that still counts, and what it cannot match or does not know, it says.
-    def names(self, loose, files, **more):
-        """What stands in the folder part. loose: (name, code, words) of the list; files: (title, time) on Google Drive."""
-        d = changed(lambda d: d.update(loose=[{"name": n, "code": c, "words": w} for n, c, w in loose]))
-        f = on_the_page(list=d, files=[{"title": t, "createdTime": at} for t, at in files], **more)[1280]["first"]
-        return [(x[0], x[2], x[3]) for x in f["folder"]]
+    def test_a_file_replaced_under_the_same_name_is_checked_again(self):
+        """Google Drive keeps the id and the first date. A file from a computer may bring an older time with it."""
+        entry = [loose("sales.csv", "A", "have_it", HAVE)]
+        for at in ("2027-02-05T02:30:00Z", "2027-02-05T01:00:03Z", "2027-01-31T01:00:00Z", ""):
+            self.assertEqual(self.folder(entry, [drive("sales.csv", "A", changed=at)])[0], [(CHANGED[0], "sales.csv", CHANGED[1])], at)
+            lines, row = self.folder([], [drive("export (2).csv", "WRONG", changed=at)])
+            self.assertEqual((lines, row), ([(CHANGED[0], "export (2).csv", CHANGED[1])], [CHANGED[1]]), at)
+        for at in ("2027-02-05T01:00:01.900Z", "2027-02-05T00:59:58.100Z"):
+            self.assertEqual(self.folder(entry, [drive("sales.csv", "A", changed=at)])[0], [("You have this one", "sales.csv", HAVE)], "the same time, read twice")
 
-    def test_a_sheet_that_google_made_of_a_file_keeps_its_reason(self):
+    def test_a_renamed_file_keeps_its_reason_and_the_one_that_takes_its_name_does_not_get_it(self):
+        late = "2027-02-05T02:30:00Z"
+        entries = [loose("a.csv", "A", "have_it", HAVE), loose("b.csv", "B", "less", "Fewer days.")]
+        self.assertEqual(self.folder(entries, [drive("b.csv", "A")])[0], [("You have this one", "b.csv", HAVE), (GONE[0], "b.csv", GONE[1])], "renamed to the name of a deleted one")
+        self.assertEqual(self.folder(entries, [drive("b.csv", "A"), drive("a.csv", "B")])[0], [("You have this one", "b.csv", HAVE), ("Not used", "a.csv", "Fewer days.")])
+        lines, row = self.folder([], [drive("old.csv", "WRONG"), drive("export (2).csv", "", late, late)])
+        self.assertEqual((lines, row), ([("Arrived, being checked", "export (2).csv", "10:30 am")], ["old.csv has days of December and January. You can delete it."]), "the row says the name that the file has now")
+        short = {"file": SHORT, "why": SHORT + " has days of September. You can delete it."}
+        self.assertEqual(self.folder([], [drive(SEP, "WRONG"), drive(OCT, "", late, late)], short)[1], [SEP + " has days of September. You can delete it."], "and so in full")
+        self.assertEqual(self.folder([], [drive(SEP, "WRONG")], {"file": SHORT, "why": "It is of September."})[1], [SEP + ": It is of September."])
+
+    def test_two_months_with_one_name_on_the_list_have_each_their_own_reason(self):
+        entries = [loose(SHORT, "A", "have_it", HAVE), loose(SHORT, "B", "wrong_days", WEEK)]
+        sep, octo = ("You have this one", SEP, HAVE), ("Not used", OCT, WEEK)
+        self.assertEqual(self.folder(entries, [drive(OCT, "B"), drive(SEP, "A")])[0], [sep, octo])
+        self.assertEqual(self.folder(entries, [drive(OCT, "B")])[0], [(GONE[0], SHORT, GONE[1]), octo])
+        self.assertEqual(self.folder(entries, [drive(SEP, "A")])[0], [sep, (GONE[0], SHORT, GONE[1])])
+
+    def test_a_sheet_that_google_made_of_a_file_keeps_its_reason_and_its_second_copy_does_not_take_it(self):
         why = "Google changed this file into a Sheet. Turn off Convert uploads in Drive's settings and upload it again."
-        self.assertEqual(self.names([("export (3).gsheet", "changed", why)], [("export (3)", BEFORE)]), [("Not used", "export (3)", why)])
-        self.assertEqual(self.names([("export (3).gsheet", "changed", why)], [("export (3)", BEFORE)], now="2027-02-05T20:41:00+08:00", at="2027-02-05T20:41:00+08:00"), [("Not used", "export (3)", why)], "ten hours later too")
+        entries = [loose("report.gsheet", "A", "changed", why), loose("report (1).gsheet", "B", "have_it", HAVE)]
+        later = "2027-02-05T00:30:00Z"
+        self.assertEqual(self.folder(entries, [drive("report", "A")])[0], [("Not used", "report", why), (GONE[0], "report (1).gsheet", GONE[1])])
+        self.assertEqual(self.folder(entries, [drive("report", "B")])[0], [(GONE[0], "report.gsheet", GONE[1]), ("You have this one", "report", HAVE)])
+        entries[1]["changed"] = "2027-02-05T08:30:00+08:00"
+        two = " There are 2 files with this name. This is the one last changed today at "
+        self.assertEqual(self.folder(entries, [drive("report", "A"), drive("report", "B", later, later)])[0], [("Not used", "report", why + two + "9:00 am."), ("You have this one", "report", HAVE + two + "8:30 am.")], "a person tells them apart by the time")
 
-    def test_two_files_of_one_name_are_both_there(self):
-        have = "You already have this one. You can delete it."
-        two = "There are 2 files with this name. Which one it is cannot be told."
-        d = changed(lambda d: d.update(loose=[{"name": "export (2) (1).csv", "code": "have_it", "words": have}]))
-        for width, got in on_the_page(list=d, files=[{"title": "export (2).csv", "createdTime": BEFORE}] * 2).items():
-            self.assertEqual([(x[0], x[2], x[3]) for x in got["first"]["folder"]], [("You have this one", "export (2).csv", have + " " + two)], "the first one is on its row")
-            self.assertEqual(got["first"]["rows"][1]["notes"], ["export (2).csv has days of December and January. You can delete it.", two], "and the row says it too")
-            self.assertEqual((got["first"]["wide"], got["first"]["cut"]), (0, []), width)
-        got = on_the_page(list=d, files=[{"title": "export (2).csv", "createdTime": BEFORE}])[375]["first"]
-        self.assertEqual([(x[0], x[2], x[3]) for x in got["folder"]], [("Cannot be told", "export (2).csv", KEEP)], "only one is left, and nobody can tell which")
-        self.assertEqual(got["rows"][1]["notes"][1:], ["It cannot be told whether this is export (2).csv, so delete nothing yet."])
-        self.assertEqual(self.names([("a.csv", "have_it", have), ("a (1).csv", "have_it", have)], [("a.csv", BEFORE)]), [("You have this one", "a.csv", have), ("Not found in the folder", "a (1).csv", have + GONE)], "with the same reason it does not matter which one is left")
+    def test_two_files_that_a_person_cannot_tell_apart_have_no_reason(self):
+        two = [drive("a.csv", "A"), drive("a.csv", "B")]
+        lines = self.folder([loose("a.csv", "A", "have_it", HAVE), loose("a (1).csv", "B", "less", "Fewer days.")], two)[0]
+        self.assertEqual(lines, [(UNSURE[0], "a.csv", UNSURE[1])] * 2)
+        same = "There are 2 files with this name. "
+        self.assertEqual(self.folder([loose("a.csv", "A", "have_it", HAVE), loose("a (1).csv", "B", "have_it", HAVE)], two)[0], [("You have this one", "a.csv", HAVE + " " + same.strip())] * 2, "both may go")
+        three = self.folder([loose("a.csv", "A", "have_it", HAVE), loose("a (1).csv", "B", "have_it", HAVE), loose("a (2).csv", "C", "less", "Fewer days.", "2027-02-05T08:30:00+08:00")], two + [drive("a.csv", "C", changed="2027-02-05T00:30:00Z")])[0]
+        same = " There are 3 files with this name. "
+        self.assertEqual([x[2] for x in three], [HAVE + same + "This is about the 2 last changed today at 9:00 am."] * 2 + ["Fewer days." + same + "This is the one last changed today at 8:30 am."], "both may go, the third may not")
+        lines, row = self.folder([], [drive("export (2).csv", "WRONG"), drive("export  (2).csv")])
+        self.assertEqual((lines, row), ([(UNSURE[0], "export (2).csv", UNSURE[1])] * 2, [UNSURE[1]]), "one is on its row, and the other is not on the list")
 
-    def test_a_second_copy_is_not_guessed(self):
-        got = self.names([("sales (3).csv", "unknown", "Not a file from this list.")], [("sales.csv", BEFORE)])
-        self.assertEqual([x[:2] for x in got], [("Not found in the folder", "sales (3).csv"), ("Not on the list", "sales.csv")])
+    def test_an_entry_without_an_id_gives_no_reason_to_any_file(self):
+        late = "2027-02-05T02:30:00Z"
+        entries = [loose("a.csv", "", "have_it", HAVE), loose("b.csv", "B", "less", "Fewer days.")]
+        b, c = drive("b.csv", "B"), drive("c.csv", "", late, late)
+        self.assertEqual(self.folder(entries, [drive("a.csv"), b, c])[0], [("Not used", "b.csv", "Fewer days."), (UNSURE[0], "a.csv", UNSURE[1]), ("Arrived, being checked", "c.csv", "10:30 am")], "the file that it can be, once")
+        self.assertEqual(self.folder(entries, [b, c])[0], [(UNSURE[0], "a.csv", UNSURE[1]), ("Not used", "b.csv", "Fewer days."), ("Arrived, being checked", "c.csv", "10:30 am")], "no such file: the entry has its own line")
+        lines, row = self.folder([], [drive("export (2).csv")], {"id": "", "changed": ""})
+        self.assertEqual((lines, row), ([(UNSURE[0], "export (2).csv", UNSURE[1])], [UNSURE[1]]))
 
-    def test_a_long_number_that_the_server_pc_shortens_is_the_same_file(self):
-        self.assertEqual(self.names([("scan ....pdf", "unknown", "Not a file from this list.")], [("scan 20270104123.pdf", BEFORE)]), [("Not used", "scan 20270104123.pdf", "Not a file from this list.")])
-        self.assertEqual(self.names([("scan 20270104.pdf", "unknown", "W.")], [("scan 20270104.pdf", BEFORE)]), [("Not used", "scan 20270104.pdf", "W.")], "a date that is not shortened")
-        self.assertEqual([x[0] for x in self.names([("scan ....pdf", "unknown", "W.")], [("scan 123456.pdf", BEFORE)])], ["Not found in the folder", "Not on the list"], "six digits stay")
-
-    def test_names_that_windows_writes_in_another_way_are_the_same_file(self):
-        self.assertEqual(self.names([("Jan_ A_B.CSV", "unknown", "W.")], [("jan: a/b.csv", BEFORE)]), [("Not used", "jan: a/b.csv", "W.")])
-
-    def test_when_it_can_be_any_of_several_files_the_page_says_so(self):
-        two = [("scan 20270104123.pdf", BEFORE), ("scan 20270104999.pdf", BEFORE)]
-        both = "This is one of: scan 20270104123.pdf, scan 20270104999.pdf. Which one it is cannot be told."
-        self.assertEqual(self.names([("scan ....pdf", "unknown", "A."), ("scan ....pdf", "other_shop", "B.")], two), [("Not used", "scan ....pdf", "A. " + both), ("Not used", "scan ....pdf", "B. " + both)])
-        self.assertEqual(self.names([("scan ....pdf", "unknown", "A.")], two), [("Not used", "scan ....pdf", "A. " + both), ("Not on the list", "scan 20270104123.pdf, scan 20270104999.pdf", "The list names only 1 of these 2 files. If this stays, tell the owner.")])
-        self.assertEqual([x[:2] for x in self.names([("scan ....pdf", "unknown", "A.")] * 2, two)], [("Not used", t) for t, _ in two], "with the same words it does not matter which is which")
-
-    # Shopee's own names have dates of 8 digits, which the server PC shortens: two months have one name on the list.
-    def shopee(self, files, *more):
-        loose = [(SHORT, "have_it", HAVE), (SHORT, "wrong_days", WEEK), *more]
-        d = changed(lambda d: d.update(loose=[{"name": n, "code": c, "words": w} for n, c, w in loose]))
-        return [(x["pill"], x["name"], x["words"]) for x in js("return I.model(I.read(x.list), { now: x.now, here: x.here }).folder;", {"list": d, "now": NOW, "here": [{"title": t, "createdTime": BEFORE} for t in files]})]
-
-    def test_two_months_with_one_name_both_there_have_both_reasons_and_no_file_has_one_of_them(self):
-        one = f" This is one of: {DEC}, {JAN}. Which one it is cannot be told."
-        self.assertEqual(self.shopee([DEC, JAN]), [("You have this one", SHORT, HAVE + one), ("Not used", SHORT, WEEK + one)])
-
-    def test_when_one_of_two_months_is_deleted_the_other_does_not_get_its_reason(self):
-        for left in (DEC, JAN):
-            self.assertEqual(self.shopee([left]), [("Cannot be told", left, KEEP)])
-        got = self.names([(SHORT, "wrong_days", WEEK), (SHORT, "wrong_days", "Only one week of December.")], [(JAN, BEFORE)])
-        self.assertEqual(got, [("Cannot be told", JAN, KEEP)], "two reasons of one kind are two reasons")
-
-    def test_a_month_that_is_there_twice_beside_another_one_is_found(self):
-        one = f" This is one of: {DEC}, {JAN} (2 files). Which one it is cannot be told."
-        twice = (SHORT.replace(".xlsx", " (1).xlsx"), "have_it", HAVE)
-        self.assertEqual(self.shopee([DEC, JAN, JAN], twice), [("You have this one", SHORT, HAVE + one), ("Not used", SHORT, WEEK + one), ("You have this one", twice[0], HAVE + one)])
-        self.assertEqual(self.shopee([JAN, JAN], twice), [("Cannot be told", JAN, KEEP.replace("2 files", "3 files"))] * 2)
-
-    def test_a_date_of_eight_digits_is_shortened_and_one_file_alone_keeps_its_reason(self):
-        self.assertEqual(self.names([(SHORT, "wrong_days", WEEK)], [(JAN, BEFORE)]), [("Not used", JAN, WEEK)])
-        self.assertEqual([x[0] for x in self.names([("a ....csv", "unknown", "W.")], [("a 1234567.csv", BEFORE)])], ["Not used"], "seven digits too")
-
-    def test_the_numbers_that_a_browser_writes_are_no_second_files(self):
-        """report.csv, report (1).csv and report (2).csv are three files with names of their own: each has its own reason."""
-        loose = [("report.csv", "have_it", "A."), ("report (1).csv", "less", "B."), ("report (2).csv", "unknown", "C.")]
-        self.assertEqual([x[1:] for x in self.names(loose, [(n, BEFORE) for n, _, _ in loose])], [(n, w) for n, _, w in loose])
-        got = self.names(loose, [("report.csv", BEFORE), ("report (2).csv", BEFORE)])
-        self.assertEqual([x[:2] for x in got], [("Cannot be told", "report.csv"), ("Not used", "report (2).csv")], "Google Drive can have had two files report.csv, so the one that is left can be either")
-
-    def test_doubt_goes_on_along_the_numbers(self):
-        """There were two files r.csv and one r (1).csv; one r.csv is deleted. The one that is left can be the first or the second."""
-        loose = [("r.csv", "have_it", HAVE), ("r (1).csv", "less", "B."), ("r (1) (1).csv", "less", "B.")]
-        self.assertEqual([x[:2] for x in self.names(loose, [("r.csv", BEFORE), ("r (1).csv", BEFORE)])], [("Cannot be told", "r.csv"), ("Cannot be told", "r (1).csv")])
-
-    def test_names_that_windows_writes_the_same_do_not_swap_their_reasons(self):
-        got = self.names([("a_b.csv", "have_it", HAVE), ("a_b (1).csv", "less", "Fewer days.")], [("a/b.csv", BEFORE), ("a_b.csv", BEFORE)])
-        self.assertEqual([x[1:] for x in got], [(n, w + " This is one of: a/b.csv, a_b.csv. Which one it is cannot be told.") for n, w in (("a_b.csv", HAVE), ("a_b (1).csv", "Fewer days."))])
+    def test_a_folder_with_more_files_than_the_page_can_see_calls_no_file_gone(self):
+        many = [drive("%d.csv" % i, "", "2027-02-05T02:30:00Z") for i in range(100)]
+        entry = [loose("a.csv", "A", "have_it", HAVE)]
+        unseen = "The folder holds more files than this page can see, and this one is not among them. Keep it if it is there."
+        self.assertEqual(self.folder(entry, many)[0][0], ("Cannot be told", "a.csv", unseen))
+        self.assertEqual(self.folder(entry, many[1:] + [drive("b.csv")])[0][0], ("Cannot be told", "a.csv", unseen), "and no other file stands for it")
+        self.assertEqual(self.folder(entry, many[1:])[0][0], (GONE[0], "a.csv", GONE[1]))
 
     def test_a_file_that_was_there_well_before_the_look_is_not_being_checked(self):
-        got = self.names([], [("old.csv", "2027-02-05T01:49:00Z"), ("just before.csv", "2027-02-05T01:51:00Z"), ("no time.csv", ""), ("new.csv", "2027-02-05T02:21:00Z")])
+        files = [drive("old.csv", "", "2027-02-05T01:49:00Z"), drive("just before.csv", "", "2027-02-05T01:51:00Z"), drive("no time.csv", "", "", ""), drive("new.csv", "", "2027-02-05T02:21:00Z")]
+        got = self.folder([], files)[0]
         self.assertEqual([x[:2] for x in got], [("Not on the list", "old.csv"), ("Arrived, being checked", "just before.csv"), ("Not on the list", "no time.csv"), ("Arrived, being checked", "new.csv")])
-        self.assertEqual(got[0][2], "The list of 10:20 am does not name this file. One that you just moved here is checked within about 15 minutes. If this stays, tell the owner.")
+        self.assertEqual(got[0][2], "The list of 10:20 am does not name this file. One that you just moved here is checked within about 15 minutes. " + STAYS)
 
-    def test_what_the_list_says_of_the_folder_stays_when_the_folder_cannot_be_read(self):
-        got = on_the_page(wrong={"files": "network"})[1280]["first"]
-        self.assertEqual([x[0] for x in got["folder"]], ["Not used", "You have this one", "Not used"])
-        self.assertIn("In the upload folder when the server PC looked", got["text"])
+    def test_without_the_folder_no_file_has_a_reason_and_every_one_is_named(self):
+        for wrong in ({"files": "network"}, {"files": "folder_missing"}):
+            for width, got in on_the_page(wrong=wrong).items():
+                f = got["first"]
+                self.assertEqual([(x[0], x[2], x[3]) for x in f["folder"]], [(UNREAD[0], n, UNREAD[1]) for n in ("scan 0004.pdf", "copy of income.xlsx", "gone already.pdf")])
+                self.assertEqual((f["rows"][1]["pill"], f["rows"][1]["notes"], f["wide"], f["cut"]), ("Wrong file", [UNREAD[1]], 0, []), width)
+                self.assertIn("In the upload folder when the server PC looked", f["text"])
+
+    def test_the_id_of_a_file_stands_nowhere_on_the_page(self):
+        got = on_the_page("    out.all = view.innerHTML + page.home().detail + page.waits('2027-01');", files=[drive("scan 0004.pdf", "SCAN"), drive("x.csv", "X"), drive("export (2).csv", "WRONG")])[375]
+        self.assertIn("scan 0004.pdf", got["all"])
+        self.assertNotIn("MADE-UP-", got["all"].replace("FOLDER-MADE-UP", "") + json.dumps(got["claude"]))
+        r = js("try { I.read(x); return ''; } catch (e) { return e.message; }", changed(lambda d: d["loose"][0].update(changed="soon")))
+        self.assertEqual(r, "files_shape: loose 0 changed", "nor in the message about a damaged list")
 
     def test_a_status_or_code_that_the_page_does_not_know_has_its_own_line_and_hides_nothing(self):
         def change(d):
             d["months"][3]["files"][1].update(status="sleeping", words="In, checked", why="Made-up reason.")
             d["loose"][0].update(code="toString")
-        for width, got in on_the_page("""    await press("show", 0); out.shown = look();""", list=changed(change), files=[{"title": "scan 0004.pdf", "createdTime": BEFORE}]).items():
+        for width, got in on_the_page("""    await press("show", 0); out.shown = look();""", list=changed(change), files=[drive("scan 0004.pdf", "SCAN")]).items():
             f = got["first"]
             row = [x for x in f["rows"] if x["status"] == "?"][0]
             self.assertEqual((row["pill"], row["tone"], row["say"], row["links"]), ("Not known, being looked into", "info", "Nothing to do for you. It is looked into", []), width)
@@ -532,7 +562,7 @@ class ThePage(unittest.TestCase):
     def test_an_old_list_loses_its_green_before_the_page_looks_again(self):
         steps = """    world.now = "2027-02-05T13:41:00+08:00"; world.wrong.hang = "list"; const b = find("Show"); pointer("pointerdown", b, 1); await comeBack(); out.held = look(); out.same = b.isConnected; pointer("pointercancel", b, 0); await settle(); out.during = look();"""
         for width, got in on_the_page(steps).items():
-            self.assertEqual((got["held"]["green"], got["same"]), (3, True), "it waits for a press")
+            self.assertEqual((got["held"]["green"], got["held"]["banners"], got["same"]), (0, [], True), "the green goes at once, the rest waits for a press")
             self.assertEqual((got["during"]["green"], got["during"]["busy"], got["during"]["banners"]), (0, 1, [["warn", "status", "This list is from today at 10:20 am. The page is looking for a newer one."]]), width)
             self.assertNotIn("within about 15 minutes", got["during"]["text"].split("In the upload folder")[0])
         steps = """    world.wrong.hang = "list"; world.now = "2027-02-05T10:43:00+08:00"; await comeBack(); out.busy = look(); world.now = "2027-02-05T13:41:00+08:00"; await comeBack(); out.again = look(); out.n = world.asked.filter((a) => a === "list").length;"""
@@ -541,6 +571,10 @@ class ThePage(unittest.TestCase):
         steps = """    world.now = "2027-02-05T12:20:00+08:00"; await comeBack(); out.fresh = look(); world.now = "2027-02-05T12:20:30+08:00"; await comeBack(); out.old = look();"""
         got = on_the_page(steps)[375]
         self.assertEqual((got["fresh"]["green"], got["old"]["green"]), (3, 0), "and when the last look is less than a minute old")
+        steps = """    world.now = "2027-02-05T12:19:00+08:00"; await comeBack(); out.fresh = look(); await later("2027-02-05T12:21:00+08:00"); out.old = look();"""
+        got = on_the_page(steps)[1280]
+        self.assertEqual((got["fresh"]["green"], got["old"]["green"]), (3, 0), "on an open page too, with a last look that is still good and nobody who comes back")
+        self.assertEqual([b[2][:50] for b in got["old"]["banners"]], ["The server PC last looked today at 10:20 am. New f"])
 
     def test_a_look_that_gets_no_answer_ends(self):
         steps = """    world.now = "2027-02-05T13:41:00+08:00"; let answer; world.wrong.late = new Promise((r) => { answer = r; }); await comeBack(); await over(); out.lost = look(); delete world.wrong.late;
@@ -552,6 +586,7 @@ class ThePage(unittest.TestCase):
             self.assertIn("The list could not be read again just now, so this is still the one from before. Try again in a minute.", f["text"])
             self.assertIn("This list is from today at 10:20 am.", got["late"]["text"], "an answer that comes after the end changes nothing")
             self.assertEqual((got["on"]["green"], got["on"]["busy"], got["on"]["banners"]), (3, 0, []), "Look again works")
+            self.assertEqual(got["limit"], 60000, "after one minute")
         for where in ("folder", "files"):
             got = on_the_page("""    out.before = look(); await over(); out.after = look();""", wrong={"hang": where})[375]
             self.assertEqual((got["before"]["busy"], got["after"]["busy"]), (1, 0), where)
@@ -609,6 +644,20 @@ class ThePage(unittest.TestCase):
             self.assertNotIn("export (9).csv", got["during"]["text"])
             self.assertIn("export (9).csv", got["after"]["text"], "the news comes right after the press")
             self.assertNotIn("export (9).csv", got["end"]["text"])
+
+    def test_the_press_that_brings_the_window_back_finds_its_button(self):
+        """The browser tells the page of the focus a moment before the press. On an old list the page has a new line at the top to draw, which moves every button."""
+        steps = """    const at = () => JSON.stringify(all("button, a.in-btn").filter((b) => !b.dataset.in || b.dataset.in !== "look").map((b) => { const q = b.getBoundingClientRect(); return [q.top, q.left]; }));
+    const back = async (name) => { const b = find("Show"), was = at(); dispatchEvent(new Event("focus")); const o = out[name] = { green: look().green, moved: at() !== was }; await tick(); pointer("pointerdown", b, 1); await pause(200); o.same = b.isConnected; o.banners = look().banners.length; await click(b); await settle(); o.after = look(); };
+    world.now = "2027-02-05T12:20:00+08:00"; await comeBack(); world.now = "2027-02-05T12:20:30+08:00"; await back("quiet");
+    world.list = JSON.parse(JSON.stringify(world.list)); world.list.looked_at = "2027-02-05T12:22:00+08:00"; world.now = "2027-02-05T12:25:00+08:00"; await comeBack(); await press("show", 0); out.green = look().green;
+    world.now = "2027-02-05T15:41:00+08:00"; world.wrong.hang = "list"; await back("looks");"""
+        for width, got in on_the_page(steps).items():
+            self.assertEqual(got["green"], 3, "a new list between the two")
+            for name in ("quiet", "looks"):       # the last look was a moment ago; a look begins and Google Drive is silent
+                g = got[name]
+                self.assertEqual((g["green"], g["moved"], g["same"], g["banners"]), (0, False, True, 0), (width, name))
+                self.assertEqual((len(g["after"]["rows"]), len(g["after"]["banners"]), g["after"]["green"]), (10, 1, 0), "the press opened the month, and then the page says that the list is old")
 
     def test_the_buttons_stay_while_the_page_looks_and_when_nothing_is_new(self):
         steps = """    world.now = "2027-02-05T10:43:00+08:00"; const b = find("Show"), l = find("Look again"), n = world.drawn; dispatchEvent(new Event("focus")); out.busy = [words(l), l.getAttribute("aria-disabled"), l.isConnected]; await settle(); out.idle = [words(l), l.getAttribute("aria-disabled"), l.isConnected, b.isConnected, world.drawn - n];
