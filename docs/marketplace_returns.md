@@ -49,15 +49,16 @@ The zip files can be used as downloaded. They and the results hold real orders, 
 
 SiteGiant is the source of the monthly figures, and no month needs Shopee's files to become Confirmed (owner decision, 24 December 2026). They are an extra check, because SiteGiant does not show every amount that Shopee takes back after the payout.
 
-**Finance downloads these two from Shopee** and puts them in the shared folder, both for the same days. Copy them from there. Nobody needs a Shopee login for this check, and without new files the month runs as usual:
+**One person saves these from Shopee each month** and puts them in the shared folder, the first two for the same days: [the five files of each month](marketplace_month_files.md). Copy them from there. Nobody needs a Shopee login for this check, and without new files the month runs as usual:
 
 | File | Name as downloaded |
 | --- | --- |
 | Income released, with all its sheets | `Income.released.sg.<from>_<to>.xlsx` |
 | My Balance transaction report | `my_balance_transaction_report.shopee.<from>_<to>.xlsx` |
+| Income statement of the month, only for the last day | `monthly_report_<first day of the month>.pdf` |
 
 - **From:** the day after the one in `checked against Shopee's own files up to <day>`. The very first time: the first day of the oldest month you report. Files may overlap: the same line in two files counts once.
-- **To:** yesterday. The last day of the files never counts, because a file made on that day lacks what came later.
+- **To:** the last day of a month, or yesterday. The last day of the files does not count, because a file made on that day lacks what came later. **It counts when the month's PDF is given too** and has the same total as the balance report: then the next files start on the 1st. The balance report must cover that whole month.
 - Give them with `--shopee-files`, in any order. Later runs remember what they showed through `--previous`, so only the newest files are needed.
 - Keep them as downloaded in the private folder. They hold real orders.
 
@@ -88,6 +89,9 @@ SiteGiant is the source of the monthly figures, and no month needs Shopee's file
 | --- | --- |
 | `none were given`, `the income file is missing`, `the balance report is missing` | Give both files. When finance has not put them in the shared folder, there is nothing to do |
 | `no income file covers <days>`, `no balance report covers <days>`, `no files cover <days>` | Ask finance for those days too |
+| `no files cover <last day of a month>` | The PDF of that month was not given with the two files. Give all three together once more |
+| `the monthly statement of <month> and the balance report have another total` | Ask for the three files again. [The check of the month](marketplace_month_files.md#part-3-the-check) names the day |
+| `the program pdftotext is not on this computer`, `the total cannot be read` | Install Git for Windows, which brings the program, or leave the PDF out: then the check ends one day earlier |
 | `they start on <day>, after the month began` | Give older files as well |
 | `they end on <day>, before the month began` | Give newer files |
 | `<file> is the same file as <file>` | Give each file once |
@@ -562,7 +566,7 @@ It begins when SiteGiant's files are there. How they arrive is the setting `rout
 1. Reads the last good run, and finishes a copy to the Hub that an earlier command could not.
 2. Checks SiteGiant's set. It is used whole or not at all, and only once.
 3. Copies last night's AutoCount files, the margin feed too, and checks each against the manifest of that night. In the first days of a month its sales lines may be missing, when the order lines of the same night have no sale in it either; the match gets `--no-sale-yet` for that. Then it copies the newest list of goods received back from `stock_receives_folder`.
-4. Takes new files that finance saved from Shopee, when there are any. Without them, or with one that cannot be read, the run goes on.
+4. Takes new files that somebody saved from Shopee, when there are any. The PDF of a month is taken together with the two files that end on its last day, also when those were read before. A PDF without such a pair is left alone. Without new files, or with one that cannot be read, the run goes on.
 5. Runs the match with `--previous` on the last good run.
 6. Makes sure that every Confirmed figure of the last run is still there at its amount.
 7. Keeps the result. Only now it is the last good run.
@@ -902,7 +906,7 @@ No setting has to change for that. If AutoCount equals the statement with the ch
 - **Newest AutoCount line more than 3 days before the day given as read, or an earlier month's file that ends before the month does:** the files look like an older copy. Copy all months again. A copy made after the month ended cannot be told apart, so a credit note that was added to that month later is missed: that is why all files must be copied on the same day.
 - **Blank order number on a marketplace line:** a credit note typed by hand needs the platform order number filled in, or the return would still look open.
 
-`scripts/marketplace_statements.py` is the one reader for these exports. The monthly margin reconciliation should use it too, so that each fee name is classified once.
+`scripts/marketplace_statements.py` is the one reader for these exports. [The check of the monthly files](marketplace_month_files.md) uses it too, and the monthly margin reconciliation should, so that each fee name is classified once.
 
 ### First raw Lazada export
 

@@ -7,7 +7,8 @@ keeps what earlier runs read, and says how far the check goes. The rules that us
 
 - The check is done when both files cover the same days without a hole and say the same for every order. Else it is
   "not done", with the reason. Neither stops the month (owner, 24 Dec 2026): a deduction that was read counts anyway.
-- The last day of the files never counts: a file downloaded on that day lacks what came later.
+- The last day of the files does not count: a file downloaded on that day lacks what came later. It does when it is the
+  last day of a month and Shopee's own statement of that month, a PDF made afterwards, has the same total.
 - A kind of deduction that nobody has classified is kept as `unknown`, which holds its order.
 - One deduction can have another day in another file. The same amount on two days that no single file shows counts once,
   and holds its order until one file shows both days.
@@ -136,10 +137,12 @@ class _Reader:
         self._before, self._reasons = before, []
 
     def read(self, paths):
-        incomes, alone, balances, unknown = [], [], [], []
+        incomes, alone, balances, unknown, statements = [], [], [], [], []
         for path in self._once(paths):
             try:
-                if ms.is_balance_report(path):
+                if Path(path).suffix.lower() == ".pdf":
+                    statements.append(ms.read_shopee_statement(path))
+                elif ms.is_balance_report(path):
                     balances.append(ms.read_shopee_balance(path))
                 else:
                     alone.append(ms.read_shopee([path], unknown))  # so that each still counts when the others cannot be read, or do not go with it
@@ -152,7 +155,7 @@ class _Reader:
         in_income = _all_lines({number: order.lines for number, order in file.orders.items()} for file in alone)
         periods = [period for file in alone for period in file.covered], [balance.period for balance in balances]
         both = {number: _both(in_income.get(number, Counter()), in_balance.get(number, Counter()), *periods) for number in in_income.keys() | in_balance.keys()}
-        days, differences = self._check(income, balances, in_income, in_balance, {number for number, (_, clear) in both.items() if not clear})
+        days, differences = self._check(income, balances, statements, in_income, in_balance, {number for number, (_, clear) in both.items() if not clear})
         first, last = self._range_with_before(days) if not self._reasons else (self._before.first, self._before.last)
         lines = dict(self._before.lines)
         if not self._reasons:  # these files are right about their days, whatever was read of them before
@@ -188,7 +191,7 @@ class _Reader:
             self._reasons.append(str(error))
             return None
 
-    def _check(self, income, balances, in_income, in_balance, not_clear):
+    def _check(self, income, balances, statements, in_income, in_balance, not_clear):
         """((first day, last day) both files cover in full, {the orders they differ on: the two totals}).
 
         `not_clear`: orders whose lines contradict each other. They differ, also when the totals are the same.
@@ -199,7 +202,9 @@ class _Reader:
                 self._reasons.append(f"{missing[0]} is missing")
             return None, {}
         ranges = [self._range(periods, text) for periods, text in ((income.covered, "income file"), ([b.period for b in balances], "balance report"))]
-        first, last = max(start for start, _ in ranges), min(end for _, end in ranges) - _DAY
+        first, last = max(start for start, _ in ranges), min(end for _, end in ranges)
+        if not self._is_whole(last, balances, statements, in_balance):
+            last -= _DAY
         if first > last:
             self._reasons.append("the two files have no full day in common")
             return None, {}
@@ -214,6 +219,17 @@ class _Reader:
                     self._reasons.append(f"no files cover {_text(end + _DAY)} to {_text(start - _DAY)}")
         return (first, last), differences
 
+    def _is_whole(self, last, balances, statements, in_balance):
+        """Whether the last day of the files counts: the statement of the month that ends with it has the same total."""
+        for statement in statements:
+            if statement.last != last or ms.missing_days([balance.period for balance in balances], statement.first, last):
+                continue
+            paid = sum(cents * times for lines in in_balance.values() for (day, what, cents), times in lines.items() if not what and statement.first <= day <= last)
+            if statement.shows(paid):
+                return True
+            self._reasons.append(f"the monthly statement of {last:%B %Y} and the balance report have another total")
+        return False
+
     def _range_with_before(self, days):
         """The checked days grow, and never have a hole."""
         first, last = days
@@ -221,7 +237,7 @@ class _Reader:
 
     def _range(self, periods, text):
         first, last = min(start for start, _ in periods), max(end for _, end in periods)
-        for start, end in ms.Statement(SHOPEE, {}, last, covered=tuple(periods)).missing_days(first, last):
+        for start, end in ms.missing_days(periods, first, last):
             self._reasons.append(f"no {text} covers {_text(start)} to {_text(end)}")
         return first, last
 

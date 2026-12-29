@@ -1287,6 +1287,22 @@ class ShopeeFilesTest(WeeklyCase):
         self.assertEqual((self.checked()[1], self.on_hub()), ("2026-12-30", [10000, "Confirmed", -10000]))
         self.assertEqual(self.record()["shopee_used"], sorted(sha(p) for p in self.drive.iterdir()))
 
+    def test_the_monthly_statement_takes_its_two_files_along(self):
+        """It can come later than they do. Then they are read again with it, and their last day counts."""
+        self.finance("2026-11-30")
+        self.pull("2026-12-14")
+        self.command("run")
+        self.assertEqual((self.checked()[1], self.status()["shopee_note"]), ("2026-11-29", "used"))
+        for name in ("monthly_report_20261101.pdf", "monthly_report_20261001.pdf"):  # October has no pair that ends with it
+            (self.drive / name).write_bytes(name.encode("ascii"))
+        said = weekly.ms.IncomeStatement(date(2026, 11, 1), date(2026, 11, 30), (10900,))
+        for error, day, note in ((weekly.ms.StatementError("no program"), "2026-11-29", "file_not_readable"), (None, "2026-11-30", "used"), (None, "2026-11-30", "no_new_file")):
+            with self.subTest(note), mock.patch.object(weekly.ms, "read_shopee_statement", side_effect=error, return_value=said):
+                self.pull(str(date.fromisoformat(self.read_on) + timedelta(days=3)))
+                self.command("run")
+                self.assertEqual((self.checked()[1], self.status()["shopee_note"]), (day, note))
+        self.assertEqual(self.record()["shopee_used"], sorted(sha(p) for p in self.drive.iterdir() if p.name != "monthly_report_20261001.pdf"))
+
     def test_no_folder(self):
         self.pull("2026-12-14")
         for hour, drop in ((7, lambda: self.drive.rmdir()), (8, lambda: self.raw_settings.update(shopee_folder=None))):

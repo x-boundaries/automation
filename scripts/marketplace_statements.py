@@ -1,7 +1,7 @@
 """Read the Shopee and Lazada statement exports into one shape: orders with named amounts in cents.
 
 One reader for every job that needs the platforms' statements, so a fee name is classified once.
-It only reads the files it is given (standard library only, no network).
+It only reads the files it is given (standard library only, no network; Shopee's PDF needs the program pdftotext).
 
 Files it reads:
 
@@ -9,8 +9,11 @@ Files it reads:
   `Sku` rows repeat the same money per product and are skipped. Sheet `Adjustment`: what Shopee
   takes back or charges after the payout. It is not on `Income`, so both are read.
 - Shopee "My balance" transaction report: every line of the shop's Shopee wallet, with the balance after it.
+- Shopee's income statement of a month, a PDF: the days it covers and the total that was paid out.
 - Lazada income report, as downloaded (`;` or `,` CSV, or the Income Overview workbook), or the
   workbook finance joins them into. All have one row per fee.
+- Lazada "My Balance": what was paid into the balance and withdrawn from it. Nobody has saved one yet, so its headings
+  and kinds are assumed, and any other stops the read.
 
 Each statement also says which days its files cover (`Statement.missing_days`), so that a file that was
 left out can stop a run. Files may overlap: the same row in two files counts once. A fee name, amount column, adjustment or
@@ -26,7 +29,10 @@ Exit codes: 0 equal, 1 different, 2 stopped. It writes no file and shows no orde
 import argparse
 import csv
 import io
+import os
 import re
+import shutil
+import subprocess
 import sys
 import xml.etree.ElementTree as ET
 import zipfile
@@ -114,6 +120,9 @@ BALANCE_PAYOUT = "Order Income"
 BALANCE_ADJUSTMENT = "Adjustment"
 BALANCE_OTHER_TYPES = ("Withdrawals", "Seller Balance Payment")  # money that belongs to no order
 UNKNOWN = "unknown"
+# What a line of a balance list is, the same words for every platform.
+INCOME, WITHDRAWAL, TOP_UP, OTHER_LINE = "income", "withdrawal", "top-up", "other line"
+SHOPEE_BALANCE_KINDS = {BALANCE_PAYOUT: INCOME, "Withdrawals": WITHDRAWAL, "Seller Balance Payment": TOP_UP, BALANCE_ADJUSTMENT: OTHER_LINE}
 # The balance report has its own words for what the Adjustment sheet shows. A description starts with one of these.
 # The name must be the one that SHOPEE_ADJUSTMENTS gives: a deduction means the same whichever file it comes from.
 BALANCE_ADJUSTMENTS = {
@@ -180,10 +189,14 @@ LUMP_FEES = ("Promotional Charges Vouchers", "Promotional Charges Flexi-Combo", 
 AFFILIATE_REFUNDS = ("Sponsored Affiliates Refund", "Reversal of SVC-Sponsored Affiliate Rebate")
 
 LAZADA_AMOUNT = ("Amount(Include Tax)", "Amount incl GST (S$)")  # as downloaded, as joined by finance
+LAZADA_RELEASED = "Release Date"
 LAZADA_COLUMNS = (
     "Statement Number", "Transaction Date", "Fee Name", "Order Creation Date", "Order Number", "Order Line ID",
     "Seller SKU",
 )
+# My Balance. ASSUMED: no export has been seen. Another heading or kind stops the read, and then the real one goes here.
+LAZADA_BALANCE_COLUMNS = ("Transaction Date", "Transaction Type", "Transaction Number", "Amount")
+LAZADA_BALANCE_KINDS = {"Settlement": INCOME, "Withdrawal": WITHDRAWAL, "Top Up": TOP_UP}
 LAZADA_QUIET_DAYS = 3  # a Lazada report names no period, but the shop has a line on almost every day
 
 _M = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
@@ -194,6 +207,10 @@ _MONTHS = {m: i for i, m in enumerate(
 
 class StatementError(Exception):
     """The file cannot be read safely: stop, never guess."""
+
+
+class DoesNotAddUp(StatementError):
+    """The file can be read, but its own amounts contradict each other."""
 
 
 @dataclass(frozen=True, order=True)
@@ -226,6 +243,29 @@ class Order:
         return [l for l in self.lines if l.name in names]
 
 
+def missing_days(covered, first, last, quiet_days=0):
+    """The stretches of days from first to last that none of the `covered` (first day, last day) has.
+
+    So many `quiet_days` in a row may be missing without being named.
+    """
+    gaps, reached, day = [], first - timedelta(days=1), timedelta(days=1)
+    for start, end in (*sorted(covered), (last + day, last + day)):
+        if (min(start, last + day) - reached).days - 1 > quiet_days:
+            gaps.append((reached + day, min(start, last + day) - day))
+        reached = max(reached, end)
+    return gaps
+
+
+@dataclass(frozen=True)
+class DailyStatement:
+    """One of Lazada's statements: a day of lines, with those that belong to no order."""
+
+    number: str
+    day: date
+    released: date  # the day it was paid into the balance; None when the file does not say, or not one day
+    cents: int
+
+
 @dataclass
 class Statement:
     platform: str
@@ -234,24 +274,46 @@ class Statement:
     lines_without_order: int = 0
     covered: tuple = ()  # (first day, last day) of every stretch the files cover
     quiet_days: int = 0  # so many days in a row may be missing without a statement being left out
+    daily: tuple = ()  # Lazada only: a DailyStatement for each day
 
     def missing_days(self, first, last):
         """The stretches of days from first to last that no file covers."""
-        gaps, reached, day = [], first - timedelta(days=1), timedelta(days=1)
-        for start, end in (*sorted(self.covered), (last + day, last + day)):
-            if (min(start, last + day) - reached).days - 1 > self.quiet_days:
-                gaps.append((reached + day, min(start, last + day) - day))
-            reached = max(reached, end)
-        return gaps
+        return missing_days(self.covered, first, last, self.quiet_days)
+
+
+@dataclass(frozen=True)
+class BalanceLine:
+    day: date
+    time: str  # as written, "" when the file has none
+    what: str  # INCOME, WITHDRAWAL, TOP_UP, OTHER_LINE or UNKNOWN
+    text: str  # the platform's own words
+    cents: int  # signed as on the list
+    after: int  # the balance after this line; None when the list does not show it
+    number: str  # the order, or the platform's number of the transaction
+
+
+@dataclass
+class IncomeStatement:
+    """Shopee's own statement of a month."""
+
+    first: date
+    last: date
+    amounts: tuple  # every amount in Singapore dollars that can be read whole, in cents. The first is the total paid out
+
+    def shows(self, cents):
+        """The program that reads the PDF mixes up the order of labels and amounts, so only the amount itself is looked for."""
+        return cents in self.amounts
 
 
 @dataclass
 class Balance:
-    """Shopee's balance report. `lines` has only what belongs to an order: its number -> a list of Amount."""
+    """A balance list. `lines` has only what belongs to an order of Shopee: its number -> a list of Amount."""
 
     period: tuple  # (From day, To day)
     lines: dict
     unknown: list  # what each line is that this module does not know, without its order number
+    entries: tuple = ()  # every line as a BalanceLine, the oldest first
+    problem: object = None  # the DoesNotAddUp of a list with a hole, when the reader was asked to go on
 
 
 def ex_gst(cents, gst_percent):
@@ -438,7 +500,7 @@ def read_shopee(paths, unknown=None):
             where = f"{name} row {n}"
             amounts = {c: to_cents(get(c) or "0", f"{where}, {c}") for c in SHOPEE_COLUMNS if c in header}
             if sum(amounts.values()) != to_cents(get(SHOPEE_TOTAL), f"{where}, {SHOPEE_TOTAL}"):
-                raise StatementError(f"{where}: the amount columns do not add up to the payout")
+                raise DoesNotAddUp(f"{where}: the amount columns do not add up to the payout")
             order = _identifier(get("Order ID"))
             if not order:
                 raise StatementError(f"{where}: no order number")
@@ -513,7 +575,7 @@ def _shopee_adjustments(path, unknown):
                 what = UNKNOWN, UNKNOWN
             found[(to_day(day, where), *what, cents, _identifier(order))] += 1
     if header is None or total != sum(key[3] * count for key, count in found.items()):
-        raise StatementError(f"{name}: the Adjustment sheet does not add up to its own total")
+        raise DoesNotAddUp(f"{name}: the Adjustment sheet does not add up to its own total")
     if period is None or period[0] > period[1]:
         raise StatementError(f"{name}: the Adjustment sheet does not state its From and To dates")
     return found, period
@@ -534,8 +596,11 @@ def is_balance_report(path):
         raise StatementError(f"{name}: not a readable workbook") from None
 
 
-def read_shopee_balance(path):
-    """Read one balance report. A line of a kind that is not known is passed on as UNKNOWN; a file with a hole stops."""
+def read_shopee_balance(path, stop_at_hole=True):
+    """Read one balance report. A line of a kind that is not known is passed on as UNKNOWN.
+
+    A file with a hole stops, or with `stop_at_hole=False` it says so in `problem`.
+    """
     name = Path(path).name
 
     def pick(book):
@@ -561,9 +626,15 @@ def read_shopee_balance(path):
     if not in_details or not all(text in facts for text in ("From", "To", "Total Money In", "Total Money Out")):
         raise StatementError(f"{name}: this is not a complete balance report")
     period = to_day(facts["From"][0], f"{name}, From"), to_day(facts["To"][0], f"{name}, To")
-    _check_balance(name, rows, sum(to_cents(facts[text][3], f"{name}, {text}") for text in ("Total Money In", "Total Money Out")))
-    lines, unknown = {}, []
-    for where, (day, kind, text, number, _, amount, status, _) in rows:
+    problem = None
+    try:
+        _check_balance(name, rows, sum(to_cents(facts[text][3], f"{name}, {text}") for text in ("Total Money In", "Total Money Out")))
+    except DoesNotAddUp as error:
+        if stop_at_hole:
+            raise
+        problem = error
+    lines, unknown, entries = {}, [], []
+    for where, (day, kind, text, number, _, amount, status, after) in rows:
         number = "" if number == "-" else _identifier(number)
         plain = re.sub(rf"#?{re.escape(number)}", "#", text) if number else text
         cents = to_cents(amount, where)
@@ -573,17 +644,23 @@ def read_shopee_balance(path):
             what = UNKNOWN, UNKNOWN
         if number:
             lines.setdefault(number, []).append(Amount(to_day(day, where), *what, cents))
-    return Balance(period, lines, unknown)
+        line_kind = SHOPEE_BALANCE_KINDS.get(kind, UNKNOWN) if status == BALANCE_DONE else UNKNOWN
+        shown = text if kind in SHOPEE_BALANCE_KINDS and status == BALANCE_DONE else f"{kind}, {status}" if status != BALANCE_DONE else kind
+        entries.append(BalanceLine(to_day(day, where), day[10:].strip() if ":" in day else "", line_kind, shown, cents, to_cents(after, where), number))
+    return Balance(period, lines, unknown, tuple(reversed(entries)), problem)
 
 
 def _check_balance(name, rows, total):
     """Every line has the balance after it, newest first, so a line that is not there leaves a jump."""
     amounts = [(to_cents(row[5], where), to_cents(row[7], where)) for where, row in rows]
-    for (cents, after), (_, before) in zip(amounts, amounts[1:]):
+    days = [to_day(row[0], where) for where, row in rows]
+    for (cents, after), (_, before), newer, older in zip(amounts, amounts[1:], days, days[1:]):
         if before + cents != after:
-            raise StatementError(f"{name}: the balance after each line does not add up, so a line is missing or was changed; download it again")
+            raise DoesNotAddUp(f"{name}: the balance after each line does not add up, so a line is missing or was changed "
+                               f"from {older} to {newer}; download it again")
     if sum(cents for cents, _ in amounts) != total:
-        raise StatementError(f"{name}: the lines do not add up to the report's own totals; download it again")
+        ends = f", so a line until {days[-1]} or from {days[0]} is missing" if days else ""
+        raise DoesNotAddUp(f"{name}: the lines do not add up to the report's own totals{ends}; download it again")
 
 
 def _balance_kind(kind, text, number):
@@ -595,6 +672,39 @@ def _balance_kind(kind, text, number):
     if kind == BALANCE_ADJUSTMENT:
         return next((what for start, what in BALANCE_ADJUSTMENTS.items() if text.startswith(start)), None)
     return None
+
+
+def read_shopee_statement(path):
+    """Read Shopee's income statement of a month, the PDF."""
+    name = Path(path).name
+    text = _pdf_text(path)
+    days = re.search(r"Statement for (\d{4}-\d\d-\d\d) to (\d{4}-\d\d-\d\d)", text)
+    if not days:
+        raise StatementError(f"{name}: this is no income statement of Shopee, or its days cannot be read")
+    # In its table of days the PDF breaks amounts over two lines. The total stands before that, and must be whole.
+    shown = re.findall(r"(-?)S\$\s?([\d,.]+)", text)
+    whole = [re.fullmatch(r"\d{1,3}(,\d{3})*\.\d\d", amount) and to_cents(sign + amount.replace(",", ""), name) for sign, amount in shown]
+    if not whole or whole[0] is None or whole[0] < 0:  # below zero it is the total of the adjustments
+        raise StatementError(f"{name}: the total cannot be read")
+    return IncomeStatement(*(to_day(day, name) for day in days.groups()), tuple(cents for cents in whole if cents is not None))
+
+
+def _pdf_program():
+    """pdftotext comes with Git for Windows. A job that Windows starts does not always find it by its name alone."""
+    beside_git = Path(os.environ.get("ProgramFiles", "")) / "Git" / "mingw64" / "bin" / "pdftotext.exe"
+    return shutil.which("pdftotext") or (str(beside_git) if beside_git.is_file() else None)
+
+
+def _pdf_text(path):
+    program, name = _pdf_program(), Path(path).name
+    if not program:
+        raise StatementError(f"{name}: the program pdftotext is not on this computer; it comes with Git for Windows")
+    try:
+        done = subprocess.run([program, "-enc", "UTF-8", str(path), "-"], capture_output=True, timeout=60, check=True,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return done.stdout.decode("utf-8")
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
+        raise StatementError(f"{name}: not a readable PDF") from None
 
 
 def _shopee_day(number):
@@ -625,8 +735,11 @@ def _shopee_header(cells, name):
 
 def read_lazada(paths):
     """Read one or more Lazada income reports into a Statement."""
-    seen = _lazada_lines(paths)
-    orders, without_order = {}, 0
+    released = {}
+    seen = _lazada_lines(paths, released)
+    orders, without_order, daily = {}, 0, Counter()
+    for (statement, day, _, cents, *_), count in seen.items():
+        daily[statement, day] += cents * count
     for (_, day, fee, cents, number, line_id, sku, created), count in sorted(seen.items(), key=str):
         if not number:
             without_order += count
@@ -634,11 +747,17 @@ def read_lazada(paths):
         order = orders.setdefault(number, Order("Lazada", number, created))
         order.created = min(order.created, created)
         order.lines.extend([Amount(day, fee, LAZADA_FEES[fee], cents, line_id, sku)] * count)
-    return _statement("Lazada", orders, {(key[1], key[1]) for key in seen}, LAZADA_QUIET_DAYS, without_order)
+    statement = _statement("Lazada", orders, {(key[1], key[1]) for key in seen}, LAZADA_QUIET_DAYS, without_order)
+    statement.daily = tuple(DailyStatement(number, day, next(iter(released[number])) if len(released[number]) == 1 else None, cents)
+                            for (number, day), cents in sorted(daily.items(), key=lambda item: item[0][1]))
+    return statement
 
 
-def _lazada_lines(paths):
-    """Count each line of the reports; the fields of a line are LAZADA_LINE_FIELDS."""
+def _lazada_lines(paths, released=None):
+    """Count each line of the reports; the fields of a line are LAZADA_LINE_FIELDS.
+
+    With a dict as `released`, the days on which each statement was paid into the balance go there; None is a line without one.
+    """
     seen = Counter()
     for path in paths:
         name = Path(path).name
@@ -650,7 +769,11 @@ def _lazada_lines(paths):
                 continue
             if not any(text.strip() for text in cells.values()):
                 continue
-            in_file[_lazada_key(cells, header, f"{name} row {n}")] += 1
+            key = _lazada_key(cells, header, f"{name} row {n}")
+            in_file[key] += 1
+            if released is not None:
+                day = cells.get(header.get(LAZADA_RELEASED, -1), "").strip()
+                released.setdefault(key[0], set()).add(to_day(day, f"{name} row {n}, {LAZADA_RELEASED}") if day else None)
         if header is None:
             raise StatementError(f"{name}: the file is empty")
         # The same charge can appear twice for real, so keep the most any one file shows.
@@ -666,6 +789,8 @@ def _lazada_rows(path):
             raise StatementError(f"{Path(path).name}: not a readable CSV file") from None
         first = text.split("\n", 1)[0]
         delimiter = ";" if first.count(";") > first.count(",") else ","
+        if re.search(rf"(^|{delimiter})\"?\d[.,]\d+E\+\d+\"?({delimiter}|$)", text, re.M):
+            raise StatementError(f"{Path(path).name}: this file was opened and saved in Excel, which rounds order numbers; download it again")
         return (dict(enumerate(row)) for row in csv.reader(io.StringIO(text, newline=""), delimiter=delimiter))
     return _workbook_rows(path, _lazada_sheet)
 
@@ -699,6 +824,31 @@ def _lazada_key(cells, header, where):
         _identifier(get("Order Line ID")), _identifier(get("Seller SKU")),
         to_day(get("Order Creation Date"), where) if number else None,
     )
+
+
+def read_lazada_balance(path):
+    """Read Lazada's My Balance list. It names no period, so it covers the days from its first to its last line."""
+    name, header, entries, headings = Path(path).name, None, [], None
+    rows = _lazada_rows(path) if Path(path).suffix.lower() == ".csv" else _workbook_rows(path, lambda book: next(iter(book.sheets)) if len(book.sheets) == 1 else None)
+    for n, cells in enumerate(rows, 1):
+        texts = {text.strip(): i for i, text in cells.items() if text.strip()}
+        if header is None:
+            header = texts if all(column in texts for column in LAZADA_BALANCE_COLUMNS) else None
+            if headings is None and len(texts) >= len(LAZADA_BALANCE_COLUMNS):
+                headings = [text for text in texts if not re.search(r"\d", text)]  # a row of data can have the number of a bank account
+            continue
+        if not texts:
+            continue
+        day, kind, number, amount = (cells.get(header[column], "").strip() for column in LAZADA_BALANCE_COLUMNS)
+        where = f"{name} row {n}"
+        entries.append(BalanceLine(to_day(day, where), day[10:].strip() if ":" in day else "", LAZADA_BALANCE_KINDS.get(kind, UNKNOWN), kind,
+                                   to_cents(amount, where), None, _identifier(number)))
+    if header is None:
+        raise StatementError(f"{name}: nobody has seen these headings yet: {', '.join(headings or ['none'])}")
+    if not entries:
+        raise StatementError(f"{name}: the file is empty")
+    entries.sort(key=lambda line: line.day)
+    return Balance((entries[0].day, entries[-1].day), {}, [], tuple(entries))
 
 
 def _statement(platform, orders, covered, quiet_days=0, without_order=0):
