@@ -1533,6 +1533,98 @@ class DailyNoticeTests(unittest.TestCase):
                                                                                rows=[first, second])]))
             self.assertEqual("NOTICE_REPORT_VALUE", self.refused(forged))
 
+    def test_a_bill_that_accounts_key_by_hand_is_not_promised_another_try(self) -> None:
+        # #197 row 184: the poster can never post these two, but the email said "Tried again by itself". Notes from the real Sync.
+        t1 = NOW_MS - 40 * MINUTE
+        by_hand = "Accounts key it into AutoCount by hand (%s)"
+        suffix = "Accounts key it by hand, with a suffix on the number such as -R1 (%s)"
+        many = "creditor_inactive,invoice_date_in_future,invoice_no_too_long,item_not_found,pc_line_not_found,pc_qty_not_enough,total_mismatch"
+        self.assertGreater(len(many), 120)  # too long for the email, which then names the reason that counts
+        longest = "supplier_invoice_no_used_by_cancelled," + "c" * 64 + "," + "d" * 17
+        self.assertEqual(120, len(longest))
+        cases = [("invoice_no_too_long", by_hand % "invoice_no_too_long"),
+                 ("supplier_invoice_no_used_by_cancelled", suffix % "supplier_invoice_no_used_by_cancelled"),
+                 ("item_not_found,supplier_invoice_no_used_by_cancelled", suffix % "item_not_found,supplier_invoice_no_used_by_cancelled"),
+                 ("invoice_no_too_long,supplier_invoice_no_used_by_cancelled", by_hand % "invoice_no_too_long,supplier_invoice_no_used_by_cancelled"),
+                 (many, by_hand % "invoice_no_too_long"), (longest, suffix % longest),
+                 ("item_not_found", "Tried again by itself (item_not_found)")]
+        rows, files, contents = [], [], {}
+        for index, (reason, _) in enumerate(cases):
+            row_id = "consign-0123456789ab%04d" % (index + 1)
+            rows.append(sheet_row(row_id, status="APPROVED", approve=True, status_at=sgt(t1)))
+            files += [queue_file("approved", row_id, t1), queue_file("results", row_id, NOW_MS - 10 * MINUTE)]
+            contents[files[-2]["id"]] = approved_file(row_id, t1)
+            contents[files[-1]["id"]] = result_file(row_id, "HELD", NOW_MS - 10 * MINUTE, reason=reason, approved_at=sgt(t1), retry="auto")
+        sync = SyncRound(rows, files, contents)
+        (posted,) = self.build([sheet_row(r["row_id"], status="HELD", approve=True, status_at=sgt(NOW_MS - MINUTE),
+                                          note=sync.update(r["row_id"])["note"]) for r in rows])
+        table_rows = posted["report"]["sections"][0]["rows"]
+        self.assertEqual([("Held", sub) for _, sub in cases], [(r["cells"][3], r["sub"]) for r in table_rows])
+        accepted = notice_accepted(posted)
+        self.assertTrue(accepted["valid"], accepted)
+        self.assertEqual(posted["report"], accepted["report"])
+        # The sender knows the words too: the old promise for such a bill, or the new words for another, is refused.
+        for index, sub in ((0, "Tried again by itself (invoice_no_too_long)"), (6, by_hand % "item_not_found")):
+            forged = json.loads(json.dumps(posted))
+            forged["report"]["sections"][0]["rows"][index]["sub"] = sub
+            self.assertEqual("NOTICE_REPORT_VALUE", self.refused(forged))
+
+    BY_HAND_INTRO = ("Do not tick these: the invoice number is too long for AutoCount. Ask accounts to key them into AutoCount by hand,"
+                     " then ask the automation owner to drop the rows.")
+
+    def marked(self, row_id: str) -> dict:
+        return sheet_row(row_id, note="Do not approve: " + NUMBER_TOO_LONG, check_flags="number_too_long")
+
+    def test_a_marked_invoice_stands_in_its_own_table_and_not_under_tick_approve(self) -> None:
+        # #197 row 184: a row that Add Row marked "Do not approve" was one of the "invoices to approve".
+        (approve,) = self.build([self.marked("consign-0123456789ab0001"), sheet_row("consign-0123456789ab0002"),
+                                 bill_row("energygrid-0123456789ab0003", status="NO_SUPPLIER", invoice_no="EB-0003",
+                                          note="No matching supplier (no_mapping): x")])
+        report = approve["report"]
+        self.assertEqual(("1 waiting, 1 to key by hand, 1 no supplier", "1 to approve, 1 to key by hand, 1 with no matching supplier"),
+                         (approve["short"], report["title"]))
+        first, second = report["sections"]
+        self.assertEqual([["...003", "CHECK"], ["...002", "WAITING"]], [r["cells"][1::2] for r in first["rows"]])
+        self.assertEqual({"heading": "Do not approve", "intro": self.BY_HAND_INTRO, "kind": "table",
+                          "columns": [*self.COLUMNS, {"label": "Status", "align": "left"}],
+                          "rows": [{"cells": ["Example Consignor", "...001", "5 Nov 2026", "By hand"], "tones": ["none", "none", "none", "warn"]}]},
+                         second)
+        self.assertEqual("Tick Approve on the WAITING rows only, on the approval page or in the \"AP approvals\" Sheet: " + self.PAGE, report["next"])
+        self.assertEqual(["Do not approve", self.BY_HAND_INTRO, "- Example Consignor | ...001 | 5 Nov 2026 | By hand", "Next: " + report["next"]],
+                         approve["lines"][-4:])
+        accepted = notice_accepted(approve)
+        self.assertTrue(accepted["valid"], accepted)
+        self.assertEqual(report, accepted["report"])
+        (rendered,) = out(ACCOUNTS, "Render Email", [], {"Validate Notice Request": [accepted]})
+        self.assertEqual("", rendered["render_code"])
+        # A marked row among those to approve, or a waiting row among the marked ones, is refused.
+        for a, b in ((0, 1), (1, 0)):
+            forged = json.loads(json.dumps(approve))
+            forged["report"]["sections"][b]["rows"].append(forged["report"]["sections"][a]["rows"].pop())
+            self.assertFalse(notice_accepted(forged)["valid"])
+
+    def test_only_marked_invoices_never_say_tick_approve(self) -> None:
+        (approve,) = self.build([self.marked("consign-0123456789ab0001")])
+        report = approve["report"]
+        self.assertEqual(("0 waiting, 1 to key by hand", "1 invoice to key by hand", ["Do not approve"]),
+                         (approve["short"], report["title"], [s["heading"] for s in report["sections"]]))
+        self.assertEqual("The automation cannot post these into AutoCount. Totals and PDFs are in the Sheet.", report["headline"])
+        self.assertEqual('Key them into AutoCount by hand. They are on the approval page or in the "AP approvals" Sheet: ' + self.PAGE, report["next"])
+        self.assertNotIn("Tick Approve", json.dumps(approve))
+        self.assertTrue(notice_accepted(approve)["valid"])
+
+    def test_many_marked_and_waiting_invoices_still_fit(self) -> None:
+        page = "https://claude.ai/" + "p" * 80
+        name = "Example Consignor With A Long Name Ltd X"
+        rows = [dict(self.marked("consign-0123456789ab%04d" % i), supplier=name) for i in range(13)]
+        rows += [sheet_row("consign-0123456789ac%04d" % i, supplier=name) for i in range(3)]
+        rows += [bill_row("energygrid-0123456789ad%04d" % i, status="NO_SUPPLIER", supplier=name, note="x") for i in range(20)]
+        (approve,) = self.build(rows, dict(NOTICE_SETTINGS, page_url=page))
+        self.assertEqual([(21, "And 3 more"), (11, "And 3 more")],
+                         [(len(s["rows"]), s["rows"][-1]["cells"][0]) for s in approve["report"]["sections"]])
+        self.assertTrue(notice_accepted(approve)["valid"], notice_accepted(approve))
+        self.assertLessEqual(len(approve["report"]["next"]), 200)
+
     def test_more_than_twenty_and_no_page_link(self) -> None:
         rows = [sheet_row("consign-0123456789ab%04d" % i) for i in range(23)]
         (approve,) = self.build(rows, dict(NOTICE_SETTINGS, page_url=""))
@@ -1722,6 +1814,19 @@ class PosterResultIntoRealSyncTests(poster_tests.PosterCase):
         held = self.sync(self.approved_row(), self.result())
         self.assertEqual([], held.codes())
         self.assertTrue(held.update(self.ROW)["note"].startswith("Not posted (ac2_refused_duplicate): "))
+
+    def test_a_first_approved_file_cut_short_for_a_run_raises_no_alert_and_from_the_second_run_one(self) -> None:
+        # #197 row 182: one bad moment of the very first file already gave AP_RESULT_KEY_MISMATCH.
+        file = self.tmp / "queue" / "approved" / (self.ROW + ".json")
+        file.write_text(json.dumps(poster_tests.approved())[:100], encoding="utf-8")
+        self.run_poster(self.posting())
+        self.assertFalse((self.tmp / "queue" / "results" / (self.ROW + ".json")).exists())  # so Sync has nothing to read
+        self.assertEqual(["approval_shape_invalid"], self.run_poster(self.posting())[1].summary.attention)
+        self.assertEqual(["AP_RESULT_KEY_MISMATCH"], self.sync(self.approved_row(), self.result()).codes())
+        self.put(poster_tests.approved())
+        self.run_poster(self.posting())
+        posted = self.sync(self.approved_row(), self.result())
+        self.assertEqual(([], "POSTED"), (posted.codes(), posted.update(self.ROW)["status"]))
 
     def test_a_post_is_copied_with_its_pi_number(self) -> None:
         self.put(poster_tests.approved())

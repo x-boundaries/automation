@@ -28,7 +28,8 @@ Neither source holds a customer, supplier, document, amount or Sheet id.
 - **To approve:** bills with no matching supplier first, then the waiting invoices, each with **Approve**.
   **Approve all** takes only the invoices on screen. When a filter hides others that are ready to approve, the page and
   the confirmation both say how many, and those are left as they are. It takes the rows as they were drawn, so a page
-  left open past midnight, when a due date moves to another filter, still approves only what it shows.
+  left open past midnight, when a due date moves to another filter, still approves only what it shows. An invoice marked
+  "Number over 30 characters: key by hand" is left out and not counted.
 - When the supplier table or the AutoCount lists cannot be read (a tab is missing or a header was renamed), no bill can be
   approved or have its codes changed. Consignment invoices go on. The page checks both again before it writes to a bill.
 - **Posted** (with **Undo**, and the reason when an undo was refused), **Held and other**, and **Supplier table**.

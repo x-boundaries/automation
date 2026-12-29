@@ -1812,8 +1812,9 @@ function sbHandOver(rowId, cells, look, { sent, undo, answer, unsure }, nowIso) 
   const known = look.known && SB_PEOPLE.every((name) => cells[name] === look.seen[name]);
   // An answer to an earlier approval says nothing about this one. Only POSTED always counts: that invoice stands in AutoCount, and the
   // poster never takes a second approval while it does. An approval from that time is used up, so an undo after it counts for it too.
+  // A hold that names no approval: the poster could not read the file twice in a row, and has no other answer for this row.
   const undone = Boolean(answer) && answer.status === 'CANCELLED' && (!sent || Date.parse(answer.requested_at) > Date.parse(sent.approved_at));
-  const now = answer && (answer.status === 'POSTED' || undone || (sent && answer.approved_at === sent.approved_at)) ? answer : null;
+  const now = answer && (answer.status === 'POSTED' || undone || (sent && (answer.approved_at === sent.approved_at || (answer.status === 'HELD' && answer.approved_at === '')))) ? answer : null;
   if (unsure && ['POSTED', 'UNDO ASKED', 'UNDO NOT DONE'].includes(cells.posting)) return {};
   const approve = (payload) => {
     const body = sbInOrder(payload);

@@ -584,6 +584,15 @@ class PageInChrome(unittest.TestCase):
         self.assertIn("These are the 4 on screen.", r["allDialog"])
         self.assertNotIn("filter", r["allDialog"])
 
+    def test_approve_all_leaves_out_an_invoice_marked_do_not_approve(self):
+        # #197 row 183: the fifth invoice on screen has a number that AutoCount cannot hold.
+        r = self.r[("approveall", 1400)]
+        self.assertEqual([x[9] for x in r["tabs"]["Approvals"][1:]], [True, True, True, True, False])
+        self.assertIn("These are the 4 on screen.", r["allDialog"])
+        self.assertNotIn("EX-2005", r["allDialog"])
+        self.assertIn("Approved 4 invoices.", r["msg"])
+        self.assertIsNone(self.r[("longnumber", 1400)]["approveAll"])
+
     def test_approve_all_says_what_is_on_screen_and_what_a_filter_hides(self):
         for width in (1400, 375):
             with self.subTest(width=width):
