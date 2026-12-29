@@ -227,7 +227,7 @@ class FinanceFiles:
     def gap(self, first, last, quiet_days):
         """The first stretch of days without an order in the export, as text. Empty when it has the whole month."""
         days = tuple((day, day) for day in sorted({date.fromisoformat(order.day) for order in self.orders.values()}))
-        gaps = ms.Statement("", {}, last, covered=days, quiet_days=quiet_days).missing_days(first, last)
+        gaps = ms.missing_days(days, first, last, quiet_days)
         return f"{gaps[0][0]} to {gaps[0][1]}" if gaps else ""
 
     def dump(self):

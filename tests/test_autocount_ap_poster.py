@@ -2159,19 +2159,107 @@ class UnreadableApprovedFileTests(StockCase):
             self.assertEqual((first["status"], self.result(row)), ("POSTED", first))
             self.assertEqual(self.status_rows(settings)[row]["approved_file_unreadable"], "approval_shape_invalid")
 
-    def test_a_file_that_is_gone_is_no_longer_called_unreadable(self):
-        for row, make, _changed, settings in self.each():
-            first = self.refuse(row, make(), settings)
-            self.cut(row, make(approved_at=self.LATER))
+    def gone(self, row):
+        """The poster's folder has no approved file, for whatever reason."""
+        (self.tmp / "queue" / "approved" / f"{row}.json").unlink()
+
+    def stays_held(self, row, settings, runs=3):
+        """The file is gone: every run, each a fresh start of the program, leaves the bill named, without an alert."""
+        first = self.result(row)
+        for _ in range(runs):
+            self.now += timedelta(minutes=15)
+            code, poster = self.run_poster(settings)
+            self.assertEqual((code, poster.summary.attention, self.result(row)), (ap.EXIT_OK, [], first))
+            self.assertEqual(self.status_rows(settings)[row]["approved_file_unreadable"], "approval_shape_invalid")
+        self.assertEqual((first["status"], first["approved_file_unreadable"]), ("HELD", "approval_shape_invalid"))
+
+    def posts_once_it_reads(self, row, record, settings, posts):
+        self.put(record)
+        for _ in range(2):
+            self.assertEqual(self.run_poster(settings)[1].summary.attention, [])
+        answer = self.result(row)
+        self.assertEqual((answer["status"], answer["approved_at"], "approved_file_unreadable" in answer, len(self.bridge.posts)),
+                         ("POSTED", record["approved_at"], False, posts))
+        self.assertNotIn("approved_file_unreadable", self.status_rows(settings)[row])
+
+    def test_a_file_that_is_gone_after_it_could_not_be_read_stays_named_until_it_reads(self):
+        # #197 row 188: the bill went back to "Approved", with no alert, while nothing could be posted.
+        for refused_before in (False, True):
+            for row, make, _changed, settings in self.each():
+                if refused_before:
+                    self.refuse(row, make(), settings)
+                tick = make(approved_at=self.LATER)
+                self.cut(row, tick)
+                for _ in range(2):
+                    self.run_poster(settings)
+                self.gone(row)
+                self.stays_held(row, settings)
+                self.cut(row, tick)  # back, and still not whole: an alert at once
+                self.assertEqual(self.run_poster(settings)[1].summary.attention, ["approval_shape_invalid"])
+                self.gone(row)
+                self.stays_held(row, settings, runs=1)
+                self.posts_once_it_reads(row, tick, settings, posts=1 + refused_before)
+
+    def test_a_stop_before_the_answer_is_written_loses_no_bill_whose_file_is_then_gone(self):
+        # The program can stop after any line of the audit and before the answer file: the next start says it all the same.
+        appended, written = ap.Ledger.append, ap.QueueFolder.write_result
+
+        def stop_at_the_second_line(ledger, event, **fields):
+            appended(ledger, event, **fields)
+            if fields.get("again"):
+                raise KeyboardInterrupt
+
+        def stop_at_the_answer(queue, row_id, result):
+            raise KeyboardInterrupt
+
+        for owner, name, stop in ((ap.Ledger, "append", stop_at_the_second_line), (ap.QueueFolder, "write_result", stop_at_the_answer)):
+            for refused_before in (False, True):
+                for row, make, _changed, settings in self.each():
+                    if refused_before:
+                        self.refuse(row, make(), settings)
+                    tick = make(approved_at=self.LATER)
+                    self.cut(row, tick)
+                    self.run_poster(settings)
+                    with mock.patch.object(owner, name, stop), self.assertRaises(KeyboardInterrupt):
+                        self.run_poster(settings)
+                    self.gone(row)
+                    self.now += timedelta(minutes=15)
+                    self.run_poster(settings)
+                    self.stays_held(row, settings)
+                    self.posts_once_it_reads(row, tick, settings, posts=1 + refused_before)
+        self.assertIs(ap.QueueFolder.write_result, written)
+
+    def test_a_post_that_did_not_happen_is_named_when_its_file_cannot_be_read_after_that(self):
+        # The server stopped in the middle of the post: the bill had no answer, so nothing on its row said that it waits.
+        for row, make, changed, settings in self.each():
+            self.put(make())
+            self.bridge.mode = "killed_before_save"
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_poster(settings)
+            self.bridge.mode = "ok"
+            self.now += timedelta(minutes=30)  # past the deadline: the post is released
+            self.cut(row, make())
+            self.run_poster(settings)
+            self.assertFalse((self.tmp / "queue" / "results" / f"{row}.json").exists())  # one bad moment
+            self.assertEqual(self.run_poster(settings)[1].summary.attention, ["approval_shape_invalid"])
+            self.assertEqual((self.result(row)["approved_at"], self.result(row)["retry"]), (self.TICK, "auto"))
+            self.gone(row)
+            self.stays_held(row, settings)
+            self.put(changed)  # the content that was approved still counts
+            self.run_poster(settings)
+            self.assertEqual((self.result(row)["reason"], len(self.bridge.posts)), ("approval_changed_after_tick", 1))
+        for row, make, _changed, settings in self.each():  # and the same content posts, once
+            self.put(make())
+            self.bridge.mode = "killed_before_save"
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_poster(settings)
+            self.bridge.mode = "ok"
+            self.now += timedelta(minutes=30)
+            self.cut(row, make())
             for _ in range(2):
                 self.run_poster(settings)
-            (self.tmp / "queue" / "approved" / f"{row}.json").unlink()
-            self.assertEqual(self.run_poster(settings)[1].summary.attention, [])
-            self.assertEqual({**self.result(row), "at": None}, {**first, "at": None})
-            self.assertNotIn("approved_file_unreadable", self.status_rows(settings)[row])
-            self.cut(row, make(approved_at=self.LATER))  # back, and still not whole: an alert at once
-            self.assertEqual(self.run_poster(settings)[1].summary.attention, ["approval_shape_invalid"])
-            self.assertEqual(self.result(row)["approved_file_unreadable"], "approval_shape_invalid")
+            self.posts_once_it_reads(row, make(), settings, posts=2)
+            self.assertEqual(len(self.book.pis), 1)
 
     def test_an_answer_that_only_says_again_that_a_file_cannot_be_read_comes_last(self):
         # It is written on every run, so a Drive that takes no writes must not hold back the answers of the other bills.

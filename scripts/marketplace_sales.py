@@ -1117,7 +1117,7 @@ class MonthlySales:
             for platform in self.platforms:
                 covered = tuple((day, day) for day in days[(month, platform)])
                 last = min(month.last, self._rule.read_on)
-                gaps = ms.Statement(platform, {}, last, covered=covered, quiet_days=QUIET_DAYS).missing_days(month.first, last)
+                gaps = ms.missing_days(covered, month.first, last, QUIET_DAYS)
                 if gaps:
                     text = ", ".join(f"{a} to {b}" for a, b in gaps)
                     raise ms.StatementError(f"{platform}: the payment report has no order for {text}; export the whole month")
