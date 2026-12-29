@@ -485,16 +485,23 @@ Built 29 Dec 2026, live once the page is published. The menu entry **Inputs** ho
 - **What it is for:** the files that people download from Shopee and Lazada each month ([the five files](../marketplace_month_files.md)). The page says which are missing, which days to choose, where to download and where to upload, and what waits for each file. The page itself changes nothing in Google Drive.
 - **Where it comes from:** the list `marketplace_files.json` (`xb.marketplace_files.v1`) in the Hub's data folder. The head of `hub_inputs.js` gives its exact form, and `tests/fixtures/hub_month_files.fake.fixture` is a made-up one. The job that writes it is not built yet: until the list is there, the page says "This list is not switched on yet" and never that the files are in.
 - **Order:** months with something to do first, and in a month the files with something to do first. A month that is not due yet and a finished month are one line each, which opens at a press.
-- **Look again** reads the list and the upload folder again. A file that came after the server PC last looked shows as "Arrived, being checked".
+- **Look again** reads the list and the upload folder again. The page also does it by itself when it is opened again or left open. A file that came after the server PC last looked shows as "Arrived, being checked".
+- **Names of files:** the server PC sees some files under another name than Google Drive shows (long numbers shortened, a Sheet, a second file of one name). The rule that matches them is at the head of `hub_inputs.js`. An entry of the list that fits no file, and a file that fits no entry, are both shown, never left out.
 - **Buttons** open Shopee's seller centre, Lazada's seller centre and the upload folder in Google Drive, nothing else: an address on any other site gives no button. The upload folder's address is in the page's private settings.
-- **Elsewhere on the Hub:** Home has one line while a file is missing. The Marketplace report names what waits for a file of its month, and a missing sales target, each with a button to the place to fill it in.
+- **Elsewhere on the Hub:** Home has one line while a file is missing, and while the list is old or does not have a finished month. The Marketplace report names what waits for a file of its month, and a missing sales target, each with a button to the place to fill it in.
 
 | What the reader sees | What it means | What to do |
 | --- | --- | --- |
 | This list is not switched on yet | There is no list in the folder | Nothing. The files can still be uploaded |
-| The server PC last looked on ... | The list is more than 2 hours old. Nothing is shown green | Check that the server PC is on |
-| The list of files could not be loaded | The list is damaged or not in its form | Press Reload; if it stays, look at the job that writes the list, with the reference |
-| This page is too old for the list | The list has a newer form or a status that this page does not know | Load the page again; if it stays, publish the newest page |
+| The server PC last looked on ... | The page has just read the list, and the list is more than 2 hours old. Nothing is shown green | Check that the server PC is on |
+| This list is from ... | The list is old, and the page is reading it again or could not | Wait a minute; if it stays, check the connection to Google Drive |
+| The list has a time that is still to come | A clock is wrong | Check the clock of the server PC, then of this computer |
+| The list of files could not be loaded | The list is damaged, not in its form, or contradicts itself. Nothing of an older list is shown | Press Reload; if it stays, look at the job that writes the list, with the reference |
+| This page is too old for the list | The list has a newer form | Load the page again; if it stays, publish the newest page |
+| Not known, being looked into | The list has a status or a code that this page does not know. The other lines still count | Look at the job that writes the list, or publish the newest page |
+| A month "Not on the list" | A finished month is not in the list, so nothing is known about its files | Look at the job that writes the list |
+| A file "Not on the list" | It was in the upload folder well before the server PC looked, and the list does not name it | If it stays for an hour, look at the job that writes the list |
+| Not found in the folder | The list names a file that is not in the upload folder now | Nothing, when somebody deleted or moved it |
 | Your Google account cannot open the upload folder | The reader has no right to the folder. The Upload buttons are left out | The owner shares the folder |
 
 ### Fee names on the Hub
