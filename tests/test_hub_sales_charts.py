@@ -1,0 +1,327 @@
+"""Offline tests for past sales as charts on the XB Performance Hub (dashboards/hub/hub_sales_charts.js, #292 rows 231 and 214): the period
+with Node, and the charts, their tables and their buttons on a page with headless Chrome. The figures go through the real hub_metrics.js.
+Made-up figures only; no network. A missing Node or Chrome fails the tests."""
+
+import json
+import re
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from tests.test_xb_dash_top import run_chrome
+
+ROOT = Path(__file__).resolve().parents[1]
+HUB, SHARED = ROOT / "dashboards" / "hub", ROOT / "dashboards" / "shared"
+MODULE = HUB / "hub_sales_charts.js"
+FIXTURE = json.loads((ROOT / "tests" / "fixtures" / "hub_metrics.fake.fixture").read_text(encoding="utf-8"))
+MAIN = FIXTURE["main"]                                    # every channel, 1 Oct to 10 Nov 2026
+OLD_SALES = {"2025-12": 700, "2026-01": 100, "2026-02": 200, "2026-04": 400.5, "2026-05": 500, "2026-06": 600, "2026-07": 300}   # no March; July only in part
+
+
+def old_book():
+    months = sorted(OLD_SALES)
+    sales = [OLD_SALES[m] for m in months]
+    years = [{"year": y, "months": sum(m[:4] == y for m in months), "sold": sum(m[:4] == y for m in months), "subtotal": sum(OLD_SALES[m] for m in months if m[:4] == y), "cost": sum(OLD_SALES[m] for m in months if m[:4] == y) / 2} for y in ("2025", "2026")]
+    return {"schema": "xb.ac1.sales_monthly_money", "schema_version": 1, "label": "made-up", "fields": ["item", "month", "sold", "subtotal", "cost"], "months": months, "gaps": ["2026-03"], "partial_months": ["2026-07"],
+            "first_month": months[0], "last_month": months[-1], "ac2_from_month": "2026-08", "items": ["ZZ1"], "groups": ["TEES"], "types": ["ZZ"], "item_group": [0], "item_type": [0],
+            "columns": {"item": [0] * len(months), "month": list(range(len(months))), "sold": [1] * len(months), "subtotal": sales, "cost": [s / 2 for s in sales]},
+            "month_subtotal": sales, "month_cost": [s / 2 for s in sales], "month_units": [1] * len(months), "year_totals": years}
+
+
+STORES = {"views": [{"name": "mg_pos", "label": "MG store (till)"}, {"name": "shopify", "label": "Shopify"}, {"name": "marketplace", "label": "Marketplace"}],
+          "months": [{"month": m, "views": {n: {"sales": v, "units": 1} for n, v in row.items()}} for m, row in (("2026-10", {"mg_pos": 10.5, "shopify": 200, "marketplace": 30}), ("2026-11", {"mg_pos": 1, "shopify": 2, "marketplace": 3}))]}
+
+
+def period(code):
+    p = subprocess.run(["node", "-e", "const S = require(process.argv[1]); const store = (v) => { const m = { v }; return { getItem: () => m.v, setItem: (k, x) => { m.v = x; }, m }; }; process.stdout.write(JSON.stringify((() => {" + code + "})()));", str(MODULE)],
+                       capture_output=True, text=True, encoding="utf-8", timeout=60)
+    if p.returncode:
+        raise AssertionError("node failed: " + p.stderr[-2000:])
+    return json.loads(p.stdout)
+
+
+SPAN = "const span = (first, last, sure) => () => ({ first, last, sure: sure !== false }); const at = (p) => { const g = p.get(); return [g.from, g.to, g.last]; };"
+
+
+class Period(unittest.TestCase):
+    def test_the_last_months_end_with_the_newest_and_never_begin_before_the_first(self):
+        got = period(SPAN + "const p = S.period(span('2026-08', '2027-02'), () => store(null)), out = [at(p)]; ['3', '6', '12', 'all'].forEach((k) => { p.last(k); out.push(at(p)); }); return [S.LAST].concat(out);")
+        self.assertEqual(got, ["6", ["2026-09", "2027-02", "6"], ["2026-12", "2027-02", "3"], ["2026-09", "2027-02", "6"], ["2026-08", "2027-02", "12"], ["2026-08", "2027-02", "all"]])
+
+    def test_it_is_kept_on_the_device_and_moves_on_with_the_months(self):
+        got = period(SPAN + "const s = store(null), a = S.period(span('2026-08', '2027-02'), () => s); a.last('3'); const b = S.period(span('2026-08', '2027-03'), () => s); const one = at(b); b.own('2026-10', '2026-12'); return [one, at(S.period(span('2026-08', '2027-03'), () => s))];")
+        self.assertEqual(got, [["2027-01", "2027-03", "3"], ["2026-10", "2026-12", ""]])
+
+    def test_a_kept_period_that_no_longer_fits_gives_the_usual_one_without_an_error(self):
+        for kept in ('{"from":"2026-01","to":"2026-10"}', '{"from":"2026-10","to":"2027-09"}', '{"from":"2026-12","to":"2026-10"}', '{"from":"2026-13","to":"2027-01"}', '{"last":"7"}', '{"from":5}', "[]", "null", "not json", '"x"'):
+            got = period(SPAN + "return at(S.period(span('2026-08', '2027-02'), () => store(" + json.dumps(kept) + ")));")
+            self.assertEqual(got, ["2026-09", "2027-02", "6"], kept)
+
+    def test_a_device_that_keeps_nothing_keeps_it_for_the_visit(self):
+        self.assertEqual(period(SPAN + "const p = S.period(span('2026-08', '2027-02'), () => { throw new Error('blocked'); }); p.last('3'); return at(p);"), ["2026-12", "2027-02", "3"])
+
+    def test_while_the_old_book_is_on_its_way_a_period_that_reaches_into_it_is_not_given_up(self):
+        got = period(SPAN + "let sure = false; const s = store('{\"from\":\"2025-01\",\"to\":\"2026-10\"}'), p = S.period(() => ({ first: sure ? '2023-02' : '2026-08', last: '2027-02', sure }), () => s); const a = at(p); sure = true; return [a, at(p)];")
+        self.assertEqual(got, [["2025-01", "2026-10", ""]] * 2)
+
+
+PAGE = """<!doctype html><meta name="viewport" content="width=device-width"><style>:root { --surface: #fff; --sunk: #eee; --ink: #111; --muted: #555; --line: #ddd; --line-strong: #888; --accent: #00f; --accent-soft: #eef; --navy: #003; --on-navy: #fff; --on-navy-muted: #ccd;
+  --action: #333; --on-action: #fff; --ok: #060; --ok-soft: #dfd; --warn: #850; --warn-soft: #fec; --crit: #b00; --crit-soft: #fdd; --font-body: Arial, sans-serif; --radius: 10px; } * { box-sizing: border-box; } body { margin: 0; padding: 0 16px; font: 15px/1.55 Arial, sans-serif; } button { font: inherit; } .scroll { overflow-x: auto; } td { white-space: nowrap; }
+.calm-kpis { display: grid; gap: 10px; } .calm-kpi { display: grid; }
+__CSS__</style><div id="view"></div><script>__JS__</script><script>
+(async () => {
+  const HM = window.XBHubMetrics, out = window.__xbt_result = {}, view = document.getElementById("view"), tick = () => new Promise((r) => setTimeout(r, 20)), errors = [], F = __DATA__;
+  addEventListener("error", (e) => errors.push(e.message));
+  while (innerWidth + "px" !== frameElement.style.width) await tick();
+  try {
+    localStorage.clear();
+    const model = HM.parseItemDays(F.days), feed = HM.parseMarginFeed(F.feed), old = HM.parseAc1Money(F.old), s = { channels: [], platform: "all", compare: true, old, oldState: "in", held: 0 };
+    const esc = (t) => String(t).replace(/[&<>"]/g, (c) => "&#" + c.charCodeAt(0) + ";"), money = (c) => (c < 0 ? "-" : "") + "S$" + HM.formatCents(Math.abs(c));
+    const S = window.XBHubSalesCharts.make({ HM, XC: window.XBCharts, esc, money, how: (n) => '<details><summary>How</summary>' + esc(n.join(" ")) + "</details>", arrow: (c) => c === null ? "no %" : (c > 0 ? "up " : "down ") + HM.formatPct(Math.abs(c)),
+      dates: window.XBColumns.dates, hold: (draw) => { s.held++; draw(); }, storage: () => localStorage, data: () => ({ model, feed, market: F.feed, stores: F.stores, old: s.old, oldState: s.oldState, oldNote: "Reference: MADE-UP." }), channels: () => s.channels, platform: () => s.platform,
+      month: () => "2026-11", compare: () => s.compare, notes: () => ["A note of the page."], more: () => ({ button: '<button type="button">More columns</button>', cls: " more-on" }) });
+    const show = (...ids) => { view.innerHTML = ids.map((id) => '<section>' + S.html(id) + "</section>").join(""); }, box = (e) => { const r = e.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height }; };
+    const $ = (q) => { const e = view.querySelector(q); if (!e) throw new Error("not there: " + q); return e; }, all = (q) => [...view.querySelectorAll(q)], text = (e) => e.innerText.replace(/\\s+/g, " ").trim(), press = async (q) => { $(q).click(); await tick(); };
+    // The table as the Excel button reads it: only cells that have a box.
+    const table = (id) => all('[data-tkey="sales-' + id + '"] tr').map((r) => [...r.cells].filter((c) => c.getClientRects().length).map((c) => c.textContent.replace(/\\s+/g, " ").trim()));
+    const tiles = () => Object.fromEntries(all("[data-sc-tile]").map((t) => [t.getAttribute("data-sc-tile"), [...t.children].map((c) => c.textContent.replace(/\\s+/g, " ").trim())])), tips = (id) => Object.fromEntries(all('[data-xbc="' + id + '"] [data-xbc-key]').map((m) => [m.getAttribute("data-xbc-key").split("|")[1], [...m.querySelectorAll(".xbc-said > *")].map((e) => e.textContent)]));
+    const bars = (id) => Object.fromEntries(all('[data-xbc="' + id + '"] [data-xbc-key]').map((m) => [m.getAttribute("data-xbc-key").split("|")[1], [...m.querySelectorAll(".xbc-bar")].map((b) => [b.style.getPropertyValue("--c").trim(), b.className.includes("part"), Math.round(box(b).height * 10) / 10])]));
+    const say = () => text($("[data-sc-words]")) + ", " + text($("[data-sc-count]")), notes = () => all(".note").map(text);
+    S.mount(view);
+    const truth = (ym, keys) => { const p = HM.monthPeriod(model, ym); return HM.totals(model, p.from, p.to, keys || HM.groupOptions(model)).sales; };
+    out.truth = Object.fromEntries(model.months.map((ym) => [ym, { all: money(truth(ym)), groups: Object.fromEntries(HM.groupOptions(model).map((g) => [g, money(truth(ym, [g]))])), feed: Object.fromEntries(["Shopee", "Lazada"].map((p) => [p, money(feed.months.find((m) => m.month === ym).platforms[p].sales)])),
+      tiles: Object.fromEntries(HM.homeTiles(model, feed, { month: ym, channels: [] }).tiles.map((t) => [t.key, t.cents])), after: HM.formatPct(HM.homeTiles(model, feed, { month: ym, channels: [] }).tiles[3].pctOfSales) }]));
+
+    show("home"); out.first = { say: say(), table: table("home"), tiles: tiles(), tips: tips("sales-home"), bars: bars("sales-home"), notes: notes(), wide: document.documentElement.scrollWidth - innerWidth, cut: all(".xbc-cut").length,
+      line: view.querySelector('[data-xbc-key="sales-home|2026-08"]').querySelectorAll(".xbc-cut").length, caption: $("table").getAttribute("data-ttitle"), file: $("table").getAttribute("data-xline").split("\\n"), pressed: all("[data-sc-last]").map((b) => b.getAttribute("aria-pressed")) };
+    out.sizes = { handles: all("[data-sc-end]").map((h) => box(h).height), buttons: all(".sc-chip, [data-sc-last], [data-xbc-view]").map((b) => box(b).height), thumbs: (() => { const l = box($(".sc-line")), h = all("[data-sc-end]"); return h.map((e) => { const x = document.elementFromPoint(l.left + 22 + (l.width - 44) * e.value / e.max, l.top + 22); return x && x.getAttribute("data-sc-end"); }); })() };
+    // The table and the chart hold the same, and both follow a channel that is pressed.
+    await press('[data-xbc-view="sales-home|table"]'); out.asTable = { table: table("home"), charts: all(".sc-charts").length, seen: getComputedStyle($(".scroll td")).visibility }; await press('[data-xbc-view="sales-home|chart"]');
+    for (const c of ["shopee", "mg", "other"]) { await press('[data-sc-only="home|' + c + '"]'); out["only " + c] = { table: table("home"), tiles: tiles(), tips: tips("sales-home"), bars: bars("sales-home"), pressed: all("[data-sc-only]").filter((b) => b.getAttribute("aria-pressed") === "true").map(text), notes: notes() }; }
+    await press('[data-sc-only="home|other"]'); out.back = { table: table("home"), held: s.held };
+    // A month opens with its channels; the same press closes it.
+    await press('[data-xbc-key="sales-home|2026-10"]'); out.month = [text($("[data-sc-month] h4")), all("[data-sc-month] .xbc-val").map(text), $('[data-xbc-key="sales-home|2026-10"]').getAttribute("aria-expanded")];
+    await press('[data-xbc-key="sales-home|2026-07"]'); out.oldMonth = text($("[data-sc-month]")); await press('[data-xbc-key="sales-home|2026-09"]'); out.noMonth = text($("[data-sc-month]")); await press('[data-xbc-key="sales-home|2026-09"]'); out.closed = all("[data-sc-month]").length;
+    // The period: buttons, lists and handles are one thing, on every chart, and it stays.
+    await press('[data-sc-last="all"]'); out.all = { say: say(), table: table("home"), wide: document.documentElement.scrollWidth - innerWidth, tiles: tiles(), notes: notes() };
+    const pick = async (end, ym) => { const l = $('[data-sc-list="' + end + '"]'); l.value = ym; l.dispatchEvent(new Event("change", { bubbles: true })); await tick(); };
+    await pick("to", "2026-04"); await pick("from", "2026-02"); out.gap = tips("sales-home")["2026-03"]; out.lists = { say: say(), tiles: tiles(), table: table("home"), values: all("[data-sc-end]").map((h) => +h.value), kept: JSON.parse(localStorage.getItem("xb-hub-sales-period-v1")), pressed: all('[data-sc-last][aria-pressed="true"]').length, from: [...$('[data-sc-list="from"]').options].map((o) => o.value) };
+    const slide = async (end, v, done) => { const h = $('[data-sc-end="' + end + '"]'); h.value = v; h.dispatchEvent(new Event("input", { bubbles: true })); const now = [say(), +h.value, h.getAttribute("aria-valuetext"), table("home").length]; if (done) { h.dispatchEvent(new Event("change", { bubbles: true })); await tick(); } return now; };
+    out.slide = [await slide("to", 11), await slide("from", 99, true), say(), table("home").length]; out.top = $('[data-sc-end="from"]').className;
+    show("trend", "market"); out.other = { say: say(), same: text($(".sc-same")), controls: all(".sc-period").length };
+    await press('[data-sc-last="6"]'); out.trend = { table: table("trend"), tips: tips("sales-margin"), bars: bars("sales-margin"), sales: bars("sales-trend"), axes: all('[data-sales="trend"] .xbc-grid').map((g) => [...g.children].map(text)), status: all('[data-tkey="sales-trend"] .pill').map((e) => e.textContent), scroll: $('[data-tkey="sales-trend"]').parentElement.className };
+    out.market = { table: table("market"), tiles: [...view.querySelectorAll('[data-sales="market"] [data-sc-tile]')].map(text), tips: tips("sales-market") };
+    await press('[data-sc-only="trend|esales"]'); out.trendOne = { table: table("trend"), bars: bars("sales-trend"), other: table("market").length }; await press('[data-sc-only="trend|esales"]');
+    s.platform = "Lazada"; show("market"); out.lazada = { table: table("market"), chips: all(".sc-chip").length }; s.platform = "all";
+    s.channels = ["mg", "jbm"]; show("summary"); out.shops = { name: text($(".sc-head span")), table: table("summary"), tips: tips("sales-summary") }; s.channels = ["shopify"]; show("summary"); out.shopify = { table: table("summary"), tips: tips("sales-summary"), chips: all(".sc-chip").length }; s.channels = [];
+    show("stores"); out.stores = { table: table("stores"), tiles: tiles(), pressed: all('.sc-chip[aria-pressed="true"]').map(text) }; await press('[data-sc-only="stores|shopify"]'); out.storesTwo = table("stores");
+    show("history"); out.history = { table: table("history"), tips: tips("sales-history") };
+    // The old book is still on its way, then failed, then in.
+    s.old = null; s.oldState = "loading"; show("home"); out.loading = { tips: tips("sales-home"), notes: notes(), tiles: tiles() }; s.oldState = "failed"; S.refresh(); out.failed = { tips: tips("sales-home"), notes: notes() }; s.old = old; s.oldState = "in"; S.refresh(); out.in = table("home");
+    // Only one month: its bar still stands.
+    await pick("from", "2026-11"); out.one = { say: say(), bars: bars("sales-home"), tiles: tiles() };
+    feed.months[0].platforms.Shopee.sales += 1; await press('[data-sc-last="6"]'); out.apart = { head: table("home")[0], chips: all(".sc-chip").map(text) };
+  } catch (e) { out.error = String(e.stack || e); }
+  out.errors = errors; window.__xbt_done = true;
+})();
+</script>"""
+
+
+class OnAPage(unittest.TestCase):
+    maxDiff = None
+
+    @classmethod
+    def setUpClass(cls):
+        read = lambda *p: "\n".join(x.read_text(encoding="utf-8") for x in p)  # noqa: E731
+        data = json.dumps({"days": MAIN["item_days"], "feed": MAIN["feed"], "old": old_book(), "stores": STORES}).replace("</", "<\\/")
+        page = PAGE.replace("__CSS__", read(SHARED / "xb_look.css", SHARED / "xb_charts.css", HUB / "hub_sales_charts.css")).replace("__JS__", read(HUB / "hub_metrics.js", SHARED / "xb_columns.js", SHARED / "xb_charts.js", MODULE)).replace("__DATA__", data)
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            cls.r = {name: run_chrome(page, tmp, [(name, width, 800)], name)[0]["result"] for name, width in (("computer", 1280), ("phone", 375))}
+        for where, r in cls.r.items():
+            if r.get("error") or r.get("errors"):
+                raise AssertionError(where + ": " + str(r.get("error") or r["errors"]))
+        cls.c = cls.r["computer"]
+
+    @staticmethod
+    def cents(text):
+        return round(float(re.sub(r"[S$,]", "", text)) * 100)
+
+    def test_the_usual_period_is_the_last_six_months(self):
+        for r in self.r.values():
+            self.assertEqual(r["first"]["say"], "Jun 26 - Nov 26, 6 months")
+            self.assertEqual(r["first"]["pressed"], ["false", "true", "false", "false"])
+            self.assertEqual([x[0] for x in r["first"]["table"]], ["Month", "1 to 10 Nov 2026", "Oct 2026", "Sep 2026", "Aug 2026", "Jul 2026 (partly)", "Jun 2026", "All channels, 2 of 6 months", "Shops only, old book, 2 of 6 months"])
+
+    def test_every_figure_is_the_one_of_the_pages_own_tables_and_the_parts_add_up(self):
+        t = self.c["first"]["table"]
+        self.assertEqual(t[0], ["Month", "MG store", "JBM store", "Shopify", "Shopee", "Lazada", "Wholesale and other", "Net sales", "Shops only, old book"])
+        for row, ym in ((t[1], "2026-11"), (t[2], "2026-10")):
+            truth = self.c["truth"][ym]
+            self.assertEqual(row[1:6], [truth["groups"]["mg"], truth["groups"]["jbm"], truth["groups"]["shopify"], truth["feed"]["Shopee"], truth["feed"]["Lazada"]], ym)
+            self.assertEqual(row[7], truth["all"], ym)
+            self.assertEqual(sum(self.cents(x) for x in row[1:7]), self.cents(row[7]), ym)
+        for j in range(1, 8):
+            self.assertEqual(self.cents(t[7][j]), self.cents(t[1][j]) + self.cents(t[2][j]))
+
+    def test_a_missing_month_says_no_figure_and_never_zero(self):
+        t = self.c["first"]["table"]
+        self.assertEqual(t[3], ["Sep 2026"] + ["-"] * 6 + ["No figure", "-"])
+        self.assertEqual(self.c["first"]["bars"]["2026-09"], [])
+        self.assertEqual(self.c["first"]["tips"]["2026-09"], ["No figure", "All channels, Sep 2026", "The Hub does not have this month.", "This is not zero."])
+        self.assertEqual(self.c["gap"], ["No figure", "All channels, Mar 2026", "The old book has no report for this month.", "This is not zero."])
+        self.assertEqual(self.c["noMonth"], "Sep 2026 No figure. The Hub does not have this month. This is not zero.")
+
+    def test_the_old_book_has_its_own_colour_column_and_total_and_is_in_no_total_of_all_channels(self):
+        f = self.c["first"]
+        self.assertEqual(f["table"][5], ["Jul 2026 (partly)"] + ["-"] * 7 + ["S$300.00"])
+        self.assertEqual(f["table"][8], ["Shops only, old book, 2 of 6 months"] + [""] * 7 + ["S$900.00"])
+        self.assertEqual([[c for c, _, _ in f["bars"][m]] for m in ("2026-06", "2026-07")], [["var(--xbc-old)"]] * 2)
+        self.assertEqual([p for _, p, _ in f["bars"]["2026-07"]], [True], "a month only partly in the old book is striped")
+        self.assertEqual(f["tiles"]["old"], ["Jun 26 - Nov 26, shops only, old book", "S$900.00", "2 of 6 months. Never added to the others."])
+        self.assertEqual(f["tiles"]["period"], ["Jun 26 - Nov 26, All channels", f["table"][7][7], "2 of 6 months have a figure", "Counts 1 to 10 Nov 2026"])
+        self.assertTrue(any("the MG and JBM shops only, without GST" in n for n in f["notes"]))
+        self.assertIn("Online sales before Oct 2026 are not in the Hub.", f["notes"])
+        self.assertEqual(self.c["oldMonth"], "Jul 2026, shops only, old book S$300.00 in the MG and JBM shops together. The old book does not have them apart.")
+
+    def test_a_running_month_is_striped_and_says_its_last_day(self):
+        f = self.c["first"]
+        self.assertTrue(f["bars"]["2026-11"] and all(p for _, p, _ in f["bars"]["2026-11"]))
+        self.assertFalse(any(p for _, p, _ in f["bars"]["2026-10"]))
+        self.assertEqual(f["tips"]["2026-11"][1], "All channels, 1 to 10 Nov 2026, still running")
+        self.assertIn("Nov 2026 still runs: it counts 1 to 10 Nov 2026.", f["notes"])
+        self.assertIn("against", f["tiles"]["month"][2])
+        self.assertIn("1 to 10 Oct 2026", f["tiles"]["month"][2], "against the same days, as on Home")
+
+    def test_chart_table_and_file_hold_the_same(self):
+        for where, r in self.r.items():
+            self.assertEqual(r["asTable"], {"table": r["first"]["table"], "charts": 0, "seen": "visible"}, where)
+        f = self.c["first"]
+        for ym, row in (("2026-11", f["table"][1]), ("2026-10", f["table"][2])):
+            self.assertEqual(f["tips"][ym][0], row[7])
+            self.assertEqual(f["tips"][ym][2:], [n + " " + v for n, v in zip(f["table"][0][1:7], row[1:7])])
+        self.assertEqual(f["caption"], "Net sales by month, Jun 26 - Nov 26")
+        self.assertEqual(f["file"], ["All channels, S$ without GST."] + f["notes"])
+
+    def test_the_heights_of_the_bars_are_the_figures(self):
+        b = {m: sum(h for _, _, h in v) for m, v in self.c["first"]["bars"].items()}
+        t = {"2026-10": self.cents(self.c["truth"]["2026-10"]["all"]), "2026-06": 60000, "2026-07": 30000}
+        for m in ("2026-06", "2026-07"):
+            self.assertAlmostEqual(b[m] / b["2026-10"], t[m] / t["2026-10"], delta=0.02)
+
+    def test_one_channel_alone_in_the_chart_the_table_and_the_tiles(self):
+        for part, name, get in (("shopee", "Shopee", lambda t: t["feed"]["Shopee"]), ("mg", "MG store", lambda t: t["groups"]["mg"])):
+            o = self.c["only " + part]
+            self.assertEqual(o["pressed"], [name])
+            self.assertEqual(o["table"][0], ["Month", "Net sales"], "no column of the old book: it has no single channel")
+            self.assertEqual([o["table"][1][1], o["table"][2][1]], [get(self.c["truth"][m]) for m in ("2026-11", "2026-10")])
+            self.assertEqual([r[1] for r in o["table"][3:7]], ["No figure"] * 4)
+            self.assertNotIn("old", o["tiles"])
+            self.assertEqual(o["tiles"]["period"][0], "Jun 26 - Nov 26, " + name)
+        self.assertEqual(self.c["only mg"]["tips"]["2026-06"][2], "The old book has the MG and JBM shops together only.")
+        self.assertEqual(self.c["only shopee"]["tips"]["2026-06"][2], "Online sales before Oct 2026 are not in the Hub.")
+        self.assertEqual(self.c["only shopee"]["tiles"]["month"][2], "Still running, so not compared with a whole month")
+        self.assertEqual({c for v in self.c["only shopee"]["bars"].values() for c, _, _ in v}, {"var(--xbc-shopee)"})
+        self.assertEqual(self.c["back"]["table"], self.c["first"]["table"])
+
+    def test_a_pressed_month_shows_its_channels(self):
+        title, values, state = self.c["month"]
+        self.assertEqual((title, state), ("Oct 2026", "true"))
+        self.assertEqual(values, self.c["first"]["table"][2][1:7])
+        self.assertEqual(self.c["closed"], 0)
+
+    def test_all_months_and_an_own_period(self):
+        a = self.c["all"]
+        self.assertEqual((a["say"], len(a["table"])), ("Dec 25 - Nov 26, 12 months", 15))
+        self.assertEqual(a["tiles"]["old"][1:], ["S$2,800.50", "7 of 12 months. Never added to the others."])
+        self.assertEqual(a["tiles"]["period"][1], self.c["first"]["tiles"]["period"][1], "more months of the old book change nothing in the total of all channels")
+        own = self.c["lists"]
+        self.assertEqual((own["say"], own["values"], own["kept"], own["pressed"]), ("Feb 26 - Apr 26, 3 months", [2, 4], {"from": "2026-02", "to": "2026-04"}, 0))
+        self.assertEqual(own["tiles"], {"month": ["Apr 2026, shops only, old book", "S$400.50", "No month before it to compare with"], "period": ["Feb 26 - Apr 26, All channels", "No figure", "0 of 3 months have a figure"], "old": ["Feb 26 - Apr 26, shops only, old book", "S$600.50", "2 of 3 months. Never added to the others."]})
+        self.assertEqual(own["from"], ["2026-04", "2026-03", "2026-02", "2026-01", "2025-12"], "the first month is never after the last")
+
+    def test_the_handles_say_the_month_while_they_move_and_never_pass_each_other(self):
+        moving, last, say, rows = self.c["slide"]
+        self.assertEqual(moving, ["Feb 26 - Nov 26, 10 months", 11, "Nov 2026", 6], "the charts wait until it is let go")
+        self.assertEqual(last[:3], ["Nov 26 - Nov 26, 1 month", 11, "Nov 2026"] if last[0].startswith("Nov 26 -") else ["Nov 26, 1 month", 11, "Nov 2026"])
+        self.assertEqual((say, rows), ("Nov 26, 1 month", 3))
+        self.assertEqual(self.c["top"], "top", "with both on the last month the first one can still be taken back")
+
+    def test_one_period_for_every_chart(self):
+        for r in self.r.values():
+            self.assertEqual(r["other"], {"say": "Nov 26, 1 month", "same": "Nov 26, the period picked above.", "controls": 1})
+
+    def test_trend_has_two_charts_with_a_scale_each_and_the_figures_of_the_home_tiles(self):
+        t = self.c["trend"]
+        self.assertEqual(t["table"][0], ["Month", "Net sales", "Month before", "Change", "Margin before fees", "Platform fees", "Margin after fees", "After fees %", "Shops only, old book", "Status"])
+        for row, ym in ((t["table"][1], "2026-11"), (t["table"][2], "2026-10")):
+            truth = self.c["truth"][ym]
+            self.assertEqual([self.cents(row[i]) for i in (1, 4, 5, 6)], [truth["tiles"][k] for k in ("net_sales", "margin_before_fees", "fees", "margin_after_fees")])
+            self.assertEqual((row[7], t["tips"][ym][0]), (truth["after"], truth["after"]))
+        self.assertEqual(len(t["axes"]), 2)
+        self.assertTrue(all(x.endswith("%") for x in t["axes"][1]) and all("S$" in x for x in t["axes"][0]))
+        self.assertEqual(t["tips"]["2026-06"][2], "The margin of the old book is on the History page.")
+        self.assertEqual(self.cents(t["table"][7][1]), self.cents(t["table"][1][1]) + self.cents(t["table"][2][1]))
+        self.assertTrue(t["status"] and all("provisional" in x for x in t["status"]))
+        self.assertEqual(t["scroll"], "scroll cx more-on xbc-away")
+        one = self.c["trendOne"]
+        self.assertEqual([c for c, _, _ in one["bars"]["2026-10"]], ["var(--xbc-shopee)", "var(--xbc-lazada)"])
+        self.assertEqual([one["table"][1][1], one["table"][2][1]], [self.c["truth"][m]["groups"]["esales"] for m in ("2026-11", "2026-10")])
+
+    def test_shopee_and_lazada_as_on_their_cards(self):
+        m = self.c["market"]["table"]
+        self.assertEqual(m[0], ["Month", "Shopee", "Lazada", "Sales"])
+        for row, ym in ((m[1], "2026-11"), (m[2], "2026-10")):
+            f = next(x for x in MAIN["feed"]["months"] if x["month"] == ym)
+            self.assertEqual([self.cents(x) for x in row[1:]], [round(f["platforms"]["Shopee"]["sales"] * 100), round(f["platforms"]["Lazada"]["sales"] * 100), round(f["whole"]["sales"] * 100)])
+        self.assertEqual(self.c["lazada"]["table"][0], ["Month", "Sales"])
+        self.assertEqual((self.c["lazada"]["table"][2][1], self.c["lazada"]["chips"]), (m[2][2], 0))
+
+    def test_the_channel_filter_of_the_page_counts_and_two_shops_may_stand_beside_the_old_book(self):
+        s = self.c["shops"]
+        self.assertEqual(s["name"], "MG store, JBM store \u00b7 S$ without GST")
+        self.assertEqual(s["table"][0], ["Month", "MG store", "JBM store", "Net sales", "Shops only, old book"])
+        self.assertEqual(self.c["shopify"]["table"][0], ["Month", "Net sales"])
+        self.assertEqual(self.c["shopify"]["chips"], 0)
+        self.assertEqual(self.c["shopify"]["tips"]["2026-06"][2], "Online sales before Oct 2026 are not in the Hub.")
+        h = self.c["history"]["table"]
+        self.assertEqual(h[0], s["table"][0])
+        self.assertEqual([r[1:] for r in h[1:]], [r[1:] for r in s["table"][1:]])
+
+    def test_one_store_at_a_time_without_a_new_total(self):
+        self.assertEqual(self.c["stores"]["pressed"], ["MG store (till)"])
+        self.assertEqual([r[:2] for r in self.c["stores"]["table"][:3]], [["Month", "Sales"], ["1 to 10 Nov 2026", "S$1.00"], ["Oct 2026", "S$10.50"]])
+        self.assertEqual([r[1] for r in self.c["storesTwo"][1:3]], ["S$2.00", "S$200.00"])
+
+    def test_until_the_old_book_is_in_its_months_say_so(self):
+        self.assertEqual(self.c["loading"]["tips"]["2026-06"][2], "The old book is still loading.")
+        self.assertTrue(any("show by themselves" in n for n in self.c["loading"]["notes"]))
+        self.assertNotIn("old", self.c["loading"]["tiles"])
+        self.assertEqual(self.c["failed"]["tips"]["2026-06"][2], "The old book could not be loaded. Reference: MADE-UP.")
+        self.assertEqual(self.c["in"], self.c["first"]["table"])
+
+    def test_one_month_alone_still_has_its_bar(self):
+        self.assertEqual((self.c["one"]["say"], list(self.c["one"]["bars"])), ("Nov 26, 1 month", ["2026-11"]))
+        self.assertGreater(sum(h for _, _, h in self.c["one"]["bars"]["2026-11"]), 60)
+
+    def test_shopee_and_lazada_are_one_part_when_their_two_do_not_add_up(self):
+        self.assertEqual(self.c["apart"]["head"], ["Month", "MG store", "JBM store", "Shopify", "Shopee + Lazada", "Wholesale and other", "Net sales", "Shops only, old book"])
+
+    def test_it_fits_a_phone_and_a_finger(self):
+        for where, r in self.r.items():
+            self.assertEqual((r["first"]["wide"], r["all"]["wide"]), (0, 0), where)
+            self.assertEqual(r["sizes"]["handles"], [44, 44], where)
+            self.assertEqual(r["sizes"]["thumbs"], ["from", "to"], where + ": each handle takes its own press")
+        self.assertGreaterEqual(min(self.r["phone"]["sizes"]["buttons"]), 44)
+        self.assertEqual((self.c["first"]["cut"], self.c["first"]["line"]), (1, 1), "one line, right after the last month of the old book")
+
+
+class File(unittest.TestCase):
+    def test_no_colours_of_its_own_and_nothing_from_outside(self):
+        css = re.sub(r"/\*.*?\*/", "", (HUB / "hub_sales_charts.css").read_text(encoding="utf-8"), flags=re.S)
+        self.assertEqual(re.findall(r"#[0-9a-fA-F]{3,8}\b|\b(?:rgba?|hsla?|oklch)\(", css), [])
+        self.assertEqual(re.findall(r"https?:|fetch\(|XMLHttpRequest|@import|url\(", css + MODULE.read_text(encoding="utf-8")), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

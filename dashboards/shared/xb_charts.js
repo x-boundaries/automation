@@ -10,7 +10,8 @@
  *     open: true or false when a press opens something; without it the bar cannot be pressed
  *     rows:    state: { level: "ok" | "warn" | "crit", text }, value, sub, total: true (the line that adds up),
  *              marks: [{ at, look }], look "pace" for the dotted one
- *     columns: figure (over the bar, where there is room) }
+ *     columns: figure (over the bar, where there is room), under: a second line under the name (the year),
+ *              cut: true for a line before this bar, where the figures come from another book }
  *   c is a name out of COLOURS. A bar starts at zero; a loss goes to the left, or down. A small amount keeps 3px, a zero has no bar.
  * legend([{ text, c, look }])               look: "part", "none", "line" or "pace"; without it a full box.
  * viewSwitch(id), view(id)                  the Chart / Table buttons, and which one is on. The choice stays on this device.
@@ -20,7 +21,7 @@
  * listen(root, id, { pick(key), view(v) })  the tip, the keyboard and the presses, for everything that is ever drawn in root. The
  *                                           page draws again; a mark is found again by its data-xbc-key ("id|key").
  * ticks(low, high), money(cents)            round steps for a scale; "S$12.3k" for an axis.
- * The tip is the same for the mouse, a tap and the keyboard. A chart is one tab stop; the arrow keys go from mark to mark.
+ * The tip is the same for the mouse, a tap and the keyboard; it stays whole on the screen and off the Chart / Table buttons. A chart is one tab stop; the arrow keys go from mark to mark.
  * Tests: tests/test_xb_charts.py.
  */
 (function (root, factory) {
@@ -30,7 +31,7 @@
   else root.XBCharts = api;
 })(typeof self !== "undefined" ? self : this, function () {
   "use strict";
-  var COLOURS = ["mg", "jbm", "shopify", "shopee", "lazada", "other", "rest"];     // the names in xb_charts.css
+  var COLOURS = ["mg", "jbm", "shopify", "shopee", "lazada", "other", "rest", "old"];     // the names in xb_charts.css
   var KEEP = "xb-charts-view-v1", APART = 0.16, STEPS = [1, 2, 2.5, 5, 10];
   var MARK = "[data-xbc-key]", CHART = "[data-xbc]", views = null, tip = null, held = null;
 
@@ -90,6 +91,8 @@
     all.forEach(function (e, i) { if (!chart.items[i].none && (best < 0 || e.up > all[best].up)) best = i; });
     // Where there is no room for a figure on each, the highest keeps its own, and the newest where nothing beside it is in the way.
     var keeps = function (i) { return i === best || (i === last && last - best > 2 && (chart.items[i - 1].none || all[i - 1].up < all[i].up)); };
+    // Under narrow bars only every second, fourth or sixth name has room, counted from the newest.
+    var thin = function (i) { return [[2, " even"], [4, " four"], [6, " six"]].map(function (k) { return (last - i) % k[0] ? k[1] : ""; }).join(""); };
     return '<div class="xbc xbc-cols"><div class="xbc-grid" aria-hidden="true">' + steps.map(function (v) { return '<i style="bottom:' + at(v) + '"' + (v ? "" : ' class="base"') + "><span>" + esc(chart.axis(v)) + "</span></i>"; }).join("") + "</div>" +
       group(chart, "xbc-slots", chart.items.map(function (it, i) {
         var base = { up: 0, down: 0 }, drawn = it.none ? [] : it.segs.filter(function (s) { return s.v; });
@@ -98,8 +101,8 @@
           base[k] += s.v;
           return '<i class="xbc-bar ' + k + (inner ? " inner" : "") + (it.part ? " part" : "") + '" style="' + (up ? "bottom:" + at(from) : "top:" + pct(1 - (from - low) / span)) + ";height:" + pct(Math.abs(s.v) / span) + ";" + colour(s.c) + '"></i>';
         }).join("");
-        return mark(chart, it, !i, "xbc-col", '<span class="xbc-plot">' + (it.none ? '<i class="xbc-none" style="bottom:' + at(0) + '"></i>' : bars) +
-          '<em class="xbc-cap' + (keeps(i) ? " keep" : "") + '" style="bottom:' + (it.none ? "calc(" + at(0) + " + 46px)" : at(all[i].up)) + '">' + esc(it.none || it.figure) + "</em></span>" + '<span class="xbc-short' + ((last - i) % 2 ? " even" : "") + '">' + esc(it.name) + "</span>");
+        return mark(chart, it, !i, "xbc-col", (it.cut ? '<i class="xbc-cut"></i>' : "") + '<span class="xbc-plot">' + (it.none ? '<i class="xbc-none" style="bottom:' + at(0) + '"></i>' : bars) +
+          '<em class="xbc-cap' + (keeps(i) ? " keep" : "") + (i !== best && last - best < 10 ? " near" : "") + '" style="bottom:' + (it.none ? "calc(" + at(0) + " + 46px)" : at(all[i].up)) + '">' + esc(it.none || it.figure) + "</em></span>" + '<span class="xbc-short' + thin(i) + '">' + esc(it.name) + "</span>" + (chart.items.some(function (x) { return x.under; }) ? '<span class="xbc-under">' + esc(it.under) + "</span>" : ""));
       }).join("")) + "</div>";
   }
 
@@ -122,14 +125,23 @@
 
   // ---- The tip. held: the mark it stands with, for a tap and the keyboard; the mouse carries it along.
   function hide() { held = null; if (tip) tip.hidden = true; }
+  // Over the place, else under it, else beside the buttons: the first that is whole on the screen and leaves the Chart / Table buttons free.
+  function height(doc, r, left, y) {
+    var end = doc.defaultView.innerHeight - r.height - 4, fit = function (v) { return Math.max(4, Math.min(v, end)); };
+    var busy = Array.prototype.map.call(doc.querySelectorAll("[data-xbc-view]"), function (b) { return b.getBoundingClientRect(); }).filter(function (b) { return b.width && left < b.right && left + r.width > b.left; });
+    var free = function (v) { return !busy.some(function (b) { return v < b.bottom + 4 && v + r.height > b.top - 4; }); };
+    var places = [y - r.height - 12, y + 24], ok = places.filter(function (v) { return v === fit(v) && free(v); });
+    busy.forEach(function (b) { places.push(b.bottom + 6, b.top - r.height - 6); });
+    return ok.length ? ok[0] : places.map(fit).concat(places[0]).filter(free).concat(fit(y + 24))[0];
+  }
   function show(m, x, y) {
     var doc = m.ownerDocument, room = doc.documentElement.clientWidth;
     if (!tip) { tip = doc.createElement("div"); tip.className = "xbc-tip"; tip.setAttribute("aria-hidden", "true"); doc.body.appendChild(tip); }
     tip.innerHTML = m.querySelector(".xbc-said").innerHTML; tip.hidden = false;
     tip.style.left = tip.style.top = "0";
-    var r = tip.getBoundingClientRect(), over = y - r.height - 12;
-    tip.style.left = Math.max(6, Math.min(x - r.width / 2, room - r.width - 6)) + "px";
-    tip.style.top = (over > 4 ? over : y + 24) + "px";
+    var r = tip.getBoundingClientRect(), left = Math.max(6, Math.min(x - r.width / 2, room - r.width - 6));
+    tip.style.left = left + "px";
+    tip.style.top = height(doc, r, left, y) + "px";
   }
   function hold(m) {
     var r = m.getBoundingClientRect(), win = m.ownerDocument.defaultView;

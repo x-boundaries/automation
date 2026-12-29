@@ -1,0 +1,46 @@
+/* XB Performance Hub: past sales by month (#292 rows 231 and 214). Pairs with hub_sales_charts.js. Stands after xb_charts.css, whose keys and
+ * bars it uses. Every colour comes from the page's own CSS variables. */
+
+.sc { display: grid; gap: 14px; min-width: 0; }
+.sc > *, .sc-charts > * { min-width: 0; }
+.sc-head { display: grid; gap: 2px; }
+.sc h4 { margin: 0; font-size: .95rem; }
+.sc .note, .sc-same { margin: 0; }
+.sc-charts, .sc-month { display: grid; gap: 10px; }
+.sc-month { border-top: 1px solid var(--line); padding-top: 12px; }
+.sc-month p { margin: 0; }
+
+/* The period: its words, the last months, the line with two handles, and the same two months as lists. */
+.sc-period { display: grid; gap: 4px 20px; grid-template-columns: minmax(0, 1fr) auto; align-items: center; border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 14px; }
+.sc-top { grid-column: 1 / -1; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px 16px; }
+.sc-words { margin: 0; font-variant-numeric: tabular-nums; } .sc-words b { font-size: 1.1rem; } .sc-words span { color: var(--muted); margin-left: 6px; }
+.sc-lists { display: flex; flex-wrap: wrap; gap: 8px 12px; }
+
+/* Each handle is 44px wide to the finger and 20px to the eye, so the line begins and ends half a handle inside. */
+.sc-line { position: relative; height: 44px; }
+.sc-ticks { position: absolute; left: 22px; right: 22px; top: 50%; border-top: 2px solid var(--line-strong); }
+.sc-ticks i { position: absolute; top: 4px; height: 5px; border-left: 1px solid var(--line-strong); } .sc-ticks i.year { height: 11px; }
+.sc-ticks i.on { top: -4px; left: var(--a); right: calc(100% - var(--b)); height: 6px; border: 0; background: var(--accent); }
+.sc-line input { position: absolute; inset: 0; width: 100%; height: 44px; margin: 0; padding: 0; border: 0; background: transparent; appearance: none; -webkit-appearance: none; pointer-events: none; }
+.sc-line input.top { z-index: 1; }
+.sc-line input::-webkit-slider-runnable-track { height: 44px; background: transparent; }
+.sc-line input::-moz-range-track { height: 44px; background: transparent; }
+.sc-line input::-webkit-slider-thumb { -webkit-appearance: none; box-sizing: border-box; width: 44px; height: 44px; border: 12px solid transparent; border-radius: 50%; background: var(--accent) content-box; background-clip: padding-box; pointer-events: auto; cursor: grab; }
+.sc-line input::-moz-range-thumb { box-sizing: border-box; width: 44px; height: 44px; border: 12px solid transparent; border-radius: 50%; background: var(--accent); background-clip: padding-box; pointer-events: auto; cursor: grab; }
+.sc-line input:focus-visible { outline: none; }
+.sc-line input:focus-visible::-webkit-slider-thumb { outline: 2px solid var(--accent); outline-offset: -9px; }
+.sc-line input:focus-visible::-moz-range-thumb { outline: 2px solid var(--accent); outline-offset: -9px; }
+
+.sc-tiles .v.none { font-weight: 400; color: var(--muted); }
+.sc-chips { display: flex; flex-wrap: wrap; gap: 8px; }
+.sc-chip { display: inline-flex; align-items: center; gap: 7px; min-height: 36px; padding: 4px 12px; border: 1px solid var(--line-strong); border-radius: 999px; background: transparent; color: var(--ink); font: inherit; font-size: .88rem; cursor: pointer; }
+.sc-chip:hover { background: var(--accent-soft); }
+.sc-chip[aria-pressed="true"] { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); background: var(--accent-soft); font-weight: 600; }
+.sc-chip:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+@media (max-width: 640px) {
+  .sc-period { grid-template-columns: minmax(0, 1fr); padding: 10px 12px; }
+  .sc-lists > label { flex: 1 1 0; min-width: 0; } .sc-lists select { width: 100%; }
+  .sc-chip, .sc-top .seg button { min-height: 44px; }
+}
+@media (pointer: coarse) { .sc-chip { min-height: 44px; } }
