@@ -17,7 +17,7 @@ The Claude task the daily run replaced is deleted. Sections 9 and 10 stay as the
 **Still to come:** the next real bill, filed by the installed copy `6764b9b` with one email (section 11.3, step 6). The same
 bill is the first one in the new email design (sections 11.1 and 11.2).
 
-**Being built (#244 row 9):** every bill goes into the folder of its own year. The two workflows can do it in the merged
+**Being built:** every bill goes into the folder of its own year. The two workflows can do it in the merged
 exports (sections 3.4 and 4.2); the live ones cannot yet (section 11.4). The program does not ask for a year yet, so
 until its own change is installed every bill still goes into the one fixed folder.
 
@@ -155,7 +155,7 @@ The very first copy, `af84e547`, does not read the latch: offline proof (17 Oct 
 with a config of the old route, it acquired a new EB bill and **sealed its upload on host-attested evidence**. Running
 `af84e547` against a latched state therefore bypasses Google-side verification; it is not a rollback (section 9.2).
 
-### 3.4 The folder of a year: version 2 of the question (#244 row 9)
+### 3.4 The folder of a year: version 2 of the question
 
 Drive Verify also answers a question that carries the year of the bill. **No program asks it yet.** Request (exact keys):
 
@@ -280,7 +280,7 @@ SEND request (exact keys; `null` where a field does not apply):
   | Hold released | `[ EnergyGrid ] EB Bill Hold Released, Aug 2026` | `INFO` |
 
   The month comes from the file name; a name in another form is shown without a month. Codes are in the small print.
-- **A bill that waits for the folder of its year** (#244 row 9; no program sends this yet) is a FAILURE with the
+- **A bill that waits for the folder of its year** (no program sends this yet) is a FAILURE with the
   `status_text` `DRIVE_YEAR_<cause>_<year>`, for example `DRIVE_YEAR_FOLDER_MISSING_2027`, with a cause of section 3.4. The
   laid-out email then says which year, and `Next:` says what to do in Google Drive. The plain-text part keeps the agreed
   text of every other FAILURE. A status in another form gets the general email.
